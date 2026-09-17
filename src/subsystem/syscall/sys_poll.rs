@@ -1,0 +1,531 @@
+use super::*;
+
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const TIOCGPGRP: u64 = 0x540F;
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const FIONREAD: u64 = 0x541B;
+const TIOCGPTN: u64 = 0x80045430;
+const TIOCSPTLCK: u64 = 0x40045431;
+const POLLIN: u16 = 0x0001;
+const POLLOUT: u16 = 0x0004;
+const POLLERR: u16 = 0x0008;
+const POLLHUP: u16 = 0x0010;
+const POLLNVAL: u16 = 0x0020;
+
+fn pty_idx_of(fd: u32) -> Option<usize> {
+/// 鍙?pty 妲戒綅绱㈠紩锛坢aster/slave fd 鍧囧彲锛夛紱闈?pty 杩斿洖 None銆?
+    match fd_entry(current_proc_slot(), fd as usize).object {
+        process::CapObject::PtyMaster(i) => Some(i as usize),
+        process::CapObject::PtySlave(i) => Some(i as usize),
+        _ => None,
+    }
+}
+
+fn poll_fd_entry(fd: i32) -> Option<process::CapEntry> {
+    if fd < 0 {
+        return None;
+    }
+    Some(fd_entry(current_proc_slot(), fd as usize))
+}
+
+pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
+    let entry = match poll_fd_entry(fd) {
+        Some(e) if !e.is_free() => e,
+        _ => return POLLNVAL,
+    };
+    let mut revents = 0u16;
+    match entry.object {
+        process::CapObject::Stdin => {
+            if events & POLLIN != 0 && crate::keyboard::pending_scancodes() != 0 {
+                revents |= POLLIN;
+            }
+        }
+        process::CapObject::Stdout | process::CapObject::Stderr => {
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::File(vfd) => {
+            if vfd < 0 {
+                return POLLNVAL;
+            }
+            if events & POLLIN != 0 && vfs::fd_is_dir(vfd as usize) {
+                revents |= POLLIN;
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::PipeRead(idx) => {
+            if events & POLLIN != 0
+                && (pipe::pipe_available(idx as u32) != 0 || pipe::pipe_writers(idx as u32) == 0)
+            {
+                revents |= POLLIN;
+            }
+            if pipe::pipe_writers(idx as u32) == 0 {
+                revents |= POLLHUP;
+            }
+        }
+        process::CapObject::PipeWrite(idx) => {
+            if events & POLLOUT != 0 && pipe::pipe_space(idx as u32) != 0 {
+                revents |= POLLOUT;
+            }
+            if pipe::pipe_readers(idx as u32) == 0 {
+                revents |= POLLERR;
+            }
+        }
+        process::CapObject::PortRecv(id) => {
+            if events & POLLIN != 0 && crate::ipc_port::port_has_message(id) {
+                revents |= POLLIN;
+            }
+            if events & POLLOUT != 0 && crate::ipc_port::port_writable(id) {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::PortSend(id) => {
+            if events & POLLOUT != 0 && crate::ipc_port::port_writable(id) {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::Signal(id) => {
+            if events & POLLIN != 0 && crate::ipc_signal::signal_count(id) != 0 {
+                revents |= POLLIN;
+            }
+        }
+        process::CapObject::PtyMaster(idx) => {
+            {
+                static mut PCOUNTER: u64 = 0;
+            }
+            if crate::pty::pty_master_available(idx as usize) != 0 {
+            }
+            if events & POLLIN != 0
+                && (crate::pty::pty_master_available(idx as usize) != 0
+                    || crate::pty::pty_slave_refs(idx as usize) == 0)
+            {
+                revents |= POLLIN;
+            }
+            if crate::pty::pty_slave_refs(idx as usize) == 0 {
+                revents |= POLLHUP;
+            }
+            if events & POLLOUT != 0 && crate::pty::pty_slave_refs(idx as usize) != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::PtySlave(idx) => {
+            if events & POLLIN != 0
+                && (crate::pty::pty_slave_available(idx as usize) != 0
+                    || crate::pty::pty_master_refs(idx as usize) == 0)
+            {
+                revents |= POLLIN;
+            }
+            if crate::pty::pty_master_refs(idx as usize) == 0 {
+                revents |= POLLHUP;
+            }
+            if events & POLLOUT != 0 && crate::pty::pty_master_refs(idx as usize) != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        process::CapObject::TimerFd(idx) => {
+            if events & POLLIN != 0 && crate::timerfd::timerfd_readable(idx as usize, crate::time::now_ns()) {
+                revents |= POLLIN;
+            }
+        }
+        _ => {}
+    }
+    revents
+}
+
+
+fn raw_termios_bytes(t: &crate::pty::Termios) -> [u8; 60] {
+    let mut raw = [0u8; 60];
+    // 甯冨眬锛歩flag@0 oflag@4 cflag@8 lflag@12 line@16 cc@17..49 ispeed@52 ospeed@56锛坮epr(C) 瀵归綈 4锛?
+    raw[0..4].copy_from_slice(&t.c_iflag.to_le_bytes());
+    raw[4..8].copy_from_slice(&t.c_oflag.to_le_bytes());
+    raw[8..12].copy_from_slice(&t.c_cflag.to_le_bytes());
+    raw[12..16].copy_from_slice(&t.c_lflag.to_le_bytes());
+    raw[16] = t.c_line;
+    raw[17..49].copy_from_slice(&t.c_cc);
+    raw[52..56].copy_from_slice(&t.c_ispeed.to_le_bytes());
+    raw[56..60].copy_from_slice(&t.c_ospeed.to_le_bytes());
+    raw
+}
+
+fn termios_from_raw(raw: &[u8; 60]) -> crate::pty::Termios {
+    let mut cc = [0u8; crate::pty::NCCS];
+    cc.copy_from_slice(&raw[17..49]);
+    crate::pty::Termios {
+        c_iflag: u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+        c_oflag: u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+        c_cflag: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+        c_lflag: u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+        c_line: raw[16],
+        c_cc: cc,
+        c_ispeed: u32::from_le_bytes(raw[52..56].try_into().unwrap()),
+        c_ospeed: u32::from_le_bytes(raw[56..60].try_into().unwrap()),
+    }
+}
+
+pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
+    if fd_entry(current_proc_slot(), fd as usize).is_free() {
+        return EBADF;
+    }
+    match request {
+        TIOCGWINSZ => {
+            if check_user_ptr(arg_ptr, 8).is_err() {
+            // 璇?pty 妲戒綅 winsize锛涢潪 pty fd 杩斿洖榛樿 80x25銆?
+                return EFAULT;
+            }
+            let ws = pty_idx_of(fd).and_then(|i| crate::pty::pty_get_winsize(i))
+                .unwrap_or([25, 80, 0, 0]);
+            let mut raw = [0u8; 8];
+            for (i, v) in ws.iter().enumerate() {
+                raw[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            unsafe {
+                if copy_to_user(arg_ptr, &raw).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        TIOCSWINSZ => {
+            if check_user_ptr(arg_ptr, 8).is_err() {
+            // 鍐?pty 妲戒綅 winsize锛堜粎 pty fd锛夈€?
+                return EFAULT;
+            }
+            let idx = match pty_idx_of(fd) {
+                Some(i) => i,
+                None => return ENOTTY,
+            };
+            let mut raw = [0u8; 8];
+            unsafe {
+                if copy_from_user(arg_ptr, &mut raw).is_err() {
+                    return EFAULT;
+                }
+            }
+            let mut ws = [0u16; 4];
+            for i in 0..4 {
+                ws[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            }
+            if !crate::pty::pty_set_winsize(idx, &ws) {
+                return EINVAL;
+            }
+            0
+        }
+        TIOCGPGRP => {
+            if check_user_ptr(arg_ptr, 4).is_err() {
+            // 杩斿洖鍓嶅彴 pid锛堜俊鍙峰瓧绗?kill 鐩爣锛涗粎 pty fd锛夈€?
+                return EFAULT;
+            }
+            let idx = match pty_idx_of(fd) {
+                Some(i) => i,
+                None => return ENOTTY,
+            };
+            let pid = crate::pty::pty_get_fg_pid(idx);
+            unsafe {
+                if copy_to_user(arg_ptr, &(pid as i32).to_le_bytes()).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        TCGETS => {
+            if check_user_ptr(arg_ptr, 60).is_err() {
+            // 璇?termios锛?0 瀛楄妭锛屼笌 forma-libc termios 鍚屾瀯锛沵aster/slave 鍧囧彲锛夈€?
+                return EFAULT;
+            }
+            let idx = match pty_idx_of(fd) {
+                Some(i) => i,
+                None => return ENOTTY,
+            };
+            let t = crate::pty::pty_get_termios(idx).unwrap_or_else(crate::pty::Termios::default_console);
+            unsafe {
+                if copy_to_user(arg_ptr, &raw_termios_bytes(&t)).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        TCSETS => {
+            if check_user_ptr(arg_ptr, 60).is_err() {
+            // 鍐?termios锛?0 瀛楄妭锛涢潪娉?flag 浣嶇敱鍐呮牳 sanitize锛夈€?
+                return EFAULT;
+            }
+            let idx = match pty_idx_of(fd) {
+                Some(i) => i,
+                None => return ENOTTY,
+            };
+            let mut raw = [0u8; 60];
+            unsafe {
+                if copy_from_user(arg_ptr, &mut raw).is_err() {
+                    return EFAULT;
+                }
+            }
+            let t = termios_from_raw(&raw);
+            if !crate::pty::pty_set_termios(idx, &t) {
+                return EINVAL;
+            }
+            0
+        }
+        FIONREAD => {
+            if check_user_ptr(arg_ptr, 4).is_err() {
+                return EFAULT;
+            }
+            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let available = match entry.object {
+                process::CapObject::Stdin => crate::keyboard::pending_scancodes(),
+                process::CapObject::PipeRead(idx) => pipe::pipe_available(idx as u32),
+                process::CapObject::PtyMaster(idx) => crate::pty::pty_master_available(idx as usize),
+                process::CapObject::PtySlave(idx) => crate::pty::pty_slave_available(idx as usize),
+                _ => 0,
+            } as u32;
+            unsafe {
+                if copy_to_user(arg_ptr, &available.to_le_bytes()).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        TIOCGPTN => {
+            if check_user_ptr(arg_ptr, 4).is_err() {
+            // 鍙?pty 妲戒綅鍙凤紙master/slave fd 鍧囧彲锛夈€俛rg 鎸囧悜 int銆?
+                return EFAULT;
+            }
+            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let idx = match entry.object {
+                process::CapObject::PtyMaster(i) => i as u32,
+                process::CapObject::PtySlave(i) => i as u32,
+                _ => return ENOTTY,
+            };
+            unsafe {
+                if copy_to_user(arg_ptr, &idx.to_le_bytes()).is_err() {
+                    return EFAULT;
+                }
+            }
+            0
+        }
+        TIOCSPTLCK => {
+            if check_user_ptr(arg_ptr, 4).is_err() {
+            // 浠?master fd 鍙皟鐢紱arg 鎸囧悜 int锛? = 瑙ｉ攣锛岄潪 0 = 涓婇攣銆?
+                return EFAULT;
+            }
+            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let idx = match entry.object {
+                process::CapObject::PtyMaster(i) => i as usize,
+                _ => return ENOTTY,
+            };
+            let mut raw = [0u8; 4];
+            unsafe {
+                if copy_from_user(arg_ptr, &mut raw).is_err() {
+                    return EFAULT;
+                }
+            }
+            let locked = i32::from_le_bytes(raw) != 0;
+            let ok = if locked {
+                crate::pty::pty_relock(idx)
+            } else {
+                crate::pty::pty_unlock(idx)
+            };
+            if !ok {
+                return EINVAL;
+            }
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
+    let count = (nfds as usize).min(32);
+    if count == 0 {
+        return 0;
+    }
+    if check_user_ptr(fds_ptr, (count * 8) as u64).is_err() {
+        return EFAULT;
+    }
+    let deadline = if timeout_ms > 0 {
+    // P6: 瓒呮椂鏀逛负鍗曡皟绾崇(now_ns),ms 鐩存帴鎹㈢畻銆?
+        Some(crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000))
+    } else {
+        None
+    };
+    loop {
+        let mut ready = 0i32;
+        let mut raw = [[0u8; 8]; 32];
+        for i in 0..count {
+            unsafe {
+                if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
+                    return EFAULT;
+                }
+            }
+            let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
+            let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
+            let revents = poll_one(fd, events);
+            raw[i][6..8].copy_from_slice(&revents.to_le_bytes());
+            if revents != 0 {
+                ready += 1;
+            }
+        }
+        if ready != 0 || timeout_ms == 0 || deadline.map_or(false, |d| crate::time::now_ns() >= d) {
+            for i in 0..count {
+                unsafe {
+                    if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
+                        return EFAULT;
+                    }
+                }
+            }
+            return ready;
+        }
+        // Infinite poll sleeps through the scheduler instead of burning a CPU.
+        // The Port and Signal producers already wake kind=3 waiters.
+        if timeout_ms < 0 {
+            let pid = crate::sched::current_pid();
+            let mut procs = crate::process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                if let Some(t) = p.threads.first_mut() {
+                    t.ipc_wait_kind = 3;
+                    t.ipc_wait_id = 0;
+                    t.state = process::ThreadState::Blocked;
+                }
+            }
+            drop(procs);
+            return block_and_restart_syscall();
+        }
+        // 有界超时：定时阻塞到 deadline（睡眠，不 spin）。
+        // 睡眠期间到达的事件最迟在 deadline 后重检时被观察到（<= timeout_ms 延迟）。
+        if timeout_ms > 0 {
+            let rc = super::sys_time::sleep_until_deadline(deadline.unwrap_or(0), 0);
+            if rc != 0 {
+                return rc;
+            }
+            continue;
+        }
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
+        core::hint::spin_loop();
+    }
+}
+
+pub(super) fn sys_select(
+    nfds: u32,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    timeout_ptr: u64,
+) -> i32 {
+    let count = (nfds as usize).min(1024);
+    let bytes = 8u64;
+    for ptr in [read_ptr, write_ptr, except_ptr] {
+        if ptr != 0 && check_user_ptr(ptr, bytes).is_err() {
+            return EFAULT;
+        }
+    }
+    if timeout_ptr != 0 && check_user_ptr(timeout_ptr, 16).is_err() {
+        return EFAULT;
+    }
+
+    let mut timeout_ns = None;
+    if timeout_ptr != 0 {
+        let mut raw = [0u8; 16];
+        unsafe {
+            if copy_from_user(timeout_ptr, &mut raw).is_err() {
+                return EFAULT;
+            }
+        }
+        let sec = i64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        let nsec = i64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        // P6: timeval → 单调时钟。
+        timeout_ns = Some(
+            (sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nsec as u64),
+        );
+    }
+    let read_mask = if read_ptr == 0 {
+        0
+    } else {
+        let mut b = [0u8; 8];
+        unsafe {
+            if copy_from_user(read_ptr, &mut b).is_err() {
+                return EFAULT;
+            }
+        }
+        u64::from_le_bytes(b)
+    };
+    let write_mask = if write_ptr == 0 {
+        0
+    } else {
+        let mut b = [0u8; 8];
+        unsafe {
+            if copy_from_user(write_ptr, &mut b).is_err() {
+                return EFAULT;
+            }
+        }
+        u64::from_le_bytes(b)
+    };
+    let except_mask = if except_ptr == 0 {
+        0
+    } else {
+        let mut b = [0u8; 8];
+        unsafe {
+            if copy_from_user(except_ptr, &mut b).is_err() {
+                return EFAULT;
+            }
+        }
+        u64::from_le_bytes(b)
+    };
+    let start = crate::time::now_ns();
+    loop {
+        let mut rr = 0u64;
+        let mut ww = 0u64;
+        let mut xx = 0u64;
+        for fd in 0..count {
+            let events = if (read_mask >> fd) & 1 != 0 {
+                POLLIN
+            } else {
+                0
+            } | if (write_mask >> fd) & 1 != 0 {
+                POLLOUT
+            } else {
+                0
+            };
+            let revents = poll_one(fd as i32, events);
+            if revents & POLLIN != 0 {
+                rr |= 1u64 << fd;
+            }
+            if revents & POLLOUT != 0 {
+                ww |= 1u64 << fd;
+            }
+            if (except_mask >> fd) & 1 != 0 && revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                xx |= 1u64 << fd;
+            }
+        }
+        let ready = (rr | ww | xx).count_ones() as i32;
+        let expired =
+            timeout_ns.map_or(false, |t| crate::time::now_ns().saturating_sub(start) >= t);
+        if ready != 0 || timeout_ns == Some(0) || expired {
+            for (ptr, mask) in [(read_ptr, rr), (write_ptr, ww), (except_ptr, xx)] {
+                if ptr != 0 {
+                    unsafe {
+                        if copy_to_user(ptr, &mask.to_le_bytes()).is_err() {
+                            return EFAULT;
+                        }
+                    }
+                }
+            }
+            return ready;
+        }
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+        core::hint::spin_loop();
+    }
+}

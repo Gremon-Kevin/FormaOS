@@ -1,0 +1,11 @@
+[package]
+name = "rtstress"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rtstress"
+path = "src/main.rs"
+
+[dependencies]
+forma-libc-head = { path = "../libc-head" }

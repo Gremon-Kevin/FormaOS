@@ -1,0 +1,305 @@
+// src/time.rs — System time: PIT tick counter + CMOS RTC read
+//
+// PIT channel 0 is programmed for 100 Hz (divisor 11932).
+// Each IRQ0 increments TICKS (10 ms resolution).
+//
+// CMOS RTC gives wall-clock time (BCD → binary) at boot.
+
+use crate::io::{inb, outb};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// -----------------------------------------------------------------------
+// PIT
+// -----------------------------------------------------------------------
+const PIT_CH0_DATA: u16 = 0x40;
+const PIT_CMD: u16 = 0x43;
+const PIT_HZ: u32 = 100; // 100 ticks/sec
+const PIT_DIVISOR: u16 = (1193182 / PIT_HZ as u32) as u16; // 11931
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+/// PIT tick at the moment init_pit() was called.  Used to compute the
+/// [BOOT] → enter_user elapsed time as a performance baseline.
+static BOOT_START_TICK: AtomicU64 = AtomicU64::new(0);
+
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Record the current tick as the start of the boot sequence.
+/// Call once immediately after init_pit().
+pub fn boot_start() {
+    BOOT_START_TICK.store(TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+/// Ticks elapsed since boot_start().
+pub fn ticks_since_boot_start() -> u64 {
+    let now = TICKS.load(Ordering::Relaxed);
+    let start = BOOT_START_TICK.load(Ordering::Relaxed);
+    now.saturating_sub(start)
+}
+
+/// Called from IRQ0 handler every 10 ms.
+pub fn tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    // 每 10 tick（100ms）把 klog pending 缓冲批量刷到串口。
+    // 高频日志不再逐行同步阻塞内核路径；紧急日志仍走 serial_line 直出。
+    if TICKS.load(Ordering::Relaxed) % 10 == 0 {
+        crate::klog::drain();
+    }
+}
+
+/// Milliseconds since boot.
+pub fn millis() -> u64 {
+    ticks() * (1000 / PIT_HZ as u64)
+}
+
+/// Seconds since boot.
+pub fn seconds() -> u64 {
+    ticks() / PIT_HZ as u64
+}
+
+pub fn init_pit() {
+    unsafe {
+        // Command: channel 0, lobyte/hibyte, rate generator (mode 2)
+        outb(PIT_CMD, 0x34);
+        outb(PIT_CH0_DATA, (PIT_DIVISOR & 0xFF) as u8);
+        outb(PIT_CH0_DATA, (PIT_DIVISOR >> 8) as u8);
+    }
+}
+
+// -----------------------------------------------------------------------
+// TSC 高精度单调时钟（P6 tickless：BSP/AP 共用）
+// -----------------------------------------------------------------------
+static TSC_FREQ: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_FREQ_HZ: u64 = 1_000_000_000;
+
+#[inline]
+pub fn rdtsc() -> u64 {
+    let hi: u32;
+    let lo: u32;
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// PIT channel0 计数器 latch 读取（当前递减值）。
+fn pit_latch() -> u16 {
+    unsafe {
+        outb(PIT_CMD, 0x00); // channel 0, latch
+        let lo = inb(PIT_CH0_DATA);
+        let hi = inb(PIT_CH0_DATA);
+        (lo as u16) | ((hi as u16) << 8)
+    }
+}
+
+/// 用 PIT 100Hz 模式的递减计数校准 TSC 频率：忙等计数差 ≥5000（≈42ms），
+/// freq = Δtsc × 1193182 / Δpit。必须在 AP 启动前、单核下调用。
+/// 校准失败/越界时降级到默认 1 GHz 估算并上报 err 模块。
+pub fn calibrate_tsc() {
+    let t0 = rdtsc();
+    let p0 = pit_latch() as u64;
+    let mut p1;
+    loop {
+        p1 = pit_latch() as u64;
+        if p0.wrapping_sub(p1) >= 5000 {
+            break;
+        }
+        unsafe {
+            core::arch::asm!("pause", options(nomem, nostack));
+        }
+    }
+    let t1 = rdtsc();
+    let d_pit = p0.wrapping_sub(p1);
+    let d_tsc = t1.wrapping_sub(t0);
+    if d_pit == 0 || d_tsc == 0 {
+        crate::err::degrade(
+            crate::err::Code::ClkTscCalib,
+            "TSC calibration failed (zero delta), using 1.0 GHz estimate",
+        );
+        TSC_FREQ.store(DEFAULT_FREQ_HZ, Ordering::Relaxed);
+        return;
+    }
+    let freq = d_tsc * 1_193_182 / d_pit;
+    if !(100_000_000..=10_000_000_000).contains(&freq) {
+        crate::err::degrade(
+            crate::err::Code::ClkTscCalib,
+            "TSC calibration out of range, using 1.0 GHz estimate",
+        );
+        TSC_FREQ.store(DEFAULT_FREQ_HZ, Ordering::Relaxed);
+        return;
+    }
+    TSC_FREQ.store(freq, Ordering::Relaxed);
+}
+
+pub fn tsc_freq_hz() -> u64 {
+    let f = TSC_FREQ.load(Ordering::Relaxed);
+    if f == 0 {
+        DEFAULT_FREQ_HZ
+    } else {
+        f
+    }
+}
+
+/// 单调纳秒时间：TSC 校准后走 rdtsc；未校准（早期）回退 PIT tick 估算。
+/// 用作 hrtimer deadline、clock_gettime(CLOCK_MONOTONIC) 与 tickless 重臂。
+pub fn now_ns() -> u64 {
+    let f = TSC_FREQ.load(Ordering::Relaxed);
+    if f == 0 {
+        return ticks().saturating_mul(10_000_000);
+    }
+    let t = rdtsc();
+    // 纯 64 位换算（避免 __udivti3：内核无 128 位除法符号）：
+    //   ns = t*1e9/f = (t/f)*1e9 + (t%f)*1e9/f
+    // 余项用 (rem/1000)*1e9/(f/1000) 计算，中间值 ≤ f*1e6 < 1e16 不溢出，
+    // 舍入误差在纳秒级。
+    let sec_part = (t / f).saturating_mul(1_000_000_000);
+    let rem = t % f;
+    let rem_part = ((rem / 1000).saturating_mul(1_000_000_000)) / (f / 1000);
+    sec_part.saturating_add(rem_part)
+}
+
+/// boot_start 起的纳秒数（事件耗时/性能基线）。
+pub fn ns_since_boot_start() -> u64 {
+    now_ns().saturating_sub(BOOT_START_TICK.load(Ordering::Relaxed).saturating_mul(10_000_000))
+}
+
+// -----------------------------------------------------------------------
+// CMOS RTC
+// -----------------------------------------------------------------------
+const CMOS_ADDR: u16 = 0x70;
+const CMOS_DATA: u16 = 0x71;
+
+fn cmos_read(reg: u8) -> u8 {
+    unsafe {
+        outb(CMOS_ADDR, reg);
+        inb(CMOS_DATA)
+    }
+}
+
+fn bcd(v: u8) -> u8 {
+    (v & 0xF) + ((v >> 4) * 10)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl DateTime {
+    pub fn read() -> Self {
+        // Wait for RTC update to finish
+        while cmos_read(0x0A) & 0x80 != 0 {}
+        let status_b = cmos_read(0x0B);
+        let is_bcd = status_b & 0x04 == 0;
+        let is_12h = status_b & 0x02 == 0;
+
+        let raw_s = cmos_read(0x00);
+        let raw_m = cmos_read(0x02);
+        let mut raw_h = cmos_read(0x04);
+        let raw_d = cmos_read(0x07);
+        let raw_mo = cmos_read(0x08);
+        let raw_y = cmos_read(0x09);
+        let raw_c = cmos_read(0x32); // century (may be 0)
+
+        let (s, m, d, mo, y, c) = if is_bcd {
+            (
+                bcd(raw_s),
+                bcd(raw_m),
+                bcd(raw_d),
+                bcd(raw_mo),
+                bcd(raw_y),
+                bcd(raw_c),
+            )
+        } else {
+            (raw_s, raw_m, raw_d, raw_mo, raw_y, raw_c)
+        };
+
+        // 12h → 24h
+        if is_12h && raw_h & 0x80 != 0 {
+            raw_h = (if is_bcd {
+                bcd(raw_h & 0x7F)
+            } else {
+                raw_h & 0x7F
+            }) + 12;
+        }
+        let h = if is_12h && raw_h & 0x80 == 0 {
+            if is_bcd {
+                bcd(raw_h)
+            } else {
+                raw_h
+            }
+        } else {
+            raw_h
+        };
+
+        let century = if c > 0 { c as u16 } else { 20 };
+        let year = century * 100 + y as u16;
+
+        DateTime {
+            year,
+            month: mo,
+            day: d,
+            hour: h,
+            minute: m,
+            second: s,
+        }
+    }
+
+    pub fn print(&self) {
+        crate::println!(
+            "[RTC] {}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second
+        );
+    }
+}
+
+// -----------------------------------------------------------------------
+// Uptime string helper
+// -----------------------------------------------------------------------
+pub fn fmt_uptime(buf: &mut [u8; 32]) -> usize {
+    let s = seconds();
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let ss = s % 60;
+    let bytes = format_u64(h, &mut buf[0..]);
+    buf[bytes] = b'h';
+    buf[bytes + 1] = b' ';
+    let b2 = format_u64(m, &mut buf[bytes + 2..]);
+    buf[bytes + 2 + b2] = b'm';
+    buf[bytes + 2 + b2 + 1] = b' ';
+    let b3 = format_u64(ss, &mut buf[bytes + 2 + b2 + 2..]);
+    buf[bytes + 2 + b2 + 2 + b3] = b's';
+    bytes + 2 + b2 + 2 + b3 + 1
+}
+
+fn format_u64(mut n: u64, buf: &mut [u8]) -> usize {
+    if buf.is_empty() {
+        return 0;
+    }
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 0usize;
+    while n > 0 {
+        tmp[i] = (n % 10) as u8 + b'0';
+        n /= 10;
+        i += 1;
+    }
+    for j in 0..i {
+        buf[j] = tmp[i - 1 - j];
+    }
+    i
+}

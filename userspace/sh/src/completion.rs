@@ -1,0 +1,113 @@
+use crate::{editor::LineEditor, utils};
+use crate::config::PATH_MAX;
+use crate::io;
+use libc;
+
+pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
+    let tok_start = { let front = &ed.buf[..ed.pos]; front.iter().rposition(|&c| c == b' ' || c == b'\t').map(|i| i + 1).unwrap_or(0) };
+    let tok = &ed.buf[tok_start..ed.pos];
+    let is_cmd = tok_start == 0;
+    let has_slash = tok.iter().any(|&c| c == b'/');
+    let insensitive = completion_case_insensitive();
+    let file_prefix = if let Some(slash) = tok.iter().rposition(|&c| c == b'/') { &tok[slash + 1..] } else { tok };
+    // Keep owned names because command completion now scans every PATH entry;
+    // the directory buffer is reused for each getdents call.
+    let mut names = [[0u8; PATH_MAX]; 32];
+    let mut lens = [0usize; 32];
+    let mut mc = 0usize;
+    if is_cmd && !has_slash {
+        // Commands installed by the image are grouped below /Apps; walk that
+        // tree so completion does not depend on which subdirectory happens to
+        // be first in PATH.
+        collect_tree_matches(b"/Apps", file_prefix, insensitive, &mut names, &mut lens, &mut mc, 0);
+        let mut path_buf = [0u8; PATH_MAX];
+        let plen = unsafe { libc::forma_getenv(b"PATH\0".as_ptr() as *const libc::c_char, path_buf.as_mut_ptr() as *mut libc::c_char, path_buf.len()) };
+        if plen <= 0 { return; }
+        let path = &path_buf[..(plen as usize).min(PATH_MAX)];
+        let mut start = 0usize;
+        for i in 0..=path.len() {
+            if i != path.len() && path[i] != b':' { continue; }
+            let dir = &path[start..i];
+            // /Apps was already scanned recursively. Keep PATH entries outside
+            // it (for example /System/bin) available as well.
+            if !dir.is_empty() && !starts_with(dir, b"/Apps", false) { collect_dir_matches(dir, file_prefix, insensitive, &mut names, &mut lens, &mut mc); }
+            start = i + 1;
+        }
+    } else {
+        let mut dir_buf = [0u8; PATH_MAX];
+        if let Some(slash) = tok.iter().rposition(|&c| c == b'/') {
+            utils::copy_cstr(&tok[..slash + 1], &mut dir_buf);
+        } else {
+            // Arguments without an explicit slash are relative to the shell's cwd.
+            if unsafe { libc::getcwd(dir_buf.as_mut_ptr() as *mut libc::c_char, dir_buf.len()) } < 0 { return; }
+        }
+        collect_dir_matches(&dir_buf, file_prefix, insensitive, &mut names, &mut lens, &mut mc);
+    }
+    if mc == 0 { return; }
+    if mc == 1 { let add = &names[0][file_prefix.len()..lens[0]]; for &c in add { ed.insert(c); } ed.insert(b' '); ed.redraw(prompt); return; }
+    io::puts(b"\n"); for i in 0..mc { unsafe { libc::write(1, names[i][..lens[i]].as_ptr() as *const libc::c_void, lens[i]) }; io::puts(b"  "); } io::puts(b"\n");
+    let mut lcp = lens[0];
+    for i in 1..mc { let mut n = file_prefix.len(); while n < lcp && n < lens[i] && names[0][n] == names[i][n] { n += 1; } lcp = n; }
+    if lcp > file_prefix.len() { let add = &names[0][file_prefix.len()..lcp]; for &c in add { ed.insert(c); } }
+    io::puts(prompt); unsafe { libc::write(1, ed.buf[..ed.len].as_ptr() as *const libc::c_void, ed.len) }; let right = ed.len - ed.pos; if right > 0 { let mut mv = [0u8; 12]; let n = utils::fmt_esc_n(right, b'D', &mut mv); unsafe { libc::write(1, mv[..n].as_ptr() as *const libc::c_void, n) }; }
+}
+
+fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize) {
+    let mut dir_buf = [0u8; PATH_MAX];
+    utils::copy_cstr(dir, &mut dir_buf);
+    let fd = unsafe { libc::open(dir_buf.as_ptr() as *const libc::c_char, libc::O_RDONLY) }; if fd < 0 { return; }
+    let mut list_buf = [0u8; 2048]; let nr = unsafe { libc::getdents(fd, list_buf.as_mut_ptr() as *mut libc::c_char, list_buf.len()) }; unsafe { libc::close(fd) }; if nr <= 0 { return; }
+    let data = &list_buf[..(nr as usize).min(list_buf.len())]; let mut s = 0usize;
+    for i in 0..=data.len() { let end = i == data.len(); if end || data[i] == b'\n' || data[i] == b' ' || data[i] == b'\t' || data[i] == 0 { let name = &data[s..i]; add_match(name, prefix, insensitive, names, lens, mc); s = i + 1; } }
+}
+
+fn collect_tree_matches(path: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize, depth: usize) {
+    if depth > 8 { return; }
+    let mut path_buf = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut path_buf);
+    let fd = unsafe { libc::open(path_buf.as_ptr() as *const libc::c_char, libc::O_RDONLY) }; if fd < 0 { return; }
+    let mut buf = [0u8; 2048]; let nr = unsafe { libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }; unsafe { libc::close(fd) }; if nr <= 0 { return; }
+    let data = &buf[..(nr as usize).min(buf.len())]; let mut off = 0usize;
+    while off + 19 <= data.len() {
+        let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
+        if reclen < 20 || off + reclen > data.len() { break; }
+        let dtype = data[off + 18]; let name_start = off + 19;
+        let name_end = data[name_start..off + reclen].iter().position(|&c| c == 0).map(|n| name_start + n).unwrap_or(off + reclen);
+        let name = &data[name_start..name_end];
+        if !name.is_empty() && name != b"." && name != b".." {
+            if dtype != 4 { add_match(name, prefix, insensitive, names, lens, mc); }
+            if dtype == 4 {
+                let mut child = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut child);
+                let mut n = child.iter().position(|&c| c == 0).unwrap_or(child.len());
+                if n + 1 + name.len() < PATH_MAX { if n > 0 && child[n - 1] != b'/' { child[n] = b'/'; n += 1; } child[n..n + name.len()].copy_from_slice(name); child[n + name.len()] = 0; collect_tree_matches(&child, prefix, insensitive, names, lens, mc, depth + 1); }
+            }
+        }
+        off += reclen;
+    }
+}
+
+fn add_match(name: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize) {
+    if name.is_empty() || !starts_with(name, prefix, insensitive) || *mc >= 32 { return; }
+    let n = name.len().min(PATH_MAX);
+    if (0..*mc).any(|i| lens[i] == n && names[i][..n] == name[..n]) { return; }
+    names[*mc][..n].copy_from_slice(&name[..n]); lens[*mc] = n; *mc += 1;
+}
+
+fn starts_with(s: &[u8], prefix: &[u8], insensitive: bool) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].iter().zip(prefix.iter()).all(|(&a, &b)| {
+        if insensitive { ascii_lower(a) == ascii_lower(b) } else { a == b }
+    })
+}
+
+fn ascii_lower(c: u8) -> u8 { if c.is_ascii_uppercase() { c + (b'a' - b'A') } else { c } }
+
+fn completion_case_insensitive() -> bool {
+    let path = b"/Config/system/filesystem.conf\0";
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+    if fd < 0 { return true; }
+    let mut buf = [0u8; 128];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe { libc::close(fd) };
+    if n <= 0 { return true; }
+    !buf[..n as usize].windows(b"case_sensitive=true".len())
+        .any(|w| w == b"case_sensitive=true")
+}

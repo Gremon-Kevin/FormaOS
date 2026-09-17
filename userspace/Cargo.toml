@@ -1,0 +1,62 @@
+[workspace]
+members = [
+    "libc",
+    "libdsm",
+    "ringstress",
+    "devmgr",
+    "drvdemo",
+    "keybdmgr",
+    "fpstress",
+    "dsm_list",
+    "devfstest",
+    "ptystress",
+    "ptytest",
+    "libtty",
+    "tty",
+    "init",
+    "login",
+    "sh",
+    "ps",
+    "edit",
+    "hello",
+    "forktest",
+    "sigtest",
+    "ipctest",
+    "futextest",
+    "isotest",
+    "stdtest",
+    "stdhello",
+    "stdthread",
+    "schedstress",
+    "afftest",
+    "hrtest",
+    "timerfdtest",
+    "lockstress",
+    "pagestress",
+    "ptracestress",
+    "shmstress",
+    "rtstress",
+    "schedprobe",
+    "swapstress",
+    "sysmgr",
+    "sleep",
+    "killtest",
+    "aslrprobe",
+    "dynlinker",
+]
+resolver = "2"
+
+# libsystem 是独立 workspace（no_std + 独立 target + 自管 profile），
+# 程序通过 path 依赖跨 workspace 引用它
+exclude = ["libsystem"]
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+
+# dynlinker 是嵌入磁盘镜像的共享库，体积敏感
+[profile.release.package.dynlinker]
+opt-level = "z"
+
+[patch.crates-io]
+libc = { path = "libc" }

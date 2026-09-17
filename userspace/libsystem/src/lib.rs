@@ -1,0 +1,645 @@
+#![no_std]
+#![feature(c_variadic)]
+#![feature(naked_functions)]
+extern crate alloc;
+pub const RTLD_DEFAULT: *mut u8 = core::ptr::null_mut();
+pub const RTLD_NEXT: *mut u8 = usize::MAX as *mut u8;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    arch::asm,
+    cell::UnsafeCell,
+    panic::PanicInfo,
+};
+use unwinding::custom_eh_frame_finder::{self, EhFrameFinder, FrameInfo, FrameInfoKind};
+const SYS_READ: u64 = 3;
+const SYS_WRITE: u64 = 4;
+const SYS_OPEN: u64 = 5;
+const SYS_CLOSE: u64 = 6;
+const SYS_GETPID: u64 = 20;
+const SYS_MMAP: u64 = 90;
+const SYS_MUNMAP: u64 = 91;
+const PAGE_SIZE: usize = 4096;
+extern "C" {
+    fn __dynlinker_dlopen(path: *const u8, flags: u64) -> u64;
+    fn __dynlinker_dlsym(handle: u64, name: *const u8) -> u64;
+    #[cfg(target_arch = "x86_64")]
+    fn __dynlinker_dlsym_capture(handle: u64, name: *const u8) -> u64;
+    fn __dynlinker_dlclose(handle: u64) -> i32;
+    fn __dynlinker_dlerror() -> *const u8;
+    fn __dynlinker_dladdr(address: *const u8, info: *mut DlInfo) -> i32;
+    fn __dynlinker_dlinfo(handle: u64, request: i32, out: *mut u8) -> i32;
+    fn __dynlinker_audit_register(load: u64, unload: u64, bind: u64) -> i32;
+}
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+        .att_syntax prefix
+        .text
+        .p2align 4
+        .global __dynlinker_dlsym_capture
+        .type __dynlinker_dlsym_capture,@function
+__dynlinker_dlsym_capture:
+        # dlsym is a tail jump into this entry, so the caller return address
+        # is at 0(%rsp), not behind an intermediate libsystem frame.
+        # Tail-call the three-argument loader ABI so the original return frame
+        # remains untouched.
+        movq 0(%rsp), %rdx
+        jmp __dynlinker_dlsym_with_caller
+        .size __dynlinker_dlsym_capture, .-__dynlinker_dlsym_capture
+        .intel_syntax noprefix
+    "#
+);
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+#[no_mangle]
+pub unsafe extern "C" fn dlsym(_handle: *mut u8, _name: *const u8) -> *mut u8 {
+    core::arch::naked_asm!("jmp __dynlinker_dlsym_capture");
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+unsafe extern "C" fn __dynlinker_dlsym_capture(handle: u64, name: *const u8) -> u64 {
+    // Other architectures must provide a caller-aware ABI before RTLD_NEXT
+    // can be exposed. Keep ordinary dlsym functional without guessing a PC.
+    __dynlinker_dlsym(handle, name)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8 {
+    __dynlinker_dlsym(handle as u64, name) as *mut u8
+}
+#[repr(C)]
+pub struct DlInfo {
+    pub dli_fname: *const u8,
+    pub dli_fbase: *mut u8,
+    pub dli_sname: *const u8,
+    pub dli_saddr: *mut u8,
+}
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+#[inline(always)]
+unsafe fn syscall0(nr: u64) -> i32 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret as i32
+}
+#[inline(always)]
+unsafe fn syscall1(nr: u64, a: u64) -> i32 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret as i32
+}
+#[inline(always)]
+unsafe fn syscall2(nr: u64, a: u64, b: u64) -> i32 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret as i32
+}
+#[inline(always)]
+unsafe fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i32 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret as i32
+}
+#[inline(always)]
+unsafe fn syscall2_raw(nr: u64, a: u64, b: u64) -> u64 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret
+}
+#[inline(always)]
+unsafe fn syscall6_raw(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let ret: u64;
+    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret
+}
+const MAP_ANONYMOUS_SYS: u64 = 0x20; // 与内核 sys_mm.rs 判定一致
+// Keep these in the base shared ABI. `libsystem.so` itself uses memory
+// operations, so relying on copies emitted into each executable makes its
+// relocations depend on non-exported compiler-builtins symbols.
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    for index in 0..len {
+        core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
+    }
+    dst
+}
+#[no_mangle]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize).saturating_add(len) {
+        return memcpy(dst, src, len);
+    }
+    for index in (0..len).rev() {
+        core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
+    }
+    dst
+}
+#[no_mangle]
+pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+    for index in 0..len {
+        core::ptr::write_volatile(dst.add(index), value as u8);
+    }
+    dst
+}
+#[repr(C)]
+struct AllocationHeader {
+    mapping: *mut u8,
+    mapping_len: usize,
+    requested_len: usize,
+}
+#[inline]
+fn align_up(value: usize, align: usize) -> Option<usize> {
+    value
+        .checked_add(align - 1)
+        .map(|value| value & !(align - 1))
+}
+/// Forma's base dynamic allocator ABI. Each allocation owns a private mmap
+/// mapping, which keeps ownership valid across independently linked modules.
+unsafe fn allocate(size: usize, alignment: usize) -> *mut u8 {
+    if alignment == 0 || !alignment.is_power_of_two() {
+        return core::ptr::null_mut();
+    }
+    let requested = size.max(1);
+    let total = match core::mem::size_of::<AllocationHeader>()
+        .checked_add(requested)
+        .and_then(|value| value.checked_add(alignment - 1))
+        .and_then(|value| align_up(value, PAGE_SIZE))
+    {
+        Some(value) => value,
+        None => return core::ptr::null_mut(),
+    };
+    let mapping = syscall6_raw(SYS_MMAP, 0, total as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0) as *mut u8;
+    if (mapping as isize) < 0 || mapping.is_null() {
+        return core::ptr::null_mut();
+    }
+    let payload = match align_up(
+        mapping as usize + core::mem::size_of::<AllocationHeader>(),
+        alignment,
+    ) {
+        Some(value) => value,
+        None => return core::ptr::null_mut(),
+    };
+    let header = (payload - core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
+    *header = AllocationHeader {
+        mapping,
+        mapping_len: total,
+        requested_len: requested,
+    };
+    payload as *mut u8
+}
+struct SystemAllocator;
+unsafe impl GlobalAlloc for SystemAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        allocate(layout.size(), layout.align())
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        free(ptr)
+    }
+}
+#[global_allocator]
+static SYSTEM_ALLOCATOR: SystemAllocator = SystemAllocator;
+#[no_mangle]
+pub extern "C" fn malloc(size: usize) -> *mut u8 {
+    unsafe { allocate(size, 16) }
+}
+#[no_mangle]
+pub extern "C" fn free(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let header = ptr.sub(core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
+        let _ = syscall2_raw(
+            SYS_MUNMAP,
+            (*header).mapping as u64,
+            (*header).mapping_len as u64,
+        );
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
+    let total = match count.checked_mul(size) {
+        Some(value) => value,
+        None => return core::ptr::null_mut(),
+    };
+    let ptr = malloc(total);
+    if !ptr.is_null() {
+        core::ptr::write_bytes(ptr, 0, total);
+    }
+    ptr
+}
+
+// FormaOS runtime: libc patch version probe (resolved via -lsystem).
+#[no_mangle]
+pub extern "C" fn forma_libc_version_patch() -> u32 {
+    189
+}
+#[no_mangle]
+pub unsafe extern "C" fn realloc(ptr: *mut u8, size: usize) -> *mut u8 {
+    if ptr.is_null() {
+        return malloc(size);
+    }
+    if size == 0 {
+        free(ptr);
+        return core::ptr::null_mut();
+    }
+    let header = ptr.sub(core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
+    let old_len = (*header).requested_len;
+    let replacement = malloc(size);
+    if replacement.is_null() {
+        return core::ptr::null_mut();
+    }
+    core::ptr::copy_nonoverlapping(ptr, replacement, old_len.min(size));
+    free(ptr);
+    replacement
+}
+#[no_mangle]
+pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut u8 {
+    if alignment == 0 || !alignment.is_power_of_two() || size % alignment != 0 {
+        return core::ptr::null_mut();
+    }
+    allocate(size, alignment)
+}
+#[no_mangle]
+pub unsafe extern "C" fn posix_memalign(out: *mut *mut u8, alignment: usize, size: usize) -> i32 {
+    if out.is_null() || alignment < core::mem::size_of::<usize>() || !alignment.is_power_of_two() {
+        return 22;
+    }
+    let ptr = allocate(size, alignment);
+    if ptr.is_null() {
+        return 12;
+    }
+    *out = ptr;
+    0
+}
+/// Stable FormaOS platform ABI version. This is independent of kernel builds.
+#[no_mangle]
+pub extern "C" fn system_abi_version() -> u32 {
+    1
+}
+#[no_mangle]
+pub unsafe extern "C" fn system_read(fd: u32, buf: *mut u8, len: usize) -> i32 {
+    syscall3(SYS_READ, fd as u64, buf as u64, len as u64)
+}
+#[no_mangle]
+pub unsafe extern "C" fn forma_sys_write(fd: u32, buf: *const u8, len: usize) -> i32 {
+    syscall3(SYS_WRITE, fd as u64, buf as u64, len as u64)
+}
+#[no_mangle]
+pub unsafe extern "C" fn system_open(path: *const u8, flags: u32) -> i32 {
+    syscall2(SYS_OPEN, path as u64, flags as u64)
+}
+#[no_mangle]
+pub extern "C" fn system_close(fd: u32) -> i32 {
+    unsafe { syscall1(SYS_CLOSE, fd as u64) }
+}
+#[no_mangle]
+pub extern "C" fn system_getpid() -> i32 {
+    unsafe { syscall0(SYS_GETPID) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
+    __dynlinker_dlopen(path, flags as u64) as *mut u8
+}
+#[no_mangle]
+pub unsafe extern "C" fn dlclose(handle: *mut u8) -> i32 {
+    __dynlinker_dlclose(handle as u64)
+}
+#[no_mangle]
+pub unsafe extern "C" fn dlerror() -> *const u8 {
+    __dynlinker_dlerror()
+}
+#[no_mangle]
+pub unsafe extern "C" fn dladdr(address: *const u8, info: *mut DlInfo) -> i32 {
+    __dynlinker_dladdr(address, info)
+}
+#[no_mangle]
+pub unsafe extern "C" fn dlinfo(handle: *mut u8, request: i32, out: *mut u8) -> i32 {
+    __dynlinker_dlinfo(handle as u64, request, out)
+}
+#[no_mangle]
+pub unsafe extern "C" fn dl_audit_register(
+    load: u64, unload: u64, bind: u64,
+) -> i32 {
+    __dynlinker_audit_register(load, unload, bind)
+}
+static EH_FRAME_FINDER_READY: AtomicBool = AtomicBool::new(false);
+static EH_FRAME_FINDER_LOCK: AtomicBool = AtomicBool::new(false);
+/// Small writer-preferring lock for loader-owned process-global registries.
+///
+/// It deliberately does not sleep: these registries can be reached from the
+/// unwinder and teardown paths where no scheduler contract is available. The
+/// read side lets exception lookup proceed concurrently with other lookups;
+/// writers are never held while invoking user callbacks.
+struct RegistryLock<T> {
+    writer: AtomicBool,
+    readers: AtomicUsize,
+    waiting_writers: AtomicUsize,
+    values: UnsafeCell<Vec<T>>,
+}
+unsafe impl<T: Send> Sync for RegistryLock<T> {}
+impl<T> RegistryLock<T> {
+    const fn new() -> Self {
+        Self {
+            writer: AtomicBool::new(false),
+            readers: AtomicUsize::new(0),
+            waiting_writers: AtomicUsize::new(0),
+            values: UnsafeCell::new(Vec::new()),
+        }
+    }
+    fn with_read<R>(&self, f: impl FnOnce(&Vec<T>) -> R) -> R {
+        loop {
+            while self.writer.load(Ordering::Acquire)
+                || self.waiting_writers.load(Ordering::Acquire) != 0
+            {
+                core::hint::spin_loop();
+            }
+            self.readers.fetch_add(1, Ordering::Acquire);
+            if !self.writer.load(Ordering::Acquire)
+                && self.waiting_writers.load(Ordering::Acquire) == 0
+            {
+                let result = unsafe { f(&*self.values.get()) };
+                self.readers.fetch_sub(1, Ordering::Release);
+                return result;
+            }
+            self.readers.fetch_sub(1, Ordering::Release);
+        }
+    }
+    fn with_write<R>(&self, f: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        self.waiting_writers.fetch_add(1, Ordering::AcqRel);
+        while self
+            .writer
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        while self.readers.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+        self.waiting_writers.fetch_sub(1, Ordering::Release);
+        let result = unsafe { f(&mut *self.values.get()) };
+        self.writer.store(false, Ordering::Release);
+        result
+    }
+}
+struct EhFrameRegistry;
+unsafe impl Sync for EhFrameRegistry {}
+// The dynamic loader supplies the mapped image range with each header. This
+// keeps a PC lookup confined to its owning image before gimli reads DWARF.
+#[repr(C)]
+struct EhFrameRegistration {
+    header: usize,
+    text_start: usize,
+    text_end: usize,
+}
+static EH_FRAME_REGISTRATIONS: RegistryLock<EhFrameRegistration> = RegistryLock::new();
+unsafe impl EhFrameFinder for EhFrameRegistry {
+    fn find(&self, pc: usize) -> Option<FrameInfo> {
+        EH_FRAME_REGISTRATIONS.with_read(|registrations| {
+            for registration in registrations.iter().rev() {
+                let address = registration.header;
+                if address == 0 {
+                    continue;
+                }
+                // gimli validates the header and rejects non-matching PCs. Returning
+                // candidates avoids duplicating DWARF parsing in the dynamic loader.
+                if pc != 0 {
+                    let start = registration.text_start;
+                    let end = registration.text_end;
+                    if pc >= start && pc < end {
+                        let text_base = if start == 0 && end == usize::MAX {
+                            None
+                        } else {
+                            Some(start)
+                        };
+                        return Some(FrameInfo {
+                            text_base,
+                            kind: FrameInfoKind::EhFrameHdr(address),
+                        });
+                    }
+                }
+            }
+            None
+        })
+    }
+}
+static EH_FRAME_REGISTRY: EhFrameRegistry = EhFrameRegistry;
+fn ensure_eh_frame_finder() {
+    if EH_FRAME_FINDER_READY.load(Ordering::Acquire) {
+        return;
+    }
+    while EH_FRAME_FINDER_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    if !EH_FRAME_FINDER_READY.load(Ordering::Relaxed) {
+        let _ = custom_eh_frame_finder::set_custom_eh_frame_finder(&EH_FRAME_REGISTRY);
+        EH_FRAME_FINDER_READY.store(true, Ordering::Release);
+    }
+    EH_FRAME_FINDER_LOCK.store(false, Ordering::Release);
+}
+#[inline(never)]
+unsafe fn dbg(msg: &[u8]) {
+    unsafe { forma_sys_write(2, msg.as_ptr(), msg.len()); }
+}
+// The loader calls these for every PT_GNU_EH_FRAME mapping. `unwinding`
+// performs the DWARF parsing and implements the complete `_Unwind_*` ABI.
+#[no_mangle]
+pub unsafe extern "C" fn __register_frame(begin: *const u8) {
+    __forma_register_frame_range(begin, 0, usize::MAX);
+}
+/// FormaOS extension used by dynlinker. It preserves the standard
+/// `__register_frame` ABI while allowing the DWARF finder to reject headers
+/// belonging to another shared object before parsing them.
+#[no_mangle]
+pub unsafe extern "C" fn __forma_register_frame_range(
+    begin: *const u8,
+    text_start: usize,
+    text_end: usize,
+) {
+    if begin.is_null() {
+        return;
+    }
+    ensure_eh_frame_finder();
+    EH_FRAME_REGISTRATIONS.with_write(|registrations| {
+        if let Some(registration) = registrations
+            .iter_mut()
+            .find(|entry| entry.header == begin as usize)
+        {
+            registration.text_start = text_start;
+            registration.text_end = text_end;
+        } else {
+            registrations.push(EhFrameRegistration {
+                header: begin as usize,
+                text_start,
+                text_end,
+            });
+        }
+    });
+}
+#[no_mangle]
+pub unsafe extern "C" fn __deregister_frame(begin: *const u8) {
+    if begin.is_null() {
+        return;
+    }
+    EH_FRAME_REGISTRATIONS.with_write(|registrations| {
+        registrations.retain(|registration| registration.header != begin as usize);
+    });
+}
+// ---------------------------------------------------------------------------
+// __cxa_* : Itanium ABI destructor registration. rustc-generated code emits
+// calls to these by name with the C ABI, so entry points must use `extern
+// "C"` (a Rust ABI keyword, not C code). Entries are owned by a locked,
+// dynamically growing registry.
+// ---------------------------------------------------------------------------
+type AtexitFn = extern "C" fn(*mut u8);
+struct AtexitEntry {
+    func: AtexitFn,
+    arg: usize,
+    dso: usize,
+    ran: bool,
+}
+static ATEXIT_ENTRIES: RegistryLock<AtexitEntry> = RegistryLock::new();
+static ACTIVE_ATEXIT_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+/// `__dso_handle`: unique non-null address identifying the main image.
+/// Callers only take its address; the value is never read.
+#[no_mangle]
+pub static __dso_handle: u8 = 0;
+#[no_mangle]
+pub extern "C" fn __cxa_atexit(func: AtexitFn, arg: *mut u8, dso: *mut u8) -> i32 {
+    ATEXIT_ENTRIES.with_write(|entries| {
+        if entries.try_reserve(1).is_err() {
+            return -1;
+        }
+        entries.push(AtexitEntry {
+            func,
+            arg: arg as usize,
+            dso: dso as usize,
+            ran: false,
+        });
+        0
+    })
+}
+#[no_mangle]
+pub extern "C" fn __cxa_thread_atexit_impl(func: AtexitFn, arg: *mut u8, _dso: *mut u8) -> i32 {
+    // No per-thread TLS dtor hook yet; register globally and run at exit.
+    __cxa_atexit(func, arg, core::ptr::null_mut())
+}
+#[no_mangle]
+pub extern "C" fn __cxa_finalize(dso: *mut u8) {
+    loop {
+        let entry = ATEXIT_ENTRIES.with_write(|entries| {
+            entries
+                .iter_mut()
+                .rev()
+                .find(|entry| !entry.ran && (dso.is_null() || entry.dso == dso as usize))
+                .map(|entry| {
+                    entry.ran = true;
+                    (entry.func, entry.arg as *mut u8)
+                })
+        });
+        match entry {
+            Some((func, arg)) => {
+                ACTIVE_ATEXIT_CALLBACKS.fetch_add(1, Ordering::AcqRel);
+                func(arg);
+                ACTIVE_ATEXIT_CALLBACKS.fetch_sub(1, Ordering::Release);
+            }
+            None => return,
+        }
+    }
+}
+#[no_mangle]
+pub extern "C" fn __forma_finalize_image(start: usize, end: usize) -> i32 {
+    loop {
+        let entry = ATEXIT_ENTRIES.with_write(|entries| {
+            entries
+                .iter_mut()
+                .rev()
+                .find(|entry| {
+                    !entry.ran && (entry.func as usize) >= start && (entry.func as usize) < end
+                })
+                .map(|entry| {
+                    entry.ran = true;
+                    (entry.func, entry.arg as *mut u8)
+                })
+        });
+        match entry {
+            Some((func, arg)) => {
+                ACTIVE_ATEXIT_CALLBACKS.fetch_add(1, Ordering::AcqRel);
+                func(arg);
+                ACTIVE_ATEXIT_CALLBACKS.fetch_sub(1, Ordering::Release);
+            }
+            None => break,
+        }
+    }
+    if ACTIVE_ATEXIT_CALLBACKS.load(Ordering::Acquire) != 0 {
+        -16
+    } else {
+        0
+    }
+}
+/// Triggered by the dynlinker's `run_finalizers` at process exit.
+extern "C" fn cxa_finalize_all() {
+    __cxa_finalize(core::ptr::null_mut());
+}
+#[used]
+#[link_section = ".fini_array"]
+static FINI_CXA: extern "C" fn() = cxa_finalize_all;
+// ---------------------------------------------------------------------------
+// Forma libc surface + syscall/POSIX implementations merged from the legacy
+// standalone libc.so. Single-runtime model: every dynamic symbol lives in
+// libsystem.so (mirrors macOS libSystem).
+// ---------------------------------------------------------------------------
+mod api;
+pub use api::*;
+mod entry;
+mod impl_x86_64;
+mod impl_linux_compat;
+pub use impl_x86_64::{read, write, open, openat, close, exp, log, fork, vfork, execve, wait4, exit, getpid, getppid, getuid, geteuid, getgid, getegid, kill, getcwd, chdir, unlink, rename, mkdir, rmdir, dup, dup2, pipe, pipe2, lseek, ftruncate, fstat, fstatat, stat, fchmod, fchown, brk, mmap, munmap, mprotect, msync, ioctl, select, poll, TIOCGWINSZ, FIONREAD, winsize, clock_gettime, clock_getres, timer_create, timer_settime, timer_delete, nanosleep, sigaction, sigprocmask, sigreturn, getrlimit, setrlimit, getrandom, sysconf, sched_yield, fcntl, arch_prctl, getdents64, set_tid_address, gettid, reboot, clone, prlimit64, access, umask, mkdirat, fchdir, setuid, setgid, setreuid, setregid, futex, S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK, S_IRWXU, S_IRUSR, S_IWUSR, S_IXUSR, S_IRWXG, S_IRGRP, S_IWGRP, S_IXGRP, S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX, S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK, abort, _exit, opendir, closedir, readdir_r, fdopendir, dirfd, fsync, chmod, chown, lchown, mkfifo, readlink, realpath, symlink, linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat, setenv, unsetenv, getenv, gethostname, getpwuid_r, getaddrinfo, freeaddrinfo, gai_strerror, socketpair, socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt, strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp, getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp, forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query, forma_driver_register, forma_driver_heartbeat, forma_driver_set_state, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
+pub use impl_linux_compat::*;
+// Forma extensions: process table query / scheduler stats (used by init).
+#[no_mangle]
+pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
+    let ret: i64;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") 220u64 => ret,
+        in("rdi") buf as u64,
+        in("rsi") len as u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack)
+    );
+    ret
+}
+#[no_mangle]
+pub unsafe extern "C" fn forma_schedstat(pid: i32) -> u64 {
+    let ret: u64;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") 384u64 => ret,
+        in("rdi") pid as u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack)
+    );
+    ret
+}
+#[no_mangle]
+pub unsafe extern "C" fn forma_last_sched(pid: i32) -> u64 {
+
+    let ret: u64;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") 384u64 => ret,
+        in("rdi") pid as u64,
+        lateout("rcx") _, lateout("r11") _,
+        options(nostack)
+    );
+    ret
+}
+// t`n

@@ -1,0 +1,32 @@
+{
+  "common_packages": ["init", "login", "sh"],
+  "aliases": {
+    "dynprog": "dynamic",
+    "dynerror": "dynamic_error"
+  },
+  "dynamic_tests": ["dynamic", "dynamic_error", "relro", "closure", "large_image", "large_symbols", "stdhello"],
+  "packages": {
+    "boot": [],
+    "dynamic": [],
+    "dynamic_error": [],
+    "relro": [],
+    "closure": [],
+    "large_image": [],
+    "large_symbols": [],
+    "shell": ["ls", "echo", "ps"],
+    "hello": ["hello"],
+    "edit": ["edit", "ls", "cat"],
+    "forktest": ["forktest"],
+    "isolation": ["isotest"],
+    "permissions": ["touch", "ls"],
+    "platform": ["stdtest", "forktest"],
+    "signal": ["sigtest"],
+    "smp": ["echo"],
+    "stdhello": ["stdhello"],
+    "stdtest": ["stdtest"],
+    "stdthread": ["stdthread"],
+    "aslr": ["aslrprobe"],
+    "stress": ["hello", "forktest", "ps"],
+    "tools_completion": ["stdhello", "stdtest", "stdthread"]
+  }
+}

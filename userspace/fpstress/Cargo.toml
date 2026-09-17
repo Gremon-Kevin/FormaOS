@@ -1,0 +1,17 @@
+[package]
+name = "fpstress"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+forma-libc-head = { path = "../libc-head" }
+libdsm = { path = "../libdsm" }
+
+[[bin]]
+name = "fpstress"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

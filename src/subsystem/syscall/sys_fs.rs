@@ -1,0 +1,1230 @@
+// sys_fs.rs 閳?Filesystem syscalls:
+//   read / write / open / close / creat / unlink / chdir / mknod /
+//   rename / mkdir / rmdir / getcwd / rtc_read
+
+use super::*;
+use crate::sync::SpinLock;
+
+// File reads are serialized through the VFS descriptor table already. Reuse a
+// bounded kernel buffer instead of allocating and zeroing one per syscall.
+static FILE_READ_BUFFER: SpinLock<[u8; 32 * 1024]> = SpinLock::new([0; 32 * 1024]);
+
+fn map_vfs_errno(err: vfs::Errno) -> i32 {
+    match err {
+        vfs::Errno::ENOENT => ENOENT,
+        vfs::Errno::EACCES => EACCES,
+        vfs::Errno::EPERM => EPERM,
+        vfs::Errno::EEXIST => EEXIST,
+        vfs::Errno::EISDIR => EISDIR,
+        vfs::Errno::ENOTDIR => ENOTDIR,
+        vfs::Errno::EBADF => EBADF,
+        vfs::Errno::EINVAL => EINVAL,
+        vfs::Errno::ENOSPC => ENOSPC,
+        vfs::Errno::ENAMETOOLONG => ENAMETOOLONG,
+        vfs::Errno::EFBIG => EFBIG,
+        vfs::Errno::ENOTEMPTY => ENOTEMPTY,
+        vfs::Errno::EROFS => EROFS,
+        vfs::Errno::EBUSY => EBUSY,
+        vfs::Errno::EAGAIN => EAGAIN,
+        _ => EIO,
+    }
+}
+
+const AT_FDCWD: i32 = -100;
+const AT_REMOVEDIR: u32 = 0x200;
+const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+
+fn resolve_at_path(dirfd: i32, path_ptr: u64, out: &mut [u8; vfs::MAX_PATH]) -> Result<usize, i32> {
+    let mut raw = [0u8; vfs::MAX_PATH];
+    unsafe { copy_user_str(path_ptr, &mut raw) }.map_err(|_| EFAULT)?;
+    let path = str_from_buf(&raw);
+    if path.starts_with('/') || dirfd == AT_FDCWD {
+        return vfs::resolve_into(path, out).map_err(map_vfs_errno);
+    }
+    if dirfd < 0 || fd_entry(current_proc_slot(), dirfd as usize).is_free() {
+        return Err(EBADF);
+    }
+    let entry = fd_entry(current_proc_slot(), dirfd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return Err(ENOTDIR),
+    };
+    if !vfs::fd_is_dir(vfd as usize) {
+        return Err(ENOTDIR);
+    }
+    let mut base = [0u8; vfs::MAX_PATH];
+    let base_len = vfs::fd_path(vfd as usize, &mut base).map_err(map_vfs_errno)?;
+    let mut joined = [0u8; vfs::MAX_PATH];
+    let mut len = base_len;
+    if len > 1 && base[len - 1] != b'/' {
+        if len >= joined.len() {
+            return Err(ENAMETOOLONG);
+        }
+        joined[len] = b'/';
+        len += 1;
+    }
+    if len + path.len() > joined.len() {
+        return Err(ENAMETOOLONG);
+    }
+    joined[..base_len].copy_from_slice(&base[..base_len]);
+    joined[len..len + path.len()].copy_from_slice(path.as_bytes());
+    let joined = core::str::from_utf8(&joined[..len + path.len()]).map_err(|_| EINVAL)?;
+    vfs::resolve_into(joined, out).map_err(map_vfs_errno)
+}
+
+pub(super) fn sys_lseek(fd: u32, offset: i64, whence: u32) -> i64 {
+    if whence > u8::MAX as u32 {
+        return EINVAL as i64;
+    }
+    match vfs::lseek(fd as usize, offset, whence as u8) {
+        Ok(pos) if pos <= i64::MAX as u64 => pos as i64,
+        Ok(_) => EFBIG as i64,
+        Err(e) => map_vfs_errno(e) as i64,
+    }
+}
+
+pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
+    vfs::truncate_fd(fd as usize, len).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_access(path_ptr: u64, mode: u32) -> i32 {
+    if mode > 7 {
+        return EINVAL;
+    }
+    let mut pbuf = [0u8; vfs::MAX_PATH];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    vfs::access(str_from_buf(&pbuf), mode as u8).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_umask(mask: u32) -> i32 {
+    if mask & !0o7777 != 0 {
+        return EINVAL;
+    }
+    let slot = current_proc_slot();
+    let mut procs = process::table_locked();
+    let old = procs[slot].creds.umask;
+    procs[slot].creds.umask = mask as u16;
+    old as i32
+}
+
+pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, out_ptr: u64, flags: u32) -> i32 {
+    // std uses AT_SYMLINK_NOFOLLOW for directory-entry metadata.  FormaOS
+    // currently has no distinct symlink traversal policy, so accept it and
+    // return the same inode metadata as the regular stat path.
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    match vfs::stat(name) {
+        // The Forma libc passes a 40-byte FileMeta scratch buffer here, then
+        // expands it into its public libc::stat layout itself.
+        Ok(st) => copy_meta(out_ptr, st),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
+    if mode & !0o7777 != 0 {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    match vfs::mkdir(name) {
+        Ok(()) => vfs::chmod(
+            name,
+            ((mode as u16) & 0o7777) & !crate::security::current().umask,
+        )
+        .map_or_else(map_vfs_errno, |_| 0),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
+    crate::idt::serial_hex_line("[D] unlinkat pid=", crate::sched::current_pid() as u64);
+    if flags & !AT_REMOVEDIR != 0 {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    let result = if flags & AT_REMOVEDIR != 0 {
+        vfs::rmdir(name)
+    } else {
+        vfs::unlink(name)
+    };
+    result.map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_renameat(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr: u64) -> i32 {
+    crate::idt::serial_hex_line("[D] renameat pid=", crate::sched::current_pid() as u64);
+    let mut old = [0u8; vfs::MAX_PATH];
+    let mut new = [0u8; vfs::MAX_PATH];
+    let old_len = match resolve_at_path(old_dirfd, old_ptr, &mut old) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let new_len = match resolve_at_path(new_dirfd, new_ptr, &mut new) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old_name = core::str::from_utf8(&old[..old_len]).unwrap_or("");
+    let new_name = core::str::from_utf8(&new[..new_len]).unwrap_or("");
+    vfs::rename(old_name, new_name).map_or_else(map_vfs_errno, |_| 0)
+}
+
+fn copy_meta(out_ptr: u64, stat: vfs::Stat) -> i32 {
+    if check_user_ptr(out_ptr, 40).is_err() {
+        return EFAULT;
+    }
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&stat.size.to_le_bytes());
+    out[8..12].copy_from_slice(&(stat.is_dir as u32).to_le_bytes());
+    out[12..20].copy_from_slice(&stat.ctime.to_le_bytes());
+    out[20..28].copy_from_slice(&stat.mtime.to_le_bytes());
+    out[28..32].copy_from_slice(&stat.uid.to_le_bytes());
+    out[32..36].copy_from_slice(&(stat.gid as u32).to_le_bytes());
+    out[36..40].copy_from_slice(&(stat.mode as u32).to_le_bytes());
+    unsafe {
+        if copy_to_user(out_ptr, &out).is_err() {
+            return EFAULT;
+        }
+    }
+    0
+}
+
+pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let slot = current_proc_slot();
+    let entry = fd_entry(slot, fd as usize);
+
+    match entry.object {
+        CapObject::None => EBADF,
+        CapObject::Stdin => {
+            if check_user_ptr(buf_ptr, 1).is_err() {
+                return EFAULT;
+            }
+            // 閺堫剝鐨熼悽銊ュ帥濞?stdin_waiting閿涘湕RESTART 闁插秷绐囬弮鏈电窗闁插秵鏌婄挧鏉垮煂鏉╂瑩鍣烽敍澶涚幢
+            {
+            // 閼汇儰绗呴弬鍦€樼€圭偞妫ら弫鐗堝祦閼板矂妯嗘繅鐑囩礉閸愬秶鐤嗘担宥忕礉娓氭盯鏁惄?IRQ 缁墽鈥橀崬銈夊晪閵?
+                let cur_pid = crate::sched::current_pid();
+                let cur_tid = crate::sched::current_tid();
+                let mut procs = process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
+                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                        t.stdin_waiting = false;
+                    }
+                }
+            }
+            // First drain any pending VT100 escape sequence bytes.
+            if let Some(b) = pop_escape_byte(slot) {
+                unsafe {
+                    if copy_to_user(buf_ptr, &[b]).is_err() {
+                        return EFAULT;
+                    }
+                }
+                return 1;
+            }
+
+            if let Some(sc) = crate::keyboard::pop_scancode() {
+                use crate::keyboard::KeyEvent;
+                match crate::keyboard::decode(sc) {
+                    Some(KeyEvent::Char(ch)) => {
+                        unsafe {
+                            if copy_to_user(buf_ptr, &[ch]).is_err() {
+                                return EFAULT;
+                            }
+                        }
+                        return 1;
+                    }
+                    Some(KeyEvent::ArrowUp) => {
+                        set_escape_bytes(slot, b"\x1b[A");
+                    }
+                    Some(KeyEvent::ArrowDown) => {
+                        set_escape_bytes(slot, b"\x1b[B");
+                    }
+                    Some(KeyEvent::ArrowRight) => {
+                        set_escape_bytes(slot, b"\x1b[C");
+                    }
+                    Some(KeyEvent::ArrowLeft) => {
+                        set_escape_bytes(slot, b"\x1b[D");
+                    }
+                    Some(KeyEvent::Home) => {
+                        set_escape_bytes(slot, b"\x1b[H");
+                    }
+                    Some(KeyEvent::End) => {
+                        set_escape_bytes(slot, b"\x1b[F");
+                    }
+                    Some(KeyEvent::Delete) => {
+                        set_escape_bytes(slot, b"\x1b[3~");
+                    }
+                    Some(KeyEvent::PageUp) => {
+                        set_escape_bytes(slot, b"\x1b[5~");
+                    }
+                    Some(KeyEvent::PageDown) => {
+                        set_escape_bytes(slot, b"\x1b[6~");
+                    }
+                    Some(KeyEvent::CtrlChar(c)) => {
+                        let code = c - b'a' + 1;
+                        unsafe {
+                            if copy_to_user(buf_ptr, &[code]).is_err() {
+                                return EFAULT;
+                            }
+                        }
+                        return 1;
+                    }
+                    _ => {
+                        // Unknown key 閳?drain remaining esc bytes if any.
+                        if let Some(b) = pop_escape_byte(slot) {
+                            unsafe {
+                                if copy_to_user(buf_ptr, &[b]).is_err() {
+                                    return EFAULT;
+                                }
+                            }
+                            return 1;
+                        }
+                    }
+                }
+                // VT100 sequence: return the first byte immediately.
+                if let Some(b) = pop_escape_byte(slot) {
+                    unsafe {
+                        if copy_to_user(buf_ptr, &[b]).is_err() {
+                            return EFAULT;
+                        }
+                    }
+                    return 1;
+                }
+            }
+            {
+                let cur_pid = crate::sched::current_pid();
+                // 閺冪姵鏆熼幑顔煎讲鐠囦紮绱伴弽鍥唶濮濓絽婀粵?stdin 閸氬酣妯嗘繅鐑囩礉闁款喚娲?IRQ 缁墽鈥橀崬銈夊晪閵?
+                let cur_tid = crate::sched::current_tid();
+                let mut procs = process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
+                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                        t.stdin_waiting = true;
+                    }
+                }
+            }
+            block_and_restart_syscall()
+        }
+        CapObject::Stdout | CapObject::Stderr => EBADF,
+        CapObject::File(vfd) => {
+            if vfd < 0 {
+                return EBADF;
+            }
+            let n = len.min(32 * 1024) as usize;
+            if check_user_ptr(buf_ptr, n as u64).is_err() {
+                return EFAULT;
+            }
+            let mut kbuf = FILE_READ_BUFFER.lock();
+            match vfs::read(vfd as usize, &mut kbuf[..n]) {
+                Ok(0) => 0,
+                Ok(r) => {
+                    if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                        return EFAULT;
+                    }
+                    r as i32
+                }
+                Err(_) => EIO,
+            }
+        }
+        CapObject::PipeRead(idx) => {
+            let n = len.min(4096) as usize;
+            if check_user_ptr(buf_ptr, n as u64).is_err() {
+                return EFAULT;
+            }
+            let mut kbuf = [0u8; 4096];
+            loop {
+                match pipe::pipe_read(idx as u32, &mut kbuf[..n]) {
+                    // POSIX pipe EOF: once every writer is closed, an empty
+                    // read completes with 0 rather than sleeping forever.
+                    Ok(0) if pipe::pipe_writers(idx as u32) == 0 => return 0,
+                    Ok(0) => {}
+                    Ok(r) => {
+                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                            return EFAULT;
+                        }
+                        return r as i32;
+                    }
+                    Err(_) => return EIO,
+                }
+                let pid = crate::sched::current_pid();
+                {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 2;
+                            t.ipc_wait_id = idx as u32;
+                            t.state = crate::process::ThreadState::Blocked;
+                        }
+                    }
+                }
+                if pipe::pipe_available(idx as u32) > 0 {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.state = crate::process::ThreadState::Runnable;
+                        }
+                    }
+                    continue;
+                }
+                block_and_restart_syscall();
+            }
+        }
+
+        CapObject::PipeWrite(_) => EBADF,
+        CapObject::TimerFd(idx) => {
+            if check_user_ptr(buf_ptr, len as u64).is_err() {
+            // timerfd read: 閺堫亜鍩岄張鐔兼▎婵夌偛鍩?deadline 閸氬酣鍣搁弨鐐拱 syscall;disarm 閸氬氦绻戦崶?0 (EOF)閵?
+                return EFAULT;
+            }
+            let idx = idx as usize;
+            let now = crate::time::now_ns();
+            if crate::timerfd::timerfd_readable(idx, now) {
+                return match crate::timerfd::timerfd_check_and_take(idx, now) {
+                    Ok(n) if n > 0 => {
+                        let val = n as u64;
+                        unsafe {
+                            if copy_to_user(buf_ptr, &val.to_ne_bytes()).is_err() {
+                                return EFAULT;
+                            }
+                        }
+                        8
+                    }
+                    Ok(_) => 0,
+                    Err(e) => e,
+                };
+            }
+            if let Ok(deadline) = crate::timerfd::timerfd_deadline(idx) {
+            // 閺堫亜鍩岄張鐕傜窗閻€冲煂 next_deadline閿涘澅imer 閸棗鏁滈柋鎺炵礆閸氬酣鍣搁弨?syscall閿涘苯鐪鹃弮璺哄讲鐠囪鍨潻鏂挎礀閵?
+                if deadline > 0 {
+                    crate::syscall::sys_time::sleep_until_deadline(deadline, 0);
+                    return block_and_restart_syscall();
+                }
+            }
+            // 閺?armed閿涘潐isarm / 閸掓繂顫愰悩鑸碘偓渚婄礆閿涙OF
+            0
+        }
+        CapObject::PtyMaster(idx) => {
+            let n = len.min(4096) as usize;
+            if check_user_ptr(buf_ptr, n as u64).is_err() {
+                return EFAULT;
+            }
+            let mut kbuf = [0u8; 4096];
+            loop {
+                match crate::pty::pty_read_master(idx as usize, &mut kbuf[..n]) {
+                    Ok(0) if crate::pty::pty_slave_refs(idx as usize) == 0 => return 0, // EOF
+                    Ok(0) => {}
+                    Ok(r) => {
+                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                            return EFAULT;
+                        }
+                        return r as i32;
+                    }
+                    Err(crate::pty::PtyError::WouldBlock) => {}
+                    Err(_) => return EIO,
+                }
+                let pid = crate::sched::current_pid();
+                // 缁岃桨绗栭張?EOF閿涙碍鏁為崘?port waiter閿涘潣ind=2閿涘鎮楅梼璇差敚閿涙稑鍟撶粩?                // port_stream_write 閻?wake_port_waiters 缁墽鈥橀崬銈夊晪閺堫剛鍤庣粙瀣ㄢ偓?
+                let port_id = crate::pty::pty_master_rx_port(idx as usize);
+                {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 2;
+                            crate::println!("[read] pty waiter pid={} tid={} port={}", pid, crate::sched::current_tid(), port_id);
+                            t.ipc_wait_id = port_id;
+                            t.state = crate::process::ThreadState::Blocked;
+                        }
+                    }
+                }
+                if crate::pty::pty_master_available(idx as usize) > 0 {
+                // 閸欏本顥呴敍姘暈閸愬奔绗岄梼璇差敚娑斿妫块弫鐗堝祦閸欘垵鍏樺鎻掑煂鏉堟拝绱欓崘娆戭伂瀹歌尪绐囨潻?wake閿?
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.state = crate::process::ThreadState::Runnable;
+                        }
+                    }
+                    continue;
+                }
+                let r = block_and_restart_syscall();
+                if r < 0 {
+                    return r; // EINTR閿涘牅淇婇崣閿嬪ⅵ閺?read閿涘奔姘︽禒?-4 缂佹瑧鏁ら幋閿嬧偓渚婄礆
+                }
+            }
+        }
+
+        CapObject::PtySlave(idx) => {
+            let n = len.min(4096) as usize;
+            if check_user_ptr(buf_ptr, n as u64).is_err() {
+                return EFAULT;
+            }
+            let mut kbuf = [0u8; 4096];
+            loop {
+                match crate::pty::pty_read_slave(idx as usize, &mut kbuf[..n]) {
+                    Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => return 0, // EOF
+                    Ok(0) => {}
+                    Ok(r) => {
+                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                            return EFAULT;
+                        }
+                        return r as i32;
+                    }
+                    Err(crate::pty::PtyError::WouldBlock) => {}
+                    Err(_) => return EIO,
+                }
+                let pid = crate::sched::current_pid();
+                let port_id = crate::pty::pty_slave_rx_port(idx as usize);
+                {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 2;
+                            t.ipc_wait_id = port_id;
+                            t.state = crate::process::ThreadState::Blocked;
+                        }
+                    }
+                }
+                if crate::pty::pty_slave_available(idx as usize) > 0 {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.state = crate::process::ThreadState::Runnable;
+                        }
+                    }
+                    continue;
+                }
+                let r = block_and_restart_syscall();
+                if r < 0 {
+                    return r; // EINTR閿涘牅淇婇崣閿嬪ⅵ閺?read閿涘奔姘︽禒?-4 缂佹瑧鏁ら幋閿嬧偓渚婄礆
+                }
+            }
+        }
+        _ => EBADF,
+    }
+}
+
+pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let slot = current_proc_slot();
+    let entry = fd_entry(slot, fd as usize);
+    if entry.is_free() {
+        return EBADF;
+    }
+    match entry.object {
+        CapObject::None => EBADF,
+        CapObject::Stdout | CapObject::Stderr => {
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+                return EFAULT;
+            }
+            match core::str::from_utf8(&kbuf[..n]) {
+                Ok(s) => {
+                    for ch in s.chars() {
+                        crate::print!("{}", ch);
+                    }
+                }
+                Err(_) => {
+                    for b in &kbuf[..n] {
+                        crate::print!("{:02x}", b);
+                    }
+                }
+            }
+            n as i32
+        }
+        CapObject::Stdin => EBADF,
+        CapObject::File(vfd) => {
+            if vfd < 0 {
+                return EBADF;
+            }
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+                return EFAULT;
+            }
+            match vfs::write(vfd as usize, &kbuf[..n]) {
+                Ok(r) => {
+                    r as i32
+                }
+                Err(_) => EIO,
+            }
+        }
+        CapObject::PipeWrite(idx) => {
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+                return EFAULT;
+            }
+            match pipe::pipe_write(idx as u32, &kbuf[..n]) {
+                Ok(r) => r as i32,
+                Err(_) => EPIPE,
+            }
+        }
+        CapObject::PipeRead(_) => EBADF,
+        CapObject::PtyMaster(idx) => {
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+                return EFAULT;
+            }
+            match crate::pty::pty_write_master(idx as usize, &kbuf[..n]) {
+                Ok(r) => r as i32,
+                Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(_) => EIO,
+            }
+        }
+        CapObject::PtySlave(idx) => {
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+                return EFAULT;
+            }
+            match crate::pty::pty_write_slave(idx as usize, &kbuf[..n]) {
+                Ok(r) => r as i32,
+                Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(_) => EIO,
+            }
+        }
+        _ => EBADF,
+    }
+}
+
+pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    let path = str_from_buf(&pbuf);
+
+
+
+    let mut vfs_flags: u8 = 0;
+    match flags & 0x0003 {
+        0 => vfs_flags |= O_RDONLY,
+        1 => vfs_flags |= O_WRONLY,
+        2 => vfs_flags |= O_RDWR,
+        _ => return EINVAL,
+    }
+    if flags & 0x0040 != 0 {
+        vfs_flags |= O_CREAT;
+    }
+    if flags & 0x0080 != 0 {
+        vfs_flags |= vfs::O_EXCL;
+    }
+    if flags & 0x0200 != 0 {
+        vfs_flags |= O_TRUNC;
+    }
+    if flags & 0x0400 != 0 {
+        vfs_flags |= O_APPEND;
+    }
+
+    // 閸愬懏鐗?VFS 瀹告彃浜ゆ惔鏇犘╅梽?/dev 濮掑倸搴烽敍姝眛y slave 閻?POSIX 閸忕厧顔愮仦鍌︾礄forma-libc
+
+    // pty slave 设备节点：/dev/pts/N（严格形态，内核 pty 池）。
+    // slave 端以 O_RDWR 打开；unlockpt 前 locked 拒绝（EACCES）。
+    if path.starts_with("/dev/pts") {
+    }
+    if let Some(idx) = crate::pty::pty_parse_pts(path) {
+        // 记录前台 pid（login exec sh 后 pid 不变）：信号字符 kill 目标。
+        let opener = crate::sched::current_pid();
+        match crate::pty::pty_slave_open(idx, opener) {
+            Ok(()) => {}
+            Err(e) => {
+                return EACCES;
+            }
+        }
+        let slot = current_proc_slot();
+        let userfd = match alloc_fd(slot) {
+            Some(f) => f,
+            None => {
+                crate::pty::pty_close_slave(idx);
+                return EMFILE;
+            }
+        };
+        set_fd_entry(
+            slot,
+            userfd,
+            CapEntry {
+                object: CapObject::PtySlave(idx),
+                rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+            },
+        );
+        return userfd as i32;
+    }
+
+    let vfs_fd = match vfs::open(path, vfs_flags) {
+    // 閻?open()閿涘瀚ら幋?"/dev/pts/N" 楠炴儼娴嗙拫?SYS_PTY_OPEN_SLAVE(372)閵?
+        Ok(f) => f,
+        Err(e) => {
+            return map_vfs_errno(e);
+        }
+    };
+    let slot = current_proc_slot();
+    let userfd = match alloc_fd(slot) {
+        Some(f) => f,
+        None => {
+            let _ = vfs::close(vfs_fd);
+            return EMFILE;
+        }
+    };
+    set_fd_entry(
+        slot,
+        userfd,
+        CapEntry {
+            object: CapObject::File(vfs_fd as i32),
+            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+        },
+    );
+    userfd as i32
+}
+
+pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
+    if dirfd == -100 {
+        return sys_open(path_ptr, flags);
+    } // AT_FDCWD
+    if dirfd < 0 || fd_entry(current_proc_slot(), dirfd as usize).is_free() {
+        return EBADF;
+    }
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    let mut vfs_flags = 0u8;
+    match flags & 3 {
+        0 => vfs_flags |= O_RDONLY,
+        1 => vfs_flags |= O_WRONLY,
+        2 => vfs_flags |= O_RDWR,
+        _ => return EINVAL,
+    }
+    if flags & 0x40 != 0 {
+        vfs_flags |= O_CREAT;
+    }
+    if flags & 0x80 != 0 {
+        vfs_flags |= vfs::O_EXCL;
+    }
+    if flags & 0x200 != 0 {
+        vfs_flags |= O_TRUNC;
+    }
+    if flags & 0x400 != 0 {
+        vfs_flags |= O_APPEND;
+    }
+    let slot = current_proc_slot();
+    let entry = fd_entry(slot, dirfd as usize);
+    let dir_vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    let vfs_fd = match vfs::open_at(dir_vfd as usize, str_from_buf(&pbuf), vfs_flags) {
+        Ok(fd) => fd,
+        Err(e) => return map_vfs_errno(e),
+    };
+    let userfd = match alloc_fd(slot) {
+        Some(fd) => fd,
+        None => {
+            let _ = vfs::close(vfs_fd);
+            return EMFILE;
+        }
+    };
+    set_fd_entry(
+        slot,
+        userfd,
+        CapEntry {
+            object: CapObject::File(vfs_fd as i32),
+            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+        },
+    );
+    userfd as i32
+}
+
+pub(super) fn sys_close(fd: u32) -> i32 {
+    let slot = current_proc_slot();
+    let entry = fd_entry(slot, fd as usize);
+    let obj_desc = match &entry.object {
+        CapObject::None => 0u32,
+        CapObject::File(v) => { if *v >= 0 { 1u32 } else { 2u32 } }
+        CapObject::Stdin | CapObject::Stdout | CapObject::Stderr => 3u32,
+        _ => 4u32,
+    };
+    match entry.object {
+        CapObject::None => return EBADF,
+        CapObject::Stdin | CapObject::Stdout | CapObject::Stderr => {}
+        CapObject::File(vfd) => {
+            if vfd >= 0 {
+                let _ = vfs::close(vfd as usize);
+            }
+        }
+        CapObject::PipeRead(idx) => pipe::pipe_close_read(idx as u32),
+        CapObject::PipeWrite(idx) => pipe::pipe_close_write(idx as u32),
+        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize),
+        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize),
+        CapObject::PortSend(id) => crate::ipc_port::port_close_send(id),
+        CapObject::PortRecv(id) => {
+            crate::ipc_port::port_close_recv(id);
+            crate::ipc_port::port_close_send(id);
+        }
+        CapObject::Signal(id) => crate::ipc_signal::signal_close(id),
+        CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(id),
+        CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
+        CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(idx as usize),
+    }
+    set_fd_entry(slot, fd as usize, CapEntry::free());
+    0
+}
+
+pub(super) fn sys_creat(path_ptr: u64) -> i32 {
+    sys_open(path_ptr, 0x0041) // O_WRONLY | O_CREAT
+}
+
+pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    crate::idt::serial_hex_line("[D] unlink pid=", crate::sched::current_pid() as u64);
+    crate::idt::serial_line("[D] unlink path=");
+    let plen = pbuf.iter().position(|&b| b == 0).unwrap_or(0);
+    if plen > 0 {
+        crate::idt::serial_write(core::str::from_utf8(&pbuf[..plen]).unwrap_or("?"));
+    }
+    crate::idt::serial_line("");
+    match vfs::unlink(str_from_buf(&pbuf)) {
+        Ok(_) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_chdir(path_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    match vfs::chdir(str_from_buf(&pbuf)) {
+        Ok(_) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_fchdir(fd: u32) -> i32 {
+    let slot = current_proc_slot();
+    let entry = fd_entry(slot, fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    if !vfs::fd_is_dir(vfd as usize) {
+        return ENOTDIR;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match vfs::fd_path(vfd as usize, &mut path) {
+        Ok(len) => len,
+        Err(err) => return map_vfs_errno(err),
+    };
+    let path = match core::str::from_utf8(&path[..len]) {
+        Ok(path) => path,
+        Err(_) => return EINVAL,
+    };
+    vfs::chdir(path).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_mknod(path_ptr: u64, _mode: u32) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    let path = str_from_buf(&pbuf);
+    let vfs_fd = match vfs::open(path, O_WRONLY | O_CREAT) {
+        Ok(f) => f,
+        Err(_) => return EIO,
+    };
+    let _ = vfs::close(vfs_fd);
+    0
+}
+
+pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i32 {
+    crate::idt::serial_hex_line("[D] rename pid=", crate::sched::current_pid() as u64);
+    let mut ob = [0u8; 256];
+    let mut nb = [0u8; 256];
+    if unsafe { copy_user_str(old_ptr, &mut ob) }.is_err() {
+        return EFAULT;
+    }
+    if unsafe { copy_user_str(new_ptr, &mut nb) }.is_err() {
+        return EFAULT;
+    }
+    match vfs::rename(str_from_buf(&ob), str_from_buf(&nb)) {
+        Ok(_) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
+    if mode & !0o7777 != 0 {
+        return EINVAL;
+    }
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    let path = str_from_buf(&pbuf);
+    match vfs::mkdir(path) {
+        Ok(_) => {
+            let actual = (mode as u16 & 0o7777) & !crate::security::current().umask;
+            vfs::chmod(path, actual).map_or_else(map_vfs_errno, |_| 0)
+        }
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_rmdir(path_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    match vfs::rmdir(str_from_buf(&pbuf)) {
+        Ok(_) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_getcwd(buf_ptr: u64, size: u32) -> i32 {
+    if size == 0 {
+        return EINVAL;
+    }
+    if check_user_ptr(buf_ptr, size as u64).is_err() {
+        return EFAULT;
+    }
+    let cwd_data = vfs::getcwd();
+    let cwd = cwd_data.as_str();
+    let bytes = cwd.as_bytes();
+    let len = bytes.len().min((size as usize).saturating_sub(1));
+    unsafe {
+        if copy_to_user(buf_ptr, &bytes[..len]).is_err() {
+            return EFAULT;
+        }
+        if copy_to_user(buf_ptr + len as u64, b"\0").is_err() {
+            return EFAULT;
+        }
+    }
+    len as i32
+}
+
+pub(super) fn sys_rtc_read(buf_ptr: u64, buf_len: u32) -> i32 {
+    const RTC_STR_LEN: usize = 20; // "YYYY-MM-DD HH:MM:SS\n"
+    if buf_len < RTC_STR_LEN as u32 {
+        return EINVAL;
+    }
+    if check_user_ptr(buf_ptr, buf_len as u64).is_err() {
+        return EFAULT;
+    }
+
+    let dt = crate::time::DateTime::read();
+
+    let mut out = [0u8; RTC_STR_LEN];
+    fn write_u16(buf: &mut [u8], pos: usize, v: u16, digits: usize) {
+        let mut tmp = [b'0'; 4];
+        let mut n = v;
+        for i in (0..digits).rev() {
+            tmp[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        buf[pos..pos + digits].copy_from_slice(&tmp[..digits]);
+    }
+    fn write_u8_2(buf: &mut [u8], pos: usize, v: u8) {
+        buf[pos] = b'0' + (v / 10);
+        buf[pos + 1] = b'0' + (v % 10);
+    }
+    write_u16(&mut out, 0, dt.year, 4);
+    out[4] = b'-';
+    write_u8_2(&mut out, 5, dt.month);
+    out[7] = b'-';
+    write_u8_2(&mut out, 8, dt.day);
+    out[10] = b' ';
+    write_u8_2(&mut out, 11, dt.hour);
+    out[13] = b':';
+    write_u8_2(&mut out, 14, dt.minute);
+    out[16] = b':';
+    write_u8_2(&mut out, 17, dt.second);
+    out[19] = b'\n';
+
+    unsafe {
+        if copy_to_user(buf_ptr, &out).is_err() {
+            return EFAULT;
+        }
+    }
+    RTC_STR_LEN as i32
+}
+
+/// Stable user-facing metadata layout: size:u64, is_dir:u32, ctime:u64,
+/// mtime:u64, uid:u32, gid:u32, mode:u32.
+fn copy_stat(out_ptr: u64, stat: vfs::Stat) -> i32 {
+    if check_user_ptr(out_ptr, 40).is_err() {
+        return EFAULT;
+    }
+    let mut out = [0u8; 40];
+    out[0..8].copy_from_slice(&stat.size.to_le_bytes());
+    out[8..12].copy_from_slice(&(stat.is_dir as u32).to_le_bytes());
+    out[12..20].copy_from_slice(&stat.ctime.to_le_bytes());
+    out[20..28].copy_from_slice(&stat.mtime.to_le_bytes());
+    out[28..32].copy_from_slice(&stat.uid.to_le_bytes());
+    out[32..36].copy_from_slice(&(stat.gid as u32).to_le_bytes());
+    out[36..40].copy_from_slice(&(stat.mode as u32).to_le_bytes());
+    unsafe {
+        if copy_to_user(out_ptr, &out).is_err() {
+            return EFAULT;
+        }
+    }
+    0
+}
+
+pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    match vfs::stat(str_from_buf(&pbuf)) {
+        Ok(stat) => copy_stat(out_ptr, stat),
+        Err(vfs::Errno::ENOENT) => ENOENT,
+        Err(vfs::Errno::ENOTDIR) => ENOTDIR,
+        Err(_) => EIO,
+    }
+}
+
+pub(super) fn sys_stat_meta(path_ptr: u64, out_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    let sp = str_from_buf(&pbuf);
+    match vfs::stat(sp) {
+        Ok(stat) => copy_meta(out_ptr, stat),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    match vfs::fstat(vfd as usize) {
+        Ok(stat) => copy_stat(out_ptr, stat),
+        Err(vfs::Errno::ENOENT) => ENOENT,
+        Err(_) => EIO,
+    }
+}
+
+pub(super) fn sys_fstat_meta(fd: u32, out_ptr: u64) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    match vfs::fstat(vfd as usize) {
+        Ok(stat) => copy_meta(out_ptr, stat),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
+    if mode > 0o7777 {
+        return EINVAL;
+    }
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    vfs::chmod(str_from_buf(&pbuf), mode as u16).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    // Keep the two transformation buffers below within the 16 KiB kernel
+    // stack. Userspace may call repeatedly until the directory is exhausted.
+    let n = len.min(1024) as usize;
+    if n == 0 {
+        return 0;
+    }
+    if check_user_ptr(buf_ptr, n as u64).is_err() {
+        return EFAULT;
+    }
+    let mut kbuf = [0u8; 1024];
+    match vfs::readdir_fd_typed(vfd as usize, &mut kbuf[..n]) {
+        Ok((written, emitted)) => {
+            // Linux dirent64 ABI: ino(u64), off(i64), reclen(u16), type(u8), name(nul).
+            let mut out = [0u8; 1024];
+            let mut src = 0usize;
+            let mut dst = 0usize;
+            let mut entry_index = 0u64;
+            let mut serialized = 0usize;
+            while src < written {
+                let dtype = kbuf[src];
+                src += 1;
+                let end = kbuf[src..written]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|i| src + i)
+                    .unwrap_or(written);
+                let name = &kbuf[src..end];
+                src = end.saturating_add(1);
+                if name.is_empty() {
+                    continue;
+                }
+                let raw = 19 + name.len() + 1;
+                let reclen = (raw + 7) & !7;
+                if dst + reclen > n {
+                    break;
+                }
+                let is_dir = dtype == 4;
+                out[dst + 8..dst + 16].copy_from_slice(&(entry_index + 1).to_le_bytes());
+                out[dst + 16..dst + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                out[dst + 18] = if is_dir { 4 } else { 8 };
+                out[dst + 19..dst + 19 + name.len()].copy_from_slice(name);
+                dst += reclen;
+                entry_index += 1;
+                serialized += 1;
+            }
+            // `readdir_fd` advances the VFS offset for every flat entry it
+            // supplied.  A small user dirent buffer may hold only a prefix;
+            // restore the unencoded suffix so a later getdents64 call sees it.
+            if serialized < emitted {
+                let _ = vfs::rewind_readdir_fd(vfd as usize, emitted - serialized);
+            }
+            unsafe {
+                if copy_to_user(buf_ptr, &out[..dst]).is_err() {
+                    return EFAULT;
+                }
+            }
+            dst as i32
+        }
+        Err(vfs::Errno::ENOENT) => ENOENT,
+        Err(vfs::Errno::ENOTDIR) => ENOTDIR,
+        Err(_) => EIO,
+    }
+}
+
+/// SYS_PTY_ALLOC(370): 分配一个 pty，创建 master fd，并把 slave 路径
+/// （"/dev/pts/N"）写入用户缓冲。返回 master fd（O_RDWR 语义）。
+pub(super) fn sys_pty_alloc(path_ptr: u64, max_len: u32, flags: u32) -> i32 {
+    let slot = current_proc_slot();
+    let pid = crate::sched::current_pid();
+    let idx = match crate::pty::pty_alloc(pid, flags & 1 != 0) {
+        Ok(i) => i,
+        // 控制台槽位 0 被 tty 占用 = 双 tty 防呆 → EBUSY；池满 → ENOSPC
+        Err(_) if flags & 1 != 0 => return EBUSY,
+        Err(_) => return ENOSPC,
+    };
+    let userfd = match alloc_fd(slot) {
+        Some(f) => f,
+        None => {
+            crate::pty::pty_abort(idx);
+            return EMFILE;
+        }
+    };
+    if max_len == 0 || max_len > 64 {
+        crate::pty::pty_abort(idx);
+        return EINVAL;
+    }
+    let mut path = [0u8; 64];
+    let n = crate::pty::pty_slave_path(idx, &mut path);
+    if (n as u32) > max_len {
+        crate::pty::pty_abort(idx);
+        return EINVAL;
+    }
+    unsafe {
+        if copy_to_user(path_ptr, &path[..n]).is_err() {
+            crate::pty::pty_abort(idx);
+            return EFAULT;
+        }
+    }
+    set_fd_entry(
+        slot,
+        userfd,
+        CapEntry {
+            object: CapObject::PtyMaster(idx),
+            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+        },
+    );
+    userfd as i32
+}
+
+/// SYS_PTY_QUERY(371): 枚举 pty 槽位状态（tty 崩溃恢复对齐池表）。
+/// 每槽 20B：used u32, gen u32, owner u32, master_refs u32, slave_refs u32。
+/// 返回写入字节数；buffer 不足截断。
+pub(super) fn sys_pty_query(buf_ptr: u64, max_len: u32, _flags: u32) -> i32 {
+    if max_len == 0 || max_len > 4096 {
+        return EINVAL;
+    }
+    let mut buf = [0u8; 4096];
+    let n = crate::pty::pty_query(&mut buf[..max_len as usize]);
+    unsafe {
+        if copy_to_user(buf_ptr, &buf[..n]).is_err() {
+            return EFAULT;
+        }
+    }
+    n as i32
+}
+
+/// SYS_PTY_OPEN_SLAVE(372): 打开 pty slave 端。
+/// 经 VFS 兼容层 /dev 前缀（POSIX 兼容），forma-libc open()
+/// 解析 "/dev/pts/N" 后把 N 经本 syscall 打开 slave 端。
+/// 槽位被锁（OCSPTLCK）时返回 EACCES；不存在返回 ENOENT。
+pub(super) fn sys_pty_open_slave(idx: u32, _flags: u32) -> i32 {
+    let slot = current_proc_slot();
+    let opener = crate::sched::current_pid();
+    let r = crate::pty::pty_slave_open(idx as usize, opener);
+    match r {
+        Ok(()) => {}
+        Err(e) => {
+            match e {
+                crate::pty::PtyError::Locked => return EACCES,
+                _ => return ENOENT,
+            }
+        }
+    }
+    let userfd = match alloc_fd(slot) {
+        Some(f) => f,
+        None => {
+            crate::pty::pty_close_slave(idx as usize);
+            return EMFILE;
+        }
+    };
+    set_fd_entry(
+        slot,
+        userfd,
+        CapEntry {
+            object: CapObject::PtySlave(idx as usize),
+            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+        },
+    );
+    userfd as i32
+}

@@ -1,0 +1,27 @@
+[package]
+name = "libc"
+version = "0.2.185"
+edition = "2021"
+description = "FormaOS libc (official libc declarations + shared runtime library)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "libc"
+crate-type = ["rlib"]
+
+[features]
+align = []
+const-extern-fn = []
+default = []
+extra_traits = []
+rustc-dep-of-std = ["align", "rustc-std-workspace-core"]
+std = []
+use_std = ["std"]
+
+[dependencies]
+rustc-std-workspace-core = { version = "1.0", optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

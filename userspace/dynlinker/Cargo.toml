@@ -1,0 +1,13 @@
+[package]
+name = "dynlinker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+libos = { path = "libos" }
+
+[[bin]]
+name = "dynlinker"
+path = "src/main.rs"
+

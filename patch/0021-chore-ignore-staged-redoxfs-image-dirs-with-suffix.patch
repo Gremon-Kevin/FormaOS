@@ -1,0 +1,21 @@
+From 988edb7b21350237db834c8f901b49a540f63001 Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Wed, 9 Sep 2026 00:34:06 +0800
+Subject: [PATCH 21/23] chore: ignore staged redoxfs image dirs with suffix
+
+---
+ .gitignore | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/.gitignore b/.gitignore
+index f00e522..28d3940 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,3 +29,4 @@
+ shot*.png
+ diag*.png
+ screen.png
++/boot/.redoxfs-image-*/
+-- 
+2.34.1
+

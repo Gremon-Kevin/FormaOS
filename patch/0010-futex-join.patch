@@ -1,0 +1,59 @@
+From 438252a32aeccae483216bd7bd4b038ef4660e7d Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Sun, 6 Sep 2026 02:18:21 +0800
+Subject: [PATCH 10/23] =?UTF-8?q?=E4=BF=AE=E5=A4=8D=20futex=20=E5=94=A4?=
+ =?UTF-8?q?=E9=86=92=E4=B8=8D=E5=85=A5=E9=98=9F=EF=BC=9A=E8=B7=A8=E6=A0=B8?=
+ =?UTF-8?q?=20join=20=E6=B0=B8=E4=B9=85=E6=8C=82=E8=B5=B7?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+sys_futex 的 FUTEX_WAKE/REQUEUE 只把 Blocked 线程置 Runnable，不
+入 runqueue、不发跨核 IPI。next_runnable() 是纯 runqueue dequeue，
+单核下同核 schedule 碰巧自愈；多核下唤醒者（AP）与被唤醒者（BSP）
+异核时，目标核在 idle sti;hlt 无人打断，join 永久等待（lockstress
+8 线程、schedstress 48 线程全部挂死）。
+
+修复：唤醒时与 wake_thread 一致——按 last_cpu 入队 + 跨核 IPI。
+---
+ src/subsystem/syscall/syscall.rs | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/subsystem/syscall/syscall.rs b/src/subsystem/syscall/syscall.rs
+index 5f8e3a9..c7a2bbf 100644
+--- a/src/subsystem/syscall/syscall.rs
++++ b/src/subsystem/syscall/syscall.rs
+@@ -499,6 +499,16 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2:
+                         thread.futex_addr = 0;
+                         thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
+                         thread.state = process::ThreadState::Runnable;
++                        // P4.5 修复：唤醒必须入队目标核 + 跨核 IPI（与
++                        // wake_thread 一致）。next_runnable() 是纯 runqueue
++                        // dequeue，只置 Runnable 不入队则永远不被调度；
++                        // 唤醒者与被唤醒者异核时，目标核 idle hlt 也无人打断。
++                        let prio = thread.priority.saturating_add(thread.prio_boost);
++                        let target_cpu = thread.last_cpu as u32;
++                        crate::sched::rq_enqueue_on(target_cpu, pid, thread.tid, prio);
++                        if target_cpu != crate::percpu::cpu_id() {
++                            crate::apic::send_ipi(target_cpu as u8);
++                        }
+                         woken += 1;
+                     }
+                 }
+@@ -525,6 +535,13 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2:
+                         thread.futex_addr = 0;
+                         thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
+                         thread.state = process::ThreadState::Runnable;
++                        // P4.5 修复：与 FUTEX_WAKE 一致，入队目标核 + 跨核 IPI。
++                        let prio = thread.priority.saturating_add(thread.prio_boost);
++                        let target_cpu = thread.last_cpu as u32;
++                        crate::sched::rq_enqueue_on(target_cpu, pid, thread.tid, prio);
++                        if target_cpu != crate::percpu::cpu_id() {
++                            crate::apic::send_ipi(target_cpu as u8);
++                        }
+                         woken += 1;
+                     } else if moved < requeue_count {
+                         thread.futex_addr = addr2;
+-- 
+2.34.1
+

@@ -1,0 +1,23 @@
+[package]
+name = "dynlarge"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+libos = { path = "../libos" }
+
+[[bin]]
+name = "dynlargeimage"
+path = "src/large_image.rs"
+
+[[bin]]
+name = "dynlargesymbols"
+path = "src/large_symbols.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[workspace]

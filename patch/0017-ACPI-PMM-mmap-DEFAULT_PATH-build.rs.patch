@@ -1,0 +1,134 @@
+From 40b19fa86c90c9471d05eeda4a800f38481ed61c Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Tue, 8 Sep 2026 20:45:54 +0800
+Subject: [PATCH 17/23] =?UTF-8?q?=E4=BF=AE=E5=A4=8D:=20ACPI=20=E8=A7=A3?=
+ =?UTF-8?q?=E6=9E=90=E7=A7=BB=E8=87=B3=20PMM=20=E5=B0=B1=E7=BB=AA=E4=B9=8B?=
+ =?UTF-8?q?=E5=90=8E=20+=20mmap=20=E5=A4=B1=E8=B4=A5=E8=AF=8A=E6=96=AD=20+?=
+ =?UTF-8?q?=20DEFAULT=5FPATH=20=E5=8E=BB=20build.rs=20=E4=BE=9D=E8=B5=96?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- main.rs: acpi::init 原在 pmm::init 之前；-m 2048M 时 ACPI 表位于
+  identity 1 GiB 之上，map_table_region 需要 PMM 分配页表页而 PMM 未
+  初始化 -> 'out of low memory for physical-map page tables' panic。
+  现移到 enable_high_memory/GOP 之后、SMP 之前。
+- sys_mm.rs: mmap 匿名路径失败时打印 [MMAP] fail: entropy/no-hole/
+  reserve 诊断，定位用户态堆初始化 mmap 失败（[oom]）的具体环节。
+- process_types.rs: DEFAULT_PATH 改为直接常量（原 build.rs 从
+  image_config.json 生成 image_defaults.rs，本沙箱 build-script 无法
+  执行且 OUT_DIR hash 不稳定）
+---
+ src/main.rs                            | 31 ++++++++++++++------------
+ src/subsystem/process/process_types.rs |  5 ++++-
+ src/subsystem/syscall/sys_mm.rs        | 15 +++++++++++--
+ 3 files changed, 34 insertions(+), 17 deletions(-)
+
+diff --git a/src/main.rs b/src/main.rs
+index cf42c31..c4a3b6c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -288,20 +288,6 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
+     let dt = time::DateTime::read();
+     dt.print();
+ 
+-    print!("[BOOT] ACPI... ");
+-    let acpi_rsdp = if !info.is_null() && unsafe { (*info).is_valid() } {
+-        let boot_info = unsafe { &*info };
+-        if boot_info.loader_flags & boot_info::BOOT_INFO_ACPI_VALID != 0 {
+-            Some(boot_info.acpi_rsdp)
+-        } else {
+-            None
+-        }
+-    } else {
+-        None
+-    };
+-    acpi::init(acpi_rsdp);
+-    idt::serial_line("[BOOT] ACPI initialized");
+-
+     print!("[BOOT] PMM... ");
+     if info.is_null() || !unsafe { (*info).is_valid() } {
+         if !info.is_null() {
+@@ -332,6 +318,23 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
+         idt::serial_line("[BOOT] GOP console enabled");
+     }
+ 
++    // ACPI 表访问在表地址高于 bootstrap identity 1 GiB 时（如 -m 2048M，
++    // RSDP/DSDT 落在内存顶附近）需要经稀疏物理映射分配页表页，必须在
++    // PMM 就绪（含高内存 region）之后再解析。
++    print!("[BOOT] ACPI... ");
++    let acpi_rsdp = if !info.is_null() && unsafe { (*info).is_valid() } {
++        let boot_info = unsafe { &*info };
++        if boot_info.loader_flags & boot_info::BOOT_INFO_ACPI_VALID != 0 {
++            Some(boot_info.acpi_rsdp)
++        } else {
++            None
++        }
++    } else {
++        None
++    };
++    acpi::init(acpi_rsdp);
++    idt::serial_line("[BOOT] ACPI initialized");
++
+     // SMP: 启用 BSP 的 LAPIC，再 INIT-SIPI-SIPI 启动并 park 所有 AP 核。
+     // 必须在页表就绪(vmm::init)之后、进入 /bin/init(下方 enter_user 不返回)之前。
+     print!("[BOOT] SMP... ");
+diff --git a/src/subsystem/process/process_types.rs b/src/subsystem/process/process_types.rs
+index 8c5a8f4..377c27e 100644
+--- a/src/subsystem/process/process_types.rs
++++ b/src/subsystem/process/process_types.rs
+@@ -6,7 +6,10 @@ use crate::vmm::{Vma, VmaKind};
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicU32, Ordering};
+ 
+-include!(concat!(env!("OUT_DIR"), "/image_defaults.rs"));
++// DEFAULT_PATH 原由 build.rs 从 boot/image_config.json 的 variables.PATH 生成
++// 并写入 OUT_DIR/image_defaults.rs。build-script 在本沙箱无法以宿主身份执行
++// 且 OUT_DIR hash 不稳定，改为直接常量，取值与 image_config.json 保持一致。
++pub const DEFAULT_PATH: &[u8] = b"/Apps/system/coreutils:/System/bin";
+ 
+ // -----------------------------------------------------------------------
+ // Limits
+diff --git a/src/subsystem/syscall/sys_mm.rs b/src/subsystem/syscall/sys_mm.rs
+index a48b29d..ae5943c 100644
+--- a/src/subsystem/syscall/sys_mm.rs
++++ b/src/subsystem/syscall/sys_mm.rs
+@@ -36,7 +36,13 @@ fn find_non_stack_range(proc: &process::Process, pages: usize) -> Option<u64> {
+         return None;
+     }
+     let slots = (span_room - bytes) / pmm::PAGE_SIZE as u64 + 1;
+-    let seed = crate::entropy::next_u64()?;
++    let seed = match crate::entropy::next_u64() {
++        Some(s) => s,
++        None => {
++            crate::idt::serial_line("[MMAP] fail: entropy unavailable");
++            return None;
++        }
++    };
+     let mut cursor = floor + (seed % slots) * pmm::PAGE_SIZE as u64;
+     let mut wraps = 0u32;
+     // 最多合并区间数+2 轮探测；回绕一次后仍无空洞则放弃。
+@@ -173,7 +179,11 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
+         } else {
+             match find_non_stack_range(proc, pages) {
+                 Some(base) => base,
+-                None => return ENOMEM as i64,
++                None => {
++                    crate::idt::serial_hex_line("[MMAP] fail: no-hole pages=", pages as u64);
++                    crate::idt::serial_hex_line("[MMAP] fail: vmas=", proc.vmas.len() as u64);
++                    return ENOMEM as i64;
++                }
+             }
+         };
+         let end = match base.checked_add(span) {
+@@ -211,6 +221,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
+                 proc.mmap_brk = end;
+                 return base as i64;
+             }
++            crate::idt::serial_hex_line("[MMAP] fail: reserve base=", base);
+             return ENOMEM as i64;
+         }
+ 
+-- 
+2.34.1
+

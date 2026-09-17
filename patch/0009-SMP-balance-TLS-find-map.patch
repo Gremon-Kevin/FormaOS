@@ -1,0 +1,136 @@
+From 2621c224c42f2e7bd74b38c19c25fc845223ee7c Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Sun, 6 Sep 2026 01:23:38 +0800
+Subject: [PATCH 09/23] =?UTF-8?q?=E4=BF=AE=E5=A4=8D=20SMP=20=E5=B9=B6?=
+ =?UTF-8?q?=E5=8F=91=E7=BC=BA=E9=99=B7=EF=BC=9Abalance=20=E5=8F=AA?=
+ =?UTF-8?q?=E6=89=AB=E5=9C=A8=E7=BA=BF=E6=A0=B8=20+=20TLS=20=E5=88=86?=
+ =?UTF-8?q?=E9=85=8D=20find/map=20=E5=8E=9F=E5=AD=90=E5=8C=96?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+回归测试（schedstress 48 线程 / lockstress 8 线程，-smp 3）暴露两个缺陷：
+
+1) rq_enqueue_balance / steal_work 扫 0..64 全部核，未上线核（CPU 3..63）
+   队列 count=0 被当作最闲核，线程入队到永远不会被调度的核 → join 挂死、
+   程序回不到 shell。新增 smp::online_cpus()（AP_ONLINE_COUNT+1），
+   balance/steal 只扫在线核。
+
+2) clone_tls_template 的 find_random_free_user_range（查空闲区）与
+   map_user_pages（写入页表）是两个独立锁段：并发 spawn 时两个线程会在
+   对方 map 前查到同一空闲地址并各自 map 到相同虚拟地址 → 两线程
+   fs_base/TLS 相同，std CURRENT 残留 → 'current thread handle already
+   set during thread spawn' abort。find+map 合并进同一个
+   with_user_page_tables 锁段。
+
+完整构建通过（build-no-uutils EXIT=0）。
+---
+ src/core/arch/smp.rs              |  7 +++++++
+ src/core/scheduler/sched.rs       |  5 +++--
+ src/subsystem/syscall/sys_proc.rs | 35 +++++++++++++++++--------------
+ 3 files changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/src/core/arch/smp.rs b/src/core/arch/smp.rs
+index 3e6c3dd..97c549e 100644
+--- a/src/core/arch/smp.rs
++++ b/src/core/arch/smp.rs
+@@ -39,6 +39,13 @@ struct ApBootData {
+ // 在线计数与每核标志（AP 置位，BSP 忙等确认）。
+ static AP_ONLINE_COUNT: AtomicU32 = AtomicU32::new(0);
+ 
++/// 当前在线核总数（BSP + 已上线 AP）。负载均衡只应在在线核范围内
++/// 挑选目标——未上线的核队列为空但永远不会被调度（rq_enqueue_balance
++/// 曾把线程入队到 CPU 3..63 导致线程永久滞留）。
++pub fn online_cpus() -> u32 {
++    AP_ONLINE_COUNT.load(Ordering::SeqCst) + 1
++}
++
+ // -----------------------------------------------------------------------
+ // AP trampoline（16→32→64 位）。用 global_asm 编进内核，运行时 memcpy 到 0x8000。
+ // 全部地址以 TRAMPOLINE_PA=0x8000 为基绝对编码：
+diff --git a/src/core/scheduler/sched.rs b/src/core/scheduler/sched.rs
+index bea508a..8f73390 100644
+--- a/src/core/scheduler/sched.rs
++++ b/src/core/scheduler/sched.rs
+@@ -180,7 +180,8 @@ pub(crate) fn rq_enqueue_balance(pid: u32, tid: u32, prio: u8) -> u32 {
+     let me = crate::percpu::cpu_id();
+     let mut best = me;
+     let mut best_count = u32::MAX;
+-    for c in 0..RUNQ_CPUS as u32 {
++    // P4.5 修复：只扫在线核（0..online_cpus），未上线核永远无人调度。
++    for c in 0..crate::smp::online_cpus() {
+         let n = with_rq(c, |q| q.count);
+         if n < best_count {
+             best_count = n;
+@@ -1026,7 +1027,7 @@ fn steal_work() {
+     }
+     let mut best: Option<u32> = None;
+     let mut best_count = 0u32;
+-    for c in 0..RUNQ_CPUS as u32 {
++    for c in 0..crate::smp::online_cpus() {
+         if c == me {
+             continue;
+         }
+diff --git a/src/subsystem/syscall/sys_proc.rs b/src/subsystem/syscall/sys_proc.rs
+index 8e1e448..2db8946 100644
+--- a/src/subsystem/syscall/sys_proc.rs
++++ b/src/subsystem/syscall/sys_proc.rs
+@@ -579,20 +579,22 @@ fn clone_tls_template(pid: u32) -> Option<(alloc::vec::Vec<u64>, u64)> {
+     let mapping_start = {
+         let mut procs = process::table_locked();
+         let proc = procs.iter_mut().find(|proc| proc.pid == pid)?;
+-        let random = vmm::with_user_page_tables(|| {
+-            vmm::find_random_free_user_range(
++        // P4.5 修复：find + map 必须在同一个页表锁段内完成。分开拿锁时，
++        // 并发 spawn 的两个线程会在对方 map 之前查到同一个空闲区并各自
++        // map 到相同虚拟地址 → 两线程 TLS(fs_base) 相同，std 的 CURRENT
++        // TLS 残留 → "current thread handle already set" abort。
++        let base = vmm::with_user_page_tables(|| {
++            let random = vmm::find_random_free_user_range(
+                 &proc.page_dir,
+                 vmm::USER_BASE,
+                 pages,
+                 vmm::USER_MMAP_MAX,
+-            )
+-        })?;
+-        let span = (pages as u64).checked_mul(pmm::PAGE_SIZE as u64)?;
+-        let random_end = random.checked_add(span)?;
+-        let base = if !proc.overlaps_initial_stack(random, random_end) {
+-            random
+-        } else {
+-            vmm::with_user_page_tables(|| {
++            )?;
++            let span = (pages as u64).checked_mul(pmm::PAGE_SIZE as u64)?;
++            let random_end = random.checked_add(span)?;
++            let chosen = if !proc.overlaps_initial_stack(random, random_end) {
++                random
++            } else {
+                 vmm::find_free_user_range(
+                     &proc.page_dir,
+                     proc.user_stack_top,
+@@ -606,15 +608,16 @@ fn clone_tls_template(pid: u32) -> Option<(alloc::vec::Vec<u64>, u64)> {
+                         pages,
+                         proc.user_stack_guard,
+                     )
+-                })
+-            })?
+-        };
++                })?
++            };
++            if !vmm::map_user_pages(&proc.page_dir, chosen, pages) {
++                return None;
++            }
++            Some(chosen)
++        })?;
+         proc.mmap_brk = base.checked_add(pages as u64 * pmm::PAGE_SIZE as u64)?;
+         base
+     };
+-    if !vmm::with_user_page_tables(|| vmm::map_user_pages(&pd, mapping_start, pages)) {
+-        return None;
+-    }
+ 
+     let tls_start = mapping_start.checked_add(TLS_GROW_RESERVE)?;
+     let tcb = (tls_start as i128).checked_sub(min_offset as i128)? as u64;
+-- 
+2.34.1
+

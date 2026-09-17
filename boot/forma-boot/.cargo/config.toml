@@ -1,0 +1,10 @@
+# The UEFI target's core formatting code references half-float conversion
+# intrinsics. Keep those compiler-builtins enabled for direct Cargo builds as
+# well as builds orchestrated by the repository build script.
+
+[target.x86_64-unknown-uefi]
+rustflags = ["--cfg", "f16_enabled"]
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]

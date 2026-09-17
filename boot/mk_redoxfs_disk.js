@@ -1,0 +1,361 @@
+#!/usr/bin/env node
+'use strict';
+
+// Build a bootable FormaOS image whose root partition is RedoxFS.
+
+const cp = require('child_process');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.dirname(__dirname);
+const BOOT = __dirname;
+const CONFIG = JSON.parse(fs.readFileSync(path.join(BOOT, 'image_config.json'), 'utf8'));
+const SECTOR = 512;
+const ROOT_LBA = 1024;
+const DISK_BYTES = 64 * 1024 * 1024;
+const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
+const TRUSTED_CACHE_PUBLIC_KEY = '53a1a3b56daa3584f6068d29196f0f8617329102cca2e891d2eca3fbc85289bb';
+
+function fail(message) { throw new Error(`redoxfs-image: ${message}`); }
+function run(command, args, cwd = ROOT) {
+    const result = cp.spawnSync(command, args, { cwd, stdio: 'inherit' });
+    if (result.error) fail(`${command}: ${result.error.message}`);
+    if (result.status !== 0) fail(`${command} failed (${result.status})`);
+}
+function mode(value, fallback) {
+    return value === undefined ? fallback : (typeof value === 'string' ? parseInt(value, 8) : value);
+}
+function entryName(entry) { return typeof entry === 'string' ? entry : entry.name; }
+function source(entry, section) {
+    const name = entryName(entry);
+    if (typeof entry === 'object' && entry.source_path) return path.resolve(ROOT, entry.source_path);
+    const target = (typeof entry === 'object' && entry.build_target) || section.build_target || 'legacy';
+    const artifactDir = CONFIG.build?.targets?.[target]?.artifact_dir || section.source_dir;
+    return artifactDir ? path.resolve(ROOT, artifactDir, name) : null;
+}
+function substitute(text) {
+    return text.replace(/\$\{(\w+)\}/g, (_, key) => CONFIG.variables?.[key] ?? `\${${key}}`);
+}
+function putFile(root, destination, sourcePath, permissions) {
+    const output = path.join(root, ...destination.split('/').filter(Boolean));
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.copyFileSync(sourcePath, output);
+    fs.chmodSync(output, permissions);
+}
+
+function putSharedFile(root, destination, sourcePath, permissions, canonical) {
+    const output = path.join(root, ...destination.split('/').filter(Boolean));
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    if (canonical) {
+        const target = path.relative(path.dirname(output), canonical) || path.basename(canonical);
+        fs.symlinkSync(target, output, 'file');
+    } else {
+        fs.copyFileSync(sourcePath, output);
+        fs.chmodSync(output, permissions);
+    }
+    return canonical || output;
+}
+
+function elfMetadata(bytes) {
+    if (bytes.length < 64 || bytes.toString('ascii', 1, 4) !== 'ELF' || bytes[4] !== 2 || bytes[5] !== 1) return null;
+    const phoff = Number(bytes.readBigUInt64LE(32));
+    const phentsize = bytes.readUInt16LE(54);
+    const phnum = bytes.readUInt16LE(56);
+    const loads = [];
+    let dynamic = null;
+    for (let i = 0; i < phnum; i++) {
+        const at = phoff + i * phentsize;
+        if (at + 56 > bytes.length) return null;
+        const type = bytes.readUInt32LE(at);
+        const flags = bytes.readUInt32LE(at + 4);
+        const off = Number(bytes.readBigUInt64LE(at + 8));
+        const va = Number(bytes.readBigUInt64LE(at + 16));
+        const filesz = Number(bytes.readBigUInt64LE(at + 32));
+        const memsz = Number(bytes.readBigUInt64LE(at + 40));
+        if (type === 1) loads.push({ off, va, filesz, memsz, flags });
+        if (type === 2) dynamic = { off, filesz };
+    }
+    if (!loads.length || !dynamic) return null;
+    const min = Math.min(...loads.map(load => Math.floor(load.va / 4096) * 4096));
+    const max = Math.max(...loads.map(load => Math.ceil((load.va + load.memsz) / 4096) * 4096));
+    const vaToOffset = value => {
+        const load = loads.find(candidate => value >= candidate.va && value < candidate.va + candidate.filesz);
+        return load ? load.off + value - load.va : null;
+    };
+    const tags = new Map();
+    for (let at = dynamic.off; at + 16 <= dynamic.off + dynamic.filesz && at + 16 <= bytes.length; at += 16) {
+        const tag = Number(bytes.readBigInt64LE(at));
+        const value = Number(bytes.readBigUInt64LE(at + 8));
+        if (tag === 0) break;
+        tags.set(tag, value);
+    }
+    const strings = vaToOffset(tags.get(5));
+    const symbols = vaToOffset(tags.get(6));
+    const syment = tags.get(11) || 24;
+    const hash = vaToOffset(tags.get(4));
+    const count = hash !== null && hash + 8 <= bytes.length ? Math.min(bytes.readUInt32LE(hash + 4), 65536) : 0;
+    const text = offset => {
+        if (strings === null || offset < 0 || strings + offset >= bytes.length) return null;
+        let end = strings + offset;
+        while (end < bytes.length && bytes[end] !== 0) end++;
+        return bytes.subarray(strings + offset, end);
+    };
+    const exports = [];
+    for (let i = 0; symbols !== null && i < count; i++) {
+        const at = symbols + i * syment;
+        if (at + 24 > bytes.length) break;
+        const name = text(bytes.readUInt32LE(at));
+        const info = bytes[at + 4];
+        const shndx = bytes.readUInt16LE(at + 6);
+        if (name && name.length && shndx !== 0 && (info >> 4) <= 2) {
+            exports.push({
+                name: name.toString('hex'),
+                value: Number(bytes.readBigUInt64LE(at + 8)),
+                size: Number(bytes.readBigUInt64LE(at + 16)),
+                bind: info >> 4,
+                type: info & 0xf,
+            });
+        }
+    }
+    const relocations = [];
+    const rela = vaToOffset(tags.get(7));
+    const relaEnt = tags.get(9) || 24;
+    const relaSize = Math.min(tags.get(8) || 0, 2 * 1024 * 1024);
+    for (let at = rela; rela !== null && at + relaEnt <= rela + relaSize && at + 24 <= bytes.length; at += relaEnt) {
+        const info = bytes.readBigUInt64LE(at + 8);
+        relocations.push({
+            offset: Number(bytes.readBigUInt64LE(at)),
+            type: Number(info & 0xffffffffn),
+            symbol: Number(info >> 32n),
+            addend: Number(bytes.readBigInt64LE(at + 16)),
+        });
+    }
+    return { min, max, exports, relocations };
+}
+
+function writeSystemCache(root) {
+    const libraryDir = path.join(root, 'System', 'lib');
+    if (!fs.existsSync(libraryDir)) return;
+    const entries = fs.readdirSync(libraryDir, { withFileTypes: true })
+        .filter(entry => entry.isFile() && entry.name.endsWith('.so'))
+        .sort((left, right) => left.name.localeCompare(right.name));
+    const lines = ['FORMAOS-SOCACHE 1'];
+    const packed = [];
+    const packedLines = ['FORMAOS-SHARED 1', 'PAGESIZE=4096'];
+    const packedMapLines = ['FORMAOS-SHARED 1', 'PAGESIZE=4096'];
+    let packedOffset = 0;
+    for (const entry of entries) {
+        const input = path.join(libraryDir, entry.name);
+        const bytes = fs.readFileSync(input);
+        const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+        lines.push(`${digest} /System/lib/${entry.name}`);
+        packedOffset = Math.ceil(packedOffset / 4096) * 4096;
+        const mapLine = `${digest} /System/lib/${entry.name} ${packedOffset} ${bytes.length}`;
+        packedLines.push(mapLine);
+        packedMapLines.push(mapLine);
+        const metadata = elfMetadata(bytes);
+        if (metadata) {
+            packedLines.push(`LAYOUT /System/lib/${entry.name} ${metadata.min} ${metadata.max}`);
+            for (const item of metadata.exports) {
+                packedLines.push(`EXPORT /System/lib/${entry.name} ${item.name} ${item.value} ${item.size} ${item.bind} ${item.type}`);
+            }
+            for (const item of metadata.relocations) {
+                packedLines.push(`RELOC /System/lib/${entry.name} ${item.offset} ${item.type} ${item.symbol} ${item.addend}`);
+            }
+        }
+        packed.push({ offset: packedOffset, bytes });
+        packedOffset += bytes.length;
+    }
+    const output = path.join(root, 'System', 'Cache', 'dynlinker.socache');
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, `${lines.join('\n')}\n`);
+    fs.chmodSync(output, 0o644);
+    const sharedOutput = path.join(root, 'System', 'Cache', 'dynlinker.shared');
+    const sharedIndex = path.join(root, 'System', 'Cache', 'dynlinker.shared.index');
+    const sharedMap = path.join(root, 'System', 'Cache', 'dynlinker.shared.map');
+    const sharedBytes = Buffer.alloc(packedOffset);
+    for (const image of packed) image.bytes.copy(sharedBytes, image.offset);
+    fs.writeFileSync(sharedOutput, sharedBytes);
+    fs.chmodSync(sharedOutput, 0o444);
+    fs.writeFileSync(sharedIndex, `${packedLines.join('\n')}\n`);
+    fs.chmodSync(sharedIndex, 0o444);
+    fs.writeFileSync(sharedMap, `${packedMapLines.join('\n')}\n`);
+    fs.chmodSync(sharedMap, 0o444);
+
+    // A signed generation is optional for local development, but stale
+    // generations are never allowed to survive an unsigned rebuild.
+    const generation = path.join(root, 'System', 'Cache', 'dynlinker.generation');
+    const closure = path.join(root, 'System', 'Cache', 'dynlinker.closure');
+    const privateKey = process.env.FORMAOS_CACHE_PRIVATE_KEY;
+    if (!privateKey) {
+        try { fs.rmSync(generation, { force: true }); } catch {}
+        try { fs.rmSync(closure, { force: true }); } catch {}
+        return;
+    }
+    const digests = entries.map(entry => crypto
+        .createHash('sha256')
+        .update(fs.readFileSync(path.join(libraryDir, entry.name)))
+        .digest('hex'));
+    const sharedDigest = crypto.createHash('sha256').update(sharedBytes).digest('hex');
+    const generationId = crypto
+        .createHash('sha256')
+        .update(digests.join(''))
+        .digest('hex')
+        .slice(0, 32);
+    const body = [
+        'FORMAOS-GENERATION 1',
+        `ID=${generationId}`,
+        'TARGET=x86_64-forma',
+        'ABI=1',
+        'PAGESIZE=4096',
+        `SHARED=${sharedDigest}`,
+        ...digests.map(digest => `IMAGE=${digest}`),
+        '',
+    ].join('\n');
+    let signature;
+    try {
+        const keyObject = crypto.createPrivateKey(privateKey);
+        const publicDer = crypto.createPublicKey(keyObject).export({ format: 'der', type: 'spki' });
+        if (publicDer.subarray(-32).toString('hex') !== TRUSTED_CACHE_PUBLIC_KEY) {
+            throw new Error('private key does not match dynlinker trusted public key');
+        }
+        signature = crypto.sign(null, Buffer.from(`${body}`, 'utf8'),
+            keyObject).toString('hex');
+    } catch (error) {
+        throw new Error(`invalid FORMAOS_CACHE_PRIVATE_KEY: ${error.message}`);
+    }
+    fs.writeFileSync(generation, `${body}SIG=${signature}\n`);
+    fs.chmodSync(generation, 0o644);
+
+    const closureBody = [
+        'FORMAOS-CLOSURE 1',
+        `GENERATION=${generationId}`,
+        ...entries
+            .map((entry, index) => ({ entry, index }))
+            .filter(({ entry }) => entry.name !== 'dynlinker.so')
+            .map(({ entry, index }) => `IMAGE=${digests[index]} /System/lib/${entry.name}`),
+        '',
+    ].join('\n');
+    const closureSignature = crypto.sign(null, Buffer.from(closureBody, 'utf8'),
+        crypto.createPrivateKey(privateKey)).toString('hex');
+    fs.writeFileSync(closure, `${closureBody}SIG=${closureSignature}\n`);
+    fs.chmodSync(closure, 0o644);
+}
+
+function resolveHostTool(name, envName) {
+    const configured = process.env[envName];
+    if (configured) return configured;
+
+    const executable = process.platform === 'win32' ? `${name}.exe` : name;
+    const pathEntries = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    for (const dir of pathEntries) {
+        const candidate = path.join(dir, executable);
+        if (fs.existsSync(candidate)) return candidate;
+    }
+
+    const redoxfsDir = process.env.REDOXFS_DIR;
+    if (redoxfsDir) {
+        for (const profile of ['release', 'debug']) {
+            const candidate = path.join(redoxfsDir, 'target', profile, executable);
+            if (fs.existsSync(candidate)) return candidate;
+        }
+    }
+    return null;
+}
+
+function bundledWindowsArchiver() {
+    if (process.platform !== 'win32') return null;
+    const toolDir = path.join(BOOT, 'redoxfs-win');
+    const manifest = path.join(toolDir, 'Cargo.toml');
+    const target = 'x86_64-pc-windows-gnu';
+    const binary = path.join(toolDir, 'target', target, 'release', 'forma-redoxfs-ar.exe');
+    if (fs.existsSync(binary)) return binary;
+
+    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'stable-x86_64-pc-windows-gnu';
+    console.log('redoxfs-image: building bundled Windows redoxfs archiver...');
+    run('rustup', ['run', toolchain, 'cargo', 'build', '--release', '--target', target, '--manifest-path', manifest]);
+    return fs.existsSync(binary) ? binary : null;
+}
+
+function buildRoot(root, cli) {
+    const sharedFiles = new Map();
+    for (const entry of CONFIG.directories || []) {
+        const output = path.join(root, ...entry.path.split('/').filter(Boolean));
+        fs.mkdirSync(output, { recursive: true });
+        fs.chmodSync(output, mode(entry.mode, 0o755));
+    }
+    for (const entry of CONFIG.fixed_files || []) {
+        const output = path.join(root, ...entry.path.split('/').filter(Boolean));
+        fs.mkdirSync(path.dirname(output), { recursive: true });
+        fs.writeFileSync(output, substitute(entry.content));
+        fs.chmodSync(output, mode(entry.mode, 0o644));
+    }
+    for (const sectionName of ['programs', 'tools', 'libraries']) {
+        const section = CONFIG[sectionName];
+        if (!section) continue;
+        for (const entry of section.list || []) {
+            const name = entryName(entry);
+            const required = typeof entry === 'object' && entry.required;
+            const input = cli[name] ? path.resolve(ROOT, cli[name]) : source(entry, section);
+            if (!input || !fs.existsSync(input)) {
+                if (required) fail(`required ${sectionName} file is missing: ${name}`);
+                console.warn(`redoxfs-image: skipping missing ${name}`);
+                continue;
+            }
+            const destination = path.posix.join(section.target_dir, name);
+            const sharedKey = sectionName === 'tools' && entry && typeof entry === 'object' && entry.build_target === 'uutils'
+                ? path.resolve(input)
+                : null;
+            const canonical = sharedKey ? sharedFiles.get(sharedKey) : null;
+            const output = putSharedFile(root, destination, input, mode(section.mode, sectionName === 'libraries' ? 0o644 : 0o755), canonical);
+            if (sharedKey && !canonical) sharedFiles.set(sharedKey, output);
+        }
+    }
+    for (const copy of CONFIG.directory_copies || []) {
+        const input = path.resolve(ROOT, copy.host_path);
+        if (!fs.existsSync(input)) continue;
+        const output = path.join(root, ...copy.target_path.split('/').filter(Boolean));
+        fs.cpSync(input, output, { recursive: true });
+    }
+}
+
+function main() {
+    const argv = process.argv.slice(2);
+    const cli = {};
+    let output = path.join(ROOT, 'disk.img');
+    for (let i = 0; i < argv.length; i++) {
+        if (argv[i] === '-o' || argv[i] === '--output') output = path.resolve(ROOT, argv[++i]);
+        else if (argv[i].startsWith('--')) cli[argv[i].slice(2)] = argv[i + 1];
+    }
+
+    fs.rmSync(TEMP, { recursive: true, force: true });
+    const root = path.join(TEMP, 'root');
+    const partition = path.join(TEMP, 'rootfs.redox');
+    fs.mkdirSync(root, { recursive: true });
+    buildRoot(root, cli);
+    writeSystemCache(root);
+
+    const ar = resolveHostTool('redoxfs-ar', 'REDOXFS_AR') || bundledWindowsArchiver();
+    if (!ar) fail('missing redoxfs-ar; install the host tool, or set REDOXFS_AR/REDOXFS_DIR');
+
+    // The root disk contains only RedoxFS. Firmware boot files are packaged
+    // separately on the ESP by the UEFI build step.
+    fs.writeFileSync(output, Buffer.alloc(DISK_BYTES));
+    fs.writeFileSync(partition, Buffer.alloc(DISK_BYTES - ROOT_LBA * SECTOR));
+    run(ar, [partition, root]);
+    const data = fs.readFileSync(partition);
+    if (data.length > DISK_BYTES - ROOT_LBA * SECTOR) fail('RedoxFS root partition exceeds disk capacity');
+    const fd = fs.openSync(output, 'r+');
+    fs.writeSync(fd, data, 0, data.length, ROOT_LBA * SECTOR);
+    fs.closeSync(fd);
+    console.log(`==> RedoxFS root written at LBA ${ROOT_LBA}: ${output}`);
+}
+
+try {
+    main();
+} catch (error) {
+    console.error(error.message);
+    fs.rmSync(TEMP, { recursive: true, force: true });
+    process.exitCode = 1;
+}

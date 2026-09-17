@@ -1,0 +1,11 @@
+[package]
+name = "stdthread"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "stdthread"
+path = "src/main.rs"
+
+[dependencies]
+forma-libc-head = { path = "../libc-head" }

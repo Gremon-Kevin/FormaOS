@@ -1,0 +1,511 @@
+From bc269717799d1be2c36d9fd9a96d3268f134bfb7 Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Sat, 5 Sep 2026 19:23:30 +0800
+Subject: [PATCH 04/23] =?UTF-8?q?P3=20=E5=B9=B6=E5=8F=91=E5=8D=87=E7=BA=A7?=
+ =?UTF-8?q?=EF=BC=9A=E5=86=85=E5=AD=98/FS=20=E5=88=86=E7=89=87=E9=94=81=20?=
+ =?UTF-8?q?+=20QoS=20syscall=20+=20fork/clone=20=E4=BC=98=E5=85=88?=
+ =?UTF-8?q?=E7=BA=A7=E7=BB=A7=E6=89=BF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- PMM: 去 PMM_LOCK/PMM 双锁，单锁保护
+- VMM: 页表锁 USER_PAGE_TABLE_LOCK 全局 -> 64 分片（按 pid）
+- FS: FILE_CACHE 全局锁 -> 16 分片（sb 锁 REDOX 语义化）
+- QoS: SYS_SCHED_SETPARAM(201) + fork/clone 优先级继承
+- 修复 P2 遗漏：sys_clone 线程未入队；sched.rs 缺 alloc::vec::Vec import
+- docs/CONCURRENCY.md 路线图刷新（P3 完成 + P4/阶段4 推迟决策）
+- 完整构建通过（build-no-uutils）
+---
+ docs/CONCURRENCY.md                  | 38 +++++++++++++-----
+ src/core/memory/pmm.rs               | 24 ++---------
+ src/core/memory/vmm.rs               | 13 +++++-
+ src/core/scheduler/sched.rs          |  1 +
+ src/modules/filesystem/redoxfs_fs.rs | 60 ++++++++++++++++++++++------
+ src/subsystem/syscall/sys_proc.rs    | 58 +++++++++++++++++++++++++++
+ src/subsystem/syscall/syscall.rs     |  4 +-
+ 7 files changed, 151 insertions(+), 47 deletions(-)
+
+diff --git a/docs/CONCURRENCY.md b/docs/CONCURRENCY.md
+index fb905e4..44ce31c 100644
+--- a/docs/CONCURRENCY.md
++++ b/docs/CONCURRENCY.md
+@@ -1,4 +1,4 @@
+-# FormaOS 并发与锁设计规范（P1+P2）
++# FormaOS 并发与锁设计规范（P1+P2+P3）
+ > 本文档是内核并发机制的唯一权威约定。改锁、改优先级、改调度前先读它。
+ > 设计立场：**撷百家之长，不翻版任何一家**——取 seL4/QNX 的消息传递与
+ > 零拷贝、NT 的上下文分层思想、FreeBSD/XNU 的自适应与锁交接、illumos 的
+@@ -99,17 +99,33 @@ level 5  IPC 表（port/namespace shard）
+   次即打印 owner (pid/tid) 并 panic —— 死锁当场暴露。
+ - 每个 Mutex 记录 owner；`effective_priority_of`/`pi_waiting_on_of`
+   可随时查询。
+-- P3 增加 lockdep（线程本地已持锁栈 + 全局锁序号表，检测环/反序）。
+-## 9. 各子系统目标锁 map（路线图）
+-| 子系统 | 现状 | 目标 | 阶段 |
++- 后续增加 lockdep（线程本地已持锁栈 + 全局锁序号表，检测环/反序）。
++## 9. 各子系统锁 map（P3 状态 + 路线图）
++| 子系统 | 现状 | 目标/后续 | 阶段 |
+ |---|---|---|---|
+-| 调度器 | per-CPU runqueue + turnstile + 链式 PI + halt idle ✅ | APIC one-shot tickless + 跨核唤醒 IPI（SMP 阶段 4） | P3 |
+-| PMM | `PMM_LOCK` + `PMM` 双锁 | 分片锁（shard，照 port.rs 模式），去双锁 | P3 |
+-| VMM | 全局 `USER_PAGE_TABLE_LOCK` + 3 个函数内锁 | 每进程 `page_lock` + 全局 `KMAP_LOCK` | P3 |
+-| 堆 | 全局 `LockedHeap` | per-CPU arena + remote-free + 大对象兜底 | P3 |
+-| FS | `REDOX` 单锁 | sb 锁 + per-inode 锁 + 缓存分片 | P4 |
+-| IPC | port/namespace 已分片 ✅ | 维持分片 + SPSC 无锁数据通道 + 所有权移动消息 | P4 |
+-| 时钟 | AtomicU64 ✅ | SeqLock（可选） | P4 |
++| 调度器 | per-CPU runqueue + turnstile + 链式 PI + halt idle ✅ | APIC one-shot tickless（deadline 驱动） | P3 推迟 |
++| PMM | 去双锁，单 `PMM` 锁 ✅ | NUMA/SMP 后按 node 分片 | P3 完成 |
++| VMM | 页表锁 64 分片（按 pid）✅ | 内核映射 `KMAP_LOCK` 独立分片 | P3 部分 |
++| 堆 | 全局 `LockedHeap` | per-CPU arena + remote-free（SMP 后做，单核无收益） | P3 推迟 |
++| FS | sb 锁（`REDOX`）+ 页缓存 16 分片 ✅ | per-inode 并行受制 redoxfs 0.9 `&mut` 事务模型（第三方），换自带 FS 后落地 | P4 部分 |
++| IPC | port/namespace 已分片 ✅ | SPSC 无锁数据通道 + 所有权移动消息 | P4 |
++| 时钟 | AtomicU64 ✅ | SeqLock 无必要（单值原子读不撕裂），不做 | 关闭 |
++| QoS | `SYS_SCHED_SETPARAM`(201) + fork/clone 优先级继承 ✅ | 用户态调度策略接口（sched_setscheduler 类） | P4 |
++| SMP | per-CPU runqueue 就绪（阶段 4 前置）✅ | AP 唤醒 + 跨核唤醒 IPI + 负载均衡/affinity | 阶段 4 |
++
++**P3 阶段明确的推迟决策（不是遗漏，是工程取舍）**：
++- **堆 per-CPU arena**：单核下收益为零，且 `LockedHeap` 是启动期最核心路径，
++  改动风险与 SMP 强耦合——SMP 阶段 4 一起做。
++- **APIC one-shot tickless**：与 per-CPU 定时器/SMP 紧密耦合，单核做 APIC
++  one-shot 会在 SMP 时重写；halt-idle 已拿到主要省电收益，deadline 驱动
++  留阶段 4。
++- **SMP 阶段 4**：无多核测试环境，per-CPU 结构已铺路（runqueue/分片锁），
++  跨核 IPI 与负载均衡是独立大工程，单独推进。
++- **时钟 SeqLock**：TICKS 是单值 AtomicU64，x86_64 上读不撕裂，SeqLock
++  只对"多字段复合读"有意义——关闭。
++- **redoxfs inode 并行**：redoxfs 0.9 的 `&mut FileSystem` 事务模型使所有
++  操作天然串行于 sb 锁；这是第三方 crate 的 API 约束，不 fork 不改它，
++  等自带 FS 或上游变化后再做 inode 级并行。
+ ## 10. 术语与来源
+ - **adaptive**：先短暂自旋再睡眠（FreeBSD `adaptive mutex`）。
+ - **handoff**：unlock 直接把锁预留给队首，省唤醒→重抢（XNU `lck_mtx`）。
+diff --git a/src/core/memory/pmm.rs b/src/core/memory/pmm.rs
+index c2c8672..1e85603 100644
+--- a/src/core/memory/pmm.rs
++++ b/src/core/memory/pmm.rs
+@@ -40,8 +40,6 @@ pub type PhysAddr = u64;
+ const DYNAMIC_ALLOC_FLOOR_FRAME: usize = 0x0080_0000 / PAGE_SIZE;
+ const EARLY_ACCESS_LIMIT: PhysAddr = 0x4000_0000;
+ 
+-static PMM_LOCK: SpinLock<()> = SpinLock::new(());
+-
+ #[derive(Clone, Copy)]
+ struct PmmRegion {
+     first_frame: usize,
+@@ -124,7 +122,6 @@ pub fn alloc_frame() -> Option<PhysAddr> {
+ /// Allocate one frame below an exclusive physical-address limit. DMA users
+ /// with a 32-bit descriptor format must request this explicitly.
+ pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     // Next-fit: try each region starting from its saved cursor, wrapping once.
+     for region_index in 0..state.regions.len() {
+@@ -178,7 +175,6 @@ pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+     if n == 0 {
+         return None;
+     }
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     for region_index in 0..state.regions.len() {
+         let region = state.regions[region_index];
+@@ -217,7 +213,6 @@ pub fn alloc_huge_frames(n: usize) -> Option<PhysAddr> {
+ pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+     let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
+     if frames == 0 { return None; }
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     for region_index in 0..state.regions.len() {
+         let region = state.regions[region_index];
+@@ -241,7 +236,6 @@ pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
+     if n == 0 {
+         return None;
+     }
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     for region_index in 0..state.regions.len() {
+         let region = state.regions[region_index];
+@@ -280,7 +274,6 @@ pub fn alloc_user_frame() -> Option<PhysAddr> {
+ 
+ /// Free a single frame at physical address.
+ pub fn free_frame(phys: PhysAddr) {
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     let frame = phys as usize / PAGE_SIZE;
+     if !is_used(&state, frame) {
+@@ -309,12 +302,10 @@ pub fn free_frames(phys: PhysAddr, n: usize) {
+ }
+ 
+ pub fn total_kb() -> usize {
+-    let _guard = PMM_LOCK.lock();
+     let state = PMM.lock();
+     state.stats.0 * PAGE_SIZE / 1024
+ }
+ pub fn free_kb() -> usize {
+-    let _guard = PMM_LOCK.lock();
+     let state = PMM.lock();
+     state.stats.1 * PAGE_SIZE / 1024
+ }
+@@ -325,7 +316,6 @@ pub fn free_kb() -> usize {
+ /// Increment the reference count of a physical frame.
+ /// Called when a page is shared (COW clone).
+ pub fn inc_refcount(phys: PhysAddr) {
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     let frame = phys as usize / PAGE_SIZE;
+     let index = match region_index(&state, frame) {
+@@ -342,7 +332,6 @@ pub fn inc_refcount(phys: PhysAddr) {
+ /// Decrement the reference count of a physical frame.
+ /// Returns the new refcount.  If 0, the frame should be freed.
+ pub fn dec_refcount(phys: PhysAddr) -> u32 {
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     let frame = phys as usize / PAGE_SIZE;
+     let index = match region_index(&state, frame) {
+@@ -359,7 +348,6 @@ pub fn dec_refcount(phys: PhysAddr) -> u32 {
+ 
+ /// Get reference count of a frame.
+ pub fn get_refcount(phys: PhysAddr) -> u32 {
+-    let _guard = PMM_LOCK.lock();
+     let state = PMM.lock();
+     let frame = phys as usize / PAGE_SIZE;
+     let index = match region_index(&state, frame) {
+@@ -455,7 +443,6 @@ pub fn init(info: &BootInfo) {
+     // establish both static locks for a relocated PIE image, then use the
+     // normal locking path for the remainder of initialization and runtime.
+     unsafe {
+-        PMM_LOCK.bootstrap_init(|_| {});
+         PMM.bootstrap_init(|state| {
+             // Do not assign here: assignment would first drop a possibly
+             // stale Vec header left by firmware-era memory. This is the sole
+@@ -470,7 +457,6 @@ pub fn init(info: &BootInfo) {
+             );
+         });
+     }
+-    let _guard = PMM_LOCK.lock();
+     let mut state = PMM.lock();
+     for region in regions {
+         if region.kind != MEMORY_USABLE || region.length == 0 {
+@@ -514,7 +500,6 @@ pub fn init(info: &BootInfo) {
+     let free = state.stats.1 * PAGE_SIZE / 1024;
+     let frames = state.stats.1;
+     drop(state);
+-    drop(_guard);
+     println!(
+         "[PMM] {} KiB early, {} KiB free ({} frames)",
+         total, free, frames
+@@ -526,8 +511,7 @@ pub fn init(info: &BootInfo) {
+ /// region, so no allocation scales with the highest physical address.
+ pub fn enable_high_memory() {
+     let pending = {
+-        let _guard = PMM_LOCK.lock();
+-        let mut state = PMM.lock();
++            let mut state = PMM.lock();
+         core::mem::take(&mut state.pending_regions)
+     };
+     for region in pending {
+@@ -536,7 +520,7 @@ pub fn enable_high_memory() {
+             None => continue,
+         };
+         let metadata_phys = first_frame as u64 * PAGE_SIZE as u64;
+-        // Map every metadata page before acquiring PMM_LOCK. Creating a new
++        // Map every metadata page before acquiring the PMM lock. Creating a new
+         // sparse mapping may allocate low page-table frames through the PMM.
+         for offset in (0..metadata_bytes).step_by(PAGE_SIZE) {
+             crate::vmm::phys_win(metadata_phys + offset as u64);
+@@ -544,11 +528,9 @@ pub fn enable_high_memory() {
+         let metadata_addr = crate::vmm::phys_win(metadata_phys) as usize;
+         let active = unsafe { initialise_region(region, metadata_addr, true) }
+             .expect("invalid high PMM region");
+-        let _guard = PMM_LOCK.lock();
+-        let mut state = PMM.lock();
++            let mut state = PMM.lock();
+         install_region(&mut state, active);
+     }
+-    let _guard = PMM_LOCK.lock();
+     let state = PMM.lock();
+     println!(
+         "[PMM] {} KiB total, {} KiB free ({} regions)",
+diff --git a/src/core/memory/vmm.rs b/src/core/memory/vmm.rs
+index 3dc0bc7..528c781 100644
+--- a/src/core/memory/vmm.rs
++++ b/src/core/memory/vmm.rs
+@@ -115,10 +115,19 @@ pub struct UserPageDir {
+     pub pcid: u16,
+ }
+ 
+-static USER_PAGE_TABLE_LOCK: SpinLock<()> = SpinLock::new(());
++/// Per-process page-table lock stripes (P3).  Page-table writes are
++/// serialised per stripe (current pid % PAGE_TABLE_STRIPES) instead of one
++/// global lock: distinct processes never contend, and the stripe count
++/// bounds worst-case contention for SMP.  Stripe 0 also covers kernel
++/// contexts (pid 0).  The global `KMAP_LOCK` for kernel mappings is a P3
++/// follow-up when the sparse physical mapper gains its own stripe set.
++const PAGE_TABLE_STRIPES: usize = 64;
++static PAGE_TABLE_LOCKS: [SpinLock<()>; PAGE_TABLE_STRIPES] =
++    [const { SpinLock::new(()) }; PAGE_TABLE_STRIPES];
+ 
+ pub fn with_user_page_tables<R>(f: impl FnOnce() -> R) -> R {
+-    let _guard = USER_PAGE_TABLE_LOCK.lock();
++    let stripe = (crate::sched::current_pid() as usize) % PAGE_TABLE_STRIPES;
++    let _guard = PAGE_TABLE_LOCKS[stripe].lock();
+     let flags: u64;
+     unsafe {
+         core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
+diff --git a/src/core/scheduler/sched.rs b/src/core/scheduler/sched.rs
+index 71e3a27..646c9bd 100644
+--- a/src/core/scheduler/sched.rs
++++ b/src/core/scheduler/sched.rs
+@@ -17,6 +17,7 @@
+ // while running this scheduler code (it disables interrupts for the
+ // critical section).
+ 
++use alloc::vec::Vec;
+ use crate::{gdt, process, time, vmm};
+ use core::cell::UnsafeCell;
+ use process::{Context, FpuState, ProcState, Process, Thread, ThreadKind, ThreadState};
+diff --git a/src/modules/filesystem/redoxfs_fs.rs b/src/modules/filesystem/redoxfs_fs.rs
+index 02c3187..9a2af62 100644
+--- a/src/modules/filesystem/redoxfs_fs.rs
++++ b/src/modules/filesystem/redoxfs_fs.rs
+@@ -10,6 +10,12 @@ use alloc::vec::Vec;
+ use redoxfs::{FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
+ use syscall::error::{Error as SysError, Result as SysResult, EIO};
+ 
++/// Superblock lock (P3/P4): guards the mounted RedoxFileSystem object and
++/// its transaction entry.  redoxfs 0.9 exposes `&mut FileSystem` APIs only,
++/// so every operation serialises here — per-inode parallelism is a P4 item
++/// that depends on replacing this crate or an upstream change, not on a
++/// fork of the vendored third-party code.  Our own metadata (page cache) is
++/// already striped above and does not contend on this lock.
+ static REDOX: SpinLock<Option<RedoxFileSystem<FormaDisk>>> = SpinLock::new(None);
+ 
+ const FILE_CACHE_PAGE: usize = 4096;
+@@ -43,8 +49,33 @@ impl CachedFilePage {
+ 
+ // Static hash table — avoids runtime heap allocation for the cache structure.
+ // Each entry is ~4.5 KiB; 512 slots ≈ 2.3 MiB of BSS.
+-static FILE_CACHE: SpinLock<[CachedFilePage; FILE_CACHE_ENTRIES]> =
+-    SpinLock::new([const { CachedFilePage::empty() }; FILE_CACHE_ENTRIES]);
++//
++// P3/P4: the cache lock is striped (FILE_CACHE_SHARDS independent tables,
++// one lock each) so concurrent readers of different files never contend.
++// The RedoxFS backing store itself still serialises on `REDOX` (sb lock):
++// redoxfs 0.9 transactions take `&mut FileSystem`, so true per-inode
++// parallelism is blocked by the third-party crate's single-owner model —
++// the P4 landing point is a native FS or an upstream redoxfs change, not a
++// fork of the vendored crate.
++const FILE_CACHE_SHARDS: usize = 16;
++const FILE_CACHE_SHARD_ENTRIES: usize = FILE_CACHE_ENTRIES / FILE_CACHE_SHARDS;
++static FILE_CACHE: [SpinLock<[CachedFilePage; FILE_CACHE_SHARD_ENTRIES]>; FILE_CACHE_SHARDS] =
++    [const { SpinLock::new([const { CachedFilePage::empty() }; FILE_CACHE_SHARD_ENTRIES]) };
++        FILE_CACHE_SHARDS];
++
++/// Resolve a cache slot index into (shard lock, offset within the shard).
++#[inline]
++fn cache_shard(
++    slot: usize,
++) -> (
++    &'static SpinLock<[CachedFilePage; FILE_CACHE_SHARD_ENTRIES]>,
++    usize,
++) {
++    (
++        &FILE_CACHE[slot / FILE_CACHE_SHARD_ENTRIES],
++        slot % FILE_CACHE_SHARD_ENTRIES,
++    )
++}
+ 
+ fn file_hash(path: &str) -> u64 {
+     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+@@ -63,8 +94,11 @@ fn cache_slot(path_hash: u64, page: u64) -> usize {
+ 
+ fn invalidate_file_cache() {
+     // Zero out path_hash in every slot — O(entries) but cheap (no dealloc).
+-    for slot in FILE_CACHE.lock().iter_mut() {
+-        slot.path_hash = 0;
++    // Striped: take each shard lock in turn; never hold more than one.
++    for shard in FILE_CACHE.iter() {
++        for slot in shard.lock().iter_mut() {
++            slot.path_hash = 0;
++        }
+     }
+ }
+ 
+@@ -294,9 +328,10 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
+         let take = (buf.len() - done).min(FILE_CACHE_PAGE - in_page);
+ 
+         let slot = cache_slot(hash, page);
++        let (shard_lock, slot_off) = cache_shard(slot);
+         let cached = {
+-            let cache = FILE_CACHE.lock();
+-            let e = &cache[slot];
++            let cache = shard_lock.lock();
++            let e = &cache[slot_off];
+             if e.path_hash == hash && e.page == page && e.path_len == path_len
+                 && e.path[..path_bytes.len()] == path_arr[..path_bytes.len()]
+             {
+@@ -318,8 +353,8 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
+                     }
+                 };
+                 {
+-                    let mut cache = FILE_CACHE.lock();
+-                    let e = &mut cache[slot];
++                    let mut cache = shard_lock.lock();
++                    let e = &mut cache[slot_off];
+                     e.path_hash = hash;
+                     e.path_len = path_len;
+                     e.path = path_arr;
+@@ -332,9 +367,10 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
+                 // for files larger than one page.
+                 let next_page = page + 1;
+                 let next_slot = cache_slot(hash, next_page);
++                let (next_lock, next_off) = cache_shard(next_slot);
+                 let need_prefetch = {
+-                    let cache = FILE_CACHE.lock();
+-                    let ne = &cache[next_slot];
++                    let cache = next_lock.lock();
++                    let ne = &cache[next_off];
+                     !(ne.path_hash == hash && ne.page == next_page && ne.path_len == path_len
+                         && ne.path[..path_bytes.len()] == path_arr[..path_bytes.len()])
+                 };
+@@ -343,8 +379,8 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
+                     if let Ok(next_len) =
+                         read_at_uncached(path, next_page * FILE_CACHE_PAGE as u64, &mut next_data)
+                     {
+-                        let mut cache = FILE_CACHE.lock();
+-                        let ne = &mut cache[next_slot];
++                        let mut cache = next_lock.lock();
++                        let ne = &mut cache[next_off];
+                         ne.path_hash = hash;
+                         ne.path_len = path_len;
+                         ne.path = path_arr;
+diff --git a/src/subsystem/syscall/sys_proc.rs b/src/subsystem/syscall/sys_proc.rs
+index e6c7e82..8e1e448 100644
+--- a/src/subsystem/syscall/sys_proc.rs
++++ b/src/subsystem/syscall/sys_proc.rs
+@@ -10,6 +10,40 @@ const ARCH_SET_FS: u64 = 0x1002;
+ const ARCH_GET_FS: u64 = 0x1003;
+ static TLS_OP_LOCK: SpinLock<()> = SpinLock::new(());
+ 
++/// SYS_SCHED_SETPARAM (201): set the base priority of one of this process's
++/// own threads.  a = tid, b = priority 0..=255 (band policy in
++/// docs/CONCURRENCY.md).  A Runnable thread is re-enqueued so its runqueue
++/// band follows immediately; a Running thread picks the new priority up on
++/// its next save.
++pub(super) fn sys_sched_setparam(tid: u32, prio: u32) -> i32 {
++    if prio > 255 {
++        return EINVAL;
++    }
++    let pid = sched::current_pid();
++    let (found, was_runnable) = {
++        let mut procs = process::table_locked();
++        let mut found = false;
++        let mut was_runnable = false;
++        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
++            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
++                t.priority = prio as u8;
++                t.prio_boost = 0;
++                was_runnable = t.state == process::ThreadState::Runnable;
++                found = true;
++            }
++        }
++        (found, was_runnable)
++    };
++    if !found {
++        return ESRCH;
++    }
++    if was_runnable {
++        crate::sched::rq_remove(pid, tid);
++        crate::sched::rq_enqueue(pid, tid, prio as u8);
++    }
++    0
++}
++
+ pub(super) fn sys_rtld_register_fini(entry: u64) -> i32 {
+     if entry < vmm::USER_BASE || entry >= vmm::USER_MAX {
+         return EINVAL;
+@@ -458,6 +492,16 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
+             proc.threads.len() - 1
+         }
+     };
++    // P3: 新线程继承当前线程的基优先级（QoS 传播）。在当前线程变为
++    // 可变借用前先读取，避免与后续填充借用冲突。
++    let parent_prio = {
++        let cur_tid = crate::sched::current_tid();
++        proc.threads
++            .iter()
++            .find(|t| t.tid == cur_tid)
++            .map(|t| t.priority)
++            .unwrap_or(128)
++    };
+     let thread = &mut proc.threads[slot];
+     thread.tid = slot as u32;
+     thread.stack_top = user_stack;
+@@ -468,7 +512,11 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
+     thread.tls_dtv = tls_dtv;
+     thread.futex_addr = 0;
+     thread.exit_code = 0;
++    thread.priority = parent_prio;
+     thread.state = process::ThreadState::Runnable;
++    // P3: clone 出的线程进入就绪队列（P2 遗漏点：spawn_thread 已入队，
++    // sys_clone 直建线程也必须入队，否则永远不会被调度）。
++    crate::sched::rq_enqueue(pid, thread.tid, parent_prio);
+     thread.tid as i32
+ }
+ 
+@@ -817,6 +865,7 @@ pub(super) fn sys_fork() -> i32 {
+         stack_top,
+         stack_guard,
+         stack_base,
++        parent_priority,
+     ) = {
+         let procs = process::table_locked();
+         let p = &procs[parent_slot];
+@@ -833,6 +882,7 @@ pub(super) fn sys_fork() -> i32 {
+             p.threads[0].stack_top,
+             p.user_stack_guard,
+             p.user_stack_base,
++            p.threads[0].priority,
+         )
+     };
+     let nlen = name
+@@ -849,6 +899,14 @@ pub(super) fn sys_fork() -> i32 {
+         Some(s) => s,
+         None => return ENOMEM,
+     };
++    // P3: 子进程主线程继承父进程主线程的基优先级（QoS 传播）。spawn 已
++    // 以默认 128 入队，这里修正优先级并重新入队以反映正确的 runqueue 带。
++    {
++        let mut procs = process::table_locked();
++        procs[child_slot].threads[0].priority = parent_priority;
++    }
++    crate::sched::rq_remove(child_pid, 0);
++    crate::sched::rq_enqueue(child_pid, 0, parent_priority);
+     clone_fd_table(parent_slot, child_slot);
+     // Clone capability table into child process
+     {
+diff --git a/src/subsystem/syscall/syscall.rs b/src/subsystem/syscall/syscall.rs
+index 13485fc..ed084f5 100644
+--- a/src/subsystem/syscall/syscall.rs
++++ b/src/subsystem/syscall/syscall.rs
+@@ -253,7 +253,8 @@ use sys_proc::{
+     sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getprocs, sys_rtld_enter,
+     sys_rtld_register_fini, sys_rtld_register_tls, sys_rtld_rollback_tls,
+     sys_rtld_epoch, sys_rtld_tls_module_offset, sys_rtld_unregister_tls,
+-    sys_setgid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait, sys_waitpid,
++    sys_sched_setparam, sys_setgid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
++    sys_waitpid,
+ };
+ use sys_signal::{sys_kill, sys_sigaction, sys_sigprocmask, sys_sigrestorer, sys_sigreturn};
+ use sys_time::{sys_clock_gettime, sys_nanosleep};
+@@ -351,6 +352,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64
+             0
+         }
+         183 => sys_getcwd(a, b as u32),
++        201 => sys_sched_setparam(a as u32, b as u32),
+         202 => sys_futex(a, b as i32, c as i32, d, e, f),
+         217 => sys_getdents(a as u32, b, c as u32),
+         220 => sys_getprocs(a, b as u32),
+-- 
+2.34.1
+

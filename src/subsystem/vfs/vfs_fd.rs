@@ -1,0 +1,282 @@
+use super::{
+    resolve_into, Errno, MAX_PATH, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
+use crate::fs_driver::{FsBackend, FsDriver};
+use crate::sync::SpinLock;
+
+#[derive(Clone, Copy)]
+pub(super) struct Fd {
+    pub(super) used: bool,
+    pub(super) refcnt: u16,
+    pub(super) flags: u8,
+    pub(super) offset: u64,
+    pub(super) backend: FsBackend,
+    /// Cached RedoxFS node id (TreePtr block id). 0 = not cached / not applicable.
+    /// Set at open time for FsBackend::Redox regular files; avoids path re-resolution
+    /// on every read syscall.
+    pub(super) node_id: u64,
+    pub(super) path: [u8; MAX_PATH],
+    pub(super) pathlen: u16,
+}
+
+impl Fd {
+    const fn empty() -> Self {
+        Fd {
+            used: false,
+            refcnt: 0,
+            flags: 0,
+            offset: 0,
+            backend: FsBackend::Redox,
+            node_id: 0,
+            path: [0u8; MAX_PATH],
+            pathlen: 0,
+        }
+    }
+    pub(super) fn path_bytes(&self) -> &[u8] {
+        &self.path[..self.pathlen as usize]
+    }
+    pub(super) fn path_str(&self) -> &str {
+        core::str::from_utf8(self.path_bytes()).unwrap_or("")
+    }
+}
+
+use alloc::vec::Vec;
+
+static FDS: SpinLock<Vec<Fd>> = SpinLock::new(Vec::new());
+
+/// Access one shared open-file description while holding the table lock.
+pub(super) fn with_fd<R>(
+    fd: usize,
+    f: impl FnOnce(&mut Fd) -> Result<R, Errno>,
+) -> Result<R, Errno> {
+    let mut table = FDS.lock();
+    if !table.get(fd).map(|f| f.used).unwrap_or(false) {
+        return Err(Errno::EBADF);
+    }
+    f(table.get_mut(fd).expect("checked fd entry"))
+}
+
+fn alloc_fd(table: &mut Vec<Fd>) -> Result<usize, Errno> {
+    if table.len() < 4 {
+        table
+            .try_reserve(4 - table.len())
+            .map_err(|_| Errno::ENOSPC)?;
+        table.resize(4, Fd::empty());
+    }
+    for i in 3..table.len() {
+        if !table[i].used {
+            return Ok(i);
+        }
+    }
+    table.try_reserve(1).map_err(|_| Errno::ENOSPC)?;
+    table.push(Fd::empty());
+    Ok(table.len() - 1)
+}
+
+pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
+    let mut abs_buf = [0u8; MAX_PATH];
+    let abs_len = resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..abs_len]).map_err(|_| Errno::EINVAL)?;
+    let backend = FsBackend::for_path(abs);
+    // Service backends (/dev /sys): parent-search check would issue
+    // a stat rpc that collides with the OP_OPEN rpc below on replay;
+    // they are readonly and OP_OPEN already checks existence, so
+    // skip the parent-search check for them.
+    if !backend.is_service() {
+        super::check_parent_search(abs)?;
+    }
+    let access = flags & 0x03;
+    if access != O_RDONLY && access != O_WRONLY && access != O_RDWR {
+        return Err(Errno::EINVAL);
+    }
+    if access != O_RDONLY || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
+        super::ensure_mutable_path(abs)?;
+    }
+    if backend.readonly() && access != O_RDONLY {
+        return Err(Errno::EROFS);
+    }
+    // 服务后端（/dev→devmgr、/sys→sysmgr）：单次 OP_OPEN rpc 合并
+    // exists+is_dir 校验。open 内不再出现多个 rpc 调用点——每个 rpc
+    // 等待（睡 1 tick + 回退 RIP 重启 syscall）后重跑时，多调用点会
+    // 互相踩 LAST_HEAD 导致无限提交；单次 rpc 则重跑幂等收敛。
+    if backend.is_service() {
+        let st = backend.svc_open_check(abs)?; // Err(ENOENT)
+        if st.is_dir && (access == O_WRONLY || access == O_RDWR) {
+            return Err(Errno::EISDIR);
+        }
+        // 服务端只读（readonly 已拦写）；目录/设备以 O_RDONLY 打开，
+        // offset 恒 0（O_APPEND 无意义）。O_CREAT 由 readonly 拒绝。
+        let mut table = FDS.lock();
+        let fd = alloc_fd(&mut *table)?;
+        let f = &mut table[fd];
+        f.used = true;
+        f.refcnt = 1;
+        f.flags = flags;
+        f.offset = 0;
+        f.backend = backend;
+        f.path = [0u8; MAX_PATH];
+        f.path[..abs_len].copy_from_slice(&abs_buf[..abs_len]);
+        f.pathlen = abs_len as u16;
+        f.node_id = 0;
+        return Ok(fd);
+    }
+
+    let exists = backend.exists(abs);    if !exists {
+        if flags & O_CREAT != 0 && !backend.readonly() {
+            super::check_parent_access(abs)?;
+            backend.create(abs)?;
+        } else {
+            return Err(Errno::ENOENT);
+        }
+    } else {
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(Errno::EEXIST);
+        }
+        if backend.is_dir(abs) {
+            if access == O_WRONLY || access == O_RDWR {
+                return Err(Errno::EISDIR);
+            }
+            super::check_access(abs, crate::security::Access::Read)?;
+            super::check_access(abs, crate::security::Access::Execute)?;
+        }
+        if flags & O_TRUNC != 0 && access != O_RDONLY {
+            super::check_access(abs, crate::security::Access::Write)?;
+        }
+        if access != O_RDONLY {
+            super::check_access(abs, crate::security::Access::Write)?;
+        } else {
+            super::check_access(abs, crate::security::Access::Read)?;
+        }
+    }
+    if flags & O_TRUNC != 0 && access != O_RDONLY {
+        backend.truncate(abs, 0)?;
+    }
+    let offset = if flags & O_APPEND != 0 {
+        backend.stat(abs).map(|s| s.size).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut table = FDS.lock();
+    let fd = alloc_fd(&mut *table)?;
+    let f = &mut table[fd];
+    f.used = true;
+    f.refcnt = 1;
+    f.flags = flags;
+    f.offset = offset;
+    f.backend = backend;
+    f.path = [0u8; MAX_PATH];
+    f.path[..abs_len].copy_from_slice(&abs_buf[..abs_len]);
+    f.pathlen = abs_len as u16;
+    // Cache the RedoxFS node id for regular readable files to avoid re-resolving
+    // the path on every read syscall.
+    // 缓存 RedoxFS node id 供 mmap / read 快速路径使用。
+    // 文件系统无关：经 FsDriver 的 node-id 接口解析，换文件系统只需换实现。
+    f.node_id = if backend == FsBackend::Redox && !backend.is_dir(abs) {
+        backend.resolve_node_id(abs)
+    } else {
+        0
+    };
+    Ok(fd)
+}
+
+/// Open `path` relative to an already-open directory description.
+pub fn open_at(dirfd: usize, path: &str, flags: u8) -> Result<usize, Errno> {
+    if path.starts_with('/') {
+        return open(path, flags);
+    }
+    let dir = with_fd(dirfd, |f| Ok(*f))?;
+    if !dir.backend.is_dir(dir.path_str()) {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut joined = [0u8; MAX_PATH];
+    let base = dir.path_bytes();
+    let mut len = base.len();
+    if len >= MAX_PATH {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    joined[..len].copy_from_slice(base);
+    if len > 1 && joined[len - 1] != b'/' {
+        joined[len] = b'/';
+        len += 1;
+    }
+    if len + path.len() > MAX_PATH {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    joined[len..len + path.len()].copy_from_slice(path.as_bytes());
+    let joined = core::str::from_utf8(&joined[..len + path.len()]).map_err(|_| Errno::EINVAL)?;
+    open(joined, flags)
+}
+
+pub fn close(fd: usize) -> Result<(), Errno> {
+    with_fd(fd, |f| {
+        if f.refcnt > 1 {
+            f.refcnt -= 1;
+        } else {
+            *f = Fd::empty();
+        }
+        Ok(())
+    })
+}
+
+pub fn dup(fd: usize) -> Result<usize, Errno> {
+    with_fd(fd, |f| {
+        f.refcnt = f.refcnt.saturating_add(1);
+        Ok(fd)
+    })
+}
+
+pub fn fd_path(fd: usize, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
+    with_fd(fd, |f| {
+        let n = f.pathlen as usize;
+        out[..n].copy_from_slice(f.path_bytes());
+        Ok(n)
+    })
+}
+
+/// 返回 fd 缓存的 node id（open 时解析）；非 Redox 或目录为 0。
+/// 文件系统无关：node id 仅作为不透明句柄传给 FsDriver 的 node-id 接口。
+/// Cached node id for the fd (parsed at open); 0 = not cached / not applicable.
+pub fn fd_node_id(fd: usize) -> u64 {
+    with_fd(fd, |f| Ok::<u64, Errno>(f.node_id)).unwrap_or(0)
+}
+
+/// Snapshot of copyable fd fields for backend calls outside the FDS lock.
+/// Service backends (/dev /sys) rpc yields; calling them while holding
+/// the lock would deadlock on re-entry.
+pub(super) struct FdSnap {
+    pub backend: FsBackend,
+    pub path: [u8; MAX_PATH],
+    pub pathlen: u16,
+    pub offset: u64,
+    pub node_id: u64,
+    pub flags: u8,
+}
+
+pub(super) fn snapshot_fd(fdno: usize) -> Result<FdSnap, Errno> {
+    let mut table = FDS.lock();
+    let f = table.get(fdno).ok_or(Errno::EBADF)?;
+    if !f.used {
+        return Err(Errno::EBADF);
+    }
+    let mut p = [0u8; MAX_PATH];
+    let n = f.pathlen as usize;
+    p[..n].copy_from_slice(f.path_bytes());
+    Ok(FdSnap {
+        backend: f.backend,
+        path: p,
+        pathlen: f.pathlen,
+        offset: f.offset,
+        node_id: f.node_id,
+        flags: f.flags,
+    })
+}
+
+pub(super) fn set_offset(fdno: usize, off: u64) -> Result<(), Errno> {
+    let mut table = FDS.lock();
+    let f = table.get_mut(fdno).ok_or(Errno::EBADF)?;
+    if !f.used {
+        return Err(Errno::EBADF);
+    }
+    f.offset = off;
+    Ok(())
+}

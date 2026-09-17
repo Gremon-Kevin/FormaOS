@@ -1,0 +1,293 @@
+#![feature(restricted_std)]
+
+// 标准 Rust 程序：_start 由 build-std 内建 entry 提供，POSIX 面经 libc 共享库。
+
+// ===== tty：控制台 pty 进程（全局唯一） =====
+//
+// 职责（见 docs/modules/tty-design.md §4）：
+//   1. 独占 kbdout 键盘环（login/sh 不再直读）
+//   2. 槽位 0 = 控制台 pty：键盘输入经 libtty 行规程 → 整行写 master
+//   3. 输出线程：read(master) → ONLCR → 写串口（fd 1）
+//
+// 数据流：
+//   键 → keybdmgr 解码 → kbdout 环 → tty 行规程
+//         ├─ 回显 → 写串口
+//         └─ 整行 → write(master) → slave(fd0) 读
+//   slave 输出 → write(master) → tty read(master) → ONLCR → 串口
+//
+// P1 单线程轮询：poll(master, POLLIN) 非阻塞检查输出，kbdout 轮询输入。
+
+use libc;
+
+const TIOCSPTLCK: u64 = 0x40045431;
+const TCGETS: u64 = 0x5401;
+const TIOCGPGRP: u64 = 0x540F;
+const SIGINT: u32 = 2;
+const SIGQUIT: u32 = 3;
+const SIGTSTP: u32 = 20;
+
+/// 与内核 pty.rs 布局一致（60B）：iflag(4) oflag(4) cflag(4) lflag(4) line(1) cc(32) ispeed(4) ospeed(4)
+const TERMIOS_LFLAG_OFF: usize = 12;
+const TERMIOS_CC_OFF: usize = 17;
+const TERMIOS_CC_LEN: usize = 19; // libtty 只用 VINTR..VEOL2
+
+/// 每键处理前同步内核 termios（TCGETS → libtty 行规程标志）。
+/// 人类输入频率下一次 ioctl 开销可忽略；raw/canonical 切换立即生效。
+fn sync_line_state(mfd: u32, st: &mut libtty::LineState) {
+    let mut raw = [0u8; 60];
+    let rc = unsafe { libc::ioctl(mfd as i32, TCGETS as libc::c_ulong, raw.as_mut_ptr()) };
+    if rc < 0 {
+        return;
+    }
+    let lflag = u32::from_le_bytes(raw[TERMIOS_LFLAG_OFF..TERMIOS_LFLAG_OFF + 4].try_into().unwrap());
+    let cc = &raw[TERMIOS_CC_OFF..TERMIOS_CC_OFF + TERMIOS_CC_LEN];
+    st.apply_termios(lflag, cc);
+}
+
+// ===== Forma 特有 syscall(经 libc 声明; libc.so 实现与内核直通) =====
+
+fn dsm_lookup(name: &[u8]) -> i64 {
+    unsafe { libc::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
+}
+fn dsm_attach(shm: u64) -> i64 {
+    unsafe { libc::forma_dsm_attach(shm) }
+}
+fn sys_pty_alloc(path: &mut [u8]) -> i32 {
+    // flags=1：控制台分配（槽位 0，双 tty 防呆 EBUSY）
+    unsafe { libc::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 1) }
+}
+fn sys_pty_query(buf: &mut [u8]) -> i32 {
+    // flags=0：枚举全部槽位（每槽 20B）
+    unsafe { libc::forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
+}
+
+// ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
+
+static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
+
+fn kbdout_init() -> bool {
+    unsafe {
+        if !KBD_PTR.is_null() {
+            return true;
+        }
+        let shm = dsm_lookup(b"kbdout\0");
+        if shm <= 0 {
+            return false;
+        }
+        let va = dsm_attach(shm as u64);
+        if va <= 0 {
+            return false;
+        }
+        // 脏环防护：magic 检查（P1 最小：cap 必须为 2 的幂且在合理范围）
+        let cap = core::ptr::read_volatile((va as *const u32).add(2)) as u32;
+        if cap < 16 || cap > (1 << 20) || !cap.is_power_of_two() {
+            return false;
+        }
+        KBD_PTR = va as *mut u8;
+        true
+    }
+}
+
+fn kbd_char() -> Option<u8> {
+    if !kbdout_init() {
+        return None;
+    }
+    unsafe {
+        let ptr = KBD_PTR;
+        let head = core::ptr::read_volatile(ptr as *const u32);
+        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
+        if head == tail {
+            return None;
+        }
+        let cap = core::ptr::read_volatile((ptr as *const u32).add(2)) as u32;
+        if head >= cap || tail >= cap {
+            return None;
+        }
+        let b = core::ptr::read_volatile(ptr.add(16 + (head & (cap - 1)) as usize));
+        core::ptr::write_volatile(ptr as *mut u32, (head + 1) & (cap - 1));
+        Some(b)
+    }
+}
+
+fn nsleep(ms: u64) {
+    let req = libc::timespec { tv_sec: 0, tv_nsec: (ms * 1_000_000) as i64 };
+    let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
+}
+
+fn exit(code: i64) -> ! {
+    unsafe { libc::exit(code as i32) }
+}
+
+// ===== 输出：ONLCR 变换后写串口 =====
+
+fn out_transform_and_write(data: &[u8]) {
+    // \n → \r\n；其余原样。分批写，避免一次性大缓冲。
+    let mut out = [0u8; 1024];
+    let mut o = 0usize;
+    for &b in data {
+        if b == b'\n' {
+            out[o] = b'\r';
+            o += 1;
+            if o >= out.len() {
+                let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+                o = 0;
+            }
+        }
+        out[o] = b;
+        o += 1;
+        if o >= out.len() {
+            let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+            o = 0;
+        }
+    }
+    if o > 0 {
+        let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+    }
+}
+
+fn echo_write(op: libtty::EchoOp) {
+    match op {
+        libtty::EchoOp::Char(c) => {
+            let b = [c];
+            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 1) };
+        }
+        libtty::EchoOp::Backspace => {
+            let b = *b"\x08 \x08";
+            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 3) };
+        }
+        libtty::EchoOp::Newline => {
+            let b = *b"\r\n";
+            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 2) };
+        }
+    }
+}
+
+fn main() {
+    let mut out = std::io::stdout();
+    use std::io::Write as _;
+
+    // 1. 等待 kbdout（keybdmgr 可能晚于本服务就绪）
+    let mut ready = false;
+    for _ in 0..500 {
+        if kbdout_init() {
+            ready = true;
+            break;
+        }
+        nsleep(20);
+    }
+    if !ready {
+        // 键盘驱动未就绪：保留警告（tty 仍继续，但无键盘输入）
+        let _ = out.write_all(b"[tty] kbdout not ready\n");
+        let _ = out.flush();
+    }
+
+    // 2. 分配控制台 pty（槽位 0，内核保证唯一）
+    //    崩溃恢复：旧 tty 遗留时槽位 0 可能仍被旧 login 的 slave 占用
+    //    （master_refs=0）；等旧 login 读 EOF 退出 → 槽位回收 → 重试。
+    let mut path = [0u8; 64];
+    let mut mfd = sys_pty_alloc(&mut path);
+    if mfd < 0 {
+        // 查槽位 0：master_refs>0 = 真被其他进程占用（双 tty 违规），不重试。
+        let mut q = [0u8; 16 * 20];
+        let qn = sys_pty_query(&mut q);
+        let mut console_busy = false;
+        if qn >= 20 {
+            let mr = u32::from_le_bytes(q[12..16].try_into().unwrap());
+            if mr > 0 {
+                console_busy = true;
+            }
+        }
+        if !console_busy {
+            for _ in 0..100 {
+                nsleep(100);
+                mfd = sys_pty_alloc(&mut path);
+                if mfd >= 0 {
+                    break;
+                }
+            }
+        }
+        if mfd < 0 {
+            let _ = writeln!(out, "[tty] pty alloc failed err={}", mfd);
+            let _ = out.flush();
+            exit(1);
+        }
+    }
+
+    // 3. 解锁（默认 TIOCSPTLCK 上锁，open slave 需先解锁）
+    let mut lock: i32 = 0;
+    let rc = unsafe { libc::ioctl(mfd as i32, TIOCSPTLCK as libc::c_ulong, &mut lock as *mut i32) };
+    if rc < 0 {
+        let _ = writeln!(out, "[tty] unlock failed rc={}", rc);
+        let _ = out.flush();
+    }
+
+    // 3.5 降权：tty 专用 uid（v1 单用户模型，见 docs tty-design §9 P3）。
+    //     初始化（kbdout + console pty）已完成，后续仅用已打开 fd，
+    //     kill 前台依赖内核"同会话可 kill"权限模型。
+    if unsafe { libc::setuid(1000) } < 0 || unsafe { libc::setgid(1000) } < 0 {
+        let _ = writeln!(out, "[tty] drop privilege failed");
+        let _ = out.flush();
+    }
+
+    // 4. 主循环：输入（kbdout→行规程→master）+ 输出（master→ONLCR→串口）
+    let mut st = libtty::LineState::new();
+    loop {
+        // ---- 输出面：master 有数据就读（poll 阻塞，10ms 超时）----
+        // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
+        // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 10ms。
+        let mut pfds = [libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 }];
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 10) };
+        if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
+            // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
+            let mut buf = [0u8; 1024];
+            let n = unsafe { libc::read(mfd as i32, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                out_transform_and_write(&buf[..n as usize]);
+            }
+        }
+
+        // ---- 输入面：kbdout ----
+        if let Some(ch) = kbd_char() {
+            // termios 生效：每键同步内核状态（ECHO/ICANON/ISIG/控制字符）
+            sync_line_state(mfd as u32, &mut st);
+            match libtty::tty_line_edit(ch, &mut st) {
+                libtty::LineEvent::Echo(op) => echo_write(op),
+                libtty::LineEvent::Line => {
+                    // canonical 行结束：回显 CRLF + 交付整行（含 \n）
+                    echo_write(libtty::EchoOp::Newline);
+                    let mut line = [0u8; libtty::LINE_MAX + 1];
+                    line[..st.len].copy_from_slice(&st.buf[..st.len]);
+                    line[st.len] = b'\n';
+                    let _ = unsafe { libc::write(mfd as i32, line[..st.len + 1].as_ptr() as *const libc::c_void, st.len + 1) };
+                    st.clear();
+                }
+                libtty::LineEvent::Signal(c) => {
+                    // 回显 ^X（ECHOCTL 语义的简化）
+                    let mut e = [0u8; 3];
+                    e[0] = b'^';
+                    e[1] = c ^ 0x40;
+                    let _ = unsafe { libc::write(1, e[..2].as_ptr() as *const libc::c_void, 2) };
+                    let b = *b"\r\n";
+                    let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 2) };
+                    // 信号字符杀前台进程组（P2 ^C/^\；P3 加 ^Z→SIGTSTP 作业控制）
+                    let sig = match c {
+                        0x03 => Some(SIGINT),
+                        0x1c => Some(SIGQUIT),
+                        0x1a => Some(SIGTSTP),
+                        _ => None,
+                    };
+                    if let Some(sig) = sig {
+                        let mut pgid: i32 = 0;
+                        let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };
+                        if rc >= 0 && pgid > 0 {
+                            // 组广播：内核 sys_kill 负 pid 语义
+                            let _ = unsafe { libc::kill(-(pgid as i32), sig as i32) };
+                        }
+                    }
+                }
+                libtty::LineEvent::Ignore => {}
+            }
+        }
+        // 无键盘输入：直接回循环顶，poll(10ms) 负责定时睡眠。
+    }
+}

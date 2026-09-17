@@ -1,0 +1,685 @@
+//! RedoxFS to FormaOS VFS adapter.
+
+#![cfg(feature = "redoxfs")]
+
+use crate::filesystem::{FileSystem as VfsFileSystem, FsError};
+use crate::inode::{Inode as VfsInode, InodeKind};
+use crate::redoxfs_disk::FormaDisk;
+use crate::sync::SpinLock;
+use alloc::vec::Vec;
+use redoxfs::{FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
+use syscall::error::{Error as SysError, Result as SysResult, EIO};
+
+/// Superblock lock (P3/P4): guards the mounted RedoxFileSystem object and
+/// its transaction entry.  redoxfs 0.9 exposes `&mut FileSystem` APIs only,
+/// so every operation serialises here — per-inode parallelism is a P4 item
+/// that depends on replacing this crate or an upstream change, not on a
+/// fork of the vendored third-party code.  Our own metadata (page cache) is
+/// already striped above and does not contend on this lock.
+static REDOX: SpinLock<Option<RedoxFileSystem<FormaDisk>>> = SpinLock::new(None);
+
+const FILE_CACHE_PAGE: usize = 4096;
+const FILE_CACHE_ENTRIES: usize = 512;
+const FILE_CACHE_PATH: usize = 128;
+/// Window for batched read-ahead: one redoxfs transaction fills 32 page slots
+/// (one record), because every tx deep-clones the allocator (~10 ms in QEMU).
+const FILE_CACHE_WIN: usize = 128 * 1024;
+static FILE_CACHE_WIN_BUF: SpinLock<[u8; FILE_CACHE_WIN]> = SpinLock::new([0u8; FILE_CACHE_WIN]);
+
+/// Open-addressing hash table slot. Each slot is keyed by (path_hash XOR page).
+/// Collisions are resolved by overwrite — the latest access wins (pseudo-LRU).
+struct CachedFilePage {
+    /// 0 = empty slot
+    path_hash: u64,
+    path_len: u8,
+    path: [u8; FILE_CACHE_PATH],
+    page: u64,
+    len: u16,
+    data: [u8; FILE_CACHE_PAGE],
+}
+
+impl CachedFilePage {
+    const fn empty() -> Self {
+        CachedFilePage {
+            path_hash: 0,
+            path_len: 0,
+            path: [0u8; FILE_CACHE_PATH],
+            page: 0,
+            len: 0,
+            data: [0u8; FILE_CACHE_PAGE],
+        }
+    }
+}
+
+// Static hash table — avoids runtime heap allocation for the cache structure.
+// Each entry is ~4.5 KiB; 512 slots ≈ 2.3 MiB of BSS.
+//
+// P3/P4: the cache lock is striped (FILE_CACHE_SHARDS independent tables,
+// one lock each) so concurrent readers of different files never contend.
+// The RedoxFS backing store itself still serialises on `REDOX` (sb lock):
+// redoxfs 0.9 transactions take `&mut FileSystem`, so true per-inode
+// parallelism is blocked by the third-party crate's single-owner model —
+// the P4 landing point is a native FS or an upstream redoxfs change, not a
+// fork of the vendored crate.
+const FILE_CACHE_SHARDS: usize = 16;
+const FILE_CACHE_SHARD_ENTRIES: usize = FILE_CACHE_ENTRIES / FILE_CACHE_SHARDS;
+static FILE_CACHE: [SpinLock<[CachedFilePage; FILE_CACHE_SHARD_ENTRIES]>; FILE_CACHE_SHARDS] =
+    [const { SpinLock::new([const { CachedFilePage::empty() }; FILE_CACHE_SHARD_ENTRIES]) };
+        FILE_CACHE_SHARDS];
+
+/// Resolve a cache slot index into (shard lock, offset within the shard).
+#[inline]
+fn cache_shard(
+    slot: usize,
+) -> (
+    &'static SpinLock<[CachedFilePage; FILE_CACHE_SHARD_ENTRIES]>,
+    usize,
+) {
+    (
+        &FILE_CACHE[slot / FILE_CACHE_SHARD_ENTRIES],
+        slot % FILE_CACHE_SHARD_ENTRIES,
+    )
+}
+
+fn file_hash(path: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+/// Slot index for a (path_hash, page) pair in the open-addressing table.
+#[inline]
+fn cache_slot(path_hash: u64, page: u64) -> usize {
+    ((path_hash ^ page.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize) % FILE_CACHE_ENTRIES
+}
+
+fn invalidate_file_cache() {
+    // Zero out path_hash in every slot — O(entries) but cheap (no dealloc).
+    // Striped: take each shard lock in turn; never hold more than one.
+    for shard in FILE_CACHE.iter() {
+        for slot in shard.lock().iter_mut() {
+            slot.path_hash = 0;
+        }
+    }
+}
+
+fn fs_error<T>(_err: T) -> FsError {
+    FsError::Io
+}
+fn sys_error(_err: FsError) -> SysError {
+    SysError::new(EIO)
+}
+
+fn components(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+}
+
+fn parent_and_name(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    let split = trimmed.rfind('/')?;
+    let name = &trimmed[split + 1..];
+    if name.is_empty() {
+        return None;
+    }
+    Some((if split == 0 { "/" } else { &trimmed[..split] }, name))
+}
+
+fn normalize_path<'a>(path: &str, buf: &'a mut [u8; crate::vfs::MAX_PATH]) -> &'a str {
+    let mut len = 1usize;
+    buf[0] = b'/';
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            // walk back to the previous '/'
+            if len > 1 {
+                let slice = &buf[..len - 1];
+                if let Some(pos) = slice.iter().rposition(|&b| b == b'/') {
+                    len = pos + 1;
+                }
+            }
+            continue;
+        }
+        if len > 1 {
+            if len < crate::vfs::MAX_PATH {
+                buf[len] = b'/';
+                len += 1;
+            }
+        }
+        let bytes = part.as_bytes();
+        let copy = bytes.len().min(crate::vfs::MAX_PATH - len);
+        buf[len..len + copy].copy_from_slice(&bytes[..copy]);
+        len += copy;
+        if len >= crate::vfs::MAX_PATH {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[..len]).unwrap_or("/")
+}
+
+fn resolve_once(
+    tx: &mut redoxfs::Transaction<'_, FormaDisk>,
+    path: &str,
+) -> SysResult<TreeData<Node>> {
+    let mut node = tx.read_tree(TreePtr::<Node>::root())?;
+    for part in components(path) {
+        if !node.data().is_dir() {
+            return Err(sys_error(FsError::NotDir));
+        }
+        node = find_child(tx, node.ptr(), part)?;
+    }
+    Ok(node)
+}
+
+fn resolve(tx: &mut redoxfs::Transaction<'_, FormaDisk>, path: &str) -> SysResult<TreeData<Node>> {
+    // The image uses relative symlinks so all uutils command names can share
+    // one coreutils binary. Follow them at the filesystem boundary, before
+    // ELF loading or ordinary file operations inspect the node contents.
+    // Use two stack buffers and ping-pong between them to avoid heap allocation.
+    let mut bufs = [[0u8; crate::vfs::MAX_PATH]; 2];
+    let mut which = 0usize;
+    let current_len_init = normalize_path(path, &mut bufs[which]).len();
+    let mut current_len = current_len_init;
+    for _ in 0..16 {
+        let current_str =
+            core::str::from_utf8(&bufs[which][..current_len]).map_err(|_| sys_error(FsError::Io))?;
+        let node = resolve_once(tx, current_str)?;
+        if !node.data().is_symlink() {
+            return Ok(node);
+        }
+        let size = node.data().size() as usize;
+        if size == 0 || size > crate::vfs::MAX_PATH {
+            return Err(sys_error(FsError::Io));
+        }
+        let mut target_buf = [0u8; crate::vfs::MAX_PATH];
+        let read = tx.read_node(node.ptr(), 0, &mut target_buf[..size], 0, 0)?;
+        if read != size {
+            return Err(sys_error(FsError::Io));
+        }
+        let target =
+            core::str::from_utf8(&target_buf[..size]).map_err(|_| sys_error(FsError::InvalidArg))?;
+        let next = which ^ 1;
+        if target.starts_with('/') {
+            let s = normalize_path(target, &mut bufs[next]);
+            current_len = s.len();
+        } else {
+            // relative symlink: join with parent of current
+            let parent_end = bufs[which][..current_len]
+                .iter()
+                .rposition(|&b| b == b'/')
+                .unwrap_or(0);
+            let parent_len = if parent_end == 0 { 1 } else { parent_end };
+            // Build joined path into a temp buf, then normalize into bufs[next]
+            let mut join_buf = [0u8; crate::vfs::MAX_PATH];
+            let mut jlen = parent_len;
+            join_buf[..jlen].copy_from_slice(&bufs[which][..parent_len]);
+            if jlen > 1 && join_buf[jlen - 1] != b'/' {
+                join_buf[jlen] = b'/';
+                jlen += 1;
+            }
+            let copy = target.len().min(crate::vfs::MAX_PATH - jlen);
+            join_buf[jlen..jlen + copy].copy_from_slice(&target.as_bytes()[..copy]);
+            jlen += copy;
+            let joined =
+                core::str::from_utf8(&join_buf[..jlen]).map_err(|_| sys_error(FsError::Io))?;
+            let s = normalize_path(joined, &mut bufs[next]);
+            current_len = s.len();
+        }
+        which = next;
+    }
+    Err(sys_error(FsError::Io))
+}
+
+/// The image configuration declares a case-insensitive namespace. RedoxFS
+/// itself stores names verbatim, so retain the exact lookup fast path and
+/// only enumerate a directory when the caller used different ASCII casing.
+fn find_child(
+    tx: &mut redoxfs::Transaction<'_, FormaDisk>,
+    parent: TreePtr<Node>,
+    name: &str,
+) -> SysResult<TreeData<Node>> {
+    match tx.find_node(parent, name) {
+        Ok(node) => return Ok(node),
+        Err(exact_error) => {
+            let mut children = Vec::new();
+            tx.child_nodes(parent, &mut children)?;
+            for entry in children {
+                if let Some(entry_name) = entry.name() {
+                    if entry_name.eq_ignore_ascii_case(name) {
+                        return tx.find_node(parent, entry_name);
+                    }
+                }
+            }
+            return Err(exact_error);
+        }
+    }
+}
+
+fn with_fs<R>(
+    f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let mut guard = REDOX.lock();
+    f(guard.as_mut().ok_or(FsError::Io)?)
+}
+
+fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    with_fs(|fs| {
+        fs.tx(|tx| {
+            let node = resolve(tx, path)?;
+            if node.data().is_dir() {
+                return Err(sys_error(FsError::IsDir));
+            }
+            tx.read_node(node.ptr(), offset, buf, 0, 0)
+        })
+        .map_err(fs_error)
+    })
+}
+/// Read directly by TreePtr id, bypassing path resolution entirely.
+/// Returns `None` if the id is 0 (uncached) so callers fall back to path lookup.
+pub fn read_at_by_node_id(
+    node_id: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> Option<Result<usize, FsError>> {
+    if node_id == 0 {
+        return None;
+    }
+    let ptr = TreePtr::<Node>::new(node_id as u32);
+    Some(with_fs(|fs| {
+        fs.tx(|tx| tx.read_node(ptr, offset, buf, 0, 0))
+            .map_err(fs_error)
+    }))
+}
+
+/// Write directly by TreePtr id, bypassing path resolution entirely.
+/// Returns `None` if the id is 0 (uncached) so callers fall back to path lookup.
+pub fn write_at_by_node_id(
+    node_id: u64,
+    offset: u64,
+    data: &[u8],
+) -> Option<Result<usize, FsError>> {
+    if node_id == 0 {
+        return None;
+    }
+    invalidate_file_cache();
+    let ptr = TreePtr::<Node>::new(node_id as u32);
+    let r = with_fs(|fs| {
+        fs.tx(|tx| tx.write_node(ptr, offset, data, 0, 0))
+            .map_err(fs_error)
+    });
+    Some(r)
+}
+
+/// Resolve a path and return its TreePtr id for caching in the fd table.
+/// Returns 0 if the path resolves to a directory or on any error.
+pub fn resolve_node_id(path: &str) -> u64 {
+    with_fs(|fs| {
+        let v = fs.tx(|tx| -> SysResult<u64> {
+            let node = resolve(tx, path)?;
+            if node.data().is_dir() {
+                return Ok(0u64);
+            }
+            Ok(node.id() as u64)
+        })
+        .unwrap_or(0);
+        Ok(v)
+    })
+    .unwrap_or(0)
+}
+
+fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    let path_bytes = path.as_bytes();
+    if path_bytes.len() > FILE_CACHE_PATH {
+        return read_at_uncached(path, offset, buf);
+    }
+    let hash = file_hash(path);
+    let path_len = path_bytes.len() as u8;
+    let mut path_arr = [0u8; FILE_CACHE_PATH];
+    path_arr[..path_bytes.len()].copy_from_slice(path_bytes);
+
+    let mut done = 0usize;
+    while done < buf.len() {
+        let absolute = offset.saturating_add(done as u64);
+        let page = absolute / FILE_CACHE_PAGE as u64;
+        let in_page = (absolute % FILE_CACHE_PAGE as u64) as usize;
+        let take = (buf.len() - done).min(FILE_CACHE_PAGE - in_page);
+
+        let slot = cache_slot(hash, page);
+        let (shard_lock, slot_off) = cache_shard(slot);
+        let cached = {
+            let cache = shard_lock.lock();
+            let e = &cache[slot_off];
+            if e.path_hash == hash && e.page == page && e.path_len == path_len
+                && e.path[..path_bytes.len()] == path_arr[..path_bytes.len()]
+            {
+                Some((e.len as usize, e.data))
+            } else {
+                None
+            }
+        };
+
+        let (len, data) = match cached {
+            Some(value) => value,
+            None => {
+                // Batched window read: one tx fills all 8 page slots of the
+                // aligned 32 KiB window, so sequential reads (ELF loading)
+                // pay the allocator-clone tx cost once per window instead of
+                // once per page.
+                const WIN_PAGES: usize = FILE_CACHE_WIN / FILE_CACHE_PAGE;
+                let win_base = (page / WIN_PAGES as u64) * WIN_PAGES as u64;
+                let mut cur_data = [0u8; FILE_CACHE_PAGE];
+                let mut cur_len = 0usize;
+                {
+                    let mut win_guard = FILE_CACHE_WIN_BUF.lock();
+                    let win_buf = &mut win_guard[..];
+                    let win_off = win_base as u64 * FILE_CACHE_PAGE as u64;
+                    match read_at_uncached(path, win_off, win_buf) {
+                        Ok(n) if n > 0 => {
+                            for wp in 0..WIN_PAGES {
+                                let src = wp * FILE_CACHE_PAGE;
+                                if src >= n {
+                                    break;
+                                }
+                                let plen = (n - src).min(FILE_CACHE_PAGE);
+                                let pg = win_base + wp as u64;
+                                let slot = cache_slot(hash, pg);
+                                let (lock, off) = cache_shard(slot);
+                                let mut cache = lock.lock();
+                                let e = &mut cache[off];
+                                e.path_hash = hash;
+                                e.path_len = path_len;
+                                e.path = path_arr;
+                                e.page = pg;
+                                e.len = plen as u16;
+                                e.data[..plen].copy_from_slice(&win_buf[src..src + plen]);
+                            }
+                            let rel = (page - win_base) as usize * FILE_CACHE_PAGE;
+                            cur_len = (n - rel).min(FILE_CACHE_PAGE);
+                            cur_data[..cur_len].copy_from_slice(&win_buf[rel..rel + cur_len]);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            crate::idt::serial_line("[RedoxFS] page-cache fill failed");
+                            return Err(e);
+                        }
+                    }
+                }
+                (cur_len, cur_data)
+            }
+        };
+
+        if in_page >= len {
+            break;
+        }
+        let available = (len - in_page).min(take);
+        buf[done..done + available].copy_from_slice(&data[in_page..in_page + available]);
+        done += available;
+        if available < take {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+pub fn mount() -> Result<(), FsError> {
+    let fs = RedoxFileSystem::open(FormaDisk::new(), None, None, true).map_err(fs_error)?;
+    *REDOX.lock() = Some(fs);
+    Ok(())
+}
+
+pub fn mounted() -> bool {
+    REDOX.lock().is_some()
+}
+
+pub struct RedoxFs;
+
+impl VfsFileSystem for RedoxFs {
+    fn exists(&self, path: &str) -> bool {
+        self.lookup(path).is_ok()
+    }
+
+    fn lookup(&self, path: &str) -> Result<VfsInode, FsError> {
+        with_fs(|fs| {
+            let node = fs.tx(|tx| resolve(tx, path)).map_err(fs_error)?;
+            let data = node.data();
+            let kind = if data.is_dir() {
+                InodeKind::Directory
+            } else if data.is_symlink() {
+                InodeKind::Symlink
+            } else {
+                InodeKind::File
+            };
+            Ok(VfsInode {
+                ino: node.id() as u64,
+                kind,
+                size: data.size(),
+                nlink: data.links().min(u16::MAX as u32) as u16,
+                uid: data.uid(),
+                gid: data.gid().min(u16::MAX as u32) as u16,
+                mode: data.mode() & Node::MODE_PERM,
+                ctime: data.ctime().0,
+                mtime: data.mtime().0,
+            })
+        })
+    }
+
+    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        // Use the page cache for all RedoxFS reads.  Writes and mutable ops
+        // call invalidate_file_cache(), so the cache never serves stale data.
+        read_at_system_cached(path, offset, buf)
+    }
+
+
+    fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let node = resolve(tx, path)?;
+                if node.data().is_dir() {
+                    return Err(sys_error(FsError::IsDir));
+                }
+                tx.write_node(node.ptr(), offset, data, 0, 0)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let node = resolve(tx, path)?;
+                tx.write_node(node.ptr(), node.data().size(), data, 0, 0)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let node = resolve(tx, path)?;
+                tx.truncate_node(node.ptr(), len, 0, 0)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn create(&self, path: &str) -> Result<(), FsError> {
+        invalidate_file_cache();
+        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let parent = resolve(tx, parent)?;
+                tx.create_node(parent.ptr(), name, Node::MODE_FILE | 0o644, 0, 0)
+                    .map(|_| ())
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn unlink(&self, path: &str) -> Result<(), FsError> {
+        crate::idt::serial_hex_line("[D] RF-unlink pid=", crate::sched::current_pid() as u64);
+        crate::idt::serial_line(path);
+        invalidate_file_cache();
+        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let parent = resolve(tx, parent)?;
+                let node = tx.find_node(parent.ptr(), name)?;
+                tx.remove_node(parent.ptr(), name, node.data().mode() & Node::MODE_TYPE)
+                    .map(|_| ())
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn mkdir(&self, path: &str) -> Result<(), FsError> {
+        invalidate_file_cache();
+        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let parent = resolve(tx, parent)?;
+                tx.create_node(parent.ptr(), name, Node::MODE_DIR | 0o755, 0, 0)
+                    .map(|_| ())
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn rmdir(&self, path: &str) -> Result<(), FsError> {
+        invalidate_file_cache();
+        self.unlink(path)
+    }
+
+    fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
+        crate::idt::serial_hex_line("[D] RF-rename pid=", crate::sched::current_pid() as u64);
+        crate::idt::serial_line(old);
+        invalidate_file_cache();
+        let (old_parent, old_name) = parent_and_name(old).ok_or(FsError::InvalidArg)?;
+        let (new_parent, new_name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let old_parent = resolve(tx, old_parent)?;
+                let new_parent = resolve(tx, new_parent)?;
+                tx.rename_node(old_parent.ptr(), old_name, new_parent.ptr(), new_name)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let mut node = resolve(tx, path)?;
+                let kind = node.data().mode() & Node::MODE_TYPE;
+                node.data_mut().set_mode(kind | (mode & Node::MODE_PERM));
+                tx.sync_tree(node)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        let result = with_fs(|fs| {
+            fs.tx(|tx| {
+                let dir = resolve(tx, path)?;
+                if !dir.data().is_dir() {
+                    return Err(sys_error(FsError::NotDir));
+                }
+                let mut children = Vec::new();
+                tx.child_nodes(dir.ptr(), &mut children)?;
+                let mut written = 0usize;
+                let mut emitted = 0usize;
+                for entry in children.iter().skip(start) {
+                    let Some(name) = entry.name() else {
+                        continue;
+                    };
+                    let needed = name.len() + 1;
+                    if written + needed > out.len() {
+                        break;
+                    }
+                    out[written..written + name.len()].copy_from_slice(name.as_bytes());
+                    written += name.len();
+                    out[written] = b'\n';
+                    written += 1;
+                    emitted += 1;
+                }
+                Ok((written, emitted))
+            })
+            .map_err(fs_error)
+        });
+        result.unwrap_or((0, 0))
+    }
+
+    fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        let result = with_fs(|fs| {
+            fs.tx(|tx| {
+                let dir = resolve(tx, path)?;
+                if !dir.data().is_dir() { return Err(sys_error(FsError::NotDir)); }
+                let mut children = Vec::new();
+                tx.child_nodes(dir.ptr(), &mut children)?;
+                let mut written = 0usize;
+                let mut emitted = 0usize;
+                for entry in children.iter().skip(start) {
+                    let Some(name) = entry.name() else { continue; };
+                    let needed = name.len() + 2;
+                    if written + needed > out.len() { break; }
+                    // DirEntry stores only the child pointer in redoxfs 0.9;
+                    // read the node once here instead of going through VFS
+                    // stat/path resolution for every directory entry.
+                    out[written] = match tx.read_tree(entry.node_ptr()) {
+                        Ok(node) if node.data().is_dir() => 4,
+                        Ok(node) if node.data().is_symlink() => 10,
+                        Ok(_) => 8,
+                        Err(_) => 8,
+                    };
+                    written += 1;
+                    out[written..written + name.len()].copy_from_slice(name.as_bytes());
+                    written += name.len();
+                    out[written] = b'\n';
+                    written += 1;
+                    emitted += 1;
+                }
+                Ok((written, emitted))
+            }).map_err(fs_error)
+        });
+        result.unwrap_or((0, 0))
+    }
+
+    fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
+        let (parent, name) = parent_and_name(link).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let parent = resolve(tx, parent)?;
+                let node = tx.create_node(parent.ptr(), name, Node::MODE_SYMLINK | 0o777, 0, 0)?;
+                tx.write_node(node.ptr(), 0, target.as_bytes(), 0, 0)
+                    .map(|_| ())
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn readlink(&self, path: &str, out: &mut [u8]) -> Result<usize, FsError> {
+        self.read_at(path, 0, out)
+    }
+
+    fn hardlink(&self, old: &str, new: &str) -> Result<(), FsError> {
+        let (parent, name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let node = resolve(tx, old)?;
+                let parent = resolve(tx, parent)?;
+                tx.link_node(parent.ptr(), name, node.ptr())
+            })
+            .map_err(fs_error)
+        })
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "formaos-libsystem"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "system"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+
+[dependencies]
+unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }
+libc = { path = "../libc" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[workspace]
+members = ["sys"]
+
+[patch.crates-io]
+libc = { path = "../libc" }
+

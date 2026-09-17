@@ -1,0 +1,94 @@
+use crate::config::CWD_MAX;
+use crate::io;
+use libc;
+
+pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    put_user(buf, &mut n, unsafe { libc::getuid() as i32 });
+    put_bytes(buf, &mut n, b":");
+    put_group(buf, &mut n, unsafe { libc::getgid() as i32 });
+    put_bytes(buf, &mut n, b" [");
+    let mut cwd = [0u8; CWD_MAX];
+    unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
+    let cwd_s = cstr(&cwd);
+    put_bytes(buf, &mut n, cwd_s);
+    put_bytes(buf, &mut n, b"]$ ");
+    n
+}
+
+fn put_user(buf: &mut [u8], n: &mut usize, uid: i32) {
+    match uid {
+        0 => put_bytes(buf, n, b"root"),
+        1000 => put_bytes(buf, n, b"user1"),
+        _ => put_id(buf, n, uid),
+    }
+}
+
+fn put_group(buf: &mut [u8], n: &mut usize, gid: i32) {
+    match gid {
+        0 => put_bytes(buf, n, b"root"),
+        1000 => put_bytes(buf, n, b"users"),
+        _ => put_id(buf, n, gid),
+    }
+}
+
+fn put_id(buf: &mut [u8], n: &mut usize, id: i32) {
+    if id < 0 { put_bytes(buf, n, b"?"); return; }
+    let mut digits = [0u8; 10];
+    let count = u32_to_dec(id as u32, &mut digits);
+    put_bytes(buf, n, &digits[..count]);
+}
+
+fn put_bytes(dst: &mut [u8], at: &mut usize, src: &[u8]) {
+    let available = dst.len().saturating_sub(*at);
+    let n = src.len().min(available);
+    dst[*at..*at + n].copy_from_slice(&src[..n]);
+    *at += n;
+}
+
+pub(crate) fn print_prompt(buf: &[u8]) {
+    if unsafe { libc::tty_col() } > 0 { io::puts(b"\n"); }
+    unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, buf.len()) };
+}
+
+pub(crate) fn fmt_esc_n(n: usize, dir: u8, buf: &mut [u8]) -> usize {
+    buf[0] = 0x1b; buf[1] = b'[';
+    let ns = u32_to_dec(n as u32, &mut buf[2..]);
+    buf[2 + ns] = dir;
+    3 + ns
+}
+
+pub(crate) fn skip_ws(s: &[u8]) -> &[u8] {
+    let i = s.iter().position(|&c| c != b' ' && c != b'\t' && c != 0).unwrap_or(s.len());
+    &s[i..]
+}
+
+pub(crate) fn copy_cstr(src: &[u8], dst: &mut [u8]) {
+    let n = src.len().min(dst.len() - 1);
+    dst[..n].copy_from_slice(&src[..n]);
+    dst[n] = 0;
+}
+
+pub(crate) fn cstr(buf: &[u8]) -> &[u8] {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..n]
+}
+
+pub(crate) fn u32_to_dec(mut v: u32, buf: &mut [u8]) -> usize {
+    if v == 0 { buf[0] = b'0'; return 1; }
+    let mut tmp = [0u8; 10];
+    let mut i = 0usize;
+    while v > 0 { tmp[i] = b'0' + (v % 10) as u8; v /= 10; i += 1; }
+    for j in 0..i { buf[j] = tmp[i - 1 - j]; }
+    i
+}
+
+pub(crate) fn dec_to_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() { return None; }
+    let mut v: u32 = 0;
+    for &c in s {
+        if !c.is_ascii_digit() { return None; }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}

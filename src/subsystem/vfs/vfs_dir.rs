@@ -1,0 +1,158 @@
+use super::{fd, Errno, MAX_PATH};
+use crate::fs_driver::FsDriver;
+
+pub fn unlink(path: &str) -> Result<(), Errno> {
+    super::check_parent_access(path)?;
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(abs)?;
+    crate::fs_driver::FsBackend::for_path(abs).unlink(abs)
+}
+
+pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
+    super::check_parent_access(old)?;
+    super::check_parent_access(new)?;
+    let mut a = [0u8; MAX_PATH];
+    let la = super::resolve_into(old, &mut a)?;
+    let mut b = [0u8; MAX_PATH];
+    let lb = super::resolve_into(new, &mut b)?;
+    let sa = core::str::from_utf8(&a[..la]).map_err(|_| Errno::EINVAL)?;
+    let sb = core::str::from_utf8(&b[..lb]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(sa)?;
+    super::ensure_mutable_path(sb)?;
+    let bk_a = crate::fs_driver::FsBackend::for_path(sa);
+    let bk_b = crate::fs_driver::FsBackend::for_path(sb);
+    if bk_a != bk_b {
+        return Err(Errno::EINVAL);
+    }
+    bk_a.rename(sa, sb)?;
+
+    // cwd is stored as an absolute path. Rewrite all affected cwd values so a
+    // process remains in the same directory after it or one of its parents is
+    // renamed.
+    let old_bytes = sa.as_bytes();
+    let new_bytes = sb.as_bytes();
+    let mut procs = crate::process::table_locked();
+    for proc in procs.iter_mut() {
+        if proc.state == crate::process::ProcState::Free {
+            continue;
+        }
+        let cwd = proc.cwd.as_str().as_bytes();
+        if cwd == old_bytes
+            || (cwd.len() > old_bytes.len()
+                && cwd.starts_with(old_bytes)
+                && cwd[old_bytes.len()] == b'/')
+        {
+            let suffix = &cwd[old_bytes.len()..];
+            let total = new_bytes.len() + suffix.len();
+            if total <= crate::process::PROC_CWD_LEN {
+                let mut updated = [0u8; crate::process::PROC_CWD_LEN];
+                updated[..new_bytes.len()].copy_from_slice(new_bytes);
+                updated[new_bytes.len()..total].copy_from_slice(suffix);
+                proc.cwd.set(&updated[..total]);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn mkdir(path: &str) -> Result<(), Errno> {
+    super::check_parent_access(path)?;
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(abs)?;
+    crate::fs_driver::FsBackend::for_path(abs).mkdir(abs)
+}
+
+pub fn rmdir(path: &str) -> Result<(), Errno> {
+    super::check_parent_access(path)?;
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(abs)?;
+    if let Ok(st) = crate::fs_driver::FsBackend::for_path(abs).stat(abs) {
+        let procs = crate::process::table_locked();
+        if procs
+            .iter()
+            .any(|p| p.state != crate::process::ProcState::Free && p.cwd.inode == st.ino)
+        {
+            return Err(Errno::EBUSY);
+        }
+    }
+    crate::fs_driver::FsBackend::for_path(abs).rmdir(abs)
+}
+
+pub fn readdir<F: FnMut(&str)>(path: &str, mut f: F) -> Result<(), Errno> {
+    super::check_access(path, crate::security::Access::Read)?;
+    super::check_access(path, crate::security::Access::Execute)?;
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    let backend = crate::fs_driver::FsBackend::for_path(abs);
+    if !backend.exists(abs) {
+        return Err(Errno::ENOENT);
+    }
+    if !backend.is_dir(abs) {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut out = [0u8; 512];
+    let mut start = 0usize;
+    loop {
+        let (written, emitted) = backend.readdir(abs, start, &mut out);
+        if written == 0 {
+            break;
+        }
+        let chunk = core::str::from_utf8(&out[..written]).unwrap_or("");
+        for name in chunk.split('\n') {
+            if !name.is_empty() {
+                f(name);
+            }
+        }
+        start += emitted;
+        if emitted == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn readdir_fd(fdno: usize, buf: &mut [u8]) -> Result<(usize, usize), Errno> {
+    readdir_fd_impl(fdno, buf, false)
+}
+
+pub fn readdir_fd_typed(fdno: usize, buf: &mut [u8]) -> Result<(usize, usize), Errno> {
+    readdir_fd_impl(fdno, buf, true)
+}
+
+fn readdir_fd_impl(fdno: usize, buf: &mut [u8], typed: bool) -> Result<(usize, usize), Errno> {
+    // Snapshot path/offset/backend then drop FDS lock before calling backend:
+    // service backends (/dev /sys) rpc yields; holding the lock while yielding
+    // deadlocks on re-entry to the FDS lock.
+    let snap = fd::snapshot_fd(fdno)?;
+    let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+        .map_err(|_| Errno::EINVAL)?;
+    let start = usize::try_from(snap.offset).map_err(|_| Errno::EFBIG)?;
+    let (written, emitted) = if typed {
+        snap.backend.readdir_typed(name, start, buf)
+    } else {
+        snap.backend.readdir(name, start, buf)
+    };
+    let new_off = snap.offset.checked_add(emitted as u64).ok_or(Errno::EFBIG)?;
+    fd::set_offset(fdno, new_off)?;
+    Ok((written, emitted))
+}
+
+pub fn rewind_readdir_fd(fdno: usize, entries: usize) -> Result<(), Errno> {
+    fd::with_fd(fdno, |f| {
+        f.offset = f.offset.saturating_sub(entries as u64);
+        Ok(())
+    })
+}
+
+pub fn fd_is_dir(fdno: usize) -> bool {
+    let Ok(snap) = fd::snapshot_fd(fdno) else { return false };
+    let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize]).unwrap_or("");
+    snap.backend.is_dir(name)
+}

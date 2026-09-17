@@ -1,0 +1,14 @@
+[package]
+name = "forma-boot"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+uefi = { version = "0.35", features = ["alloc", "global_allocator", "logger"] }
+embedded-graphics = "0.8"
+log = "0.4"
+
+[build-dependencies]
+resvg = { version = "0.48", default-features = false }
+fontdue = "0.9"

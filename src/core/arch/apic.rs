@@ -1,0 +1,263 @@
+﻿// src/apic.rs — Local APIC (LAPIC) driver, x86_64
+//
+// The BSP keeps using the PIT for the existing scheduler. APs use their local
+// LAPIC timer only as an execution/liveness probe until per-CPU scheduling is
+// ready. The AP timer handler must therefore stay scheduler-free.
+//
+// LAPIC MMIO 默认物理基址 0xFEE0_0000，经内核 MMIO 区（PML4[3]，3-4 GiB 窗口）
+// 恒等映射，用户页表共享该条目（保持 supervisor，见 vmm_user/vmm_cow）。内核
+// 中断处理在任意进程 CR3 下均可直接 volatile 读写，无需切换页表。多核共享
+// 同一 MMIO 基址，但每个 CPU 访问到的是
+// 自己的 LAPIC（硬件按执行核路由）。
+
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// LAPIC MMIO 默认基址（IA32_APIC_BASE 复位默认值）。
+pub const LAPIC_DEFAULT_BASE: u32 = 0xFEE0_0000;
+
+// 寄存器偏移（相对 LAPIC 基址，均为 32 位对齐 MMIO）。
+const REG_ID: u32 = 0x020; // Local APIC ID
+#[allow(dead_code)]
+const REG_VER: u32 = 0x030; // Local APIC Version
+const REG_EOI: u32 = 0x0B0; // End Of Interrupt
+const REG_SVR: u32 = 0x0F0; // Spurious Interrupt Vector Register
+const REG_LVT_TIMER: u32 = 0x320; // Local Vector Table: timer
+const REG_TIMER_INITIAL: u32 = 0x380;
+const REG_TIMER_CURRENT: u32 = 0x390; // current count (decrements toward 0)
+const REG_TIMER_DIVIDE: u32 = 0x3E0;
+#[allow(dead_code)]
+const REG_ESR: u32 = 0x280; // Error Status
+const REG_ICR_LOW: u32 = 0x300; // Interrupt Command Register [31:0]
+const REG_ICR_HIGH: u32 = 0x310; // Interrupt Command Register [63:32]
+
+// SVR bit8 = APIC Software Enable。
+const SVR_ENABLE: u32 = 1 << 8;
+const SPURIOUS_VEC: u32 = 0xFF;
+pub const AP_TIMER_VECTOR: u8 = 40;
+const ICR_DM_FIXED: u32 = 0x0000_0000;
+const TIMER_PERIODIC: u32 = 1 << 17;
+const TIMER_DIVIDE_BY_16: u32 = 0b0011;
+
+// tickless 转换后的 AP timer 计数换算：初始为保守默认（bus≈100MHz、÷16
+// 分频 → 160ns/count → 10ms ≈ 62500），init_ap_timer 里用 CURRENT COUNT
+// 实测校准后覆盖。宁快勿慢：校准偏差只会让 slice/兜底变短（更频繁），
+// 变长（更慢）才危险。
+static APIC_COUNT_PER_10MS: AtomicU32 = AtomicU32::new(62_500);
+
+// ICR delivery-mode / 控制位。
+const ICR_DM_INIT: u32 = 0b101 << 8; // Delivery Mode = INIT
+const ICR_DM_STARTUP: u32 = 0b110 << 8; // Delivery Mode = Start-Up (SIPI)
+const ICR_LEVEL_ASSERT: u32 = 1 << 14; // Level = Assert
+const ICR_DELIV_PENDING: u32 = 1 << 12; // Delivery Status = Send Pending
+
+/// 当前使用的 LAPIC 基址（init_bsp 时从 MADT 读取，回退默认值）。
+static LAPIC_BASE: AtomicU32 = AtomicU32::new(LAPIC_DEFAULT_BASE);
+static AP_TIMER_TICKS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+#[inline(always)]
+fn reg_ptr(reg: u32) -> *mut u32 {
+    (LAPIC_BASE.load(Ordering::Relaxed) as usize + reg as usize) as *mut u32
+}
+
+#[inline(always)]
+fn read(reg: u32) -> u32 {
+    unsafe { read_volatile(reg_ptr(reg)) }
+}
+
+#[inline(always)]
+fn write(reg: u32, val: u32) {
+    unsafe {
+        write_volatile(reg_ptr(reg), val);
+    }
+}
+
+/// 本 CPU 的 LAPIC ID（bits 24..31）。
+/// 逻辑 cpu_id → 物理 APIC ID（SMP 阶段 4 第一块：跨核 IPI 需要）。
+/// BSP=0 在 init_bsp 登记；AP 在 ap_main 里按在线顺序登记。
+static CPU_APIC_IDS: [AtomicU32; 64] = [const { AtomicU32::new(0xFF) }; 64]; // 0xFF=未登记
+
+pub fn register_cpu(cpu_id: u8, apic_id: u8) {
+    if (cpu_id as usize) < CPU_APIC_IDS.len() {
+        CPU_APIC_IDS[cpu_id as usize].store(apic_id as u32, Ordering::Relaxed);
+    }
+}
+
+pub fn apic_id_of(cpu_id: u8) -> u32 {
+    CPU_APIC_IDS[cpu_id as usize].load(Ordering::Relaxed)
+}
+
+/// 向指定逻辑 CPU 发送「唤醒」IPI（fixed delivery，vector 40 = APIC timer
+/// handler）。目标核在 idle 的 sti;hlt 里被中断唤醒，其 handler 置
+/// need_resched，trap 返回路径即进调度器。
+pub fn send_ipi(cpu_id: u8) {
+    if (cpu_id as usize) >= CPU_APIC_IDS.len() {
+        return;
+    }
+    let apic = apic_id_of(cpu_id);
+    if apic == 0xFF {
+        return; // 未登记（不存在的核）；0 是合法 APIC ID（BSP 通常为 0），必须发送
+    }
+    icr_wait();
+    write(REG_ICR_HIGH, apic << 24);
+    write(REG_ICR_LOW, ICR_DM_FIXED | AP_TIMER_VECTOR as u32);
+}
+
+pub fn lapic_id() -> u8 {
+    (read(REG_ID) >> 24) as u8
+}
+
+/// 通知 LAPIC 中断处理完成（本阶段未接管 IRQ，暂留作后续用）。
+#[allow(dead_code)]
+pub fn eoi() {
+    write(REG_EOI, 0);
+}
+
+/// BSP 上启用 LAPIC：确定基址（MADT 优先），软启用 SVR。
+pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
+    register_cpu(0, lapic_id());
+
+    let madt_base = crate::acpi::lapic_addr();
+    LAPIC_BASE.store(
+        if madt_base != 0 {
+            madt_base
+        } else {
+            LAPIC_DEFAULT_BASE
+        },
+        Ordering::Relaxed,
+    );
+    // 软启用 + 设置 spurious 向量。
+    write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
+    crate::println!(
+        "[APIC] LAPIC @ {:#010x} enabled, BSP id={}",
+        LAPIC_BASE.load(Ordering::Relaxed),
+        lapic_id()
+    );
+}
+
+/// AP 的 LAPIC timer 初始化：校准 + 转 one-shot（tickless）。
+///
+/// 校准：以 ÷16 分频 + 周期模式 + 最大初始计数跑一小段忙等，
+/// 读 CURRENT COUNT 递减量推出每 10ms 的计数量，之后由调度器按
+/// 事件（slice / idle 兜底）one-shot 重臂。校准偏快是安全的：
+/// 只会让 slice 更短、兜底更频繁，不会让任何 deadline 变晚。
+pub fn init_ap_timer() {
+    // AP 的 local APIC 需要自己软启用（BSP 在 init_bsp 已启用，AP 没有；
+    // 重复写对 BSP 幂等）。否则 AP 的 LVT 定时器中断不会投递。
+    write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
+    write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
+    // 校准阶段：周期模式、满计数、忙等 ~80ms。
+    write(REG_LVT_TIMER, TIMER_PERIODIC | AP_TIMER_VECTOR as u32);
+    write(REG_TIMER_INITIAL, 0xFFFF_FFFF);
+    let t0 = read(REG_TIMER_CURRENT);
+    for _ in 0..80_000 {
+        unsafe {
+            crate::io::io_wait();
+        }
+    }
+    let t1 = read(REG_TIMER_CURRENT);
+    let elapsed = t0.wrapping_sub(t1);
+    if elapsed > 0 {
+        // elapsed ≈ 80ms 内递减量 → /8 = 每 10ms。
+        APIC_COUNT_PER_10MS.store(elapsed / 8, Ordering::Relaxed);
+    } else {
+        // 校准失败：保留默认 160ns/count 估算，上报 err 模块供排错。
+        crate::err::degrade(
+            crate::err::Code::ClkApicTimer,
+            "APIC timer calibration failed (zero count), using 160ns/count estimate",
+        );
+    }
+    // 转 one-shot（bit17=0）并 arm 一个 idle 兜底，中断处理里由调度器重臂。
+    write(REG_LVT_TIMER, AP_TIMER_VECTOR as u32);
+    arm_ap_timer(idle_count());
+}
+
+/// 每 10ms 的 APIC 计数量（校准后）。
+pub fn count_per_10ms() -> u32 {
+    APIC_COUNT_PER_10MS.load(Ordering::Relaxed)
+}
+
+/// BSP 的本地 APIC timer：与 AP 相同流程（÷16 校准 + 转 one-shot）。
+/// P6 起 BSP 不再由 PIT 100Hz 固定 tick 驱动调度，改由本 timer 的
+/// one-shot 重臂驱动（tickless）；PIT 仅保留墙钟/兜底。
+/// 校准失败时上报 err 模块，由调度器降级回 PIT。
+pub fn init_bsp_timer() {
+    init_ap_timer();
+    crate::dmesg::log(crate::dmesg::LOG_INFO, "apic: BSP local timer one-shot (tickless)");
+}
+
+/// 纳秒 → APIC 初始计数值（÷16 分频）。clamp 到 [1, 0xFFFF_FFFF]，
+/// 超出 32 位范围时饱和到最大（≈11 分钟 @160ns/count，兜底足够）。
+pub fn ns_to_count(ns: u64) -> u32 {
+    let cpm = APIC_COUNT_PER_10MS.load(Ordering::Relaxed) as u64;
+    let cnt = if cpm == 0 { 62_500 } else { cpm };
+    let count = ns.saturating_mul(cnt) / 10_000_000;
+    count.clamp(1, 0xFFFF_FFFF) as u32
+}
+
+/// one-shot 重臂：写入 INITIAL COUNT 即从新值开始递减，到期后不再自动重载。
+pub fn arm_ap_timer(count: u32) {
+    write(REG_TIMER_INITIAL, count);
+}
+
+/// idle 兜底周期（约 1s）对应的计数。
+pub fn idle_count() -> u32 {
+    count_per_10ms().saturating_mul(100)
+}
+
+/// 时间片（QUANTUM×10ms）对应的计数。
+pub fn slice_count() -> u32 {
+    count_per_10ms().saturating_mul(crate::sched::QUANTUM as u32)
+}
+
+pub fn timer_tick() {
+    let cpu_id = crate::percpu::cpu_id() as usize;
+    if cpu_id < AP_TIMER_TICKS.len() {
+        let tick = AP_TIMER_TICKS[cpu_id].fetch_add(1, Ordering::Relaxed) + 1;
+        if tick == 1 {
+            crate::idt::serial_smp_tick(cpu_id as u32);
+        }
+    }
+}
+
+/// 忙等 n 微秒的近似（用 io_wait ~1-4µs/次，不依赖中断/PIT）。
+fn udelay(us: u32) {
+    // io_wait 约 1-4µs，取保守下限按 1µs 计，多循环几次无妨。
+    for _ in 0..us {
+        unsafe {
+            crate::io::io_wait();
+        }
+    }
+}
+
+/// 等待 ICR 的 Delivery Status 清零（上一条 IPI 已被接受）。
+fn icr_wait() {
+    for _ in 0..1000 {
+        if read(REG_ICR_LOW) & ICR_DELIV_PENDING == 0 {
+            return;
+        }
+        unsafe {
+            crate::io::io_wait();
+        }
+    }
+}
+
+/// 向指定 APIC ID 的 AP 发送标准 INIT-SIPI-SIPI 序列。
+/// `vector` = trampoline 物理页号（页地址 >> 12），如 0x8000 → 0x08。
+pub fn send_init_sipi(apic_id: u8, vector: u8) {
+    let dest = (apic_id as u32) << 24;
+
+    // 1) INIT（assert）：ICR_HIGH 设目标，ICR_LOW 设 INIT + level assert。
+    write(REG_ICR_HIGH, dest);
+    write(REG_ICR_LOW, ICR_DM_INIT | ICR_LEVEL_ASSERT);
+    icr_wait();
+    udelay(10_000); // 10ms
+
+    // 2) SIPI ×2（Intel MP 规范推荐发两次），间隔 ~200µs。
+    for _ in 0..2 {
+        write(REG_ICR_HIGH, dest);
+        write(REG_ICR_LOW, ICR_DM_STARTUP | (vector as u32));
+        icr_wait();
+        udelay(200); // 200µs
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "lockstress"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "lockstress"
+path = "src/main.rs"
+
+[dependencies]
+forma-libc-head = { path = "../libc-head" }

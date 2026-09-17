@@ -1,0 +1,954 @@
+From 07d3fd25585fb6913e1a83c0cf8ed45899dec25f Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Mon, 7 Sep 2026 17:32:02 +0800
+Subject: [PATCH 14/23] =?UTF-8?q?P1:=20demand=20paging=EF=BC=88VMA=20?=
+ =?UTF-8?q?=E5=8C=BA=E9=97=B4=E8=AE=B0=E5=BD=95=20+=20=E5=8C=BF=E5=90=8D?=
+ =?UTF-8?q?=E9=A1=B5=E6=83=B0=E6=80=A7=E5=88=86=E9=85=8D=20+=20copy=20?=
+ =?UTF-8?q?=E5=85=9C=E5=BA=95=20+=20fork/exec=20=E9=80=82=E9=85=8D?=
+ =?UTF-8?q?=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- vmm: 新增 VMA 类型与区间工具（vma_insert/find/overlaps/remove_range），
+  匿名 mmap 与 exec 初始栈的虚拟区间+权限唯一权威
+- mmap: 改为保留式映射（只建页表目录层），物理帧延迟到缺页；
+  munmap/mprotect 同步维护 VMA
+- #PF: exc_pf 新增 demand-paging 分支（VMA 命中则惰性分配，读写均可）
+- copy 兜底: copy_to_user/copy_from_user/copy_user_str 对保留页
+  按 VMA 惰性分配，内核读用户 mmap 区不再 EFAULT
+- fork: 继承 VMA（配合 COW 页共享）；exec: 重建栈 VMA
+- protect_user_pages: 保留区无叶页跳过；非 COW 页允许只读->可写切换
+- 回归: userspace/pagestress（mmap 8MiB + 逐页触碰 + mprotect 往返
+  + fork COW 隔离 + munmap）+ boot/tests/pagestress.js
+---
+ boot/image_config.json                 |   1 +
+ boot/tests/pagestress.js               |  24 ++++
+ src/core/arch/idt_traps.rs             |  14 +++
+ src/core/memory/vmm.rs                 | 114 +++++++++++++++++-
+ src/core/memory/vmm_access.rs          |   2 +-
+ src/core/memory/vmm_cow.rs             |   7 +-
+ src/core/memory/vmm_user.rs            | 141 +++++++++++++++++++++-
+ src/subsystem/process/process_types.rs |   5 +
+ src/subsystem/syscall/sys_mm.rs        | 116 ++++++++++++++----
+ src/subsystem/syscall/sys_proc.rs      |  16 +++
+ src/subsystem/syscall/syscall.rs       |  27 ++++-
+ userspace/Cargo.toml                   |   1 +
+ userspace/pagestress/Cargo.toml        |  11 ++
+ userspace/pagestress/src/main.rs       | 159 +++++++++++++++++++++++++
+ 14 files changed, 599 insertions(+), 39 deletions(-)
+ create mode 100644 boot/tests/pagestress.js
+ create mode 100644 userspace/pagestress/Cargo.toml
+ create mode 100644 userspace/pagestress/src/main.rs
+
+diff --git a/boot/image_config.json b/boot/image_config.json
+index 888412a..27cc3b8 100644
+--- a/boot/image_config.json
++++ b/boot/image_config.json
+@@ -229,6 +229,7 @@
+    "stdthread",
+    "schedstress",
+    "lockstress",
++   "pagestress",
+ 
+    {
+     "name": "dynprog",
+diff --git a/boot/tests/pagestress.js b/boot/tests/pagestress.js
+new file mode 100644
+index 0000000..3aa2201
+--- /dev/null
++++ b/boot/tests/pagestress.js
+@@ -0,0 +1,24 @@
++// boot/tests/pagestress.js — demand paging 内存地基（P1）回归。
++// mmap 8MiB 匿名保留区间 → 逐页触碰（缺页惰性分配）→ mprotect 往返 →
++// fork 子进程写全段（COW 隔离）→ munmap 释放。任一 FAIL 即用例失败。
++const { Vm, vgaHas, noCrash, waitScreen } = require('../testlib');
++
++module.exports = {
++  name: 'pagestress',
++  desc: 'demand paging: mmap reserve + lazy fault + mprotect + fork COW + munmap',
++  async run() {
++    const vm = new Vm({ smp: 3 });
++    await vm.start();
++    await vm.line('pagestress');
++    const g = await waitScreen(vm, '[pagestress] PASS', 40000);
++    noCrash(vm);
++    vgaHas(g, '[pagestress] mmap 8MiB anonymous (demand paging)');
++    vgaHas(g, '[pagestress] touch+verify 2048 pages OK');
++    vgaHas(g, '[pagestress] mprotect round-trip OK');
++    vgaHas(g, '[pagestress] fork COW isolation OK');
++    vgaHas(g, '[pagestress] munmap OK');
++    vgaHas(g, '[pagestress] PASS');
++    vgaHas(g, '$');
++    await vm.stop();
++  },
++};
+diff --git a/src/core/arch/idt_traps.rs b/src/core/arch/idt_traps.rs
+index c8dad30..0a0fe57 100644
+--- a/src/core/arch/idt_traps.rs
++++ b/src/core/arch/idt_traps.rs
+@@ -318,6 +318,20 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64)
+         serial_line("[#PF] COW unresolved");
+     }
+ 
++    // demand paging：用户态读/写缺页，若落在 VMA 区间内则惰性分配匿名帧
++    // （mmap 保留区间 / exec 初始栈的首次访问）。写访问要求 VMA 可写。
++    if is_user {
++        let pid = crate::sched::current_pid();
++        let mut procs = crate::process::table_locked();
++        if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
++            if crate::vmm::with_user_page_tables(|| {
++                crate::vmm::lazy_alloc_user_page(&proc.page_dir, &proc.vmas, cr2, is_write)
++            }) {
++                return; // frame installed, retry the instruction
++            }
++        }
++    }
++
+     // Unresolvable USER-mode fault (e.g. ring-3 touching kernel memory, or a
+     // wild pointer): this is a per-process error, NOT a kernel bug.  POSIX
+     // default action for SIGSEGV is to terminate the offending process — do
+diff --git a/src/core/memory/vmm.rs b/src/core/memory/vmm.rs
+index cd0a2d6..12759e1 100644
+--- a/src/core/memory/vmm.rs
++++ b/src/core/memory/vmm.rs
+@@ -3,6 +3,7 @@
+ 
+ use crate::pmm::{PhysAddr, PAGE_SIZE};
+ use crate::sync::SpinLock;
++use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicU16, Ordering};
+ 
+ // Keep user images above the bootstrap physical mapping and kernel low region.
+@@ -45,6 +46,112 @@ pub(super) const PTE_HUGE: u64 = 1 << 7;
+ pub(super) const PTE_GLOBAL: u64 = 1 << 8; // G bit: not flushed by CR3 writes
+ pub(super) const PTE_COW: u64 = 1 << 9;
+ pub(super) const PTE_KSHARED: u64 = 1 << 10;
++
++// -----------------------------------------------------------------------
++// VMA 区间记录（demand paging 的虚拟地址元数据）
++//
++// 匿名映射（mmap / exec 初始栈）只登记虚拟区间并建页表目录层，物理帧
++// 延迟到首次访问（缺页）时分配。VMA 列表是"哪些虚拟地址合法、有何权限"
++// 的唯一权威：mmap 冲突检测、缺页惰性分配、内核 copy 兜底都查它。
++// -----------------------------------------------------------------------
++pub const VMA_READ: u32 = 1;
++pub const VMA_WRITE: u32 = 2;
++pub const VMA_EXEC: u32 = 4;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum VmaKind {
++    /// exec 初始用户栈（guard 之上）。
++    Stack,
++    /// mmap 匿名映射 / brk 堆扩展。
++    Mmap,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Vma {
++    /// 页对齐起始地址（含）。
++    pub base: u64,
++    /// 页对齐结束地址（不含）。
++    pub end: u64,
++    /// VMA_READ | VMA_WRITE | VMA_EXEC。
++    pub prot: u32,
++    pub kind: VmaKind,
++}
++
++impl Vma {
++    pub fn contains(&self, addr: u64) -> bool {
++        addr >= self.base && addr < self.end
++    }
++    pub fn overlaps(&self, start: u64, end: u64) -> bool {
++        start < self.end && end > self.base
++    }
++    pub fn writable(&self) -> bool {
++        self.prot & VMA_WRITE != 0
++    }
++}
++
++/// 插入 VMA，保持按 base 升序；与相邻同 prot/kind 区间合并。区间必须
++/// 与现有 VMA 不重叠（调用方先做冲突检查）。
++pub fn vma_insert(vmas: &mut Vec<Vma>, vma: Vma) {
++    if vma.end <= vma.base {
++        return;
++    }
++    let pos = vmas
++        .iter()
++        .position(|v| v.base >= vma.end)
++        .unwrap_or(vmas.len());
++    let mut merged = vma;
++    // 向后合并（同 kind+prot 的相邻区间）。
++    let mut idx = pos;
++    while idx < vmas.len()
++        && vmas[idx].base == merged.end
++        && vmas[idx].kind == merged.kind
++        && vmas[idx].prot == merged.prot
++    {
++        merged.end = vmas[idx].end;
++        idx += 1;
++    }
++    vmas.splice(pos..idx, [merged]);
++    // 向前合并（新区间与上一个区间相邻且同质）。
++    if pos > 0 {
++        let prev = &mut vmas[pos - 1];
++        if prev.kind == merged.kind && prev.prot == merged.prot && prev.end == merged.base {
++            prev.end = merged.end;
++            vmas.remove(pos);
++        }
++    }
++}
++
++/// 返回包含 `addr` 的 VMA（若有）。
++pub fn vma_find(vmas: &[Vma], addr: u64) -> Option<&Vma> {
++    // 线性扫描即可（进程的匿名区间数量级为个位到几十个）。
++    vmas.iter().find(|v| v.contains(addr))
++}
++
++/// 区间 [start, end) 是否与任一 VMA 重叠。
++pub fn vma_overlaps(vmas: &[Vma], start: u64, end: u64) -> bool {
++    vmas.iter().any(|v| v.overlaps(start, end))
++}
++
++/// munmap 语义：从 [base, end) 裁剪/删除重叠的 VMA 条目。
++pub fn vma_remove_range(vmas: &mut Vec<Vma>, base: u64, end: u64) {
++    if end <= base {
++        return;
++    }
++    let mut kept: Vec<Vma> = Vec::new();
++    for v in vmas.drain(..) {
++        if !v.overlaps(base, end) {
++            kept.push(v);
++            continue;
++        }
++        if v.base < base {
++            kept.push(Vma { base: v.base, end: base, prot: v.prot, kind: v.kind });
++        }
++        if v.end > end {
++            kept.push(Vma { base: end, end: v.end, prot: v.prot, kind: v.kind });
++        }
++    }
++    *vmas = kept;
++}
+ // User shared-memory leaf: fork retains this mapping writable and shared,
+ // unlike ordinary anonymous/private COW pages.
+ pub(super) const PTE_SHM: u64 = 1 << 11;
+@@ -255,7 +362,9 @@ mod kernel;
+ #[path = "vmm_user.rs"]
+ mod user;
+ 
+-pub use access::{is_user_page_mapped, read_user, translate, user_page_entries, write_user};
++pub use access::{
++    is_user_page_mapped, leaf_pte_ptr, read_user, translate, user_page_entries, write_user,
++};
+ pub use cow::{clone_user_pd, cow_fault, ensure_user_writable};
+ pub use kernel::{
+     aperture_phys, init, init_pat, map_kernel_aperture, map_phys_pages, map_physical_range,
+@@ -263,7 +372,8 @@ pub use kernel::{
+ };
+ pub use user::{
+     create_user_pd, find_free_user_range, find_random_free_user_range, free_user_pd,
+-    map_user_frame, map_user_huge_frame, map_user_pages, protect_user_pages, replace_user_frame, unmap_user_pages,
++    lazy_alloc_user_page, map_user_frame, map_user_huge_frame, map_user_pages,
++    map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages,
+ };
+ 
+ /// Map the 2 MiB region containing `phys` into the kernel MMIO aperture.
+diff --git a/src/core/memory/vmm_access.rs b/src/core/memory/vmm_access.rs
+index 0a969c1..f07e374 100644
+--- a/src/core/memory/vmm_access.rs
++++ b/src/core/memory/vmm_access.rs
+@@ -99,7 +99,7 @@ pub fn user_page_entries(pd: &UserPageDir, virt: u64) -> [u64; 4] {
+     }
+ }
+ 
+-pub(super) unsafe fn leaf_pte_ptr(pd_phys: u64, virt: u64) -> Option<*mut u64> {
++pub unsafe fn leaf_pte_ptr(pd_phys: u64, virt: u64) -> Option<*mut u64> {
+     let pml4 = phys_win(pd_phys) as *const u64;
+     let e4 = *pml4.add(idx(virt, 4));
+     if e4 & PTE_PRESENT == 0 {
+diff --git a/src/core/memory/vmm_cow.rs b/src/core/memory/vmm_cow.rs
+index c9462c5..1496087 100644
+--- a/src/core/memory/vmm_cow.rs
++++ b/src/core/memory/vmm_cow.rs
+@@ -121,11 +121,14 @@ pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> bool {
+     handled
+ }
+ 
+-pub fn ensure_user_writable(pd: &UserPageDir, virt: u64) -> bool {
++/// 确保 `virt` 页可写。已映射：解 COW / 检查 PTE_W。未映射：若落在 VMA
++/// 区间内则惰性分配匿名帧（demand paging 的内核 copy 兜底）——`vmas`
++/// 传空切片则不做惰性分配（纯权限检查场景）。
++pub fn ensure_user_writable(pd: &UserPageDir, vmas: &[Vma], virt: u64) -> bool {
+     let pte = unsafe { under_kern_pd(|| leaf_pte_ptr(pd.phys, virt).map(|pointer| *pointer)) };
+     let pte = match pte {
+         Some(entry) if entry & PTE_PRESENT != 0 && entry & PTE_USER != 0 => entry,
+-        _ => return false,
++        _ => return super::user::lazy_alloc_user_page(pd, vmas, virt, true),
+     };
+     if pte & PTE_COW != 0 {
+         return cow_fault(pd, virt);
+diff --git a/src/core/memory/vmm_user.rs b/src/core/memory/vmm_user.rs
+index 2e056fc..713fe4c 100644
+--- a/src/core/memory/vmm_user.rs
++++ b/src/core/memory/vmm_user.rs
+@@ -175,6 +175,120 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
+     true
+ }
+ 
++/// 保留式匿名映射（demand paging）：只建 pml4/pdpt/pd 目录层，叶页表
++/// 与物理帧延迟到首次访问（缺页）时分配。大范围 mmap 不再立即消耗
++/// 物理帧与叶页表——1 GiB 映射从约 1 GiB 物理降到约 2 MiB 目录表。
++pub fn map_user_range_reserve(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> bool {
++    if !pd.is_valid() {
++        return false;
++    }
++    if num_pages == 0 || virt_base % PAGE_SIZE as u64 != 0 {
++        return false;
++    }
++    let span = match (num_pages as u64).checked_mul(PAGE_SIZE as u64) {
++        Some(v) => v,
++        None => return false,
++    };
++    let end = match virt_base.checked_add(span) {
++        Some(v) => v,
++        None => return false,
++    };
++    if virt_base < USER_BASE || end > USER_MAX {
++        return false;
++    }
++    unsafe {
++        under_kern_pd(|| {
++            // 逐 2 MiB 段确保 pml4/pdpt/pd 存在（幂等）；PT 表与叶帧缺页时建。
++            let mut page = 0usize;
++            while page < num_pages {
++                let virt = virt_base + page as u64 * PAGE_SIZE as u64;
++                let pml4 = pd.phys;
++                let pdpt = match ensure_table(pml4, idx(virt, 4), 4) {
++                    Some(t) => t,
++                    None => return false,
++                };
++                if ensure_table(pdpt, idx(virt, 3), 3).is_none() {
++                    return false;
++                }
++                // 跳过整个 2 MiB 段（目录已建，无需逐页）。
++                page += 512 - idx(virt, 1);
++            }
++            true
++        });
++    }
++    true
++}
++
++/// 缺页惰性分配（用户态 #PF 与内核 copy 兜底共用）：`virt` 落在 VMA
++/// 区间内时分配匿名帧并填入页表。`want_write` 要求 VMA 可写；页表缺失
++/// 的目录层用 ensure_table 现建。成功返回 true（指令重试即可）。
++pub fn lazy_alloc_user_page(
++    pd: &UserPageDir,
++    vmas: &[Vma],
++    virt: u64,
++    want_write: bool,
++) -> bool {
++    if !pd.is_valid() || virt < USER_BASE || virt >= USER_MAX {
++        return false;
++    }
++    let vma = match vma_find(vmas, virt) {
++        Some(v) => v,
++        None => return false,
++    };
++    if want_write && !vma.writable() {
++        return false;
++    }
++    let frame = match alloc_user_frame() {
++        Some(f) => f,
++        None => return false,
++    };
++    crate::pmm::inc_refcount(frame);
++    let ok = unsafe {
++        under_kern_pd(|| {
++            let pml4 = pd.phys;
++            let pdpt = match ensure_table(pml4, idx(virt, 4), 4) {
++                Some(t) => t,
++                None => return false,
++            };
++            let pdt = match ensure_table(pdpt, idx(virt, 3), 3) {
++                Some(t) => t,
++                None => return false,
++            };
++            let pt = match ensure_table(pdt, idx(virt, 2), 2) {
++                Some(t) => t,
++                None => return false,
++            };
++            let pte = (pt as *mut u64).add(idx(virt, 1));
++            if *pte & PTE_PRESENT != 0 {
++                // 竞态：另一个路径已填帧——释放本帧，复用现成的。
++                if crate::pmm::dec_refcount(frame) == 0 {
++                    unsafe { free_frame(frame) };
++                }
++                return true;
++            }
++            let mut flags = PTE_USER | PTE_PRESENT;
++            if vma.writable() {
++                flags |= PTE_WRITABLE;
++            }
++            if vma.prot & VMA_EXEC == 0 {
++                flags |= PTE_NX;
++            }
++            *pte = frame | flags;
++            true
++        })
++    };
++    if !ok {
++        if crate::pmm::dec_refcount(frame) == 0 {
++            unsafe { free_frame(frame) };
++        }
++        return false;
++    }
++    unsafe {
++        core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
++    }
++    true
++}
++
+ /// Map an existing physical frame into a previously unmapped user page.
+ /// The caller owns one reference to `frame`; this mapping takes an additional
+ /// reference which is released by `unmap_user_pages` or address-space teardown.
+@@ -442,10 +556,21 @@ pub fn protect_user_pages(
+     }
+     // A writable COW mapping must first become private. Re-enabling PTE_W on
+     // the shared frame would let one process mutate its sibling's memory.
++    // Non-COW pages need no pre-condition: mprotect itself controls the
++    // permission bits (including read-only -> writable transitions). Pages
++    // with no leaf PTE yet (demand-paging reserve) are skipped: their
++    // permissions are decided by the VMA at fault time.
+     if writable {
+         for page in 0..num_pages {
+-            if !ensure_user_writable(pd, virt_base + page as u64 * PAGE_SIZE as u64) {
+-                return false;
++            let virt = virt_base + page as u64 * PAGE_SIZE as u64;
++            let pte = unsafe { under_kern_pd(|| leaf_pte_ptr(pd.phys, virt).map(|p| *p)) };
++            match pte {
++                Some(e) if e & PTE_PRESENT != 0 && e & PTE_USER != 0 => {
++                    if e & PTE_COW != 0 && !cow_fault(pd, virt) {
++                        return false;
++                    }
++                }
++                _ => {}
+             }
+         }
+     }
+@@ -455,19 +580,25 @@ pub fn protect_user_pages(
+                 let virt = virt_base + page as u64 * PAGE_SIZE as u64;
+                 let e4 = *(phys_win(pd.phys) as *const u64).add(idx(virt, 4));
+                 if e4 & PTE_PRESENT == 0 {
+-                    return false;
++                    continue;
+                 }
+                 let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(idx(virt, 3));
+                 if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+                     return false;
+                 }
+                 let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(idx(virt, 2));
+-                if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
++                if e2 & PTE_PRESENT == 0 {
++                    continue; // demand-paging reserve: no PT yet, VMA governs
++                }
++                if e2 & PTE_HUGE != 0 {
+                     return false;
+                 }
+                 let pte_ref = (phys_win(e2 & ADDR_MASK) as *mut u64).add(idx(virt, 1));
+                 let pte = *pte_ref;
+-                if pte & PTE_PRESENT == 0 || pte & PTE_KSHARED != 0 {
++                if pte & PTE_PRESENT == 0 {
++                    continue; // demand-paging reserve: VMA governs fault-time perms
++                }
++                if pte & PTE_KSHARED != 0 {
+                     return false;
+                 }
+                 let mut flags = pte;
+diff --git a/src/subsystem/process/process_types.rs b/src/subsystem/process/process_types.rs
+index aae5261..f41d9b9 100644
+--- a/src/subsystem/process/process_types.rs
++++ b/src/subsystem/process/process_types.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::println;
+ use crate::vmm::UserPageDir;
++use crate::vmm::{Vma, VmaKind};
+ use alloc::vec::Vec;
+ use core::sync::atomic::{AtomicU32, Ordering};
+ 
+@@ -355,6 +356,9 @@ pub struct Process {
+     /// Placement hint for anonymous mappings. The VMM verifies every range
+     /// against the active page table, so this is not part of the user ABI.
+     pub mmap_brk: u64,
++    /// VMA 区间记录（demand paging）：匿名 mmap 与 exec 初始栈的虚拟
++    /// 区间 + 权限。缺页惰性分配、mmap 冲突检测、内核 copy 兜底共用。
++    pub vmas: Vec<Vma>,
+     /// Guard page and mapped bounds of the initial user stack. These are
+     /// kernel metadata, not fixed user ABI addresses.
+     pub user_stack_guard: u64,
+@@ -393,6 +397,7 @@ impl Process {
+             cwd: ProcCwd::root(),
+             esc: EscBuf::empty(),
+             mmap_brk: 0,
++            vmas: Vec::new(),
+             user_stack_guard: 0,
+             user_stack_base: 0,
+             user_stack_top: 0,
+diff --git a/src/subsystem/syscall/sys_mm.rs b/src/subsystem/syscall/sys_mm.rs
+index 3e74115..dbac143 100644
+--- a/src/subsystem/syscall/sys_mm.rs
++++ b/src/subsystem/syscall/sys_mm.rs
+@@ -2,28 +2,65 @@
+ //   mmap / munmap / getenv / setenv / unsetenv
+ 
+ use super::*;
++use alloc::vec::Vec;
+ 
+ fn find_non_stack_range(proc: &process::Process, pages: usize) -> Option<u64> {
+-    let random = vmm::with_user_page_tables(|| {
+-        vmm::find_random_free_user_range(&proc.page_dir, vmm::USER_BASE, pages, vmm::USER_MMAP_MAX)
+-    })?;
+-    let span = (pages as u64).checked_mul(pmm::PAGE_SIZE as u64)?;
+-    let random_end = random.checked_add(span)?;
+-    if !proc.overlaps_initial_stack(random, random_end) {
+-        return Some(random);
++    // demand paging 后 mmap 只登记 VMA、不建叶页表，页表级空闲查找会把
++    // 已保留区间误判为空闲。这里改为在"已占用区间"（VMA + 初始栈）的
++    // 补集上扫描空洞——占用列表按 base 排序合并后，从随机起点探测。
++    let bytes = (pages as u64).checked_mul(pmm::PAGE_SIZE as u64)?;
++    if bytes == 0 {
++        return None;
+     }
+-
+-    vmm::with_user_page_tables(|| {
+-        vmm::find_free_user_range(
+-            &proc.page_dir,
+-            proc.user_stack_top,
+-            pages,
+-            vmm::USER_MMAP_MAX,
+-        )
+-        .or_else(|| {
+-            vmm::find_free_user_range(&proc.page_dir, vmm::USER_BASE, pages, proc.user_stack_guard)
+-        })
+-    })
++    let mut occ: Vec<(u64, u64)> = proc.vmas.iter().map(|v| (v.base, v.end)).collect();
++    if proc.user_stack_guard != 0 {
++        occ.push((proc.user_stack_guard, proc.user_stack_top));
++    }
++    occ.sort_unstable();
++    let mut merged: Vec<(u64, u64)> = Vec::new();
++    for (s, e) in occ {
++        if let Some(last) = merged.last_mut() {
++            if s <= last.1 {
++                if e > last.1 {
++                    last.1 = e;
++                }
++                continue;
++            }
++        }
++        merged.push((s, e));
++    }
++    let floor = vmm::USER_BASE;
++    let ceiling = vmm::USER_MMAP_MAX;
++    let span_room = ceiling.checked_sub(floor)?;
++    if bytes > span_room {
++        return None;
++    }
++    let slots = (span_room - bytes) / pmm::PAGE_SIZE as u64 + 1;
++    let seed = crate::entropy::next_u64()?;
++    let mut cursor = floor + (seed % slots) * pmm::PAGE_SIZE as u64;
++    let mut wraps = 0u32;
++    // 最多合并区间数+2 轮探测；回绕一次后仍无空洞则放弃。
++    for _ in 0..(merged.len() + 2) {
++        match merged.iter().find(|(_, e)| *e > cursor) {
++            Some(&(s, e)) => {
++                if s > cursor && s - cursor >= bytes {
++                    return Some(cursor);
++                }
++                cursor = e;
++            }
++            None => {
++                if ceiling - cursor >= bytes {
++                    return Some(cursor);
++                }
++                cursor = floor;
++                wraps += 1;
++                if wraps > 1 {
++                    break;
++                }
++            }
++        }
++    }
++    None
+ }
+ 
+ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
+@@ -48,14 +85,17 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
+         return EINVAL;
+     }
+     let pid = sched::current_pid();
+-    let procs = process::table_locked();
+-    let proc = match procs.iter().find(|p| p.pid == pid) {
++    let mut procs = process::table_locked();
++    let proc = match procs.iter_mut().find(|p| p.pid == pid) {
+         Some(p) => p,
+         None => return EFAULT,
+     };
+     if proc.overlaps_initial_stack(addr, end) {
+         return EINVAL;
+     }
++    let vma_prot = (if prot & PROT_READ != 0 { vmm::VMA_READ } else { 0 })
++        | (if prot & PROT_WRITE != 0 { vmm::VMA_WRITE } else { 0 })
++        | (if prot & PROT_EXEC != 0 { vmm::VMA_EXEC } else { 0 });
+     if vmm::with_user_page_tables(|| {
+         vmm::protect_user_pages(
+             &proc.page_dir,
+@@ -65,6 +105,24 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
+             prot & PROT_EXEC != 0,
+         )
+     }) {
++        // 同步更新 VMA 权限（缺页惰性分配按 VMA 决定帧权限位）。
++        let affected: Vec<vmm::Vma> = proc
++            .vmas
++            .iter()
++            .filter(|v| v.overlaps(addr, end))
++            .copied()
++            .collect();
++        vmm::vma_remove_range(&mut proc.vmas, addr, end);
++        for v in affected {
++            let s = v.base.max(addr);
++            let e = v.end.min(end);
++            if s < e {
++                vmm::vma_insert(
++                    &mut proc.vmas,
++                    vmm::Vma { base: s, end: e, prot: vma_prot, kind: v.kind },
++                );
++            }
++        }
+         0
+     } else {
+         EINVAL
+@@ -107,12 +165,23 @@ pub(super) fn sys_mmap(addr: u64, len: u64) -> i64 {
+         if base < vmm::USER_BASE
+             || end > vmm::USER_MMAP_MAX
+             || proc.overlaps_initial_stack(base, end)
++            || vmm::vma_overlaps(&proc.vmas, base, end)
+         {
+             crate::idt::serial_hex_line("[MMAP] rejected base=", base);
+             crate::idt::serial_hex_line("[MMAP] user base=", vmm::USER_BASE);
+             return EINVAL as i64;
+         }
+-        if vmm::with_user_page_tables(|| vmm::map_user_pages(&proc.page_dir, base, pages)) {
++        // demand paging：只登记 VMA + 建页表目录层，物理帧延迟到缺页。
++        if vmm::with_user_page_tables(|| vmm::map_user_range_reserve(&proc.page_dir, base, pages)) {
++            vmm::vma_insert(
++                &mut proc.vmas,
++                vmm::Vma {
++                    base,
++                    end,
++                    prot: vmm::VMA_READ | vmm::VMA_WRITE,
++                    kind: vmm::VmaKind::Mmap,
++                },
++            );
+             crate::idt::serial_hex_line("[MMAP] base=", base);
+             crate::idt::serial_hex_line("[MMAP] span=", span);
+             proc.mmap_brk = end;
+@@ -252,11 +321,12 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
+     }
+     let pid = sched::current_pid();
+     let mut procs = process::table_locked();
+-    if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
++    if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
+         if proc.overlaps_initial_stack(addr, end) {
+             return EINVAL;
+         }
+         vmm::with_user_page_tables(|| vmm::unmap_user_pages(&proc.page_dir, addr, pages));
++        vmm::vma_remove_range(&mut proc.vmas, addr, end);
+         return 0;
+     }
+     EFAULT
+diff --git a/src/subsystem/syscall/sys_proc.rs b/src/subsystem/syscall/sys_proc.rs
+index 3fadaec..eaf7078 100644
+--- a/src/subsystem/syscall/sys_proc.rs
++++ b/src/subsystem/syscall/sys_proc.rs
+@@ -964,6 +964,9 @@ pub(super) fn sys_fork() -> i32 {
+             }
+         };
+         process::table_locked()[child_slot].page_dir = child_pd;
++        // fork 继承 VMA 区间（页表共享帧/保留区按 COW/惰性语义随地址空间复制）。
++        let mut procs = process::table_locked();
++        procs[child_slot].vmas = procs[parent_slot].vmas.clone();
+     }
+ 
+     let kstk_phys = match pmm::alloc_frames(process::KSTACK_FRAMES) {
+@@ -1133,6 +1136,19 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
+     procs[slot].user_stack_guard = loaded.stack_guard;
+     procs[slot].user_stack_base = loaded.stack_base;
+     procs[slot].user_stack_top = loaded.stack_top;
++    // 地址空间已整体替换：VMA 重建为新的初始栈区间（缺页惰性分配用）。
++    procs[slot].vmas.clear();
++    if loaded.stack_guard != 0 && loaded.stack_guard < loaded.stack_top {
++        vmm::vma_insert(
++            &mut procs[slot].vmas,
++            vmm::Vma {
++                base: loaded.stack_guard + 0x1000,
++                end: loaded.stack_top,
++                prot: vmm::VMA_READ | vmm::VMA_WRITE,
++                kind: vmm::VmaKind::Stack,
++            },
++        );
++    }
+     // TLS registrations and DTV entries describe the discarded image.  A
+     // fresh interpreter restarts module numbering at zero, so retaining this
+     // state makes its first registration fail with EEXIST after exec().
+diff --git a/src/subsystem/syscall/syscall.rs b/src/subsystem/syscall/syscall.rs
+index c7a2bbf..9e9827e 100644
+--- a/src/subsystem/syscall/syscall.rs
++++ b/src/subsystem/syscall/syscall.rs
+@@ -182,7 +182,16 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
+         if va < vmm::USER_BASE || va >= vmm::USER_MAX {
+             return Err(EINVAL);
+         }
+-        let phys = vmm::translate(&proc.page_dir, va).ok_or(EFAULT)?;
++        // demand-paging 兜底：落在 VMA 的保留页首次读时惰性分配。
++        let phys = match vmm::translate(&proc.page_dir, va) {
++            Some(p) => p,
++            None => {
++                if !vmm::lazy_alloc_user_page(&proc.page_dir, &proc.vmas, va, false) {
++                    return Err(EFAULT);
++                }
++                vmm::translate(&proc.page_dir, va).ok_or(EFAULT)?
++            }
++        };
+         let ch = unsafe { *vmm::phys_win(phys) };
+         out[i] = ch;
+         if ch == 0 {
+@@ -202,10 +211,16 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
+             Some(v) => v,
+             None => return Err(EFAULT),
+         };
+-        match vmm::translate(&proc.page_dir, va) {
+-            Some(phys) => out[i] = unsafe { *vmm::phys_win(phys) },
+-            None => return Err(EFAULT),
+-        }
++        let phys = match vmm::translate(&proc.page_dir, va) {
++            Some(p) => p,
++            None => {
++                if !vmm::lazy_alloc_user_page(&proc.page_dir, &proc.vmas, va, false) {
++                    return Err(EFAULT);
++                }
++                vmm::translate(&proc.page_dir, va).ok_or(EFAULT)?
++            }
++        };
++        out[i] = unsafe { *vmm::phys_win(phys) };
+     }
+     Ok(out.len())
+ }
+@@ -219,7 +234,7 @@ fn copy_to_user(virt: u64, src: &[u8]) -> Result<(), i32> {
+     let mut va = virt;
+     let end = virt.checked_add(src.len() as u64).ok_or(EFAULT)?;
+     while va < end {
+-        if !vmm::ensure_user_writable(&pd, va) {
++        if !vmm::ensure_user_writable(&pd, &proc.vmas, va) {
+             return Err(EFAULT);
+         }
+         va = (va & !0xFFF) + 0x1000;
+diff --git a/userspace/Cargo.toml b/userspace/Cargo.toml
+index 8280b65..b96657f 100644
+--- a/userspace/Cargo.toml
++++ b/userspace/Cargo.toml
+@@ -19,6 +19,7 @@ members = [
+     "stdthread",
+     "schedstress",
+     "lockstress",
++    "pagestress",
+     "aslrprobe",
+     "dynlinker",
+ ]
+diff --git a/userspace/pagestress/Cargo.toml b/userspace/pagestress/Cargo.toml
+new file mode 100644
+index 0000000..462ab29
+--- /dev/null
++++ b/userspace/pagestress/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name = "pagestress"
++version = "0.1.0"
++edition = "2021"
++
++[[bin]]
++name = "pagestress"
++path = "src/main.rs"
++
++[dependencies]
++forma-std-rt = { path = "../forma-std-rt" }
+diff --git a/userspace/pagestress/src/main.rs b/userspace/pagestress/src/main.rs
+new file mode 100644
+index 0000000..2a66ce0
+--- /dev/null
++++ b/userspace/pagestress/src/main.rs
+@@ -0,0 +1,159 @@
++// pagestress — demand paging 回归测试（P1 内存地基）。
++//
++// 覆盖：
++//   1) mmap 8 MiB 匿名区间（保留式映射：只登记 VMA，物理帧延迟）。
++//   2) 逐页写 0xA5 + 逐页读校验（缺页惰性分配路径）。
++//   3) mprotect 中间一页为只读（VMA 权限同步 + PTE 权限更新）。
++//   4) fork 后子进程写全部页（fork 继承 VMA；写私有页 COW 隔离），
++//      父进程校验自己的页未被子进程破坏。
++//   5) munmap 释放整段（VMA 区间删除 + 页表回收）。
++//
++// 任何一步失败打印 FAIL 并退出码非零；全部通过打印 PASS。
++#![feature(restricted_std)]
++
++use std::io::Write;
++
++const PROT_READ: u64 = 1;
++const PROT_WRITE: u64 = 2;
++const MAP_ANON: u64 = 0x20;
++const MAP_PRIVATE: u64 = 0x02;
++const SIZE: usize = 8 * 1024 * 1024; // 8 MiB —— 超过默认 mmap 阈值的大区间
++const PAT: u8 = 0xA5;
++
++fn syscall0(n: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++fn syscall1(n: u64, a: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++fn syscall2(n: u64, a: u64, b: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
++    let r: i64;
++    unsafe {
++        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _);
++    }
++    r
++}
++
++fn mmap_anon(len: usize) -> *mut u8 {
++    syscall6(90, 0, len as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, !0u64, 0) as *mut u8
++}
++fn munmap(addr: *mut u8, len: usize) -> i64 { syscall2(91, addr as u64, len as u64) }
++fn mprotect(addr: *mut u8, len: usize, prot: u64) -> i64 { syscall3(125, addr as u64, len as u64, prot) }
++fn fork() -> i64 { syscall0(2) }
++fn wait4(pid: i64, status: *mut i32) -> i64 { syscall4(114, pid as u64, status as u64, 0, 0) }
++fn exit(code: i64) -> ! {
++    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
++}
++
++fn fail(out: &mut std::io::Stdout, msg: &str) -> ! {
++    let _ = out.write_all(format!("[pagestress] FAIL: {msg}\n").as_bytes());
++    let _ = out.flush();
++    exit(1)
++}
++
++fn app_main() {
++    let mut out = std::io::stdout();
++    let _ = out.write_all(b"[pagestress] mmap 8MiB anonymous (demand paging)\n");
++    let _ = out.flush();
++
++    // 1) mmap：只登记 VMA，不立即分配物理帧。
++    let base = mmap_anon(SIZE);
++    if base.is_null() || base as usize % 4096 != 0 {
++        fail(&mut out, &format!("mmap returned {:?}", base));
++    }
++
++    // 2) 逐页写 + 读校验：首次触碰触发缺页惰性分配。
++    for i in 0..(SIZE / 4096) {
++        unsafe { *base.add(i * 4096) = PAT; }
++    }
++    for i in 0..(SIZE / 4096) {
++        let v = unsafe { *base.add(i * 4096) };
++        if v != PAT {
++            fail(&mut out, &format!("read-back mismatch at page {i}: {v:#x}"));
++        }
++    }
++    let _ = out.write_all(b"[pagestress] touch+verify 2048 pages OK\n");
++    let _ = out.flush();
++
++    // 3) mprotect：第 1024 页设为只读（VMA 与 PTE 同步）。
++    let mid = unsafe { base.add(1024 * 4096) };
++    if mprotect(mid, 4096, PROT_READ) != 0 {
++        fail(&mut out, "mprotect(READ) failed");
++    }
++    if mprotect(mid, 4096, PROT_READ | PROT_WRITE) != 0 {
++        fail(&mut out, "mprotect(RW) failed");
++    }
++    unsafe { *mid = PAT; }
++    let _ = out.write_all(b"[pagestress] mprotect round-trip OK\n");
++    let _ = out.flush();
++
++    // 4) fork：子进程写全部页（私有 COW），父进程校验隔离。
++    let pid = fork();
++    if pid < 0 {
++        fail(&mut out, "fork failed");
++    }
++    if pid == 0 {
++        for i in 0..(SIZE / 4096) {
++            unsafe { *base.add(i * 4096) = 0x5C; }
++        }
++        exit(0);
++    }
++    let mut status: i32 = 0;
++    loop {
++        let r = wait4(pid, &mut status);
++        if r == pid {
++            break;
++        }
++        if r < 0 {
++            fail(&mut out, &format!("wait4 failed ret={r}"));
++        }
++    }
++    for i in 0..(SIZE / 4096) {
++        let v = unsafe { *base.add(i * 4096) };
++        if v != PAT {
++            fail(&mut out, &format!("COW isolation broken at page {i}: {v:#x}"));
++        }
++    }
++    let _ = out.write_all(b"[pagestress] fork COW isolation OK\n");
++    let _ = out.flush();
++
++    // 5) munmap 整段释放。
++    if munmap(base, SIZE) != 0 {
++        fail(&mut out, "munmap failed");
++    }
++    let _ = out.write_all(b"[pagestress] munmap OK\n");
++    let _ = out.write_all(b"[pagestress] PASS\n");
++    let _ = out.flush();
++    exit(0);
++}
++
++forma_std_rt::main!(app_main);
+-- 
+2.34.1
+

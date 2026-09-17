@@ -1,0 +1,89 @@
+From 6b771f6985143f87cd8250bcb563359622320d29 Mon Sep 17 00:00:00 2001
+From: formaos-dev <dev@formaos.local>
+Date: Mon, 7 Sep 2026 15:01:57 +0800
+Subject: [PATCH 13/23] =?UTF-8?q?sched:=20=E4=B8=A2=E5=BC=83=E8=BF=90?=
+ =?UTF-8?q?=E8=A1=8C=E9=98=9F=E5=88=97=E6=AE=8B=E7=95=99=E7=9A=84=E6=AD=BB?=
+ =?UTF-8?q?=E7=BA=BF=E7=A8=8B=E6=9D=A1=E7=9B=AE=EF=BC=8C=E9=98=B2=E6=AD=A2?=
+ =?UTF-8?q?=E9=80=80=E5=87=BA=E5=90=8E=E5=B9=BD=E7=81=B5=E6=89=A7=E8=A1=8C?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+进程退出(process::exit)只把线程置 Exited，不移除唤醒入队后尚未被调度
+的队列条目。pick_next/next_runnable 会重新选中这些已死线程并恢复其旧帧
+(幽灵执行)，破坏退出流程——schedstress 48 线程 join OK 后 hang 的根因。
+
+- next_runnable: dequeue 后校验线程状态，非 Runnable 丢弃继续选
+- idle_wakeup_check(P5 新增 idle 直切路径): 同样校验
+---
+ src/core/scheduler/sched.rs | 47 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/src/core/scheduler/sched.rs b/src/core/scheduler/sched.rs
+index 6cbbd56..6f7f185 100644
+--- a/src/core/scheduler/sched.rs
++++ b/src/core/scheduler/sched.rs
+@@ -475,7 +475,31 @@ fn next_runnable() -> Option<(u32, u32)> {
+     // Per-CPU run queue (P2): O(1) band selection, no process-table scan.
+     // Only live *user* threads are ever enqueued (spawn / yield / wake /
+     // sleep expiry); kernel threads (PID 0) never enter the queue.
+-    rq_dequeue_highest()
++    //
++    // 状态校验（P5 回归修复）：进程退出（process::exit）只把线程置为
++    // Exited，不移除其可能残留的队列条目（唤醒入队后尚未被调度的线程）。
++    // 若放任不管，pick_next 会把已死线程重新激活——恢复其旧帧"幽灵执行"，
++    // 破坏退出流程（schedstress 48 线程 join OK 后 hang 的根因）。dequeue
++    // 后校验状态：非 Runnable 直接丢弃（已出队，状态无需回写），继续选。
++    loop {
++        let Some((pid, tid)) = rq_dequeue_highest() else {
++            return None;
++        };
++        let alive = process::with_table(|procs| {
++            procs
++                .iter()
++                .find(|p| p.pid == pid)
++                .is_some_and(|p| {
++                    p.threads
++                        .iter()
++                        .find(|t| t.tid == tid)
++                        .is_some_and(|t| matches!(t.state, ThreadState::Runnable))
++                })
++        });
++        if alive {
++            return Some((pid, tid));
++        }
++    }
+ }
+ 
+ /// Called from the trap stub (idt.rs) with the current thread's saved
+@@ -1071,8 +1095,25 @@ pub fn idle_wakeup_check() {
+     if !crate::percpu::in_idle() {
+         return;
+     }
+-    let Some((to_pid, to_tid)) = rq_dequeue_highest() else {
+-        return;
++    // 同 next_runnable：丢弃残留的死线程队列条目，防止激活已 Exited 线程。
++    let (to_pid, to_tid) = loop {
++        let Some((pid, tid)) = rq_dequeue_highest() else {
++            return;
++        };
++        let alive = process::with_table(|procs| {
++            procs
++                .iter()
++                .find(|p| p.pid == pid)
++                .is_some_and(|p| {
++                    p.threads
++                        .iter()
++                        .find(|t| t.tid == tid)
++                        .is_some_and(|t| matches!(t.state, ThreadState::Runnable))
++                })
++        });
++        if alive {
++            break (pid, tid);
++        }
+     };
+     crate::percpu::set_in_idle(false);
+     activate_and_restore(to_pid, to_tid);
+-- 
+2.34.1
+

@@ -1,0 +1,28 @@
+[package]
+name = "forma-os"
+version = "0.21.0"
+edition = "2021"
+# 内核只有 bin（src/main.rs）；src/lib.rs 是历史误放入的 libc 副本，忽略之。
+autolib = false
+
+[features]
+default = ["redoxfs"]
+redoxfs = []
+
+[[bin]]
+name = "forma-os"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+
+[dependencies]
+redoxfs = { path = "redoxfs-0.9.1-fixed", default-features = false }
+redox_syscall = { version = "0.9.0", default-features = false }
+chacha20 = { version = "0.10.1", default-features = false, features = ["cipher"] }

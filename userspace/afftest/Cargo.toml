@@ -1,0 +1,11 @@
+[package]
+name = "afftest"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "afftest"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../libc" }
