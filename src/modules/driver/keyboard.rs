@@ -57,9 +57,6 @@ impl RingBuf {
 static RING_BUF: RingBuf = RingBuf::new();
 
 /// 由 IRQ1 处理器调用
-pub fn push_scancode(sc: u8) {
-    RING_BUF.push(sc);
-}
 
 /// 由 shell 主循环调用（非阻塞）
 pub fn pop_scancode() -> Option<u8> {

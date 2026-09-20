@@ -32,48 +32,27 @@ impl ProcInfo {
 
 // ===== 系统调用（保持 ABI 一致） =====
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn fork() -> i64 { syscall0(2) }
+fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 
-fn waitpid_flags(pid: i64, status: &mut i32, flags: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 114u64 => r,
-            in("rdi") pid as u64,
-            in("rsi") status as *mut i32 as u64,
-            in("rdx") flags,
-            in("r10") 0u64,
-            lateout("rcx") _, lateout("r11") _,
-        );
-    }
-    r
+fn waitpid_flags(pid: i64, status: &mut i32, flags: i32) -> i64 {
+    unsafe { libc::waitpid(pid as i32, status, flags) as i64 }
 }
-const WNOHANG: u64 = 1;
+const WNOHANG: i32 = 1;
 fn waitpid_nohang(pid: i64, status: &mut i32) -> i64 {
     waitpid_flags(pid, status, WNOHANG)
 }
 fn exec(path: &[u8]) -> i64 {
     let argv = [path.as_ptr(), core::ptr::null()];
-    let r: i64;
     unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 11u64 => r,
-            in("rdi") path.as_ptr() as u64,
-            in("rsi") argv.as_ptr() as u64,
-            lateout("rcx") _, lateout("r11") _,
-        );
+        libc::execve(
+            path.as_ptr() as *const libc::c_char,
+            argv.as_ptr() as *const *const libc::c_char,
+            core::ptr::null(),
+        ) as i64
     }
-    r
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 fn load_environment_file(path: &[u8]) {
@@ -131,7 +110,7 @@ const WDOG_STALL_MAX: u64 = 6;
 /// Free=0 / Running=1 / Sleeping=2 / Exiting=3 / Zombie=4。
 fn find_pid_by_name(name: &[u8]) -> (i64, u8) {
     let mut buf = [ProcInfo::zero(); 32];
-    let n = unsafe { libc::forma_getprocs(buf.as_mut_ptr() as *mut u8, buf.len()) };
+    let n = unsafe { libsystem::forma_api::forma_getprocs(buf.as_mut_ptr() as *mut u8, buf.len()) };
     for i in 0..n as usize {
         let e = &buf[i];
         if e.pid == 0 {
@@ -173,6 +152,22 @@ fn put_name(name: &[u8]) {
     let _ = unsafe { libc::write(1 as i32, (&name[..end]).as_ptr() as *const libc::c_void, (&name[..end]).len() as usize) };
 }
 
+fn dump_boot_log() {
+    let path = b"/State/boot.log\0";
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) };
+    if fd < 0 { return; }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe { libsystem::forma_api::forma_boot_log_dump(buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 { break; }
+        let w = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, n as usize) };
+        if w <= 0 { break; }
+        if (n as usize) < buf.len() { break; }
+    }
+    unsafe { libc::close(fd); }
+    put_str("[init] boot.log dumped\n");
+}
+
 fn main() {
     put_str("[init] FormaOS init (PID 1)\n");
     load_environment();
@@ -185,6 +180,7 @@ fn main() {
         }
         exit(127);
     }
+    dump_boot_log();
     put_str("[init] started sysmgr pid=");
     put_u64(ssm_pid as u64);
     put_str("\n");
@@ -232,7 +228,7 @@ fn main() {
                 // runtime stalls forever and would be misjudged; any dispatch
                 // (even one instruction) advances last_sched, so only truly
                 // starved/stuck threads stop advancing.
-                let t = unsafe { libc::forma_last_sched(pid as i32) };
+                let t = unsafe { libsystem::forma_api::forma_last_sched(pid as i32) };
                 // getprocs 返回的 state 是推导值：1=有可运行线程，2=全部线程阻塞。
                 // 全阻塞（login 等输入、sysmgr 睡在 nanosleep）不是僵死：
                 // 不推进 runtime 是正常的，重置计数避免误杀。

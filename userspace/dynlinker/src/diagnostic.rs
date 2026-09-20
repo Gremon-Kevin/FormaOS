@@ -33,6 +33,32 @@ pub(crate) fn report_u64(label: &[u8], value: u64) {
     let _ = os::write(2, &digits);
     let _ = os::write(2, b"\n");
 }
+
+/// Report `[T ms]` monotonic-millis timestamp followed by a label.
+pub(crate) fn report_ts(label: &[u8]) {
+    let mut ts = os::Timespec::default();
+    let _ = os::clock_gettime(1, &mut ts); // CLOCK_MONOTONIC
+    let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+    let _ = os::write(2, b"[T ");
+    let mut digits = [0u8; 16];
+    let mut n = 0usize;
+    let mut v = ms;
+    if v == 0 {
+        digits[n] = b'0';
+        n += 1;
+    }
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+    }
+    for i in (0..n).rev() {
+        let _ = os::write(2, &digits[i..i + 1]);
+    }
+    let _ = os::write(2, b"] ");
+    let _ = os::write(2, label);
+    let _ = os::write(2, b"\n");
+}
 pub(crate) fn report_hex(label: &[u8], value: u64) {
     let _ = os::write(2, label);
     let mut digits = [0u8; 16];

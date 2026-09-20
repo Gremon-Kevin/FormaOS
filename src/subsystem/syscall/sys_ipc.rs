@@ -224,7 +224,7 @@ pub(super) fn sys_port_recv(
             }
             drop(procs);
             if let Some(msg) = ipc_port::port_dequeue(port_id) {
-            // 閸欏本顥呴敍姘Х闂勩們鈧畳equeue(None) 娑斿鎮楅妴浣筋啎 Blocked 娑斿澧犻妴宥嗙Х閹垰鍑￠崗銉╂Е娑?            // wake_port_waiters 瀹歌尪绐囨潻鍥╂畱缁旂偞鈧讲鈧柡鈧梹顒濋弮鍓佹纯閹恒儲绉风拹瑙勭Х閹垰鑻熼幁銏狀槻缁捐法鈻奸悩鑸碘偓浣碘偓?
+            // 双检：消除「dequeue(None) 之后、设 Blocked 之前」消息已入队??            // wake_port_waiters 已跑过的竞态——此时直接消费消息并恢复线程状态 ?
                 crate::idt::serial_hex_line("[R] dbl-hit pid=", pid as u64);
                 let n = msg.data.len().min(msg_len as usize);
                 if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
@@ -363,7 +363,7 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
     }
     drop(procs);
     if ipc_signal::signal_trywait(sig_id).is_ok() {
-    // 閸欏本顥呴敍姘Х闂勩倓绗?wake_signal_waiters 閻ㄥ嫮鐝甸幀渚婄礄閸?port_recv閿涘鈧?
+    // 双检：消除 ??wake_signal_waiters 的竞态（??port_recv） ??
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.first_mut() {

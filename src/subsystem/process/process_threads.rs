@@ -29,23 +29,6 @@ pub fn spawn_thread(pid: u32) -> Result<u32, &'static str> {
     Ok(tid)
 }
 
-/// Exit a specific thread.
-pub fn exit_thread(pid: u32, tid: u32) -> Result<(), &'static str> {
-    let mut procs = table_locked();
-    let proc = procs
-        .iter_mut()
-        .find(|p| p.pid == pid && p.is_alive())
-        .ok_or("process not found")?;
-    let t = proc
-        .threads
-        .iter_mut()
-        .find(|t| t.tid == tid && t.is_alive())
-        .ok_or("thread not found")?;
-    t.state = ThreadState::Exited;
-    // P2: 閫€鍑虹嚎绋嬬寮€灏辩华闃熷垪锛堥槻寰℃€у箓绛夛級銆?
-    crate::sched::rq_remove(pid, tid);
-    Ok(())
-}
 
 /// Find a process by PID.
 pub fn find(pid: u32) -> Option<Process> {
@@ -75,12 +58,6 @@ pub fn list<F: FnMut(&Process)>(mut f: F) {
 }
 
 /// Count of live processes (including kernel idle).
-pub fn count() -> usize {
-    table_locked()
-        .iter()
-        .filter(|p| p.state != ProcState::Free)
-        .count()
-}
 
 /// Set process state to Running / Sleeping.
 pub fn set_state(pid: u32, state: ProcState) -> Result<(), &'static str> {

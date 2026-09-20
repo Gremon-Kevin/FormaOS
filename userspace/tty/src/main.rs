@@ -1,5 +1,3 @@
-#![feature(restricted_std)]
-
 // 标准 Rust 程序：_start 由 build-std 内建 entry 提供，POSIX 面经 libc 共享库。
 
 // ===== tty：控制台 pty 进程（全局唯一） =====
@@ -16,6 +14,8 @@
 //   slave 输出 → write(master) → tty read(master) → ONLCR → 串口
 //
 // P1 单线程轮询：poll(master, POLLIN) 非阻塞检查输出，kbdout 轮询输入。
+
+mod libtty;
 
 use libc;
 
@@ -47,18 +47,18 @@ fn sync_line_state(mfd: u32, st: &mut libtty::LineState) {
 // ===== Forma 特有 syscall(经 libc 声明; libc.so 实现与内核直通) =====
 
 fn dsm_lookup(name: &[u8]) -> i64 {
-    unsafe { libc::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
+    unsafe { libsystem::forma_api::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
 }
 fn dsm_attach(shm: u64) -> i64 {
-    unsafe { libc::forma_dsm_attach(shm) }
+    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
 }
 fn sys_pty_alloc(path: &mut [u8]) -> i32 {
     // flags=1：控制台分配（槽位 0，双 tty 防呆 EBUSY）
-    unsafe { libc::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 1) }
+    unsafe { libsystem::forma_api::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 1) }
 }
 fn sys_pty_query(buf: &mut [u8]) -> i32 {
     // flags=0：枚举全部槽位（每槽 20B）
-    unsafe { libc::forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
+    unsafe { libsystem::forma_api::forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
 }
 
 // ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
@@ -120,6 +120,18 @@ fn exit(code: i64) -> ! {
 
 // ===== 输出：ONLCR 变换后写串口 =====
 
+/// 渲染到 GPU framebuffer（内核 text console，经 forma_console_write）。
+fn gpu_write(data: &[u8]) {
+    unsafe { libsystem::forma_api::forma_console_write(data.as_ptr(), data.len()) };
+}
+
+/// 串口 + GPU 双写。
+fn out_serial_gpu(data: &[u8]) {
+    // fd1=Stdout 经内核 print! 已同时镜像到串口与 GPU framebuffer，
+    // 无需再调 gpu_write（否则 GPU 面每字节写两遍）。
+    let _ = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
+}
+
 fn out_transform_and_write(data: &[u8]) {
     // \n → \r\n；其余原样。分批写，避免一次性大缓冲。
     let mut out = [0u8; 1024];
@@ -129,19 +141,19 @@ fn out_transform_and_write(data: &[u8]) {
             out[o] = b'\r';
             o += 1;
             if o >= out.len() {
-                let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+                out_serial_gpu(&out[..o]);
                 o = 0;
             }
         }
         out[o] = b;
         o += 1;
         if o >= out.len() {
-            let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+            out_serial_gpu(&out[..o]);
             o = 0;
         }
     }
     if o > 0 {
-        let _ = unsafe { libc::write(1, out[..o].as_ptr() as *const libc::c_void, o) };
+        out_serial_gpu(&out[..o]);
     }
 }
 
@@ -149,15 +161,15 @@ fn echo_write(op: libtty::EchoOp) {
     match op {
         libtty::EchoOp::Char(c) => {
             let b = [c];
-            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 1) };
+            out_serial_gpu(&b);
         }
         libtty::EchoOp::Backspace => {
             let b = *b"\x08 \x08";
-            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 3) };
+            out_serial_gpu(&b);
         }
         libtty::EchoOp::Newline => {
             let b = *b"\r\n";
-            let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 2) };
+            out_serial_gpu(&b);
         }
     }
 }
@@ -235,14 +247,67 @@ fn main() {
         // ---- 输出面：master 有数据就读（poll 阻塞，10ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
         // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 10ms。
-        let mut pfds = [libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 }];
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 10) };
+        // ---- 输入源轮询：master（login 输出）+ stdin（串口输入）----
+        // stdin 与 kbdout 是同权输入源（串口直连 -serial stdio / 调试台）：
+        // 串口字节同样走行规程（回显 / 信号字符 / canonical 整行交付）。
+        let mut pfds = [
+            libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
+        ];
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 10) };
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
             // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
             let mut buf = [0u8; 1024];
             let n = unsafe { libc::read(mfd as i32, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n > 0 {
                 out_transform_and_write(&buf[..n as usize]);
+            }
+        }
+        if pr > 0 && pfds[1].revents & (libc::POLLIN | 0x0010) != 0 {
+            // 串口输入：与 kbdout 同权，进行规程。
+            let mut ibuf = [0u8; 128];
+            let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
+            if n > 0 {
+                for &ch in &ibuf[..n as usize] {
+                    sync_line_state(mfd as u32, &mut st);
+                    match libtty::tty_line_edit(ch, &mut st) {
+                        libtty::LineEvent::Echo(op) => echo_write(op),
+                        libtty::LineEvent::Line => {
+                            echo_write(libtty::EchoOp::Newline);
+                            let mut line = [0u8; libtty::LINE_MAX + 1];
+                            line[..st.len].copy_from_slice(&st.buf[..st.len]);
+                            line[st.len] = b'\n';
+                            let _ = unsafe { libc::write(mfd as i32, line[..st.len + 1].as_ptr() as *const libc::c_void, st.len + 1) };
+                            st.clear();
+                        }
+                        libtty::LineEvent::Signal(c) => {
+                            let mut e = [0u8; 3];
+                            e[0] = b'^';
+                            e[1] = c ^ 0x40;
+                            out_serial_gpu(&e[..2]);
+                            let b = *b"\r\n";
+                            out_serial_gpu(&b);
+                            let sig = match c {
+                                0x03 => Some(SIGINT),
+                                0x1c => Some(SIGQUIT),
+                                0x1a => Some(SIGTSTP),
+                                _ => None,
+                            };
+                            if let Some(sig) = sig {
+                                let mut pgid: i32 = 0;
+                                let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };
+                                if rc >= 0 && pgid > 0 {
+                                    let _ = unsafe { libc::kill(-(pgid as i32), sig as i32) };
+                                }
+                            }
+                        }
+                        libtty::LineEvent::RawByte(b) => {
+                            let bb = [b];
+                            let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                        }
+                        libtty::LineEvent::Ignore => {}
+                    }
+                }
             }
         }
 
@@ -266,9 +331,9 @@ fn main() {
                     let mut e = [0u8; 3];
                     e[0] = b'^';
                     e[1] = c ^ 0x40;
-                    let _ = unsafe { libc::write(1, e[..2].as_ptr() as *const libc::c_void, 2) };
+                    out_serial_gpu(&e[..2]);
                     let b = *b"\r\n";
-                    let _ = unsafe { libc::write(1, b.as_ptr() as *const libc::c_void, 2) };
+                    out_serial_gpu(&b);
                     // 信号字符杀前台进程组（P2 ^C/^\；P3 加 ^Z→SIGTSTP 作业控制）
                     let sig = match c {
                         0x03 => Some(SIGINT),
@@ -284,6 +349,10 @@ fn main() {
                             let _ = unsafe { libc::kill(-(pgid as i32), sig as i32) };
                         }
                     }
+                }
+                libtty::LineEvent::RawByte(b) => {
+                    let bb = [b];
+                    let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
                 }
                 libtty::LineEvent::Ignore => {}
             }

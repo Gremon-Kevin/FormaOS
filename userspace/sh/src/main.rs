@@ -5,6 +5,8 @@
 mod command;
 mod config;
 mod editor;
+mod kbd;
+mod completion;
 mod execute;
 mod history;
 mod jobs;
@@ -19,6 +21,15 @@ use libc;
 fn main() {
     // 作业控制：sh 自成进程组（组首 = sh pid），前台命令组切换的基础。
     let _ = unsafe { libc::setpgid(0, 0) };
+
+    // POSIX 兼容：关闭 canonical/echo/signal 模式，进入 raw 行规程。
+    // TCGETS=0x5401, TCSETS=0x5402（与内核 pty 一致）。
+    let mut tio: libc::termios = unsafe { core::mem::zeroed() };
+    unsafe { libc::ioctl(0, 0x5401 as _, &mut tio as *mut _ as *mut libc::c_void) };
+    // 清 ICANON|ECHO|ISIG
+    tio.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+    unsafe { libc::ioctl(0, 0x5402 as _, &tio as *const _ as *const libc::c_void) };
+
     io::puts(b"\n");
     io::puts(b"  +------------------------------------------+\n");
     io::puts(b"  |  FormaOS shell  v0.10                    |\n");

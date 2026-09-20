@@ -1,4 +1,4 @@
-﻿use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{mem, ptr};
 
 use crate::{

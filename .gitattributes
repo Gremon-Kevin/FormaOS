@@ -1,0 +1,10 @@
+# FormaOS: all source text files are UTF-8 with CRLF line endings
+* text=auto eol=crlf
+
+# Binary / generated artifacts (never text-normalized)
+*.img binary
+*.bin binary
+*.zip binary
+*.iso binary
+*.exe binary
+*.dll binary

@@ -1,8 +1,8 @@
-//! 缂佺喍绔存す鍗炲З濡楀棙鐏﹂敍姘愁啎婢跺洤褰傞悳棰佺瑢閻㈢喎鎳￠崨銊︽埂閻ф槒顔囬妴?//!
-//! 鏉╂瑦妲?DSM閿涘牐顔曟径鍥ㄦ箛閸旓紕顓搁悶鍡楁珤閿涘娈戦崘鍛壋娓氀勬殶閹诡喗绨妴鍌氬敶閺嶆悂鈹嶉崝銊ユ躬閸掓繂顫愰崠鏍ㄦ缂?//! [`driver_register`] 閻ф槒顔囬崚鏉垮弿鐏炩偓鐠佹儳顦悰顭掔幢閻劍鍩涢幀渚€鈹嶉崝銊︽箛閸斺槄绱橫4 鏉╀胶些閿涘绮?
-//! `SYS_DSM_DRIVER_REGISTER` 濞夈劌鍞介崚鏉挎倱娑撯偓鐠佹儳顦悰顭掔礄`kernel=false`閿涘鈧颈SM 閺堝秴濮?
-//! 缂?`sys_dsm_devlist` 閺嬫矮濡囩拋鎯ь槵鐞涱煉绱濋獮鎯扮枂鐠囶澀绨ㄦ禒鍫曟Е閸掓绱橫3閿涘鍔呴惌銉у劰閹绘帗瀚堟稉搴ｅЦ閹?//! 閸欐ê瀵查敍娑樼妇鐠哄磭鏁遍崘鍛壋鐠佹澘缍嶉敍瀛孲M 鏉烆喛顕楃搾鍛閸掋倕鐣鹃崓鍨劥閵?//!
-//! 鐠佹儳顦崣鎴犲箛缂佺喍绔撮崷銊ュ敶閺嶉潻绱欑涵顑挎閺嬫矮濡囬棁鈧悧瑙勬綀閿涙瓍CI 闁板秶鐤嗙粚娲？ / ACPI / 鐠佹儳顦弽鎴礆閿?//! 閸愬懏鐗虫禒銉啎婢跺洩銆冭ぐ銏犵础閺嗘挳婀堕弸姘缂佹挻鐏夐妴渚? 鐠ч鏁ら幋閿嬧偓渚€鈹嶉崝銊ュ讲閸︺劏绻嶇悰灞炬濞夈劌鍞?濞夈劑鏀㈤敍?//! 鐠佹儳顦悰銊ф暠 [`SpinLock`] 娣囨繃濮㈤敍鍧唎ot 閺冣晜婀?BSP 妞ゅ搫绨▔銊ュ斀娑撳氦绻嶇悰灞炬楠炶泛褰傚▔銊ュ斀楠炶泛鐡ㄩ敍澶堚偓?
+//! 统一驱动框架：设备发现与生命周期登记 ?//!
+//! 这 ??DSM（设备服务管理器）的内核侧数据源。内核驱动在初始化时??//! [`driver_register`] 登记到全局设备表；用户态驱动服务（M4 迁移） ??
+//! `SYS_DSM_DRIVER_REGISTER` 注册到同一设备表（`kernel=false`）。DSM 服 ??
+//! ??`sys_dsm_devlist` 枚举设备表，并轮询事件队列（M3）感知热插拔与状??//! 变化；心跳由内核记录，DSM 轮询超时判定僵死??//!
+//! 设备发现统一在内核（硬件枚举需特权：PCI 配置空间 / ACPI / 设备树）??//! 内核以设备表形式暴露枚举结果 ?? 起用户态驱动可在运行时注 ??注销 ?//! 设备表由 [`SpinLock`] 保护（boot 早 ??BSP 顺序注册与运行时并发注册并存） ?
 use alloc::vec::Vec;
 use crate::sync::spinlock::SpinLock;
 
@@ -52,13 +52,13 @@ pub enum DriverState {
 #[repr(C)]
 pub struct DriverEntry {
     pub name: [u8; 24],
-    /// NUL 缂佹挸鐔崥宥囆為敍鍫氬⒐23 鐎涙濡?+ 1 娑?NUL閿涘鈧?
+    /// NUL 结尾名称（≤23 字 ??+ 1 ??NUL） ??
     pub class: DeviceClass,
     pub state: DriverState,
     pub kernel: bool,
-    /// true = 閸愬懏鐗抽幀渚€鈹嶉崝顭掔幢false = 閻劍鍩涢幀渚€鈹嶉崝銊︽箛閸斺槄绱橫4 鏉╀胶些閸氬骸鍤悳甯礆閵?
+    /// true = 内核态驱动；false = 用户态驱动服务（M4 迁移后出现）??
     pub active: bool,
-    /// 濡叉垝缍呴張澶嬫櫏閿涘牆鍑￠惂鏄忣唶閿涘鈧郡evlist 鏉堟挸鍤崗銊╁劥濡叉垝缍呴敍灞剧Х鐠愮鈧懍浜掑銈堢儲鏉╁洨鈹栧Σ濮愨偓?
+    /// 槽位有效（已登记）。devlist 输出全部槽位，消费者以此跳过空槽 ?
     pub slot: u32,
 }
 
@@ -69,15 +69,15 @@ impl DriverEntry {
 }
 
 #[derive(Clone, Copy)]
-/// 鐠佹儳顦禍瀣╂閿涘牆鍞撮弽?ABI閿涙瓪sys_dsm_events` 鐠佹澘缍嶉敍灞芥祼鐎?24 鐎涙濡敍澶堚偓?
+/// 设备事件（内 ?ABI：`sys_dsm_events` 记录，固??24 字节） ?
 #[repr(C)]
 pub struct DevEvent {
     pub kind: u32,
     /// 0=Added(濞夈劌鍞? 1=Removed(濞夈劑鏀? 2=StateChanged 3=Faulted閵?
     pub slot: u32,
-    /// 鐠佹儳顦悰銊π担宥冣偓?
+    /// 设备表槽位 ?
     pub pid: u32,
-    /// 閸忓疇浠堟潻娑氣柤 pid閿涘牆鍞撮弽鍛娾偓渚€鈹嶉崝銊よ礋 0閿涘鈧?
+    /// 关联进程 pid（内核态驱动为 0） ??
     pub ts: u64,
 }
 
@@ -91,13 +91,13 @@ pub const EV_CAP: usize = 64;
 /// 娴滃娆㈤梼鐔峰灙鐎瑰綊鍣洪妴?
 
 #[derive(Clone, Copy)]
-/// 鐠佹儳顦悰銊π担宥呭敶闁劎濮搁幀渚婄礄閸氼偄绺剧捄宕囩搼鏉╂劘顢戦幀浣哥摟濞堢绱濇稉宥囨纯閹恒儲姣氶棁鑼舶閻劍鍩涢幀渚婄礆閵?
+/// 设备表槽位内部状态（含心跳等运行态字段，不直接暴露给用户态）??
 struct Slot {
     pub entry: DriverEntry,
     pub active: bool,
-    /// 濡叉垝缍呴張澶嬫櫏閿涘牆鍑￠惂鏄忣唶閿涘鈧?
+    /// 槽位有效（已登记） ??
     pub pid: u32,
-    /// 濞夈劌鍞芥潻娑氣柤 pid閿涘牏鏁ら幋閿嬧偓渚€鈹嶉崝顭掔幢閸愬懏鐗抽幀浣疯礋 0閿涘鈧?
+    /// 注册进程 pid（用户态驱动；内核态为 0） ??
     pub hb_tick: u64,
 }
 
@@ -108,7 +108,7 @@ impl Slot {
 }
 
 static TABLE: SpinLock<TableInner> = SpinLock::new(TableInner {
-/// 閸忋劌鐪拋鎯ь槵鐞?+ 娴滃娆㈤梼鐔峰灙閵嗕繝oot 閺冣晜婀?BSP 妞ゅ搫绨▔銊ュ斀閸楄櫕瀵旈柨渚婄礄閺冪姷鐝垫禍澶涚礆閿?/// 鏉╂劘顢戦弮鍓佹暏閹撮攱鈧線鈹嶉崝銊︽暈閸?韫囧啳鐑?濞夈劑鏀㈤獮璺哄絺鏉╂稑鍙嗛敍宀€鏁遍柨浣疯鐞涘苯瀵查妴?
+/// 全局设备??+ 事件队列。boot 早 ??BSP 顺序注册即持锁（无竞争）??/// 运行时用户态驱动注??心 ??注销并发进入，由锁串行化 ?
     slots: Vec::new(),
     count: 0,
     ev_head: 0,
@@ -118,7 +118,7 @@ static TABLE: SpinLock<TableInner> = SpinLock::new(TableInner {
 
 struct TableInner {
     slots: Vec<Slot>,
-    /// 閸斻劍鈧浇顔曟径鍥€冮敍姘瘻闂団偓閹碘晛顔愰妴鍌浶担宥呭娇缁嬪啿鐣炬稉宥咁槻閻劉鈧柡鈧柨甯囩紓鈺€绱版担鎸庡瘮閺堝鈧?slot 濠曞倻些閵?
+    /// 动态设备表：按需扩容。槽位号稳定不复用——压缩会使持有 ??slot 漂移??
     count: usize,
     ev_head: usize,
     ev_tail: usize,
@@ -130,19 +130,19 @@ fn boot_ticks() -> u64 {
 }
 
 fn enqueue_locked(t: &mut TableInner, kind: u32, slot: u32, pid: u32) {
-/// 閸氭垳绨ㄦ禒鍫曟Е閸掓鎷烽崝鐘辩閺夆€茬皑娴犺绱欓柨浣稿敶鐠嬪啰鏁ら敍澶堚偓?
+/// 向事件队列追加一条事件（锁内调用） ?
     let next = (t.ev_tail + 1) % EV_CAP;
     if next == t.ev_head {
         t.ev_head = (t.ev_head + 1) % EV_CAP;
-        // 闂冪喎鍨鈽呯窗娑撱垹绱旈張鈧弮褌绔撮弶掳鈧?
+        // 队列满：丢弃最旧一条 ??
     }
     t.events[t.ev_tail] = DevEvent { kind, slot, pid, ts: boot_ticks() };
     t.ev_tail = next;
 }
 
-/// 閻ф槒顔囨稉鈧稉顏勫敶閺嶅憡鈧線鈹嶉崝銊ｂ偓淇檔ame` 娴兼俺顫﹂幋顏呮焽閸?23 鐎涙濡妴鍌濈箲閸ョ偞蝎娴ｅ稄绱欐径杈Е鏉╂柨娲?
+/// 登记一个内核态驱动。`name` 会被截断??23 字节。返回槽位（失败返 ??
 pub fn driver_register(name: &[u8], class: DeviceClass) -> usize {
-/// `usize::MAX`閿涘鈧倿鈧艾鐖堕崷?boot 閺冣晜婀￠崚婵嗩潗閸栨牞鐭惧鍕殶閻㈩煉绱濇稊鐔峰讲閸︺劏绻嶇悰灞炬鐠嬪啰鏁ら妴?/// 濡叉垝缍?= 缁楊兛绔存稉顏嗏敄闂傚弶蝎閿涘牊妞跨捄鍐┬稉宥呭竾缂傗斂鈧椒绗夌粔璇插З閿涘奔绻氶幐浣剐担宥呭娇缁嬪啿鐣鹃敍澶堚偓?
+/// `usize::MAX`）。通常 ?boot 早期初始化路径调用，也可在运行时调用 ?/// 槽 ??= 第一个空闲槽（活跃槽不压缩、不移动，保持槽位号稳定） ?
     let mut t = TABLE.lock();
     let slot = match (0..t.slots.len()).find(|&i| !t.slots[i].active) {
         Some(i) => i,
@@ -168,7 +168,7 @@ pub fn driver_register(name: &[u8], class: DeviceClass) -> usize {
 }
 
 pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
-/// 閻劍鍩涢幀渚€鈹嶉崝銊︽暈閸愬矉绱檚yscall 352閿涘鈧繖name` 閹搭亝鏌囬崚?23 鐎涙濡敍瀹峜lass` 閻╁瓨甯撮柅蹇庣炊閵?/// 鏉╂柨娲栧Σ鎴掔秴閿涘潟32閿涘苯銇戠拹銉ㄧ箲閸ョ偠绀?errno閿涘鈧倹蝎娴?= 缁楊兛绔存稉顏嗏敄闂傚弶蝎閿涘瞼菙鐎规矮绗夋径宥囨暏濠曞倻些閵?
+/// 用户态驱动注册（syscall 352）。`name` 截断 ?23 字节，`class` 直接透传??/// 返回槽位（i32，失败返回 ??errno）。槽??= 第一个空闲槽，稳定不复用漂移??
     let class = match class {
         0 => DeviceClass::Console,
         1 => DeviceClass::Keyboard,
@@ -206,7 +206,7 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
 }
 
 pub fn driver_unregister(slot: usize) -> i32 {
-/// 閻劍鍩涢幀渚€鈹嶉崝銊︽暈闁库偓閿涘澃yscall 356閿涘鈧倷绮庨崗浣筋啅濞夈劌鍞介懓鍛板殰闊偅鏁為柨鈧妴?/// 缂冾喚鈹栧Σ鎴掔秴娴ｅ棔绗夐崢瀣級閺佹壆绮嶉垾鏂衡偓鏂垮竾缂傗晙绱版担鍨従娴ｆ瑩鈹嶉崝銊﹀瘮閺堝娈?slot 閸欓攱绱撶粔姹団偓?
+/// 用户态驱动注销（syscall 356）。仅允许注册者自身注销 ?/// 置空槽位但不压缩数组——压缩会使其余驱动持有 ??slot 号漂移 ?
     let pid = crate::sched::current_pid();
     let mut t = TABLE.lock();
     if slot >= t.slots.len() || !t.slots[slot].active {
@@ -223,7 +223,7 @@ pub fn driver_unregister(slot: usize) -> i32 {
 }
 
 pub fn driver_set_state(slot: usize, state: DriverState) {
-/// 閺囧瓨鏌婃す鍗炲З閻樿埖鈧緤绱欐俊?init 鐎瑰本鍨氶崥搴ｇ枂 Ready閵嗕礁銇戠拹銉х枂 Faulted閿涘鈧?
+/// 更新驱动状态（ ?init 完成后置 Ready、失败置 Faulted） ??
     let mut t = TABLE.lock();
     if slot < t.slots.len() && t.slots[slot].active {
         let old = t.slots[slot].entry.state;
@@ -236,7 +236,7 @@ pub fn driver_set_state(slot: usize, state: DriverState) {
 }
 
 pub fn driver_heartbeat(slot: usize) -> i32 {
-/// 韫囧啳鐑?touch閿涘澃yscall 353閿涘鈧倷绮庡▔銊ュ斀閼板懓鍤滈煬顐犫偓?
+/// 心 ??touch（syscall 353）。仅注册者自身 ?
     let pid = crate::sched::current_pid();
     let mut t = TABLE.lock();
     // Slot numbers are stable and never compacted, but `count` shrinks when
@@ -252,7 +252,7 @@ pub fn driver_heartbeat(slot: usize) -> i32 {
 }
 
 pub fn driver_cleanup_pid(pid: u32) {
-/// 鏉╂稓鈻奸柅鈧崙鐑樻閻ㄥ嫬鍘规惔鏇熺閻炲棴绱板▔銊╂敘鐠?pid 濞夈劌鍞介惃鍕弿闁劎鏁ら幋閿嬧偓渚€鈹嶉崝銊π担宥冣偓?/// 妞瑰崬濮╂潻娑氣柤瀹曗晜绨濋敍鍫熸弓鐠?unregister閿涘鏁遍崘鍛壋閸︺劍顒濋崶鐐存暪閿涘矂妲诲Σ鎴掔秴濞夊嫭绱￠妴?/// 缂冾喚鈹栧Σ鎴掔秴娴ｅ棔绗夐崢瀣級閺佹壆绮嶉敍鍫熜担宥呭娇缁嬪啿鐣鹃敍澶堚偓?
+/// 进程退出时的兜底清理：注销??pid 注册的全部用户态驱动槽位 ?/// 驱动进程崩溃（未??unregister）由内核在此回收，防槽位泄漏 ?/// 置空槽位但不压缩数组（槽位号稳定） ?
     if pid == 0 {
         return;
     }
@@ -271,7 +271,7 @@ pub fn driver_cleanup_pid(pid: u32) {
 }
 
 pub fn driver_hb_age(slot: usize) -> i64 {
-/// 閺屻儴顕楁す鍗炲З韫囧啳鐑﹂獮鎾窞閿涘潌oot ticks閿涘yscall 355閿涘鈧倹妫ゅ銈喰潻鏂挎礀鐠?errno閵?
+/// 查询驱动心跳年龄（boot ticks，syscall 355）。无此槽返回??errno??
     let t = TABLE.lock();
     if slot >= t.slots.len() || !t.slots[slot].active {
         return crate::syscall::ENOENT as i64;
@@ -287,17 +287,17 @@ pub fn driver_hb_age(slot: usize) -> i64 {
 }
 
 pub fn driver_count() -> usize {
-/// 瀹歌尙娅ョ拋浼粹攳閸斻劍鏆熼敍鍫熸た鐠哄啯蝎閺佸府绱氶妴?
+/// 已登记驱动数（活跃槽数） ?
     TABLE.lock().count
 }
 
 pub fn driver_capacity() -> usize {
-/// 瑜版挸澧犵拋鎯ь槵鐞涖劌顔愰柌蹇ョ礄濡叉垝缍呴弫甯礉閸氼偆鈹栧Σ鏂ょ礆閵?
+/// 当前设备表容量（槽位数，含空槽）??
     TABLE.lock().slots.len()
 }
 
 pub fn driver_snapshot_all() -> Vec<DriverEntry> {
-/// 韫囶偆鍙庣拋鎯ь槵鐞涖劌鍙忛柈銊π担宥忕礄閸氼偆鈹栧Σ鏂ょ礉閻?`active` 閺嶅洩顔囬敍澶婂煂閺傛澘鍨庨柊宥囨畱 `Vec`閵?/// 鏉堟挸鍤Σ鎴掔秴鎼村繐褰?= 鐠佹澘缍?`slot` 鐎涙顔岄敍灞剧Х鐠愮鈧懏瀵?slot 缁便垹绱╅敍鍫滅瑝閸嬫艾甯囩紓鈺傛Ё鐏忓嫸绱氶妴?
+/// 快照设备表全部槽位（含空槽，??`active` 标记）到新分配的 `Vec`??/// 输出槽位序 ??= 记 ??`slot` 字段，消费者 ??slot 索引（不做压缩映射） ?
     let t = TABLE.lock();
     let mut out = Vec::with_capacity(t.slots.len());
     for (i, s) in t.slots.iter().enumerate() {
@@ -310,7 +310,7 @@ pub fn driver_snapshot_all() -> Vec<DriverEntry> {
 }
 
 pub fn driver_events(out: &mut [DevEvent]) -> usize {
-/// 閸欐牔绨ㄦ禒鍫曟Е閸掓绱檚yscall 354閿涘绱伴幏鐤閺堚偓婢?`max` 閺夆€冲煂 `out`閿涘本绔荤粚娲Е閸掓ぜ鈧倽绻戦崶鐐存蒋閺佽埇鈧?
+/// 取事件队列（syscall 354）：拷贝最??`max` 条到 `out`，清空队列。返回条数 ??
     let mut t = TABLE.lock();
     let n = if t.ev_head <= t.ev_tail {
         t.ev_tail - t.ev_head

@@ -5,3 +5,35 @@ version = 4
 [[package]]
 name = "weakprobe"
 version = "0.1.0"
+
+[[patch.unused]]
+name = "getrandom"
+version = "0.4.3"
+
+[[patch.unused]]
+name = "libc"
+version = "0.2.189"
+
+[[patch.unused]]
+name = "nix"
+version = "0.31.3"
+
+[[patch.unused]]
+name = "rustix"
+version = "1.1.4"
+
+[[patch.unused]]
+name = "getrandom"
+version = "0.4.3"
+
+[[patch.unused]]
+name = "libc"
+version = "0.2.189"
+
+[[patch.unused]]
+name = "nix"
+version = "0.31.3"
+
+[[patch.unused]]
+name = "rustix"
+version = "1.1.4"

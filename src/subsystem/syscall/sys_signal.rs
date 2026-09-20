@@ -47,9 +47,9 @@ const SIGFRAME_BYTES: usize = core::mem::size_of::<SigFrame>();
 // pid > 0  瀹氬悜鎶曢€掔粰鍗曚釜杩涚▼
 // pid == 0 骞挎挱缁欏綋鍓嶈繘绋嬫墍鍦ㄨ繘绋嬬粍
 // pid < 0  骞挎挱缁?|pid| 杩涚▼缁勶紙killpg 渚濊禆锛?//
-// 鏉冮檺妯″瀷锛坴1 闄嶆潈锛夛細root 鍙?kill 浠绘剰锛涢潪 root 浠呭彲 kill 鍚屼細璇?// 鎴栧悓 uid 杩涚▼锛坱ty 闄嶆潈鍚庝粛鑳?kill 鍓嶅彴浼氳瘽锛岃 tty-design 搂9 P3锛夈€?// -----------------------------------------------------------------------
+// Ȩ  ģ ͣ v1   Ȩ    root ??kill    ⣻   root      kill ͬ  ??//   ͬ uid    ̣ tty   Ȩ    ??kill ǰ̨ Ự     tty-design   9 P3  ??// -----------------------------------------------------------------------
 fn kill_caller_identity() -> (u32, u32) {
-/// 璋冪敤鑰呰韩浠斤細杩斿洖 (uid, sid)銆傜敤浜?kill 鏉冮檺鍒ゅ畾銆?
+///         ݣ      (uid, sid)    ??kill Ȩ   ж ??
     let me = crate::sched::current_pid();
     let procs = process::table_locked();
     match procs.iter().find(|p| p.pid == me) {
@@ -59,7 +59,7 @@ fn kill_caller_identity() -> (u32, u32) {
 }
 
 fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
-/// 瀵圭洰鏍?pid 鍒楄〃鍋?kill 鏉冮檺妫€鏌ワ細鍏ㄩ儴鍏佽鎵嶈繑鍥?true銆?
+///   Ŀ??pid  б ??kill Ȩ ޼ 飺ȫ      ŷ ??true??
     if me_uid == 0 {
         return true;
     }
@@ -178,7 +178,7 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
             .collect()
     };
     drop(procs);
-    // 鏉冮檺妫€鏌ュ湪閿佸锛歬ill_permitted 鍐呴儴浼氭嬁杩涚▼琛ㄩ攣锛堝叾浠栬皟鐢ㄧ偣鏃犻攣锛夈€?
+    // Ȩ ޼       ⣺kill_permitted  ڲ    ý  ̱            õ       ??
     if !kill_permitted(me_uid, me_sid, &targets, sig) {
         return EPERM;
     }
@@ -257,7 +257,7 @@ fn effective_group(pid: i32) -> u32 {
     }
 }
 
-/// 褰撳墠杩涚▼鏄惁瀛樺湪鏈喅涓旀湭琚拷鐣ョ殑淇″彿锛堜綔涓氭帶鍒?缁堢淇″彿鐢級銆?/// 闃诲绯荤粺璋冪敤鍞ら啋鍚庢嵁姝よ繑鍥?EINTR锛岃 trap 杩斿洖璺緞鐨?deliver_signals
+///   ǰ     Ƿ    δ    δ     Ե  źţ   ҵ  ?? ն  ź  ã ??///     ϵͳ   û  Ѻ ݴ˷ ??EINTR     trap     ·  ??deliver_signals
 pub fn has_pending_unignored() -> bool {
 /// 澶勭悊榛樿鍔ㄤ綔锛圫IGINT/QUIT/TSTP 绛夛級锛岄伩鍏嶉噸鏀惧悗鍐嶆闃诲鍚炴帀淇″彿銆?
     let slot = crate::syscall::current_proc_slot();
@@ -268,7 +268,7 @@ pub fn has_pending_unignored() -> bool {
             continue;
         }
         if s == process::SIGCHLD as usize {
-            continue; // SIGCHLD 鐢?wait 娑堣垂锛屼笉鎵撴柇 read
+            continue; // SIGCHLD ??wait    ѣ       read
         }
         let h = p.sig_handlers[s];
         if h != process::SIG_IGN && (p.sig_pending >> s) & 1 == 1 {

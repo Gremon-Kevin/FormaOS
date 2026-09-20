@@ -8,4 +8,4 @@ name = "stdthread"
 path = "src/main.rs"
 
 [dependencies]
-forma-libc-head = { path = "../libc-head" }
+libc = { path = "../libc" }

@@ -1,7 +1,6 @@
 [workspace]
 members = [
-    "libc",
-    "libdsm",
+        "libdsm",
     "ringstress",
     "devmgr",
     "drvdemo",
@@ -11,7 +10,6 @@ members = [
     "devfstest",
     "ptystress",
     "ptytest",
-    "libtty",
     "tty",
     "init",
     "login",
@@ -22,14 +20,14 @@ members = [
     "forktest",
     "sigtest",
     "ipctest",
-    "futextest",
+
     "isotest",
     "stdtest",
     "stdhello",
     "stdthread",
     "schedstress",
-    "afftest",
-    "hrtest",
+
+
     "timerfdtest",
     "lockstress",
     "pagestress",
@@ -48,7 +46,7 @@ resolver = "2"
 
 # libsystem 是独立 workspace（no_std + 独立 target + 自管 profile），
 # 程序通过 path 依赖跨 workspace 引用它
-exclude = ["libsystem"]
+exclude = ["libsystem", "libc"]
 
 [profile.release]
 panic = "abort"

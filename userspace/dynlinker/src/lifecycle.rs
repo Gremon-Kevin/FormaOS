@@ -1,4 +1,4 @@
-﻿use core::{mem, ptr};
+use core::{mem, ptr};
 use libos as os;
 
 use crate::{

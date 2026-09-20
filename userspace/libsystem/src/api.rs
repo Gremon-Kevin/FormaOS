@@ -1,6 +1,6 @@
-﻿//! libc.so 鈥?FormaOS libc 鍏变韩搴撳敮涓€瀹炵幇
+//! libc.so 鈥?FormaOS libc 鍏变韩搴撳敮涓€瀹炵幇
 //!
-//! 瀵规爣 macOS 鑱岃矗鍒嗛厤:
+//!  Ա  macOS ְ     :
 //!   libsystem.so = 鍔ㄦ€侀摼鎺ヨ繍琛屾椂 (dl*/eh/atexit/alloc/string/system_*)
 //!   libc.so      = syscall 灏佽 + POSIX + forma 鐗规湁 (鍞竴瀹炵幇)
 //! 绗﹀彿鍞竴鎬? 涓?libsystem 閲嶅彔鐨勭鍙峰彧淇濈暀 libsystem 涓€浠? libc.so 涓嶉噸澶嶅鍑恒€?
@@ -143,6 +143,40 @@ pub const SYS_forma_driver_set_state: c_ulong = 357;
 pub const SYS_forma_pty_alloc: c_ulong = 370;
 pub const SYS_forma_pty_query: c_ulong = 371;
 pub const SYS_forma_pty_open_slave: c_ulong = 372;
+pub const SYS_forma_console_write: c_ulong = 373;
+pub const SYS_forma_devlist: c_ulong = 351;
+pub const SYS_forma_events: c_ulong = 354;
+pub const SYS_forma_hb_age: c_ulong = 355;
+pub const SYS_forma_shm_create: c_ulong = 358;
+pub const SYS_forma_svc_register: c_ulong = 361;
+pub const SYS_forma_svc_query: c_ulong = 362;pub const SYS_forma_ptrace: c_ulong = 101;
+pub const SYS_forma_sched_getparam: c_ulong = 143;
+pub const SYS_forma_sched_setscheduler: c_ulong = 144;
+pub const SYS_forma_sched_getscheduler: c_ulong = 145;
+pub const SYS_forma_sigrestorer: c_ulong = 150;
+pub const SYS_forma_port_create: c_ulong = 320;
+pub const SYS_forma_port_send: c_ulong = 321;
+pub const SYS_forma_port_recv: c_ulong = 322;
+pub const SYS_forma_port_tryrecv: c_ulong = 323;
+pub const SYS_forma_port_setopt: c_ulong = 341;
+pub const SYS_forma_port_accept: c_ulong = 342;
+pub const SYS_forma_port_poll: c_ulong = 343;
+pub const SYS_forma_shm_create_ipc: c_ulong = 328;
+pub const SYS_forma_shm_map: c_ulong = 329;
+pub const SYS_forma_shm_unmap: c_ulong = 330;
+pub const SYS_forma_shm_get_attrs: c_ulong = 331;
+pub const SYS_forma_shm_create_ex: c_ulong = 344;
+pub const SYS_forma_shm_attrs_ex: c_ulong = 345;
+pub const SYS_forma_ns_create: c_ulong = 333;
+pub const SYS_forma_ns_register: c_ulong = 334;
+pub const SYS_forma_ns_lookup: c_ulong = 335;
+pub const SYS_forma_ns_list: c_ulong = 336;
+pub const SYS_forma_ns_unregister: c_ulong = 337;
+pub const SYS_forma_ns_register_n: c_ulong = 347;
+pub const SYS_forma_ns_lookup_in: c_ulong = 348;
+pub const SYS_forma_cap_clone: c_ulong = 339;
+pub const SYS_forma_cap_get_type: c_ulong = 340;
+pub const SYS_forma_cap_clone_r: c_ulong = 346;
 pub const SYS_clock_gettime: c_ulong = 228;
 pub const SYS_timerfd_create: c_ulong = 381;
 pub const SYS_timerfd_settime: c_ulong = 382;

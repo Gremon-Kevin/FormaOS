@@ -1,4 +1,4 @@
-//! virtio-gpu 2D driver (legacy + modern PCI transport).
+﻿//! virtio-gpu 2D driver (legacy + modern PCI transport).
 //!
 //! Implements the virtio-gpu paravirtualized display device:
 //!
@@ -126,22 +126,19 @@ const MAX_SCANOUTS: usize = 16;
 const CURSOR_MAX: usize = 64;
 // Software-cursor arrow glyph (11x11) shared by the hardware-cursor DMA
 // image and the software fallback renderer.
-const CURSOR_GLYPH: usize = 11;
+const CURSOR_GLYPH: usize = 8;
 const ARROW_GLYPH: [[u8; CURSOR_GLYPH]; CURSOR_GLYPH] = [
-    [1,0,0,0,0,0,0,0,0,0,0],
-    [1,1,0,0,0,0,0,0,0,0,0],
-    [1,1,1,0,0,0,0,0,0,0,0],
-    [1,1,1,1,0,0,0,0,0,0,0],
-    [1,1,1,1,1,0,0,0,0,0,0],
-    [1,1,1,1,1,1,0,0,0,0,0],
-    [1,1,1,1,1,1,1,0,0,0,0],
-    [1,1,1,1,1,1,1,1,0,0,0],
-    [1,1,1,1,1,1,1,1,1,0,0],
-    [1,1,1,1,1,0,0,0,0,0,0],
-    [1,1,1,1,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [0,0,0,0,0,0,0,0],
+    [1,1,1,1,1,1,1,1],
 ];
 const QUEUE_SIZE: usize = 16;
-// virtqueue 娣卞害鐢辩‖浠跺喅瀹氾細QEMU 11 鐨?virtio-gpu-pci 榛樿闃熷垪浠?16 娣?// 锛堢幇浠ｄ紶杈?queue_size=0x10锛夛紝椹卞姩鎸夌‖浠惰兘鍔涢€傞厤銆傛瘡鍛戒护 2 desc 鈫?// 鏈€澶?QUEUE_SIZE/2 鏉″懡浠ゅ湪閫旓紙鏄惧崱鍛戒护灏戣€屽揩锛岃冻澶燂級銆?
+// virtqueue      Ӳ        QEMU 11 ??virtio-gpu-pci Ĭ ϶   ??16 ??//    ִ   ??queue_size=0x10          Ӳ         䡣ÿ     2 desc ??//   ??QUEUE_SIZE/2         ;   Կ      ٶ  죬 㹻  ??
 const DMA_LIMIT: u64 = 1u64 << 32;
 
 // Resource ID allocation.  virtio-gpu resource IDs are 1..=UINT32_MAX; ID 0
@@ -178,6 +175,10 @@ const APERTURE_BASE: usize = 0xFFFF_9000_0000_0000;
 
 // 鈹€鈹€ timeout constants (in microseconds) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 const CMD_TIMEOUT_US: u64 = 1_000_000; // 1 second
+// EDID probe: a device that predates virtio-gpu 1.1 answers with an error
+// (fast); a stalled device times out.  Keep this short so a missing EDID
+// can never hold up boot.
+const EDID_TIMEOUT_US: u64 = 200_000; // 200 ms
 
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 // Transport abstraction
@@ -668,6 +669,10 @@ struct Controller {
     fb_aperture: usize, // VA base when scatter-gather
     fb_bytes: usize,
     fb_va: *mut u32,
+    fb_va2: *mut u32,    // second DMA buffer for double-buffering
+    fb_phys2: u64,
+    back_rid: u32,
+    flip_idx: u32,        // 0 or 1: which buffer console writes
     fb_width: u32,
     fb_height: u32,
     fb_stride: u32,
@@ -1064,6 +1069,18 @@ fn us_to_ticks(us: u64) -> u64 {
 /// desc 1 = response (device-write, F_WRITE).  After completion the
 /// descriptors are returned to the free-list.
 fn submit_and_wait(ctrl: &mut Controller, cmd_len: usize, resp_len: usize) -> bool {
+    submit_and_wait_timeout(ctrl, cmd_len, resp_len, CMD_TIMEOUT_US)
+}
+
+/// Like submit_and_wait but with an explicit timeout in microseconds.
+/// Used by slow-to-fail probes (e.g. EDID on devices that may not support
+/// the command) so a single missing feature cannot stall boot.
+fn submit_and_wait_timeout(
+    ctrl: &mut Controller,
+    cmd_len: usize,
+    resp_len: usize,
+    timeout_us: u64,
+) -> bool {
     unsafe {
         let head = match alloc_desc(&mut ctrl.vq) {
             Some(h) => h,
@@ -1101,7 +1118,7 @@ fn submit_and_wait(ctrl: &mut Controller, cmd_len: usize, resp_len: usize) -> bo
         // Poll the used ring with timeout.
         let used = &*ctrl.vq.used;
         let start = rdtsc();
-        let timeout_ticks = us_to_ticks(CMD_TIMEOUT_US);
+        let timeout_ticks = us_to_ticks(timeout_us);
         loop {
             let uidx = core::ptr::read_volatile(&used.idx);
             if uidx != ctrl.vq.last_used {
@@ -1159,6 +1176,7 @@ fn submit_cursor(ctrl: &mut Controller, cmd_len: usize, resp_len: usize) -> bool
         loop {
             let uidx = core::ptr::read_volatile(&used.idx);
             if uidx != ctrl.cvq.last_used {
+                let elem = &(*ctrl.cvq.used).ring[(ctrl.cvq.last_used as usize) % QUEUE_SIZE];
                 drain_used(ctrl);
                 return true;
             }
@@ -1210,11 +1228,15 @@ unsafe fn drain_used(ctrl: &mut Controller) {
     }
 }
 
-/// Zero the command and response DMA buffers.
+/// Prepare the command/response DMA buffers for a new submission.
+/// Every command builder fully overwrites the command header and body, and
+/// the submit paths only inspect the response header type, so clearing the
+/// response header is sufficient.  (The previous 8 KiB memset ran twice per
+/// submitted command and dominated virtio-gpu cost under TCG.)
 fn clear_cmd_resp(ctrl: &Controller) {
     unsafe {
-        core::ptr::write_bytes(ctrl.cmd_va, 0, 4096);
-        core::ptr::write_bytes(ctrl.resp_va, 0, 4096);
+        let resp_hdr = ctrl.resp_va as *mut CtrlHdr;
+        core::ptr::write_volatile(&mut (*resp_hdr).hdr_type, 0);
     }
 }
 
@@ -1390,10 +1412,11 @@ fn get_edid(ctrl: &mut Controller, scanout_id: u32) -> Option<(u32, u32)> {
         cmd.scanout = scanout_id;
         cmd.padding = 0;
     }
-    let ok = submit_and_wait(
+    let ok = submit_and_wait_timeout(
         ctrl,
         core::mem::size_of::<GetEdid>(),
         core::mem::size_of::<GetEdidResp>(),
+        EDID_TIMEOUT_US,
     );
     if !ok {
         return None;
@@ -1543,14 +1566,20 @@ fn set_scanout(ctrl: &mut Controller, scanout_id: u32, resource_id: u32, r: Rect
 
 /// Transfer a framebuffer rectangle to the host texture and flush it.
 fn transfer_and_flush_rect(ctrl: &mut Controller, r: Rect) -> bool {
-    let rid = ctrl.resource_id;
+    transfer_and_flush_rect_rid(ctrl, r, ctrl.resource_id)
+}
+fn transfer_and_flush_rect_rid(ctrl: &mut Controller, r: Rect, rid: u32) -> bool {
     // TRANSFER_TO_HOST_2D
     clear_cmd_resp(ctrl);
     unsafe {
         let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost2D);
         cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
         cmd.r = r;
-        cmd.offset = 0;
+        // QEMU's software renderer copies rows from the backing starting at
+    // `offset`, with row stride == resource stride, into the texture at
+    // (r.y, r.x).  The offset must therefore point at the rect origin
+    // (r.y * stride + r.x * bpp) so source and destination rows align.
+    cmd.offset = (r.y as u64) * (ctrl.fb_stride as u64) * 4 + (r.x as u64) * 4;
         cmd.resource_id = rid;
         cmd.padding = 0;
     }
@@ -1597,7 +1626,8 @@ fn alloc_fb_dma(w: u32, h: u32) -> Option<(u64, bool, usize, *mut u32, usize)> {
         pmm::free_frames(p, pages);
         return None;
     }
-    let va = vmm::phys_win(p) as *mut u32;
+    // 用高半区映射（PHYS_MAP_BASE+p）：identity 地址在用户进程页表上下文会写错页。
+    let va = vmm::phys_win_high(p) as *mut u32;
     Some((p, false, 0usize, va, bytes))
 }
 
@@ -1658,6 +1688,7 @@ fn setup_scanout_resource(ctrl: &mut Controller, sid: u32, w: u32, h: u32) -> bo
     unsafe {
         core::ptr::write_bytes(va as *mut u8, 0, bytes);
     }
+    crate::idt::serial_hex_line("[virtio-gpu] fb_phys=", phys);
     true
 }
 
@@ -1728,12 +1759,14 @@ pub fn set_mode(w: u32, h: u32) -> bool {
         // Retarget the console.
         crate::vga::enable_virtio_framebuffer(
             ctrl.fb_va as usize,
+            ctrl.fb_va2 as usize,
             w as usize,
             h as usize,
             w as usize,
             true,
             flush_framebuffer,
             flush_rect,
+            cursor_move_cb,
         );
     } else {
         // New mode failed; restore the old resource record (it was never
@@ -1752,6 +1785,39 @@ pub fn set_mode(w: u32, h: u32) -> bool {
 
 /// Called by vga.rs after each cell is drawn to accumulate a dirty bounding
 /// box.  The full `flush()` callback then transfers only the dirty rect.
+/// Flush the software-rendered framebuffer out of the CPU cache so the
+/// device DMA (TRANSFER) observes the glyph pixels.  The fb pages are mapped
+/// WB; without this the host reads stale zeros and the display stays blank.
+fn flush_fb_cache(ctrl: &Controller) {
+    let fb = ctrl.fb_va as usize;
+    let end = fb + ctrl.fb_bytes;
+    // 1) Push WB-cached glyph pixels to physical memory so the device DMA
+    //    (TRANSFER) observes them.
+    let mut a = fb;
+    while a < end {
+        unsafe {
+            core::arch::asm!("clflush [{}]", in(reg) a, options(nostack, preserves_flags));
+        }
+        a += 64;
+    }
+    // 2) Invalidate stale global-page TLB entries for the fb.  The PTE for
+    //    the direct-map window is marked global, so an entry created while a
+    //    previous mapping (or another CR3) was live can survive CR3 switches
+    //    and redirect software writes to an old physical page.  Drop it here
+    //    so the next write walks the (correct) page tables again.
+    let mut pg = fb;
+    while pg < end {
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) pg, options(nostack, preserves_flags));
+        }
+        pg += 4096;
+    }
+}
+unsafe fn cursor_move_cb(x: u32, y: u32, visible: bool) {
+    move_cursor(x, y);
+    set_cursor_visible(visible);
+}
+
 pub extern "C" fn flush_rect(x: u32, y: u32, w: u32, h: u32) {
     let mut g = VIRTIO_GPU.lock();
     let Some(ctrl) = g.as_mut() else { return };
@@ -1788,6 +1854,12 @@ pub extern "C" fn flush_rect(x: u32, y: u32, w: u32, h: u32) {
 /// render the software cursor (restore old + draw new), then TRANSFER+FLUSH.
 /// Assumes the controller lock is held and interrupts are disabled.
 unsafe fn flush_locked(ctrl: &mut Controller) {
+    // 读回验证：高半区 VA 处是否有渲染数据（映射错位排查）
+    // 一锤定音：写已知值到高半区 fb_va[0]，读回 + identity 0x28c1000 对比
+        // Framebuffer pages are mapped cacheable (WB): glyph pixels rendered by
+    // the software console sit in CPU caches until flushed.  The device DMA
+    // (TRANSFER) reads physical memory, so push the whole FB out of the cache
+    // first; otherwise the host copies stale zeros and the display stays blank.
     let dirty = if ctrl.dirty_valid {
         ctrl.dirty_valid = false;
         Rect {
@@ -1834,7 +1906,31 @@ unsafe fn flush_locked(ctrl: &mut Controller) {
     }
 
     draw_software_cursor(ctrl);
+    // Flush cursor-painted pixels out of CPU cache before DMA reads them.
+    if ctrl.cursor_save_valid {
+        for yy in ctrl.cursor_save_y..ctrl.cursor_save_y + CURSOR_GLYPH as u32 {
+            if yy >= ctrl.fb_height { break; }
+            let row_addr = ctrl.fb_va.wrapping_add((yy * ctrl.fb_stride) as usize);
+            let mut px = ctrl.cursor_save_x;
+            while px < ctrl.cursor_save_x + CURSOR_GLYPH as u32 {
+                if px >= ctrl.fb_width { break; }
+                unsafe { core::arch::asm!("clflush [{}]", in(reg) row_addr.wrapping_add((px * 4) as usize), options(nostack, preserves_flags)); }
+                px += 8;
+            }
+        }
+    }
 
+    // Only clflush the dirty+cursor region, not the whole 4 MB framebuffer.
+    let rx1 = (x1 as usize) * (ctrl.fb_stride as usize) * 4;
+    let rx2 = (x2 as usize) * 4;
+    for ry in y1..y2 {
+        let row = ctrl.fb_va.wrapping_add((ry as usize) * (ctrl.fb_stride as usize));
+        let mut px = x1 as usize;
+        while px < x2 as usize {
+            unsafe { core::arch::asm!("clflush [{}]", in(reg) row.wrapping_add(px * 4), options(nostack, preserves_flags)); }
+            px += 16;
+        }
+    }
     transfer_and_flush_rect(ctrl, Rect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 });
 }
 
@@ -1850,6 +1946,7 @@ unsafe fn flush_framebuffer() {
             flush_locked(ctrl);
         }
     }
+
     core::arch::asm!("push {0}", "popfq", in(reg) flags);
 }
 
@@ -1860,14 +1957,13 @@ unsafe fn flush_framebuffer() {
 /// Build a 64x64 arrow cursor in the cursor DMA buffer (B8G8R8X8A8).
 fn fill_arrow_cursor(buf: *mut u32) {
     unsafe {
-        // Transparent everywhere; draw a simple arrow in white.
         for i in 0..(CURSOR_MAX * CURSOR_MAX) {
-            *buf.add(i) = 0x0000_0000; // fully transparent
+            *buf.add(i) = 0;
         }
         for y in 0..CURSOR_GLYPH {
             for x in 0..CURSOR_GLYPH {
                 if ARROW_GLYPH[y][x] != 0 {
-                    *buf.add(y * CURSOR_MAX + x) = 0xFFFF_FFFF; // opaque white
+                    *buf.add(y * CURSOR_MAX + x) = 0xFFFF_FFFF;
                 }
             }
         }
@@ -1887,21 +1983,15 @@ unsafe fn draw_software_cursor(ctrl: &mut Controller) {
     if fb.is_null() {
         return;
     }
-    // Erase the previous glyph by restoring the saved pixels.
+    // Erase the previous underline by restoring saved pixels (only the underline row).
     if ctrl.cursor_save_valid {
         let px = ctrl.cursor_save_x;
-        let py = ctrl.cursor_save_y;
-        for gy in 0..CURSOR_GLYPH {
-            let fy = py.saturating_add(gy as u32);
-            if fy >= ctrl.fb_height {
-                break;
-            }
+        let py = ctrl.cursor_save_y + (CURSOR_GLYPH as u32 - 1);
+        if py < ctrl.fb_height {
             for gx in 0..CURSOR_GLYPH {
                 let fx = px.saturating_add(gx as u32);
-                if fx >= ctrl.fb_width {
-                    break;
-                }
-                *fb.add((fy * stride + fx) as usize) = ctrl.cursor_save[gy * CURSOR_GLYPH + gx];
+                if fx >= ctrl.fb_width { break; }
+                *fb.add((py * stride + fx) as usize) = ctrl.cursor_save[gx];
             }
         }
         ctrl.cursor_save_valid = false;
@@ -1910,24 +2000,16 @@ unsafe fn draw_software_cursor(ctrl: &mut Controller) {
     if !ctrl.cursor_visible {
         return;
     }
-    // Save the pixels under the new position and draw the arrow.
+    // Save the underline row pixels and draw the underline.
     let x = ctrl.cursor_pos_x;
-    let y = ctrl.cursor_pos_y;
-    for gy in 0..CURSOR_GLYPH {
-        let fy = y.saturating_add(gy as u32);
-        if fy >= ctrl.fb_height {
-            break;
-        }
+    let y = ctrl.cursor_pos_y + (CURSOR_GLYPH as u32 - 1);
+    if y < ctrl.fb_height {
         for gx in 0..CURSOR_GLYPH {
             let fx = x.saturating_add(gx as u32);
-            if fx >= ctrl.fb_width {
-                break;
-            }
-            let idx = (fy * stride + fx) as usize;
-            ctrl.cursor_save[gy * CURSOR_GLYPH + gx] = *fb.add(idx);
-            if ARROW_GLYPH[gy][gx] != 0 {
-                *fb.add(idx) = 0xFFFF_FFFF;
-            }
+            if fx >= ctrl.fb_width { break; }
+            let idx = (y * stride + fx) as usize;
+            ctrl.cursor_save[gx] = *fb.add(idx);
+            *fb.add(idx) = 0xFFFF_FFFF;
         }
     }
     ctrl.cursor_save_valid = true;
@@ -2010,14 +2092,28 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
         return false;
     }
 
+    // Transfer cursor pixels from guest backing to host pixman image.
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost2D);
+        cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
+        cmd.r = Rect { x: 0, y: 0, width: CURSOR_MAX as u32, height: CURSOR_MAX as u32 };
+        cmd.offset = 0;
+        cmd.resource_id = ctrl.cursor_rid;
+        cmd.padding = 0;
+    }
+    let _ = submit_and_wait(ctrl, core::mem::size_of::<TransferToHost2D>(), core::mem::size_of::<CtrlHdr>());
     ctrl.cursor_hw_ok = true;
-    ctrl.cursor_software = false;
-    // Position cursor at (0,0) and make it visible on scanout 0.
+    ctrl.cursor_software = true;
+    crate::idt::serial_line("[virtio-gpu] cursor hw OK");
     update_cursor(ctrl, 0, 0, true);
     true
 }
 
 fn update_cursor(ctrl: &mut Controller, x: u32, y: u32, visible: bool) {
+    if ctrl.cursor_pos_x == x && ctrl.cursor_pos_y == y && ctrl.cursor_visible == visible {
+        return;
+    }
     ctrl.cursor_pos_x = x;
     ctrl.cursor_pos_y = y;
     ctrl.cursor_visible = visible;
@@ -2026,7 +2122,6 @@ fn update_cursor(ctrl: &mut Controller, x: u32, y: u32, visible: bool) {
     if ctrl.cursor_software {
         return;
     }
-    clear_cmd_resp(ctrl);
     unsafe {
         let cmd = &mut *(ctrl.cmd_va as *mut UpdateCursor);
         cmd.hdr = hdr(CMD_UPDATE_CURSOR, 0);
@@ -2041,7 +2136,7 @@ fn update_cursor(ctrl: &mut Controller, x: u32, y: u32, visible: bool) {
         core::mem::size_of::<UpdateCursor>(),
         core::mem::size_of::<CtrlHdr>(),
     ) {
-        crate::idt::serial_line("[virtio-gpu] UPDATE_CURSOR failed");
+        crate::idt::serial_line("[virtio-gpu] UPDATE_CURSOR submit failed");
     }
 }
 
@@ -2059,8 +2154,7 @@ pub fn move_cursor(x: u32, y: u32) {
     if ctrl.cursor_software {
         ctrl.cursor_pos_x = x;
         ctrl.cursor_pos_y = y;
-        // Re-render + flush so the software cursor actually moves on screen.
-        unsafe { flush_locked(ctrl); }
+        // flush deferred to write_str_raw batch flush
     } else {
         update_cursor(ctrl, x, y, ctrl.cursor_visible);
     }
@@ -2082,8 +2176,7 @@ pub fn set_cursor_visible(visible: bool) {
     };
     if ctrl.cursor_software {
         ctrl.cursor_visible = visible;
-        // Erase (hide) or draw (show) the software cursor and flush.
-        unsafe { flush_locked(ctrl); }
+        // flush deferred
     } else {
         update_cursor(ctrl, ctrl.cursor_pos_x, ctrl.cursor_pos_y, visible);
     }
@@ -2392,6 +2485,10 @@ pub fn init() -> Result<(), ()> {
         fb_aperture: 0,
         fb_bytes: 0,
         fb_va: core::ptr::null_mut(),
+        fb_va2: core::ptr::null_mut(),
+        fb_phys2: 0,
+        back_rid: 0,
+        flip_idx: 0,
         fb_width: 0,
         fb_height: 0,
         fb_stride: 0,
@@ -2465,8 +2562,12 @@ pub fn init() -> Result<(), ()> {
 
     // Pick the best resolution: EDID preferred if available, else display info.
     let s0 = ctrl.scanouts[0];
-    let w = if edid_w != 0 { edid_w } else { s0.w };
-    let h = if edid_h != 0 { edid_h } else { s0.h };
+    let w0 = if edid_w != 0 { edid_w } else { s0.w };
+    let h0 = if edid_h != 0 { edid_h } else { s0.h };
+    // QEMU default is 640x480 which is too narrow for 80-col text.  Pick a
+    // comfortable console resolution if the monitor advertises something smaller.
+    let w = if w0 < 1024 { 1024 } else { w0 };
+    let h = if h0 < 480 { 480 } else { h0 };
     crate::idt::serial_hex_line(
         "[virtio-gpu] display=",
         ((w as u64) << 16) | h as u64,
@@ -2493,6 +2594,20 @@ pub fn init() -> Result<(), ()> {
     ctrl.fb_width = w;
     ctrl.fb_height = h;
     ctrl.fb_stride = w;
+    // Double buffer: create second DMA + resource.
+    let bytes2 = (w as usize) * (h as usize) * 4;
+    let pages = (bytes2 + 4095) / 4096;
+    let phys2 = pmm::alloc_frames(pages).unwrap_or(0);
+    crate::vmm::map_physical_range(phys2, bytes2);
+    let va2 = crate::vmm::phys_win(phys2) as *mut u32;
+    let rid2 = ctrl.resource_alloc.alloc().unwrap_or(999);
+    resource_create_2d(&mut ctrl, rid2, 0, w, h);
+    resource_attach_backing_explicit(&mut ctrl, rid2, phys2, false, 0, bytes2);
+    unsafe { core::ptr::write_bytes(va2 as *mut u8, 0, bytes2); }
+    ctrl.fb_va2 = va2;
+    ctrl.fb_phys2 = phys2;
+    ctrl.back_rid = rid2;
+    ctrl.flip_idx = 0;
 
     // 鈹€鈹€ Interrupt delivery: MSI-X multi-vector, PIC INTx fallback 鈹€鈹€鈹€鈹€鈹€鈹€
     let msix = try_enable_msix(&mut ctrl, bus, dev, fun);
@@ -2513,20 +2628,30 @@ pub fn init() -> Result<(), ()> {
     let fb_h = h as usize;
     let fb_stride = w as usize;
 
+    crate::idt::serial_hex_line("[virtio-gpu] fb_phys=", ctrl.fb_phys);
+    crate::idt::serial_hex_line("[virtio-gpu] fb_w=", w as u64);
+    crate::idt::serial_hex_line("[virtio-gpu] fb_h=", h as u64);
+    let fb_pixels2 = ctrl.fb_va2 as usize;
     *VIRTIO_GPU.lock() = Some(ctrl);
 
     // Retarget the console at the virtio-gpu DMA buffer.
     // bgr=true: B8G8R8X8A8 memory layout is [B,G,R,X]; color() returns
     // 0x00RRGGBB when bgr=true, which little-endian writes as [BB,GG,RR,00].
-    if crate::vga::enable_virtio_framebuffer(
+    let fb_ok = crate::vga::enable_virtio_framebuffer(
         fb_pixels,
+        fb_pixels2,
         fb_w,
         fb_h,
         fb_stride,
         true,
         flush_framebuffer,
         flush_rect,
-    ) {
+        cursor_move_cb,
+    );
+    crate::idt::serial_line(
+        if fb_ok { "[virtio-gpu] console retarget OK" } else { "[virtio-gpu] console retarget FAILED" },
+    );
+    if fb_ok {
         unsafe { flush_framebuffer() };
     }
 

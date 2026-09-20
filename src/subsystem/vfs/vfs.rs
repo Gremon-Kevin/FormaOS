@@ -1,6 +1,5 @@
 // POSIX-facing VFS facade. Keep the public API here stable; implementations
 // are split by responsibility in the sibling vfs_*.rs modules.
-use crate::filesystem::FileSystem;
 use crate::fs_driver::FsDriver;
 
 pub const O_RDONLY: u8 = 0x00;
@@ -97,7 +96,7 @@ mod io;
 mod path;
 
 pub use self::dir::{
-    fd_is_dir, mkdir, readdir, readdir_fd, readdir_fd_typed, rename, rewind_readdir_fd, rmdir, unlink,
+    fd_is_dir, mkdir, readdir_fd_typed, rename, rewind_readdir_fd, rmdir, unlink,
 };
 pub use self::fd::{close, dup, fd_node_id, fd_path, open, open_at};
 pub use self::io::{fstat, lseek, read, stat, truncate_fd, write};

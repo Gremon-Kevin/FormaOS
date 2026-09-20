@@ -107,7 +107,7 @@ fn exec_cmd(path: &[u8], cmd: &Cmd) {
 
 fn make_bin_path(tok: &[u8], out: &mut [u8; PATH_MAX]) {
     if tok.iter().any(|&c| c == b'/') { utils::copy_cstr(tok, out); return; }
-    let mut pathvar = [0u8; 256]; let plen = unsafe { libc::forma_getenv(b"PATH\0".as_ptr() as *const libc::c_char, pathvar.as_mut_ptr() as *mut libc::c_char, pathvar.len()) };
+    let mut pathvar = [0u8; 256]; let plen = unsafe { libsystem::forma_api::forma_getenv(b"PATH\0".as_ptr() as *const libc::c_char, pathvar.as_mut_ptr() as *mut libc::c_char, pathvar.len()) };
     if plen > 0 { let path = &pathvar[..plen as usize]; let mut start = 0usize; let mut i = 0usize; loop { let at_end = i >= path.len(); if at_end || path[i] == b':' { let dir = &path[start..i]; if !dir.is_empty() { build_path(dir, tok, out); if probe_exists(out) { return; } } if at_end { break; } start = i + 1; } i += 1; } }
     // init seeds PATH from the image manifest. With no PATH, leave `out`
     // empty so exec reports the command as unavailable instead of searching a

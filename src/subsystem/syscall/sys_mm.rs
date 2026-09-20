@@ -743,7 +743,6 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
 /// 无进程映射，把帧内容写回磁盘并释放缓存条目。写直达共享帧期间该页
 /// 可能被改写，故总是写回（不做脏页跟踪，语义正确优先）。
 pub(super) fn shared_file_cache_writeback_scan() {
-    crate::idt::serial_hex_line("[D] wbscan enter pid=", crate::sched::current_pid() as u64);
     let mut writeback: Vec<(crate::fs_driver::FsBackend, u64, u64, u64)> = Vec::new();
     for (node, page, frame, backend) in vmm::shared_file_frame_snapshot() {
         if pmm::get_refcount(frame) <= 1 {

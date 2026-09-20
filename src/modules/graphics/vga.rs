@@ -5,18 +5,38 @@ use core::ptr;
 
 const VGA_BASE: usize = 0xB8000;
 const COLS: usize = 80;
-const ROWS: usize = 25;
-const FONT_WIDTH: usize = 5;
-const FONT_HEIGHT: usize = 7;
-const FONT_TILES_PER_ROW: usize = 16;
-const FONT_BYTES_PER_ROW: usize = 10;
-const FONT_5X7: &[u8] = include_bytes!("assets/font_5x7.raw");
+const ROWS: usize = 24;
+mod font_8x16;
+const FONT_WIDTH: usize = 8;
+const FONT_HEIGHT: usize = 16;
+
+/// Boot log ring buffer: every console write is mirrored here so the
+/// RedoxFS rootfs can flush it to /State/boot.log after mount.
+const BOOT_LOG_CAP: usize = 128 * 1024;
+static mut BOOT_LOG: [u8; BOOT_LOG_CAP] = [0; BOOT_LOG_CAP];
+static mut BOOT_LOG_LEN: usize = 0;
+
+pub fn boot_log_push(data: &[u8]) {
+    unsafe {
+        for &b in data {
+            if BOOT_LOG_LEN < BOOT_LOG_CAP {
+                BOOT_LOG[BOOT_LOG_LEN] = b;
+                BOOT_LOG_LEN += 1;
+            }
+        }
+    }
+}
+
+pub fn boot_log_take() -> &'static [u8] {
+    unsafe { &BOOT_LOG[..BOOT_LOG_LEN] }
+}
 
 /// Firmware-provided GOP framebuffer used to mirror the legacy text console.
 /// The framebuffer is mapped only after the kernel owns page tables.
 #[derive(Clone, Copy)]
 struct FramebufferConsole {
     pixels: usize,
+    pixels2: usize,   // second framebuffer for double-buffering (0 = disabled)
     width: usize,
     height: usize,
     stride: usize,
@@ -57,6 +77,7 @@ impl FramebufferConsole {
         };
         Some(Self {
             pixels: crate::vmm::phys_win(info.framebuffer_base) as usize,
+            pixels2: 0,
             width: info.framebuffer_width as usize,
             height: info.framebuffer_height as usize,
             stride: info.framebuffer_stride as usize,
@@ -80,6 +101,21 @@ impl FramebufferConsole {
         }
     }
 
+
+    /// Draw an underline cursor at (row,col) — a 2px bright white bar at the
+    /// bottom of the cell. Used because VGA hw cursor does not exist on virtio-gpu.
+    fn draw_underline(&self, row: usize, col: usize) {
+        let cell_w = (FONT_WIDTH + 1) * self.scale;
+        let cell_h = (FONT_HEIGHT + 1) * self.scale;
+        let x0 = 16 + col * cell_w;
+        let y0 = 16 + row * cell_h;
+        let y_base = y0 + FONT_HEIGHT * self.scale - 2 * self.scale;
+        for sy in 0..2 * self.scale {
+            for x in 0..FONT_WIDTH * self.scale {
+                self.put_pixel(x0 + x, y_base + sy, 0xFFFFFF);
+            }
+        }
+    }
     fn put_pixel(&self, x: usize, y: usize, color: u32) {
         if x < self.width && y < self.height {
             let pixel = (self.pixels as *mut u32).wrapping_add(y * self.stride + x);
@@ -95,6 +131,9 @@ impl FramebufferConsole {
         }
     }
 
+    fn put_pixel_at(&self, base: usize, x: usize, y: usize, color: u32) {
+        unsafe { *((base + y * self.stride + x * 4) as *mut u32) = color; }
+    }
     fn draw_cell(&self, row: usize, col: usize, byte: u8, attr: u8) {
         let cell_w = (FONT_WIDTH + 1) * self.scale;
         let cell_h = (FONT_HEIGHT + 1) * self.scale;
@@ -102,17 +141,18 @@ impl FramebufferConsole {
         let y0 = 16 + row * cell_h;
         let fg = self.color(attr & 0x0f);
         let bg = self.color(attr >> 4);
-        let glyph = byte.saturating_sub(b' ').min(95) as usize;
-        let tile_x = (glyph % FONT_TILES_PER_ROW) * FONT_WIDTH;
-        let tile_y = (glyph / FONT_TILES_PER_ROW) * FONT_HEIGHT;
+        let glyph = font_8x16::font_lookup(byte as u16);
         for y in 0..FONT_HEIGHT {
+            let row_byte = font_8x16::FONT_BYTES[glyph * 16 + y];
             for x in 0..FONT_WIDTH {
-                let font_byte = FONT_5X7[(tile_y + y) * FONT_BYTES_PER_ROW + (tile_x + x) / 8];
-                let on = font_byte & (0x80 >> ((tile_x + x) & 7)) != 0;
+                let on = row_byte & (0x80 >> x) != 0;
                 let color = if on { fg } else { bg };
                 for sy in 0..self.scale {
                     for sx in 0..self.scale {
                         self.put_pixel(x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
+                        if self.pixels2 != 0 {
+                            self.put_pixel_at(self.pixels2, x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
+                        }
                     }
                 }
             }
@@ -125,9 +165,7 @@ impl FramebufferConsole {
                 self.put_pixel(x0 + x, y0 + FONT_HEIGHT * self.scale + sy, bg);
             }
         }
-        if let Some(flush_rect) = self.flush_rect {
-            unsafe { flush_rect(x0 as u32, y0 as u32, cell_w as u32, cell_h as u32) };
-        }
+        // batch flush by caller
     }
 }
 
@@ -198,6 +236,10 @@ pub struct Writer {
     flush: Option<unsafe fn()>,
     flush_rect: Option<unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32)>,
     cells: [Cell; COLS * ROWS],
+    sw_row: usize,
+    sw_col: usize,
+    sw_dirty: bool,
+    cursor_move: Option<unsafe fn(x: u32, y: u32, visible: bool)>,
 }
 
 impl Writer {
@@ -215,6 +257,10 @@ impl Writer {
             flush: None,
             flush_rect: None,
             cells: [EMPTY_CELL; COLS * ROWS],
+            sw_row: 0,
+            sw_col: 0,
+            sw_dirty: false,
+            cursor_move: None,
         }
     }
 
@@ -246,6 +292,14 @@ impl Writer {
         if let Some(framebuffer) = self.framebuffer {
             framebuffer.draw_cell(row, col, byte, attr);
         }
+        if let Some(fr) = self.flush_rect {
+            let scale = self.framebuffer.map(|fb| fb.scale).unwrap_or(1);
+            let cell_w = (FONT_WIDTH + 1) * scale;
+            let cell_h = (FONT_HEIGHT + 1) * scale;
+            let x0 = 16 + col * cell_w;
+            let y0 = 16 + row * cell_h;
+            unsafe { fr(x0 as u32, y0 as u32, cell_w as u32, cell_h as u32); }
+        }
     }
 
     fn redraw_framebuffer(&self) {
@@ -276,6 +330,9 @@ impl Writer {
         }
         self.row = ROWS - 1;
         self.redraw_framebuffer();
+        if let Some(fr) = self.flush_rect {
+            unsafe { fr(0, 0, 1024, 768); }
+        }
     }
 
     pub fn write_byte(&mut self, byte: u8) {
@@ -361,7 +418,23 @@ impl Writer {
                 }
             }
         }
-        self.update_hw_cursor();
+        // self.paint_sw_cursor(); // disabled: hangs at dynlinker_entry
+    }
+
+    /// 画/擦软件下划线光标。先重画旧位置的字符，再在新位置画下划线。
+    fn paint_sw_cursor(&mut self) {
+        if let Some(fb) = self.framebuffer {
+            // 重画旧光标位置的字符（擦掉旧下划线）
+            if self.sw_dirty {
+                let old = self.cells[self.sw_row * COLS + self.sw_col];
+                fb.draw_cell(self.sw_row, self.sw_col, old.byte, old.attr);
+            }
+            // 画新位置下划线
+            fb.draw_underline(self.row, self.col);
+            self.sw_row = self.row;
+            self.sw_col = self.col;
+            self.sw_dirty = true;
+        }
     }
 
     /// 解析累积的十进制参数，默认值为 `default`
@@ -536,9 +609,11 @@ impl Writer {
     }
 
     pub fn write_str_raw(&mut self, s: &str) {
+        boot_log_push(s.as_bytes());
         for b in s.bytes() {
             self.write_byte(b);
         }
+        self.update_hw_cursor();
         if let Some(flush) = self.flush {
             unsafe { flush() };
         }
@@ -556,6 +631,12 @@ impl Writer {
         }
         self.write_cell(self.row, self.col, b' ');
         self.update_hw_cursor();
+        // Backspace is a standalone operation that may not be followed by a
+        // string write, so flush explicitly or the erased cell lingers on
+        // the virtio-gpu framebuffer until the next write.
+        if let Some(flush) = self.flush {
+            unsafe { flush() };
+        }
     }
 
     /// Get current cursor position.
@@ -611,12 +692,14 @@ impl Writer {
     fn enable_virtio_framebuffer(
         &mut self,
         pixels: usize,
+        pixels2: usize,
         width: usize,
         height: usize,
         stride: usize,
         bgr: bool,
         flush: unsafe fn(),
         flush_rect: unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32),
+        cursor_move: unsafe fn(x: u32, y: u32, visible: bool),
     ) -> bool {
         if pixels == 0 || width == 0 || height == 0 || stride < width {
             return false;
@@ -624,11 +707,12 @@ impl Writer {
         let scale = if width >= COLS * (FONT_WIDTH + 1) * 2
             && height >= ROWS * (FONT_HEIGHT + 1) * 2 { 2 } else { 1 };
         self.framebuffer = Some(FramebufferConsole {
-            pixels, width, height, stride, bgr, scale,
+            pixels, pixels2, width, height, stride, bgr, scale,
             flush: Some(flush), flush_rect: Some(flush_rect),
         });
         self.flush = Some(flush);
         self.flush_rect = Some(flush_rect);
+        self.cursor_move = Some(cursor_move);
         self.redraw_framebuffer();
         true
     }
@@ -646,6 +730,17 @@ impl Writer {
             io::outb(0x3D5, (pos & 0xFF) as u8);
             io::outb(0x3D4, 0x0E);
             io::outb(0x3D5, ((pos >> 8) & 0xFF) as u8);
+        }
+        if let Some(cm) = self.cursor_move {
+            if let Some(fb) = &self.framebuffer {
+                let scale = fb.scale as u32;
+                let cell_w = ((FONT_WIDTH + 1) as usize) * (scale as usize);
+                let cell_h = ((FONT_HEIGHT + 1) as usize) * (scale as usize);
+                let x = (16 + self.col * cell_w) as u32;
+                let yoff = ((FONT_HEIGHT - 8) as usize) * scale as usize;
+                let y = (16 + self.row * cell_h + yoff) as u32;
+                unsafe { cm(x, y, true); }
+            }
         }
     }
 
@@ -698,17 +793,27 @@ pub fn enable_framebuffer(info: &crate::boot_info::BootInfo) -> bool {
     WRITER.get().enable_framebuffer(info)
 }
 
+/// Render user bytes into the kernel console (mirrors to GPU framebuffer).
+/// Used by SYS_forma_console_write (373).
+pub fn console_write(data: &[u8]) {
+    if let Ok(s) = core::str::from_utf8(data) {
+        WRITER.get().write_str_raw(s);
+    }
+}
+
 pub fn enable_virtio_framebuffer(
     pixels: usize,
+    pixels2: usize,
     width: usize,
     height: usize,
     stride: usize,
     bgr: bool,
     flush: unsafe fn(),
     flush_rect: unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32),
+    cursor_move: unsafe fn(x: u32, y: u32, visible: bool),
 ) -> bool {
     WRITER.get().enable_virtio_framebuffer(
-        pixels, width, height, stride, bgr, flush, flush_rect,
+        pixels, pixels2, width, height, stride, bgr, flush, flush_rect, cursor_move,
     )
 }
 

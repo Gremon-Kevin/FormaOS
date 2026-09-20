@@ -1,15 +1,13 @@
 #![feature(restricted_std)]
 
 
-fn syscall0(n: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _); } r }
-fn syscall1(n: u64, a: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _); } r }
-fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _); } r }
+use libc::pid_t;
 
-fn fork() -> i64 { syscall0(2) }
-fn getpid() -> i64 { syscall0(20) }
-fn exit(code: i64) -> ! { unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); } }
-fn kill(pid: i64, sig: i64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") 37u64 => r, in("rdi") pid, in("rsi") sig, lateout("rcx") _, lateout("r11") _); } r }
-fn wait(pid: i64, status: &mut i32) -> i64 { syscall4(114, pid as u64, status as *mut i32 as u64, 0, 0) }
+fn fork() -> pid_t { unsafe { libc::fork() } }
+fn getpid() -> pid_t { unsafe { libc::getpid() } }
+fn exit(code: i32) -> ! { unsafe { libc::exit(code) } }
+fn kill(pid: pid_t, sig: i32) -> i32 { unsafe { libc::kill(pid, sig) } }
+fn wait(pid: pid_t, status: &mut i32) -> pid_t { unsafe { libc::waitpid(pid, status, 0) } }
 
 fn mem_free_kb() -> u32 {
     std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| s.lines()

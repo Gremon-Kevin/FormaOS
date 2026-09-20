@@ -39,48 +39,20 @@ fn wait(status: &mut i32) -> i32 {
     unsafe { libc::waitpid(-1, status, 0) }
 }
 
-const SYS_PTY_ALLOC: u64 = 370;
 const TIOCSPTLCK: u64 = 0x40045431;
 const O_RDWR: u32 = 2;
 
-#[inline(always)]
-unsafe fn raw_syscall1(nr: u64, a: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr as u64 => ret,
-        in("rdi") a,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
-#[inline(always)]
-unsafe fn raw_syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr as u64 => ret,
-        in("rdi") a,
-        in("rsi") b,
-        in("rdx") c,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
-
 fn sys_pty_alloc(path: &mut [u8]) -> i32 {
     // flags=0：普通分配（槽位 1..，tty 独占槽位 0）
-    unsafe { raw_syscall3(SYS_PTY_ALLOC, path.as_mut_ptr() as u64, path.len() as u64, 0) as i32 }
+    unsafe { libsystem::forma_api::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 0) }
 }
-fn fork() -> i64 { unsafe { raw_syscall1(2, 0) } }
+fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 fn nsleep(ms: u64) {
     let req = libc::timespec { tv_sec: 0, tv_nsec: (ms * 1_000_000) as i64 };
     let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 fn cstr(buf: &[u8]) -> &str {
@@ -312,11 +284,11 @@ fn main() {
     //   a) 槽位 0 空闲（裸环境）：第一次成功，第二次 EBUSY
     //   b) 槽位 0 已被 tty 占用（串口验证环境）：第一次即 EBUSY（-16）
     let mut p6 = [0u8; 64];
-    let m6 = unsafe { raw_syscall3(SYS_PTY_ALLOC, p6.as_mut_ptr() as u64, p6.len() as u64, 1) as i32 };
+    let m6 = unsafe { libsystem::forma_api::forma_pty_alloc(p6.as_mut_ptr() as *mut libc::c_char, p6.len(), 1) };
     if m6 >= 0 {
         let _ = writeln!(out, "[ptystress] console alloc first OK fd={}", m6);
         let mut p7 = [0u8; 64];
-        let m7 = unsafe { raw_syscall3(SYS_PTY_ALLOC, p7.as_mut_ptr() as u64, p7.len() as u64, 1) as i32 };
+        let m7 = unsafe { libsystem::forma_api::forma_pty_alloc(p7.as_mut_ptr() as *mut libc::c_char, p7.len(), 1) };
         if m7 < 0 {
             let _ = writeln!(out, "[ptystress] console alloc second -> ERR errno={} (expect busy) OK", m7);
         } else {

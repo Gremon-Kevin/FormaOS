@@ -10,7 +10,6 @@
 //
 // 本库不发起任何 syscall；所有 IO 由调用者（tty 进程）执行。
 
-#![no_std]
 
 pub const LINE_MAX: usize = 512;
 

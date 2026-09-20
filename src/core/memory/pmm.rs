@@ -310,9 +310,6 @@ static TABLE_PAGES: core::sync::atomic::AtomicIsize = core::sync::atomic::Atomic
 pub fn count_table_page(delta: isize) {
     TABLE_PAGES.fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
 }
-pub fn table_pages() -> isize {
-    TABLE_PAGES.load(core::sync::atomic::Ordering::Relaxed)
-}
 
 pub fn total_kb() -> usize {
     let state = PMM.lock();
@@ -447,6 +444,22 @@ fn reserve_bootstrap_ranges(state: &mut PmmState, info: &BootInfo) {
     let k_end = ((info.kernel_phys_end as usize) + PAGE_SIZE - 1) / PAGE_SIZE;
     for frame in k_start..k_end {
         mark_used(state, frame);
+    }
+    // GOP framebuffer: allocated by UEFI firmware, must never be handed out
+    // by PMM (otherwise DMA/console writes corrupt boot-screen memory or land
+    // in a frame the allocator believes is free).
+    if info.loader_flags & crate::boot_info::BOOT_INFO_FRAMEBUFFER_VALID != 0
+        && info.framebuffer_base != 0
+        && info.framebuffer_size != 0
+    {
+        let f_start = info.framebuffer_base as usize / PAGE_SIZE;
+        let f_end = ((info.framebuffer_base as usize + info.framebuffer_size as usize)
+            + PAGE_SIZE
+            - 1)
+            / PAGE_SIZE;
+        for frame in f_start..f_end {
+            mark_used(state, frame);
+        }
     }
 }
 

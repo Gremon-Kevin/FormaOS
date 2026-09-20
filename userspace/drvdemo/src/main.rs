@@ -12,31 +12,17 @@
 // 该程序证明：用户态驱动注册/心跳/注销链路 + 崩溃自动重启重绑定。
 use libc;
 
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
 fn dsm_register(name: &[u8], class: u32) -> i64 {
-    syscall2(352, name.as_ptr() as u64, class as u64)
+    unsafe { libsystem::forma_api::forma_driver_register(name.as_ptr() as *const libc::c_char, class) as i64 }
 }
 fn dsm_heartbeat(slot: u64) -> i64 {
-    syscall1(353, slot)
+    unsafe { libsystem::forma_api::forma_driver_heartbeat(slot as u32) as i64 }
 }
 fn dsm_set_state(slot: u64, state: u64) -> i64 {
-    syscall2(357, slot, state)
+    unsafe { libsystem::forma_api::forma_driver_set_state(slot as u32, state as u32) as i64 }
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 fn put_str(s: &str) {

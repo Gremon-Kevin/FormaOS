@@ -55,7 +55,7 @@ fn cmd_system_write(cmd: &Cmd) {
         io::puts(b"usage: system-write <on|off>\n");
         return;
     };
-    if unsafe { libc::system_write(enable as libc::c_int) } < 0 { io::puts(b"system-write: root required\n"); }
+    if unsafe { libsystem::forma_api::system_write(enable as libc::c_int) } < 0 { io::puts(b"system-write: root required\n"); }
 }
 fn cmd_chmod(cmd: &Cmd) {
     if cmd.argc < 3 { io::puts(b"usage: chmod <mode> <file>\n"); return; }
@@ -129,7 +129,7 @@ fn parse_octal(s: &[u8]) -> u32 {
 }
 fn cmd_export(cmd: &Cmd) { if cmd.argc < 2 { cmd_env(); return; } for i in 1..cmd.argc { let arg = cmd.argv[i]; if let Some(eq) = arg.iter().position(|&b| b == b'=') { let mut kbuf = [0u8; 64]; let mut vbuf = [0u8; 256]; utils::copy_cstr(&arg[..eq], &mut kbuf); utils::copy_cstr(&arg[eq + 1..], &mut vbuf); if unsafe { libc::setenv(kbuf.as_ptr() as *const libc::c_char, vbuf.as_ptr() as *const libc::c_char, 1) } < 0 { io::puts(b"export: failed (env full)\n"); } } } }
 fn cmd_unset(cmd: &Cmd) { if cmd.argc < 2 { io::puts(b"usage: unset VAR...\n"); return; } for i in 1..cmd.argc { let mut key = [0u8; 64]; utils::copy_cstr(cmd.argv[i], &mut key); unsafe { libc::unsetenv(key.as_ptr() as *const libc::c_char) }; } }
-fn cmd_env() { let mut block = [0u8; 256]; let n = unsafe { libc::forma_getenv(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len()) }; if n <= 0 { return; } let data = &block[..n as usize]; let mut start = 0usize; for i in 0..data.len() { if data[i] == 0 { if i > start { io::puts(&data[start..i]); io::puts(b"\n"); } start = i + 1; } } if start < data.len() { io::puts(&data[start..]); io::puts(b"\n"); } }
+fn cmd_env() { let mut block = [0u8; 256]; let n = unsafe { libsystem::forma_api::forma_getenv(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len()) }; if n <= 0 { return; } let data = &block[..n as usize]; let mut start = 0usize; for i in 0..data.len() { if data[i] == 0 { if i > start { io::puts(&data[start..i]); io::puts(b"\n"); } start = i + 1; } } if start < data.len() { io::puts(&data[start..]); io::puts(b"\n"); } }
 fn cmd_history() { let cnt = history::hist_count().min(HIST_MAX); let show = cnt.min(20); for i in (0..show).rev() { let mut tmp = [0u8; HIST_LEN]; let n = history::hist_get(i, &mut tmp); if n == 0 { continue; } let mut nb = [0u8; 8]; let nn = utils::u32_to_dec((show - i) as u32, &mut nb); io::puts(&nb[..nn]); io::puts(b"  "); io::puts(&tmp[..n]); io::puts(b"\n"); } }
 
 fn cmd_help() {

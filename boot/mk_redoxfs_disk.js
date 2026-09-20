@@ -135,6 +135,8 @@ function elfMetadata(bytes) {
 }
 
 function writeSystemCache(root) {
+    const cacheDir = path.join(root, 'State', 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
     const libraryDir = path.join(root, 'System', 'lib');
     if (!fs.existsSync(libraryDir)) return;
     const entries = fs.readdirSync(libraryDir, { withFileTypes: true })
@@ -167,13 +169,13 @@ function writeSystemCache(root) {
         packed.push({ offset: packedOffset, bytes });
         packedOffset += bytes.length;
     }
-    const output = path.join(root, 'System', 'Cache', 'dynlinker.socache');
+    const output = path.join(root, 'State', 'cache', 'dynlinker.socache');
     fs.mkdirSync(path.dirname(output), { recursive: true });
     fs.writeFileSync(output, `${lines.join('\n')}\n`);
     fs.chmodSync(output, 0o644);
-    const sharedOutput = path.join(root, 'System', 'Cache', 'dynlinker.shared');
-    const sharedIndex = path.join(root, 'System', 'Cache', 'dynlinker.shared.index');
-    const sharedMap = path.join(root, 'System', 'Cache', 'dynlinker.shared.map');
+    const sharedOutput = path.join(root, 'State', 'cache', 'dynlinker.shared');
+    const sharedIndex = path.join(root, 'State', 'cache', 'dynlinker.shared.index');
+    const sharedMap = path.join(root, 'State', 'cache', 'dynlinker.shared.map');
     const sharedBytes = Buffer.alloc(packedOffset);
     for (const image of packed) image.bytes.copy(sharedBytes, image.offset);
     fs.writeFileSync(sharedOutput, sharedBytes);
@@ -185,8 +187,8 @@ function writeSystemCache(root) {
 
     // A signed generation is optional for local development, but stale
     // generations are never allowed to survive an unsigned rebuild.
-    const generation = path.join(root, 'System', 'Cache', 'dynlinker.generation');
-    const closure = path.join(root, 'System', 'Cache', 'dynlinker.closure');
+    const generation = path.join(root, 'State', 'cache', 'dynlinker.generation');
+    const closure = path.join(root, 'State', 'cache', 'dynlinker.closure');
     const privateKey = process.env.FORMAOS_CACHE_PRIVATE_KEY;
     if (!privateKey) {
         try { fs.rmSync(generation, { force: true }); } catch {}

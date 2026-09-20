@@ -19,9 +19,6 @@ pub fn init(seed: [u8; 32], strong: bool) {
     });
 }
 
-pub fn is_strong() -> bool {
-    ENTROPY.lock().as_ref().map_or(false, |state| state.strong)
-}
 
 pub fn fill(bytes: &mut [u8]) -> bool {
     let mut guard = ENTROPY.lock();

@@ -19,7 +19,6 @@ use super::traps::{
     exc_bp, exc_br, exc_db, exc_de, exc_df, exc_gp, exc_nm, exc_nmi, exc_np, exc_of, exc_pf,
     exc_ss, exc_ts, exc_ud,
 };
-use crate::{print, println};
 use core::arch::asm;
 
 // -----------------------------------------------------------------------

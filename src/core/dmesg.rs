@@ -29,12 +29,10 @@ impl<T> SyncCell<T> {
 
 // 日志级别（与 Linux printk 级别对齐，数值越小越严重）
 pub const LOG_EMERG: u8 = 0;
-pub const LOG_ALERT: u8 = 1;
 pub const LOG_ERR: u8 = 2;
 pub const LOG_WARN: u8 = 3;
 pub const LOG_NOTICE: u8 = 4;
 pub const LOG_INFO: u8 = 5;
-pub const LOG_DEBUG: u8 = 6;
 
 const RING_ENTRIES: usize = 256;
 const RING_TEXT: usize = 192;
@@ -211,10 +209,3 @@ pub fn read_all(out: &mut [u8]) -> usize {
     written
 }
 
-/// 统计（供诊断/压力监测）：当前有效条目数。
-pub fn count() -> usize {
-    let flags = irq_save_cli();
-    let n = unsafe { (*RING.get()).count };
-    irq_restore(flags);
-    n
-}

@@ -1,0 +1,5 @@
+[patch."sparse+https://mirrors.ustc.edu.cn/crates.io-index/"]
+libc = { path = "D:/formasrc/userspace/libc" }
+rustix = { path = "D:/formasrc/third_party/rustix" }
+nix = { path = "D:/formasrc/third_party/nix" }
+getrandom = { path = "D:/formasrc/third_party/getrandom-0.4.3" }

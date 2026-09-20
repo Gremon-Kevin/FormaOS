@@ -1,13 +1,13 @@
-﻿#![feature(restricted_std)]
+#![feature(restricted_std)]
 
 
-// userspace/edit/src/main.rs �?全屏文本编辑�?//
+// userspace/edit/src/main.rs  ?全屏文本编辑 ?//
 // 控制键：
-//   方向�?       移动光标
+//   方向 ?       移动光标
 //   Ctrl-S        保存文件
 //   Ctrl-Q        退出（有未保存修改时需按两次）
-//   Ctrl-K        删除当前�?//   Home/End      行首/行尾
-//   Backspace     删除光标前字�?//   Delete        删除光标处字�?//   Enter         换行
+//   Ctrl-K        删除当前 ?//   Home/End      行首/行尾
+//   Backspace     删除光标前字 ?//   Delete        删除光标处字 ?//   Enter         换行
 
 use std::vec::Vec;
 use libc;
@@ -59,7 +59,7 @@ const TERM_ROWS: usize = 24;
 const EDIT_ROWS: usize = TERM_ROWS - 2;
 
 // -----------------------------------------------------------------------
-// 编辑器状�?// -----------------------------------------------------------------------
+// 编辑器状 ?// -----------------------------------------------------------------------
 struct Editor {
     lines:    Vec<Vec<u8>>,
     cy:       usize,
@@ -314,12 +314,12 @@ impl Editor {
         tty_write(&rbuf[..rn]);
         tty_reset_attr();
 
-        // 消息栏（�?EDIT_ROWS+2 行）
+        // 消息栏（ ?EDIT_ROWS+2 行）
         tty_move(EDIT_ROWS + 2, 1);
         tty_clear_line();
         if self.msg_len > 0 { tty_write(&self.msg[..self.msg_len]); }
 
-        // 移动光标到实际位�?
+        // 移动光标到实际位 ?
         let cur_col = self.cx.saturating_sub(self.col_off) + 1;
         let cur_row = self.cy.saturating_sub(self.row_off) + 1;
         tty_move(cur_row, cur_col);

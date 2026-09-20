@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "system_bind"
+name = "libsystem"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
 # 官方 libc crate（forma 适配），仅取类型声明；no_std 构建下不启用 use_std
-libc = { path = "../../libc", default-features = false }
+libc = { path = "../../libc" }

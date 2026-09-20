@@ -20,7 +20,7 @@
 use alloc::vec::Vec;
 use crate::{gdt, process, time, vmm};
 use core::cell::UnsafeCell;
-use process::{Context, FpuState, ProcState, Process, Thread, ThreadKind, ThreadState};
+use process::{FpuState, ProcState, ThreadState};
 
 // -----------------------------------------------------------------------
 // Per-CPU run queue (P2).
@@ -463,7 +463,7 @@ pub fn tick() {
     time::tick(); // advance wall clock
     let now = time::ticks();
     // SSM watchdog 鏁版嵁婧愶細褰撳墠杩愯绾跨▼鐨?CPU runtime 缁熻銆?
-    // 涓柇涓婁笅鏂囷紱浠呰 percpu pid/tid锛岃〃閿佷笌涓嬫柟 timer 鍞ら啋鍏辩敤鍚屼竴鎶娿€?
+    //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
     {
         let cur_pid = crate::percpu::current_pid();
         let cur_tid = crate::percpu::current_tid();
@@ -527,8 +527,8 @@ pub fn tick() {
         crate::apic::arm_ap_timer(count);
     }
     if crate::percpu::tick_slice(QUANTUM) {
-        // S1: SCHED_FIFO 缁捐法鈻奸弮鍫曟？閻楀洤鍩岄張鐔剁瘍娑撳秷娴ｅ秮鈧柡鈧棃娅庨棃鐐存箒閺囨挳鐝?band 鐏忚京鍗庨妴?
-        // OTHER/RR 娣囨繃瀵?QUANTUM 鏉炴祮閵嗕繝and 缁帒瀹虫潻鎴滄妧閿涘牐 highest_band 濞夈劑鍣撮敍澶堚偓?
+        // S1: SCHED_FIFO 线程时间片到期也不 位——除非有更 ??band 就绪 ?
+        // OTHER/RR 保 ??QUANTUM 载 。band 粒度近似（  highest_band 注释） ?
         if !fifo_holds_cpu() {
             schedule();
         }
@@ -701,7 +701,7 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
             }
             return cur_rsp;
         }
-        // P2 halt-on-idle锛氱渷鐢电瓑寰咃紙妯″紡鍚?zombie_reschedule锛夈€傞啋鏉ュ悗
+        // P2 halt-on-idle  ʡ  ȴ   ģʽ??zombie_reschedule          
         // 鑻ョ嚎绋嬪凡琚敜閱?IPI / timer 鐩存帴鍒囪蛋锛坕dle_wakeup_check锛夛紝
         // 鍚﹀垯鍥炲埌寰幆閲嶉€夈€?
         crate::percpu::set_in_idle(true);
@@ -810,7 +810,7 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
 
     set_current(to_pid, to_tid);
     unsafe {
-        // FS_BASE==0 鏃舵棤闇€鍒囨崲锛坵rmsr 鍐?0 寮€閿€鐣ュぇ锛夛紝浠呭綋鐩爣绾跨▼璁剧疆浜?user_fs_base 鎵嶅啓 MSR銆?
+        // FS_BASE==0 ʱ     л   wrmsr ??0      Դ󣩣     Ŀ   ߳     ??user_fs_base   д MSR??
         if to_fs_base != 0 {
             crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, to_fs_base);
         }
@@ -909,7 +909,7 @@ pub fn yield_current() {
             // never re-runs it; blindly setting Blocked here would corrupt
             // that state.
             // P-fix (watchdog璇潃): 鍙湁 Running锛堟鍦ㄦ湰鏍歌繍琛屻€佷富鍔ㄨ鍑猴級鎵嶉檷绾т负 Blocked銆俙r
-            // 鑻?wake/timer 宸叉妸 state 缃负 Runnable锛堜簨浠跺凡鍒帮紝鏉＄洰宸插叆闃燂級锛宍r
+            // ??wake/timer  Ѱ  state   Ϊ Runnable   ¼  ѵ     Ŀ    ӣ   `r
             // 涓嶅緱瑕嗙洊涓?Blocked锛屽惁鍒?rq_remove_all 浼氭竻鎺夊垰鍏ラ槦鐨勬潯鐩?-> 鍞ら啋涓㈠け -> 鏈嶅姟绾跨▼鍋滄粸 -> watchdog 璇潃銆俙r
             if matches!(t.state, ThreadState::Running) {
                 t.state = ThreadState::Blocked;
@@ -967,7 +967,7 @@ pub fn yield_current() {
         activate_and_restore(pid, tid); // noreturn
     }
     // 鏈牳闃熷垪绌猴細鐭殏 idle锛坰ti;hlt锛夌瓑涓柇鍞ら啋锛圥IT/IPI 鎵撴柇鍚庤繑鍥?
-    // 姝ゅ锛岃皟鐢ㄦ柟閲嶆鏉′欢锛涘紓鏍稿敜閱掍細缁?IPI+idle_wakeup_check 鍒囪蛋锛夈€?
+    //  ˴      ÷  ؼ         ˻  ѻ ??IPI+idle_wakeup_check    ߣ ??
     crate::percpu::set_in_idle(true);
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
     crate::percpu::set_in_idle(false);
@@ -1282,7 +1282,7 @@ pub fn tick_ap() {
         periodic_balance();
     }
     // tickless 閲嶈噦锛氭湁灏辩华绾跨▼鈫掍竴涓?slice锛涚┖闂测啋闀垮厹搴曪紙~1s锛岄槻浠讳綍
-    // 鍞ら啋璺緞閬楁紡瀵艰嚧姘镐箙娌夌潯锛夈€侭SP 鐢?PIT 椹卞姩锛屼笉閲嶈噦銆?
+    //     ·    ©       ó ˯    BSP ??PIT          ر ??
     if crate::percpu::cpu_id() != 0 {
         let busy = with_rq(crate::percpu::cpu_id(), |q| q.count) > 0;
         let count = if busy {
@@ -1296,7 +1296,7 @@ pub fn tick_ap() {
 
 /// P5 杩愯鏈熻礋杞藉潎琛★細鍛ㄦ湡鎬ф鏌ワ紙涓嶇瓑 idle銆佷笉绛?spawn锛夛紝鏈牳灏辩华鏁?
 /// 鏄捐憲灏戜簬鏈€蹇欐牳鏃讹紝浠庢渶蹇欐牳杩佺Щ涓€涓渶楂樹紭鍏堢骇绾跨▼锛坆and 绾槦鍒楁搷浣滐紝
-/// 涓?steal_work 鍚屼竴濂楅攣涓庤縼绉昏涔夛紝閿佸簭锛氬崟 rq 閿併€佷笉纰拌繘绋嬭〃閿侊級銆?
+/// ??steal_work ͬһ      Ǩ     壬   򣺵  rq            ̱     ??
 fn periodic_balance() {
     let me = crate::percpu::cpu_id();
     let my_count = with_rq(me, |q| q.count);
@@ -1328,7 +1328,7 @@ pub fn idle_loop() -> ! {
         crate::percpu::set_in_idle(true);
         if stole {
             // P-fix (watchdog璇潃): 鍋峰埌娲诲悗涓嶈兘鐩存帴 hlt銆倀ickless 涓?idle 鏍竊r
-            // 鏃犲畾鏃朵腑鏂紝琚惉鏉ョ殑 Runnable 绾跨▼浼氭案杩滅潯鍦ㄩ槦鍒楅噷 -> 鍋滄粸
+            //  ޶ ʱ жϣ          Runnable  ̻߳   Զ˯ ڶ      -> ͣ  
             // -> init watchdog 璇潃銆傜珛鍗宠蛋 idle_wakeup_check 婵€娲伙紙noreturn
             // 鎴愬姛鍒欎笉鍥炴潵锛涘け璐ュ洖 hlt锛夈€俙r
             idle_wakeup_check();
@@ -1375,7 +1375,7 @@ pub fn idle_wakeup_check() {
     if !crate::percpu::in_idle() {
         return;
     }
-    // 鍚?next_runnable锛氫涪寮冩畫鐣欑殑姝荤嚎绋嬮槦鍒楁潯鐩紝闃叉婵€娲诲凡 Exited 绾跨▼銆?
+    // ??next_runnable              ̶߳     Ŀ    ֹ       Exited  ߳ ??
     let (to_pid, to_tid) = loop {
         let Some((pid, tid, _band, _vr)) = rq_dequeue_highest_band() else {
             return;
@@ -1414,11 +1414,9 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     let mut to_rsp: u64 = 0;
     let mut to_fs_base: u64 = 0;
     let mut target_pd = vmm::UserPageDir::invalid();
-    let mut kstk_ok = false;
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
-                kstk_ok = true;
                 t.state = ThreadState::Running;
                 t.last_switch_ticks = crate::time::ticks();
                 t.last_cpu = crate::percpu::cpu_id() as u8;

@@ -151,7 +151,6 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
 }
 
 pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
-    crate::idt::serial_hex_line("[D] unlinkat pid=", crate::sched::current_pid() as u64);
     if flags & !AT_REMOVEDIR != 0 {
         return EINVAL;
     }
@@ -170,7 +169,6 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
 }
 
 pub(super) fn sys_renameat(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr: u64) -> i32 {
-    crate::idt::serial_hex_line("[D] renameat pid=", crate::sched::current_pid() as u64);
     let mut old = [0u8; vfs::MAX_PATH];
     let mut new = [0u8; vfs::MAX_PATH];
     let old_len = match resolve_at_path(old_dirfd, old_ptr, &mut old) {
@@ -219,9 +217,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if check_user_ptr(buf_ptr, 1).is_err() {
                 return EFAULT;
             }
-            // 閺堫剝鐨熼悽銊ュ帥濞?stdin_waiting閿涘湕RESTART 闁插秷绐囬弮鏈电窗闁插秵鏌婄挧鏉垮煂鏉╂瑩鍣烽敍澶涚幢
+            // 本调用先??stdin_waiting（ERESTART 重跑时会重新走到这里）；
             {
-            // 閼汇儰绗呴弬鍦€樼€圭偞妫ら弫鐗堝祦閼板矂妯嗘繅鐑囩礉閸愬秶鐤嗘担宥忕礉娓氭盯鏁惄?IRQ 缁墽鈥橀崬銈夊晪閵?
+            // 若下方确实无数据而阻塞，再置位，供键 ?IRQ 精确唤醒??
                 let cur_pid = crate::sched::current_pid();
                 let cur_tid = crate::sched::current_tid();
                 let mut procs = process::table_locked();
@@ -233,6 +231,16 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             // First drain any pending VT100 escape sequence bytes.
             if let Some(b) = pop_escape_byte(slot) {
+                unsafe {
+                    if copy_to_user(buf_ptr, &[b]).is_err() {
+                        return EFAULT;
+                    }
+                }
+                return 1;
+            }
+
+            // 串口输入优先（调试台 / -serial stdio 直连）：IRQ4 已 push 进 uartchan 环。
+            if let Some(b) = crate::driver::uartchan::pop() {
                 unsafe {
                     if copy_to_user(buf_ptr, &[b]).is_err() {
                         return EFAULT;
@@ -312,7 +320,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             {
                 let cur_pid = crate::sched::current_pid();
-                // 閺冪姵鏆熼幑顔煎讲鐠囦紮绱伴弽鍥唶濮濓絽婀粵?stdin 閸氬酣妯嗘繅鐑囩礉闁款喚娲?IRQ 缁墽鈥橀崬銈夊晪閵?
+                // 无数据可读：标记正在 ?stdin 后阻塞，键 ??IRQ 精确唤醒??
                 let cur_tid = crate::sched::current_tid();
                 let mut procs = process::table_locked();
                 if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
@@ -393,7 +401,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         CapObject::PipeWrite(_) => EBADF,
         CapObject::TimerFd(idx) => {
             if check_user_ptr(buf_ptr, len as u64).is_err() {
-            // timerfd read: 閺堫亜鍩岄張鐔兼▎婵夌偛鍩?deadline 閸氬酣鍣搁弨鐐拱 syscall;disarm 閸氬氦绻戦崶?0 (EOF)閵?
+            // timerfd read: 未到期阻塞 ??deadline 后重放本 syscall;disarm 后返 ?0 (EOF)??
                 return EFAULT;
             }
             let idx = idx as usize;
@@ -414,13 +422,13 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 };
             }
             if let Ok(deadline) = crate::timerfd::timerfd_deadline(idx) {
-            // 閺堫亜鍩岄張鐕傜窗閻€冲煂 next_deadline閿涘澅imer 閸棗鏁滈柋鎺炵礆閸氬酣鍣搁弨?syscall閿涘苯鐪鹃弮璺哄讲鐠囪鍨潻鏂挎礀閵?
+            // 未到期：睡到 next_deadline（timer 堆唤醒）后重 ?syscall，届时可读则返回??
                 if deadline > 0 {
                     crate::syscall::sys_time::sleep_until_deadline(deadline, 0);
                     return block_and_restart_syscall();
                 }
             }
-            // 閺?armed閿涘潐isarm / 閸掓繂顫愰悩鑸碘偓渚婄礆閿涙OF
+            // ??armed（disarm / 初始状态）：EOF
             0
         }
         CapObject::PtyMaster(idx) => {
@@ -443,7 +451,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
-                // 缁岃桨绗栭張?EOF閿涙碍鏁為崘?port waiter閿涘潣ind=2閿涘鎮楅梼璇差敚閿涙稑鍟撶粩?                // port_stream_write 閻?wake_port_waiters 缁墽鈥橀崬銈夊晪閺堫剛鍤庣粙瀣ㄢ偓?
+                // 空且 ?EOF：注 ?port waiter（kind=2）后阻塞；写 ?                // port_stream_write ??wake_port_waiters 精确唤醒本线程 ?
                 let port_id = crate::pty::pty_master_rx_port(idx as usize);
                 {
                     let mut procs = crate::process::table_locked();
@@ -457,7 +465,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                 }
                 if crate::pty::pty_master_available(idx as usize) > 0 {
-                // 閸欏本顥呴敍姘暈閸愬奔绗岄梼璇差敚娑斿妫块弫鐗堝祦閸欘垵鍏樺鎻掑煂鏉堟拝绱欓崘娆戭伂瀹歌尪绐囨潻?wake閿?
+                // 双检：注册与阻塞之间数据可能已到达（写端已跑 ?wake??
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
@@ -470,7 +478,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 let r = block_and_restart_syscall();
                 if r < 0 {
-                    return r; // EINTR閿涘牅淇婇崣閿嬪ⅵ閺?read閿涘奔姘︽禒?-4 缂佹瑧鏁ら幋閿嬧偓渚婄礆
+                    return r; // EINTR（信号打??read，交 ?-4 给用户态）
                 }
             }
         }
@@ -519,12 +527,36 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 let r = block_and_restart_syscall();
                 if r < 0 {
-                    return r; // EINTR閿涘牅淇婇崣閿嬪ⅵ閺?read閿涘奔姘︽禒?-4 缂佹瑧鏁ら幋閿嬧偓渚婄礆
+                    return r; // EINTR（信号打??read，交 ?-4 给用户态）
                 }
             }
         }
         _ => EBADF,
     }
+}
+
+/// SYS_forma_console_write(373): render user bytes into the kernel text
+/// console (ANSI-parsed), which mirrors to the active GPU framebuffer.
+/// Used by the tty service to present terminal output on the display.
+pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let n = len.min(4096) as usize;
+    let mut kbuf = [0u8; 4096];
+    if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+        return EFAULT;
+    }
+    crate::vga::console_write(&kbuf[..n]);
+    n as i32
+}
+
+pub(super) fn sys_boot_log_dump(buf_ptr: u64, len: u32) -> i32 {
+    let log = crate::vga::boot_log_take();
+    let n = len.min(log.len() as u32) as usize;
+    if n == 0 { return 0; }
+    if unsafe { copy_to_user(buf_ptr, &log[..n]) }.is_err() { return EFAULT; }
+    n as i32
 }
 
 pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
@@ -644,7 +676,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
         vfs_flags |= O_APPEND;
     }
 
-    // 閸愬懏鐗?VFS 瀹告彃浜ゆ惔鏇犘╅梽?/dev 濮掑倸搴烽敍姝眛y slave 閻?POSIX 閸忕厧顔愮仦鍌︾礄forma-libc
+    // 内 ??VFS 已彻底移 ?/dev 概念：pty slave ??POSIX 兼容层（forma-libc
 
     // pty slave 设备节点：/dev/pts/N（严格形态，内核 pty 池）。
     // slave 端以 O_RDWR 打开；unlockpt 前 locked 拒绝（EACCES）。
@@ -679,7 +711,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     }
 
     let vfs_fd = match vfs::open(path, vfs_flags) {
-    // 閻?open()閿涘瀚ら幋?"/dev/pts/N" 楠炴儼娴嗙拫?SYS_PTY_OPEN_SLAVE(372)閵?
+    // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(372)??
         Ok(f) => f,
         Err(e) => {
             return map_vfs_errno(e);
@@ -806,8 +838,6 @@ pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
     if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
         return EFAULT;
     }
-    crate::idt::serial_hex_line("[D] unlink pid=", crate::sched::current_pid() as u64);
-    crate::idt::serial_line("[D] unlink path=");
     let plen = pbuf.iter().position(|&b| b == 0).unwrap_or(0);
     if plen > 0 {
         crate::idt::serial_write(core::str::from_utf8(&pbuf[..plen]).unwrap_or("?"));

@@ -15,28 +15,14 @@
 use libc;
 use libdsm::FramePoolHeader;
 
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    syscall2(358, name.as_ptr() as u64, pages)
+    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    syscall1(359, shm)
+    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 fn put_str(s: &str) {

@@ -14,47 +14,33 @@
 // 用户态驱动（M4 迁移）以 kernel=0 标记，由 SysMgr 拉启/重启、本服务心跳监测。
 use libc;
 
-// ===== 系统调用 =====
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
+// ===== 系统调用（统一经 libsystem-sys / libc 封装，无裸 syscall） =====
 fn dsm_devlist(buf: u64, max: u32) -> i64 {
-    syscall2(351, buf, max as u64)
+    unsafe { libsystem::forma_api::forma_devlist(buf as *mut u8, max as usize) }
 }
 fn dsm_events(buf: u64, max: u32) -> i64 {
-    syscall2(354, buf, max as u64)
+    unsafe { libsystem::forma_api::forma_events(buf as *mut u8, max as usize) }
 }
 fn dsm_hb_age(slot: u64) -> i64 {
-    syscall1(355, slot)
+    unsafe { libsystem::forma_api::forma_hb_age(slot as u32) }
 }
 fn sys_kill(pid: u64, sig: u64) -> i64 {
-    syscall2(37, pid, sig)
+    unsafe { libc::kill(pid as i32, sig as i32) as i64 }
 }
 fn dsm_shm_lookup(name: &[u8]) -> i64 {
-    syscall1(360, name.as_ptr() as u64)
+    unsafe { libsystem::forma_api::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    syscall1(359, shm)
+    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
 }
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    syscall2(358, name.as_ptr() as u64, pages)
+    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn svc_register(which: u64, shm: u64) -> i64 {
-    syscall2(361, which, shm)
+    unsafe { libsystem::forma_api::forma_svc_register(which, shm) }
 }
 fn svc_query(which: u64) -> i64 {
-    syscall1(362, which)
+    unsafe { libsystem::forma_api::forma_svc_query(which) }
 }
 
 // ===== 设备表 ABI（与内核 DriverEntry 一致） =====

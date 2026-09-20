@@ -55,28 +55,29 @@ static TLS_VALUES: [[core::sync::atomic::AtomicUsize; TLS_KEY_LIMIT]; TLS_THREAD
     [const { [const { core::sync::atomic::AtomicUsize::new(0) }; TLS_KEY_LIMIT] }; TLS_THREAD_LIMIT];
 pub const PF_INET: c_int = AF_INET;
 pub const PF_UNIX: c_int = AF_UNIX;
+#[repr(C)]
 pub struct termios {
-    pub c_iflag: c_ulong,
-    pub c_oflag: c_ulong,
-    pub c_cflag: c_ulong,
-    pub c_lflag: c_ulong,
+    pub c_iflag: c_uint,
+    pub c_oflag: c_uint,
+    pub c_cflag: c_uint,
+    pub c_lflag: c_uint,
     pub c_line: c_uchar,
     pub c_cc: [c_uchar; 32],
-    pub c_ispeed: c_ulong,
-    pub c_ospeed: c_ulong,
+    pub c_ispeed: c_uint,
+    pub c_ospeed: c_uint,
 }
 pub const TCSANOW: c_int = 0;
-pub const ICANON: c_ulong = 0x00000002;
-pub const ECHO: c_ulong = 0x00000008;
-pub const ISIG: c_ulong = 0x00000040;
-pub const ICRNL: c_ulong = 0x00000200;
-pub const INLCR: c_ulong = 0x00000040;
-pub const IGNCR: c_ulong = 0x00000000;
-pub const OPOST: c_ulong = 0x00000001;
-pub const ONLCR: c_ulong = 0x00000004;
-pub const CS8: c_ulong = 0x00000300;
-pub const CLOCAL: c_ulong = 0x00004000;
-pub const CREAD: c_ulong = 0x00000800;
+pub const ICANON: c_uint = 0x00000002;
+pub const ECHO: c_uint = 0x00000008;
+pub const ISIG: c_uint = 0x00000001;
+pub const ICRNL: c_uint = 0x00000200;
+pub const INLCR: c_uint = 0x00000040;
+pub const IGNCR: c_uint = 0x00000000;
+pub const OPOST: c_uint = 0x00000001;
+pub const ONLCR: c_uint = 0x00000004;
+pub const CS8: c_uint = 0x00000300;
+pub const CLOCAL: c_uint = 0x00004000;
+pub const CREAD: c_uint = 0x00000800;
 pub const VMIN: c_uchar = 6;
 pub const VTIME: c_uchar = 7;
 pub const VEOL: c_uchar = 11;
@@ -339,4 +340,5 @@ extern "C" {
     pub fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int;
     pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
     pub fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t, abstime: *const timespec) -> c_int;
+    pub fn tty_col() -> c_int;
 }

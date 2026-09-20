@@ -118,9 +118,6 @@ pub fn readdir<F: FnMut(&str)>(path: &str, mut f: F) -> Result<(), Errno> {
     Ok(())
 }
 
-pub fn readdir_fd(fdno: usize, buf: &mut [u8]) -> Result<(usize, usize), Errno> {
-    readdir_fd_impl(fdno, buf, false)
-}
 
 pub fn readdir_fd_typed(fdno: usize, buf: &mut [u8]) -> Result<(usize, usize), Errno> {
     readdir_fd_impl(fdno, buf, true)

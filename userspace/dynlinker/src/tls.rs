@@ -273,12 +273,6 @@ impl Manager {
         let tls_base = base + TLS_GROW_RESERVE as u64;
         let tp = tls_base + tls_bytes as u64;
         let dtv_start = tp + TCB_BYTES as u64;
-        diagnostic::report_hex(b" total=0x", total as u64);
-        diagnostic::report_hex(b" tls=0x", tls_base);
-        diagnostic::report_hex(b" tp=0x", tp);
-        diagnostic::report_hex(b" dtv=0x", dtv_start);
-        diagnostic::report(b"\n");
-
         // Write TCB self-pointer, reserved field, and DTV pointer.
         unsafe {
             ptr::write_unaligned(tp as *mut u64, tp);

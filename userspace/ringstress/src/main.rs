@@ -34,46 +34,10 @@ const POOL_FRAME: u32 = 2048; // 帧字节数
 const MAP_SIZE: usize = 32768; // 8 页
 const POOL_OFF: usize = 8192; // 帧池区偏移
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
+use libc::{c_int, c_void};
 
 fn out(s: &[u8]) {
-    unsafe {
-        syscall3(SYS_write, 1, s.as_ptr() as u64, s.len() as u64);
-    }
+    let _ = unsafe { libc::write(1, s.as_ptr() as *const c_void, s.len()) };
 }
 fn ok(msg: &str) {
     let mut buf = [0u8; 128];
@@ -94,12 +58,7 @@ fn fail(msg: &str) -> ! {
     buf[head.len()..head.len() + n].copy_from_slice(&m[..n]);
     out(&buf[..head.len() + n]);
     out(b"\n");
-    unsafe {
-        core::arch::asm!("syscall", in("rax") SYS_exit, in("rdi") 1u64, options(nostack));
-    }
-    loop {
-        core::hint::spin_loop();
-    }
+    unsafe { libc::exit(1) }
 }
 
 fn dbg_put(dbg: &mut [u8], k: &mut usize, src: &[u8]) {
@@ -128,8 +87,8 @@ fn dbg_num(dbg: &mut [u8], k: &mut usize, mut v: usize) {
 }
 
 fn wait_child(pid: i64, what: &str) {
-    let mut status: i64 = 0;
-    let r = syscall3(SYS_waitpid, pid as u64, &raw mut status as u64, 0);
+    let mut status: i32 = 0;
+    let r = unsafe { libc::waitpid(pid as c_int, &mut status, 0) } as i64;
     if r != pid {
         fail(what);
     }
@@ -141,15 +100,7 @@ fn wait_child(pid: i64, what: &str) {
 
 fn main() {
     // ---- 共享内存布局：页0-1 环形缓冲，页2+ 帧池 ----
-    let base = syscall6(
-        SYS_mmap,
-        0,
-        MAP_SIZE as u64,
-        PROT_READ | PROT_WRITE,
-        MAP_ANON | MAP_SHARED,
-        0,
-        0,
-    );
+    let base = unsafe { libc::mmap(core::ptr::null_mut(), MAP_SIZE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0) as i64 };
     if base < 0 {
         fail("mmap shared");
     }
@@ -170,7 +121,7 @@ fn main() {
         fail("pool init");
     }
 
-    let child = syscall0(SYS_fork);
+    let child = unsafe { libc::fork() as i64 };
     if child < 0 {
         fail("fork");
     }
@@ -182,7 +133,7 @@ fn main() {
             loop {
                 let n = ring.pop(buf.as_mut_ptr(), buf.len());
                 if n == 0 {
-                    syscall0(SYS_sched_yield);
+                    unsafe { libc::sched_yield() };
                     continue;
                 }
                 break;
@@ -239,13 +190,13 @@ fn main() {
                     break;
                 }
             } else {
-                syscall0(SYS_sched_yield);
+                unsafe { libc::sched_yield() };
             }
         }
         ok("pool: 8 frames OK (ready_mask acquire/release)");
 
         out(b"[ringstress] PASS\n");
-        syscall1(SYS_exit, 0);
+        unsafe { libc::exit(0) };
         loop {
             core::hint::spin_loop();
         }
@@ -259,7 +210,7 @@ fn main() {
             *b = 0x5A;
         }
         while !ring.push(buf.as_ptr(), buf.len()) {
-            syscall0(SYS_sched_yield);
+            unsafe { libc::sched_yield() };
         }
     }
     ok("ring: pushed 1000 items");
@@ -272,15 +223,12 @@ fn main() {
             *b = 0x3C;
         }
         while !pool.produce(frame.as_ptr(), frame.len()) {
-            syscall0(SYS_sched_yield);
+            unsafe { libc::sched_yield() };
         }
     }
     ok("pool: produced 8 frames");
 
     wait_child(child, "ringstress child");
     out(b"[ringstress] parent: child OK\n");
-    syscall1(SYS_exit, 0);
-    loop {
-        core::hint::spin_loop();
-    }
+    unsafe { libc::exit(0) }
 }

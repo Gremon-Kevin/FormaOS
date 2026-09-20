@@ -6,13 +6,6 @@
 
 use libc;
 
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
 
 static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
 
@@ -22,11 +15,11 @@ fn kbdout_init() -> bool {
         if !KBD_PTR.is_null() {
             return true;
         }
-        let shm = syscall1(360, b"kbdout\0".as_ptr() as u64); // dsm_shm_lookup
+        let shm = unsafe { libsystem::forma_api::forma_dsm_lookup(b"kbdout\0".as_ptr() as *const libc::c_char) };
         if shm <= 0 {
             return false;
         }
-        let va = syscall1(359, shm as u64); // dsm_shm_attach
+        let va = unsafe { libsystem::forma_api::forma_dsm_attach(shm as u64) };
         if va <= 0 {
             return false;
         }

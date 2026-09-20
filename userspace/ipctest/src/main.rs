@@ -2,119 +2,65 @@
 // userspace/ipctest/src/main.rs — IPC subsystem regression tests
 // 覆盖新版 IPC 四原语 API：Port / Signal / SharedMemory / Namespace
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn syscall5(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-
-const SYS_PORT_CREATE:   u64 = 320;
-const SYS_PORT_SEND:     u64 = 321;
-const SYS_PORT_RECV:     u64 = 322;
-const SYS_PORT_TRYRECV:  u64 = 323;
-const SYS_SIG_CREATE:    u64 = 324;
-const SYS_SIG_POST:      u64 = 325;
-const SYS_SIG_TRYWAIT:   u64 = 327;
-const SYS_SHM_CREATE:    u64 = 328;
-const SYS_SHM_MAP:       u64 = 329;
-const SYS_SHM_UNMAP:     u64 = 330;
-const SYS_SHM_GET_ATTRS: u64 = 331;
-const SYS_NS_CREATE:     u64 = 333;
-const SYS_NS_REGISTER:   u64 = 334;
-const SYS_NS_LOOKUP:     u64 = 335;
-const SYS_NS_LIST:       u64 = 336;
-const SYS_NS_UNREGISTER: u64 = 337;
-const SYS_CAP_CLOSE:     u64 = 338;
-const SYS_CAP_CLONE:     u64 = 339;
-const SYS_CAP_GET_TYPE:  u64 = 340;
-const SYS_PORT_SETOPT:   u64 = 341;
-const SYS_PORT_ACCEPT:   u64 = 342;
-const SYS_PORT_POLL:     u64 = 343;
-const SYS_SHM_CREATE_EX: u64 = 344;
-const SYS_SHM_ATTRS_EX:  u64 = 345;
-const SYS_CAP_CLONE_R:   u64 = 346;
-const SYS_NS_REGISTER_N: u64 = 347;
-const SYS_NS_LOOKUP_IN:  u64 = 348;
-
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
-fn fork() -> i64 { syscall0(2) }
+fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 fn waitpid(pid: i64, status: &mut i32) -> i64 {
-    syscall3(114, pid as u64, status as *mut i32 as u64, 0)
+    unsafe { libc::waitpid(pid as i32, status, 0) as i64 }
 }
 
-fn port_create(rt_class: u32) -> i64 { syscall1(SYS_PORT_CREATE, rt_class as u64) }
+fn port_create(rt_class: u32) -> i64 { unsafe { libsystem::forma_api::forma_port_create(rt_class) } }
 fn port_send(cap: i64, msg: &[u8]) -> i64 {
-    syscall5(SYS_PORT_SEND, cap as u64, msg.as_ptr() as u64, msg.len() as u64, 0, 0)
+    unsafe { libsystem::forma_api::forma_port_send(cap, msg.as_ptr(), msg.len(), core::ptr::null(), 0) }
 }
 fn port_send_caps(cap: i64, msg: &[u8], caps: &[u32]) -> i64 {
-    syscall5(SYS_PORT_SEND, cap as u64, msg.as_ptr() as u64, msg.len() as u64, caps.as_ptr() as u64, caps.len() as u64)
+    unsafe { libsystem::forma_api::forma_port_send(cap, msg.as_ptr(), msg.len(), caps.as_ptr(), caps.len()) }
 }
 fn port_recv(cap: i64, buf: &mut [u8]) -> i64 {
-    syscall5(SYS_PORT_RECV, cap as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0)
+    unsafe { libsystem::forma_api::forma_port_recv(cap, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), 0) }
 }
 fn port_recv_caps(cap: i64, buf: &mut [u8], caps: &mut [u32]) -> i64 {
-    syscall5(SYS_PORT_RECV, cap as u64, buf.as_mut_ptr() as u64, buf.len() as u64, caps.as_mut_ptr() as u64, caps.len() as u64)
+    unsafe { libsystem::forma_api::forma_port_recv(cap, buf.as_mut_ptr(), buf.len(), caps.as_mut_ptr(), caps.len()) }
 }
 fn port_tryrecv(cap: i64, buf: &mut [u8]) -> i64 {
-    syscall3(SYS_PORT_TRYRECV, cap as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    unsafe { libsystem::forma_api::forma_port_tryrecv(cap, buf.as_mut_ptr(), buf.len()) }
 }
-fn port_poll(cap: i64) -> i64 { syscall1(SYS_PORT_POLL, cap as u64) }
-fn port_setopt(cap: i64, opt: u32) -> i64 { syscall2(SYS_PORT_SETOPT, cap as u64, opt as u64) }
-fn port_accept(cap: i64, out_ptr: u64) -> i64 { syscall2(SYS_PORT_ACCEPT, cap as u64, out_ptr) }
+fn port_poll(cap: i64) -> i64 { unsafe { libsystem::forma_api::forma_port_poll(cap) } }
+fn port_setopt(cap: i64, opt: u32) -> i64 { unsafe { libsystem::forma_api::forma_port_setopt(cap, opt) } }
+fn port_accept(cap: i64, out_ptr: u64) -> i64 { unsafe { libsystem::forma_api::forma_port_accept(cap, out_ptr) } }
 
-fn sig_create(init: u32) -> i64  { syscall1(SYS_SIG_CREATE, init as u64) }
-fn sig_post(cap: i64) -> i64     { syscall1(SYS_SIG_POST, cap as u64) }
-fn sig_trywait(cap: i64) -> i64  { syscall1(SYS_SIG_TRYWAIT, cap as u64) }
+fn sig_create(init: u32) -> i64  { unsafe { libsystem::forma_api::forma_sig_create(init) } }
+fn sig_post(cap: i64) -> i64     { unsafe { libsystem::forma_api::forma_sig_post(cap) } }
+fn sig_trywait(cap: i64) -> i64  { unsafe { libsystem::forma_api::forma_sig_trywait(cap) } }
 
-fn shm_create(size: usize) -> i64 { syscall1(SYS_SHM_CREATE, size as u64) }
-fn shm_map(cap: i64) -> u64       { syscall1(SYS_SHM_MAP, cap as u64) as u64 }
-fn shm_unmap(cap: i64) -> i64     { syscall1(SYS_SHM_UNMAP, cap as u64) }
+fn shm_create(size: usize) -> i64 { unsafe { libsystem::forma_api::forma_ipc_shm_create(size) } }
+fn shm_map(cap: i64) -> u64       { unsafe { libsystem::forma_api::forma_ipc_shm_map(cap) as u64 } }
+fn shm_unmap(cap: i64) -> i64     { unsafe { libsystem::forma_api::forma_ipc_shm_unmap(cap) } }
 fn shm_get_attrs(cap: i64, out: &mut [u8; 16]) -> i64 {
-    syscall2(SYS_SHM_GET_ATTRS, cap as u64, out.as_mut_ptr() as u64)
+    unsafe { libsystem::forma_api::forma_ipc_shm_get_attrs(cap, out.as_mut_ptr()) }
 }
 
-fn ns_create(name: &[u8]) -> i64 { syscall1(SYS_NS_CREATE, name.as_ptr() as u64) }
+fn ns_create(name: &[u8]) -> i64 { unsafe { libsystem::forma_api::forma_ns_create(name.as_ptr()) } }
 fn ns_register(ns: i64, port_cap: i64) -> i64 {
-    syscall2(SYS_NS_REGISTER, ns as u64, port_cap as u64)
+    unsafe { libsystem::forma_api::forma_ns_register(ns, port_cap) }
 }
 fn ns_lookup(name: &[u8], out_cap: &mut u32) -> i64 {
-    syscall2(SYS_NS_LOOKUP, name.as_ptr() as u64, out_cap as *mut u32 as u64)
+    unsafe { libsystem::forma_api::forma_ns_lookup(name.as_ptr(), out_cap) }
 }
 fn ns_list(buf: &mut [u8]) -> i64 {
-    syscall2(SYS_NS_LIST, buf.as_mut_ptr() as u64, buf.len() as u64)
+    unsafe { libsystem::forma_api::forma_ns_list(buf.as_mut_ptr(), buf.len()) }
 }
-fn ns_unregister(ns_cap: i64) -> i64 { syscall1(SYS_NS_UNREGISTER, ns_cap as u64) }
+fn ns_unregister(ns_cap: i64) -> i64 { unsafe { libsystem::forma_api::forma_ns_unregister(ns_cap) } }
 
-fn cap_close(cap: i64) -> i64    { syscall1(SYS_CAP_CLOSE, cap as u64) }
-fn cap_clone(cap: i64) -> i64    { syscall1(SYS_CAP_CLONE, cap as u64) }
-fn cap_get_type(cap: i64) -> i64 { syscall1(SYS_CAP_GET_TYPE, cap as u64) }
-fn shm_create_ex(size: usize, attrs: u32) -> i64 { syscall2(SYS_SHM_CREATE_EX, size as u64, attrs as u64) }
-fn shm_attrs_ex(cap: i64, out: &mut [u8; 24]) -> i64 { syscall2(SYS_SHM_ATTRS_EX, cap as u64, out.as_mut_ptr() as u64) }
-fn cap_clone_rights(cap: i64, rights: u32) -> i64 { syscall2(SYS_CAP_CLONE_R, cap as u64, rights as u64) }
-fn ns_register_named(ns: i64, name: &[u8], port: i64) -> i64 { syscall3(SYS_NS_REGISTER_N, ns as u64, name.as_ptr() as u64, port as u64) }
-fn ns_lookup_in(ns: i64, name: &[u8], out: &mut u32) -> i64 { syscall3(SYS_NS_LOOKUP_IN, ns as u64, name.as_ptr() as u64, out as *mut u32 as u64) }
+fn cap_close(cap: i64) -> i64    { unsafe { libsystem::forma_api::forma_cap_close(cap) } }
+fn cap_clone(cap: i64) -> i64    { unsafe { libsystem::forma_api::forma_cap_clone(cap) } }
+fn cap_get_type(cap: i64) -> i64 { unsafe { libsystem::forma_api::forma_cap_get_type(cap) } }
+fn shm_create_ex(size: usize, attrs: u32) -> i64 { unsafe { libsystem::forma_api::forma_ipc_shm_create_ex(size, attrs) } }
+fn shm_attrs_ex(cap: i64, out: &mut [u8; 24]) -> i64 { unsafe { libsystem::forma_api::forma_ipc_shm_attrs_ex(cap, out.as_mut_ptr()) } }
+fn cap_clone_rights(cap: i64, rights: u32) -> i64 { unsafe { libsystem::forma_api::forma_cap_clone_rights(cap, rights) } }
+fn ns_register_named(ns: i64, name: &[u8], port: i64) -> i64 { unsafe { libsystem::forma_api::forma_ns_register_named(ns, name.as_ptr(), port) } }
+fn ns_lookup_in(ns: i64, name: &[u8], out: &mut u32) -> i64 { unsafe { libsystem::forma_api::forma_ns_lookup_in(ns, name.as_ptr(), out) } }
 
 fn main() {
     let mut pass = true;

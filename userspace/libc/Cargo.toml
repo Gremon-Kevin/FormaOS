@@ -1,6 +1,6 @@
 [package]
 name = "libc"
-version = "0.2.185"
+version = "0.2.189"
 edition = "2021"
 description = "FormaOS libc (official libc declarations + shared runtime library)"
 license = "MIT OR Apache-2.0"

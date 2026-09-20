@@ -539,7 +539,7 @@ pub fn pty_slave_rx_port(idx: usize) -> u32 {
     PTYS.lock().get(idx).map(|e| if e.used { e.slave_rx } else { 0 }).unwrap_or(0)
 }
 pub fn pty_master_rx_port(idx: usize) -> u32 {
-/// 濠碘€冲级閸ㄦ繄绱?master_rx port id闂?
+/// 濡叉垝 ??master_rx port id??
     PTYS.lock().get(idx).map(|e| if e.used { e.master_rx } else { 0 }).unwrap_or(0)
 }
 

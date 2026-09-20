@@ -34,9 +34,6 @@ unsafe impl Sync for SyncHeapMem {}
 static HEAP_MEM: SyncHeapMem = SyncHeapMem(UnsafeCell::new(HeapMem([0u8; HEAP_SIZE])));
 static EXPANSION_ENABLED: AtomicBool = AtomicBool::new(false);
 static EXPANSION_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-pub fn expansion_allocs() -> usize {
-    EXPANSION_ALLOCS.load(Ordering::Relaxed)
-}
 
 // -----------------------------------------------------------------------
 // Free-list node (stored inline at the start of each free block)

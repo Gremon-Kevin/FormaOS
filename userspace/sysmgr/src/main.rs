@@ -29,63 +29,38 @@ use libc;
 
 // ===== 系统调用（保持 ABI 一致） =====
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _); }
-    r
-}
-fn fork() -> i64 { syscall0(2) }
+fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 
-fn waitpid_flags(pid: i64, status: &mut i32, flags: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 114u64 => r,
-            in("rdi") pid as u64,
-            in("rsi") status as *mut i32 as u64,
-            in("rdx") flags,
-            in("r10") 0u64,
-            lateout("rcx") _, lateout("r11") _,
-        );
-    }
-    r
+fn waitpid_flags(pid: i64, status: &mut i32, flags: i32) -> i64 {
+    unsafe { libc::waitpid(pid as i32, status, flags) as i64 }
 }
-const WNOHANG: u64 = 1;
+const WNOHANG: i32 = 1;
 fn waitpid_nohang(pid: i64, status: &mut i32) -> i64 {
     waitpid_flags(pid, status, WNOHANG)
 }
 fn exec(path: &[u8]) -> i64 {
     let argv = [path.as_ptr(), core::ptr::null()];
-    let r: i64;
     unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 11u64 => r,
-            in("rdi") path.as_ptr() as u64,
-            in("rsi") argv.as_ptr() as u64,
-            lateout("rcx") _, lateout("r11") _,
-        );
+        libc::execve(
+            path.as_ptr() as *const libc::c_char,
+            argv.as_ptr() as *const *const libc::c_char,
+            core::ptr::null(),
+        ) as i64
     }
-    r
 }
 /// exec 带一个 argv[1]（服务配置 args 列）。
 fn exec_argv1(path: &[u8], arg1: *const u8) -> i64 {
     let argv = [path.as_ptr(), arg1, core::ptr::null()];
-    let r: i64;
     unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 11u64 => r,
-            in("rdi") path.as_ptr() as u64,
-            in("rsi") argv.as_ptr() as u64,
-            lateout("rcx") _, lateout("r11") _,
-        );
+        libc::execve(
+            path.as_ptr() as *const libc::c_char,
+            argv.as_ptr() as *const *const libc::c_char,
+            core::ptr::null(),
+        ) as i64
     }
-    r
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 // ===== DSM 控制通道（服务间共享内存，P4 按需启动） =====
@@ -93,42 +68,13 @@ fn exit(code: i64) -> ! {
 // attach 后写入 "start <name>" 请求；sysmgr 轮询消费。布局与内核 kbdchan
 // 一致：head/tail/cap 在帧头，buf 在偏移 16。
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 358u64 => r,
-            in("rdi") name.as_ptr() as u64,
-            in("rsi") pages,
-            lateout("rcx") _, lateout("r11") _,
-        );
-    }
-    r
+    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 359u64 => r,
-            in("rdi") shm,
-            lateout("rcx") _, lateout("r11") _,
-        );
-    }
-    r
+    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
 }
 fn svc_register(which: u64, shm: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 361u64 => r,
-            in("rdi") which,
-            in("rsi") shm,
-            lateout("rcx") _, lateout("r11") _,
-        );
-    }
-    r
+    unsafe { libsystem::forma_api::forma_svc_register(which, shm) }
 }
 
 const CTL_BUF_SIZE: usize = 256;

@@ -1,4 +1,4 @@
-// forma-libc/src/lib.rs 鈥?FormaOS libc replacement
+﻿// forma-libc/src/lib.rs 鈥?FormaOS libc replacement
 //
 // This crate provides a libc-compatible API using FormaOS syscall numbers.
 // It is named "libc" ([lib] name = "libc" in Cargo.toml) so that when the
@@ -18,11 +18,16 @@
 
 use crate::*;
 
+// 动态链接 POSIX 函数声明（实现由 libsystem.so 提供）。
+mod posix_decls;
+pub use posix_decls::*;
+
 #[cfg(target_arch = "x86_64")]
 #[path = "../x86_64.rs"]
 mod x86_64;
 mod posix_constants;
 pub use posix_constants::*;
+pub mod posix_std_ext;
 
 // c_size_t is unstable in core::ffi under no_core; define it manually.
 pub type c_size_t = usize;
@@ -108,6 +113,7 @@ pub use self::x86_64::{
     ioctl, select, poll,
     TIOCGWINSZ, FIONREAD,
     winsize,
+    termios, TCSANOW, ICANON, ECHO, ISIG, ICRNL, INLCR, OPOST, ONLCR, VMIN, VTIME,
     clock_gettime, clock_getres,
     timer_create, timer_settime, timer_delete,
     nanosleep,
@@ -143,6 +149,7 @@ pub use self::x86_64::{
     strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp,
     getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp,
     forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query,
+    tty_col,
     signal, chroot,
     pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize,
     pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype,
@@ -302,7 +309,7 @@ pub const PROT_EXEC: c_int = 4;
 pub const PROT_NONE: c_int = 0;
 pub const MAP_PRIVATE: c_int = 2;
 pub const MAP_SHARED: c_int = 1;
-pub const MAP_ANONYMOUS: c_int = 0o2000;
+pub const MAP_ANONYMOUS: c_int = 0x20;
 pub const MAP_FIXED: c_int = 0o100000;
 pub const MAP_FAILED: *mut c_void = !0isize as _;
 
@@ -698,6 +705,16 @@ impl siginfo_t {
     }
     pub unsafe fn si_pid(&self) -> c_int {
         self._pad
+    }
+    pub unsafe fn si_addr(&self) -> *mut c_void {
+        #[repr(C)]
+        struct siginfo_sigfault {
+            _si_signo: c_int,
+            _si_errno: c_int,
+            _si_code: c_int,
+            si_addr: *mut c_void,
+        }
+        (*(self as *const siginfo_t).cast::<siginfo_sigfault>()).si_addr
     }
 }
 

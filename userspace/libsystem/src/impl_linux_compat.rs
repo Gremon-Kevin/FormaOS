@@ -779,5 +779,74 @@ s! {
     }
 }
 
-pub unsafe fn recvmsg(_fd: c_int, _msg: *mut msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
-pub unsafe fn sendmsg(_fd: c_int, _msg: *const msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn recvmsg(_fd: c_int, _msg: *mut msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
+#[unsafe(no_mangle)]
+pub extern "C" fn sendmsg(_fd: c_int, _msg: *const msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
+
+// ---------------------------------------------------------------------------
+// Rust std（Linux gnu 分支）运行期补充符号（一次性补齐）
+// 未落地设施按失败降级返回 ENOSYS/空值；std 会自行回退（如 posix_spawn → fork+exec）。
+// ---------------------------------------------------------------------------
+#[unsafe(no_mangle)]
+pub extern "C" fn accept4(_: c_int, _: *mut c_void, _: *mut c_void, _: c_int) -> c_int { -ENOSYS }
+#[unsafe(no_mangle)]
+pub extern "C" fn sendfile64(_: c_int, _: c_int, _: *mut c_void, _: usize) -> ssize_t { -(ENOSYS as isize) }
+#[unsafe(no_mangle)]
+pub extern "C" fn splice(_: c_int, _: *mut c_void, _: c_int, _: *mut c_void, _: usize, _: c_uint) -> ssize_t { -(ENOSYS as isize) }
+#[unsafe(no_mangle)]
+pub extern "C" fn res_init() -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn getauxval(_: c_ulong) -> c_ulong { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn gnu_get_libc_version() -> *const c_char { b"forma\0".as_ptr() as *const c_char }
+#[unsafe(no_mangle)]
+pub extern "C" fn sched_getaffinity(_: c_int, _: usize, _: *mut c_void) -> c_int { -ENOSYS }
+#[unsafe(no_mangle)]
+pub extern "C" fn sigaltstack(_: *const c_void, _: *mut c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
+    strerror_r(errnum, buf, buflen)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pthread_attr_getguardsize(_: *const pthread_attr_t, guardsize: *mut usize) -> c_int {
+    unsafe { *guardsize = 4096; }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pthread_attr_getstack(_: *const pthread_attr_t, addr: *mut *mut c_void, size: *mut usize) -> c_int {
+    unsafe { *addr = core::ptr::null_mut(); *size = 0; }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn pthread_getattr_np(_: pthread_t, attr: *mut pthread_attr_t) -> c_int {
+    pthread_attr_init(attr)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawn_file_actions_init(_: *mut c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawn_file_actions_destroy(_: *mut c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawn_file_actions_adddup2(_: *mut c_void, _: c_int, _: c_int) -> c_int { -ENOSYS }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnattr_init(_: *mut c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnattr_destroy(_: *mut c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnattr_setflags(_: *mut c_void, _: c_short) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnattr_setpgroup(_: *mut c_void, _: pid_t) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnattr_setsigdefault(_: *mut c_void, _: *const c_void) -> c_int { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnp(_: *mut pid_t, _: *const c_char, _: *const c_void, _: *const c_void,
+    _: *const *const c_char, _: *const *const c_char) -> c_int { -ENOSYS }
+#[unsafe(no_mangle)]
+pub extern "C" fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut stat, flag: c_int) -> c_int {
+    fstatat(dirfd, path, buf, flag)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn readdir64(dirp: *mut DIR) -> *mut dirent {
+    readdir(dirp)
+}
+

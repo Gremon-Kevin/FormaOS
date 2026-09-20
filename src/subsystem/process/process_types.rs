@@ -1,10 +1,8 @@
 // src/process.rs 鈥?Process and thread table (RAM only, never persisted)
 
-use crate::println;
 use crate::vmm::UserPageDir;
-use crate::vmm::{Vma, VmaKind};
+use crate::vmm::Vma;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 // DEFAULT_PATH 鍘熺敱 build.rs 浠?boot/image_config.json 鐨?variables.PATH 鐢熸垚
 // 骞跺啓鍏?OUT_DIR/image_defaults.rs銆俠uild-script 鍦ㄦ湰娌欑鏃犳硶浠ュ涓昏韩浠芥墽琛?
@@ -21,11 +19,8 @@ pub const NSIG: usize = 32;
 // -----------------------------------------------------------------------
 // POSIX signal numbers (subset; Linux i386 values)
 // -----------------------------------------------------------------------
-pub const SIGHUP: u32 = 1;
-pub const SIGINT: u32 = 2;
 pub const SIGKILL: u32 = 9; // cannot be caught or blocked
 pub const SIGSEGV: u32 = 11;
-pub const SIGTERM: u32 = 15;
 pub const SIGCHLD: u32 = 17;
 pub const SIGCONT: u32 = 18;
 pub const SIGSTOP: u32 = 19;
@@ -211,9 +206,6 @@ impl EscBuf {
             pos: 0,
         }
     }
-    pub fn is_empty(&self) -> bool {
-        self.pos >= self.len
-    }
     pub fn pop(&mut self) -> Option<u8> {
         if self.pos < self.len {
             let b = self.data[self.pos as usize];
@@ -289,7 +281,7 @@ pub struct Thread {
     /// P6: CPU 浜插拰浣嶆帺鐮侊紙bit i = 鍏佽鏍?i锛夈€? = 涓嶉檺锛堥粯璁わ級銆?
     /// 鐢?sys_sched_setaffinity 璁剧疆锛涘敜閱?鍧囪　/閫夋牳鍧囨寜姝よ繃婊ゃ€?
     pub affinity: u64,
-    /// 璇ョ嚎绋嬫槸鍚︽闃诲鍦?stdin 璇诲彇涓婏紙閿洏 IRQ 鍙敜閱掕繖绫荤嚎绋嬶紝
+    ///    ߳  Ƿ       ??stdin   ȡ ϣ      IRQ ֻ         ̣߳ 
     /// 閬垮厤鎶婃棤鍏?Blocked 绾跨▼鍋囧敜閱掓垚"Runnable 涓斾笉鍦ㄩ槦鍒?锛夈€?
     pub stdin_waiting: bool,
     /// CPU runtime in scheduler ticks (100 Hz). Consumed by SSM watchdog.
@@ -300,8 +292,8 @@ pub struct Thread {
     /// this field instead: any dispatch (even one instruction) advances it,
     /// so only truly starved/stuck threads stop advancing.
     pub last_sched_tick: u64,
-    /// CFS 铏氭嫙杩愯鏃堕棿锛圫CHED_OTHER 鍏钩璋冨害閿級銆備粎鍦ㄨ繍琛屾鎸?tick 宸?
-    /// 绱锛汧IFO/RR 鎭掔瓑浜庡垵濮嬪€硷紙涓嶅弬涓庡叕骞宠疆鎹紝鎸変紭鍏堢骇甯︽搴忥級銆?
+    /// CFS         ʱ 䣨SCHED_OTHER   ƽ   ȼ            ж ??tick ??
+    ///  ۼƣ FIFO/RR     ڳ ʼֵ       빫ƽ ֻ        ȼ       ??
     pub vruntime: u64,
     /// 涓婃涓婁笅鏂囧垏鎹㈡椂鍒伙紙time::ticks()锛夛紝鐢ㄤ簬璁＄畻杩愯娈佃櫄鎷熸椂闂村閲忋€?
     pub last_switch_ticks: u64,
@@ -375,7 +367,7 @@ pub struct Process {
     pub trace_mode: u8,
     /// 鏈 stop 鏄惁宸茶 tracer 鐨?wait 鎶ュ憡锛堥槻閲嶅鎶ュ憡锛夈€?
     pub trace_reported: bool,
-    /// syscall-stop 鏃剁殑瀵勫瓨鍣ㄥ揩鐓э紝Linux x86_64 `struct user_regs_struct`
+    /// syscall-stop ʱ ļĴ      գ Linux x86_64 `struct user_regs_struct`
     /// 甯冨眬锛?7脳u64锛歳15..r8 / rbp rbx / r11..r8 / rax rcx rdx rsi rdi /
     /// orig_rax / rip cs eflags rsp ss / fs gs ds es fs gs锛夈€侴ETREGS 鐩存帴
     /// 鎷疯礉锛孲ETREGS 鍐欏洖銆?
@@ -415,7 +407,7 @@ pub struct Process {
     /// against the active page table, so this is not part of the user ABI.
     pub mmap_brk: u64,
     /// VMA 鍖洪棿璁板綍锛坉emand paging锛夛細鍖垮悕 mmap 涓?exec 鍒濆鏍堢殑铏氭嫙
-    /// 鍖洪棿 + 鏉冮檺銆傜己椤垫儼鎬у垎閰嶃€乵map 鍐茬獊妫€娴嬨€佸唴鏍?copy 鍏滃簳鍏辩敤銆?
+    ///      + Ȩ ޡ ȱҳ   Է  䡢mmap   ͻ  ⡢  ??copy    ׹   ??
     pub vmas: Vec<Vma>,
     /// Guard page and mapped bounds of the initial user stack. These are
     /// kernel metadata, not fixed user ABI addresses.
@@ -473,12 +465,8 @@ impl Process {
             caps: Vec::new(),
         }
     }
-    pub fn name_str(&self) -> &str {
-        let len = self.name_len as usize;
-        core::str::from_utf8(&self.name[..len]).unwrap_or("?")
-    }
     pub fn is_alive(&self) -> bool {
-        // Stopped 涔熸槸瀛樻椿鎬侊紙浣滀笟鎺у埗锛氬彲琚?SIGCONT/淇″彿缁х画/鏉€姝伙級锛?
+        // Stopped Ҳ Ǵ  ̬    ҵ   ƣ   ??SIGCONT/ źż   /ɱ    ??
         // 璋冨害鐢辩嚎绋嬬姸鎬侊紙Blocked锛変繚璇?stopped 杩涚▼涓嶈璋冨害銆?
         matches!(self.state, ProcState::Running | ProcState::Sleeping | ProcState::Stopped)
     }
@@ -598,7 +586,6 @@ pub const CAP_WRITE: u32 = 1 << 1;
 pub const CAP_MAP: u32 = 1 << 2;
 pub const CAP_TRANSFER: u32 = 1 << 3;
 pub const CAP_DUP: u32 = 1 << 4;
-pub const CAP_CLOEXEC: u32 = 1 << 5;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CapObject {

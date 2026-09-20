@@ -16,12 +16,6 @@ pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
     PROCS.lock()
 }
 
-/// Try to execute a short process-table operation; `None` if the lock is
-/// already held elsewhere (used by debug probes only, never on a hot path).
-pub fn try_with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
-    let mut guard = PROCS.try_lock()?;
-    Some(f(&mut *guard))
-}
 
 /// Execute a short process-table operation while holding the SMP lock.
 pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
@@ -75,8 +69,8 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
             }
         };
         let pid = alloc_pid();
-        // 娴ｆ粈绗熼幒褍鍩楃紒褎澹欓敍姘摍鏉╂稓鈻兼潻娑樺弳閻栨儼绻樼粙瀣畱鏉╂稓鈻肩紒鍕瑢娴兼俺鐦介敍娑氬煑鏉╂稓鈻肩亸姘弓
-        // 閹存劗绮?閹存劒绱扮拠婵囨閿涘苯鎮囬懛顏冧簰閼奉亣闊?pid 閹存劗绮?閹存劒绱扮拠婵撶礄POSIX 鐠囶厺绠熼敍澶堚偓?        // 閿涘牆鍘涢崣顏囶嚢閺€鍫曟肠閻栨儼绻樼粙瀣潣閹嶇礉闁灝鍘ょ€电銆冮惃鍕倱閺冭泛褰查崣?娑撳秴褰查崣妯衡偓鐔烘暏閵嗗偊绱?
+        // 作业控制继承：子进程进入父进程的进程组与会话；父进程尚未
+        // 成 ??成会话时，各自以自 ??pid 成 ??成会话（POSIX 语义） ?        // （先只读收集父进程属性，避免对表的同时可 ?不可变借用。 ??
         let (pg, sd, tt) = t
             .iter()
             .find(|q| q.pid == ppid && q.is_alive())
@@ -111,7 +105,7 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         return Err("out of memory");
     }
 
-    // pick_next 閼奉亝鍓ら弴瀛樻煀閿涙稒顒濋崚鏄忋€冮柨浣稿嚒闁插﹥鏂侀敍灞肩瑝閸ョ偛鍟撻敍澶堚偓?
+    // pick_next 自愈更新；此刻表锁已释放，不回写） ?
     Ok(pid)
 }
 
@@ -196,9 +190,9 @@ pub fn reap(pid: u32) -> Result<i32, &'static str> {
     }
 
     *p = Process::empty();
-    // 閸忔粌绨冲〒鍛倞閿涙瓔IGKILL 缁涘淇婇崣椋庣矒濮濐澀绗夌紒蹇氱箖 exit 缁崵绮虹拫鍐暏鐠侯垰绶為敍灞炬暈閸愬瞼娈?
+    // 兜底清理：SIGKILL 等信号终止不经过 exit 系统调用路径，注册 ??
     crate::driver::driver_cleanup_pid(pid);
-    // 閻劍鍩涢幀渚€鈹嶉崝銊π担宥呮躬濮濄倕娲栭弨璁圭礄闂冨弶蝎娴ｅ秵纭犲?+ 楠炴寧鎸?Removed閿涘鈧?
+    // 用户态驱动槽位在此回收（防槽位泄 ?+ 广 ??Removed） ??
     Ok(code)
 }
 

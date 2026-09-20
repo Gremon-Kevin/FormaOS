@@ -1,4 +1,4 @@
-// src/acpi.rs 闁?ACPI power-management for protected-mode kernels
+// src/acpi.rs ??ACPI power-management for protected-mode kernels
 //
 // Implements:
 //   1. RSDP (Root System Description Pointer) discovery
@@ -64,7 +64,7 @@ fn find_rsdp() -> Option<*const Rsdp> {
             return Some(r);
         }
     }
-    // Scan upper BIOS ROM (0xE0000闁?xFFFFF)
+    // Scan upper BIOS ROM (0xE0000??xFFFFF)
     for addr in (0xE0000usize..0x100000).step_by(16) {
         if let Some(r) = check_rsdp(addr) {
             return Some(r);
@@ -115,7 +115,7 @@ struct GenericAddress {
 }
 
 // -----------------------------------------------------------------------
-// FADT (Fixed ACPI Description Table) 闁?fields we need
+// FADT (Fixed ACPI Description Table) ??fields we need
 // -----------------------------------------------------------------------
 #[repr(C, packed)]
 struct Fadt {
@@ -165,7 +165,7 @@ struct Fadt {
 }
 
 // -----------------------------------------------------------------------
-// Minimal AML scan 闁?find \_S5_ package in DSDT
+// Minimal AML scan ??find \_S5_ package in DSDT
 // -----------------------------------------------------------------------
 
 /// Returns (SLP_TYPa, SLP_TYPb) if the \_S5_ object is found.
@@ -266,7 +266,7 @@ fn decode_aml_int(data: &[u8], off: usize) -> (u16, usize) {
 
 // -----------------------------------------------------------------------
 // for SMP CPU discovery
-// MADT (Multiple APIC Description Table) 闁?
+// MADT (Multiple APIC Description Table) ??
 // -----------------------------------------------------------------------
 // MADT header layout (after the 36-byte common SDT header):
 //   offset 36: Local APIC physical address (u32)
@@ -284,7 +284,7 @@ pub struct MadtInfo {
     pub ioapic_gsi_base: u32,
     pub ioapic_addr: u32,  // 0 = 闁?I/O APIC闁挎稑婀DT 缂傚倸鎼妵鎴﹀箣閺嶃劍寮撻柛娆愬灩楠?type1闁?
     pub irq_overrides: Vec<(u8, u32, u16)>,
-    // IRQ source override 閻炴侗鐓夌槐鐨梑us_irq, gsi, flags}闁挎稑娼歭ags bit0-1 闁哄鐒﹂埀顑讲鍋撴稊顧痶2-3 閻熸瑱绠戣ぐ鍌炴晬?
+    // IRQ source override 琛細{bus_irq, gsi, flags}锛坒lags bit0-1 鏋佹€с€乥it2-3 瑙﹀彂锛?
 }
 
 static MADT: SpinLock<Option<MadtInfo>> = SpinLock::new(None);
@@ -307,7 +307,7 @@ pub struct AcpiInfo {
 static ACPI: SpinLock<Option<AcpiInfo>> = SpinLock::new(None);
 
 // -----------------------------------------------------------------------
-// init 闁?locate and parse ACPI tables
+// init ??locate and parse ACPI tables
 // -----------------------------------------------------------------------
 pub fn init(rsdp_address: Option<u64>) {
     let rsdp = rsdp_address
@@ -394,7 +394,7 @@ fn find_fadt(rsdp: *const Rsdp) -> *const Fadt {
 fn parse_madt(rsdp: *const Rsdp) {
     let madt = find_table(rsdp, b"APIC");
     if madt.is_null() {
-        println!("[ACPI] MADT not found 闁?assuming single CPU");
+        println!("[ACPI] MADT not found ??assuming single CPU");
         return;
     }
     let total_len = unsafe { ptr::read_volatile(core::ptr::addr_of!((*madt).length)) } as usize;
@@ -413,7 +413,7 @@ fn parse_madt(rsdp: *const Rsdp) {
         let elen = unsafe { ptr::read_volatile((base + off + 1) as *const u8) } as usize;
         if elen < 2 {
             break;
-        } // malformed 闁?avoid infinite loop
+        } // malformed ??avoid infinite loop
         let processor = match etype {
             0 if elen >= 8 => {
                 // Processor Local APIC: { type, len, acpi_uid, apic_id, flags:u32 }
@@ -432,7 +432,7 @@ fn parse_madt(rsdp: *const Rsdp) {
             1 if elen >= 12 => {
                 // I/O APIC: { type, len, id:u8, _res:u8, addr:u32, gsi_base:u32 }
                 if ioapic_addr == 0 {
-                // 闁告瑯浜滆ぐ鍥╃箔椤戣法顏卞☉?I/O APIC闁挎稑婀‥MU q35 闁告瑯浜濆﹢浣圭▔閳ь剚绋夐搴ｇGSI 濞?0 閻犙冨殩缁辨岸濡?
+                // 鍙彇绗竴 ?I/O APIC锛圦EMU q35 鍙湁涓€涓紝GSI ??0 璧凤級 ??
                     ioapic_addr = unsafe { ptr::read_unaligned((base + off + 4) as *const u32) };
                     ioapic_gsi_base = unsafe { ptr::read_unaligned((base + off + 8) as *const u32) };
                 }
@@ -440,9 +440,9 @@ fn parse_madt(rsdp: *const Rsdp) {
             }
             2 if elen >= 10 => {
                 // IRQ source override: { type, len, bus:u8, irq:u8, gsi:u32, flags:u16 }
-                // Q35 闁稿繒顭堥悗鐑芥晬濞嗙碀Q0闁愁偅澧盨I2闁挎稑娼vel, active-high闁挎稑顦遍悺鎴﹀Υ娓氱ǒAPIC 閻犱警鍨抽弫杈疀閸涙番鈧?
+                // Q35 鍏稿瀷锛欼RQ0鈫扜SI2锛坙evel, active-high锛夌瓑銆侷OAPIC 璺敱蹇呴 ??
                 let irq = unsafe { ptr::read_volatile((base + off + 3) as *const u8) };
-                // 闁圭顦伴婵堟偘閵婎煈鍟庨柡瀣╃劍閳?閻熸瑱绠戣ぐ鍌炴晬鐏炶姤鍎婇柛鎺撶懁閼垫垿寮婵堢憹闁硅埖娲熼埀顒佸笚閸ㄣ劍顦版惔銏＄樄闁?
+                // 鎸夋琛ㄨ鏋佹??瑙﹀彂锛屽惁鍒欎腑鏂笉鎶曢€掓垨椋庢毚??
                 let gsi = unsafe { ptr::read_unaligned((base + off + 4) as *const u32) };
                 let flags = unsafe { ptr::read_unaligned((base + off + 8) as *const u16) };
                 irq_overrides.push((irq, gsi, flags));
@@ -513,9 +513,6 @@ pub fn ioapic_addr() -> u32 {
 }
 
 /// I/O APIC global-system-interrupt base (usually 0 on q35).
-pub fn ioapic_gsi_base() -> u32 {
-    MADT.lock().as_ref().map(|m| m.ioapic_gsi_base).unwrap_or(0)
-}
 
 /// Look up the IRQ-source override for a legacy bus IRQ.
 /// Returns (gsi, flags) when the MADT overrides it.
@@ -540,7 +537,7 @@ pub fn power_off() -> ! {
         match *guard {
             Some(i) => i,
             None => {
-                println!("[ACPI] Not initialised 闁?QEMU fallback");
+                println!("[ACPI] Not initialised ??QEMU fallback");
                 qemu_shutdown();
             }
         }
@@ -610,7 +607,7 @@ pub fn power_off() -> ! {
     }
 
     // If ACPI didn't respond, try QEMU debug-exit as a last resort
-    println!("[ACPI] S5 write done 闁?if still running, trying QEMU fallback...");
+    println!("[ACPI] S5 write done ??if still running, trying QEMU fallback...");
     unsafe {
         crate::io::outw(0x604, 0x2000);
     }
@@ -620,27 +617,6 @@ pub fn power_off() -> ! {
 }
 
 // -----------------------------------------------------------------------
-// System reset
-// -----------------------------------------------------------------------
-pub fn reset() -> ! {
-    println!("[ACPI] System reset...");
-    if let Some(info) = *ACPI.lock() {
-        let space_id = info.reset_reg.space_id;
-        let addr = info.reset_reg.address;
-        if space_id == 1 && addr != 0 {
-            unsafe {
-                crate::io::outb(addr as u16, info.reset_value);
-            }
-        }
-    }
-    // Keyboard controller fallback
-    unsafe {
-        crate::io::outb(0x64, 0xFE);
-    }
-    loop {
-        unsafe { core::arch::asm!("hlt") }
-    }
-}
 
 /// QEMU ISA debug-exit shutdown (iobase=0x604, magic=0x2000).
 fn qemu_shutdown() -> ! {

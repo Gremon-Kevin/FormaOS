@@ -244,24 +244,34 @@ impl Display {
         let (w, h) = mode_info.resolution();
         self.fb_width = w as u32;
         self.fb_height = h as u32;
-        let mut fb = gop.frame_buffer();
-        self.fb_size = fb.size();
         self.fb_stride = mode_info.stride() as u32;
-        self.fb_format = match mode_info.pixel_format() {
+        let fmt = mode_info.pixel_format();
+        // BltOnly (virtio-gpu native) has no CPU-accessible linear fb;
+        // uefi-rs frame_buffer() panics on it. Skip fb mapping; the kernel
+        // sets up its own virtio scanout resource anyway.
+        let (fb_base, fb_size, eg) = if matches!(fmt, PixelFormat::Rgb | PixelFormat::Bgr) {
+            let mut fb = gop.frame_buffer();
+            (fb.as_mut_ptr() as u64, fb.size(), Some(FrameDisplay::new(fb, mode_info)))
+        } else {
+            (0u64, 0usize, None)
+        };
+        self.fb_size = fb_size;
+        self.fb_format = match fmt {
             PixelFormat::Rgb => crate::bootinfo::PIXEL_FORMAT_RGB,
             PixelFormat::Bgr => crate::bootinfo::PIXEL_FORMAT_BGR,
             PixelFormat::Bitmask | PixelFormat::BltOnly => 0,
         };
-        self.fb_base = fb.as_mut_ptr() as u64;
+        self.fb_base = fb_base;
+        log::info!("GOP framebuffer_base={:#x}", self.fb_base);
         log::info!(
             "GOP mode={}x{} stride={} framebuffer_bytes={} pixel_format={:?}",
             w,
             h,
             mode_info.stride(),
-            fb.size(),
-            mode_info.pixel_format()
+            fb_size,
+            fmt
         );
-        self.eg = Some(FrameDisplay::new(fb, mode_info));
+        self.eg = eg;
     }
 
     /// 填充矩形（使用 embedded-graphics Rectangle 原语）

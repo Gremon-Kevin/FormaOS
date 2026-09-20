@@ -8,7 +8,8 @@ name = "sh"
 path = "src/main.rs"
 
 [dependencies]
-forma-libc-head = { path = "../libc-head" }
+libc = { path = "../libc" }
+libsystem-sys = { path = "../libsystem/sys" }
 
 [profile.release]
 opt-level = "s"

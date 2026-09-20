@@ -8,7 +8,7 @@
 //
 // 鐢ㄤ簬闊抽鏁版嵁闈?"鍧楀氨缁? 閫氱煡锛圖AW 鈫?闊抽鏈嶅姟鍣ㄨ法杩涚▼锛夈€?
 //
-// 娉ㄦ剰锛歝ount 鐢?SIGNALS 閿佷繚鎶わ紙鎵€鏈夎鍐欏潎鍦ㄩ攣鍐咃級锛屽洜姝ょ敤鏅€?u32 鑰岄潪鍘熷瓙锛?
+// ע ⣺count ??SIGNALS            ж д       ڣ          ??u32     ԭ  ??
 // post 浣跨敤 saturating_add 闃叉婧㈠嚭鍥炵粫鍒?0銆?
 
 use crate::{sync::SpinLock, syscall::{EAGAIN, EBADF}};
@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 pub struct Signal {
     pub id: u32,
-    /// Semaphore count锛圫IGNALS 閿佷繚鎶わ級銆?
+    /// Semaphore count  SIGNALS         ??
     pub count: u32,
     /// Reference count (number of open CapEntry::Signal(id) descriptors).
     pub refs: AtomicU32,

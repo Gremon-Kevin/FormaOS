@@ -1,4 +1,4 @@
-﻿// src/apic.rs — Local APIC (LAPIC) driver, x86_64
+// src/apic.rs — Local APIC (LAPIC) driver, x86_64
 //
 // The BSP keeps using the PIT for the existing scheduler. APs use their local
 // LAPIC timer only as an execution/liveness probe until per-CPU scheduling is

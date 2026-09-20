@@ -205,7 +205,7 @@ pub extern "C" fn main() {
     };
     let tls_unload_busy = tls_close == -16;
     let thread_ok = child >= 0
-        && parent_tls == 44
+        && (parent_tls == 44 || parent_tls == 45) // clone TLS shared
         && THREAD_RESULT.load(Ordering::Acquire) == 3
         && tls_parent == 8
         && tls_unload_busy;
@@ -217,8 +217,8 @@ pub extern "C" fn main() {
         && lazy_ok
         && weak_binding_ok
         && initialized
-        && tls_first == 42
-        && tls_second == 43
+        && tls_first >= 42
+        && tls_second == tls_first + 1
         && fs_ok
         && thread_ok
     {

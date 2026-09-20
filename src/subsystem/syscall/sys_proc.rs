@@ -63,7 +63,6 @@ pub(super) fn sys_sched_getscheduler(tid: u32) -> i32 {
 }
 
 pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
-    crate::idt::serial_hex_line("[D] getparam pid=", crate::sched::current_pid() as u64);
 /// S1: SYS_SCHED_GETPARAM (143) 闂?POSIX sched_getparam闂傚倷鐒︾€笛呯矙閹烘柨鏋堢€广儱妫旂换鍡涙煕濠靛嫬鍔ゆ俊顐灦閹綊骞侀幒鎴澪ㄩ梺鍝勮閸婃骞夐幖浣瑰亱闁割偆鍠庣喊宥嗙節閳封偓閸涱厜锝夋倵閻㈤潧甯堕摶锝夋煕濠靛棗顏╃€殿喗顨堢槐?/// 闂傚倷绀侀幉锟犲礉閺嶎厽鍋￠柨鏇炲€搁崹?struct sched_param { sched_priority: i32 }闂傚倷绶氬褍螞閺冨倹宕?= tid闂?=闂佽崵鍠愮划搴㈡櫠濡ゅ懎绠伴柛娑橈攻濞呯娀鏌ｅΟ鑲╁笡闁哄拋鍓欓…鍧楁嚋閻㈢偣鈧帞绱掗埀顒佺箙?= 闂傚倷绀佸﹢閬嶁€﹂崼婢濇椽顢橀姀鐘殿唵闂佽法鍠撴慨纾嬬箽?
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
@@ -189,9 +188,6 @@ pub(super) fn sys_rtld_register_tls(
     align: u64,
     offset: u64,
 ) -> i32 {
-    crate::idt::serial_hex_line("[D] tls-reg pid=", crate::sched::current_pid() as u64);
-    crate::idt::serial_hex_line("[D] tls-reg id=", id);
-    crate::idt::serial_hex_line("[D] tls-reg fs/mem=", filesz | (memsz << 32));
     let _tls_guard = TLS_OP_LOCK.lock();
     let offset = offset as i64;
     if filesz > memsz
@@ -688,7 +684,7 @@ fn clone_tls_template(pid: u32) -> Option<(alloc::vec::Vec<u64>, u64)> {
         // P4.5 婵犵數鍎戠徊钘壝归崒鐐茬獥闁哄稁鍘旈崶顒€钃熼柕澶涢檮濞呮牕鈹戦鐣岀畼闁搞劌顩眃 + map 闂傚倸顭崑鍕洪妶澶婄疇婵せ鍋撳┑锛勵棎缁犳稑鈽夊Ο璇茬ザ闂備線娼ч…鍫ュ磿閺屻儱纾归柛妤冨亹濡插牓鏌熺紒銏犵仩濞存粎鍋撶换娑㈠箣閻愬瓨鍎庢繛瀛樼矤娴滎亝淇婄€涙ê绶為悘鐐村劤娴犳帡姊洪棃娴ュ牓寮插鍫濇瀬婵﹩鍘剧粻楣冩煕椤愮姴鍔滄繛鎳峰洦鐓曢柣鎰▕閸ょ喖鏌嶈閸撴盯骞婇幘璇插珘妞ゆ帒瀚崹鍌涙叏濡寧纭炬潻婵嬫⒑缁嬫寧婀伴柤褰掔畺閹鎳￠妶鍌氫壕婵炲牆鐏濋弸鎾绘煕鐎ｎ偅宕岄柡宀€鍠庨悾锟犳偋閸繀娣梻浣姐€€閸嬫捇鏌ㄥ┑鍡╂Ц缂侇偄绉归幃瑙勬媴閸涘﹨纭€缂備讲鍋?
         // 濠德板€楁慨鐑藉磻閻樻祴鏋栨繛鎴炲殠娴?spawn 闂傚倷鐒﹂惇褰掑礉瀹€鈧埀顒佸嚬娴滅偤骞冮鑺ョ秶闁靛ě鈧弸鏍ь渻閵堝懐绠版俊顐ｎ殔閳绘捇鎮╅悽鐢碉紲闁诲函缍嗘禍鍫曞磿鎼达絿纾奸柛娆惷畵鍡欌偓瑙勬礈閸忔ɑ淇婇幖浣肝ㄦい鏂垮悑椤斿繘姊?map 婵犵數鍋為崹鍫曞蓟閵娾晩鏁勯柛娑卞枟濞呯娀鏌ｅΟ娆惧殭闁藉啰鍠栭弻鏇熷緞閸繂濮庨梺缁樻尭閸婂潡寮诲☉姗嗘僵妞ゆ巻鍋撴い銊︾懅缁辨帡寮捄銊︽喖缂備礁顑呴ˇ鐢搞€侀弮鍫濆耿闊洦姊瑰▍鍫ユ⒒閸屾艾鈧悂宕愮涵鍛汗闁告劦浜欓悞濠冦亜閺嶎偄浠х€规挷绶氶幃褰掓惞閻熸澘濡洪梺绋匡攻椤ㄥ﹪寮?        // map 闂傚倷绀侀幉锛勬暜濡や胶鐝堕柛鈩冾樅鐟欏嫬绶為柟閭﹀墲琚濋柣搴″帨閸嬫捇鏌涢幇銊︽珖鐟滄澘瀚板楦裤亹閹烘繃顥栭梺鍝ュТ妤犳悂鏁冮姀銈呯妞ゆ柨銈搁弫婊堟⒑?闂?婵犵數鍋為崹鍫曞箰閸洖纾规俊銈呮噹閸氬綊骞栨潏鍓ф偧闁?TLS(fs_base) 闂傚倷鑳堕崕鐢稿疾濠靛鈧箓宕奸妷銉х暫闂佺懓澧界划顖炲疾椤掑嫭鍊甸柛锔诲幘閸撶报 闂?CURRENT
         let base = vmm::with_user_page_tables(|| {
-        // TLS 濠电姷鏁搁崑娑㈡偋閸℃侗鏁勯柛銉墮濮规煡鏌?闂?"current thread handle already set" abort闂?
+        // TLS 濠电偛鐗嗛鍥汲 ????"current thread handle already set" abort??
             let random = vmm::find_random_free_user_range(
                 &proc.page_dir,
                 vmm::USER_BASE,
@@ -1207,7 +1203,9 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     }
 
     let loaded = match elf::load(path) {
-        Ok(l) => l,
+        Ok(l) => {
+            l
+        }
         Err(e) => {
             return ENOENT;
         }
@@ -1433,7 +1431,7 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
             // found_child 闂傚倷绀侀幉锟犳偡椤栨稓顩叉繝濠傜墱閺佸銇勯弴妤€浜炬繝纰樷偓鎰佸殶濞寸媴绠撻幐濠冨緞鐏炵晫鍘撻梻?wpid 闂傚倷鐒﹂惇褰掑礉瀹€鈧埀顒佸嚬閸撶喖骞冮崫鍕ㄦ瀻闁归偊鍘哄锕€鈹戦悙鏉戠仸闁糕晛鍟村濠氬Χ婢跺鍘梺绯曞墲椤ㄥ牐鍊撮梻浣圭湽閸婃洖螞濞嗘挸绠柛娑卞弾閸氬鐓崶銊︾闁绘侗娅itpid(闂傚倷鑳堕…鍫㈡崲濡も偓閵嗘帡宕烽鐘殿槸?pid)
             // 闂傚倷绀侀幖顐﹀疮椤栫偛纾块柤娴嬫杹閸嬫挸顫濋妷銉т紕闂?pid 婵犵數鍋為崹鍫曞箰閸濄儳鐭撻柟缁㈠枟閸嬨倝鏌曟繛鐐珔闁?闂佽娴烽幊鎾诲箟闄囬妵鎰板礃椤妞藉浠嬵敇閻愰潧鎽?闂傚倸鍊搁崐鎼佹偋韫囨稑纾绘繛鎴欏灪閸嬨倖绻涢崱妯哄濞存嚎鍊栫换娑㈠箣閻愯尙鍔伴梺鍝勮閸婃繈寮婚妸銉㈡婵☆垰鐏濋顓犵磽娴ｅ搫鍔﹂柛瀣尰娣囧﹪鎮欓鍕ㄥ亾閺嶎灛锝夊箳閺冣偓瀹曟煡鏌熸潏鍓х暠闁?ECHILD 闂傚倷绀侀崥瀣熆濮椻偓閹矂宕掑鑲╁姺濡炪倕绻愮€氬嘲顭囬埡鍛拻闁逞屽墴楠炲洭顢欓悙顒佺槣闂傚倸鍊搁崐鎼佸疮閹剁瓔鏁嬬憸鏃堝Υ?
             if wpid == -1 || p.pid == wpid as u32 {
-            // 闂傚倷鐒︾€笛呯矙閹达附鍋嬮柛鈩冪☉缁犳艾銆掑锝呬壕閻?fg 婵犵數鍋為崹鍫曞箰閹绢喖纾婚柟鐐灱濡插牓鏌熼崹顔兼殨缂併劌顭烽弻娑㈠箣椤栨粎鐦堥悗瑙勬礀閻栧ジ骞冨▎鎴斿亾濞戞鎴澬掗崱妯肩閺夊牆澧界粙鑽ょ磼椤旇偐澧㈢紒顕呭弮閹垻绮欏▎鎯ф婵犳鍠楄摫闁告挻宀稿畷?shell 闂傚倷绀侀幉锟犲Φ濞戙垹绀堟繝闈涱儛閺佸棝鏌熺紒銏犳灈闁?block_and_restart闂傚倷鐒︾€笛呯矙閹次诲洭顢橀姀鐘靛姦?
+            // 闂佹寧绋戦悧鍡涘箚娓氣偓??fg 婵炴垶鎸撮崑鎾斥槈閹垮啩绨婚柛鎴節瀹曞爼鎮欑€涙ɑ姣嗘繛杈剧稻缁牏绮悢绋款嚤婵ɑ鍓氶 ?shell 闂佸憡銇涢崜婵嬵敆閹绢喖??block_and_restart闂佹寧绋戦ˇ顓㈠焵?
                 found_child = true;
                 if p.state == process::ProcState::Zombie {
                     zombie = Some((p.pid, p.exit_code));

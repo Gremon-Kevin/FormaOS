@@ -3,17 +3,10 @@
 version = 4
 
 [[package]]
-name = "afftest"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "aslrprobe"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -103,14 +96,15 @@ dependencies = [
 name = "devfstest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "devmgr"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -127,14 +121,16 @@ dependencies = [
 name = "drvdemo"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "dsm_list"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -173,7 +169,7 @@ dependencies = [
 name = "edit"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -186,26 +182,16 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 name = "forktest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
-
-[[package]]
-name = "forma-libc-head"
-version = "0.1.0"
 
 [[package]]
 name = "fpstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
- "libdsm",
-]
-
-[[package]]
-name = "futextest"
-version = "0.1.0"
-dependencies = [
  "libc",
+ "libdsm",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -222,13 +208,6 @@ dependencies = [
 name = "hello"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
-]
-
-[[package]]
-name = "hrtest"
-version = "0.1.0"
-dependencies = [
  "libc",
 ]
 
@@ -236,43 +215,43 @@ dependencies = [
 name = "init"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "ipctest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "isotest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "keybdmgr"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "killtest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "libc"
-version = "0.2.185"
-dependencies = [
- "rustc-std-workspace-core",
-]
+version = "0.2.189"
 
 [[package]]
 name = "libdsm"
@@ -283,28 +262,31 @@ name = "libos"
 version = "0.1.0"
 
 [[package]]
-name = "libtty"
+name = "libsystem-sys"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "lockstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "login"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "pagestress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -330,28 +312,30 @@ dependencies = [
 name = "ps"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "ptracestress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "ptystress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "ptytest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -367,7 +351,7 @@ dependencies = [
 name = "ringstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
  "libdsm",
 ]
 
@@ -375,14 +359,8 @@ dependencies = [
 name = "rtstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
-
-[[package]]
-name = "rustc-std-workspace-core"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa9c45b374136f52f2d6311062c7146bff20fec063c3f5d46a410bd937746955"
 
 [[package]]
 name = "rustc_version"
@@ -397,14 +375,15 @@ dependencies = [
 name = "schedprobe"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "schedstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -446,7 +425,8 @@ dependencies = [
 name = "sh"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -464,7 +444,7 @@ dependencies = [
 name = "shmstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -477,14 +457,15 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 name = "sigtest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
 name = "sleep"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -501,21 +482,21 @@ dependencies = [
 name = "stdhello"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "stdtest"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
 name = "stdthread"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
 ]
 
 [[package]]
@@ -528,7 +509,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 name = "swapstress"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -557,7 +539,8 @@ dependencies = [
 name = "sysmgr"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -571,8 +554,8 @@ dependencies = [
 name = "tty"
 version = "0.1.0"
 dependencies = [
- "forma-libc-head",
- "libtty",
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -598,6 +581,18 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+
+[[patch.unused]]
+name = "getrandom"
+version = "0.4.3"
+
+[[patch.unused]]
+name = "nix"
+version = "0.31.3"
+
+[[patch.unused]]
+name = "rustix"
+version = "1.1.4"
 
 [[patch.unused]]
 name = "getrandom"

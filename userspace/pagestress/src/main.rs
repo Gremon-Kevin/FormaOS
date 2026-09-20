@@ -22,59 +22,16 @@ const MAP_PRIVATE: u64 = 0x02;
 const SIZE: usize = 8 * 1024 * 1024; // 8 MiB —— 超过默认 mmap 阈值的大区间
 const PAT: u8 = 0xA5;
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
+use libc::{c_int, c_void, pid_t};
 
 fn mmap_anon(len: usize) -> *mut u8 {
-    syscall6(90, 0, len as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, !0u64, 0) as *mut u8
+    unsafe { libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) as *mut u8 }
 }
-fn munmap(addr: *mut u8, len: usize) -> i64 { syscall2(91, addr as u64, len as u64) }
-fn mprotect(addr: *mut u8, len: usize, prot: u64) -> i64 { syscall3(125, addr as u64, len as u64, prot) }
-fn fork() -> i64 { syscall0(2) }
-fn wait4(pid: i64, status: *mut i32) -> i64 { syscall4(114, pid as u64, status as u64, 0, 0) }
-fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
-}
+fn munmap(addr: *mut u8, len: usize) -> c_int { unsafe { libc::munmap(addr as *mut c_void, len) } }
+fn mprotect(addr: *mut u8, len: usize, prot: u64) -> c_int { unsafe { libc::mprotect(addr as *mut c_void, len, prot as c_int) } }
+fn fork() -> pid_t { unsafe { libc::fork() } }
+fn wait4(pid: pid_t, status: *mut i32) -> pid_t { unsafe { libc::waitpid(pid, status, 0) } }
+fn exit(code: i32) -> ! { unsafe { libc::exit(code) } }
 
 fn fail(out: &mut std::io::Stdout, msg: &str) -> ! {
     let _ = out.write_all(format!("[pagestress] FAIL: {msg}\n").as_bytes());

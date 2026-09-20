@@ -23,41 +23,51 @@ core::arch::global_asm!(
 
 unsafe extern "C" { fn __forma_sigreturn(); }
 
-fn syscall0(n: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _); } r }
-fn syscall2(n: u64, a: u64, b: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _); } r }
-fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 { let r: i64; unsafe { core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, lateout("rcx") _, lateout("r11") _); } r }
-fn signal(sig: i64, handler: usize) -> i64 { syscall2(48, sig as u64, handler as u64) }
-fn install_sigreturn() -> i64 { syscall2(150, __forma_sigreturn as *const () as u64, 0) }
-fn kill(pid: i64, sig: i64) -> i64 { syscall2(37, pid as u64, sig as u64) }
-fn fork() -> i64 { syscall0(2) }
-fn wait(pid: i64, status: &mut i32) -> i64 { syscall4(114, pid as u64, status as *mut i32 as u64, 0, 0) }
-fn sigprocmask(how: i64, mask: u64) -> i64 { syscall2(126, how as u64, mask) }
-fn exit(code: i64) -> ! { unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); } }
+fn signal(sig: i64, handler: usize) -> i64 { unsafe { libc::signal(sig as i32, handler) as i64 } }
+fn install_sigreturn() -> i64 { unsafe { libsystem::forma_api::forma_sigrestorer(__forma_sigreturn as *const () as u64) as i64 } }
+fn kill(pid: i64, sig: i64) -> i64 { unsafe { libc::kill(pid as i32, sig as i32) as i64 } }
+fn fork() -> i64 { unsafe { libc::fork() as i64 } }
+fn wait(pid: i64, status: &mut i32) -> i64 { unsafe { libc::waitpid(pid as i32, status, 0) as i64 } }
+fn sigprocmask(how: i64, mask: u64) -> i64 {
+    let mut set = core::mem::MaybeUninit::<libc::sigset_t>::zeroed();
+    let sp = set.as_mut_ptr();
+    unsafe {
+        libc::sigemptyset(sp);
+        let mut m = mask;
+        let mut bit = 0;
+        while m != 0 {
+            if m & 1 != 0 { libc::sigaddset(sp, bit); }
+            m >>= 1; bit += 1;
+        }
+        libc::sigprocmask(how as i32, sp, core::ptr::null_mut()) as i64
+    }
+}
+fn exit(code: i64) -> ! { unsafe { libc::exit(code as i32) } }
 
 fn main() {
-    let me = syscall0(20);
+    let me = unsafe { libc::getpid() as i64 };
     let mut pass = true;
     if install_sigreturn() < 0 { println!("sigtest: cannot install sigreturn"); exit(1); }
     signal(SIGTERM, on_signal as usize);
     kill(me, SIGTERM);
-    for _ in 0..3 { let _ = syscall0(20); }
+    for _ in 0..3 { let _ = unsafe { libc::getpid() }; }
     if CAUGHT.load(Ordering::SeqCst) == SIGTERM as u32 { println!("test1 catch: PASS"); } else { println!("test1 catch: FAIL"); pass = false; }
 
     CAUGHT.store(0, Ordering::SeqCst);
     signal(SIGINT, on_signal as usize);
     sigprocmask(SIG_BLOCK, 1 << SIGINT);
     kill(me, SIGINT);
-    for _ in 0..3 { let _ = syscall0(20); }
+    for _ in 0..3 { let _ = unsafe { libc::getpid() }; }
     let blocked = CAUGHT.load(Ordering::SeqCst);
     sigprocmask(SIG_UNBLOCK, 1 << SIGINT);
-    for _ in 0..3 { let _ = syscall0(20); }
+    for _ in 0..3 { let _ = unsafe { libc::getpid() }; }
     let unblocked = CAUGHT.load(Ordering::SeqCst);
     if blocked == 0 && unblocked == SIGINT as u32 { println!("test2 mask: PASS"); } else { println!("test2 mask: FAIL"); pass = false; }
 
     let pid = fork();
-    if pid == 0 { loop { let _ = syscall0(20); } }
+    if pid == 0 { loop { let _ = unsafe { libc::getpid() }; } }
     if pid > 0 {
-        for _ in 0..5 { let _ = syscall0(20); }
+        for _ in 0..5 { let _ = unsafe { libc::getpid() }; }
         kill(pid, SIGKILL);
         let mut status = 0;
         if wait(pid, &mut status) == pid { println!("test3 kill: PASS"); } else { println!("test3 kill: FAIL"); pass = false; }

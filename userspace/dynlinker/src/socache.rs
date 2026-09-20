@@ -3,8 +3,8 @@ use libos as os;
 
 use crate::generation;
 
-const CACHE_PATH: &[u8] = b"/System/Cache/dynlinker.socache\0";
-const SHARED_INDEX_PATH: &[u8] = b"/System/Cache/dynlinker.shared.index\0";
+const CACHE_PATH: &[u8] = b"/State/cache/dynlinker.socache\0";
+const SHARED_INDEX_PATH: &[u8] = b"/State/cache/dynlinker.shared.index\0";
 const HEADER: &[u8] = b"FORMAOS-SOCACHE 1";
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
 
@@ -90,7 +90,7 @@ impl SystemCache {
                 return None;
             }
             if let Some(expected) = generation.shared_digest() {
-                let shared = read_path(b"/System/Cache/dynlinker.shared\0")?;
+                let shared = read_path(b"/State/cache/dynlinker.shared\0")?;
                 if crate::image::sha256(&shared) != expected {
                     return None;
                 }

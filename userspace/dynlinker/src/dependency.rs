@@ -1,4 +1,4 @@
-﻿use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use libos as os;
 
 use crate::{
@@ -556,12 +556,12 @@ mod tests {
     /// blank lines, and relative paths.
     #[test]
     fn test_parse_policy_skips_comments_and_relative() {
-        let raw = b"/System/lib\n# comment\n/System/Cache\n\nrelative/path\n";
+        let raw = b"/System/lib\n# comment\n/State/cache\n\nrelative/path\n";
         let result = parse_policy(raw);
         assert!(!result.is_empty());
         // Should contain the two absolute policy directories separated by ':'.
         assert!(result.starts_with(b"/System/lib"));
-        assert!(result.contains(b":/System/Cache"));
+        assert!(result.contains(b":/State/cache"));
         // Should NOT contain "relative/path" or "# comment".
         assert!(!result.contains(&b'#'));
         assert!(!result.contains(b"relative"));

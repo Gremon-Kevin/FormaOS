@@ -4,13 +4,13 @@
 // 3) 逐字节读回校验（触发缺页换入）→ PASS/FAIL
 use libc;
 
-const PAGES: usize = 8192; // 32MB
+const PAGES: usize = 8192;
 const PAGE: usize = 4096;
 
 fn main() {
     println!("[swapstress] start");
     let len = (PAGES * PAGE) as u64;
-    let base = unsafe { libc::forma_mmap(len as usize) };
+    let base = unsafe { libsystem::forma_api::forma_mmap(len as usize) };
     if base < 0 {
         println!("[swapstress] mmap failed: {}", base);
         return;
@@ -30,7 +30,7 @@ fn main() {
     // 强制换出多轮（验证压缩池持续回收与上限）
     let mut n: i32 = 0;
     for _ in 0..4 {
-        n += unsafe { libc::forma_swapout() };
+        n += unsafe { libsystem::forma_api::forma_swapout() };
     }
     println!("[swapstress] swapout returned {} pages", n);
     // 读回校验（SWAPPED 页触发换入）

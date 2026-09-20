@@ -31,6 +31,12 @@ diag*.png
 screen.png
 /boot/.redoxfs-image-*/
 
+# Local cargo config (machine-specific toolchain paths)
+.cargo/config.toml
+
+# QMP socket (Unix socket, not a file)
+*.sock
+
 # Debug/test scratch (generated during kernel debugging)
 _tmp_*
 _st*.img

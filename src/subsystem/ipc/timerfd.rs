@@ -1,20 +1,20 @@
-// src/subsystem/ipc/timerfd.rs 閳?閸愬懏鐗?timerfd閿涙艾鐣鹃弮璺烘珤閺傚洣娆㈤幓蹇氬牚缁楋讣绱橮2 娴滃娆㈠顏嗗箚閸╁搫楠囬敍澶堚偓?//
-// 鐠囶厺绠熼敍鍦爄nux timerfd 閸忕厧顔愮€涙劙娉﹂敍瀛璒SIX 閸忕厧顔愮仦鍌欑娑撳绱氶敍?//   - timerfd_create(clockid, flags)閿涙矮绮庨弨顖涘瘮 CLOCK_MONOTONIC閿涙笨FD_TIMER_ABSTIME 閸?//     settime 閻?flags 娑撳﹨袙闁插鈧倽绻戦崶鐐扮娑?fd閿涘ead 鏉╂柨娲栧鎻掑煂閺堢喐顐奸弫甯礄u64閿涘鈧?//   - timerfd_settime(fd, flags, new, old)閿涙ew = {it_interval, it_value}閿涘牏鎾肩粔鎺炵礆閵?//     it_value==0 閳?disarm閿涙矤lags 娴?0 = TFD_TIMER_ABSTIME閿涘牏绮风€电懓宕熺拫鍐╁焻濮濄垻鍋ｉ敍澶堚偓?//   - timerfd_gettime(fd, curr)閿涙俺绻戦崶?{interval, remaining}閵?//   - read(fd)閿涙碍绉风拹鐟拌嫙鏉╂柨娲?expirations閿涙稒婀崚鐗堟埂閺冨爼妯嗘繅鐑囩礄sleep_until 閸楀繗顔呴敍澶堚偓?//
-// 閸掔増婀℃す鍗炲З閿涘牆鍙ч柨顔款啎鐠佲槄绱濋柆鍨帳 IRQ 娑撳﹣绗呴弬鍥敚瀹撳苯顨滈敍澶涚窗
-//   timerfd 娑撳秵鏁為崘宀冨殰瀹歌京娈?IRQ 閸ョ偠鐨熼敍灞肩瘍娑撳秷顔€ tick_ap 鐟欙妇顫張顒冦€冮妴淇絜ad/poll 缁涘绶熺痪璺ㄢ柤閸?//   閺堫亜鍩岄張鐔告鐠т即鈧氨鏁?sleep_until 閸楀繗顔呴敍姘辩枂 sleep_until=next_deadline + Blocked 楠?//   timer::add(deadline, pid, tid)閿涘瞼鏁?tick_ap 閻ㄥ嫭妫﹂張澶婅剨閸戞椽鈧槒绶崬銈夊晪閿涘澃leep_until!=0
-//   閹靛秴鏁滈柋鎺炵礉婢垛晝鍔х划鍓р€橀敍澶堚偓鍌氭暅闁辨帒鎮楃痪璺ㄢ柤閸ョ偛鍩?read 瀵邦亞骞嗛敍宀冪殶閻?timerfd_check_and_take 闁插秵鏌?
-//   閸掋倕鐣鹃垾鏂衡偓鏃囧瀹告彃鍩?next_deadline 閸掓瑧鐤崝?expirations 楠炶绱欓崨銊︽埂濡€崇础閿涘鍣搁幒鎺嶇瑓娑撯偓濞?deadline閵?//   閸ョ姵顒濋幍鈧張澶屽Ц閹椒鎱ㄩ弨褰掑厴閸欐垹鏁撻崷銊ゅ瘜缁捐法鈻奸敍鍧皔scall 娑撳﹣绗呴弬鍥风礆閿涘ick_ap 閸欘亣绀嬬拹锝呮暅闁辨帞鍤庣粙瀣剁礉
-//   娑?timer 閸?tick_ap 闂嗘儼鈧箑鎮庨敍灞炬￥ IRQ 閸?SpinLock 濮濆鏀ｆ搴ㄦ珦閵?//
-// 楠炶泛褰傚Ο鈥崇€烽敍姘拱鐞涖劎鏁?irq_save_cli 娣囨繃濮㈤敍鍫滅瑢 timer.rs 閻╃鎮撻敍澶堚偓鍌氬礋閺嶉晲绗呴崗鍏呰厬閺傤厼宓嗛崢鐔风摍閿?// 婢舵碍鐗虫稉?timerfd 閻樿埖鈧礁褰ч悽杈ㄥ瘮閺堝鈧懓绻樼粙瀣殰闊偆娈戠痪璺ㄢ柤娣囶喗鏁奸敍宀冩硶閺嶅憡妫ら崗鍙橀煩閸愭瑱绱檛ick_ap 娑撳秶顫張顒冦€冮敍澶堚偓?
+// src/subsystem/ipc/timerfd.rs ??内 ??timerfd：定时器文件描述符（P2 事件循环基座） ?//
+// 语义（Linux timerfd 兼容子集，POSIX 兼容层之上） ?//   - timerfd_create(clockid, flags)：仅支持 CLOCK_MONOTONIC；TFD_TIMER_ABSTIME ??//     settime ??flags 上解释。返回一??fd，read 返回已到期次数（u64） ??//   - timerfd_settime(fd, flags, new, old)：new = {it_interval, it_value}（纳秒）??//     it_value==0 ??disarm；flags ??0 = TFD_TIMER_ABSTIME（绝对单调截止点） ?//   - timerfd_gettime(fd, curr)：返 ?{interval, remaining}??//   - read(fd)：消费并返 ??expirations；未到期时阻塞（sleep_until 协议） ?//
+// 到期驱动（关键设计，避免 IRQ 上下文锁嵌套）：
+//   timerfd 不注册自己 ??IRQ 回调，也不让 tick_ap 触碰本表。read/poll 等待线程??//   未到期时走通 ??sleep_until 协议：置 sleep_until=next_deadline + Blocked ??//   timer::add(deadline, pid, tid)， ??tick_ap 的既有弹出逻辑唤醒（sleep_until!=0
+//   才唤醒，天然精确）。唤醒后线程回 ??read 循环，调??timerfd_check_and_take 重 ??
+//   判定——若已 ??next_deadline 则累 ?expirations 并（周期模式）重排下一??deadline??//   因此所有状态修改都发生在主线程（syscall 上下文），tick_ap 只负责唤醒线程，
+//   ??timer ??tick_ap 零耦合，无 IRQ ??SpinLock 死锁风险??//
+// 并发模型：本表 ??irq_save_cli 保护（与 timer.rs 相同）。单核下关中断即原子??// 多核 ?timerfd 状态只由持有者进程自身的线程修改，跨核无共享写（tick_ap 不碰本表） ?
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use crate::ipc_port;
 
 pub const TFD_TIMER_ABSTIME: u32 = 0x0001;
-/// 缂佹繂顕崡鏇＄殶閹搭亝顒涢悙瑙勭垼韫囨绱檚ettime flags 娴?0閿涘鈧?
+/// 绝对单调截止点标志（settime flags ??0） ??
 
 pub const TIMERFD_ERR_INVAL: i32 = -22;   // EINVAL
-/// 閸愬懏鐗?errno 娑撻缚绀嬮崐鑲╁鐎规熬绱欐稉?syscall.rs errno 鐢悂鍣烘稉鈧懛杈剧礆閵?
+/// 内 ??errno 为负值约定（ ?syscall.rs errno 常量一致）??
 pub const TIMERFD_ERR_BADF: i32 = -9;     // EBADF
 pub const TIMERFD_ERR_NOMEM: i32 = -12;   // ENOMEM
 pub const TIMERFD_ERR_OVERFLOW: i32 = -75; // EOVERFLOW
@@ -70,9 +70,9 @@ fn irq_restore(flags: u64) {
     }
 }
 
-/// 鏉╂柨娲?used 濡叉垝缍呴惃鍕紭閹稿洭鎷￠敍娑欐￥閺佸牊蝎鏉╂柨娲?null閵嗗倹澧嶉張澶庣殶閻劎鍋ｉ柈钘夋躬 irq_save_cli
+/// 返 ??used 槽位的裸指针；无效槽返 ??null。所有调用点都在 irq_save_cli
 fn entry_ptr(idx: usize) -> *mut TimerFdEntry {
-/// 娑撳鏅崠鍝勫敶閿涘本瀵氶柦鍫㈢叚閺嗗倷濞囬悽銊ユ倵閸楀啿銇戦弫鍫滅艾娑撳鏅崠鍝勵樆閿涘本妫ら崚顐㈡倳妞嬪酣娅撻妴?
+/// 临界区内，指针短暂使用后即失效于临界区外，无别名风险 ?
     unsafe {
         let v = &mut *TIMERFDS.get();
         match v.get_mut(idx) {
@@ -83,7 +83,7 @@ fn entry_ptr(idx: usize) -> *mut TimerFdEntry {
 }
 
 pub fn timerfd_create(owner: u32, clock: u32, flags: u32) -> Result<usize, i32> {
-/// 閸掓稑缂?timerfd閵嗕竣lock 娴犲懏鏁幐?CLOCK_MONOTONIC(1)閿涙稖绻戦崶鐐躲€冪槐銏犵穿閿涘牓娼?fd閿涘鈧?
+/// 创 ??timerfd。clock 仅支 ?CLOCK_MONOTONIC(1)；返回表索引（ ??fd） ??
     if clock != 1 {
         return Err(TIMERFD_ERR_INVAL);
     }
@@ -141,7 +141,7 @@ pub fn timerfd_arm(idx: usize, flags: u32, interval_ns: u64, value_ns: u64, now:
             let e = &mut *p;
             let old = (e.interval_ns, e.remaining_locked(now));
             if value_ns == 0 {
-                // disarm閿涙碍绔婚崨銊︽埂娑撳孩鍩呭銏㈠仯閿涙稑鍑＄槐顖溞濋惃?expirations 娣囨繄鏆€閿涘湢inux 鐠囶厺绠熼敍?                // disarm 閸?read 娴犲秷绻戦崶鐐插坊閸欐彃鍩岄張鐔割偧閺佸府绱濋梾蹇撴倵闂冭顢ｉ敍澶堚偓?
+                // disarm：清周期与截止点；已累积 ?expirations 保留（Linux 语义 ?                // disarm ??read 仍返回历史到期次数，随后阻塞） ?
 e.interval_ns = 0;
                 e.next_deadline = 0;
             } else {
@@ -153,7 +153,7 @@ e.interval_ns = 0;
                 e.interval_ns = interval_ns;
                 e.next_deadline = deadline;
                 }
-                e.expirations = 0; // 闁插秵鏌?arming 濞撳懐鈹栭崢鍡楀蕉鐠佲剝鏆熼敍鍦爄nux 鐞涘奔璐熼敍?
+                e.expirations = 0; // 重 ??arming 清空历史计数（Linux 行为 ?
             Ok(old)
         }
     };
@@ -162,7 +162,7 @@ e.interval_ns = 0;
 }
 
 pub fn timerfd_get(idx: usize, now: u64) -> Result<(u64, u64), i32> {
-/// gettime閿涙俺绻戦崶?{interval, remaining}閵嗗倸鍘涢崑姘濞嗏€冲煂閺堢喓绮ㄧ粻妤嬬礉娣囨繆鐦?remaining>=0閵?
+/// gettime：返 ?{interval, remaining}。先做一次到期结算，保 ??remaining>=0??
     let f = irq_save_cli();
     let r = unsafe {
         let p = entry_ptr(idx);
@@ -179,7 +179,7 @@ pub fn timerfd_get(idx: usize, now: u64) -> Result<(u64, u64), i32> {
 }
 
 pub fn timerfd_check_and_take(idx: usize, now: u64) -> Result<u64, i32> {
-/// 濡偓閺屻儱鑻熷☉鍫ｅ瀭閸掔増婀″▎鈩冩殶閿涘澁ead 閻㈩煉绱氶妴鍌濆瀹告彃鍩?next_deadline 閸掓瑧鐤崝鐘辩濞嗏€宠嫙闁插秵甯?閸嬫粍顒涢敍?/// 鏉╂柨娲栭崣顖涚Х鐠愬湱娈?expirations閿涘牆褰查懗?0閿涘矁銆冪粈鍝勭毣閺堫亜鍩岄張鐕傜礆閵嗗倽鐨熼悽銊︽煙閸?0 閺冩儼铔?sleep_until閵?
+/// 检查并消费到期次数（read 用）。若已 ??next_deadline 则累加一次并重 ??停止 ?/// 返回可消费 ??expirations（可 ?0，表示尚未到期）。调用方??0 时 ??sleep_until??
     let f = irq_save_cli();
     let r = unsafe {
         let p = entry_ptr(idx);
@@ -198,7 +198,7 @@ pub fn timerfd_check_and_take(idx: usize, now: u64) -> Result<u64, i32> {
 }
 
 pub fn timerfd_readable(idx: usize, now: u64) -> bool {
-/// 娴犲懏顥呴弻銉︽Ц閸氾箑褰茬拠浼欑礄poll 閻㈩煉绱氶敍姘崇箲閸?0/1閿涘奔绗夊☉鍫ｅ瀭閵?
+/// 仅检查是否可读（poll 用）：返??0/1，不消费??
     let f = irq_save_cli();
     let r = unsafe {
         let p = entry_ptr(idx);
@@ -215,7 +215,7 @@ pub fn timerfd_readable(idx: usize, now: u64) -> bool {
 }
 
 pub fn timerfd_deadline(idx: usize) -> Result<u64, i32> {
-/// 瑜版挸澧?armed 閻?next_deadline閿涘澁ead 闂冭顢ｅ▔銊ュ斀閻㈩煉绱氶敍? = 閺?armed閵?
+/// 当 ??armed ??next_deadline（read 阻塞注册用） ? = ??armed??
     let f = irq_save_cli();
     let r = unsafe {
         let p = entry_ptr(idx);
@@ -230,7 +230,7 @@ pub fn timerfd_deadline(idx: usize) -> Result<u64, i32> {
 }
 
 pub fn timerfd_close(idx: usize) {
-/// 閸忔娊妫撮敍姘跺櫞閺€?port閿涘本蝎娴ｅ秶鐤嗙粚鎭掆偓鍌滅搼瀵板懍鑵戦惃鍕殠缁嬪鏁遍崥鍕殰瀹稿弶鏁為崘宀€娈?timer 閺夛紕娲伴崚鐗堟埂閸炪倝鍟嬮敍?/// 閸炪倝鍟嬮崥?read 鐠侯垰绶為崣鎴犲箛 fd 瀹告彃鍙ч梻顓＄箲閸?EBADF閵?
+/// 关闭：释 ?port，槽位置空。等待中的线程由各自已注册 ??timer 条目到期唤醒 ?/// 唤醒 ?read 路径发现 fd 已关闭返??EBADF??
     let f = irq_save_cli();
     unsafe {
         let v = &mut *TIMERFDS.get();
@@ -246,7 +246,7 @@ pub fn timerfd_close(idx: usize) {
 }
 
 pub fn timerfd_valid(idx: usize) -> bool {
-/// 濡叉垝缍呴弰顖氭儊閺堝鏅ラ敍鍧抎 閺嶏繝鐛欐潏鍛И閿涘鈧?
+/// 槽位是否有效（fd 校验辅助） ??
     let f = irq_save_cli();
     let ok = unsafe { TIMERFDS.get().as_ref().unwrap().get(idx).map_or(false, |e| e.used) };
     irq_restore(f);
@@ -255,26 +255,26 @@ pub fn timerfd_valid(idx: usize) -> bool {
 
 impl TimerFdEntry {
     fn settle_locked(&mut self, now: u64) {
-    /// 閸掔増婀＄紒鎾剁暬閿涙俺瀚?now >= next_deadline閿涘瞼鐤崝?expirations 楠炶埖瀵?interval 闁插秵甯撻幋?disarm閵?    /// 娴犲懍瀵岀痪璺ㄢ柤閿涘澃yscall 娑撳﹣绗呴弬鍥风礆鐠嬪啰鏁ら敍瀹╮q_save_cli 娣囨繃濮㈤妴?
+    /// 到期结算： ??now >= next_deadline，累 ?expirations 并 ??interval 重排 ?disarm??    /// 仅主线程（syscall 上下文）调用，irq_save_cli 保护 ?
         if self.next_deadline == 0 || now < self.next_deadline {
             return;
         }
         self.expirations += 1;
         if self.interval_ns > 0 {
             let step = self.interval_ns;
-            // 閸涖劍婀″Ο鈥崇础閿涙碍瀵滈弫瀛樻殶閸婂秴鎳嗛張鐔奉嚠姒绘劕鍩?now 娑斿鎮楅惃鍕瑓娑撯偓娑擃亝鍩呭銏㈠仯閿涘矂浼╅崗宥嗙磽缁夋眹鈧?
+            // 周期模式：按整数倍周期对齐 ??now 之后的下一个截止点，避免漂移 ??
             let base = self.next_deadline;
             let elapsed = now.saturating_sub(base);
             let periods = elapsed / step + 1;
             self.next_deadline = base.saturating_add(step.saturating_mul(periods));
         } else {
             self.next_deadline = 0;
-            // one-shot閿涙艾鍩岄張鐔峰祮閸嬫粍顒涢妴?
+            // one-shot：到期即停止 ?
         }
     }
 
     fn remaining_locked(&self, now: u64) -> u64 {
-    /// 閸撯晙缍戠痪宕囶潡閿涘牆宕熺拫鍐跨礆閿涙稒婀?armed 鏉╂柨娲?0閵?
+    /// 剩余纳秒（单调）； ??armed 返 ??0??
         if self.next_deadline == 0 {
             0
         } else {

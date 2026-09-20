@@ -1,11 +1,11 @@
 // src/core/arch/ioapic.rs 閳?I/O APIC (x86_64)
 //
-// P6-1c閿涙艾顦荤拋鍙ヨ厬閺傤厺绮?8259 閻╂挳鈧俺绺奸崚?I/O APIC 鐠侯垳鏁遍妴渚稯APIC 閹?legacy IRQ
-// 閿涘牓鏁惄?IRQ1閵嗕椒瑕嗛崣?IRQ4 缁涘绱氭稉?MSI/MSI-X 缂佺喍绔存潪顒€褰傞崚?LAPIC閿涘奔璐熸径姘壋娑擃厽鏌?
-// 鐠愮喕娴囬崸鍥€€娑?MSI 閹碘晛鐫嶉幍鎾崇唨绾偓閵?//
-// 閺勭姴鐨犻敍娆糘APIC 姒涙顓?MMIO 閸╁搫娼?0xFEC0_0000閿涘奔绗?LAPIC閿?xFEE0_0000閿涘鎮撴径?// 閸愬懏鐗?MMIO 閸栫尨绱橮ML4[0]閳墾DPT[3]閳墷MIO_PD閿涘D 缁便垹绱?0x1F6/0x1F7閿涘绱濋悽銊﹀煕
-// 妞や絻銆冮崗鍙橀煩 PDPT[3]閿涘澃upervisor閿涘矁顫?vmm_user/vmm_cow閿涘绱濋崘鍛壋閸欘垰婀禒缁樺壈 CR3
-// 娑撳顔栭梻顔衡偓?
+// P6-1c：外设中断 ??8259 直通迁 ?I/O APIC 路由。IOAPIC ??legacy IRQ
+// （键 ?IRQ1、串 ?IRQ4 等） ?MSI/MSI-X 统一转发 ?LAPIC，为多核中 ??
+// 负载均衡??MSI 扩展打基础??//
+// 映射：IOAPIC 默 ??MMIO 基 ??0xFEC0_0000， ??LAPIC??xFEE0_0000）同 ?// 内 ??MMIO 区（PML4[0]→PDPT[3]→MMIO_PD，PD 索 ??0x1F6/0x1F7），用户
+// 页表共享 PDPT[3]（supervisor， ??vmm_user/vmm_cow），内核可在任意 CR3
+// 下访问 ?
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,7 +15,7 @@ const REG_SEL: usize = 0x00;
 const REG_WIN: usize = 0x10;
 const REG_VER: u8 = 0x01;
 const REG_REDIR_BASE: u32 = 0x10;
-// IOREDTBL[n]閿涙艾鐦庣€涙ê娅掔€?0x10+2n閿涘牅缍?32閿? 0x10+2n+1閿涘牓鐝?32閿涘鈧?
+// IOREDTBL[n]：寄存器??0x10+2n（ ??32?? 0x10+2n+1（ ??32） ??
 
 const REDIR_MASK: u64 = 1 << 16;
 const REDIR_TRIGGER_LEVEL: u64 = 1 << 15;
@@ -41,16 +41,16 @@ fn write_reg(reg: u8, val: u32) {
 }
 
 pub fn read_redir(gsi: u32) -> u64 {
-/// 鐠囧鍣哥€规艾鎮滅悰銊┿€嶉敍鍧搒i = 閸忋劌鐪化鑽ょ埠娑擃厽鏌囬崣鍑ょ礉閸?gsi_base 閸嬪繒些閿涘鈧?
+/// 读重定向表项（gsi = 全局系统中断号，??gsi_base 偏移） ??
     let reg = REG_REDIR_BASE + gsi * 2;
     let lo = read_reg(reg as u8) as u64;
     let hi = read_reg((reg + 1) as u8) as u64;
     lo | (hi << 32)
 }
 
-/// 閸愭瑩鍣哥€规艾鎮滅悰銊┿€嶉妴鍌氬帥閸愭瑩鐝?32 娴ｅ稄绱欓崥?mask/閻╊喗鐖ｉ敍澶涚礉閸愬秴鍟撴担?32 娴ｅ稄绱欓崥?vector閿涘绱?
+/// 写重定向表项。先写 ??32 位（ ?mask/目标），再写 ?32 位（ ?vector） ??
 pub fn write_redir(gsi: u32, entry: u64) {
-// 闁灝鍘ゆ稉顓㈡？閻樿埖鈧焦濡告稉顓熸焽閹舵洖鍩岄柨娆掝嚖閸氭垿鍣洪妴?
+// 避免中间状态把中断投到错误向量 ?
     let reg = REG_REDIR_BASE + gsi * 2;
     write_reg((reg + 1) as u8, ((entry >> 32) & 0xFFFF_FFFF) as u32);
     write_reg(reg as u8, (entry & 0xFFFF_FFFF) as u32);
@@ -61,7 +61,7 @@ pub fn mask_gsi(gsi: u32) {
 }
 
 pub fn route(gsi: u32, vector: u8, level: bool, active_high: bool) -> Result<(), ()> {
-/// 閹?GSI 鐠侯垳鏁遍崚鐗堟拱 CPU閿涘湐SP閿涘APIC 閻ㄥ嫬娴愮€规艾鎮滈柌蹇嬧偓?/// level / active_high閿涙氨鏁?MADT IRQ source override 閹存牞顔曟径鍥︾皑鐎圭偛鍠呯€规哎鈧?
+/// ??GSI 路由到本 CPU（BSP）LAPIC 的固定向量 ?/// level / active_high： ??MADT IRQ source override 或设备事实决定 ??
     let ver = read_reg(REG_VER);
     let max_gsi = ((ver >> 16) & 0xFF) as u32;
     if gsi > max_gsi {
@@ -74,14 +74,14 @@ pub fn route(gsi: u32, vector: u8, level: bool, active_high: bool) -> Result<(),
     if !active_high {
         entry |= REDIR_POLARITY_LOW;
     }
-    // 閻椻晝鎮婇惄顔界垼 = BSP 閻?LAPIC ID閿涘牆缍嬮崜宥呮祼鐎规碍濮囬柅?BSP閿涙奔MP 娴滄彃鎷伴弨褰掆偓鐘叉倵閸愬秵澧跨仦鏇礆閵?
+    // 物理目标 = BSP ??LAPIC ID（当前固定投 ?BSP；SMP 亲和改造后再扩展）??
 entry |= ((crate::apic::lapic_id() as u64) & 0xFF) << 56;
     write_redir(gsi, entry & !REDIR_MASK);
     Ok(())
 }
 
 fn mask_all_pic() {
-// 8259 閸忋劌鐫嗛拕鏂ょ窗IOAPIC 閹恒儳顓搁崥搴″蓟閹舵洟鈧帊绱版稊渚库偓?
+// 8259 全屏蔽：IOAPIC 接管后双投递会乱 ?
     use crate::io::{io_wait, outb};
     unsafe {
         outb(0x21, 0xFE); // IRQ0 (PIT) 保留 8259，其余 mask（BSP 时钟走 8259）
@@ -90,14 +90,14 @@ fn mask_all_pic() {
     }
 }
 
-/// 閸掓繂顫愰崠?I/O APIC 楠炶埖甯寸粻?legacy 婢舵牞顔曟稉顓熸焽閵?///
-/// 鐠侯垳鏁辩悰顭掔礄Q35 閺嶅洤鍣敍灞肩瑢 IDT 閻滅増婀侀崥鎴﹀櫤娑撯偓娑撯偓鐎电懓绨查敍澶涚窗
-///   IRQ1 (PS/2 闁款喚娲?       -> GSI1      -> vector 33
-///   IRQ4 (COM1 娑撴彃褰涙潏鎾冲弳)   -> GSI4      -> vector 36
-///   IRQ9/10/11 (AHCI/virtio 閻╂挳鈧艾顦懗? -> GSI9/10/11 -> vector 41/42/43
-///   IRQ0 (PIT) 娑撳秷鐭鹃悽鎲嬬窗P6 鐠х柉鐨熸惔锔炬暠 LAPIC one-shot 妞瑰崬濮╅敍瀛璉T 娑撳秴鍟€闂団偓鐟曚椒鑵戦弬顓溾偓?///   閸忔湹缍?GSI 閸忋劑鍎?mask閵?/// MADT 閺?IRQ source override 閺冭埖瀵滈崗鑸电€幀?鐟欙箑褰傞敍娑欐￥閸掓瑦瀵?legacy 姒涙顓?
+/// 初始 ?I/O APIC 并接 ?legacy 外设中断??///
+/// 路由表（Q35 标准，与 IDT 现有向量一一对应）：
+///   IRQ1 (PS/2 键 ??       -> GSI1      -> vector 33
+///   IRQ4 (COM1 串口输入)   -> GSI4      -> vector 36
+///   IRQ9/10/11 (AHCI/virtio 直通备 ? -> GSI9/10/11 -> vector 41/42/43
+///   IRQ0 (PIT) 不路由：P6 起调度由 LAPIC one-shot 驱动，PIT 不再需要中断 ?///   其 ??GSI 全 ??mask??/// MADT ??IRQ source override 时按其极 ?触发；无则 ??legacy 默 ??
 pub fn init() {
-// 閿涘潒dge閵嗕工ctive-high閿涘鐭鹃悽渚库偓?
+// （edge、active-high）路由 ?
     let base = crate::acpi::ioapic_addr();
     if base == 0 {
         crate::err::degrade(
@@ -118,25 +118,25 @@ pub fn init() {
     );
 
     for gsi in 0..=max_gsi {
-    // 1) 閸?mask閿涘矂浼╅崗宥呭灥婵瀵查張鐔兼？鐠囶垱濮囬柅鎺嬧偓?
+    // 1) ??mask，避免初始化期间误投递 ?
         mask_gsi(gsi);
     }
 
     let mut routed_ok = true;
-    // 2) legacy IRQ -> 閸氭垿鍣虹捄顖滄暠閿涘牆鍘涢弻?MADT override 閸愬啿鐣鹃弸浣光偓?鐟欙箑褰傞敍澶堚偓?
+    // 2) legacy IRQ -> 向量路由（先 ?MADT override 决定极 ?触发） ?
     let mut do_route = |irq: u8, vector: u8, def_level: bool, def_high: bool| {
         let (gsi, level, high) = match crate::acpi::irq_override(irq) {
             Some((g, flags)) => {
                 let pol = flags & 0b11;
                 let trig = (flags >> 2) & 0b11;
                 let high = match pol {
-                // 閺嬩焦鈧嶇窗1=active-high閿?=active-low閿?=conforms閿涘牏鏁ゆ妯款吇閿涘鈧?
+                // 极性：1=active-high??=active-low??=conforms（用默认） ??
                     1 => true,
                     3 => false,
                     _ => def_high,
                 };
                 let level = match trig {
-                // 鐟欙箑褰傞敍?=edge閿?=level閿?=conforms閿涘牏鏁ゆ妯款吇閿涘鈧?
+                // 触发 ?=edge??=level??=conforms（用默认） ??
                     1 => false,
                     3 => true,
                     _ => def_level,
@@ -170,7 +170,7 @@ pub fn init() {
     do_route(10, 42, false, true);
     do_route(11, 43, false, true);
 
-    // 3) 8259 閸忋劌鐫嗛拕鏂ょ礉娑擃厽鏌囬崣顏囪泲 IOAPIC閵?
+    // 3) 8259 全屏蔽，中断只走 IOAPIC??
 mask_all_pic();
 
     if routed_ok {

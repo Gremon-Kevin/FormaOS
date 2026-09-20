@@ -38,10 +38,6 @@ const PARENT_WORK: u64 = 20_000_000;
 const A_WORK: u64 = 8_000_000;
 const B_WORK: u64 = 2_000_000;
 
-#[repr(C)]
-struct SchedParam {
-    sched_priority: i32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -55,41 +51,7 @@ struct Shared {
     v2_b_end: u64,
 }
 
-fn syscall0(n: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
+
 
 fn fail(msg: &str) -> ! {
     let mut out = std::io::stdout();
@@ -97,8 +59,7 @@ fn fail(msg: &str) -> ! {
     let _ = out.write_all(msg.as_bytes());
     let _ = out.write_all(b"\n");
     let _ = out.flush();
-    unsafe { core::arch::asm!("syscall", in("rax") SYS_exit, in("rdi") 1u64, options(nostack)); }
-    loop { core::hint::spin_loop(); }
+    unsafe { libc::exit(1) }
 }
 
 fn ok(msg: &str) {
@@ -111,15 +72,14 @@ fn ok(msg: &str) {
 
 /// 3 参 waitpid（显式 options=0）+ 状态校验：返回时子进程应正常退出。
 fn wait_child(pid: i64, what: &str) {
-    let mut status: i64 = 0;
-    let r = syscall3(SYS_waitpid, pid as u64, &mut status as *mut i64 as u64, 0);
+    let mut status: i32 = 0;
+    let r = unsafe { libc::waitpid(pid as libc::c_int, &mut status, 0) } as i64;
     if r != pid {
         fail(what);
     }
     if status != 0 {
         let _ = write!(std::io::stdout(), "[rtstress] FAIL: {} status=0x{:x}\n", what, status);
-        syscall1(SYS_exit, 1);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(1) }
     }
 }
 
@@ -130,28 +90,23 @@ fn now_ns() -> u64 {
         tv_nsec: i64,
     }
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-    syscall2(SYS_clock_gettime, 1, &mut ts as *mut Timespec as u64);
+    unsafe { libc::clock_gettime(1, &mut ts as *mut Timespec as *mut libc::timespec) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 /// 设当前线程为 SCHED_FIFO RT_PRIO；失败返回错误码（>0）。
 fn become_rt() -> i32 {
-    let param = SchedParam { sched_priority: RT_PRIO };
-    let r = syscall3(
-        SYS_sched_setscheduler,
-        0,
-        SCHED_FIFO as u64,
-        &param as *const SchedParam as u64,
-    );
+    let param = libc::sched_param { sched_priority: RT_PRIO };
+    let r = unsafe { libc::sched_setscheduler(0, SCHED_FIFO, &param) } as i64;
     if r != 0 {
         return (-r) as i32;
     }
-    let pol = syscall1(SYS_sched_getscheduler, 0);
+    let pol = unsafe { libc::sched_getscheduler(0) } as i64;
     if pol != SCHED_FIFO as i64 {
         return 100 + (-pol) as i32;
     }
-    let mut p = SchedParam { sched_priority: 0 };
-    let r2 = syscall2(SYS_sched_getparam, 0, &mut p as *mut SchedParam as u64);
+    let mut p = libc::sched_param { sched_priority: 0 };
+    let r2 = unsafe { libc::sched_getparam(0, &mut p) } as i64;
     if r2 != 0 || p.sched_priority != RT_PRIO {
         return 200;
     }
@@ -178,15 +133,7 @@ fn busy(n: u64, stop: *const u64) -> u64 {
 }
 
 fn main() {
-    let base = syscall6(
-        SYS_mmap,
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANON,
-        0,
-        0,
-    );
+    let base = unsafe { libc::mmap(core::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS, -1, 0) as i64 };
     if base < 0 || base as u64 == u64::MAX {
         fail("mmap shared");
     }
@@ -204,7 +151,7 @@ fn main() {
     }
 
     // ---- 验证 1：RT 抢占普通线程 ----
-    let child = syscall0(SYS_fork);
+    let child = unsafe { libc::fork() as i64 };
     if child < 0 {
         fail("fork v1");
     }
@@ -213,7 +160,7 @@ fn main() {
         let e = become_rt();
         if e != 0 {
             unsafe { core::ptr::write_volatile(&mut (*shm).v1_policy, -e); }
-            syscall1(SYS_exit, 0);
+            unsafe { libc::exit(0) };
         }
         unsafe {
             core::ptr::write_volatile(&mut (*shm).v1_policy, SCHED_FIFO);
@@ -224,8 +171,7 @@ fn main() {
         unsafe {
             core::ptr::write_volatile(&mut (*shm).v1_rt_end, now_ns());
         }
-        syscall1(SYS_exit, 0);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(0) }
     }
     // 父：忙循环并观察子是否抢先完成。
     unsafe {
@@ -254,8 +200,7 @@ fn main() {
             "[rtstress] FAIL: RT did not preempt parent (parent progressed {} of {})\n",
             v1.v1_parent_at_rt_end, PARENT_WORK
         );
-        syscall1(SYS_exit, 1);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(1) }
     }
     ok("sched class set OK");
     ok(&format!(
@@ -264,37 +209,35 @@ fn main() {
     ));
 
     // ---- 验证 2：FIFO 同优先级不轮转（A 长先跑完，B 短后完成）----
-    let a = syscall0(SYS_fork);
+    let a = unsafe { libc::fork() as i64 };
     if a < 0 {
         fail("fork v2 A");
     }
     if a == 0 {
         let e = become_rt();
         if e != 0 {
-            syscall1(SYS_exit, 30 + e as u64);
+            unsafe { libc::exit(30 + e) };
         }
         busy(A_WORK, core::ptr::null());
         unsafe {
             core::ptr::write_volatile(&mut (*shm).v2_a_end, now_ns());
         }
-        syscall1(SYS_exit, 0);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(0) }
     }
-    let b = syscall0(SYS_fork);
+    let b = unsafe { libc::fork() as i64 };
     if b < 0 {
         fail("fork v2 B");
     }
     if b == 0 {
         let e = become_rt();
         if e != 0 {
-            syscall1(SYS_exit, 30 + e as u64);
+            unsafe { libc::exit(30 + e) };
         }
         busy(B_WORK, core::ptr::null());
         unsafe {
             core::ptr::write_volatile(&mut (*shm).v2_b_end, now_ns());
         }
-        syscall1(SYS_exit, 0);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(0) }
     }
     wait_child(a, "v2 A waitpid");
     wait_child(b, "v2 B waitpid");
@@ -310,14 +253,12 @@ fn main() {
             "[rtstress] FAIL: FIFO rotated (B finished before A: a_end={} b_end={})\n",
             v2.v2_a_end, v2.v2_b_end
         );
-        syscall1(SYS_exit, 1);
-        loop { core::hint::spin_loop(); }
+        unsafe { libc::exit(1) }
     }
     ok("FIFO no-timeslice OK (A finishes before B)");
 
     let mut out = std::io::stdout();
     let _ = out.write_all(b"[rtstress] PASS\n");
     let _ = out.flush();
-    syscall1(SYS_exit, 0);
-    loop { core::hint::spin_loop(); }
+    unsafe { libc::exit(0) }
 }

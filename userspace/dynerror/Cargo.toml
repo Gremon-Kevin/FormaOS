@@ -1,10 +1,10 @@
-[package]
+﻿[package]
 name = "dynerror"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-libos = { path = "../libos" }
+libos = { path = "../dynlinker/libos" }
 
 [[bin]]
 name = "dynerror"

@@ -96,9 +96,10 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
         let pt = ensure_child(pd, idx(virt, 2));
         let leaf = table_ptr(pt);
         let slot = idx(virt, 1);
+        let target = phys | PTE_GLOBAL | PTE_WRITABLE | PTE_PRESENT;
         let current = *leaf.add(slot);
-        if current & PTE_PRESENT == 0 {
-            *leaf.add(slot) = phys | PTE_GLOBAL | PTE_WRITABLE | PTE_PRESENT;
+        if current != target {
+            *leaf.add(slot) = target;
             core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
         }
     }

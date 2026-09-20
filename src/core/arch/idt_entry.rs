@@ -217,7 +217,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             pic_eoi(1);
         }
         36 => {
-            // COM1 RX：读 LSR 直到无数据就绪，字节进串口输入共享通道。
+                        // COM1 RX：读 LSR 直到无数据就绪，字节进串口输入共享通道。
             // 用户态 keybdmgr 汇聚后写 kbdout，tty/login 经行规程消费。
             loop {
                 let lsr = unsafe { crate::io::inb(0x3F8 + 5) };

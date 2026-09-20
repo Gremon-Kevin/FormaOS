@@ -538,7 +538,6 @@ pub extern "C" fn __dynlinker_fini(code: i32) -> ! {
 
 #[no_mangle]
 pub extern "C" fn main() {
-    diagnostic::report(b"[dynlinker] entered");
     let phdr = aux(3);
     let phent = aux(4) as usize;
     let phnum = aux(5) as usize;
@@ -575,7 +574,6 @@ pub extern "C" fn main() {
         .as_ref()
         .map(|closure| closure.images.as_slice());
     if closure_images.is_none() {
-        diagnostic::report(b"[dynlinker] launch closure: unavailable");
     }
     let (manager_result, _closure_used) = match closure_images {
         Some(images) => match runtime::ImageManager::startup_with_closure(main.clone(), images) {

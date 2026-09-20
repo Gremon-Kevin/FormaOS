@@ -1,4 +1,4 @@
-﻿use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::{mem, ptr};
 
 use crate::{
@@ -140,8 +140,6 @@ fn install_shared_system_pages(
                 } else {
                     // The private copy already contains the verified page.
                     // Keep it and make the optimization failure observable.
-                    diagnostic::report_hex(b" target=0x", address);
-                    diagnostic::report(b"\n");
                 }
             }
             let Some(next_file) = file_page.checked_add(PAGE_SIZE) else {
@@ -464,13 +462,6 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
     } else {
         (0, 0)
     };
-    crate::diagnostic::report(b"
-");
-    if packed_pages != 0 && crate::diagnostic::debug_enabled() {
-        let _ = os::write(2, b"[dynlinker] packed shared image: PASS\n");
-    } else if shared_pages != 0 && crate::diagnostic::debug_enabled() {
-        let _ = os::write(2, b"[dynlinker] shared library pages: PASS\n");
-    }
     let mut image =
         Image::from_dynamic(base, &phdrs).ok_or_else(|| load_fail(b"dynamic-metadata"))?;
     if let Some(packed) = packed {
@@ -666,11 +657,6 @@ fn load_image(
     } else {
         (0, 0)
     };
-    if packed_pages != 0 && crate::diagnostic::debug_enabled() {
-        let _ = os::write(2, b"[dynlinker] packed shared image: PASS\n");
-    } else if shared_pages != 0 && crate::diagnostic::debug_enabled() {
-        let _ = os::write(2, b"[dynlinker] shared library pages: PASS\n");
-    }
 
     let mut image = match Image::from_dynamic(base, &phdrs) {
         Some(image) => image,

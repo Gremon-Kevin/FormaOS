@@ -83,7 +83,7 @@ pub fn clone_user_pd(src: &UserPageDir) -> Option<UserPageDir> {
     Some(UserPageDir { phys: new_phys, pcid: super::alloc_pcid() })
 }
 
-/// COW 缂洪〉瑙ｆ瀽缁撴灉銆俙NotCow` 琛ㄧず璇ラ〉鏈潵灏变笉鏄?COW 椤碉紙鏈槧灏勬垨鏈墦
+/// COW ȱҳ         `NotCow`   ʾ  ҳ     Ͳ ??COW ҳ  δӳ   δ  
 /// COW 鏍囪锛夛紝灞炴甯歌矾寰勶紙浜ょ粰 demand paging / SIGSEGV 澶勭悊锛夛紱鍙湁
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// `Failed` 琛ㄧず椤电‘瀹炴槸 COW 浣嗚В鏋愬け璐ワ紙渚嬪澶嶅埗甯?OOM锛夛紝闇€瑕佸憡璀︺€?

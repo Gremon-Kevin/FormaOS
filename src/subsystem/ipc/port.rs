@@ -1,8 +1,8 @@
-// ipc/port.rs 鈥?鍙屽悜娑堟伅 + 瀛楄妭娴?Port锛圥2 + P3锛?
+// ipc/port.rs ??˫    Ϣ +  ֽ ??Port  P2 + P3??
 //
 // Port 涓ょ妯″紡锛?
-//   Message 妯″紡锛堥粯璁わ級锛氱粨鏋勫寲娑堟伅闃熷垪锛屾敮鎸佽兘鍔涗紶閫掞紝娑堟伅杈圭晫淇濈暀銆?
-//   Stream 妯″紡  锛氬瓧鑺傛祦 ring buffer锛岀被 pipe锛屾棤娑堟伅杈圭晫锛圓F_UNIX SOCK_STREAM 鍏煎锛夈€?
+//   Message ģʽ  Ĭ ϣ    ṹ    Ϣ   У ֧         ݣ   Ϣ ߽籣  ??
+//   Stream ģʽ     ֽ    ring buffer     pipe      Ϣ ߽磨AF_UNIX SOCK_STREAM    ݣ ??
 //
 // 妯″紡閫氳繃 port_setopt(PORT_OPT_STREAM) 鍒囨崲锛堝垏鎹㈠墠闃熷垪蹇呴』涓虹┖锛夈€?
 //
@@ -40,7 +40,7 @@ pub enum RtClass {
     Audio,
 }
 
-/// 娑堟伅绫诲瀷鏍囧織
+///   Ϣ   ͱ ־
 pub mod msg_type {
     pub const DATA:        u32 = 0;
     pub const CONNECT_REQ: u32 = 1;
@@ -54,10 +54,10 @@ pub enum PortMode {
     Stream,
 }
 
-// 鑳藉姏瀵硅薄鐢熷懡鍛ㄦ湡绠＄悊锛氭秷鎭湪闃熷垪涓瓨娲绘湡闂磋淇濊瘉鍏舵惡甯︾殑鑳藉姏瀵硅薄涓嶈閲婃斁銆?
+//                ڹ      Ϣ ڶ    д   ڼ Ҫ  ֤  Я           󲻱  ͷ ??
 //
 // 璇箟閲囩敤銆屽彂閫佸嵆澶嶅埗銆嶏細鍏ラ槦鏃跺姣忎釜 cap addref锛堝璞″涓€涓紩鐢級锛?
-// PortMessage 琚秷璐?涓㈠純/绔彛鍏抽棴鏃堕€氳繃 Drop 瀵圭О release銆?
+// PortMessage     ??    / ˿ڹر ʱͨ   Drop  Գ  release??
 // 杩欐牱鍙戦€佹柟鎸佹湁鐨?cap 濮嬬粓鏈夋晥锛屾帴鏀舵柟鎷垮埌涓€涓澶栧紩鐢ㄣ€?
 //
 fn cap_retain(c: &CapObject) {
@@ -93,7 +93,7 @@ pub struct PortMessage {
     pub caps: Vec<CapEntry>,
 }
 
-// 娑堟伅鐢熷懡鍛ㄦ湡缁撴潫鏃堕噴鏀惧叾鎼哄甫鐨勮兘鍔涘紩鐢紝淇濊瘉涓庡叆闃熸椂鐨?cap_retain 瀵圭О銆?
+//   Ϣ       ڽ   ʱ ͷ   Я           ã   ֤     ʱ??cap_retain  Գ ??
 impl Drop for PortMessage {
     fn drop(&mut self) {
         for c in &self.caps {
@@ -109,7 +109,7 @@ pub struct PendingConn {
 pub struct Port {
     pub id: u32,
     pub mode: PortMode,
-    /// 瀹炴椂绫伙細鎺у埗闃熷垪婊℃椂鐨勭瓥鐣?
+    /// ʵʱ ࣺ   ƶ     ʱ Ĳ ??
     pub rt_class: RtClass,
     pub queue: VecDeque<PortMessage>,
     pub stream_buf: Vec<u8>,
@@ -286,7 +286,7 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
         return Err(EMSGSIZE);
     }
     // 鍏?addref 鎵€鏈夋惡甯﹁兘鍔涳細鏃犺鏈€缁堝叆闃熸垚鍔熻繕鏄彁鍓嶈繑鍥烇紝
-    // msg 鐨?Drop 閮戒細瀵圭О release锛屼繚璇佽鏁板钩琛°€?
+    // msg ??Drop     Գ  release    ֤    ƽ  ??
     for c in &msg.caps {
         cap_retain(&c.object);
     }

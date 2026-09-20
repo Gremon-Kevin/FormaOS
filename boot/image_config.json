@@ -23,7 +23,7 @@
    "mode": "0755"
   },
   {
-   "path": "/System/Cache",
+      "path": "/State/cache",
    "mode": "0755"
   },
   {
@@ -48,10 +48,6 @@
   },
   {
    "path": "/State/Logs",
-   "mode": "0755"
-  },
-  {
-   "path": "/State/Cache",
    "mode": "0755"
   },
   {
@@ -289,8 +285,6 @@
    },
    "stdthread",
    "schedstress",
-   "afftest",
-   "hrtest",
    "timerfdtest",
    "lockstress",
    "pagestress",

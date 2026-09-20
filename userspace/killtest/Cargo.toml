@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-forma-libc-head = { path = "../libc-head" }
+libc = { path = "../libc" }
 [[bin]]
 name = "killtest"
 path = "src/main.rs"

@@ -8,7 +8,7 @@ name = "ps"
 path = "src/main.rs"
 
 [dependencies]
-forma-libc-head = { path = "../libc-head" }
+libc = { path = "../libc" }
 [profile.release]
 opt-level = "s"
 lto       = true

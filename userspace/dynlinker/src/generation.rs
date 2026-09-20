@@ -2,8 +2,8 @@ use alloc::vec::Vec;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use libos as os;
 
-const PATH: &[u8] = b"/System/Cache/dynlinker.generation\0";
-const CLOSURE_PATH: &[u8] = b"/System/Cache/dynlinker.closure\0";
+const PATH: &[u8] = b"/State/cache/dynlinker.generation\0";
+const CLOSURE_PATH: &[u8] = b"/State/cache/dynlinker.closure\0";
 const MAGIC: &[u8] = b"FORMAOS-GENERATION 1\n";
 const MAX_BYTES: usize = 256 * 1024;
 const TARGET: &[u8] = b"x86_64-forma";

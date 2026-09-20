@@ -15,7 +15,7 @@ const POLLHUP: u16 = 0x0010;
 const POLLNVAL: u16 = 0x0020;
 
 fn pty_idx_of(fd: u32) -> Option<usize> {
-/// 鍙?pty 妲戒綅绱㈠紩锛坢aster/slave fd 鍧囧彲锛夛紱闈?pty 杩斿洖 None銆?
+/// ??pty   λ      master/slave fd    ɣ   ??pty      None??
     match fd_entry(current_proc_slot(), fd as usize).object {
         process::CapObject::PtyMaster(i) => Some(i as usize),
         process::CapObject::PtySlave(i) => Some(i as usize),
@@ -38,7 +38,10 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
     let mut revents = 0u16;
     match entry.object {
         process::CapObject::Stdin => {
-            if events & POLLIN != 0 && crate::keyboard::pending_scancodes() != 0 {
+            if events & POLLIN != 0
+                && (crate::keyboard::pending_scancodes() != 0
+                    || crate::driver::uartchan::pending() != 0)
+            {
                 revents |= POLLIN;
             }
         }
@@ -95,9 +98,6 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             }
         }
         process::CapObject::PtyMaster(idx) => {
-            {
-                static mut PCOUNTER: u64 = 0;
-            }
             if crate::pty::pty_master_available(idx as usize) != 0 {
             }
             if events & POLLIN != 0
@@ -140,7 +140,7 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
 
 fn raw_termios_bytes(t: &crate::pty::Termios) -> [u8; 60] {
     let mut raw = [0u8; 60];
-    // 甯冨眬锛歩flag@0 oflag@4 cflag@8 lflag@12 line@16 cc@17..49 ispeed@52 ospeed@56锛坮epr(C) 瀵归綈 4锛?
+    //    ֣ iflag@0 oflag@4 cflag@8 lflag@12 line@16 cc@17..49 ispeed@52 ospeed@56  repr(C)      4??
     raw[0..4].copy_from_slice(&t.c_iflag.to_le_bytes());
     raw[4..8].copy_from_slice(&t.c_oflag.to_le_bytes());
     raw[8..12].copy_from_slice(&t.c_cflag.to_le_bytes());

@@ -1,11 +1,11 @@
-[package]
+﻿[package]
 name = "dynlarge"
 version = "0.1.0"
 edition = "2021"
 build = "build.rs"
 
 [dependencies]
-libos = { path = "../libos" }
+libos = { path = "../dynlinker/libos" }
 
 [[bin]]
 name = "dynlargeimage"

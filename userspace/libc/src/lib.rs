@@ -1,4 +1,4 @@
-//! Raw FFI bindings to platform system libraries.
+﻿//! Raw FFI bindings to platform system libraries.
 //!
 //! # Usage Guidelines
 //!
@@ -192,7 +192,7 @@ pub use core::ffi::c_void;
 pub use new::*;
 
 /// FormaOS libc build identity used by the in-system compatibility test.
-pub const FORMA_LIBC_VERSION: &str = "0.2.185";
+pub const FORMA_LIBC_VERSION: &str = "0.2.189";
 
 cfg_if! {
     if #[cfg(windows)] {
@@ -257,12 +257,7 @@ cfg_if! {
 
         mod forma;
         pub use crate::forma::*;
-
-        // Linux/POSIX source compatibility for software using libc through
-        // rustix. These entry points are translated to Forma facilities or
-        // report ENOSYS; they do not make Forma's syscall ABI Linux ABI.
-        mod linux_compat;
-        pub use crate::linux_compat::*;
+        pub use crate::forma::posix_std_ext::*;
 
         prelude!();
     } else if #[cfg(unix)] {

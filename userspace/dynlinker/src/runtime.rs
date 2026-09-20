@@ -316,7 +316,6 @@ impl ImageManager {
     /// lost. Dependencies may only come from the verified system cache; a
     /// cache miss is a policy failure, never a reason to use image::load().
     pub(crate) fn startup_untrusted(main: Box<Image>) -> LinkResult<Box<Self>> {
-        diagnostic::report(b"[dynlinker] namespace: UNTRUSTED (warning)");
         let mut search_cache = Box::new(dependency::SearchCache::default());
         // Parse the untrusted index before reserving the image graph. The
         // cache owns several short-lived parsing buffers; loading it first
@@ -948,7 +947,6 @@ impl ImageManager {
         for image in self.images[first..].iter_mut() {
             image.set_state(LifecycleState::Relocated);
         }
-        diagnostic::report(b"[dynlinker] RELRO: PASS");
         lifecycle::register_eh_frames(&self.images)?;
         let mut initialized = alloc::vec![false; self.images.len()];
         if let Err(error) =

@@ -7,15 +7,8 @@
 // （name / class / state / kind），供串口验证 DSM 骨架。
 use libc;
 
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
 fn dsm_devlist(buf: u64, max: u32) -> i64 {
-    syscall2(351, buf, max as u64)
+    unsafe { libsystem::forma_api::forma_devlist(buf as *mut u8, max as usize) }
 }
 
 const DEV_NAME_LEN: usize = 24;

@@ -110,9 +110,9 @@ fn fs_stat(path: &str) -> Result<crate::vfs::Stat, ElfError> {
 /// Read buffer for ELF segment I/O.  32 KiB matches the VFS read-ahead
 /// granularity and reduces AHCI round-trips by 8× vs the old 4 KiB value.
 /// The buffer lives in static storage to avoid blowing the kernel stack.
-const READ_BUF: usize = 32 * 1024;
+const READ_BUF: usize = 128 * 1024;
 static ELF_READ_BUF: SpinLock<[u8; READ_BUF]> = SpinLock::new([0u8; READ_BUF]);
-// prefill_shared_window 的窗口缓冲。与 ELF_READ_BUF 同理由：32KB 若放栈上
+// prefill_shared_window 的窗口缓冲。与 ELF_READ_BUF 同理由：128KB 若放栈上
 // 会击穿 128KB 内核栈（exec/fork 深调用链下实测 #GP）。独立锁，避免与
 // 主循环已持有的 ELF_READ_BUF 重入死锁。
 static PREFILL_BUF: SpinLock<[u8; READ_BUF]> = SpinLock::new([0u8; READ_BUF]);
@@ -252,7 +252,7 @@ fn shared_elf_page(
     Ok(frame)
 }
 
-/// 32KB 窗口批量预填共享页缓存：一次 read_at 覆盖 ≤8 个整页（对齐窗口，
+/// 128KB 窗口批量预填共享页缓存：一次 read_at 覆盖 ≤32 个整页（对齐窗口，
 /// 主流系统 readahead 量级），把逐页 4KB 读盘降到每窗口一次。
 /// 仅处理 data_offset=0 的整页（当前全部调用点均如此）。
 /// 返回窗口内 `file_offset` 页的 frame（带临时引用，语义同 shared_elf_page
@@ -426,7 +426,7 @@ pub fn shared_packed_system_library_page(
     // also supplies the executable bit from the source PT_LOAD, never from
     // userspace input.
     let source = shared_system_library_page(path, file_offset)?;
-    let index_path = "/System/Cache/dynlinker.shared.map";
+    let index_path = "/State/cache/dynlinker.shared.map";
     let index_stat = fs_stat(index_path)?;
     if index_stat.size == 0 || index_stat.size > 4096 {
         if pmm::dec_refcount(source.0) == 0 {
@@ -443,7 +443,7 @@ pub fn shared_packed_system_library_page(
     if pmm::dec_refcount(source.0) == 0 {
         pmm::free_frame(source.0);
     }
-    let cache_path = "/System/Cache/dynlinker.shared";
+    let cache_path = "/State/cache/dynlinker.shared";
     let cache_stat = fs_stat(cache_path)?;
     if packed_offset
         .checked_add(PAGE_SIZE as u64)
@@ -455,7 +455,7 @@ pub fn shared_packed_system_library_page(
     Ok((frame, source.1))
 }
 
-/// packed 索引缓存：/System/Cache/dynlinker.shared.map 每次 syscall 重读 4KB
+/// packed 索引缓存：/State/cache/dynlinker.shared.map 每次 syscall 重读 4KB
 /// 是启动浪费；按 (size, mtime) 版本化缓存解析结果，命中后零读盘。
 struct PackedIndexEntry {
     path: Vec<u8>,
@@ -480,7 +480,7 @@ fn packed_index_lookup(
     packed_offset: u64,
 ) -> bool {
     let mut cache = PACKED_INDEX.lock();
-    // 版本化缓存：/System/Cache/dynlinker.shared.map 每次 syscall 重读 4KB
+    // 版本化缓存：/State/cache/dynlinker.shared.map 每次 syscall 重读 4KB
     // 是启动浪费；仅当 size/mtime 变化才重建索引，命中后零读盘。
     let rebuild = match cache.as_ref() {
         Some(c) => c.size != index_stat.size || c.mtime != index_stat.mtime,
@@ -1152,7 +1152,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
             let file_offset = file_page_base
                 .checked_add(segment_page_offset)
                 .ok_or(ElfError::Invalid)?;
-            // 32KB 窗口批量预填共享页缓存：一次 read_at 覆盖 ≤8 个整页，
+            // 128KB 窗口批量预填共享页缓存：一次 read_at 覆盖 ≤32 个整页，
             // 把逐页 4KB 读盘降到每窗口一次；窗口内后续页直接命中缓存。
             // share_candidates 只含完整文件页（data_len==PAGE_SIZE），与
             // prefill 的整页 key 一致；prefill 失败时回退逐页 shared_elf_page。

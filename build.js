@@ -21,10 +21,29 @@ const fs   = require('fs');
 const path = require('path');
 const { prepareToolchain } = require(path.join(__dirname, '..', 'forma-rust-std', 'prepare_std_toolchain.js'));
 
+// 用户态 std 程序统一使用 nightly 工具链：其 rust-src 的 std/Cargo.toml 依赖
+// 锁定本地 fork libc 0.2.189（cargo build-std 不应用 [patch]，本地 libc 只能
+// 经 std 依赖声明注入）。配置集中见 .cargo/config.toml；此处仅注入工具链路径。
+const NIGHTLY_TOOLCHAIN = process.env.FORMA_NIGHTLY_TOOLCHAIN ||
+    'nightly-x86_64-pc-windows-gnu';
+const NIGHTLY_RUSTUP_BIN = path.join(
+    process.env.USERPROFILE || '', '.rustup', 'toolchains', NIGHTLY_TOOLCHAIN, 'bin',
+);
+process.env.FORMA_CARGO ||= process.env.FORMA_CARGO ||
+    path.join(NIGHTLY_RUSTUP_BIN, 'cargo.exe');
+process.env.FORMA_RUSTC ||= process.env.FORMA_RUSTC ||
+    path.join(NIGHTLY_RUSTUP_BIN, 'rustc.exe');
+
 // RUSTC_BOOTSTRAP=1 允许 stable 工具链使用 -Zbuild-std / -Zjson-target-spec
 // （自定义 JSON target 需要这些 unstable flag；build-std 编译标准库）
 const RUSTC_BOOTSTRAP = '1';
 const ROOT      = __dirname;
+
+// redoxfs 已解耦为仓库内 redoxfs-0.9.1-fixed 源码；其官方 redoxfs-ar
+// （用法 `redoxfs-ar DISK FOLDER`）供 mk_redoxfs_disk.js 打包根分区。
+process.env.REDOXFS_AR ||= path.join(
+    ROOT, 'redoxfs-0.9.1-fixed', 'target', 'x86_64-pc-windows-gnu', 'release', 'redoxfs-ar.exe',
+);
 const KERNEL_TGT = 'x86_64-unknown-none.json';
 const KERNEL_BIN = path.join(ROOT, 'target', 'x86_64-unknown-none', 'release', 'forma-os');
 const USER_DIR   = path.join(ROOT, 'userspace');
@@ -44,9 +63,6 @@ const UUTILS_DIR = path.join(ROOT, 'third_party', 'uutils-coreutils');
 const UUTILS_BUILD = IMAGE_CONFIG.build.targets.uutils;
 const UUTILS_TARGET_DIR = path.join(ROOT, UUTILS_BUILD.cargo_target_dir);
 const UUTILS_BIN_DIR = path.join(ROOT, UUTILS_BUILD.artifact_dir);
-const RUSTIX_DIR = path.join(ROOT, 'third_party', 'rustix');
-const NIX_DIR = path.join(ROOT, 'third_party', 'nix');
-const GETRANDOM_DIR = path.join(ROOT, 'third_party', 'getrandom-0.4.3');
 const DYNAMIC_TGT = path.join(ROOT, DYNAMIC_BUILD.target_spec);
 const DISK       = path.join(ROOT, 'disk.img');
 const UEFI_DIR   = path.join(ROOT, 'boot', 'forma-boot');
@@ -93,15 +109,6 @@ function findUutilsBinary() {
         if (fs.existsSync(candidate)) return candidate;
     }
     return null;
-}
-function formaPatchArgs(toolchain) {
-    const tomlPath = value => `'${value.replace(/\\/g, '/')}'`;
-    return [
-        '--config', `patch.crates-io.libc.path=${tomlPath(path.join(ROOT, 'userspace', 'libc'))}`,
-        '--config', `patch.crates-io.rustix.path=${tomlPath(RUSTIX_DIR)}`,
-        '--config', `patch.crates-io.nix.path=${tomlPath(NIX_DIR)}`,
-        '--config', `patch.crates-io.getrandom.path=${tomlPath(GETRANDOM_DIR)}`,
-    ];
 }
 function declaredEntries(section) {
     return (IMAGE_CONFIG[section]?.list || []).map(entry => ({
@@ -258,8 +265,7 @@ function buildUutils() {
         // uutils requests fat LTO, which cannot consume Forma's custom-std
         // bitcode reliably. Keep this override local to the Forma build.
         '--config', 'profile.release.lto=false',
-        ...formaPatchArgs(FORMA_STD_TOOLCHAIN),
-        '--features', UUTILS_COMMANDS.join(','),
+                '--features', UUTILS_COMMANDS.join(','),
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         // std 内嵌 backtrace 的 gimli 符号化路径需要 object/addr2line；开 backtrace feature 一并构建（纯构建配置）
         '-Zbuild-std-features=compiler-builtins-mem',
@@ -279,8 +285,8 @@ function buildUutils() {
             // needs the restricted_std feature gate. Third-party crates can't
             // declare it, so enable it globally for this target build.
             RUSTFLAGS: process.env.RUSTFLAGS
-                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" -C link-arg=-pie'
-                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" -C link-arg=-pie',
+                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" -C link-arg=-pie -Z force-unstable-if-unmarked'
+                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" -C link-arg=-pie -Z force-unstable-if-unmarked',
             CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: UUTILS_TARGET_DIR,
         },
@@ -298,8 +304,7 @@ function buildFormaStdPackages(packages) {
         // std 内嵌 backtrace 的 gimli 符号化路径需要 object/addr2line；开 backtrace feature 一并构建（纯构建配置）
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
-        ...formaPatchArgs(FORMA_STD_TOOLCHAIN),
-    ];
+            ];
     for (const name of selected) args.push('-p', name);
     sh(FORMA_STD_TOOLCHAIN.cargo, args, {
         cwd: USER_DIR,
@@ -314,8 +319,8 @@ function buildFormaStdPackages(packages) {
             // build-std 的 std 内嵌 backtrace：backtrace_in_libstd 必须显式传入，
             // 否则 gimli 符号化路径被打开且引不到 object/addr2line（std build.rs 在此构建下不执行）。
             RUSTFLAGS: process.env.RUSTFLAGS
-                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie'
-                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie',
+                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked'
+                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked',
             CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..'),
         },
@@ -383,8 +388,7 @@ function buildDynamicTests() {
             FORMA_STD_TOOLCHAIN ||= prepareToolchain();
             env.RUSTC = FORMA_STD_TOOLCHAIN.rustc;
             env.CARGO_TARGET_DIR = path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..');
-            args.push(...formaPatchArgs(FORMA_STD_TOOLCHAIN));
-            sh(FORMA_STD_TOOLCHAIN.cargo, args, { cwd: path.join(ROOT, project.cwd), env });
+                        sh(FORMA_STD_TOOLCHAIN.cargo, args, { cwd: path.join(ROOT, project.cwd), env });
         } else {
             sh('cargo', args, { cwd: path.join(ROOT, project.cwd), env });
         }
@@ -503,7 +507,14 @@ function packDisk({ skipUutils = false } = {}) {
     try {
         sh('node', args, { cwd: ROOT });
         requireFile(staging, 'staged disk image');
-        fs.renameSync(staging, DISK);
+        try {
+            fs.renameSync(staging, DISK);
+        } catch (renameError) {
+            // Windows/NTFS 偶尔拒绝原地改名（句柄未释放或扫描锁），
+            // 回退为逐块复制，保证构建收尾不被瞬时锁破坏。
+            fs.copyFileSync(staging, DISK);
+            removeFile(staging);
+        }
     } catch (error) {
         removeFile(staging);
         throw error;

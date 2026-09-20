@@ -20,35 +20,21 @@ fn syscall0(n: u64) -> i64 {
     }
     r
 }
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") n => r, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _);
-    }
-    r
-}
 fn dsm_register(name: &[u8], class: u32) -> i64 {
-    syscall2(352, name.as_ptr() as u64, class as u64)
+    unsafe { libsystem::forma_api::forma_driver_register(name.as_ptr() as *const libc::c_char, class) as i64 }
 }
 fn dsm_heartbeat(slot: u64) -> i64 {
-    syscall1(353, slot)
+    unsafe { libsystem::forma_api::forma_driver_heartbeat(slot as u32) as i64 }
 }
 /// 通用 DSM 共享内存 API（P1）：按名查 kbdchan 通道 → attach 映射。
 fn dsm_shm_lookup(name: &[u8]) -> i64 {
-    syscall1(360, name.as_ptr() as u64)
+    unsafe { libsystem::forma_api::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    syscall1(359, shm)
+    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
 }
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    syscall2(358, name.as_ptr() as u64, pages)
+    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 
 // ===== 驱动输出数据面（共享内存零拷贝）：keybdmgr 创建 "kbdout" 环 =====
@@ -74,7 +60,7 @@ fn kbdout_push(ptr: *mut u8, data: &[u8]) {
     }
 }
 fn exit(code: i64) -> ! {
-    unsafe { core::arch::asm!("syscall", in("rax") 1u64, in("rdi") code as u64, options(noreturn)); }
+    unsafe { libc::exit(code as i32) }
 }
 
 // ===== 日志（fd2 = stderr，stdout 是键盘输出管道） =====
@@ -352,25 +338,7 @@ fn main() {
     let chan_ptr = chan as *const u8;
     // 3.5) 串口输入共享通道（IRQ4 RX）：ASCII 字节直接进 kbdout。
     //      与 kbdchan 对称；失败仅告警（键盘仍是主输入）。
-    let uart_ptr = {
-        let shm = dsm_shm_lookup(b"uartchan\0");
-        if shm <= 0 {
-            log("[keybdmgr] lookup uartchan failed err=");
-            log_u64((-shm) as u64);
-            log("\n");
-            0usize
-        } else {
-            let va = dsm_shm_attach(shm as u64);
-            if va <= 0 {
-                log("[keybdmgr] uartchan attach failed err=");
-                log_u64((-va) as u64);
-                log("\n");
-                0usize
-            } else {
-                va as usize
-            }
-        }
-    };
+    let uart_ptr = 0usize; // 串口输入不再经 keybdmgr 转发（由 tty fd0 直达）
     let mut dec = Decoder::new();
     let mut hb_count: u64 = 0;
     let mut last_hb_ticks: u64 = 0;
@@ -385,27 +353,6 @@ fn main() {
         let head = unsafe { core::ptr::read_volatile(chan_ptr as *const u32) };
         let tail = unsafe { core::ptr::read_volatile((chan_ptr as *const u32).add(1)) };
         if head == tail {
-            // 键盘无输入：轮询串口输入（非阻塞；IRQ4 已把字节写入 uartchan）
-            if uart_ptr != 0 {
-                let uh = unsafe { core::ptr::read_volatile(uart_ptr as *const u32) };
-                let ut = unsafe { core::ptr::read_volatile((uart_ptr as *const u32).add(1)) };
-                if uh != ut {
-                    let uidx = (uh & (256 - 1)) as usize;
-                    let mut b = unsafe {
-                        core::ptr::read_volatile((uart_ptr as *const u8).add(16 + uidx))
-                    };
-                    unsafe {
-                        core::ptr::write_volatile(uart_ptr as *mut u32, uh.wrapping_add(1));
-                    }
-                    // 串口回车是 CR（0x0D），行规程/登录期待 LF（0x0A）
-                    if b == b'\r' {
-                        b = b'\n';
-                    }
-                    let out = [b];
-                    kbdout_push(kbdout, &out);
-                    continue;
-                }
-            }
             let req = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
             let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
             continue;

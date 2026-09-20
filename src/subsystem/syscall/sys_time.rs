@@ -32,7 +32,7 @@ pub(super) fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> i32 {
         return EFAULT;
     }
     let total_ns = crate::time::now_ns();
-    // P6: 閸楁洝鐨熺痪宕囶潡鐠?TSC(now_ns),娑撳秴鍟€閻?PIT tick 缁鐭戞惔锔藉腹缁犳ぜ鈧?
+    // P6: 单调纳秒??TSC(now_ns),不再??PIT tick 粗粒度推算 ??
     let seconds = match clock_id {
         // CLOCK_REALTIME: RTC calendar time with PIT-derived subsecond precision.
         0 => realtime_seconds(),
@@ -73,20 +73,20 @@ pub(super) fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> i32 {
     }
 
     let total = (sec as u64).saturating_mul(NSEC_PER_SEC) + nsec as u64;
-    // P3.5: 閻紕婀㈤弨閫涜礋閵嗗苯鐣鹃弮璺烘珤閸?+ 鐠佲晛鍤?CPU閵嗗稄绱濇稉宥呭晙韫囨瑧鐡?spin_loop 閻懷勭壋閵?    // P6: deadline 娑撳搫宕熺拫鍐捈缁?TSC),娑?tick_ap() 閻?pop_due(now_ns) 鐎靛綊缍堥妴?
+    // P3.5: 睡眠改为「定时器??+ 让 ??CPU」，不再忙 ??spin_loop 烧核??    // P6: deadline 为单调纳??TSC),??tick_ap() ??pop_due(now_ns) 对齐 ?
     if total == 0 {
         return 0;
     }
     sleep_until_deadline(crate::time::now_ns().saturating_add(total), rem_ptr)
 }
 
-/// P6-1b: hrtimer 閻劍鍩涢幀浣瑰复閸?閳ユ柡鈧?clock_nanosleep閵?/// a=clock_id(娴?CLOCK_MONOTONIC=1), b=flags(0 閻╃顕?/ 1 TIMER_ABSTIME),
-/// c=req timespec, d=rem timespec閵?/// 缂佹繂顕Ο鈥崇础閿涙瓰eadline 閻╁瓨甯撮崣?req 閻ㄥ嫬宕熺拫鍐捈缁夋帒鈧》绱欐稉?clock_gettime(MONOTONIC) 閸氬本绨?TSC閿涘绱?
+/// P6-1b: hrtimer 用户态接??— ??clock_nanosleep??/// a=clock_id(??CLOCK_MONOTONIC=1), b=flags(0 相 ??/ 1 TIMER_ABSTIME),
+/// c=req timespec, d=rem timespec??/// 绝对模式：deadline 直接 ?req 的单调纳秒值（ ?clock_gettime(MONOTONIC) 同 ??TSC） ??
 pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_ptr: u64) -> i32 {
-/// 闂婃娊顣?鐎圭偞妞傜痪璺ㄢ柤閸欘垳鏁ら妴瀹痮w + 閸涖劍婀￠妴宥堫吀缁犳ぞ绗呮稉鈧▎锛勭卜鐎?deadline閿涘矂浼╅崗宥嗙磽缁夎崵鐤粔顖樷偓?
+/// 音 ??实时线程可用「now + 周期」计算下一次绝??deadline，避免漂移累积 ?
     if clock_id != 1 {
         return EINVAL;
-        // 閸欘亜鐤勯悳?CLOCK_MONOTONIC閿涙被EALTIME 缂佹繂顕幑銏㈢暬娓氭繆绂?RTC 閺嶁剝妞傞敍灞炬畯娑撳秵鏁幐浣碘偓?
+        // 只实 ?CLOCK_MONOTONIC；REALTIME 绝对换算依 ??RTC 校时，暂不支持 ?
     }
     if flags > 1 {
         return EINVAL;
@@ -111,7 +111,7 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
     }
     let total = (sec as u64).saturating_mul(NSEC_PER_SEC) + nsec as u64;
     let deadline = if flags == 1 {
-        total // TIMER_ABSTIME閿涙艾宕熺拫鍐╂闁界喍绗傞惃鍕卜鐎佃鍩呭銏㈠仯
+        total // TIMER_ABSTIME：单调时钟上的绝对截止点
     } else {
         crate::time::now_ns().saturating_add(total)
     };
@@ -122,7 +122,7 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
 }
 
 pub(super) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
-/// 鐎规碍妞傞崳銊ョ垻閻紕婀㈤崗顒€鍙＄捄顖氱窞閿涙氨鐤?sleep_until + Blocked閿涘本鏁為崘灞界暰閺冭泛娅掗崼鍡礉鐠佲晛鍤?CPU閵?/// 閸掔増婀￠悽?tick_ap() 娴犲骸鐖㈠鐟板毉閸炪倝鍟嬮敍娑欐￥娣団€冲娇娑擃厽鏌囬敍瀹篹m 閹帒鍟?0閵?
+/// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
     let slot = current_proc_slot();
     let tid = sched::current_tid();
     let pid = sched::current_pid();
@@ -134,11 +134,11 @@ pub(super) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
         thread.sleep_until = deadline;
         thread.state = process::ThreadState::Blocked;
         crate::timer::add(deadline, pid, tid);
-        // 鐎规碍妞傞崳銊ョ垻閿涘潤evel 3閿涘婀潻娑氣柤鐞涖劑鏀ｉ敍鍧檈vel 2閿涘鍞村▔銊ュ斀閿涙岸鏀ｆ惔?2閳? 閸氬牊纭堕妴?        // 閸氬矂鏀ｉ崘鍛暚閹存劕褰查柆鍨帳閵嗗leep_until 瀹歌尙鐤嗘担鍡楃垻閺冪姵娼惄顔衡偓宥囨畱娑撱垹銇戦崬銈夊晪缁愭褰涢妴?
+        // 定时器堆（level 3）在进程表锁（level 2）内注册：锁 ?2?? 合法 ?        // 同锁内完成可避免「sleep_until 已置但堆无条目」的丢失唤醒窗口 ?
     }
-    // 鐠囬攱鐪伴柌宥堢殶鎼达讣绱版潻鏂挎礀鐠侯垰绶為敍鍧眗ap stub閿涘濡搁張顒傚殠缁嬪鍨忕挧甯幢閸掔増婀￠悽?tick_ap()
+    // 请求重调度：返回路径（trap stub）把本线程切走；到期 ?tick_ap()
     crate::sched::schedule();
-    // 娴犲骸鐣鹃弮璺烘珤閸棗鑴婇崙鍝勮嫙閸炪倝鍟嬮妴淇縧eep 閺堫亣顫︽穱鈥冲娇娑擃厽鏌囬敍瀹篹m 閹帊璐?0閵?
+    // 从定时器堆弹出并唤醒。sleep 未被信号中断，rem 恒 ??0??
     if rem_ptr != 0 {
         if check_user_ptr(rem_ptr, 16).is_err() {
             return EFAULT;
@@ -154,10 +154,10 @@ pub(super) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// P2: timerfd閿涘牆鐣鹃弮璺烘珤閺傚洣娆㈤幓蹇氬牚缁楋讣绱氶垾鏂衡偓鏂剧皑娴犺泛鎯婇悳顖氱唨鎼囱佲偓?// new/old/curr 閸у洣璐?16 鐎涙濡?{it_interval: u64, it_value: u64}閿涘牏鎾肩粔鎺炵礆閵?// -----------------------------------------------------------------------
+// P2: timerfd（定时器文件描述符）——事件循环基座 ?// new/old/curr 均 ??16 字 ??{it_interval: u64, it_value: u64}（纳秒）??// -----------------------------------------------------------------------
 
 pub(super) fn sys_timerfd_create(clock_id: u32, flags: u32) -> i32 {
-/// timerfd_create(clock_id, flags)閿涙艾鍨卞?timerfd閿涘矁绻戦崶?fd閵?
+/// timerfd_create(clock_id, flags)：创 ?timerfd，返 ?fd??
     let pid = crate::sched::current_pid();
     let idx = match crate::timerfd::timerfd_create(pid, clock_id, flags) {
         Ok(i) => i,
@@ -183,14 +183,14 @@ pub(super) fn sys_timerfd_create(clock_id: u32, flags: u32) -> i32 {
 }
 
 pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u64) -> i32 {
-/// timerfd_settime(fd, flags, new_ptr, old_ptr)閿涙瓫rm/disarm閵?/// flags 娴?0 = TFD_TIMER_ABSTIME閿涘牏绮风€电懓宕熺拫鍐╁焻濮濄垻鍋ｉ敍澶堚偓?
+/// timerfd_settime(fd, flags, new_ptr, old_ptr)：arm/disarm??/// flags ??0 = TFD_TIMER_ABSTIME（绝对单调截止点） ?
     let slot = current_proc_slot();
     let entry = fd_entry(slot, fd as usize);
     let process::CapObject::TimerFd(idx) = entry.object else {
         return if entry.is_free() { EBADF } else { EINVAL };
     };
     let mut kv = [0u8; 32];
-    // POSIX itimerspec閿涙it_interval, it_value}閿涘苯鎮囨稉?{tv_sec: i64, tv_nsec: i64}閵?    // 缁惧磭顫?= sec*1e9 + nsec閿涘牐绀?nsec 閹稿鈧喍缍呯拠顓濈疅閸欐牗顒滈敍澶堚偓?
+    // POSIX itimerspec：{it_interval, it_value}，各 ?{tv_sec: i64, tv_nsec: i64}??    // 纳 ??= sec*1e9 + nsec（ ??nsec 按借位语义取正） ?
     if check_user_ptr(new_ptr, 32).is_err() {
         return EFAULT;
     }
@@ -232,7 +232,7 @@ pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u6
 }
 
 pub(super) fn sys_timerfd_gettime(fd: u32, curr_ptr: u64) -> i32 {
-/// timerfd_gettime(fd, curr_ptr)閿涙俺绻戦崶?{it_interval, it_value(閸撯晙缍戠痪宕囶潡)}閵?
+/// timerfd_gettime(fd, curr_ptr)：返 ?{it_interval, it_value(剩余纳秒)}??
     let slot = current_proc_slot();
     let entry = fd_entry(slot, fd as usize);
     let process::CapObject::TimerFd(idx) = entry.object else {

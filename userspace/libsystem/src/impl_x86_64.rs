@@ -1,4 +1,4 @@
-﻿// forma-libc/src/x86_64.rs — FormaOS x86_64 syscall implementations
+// forma-libc/src/x86_64.rs — FormaOS x86_64 syscall implementations
 //
 // Syscall ABI (System-V x86_64):
 //   rax = syscall number
@@ -227,6 +227,59 @@ pub unsafe extern "C" fn open(path: *const c_char, flag: c_int, _: ...) -> c_int
         let ret = unsafe { syscall3(SYS_open, path as u64, flag as u64, mode) as c_int };
         if ret < 0 { posix_error(-ret) } else { ret }
     }
+}
+
+// ---- 64-bit off_t 别名（Linux gnu ABI：x86_64 上 *64 ≡ 非 *64）----
+// Rust std（os=forma, env=gnu）按 Linux gnu 分支调用 open64/fstat64/lseek64 等，
+// 这些符号必须由运行期库提供；语义与现有 64 位实现完全一致，直接委托。
+#[no_mangle]
+pub unsafe extern "C" fn open64(path: *const c_char, flag: c_int, _: ...) -> c_int {
+    open(path, flag)
+}
+#[no_mangle]
+pub unsafe extern "C" fn openat64(dirfd: c_int, path: *const c_char, flag: c_int, _: ...) -> c_int {
+    openat(dirfd, path, flag)
+}
+#[no_mangle]
+pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, _: ...) -> c_int {
+    fcntl(fd, cmd)
+}
+#[no_mangle]
+pub extern "C" fn lseek64(fd: c_int, offset: off_t, whence: c_int) -> off_t {
+    lseek(fd, offset, whence)
+}
+#[no_mangle]
+pub extern "C" fn stat64(path: *const c_char, buf: *mut stat) -> c_int {
+    stat(path, buf)
+}
+#[no_mangle]
+pub extern "C" fn fstat64(fd: c_int, buf: *mut stat) -> c_int {
+    fstat(fd, buf)
+}
+#[no_mangle]
+pub extern "C" fn lstat64(path: *const c_char, buf: *mut stat) -> c_int {
+    lstat(path, buf)
+}
+#[no_mangle]
+pub extern "C" fn pread64(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t {
+    pread(fd, buf, count, offset)
+}
+#[no_mangle]
+pub extern "C" fn pwrite64(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t {
+    pwrite(fd, buf, count, offset)
+}
+#[no_mangle]
+pub extern "C" fn mmap64(addr: *mut c_void, length: size_t, prot: c_int, flags: c_int,
+    fd: c_int, offset: off_t) -> *mut c_void {
+    mmap(addr, length, prot, flags, fd, offset)
+}
+#[no_mangle]
+pub extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
+    ftruncate(fd, length)
+}
+#[no_mangle]
+pub extern "C" fn truncate64(path: *const c_char, length: off_t) -> c_int {
+    truncate(path, length)
 }
 
 /// 解析 "/dev/pts/N"（POSIX 兼容层专用：纯十进制、无多余路径段）。
@@ -2336,6 +2389,13 @@ pub extern "C" fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_u
     unsafe { syscall3(SYS_forma_pty_alloc, path as u64, max_len as u64, flags as u64) as c_int }
 }
 
+/// FormaOS console：将字节流渲染到内核 text console（GPU framebuffer）。
+/// tty 服务用它把终端输出镜像到显示设备。
+#[no_mangle]
+pub extern "C" fn forma_console_write(buf: *const u8, len: usize) -> isize {
+    unsafe { syscall2(SYS_forma_console_write, buf as u64, len as u64) as isize }
+}
+
 /// FormaOS pty：查询全部槽位状态到 buf（每槽 20B）。
 #[no_mangle]
 pub extern "C" fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int {
@@ -2361,6 +2421,42 @@ pub extern "C" fn forma_driver_heartbeat(slot: c_uint) -> c_int {
 pub extern "C" fn forma_driver_set_state(slot: c_uint, state: c_uint) -> c_int {
     unsafe { syscall2(SYS_forma_driver_set_state, slot as u64, state as u64) as c_int }
 }
+/// FormaOS 设备层：枚举内核设备表（syscall 351）。
+#[no_mangle]
+pub extern "C" fn forma_devlist(buf: *mut u8, max: usize) -> i64 {
+    unsafe { syscall2(SYS_forma_devlist, buf as u64, max as u64) as i64 }
+}
+
+/// FormaOS 设备层：读取设备事件队列（syscall 354）。
+#[no_mangle]
+pub extern "C" fn forma_events(buf: *mut u8, max: usize) -> i64 {
+    unsafe { syscall2(SYS_forma_events, buf as u64, max as u64) as i64 }
+}
+
+/// FormaOS 设备层：查询驱动心跳年龄（syscall 355）。
+#[no_mangle]
+pub extern "C" fn forma_hb_age(slot: u32) -> i64 {
+    unsafe { syscall1(SYS_forma_hb_age, slot as u64) as i64 }
+}
+
+/// FormaOS DSM：按名创建共享内存段（syscall 358）。
+#[no_mangle]
+pub extern "C" fn forma_shm_create(name: *const c_char, pages: u64) -> i64 {
+    unsafe { syscall2(SYS_forma_shm_create, name as u64, pages) as i64 }
+}
+
+/// FormaOS 服务：服务注册（syscall 361）。
+#[no_mangle]
+pub extern "C" fn forma_svc_register(which: u64, shm: u64) -> i64 {
+    unsafe { syscall2(SYS_forma_svc_register, which, shm) as i64 }
+}
+
+/// FormaOS 服务：服务查询（syscall 362）。
+#[no_mangle]
+pub extern "C" fn forma_svc_query(which: u64) -> i64 {
+    unsafe { syscall1(SYS_forma_svc_query, which) as i64 }
+}
+
 
 #[no_mangle]
 pub extern "C" fn setsid() -> pid_t {
@@ -2490,4 +2586,197 @@ pub extern "C" fn forma_mmap(len: usize) -> i64 {
 #[no_mangle]
 pub extern "C" fn forma_swapout() -> i32 {
     unsafe { syscall1(350, 0) as i32 }
+}
+// ===== forma IPC 原语封装（320-348）、ptrace(101)、sigrestorer(150)、sched(143-145) =====
+
+/// forma_port_create — 创建 IPC 端口（rt_class 实时类）。
+#[no_mangle]
+pub extern "C" fn forma_port_create(rt_class: u32) -> i64 {
+    unsafe { syscall1(SYS_forma_port_create, rt_class as u64) }
+}
+
+/// forma_port_send — 发送消息（可携带权能）。
+#[no_mangle]
+pub extern "C" fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64 {
+    unsafe { syscall5(SYS_forma_port_send, cap as u64, msg as u64, msg_len as u64, caps as u64, caps_len as u64) }
+}
+
+/// forma_port_recv — 阻塞接收消息（可接收权能）。
+#[no_mangle]
+pub extern "C" fn forma_port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64 {
+    unsafe { syscall5(SYS_forma_port_recv, cap as u64, buf as u64, buf_len as u64, caps as u64, caps_len as u64) }
+}
+
+/// forma_port_tryrecv — 非阻塞接收（无消息返回 -EAGAIN）。
+#[no_mangle]
+pub extern "C" fn forma_port_tryrecv(cap: i64, buf: *mut u8, buf_len: usize) -> i64 {
+    unsafe { syscall3(SYS_forma_port_tryrecv, cap as u64, buf as u64, buf_len as u64) }
+}
+
+/// forma_port_setopt — 端口选项。
+#[no_mangle]
+pub extern "C" fn forma_port_setopt(cap: i64, opt: u32) -> i64 {
+    unsafe { syscall2(SYS_forma_port_setopt, cap as u64, opt as u64) }
+}
+
+/// forma_port_accept — 接受连接。
+#[no_mangle]
+pub extern "C" fn forma_port_accept(cap: i64, out_ptr: u64) -> i64 {
+    unsafe { syscall2(SYS_forma_port_accept, cap as u64, out_ptr) }
+}
+
+/// forma_port_poll — 查询端口就绪。
+#[no_mangle]
+pub extern "C" fn forma_port_poll(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_port_poll, cap as u64) }
+}
+
+/// forma_sig_create — 创建信号量（init 初始计数）。
+#[no_mangle]
+pub extern "C" fn forma_sig_create(init: u32) -> i64 {
+    unsafe { syscall1(SYS_forma_signal_create, init as u64) }
+}
+
+/// forma_sig_post — 信号量 V 操作。
+#[no_mangle]
+pub extern "C" fn forma_sig_post(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_signal_post, cap as u64) }
+}
+
+/// forma_sig_trywait — 信号量 P 操作（非阻塞）。
+#[no_mangle]
+pub extern "C" fn forma_sig_trywait(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_signal_trywait, cap as u64) }
+}
+
+/// forma_ipc_shm_create — 创建 IPC 共享内存对象（size 字节）。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_create(size: usize) -> i64 {
+    unsafe { syscall1(SYS_forma_shm_create_ipc, size as u64) }
+}
+
+/// forma_ipc_shm_map — 映射 IPC 共享内存。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_map(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_shm_map, cap as u64) }
+}
+
+/// forma_ipc_shm_unmap — 解除映射。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_unmap(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_shm_unmap, cap as u64) }
+}
+
+/// forma_ipc_shm_get_attrs — 查询共享内存属性。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_get_attrs(cap: i64, out: *mut u8) -> i64 {
+    unsafe { syscall2(SYS_forma_shm_get_attrs, cap as u64, out as u64) }
+}
+
+/// forma_ipc_shm_create_ex — 创建共享内存（带属性）。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_create_ex(size: usize, attrs: u32) -> i64 {
+    unsafe { syscall2(SYS_forma_shm_create_ex, size as u64, attrs as u64) }
+}
+
+/// forma_ipc_shm_attrs_ex — 查询扩展属性。
+#[no_mangle]
+pub extern "C" fn forma_ipc_shm_attrs_ex(cap: i64, out: *mut u8) -> i64 {
+    unsafe { syscall2(SYS_forma_shm_attrs_ex, cap as u64, out as u64) }
+}
+
+/// forma_ns_create — 创建命名空间（name 指针或 NULL 匿名）。
+#[no_mangle]
+pub extern "C" fn forma_ns_create(name: *const u8) -> i64 {
+    unsafe { syscall1(SYS_forma_ns_create, name as u64) }
+}
+
+/// forma_ns_register — 在命名空间注册端口。
+#[no_mangle]
+pub extern "C" fn forma_ns_register(ns: i64, port_cap: i64) -> i64 {
+    unsafe { syscall2(SYS_forma_ns_register, ns as u64, port_cap as u64) }
+}
+
+/// forma_ns_lookup — 按名查找端口。
+#[no_mangle]
+pub extern "C" fn forma_ns_lookup(name: *const u8, out_cap: *mut u32) -> i64 {
+    unsafe { syscall2(SYS_forma_ns_lookup, name as u64, out_cap as u64) }
+}
+
+/// forma_ns_list — 枚举命名空间条目。
+#[no_mangle]
+pub extern "C" fn forma_ns_list(buf: *mut u8, len: usize) -> i64 {
+    unsafe { syscall2(SYS_forma_ns_list, buf as u64, len as u64) }
+}
+
+/// forma_ns_unregister — 注销命名空间。
+#[no_mangle]
+pub extern "C" fn forma_ns_unregister(ns_cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_ns_unregister, ns_cap as u64) }
+}
+
+/// forma_ns_register_named — 在指定命名空间内按名注册端口。
+#[no_mangle]
+pub extern "C" fn forma_ns_register_named(ns: i64, name: *const u8, port: i64) -> i64 {
+    unsafe { syscall3(SYS_forma_ns_register_n, ns as u64, name as u64, port as u64) }
+}
+
+/// forma_ns_lookup_in — 在指定命名空间内按名查找。
+#[no_mangle]
+pub extern "C" fn forma_ns_lookup_in(ns: i64, name: *const u8, out: *mut u32) -> i64 {
+    unsafe { syscall3(SYS_forma_ns_lookup_in, ns as u64, name as u64, out as u64) }
+}
+
+/// forma_cap_close — 关闭权能。
+#[no_mangle]
+pub extern "C" fn forma_cap_close(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_cap_close, cap as u64) }
+}
+
+/// forma_cap_clone — 复制权能。
+#[no_mangle]
+pub extern "C" fn forma_cap_clone(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_cap_clone, cap as u64) }
+}
+
+/// forma_cap_get_type — 查询权能类型。
+#[no_mangle]
+pub extern "C" fn forma_cap_get_type(cap: i64) -> i64 {
+    unsafe { syscall1(SYS_forma_cap_get_type, cap as u64) }
+}
+
+/// forma_cap_clone_rights — 按权限集复制权能。
+#[no_mangle]
+pub extern "C" fn forma_cap_clone_rights(cap: i64, rights: u32) -> i64 {
+    unsafe { syscall2(SYS_forma_cap_clone_r, cap as u64, rights as u64) }
+}
+
+/// forma_ptrace — 进程跟踪原语。
+#[no_mangle]
+pub extern "C" fn forma_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
+    unsafe { syscall4(SYS_forma_ptrace, request, pid, addr, data) }
+}
+
+/// forma_sigrestorer — 注册信号恢复蹦床。
+#[no_mangle]
+pub extern "C" fn forma_sigrestorer(addr: u64) -> i32 {
+    unsafe { syscall1(SYS_forma_sigrestorer, addr) as i32 }
+}
+
+/// sched_setscheduler — 设置调度策略与优先级（POSIX sched_param 首字段即优先级）。
+#[no_mangle]
+pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const c_int) -> c_int {
+    unsafe { syscall3(SYS_forma_sched_setscheduler, pid as u64, policy as u64, param as u64) as c_int }
+}
+
+/// sched_getscheduler — 查询调度策略。
+#[no_mangle]
+pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
+    unsafe { syscall1(SYS_forma_sched_getscheduler, pid as u64) as c_int }
+}
+
+/// sched_getparam — 查询调度参数。
+#[no_mangle]
+pub extern "C" fn sched_getparam(pid: c_int, param: *mut c_int) -> c_int {
+    unsafe { syscall2(SYS_forma_sched_getparam, pid as u64, param as u64) as c_int }
 }

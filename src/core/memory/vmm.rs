@@ -48,9 +48,9 @@ pub(super) const PTE_COW: u64 = 1 << 9;
 pub(super) const PTE_KSHARED: u64 = 1 << 10;
 
 // -----------------------------------------------------------------------
-// VMA 闁告牗妞藉Λ璺ㄦ媼閺夎法绉块柨娑樻綈emand paging 闁汇劌瀚▍鍕箯閻旈攱鍕鹃柛褉鍋撻柛蹇撳暞閺嗙喖骞戦鍡欑
+// VMA 鍖洪棿璁板綍锛坉emand paging 鐨勮櫄鎷熷湴鍧€鍏冩暟鎹級
 //
-// 闁告牕鐏濋幃鏇㈠及閻樿尙娈搁柨娑樻桨map / exec 闁告帗绻傞～鎰板冀閸剛绀嗛柛娆樹簽濞呫儳鎷嬮幏灞剧彄闁归鍠庣亸顖炴⒒閺夋垼瀚欑€点倖妞介妴澶屾偘閵娧勭獥鐟滅増娲栭惇浼存晬瀹€鈧晶鍧楁偠閸℃濮?
+// 鍖垮悕鏄犲皠锛坢map / exec 鍒濆鏍堬級鍙櫥璁拌櫄鎷熷尯闂村苟寤洪〉琛ㄧ洰褰曞眰锛岀墿鐞嗗 ??
 // 鐎点倖鍎肩换婊堝礆娴兼惌娴曟繛鍠°値鍟忛梻鍌ゅ櫙缁辨瑧绱撳ú顏傗偓澶愭晬婢跺顦ч柛鎺戞閸樸倝濡存穱鍦 闁告帗顨夐妴鍐及?闁告繍浜欑花娲惞濮橆厼鐝柛锔芥緲濞煎啴宕ラ崼鐔恒€婇柕鍡曠劍濠€浣规媴閺囩喐缍€闂?
 // 闁汇劌瀚弫顔界▔閳ь剟寮堕崘銊㈡瀱闁挎稒顒ap 闁告劘灏欓悰濠偽涢埀顒€霉鐎ｃ劉鍋撴担鍝勭箒濡炪倕鐏氶崕濂稿箑瑜嶉崹搴ㄦ煀瀹ュ啠鍋撴担绋挎暥闁?copy 闁稿繑绮岀花鎶芥焾閼恒儳鍙€閻庣懓鍟ㄩ埀?// -----------------------------------------------------------------------
 pub const VMA_READ: u32 = 1;
@@ -60,9 +60,9 @@ pub const VMA_EXEC: u32 = 4;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VmaKind {
     Stack,
-    /// exec 闁告帗绻傞～鎰版偨閵婏箑鐓曢柡宥呯墳缁辨獖uard 濞戞柨顑勭粭鍌炴晬婢跺牃鍋?
+    /// exec 鍒濆鐢ㄦ埛鏍堬紙guard 涔嬩笂锛夈 ??
     Mmap,
-    // mmap 闁告牕鐏濋幃鏇㈠及閻樿尙娈?/ brk 闁割偄妫欐晶璺ㄤ沪閺囨ǚ鍋?
+    // mmap 鍖垮悕鏄犲 ??/ brk 鍫嗘墿灞曘 ??
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,7 +108,7 @@ pub fn vma_insert(vmas: &mut Vec<Vma>, vma: Vma) {
         .unwrap_or(vmas.len());
     let mut merged = vma;
     let mut idx = pos;
-    // 闁告碍鍨甸幃妤呭触閸繆瀚欓柨娑樼墕閹?kind+prot+shared+shm 闁汇劌瀚ù澶愭焽鐠囨彃闅橀梻鍌濇彧缁辨岸濡?
+    // 鍚戝悗鍚堝苟锛堝??kind+prot+shared+shm 鐨勭浉閭诲尯闂达級 ??
     while idx < vmas.len()
         && vmas[idx].base == merged.end
         && vmas[idx].kind == merged.kind
@@ -121,7 +121,7 @@ pub fn vma_insert(vmas: &mut Vec<Vma>, vma: Vma) {
     }
     vmas.splice(pos..idx, [merged]);
     if pos > 0 {
-    // 闁告碍鍨垫晶鐘诲触閸繆瀚欓柨娑樼墛閺屽﹪宕犲ú顏咃紵濞戞挸绨肩粭鍌涚▔閳ь剚绋夐鍕殬闂傚倸顕ù澶愭焽鐠佸磭鐟柛姘焷瀹告繈鏁嶆径鍫氬亾?
+    // 鍚戝墠鍚堝苟锛堟柊鍖洪棿涓庝笂涓€涓尯闂寸浉閭讳笖鍚岃川锛夈€?
         let prev = &mut vmas[pos - 1];
         if prev.kind == merged.kind
             && prev.prot == merged.prot
@@ -182,7 +182,7 @@ pub(super) static mut KERN_PD: Table = Table([0; 512]);
 pub(super) static mut PHYS_ROOT_PDPT: Table = Table([0; 512]);
 pub(super) static mut MMIO_PD: Table = Table([0; 512]);
 
-/// Global PCID counter. PCIDs 1闁?094 are used for user processes.
+/// Global PCID counter. PCIDs 1??094 are used for user processes.
 /// PCID 0 is reserved for the kernel and for any CR3 load that must flush TLB.
 /// PCID 4095 (0xFFF) is reserved by Intel.
 static PCID_COUNTER: AtomicU16 = AtomicU16::new(1);
@@ -254,7 +254,7 @@ pub fn cpu_has_smep() -> bool {
 /// 闁轰礁鐗婇悘澶愭晬濮橆剙鏁堕柡宥夋交缁辨PL<3闁挎稑顦版晶鐣屾偘鐏炶偐绉村ù婊冩捣閺併倝骞嬮悜濮愨偓澶愭晬閸?S=1闁挎稑顦卞▓鎴﹀箰閸ワ附濮㈤柡鍐╁劶琚濋柛?page fault闁?/// 闁烩晛鐡ㄧ敮鎾礂閾忣偄绔撮柕鍡楃灱閺併倝骞嬮柨瀣у亾?ROP/JOP 閻犲搫鍟块崺宀勬偨閵婏箑鐓曞纭呭吹閺嗏偓濞寸媴绲块悥婊堝Υ瀹ュ嫮顏辩紒顐ょ帛瑜颁線寮堕崘顔芥〃闁?///
 /// SMAP闁挎稑婀慠4.SMAP闁挎稑顦板▓蹇曠磽閹垮嫮绐楅柛鎰噺閻楁娊鎮介妸锕€鐓曢柟椋庢焿缁€澶屾崉椤栨氨绐炵紓?`phys_win` 缂佸鍋撻柣銈呯箲濡惭呬焊閸曨噮鍟忛梻?/// 闁挎稑鐗嗛妵澶愭倿閹壆婀查柛?SMAP闁挎稑顧€缁辨繃鎷呴崱鏇犵煗闁哄牆顦伴弳搴ㄦ倷閸︻厽绾柟鎭掑劥琚欑€殿喗娲滈弫銈夋偨閵婏箑鐓曢柟绋挎喘閹凤繝寮甸鍕伎闂佹彃绻愰鍝ユ媼閳藉懐骞㈢€殿喒鍋撻柛姘煎灠婢?
 pub fn enable_smep() {
-/// 闂傚洠鍋撻柛蹇撶墕閻ｎ剟骞嬮幇顒夊悁閻犱讲鈧疇瀚欑紓?copy 閻犱警鍨扮欢鐐哄礉?stac/clac闁靛棗鍊介～?docs/SYSTEM-HARDENING.md闁?
+/// 闇€鍏堝畬鎴愬璁″苟 ?copy 璺緞鍔?stac/clac銆傝 ?docs/SYSTEM-HARDENING.md??
     if !cpu_has_smep() {
         crate::err::degrade(
             crate::err::Code::SecSmepUnavail,
@@ -308,7 +308,7 @@ pub fn cpu_has_nx() -> bool {
 }
 
 pub fn enable_nxe() {
-/// 闁告凹鍨抽弫?EFER.NXE闁挎稑鐗撻妴澶嬬▔瀹ュ懎璁查柟绗涘棭鏀藉ù锝呯▌缁辨岸濡撮崒姘暥闁哄秴鎲℃晶宥夊嫉婢跺本鏆忛柟瀵稿厴閵嗗鏁嶉崼鐔哄灲/闁?闁轰胶澧楀畵渚€鏁嶆径瀣灱 PTE_NX闁?/// 闁告瑯浜濆﹢浣圭閿濆洨鍨虫繛鍫ユ涧瑜版煡骞嶈椤㈡垿鏁嶅Ч顤朥 濞戞挸绉甸弫顕€骞愭担绋跨仧濞戞挸锕ユ慨銈夌嵁閸撲焦鍩涚紓渚囧弿缁辨瑦銇勯崗鍝ョ煗闁告瑯鍨辨晶鐣屾偘瀹€瀣閻忕偟鍋ゅ椋庣棯瑜濈槐姘跺Υ?
+/// 鍚 ?EFER.NXE锛堥〉涓嶅彲鎵ц浣嶏級銆傚唴鏍告墍鏈夌敤鎴烽〉锛堟爤/??鏁版嵁锛夋爣 PTE_NX??/// 鍙湁浠ｇ爜娈靛彲鎵ц锛汣PU 涓嶆敮鎸佸垯涓婃姤骞剁户缁紙椤典粛鍙墽琛岋紝灞為檷绾э級銆?
     if !cpu_has_nx() {
         crate::err::degrade(
             crate::err::Code::SecNxUnavail,
@@ -323,9 +323,9 @@ pub fn enable_nxe() {
     crate::dmesg::log(crate::dmesg::LOG_INFO, "nx: EFER.NXE enabled");
 }
 
-/// SMAP 闁煎疇妫勬慨蹇撐涢埀顒€霉鐎ｂ晝鐟㈤柛鎰－閻°儵鏁嶉崷?-4闁挎稑顦埀?///
+/// SMAP 鑳藉姏妫€娴嬩笌鍐崇瓥锛 ?-4锛夈 ?///
 pub fn detect_smap() {
-/// 濞戞挸绉跺ú鍧楀箳閵夈儲鍎欓柣銏╃厜缁变即宕橀崨顔惧濞寸姴绉撮悺銊╁捶閵婏附娈犻柣鎰贡濞插潡骞掗妷銊愭帒顕ｉ弴鐘虫殢闁活潿鍔嶉崺娑㈠箰閸ヮ剚瀚涢柨娑樼墛濠€顓㈠礂閵娾晛娅ら悗瀛ゃ値鍚€闁挎稑顧€缁辨繄鎷归崫銉ュЁ鐎殿喒鍋撻柛?/// 濞村吋鑹惧﹢顏堝礃閸涱喚澹嬮柟顑挎祰椤旀牠姊婚鐐殢闁规潙鍢查崬瀵糕偓娑櫳戝?#PF闁靛棗鍊搁鍝ユ媼閳ュ磭鏆?copy 閻犱警鍨扮欢鐐烘晬閸х殞ac/clac 閻忓繋娴囬ˉ濠囨晬婢跺﹥鍊甸柨?/// 闁告劕绉垫晶锕€顕ｉ埀?CR4.SMAP闁?
+/// 涓嶇洿鎺ュ惎鐢細鍐呮牳浠嶅瓨鍦ㄦ暎鐐圭洿鎺ヨВ寮曠敤鐢ㄦ埛鎸囬拡锛堟湭鍏ㄩ噺瀹¤锛夛紝璐哥劧寮€ ?/// 浼氬湪鍐呮牳鎬佽闂敤鎴峰唴瀛樻 ?#PF銆傚璁″ ??copy 璺緞锛坰tac/clac 灏佽锛夊悗 ?/// 鍐嶆墦寮 ?CR4.SMAP??
     if !cpu_has_smap() {
         crate::err::degrade(
             crate::err::Code::SecSmapUnavail,
@@ -452,7 +452,7 @@ pub use access::{
 };
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
-    aperture_phys, init, init_pat, map_kernel_aperture, map_phys_pages, map_physical_range,
+    init, init_pat, map_phys_pages, map_physical_range,
     switch_kernel_pd, switch_pd,
 };
 pub use user::{
@@ -460,11 +460,11 @@ pub use user::{
     lazy_alloc_user_page, map_user_frame, map_user_huge_frame, map_user_pages,
     map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages,
 };
-pub use swap::{drop_slot, pool_stats, swap_in, swap_out_pass, PTE_SWAPPED};
+pub use swap::{drop_slot, swap_in, swap_out_pass, PTE_SWAPPED};
 
-/// 鐎殿喖鎼崺妤侇殗濡⒈浼傞柣妞绘櫇閹﹪寮伴悩鑼妤犵偞鍎肩换鎴﹀炊?PHYS_MAP_BASE+phys 闁汇劌瀚▍鍕箯閻旈攱鍕鹃柛褉鍋撻柕?/// 濞?phys_win 濞戞挸绉撮幃鎾绘晬鐏炶偐鐟濆ù锝堟硶閺併倖鎷?1 GiB identity 闊浂鍋呭畵搴ㄦ晬濮濄兙entity 濞寸姴鎳庡﹢?
+/// 寮哄埗楂樼鐗╃悊鏄犲皠骞惰繑鍥?PHYS_MAP_BASE+phys 鐨勮櫄鎷熷湴鍧€ ?/// ??phys_win 涓嶅悓锛屼笉浣跨敤 ??1 GiB identity 蹇嵎锛歩dentity 浠呭 ?
 pub fn phys_win_high(phys: PhysAddr) -> *mut u8 {
-/// CR3=闁告劕鎳忛悧铏亜娴ｅ啨鈧啴寮懜鍨畳闁轰礁鐗炵槐婵嬫嚀?service_fs 闁?rpc 闁革负鍔庨弫銈夊箣閻ゎ垳绠荤紒瀣儔閵嗗鎮伴妸銈囩憪濞戞挸顑嗛弸鍐箥瑜戦、鎴︽晬?/// identity 闁革附婢樺鍐╁濮橆剙鏅搁柛鎺嶅嵆閺佸﹦鎷犻鐐偓澶愬Υ閸屾粍鏆忛柟瀵稿厴閵嗗鎮?PML4[256] 濞戞挸楠搁崬鎾冀缁嬪灝褰欏ù婊庡亜閹挻绋夐埀顒€螞?/// 濡ゅ倹顭囬顒勫及閻樿尙娈搁柡宥嗗煀缁辨繈宕堕悩鎰佸妰濡ゅ倹顭囬顒勫及閻樿尙娈搁柛锔哄妺閹广垺鎷呴弴姘辩憪濞戞挸顑嗛弸鍐焾閽樺鏆旈柛蹇嬪妸閳?
+/// CR3=鍐呮牳椤佃〃鏃舵湁鏁堬紝鑰?service_fs ??rpc 鍦ㄧ敤鎴疯繘绋嬮〉琛ㄤ笂涓嬫枃鎵ц锛?/// identity 鍦板潃浼氬啓鍒伴敊璇〉銆傜敤鎴烽〉 ??PML4[256] 涓庡唴鏍稿叡浜悓涓€妫?/// 楂樼鏄犲皠鏍戯紝鍥犳楂樼鏄犲皠鍦ㄤ换浣曚笂涓嬫枃閮藉畨鍏ㄣ??
     let page = phys & !(PAGE_SIZE as u64 - 1);
     kernel::ensure_phys_mapping(page);
     (PHYS_MAP_BASE + phys) as *mut u8
@@ -487,10 +487,10 @@ pub fn map_mmio_2m(phys: u64) -> *mut u8 {
 // -----------------------------------------------------------------------
 // 闁哄倸娲ｅ▎?MAP_SHARED 閻㈩垎鍛寸崜闁稿繐褰夐棅鈺冪磽閹惧磭鎽?
 //
-// 闁圭鍋撻柡鍫濐槹婵℃悂宕ョ仦鑲╊伇闁哄倸娲ｅ▎銏°亜閸偅衼閻忓繐瀚拹?MAP_SHARED 闁汇劌瀚换妯肩矙鐎ｎ亜褰欏ù婊庡亜閹挻绋夐埀顒勬偋閳哄啯鍊為悽顖嗗秶绀勯柛鎰懅濞叉寧娼忛幘鍛
-// 濞?COW闁挎稑顦埀顒€鍊瑰顖炴儎椤旇棄鐦柡鍫濐槸閹舵岸鎯冮崟顏嗩伇濞戞搩浜·鍌涘緞閺嵮呯┛闁汇埄鐓夌槐鐗堟交濞戞埃鏌?unmap 闁告瑯浜崳鎾绩閹规劗绠荤紒瀣儓閸ゆ粌顔忔潏鈺傜暠
+// 鎵€鏈夋妸鍚屼竴鏂囦欢椤垫槧灏勪 ?MAP_SHARED 鐨勮繘绋嬪叡浜悓涓€鐗╃悊甯э紙鍐欑洿杈撅紝
+// ??COW锛夈€傛潯鐩寔鏈夊抚鐨勪竴涓澶栧紩鐢細杩涚 ??unmap 鍙噴鏀捐繘绋嬭嚜宸辩殑
 // 鐎殿喗娲滈弫銈夋晬瀹€鈧槐锔锯偓娑櫭槐鈺呮偨閵娿倗绠介柣锝嗙懃閹舵岸鏁嶅畝鈧ú鍧楀礆閹峰矈鍤夊銈勭祷椤箓寮伴幆褏纭€闁告劖鐟ュú鏍嵁閼哥數顏搁梻鍕╁€戦埀顒€鍊诲杈ㄣ亜閸忓摜鐟愬☉鎾愁儐閺嬪啯绋夊鍫濆幋
-// 闁稿姘ㄩˉ鍡涙儎?IO闁挎稑鏈弲鐘诲棘閸ワ附顐介柛蹇撳綁闂娾晜銇勯棃娑欒含 mmap 闁哄啫鐖奸。鈺傜箙椤愩垹甯犻柨娑欑〒缁憋妇鈧稒眉缁楀菐濡宕欓柨娑樼墕椤旀劙鏌岃箛鏂垮К闁?// 闁归攱甯炵划鐑藉棘閻楀牊衼閻忓繐瀚哥槐婊禢OMEM 闁汇垼绮鹃惃鐔兼偨閵婏附鐓欓弶鐑嗗墲閻ρ囨晬婢舵稓绀夐柛鎰懃濞叉牠鎮芥潏顐ゆ闁活潿鍔嶉弻鐔兼晬閸х殧s_munmap 缂佹稑顧€缁?
+// 鍋氱鐩?IO锛屾晠鏂囦欢鍏变韩椤靛湪 mmap 鏃堕濉厖锛涚紦瀛樹笉娣樻卑锛堝閲忔弧??// 鎷掔粷鏂版槧灏勶紝ENOMEM 鐢辫皟鐢ㄦ柟杞瘧锛夛紝鍐欏洖鐢辫皟鐢ㄦ柟锛坰ys_munmap 绛夛??
 // 闁革负鍔岄幎姘跺矗椤忓嫬鈷栫紓鍌涙尭閻°劌顕ｉ弴鐘虫殢闁哄啫澧庣划?redoxfs 閻庣懓鏈崹姘跺Υ?// -----------------------------------------------------------------------
 const SHARED_FRAME_CACHE_ENTRIES: usize = 256;
 
@@ -510,7 +510,7 @@ static SHARED_FRAME_CACHE: SpinLock<[SharedFrameEntry; SHARED_FRAME_CACHE_ENTRIE
     SpinLock::new([EMPTY_SHARED_FRAME; SHARED_FRAME_CACHE_ENTRIES]);
 
 pub fn shared_file_frame_lookup(node: u64, page: u64) -> Option<PhysAddr> {
-/// 闁哄被鍎撮妤呭棘閸ワ附顐介柛蹇撳綁闂娾晝鏁缁憋妇鈧稒锕槐浼村川閹存帟鍘弶鈺傛煥濞叉牜鏁缁辨瑧鎷崘顏呮殢闁哄倻鎳撶花鏌ュ箮婵犲倻鏆婇柡鍕Т閻ㄧ姵娼诲☉顫偓澶屾偘閵娿儴瀚?inc_refcount闁挎稑顦埀?
+/// 鏌ヨ鏂囦欢鍏变韩甯х紦瀛橈細鍛戒腑杩斿洖甯э紙璋冪敤鏂瑰簲鎶婂畠鏄犲皠杩涢〉琛ㄥ ??inc_refcount锛夈 ?
     if node == 0 {
         return None;
     }
@@ -584,11 +584,11 @@ pub fn shared_file_frame_snapshot() -> Vec<(u64, u64, PhysAddr, crate::fs_driver
 }
 
 // -----------------------------------------------------------------------
-// 闁告牕鐏濋幃?MAP_SHARED 閻㈩垎鍛仮閻犱焦濯介妴鍐晬閸絾纭?fork 闁稿繐褰夐棅鈺呮晬?//
-// 闁告牕鐏濋幃鏇㈠礂閸欐﹢鐓╅柡鍕Т閻ㄧ姴鈻介埄鍐╃畳闁哄倸娲ｅ▎銏℃媴?backing闁挎稑鐣簅rk 闁哄啳娉涢惃濠氬嫉椤忓棗绻佸銈囨暩濞堟垶銇勯棃娑欒含闁绘牞娉涢崯鎾诲触鎼粹€虫锭闁哄牆顦遍崺?
+// 鍖垮 ?MAP_SHARED 甯х櫥璁拌〃锛堣 ??fork 鍏变韩锛?//
+// 鍖垮悕鍏变韩鏄犲皠娌℃湁鏂囦欢浣?backing锛宖ork 鏃跺皻鏈己椤电殑椤靛湪鐖跺啓鍚庡彧鏈夌 ?
 // 闁汇劌瀚伴妴澶屾偘閵婏附绠掗柡鍕Т閻ㄧ娀鏁嶅☉妯兼憤缂傚倹妞介妴澶愬籍閹澘顏熼柡鍐Х濞呫儳鎷嬮幏灞烩偓鍐╁濮橆剙鐎婚梺鏉跨Х閸ゆ粌顔忔潏鈺傜暠缂佸鐒﹀﹢浣烘暜瑜濈槐婵嬫偉鐠鸿櫣鎽嶉柛姘閸熸捇宕ラ崟顓熺暠闁?// 闁哄牜鍓濋妴鍐╃?(shm 閻庣數顢婇挅?id, 濡炪倝娼х花顓㈠矗? 濞戞挻妞介弫顓㈡儌閺勫浚鍞?閻犲洢鍎遍崣鈩冪椤愶负鈧銇愰幘鍐差枀閻庣數鎳撶花鏌ユ儍閸曨厼鈷栭柣鐐叉閹?闁?// 闁硅櫕甯掗崹搴ㄦ煀瀹ュ棙顦ч悷娆欑稻閻庝粙宕氶弶鎸庡€卞☉鎾亾閻㈩垎宥囩inc_refcount 闁告艾瀛╁Σ褏浜搁崟鍓佺闁挎稑鑻悿鍕偝閹峰本纭?fork 闁稿繐褰夐棅鈺呮晬瀹€鍐惧殧濞?// 缂佹稑顦悳?POSIX shmem闁?//
-// 闁汇垻鍠庨幊锟犲川閵婏附鍩傞柨娑欎亢閵嗗啯銇?*濞戞挸绉电€垫棃寮?*閻㈩垎鍐┛闁活潿鍔夐埀顒佹煛閳ь剚鏌ㄩ幎姘嚕閺囩姵鏆忛柣銏犲船閹洦娼诲☉姘ｆ煠闁哄嫮濮撮惃?PTE 闁归晲鐒﹀﹢渚€鏁嶇仦钘夊伎闂?// unmap 闁?refcount 鐟?0闁靛棔绀侀幎姘辨偖椤愶箑娅為柡鈧幘鍛閻炴稏鍔戦妴宥夊矗?stale闁靛棗鍊借闁哄鍔栧鍌炴嚐閵夈儲鍤掑☉鎿冨弮閵嗗秶鏁濞?
-// refcount 鐎规瓕寮撶拹?0闁挎稑鐭侀～瀣▔?miss闁挎稑鐗嗛崹搴ㄦ煀瀹ュ棙鐓€閻㈩垎鍐珯闁哄洤鐡ㄩ弻濠勬偘閵娾斂鈧秹鏁嶆径娑氱闁搞儳濮甸?stale 閻炴稏鍔戦妴宥夊籍?// 閻庡湱鍋ㄩ埀顑挎缁楀鈻旈崟顒傜闁告劕鎳庨悺銊╁Υ閸屾凹鍟囬梺鎻掔箲瀵勭▔閺冣偓濡?stale 婵¤尪濮ゅ鍌炲箯閹烘梻鍗滈柡鍌涙緲閸欌剝绂嶉锔衡偓澶愭晬閸垹绻佸銈勭祷椤绋?ENOMEM
+// 鐢熷懡鍛ㄦ湡锛氳〃 ??*涓嶆寔 ??*甯у紩鐢ㄢ€斺€斿抚寮曠敤鐢卞悇杩涚▼鏄犲 ?PTE 鎸佹湁锛屽叏??// unmap ??refcount ??0銆佸抚琚噴鏀撅紝琛ㄩ」鍙?stale銆傝В鏋愭椂鑻ュ懡涓」甯х??
+// refcount 宸蹭 ?0锛岃涓?miss锛堝垎閰嶆柊甯у苟鏇存柊琛ㄩ」锛夛紝鍥犳 ?stale 琛ㄩ」鏃?// 瀹炽€佷笉娉勬紡鍐呭瓨銆傚閲忔弧涓旀??stale 妲芥椂鎷掔粷鏂板叡浜〉锛堢己椤佃 ??ENOMEM
 // 闁汇劌瀚惃鐔兼偨閵婏附鐓欓悹渚灠缁剁偤鏁嶆径娑氬耿閻庡湱鍋ゅ顖滄喆閸曨儫渚€鏁嶉崷鏈匴 閻㈩垎鍕建/闁绘粠鍨伴懜鎵磽閹惧啿鏆遍柣銊ュ閸欌剝绂嶉锔衡偓澶愬极鐢喚绀嗛弶鈺傜矊閻剚绂嶆惔鈽嗗晣闂佹彃绻堥埀?// -----------------------------------------------------------------------
 const ANON_SHM_CACHE_ENTRIES: usize = 1024;
 #[derive(Clone, Copy)]
@@ -607,13 +607,13 @@ static ANON_SHM_CACHE: SpinLock<[AnonShmEntry; ANON_SHM_CACHE_ENTRIES]> =
 static ANON_SHM_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 pub fn anon_shm_alloc_id() -> u64 {
-/// 闁告帒妫濋崢銈嗙▔閳ь剚绋夐鍛厐闁汇劌瀚亸鍫曞触瀹ュ懎褰欏ù婊庡亜椤曨喚鎸?id闁? 濞ｅ洦绻勯弳鈧紓?闂傚牏鍋涚亸鍫曞触瀹ュ懎褰欏ù?闁挎稑顦埀?
+/// 鍒嗛厤涓€涓柊鐨勫尶鍚嶅叡浜 ??id?? 淇濈暀 ?闈炲尶鍚嶅叡 ?锛夈 ?
     ANON_SHM_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
 // ---- 闁稿繐褰夐棅鈺冣偓鐢殿攰閽栧嫰宕ュ鍛憻婵炲鍔岄崬鐣屾偘椤帞绀凱1闁挎稒宀搁埀顒佹皑閺?DSM 闁稿繐褰夐棅鈺呭礃閸涱厾鎽?API闁?----
 const ANON_SHM_NAME_CAP: usize = 32;
-// 闁告劕鎳忛悧铏仚閸楃偛袟闁挎稑鐗嗛々?kbdchan闁挎稑銆僶ot 闁哄啳娉涢崹鍗烆嚈閸濆嫬褰欏ù婊庡亜椤曨喚鎸掗垾瀹犲珯婵炲鍔岄崬浠嬪触瀹ュ懐鎽熼柨娑欑〒閺併倝骞嬮柨瀣у亾娓氣偓閳瑰秹宕濋妸锔界疀闁?// 闁圭顦幃鏇犫偓娑欘殕閻擄繝骞?id 闁?attach闁挎稑鏈Λ銈夋閳ь剟鎯岄妷鈺€澹曢柣妞绘櫇閹﹦绱掗崱姘濋柕鍡楀€搁幃鏇犫偓娑欍仦缁楀瞼鎷嬮幆褜妲甸悶娑栧姀琚欓柤甯缁辨壆鎷嬮幆褜妲甸柡?// "缂?+ 闁绘鍩栭埀?闁挎稑鑻崣鈩冪椤愩埄鍤犻悹鐐╁墲濡?闁轰胶澧楀畵渚€鏌呭鏈靛"闁挎稑濂旂花鈺呮嚀閸涱垰顏紒鏂款儍閳?
+// 鍐呮牳椹卞姩锛堝 ?kbdchan锛塨oot 鏃跺垱寤哄叡浜璞″苟娉ㄥ唽鍚嶅瓧锛涚敤鎴锋€侀┍鍔ㄦ湇??// 鎸夊悕瀛楁煡 ??id ??attach锛屾棤闇€鐭ラ亾鐗╃悊缁嗚妭銆傚悕瀛椾笌璁惧琛ㄨВ鑰︼細璁惧 ?// "??+ 鐘舵 ?锛屽叡浜璞℃??鏁版嵁閫氶亾"锛屼簩鑰呯嫭绔嬨??
 #[derive(Clone, Copy)]
 struct AnonShmName {
     shm: u64,
@@ -625,7 +625,7 @@ static ANON_SHM_NAMES: SpinLock<[AnonShmName; ANON_SHM_NAME_CAP]> =
     SpinLock::new([EMPTY_ANON_SHM_NAME; ANON_SHM_NAME_CAP]);
 
 pub fn anon_shm_name_register(shm: u64, name: &[u8]) -> bool {
-/// 濞戞挸鎼崣鈩冪椤愩埄鍤犻悹鐐╁墲閺佺偤宕樼仦鑺ュ€抽悗娑欘殣缁辨瑩宕橀崨顔惧濡炵懓宕慨鈺呭礆濠靛棭娼楅柛鏍ㄧ墬濡炲倻鎷崘顏呮殢闁挎稑顦埀顒€鍊块崳鎼佸触瀹ュ牜娲柣鈺傜墦閳?
+/// 涓哄叡浜璞℃敞鍐屽悕瀛楋紙鍐呮牳椹卞姩鍒濆鍖栨椂璋冪敤锛夈€傞噸鍚嶈鐩栥??
     if shm == 0 || name.is_empty() {
         return false;
     }
@@ -645,7 +645,7 @@ pub fn anon_shm_name_register(shm: u64, name: &[u8]) -> bool {
 }
 
 pub fn anon_shm_lookup(name: &[u8]) -> Option<u64> {
-/// 闁圭顦幃鏇犫偓娑欘殕閻擄繝骞嶉幆褍褰欏ù婊庡亜椤曨喚鎸?id闁挎稒绋掑﹢顓炩枖閵娿儱鏂€閺夆晜鏌ㄥú?None闁?
+/// 鎸夊悕瀛楁煡鎵惧叡浜 ??id锛涙湭娉ㄥ唽杩斿 ?None??
     let t = ANON_SHM_NAMES.lock();
     let n = name.len().min(23);
     t.iter()
@@ -679,7 +679,7 @@ pub fn anon_shm_frame_lookup(shm: u64, page: u64) -> Option<PhysAddr> {
 
 /// 闁谎勬椤斿洭宕犻崹顔藉€抽柛蹇撳綁闂娾晝鏁缁辨瑧鎲伴崱娆愮０闁告艾鐭傞弫顓㈠籍瑜庡顖炴儎椤曞棛绀嗛柕鍡楀€介妴鍐┿亜闁稓鐟濋柟闀愮缁扁晠鎮介…鎺斿耿鐎瑰憡褰冮悺銊╁捶閵娿儲鍊遍梺娆惧枙缁楁牜鏁缁?
 pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> bool {
-/// 婵炲弶妲掔粚顒勫籍閼稿灚绾柡鍌滃濡倝宕滈娆戠▕闁汇埄鐓夌槐婕祎ale 闁哄啯鍎奸々顐︽儎閺嶃儮鍋撻崒姘煎晣闂佹彃绻戝褎娼婚弬鎸庣 false闁?
+/// 娲昏穬鏃舵洿鏂版棤鍓綔鐢紝stale 鏃惰鐩栥€傚閲忔弧杩斿洖 false??
     if shm == 0 || frame == 0 {
         return false;
     }
@@ -693,7 +693,7 @@ pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> bool {
         return true;
     }
     if let Some(slot) = cache.iter_mut().find(|e| e.in_use && crate::pmm::get_refcount(e.frame) == 0) {
-    // 闁稿繈鍔嶅褔鏁嶅顒夋Щ闁?stale 婵″弶鏋荤槐娆戞暜瑜嶉崙锟犳煂婵犲啯鏉归柨娑樻湰濞碱垶鎯勯鑺ユ閻庢稒顨嗗Λ銈夊箛韫囧海鐤呴柨娑橆槶閳?
+    // 鍏ㄦ弧锛氬??stale 妲斤紙甯у凡閲婃斁锛屾潯鐩暟瀛楁棤鎰忎箟锛夈??
         *slot = AnonShmEntry { shm, page, frame, in_use: true };
         return true;
     }

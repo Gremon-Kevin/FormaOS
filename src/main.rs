@@ -15,7 +15,7 @@ global_asm!(
     ".code64",
     "_start:",
     "cli",
-    // VGA 閻╂潙鍟?'K' 鐠囦焦妲?_start 瀹稿弶澧界悰宀嬬礄缁?5 閺嶇》绱氶垾?閹帞鐡戦弰鐘茬殸娑?0xB8000 閸欘垳娲块幒銉ュ晸
+    // VGA 直 ??'K' 证 ??_start 已执行（??5 格） ?恒等映射??0xB8000 可直接写
     "lea rsp, [rip + stack_top]",
     "xor rbp, rbp",
     "call kernel_main_boot_info",
@@ -40,17 +40,17 @@ global_asm!(
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Kernel Core
 // 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 //  arch/
-//   io          娴ｅ海楠?I/O 缁旑垰褰涢敍鍧昻b/outb閿?//   vga         VGA 閺傚洦婀板Ο鈥崇础妞瑰崬濮?+ print!/println! 鐎?//   gdt         閸忋劌鐪幓蹇氬牚缁楋箒銆冮敍鍦橠T / TSS閿?//   percpu      per-CPU 閻樿埖鈧緤绱橤S-base閿涘苯鍞撮弽鍛婄垽閹稿洭鎷￠敍?//   idt         娑擃厽鏌?瀵倸鐖堕幓蹇氬牚缁楋箒銆冮妴涔紃ap_common閵嗕够yscall/sysret
-//   acpi        ACPI 鐟欙絾鐎介敍鍦DP閳壊SDT閳墯ADT/MADT閿?//   apic        閺堫剙婀?APIC閿涘湐SP 鏉烆垰鎯庨悽顭掔礉INIT-SIPI-SIPI閿?//   smp         鐎靛湱袨婢舵艾顦╅悶鍡窗AP 閺?trampoline 閸氼垰濮?& park
+//   io          低 ??I/O 端口（inb/outb??//   vga         VGA 文本模式驱 ??+ print!/println! ??//   gdt         全局描述符表（GDT / TSS??//   percpu      per-CPU 状态（GS-base，内核栈指针 ?//   idt         中 ??异常描述符表、trap_common、syscall/sysret
+//   acpi        ACPI 解析（RSDP→RSDT→FADT/MADT??//   apic        本 ??APIC（BSP 软启用，INIT-SIPI-SIPI??//   smp         对称多处理：AP ??trampoline 启 ??& park
 //  memory/
 //   mem         閻椻晝鎮婇崘鍛摠鐢啫鐪敮鎼佸櫤
-//   heap        閸愬懏鐗抽崼鍡楀瀻闁板秴娅掗敍鍧唘mp + freelist閿?//   pmm         閻椻晝鎮婇崘鍛摠鐢冨瀻闁板秴娅?
-//   vmm         閾忔碍瀚欓崘鍛摠缁狅紕鎮婇敍? 缁狙囥€夌悰銊ｂ偓浣烘暏閹?閸愬懏鐗抽崷鏉挎絻缁屾椽妫?
+//   heap        内核堆分配器（bump + freelist??//   pmm         物理内存帧分配 ??
+//   vmm         虚拟内存管理 ? 级页表、用??内核地址空 ??
 //  scheduler/
-//   sched       鐠嬪啫瀹抽崳顭掔窗閹躲垹宕版潪顔挎祮閵嗕躬nter_user閿涘潟retq閿涘鈧簜ield
+//   sched       调度器：抢占轮转、enter_user（iretq）、yield
 //  sync/
-//   spinlock    閼奉亝妫嗛柨渚婄礄閸忓厖鑵戦弬?+ 閺堫亝娼?CAS閿?//   mutex       閻紕婀㈡禍鎺撴灱闁夸緤绱欓崣顖炴▎婵夌儑绱?
-//   rwlock      鐠囪鍟撻柨?//   once        娑撯偓濞嗏剝鈧冨灥婵瀵?
+//   spinlock    自旋锁（关中 ?+ 未 ??CAS??//   mutex       睡眠互斥锁（可阻塞 ??
+//   rwlock      读写 ?//   once        一次性初始 ??
 #[path = "core/arch/acpi.rs"]
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
 mod acpi;
@@ -90,6 +90,8 @@ mod oom;
 mod sync;
 #[path = "core/timer.rs"]
 mod timer;
+#[path = "modules/graphics/font_8x16.rs"]
+mod font_8x16;
 #[path = "modules/graphics/vga.rs"]
 mod vga;
 #[path = "core/memory/vmm.rs"]
@@ -98,16 +100,16 @@ mod vmm;
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Subsystems
 // 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 //  process/
-//   process     鏉╂稓鈻肩悰顭掔窗spawn/fork/reap/signal/exec 閻樿埖鈧焦婧€
-//   elf         ELF64 閸旂姾娴囬崳顭掔窗濞堝灚妲х亸?閳?LoadedElf
+//   process     进程表：spawn/fork/reap/signal/exec 状态机
+//   elf         ELF64 加载器：段映 ???LoadedElf
 //  vfs/
-//   inode       VFS inode 閹跺€熻杽閿涘湜nodeKind + Inode 閹诲繗鍫粭锔肩礆
-//   file        VFS File 鐎电钖勯敍鍦榠leBackend + 閹垫挸绱戦悩鑸碘偓渚婄礆
-//   filesystem  FileSystem trait閿涘牊澧嶉張?FS 鐎圭偟骞囬惃鍕埠娑撯偓閹恒儱褰涢敍?//   mount       閹稿倽娴囬悙纭呫€冮敍鍫ｇ熅瀵板嫬澧犵紓鈧?閳?閸氬海顏捄顖滄暠閿?//   redoxfs     RedoxFS persistent filesystem adapter
-//   procfs      閸氬牊鍨氶崣顏囶嚢閺傚洣娆㈢化鑽ょ埠 /State/proc閿涘牆鍚嬬€圭懓鍩嗛崥?/proc閿?//   fs_driver   FsDriver/FileSystem trait + FsBackend 婢舵俺鐭炬径宥囨暏閸?//   vfs         POSIX VFS 鐏炲偊绱癴d 鐞涖劊鈧浇鐭惧鍕掗弸鎰┾偓涔穚en/read/write/閳?//  ipc/
-//   pipe        閸栧灝鎮曠粻锟犱壕閿涘牏骞嗚ぐ銏㈢处閸愭彃灏?+ 闂冭顢?read/write閿?//  security/    閿涘牓顣╅悾娆欑窗credentials / capabilities閿?//  syscall/
+//   inode       VFS inode 抽象（InodeKind + Inode 描述符）
+//   file        VFS File 对象（FileBackend + 打开状态）
+//   filesystem  FileSystem trait（所 ?FS 实现的统一接口 ?//   mount       挂载点表（路径前 ????后端路由??//   redoxfs     RedoxFS persistent filesystem adapter
+//   procfs      合成只读文件系统 /State/proc（兼容别 ?/proc??//   fs_driver   FsDriver/FileSystem trait + FsBackend 多路复用??//   vfs         POSIX VFS 层：fd 表、路径解析、open/read/write/??//  ipc/
+//   pipe        匿名管道（环形缓冲 ??+ 阻 ??read/write??//  security/    （预留：credentials / capabilities??//  syscall/
 #[path = "subsystem/process/elf.rs"]
-//   syscall     缁崵绮虹拫鍐暏閸掑棙娣抽敍鍧昻t 0x80 / syscall/sysret閿?// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
+//   syscall     系统调用分派（int 0x80 / syscall/sysret??// ══════════════════════════════════════════════════════════════════════════ ?
 mod elf;
 #[path = "subsystem/vfs/file.rs"]
 mod file;
@@ -158,11 +160,11 @@ mod vfs;
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Modules
 // 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
 //  driver/
-//   keyboard    PS/2 闁款喚娲忔す鍗炲З閿涘牊澹傞幓蹇曠垳 閳?KeyEvent 閳?VT100 鐎涙濡ù渚婄礆
-//   time        PIT 鐠佲剝妞傞崳顭掔礄100 Hz tick閿? CMOS RTC 鐠囪褰?
+//   keyboard    PS/2 键盘驱动（扫描码 ??KeyEvent ??VT100 字节流）
+//   time        PIT 计时器（100 Hz tick?? CMOS RTC 读 ??
 //  graphics/
 #[path = "modules/driver/ahci.rs"]
-//   vga         VGA 閺傚洦婀板Ο鈥崇础妞瑰崬濮?+ print!/println! 鐎瑰骏绱欑憴?mod vga 婢圭増妲戦敍?// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
+//   vga         VGA 文本模式驱 ??+ print!/println! 宏（ ?mod vga 声明 ?// ══════════════════════════════════════════════════════════════════════════ ?
 mod ahci;
 #[path = "modules/driver/virtio_gpu.rs"]
 mod virtio_gpu;
@@ -228,6 +230,12 @@ extern "C" fn ahci_boot_worker() {
         Ok(()) => {
             println!("[RedoxFS] Mounted OK");
             idt::serial_line("[RedoxFS] Mounted OK");
+            // Flush boot console log to /State/boot.log (pre-created in rootfs).
+            let log = vga::boot_log_take();
+            let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
+            if nid != 0 && !log.is_empty() {
+                redoxfs_fs::write_at_by_node_id(nid, 0, log);
+            }
         }
         Err(e) => {
             println!("[RedoxFS] Mount warning: {:?}", e);
@@ -238,7 +246,7 @@ extern "C" fn ahci_boot_worker() {
 }
 
 fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
-    // 閺堚偓閺冣晝娈戠拠濠冩焽鏉堟挸鍤敍姘辨纯閸?VGA閿涘矁鐦夐弰?kernel_main 瀹歌尪顫︾拫鍐暏
+    // 最早的诊断输出：直??VGA，证 ?kernel_main 已被调用
     unsafe {
         let vga = 0xB8000 as *mut u16;
         *vga.add(6) = 0x0700 | b'M' as u16; // col 6: 'M'
@@ -287,7 +295,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     time::init_pit();
     time::boot_start();
     idt::serial_line("[BOOT] PIT initialized");
-    // 閳光偓閳光偓 妞瑰崬濮╅惂鏄忣唶閿涘牏绮烘稉鈧拋鎯ь槵鐞涱煉绱滵SM 閺嬫矮濡囬弫鐗堝祦濠ф劧绱氶埞鈧埞鈧?
+    // ── 驱动登记（统一设备表，DSM 枚举数据源）─ ??
     driver::driver_set_state(driver::driver_register(b"time", driver::DeviceClass::Timer), driver::DriverState::Ready);
     driver::driver_set_state(driver::driver_register(b"console", driver::DeviceClass::Console), driver::DriverState::Ready);
     driver::driver_set_state(driver::driver_register(b"ps2kbd", driver::DeviceClass::Keyboard), driver::DriverState::Ready);
@@ -321,14 +329,14 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     pmm::enable_high_memory();
     heap::enable_expansion();
     driver::kbdchan::init();
-    // 闁款喚娲忛崗鍙橀煩鐢嶇窗韫囧懘銆忛崷?PMM 鐏忚京鍗庨敍鍫濇儓妤傛ê鍞寸€涙﹫绱氭稊瀣倵閸掑棝鍘ゆ担搴℃勾閸р偓鐢佲偓?
+    // 键盘共享帧：必须 ?PMM 就绪（含高内存）之后分配低地址帧 ?
     driver::uartchan::init();
     if vga::enable_framebuffer(unsafe { &*info }) {
         idt::serial_line("[BOOT] GOP console enabled");
     }
 
-    // ACPI 鐞涖劏顔栭梻顔兼躬鐞涖劌婀撮崸鈧妯圭艾 bootstrap identity 1 GiB 閺冭绱欐俊?-m 2048M閿?    // RSDP/DSDT 閽€钘夋躬閸愬懎鐡ㄦい鍫曟鏉╂埊绱氶棁鈧憰浣虹病缁嬧偓閻ゅ繒澧块悶鍡樻Ё鐏忓嫬鍨庨柊宥夈€夌悰銊┿€夐敍灞界箑妞よ婀?
-    // PMM 鐏忚京鍗庨敍鍫濇儓妤傛ê鍞寸€?region閿涘绠ｉ崥搴″晙鐟欙絾鐎介妴?
+    // ACPI 表访问在表地址高于 bootstrap identity 1 GiB 时（ ?-m 2048M??    // RSDP/DSDT 落在内存顶附近）需要经稀疏物理映射分配页表页，必须 ??
+    // PMM 就绪（含高内??region）之后再解析 ?
 print!("[BOOT] ACPI... ");
     let acpi_rsdp = if !info.is_null() && unsafe { (*info).is_valid() } {
         let boot_info = unsafe { &*info };
@@ -344,14 +352,14 @@ print!("[BOOT] ACPI... ");
     idt::serial_line("[BOOT] ACPI initialized");
 
     time::calibrate_tsc();
-    // SMP: 閸氼垳鏁?BSP 閻?LAPIC閿涘苯鍟€ INIT-SIPI-SIPI 閸氼垰濮╅獮?park 閹碘偓閺?AP 閺嶆悶鈧?    // 韫囧懘銆忛崷銊┿€夌悰銊ユ皑缂?vmm::init)娑斿鎮楅妴浣界箻閸?/bin/init(娑撳鏌?enter_user 娑撳秷绻戦崶?娑斿澧犻妴?    // P6: 閻?PIT 闁帒鍣虹拋鈩冩殶閺嶁€冲櫙 TSC閿涘牓銆忛崷?AP 閸氼垰濮╅崜宥冣偓浣稿礋閺嶉晲绗呯€瑰本鍨氶敍澶堚偓?
+    // SMP: 启 ??BSP ??LAPIC，再 INIT-SIPI-SIPI 启动 ?park 所??AP 核 ??    // 必须在页表就??vmm::init)之后、进??/bin/init(下 ??enter_user 不返 ?之前 ?    // P6: ??PIT 递减计数校准 TSC（须 ?AP 启动前、单核下完成） ?
     print!("[BOOT] SMP... ");
     apic::init_bsp();
     ioapic::init();
-    // P6-1c: IOAPIC 閹恒儳顓?legacy 婢舵牞顔曟稉顓熸焽閿涘牓鏁惄?娑撴彃褰?閻╂挳鈧艾顦懗搴礆閿?259 閸忋劌鐫嗛拕濮愨偓?    // 韫囧懘銆忛崷?IDT閿涘牆鎮滈柌蹇撳嚒鐟佸拑绱氭稉?LAPIC閿涘湕OI 閺堝搫鍩楅敍澶婃皑缂侇亜鎮楃拫鍐暏閵?
+    // P6-1c: IOAPIC 接 ??legacy 外设中断（键 ?串 ??直通备胎）??259 全屏蔽 ?    // 必须 ?IDT（向量已装） ?LAPIC（EOI 机制）就绪后调用??
     smp::start_aps();
     apic::init_bsp_timer();
-    // P6: BSP 閺€鍦暠閺堫剙婀?APIC one-shot 妞瑰崬濮╃拫鍐ㄥ閿涘澅ickless閿涘绱盜F 鐏忔碍婀幍鎾崇磻閿?    // 缁楊兛绔存稉?vector 40 娴兼艾娆㈡潻鐔峰煂 enter_user 娑斿鎮楅幍宥埿曢崣鎴欌偓?
+    // P6: BSP 改由本 ??APIC one-shot 驱动调度（tickless）；IF 尚未打开??    // 第一 ?vector 40 会延迟到 enter_user 之后才触发 ?
 
     // No scheduler state or user trap frame exists yet. Keep IRQ0 masked
     // while mounting the root filesystem.
@@ -510,7 +518,7 @@ print!("[BOOT] ACPI... ");
     }
 
     loop {
-    // 婵″倹鐏?/bin/init 閺冪姵纭堕崥顖氬З閿涘苯鍞撮弽绋夸粻閺堣櫣鐡戝?
+    // 如 ??/bin/init 无法启动，内核停机等 ?
         unsafe { core::arch::asm!("hlt") }
     }
 }
