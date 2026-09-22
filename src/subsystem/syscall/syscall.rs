@@ -24,6 +24,9 @@ use process::ProcState;
 use vfs::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "../../../abi/syscall_numbers.rs"]
+pub mod abi;
+
 // -----------------------------------------------------------------------
 // Current trap frame pointer
 // -----------------------------------------------------------------------
@@ -630,8 +633,8 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         3 => sys_read(a as u32, b, c as u32),
         4 => sys_write(a as u32, b, c as u32),
         5 => sys_open(a, b as u32),
-        295 => sys_openat(a as i32, b, c as u32),
-        296 => sys_mkdirat(a as i32, b, c as u32),
+        400 => sys_openat(a as i32, b, c as u32),
+        401 => sys_mkdirat(a as i32, b, c as u32),
         6 => sys_close(a as u32),
         7 => sys_wait(a),
         8 => sys_creat(a),
@@ -682,13 +685,13 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         230 => sys_chmod(a, b as u32),
         231 => sys_stat_meta(a, b),
         232 => sys_fstat_meta(a as u32, b),
-        300 => sys_fstatat(a as i32, b, c, d as u32),
-        301 => sys_unlinkat(a as i32, b, c as u32),
-        302 => sys_renameat(a as i32, b, c as i32, d),
-        303 => sys_fchdir(a as u32),
-        304 => sys_symlink(a, b as i32, c),
-        305 => sys_link(a as i32, b, c as i32, d),
-        306 => sys_readlink(a as i32, b, c, d as u32),
+        402 => sys_fstatat(a as i32, b, c, d as u32),
+        403 => sys_unlinkat(a as i32, b, c as u32),
+        404 => sys_renameat(a as i32, b, c as i32, d),
+        405 => sys_fchdir(a as u32),
+        406 => sys_symlink(a, b as i32, c),
+        407 => sys_link(a as i32, b, c as i32, d),
+        408 => sys_readlink(a as i32, b, c, d as u32),
         233 => sys_setuid(a as u32),
         234 => sys_setgid(a as u32),
         255 => sys_system_write(a as u32),
@@ -748,15 +751,15 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         335 => sys_ns_lookup(a, b),
         336 => sys_ns_list(a, b as u32),
         337 => sys_ns_unregister(a as u32),
-        338 => sys_cap_close(a as u32),
-        339 => sys_cap_clone(a as u32),
-        340 => sys_cap_get_type(a as u32),
+        770 => sys_cap_close(a as u32),
+        769 => sys_cap_clone(a as u32),
+        774 => sys_cap_get_type(a as u32),
         341 => sys_port_setopt(a as u32, b as u32),
         342 => sys_port_accept(a as u32, b),
         343 => sys_port_poll(a as u32),
         344 => sys_shm_create_ex(a, b as u32),
         345 => sys_shm_get_attrs_ex(a as u32, b),
-        346 => sys_cap_clone_rights(a as u32, b as u32),
+        776 => sys_cap_clone_rights(a as u32, b as u32),
         347 => sys_ns_register_named(a as u32, b, c as u32),
         348 => sys_ns_lookup_in(a as u32, b, c),
         349 => return sys_schedstat(a as i32),
@@ -788,7 +791,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     392 => return sys_fs::sys_fsync(a as u32) as i64 as u64,
     393 => { crate::acpi::reboot(); }
     394 => return sys_fs::sys_flock(a as u32, b as u32) as i64 as u64,
-    395 => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
+        395 => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
     396 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
         397 => return sys_fs::sys_resize(a) as i64 as u64,
         _ => ENOSYS,
