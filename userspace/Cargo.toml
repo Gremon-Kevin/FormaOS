@@ -42,6 +42,7 @@ members = [
     "aslrprobe",
     "symtest",
     "dynlinker",
+    "coreutils-test",
 ]
 resolver = "2"
 

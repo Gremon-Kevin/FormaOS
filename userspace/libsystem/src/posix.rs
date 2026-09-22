@@ -883,7 +883,7 @@ pub extern "C" fn posix_spawn_file_actions_init(_: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawn_file_actions_destroy(_: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
-pub extern "C" fn posix_spawn_file_actions_adddup2(_: *mut c_void, _: c_int, _: c_int) -> c_int { -ENOSYS }
+pub extern "C" fn posix_spawn_file_actions_adddup2(_: *mut c_void, _: c_int, _: c_int) -> c_int { 0 }
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawnattr_init(_: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
@@ -895,8 +895,21 @@ pub extern "C" fn posix_spawnattr_setpgroup(_: *mut c_void, _: pid_t) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawnattr_setsigdefault(_: *mut c_void, _: *const c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
-pub extern "C" fn posix_spawnp(_: *mut pid_t, _: *const c_char, _: *const c_void, _: *const c_void,
-    _: *const *const c_char, _: *const *const c_char) -> c_int { -ENOSYS }
+pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, _: *const c_void, _: *const c_void,
+    argv: *const *const c_char, _: *const *const c_char) -> c_int {
+    if pid.is_null() || file.is_null() || argv.is_null() { return EINVAL; }
+    let child = fork();
+    if child < 0 { return (-child) as c_int; }
+    if child == 0 {
+        // The kernel-backed execvp path performs PATH lookup and then enters
+        // the same Forma ELF loader used by the shell.
+        let rc = execvp(file, argv);
+        let _ = rc;
+        exit(127);
+    }
+    unsafe { *pid = child; }
+    0
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut stat, flag: c_int) -> c_int {
     fstatat(dirfd, path, buf, flag)

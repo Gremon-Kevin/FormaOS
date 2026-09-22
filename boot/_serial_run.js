@@ -62,7 +62,14 @@ async function key(s, combo) {
   await send(s, { execute: 'send-key', arguments: { keys } });
   await sleep(40);
 }
-async function type(s, str) { for (const ch of str) { const k = keysFor(ch); if (k) await key(s, k[0]); } }
+async function type(s, str) {
+  for (const ch of str) {
+    const k = keysFor(ch);
+    if (k) await key(s, k[0]);
+    // Let the tty consume each key while boot/login output drains.
+    await sleep(80);
+  }
+}
 async function line(s, str) { await type(s, str); await key(s, 'ret'); }
 const serial = () => { try { return fs.readFileSync(LOG, 'utf8'); } catch { return ''; } };
 
@@ -76,11 +83,17 @@ const serial = () => { try { return fs.readFileSync(LOG, 'utf8'); } catch { retu
   while (Date.now() < dl) { if (serial().includes('FormaOS login:')) break; await sleep(500); }
   if (!serial().includes('FormaOS login:')) { console.log('FATAL: no login prompt'); qemu.kill(); process.exit(1); }
   console.log('[serial] login prompt reached');
-  await line(s, 'root'); await sleep(300);
+  await line(s, 'root');
+  const passwordDl = Date.now() + 10000;
+  while (Date.now() < passwordDl) {
+    if (serial().includes('Password:')) break;
+    await sleep(100);
+  }
   await line(s, 'root');
   const dl2 = Date.now() + 60000;
   while (Date.now() < dl2) { if (serial().includes(']$')) break; await sleep(500); }
   console.log('[serial] shell ready');
+  await sleep(3000);
 
   for (const prog of PROGS) {
     const base = serial().length;

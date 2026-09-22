@@ -300,7 +300,6 @@ function bundledWindowsArchiver() {
 }
 
 function buildRoot(root, cli) {
-    const sharedFiles = new Map();
     for (const entry of CONFIG.directories || []) {
         const output = path.join(root, ...entry.path.split('/').filter(Boolean));
         fs.mkdirSync(output, { recursive: true });
@@ -325,12 +324,10 @@ function buildRoot(root, cli) {
                 continue;
             }
             const destination = path.posix.join(section.target_dir, name);
-            const sharedKey = sectionName === 'tools' && entry && typeof entry === 'object' && entry.build_target === 'uutils'
-                ? path.resolve(input)
-                : null;
-            const canonical = sharedKey ? sharedFiles.get(sharedKey) : null;
-            const output = putSharedFile(root, destination, input, mode(section.mode, sectionName === 'libraries' ? 0o644 : 0o755), canonical);
-            if (sharedKey && !canonical) sharedFiles.set(sharedKey, output);
+            // Keep every uutils command as a regular file in the image. The
+            // multicall binary dispatches from argv[0], so no filesystem alias
+            // or host-side symlink support is required.
+            putFile(root, destination, input, mode(section.mode, sectionName === 'libraries' ? 0o644 : 0o755));
         }
     }
     for (const copy of CONFIG.directory_copies || []) {

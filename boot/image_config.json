@@ -180,6 +180,12 @@
     "required": false,
     "build_target": "dynamic",
     "source_path": "userspace/target/x86_64-forma-dynamic/release/killtest"
+   },
+   {
+    "name": "coreutils-test",
+    "required": true,
+    "build_target": "dynamic",
+    "source_path": "userspace/target/x86_64-forma-dynamic/release/coreutils-test"
    }
   ]
  },
@@ -461,6 +467,13 @@
     "env": {
      "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
      "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled -C codegen-units=1"
+    }
+   },
+   {
+    "cwd": "userspace/coreutils-test",
+    "build_std": true,
+    "env": {
+     "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
     }
    }
   ]
