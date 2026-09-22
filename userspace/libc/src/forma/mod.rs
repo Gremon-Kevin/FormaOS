@@ -200,6 +200,7 @@ pub const SYS_stat: c_long = 106;
 pub const SYS_stat_meta: c_long = 231;
 pub const SYS_fstat_meta: c_long = 232;
 pub const SYS_fchmod: c_long = 395;
+pub const SYS_fchown: c_long = 396;
 pub const SYS_chmod: c_long = 230;
 pub const SYS_chown: c_long = 212;
 pub const SYS_mmap: c_long = 90;

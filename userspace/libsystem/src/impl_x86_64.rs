@@ -717,13 +717,12 @@ pub extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut stat, fla
 
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
-    // Use chmod syscall with fd; FormaOS may not support fchmod directly
-    -ENOSYS
+    unsafe { syscall2(SYS_fchmod, fd as u64, mode as u64) as c_int }
 }
 
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int {
-    0 // No-op on FormaOS
+    unsafe { syscall3(SYS_fchown, fd as u64, owner as u64, group as u64) as c_int }
 }
 
 // ---------------------------------------------------------------------------

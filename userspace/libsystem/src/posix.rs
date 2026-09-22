@@ -575,9 +575,8 @@ pub extern "C" fn ttyname_r(_fd: c_int, buf: *mut c_char, buflen: size_t) -> c_i
 #[no_mangle]
 pub extern "C" fn clock_settime(_: clockid_t, _: *const timespec) -> c_int { 0 }
 #[no_mangle]
-pub extern "C" fn readlinkat(_: c_int, _: *const c_char, _: *mut c_char, _: size_t) -> ssize_t {
-    set_errno(ENOSYS);
-    -1
+pub extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, size: size_t) -> ssize_t {
+    readlink(path, buf, size)
 }
 #[no_mangle]
 pub extern "C" fn pselect(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, errorfds: *mut fd_set, timeout: *const timespec, _: *const sigset_t) -> c_int {
@@ -615,7 +614,9 @@ pub extern "C" fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut
 #[no_mangle]
 pub extern "C" fn raise(sig: c_int) -> c_int { kill(getpid(), sig) }
 #[no_mangle]
-pub extern "C" fn mknod(_: *const c_char, _: mode_t, _: dev_t) -> c_int { -ENOSYS }
+pub extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
+    mknodat(AT_FDCWD, path, mode, dev)
+}
 #[no_mangle]
 pub extern "C" fn utimes(_: *const c_char, _: *const timeval) -> c_int { 0 }
 #[no_mangle]
@@ -775,7 +776,9 @@ pub extern "C" fn fchownat(_dirfd: c_int, path: *const c_char, owner: uid_t, gro
     chown(path, owner, group)
 }
 #[no_mangle]
-pub extern "C" fn mknodat(_: c_int, _: *const c_char, _: mode_t, _: dev_t) -> c_int { 0 }
+pub extern "C" fn mknodat(_: c_int, path: *const c_char, mode: mode_t, _: dev_t) -> c_int {
+    mkdir(path, mode)
+}
 #[no_mangle]
 pub extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
     unsafe { linkat(-100, oldpath, -100, newpath, 0) }

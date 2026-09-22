@@ -134,6 +134,7 @@ pub const SYS_TIMERFD_SETTIME: u32 = 382;
 pub const SYS_TIMERFD_GETTIME: u32 = 383;
 pub const SYS_LAST_SCHED: u32 = 384;
 pub const SYS_FCHMOD: u32 = 395;
+pub const SYS_FCHOWN: u32 = 396;
 
 // Process memory/resource calls occupy the end of the core process range.
 pub const SYS_BRK: u32 = 258;

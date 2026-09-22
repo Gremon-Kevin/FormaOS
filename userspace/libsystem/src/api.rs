@@ -121,6 +121,7 @@ pub const SYS_stat: c_ulong = 106;
 pub const SYS_stat_meta: c_ulong = 231;
 pub const SYS_fstat_meta: c_ulong = 232;
 pub const SYS_fchmod: c_ulong = 395;
+pub const SYS_fchown: c_ulong = 396;
 pub const SYS_chmod: c_ulong = 230;
 pub const SYS_chown: c_ulong = 212;
 pub const SYS_mmap: c_ulong = 90;
