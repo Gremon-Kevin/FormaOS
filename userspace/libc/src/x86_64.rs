@@ -1,5 +1,5 @@
 // Auto-converted pure-declaration file: implementations moved to libsystem.so.
-// Original: D:\forma-rust-std\library\forma-libc\src\x86_64.rs
+// FormaOS target-specific libc declarations.
 
 
 use crate::*;

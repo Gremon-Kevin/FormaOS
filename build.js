@@ -19,7 +19,7 @@
 const cp   = require('child_process');
 const fs   = require('fs');
 const path = require('path');
-const { prepareToolchain } = require(path.join(__dirname, '..', 'forma-rust-std', 'prepare_std_toolchain.js'));
+const prepareToolchain = require('./tools/prepare_toolchain.js');
 
 // 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴欏灩缁?std 缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾跺Х绾惧ジ鏌ｉ弬鍨暢妞ゅ繐宕湁闁挎繂鐗婄涵鍫曟煛?nightly 闁诲氦顫夐幃鍫曞磿闁秴鐭楅柛褎顨嗛悡锝夋煙閹勫櫧缂佹劖顨婇�?rust-src �?std/Cargo.toml 濠电偞鎸荤喊宥囨崲閸℃瑧�?
 // 闂傚倷绀侀妵妯肩矆娓氣偓閹偓銈ｉ崘銊ョ彉濡炪倖宸婚崑鎾寸節�?fork libc 0.2.189闂備焦瀵х粙鎴濐焽瀵ょ殙go build-std 濠电偞鍨堕幐鍝ョ矓鐎垫瓕濮抽柡灞诲劜�?[patch]闂備焦瀵х粙鎴﹀嫉椤掆偓閿曘垺瀵奸弶鎴炲祶?libc 闂備礁鎲￠悷顖涚閿濆绀?
@@ -269,6 +269,7 @@ function buildUutils() {
     // builds coreutils' own multi-call binary and places it under --root/bin.
     const binDir = path.join(UUTILS_BIN_DIR, '..');
     fs.mkdirSync(binDir, { recursive: true });
+    const cargoPath = value => value.replace(/\\/g, '/');
     const args = [
         'install', 'coreutils@0.12.0',
         '--target', DYNAMIC_TGT,
@@ -276,11 +277,11 @@ function buildUutils() {
         '--root', path.dirname(UUTILS_BIN_DIR),
         '--bin', 'coreutils',
         '--config', 'profile.release.lto=true',
-        '--config', 'patch.crates-io.libc.path="D:/formasrc/userspace/libc"',
-        '--config', 'patch.crates-io.rustix.path="D:/formasrc/third_party/rustix"',
-        '--config', 'patch.crates-io.nix.path="D:/formasrc/third_party/nix"',
-        '--config', 'patch.crates-io.uucore.path="D:/formasrc/third_party/uucore-0.12.0"',
-        '--config', 'patch.crates-io.getrandom.path="D:/formasrc/third_party/getrandom-0.4.3"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
+        '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
+        '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
+        '--config', 'patch.crates-io.getrandom.path="' + cargoPath(path.join(ROOT, 'third_party', 'getrandom-0.4.3')) + '"',
         '--features', UUTILS_COMMANDS.join(','),
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
