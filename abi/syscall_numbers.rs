@@ -104,15 +104,11 @@ pub const SYS_NS_REGISTER: u32 = 334;
 pub const SYS_NS_LOOKUP: u32 = 335;
 pub const SYS_NS_LIST: u32 = 336;
 pub const SYS_NS_UNREGISTER: u32 = 337;
-pub const SYS_CAP_CLOSE: u32 = 338;
-pub const SYS_CAP_CLONE: u32 = 339;
-pub const SYS_CAP_GET_TYPE: u32 = 340;
 pub const SYS_PORT_SETOPT: u32 = 341;
 pub const SYS_PORT_ACCEPT: u32 = 342;
 pub const SYS_PORT_POLL: u32 = 343;
 pub const SYS_SHM_CREATE_EX: u32 = 344;
 pub const SYS_SHM_GET_ATTRS_EX: u32 = 345;
-pub const SYS_CAP_CLONE_RIGHTS: u32 = 346;
 pub const SYS_NS_REGISTER_NAMED: u32 = 347;
 pub const SYS_NS_LOOKUP_IN: u32 = 348;
 pub const SYS_SCHEDSTAT: u32 = 349;
@@ -139,18 +135,20 @@ pub const SYS_TIMERFD_GETTIME: u32 = 383;
 pub const SYS_LAST_SCHED: u32 = 384;
 pub const SYS_FCHMOD: u32 = 395;
 
-// These were previously colliding with unrelated calls. They are now unique.
-pub const SYS_BRK: u32 = 396;
-pub const SYS_PRLIMIT64: u32 = 397;
-pub const SYS_OPENAT: u32 = 400;
-pub const SYS_MKDIRAT: u32 = 401;
-pub const SYS_FSTATAT: u32 = 402;
-pub const SYS_UNLINKAT: u32 = 403;
-pub const SYS_RENAMEAT: u32 = 404;
-pub const SYS_FCHDIR: u32 = 405;
-pub const SYS_SYMLINK: u32 = 406;
-pub const SYS_LINK: u32 = 407;
-pub const SYS_READLINK: u32 = 408;
+// Process memory/resource calls occupy the end of the core process range.
+pub const SYS_BRK: u32 = 258;
+pub const SYS_PRLIMIT64: u32 = 259;
+
+// *at and link operations occupy the dedicated extended filesystem range.
+pub const SYS_OPENAT: u32 = 280;
+pub const SYS_MKDIRAT: u32 = 281;
+pub const SYS_FSTATAT: u32 = 282;
+pub const SYS_UNLINKAT: u32 = 283;
+pub const SYS_RENAMEAT: u32 = 284;
+pub const SYS_FCHDIR: u32 = 285;
+pub const SYS_SYMLINK: u32 = 286;
+pub const SYS_LINK: u32 = 287;
+pub const SYS_READLINK: u32 = 288;
 
 // Security ABI. Capability and policy operations live here, outside IPC.
 pub const SYS_CAP_CREATE: u32 = 768;

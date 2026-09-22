@@ -13,8 +13,8 @@
 //   dup=41, dup2=63, pipe=42, getdents=217, arch_prctl=158,
 //   wait4=114, chdir=12, getcwd=183, access=33, umask=60,
 //   stat=106, fstat=108, mkdir=39, rmdir=40, unlink=10, rename=38,
-//   lseek=19, ftruncate=93, chmod=230, fstatat=300, openat=295,
-//   mkdirat=296, unlinkat=301, renameat=302, clone=120, reboot=88,
+//   lseek=19, ftruncate=93, chmod=230, fstatat=282, openat=280,
+//   mkdirat=281, unlinkat=283, renameat=284, clone=120, reboot=88,
 
 use crate::*;
 
@@ -238,7 +238,7 @@ pub const SYS_getdents64: c_long = 217;
 pub const SYS_set_tid_address: c_long = 257;
 pub const SYS_reboot: c_long = 88;
 pub const SYS_clone: c_long = 120;
-pub const SYS_prlimit64: c_long = 397;
+pub const SYS_prlimit64: c_long = 259;
 pub const SYS_access: c_long = 33;
 pub const SYS_umask: c_long = 60;
 pub const SYS_futex: c_long = 202;
@@ -256,16 +256,16 @@ pub const SYS_getsid: c_long = 124;
 pub const SYS_tcgetpgrp: c_long = 131;
 pub const SYS_tcsetpgrp: c_long = 132;
 pub const SYS_setgid: c_long = 234;
-pub const SYS_fstatat: c_long = 300;
-pub const SYS_openat: c_long = 295;
-pub const SYS_mkdirat: c_long = 296;
-pub const SYS_unlinkat: c_long = 301;
-pub const SYS_renameat: c_long = 404;
-pub const SYS_fchdir: c_long = 303;
+pub const SYS_fstatat: c_long = 282;
+pub const SYS_openat: c_long = 280;
+pub const SYS_mkdirat: c_long = 281;
+pub const SYS_unlinkat: c_long = 283;
+pub const SYS_renameat: c_long = 284;
+pub const SYS_fchdir: c_long = 285;
 pub const SYS_getenv: c_long = 44;
 pub const SYS_setenv: c_long = 45;
 pub const SYS_unsetenv: c_long = 46;
-pub const SYS_brk: c_long = 396;
+pub const SYS_brk: c_long = 258;
 pub const SYS_msync: c_long = 92;
 
 

@@ -1680,7 +1680,7 @@ pub const PF_UNIX: c_int = AF_UNIX;
 
 #[no_mangle]
 pub extern "C" fn sbrk(increment: c_long) -> *mut c_void {
-    // Use mmap-backed bump allocator since SYS_brk conflicts with SYS_setenv on FormaOS.
+    // Use mmap-backed bump allocation for predictable allocator behavior.
     use core::sync::atomic::{AtomicU64, Ordering};
     // Keep the legacy sbrk arena in step with malloc's std-capable arena.
     const HEAP_SIZE: u64 = 16 * 1024 * 1024;
@@ -2032,15 +2032,15 @@ pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_i
 pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int { -ENOSYS }
 #[no_mangle]
 pub extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t {
-    unsafe { syscall4(306, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64) as isize }
+    unsafe { syscall4(SYS_readlink, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64) as isize }
 }
 #[no_mangle]
 pub extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    unsafe { syscall3(304, target as u64, (-100i64) as u64, linkpath as u64) as c_int }
+    unsafe { syscall3(SYS_symlink, target as u64, (-100i64) as u64, linkpath as u64) as c_int }
 }
 #[no_mangle]
 pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, _flags: c_int) -> c_int {
-    unsafe { syscall4(305, olddirfd as u64, oldpath as u64, newdirfd as u64, newpath as u64) as c_int }
+    unsafe { syscall4(SYS_link, olddirfd as u64, oldpath as u64, newdirfd as u64, newpath as u64) as c_int }
 }
 
 #[no_mangle]
