@@ -2,10 +2,10 @@
 #![no_std]
 
 #[allow(unused_extern_crates)]
-extern crate libos;
+extern crate dynrt;
 
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use libos as os;
+use dynrt as os;
 static THREAD_RESULT: AtomicU8 = AtomicU8::new(0);
 static TLSPROBE_INCREMENT: AtomicUsize = AtomicUsize::new(0);
 

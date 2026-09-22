@@ -74,6 +74,9 @@ pub trait FileSystem {
     fn rmdir(&self, path: &str) -> Result<(), FsError>;
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError>;
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError>;
+    fn chown(&self, _path: &str, _uid: u32, _gid: u32) -> Result<(), FsError> {
+        Err(FsError::InvalidArg)
+    }
 
     /// Optional POSIX namespace operations. Backends that do not persist
     /// these inode kinds keep the default error until they implement them.
@@ -93,6 +96,12 @@ pub trait FileSystem {
     /// 枚举目录 path 第 start 项起的条目，写 "name\n" 到 out。
     /// 返回 (写入字节数, 发出条目数)。
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize);
+
+    /// Resize the filesystem to new_size bytes. Filesystem-agnostic;
+    /// backends that do not support online resize return InvalidArg.
+    fn resize(&self, _new_size: u64) -> Result<(), FsError> {
+        Err(FsError::InvalidArg)
+    }
 
     /// Like `readdir`, but prefixes each record with its POSIX `d_type`.
     /// The default keeps older filesystems compatible and reports unknown.

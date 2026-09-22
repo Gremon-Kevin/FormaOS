@@ -375,6 +375,9 @@ pub struct Process {
     pub state: ProcState,
     pub name: [u8; PROC_NAME_LEN],
     pub name_len: u8,
+    /// Absolute path of the executable the process was started from; backs
+    /// the POSIX `/proc/self/exe` and `/proc/<pid>/exe` readlink targets.
+    pub exe: alloc::string::String,
     pub exit_code: i32,
     /// Process credentials used by VFS discretionary-access checks.
     pub creds: crate::security::Credentials,
@@ -441,6 +444,7 @@ impl Process {
             state: ProcState::Free,
             name: [0u8; PROC_NAME_LEN],
             name_len: 0,
+            exe: alloc::string::String::new(),
             exit_code: 0,
             creds: crate::security::Credentials::root(),
             threads: Vec::new(),

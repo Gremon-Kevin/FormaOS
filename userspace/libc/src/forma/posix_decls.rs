@@ -38,6 +38,10 @@ extern "C" {
     pub fn getpid() -> pid_t;
     pub fn getuid() -> uid_t;
     pub fn getgid() -> gid_t;
+    pub fn getgrgid(gid: gid_t) -> *mut group;
+    pub fn getgrnam(name: *const c_char) -> *mut group;
+    pub fn getpwnam(name: *const c_char) -> *mut passwd;
+    pub fn getpwuid(uid: uid_t) -> *mut passwd;
     pub fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char;
     pub fn mkdir(path: *const c_char, mode: mode_t) -> c_int;
     pub fn rmdir(path: *const c_char) -> c_int;
@@ -47,6 +51,9 @@ extern "C" {
     pub fn fork() -> pid_t;
     pub fn getdents(fd: c_int, buf: *mut c_char, count: size_t) -> ssize_t;
     pub fn getdents64(fd: c_int, dirp: *mut c_void, count: size_t) -> ssize_t;
+    pub fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint) -> c_int;
+    pub fn sem_wait(sem: *mut sem_t) -> c_int;
+    pub fn sem_post(sem: *mut sem_t) -> c_int;
 
     pub fn mmap(addr: *mut c_void, length: size_t, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, length: size_t) -> c_int;
@@ -56,9 +63,29 @@ extern "C" {
     pub fn sched_setscheduler(pid: pid_t, policy: c_int, param: *const sched_param) -> c_int;
     pub fn sched_getscheduler(pid: pid_t) -> c_int;
     pub fn sched_getparam(pid: pid_t, param: *mut sched_param) -> c_int;
+    pub fn strerror(errnum: c_int) -> *mut c_char;
+    pub fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+    pub fn nl_langinfo(item: nl_item) -> *mut c_char;
 }
 
 #[repr(C)]
 pub struct sched_param {
     pub sched_priority: c_int,
 }
+
+pub type nl_item = c_ulong;
+pub const LC_TIME: c_int = 2;
+pub const LC_COLLATE: c_int = 3;
+pub const ABMON_1: nl_item = 0x20000;
+pub const ABMON_2: nl_item = ABMON_1 + 1;
+pub const ABMON_3: nl_item = ABMON_1 + 2;
+pub const ABMON_4: nl_item = ABMON_1 + 3;
+pub const ABMON_5: nl_item = ABMON_1 + 4;
+pub const ABMON_6: nl_item = ABMON_1 + 5;
+pub const ABMON_7: nl_item = ABMON_1 + 6;
+pub const ABMON_8: nl_item = ABMON_1 + 7;
+pub const ABMON_9: nl_item = ABMON_1 + 8;
+pub const ABMON_10: nl_item = ABMON_1 + 9;
+pub const ABMON_11: nl_item = ABMON_1 + 10;
+pub const ABMON_12: nl_item = ABMON_1 + 11;
+pub const D_T_FMT: nl_item = 0x10000;

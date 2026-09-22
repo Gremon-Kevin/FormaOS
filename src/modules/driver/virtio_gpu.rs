@@ -1854,6 +1854,10 @@ pub extern "C" fn flush_rect(x: u32, y: u32, w: u32, h: u32) {
 /// render the software cursor (restore old + draw new), then TRANSFER+FLUSH.
 /// Assumes the controller lock is held and interrupts are disabled.
 unsafe fn flush_locked(ctrl: &mut Controller) {
+    // Guard: if framebuffer DMA not yet allocated/mapped, skip flush.
+    if ctrl.fb_va.is_null() || ctrl.fb_width == 0 || ctrl.fb_height == 0 {
+        return;
+    }
     // 读回验证：高半区 VA 处是否有渲染数据（映射错位排查）
     // 一锤定音：写已知值到高半区 fb_va[0]，读回 + identity 0x28c1000 对比
         // Framebuffer pages are mapped cacheable (WB): glyph pixels rendered by

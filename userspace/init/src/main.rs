@@ -238,21 +238,24 @@ fn main() {
                     continue;
                 }
                 if wlast[i] != 0 && t == wlast[i] {
-                    if wstall[i] == 2 {
-                        put_str("[wd] "); put_name(name); put_str(" pid="); put_u64(pid as u64);
-                        put_str(" state="); put_u64(state as u64); put_str(" last="); put_u64(t);
-                        put_str(" wlast="); put_u64(wlast[i]); put_str(" stall="); put_u64(wstall[i]); put_str("\n");
-                    }
                     wstall[i] += 1;
                     if wstall[i] >= WDOG_STALL_MAX {
+                        // Root-critical services (sysmgr/tty) must not be SIGKILLed
+                        // until pty slots and child processes are reaped on owner
+                        // exit: killing sysmgr here caused a tty pty alloc -16 restart
+                        // storm, turning one heuristic misjudgement into total
+                        // unavailability. state/last_sched are kernel heuristics;
+                        // under tickless/SMP a briefly-unscheduled thread can be
+                        // misreported as state=1. Report only; a real sysmgr exit is
+                        // still restarted by the waitpid path above. Enable controlled
+                        // auto-recovery after pty owner-release and heartbeat exist.
                         put_str("[init] watchdog: ");
                         put_name(name);
-                        put_str(" stalled (pid=");
+                        put_str(" appears stalled (pid=");
                         put_u64(pid as u64);
-                        put_str("), killing\n");
-                        let _ = unsafe { libc::kill(pid as u32 as i32, 9 as i32) };
+                        put_str(") - report only, not killing root service\n");
                         wstall[i] = 0;
-                        wlast[i] = 0;
+                        wlast[i] = t;
                         continue;
                     }
                 } else {

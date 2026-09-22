@@ -108,6 +108,43 @@ fn symlink_resolve(buf: &mut [u8; MAX_PATH], len: usize) -> usize {
     len
 }
 
+/// Lexical-only normalization (join with cwd, collapse `.`/`..`) WITHOUT
+/// following the final symlink. Used by readlink/readlinkat, which must operate
+/// on the named link node itself rather than its target.
+pub fn lexical_resolve_into(path: &str, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
+    let cwd = getcwd();
+    let base = if path.starts_with('/') { "/" } else { cwd.as_str() };
+    let mut components = [(0usize, 0usize); MAX_PATH];
+    let mut component_count = 0usize;
+    for c in base.split('/').chain(path.split('/')) {
+        if c.is_empty() || c == "." { continue; }
+        if c == ".." {
+            component_count = component_count.saturating_sub(1);
+        } else {
+            if component_count == MAX_PATH { return Err(Errno::ENAMETOOLONG); }
+            components[component_count] = (c.as_ptr() as usize, c.len());
+            component_count += 1;
+        }
+    }
+    if component_count == 0 {
+        out[0] = b'/';
+        return Ok(1);
+    }
+    let mut pos = 0usize;
+    for &(ptr, component_len) in &components[..component_count] {
+        if pos >= MAX_PATH { return Err(Errno::ENAMETOOLONG); }
+        out[pos] = b'/';
+        pos += 1;
+        let component = unsafe { core::slice::from_raw_parts(ptr as *const u8, component_len) };
+        for &b in component {
+            if pos >= MAX_PATH { return Err(Errno::ENAMETOOLONG); }
+            out[pos] = b;
+            pos += 1;
+        }
+    }
+    Ok(pos)
+}
+
 pub fn resolve_into(path: &str, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
     let cwd = getcwd();
     let base = if path.starts_with('/') {

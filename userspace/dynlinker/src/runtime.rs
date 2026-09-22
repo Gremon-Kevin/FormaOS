@@ -587,18 +587,18 @@ impl ImageManager {
         if segment_flags & PF_X != 0 {
             return Err(LinkError::new(b"lazy binding: executable GOT page"));
         }
-        if libos::mprotect(page, 4096, libos::PROT_READ | libos::PROT_WRITE) < 0 {
+        if dynrt::mprotect(page, 4096, dynrt::PROT_READ | dynrt::PROT_WRITE) < 0 {
             return Err(LinkError::new(b"lazy binding: GOT write enable failed"));
         }
         unsafe {
             (&*(destination as *const core::sync::atomic::AtomicU64))
                 .store(target, core::sync::atomic::Ordering::Release);
         }
-        let mut restore = libos::PROT_READ;
+        let mut restore = dynrt::PROT_READ;
         if !in_relro && segment_flags & PF_W != 0 {
-            restore |= libos::PROT_WRITE;
+            restore |= dynrt::PROT_WRITE;
         }
-        if libos::mprotect(page, 4096, restore) < 0 {
+        if dynrt::mprotect(page, 4096, restore) < 0 {
             return Err(LinkError::new(
                 b"lazy binding: GOT protection restore failed",
             ));
@@ -746,7 +746,7 @@ impl ImageManager {
             self.nodes[index].refs = 1;
             return Err(error);
         }
-        if self.images[index].tls_memsz != 0 && libos::rtld_unregister_tls(id.as_u64()) < 0 {
+        if self.images[index].tls_memsz != 0 && dynrt::rtld_unregister_tls(id.as_u64()) < 0 {
             self.nodes[index].refs = 1;
             return Err(LinkError::with_status(
                 -16,
@@ -770,7 +770,7 @@ impl ImageManager {
         // the retirement epoch. Finalizer success is not a memory-safety
         // proof: a stale function pointer or TLS address may still exist.
         let retire_epoch = if range.0 != 0 && range.1 > range.0 {
-            libos::rtld_epoch(2, 0)
+            dynrt::rtld_epoch(2, 0)
         } else {
             0
         };
@@ -799,11 +799,11 @@ impl ImageManager {
                 keep.push(entry);
                 continue;
             }
-            if libos::rtld_epoch(3, entry.retire_epoch) == 0 {
+            if dynrt::rtld_epoch(3, entry.retire_epoch) == 0 {
                 keep.push(entry);
                 continue;
             }
-            let _ = libos::munmap(entry.start, (entry.end - entry.start) as usize);
+            let _ = dynrt::munmap(entry.start, (entry.end - entry.start) as usize);
             self.tlsdesc_args.retain(|(owner, _)| *owner != entry.id);
             self.bindings.retain(|binding| {
                 binding.consumer != entry.id && binding.provider != Some(entry.id)
@@ -916,7 +916,7 @@ impl ImageManager {
                 )
             };
             if tls_memsz != 0
-                && libos::rtld_register_tls(
+                && dynrt::rtld_register_tls(
                     id.as_u64(),
                     tls_init,
                     tls_filesz,
@@ -988,13 +988,13 @@ impl ImageManager {
         }
         for image in self.images[first..].iter() {
             if image.tls_memsz != 0 {
-                let _ = libos::rtld_rollback_tls(image.id.as_u64());
+                let _ = dynrt::rtld_rollback_tls(image.id.as_u64());
                 tls::clear_module_offset(image.id.as_u64());
             }
         }
         for image in self.images.drain(first..) {
             if image.end > image.start {
-                let _ = libos::munmap(image.start, (image.end - image.start) as usize);
+                let _ = dynrt::munmap(image.start, (image.end - image.start) as usize);
             }
         }
         self.nodes.truncate(first);

@@ -120,50 +120,178 @@ const MAP_ANONYMOUS_SYS: u64 = 0x20; // 与内核 sys_mm.rs 判定一致
 // Keep these in the base shared ABI. `libsystem.so` itself uses memory
 // operations, so relying on copies emitted into each executable makes its
 // relocations depend on non-exported compiler-builtins symbols.
+#[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn forma_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     for index in 0..len {
         core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
     }
     dst
 }
+#[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn forma_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize).saturating_add(len) {
-        return memcpy(dst, src, len);
+        return forma_memcpy(dst, src, len);
     }
     for index in (0..len).rev() {
         core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
     }
     dst
 }
+#[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn forma_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
     for index in 0..len {
         core::ptr::write_volatile(dst.add(index), value as u8);
     }
     dst
 }
-#[repr(C)]
-struct AllocationHeader {
-    mapping: *mut u8,
-    mapping_len: usize,
-    requested_len: usize,
+// ---------------------------------------------------------------------------
+// Dynamic heap allocator
+//
+// Small allocations (size <= SMALL_MAX, alignment <= 16) are carved from
+// mmap-backed arena blocks and recycled through per-size-class free lists, so
+// steady-state allocation performs no syscall at all. Large or over-aligned
+// allocations still own a dedicated mmap mapping. Both paths carry the same
+// 32-byte header immediately before the payload, which lets free() identify
+// the owner regardless of which independently linked module allocated it.
+// ---------------------------------------------------------------------------
+const HEADER_SIZE: usize = 32;
+const ARENA_BLOCK: usize = 1 << 20; // 1 MiB mapped at a time
+const SMALL_MAX: usize = 2048;
+const SMALL_ALIGN_MAX: usize = 16;
+const MAGIC_LARGE: u64 = 0x464f524d_41414c4c; // "FORM AALL"
+const MAGIC_SMALL: u64 = 0x464f524d_534d4c4c; // "FORM SMLL"
+
+#[repr(C, align(16))]
+struct BlockHeader {
+    magic: u64,
+    requested: u64, // user requested size
+    arg0: u64,      // large: mmap base address; small: size-class index
+    arg1: u64,      // large: mmap length;       small: class payload capacity
 }
+
 #[inline]
-fn align_up(value: usize, align: usize) -> Option<usize> {
+fn align_up(value: usize, alignment: usize) -> Option<usize> {
     value
-        .checked_add(align - 1)
-        .map(|value| value & !(align - 1))
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
 }
-/// Forma's base dynamic allocator ABI. Each allocation owns a private mmap
-/// mapping, which keeps ownership valid across independently linked modules.
-unsafe fn allocate(size: usize, alignment: usize) -> *mut u8 {
+
+// Payload capacity for each size class. Every value is a multiple of 16.
+const CLASSES: [usize; 19] = [
+    16, 32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512, 640, 768, 1024, 1280, 1536, 2048,
+];
+
+struct FreeNode {
+    next: *mut FreeNode,
+}
+
+struct HeapState {
+    free_lists: [*mut FreeNode; CLASSES.len()],
+    cursor: usize,
+    end: usize,
+}
+unsafe impl Sync for HeapState {}
+// UnsafeCell itself is always !Sync; wrap it in a newtype whose Sync safety
+// is provided by HEAP_LOCK.
+struct Heap(UnsafeCell<HeapState>);
+unsafe impl Sync for Heap {}
+impl HeapState {
+    const fn new() -> Self {
+        Self {
+            free_lists: [core::ptr::null_mut(); CLASSES.len()],
+            cursor: 0,
+            end: 0,
+        }
+    }
+}
+
+static HEAP_LOCK: AtomicBool = AtomicBool::new(false);
+static HEAP: Heap = Heap(UnsafeCell::new(HeapState::new()));
+
+#[inline(always)]
+unsafe fn heap_lock() {
+    while HEAP_LOCK
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+#[inline(always)]
+unsafe fn heap_unlock() {
+    HEAP_LOCK.store(false, Ordering::Release);
+}
+
+// Carve one small cell (header + cap payload) from the current arena block,
+// mapping a fresh block first when the current one is exhausted. Caller holds
+// HEAP_LOCK. Block bases and cell strides are 16-aligned so the payload (base
+// + HEADER_SIZE) is always 16-aligned.
+unsafe fn arena_cell(cap: usize) -> *mut u8 {
+    let heap = &mut *HEAP.0.get();
+    let cell = HEADER_SIZE + cap;
+    let cursor = heap.cursor;
+    let base = if cursor == 0 || cursor.checked_add(cell).map_or(true, |next| next > heap.end) {
+        let want = ARENA_BLOCK.max(cell + PAGE_SIZE);
+        let mapped =
+            syscall6_raw(SYS_MMAP, 0, want as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0)
+                as usize;
+        if (mapped as isize) < 0 || mapped == 0 {
+            return core::ptr::null_mut();
+        }
+        heap.cursor = mapped + cell;
+        heap.end = mapped + want;
+        mapped
+    } else {
+        heap.cursor = cursor + cell;
+        cursor
+    };
+    let payload = base + HEADER_SIZE;
+    let header = (payload - HEADER_SIZE) as *mut BlockHeader;
+    *header = BlockHeader {
+        magic: MAGIC_SMALL,
+        requested: 0,
+        arg0: 0,
+        arg1: cap as u64,
+    };
+    payload as *mut u8
+}
+
+unsafe fn allocate_small(size: usize) -> *mut u8 {
+    let idx = match CLASSES.iter().position(|&cap| cap >= size) {
+        Some(idx) => idx,
+        None => return core::ptr::null_mut(),
+    };
+    let cap = CLASSES[idx];
+    heap_lock();
+    let heap = &mut *HEAP.0.get();
+    let mut payload: *mut u8 = heap.free_lists[idx] as *mut u8;
+    if !payload.is_null() {
+        let node = payload as *mut FreeNode;
+        heap.free_lists[idx] = (*node).next;
+    } else {
+        payload = arena_cell(cap);
+    }
+    heap_unlock();
+    if payload.is_null() {
+        return core::ptr::null_mut();
+    }
+    let header = (payload as usize - HEADER_SIZE) as *mut BlockHeader;
+    (*header).requested = size as u64;
+    (*header).arg0 = idx as u64;
+    payload
+}
+
+// Large or over-aligned allocation: one dedicated mmap per allocation, header
+// parked immediately before an alignment-correct payload (legacy behaviour).
+unsafe fn allocate_large(size: usize, alignment: usize) -> *mut u8 {
     if alignment == 0 || !alignment.is_power_of_two() {
         return core::ptr::null_mut();
     }
     let requested = size.max(1);
-    let total = match core::mem::size_of::<AllocationHeader>()
+    let total = match HEADER_SIZE
         .checked_add(requested)
         .and_then(|value| value.checked_add(alignment - 1))
         .and_then(|value| align_up(value, PAGE_SIZE))
@@ -171,25 +299,35 @@ unsafe fn allocate(size: usize, alignment: usize) -> *mut u8 {
         Some(value) => value,
         None => return core::ptr::null_mut(),
     };
-    let mapping = syscall6_raw(SYS_MMAP, 0, total as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0) as *mut u8;
+    let mapping =
+        syscall6_raw(SYS_MMAP, 0, total as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0)
+            as *mut u8;
     if (mapping as isize) < 0 || mapping.is_null() {
         return core::ptr::null_mut();
     }
-    let payload = match align_up(
-        mapping as usize + core::mem::size_of::<AllocationHeader>(),
-        alignment,
-    ) {
+    let payload = match align_up(mapping as usize + HEADER_SIZE, alignment) {
         Some(value) => value,
         None => return core::ptr::null_mut(),
     };
-    let header = (payload - core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
-    *header = AllocationHeader {
-        mapping,
-        mapping_len: total,
-        requested_len: requested,
+    let header = (payload - HEADER_SIZE) as *mut BlockHeader;
+    *header = BlockHeader {
+        magic: MAGIC_LARGE,
+        requested: requested as u64,
+        arg0: mapping as u64,
+        arg1: total as u64,
     };
     payload as *mut u8
 }
+
+#[inline]
+unsafe fn allocate(size: usize, alignment: usize) -> *mut u8 {
+    if alignment.is_power_of_two() && alignment <= SMALL_ALIGN_MAX && size <= SMALL_MAX {
+        allocate_small(size.max(1))
+    } else {
+        allocate_large(size, alignment)
+    }
+}
+
 struct SystemAllocator;
 unsafe impl GlobalAlloc for SystemAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -201,24 +339,45 @@ unsafe impl GlobalAlloc for SystemAllocator {
 }
 #[global_allocator]
 static SYSTEM_ALLOCATOR: SystemAllocator = SystemAllocator;
+
 #[no_mangle]
 pub extern "C" fn malloc(size: usize) -> *mut u8 {
     unsafe { allocate(size, 16) }
 }
+
 #[no_mangle]
 pub extern "C" fn free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
     unsafe {
-        let header = ptr.sub(core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
-        let _ = syscall2_raw(
-            SYS_MUNMAP,
-            (*header).mapping as u64,
-            (*header).mapping_len as u64,
-        );
+        // Foreign pointers (raw mmap results, stack/global addresses that land
+        // at a page boundary) carry no header; never dereference before it.
+        if (ptr as usize) & (PAGE_SIZE - 1) < HEADER_SIZE {
+            return;
+        }
+        let header = (ptr as usize - HEADER_SIZE) as *mut BlockHeader;
+        match (*header).magic {
+            MAGIC_LARGE => {
+                let _ = syscall2_raw(SYS_MUNMAP, (*header).arg0, (*header).arg1);
+            }
+            MAGIC_SMALL => {
+                let idx = (*header).arg0 as usize;
+                if idx >= CLASSES.len() {
+                    return;
+                }
+                heap_lock();
+                let heap = &mut *HEAP.0.get();
+                let node = ptr as *mut FreeNode;
+                (*node).next = heap.free_lists[idx];
+                heap.free_lists[idx] = node;
+                heap_unlock();
+            }
+            _ => {}
+        }
     }
 }
+
 #[no_mangle]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
     let total = match count.checked_mul(size) {
@@ -237,25 +396,81 @@ pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
 pub extern "C" fn forma_libc_version_patch() -> u32 {
     189
 }
-#[no_mangle]
-pub unsafe extern "C" fn realloc(ptr: *mut u8, size: usize) -> *mut u8 {
+
+// Shared realloc core. `align` is the alignment the new block must satisfy
+// (C realloc always uses 16; Rust passes the original layout alignment).
+unsafe fn realloc_aligned(ptr: *mut u8, align: usize, new_size: usize) -> *mut u8 {
     if ptr.is_null() {
-        return malloc(size);
+        return allocate(new_size, align);
     }
-    if size == 0 {
+    if new_size == 0 {
         free(ptr);
         return core::ptr::null_mut();
     }
-    let header = ptr.sub(core::mem::size_of::<AllocationHeader>()) as *mut AllocationHeader;
-    let old_len = (*header).requested_len;
-    let replacement = malloc(size);
+    if (ptr as usize) & (PAGE_SIZE - 1) < HEADER_SIZE {
+        return core::ptr::null_mut();
+    }
+    let header = (ptr as usize - HEADER_SIZE) as *mut BlockHeader;
+    if (*header).magic == MAGIC_SMALL
+        && align <= SMALL_ALIGN_MAX
+        && new_size <= SMALL_MAX
+    {
+        let idx = (*header).arg0 as usize;
+        if idx < CLASSES.len() && new_size <= CLASSES[idx] {
+            // Existing cell already has enough capacity: reuse in place.
+            (*header).requested = new_size as u64;
+            return ptr;
+        }
+    } else if (*header).magic != MAGIC_SMALL && (*header).magic != MAGIC_LARGE {
+        return core::ptr::null_mut();
+    }
+    let replacement = allocate(new_size, align);
     if replacement.is_null() {
         return core::ptr::null_mut();
     }
-    core::ptr::copy_nonoverlapping(ptr, replacement, old_len.min(size));
+    let old_len = (*header).requested as usize;
+    core::ptr::copy_nonoverlapping(ptr, replacement, old_len.min(new_size));
     free(ptr);
     replacement
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn realloc(ptr: *mut u8, size: usize) -> *mut u8 {
+    realloc_aligned(ptr, 16, size)
+}
+
+// Rust's dynamically linked std shim uses these symbols instead of the C
+// allocator entry points. Keep both ABIs on the same Forma allocator so a
+// Vec/String allocation is never released through an unrelated runtime.
+#[no_mangle]
+pub unsafe extern "C" fn __rust_alloc(size: usize, align: usize) -> *mut u8 {
+    allocate(size, align)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __rust_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    let ptr = allocate(size, align);
+    if !ptr.is_null() {
+        core::ptr::write_bytes(ptr, 0, size);
+    }
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __rust_dealloc(ptr: *mut u8, _size: usize, _align: usize) {
+    free(ptr);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __rust_realloc(
+    ptr: *mut u8,
+    _old_size: usize,
+    align: usize,
+    new_size: usize,
+) -> *mut u8 {
+    realloc_aligned(ptr, align, new_size)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut u8 {
     if alignment == 0 || !alignment.is_power_of_two() || size % alignment != 0 {
@@ -263,6 +478,7 @@ pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut u8
     }
     allocate(size, alignment)
 }
+
 #[no_mangle]
 pub unsafe extern "C" fn posix_memalign(out: *mut *mut u8, alignment: usize, size: usize) -> i32 {
     if out.is_null() || alignment < core::mem::size_of::<usize>() || !alignment.is_power_of_two() {
@@ -600,9 +816,9 @@ mod api;
 pub use api::*;
 mod entry;
 mod impl_x86_64;
-mod impl_linux_compat;
+mod posix;
 pub use impl_x86_64::{read, write, open, openat, close, exp, log, fork, vfork, execve, wait4, exit, getpid, getppid, getuid, geteuid, getgid, getegid, kill, getcwd, chdir, unlink, rename, mkdir, rmdir, dup, dup2, pipe, pipe2, lseek, ftruncate, fstat, fstatat, stat, fchmod, fchown, brk, mmap, munmap, mprotect, msync, ioctl, select, poll, TIOCGWINSZ, FIONREAD, winsize, clock_gettime, clock_getres, timer_create, timer_settime, timer_delete, nanosleep, sigaction, sigprocmask, sigreturn, getrlimit, setrlimit, getrandom, sysconf, sched_yield, fcntl, arch_prctl, getdents64, set_tid_address, gettid, reboot, clone, prlimit64, access, umask, mkdirat, fchdir, setuid, setgid, setreuid, setregid, futex, S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK, S_IRWXU, S_IRUSR, S_IWUSR, S_IXUSR, S_IRWXG, S_IRGRP, S_IWGRP, S_IXGRP, S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX, S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK, abort, _exit, opendir, closedir, readdir_r, fdopendir, dirfd, fsync, chmod, chown, lchown, mkfifo, readlink, realpath, symlink, linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat, setenv, unsetenv, getenv, gethostname, getpwuid_r, getaddrinfo, freeaddrinfo, gai_strerror, socketpair, socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt, strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp, getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp, forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query, forma_driver_register, forma_driver_heartbeat, forma_driver_set_state, forma_console_write, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
-pub use impl_linux_compat::*;
+pub use posix::*;
 // Forma extensions: process table query / scheduler stats (used by init).
 #[no_mangle]
 pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
@@ -656,4 +872,92 @@ pub unsafe extern "C" fn forma_last_sched(pid: i32) -> u64 {
     );
     ret
 }
-// t`n
+pub use posix::sendfile;
+
+// Forma's dynamic ABI also supplies the compiler-runtime symbols emitted by
+// optimized uutils builds. These implementations are self-contained so LTO
+// does not pull in a Linux or host libgcc/libm.
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_udivti3(n: u128, d: u128) -> u128 {
+    if d == 0 { return 0; }
+    let mut q = 0u128;
+    let mut r = 0u128;
+    for bit in (0..128).rev() {
+        r = (r << 1) | ((n >> bit) & 1);
+        if r >= d { r -= d; q |= 1u128 << bit; }
+    }
+    q
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_umodti3(n: u128, d: u128) -> u128 {
+    if d == 0 { return 0; }
+    let mut r = 0u128;
+    for bit in (0..128).rev() {
+        r = (r << 1) | ((n >> bit) & 1);
+        if r >= d { r -= d; }
+    }
+    r
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_floatuntidf(value: u128) -> f64 {
+    let hi = (value >> 64) as u64;
+    let lo = value as u64;
+    (hi as f64) * 18446744073709551616.0 + lo as f64
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_powidf2(mut base: f64, mut exp: i32) -> f64 {
+    if exp < 0 { return 1.0 / forma_powidf2(base, -exp); }
+    let mut result = 1.0;
+    while exp != 0 {
+        if exp & 1 != 0 { result *= base; }
+        base *= base;
+        exp >>= 1;
+    }
+    result
+}
+#[inline]
+fn forma_floor(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 { return x; }
+    let i = x as i64;
+    let y = i as f64;
+    if x < y { y - 1.0 } else { y }
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_floor_export(x: f64) -> f64 { forma_floor(x) }
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_ceil_export(x: f64) -> f64 { -forma_floor(-x) }
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_trunc_export(x: f64) -> f64 {
+    if !x.is_finite() { x } else if x >= 0.0 { forma_floor(x) } else { -forma_floor(-x) }
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_round_export(x: f64) -> f64 {
+    if !x.is_finite() { x } else if x >= 0.0 { forma_floor(x + 0.5) } else { -forma_floor(-x + 0.5) }
+}
+#[inline(never)]
+#[no_mangle]
+pub extern "C" fn forma_truncf_export(x: f32) -> f32 { forma_trunc_export(x as f64) as f32 }
+
+// Keep the compiler-runtime ABI visible from the shared object. These entry
+// points are called by separately linked LTO objects, so no local reference
+// exists that would otherwise prevent section garbage collection.
+#[used] static FORMA_KEEP_MEMCPY: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = forma_memcpy;
+#[used] static FORMA_KEEP_MEMMOVE: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = forma_memmove;
+#[used] static FORMA_KEEP_MEMSET: unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 = forma_memset;
+#[used] static FORMA_KEEP_UDIV: extern "C" fn(u128, u128) -> u128 = forma_udivti3;
+#[used] static FORMA_KEEP_UMOD: extern "C" fn(u128, u128) -> u128 = forma_umodti3;
+#[used] static FORMA_KEEP_FLOAT: extern "C" fn(u128) -> f64 = forma_floatuntidf;
+#[used] static FORMA_KEEP_POW: extern "C" fn(f64, i32) -> f64 = forma_powidf2;
+#[used] static FORMA_KEEP_FLOOR: extern "C" fn(f64) -> f64 = forma_floor_export;
+#[used] static FORMA_KEEP_CEIL: extern "C" fn(f64) -> f64 = forma_ceil_export;
+#[used] static FORMA_KEEP_TRUNC: extern "C" fn(f64) -> f64 = forma_trunc_export;
+#[used] static FORMA_KEEP_ROUND: extern "C" fn(f64) -> f64 = forma_round_export;
+#[used] static FORMA_KEEP_TRUNCF: extern "C" fn(f32) -> f32 = forma_truncf_export;

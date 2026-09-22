@@ -7,7 +7,7 @@ use crate::inode::{Inode as VfsInode, InodeKind};
 use crate::redoxfs_disk::FormaDisk;
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
-use redoxfs::{FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
+use redoxfs::{Disk, FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
 use syscall::error::{Error as SysError, Result as SysResult, EIO};
 
 /// Superblock lock (P3/P4): guards the mounted RedoxFileSystem object and
@@ -436,6 +436,8 @@ pub fn mounted() -> bool {
     REDOX.lock().is_some()
 }
 
+
+
 pub struct RedoxFs;
 
 impl VfsFileSystem for RedoxFs {
@@ -525,8 +527,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
-        crate::idt::serial_hex_line("[D] RF-unlink pid=", crate::sched::current_pid() as u64);
-        crate::idt::serial_line(path);
         invalidate_file_cache();
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
         with_fs(|fs| {
@@ -559,8 +559,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
-        crate::idt::serial_hex_line("[D] RF-rename pid=", crate::sched::current_pid() as u64);
-        crate::idt::serial_line(old);
         invalidate_file_cache();
         let (old_parent, old_name) = parent_and_name(old).ok_or(FsError::InvalidArg)?;
         let (new_parent, new_name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
@@ -585,6 +583,59 @@ impl VfsFileSystem for RedoxFs {
             })
             .map_err(fs_error)
         })
+    }
+
+    fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let mut node = resolve(tx, path)?;
+                node.data_mut().set_uid(uid);
+                node.data_mut().set_gid(gid);
+                tx.sync_tree(node)
+            })
+            .map_err(fs_error)
+        })
+    }
+
+    fn resize(&self, new_size: u64) -> Result<(), FsError> {
+        use redoxfs::{BlockAddr, BlockMeta};
+        let mut guard = REDOX.lock();
+        let fs = guard.as_mut().ok_or(FsError::Io)?;
+
+        let disk_size = unsafe { fs.disk.size() }.map_err(|_| FsError::Io)?;
+        let old_size = fs.header.size();
+        let old_blocks = old_size / redoxfs::BLOCK_SIZE;
+        let new_blocks = new_size / redoxfs::BLOCK_SIZE;
+
+        if new_blocks == old_blocks {
+            return Ok(());
+        }
+
+        let (start, end, shrink) = if new_blocks < old_blocks {
+            (new_blocks, old_blocks, true)
+        } else {
+            (old_blocks, new_blocks, false)
+        };
+
+        unsafe {
+            let allocator = fs.allocator_mut();
+            for index in start..end {
+                let addr = BlockAddr::new(index, BlockMeta::default());
+                if shrink {
+                    allocator.allocate_exact(addr);
+                } else {
+                    allocator.deallocate(addr);
+                }
+            }
+        }
+
+        fs.tx(|tx| {
+            tx.header.size = new_blocks.into();
+            Ok(())
+        }).map_err(fs_error)?;
+
+        Ok(())
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
@@ -668,7 +719,19 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readlink(&self, path: &str, out: &mut [u8]) -> Result<usize, FsError> {
-        self.read_at(path, 0, out)
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let node = resolve_once(tx, path)?;
+                if !node.data().is_symlink() {
+                    return Err(sys_error(FsError::InvalidArg));
+                }
+                let size = node.data().size() as usize;
+                let copy = size.min(out.len());
+                if copy == 0 { return Ok(0); }
+                let n = tx.read_node(node.ptr(), 0, &mut out[..copy], 0, 0)?;
+                Ok(n)
+            }).map_err(fs_error)
+        })
     }
 
     fn hardlink(&self, old: &str, new: &str) -> Result<(), FsError> {

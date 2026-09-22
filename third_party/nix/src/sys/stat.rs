@@ -2,6 +2,8 @@
 pub use libc::c_uint;
 #[cfg(any(target_os = "netbsd", freebsdlike))]
 pub use libc::c_ulong;
+#[cfg(target_os = "forma")]
+pub use libc::c_uint;
 pub use libc::stat as FileStat;
 pub use libc::{dev_t, mode_t};
 
@@ -64,6 +66,8 @@ libc_bitflags! {
 pub type type_of_file_flag = c_uint;
 #[cfg(any(freebsdlike, target_os = "netbsd"))]
 pub type type_of_file_flag = c_ulong;
+#[cfg(target_os = "forma")]
+pub type type_of_file_flag = c_uint;
 
 #[cfg(bsd)]
 libc_bitflags! {

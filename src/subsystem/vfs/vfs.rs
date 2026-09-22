@@ -34,6 +34,7 @@ pub enum Errno {
     EROFS,
     EBUSY,
     EAGAIN,
+    EXDEV,
 }
 
 impl Errno {
@@ -55,6 +56,7 @@ impl Errno {
             Errno::EROFS => "read-only file system",
             Errno::EBUSY => "device or resource busy",
             Errno::EAGAIN => "resource temporarily unavailable",
+            Errno::EXDEV => "invalid cross-device link",
         }
     }
 }
@@ -96,11 +98,11 @@ mod io;
 mod path;
 
 pub use self::dir::{
-    fd_is_dir, mkdir, readdir_fd_typed, rename, rewind_readdir_fd, rmdir, unlink,
+    fd_is_dir, hardlink, mkdir, readdir_fd_typed, readlink, rename, rewind_readdir_fd, rmdir, symlink, unlink,
 };
 pub use self::fd::{close, dup, fd_node_id, fd_path, open, open_at};
 pub use self::io::{fstat, lseek, read, stat, truncate_fd, write};
-pub use self::path::{chdir, getcwd, resolve_into};
+pub use self::path::{chdir, getcwd, lexical_resolve_into, resolve_into};
 
 /// The system image is immutable independently of POSIX ownership.  This is
 /// intentionally enforced in VFS so root cannot modify boot-critical files.
@@ -183,6 +185,20 @@ pub fn chmod(path: &str, mode: u16) -> Result<(), Errno> {
         return Err(Errno::EPERM);
     }
     FsDriver::chmod(&backend, abs, mode)
+}
+
+pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), Errno> {
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    ensure_mutable_path(abs)?;
+    check_parent_search(abs)?;
+    let backend = crate::fs_driver::FsBackend::for_path(abs);
+    let creds = crate::security::current();
+    if !creds.is_root() {
+        return Err(Errno::EPERM);
+    }
+    FsDriver::chown(&backend, abs, uid, gid)
 }
 
 pub fn access(path: &str, mode: u8) -> Result<(), Errno> {

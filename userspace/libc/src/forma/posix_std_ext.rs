@@ -1,4 +1,4 @@
-﻿// FormaOS libc — std 编译所需的 POSIX 补充声明（新增 target_os=forma 适配）
+// FormaOS libc std 兼容扩展: POSIX 类型/常量/函数, target_os=forma 专用
 macro_rules! impl_cc {
     ($t:ty) => {
         impl core::clone::Clone for $t {
@@ -9,21 +9,15 @@ macro_rules! impl_cc {
     };
 }
 
-// 这些符号是官方 std 的 unix/linux 分支在 forma target 下编译时引用的；
-// 声明与官方 libc 平台分支同构，实现由运行期共享库 libsystem.so 提供（对标 macOS libSystem）。
-
+// 閺夆晜鐟ょ花铏圭箔閿曗偓瑜板潡寮伴姘辨毉闁?std 闁?unix/linux 闁告帒妫欓弫顕€宕?forma target 濞戞挸顑囩槐顏嗘嫚閹寸偞顦х€殿喗娲滈弫銈夋儍閸曞墎骞?// 濠㈠湱澧楀Σ鎴炵▔鎼达紕鏆柡?libc 妤犵偛鍟胯ぐ鎾礆閸℃ɑ鏆滈柛姘湰閻庮垶鏁嶇仦鐣屾澖闁绘粍澹嗛弫杈ㄦ交閹邦垼鏀介柡鍫㈠枎閸欌剝绂嶉銏㈡皑 libsystem.so 闁圭粯鍔掔欢鐢告晬閸繍鍤犻柡?macOS libSystem闁挎稑顦埀?
 use crate::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulong, c_ushort, c_void, clockid_t, dirent, dirent64, iovec, mode_t, off_t, passwd, pid_t, sa_family_t, siginfo_t, sighandler_t, sigset_t, size_t, sockaddr, socklen_t, ssize_t, stat, time_t, timespec, uid_t, gid_t};
 
-// ---------- 常量 ----------
+// ---------- 閻㈩垱鎮傞崳?----------
 
 // errno
-pub const EFAULT: c_int = 14;
-pub const ENOTSUP: c_int = 95;
-pub const ECHILD: c_int = 10;
 
-// 文件模式
+// 闁哄倸娲ｅ▎銏犖熼垾宕囩
 
-// 文件锁
 pub const LOCK_SH: c_int = 1;
 pub const LOCK_EX: c_int = 2;
 pub const LOCK_NB: c_int = 4;
@@ -52,7 +46,7 @@ pub const SS_DISABLE: c_int = 2;
 pub const SIGSTKSZ: size_t = 8192;
 pub const AT_MINSIGSTKSZ: c_ulong = 51;
 
-// wait / signal 状态宏常量
+// wait / signal 闁绘鍩栭埀顑跨閻ｎ垳鏁幖浣告
 pub const WEXITED: c_int = 0x00000004;
 pub const CLD_EXITED: c_int = 1;
 pub const CLD_KILLED: c_int = 2;
@@ -76,7 +70,6 @@ pub const STATX_BLOCKS: c_int = 0x00000400;
 pub const STATX_BASIC_STATS: c_uint = 0x000007ff;
 pub const STATX_BTIME: c_uint = 0x00000800;
 
-// 其他
 pub const PIPE_BUF: size_t = 4096;
 pub const IOV_MAX: c_int = 1024;
 pub const UIO_MAXIOV: c_int = 1024;
@@ -92,7 +85,7 @@ pub const POSIX_SPAWN_SETPGROUP: c_int = 0x02;
 pub const POSIX_SPAWN_SETSID: c_int = 0x04;
 pub const POSIX_SPAWN_SETSIGDEF: c_int = 0x10;
 
-// ---------- 类型 ----------
+// ---------- 缂侇偉顕ч悗?----------
 
 #[repr(C)]
 pub struct stack_t {
@@ -205,7 +198,7 @@ pub struct posix_spawnattr_t {
 }
 impl_cc!(posix_spawnattr_t);
 
-// ---------- 函数声明（实现由 libsystem.so 提供） ----------
+// ---------- 闁告垼濮ら弳鐔哥珶閻楀牊顫栭柨娑樼墕閻ゅ嫰鎮抽幍顔芥殸 libsystem.so 闁圭粯鍔掔欢鐢告晬?----------
 
 extern "C" {
     pub fn fchmodat(dirfd: c_int, pathname: *const c_char, mode: mode_t, flags: c_int) -> c_int;
@@ -251,7 +244,7 @@ extern "C" {
     pub fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t;
 }
 
-// ---------- 内联宏函数（对标官方 libc 的宏/内联实现） ----------
+// ---------- 闁告劕鎳撴禒鍫⑩偓鐟扮箰閸ら亶寮敮顔剧閻庝絻顫夐悥锝団偓瑙勆戦弻?libc 闁汇劌瀚悾?闁告劕鎳撴禒鍫⑩偓鍦仧楠炲洭鏁?----------
 
 #[inline]
 pub unsafe fn CMSG_FIRSTHDR(mhdr: *const msghdr) -> *mut cmsghdr {
@@ -293,43 +286,8 @@ pub const unsafe fn CMSG_LEN(length: c_uint) -> c_uint {
     (cmsg_alignment_next(core::mem::size_of::<cmsghdr>() as size_t) + length as usize) as c_uint
 }
 
-// wait 状态宏
-#[inline]
-pub const fn WIFEXITED(status: c_int) -> bool {
-    (status & 0x7f) == 0
-}
 
-#[inline]
-pub const fn WIFSIGNALED(status: c_int) -> bool {
-    ((status & 0x7f) + 1) as i8 >= 2
-}
-
-#[inline]
-pub const fn WIFSTOPPED(status: c_int) -> bool {
-    (status & 0xff) == 0x7f
-}
-
-#[inline]
-pub const fn WIFCONTINUED(status: c_int) -> bool {
-    (status & 0xffff) == 0xffff
-}
-
-#[inline]
-pub const fn WEXITSTATUS(status: c_int) -> c_int {
-    (status >> 8) & 0xff
-}
-
-#[inline]
-pub const fn WTERMSIG(status: c_int) -> c_int {
-    status & 0x7f
-}
-
-#[inline]
-pub const fn WSTOPSIG(status: c_int) -> c_int {
-    (status >> 8) & 0xff
-}
-
-// -- CPU affinity（std 的 sys/pal/unix/thread 需要）--
+// -- CPU affinity閿涘澃td 閻?sys/pal/unix/thread 闂団偓鐟曚緤绱?-
 #[repr(C)]
 pub struct cpu_set_t {
     bits: [c_ulong; 16],
@@ -345,16 +303,16 @@ pub fn CPU_COUNT(cpuset: &cpu_set_t) -> c_int {
     count as c_int
 }
 
-// -- 常量（Linux ABI 值，与官方 libc 一致）--
+// -- 閻㈩垱鎮傞崳娲晬閸︾垊nux ABI 闁稿﹦銆嬬槐婵囩▔鎼达紕鏆柡?libc 濞戞挴鍋撻柤鐤彧缁?-
 pub const TCP_DEFER_ACCEPT: c_int = 9;
 pub const SO_MARK: c_int = 36;
 pub const SYS_statx: c_long = 332;
 pub const SYS_copy_file_range: c_long = 326;
 
-// -- 类型 --
+// -- 缂侇偉顕ч悗?--
 pub type loff_t = c_longlong;
 
-// -- extern 声明（实现由运行期 libsystem.so 提供）--
+// -- extern 濠㈠湱澧楀Σ鎴︽晬閸繄鏉介柣婊勫閺佽鲸娼婚幇顖ｆ斀闁?libsystem.so 闁圭粯鍔掔欢鐢告晬?-
 extern "C" {
     pub fn memcpy(dest: *mut c_void, src: *const c_void, n: size_t) -> *mut c_void;
     pub fn res_init() -> c_int;
@@ -370,4 +328,84 @@ extern "C" {
     pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: c_short) -> c_int;
     pub fn posix_spawnattr_setpgroup(attr: *mut posix_spawnattr_t, pgroup: pid_t) -> c_int;
     pub fn posix_spawnattr_setsigdefault(attr: *mut posix_spawnattr_t, sigdefault: *const sigset_t) -> c_int;
+}
+
+// ============================================================================
+// std 闁?unix/linux PAL 闁?target_os=forma 濞戞挸顑囩槐顏嗘嫚閹寸偛顣查梻鍥ｅ亾闁汇劌瀚棢闁稿繐鎳庨敍鎰板及鎼存稈鍋?// 濞寸姴鎳忛弻濠冩櫠?forma 妤犵偛鍟胯ぐ鎾礆閸℃ɑ鏆滈柨娑樺缁楀寮ㄩ悷鏉啃楅悗瑙勆戦弻?libc 闁稿繑婀圭划顒勭嵁閸愭彃閰遍柨娑欑☉閻栧爼鏌岃箛鎾崇悼 Linux x86_64 ABI
+// 闁稿﹦銆嬬槐妾歵d 閺夆晜鐟ょ花铏规崉椤栨氨绐為柟?Linux 閻犲浂鍘虹粻鐔奉嚕閺囩姵鏆忛柨娑橆檧缁辩渽xtern 闁告垼濮ら弳鐔哥閸涱剝绀嬮柛妯煎枎閻庣兘鏁嶇仦鐣屾澖闁绘粍澹嗛弫?libsystem.so
+// 闁圭粯鍔掔欢鐢稿Υ娣囩Ψkedev/major/minor 闁哄嫷鍨抽崙鑺ユ媴瀹ュ牏绠ョ紒?const fn闁挎稑濂旂粭灞剧▔婵犲啰鍩?libc 濞戞挴鍋撻柡宥呭槻閸炴挳鎳曢弬鍓ц壘婵縿鍊戦埀?// ============================================================================
+
+// -- errno闁挎稑娼妔m-generic/errno.h闁?-
+
+// -- sigaction sa_flags闁挎稑娼妑ch/x86 include/uapi/asm/signal.h闁?-
+pub const SA_SIGINFO: c_int = 0x0000_0004;
+pub const SA_ONSTACK: c_int = 0x0800_0000;
+
+// -- 濞ｅ洠鈧啿濞囩紓鍌涚墪瑜板潡鏁嶉崸鍗筩h/x86 include/uapi/asm/signal.h闁?-
+pub const SIGSTKFLT: c_int = 16;
+pub const SIGPWR: c_int = 30;
+
+// -- TCP 闂侇偄顦甸妴宥夋晬閸ф樆clude/uapi/linux/tcp.h闁?-
+pub const TCP_QUICKACK: c_int = 12;
+
+// -- 闁告柣鍔嶉埀顑跨窔閹藉ジ骞掗妷顖滅glibc dlfcn.h闁挎稒鐡揟LD_DEFAULT 濞戞捁娅ｉ埞鏍矗閵夛妇鍔撮柨?-
+pub const RTLD_DEFAULT: *mut c_void = 0 as *mut c_void;
+
+// -- pidfd syscall 闁告瑥鍤栫槐妾?6_64 asm/unistd_64.h闁?-
+pub const SYS_pidfd_send_signal: c_long = 424;
+pub const SYS_pidfd_open: c_long = 434;
+
+// -- pidfd 閻㈩垱鎮傞崳娲晬閸ф樆clude/uapi/linux/pidfd.h闁?-
+pub const PIDFD_INFO_PID: c_uint = 1 << 0;
+pub const PIDFD_INFO_EXIT: c_uint = 1 << 3;
+pub const PIDFD_SIGNAL_PROCESS_GROUP: c_uint = 1 << 2;
+// _IOWR(0xFF, 11, struct pidfd_info)闁挎稑顔抜zeof(pidfd_info) == 64
+pub const PIDFD_GET_INFO: c_ulong = 0xc040_ff0b;
+
+// -- pidfd_info闁挎稑娼焠clude/uapi/linux/pidfd.h闁挎稑鑻粩椋庝沪閳?64 閻庢稒顨夋俊顓㈡晬?-
+#[repr(C)]
+pub struct pidfd_info {
+    pub mask: u64,
+    pub cgroupid: u64,
+    pub pid: u32,
+    pub tgid: u32,
+    pub ppid: u32,
+    pub ruid: u32,
+    pub rgid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub suid: u32,
+    pub sgid: u32,
+    pub fsuid: u32,
+    pub fsgid: u32,
+    pub exit_code: i32,
+}
+impl_cc!(pidfd_info);
+
+// -- 閻犱焦鍎抽ˇ顒勫矗妞嬪海妞介悷娆欑悼閻栨粓鏁嶉崸鎼噄bc sysmacros.h闁挎稑鐬奸崙鑺ユ媴瀹ュ牏绠ョ紒鐘愁殣缁辨繈寮悩鎻掓暥闁哄秹鏅茬欢椋庢導閺嶇數绀?-
+pub const fn major(dev: crate::dev_t) -> u32 {
+    ((dev >> 8) & 0xfff) as u32
+}
+
+pub const fn minor(dev: crate::dev_t) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & 0xfff00)) as u32
+}
+
+pub const fn makedev(maj: u32, min: u32) -> crate::dev_t {
+    let maj = maj as u64;
+    let min = min as u64;
+    ((maj & 0xfffff000) << 32)
+        | ((maj & 0x0000_0fff) << 8)
+        | ((min & 0xffff_ff00) << 12)
+        | (min & 0x0000_00ff)
+}
+
+// -- 闁哄倸娲ｅ▎銏㈠寲閼姐倗鍩犻柨娑樼墔缁酣宕㈤悢椋庘偓鐑芥晬濞戞鏉介柣婊勫閺?libsystem.so 闁圭粯鍔掔欢鐢告晬鐏炵偓寮撻柡鈧娑樼槷闁哄啯鍎肩换鎴﹀炊?-ENOSYS闁?-
+extern "C" {
+    pub fn renameat(
+        olddirfd: c_int,
+        oldpath: *const c_char,
+        newdirfd: c_int,
+        newpath: *const c_char,
+    ) -> c_int;
 }

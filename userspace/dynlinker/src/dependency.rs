@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use libos as os;
+use dynrt as os;
 
 use crate::{
     diagnostic,
@@ -289,22 +289,31 @@ fn load_name_untrusted(
     cache: &mut SearchCache,
 ) -> Option<Box<Image>> {
     let (mut path, digest, expected_name) = {
-        let system = cache.untrusted_system_cache()?;
+        let Some(system) = cache.untrusted_system_cache() else {
+            return None;
+        };
         let entry = if name.first() == Some(&b'/') {
             let path_name = name.rsplit(|byte| *byte == b'/').next()?;
-            let entry = system.lookup_ref(path_name)?;
-            (entry.path == name).then_some(entry)?
+            let Some(entry) = system.lookup_ref(path_name) else {
+                return None;
+            };
+            if entry.path != name {
+                return None;
+            }
+            entry
         } else {
-            system.lookup_ref(name)?
+            let Some(entry) = system.lookup_ref(name) else {
+                return None;
+            };
+            entry
         };
         (entry.path.clone(), entry.digest, entry.path.clone())
     };
     path.push(0);
     let loaded = image::load_verified_untrusted(&path, digest);
-    let image = loaded.ok().filter(|image| {
+    loaded.ok().filter(|image| {
         name.first() != Some(&b'/') || image.name == name || image.name == expected_name
-    });
-    image
+    })
 }
 
 fn already_loaded(images: &[Image], name: &[u8]) -> bool {

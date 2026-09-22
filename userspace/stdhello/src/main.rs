@@ -1,7 +1,7 @@
 #![feature(restricted_std)]
 
-// 入口（_start / unwind ABI）由 forma-libc 提供，程序零认知；此处仅直接
-// 探测 libc 移植身份符号。
+// 入口（_start / unwind ABI）由用户态运行时（libc/libsystem）提供，程序零
+// 认知；此处仅直接探测 libc 移植身份符号。
 unsafe extern "C" {
     fn forma_libc_version_patch() -> u32;
 }

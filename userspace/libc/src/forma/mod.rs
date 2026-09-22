@@ -1,11 +1,11 @@
-﻿// forma-libc/src/lib.rs 鈥?FormaOS libc replacement
+// forma-libc/src/lib.rs 闂?FormaOS libc replacement
 //
 // This crate provides a libc-compatible API using FormaOS syscall numbers.
 // It is named "libc" ([lib] name = "libc" in Cargo.toml) so that when the
 // real Rust std is built for the "forma" target via -Zbuild-std, its
 // `extern crate libc` resolves to this crate.
 //
-// Syscall numbers match those defined in userspace/libos/src/syscall.rs:
+// Syscall numbers match those defined in userspace/dynrt/src/syscall.rs:
 //   read=3, write=4, open=5, close=6, fork=2, execve=11, exit=1,
 //   mmap=90, munmap=91, mprotect=125, getpid=20, getuid=24, getgid=47,
 //   clock_gettime=228, nanosleep=229, poll=168, select=142,
@@ -18,7 +18,7 @@
 
 use crate::*;
 
-// 动态链接 POSIX 函数声明（实现由 libsystem.so 提供）。
+// 闂佸憡鏌ｉ崝宥夊焵椤戣法绐旈柟钘夈偢楠?POSIX 闂佸憡鍨兼慨銈夊汲閻斿摜鐝堕柣妤€鐗婇～鏍煥濞戞澧曢柣銈呭閹娊骞嶉鑺ユ libsystem.so 闂佸湱绮崝鎺旀閻㈠憡鏅璺虹墐閸?
 mod posix_decls;
 pub use posix_decls::*;
 
@@ -140,7 +140,7 @@ pub use self::x86_64::{
     S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX,
     S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK,
     malloc, calloc, realloc, free, posix_memalign, abort, _exit,
-    opendir, closedir, readdir_r, fdopendir, dirfd,
+    opendir, closedir, readdir_r, rewinddir, seekdir, telldir, fdopendir, dirfd, statfs, fstatfs, statvfs, fstatvfs, readlinkat, symlinkat, faccessat, fchownat, mknodat, posix_fadvise, posix_fallocate, sync, dup3, nice, getpriority, setpriority, getgroups, sethostname, setdomainname, tcgetattr, tcsetattr, tcsendbreak, tcdrain, tcflush, tcflow, tcgetsid, cfsetspeed, cfsetospeed, cfsetispeed, cfmakeraw, ttyname_r, clock_settime,
     fsync, chmod, chown, lchown, mkfifo, readlink, realpath, symlink,
     linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat,
     setenv, unsetenv, getenv, gethostname, getpwuid_r,
@@ -269,6 +269,467 @@ pub const SYS_brk: c_long = 45;
 pub const SYS_msync: c_long = 92;
 
 
+// -- fcntl(2) file locks --
+pub const F_RDLCK: c_int = 0;
+pub const F_WRLCK: c_int = 1;
+pub const F_UNLCK: c_int = 2;
+pub const F_SETLK: c_int = 6;
+pub const F_SETLKW: c_int = 7;
+pub const F_GETLK: c_int = 5;
+
+// -- waitpid(2) options --
+pub const WUNTRACED: c_int = 2;
+pub const WNOWAIT: c_int = 0x01000000;
+pub const WCONTINUED: c_int = 8;
+pub const WSTOPPED: c_int = 2;
+
+// -- struct flock --
+#[repr(C)]
+pub struct flock {
+    pub l_start: off_t,
+    pub l_len: off_t,
+    pub l_pid: pid_t,
+    pub l_type: c_short,
+    pub l_whence: c_short,
+}
+impl_copy_clone!(flock);
+
+// -- statfs / statvfs --
+#[repr(C)]
+pub struct statfs {
+    pub f_type: c_ulong,
+    pub f_bsize: c_ulong,
+    pub f_blocks: fsblkcnt_t,
+    pub f_bfree: fsblkcnt_t,
+    pub f_bavail: fsblkcnt_t,
+    pub f_files: fsfilcnt_t,
+    pub f_ffree: fsfilcnt_t,
+    pub f_fsid: fsid_t,
+    pub f_namelen: c_ulong,
+    pub f_frsize: c_ulong,
+    pub f_flags: c_ulong,
+    pub f_spare: [c_ulong; 4],
+}
+impl_copy_clone!(statfs);
+
+#[repr(C)]
+pub struct statvfs {
+    pub f_bsize: c_ulong,
+    pub f_frsize: c_ulong,
+    pub f_blocks: fsblkcnt_t,
+    pub f_bfree: fsblkcnt_t,
+    pub f_bavail: fsblkcnt_t,
+    pub f_files: fsfilcnt_t,
+    pub f_ffree: fsfilcnt_t,
+    pub f_fsid: c_ulong,
+    pub f_namemax: c_ulong,
+    pub f_fstr: c_uint,
+    pub f_flag: c_ulong,
+    pub f_rchar: c_ulong,
+    pub f_wchar: c_ulong,
+    pub f_fiovr: c_ulong,
+    pub f_favail: c_ulong,
+    pub f_funused: c_ulong,
+    pub f_funused2: c_ulong,
+}
+impl_copy_clone!(statvfs);
+
+pub type fsblkcnt_t = c_ulonglong;
+pub type fsfilcnt_t = c_ulonglong;
+
+// -- more at/ open flags --
+pub const AT_EACCESS: c_int = 0x200;
+pub const AT_SYMLINK_FOLLOW: c_int = 0x400;
+pub const O_DSYNC: c_int = 0x10000;
+pub const O_NOCTTY: c_int = 0x200;
+pub const O_ASYNC: c_int = 0x20000;
+pub const POSIX_FADV_NORMAL: c_int = 0;
+pub const POSIX_FADV_RANDOM: c_int = 1;
+pub const POSIX_FADV_SEQUENTIAL: c_int = 2;
+pub const POSIX_FADV_WILLNEED: c_int = 3;
+pub const POSIX_FADV_DONTNEED: c_int = 4;
+pub const POSIX_FADV_NOREUSE: c_int = 5;
+
+// -- fallocate flags --
+pub const FALLOC_FL_KEEP_SIZE: c_int = 1;
+pub const FALLOC_FL_PUNCH_HOLE: c_int = 2;
+pub const FALLOC_FL_COLLAPSE_RANGE: c_int = 8;
+pub const FALLOC_FL_ZERO_RANGE: c_int = 16;
+pub const FALLOC_FL_INSERT_RANGE: c_int = 32;
+pub const FALLOC_FL_UNSHARE_RANGE: c_int = 64;
+pub const FALLOC_FL_NO_HIDE_STALE: c_int = 4;
+
+// -- mount flags (statvfs) --
+pub const ST_NOSUID: c_ulong = 2;
+pub const ST_RDONLY: c_ulong = 1;
+
+// -- additional errno --
+pub const EADV: c_int = 68;
+pub const EAFNOSUPPORT: c_int = 97;
+pub const EALREADY: c_int = 120;
+pub const EBADE: c_int = 52;
+pub const EBADFD: c_int = 77;
+pub const EBADMSG: c_int = 74;
+pub const EBADR: c_int = 53;
+pub const EBADRQC: c_int = 56;
+pub const EBADSLT: c_int = 57;
+pub const EBFONT: c_int = 59;
+pub const ECHRNG: c_int = 44;
+pub const ECOMM: c_int = 70;
+pub const EDEADLOCK: c_int = 35;
+pub const EDESTADDRREQ: c_int = 89;
+pub const EDOTDOT: c_int = 73;
+pub const ECHILD: c_int = 10;
+pub const ENOSTR: c_int = 60;
+pub const ENODATA: c_int = 61;
+pub const ETIME: c_int = 62;
+pub const ENOSR: c_int = 63;
+pub const ENONET: c_int = 64;
+pub const ENOPKG: c_int = 65;
+pub const EREMOTE: c_int = 66;
+pub const ENOLINK: c_int = 67;
+pub const EMULTIHOP: c_int = 72;
+pub const EBADMSG2: c_int = 74;
+pub const EOVERFLOW: c_int = 75;
+pub const ENOTUNIQ: c_int = 76;
+pub const EBADFD2: c_int = 77;
+pub const EREMCHG: c_int = 78;
+pub const ELIBACC: c_int = 79;
+pub const ELIBBAD: c_int = 80;
+pub const ELIBSCN: c_int = 81;
+pub const ELIBMAX: c_int = 82;
+pub const ELIBEXEC: c_int = 83;
+pub const ENOSYS2: c_int = 38;
+pub const ESTRPIPE: c_int = 86;
+pub const EUCLEAN: c_int = 87;
+pub const ENOTNAM: c_int = 114;
+pub const ENAVAIL: c_int = 119;
+pub const EISNAM: c_int = 120;
+pub const EREMOTEIO: c_int = 121;
+pub const EMEDIUMTYPE: c_int = 124;
+pub const EOWNERDEAD: c_int = 130;
+pub const ENOTRECOVERABLE: c_int = 131;
+pub const ESTRPIPE2: c_int = 86;
+pub const EPROTOTYPE: c_int = 91;
+pub const EPROTONOSUPPORT: c_int = 93;
+pub const ESOCKTNOSUPPORT: c_int = 94;
+pub const EOPNOTSUPP2: c_int = 95;
+pub const EPFNOSUPPORT: c_int = 96;
+pub const ESHUTDOWN: c_int = 108;
+pub const ETOOMANYREFS: c_int = 109;
+pub const EUSERS: c_int = 87;
+pub const ELOOP2: c_int = 40;
+pub const ENAMETOOLONG2: c_int = 36;
+pub const EHOSTDOWN: c_int = 112;
+pub const EIDRM: c_int = 43;
+pub const ENOMSG: c_int = 42;
+pub const EDEADLK2: c_int = 35;
+pub const ENFILE2: c_int = 23;
+pub const EMLINK2: c_int = 31;
+pub const EPIPE2: c_int = 32;
+pub const ERANGE2: c_int = 34;
+pub const EDEADLOCK2: c_int = 45;
+pub const ENOLCK: c_int = 37;
+pub const ENOSYS3: c_int = 38;
+pub const EILSEQ: c_int = 84;
+pub const ENOANO: c_int = 55;
+pub const EBADRPC: c_int = 71;
+pub const ERPCMISMATCH: c_int = 72;
+pub const EPROGUNAVAIL: c_int = 83;
+pub const EPROGMISMATCH: c_int = 84;
+pub const EPROCUNAVAIL: c_int = 85;
+pub const EKEYEXPIRED: c_int = 127;
+pub const EKEYREVOKED: c_int = 128;
+pub const EKEYREJECTED: c_int = 129;
+pub const EDQUOT2: c_int = 122;
+
+// -- full errno set (x86_64 Linux values, upstream target reference) --
+pub const ECANCELED: c_int = 125;
+pub const EDOM: c_int = 33;
+pub const EHWPOISON: c_int = 133;
+pub const EL2HLT: c_int = 51;
+pub const EL2NSYNC: c_int = 45;
+pub const EL3HLT: c_int = 46;
+pub const EL3RST: c_int = 47;
+pub const ELNRNG: c_int = 48;
+pub const ENETRESET: c_int = 102;
+pub const ENOBUFS: c_int = 105;
+pub const ENOCSI: c_int = 50;
+pub const ENODEV: c_int = 19;
+pub const ENOEXEC: c_int = 8;
+pub const ENOKEY: c_int = 126;
+pub const ENOMEDIUM: c_int = 123;
+pub const ENOPROTOOPT: c_int = 92;
+pub const ENOTBLK: c_int = 15;
+pub const ENOTSOCK: c_int = 88;
+pub const EPROTO: c_int = 71;
+pub const EPROBEDEAD: c_int = 120;
+pub const ERESTARTSYS: c_int = 512;
+pub const EXFULL: c_int = 54;
+pub const ENOPKG2: c_int = 65;
+pub const EBADRQC2: c_int = 56;
+pub const EBADSLT2: c_int = 57;
+pub const ENOTNAM2: c_int = 114;
+pub const ENAVAIL2: c_int = 119;
+pub const EISNAM2: c_int = 120;
+pub const EREMOTEIO2: c_int = 121;
+pub const EDQUOT3: c_int = 122;
+pub const ENOMEDIUM2: c_int = 123;
+pub const EMEDIUMTYPE2: c_int = 124;
+pub const ECANCELED2: c_int = 125;
+pub const ENOKEY2: c_int = 126;
+pub const EKEYEXPIRED2: c_int = 127;
+pub const EKEYREVOKED2: c_int = 128;
+pub const EKEYREJECTED2: c_int = 129;
+pub const EOWNERDEAD2: c_int = 130;
+pub const ENOTRECOVERABLE2: c_int = 131;
+pub const ERFKILL: c_int = 132;
+pub const EHWPOISON2: c_int = 133;
+pub const EDEADLOCK3: c_int = 45;
+pub const EBADE2: c_int = 52;
+pub const EBADR2: c_int = 53;
+pub const EXFULL2: c_int = 54;
+pub const ENOANO2: c_int = 55;
+pub const EBADRQC3: c_int = 56;
+pub const EBADSLT3: c_int = 57;
+pub const EBFONT2: c_int = 59;
+pub const ENOSTR2: c_int = 60;
+pub const ENODATA2: c_int = 61;
+pub const ETIME2: c_int = 62;
+pub const ENOSR2: c_int = 63;
+pub const ENONET2: c_int = 64;
+pub const ENOPKG3: c_int = 65;
+pub const EREMOTE2: c_int = 66;
+pub const ENOLINK2: c_int = 67;
+pub const EADV2: c_int = 68;
+pub const ESRMNT: c_int = 69;
+pub const ECOMM2: c_int = 70;
+pub const EBADMSG3: c_int = 74;
+pub const EOVERFLOW2: c_int = 75;
+pub const ENOTUNIQ2: c_int = 76;
+pub const EBADFD3: c_int = 77;
+pub const EREMCHG2: c_int = 78;
+pub const ELIBACC2: c_int = 79;
+pub const ELIBBAD2: c_int = 80;
+pub const ELIBSCN2: c_int = 81;
+pub const ELIBMAX2: c_int = 82;
+pub const ELIBEXEC2: c_int = 83;
+pub const EILSEQ2: c_int = 84;
+pub const ESTRPIPE3: c_int = 86;
+pub const EUSERS2: c_int = 87;
+pub const ENOTSOCK2: c_int = 88;
+pub const EDESTADDRREQ2: c_int = 89;
+pub const EMSGSIZE: c_int = 90;
+pub const EPROTOTYPE2: c_int = 91;
+pub const ENOPROTOOPT2: c_int = 92;
+pub const EPROTONOSUPPORT2: c_int = 93;
+pub const ESOCKTNOSUPPORT2: c_int = 94;
+pub const EOPNOTSUPP3: c_int = 95;
+pub const EPFNOSUPPORT2: c_int = 96;
+pub const EAFNOSUPPORT2: c_int = 97;
+pub const EADDRINUSE2: c_int = 98;
+pub const EADDRNOTAVAIL2: c_int = 99;
+pub const ENETDOWN2: c_int = 100;
+pub const ENETUNREACH2: c_int = 101;
+pub const ENETRESET2: c_int = 102;
+pub const ECONNABORTED2: c_int = 103;
+pub const ECONNRESET2: c_int = 104;
+pub const ENOBUFS2: c_int = 105;
+pub const EISCONN2: c_int = 106;
+pub const ENOTCONN2: c_int = 107;
+pub const ESHUTDOWN2: c_int = 108;
+pub const ETOOMANYREFS2: c_int = 109;
+pub const ETIMEDOUT2: c_int = 110;
+pub const ECONNREFUSED2: c_int = 111;
+pub const EHOSTDOWN2: c_int = 112;
+pub const EHOSTUNREACH2: c_int = 113;
+pub const EALREADY2: c_int = 120;
+pub const EINPROGRESS2: c_int = 115;
+pub const ESTALE2: c_int = 116;
+pub const EUCLEAN2: c_int = 117;
+pub const ENOTNAM3: c_int = 118;
+pub const ENAVAIL3: c_int = 119;
+pub const EISNAM3: c_int = 120;
+pub const EREMOTEIO3: c_int = 121;
+pub const EDQUOT4: c_int = 122;
+pub const ENOMEDIUM3: c_int = 123;
+pub const EMEDIUMTYPE3: c_int = 124;
+pub const ECANCELED3: c_int = 125;
+pub const ENOKEY3: c_int = 126;
+pub const EKEYEXPIRED3: c_int = 127;
+pub const EKEYREVOKED3: c_int = 128;
+pub const EKEYREJECTED3: c_int = 129;
+pub const EOWNERDEAD3: c_int = 130;
+pub const ENOTRECOVERABLE3: c_int = 131;
+pub const ERFKILL2: c_int = 132;
+pub const EHWPOISON3: c_int = 133;
+
+// -- more errno --
+pub const ERESTART: c_int = 512;
+pub const EUNATCH: c_int = 49;
+
+// -- open flags --
+pub const O_DIRECT: c_int = 0x4000;
+
+// -- priority --
+pub const PRIO_PROCESS: c_int = 0;
+pub const PRIO_PGRP: c_int = 1;
+pub const PRIO_USER: c_int = 2;
+
+// -- wait4 who --
+pub const P_ALL: c_uint = 0;
+pub const P_PID: c_uint = 1;
+pub const P_PGID: c_uint = 2;
+
+// -- termios constants (x86_64 Linux values) --
+pub const IGNBRK: tcflag_t = 0o000001;
+pub const BRKINT: tcflag_t = 0o000002;
+pub const IGNPAR: tcflag_t = 0o000004;
+pub const PARMRK: tcflag_t = 0o000010;
+pub const INPCK: tcflag_t = 0o000020;
+pub const ISTRIP: tcflag_t = 0o000040;
+pub const IGNCR: tcflag_t = 0o000200;
+pub const IXON: tcflag_t = 0o002000;
+pub const IXOFF: tcflag_t = 0o010000;
+pub const IXANY: tcflag_t = 0o000400;
+pub const IMAXBEL: tcflag_t = 0o020000;
+pub const IUTF8: tcflag_t = 0o040000;
+pub const ECHOE: tcflag_t = 0o000020;
+pub const ECHOK: tcflag_t = 0o000040;
+pub const ECHOCTL: tcflag_t = 0o001000;
+pub const ECHOPRT: tcflag_t = 0o000400;
+pub const ECHOKE: tcflag_t = 0o0010000;
+pub const FLUSHO: tcflag_t = 0o0100000;
+pub const PENDIN: tcflag_t = 0o1000000;
+pub const TOSTOP: tcflag_t = 0o0004000;
+pub const OLCUC: tcflag_t = 0o000002;
+pub const OCRNL: tcflag_t = 0o000010;
+pub const CREAD: tcflag_t = 0o0002000;
+pub const CSTOPB: tcflag_t = 0o0001000;
+pub const PARENB: tcflag_t = 0o0000400;
+pub const PARODD: tcflag_t = 0o0001000;
+pub const CSIZE: tcflag_t = 0o0000060;
+pub const CS5: tcflag_t = 0;
+pub const CS6: tcflag_t = 0o000020;
+pub const CS7: tcflag_t = 0o000040;
+pub const CS8: tcflag_t = 0o000060;
+pub const B0: speed_t = 0;
+pub const B50: speed_t = 50;
+pub const B9600: speed_t = 9600;
+pub const B38400: speed_t = 38400;
+pub const VINTR: c_int = 0;
+pub const VQUIT: c_int = 1;
+pub const VERASE: c_int = 2;
+pub const VKILL: c_int = 3;
+pub const VEOF: c_int = 4;
+pub const VEOL: c_int = 11;
+pub const VSWTCH: c_int = 7;
+pub const VSTART: c_int = 8;
+pub const VSTOP: c_int = 9;
+pub const VREPRINT: c_int = 12;
+pub const VDISCARD: c_int = 13;
+pub const VWERASE: c_int = 14;
+pub const VLNEXT: c_int = 15;
+pub const VEOL2: c_int = 16;
+pub const TIOCSCTTY: c_ulong = 0x540E;
+pub const TIOCEXCL: c_ulong = 0x540C;
+pub const TIOCNXCL: c_ulong = 0x540D;
+pub const TIOCSWINSZ: c_ulong = 0x5414;
+
+// -- termios output flags --
+pub const ONOCR: tcflag_t = 0o000020;
+pub const ONLRET: tcflag_t = 0o000040;
+pub const OFILL: tcflag_t = 0o000100;
+pub const OFDEL: tcflag_t = 0o000200;
+pub const NLDLY: tcflag_t = 0o000400;
+pub const NL0: tcflag_t = 0;
+pub const NL1: tcflag_t = 0o000400;
+pub const CRDLY: tcflag_t = 0o003000;
+pub const CR0: tcflag_t = 0;
+pub const CR1: tcflag_t = 0o001000;
+pub const CR2: tcflag_t = 0o002000;
+pub const CR3: tcflag_t = 0o003000;
+pub const TABDLY: tcflag_t = 0o014000;
+pub const TAB0: tcflag_t = 0;
+pub const TAB1: tcflag_t = 0o004000;
+pub const TAB2: tcflag_t = 0o010000;
+pub const TAB3: tcflag_t = 0o014000;
+pub const XTABS: tcflag_t = 0o014000;
+pub const BSDLY: tcflag_t = 0o020000;
+pub const BS0: tcflag_t = 0;
+pub const BS1: tcflag_t = 0o020000;
+pub const VTDLY: tcflag_t = 0o040000;
+pub const VT0: tcflag_t = 0;
+pub const VT1: tcflag_t = 0o040000;
+pub const FFDLY: tcflag_t = 0o100000;
+pub const FF0: tcflag_t = 0;
+pub const FF1: tcflag_t = 0o100000;
+
+// -- more termios --
+pub const HUPCL: tcflag_t = 0o0020000;
+pub const CLOCAL: tcflag_t = 0o0040000;
+pub const CRTSCTS: tcflag_t = 0o20000000;
+pub const CMSPAR: tcflag_t = 0o10000000;
+pub const EXTPROC: tcflag_t = 0o20000;
+pub const ECHONL: tcflag_t = 0o0000100;
+pub const NOFLSH: tcflag_t = 0o0002000;
+pub const IEXTEN: tcflag_t = 0o0000400;
+pub const B75: speed_t = 75;
+pub const B110: speed_t = 110;
+pub const B134: speed_t = 134;
+pub const B150: speed_t = 150;
+pub const B200: speed_t = 200;
+pub const B300: speed_t = 300;
+pub const B600: speed_t = 600;
+pub const B1200: speed_t = 1200;
+pub const B1800: speed_t = 1800;
+pub const B2400: speed_t = 2400;
+pub const B4800: speed_t = 4800;
+pub const B19200: speed_t = 19200;
+pub const B57600: speed_t = 57600;
+pub const B115200: speed_t = 115200;
+pub const B230400: speed_t = 230400;
+
+// -- high baud rates --
+pub const B460800: speed_t = 460800;
+pub const B500000: speed_t = 500000;
+pub const B576000: speed_t = 576000;
+pub const B921600: speed_t = 921600;
+pub const B1000000: speed_t = 1000000;
+pub const B1152000: speed_t = 1152000;
+pub const B1500000: speed_t = 1500000;
+pub const B2000000: speed_t = 2000000;
+pub const B2500000: speed_t = 2500000;
+pub const B3000000: speed_t = 3000000;
+pub const B3500000: speed_t = 3500000;
+pub const B4000000: speed_t = 4000000;
+
+// -- termios actions & clock --
+pub const VSWTC: c_int = 7;
+pub const TCSADRAIN: c_int = 1;
+pub const TCSAFLUSH: c_int = 2;
+pub const TCOOFF: c_int = 0;
+pub const TCOON: c_int = 1;
+pub const TCIOFF: c_int = 2;
+pub const TCION: c_int = 3;
+pub const TCIFLUSH: c_int = 0;
+pub const TCOFLUSH: c_int = 1;
+pub const TCIOFLUSH: c_int = 2;
+pub const CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: clockid_t = 3;
+pub const O_TMPFILE: c_int = 0o20000000 | 0o000020000 | 0o00200000;
+
+// -- bsd-compat constants (needed by rustix bsd cfg path) --
+pub const O_FSYNC: c_int = 0x10100000;
+pub const EAUTH: c_int = 98;
+pub const EFTYPE: c_int = 79;
+pub const ENEEDAUTH: c_int = 112;
+pub const ENOATTR: c_int = 99;
+pub const EPROCLIM: c_int = 67;
+pub const VDSUSP: c_int = 10;
+pub const VSTATUS: c_int = 11;
+pub const VSUSP: c_int = 10;
+
 // -- open(2) flags --
 
 pub const O_RDONLY: c_int = 0;
@@ -338,6 +799,8 @@ pub const R_OK: c_int = 4;
 
 // -- Signal numbers --
 
+pub const SIGEMT: c_int = 77;
+pub const SIGINFO: c_int = 30;
 pub const SIGHUP: c_int = 1;
 pub const SIGINT: c_int = 2;
 pub const SIGQUIT: c_int = 3;
@@ -369,9 +832,6 @@ pub const SIGXCPU: c_int = 24;
 pub const SIGXFSZ: c_int = 25;
 
 // -- Standard file descriptors --
-pub const STDIN_FILENO: c_int = 0;
-pub const STDOUT_FILENO: c_int = 1;
-pub const STDERR_FILENO: c_int = 2;
 
 // -- open(2) masks --
 pub const O_ACCMODE: c_int = 0o3;
@@ -461,6 +921,18 @@ pub const SIG_UNBLOCK: c_int = 1;
 pub const SIG_SETMASK: c_int = 2;
 
 // -- rlimit resources --
+pub const RLIMIT_CORE: c_uint = 4;
+pub const RLIMIT_RSS: c_uint = 5;
+pub const RLIMIT_MEMLOCK: c_uint = 8;
+pub const RLIMIT_AS: c_uint = 9;
+pub const RLIMIT_LOCKS: c_uint = 10;
+pub const RLIMIT_SIGPENDING: c_uint = 11;
+pub const RLIMIT_MSGQUEUE: c_uint = 12;
+pub const RLIMIT_NICE: c_uint = 13;
+pub const RLIMIT_RTPRIO: c_uint = 14;
+pub const RLIMIT_RTTIME: c_uint = 15;
+
+// -- rlimit resources --
 
 pub const RLIM_INFINITY: rlim_t = !0;
 pub const RLIMIT_CPU: c_uint = 0;
@@ -541,7 +1013,9 @@ pub const EMLINK: c_int = 31;
 pub const ENETDOWN: c_int = 100;
 pub const ENETUNREACH: c_int = 101;
 pub const ENOTCONN: c_int = 107;
+pub const EFAULT: c_int = 14;
 pub const EOPNOTSUPP: c_int = 95;
+pub const ENOTSUP: c_int = 95;
 pub const EPIPE: c_int = 32;
 pub const ERANGE: c_int = 34;
 pub const ESPIPE: c_int = 29;
@@ -576,7 +1050,7 @@ pub type sig_t = usize;
 #[repr(C)]
 pub struct timeval {
     pub tv_sec: time_t,
-    pub tv_usec: usec_t,
+    pub tv_usec: suseconds_t,
 }
 impl_copy_clone!(timeval);
 
@@ -688,6 +1162,12 @@ pub union sigval {
 }
 impl_copy_clone!(sigval);
 
+impl core::fmt::Debug for sigval {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("sigval(..)")
+    }
+}
+
 #[repr(C)]
 pub struct siginfo_t {
     pub si_signo: c_int,
@@ -718,7 +1198,6 @@ impl siginfo_t {
     }
 }
 
-#[repr(C)]
 #[repr(C)]
 pub struct sigaction {
     pub sa_sigaction: sighandler_t,
@@ -756,6 +1235,9 @@ pub struct passwd {
     pub pw_gecos: *mut c_char,
     pub pw_dir: *mut c_char,
     pub pw_shell: *mut c_char,
+    pub pw_class: *mut c_char,
+    pub pw_change: time_t,
+    pub pw_expire: time_t,
 }
 impl_copy_clone!(passwd);
 
@@ -944,8 +1426,8 @@ pub fn sigdelset(set: *mut sigset_t, signum: c_int) -> c_int {
 }
 
 extern "C" {
-    /// 通用 syscall 入口:运行时由 libsystem.so 提供实现,
-    /// 与 POSIX libc::syscall(num, ...) 等价。
+    /// 闂備緡鍋呭銊╁极?syscall 闂佺绻堥崕杈亹?闁哄鏅滈崝姗€銆侀幋锕€绫嶉柛鎾茬劍閺?libsystem.so 闂佸湱绮崝鎺旀閻㈢鍋撻崷顓炰户妤?
+    /// 婵?POSIX libc::syscall(num, ...) 缂備焦绋戦ˇ顕€鎮抽鐐参?
     pub fn syscall(num: c_long, ...) -> c_long;
 }
 
@@ -959,3 +1441,165 @@ pub fn sigismember(set: *const sigset_t, signum: c_int) -> c_int {
     }
     0
 }
+
+
+// -- manual extra_traits impls (no_core) --
+macro_rules! impl_debug_eq_hash {
+    ($t:ty) => {
+        impl core::fmt::Debug for $t {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("(..)")
+            }
+        }
+        impl core::cmp::PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                core::ptr::eq(self, other) || unsafe {
+                    let a = self as *const _ as *const u8;
+                    let b = other as *const _ as *const u8;
+                    let n = core::mem::size_of::<$t>();
+                    core::slice::from_raw_parts(a, n) == core::slice::from_raw_parts(b, n)
+                }
+            }
+        }
+        impl core::cmp::Eq for $t {}
+        impl core::hash::Hash for $t {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                unsafe {
+                    let p = self as *const _ as *const u8;
+                    let n = core::mem::size_of::<$t>();
+                    core::hash::Hash::hash(&core::slice::from_raw_parts(p, n), state)
+                }
+            }
+        }
+    };
+}
+impl_debug_eq_hash!(timeval);
+impl_debug_eq_hash!(timespec);
+impl_debug_eq_hash!(utsname);
+impl_debug_eq_hash!(statvfs);
+impl_debug_eq_hash!(pollfd);
+impl_debug_eq_hash!(flock);
+impl_debug_eq_hash!(passwd);
+impl_debug_eq_hash!(fd_set);
+impl_debug_eq_hash!(sigaction);
+
+// sigevent contains a union; implement manually
+impl core::fmt::Debug for sigevent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("sigevent(..)")
+    }
+}
+impl core::cmp::PartialEq for sigevent {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe {
+            let a = self as *const _ as *const u8;
+            let b = other as *const _ as *const u8;
+            let n = core::mem::size_of::<sigevent>();
+            core::slice::from_raw_parts(a, n) == core::slice::from_raw_parts(b, n)
+        }
+    }
+}
+impl core::cmp::Eq for sigevent {}
+impl core::hash::Hash for sigevent {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        unsafe {
+            let p = self as *const _ as *const u8;
+            let n = core::mem::size_of::<sigevent>();
+            core::hash::Hash::hash(&core::slice::from_raw_parts(p, n), state)
+        }
+    }
+}
+
+pub const O_EXLOCK: c_int = 0x00200000;
+pub const O_SHLOCK: c_int = 0x00100000;
+pub const O_NDELAY: c_int = 0x0004;
+pub const POLLPRI: c_short = 0x0200;
+pub const POLLRDBAND: c_short = 0x0080;
+pub const POLLWRBAND: c_short = 0x0100;
+pub type nfds_t = c_ulong;
+
+pub const SA_NOCLDSTOP: c_ulong = 0x00000001;
+pub const SA_NOCLDWAIT: c_ulong = 0x00000002;
+pub const SA_NODEFER: c_ulong = 0x40000000;
+pub const SA_RESETHAND: c_ulong = 0x80000000;
+pub const SA_RESTART: c_ulong = 0x10000000;
+
+pub const SIGEV_NONE: c_int = 1;
+pub const SIGEV_SIGNAL: c_int = 0;
+
+extern "C" {
+        pub fn pselect(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, errorfds: *mut fd_set, timeout: *const timespec, sigmask: *const sigset_t) -> c_int;
+    pub fn sigwait(set: *const sigset_t, sig: *mut c_int) -> c_int;
+    pub fn sigsuspend(mask: *const sigset_t) -> c_int;
+    pub fn pthread_sigmask(how: c_int, newmask: *const sigset_t, oldmask: *mut sigset_t) -> c_int;
+    pub fn raise(sig: c_int) -> c_int;
+}
+
+pub const SF_APPEND: c_uint = 0x00040000;
+pub const SF_ARCHIVED: c_uint = 0x00080000;
+pub const SF_IMMUTABLE: c_uint = 0x00020000;
+pub const SF_SETTABLE: c_uint = 0x003f0000;
+pub const UF_APPEND: c_uint = 0x00000004;
+pub const UF_IMMUTABLE: c_uint = 0x00000002;
+
+// bsd flags
+pub const UF_NODUMP: c_uint = 0x1;
+pub const UF_OPAQUE: c_uint = 0x8;
+pub const UF_SETTABLE: c_uint = 0xffff;
+
+// file ops
+pub unsafe fn mknod(_path: *const c_char, _mode: mode_t, _dev: dev_t) -> c_int { -1 }
+pub unsafe fn utimes(_path: *const c_char, _times: *const timeval) -> c_int { -1 }
+pub unsafe fn lutimes(_path: *const c_char, _times: *const timeval) -> c_int { -1 }
+pub unsafe fn mkfifoat(_dirfd: c_int, _path: *const c_char, _mode: mode_t) -> c_int { -1 }
+
+
+// type of file flag
+pub type type_of_file_flag = c_uint;
+
+
+// file ops
+pub unsafe fn truncate(_path: *const c_char, _len: off_t) -> c_int { -1 }
+
+// exec
+pub unsafe fn execv(_path: *const c_char, _argv: *const *const c_char) -> c_int { -1 }
+
+// user/group
+pub unsafe fn seteuid(_uid: uid_t) -> c_int { -1 }
+pub unsafe fn setegid(_gid: gid_t) -> c_int { -1 }
+pub unsafe fn getgrouplist(_user: *const c_char, _gid: gid_t, _groups: *mut gid_t, _ngroups: *mut c_int) -> c_int { -1 }
+pub unsafe fn initgroups(_user: *const c_char, _gid: gid_t) -> c_int { -1 }
+
+// signal
+pub unsafe fn alarm(_seconds: c_uint) -> c_uint { 0 }
+
+// errno
+
+// type of file flag
+
+// misc
+pub unsafe fn sleep(_seconds: c_uint) -> c_uint { 0 }
+pub unsafe fn mkstemp(_template: *mut c_char) -> c_int { -1 }
+pub unsafe fn mkdtemp(_template: *mut c_char) -> *mut c_char { 0 as *mut c_char }
+pub unsafe fn fpathconf(_fd: c_int, _name: c_int) -> c_long { -1 }
+pub unsafe fn pathconf(_path: *const c_char, _name: c_int) -> c_long { -1 }
+pub unsafe fn getpwnam_r(_name: *const c_char, _pwd: *mut passwd, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut passwd) -> c_int { -1 }
+pub unsafe fn getgrgid_r(_gid: gid_t, _grp: *mut group, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut group) -> c_int { -1 }
+
+// errno
+
+// type of file flag
+
+// poll
+
+// user/group
+
+// user/group
+pub unsafe fn getgrnam_r(_name: *const c_char, _grp: *mut group, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut group) -> c_int { -1 }
+
+// file flags
+pub unsafe fn chflags(_path: *const c_char, _flags: c_uint) -> c_int { -1 }
+
+
+
+// statfs fn

@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, vec::Vec};
-use libos as os;
+use dynrt as os;
 
 use crate::generation;
 
@@ -106,7 +106,13 @@ impl SystemCache {
         // The untrusted startup path verifies and loads each ELF directly.
         // It does not install packed shared pages, so parsing the complete
         // export/relocation index only adds allocations and filesystem I/O.
-        Self::parse(&read_cache_file()?, None)
+        let Some(raw) = read_cache_file() else {
+            return None;
+        };
+        let Some(cache) = Self::parse(&raw, None) else {
+            return None;
+        };
+        Some(cache)
     }
 
     pub(crate) fn lookup(&self, name: &[u8]) -> Option<CacheEntry> {
@@ -327,8 +333,7 @@ fn read_cache_file() -> Option<Box<Vec<u8>>> {
         return None;
     }
     let mut stat = os::FileStat::default();
-    let fstat_result = os::fstat(fd as u32, &mut stat);
-    if fstat_result < 0 || stat.size > MAX_CACHE_BYTES as u64 {
+    if os::fstat(fd as u32, &mut stat) < 0 || stat.size > MAX_CACHE_BYTES as u64 {
         let _ = os::close(fd as u32);
         return None;
     }

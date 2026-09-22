@@ -4,6 +4,10 @@
 
 use super::*;
 use crate::sync::SpinLock;
+use crate::sync::mutex::Mutex;
+use crate::sync::condvar::Condvar;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 // File reads are serialized through the VFS descriptor table already. Reuse a
 // bounded kernel buffer instead of allocating and zeroing one per syscall.
@@ -26,6 +30,7 @@ fn map_vfs_errno(err: vfs::Errno) -> i32 {
         vfs::Errno::EROFS => EROFS,
         vfs::Errno::EBUSY => EBUSY,
         vfs::Errno::EAGAIN => EAGAIN,
+        vfs::Errno::EXDEV => EXDEV,
         _ => EIO,
     }
 }
@@ -182,6 +187,111 @@ pub(super) fn sys_renameat(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr
     let old_name = core::str::from_utf8(&old[..old_len]).unwrap_or("");
     let new_name = core::str::from_utf8(&new[..new_len]).unwrap_or("");
     vfs::rename(old_name, new_name).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_symlink(target_ptr: u64, link_dirfd: i32, link_ptr: u64) -> i32 {
+    let mut target = [0u8; vfs::MAX_PATH];
+    if unsafe { copy_user_str(target_ptr, &mut target) }.is_err() { return EFAULT; }
+    let target_str = str_from_buf(&target);
+    let mut link = [0u8; vfs::MAX_PATH];
+    let llen = match resolve_at_path(link_dirfd, link_ptr, &mut link) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let link_str = core::str::from_utf8(&link[..llen]).unwrap_or("");
+    vfs::symlink(target_str, link_str).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_link(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr: u64) -> i32 {
+    let mut old = [0u8; vfs::MAX_PATH];
+    let olen = match resolve_at_path(old_dirfd, old_ptr, &mut old) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut new = [0u8; vfs::MAX_PATH];
+    let nlen = match resolve_at_path(new_dirfd, new_ptr, &mut new) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old_str = core::str::from_utf8(&old[..olen]).unwrap_or("");
+    let new_str = core::str::from_utf8(&new[..nlen]).unwrap_or("");
+    vfs::hardlink(old_str, new_str).map_or_else(map_vfs_errno, |_| 0)
+}
+
+fn resolve_proc_exe(rest: &[u8]) -> Option<alloc::string::String> {
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    let id = &rest[..slash];
+    if &rest[slash + 1..] != b"exe" {
+        return None;
+    }
+    let pid: u32 = if id == b"self" {
+        crate::sched::current_pid()
+    } else {
+        core::str::from_utf8(id).ok()?.parse().ok()?
+    };
+    let procs = crate::process::table_locked();
+    let p = procs.iter().find(|p| p.pid == pid)?;
+    if p.exe.is_empty() {
+        return None;
+    }
+    Some(p.exe.clone())
+}
+
+/// Resolve a kernel-generated procfs exe symlink target. Accepts both the
+/// canonical `/State/proc/...` tree and the POSIX-compat `/proc/...` alias.
+fn proc_exe_target(raw: &[u8]) -> Option<alloc::string::String> {
+    if let Some(rest) = raw.strip_prefix(b"/State/proc/") {
+        return resolve_proc_exe(rest);
+    }
+    if let Some(rest) = raw.strip_prefix(b"/proc/") {
+        return resolve_proc_exe(rest);
+    }
+    None
+}
+
+pub(super) fn sys_readlink(dirfd: i32, path_ptr: u64, buf_ptr: u64, buf_len: u32) -> i32 {
+    if buf_len == 0 {
+        return 0;
+    }
+    if check_user_ptr(buf_ptr, buf_len as u64).is_err() {
+        return EFAULT;
+    }
+
+    // Synthetic procfs exe links are kernel-generated; readlink returns the
+    // target string directly and must never follow the link.
+    let mut raw = [0u8; 256];
+    if unsafe { copy_from_user(path_ptr, &mut raw) }.is_ok() {
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if let Some(target) = proc_exe_target(&raw[..nul]) {
+            let bytes = target.as_bytes();
+            let n = bytes.len().min(buf_len as usize);
+            unsafe {
+                if copy_to_user(buf_ptr, &bytes[..n]).is_err() {
+                    return EFAULT;
+                }
+            }
+            return n as i32;
+        }
+    }
+
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    let mut tmp = [0u8; vfs::MAX_PATH];
+    let n = match vfs::readlink(name, &mut tmp) {
+        Ok(n) => n,
+        Err(e) => return map_vfs_errno(e),
+    };
+    let n = core::cmp::min(n, buf_len as usize);
+    unsafe {
+        if copy_to_user(buf_ptr, &tmp[..n]).is_err() {
+            return EFAULT;
+        }
+    }
+    n as i32
 }
 
 fn copy_meta(out_ptr: u64, stat: vfs::Stat) -> i32 {
@@ -578,14 +688,14 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             match core::str::from_utf8(&kbuf[..n]) {
                 Ok(s) => {
-                    for ch in s.chars() {
-                        crate::print!("{}", ch);
-                    }
+                    // Single lock acquisition for the whole line
+                    crate::print!("{}", s);
+                    // (was per-char print!, which interleaved across CPUs)
                 }
                 Err(_) => {
-                    for b in &kbuf[..n] {
-                        crate::print!("{:02x}", b);
-                    }
+                    use alloc::string::ToString;
+                    let hex: alloc::string::String = kbuf[..n].iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                    crate::print!("{}", hex);
                 }
             }
             n as i32
@@ -1092,6 +1202,116 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
     vfs::chmod(str_from_buf(&pbuf), mode as u16).map_or_else(map_vfs_errno, |_| 0)
 }
 
+pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+        return EFAULT;
+    }
+    vfs::chown(str_from_buf(&pbuf), uid, gid).map_or_else(map_vfs_errno, |_| 0)
+}
+
+/// fsync(2): RedoxFS is transactional and sync_tree() already flushes metadata
+/// to disk on every mutation, so this is a no-op that only validates the fd.
+pub(super) fn sys_fsync(fd: u32) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    match entry.object {
+        CapObject::File(_) => 0,
+        _ => EBADF,
+    }
+}
+
+/// flock(2) advisory file locks. Blocking-queue resolver keyed by vfd.
+/// LOCK_SH=0, LOCK_EX=2, LOCK_UN=8, LOCK_NB=4.
+const LOCK_SH: u32 = 0;
+const LOCK_EX: u32 = 2;
+const LOCK_UN: u32 = 8;
+const LOCK_NB: u32 = 4;
+
+struct FlockEntry { mode: u8, holders: Vec<u32> } // mode: 0=none,1=SH,2=EX
+static FLOCKS: Mutex<BTreeMap<usize, FlockEntry>> = Mutex::new(BTreeMap::new());
+static FLOCK_CV: Condvar = Condvar::new();
+
+pub(super) fn sys_flock(fd: u32, op: u32) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v as usize,
+        _ => return EBADF,
+    };
+    let pid = crate::sched::current_pid();
+    let nb = (op & LOCK_NB) != 0;
+    let op = op & !LOCK_NB;
+
+    let mut guard = loop {
+        match FLOCKS.lock() {
+            crate::sync::mutex::MutexAcquire::Acquired(g) => break g,
+            crate::sync::mutex::MutexAcquire::Parked => crate::sched::yield_current(),
+        }
+    };
+
+    match op {
+        LOCK_UN => {
+            if let Some(e) = guard.get_mut(&vfd) {
+                e.holders.retain(|&h| h != pid);
+                if e.holders.is_empty() { e.mode = 0; }
+            }
+            FLOCK_CV.notify_all();
+            0
+        }
+        LOCK_SH | LOCK_EX => {
+            let want = if op == LOCK_EX { 2u8 } else { 1u8 };
+            loop {
+                let conflict = match guard.get(&vfd) {
+                    None => false,
+                    Some(e) => {
+                        if e.mode == 2 && !e.holders.contains(&pid) { true }
+                        else if e.mode == 1 && want == 2 && e.holders.iter().any(|&h| h != pid) { true }
+                        else { false }
+                    }
+                };
+                if !conflict { break; }
+                if nb { return EAGAIN; }
+                guard = FLOCK_CV.wait(&FLOCKS, guard);
+            }
+            let e = guard.entry(vfd).or_insert(FlockEntry { mode: 0, holders: Vec::new() });
+            e.holders.retain(|&h| h != pid);
+            e.holders.push(pid);
+            if want == 2 { e.mode = 2; }
+            else if e.mode == 0 { e.mode = 1; }
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// fchmod(2): change mode of an open file by fd.
+pub(super) fn sys_fchmod(fd: u32, mode: u32) -> i32 {
+    if mode > 0o7777 { return EINVAL; }
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    let mut path = [0u8; vfs::MAX_PATH];
+    match vfs::fd_path(vfd as usize, &mut path) {
+        Ok(len) => vfs::chmod(str::from_utf8(&path[..len]).unwrap_or(""), mode as u16).map_or_else(map_vfs_errno, |_| 0),
+        Err(_) => ENOENT,
+    }
+}
+
+/// fchown(2): change owner/group of an open file by fd.
+pub(super) fn sys_fchown(fd: u32, uid: u32, gid: u32) -> i32 {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    let mut path = [0u8; vfs::MAX_PATH];
+    match vfs::fd_path(vfd as usize, &mut path) {
+        Ok(len) => vfs::chown(str::from_utf8(&path[..len]).unwrap_or(""), uid, gid).map_or_else(map_vfs_errno, |_| 0),
+        Err(_) => ENOENT,
+    }
+}
+
 pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     let entry = fd_entry(current_proc_slot(), fd as usize);
     let vfd = match entry.object {
@@ -1108,8 +1328,10 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         return EFAULT;
     }
     let mut kbuf = [0u8; 1024];
+
     match vfs::readdir_fd_typed(vfd as usize, &mut kbuf[..n]) {
         Ok((written, emitted)) => {
+
             // Linux dirent64 ABI: ino(u64), off(i64), reclen(u16), type(u8), name(nul).
             let mut out = [0u8; 1024];
             let mut src = 0usize;
@@ -1135,10 +1357,12 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     break;
                 }
                 let is_dir = dtype == 4;
-                out[dst + 8..dst + 16].copy_from_slice(&(entry_index + 1).to_le_bytes());
+                out[dst + 0..dst + 8].copy_from_slice(&(entry_index + 1).to_le_bytes());
+                out[dst + 8..dst + 16].copy_from_slice(&((entry_index + 1) as i64).to_le_bytes());
                 out[dst + 16..dst + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
                 out[dst + 18] = if is_dir { 4 } else { 8 };
                 out[dst + 19..dst + 19 + name.len()].copy_from_slice(name);
+
                 dst += reclen;
                 entry_index += 1;
                 serialized += 1;
@@ -1149,6 +1373,7 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if serialized < emitted {
                 let _ = vfs::rewind_readdir_fd(vfd as usize, emitted - serialized);
             }
+
             unsafe {
                 if copy_to_user(buf_ptr, &out[..dst]).is_err() {
                     return EFAULT;
@@ -1257,4 +1482,14 @@ pub(super) fn sys_pty_open_slave(idx: u32, _flags: u32) -> i32 {
         },
     );
     userfd as i32
+}
+
+/// sys_resize: resize the root filesystem to new_size bytes.
+/// VFS-agnostic: routes through FileSystem::resize().
+pub fn sys_resize(new_size: u64) -> i32 {
+    use crate::fs_driver::FsBackend;
+    let backend = FsBackend::for_path("/");
+    backend.with_fs(|fs| fs.resize(new_size))
+        .map(|_| 0)
+        .unwrap_or_else(|_| EIO)
 }

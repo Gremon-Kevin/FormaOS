@@ -86,6 +86,29 @@ core::arch::global_asm!(
     //   至关重要：重放时 iretq 会从帧里恢复用户寄存器，若建帧前搬动 rsi/rcx，
     //   则恢复出的 rsi/rcx 已被污染，再次执行 syscall 会读到错误参数。
     // -------------------------------------------------------------------
+    ".global exc_pf_stub",
+    "exc_pf_stub:",
+    // save error_code to global G_PF_ERROR (Rust symbol), then discard
+    "    mov rax, [rsp]",
+    "    mov qword ptr [rip + G_PF_ERROR], rax",
+    "    add rsp, 8",
+    "    push 14",
+    "    jmp trap_common",
+    ".global exc_gp_stub",
+    "exc_gp_stub:",
+    "    mov rax, [rsp]",
+    "    mov qword ptr [rip + G_PF_ERROR], rax",
+    "    add rsp, 8",
+    "    push 13",
+    "    jmp trap_common",
+    ".global exc_bp_stub",
+    "exc_bp_stub:",
+    "    push 3",
+    "    jmp trap_common",
+    ".global exc_db_stub",
+    "exc_db_stub:",
+    "    push 1",
+    "    jmp trap_common",
     ".global syscall_entry",
     "syscall_entry:",
     "    swapgs",             // GS 暂切内核 per-CPU
@@ -148,6 +171,10 @@ core::arch::global_asm!(
 );
 
 extern "C" {
+    pub(super) fn exc_pf_stub();
+    pub(super) fn exc_gp_stub();
+    pub(super) fn exc_bp_stub();
+    pub(super) fn exc_db_stub();
     pub(super) fn irq0_stub();
     pub(super) fn irq1_stub();
     pub(super) fn irq4_stub();
@@ -280,6 +307,116 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 let rp = crate::syscall::take_replay_nr();
                 f.rax = if rp != 0 { rp } else { ret };
             }
+        }
+        3 | 1 => {
+            // 先检查是否是 ptrace 单步（trace_mode==3）
+            let pid = crate::sched::current_pid();
+            let is_ptrace_ss = {
+                let procs = crate::process::table_locked();
+                procs.iter().find(|p| p.pid == pid).map(|p| p.trace_mode == 3).unwrap_or(false)
+            };
+            if is_ptrace_ss {
+                // ptrace 单步：保存寄存器，停在 tracer 前
+                let regs = [
+                    f.r15, f.r14, f.r13, f.r12, f.rbp, f.rbx,
+                    f.r11, f.r10, f.r9, f.r8,
+                    f.rax, f.rcx, f.rdx, f.rsi, f.rdi,
+                    f.rax,
+                    f.rip, f.cs, f.rflags, f.rsp, f.ss,
+                    0, 0, 0, 0, 0, 0,
+                ];
+                let tracer_pid = {
+                    let mut procs = crate::process::table_locked();
+                    let p = procs.iter_mut().find(|p| p.pid == pid);
+                    match p {
+                        Some(p) => {
+                            p.ptrace_regs = regs;
+                            p.trace_mode = 2;
+                            p.trace_reported = false;
+                            p.tracer
+                        }
+                        None => 0,
+                    }
+                };
+                if tracer_pid != 0 {
+                    crate::sched::wake_thread(tracer_pid as u32, 0);
+                    // 自旋让出，等 tracer 发 CONT/SYSCALL/SINGLESTEP/DETACH
+                    loop {
+                        let mode = crate::process::table_locked()
+                            .iter().find(|p| p.pid == pid).map(|p| p.trace_mode).unwrap_or(0);
+                        if mode != 2 { break; }
+                        crate::sched::yield_current();
+                    }
+                    // 如果 tracer 发了 SINGLESTEP（mode=3），恢复时置 TF
+                    if crate::process::table_locked()
+                        .iter().find(|p| p.pid == pid).map(|p| p.trace_mode == 3).unwrap_or(false) {
+                        f.rflags |= 0x100;
+                    }
+                }
+            } else {
+                // 内核态 #BP/#DB：进入 gdb stub
+                let sig = 5u8;
+                let cont = crate::debug::gdbstub::enter_full(f, sig);
+                if cont {
+                    unsafe { crate::debug::gdbstub::BREAKS.reinsert(f.rip); }
+                } else {
+                    f.rflags |= 0x100;
+                }
+            }
+        }
+        14 => {
+            // #PF：先尝试 COW/demand-paging/swapin 恢复，失败才进 gdb stub
+            let ec = crate::idt::pf_error_code();
+            let is_write = ec & 0x2 != 0;
+            let is_user = ec & 0x4 != 0;
+            let cr2: u64;
+            unsafe { core::arch::asm!("mov {}, cr2", out(reg) cr2); }
+
+            let mut resolved = false;
+            if is_write && is_user {
+                let pid = crate::sched::current_pid();
+                let mut procs = crate::process::table_locked();
+                if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
+                    match crate::vmm::with_user_page_tables(|| {
+                        crate::vmm::cow_fault(&proc.page_dir, cr2)
+                    }) {
+                        crate::vmm::CowResult::Resolved => resolved = true,
+                        crate::vmm::CowResult::Failed => {}
+                        crate::vmm::CowResult::NotCow => {}
+                    }
+                }
+            }
+            if !resolved && is_user {
+                // demand paging / swapin
+                let pid = crate::sched::current_pid();
+                let mut procs = crate::process::table_locked();
+                let has_vma = procs.iter().find(|p| p.pid == pid)
+                    .map(|proc| crate::vmm::vma_find(&proc.vmas, cr2).is_some())
+                    .unwrap_or(false);
+                if has_vma {
+                    let ok = procs.iter().find(|p| p.pid == pid)
+                        .map(|proc| {
+                            crate::vmm::with_user_page_tables(|| {
+                                crate::vmm::lazy_alloc_user_page(&proc.page_dir, &proc.vmas, cr2, is_write)
+                            })
+                        })
+                        .unwrap_or(false);
+                    if ok { resolved = true; }
+                }
+            }
+            if !resolved {
+                // 真正的硬 fault：进 gdb stub
+                crate::debug::gdbstub::enter_full(f, 11);
+            }
+        }
+        13 => {
+            // #GP：ring-3 走 SIGSEGV terminate，ring-0 进 gdb stub
+            if f.cs & 3 != 0 {
+                let pid = crate::sched::current_pid();
+                let _ = crate::process::exit(pid, 128 + 11); // SIGSEGV
+                crate::sched::zombie_reschedule_from_exception();
+            }
+            crate::debug::gdbstub::enter_full(f, 11);
         }
         _ => {}
     }

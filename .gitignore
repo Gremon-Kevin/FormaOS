@@ -45,4 +45,11 @@ _clean_*
 disk_*.img
 esp_*/
 disk.img.bak
+/disk.img.*
 /src_pre_clean_restore/
+
+# Backup files
+*.bak
+
+# Local hardlink/multicall scratch
+/_linktest/

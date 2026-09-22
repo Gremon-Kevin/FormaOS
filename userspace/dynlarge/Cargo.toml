@@ -5,7 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
-libos = { path = "../dynlinker/libos" }
+dynrt = { path = "../dynlinker/dynrt" }
 
 [[bin]]
 name = "dynlargeimage"

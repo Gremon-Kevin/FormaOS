@@ -28,7 +28,7 @@ cfg_if! {
         unsafe fn errno_location() -> *mut c_int {
             unsafe { libc::__errno() }
         }
-    } else if #[cfg(any(target_os = "linux",
+    } else if #[cfg(any(target_os = "linux", target_os = "forma",
                         target_os = "redox",
                         target_os = "dragonfly",
                         target_os = "fuchsia",
@@ -1084,6 +1084,9 @@ fn desc(errno: Errno) -> &'static str {
 
         #[cfg(target_os = "hurd")]
         EGRATUITOUS => "Gratuitous error",
+
+        #[cfg(target_os = "forma")]
+        _ => "Unknown error",
     }
 }
 
@@ -1178,7 +1181,6 @@ mod consts {
         EILSEQ = libc::EILSEQ,
         ERESTART = libc::ERESTART,
         ESTRPIPE = libc::ESTRPIPE,
-        EUSERS = libc::EUSERS,
         ENOTSOCK = libc::ENOTSOCK,
         EDESTADDRREQ = libc::EDESTADDRREQ,
         EMSGSIZE = libc::EMSGSIZE,
@@ -1208,10 +1210,8 @@ mod consts {
         EALREADY = libc::EALREADY,
         EINPROGRESS = libc::EINPROGRESS,
         ESTALE = libc::ESTALE,
-        EUCLEAN = libc::EUCLEAN,
         ENOTNAM = libc::ENOTNAM,
         ENAVAIL = libc::ENAVAIL,
-        EISNAM = libc::EISNAM,
         EREMOTEIO = libc::EREMOTEIO,
         EDQUOT = libc::EDQUOT,
         ENOMEDIUM = libc::ENOMEDIUM,
@@ -1327,7 +1327,6 @@ mod consts {
             libc::EILSEQ => EILSEQ,
             libc::ERESTART => ERESTART,
             libc::ESTRPIPE => ESTRPIPE,
-            libc::EUSERS => EUSERS,
             libc::ENOTSOCK => ENOTSOCK,
             libc::EDESTADDRREQ => EDESTADDRREQ,
             libc::EMSGSIZE => EMSGSIZE,
@@ -1357,10 +1356,8 @@ mod consts {
             libc::EALREADY => EALREADY,
             libc::EINPROGRESS => EINPROGRESS,
             libc::ESTALE => ESTALE,
-            libc::EUCLEAN => EUCLEAN,
             libc::ENOTNAM => ENOTNAM,
             libc::ENAVAIL => ENAVAIL,
-            libc::EISNAM => EISNAM,
             libc::EREMOTEIO => EREMOTEIO,
             libc::EDQUOT => EDQUOT,
             libc::ENOMEDIUM => ENOMEDIUM,
@@ -2497,7 +2494,7 @@ mod consts {
     }
 }
 
-#[cfg(target_os = "redox")]
+#[cfg(target_os = "forma")]
 mod consts {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[repr(i32)]
@@ -2593,6 +2590,7 @@ mod consts {
 
     impl Errno {
         pub const EWOULDBLOCK: Errno = Errno::EAGAIN;
+        pub const ENOTSUP: Errno = Errno::EOPNOTSUPP;
     }
 
     #[deprecated(

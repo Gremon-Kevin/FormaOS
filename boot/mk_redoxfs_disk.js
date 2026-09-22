@@ -13,7 +13,7 @@ const BOOT = __dirname;
 const CONFIG = JSON.parse(fs.readFileSync(path.join(BOOT, 'image_config.json'), 'utf8'));
 const SECTOR = 512;
 const ROOT_LBA = 1024;
-const DISK_BYTES = 64 * 1024 * 1024;
+const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 256 * 1024 * 1024;
 const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
 const TRUSTED_CACHE_PUBLIC_KEY = '53a1a3b56daa3584f6068d29196f0f8617329102cca2e891d2eca3fbc85289bb';
 
@@ -49,7 +49,26 @@ function putSharedFile(root, destination, sourcePath, permissions, canonical) {
     fs.mkdirSync(path.dirname(output), { recursive: true });
     if (canonical) {
         const target = path.relative(path.dirname(output), canonical) || path.basename(canonical);
-        fs.symlinkSync(target, output, 'file');
+        try {
+            // Preferred: a real symbolic link, stored by redoxfs-ar as one inode
+            // shared by every multicall alias.
+            fs.symlinkSync(target, output, 'file');
+        } catch (error) {
+            // Windows needs Developer Mode/elevation for symlinks; some hosts
+            // return ENOENT. A same-volume hard link needs no privilege and is
+            // still a real executable alias (argv[0] is preserved); redoxfs-ar
+            // does not dedup hard links, so this costs one copy per alias.
+            if (process.platform === 'win32' && ['EPERM', 'EACCES', 'ENOENT'].includes(error.code)) {
+                try {
+                    fs.linkSync(canonical, output);
+                } catch (_) {
+                    fs.copyFileSync(canonical, output);
+                    fs.chmodSync(output, permissions);
+                }
+            } else {
+                throw error;
+            }
+        }
     } else {
         fs.copyFileSync(sourcePath, output);
         fs.chmodSync(output, permissions);

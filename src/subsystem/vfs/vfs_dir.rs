@@ -10,6 +10,41 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     crate::fs_driver::FsBackend::for_path(abs).unlink(abs)
 }
 
+pub fn symlink(target: &str, link: &str) -> Result<(), Errno> {
+    super::check_parent_access(link)?;
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::resolve_into(link, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(abs)?;
+    crate::fs_driver::FsBackend::for_path(abs).symlink(target, abs)
+}
+
+pub fn hardlink(old: &str, new: &str) -> Result<(), Errno> {
+    super::check_parent_access(old)?;
+    super::check_parent_access(new)?;
+    let mut a = [0u8; MAX_PATH];
+    let la = super::resolve_into(old, &mut a)?;
+    let mut b = [0u8; MAX_PATH];
+    let lb = super::resolve_into(new, &mut b)?;
+    let sa = core::str::from_utf8(&a[..la]).map_err(|_| Errno::EINVAL)?;
+    let sb = core::str::from_utf8(&b[..lb]).map_err(|_| Errno::EINVAL)?;
+    super::ensure_mutable_path(sa)?;
+    super::ensure_mutable_path(sb)?;
+    let bk_a = crate::fs_driver::FsBackend::for_path(sa);
+    let bk_b = crate::fs_driver::FsBackend::for_path(sb);
+    if bk_a != bk_b {
+        return Err(Errno::EXDEV);
+    }
+    bk_a.hardlink(sa, sb)
+}
+
+pub fn readlink(path: &str, out: &mut [u8]) -> Result<usize, Errno> {
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = super::lexical_resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    crate::fs_driver::FsBackend::for_path(abs).readlink(abs, out)
+}
+
 pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
     super::check_parent_access(old)?;
     super::check_parent_access(new)?;
@@ -141,8 +176,7 @@ fn readdir_fd_impl(fdno: usize, buf: &mut [u8], typed: bool) -> Result<(usize, u
     Ok((written, emitted))
 }
 
-pub fn rewind_readdir_fd(fdno: usize, entries: usize) -> Result<(), Errno> {
-    fd::with_fd(fdno, |f| {
+pub fn rewind_readdir_fd(fdno: usize, entries: usize) -> Result<(), Errno> {    fd::with_fd(fdno, |f| {
         f.offset = f.offset.saturating_sub(entries as u64);
         Ok(())
     })

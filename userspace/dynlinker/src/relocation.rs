@@ -30,7 +30,7 @@ const R_X86_64_GOTPCRELX: u32 = 41;
 const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
 fn fail(message: &[u8]) -> LinkError {
-    let _ = libos::write(2, message);
+    let _ = dynrt::write(2, message);
     LinkError::new(message)
 }
 
@@ -130,8 +130,8 @@ pub(crate) fn eager_bind_plt(
         }
     }
     for page in pages {
-        let write_window = libos::PROT_READ | libos::PROT_WRITE;
-        if libos::mprotect(page, 4096, write_window) < 0 {
+        let write_window = dynrt::PROT_READ | dynrt::PROT_WRITE;
+        if dynrt::mprotect(page, 4096, write_window) < 0 {
             return Err(fail(b"[dynlinker] lazy binding: GOT write enable failed\n"));
         }
         let mut result = Ok(());
@@ -177,14 +177,14 @@ pub(crate) fn eager_bind_plt(
                 && segment.start < page + 4096
                 && segment.end > page
         });
-        let mut restore = libos::PROT_READ;
+        let mut restore = dynrt::PROT_READ;
         if !in_relro && page_has_write {
-            restore |= libos::PROT_WRITE;
+            restore |= dynrt::PROT_WRITE;
         }
         if page_has_exec {
-            restore |= libos::PROT_EXEC;
+            restore |= dynrt::PROT_EXEC;
         }
-        if libos::mprotect(page, 4096, restore) < 0 {
+        if dynrt::mprotect(page, 4096, restore) < 0 {
             return Err(fail(
                 b"[dynlinker] lazy binding: GOT protection restore failed\n",
             ));

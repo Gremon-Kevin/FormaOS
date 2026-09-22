@@ -587,11 +587,30 @@ fn lookup_object_version(
     wanted: Option<&[u8]>,
 ) -> Option<(u64, bool)> {
     if object.gnu_hash != 0 {
-        return lookup_gnu_object_version(object, name, wanted);
+        if let Some(result) = lookup_gnu_object_version(object, name, wanted) {
+            return Some(result);
+        }
+        // Forma's build pipeline may rename a small, explicit ABI export in
+        // the final ELF string table (for example forma_umodti3 -> __umodti3).
+        // The loader's GNU hash is intentionally immutable at runtime, so a
+        // renamed entry can miss the hash chain even though its dynsym entry
+        // is valid.  Keep the normal hash path fast and only scan on misses.
+        return lookup_linear_object_version(object, name, wanted);
     }
     if object.hash != 0 {
-        return lookup_sysv_object_version(object, name, wanted);
+        if let Some(result) = lookup_sysv_object_version(object, name, wanted) {
+            return Some(result);
+        }
+        return lookup_linear_object_version(object, name, wanted);
     }
+    lookup_linear_object_version(object, name, wanted)
+}
+
+fn lookup_linear_object_version(
+    object: &Image,
+    name: &[u8],
+    wanted: Option<&[u8]>,
+) -> Option<(u64, bool)> {
     let mut weak = None;
     for index in 0..count(object) {
         if let Some((address, strong)) = matching_address(object, index, name, wanted) {

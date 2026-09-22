@@ -1,5 +1,5 @@
 use core::{mem, ptr};
-use libos as os;
+use dynrt as os;
 
 use crate::{
     error::{LinkError, LinkResult},

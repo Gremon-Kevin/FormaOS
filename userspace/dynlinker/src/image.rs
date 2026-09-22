@@ -5,7 +5,7 @@ use crate::{
     diagnostic,
     error::{LinkError, LinkResult},
 };
-use libos as os;
+use dynrt as os;
 
 use crate::socache::PackedImage;
 use crate::types::{Elf64Hdr, Image, Phdr, EM_X86_64, ET_DYN, PF_W, PT_LOAD};

@@ -17,10 +17,11 @@ use crate::pmm;
 use crate::process;
 
 /// /State/proc 下的合成条目（供目录列举使用）。
-pub const ENTRIES: [&str; 5] = ["meminfo", "cpuinfo", "process", "uptime", "rtc"];
+pub const ENTRIES: [&str; 10] = ["meminfo", "cpuinfo", "process", "uptime", "rtc",
+    "version", "cmdline", "mounts", "loadavg", "stat"];
 
 /// 每个 /State/proc/<pid>/ 目录下的合成条目。
-pub const PID_ENTRIES: [&str; 1] = ["status"];
+pub const PID_ENTRIES: [&str; 3] = ["status", "environ", "cwd"];
 
 /// 主挂载点：rootfs 的 /State 目录（运行时状态）之下的合成 proc 视图。
 pub const MOUNT: &str = "/State/proc";
@@ -165,8 +166,12 @@ impl<'a> Buf<'a> {
 /// 未知路径返回 0。
 pub fn generate(abs: &str, out: &mut [u8]) -> usize {
     let mut b = Buf::new(out);
-    if let Some((pid, _)) = pid_file(abs) {
-        gen_status(pid, &mut b);
+    if let Some((pid, file)) = pid_file(abs) {
+        match file {
+            "environ" => gen_environ(pid, &mut b),
+            "cwd" => gen_cwd(pid, &mut b),
+            _ => gen_status(pid, &mut b),
+        }
         return b.len;
     }
     match proc_name(abs) {
@@ -175,6 +180,11 @@ pub fn generate(abs: &str, out: &mut [u8]) -> usize {
         Some("process") => gen_process(&mut b),
         Some("uptime") => gen_uptime(&mut b),
         Some("rtc") => gen_rtc(&mut b),
+        Some("version") => gen_version(&mut b),
+        Some("cmdline") => gen_cmdline(&mut b),
+        Some("mounts") => gen_mounts(&mut b),
+        Some("loadavg") => gen_loadavg(&mut b),
+        Some("stat") => gen_stat(&mut b),
         _ => {}
     }
     b.len
@@ -265,6 +275,56 @@ fn gen_uptime(b: &mut Buf) {
     let s = crate::time::seconds();
     b.put_u64(s);
     b.put(b" seconds\n");
+}
+
+fn gen_version(b: &mut Buf) {
+    b.put(b"FormaOS version 0.1.0 (x86_64-Rust) #1 SMP ");
+    b.put_u64(crate::time::seconds());
+    b.put(b" x86_64
+");
+}
+
+fn gen_cmdline(b: &mut Buf) {
+    b.put(b"root=/dev/ahci0 rw
+");
+}
+
+fn gen_mounts(b: &mut Buf) {
+    b.put(b"rootfs / redoxfs rw,relatime 0 0
+");
+    b.put(b"procfs /State/proc proc rw,noexec,nosuid,nodev 0 0
+");
+}
+
+fn gen_loadavg(b: &mut Buf) {
+    b.put(b"0.00 0.00 0.00 1/1
+");
+}
+
+fn gen_stat(b: &mut Buf) {
+    b.put(b"cpu  ");
+    b.put_u64(crate::sched::idle_ticks());
+    b.put(b" 0 0 0 0 0 0
+");
+    b.put(b"ctxt ");
+    b.put_u64(crate::sched::context_switches());
+    b.put(b"
+");
+}
+
+fn gen_environ(pid: u32, b: &mut Buf) {
+    if let Some(p) = process::find(pid) {
+        let n = (p.env_len as usize).min(p.env.len());
+        b.put(&p.env[..n]);
+    }
+}
+
+fn gen_cwd(pid: u32, b: &mut Buf) {
+    if let Some(p) = process::find(pid) {
+        b.put_str(p.cwd.as_str());
+        b.put(b"
+");
+    }
 }
 
 fn gen_rtc(b: &mut Buf) {

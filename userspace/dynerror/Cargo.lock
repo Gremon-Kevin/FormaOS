@@ -6,11 +6,11 @@ version = 4
 name = "dynerror"
 version = "0.1.0"
 dependencies = [
- "libos",
+ "dynrt",
 ]
 
 [[package]]
-name = "libos"
+name = "dynrt"
 version = "0.1.0"
 
 [[patch.unused]]

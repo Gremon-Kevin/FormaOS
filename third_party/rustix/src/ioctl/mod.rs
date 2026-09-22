@@ -324,6 +324,10 @@ type _Opcode = c::c_int;
 ))]
 type _Opcode = c::c_ulong;
 
+// Forma uses `unsigned long`.
+#[cfg(target_os = "forma")]
+type _Opcode = c::c_ulong;
+
 // AIX, Emscripten, Fuchsia, Solaris, and WASI use a `int`.
 #[cfg(any(
     solarish,

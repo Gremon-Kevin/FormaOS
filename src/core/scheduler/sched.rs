@@ -18,6 +18,16 @@
 // critical section).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Total idle-hlt iterations across all CPUs (for /proc/stat).
+static IDLE_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Total voluntary/involuntary context switches (for /proc/stat).
+static CTX_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+pub fn idle_ticks() -> u64 { IDLE_TICKS.load(Ordering::Relaxed) }
+pub fn context_switches() -> u64 { CTX_SWITCHES.load(Ordering::Relaxed) }
+pub fn incr_context_switch() { CTX_SWITCHES.fetch_add(1, Ordering::Relaxed); }
 use crate::{gdt, process, time, vmm};
 use core::cell::UnsafeCell;
 use process::{FpuState, ProcState, ThreadState};
@@ -1333,6 +1343,7 @@ pub fn idle_loop() -> ! {
             // 鎴愬姛鍒欎笉鍥炴潵锛涘け璐ュ洖 hlt锛夈€俙r
             idle_wakeup_check();
         }
+        IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
         unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) }
         crate::percpu::set_in_idle(false);
     }

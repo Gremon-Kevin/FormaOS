@@ -995,8 +995,10 @@ pub unsafe fn signal(signal: Signal, handler: SigHandler) -> Result<SigHandler> 
         SigHandler::SigDfl => unsafe { libc::signal(signal, libc::SIG_DFL) },
         SigHandler::SigIgn => unsafe { libc::signal(signal, libc::SIG_IGN) },
         SigHandler::Handler(handler) => unsafe { libc::signal(signal, handler as libc::sighandler_t) },
-        #[cfg(not(target_os = "redox"))]
+        #[cfg(not(any(target_os = "redox", target_os = "forma")))]
         SigHandler::SigAction(_) => return Err(Errno::ENOTSUP),
+        #[cfg(target_os = "forma")]
+        SigHandler::SigAction(_) => return Err(Errno::EOPNOTSUPP),
     };
     Errno::result(res).map(|oldhandler| {
         match oldhandler {

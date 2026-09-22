@@ -61,6 +61,9 @@ pub trait FsDriver {
     fn rmdir(&self, abs: &str) -> Result<(), Errno>;
     fn rename(&self, old: &str, new: &str) -> Result<(), Errno>;
     fn chmod(&self, abs: &str, mode: u16) -> Result<(), Errno>;
+    fn chown(&self, _abs: &str, _uid: u32, _gid: u32) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
     fn symlink(&self, _target: &str, _link: &str) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
@@ -167,7 +170,7 @@ impl FsBackend {
         }
     }
     /// 调用 FileSystem trait 方法，分派到对应后端。
-    fn with_fs<R, F: FnOnce(&dyn FileSystem) -> R>(&self, f: F) -> R {
+    pub fn with_fs<R, F: FnOnce(&dyn FileSystem) -> R>(&self, f: F) -> R {
         match self {
             FsBackend::Proc => f(&ProcFs),
             #[cfg(feature = "redoxfs")]
@@ -380,6 +383,13 @@ impl FsDriver for FsBackend {
         self.with_fs(|fs| fs.chmod(abs, mode).map_err(fs_err_to_errno))
     }
 
+    fn chown(&self, abs: &str, uid: u32, gid: u32) -> Result<(), Errno> {
+        if matches!(self, FsBackend::Dev | FsBackend::Sys) {
+            return Err(Errno::EROFS);
+        }
+        self.with_fs(|fs| fs.chown(abs, uid, gid).map_err(fs_err_to_errno))
+    }
+
     fn symlink(&self, target: &str, link: &str) -> Result<(), Errno> {
         self.with_fs(|fs| fs.symlink(target, link).map_err(fs_err_to_errno))
     }
@@ -537,6 +547,9 @@ impl FileSystem for FsBackend {
     }
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
         FsDriver::chmod(self, path, mode).map_err(FsError::from)
+    }
+    fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        FsDriver::chown(self, path, uid, gid).map_err(FsError::from)
     }
     fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
         FsDriver::symlink(self, target, link).map_err(FsError::from)

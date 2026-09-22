@@ -13,7 +13,7 @@
    "path": "/System",
    "mode": "0755",
    "readonly": true
-  },
+   },
   {
    "path": "/System/bin",
    "mode": "0755"
@@ -25,6 +25,10 @@
   {
       "path": "/State/cache",
    "mode": "0755"
+  },
+  {
+   "path": "/State/temp",
+   "mode": "1777"
   },
   {
    "path": "/Config",
@@ -77,10 +81,6 @@
   {
    "path": "/Volumes",
    "mode": "0755"
-  },
-  {
-   "path": "/tmp",
-   "mode": "1777"
   }
  ],
  "fixed_files": [
@@ -102,7 +102,7 @@
   {
    "path": "/System/etc/services.conf",
    "mode": "0644",
-   "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\ndevmgr    /System/bin/devmgr     true\nkeybdmgr  /System/bin/keybdmgr   true\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0\n# devfstest 为 /dev /sys 转发测试程序, 开机输出混入 console 干扰登录;\n# 需验证时手动运行 /Apps/system/coreutils/devfstest\n"
+   "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand 鈥?sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\ndevmgr    /System/bin/devmgr     true\nkeybdmgr  /System/bin/keybdmgr   true\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0\n# devfstest 涓?/dev /sys 杞彂娴嬭瘯绋嬪簭, 寮€鏈鸿緭鍑烘贩鍏?console 骞叉壈鐧诲綍;\n# 闇€楠岃瘉鏃舵墜鍔ㄨ繍琛?/Apps/system/coreutils/devfstest\n"
   }
  ],
  "programs": {
@@ -113,7 +113,7 @@
     "name": "devmgr",
     "required": true,
     "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/devmgr"
+     "source_path": "userspace/target/x86_64-forma-dynamic/release/devmgr"
    },
    {
     "name": "init",
@@ -315,7 +315,8 @@
    "ipctest",
    "dsm_list",
    "devfstest",
-   "ptystress"
+   "ptystress",
+   "symtest"
   ]
  },
  "libraries": {
@@ -381,7 +382,31 @@
     "cwd": "userspace/dynlib"
    },
    {
-    "cwd": "userspace/libsystem"
+    "cwd": "userspace/libsystem",
+    "env": {
+     "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=forma_memcpy -C link-arg=--export-dynamic-symbol=forma_memmove -C link-arg=--export-dynamic-symbol=forma_memset -C link-arg=--export-dynamic-symbol=forma_udivti3 -C link-arg=--export-dynamic-symbol=forma_umodti3 -C link-arg=--export-dynamic-symbol=forma_floatuntidf -C link-arg=--export-dynamic-symbol=forma_powidf2 -C link-arg=--export-dynamic-symbol=forma_floor_export -C link-arg=--export-dynamic-symbol=forma_ceil_export -C link-arg=--export-dynamic-symbol=forma_trunc_export -C link-arg=--export-dynamic-symbol=forma_round_export -C link-arg=--export-dynamic-symbol=forma_truncf_export -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
+    },
+    "post_build": {
+      "artifact": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so",
+      "export_symbols": [
+       {"from": "forma_memcpy", "to": "memcpy"},
+       {"from": "forma_memmove", "to": "memmove"},
+       {"from": "forma_memset", "to": "memset"},
+       {"from": "forma_udivti3", "to": "__udivti3"},
+       {"from": "forma_umodti3", "to": "__umodti3"},
+       {"from": "forma_floatuntidf", "to": "__floatuntidf"},
+       {"from": "forma_powidf2", "to": "__powidf2"},
+       {"from": "forma_floor_export", "to": "floor"},
+       {"from": "forma_ceil_export", "to": "ceil"},
+       {"from": "forma_trunc_export", "to": "trunc"},
+       {"from": "forma_round_export", "to": "round"},
+       {"from": "forma_truncf_export", "to": "truncf"},
+       {"from": "__rust_alloc", "to": "__rust_alloc"},
+       {"from": "__rust_alloc_zeroed", "to": "__rust_alloc_zeroed"},
+       {"from": "__rust_dealloc", "to": "__rust_dealloc"},
+       {"from": "__rust_realloc", "to": "__rust_realloc"}
+      ]
+    }
    },
    {
     "cwd": "userspace/lazycaller",

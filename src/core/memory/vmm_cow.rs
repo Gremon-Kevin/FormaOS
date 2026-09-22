@@ -16,7 +16,7 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
 
     let source = phys_win(src_phys) as *const u64;
     for index in 0..512usize {
-        if level == 4 && index == 256 {
+        if level == 4 && index >= 256 {
             // 鍐呮牳绋€鐤忕墿鐞嗘槧灏勫尯锛氱洿鎺ュ叡浜唴鏍告潯鐩紙涓嶅厠闅嗐€佷繚鎸?supervisor锛夈€?
 *destination.add(index) = *source.add(index);
             continue;

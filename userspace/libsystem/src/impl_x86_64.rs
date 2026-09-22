@@ -915,19 +915,23 @@ pub struct fd_set {
 }
 impl_copy_clone!(fd_set);
 
-pub unsafe fn FD_ZERO(set: *mut fd_set) {
+#[no_mangle]
+pub unsafe extern "C" fn FD_ZERO(set: *mut fd_set) {
     unsafe { (*set).fds_bits = [0; 16]; }
 }
 
-pub unsafe fn FD_SET(fd: c_int, set: *mut fd_set) {
+#[no_mangle]
+pub unsafe extern "C" fn FD_SET(fd: c_int, set: *mut fd_set) {
     unsafe { (*set).fds_bits[(fd / 64) as usize] |= 1u64 << (fd as u64 % 64); }
 }
 
-pub unsafe fn FD_CLR(fd: c_int, set: *mut fd_set) {
+#[no_mangle]
+pub unsafe extern "C" fn FD_CLR(fd: c_int, set: *mut fd_set) {
     unsafe { (*set).fds_bits[(fd / 64) as usize] &= !(1u64 << (fd as u64 % 64)); }
 }
 
-pub unsafe fn FD_ISSET(fd: c_int, set: *const fd_set) -> bool {
+#[no_mangle]
+pub unsafe extern "C" fn FD_ISSET(fd: c_int, set: *const fd_set) -> bool {
     unsafe { (*set).fds_bits[(fd / 64) as usize] & (1u64 << (fd as u64 % 64)) != 0 }
 }
 
@@ -937,7 +941,6 @@ pub type nfds_t = c_ulong;
 // ioctl
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
 #[no_mangle]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, _: ...) -> c_int {
     let arg: u64;
@@ -1896,6 +1899,7 @@ struct DirState {
     fd: c_int,
     pos: usize,
     len: usize,
+    entry: dirent64,
     buf: [u8; 1024],
 }
 
@@ -1903,7 +1907,7 @@ struct DirState {
 pub extern "C" fn fdopendir(fd: c_int) -> *mut DIR {
     let dir = malloc(core::mem::size_of::<DirState>()) as *mut DirState;
     if dir.is_null() { return core::ptr::null_mut(); }
-    unsafe { *dir = DirState { fd, pos: 0, len: 0, buf: [0; 1024] }; }
+    unsafe { *dir = DirState { fd, pos: 0, len: 0, entry: core::mem::zeroed(), buf: [0; 1024] }; }
     dir as *mut DIR
 }
 
@@ -1974,6 +1978,38 @@ pub extern "C" fn readdir_r(dirp: *mut DIR, entry: *mut dirent64, result: *mut *
 pub extern "C" fn dirfd(dirp: *mut DIR) -> c_int {
     if dirp.is_null() { return posix_error(EINVAL); }
     unsafe { (*(dirp as *mut DirState)).fd }
+}#[no_mangle]
+pub extern "C" fn readdir(dirp: *mut DIR) -> *mut dirent64 {
+    if dirp.is_null() {
+        set_errno(EINVAL);
+        return core::ptr::null_mut();
+    }
+    let dir = dirp as *mut DirState;
+    unsafe {
+        let mut result: *mut dirent64 = core::ptr::null_mut();
+        let rc = readdir_r(dirp, &mut (*dir).entry, &mut result);
+        if rc != 0 {
+            set_errno(rc);
+            return core::ptr::null_mut();
+        }
+        result
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn readdir64(dirp: *mut DIR) -> *mut dirent64 {
+    readdir(dirp)
+}
+
+#[no_mangle]
+pub extern "C" fn rewinddir(dirp: *mut DIR) {
+    if dirp.is_null() { return; }
+    let dir = dirp as *mut DirState;
+    unsafe {
+        (*dir).pos = 0;
+        (*dir).len = 0;
+        let _ = lseek((*dir).fd, 0, SEEK_SET);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1995,8 +2031,16 @@ pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_i
 #[no_mangle]
 pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int { -ENOSYS }
 #[no_mangle]
-pub extern "C" fn readlink(_: *const c_char, _: *mut c_char, _: size_t) -> ssize_t {
-    posix_error_ssize(ENOSYS)
+pub extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t {
+    unsafe { syscall4(306, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64) as isize }
+}
+#[no_mangle]
+pub extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    unsafe { syscall3(304, target as u64, (-100i64) as u64, linkpath as u64) as c_int }
+}
+#[no_mangle]
+pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, _flags: c_int) -> c_int {
+    unsafe { syscall4(305, olddirfd as u64, oldpath as u64, newdirfd as u64, newpath as u64) as c_int }
 }
 
 #[no_mangle]
@@ -2015,10 +2059,6 @@ pub extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c
     }
     resolved
 }
-#[no_mangle]
-pub extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int { -ENOSYS }
-#[no_mangle]
-pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int { -ENOSYS }
 #[no_mangle]
 pub extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const timespec, flags: c_int) -> c_int { 0 }
 #[no_mangle]
@@ -2514,7 +2554,7 @@ pub extern "C" fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut 
 
 
 // ---------------------------------------------------------------------------
-// Forma 特有 / 内核直通(经 libos 同款封装, 供 sh/tty 使用)
+// Forma 特有 / 内核直通(经 dynrt 同款封装, 供 sh/tty 使用)
 // ---------------------------------------------------------------------------
 
 /// getdents — 内核原始 dirent 流转换为 "名字\n" 列表(POSIX readdir 兼容封装)。
@@ -2576,7 +2616,7 @@ pub extern "C" fn poweroff() -> ! {
     loop { core::hint::spin_loop() }
 }
 
-/// forma_mmap — 内核匿名映射(len 字节, RW; 与 libos::syscall::mmap 同语义)。
+/// forma_mmap — 内核匿名映射(len 字节, RW; 与 dynrt::syscall::mmap 同语义)。
 #[no_mangle]
 pub extern "C" fn forma_mmap(len: usize) -> i64 {
     unsafe { syscall6(SYS_mmap, 0, len as u64, (PROT_READ | PROT_WRITE) as u64, MAP_ANONYMOUS as u64, (-1i64) as u64, 0) }

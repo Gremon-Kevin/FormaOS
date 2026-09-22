@@ -276,6 +276,10 @@ fn sys_dsm_set_state(slot: usize, state: u32) -> i32 {
 pub fn set_current_trapframe(ptr: u64) {
     crate::percpu::set_current_trapframe(ptr);
 }
+pub(crate) fn caller_user_rip() -> u64 {
+    let fr = crate::percpu::current_trapframe() as *mut TrapFrame;
+    if fr.is_null() { 0 } else { unsafe { (*fr).rip } }
+}
 fn current_trapframe() -> *mut TrapFrame {
     crate::percpu::current_trapframe() as *mut TrapFrame
 }
@@ -329,6 +333,7 @@ pub const ENOMEM: i32 = -12;
 pub const EFAULT: i32 = -14;
 pub const EACCES: i32 = -13;
 pub const EEXIST: i32 = -17;
+pub const EXDEV: i32 = -18;
 pub const EINVAL: i32 = -22;
 pub const ENOTDIR: i32 = -20;
 pub const EISDIR: i32 = -21;
@@ -555,7 +560,7 @@ fn str_from_buf(buf: &[u8]) -> &str {
 mod sys_fs;
 mod sys_ipc;
 mod sys_io;
-mod sys_mm;
+pub(crate) mod sys_mm;
 mod sys_pgrp;
 mod sys_poll;
 mod sys_ptrace;
@@ -568,8 +573,8 @@ pub use sys_ptrace::{ptrace_stop_for_wait, ptrace_syscall_enter};
 pub use sys_signal::deliver_signals;
 
 use sys_fs::{
-    sys_access, sys_chmod, sys_fstat_meta, sys_fstatat, sys_ftruncate, sys_lseek, sys_mkdirat,
-    sys_renameat, sys_stat_meta, sys_umask, sys_unlinkat,
+    sys_access, sys_chmod, sys_fstat_meta, sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
+    sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
@@ -610,7 +615,6 @@ use sys_time::{sys_clock_gettime, sys_nanosleep, sys_clock_nanosleep, sys_timerf
 pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     let nr = nr as u32;
 
-    if nr == 2 {}
     if nr == 90 {
         return sys_mmap(a, b, c as u32, d as u32, e, f) as u64;
     }
@@ -682,6 +686,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         301 => sys_unlinkat(a as i32, b, c as u32),
         302 => sys_renameat(a as i32, b, c as i32, d),
         303 => sys_fchdir(a as u32),
+        304 => sys_symlink(a, b as i32, c),
+        305 => sys_link(a as i32, b, c as i32, d),
+        306 => sys_readlink(a as i32, b, c, d as u32),
         233 => sys_setuid(a as u32),
         234 => sys_setgid(a as u32),
         255 => sys_system_write(a as u32),
@@ -777,6 +784,13 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     382 => return sys_timerfd_settime(a as u32, b as u32, c, d) as i64 as u64,
     383 => return sys_timerfd_gettime(a as u32, b) as i64 as u64,
     385 => return sys_fs::sys_boot_log_dump(a as u64, b as u32) as i64 as u64,
+    390 => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
+    392 => return sys_fs::sys_fsync(a as u32) as i64 as u64,
+    393 => { crate::acpi::reboot(); }
+    394 => return sys_fs::sys_flock(a as u32, b as u32) as i64 as u64,
+    395 => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
+    396 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
+        397 => return sys_fs::sys_resize(a) as i64 as u64,
         _ => ENOSYS,
     };
     // Preserve negative errno values across the 64-bit syscall ABI.

@@ -13,7 +13,7 @@ use super::entry::{
     irq0_stub, irq1_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
     irq_apic_timer_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
-    irq_ahci_msi_stub,
+    irq_ahci_msi_stub, exc_bp_stub, exc_db_stub, exc_pf_stub, exc_gp_stub,
 };
 use super::traps::{
     exc_bp, exc_br, exc_db, exc_de, exc_df, exc_gp, exc_nm, exc_nmi, exc_np, exc_of, exc_pf,
@@ -78,9 +78,9 @@ pub fn init() {
     unsafe {
         // Exceptions
         set_handler(0, exc_de as u64, GATE_TRAP);
-        set_handler(1, exc_db as u64, GATE_TRAP);
+        set_handler(1, exc_db_stub as u64, GATE_INT);
         set_handler(2, exc_nmi as u64, GATE_INT);
-        set_handler(3, exc_bp as u64, GATE_TRAP);
+        set_handler(3, exc_bp_stub as u64, GATE_INT);
         set_handler(4, exc_of as u64, GATE_TRAP);
         set_handler(5, exc_br as u64, GATE_TRAP);
         set_handler(6, exc_ud as u64, GATE_TRAP);

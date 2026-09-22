@@ -1961,7 +1961,8 @@ pub fn setgroups(groups: &[Gid]) -> Result<()> {
         if #[cfg(any(bsd,
                      solarish,
                      target_os = "aix",
-                     target_os = "cygwin"))] {
+                     target_os = "cygwin",
+                     target_os = "forma"))] {
             type setgroups_ngroups_t = c_int;
         } else {
             type setgroups_ngroups_t = size_t;

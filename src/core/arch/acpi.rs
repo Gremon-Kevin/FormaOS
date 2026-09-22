@@ -619,6 +619,22 @@ pub fn power_off() -> ! {
 // -----------------------------------------------------------------------
 
 /// QEMU ISA debug-exit shutdown (iobase=0x604, magic=0x2000).
+/// System reset (reboot). Uses the 8042 keyboard controller CPU reset line,
+/// which is universally supported by QEMU and real hardware. ACPI FADT
+/// reset register would be the preferred path, but 8042 is a reliable fallback.
+pub fn reboot() -> ! {
+    println!("[ACPI] Initiating system reboot...");
+    unsafe {
+        // Wait for 8042 input buffer to drain, then pulse the reset line.
+        for _ in 0..10000 {
+            if (crate::io::inb(0x64) & 0x02) == 0 { break; }
+            crate::io::io_wait();
+        }
+        crate::io::outb(0x64, 0xFE);
+    }
+    loop { unsafe { core::arch::asm!("hlt"); } }
+}
+
 fn qemu_shutdown() -> ! {
     unsafe {
         crate::io::outw(0x604, 0x2000);

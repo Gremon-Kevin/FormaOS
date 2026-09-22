@@ -8,5 +8,12 @@ mod setup;
 mod traps;
 
 pub use entry::TrapFrame;
-pub use setup::{init, init_syscall, load_on_ap};
+pub use setup::{init, init_syscall, load_on_ap, InterruptFrame};
 pub use traps::{serial_hex_line, serial_line, serial_smp_line, serial_smp_tick, serial_write};
+
+#[unsafe(no_mangle)]
+pub static mut G_PF_ERROR: u64 = 0;
+
+pub fn pf_error_code() -> u64 {
+    unsafe { G_PF_ERROR }
+}

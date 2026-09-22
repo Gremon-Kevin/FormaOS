@@ -1,4 +1,4 @@
-use libos as os;
+use dynrt as os;
 
 pub(crate) fn debug_enabled() -> bool {
     let mut value = [0u8; 8];

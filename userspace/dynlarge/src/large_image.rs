@@ -1,7 +1,7 @@
 #![no_main]
 #![no_std]
 
-use libos as os;
+use dynrt as os;
 
 extern "C" {
     fn dlopen(path: *const u8, flags: i32) -> *mut u8;

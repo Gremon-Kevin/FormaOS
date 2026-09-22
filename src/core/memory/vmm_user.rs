@@ -37,12 +37,17 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             // P6: 闂備胶顭堢换鎰亹婢舵劖顥婇柍鍝勬噹缁€鍐煕濞戝崬鏋ゅ?3-4GiB MMIO 闂備礁鎲￠悧婊呬焊閵娧勵潟婵瀚昉IC 0xFEE0_0000 濠电偠鎻徊鐣岀矓瀹曞洩濮?PML4[0]闂?            // PDPT[3]闂備焦鍓氶崑鍛櫠缁嬬拤O_PD[0x1F7]闂備焦瀵х粙鎴λ囬銏犵劦妞ゆ巻鍋撻柛濠勬嚀椤洭顢涢悙鏉戝壆濡炪倖妫佸畷鐢电不娴犲鐓?supervisor闂備焦瀵х粙鎺楁嚌妤ｅ啫鑸归柟缁㈠枛閸愨偓闂傚倸鐗冮弲婵堢矆閸戞阀L0闂?            // 闂備礁鎲￠悷顖炲垂閻㈠壊鏁婇柡宥庡幗閳锋帗銇勯弴鐐搭棤缂佲偓婢舵劖鐓熸い顐墮婵′粙鏌涢埡鍌滄创妤犵偐鍋撴繛杈剧悼閻℃棃宕箛娑欌拻?闂?#PF闂備焦瀵х粙鎴﹀嫉椤掆偓椤洭濡歌绾惧吋绻濋棃娑氬⒈闁搞倕鍟撮弻锟犲焵椤掑嫮宓侀幖瀛樻尭娴?
 *pdpt.add(3) = (&raw const MMIO_PD) as u64 | PTE_WRITABLE | PTE_PRESENT;
             *pml4.add(0) = pdpt_phys as u64 | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
-            *pml4.add(256) = *((&raw const KERN_PML4.0) as *const u64).add(256) & !PTE_USER;
+            let kern_pml4 = (&raw const KERN_PML4.0) as *const u64;
+            for hi in 256..512 {
+                *pml4.add(hi) = *kern_pml4.add(hi) & !PTE_USER;
+            }
             Some((pdpt_phys, pd_phys))
         })
     };
     match created {
-        Some(_) => Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() }),
+        Some(_) => {
+            Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() })
+        }
         None => {
             free_frame(pml4_phys);
             None
@@ -685,7 +690,7 @@ pub fn protect_user_pages(
 unsafe fn free_subtree(table_phys: u64, level: u32) {
     let table = phys_win(table_phys) as *const u64;
     for index in 0..512 {
-        if level == 4 && index == 256 {
+        if level == 4 && index >= 256 {
             continue;
         }
         let entry = *table.add(index);

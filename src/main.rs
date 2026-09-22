@@ -144,6 +144,8 @@ pub mod ipc;
 mod process;
 #[path = "modules/filesystem/procfs.rs"]
 mod procfs;
+#[path = "modules/filesystem/block.rs"]
+mod block;
 #[path = "modules/filesystem/redoxfs_disk.rs"]
 mod redoxfs_disk;
 #[path = "modules/filesystem/redoxfs_fs.rs"]
@@ -168,12 +170,16 @@ mod vfs;
 mod ahci;
 #[path = "modules/driver/virtio_gpu.rs"]
 mod virtio_gpu;
+#[path = "modules/driver/virtio_blk.rs"]
+mod virtio_blk;
 #[path = "modules/driver/keyboard.rs"]
 mod keyboard;
 #[path = "modules/driver/time.rs"]
 mod time;
 #[path = "modules/driver/mod.rs"]
 mod driver;
+#[path = "modules/debug/mod.rs"]
+mod debug;
 
 use core::panic::PanicInfo;
 
@@ -204,9 +210,42 @@ pub extern "sysv64" fn kernel_main_boot_info(info: *const boot_info::BootInfo) -
     kernel_main_impl(info)
 }
 
+
+struct AhciBlock;
+impl block::BlockDev for AhciBlock {
+    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        ahci::read_sectors(lba, count as u8, buf)
+    }
+    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
+        ahci::write_sectors(lba, count as u8, buf)
+    }
+    fn disk_sectors(&self) -> u64 { 0 }
+}
+struct VirtioBlkBlock;
+impl block::BlockDev for VirtioBlkBlock {
+    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        virtio_blk::read_sectors(lba, count, buf)
+    }
+    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
+        virtio_blk::write_sectors(lba, count, buf)
+    }
+    fn disk_sectors(&self) -> u64 { virtio_blk::disk_sectors() }
+}
+
 extern "C" fn ahci_boot_worker() {
     #[cfg(feature = "redoxfs")]
     {
+        print!("[WORKER] virtio-blk... ");
+        match virtio_blk::init() {
+            Ok(()) => {
+                println!("OK");
+                driver::driver_set_state(
+                    driver::driver_register(b"virtio_blk", driver::DeviceClass::Block),
+                    driver::DriverState::Ready,
+                );
+            }
+            Err(()) => println!("absent"),
+        }
         print!("[WORKER] AHCI... ");
         match ahci::init() {
             Ok(()) => {
@@ -226,6 +265,7 @@ extern "C" fn ahci_boot_worker() {
         }
     }
     #[cfg(feature = "redoxfs")]
+    redoxfs_disk::gpt_probe();
     match redoxfs_fs::mount() {
         Ok(()) => {
             println!("[RedoxFS] Mounted OK");

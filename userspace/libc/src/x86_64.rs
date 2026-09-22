@@ -4,7 +4,7 @@
 
 use crate::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-// forma-libc/src/x86_64.rs — FormaOS x86_64 syscall implementations
+// forma-libc/src/x86_64.rs 閳?FormaOS x86_64 syscall implementations
 //
 // Syscall ABI (System-V x86_64):
 //   rax = syscall number
@@ -27,6 +27,7 @@ pub const FD_SETSIZE: usize = 1024;
 pub struct fd_set {
     fds_bits: [c_ulonglong; 16],
 }
+impl_copy_clone!(fd_set);
 pub type nfds_t = c_ulong;
 pub const TIOCGWINSZ: c_ulong = 0x5413;
 pub const FIONREAD: c_ulong = 0x541B;
@@ -66,6 +67,7 @@ pub struct termios {
     pub c_ispeed: c_uint,
     pub c_ospeed: c_uint,
 }
+impl_copy_clone!(termios);
 pub const TCSANOW: c_int = 0;
 pub const ICANON: c_uint = 0x00000002;
 pub const ECHO: c_uint = 0x00000008;
@@ -282,6 +284,13 @@ extern "C" {
     pub fn fdopendir(fd: c_int) -> *mut DIR;
     pub fn closedir(dirp: *mut DIR) -> c_int;
     pub fn readdir_r(dirp: *mut DIR, entry: *mut dirent64, result: *mut *mut dirent64) -> c_int;
+    pub fn rewinddir(dirp: *mut DIR);
+    pub fn seekdir(dirp: *mut DIR, loc: c_long);
+    pub fn telldir(dirp: *mut DIR) -> c_long;
+    pub fn statfs(path: *const c_char, buf: *mut statfs) -> c_int;
+    pub fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
+    pub fn statvfs(path: *const c_char, buf: *mut statvfs) -> c_int;
+    pub fn fstatvfs(fd: c_int, buf: *mut statvfs) -> c_int;
     pub fn dirfd(dirp: *mut DIR) -> c_int;
     pub fn fsync(fd: c_int) -> c_int;
     pub fn chmod(path: *const c_char, mode: mode_t) -> c_int;
@@ -299,6 +308,32 @@ extern "C" {
     pub fn readv(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t;
     pub fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t;
     pub fn lstat(path: *const c_char, buf: *mut stat) -> c_int;
+    pub fn tcgetsid(fd: c_int) -> pid_t;
+    pub fn cfsetspeed(termios_p: *mut termios, speed: speed_t) -> c_int;
+    pub fn cfsetospeed(termios_p: *mut termios, speed: speed_t) -> c_int;
+    pub fn cfsetispeed(termios_p: *mut termios, speed: speed_t) -> c_int;
+    pub fn cfmakeraw(termios_p: *mut termios);
+    pub fn ttyname_r(fd: c_int, buf: *mut c_char, buflen: size_t) -> c_int;
+    pub fn clock_settime(clk_id: clockid_t, tp: *const timespec) -> c_int;
+    pub fn getgroups(size: c_int, list: *mut gid_t) -> c_int;
+    pub fn sethostname(name: *const c_char, len: size_t) -> c_int;
+    pub fn setdomainname(name: *const c_char, len: size_t) -> c_int;
+    pub fn tcsendbreak(fd: c_int, duration: c_int) -> c_int;
+    pub fn tcdrain(fd: c_int) -> c_int;
+    pub fn tcflush(fd: c_int, queue_selector: c_int) -> c_int;
+    pub fn tcflow(fd: c_int, action: c_int) -> c_int;
+    pub fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;
+    pub fn nice(inc: c_int) -> c_int;
+    pub fn getpriority(which: c_int, who: c_int) -> c_int;
+    pub fn setpriority(which: c_int, who: c_int, prio: c_int) -> c_int;
+    pub fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t;
+    pub fn symlinkat(target: *const c_char, newdirfd: c_int, linkpath: *const c_char) -> c_int;
+    pub fn faccessat(dirfd: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
+    pub fn fchownat(dirfd: c_int, path: *const c_char, owner: uid_t, group: gid_t, flags: c_int) -> c_int;
+    pub fn mknodat(dirfd: c_int, path: *const c_char, mode: mode_t, dev: dev_t) -> c_int;
+    pub fn posix_fadvise(fd: c_int, offset: off_t, len: off_t, advice: c_int) -> c_int;
+    pub fn posix_fallocate(fd: c_int, offset: off_t, len: off_t) -> c_int;
+    pub fn sync();
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn getenv(name: *const c_char) -> *mut c_char;
@@ -324,7 +359,7 @@ extern "C" {
     pub fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
     pub fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
     pub fn setsid() -> pid_t;
-    pub fn setgroups(size: size_t, list: *const gid_t) -> c_int;
+    pub fn setgroups(size: c_int, list: *const gid_t) -> c_int;
     pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     pub fn signal(signum: c_int, handler: sig_t) -> sig_t;
     pub fn chroot(path: *const c_char) -> c_int;

@@ -137,9 +137,13 @@ dependencies = [
 name = "dynlinker"
 version = "0.1.0"
 dependencies = [
+ "dynrt",
  "ed25519-dalek",
- "libos",
 ]
+
+[[package]]
+name = "dynrt"
+version = "0.1.0"
 
 [[package]]
 name = "ed25519"
@@ -255,10 +259,6 @@ version = "0.2.189"
 
 [[package]]
 name = "libdsm"
-version = "0.1.0"
-
-[[package]]
-name = "libos"
 version = "0.1.0"
 
 [[package]]
@@ -512,6 +512,10 @@ dependencies = [
  "libc",
  "libsystem-sys",
 ]
+
+[[package]]
+name = "symtest"
+version = "0.1.0"
 
 [[package]]
 name = "syn"

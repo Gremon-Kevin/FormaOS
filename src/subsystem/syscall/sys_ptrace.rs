@@ -24,6 +24,7 @@ const PTRACE_PEEKDATA: u64 = 2;
 const PTRACE_POKETEXT: u64 = 4;
 const PTRACE_POKEDATA: u64 = 5;
 const PTRACE_CONT: u64 = 7;
+const PTRACE_SINGLESTEP: u64 = 9;
 const PTRACE_GETREGS: u64 = 12;
 const PTRACE_SETREGS: u64 = 13;
 const PTRACE_ATTACH: u64 = 16;
@@ -186,7 +187,7 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             p.ptrace_regs.copy_from_slice(&regs);
             0
         }
-        PTRACE_CONT | PTRACE_SYSCALL | PTRACE_DETACH => {
+        PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP | PTRACE_DETACH => {
             let me = sched::current_pid();
             let mut procs = process::table_locked();
             let p = match procs.iter_mut().find(|p| p.pid == pid as u32 && p.tracer == me) {
@@ -196,6 +197,9 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             if request == PTRACE_DETACH {
                 p.tracer = 0;
                 p.trace_mode = 0;
+            } else if request == PTRACE_SINGLESTEP {
+                // 单步：置 trace_mode=3，恢复时由 trap_handler 置 RFLAGS.TF
+                p.trace_mode = 3;
             } else {
                 p.trace_mode = if request == PTRACE_SYSCALL { 1 } else { 0 };
             }

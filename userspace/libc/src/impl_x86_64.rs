@@ -1,4 +1,4 @@
-// forma-libc/src/x86_64.rs — FormaOS x86_64 syscall implementations
+// forma-libc/src/x86_64.rs 鈥?FormaOS x86_64 syscall implementations
 //
 // Syscall ABI (System-V x86_64):
 //   rax = syscall number
@@ -1296,9 +1296,9 @@ pub extern "C" fn pthread_create(thread: *mut pthread_t, _: *const c_void,
             free(record as *mut c_void);
             return tid as c_int;
         }
-        // P4.5 修复：内核线程槽位复用（tid=slot），新线程可能拿到已退出
-        // 线程用过的槽，其 key 值（std CURRENT 等）残留非零 -> 启动即
-        // abort。clone 成功后先清掉该槽的全部 key 值。
+        // P4.5 淇锛氬唴鏍哥嚎绋嬫Ы浣嶅鐢紙tid=slot锛夛紝鏂扮嚎绋嬪彲鑳芥嬁鍒板凡閫€鍑?
+        // 绾跨▼鐢ㄨ繃鐨勬Ы锛屽叾 key 鍊硷紙std CURRENT 绛夛級娈嬬暀闈為浂 -> 鍚姩鍗?
+        // abort銆俢lone 鎴愬姛鍚庡厛娓呮帀璇ユЫ鐨勫叏閮?key 鍊笺€?
         let slot = (tid as usize) % TLS_THREAD_LIMIT;
         for value in TLS_VALUES[slot].iter() {
             value.store(0, core::sync::atomic::Ordering::Release);
@@ -1353,10 +1353,10 @@ pub extern "C" fn pthread_detach(thread: pthread_t) -> c_int {
 }
 
 const TLS_KEY_LIMIT: usize = 32;
-// P4.5 修复：原实现只有 4 个线程槽，tid>=4 全部映射到槽 3——std 的
-// CURRENT（pthread key）被所有高 tid 线程共享，并发 spawn 时第二个
-// 线程 init 即看到残留 handle -> "current thread handle already set"
-// abort。现在槽数对齐内核线程槽位（tid=slot 复用），并按 tid 取模。
+// P4.5 淇锛氬師瀹炵幇鍙湁 4 涓嚎绋嬫Ы锛宼id>=4 鍏ㄩ儴鏄犲皠鍒版Ы 3鈥斺€攕td 鐨?
+// CURRENT锛坧thread key锛夎鎵€鏈夐珮 tid 绾跨▼鍏变韩锛屽苟鍙?spawn 鏃剁浜屼釜
+// 绾跨▼ init 鍗崇湅鍒版畫鐣?handle -> "current thread handle already set"
+// abort銆傜幇鍦ㄦЫ鏁板榻愬唴鏍哥嚎绋嬫Ы浣嶏紙tid=slot 澶嶇敤锛夛紝骞舵寜 tid 鍙栨ā銆?
 const TLS_THREAD_LIMIT: usize = 128;
 static TLS_NEXT_KEY: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
@@ -1767,6 +1767,7 @@ struct DirState {
     fd: c_int,
     pos: usize,
     len: usize,
+    entry: dirent64,
     buf: [u8; 1024],
 }
 
@@ -1774,7 +1775,7 @@ struct DirState {
 pub extern "C" fn fdopendir(fd: c_int) -> *mut DIR {
     let dir = malloc(core::mem::size_of::<DirState>()) as *mut DirState;
     if dir.is_null() { return core::ptr::null_mut(); }
-    unsafe { *dir = DirState { fd, pos: 0, len: 0, buf: [0; 1024] }; }
+    unsafe { *dir = DirState { fd, pos: 0, len: 0, entry: core::mem::zeroed(), buf: [0; 1024] }; }
     dir as *mut DIR
 }
 
@@ -1845,6 +1846,38 @@ pub extern "C" fn readdir_r(dirp: *mut DIR, entry: *mut dirent64, result: *mut *
 pub extern "C" fn dirfd(dirp: *mut DIR) -> c_int {
     if dirp.is_null() { return posix_error(EINVAL); }
     unsafe { (*(dirp as *mut DirState)).fd }
+}#[no_mangle]
+pub extern "C" fn readdir(dirp: *mut DIR) -> *mut dirent64 {
+    if dirp.is_null() {
+        set_errno(EINVAL);
+        return core::ptr::null_mut();
+    }
+    let dir = dirp as *mut DirState;
+    unsafe {
+        let mut result: *mut dirent64 = core::ptr::null_mut();
+        let rc = readdir_r(dirp, &mut (*dir).entry, &mut result);
+        if rc != 0 {
+            set_errno(rc);
+            return core::ptr::null_mut();
+        }
+        result
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn readdir64(dirp: *mut DIR) -> *mut dirent64 {
+    readdir(dirp)
+}
+
+#[no_mangle]
+pub extern "C" fn rewinddir(dirp: *mut DIR) {
+    if dirp.is_null() { return; }
+    let dir = dirp as *mut DirState;
+    unsafe {
+        (*dir).pos = 0;
+        (*dir).len = 0;
+        let _ = lseek((*dir).fd, 0, SEEK_SET);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2242,25 +2275,25 @@ pub extern "C" fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int {
     unsafe { syscall2(SYS_tcsetpgrp, fd as u64, pgrp as u64) as c_int }
 }
 
-/// FormaOS DSM：按名查找共享内存段（name 需以 NUL 结尾）。
+/// FormaOS DSM锛氭寜鍚嶆煡鎵惧叡浜唴瀛樻锛坣ame 闇€浠?NUL 缁撳熬锛夈€?
 #[no_mangle]
 pub extern "C" fn forma_dsm_lookup(name: *const c_char) -> c_long {
     unsafe { syscall1(SYS_forma_dsm_lookup, name as u64) as c_long }
 }
 
-/// FormaOS DSM：映射共享内存段，返回用户虚拟地址。
+/// FormaOS DSM锛氭槧灏勫叡浜唴瀛樻锛岃繑鍥炵敤鎴疯櫄鎷熷湴鍧€銆?
 #[no_mangle]
 pub extern "C" fn forma_dsm_attach(shm: u64) -> c_long {
     unsafe { syscall1(SYS_forma_dsm_attach, shm) as c_long }
 }
 
-/// FormaOS pty：分配 pty（flags=1 为控制台槽位 0），路径写入 path。
+/// FormaOS pty锛氬垎閰?pty锛坒lags=1 涓烘帶鍒跺彴妲戒綅 0锛夛紝璺緞鍐欏叆 path銆?
 #[no_mangle]
 pub extern "C" fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int {
     unsafe { syscall3(SYS_forma_pty_alloc, path as u64, max_len as u64, flags as u64) as c_int }
 }
 
-/// FormaOS pty：查询全部槽位状态到 buf（每槽 20B）。
+/// FormaOS pty锛氭煡璇㈠叏閮ㄦЫ浣嶇姸鎬佸埌 buf锛堟瘡妲?20B锛夈€?
 #[no_mangle]
 pub extern "C" fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int {
     unsafe { syscall3(SYS_forma_pty_query, buf as u64, max_len as u64, 0) as c_int }
@@ -2322,10 +2355,10 @@ pub extern "C" fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut 
 
 
 // ---------------------------------------------------------------------------
-// Forma 特有 / 内核直通(经 libos 同款封装, 供 sh/tty 使用)
+// Forma 鐗规湁 / 鍐呮牳鐩撮€?缁?dynrt 鍚屾灏佽, 渚?sh/tty 浣跨敤)
 // ---------------------------------------------------------------------------
 
-/// getdents — 内核原始 dirent 流转换为 "名字\n" 列表(POSIX readdir 兼容封装)。
+/// getdents 鈥?鍐呮牳鍘熷 dirent 娴佽浆鎹负 "鍚嶅瓧\n" 鍒楄〃(POSIX readdir 鍏煎灏佽)銆?
 #[no_mangle]
 pub extern "C" fn getdents(fd: c_int, buf: *mut c_char, count: size_t) -> ssize_t {
     let n = unsafe { syscall3(217, fd as u64, buf as u64, count as u64) };
@@ -2359,38 +2392,38 @@ pub extern "C" fn getdents(fd: c_int, buf: *mut c_char, count: size_t) -> ssize_
     dst as ssize_t
 }
 
-/// forma_getenv — 内核环境变量查询(key nul 结尾; 值写入 out, 返回长度)。
+/// forma_getenv 鈥?鍐呮牳鐜鍙橀噺鏌ヨ(key nul 缁撳熬; 鍊煎啓鍏?out, 杩斿洖闀垮害)銆?
 #[no_mangle]
 pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t {
     unsafe { syscall3(SYS_getenv, name as u64, out as u64, out_len as u64) as ssize_t }
 }
 
-/// system_write — 允许/禁止写串口(内核日志通道开关)。
+/// system_write 鈥?鍏佽/绂佹鍐欎覆鍙?鍐呮牳鏃ュ織閫氶亾寮€鍏?銆?
 #[no_mangle]
 pub extern "C" fn system_write(enable: c_int) -> c_int {
     unsafe { syscall1(255, enable as u64) as c_int }
 }
 
-/// tty_col — 当前终端光标列(0 = 行首)。
+/// tty_col 鈥?褰撳墠缁堢鍏夋爣鍒?0 = 琛岄)銆?
 #[no_mangle]
 pub extern "C" fn tty_col() -> c_int {
     unsafe { syscall0(43) as c_int }
 }
 
-/// poweroff — 关机。
+/// poweroff 鈥?鍏虫満銆?
 #[no_mangle]
 pub extern "C" fn poweroff() -> ! {
     unsafe { syscall0(SYS_reboot) };
     loop { core::hint::spin_loop() }
 }
 
-/// forma_mmap — 内核匿名映射(len 字节, RW; 与 libos::syscall::mmap 同语义)。
+/// forma_mmap 鈥?鍐呮牳鍖垮悕鏄犲皠(len 瀛楄妭, RW; 涓?dynrt::syscall::mmap 鍚岃涔?銆?
 #[no_mangle]
 pub extern "C" fn forma_mmap(len: usize) -> i64 {
     unsafe { syscall6(SYS_mmap, 0, len as u64, (PROT_READ | PROT_WRITE) as u64, MAP_ANONYMOUS as u64, (-1i64) as u64, 0) }
 }
 
-/// forma_swapout — 强制换出一轮压缩池, 返回本轮换出页数。
+/// forma_swapout 鈥?寮哄埗鎹㈠嚭涓€杞帇缂╂睜, 杩斿洖鏈疆鎹㈠嚭椤垫暟銆?
 #[no_mangle]
 pub extern "C" fn forma_swapout() -> i32 {
     unsafe { syscall1(350, 0) as i32 }

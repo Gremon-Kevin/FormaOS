@@ -10,7 +10,7 @@
   "target-family": [
     "unix"
   ],
-  "env": "gnu",
+  "env": "forma",
   "vendor": "forma",
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
@@ -19,7 +19,19 @@
       "-dynamic-linker",
       "/System/lib/dynlinker.so",
       "--export-dynamic",
-      "--allow-shlib-undefined"
+      "--allow-shlib-undefined",
+      "--export-dynamic-symbol=memcpy",
+      "--export-dynamic-symbol=memmove",
+      "--export-dynamic-symbol=memset",
+      "--export-dynamic-symbol=__udivti3",
+      "--export-dynamic-symbol=__umodti3",
+      "--export-dynamic-symbol=__floatuntidf",
+      "--export-dynamic-symbol=__powidf2",
+      "--export-dynamic-symbol=floor",
+      "--export-dynamic-symbol=ceil",
+      "--export-dynamic-symbol=trunc",
+      "--export-dynamic-symbol=round",
+      "--export-dynamic-symbol=truncf"
     ]
   },
   "panic-strategy": "abort",

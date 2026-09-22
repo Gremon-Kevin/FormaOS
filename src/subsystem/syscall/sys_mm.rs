@@ -5,6 +5,44 @@ use super::*;
 use alloc::vec::Vec;
 use crate::fs_driver::FsDriver;
 
+// ---- Diagnostic ring of user mapping operations (dumped on ring-3 PF) ----
+#[derive(Clone, Copy)]
+pub(crate) struct MapLog {
+    op: u8, // a=anon mmap, f=file mmap, u=munmap, r=rtld page replace
+    pid: u32,
+    addr: u64,
+    pages: u64,
+    prot: u32,
+    who: u64,
+}
+const MAP_LOG_CAP: usize = 64;
+static mut MAP_LOG: [MapLog; MAP_LOG_CAP] =
+    [MapLog { op: 0, pid: 0, addr: 0, pages: 0, prot: 0, who: 0 }; MAP_LOG_CAP];
+static MAP_LOG_SEQ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn map_log_record(op: u8, addr: u64, pages: u64, prot: u32) {
+    let i = MAP_LOG_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % MAP_LOG_CAP;
+    unsafe {
+        MAP_LOG[i] = MapLog {
+            op, pid: sched::current_pid() as u32, addr, pages, prot,
+            who: super::caller_user_rip(),
+        };
+    }
+}
+
+pub(crate) fn map_log_dump(pid: u64) {
+    for slot in 0..MAP_LOG_CAP {
+        let e = unsafe { MAP_LOG[slot] };
+        if e.op != 0 && e.pid as u64 == pid {
+            let line = alloc::format!(
+                "[#PF]  map op={} addr={:016x} pages={} prot={} who={:016x}",
+                e.op as char, e.addr, e.pages, e.prot, e.who
+            );
+            crate::idt::serial_line(&line);
+        }
+    }
+}
+
 fn find_non_stack_range(proc: &process::Process, pages: usize) -> Option<u64> {
     // demand paging 后 mmap 只登记 VMA、不建叶页表，页表级空闲查找会把
     // 已保留区间误判为空闲。这里改为在"已占用区间"（VMA + 初始栈）的
@@ -387,6 +425,8 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             let procs = process::table_locked();
             let r = match procs.iter().find(|p| p.pid == pid) {
                 Some(proc) => vmm::with_user_page_tables(|| {
+                    // Reserve the page-table path only; physical frames are
+                    // installed by the normal fault-time allocator.
                     vmm::map_user_range_reserve(&proc.page_dir, base, pages)
                 }),
                 None => false,
@@ -407,6 +447,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
                         shm: shm_id,
                     },
                 );
+                map_log_record(b'a', base, pages as u64, vma_prot);
                 proc.mmap_brk = end;
                 return base as i64;
             }
@@ -580,6 +621,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
                 shm: 0,
             },
         );
+        map_log_record(b'f', base, map_pages as u64, vma_prot);
         proc.mmap_brk = map_end;
         return base as i64;
     }
@@ -630,6 +672,7 @@ pub(super) fn sys_rtld_map_library_page(path_ptr: u64, target: u64, file_offset:
         pmm::free_frame(frame);
     }
     if mapped {
+        map_log_record(b'r', target, 1, if executable { 5 } else { 1 });
         0
     } else {
         crate::idt::serial_hex_line("[ELF] shared-page mapping fallback target=", target);
@@ -686,6 +729,7 @@ pub(super) fn sys_rtld_map_shared_image_page(
         pmm::free_frame(frame);
     }
     if mapped {
+        map_log_record(b'r', target, 1, if executable { 5 } else { 1 });
         0
     } else {
         crate::idt::serial_hex_line("[ELF] packed-page mapping fallback target=", target);
@@ -730,6 +774,7 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
         vmm::vma_remove_range(&mut proc.vmas, addr, end);
         file_shared
     };
+    map_log_record(b'u', addr, pages as u64, 0);
     // 解除映射后，若文件共享页的帧只剩缓存引用（无任何进程映射），
     // 把最新数据写回磁盘。缺页上下文不能 IO，故写回在此进程上下文
     // 进行；进程退出路径（sys_proc.rs exit）也调用同一扫描。

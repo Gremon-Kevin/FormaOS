@@ -40,13 +40,14 @@ members = [
     "sleep",
     "killtest",
     "aslrprobe",
+    "symtest",
     "dynlinker",
 ]
 resolver = "2"
 
 # libsystem 是独立 workspace（no_std + 独立 target + 自管 profile），
 # 程序通过 path 依赖跨 workspace 引用它
-exclude = ["libsystem", "libc"]
+exclude = ["libsystem", "libc", "uutils-runner"]
 
 [profile.release]
 panic = "abort"
@@ -58,3 +59,5 @@ opt-level = "z"
 
 [patch.crates-io]
 libc = { path = "libc" }
+nix = { path = "../third_party/nix" }
+rustix = { path = "../third_party/rustix" }

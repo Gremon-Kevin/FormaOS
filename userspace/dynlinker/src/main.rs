@@ -2,7 +2,7 @@
 #![no_std]
 
 #[allow(unused_extern_crates)]
-extern crate libos;
+extern crate dynrt;
 
 extern crate alloc;
 
@@ -26,7 +26,7 @@ use core::ops::{Deref, DerefMut};
 use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 use error::LinkError;
-use libos as os;
+use dynrt as os;
 use types::{aux, phdrs, Image, ImageId, LifecycleState, PT_PHDR};
 
 #[repr(C)]
@@ -584,7 +584,7 @@ pub extern "C" fn main() {
     };
     let mut manager = match manager_result {
         Ok(manager) => manager,
-        Err(_) => diagnostic::fatal(b"dynlinker: dependency load failed\n"),
+        Err(error) => { diagnostic::report(b"dynlinker: dependency load failed: "); diagnostic::report(error.as_bytes()); diagnostic::fatal(b"\n"); }
     };
     let loader_base = aux(7);
     if loader_base != 0 {

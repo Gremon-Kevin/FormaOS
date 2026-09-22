@@ -1,4 +1,4 @@
-// sh 自带 IO 工具(替代 libos::io; POSIX 面经 libc 共享库)
+// sh 自带 IO 工具(替代 dynrt::io; POSIX 面经 libc 共享库)
 use libc;
 
 pub fn puts(s: &[u8]) {
