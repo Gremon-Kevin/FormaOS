@@ -4,23 +4,22 @@
 
 1. Read this file first.
 2. Read exactly one relevant `docs/modules/*.md`, then only its direct source files.
-3. Consult `.claude/architecture.md` only for cross-module work. It is an index, not required reading.
-4. Never read `target/`, `userspace/target/`, `disk.img`, generated images, logs, or `docs/CHANGELOG.md` by default.
-5. Read only the relevant entry in `docs/bugs.md`; append to `CHANGELOG.md` without reading it.
+3. Never read `target/`, `userspace/target/`, `disk.img`, generated images, logs, or `docs/CHANGELOG.md` by default.
 
 ## Task Routing
 
 | Scope | Read first |
 |---|---|
-| Boot, traps, GDT, APIC, SMP | `docs/modules/kernel.md` |
-| PMM, VMM, COW, mappings | `docs/modules/memory.md` |
-| Processes, scheduler, ELF | `docs/modules/scheduler.md` |
-| Syscall ABI and dispatch | `docs/modules/syscall.md` |
+| Boot, traps, GDT, APIC, SMP | source: `src/core/arch/`, `src/core/boot/` |
+| PMM, VMM, COW, mappings | source: `src/core/memory/` |
+| Processes, scheduler, ELF | source: `src/core/scheduler/`, `src/subsystem/process/` |
+| Syscall ABI and dispatch | source: `abi/syscall_numbers.rs`, `src/subsystem/syscall/` |
 | VFS, RedoxFS, procfs, pipe | `docs/modules/filesystem.md` |
-| Identity and permissions | `docs/modules/security.md` |
-| AHCI, keyboard, RTC, VGA | `docs/modules/drivers.md` |
-| libos, user programs, shell | `docs/modules/userspace.md` |
-| Cross-module risk work | `docs/modules/risk-map.md` |
+| Identity and permissions | source: `src/subsystem/security.rs` |
+| AHCI, keyboard, RTC, VGA | source: `src/modules/driver/`, `src/modules/graphics/` |
+| DSM, service managers, TTY | `docs/modules/dsm-design.md`, `docs/modules/service-architecture.md`, `docs/modules/tty-design.md` |
+| GDB stub debugging | `docs/modules/gdb-stub-design.md` |
+| User programs, libc/libsystem | source: `userspace/` |
 
 ## Invariants
 
@@ -31,6 +30,6 @@
 
 ## Verification
 
-`cargo check --target x86_64-unknown-none.json`  
-`node build.js test`  
+`cargo check --target x86_64-unknown-none.json`
+`node build.js test`
 `node boot/run_tests.js <name>`

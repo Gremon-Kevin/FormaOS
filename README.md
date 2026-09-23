@@ -10,9 +10,8 @@ root partition at LBA 1024; regenerate `disk.img` after changing its layout.
 
 ## Quick Start
 
-Read [AGENTS.md](AGENTS.md) for repository rules and
-[.claude/architecture.md](.claude/architecture.md) for the architecture map.
-Use only the relevant document under `docs/modules/` for a narrow task.
+Read [AGENTS.md](AGENTS.md) for repository rules, and only the relevant
+document under `docs/modules/` for a narrow task.
 
 ```text
 node build.js          # build kernel, userspace and disk image
@@ -27,11 +26,9 @@ On Windows, `build.js` uses Rust's GNU host toolchain by default to avoid the
 MSYS `link.exe` conflict; set `FORMA_RUSTUP_TOOLCHAIN` to select another
 installed toolchain.
 
-The kernel obtains `redoxfs` 0.9.1 from crates.io. Image assembly additionally
-needs the upstream archiver; install it with
-`cargo install redoxfs --version 0.9.1 --bin redoxfs-ar`. The builder resolves
-it through `REDOXFS_AR`, then `PATH`, then `REDOXFS_DIR` for a local upstream
-checkout. No sibling `redoxfs` directory is required.
+The kernel uses the vendored `redoxfs-0.9.1-fixed/` path dependency (no
+crates.io download). Image assembly uses the host archiver built from the
+same vendor tree; `build.js` points `REDOXFS_AR` at it automatically.
 
 ## Layout
 
@@ -40,18 +37,22 @@ boot/                  UEFI loader, ESP packaging, root image, and regression to
 src/core/              architecture, memory, scheduler and synchronization
 src/subsystem/         processes, VFS, IPC and syscalls
 src/modules/           drivers, RedoxFS, procfs and graphics
-userspace/forma-libc/  FormaOS libc adapter used by the std build
-userspace/forma-sys/   syscall ABI and platform support for Ring 3 programs
+userspace/libc/        libc declarations and FormaOS adapter used by the std build
+userspace/libsystem/   libsystem.so: dynamic runtime (syscall wrappers, POSIX layer)
 userspace/<program>/   init, login, shell and command-line programs
+redoxfs-0.9.1-fixed/   vendored RedoxFS 0.9.1 (kernel dependency + host archiver)
 docs/modules/          concise AI context by subsystem
 ```
 
 ## Architecture Contracts
 
-- Kernel target: `x86_64-unknown-none`; std userspace uses `x86_64-forma.json`.
+- Kernel target: `x86_64-unknown-none`; userspace targets use
+  `userspace/x86_64-forma-dynamic.json`.
 - Syscall ABI and numbers are shared by `int 0x80` and `syscall/sysret`.
-- VFS routes to RedoxFS or ProcFS; callers must not depend on filesystem internals.
-- `/System/bin` is restricted to `init`, `login`, and `sh`; replaceable command-line tools live in `/Tools/coreutils`.
+- VFS routes to RedoxFS, ProcFS, or the Dev/Sys service backends; callers must
+  not depend on filesystem internals.
+- `/System/bin` is restricted to `init`, `login`, and `sh`; replaceable
+  command-line tools live in `/Tools/coreutils`.
 - Image contents, build targets, dynamic build projects, and focused-test
   dependencies are declared in `boot/image_config.json` and
   `boot/test_manifest.json`; do not duplicate those lists in build scripts.
@@ -62,19 +63,15 @@ docs/modules/          concise AI context by subsystem
 
 ## Documentation
 
-- [Kernel and boot](docs/modules/kernel.md)
-- [Memory and synchronization](docs/modules/memory.md)
-- [Scheduler, processes and ELF](docs/modules/scheduler.md)
-- [Syscalls](docs/modules/syscall.md)
-- [Filesystems and IPC](docs/modules/filesystem.md)
-- [Drivers](docs/modules/drivers.md)
-- [Userspace](docs/modules/userspace.md)
-- [Bug solutions](docs/bugs.md)
+- [Filesystems and VFS](docs/modules/filesystem.md)
+- [DSM design](docs/modules/dsm-design.md)
+- [Service architecture](docs/modules/service-architecture.md)
+- [TTY design](docs/modules/tty-design.md)
+- [GDB stub design](docs/modules/gdb-stub-design.md)
 - [Changelog](docs/CHANGELOG.md)
 
-Historical records are not default context. Read `docs/bugs.md` only for the
-relevant bug entry; append new release notes and bug fixes without rereading
-the full history.
+Historical records are not default context. Append new release notes without
+rereading the full history.
 
 ## Current Release
 
