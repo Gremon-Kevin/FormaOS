@@ -688,6 +688,9 @@ pub fn init() -> Result<(), ()> {
             let buf_virt = vmm::phys_win_high(identify);
             let mut ident_ok = false;
             for attempt in 0..3u32 {
+                // Probe pattern: if it survives the "completed" transfer, the
+                // controller never DMA'd at all despite PRDBC advancing.
+                core::ptr::write_bytes(buf_virt, 0xA5, 512);
                 let issued = issue_and_wait(
                     &mut controller,
                     0xEC,
@@ -721,6 +724,7 @@ pub fn init() -> Result<(), ()> {
                 let cfis0 = core::ptr::read((*table).cfis.as_ptr() as *const u32);
                 let prdt0 = &(*table).prdt[0];
                 let dba = ((*prdt0).dbau as u64) << 32 | (*prdt0).dba as u64;
+                let port = port_base(&controller);
                 crate::idt::serial_hex_line("[AHCI] ident prdbc=", (*header).prdbc as u64);
                 crate::idt::serial_hex_line("[AHCI] ident cfis0=", cfis0 as u64);
                 crate::idt::serial_hex_line("[AHCI] ident dba=", dba);
@@ -730,6 +734,17 @@ pub fn init() -> Result<(), ()> {
                 let via_identity = core::ptr::read(identify as *const u32);
                 crate::idt::serial_hex_line("[AHCI] ident via_high=", via_high as u64);
                 crate::idt::serial_hex_line("[AHCI] ident via_identity=", via_identity as u64);
+                // HBA-side state: does the register file agree with the
+                // programmed command list, and did the doorbell retire?
+                crate::idt::serial_hex_line(
+                    "[AHCI] ident clb_reg=",
+                    ((read32(port, PX_CLB + 4) as u64) << 32 | read32(port, PX_CLB) as u64),
+                );
+                crate::idt::serial_hex_line(
+                    "[AHCI] ident ci_sact=",
+                    ((read32(port, PX_CI) as u64) << 32 | read32(port, PX_SACT) as u64),
+                );
+                crate::idt::serial_hex_line("[AHCI] ident tfd=", read32(port, PX_TFD) as u64);
                 if attempt + 1 < 3 {
                     crate::idt::serial_hex_line("[AHCI] ident retry sectors=", sectors);
                     if !recover_port(&mut controller) {
