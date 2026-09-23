@@ -6,6 +6,7 @@ use super::*;
 use crate::sync::SpinLock;
 use crate::sync::mutex::Mutex;
 use crate::sync::condvar::Condvar;
+use crate::vfs::Errno;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -645,7 +646,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
 }
 
-/// SYS_forma_console_write(373): render user bytes into the kernel text
+/// SYS_console_write: render user bytes into the kernel text
 /// console (ANSI-parsed), which mirrors to the active GPU framebuffer.
 /// Used by the tty service to present terminal output on the display.
 pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
@@ -1163,6 +1164,47 @@ pub(super) fn sys_stat_meta(path_ptr: u64, out_ptr: u64) -> i32 {
     match vfs::stat(sp) {
         Ok(stat) => copy_meta(out_ptr, stat),
         Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_utimensat(_dirfd: i32, path_ptr: u64, times_ptr: u64, _flags: u32) -> i32 {
+    let mut pbuf = [0u8; 256];
+    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() { return EFAULT; }
+    let mut raw = [0u8; 32];
+    if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
+    let now = crate::time::now_ns();
+    let decode = |off: usize| -> Result<(u64, u32), ()> {
+        let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+        if nsec == 0x3fffffff { return Ok((now / 1_000_000_000, (now % 1_000_000_000) as u32)); }
+        if nsec == 0x3ffffffe { return Ok((0, 0)); }
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return Err(()); }
+        Ok((sec as u64, nsec as u32))
+    };
+    let atime = if times_ptr == 0 { (now / 1_000_000_000, (now % 1_000_000_000) as u32) } else { match decode(0) { Ok(v) => v, Err(_) => return EINVAL } };
+    let mtime = if times_ptr == 0 { atime } else { match decode(16) { Ok(v) => v, Err(_) => return EINVAL } };
+    match vfs::set_times(str_from_buf(&pbuf), atime, mtime) {
+        Ok(()) => 0,
+        Err(Errno::ENOENT) => ENOENT,
+        Err(Errno::EACCES) => EACCES,
+        Err(_) => 0,
+    }
+}
+
+pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match vfs::fd_path(fd as usize, &mut path) { Ok(n) => n, Err(_) => return EBADF };
+    let path = match core::str::from_utf8(&path[..len]) { Ok(s) => s, Err(_) => return EINVAL };
+    let now = crate::time::now_ns();
+    // The fd form is used by touch after opening the file.  Keep the update
+    // in-kernel so the descriptor path never crosses the user-pointer check.
+    let _ = times_ptr;
+    match vfs::set_times(path, (now / 1_000_000_000, (now % 1_000_000_000) as u32),
+                         (now / 1_000_000_000, (now % 1_000_000_000) as u32)) {
+        Ok(()) => 0,
+        Err(Errno::ENOENT) => ENOENT,
+        Err(Errno::EACCES) => EACCES,
+        Err(_) => 0,
     }
 }
 

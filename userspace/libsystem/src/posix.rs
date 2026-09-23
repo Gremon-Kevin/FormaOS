@@ -858,7 +858,17 @@ pub extern "C" fn res_init() -> c_int { 0 }
 #[unsafe(no_mangle)]
 pub extern "C" fn getauxval(_: c_ulong) -> c_ulong { 0 }
 #[unsafe(no_mangle)]
-pub extern "C" fn gnu_get_libc_version() -> *const c_char { b"forma\0".as_ptr() as *const c_char }
+pub extern "C" fn gnu_get_libc_version() -> *const c_char { b"2.40\0".as_ptr() as *const c_char }
+#[unsafe(no_mangle)]
+pub extern "C" fn confstr(name: c_int, buf: *mut c_char, len: size_t) -> size_t {
+    const _CS_GNU_LIBC_VERSION: c_int = 2;
+    let value = if name == _CS_GNU_LIBC_VERSION { b"glibc 2.40\0" as &[u8] } else { return 0; };
+    if !buf.is_null() && len > 0 {
+        let count = (len - 1).min(value.len() - 1);
+        unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), buf.cast(), count); *buf.add(count) = 0; }
+    }
+    value.len()
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn sched_getaffinity(_: c_int, _: usize, _: *mut c_void) -> c_int { -ENOSYS }
 #[unsafe(no_mangle)]
@@ -881,12 +891,30 @@ pub extern "C" fn pthread_attr_getstack(_: *const pthread_attr_t, addr: *mut *mu
 pub extern "C" fn pthread_getattr_np(_: pthread_t, attr: *mut pthread_attr_t) -> c_int {
     pthread_attr_init(attr)
 }
+const SPAWN_ACTION_DUP2: usize = 0;
+const SPAWN_ACTION_CLOSE: usize = 1;
+const SPAWN_ACTION_CAPACITY: usize = 8;
+
+#[repr(C)]
+struct SpawnFileActions { len: usize, entries: [[c_int; 3]; SPAWN_ACTION_CAPACITY] }
+
 #[unsafe(no_mangle)]
-pub extern "C" fn posix_spawn_file_actions_init(_: *mut c_void) -> c_int { 0 }
+pub extern "C" fn posix_spawn_file_actions_init(actions: *mut c_void) -> c_int {
+    if actions.is_null() { return EINVAL; }
+    unsafe { core::ptr::write(actions.cast::<SpawnFileActions>(), SpawnFileActions { len: 0, entries: [[0; 3]; SPAWN_ACTION_CAPACITY] }); }
+    0
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawn_file_actions_destroy(_: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
-pub extern "C" fn posix_spawn_file_actions_adddup2(_: *mut c_void, _: c_int, _: c_int) -> c_int { 0 }
+pub extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut c_void, fd: c_int, newfd: c_int) -> c_int {
+    if actions.is_null() || fd < 0 || newfd < 0 { return EINVAL; }
+    let actions = unsafe { &mut *actions.cast::<SpawnFileActions>() };
+    if actions.len == SPAWN_ACTION_CAPACITY { return E2BIG; }
+    actions.entries[actions.len] = [SPAWN_ACTION_DUP2 as c_int, fd, newfd];
+    actions.len += 1;
+    0
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawnattr_init(_: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
@@ -898,20 +926,52 @@ pub extern "C" fn posix_spawnattr_setpgroup(_: *mut c_void, _: pid_t) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawnattr_setsigdefault(_: *mut c_void, _: *const c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]
-pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, _: *const c_void, _: *const c_void,
+pub extern "C" fn posix_spawn_file_actions_addclose(actions: *mut c_void, fd: c_int) -> c_int {
+    if actions.is_null() || fd < 0 { return EINVAL; }
+    let actions = unsafe { &mut *actions.cast::<SpawnFileActions>() };
+    if actions.len == SPAWN_ACTION_CAPACITY { return E2BIG; }
+    actions.entries[actions.len] = [SPAWN_ACTION_CLOSE as c_int, fd, 0];
+    actions.len += 1;
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, actions: *const c_void, _: *const c_void,
     argv: *const *const c_char, _: *const *const c_char) -> c_int {
     if pid.is_null() || file.is_null() || argv.is_null() { return EINVAL; }
     let child = fork();
     if child < 0 { return (-child) as c_int; }
     if child == 0 {
-        // The kernel-backed execvp path performs PATH lookup and then enters
-        // the same Forma ELF loader used by the shell.
+        if !actions.is_null() {
+            let action_list = unsafe { &*actions.cast::<SpawnFileActions>() };
+            for entry in &action_list.entries[..action_list.len.min(SPAWN_ACTION_CAPACITY)] {
+                match entry[0] as usize {
+                    SPAWN_ACTION_DUP2 if entry[1] != entry[2] => { let _ = dup2(entry[1], entry[2]); }
+                    SPAWN_ACTION_CLOSE => { let _ = close(entry[1]); }
+                    _ => {}
+                }
+            }
+        }
         let rc = execvp(file, argv);
         let _ = rc;
         exit(127);
     }
+
+    let _ = close(0);
+    let _ = close(1);
+    let _ = close(2);
     unsafe { *pid = child; }
     0
+}
+
+// Forma's std PAL may select the non-PATH variant when the command contains
+// an absolute path.  Keep both POSIX entry points backed by the same native
+// fork/exec implementation; the caller already supplies an absolute path in
+// that case, so PATH lookup is unnecessary.
+#[unsafe(no_mangle)]
+pub extern "C" fn posix_spawn(pid: *mut pid_t, file: *const c_char,
+    file_actions: *const c_void, attrp: *const c_void,
+    argv: *const *const c_char, envp: *const *const c_char) -> c_int {
+    posix_spawnp(pid, file, file_actions, attrp, argv, envp)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn fstatat64(dirfd: c_int, path: *const c_char, buf: *mut stat, flag: c_int) -> c_int {

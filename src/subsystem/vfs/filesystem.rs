@@ -74,6 +74,9 @@ pub trait FileSystem {
     fn rmdir(&self, path: &str) -> Result<(), FsError>;
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError>;
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError>;
+    fn set_times(&self, _path: &str, _atime: (u64, u32), _mtime: (u64, u32)) -> Result<(), FsError> {
+        Err(FsError::InvalidArg)
+    }
     fn chown(&self, _path: &str, _uid: u32, _gid: u32) -> Result<(), FsError> {
         Err(FsError::InvalidArg)
     }

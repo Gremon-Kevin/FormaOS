@@ -61,6 +61,7 @@ pub trait FsDriver {
     fn rmdir(&self, abs: &str) -> Result<(), Errno>;
     fn rename(&self, old: &str, new: &str) -> Result<(), Errno>;
     fn chmod(&self, abs: &str, mode: u16) -> Result<(), Errno>;
+    fn set_times(&self, abs: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), Errno>;
     fn chown(&self, _abs: &str, _uid: u32, _gid: u32) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
@@ -383,6 +384,11 @@ impl FsDriver for FsBackend {
         self.with_fs(|fs| fs.chmod(abs, mode).map_err(fs_err_to_errno))
     }
 
+    fn set_times(&self, abs: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), Errno> {
+        if matches!(self, FsBackend::Dev | FsBackend::Sys) { return Err(Errno::EROFS); }
+        self.with_fs(|fs| fs.set_times(abs, atime, mtime).map_err(fs_err_to_errno))
+    }
+
     fn chown(&self, abs: &str, uid: u32, gid: u32) -> Result<(), Errno> {
         if matches!(self, FsBackend::Dev | FsBackend::Sys) {
             return Err(Errno::EROFS);
@@ -547,6 +553,9 @@ impl FileSystem for FsBackend {
     }
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
         FsDriver::chmod(self, path, mode).map_err(FsError::from)
+    }
+    fn set_times(&self, path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), FsError> {
+        FsDriver::set_times(self, path, atime, mtime).map_err(FsError::from)
     }
     fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
         FsDriver::chown(self, path, uid, gid).map_err(FsError::from)

@@ -18,7 +18,10 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     let n = if snap.node_id != 0 {
         match snap.backend.read_at_node_id(snap.node_id, snap.offset, buf) {
             Ok(n) => n,
-            Err(e) => return Err(e),
+            // A cached RedoxFS node id is only an optimization.  If the
+            // backend cannot resolve it (for example after a metadata
+            // transaction), retry through the canonical path lookup.
+            Err(_) => snap.backend.read_at(name, snap.offset, buf)?,
         }
     } else {
         snap.backend.read_at(name, snap.offset, buf)?
@@ -105,4 +108,3 @@ pub fn fstat(fdno: usize) -> Result<Stat, Errno> {
         .map_err(|_| Errno::EINVAL)?;
     snap.backend.stat(name)
 }
-

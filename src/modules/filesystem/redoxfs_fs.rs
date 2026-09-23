@@ -268,11 +268,17 @@ fn with_fs<R>(
 }
 
 fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
     with_fs(|fs| {
         fs.tx(|tx| {
             let node = resolve(tx, path)?;
             if node.data().is_dir() {
                 return Err(sys_error(FsError::IsDir));
+            }
+            if offset >= node.data().size() {
+                return Ok(0);
             }
             tx.read_node(node.ptr(), offset, buf, 0, 0)
         })
@@ -289,9 +295,18 @@ pub fn read_at_by_node_id(
     if node_id == 0 {
         return None;
     }
+    if buf.is_empty() {
+        return Some(Ok(0));
+    }
     let ptr = TreePtr::<Node>::new(node_id as u32);
     Some(with_fs(|fs| {
-        fs.tx(|tx| tx.read_node(ptr, offset, buf, 0, 0))
+        fs.tx(|tx| {
+            let node = tx.read_tree(ptr)?;
+            if offset >= node.data().size() {
+                return Ok(0);
+            }
+            tx.read_node(ptr, offset, buf, 0, 0)
+        })
             .map_err(fs_error)
     }))
 }
@@ -447,7 +462,10 @@ impl VfsFileSystem for RedoxFs {
 
     fn lookup(&self, path: &str) -> Result<VfsInode, FsError> {
         with_fs(|fs| {
-            let node = fs.tx(|tx| resolve(tx, path)).map_err(fs_error)?;
+            // Path lookup is also used for POSIX existence checks.  Preserve
+            // the not-found distinction; collapsing it to EIO prevents
+            // touch/open(O_CREAT) from ever reaching the create path.
+            let node = fs.tx(|tx| resolve(tx, path)).map_err(|_| FsError::NotFound)?;
             let data = node.data();
             let kind = if data.is_dir() {
                 InodeKind::Directory
@@ -471,6 +489,17 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // RedoxFS rejects a zero-length node read even though POSIX requires
+        // EOF. Resolve metadata first so `cat` on a freshly-created file does
+        // not enter the page-cache fill transaction.
+        if let Ok(node) = self.lookup(path) {
+            if offset >= node.size {
+                return Ok(0);
+            }
+        }
         // Use the page cache for all RedoxFS reads.  Writes and mutable ops
         // call invalidate_file_cache(), so the cache never serves stale data.
         read_at_system_cached(path, offset, buf)
@@ -582,6 +611,18 @@ impl VfsFileSystem for RedoxFs {
                 tx.sync_tree(node)
             })
             .map_err(fs_error)
+        })
+    }
+
+    fn set_times(&self, path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), FsError> {
+        invalidate_file_cache();
+        with_fs(|fs| {
+            fs.tx(|tx| {
+                let mut node = resolve(tx, path)?;
+                node.data_mut().set_atime(atime.0, atime.1);
+                node.data_mut().set_mtime(mtime.0, mtime.1);
+                tx.sync_tree(node)
+            }).map_err(fs_error)
         })
     }
 

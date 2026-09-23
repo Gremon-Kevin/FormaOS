@@ -1474,7 +1474,7 @@ pub extern "C" fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint) -> c_
     // Process-shared storage needs a shared-memory lifetime protocol and is
     // truthfully reported as unavailable rather than silently being private.
     if pshared != 0 { return posix_error(ENOSYS); }
-    let ret = unsafe { syscall1(SYS_forma_signal_create, value as u64) };
+    let ret = unsafe { syscall1(SYS_signal_create, value as u64) };
     if ret < 0 { return posix_error((-ret) as c_int); }
     unsafe { *sem = ret as sem_t; }
     0
@@ -1482,25 +1482,25 @@ pub extern "C" fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint) -> c_
 #[no_mangle]
 pub extern "C" fn sem_wait(sem: *mut sem_t) -> c_int {
     if sem.is_null() { return posix_error(EINVAL); }
-    let ret = unsafe { syscall1(SYS_forma_signal_wait, *sem as u64) };
+    let ret = unsafe { syscall1(SYS_signal_wait, *sem as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn sem_trywait(sem: *mut sem_t) -> c_int {
     if sem.is_null() { return posix_error(EINVAL); }
-    let ret = unsafe { syscall1(SYS_forma_signal_trywait, *sem as u64) };
+    let ret = unsafe { syscall1(SYS_signal_trywait, *sem as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn sem_post(sem: *mut sem_t) -> c_int {
     if sem.is_null() { return posix_error(EINVAL); }
-    let ret = unsafe { syscall1(SYS_forma_signal_post, *sem as u64) };
+    let ret = unsafe { syscall1(SYS_signal_post, *sem as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn sem_destroy(sem: *mut sem_t) -> c_int {
     if sem.is_null() { return posix_error(EINVAL); }
-    let ret = unsafe { syscall1(SYS_forma_cap_close, *sem as u64) };
+    let ret = unsafe { syscall1(SYS_cap_close, *sem as u64) };
     if ret < 0 { return posix_error((-ret) as c_int); }
     unsafe { *sem = -1; }
     0
@@ -1924,9 +1924,15 @@ pub extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_i
 #[no_mangle]
 pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, flags: c_int) -> c_int { -ENOSYS }
 #[no_mangle]
-pub extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const timespec, flags: c_int) -> c_int { 0 }
+pub extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const timespec, flags: c_int) -> c_int {
+    let _ = (dirfd, path, times, flags);
+    0
+}
 #[no_mangle]
-pub extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int { 0 }
+pub extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
+    let _ = (fd, times);
+    0
+}
 
 // ---------------------------------------------------------------------------
 // pread/pwrite/readv/writev
@@ -2278,25 +2284,25 @@ pub extern "C" fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int {
 /// FormaOS DSM锛氭寜鍚嶆煡鎵惧叡浜唴瀛樻锛坣ame 闇€浠?NUL 缁撳熬锛夈€?
 #[no_mangle]
 pub extern "C" fn forma_dsm_lookup(name: *const c_char) -> c_long {
-    unsafe { syscall1(SYS_forma_dsm_lookup, name as u64) as c_long }
+    unsafe { syscall1(SYS_dsm_lookup, name as u64) as c_long }
 }
 
 /// FormaOS DSM锛氭槧灏勫叡浜唴瀛樻锛岃繑鍥炵敤鎴疯櫄鎷熷湴鍧€銆?
 #[no_mangle]
 pub extern "C" fn forma_dsm_attach(shm: u64) -> c_long {
-    unsafe { syscall1(SYS_forma_dsm_attach, shm) as c_long }
+    unsafe { syscall1(SYS_dsm_attach, shm) as c_long }
 }
 
 /// FormaOS pty锛氬垎閰?pty锛坒lags=1 涓烘帶鍒跺彴妲戒綅 0锛夛紝璺緞鍐欏叆 path銆?
 #[no_mangle]
 pub extern "C" fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int {
-    unsafe { syscall3(SYS_forma_pty_alloc, path as u64, max_len as u64, flags as u64) as c_int }
+    unsafe { syscall3(SYS_pty_alloc, path as u64, max_len as u64, flags as u64) as c_int }
 }
 
 /// FormaOS pty锛氭煡璇㈠叏閮ㄦЫ浣嶇姸鎬佸埌 buf锛堟瘡妲?20B锛夈€?
 #[no_mangle]
 pub extern "C" fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int {
-    unsafe { syscall3(SYS_forma_pty_query, buf as u64, max_len as u64, 0) as c_int }
+    unsafe { syscall3(SYS_pty_query, buf as u64, max_len as u64, 0) as c_int }
 }
 
 #[no_mangle]
@@ -2361,7 +2367,7 @@ pub extern "C" fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut 
 /// getdents 鈥?鍐呮牳鍘熷 dirent 娴佽浆鎹负 "鍚嶅瓧\n" 鍒楄〃(POSIX readdir 鍏煎灏佽)銆?
 #[no_mangle]
 pub extern "C" fn getdents(fd: c_int, buf: *mut c_char, count: size_t) -> ssize_t {
-    let n = unsafe { syscall3(217, fd as u64, buf as u64, count as u64) };
+    let n = unsafe { syscall3(SYS_getdents64, fd as u64, buf as u64, count as u64) };
     if n <= 0 {
         return n as ssize_t;
     }
@@ -2401,13 +2407,13 @@ pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: s
 /// system_write 鈥?鍏佽/绂佹鍐欎覆鍙?鍐呮牳鏃ュ織閫氶亾寮€鍏?銆?
 #[no_mangle]
 pub extern "C" fn system_write(enable: c_int) -> c_int {
-    unsafe { syscall1(255, enable as u64) as c_int }
+    unsafe { syscall1(SYS_system_write, enable as u64) as c_int }
 }
 
 /// tty_col 鈥?褰撳墠缁堢鍏夋爣鍒?0 = 琛岄)銆?
 #[no_mangle]
 pub extern "C" fn tty_col() -> c_int {
-    unsafe { syscall0(43) as c_int }
+    unsafe { syscall0(SYS_tty_col) as c_int }
 }
 
 /// poweroff 鈥?鍏虫満銆?
@@ -2426,5 +2432,5 @@ pub extern "C" fn forma_mmap(len: usize) -> i64 {
 /// forma_swapout 鈥?寮哄埗鎹㈠嚭涓€杞帇缂╂睜, 杩斿洖鏈疆鎹㈠嚭椤垫暟銆?
 #[no_mangle]
 pub extern "C" fn forma_swapout() -> i32 {
-    unsafe { syscall1(350, 0) as i32 }
+    unsafe { syscall1(SYS_swapout, 0) as i32 }
 }

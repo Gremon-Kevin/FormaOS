@@ -794,7 +794,7 @@ pub fn enable_framebuffer(info: &crate::boot_info::BootInfo) -> bool {
 }
 
 /// Render user bytes into the kernel console (mirrors to GPU framebuffer).
-/// Used by SYS_forma_console_write (373).
+/// Used by SYS_console_write.
 pub fn console_write(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
         WRITER.get().write_str_raw(s);

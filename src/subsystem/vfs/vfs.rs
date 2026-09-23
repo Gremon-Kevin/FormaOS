@@ -187,6 +187,16 @@ pub fn chmod(path: &str, mode: u16) -> Result<(), Errno> {
     FsDriver::chmod(&backend, abs, mode)
 }
 
+pub fn set_times(path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), Errno> {
+    let mut abs_buf = [0u8; MAX_PATH];
+    let len = resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    ensure_mutable_path(abs)?;
+    check_parent_search(abs)?;
+    let backend = crate::fs_driver::FsBackend::for_path(abs);
+    FsDriver::set_times(&backend, abs, atime, mtime)
+}
+
 pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), Errno> {
     let mut abs_buf = [0u8; MAX_PATH];
     let len = resolve_into(path, &mut abs_buf)?;

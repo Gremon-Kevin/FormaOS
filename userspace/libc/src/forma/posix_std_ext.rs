@@ -306,8 +306,6 @@ pub fn CPU_COUNT(cpuset: &cpu_set_t) -> c_int {
 // -- 閻㈩垱鎮傞崳娲晬閸︾垊nux ABI 闁稿﹦銆嬬槐婵囩▔鎼达紕鏆柡?libc 濞戞挴鍋撻柤鐤彧缁?-
 pub const TCP_DEFER_ACCEPT: c_int = 9;
 pub const SO_MARK: c_int = 36;
-pub const SYS_statx: c_long = 332;
-pub const SYS_copy_file_range: c_long = 326;
 
 // -- 缂侇偉顕ч悗?--
 pub type loff_t = c_longlong;
@@ -319,10 +317,12 @@ extern "C" {
     pub fn pthread_getattr_np(native: crate::pthread_t, attr: *mut crate::pthread_attr_t) -> c_int;
     pub fn pthread_attr_getstack(attr: *mut crate::pthread_attr_t, stackaddr: *mut *mut c_void, stacksize: *mut size_t) -> c_int;
     pub fn pthread_attr_getguardsize(attr: *mut crate::pthread_attr_t, guardsize: *mut size_t) -> c_int;
+    pub fn posix_spawn(pid: *mut pid_t, path: *const c_char, file_actions: *const posix_spawn_file_actions_t, attrp: *const posix_spawnattr_t, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int;
     pub fn posix_spawnp(pid: *mut pid_t, path: *const c_char, file_actions: *const posix_spawn_file_actions_t, attrp: *const posix_spawnattr_t, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int;
     pub fn posix_spawn_file_actions_init(file_actions: *mut posix_spawn_file_actions_t) -> c_int;
     pub fn posix_spawn_file_actions_destroy(file_actions: *mut posix_spawn_file_actions_t) -> c_int;
     pub fn posix_spawn_file_actions_adddup2(file_actions: *mut posix_spawn_file_actions_t, fd: c_int, newfd: c_int) -> c_int;
+    pub fn posix_spawn_file_actions_addclose(file_actions: *mut posix_spawn_file_actions_t, fd: c_int) -> c_int;
     pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
     pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;
     pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: c_short) -> c_int;
@@ -352,8 +352,6 @@ pub const TCP_QUICKACK: c_int = 12;
 pub const RTLD_DEFAULT: *mut c_void = 0 as *mut c_void;
 
 // -- pidfd syscall 闁告瑥鍤栫槐妾?6_64 asm/unistd_64.h闁?-
-pub const SYS_pidfd_send_signal: c_long = 424;
-pub const SYS_pidfd_open: c_long = 434;
 
 // -- pidfd 閻㈩垱鎮傞崳娲晬閸ф樆clude/uapi/linux/pidfd.h闁?-
 pub const PIDFD_INFO_PID: c_uint = 1 << 0;

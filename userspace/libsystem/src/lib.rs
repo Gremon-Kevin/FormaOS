@@ -13,13 +13,15 @@ use core::{
     panic::PanicInfo,
 };
 use unwinding::custom_eh_frame_finder::{self, EhFrameFinder, FrameInfo, FrameInfoKind};
-const SYS_READ: u64 = 3;
-const SYS_WRITE: u64 = 4;
-const SYS_OPEN: u64 = 5;
-const SYS_CLOSE: u64 = 6;
-const SYS_GETPID: u64 = 20;
-const SYS_MMAP: u64 = 90;
-const SYS_MUNMAP: u64 = 91;
+#[path = "../../../abi/syscall_numbers.rs"]
+mod forma_abi;
+const SYS_READ: u64 = forma_abi::SYS_READ as u64;
+const SYS_WRITE: u64 = forma_abi::SYS_WRITE as u64;
+const SYS_OPEN: u64 = forma_abi::SYS_OPEN as u64;
+const SYS_CLOSE: u64 = forma_abi::SYS_CLOSE as u64;
+const SYS_GETPID: u64 = forma_abi::SYS_GETPID as u64;
+const SYS_MMAP: u64 = forma_abi::SYS_MMAP as u64;
+const SYS_MUNMAP: u64 = forma_abi::SYS_MUNMAP as u64;
 const PAGE_SIZE: usize = 4096;
 extern "C" {
     fn __dynlinker_dlopen(path: *const u8, flags: u64) -> u64;
@@ -322,7 +324,12 @@ unsafe fn allocate_large(size: usize, alignment: usize) -> *mut u8 {
 #[inline]
 unsafe fn allocate(size: usize, alignment: usize) -> *mut u8 {
     if alignment.is_power_of_two() && alignment <= SMALL_ALIGN_MAX && size <= SMALL_MAX {
-        allocate_small(size.max(1))
+        // A transient VMA collision or exhausted arena must not turn a small
+        // allocation into an immediate OOM. Fall back to the same dedicated
+        // mapping used by large allocations; this also keeps std's short
+        // lived Vec/String allocations independent of arena fragmentation.
+        let payload = allocate_small(size.max(1));
+        if !payload.is_null() { payload } else { allocate_large(size, alignment) }
     } else {
         allocate_large(size, alignment)
     }
