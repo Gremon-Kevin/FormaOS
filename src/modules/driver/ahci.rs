@@ -25,6 +25,7 @@ const PX_FB: usize = 0x08;
 const PX_CMD: usize = 0x18;
 const PX_TFD: usize = 0x20;
 const PX_SSTS: usize = 0x28;
+const PX_SCTL: usize = 0x2C;
 const PX_SERR: usize = 0x30;
 const PX_IS: usize = 0x10;
 const PX_IE: usize = 0x14;
@@ -600,6 +601,32 @@ pub fn init() -> Result<(), ()> {
             if !wait_clear(port, CMD_CR | CMD_FR) {
                 continue;
             }
+            // Standard AHCI port bring-up: COMRESET while the engine is
+            // stopped, then wait for the link to re-establish. Skipping this
+            // relied on whatever state the emulated firmware happened to
+            // leave the port in; QEMU ICH9 boots where the device state
+            // machine had not settled completed IDENTIFY "successfully"
+            // without ever DMA-ing the data (zero-filled buffer).
+            let sctl = read32(port, PX_SCTL);
+            write32(port, PX_SCTL, (sctl & !0xF) | 1); // DET=1: COMRESET
+            for _ in 0..1_000_000u32 {
+                core::hint::spin_loop();
+            }
+            write32(port, PX_SCTL, read32(port, PX_SCTL) & !0xF); // DET=0
+            write32(port, PX_SERR, u32::MAX);
+            let mut link_up = false;
+            for _ in 0..5_000_000u32 {
+                let ssts = read32(port, PX_SSTS);
+                if ssts & 0xF == 3 && (ssts >> 8) & 0xF == 1 {
+                    link_up = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !link_up {
+                crate::idt::serial_line("[AHCI] comreset link down");
+                continue;
+            }
             let clb = match pmm::alloc_frame_below(1u64 << 32) {
                 Some(f) => f,
                 None => { crate::idt::serial_line("[AHCI] no clb"); return Err(()); }
@@ -682,7 +709,7 @@ pub fn init() -> Result<(), ()> {
                     break;
                 }
                 if attempt + 1 < 3 {
-                    crate::idt::serial_hex_line("[AHCI] ident retry ", attempt as u64);
+                    crate::idt::serial_hex_line("[AHCI] ident retry sectors=", sectors);
                     if !recover_port(&mut controller) {
                         break;
                     }
