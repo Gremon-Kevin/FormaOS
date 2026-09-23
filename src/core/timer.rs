@@ -120,14 +120,6 @@ pub fn add(deadline: u64, pid: u32, tid: u32) {
     irq_restore(flags);
 }
 
-/// 堆中最早 deadline（绝对单调纳秒）；空堆返回 None。
-/// tickless 重臂用：调度器取它和本核时间片截止的较近者换算 APIC count。
-pub fn peek_next() -> Option<u64> {
-    let flags = irq_save_cli();
-    let d = unsafe { (*HEAP.get()).peek_deadline() };
-    irq_restore(flags);
-    d
-}
 /// 弹出最早到期（deadline <= now）的条目；无则 None。
 /// 每次调用 O(log n)，无堆分配；tick() 循环调用直到 None。
 pub fn pop_due(now: u64) -> Option<TimerEntry> {
@@ -141,12 +133,4 @@ pub fn pop_due(now: u64) -> Option<TimerEntry> {
     };
     irq_restore(flags);
     due
-}
-
-/// 当前待决条目数（诊断用）。
-pub fn pending() -> usize {
-    let flags = irq_save_cli();
-    let n = unsafe { (*HEAP.get()).items.len() };
-    irq_restore(flags);
-    n
 }

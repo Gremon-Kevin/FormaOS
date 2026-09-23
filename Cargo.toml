@@ -2,7 +2,6 @@
 name = "forma-os"
 version = "0.21.0"
 edition = "2021"
-# 内核只有 bin（src/main.rs）；src/lib.rs 是历史误放入的 libc 副本，忽略之。
 autolib = false
 
 [features]

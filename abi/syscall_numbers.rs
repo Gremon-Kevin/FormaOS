@@ -179,9 +179,10 @@ pub const SYS_CAP_CLOSE: u32 = 770;
 pub const SYS_CAP_RESTRICT: u32 = 771;
 pub const SYS_CAP_GRANT: u32 = 772;
 pub const SYS_CAP_REVOKE: u32 = 773;
-pub const SYS_CAP_QUERY: u32 = 774;
 pub const SYS_CAP_TRANSFER: u32 = 775;
 pub const SYS_CAP_CLONE_RIGHTS: u32 = 776;
+// 777-779 reserved (SYS_CAP_QUERY was 774, colliding with SYS_CAP_GET_TYPE; moved to 777 before first external use).
+pub const SYS_CAP_QUERY: u32 = 777;
 pub const SYS_SANDBOX_CREATE: u32 = 780;
 pub const SYS_SANDBOX_ENTER: u32 = 781;
 pub const SYS_SANDBOX_SET_POLICY: u32 = 782;

@@ -50,7 +50,6 @@ global_asm!(
 //   sched       调度器：抢占轮转、enter_user（iretq）、yield
 //  sync/
 //   spinlock    自旋锁（关中 ?+ 未 ??CAS??//   mutex       睡眠互斥锁（可阻塞 ??
-//   rwlock      读写 ?//   once        一次性初始 ??
 #[path = "core/arch/acpi.rs"]
 // 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
 mod acpi;
@@ -90,8 +89,6 @@ mod oom;
 mod sync;
 #[path = "core/timer.rs"]
 mod timer;
-#[path = "modules/graphics/font_8x16.rs"]
-mod font_8x16;
 #[path = "modules/graphics/vga.rs"]
 mod vga;
 #[path = "core/memory/vmm.rs"]
@@ -104,15 +101,12 @@ mod vmm;
 //   elf         ELF64 加载器：段映 ???LoadedElf
 //  vfs/
 //   inode       VFS inode 抽象（InodeKind + Inode 描述符）
-//   file        VFS File 对象（FileBackend + 打开状态）
 //   filesystem  FileSystem trait（所 ?FS 实现的统一接口 ?//   mount       挂载点表（路径前 ????后端路由??//   redoxfs     RedoxFS persistent filesystem adapter
 //   procfs      合成只读文件系统 /State/proc（兼容别 ?/proc??//   fs_driver   FsDriver/FileSystem trait + FsBackend 多路复用??//   vfs         POSIX VFS 层：fd 表、路径解析、open/read/write/??//  ipc/
 //   pipe        匿名管道（环形缓冲 ??+ 阻 ??read/write??//  security/    （预留：credentials / capabilities??//  syscall/
 #[path = "subsystem/process/elf.rs"]
 //   syscall     系统调用分派（int 0x80 / syscall/sysret??// ══════════════════════════════════════════════════════════════════════════ ?
 mod elf;
-#[path = "subsystem/vfs/file.rs"]
-mod file;
 #[path = "subsystem/vfs/filesystem.rs"]
 mod filesystem;
 #[path = "subsystem/vfs/fs_driver.rs"]
@@ -144,8 +138,6 @@ pub mod ipc;
 mod process;
 #[path = "modules/filesystem/procfs.rs"]
 mod procfs;
-#[path = "modules/filesystem/block.rs"]
-mod block;
 #[path = "modules/filesystem/redoxfs_disk.rs"]
 mod redoxfs_disk;
 #[path = "modules/filesystem/redoxfs_fs.rs"]
@@ -211,27 +203,6 @@ pub extern "sysv64" fn kernel_main_boot_info(info: *const boot_info::BootInfo) -
 }
 
 
-struct AhciBlock;
-impl block::BlockDev for AhciBlock {
-    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-        ahci::read_sectors(lba, count as u8, buf)
-    }
-    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
-        ahci::write_sectors(lba, count as u8, buf)
-    }
-    fn disk_sectors(&self) -> u64 { 0 }
-}
-struct VirtioBlkBlock;
-impl block::BlockDev for VirtioBlkBlock {
-    fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-        virtio_blk::read_sectors(lba, count, buf)
-    }
-    fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
-        virtio_blk::write_sectors(lba, count, buf)
-    }
-    fn disk_sectors(&self) -> u64 { virtio_blk::disk_sectors() }
-}
-
 extern "C" fn ahci_boot_worker() {
     #[cfg(feature = "redoxfs")]
     {
@@ -264,8 +235,6 @@ extern "C" fn ahci_boot_worker() {
             }
         }
     }
-    #[cfg(feature = "redoxfs")]
-    redoxfs_disk::gpt_probe();
     match redoxfs_fs::mount() {
         Ok(()) => {
             println!("[RedoxFS] Mounted OK");

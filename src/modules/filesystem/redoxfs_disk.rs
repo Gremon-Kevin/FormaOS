@@ -4,7 +4,6 @@
 
 use crate::ahci;
 use alloc::vec::Vec;
-use alloc::vec;
 use syscall::error::{Error, Result, EINVAL, EIO};
 
 const SECTOR_SIZE: usize = 512;
@@ -16,46 +15,6 @@ const CACHE_BLOCKS: usize = 4096; // 16 MiB at 4 KiB per block
 use crate::sync::SpinLock;
 
 static PART_OFFSET: SpinLock<u64> = SpinLock::new(0);
-
-fn disk_read(lba: u64, buf: &mut [u8]) -> Result<(), ()> {
-    crate::block::read(lba, (buf.len() / SECTOR_SIZE) as u32, buf)
-}
-
-pub fn gpt_probe() {
-    let mut hdr = [0u8; SECTOR_SIZE];
-    if disk_read(1, &mut hdr).is_err() { return; }
-    if &hdr[0..8] != b"EFI PART" { return; }
-    let num = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]) as usize;
-    let ent_size = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as usize;
-    let entries_lba = u64::from_le_bytes([
-        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
-    ]);
-    let count = num.min(128);
-    let es = if ent_size >= 128 { ent_size } else { 128 };
-    let mut raw = vec![0u8; count * es];
-    let mut off = 0usize;
-    while off < raw.len() {
-        let lba = entries_lba + (off / SECTOR_SIZE) as u64;
-        let start = (off / SECTOR_SIZE) * SECTOR_SIZE;
-        let end = (off + SECTOR_SIZE).min(raw.len());
-        let chunk = &mut raw[start..end.min(start + SECTOR_SIZE)];
-        if disk_read(lba, chunk).is_err() { return; }
-        off = end;
-    }
-    for i in 0..count {
-        let base = i * es;
-        let used = raw[base..base + 16].iter().any(|&b| b != 0);
-        if used {
-            let start_lba = u64::from_le_bytes([
-                raw[base + 32], raw[base + 33], raw[base + 34], raw[base + 35],
-                raw[base + 36], raw[base + 37], raw[base + 38], raw[base + 39],
-            ]);
-            *PART_OFFSET.lock() = start_lba;
-            crate::idt::serial_line("[GPT] partition found, offset LBA set");
-            return;
-        }
-    }
-}
 
 struct CachedBlock {
     number: u64,

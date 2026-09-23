@@ -73,21 +73,6 @@ pub struct Stat {
     pub mode: u16,
 }
 
-impl Stat {
-    pub fn new(size: u64, is_dir: bool, ctime: u64, mtime: u64) -> Self {
-        Stat {
-            ino: 0,
-            size,
-            is_dir,
-            ctime,
-            mtime,
-            uid: 0,
-            gid: 0,
-            mode: if is_dir { 0o755 } else { 0o644 },
-        }
-    }
-}
-
 #[path = "vfs_dir.rs"]
 mod dir;
 #[path = "vfs_fd.rs"]

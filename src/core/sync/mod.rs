@@ -5,13 +5,11 @@
 //
 // 依赖关系（严格单向） ?
 //   core/arch/io.rs（asm） ??spinlock.rs
-//   spinlock.rs          閳?mutex.rs / condvar.rs / rwlock.rs / once.rs
-//   crate::sync::{SpinLock, Mutex, RwLock, Once, Condvar}
+//   spinlock.rs
+//   crate::sync::{SpinLock, Mutex, Condvar}
 //   娴犺缍嶆稉濠傜湴濡€虫健         閳?
 pub mod condvar;
 pub mod mutex;
-pub mod once;
-pub mod rwlock;
 pub mod spinlock;
 
 pub use spinlock::{SpinLock, SpinLockGuard};

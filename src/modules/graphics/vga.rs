@@ -644,42 +644,6 @@ impl Writer {
         (self.row, self.col)
     }
 
-    /// Move cursor to an absolute position (row, col).
-    pub fn move_cursor(&mut self, row: usize, col: usize) {
-        self.row = row.min(ROWS - 1);
-        self.col = col.min(COLS - 1);
-        self.update_hw_cursor();
-    }
-
-    /// Write a character at a specific cell without moving the main cursor.
-    pub fn write_at(&mut self, row: usize, col: usize, byte: u8) {
-        if row < ROWS && col < COLS {
-            self.write_cell(row, col, byte);
-        }
-    }
-
-    /// Write a string starting at (row, col) with explicit attribute byte.
-    pub fn write_str_at(&mut self, row: usize, col: usize, s: &str, attr: u8) {
-        let old = self.attr;
-        self.attr = attr;
-        let mut c = col;
-        for b in s.bytes() {
-            if c >= COLS {
-                break;
-            }
-            self.write_cell(row, c, b);
-            c += 1;
-        }
-        self.attr = old;
-    }
-
-    /// Fill an entire row with spaces using the given attribute.
-    pub fn clear_row_attr(&mut self, row: usize, attr: u8) {
-        for c in 0..COLS {
-            self.write_cell_attr(row, c, b' ', attr);
-        }
-    }
-
     fn enable_framebuffer(&mut self, info: &crate::boot_info::BootInfo) -> bool {
         let Some(framebuffer) = FramebufferConsole::from_boot_info(info) else {
             return false;
@@ -715,11 +679,6 @@ impl Writer {
         self.cursor_move = Some(cursor_move);
         self.redraw_framebuffer();
         true
-    }
-
-    /// Read the character at (row, col).
-    pub fn read_char_at(&self, row: usize, col: usize) -> u8 {
-        self.cells[row * COLS + col].byte
     }
 
     /// Update VGA hardware text cursor to the current (row, col).

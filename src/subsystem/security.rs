@@ -75,13 +75,6 @@ pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Acc
     mode & bit != 0
 }
 
-pub fn default_file_mode(umask: u16) -> u16 {
-    0o666 & !umask
-}
-pub fn default_dir_mode(umask: u16) -> u16 {
-    0o777 & !umask
-}
-
 pub fn current() -> Credentials {
     let pid = crate::sched::current_pid();
     crate::process::table_locked()
