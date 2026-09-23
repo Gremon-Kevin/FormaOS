@@ -678,10 +678,14 @@ pub fn init() -> Result<(), ()> {
                 None => { crate::idt::serial_line("[AHCI] no ident"); return Err(()); }
             };
             crate::idt::serial_line("[AHCI] ident begin");
-            // QEMU ICH9 occasionally completes the first command with a clean
-            // task file but never DMA'd the data (buffer stays zero). Runtime
-            // reads recover through the request-pool retry; bootstrap IDENT
-            // must do the same or the whole root mount fails intermittently.
+            // The IDENTIFY buffer must be read through the forced sparse
+            // mapping: phys_win() shortcuts to the identity VA for frames
+            // below 1 GiB, and on single-CPU boots that identity view can
+            // alias a different physical page (QEMU's DMA lands in real RAM
+            // — prdbc=512 — while the identity read returns zeros, which
+            // fails the whole root mount). phys_win_high() builds and
+            // invalidates the high-half mapping explicitly.
+            let buf_virt = vmm::phys_win_high(identify);
             let mut ident_ok = false;
             for attempt in 0..3u32 {
                 let issued = issue_and_wait(
@@ -689,13 +693,12 @@ pub fn init() -> Result<(), ()> {
                     0xEC,
                     0,
                     0,
-                    vmm::phys_win(identify),
+                    buf_virt,
                     512,
                     false,
                 );
                 let sectors = if issued.is_ok() {
-                    let words =
-                        core::slice::from_raw_parts(vmm::phys_win(identify) as *const u16, 256);
+                    let words = core::slice::from_raw_parts(buf_virt as *const u16, 256);
                     (words[100] as u64)
                         | ((words[101] as u64) << 16)
                         | ((words[102] as u64) << 32)
@@ -722,6 +725,11 @@ pub fn init() -> Result<(), ()> {
                 crate::idt::serial_hex_line("[AHCI] ident cfis0=", cfis0 as u64);
                 crate::idt::serial_hex_line("[AHCI] ident dba=", dba);
                 crate::idt::serial_hex_line("[AHCI] ident frame=", identify);
+                // Cross-check the two CPU views of the same physical page.
+                let via_high = core::ptr::read(buf_virt as *const u32);
+                let via_identity = core::ptr::read(identify as *const u32);
+                crate::idt::serial_hex_line("[AHCI] ident via_high=", via_high as u64);
+                crate::idt::serial_hex_line("[AHCI] ident via_identity=", via_identity as u64);
                 if attempt + 1 < 3 {
                     crate::idt::serial_hex_line("[AHCI] ident retry sectors=", sectors);
                     if !recover_port(&mut controller) {
