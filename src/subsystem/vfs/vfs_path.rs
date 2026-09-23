@@ -1,5 +1,4 @@
 use super::{Errno, MAX_PATH};
-use crate::fs_driver::FsDriver;
 use crate::sync::SpinLock;
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 use super::{
     resolve_into, Errno, MAX_PATH, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
-use crate::fs_driver::{FsBackend, FsDriver};
+use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
 
 #[derive(Clone, Copy)]
@@ -170,7 +170,7 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     // Cache the RedoxFS node id for regular readable files to avoid re-resolving
     // the path on every read syscall.
     // 缓存 RedoxFS node id 供 mmap / read 快速路径使用。
-    // 文件系统无关：经 FsDriver 的 node-id 接口解析，换文件系统只需换实现。
+    // 文件系统无关：经 FileSystem 的 node-id 接口解析，换文件系统只需换实现。
     f.node_id = if backend == FsBackend::Redox && !backend.is_dir(abs) {
         backend.resolve_node_id(abs)
     } else {
@@ -234,7 +234,7 @@ pub fn fd_path(fd: usize, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
 }
 
 /// 返回 fd 缓存的 node id（open 时解析）；非 Redox 或目录为 0。
-/// 文件系统无关：node id 仅作为不透明句柄传给 FsDriver 的 node-id 接口。
+/// 文件系统无关：node id 仅作为不透明句柄传给 FileSystem 的 node-id 接口。
 /// Cached node id for the fd (parsed at open); 0 = not cached / not applicable.
 pub fn fd_node_id(fd: usize) -> u64 {
     with_fd(fd, |f| Ok::<u64, Errno>(f.node_id)).unwrap_or(0)

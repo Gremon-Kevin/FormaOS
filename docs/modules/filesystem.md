@@ -10,27 +10,30 @@ syscall.rs (POSIX 语义: fd 表、路径解析、权限)
     ↓
 vfs.rs
     ↓
-fs_driver.rs  ← FsDriver trait + FsBackend 静态路由（no_std、无堆、无 vtable）
+fs_driver.rs  ← FsBackend 固有门面（Errno 签名，POSIX 边界）+ with_fs 静态路由
     ├─ FsBackend::Redox → persistent root (RedoxFS)
     ├─ FsBackend::Proc  → synthetic /State/proc (+ /proc 别名)
-    ├─ FsBackend::Dev   → 转发 devmgr（共享通道 devmgr-io）
-    └─ FsBackend::Sys   → 转发 sysmgr（共享通道 sysmgr-io）
+    ├─ FsBackend::Dev   → ServiceFs::DEV → 转发 devmgr（共享通道 devmgr-io）
+    └─ FsBackend::Sys   → ServiceFs::SYS → 转发 sysmgr（共享通道 sysmgr-io）
         ↓
-subsystem/vfs/filesystem.rs ← FileSystem trait（FS 无关契约）
+subsystem/vfs/filesystem.rs ← FileSystem trait（唯一 FS 契约）
         ↓
 modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 ```
 
 - `FileSystem` trait（`src/subsystem/vfs/filesystem.rs`）：`exists/lookup/read_at/write_at/
   append/truncate/create/unlink/mkdir/rmdir/rename/chmod/symlink/readlink/mkfifo/hardlink/
-  readdir/readdir_typed/readonly`，附带 `FsError`（12 种错误码，映射 vfs::Errno）与
+  readdir/readdir_typed/readonly/resize`，另含 node-id 直读直写接口
+  （`read_at_node_id/write_at_node_id/resolve_node_id`，供 mmap 文件映射/共享帧写回使用；
+  不支持的 FS 默认 EINVAL/0），附带 `FsError`（12 种错误码，与 vfs::Errno 双向 `From`）与
   `readdir_typed` 默认实现。
-- `FsDriver` trait（`src/subsystem/vfs/fs_driver.rs`）：FS 无关的操作面，另含
-  node-id 直读直写接口（`read_at_node_id/write_at_node_id/resolve_node_id`，供 mmap
-  文件映射/共享帧写回使用；不支持的 FS 默认 EINVAL/0）。
+- `FsBackend`（`src/subsystem/vfs/fs_driver.rs`）：静态多路复用器。固有方法
+  （Errno 签名）是调用方的唯一调用面，内部 `impl FileSystem for FsBackend`
+  逐方法经 `with_fs` 路由到具体 FS；换 FS 只改 `with_fs` 分支。
+- `ServiceFs`（同文件）：`/dev`、`/sys` 的一等 FileSystem 实现，RPC 转发到
+  devmgr/sysmgr（`service_fs.rs`，OP_OPEN/EXISTS/STAT/READ/READDIR/IS_DIR）。
+  只读（可变操作 → EROFS），readdir/readdir_typed 均输出 dtype=8 前缀格式。
 - `FsBackend::for_path()` 前缀路由：`/State/proc`→Proc，`/dev`→Dev，`/sys`→Sys，其余→Redox。
-- `/dev`、`/sys` 不再经过任何磁盘 FS：Dev/Sys 后端直接 RPC 转发到 devmgr/sysmgr
-  （`service_fs.rs`，OP_OPEN/EXISTS/STAT/READ/READDIR/IS_DIR）。
 
 ## 2. 与 RedoxFS 的全部耦合点（7 处）
 
@@ -38,7 +41,7 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 |---|------|---------|---------|
 | 1 | `src/main.rs` `ahci_boot_worker()` | `match redoxfs_fs::mount()` **未包 cfg** | 包 `#[cfg(feature="redoxfs")]`（已修） |
 | 2 | `src/subsystem/vfs/fs_driver.rs` `with_fs()` | `FsBackend::Redox => f(&redoxfs_fs::RedoxFs)` **未包 cfg** | cfg 门控 + 关闭时回退 ProcFs（已修） |
-| 3 | `src/subsystem/vfs/fs_driver.rs` node-id 三方法 | 直调 `redoxfs_fs::read_at_by_node_id` 等 | cfg 门控，关闭时返回 EINVAL/0（已修） |
+| 3 | `src/modules/filesystem/redoxfs_fs.rs` node-id 三方法 | 调用本模块 `read_at_by_node_id` 等 | 模块文件头 `#![cfg(feature="redoxfs")]` 自门控；关闭时 FsBackend 走 FileSystem trait 默认 EINVAL/0 |
 | 4 | `src/subsystem/vfs/fs_driver.rs` `use crate::redoxfs_fs;` | 无条件 use | cfg 门控（已修） |
 | 5 | `src/main.rs` 模块声明 | `mod redoxfs_disk;` `mod redoxfs_fs;`（`#![cfg]` 在模块文件内，保留即可） | 无需改：模块文件自带 `#![cfg(feature="redoxfs")]`，关 feature 时为空模块 |
 | 6 | `Cargo.toml` | `default = ["redoxfs"]`、`redoxfs = { path = "redoxfs-0.9.1-fixed" }` | 保留：feature 开关即解耦开关 |

@@ -1527,11 +1527,11 @@ pub(super) fn sys_pty_open_slave(idx: u32, _flags: u32) -> i32 {
 }
 
 /// sys_resize: resize the root filesystem to new_size bytes.
-/// VFS-agnostic: routes through FileSystem::resize().
+/// VFS-agnostic: routes through the FsBackend facade into FileSystem::resize().
 pub fn sys_resize(new_size: u64) -> i32 {
     use crate::fs_driver::FsBackend;
     let backend = FsBackend::for_path("/");
-    backend.with_fs(|fs| fs.resize(new_size))
+    backend.resize(new_size)
         .map(|_| 0)
         .unwrap_or_else(|_| EIO)
 }

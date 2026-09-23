@@ -1,6 +1,5 @@
 // POSIX-facing VFS facade. Keep the public API here stable; implementations
 // are split by responsibility in the sibling vfs_*.rs modules.
-use crate::fs_driver::FsDriver;
 
 pub const O_RDONLY: u8 = 0x00;
 pub const O_WRONLY: u8 = 0x01;
@@ -169,7 +168,7 @@ pub fn chmod(path: &str, mode: u16) -> Result<(), Errno> {
     if !creds.is_root() && creds.uid != stat.uid {
         return Err(Errno::EPERM);
     }
-    FsDriver::chmod(&backend, abs, mode)
+    backend.chmod(abs, mode)
 }
 
 pub fn set_times(path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), Errno> {
@@ -179,7 +178,7 @@ pub fn set_times(path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(),
     ensure_mutable_path(abs)?;
     check_parent_search(abs)?;
     let backend = crate::fs_driver::FsBackend::for_path(abs);
-    FsDriver::set_times(&backend, abs, atime, mtime)
+    backend.set_times(abs, atime, mtime)
 }
 
 pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), Errno> {
@@ -193,7 +192,7 @@ pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), Errno> {
     if !creds.is_root() {
         return Err(Errno::EPERM);
     }
-    FsDriver::chown(&backend, abs, uid, gid)
+    backend.chown(abs, uid, gid)
 }
 
 pub fn access(path: &str, mode: u8) -> Result<(), Errno> {

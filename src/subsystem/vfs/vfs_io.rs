@@ -1,5 +1,4 @@
 use super::{fd, Errno, Stat, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET};
-use crate::fs_driver::FsDriver;
 
 pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     // Snapshot under FDS lock, then call backend unlocked (service rpc yields).

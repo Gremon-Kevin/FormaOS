@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use crate::fs_driver::{FsBackend, FsDriver};
+use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
 use crate::{pmm, vfs, vmm};
 use pmm::PAGE_SIZE;

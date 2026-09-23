@@ -786,4 +786,29 @@ impl VfsFileSystem for RedoxFs {
             .map_err(fs_error)
         })
     }
+
+    // --- node-id 直读直写（mmap 文件映射 / 共享帧写回用） ---
+    // 经 TreePtr id 绕过路径解析；node=0（未缓存）返回 InvalidArg 让调用方
+    // 回退到路径访问。与 read_at_by_node_id/write_at_by_node_id/resolve_node_id
+    // 自由函数一一对应。
+
+    fn read_at_node_id(&self, node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        match read_at_by_node_id(node, offset, buf) {
+            Some(Ok(n)) => Ok(n),
+            Some(Err(_)) => Err(FsError::Io),
+            None => Err(FsError::InvalidArg),
+        }
+    }
+
+    fn write_at_node_id(&self, node: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        match write_at_by_node_id(node, offset, data) {
+            Some(Ok(n)) => Ok(n),
+            Some(Err(_)) => Err(FsError::Io),
+            None => Err(FsError::InvalidArg),
+        }
+    }
+
+    fn resolve_node_id(&self, path: &str) -> u64 {
+        resolve_node_id(path)
+    }
 }

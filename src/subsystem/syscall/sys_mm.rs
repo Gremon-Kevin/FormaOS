@@ -3,7 +3,6 @@
 
 use super::*;
 use alloc::vec::Vec;
-use crate::fs_driver::FsDriver;
 
 // ---- Diagnostic ring of user mapping operations (dumped on ring-3 PF) ----
 #[derive(Clone, Copy)]
@@ -800,7 +799,7 @@ pub(super) fn shared_file_cache_writeback_scan() {
         unsafe {
             core::ptr::copy_nonoverlapping(virt, page_buf.as_mut_ptr(), pmm::PAGE_SIZE as usize);
         }
-        // 文件系统无关：写回经 FsDriver 的 node-id 接口分派（Redox 实现）。
+        // 文件系统无关：写回经 FileSystem 的 node-id 接口分派（Redox 实现）。
         match backend.write_at_node_id(node, page * pmm::PAGE_SIZE as u64, &page_buf) {
             Ok(_) => vmm::shared_file_frame_release(node, page),
             Err(_) => {} // 写盘失败：保留缓存条目，下次扫描重试

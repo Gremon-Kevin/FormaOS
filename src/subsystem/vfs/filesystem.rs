@@ -5,9 +5,8 @@
 // 模块名（通过 main.rs #[path] 注册）：crate::filesystem
 // 依赖：crate::inode（VFS inode 抽象）/ crate::vfs::Errno（错误码）
 //
-// 与 FsDriver trait（fs_driver.rs）的关系：
-//   FsDriver  = 旧接口（保留，FsBackend 继续实现）
-//   FileSystem = 新接口（inode 语义 + 静态分派，渐进迁移）
+// 这是 VFS 与具体文件系统之间的唯一契约；FsBackend（fs_driver.rs）经
+// with_fs 把请求路由到本 trait 的实现者。
 
 use crate::inode::Inode;
 use crate::vfs::Errno;
@@ -49,6 +48,25 @@ impl From<Errno> for FsError {
     }
 }
 
+impl From<FsError> for Errno {
+    fn from(e: FsError) -> Self {
+        match e {
+            FsError::NotFound => Errno::ENOENT,
+            FsError::NotDir => Errno::ENOTDIR,
+            FsError::IsDir => Errno::EISDIR,
+            FsError::Exists => Errno::EEXIST,
+            FsError::NoSpace => Errno::ENOSPC,
+            FsError::Io => Errno::EIO,
+            FsError::InvalidArg => Errno::EINVAL,
+            FsError::NameTooLong => Errno::ENAMETOOLONG,
+            FsError::NotEmpty => Errno::ENOTEMPTY,
+            FsError::ReadOnly => Errno::EROFS,
+            FsError::OperationNotPermitted => Errno::EPERM,
+            FsError::PermDenied => Errno::EACCES,
+        }
+    }
+}
+
 /// 每个文件系统实现此 trait。
 ///
 /// 所有路径参数均为 VFS 层已 resolve 的绝对路径（"/" 开头）。
@@ -74,6 +92,22 @@ pub trait FileSystem {
     fn rmdir(&self, path: &str) -> Result<(), FsError>;
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError>;
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError>;
+
+    // --- node-id 访问（文件系统无关抽象；不支持的 FS 默认 InvalidArg） ---
+    // 供内核 mmap 文件映射 / 共享帧写回使用，避免调用方直接依赖具体 FS。
+    // node id 由 fd 表在 open 时缓存（vfs_fd），换文件系统只需本 trait 换实现。
+    fn read_at_node_id(&self, _node: u64, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::InvalidArg)
+    }
+    fn write_at_node_id(&self, _node: u64, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::InvalidArg)
+    }
+    /// Resolve a path to a backend-specific node id for fd-table caching.
+    /// Returns 0 when unsupported or not cachable (directories, errors).
+    fn resolve_node_id(&self, _path: &str) -> u64 {
+        0
+    }
+
     fn set_times(&self, _path: &str, _atime: (u64, u32), _mtime: (u64, u32)) -> Result<(), FsError> {
         Err(FsError::InvalidArg)
     }

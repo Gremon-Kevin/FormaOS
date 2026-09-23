@@ -1,5 +1,4 @@
 use super::{fd, Errno, MAX_PATH};
-use crate::fs_driver::FsDriver;
 
 pub fn unlink(path: &str) -> Result<(), Errno> {
     super::check_parent_access(path)?;

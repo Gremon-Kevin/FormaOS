@@ -102,7 +102,7 @@ mod vmm;
 //  vfs/
 //   inode       VFS inode 抽象（InodeKind + Inode 描述符）
 //   filesystem  FileSystem trait（所 ?FS 实现的统一接口 ?//   mount       挂载点表（路径前 ????后端路由??//   redoxfs     RedoxFS persistent filesystem adapter
-//   procfs      合成只读文件系统 /State/proc（兼容别 ?/proc??//   fs_driver   FsDriver/FileSystem trait + FsBackend 多路复用??//   vfs         POSIX VFS 层：fd 表、路径解析、open/read/write/??//  ipc/
+//   procfs      合成只读文件系统 /State/proc（兼容别 ?/proc??//   fs_driver   FsBackend 多路复用器 + ServiceFs（/dev、/sys）?//   vfs         POSIX VFS 层：fd 表、路径解析、open/read/write/??//  ipc/
 //   pipe        匿名管道（环形缓冲 ??+ 阻 ??read/write??//  security/    （预留：credentials / capabilities??//  syscall/
 #[path = "subsystem/process/elf.rs"]
 //   syscall     系统调用分派（int 0x80 / syscall/sysret??// ══════════════════════════════════════════════════════════════════════════ ?
@@ -427,10 +427,7 @@ print!("[BOOT] ACPI... ");
     // /System/bin/init is loaded via elf::load and jumped to via sched::enter_user.
     // All further process creation happens through fork()+exec() syscalls.
     idt::serial_line("[BOOT] checking init");
-    if crate::fs_driver::FsDriver::exists(
-        &crate::fs_driver::FsBackend::for_path("/System/bin/init"),
-        "/System/bin/init",
-    ) {
+    if crate::fs_driver::FsBackend::for_path("/System/bin/init").exists("/System/bin/init") {
         println!("[BOOT] Launching /System/bin/init (Ring 3)...");
         idt::serial_line("[BOOT] loading init ELF");
         match elf::load("/System/bin/init") {

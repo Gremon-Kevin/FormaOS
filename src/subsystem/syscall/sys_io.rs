@@ -60,25 +60,64 @@ pub fn init_stdio(proc_slot: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// fd 条目被复制到另一个 fd/fork 时对引用计数对象 addref。
+/// 仅 File/Pipe/Pty 计数；TimerFd/Port/Signal/Shm/Namespace 继承但不计数
+/// （历史行为，保持不变）。
+fn cap_dup(obj: &CapObject) {
+    match obj {
+        CapObject::File(vfd) => {
+            if *vfd >= 0 {
+                let _ = vfs::dup(*vfd as usize);
+            }
+        }
+        CapObject::PipeRead(idx) => pipe::pipe_add_reader(*idx as u32),
+        CapObject::PipeWrite(idx) => pipe::pipe_add_writer(*idx as u32),
+        CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(*idx as usize),
+        CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(*idx as usize),
+        _ => {}
+    }
+}
+
+/// fd 条目被关闭（dup2 覆盖 / 进程退出）时释放其内核对象。
+fn cap_close(obj: &CapObject) {
+    match obj {
+        CapObject::None
+        | CapObject::Stdin
+        | CapObject::Stdout
+        | CapObject::Stderr => {}
+        CapObject::File(vfd) => {
+            if *vfd >= 0 {
+                let _ = vfs::close(*vfd as usize);
+            }
+        }
+        CapObject::PipeRead(idx) => pipe::pipe_close_read(*idx as u32),
+        CapObject::PipeWrite(idx) => pipe::pipe_close_write(*idx as u32),
+        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(*idx as usize),
+        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(*idx as usize),
+        CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(*idx as usize),
+        CapObject::PortSend(id) => {
+            crate::ipc_port::port_close_send(*id);
+        }
+        CapObject::PortRecv(id) => {
+            crate::ipc_port::port_close_recv(*id);
+            crate::ipc_port::port_close_send(*id);
+        }
+        CapObject::Signal(id) => crate::ipc_signal::signal_close(*id),
+        CapObject::ShmRegion(id) => {
+            crate::ipc_shm::shm_close(*id);
+        }
+        CapObject::Namespace(id) => crate::ipc_namespace::ns_close(*id),
+    }
+}
+
 pub fn clone_fd_table(parent_slot: usize, child_slot: usize) {
     let parent_caps = process::table_locked()[parent_slot].caps.clone();
     {
         let mut procs = process::table_locked();
         procs[child_slot].caps = parent_caps.clone();
     }
-    for e in parent_caps {
-        match e.object {
-            CapObject::File(vfd) => {
-                if vfd >= 0 {
-                    let _ = vfs::dup(vfd as usize);
-                }
-            }
-            CapObject::PipeRead(idx) => pipe::pipe_add_reader(idx as u32),
-            CapObject::PipeWrite(idx) => pipe::pipe_add_writer(idx as u32),
-            CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(idx as usize),
-            CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(idx as usize),
-            _ => {}
-        }
+    for e in &parent_caps {
+        cap_dup(&e.object);
     }
 }
 
@@ -88,35 +127,8 @@ pub fn free_fds(proc_slot: usize) {
         let mut procs = process::table_locked();
         procs[proc_slot].caps.clear();
     }
-    for e in caps {
-        match e.object {
-            CapObject::None
-            | CapObject::Stdin
-            | CapObject::Stdout
-            | CapObject::Stderr => {}
-            CapObject::File(vfd) => {
-                if vfd >= 0 {
-                    let _ = vfs::close(vfd as usize);
-                }
-            }
-            CapObject::PipeRead(idx) => pipe::pipe_close_read(idx as u32),
-            CapObject::PipeWrite(idx) => pipe::pipe_close_write(idx as u32),
-            CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize),
-            CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize),
-            CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(idx as usize),
-            CapObject::PortSend(id) => {
-                crate::ipc_port::port_close_send(id);
-            }
-            CapObject::PortRecv(id) => {
-                crate::ipc_port::port_close_recv(id);
-                crate::ipc_port::port_close_send(id);
-            }
-            CapObject::Signal(id) => crate::ipc_signal::signal_close(id),
-            CapObject::ShmRegion(id) => {
-                crate::ipc_shm::shm_close(id);
-            }
-            CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
-        }
+    for e in &caps {
+        cap_close(&e.object);
     }
 }
 
@@ -192,18 +204,7 @@ pub(super) fn sys_dup(oldfd: u32) -> i32 {
         None => return EMFILE,
     };
     set_fd_entry(slot, newfd, src.clone());
-    match src.object {
-        CapObject::File(vfd) => {
-            if vfd >= 0 {
-                let _ = vfs::dup(vfd as usize);
-            }
-        }
-        CapObject::PipeRead(idx) => pipe::pipe_add_reader(idx as u32),
-        CapObject::PipeWrite(idx) => pipe::pipe_add_writer(idx as u32),
-        CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(idx as usize),
-        CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(idx as usize),
-        _ => {}
-    }
+    cap_dup(&src.object);
     newfd as i32
 }
 
@@ -218,42 +219,8 @@ pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
     }
     // close newfd if occupied
     let dst = fd_entry(slot, newfd as usize);
-    match dst.object {
-        CapObject::None
-        | CapObject::Stdin
-        | CapObject::Stdout
-        | CapObject::Stderr => {}
-        CapObject::File(vfd) => {
-            if vfd >= 0 {
-                let _ = vfs::close(vfd as usize);
-            }
-        }
-        CapObject::PipeRead(i) => pipe::pipe_close_read(i as u32),
-        CapObject::PipeWrite(i) => pipe::pipe_close_write(i as u32),
-        CapObject::PtyMaster(i) => crate::pty::pty_close_master(i as usize),
-        CapObject::PtySlave(i) => crate::pty::pty_close_slave(i as usize),
-        CapObject::TimerFd(i) => crate::timerfd::timerfd_close(i as usize),
-        CapObject::PortSend(id) => crate::ipc_port::port_close_send(id),
-        CapObject::PortRecv(id) => {
-            crate::ipc_port::port_close_recv(id);
-            crate::ipc_port::port_close_send(id);
-        }
-        CapObject::Signal(id) => crate::ipc_signal::signal_close(id),
-        CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(id),
-        CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
-    }
+    cap_close(&dst.object);
     set_fd_entry(slot, newfd as usize, src.clone());
-    match src.object {
-        CapObject::File(vfd) => {
-            if vfd >= 0 {
-                let _ = vfs::dup(vfd as usize);
-            }
-        }
-        CapObject::PipeRead(idx) => pipe::pipe_add_reader(idx as u32),
-        CapObject::PipeWrite(idx) => pipe::pipe_add_writer(idx as u32),
-        CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(idx as usize),
-        CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(idx as usize),
-        _ => {}
-    }
+    cap_dup(&src.object);
     newfd as i32
 }
