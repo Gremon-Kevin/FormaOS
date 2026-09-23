@@ -445,7 +445,13 @@ unsafe fn submit_command(
     let table_phys = controller.ctba + (slot as u64) * 4096;
     let table = vmm::phys_win(table_phys) as *mut CmdTable;
     core::ptr::write_bytes(table.cast::<u8>(), 0, 4096);
-    (*header).flags = 5 | (1 << 6); // Interrupt on Completion: notify for reads too
+    // DW0: CFL=5 (20-byte H2D register FIS); bit6 is the W (host→device
+    // data direction) bit and must be set only for data-out commands.
+    // There is no per-command "interrupt on completion" bit — completion
+    // interrupts are gated by PxIE.DS at the port level. Setting W on
+    // device→host commands made QEMU consume the PRDT as a write and
+    // never populate the buffer (IDENTIFY read garbage forever).
+    (*header).flags = if write { 5 | (1 << 6) } else { 5 };
     (*header).prdtl = 0;
     (*header).prdbc = 0;
     (*header).ctba = table_phys as u32;
@@ -688,9 +694,6 @@ pub fn init() -> Result<(), ()> {
             let buf_virt = vmm::phys_win_high(identify);
             let mut ident_ok = false;
             for attempt in 0..3u32 {
-                // Probe pattern: if it survives the "completed" transfer, the
-                // controller never DMA'd at all despite PRDBC advancing.
-                core::ptr::write_bytes(buf_virt, 0xA5, 512);
                 let issued = issue_and_wait(
                     &mut controller,
                     0xEC,
@@ -714,35 +717,22 @@ pub fn init() -> Result<(), ()> {
                     ident_ok = true;
                     break;
                 }
-                // Dump what the controller actually saw. prdbc=512 means QEMU
-                // believes it transferred (so the DMA went somewhere else);
-                // a zeroed CFIS means the CPU's command-table writes never
-                // reached guest RAM; prdbc=0 with an intact table means the
-                // command was never really processed.
+                // Dump what the controller actually saw: prdbc=512 with an
+                // all-zero/garbage buffer means the transfer direction was
+                // wrong (or the command never ran); clb_reg must match
+                // controller.clb for the doorbell to have processed our list.
                 let header = (vmm::phys_win(controller.clb) as *const CmdHeader).add(0);
-                let table = vmm::phys_win(controller.ctba) as *const CmdTable;
-                let cfis0 = core::ptr::read((*table).cfis.as_ptr() as *const u32);
-                let prdt0 = &(*table).prdt[0];
+                let prdt0 = (vmm::phys_win(controller.ctba) as *const CmdTable)
+                    .byte_add(core::mem::offset_of!(CmdTable, prdt))
+                    .cast::<Prdt>();
                 let dba = ((*prdt0).dbau as u64) << 32 | (*prdt0).dba as u64;
                 let port = port_base(&controller);
                 crate::idt::serial_hex_line("[AHCI] ident prdbc=", (*header).prdbc as u64);
-                crate::idt::serial_hex_line("[AHCI] ident cfis0=", cfis0 as u64);
                 crate::idt::serial_hex_line("[AHCI] ident dba=", dba);
                 crate::idt::serial_hex_line("[AHCI] ident frame=", identify);
-                // Cross-check the two CPU views of the same physical page.
-                let via_high = core::ptr::read(buf_virt as *const u32);
-                let via_identity = core::ptr::read(identify as *const u32);
-                crate::idt::serial_hex_line("[AHCI] ident via_high=", via_high as u64);
-                crate::idt::serial_hex_line("[AHCI] ident via_identity=", via_identity as u64);
-                // HBA-side state: does the register file agree with the
-                // programmed command list, and did the doorbell retire?
                 crate::idt::serial_hex_line(
                     "[AHCI] ident clb_reg=",
                     ((read32(port, PX_CLB + 4) as u64) << 32 | read32(port, PX_CLB) as u64),
-                );
-                crate::idt::serial_hex_line(
-                    "[AHCI] ident ci_sact=",
-                    ((read32(port, PX_CI) as u64) << 32 | read32(port, PX_SACT) as u64),
                 );
                 crate::idt::serial_hex_line("[AHCI] ident tfd=", read32(port, PX_TFD) as u64);
                 if attempt + 1 < 3 {
