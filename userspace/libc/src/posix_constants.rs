@@ -1,3 +1,6 @@
+// SYNC NOTE: this file is byte-identical to the twin copy in
+// userspace/{libc,libsystem}/src/. macro_rules!/include! cannot be shared
+// across crates, so both copies must be updated together on every change.
 // Generated from the pinned upstream libc POSIX name table.
 // These are API selector values, not Linux syscall numbers.
 use crate::c_int;

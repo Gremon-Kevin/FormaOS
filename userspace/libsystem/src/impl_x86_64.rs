@@ -2187,6 +2187,11 @@ pub extern "C" fn getpwuid_r(uid: uid_t, pwd: *mut passwd, buf: *mut c_char, buf
             (*pwd).pw_gecos = name_ptr;
             (*pwd).pw_dir = dir_ptr;
             (*pwd).pw_shell = shell_ptr;
+            // BSD tail fields exist in the libc-visible struct (see api.rs);
+            // zero them so callers reading them see defined values.
+            (*pwd).pw_class = core::ptr::null_mut();
+            (*pwd).pw_change = 0;
+            (*pwd).pw_expire = 0;
             *result = pwd;
         }
         0

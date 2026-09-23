@@ -73,10 +73,12 @@ pub struct sched_param {
     pub sched_priority: c_int,
 }
 
-pub type nl_item = c_ulong;
+// glibc ABI values; must stay in sync with userspace/libsystem/src/posix.rs
+// (libsystem.so implements nl_langinfo and switches on these exact numbers).
+pub type nl_item = c_int;
 pub const LC_TIME: c_int = 2;
 pub const LC_COLLATE: c_int = 3;
-pub const ABMON_1: nl_item = 0x20000;
+pub const ABMON_1: nl_item = 0x2000e;
 pub const ABMON_2: nl_item = ABMON_1 + 1;
 pub const ABMON_3: nl_item = ABMON_1 + 2;
 pub const ABMON_4: nl_item = ABMON_1 + 3;
@@ -88,4 +90,4 @@ pub const ABMON_9: nl_item = ABMON_1 + 8;
 pub const ABMON_10: nl_item = ABMON_1 + 9;
 pub const ABMON_11: nl_item = ABMON_1 + 10;
 pub const ABMON_12: nl_item = ABMON_1 + 11;
-pub const D_T_FMT: nl_item = 0x10000;
+pub const D_T_FMT: nl_item = 0x20028;

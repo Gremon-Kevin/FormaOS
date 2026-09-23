@@ -363,7 +363,7 @@ pub type fsfilcnt_t = c_ulonglong;
 // -- more at/ open flags --
 pub const AT_EACCESS: c_int = 0x200;
 pub const AT_SYMLINK_FOLLOW: c_int = 0x400;
-pub const O_DSYNC: c_int = 0x10000;
+pub const O_DSYNC: c_int = 0o10000; // glibc x86_64 ABI; keep in sync with libsystem/src/posix.rs
 pub const O_NOCTTY: c_int = 0x200;
 pub const O_ASYNC: c_int = 0x20000;
 pub const POSIX_FADV_NORMAL: c_int = 0;
@@ -1250,6 +1250,9 @@ pub struct dirent64 {
 impl_copy_clone!(dirent64);
 
 #[repr(C)]
+// 10-field BSD-style layout (glibc-compatible first 7 fields + class/change/
+// expire tail, consumed by vendored nix); must stay in sync with
+// userspace/libsystem/src/api.rs, whose getpwuid_r fills this struct.
 pub struct passwd {
     pub pw_name: *mut c_char,
     pub pw_passwd: *mut c_char,
@@ -1536,7 +1539,7 @@ impl core::hash::Hash for sigevent {
 pub const O_EXLOCK: c_int = 0x00200000;
 pub const O_SHLOCK: c_int = 0x00100000;
 pub const O_NDELAY: c_int = 0x0004;
-pub const POLLPRI: c_short = 0x0200;
+pub const POLLPRI: c_short = 0x0002; // kernel poll ABI bit 2; keep in sync with libsystem/src/posix.rs
 pub const POLLRDBAND: c_short = 0x0080;
 pub const POLLWRBAND: c_short = 0x0100;
 pub type nfds_t = c_ulong;

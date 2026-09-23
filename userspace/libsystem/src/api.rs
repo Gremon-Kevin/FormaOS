@@ -6,8 +6,8 @@
 //! 绗﹀彿鍞竴鎬? 涓?libsystem 閲嶅彔鐨勭鍙峰彧淇濈暀 libsystem 涓€浠? libc.so 涓嶉噸澶嶅鍑恒€?
 #[path = "primitives.rs"] mod primitives;
 pub use primitives::*;
-#[path = "../../../abi/syscall_numbers.rs"]
-mod forma_syscall_abi;
+// ABI numbers come from the single crate-root include (lib.rs `forma_abi`);
+// do not add a second #[path] include of abi/syscall_numbers.rs here.
 
 #[path = "posix_constants.rs"] mod posix_constants;
 pub use posix_constants::*;
@@ -95,146 +95,146 @@ pub type dirent = dirent64;
 
 // -- Syscall numbers --
 
-pub const SYS_read: c_ulong = forma_syscall_abi::SYS_READ as c_ulong;
-pub const SYS_write: c_ulong = forma_syscall_abi::SYS_WRITE as c_ulong;
-pub const SYS_open: c_ulong = forma_syscall_abi::SYS_OPEN as c_ulong;
-pub const SYS_close: c_ulong = forma_syscall_abi::SYS_CLOSE as c_ulong;
-pub const SYS_fork: c_ulong = forma_syscall_abi::SYS_FORK as c_ulong;
-pub const SYS_exit: c_ulong = forma_syscall_abi::SYS_EXIT as c_ulong;
-pub const SYS_execve: c_ulong = forma_syscall_abi::SYS_EXECVE as c_ulong;
-pub const SYS_wait4: c_ulong = forma_syscall_abi::SYS_WAIT4 as c_ulong;
-pub const SYS_getpid: c_ulong = forma_syscall_abi::SYS_GETPID as c_ulong;
-pub const SYS_getuid: c_ulong = forma_syscall_abi::SYS_GETUID as c_ulong;
-pub const SYS_getgid: c_ulong = forma_syscall_abi::SYS_GETGID as c_ulong;
-pub const SYS_kill: c_ulong = forma_syscall_abi::SYS_KILL as c_ulong;
-pub const SYS_getcwd: c_ulong = forma_syscall_abi::SYS_GETCWD as c_ulong;
-pub const SYS_chdir: c_ulong = forma_syscall_abi::SYS_CHDIR as c_ulong;
-pub const SYS_unlink: c_ulong = forma_syscall_abi::SYS_UNLINK as c_ulong;
-pub const SYS_rename: c_ulong = forma_syscall_abi::SYS_RENAME as c_ulong;
-pub const SYS_mkdir: c_ulong = forma_syscall_abi::SYS_MKDIR as c_ulong;
-pub const SYS_rmdir: c_ulong = forma_syscall_abi::SYS_RMDIR as c_ulong;
-pub const SYS_dup: c_ulong = forma_syscall_abi::SYS_DUP as c_ulong;
-pub const SYS_pipe: c_ulong = forma_syscall_abi::SYS_PIPE as c_ulong;
-pub const SYS_dup2: c_ulong = forma_syscall_abi::SYS_DUP2 as c_ulong;
-pub const SYS_lseek: c_ulong = forma_syscall_abi::SYS_LSEEK as c_ulong;
-pub const SYS_ftruncate: c_ulong = forma_syscall_abi::SYS_FTRUNCATE as c_ulong;
-pub const SYS_fstat: c_ulong = forma_syscall_abi::SYS_FSTAT as c_ulong;
-pub const SYS_stat: c_ulong = forma_syscall_abi::SYS_STAT as c_ulong;
-pub const SYS_stat_meta: c_ulong = forma_syscall_abi::SYS_STAT_META as c_ulong;
-pub const SYS_fstat_meta: c_ulong = forma_syscall_abi::SYS_FSTAT_META as c_ulong;
-pub const SYS_fchmod: c_ulong = forma_syscall_abi::SYS_FCHMOD as c_ulong;
-pub const SYS_fchown: c_ulong = forma_syscall_abi::SYS_FCHOWN as c_ulong;
-pub const SYS_chmod: c_ulong = forma_syscall_abi::SYS_CHMOD as c_ulong;
-pub const SYS_chown: c_ulong = forma_syscall_abi::SYS_CHOWN as c_ulong;
-pub const SYS_mmap: c_ulong = forma_syscall_abi::SYS_MMAP as c_ulong;
-pub const SYS_munmap: c_ulong = forma_syscall_abi::SYS_MUNMAP as c_ulong;
-pub const SYS_mprotect: c_ulong = forma_syscall_abi::SYS_MPROTECT as c_ulong;
-pub const SYS_ioctl: c_ulong = forma_syscall_abi::SYS_IOCTL as c_ulong;
-pub const SYS_select: c_ulong = forma_syscall_abi::SYS_SELECT as c_ulong;
-pub const SYS_poll: c_ulong = forma_syscall_abi::SYS_POLL as c_ulong;
+pub const SYS_read: c_ulong = crate::forma_abi::SYS_READ as c_ulong;
+pub const SYS_write: c_ulong = crate::forma_abi::SYS_WRITE as c_ulong;
+pub const SYS_open: c_ulong = crate::forma_abi::SYS_OPEN as c_ulong;
+pub const SYS_close: c_ulong = crate::forma_abi::SYS_CLOSE as c_ulong;
+pub const SYS_fork: c_ulong = crate::forma_abi::SYS_FORK as c_ulong;
+pub const SYS_exit: c_ulong = crate::forma_abi::SYS_EXIT as c_ulong;
+pub const SYS_execve: c_ulong = crate::forma_abi::SYS_EXECVE as c_ulong;
+pub const SYS_wait4: c_ulong = crate::forma_abi::SYS_WAIT4 as c_ulong;
+pub const SYS_getpid: c_ulong = crate::forma_abi::SYS_GETPID as c_ulong;
+pub const SYS_getuid: c_ulong = crate::forma_abi::SYS_GETUID as c_ulong;
+pub const SYS_getgid: c_ulong = crate::forma_abi::SYS_GETGID as c_ulong;
+pub const SYS_kill: c_ulong = crate::forma_abi::SYS_KILL as c_ulong;
+pub const SYS_getcwd: c_ulong = crate::forma_abi::SYS_GETCWD as c_ulong;
+pub const SYS_chdir: c_ulong = crate::forma_abi::SYS_CHDIR as c_ulong;
+pub const SYS_unlink: c_ulong = crate::forma_abi::SYS_UNLINK as c_ulong;
+pub const SYS_rename: c_ulong = crate::forma_abi::SYS_RENAME as c_ulong;
+pub const SYS_mkdir: c_ulong = crate::forma_abi::SYS_MKDIR as c_ulong;
+pub const SYS_rmdir: c_ulong = crate::forma_abi::SYS_RMDIR as c_ulong;
+pub const SYS_dup: c_ulong = crate::forma_abi::SYS_DUP as c_ulong;
+pub const SYS_pipe: c_ulong = crate::forma_abi::SYS_PIPE as c_ulong;
+pub const SYS_dup2: c_ulong = crate::forma_abi::SYS_DUP2 as c_ulong;
+pub const SYS_lseek: c_ulong = crate::forma_abi::SYS_LSEEK as c_ulong;
+pub const SYS_ftruncate: c_ulong = crate::forma_abi::SYS_FTRUNCATE as c_ulong;
+pub const SYS_fstat: c_ulong = crate::forma_abi::SYS_FSTAT as c_ulong;
+pub const SYS_stat: c_ulong = crate::forma_abi::SYS_STAT as c_ulong;
+pub const SYS_stat_meta: c_ulong = crate::forma_abi::SYS_STAT_META as c_ulong;
+pub const SYS_fstat_meta: c_ulong = crate::forma_abi::SYS_FSTAT_META as c_ulong;
+pub const SYS_fchmod: c_ulong = crate::forma_abi::SYS_FCHMOD as c_ulong;
+pub const SYS_fchown: c_ulong = crate::forma_abi::SYS_FCHOWN as c_ulong;
+pub const SYS_chmod: c_ulong = crate::forma_abi::SYS_CHMOD as c_ulong;
+pub const SYS_chown: c_ulong = crate::forma_abi::SYS_CHOWN as c_ulong;
+pub const SYS_mmap: c_ulong = crate::forma_abi::SYS_MMAP as c_ulong;
+pub const SYS_munmap: c_ulong = crate::forma_abi::SYS_MUNMAP as c_ulong;
+pub const SYS_mprotect: c_ulong = crate::forma_abi::SYS_MPROTECT as c_ulong;
+pub const SYS_ioctl: c_ulong = crate::forma_abi::SYS_IOCTL as c_ulong;
+pub const SYS_select: c_ulong = crate::forma_abi::SYS_SELECT as c_ulong;
+pub const SYS_poll: c_ulong = crate::forma_abi::SYS_POLL as c_ulong;
 // FormaOS IPC primitives, used by the POSIX unnamed-semaphore adapter.
-pub const SYS_signal_create: c_ulong = forma_syscall_abi::SYS_SIGNAL_CREATE as c_ulong;
-pub const SYS_signal_post: c_ulong = forma_syscall_abi::SYS_SIGNAL_POST as c_ulong;
-pub const SYS_signal_wait: c_ulong = forma_syscall_abi::SYS_SIGNAL_WAIT as c_ulong;
-pub const SYS_signal_trywait: c_ulong = forma_syscall_abi::SYS_SIGNAL_TRYWAIT as c_ulong;
-pub const SYS_cap_close: c_ulong = forma_syscall_abi::SYS_CAP_CLOSE as c_ulong;
-pub const SYS_dsm_lookup: c_ulong = forma_syscall_abi::SYS_DSM_LOOKUP as c_ulong;
-pub const SYS_dsm_attach: c_ulong = forma_syscall_abi::SYS_DSM_ATTACH as c_ulong;
-pub const SYS_driver_register: c_ulong = forma_syscall_abi::SYS_DSM_DRIVER_REGISTER as c_ulong;
-pub const SYS_driver_heartbeat: c_ulong = forma_syscall_abi::SYS_DSM_DRIVER_HEARTBEAT as c_ulong;
-pub const SYS_driver_set_state: c_ulong = forma_syscall_abi::SYS_DSM_SET_STATE as c_ulong;
-pub const SYS_pty_alloc: c_ulong = forma_syscall_abi::SYS_PTY_ALLOC as c_ulong;
-pub const SYS_pty_query: c_ulong = forma_syscall_abi::SYS_PTY_QUERY as c_ulong;
-pub const SYS_pty_open_slave: c_ulong = forma_syscall_abi::SYS_PTY_OPEN_SLAVE as c_ulong;
-pub const SYS_console_write: c_ulong = forma_syscall_abi::SYS_CONSOLE_WRITE as c_ulong;
-pub const SYS_devlist: c_ulong = forma_syscall_abi::SYS_DSM_DEVLIST as c_ulong;
-pub const SYS_events: c_ulong = forma_syscall_abi::SYS_DSM_EVENTS as c_ulong;
-pub const SYS_hb_age: c_ulong = forma_syscall_abi::SYS_DSM_HB_AGE as c_ulong;
-pub const SYS_swapout: c_ulong = forma_syscall_abi::SYS_SWAPOUT as c_ulong;
-pub const SYS_system_write: c_ulong = forma_syscall_abi::SYS_SYSTEM_WRITE as c_ulong;
-pub const SYS_tty_col: c_ulong = forma_syscall_abi::SYS_TTY_COL as c_ulong;
-pub const SYS_shm_create: c_ulong = forma_syscall_abi::SYS_DSM_SHM_CREATE as c_ulong;
-pub const SYS_svc_register: c_ulong = forma_syscall_abi::SYS_DSM_SVC_REGISTER as c_ulong;
-pub const SYS_svc_query: c_ulong = forma_syscall_abi::SYS_DSM_SVC_QUERY as c_ulong;
-pub const SYS_ptrace: c_ulong = forma_syscall_abi::SYS_PTRACE as c_ulong;
-pub const SYS_sched_getparam: c_ulong = forma_syscall_abi::SYS_SCHED_GETPARAM as c_ulong;
-pub const SYS_sched_setscheduler: c_ulong = forma_syscall_abi::SYS_SCHED_SETSCHEDULER as c_ulong;
-pub const SYS_sched_getscheduler: c_ulong = forma_syscall_abi::SYS_SCHED_GETSCHEDULER as c_ulong;
-pub const SYS_port_create: c_ulong = forma_syscall_abi::SYS_PORT_CREATE as c_ulong;
-pub const SYS_port_send: c_ulong = forma_syscall_abi::SYS_PORT_SEND as c_ulong;
-pub const SYS_port_recv: c_ulong = forma_syscall_abi::SYS_PORT_RECV as c_ulong;
-pub const SYS_port_tryrecv: c_ulong = forma_syscall_abi::SYS_PORT_TRYRECV as c_ulong;
-pub const SYS_port_setopt: c_ulong = forma_syscall_abi::SYS_PORT_SETOPT as c_ulong;
-pub const SYS_port_accept: c_ulong = forma_syscall_abi::SYS_PORT_ACCEPT as c_ulong;
-pub const SYS_port_poll: c_ulong = forma_syscall_abi::SYS_PORT_POLL as c_ulong;
-pub const SYS_shm_create_ipc: c_ulong = forma_syscall_abi::SYS_SHM_CREATE as c_ulong;
-pub const SYS_shm_map: c_ulong = forma_syscall_abi::SYS_SHM_MAP as c_ulong;
-pub const SYS_shm_unmap: c_ulong = forma_syscall_abi::SYS_SHM_UNMAP as c_ulong;
-pub const SYS_shm_get_attrs: c_ulong = forma_syscall_abi::SYS_SHM_GET_ATTRS as c_ulong;
-pub const SYS_shm_create_ex: c_ulong = forma_syscall_abi::SYS_SHM_CREATE_EX as c_ulong;
-pub const SYS_shm_attrs_ex: c_ulong = forma_syscall_abi::SYS_SHM_GET_ATTRS_EX as c_ulong;
-pub const SYS_ns_create: c_ulong = forma_syscall_abi::SYS_NS_CREATE as c_ulong;
-pub const SYS_ns_register: c_ulong = forma_syscall_abi::SYS_NS_REGISTER as c_ulong;
-pub const SYS_ns_lookup: c_ulong = forma_syscall_abi::SYS_NS_LOOKUP as c_ulong;
-pub const SYS_ns_list: c_ulong = forma_syscall_abi::SYS_NS_LIST as c_ulong;
-pub const SYS_ns_unregister: c_ulong = forma_syscall_abi::SYS_NS_UNREGISTER as c_ulong;
-pub const SYS_ns_register_n: c_ulong = forma_syscall_abi::SYS_NS_REGISTER_NAMED as c_ulong;
-pub const SYS_ns_lookup_in: c_ulong = forma_syscall_abi::SYS_NS_LOOKUP_IN as c_ulong;
-pub const SYS_cap_clone: c_ulong = forma_syscall_abi::SYS_CAP_CLONE as c_ulong;
-pub const SYS_cap_get_type: c_ulong = forma_syscall_abi::SYS_CAP_GET_TYPE as c_ulong;
-pub const SYS_cap_clone_r: c_ulong = forma_syscall_abi::SYS_CAP_CLONE_RIGHTS as c_ulong;
-pub const SYS_clock_gettime: c_ulong = forma_syscall_abi::SYS_CLOCK_GETTIME as c_ulong;
-pub const SYS_timerfd_create: c_ulong = forma_syscall_abi::SYS_TIMERFD_CREATE as c_ulong;
-pub const SYS_timerfd_settime: c_ulong = forma_syscall_abi::SYS_TIMERFD_SETTIME as c_ulong;
-pub const SYS_timerfd_gettime: c_ulong = forma_syscall_abi::SYS_TIMERFD_GETTIME as c_ulong;
-pub const SYS_nanosleep: c_ulong = forma_syscall_abi::SYS_NANOSLEEP as c_ulong;
-pub const SYS_sigaction: c_ulong = forma_syscall_abi::SYS_SIGACTION as c_ulong;
-pub const SYS_sigreturn: c_ulong = forma_syscall_abi::SYS_SIGRETURN as c_ulong;
-pub const SYS_sigprocmask: c_ulong = forma_syscall_abi::SYS_SIGPROCMASK as c_ulong;
-pub const SYS_sigrestorer: c_ulong = forma_syscall_abi::SYS_SIGRESTORER as c_ulong;
-pub const SYS_getrlimit: c_ulong = forma_syscall_abi::SYS_GETRLIMIT as c_ulong;
-pub const SYS_getrandom: c_ulong = forma_syscall_abi::SYS_GETRANDOM as c_ulong;
-pub const SYS_sysconf: c_ulong = forma_syscall_abi::SYS_SYSCONF as c_ulong;
-pub const SYS_sched_yield: c_ulong = forma_syscall_abi::SYS_SCHED_YIELD as c_ulong;
-pub const SYS_fcntl: c_ulong = forma_syscall_abi::SYS_FCNTL as c_ulong;
-pub const SYS_arch_prctl: c_ulong = forma_syscall_abi::SYS_ARCH_PRCTL as c_ulong;
-pub const SYS_getdents64: c_ulong = forma_syscall_abi::SYS_GETDENTS64 as c_ulong;
-pub const SYS_set_tid_address: c_ulong = forma_syscall_abi::SYS_SET_TID_ADDRESS as c_ulong;
-pub const SYS_reboot: c_ulong = forma_syscall_abi::SYS_REBOOT as c_ulong;
-pub const SYS_clone: c_ulong = forma_syscall_abi::SYS_CLONE as c_ulong;
-pub const SYS_prlimit64: c_ulong = forma_syscall_abi::SYS_PRLIMIT64 as c_ulong;
-pub const SYS_access: c_ulong = forma_syscall_abi::SYS_ACCESS as c_ulong;
-pub const SYS_umask: c_ulong = forma_syscall_abi::SYS_UMASK as c_ulong;
-pub const SYS_futex: c_ulong = forma_syscall_abi::SYS_FUTEX as c_ulong;
-pub const SYS_gettid: c_ulong = forma_syscall_abi::SYS_GETTID as c_ulong;
-pub const SYS_thread_exit: c_ulong = forma_syscall_abi::SYS_THREAD_EXIT as c_ulong;
+pub const SYS_signal_create: c_ulong = crate::forma_abi::SYS_SIGNAL_CREATE as c_ulong;
+pub const SYS_signal_post: c_ulong = crate::forma_abi::SYS_SIGNAL_POST as c_ulong;
+pub const SYS_signal_wait: c_ulong = crate::forma_abi::SYS_SIGNAL_WAIT as c_ulong;
+pub const SYS_signal_trywait: c_ulong = crate::forma_abi::SYS_SIGNAL_TRYWAIT as c_ulong;
+pub const SYS_cap_close: c_ulong = crate::forma_abi::SYS_CAP_CLOSE as c_ulong;
+pub const SYS_dsm_lookup: c_ulong = crate::forma_abi::SYS_DSM_LOOKUP as c_ulong;
+pub const SYS_dsm_attach: c_ulong = crate::forma_abi::SYS_DSM_ATTACH as c_ulong;
+pub const SYS_driver_register: c_ulong = crate::forma_abi::SYS_DSM_DRIVER_REGISTER as c_ulong;
+pub const SYS_driver_heartbeat: c_ulong = crate::forma_abi::SYS_DSM_DRIVER_HEARTBEAT as c_ulong;
+pub const SYS_driver_set_state: c_ulong = crate::forma_abi::SYS_DSM_SET_STATE as c_ulong;
+pub const SYS_pty_alloc: c_ulong = crate::forma_abi::SYS_PTY_ALLOC as c_ulong;
+pub const SYS_pty_query: c_ulong = crate::forma_abi::SYS_PTY_QUERY as c_ulong;
+pub const SYS_pty_open_slave: c_ulong = crate::forma_abi::SYS_PTY_OPEN_SLAVE as c_ulong;
+pub const SYS_console_write: c_ulong = crate::forma_abi::SYS_CONSOLE_WRITE as c_ulong;
+pub const SYS_devlist: c_ulong = crate::forma_abi::SYS_DSM_DEVLIST as c_ulong;
+pub const SYS_events: c_ulong = crate::forma_abi::SYS_DSM_EVENTS as c_ulong;
+pub const SYS_hb_age: c_ulong = crate::forma_abi::SYS_DSM_HB_AGE as c_ulong;
+pub const SYS_swapout: c_ulong = crate::forma_abi::SYS_SWAPOUT as c_ulong;
+pub const SYS_system_write: c_ulong = crate::forma_abi::SYS_SYSTEM_WRITE as c_ulong;
+pub const SYS_tty_col: c_ulong = crate::forma_abi::SYS_TTY_COL as c_ulong;
+pub const SYS_shm_create: c_ulong = crate::forma_abi::SYS_DSM_SHM_CREATE as c_ulong;
+pub const SYS_svc_register: c_ulong = crate::forma_abi::SYS_DSM_SVC_REGISTER as c_ulong;
+pub const SYS_svc_query: c_ulong = crate::forma_abi::SYS_DSM_SVC_QUERY as c_ulong;
+pub const SYS_ptrace: c_ulong = crate::forma_abi::SYS_PTRACE as c_ulong;
+pub const SYS_sched_getparam: c_ulong = crate::forma_abi::SYS_SCHED_GETPARAM as c_ulong;
+pub const SYS_sched_setscheduler: c_ulong = crate::forma_abi::SYS_SCHED_SETSCHEDULER as c_ulong;
+pub const SYS_sched_getscheduler: c_ulong = crate::forma_abi::SYS_SCHED_GETSCHEDULER as c_ulong;
+pub const SYS_port_create: c_ulong = crate::forma_abi::SYS_PORT_CREATE as c_ulong;
+pub const SYS_port_send: c_ulong = crate::forma_abi::SYS_PORT_SEND as c_ulong;
+pub const SYS_port_recv: c_ulong = crate::forma_abi::SYS_PORT_RECV as c_ulong;
+pub const SYS_port_tryrecv: c_ulong = crate::forma_abi::SYS_PORT_TRYRECV as c_ulong;
+pub const SYS_port_setopt: c_ulong = crate::forma_abi::SYS_PORT_SETOPT as c_ulong;
+pub const SYS_port_accept: c_ulong = crate::forma_abi::SYS_PORT_ACCEPT as c_ulong;
+pub const SYS_port_poll: c_ulong = crate::forma_abi::SYS_PORT_POLL as c_ulong;
+pub const SYS_shm_create_ipc: c_ulong = crate::forma_abi::SYS_SHM_CREATE as c_ulong;
+pub const SYS_shm_map: c_ulong = crate::forma_abi::SYS_SHM_MAP as c_ulong;
+pub const SYS_shm_unmap: c_ulong = crate::forma_abi::SYS_SHM_UNMAP as c_ulong;
+pub const SYS_shm_get_attrs: c_ulong = crate::forma_abi::SYS_SHM_GET_ATTRS as c_ulong;
+pub const SYS_shm_create_ex: c_ulong = crate::forma_abi::SYS_SHM_CREATE_EX as c_ulong;
+pub const SYS_shm_attrs_ex: c_ulong = crate::forma_abi::SYS_SHM_GET_ATTRS_EX as c_ulong;
+pub const SYS_ns_create: c_ulong = crate::forma_abi::SYS_NS_CREATE as c_ulong;
+pub const SYS_ns_register: c_ulong = crate::forma_abi::SYS_NS_REGISTER as c_ulong;
+pub const SYS_ns_lookup: c_ulong = crate::forma_abi::SYS_NS_LOOKUP as c_ulong;
+pub const SYS_ns_list: c_ulong = crate::forma_abi::SYS_NS_LIST as c_ulong;
+pub const SYS_ns_unregister: c_ulong = crate::forma_abi::SYS_NS_UNREGISTER as c_ulong;
+pub const SYS_ns_register_n: c_ulong = crate::forma_abi::SYS_NS_REGISTER_NAMED as c_ulong;
+pub const SYS_ns_lookup_in: c_ulong = crate::forma_abi::SYS_NS_LOOKUP_IN as c_ulong;
+pub const SYS_cap_clone: c_ulong = crate::forma_abi::SYS_CAP_CLONE as c_ulong;
+pub const SYS_cap_get_type: c_ulong = crate::forma_abi::SYS_CAP_GET_TYPE as c_ulong;
+pub const SYS_cap_clone_r: c_ulong = crate::forma_abi::SYS_CAP_CLONE_RIGHTS as c_ulong;
+pub const SYS_clock_gettime: c_ulong = crate::forma_abi::SYS_CLOCK_GETTIME as c_ulong;
+pub const SYS_timerfd_create: c_ulong = crate::forma_abi::SYS_TIMERFD_CREATE as c_ulong;
+pub const SYS_timerfd_settime: c_ulong = crate::forma_abi::SYS_TIMERFD_SETTIME as c_ulong;
+pub const SYS_timerfd_gettime: c_ulong = crate::forma_abi::SYS_TIMERFD_GETTIME as c_ulong;
+pub const SYS_nanosleep: c_ulong = crate::forma_abi::SYS_NANOSLEEP as c_ulong;
+pub const SYS_sigaction: c_ulong = crate::forma_abi::SYS_SIGACTION as c_ulong;
+pub const SYS_sigreturn: c_ulong = crate::forma_abi::SYS_SIGRETURN as c_ulong;
+pub const SYS_sigprocmask: c_ulong = crate::forma_abi::SYS_SIGPROCMASK as c_ulong;
+pub const SYS_sigrestorer: c_ulong = crate::forma_abi::SYS_SIGRESTORER as c_ulong;
+pub const SYS_getrlimit: c_ulong = crate::forma_abi::SYS_GETRLIMIT as c_ulong;
+pub const SYS_getrandom: c_ulong = crate::forma_abi::SYS_GETRANDOM as c_ulong;
+pub const SYS_sysconf: c_ulong = crate::forma_abi::SYS_SYSCONF as c_ulong;
+pub const SYS_sched_yield: c_ulong = crate::forma_abi::SYS_SCHED_YIELD as c_ulong;
+pub const SYS_fcntl: c_ulong = crate::forma_abi::SYS_FCNTL as c_ulong;
+pub const SYS_arch_prctl: c_ulong = crate::forma_abi::SYS_ARCH_PRCTL as c_ulong;
+pub const SYS_getdents64: c_ulong = crate::forma_abi::SYS_GETDENTS64 as c_ulong;
+pub const SYS_set_tid_address: c_ulong = crate::forma_abi::SYS_SET_TID_ADDRESS as c_ulong;
+pub const SYS_reboot: c_ulong = crate::forma_abi::SYS_REBOOT as c_ulong;
+pub const SYS_clone: c_ulong = crate::forma_abi::SYS_CLONE as c_ulong;
+pub const SYS_prlimit64: c_ulong = crate::forma_abi::SYS_PRLIMIT64 as c_ulong;
+pub const SYS_access: c_ulong = crate::forma_abi::SYS_ACCESS as c_ulong;
+pub const SYS_umask: c_ulong = crate::forma_abi::SYS_UMASK as c_ulong;
+pub const SYS_futex: c_ulong = crate::forma_abi::SYS_FUTEX as c_ulong;
+pub const SYS_gettid: c_ulong = crate::forma_abi::SYS_GETTID as c_ulong;
+pub const SYS_thread_exit: c_ulong = crate::forma_abi::SYS_THREAD_EXIT as c_ulong;
 
 pub const TIMER_ABSTIME: c_int = 1;
-pub const SYS_setuid: c_ulong = forma_syscall_abi::SYS_SETUID as c_ulong;
-pub const SYS_setpgid: c_ulong = forma_syscall_abi::SYS_SETPGID as c_ulong;
-pub const SYS_getpgrp: c_ulong = forma_syscall_abi::SYS_GETPGRP as c_ulong;
-pub const SYS_setsid: c_ulong = forma_syscall_abi::SYS_SETSID as c_ulong;
-pub const SYS_getpgid: c_ulong = forma_syscall_abi::SYS_GETPGID as c_ulong;
-pub const SYS_getsid: c_ulong = forma_syscall_abi::SYS_GETSID as c_ulong;
-pub const SYS_tcgetpgrp: c_ulong = forma_syscall_abi::SYS_TCGETPGRP as c_ulong;
-pub const SYS_tcsetpgrp: c_ulong = forma_syscall_abi::SYS_TCSETPGRP as c_ulong;
-pub const SYS_setgid: c_ulong = forma_syscall_abi::SYS_SETGID as c_ulong;
-pub const SYS_fstatat: c_ulong = forma_syscall_abi::SYS_FSTATAT as c_ulong;
-pub const SYS_openat: c_ulong = forma_syscall_abi::SYS_OPENAT as c_ulong;
-pub const SYS_mkdirat: c_ulong = forma_syscall_abi::SYS_MKDIRAT as c_ulong;
-pub const SYS_unlinkat: c_ulong = forma_syscall_abi::SYS_UNLINKAT as c_ulong;
-pub const SYS_renameat: c_ulong = forma_syscall_abi::SYS_RENAMEAT as c_ulong;
-pub const SYS_fchdir: c_ulong = forma_syscall_abi::SYS_FCHDIR as c_ulong;
-pub const SYS_symlink: c_ulong = forma_syscall_abi::SYS_SYMLINK as c_ulong;
-pub const SYS_link: c_ulong = forma_syscall_abi::SYS_LINK as c_ulong;
-pub const SYS_readlink: c_ulong = forma_syscall_abi::SYS_READLINK as c_ulong;
-pub const SYS_getenv: c_ulong = forma_syscall_abi::SYS_GETENV as c_ulong;
-pub const SYS_setenv: c_ulong = forma_syscall_abi::SYS_SETENV as c_ulong;
-pub const SYS_unsetenv: c_ulong = forma_syscall_abi::SYS_UNSETENV as c_ulong;
-pub const SYS_brk: c_ulong = forma_syscall_abi::SYS_BRK as c_ulong;
-pub const SYS_msync: c_ulong = forma_syscall_abi::SYS_MSYNC as c_ulong;
-pub const SYS_utimensat: c_ulong = forma_syscall_abi::SYS_UTIMENSAT as c_ulong;
-pub const SYS_futimens: c_ulong = forma_syscall_abi::SYS_FUTIMENS as c_ulong;
+pub const SYS_setuid: c_ulong = crate::forma_abi::SYS_SETUID as c_ulong;
+pub const SYS_setpgid: c_ulong = crate::forma_abi::SYS_SETPGID as c_ulong;
+pub const SYS_getpgrp: c_ulong = crate::forma_abi::SYS_GETPGRP as c_ulong;
+pub const SYS_setsid: c_ulong = crate::forma_abi::SYS_SETSID as c_ulong;
+pub const SYS_getpgid: c_ulong = crate::forma_abi::SYS_GETPGID as c_ulong;
+pub const SYS_getsid: c_ulong = crate::forma_abi::SYS_GETSID as c_ulong;
+pub const SYS_tcgetpgrp: c_ulong = crate::forma_abi::SYS_TCGETPGRP as c_ulong;
+pub const SYS_tcsetpgrp: c_ulong = crate::forma_abi::SYS_TCSETPGRP as c_ulong;
+pub const SYS_setgid: c_ulong = crate::forma_abi::SYS_SETGID as c_ulong;
+pub const SYS_fstatat: c_ulong = crate::forma_abi::SYS_FSTATAT as c_ulong;
+pub const SYS_openat: c_ulong = crate::forma_abi::SYS_OPENAT as c_ulong;
+pub const SYS_mkdirat: c_ulong = crate::forma_abi::SYS_MKDIRAT as c_ulong;
+pub const SYS_unlinkat: c_ulong = crate::forma_abi::SYS_UNLINKAT as c_ulong;
+pub const SYS_renameat: c_ulong = crate::forma_abi::SYS_RENAMEAT as c_ulong;
+pub const SYS_fchdir: c_ulong = crate::forma_abi::SYS_FCHDIR as c_ulong;
+pub const SYS_symlink: c_ulong = crate::forma_abi::SYS_SYMLINK as c_ulong;
+pub const SYS_link: c_ulong = crate::forma_abi::SYS_LINK as c_ulong;
+pub const SYS_readlink: c_ulong = crate::forma_abi::SYS_READLINK as c_ulong;
+pub const SYS_getenv: c_ulong = crate::forma_abi::SYS_GETENV as c_ulong;
+pub const SYS_setenv: c_ulong = crate::forma_abi::SYS_SETENV as c_ulong;
+pub const SYS_unsetenv: c_ulong = crate::forma_abi::SYS_UNSETENV as c_ulong;
+pub const SYS_brk: c_ulong = crate::forma_abi::SYS_BRK as c_ulong;
+pub const SYS_msync: c_ulong = crate::forma_abi::SYS_MSYNC as c_ulong;
+pub const SYS_utimensat: c_ulong = crate::forma_abi::SYS_UTIMENSAT as c_ulong;
+pub const SYS_futimens: c_ulong = crate::forma_abi::SYS_FUTIMENS as c_ulong;
 
 // Cross-check the public userspace ABI against the canonical kernel table.
 // Keep these assertions here until all generated bindings consume the table
@@ -249,8 +249,8 @@ const _: () = {
     assert!(SYS_fstatat == 282);
     assert!(SYS_utimensat == 398);
     assert!(SYS_futimens == 399);
-    assert!(SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_ulong);
-    assert!(SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_ulong);
+    assert!(SYS_lseek == crate::forma_abi::SYS_LSEEK as c_ulong);
+    assert!(SYS_sysconf == crate::forma_abi::SYS_SYSCONF as c_ulong);
 };
 
 // -- open(2) flags --
@@ -726,6 +726,8 @@ pub struct dirent64 {
 impl_copy_clone!(dirent64);
 
 #[repr(C)]
+// 10-field BSD-style layout; must stay in sync with userspace/libc/src/forma/mod.rs
+// (user programs compile against libc's passwd).
 pub struct passwd {
     pub pw_name: *mut c_char,
     pub pw_passwd: *mut c_char,
@@ -734,6 +736,9 @@ pub struct passwd {
     pub pw_gecos: *mut c_char,
     pub pw_dir: *mut c_char,
     pub pw_shell: *mut c_char,
+    pub pw_class: *mut c_char,
+    pub pw_change: time_t,
+    pub pw_expire: time_t,
 }
 impl_copy_clone!(passwd);
 

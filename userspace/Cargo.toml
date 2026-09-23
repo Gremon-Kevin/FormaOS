@@ -48,7 +48,7 @@ resolver = "2"
 
 # libsystem 是独立 workspace（no_std + 独立 target + 自管 profile），
 # 程序通过 path 依赖跨 workspace 引用它
-exclude = ["libsystem", "libc", "uutils-runner"]
+exclude = ["libsystem", "libc"]
 
 [profile.release]
 panic = "abort"

@@ -1,3 +1,6 @@
+// SYNC NOTE: this file is byte-identical to the twin copy in
+// userspace/{libc,libsystem}/src/. macro_rules!/include! cannot be shared
+// across crates, so both copies must be updated together on every change.
 /// A macro for defining #[cfg] if-else statements.
 ///
 /// This is similar to the `if/elif` C preprocessor macro by allowing definition
