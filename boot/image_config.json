@@ -1,482 +1,527 @@
 {
- "version": 2,
- "variables": {
-  "ROOT_UID": "0",
-  "USER_UID": "1000",
-  "SHELL": "/System/bin/sh",
-  "PATH": "/Apps/system/coreutils:/System/bin",
-  "ROOT_HOME": "/Users/root",
-  "USER_HOME": "/Users/user1"
- },
- "directories": [
-  {
-   "path": "/System",
-   "mode": "0755",
-   "readonly": true
-   },
-  {
-   "path": "/System/bin",
-   "mode": "0755"
-  },
-  {
-   "path": "/System/lib",
-   "mode": "0755"
-  },
-  {
-      "path": "/State/cache",
-   "mode": "0755"
-  },
-  {
-   "path": "/State/temp",
-   "mode": "1777"
-  },
-  {
-   "path": "/Config",
-   "mode": "0755"
-  },
-  {
-   "path": "/Config/accounts",
-   "mode": "0755"
-  },
-  {
-   "path": "/Config/system",
-   "mode": "0755"
-  },
-  {
-   "path": "/State",
-   "mode": "0755"
-  },
-  {
-   "path": "/State/Run",
-   "mode": "0755"
-  },
-  {
-   "path": "/State/Logs",
-   "mode": "0755"
-  },
-  {
-   "path": "/Apps",
-   "mode": "0777"
-  },
-  {
-   "path": "/Apps/system",
-   "mode": "0755"
-  },
-  {
-   "path": "/Apps/user",
-   "mode": "0777"
-  },
-  {
-   "path": "/Users",
-   "mode": "0755"
-  },
-  {
-   "path": "/Users/root",
-   "mode": "0700"
-  },
-  {
-   "path": "/Users/user1",
-   "mode": "0700"
-  },
-  {
-   "path": "/Volumes",
-   "mode": "0755"
-  }
- ],
- "fixed_files": [
-  {
-   "path": "/Config/system/filesystem.conf",
-   "mode": "0644",
-   "content": "case_sensitive=false\n"
-  },
-  {
-   "path": "/Config/accounts/passwd",
-   "mode": "0644",
-   "content": "root:root:${ROOT_UID}:${ROOT_UID}:root:${ROOT_HOME}:${SHELL}\nuser1:user1:${USER_UID}:${USER_UID}:user1:${USER_HOME}:${SHELL}\n"
-  },
-  {
-   "path": "/Config/accounts/group",
-   "mode": "0644",
-   "content": "root:x:${ROOT_UID}:root\nusers:x:${USER_UID}:user1\n"
-  },
-  {
-   "path": "/System/etc/services.conf",
-   "mode": "0644",
-   "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand 鈥?sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\ndevmgr    /System/bin/devmgr     true\nkeybdmgr  /System/bin/keybdmgr   true\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0\n# devfstest 涓?/dev /sys 杞彂娴嬭瘯绋嬪簭, 寮€鏈鸿緭鍑烘贩鍏?console 骞叉壈鐧诲綍;\n# 闇€楠岃瘉鏃舵墜鍔ㄨ繍琛?/Apps/system/coreutils/devfstest\n"
-  }
- ],
- "programs": {
-  "target_dir": "/System/bin",
-  "mode": "0755",
-  "list": [
-   {
-    "name": "devmgr",
-    "required": true,
-    "build_target": "dynamic",
-     "source_path": "userspace/target/x86_64-forma-dynamic/release/devmgr"
-   },
-   {
-    "name": "init",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/init"
-   },
-   {
-    "name": "login",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/login"
-   },
-   {
-    "name": "sh",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/sh"
-   },
-   {
-    "name": "sysmgr",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/sysmgr"
-   },
-   {
-    "name": "drvdemo",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/drvdemo"
-   },
-   {
-    "name": "keybdmgr",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/keybdmgr"
-   },
-   {
-    "name": "fpstress",
-    "required": false,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/fpstress"
-   },
-   {
-    "name": "tty",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/tty"
-   },
-   {
-    "name": "ptytest",
-    "required": false,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/ptytest"
-   },
-   {
-    "name": "sleep",
-    "required": false,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/sleep"
-   },
-   {
-    "name": "killtest",
-    "required": false,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/killtest"
-   },
-   {
-    "name": "coreutils-test",
-    "required": true,
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/coreutils-test"
-   }
-  ]
- },
- "tools": {
-  "target_dir": "/Apps/system/coreutils",
-  "mode": "0755",
-  "build_target": "dynamic",
-  "list": [
-   {
-    "name": "ls",
-    "build_target": "uutils"
-   },
-   {
-    "name": "cat",
-    "build_target": "uutils"
-   },
-   {
-    "name": "touch",
-    "build_target": "uutils"
-   },
-   "ps",
-   "schedprobe",
-   "swapstress",
-   {
-    "name": "edit",
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/edit"
-   },
-   "hello",
-   {
-    "name": "echo",
-    "build_target": "uutils"
-   },
-   "forktest",
-   "sigtest",
-   "isotest",
-   {
-    "name": "cp",
-    "build_target": "uutils"
-   },
-   {
-    "name": "mv",
-    "build_target": "uutils"
-   },
-   {
-    "name": "rm",
-    "build_target": "uutils"
-   },
-   {
-    "name": "head",
-    "build_target": "uutils"
-   },
-   {
-    "name": "tail",
-    "build_target": "uutils"
-   },
-   {
-    "name": "wc",
-    "build_target": "uutils"
-   },
-   {
-    "name": "sort",
-    "build_target": "uutils"
-   },
-   {
-    "name": "uniq",
-    "build_target": "uutils"
-   },
-   {
-    "name": "cut",
-    "build_target": "uutils"
-   },
-   {
-    "name": "kill",
-    "build_target": "uutils"
-   },
-   {
-    "name": "sleep",
-    "build_target": "uutils"
-   },
-   {
-    "name": "uname",
-    "build_target": "uutils"
-   },
-   {
-    "name": "date",
-    "build_target": "uutils"
-   },
-   {
-    "name": "df",
-    "build_target": "uutils"
-   },
-   {
-    "name": "du",
-    "build_target": "uutils"
-   },
-   "stdtest",
-   "aslrprobe",
-   {
-    "name": "stdhello",
-    "build_target": "dynamic",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/stdhello"
-   },
-   "stdthread",
-   "schedstress",
-   "timerfdtest",
-   "lockstress",
-   "pagestress",
-   "ptracestress",
-   "shmstress",
-   "rtstress",
-   {
-    "name": "dynprog",
-    "build_target": "dynamic",
-    "source_path": "userspace/dynprog/target/x86_64-forma-dynamic/release/dynprog"
-   },
-   {
-    "name": "dynerror",
-    "build_target": "dynamic",
-    "source_path": "userspace/dynerror/target/x86_64-forma-dynamic/release/dynerror"
-   },
-   {
-    "name": "dynlargeimage",
-    "build_target": "dynamic",
-    "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargeimage"
-   },
-   {
-    "name": "dynlargesymbols",
-    "build_target": "dynamic",
-    "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargesymbols"
-   },
-   "ringstress",
-   "ipctest",
-   "dsm_list",
-   "devfstest",
-   "ptystress",
-   "symtest"
-  ]
- },
- "libraries": {
-  "target_dir": "/System/lib",
-  "mode": "0644",
-  "build_target": "dynamic",
-  "list": [
-   {
-    "name": "dynlinker.so",
-    "source_path": "userspace/target/x86_64-forma-dynamic/release/dynlinker"
-   },
-   {
-    "name": "libsystem.so",
-    "source_path": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so"
-   },
-   {
-    "name": "libdynprobe.so",
-    "source_path": "userspace/dynlib/target/x86_64-forma-dynamic/release/libdynprobe.so"
-   },
-   {
-    "name": "liblazycaller.so",
-    "source_path": "userspace/lazycaller/target/x86_64-forma-dynamic/release/liblazycaller.so"
-   },
-   {
-    "name": "libtlsprobe.so",
-    "source_path": "userspace/tlsprobe/target/x86_64-forma-dynamic/release/libtlsprobe.so"
-   },
-   {
-    "name": "libweakprobe.so",
-    "source_path": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so"
-   },
-   {
-    "name": "libstrongprobe.so",
-    "source_path": "userspace/strongprobe/target/x86_64-forma-dynamic/release/libstrongprobe.so"
-   },
-   {
-    "name": "liblargeimage.so",
-    "source_path": "userspace/largeimage/target/x86_64-forma-dynamic/release/liblargeimage.so"
-   },
-   {
-    "name": "liblargesymbols.so",
-    "source_path": "userspace/largesymbols/target/x86_64-forma-dynamic/release/liblargesymbols.so"
-   }
-  ]
- },
- "build": {
-  "targets": {
-   "legacy": {
-    "artifact_dir": "userspace/target/forma-std-clean/x86_64-forma/release"
-   },
-   "uutils": {
-    "target_spec": "userspace/x86_64-forma-dynamic.json",
-    "cargo_target_dir": "third_party/uutils-coreutils/target/forma-dynamic",
-    "artifact_dir": "third_party/uutils-coreutils/target/forma-dynamic/x86_64-forma-dynamic/release"
-   },
-   "dynamic": {
-    "target_spec": "userspace/x86_64-forma-dynamic.json",
-    "artifact_dir": "userspace/target/x86_64-forma-dynamic/release"
-   }
-  },
-  "dynamic_projects": [
-   {
-    "cwd": "userspace/dynlib"
-   },
-   {
-    "cwd": "userspace/libsystem",
-    "env": {
-     "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=forma_memcpy -C link-arg=--export-dynamic-symbol=forma_memmove -C link-arg=--export-dynamic-symbol=forma_memset -C link-arg=--export-dynamic-symbol=forma_udivti3 -C link-arg=--export-dynamic-symbol=forma_umodti3 -C link-arg=--export-dynamic-symbol=forma_floatuntidf -C link-arg=--export-dynamic-symbol=forma_powidf2 -C link-arg=--export-dynamic-symbol=forma_floor_export -C link-arg=--export-dynamic-symbol=forma_ceil_export -C link-arg=--export-dynamic-symbol=forma_trunc_export -C link-arg=--export-dynamic-symbol=forma_round_export -C link-arg=--export-dynamic-symbol=forma_truncf_export -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
+    "version": 2,
+    "variables": {
+        "ROOT_UID": "0",
+        "USER_UID": "1000",
+        "SHELL": "/System/bin/sh",
+        "PATH": "/Apps/system/coreutils:/System/bin",
+        "ROOT_HOME": "/Users/root",
+        "USER_HOME": "/Users/user1"
     },
-    "post_build": {
-      "artifact": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so",
-      "export_symbols": [
-       {"from": "forma_memcpy", "to": "memcpy"},
-       {"from": "forma_memmove", "to": "memmove"},
-       {"from": "forma_memset", "to": "memset"},
-       {"from": "forma_udivti3", "to": "__udivti3"},
-       {"from": "forma_umodti3", "to": "__umodti3"},
-       {"from": "forma_floatuntidf", "to": "__floatuntidf"},
-       {"from": "forma_powidf2", "to": "__powidf2"},
-       {"from": "forma_floor_export", "to": "floor"},
-       {"from": "forma_ceil_export", "to": "ceil"},
-       {"from": "forma_trunc_export", "to": "trunc"},
-       {"from": "forma_round_export", "to": "round"},
-       {"from": "forma_truncf_export", "to": "truncf"},
-       {"from": "__rust_alloc", "to": "__rust_alloc"},
-       {"from": "__rust_alloc_zeroed", "to": "__rust_alloc_zeroed"},
-       {"from": "__rust_dealloc", "to": "__rust_dealloc"},
-       {"from": "__rust_realloc", "to": "__rust_realloc"}
-      ]
-    }
-   },
-   {
-    "cwd": "userspace/lazycaller",
-    "env": {
-     "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
-     "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps"
-    }
-   },
-   {
-    "cwd": "userspace/tlsprobe"
-   },
-   {
-    "cwd": "userspace/weakprobe",
-    "post_build": {
-     "artifact": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so",
-     "weaken_symbol": "binding_value"
-    }
-   },
-   {
-    "cwd": "userspace/strongprobe"
-   },
-   {
-    "cwd": "userspace/largeimage"
-   },
-   {
-    "cwd": "userspace/largesymbols"
-   },
-   {
-    "cwd": "userspace",
-    "manifest": "userspace/dynlinker/Cargo.toml",
-    "env": {
-     "RUSTFLAGS_APPEND": "--cfg curve25519_dalek_backend=\"serial\" --cfg curve25519_dalek_bits=\"64\" --cfg feature=\"precomputed-tables\" --cfg f16_enabled"
-    }
-   },
-   {
-    "cwd": "userspace/dynprog",
-    "env": {
-     "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
-     "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
-     "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
-    }
-   },
-   {
-    "cwd": "userspace/dynerror",
-    "env": {
-     "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
-     "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
-    }
-   },
-   {
-    "cwd": "userspace/dynlarge",
-    "env": {
-     "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
-     "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled -C codegen-units=1"
-    }
-   },
-   {
-    "cwd": "userspace/coreutils-test",
-    "build_std": true,
-    "env": {
-     "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
-    }
-   }
-  ]
- },
- "directory_copies": []
+    "directories": [
+        {
+            "path": "/System",
+            "mode": "0755",
+            "readonly": true
+        },
+        {
+            "path": "/System/bin",
+            "mode": "0755"
+        },
+        {
+            "path": "/System/lib",
+            "mode": "0755"
+        },
+        {
+            "path": "/State/cache",
+            "mode": "0755"
+        },
+        {
+            "path": "/State/temp",
+            "mode": "1777"
+        },
+        {
+            "path": "/Config",
+            "mode": "0755"
+        },
+        {
+            "path": "/Config/accounts",
+            "mode": "0755"
+        },
+        {
+            "path": "/Config/system",
+            "mode": "0755"
+        },
+        {
+            "path": "/State",
+            "mode": "0755"
+        },
+        {
+            "path": "/State/Run",
+            "mode": "0755"
+        },
+        {
+            "path": "/State/Logs",
+            "mode": "0755"
+        },
+        {
+            "path": "/Apps",
+            "mode": "0777"
+        },
+        {
+            "path": "/Apps/system",
+            "mode": "0755"
+        },
+        {
+            "path": "/Apps/user",
+            "mode": "0777"
+        },
+        {
+            "path": "/Users",
+            "mode": "0755"
+        },
+        {
+            "path": "/Users/root",
+            "mode": "0700"
+        },
+        {
+            "path": "/Users/user1",
+            "mode": "0700"
+        },
+        {
+            "path": "/Volumes",
+            "mode": "0755"
+        }
+    ],
+    "fixed_files": [
+        {
+            "path": "/Config/system/filesystem.conf",
+            "mode": "0644",
+            "content": "case_sensitive=false\n"
+        },
+        {
+            "path": "/Config/accounts/passwd",
+            "mode": "0644",
+            "content": "root:root:${ROOT_UID}:${ROOT_UID}:root:${ROOT_HOME}:${SHELL}\nuser1:user1:${USER_UID}:${USER_UID}:user1:${USER_HOME}:${SHELL}\n"
+        },
+        {
+            "path": "/Config/accounts/group",
+            "mode": "0644",
+            "content": "root:x:${ROOT_UID}:root\nusers:x:${USER_UID}:user1\n"
+        },
+        {
+            "path": "/System/etc/services.conf",
+            "mode": "0644",
+            "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand 鈥?sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\ndevmgr    /System/bin/devmgr     true\nkeybdmgr  /System/bin/keybdmgr   true\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0\n# devfstest 涓?/dev /sys 杞彂娴嬭瘯绋嬪簭, 寮€鏈鸿緭鍑烘贩鍏?console 骞叉壈鐧诲綍;\n# 闇€楠岃瘉鏃舵墜鍔ㄨ繍琛?/Apps/system/coreutils/devfstest\n"
+        }
+    ],
+    "programs": {
+        "target_dir": "/System/bin",
+        "mode": "0755",
+        "list": [
+            {
+                "name": "devmgr",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/devmgr"
+            },
+            {
+                "name": "init",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/init"
+            },
+            {
+                "name": "login",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/login"
+            },
+            {
+                "name": "sh",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/sh"
+            },
+            {
+                "name": "sysmgr",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/sysmgr"
+            },
+            {
+                "name": "drvdemo",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/drvdemo"
+            },
+            {
+                "name": "keybdmgr",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/keybdmgr"
+            },
+            {
+                "name": "fpstress",
+                "required": false,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/fpstress"
+            },
+            {
+                "name": "tty",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/tty"
+            },
+            {
+                "name": "ptytest",
+                "required": false,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/ptytest"
+            },
+            {
+                "name": "sleep",
+                "required": false,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/sleep"
+            },
+            {
+                "name": "killtest",
+                "required": false,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/killtest"
+            },
+            {
+                "name": "coreutils-test",
+                "required": true,
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/coreutils-test"
+            }
+        ]
+    },
+    "tools": {
+        "target_dir": "/Apps/system/coreutils",
+        "mode": "0755",
+        "build_target": "dynamic",
+        "list": [
+            {
+                "name": "ls",
+                "build_target": "uutils"
+            },
+            {
+                "name": "cat",
+                "build_target": "uutils"
+            },
+            {
+                "name": "touch",
+                "build_target": "uutils"
+            },
+            "ps",
+            "schedprobe",
+            "swapstress",
+            {
+                "name": "edit",
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/edit"
+            },
+            "hello",
+            {
+                "name": "echo",
+                "build_target": "uutils"
+            },
+            "forktest",
+            "sigtest",
+            "isotest",
+            {
+                "name": "cp",
+                "build_target": "uutils"
+            },
+            {
+                "name": "mv",
+                "build_target": "uutils"
+            },
+            {
+                "name": "rm",
+                "build_target": "uutils"
+            },
+            {
+                "name": "head",
+                "build_target": "uutils"
+            },
+            {
+                "name": "tail",
+                "build_target": "uutils"
+            },
+            {
+                "name": "wc",
+                "build_target": "uutils"
+            },
+            {
+                "name": "sort",
+                "build_target": "uutils"
+            },
+            {
+                "name": "uniq",
+                "build_target": "uutils"
+            },
+            {
+                "name": "cut",
+                "build_target": "uutils"
+            },
+            {
+                "name": "kill",
+                "build_target": "uutils"
+            },
+            {
+                "name": "sleep",
+                "build_target": "uutils"
+            },
+            {
+                "name": "uname",
+                "build_target": "uutils"
+            },
+            {
+                "name": "date",
+                "build_target": "uutils"
+            },
+            {
+                "name": "df",
+                "build_target": "uutils"
+            },
+            {
+                "name": "du",
+                "build_target": "uutils"
+            },
+            "stdtest",
+            "aslrprobe",
+            {
+                "name": "stdhello",
+                "build_target": "dynamic",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/stdhello"
+            },
+            "stdthread",
+            "schedstress",
+            "timerfdtest",
+            "lockstress",
+            "pagestress",
+            "ptracestress",
+            "shmstress",
+            "rtstress",
+            {
+                "name": "dynprog",
+                "build_target": "dynamic",
+                "source_path": "userspace/dynprog/target/x86_64-forma-dynamic/release/dynprog"
+            },
+            {
+                "name": "dynerror",
+                "build_target": "dynamic",
+                "source_path": "userspace/dynerror/target/x86_64-forma-dynamic/release/dynerror"
+            },
+            {
+                "name": "dynlargeimage",
+                "build_target": "dynamic",
+                "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargeimage"
+            },
+            {
+                "name": "dynlargesymbols",
+                "build_target": "dynamic",
+                "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargesymbols"
+            },
+            "ringstress",
+            "ipctest",
+            "dsm_list",
+            "devfstest",
+            "ptystress",
+            "symtest"
+        ]
+    },
+    "libraries": {
+        "target_dir": "/System/lib",
+        "mode": "0644",
+        "build_target": "dynamic",
+        "list": [
+            {
+                "name": "dynlinker.so",
+                "source_path": "userspace/target/x86_64-forma-dynamic/release/dynlinker"
+            },
+            {
+                "name": "libsystem.so",
+                "source_path": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so"
+            },
+            {
+                "name": "libdynprobe.so",
+                "source_path": "userspace/dynlib/target/x86_64-forma-dynamic/release/libdynprobe.so"
+            },
+            {
+                "name": "liblazycaller.so",
+                "source_path": "userspace/lazycaller/target/x86_64-forma-dynamic/release/liblazycaller.so"
+            },
+            {
+                "name": "libtlsprobe.so",
+                "source_path": "userspace/tlsprobe/target/x86_64-forma-dynamic/release/libtlsprobe.so"
+            },
+            {
+                "name": "libweakprobe.so",
+                "source_path": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so"
+            },
+            {
+                "name": "libstrongprobe.so",
+                "source_path": "userspace/strongprobe/target/x86_64-forma-dynamic/release/libstrongprobe.so"
+            },
+            {
+                "name": "liblargeimage.so",
+                "source_path": "userspace/largeimage/target/x86_64-forma-dynamic/release/liblargeimage.so"
+            },
+            {
+                "name": "liblargesymbols.so",
+                "source_path": "userspace/largesymbols/target/x86_64-forma-dynamic/release/liblargesymbols.so"
+            }
+        ]
+    },
+    "build": {
+        "targets": {
+            "uutils": {
+                "target_spec": "userspace/x86_64-forma-dynamic.json",
+                "cargo_target_dir": "third_party/uutils-coreutils/target/forma-dynamic",
+                "artifact_dir": "third_party/uutils-coreutils/target/forma-dynamic/x86_64-forma-dynamic/release"
+            },
+            "dynamic": {
+                "target_spec": "userspace/x86_64-forma-dynamic.json",
+                "artifact_dir": "userspace/target/x86_64-forma-dynamic/release"
+            }
+        },
+        "dynamic_projects": [
+            {
+                "cwd": "userspace/dynlib"
+            },
+            {
+                "cwd": "userspace/libsystem",
+                "env": {
+                    "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=forma_memcpy -C link-arg=--export-dynamic-symbol=forma_memmove -C link-arg=--export-dynamic-symbol=forma_memset -C link-arg=--export-dynamic-symbol=forma_udivti3 -C link-arg=--export-dynamic-symbol=forma_umodti3 -C link-arg=--export-dynamic-symbol=forma_floatuntidf -C link-arg=--export-dynamic-symbol=forma_powidf2 -C link-arg=--export-dynamic-symbol=forma_floor_export -C link-arg=--export-dynamic-symbol=forma_ceil_export -C link-arg=--export-dynamic-symbol=forma_trunc_export -C link-arg=--export-dynamic-symbol=forma_round_export -C link-arg=--export-dynamic-symbol=forma_truncf_export -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
+                },
+                "post_build": {
+                    "artifact": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so",
+                    "export_symbols": [
+                        {
+                            "from": "forma_memcpy",
+                            "to": "memcpy"
+                        },
+                        {
+                            "from": "forma_memmove",
+                            "to": "memmove"
+                        },
+                        {
+                            "from": "forma_memset",
+                            "to": "memset"
+                        },
+                        {
+                            "from": "forma_udivti3",
+                            "to": "__udivti3"
+                        },
+                        {
+                            "from": "forma_umodti3",
+                            "to": "__umodti3"
+                        },
+                        {
+                            "from": "forma_floatuntidf",
+                            "to": "__floatuntidf"
+                        },
+                        {
+                            "from": "forma_powidf2",
+                            "to": "__powidf2"
+                        },
+                        {
+                            "from": "forma_floor_export",
+                            "to": "floor"
+                        },
+                        {
+                            "from": "forma_ceil_export",
+                            "to": "ceil"
+                        },
+                        {
+                            "from": "forma_trunc_export",
+                            "to": "trunc"
+                        },
+                        {
+                            "from": "forma_round_export",
+                            "to": "round"
+                        },
+                        {
+                            "from": "forma_truncf_export",
+                            "to": "truncf"
+                        },
+                        {
+                            "from": "__rust_alloc",
+                            "to": "__rust_alloc"
+                        },
+                        {
+                            "from": "__rust_alloc_zeroed",
+                            "to": "__rust_alloc_zeroed"
+                        },
+                        {
+                            "from": "__rust_dealloc",
+                            "to": "__rust_dealloc"
+                        },
+                        {
+                            "from": "__rust_realloc",
+                            "to": "__rust_realloc"
+                        }
+                    ]
+                }
+            },
+            {
+                "cwd": "userspace/lazycaller",
+                "env": {
+                    "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
+                    "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps"
+                }
+            },
+            {
+                "cwd": "userspace/tlsprobe"
+            },
+            {
+                "cwd": "userspace/weakprobe",
+                "post_build": {
+                    "artifact": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so",
+                    "weaken_symbol": "binding_value"
+                }
+            },
+            {
+                "cwd": "userspace/strongprobe"
+            },
+            {
+                "cwd": "userspace/largeimage"
+            },
+            {
+                "cwd": "userspace/largesymbols"
+            },
+            {
+                "cwd": "userspace",
+                "manifest": "userspace/dynlinker/Cargo.toml",
+                "env": {
+                    "RUSTFLAGS_APPEND": "--cfg curve25519_dalek_backend=\"serial\" --cfg curve25519_dalek_bits=\"64\" --cfg feature=\"precomputed-tables\" --cfg f16_enabled"
+                }
+            },
+            {
+                "cwd": "userspace/dynprog",
+                "env": {
+                    "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
+                    "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+                    "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
+                }
+            },
+            {
+                "cwd": "userspace/dynerror",
+                "env": {
+                    "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+                    "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
+                }
+            },
+            {
+                "cwd": "userspace/dynlarge",
+                "env": {
+                    "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+                    "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled -C codegen-units=1"
+                }
+            },
+            {
+                "cwd": "userspace/coreutils-test",
+                "build_std": true,
+                "env": {
+                    "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
+                }
+            }
+        ]
+    },
+    "directory_copies": []
 }

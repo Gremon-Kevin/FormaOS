@@ -59,7 +59,6 @@ const TEST_MANIFEST = readJson(path.join(ROOT, 'boot', 'test_manifest.json'));
 // Keep build-std artifacts separate from the legacy target cache. Cargo does
 // not always invalidate a patched libc inside the build-std dependency graph.
 const DYNAMIC_BUILD = IMAGE_CONFIG.build.targets.dynamic;
-const UUTILS_DIR = path.join(ROOT, 'userspace', 'uutils-runner');
 const UUTILS_BUILD = IMAGE_CONFIG.build.targets.uutils;
 const UUTILS_TARGET_DIR = path.join(ROOT, UUTILS_BUILD.cargo_target_dir);
 const UUTILS_BIN_DIR = path.join(ROOT, UUTILS_BUILD.artifact_dir);
@@ -82,7 +81,7 @@ if (process.platform === 'win32' && /windows-msvc$/i.test(RUSTUP_TOOLCHAIN)) {
         `or set FORMA_RUSTUP_TOOLCHAIN to another *-windows-gnu toolchain`,
     );
 }
-const LEGACY_BUILD_STD_ARGS = [
+const DYNAMIC_BUILD_STD_ARGS = [
     '--target', DYNAMIC_TGT,
     '-Zbuild-std=core,alloc,compiler_builtins',
     '-Zbuild-std-features=compiler-builtins-mem',
@@ -121,7 +120,7 @@ function declaredEntries(section) {
         name: entryName(entry),
         buildTarget: typeof entry === 'object' && entry.build_target
             ? entry.build_target
-            : IMAGE_CONFIG[section]?.build_target || 'legacy',
+            : IMAGE_CONFIG[section]?.build_target,
         sourcePath: typeof entry === 'object' ? entry.source_path : null,
     }));
 }
@@ -235,20 +234,20 @@ function buildUserspace({ skipUutils = false } = {}) {
         ...UUTILS_COMMANDS,
         ...DYNAMIC_PACKAGES,
         'forma-std-app',
-        // workspace 闂備礁鎲￠崝鏇㈠箠閹邦兘�?std 婵犵數鍋炲娆擃敄閸儲鍎婃い鏍ㄧ矌閻瑩鎮楅敐搴濈敖缁炬澘绉归弻銊モ槈濡厧鈪靛┑鐐碘拡娴滎亪鐛澶婄闁告劘灏欏Ο浣圭箾鐎涙鐪伴柛娑卞幐閹稿懘�?
+        // forma-std-app 聚合 forma-std 工作区构建入口；futextest / ipctest 为 std 层回归程序。
         'futextest', 'ipctest',
     ];
     sh('cargo', [
         'build', '--release', '--workspace',
         ...legacyExcludes.flatMap(name => ['--exclude', name]),
-        ...LEGACY_BUILD_STD_ARGS,
+        ...DYNAMIC_BUILD_STD_ARGS,
     ], {
         cwd: USER_DIR,
-        // dalek 4.1.3 缂傚倷鐒︾粙鎴λ囬幎钘夌劦妞ゆ垶瀵чˇ椋庣磼閸洦妫戦柟绉嗗洤鍐€闁挎柨澧介幉鍧楁⒑閸濆嫬鈧绔熼崱妯绘珷?stable 濠电偞鍨堕幐鍝ョ矓閹绢喖瑙﹂悗锝庡厴閸嬫捇宕烽鐕佷户缂備浇浜﹢婕礶rspace 缂傚倸鍊烽懗鍫曞窗瀹ュ洨鍗氶柟缁㈠枟閸?1.97.0�?
+        // dalek 4.1.3 在 stable 下需要固定工具链，统一用 1.97.0 构建。
         env: {
             ...process.env,
             RUSTUP_TOOLCHAIN: '1.97.0-x86_64-unknown-linux-gnu',
-            // dalek 4.1.3 闂備線娼荤拹鐔煎礉韫囨稑鍚规繝濠傛噳閸嬫挾鎲撮崟顓犲彎缂?target �?simd 闂備礁鎲￠懝鎯归悜绛嬫晜妞ゆ帊鑳堕埢鏃傗偓骞垮劚閹冲海鎷嬮弻銉︾厽闁靛繆鏅濋崢婊呯磼鏉堛劎绠撴い鏇秮瀹曨偊宕熼銈呭�?serial 闂備礁鎲￠懝鎯归悜绛嬫晜妞ゆ帒瀚�?
+        // dalek 4.1.3 的 target feature 检测会误选 simd 后端，这里强制 serial 并显式开启相关 cfg。
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
@@ -302,7 +301,6 @@ function buildUutils() {
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
             FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
-            FORMA_LIBC_DIR: path.join(ROOT, 'userspace', 'libc', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -332,12 +330,11 @@ function buildFormaStdPackages(packages) {
             ...process.env,
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
-            // std/build.rs 闂備線娼荤拹鐔煎礉瀹ュ拑鑰垮ù鍏兼綑閸戠娀鏌涢弴銊ヤ簽缂佹唻绠戦埥澶愬箻閹颁礁鍓紓浣诡殔椤︾敻鐛鍫▉濡炪們鍨洪崹鍧楀极瀹ュ拋娼板┑鐘垫た_ENV_ARCH 闂傚倸鍊稿ú鐘诲磻閹剧粯鐓欓梻鍫熶緱閸庡繐鈹戦瑙勬珖�?
+            // std/build.rs 依据 STD_ENV_ARCH 生成架构相关代码，须与 build-std 目标一致。
             STD_ENV_ARCH: 'x86_64',
             FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
-            FORMA_LIBC_DIR: path.join(ROOT, 'userspace', 'libc', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
-            // build-std �?std 闂備礁鎲￠崝鏇㈠箠鎼达絿�?backtrace闂備焦瀵х粙鎺楁偤閻烆柀ktrace_in_libstd 闂傚鍋勫ú銈夊箠濮椻偓婵＄绠涘☉妯哄挤闂佽鍨庨崨顖ｆ敤濠电偟顥愰崑鎰叏閹绢喖鐭楅柛鈩冪⊕閺?
-            // 闂備礁鎲￠悢顒傜不閹达箑�?gimli 缂傚倷鐒﹂〃鎰不閹达絻浜归柛褎顨呯粈宀勬煛瀹ュ骸澧伴柣鏂挎噽閳ь剙鐏氬妯尖偓姘煎灦閿濈偤鏁冮崒姘鳖吋闂佽鍎崇壕顓犲鐠囨祴妲堥柟鎯х摠閻撱儳绱掗幍浣规珕缂佸顦濂稿川椤撶姴甯?object/addr2line闂備焦瀵х粙鎴濐熆閸嶇吵 build.rs 闂備線娼荤拹鐔煎礉瀹ュ鏁嗘繝闈涱儏閸戠娀鏌涢弴銊ヤ簽缂佹唻绠戦埥澶愬箻閹颁礁鍓紓浣诡殔椤︾敻鐛鍫▉濡炪們鍨洪崹鍧楀极瀹ュ棗绶為柛顐ｈ壘娴?
+            // build-std：std 启用 backtrace_in_libstd。
+            // gimli/object/addr2line 等 unwind 依赖经补丁源解析，避免 build.rs 现场重编。
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked'
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked',
@@ -360,7 +357,7 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     if (legacy.length > 0) {
         console.log(`==> [2/3] Build selected userspace packages: ${legacy.join(', ')}...`);
     }
-    const args = ['build', '--release', ...LEGACY_BUILD_STD_ARGS];
+    const args = ['build', '--release', ...DYNAMIC_BUILD_STD_ARGS];
     for (const name of legacy) args.push('-p', name);
     if (legacy.length > 0) {
         sh('cargo', args, {
@@ -489,23 +486,6 @@ function weakenElfDynamicSymbol(file, symbolName) {
         }
     }
     throw new BuildError(`dynamic symbol not found: ${symbolName} in ${file}`);
-}
-
-function packDiskLegacy() {
-    console.log('==> [3/3] 闂備胶鎳撻悘姘跺箰閸濄儮�?disk.img...');
-    const args = ['boot/mk_redoxfs_disk.js'];
-    for (const entry of PACKAGED_PROGRAMS) {
-        const artifactDir = IMAGE_CONFIG.build?.targets?.[entry.buildTarget]?.artifact_dir;
-        const output = artifactDir ? path.join(ROOT, artifactDir) : null;
-        if (!output) throw new Error(`No artifact directory for build target ${entry.buildTarget}`);
-        const bin = entry.buildTarget === 'uutils'
-            ? findUutilsBinary()
-            : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
-        if (bin && fs.existsSync(bin)) { args.push('--' + entry.name, path.relative(ROOT, bin)); }
-        else { console.warn(`   (闂佽崵濮撮幖顐︽偪閸モ晜宕查柛鎰典簽绾句粙鏌涘┑鍡楊仴濞存粌銈搁弻锝夊Ω閵夈儺浼€闂佽桨闄嶉崐婵嬬嵁鐎ｎ偒妲归幖瀛樕戦悡鐘绘�? ${entry.name})`); }
-    }
-    args.push('-o', 'disk.img');
-    sh('node', args, { cwd: ROOT });
 }
 
 // LTO can retain #[export_name] functions in .dynsym while marking them
@@ -747,19 +727,16 @@ function removeTargetDirectories(root) {
 }
 
 function doClean() {
-    console.log('==> 婵犵數鍋為幐鎼佸箠閹版澘绠栧┑鐘叉搐缁€鍌炴煏婵炵偓娅呴柛鏂诲劦閺屾稑鈻庡Ο铏逛桓闂侀潻绲块…鍫ヮ敋濞嗘劖濮滃ù鐓庮嚟瀹曟粓姊虹紒妯镐粶闁哄懏鐟х划顓犱沪閻偄婀遍埀顒婄秵閸樻儳危缁嬪簱妲堥柟鎯х－閹界姵淇婇悙鎻掆偓鍨嚕椤掑嫬鐐婇柨鏃傜摂�?..');
+    console.log('==> 清理构建产物...');
 
     // Cargo may create independent target directories for the kernel,
     // bootloader, userspace crates, uutils and the bundled filesystem tool.
     // Discover them instead of maintaining a list that will silently age.
     removeTargetDirectories(ROOT);
-    for (const prefix of [
-        path.join(USER_DIR, 'target-std-fresh'),
-        path.join(ROOT, 'boot', 'redoxfs-win', 'target-std-fresh'),
-    ]) {
-        if (!fs.existsSync(path.dirname(prefix))) continue;
-        for (const name of fs.readdirSync(path.dirname(prefix))) {
-            if (name.startsWith(path.basename(prefix))) rmrf(path.join(path.dirname(prefix), name));
+    const freshPrefix = path.join(USER_DIR, 'target-std-fresh');
+    if (fs.existsSync(path.dirname(freshPrefix))) {
+        for (const name of fs.readdirSync(path.dirname(freshPrefix))) {
+            if (name.startsWith(path.basename(freshPrefix))) rmrf(path.join(path.dirname(freshPrefix), name));
         }
     }
 
@@ -767,8 +744,6 @@ function doClean() {
     // checked-in boot scripts are intentionally outside this list.
     for (const file of [
         DISK,
-        path.join(ROOT, 'hdd.img'),
-        path.join(ROOT, 'nr.bin'),
         path.join(UEFI_DIR, 'qemu.log'),
     ]) removeFileIfPresent(file);
     rmrf(path.join(UEFI_DIR, 'esp'));
@@ -783,7 +758,7 @@ function doClean() {
             if (/^_pm_.*\.bin$/.test(name)) removeFileIfPresent(path.join(bootDir, name));
         }
     }
-    console.log('==> 瀹夎�?boot 闀滃儚...');
+    console.log('==> 清理 boot 临时镜像...');
 }
 
 process.on('uncaughtException', error => {
