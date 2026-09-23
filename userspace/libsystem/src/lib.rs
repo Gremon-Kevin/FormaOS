@@ -231,25 +231,64 @@ unsafe fn heap_unlock() {
 // mapping a fresh block first when the current one is exhausted. Caller holds
 // HEAP_LOCK. Block bases and cell strides are 16-aligned so the payload (base
 // + HEADER_SIZE) is always 16-aligned.
+//
+// A cell may never straddle a page boundary: free()/realloc() classify a
+// pointer as foreign when its offset within a page is < HEADER_SIZE, and a
+// straddling cell would place a payload in the first HEADER_SIZE bytes of
+// the next page — free() would silently leak it and realloc() would return
+// NULL (observed as "memory allocation of 832 bytes failed" in ls once its
+// allocation pattern hit such an offset).
 unsafe fn arena_cell(cap: usize) -> *mut u8 {
     let heap = &mut *HEAP.0.get();
+    let page = PAGE_SIZE;
     let cell = HEADER_SIZE + cap;
     let cursor = heap.cursor;
-    let base = if cursor == 0 || cursor.checked_add(cell).map_or(true, |next| next > heap.end) {
-        let want = ARENA_BLOCK.max(cell + PAGE_SIZE);
-        let mapped =
-            syscall6_raw(SYS_MMAP, 0, want as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0)
-                as usize;
-        if (mapped as isize) < 0 || mapped == 0 {
-            return core::ptr::null_mut();
-        }
-        heap.cursor = mapped + cell;
-        heap.end = mapped + want;
-        mapped
-    } else {
-        heap.cursor = cursor + cell;
-        cursor
-    };
+    let (base, new_cursor, new_end) =
+        if cursor == 0 || cursor.checked_add(cell).map_or(true, |next| next > heap.end) {
+            let want = ARENA_BLOCK.max(cell + page);
+            let mapped = syscall6_raw(
+                SYS_MMAP,
+                0,
+                want as u64,
+                3, /*RW*/
+                MAP_ANONYMOUS_SYS,
+                (-1i64) as u64,
+                0,
+            ) as usize;
+            if (mapped as isize) < 0 || mapped == 0 {
+                return core::ptr::null_mut();
+            }
+            (mapped, mapped + cell, mapped + want)
+        } else {
+            // Advance past a page boundary when the cell would straddle one;
+            // if the skipped remainder no longer fits in the block, map a
+            // fresh one instead.
+            if cursor % page + cell > page {
+                let aligned = (cursor + page) & !(page - 1);
+                if aligned.checked_add(cell).map_or(true, |next| next > heap.end) {
+                    let want = ARENA_BLOCK.max(cell + page);
+                    let mapped = syscall6_raw(
+                        SYS_MMAP,
+                        0,
+                        want as u64,
+                        3, /*RW*/
+                        MAP_ANONYMOUS_SYS,
+                        (-1i64) as u64,
+                        0,
+                    ) as usize;
+                    if (mapped as isize) < 0 || mapped == 0 {
+                        return core::ptr::null_mut();
+                    }
+                    (mapped, mapped + cell, mapped + want)
+                } else {
+                    (aligned, aligned + cell, heap.end)
+                }
+            } else {
+                (cursor, cursor + cell, heap.end)
+            }
+        };
+    heap.cursor = new_cursor;
+    heap.end = new_end;
     let payload = base + HEADER_SIZE;
     let header = (payload - HEADER_SIZE) as *mut BlockHeader;
     *header = BlockHeader {
@@ -293,10 +332,14 @@ unsafe fn allocate_large(size: usize, alignment: usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
     let requested = size.max(1);
+    // One extra page when the alignment exceeds the page size: the aligned
+    // payload would otherwise land at page offset 0 and be classified as a
+    // foreign pointer by free()/realloc() (offset < HEADER_SIZE).
     let total = match HEADER_SIZE
         .checked_add(requested)
         .and_then(|value| value.checked_add(alignment - 1))
         .and_then(|value| align_up(value, PAGE_SIZE))
+        .and_then(|value| value.checked_add(if alignment > PAGE_SIZE { PAGE_SIZE } else { 0 }))
     {
         Some(value) => value,
         None => return core::ptr::null_mut(),
@@ -307,10 +350,13 @@ unsafe fn allocate_large(size: usize, alignment: usize) -> *mut u8 {
     if (mapping as isize) < 0 || mapping.is_null() {
         return core::ptr::null_mut();
     }
-    let payload = match align_up(mapping as usize + HEADER_SIZE, alignment) {
+    let mut payload = match align_up(mapping as usize + HEADER_SIZE, alignment) {
         Some(value) => value,
         None => return core::ptr::null_mut(),
     };
+    if payload % PAGE_SIZE < HEADER_SIZE {
+        payload += PAGE_SIZE;
+    }
     let header = (payload - HEADER_SIZE) as *mut BlockHeader;
     *header = BlockHeader {
         magic: MAGIC_LARGE,
