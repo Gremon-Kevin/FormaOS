@@ -555,12 +555,15 @@ impl VfsFileSystem for RedoxFs {
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let mut node = resolve(tx, path)?;
                 if node.data().is_dir() {
                     return Err(sys_error(FsError::IsDir));
                 }
                 invalidate_file_cache_node(node.id() as u64);
-                tx.write_node(node.ptr(), offset, data, 0, 0)
+                let n = tx.write_node(node.ptr(), offset, data, 0, 0)?;
+                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
+                tx.sync_tree(node)?;
+                Ok(n)
             })
             .map_err(fs_error)
         })
@@ -569,9 +572,12 @@ impl VfsFileSystem for RedoxFs {
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let mut node = resolve(tx, path)?;
                 invalidate_file_cache_node(node.id() as u64);
-                tx.write_node(node.ptr(), node.data().size(), data, 0, 0)
+                let n = tx.write_node(node.ptr(), node.data().size(), data, 0, 0)?;
+                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
+                tx.sync_tree(node)?;
+                Ok(n)
             })
             .map_err(fs_error)
         })
@@ -580,9 +586,12 @@ impl VfsFileSystem for RedoxFs {
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let mut node = resolve(tx, path)?;
                 invalidate_file_cache_node(node.id() as u64);
-                tx.truncate_node(node.ptr(), len, 0, 0)
+                tx.truncate_node(node.ptr(), len, 0, 0)?;
+                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
+                tx.sync_tree(node)?;
+                Ok(())
             })
             .map_err(fs_error)
         })

@@ -106,7 +106,7 @@
    不写磁盘 swap；回收/换入延迟远低于块设备 IO，是"无 swap 存储"
    前提下的性能最优路径。压缩池容量上限、压缩算法（LZ4 类）、
    页迁移路径与 OOM 压力等级（见 SYSTEM-HARDENING.md）联动。
-5. **POSIX 兼容层位置**：用户态（forma-libc），内核保持自定义 ABI
+5. **POSIX 兼容层位置**：用户态（userspace/libc），内核保持自定义 ABI
    （syscall 编号、ptrace 语义自定）；libc 负责翻译成 POSIX 表面。
 
 ## 5. 当前阶段范围（不含 GUI）

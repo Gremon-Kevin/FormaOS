@@ -135,7 +135,7 @@ Free ────▶ OPEN ────────────────▶ CL
 ### 2.4 /dev 语义（P5：VFS 彻底无 /dev）
 
 * 内核 VFS **不存在 /dev 概念**（`FsBackend::Dev` 已删除）；`/dev` 路径仅存在于 POSIX 兼容层。
-* forma-libc `open()`/`openat()` 拦截 `/dev/pts/N`（`parse_pts_path`：纯十进制 + 越界拒绝），
+* libc crate 的 `open()`/`openat()` 拦截 `/dev/pts/N`（`parse_pts_path`：纯十进制 + 越界拒绝），
   翻译为 **SYS_PTY_OPEN_SLAVE(372)** → 内核 `pty_slave_open`；其余 `/dev/*` 由兼容层转发 devmgr。
 * 上锁（TIOCSPTLCK，unlockpt 前）→ 372 返回 EACCES（libc 映射 -1/errno）；越界/空槽 → ENOENT。
 * 非 POSIX 原生程序直接调用 `forma_pty_alloc(370)`/`forma_pty_open_slave(372)` 等原语，不经 /dev。
@@ -222,7 +222,7 @@ tty 进程
 
 * 迁移后 kbd 模块保留为调试后备，不进构建。
 
-## 6. POSIX 兼容层（forma-libc 增补）
+## 6. POSIX 兼容层（userspace/libc 增补）
 
 
 
@@ -299,10 +299,10 @@ services.conf 追加：
 > - 待办（P3 起）：多 pty IPC、崩溃恢复、安全回归、降权；P4 看门狗长跑。
 >
 > **P2 已完成（2026-09-13 本地构建 + 串口直验，`_verify_p2.py`）**：
-> - **termios ioctl 生效**：内核 `pty.rs` 增加 60B termios 状态（与 forma-libc termios 同构，兼容层零映射）+ winsize + fg_pid；sys_ioctl 新增 TCGETS(0x5401)/TCSETS(0x5402)/TIOCSWINSZ(0x5414)/TIOCGPGRP(0x540F)，TIOCGWINSZ 改读槽位（默认 80x25）；TCSETS 非法 flag 位由内核 sanitize（§8.3 白名单）。
+> - **termios ioctl 生效**：内核 `pty.rs` 增加 60B termios 状态（与 libc crate termios 同构，兼容层零映射）+ winsize + fg_pid；sys_ioctl 新增 TCGETS(0x5401)/TCSETS(0x5402)/TIOCSWINSZ(0x5414)/TIOCGPGRP(0x540F)，TIOCGWINSZ 改读槽位（默认 80x25）；TCSETS 非法 flag 位由内核 sanitize（§8.3 白名单）。
 > - **信号字符杀前台 pid**：slave open 时内核记录 fg_pid（login exec sh 后 pid 不变）；tty 进程 Signal 事件 → TIOCGPGRP 取前台 pid → kill（^C→SIGINT、^\\→SIGQUIT；^Z 无作业控制仅回显，P3 引入 fg/bg）。**串口验证：^C 后前台 shell 以 code=130（128+SIGINT）退出，sysmgr 自动重启 login，系统可重新登录**。
 > - **raw 模式**：libtty 控制字符可配（cc 来自内核 termios c_cc）；tty 进程每键处理前 TCGETS 同步 ECHO/ICANON/ISIG/cc——tcsetattr 改动立即生效（人类输入频率一次 ioctl 可忽略）。
-> - **POSIX 兼容层**：forma-libc `tcgetattr`/`tcsetattr` 真实现（ioctl + 60B 同构结构）+ TCGETS/TCSETS/TCSETSW/TCSETSF/TIOCGPGRP/TIOCGWINSZ 常量。
+> - **POSIX 兼容层**：libc crate 的 `tcgetattr`/`tcsetattr` 真实现（ioctl + 60B 同构结构）+ TCGETS/TCSETS/TCSETSW/TCSETSF/TIOCGPGRP/TIOCGWINSZ 常量。
 > - 降权（tty 专用 uid）留 P3：v1 单用户全 root，涉及内核 kill 权限模型（会话内可 kill），随 P3 进程组一并做。
 
 | 阶段            | 验证                                                                                 | 判据                                       |
