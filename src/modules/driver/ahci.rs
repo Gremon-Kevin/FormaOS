@@ -651,27 +651,48 @@ pub fn init() -> Result<(), ()> {
                 None => { crate::idt::serial_line("[AHCI] no ident"); return Err(()); }
             };
             crate::idt::serial_line("[AHCI] ident begin");
-            if issue_and_wait(
-                &mut controller,
-                0xEC,
-                0,
-                0,
-                vmm::phys_win(identify),
-                512,
-                false,
-            ).is_err() {
-                return Err(());
+            // QEMU ICH9 occasionally completes the first command with a clean
+            // task file but never DMA'd the data (buffer stays zero). Runtime
+            // reads recover through the request-pool retry; bootstrap IDENT
+            // must do the same or the whole root mount fails intermittently.
+            let mut ident_ok = false;
+            for attempt in 0..3u32 {
+                let issued = issue_and_wait(
+                    &mut controller,
+                    0xEC,
+                    0,
+                    0,
+                    vmm::phys_win(identify),
+                    512,
+                    false,
+                );
+                let sectors = if issued.is_ok() {
+                    let words =
+                        core::slice::from_raw_parts(vmm::phys_win(identify) as *const u16, 256);
+                    (words[100] as u64)
+                        | ((words[101] as u64) << 16)
+                        | ((words[102] as u64) << 32)
+                        | ((words[103] as u64) << 48)
+                } else {
+                    0
+                };
+                if issued.is_ok() && sectors > PARTITION_LBA {
+                    controller.sectors = sectors;
+                    ident_ok = true;
+                    break;
+                }
+                if attempt + 1 < 3 {
+                    crate::idt::serial_hex_line("[AHCI] ident retry ", attempt as u64);
+                    if !recover_port(&mut controller) {
+                        break;
+                    }
+                }
             }
-            let words = core::slice::from_raw_parts(vmm::phys_win(identify) as *const u16, 256);
-            controller.sectors = (words[100] as u64)
-                | ((words[101] as u64) << 16)
-                | ((words[102] as u64) << 32)
-                | ((words[103] as u64) << 48);
-            crate::idt::serial_hex_line("[AHCI] ident sectors=", controller.sectors);
             pmm::free_frame(identify);
-            if controller.sectors <= PARTITION_LBA {
+            if !ident_ok {
                 return Err(());
             }
+            crate::idt::serial_hex_line("[AHCI] ident sectors=", controller.sectors);
             controller.msi = enable_msi(pci);
             if !controller.msi {
                 unmask_pic_irq(pci.irq);

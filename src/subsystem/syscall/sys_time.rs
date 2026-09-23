@@ -3,28 +3,8 @@ use super::*;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
 const NSEC_PER_TICK: u64 = 10_000_000; // PIT is 100 Hz
 
-fn is_leap_year(year: u16) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
 fn realtime_seconds() -> u64 {
-    const MONTH_DAYS: [u16; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-
-    let dt = crate::time::DateTime::read();
-    let mut days = 0u64;
-    let mut year = 1970u16;
-    while year < dt.year {
-        days += if is_leap_year(year) { 366 } else { 365 };
-        year += 1;
-    }
-    for month in 1..dt.month {
-        days += MONTH_DAYS[(month - 1) as usize] as u64;
-        if month == 2 && is_leap_year(dt.year) {
-            days += 1;
-        }
-    }
-    days += dt.day.saturating_sub(1) as u64;
-    days * 86_400 + dt.hour as u64 * 3_600 + dt.minute as u64 * 60 + dt.second as u64
+    crate::time::realtime_secs()
 }
 
 pub(super) fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> i32 {

@@ -265,6 +265,35 @@ impl DateTime {
 }
 
 // -----------------------------------------------------------------------
+// Wall-clock epoch seconds (CMOS RTC → Unix time, UTC)
+// -----------------------------------------------------------------------
+fn is_leap_year(year: u16) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Unix seconds from the CMOS RTC. Used for CLOCK_REALTIME and for
+/// stamping newly created filesystem nodes.
+pub fn realtime_secs() -> u64 {
+    const MONTH_DAYS: [u16; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+    let dt = DateTime::read();
+    let mut days = 0u64;
+    let mut year = 1970u16;
+    while year < dt.year {
+        days += if is_leap_year(year) { 366 } else { 365 };
+        year += 1;
+    }
+    for month in 1..dt.month {
+        days += MONTH_DAYS[(month - 1) as usize] as u64;
+        if month == 2 && is_leap_year(dt.year) {
+            days += 1;
+        }
+    }
+    days += dt.day.saturating_sub(1) as u64;
+    days * 86_400 + dt.hour as u64 * 3_600 + dt.minute as u64 * 60 + dt.second as u64
+}
+
+// -----------------------------------------------------------------------
 // Uptime string helper
 // -----------------------------------------------------------------------
 pub fn fmt_uptime(buf: &mut [u8; 32]) -> usize {

@@ -538,18 +538,16 @@ impl VfsFileSystem for RedoxFs {
         if buf.is_empty() {
             return Ok(0);
         }
-        // RedoxFS rejects a zero-length node read even though POSIX requires
-        // EOF. Resolve metadata first so `cat` on a freshly-created file does
-        // not enter the page-cache fill transaction.
-        if let Ok(node) = self.lookup(path) {
-            if offset >= node.size {
-                return Ok(0);
-            }
-        }
         // Use the page cache for all RedoxFS reads. The cache stores file
         // data only: data writes invalidate by node id (covers hardlink
         // aliases), unlink/rename invalidate by exact path, so the cache
         // never serves stale data.
+        //
+        // No pre-read lookup here: a cached hit must stay transaction-free,
+        // and the cache fill already resolves the node inside its own tx and
+        // returns Ok(0) for offset >= size without touching read_node (the
+        // zero-length node read RedoxFS rejects), which keeps POSIX EOF
+        // semantics for `cat` on freshly-created files.
         read_at_system_cached(path, offset, buf)
     }
 
@@ -592,10 +590,13 @@ impl VfsFileSystem for RedoxFs {
 
     fn create(&self, path: &str) -> Result<(), FsError> {
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        // Stamp ctime/mtime with the RTC-derived wall clock; passing 0 left
+        // every runtime-created file at the Unix epoch ("Jan 1 1970" in ls).
+        let now = crate::time::realtime_secs();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
-                tx.create_node(parent.ptr(), name, Node::MODE_FILE | 0o644, 0, 0)
+                tx.create_node(parent.ptr(), name, Node::MODE_FILE | 0o644, now, 0)
                     .map(|_| ())
             })
             .map_err(fs_error)
@@ -618,10 +619,11 @@ impl VfsFileSystem for RedoxFs {
 
     fn mkdir(&self, path: &str) -> Result<(), FsError> {
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        let now = crate::time::realtime_secs();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
-                tx.create_node(parent.ptr(), name, Node::MODE_DIR | 0o755, 0, 0)
+                tx.create_node(parent.ptr(), name, Node::MODE_DIR | 0o755, now, 0)
                     .map(|_| ())
             })
             .map_err(fs_error)
