@@ -35,6 +35,10 @@ struct CachedFilePage {
     path: [u8; FILE_CACHE_PATH],
     page: u64,
     len: u16,
+    /// Backing RedoxFS node id (TreePtr id) stamped at fill time. Data
+    /// invalidation matches on this so hardlink aliases of the same inode
+    /// are all covered. 0 = unknown.
+    node: u64,
     data: [u8; FILE_CACHE_PAGE],
 }
 
@@ -46,6 +50,7 @@ impl CachedFilePage {
             path: [0u8; FILE_CACHE_PATH],
             page: 0,
             len: 0,
+            node: 0,
             data: [0u8; FILE_CACHE_PAGE],
         }
     }
@@ -96,12 +101,41 @@ fn cache_slot(path_hash: u64, page: u64) -> usize {
     ((path_hash ^ page.wrapping_mul(0x9e37_79b9_7f4a_7c15)) as usize) % FILE_CACHE_ENTRIES
 }
 
-fn invalidate_file_cache() {
-    // Zero out path_hash in every slot — O(entries) but cheap (no dealloc).
+/// Invalidate every cached page of one inode (all path aliases of a
+/// hardlinked file). Called from data-mutating ops; the write tx has the
+/// resolved node at hand, so this is exact and cheap (O(entries) scan).
+fn invalidate_file_cache_node(node: u64) {
+    if node == 0 {
+        return;
+    }
     // Striped: take each shard lock in turn; never hold more than one.
     for shard in FILE_CACHE.iter() {
         for slot in shard.lock().iter_mut() {
-            slot.path_hash = 0;
+            if slot.node == node {
+                slot.path_hash = 0;
+            }
+        }
+    }
+}
+
+/// Invalidate cached pages keyed by one exact path. Called from name-mapping
+/// ops (unlink/rename): the inode's data is unchanged (hardlink aliases stay
+/// valid), only the path -> content binding changed.
+fn invalidate_file_cache_path(path: &str) {
+    let path_bytes = path.as_bytes();
+    if path_bytes.len() > FILE_CACHE_PATH {
+        return;
+    }
+    let hash = file_hash(path);
+    let len = path_bytes.len();
+    for shard in FILE_CACHE.iter() {
+        for slot in shard.lock().iter_mut() {
+            if slot.path_hash == hash
+                && slot.path_len as usize == len
+                && slot.path[..len] == path_bytes[..len]
+            {
+                slot.path_hash = 0;
+            }
         }
     }
 }
@@ -267,9 +301,15 @@ fn with_fs<R>(
     f(guard.as_mut().ok_or(FsError::Io)?)
 }
 
-fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+/// Uncached read that also reports the resolved node id, so the page-cache
+/// fill can stamp entries for exact node-id invalidation later.
+fn read_at_uncached_with_node(
+    path: &str,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(u64, usize), FsError> {
     if buf.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     with_fs(|fs| {
         fs.tx(|tx| {
@@ -278,12 +318,17 @@ fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, Fs
                 return Err(sys_error(FsError::IsDir));
             }
             if offset >= node.data().size() {
-                return Ok(0);
+                return Ok((node.id() as u64, 0));
             }
-            tx.read_node(node.ptr(), offset, buf, 0, 0)
+            let n = tx.read_node(node.ptr(), offset, buf, 0, 0)?;
+            Ok((node.id() as u64, n))
         })
         .map_err(fs_error)
     })
+}
+
+fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+    read_at_uncached_with_node(path, offset, buf).map(|(_, n)| n)
 }
 /// Read directly by TreePtr id, bypassing path resolution entirely.
 /// Returns `None` if the id is 0 (uncached) so callers fall back to path lookup.
@@ -321,7 +366,7 @@ pub fn write_at_by_node_id(
     if node_id == 0 {
         return None;
     }
-    invalidate_file_cache();
+    invalidate_file_cache_node(node_id);
     let ptr = TreePtr::<Node>::new(node_id as u32);
     let r = with_fs(|fs| {
         fs.tx(|tx| tx.write_node(ptr, offset, data, 0, 0))
@@ -393,8 +438,8 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                     let mut win_guard = FILE_CACHE_WIN_BUF.lock();
                     let win_buf = &mut win_guard[..];
                     let win_off = win_base as u64 * FILE_CACHE_PAGE as u64;
-                    match read_at_uncached(path, win_off, win_buf) {
-                        Ok(n) if n > 0 => {
+                    match read_at_uncached_with_node(path, win_off, win_buf) {
+                        Ok((node, n)) if n > 0 => {
                             for wp in 0..WIN_PAGES {
                                 let src = wp * FILE_CACHE_PAGE;
                                 if src >= n {
@@ -411,6 +456,7 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                                 e.path = path_arr;
                                 e.page = pg;
                                 e.len = plen as u16;
+                                e.node = node;
                                 e.data[..plen].copy_from_slice(&win_buf[src..src + plen]);
                             }
                             let rel = (page - win_base) as usize * FILE_CACHE_PAGE;
@@ -500,20 +546,22 @@ impl VfsFileSystem for RedoxFs {
                 return Ok(0);
             }
         }
-        // Use the page cache for all RedoxFS reads.  Writes and mutable ops
-        // call invalidate_file_cache(), so the cache never serves stale data.
+        // Use the page cache for all RedoxFS reads. The cache stores file
+        // data only: data writes invalidate by node id (covers hardlink
+        // aliases), unlink/rename invalidate by exact path, so the cache
+        // never serves stale data.
         read_at_system_cached(path, offset, buf)
     }
 
 
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let node = resolve(tx, path)?;
                 if node.data().is_dir() {
                     return Err(sys_error(FsError::IsDir));
                 }
+                invalidate_file_cache_node(node.id() as u64);
                 tx.write_node(node.ptr(), offset, data, 0, 0)
             })
             .map_err(fs_error)
@@ -521,10 +569,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let node = resolve(tx, path)?;
+                invalidate_file_cache_node(node.id() as u64);
                 tx.write_node(node.ptr(), node.data().size(), data, 0, 0)
             })
             .map_err(fs_error)
@@ -532,10 +580,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let node = resolve(tx, path)?;
+                invalidate_file_cache_node(node.id() as u64);
                 tx.truncate_node(node.ptr(), len, 0, 0)
             })
             .map_err(fs_error)
@@ -543,7 +591,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn create(&self, path: &str) -> Result<(), FsError> {
-        invalidate_file_cache();
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
         with_fs(|fs| {
             fs.tx(|tx| {
@@ -556,7 +603,7 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
-        invalidate_file_cache();
+        invalidate_file_cache_path(path);
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
         with_fs(|fs| {
             fs.tx(|tx| {
@@ -570,7 +617,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn mkdir(&self, path: &str) -> Result<(), FsError> {
-        invalidate_file_cache();
         let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
         with_fs(|fs| {
             fs.tx(|tx| {
@@ -583,12 +629,12 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn rmdir(&self, path: &str) -> Result<(), FsError> {
-        invalidate_file_cache();
         self.unlink(path)
     }
 
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
-        invalidate_file_cache();
+        invalidate_file_cache_path(old);
+        invalidate_file_cache_path(new);
         let (old_parent, old_name) = parent_and_name(old).ok_or(FsError::InvalidArg)?;
         let (new_parent, new_name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
         with_fs(|fs| {
@@ -602,7 +648,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, path)?;
@@ -615,7 +660,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn set_times(&self, path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, path)?;
@@ -627,7 +671,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
-        invalidate_file_cache();
         with_fs(|fs| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, path)?;
