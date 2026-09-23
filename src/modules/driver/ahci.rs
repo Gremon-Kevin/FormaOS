@@ -708,6 +708,20 @@ pub fn init() -> Result<(), ()> {
                     ident_ok = true;
                     break;
                 }
+                // Dump what the controller actually saw. prdbc=512 means QEMU
+                // believes it transferred (so the DMA went somewhere else);
+                // a zeroed CFIS means the CPU's command-table writes never
+                // reached guest RAM; prdbc=0 with an intact table means the
+                // command was never really processed.
+                let header = (vmm::phys_win(controller.clb) as *const CmdHeader).add(0);
+                let table = vmm::phys_win(controller.ctba) as *const CmdTable;
+                let cfis0 = core::ptr::read((*table).cfis.as_ptr() as *const u32);
+                let prdt0 = &(*table).prdt[0];
+                let dba = ((*prdt0).dbau as u64) << 32 | (*prdt0).dba as u64;
+                crate::idt::serial_hex_line("[AHCI] ident prdbc=", (*header).prdbc as u64);
+                crate::idt::serial_hex_line("[AHCI] ident cfis0=", cfis0 as u64);
+                crate::idt::serial_hex_line("[AHCI] ident dba=", dba);
+                crate::idt::serial_hex_line("[AHCI] ident frame=", identify);
                 if attempt + 1 < 3 {
                     crate::idt::serial_hex_line("[AHCI] ident retry sectors=", sectors);
                     if !recover_port(&mut controller) {
