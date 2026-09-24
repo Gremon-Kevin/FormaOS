@@ -351,7 +351,19 @@ pub const TCP_QUICKACK: c_int = 12;
 // -- 闁告柣鍔嶉埀顑跨窔閹藉ジ骞掗妷顖滅glibc dlfcn.h闁挎稒鐡揟LD_DEFAULT 濞戞捁娅ｉ埞鏍矗閵夛妇鍔撮柨?-
 pub const RTLD_DEFAULT: *mut c_void = 0 as *mut c_void;
 
-// -- pidfd syscall 闁告瑥鍤栫槐妾?6_64 asm/unistd_64.h闁?-
+// -- pidfd syscall 号（x86_64 asm/unistd_64.h）--
+
+// std 的 linux-pal（forma target 复用）以弱探测形式引用以下 Linux ABI 编号：
+// 本内核未实现时 libc::syscall 返回 -ENOSYS，std 自带回退路径，因此这里
+// 只需保证常量存在且可编译。值即 Linux x86_64 编号，与 abi/syscall_numbers.rs
+// 的 BSD 谱系方案无关。
+pub const SYS_copy_file_range: c_long = 319;
+pub const SYS_pidfd_open: c_long = 434;
+pub const SYS_pidfd_send_signal: c_long = 424;
+pub const SYS_preadv: c_long = 295;
+pub const SYS_pwritev: c_long = 296;
+pub const SYS_statx: c_long = 332;
+pub const SYS_splice: c_long = 275;
 
 // -- pidfd 閻㈩垱鎮傞崳娲晬閸ф樆clude/uapi/linux/pidfd.h闁?-
 pub const PIDFD_INFO_PID: c_uint = 1 << 0;
