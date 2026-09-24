@@ -41,9 +41,8 @@ const ROOT      = __dirname;
 
 // redoxfs 闁诲氦顫夐悺鏇犱焊椤忓浂鏆伴梻浣哄帶鎼存粎绱撳杈ㄥ闁绘柨鎽滈々鐑芥煙閹咃紞婵ǜ鍔戦�?redoxfs-0.9.1-fixed 婵犵數濮嶉崟顐㈩潕闂佺粯鐗楃划鎾诲极瀹ュ應妲堟俊顖氭惈缁额參鏌ｆ惔銈庢綈閽冮亶鏌?redoxfs-ar
 // 闂備焦瀵х粙鎴︽偋韫囨稑鏋侀柕鍫濇噳�?`redoxfs-ar DISK FOLDER`闂備焦瀵х粙鎴λ囬鐐偨?mk_redoxfs_disk.js 闂備胶鎳撻悘姘跺箰閸濄儮鍋撻崹顐€跨€殿喕绮欓幃鐑藉级鐠恒劉鍋撴繝姘厱闁哄秲鍔嬮懜顏堟煃?
-process.env.REDOXFS_AR ||= path.join(
-    ROOT, 'redoxfs-0.9.1-fixed', 'target', 'x86_64-pc-windows-gnu', 'release', 'redoxfs-ar.exe',
-);
+// 不预设 REDOXFS_AR：clean 会删除 vendored target/，预设路径会变成悬空
+// ENOENT。mk_redoxfs_disk.js 的 vendoredArchiver() 会按需自动重建。
 const KERNEL_TGT = 'x86_64-unknown-none.json';
 const KERNEL_BIN = path.join(ROOT, 'target', 'x86_64-unknown-none', 'release', 'forma-os');
 const USER_DIR   = path.join(ROOT, 'userspace');
@@ -790,6 +789,10 @@ function doVerify() {
                         problems.push(`second syscall number table: ${rel}: ${line.trim()}`);
                     }
                     if (/#[\[]path\s*=\s*"[^"]*abi\//.test(line)) {
+                        // 例外：libc 是 build-std 依赖图的成员，cargo 对该图中
+                        // 经 patch 引入的依赖节点不注入 core 依赖边（forma-abi
+                        // 会 E0463），因此 libc 保留 #[path] 文件包含。
+                        if (rel.startsWith('userspace' + path.sep + 'libc')) continue;
                         problems.push(`#[path] include of abi (use the forma-abi crate): ${rel}: ${line.trim()}`);
                     }
                     if (/"rax"\)\s+\d+u64/.test(line) || /syscall\w*\(\s*\d+\s*[,)]/.test(line)) {

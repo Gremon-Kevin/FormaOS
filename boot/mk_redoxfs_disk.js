@@ -285,20 +285,6 @@ function resolveHostTool(name, envName) {
     return null;
 }
 
-function bundledWindowsArchiver() {
-    if (process.platform !== 'win32') return null;
-    const toolDir = path.join(BOOT, 'redoxfs-win');
-    const manifest = path.join(toolDir, 'Cargo.toml');
-    const target = 'x86_64-pc-windows-gnu';
-    const binary = path.join(toolDir, 'target', target, 'release', 'forma-redoxfs-ar.exe');
-    if (fs.existsSync(binary)) return binary;
-
-    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'stable-x86_64-pc-windows-gnu';
-    console.log('redoxfs-image: building bundled Windows redoxfs archiver...');
-    run('rustup', ['run', toolchain, 'cargo', 'build', '--release', '--target', target, '--manifest-path', manifest]);
-    return fs.existsSync(binary) ? binary : null;
-}
-
 // 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会递归
 // 删除仓库内所有 target/ 目录，包括本工具的构建产物）。
 function vendoredArchiver() {
@@ -375,7 +361,6 @@ function main() {
     writeSystemCache(root);
 
     const ar = resolveHostTool('redoxfs-ar', 'REDOXFS_AR')
-        || bundledWindowsArchiver()
         || vendoredArchiver();
     if (!ar) fail('missing redoxfs-ar; install the host tool, or set REDOXFS_AR/REDOXFS_DIR');
 

@@ -1,4 +1,4 @@
-// forma-libc/src/lib.rs 闂?FormaOS libc replacement
+// forma-libc/src/lib.rs — FormaOS libc replacement
 //
 // This crate provides a libc-compatible API using FormaOS syscall numbers.
 // It is named "libc" ([lib] name = "libc" in Cargo.toml) so that when the
@@ -8,12 +8,21 @@
 // Syscall numbers come from the forma-abi crate (abi/src/lib.rs, the single
 // source of truth; BSD-lineage classification — see its header).
 
-// ABI 编号来自独立 crate（阶段一收敛）。
+// ABI 编号来源：abi/src/lib.rs（forma-abi crate）。libc 是 build-std 依赖
+// 图的一部分，cargo 对 build-std 图中经 patch 引入的依赖节点不注入 core
+// 依赖边（forma-abi 会 E0463），因此这里用文件包含而非 crate 依赖；
+// libsystem/dynlib 等普通路径仍走 forma-abi crate。
+// libc 是 build-std 依赖图成员：cargo 对该图中经 patch 引入的新依赖节点
+// 不注入 core（forma-abi 会 E0463），故用 #[path] 文件包含。
+// 单一来源不变：指向 abi/src/lib.rs（forma-abi crate 本体）。
+#[path = "../../../../abi/src/lib.rs"]
+mod forma_abi;
+
 use forma_abi as forma_syscall_abi;
 
 use crate::*;
 
-// 闂佸憡鏌ｉ崝宥夊焵椤戣法绐旈柟钘夈偢楠?POSIX 闂佸憡鍨兼慨銈夊汲閻斿摜鐝堕柣妤€鐗婇～鏍煥濞戞澧曢柣銈呭閹娊骞嶉鑺ユ libsystem.so 闂佸湱绮崝鎺旀閻㈠憡鏅璺虹墐閸?
+// POSIX 兼容层委托给 libsystem.so（运行期库提供 errno/syscall 封装与补充符号）。
 mod posix_decls;
 pub use posix_decls::*;
 
@@ -1448,8 +1457,8 @@ pub fn sigdelset(set: *mut sigset_t, signum: c_int) -> c_int {
 }
 
 extern "C" {
-    /// 闂備緡鍋呭銊╁极?syscall 闂佺绻堥崕杈亹?闁哄鏅滈崝姗€銆侀幋锕€绫嶉柛鎾茬劍閺?libsystem.so 闂佸湱绮崝鎺旀閻㈢鍋撻崷顓炰户妤?
-    /// 婵?POSIX libc::syscall(num, ...) 缂備焦绋戦ˇ顕€鎮抽鐐参?
+    /// 形式 syscall：按 Linux ABI 调用号转发到 libsystem.so 间接调用。
+    /// 即 POSIX libc::syscall(num, ...) 的弱定义。
     pub fn syscall(num: c_long, ...) -> c_long;
 }
 
