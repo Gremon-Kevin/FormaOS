@@ -1,5 +1,7 @@
 // FormaOS ABI crate（forma-abi）— syscall 编号唯一来源
 #![no_std]
+
+pub mod ipc;
 //
 // no_std；内核与用户态（libsystem/dynlib）经 Cargo path 依赖引用本 crate。
 // 历史路径：abi/syscall_numbers.rs（已 crate 化，禁止再用 #[path] 包含）。

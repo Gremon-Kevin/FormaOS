@@ -22,10 +22,7 @@ use crate::vmm;
 use crate::vfs::Errno;
 
 /// 固定通道槽位（服务进程经 SYS_SVC_REGISTER 上报句柄，内核不按名查找）。
-pub const SVC_DEV: usize = 0;
-pub const SVC_SYS: usize = 1;
-pub const SVC_CTL: usize = 2;
-pub const SVC_CHANNELS: usize = 3;
+pub use forma_abi::ipc::{SVC_DEV, SVC_SYS, SVC_CTL, SVC_CHANNELS};
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 static CHAN_SHM: [AtomicU64; SVC_CHANNELS] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -85,43 +82,37 @@ fn channel_base(which: usize) -> Option<*mut u8> {
     Some(unsafe { vmm::phys_win_high(phys) })
 }
 
-pub struct SvcStat {
-    pub size: u64,
-    pub is_dir: bool,
-    pub mode: u16,
-    pub ctime: u64,
-    pub mtime: u64,
-}
+pub use forma_abi::ipc::SvcStat;
 
 // op 码
-pub const OP_EXISTS: u8 = 1;
-pub const OP_STAT: u8 = 2;
-pub const OP_READ: u8 = 3;
-pub const OP_READDIR: u8 = 4;
-pub const OP_IS_DIR: u8 = 5;
+pub use forma_abi::ipc::OP_EXISTS;
+pub use forma_abi::ipc::OP_STAT;
+pub use forma_abi::ipc::OP_READ;
+pub use forma_abi::ipc::OP_READDIR;
+pub use forma_abi::ipc::OP_IS_DIR;
 /// open 专用：一次 rpc 合并 exists+is_dir（open 内不再有多个 rpc 调用点，
 /// 避免等待重启后各调用点互相踩 LAST_HEAD 死循环）。
-pub const OP_OPEN: u8 = 6;
+pub use forma_abi::ipc::OP_OPEN;
 
-const HEADER: usize = 16;
-const SLOT: usize = 256;
-const RING_CAP: usize = (4096 - HEADER) / SLOT; // 15
-const PATH_LEN: usize = 128;
-pub const RSP_DATA_MAX: usize = 80;
+use forma_abi::ipc::HEADER;
+use forma_abi::ipc::SLOT;
+use forma_abi::ipc::RING_CAP; // 15
+use forma_abi::ipc::PATH_LEN;
+pub use forma_abi::ipc::RSP_DATA_MAX;
 
 // 槽内偏移
-const REQ_OP: usize = 0;
-const REQ_PATH: usize = 1;
-const REQ_OFF: usize = 129;
-const REQ_LEN: usize = 137;
-const RSP_ERR: usize = 139;
-const RSP_SIZE: usize = 143;
-const RSP_ISDIR: usize = 151;
-const RSP_MODE: usize = 155;
-const RSP_CTIME: usize = 157;
-const RSP_MTIME: usize = 165;
-const RSP_DLEN: usize = 173;
-const RSP_DATA: usize = 175;
+use forma_abi::ipc::REQ_OP;
+use forma_abi::ipc::REQ_PATH;
+use forma_abi::ipc::REQ_OFF;
+use forma_abi::ipc::REQ_LEN;
+use forma_abi::ipc::RSP_ERR;
+use forma_abi::ipc::RSP_SIZE;
+use forma_abi::ipc::RSP_ISDIR;
+use forma_abi::ipc::RSP_MODE;
+use forma_abi::ipc::RSP_CTIME;
+use forma_abi::ipc::RSP_MTIME;
+use forma_abi::ipc::RSP_DLEN;
+use forma_abi::ipc::RSP_DATA;
 
 /// 发起一次转发请求。
 ///
