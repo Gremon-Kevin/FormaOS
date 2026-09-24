@@ -277,21 +277,23 @@ pub const SYS_msync: c_long = forma_syscall_abi::SYS_MSYNC as c_long;
 pub const SYS_utimensat: c_long = forma_syscall_abi::SYS_UTIMENSAT as c_long;
 pub const SYS_futimens: c_long = forma_syscall_abi::SYS_FUTIMENS as c_long;
 
-const _: () = {
-    // Tripwires: libc's aliases must track abi/syscall_numbers.rs exactly.
-    // The pinned values follow the BSD-lineage scheme (see abi header).
-    assert!(SYS_read == 3);
-    assert!(SYS_write == 4);
-    assert!(SYS_open == 5);
-    assert!(SYS_close == 6);
-    assert!(SYS_chown == 16);
-    assert!(SYS_openat == 499);
-    assert!(SYS_fstatat == 493);
-    assert!(SYS_utimensat == 547);
-    assert!(SYS_futimens == 546);
-    assert!(SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_long);
-    assert!(SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_long);
-};
+// Tripwires: libc's aliases must track abi/syscall_numbers.rs exactly.
+// The pinned values follow the BSD-lineage scheme (see abi header).
+// Written as zero-sized array checks instead of assert! because this crate
+// compiles with #![no_core] under rustc-dep-of-std, where the assert! macro
+// does not exist; a false condition makes the usize subtraction underflow
+// and fails const evaluation.
+const _: [(); 0] = [(); (SYS_read == 3) as usize - 1];
+const _: [(); 0] = [(); (SYS_write == 4) as usize - 1];
+const _: [(); 0] = [(); (SYS_open == 5) as usize - 1];
+const _: [(); 0] = [(); (SYS_close == 6) as usize - 1];
+const _: [(); 0] = [(); (SYS_chown == 16) as usize - 1];
+const _: [(); 0] = [(); (SYS_openat == 499) as usize - 1];
+const _: [(); 0] = [(); (SYS_fstatat == 493) as usize - 1];
+const _: [(); 0] = [(); (SYS_utimensat == 547) as usize - 1];
+const _: [(); 0] = [(); (SYS_futimens == 546) as usize - 1];
+const _: [(); 0] = [(); (SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_long) as usize - 1];
+const _: [(); 0] = [(); (SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_long) as usize - 1];
 
 
 // -- fcntl(2) file locks --
