@@ -1,27 +1,27 @@
-// src/core/err.rs 闁?FormaOS 缂備胶鍠嶇粩鎾煥濞嗘帩鍤栭柟韬插劚閹诧繝宕抽…鎺旂P6 鐎殿喗娲栭崣鍡涙晬?//
-// 閻犱焦宕橀鎼佸储閻斿嘲鐏熼柨?//   闁瑰瓨鍔曟慨娑氭崉椤栨氨绐為梻鍫熺懇缁垶鏁嶅☉妯镐杭閻?/ 闂傚嫬绉舵?/ 閺夊牆婀遍弲顐ゆ崉椤栨氨绐為柡鍕劤缁憋繝骞庨妷銉﹀暈闁靛棗鍊规晶宥夊嫉婢跺﹤鏁堕柡宥呮啞鑶╅柛褎顨堝▓鎴︽煥濞嗘帩鍤栭柟缁樺姉閵?
-//   蹇呴』璧版湰妯″潡??report/degrade/warn锛岀姝㈡暎钀借８瀛楃涓层€傞敊璇爜闆嗕腑鏋氫妇锛?//   渚夸 ?grep銆佽剼鏈粺璁′笌鐢ㄦ埛鎬佽瘖鏂??//
-// 闁告帒妫涚悮顐ゆ嫚椤撴繄鐤呴柨?//   report(code, msg)  闁炽儲鏌￠埀?濞戞挸绉磋ぐ鏌ュ箒閵忕媭妲?/ 闁告梻鍠曢崗妯肩磽閸濆嫨浜奸柨娑欎亢椤曟氨鎹勯姘辩獮濞戞挸绉磋ぐ鏌ユ偨椤帞绀夌紒顖濆吹缁椽姊藉鍥崜闁瑰瓨鐗楃€氬棛绱掑┑鍥ㄦ儥濞达絾鍤庨埀?//   degrade(code, msg) 闁炽儲鏌￠埀?闂傚嫬绉舵鍥ㄦ媴閸℃顫犻柤铏灊缁盯宕ｉ婊勬殢闁挎稒鑹惧ú鏍焻閳ь剟宕氭０浣虹У闁煎疇妫勬慨蹇曟崉椤栨氨绐為柨娑樼墕椤?TSC闁愁偅澧綢T闁挎稑顦埀?//   warn(code, msg)    闁炽儲鏌￠埀?闂傚牏鍋犻崵褔宕ㄩ挊澶岀＝閻㈩垶娼荤槐鎵磼瑜忛悽缁樻交閹邦垼鏀介柨娑樺缁海鎷嬮弶璺ㄧЭ闁?//
-// 閺夊牊鎸搁崵顓㈡晬?//   闁告劖鐟ラ崣?dmesg 闁绘粠鍨伴懜鎵磽閹惧啿鏆遍柨娑樻耿OG_ERR / LOG_WARN / LOG_NOTICE闁挎稑顧€缁辨繈鎮?klog 婵?100ms
-//   鎵归噺鍒峰埌涓插彛锛涚敤鎴锋€佺??syslog(103) 璇诲彇銆傛牸寮忕粺涓€涓猴細
+// src/core/err.rs — FormaOS 错误降级框架（P6）。
+// 内核错误统一走本模块：report/degrade/warn，禁止散落字符串。错误码集中枚举，
+//   便于 grep、脚本统计与用户态诊断。
+// 用法：
+//   report/degrade 写入 dmesg ring（LOG_ERR/WARN/NOTICE，经 klog 每 100ms
+//   批量刷新到串口，用户态 syslog(103) 读取。格式统一：
 //     [err:<TAG>] <msg>
 
 use crate::dmesg;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-/// 闆嗕腑瀹氫箟鐨勫唴鏍搁敊璇爜銆傛柊澧炴椂蹇呴』鍚屾 tag_of()??
+/// 集中定义的内核错误码。新增时必须同步 tag_of()。
 pub enum Code {
     ClkTscCalib,
-    /// 鏃堕挓锛歍SC 鏍″噯澶辫触锛堟棤 delta / 棰戠巼寮傚父 ?
-    /// 鏃堕挓锛氭湰 ?APIC timer 涓嶅彲鐢紙鏍″噯鎴栬噦瑁呭け璐ワ??
+    /// 时钟：TSC 校准失败（无 delta / 频率异常）。
+    /// 时钟：本核 APIC timer 不可用（校准或装载失败）。
     ClkApicTimer,
-    /// 鏃堕挓锛欰PIC one-shot 涓嶅彲鐢ㄦ椂闄嶇骇 ??PIT 鍥哄 ?tick
+    /// 时钟：APIC one-shot 不可用时降级到 PIT 固定 tick。
     ClkPitFallback,
-    /// 鏃堕挓锛氬畾鏃跺櫒 ??deadline 婧㈠??/ 闈炴硶鍙傛 ??
+    /// 时钟：定时器槽 deadline 溢出 / 非法参数。
     ClkTimerInvalid,
     IrqIoapicMissing,
-    /// 濞戞搩鍘介弻鍥晬濮濅竸DT 闁?IOAPIC 闁哄绱曞ú浼存晬鐏炵瓔妯嗛悹浣稿綖閼垫垿寮婵堢憹闁告瑯鍨甸惌楣冩偨閹插绀勫ǎ鍥ㄧ箖鐎垫梹娼娆惧殑闁?
-    /// 濞戞搩鍘介弻鍥晬濞嗙硺APIC 闂佹彃绉撮悾楣冨触閹达絻鈧啰绱撻弽顐熸煠濠㈡儼绮剧憴?
+    /// 驱动：AHCI HBA 与 IOAPIC 初始化异常。
+    /// 驱动：AHCI APIC 中断投递失败。
     IrqIoapicRoute,
     /// 涓柇锛?259 灞忚斀澶辫??
     IrqPicMask,
@@ -29,31 +29,31 @@ pub enum Code {
     IrqPinBusy,
     /// SMP锛欰P 涓婄嚎瓒呮 ??
     SmpApTimeout,
-    /// SMP锛氫翰鍜屾寚瀹氫簡涓嶅瓨鍦ㄧ ?CPU
+    /// SMP：亲和或指定了不存在的 CPU。
     SmpAffinityCpu,
-    /// SMP锛氱嚎绋嬭縼绉诲け璐ワ紙鐩爣闃熷垪涓嶅彲鐢級
+    /// SMP：线程迁移失败（目标队列不可用）。
     SmpMigrate,
     /// 绾跨▼锛歝lone 澶辫 ?
     ThreadClone,
-    /// 绾跨▼锛歍LS 鍒嗛厤澶辫触
+    /// 线程：TLS 分配失败。
     TlsAlloc,
-    /// 閻庣懓顦崣蹇涙晬濞嗙爡U 濞戞挸绉甸弫顕€骞?SMEP
+    /// 安全：CPU 不支持 SMEP。
     SecSmepUnavail,
-    /// 閻庣懓顦崣蹇涙晬濞嗙爡U 濞戞挸绉甸弫顕€骞?SMAP
+    /// 安全：CPU 不支持 SMAP。
     SecSmapUnavail,
-    /// 瀹夊叏锛欳PU 涓嶆敮 ??NXE锛堥〉涓嶅彲鎵ц浣嶏??
+    /// 安全：CPU 不支持 NXE（页不可执行位）。
     SecNxUnavail,
-    /// 閻庣懓顦崣蹇涙晬濮濈晝rotect 闁衡偓鐠哄搫鐓傞梻鍫㈠仦绾爼寮堕崘顔筋€欑紓浣稿閹?
+    /// 安全：Protect 位冲突（用户可写内核页）。
     SecMprotectInvalid,
-    /// 鐎殿喖鍊搁悥鍫曟晬?DE 闂傚嫨鍊濆ù?
+    /// 驱动：IDE 通道异常。
     ExcDe,
-    /// 寮傚父锛?NM 璁惧涓嶅彲鐢紙FPU 鎯版€ф仮澶嶅紓甯歌矾寰勶 ?
+    /// 异常：NM 设备不可用（FPU 惰性恢复异常路径）。
     ExcNm,
     /// 寮傚父锛?DB 璋冭 ?
     ExcDb,
     /// 寮傚父锛?NMI 涓嶅彲灞忚斀涓??
     ExcNmi,
-    /// 寮傚父锛?BP 鏂 ?
+    /// 异常：BP 断点。
     ExcBp,
     /// 寮傚父锛?OF 婧㈠??
     ExcOf,
@@ -63,16 +63,16 @@ pub enum Code {
     ExcUd,
     /// 寮傚父锛?DF 鍙岄噸鏁呴 ??
     ExcDf,
-    /// 鐎殿喖鍊搁悥鍫曟晬?TS 闂傚牏鍋炵涵?TSS
+    /// 驱动：TS 任务段切换异常（TSS）。
     ExcTs,
     /// 寮傚父锛?NP 娈典笉瀛樺 ?
     ExcNp,
-    /// 鐎殿喖鍊搁悥鍫曟晬?SS 闁哄秴鐗婇宀勬煥濞嗘帩鍤?
+    /// 驱动：SS 栈段异常。
     ExcSs,
     ExcGp,
     /// 寮傚父锛?GP 閫氱敤淇濇姢锛堝 ?ring-3 闈炴硶璁块棶 ?
     ExcPf,
-    // 鐎殿喖鍊搁悥鍫曟晬?PF 缂傚倹妞介妴澶愭晬閸繃鍎?ring-3 濞戞挸绉磋ぐ鑼喆閿濆棛鈧晫鎷嬮崸妤侊紪闁?
+    // 驱动：PF 写监控 ring-3（用户态写监控）。
 }
 
 const fn tag_of(code: Code) -> &'static str {
@@ -111,10 +111,10 @@ const fn tag_of(code: Code) -> &'static str {
     }
 }
 
-const MAX_MSG: usize = 180; // dmesg 闁告娲樺?192B闁挎稑鐬奸弳鈧柛鎴濇惈婢х姷绱撻埀顒佹媴濞嗘挸娅?
+const MAX_MSG: usize = 180; // dmesg 单条上限 192B，扣除前缀剩余可用长度。
 
 pub fn report(code: Code, msg: &str) {
-/// 闁圭柉澹堥ˉ濠囩嵁鐠哄搫鏅搁柛?dmesg闁挎稒鐡猍err:<TAG>] <msg>`闁挎稑鐬兼鍥礆?LOG_ERR闁?/// 濞寸姾顔婄紞宥嗙▔婵犱胶鐟撻柡鍌氭搐瑜拌尙鎷崘顏呮殢闁挎稑鐗呴懙鎴﹀棘椤撴壕鍋撴担鐟扮槷闂佸じ闄嶉埀顑跨閹酣宕濋妸锔斤紞闁哄牏鍣︾槐姘舵晬鐏炵偓锟ラ柛顐㈡閸ㄥ酣鏌婂鍐ｅ亾?
+/// 降级补全：写 dmesg `[err:<TAG>] <msg>`，级别 LOG_ERR；调用方未指定级别时按 ERR 处理，保证不静默。
     emit(dmesg::LOG_ERR, code, msg);
 }
 
@@ -124,7 +124,7 @@ pub fn degrade(code: Code, msg: &str) {
 }
 
 pub fn warn(code: Code, msg: &str) {
-/// 闈炶嚧鍛借鍛婏細绾у ?LOG_NOTICE??
+/// 非致命报告：级 LOG_NOTICE。
     emit(dmesg::LOG_NOTICE, code, msg);
 }
 
@@ -151,6 +151,6 @@ fn emit(level: u8, code: Code, msg: &str) {
     p += m;
     let text = core::str::from_utf8(&buf[..p]).unwrap_or("[err] invalid");
     dmesg::log(level, text);
-    // dmesg ring锛坰yslog 103 鍙锛? 涓插彛鍚屾鐩村啓锛氶敊??闄嶇骇浣庨锛屽繀椤诲疄鏃?    // 鍙锛屼笉渚濊??tick 寮傛 ?drain锛堝紓甯?杩涚▼缁堟涓婁笅鏂囬 ??tick 鏃跺簭涓嶅彲闈狅級 ??
+    // dmesg ring（syslog 103 可读）的串口同步直写：错误/降级低频时必须实时可见，不依赖 tick 异步 drain（异常/进程终止上下文可能 tick 时序不可靠）。
     crate::idt::serial_line(text);
 }

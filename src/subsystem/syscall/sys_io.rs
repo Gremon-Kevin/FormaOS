@@ -2,6 +2,7 @@
 //   wake_stdin_readers / init_stdio / clone_fd_table / free_fds / pipe / dup / dup2
 
 use super::*;
+use crate::ipc_port;
 
 /// Called from IRQ1 (keyboard) handler: wake every thread that is Blocked
 /// waiting for stdin input so it can retry sys_read.
@@ -70,8 +71,8 @@ fn cap_dup(obj: &CapObject) {
                 let _ = vfs::dup(*vfd as usize);
             }
         }
-        CapObject::PipeRead(idx) => pipe::pipe_add_reader(*idx as u32),
-        CapObject::PipeWrite(idx) => pipe::pipe_add_writer(*idx as u32),
+        CapObject::PortRecv(id) => crate::ipc_port::port_recv_addref(*id),
+        CapObject::PortSend(id) => crate::ipc_port::port_send_addref(*id),
         CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(*idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(*idx as usize),
         _ => {}
@@ -90,8 +91,8 @@ fn cap_close(obj: &CapObject) {
                 let _ = vfs::close(*vfd as usize);
             }
         }
-        CapObject::PipeRead(idx) => pipe::pipe_close_read(*idx as u32),
-        CapObject::PipeWrite(idx) => pipe::pipe_close_write(*idx as u32),
+        CapObject::PortRecv(id) => crate::ipc_port::port_close_recv(*id),
+        CapObject::PortSend(id) => crate::ipc_port::port_close_send(*id),
         CapObject::PtyMaster(idx) => crate::pty::pty_close_master(*idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_close_slave(*idx as usize),
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(*idx as usize),
@@ -136,16 +137,23 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
     if check_user_ptr(pipefd_ptr, 8).is_err() {
         return EFAULT;
     }
-    let idx = match pipe::pipe_create() {
-        Ok(i) => i,
-        Err(_) => return ENOSPC,
+    let idx = match ipc_port::port_create_with_class(ipc_port::RtClass::Control) {
+        Some(i) => {
+            if ipc_port::port_setopt(i, ipc_port::PORT_OPT_STREAM).is_err() {
+                ipc_port::port_close_recv(i);
+                ipc_port::port_close_send(i);
+                return ENOSPC;
+            }
+            i as u64
+        }
+        None => return ENOSPC,
     };
     let slot = current_proc_slot();
     let rfd = match alloc_fd(slot) {
         Some(f) => f,
         None => {
-            pipe::pipe_close_read(idx as u32);
-            pipe::pipe_close_write(idx as u32);
+            ipc_port::port_close_recv(idx as u32);
+            ipc_port::port_close_send(idx as u32);
             return EMFILE;
         }
     };
@@ -153,7 +161,7 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         slot,
         rfd,
         CapEntry {
-            object: CapObject::PipeRead(idx as usize),
+            object: CapObject::PortRecv(idx as u32),
             rights: process::CAP_READ | process::CAP_DUP,
         },
     );
@@ -162,8 +170,8 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         Some(f) => f,
         None => {
             set_fd_entry(slot, rfd, CapEntry::free());
-            pipe::pipe_close_read(idx as u32);
-            pipe::pipe_close_write(idx as u32);
+            ipc_port::port_close_recv(idx as u32);
+            ipc_port::port_close_send(idx as u32);
             return EMFILE;
         }
     };
@@ -171,7 +179,7 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         slot,
         wfd,
         CapEntry {
-            object: CapObject::PipeWrite(idx as usize),
+            object: CapObject::PortSend(idx as u32),
             rights: process::CAP_WRITE | process::CAP_DUP,
         },
     );
@@ -182,8 +190,8 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         {
             set_fd_entry(slot, rfd, CapEntry::free());
             set_fd_entry(slot, wfd, CapEntry::free());
-            pipe::pipe_close_read(idx as u32);
-            pipe::pipe_close_write(idx as u32);
+            ipc_port::port_close_recv(idx as u32);
+            ipc_port::port_close_send(idx as u32);
             return EFAULT;
         }
     }

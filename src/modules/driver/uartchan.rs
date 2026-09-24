@@ -4,12 +4,12 @@
 // SPSC 环形缓冲；用户态输入汇聚服务（keybdmgr）经通用 DSM attach 把该 ?// 映射进自身地址空间（只 ?+ 消 ??head），轮询后直接写??kbdout 输出环 ?// ??kbdchan 完全对称，唯一区别是载荷为 ASCII 字节（无需 scancode 解码） ?//
 // 布局（与 kbdchan 一致） ?//   [0..4)   head u32  （consumer 写，用户态推进）
 //   [4..8)   tail u32  （producer 写，IRQ 推进 ?//   [8..12)  cap  u32  （容 ?= BUF_SIZE??//   [12..16) pad
-//   [16..)   buf[cap]  ASCII 鐎涙濡?
+//   [16..)   buf[cap]  ASCII 环形缓冲。
 //
 // 锁无关：单生产者（IRQ4?? 单消费者（keybdmgr 单线程），原子读写在
 // x86 上 ??u32 对齐访问是原子的；IRQ 上下文不开锁 ??
 
-pub const UART_BUF_SIZE: usize = 256; // 2 閻ㄥ嫬绠?
+pub const UART_BUF_SIZE: usize = 256; // 2 的幂，便于掩码取模。
 const HEADER: usize = 16;
 
 static mut UART_FRAME: u64 = 0;

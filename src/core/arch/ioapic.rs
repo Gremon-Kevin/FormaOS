@@ -1,11 +1,12 @@
-// src/core/arch/ioapic.rs 閳?I/O APIC (x86_64)
+// src/core/arch/ioapic.rs：I/O APIC（x86_64）。
 //
-// P6-1c：外设中断 ??8259 直通迁 ?I/O APIC 路由。IOAPIC ??legacy IRQ
-// （键 ?IRQ1、串 ?IRQ4 等） ?MSI/MSI-X 统一转发 ?LAPIC，为多核中 ??
-// 负载均衡??MSI 扩展打基础??//
-// 映射：IOAPIC 默 ??MMIO 基 ??0xFEC0_0000， ??LAPIC??xFEE0_0000）同 ?// 内 ??MMIO 区（PML4[0]→PDPT[3]→MMIO_PD，PD 索 ??0x1F6/0x1F7），用户
-// 页表共享 PDPT[3]（supervisor， ??vmm_user/vmm_cow），内核可在任意 CR3
-// 下访问 ?
+// P6-1c：将外设中断从 8259 直通迁移到 I/O APIC。IOAPIC 接管 legacy IRQ
+// （键盘 IRQ1、串口 IRQ4 等），并为 MSI/MSI-X 统一转发到 LAPIC，
+// 为后续负载均衡和 MSI 扩展打基础。
+// 映射：IOAPIC 默认 MMIO 基址为 0xFEC0_0000，LAPIC 为 0xFEE0_0000；
+// 二者位于内核 MMIO 区（PML4[0] -> PDPT[3] -> MMIO_PD）。
+// 用户页表共享 PDPT[3]（supervisor，由 vmm_user/vmm_cow 建立），内核可在任意 CR3
+// 下访问这些寄存器。
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,7 +16,7 @@ const REG_SEL: usize = 0x00;
 const REG_WIN: usize = 0x10;
 const REG_VER: u8 = 0x01;
 const REG_REDIR_BASE: u32 = 0x10;
-// IOREDTBL[n]：寄存器??0x10+2n（ ??32?? 0x10+2n+1（ ??32） ??
+// IOREDTBL[n]：低 32 位寄存器为 0x10+2n，高 32 位寄存器为 0x10+2n+1。
 
 const REDIR_MASK: u64 = 1 << 16;
 const REDIR_TRIGGER_LEVEL: u64 = 1 << 15;
@@ -41,16 +42,16 @@ fn write_reg(reg: u8, val: u32) {
 }
 
 pub fn read_redir(gsi: u32) -> u64 {
-/// 读重定向表项（gsi = 全局系统中断号，??gsi_base 偏移） ??
+/// 读取重定向表项（gsi 为全局系统中断号，减去 gsi_base 后作为索引）。
     let reg = REG_REDIR_BASE + gsi * 2;
     let lo = read_reg(reg as u8) as u64;
     let hi = read_reg((reg + 1) as u8) as u64;
     lo | (hi << 32)
 }
 
-/// 写重定向表项。先写 ??32 位（ ?mask/目标），再写 ?32 位（ ?vector） ??
+/// 写入重定向表项：先写高 32 位（目标），再写低 32 位（向量和屏蔽位）。
 pub fn write_redir(gsi: u32, entry: u64) {
-// 避免中间状态把中断投到错误向量 ?
+// 这样可避免中间状态将中断投递到错误向量。
     let reg = REG_REDIR_BASE + gsi * 2;
     write_reg((reg + 1) as u8, ((entry >> 32) & 0xFFFF_FFFF) as u32);
     write_reg(reg as u8, (entry & 0xFFFF_FFFF) as u32);

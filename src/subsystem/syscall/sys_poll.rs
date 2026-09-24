@@ -61,21 +61,21 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
                 revents |= POLLOUT;
             }
         }
-        process::CapObject::PipeRead(idx) => {
+        process::CapObject::PortRecv(idx) => {
             if events & POLLIN != 0
-                && (pipe::pipe_available(idx as u32) != 0 || pipe::pipe_writers(idx as u32) == 0)
+                && (crate::ipc_port::port_stream_available(idx as u32) != 0 || crate::ipc_port::port_send_refs(idx as u32) == 0)
             {
                 revents |= POLLIN;
             }
-            if pipe::pipe_writers(idx as u32) == 0 {
+            if crate::ipc_port::port_send_refs(idx as u32) == 0 {
                 revents |= POLLHUP;
             }
         }
-        process::CapObject::PipeWrite(idx) => {
-            if events & POLLOUT != 0 && pipe::pipe_space(idx as u32) != 0 {
+        process::CapObject::PortSend(idx) => {
+            if events & POLLOUT != 0 && crate::ipc_port::port_stream_space(idx as u32) != 0 {
                 revents |= POLLOUT;
             }
-            if pipe::pipe_readers(idx as u32) == 0 {
+            if crate::ipc_port::port_recv_refs(idx as u32) == 0 {
                 revents |= POLLERR;
             }
         }
@@ -174,7 +174,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
     match request {
         TIOCGWINSZ => {
             if check_user_ptr(arg_ptr, 8).is_err() {
-            // 璇?pty 妲戒綅 winsize锛涢潪 pty fd 杩斿洖榛樿 80x25銆?
+            // 查 pty 默认 winsize；非 pty fd 返回默认 80x25。
                 return EFAULT;
             }
             let ws = pty_idx_of(fd).and_then(|i| crate::pty::pty_get_winsize(i))
@@ -192,7 +192,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
         }
         TIOCSWINSZ => {
             if check_user_ptr(arg_ptr, 8).is_err() {
-            // 鍐?pty 妲戒綅 winsize锛堜粎 pty fd锛夈€?
+            // 写 pty 默认 winsize（仅 pty fd）。
                 return EFAULT;
             }
             let idx = match pty_idx_of(fd) {
@@ -233,7 +233,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
         }
         TCGETS => {
             if check_user_ptr(arg_ptr, 60).is_err() {
-            // 璇?termios锛?0 瀛楄妭锛屼笌 forma-libc termios 鍚屾瀯锛沵aster/slave 鍧囧彲锛夈€?
+            // 查 termios（0 字节，与 forma-libc termios 同构；master/slave 均可）。
                 return EFAULT;
             }
             let idx = match pty_idx_of(fd) {
@@ -250,7 +250,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
         }
         TCSETS => {
             if check_user_ptr(arg_ptr, 60).is_err() {
-            // 鍐?termios锛?0 瀛楄妭锛涢潪娉?flag 浣嶇敱鍐呮牳 sanitize锛夈€?
+            // 写 termios（0 字节；非法 flag 位由内核 sanitize）。
                 return EFAULT;
             }
             let idx = match pty_idx_of(fd) {
@@ -276,7 +276,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             let entry = fd_entry(current_proc_slot(), fd as usize);
             let available = match entry.object {
                 process::CapObject::Stdin => crate::keyboard::pending_scancodes(),
-                process::CapObject::PipeRead(idx) => pipe::pipe_available(idx as u32),
+                process::CapObject::PortRecv(idx) => crate::ipc_port::port_stream_available(idx as u32),
                 process::CapObject::PtyMaster(idx) => crate::pty::pty_master_available(idx as usize),
                 process::CapObject::PtySlave(idx) => crate::pty::pty_slave_available(idx as usize),
                 _ => 0,
@@ -290,7 +290,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
         }
         TIOCGPTN => {
             if check_user_ptr(arg_ptr, 4).is_err() {
-            // 鍙?pty 妲戒綅鍙凤紙master/slave fd 鍧囧彲锛夈€俛rg 鎸囧悜 int銆?
+            // 取 pty 默认号（master/slave fd 均可）；arg 指向 int。
                 return EFAULT;
             }
             let entry = fd_entry(current_proc_slot(), fd as usize);
@@ -308,7 +308,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
         }
         TIOCSPTLCK => {
             if check_user_ptr(arg_ptr, 4).is_err() {
-            // 浠?master fd 鍙皟鐢紱arg 鎸囧悜 int锛? = 瑙ｉ攣锛岄潪 0 = 涓婇攣銆?
+            // 以 master fd 可调用；arg 指向 int，0 = 解锁，非 0 = 上锁。
                 return EFAULT;
             }
             let entry = fd_entry(current_proc_slot(), fd as usize);

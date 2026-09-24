@@ -1,4 +1,4 @@
-// sys_fs.rs 閳?Filesystem syscalls:
+// sys_fs.rs — Filesystem syscalls:
 //   read / write / open / close / creat / unlink / chdir / mknod /
 //   rename / mkdir / rmdir / getcwd / rtc_read
 
@@ -408,7 +408,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         return 1;
                     }
                     _ => {
-                        // Unknown key 閳?drain remaining esc bytes if any.
+                        // Unknown key — drain remaining esc bytes if any.
                         if let Some(b) = pop_escape_byte(slot) {
                             unsafe {
                                 if copy_to_user(buf_ptr, &[b]).is_err() {
@@ -463,17 +463,17 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 Err(_) => EIO,
             }
         }
-        CapObject::PipeRead(idx) => {
+        CapObject::PortRecv(idx) => {
             let n = len.min(4096) as usize;
             if check_user_ptr(buf_ptr, n as u64).is_err() {
                 return EFAULT;
             }
             let mut kbuf = [0u8; 4096];
             loop {
-                match pipe::pipe_read(idx as u32, &mut kbuf[..n]) {
+                match crate::ipc_port::port_stream_read(idx as u32, &mut kbuf[..n]) {
                     // POSIX pipe EOF: once every writer is closed, an empty
                     // read completes with 0 rather than sleeping forever.
-                    Ok(0) if pipe::pipe_writers(idx as u32) == 0 => return 0,
+                    Ok(0) if crate::ipc_port::port_send_refs(idx as u32) == 0 => return 0,
                     Ok(0) => {}
                     Ok(r) => {
                         if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
@@ -494,7 +494,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         }
                     }
                 }
-                if pipe::pipe_available(idx as u32) > 0 {
+                if crate::ipc_port::port_stream_available(idx as u32) > 0 {
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
@@ -509,7 +509,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
         }
 
-        CapObject::PipeWrite(_) => EBADF,
+        CapObject::PortSend(_) => EBADF,
         CapObject::TimerFd(idx) => {
             if check_user_ptr(buf_ptr, len as u64).is_err() {
             // timerfd read: 未到期阻塞 ??deadline 后重放本 syscall;disarm 后返 ?0 (EOF)??
@@ -718,18 +718,18 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 Err(_) => EIO,
             }
         }
-        CapObject::PipeWrite(idx) => {
+        CapObject::PortSend(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
             if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
                 return EFAULT;
             }
-            match pipe::pipe_write(idx as u32, &kbuf[..n]) {
+            match crate::ipc_port::port_stream_write(idx as u32, &kbuf[..n]) {
                 Ok(r) => r as i32,
                 Err(_) => EPIPE,
             }
         }
-        CapObject::PipeRead(_) => EBADF,
+        CapObject::PortRecv(_) => EBADF,
         CapObject::PtyMaster(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
@@ -922,8 +922,8 @@ pub(super) fn sys_close(fd: u32) -> i32 {
                 let _ = vfs::close(vfd as usize);
             }
         }
-        CapObject::PipeRead(idx) => pipe::pipe_close_read(idx as u32),
-        CapObject::PipeWrite(idx) => pipe::pipe_close_write(idx as u32),
+        CapObject::PortRecv(idx) => crate::ipc_port::port_close_recv(idx as u32),
+        CapObject::PortSend(idx) => crate::ipc_port::port_close_send(idx as u32),
         CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize),
         CapObject::PortSend(id) => crate::ipc_port::port_close_send(id),

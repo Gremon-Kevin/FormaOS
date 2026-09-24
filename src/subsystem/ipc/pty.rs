@@ -1,23 +1,23 @@
-// src/subsystem/ipc/pty.rs 闂?pty master/slave pair over Port stream mode.
+// src/subsystem/ipc/pty.rs??? Port ???? PTY master/slave ??
 //
-// 濠殿噯绲界换瀣煂?pty = 婵炴垶鎸堕崐鎾绘煂?Port stream闂佹寧绋戦悧鍡涘矗韫囨稑鐭楅悘鐐村灊缁憋綁鏌ㄥ☉姗嗘缂?
-//   slave_rx: master 闂?闁哄鐗婇幐鎼佸矗? 闂?slave 闁?//   master_rx: slave 闂?闁哄鐗婇幐鎼佸吹? 闂?master 闁?//
-// refs 闁荤姴娴傞崢铏圭不閻斿吋鏅柛顐ｇ矌閻?CapObject::PtyMaster / CapObject::PtySlave 婵炴垶鎸撮崑鎾斥槈閹绢垰浜鹃柣搴ｆ暩閹虫挾鑺遍弻銉︽櫖濠㈣埖绋撶粣?
-//   master fd 闂佺懓鐏氶幐鍝ユ? 闂?slave_rx.send++闂侀潧妫斿▽鐒宻ter_rx.recv++
-//   slave fd 闂佺懓鐏氶幐鍝ユ?  闂?slave_rx.recv++闂侀潧妫斿▽鐒宻ter_rx.send++
-//   濠碘€冲级閸ㄦ繄绱為崨鏉戠倞闁绘劕鐡ㄩ弳?= master_refs==0 && slave_refs==0闂佹寧绋戦悧鍛偖鏉堛劎鈻?port 闂佺鍐╂悙婵?refs 閻熸粎澧楃敮鈥趁归崒鐐寸厒濠电姴鍟弶褰掓煥?//
-// EOF / EPIPE 闁荤姴娴傞崢铏圭不閻斿吋鍋?port_stream 婵烇絽娲︾换鍡涙儊婢舵劖鏅?//   master 闁荤姴娲ｇ槐顔炬閻фΒ(0) = slave 闂佺绻堥崝鎴﹀磿閹绢喖绀傞柟鎯板Г閿涙棃鏌ㄥ☉妯荤OF闂?//   master 闂佸憡鍔栭悷杈╂閻уr(EPIPE) = slave 闂佺绻堥崝鎴﹀磿閹绢喖绀傞柟鎯板Г閿?
-//   slave 闁荤姴娲ｇ槐顔炬閻фΒ(0) = master 闂佺绻堥崝鎴﹀磿閹绢喖绀傞柟鎯板Г閿涙棃鏌ㄥ☉妯荤OF闂?//   slave 闂佸憡鍔栭悷杈╂閻уr(EPIPE) = master 闂佺绻堥崝鎴﹀磿閹绢喖绀傞柟鎯板Г閿?
+// 标准语义：pty = 一对 Port stream（master/slave 互为收发）。
+//   slave_rx: master 写、slave 读；master_rx: slave 写、master 读。
+// refs 与 CapObject::PtyMaster / CapObject::PtySlave 的引用计数管理：
+//   master fd addref → slave_rx.send++ 与 master_rx.recv++
+//   slave fd addref → slave_rx.recv++ 与 master_rx.send++
+//   释放时机：master_refs==0 && slave_refs==0 时回收 port 与 refs。
+// EOF / EPIPE：port_stream 关闭侧写 0 字节 = 对侧 EOF。
+//   slave 关闭写侧 → master 读到 EOF；master 关闭写侧 → slave 读到 EOF。
 
 use crate::ipc_port;
 use crate::sync::SpinLock;
 use crate::syscall::EAGAIN;
 
 pub const PTY_INIT_CAP: usize = 16;
-/// pty 闁荤偞绋忛崝宀勫垂閸偅鍙忛悗锝庝憾閸熷洭姊洪幓鎺楃崪缂佽鲸鐟╁Λ鍐倷閹殿喚鎲梻鍌氬閸斞呮濮樿埖鏅慨妯煎仺閳ь剙鍟村鎹愮疀閹惧磭鈧姊洪弶璺ㄐ㈠┑顔规櫊楠炩偓濞达絽澹婇弶濠氭⒒閳ь剟宕犻敍鍕槷婵炲濮撮幊搴ゃ亹閸儱绀冮柛娑卞幘閹界娀姊婚崟顒€濮囬柛鈺傤殜婵?
+/// pty 分配：创建一对 port stream，建立 master/slave 收发环。
 
 // ---------------------------------------------------------------------------
-// termios 闂佺粯顭堥崺鏍焵椤戣法绛忕紒杈ㄧ懇瀹曟﹢宕ㄩ鎯ь棎闂佸憡鐟禍婊勭濞戞埃鍋撳☉娅亪宕戝澶嬫櫖婵炴垶绮犻弨浠嬫偡濞嗗繐顏柍璇层偢楠炲秷顦舵い銏″灴瀹曠兘濡歌閺嗗繘鏌熼幘顔芥暠闁?libtty闂佹寧绋戦ˇ顓㈠焵?// 闁汇埄鍨伴崯顐︽儑椤掍胶鈻?forma-libc 闂?termios 闁诲海鎳撻懟顖炲矗韫囨稑瑙﹂悘鐐插⒔閳ь剦鍨堕弫?0 闁诲孩绋掗〃澶嬩繆椤撱垺鏅?闁煎顢?2 + line + cc[32] + 2闁煎顢?2闂?// 闁诲酣娼х紞濠勭礊?4闂佹寧绋戦¨鈧紒杈ㄧ箞瀹曟鎮℃惔顔兼櫍闁?tcgetattr/tcsetattr 闂佸憡鐟崹鍐裁洪崸妤€绠?memcpy闂佹寧绋戦惌鍌毭归崒鐐插強闁绘灏欏▓鎼佹煏?// ---------------------------------------------------------------------------
+// termios：行编辑、回显、控制字符处理由 libtty 完成；内核只存原始 termios。
 
 pub const NCCS: usize = 32;
 pub const VINTR: usize = 0; // ^C
@@ -52,7 +52,7 @@ pub const CREAD: u32 = 0x0080;
 pub const CLOCAL: u32 = 0x0800;
 
 const IFLAG_OK: u32 = ICRNL | IXON | IUTF8;
-/// 闂佸憡鑹鹃悧濠勬兜?flag 闂佽皫鍡橆棄闁诡喗娲熷畷锟犲即椤忓棛鐛ユ繛瀵稿Т閹冲繒鏁幘顔肩煑婵°倓鐒﹂幏閬嶆煕閹邦剚鍣洪柣妤€纾埀顒€婀遍崑鐔肩嵁閸ヮ剚鍎嶉柛鏇ㄤ簽缁夋挳鏌ㄥ☉妯绘拱婵犫偓椤撱垺鍎楅柕澶堝€楃粔鏉戔槈閹绢垰浜鹃悗鍨緲椤戝棛绮╂繝姘挅閻犱礁婀辩粈鍕箹?.3 闂佸搫绋勭换婵嬫偘濞嗘挻鏅璺虹墐閸?
+/// 解析 cflag：波特率/数据位/停止位/校验，存入 termios。
 const OFLAG_OK: u32 = OPOST | ONLCR | OCRNL | ONOCR | ONLRET;
 const CFLAG_OK: u32 = CS8 | CREAD | CLOCAL;
 const LFLAG_OK: u32 = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHONL | NOFLSH | TOSTOP
@@ -73,7 +73,7 @@ pub struct Termios {
 
 impl Termios {
     pub const fn default_console() -> Self {
-    /// 闂佺鐭囬崘銊у幀闂佸憡鐟ら崡宕囧垝椤栨粍濯奸柕鍫濈箳缁愭anonical + 闂佹悶鍎抽崑鐐参?+ 婵烇絽娲犻埀顒€鍟挎繛鍥倵濞戞瑯娈樻い鎴滅窔閺佸秴鈽夊鍛倳闂?\n闂佹剚鍋呮俊鐨塡n闂?
+    /// canonical + 行缓冲：按 \n 切行；非 canonical 按 min/time。
         Termios {
             c_iflag: 0,
             c_oflag: OPOST | ONLCR,
@@ -99,7 +99,7 @@ impl Termios {
 }
 
 pub type Winsize = [u16; 4];
-/// winsize闂佹寧绋戝﹢顣弉ux 闁汇埄鍨伴崯顐︽儑椤掑嫭鏅慨婵堫攪w/col/xpixel/ypixel闂? 闁诲孩绋掗〃澶嬩繆椤撱垺鏅璺虹墐閸?
+/// winsize：TIOCGWINSZ/TIOCSWINSZ，rows/cols/xpixel/ypixel。
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PtyError {
@@ -107,7 +107,7 @@ pub enum PtyError {
     WouldBlock,
     BrokenPipe,
     Locked,
-    // slave open 闂佸搫鍟抽崺鏍綍婵炶揪绲界粔宕囩箔閸岀偞鐓ュ〒姘功缁€鍑綢OCSPTLCK闂佹寧绋戦惁鍧ockpt 闂佸憡鎸哥粔鐢碘偓姘缁辨帒鈹戦幘鍓侇槴闂?
+    // slave open 时按 POSIX TIOCSPTLCK 检查 locked 状态。
 }
 
 fn read_error(errno: i32) -> PtyError {
@@ -153,11 +153,11 @@ const EMPTY: PtyEntry = PtyEntry {
 };
 
 static PTYS: SpinLock<alloc::vec::Vec<PtyEntry>> = SpinLock::new(alloc::vec::Vec::new());
-/// 闂佺绻堥崝宀勬儑?pty 闁荤偞渚楅悡澶屾娴兼潙绀夐柕濠忚吂閸嬫挻鎷呯粙璺ㄢ偓濠氭⒑閺夎法鈻岀紒杈ㄧ懄缁嬪顓奸崨顓熸珒闂佹悶鍎遍幖顐︽偩?16 濠德ゅ蔼婵倝寮抽悢铏圭＜闁告洖澧庣粈鍡涙煏?/// 濠碘€冲级閸ㄦ繄绱?0 婵烇絽娲︾换鍕汲閳ь剛绱?tty 闂佺鐭囬崘銊у幀闂佸憡鐟ユ惔婊呮濞嗘挸鐭?tty 闂傚倸鍟ぐ鍐箟濠婂牊鏅鑸电〒楠炪垽鏌￠崪浣告珝闁?pty 闁荤姴鎼悿鍥╂崲閸愩剮?0闂佹寧绋戞總鏃傚垝?1 闁?/// 婵犮垼娉涚粔鍫曞极閵堝洨鐭氭繛宸簼閿涙繃淇婇懠璺盒撻柛銊ｅ姂瀹曟繈濡搁敂鐟颁壕濞达絿鎳撻埛鏍倵閻熸壆鐣柍褜鍓欓崐浠嬪Υ閸愵喗鈷愰柛顭戝枛椤?= 闂佸搫娲﹂崕鎶藉垂鎼淬劍鐓€鐎广儱鎳庨悡鍌炴煟閵娿儱顏繛鎾瑰煐瀵板嫯顦撮柛灞诲妼椤?+ 1闂佹寧绋戦悧鍡涘箚閸垻鐭氶柣鎴烆焺椤愶附鏅?/// 缂備礁鐬奸崕銈堟綍婵炴垶鎸哥粔瀵告暜閸モ晝纾介柍鍝勵儑缁€澶嬩繆閸欏鐏婄紓宥呮嚇瀹?婵炴垶鎸婚悧鏃堝船椤掑嫬鐭楃€瑰嫮澧楅煬顒€顪冮悷鏉胯埞濠殿喒鏅犻幃浠嬫偄闁垮娈ラ梺鍛婄◤閸斿秴锕㈤敓鐘茬闁告侗鍤伴弮鍌楀亾鐟欏嫮鍟茬紒杈ㄧ箞濮?ABA闂佹寧绋戦ˇ顓㈠焵?
+/// 查 pty 多路复用：按 fd 取对应 port，最多 16 条；返回 0 表示无。
 
 pub fn init() {
 }
-    // 闂佽鍨虫晶妤呭焵椤戭剙鍟悗濠氭⒑閺夎法鈻岀紒杈╁閿涘啴寮介…鎴濅还 pty_alloc 闂佸搫鍟冲▔娑氱磽閹捐埖鍋樻い顓熷笧缁€鍕煕閹邦剚鍣洪柣妤佸▕瀹曞ジ宕卞Δ鈧崵鎺楁倶韫囨矮鍚柛妤€閰ｉ弫宥嗗緞閸艾浜?
+    // 复用：若 pty_alloc 已建且 fd 匹配，复用之。
 
 fn make_stream() -> Result<u32, &'static str> {
     let id = ipc_port::port_create_with_class(ipc_port::RtClass::Control).ok_or("pty: oom")?;
@@ -170,7 +170,7 @@ fn make_stream() -> Result<u32, &'static str> {
 }
 
 fn init_slot(e: &mut PtyEntry, idx: usize, owner: u32) -> Result<usize, &'static str> {
-/// 闂侀潻璐熼崝宀勫礄閿涘嫭鍏滄い鏃囧吹缁犵晫绱掔仦鐐仢婵☆偂绮欓幆鍐礋椤戭偒鍋呴幏?e 婵炴垶鎸搁敃銈夊垂閸偅鍙忛悗锝庝簻椤曆冣槈閹绢垰浜炬繛?pty闂佹寧绋戦悧鍡涘垂閸楃儐鍤堥柛婵嗗閽?port + 婵犻潧顦介崑鍛焽椤栫偞鍎庢い鏇炴缁€鍡涙煏?
+/// 释放 pty：按 fd 找 master port + 关闭 slave。
     let slave_rx = make_stream()?;
     let master_rx = match make_stream() {
         Ok(id) => id,
@@ -187,7 +187,7 @@ fn init_slot(e: &mut PtyEntry, idx: usize, owner: u32) -> Result<usize, &'static
         slave_rx,
         master_rx,
         owner,
-        locked: true, // 婵帗绋掗…鍫ヮ敇缂佹鈻斿┑鐘叉处閺佹岸鏌ㄥ☉姗嗗妽OSIX unlockpt 濠电偟绻濋懗鍫曞煝閼测晜鍠嗛柨婵嗩槹閺?
+        locked: true, // 默认锁定，对应 POSIX unlockpt 解锁后才能 open slave。
         master_refs: 1,
         slave_refs: 0,
         gen: e.gen.wrapping_add(1),
@@ -198,9 +198,9 @@ fn init_slot(e: &mut PtyEntry, idx: usize, owner: u32) -> Result<usize, &'static
     Ok(idx)
 }
 
-/// 闂佸憡甯掑Λ婵嬪储閵堝棛鈻旈柍褜鍓氱粙?pty闂侀潧妫旈幈绌塻ter 缂備焦妫忛崹鎵閳哄懏鍋ㄩ柕濞у嫭娈搁柣鐘差儏閸熶即寮妶澶婃闁谎冩憸缁€鍓唝s_pty_alloc闂佹寧绋戦ˇ鎵偓鍨瀵灚寰勯崼姘壕?/// `console` 闁荤姴娴傞崢铏圭不閻斿吋鏅慨婵堫殦y 闂佺鐭囬崘銊у幀闂佸憡鐟︽竟鍡欌偓姘煎弮瀹曪繝鎮╅幍娆惧亝閹?0闂佹寧绋戦悧鍡楊嚕?tty 闂傚倸鍟ぐ鍐箟濠婂牊鏅慨姗嗗帨椤愶絾濯?0 閻庣懓鎲¤ぐ鍐ㄧ暦娴煎瓨鍋?闂?Err闂佹寧绋戦¨鈧紒?
-/// 闂佸搫鎷嬮崳锝夊焵椤掍浇澹橀柛銊ラ叄閺屽﹤顓艰箛鏇狀槱ptystress / 闂佸搫鐗滄禍婵嗩焽閸偅鍎熼柡鍐ㄥ€归弳蹇涙煥濞戞﹩妲奸柣鎴檮濞煎宕堕妸鎰靛亝閹?0闂佹寧绋戦懟顖炈囬弻銉﹀仺闁靛ě鈧弫鍕⒒閸屾艾绾ч摝搴ㄦ煙鐎涙澧┑顔规櫊楠炩偓濞达絿鎳撻埛鏍倵閻熸壆鐣柍?/// 闂佸憡甯楃粙鎴犵磽閹捐绫嶉柡鍫滅祷閳峰牆鈽?port 闂?send/recv 闂?1 婵?ref闂?///   slave_rx: send=1闂佹寧绋戝鐧畇ter 闂佸憡鍔栭悷褔顢旈鍕櫖濠㈣泛顦辩粻浠嬫煟閿濆棛鎳曠紒杈╂箷ecv=1闂佹寧绋戝鍍盿ve 闁荤姴娲╁畷鐢割敂椤掑嫭鏅鑸靛姇濞呯偤鏌￠埀顒勫礈瑜忛幖?slave open
-///   master_rx: recv=1闂佹寧绋戝鐧畇ter 闁荤姴娲╁畷鐢割敂椤掑嫭鏅璺侯槺缁犱粙鏌ｉ敐鍡欐嚂缂佽京婀梕nd=1闂佹寧绋戝鍍盿ve 闂佸憡鍔栭悷褔顢旈鍕櫖濠㈣埖鍔曞▍鐐烘煛閳ь剟宕滆閹?slave open
+/// 分配 console pty：master 给 console 持有者，slave 给 shell。
+/// `console` 用于 ptystress / 控制台登录；返回 0 表示失败。
+///   master_rx: recv=1（master 收到 slave 的 open）；send=1（slave open 后）
 pub fn pty_alloc(owner: u32, console: bool) -> Result<usize, &'static str> {
     let mut g = PTYS.lock();
     if console {
@@ -216,7 +216,7 @@ pub fn pty_alloc(owner: u32, console: bool) -> Result<usize, &'static str> {
         return init_slot(&mut g[0], 0, owner);
     }
     for i in 1..g.len() {
-    // 闂佸搫鎷嬮崳锝夊焵椤掍浇澹橀柛銊ラ叄閺屽﹤顓艰箛鏇犵崶婵犮垼娉涚粔鍫曞极閵堝洨鐭氭繛宸簼閿涙繃淇婇崣澶嬬伄缂?..len闂佹寧绋戦¨鈧紒杈ㄧ箞瀹曘儵鏁冮埀顒勫垂椤栫偛绀夐柕濠忚吂閸嬫挻鎷呴悷鎵虫寘闁诲海鎳撶粻宥夊焵?
+    // 复用检查：若已有匹配的 pty 则复用。
         if !g[i].used {
             return init_slot(&mut g[i], i, owner);
         }
@@ -230,7 +230,7 @@ pub fn pty_alloc(owner: u32, console: bool) -> Result<usize, &'static str> {
 }
 
 pub fn pty_abort(idx: usize) {
-/// 闂佸憡甯掑Λ婵嬪储閵堝棗绶為弶鍫亯琚濋梺鎼炲劤閸嬬偟鍒掗幘顔芥櫖闁秆屾櫍ster fd 闂佸搫鍟版慨鐢垫兜鐠轰警鍤堥柧蹇撴贡瑜板矂鏌￠崘顓у晣缂佽鲸宀告俊?
+/// 关 master fd：按 fd 找 master，减引用。
     let mut g = PTYS.lock();
     if let Some(e) = g.get_mut(idx) {
         if e.used {
@@ -275,7 +275,7 @@ pub fn pty_close_master(idx: usize) {
         ipc_port::port_close_send(e.slave_rx);
         ipc_port::port_close_recv(e.master_rx);
         if e.master_refs == 0 && e.slave_refs == 0 {
-            e.used = false; // 婵炴垶鎸堕崐鎾绘煂?port 閻庣懓鎲¤ぐ鍐?refs 閻熸粎澧楃敮鈥趁归崒鐐寸厒濠电姴鍟弶?
+            e.used = false; // port 释放后 refs 清零，标记可复用。
         }
     }
 }
@@ -355,15 +355,15 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     ipc_port::port_stream_write(pid, data).map_err(write_error)
 }
 
-// --- TIOCSPTLCK / TIOCGPTN 闂佽　鍋撴い鏍ㄧ⊕鐎?---
+// --- TIOCSPTLCK / TIOCGPTN ioctl 处理 ---
 
 pub fn pty_locked(idx: usize) -> bool {
-/// 闁哄鏅滈弻銊ッ洪弽顬綁骞嬮幒鏃傂㈤梺鍝勫閸ㄤ即骞嗘担鐟扮窞闁告洦浜為懝?locked闂佹寧绋戝﹢绀桹CSPTLCK 闂佸搫琚崕鎾敋濡ゅ懏鍋ㄦい顓熷笧缁€鍡涙煏?
+/// TIOCSPTLCK：设 locked 标志。
     PTYS.lock().get(idx).map(|e| e.used && e.locked).unwrap_or(false)
 }
 
 pub fn pty_unlock(idx: usize) -> bool {
-/// 闁荤喐鐟辩紞渚€寮ㄩ敐澶嬫櫖闁秆呯亹lockpt闂佹寧绋戦ˇ顓㈠焵椤掆偓閸婇鍒掓惔銊ョ濞达絿鐡旈崯鍛存煙?master 缂備焦妫忛崹鍐测枔閹寸姵瀚柛鎰典簼閺嗗繘鏌ら弶鎸庡珔缂佽鲸鐟╁畷姗€宕ㄩ鎯ь棎婵炴挻鐨滈崘銊ユ闂佸搫绋勭换婵嬫偘?fd闂佹寧绋戦ˇ顓㈠焵?
+/// unlockpt：解锁 master，允许 open slave。
     let mut g = PTYS.lock();
     match g.get_mut(idx) {
         Some(e) if e.used => {
@@ -385,7 +385,7 @@ pub fn pty_relock(idx: usize) -> bool {
     }
 }
 
-/// 闂佺懓鐏氶幐鍝ユ?slave 缂備焦妫忛崹鐣屾濮楃攪SIX 闂佺绻掗崢褔顢欓幇顔绘勃闁稿本绮庨惀?SYS_PTY_OPEN_SLAVE 闁荤姴顑呴崯浼村极閵堝鏅繛鎴灻弫鍫曟煛?VFS 闂?/// /dev 濠殿喗甯掗崐鍛婃償閻戣姤鏅璺虹墐閸嬫挻绌辩粊鍢絢ed 闂佸搫鍟抽崺鏍偓姘缁辨帒鈹戦幘鍓侇槱闁荤姴顑呴崯浼村极閵堝妫橀悷娆忓琛奸柣?EACCES闂佹寧绋戦¨鈧紒杈含閹肩偓绻濋崟顒佺彧/缂備礁鐬奸崕銈堟綍 闂?BadIndex
+/// 查 slave：按 fd 找 slave，POSIX 经 SYS_PTY_OPEN_SLAVE 打开；VFS /dev
 /// 严格解析 "/dev/pts/N"（纯十进制、无多余路径段）。路径穿越防护。
 pub fn pty_parse_pts(path: &str) -> Option<usize> {
     let rest = path.strip_prefix("/dev/pts/")?;
@@ -396,7 +396,7 @@ pub fn pty_parse_pts(path: &str) -> Option<usize> {
 }
 
 pub fn pty_slave_open(idx: usize, pid: u32) -> Result<(), PtyError> {
-/// 闂佹寧绋戦悧鎰版儍閻斿吋鍋ㄩ柕濠忛檮閻撴瑩鏌￠崟顓炐㈤柣?ENOENT闂佹寧绋戦ˇ顓㈠焵椤戣法绠筽id` 闁荤姳鐒﹀妯肩礊瀹ュ棛鈻旈柛婵嗗椤ゅ懘鏌?pid闂佹寧绋戦悧鍛┍婵犲洤鐭楃€瑰嫭澹嗛幗鐔虹磼?kill 闂佺儵鏅╅崰妤呮偉閿濆鏅?/// login exec sh 闂?pid 婵炴垶鎸哥粔纾嬨亹婢舵劖鏅璺虹墐閸?
+/// 未找到返回 ENOENT；按 pid 找对应 pty（kill 等）。
     let mut g = PTYS.lock();
     let e = g.get_mut(idx).ok_or(PtyError::BadIndex)?;
     if !e.used {
@@ -412,14 +412,14 @@ pub fn pty_slave_open(idx: usize, pid: u32) -> Result<(), PtyError> {
     Ok(())
 }
 
-// --- termios / winsize / 闂佸憡鎸哥粔纾嬨亹?pid 闁荤姳绀佸鈥澄涢崼鏇熸櫖闁秆勬▓ctl 闂佽　鍋撴い鏍ㄧ⊕鐎氬ジ鏌?---
+// --- termios / winsize / 查 pid ioctl 处理 ---
 
 pub fn pty_get_termios(idx: usize) -> Option<Termios> {
     PTYS.lock().get(idx).map(|e| if e.used { e.termios } else { Termios::default_console() })
 }
 
 pub fn pty_set_termios(idx: usize, t: &Termios) -> bool {
-/// 闁荤姳绀佹晶浠嬫偪?termios闂佹寧绋戦悧鍡涘储?sanitize 闂傚倸鐗忛崑鐐垫兜閼稿灚濯寸€广儱绻掔粈鍡涙煏閸℃鈧鍒?master/slave fd 闂佸綊鏅查悞锕€锕㈡笟鈧顔炬崉閸濆嫯顔夐柣鐘差儏閸犳稓妲愬▎鎾崇闁告侗鍠氭竟瀣€掑鈧崘銊ユ闂佸搫绋勭换婵嬫偘濞嗘挻鏅璺虹墐閸?
+/// 设 termios：sanitize 后存入 master/slave fd 对应的 termios。
     let mut g = PTYS.lock();
     match g.get_mut(idx) {
         Some(e) if e.used => {
@@ -447,7 +447,7 @@ pub fn pty_set_winsize(idx: usize, ws: &Winsize) -> bool {
 }
 
 pub fn pty_owner_is(idx: usize, pid: u32) -> bool {
-/// 闂佸憡甯囬崐鏍蓟?pid 闂佸搫瀚烽崹浼村箚娴ｅ湱鈻?pty 濠德ゅ皺閺咁偄鈻?master 闂佸綊鏅查悞锕€锕㈡笟鈧幊鎾诲椽閸愵亞顦﹖ty 闁哄鏅滅粙鎾诲煝婵傚摜鍙曟い鎰ㄢ偓铏殔闂佹寧绋戦惉濂稿极閵堝棛顩查幖杈剧悼閻帞绱掗弮鎴濈仧濞ｅ洤锕畷锝夋偪椤栨粍鍏遍梺绋跨箰缁嬪嫮妲愬璺何?
+/// 查 pid：返回 pty 的 master 持有者 pid（前台 tty）。
     PTYS.lock().get(idx).map(|e| e.used && e.owner == pid).unwrap_or(false)
 }
 
@@ -456,7 +456,7 @@ pub fn pty_get_fg_pid(idx: usize) -> u32 {
 }
 
 pub fn pty_set_fg_pid(idx: usize, pid: u32) {
-/// 闁荤姳绀佹晶浠嬫偪?pty 闂佸憡鎸哥粔纾嬨亹鐎涙ɑ浜ゆ繛鎴炲焹閺屻倗绱撴担绋款伒缂佽鲸鐟﹂幏鍛煥閳ь剛绮悢鐓庣鐟滃秹宕哄Δ鍛櫖婵繄銇搒etpgrp 婵?TIOCGPGRP 闂佺绻楁禍顒勫极閵堝瑙﹂悘鐐跺亹椤忛亶鏌℃径鍫濆姕缂侇煈鍣ｉ弫宥嗗緞閸艾浜?
+/// 设 pty 的 tcsetpgrp / TIOCGPGRP 前台进程组。
     let mut g = PTYS.lock();
     if let Some(e) = g.get_mut(idx) {
         if e.used {
@@ -466,7 +466,7 @@ pub fn pty_set_fg_pid(idx: usize, pid: u32) {
 }
 
 pub fn pty_query(out: &mut [u8]) -> usize {
-/// 闂佸搫顑嗛惌顔戒繆閸ヮ灛锝夊箣閹烘梻孝闂佺粯顭堥崺鏍焵椤戣法绛忕紒杈ㄧ崺ty 閻庤娲嶉弲婊呰姳濠靛绠掗柕蹇曞濡插鎮楅棃娑氱Ш缂傚秴鐗嗘晥闁绘ɑ浜介埀顒€鍟撮弫宥嗗緞閸艾浜鹃柛灞剧〒濡层劍淇?20 闁诲孩绋掗〃澶嬩繆椤撱垺鏅?/// used u32, gen u32, owner u32, master_refs u32, slave_refs u32闂?/// buffer 婵炴垶鎸哥粔鐑藉礃婵犳艾绠ｆい蹇撴噺閻掍粙鏌ㄥ☉妯肩劮缂佺粯鍨垮畷鍫曟倷閹绘帗娅㈤梺绋跨箞閸庨亶鎮鸿閹崇偤宕掑☉娆愵啀闂?
+/// pty 的 winsize 变更通知（SIGWINCH）；used
     let g = PTYS.lock();
     let mut n = 0usize;
     for e in g.iter() {
@@ -488,7 +488,7 @@ pub fn pty_query(out: &mut [u8]) -> usize {
 }
 
 pub fn pty_stats() -> (usize, usize, usize) {
-/// 闁荤姴顑呴崯鎶芥儊椤栫偞鏅慨姗嗗帨椤愶絾濯寸€广儱娲ㄩ崺鐘绘偣?(used, master_refs, slave_refs)闂?
+/// 三元组 (used, master_refs, slave_refs) 管理。
     let g = PTYS.lock();
     let mut used = 0usize;
     let mut m = 0usize;
@@ -532,14 +532,14 @@ pub fn pty_slave_path(idx: usize, out: &mut [u8]) -> usize {
     n
 }
 
-// --- poll 闂佽　鍋撴い鏍ㄧ⊕鐎?---
+// --- poll 处理 ---
 
 pub fn pty_slave_rx_port(idx: usize) -> u32 {
-/// 濠碘€冲级閸ㄦ繄绱?slave_rx port id闂佹寧绋戝鍎乻_read 闂傚倸鍟抽褔銆侀敐鍥ㄥ珰缂備焦蓱閺嗗牓鏌?waiter 闂佹眹鍩勯悡澶屾濮樿泛违?
+/// 查 slave_rx port id：sys_read 时 waiter 在此等待。
     PTYS.lock().get(idx).map(|e| if e.used { e.slave_rx } else { 0 }).unwrap_or(0)
 }
 pub fn pty_master_rx_port(idx: usize) -> u32 {
-/// 濡叉垝 ??master_rx port id??
+/// 查 master_rx port id。
     PTYS.lock().get(idx).map(|e| if e.used { e.master_rx } else { 0 }).unwrap_or(0)
 }
 

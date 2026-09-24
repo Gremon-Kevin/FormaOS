@@ -1,21 +1,22 @@
-// ipc/port.rs ??˫    Ϣ +  ֽ ??Port  P2 + P3??
+// ipc/port.rs：Port IPC，支持消息模式和流模式（P2/P3）。
 //
-// Port 涓ょ妯″紡锛?
-//   Message ģʽ  Ĭ ϣ    ṹ    Ϣ   У ֧         ݣ   Ϣ ߽籣  ??
-//   Stream ģʽ     ֽ    ring buffer     pipe      Ϣ ߽磨AF_UNIX SOCK_STREAM    ݣ ??
+// Port 支持两种模式：
+//   Message 模式：传递带能力句柄的离散消息。
+//   Stream 模式：使用环形缓冲区提供类似 pipe/AF_UNIX SOCK_STREAM 的字节流。
 //
-// 妯″紡閫氳繃 port_setopt(PORT_OPT_STREAM) 鍒囨崲锛堝垏鎹㈠墠闃熷垪蹇呴』涓虹┖锛夈€?
+// 通过 port_setopt(PORT_OPT_STREAM) 切换模式；切换前队列必须为空。
 //
-// Listen/accept 璇箟锛圓F_UNIX server 渚э級锛?
-//   port_listen(id)        鈥?灏?Port 缃负鐩戝惉鐘舵€?
-//   port_push_conn(id, ..) 鈥?瀹㈡埛绔繛鎺ユ椂鎺ㄥ叆 backlog
-//   port_accept(id)        鈥?浠?backlog 鍙栧嚭杩炴帴锛岃繑鍥炴柊 Port id
+// Listen/accept 语义（AF_UNIX server 风格）：
+//   port_listen(id)        - 将 Port 置为监听状态。
+//   port_push_conn(id, ..) - 客户端连接时压入 backlog。
+//   port_accept(id)        - 从 backlog 取出连接并返回新的 Port id。
 //
-// syscall 鎵╁睍锛圥3锛夛細
+// syscall 扩展（P3）：
 //   345: port_setopt(fd, opt, val)
 //   346: port_accept(listen_fd, fds_ptr[2])
 
-use crate::{pipe, sync::SpinLock, syscall::{EAGAIN, EBADF, EBUSY, EINVAL, EPIPE, EMSGSIZE}};
+use crate::{sync::SpinLock, syscall::{EAGAIN, EBADF, EBUSY, EINVAL, EPIPE, EMSGSIZE}};
+use crate::ipc_port;
 use crate::process::{CapEntry, CapObject};
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
@@ -29,14 +30,14 @@ pub const PORT_BACKLOG_MAX: usize = 16;
 pub const PORT_OPT_STREAM: u32 = 1;
 pub const PORT_OPT_MSG: u32    = 2;
 
-/// 瀹炴椂绫诲喅瀹氶槦鍒楁弧鏃剁殑绛栫暐锛堢敤浜庨煶棰戞暟鎹潰锛?
+/// 实时类决定队列满时的策略（用于音频数据面）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RtClass {
-    /// 闃诲鍙戦€佹柟锛堟帶鍒跺懡浠ゃ€侀厤缃€丷PC锛?
+    /// 阻塞发送方（控制命令、配置、RPC）。
     Control,
-    /// 瑕嗙洊鏈€鑰佹秷鎭紙鐘舵€侀€氱煡銆佷簨浠舵祦锛?
+    /// 覆盖最老消息（状态通知、事件流）。
     Event,
-    /// 鐩存帴杩斿洖 EAGAIN锛岀粷涓嶉樆濉炲疄鏃剁嚎绋嬶紙闊抽鏁版嵁闈級
+    /// 直接返回 EAGAIN，绝不阻塞实时线程（音频数据面）。
     Audio,
 }
 
@@ -56,9 +57,9 @@ pub enum PortMode {
 
 //                ڹ      Ϣ ڶ    д   ڼ Ҫ  ֤  Я           󲻱  ͷ ??
 //
-// 璇箟閲囩敤銆屽彂閫佸嵆澶嶅埗銆嶏細鍏ラ槦鏃跺姣忎釜 cap addref锛堝璞″涓€涓紩鐢級锛?
+// 语义采用"发送即复制"：入队时对每个 cap addref（对象多一个引用）。
 // PortMessage     ??    / ˿ڹر ʱͨ   Drop  Գ  release??
-// 杩欐牱鍙戦€佹柟鎸佹湁鐨?cap 濮嬬粓鏈夋晥锛屾帴鏀舵柟鎷垮埌涓€涓澶栧紩鐢ㄣ€?
+// 这样发送方持有的 cap 始终有效，接收方拿到一个额外引用。
 //
 fn cap_retain(c: &CapObject) {
     match c {
@@ -67,8 +68,8 @@ fn cap_retain(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_addref(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_addref(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_addref(*id),
-        CapObject::PipeRead(id) => pipe::pipe_add_reader(*id as u32),
-        CapObject::PipeWrite(id) => pipe::pipe_add_writer(*id as u32),
+        CapObject::PortRecv(id) => port_recv_addref(*id as u32),
+        CapObject::PortSend(id) => port_send_addref(*id as u32),
         _ => {}
     }
 }
@@ -80,8 +81,8 @@ fn cap_release(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_close(*id),
-        CapObject::PipeRead(id) => pipe::pipe_close_read(*id as u32),
-        CapObject::PipeWrite(id) => pipe::pipe_close_write(*id as u32),
+        CapObject::PortRecv(id) => port_close_recv(*id as u32),
+        CapObject::PortSend(id) => port_close_send(*id as u32),
         _ => {}
     }
 }
@@ -179,7 +180,7 @@ static PORT_TABLES: [SpinLock<Vec<Port>>; PORT_SHARDS] = [
     SpinLock::new(Vec::new()), SpinLock::new(Vec::new()),
     SpinLock::new(Vec::new()), SpinLock::new(Vec::new()),
 ];
-// 鍗曡皟閫掑 port id锛歴lot 澶嶇敤浣?id 涓嶅鐢紝閬垮厤鑳藉姏 ABA銆?
+// 单调递增 port id：slot 复用但 id 不复用，避免能力 ABA。
 static NEXT_PORT_ID: AtomicU32 = AtomicU32::new(1);
 
 fn alloc_port_id() -> u32 {
@@ -285,7 +286,7 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
     if msg.data.len() > PORT_MSG_MAX || msg.caps.len() > PORT_CAP_MAX {
         return Err(EMSGSIZE);
     }
-    // 鍏?addref 鎵€鏈夋惡甯﹁兘鍔涳細鏃犺鏈€缁堝叆闃熸垚鍔熻繕鏄彁鍓嶈繑鍥烇紝
+    // 关 addref 所有携带能力：无论最终入队成功还是提前返回，
     // msg ??Drop     Գ  release    ֤    ƽ  ??
     for c in &msg.caps {
         cap_retain(&c.object);
@@ -486,10 +487,10 @@ fn wake_port_waiters(id: u32) {
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
                 t.state = ThreadState::Runnable;
-                // 鍞ら啋蹇呴』鍏ラ槦鐩爣鏍?+ 璺ㄦ牳 IPI锛堜笌 futex wake 鐨?P4.5 淇
+                // 唤醒必须入队目标核 + 跨核 IPI（与 futex wake 的 P4.5 修改
                 // 涓€鑷达級锛歯ext_runnable() 鏄函 runqueue dequeue锛屽彧缃?
-                // Runnable 涓嶅叆闃熷垯姘歌繙涓嶈璋冨害锛涘紓鏍告椂鐩爣鏍?idle hlt
-                // 涔熸棤浜烘墦鏂€?
+                // Runnable 不入队则永远不予调度；异核时目标核 idle hlt
+                // 也无人打断。
                 let prio = t.priority.saturating_add(t.prio_boost);
                 let target_cpu = t.last_cpu as u32;
                 crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);

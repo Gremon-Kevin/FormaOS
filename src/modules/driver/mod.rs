@@ -73,7 +73,7 @@ impl DriverEntry {
 #[repr(C)]
 pub struct DevEvent {
     pub kind: u32,
-    /// 0=Added(濞夈劌鍞? 1=Removed(濞夈劑鏀? 2=StateChanged 3=Faulted閵?
+    /// 0=Added(新增) 1=Removed(移除) 2=StateChanged 3=Faulted 事件。
     pub slot: u32,
     /// 设备表槽位 ?
     pub pid: u32,
@@ -88,7 +88,7 @@ impl DevEvent {
 }
 
 pub const EV_CAP: usize = 64;
-/// 娴滃娆㈤梼鐔峰灙鐎瑰綊鍣洪妴?
+/// 驱动事件回调。
 
 #[derive(Clone, Copy)]
 /// 设备表槽位内部状态（含心跳等运行态字段，不直接暴露给用户态）??

@@ -53,7 +53,7 @@ pub fn init() {
 }
 
 /// Spawn a new process entry.  Returns PID.
-/// (In bare-metal: no actual code loading yet 閳?records the descriptor.)
+/// (In bare-metal: no actual code loading yet — records the descriptor.)
 pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
     let nb = name.as_bytes();
     if nb.len() > PROC_NAME_LEN {
@@ -132,7 +132,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     crate::syscall::free_fds(slot);
     // Collect parent thread IDs before releasing the lock so we can wake
     // them after. The parent may be blocked in waitpid(); setting sig_pending
-    // alone is not sufficient 閳?the blocked thread must be made Runnable so
+    // alone is not sufficient — the blocked thread must be made Runnable so
     // the scheduler can resume it and re-check for zombie children.
     let wake_list = with_table(|t| {
         t[slot].state = ProcState::Zombie;
@@ -160,7 +160,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
 ///
 /// This is where a process's kernel-owned resources are finally released:
 ///   * the user address space (page directory, page tables, and user frames
-///     閳?`free_user_pd` `dec_refcount`s each frame so COW-shared frames are
+///     — `free_user_pd` `dec_refcount`s each frame so COW-shared frames are
 ///     only freed when the last owner goes away), and
 ///   * every live thread's kernel stack (`KSTACK_FRAMES` contiguous frames,
 ///     allocated by fork/exec via `pmm::alloc_frames`).

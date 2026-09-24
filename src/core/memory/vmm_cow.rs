@@ -17,13 +17,13 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
     let source = phys_win(src_phys) as *const u64;
     for index in 0..512usize {
         if level == 4 && index >= 256 {
-            // 鍐呮牳绋€鐤忕墿鐞嗘槧灏勫尯锛氱洿鎺ュ叡浜唴鏍告潯鐩紙涓嶅厠闅嗐€佷繚鎸?supervisor锛夈€?
+            // 内核高端物理映射区：直接共享内核条目（不克隆、保持 supervisor）。
 *destination.add(index) = *source.add(index);
             continue;
         }
         if level == 3 && index == 3 {
-            // 鐢ㄦ埛 PDPT[3] = 鍐呮牳 MMIO 鍖猴紙LAPIC 0xFEE0_0000 绛夛紝瑙?            // vmm_user::create_user_pd锛夈€傜洿鎺ュ叡浜紝涓嶅厠闅嗭細鍚﹀垯浼氭妸
-            // LAPIC PTE 閫掑綊鍏嬮殕鎴?PTE_USER锛堢敤鎴峰彲鍐?LAPIC锛屽畨鍏ㄦ紡娲烇級
+            // 用户 PDPT[3] = 内核 MMIO 区（LAPIC 0xFEE0_0000 等，见 vmm_user::create_user_pd）。直接共享，不克隆：否则会把
+            // LAPIC PTE 递归克隆成 PTE_USER（用户可写 LAPIC，安全式派），且对 0xFEE00000 帧不计 refcount。
             // 涓斿 0xFEE00000 甯ц璁?refcount銆?
 *destination.add(index) = *source.add(index);
             continue;
@@ -83,10 +83,10 @@ pub fn clone_user_pd(src: &UserPageDir) -> Option<UserPageDir> {
     Some(UserPageDir { phys: new_phys, pcid: super::alloc_pcid() })
 }
 
-/// COW ȱҳ         `NotCow`   ʾ  ҳ     Ͳ ??COW ҳ  δӳ   δ  
-/// COW 鏍囪锛夛紝灞炴甯歌矾寰勶紙浜ょ粰 demand paging / SIGSEGV 澶勭悊锛夛紱鍙湁
+/// COW 缺页处理返回值。`NotCow` 表示该页不是 COW（未映射或非 COW 标记），走普通路径（交给 demand paging / SIGSEGV 处理）。
+/// 只有 `Resolved` 表示 COW 已解除（页已可写）。
 #[derive(Clone, Copy, PartialEq, Eq)]
-/// `Failed` 琛ㄧず椤电‘瀹炴槸 COW 浣嗚В鏋愬け璐ワ紙渚嬪澶嶅埗甯?OOM锛夛紝闇€瑕佸憡璀︺€?
+/// `Failed` 表示页确实是 COW 但解析失败（例如复制帧 OOM），需要告警。
 pub enum CowResult {
     Resolved,
     NotCow,
@@ -124,7 +124,14 @@ pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> CowResult {
                     for offset in 0..PAGE_SIZE {
                         *destination.add(offset) = *source.add(offset);
                     }
-                    *pte_ptr = new_frame | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
+                    // Preserve the original leaf flags (NX, PWT, PCD, USER,
+                    // PRESENT) exactly like the single-reference branch above.
+                    // Hard-coding only USER|WRITABLE|PRESENT dropped PTE_NX on
+                    // a non-executable data page, turning a COW write-fault
+                    // into a W^X violation: the freshly copied page became
+                    // executable until the next mprotect. Clear COW and the old
+                    // frame address, then install the new frame writable.
+                    *pte_ptr = (pte & !(PTE_COW | ADDR_MASK)) | new_frame | PTE_WRITABLE;
                     crate::pmm::dec_refcount(old_frame);
                     crate::pmm::inc_refcount(new_frame);
                     CowResult::Resolved
@@ -140,10 +147,10 @@ pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> CowResult {
     handled
 }
 
-/// 纭繚 `virt` 椤靛彲鍐欍€傚凡鏄犲皠锛氳В COW / 妫€鏌?PTE_W銆傛湭鏄犲皠锛氳嫢钀藉湪 VMA
-/// 鍖洪棿鍐呭垯鎯版€у垎閰嶅尶鍚嶅抚锛坉emand paging 鐨勫唴鏍?copy 鍏滃簳锛夆€斺€擿vmas`
+/// 确保 `virt` 页可写。已映射：解 COW / 检查 PTE_W。未映射：若落在 VMA
+/// 区间内则惰分配匿名帧（demand paging 的内核 copy 兜底）。`vmas`
 pub fn ensure_user_writable(pd: &UserPageDir, vmas: &[Vma], virt: u64) -> bool {
-/// 浼犵┖鍒囩墖鍒欎笉鍋氭儼鎬у垎閰嶏紙绾潈闄愭鏌ュ満鏅級銆?
+/// 传空切片不做惰分配（纯权限检查场景）。
     let pte = unsafe { under_kern_pd(|| leaf_pte_ptr(pd.phys, virt).map(|pointer| *pointer)) };
     let pte = match pte {
         Some(entry) if entry & PTE_PRESENT != 0 && entry & PTE_USER != 0 => entry,

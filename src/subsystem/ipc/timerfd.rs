@@ -1,4 +1,4 @@
-// src/subsystem/ipc/timerfd.rs ??内 ??timerfd：定时器文件描述符（P2 事件循环基座） ?//
+// src/subsystem/ipc/timerfd.rs：timerfd 定时器文件描述符（P2 事件循环基础）。
 // 语义（Linux timerfd 兼容子集，POSIX 兼容层之上） ?//   - timerfd_create(clockid, flags)：仅支持 CLOCK_MONOTONIC；TFD_TIMER_ABSTIME ??//     settime ??flags 上解释。返回一??fd，read 返回已到期次数（u64） ??//   - timerfd_settime(fd, flags, new, old)：new = {it_interval, it_value}（纳秒）??//     it_value==0 ??disarm；flags ??0 = TFD_TIMER_ABSTIME（绝对单调截止点） ?//   - timerfd_gettime(fd, curr)：返 ?{interval, remaining}??//   - read(fd)：消费并返 ??expirations；未到期时阻塞（sleep_until 协议） ?//
 // 到期驱动（关键设计，避免 IRQ 上下文锁嵌套）：
 //   timerfd 不注册自己 ??IRQ 回调，也不让 tick_ap 触碰本表。read/poll 等待线程??//   未到期时走通 ??sleep_until 协议：置 sleep_until=next_deadline + Blocked ??//   timer::add(deadline, pid, tid)， ??tick_ap 的既有弹出逻辑唤醒（sleep_until!=0

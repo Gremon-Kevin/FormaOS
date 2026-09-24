@@ -1,13 +1,13 @@
-// src/core/sync/mod.rs ??内核同步原语模块入 ??
+// src/core/sync/mod.rs：内核同步原语模块入口
 //
-// 通 ??main.rs 中 ??#[path] 属性以 `sync` 模块名引入 ?
-// 各子模块统一 ?crate::sync::xxx 访问 ?
+// 由 main.rs 通过 #[path] 属性以 `sync` 模块名引入。
+// 各子模块统一通过 crate::sync::xxx 访问。
 //
-// 依赖关系（严格单向） ?
+// 依赖关系（严格单向）：
 //   core/arch/io.rs（asm） ??spinlock.rs
 //   spinlock.rs
 //   crate::sync::{SpinLock, Mutex, Condvar}
-//   娴犺缍嶆稉濠傜湴濡€虫健         閳?
+//   spinlock.rs -> crate::sync::{SpinLock, Mutex, Condvar}
 pub mod condvar;
 pub mod mutex;
 pub mod spinlock;

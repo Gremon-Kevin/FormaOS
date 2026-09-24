@@ -6,12 +6,12 @@
 // 布局（与 libdsm RingHeader 对齐的简化版）：
 //   [0..4)   head u32  （consumer 写，用户态推进）
 //   [4..8)   tail u32  （producer 写，IRQ 推进 ?//   [8..12)  cap  u32  （容 ?= BUF_SIZE??//   [12..16) pad
-//   [16..)   buf[cap]  scancode 鐎涙濡?
+//   [16..)   buf[cap]  scancode 环形缓冲。
 //
 // 锁无关：单生产者（IRQ1?? 单消费者（keybdmgr 单线程），原子读写在
 // x86 上 ??u32 对齐访问是原子的；IRQ 上下文不开锁 ??
 
-pub const KBD_BUF_SIZE: usize = 256; // 2 閻ㄥ嫬绠?
+pub const KBD_BUF_SIZE: usize = 256; // 2 的幂，便于掩码取模。
 const HEADER: usize = 16;
 
 static mut KBD_FRAME: u64 = 0;

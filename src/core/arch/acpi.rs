@@ -1,4 +1,4 @@
-// src/acpi.rs ??ACPI power-management for protected-mode kernels
+// src/acpi.rs：保护模式内核的 ACPI 电源管理。
 //
 // Implements:
 //   1. RSDP (Root System Description Pointer) discovery
@@ -64,7 +64,7 @@ fn find_rsdp() -> Option<*const Rsdp> {
             return Some(r);
         }
     }
-    // Scan upper BIOS ROM (0xE0000??xFFFFF)
+    // 扫描高端 BIOS ROM 区域（0xE0000-0xFFFFF）。
     for addr in (0xE0000usize..0x100000).step_by(16) {
         if let Some(r) = check_rsdp(addr) {
             return Some(r);
@@ -115,7 +115,7 @@ struct GenericAddress {
 }
 
 // -----------------------------------------------------------------------
-// FADT (Fixed ACPI Description Table) ??fields we need
+// FADT（固定 ACPI 描述表）：读取所需字段。
 // -----------------------------------------------------------------------
 #[repr(C, packed)]
 struct Fadt {
@@ -165,7 +165,7 @@ struct Fadt {
 }
 
 // -----------------------------------------------------------------------
-// Minimal AML scan ??find \_S5_ package in DSDT
+// 最小 AML 扫描：在 DSDT 中查找 \_S5_ 包。
 // -----------------------------------------------------------------------
 
 /// Returns (SLP_TYPa, SLP_TYPb) if the \_S5_ object is found.
@@ -266,7 +266,7 @@ fn decode_aml_int(data: &[u8], off: usize) -> (u16, usize) {
 
 // -----------------------------------------------------------------------
 // for SMP CPU discovery
-// MADT (Multiple APIC Description Table) ??
+// MADT（多 APIC 描述表）。
 // -----------------------------------------------------------------------
 // MADT header layout (after the 36-byte common SDT header):
 //   offset 36: Local APIC physical address (u32)
@@ -282,9 +282,9 @@ pub struct MadtInfo {
     pub lapic_addr: u32,
     pub apic_ids: Vec<u8>, // enabled CPUs, including the BSP
     pub ioapic_gsi_base: u32,
-    pub ioapic_addr: u32,  // 0 = 闁?I/O APIC闁挎稑婀DT 缂傚倸鎼妵鎴﹀箣閺嶃劍寮撻柛娆愬灩楠?type1闁?
+    pub ioapic_addr: u32,  // 0 = 走 I/O APIC 的 MADT 重定向，非 type1。
     pub irq_overrides: Vec<(u8, u32, u16)>,
-    // IRQ source override 琛細{bus_irq, gsi, flags}锛坒lags bit0-1 鏋佹€с€乥it2-3 瑙﹀彂锛?
+    // IRQ 源覆盖项：{bus_irq, gsi, flags}；flags bit0-1 表示极性，bit2-3 表示触发方式。
 }
 
 static MADT: SpinLock<Option<MadtInfo>> = SpinLock::new(None);
@@ -440,9 +440,9 @@ fn parse_madt(rsdp: *const Rsdp) {
             }
             2 if elen >= 10 => {
                 // IRQ source override: { type, len, bus:u8, irq:u8, gsi:u32, flags:u16 }
-                // Q35 鍏稿瀷锛欼RQ0鈫扜SI2锛坙evel, active-high锛夌瓑銆侷OAPIC 璺敱蹇呴 ??
+                // Q35 兼容：IRQ0→IRQ2（level, active-high）等。IOAPIC 路由必须按此表触发。
                 let irq = unsafe { ptr::read_volatile((base + off + 3) as *const u8) };
-                // 鎸夋琛ㄨ鏋佹??瑙﹀彂锛屽惁鍒欎腑鏂笉鎶曢€掓垨椋庢毚??
+                // 按此表触发，否则中断不投递或风暴。
                 let gsi = unsafe { ptr::read_unaligned((base + off + 4) as *const u32) };
                 let flags = unsafe { ptr::read_unaligned((base + off + 8) as *const u16) };
                 irq_overrides.push((irq, gsi, flags));

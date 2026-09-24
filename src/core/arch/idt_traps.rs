@@ -27,11 +27,11 @@ unsafe fn serial_unlock() {
 }
 unsafe fn serial_init() {
     if SERIAL_READY.load(Ordering::Relaxed) {
-    // 闂佸憡鐟禍顏堝储閵堝洨纾炬い鏃囧吹椤忚鲸绻涢崱蹇旑潐缂佽鲸鐟ヨ闊洦妫忛崑?serial_line 闂備緡鍠曠划娆撳闯閹间礁绀?UART 闁诲酣娼х€氼剟鎮洪妸鈺侀棷闁靛闄勭瑧缂備胶铏庨崹鍗烆潩椤旂偓瀚婚柣褍鎽滈獮顢稥MU 婵?    // 闂備焦婢樼粔鍫曟偪閸℃稑瑙﹂幖杈剧到绗戦梺璇″厸濡炴帞鎹㈠璺虹濞达綁顥撻悷婵嬫煕濞嗘劧鍏紒杈ㄧ箞閹洭鎮㈡搴㈡緰缂佺虎鍙庨崗娑樷枎閵忋倕瑙﹂悘鐐插⒔婢瑰鈹戦垾鍐测偓褰掝敆濠靛鏅璺虹墐閸?
+    // 早输出：先 serial_line 写 UART（最稳，不受 VGA/CR3 状态影响）。
         return;
     }
     use crate::io::outb;
-    // IER 0x01闂佹寧绋掗懝楣冨储閹寸姵濯奸柛娑橈工婢跺秹鏌￠埀顒勬嚋閸偅顔嶉梺纭咁嚃閸犳牞銇愰弻銉﹀仺闁靛鍊涢崢顒勬煛閸屻倕寮跨紒杈ㄢ攦RQ4 闂?uartchan 闂佺绻愯ぐ澶愭閳哄懏鐒绘慨妯绘构婢规洟鏌ㄥ☉姗嗘Ф闁?
+    // IER 0x01 开数据可用中断；IRQ4 经 uartchan 投递。
 outb(0x3F8 + 1, 0x01);
     outb(0x3F8 + 3, 0x80);
     outb(0x3F8 + 0, 0x03);
@@ -68,7 +68,7 @@ pub fn serial_write(message: &str) {
 }
 
 pub fn serial_smp_line(cpu_id: u32, apic_id: u8) {
-// SMP闂佹寧绋掗濠?婵炴垶鎸搁敃锕傚吹鎼淬劌绫嶉柛鎾茬劍閻ｅ崬鈽夐幘鏉戠祷鐟滅増鐩獮宥夊箻閸愯尙銈梺鎸庣☉閻楀懐绮径灞芥瀳濞寸厧鐡ㄦ慨婊呯磼閹规劖纭堕柍鏄忓亹閳ь剛鎳撻ˇ顖炲矗韫囨稒鍎?VGA WRITER闂佹寧绋戦ˇ顓㈠焵?/// 婵犮垼娉涚粔鍫曞极?crash_dump 闂佹眹鍔岀€氼垶宕靛鍫濈闁告侗鍘介崕鎾斥槈閹炬潙绲荤憸鐗堢洴瀹曘垽鎮㈠ú璇叉闂佹寧绋戦悧濠偽涢妶澶婇唶?闂?CR3 婵炴挻纰嶇换鍡欑矉閸℃稒鏅鑸电〒缁€澶娿€掑顓犫槈妞わ箑娼″鐣岀矙閼愁垰鐝梺鍛婄懄閸ㄧ敻鎮鹃妸鈺佺闁靛绠戦埅鐢告煕濡ゅ嫬鐒介柍?/// 闁哄鐗婇幐鎼佸吹椤撀颁汗闁靛繒濯ú?"[SMP] CPU 1 (APIC 1) online\r\n"闂佹寧绋戦張顒傜矈鐎靛憡瀚氶柡鍥ｂ偓鍐差棝闂佸搫鐗滈崜婵嬵敋閻楀牏鈻旈柟缁樺笒缂嶆捇鏌￠崒銈呭绩闁宠鐗撴俊?
+// SMP：本核崩溃时唤醒其他核做 crash_dump；VGA WRITER 串行化。
     unsafe {
         serial_init();
         serial_str("[SMP] CPU ");
@@ -104,7 +104,7 @@ pub fn serial_line(message: &str) {
 }
 
 pub fn klog_line(message: &str) {
-// 閻庢鍠栭崐褰掝敆閻愬搫绫嶉柕澶堝劤缁犲爼鎮跺☉妯肩効缂佽京澧楀?dmesg ring + klog pending 缂傚倸鍊归幐鎼佸疮閸ф鏅€光偓閳ь剟寮?PIT tick 闂佸綊娼х紞濠囧闯濞差亜绀冩繛鍡楁唉椤╊偊鏌涘▎娆戠シ闁?/// 闂佹椿娼块崝瀣姳椤掍焦浜ら柟閭﹀灱閺€浠嬫煛閸垹鏋戞繛鍛耿閺屽懎顫濆畷鍥潫闂佸搫鍋嗛崣蹇曟濞嗘挻顥堥柣鎰仛瑜版盯鏌熼鎯у姤闁活厽鍎抽銉╁礋閸撲胶顦梺鎸庣⊕缁嬫垹绮氶崹顔规敠?缂傚倷绀侀悧濠囶敆?闂佺懓绠嶉崹褰掑矗閸℃ê绶為弶鍫亯琚濇繛瀵稿Т缁夌兘鎽?serial_line 闂佸憡鑹鹃張顒勵敆閻愬搫违?
+// 早期 trap 入口：dmesg ring + klog pending 初始化，PIT tick 归零。
     crate::klog::log_line(message);
 }
 
@@ -162,7 +162,7 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
         core::arch::asm!("mov {}, rsp", out(reg) rsp);
     }
 
-    // 1) Serial first 闂?most robust, unaffected by VGA/CR3 state.
+    // 1) Serial first — 最稳，不受 VGA/CR3 状态影响。
     unsafe {
         serial_init();
         serial_str("\r\n*** KERNEL EXCEPTION: ");
@@ -213,9 +213,9 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
         serial_str("ms\r\n");
     }
 
-    // 3) 缂傚倷鑳堕崰宥囩博閹绢喗鐓ユ繛鍡樺俯閸ゆ牠鎮规担瑙勭凡缂傚秴绉归弫宥夊锤婵夌ざsg闂佹寧绋戦¨鈧紒杈ㄦ緲椤曪綁宕掑鍗炵厬婵炴垶鎸告鎼佸矗閸撗€鍋撻悷鏉挎殭闁靛洦鍨归幏褰掑Ψ閵娧呭敶閻庡灚婢樼€氼剟骞冮幘鏂ユ敠闁规澘澧庣粈澶娿€掑顑句粧缂?syslog(103)
+    // 3) dmesg ring 同步直写：错误/降级低频时必须实时可见，不依赖 tick 异步 drain。
     crate::err::report(code, "kernel exception (crash dump follows)");
-    //    闂佽壈椴搁懝楣冨箖鎼粹垾娑㈠焵椤掑倹顫曟い顐厴閸嬫挻绌辩缓鐖巌al dump 閻庣懓鎲¤ぐ鍐储濞戙垺濯伴柣锝呮湰绾炬悂鏌ㄥ☉妯肩劮缂佺粯鐗犻弻宀€浠︽慨鎰澀闁荤姵鍔戦崕鎵箔婢跺簺浜归柛妤冨仦閹瑩鎮归崶褝鏀婚柡灞芥喘婵?
+    //    若 serial dump 路径未稳定，本路径保持最小依赖。
 
     // 2) VGA panel (best-effort; may fail if CR3 is broken).
     crate::vga::WRITER
@@ -255,7 +255,7 @@ pub(super) extern "x86-interrupt" fn exc_nmi(_f: InterruptFrame) {
 }
 pub(super) extern "x86-interrupt" fn exc_bp(f: InterruptFrame) {
     // #BP 鐜板湪璧?trap_common锛坋xc_bp_stub -> trap_handler锛夛紝杩欓噷涓嶅啀浣跨敤銆?
-    // 淇濈暀浣滃厹搴曪細鑻ヨ鐩存帴寮曠敤锛屽彧鍋?crash dump銆?
+    // 保留作兜底：若被直接引用，只做 crash dump。
     crash_dump(crate::err::Code::ExcBp, "#BP breakpoint", f.rip, f.cs, f.rflags, None);
 }
 pub(super) extern "x86-interrupt" fn exc_of(f: InterruptFrame) {
@@ -286,7 +286,7 @@ pub(super) extern "x86-interrupt" fn exc_nm(f: InterruptFrame) {
     // needing the FPU is rare; clearing TS is sufficient.
     if f.cs & 3 == 0 {
         crate::err::warn(
-        // 闂佸憡鍔曢幊蹇涙偋瀹曞洦宕夋い鏍ㄦ皑缁愮偤鏌熼弶璺ㄧ妞わ箑顭烽幃?FPU闂佹寧绋掔喊宥囩博?TS 闂佺绻嬪ù鍥敊韫囨稒鐓傜€广儱鐗忓Σ鎼佹煥濞戞澧涙い鎺撶矌閺侇噣宕ㄦ繝鍐毣闂佸憡甯熼鎰濮樿埖鏅悘鐐跺亹缁嬪鎮规担瑙勭凡缂傚秴绉电粙澶愬焵椤掆偓閳诲孩骞婇柍?
+        // 保存/恢复：进入前保存 FPU（TS 位管理），避免 lazy 恢复冲突。
             crate::err::Code::ExcNm,
             "kernel path used FPU with CR0.TS set, lazy-restore cleared TS",
         );
@@ -358,9 +358,9 @@ pub(super) extern "x86-interrupt" fn exc_gp(f: InterruptFrame, error_code: u64) 
         unsafe { asm!("hlt") }
     }
 }
-// 闁诲海鏁婚埀顒佺〒閼归箖鎮?error code 闂佹眹鍔岀€氼剛妲愰幘鑸垫殰闂傚牃鏅濈粈濉晆st 闂?`x86-interrupt` ABI 闁荤喐娲戦悞锕傛儑娴兼潙绠?error code
+// 无 error code 的中断号清单。x86-interrupt ABI 会自动补 error code。
 pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) {
-// 婵犮垹婀辨晶妤€危閹寸偟鈻旈柧蹇曟嚀椤忣亞绱掗弬娆惧剳婵炲牊鍨圭划顓㈩敄鐠恒劎妾舵繛鎴炴惄娴滄粌顕ｉ鍕瀬?`(frame, error_code)`闂佹寧绋戦惉鑲╂椤忓棙瀚氶柟瀛樼箖閻濄倝鏌熼棃娑毿ら柣鎿勭節閺?CPU 婵犮垼鍩栭懝鍓ф暜閸ャ劎顩查柛鈩冩礈椤忓崬鈽?// error code闂佹寧绋戞總鏃傚垝閻樼粯鍤€閻忕偠濮ら煬?`iretq` 闂佸憡鎸哥粔鐢割敆濠婂懏鍏滄い鏃傛櫕椤忔悂鏌″鍛闁逞屽厸妤犲紲c_pf 闂?COW 闁荤喐鐟辩徊楣冩倵娴犲绠ｉ柟閭﹀墮椤娀鏌涘顒佸攭妞?return闂?// 闂佹悶鍎虫慨鐢割敆濠靛洦浜ゆ繛鍡楁捣椤忛亶鏌ｉ幇顔藉殌闁规悶鍔嶇粙澶愬传閸曨偄缍橀梻浣诡儥閸犳捇鍩€?
+// 有 error code 的中断号清单。CPU 自动压入 (frame, error_code)。
     // error_code bit 1 = write fault, bit 2 = user-mode fault
     let is_write = error_code & 0x2 != 0;
     let is_user = error_code & 0x4 != 0;
@@ -386,12 +386,12 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
     }
 
     if is_user {
-    // demand paging闂佹寧绋掑銊╁极閵堝绠ｉ梺鍨儌閸嬫挻鎷呯粵瀣/闂佸憡鍔栭悷褍顔忔潏銊ｄ簻闁绘劕鍘滈崑?    // 1) 婵＄偑鍊濆褔宕欓敍鍕仏妞ゆ劑鍨圭粩鍓х磽閸屾娅嗛柣顐ｇ矒楠炴垿濮€閻樺弶鐦旈梺鎸庣☉濠€顪欵_SWAPPED闂佹寧绋戦ˇ顐﹀疮?闂佺懓绠嶉崹褰掑矗閸℃瑦鍠嗛柨婵嗘噹缁旈箖鏌熼婊冪仼妞わ附鐓℃俊?    // 2) 闂佽В鍋撻柦妯侯槹闊?VMA 闂佸憡鐗楀钘壩涢崸妤€绀?闂?闂佽鍨虫晶妤呭焵椤戭剙鍟悗濠氭⒑閺夎法孝閻忓繐鐖煎畷銉ヮ吋閸涱喖顫撻梺鎸庣☉濞肩櫩ap 婵烇絽娲︾换鍕汲閳ь剟鏌涢弽銊︺仢婵?/ exec 闂佸憡甯楃换鍌烇綖閹版澘鍐€闁割偁鍎哄ù鏇熺箾閸犅板€ら崯蹇涙⒒閸屻倕娅欑紒杈ㄥ哺婵?    // 3) 闁汇埄鍨庨崘銊р偓濠氭⒑閺夎法孝闁靛洦鍨归幏褰掑Ψ椤栨粎顦╅梺鍛婂姇閹冲酣鎮洪妸鈺佸偍閻庯綆浜滈～鏃堟煥濞戞﹩妲撮柛?闂佺懓绠嶉崹褰掑吹椤撶喓鈻旈柍褜鍓氬顏堫敊閸忕厧鈧敻姊洪幓鎺斝ラ柣锔诲灦婵?
+    // demand paging 缺页路径；先查页表与 PTE_SWAPPED 标记。
         let pid = crate::sched::current_pid();
         let mut procs = crate::process::table_locked();
 
         let swapped = procs
-        // (1) 闂佺懓绠嶉崹褰掑矗閸℃稒鏅慨婵嗙崐APPED 婵＄偑鍊楅崑锝夊焵?
+        // (1) 检查 PTE_SWAPPED 标记。
             .iter()
             .find(|p| p.pid == pid)
             .map(|proc| {
@@ -422,7 +422,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                 }
                 crate::idt::serial_line("[#PF] swap-in failed, evict+retry");
                 if crate::vmm::swap_out_pass(&mut procs) > 0 {
-                // 闂佺懓绠嶉崹褰掑矗閸℃ê绶為弶鍫亯琚濋梺鎸庣☉閻楀棝銆呰缁辨捇宕崟顒€顫撻梺鎸庣☉椤р偓缂佸彉鍗冲畷妤呭醇閻斿嘲绨ラ梺鍛婂灱濡椼劎绮╃€涙ɑ濮滄い鏂跨仢閹晠鏌涢幋婵囨儓闁硅埖宀搁弫宥囦沪閽樺娅冮梻浣瑰絻缁夌兘鎯侀娑氣枖闁逞屽墮閳诲孩骞婇柍?
+                // 解 COW 或懒分配后重试。
                     let e2 = unsafe {
                         crate::vmm::leaf_pte_ptr(pd.phys, cr2).map(|p| *p)
                     };
@@ -496,7 +496,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
 
     // Unresolvable USER-mode fault (e.g. ring-3 touching kernel memory, or a
     // wild pointer): this is a per-process error, NOT a kernel bug.  POSIX
-    // default action for SIGSEGV is to terminate the offending process 闂?do
+    // default action for SIGSEGV is to terminate the offending process — do
     // that instead of halting the whole kernel, so a buggy/hostile user task
     // cannot take the system down.  The kernel stays alive; the scheduler
     // picks another runnable thread at the next timer tick.
@@ -649,7 +649,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         crate::sched::zombie_reschedule_from_exception();
     }
 
-    // Kernel-mode unresolvable fault: a real kernel bug 闂?dump and halt.
+    // Kernel-mode unresolvable fault: a real kernel bug — dump and halt.
     crash_dump(crate::err::Code::ExcPf, "#PF page fault", f.rip, f.cs, f.rflags, Some(error_code));
     loop {
         unsafe { asm!("hlt") }

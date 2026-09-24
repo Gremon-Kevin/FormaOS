@@ -1,12 +1,12 @@
-// src/process.rs 鈥?Process and thread table (RAM only, never persisted)
+// src/process.rs：进程与线程表（仅驻留内存，不持久化）。
 
 use crate::vmm::UserPageDir;
 use crate::vmm::Vma;
 use alloc::vec::Vec;
 
-// DEFAULT_PATH 鍘熺敱 build.rs 浠?boot/image_config.json 鐨?variables.PATH 鐢熸垚
-// 骞跺啓鍏?OUT_DIR/image_defaults.rs銆俠uild-script 鍦ㄦ湰娌欑鏃犳硶浠ュ涓昏韩浠芥墽琛?
-// 涓?OUT_DIR hash 涓嶇ǔ瀹氾紝鏀逛负鐩存帴甯搁噺锛屽彇鍊间笌 image_config.json 淇濇寔涓€鑷淬€?
+// DEFAULT_PATH 源自 build.rs 从 boot/image_config.json 的 variables.PATH 生成
+// 并写入 OUT_DIR/image_defaults.rs。build-script 在本沙箱无法以非主身份执行，
+// 因 OUT_DIR hash 不稳定，改为直接常量，取值与 image_config.json 保持一致。
 pub const DEFAULT_PATH: &[u8] = b"/Apps/system/coreutils:/System/bin";
 
 // -----------------------------------------------------------------------
@@ -245,7 +245,7 @@ pub struct Thread {
     /// WAIT_BITSET mask for this futex waiter (MATCH_ANY for FUTEX_WAIT).
     pub futex_bitset: u32,
     /// Timer tick at which this thread's nanosleep completes.
-    pub sleep_until: u64, // 缁濆鍗曡皟绾崇鍞ら啋鎴锛圥6 hrtimer锛? = 鏈湪鐫★級
+    pub sleep_until: u64, // 绝对单调纳秒唤醒截止（P6 hrtimer，0 = 未在睡）。
     /// Dynamic-loader read-side epoch; zero means quiescent.
     pub rtld_epoch: u64,
     pub exit_code: i32,
@@ -260,10 +260,10 @@ pub struct Thread {
     /// Scheduling priority, 0 (lowest) ..= 255 (highest). 128 is the default
     /// interactive band. Band layout documented in docs/CONCURRENCY.md.
     pub priority: u8,
-    /// POSIX 璋冨害绫伙細0=SCHED_OTHER锛堥粯璁わ紝鏃堕棿鐗囪疆杞?浼樺厛绾у甫锛夈€?
-    /// 1=SCHED_FIFO锛堝悓浼樺厛绾т笉杞浆锛岃窇瀹?闃诲/yield 鎵嶈鍑猴級銆?
-    /// 2=SCHED_RR锛堝悓浼樺厛绾ф寜 QUANTUM 鏃堕棿鐗囪疆杞級銆傜敱
-    /// sys_sched_setscheduler 璁剧疆锛泃ick 鎶㈠崰閫昏緫鎹鍖哄垎璁╀綅璇箟銆?
+    /// POSIX 调度类：0=SCHED_OTHER（默认，时间片轮转优先级带）。
+    /// 1=SCHED_FIFO（同优先级不轮转，跑完阻塞/yield 才让出）。
+    /// 2=SCHED_RR（同优先级按 QUANTUM 时间片轮转）。由
+    /// sys_sched_setscheduler 设置；tick 抢占逻辑按此区分。
     pub sched_class: u8,
     /// Priority-inheritance boost: while this thread holds a Mutex that a
     /// higher-priority thread is waiting on, `prio_boost` raises its
@@ -276,13 +276,13 @@ pub struct Thread {
     /// owner chain: if the owner is itself waiting on another lock, the
     /// priority demand is forwarded up that chain.
     pub pi_waiting_on: Option<u64>,
-    /// P4.5: 涓婃杩愯鏍革紙鍞ら啋浜插拰 / 璐熻浇鍧囪　渚濇嵁锛涢娆¤皟搴︾敱 pick_next 鑷剤锛夈€?
+    /// P4.5：上次运行核（唤醒亲和 / 负载均衡均依据；首次调度由 pick_next 自愈）。
     pub last_cpu: u8,
-    /// P6: CPU 浜插拰浣嶆帺鐮侊紙bit i = 鍏佽鏍?i锛夈€? = 涓嶉檺锛堥粯璁わ級銆?
-    /// 鐢?sys_sched_setaffinity 璁剧疆锛涘敜閱?鍧囪　/閫夋牳鍧囨寜姝よ繃婊ゃ€?
+    /// P6：CPU 亲和位码（bit i = 允许核 i），0 = 不限（默认）。
+    /// 由 sys_sched_setaffinity 设置；唤醒/选核均按此过滤。
     pub affinity: u64,
     ///    ߳  Ƿ       ??stdin   ȡ ϣ      IRQ ֻ         ̣߳ 
-    /// 閬垮厤鎶婃棤鍏?Blocked 绾跨▼鍋囧敜閱掓垚"Runnable 涓斾笉鍦ㄩ槦鍒?锛夈€?
+    /// 避免把无关 Blocked 线程假唤醒成"Runnable 但不在队列"。
     pub stdin_waiting: bool,
     /// CPU runtime in scheduler ticks (100 Hz). Consumed by SSM watchdog.
     pub runtime_ticks: u64,
@@ -295,7 +295,7 @@ pub struct Thread {
     /// CFS         ʱ 䣨SCHED_OTHER   ƽ   ȼ            ж ??tick ??
     ///  ۼƣ FIFO/RR     ڳ ʼֵ       빫ƽ ֻ        ȼ       ??
     pub vruntime: u64,
-    /// 涓婃涓婁笅鏂囧垏鎹㈡椂鍒伙紙time::ticks()锛夛紝鐢ㄤ簬璁＄畻杩愯娈佃櫄鎷熸椂闂村閲忋€?
+    /// 上次上下文切换时刻（time::ticks()），用于计算运行段虚拟时间增量。
     pub last_switch_ticks: u64,
 }
 
@@ -349,28 +349,28 @@ impl Thread {
 pub struct Process {
     pub pid: u32,
     pub ppid: u32,
-    /// POSIX 杩涚▼缁?id锛堜綔涓氭帶鍒讹紱0 琛ㄧず灏氭湭鍏ョ粍锛屾寜鑷韩 pid 鎴愮粍锛夈€?
+    /// POSIX 进程组 id（作业控制；0 表示尚未入组，按自身 pid 成组）。
     pub pgid: u32,
-    /// POSIX 浼氳瘽 id锛坰etsid 鍚?= 浼氳瘽棣栬繘绋?pid锛? 琛ㄧず鏃犱細璇濓級銆?
+    /// POSIX 会话 id（setsid 后= 会话首进程 pid），0 表示无会话。
     pub sid: u32,
-    /// 鎺у埗缁堢 id锛坱ty 搴忓彿锛? = 鏃犳帶鍒剁粓绔級銆侳ormaOS 褰撳墠鏃犵嫭绔?
-    /// tty 椹卞姩锛屽瓧娈典緵浣滀笟鎺у埗 syscall 璁板綍涓庣户鎵裤€?
+    /// 控制终端 id（tty 序号），0 = 无控制终端。FormaOS 当前无独立
+    /// tty 驱动，字段供作业控制 syscall 记录与回溯。
     pub tty: u32,
     // -------------------------------------------------------------------
-    // ptrace 鐘舵€侊紙绮剧畝鐗堬細TRACEME / syscall-stop / PEEK POKE / GETREGS /
+    // ptrace 状态（精简版：TRACEME / syscall-stop / PEEK POKE / GETREGS /
     // SETREGS / CONT / SYSCALL / DETACH锛?
     // -------------------------------------------------------------------
-    /// 璺熻釜鑰?pid锛? = 鏈璺熻釜锛夈€?
+    /// 跟踪者 pid，0 = 未被跟踪。
     pub tracer: u32,
-    /// 0 = 鍏抽棴锛? = 鍦ㄤ笅涓€娆?syscall 鍏ュ彛鍋滐紙PTRACE_SYSCALL 婵€娲伙級锛?
-    /// 2 = 褰撳墠鍋滃湪 syscall 鍏ュ彛锛堢瓑寰?tracer 鐨?CONT/SYSCALL/DETACH锛夈€?
+    /// 0 = 关闭，1 = 在下一次 syscall 入口停（PTRACE_SYSCALL 激活），
+    /// 2 = 当前停在 syscall 入口（等 tracer 的 CONT/SYSCALL/DETACH）。
     pub trace_mode: u8,
-    /// 鏈 stop 鏄惁宸茶 tracer 鐨?wait 鎶ュ憡锛堥槻閲嶅鎶ュ憡锛夈€?
+    /// 本次 stop 是否已被 tracer 的 wait 报告（防重复报告）。
     pub trace_reported: bool,
     /// syscall-stop ʱ ļĴ      գ Linux x86_64 `struct user_regs_struct`
     /// 甯冨眬锛?7脳u64锛歳15..r8 / rbp rbx / r11..r8 / rax rcx rdx rsi rdi /
     /// orig_rax / rip cs eflags rsp ss / fs gs ds es fs gs锛夈€侴ETREGS 鐩存帴
-    /// 鎷疯礉锛孲ETREGS 鍐欏洖銆?
+    /// 比对，SETREGS 写回。
     pub ptrace_regs: [u64; 27],
     pub state: ProcState,
     pub name: [u8; PROC_NAME_LEN],
@@ -409,7 +409,7 @@ pub struct Process {
     /// Placement hint for anonymous mappings. The VMM verifies every range
     /// against the active page table, so this is not part of the user ABI.
     pub mmap_brk: u64,
-    /// VMA 鍖洪棿璁板綍锛坉emand paging锛夛細鍖垮悕 mmap 涓?exec 鍒濆鏍堢殑铏氭嫙
+    /// VMA 区间记录（demand paging）：匿名 mmap 与 exec 初始栈的虚拟
     ///      + Ȩ ޡ ȱҳ   Է  䡢mmap   ͻ  ⡢  ??copy    ׹   ??
     pub vmas: Vec<Vma>,
     /// Guard page and mapped bounds of the initial user stack. These are
@@ -419,7 +419,7 @@ pub struct Process {
     pub user_stack_top: u64,
     /// Timer tick at which a nanosleeping process becomes runnable; zero when
     /// the process is not in a timed sleep.
-    pub sleep_until: u64, // 缁濆鍗曡皟绾崇鍞ら啋鎴锛圥6 hrtimer锛? = 鏈湪鐫★級
+    pub sleep_until: u64, // 绝对单调纳秒唤醒截止（P6 hrtimer，0 = 未在睡）。
     /// Process-wide TLS module templates registered by dynlinker.
     pub tls_modules: Vec<TlsModule>,
     /// Dynamic-loader finalizer entry armed for the next process exit.
@@ -471,7 +471,7 @@ impl Process {
     }
     pub fn is_alive(&self) -> bool {
         // Stopped Ҳ Ǵ  ̬    ҵ   ƣ   ??SIGCONT/ źż   /ɱ    ??
-        // 璋冨害鐢辩嚎绋嬬姸鎬侊紙Blocked锛変繚璇?stopped 杩涚▼涓嶈璋冨害銆?
+        // 调度由线程状态（Blocked）保证 stopped 进程不被调度。
         matches!(self.state, ProcState::Running | ProcState::Sleeping | ProcState::Stopped)
     }
 
@@ -595,11 +595,9 @@ pub const CAP_DUP: u32 = 1 << 4;
 pub enum CapObject {
     None,
     File(i32),        // vfs fd index
-    PipeRead(usize),  // PIPES table index
-    PipeWrite(usize), // PIPES table index
-    PtyMaster(usize), // PTYS table index锛坢aster 绔細璇?master_rx / 鍐?slave_rx锛?
-    PtySlave(usize),  // PTYS table index锛坰lave 绔細璇?slave_rx / 鍐?master_rx锛?
-    TimerFd(usize),   // TIMERFDS table index锛坱imerfd锛歳ead 鍒版湡璁℃暟 / poll 鍙锛?
+    PtyMaster(usize), // PTYS table index（master 端：读 master_rx / 写 slave_rx）。
+    PtySlave(usize),  // PTYS table index（slave 端：读 slave_rx / 写 master_rx）。
+    TimerFd(usize),   // TIMERFDS table index（timerfd：read 到期计数 / poll 可读）。
     PortSend(u32),
     PortRecv(u32),
     Signal(u32),

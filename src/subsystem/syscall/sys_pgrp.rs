@@ -11,7 +11,7 @@
 //     视为 tty 0；前台进程组为全局状态，供 shell 作业控制使用。
 use super::*;
 static CONSOLE_FG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// 鎺у埗缁堢鍓嶅彴杩涚▼缁勶紙鍏ㄥ眬锛屽 ??console 妯″瀷锛夈€?
+/// 控制终端前台进程组（全局，按 console 模式）。
 fn fg_pgrp() -> u32 {
     CONSOLE_FG.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -19,7 +19,7 @@ fn set_fg_pgrp(v: u32) {
     CONSOLE_FG.store(v, core::sync::atomic::Ordering::Relaxed);
 }
 fn proc_group(p: &process::Process) -> u32 {
-/// 杩涚▼鐨?鏈夋晥杩涚▼ ?锛歱gid == 0 ??鑷 ?pid??
+/// 进程的有效进程组：pgid == 0 时取自身 pid。
     if p.pgid == 0 { p.pid } else { p.pgid }
 }
 fn in_group(p: &process::Process, gid: u32) -> bool {
@@ -27,13 +27,13 @@ fn in_group(p: &process::Process, gid: u32) -> bool {
 }
 // -----------------------------------------------------------------------
 // sys_setpgid(pid, pgid)
-//   pid == 0  ??璋冪敤鑰呰嚜 ?//   pgid == 0 ??鏂板缓浠?pid 涓虹粍闀跨殑杩涚▼ ??// 闄愬埗锛氱洰鏍囧繀椤诲瓨鍦ㄤ笖瀛樻椿锛涗細璇濋杩涚▼涓嶅彲鏀圭粍锛涗笉鑳芥妸杩涚▼绉诲嚭浼氳 ?
-// 锛堟柊缁勫繀椤讳笌鐩爣鍚屼細璇濓紝鎴栫洰鏍囪嚜韬垚鏂扮粍锛夈??// -----------------------------------------------------------------------
+//   pid == 0 取调用者自身；pgid == 0 新建以 pid 为组长的进程组。
+//   限制：目标必须存在且存活；会话首进程不可改组；不能移出会话（新组必须同会话或目标自身成新组）。
 pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
     let me = sched::current_pid();
     let target_pid = if pid == 0 { me } else { pid };
     let (target_exists, target_sid, is_session_leader, my_sid) = {
-    // 鍙闃舵锛氭敹闆嗘牎楠屾墍闇€灞炴€э紙閬垮厤琛ㄤ笂鍙彉/涓嶅彲鍙樺€熺敤鍏卞瓨锛夈 ??
+    // 可读阶段：收集校验所需属性（避免表上可变/不可变借用冲突）。
         let procs = process::table_locked();
         let target = match procs.iter().find(|p| p.pid == target_pid && p.is_alive()) {
             Some(p) => p,
@@ -52,16 +52,16 @@ pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
         (true, sid, target.pid == sid, my_sid)
     };
     if is_session_leader {
-    // 浼氳瘽棣栬繘绋嬩繚鎸佺粍闀胯韩浠斤紙POSIX锛氫細璇濋杩涚▼涓嶅彲鎴愪负鏂扮粍鏅€氭垚鍛橈級 ?
+    // 会话首进程保留组长身份（POSIX：会话首进程不可成为新组成员）。
         return EPERM;
     }
     if target_pid != me && my_sid != target_sid {
-    // 璺ㄨ繘绋嬭皟鐢ㄤ繚鎸佸悓浼氳瘽绾︽潫锛堟湰杞笉瀹炵幇鐖跺??setpgid 鐨勪翰瀛愭牎楠岋級??
+    // 跨进程调用保留同会话约束（本轮不实现父对子 setpgid 的校验）。
         return EPERM;
     }
     let new_group = if pgid == 0 { target_pid } else { pgid };
     if new_group != target_pid {
-    // 鏂扮粍蹇呴』宸插瓨鍦ㄤ簬鏈細璇濓紝鎴栧氨鏄洰鏍囪嚜韬垚缁勩 ??
+    // 新组必须已存在于本会话，或目标自身成组。
         let exists_in_session = {
             let procs = process::table_locked();
             procs
@@ -105,7 +105,7 @@ pub(super) fn sys_getpgid(pid: u32) -> i32 {
     }
 }
 pub(super) fn sys_setsid() -> i32 {
-/// sys_setsid() ??鎴愪负鏂颁細璇濋杩涚▼锛坰id = pgid = pid锛岃劚绂绘帶鍒剁粓绔級??
+/// sys_setsid()：成为新会话首进程（sid = pgid = pid，脱离控制终端）。
     let me = sched::current_pid();
     let mut procs = process::table_locked();
     let p = match procs.iter_mut().find(|p| p.pid == me) {
@@ -122,7 +122,7 @@ pub(super) fn sys_setsid() -> i32 {
     me as i32
 }
 pub(super) fn sys_getsid(pid: u32) -> i32 {
-/// sys_getsid(pid) ??pid 鎵€鍦ㄤ細璇濓紙pid == 0 ??鑷韩锛夈 ??
+/// sys_getsid(pid)：pid 所在会话（pid == 0 取自身）。
     let me = sched::current_pid();
     let target = if pid == 0 { me } else { pid };
     match process::table_locked()
@@ -134,14 +134,14 @@ pub(super) fn sys_getsid(pid: u32) -> i32 {
     }
 }
 pub(super) fn sys_tcgetpgrp(fd: u32) -> i32 {
-/// sys_tcgetpgrp(fd) 闁?fd 閻庣數鎳撶花鏌ュ箳瑜嶉崺妤冪磼閸埄浼傞柣銊ュ婢х娀宕ｉ幏宀€绠荤紒瀣儑缁秹濡?/// FormaOS 闁告瑯浜濆﹢?console闁挎稑娼歞 0/1/2闁挎稑顦抽～瀣▔?tty 0闁挎稒绋戦崣鐐媴?fd 閺夆晜鏌ㄥú?ENOTTY闁?
+/// sys_tcgetpgrp(fd)：查 fd 对应终端的前台进程组。FormaOS 把 console 视为 tty 0，fd 映射到 tty 0。
     if fd > 2 {
         return ENOTTY;
     }
     fg_pgrp() as i32
 }
 pub(super) fn sys_tcsetpgrp(fd: u32, pgrp: u32) -> i32 {
-/// sys_tcsetpgrp(fd, pgrp) 闁?闁?fd 閻庣數鎳撶花鑼磼閸埄浼傞柣銊ュ婢х娀宕ｉ幏宀€绠荤紒瀣儑缁秶鎷嬮崣銉ㄧ pgrp闁?/// 闁哄稄绻濋悰娆撴晬濮濈湂rp 閺夆晜绋撻埢鑲╃磼閸曨偆绠戝銈堫嚙閻°劑宕烽妸銈囩懍濞戞挸姘﹂惃鐔兼偨閵娿劉鍋撻崨顓熷€卞ù鍏间亢閻︿粙濡?
+/// sys_tcsetpgrp(fd, pgrp)：设 fd 对应终端的前台进程组为 pgrp。pgrp 必须与调用者同会话；非会话首才能调用。
     if fd > 2 {
         return ENOTTY;
     }
@@ -169,6 +169,6 @@ pub(super) fn sys_tcsetpgrp(fd: u32, pgrp: u32) -> i32 {
     set_fg_pgrp(pgrp);
     // 缁熶竴锛歝onsole pty锛堟Ы 0锛夊墠鍙颁 ??CONSOLE_FG 鍚屾 ?
     crate::pty::pty_set_fg_pid(0, pgrp);
-    // 锛坱ty ??TIOCGPGRP ??pty fg_pid 璇伙紝浣滀笟鎺у埗鍓嶅彴璇箟涓€鑷达級??
+    // （tty 的 TIOCGPGRP 取 pty fg_pid，作业控制前台语义一致）。
     0
 }

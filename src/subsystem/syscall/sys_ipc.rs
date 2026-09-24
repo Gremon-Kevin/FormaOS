@@ -1,4 +1,4 @@
-// sys_ipc.rs 閳?IPC syscall implementations (320-343)
+// sys_ipc.rs — IPC syscall implementations (320-343)
 //
 // Syscall numbers:
 //   320  port_create(rt_class) -> cap_fd
@@ -70,7 +70,7 @@ pub(super) fn set_cap_entry(slot: usize, cap: usize, entry: CapEntry) {
 }
 
 // -----------------------------------------------------------------------
-// 320 閳?port_create
+// 320 — port_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_create(rt_class: u32) -> i32 {
     let rtc = match rt_class {
@@ -100,7 +100,7 @@ pub(super) fn sys_port_create(rt_class: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 321 閳?port_send
+// 321 — port_send
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_send(
     cap_fd: u32,
@@ -159,7 +159,7 @@ pub(super) fn sys_port_send(
 }
 
 // -----------------------------------------------------------------------
-// 322 閳?port_recv (blocking)
+// 322 — port_recv (blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_recv(
     cap_fd: u32,
@@ -247,7 +247,7 @@ pub(super) fn sys_port_recv(
 }
 
 // -----------------------------------------------------------------------
-// 323 閳?port_tryrecv (non-blocking)
+// 323 — port_tryrecv (non-blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_tryrecv(cap_fd: u32, msg_ptr: u64, msg_len: u32) -> i32 {
     let slot = current_proc_slot();
@@ -272,7 +272,7 @@ pub(super) fn sys_port_tryrecv(cap_fd: u32, msg_ptr: u64, msg_len: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 343 閳?port_poll (blocking until message available)
+// 343 — port_poll (blocking until message available)
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -298,7 +298,7 @@ pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 324 閳?sig_create
+// 324 — sig_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_create(init_count: u32) -> i32 {
     let sig_id = match ipc_signal::signal_create_with_count(init_count) {
@@ -321,7 +321,7 @@ pub(super) fn sys_sig_create(init_count: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 325 閳?sig_post
+// 325 — sig_post
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_post(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -337,7 +337,7 @@ pub(super) fn sys_sig_post(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 326 閳?sig_wait (blocking)
+// 326 — sig_wait (blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -381,7 +381,7 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 327 閳?sig_trywait (non-blocking)
+// 327 — sig_trywait (non-blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_trywait(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -400,7 +400,7 @@ pub(super) fn sys_sig_trywait(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 328 閳?shm_create
+// 328 — shm_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_create(size: u64) -> i32 {
     sys_shm_create_with_attrs(size, ipc_shm::ShmAttrs::default_for(size))
@@ -436,7 +436,7 @@ pub(super) fn sys_shm_create_ex(size: u64, attr_bits: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 329 閳?shm_map (returns u64 virtual address)
+// 329 — shm_map (returns u64 virtual address)
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_map(cap_fd: u32) -> u64 {
     let slot = current_proc_slot();
@@ -452,7 +452,7 @@ pub(super) fn sys_shm_map(cap_fd: u32) -> u64 {
 }
 
 // -----------------------------------------------------------------------
-// 330 閳?shm_unmap
+// 330 — shm_unmap
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_unmap(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -501,14 +501,14 @@ pub(super) fn sys_shm_get_attrs_ex(cap_fd: u32, out_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 332 閳?shm_resize (stub)
+// 332 — shm_resize (stub)
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_resize(_cap_fd: u32, _new_size: u64) -> i32 {
     ENOSYS
 }
 
 // -----------------------------------------------------------------------
-// 333 閳?ns_create(name_ptr)
+// 333 — ns_create(name_ptr)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {
     let mut name_buf = [0u8; 64];
@@ -536,7 +536,7 @@ pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 334 閳?ns_register(ns_cap, port_cap_fd) -> i32
+// 334 — ns_register(ns_cap, port_cap_fd) -> i32
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_register(ns_cap: u32, port_cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -580,7 +580,7 @@ pub(super) fn sys_ns_lookup_in(ns_cap: u32, name_ptr: u64, out_ptr: u64) -> i32 
 }
 
 // -----------------------------------------------------------------------
-// 335 閳?ns_lookup(name_ptr, out_cap_ptr) -> i32
+// 335 — ns_lookup(name_ptr, out_cap_ptr) -> i32
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_lookup(name_ptr: u64, out_cap_ptr: u64) -> i32 {
     let slot = current_proc_slot();
@@ -615,7 +615,7 @@ pub(super) fn sys_ns_lookup(name_ptr: u64, out_cap_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 336 閳?ns_list(buf_ptr, buf_len) -> count
+// 336 — ns_list(buf_ptr, buf_len) -> count
 //   Each entry: [name: [u8; 64]] = 64 bytes
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_list(buf_ptr: u64, buf_len: u32) -> i32 {
@@ -630,7 +630,7 @@ pub(super) fn sys_ns_list(buf_ptr: u64, buf_len: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 337 閳?ns_unregister(ns_cap)
+// 337 — ns_unregister(ns_cap)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_unregister(ns_cap: u32) -> i32 {
     let slot = current_proc_slot();
@@ -644,7 +644,7 @@ pub(super) fn sys_ns_unregister(ns_cap: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 338 閳?cap_close
+// 338 — cap_close
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_close(cap_fd: u32) -> i32 {
     let slot = current_proc_slot();
@@ -668,7 +668,7 @@ pub(super) fn sys_cap_close(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 339 閳?cap_clone
+// 339 — cap_clone
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_clone(cap_fd: u32) -> i32 {
     sys_cap_clone_rights(cap_fd, u32::MAX)
@@ -701,7 +701,7 @@ pub(super) fn sys_cap_clone_rights(cap_fd: u32, requested_rights: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 340 閳?cap_get_type
+// 340 — cap_get_type
 //   0=none, 1=PortSend, 2=PortRecv, 3=Signal, 4=ShmRegion, 5=Namespace
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
@@ -719,7 +719,7 @@ pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 341 閳?port_setopt(cap_fd, opt)
+// 341 — port_setopt(cap_fd, opt)
 //   opt=PORT_OPT_STREAM(1): stream mode  opt=PORT_OPT_MSG(2): message mode
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_setopt(cap_fd: u32, opt: u32) -> i32 {
@@ -737,7 +737,7 @@ pub(super) fn sys_port_setopt(cap_fd: u32, opt: u32) -> i32 {
 
 // -----------------------------------------------------------------------
 // 342 — port_accept: accept a pending connection, returns new port cap_fd
-// 342 閳?
+// 342 — 
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_accept(cap_fd: u32, _out_ptr: u64) -> i32 {
     let slot = current_proc_slot();

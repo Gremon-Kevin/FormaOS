@@ -1,4 +1,4 @@
-// src/main.rs 閳?kernel entry point (x86_64 long mode, no_std)
+// src/main.rs：内核入口（x86_64 长模式、no_std）
 #![no_std]
 #![no_main]
 #![allow(clippy::missing_safety_doc)]
@@ -37,13 +37,13 @@ global_asm!(
     ".att_syntax prefix",
 );
 
-// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Kernel Core
-// 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
+// ============================ Kernel Core
+// =======================================
 //  arch/
 //   io          低 ??I/O 端口（inb/outb??//   vga         VGA 文本模式驱 ??+ print!/println! ??//   gdt         全局描述符表（GDT / TSS??//   percpu      per-CPU 状态（GS-base，内核栈指针 ?//   idt         中 ??异常描述符表、trap_common、syscall/sysret
 //   acpi        ACPI 解析（RSDP→RSDT→FADT/MADT??//   apic        本 ??APIC（BSP 软启用，INIT-SIPI-SIPI??//   smp         对称多处理：AP ??trampoline 启 ??& park
 //  memory/
-//   mem         閻椻晝鎮婇崘鍛摠鐢啫鐪敮鎼佸櫤
+//   mem         物理与虚拟内存管理器
 //   heap        内核堆分配器（bump + freelist??//   pmm         物理内存帧分配 ??
 //   vmm         虚拟内存管理 ? 级页表、用??内核地址空 ??
 //  scheduler/
@@ -51,7 +51,7 @@ global_asm!(
 //  sync/
 //   spinlock    自旋锁（关中 ?+ 未 ??CAS??//   mutex       睡眠互斥锁（可阻塞 ??
 #[path = "core/arch/acpi.rs"]
-// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?
+// ----------------------------------------------------------------
 mod acpi;
 #[path = "core/arch/apic.rs"]
 mod apic;
@@ -94,8 +94,8 @@ mod vga;
 #[path = "core/memory/vmm.rs"]
 mod vmm;
 
-// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Subsystems
-// 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
+// ----------------------------------------------------------------
+// ----------------------------------------------------------------
 //  process/
 //   process     进程表：spawn/fork/reap/signal/exec 状态机
 //   elf         ELF64 加载器：段映 ???LoadedElf
@@ -117,8 +117,6 @@ mod service_fs;
 mod inode;
 #[path = "subsystem/ipc/namespace.rs"]
 pub mod ipc_namespace;
-#[path = "subsystem/ipc/pipe.rs"]
-pub mod pipe;
 #[path = "subsystem/ipc/pty.rs"]
 pub mod pty;
 #[path = "subsystem/ipc/timerfd.rs"]
@@ -151,8 +149,8 @@ mod syscall;
 #[path = "subsystem/vfs/vfs.rs"]
 mod vfs;
 
-// 閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡鎰ㄦ櫜閳烘劏鏅查埡?// Modules
-// 閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓閳光偓
+// ----------------------------------------------------------------
+// ----------------------------------------------------------------
 //  driver/
 //   keyboard    PS/2 键盘驱动（扫描码 ??KeyEvent ??VT100 字节流）
 //   time        PIT 计时器（100 Hz tick?? CMOS RTC 读 ??
@@ -375,9 +373,6 @@ print!("[BOOT] ACPI... ");
     unsafe {
         core::arch::asm!("cli");
     }
-    idt::serial_line("[BOOT] pipe init begin");
-    pipe::init();
-    idt::serial_line("[BOOT] pipe init done");
     ipc::init();
     idt::serial_line("[BOOT] process init begin");
     process::init();
@@ -506,7 +501,7 @@ print!("[BOOT] ACPI... ");
                 init_sp -= 8;
                 vmm::write_user(&loaded.pd, init_sp, &0u64.to_le_bytes());
 
-                // Enter Ring 3 閳?never returns
+                // Enter Ring 3 — never returns
                 let boot_ticks = time::ticks_since_boot_start();
                 println!(
                     "[BOOT] timing: {}ms ({} ticks @ 100Hz) from PIT init to enter_user",
@@ -520,7 +515,7 @@ print!("[BOOT] ACPI... ");
             }
         }
     } else {
-        println!("[BOOT] /System/bin/init not found 閳?halting");
+        println!("[BOOT] /System/bin/init not found — halting");
     }
 
     loop {

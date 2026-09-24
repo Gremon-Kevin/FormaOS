@@ -1,4 +1,4 @@
-// src/core/klog.rs ??异步串口日志（klog??//
+// src/core/klog.rs：异步串口日志（klog）。
 // 动机：serial_line 每次调用都同步轮询 ??UART，高频日志（缺 ??换 ??业务打点??// 会把内核路径拖到串口速度。本模块提 ??pending 环形缓冲??//   - klog::push(msg)： ??pending 缓冲（关中断，无锁序，可在任何上下文调用??//   - klog::drain()： ??pending 内容批量写串口（??PIT tick 周期性调用）
 // 紧急路径（crash_dump / 进程终止 / 换入失败）仍 ?serial_line 同步写，
 // 保 ??panic 现场不丢；普通日志（运行期诊断） ?klog_line 异步 ?//

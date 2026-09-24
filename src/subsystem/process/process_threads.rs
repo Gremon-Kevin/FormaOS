@@ -22,7 +22,7 @@ pub fn spawn_thread(pid: u32) -> Result<u32, &'static str> {
     let tid = slot as u32;
     proc.threads[slot].tid = tid;
     proc.threads[slot].state = ThreadState::Runnable;
-    // P4.5: 鏂扮嚎绋嬪叆闃熸渶闂叉牳锛堥粯璁や紭鍏堢骇 128锛夛紝璁?last_cpu 渚涘敜閱掍翰鍜屻€?
+    // P4.5：新线程入队最核心（默认优先级 128），让 last_cpu 供唤醒亲和。
     let prio = proc.threads[slot].priority.saturating_add(proc.threads[slot].prio_boost);
     let cpu = crate::sched::rq_enqueue_balance(pid, tid, prio, proc.threads[slot].vruntime);
     proc.threads[slot].last_cpu = cpu as u8;

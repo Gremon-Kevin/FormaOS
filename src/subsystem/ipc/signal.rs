@@ -1,15 +1,15 @@
-// ipc/signal.rs 鈥?杞婚噺璺ㄨ繘绋嬮€氱煡鍘熻
+// ipc/signal.rs：轻量级跨进程通知原语。
 //
-// Signal 鏄竴涓唴鏍歌鏁板櫒锛坰emaphore 璇箟锛夛細
-//   sig_create()   鈫?鍒嗛厤 Signal锛岃繑鍥?id
-//   sig_post(id)   鈫?count++锛屽敜閱掓墍鏈夊湪绛夊緟鐨勭嚎绋?
-//   sig_wait(id)   鈫?鑻?count==0 鍒欓樆濉烇紱鍚﹀垯 count-- 杩斿洖
-//   sig_trywait(id)鈫?闈為樆濉炵増鏈紝count==0 杩斿洖 EAGAIN
+// Signal 是一个内核计数器（semaphore 语义）：
+//   sig_create()   → 分配 Signal，返回 id
+//   sig_post(id)   → count++，唤醒所有在等待的线程
+//   sig_wait(id)   → 若 count==0 则阻塞；否则 count-- 返回
+//   sig_trywait(id)→ 非阻塞版本，count==0 返回 EAGAIN
 //
-// 鐢ㄤ簬闊抽鏁版嵁闈?"鍧楀氨缁? 閫氱煡锛圖AW 鈫?闊抽鏈嶅姟鍣ㄨ法杩涚▼锛夈€?
+// 用于音频数据面"块就绪"通知（RAW → 音频服务跨进程）。
 //
 // ע ⣺count ??SIGNALS            ж д       ڣ          ??u32     ԭ  ??
-// post 浣跨敤 saturating_add 闃叉婧㈠嚭鍥炵粫鍒?0銆?
+// post 使用 saturating_add 防止溢出回绕到 0。
 
 use crate::{sync::SpinLock, syscall::{EAGAIN, EBADF}};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -42,7 +42,7 @@ static SIGNAL_TABLES: [SpinLock<Vec<Signal>>; SIGNAL_SHARDS] = [
     SpinLock::new(Vec::new()), SpinLock::new(Vec::new()),
     SpinLock::new(Vec::new()), SpinLock::new(Vec::new()),
 ];
-// 鍗曡皟閫掑 signal id锛歴lot 澶嶇敤浣?id 涓嶅鐢紝閬垮厤鑳藉姏 ABA銆?
+// 单调递增 signal id：slot 复用但 id 不复用，避免能力 ABA。
 static NEXT_SIGNAL_ID: AtomicU32 = AtomicU32::new(1);
 
 fn alloc_signal_id() -> u32 {
@@ -90,7 +90,7 @@ pub fn signal_addref(id: u32) {
 }
 
 /// Decrement reference count; free when it reaches zero.
-/// 閲婃斁鏃朵細鍞ら啋浠嶉樆濉炲湪璇?signal 涓婄殑绾跨▼锛岃瀹冧滑閲嶆柊鍒ゅ畾骞跺緱鍒?EBADF銆?
+/// 释放时会唤醒仍阻塞在该 signal 上的线程，让它们重新判定并得到 EBADF。
 pub fn signal_close(id: u32) {
     let freed = {
         let mut g = signal_table(id).lock();
@@ -166,7 +166,7 @@ fn wake_signal_waiters(id: u32) {
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
                 t.state = ThreadState::Runnable;
-                // 鍞ら啋蹇呴』鍏ラ槦鐩爣鏍?+ 璺ㄦ牳 IPI锛堝悓 wake_port_waiters锛夈€?
+                // 唤醒必须入队目标核 + 跨核 IPI（同 wake_port_waiters）。
                 let prio = t.priority.saturating_add(t.prio_boost);
                 let target_cpu = t.last_cpu as u32;
                 crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);

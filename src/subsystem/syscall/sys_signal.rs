@@ -44,7 +44,7 @@ const SIGFRAME_BYTES: usize = core::mem::size_of::<SigFrame>();
 // -----------------------------------------------------------------------
 // sys_kill(pid, sig)
 //
-// pid > 0  瀹氬悜鎶曢€掔粰鍗曚釜杩涚▼
+// pid > 0  定向投递给单个进程。
 // pid == 0 骞挎挱缁欏綋鍓嶈繘绋嬫墍鍦ㄨ繘绋嬬粍
 // pid < 0  骞挎挱缁?|pid| 杩涚▼缁勶紙killpg 渚濊禆锛?//
 // Ȩ  ģ ͣ v1   Ȩ    root ??kill    ⣻   root      kill ͬ  ??//   ͬ uid    ̣ tty   Ȩ    ??kill ǰ̨ Ự     tty-design   9 P3  ??// -----------------------------------------------------------------------
@@ -64,7 +64,7 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
         return true;
     }
     let procs = process::table_locked();
-    // 缁堢椹卞姩璞佸厤锛歝onsole pty 鐨?master 鎸佹湁鑰咃紙tty 杩涚▼锛夊鍓嶅彴缁勭殑
+    // 终端驱动免除：console pty 的 master 持有者（tty 进程）对前台进程组的
     let me = crate::sched::current_pid();
     // 缁堢淇″彿锛坁C/^\/^Z/SIGCONT锛変笉鍙?uid/浼氳瘽闄愬埗鈥斺€旂粓绔槸鐗规潈璺緞锛?    // 闄嶆潈鍚庣殑 tty 浠嶅繀椤昏兘缁堟/鍋滄鍓嶅彴浣滀笟銆?
     let is_tty_sig = matches!(sig, 2 | 3 | 18 | 20); // SIGINT/QUIT/CONT/TSTP
@@ -190,7 +190,7 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
             None => continue,
         };
         if (sig == process::SIGTSTP || sig == process::SIGSTOP)
-        // 浣滀笟鎺у埗锛歋IGTSTP/SIGSTOP 榛樿鍔ㄤ綔 = 鍋滄锛堟棤 handler 鏃讹級锛?        // SIGCONT = 缁х画銆備笉鍦?pending 閲屾帓闃燂紝绔嬪嵆浣滅敤杩涚▼鐘舵€併€?
+        // 作业控制：SIGTSTP/SIGSTOP 默认动作=停止（无 handler 时）；SIGCONT=继续，不排队，立即作用状态。
             && target.sig_handlers[sig as usize] == process::SIG_DFL
         {
             if target.state != process::ProcState::Zombie {
@@ -210,13 +210,13 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
             if target.state == process::ProcState::Stopped {
                 target.state = process::ProcState::Running;
                 for t in target.threads.iter_mut() {
-                // 绾跨▼涓嶅湪姝ゆ敼鐘舵€侊細wake_thread 缁熶竴鍋?Blocked鈫扲unnable+鍏ラ槦銆?                // 鑻ュ湪姝ゅ厛缃?Runnable锛寃ake_thread 鐨?Blocked 妫€鏌ヤ細澶辫触鑰屾紡鍏ラ槦锛?                // 绾跨▼灏?Runnable 鍗翠笉鍦ㄨ繍琛岄槦鍒?鈫?杩涚▼鍗℃锛坰leep 琚?^Z/bg 鍚庝笉鎭㈠锛夈€?
+                // 线程不在此改状态：wake_thread 统一做 Blocked→Runnable+入队（若先置 Runnable 会失败）。
                     if t.state == process::ThreadState::Blocked {
                         blocked.push((target.pid, t.tid));
                     }
                 }
             }
-            // 娓呮帀娈嬬暀鐨?stop 璇锋眰
+            // 清掉残留的 stop 请求。
             target.sig_pending &= !(1u64 << process::SIGTSTP) & !(1u64 << process::SIGSTOP);
             continue;
         }
@@ -238,12 +238,12 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
 }
 
 fn proc_group(p: &process::Process) -> u32 {
-/// 杩涚▼鐨?鏈夋晥杩涚▼缁?锛歱gid 涓?0 鏃舵寜鑷韩 pid 鎴愮粍锛圥OSIX 鏈叆缁勮涔夛級銆?
+/// 进程的有效进程组：pgid 为 0 时按自身 pid 成组（POSIX 未入组语义）。
     if p.pgid == 0 { p.pid } else { p.pgid }
 }
 
 fn effective_group(pid: i32) -> u32 {
-/// kill 鍙傛暟鎹㈢畻鏈夋晥杩涚▼缁?id锛歱id==0 鈫?鑷韩缁勶紱pid<0 鈫?|pid|銆?
+/// kill 参数换算有效进程组 id：pid==0 → 自身组；pid<0 → |pid|。
     if pid == 0 {
         let me = crate::sched::current_pid();
         let mut g = me;
@@ -259,7 +259,7 @@ fn effective_group(pid: i32) -> u32 {
 
 ///   ǰ     Ƿ    δ    δ     Ե  źţ   ҵ  ?? ն  ź  ã ??///     ϵͳ   û  Ѻ ݴ˷ ??EINTR     trap     ·  ??deliver_signals
 pub fn has_pending_unignored() -> bool {
-/// 澶勭悊榛樿鍔ㄤ綔锛圫IGINT/QUIT/TSTP 绛夛級锛岄伩鍏嶉噸鏀惧悗鍐嶆闃诲鍚炴帀淇″彿銆?
+/// 处理默认动作（SIGINT/QUIT/TSTP 等），避免重放后再阻塞吞掉信号。
     let slot = crate::syscall::current_proc_slot();
     let procs = process::table_locked();
     let p = &procs[slot];
