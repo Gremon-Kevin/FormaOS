@@ -1,4 +1,8 @@
-// abi/syscall_numbers.rs — FormaOS syscall 编号唯一来源
+// FormaOS ABI crate（forma-abi）— syscall 编号唯一来源
+#![no_std]
+//
+// no_std；内核与用户态（libsystem/dynlib）经 Cargo path 依赖引用本 crate。
+// 历史路径：abi/syscall_numbers.rs（已 crate 化，禁止再用 #[path] 包含）。
 //
 // 编号分区原则（不沿用 Linux 编号顺序）：
 //   1. 经典 Unix 调用直接采用 FreeBSD 谱系编号（sys/kern/syscalls.master，

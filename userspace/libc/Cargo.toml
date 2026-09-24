@@ -19,6 +19,7 @@ std = []
 use_std = ["std"]
 
 [dependencies]
+forma-abi = { path = "../../abi" }
 rustc-std-workspace-core = { version = "1.0", optional = true }
 
 [profile.release]

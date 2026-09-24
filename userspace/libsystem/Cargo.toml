@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }
 libc = { path = "../libc" }
+forma-abi = { path = "../../abi" }
 
 [profile.release]
 opt-level = "s"

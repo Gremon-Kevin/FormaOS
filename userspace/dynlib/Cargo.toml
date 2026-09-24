@@ -7,6 +7,9 @@ name = "dynprobe"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
+[dependencies]
+forma-abi = { path = "../../abi" }
+
 [profile.release]
 opt-level = "s"
 lto = true

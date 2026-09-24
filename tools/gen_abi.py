@@ -10,7 +10,7 @@ nat['SYS_GETIFADDRS'] = 666
 nat['SYS_SYSCONF'] = 670
 nat['SYS_PRLIMIT64'] = 668
 nat['SYS_REBOOT_HARD'] = 671
-old_src = io.open('abi/syscall_numbers.rs', encoding='utf-8').read()
+old_src = io.open('abi/src/lib.rs', encoding='utf-8').read()
 old = {k: int(v) for k, v in re.findall(r'pub const (SYS_\w+): u32 = (\d+);', old_src)}
 mapping = {}
 mapping.update(bsd)

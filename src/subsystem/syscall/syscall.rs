@@ -1,4 +1,4 @@
-// src/subsystem/syscall/syscall.rs 闂?POSIX syscall dispatcher (int 0x80 / syscall/sysret)
+// src/subsystem/syscall/syscall.rs：POSIX 系统调用分发器（int 0x80 / syscall-sysret）。
 //
 // Convention (int 0x80, widened to 64-bit registers):
 //   RAX = syscall number
@@ -24,8 +24,9 @@ use process::ProcState;
 use vfs::{O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-#[path = "../../../abi/syscall_numbers.rs"]
-pub mod abi;
+// ABI 编号来自独立 crate（阶段一收敛）；保留 abi 局部名，syscall 模块树
+// 内 159+ 处 abi::SYS_* 引用零改动。
+pub use forma_abi as abi;
 
 // -----------------------------------------------------------------------
 // Current trap frame pointer

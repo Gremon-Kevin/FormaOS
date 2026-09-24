@@ -5,8 +5,8 @@
 
 use core::arch::asm;
 
-#[path = "../../../../abi/syscall_numbers.rs"]
-mod forma_abi;
+// ABI 编号来自独立 crate（阶段一收敛）。
+use forma_abi;
 
 // 系统调用号（Linux i386）
 pub const SYS_EXIT: u32 = forma_abi::SYS_EXIT;

@@ -13,8 +13,8 @@ use core::{
     panic::PanicInfo,
 };
 use unwinding::custom_eh_frame_finder::{self, EhFrameFinder, FrameInfo, FrameInfoKind};
-#[path = "../../../abi/syscall_numbers.rs"]
-mod forma_abi;
+// ABI 编号来自独立 crate（阶段一收敛）。
+pub(crate) use forma_abi as forma_abi;
 const SYS_READ: u64 = forma_abi::SYS_READ as u64;
 const SYS_WRITE: u64 = forma_abi::SYS_WRITE as u64;
 const SYS_OPEN: u64 = forma_abi::SYS_OPEN as u64;

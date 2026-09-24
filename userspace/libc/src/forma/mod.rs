@@ -5,19 +5,11 @@
 // real Rust std is built for the "forma" target via -Zbuild-std, its
 // `extern crate libc` resolves to this crate.
 //
-// Syscall numbers match those defined in userspace/dynrt/src/syscall.rs:
-//   read=3, write=4, open=5, close=6, fork=2, execve=11, exit=1,
-//   mmap=90, munmap=91, mprotect=125, getpid=20, getuid=24, getgid=47,
-//   clock_gettime=228, nanosleep=229, poll=168, select=142,
-//   kill=37, sigaction=48, sigreturn=119, sigprocmask=126,
-//   dup=41, dup2=63, pipe=42, getdents=217, arch_prctl=158,
-//   wait4=114, chdir=12, getcwd=183, access=33, umask=60,
-//   stat=106, fstat=108, mkdir=39, rmdir=40, unlink=10, rename=38,
-//   lseek=19, ftruncate=93, chmod=230, fstatat=282, openat=280,
-//   mkdirat=281, unlinkat=283, renameat=284, clone=120, reboot=88,
+// Syscall numbers come from the forma-abi crate (abi/src/lib.rs, the single
+// source of truth; BSD-lineage classification — see its header).
 
-#[path = "../../../../abi/syscall_numbers.rs"]
-mod forma_syscall_abi;
+// ABI 编号来自独立 crate（阶段一收敛）。
+use forma_abi as forma_syscall_abi;
 
 use crate::*;
 

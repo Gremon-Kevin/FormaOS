@@ -17,6 +17,8 @@ const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const O_RDWR: u32 = 2;
 
+use forma_abi::{SYS_PTY_ALLOC, SYS_PTY_QUERY};
+
 fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
     let r: i64;
     unsafe {
@@ -34,10 +36,10 @@ fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 
 fn pty_alloc(path: &mut [u8]) -> i32 {
-    syscall3(370, path.as_mut_ptr() as u64, path.len() as u64, 0) as i32
+    syscall3(forma_abi::SYS_PTY_ALLOC as u64, path.as_mut_ptr() as u64, path.len() as u64, 0) as i32
 }
 fn pty_query(buf: &mut [u8]) -> i32 {
-    syscall3(371, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i32
+    syscall3(forma_abi::SYS_PTY_QUERY as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i32
 }
 fn open_path(path: &str, flags: u32) -> i32 {
     let mut cbuf = [0u8; 64];

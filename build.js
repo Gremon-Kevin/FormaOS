@@ -745,6 +745,68 @@ function removeTargetDirectories(root) {
     }
 }
 
+// ABI 门禁：syscall 编号唯一性、abi 之外禁止第二数字表/#[path] 包含/asm 硬编号。
+// 离线运行（node build.js verify），不依赖 QEMU。
+function doVerify() {
+    const problems = [];
+    const abiDir = path.join(ROOT, 'abi', 'src');
+    const abiFiles = [];
+    (function walk(dir) {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(full);
+            else if (entry.name.endsWith('.rs')) abiFiles.push(full);
+        }
+    })(abiDir);
+
+    // 1. syscall 编号唯一性
+    const numbers = new Map();
+    for (const file of abiFiles) {
+        const text = fs.readFileSync(file, 'utf-8');
+        for (const m of text.matchAll(/pub const (SYS_\w+): u32 = (\d+);/g)) {
+            const [, name, value] = m;
+            if (numbers.has(value)) {
+                problems.push(`duplicate syscall number ${value}: ${numbers.get(value)} vs ${name} (${file})`);
+            }
+            numbers.set(value, name);
+        }
+    }
+    if (numbers.size === 0) problems.push('no SYS_ constants found under abi/src');
+
+    // 2. abi 之外禁止：第二 SYS_ 数字表 / #[path] 包含 abi / asm 硬编号
+    const scanRoots = [path.join(ROOT, 'src'), path.join(ROOT, 'userspace')];
+    for (const rootDir of scanRoots) {
+        (function walk(dir) {
+            if (dir.includes(`${path.sep}target${path.sep}`) || /\\target$/.test(dir) || dir.endsWith(`${path.sep}abi`)) return;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === '.git' || entry.name === 'node_modules') continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) { walk(full); continue; }
+                if (!entry.name.endsWith('.rs')) continue;
+                const text = fs.readFileSync(full, 'utf-8');
+                const rel = path.relative(ROOT, full);
+                for (const line of text.split('\n')) {
+                    if (/pub const SYS_\w+: u32 = \d+/.test(line)) {
+                        problems.push(`second syscall number table: ${rel}: ${line.trim()}`);
+                    }
+                    if (/#[\[]path\s*=\s*"[^"]*abi\//.test(line)) {
+                        problems.push(`#[path] include of abi (use the forma-abi crate): ${rel}: ${line.trim()}`);
+                    }
+                    if (/"rax"\)\s+\d+u64/.test(line) || /syscall\w*\(\s*\d+\s*[,)]/.test(line)) {
+                        problems.push(`raw numeric syscall: ${rel}: ${line.trim()}`);
+                    }
+                }
+            }
+        })(rootDir);
+    }
+
+    if (problems.length > 0) {
+        for (const p of problems) console.error(`[verify] FAIL: ${p}`);
+        throw new BuildError(`verify failed: ${problems.length} problem(s)`);
+    }
+    console.log(`==> [verify] OK: ${numbers.size} syscall numbers unique, no stray tables/#[path]/raw numerics`);
+}
+
 function doClean() {
     console.log('==> 清理构建产物...');
 
@@ -796,6 +858,7 @@ switch (cmd) {
     case 'dynamic-test': doDynamicBuild(null, { skipUutils: true }); break;
     case 'pack-no-uutils': packDisk({ skipUutils: true }); break;
     case 'clean': doClean(); break;
+    case 'verify': doVerify(); break;
     default:
         console.log('闂備焦妞垮鍧楀礉瀹ュ洦鍏? node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|clean]');
         process.exit(1);

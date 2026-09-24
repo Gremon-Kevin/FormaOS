@@ -3,9 +3,14 @@
 version = 4
 
 [[package]]
+name = "forma-abi"
+version = "0.1.0"
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 dependencies = [
+ "forma-abi",
  "rustc-std-workspace-core",
 ]
 
