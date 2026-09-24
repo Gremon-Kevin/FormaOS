@@ -878,7 +878,7 @@ pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
     let ret: i64;
     core::arch::asm!(
         "syscall",
-        inlateout("rax") 220u64 => ret,
+        inlateout("rax") crate::forma_abi::SYS_GETPROCS as u64 => ret,
         in("rdi") buf as u64,
         in("rsi") len as u64,
         lateout("rcx") _, lateout("r11") _,
@@ -891,7 +891,7 @@ pub unsafe extern "C" fn forma_schedstat(pid: i32) -> u64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
-        inlateout("rax") 384u64 => ret,
+        inlateout("rax") crate::forma_abi::SYS_LAST_SCHED as u64 => ret,
         in("rdi") pid as u64,
         lateout("rcx") _, lateout("r11") _,
         options(nostack)
@@ -903,7 +903,7 @@ pub unsafe extern "C" fn forma_boot_log_dump(buf: *mut u8, len: usize) -> isize 
     let ret: isize;
     core::arch::asm!(
         "syscall",
-        inlateout("rax") 385u64 => ret,
+        inlateout("rax") crate::forma_abi::SYS_BOOT_LOG_DUMP as u64 => ret,
         in("rdi") buf as u64,
         in("rsi") len as u64,
         lateout("rcx") _, lateout("r11") _,
@@ -918,7 +918,7 @@ pub unsafe extern "C" fn forma_last_sched(pid: i32) -> u64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
-        inlateout("rax") 384u64 => ret,
+        inlateout("rax") crate::forma_abi::SYS_LAST_SCHED as u64 => ret,
         in("rdi") pid as u64,
         lateout("rcx") _, lateout("r11") _,
         options(nostack)

@@ -34,6 +34,7 @@ extern "C" fn dynprobe_fini() {
     unsafe {
         core::arch::asm!(
             "syscall",
+            // SYS_WRITE = 4（BSD 谱系，见 abi/syscall_numbers.rs）
             inlateout("rax") 4u64 => _,
             in("rdi") 1u64,
             in("rsi") bytes.as_ptr() as u64,
