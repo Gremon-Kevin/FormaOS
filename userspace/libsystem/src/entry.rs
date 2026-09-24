@@ -27,18 +27,11 @@ static FORMA_UNWINDER: extern "C-unwind" fn(
 //   [rsp+0]                    = argc  (u64)
 //   [rsp+8 ..]                 = argv[0..argc] (u64 ptrs), then NULL
 //   [rsp+8+(argc+1)*8 ..]      = envp[0..envc] (u64 ptrs), then NULL
+//
+// Defined as a Rust naked function (not global_asm) so rustc includes it in
+// the cdylib export list: lld resolves the executable entry symbol from the
+// loaded libsystem.so dynsym, and global_asm symbols are stripped from it.
 // -----------------------------------------------------------------------
-/// `_start` — entry point for Rust std executables on FormaOS.
-///
-/// Stack layout on entry (System-V x86_64, established by the kernel or the
-/// dynamic linker's rtld_enter handoff):
-///   [rsp+0]                = argc  (u64)
-///   [rsp+8 ..]             = argv[0..argc] (u64 ptrs), then NULL
-///   [rsp+8+(argc+1)*8 ..]  = envp[0..envc] (u64 ptrs), then NULL
-///
-/// Defined as a Rust naked function (not global_asm) so rustc includes it in
-/// the cdylib export list: lld resolves the executable entry symbol from the
-/// loaded libsystem.so dynsym, and global_asm symbols are stripped from it.
 #[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> () {

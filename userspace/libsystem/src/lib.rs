@@ -879,7 +879,7 @@ pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn forma_schedstat(pid: i32) -> u64 {
-    unsafe { syscall6_raw(crate::forma_abi::SYS_LAST_SCHED as u64, pid as u64, 0, 0, 0, 0, 0) }
+    forma_last_sched(pid)
 }
 #[no_mangle]
 pub unsafe extern "C" fn forma_boot_log_dump(buf: *mut u8, len: usize) -> isize {
