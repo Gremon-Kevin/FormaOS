@@ -1,4 +1,4 @@
-//! libc.so 鈥?FormaOS libc 鍏变韩搴撳敮涓€瀹炵幇
+//! libc.so：FormaOS libc 的共享库实现。
 //!
 //!  Ա  macOS ְ     :
 //!   libsystem.so = 鍔ㄦ€侀摼鎺ヨ繍琛屾椂 (dl*/eh/atexit/alloc/string/system_*)
@@ -244,11 +244,11 @@ const _: () = {
     assert!(SYS_write == 4);
     assert!(SYS_open == 5);
     assert!(SYS_close == 6);
-    assert!(SYS_chown == 390);
-    assert!(SYS_openat == 280);
-    assert!(SYS_fstatat == 282);
-    assert!(SYS_utimensat == 398);
-    assert!(SYS_futimens == 399);
+    assert!(SYS_chown == 16);
+    assert!(SYS_openat == 499);
+    assert!(SYS_fstatat == 493);
+    assert!(SYS_utimensat == 547);
+    assert!(SYS_futimens == 546);
     assert!(SYS_lseek == crate::forma_abi::SYS_LSEEK as c_ulong);
     assert!(SYS_sysconf == crate::forma_abi::SYS_SYSCONF as c_ulong);
 };

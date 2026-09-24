@@ -1,223 +1,257 @@
-//! FormaOS syscall ABI. This is the only source of syscall numbers.
-//!
-//! Every consumer (kernel, libc, libsystem, dynrt and user programs) must
-//! include this file. Numbers are never inferred from another OS ABI.
+// abi/syscall_numbers.rs — FormaOS syscall 编号唯一来源
+//
+// 编号分区原则（不沿用 Linux 编号顺序）：
+//   1. 经典 Unix 调用直接采用 FreeBSD 谱系编号（sys/kern/syscalls.master，
+//      与 BSD/macOS 传统一致，便于文献对照与生态迁移）；
+//   2. Forma 原生族（BSD 没有的调用）从 640 起按子系统分块，每块 16 宽；
+//      606-639 留给 FreeBSD 上游增长；
+//   3. 预留区：871-899 扩展、900-907 媒体、908-915 IOQ、916-923 AI 加速；
+//   4. 网络调用同样沿用 BSD 编号（socket=97 等），不设独立预留段；
+//   5. errno 数值保持 POSIX 标准。
+//
+// 本文件是 syscall 编号的唯一来源：任何其他位置的编号定义都是错误。
+// 修改编号 = 内核 + libsystem 同步重编译（两者均经 abi:: 命名常量引用）。
 
+// ---- 系统控制（BSD 谱系 + Forma 原生） ----
+pub const SYS_REBOOT: u32 = 55;
+pub const SYS_GETRANDOM: u32 = 563;
+pub const SYS_SYSLOG: u32 = 659;
+pub const SYS_BOOT_LOG_DUMP: u32 = 660;
+pub const SYS_RTC_READ: u32 = 661;
+pub const SYS_ARCH_PRCTL: u32 = 662;
+pub const SYS_REBOOT_HARD: u32 = 671;
+
+// ---- 进程与线程（BSD 谱系 + Forma 原生） ----
 pub const SYS_EXIT: u32 = 1;
 pub const SYS_FORK: u32 = 2;
+pub const SYS_WAIT4: u32 = 7;
+pub const SYS_BRK: u32 = 17;
+pub const SYS_GETPID: u32 = 20;
+pub const SYS_SETUID: u32 = 23;
+pub const SYS_GETUID: u32 = 24;
+pub const SYS_PTRACE: u32 = 26;
+pub const SYS_GETPPID: u32 = 39;
+pub const SYS_GETGID: u32 = 47;
+pub const SYS_EXECVE: u32 = 59;
+pub const SYS_GETRLIMIT: u32 = 144;
+pub const SYS_SETGID: u32 = 181;
+pub const SYS_GETPROCS: u32 = 658;
+pub const SYS_GETENV: u32 = 663;
+pub const SYS_SETENV: u32 = 664;
+pub const SYS_UNSETENV: u32 = 665;
+pub const SYS_PRLIMIT64: u32 = 668;
+pub const SYS_SYSCONF: u32 = 670;
+pub const SYS_CLONE: u32 = 672;
+pub const SYS_THREAD_EXIT: u32 = 673;
+pub const SYS_GETTID: u32 = 674;
+pub const SYS_SET_TID_ADDRESS: u32 = 675;
+pub const SYS_FUTEX: u32 = 676;
+pub const SYS_WAIT: u32 = 677;
+pub const SYS_EXIT_GROUP: u32 = 678;
+
+// ---- 内存与共享内存（BSD 谱系 + Forma 原生） ----
+pub const SYS_MSYNC: u32 = 65;
+pub const SYS_MUNMAP: u32 = 73;
+pub const SYS_MPROTECT: u32 = 74;
+pub const SYS_MMAP: u32 = 477;
+pub const SYS_SWAPOUT: u32 = 640;
+pub const SYS_SHM_CREATE: u32 = 641;
+pub const SYS_SHM_CREATE_EX: u32 = 642;
+pub const SYS_SHM_GET_ATTRS: u32 = 643;
+pub const SYS_SHM_GET_ATTRS_EX: u32 = 644;
+pub const SYS_SHM_MAP: u32 = 645;
+pub const SYS_SHM_RESIZE: u32 = 646;
+pub const SYS_SHM_UNMAP: u32 = 647;
+pub const SYS_RESIZE: u32 = 648;
+
+// ---- 文件与目录（BSD 谱系 + Forma 原生） ----
 pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
 pub const SYS_OPEN: u32 = 5;
 pub const SYS_CLOSE: u32 = 6;
-pub const SYS_CREAT: u32 = 8;
-pub const SYS_WAIT: u32 = 7;
+pub const SYS_LINK: u32 = 9;
 pub const SYS_UNLINK: u32 = 10;
-pub const SYS_EXECVE: u32 = 11;
 pub const SYS_CHDIR: u32 = 12;
+pub const SYS_FCHDIR: u32 = 13;
 pub const SYS_MKNOD: u32 = 14;
-pub const SYS_GETPID: u32 = 20;
+pub const SYS_CHMOD: u32 = 15;
+pub const SYS_CHOWN: u32 = 16;
 pub const SYS_LSEEK: u32 = 19;
-pub const SYS_GETPPID: u32 = 64;
-pub const SYS_GETUID: u32 = 24;
 pub const SYS_ACCESS: u32 = 33;
-pub const SYS_KILL: u32 = 37;
-pub const SYS_RENAME: u32 = 38;
-pub const SYS_MKDIR: u32 = 39;
-pub const SYS_RMDIR: u32 = 40;
+pub const SYS_SYMLINK: u32 = 57;
+pub const SYS_READLINK: u32 = 58;
+pub const SYS_UMASK: u32 = 60;
+pub const SYS_FSTAT: u32 = 62;
+pub const SYS_FCNTL: u32 = 92;
+pub const SYS_FSYNC: u32 = 95;
+pub const SYS_FCHOWN: u32 = 123;
+pub const SYS_FCHMOD: u32 = 124;
+pub const SYS_RENAME: u32 = 128;
+pub const SYS_FTRUNCATE: u32 = 130;
+pub const SYS_FLOCK: u32 = 131;
+pub const SYS_MKDIR: u32 = 136;
+pub const SYS_RMDIR: u32 = 137;
+pub const SYS_GETDENTS64: u32 = 156;
+pub const SYS_GETCWD: u32 = 203;
+pub const SYS_FSTATAT: u32 = 493;
+pub const SYS_MKDIRAT: u32 = 496;
+pub const SYS_OPENAT: u32 = 499;
+pub const SYS_RENAMEAT: u32 = 501;
+pub const SYS_UNLINKAT: u32 = 503;
+pub const SYS_FUTIMENS: u32 = 546;
+pub const SYS_UTIMENSAT: u32 = 547;
+pub const SYS_STAT_META: u32 = 656;
+pub const SYS_FSTAT_META: u32 = 657;
+pub const SYS_CREAT: u32 = 720;
+pub const SYS_STAT: u32 = 721;
+
+// ---- fd 管理与多路复用（BSD 谱系） ----
 pub const SYS_DUP: u32 = 41;
 pub const SYS_PIPE: u32 = 42;
-pub const SYS_GETENV: u32 = 44;
-pub const SYS_SETENV: u32 = 45;
-pub const SYS_UNSETENV: u32 = 46;
-pub const SYS_GETGID: u32 = 47;
-pub const SYS_TTY_COL: u32 = 43;
-pub const SYS_SIGACTION: u32 = 48;
 pub const SYS_IOCTL: u32 = 54;
-pub const SYS_SETPGID: u32 = 57;
-pub const SYS_UMASK: u32 = 60;
-pub const SYS_DUP2: u32 = 63;
-pub const SYS_FCNTL: u32 = 72;
-pub const SYS_RTC_READ: u32 = 78;
-pub const SYS_REBOOT: u32 = 88;
-pub const SYS_MMAP: u32 = 90;
-pub const SYS_MUNMAP: u32 = 91;
-pub const SYS_MSYNC: u32 = 92;
-pub const SYS_FTRUNCATE: u32 = 93;
-pub const SYS_GETRLIMIT: u32 = 96;
-pub const SYS_PTRACE: u32 = 101;
-pub const SYS_SYSLOG: u32 = 103;
-pub const SYS_STAT: u32 = 106;
-pub const SYS_FSTAT: u32 = 108;
-pub const SYS_GETPGRP: u32 = 111;
-pub const SYS_SETSID: u32 = 112;
-pub const SYS_WAIT4: u32 = 114;
-pub const SYS_SIGRETURN: u32 = 119;
-pub const SYS_CLONE: u32 = 120;
-pub const SYS_GETPGID: u32 = 121;
-pub const SYS_GETSID: u32 = 124;
-pub const SYS_MPROTECT: u32 = 125;
-pub const SYS_SIGPROCMASK: u32 = 126;
-pub const SYS_TCGETPGRP: u32 = 131;
-pub const SYS_TCSETPGRP: u32 = 132;
-pub const SYS_SELECT: u32 = 142;
-pub const SYS_SCHED_GETPARAM: u32 = 143;
-pub const SYS_SCHED_SETSCHEDULER: u32 = 144;
-pub const SYS_SCHED_GETSCHEDULER: u32 = 145;
-pub const SYS_SIGRESTORER: u32 = 150;
-pub const SYS_ARCH_PRCTL: u32 = 158;
-pub const SYS_RTLD_REGISTER_FINI: u32 = 159;
-pub const SYS_RTLD_REGISTER_TLS: u32 = 160;
-pub const SYS_RTLD_UNREGISTER_TLS: u32 = 161;
-pub const SYS_SCHED_YIELD: u32 = 162;
-pub const SYS_RTLD_ROLLBACK_TLS: u32 = 163;
-pub const SYS_RTLD_ENTER: u32 = 164;
-pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = 165;
-pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGE: u32 = 166;
-pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = 167;
-pub const SYS_POLL: u32 = 168;
-pub const SYS_RTLD_EPOCH: u32 = 170;
-pub const SYS_GETCWD: u32 = 183;
-pub const SYS_GETDENTS64: u32 = 217;
-pub const SYS_SYSCONF: u32 = 215;
-pub const SYS_SCHED_SETPARAM: u32 = 201;
-pub const SYS_FUTEX: u32 = 202;
-pub const SYS_GETPROCS: u32 = 220;
-pub const SYS_CLOCK_GETTIME: u32 = 228;
-pub const SYS_NANOSLEEP: u32 = 229;
-pub const SYS_CHMOD: u32 = 230;
-pub const SYS_STAT_META: u32 = 231;
-pub const SYS_FSTAT_META: u32 = 232;
-pub const SYS_SETUID: u32 = 233;
-pub const SYS_SETGID: u32 = 234;
-pub const SYS_SYSTEM_WRITE: u32 = 255;
-pub const SYS_EXIT_GROUP: u32 = 252;
-pub const SYS_GETTID: u32 = 253;
-pub const SYS_THREAD_EXIT: u32 = 254;
-pub const SYS_SET_TID_ADDRESS: u32 = 257;
-pub const SYS_GETRANDOM: u32 = 318;
-pub const SYS_PORT_CREATE: u32 = 320;
-pub const SYS_PORT_SEND: u32 = 321;
-pub const SYS_PORT_RECV: u32 = 322;
-pub const SYS_PORT_TRYRECV: u32 = 323;
-pub const SYS_SIGNAL_CREATE: u32 = 324;
-pub const SYS_SIGNAL_POST: u32 = 325;
-pub const SYS_SIGNAL_WAIT: u32 = 326;
-pub const SYS_SIGNAL_TRYWAIT: u32 = 327;
-pub const SYS_SHM_CREATE: u32 = 328;
-pub const SYS_SHM_MAP: u32 = 329;
-pub const SYS_SHM_UNMAP: u32 = 330;
-pub const SYS_SHM_GET_ATTRS: u32 = 331;
-pub const SYS_NS_CREATE: u32 = 333;
-pub const SYS_NS_REGISTER: u32 = 334;
-pub const SYS_NS_LOOKUP: u32 = 335;
-pub const SYS_NS_LIST: u32 = 336;
-pub const SYS_NS_UNREGISTER: u32 = 337;
-pub const SYS_PORT_SETOPT: u32 = 341;
-pub const SYS_PORT_ACCEPT: u32 = 342;
-pub const SYS_PORT_POLL: u32 = 343;
-pub const SYS_SHM_CREATE_EX: u32 = 344;
-pub const SYS_SHM_GET_ATTRS_EX: u32 = 345;
-pub const SYS_NS_REGISTER_NAMED: u32 = 347;
-pub const SYS_NS_LOOKUP_IN: u32 = 348;
-pub const SYS_SCHEDSTAT: u32 = 349;
-pub const SYS_SWAPOUT: u32 = 350;
-pub const SYS_DSM_DEVLIST: u32 = 351;
-pub const SYS_DSM_DRIVER_REGISTER: u32 = 352;
-pub const SYS_DSM_DRIVER_HEARTBEAT: u32 = 353;
-pub const SYS_DSM_DRIVER_UNREGISTER: u32 = 356;
-pub const SYS_DSM_EVENTS: u32 = 354;
-pub const SYS_DSM_HB_AGE: u32 = 355;
-pub const SYS_DSM_SET_STATE: u32 = 357;
-pub const SYS_DSM_SHM_CREATE: u32 = 358;
-pub const SYS_DSM_ATTACH: u32 = 359;
-pub const SYS_DSM_LOOKUP: u32 = 360;
-pub const SYS_DSM_SVC_REGISTER: u32 = 361;
-pub const SYS_DSM_SVC_QUERY: u32 = 362;
-pub const SYS_SHM_RESIZE: u32 = 332;
-pub const SYS_CAP_GET_TYPE: u32 = 774;
-pub const SYS_PTY_ALLOC: u32 = 370;
-pub const SYS_PTY_QUERY: u32 = 371;
-pub const SYS_PTY_OPEN_SLAVE: u32 = 372;
-pub const SYS_CONSOLE_WRITE: u32 = 373;
-pub const SYS_CLOCK_NANOSLEEP: u32 = 380;
-pub const SYS_LAST_SCHED: u32 = 384;
-pub const SYS_FCHMOD: u32 = 395;
-pub const SYS_FCHOWN: u32 = 396;
-pub const SYS_SCHED_SETAFFINITY: u32 = 378;
-pub const SYS_SCHED_GETAFFINITY: u32 = 379;
-pub const SYS_BOOT_LOG_DUMP: u32 = 385;
-pub const SYS_CHOWN: u32 = 390;
-pub const SYS_FSYNC: u32 = 392;
-pub const SYS_REBOOT_HARD: u32 = 393;
-pub const SYS_FLOCK: u32 = 394;
-pub const SYS_RESIZE: u32 = 397;
-pub const SYS_UTIMENSAT: u32 = 398;
-pub const SYS_FUTIMENS: u32 = 399;
-pub const SYS_TIMERFD_CREATE: u32 = 381;
-pub const SYS_TIMERFD_SETTIME: u32 = 382;
-pub const SYS_TIMERFD_GETTIME: u32 = 383;
+pub const SYS_DUP2: u32 = 90;
+pub const SYS_SELECT: u32 = 93;
+pub const SYS_POLL: u32 = 209;
 
-// Process memory/resource calls occupy the end of the core process range.
-pub const SYS_BRK: u32 = 258;
-pub const SYS_PRLIMIT64: u32 = 259;
+// ---- 信号（BSD 谱系 + Forma 原生） ----
+pub const SYS_KILL: u32 = 37;
+pub const SYS_SIGACTION: u32 = 46;
+pub const SYS_SIGPROCMASK: u32 = 48;
+pub const SYS_SIGRETURN: u32 = 103;
+pub const SYS_SIGNAL_CREATE: u32 = 688;
+pub const SYS_SIGNAL_POST: u32 = 689;
+pub const SYS_SIGNAL_WAIT: u32 = 690;
+pub const SYS_SIGNAL_TRYWAIT: u32 = 691;
+pub const SYS_SIGRESTORER: u32 = 692;
 
-// *at and link operations occupy the dedicated extended filesystem range.
-pub const SYS_OPENAT: u32 = 280;
-pub const SYS_MKDIRAT: u32 = 281;
-pub const SYS_FSTATAT: u32 = 282;
-pub const SYS_UNLINKAT: u32 = 283;
-pub const SYS_RENAMEAT: u32 = 284;
-pub const SYS_FCHDIR: u32 = 285;
-pub const SYS_SYMLINK: u32 = 286;
-pub const SYS_LINK: u32 = 287;
-pub const SYS_READLINK: u32 = 288;
+// ---- 时间（BSD 谱系 + Forma 原生） ----
+pub const SYS_CLOCK_GETTIME: u32 = 232;
+pub const SYS_NANOSLEEP: u32 = 240;
+pub const SYS_TIMERFD_CREATE: u32 = 704;
+pub const SYS_TIMERFD_SETTIME: u32 = 705;
+pub const SYS_TIMERFD_GETTIME: u32 = 706;
+pub const SYS_CLOCK_NANOSLEEP: u32 = 707;
 
-// Security ABI. Capability and policy operations live here, outside IPC.
-pub const SYS_CAP_CREATE: u32 = 768;
-pub const SYS_CAP_CLONE: u32 = 769;
-pub const SYS_CAP_CLOSE: u32 = 770;
-pub const SYS_CAP_RESTRICT: u32 = 771;
-pub const SYS_CAP_GRANT: u32 = 772;
-pub const SYS_CAP_REVOKE: u32 = 773;
-pub const SYS_CAP_TRANSFER: u32 = 775;
-pub const SYS_CAP_CLONE_RIGHTS: u32 = 776;
-// 777-779 reserved (SYS_CAP_QUERY was 774, colliding with SYS_CAP_GET_TYPE; moved to 777 before first external use).
-pub const SYS_CAP_QUERY: u32 = 777;
-pub const SYS_SANDBOX_CREATE: u32 = 780;
-pub const SYS_SANDBOX_ENTER: u32 = 781;
-pub const SYS_SANDBOX_SET_POLICY: u32 = 782;
-pub const SYS_SANDBOX_QUERY_POLICY: u32 = 783;
-pub const SYS_AUDIT_OPEN: u32 = 790;
-pub const SYS_AUDIT_READ: u32 = 791;
-pub const SYS_AUDIT_SET_FILTER: u32 = 792;
-pub const SYS_CRED_GET: u32 = 800;
-pub const SYS_CRED_SET: u32 = 801;
-pub const SYS_GROUP_GET: u32 = 802;
-pub const SYS_GROUP_SET: u32 = 803;
-pub const SYS_SECUREBITS: u32 = 804;
-pub const SYS_PRIVILEGE_DROP: u32 = 805;
+// ---- 调度（BSD 谱系 + Forma 原生） ----
+pub const SYS_SCHED_SETPARAM: u32 = 327;
+pub const SYS_SCHED_GETPARAM: u32 = 328;
+pub const SYS_SCHED_SETSCHEDULER: u32 = 329;
+pub const SYS_SCHED_GETSCHEDULER: u32 = 330;
+pub const SYS_SCHED_YIELD: u32 = 331;
+pub const SYS_SCHEDSTAT: u32 = 752;
+pub const SYS_SCHED_SETAFFINITY: u32 = 753;
+pub const SYS_SCHED_GETAFFINITY: u32 = 754;
+pub const SYS_LAST_SCHED: u32 = 755;
 
-// Reserved for the future network stack. No other subsystem may allocate here.
-pub const SYS_NET_FIRST: u32 = 512;
-pub const SYS_SOCKET: u32 = 512;
-pub const SYS_SOCKETPAIR: u32 = 513;
-pub const SYS_BIND: u32 = 514;
-pub const SYS_LISTEN: u32 = 515;
-pub const SYS_ACCEPT: u32 = 516;
-pub const SYS_CONNECT: u32 = 517;
-pub const SYS_SHUTDOWN: u32 = 518;
-pub const SYS_GETSOCKNAME: u32 = 519;
-pub const SYS_GETPEERNAME: u32 = 520;
-pub const SYS_SEND: u32 = 521;
-pub const SYS_RECV: u32 = 522;
-pub const SYS_SENDTO: u32 = 523;
-pub const SYS_RECVFROM: u32 = 524;
-pub const SYS_SENDMSG: u32 = 525;
-pub const SYS_RECVMSG: u32 = 526;
-pub const SYS_SETSOCKOPT: u32 = 527;
-pub const SYS_GETSOCKOPT: u32 = 528;
-pub const SYS_NET_POLL: u32 = 529;
-pub const SYS_IF_NAMETOINDEX: u32 = 530;
-pub const SYS_GETIFADDRS: u32 = 531;
-pub const SYS_NETCTL: u32 = 532;
-pub const SYS_NET_LAST: u32 = 639;
+// ---- 终端与会话（BSD 谱系 + Forma 原生） ----
+pub const SYS_GETPGRP: u32 = 81;
+pub const SYS_SETPGID: u32 = 82;
+pub const SYS_SETSID: u32 = 147;
+pub const SYS_GETPGID: u32 = 207;
+pub const SYS_GETSID: u32 = 310;
+pub const SYS_PTY_ALLOC: u32 = 736;
+pub const SYS_PTY_QUERY: u32 = 737;
+pub const SYS_PTY_OPEN_SLAVE: u32 = 738;
+pub const SYS_CONSOLE_WRITE: u32 = 739;
+pub const SYS_TTY_COL: u32 = 740;
+pub const SYS_TCGETPGRP: u32 = 741;
+pub const SYS_TCSETPGRP: u32 = 742;
+pub const SYS_SYSTEM_WRITE: u32 = 743;
+
+// ---- 端口 IPC（Forma 原生） ----
+pub const SYS_PORT_CREATE: u32 = 768;
+pub const SYS_PORT_SEND: u32 = 769;
+pub const SYS_PORT_RECV: u32 = 770;
+pub const SYS_PORT_POLL: u32 = 771;
+pub const SYS_PORT_TRYRECV: u32 = 772;
+pub const SYS_PORT_ACCEPT: u32 = 773;
+pub const SYS_PORT_SETOPT: u32 = 774;
+
+// ---- 命名空间（Forma 原生） ----
+pub const SYS_NS_CREATE: u32 = 784;
+pub const SYS_NS_REGISTER: u32 = 785;
+pub const SYS_NS_REGISTER_NAMED: u32 = 786;
+pub const SYS_NS_UNREGISTER: u32 = 787;
+pub const SYS_NS_LOOKUP: u32 = 788;
+pub const SYS_NS_LOOKUP_IN: u32 = 789;
+pub const SYS_NS_LIST: u32 = 790;
+
+// ---- DSM 设备服务（Forma 原生） ----
+pub const SYS_DSM_DEVLIST: u32 = 800;
+pub const SYS_DSM_DRIVER_REGISTER: u32 = 801;
+pub const SYS_DSM_DRIVER_HEARTBEAT: u32 = 802;
+pub const SYS_DSM_DRIVER_UNREGISTER: u32 = 803;
+pub const SYS_DSM_EVENTS: u32 = 804;
+pub const SYS_DSM_HB_AGE: u32 = 805;
+pub const SYS_DSM_SET_STATE: u32 = 806;
+pub const SYS_DSM_SHM_CREATE: u32 = 807;
+pub const SYS_DSM_ATTACH: u32 = 808;
+pub const SYS_DSM_LOOKUP: u32 = 809;
+pub const SYS_DSM_SVC_REGISTER: u32 = 810;
+pub const SYS_DSM_SVC_QUERY: u32 = 811;
+
+// ---- 动态装载（Forma 原生） ----
+pub const SYS_RTLD_ENTER: u32 = 832;
+pub const SYS_RTLD_EPOCH: u32 = 833;
+pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = 834;
+pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGE: u32 = 835;
+pub const SYS_RTLD_REGISTER_TLS: u32 = 836;
+pub const SYS_RTLD_UNREGISTER_TLS: u32 = 837;
+pub const SYS_RTLD_ROLLBACK_TLS: u32 = 838;
+pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = 839;
+pub const SYS_RTLD_REGISTER_FINI: u32 = 840;
+
+// ---- 能力与安全（Forma 原生） ----
+pub const SYS_CAP_CREATE: u32 = 848;
+pub const SYS_CAP_CLONE: u32 = 849;
+pub const SYS_CAP_CLOSE: u32 = 850;
+pub const SYS_CAP_RESTRICT: u32 = 851;
+pub const SYS_CAP_GRANT: u32 = 852;
+pub const SYS_CAP_REVOKE: u32 = 853;
+pub const SYS_CAP_TRANSFER: u32 = 854;
+pub const SYS_CAP_QUERY: u32 = 855;
+pub const SYS_CAP_GET_TYPE: u32 = 856;
+pub const SYS_CAP_CLONE_RIGHTS: u32 = 857;
+pub const SYS_SANDBOX_CREATE: u32 = 858;
+pub const SYS_SANDBOX_ENTER: u32 = 859;
+pub const SYS_SANDBOX_SET_POLICY: u32 = 860;
+pub const SYS_SANDBOX_QUERY_POLICY: u32 = 861;
+pub const SYS_AUDIT_OPEN: u32 = 862;
+pub const SYS_AUDIT_READ: u32 = 863;
+pub const SYS_AUDIT_SET_FILTER: u32 = 864;
+pub const SYS_CRED_GET: u32 = 865;
+pub const SYS_CRED_SET: u32 = 866;
+pub const SYS_GROUP_GET: u32 = 867;
+pub const SYS_GROUP_SET: u32 = 868;
+pub const SYS_SECUREBITS: u32 = 869;
+pub const SYS_PRIVILEGE_DROP: u32 = 870;
+
+// ---- 网络（BSD 谱系，实现时启用） ----
+pub const SYS_RECVMSG: u32 = 27;
+pub const SYS_SENDMSG: u32 = 28;
+pub const SYS_RECVFROM: u32 = 29;
+pub const SYS_ACCEPT: u32 = 30;
+pub const SYS_GETPEERNAME: u32 = 31;
+pub const SYS_GETSOCKNAME: u32 = 32;
+pub const SYS_SOCKET: u32 = 97;
+pub const SYS_CONNECT: u32 = 98;
+pub const SYS_SEND: u32 = 101;
+pub const SYS_RECV: u32 = 102;
+pub const SYS_BIND: u32 = 104;
+pub const SYS_SETSOCKOPT: u32 = 105;
+pub const SYS_LISTEN: u32 = 106;
+pub const SYS_GETSOCKOPT: u32 = 118;
+pub const SYS_SENDTO: u32 = 133;
+pub const SYS_SHUTDOWN: u32 = 134;
+pub const SYS_SOCKETPAIR: u32 = 135;
+
+// ---- 网络辅助（Forma 原生） ----
+pub const SYS_GETIFADDRS: u32 = 666;
+pub const SYS_IF_NAMETOINDEX: u32 = 667;
+
+// ---- 预留区（尚未实现，禁止占用） ----
+// 871-899  扩展预留
+// 900-907  媒体管线预留（共享帧 + DSM 服务）
+// 908-915  IOQ 完成队列预留
+// 916-923  AI 加速器预留
+

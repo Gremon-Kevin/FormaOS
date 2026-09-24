@@ -278,15 +278,17 @@ pub const SYS_utimensat: c_long = forma_syscall_abi::SYS_UTIMENSAT as c_long;
 pub const SYS_futimens: c_long = forma_syscall_abi::SYS_FUTIMENS as c_long;
 
 const _: () = {
+    // Tripwires: libc's aliases must track abi/syscall_numbers.rs exactly.
+    // The pinned values follow the BSD-lineage scheme (see abi header).
     assert!(SYS_read == 3);
     assert!(SYS_write == 4);
     assert!(SYS_open == 5);
     assert!(SYS_close == 6);
-    assert!(SYS_chown == 390);
-    assert!(SYS_openat == 280);
-    assert!(SYS_fstatat == 282);
-    assert!(SYS_utimensat == 398);
-    assert!(SYS_futimens == 399);
+    assert!(SYS_chown == 16);
+    assert!(SYS_openat == 499);
+    assert!(SYS_fstatat == 493);
+    assert!(SYS_utimensat == 547);
+    assert!(SYS_futimens == 546);
     assert!(SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_long);
     assert!(SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_long);
 };
