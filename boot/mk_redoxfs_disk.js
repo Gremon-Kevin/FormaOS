@@ -299,6 +299,29 @@ function bundledWindowsArchiver() {
     return fs.existsSync(binary) ? binary : null;
 }
 
+// 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会
+// 递归删除仓库内所有 target/ 目录，包含本工具的构建产物）。
+
+// 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会递归
+// 删除仓库内所有 target/ 目录，包括本工具的构建产物）。
+function vendoredArchiver() {
+    if (process.platform !== 'win32') return null;
+    const manifest = path.join(ROOT, 'redoxfs-0.9.1-fixed', 'Cargo.toml');
+    if (!fs.existsSync(manifest)) return null;
+    const target = 'x86_64-pc-windows-gnu';
+    const binary = path.join(ROOT, 'redoxfs-0.9.1-fixed', 'target', target, 'release', 'redoxfs-ar.exe');
+    if (fs.existsSync(binary)) return binary;
+
+    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'stable-x86_64-pc-windows-gnu';
+    console.log('redoxfs-image: building vendored redoxfs-ar (missing after clean)...');
+    // --no-default-features：跳过 fuser（FUSE 挂载依赖在 Windows 上无法编译），
+    // ar 只需要 redoxfs 文件系统实现本体。
+    run('rustup', ['run', toolchain, 'cargo', 'build', '--release', '--target', target,
+        '--bin', 'redoxfs-ar', '--no-default-features', '--features', 'std',
+        '--manifest-path', manifest]);
+    return fs.existsSync(binary) ? binary : null;
+}
+
 function buildRoot(root, cli) {
     for (const entry of CONFIG.directories || []) {
         const output = path.join(root, ...entry.path.split('/').filter(Boolean));
@@ -354,7 +377,9 @@ function main() {
     buildRoot(root, cli);
     writeSystemCache(root);
 
-    const ar = resolveHostTool('redoxfs-ar', 'REDOXFS_AR') || bundledWindowsArchiver();
+    const ar = resolveHostTool('redoxfs-ar', 'REDOXFS_AR')
+        || bundledWindowsArchiver()
+        || vendoredArchiver();
     if (!ar) fail('missing redoxfs-ar; install the host tool, or set REDOXFS_AR/REDOXFS_DIR');
 
     // The root disk contains only RedoxFS. Firmware boot files are packaged

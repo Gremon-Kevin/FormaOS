@@ -142,6 +142,17 @@ const ALL_STD_PACKAGES = [...new Set(
 )];
 let FORMA_STD_TOOLCHAIN;
 
+// -Zbuild-std 的 std 依赖图不继承 workspace [patch]（cargo 警告 "patch was
+// not used in the crate graph"），std 会对接上游 libc 而缺少 forma SYS_* 常
+// 量；构建 std 时必须显式传入这些补丁。
+const PATCH_SOURCES = {
+    libc: 'userspace/libc',
+    rustix: 'third_party/rustix',
+    nix: 'third_party/nix',
+    getrandom: 'third_party/getrandom-0.4.3',
+};
+const cargoPath = value => value.replace(/\\/g, '/');
+
 class BuildError extends Error {}
 
 function requireFile(file, label) {
@@ -318,6 +329,9 @@ function buildFormaStdPackages(packages) {
     const args = [
         'build', '--release', '--target', DYNAMIC_TGT,
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
+        // build-std 的 std 依赖图需要显式 forma 补丁（见 PATCH_SOURCES 注释）。
+        ...Object.entries(PATCH_SOURCES).flatMap(([pkg, rel]) =>
+            ['--config', `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, rel))}"`]),
         // std 闂備礁鎲￠崝鏇㈠箠鎼达絿�?backtrace �?gimli 缂傚倷鐒﹂〃鎰不閹达絻浜归柛褎顨呯粈宀勬煛瀹ュ骸澧伴柣鏂挎噽閳ь剙鐏氬妯尖偓姘緲閵嗘帡宕滄担鐟版�?object/addr2line闂備焦瀵х粙鎺旂矙閹寸姵�?backtrace feature 濠电偞鍨堕幐鎾磻閹炬惌娈介柣鎰硾閻撴劙鏌ｆ惔顔肩仩妞ゆ洘鐟╅幃顔锯偓闈涙憸椤︹晝绱撴担楦挎闁搞劑浜堕幃妤咁敍濮樼厧娈樺┑鐐叉▕娴滄粎鏁畷鍥╃＝闁告劖鍎冲▍娆戠�?
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
@@ -405,6 +419,11 @@ function buildDynamicTests() {
             FORMA_STD_TOOLCHAIN ||= prepareToolchain();
             env.RUSTC = FORMA_STD_TOOLCHAIN.rustc;
             env.CARGO_TARGET_DIR = path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..');
+            // build-std 的 std 依赖图需要显式 forma 补丁（见 PATCH_SOURCES 注释）。
+            for (const pkg of Object.keys(PATCH_SOURCES)) {
+                args.push('--config',
+                    `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
+            }
                         sh(FORMA_STD_TOOLCHAIN.cargo, args, { cwd: path.join(ROOT, project.cwd), env });
         } else {
             sh('cargo', args, { cwd: path.join(ROOT, project.cwd), env });
