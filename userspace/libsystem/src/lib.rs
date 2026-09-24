@@ -875,55 +875,19 @@ pub use posix::*;
 // Forma extensions: process table query / scheduler stats (used by init).
 #[no_mangle]
 pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
-    let ret: i64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") crate::forma_abi::SYS_GETPROCS as u64 => ret,
-        in("rdi") buf as u64,
-        in("rsi") len as u64,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret
+    unsafe { syscall6_raw(crate::forma_abi::SYS_GETPROCS as u64, buf as u64, len as u64, 0, 0, 0, 0) as i64 }
 }
 #[no_mangle]
 pub unsafe extern "C" fn forma_schedstat(pid: i32) -> u64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") crate::forma_abi::SYS_LAST_SCHED as u64 => ret,
-        in("rdi") pid as u64,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret
+    unsafe { syscall6_raw(crate::forma_abi::SYS_LAST_SCHED as u64, pid as u64, 0, 0, 0, 0, 0) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn forma_boot_log_dump(buf: *mut u8, len: usize) -> isize {
-    let ret: isize;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") crate::forma_abi::SYS_BOOT_LOG_DUMP as u64 => ret,
-        in("rdi") buf as u64,
-        in("rsi") len as u64,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret
+    unsafe { syscall6_raw(crate::forma_abi::SYS_BOOT_LOG_DUMP as u64, buf as u64, len as u64, 0, 0, 0, 0) as isize }
 }
-
 #[no_mangle]
 pub unsafe extern "C" fn forma_last_sched(pid: i32) -> u64 {
-
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") crate::forma_abi::SYS_LAST_SCHED as u64 => ret,
-        in("rdi") pid as u64,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret
+    unsafe { syscall6_raw(crate::forma_abi::SYS_LAST_SCHED as u64, pid as u64, 0, 0, 0, 0, 0) }
 }
 pub use posix::sendfile;
 
