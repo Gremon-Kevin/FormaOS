@@ -299,9 +299,6 @@ function bundledWindowsArchiver() {
     return fs.existsSync(binary) ? binary : null;
 }
 
-// 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会
-// 递归删除仓库内所有 target/ 目录，包含本工具的构建产物）。
-
 // 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会递归
 // 删除仓库内所有 target/ 目录，包括本工具的构建产物）。
 function vendoredArchiver() {
