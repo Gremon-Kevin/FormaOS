@@ -44,6 +44,7 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     } else {
         snap.backend.write_at(name, snap.offset, buf)?;
     }
+    super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
     let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
     fd::set_offset(fdno, new_off)?;
@@ -84,6 +85,7 @@ pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
     }
     super::check_access(name, crate::security::Access::Write)?;
     snap.backend.truncate(name, len)?;
+    super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
     Ok(())
 }

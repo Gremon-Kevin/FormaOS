@@ -9,10 +9,10 @@ macro_rules! impl_cc {
     };
 }
 
-// 閺夆晜鐟ょ花铏圭箔閿曗偓瑜板潡寮伴姘辨毉闁?std 闁?unix/linux 闁告帒妫欓弫顕€宕?forma target 濞戞挸顑囩槐顏嗘嫚閹寸偞顦х€殿喗娲滈弫銈夋儍閸曞墎骞?// 濠㈠湱澧楀Σ鎴炵▔鎼达紕鏆柡?libc 妤犵偛鍟胯ぐ鎾礆閸℃ɑ鏆滈柛姘湰閻庮垶鏁嶇仦鐣屾澖闁绘粍澹嗛弫杈ㄦ交閹邦垼鏀介柡鍫㈠枎閸欌剝绂嶉銏㈡皑 libsystem.so 闁圭粯鍔掔欢鐢告晬閸繍鍤犻柡?macOS libSystem闁挎稑顦埀?
+// std 复用 unix/linux PAL；forma target 下 libc 声明在此补齐。
 use crate::{c_char, c_double, c_float, c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulong, c_ushort, c_void, clockid_t, dirent, dirent64, iovec, mode_t, off_t, passwd, pid_t, sa_family_t, siginfo_t, sighandler_t, sigset_t, size_t, sockaddr, socklen_t, ssize_t, stat, time_t, timespec, uid_t, gid_t};
 
-// ---------- 閻㈩垱鎮傞崳?----------
+// ---------- 文件 ----------
 
 // errno
 
@@ -46,7 +46,7 @@ pub const SS_DISABLE: c_int = 2;
 pub const SIGSTKSZ: size_t = 8192;
 pub const AT_MINSIGSTKSZ: c_ulong = 51;
 
-// wait / signal 闁绘鍩栭埀顑跨閻ｎ垳鏁幖浣告
+// wait / signal 等 POSIX 原语。
 pub const WEXITED: c_int = 0x00000004;
 pub const CLD_EXITED: c_int = 1;
 pub const CLD_KILLED: c_int = 2;
@@ -85,7 +85,7 @@ pub const POSIX_SPAWN_SETPGROUP: c_int = 0x02;
 pub const POSIX_SPAWN_SETSID: c_int = 0x04;
 pub const POSIX_SPAWN_SETSIGDEF: c_int = 0x10;
 
-// ---------- 缂侇偉顕ч悗?----------
+// ---------- 线程 ----------
 
 #[repr(C)]
 pub struct stack_t {
@@ -198,7 +198,7 @@ pub struct posix_spawnattr_t {
 }
 impl_cc!(posix_spawnattr_t);
 
-// ---------- 闁告垼濮ら弳鐔哥珶閻楀牊顫栭柨娑樼墕閻ゅ嫰鎮抽幍顔芥殸 libsystem.so 闁圭粯鍔掔欢鐢告晬?----------
+// ---------- libsystem.so 间接调用 ----------
 
 extern "C" {
     pub fn fchmodat(dirfd: c_int, pathname: *const c_char, mode: mode_t, flags: c_int) -> c_int;
@@ -207,6 +207,7 @@ extern "C" {
     pub fn fstatat64(dirfd: c_int, pathname: *const c_char, statbuf: *mut crate::stat64, flags: c_int) -> c_int;
     pub fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int;
     pub fn open64(path: *const c_char, flag: c_int, ...) -> c_int;
+    pub fn open3(path: *const c_char, flags: c_int, mode: c_uint) -> c_int;
     pub fn pause() -> c_int;
     pub fn prctl(option: c_int, ...) -> c_int;
     pub fn preadv(fd: c_int, iov: *const iovec, iovcnt: c_int, offset: off_t) -> ssize_t;
@@ -244,7 +245,7 @@ extern "C" {
     pub fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t;
 }
 
-// ---------- 闁告劕鎳撴禒鍫⑩偓鐟扮箰閸ら亶寮敮顔剧閻庝絻顫夐悥锝団偓瑙勆戦弻?libc 闁汇劌瀚悾?闁告劕鎳撴禒鍫⑩偓鍦仧楠炲洭鏁?----------
+// ---------- libc 直接调用 ----------
 
 #[inline]
 pub unsafe fn CMSG_FIRSTHDR(mhdr: *const msghdr) -> *mut cmsghdr {
@@ -287,7 +288,7 @@ pub const unsafe fn CMSG_LEN(length: c_uint) -> c_uint {
 }
 
 
-// -- CPU affinity閿涘澃td 閻?sys/pal/unix/thread 闂団偓鐟曚緤绱?-
+// -- CPU affinity：std 借 sys/pal/unix/thread 路径 --
 #[repr(C)]
 pub struct cpu_set_t {
     bits: [c_ulong; 16],
@@ -303,14 +304,14 @@ pub fn CPU_COUNT(cpuset: &cpu_set_t) -> c_int {
     count as c_int
 }
 
-// -- 閻㈩垱鎮傞崳娲晬閸︾垊nux ABI 闁稿﹦銆嬬槐婵囩▔鎼达紕鏆柡?libc 濞戞挴鍋撻柤鐤彧缁?-
+// -- 线程：按 Linux ABI 值补齐 libc 声明 --
 pub const TCP_DEFER_ACCEPT: c_int = 9;
 pub const SO_MARK: c_int = 36;
 
-// -- 缂侇偉顕ч悗?--
+// -- 线程 --
 pub type loff_t = c_longlong;
 
-// -- extern 濠㈠湱澧楀Σ鎴︽晬閸繄鏉介柣婊勫閺佽鲸娼婚幇顖ｆ斀闁?libsystem.so 闁圭粯鍔掔欢鐢告晬?-
+// -- extern 块声明 libsystem.so 间接调用 --
 extern "C" {
     pub fn memcpy(dest: *mut c_void, src: *const c_void, n: size_t) -> *mut c_void;
     pub fn res_init() -> c_int;
@@ -331,9 +332,9 @@ extern "C" {
 }
 
 // ============================================================================
-// std 闁?unix/linux PAL 闁?target_os=forma 濞戞挸顑囩槐顏嗘嫚閹寸偛顣查梻鍥ｅ亾闁汇劌瀚棢闁稿繐鎳庨敍鎰板及鎼存稈鍋?// 濞寸姴鎳忛弻濠冩櫠?forma 妤犵偛鍟胯ぐ鎾礆閸℃ɑ鏆滈柨娑樺缁楀寮ㄩ悷鏉啃楅悗瑙勆戦弻?libc 闁稿繑婀圭划顒勭嵁閸愭彃閰遍柨娑欑☉閻栧爼鏌岃箛鎾崇悼 Linux x86_64 ABI
-// 闁稿﹦銆嬬槐妾歵d 閺夆晜鐟ょ花铏规崉椤栨氨绐為柟?Linux 閻犲浂鍘虹粻鐔奉嚕閺囩姵鏆忛柨娑橆檧缁辩渽xtern 闁告垼濮ら弳鐔哥閸涱剝绀嬮柛妯煎枎閻庣兘鏁嶇仦鐣屾澖闁绘粍澹嗛弫?libsystem.so
-// 闁圭粯鍔掔欢鐢稿Υ娣囩Ψkedev/major/minor 闁哄嫷鍨抽崙鑺ユ媴瀹ュ牏绠ョ紒?const fn闁挎稑濂旂粭灞剧▔婵犲啰鍩?libc 濞戞挴鍋撻柡宥呭槻閸炴挳鎳曢弬鍓ц壘婵縿鍊戦埀?// ============================================================================
+// std 的 unix/linux PAL 在 target_os=forma 下复用；未实现的调用内核返 ENOSYS。
+// 这些值按 Linux ABI 填给 std 的 extern 引用；libsystem.so 实现真身。
+// makedev/major/minor 等用 const fn，避免 libc 声明依赖。
 
 // -- errno闁挎稑娼妔m-generic/errno.h闁?-
 
@@ -341,14 +342,14 @@ extern "C" {
 pub const SA_SIGINFO: c_int = 0x0000_0004;
 pub const SA_ONSTACK: c_int = 0x0800_0000;
 
-// -- 濞ｅ洠鈧啿濞囩紓鍌涚墪瑜板潡鏁嶉崸鍗筩h/x86 include/uapi/asm/signal.h闁?-
+// -- 信号：include/uapi/asm/signal.h --
 pub const SIGSTKFLT: c_int = 16;
 pub const SIGPWR: c_int = 30;
 
-// -- TCP 闂侇偄顦甸妴宥夋晬閸ф樆clude/uapi/linux/tcp.h闁?-
+// -- TCP：include/uapi/linux/tcp.h --
 pub const TCP_QUICKACK: c_int = 12;
 
-// -- 闁告柣鍔嶉埀顑跨窔閹藉ジ骞掗妷顖滅glibc dlfcn.h闁挎稒鐡揟LD_DEFAULT 濞戞捁娅ｉ埞鏍矗閵夛妇鍔撮柨?-
+// -- dlfcn：glibc dlfcn.h 的 RTLD_DEFAULT 等定义 --
 pub const RTLD_DEFAULT: *mut c_void = 0 as *mut c_void;
 
 // -- pidfd syscall 号（x86_64 asm/unistd_64.h）--
@@ -365,14 +366,14 @@ pub const SYS_pwritev: c_long = 296;
 pub const SYS_statx: c_long = 332;
 pub const SYS_splice: c_long = 275;
 
-// -- pidfd 閻㈩垱鎮傞崳娲晬閸ф樆clude/uapi/linux/pidfd.h闁?-
+// -- pidfd：include/uapi/linux/pidfd.h --
 pub const PIDFD_INFO_PID: c_uint = 1 << 0;
 pub const PIDFD_INFO_EXIT: c_uint = 1 << 3;
 pub const PIDFD_SIGNAL_PROCESS_GROUP: c_uint = 1 << 2;
 // _IOWR(0xFF, 11, struct pidfd_info)闁挎稑顔抜zeof(pidfd_info) == 64
 pub const PIDFD_GET_INFO: c_ulong = 0xc040_ff0b;
 
-// -- pidfd_info闁挎稑娼焠clude/uapi/linux/pidfd.h闁挎稑鑻粩椋庝沪閳?64 閻庢稒顨夋俊顓㈡晬?-
+// -- pidfd_info：include/uapi/linux/pidfd.h，64 位对齐。--
 #[repr(C)]
 pub struct pidfd_info {
     pub mask: u64,
@@ -392,7 +393,7 @@ pub struct pidfd_info {
 }
 impl_cc!(pidfd_info);
 
-// -- 閻犱焦鍎抽ˇ顒勫矗妞嬪海妞介悷娆欑悼閻栨粓鏁嶉崸鎼噄bc sysmacros.h闁挎稑鐬奸崙鑺ユ媴瀹ュ牏绠ョ紒鐘愁殣缁辨繈寮悩鎻掓暥闁哄秹鏅茬欢椋庢導閺嶇數绀?-
+// -- 设备号：libc sysmacros.h 的 makedev/major/minor --
 pub const fn major(dev: crate::dev_t) -> u32 {
     ((dev >> 8) & 0xfff) as u32
 }
@@ -410,7 +411,7 @@ pub const fn makedev(maj: u32, min: u32) -> crate::dev_t {
         | (min & 0x0000_00ff)
 }
 
-// -- 闁哄倸娲ｅ▎銏㈠寲閼姐倗鍩犻柨娑樼墔缁酣宕㈤悢椋庘偓鐑芥晬濞戞鏉介柣婊勫閺?libsystem.so 闁圭粯鍔掔欢鐢告晬鐏炵偓寮撻柡鈧娑樼槷闁哄啯鍎肩换鎴﹀炊?-ENOSYS闁?-
+// -- 未实现：libsystem.so 间接调用返回 -ENOSYS --
 extern "C" {
     pub fn renameat(
         olddirfd: c_int,

@@ -180,6 +180,19 @@ impl RequestPool {
             self.entries[index] = Request::empty();
         }
     }
+
+    /// 把已分配但已出队的索引压回队首(读失败重试路径)。存量修复:此前
+    /// 重试只把 state 置回 Pending,但 fifo 项在首次提交时已 dequeue,
+    /// 泵只走 fifo → 重试请求永不被重新提交,5 秒停摆后 EIO,重试形同虚设。
+    fn requeue_front(&mut self, index: usize) -> bool {
+        if self.len == REQUEST_POOL_SIZE || index >= REQUEST_POOL_SIZE {
+            return false;
+        }
+        self.head = (self.head + REQUEST_POOL_SIZE - 1) % REQUEST_POOL_SIZE;
+        self.fifo[self.head] = index as u8;
+        self.len += 1;
+        true
+    }
 }
 
 struct Controller {
@@ -935,8 +948,14 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                                 request.retries = 1;
                                 request.state = RequestState::Pending;
                                 unsafe { recover_port(controller); }
-                                unsafe { worker_submit_pending(controller); }
-                                true
+                                if controller.requests.requeue_front(index) {
+                                    unsafe { worker_submit_pending(controller); }
+                                    true
+                                } else {
+                                    // 队列满:放弃重试,释放槽位。
+                                    controller.requests.release(index);
+                                    false
+                                }
                             } else {
                                 // Write failures and exhausted retries: reset
                                 // the port so the next command doesn't inherit

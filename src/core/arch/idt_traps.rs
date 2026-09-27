@@ -278,7 +278,7 @@ pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
 }
 pub(super) extern "x86-interrupt" fn exc_nm(f: InterruptFrame) {
     // Lazy FPU restore: clear CR0.TS and restore the current thread's
-    // saved FXSAVE state so the FPU instruction can be retried.
+    // saved FPU state so the FPU instruction can be retried.
     //
     // If #NM fires in ring 0 (kernel path), just clear TS and return.
     // Acquiring the process table lock here while already holding it

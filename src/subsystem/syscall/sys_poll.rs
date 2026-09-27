@@ -3,6 +3,10 @@ use super::*;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const TIOCGPGRP: u64 = 0x540F;
+// TIOCSCTTY（0x540E）：成为控制终端。FormaOS 的控制终端语义由 pty 前台
+// pid + 会话（setsid）表达，此处登记性应答成功即可（shadow-utils 的
+// pty 会话搭建用它）。
+const TIOCSCTTY: u64 = 0x540E;
 const TCGETS: u64 = 0x5401;
 const TCSETS: u64 = 0x5402;
 const FIONREAD: u64 = 0x541B;
@@ -61,35 +65,23 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
                 revents |= POLLOUT;
             }
         }
-        process::CapObject::PortRecv(idx) => {
+        process::CapObject::PortRecv(id) => {
             if events & POLLIN != 0
-                && (crate::ipc_port::port_stream_available(idx as u32) != 0 || crate::ipc_port::port_send_refs(idx as u32) == 0)
+                && (crate::ipc_port::port_has_message(id)
+                    || crate::ipc_port::port_send_refs(id) == 0)
             {
                 revents |= POLLIN;
             }
-            if crate::ipc_port::port_send_refs(idx as u32) == 0 {
+            if crate::ipc_port::port_send_refs(id) == 0 {
                 revents |= POLLHUP;
-            }
-        }
-        process::CapObject::PortSend(idx) => {
-            if events & POLLOUT != 0 && crate::ipc_port::port_stream_space(idx as u32) != 0 {
-                revents |= POLLOUT;
-            }
-            if crate::ipc_port::port_recv_refs(idx as u32) == 0 {
-                revents |= POLLERR;
-            }
-        }
-        process::CapObject::PortRecv(id) => {
-            if events & POLLIN != 0 && crate::ipc_port::port_has_message(id) {
-                revents |= POLLIN;
-            }
-            if events & POLLOUT != 0 && crate::ipc_port::port_writable(id) {
-                revents |= POLLOUT;
             }
         }
         process::CapObject::PortSend(id) => {
             if events & POLLOUT != 0 && crate::ipc_port::port_writable(id) {
                 revents |= POLLOUT;
+            }
+            if crate::ipc_port::port_recv_refs(id) == 0 {
+                revents |= POLLERR;
             }
         }
         process::CapObject::Signal(id) => {
@@ -98,8 +90,6 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             }
         }
         process::CapObject::PtyMaster(idx) => {
-            if crate::pty::pty_master_available(idx as usize) != 0 {
-            }
             if events & POLLIN != 0
                 && (crate::pty::pty_master_available(idx as usize) != 0
                     || crate::pty::pty_slave_refs(idx as usize) == 0)
@@ -333,6 +323,11 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             }
             0
         }
+        TIOCSCTTY => {
+            // 登记性成功：FormaOS 的控制终端 = pty 前台 pid + 会话语义，
+            // 无需独立"controlling tty"标志位（shadow-utils 会话搭建用）。
+            0
+        }
         _ => EINVAL,
     }
 }
@@ -384,7 +379,8 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             let pid = crate::sched::current_pid();
             let mut procs = crate::process::table_locked();
             if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                if let Some(t) = p.threads.first_mut() {
+                let cur_tid = crate::sched::current_tid();
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                     t.ipc_wait_kind = 3;
                     t.ipc_wait_id = 0;
                     t.state = process::ThreadState::Blocked;
@@ -414,7 +410,7 @@ pub(super) fn sys_select(
     except_ptr: u64,
     timeout_ptr: u64,
 ) -> i32 {
-    let count = (nfds as usize).min(1024);
+    let count = (nfds as usize).min(64);
     let bytes = 8u64;
     for ptr in [read_ptr, write_ptr, except_ptr] {
         if ptr != 0 && check_user_ptr(ptr, bytes).is_err() {

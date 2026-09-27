@@ -112,3 +112,19 @@ pub use types::*;
 pub use umask::*;
 #[cfg(not(any(target_os = "espidf", target_os = "vita", target_os = "wasi")))]
 pub use wait::*;
+
+// FormaOS：无 PR_SET_DUMPABLE/core-dump 管道语义；接口存在即成功，
+// 实际防护由 shadow-core 的 RLIMIT_CORE=0 完成。
+#[cfg(target_os = "forma")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum DumpableBehavior {
+    NotDumpable,
+    Dumpable,
+    DumpableReadableOnlyByRoot,
+}
+
+#[cfg(target_os = "forma")]
+#[inline]
+pub fn set_dumpable_behavior(_config: DumpableBehavior) -> crate::io::Result<()> {
+    Ok(())
+}

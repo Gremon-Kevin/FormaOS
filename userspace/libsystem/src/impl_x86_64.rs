@@ -119,7 +119,7 @@ unsafe fn syscall1(nr: c_ulong, a: u64) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn syscall2(nr: c_ulong, a: u64, b: u64) -> i64 {
+pub(crate) unsafe fn syscall2(nr: c_ulong, a: u64, b: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -232,6 +232,12 @@ pub unsafe extern "C" fn open(path: *const c_char, flag: c_int, _: ...) -> c_int
 // ---- 64-bit off_t 别名（Linux gnu ABI：x86_64 上 *64 ≡ 非 *64）----
 // Rust std（os=forma, env=gnu）按 Linux gnu 分支调用 open64/fstat64/lseek64 等，
 // 这些符号必须由运行期库提供；语义与现有 64 位实现完全一致，直接委托。
+// 非 variadic open 别名：fork 子进程的 variadic libc 调用存在参数丢失
+// 问题（flags 寄存器在子进程首次 syscall 时为 0），固定 3 参 ABI 绕开。
+#[no_mangle]
+pub unsafe extern "C" fn open3(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    open(path, flags, mode as c_int)
+}
 #[no_mangle]
 pub unsafe extern "C" fn open64(path: *const c_char, flag: c_int, _: ...) -> c_int {
     open(path, flag)
@@ -342,12 +348,18 @@ pub extern "C" fn vfork() -> pid_t {
 
 #[no_mangle]
 pub extern "C" fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int {
-    unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) as c_int }
+    // 调试：exec 链路定位（正式版移除）。
+    unsafe { syscall3(SYS_write, 2, b"[dbg] execve enter\n" as *const u8 as u64, 19) };
+    let ret = unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) as c_int };
+    if ret < 0 {
+        unsafe { syscall3(SYS_write, 2, b"[dbg] execve FAIL\n" as *const u8 as u64, 18) };
+    }
+    ret
 }
 
 #[no_mangle]
 pub extern "C" fn wait4(pid: pid_t, status: *mut c_int, options: c_int, rusage: *mut rusage) -> pid_t {
-    unsafe { syscall3(SYS_wait4, pid as u64, status as u64, options as u64) as pid_t }
+    errno_wrap(unsafe { syscall3(SYS_wait4, pid as u64, status as u64, options as u64) }) as pid_t
 }
 
 #[no_mangle]
@@ -363,7 +375,8 @@ pub extern "C" fn getpid() -> pid_t {
 
 #[no_mangle]
 pub extern "C" fn getppid() -> pid_t {
-    unsafe { syscall0(SYS_getpid) as pid_t }
+    // 存量修复:此前调 SYS_getpid——返回自己的 pid,ps 的 PPID、孤儿检测全错。
+    unsafe { syscall0(crate::forma_abi::SYS_GETPPID as u64) as pid_t }
 }
 
 #[no_mangle]
@@ -373,7 +386,7 @@ pub extern "C" fn getuid() -> uid_t {
 
 #[no_mangle]
 pub extern "C" fn geteuid() -> uid_t {
-    unsafe { syscall0(SYS_getuid) as uid_t }
+    unsafe { syscall0(SYS_geteuid) as uid_t }
 }
 
 #[no_mangle]
@@ -383,7 +396,7 @@ pub extern "C" fn getgid() -> gid_t {
 
 #[no_mangle]
 pub extern "C" fn getegid() -> gid_t {
-    unsafe { syscall0(SYS_getgid) as gid_t }
+    unsafe { syscall0(SYS_getegid) as gid_t }
 }
 
 #[no_mangle]
@@ -397,13 +410,94 @@ pub extern "C" fn setgid(gid: gid_t) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn seteuid(uid: uid_t) -> c_int {
+    unsafe { syscall1(SYS_seteuid, uid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn setegid(gid: gid_t) -> c_int {
+    unsafe { syscall1(SYS_setegid, gid as u64) as c_int }
+}
+
+#[no_mangle]
 pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
-    setuid(ruid)
+    unsafe { syscall2(SYS_setreuid, ruid as u64, euid as u64) as c_int }
 }
 
 #[no_mangle]
 pub extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int {
-    setgid(rgid)
+    unsafe { syscall2(SYS_setregid, rgid as u64, egid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
+    unsafe { syscall3(SYS_setresuid, ruid as u64, euid as u64, suid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int {
+    unsafe { syscall3(SYS_setresgid, rgid as u64, egid as u64, sgid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn getresuid(
+    ruid: *mut uid_t,
+    euid: *mut uid_t,
+    suid: *mut uid_t,
+) -> c_int {
+    unsafe { syscall3(SYS_getresuid, ruid as u64, euid as u64, suid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn getresgid(
+    rgid: *mut gid_t,
+    egid: *mut gid_t,
+    sgid: *mut gid_t,
+) -> c_int {
+    unsafe { syscall3(SYS_getresgid, rgid as u64, egid as u64, sgid as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn faccessat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int {
+    unsafe { syscall4(SYS_faccessat, dirfd as u64, path as u64, mode as u64, flags as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn fchmodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: mode_t,
+    flags: c_int,
+) -> c_int {
+    unsafe { syscall4(SYS_fchmodat, dirfd as u64, path as u64, mode as u64, flags as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn fchownat(
+    dirfd: c_int,
+    path: *const c_char,
+    owner: uid_t,
+    group: gid_t,
+    flags: c_int,
+) -> c_int {
+    unsafe {
+        syscall4(SYS_fchownat, dirfd as u64, path as u64, owner as u64, group as u64) as c_int
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn getgroups(size: c_int, list: *mut gid_t) -> c_int {
+    unsafe { syscall2(SYS_getgroups, size as u64, list as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn setgroups(size: size_t, list: *const gid_t) -> c_int {
+    unsafe { syscall2(SYS_setgroups, size as u64, list as u64) as c_int }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +539,7 @@ fn ensure_sigrestorer() -> c_int {
 
 #[no_mangle]
 pub extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
-    unsafe { syscall2(SYS_kill, pid as u64, sig as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_kill, pid as u64, sig as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -473,12 +567,26 @@ pub extern "C" fn sigaction(signum: c_int, act: *const sigaction, oldact: *mut s
 
 #[no_mangle]
 pub extern "C" fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int {
-    let mask = if set.is_null() { 0 } else { unsafe { (*set).__val[0] } };
+    // 存量修复:libc sigset 用 POSIX 约定(信号 N = bit N-1),内核用
+    // bit N——原样透传导致掩码整体错一位(SIGINT 被当成 SIGHUP)。
+    // 边界转换:libc_mask << 1 进内核,旧掩码 >> 1 写回。
+    let mask = if set.is_null() {
+        0
+    } else {
+        unsafe { (*set).__val[0] << 1 }
+    };
+    // 内核自定义 ABI：成功返回旧掩码值（>=0），失败返回 -errno。
+    // POSIX 语义：成功必须返回 0，旧掩码经 oldset 指针写回——原样透传
+    // 旧掩码会被 shadow 的 `ret != 0` 检查误判为失败（errno 0）。
     let ret = unsafe { syscall2(SYS_sigprocmask, how as u64, mask) } as c_int;
-    if ret >= 0 && !oldset.is_null() {
-        unsafe { (*oldset).__val = [ret as u64, 0, 0, 0]; }
+    if ret >= 0 {
+        if !oldset.is_null() {
+            unsafe { (*oldset).__val = [(ret as u64) >> 1, 0, 0, 0]; }
+        }
+        0
+    } else {
+        ret
     }
-    ret
 }
 
 #[no_mangle]
@@ -529,7 +637,11 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, _: ...) -> c_int {
             let ret = unsafe { syscall2(SYS_fcntl, fd as u64, cmd as u64) };
             if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
         }
-        F_DUPFD_CLOEXEC | F_SETFD | F_SETFL => {
+        F_DUPFD_CLOEXEC | F_SETFD | F_SETFL
+        // 记录锁：arg 是用户态 `struct flock*`，原样透传（BSD 序布局
+        // 见 libc forma/mod.rs；内核按同一布局解析）。常量取 libc 路径
+        //（crate::* 与 libc::* 双 glob 下裸名歧义）。
+        | libc::F_GETLK | libc::F_SETLK | libc::F_SETLKW => {
             // Read the optional third arg from rdx (SysV x86_64 vararg convention)
             let arg: u64;
             unsafe { core::arch::asm!("mov {}, rdx", out(reg) arg, options(nostack, nomem, preserves_flags)); }
@@ -537,6 +649,330 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, _: ...) -> c_int {
             if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
         }
         _ => -EINVAL,
+    }
+}
+
+/// close_range(2)：内核暂无此 syscall，返 ENOSYS。调用方（sudo-rs
+/// system/mod.rs）自带"内核不支持 close_range"回退分支逐个 close。
+/// 语义升级（内核补 SYS_CLOSE_RANGE）时替换此 stub 即可。
+#[no_mangle]
+pub unsafe extern "C" fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
+    let _ = (first, last, flags);
+    crate::impl_x86_64::set_errno(ENOSYS);
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// getauxval(3) — 初始栈 auxv 读取（shadow multicall 的 setuid 加固用
+// AT_EXECFN 校验 argv[0]）。
+//
+// FormaOS 初始栈 = 内核 sys_exec 布局：argv[]·NULL·envp[]·NULL·auxv 对…
+// (0,0)。__FORMA_ARGV（entry.rs，_start 早期已存）即 argv 首地址，从它
+// 越过两个 NULL 终结符就是 auxv。AT_EXECFN 由内核在 sys_exec 压入。
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn getauxval(t: c_ulong) -> c_ulong {
+    let argv = crate::entry::__FORMA_ARGV;
+    if argv.is_null() {
+        return 0;
+    }
+    let mut p = argv as *const u64;
+    while *p != 0 {
+        p = p.add(1);
+    }
+    p = p.add(1); // envp 起始
+    while *p != 0 {
+        p = p.add(1);
+    }
+    p = p.add(1); // auxv 起始
+    loop {
+        let k = *p;
+        let v = *p.add(1);
+        if k == 0 {
+            return 0;
+        }
+        if k as c_ulong == t {
+            return v;
+        }
+        p = p.add(2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// utmpx 家族 — FormaOS 无 utmp/wtmp 数据库，按 musl 同款语义实现为
+// no-op（shadow-utils 文档明说：无 utmp 的机器是正常机器，记账失败
+// 不得阻断会话）。pututxline 返回内部静态副本以满足签名。
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub unsafe extern "C" fn setutxent() {}
+
+#[no_mangle]
+pub unsafe extern "C" fn endutxent() {}
+
+#[no_mangle]
+pub unsafe extern "C" fn getutxent() -> *mut libc::utmpx {
+    core::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pututxline(ut: *const libc::utmpx) -> *mut libc::utmpx {
+    ut as *mut libc::utmpx
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn updwtmpx(_file: *const c_char, _ut: *const libc::utmpx) {}
+
+// ---------------------------------------------------------------------------
+// POSIX pty 家族 — 对接 FormaOS pty 池。posix_openpt 经 SYS_PTY_ALLOC
+// 分配 master fd（内核同时回填 slave 路径）；FormaOS pty 创建即锁定，
+// unlockpt 映射为内核 TIOCSPTLCK（pty_unlock，0x40045431）；grantpt 无
+// 权限协商语义——slave 开启的 DAC 检查在内核 pty_slave_open。
+// ---------------------------------------------------------------------------
+
+// BSD/macOS/Linux 通用 termios 速度接口：FormaOS termios 有独立
+// c_ispeed/c_ospeed 字段，直读直返。
+#[no_mangle]
+pub unsafe extern "C" fn syslog(priority: c_int, format: *const c_char, _: ...) -> c_int {
+    // FormaOS：syslog 守护进程面不存在（审计由内核 audit 环承担），
+    // 按上游 "silently succeeds" 语义吞掉。
+    let _ = (priority, format);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cfgetispeed(termios_p: *const libc::termios) -> c_uint {
+    if termios_p.is_null() { return 0; }
+    unsafe { (*termios_p).c_ispeed }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cfgetospeed(termios_p: *const libc::termios) -> c_uint {
+    if termios_p.is_null() { return 0; }
+    unsafe { (*termios_p).c_ospeed }
+}
+
+/// POSIX openpty：FormaOS pty 池分配 master + 解锁 + 打开 slave；
+/// termp/winp 经 ioctl 应用到 master 端。
+#[no_mangle]
+pub unsafe extern "C" fn openpty(
+    amaster: *mut c_int,
+    aslave: *mut c_int,
+    name: *mut c_char,
+    termp: *const libc::termios,
+    winp: *const libc::winsize,
+) -> c_int {
+    let mut path = [0u8; 32];
+    let m = forma_pty_alloc(path.as_mut_ptr() as *mut c_char, 32, 0);
+    if m < 0 {
+        set_errno(ENOSYS);
+        return -1;
+    }
+    // FormaOS pty 创建即锁定：先 TIOCSPTLCK 解锁再开 slave。
+    let zero: c_int = 0;
+    if syscall3(SYS_ioctl, m as u64, 0x40045431, &zero as *const c_int as u64) < 0 {
+        unsafe { close(m) };
+        set_errno(ENOENT);
+        return -1;
+    }
+    let s = unsafe { open(path.as_ptr() as *const c_char, libc::O_RDWR as c_int) };
+    if s < 0 {
+        unsafe { close(m) };
+        return -1;
+    }
+    if !amaster.is_null() {
+        *amaster = m;
+    }
+    if !aslave.is_null() {
+        *aslave = s;
+    }
+    if !name.is_null() {
+        let n = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        let cp = n.min(127);
+        core::ptr::copy_nonoverlapping(path.as_ptr(), name as *mut u8, cp);
+        *name.add(cp) = 0;
+    }
+    if !termp.is_null() {
+        let _ = syscall3(SYS_ioctl, m as u64, 0x5402, termp as u64); // TCSETS
+    }
+    if !winp.is_null() {
+        let _ = syscall3(SYS_ioctl, m as u64, 0x5414, winp as u64); // TIOCSWINSZ
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
+    let mut path = [0u8; 32];
+    forma_pty_alloc(path.as_mut_ptr() as *mut c_char, path.len() as size_t, flags as c_uint)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn grantpt(_fd: c_int) -> c_int {
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn unlockpt(fd: c_int) -> c_int {
+    let zero: c_int = 0;
+    let arg = &zero as *const c_int as u64;
+    unsafe { syscall3(SYS_ioctl, fd as u64, 0x40045431, arg) as c_int }
+}
+
+// ---------------------------------------------------------------------------
+// crypt(3) — POSIX 口令哈希接口，sha-crypt 后端（$5$/$6$，与 libxcrypt
+// 字节兼容）。消费者：shadow-utils 的 crypt.rs FFI（-lcrypt 由
+// forma-lld-wrapper 映射到本 .so）、login、init 口令迁移。
+//
+// 返回静态缓冲指针（POSIX 允许的经典行为）；不支持的方法返 NULL，
+// 调用方一律 fail-closed。盐由调用方生成（getrandom），本实现不做盐
+// 随机化——glibc crypt 同样不做。
+// ---------------------------------------------------------------------------
+
+/// crypt(3) 结果静态缓冲（单调用约定；crypt 结果消费在持有者下一次
+/// 调用前完成——login/init/shadow 皆如此）。Sync wrapper 仿 posix.rs
+/// PwCell 先例。
+struct CryptCell(core::cell::UnsafeCell<[u8; 256]>);
+unsafe impl Sync for CryptCell {}
+static CRYPT_BUF: CryptCell = CryptCell(core::cell::UnsafeCell::new([0; 256]));
+
+/// SHA-512 MCF 输出置换表（Drepper 规格输出序，64 字节全表；末组不满
+/// 3 字节的残余由 base64ct 的 unpadded 编码自然处理）。
+const SHA512_TT: [usize; 64] = [
+    42, 21, 0, 1, 43, 22, 23, 2, 44, 45, 24, 3, 4, 46, 25, 26, 5, 47, 48, 27, 6, 7, 49, 28, 29,
+    8, 50, 51, 30, 9, 10, 52, 31, 32, 11, 53, 54, 33, 12, 13, 55, 34, 35, 14, 56, 57, 36, 15,
+    16, 58, 37, 38, 17, 59, 60, 39, 18, 19, 61, 40, 41, 20, 62, 63,
+];
+
+/// SHA-256 MCF 输出置换表（32 字节全表）。
+const SHA256_TT: [usize; 32] = [
+    20, 10, 0, 11, 1, 21, 2, 22, 12, 23, 13, 3, 14, 4, 24, 5, 25, 15, 26, 16, 6, 17, 7, 27, 8,
+    28, 18, 29, 19, 9, 30, 31,
+];
+
+/// 摘要 → crypt(3) MCF digest 段：按规格置换表重排后整体走
+/// base64ct::Base64ShaCrypt（crypt 字母表 LSB-first）。
+/// 宿主侧已用 Drepper 公开向量验证字节兼容（$6$/$5$ 各一）。
+fn mcf_encode_digest(algo: u8, d: &[u8]) -> alloc::string::String {
+    use base64ct::Encoding;
+    let tt: &[usize] = if algo == b'6' { &SHA512_TT } else { &SHA256_TT };
+    let permuted: alloc::vec::Vec<u8> = tt.iter().map(|&i| d[i]).collect();
+    base64ct::Base64ShaCrypt::encode_string(&permuted)
+}
+
+/// sha-crypt 后端边界：按 rounds 哈希，返回完整 MCF digest 段（不含
+/// "$6$..." setting 前缀——上层重组）。核心轮函数来自 sha-crypt 0.6。
+fn sha_crypt_backend(algo: u8, pass: &[u8], salt: &str, rounds: Option<u32>) -> Option<alloc::string::String> {
+    match algo {
+        b'6' => {
+            let params = match rounds {
+                Some(r) => sha_crypt::Params::new(r).ok()?,
+                None => sha_crypt::Params::new(5_000).ok()?,
+            };
+            let digest = sha_crypt::sha512_crypt(pass, salt.as_bytes(), params);
+            Some(mcf_encode_digest(b'6', &digest))
+        }
+        b'5' => {
+            let params = match rounds {
+                Some(r) => sha_crypt::Params::new(r).ok()?,
+                None => sha_crypt::Params::new(5_000).ok()?,
+            };
+            let digest = sha_crypt::sha256_crypt(pass, salt.as_bytes(), params);
+            Some(mcf_encode_digest(b'5', &digest))
+        }
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn crypt(key: *const c_char, salt: *const c_char) -> *mut c_char {
+    // 读 NUL 结尾 C 串（有界）。
+    let read_cstr = |p: *const c_char| -> Option<&'static [u8]> {
+        if p.is_null() {
+            return None;
+        }
+        let mut n = 0usize;
+        loop {
+            if n >= 256 {
+                return None;
+            }
+            if *p.add(n) as u8 == 0 {
+                break;
+            }
+            n += 1;
+        }
+        Some(core::slice::from_raw_parts(p as *const u8, n))
+    };
+    let key = match read_cstr(key) {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+    let setting = match read_cstr(salt) {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+
+    // 解析 setting：$5$ / $6$ [rounds=N$] salt（≤16 字符）
+    if setting.len() < 3 || setting[0] != b'$' {
+        return core::ptr::null_mut();
+    }
+    let algo = setting[1];
+    if algo != b'5' && algo != b'6' {
+        return core::ptr::null_mut(); // yescrypt $y$ 等不支持
+    }
+    if setting[2] != b'$' {
+        return core::ptr::null_mut();
+    }
+    let mut rest = &setting[3..];
+    let mut rounds: Option<u32> = None;
+    let mut had_rounds = false;
+    if rest.starts_with(b"rounds=") {
+        rest = &rest[7..];
+        let end = rest.iter().position(|&b| b == b'$').unwrap_or(rest.len());
+        let n = core::str::from_utf8(&rest[..end]).ok().and_then(|s| s.parse::<u32>().ok());
+        rounds = n;
+        had_rounds = true;
+        rest = &rest[(end + 1).min(rest.len())..];
+    }
+    let salt_end = rest.iter().position(|&b| b == b'$').unwrap_or(rest.len()).min(16);
+    let salt = match core::str::from_utf8(&rest[..salt_end]) {
+        Ok(s) => s,
+        Err(_) => return core::ptr::null_mut(),
+    };
+
+    let digest = match sha_crypt_backend(algo, key, salt, rounds) {
+        Some(d) => d,
+        None => return core::ptr::null_mut(),
+    };
+    // 重组完整结果：sha-crypt 若返回带 "$N$" 前缀的完整串则原样用；
+    // 否则拼出 setting 前缀（rounds 段仅在原始 setting 携带时保留）。
+    let out = if digest.starts_with('$') {
+        digest
+    } else {
+        let mut s = alloc::string::String::with_capacity(64);
+        s.push('$');
+        s.push(algo as char);
+        s.push('$');
+        if had_rounds {
+            use alloc::format;
+            s.push_str(&format!("rounds={}", rounds.unwrap_or(0)));
+            s.push('$');
+        }
+        s.push_str(salt);
+        s.push('$');
+        s.push_str(&digest);
+        s
+    };
+    let buf = CRYPT_BUF.0.get();
+    unsafe {
+        let ob = out.as_bytes();
+        if ob.len() >= 255 {
+            return core::ptr::null_mut();
+        }
+        core::ptr::copy_nonoverlapping(ob.as_ptr(), (*buf).as_mut_ptr(), ob.len());
+        (*buf)[ob.len()] = 0;
+        (*buf).as_ptr() as *mut c_char
     }
 }
 
@@ -696,7 +1132,9 @@ pub extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut stat, fla
         (*buf).st_dev = 0;
         (*buf).st_ino = 0;
         (*buf).st_nlink = 1;
-        (*buf).st_mode = if mode != 0 { mode as mode_t } else if is_dir != 0 { 0o40755 } else { 0o100644 };
+        // vfs meta 契约：mode 为纯权限位，类型由 is_dir 表达；POSIX
+        // S_IFMT 类型位在用户态合成（与 decode_forma_meta 一致）。
+        (*buf).st_mode = (if is_dir != 0 { S_IFDIR } else { S_IFREG }) | (mode & 0o7777) as mode_t;
         (*buf).st_uid = uid as uid_t;
         (*buf).st_gid = gid as gid_t;
         (*buf).__pad0 = 0;
@@ -1037,7 +1475,9 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
         _SC_CHILD_MAX => 256,
         _SC_OPEN_MAX => 256,
         _SC_ARG_MAX => 131072,
-        _SC_NGROUPS_MAX => 32,
+        // 与内核 security::NGROUPS_MAX(16) 对齐：sudo-rs 按此值分配
+        // getgroups 缓冲，内核对超限值返回 EINVAL 会导致负数长度溢出。
+        _SC_NGROUPS_MAX => 16,
         _SC_JOB_CONTROL => 1,
         _SC_SAVED_IDS => 1,
         _ => -1,
@@ -1216,7 +1656,7 @@ pub extern "C" fn set_errno(errno: c_int) {
 }
 
 #[inline]
-fn posix_error(errno: c_int) -> c_int {
+pub(crate) fn posix_error(errno: c_int) -> c_int {
     set_errno(errno);
     -1
 }
@@ -1224,6 +1664,19 @@ fn posix_error(errno: c_int) -> c_int {
 #[inline]
 fn posix_error_ssize(errno: c_int) -> ssize_t {
     posix_error(errno) as ssize_t
+}
+
+/// 内核直通返回值(负 errno)→ POSIX 约定(返 -1 且置 errno)。
+/// 存量修复:wait4/kill 等直通负 errno——nix 等调用方按 `== -1` 判错,
+/// 负 errno(如 -10)会被误判为有效 pid。
+#[inline]
+pub(crate) fn errno_wrap(ret: i64) -> i64 {
+    if ret < 0 {
+        set_errno((-ret) as c_int);
+        -1
+    } else {
+        ret
+    }
 }
 
 /// 基础内存操作由 libc 自身提供，避免 dynlinker 闭包内 memcpy 成为
@@ -1652,13 +2105,27 @@ pub extern "C" fn listen(_: c_int, _: c_int) -> c_int { posix_error(ENOSYS) }
 #[no_mangle]
 pub extern "C" fn accept(_: c_int, _: *mut sockaddr, _: *mut socklen_t) -> c_int { posix_error(ENOSYS) }
 #[no_mangle]
-pub extern "C" fn send(_: c_int, _: *const c_void, _: size_t, _: c_int) -> ssize_t { posix_error_ssize(ENOSYS) }
+// send/recv/sendto/recvfrom：FormaOS 的 IPC 走 port——socketpair 适配器
+// 返回的 fd 就是内核 port 流端点（SYS_PIPE 建 port 对，stream 模式）。
+// send 家族映射 port 流写（SYS_WRITE），recv 家族映射 port 流读
+// （SYS_READ）；没有独立 socket 层，真网络连接本就 ENOSYS（Forma 网络
+// 栈将按本征 port 架构另行设计）。
 #[no_mangle]
-pub extern "C" fn recv(_: c_int, _: *mut c_void, _: size_t, _: c_int) -> ssize_t { posix_error_ssize(ENOSYS) }
+pub extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, _flags: c_int) -> ssize_t {
+    unsafe { write(fd, buf, len) }
+}
 #[no_mangle]
-pub extern "C" fn sendto(_: c_int, _: *const c_void, _: size_t, _: c_int, _: *const sockaddr, _: socklen_t) -> ssize_t { posix_error_ssize(ENOSYS) }
+pub extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, _flags: c_int) -> ssize_t {
+    unsafe { read(fd, buf, len) }
+}
 #[no_mangle]
-pub extern "C" fn recvfrom(_: c_int, _: *mut c_void, _: size_t, _: c_int, _: *mut sockaddr, _: *mut socklen_t) -> ssize_t { posix_error_ssize(ENOSYS) }
+pub extern "C" fn sendto(fd: c_int, buf: *const c_void, len: size_t, _flags: c_int, _addr: *const sockaddr, _addrlen: socklen_t) -> ssize_t {
+    unsafe { write(fd, buf, len) }
+}
+#[no_mangle]
+pub extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: size_t, _flags: c_int, _addr: *mut sockaddr, _addrlen: *mut socklen_t) -> ssize_t {
+    unsafe { read(fd, buf, len) }
+}
 #[no_mangle]
 pub extern "C" fn shutdown(_: c_int, _: c_int) -> c_int { posix_error(ENOSYS) }
 #[no_mangle]
@@ -1707,14 +2174,39 @@ pub extern "C" fn sbrk(increment: c_long) -> *mut c_void {
 
 #[no_mangle]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
-    // Check if fd is a terminal by trying ioctl TIOCGWINSZ
-    unsafe { ioctl(fd, TIOCGWINSZ, 0 as usize) }
+    // 存量修复:此前用 ioctl(TIOCGWINSZ) 判定,而内核对非 pty fd 也返回
+    // 成功——isatty 恒返 0,连真终端都报非终端(test -t、ls --color、
+    // std IsTerminal 全部失效)。现用 TCGETS 探测:pty fd 成功→1;
+    // 非 pty 内核返 ENOTTY→0 + errno。
+    let mut t: termios = unsafe { core::mem::zeroed() };
+    let r = unsafe { syscall3(SYS_ioctl, fd as u64, 0x5401, &mut t as *mut termios as u64) };
+    if r == 0 { 1 } else { posix_error(ENOTTY) }
 }
 
 #[no_mangle]
-pub extern "C" fn tcgetattr(_: c_int, _: *mut termios) -> c_int { -ENOTTY }
+pub extern "C" fn tcgetattr(fd: c_int, termios_p: *mut termios) -> c_int {
+    // 存量修复:此前 -ENOTTY stub,而内核 TCGETS 已实现——"tcgetattr→
+    // cfmakeraw→tcsetattr" 模式整体无效,sudo-rs(rustix termios)的
+    // raw mode 静默失效,直接阻碍 sudo 移植。termios 结构布局与内核
+    // 60 字节线格式一致(repr(C)),直接 ioctl 进结构体。
+    if termios_p.is_null() {
+        return posix_error(EINVAL);
+    }
+    let r = unsafe { syscall3(SYS_ioctl, fd as u64, 0x5401, termios_p as u64) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
+}
+
 #[no_mangle]
-pub extern "C" fn tcsetattr(_: c_int, _: c_int, _: *const termios) -> c_int { -ENOTTY }
+pub extern "C" fn tcsetattr(fd: c_int, _actions: c_int, termios_p: *const termios) -> c_int {
+    // 可选动作(TCSANOW 等)内核暂不区分,恒立即生效。
+    if termios_p.is_null() {
+        return posix_error(EINVAL);
+    }
+    let r = unsafe { syscall3(SYS_ioctl, fd as u64, 0x5402, termios_p as u64) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
+}
+
+
 
 #[repr(C)]
 pub struct termios {
@@ -2016,7 +2508,10 @@ pub extern "C" fn rewinddir(dirp: *mut DIR) {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn fsync(fd: c_int) -> c_int { 0 }
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    // 存量修复:此前假成功——落盘断言全靠它,失败被吞。
+    errno_wrap(unsafe { syscall1(SYS_fsync, fd as u64) }) as c_int
+}
 
 #[no_mangle]
 pub extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
@@ -2024,11 +2519,18 @@ pub extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
 }
 
 #[no_mangle]
-pub extern "C" fn chown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int { 0 }
+pub extern "C" fn chown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int {
+    unsafe { syscall3(SYS_chown, path as u64, owner as u64, group as u64) as c_int }
+}
 #[no_mangle]
-pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int { 0 }
+pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int {
+    unsafe { syscall3(SYS_lchown, path as u64, owner as u64, group as u64) as c_int }
+}
 #[no_mangle]
-pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int { -ENOSYS }
+pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
+    // 存量修复:直通负 errno → -1+errno(与全库约定一致)。
+    posix_error(ENOSYS)
+}
 #[no_mangle]
 pub extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t {
     unsafe { syscall4(SYS_readlink, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64) as isize }
@@ -2044,29 +2546,46 @@ pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_in
 
 #[no_mangle]
 pub extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
-    // Fallback: if resolved is not null, copy path into it; otherwise return null (ENOMEM).
-    if resolved.is_null() { return core::ptr::null_mut(); }
+    // POSIX：resolved == NULL → malloc(PATH_MAX) 并返回拷贝（调用方 free）。
+    // 本实现不做符号链接解析（FormaOS 路径无 symlinks 场景），仅按字面拷贝。
+    let target = if resolved.is_null() {
+        let buf = unsafe { libc::malloc(4096) } as *mut c_char;
+        if buf.is_null() { return core::ptr::null_mut(); }
+        buf
+    } else {
+        resolved
+    };
     unsafe {
         let mut i = 0usize;
         loop {
             let c = *path.add(i);
-            *(resolved as *mut u8).add(i) = c as u8;
+            *(target as *mut u8).add(i) = c as u8;
             if c == 0 { break; }
             i += 1;
             if i >= 4096 { return core::ptr::null_mut(); }
         }
     }
-    resolved
+    target
 }
 #[no_mangle]
 pub extern "C" fn utimensat(dirfd: c_int, path: *const c_char, times: *const timespec, flags: c_int) -> c_int {
-    let _ = (dirfd, path, times, flags);
-    0
+    // 存量修复:此前假成功(touch 的时间设置全被吞)。内核 547 已实现
+    // (含 UTIME_OMIT/UTIME_NOW/dirfd 语义)。
+    errno_wrap(unsafe {
+        syscall4(
+            crate::forma_abi::SYS_UTIMENSAT as u64,
+            dirfd as u64,
+            path as u64,
+            times as u64,
+            flags as u64,
+        )
+    }) as c_int
 }
 #[no_mangle]
 pub extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
-    let _ = (fd, times);
-    0
+    errno_wrap(unsafe {
+        syscall2(crate::forma_abi::SYS_FUTIMENS as u64, fd as u64, times as u64)
+    }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,46 +2678,6 @@ pub extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
         *name.add(copy_len) = 0 as c_char;
     }
     0
-}
-
-#[no_mangle]
-pub extern "C" fn getpwuid_r(uid: uid_t, pwd: *mut passwd, buf: *mut c_char, buflen: size_t, result: *mut *mut passwd) -> c_int {
-    if uid == 0 {
-        let root_name = b"root\0";
-        let root_dir = b"/\0";
-        let root_shell = b"/bin/sh\0";
-        unsafe {
-            let mut offset = 0;
-            let name_ptr = buf as *mut c_char;
-            for i in 0..root_name.len() { *name_ptr.add(i) = root_name[i] as c_char; }
-            offset += root_name.len();
-
-            let dir_ptr = buf.add(offset);
-            for i in 0..root_dir.len() { *dir_ptr.add(i) = root_dir[i] as c_char; }
-            offset += root_dir.len();
-
-            let shell_ptr = buf.add(offset);
-            for i in 0..root_shell.len() { *shell_ptr.add(i) = root_shell[i] as c_char; }
-
-            (*pwd).pw_name = name_ptr;
-            (*pwd).pw_passwd = core::ptr::null_mut();
-            (*pwd).pw_uid = 0;
-            (*pwd).pw_gid = 0;
-            (*pwd).pw_gecos = name_ptr;
-            (*pwd).pw_dir = dir_ptr;
-            (*pwd).pw_shell = shell_ptr;
-            // BSD tail fields exist in the libc-visible struct (see api.rs);
-            // zero them so callers reading them see defined values.
-            (*pwd).pw_class = core::ptr::null_mut();
-            (*pwd).pw_change = 0;
-            (*pwd).pw_expire = 0;
-            *result = pwd;
-        }
-        0
-    } else {
-        unsafe { *result = core::ptr::null_mut(); }
-        0
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2525,12 +3004,12 @@ pub extern "C" fn forma_svc_query(which: u64) -> i64 {
 pub extern "C" fn setsid() -> pid_t {
     unsafe { syscall0(SYS_setsid) as pid_t }
 }
-#[no_mangle]
-pub extern "C" fn setgroups(size: size_t, list: *const gid_t) -> c_int { 0 }
 
 #[no_mangle]
 pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
     if file.is_null() || argv.is_null() { return posix_error(EINVAL); }
+    // 调试：exec 链路定位（正式版移除）。
+    unsafe { syscall3(SYS_write, 2, b"[dbg] execvp enter\n" as *const u8 as u64, 19) };
     let mut argv_len = 0usize;
     while !unsafe { (*argv.add(argv_len)).is_null() } { argv_len += 1; }
     let mut len = 0usize;
@@ -2538,6 +3017,7 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
     if len == 0 { return posix_error(ENOENT); }
     let has_slash = (0..len).any(|i| unsafe { *file.add(i) == b'/' as c_char });
     if has_slash {
+        unsafe { syscall3(SYS_write, 2, b"[dbg] execvp has_slash -> execve\n" as *const u8 as u64, 30) };
         let ret = unsafe { syscall3(SYS_execve, file as u64, argv as u64, 0) };
         return posix_error((-ret) as c_int);
     }
@@ -2595,7 +3075,10 @@ pub extern "C" fn signal(signum: c_int, handler: sig_t) -> sig_t {
 }
 
 #[no_mangle]
-pub extern "C" fn chroot(path: *const c_char) -> c_int { -EPERM }
+pub extern "C" fn chroot(path: *const c_char) -> c_int {
+    let _ = path;
+    posix_error(EPERM)
+}
 
 // ---------------------------------------------------------------------------
 // pthread attribute stubs
@@ -2623,7 +3106,17 @@ pub extern "C" fn pthread_condattr_destroy(attr: *mut pthread_condattr_t) -> c_i
 pub extern "C" fn pthread_condattr_setclock(attr: *mut pthread_condattr_t, clock_id: clockid_t) -> c_int { 0 }
 
 #[no_mangle]
-pub extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int { 0 }
+pub extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int {
+    // 存量修复:此前无条件返 0(获得锁)——所有调用者同时"持有"互斥锁,
+    // 互斥完全失效。现与 pthread_mutex_lock 同一 CAS 语义,占用即 EBUSY。
+    if mutex.is_null() { return EINVAL; }
+    let lock = unsafe { atomic_u64_at(mutex) };
+    match lock.compare_exchange(0, 1, core::sync::atomic::Ordering::Acquire,
+                                core::sync::atomic::Ordering::Relaxed) {
+        Ok(_) => 0,
+        Err(_) => EBUSY,
+    }
+}
 #[no_mangle]
 pub extern "C" fn pthread_key_delete(key: pthread_key_t) -> c_int { 0 }
 #[no_mangle]

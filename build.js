@@ -1,29 +1,30 @@
 #!/usr/bin/env node
-// build.js �?FormaOS 濠电偞鍨堕幐鎾磻閹剧粯鈷戞繛鍡樺劤閺嬬喖鏌ｆ惔顔肩仩妞?闂佸搫顦弲婊堝礉濮椻偓閵嗕線骞嬮敂钘夋畻濠殿喗锕╅崢浠嬪箯?
+// build.js — FormaOS 构建入口：构建内核/用户态/磁盘镜像并运行测试。
 //
-// 闂備焦妞垮鍧楀礉瀹ュ洦鍏滈柛顐ｆ礃閺?
-//   node build.js            缂傚倷鐒︾粙鎴λ囬鐐茬畺?build闂備焦瀵х粙鎴︽偋韫囨洘顫曟い蹇撴鐎氭岸鏌熺€涙绠撶€殿喖娼″娲敊閸濆嫬顬堥梺鑹板吹閸犳牠鐛澶婄闁告劘灏欏Ο?disk.img�?
-//   node build.js build      LibOS/Userspace/Kernel 缂傚倸鍊搁崐褰掓偋閻愮儤�?+ 闂備胶鎳撻悘姘跺箰閸濄儮�?disk.img
-//   node build.js run        build 闂備礁鎲￠懝鐐殽閹间礁绠氶幖娣妼缁�?QEMU闂備焦瀵х粙鎴濓耿閻ゅ硛 缂傚倷鐒﹂崝鏍€冮崨鑸汗婵炴垯鍨洪弲?
-//   node build.js test       build 闂備礁鎲￠懝鍓р偓娑掓櫅铻為柕鍫濇缁剁偟鐥幆褜鍎戦柣?boot/run_tests.js 闂備胶顭堢换鍫ュ礉瀹€鍕┾偓鍐煥閸曨収娴勯柣鐘烘閸庛倗绮堥埀顒勬�?
-//   node build.js test hello boot   闂備礁鎲￠悷顖涚閿濆洨鐜婚柛銉墮缁犱即鏌涢妷鎴濇噺濮ｅ酣姊哄ú缁樺▏闁告柨顑囧�?
-//   node build.js test-no-uutils stdhello  闂佽崵濮撮幖顐︽偪閸モ晜�?uutils 闂備礁鎼鍛偓姘煎墰缁辨捇骞樼拠鑼缎曢柟鍏肩暘閸婃鎮伴幘缁樼厵缂佸瀵ч幖鎰版煟閿濆鐣洪柟顔荤矙婵℃悂濡堕崶锔剧�?
-//   node build.js build-no-uutils  闂佽崵濮撮幖顐︽偪閸モ晜�?uutils 闂備礁鎼鍛偓姘煎墰缁辨捇骞橀懡銈呯ウ闂佸吋鎮傚褔鍩呴悽鍛婄�?disk.img
-//   node build.js clean      闂備礁鎲＄敮鐐寸箾閳ь剚绻涢崨顓㈠弰鐎规洘顨婃俊鎼佸煛娴ｇ袚闂備礁鎲￠悷顖炲垂閸洖闂紒瀣儥閸ゅ牓寮堕悙鏉垮祮闁绘稒鎹囬弻锝咁渻缂佹ɑ婢撻梺閫炲苯鍘搁柤鍐茬埣钘熼柛鈩冪⊕閸庡孩鎱ㄥ璇蹭壕闂佸搫妫楅幊妯虹暦閹惧湱鐤€閹艰揪绲块幉鍨攽閻愬瓨缍戞い鎴濈墦閹線顢涘☉姘ｆ灃闁诲孩绋掕摫妞は佸洦鐓涢柛灞剧閻�?
+// 用法：
+//   node build.js            默认 build：构建内核+用户态+打包 disk.img
+//   node build.js build      LibOS/Userspace/Kernel 全量构建 + 打包 disk.img
+//   node build.js run        build 后启动 QEMU（GTK 窗口，交互测试）
+//   node build.js test       build 测试镜像后跑 boot/run_tests.js 串口聚合测试
+//   node build.js test hello boot   只跑指定测试用例（按名匹配）
+//   node build.js test-no-uutils stdhello  跳过 uutils 那步（仅跑 std 测试）
+//   node build.js build-no-uutils  跳过 uutils 构建，直接打包 disk.img
+//   node build.js clean      递归清理所有 target/ 与产物（含 vendored 工具）
 //
-// 闂備胶绮划鐘诲垂娴兼番鈧倿濡搁埡鍌涙珫濠殿喗锕╅崢浠嬪箯闁秵鐓?bash 闂備礁鎼€氱兘宕归柆宥嗗€垫い鎺戝€绘稉宥夋煃?MSYS2闂備焦瀵х粙鎴︽偋婵犲伣?make/ls/rm闂備焦瀵х粙鎴βㄩ埀顒傜磼鏉堛劎绠炵€殿噮鍋婂畷銊╊敍濞戞瑦�?Node 缂傚倸鍊烽懗鍫曞窗瀹ュ洨鍗氶悗闈涙憸绾句粙鏌″鍐ㄥ缂佹鎹囬�?
-// 闁诲氦顫夐幃鍫曞磿闁秴鐭楅柛褎顨嗛悡锝夋煕閹炬瀚�?rust-toolchain.toml 闂備礁婀遍…鍫澝洪妶澶嬪仼濡わ絽鍟弲顒勬煕瑜忓▓鐎塨le闂備焦瀵х粙鎴βㄩ埀顒傜磼鏉堛劎绠炵€规洘锕㈠畷銊╊敊閹屾闂備胶鍎甸弲鈺呭窗濡ゅ懏鍋?x86_64-unknown-none.json�?
-// 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴欏灩缁犳垵霉閿濆洤鍔嬬紒鎰殜閺屸€愁吋閸涱喖绐涢�?image_config.json �?forma_std target 濠电姰鍨瑰﹢杈ㄦ櫠濡も偓鍗遍柟杈剧畱�?
+// 环境依赖：bash（MSYS2 即可，内置 make/ls/rm）；Node 用于脚本编排。
+// 工具链由 rust-toolchain.toml 锁定（stable + RUSTC_BOOTSTRAP=1）。target：x86_64-unknown-none.json
+// 镜像配置由 image_config.json 与 forma_std target 描述共同决定。
 
 'use strict';
 const cp   = require('child_process');
 const fs   = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const prepareToolchain = require('./tools/prepare_toolchain.js');
 
-// 闂備焦妞垮鍧楀礉瀹ュ鏄ユ繛鎴欏灩缁?std 缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾跺Х绾惧ジ鏌ｉ弬鍨暢妞ゅ繐宕湁闁挎繂鐗婄涵鍫曟煛?nightly 闁诲氦顫夐幃鍫曞磿闁秴鐭楅柛褎顨嗛悡锝夋煙閹勫櫧缂佹劖顨婇�?rust-src �?std/Cargo.toml 濠电偞鎸荤喊宥囨崲閸℃瑧�?
-// 闂傚倷绀侀妵妯肩矆娓氣偓閹偓銈ｉ崘銊ョ彉濡炪倖宸婚崑鎾寸節�?fork libc 0.2.189闂備焦瀵х粙鎴濐焽瀵ょ殙go build-std 濠电偞鍨堕幐鍝ョ矓鐎垫瓕濮抽柡灞诲劜�?[patch]闂備焦瀵х粙鎴﹀嫉椤掆偓閿曘垺瀵奸弶鎴炲祶?libc 闂備礁鎲￠悷顖涚閿濆绀?
-// �?std 濠电偞鎸荤喊宥囨崲閸℃瑧鐭夐柛鈩冾焽閻濆爼鏌ｅΔ鈧悧濠囷綖閺嶃劎绠惧璺虹墕婵″ジ鏌涘▎蹇旑棦闁轰礁绉靛鍕醇濮橆兛澹曢梺绋跨灱閸嬫稓鏁畷鍥╃＝闁告劖鍎冲▍宥嗙箾婢舵盯妾紒瀣樀椤㈡﹢鍩ラ崱妯肩С .cargo/config.toml闂備焦瀵х粙鎺旂矙閹烘鏁嗘繝闈涙搐缁剁偤鏌涢弴銊ょ敖闁活厼鏈换娑欏緞閸繂顬堥梺鍛婄懃濡顢欒箛娑樜ㄩ柕澶堝劚缁额噣姊绘担鍝勪壕鐎规洘锕㈤幆宀勫箚瑜滈崵妤呮煕閺囨鏉归柛?
+// 构建 std：用本仓库 fork 的 libc 0.2.189 配合 build-std，nightly 不必需。
+// 不 fork libc 时，build-std 会拉 crates.io 上游 libc（[patch] 未生效）。
+// std 的 Cargo.toml 与 .cargo/config.toml 配置见仓库根。
 const NIGHTLY_TOOLCHAIN = process.env.FORMA_NIGHTLY_TOOLCHAIN ||
     'nightly-x86_64-pc-windows-gnu';
 const NIGHTLY_RUSTUP_BIN = path.join(
@@ -34,13 +35,13 @@ process.env.FORMA_CARGO ||= process.env.FORMA_CARGO ||
 process.env.FORMA_RUSTC ||= process.env.FORMA_RUSTC ||
     path.join(NIGHTLY_RUSTUP_BIN, 'rustc.exe');
 
-// RUSTC_BOOTSTRAP=1 闂備胶顭堢换瀣归崶顒夋晩?stable 闁诲氦顫夐幃鍫曞磿闁秴鐭楅柛褎顨嗛悡锝夋煕濞嗗秴鍔氶柍璇茬箻�?-Zbuild-std / -Zjson-target-spec
-// 闂備焦瀵х粙鎴︽偋閹版澘鍚规繝濠傛噳閸嬫挾鎲撮崟顓犲彎缂?JSON target 闂傚倸鍊稿ú鐘诲磻閹剧粯鍋￠柡鍥ㄧ缁佹壆绱掔紒妯煎�?unstable flag闂備焦瀵х粙鎺楁儗濮濈ld-std 缂傚倸鍊搁崐褰掓偋閻愮儤鍎婄憸鏂款嚕娴犲鐐婄憸宥呪枍濞嗘挸绠归悗娑櫳戦幆鍫㈢磼?
+// RUSTC_BOOTSTRAP=1 让 stable 启用 -Zbuild-std / -Zjson-target-spec。
+// JSON target 需 unstable flag；build-std 在 stable 下经 RUSTC_BOOTSTRAP 解锁。
 const RUSTC_BOOTSTRAP = '1';
 const ROOT      = __dirname;
 
-// redoxfs 闁诲氦顫夐悺鏇犱焊椤忓浂鏆伴梻浣哄帶鎼存粎绱撳杈ㄥ闁绘柨鎽滈々鐑芥煙閹咃紞婵ǜ鍔戦�?redoxfs-0.9.1-fixed 婵犵數濮嶉崟顐㈩潕闂佺粯鐗楃划鎾诲极瀹ュ應妲堟俊顖氭惈缁额參鏌ｆ惔銈庢綈閽冮亶鏌?redoxfs-ar
-// 闂備焦瀵х粙鎴︽偋韫囨稑鏋侀柕鍫濇噳�?`redoxfs-ar DISK FOLDER`闂備焦瀵х粙鎴λ囬鐐偨?mk_redoxfs_disk.js 闂備胶鎳撻悘姘跺箰閸濄儮鍋撻崹顐€跨€殿喕绮欓幃鐑藉级鐠恒劉鍋撴繝姘厱闁哄秲鍔嬮懜顏堟煃?
+// redoxfs 用 vendored 的 redoxfs-0.9.1-fixed；构建见 mk_redoxfs_disk.js。
+// 打包靠 `redoxfs-ar DISK FOLDER`（mk_redoxfs_disk.js 封装）。
 // 不预设 REDOXFS_AR：clean 会删除 vendored target/，预设路径会变成悬空
 // ENOENT。mk_redoxfs_disk.js 的 vendoredArchiver() 会按需自动重建。
 const KERNEL_TGT = 'x86_64-unknown-none.json';
@@ -72,7 +73,7 @@ const QEMU       = process.env.QEMU || 'qemu-system-x86_64';
 // follows rustup's default host, which is commonly MSVC and clashes with the
 // MinGW linker used by this build. Set FORMA_RUSTUP_TOOLCHAIN to override it.
 const RUSTUP_TOOLCHAIN = process.env.FORMA_RUSTUP_TOOLCHAIN || (
-    process.platform === 'win32' ? 'stable-x86_64-pc-windows-gnu' : 'stable'
+    process.platform === 'win32' ? 'nightly-x86_64-pc-windows-gnu' : 'nightly'
 );
 if (process.platform === 'win32' && /windows-msvc$/i.test(RUSTUP_TOOLCHAIN)) {
     throw new Error(
@@ -114,6 +115,13 @@ function findUutilsBinary() {
     }
     return null;
 }
+function findShadowBinary() {
+    for (const name of ['shadow-rs', 'shadow-rs.exe']) {
+        const candidate = path.join(ROOT, SHADOW_BUILD.artifact_dir, name);
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+}
 function declaredEntries(section) {
     return (IMAGE_CONFIG[section]?.list || []).map(entry => ({
         name: entryName(entry),
@@ -130,11 +138,16 @@ const FORMA_STD_PACKAGES = PACKAGED_PROGRAMS
 const UUTILS_COMMANDS = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'uutils')
     .map(entry => entry.name);
+// shadow-utils multicall（third_party/shadow，uutils 同款分发：argv[0]）。
+const SHADOW_BUILD = IMAGE_CONFIG.build.targets.shadow;
+const SHADOW_COMMANDS = PACKAGED_PROGRAMS
+    .filter(entry => entry.buildTarget === 'shadow')
+    .map(entry => entry.name);
 const DYNAMIC_PACKAGES = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'dynamic')
     .map(entry => entry.name);
-// 闂備胶顭堢换鍫ュ礉閹达箑�?std 缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾卞灪閺咁剟鏌涢锝囩畵鐞氱喖姊虹拠鈥冲幐缂佽埖宀搁獮妤佺附缁嬭法顔婇梺闈涱槶閸庢挳宕哄畝鍕厵妞ゆ垼鍎婚崗宀€绱掗鎯у妺缂佸顦甸崺鈧い鎺戝閸戠娀鏌涢弴銊ヤ簽缂佹唻绠撻弻銊モ槈濮楀棙顎嗙紓渚€浜舵禍鍫曞箖椤忓牜鏁嗛柛灞剧矊缂嶅嫰姊洪悜鈺傛珦闁哥姵鐗滅槐鐐差吋婢跺鍓梺鍛婃处閸嬪嫯顤勯梻浣筋嚃閸忔稓绮堟担瑙勫弿闁绘劕鐡ㄦ慨婊堟煢濡警妲归柣婵勫€栫换娑㈠级閹搭厼鍓甸梺浼欏瘜閸ㄥ磭鍒掑▎鎴斿亾閿濆簼绨界�?
-// 闂備焦瀵х粙鎴濐焽閹灐prog/dynerror/dynlargeimage/dynlargesymbols闂備焦瀵х粙鎴λ囬柆宥呮�?buildDynamicTests 闂備礁鎲￠〃鍡椕哄鍛亾濮樼厧寮€殿喗鎮傚畷鐔碱敃閵堝洤顦╅梻浣瑰缁嬫垿鎯岄崒姘肩劷?workspace 闂備胶鎳撻悺銊╁礉閺囥垹绠熼柟鎯版�?
+// 构建 std 与 userspace：dynprog/dynerror/dynlargeimage/dynlargesymbols 经 buildDynamicTests 处理。
+// 同 workspace 构建，避免重复编译。
 const ALL_STD_PACKAGES = [...new Set(
     [...FORMA_STD_PACKAGES, ...DYNAMIC_PACKAGES].filter(name =>
         !['dynprog', 'dynerror', 'dynlargeimage', 'dynlargesymbols'].includes(name)),
@@ -170,8 +183,8 @@ function removeFile(file) {
 function sh(cmd, args, opts) {
     let env;
     if (cmd === 'cargo') {
-        // RUSTC_BOOTSTRAP=1 �?stable 闁诲氦顫夐幃鍫曞磿闁秴鐭楅柛褎顨嗛悡锝夋煟閹伴潧澧璺虹Ч閺?-Zbuild-std / -Zjson-target-spec�?
-        // 闂備礁鎼崯鐗堟叏妤ｅ喚鏁婇柟瀵稿У鐎氼剟鏌涢幇鍏哥凹闁哄棗绻橀弻锟犲磼濠垫劖缍堝┑鈥冲级閹倸鐣烽妷鈺傛櫆闁芥ê顦遍崐鎺撶�?env闂備焦瀵х粙鎴︽儗閸岀偛绀傛俊顖濄€€閺嬫牠鏌曟繛鍨姎鐎殿喗濞婇幃褰掑炊閵夈儱濮庨悷婊勬緲椤︾敻寮诲畝鍐杸閻庯急鍐у�?
+        // RUSTC_BOOTSTRAP=1 让 stable 启用 -Zbuild-std / -Zjson-target-spec。
+        // 环境变量优先：父进程已设则继承，不重复设置。
         env = { ...(opts && opts.env ? opts.env : process.env), RUSTC_BOOTSTRAP };
         opts = { ...opts, env };
         if (process.platform === 'win32') {
@@ -183,7 +196,7 @@ function sh(cmd, args, opts) {
     }
     const r = cp.spawnSync(cmd, args, { stdio: 'inherit', ...opts });
     if (r.status !== 0) {
-        console.error(`\n[build.js] 闂備礁鎲＄粙鎺楀垂濠靛绠柕鍫濇缁剁偤寮堕崼顐函鐞?(exit ${r.status}): ${cmd} ${args.join(' ')}`);
+        console.error(`\n[build.js] 命令失败 (exit ${r.status}): ${cmd} ${args.join(' ')}`);
         if (r.error) console.error(`[build.js] spawn error: ${r.error.code || r.error.name}: ${r.error.message}`);
         if (r.signal) console.error(`[build.js] terminated by signal: ${r.signal}`);
         throw new BuildError(`command failed (${r.status ?? 'unknown'}): ${cmd} ${args.join(' ')}`);
@@ -192,7 +205,7 @@ function sh(cmd, args, opts) {
 }
 
 function buildKernel() {
-    console.log('==> [1/3] 缂傚倸鍊搁崐褰掓偋閻愮儤鍎婄憸鏂跨暦濮椻偓瀹曘劑顢欓幆褜妫?(release, x86_64-unknown-none)...');
+    console.log('==> [1/3] 构建内核 (release, x86_64-unknown-none)...');
     sh('cargo', ['build', '--release', '--target', KERNEL_TGT, '--features', 'redoxfs',
         '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec'], { cwd: ROOT });
@@ -206,7 +219,7 @@ function buildBootloader() {
         // formatting paths resolve their half-float intrinsics under rust-lld.
         '-Zbuild-std=core,alloc,compiler_builtins',
         '-Zbuild-std-features=compiler-builtins-mem',
-    ], { cwd: UEFI_DIR, env: { ...process.env, RUSTUP_TOOLCHAIN: '1.97.0-x86_64-unknown-linux-gnu' } });
+    ], { cwd: UEFI_DIR, env: { ...process.env, RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu' } });
     const efi = path.join(UEFI_DIR, 'target', 'x86_64-unknown-uefi', 'release', 'forma-boot.efi');
     requireFile(efi, 'UEFI bootloader');
     for (const destination of [
@@ -235,8 +248,8 @@ function doCheck() {
 }
 
 function buildUserspace({ skipUutils = false } = {}) {
-    // LibOS �?userspace workspace 闂備胶鎳撻悺銊╁礉閺囥垹绠熼柟鎯板Г閺咁剛鈧厜鍋撻柛鏇ㄥ墻閸?workspace 濠电偞鍨堕幐鎾磻閹剧粯鍋ｇ憸鏃埶夐幘鑸殿潟妞ゅ繐妫欑€氭岸鏌熼幖顓炵仯缂佲偓閸曨垱�?rt/alloc闂備焦瀵х粙鎴λ囬銏犵劦?
-    console.log('==> [2/3] 缂傚倸鍊搁崐褰掓偋閻愮儤�?LibOS + Userspace (release, Forma std)...');
+    // LibOS 与 userspace workspace 独立；workspace 内含 libsystem/dynlinker/dynrt/alloc。
+    console.log('==> [2/3] 构建 LibOS + Userspace (release, Forma std)...');
     // Serialize no_std user binary links; Windows GNU lld can crash when
     // several workspace linkers run concurrently.
     const legacyExcludes = [
@@ -256,7 +269,7 @@ function buildUserspace({ skipUutils = false } = {}) {
         // dalek 4.1.3 在 stable 下需要固定工具链，统一用 1.97.0 构建。
         env: {
             ...process.env,
-            RUSTUP_TOOLCHAIN: '1.97.0-x86_64-unknown-linux-gnu',
+            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
         // dalek 4.1.3 的 target feature 检测会误选 simd 后端，这里强制 serial 并显式开启相关 cfg。
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
@@ -264,10 +277,12 @@ function buildUserspace({ skipUutils = false } = {}) {
             CARGO_BUILD_JOBS: '1',
         },
     });
-    // 闂備礁鎲￠弻锝夊礉瀹ュ鐒垫い鎴ｅ劵閸忓瞼绱掗鑲┬ｇ紒鍌涘笧閹峰宕烽鐙€妲眑ibsystem/dynlinker/闂備浇顫夋禍浠嬪垂娴犲绠柨鐔哄У閺咁剙顭跨捄鐚村伐閻㈩垬鍎甸弻锛勨偓锝庝簻椤忊晝绱撻崒娑欏磳闁轰礁绉堕埀顒€婀遍悞�?缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾卞灪閻擄綁鏌ｉ幇闈涘濠㈣泛绉撮妴鎺戭潩椤撶姷鐣剧�?libsystem�?
+    // 构建 userspace：libsystem/dynlinker/dynrt/alloc 等子 crate + 程序。
     buildDynamicTests();
     buildFormaStdPackages(ALL_STD_PACKAGES);
     if (!skipUutils) buildUutils();
+    buildShadow();
+    buildSudoRs();
 }
 
 function buildUutils() {
@@ -320,6 +335,359 @@ function buildUutils() {
     });
 }
 
+// shadow-utils（uutils/shadow）：**不 vendor**。构建时从 GitHub release
+// 拉 pristine tarball → 校验 sha256 → 应用 patches/shadow/*.patch（仅
+// manifest 级：uucore 0.12、passwd 去 landlock）→ multicall shadow-rs。
+// 运行时适配全部在 patch 层：rustix fork（getrandom/DumpableBehavior/
+// xattr 的 forma backend）、libc fork（net 常量/utmpx/getauxval/pty）、
+// libsystem crypt(3)。账号文件走 /etc/*→/Config/accounts/* 内核映射；
+// 工具的账号文件锁（rustix fcntl_lock）落在内核记录锁上。
+const SHADOW_TAG = '0.5.0';
+// pristine tarball 校验和（codeload 生成；换 tag 时同步更新）。
+const SHADOW_TARBALL_SHA256 = '72eaa54a666c715fed9ef9f642552a8e7e5ae7b3a7d30bd76ec0bd31c4f65a17';
+const SHADOW_CACHE = path.join(ROOT, 'third_party', '.cache');
+const SHADOW_SRC = path.join(SHADOW_CACHE, `shadow-${SHADOW_TAG}`);
+function prepareShadowSource() {
+    // 就绪判定用 marker（解包+patch 全部完成后才写）；半现场自动重建。
+    const shadowRev = 'v2'; // patch 集变更时递增，强制重新解包+打补丁
+    const shadowMarker = path.join(SHADOW_SRC, '.forma-patched');
+    if (fs.existsSync(shadowMarker) && fs.readFileSync(shadowMarker, 'utf8').trim() === shadowRev) return SHADOW_SRC;
+    fs.mkdirSync(SHADOW_CACHE, { recursive: true });
+    const tarball = path.join(SHADOW_CACHE, `shadow-${SHADOW_TAG}.tar.gz`);
+    if (!fs.existsSync(tarball)) {
+        console.log(`==> Download shadow ${SHADOW_TAG} source tarball...`);
+        const r = cp.spawnSync('curl', ['-sL', '-f', '-o', tarball,
+            `https://codeload.github.com/uutils/shadow/tar.gz/refs/tags/${SHADOW_TAG}`],
+            { encoding: 'utf8' });
+        if (r.status !== 0 || !fs.existsSync(tarball)) {
+            throw new BuildError(`shadow ${SHADOW_TAG} tarball download failed (exit ${r.status})`);
+        }
+    }
+    if (SHADOW_TARBALL_SHA256) {
+        const actual = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
+        if (actual !== SHADOW_TARBALL_SHA256) {
+            throw new BuildError(`shadow tarball sha256 mismatch: got ${actual}, want ${SHADOW_TARBALL_SHA256}`);
+        }
+    }
+    console.log(`==> Extract shadow source + apply Forma manifest patch...`);
+    // 残缺解包现场先清掉（上次 tar 失败可能留下半个目录）。
+    fs.rmSync(SHADOW_SRC, { recursive: true, force: true });
+    // MinGW tar 把 `D:\` 解析成远程主机名：cwd 切到缓存目录用裸文件名。
+    const r2 = cp.spawnSync('tar', ['-xzf', `shadow-${SHADOW_TAG}.tar.gz`], { cwd: SHADOW_CACHE, encoding: 'utf8' });
+    if (r2.status !== 0) throw new BuildError(`shadow tarball extract failed: ${r2.stderr}`);
+    // manifest patch 用确定性字符串替换（嵌套仓库里 git apply 行为不可靠：
+    // 路径解析飘到外层 formasrc 仓库根且 exit 0 零改动）。patch 文件保留在
+    // patches/shadow/ 供上游提交参考。
+    const patchReplace = (file, from, to) => {
+        const p = path.join(SHADOW_SRC, file);
+        const text = fs.readFileSync(p, 'utf8');
+        if (!text.includes(from)) {
+            throw new BuildError(`shadow manifest patch: expected text not found in ${file}`);
+        }
+        fs.writeFileSync(p, text.replace(from, to));
+    };
+    patchReplace('Cargo.toml', 'uucore = "0.11"', 'uucore = "0.12"');
+    patchReplace('src/uu/passwd/Cargo.toml',
+        'shadow-core = { workspace = true, features = ["landlock"] }',
+        'shadow-core = { workspace = true }');
+    // 路径常量本地化：上游硬编码 POSIX /etc/*，Forma 正式布局为 /Config。
+    // 只替换路径字符串字面量（前缀整串替换，.lock/.tmp 子路径自然跟随），
+    // 打印与落盘目录一致；程序逻辑零改动。替换后不再依赖内核 /etc 兼容别名。
+    const shadowPathMap = [
+        ['/etc/default/useradd', '/Config/default/useradd'],
+        ['/etc/gshadow', '/Config/accounts/gshadow'],
+        ['/etc/shadow', '/Config/accounts/shadow'],
+        ['/etc/passwd', '/Config/accounts/passwd'],
+        ['/etc/group', '/Config/accounts/group'],
+        ['/etc/login.defs', '/Config/login.defs'],
+        ['/etc/skel', '/Users/skel'],
+        ['/etc/shells', '/Config/shells'],
+        ['/etc/.pwd.lock', '/Config/accounts/.pwd.lock'],
+        ['/etc/subuid', '/Config/accounts/subuid'],
+        ['/etc/subgid', '/Config/accounts/subgid'],
+    ];
+    const localizePaths = (dir) => {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+            const p = path.join(dir, e.name);
+            if (e.isDirectory()) {
+                localizePaths(p);
+            } else if (e.name.endsWith('.rs')) {
+                let text = fs.readFileSync(p, 'utf8');
+                const orig = text;
+                for (const [from, to] of shadowPathMap) text = text.split(from).join(to);
+                if (text !== orig) fs.writeFileSync(p, text);
+            }
+        }
+    };
+    localizePaths(path.join(SHADOW_SRC, 'src', 'shadow-core', 'src'));
+    localizePaths(path.join(SHADOW_SRC, 'src', 'uu'));
+    localizePaths(path.join(SHADOW_SRC, 'src', 'bin'));
+    // 上游提交的 Cargo.lock 钉着 uucore 0.11；manifest 已升 0.12，删 lock
+    // 让 cargo 按新 manifest 解析（否则 rustix/net 会随 0.11 混进来）。
+    fs.rmSync(path.join(SHADOW_SRC, 'Cargo.lock'), { force: true });
+    fs.writeFileSync(shadowMarker, shadowRev);
+    bumpMtimes(SHADOW_SRC);
+    return SHADOW_SRC;
+}
+
+// sudo-rs（crates.io 0.2.15，.crate 拉取 + patch，不 vendor）：sudo/su 双
+// bin。认证 = patches/sudo-rs/sys_forma.rs 进程内 PAM backend（cfg_attr
+// 注册，上游主逻辑零改动）：读 /Config/accounts/shadow + crypt(3) 校验，
+// chauthtok 经 .pwd.lock 互斥写回。部署 = /System/bin + init 首启 chmod
+// 4755（S_ISUID，内核 DAC exec 位切换承担提权）。
+const SUDO_RS_VERSION = '0.2.15';
+const SUDO_RS_TARBALL_SHA256 = '2feba7868bd3c057f8362302112d00a18fd6ff458baa3c779c9254b761052a87';
+const SUDO_RS_SRC = path.join(ROOT, 'third_party', '.cache', `sudo-rs-${SUDO_RS_VERSION}`);
+// tar 解包会把 mtime 重置为归档内时间（早于既有产物）→ cargo 指纹认为
+// 无变化而跳过重编译。patch 后强制 bump 全部源文件 mtime。
+const bumpMtimes = (dir) => {
+    const now = new Date();
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) bumpMtimes(p);
+        else fs.utimesSync(p, now, now);
+    }
+    fs.utimesSync(dir, now, now);
+};
+
+function prepareSudoRsSource() {
+    const sudoRev = 'v3'; // patch 集变更时递增
+    const sudoMarker = path.join(SUDO_RS_SRC, '.forma-patched');
+    if (fs.existsSync(sudoMarker) && fs.readFileSync(sudoMarker, 'utf8').trim() === sudoRev) return SUDO_RS_SRC;
+    fs.mkdirSync(path.join(ROOT, 'third_party', '.cache'), { recursive: true });
+    const crateFile = path.join(ROOT, 'third_party', '.cache', `sudo-rs-${SUDO_RS_VERSION}.crate`);
+    if (!fs.existsSync(crateFile)) {
+        console.log(`==> Download sudo-rs ${SUDO_RS_VERSION} crate...`);
+        const r = cp.spawnSync('curl', ['-sL', '-f', '-A', 'forma-build', '-o', crateFile,
+            `https://crates.io/api/v1/crates/sudo-rs/${SUDO_RS_VERSION}/download`], { encoding: 'utf8' });
+        if (r.status !== 0 || !fs.existsSync(crateFile)) {
+            throw new BuildError(`sudo-rs crate download failed (exit ${r.status})`);
+        }
+    }
+    const actual = crypto.createHash('sha256').update(fs.readFileSync(crateFile)).digest('hex');
+    if (actual !== SUDO_RS_TARBALL_SHA256) {
+        throw new BuildError(`sudo-rs crate sha256 mismatch: got ${actual}, want ${SUDO_RS_TARBALL_SHA256}`);
+    }
+    console.log('==> Extract sudo-rs source + apply Forma patches...');
+    fs.rmSync(SUDO_RS_SRC, { recursive: true, force: true });
+    const r2 = cp.spawnSync('tar', ['-xzf', `sudo-rs-${SUDO_RS_VERSION}.crate`],
+        { cwd: path.dirname(crateFile), encoding: 'utf8' });
+    if (r2.status !== 0) throw new BuildError(`sudo-rs crate extract failed: ${r2.stderr}`);
+    // patch 1：注册 sys_forma.rs PAM backend（cfg_attr 门控走 target_os=forma）。
+    const modRs = path.join(SUDO_RS_SRC, 'src', 'pam', 'mod.rs');
+    let modText = fs.readFileSync(modRs, 'utf8');
+    if (!modText.includes('sys_forma.rs')) {
+        const anchor = '#[cfg_attr(target_os = "freebsd", path = "sys_openpam.rs")]';
+        if (!modText.includes(anchor)) throw new BuildError('sudo-rs pam/mod.rs: cfg_attr anchor not found');
+        modText = modText.replace(anchor,
+            `${anchor}\n#[cfg_attr(target_os = "forma", path = "sys_forma.rs")]`);
+        fs.writeFileSync(modRs, modText);
+    }
+    // patch 2：backend 文件本体（patches/sudo-rs/ 入库）。
+    fs.copyFileSync(path.join(ROOT, 'patches', 'sudo-rs', 'sys_forma.rs'),
+        path.join(SUDO_RS_SRC, 'src', 'pam', 'sys_forma.rs'));
+    // 调试插桩（capacity overflow 定位；问题解决后整段移除）。
+    const dbgReplace = (file, from, to) => {
+        const p2 = path.join(SUDO_RS_SRC, file);
+        let t2 = fs.readFileSync(p2, 'utf8');
+        if (!t2.includes(from)) throw new BuildError(`dbg anchor not found in ${file}: ${JSON.stringify(from)}`);
+        fs.writeFileSync(p2, t2.replace(from, to));
+    };
+    const patchReplace = (file, from, to) => {
+        const p2 = path.join(SUDO_RS_SRC, file);
+        let t2 = fs.readFileSync(p2, 'utf8');
+        if (!t2.includes(from)) throw new BuildError(`sudo-rs patch: anchor not found in ${file}`);
+        fs.writeFileSync(p2, t2.replace(from, to));
+    };
+    dbgReplace('src/system/mod.rs',
+        'unsafe fn from_libc(pwd: &libc::passwd) -> Result<User, Error> {',
+        'unsafe fn from_libc(pwd: &libc::passwd) -> Result<User, Error> {\n    std::eprintln!("[dbg] from_libc enter uid={} gid={} name_ptr={:p}", pwd.pw_uid, pwd.pw_gid, pwd.pw_name);');
+    dbgReplace('src/system/mod.rs',
+        '            panic!("user has too many groups (> 65536), this should not happen");\n        };',
+        '            panic!("user has too many groups (> 65536), this should not happen");\n        };\n    std::eprintln!("[dbg] groups filled n={}", groups_buffer.len());');
+    dbgReplace('src/system/mod.rs',
+        '                name: SudoString::new(string_from_ptr(pwd.pw_name))?,',
+        '                name: { std::eprintln!("[dbg] name conv"); let v = string_from_ptr(pwd.pw_name); std::eprintln!("[dbg] name={}", v); SudoString::new(v)? },');
+    dbgReplace('src/system/mod.rs',
+        '                home: SudoPath::new(os_string_from_ptr(pwd.pw_dir).into())?,',
+        '                home: { std::eprintln!("[dbg] home conv"); let v: std::path::PathBuf = os_string_from_ptr(pwd.pw_dir).into(); std::eprintln!("[dbg] home={}", v.as_os_str().to_string_lossy()); SudoPath::new(v)? },');
+    dbgReplace('src/system/mod.rs',
+        '                shell: os_string_from_ptr(pwd.pw_shell).into(),',
+        '                shell: { std::eprintln!("[dbg] shell conv ptr={:p} bytes16={:?}", pwd.pw_shell, std::slice::from_raw_parts(pwd.pw_shell as *const u8, 16)); os_string_from_ptr(pwd.pw_shell).into() },');
+    // 流程标记（定位 overflow 阶段）。
+    dbgReplace('src/sudo/mod.rs',
+        '    crate::log::SudoLogger::new("sudo: ").into_global_logger();',
+        '    crate::log::SudoLogger::new("sudo: ").into_global_logger();\n    std::eprintln!("[dbg] V7 A logger ok");');
+    dbgReplace('src/sudo/mod.rs',
+        'fn sudo_process() -> Result<(), Error> {',
+        'fn sudo_process() -> Result<(), Error> {\n    std::eprintln!("[dbg] V8 sudo_process enter");');
+    dbgReplace('src/sudo/mod.rs',
+        '            if !error.is_silent() {\n                diagnostic::diagnostic!("{error}");\n            }',
+        '            if !error.is_silent() {\n                diagnostic::diagnostic!("{error}");\n            }\n            match std::fs::read_to_string("/State/temp/exec-dbg.txt") {\n                Ok(t) => std::eprintln!("[dbg] exec-dbg file:\n{}", t),\n                Err(e) => std::eprintln!("[dbg] exec-dbg READ FAILED: {} ({:?})", e, e.kind()),\n            }');
+    dbgReplace('src/sudo/mod.rs',
+        '    self_check()?;',
+        '    self_check()?;\n    std::eprintln!("[dbg] B self_check ok");');
+    dbgReplace('src/common/resolve.rs',
+        'pub(crate) fn is_valid_executable(path: &Path) -> bool {',
+        'pub(crate) fn is_valid_executable(path: &Path) -> bool {\n    let isf = path.is_file();\n    let md = fs::metadata(path).map(|m| m.mode()).unwrap_or(0);\n    std::eprintln!("[dbg] is_valid {} is_file={} mode={:o}", path.display(), isf, md);');
+    dbgReplace('src/sudo/mod.rs',
+        '    match SudoAction::from_env() {',
+        '    std::eprintln!("[dbg] C cli parsed");\n    match SudoAction::from_env() {');
+    dbgReplace('src/sudo/pipeline/list.rs',
+        'pub(in crate::sudo) fn run_list(cmd_opts: SudoListOptions) -> Result<(), Error> {',
+        'pub(in crate::sudo) fn run_list(cmd_opts: SudoListOptions) -> Result<(), Error> {\n    std::eprintln!("[dbg] D run_list enter");');
+    dbgReplace('src/sudo/pipeline/list.rs',
+        '    let mut sudoers = super::read_sudoers()?;',
+        '    let mut sudoers = super::read_sudoers()?;\n    std::eprintln!("[dbg] E sudoers parsed");');
+    dbgReplace('src/sudo/pipeline/list.rs',
+        '    let context = Context::from_list_opts(cmd_opts, &mut sudoers)?;',
+        '    let context = Context::from_list_opts(cmd_opts, &mut sudoers)?;\n    std::eprintln!("[dbg] F context ok");');
+    // 非-linux 目标的默认管理员组是 BSD "wheel"；FormaOS 组文件用 root。
+    patchReplace('src/common/resolve.rs',
+        'target_group = Group::from_name(if cfg!(target_os = "linux") {\n                c"root"\n            } else {\n                c"wheel"\n            })?;',
+        'target_group = Group::from_name(c"root")?;');
+    dbgReplace('src/system/mod.rs',
+        '    fn from_gid_unchecked(gid: GroupId) -> std::io::Result<Group> {',
+        '    fn from_gid_unchecked(gid: GroupId) -> std::io::Result<Group> {\n    std::eprintln!("[dbg] G from_gid gid={}", gid.inner());');
+    dbgReplace('src/system/mod.rs',
+        '            let result = unsafe {\n                libc::getgrgid_r(',
+        '            std::eprintln!("[dbg] H gr fill attempt buf.len={}", buf.len());\n            let result = unsafe {\n                libc::getgrgid_r(');
+    dbgReplace('src/system/mod.rs',
+        '            match result {\n                // These values signify the lookup could reach a conclusion',
+        '            std::eprintln!("[dbg] I getgrgid_r raw={}", result);\n            match result {\n                // These values signify the lookup could reach a conclusion');
+    dbgReplace('src/system/mod.rs',
+        '        groups.resize_with(num_groups as usize, || {',
+        '        std::eprintln!("[dbg] J getgroups n={}", num_groups);\n        groups.resize_with(num_groups as usize, || {');
+    dbgReplace('src/common/resolve.rs',
+        '        cur_user.groups = User::real_groups()?;',
+        '        cur_user.groups = User::real_groups()?;\n        std::eprintln!("[dbg] J2 real_groups ok");');
+    dbgReplace('src/common/context.rs',
+        '        let current_user = CurrentUser::resolve()?;',
+        '        let current_user = CurrentUser::resolve()?;\n        std::eprintln!("[dbg] L resolve ok");');
+    dbgReplace('src/common/context.rs',
+        '        let override_path = policy.search_path(&hostname, &current_user, &target_user);',
+        '        std::eprintln!("[dbg] M target ok");\n        let override_path = policy.search_path(&hostname, &current_user, &target_user);\n        std::eprintln!("[dbg] N search_path ok");');
+    dbgReplace('src/common/context.rs',
+        '        Ok(Context {\n            hostname,',
+        '        std::eprintln!("[dbg] O command ok");\n        Ok(Context {\n            hostname,');
+    // patch 3：总闸放行 forma（sudo-rs 只声明 linux/freebsd；FormaOS 经
+    // patch 层提供全部依赖面，门控走 target_os=forma）。
+    const sysMod = path.join(SUDO_RS_SRC, 'src', 'system', 'mod.rs');
+    let sysText = fs.readFileSync(sysMod, 'utf8');
+    if (!sysText.includes('target_os = "forma"')) {
+        const gateAnchor = '#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]';
+        if (!sysText.includes(gateAnchor)) throw new BuildError('sudo-rs system/mod.rs: gate anchor not found');
+        sysText = sysText.replace(gateAnchor,
+            '#[cfg(not(any(target_os = "freebsd", target_os = "linux", target_os = "forma")))]');
+        // patch 4：Process 的 forma backend——tty 设备 ID 不可得（返回 None，
+        // tty 匹配退化），进程起始时间按 0 处理（timestamp 不按重启失效）。
+        const formaImpl = `
+
+// FormaOS backend：无 procfs/sysctl 依赖面。
+#[cfg(target_os = "forma")]
+impl Process {
+    pub fn tty_device_id(_pid: WithProcess) -> std::io::Result<Option<DeviceId>> {
+        Ok(None)
+    }
+    pub fn starting_time(_pid: WithProcess) -> std::io::Result<ProcessCreateTime> {
+        Ok(ProcessCreateTime::new(0, 0))
+    }
+}`;
+        sysText = sysText + formaImpl;
+        fs.writeFileSync(sysMod, sysText);
+    }
+    fs.writeFileSync(sudoMarker, sudoRev);
+    bumpMtimes(SUDO_RS_SRC);
+    return SUDO_RS_SRC;
+}
+function buildSudoRs() {
+    if (!PACKAGED_PROGRAMS.some(entry => entry.buildTarget === 'sudo-rs')) return;
+    const sudoSrc = prepareSudoRsSource();
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
+    console.log('==> Build sudo-rs (sudo + su)...');
+    const cargoPath = value => value.replace(/\\/g, '/');
+    const args = [
+        'build', '--release',
+        '--target', DYNAMIC_TGT,
+        '--bin', 'sudo',
+        '--bin', 'su',
+        '--config', 'profile.release.lto=true',
+        '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '-Zbuild-std=core,compiler_builtins,std,panic_abort',
+        '-Zbuild-std-features=compiler-builtins-mem',
+        '-Zjson-target-spec',
+    ];
+    if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
+    const runtimeExports = [
+        'memcpy', 'memmove', 'memset', '__udivti3', '__umodti3',
+        '__floatuntidf', '__powidf2', 'floor', 'ceil', 'trunc', 'round', 'truncf',
+    ].map(name => `-C link-arg=--export-dynamic-symbol=${name}`).join(' ');
+    const runtimeAllowUndefined = '-C link-arg=--unresolved-symbols=ignore-all';
+    sh(FORMA_STD_TOOLCHAIN.cargo, args, {
+        cwd: sudoSrc,
+        env: {
+            ...process.env,
+            RUSTC_BOOTSTRAP,
+            RUSTC: FORMA_STD_TOOLCHAIN.rustc,
+            STD_ENV_ARCH: 'x86_64',
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            RUSTFLAGS: process.env.RUSTFLAGS
+                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
+                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
+            CARGO_BUILD_JOBS: '1',
+            CARGO_TARGET_DIR: path.join(ROOT, 'third_party', '.cache', 'sudo-rs-target'),
+        },
+    });
+}
+function buildShadow() {
+    if (SHADOW_COMMANDS.length === 0) return;
+    const shadowSrc = prepareShadowSource();
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
+    console.log(`==> Build shadow-utils (multicall): ${SHADOW_COMMANDS.join(', ')}...`);
+    const cargoPath = value => value.replace(/\\/g, '/');
+    const args = [
+        'build', '--release',
+        '--target', DYNAMIC_TGT,
+        '--bin', 'shadow-rs',
+        '--no-default-features',
+        '--features', SHADOW_COMMANDS.join(','),
+        '--config', 'profile.release.lto=true',
+        // 缓存目录向上没有 userspace/.cargo 的 target linker 配置，显式给
+        // forma-lld-wrapper（-lcrypt→-lsystem、-pie 丢弃等都在 wrapper 里）。
+        '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
+        '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
+        '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
+        '--config', 'patch.crates-io.getrandom.path="' + cargoPath(path.join(ROOT, 'third_party', 'getrandom-0.4.3')) + '"',
+        '-Zbuild-std=core,compiler_builtins,std,panic_abort',
+        '-Zbuild-std-features=compiler-builtins-mem',
+        '-Zjson-target-spec',
+    ];
+    if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
+    const runtimeExports = [
+        'memcpy', 'memmove', 'memset', '__udivti3', '__umodti3',
+        '__floatuntidf', '__powidf2', 'floor', 'ceil', 'trunc', 'round', 'truncf',
+    ].map(name => `-C link-arg=--export-dynamic-symbol=${name}`).join(' ');
+    const runtimeAllowUndefined = '-C link-arg=--unresolved-symbols=ignore-all';
+    sh(FORMA_STD_TOOLCHAIN.cargo, args, {
+        cwd: shadowSrc,
+        env: {
+            ...process.env,
+            RUSTC_BOOTSTRAP,
+            RUSTC: FORMA_STD_TOOLCHAIN.rustc,
+            STD_ENV_ARCH: 'x86_64',
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            RUSTFLAGS: process.env.RUSTFLAGS
+                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
+                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
+            CARGO_BUILD_JOBS: '1',
+            CARGO_TARGET_DIR: path.join(ROOT, SHADOW_BUILD.cargo_target_dir),
+        },
+    });
+}
+
 function buildFormaStdPackages(packages) {
     const selected = [...new Set(packages)].filter(Boolean);
     if (selected.length === 0) return;
@@ -331,7 +699,7 @@ function buildFormaStdPackages(packages) {
         // build-std 的 std 依赖图需要显式 forma 补丁（见 PATCH_SOURCES 注释）。
         ...Object.entries(PATCH_SOURCES).flatMap(([pkg, rel]) =>
             ['--config', `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, rel))}"`]),
-        // std 闂備礁鎲￠崝鏇㈠箠鎼达絿�?backtrace �?gimli 缂傚倷鐒﹂〃鎰不閹达絻浜归柛褎顨呯粈宀勬煛瀹ュ骸澧伴柣鏂挎噽閳ь剙鐏氬妯尖偓姘緲閵嗘帡宕滄担鐟版�?object/addr2line闂備焦瀵х粙鎺旂矙閹寸姵�?backtrace feature 濠电偞鍨堕幐鎾磻閹炬惌娈介柣鎰硾閻撴劙鏌ｆ惔顔肩仩妞ゆ洘鐟╅幃顔锯偓闈涙憸椤︹晝绱撴担楦挎闁搞劑浜堕幃妤咁敍濮樼厧娈樺┑鐐叉▕娴滄粎鏁畷鍥╃＝闁告劖鍎冲▍娆戠�?
+        // std 依赖 backtrace/gimli；object/addr2line 经 backtrace feature 引入。
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
     ];
@@ -377,7 +745,7 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
             cwd: USER_DIR,
             env: {
                 ...process.env,
-                RUSTUP_TOOLCHAIN: '1.97.0-x86_64-unknown-linux-gnu',
+                RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
                 RUSTFLAGS: process.env.RUSTFLAGS
                     ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
                     : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
@@ -385,14 +753,16 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
             },
         });
     }
-    // 闂備礁鎲￠弻锝夊礉瀹ュ鐒垫い鎴ｅ劵閸忓瞼绱掗鑲┬ｇ紒鍌涘笧閹瑰嫰宕崟顐㈢船闂備礁鎼鍛偓姘煎墰缁辨捇骞樼紒妯绘珫闂佺鍛杽d 缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾卞灪閻擄綁鏌ｉ幇闈涘濠㈣泛绉撮妴鎺戭潩椤撶姷鐣剧�?libsystem闂備焦瀵х粙鎴βㄩ埀顒傜磼鏉堛劎绠炵€规洘锚椤撳ジ宕卞▎灞戒壕妞ゆ牗鍑归崵鍫熺箾瀹割喕绨撮柛瀣尰瀵板嫭寰勬惔鈥崇畱闂?std 缂傚倷绀侀鍛搭敄閸涱垵濮虫い鎾卞灩杩?
+    // [3/3] 内核构建完成；清理临时产物后打包 disk.img。
     buildDynamicTests();
     buildFormaStdPackages(selected.filter(name => ALL_STD_PACKAGES.includes(name)));
     if (!skipUutils && selected.some(name => UUTILS_COMMANDS.includes(name))) buildUutils();
+    if (selected.some(name => SHADOW_COMMANDS.includes(name))) buildShadow();
+    if (selected.some(entry => PACKAGED_PROGRAMS.some(p => p.name === entry && p.buildTarget === 'sudo-rs'))) buildSudoRs();
 }
 
 function buildDynamicTests() {
-    console.log('==> 闂備礁鎼鍛偓姘煎墰缁辨捇骞樼拠鑼槷闂侀潧顭懙褰掑磻閹惧鐟归柍褜鍓熼獮妤佺附缁嬭法顔婇梺闈涱槶閸庤尙绮堥埀顒勬偡濠婂懎顣奸悽顖滃仧閸掓帒顓奸崱娆樻�?..');
+    console.log('==> [3/3] 构建内核 (release, x86_64-unknown-none)...');
     for (const project of IMAGE_CONFIG.build?.dynamic_projects || []) {
         // The loader and probe libraries are no_std. Dynamic std smoke tests
         // explicitly opt into the Forma-patched Rust std below.
@@ -447,7 +817,7 @@ function buildDynamicTests() {
 // validated as ELF64 little-endian and no source or third-party artifact is
 // modified.
 function weakenElfDynamicSymbol(file, symbolName) {
-    // 婵犵數鍋涢張顒勬偡瑜旈、娆撳醇閵夛箑鍓﹂梺鍛婁緱閸垳妲愰敃鍌涚厵妞ゆ挻绮岄悘鈺傘亜閿旂晫鍙€闁轰礁绉撮～銏ゆ儘閻㈢禍ase 闂備礁鎼粔鍫曘€佹繝鍥风稏?rename 闂備礁鎲￠崝鏍偡閵夈儺鐒介柡宥庡幗閺咁剟鏌涜绡搕a闂備焦瀵х粙鎴λ囬弶娆炬富闁稿瞼鍋為弲顒勬倶閻愯泛浜归柣顓滃€濋弻娑橆潩椤掑倻浼囧┑鐐插级婵粙�?deps/*.tmp* 闂備胶鎳撻悘姘跺磿閸愯娲冀椤撶喎鍓?ELF
+    // clean：递归清理所有 target/ 与临时产物。
     try {
         const probe = fs.readFileSync(file);
         const bad = probe.length < 64 || probe.readUInt32LE(0) !== 0x464c457f;
@@ -467,7 +837,7 @@ function weakenElfDynamicSymbol(file, symbolName) {
                 }
             }
         }
-    } catch (e) { /* 闂備礁鎼崐绋棵洪敐鍛瀻闁靛骏绱曢埢鏃傗偓骞垮劚閹虫劙骞楅悩缁樼厱闁挎柨鎼俊鍧楁煟閳╁啫鐏撮柡浣哥Т閻ｆ繈鍩€椤掑嫬鏋侀弶鍫涘妿閳绘棃鎮楅敐搴′簼闁绘挻鐟╅弻鈥愁吋韫囨洜鐦堥梺缁樼⊕閻熲晠鐛惔銊ノㄩ柍鍝勫€瑰�?*/ }
+    } catch (e) { /* 忽略清理错误 */ }
     const data = fs.readFileSync(file);
     if (data.length < 64 || data.readUInt32LE(0) !== 0x464c457f || data[4] !== 2 || data[5] !== 1) {
         throw new BuildError(`post-build artifact is not ELF64 little-endian: ${file}`);
@@ -589,7 +959,9 @@ function packDisk({ skipUutils = false } = {}) {
         if (!output) throw new BuildError(`no artifact directory for ${entry.buildTarget}`);
         const bin = entry.buildTarget === 'uutils'
             ? findUutilsBinary()
-            : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
+            : entry.buildTarget === 'shadow'
+                ? findShadowBinary()
+                : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
         if (bin && fs.existsSync(bin)) args.push('--' + entry.name, path.relative(ROOT, bin));
         else if (!(skipUutils && entry.buildTarget === 'uutils')) missing.push(`${entry.name} (${entry.buildTarget})`);
     }
@@ -605,8 +977,8 @@ function packDisk({ skipUutils = false } = {}) {
         try {
             fs.renameSync(staging, DISK);
         } catch (renameError) {
-            // Windows/NTFS 闂備胶顭堥鍫濃枖濞戙垺鍎嶉柣銏㈩焾缁狀垶鏌熼悜妯烩拻闁告绮撻弻娑樜熼悡搴㈢€诲┑鐘亾闁圭虎鍠栫紒鈺呮煟閻斿搫顣奸柛濠冨▕閺屻劌鈽夊Ο鐓庮暫閻熸粍澹嗛崑銈咁嚕婵犳艾绀嬫い鎺嶇缁憋箓姊绘担鐟扮祷闁挎洏鍎靛顒佺瑹閳ь剟鐛€ｎ喖鍐€闁靛鍎哄Λ渚€姊虹涵鍜佸殭缂佺粯锕㈠銊╂晲婢跺娅栨繝銏ｅ煐缁嬫挾�?
-            // 闂備焦鎮堕崕鎶藉磻閵堝鐒垫い鎴ｆ娴滅偓绻涢幋鐐村鞍婵＄偘绮欓崺鈧い鎺嶇婵洦绻涚亸鏍у⒉鐎垫澘瀚濂稿川椤撶姴骞€闂備焦瀵х粙鎴炵附閺冨倹宕叉慨妯块哺鐎氭艾霉閿濆懏璐￠柍褜鍓﹂崹浼搭敋濞嗘挻鍊绘俊顖滅帛濮ｅ棝鏌ｈ箛鎾剁鐟滄壆鍋熺划顓熷緞鐏炴儳浠忓銈嗗姂閸婃绂掑鍫熺厸闁告劑鍔庨崺锝夋煛閳ь剟鏁愭径瀣壓闂佸搫顦伴崹鍓佺礊鎼淬劍鐓?
+            // Windows/NTFS 大小写不敏感且符号链接有限，需特殊处理路径。
+            // 路径统一用正斜杠，避免 MinGW 与 Node 的分隔符差异。
             fs.copyFileSync(staging, DISK);
             removeFile(staging);
         }
@@ -692,17 +1064,17 @@ function doBuild() {
     // Dynamic linking is part of the base system image. Keep manual runs
     // aligned with test images so runtime-loaded libraries are always packed.
     doDynamicBuild();
-    console.log('\n==> 闂備礁鎼鍛偓姘煎墰缁辨捇骞橀崹娑樹壕闁荤喓澧楀﹢浼存煕? ' + DISK);
+    console.log('\n==> 打包 disk.img: ' + DISK);
 }
 
 function doBuildNoUutils() {
     doDynamicBuild(null, { skipUutils: true });
-    console.log('\n==> 闂備礁鎼鍛偓姘煎墰缁辨捇骞橀崹娑樹壕闁荤喓澧楀﹢浼存煕閵婏箑鍝洪柡浣哥Ч瀹曠厧鈹戦崱妤侇吋闂佽崵濮撮幖顐︽偪閸モ晜宕?uutils�? ' + DISK);
+    console.log('\n==> 打包 disk.img（含 uutils）: ' + DISK);
 }
 
 function doRun() {
     doBuild();
-    console.log('\n==> 闂備礁鎲￠崙褰掑垂閻楀牊鍙?QEMU (GTK, keyboard grab on hover)...');
+    console.log('\n==> 启动 QEMU (GTK, keyboard grab on hover)...');
     sh(QEMU, [
         '-machine', 'q35',
         '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
@@ -722,13 +1094,13 @@ function doRun() {
 function rmrf(p) {
     if (!fs.existsSync(p)) return;
     fs.rmSync(p, { recursive: true, force: true });
-    console.log('   闂備礁鎲＄敮鐐寸箾閳ь剚绻?' + (path.relative(ROOT, p) || '.'));
+    console.log('   清理: ' + (path.relative(ROOT, p) || '.'));
 }
 
 function removeFileIfPresent(file) {
     if (!fs.existsSync(file)) return;
     fs.rmSync(file, { force: true });
-    console.log('   闂備礁鎲＄敮鐐寸箾閳ь剚绻?' + path.relative(ROOT, file));
+    console.log('   清理: ' + path.relative(ROOT, file));
 }
 
 function removeTargetDirectories(root) {
@@ -863,6 +1235,6 @@ switch (cmd) {
     case 'clean': doClean(); break;
     case 'verify': doVerify(); break;
     default:
-        console.log('闂備焦妞垮鍧楀礉瀹ュ洦鍏? node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|clean]');
+        console.log('用法: node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|clean]');
         process.exit(1);
 }

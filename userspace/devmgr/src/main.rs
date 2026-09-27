@@ -276,6 +276,12 @@ fn load_ondemand(out: &mut [OnDemand; MAX_OND]) -> usize {
 }
 
 /// 控制通道 push：向 sysmgr-ctl 共享帧写入一条 "cmd args" 请求。
+/// 存量修复:此前单槽——同轮两条 on-demand 请求互相覆盖丢失。现与 /sys
+/// io 环同构(head@0/tail@4,buf@16 起 CTL_RING 槽)。
+const CTL_HEADER: usize = 16;
+const CTL_SLOT: usize = 256;
+const CTL_RING: usize = (4096 - CTL_HEADER) / CTL_SLOT;
+
 fn ctl_push(ptr: *mut u8, cmd: &[u8], arg: &[u8]) {
     if ptr.is_null() {
         return;
@@ -295,8 +301,15 @@ fn ctl_push(ptr: *mut u8, cmd: &[u8], arg: &[u8]) {
         }
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(msg.as_ptr(), ptr.add(16), 128);
         let head = core::ptr::read_volatile(ptr as *const u32);
+        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
+        if head.wrapping_sub(tail) >= CTL_RING as u32 {
+            // 环满:丢弃(sysmgr 停摆时驱动路径不被阻塞)。
+            return;
+        }
+        let slot = ptr.add(CTL_HEADER + (head as usize % CTL_RING) * CTL_SLOT);
+        core::ptr::write_bytes(slot, 0, CTL_SLOT);
+        core::ptr::copy_nonoverlapping(msg.as_ptr(), slot, 128);
         core::ptr::write_volatile(ptr as *mut u32, head.wrapping_add(1));
     }
 }
@@ -336,11 +349,15 @@ const IO_RING: usize = (4096 - IO_HEADER) / IO_SLOT;
 const IO_DATA_MAX: usize = 80;
 
 fn io_rsp(slot: *mut u8, err: i32, size: u64, is_dir: bool, data: &[u8]) {
+    // DAC 语义：目录 0755（other r-x，可穿越搜索）、设备节点 0666
+    //（本期设备全开，组位授权下一期）。0444 会在登录用户降权后挡住
+    // pts 读写。
+    let mode: u16 = if is_dir { 0o755 } else { 0o666 };
     unsafe {
         core::ptr::write_volatile(slot.add(139) as *mut i32, err);
         core::ptr::write_volatile(slot.add(143) as *mut u64, size);
         core::ptr::write_volatile(slot.add(151) as *mut u32, is_dir as u32);
-        core::ptr::write_volatile(slot.add(155) as *mut u16, 0o444);
+        core::ptr::write_volatile(slot.add(155) as *mut u16, mode);
         core::ptr::write_volatile(slot.add(157) as *mut u64, 0);
         core::ptr::write_volatile(slot.add(165) as *mut u64, 0);
         let n = data.len().min(IO_DATA_MAX);

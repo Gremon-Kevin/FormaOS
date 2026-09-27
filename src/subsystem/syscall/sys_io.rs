@@ -24,13 +24,15 @@ pub fn wake_stdin_readers() {
             ) {
                 continue;
             }
+            let mut woke = false;
             for t in p.threads.iter_mut() {
                 if t.stdin_waiting && t.state == ThreadState::Blocked {
                     t.stdin_waiting = false;
                     targets.push((p.pid, t.tid));
+                    woke = true;
                 }
             }
-            if p.state == ProcState::Sleeping {
+            if woke && p.state == ProcState::Sleeping {
                 p.state = ProcState::Running;
             }
         }
@@ -62,9 +64,10 @@ pub fn init_stdio(proc_slot: usize) -> Result<(), &'static str> {
 }
 
 /// fd 条目被复制到另一个 fd/fork 时对引用计数对象 addref。
-/// 仅 File/Pipe/Pty 计数；TimerFd/Port/Signal/Shm/Namespace 继承但不计数
-/// （历史行为，保持不变）。
-fn cap_dup(obj: &CapObject) {
+/// File/PortRecv/PortSend/PtyMaster/PtySlave/TimerFd 计数；
+/// Signal/ShmRegion/Namespace 继承但不在此计数
+/// （sys_fork 额外对 Signal/ShmRegion/Namespace addref）。
+pub(super) fn cap_dup(obj: &CapObject) {
     match obj {
         CapObject::File(vfd) => {
             if *vfd >= 0 {
@@ -75,6 +78,9 @@ fn cap_dup(obj: &CapObject) {
         CapObject::PortSend(id) => crate::ipc_port::port_send_addref(*id),
         CapObject::PtyMaster(idx) => crate::pty::pty_master_addref(*idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_slave_addref(*idx as usize),
+        // 存量修复:TimerFd 此前不计数——fork 子进程退出会销毁父进程的
+        // timer 槽位(slot ABA,槽位复用后父 cap 指向别人的 timer)。
+        CapObject::TimerFd(idx) => crate::timerfd::timerfd_addref(*idx as usize),
         _ => {}
     }
 }
@@ -88,6 +94,8 @@ fn cap_close(obj: &CapObject) {
         | CapObject::Stderr => {}
         CapObject::File(vfd) => {
             if *vfd >= 0 {
+                // 存量修复:close 时释放该 fd 上的 flock(2) 锁。
+                super::sys_fs::flock_release_vfd(*vfd as usize);
                 let _ = vfs::close(*vfd as usize);
             }
         }
@@ -96,17 +104,8 @@ fn cap_close(obj: &CapObject) {
         CapObject::PtyMaster(idx) => crate::pty::pty_close_master(*idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_close_slave(*idx as usize),
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(*idx as usize),
-        CapObject::PortSend(id) => {
-            crate::ipc_port::port_close_send(*id);
-        }
-        CapObject::PortRecv(id) => {
-            crate::ipc_port::port_close_recv(*id);
-            crate::ipc_port::port_close_send(*id);
-        }
         CapObject::Signal(id) => crate::ipc_signal::signal_close(*id),
-        CapObject::ShmRegion(id) => {
-            crate::ipc_shm::shm_close(*id);
-        }
+        CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(*id),
     }
 }
@@ -123,6 +122,11 @@ pub fn clone_fd_table(parent_slot: usize, child_slot: usize) {
 }
 
 pub fn free_fds(proc_slot: usize) {
+    // POSIX 记录锁：进程退出释放其全部锁（与 fd 清理同一清理点）。
+    let pid = process::table_locked()[proc_slot].pid;
+    crate::vfs::release_pid_locks(pid);
+    // flock(2)：进程退出释放其全部锁（存量修复，见 flock_release_pid）。
+    super::sys_fs::flock_release_pid(pid);
     let caps = process::table_locked()[proc_slot].caps.clone();
     {
         let mut procs = process::table_locked();
@@ -224,6 +228,11 @@ pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
     }
     if oldfd == newfd {
         return newfd as i32;
+    }
+    // 存量修复:newfd 超出 fd 表上限此前静默假成功(set_fd_entry 扩容失败
+    // 跳过仍返回 newfd)。POSIX:越界返 EBADF。
+    if newfd as usize >= crate::syscall::FD_LIMIT {
+        return EBADF;
     }
     // close newfd if occupied
     let dst = fd_entry(slot, newfd as usize);

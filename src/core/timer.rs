@@ -11,25 +11,17 @@
 //   事件时核进入空闲睡眠，不再有固定 100Hz 空转。早期（TSC 未校准）回退
 //   PIT tick 估算，语义不变。
 //
-// 并发模型：
-//   与 dmesg 相同：单核下「关中断」保护堆（到期处理在 IRQ0/APIC 上下文调用
-//   pop_due，IF 已关，嵌套安全）。主线程在进程表锁（level 2）内调 add，
-//   锁序 2→3（timer 属 level 3 内存/定时域）合法。
+// 并发模型（存量修复）：
+//   堆由自旋锁保护（此前仅靠「关中断」——那是单核假设：add 在任意核的
+//   用户线程调用（nanosleep/svc_wait），pop_due 在 BSP tick 上下文调用，
+//   SMP 下并发操作同一 Vec 会损坏堆结构）。锁内只做堆操作，唤醒回调在
+//   锁外。进程表锁（level 2）内调 add 合法（锁序 2→3，timer 属 level 3）。
 
-use core::cell::UnsafeCell;
 use alloc::vec::Vec;
+use crate::sync::SpinLock;
 
-/// Unsafe-cell 静态包装：单核下由「关中断」保证堆操作原子（见文件头）。
-struct SyncCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for SyncCell<T> {}
-impl<T> SyncCell<T> {
-    const fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
-    }
-    fn get(&self) -> *mut T {
-        self.0.get()
-    }
-}
+/// 定时器堆静态包装（SpinLock 保护，SMP 安全）。
+static HEAP: SpinLock<TimerHeap> = SpinLock::new(TimerHeap::new());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TimerEntry {
@@ -92,45 +84,24 @@ impl TimerHeap {
     }
 }
 
-static HEAP: SyncCell<TimerHeap> = SyncCell::new(TimerHeap::new());
-
-#[inline]
-fn irq_save_cli() -> u64 {
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    flags
-}
-
-#[inline]
-fn irq_restore(flags: u64) {
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
-}
-
 /// 注册一个 tick 级 deadline 定时器。同一 (pid, tid) 允许多个条目，
 /// 到期唤醒是幂等的（wake 只处理 Blocked 线程），重复 add 无害。
 pub fn add(deadline: u64, pid: u32, tid: u32) {
-    let flags = irq_save_cli();
-    unsafe {
-        (*HEAP.get()).push(TimerEntry { deadline, pid, tid });
-    }
-    irq_restore(flags);
+    HEAP.lock().push(TimerEntry { deadline, pid, tid });
 }
 
 /// 弹出最早到期（deadline <= now）的条目；无则 None。
 /// 每次调用 O(log n)，无堆分配；tick() 循环调用直到 None。
 pub fn pop_due(now: u64) -> Option<TimerEntry> {
-    let flags = irq_save_cli();
-    let due = unsafe {
-        let heap = &mut *HEAP.get();
-        match heap.peek_deadline() {
-            Some(d) if d <= now => heap.pop_min(),
-            _ => None,
-        }
-    };
-    irq_restore(flags);
-    due
+    let mut heap = HEAP.lock();
+    match heap.peek_deadline() {
+        Some(d) if d <= now => heap.pop_min(),
+        _ => None,
+    }
+}
+
+/// 撤销某线程的全部未到期定时器（svc_wait 在锁外二次检查发现请求已完成
+/// 时调用：撤销定时器、避免 1-tick 后误唤醒/双入队）。
+pub fn cancel_for(pid: u32, tid: u32) {
+    HEAP.lock().items.retain(|e| !(e.pid == pid && e.tid == tid));
 }

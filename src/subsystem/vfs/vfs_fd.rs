@@ -125,6 +125,8 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
         if flags & O_CREAT != 0 && !backend.readonly() {
             super::check_parent_access(abs)?;
             backend.create(abs)?;
+            super::set_creator_owner(abs);
+            super::inherit_parent_sgid(abs, false);
         } else {
             return Err(Errno::ENOENT);
         }
@@ -150,6 +152,7 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     }
     if flags & O_TRUNC != 0 && access != O_RDONLY {
         backend.truncate(abs, 0)?;
+        super::clear_priv_bits_on_write(abs);
     }
     let offset = if flags & O_APPEND != 0 {
         backend.stat(abs).map(|s| s.size).unwrap_or(0)
@@ -238,6 +241,20 @@ pub fn fd_path(fd: usize, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
 /// Cached node id for the fd (parsed at open); 0 = not cached / not applicable.
 pub fn fd_node_id(fd: usize) -> u64 {
     with_fd(fd, |f| Ok::<u64, Errno>(f.node_id)).unwrap_or(0)
+}
+
+/// fcntl F_GETFL：返回 fd 的内核 open flags（user ABI 值由调用层转换）。
+pub fn get_flags(fd: usize) -> Result<u8, Errno> {
+    with_fd(fd, |f| Ok(f.flags))
+}
+
+/// fcntl F_SETFL：置/清内核 open flags 位（调用层只传 O_APPEND 这类
+/// 可动态改的位；O_NONBLOCK 内核暂无语义，调用层不传入）。
+pub fn set_flags(fd: usize, add: u8, remove: u8) -> Result<(), Errno> {
+    with_fd(fd, |f| {
+        f.flags = (f.flags | add) & !remove;
+        Ok(())
+    })
 }
 
 /// Snapshot of copyable fd fields for backend calls outside the FDS lock.

@@ -136,7 +136,7 @@ pub use self::x86_64::{
     clone,
     prlimit64,
     access, umask, mkdirat, fchdir,
-    setuid, setgid, setreuid, setregid,
+    setuid, setgid, seteuid, setegid, setreuid, setregid, setresuid, setresgid, getresuid, getresgid,
     futex,
     // mode / socket constants defined in x86_64.rs
     S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK,
@@ -147,10 +147,17 @@ pub use self::x86_64::{
     opendir, closedir, readdir_r, rewinddir, seekdir, telldir, fdopendir, dirfd, statfs, fstatfs, statvfs, fstatvfs, readlinkat, symlinkat, faccessat, fchownat, mknodat, posix_fadvise, posix_fallocate, sync, dup3, nice, getpriority, setpriority, getgroups, sethostname, setdomainname, tcgetattr, tcsetattr, tcsendbreak, tcdrain, tcflush, tcflow, tcgetsid, cfsetspeed, cfsetospeed, cfsetispeed, cfmakeraw, ttyname_r, clock_settime,
     fsync, chmod, chown, lchown, mkfifo, readlink, realpath, symlink,
     linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat,
-    setenv, unsetenv, getenv, gethostname, getpwuid_r,
+    setenv, unsetenv, getenv, gethostname, getpwuid_r, getpwnam_r, getgrgid_r, getgrnam_r,
     getaddrinfo, freeaddrinfo, gai_strerror, socketpair,
     socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt,
     strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp,
+    // 用户管理面：group 成员扫描 + crypt(3) sha-crypt 后端 + close_range(ENOSYS)
+    // + getauxval（初始栈 auxv）+ utmpx no-op 家族（musl 同款语义）
+    initgroups, getgrouplist, crypt, close_range,
+    posix_openpt, grantpt, unlockpt,
+    cfgetispeed, cfgetospeed, openpty,
+    syslog,
+    setutxent, endutxent, getutxent, pututxline, updwtmpx,
     getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp,
     forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query,
     tty_col,
@@ -278,8 +285,25 @@ pub const SYS_msync: c_long = forma_syscall_abi::SYS_MSYNC as c_long;
 pub const SYS_utimensat: c_long = forma_syscall_abi::SYS_UTIMENSAT as c_long;
 pub const SYS_futimens: c_long = forma_syscall_abi::SYS_FUTIMENS as c_long;
 
+// POSIX identity triplet + AT-suffixed ownership calls (Forma numbering).
+pub const SYS_geteuid: c_long = forma_syscall_abi::SYS_GETEUID as c_long;
+pub const SYS_getegid: c_long = forma_syscall_abi::SYS_GETEGID as c_long;
+pub const SYS_getgroups: c_long = forma_syscall_abi::SYS_GETGROUPS as c_long;
+pub const SYS_setgroups: c_long = forma_syscall_abi::SYS_SETGROUPS as c_long;
+pub const SYS_seteuid: c_long = forma_syscall_abi::SYS_SETEUID as c_long;
+pub const SYS_setegid: c_long = forma_syscall_abi::SYS_SETEGID as c_long;
+pub const SYS_setreuid: c_long = forma_syscall_abi::SYS_SETREUID as c_long;
+pub const SYS_setregid: c_long = forma_syscall_abi::SYS_SETREGID as c_long;
+pub const SYS_setresuid: c_long = forma_syscall_abi::SYS_SETRESUID as c_long;
+pub const SYS_setresgid: c_long = forma_syscall_abi::SYS_SETRESGID as c_long;
+pub const SYS_getresuid: c_long = forma_syscall_abi::SYS_GETRESUID as c_long;
+pub const SYS_getresgid: c_long = forma_syscall_abi::SYS_GETRESGID as c_long;
+pub const SYS_lchown: c_long = forma_syscall_abi::SYS_LCHOWN as c_long;
+pub const SYS_faccessat: c_long = forma_syscall_abi::SYS_FACCESSAT as c_long;
+pub const SYS_fchmodat: c_long = forma_syscall_abi::SYS_FCHMODAT as c_long;
+pub const SYS_fchownat: c_long = forma_syscall_abi::SYS_FCHOWNAT as c_long;
+
 // Tripwires: libc's aliases must track abi/syscall_numbers.rs exactly.
-// The pinned values follow the BSD-lineage scheme (see abi header).
 // Written as zero-sized array checks instead of assert! because this crate
 // compiles with #![no_core] under rustc-dep-of-std, where the assert! macro
 // does not exist; a false condition makes the usize subtraction underflow
@@ -295,7 +319,164 @@ const _: [(); 0] = [(); (SYS_utimensat == 547) as usize - 1];
 const _: [(); 0] = [(); (SYS_futimens == 546) as usize - 1];
 const _: [(); 0] = [(); (SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_long) as usize - 1];
 const _: [(); 0] = [(); (SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_long) as usize - 1];
+const _: [(); 0] = [(); (SYS_geteuid == 871) as usize - 1];
+const _: [(); 0] = [(); (SYS_getegid == 872) as usize - 1];
+const _: [(); 0] = [(); (SYS_getgroups == 873) as usize - 1];
+const _: [(); 0] = [(); (SYS_setgroups == 874) as usize - 1];
+const _: [(); 0] = [(); (SYS_seteuid == 875) as usize - 1];
+const _: [(); 0] = [(); (SYS_setegid == 876) as usize - 1];
+const _: [(); 0] = [(); (SYS_setreuid == 877) as usize - 1];
+const _: [(); 0] = [(); (SYS_setregid == 878) as usize - 1];
+const _: [(); 0] = [(); (SYS_setresuid == 879) as usize - 1];
+const _: [(); 0] = [(); (SYS_setresgid == 880) as usize - 1];
+const _: [(); 0] = [(); (SYS_getresuid == 881) as usize - 1];
+const _: [(); 0] = [(); (SYS_getresgid == 882) as usize - 1];
+const _: [(); 0] = [(); (SYS_lchown == 722) as usize - 1];
+const _: [(); 0] = [(); (SYS_faccessat == 723) as usize - 1];
+const _: [(); 0] = [(); (SYS_fchmodat == 724) as usize - 1];
+const _: [(); 0] = [(); (SYS_fchownat == 725) as usize - 1];
 
+
+// -- utmpx（shadow-utils 会话记账；本系统无数据库，no-op 后端）--
+pub const USER_PROCESS: c_short = 7;
+pub const DEAD_PROCESS: c_short = 8;
+
+#[repr(C)]
+pub struct utmpx {
+    pub ut_type: c_short,
+    pub ut_pid: pid_t,
+    pub ut_line: [c_char; 32],
+    pub ut_id: [c_char; 4],
+    pub ut_user: [c_char; 32],
+    pub ut_host: [c_char; 256],
+    pub ut_exit: utmpx_exit,
+    pub ut_session: c_long,
+    pub ut_tv: utmpx_timeval,
+    pub ut_addr_v6: [c_uint; 4],
+    pub __glibc_reserved: [c_char; 20],
+}
+impl_copy_clone!(utmpx);
+
+#[repr(C)]
+pub struct utmpx_exit {
+    pub e_termination: c_short,
+    pub e_exit: c_short,
+}
+impl_copy_clone!(utmpx_exit);
+
+// glibc x86_64 的 ut_tv 是 32 位字段兼容布局（shadow 按目标取舍后强转）。
+#[repr(C)]
+pub struct utmpx_timeval {
+    pub tv_sec: c_int,
+    pub tv_usec: c_int,
+}
+impl_copy_clone!(utmpx_timeval);
+
+// -- syslog 优先级/设施（sudo-rs log 面使用；值为标准 syslog 编号）--
+pub const LOG_AUTH: c_int = 4;
+pub const LOG_ERR: c_int = 3;
+pub const LOG_WARNING: c_int = 4;
+pub const LOG_INFO: c_int = 6;
+pub const LOG_DEBUG: c_int = 7;
+
+pub const POLLRDHUP: c_short = 0x2000;
+pub const CLOCK_BOOTTIME: c_int = 7;
+pub const CLOSE_RANGE_CLOEXEC: c_uint = 4;
+
+// -- auxv 类型（getauxval；AT_EXECFN 由内核 sys_exec 压入初始栈）--
+pub const AT_EXECFN: c_ulong = 31;
+
+// -- 网络编号常量（rustix net 后端编译所需；IANA/Linux x86_64 既定编号，
+//    纯编译面。本系统内核 socket 层为 ENOSYS——Forma 的网络栈将按自己的
+//    架构设计，不走 Linux 逻辑，届时以 forma 原生 ABI 重新表达）--
+pub const MSG_OOB: c_int = 1;
+pub const MSG_DONTROUTE: c_int = 4;
+pub const MSG_DONTWAIT: c_int = 0x40;
+pub const MSG_WAITALL: c_int = 0x100;
+pub const MSG_CONFIRM: c_int = 0x800;
+pub const MSG_ERRQUEUE: c_int = 0x2000;
+pub const MSG_MORE: c_int = 8;
+
+pub const SO_TYPE: c_int = 3;
+pub const SO_SNDBUF: c_int = 7;
+pub const SO_RCVBUF: c_int = 8;
+pub const SO_OOBINLINE: c_int = 10;
+pub const SO_REUSEPORT: c_int = 15;
+pub const SO_ACCEPTCONN: c_int = 30;
+pub const SO_DOMAIN: c_int = 39;
+
+pub const SOCK_RAW: c_int = 3;
+pub const SOCK_RDM: c_int = 4;
+pub const SOCK_NONBLOCK: c_int = 0o4000;
+
+pub const TCP_KEEPIDLE: c_int = 4;
+pub const TCP_KEEPINTVL: c_int = 5;
+pub const TCP_KEEPCNT: c_int = 9;
+
+pub const IP_MULTICAST_IF: c_int = 32;
+pub const IPV6_UNICAST_HOPS: c_int = 16;
+pub const IPV6_MULTICAST_IF: c_int = 17;
+pub const IPV6_MULTICAST_HOPS: c_int = 18;
+pub const IPV6_TCLASS: c_int = 67;
+
+pub const AF_AX25: c_int = 3;
+pub const AF_DECnet: c_int = 12;
+pub const AF_APPLETALK: c_int = 5;
+pub const AF_IPX: c_int = 6;
+pub const AF_NETROM: c_int = 6;
+pub const AF_BRIDGE: c_int = 7;
+pub const AF_ATMPVC: c_int = 8;
+pub const AF_X25: c_int = 9;
+pub const AF_ROSE: c_int = 11;
+pub const AF_NETBEUI: c_int = 13;
+pub const AF_SECURITY: c_int = 14;
+pub const AF_KEY: c_int = 15;
+pub const AF_NETLINK: c_int = 16;
+pub const AF_PACKET: c_int = 17;
+pub const AF_ASH: c_int = 18;
+pub const AF_ECONET: c_int = 19;
+pub const AF_ATMSVC: c_int = 20;
+pub const AF_RDS: c_int = 21;
+pub const AF_SNA: c_int = 22;
+pub const AF_IRDA: c_int = 23;
+pub const AF_PPPOX: c_int = 24;
+pub const AF_WANPIPE: c_int = 25;
+pub const AF_LLC: c_int = 26;
+pub const AF_CAN: c_int = 29;
+pub const AF_TIPC: c_int = 30;
+pub const AF_BLUETOOTH: c_int = 31;
+pub const AF_IUCV: c_int = 32;
+pub const AF_RXRPC: c_int = 33;
+pub const AF_ISDN: c_int = 34;
+pub const AF_PHONET: c_int = 35;
+pub const AF_IEEE802154: c_int = 36;
+
+pub const IPPROTO_ICMP: c_int = 1;
+pub const IPPROTO_IGMP: c_int = 2;
+pub const IPPROTO_IPIP: c_int = 4;
+pub const IPPROTO_EGP: c_int = 8;
+pub const IPPROTO_PUP: c_int = 12;
+pub const IPPROTO_IDP: c_int = 22;
+pub const IPPROTO_TP: c_int = 29;
+pub const IPPROTO_MTP: c_int = 29;
+pub const IPPROTO_DCCP: c_int = 33;
+pub const IPPROTO_ROUTING: c_int = 43;
+pub const IPPROTO_FRAGMENT: c_int = 44;
+pub const IPPROTO_RSVP: c_int = 46;
+pub const IPPROTO_GRE: c_int = 47;
+pub const IPPROTO_ESP: c_int = 50;
+pub const IPPROTO_AH: c_int = 51;
+pub const IPPROTO_ICMPV6: c_int = 58;
+pub const IPPROTO_BEETPH: c_int = 94;
+pub const IPPROTO_ENCAP: c_int = 98;
+pub const IPPROTO_PIM: c_int = 103;
+pub const IPPROTO_COMP: c_int = 108;
+pub const IPPROTO_SCTP: c_int = 132;
+pub const IPPROTO_MH: c_int = 135;
+pub const IPPROTO_UDPLITE: c_int = 136;
+pub const IPPROTO_MPLS: c_int = 137;
+pub const IPPROTO_RAW: c_int = 255;
+pub const IPPROTO_MPTCP: c_int = 262;
 
 // -- fcntl(2) file locks --
 pub const F_RDLCK: c_int = 0;
@@ -647,9 +828,9 @@ pub const B9600: speed_t = 9600;
 pub const B38400: speed_t = 38400;
 pub const VINTR: c_int = 0;
 pub const VQUIT: c_int = 1;
-pub const VERASE: c_int = 2;
-pub const VKILL: c_int = 3;
-pub const VEOF: c_int = 4;
+pub const VERASE: usize = 2;
+pub const VKILL: usize = 3;
+pub const VEOF: usize = 4;
 pub const VEOL: c_int = 11;
 pub const VSWTCH: c_int = 7;
 pub const VSTART: c_int = 8;
@@ -1553,7 +1734,7 @@ pub const SA_NOCLDSTOP: c_ulong = 0x00000001;
 pub const SA_NOCLDWAIT: c_ulong = 0x00000002;
 pub const SA_NODEFER: c_ulong = 0x40000000;
 pub const SA_RESETHAND: c_ulong = 0x80000000;
-pub const SA_RESTART: c_ulong = 0x10000000;
+pub const SA_RESTART: c_int = 0x10000000;
 
 pub const SIGEV_NONE: c_int = 1;
 pub const SIGEV_SIGNAL: c_int = 0;
@@ -1595,11 +1776,8 @@ pub unsafe fn truncate(_path: *const c_char, _len: off_t) -> c_int { -1 }
 // exec
 pub unsafe fn execv(_path: *const c_char, _argv: *const *const c_char) -> c_int { -1 }
 
-// user/group
-pub unsafe fn seteuid(_uid: uid_t) -> c_int { -1 }
-pub unsafe fn setegid(_gid: gid_t) -> c_int { -1 }
-pub unsafe fn getgrouplist(_user: *const c_char, _gid: gid_t, _groups: *mut gid_t, _ngroups: *mut c_int) -> c_int { -1 }
-pub unsafe fn initgroups(_user: *const c_char, _gid: gid_t) -> c_int { -1 }
+// user/group（seteuid/setegid/getgrouplist/initgroups 由 libsystem.so
+// 动态提供真实现，见 x86_64.rs extern 声明；此处不再留返 -1 的 stub）
 
 // signal
 pub unsafe fn alarm(_seconds: c_uint) -> c_uint { 0 }
@@ -1614,8 +1792,6 @@ pub unsafe fn mkstemp(_template: *mut c_char) -> c_int { -1 }
 pub unsafe fn mkdtemp(_template: *mut c_char) -> *mut c_char { 0 as *mut c_char }
 pub unsafe fn fpathconf(_fd: c_int, _name: c_int) -> c_long { -1 }
 pub unsafe fn pathconf(_path: *const c_char, _name: c_int) -> c_long { -1 }
-pub unsafe fn getpwnam_r(_name: *const c_char, _pwd: *mut passwd, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut passwd) -> c_int { -1 }
-pub unsafe fn getgrgid_r(_gid: gid_t, _grp: *mut group, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut group) -> c_int { -1 }
 
 // errno
 
@@ -1626,7 +1802,6 @@ pub unsafe fn getgrgid_r(_gid: gid_t, _grp: *mut group, _buf: *mut c_char, _bufl
 // user/group
 
 // user/group
-pub unsafe fn getgrnam_r(_name: *const c_char, _grp: *mut group, _buf: *mut c_char, _buflen: size_t, _result: *mut *mut group) -> c_int { -1 }
 
 // file flags
 pub unsafe fn chflags(_path: *const c_char, _flags: c_uint) -> c_int { -1 }

@@ -236,7 +236,9 @@ fn main() {
     // 3.5 降权：tty 专用 uid（v1 单用户模型，见 docs tty-design §9 P3）。
     //     初始化（kbdout + console pty）已完成，后续仅用已打开 fd，
     //     kill 前台依赖内核"同会话可 kill"权限模型。
-    if unsafe { libc::setuid(1000) } < 0 || unsafe { libc::setgid(1000) } < 0 {
+    //     顺序：先 gid 后 uid——特权 setuid 会整体替换三元组，之后
+    //     非 root 身份无法再 setgid。
+    if unsafe { libc::setgid(1000) } < 0 || unsafe { libc::setuid(1000) } < 0 {
         let _ = writeln!(out, "[tty] drop privilege failed");
         let _ = out.flush();
     }
@@ -244,9 +246,9 @@ fn main() {
     // 4. 主循环：输入（kbdout→行规程→master）+ 输出（master→ONLCR→串口）
     let mut st = libtty::LineState::new();
     loop {
-        // ---- 输出面：master 有数据就读（poll 阻塞，10ms 超时）----
+        // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
-        // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 10ms。
+        // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 1ms。
         // ---- 输入源轮询：master（login 输出）+ stdin（串口输入）----
         // stdin 与 kbdout 是同权输入源（串口直连 -serial stdio / 调试台）：
         // 串口字节同样走行规程（回显 / 信号字符 / canonical 整行交付）。
@@ -254,7 +256,7 @@ fn main() {
             libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
         ];
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 10) };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1) };
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
             // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
             let mut buf = [0u8; 1024];
@@ -268,8 +270,8 @@ fn main() {
             let mut ibuf = [0u8; 128];
             let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
             if n > 0 {
+                sync_line_state(mfd as u32, &mut st);
                 for &ch in &ibuf[..n as usize] {
-                    sync_line_state(mfd as u32, &mut st);
                     match libtty::tty_line_edit(ch, &mut st) {
                         libtty::LineEvent::Echo(op) => echo_write(op),
                         libtty::LineEvent::Line => {
@@ -311,10 +313,9 @@ fn main() {
             }
         }
 
-        // ---- 输入面：kbdout ----
-        if let Some(ch) = kbd_char() {
-            // termios 生效：每键同步内核状态（ECHO/ICANON/ISIG/控制字符）
-            sync_line_state(mfd as u32, &mut st);
+        // ---- 输入面：kbdout（批量消费，消除每字符 poll 延迟）----
+        sync_line_state(mfd as u32, &mut st);
+        while let Some(ch) = kbd_char() {
             match libtty::tty_line_edit(ch, &mut st) {
                 libtty::LineEvent::Echo(op) => echo_write(op),
                 libtty::LineEvent::Line => {
@@ -357,6 +358,6 @@ fn main() {
                 libtty::LineEvent::Ignore => {}
             }
         }
-        // 无键盘输入：直接回循环顶，poll(10ms) 负责定时睡眠。
+        // 无键盘输入：直接回循环顶，poll(1ms) 负责定时睡眠。
     }
 }

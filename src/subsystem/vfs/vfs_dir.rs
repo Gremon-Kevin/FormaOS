@@ -5,6 +5,7 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     let mut abs_buf = [0u8; MAX_PATH];
     let len = super::resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::check_sticky(super::parent_of(abs), abs)?;
     super::ensure_mutable_path(abs)?;
     crate::fs_driver::FsBackend::for_path(abs).unlink(abs)
 }
@@ -53,6 +54,8 @@ pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
     let lb = super::resolve_into(new, &mut b)?;
     let sa = core::str::from_utf8(&a[..la]).map_err(|_| Errno::EINVAL)?;
     let sb = core::str::from_utf8(&b[..lb]).map_err(|_| Errno::EINVAL)?;
+    super::check_sticky(super::parent_of(sa), sa)?;
+    super::check_sticky(super::parent_of(sb), sb)?;
     super::ensure_mutable_path(sa)?;
     super::ensure_mutable_path(sb)?;
     let bk_a = crate::fs_driver::FsBackend::for_path(sa);
@@ -105,6 +108,7 @@ pub fn rmdir(path: &str) -> Result<(), Errno> {
     let mut abs_buf = [0u8; MAX_PATH];
     let len = super::resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    super::check_sticky(super::parent_of(abs), abs)?;
     super::ensure_mutable_path(abs)?;
     if let Ok(st) = crate::fs_driver::FsBackend::for_path(abs).stat(abs) {
         let procs = crate::process::table_locked();

@@ -353,16 +353,18 @@ fn main() {
         let head = unsafe { core::ptr::read_volatile(chan_ptr as *const u32) };
         let tail = unsafe { core::ptr::read_volatile((chan_ptr as *const u32).add(1)) };
         if head == tail {
-            let req = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+            let req = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
             let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
             continue;
         }
         // 消费一个 scancode
         let idx = (head & (256 - 1)) as usize;
         let sc = unsafe { core::ptr::read_volatile(chan_ptr.add(16 + idx)) };
-        // advance head（consumer 写）
+        // advance head（consumer 写）— 必须与 kbdchan push 一致按 cap-1 取模，
+        // 否则 head 按 2^32 回绕而 tail 按 255 回绕，超过 256 次后永不匹配 →
+        // 持续读 stale 数据，键盘完全无响应。
         unsafe {
-            core::ptr::write_volatile(chan_ptr as *mut u32, head.wrapping_add(1));
+            core::ptr::write_volatile(chan_ptr as *mut u32, (head + 1) & 255);
         }
         let mut out = [0u8; 8];
         let mut n = 0usize;

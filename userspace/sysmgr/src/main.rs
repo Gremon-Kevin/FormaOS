@@ -79,17 +79,23 @@ fn svc_register(which: u64, shm: u64) -> i64 {
 
 const CTL_BUF_SIZE: usize = 256;
 const CTL_HEADER: usize = 16;
+const CTL_SLOT: usize = 256;
+const CTL_RING: usize = (4096 - CTL_HEADER) / CTL_SLOT;
 
 /// 读取控制通道下一条请求。返回 Some(消息字节) 或 None（无新消息）。
-fn ctl_poll(ptr: *mut u8, last_head: &mut u32) -> Option<[u8; 256]> {
+/// 存量修复:单槽消费 → 与 devmgr ctl_push 配套的环形消费(tail 推进)。
+fn ctl_poll(ptr: *mut u8, _last_head: &mut u32) -> Option<[u8; 256]> {
     unsafe {
         let head = core::ptr::read_volatile(ptr as *const u32);
-        if head == *last_head {
+        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
+        if tail == head {
             return None;
         }
+        let slot = ptr.add(CTL_HEADER + (tail as usize % CTL_RING) * CTL_SLOT);
         let mut msg = [0u8; CTL_BUF_SIZE];
-        core::ptr::copy_nonoverlapping(ptr.add(CTL_HEADER), msg.as_mut_ptr(), CTL_BUF_SIZE);
-        *last_head = head;
+        core::ptr::copy_nonoverlapping(slot, msg.as_mut_ptr(), CTL_BUF_SIZE);
+        core::ptr::write_volatile(ptr.add(4) as *mut u32, tail.wrapping_add(1));
+        *_last_head = tail;
         Some(msg)
     }
 }
@@ -111,11 +117,14 @@ struct Service {
     bindclass: [u8; 16],
     /// 启动参数 argv[1]（空 = 不传参）。
     args: [u8; 64],
+    /// 服务身份（DAC）：0 = 保持 root。child 在 exec 前降权。
+    uid: u32,
+    gid: u16,
 }
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64] }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0 }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -187,10 +196,49 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
                 svc.args[..ar.len().min(63)].copy_from_slice(&ar[..ar.len().min(63)]);
             }
         }
+        // 尾缀关键字字段：`uid <n>` / `gid <n>`（可选，顺序任意）。
+        // 存量修复(安全):uid/gid 非数字此前 unwrap_or(0)=保持 root,
+        // fail-open。现拒绝启动该服务。
+        let mut invalid_cred = false;
+        while let Some(tok) = fields.next() {
+            if tok == b"uid" {
+                if let Some(v) = fields.next() {
+                    match parse_num(v) {
+                        Some(n) => svc.uid = n,
+                        None => { invalid_cred = true; break; }
+                    }
+                }
+            } else if tok == b"gid" {
+                if let Some(v) = fields.next() {
+                    match parse_num(v) {
+                        Some(n) if n <= u16::MAX as u32 => svc.gid = n as u16,
+                        _ => { invalid_cred = true; break; }
+                    }
+                }
+            }
+        }
+        if invalid_cred {
+            eprintln!("[sysmgr] service '{}' has invalid uid/gid, refusing to start", core::str::from_utf8(&svc.name).unwrap_or("?"));
+            continue;
+        }
         out[count] = svc;
         count += 1;
     }
     count
+}
+
+fn parse_num(b: &[u8]) -> Option<u32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
 }
 
 // ===== 输出 =====
@@ -244,6 +292,18 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
     let svc = &services[index];
     let pid = fork();
     if pid == 0 {
+        // child：服务身份降权（DAC）。先 gid 后 uid；0 = 保持 root。
+        // 内核 setuid(root) 会整体替换三元组，故 exec 前一次性完成。
+        // 存量修复(安全):此前 `let _ =` 吞返回值——降权失败静默以 root
+        // exec(fail-open)。现失败即退出,交由 sysmgr 崩溃退避暴露。
+        if svc.gid != 0 && unsafe { libc::setgid(svc.gid as libc::gid_t) } != 0 {
+            eprintln!("[sysmgr] setgid({}) failed, aborting service", svc.gid);
+            unsafe { libc::_exit(126) };
+        }
+        if svc.uid != 0 && unsafe { libc::setuid(svc.uid as libc::uid_t) } != 0 {
+            eprintln!("[sysmgr] setuid({}) failed, aborting service", svc.uid);
+            unsafe { libc::_exit(126) };
+        }
         // child：stdin 重定向（pipefrom）
         if svc.pipefrom[0] != 0 {
             for i in 0..services.len() {
@@ -296,11 +356,14 @@ const IO_RING: usize = (4096 - IO_HEADER) / IO_SLOT;
 const IO_DATA_MAX: usize = 80;
 
 fn io_rsp(slot: *mut u8, err: i32, size: u64, is_dir: bool, data: &[u8]) {
+    // DAC 语义：目录 0755、服务节点 0666（与 devmgr 一致；0444 会在
+    // 登录用户降权后挡住 /sys 节点读写）。
+    let mode: u16 = if is_dir { 0o755 } else { 0o666 };
     unsafe {
         core::ptr::write_volatile(slot.add(139) as *mut i32, err);
         core::ptr::write_volatile(slot.add(143) as *mut u64, size);
         core::ptr::write_volatile(slot.add(151) as *mut u32, is_dir as u32);
-        core::ptr::write_volatile(slot.add(155) as *mut u16, 0o444);
+        core::ptr::write_volatile(slot.add(155) as *mut u16, mode);
         core::ptr::write_volatile(slot.add(157) as *mut u64, 0);
         core::ptr::write_volatile(slot.add(165) as *mut u64, 0);
         let n = data.len().min(IO_DATA_MAX);

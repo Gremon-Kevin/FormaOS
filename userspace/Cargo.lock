@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dactest"
+version = "0.1.0"
+dependencies = [
+ "forma-abi",
+ "libc",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -151,6 +159,9 @@ dependencies = [
 [[package]]
 name = "dynrt"
 version = "0.1.0"
+dependencies = [
+ "forma-abi",
+]
 
 [[package]]
 name = "ed25519"
@@ -197,12 +208,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-abi"
+version = "0.1.0"
+
+[[package]]
 name = "fpstress"
 version = "0.1.0"
 dependencies = [
  "libc",
  "libdsm",
  "libsystem-sys",
+]
+
+[[package]]
+name = "fputest"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -257,6 +279,7 @@ dependencies = [
 name = "killtest"
 version = "0.1.0"
 dependencies = [
+ "forma-abi",
  "libc",
 ]
 
@@ -342,6 +365,7 @@ dependencies = [
 name = "ptytest"
 version = "0.1.0"
 dependencies = [
+ "forma-abi",
  "libc",
 ]
 
@@ -470,6 +494,13 @@ dependencies = [
 
 [[package]]
 name = "sleep"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "spawntest"
 version = "0.1.0"
 dependencies = [
  "libc",

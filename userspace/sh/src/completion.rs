@@ -44,53 +44,105 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
         collect_dir_matches(&dir_buf, file_prefix, insensitive, &mut names, &mut lens, &mut mc);
     }
     if mc == 0 { return; }
-    if mc == 1 { let add = &names[0][file_prefix.len()..lens[0]]; for &c in add { ed.insert(c); } ed.insert(b' '); ed.redraw(prompt); return; }
+    if mc == 1 {
+        // 单匹配：逐字打印补全内容（与正常输入一致），不要调 redraw
+        // 否则 prompt 会追加在旧 prompt 之后造成重复。
+        let add = &names[0][file_prefix.len()..lens[0]];
+        for &c in add {
+            ed.insert(c);
+            io::puts(&[c]);
+        }
+        ed.insert(b' ');
+        io::puts(b" ");
+        return;
+    }
     io::puts(b"\n"); for i in 0..mc { unsafe { libc::write(1, names[i][..lens[i]].as_ptr() as *const libc::c_void, lens[i]) }; io::puts(b"  "); } io::puts(b"\n");
     let mut lcp = lens[0];
     for i in 1..mc { let mut n = file_prefix.len(); while n < lcp && n < lens[i] && names[0][n] == names[i][n] { n += 1; } lcp = n; }
-    if lcp > file_prefix.len() { let add = &names[0][file_prefix.len()..lcp]; for &c in add { ed.insert(c); } }
-    io::puts(prompt); unsafe { libc::write(1, ed.buf[..ed.len].as_ptr() as *const libc::c_void, ed.len) }; let right = ed.len - ed.cursor; if right > 0 { let mut mv = [0u8; 12]; let n = utils::fmt_esc_n(right, b'D', &mut mv); unsafe { libc::write(1, mv[..n].as_ptr() as *const libc::c_void, n) }; }
+    if lcp > file_prefix.len() { let add = &names[0][file_prefix.len()..lcp]; for &c in add { ed.insert(c); io::puts(&[c]); } }
+    // 多匹配列出后需要重绘当前行：用 \r 回到行首再打印
+    io::puts(b"\r");
+    io::puts(prompt);
+    unsafe { libc::write(1, ed.buf[..ed.len].as_ptr() as *const libc::c_void, ed.len) };
+    let right = ed.len - ed.cursor;
+    if right > 0 { let mut mv = [0u8; 12]; let n = utils::fmt_esc_n(right, b'D', &mut mv); unsafe { libc::write(1, mv[..n].as_ptr() as *const libc::c_void, n) }; }
 }
 
 fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize) {
     let mut dir_buf = [0u8; PATH_MAX];
     utils::copy_cstr(dir, &mut dir_buf);
     let fd = unsafe { libc::open(dir_buf.as_ptr() as *const libc::c_char, libc::O_RDONLY) }; if fd < 0 { return; }
-    let mut buf = [0u8; 2048]; let nr = unsafe { libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::dirent64, buf.len()) }; unsafe { libc::close(fd) }; if nr <= 0 { return; }
-    let data = &buf[..(nr as usize).min(buf.len())]; let mut off = 0usize;
-    while off + 19 <= data.len() {
-        let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
-        if reclen < 20 || off + reclen > data.len() { break; }
-        let name_start = off + 19;
-        let name_end = data[name_start..off + reclen].iter().position(|&c| c == 0).map(|n| name_start + n).unwrap_or(off + reclen);
-        let name = &data[name_start..name_end];
-        if !name.is_empty() && name != b"." && name != b".." { add_match(name, prefix, insensitive, names, lens, mc); }
-        off += reclen;
+    let mut buf = [0u8; 8192];
+    loop {
+        let nr = unsafe { libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::dirent64, buf.len()) };
+        if nr <= 0 { break; }
+        let data = &buf[..(nr as usize).min(buf.len())];
+        let mut off = 0usize;
+        while off + 19 <= data.len() {
+            let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
+            if reclen < 20 || off + reclen > data.len() { break; }
+            let name_start = off + 19;
+            let name_end = data[name_start..off + reclen].iter().position(|&c| c == 0).map(|n| name_start + n).unwrap_or(off + reclen);
+            let name = &data[name_start..name_end];
+            if !name.is_empty() && name != b"." && name != b".." { add_match(name, prefix, insensitive, names, lens, mc); }
+            off += reclen;
+        }
+        // 缓冲区未填满则无更多条目
+        if (nr as usize) < buf.len() { break; }
     }
+    unsafe { libc::close(fd) };
 }
 
 fn collect_tree_matches(path: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize, depth: usize) {
     if depth > 8 { return; }
     let mut path_buf = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut path_buf);
     let fd = unsafe { libc::open(path_buf.as_ptr() as *const libc::c_char, libc::O_RDONLY) }; if fd < 0 { return; }
-    let mut buf = [0u8; 2048]; let nr = unsafe { libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::dirent64, buf.len()) }; unsafe { libc::close(fd) }; if nr <= 0 { return; }
-    let data = &buf[..(nr as usize).min(buf.len())]; let mut off = 0usize;
-    while off + 19 <= data.len() {
-        let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
-        if reclen < 20 || off + reclen > data.len() { break; }
-        let dtype = data[off + 18]; let name_start = off + 19;
-        let name_end = data[name_start..off + reclen].iter().position(|&c| c == 0).map(|n| name_start + n).unwrap_or(off + reclen);
-        let name = &data[name_start..name_end];
-        if !name.is_empty() && name != b"." && name != b".." {
-            if dtype != 4 { add_match(name, prefix, insensitive, names, lens, mc); }
-            if dtype == 4 {
-                let mut child = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut child);
-                let mut n = child.iter().position(|&c| c == 0).unwrap_or(child.len());
-                if n + 1 + name.len() < PATH_MAX { if n > 0 && child[n - 1] != b'/' { child[n] = b'/'; n += 1; } child[n..n + name.len()].copy_from_slice(name); child[n + name.len()] = 0; collect_tree_matches(&child, prefix, insensitive, names, lens, mc, depth + 1); }
+    let mut buf = [0u8; 8192];
+    loop {
+        let nr = unsafe { libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::dirent64, buf.len()) };
+        if nr <= 0 { break; }
+        let data = &buf[..(nr as usize).min(buf.len())];
+        let mut off = 0usize;
+        while off + 19 <= data.len() {
+            let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
+            if reclen < 20 || off + reclen > data.len() { break; }
+            let dtype = data[off + 18]; let name_start = off + 19;
+            let name_end = data[name_start..off + reclen].iter().position(|&c| c == 0).map(|n| name_start + n).unwrap_or(off + reclen);
+            let name = &data[name_start..name_end];
+            if !name.is_empty() && name != b"." && name != b".." {
+                // dtype==4 是目录；dtype==0 是 DT_UNKNOWN，需要探测
+                let is_dir = dtype == 4 || (dtype == 0 && probe_is_dir(path, name));
+                if !is_dir { add_match(name, prefix, insensitive, names, lens, mc); }
+                if is_dir {
+                    let mut child = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut child);
+                    let mut n = child.iter().position(|&c| c == 0).unwrap_or(child.len());
+                    if n + 1 + name.len() < PATH_MAX { if n > 0 && child[n - 1] != b'/' { child[n] = b'/'; n += 1; } child[n..n + name.len()].copy_from_slice(name); child[n + name.len()] = 0; collect_tree_matches(&child, prefix, insensitive, names, lens, mc, depth + 1); }
+                }
             }
+            off += reclen;
         }
-        off += reclen;
+        // 缓冲区未填满则无更多条目
+        if (nr as usize) < buf.len() { break; }
     }
+    unsafe { libc::close(fd) };
+}
+
+/// 探测文件是否为目录（用于 dtype==0 的 DT_UNKNOWN 场景）
+fn probe_is_dir(parent: &[u8], name: &[u8]) -> bool {
+    let mut full = [0u8; PATH_MAX];
+    utils::copy_cstr(parent, &mut full);
+    let mut n = full.iter().position(|&c| c == 0).unwrap_or(full.len());
+    if n + 1 + name.len() >= PATH_MAX { return false; }
+    if n > 0 && full[n - 1] != b'/' { full[n] = b'/'; n += 1; }
+    full[n..n + name.len()].copy_from_slice(name);
+    full[n + name.len()] = 0;
+    let fd = unsafe { libc::open(full.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+    if fd < 0 { return false; }
+    // 尝试 getdents64：如果成功返回 >0 则是目录
+    let mut probe = [0u8; 4096];
+    let r = unsafe { libc::getdents64(fd, probe.as_mut_ptr() as *mut libc::dirent64, probe.len()) };
+    unsafe { libc::close(fd) };
+    r > 0
 }
 
 fn add_match(name: &[u8], prefix: &[u8], insensitive: bool, names: &mut [[u8; PATH_MAX]; 32], lens: &mut [usize; 32], mc: &mut usize) {

@@ -233,7 +233,7 @@ pub(super) fn sys_dsm_shm_attach(shm: u64) -> i64 {
 /// `name_ptr` 指向 NUL 结尾名字（≤23 字节），`pages` 为页数。
 /// 分配 pages 个连续帧并登记到全局匿名共享表；返回共享对象 id。
 pub(super) fn sys_dsm_shm_create(name_ptr: u64, pages: u64) -> i64 {
-    if pages == 0 || pages > 64 {
+    if pages == 0 || pages > 4096 {
         return EINVAL as i64;
     }
     // 读用户名字（NUL 结尾，≤24 字节）。
@@ -260,7 +260,9 @@ pub(super) fn sys_dsm_shm_create(name_ptr: u64, pages: u64) -> i64 {
     }
     for i in 0..pages {
         crate::pmm::inc_refcount(base + i * crate::pmm::PAGE_SIZE as u64);
-        if !vmm::anon_shm_frame_insert(shm, i, base + i * crate::pmm::PAGE_SIZE as u64) {
+        // 缓存已改 Vec 扩容,不会因容量失败;Err 仅在并发重复登记时出现,
+        // fresh id 首次登记不可能命中。
+        if vmm::anon_shm_frame_insert(shm, i, base + i * crate::pmm::PAGE_SIZE as u64).is_err() {
             return ENOSPC as i64;
         }
     }
@@ -284,6 +286,13 @@ pub(super) fn sys_dsm_shm_lookup(name_ptr: u64) -> i64 {
 /// SYS_SVC_REGISTER(361)：服务进程把 /dev、/sys 转发通道的共享对象句柄
 /// 显式上报给内核。内核存入固定槽位（不按名字查找），供 service_fs 转发。
 pub(super) fn sys_svc_register(which: u64, shm: u64) -> i64 {
+    // 存量修复(安全):此调用此前无任何权限校验——任意用户进程可把
+    // /dev、/sys 的内核 rpc 通道换成自己的共享对象,读全部设备请求、
+    // 伪造设备响应。仅 root(devmgr/sysmgr)可注册。
+    let creds = crate::process::table_locked()[current_proc_slot()].creds;
+    if !creds.is_root() {
+        return EPERM as i64;
+    }
     if which >= crate::service_fs::SVC_CHANNELS as u64 {
         return EINVAL as i64;
     }
@@ -356,6 +365,31 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             Ok(s) => s,
             Err(_) => return EINVAL as i64,
         };
+        // 存量修复(安全):文件映射此前无任何 access-mode/DAC 检查——
+        // O_RDONLY fd 可 PROT_WRITE 共享映射写回(绕过 vfs::write 的清位
+        // 与全部 DAC),无读权限者可读映射。POSIX:prot 与 fd 打开模式
+        // 不匹配返 EACCES;映射权限须过 DAC check_access。
+        let fd_mode = match crate::vfs::get_flags(fd as usize) {
+            Ok(f) => (f & 0x03) as u32,
+            Err(_) => return EBADF as i64,
+        };
+        let want_read = prot & (PROT_READ | PROT_EXEC) != 0;
+        let want_write = prot & PROT_WRITE != 0;
+        if want_write && fd_mode == crate::vfs::O_RDONLY as u32 {
+            return EACCES as i64;
+        }
+        if want_read && fd_mode == 1 {
+            // O_WRONLY
+            return EACCES as i64;
+        }
+        if want_read && crate::vfs::check_access(path, crate::security::Access::Read).is_err() {
+            return EACCES as i64;
+        }
+        if want_write
+            && crate::vfs::check_access(path, crate::security::Access::Write).is_err()
+        {
+            return EACCES as i64;
+        }
         let avail = st.size.saturating_sub(offset);
         let map_bytes = avail.min(len);
         if map_bytes == 0 {

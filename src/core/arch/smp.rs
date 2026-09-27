@@ -93,8 +93,9 @@ core::arch::global_asm!(
     "mov eax, [0x8F00 + 0]",
     "mov cr3, eax",
     // 开 PAE（CR4.PAE = bit5）、OSFXSR（bit9）与 OSXMMEXCPT（bit10）。
-    // BSP 在 main 中设置了 OSFXSR/OSXMMEXCPT，AP 必须自行设置：
-    // 缺失时 AP 上执行任何 SSE/SSE2 指令（如 Rust 的 movups 拷贝）都会 #UD。
+    // 这些是 per-CPU 寄存器，AP 必须自行设置。内核 target 为 soft-float
+    // （-sse -avx），内核自身代码不会发 SIMD；OSFXSR 是用户态 SSE 执行
+    // 与 XSAVE 语义的要求（CR4.OSXSAVE 由 ap_main 的 init_fpu_xsave 补）。
     "mov eax, cr4",
     "or  eax, (1 << 5) | (1 << 9) | (1 << 10)",
     "mov cr4, eax",
@@ -163,6 +164,9 @@ extern "C" fn ap_main() -> ! {
 
     crate::gdt::load_on_ap(cpu_id);
     crate::percpu::init_ap(cpu_id);
+    // XCR0 是 per-CPU 寄存器:本核独立启用 CR4.OSXSAVE + 写 XCR0(掩码由
+    // BSP 首次调用时算好)。缺失时本核上用户态 AVX 指令 #UD。
+    crate::fpu::init_fpu_xsave();
     crate::idt::load_on_ap();
     // AP 必须独立启用 EFER.SCE 并配置 STAR/LSTAR/FMASK：
     // 这些 MSR 是 per-CPU 的，BSP 的 init_syscall 不会传播到 AP。

@@ -1988,9 +1988,13 @@ unsafe fn draw_software_cursor(ctrl: &mut Controller) {
         return;
     }
     // Erase the previous underline by restoring saved pixels (only the underline row).
+    // cursor_save_y 已经是带 +（CURSOR_GLYPH-1）偏移后的真实下划线行
+    // （见下方保存处：cursor_save_y = cursor_pos_y + (CURSOR_GLYPH - 1)），
+    // 这里不能再加一次偏移——否则擦除落到下划线下方 7px 处，旧光标永远残留
+    // （表现为退格时光标"滞留"，同时在新位置又画出一条）。
     if ctrl.cursor_save_valid {
         let px = ctrl.cursor_save_x;
-        let py = ctrl.cursor_save_y + (CURSOR_GLYPH as u32 - 1);
+        let py = ctrl.cursor_save_y;
         if py < ctrl.fb_height {
             for gx in 0..CURSOR_GLYPH {
                 let fx = px.saturating_add(gx as u32);

@@ -35,10 +35,17 @@ pub fn init() {
     crate::pmm::inc_refcount(frame);
     // 共享 ?cache ??lookup 要 ??refcount > 0：内核借一个引用 ?
     let shm = crate::vmm::anon_shm_alloc_id();
-    if !crate::vmm::anon_shm_frame_insert(shm, 0, frame) {
-        crate::idt::serial_line("[kbdchan] shm insert failed");
-        return;
-    }
+    // 存量修复:insert 已存在有效条目时改用现有帧(并发 init 防御)。
+    let frame = match crate::vmm::anon_shm_frame_insert(shm, 0, frame) {
+        Ok(()) => frame,
+        Err(existing) => {
+            if crate::pmm::dec_refcount(frame) == 0 {
+                unsafe { crate::pmm::free_frames(frame, 1) };
+            }
+            crate::pmm::inc_refcount(existing);
+            existing
+        }
+    };
     crate::vmm::anon_shm_name_register(shm, b"kbdchan");
     unsafe {
         KBD_SHM = shm;

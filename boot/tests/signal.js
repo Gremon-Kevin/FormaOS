@@ -6,8 +6,13 @@ module.exports = {
   desc: 'exec sigtest：自定义 handler 捕获+sigreturn / sigprocmask 阻塞 / SIGKILL 终止子进程',
   async run() {
     const vm = new Vm();
-    await vm.start();
-    await vm.line('sigtest');
+    try {
+        await vm.start();
+        await vm.line('sigtest');
+    } catch (e) {
+        try { require('fs').writeFileSync(__dirname + '/_signal_serial.txt', vm.serial().join(String.fromCharCode(10))); } catch (_) {}
+        throw e;
+    }
     const g = await vm.vga();
     noCrash(vm);
     vgaHas(g, 'test1 catch: PASS');   // 自定义 handler 捕获并 sigreturn 后继续

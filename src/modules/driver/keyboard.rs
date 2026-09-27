@@ -159,6 +159,16 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
     // Handle extended (E0-prefixed) scancodes
     if dec.e0 {
         dec.e0 = false;
+        // 右 Ctrl 释放码 E0 0x9D(存量修复:此前被 0x80 break 分支提前吞掉,
+        // 下方 0x9D 清除臂不可达——按一次右 Ctrl 后 ctrl 永久卡住)。
+        if sc == 0x9D {
+            dec.ctrl = false;
+            return None;
+        }
+        if sc == 0x1D {
+            dec.ctrl = true;
+            return None;
+        }
         // Break codes for extended keys (sc | 0x80)
         if sc & 0x80 != 0 {
             return None;
@@ -173,14 +183,6 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
             0x53 => KeyEvent::Delete,
             0x49 => KeyEvent::PageUp,
             0x51 => KeyEvent::PageDown,
-            0x1D => {
-                dec.ctrl = true;
-                return None;
-            } // right ctrl make
-            0x9D => {
-                dec.ctrl = false;
-                return None;
-            } // right ctrl break
             _ => KeyEvent::Unknown,
         });
     }

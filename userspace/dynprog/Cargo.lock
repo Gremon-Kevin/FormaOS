@@ -12,6 +12,13 @@ dependencies = [
 [[package]]
 name = "dynrt"
 version = "0.1.0"
+dependencies = [
+ "forma-abi",
+]
+
+[[package]]
+name = "forma-abi"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "getrandom"

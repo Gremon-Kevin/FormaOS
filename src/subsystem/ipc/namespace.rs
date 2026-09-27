@@ -67,6 +67,23 @@ pub fn ns_create(name: &[u8]) -> Option<u32> {
     if name.is_empty() || name.len() > NS_NAME_LEN {
         return None;
     }
+    // 重名拒绝(存量修复:单测 ns_create_rejects_duplicate_name 预期此
+    // 行为,实现却缺失——测试与代码漂移,该测试必失败)。名字以首服务
+    // 形式登记,重名检查覆盖所有已用表项的首服务名。
+    {
+        for table in NS_TABLES.iter() {
+            let g = table.lock();
+            if g.iter().any(|e| {
+                e.used
+                    && e.services
+                        .first()
+                        .map(|s| s.name_len == name.len() && &s.name[..name.len()] == name)
+                        .unwrap_or(false)
+            }) {
+                return None;
+            }
+        }
+    }
     let id = alloc_ns_id();
     let mut g = ns_table(id).lock();
     if let Some(idx) = g.iter().position(|e| !e.used) {

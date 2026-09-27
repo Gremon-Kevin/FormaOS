@@ -40,8 +40,9 @@ pub const RSP_DLEN: usize = 173;
 pub const RSP_DATA: usize = 175;
 
 /// 服务端 stat 返回结构（与 POSIX stat 字段子集对齐）。
+/// 不加 derive：libc 经 #[path] 包含本文件时处于 #![no_core] 上下文，
+/// derive 宏不可用；SvcStat 是纯 POD，内核按值返回无需 trait。
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
 pub struct SvcStat {
     pub size: u64,
     pub is_dir: bool,

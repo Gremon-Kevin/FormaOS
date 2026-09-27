@@ -78,14 +78,20 @@ mod dir;
 mod fd;
 #[path = "vfs_io.rs"]
 mod io;
+#[path = "vfs_lock.rs"]
+mod lock;
 #[path = "vfs_path.rs"]
 mod path;
 
 pub use self::dir::{
     fd_is_dir, hardlink, mkdir, readdir_fd_typed, readlink, rename, rewind_readdir_fd, rmdir, symlink, unlink,
 };
-pub use self::fd::{close, dup, fd_node_id, fd_path, open, open_at};
+pub use self::fd::{close, dup, fd_node_id, fd_path, get_flags, open, open_at, set_flags};
 pub use self::io::{fstat, lseek, read, stat, truncate_fd, write};
+pub use self::lock::{
+    file_key, get_conflicting_lock, release_file_locks, release_pid_locks, set_record_lock,
+    unlock_record_lock, FileKey, F_RDLCK, F_UNLCK, F_WRLCK,
+};
 pub use self::path::{chdir, getcwd, lexical_resolve_into, resolve_into};
 
 /// The system image is immutable independently of POSIX ownership.  This is
@@ -117,6 +123,7 @@ pub fn check_access(path: &str, access: crate::security::Access) -> Result<(), E
     if crate::security::allows(creds, stat.uid, stat.gid, stat.mode, access) {
         Ok(())
     } else {
+        crate::audit::record("access", abs, false, "EACCES");
         Err(Errno::EACCES)
     }
 }
@@ -153,6 +160,41 @@ pub fn check_parent_search(path: &str) -> Result<(), Errno> {
     check_access(parent, crate::security::Access::Execute)
 }
 
+/// Directory-name portion of an absolute path ("/" for the root itself).
+pub(crate) fn parent_of(abs: &str) -> &str {
+    match abs.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &abs[..i],
+        None => "/",
+    }
+}
+
+/// Sticky-bit (S_ISVTX) restriction: inside a sticky directory only root,
+/// the directory owner, or the owner of the entry being removed/replaced
+/// may remove or rename it.  Service backends never carry S_ISVTX (their
+/// chmod is a stub), so they are skipped to avoid extra rpc points.
+pub(crate) fn check_sticky(parent_abs: &str, entry_abs: &str) -> Result<(), Errno> {
+    let creds = crate::security::current();
+    if creds.is_root() {
+        return Ok(());
+    }
+    let backend = crate::fs_driver::FsBackend::for_path(parent_abs);
+    if backend.is_service() {
+        return Ok(());
+    }
+    let pst = backend.stat(parent_abs)?;
+    if pst.mode & crate::security::S_ISVTX == 0 || creds.euid == pst.uid {
+        return Ok(());
+    }
+    if let Ok(est) = backend.stat(entry_abs) {
+        if creds.euid == est.uid {
+            return Ok(());
+        }
+    }
+    crate::audit::record("sticky", entry_abs, false, "EPERM");
+    Err(Errno::EPERM)
+}
+
 pub fn chmod(path: &str, mode: u16) -> Result<(), Errno> {
     if mode & !0o7777 != 0 {
         return Err(Errno::EINVAL);
@@ -161,14 +203,23 @@ pub fn chmod(path: &str, mode: u16) -> Result<(), Errno> {
     let len = resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
     ensure_mutable_path(abs)?;
-    check_parent_search(abs)?;
     let backend = crate::fs_driver::FsBackend::for_path(abs);
+    // Service backends: skip the parent-search stat (extra rpc point beside
+    // the chmod/stat rpcs below; replay could ping-pong between them).
+    if !backend.is_service() {
+        check_parent_search(abs)?;
+    }
     let stat = backend.stat(abs)?;
     let creds = crate::security::current();
-    if !creds.is_root() && creds.uid != stat.uid {
+    if !creds.is_root() && creds.euid != stat.uid {
+        crate::audit::record("chmod", abs, false, "EPERM");
         return Err(Errno::EPERM);
     }
-    backend.chmod(abs, mode)
+    let r = backend.chmod(abs, mode);
+    if r.is_ok() {
+        crate::audit::record("chmod", abs, true, "");
+    }
+    r
 }
 
 pub fn set_times(path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), Errno> {
@@ -186,13 +237,121 @@ pub fn chown(path: &str, uid: u32, gid: u32) -> Result<(), Errno> {
     let len = resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
     ensure_mutable_path(abs)?;
-    check_parent_search(abs)?;
     let backend = crate::fs_driver::FsBackend::for_path(abs);
+    // Service backends: the parent-search stat would be a second rpc point
+    // beside the chown rpc itself (replay could ping-pong between them);
+    // /dev /sys roots are traversable for everyone, so skip it.
+    if !backend.is_service() {
+        check_parent_search(abs)?;
+    }
     let creds = crate::security::current();
     if !creds.is_root() {
-        return Err(Errno::EPERM);
+        // Owner may keep the uid and move the file into one of their groups.
+        let st = backend.stat(abs)?;
+        if creds.euid != st.uid {
+            crate::audit::record("chown", abs, false, "EPERM");
+            return Err(Errno::EPERM);
+        }
+        let new_gid = if gid == u32::MAX { st.gid as u32 } else { gid };
+        if new_gid as u16 != st.gid && !creds.in_group(new_gid as u16) {
+            crate::audit::record("chown", abs, false, "EPERM");
+            return Err(Errno::EPERM);
+        }
+        if uid != u32::MAX && uid != st.uid {
+            crate::audit::record("chown", abs, false, "EPERM");
+            return Err(Errno::EPERM);
+        }
+        // A chown (even a group-only one) drops the privileged bits.
+        if st.mode & (crate::security::S_ISUID | crate::security::S_ISGID) != 0 {
+            backend.chmod(abs, st.mode & !(crate::security::S_ISUID | crate::security::S_ISGID))?;
+        }
+        let r = backend.chown(abs, uid, gid);
+        if r.is_ok() {
+            crate::audit::record("chown", abs, true, "");
+        }
+        return r;
     }
-    backend.chown(abs, uid, gid)
+    let r = backend.chown(abs, uid, gid);
+    if r.is_ok() {
+        crate::audit::record("chown", abs, true, "");
+    }
+    r
+}
+
+/// POSIX: a newly created node is owned by the creator (euid/egid).
+/// redoxfs inherits the parent's owner on create, so the ownership is
+/// corrected right after creation; S_ISGID inheritance
+/// (`inherit_parent_sgid`) may override the gid again afterwards.
+pub(crate) fn set_creator_owner(path: &str) {
+    let creds = crate::security::current();
+    if creds.is_root() {
+        return; // root-owned files are the correct default for root
+    }
+    let backend = crate::fs_driver::FsBackend::for_path(path);
+    if backend.is_service() {
+        return;
+    }
+    if let Ok(st) = backend.stat(path) {
+        if st.uid != creds.euid {
+            let _ = backend.chown(path, creds.euid, creds.egid as u32);
+        }
+    }
+}
+
+/// S_ISGID directory inheritance, applied after create/mkdir: when the
+/// parent directory carries S_ISGID the new node adopts the parent's gid
+/// (instead of the creator's egid), and a new directory additionally keeps
+/// the S_ISGID bit (this runs after the umask chmod, so umask cannot strip
+/// it).  Best effort: failures leave the default ownership in place.
+pub(crate) fn inherit_parent_sgid(path: &str, is_dir: bool) {
+    let mut abs_buf = [0u8; MAX_PATH];
+    let Ok(len) = resolve_into(path, &mut abs_buf) else {
+        return;
+    };
+    let abs = match core::str::from_utf8(&abs_buf[..len]) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    let backend = crate::fs_driver::FsBackend::for_path(abs);
+    if backend.is_service() {
+        return;
+    }
+    let Ok(pst) = backend.stat(parent_of(abs)) else {
+        return;
+    };
+    if pst.mode & crate::security::S_ISGID == 0 {
+        return;
+    }
+    if let Ok(st) = backend.stat(abs) {
+        if st.gid != pst.gid {
+            let _ = backend.chown(abs, st.uid, pst.gid as u32);
+        }
+        if is_dir && st.mode & crate::security::S_ISGID == 0 {
+            let _ = backend.chmod(abs, st.mode | crate::security::S_ISGID);
+        }
+    }
+}
+
+/// POSIX: a successful write by a non-root caller clears the setuid/setgid
+/// bits of the written file (the write path already proves write access, so
+/// this bypasses the chmod ownership check on purpose).
+pub(crate) fn clear_priv_bits_on_write(path: &str) {
+    let creds = crate::security::current();
+    if creds.is_root() {
+        return;
+    }
+    let backend = crate::fs_driver::FsBackend::for_path(path);
+    if backend.is_service() {
+        return;
+    }
+    if let Ok(st) = backend.stat(path) {
+        if st.mode & (crate::security::S_ISUID | crate::security::S_ISGID) != 0 {
+            let _ = backend.chmod(
+                path,
+                st.mode & !(crate::security::S_ISUID | crate::security::S_ISGID),
+            );
+        }
+    }
 }
 
 pub fn access(path: &str, mode: u8) -> Result<(), Errno> {

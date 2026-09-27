@@ -1,0 +1,31 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ad70c9c..eae5e29 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -64,8 +64,9 @@ shadow-core = { path = "src/shadow-core", version = "0.5.0" }
+ clap = { version = "4", features = ["wrap_help"] }
+ clap_complete = "4"
+ 
+-# uutils integration
+-uucore = "0.11"
++# uutils integration（0.11→0.12：升到 crates.io 最新 uucore，与 FormaOS
++# vendored uucore-0.12.0 fork 对齐；0.11 会启用 rustix/net 且被 patch 静默弃用）
++uucore = "0.12"
+ 
+ # Error handling
+ thiserror = "2"
+diff --git a/src/uu/passwd/Cargo.toml b/src/uu/passwd/Cargo.toml
+index 74a2e1d..353dbad 100644
+--- a/src/uu/passwd/Cargo.toml
++++ b/src/uu/passwd/Cargo.toml
+@@ -20,7 +20,9 @@ path = "src/main.rs"
+ [dependencies]
+ clap = { workspace = true }
+ rustix = { workspace = true }
+-shadow-core = { workspace = true, features = ["landlock"] }
++# landlock feature 去除：Linux-only 沙箱，FormaOS target 下 shadow-core 的
++# apply_landlock 本就走 no-op 分支，crate 纯属死编译（kernel uapi 依赖缺失）。
++shadow-core = { workspace = true }
+ uucore = { workspace = true }
+ 
+ [features]

@@ -294,6 +294,38 @@ pub fn realtime_secs() -> u64 {
 }
 
 // -----------------------------------------------------------------------
+// CLOCK_REALTIME 锚定插值(存量修复)
+// -----------------------------------------------------------------------
+// 此前 sys_clock_gettime 的 tv_sec 取 RTC 整秒、tv_nsec 取 TSC 单调纳秒——
+// 两钟独立走秒:每个 RTC 秒内显示时间爬完再回跳最多 1s,跨回跳点的
+// elapsed 为负(poll 超时、make 时间戳全错)。
+//
+// 锚 = (RTC 整秒, 该 RTC 秒起点对应的单调纳秒)。每次调用读 CMOS:
+//   - RTC 秒未变 → 在锚上用单调钟插值,时间连续推进;
+//   - RTC 秒推进 → 重锚(以 CMOS 为准,顺带校正 TSC 频率的累积漂移)。
+static RTC_ANCHOR_SEC: AtomicU64 = AtomicU64::new(0);
+static RTC_ANCHOR_MONO: AtomicU64 = AtomicU64::new(0);
+
+/// 墙钟(UTC Unix 秒 + 当秒内纳秒),CLOCK_REALTIME 用。
+pub fn realtime_now() -> (u64, u64) {
+    let now = now_ns();
+    let rtc = realtime_secs();
+    let anchor_sec = RTC_ANCHOR_SEC.load(Ordering::Relaxed);
+    let anchor_mono = RTC_ANCHOR_MONO.load(Ordering::Relaxed);
+    if anchor_mono == 0 || rtc != anchor_sec {
+        RTC_ANCHOR_SEC.store(rtc, Ordering::Relaxed);
+        RTC_ANCHOR_MONO.store(now, Ordering::Relaxed);
+        (rtc, 0)
+    } else {
+        let elapsed = now.saturating_sub(anchor_mono);
+        (
+            anchor_sec.saturating_add(elapsed / 1_000_000_000),
+            elapsed % 1_000_000_000,
+        )
+    }
+}
+
+// -----------------------------------------------------------------------
 // Uptime string helper
 // -----------------------------------------------------------------------
 pub fn fmt_uptime(buf: &mut [u8; 32]) -> usize {

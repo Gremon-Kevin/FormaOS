@@ -189,6 +189,9 @@ class Vm {
     try { fs.unlinkSync(this.serialF); } catch {}
     const args = [
       '-machine', 'q35',
+      // fputest/XSAVE 验证需要 AVX(qemu64 默认模型没有);内核运行时
+      // 探测,对不支持的特性自动回退,对其它回归无影响。
+      '-cpu', 'max',
       '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
       '-device', 'ich9-ahci,id=ahci',
       '-drive', `id=root,file=${this.disk},format=raw,if=none`,

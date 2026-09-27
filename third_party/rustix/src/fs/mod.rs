@@ -135,3 +135,35 @@ pub use std::os::unix::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt, Open
 #[cfg(feature = "std")]
 #[cfg(all(wasi_ext, target_os = "wasi"))]
 pub use std::os::wasi::fs::{DirEntryExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+
+// FormaOS：无 xattr/SELinux 语义；接口存在即返回 NOSYS（调用方
+// best-effort 按 Err 跳过，如 shadow-core 的 SELinux 标签复制）。
+#[cfg(target_os = "forma")]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct XattrFlags(u8);
+
+#[cfg(target_os = "forma")]
+impl XattrFlags {
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+}
+
+#[cfg(target_os = "forma")]
+pub fn fgetxattr<Fd: crate::fd::AsFd, Name: crate::path::Arg, Buf: crate::buffer::Buffer<u8>>(
+    _fd: Fd,
+    _name: Name,
+    _buf: Buf,
+) -> crate::io::Result<Buf::Output> {
+    Err(crate::io::Errno::NOSYS)
+}
+
+#[cfg(target_os = "forma")]
+pub fn fsetxattr<Fd: crate::fd::AsFd, Name: crate::path::Arg>(
+    _fd: Fd,
+    _name: Name,
+    _value: &[u8],
+    _flags: XattrFlags,
+) -> crate::io::Result<()> {
+    Err(crate::io::Errno::NOSYS)
+}

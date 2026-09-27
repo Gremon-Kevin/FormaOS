@@ -15,7 +15,7 @@ pub(crate) fn parse_and_run(line: &[u8]) {
     let mut cmd = Cmd::empty(); parse_cmd(line, &mut cmd); if cmd.argc == 0 { return; }
     match cmd.argv[0] {
         b"exit" => unsafe { libc::exit(0) }, b"poweroff" => unsafe { libc::poweroff() },
-        b"cd" => { let path = if cmd.argc >= 2 { cmd.argv[1] } else { b"/" }; let mut buf = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut buf); if unsafe { libc::chdir(buf.as_ptr() as *const libc::c_char) } < 0 { io::puts(b"cd: no such directory\n"); } }
+        b"cd" => { let path = if cmd.argc >= 2 { cmd.argv[1] } else { b"/" }; let mut buf = [0u8; PATH_MAX]; utils::copy_cstr(path, &mut buf); if unsafe { libc::chdir(buf.as_ptr() as *const libc::c_char) } < 0 { let e = unsafe { *libc::__errno_location() }; io::puts(match e { libc::EACCES => b"cd: permission denied\n", libc::ENOTDIR => b"cd: not a directory\n", _ => b"cd: no such directory\n" }); } }
         b"pwd" => cmd_pwd(), b"export" => cmd_export(&cmd), b"unset" => cmd_unset(&cmd), b"env" => cmd_env(), b"system-write" => cmd_system_write(&cmd),
         b"mkdir" => { if cmd.argc < 2 { io::puts(b"usage: mkdir <dir>\n"); return; } let mut buf = [0u8; PATH_MAX]; utils::copy_cstr(cmd.argv[1], &mut buf); if unsafe { libc::mkdir(buf.as_ptr() as *const libc::c_char, 0o755) } < 0 { io::puts(b"mkdir: failed\n"); } }
         b"chmod" => cmd_chmod(&cmd),

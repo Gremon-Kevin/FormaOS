@@ -251,24 +251,21 @@ pub fn cpu_has_smep() -> bool {
 
 /// Enable CR4.SMEP (Supervisor Mode Execution Prevention) if supported.
 ///
-/// 启用 CR4.SMEP（Supervisor Mode Execution Prevention）：CPL<3 时若执行用户页（U/S=1）则触发 #PF，阻断 ROP/JOP。
-/// SMAP（CR4.SMAP）控制内核直接访问用户页；phys_win 路径尚未全量审计，暂不直接启用，待 stac/clac 封装后再打开。
+/// 存量设计约束(2026-09-26 发现,-cpu max 首次真正启用 SMEP 时暴露):
+/// 内核 syscall 全程运行在用户进程的 CR3 上(不切 CR3),而克隆用户页
+/// 目录时 identity 2MiB 大页统一加 PTE_USER(vmm_cow.rs clone_subtree
+/// ——同一大页同时含内核 text 与用户代码,无法在 2MiB 粒度区分 U/S)。
+/// 结果:内核 text 在用户 CR3 里是"用户页",SMEP 一开内核取指即 #PF
+/// (三重异常重启)。此前所有 QEMU 均为 qemu64(无 SMEP),从未暴露。
+/// 修复前提:内核 text 在所有页目录中保持 supervisor(需把 identity
+/// 大页在用户 PD 中拆 4K 并对内核 text 区间置 supervisor),或 syscall
+/// 入口真正切 CR3。在此之前与 SMAP 同策略:检测但禁用。
 pub fn enable_smep() {
-/// 必须先完成审计并走 copy 路径（stac/clac）。见 docs/SYSTEM-HARDENING.md。
-    if !cpu_has_smep() {
-        crate::err::degrade(
-            crate::err::Code::SecSmepUnavail,
-            "smep: CPU lacks SMEP, not enabled",
-        );
-        return;
-    }
-    unsafe {
-        let mut cr4: u64;
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
-        cr4 |= 1 << 20; // SMEP
-        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, nomem, preserves_flags));
-    }
-    crate::dmesg::log(crate::dmesg::LOG_INFO, "smep: CR4.SMEP enabled");
+    crate::err::degrade(
+        crate::err::Code::SecSmepUnavail,
+        "smep: disabled by design (kernel text is U/S=1 in user CR3s); \
+         requires identity-page 4K split before enabling",
+    );
 }
 
 /// Whether the CPU supports SMAP (CPUID.07H:EBX[20]).
@@ -590,7 +587,6 @@ pub fn shared_file_frame_snapshot() -> Vec<(u64, u64, PhysAddr, crate::fs_driver
 // 生命周期：表项不持帧引用——引用由各进程映射 PTE 持有，全部
 // unmap 后 refcount 归零。被释放后表项变 stale，解析时若命中项
 // refcount 已为 0，视为 miss（分配新帧并更新表项）。
-const ANON_SHM_CACHE_ENTRIES: usize = 1024;
 #[derive(Clone, Copy)]
 struct AnonShmEntry {
     shm: u64,
@@ -599,10 +595,10 @@ struct AnonShmEntry {
     in_use: bool,
 }
 
-const EMPTY_ANON_SHM: AnonShmEntry = AnonShmEntry { shm: 0, page: 0, frame: 0, in_use: false };
-
-static ANON_SHM_CACHE: SpinLock<[AnonShmEntry; ANON_SHM_CACHE_ENTRIES]> =
-    SpinLock::new([EMPTY_ANON_SHM; ANON_SHM_CACHE_ENTRIES]);
+/// Vec 扩容(存量修复:原固定 1024 项,超限时 insert 返回 false 被调用方
+/// 吞掉——MAP_SHARED 超过 1024 页的部分每进程独立分配,POSIX shmem 语义
+/// 静默破坏)。上限即全部共享内存总页数。
+static ANON_SHM_CACHE: SpinLock<Vec<AnonShmEntry>> = SpinLock::new(Vec::new());
 
 static ANON_SHM_NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
@@ -678,24 +674,25 @@ pub fn anon_shm_frame_lookup(shm: u64, page: u64) -> Option<PhysAddr> {
 }
 
 /// 插入匿名共享帧。
-pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> bool {
-/// 已存在 (shm,page) 则更新帧；容量满且无 stale 项时返回 false。
+/// 存量修复:①此前已存在 (shm,page) 条目时直接覆盖 frame——并发首触
+/// 竞态下后到者的 insert 覆盖先到者,两进程拿到不同物理帧,MAP_SHARED
+/// 静默退化为私有;现返回 Err(existing) 让调用方改用现有帧。②固定
+/// 容量改为 Vec 扩容(见上)。
+/// 返回 Ok(())=frame 已登记;Err(existing)=已有有效条目,调用方应改用
+/// existing 并处置自己的新帧。
+pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> Result<(), PhysAddr> {
     if shm == 0 || frame == 0 {
-        return false;
+        return Ok(());
     }
     let mut cache = ANON_SHM_CACHE.lock();
-    if let Some(slot) = cache.iter_mut().find(|e| e.in_use && e.shm == shm && e.page == page) {
-        slot.frame = frame;
-        return true;
+    if let Some(slot) = cache.iter().find(|e| e.in_use && e.shm == shm && e.page == page && crate::pmm::get_refcount(e.frame) > 0) {
+        return Err(slot.frame);
     }
-    if let Some(slot) = cache.iter_mut().find(|e| !e.in_use) {
+    // 空位或 stale 项(同 key 且 refcount=0,帧已释放,条目可复用)。
+    if let Some(slot) = cache.iter_mut().find(|e| !e.in_use || (e.shm == shm && e.page == page)) {
         *slot = AnonShmEntry { shm, page, frame, in_use: true };
-        return true;
+        return Ok(());
     }
-    if let Some(slot) = cache.iter_mut().find(|e| e.in_use && crate::pmm::get_refcount(e.frame) == 0) {
-    // 全满：复用 stale 项（帧已释放，条目数无意义）。
-        *slot = AnonShmEntry { shm, page, frame, in_use: true };
-        return true;
-    }
-    false
+    cache.push(AnonShmEntry { shm, page, frame, in_use: true });
+    Ok(())
 }

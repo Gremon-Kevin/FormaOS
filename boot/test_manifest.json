@@ -68,6 +68,12 @@
         "aslr": [
             "aslrprobe"
         ],
+        "dactest": [
+            "dactest"
+        ],
+        "fputest": [
+            "fputest"
+        ],
         "stress": [
             "hello",
             "forktest",
@@ -98,6 +104,9 @@
         ],
         "symtest": [
             "symtest"
+        ],
+        "wnxtest": [
+            "wnxtest"
         ]
     }
 }

@@ -16,9 +16,13 @@ core::arch::global_asm!(
     ".global __forma_sigreturn",
     ".type __forma_sigreturn,@function",
     "__forma_sigreturn:",
-    "mov rax, 119",
+    // 存量修复:硬编码旧 Linux 号 119 在 ABI 重编号后指向别的调用,
+    // 随后 ud2 必然执行 → 用户态 #UD → 内核整机停机。改走 libc 常量。
+    "mov rax, {sigret}",
+
     "syscall",
     "ud2",
+    sigret = const libc::SYS_sigreturn,
 );
 
 unsafe extern "C" { fn __forma_sigreturn(); }
@@ -62,7 +66,7 @@ fn main() {
     sigprocmask(SIG_UNBLOCK, 1 << SIGINT);
     for _ in 0..3 { let _ = unsafe { libc::getpid() }; }
     let unblocked = CAUGHT.load(Ordering::SeqCst);
-    if blocked == 0 && unblocked == SIGINT as u32 { println!("test2 mask: PASS"); } else { println!("test2 mask: FAIL"); pass = false; }
+    if blocked == 0 && unblocked == SIGINT as u32 { println!("test2 mask: PASS"); } else { println!("test2 mask: FAIL blocked={} unblocked={:#x} want={:#x}", blocked, unblocked, SIGINT as u32); pass = false; }
 
     let pid = fork();
     if pid == 0 { loop { let _ = unsafe { libc::getpid() }; } }

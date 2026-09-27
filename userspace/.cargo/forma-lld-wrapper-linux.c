@@ -27,11 +27,28 @@ int main(int argc, char **argv) {
     }
     /* Forma 无独立 libc.so：rustc 对 gnu env 自动加的 -lc 与
      * forma-libc build.rs 的 -l dylib=system 都指向 libsystem.so。
-     * 同一 .so 链接多次会产生 duplicate symbol，故只保留第一个。 */
+     * 同一 .so 链接多次会产生 duplicate symbol，故只保留第一个。
+     * 自链接（产出 libsystem.so 本身）时丢弃：deps 目录未必有自己。 */
     int libc_emitted = 0;
+    int self_link = 0;
     for (i = 1; i < argc; ++i) {
         if (shared && strcmp(argv[i], "-pie") == 0) continue;
-        if (strcmp(argv[i], "-lc") == 0 || strcmp(argv[i], "-lsystem") == 0) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            const char *outp = argv[i + 1];
+            size_t len = strlen(outp);
+            size_t pat = strlen("libsystem.so");
+            if (len >= pat && strcmp(outp + len - pat, "libsystem.so") == 0) {
+                self_link = 1;
+            }
+        }
+        if (strcmp(argv[i], "-lc") == 0 || strcmp(argv[i], "-lsystem") == 0
+            /* shadow-utils 的 crypt.rs FFI 发 -lcrypt；crypt(3) 实现在
+             * libsystem.so（sha-crypt 后端），映射为同一符号来源。
+             * sudo-rs 的 pam/mod.rs 发 -lpam；PAM 后端（sys_forma.rs）同样
+             * 编译在 libsystem.so 内，映射为同一符号来源。 */
+            || strcmp(argv[i], "-lcrypt") == 0
+            || strcmp(argv[i], "-lpam") == 0) {
+            if (self_link) continue;
             if (!libc_emitted) {
                 args[out++] = "-lsystem";
                 libc_emitted = 1;

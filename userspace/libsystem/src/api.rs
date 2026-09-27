@@ -1,9 +1,9 @@
 //! libc.so：FormaOS libc 的共享库实现。
 //!
 //!  Ա  macOS ְ     :
-//!   libsystem.so = 鍔ㄦ€侀摼鎺ヨ繍琛屾椂 (dl*/eh/atexit/alloc/string/system_*)
-//!   libc.so      = syscall 灏佽 + POSIX + forma 鐗规湁 (鍞竴瀹炵幇)
-//! 绗﹀彿鍞竴鎬? 涓?libsystem 閲嶅彔鐨勭鍙峰彧淇濈暀 libsystem 涓€浠? libc.so 涓嶉噸澶嶅鍑恒€?
+//!   libsystem.so = 动态链接运行时 (dl*/eh/atexit/alloc/string/system_*)
+//!   libc.so      = syscall 封装 + POSIX + forma 特有 (唯一实现)
+//! 符号唯一性：与 libsystem 重叠的符号只保留 libsystem 一份；libc.so 不重复导出。
 #[path = "primitives.rs"] mod primitives;
 pub use primitives::*;
 // ABI numbers come from the single crate-root include (lib.rs `forma_abi`);
@@ -12,14 +12,14 @@ pub use primitives::*;
 #[path = "posix_constants.rs"] mod posix_constants;
 pub use posix_constants::*;
 
-// prelude 瀹忎緷璧栫殑骞冲彴绫诲瀷(c_void; 鍏朵綑 size_t/intptr_t/uintptr_t/ssize_t 鐢?forma_content 鎻愪緵)
+// prelude 依赖的平台类型(c_void；其余 size_t/intptr_t/uintptr_t/ssize_t 由 forma_content 提供)
 pub use core::ffi::c_void;
 
 pub type c_size_t = usize;
 
-// ---- 瀹樻柟 prelude 瀹?浠?prelude,閬垮厤涓?impl 妯″潡 include 鐨勫畯鍐茬獊) ----
+// ---- 官方 prelude 宏（从 prelude，避免为 impl 模块 include 的宏冲突）----
 include!("prelude_macro.rs");
-// ---- forma 骞冲彴瀹氫箟: impl_copy_clone 瀹?+ POSIX 绫诲瀷 + 甯搁噺 + SYS 鍙?----
+// ---- forma 平台定义: impl_copy_clone 宏 + POSIX 类型 + 常量 + SYS 号 ----
 
 // Helper macro for manual Copy+Clone impls (no_core removes #[derive])
 #[macro_export]
@@ -125,6 +125,8 @@ pub const SYS_fstat_meta: c_ulong = crate::forma_abi::SYS_FSTAT_META as c_ulong;
 pub const SYS_fchmod: c_ulong = crate::forma_abi::SYS_FCHMOD as c_ulong;
 pub const SYS_fchown: c_ulong = crate::forma_abi::SYS_FCHOWN as c_ulong;
 pub const SYS_chmod: c_ulong = crate::forma_abi::SYS_CHMOD as c_ulong;
+pub const SYS_fsync: c_ulong = crate::forma_abi::SYS_FSYNC as c_ulong;
+pub const SYS_flock: c_ulong = crate::forma_abi::SYS_FLOCK as c_ulong;
 pub const SYS_chown: c_ulong = crate::forma_abi::SYS_CHOWN as c_ulong;
 pub const SYS_mmap: c_ulong = crate::forma_abi::SYS_MMAP as c_ulong;
 pub const SYS_munmap: c_ulong = crate::forma_abi::SYS_MUNMAP as c_ulong;
@@ -236,6 +238,24 @@ pub const SYS_msync: c_ulong = crate::forma_abi::SYS_MSYNC as c_ulong;
 pub const SYS_utimensat: c_ulong = crate::forma_abi::SYS_UTIMENSAT as c_ulong;
 pub const SYS_futimens: c_ulong = crate::forma_abi::SYS_FUTIMENS as c_ulong;
 
+// POSIX identity triplet + AT-suffixed ownership calls (Forma numbering).
+pub const SYS_geteuid: c_ulong = crate::forma_abi::SYS_GETEUID as c_ulong;
+pub const SYS_getegid: c_ulong = crate::forma_abi::SYS_GETEGID as c_ulong;
+pub const SYS_getgroups: c_ulong = crate::forma_abi::SYS_GETGROUPS as c_ulong;
+pub const SYS_setgroups: c_ulong = crate::forma_abi::SYS_SETGROUPS as c_ulong;
+pub const SYS_seteuid: c_ulong = crate::forma_abi::SYS_SETEUID as c_ulong;
+pub const SYS_setegid: c_ulong = crate::forma_abi::SYS_SETEGID as c_ulong;
+pub const SYS_setreuid: c_ulong = crate::forma_abi::SYS_SETREUID as c_ulong;
+pub const SYS_setregid: c_ulong = crate::forma_abi::SYS_SETREGID as c_ulong;
+pub const SYS_setresuid: c_ulong = crate::forma_abi::SYS_SETRESUID as c_ulong;
+pub const SYS_setresgid: c_ulong = crate::forma_abi::SYS_SETRESGID as c_ulong;
+pub const SYS_getresuid: c_ulong = crate::forma_abi::SYS_GETRESUID as c_ulong;
+pub const SYS_getresgid: c_ulong = crate::forma_abi::SYS_GETRESGID as c_ulong;
+pub const SYS_lchown: c_ulong = crate::forma_abi::SYS_LCHOWN as c_ulong;
+pub const SYS_faccessat: c_ulong = crate::forma_abi::SYS_FACCESSAT as c_ulong;
+pub const SYS_fchmodat: c_ulong = crate::forma_abi::SYS_FCHMODAT as c_ulong;
+pub const SYS_fchownat: c_ulong = crate::forma_abi::SYS_FCHOWNAT as c_ulong;
+
 // Cross-check the public userspace ABI against the canonical kernel table.
 // Keep these assertions here until all generated bindings consume the table
 // directly; a number drift then fails the libsystem build immediately.
@@ -251,6 +271,22 @@ const _: () = {
     assert!(SYS_futimens == 546);
     assert!(SYS_lseek == crate::forma_abi::SYS_LSEEK as c_ulong);
     assert!(SYS_sysconf == crate::forma_abi::SYS_SYSCONF as c_ulong);
+    assert!(SYS_geteuid == 871);
+    assert!(SYS_getegid == 872);
+    assert!(SYS_getgroups == 873);
+    assert!(SYS_setgroups == 874);
+    assert!(SYS_seteuid == 875);
+    assert!(SYS_setegid == 876);
+    assert!(SYS_setreuid == 877);
+    assert!(SYS_setregid == 878);
+    assert!(SYS_setresuid == 879);
+    assert!(SYS_setresgid == 880);
+    assert!(SYS_getresuid == 881);
+    assert!(SYS_getresgid == 882);
+    assert!(SYS_lchown == 722);
+    assert!(SYS_faccessat == 723);
+    assert!(SYS_fchmodat == 724);
+    assert!(SYS_fchownat == 725);
 };
 
 // -- open(2) flags --
@@ -275,6 +311,8 @@ pub const F_GETFD: c_int = 1;
 pub const F_SETFD: c_int = 2;
 pub const F_GETFL: c_int = 3;
 pub const F_SETFL: c_int = 4;
+// 记录锁命令 F_GETLK/F_SETLK/F_SETLKW 不在此定义：libc（forma/mod.rs）
+// 已有同值常量，重复 glob 导出会造成歧义（E0659）。使用处写 libc:: 路径。
 pub const FD_CLOEXEC: c_int = 1;
 
 // -- at-fd constants --

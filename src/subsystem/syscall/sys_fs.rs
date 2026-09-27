@@ -10,9 +10,10 @@ use crate::vfs::Errno;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-// File reads are serialized through the VFS descriptor table already. Reuse a
-// bounded kernel buffer instead of allocating and zeroing one per syscall.
-static FILE_READ_BUFFER: SpinLock<[u8; 32 * 1024]> = SpinLock::new([0; 32 * 1024]);
+// File reads use a stack-local 4KiB chunk buffer (see sys_read File arm):
+// a global buffer would have to be locked across vfs::read, and service
+// backends can ERESTART-replay the whole syscall — the abandoned frame
+// would leak the guard forever (存量修复).
 
 fn map_vfs_errno(err: vfs::Errno) -> i32 {
     match err {
@@ -147,13 +148,50 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
     };
     let name = core::str::from_utf8(&path[..len]).unwrap_or("");
     match vfs::mkdir(name) {
-        Ok(()) => vfs::chmod(
-            name,
-            ((mode as u16) & 0o7777) & !crate::security::current().umask,
-        )
-        .map_or_else(map_vfs_errno, |_| 0),
+        Ok(()) => {
+            let r = vfs::chmod(
+                name,
+                ((mode as u16) & 0o7777) & !crate::security::current().umask,
+            );
+            vfs::set_creator_owner(name);
+            vfs::inherit_parent_sgid(name, true);
+            r.map_or_else(map_vfs_errno, |_| 0)
+        }
         Err(e) => map_vfs_errno(e),
     }
+}
+
+pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) -> i32 {
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    vfs::access(name, mode as u8).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) -> i32 {
+    if mode & !0o7777 != 0 {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    vfs::chmod(name, mode as u16).map_or_else(map_vfs_errno, |_| 0)
+}
+
+pub(super) fn sys_fchownat(dirfd: i32, path_ptr: u64, owner: u32, gid: u32, _flags: u32) -> i32 {
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    vfs::chown(name, owner, gid).map_or_else(map_vfs_errno, |_| 0)
 }
 
 pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
@@ -447,21 +485,37 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if vfd < 0 {
                 return EBADF;
             }
-            let n = len.min(32 * 1024) as usize;
-            if check_user_ptr(buf_ptr, n as u64).is_err() {
+            let want = len.min(32 * 1024) as usize;
+            if check_user_ptr(buf_ptr, want as u64).is_err() {
                 return EFAULT;
             }
-            let mut kbuf = FILE_READ_BUFFER.lock();
-            match vfs::read(vfd as usize, &mut kbuf[..n]) {
-                Ok(0) => 0,
-                Ok(r) => {
-                    if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
-                        return EFAULT;
+            // 分段读:栈上 4KiB 缓冲,不持任何全局锁跨 vfs::read——service
+            // 后端 read_at 可走 svc_wait 触发 ERESTART 重放,重放会放弃整个
+            // 内核栈,跨 rpc 持锁的守卫永不 Drop → 锁永久泄漏(存量 bug,
+            // 此前整机 File read 随之挂死)。栈帧被放弃无泄漏,重放后重新
+            // 分段执行即可。短读即停:管道/设备"返回当前可用量"的语义
+            // 不会被凑满循环改变。
+            let mut kbuf = [0u8; 4096];
+            let mut total = 0usize;
+            while total < want {
+                let chunk = (want - total).min(4096);
+                match vfs::read(vfd as usize, &mut kbuf[..chunk]) {
+                    Ok(0) => break,
+                    Ok(r) => {
+                        if unsafe { copy_to_user(buf_ptr + total as u64, &kbuf[..r]) }.is_err() {
+                            return if total > 0 { total as i32 } else { EFAULT };
+                        }
+                        total += r;
+                        if r < chunk {
+                            break;
+                        }
                     }
-                    r as i32
+                    Err(_) => {
+                        return if total > 0 { total as i32 } else { EIO };
+                    }
                 }
-                Err(_) => EIO,
             }
+            total as i32
         }
         CapObject::PortRecv(idx) => {
             let n = len.min(4096) as usize;
@@ -481,6 +535,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         }
                         return r as i32;
                     }
+                    // 空 + 写端存活 → EAGAIN：阻塞重放，不是错误。此前被误
+                    // 映射为 EIO——std spawn 的 CLOEXEC 握手首读必然为空
+                    // （子进程尚未写）→ EIO → panic（spawntest 实证）。
+                    Err(e) if e == EAGAIN => {}
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
@@ -798,8 +856,15 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
         let opener = crate::sched::current_pid();
         match crate::pty::pty_slave_open(idx, opener) {
             Ok(()) => {}
+            // 存量修复:一切 pty 错误统一 EACCES——open("/dev/pts/99")
+            // 不存在的槽位应返 ENOENT,与 sys_pty_open_slave 的区分一致。
             Err(e) => {
-                return EACCES;
+                return match e {
+                    crate::pty::PtyError::Locked => EACCES,
+                    crate::pty::PtyError::BadIndex => ENOENT,
+                    crate::pty::PtyError::WouldBlock => EAGAIN,
+                    crate::pty::PtyError::BrokenPipe => EIO,
+                };
             }
         }
         let slot = current_proc_slot();
@@ -825,6 +890,8 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(372)??
         Ok(f) => f,
         Err(e) => {
+            // 调试：open 失败路径打印（定位 spawn 子进程 ENOENT；正式版移除）
+            crate::println!("[dbg] open failed pid={} path={} err={:?} flags={:#x}", crate::sched::current_pid(), path, e, vfs_flags);
             return map_vfs_errno(e);
         }
     };
@@ -919,6 +986,12 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         CapObject::Stdin | CapObject::Stdout | CapObject::Stderr => {}
         CapObject::File(vfd) => {
             if vfd >= 0 {
+                // POSIX 记录锁：close 该文件的任一 fd 释放本进程对该文件
+                // 的全部锁。先取文件身份（close 会清空 fd 项）再释放。
+                let pid = crate::sched::current_pid();
+                if let Some(key) = fd_file_key(vfd as usize) {
+                    vfs::release_file_locks(pid, key);
+                }
                 let _ = vfs::close(vfd as usize);
             }
         }
@@ -926,11 +999,10 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         CapObject::PortSend(idx) => crate::ipc_port::port_close_send(idx as u32),
         CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize),
         CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize),
-        CapObject::PortSend(id) => crate::ipc_port::port_close_send(id),
-        CapObject::PortRecv(id) => {
-            crate::ipc_port::port_close_recv(id);
-            crate::ipc_port::port_close_send(id);
-        }
+        // 每个端口 cap 只关自己的一面(存量修复:第二个 PortSend/PortRecv
+        // arm 不可达死代码,且 recv 连带关 send 的语义与引用计数矛盾——
+        // cap_clone 只 addref 单面,双面 close 会把 send_refs 减到下溢,
+        // 端口永释放不了)。
         CapObject::Signal(id) => crate::ipc_signal::signal_close(id),
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
@@ -938,6 +1010,200 @@ pub(super) fn sys_close(fd: u32) -> i32 {
     }
     set_fd_entry(slot, fd as usize, CapEntry::free());
     0
+}
+
+// ---------------------------------------------------------------------------
+// fcntl（SYS_FCNTL=92）：FD/FL 命令 + POSIX 记录锁（F_GETLK/F_SETLK/
+// F_SETLKW，F_GETLK64 族与 F_OFD_* 同路径处理）。
+//
+// 记录锁语义（进程关联锁，见 vfs_lock.rs）：shadow-utils 的账号文件锁经
+// rustix fcntl_lock 走 F_SETLK/F_WRLCK 落在这里。F_OFD_* 暂按进程关联
+// 语义处理（本系统单进程持有场景一致，差异不影响 shadow/sudo-rs 用法）。
+// ---------------------------------------------------------------------------
+
+// Linux x86_64 ABI 的 fcntl 命令值（libsystem/libc 透传，不再转换）。
+const F_DUPFD: u32 = 0;
+const F_GETFD: u32 = 1;
+const F_SETFD: u32 = 2;
+const F_GETFL: u32 = 3;
+const F_SETFL: u32 = 4;
+const F_GETLK: u32 = 5;
+const F_SETLK: u32 = 6;
+const F_SETLKW: u32 = 7;
+const F_GETLK64: u32 = 12;
+const F_SETLK64: u32 = 13;
+const F_SETLKW64: u32 = 14;
+const F_OFD_GETLK: u32 = 36;
+const F_OFD_SETLK: u32 = 37;
+const F_OFD_SETLKW: u32 = 38;
+const F_DUPFD_CLOEXEC: u32 = 1030;
+
+// `struct flock` wire format = Forma libc 声明（userspace/libc forma/mod.rs，
+// BSD 序，24 字节）：l_start i64@0, l_len i64@8, l_pid i32@16,
+// l_type i16@20, l_whence i16@22。rustix fcntl_lock → libsystem fcntl →
+// 本内核全链使用同一布局，不得改序。
+const FLOCK_SIZE: usize = 24;
+
+const L_UNLCK: i16 = 0;
+const L_RDLCK: i16 = 1;
+const L_WRLCK: i16 = 2;
+
+/// 内核 open flags → user ABI flags（sys_open 正向映射的逆）。
+fn kernel_flags_to_user(k: u8) -> u32 {
+    let mut u = (k & 0x03) as u32; // 访问位同值
+    if k & 0x04 != 0 { u |= 0x0040; } // O_CREAT
+    if k & 0x08 != 0 { u |= 0x0200; } // O_TRUNC
+    if k & 0x10 != 0 { u |= 0x0400; } // O_APPEND
+    if k & 0x20 != 0 { u |= 0x0080; } // O_EXCL
+    u
+}
+
+/// user F_SETFL arg → (置位, 清位) 的内核 flags。仅 O_APPEND 可动态改；
+/// O_NONBLOCK/O_ASYNC 等内核暂无语义，接受并忽略。
+fn user_setfl_to_kernel(arg: u32) -> (u8, u8) {
+    let mut add = 0u8;
+    let mut rem = 0u8;
+    if arg & 0x0400 != 0 { add |= 0x10; } else { rem |= 0x10; }
+    (add, rem)
+}
+
+/// 解析 fd 上的 whence 基准：SEEK_SET=0 / SEEK_CUR=1（fd 当前偏移）/
+/// SEEK_END=2（文件大小）。
+fn whence_base(vfd: usize, whence: i16) -> Result<u64, vfs::Errno> {
+    match whence {
+        0 => Ok(0),
+        1 => vfs::lseek(vfd, 0, 1).map(|v| v), // SEEK_CUR：读当前偏移不移动
+        2 => vfs::fstat(vfd).map(|st| st.size),
+        _ => Err(vfs::Errno::EINVAL),
+    }
+}
+
+/// 从用户 flock 结构解析 (l_type, l_whence, l_start, l_len)。
+fn parse_flock(buf: &[u8; FLOCK_SIZE]) -> (i16, i16, i64, i64) {
+    let le16 = |o: usize| i16::from_le_bytes([buf[o], buf[o + 1]]);
+    let le64 = |o: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&buf[o..o + 8]);
+        i64::from_le_bytes(b)
+    };
+    (le16(20), le16(22), le64(0), le64(8))
+}
+
+/// flock 起始区间换算（负 l_start 不支持；l_len<0 不支持，shadow 全程
+/// 用 l_len=0 整文件锁）。
+fn flock_range(
+    vfd: usize,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+) -> Result<(u64, u64), i32> {
+    if l_start < 0 || l_len < 0 {
+        return Err(EINVAL);
+    }
+    let base = whence_base(vfd, l_whence).map_err(map_vfs_errno)?;
+    Ok((base.saturating_add(l_start as u64), l_len as u64))
+}
+
+fn fd_file_key(vfd: usize) -> Option<vfs::FileKey> {
+    let mut pbuf = [0u8; 128];
+    let n = vfs::fd_path(vfd, &mut pbuf).ok()?;
+    Some(vfs::file_key(vfs::fd_node_id(vfd), &pbuf[..n]))
+}
+
+pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
+    match cmd {
+        F_GETFL => match vfs::get_flags(fd as usize) {
+            Ok(k) => kernel_flags_to_user(k) as i32,
+            Err(e) => map_vfs_errno(e),
+        },
+        F_SETFL => {
+            let (add, rem) = user_setfl_to_kernel(arg as u32);
+            match vfs::set_flags(fd as usize, add, rem) {
+                Ok(()) => 0,
+                Err(e) => map_vfs_errno(e),
+            }
+        }
+        // FD_CLOEXEC：本系统 exec 不做 fd 关闭语义，接受但恒返回 0。
+        F_GETFD => 0,
+        F_SETFD => 0,
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let slot = current_proc_slot();
+            let entry = fd_entry(slot, fd as usize);
+            if entry.is_free() {
+                return EBADF;
+            }
+            // 仅 File cap 支持（F_DUPFD 消费者 rustix/stdio 重定向均为文件）。
+            if !matches!(entry.object, CapObject::File(v) if v >= 0) {
+                return EINVAL;
+            }
+            let mut newfd = arg as usize;
+            loop {
+                if fd_entry(slot, newfd).is_free() {
+                    break;
+                }
+                newfd += 1;
+                if newfd > 4096 {
+                    return EMFILE;
+                }
+            }
+            set_fd_entry(slot, newfd, entry.clone());
+            super::sys_io::cap_dup(&entry.object);
+            newfd as i32
+        }
+        F_GETLK | F_GETLK64 | F_OFD_GETLK => {
+            let mut buf = [0u8; FLOCK_SIZE];
+            if unsafe { copy_from_user(arg, &mut buf) }.is_err() {
+                return EFAULT;
+            }
+            let (_, l_whence, l_start, l_len) = parse_flock(&buf);
+            let Some(key) = fd_file_key(fd as usize) else {
+                return EBADF;
+            };
+            let Ok((start, len)) = flock_range(fd as usize, l_whence, l_start, l_len) else {
+                return EINVAL;
+            };
+            let pid = crate::sched::current_pid();
+            match vfs::get_conflicting_lock(pid, key, start, len) {
+                Some((t, s, l, owner)) => {
+                    buf[0..8].copy_from_slice(&s.to_le_bytes()); // l_start
+                    buf[8..16].copy_from_slice(&(l as i64).to_le_bytes()); // l_len
+                    buf[16..20].copy_from_slice(&owner.to_le_bytes()); // l_pid
+                    buf[20..22].copy_from_slice(&t.to_le_bytes()); // l_type
+                }
+                None => {
+                    buf[20..22].copy_from_slice(&0i16.to_le_bytes()); // F_UNLCK
+                }
+            }
+            match unsafe { copy_to_user(arg, &buf) } {
+                Ok(()) => 0,
+                Err(_) => EFAULT,
+            }
+        }
+        F_SETLK | F_SETLK64 | F_OFD_SETLK | F_SETLKW | F_SETLKW64 | F_OFD_SETLKW => {
+            let wait = matches!(cmd, F_SETLKW | F_SETLKW64 | F_OFD_SETLKW);
+            let mut buf = [0u8; FLOCK_SIZE];
+            if unsafe { copy_from_user(arg, &mut buf) }.is_err() {
+                return EFAULT;
+            }
+            let (l_type, l_whence, l_start, l_len) = parse_flock(&buf);
+            let Some(key) = fd_file_key(fd as usize) else {
+                return EBADF;
+            };
+            let Ok((start, len)) = flock_range(fd as usize, l_whence, l_start, l_len) else {
+                return EINVAL;
+            };
+            let pid = crate::sched::current_pid();
+            if l_type == L_UNLCK {
+                vfs::unlock_record_lock(pid, key, start, len);
+                return 0;
+            }
+            match vfs::set_record_lock(pid, key, l_type, start, len, wait) {
+                Ok(()) => 0,
+                Err(e) => map_vfs_errno(e),
+            }
+        }
+        _ => EINVAL,
+    }
 }
 
 pub(super) fn sys_creat(path_ptr: u64) -> i32 {
@@ -1035,7 +1301,10 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
     match vfs::mkdir(path) {
         Ok(_) => {
             let actual = (mode as u16 & 0o7777) & !crate::security::current().umask;
-            vfs::chmod(path, actual).map_or_else(map_vfs_errno, |_| 0)
+            let r = vfs::chmod(path, actual);
+            vfs::set_creator_owner(path);
+            vfs::inherit_parent_sgid(path, true);
+            r.map_or_else(map_vfs_errno, |_| 0)
         }
         Err(e) => map_vfs_errno(e),
     }
@@ -1167,44 +1436,85 @@ pub(super) fn sys_stat_meta(path_ptr: u64, out_ptr: u64) -> i32 {
     }
 }
 
-pub(super) fn sys_utimensat(_dirfd: i32, path_ptr: u64, times_ptr: u64, _flags: u32) -> i32 {
-    let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() { return EFAULT; }
+pub(super) fn sys_utimensat(dirfd: i32, path_ptr: u64, times_ptr: u64, flags: u32) -> i32 {
+    // 存量修复四连:①UTIME_OMIT 此前映成 (0,0)=epoch——`touch -m` 把 atime
+    // 清成 1970,现读现有值保持不变;②set_times 错误除 ENOENT/EACCES 外
+    // 全部 `Err(_) => 0` 假成功,现统一 map_vfs_errno;③dirfd 此前被完全
+    // 忽略,现走 resolve_at_path;④错误不再吞。
+    let mut path_buf = [0u8; vfs::MAX_PATH];
+    let path_len = match resolve_at_path(dirfd, path_ptr, &mut path_buf) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = core::str::from_utf8(&path_buf[..path_len]).map_err(|_| EINVAL).unwrap_or("");
     let mut raw = [0u8; 32];
     if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
     let now = crate::time::now_ns();
-    let decode = |off: usize| -> Result<(u64, u32), ()> {
+    let now_tv = (now / 1_000_000_000, (now % 1_000_000_000) as u32);
+    // decode 返回 None 表示 UTIME_OMIT(保持现有时间)。
+    let decode = |off: usize| -> Result<Option<(u64, u32)>, ()> {
         let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
         let nsec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
-        if nsec == 0x3fffffff { return Ok((now / 1_000_000_000, (now % 1_000_000_000) as u32)); }
-        if nsec == 0x3ffffffe { return Ok((0, 0)); }
+        if nsec == 0x3fffffff { return Ok(Some(now_tv)); } // UTIME_NOW
+        if nsec == 0x3ffffffe { return Ok(None); }         // UTIME_OMIT
         if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return Err(()); }
-        Ok((sec as u64, nsec as u32))
+        Ok(Some((sec as u64, nsec as u32)))
     };
-    let atime = if times_ptr == 0 { (now / 1_000_000_000, (now % 1_000_000_000) as u32) } else { match decode(0) { Ok(v) => v, Err(_) => return EINVAL } };
-    let mtime = if times_ptr == 0 { atime } else { match decode(16) { Ok(v) => v, Err(_) => return EINVAL } };
-    match vfs::set_times(str_from_buf(&pbuf), atime, mtime) {
+    let (atime, mtime) = if times_ptr == 0 {
+        (now_tv, now_tv)
+    } else {
+        let a = match decode(0) { Ok(v) => v, Err(_) => return EINVAL };
+        let m = match decode(16) { Ok(v) => v, Err(_) => return EINVAL };
+        // OMIT 字段以文件当前时间填充(set_times 无 per-field 语义)。
+        match vfs::stat(path) {
+            Ok(st) => (
+                a.unwrap_or((st.ctime / 1_000_000_000, (st.ctime % 1_000_000_000) as u32)),
+                m.unwrap_or((st.mtime / 1_000_000_000, (st.mtime % 1_000_000_000) as u32)),
+            ),
+            // stat 失败(如 O_PATH 场景)时退回 now,保持可操作性。
+            Err(_) => (a.unwrap_or(now_tv), m.unwrap_or(now_tv)),
+        }
+    };
+    match vfs::set_times(path, atime, mtime) {
         Ok(()) => 0,
-        Err(Errno::ENOENT) => ENOENT,
-        Err(Errno::EACCES) => EACCES,
-        Err(_) => 0,
+        Err(e) => map_vfs_errno(e),
     }
 }
 
 pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
+    // 存量修复:此前忽略 times_ptr 恒写当前时间——touch 的 explicit 时间
+    // 经 futimens 路径时丢失。现与 utimensat 同一解码语义。
     let mut path = [0u8; vfs::MAX_PATH];
     let len = match vfs::fd_path(fd as usize, &mut path) { Ok(n) => n, Err(_) => return EBADF };
     let path = match core::str::from_utf8(&path[..len]) { Ok(s) => s, Err(_) => return EINVAL };
+    let mut raw = [0u8; 32];
+    if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
     let now = crate::time::now_ns();
-    // The fd form is used by touch after opening the file.  Keep the update
-    // in-kernel so the descriptor path never crosses the user-pointer check.
-    let _ = times_ptr;
-    match vfs::set_times(path, (now / 1_000_000_000, (now % 1_000_000_000) as u32),
-                         (now / 1_000_000_000, (now % 1_000_000_000) as u32)) {
+    let now_tv = (now / 1_000_000_000, (now % 1_000_000_000) as u32);
+    let decode = |off: usize| -> Result<Option<(u64, u32)>, ()> {
+        let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+        if nsec == 0x3fffffff { return Ok(Some(now_tv)); } // UTIME_NOW
+        if nsec == 0x3ffffffe { return Ok(None); }         // UTIME_OMIT
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return Err(()); }
+        Ok(Some((sec as u64, nsec as u32)))
+    };
+    let (atime, mtime) = if times_ptr == 0 {
+        (now_tv, now_tv)
+    } else {
+        let a = match decode(0) { Ok(v) => v, Err(_) => return EINVAL };
+        let m = match decode(16) { Ok(v) => v, Err(_) => return EINVAL };
+        match vfs::stat(path) {
+            Ok(st) => (
+                a.unwrap_or((st.ctime / 1_000_000_000, (st.ctime % 1_000_000_000) as u32)),
+                m.unwrap_or((st.mtime / 1_000_000_000, (st.mtime % 1_000_000_000) as u32)),
+            ),
+            Err(_) => (a.unwrap_or(now_tv), m.unwrap_or(now_tv)),
+        }
+    };
+    match vfs::set_times(path, atime, mtime) {
         Ok(()) => 0,
-        Err(Errno::ENOENT) => ENOENT,
-        Err(Errno::EACCES) => EACCES,
-        Err(_) => 0,
+        Err(e) => map_vfs_errno(e),
     }
 }
 
@@ -1323,6 +1633,42 @@ pub(super) fn sys_flock(fd: u32, op: u32) -> i32 {
         }
         _ => EINVAL,
     }
+}
+
+/// 存量修复:flock(2) 锁此前不随 close(fd)/进程退出释放——进程 LOCK_EX
+/// 后崩溃或 exit,条目永留 FLOCKS,后续 flock 死等(阻塞)或永久 EAGAIN。
+pub(super) fn flock_release_vfd(vfd: usize) {
+    let pid = crate::sched::current_pid();
+    let mut guard = loop {
+        match FLOCKS.lock() {
+            crate::sync::mutex::MutexAcquire::Acquired(g) => break g,
+            crate::sync::mutex::MutexAcquire::Parked => crate::sched::yield_current(),
+        }
+    };
+    if let Some(e) = guard.get_mut(&vfd) {
+        e.holders.retain(|&h| h != pid);
+        if e.holders.is_empty() {
+            e.mode = 0;
+        }
+    }
+    FLOCK_CV.notify_all();
+}
+
+/// 进程退出时释放其全部 flock(free_fds 路径调用)。
+pub(super) fn flock_release_pid(pid: u32) {
+    let mut guard = loop {
+        match FLOCKS.lock() {
+            crate::sync::mutex::MutexAcquire::Acquired(g) => break g,
+            crate::sync::mutex::MutexAcquire::Parked => crate::sched::yield_current(),
+        }
+    };
+    for e in guard.values_mut() {
+        e.holders.retain(|&h| h != pid);
+        if e.holders.is_empty() {
+            e.mode = 0;
+        }
+    }
+    FLOCK_CV.notify_all();
 }
 
 /// fchmod(2): change mode of an open file by fd.

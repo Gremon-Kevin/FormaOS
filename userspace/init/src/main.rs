@@ -1,34 +1,19 @@
 #![feature(restricted_std)]
 
 
-// ===== init：系统首个用户态进程（PID 1，引导器 + 看门狗） =====
+// ===== init：系统首个用户态进程（PID 1，点火器 + sysmgr 重启器） =====
 //
 // 职责（刻意精简）：
-//   1. 挂载根文件系统（内核已完成 RedoxFS 挂载；本程序只做环境加载）
-//   2. 启动 SSM（服务管理器），随后 SSM 接管所有服务的编排
-//   3. 看门狗：按进程名查询关键服务，用内核调度统计
-//      （sys_schedstat=349）监测运行时间推进；长时间不推进 => 僵死
-//      => SIGKILL；SSM 的 waitpid 循环捕获退出并按策略重启
+//   1. 加载环境（/Config/system/*.conf）
+//   2. 启动 sysmgr（服务管理器），随后 sysmgr 接管所有服务编排
+//   3. sysmgr 退出则重启（waitpid 兜底）
 //
-// init 本身不做任何服务管理——它是"点火器"。
+// init 不做活性监测——内核 sched watchdog（soft lockup panic）+
+// sysmgr 崩溃退避已覆盖「内核卡死」与「服务崩溃」两类故障。原 init
+// report-only 看门狗已删：它对 sysmgr/tty 的 last_sched 轮询在 tickless
+// 下会误判轻负载服务，且 killing sysmgr 曾触发 pty alloc -16 重启风暴。
 
 use libc;
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ProcInfo {
-    pid: u32,
-    ppid: u32,
-    state: u8,
-    _pad: [u8; 3],
-    name: [u8; 16],
-}
-impl ProcInfo {
-    const fn zero() -> Self {
-        ProcInfo { pid: 0, ppid: 0, state: 0, _pad: [0; 3], name: [0; 16] }
-    }
-}
-
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -88,45 +73,6 @@ fn load_environment() {
     load_environment_file(b"/Config/system/environment.conf\0");
 }
 
-// ===== 看门狗（init 内嵌，不做独立服务） =====
-//
-// 活性判定用内核 sys_last_sched（SYS 380）返回的“最近被调度时刻”：
-// tty/sysmgr 每 10ms 醒来一次、每次运行不足一个 tick，runtime_ticks
-// 长期不推进，若按 runtime 判定会把轻负载服务误杀（已实测）；只要
-// 线程被调度器选中过（哪怕一条指令）last_sched 就推进，只有真正
-// 僵死/饥饿的线程才会停滞，因此不会误杀。state==2（全阻塞）直接
-// 重置，阻塞等输入属正常。tty 被 SIGKILL 后 console pty 槽仍被旧
-// 会话占用会导致重启 alloc -16，正常情况不会触发。
-const WATCHDOG_SERVICES: &[&[u8]] = &[b"sysmgr", b"tty"];
-const WATCHDOG_SLOTS: usize = 8;
-
-// 主循环每次迭代 sleep 100ms；每 WDOG_CHECK_LOOPS 次（~5s）检查一轮。
-const WDOG_CHECK_LOOPS: u64 = 50;
-// 连续 WDOG_STALL_MAX 轮不推进（~30s）=> 僵死。
-const WDOG_STALL_MAX: u64 = 6;
-
-/// 按进程名查 pid 与 state（内核 getprocs：pid/ppid/state/name[16]）。
-/// 返回 (pid, state)；pid=0 表示未找到。state 与内核 ProcState 一致：
-/// Free=0 / Running=1 / Sleeping=2 / Exiting=3 / Zombie=4。
-fn find_pid_by_name(name: &[u8]) -> (i64, u8) {
-    let mut buf = [ProcInfo::zero(); 32];
-    let n = unsafe { libsystem::forma_api::forma_getprocs(buf.as_mut_ptr() as *mut u8, buf.len()) };
-    for i in 0..n as usize {
-        let e = &buf[i];
-        if e.pid == 0 {
-            continue;
-        }
-        let mut m = 0usize;
-        while m < name.len() && m < 16 && e.name[m] == name[m] {
-            m += 1;
-        }
-        if m == name.len() && (m == 16 || e.name[m] == 0 || e.name[m] == b' ') {
-            return (e.pid as i64, e.state);
-        }
-    }
-    (0, 0)
-}
-
 // ===== 输出（直写，不经 std 缓冲） =====
 
 fn put_str(s: &str) {
@@ -147,10 +93,6 @@ fn put_u64(v: u64) {
     }
     let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
 }
-fn put_name(name: &[u8]) {
-    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let _ = unsafe { libc::write(1 as i32, (&name[..end]).as_ptr() as *const libc::c_void, (&name[..end]).len() as usize) };
-}
 
 fn dump_boot_log() {
     let path = b"/State/boot.log\0";
@@ -168,11 +110,245 @@ fn dump_boot_log() {
     put_str("[init] boot.log dumped\n");
 }
 
+fn syscall1_raw(n: u64, a: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") n => r,
+            in("rdi") a,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    r
+}
+
+/// 首启镜像权限自修复。Windows 宿主打包（redoxfs-ar）无法表达执行位与
+/// 属主：所有文件落盘为 0644、uid/gid 全 0。这里以 root + /System 维护
+/// 令牌把 DAC 元数据修正到位（redoxfs 落盘持久）；幂等，重复执行无副作用。
+fn fixup_image_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &str, mode: u32| {
+        let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
+    };
+    // /System 写保护需要显式维护令牌。
+    syscall1_raw(libc::SYS_system_write as u64, 1);
+
+    // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
+    // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
+    for dir in ["/System/bin", "/Apps/system/coreutils"] {
+        chmod(dir, 0o755);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let mode = if matches!(name.as_ref(), "sudo" | "su") {
+                    0o4755
+                } else if p.is_dir() {
+                    0o755
+                } else {
+                    0o755
+                };
+                let _ = std::fs::set_permissions(&p, PermissionsExt::from_mode(mode));
+            }
+        }
+    }
+    // 库与配置：0644。账号敏感文件（shadow/gshadow）例外走 0400。
+    for dir in ["/System/lib", "/System/etc", "/Config/system", "/Config/accounts"] {
+        chmod(dir, 0o755);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let mode = if matches!(name.as_ref(), "shadow" | "gshadow") {
+                    0o400
+                } else {
+                    0o644
+                };
+                let _ = std::fs::set_permissions(entry.path(), PermissionsExt::from_mode(mode));
+            }
+        }
+    }
+    // 用户家目录：属主划给本人，0700。
+    let _ = unsafe { libc::chown(b"/Users/user1\0".as_ptr() as *const libc::c_char, 1000, 1000) };
+    chmod("/Users/user1", 0o700);
+    let _ = unsafe { libc::chown(b"/Users/root\0".as_ptr() as *const libc::c_char, 0, 0) };
+    chmod("/Users/root", 0o700);
+    // 临时目录保持全员可写（sticky）。
+    chmod("/State/temp", 0o1777);
+
+
+    syscall1_raw(libc::SYS_system_write as u64, 0);
+}
+
+/// 首启口令迁移：/Config/accounts/passwd 的字段 2 明文（旧镜像种子）
+/// 哈希进 /Config/accounts/shadow（$6$，经 libsystem crypt(3) sha-crypt
+/// 后端），passwd 字段 2 改 "x"。幂等：已迁移行不动；重复跑无副作用。
+/// 盐来自 libc::getrandom（12 字节映射 crypt(3) 盐字母表）。
+fn migrate_password_to_shadow() {
+    use std::os::unix::fs::PermissionsExt;
+    const PASSWD_PATH: &str = "/Config/accounts/passwd";
+    const SHADOW_PATH: &str = "/Config/accounts/shadow";
+    let passwd = match std::fs::read_to_string(PASSWD_PATH) {
+        Ok(v) => v,
+        Err(_) => return, // 无账号文件：无事可做
+    };
+    let mut sh_lines: Vec<String> = std::fs::read_to_string(SHADOW_PATH)
+        .unwrap_or_default()
+        .lines()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut pw_out: Vec<String> = Vec::new();
+    let mut pw_changed = false;
+    let mut sh_changed = false;
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() < 7 {
+            pw_out.push(line.to_string());
+            continue;
+        }
+        let (name, field2) = (f[0], f[1]);
+        let shadow_exists = sh_lines.iter().any(|l| l.split(':').next() == Some(name));
+        if field2 == "x" {
+            // 已迁移：shadow 缺行则补锁定行（防明文回迁窗口）。
+            if !shadow_exists {
+                sh_lines.push(format!("{name}:!:::::::"));
+                sh_changed = true;
+            }
+            pw_out.push(line.to_string());
+            continue;
+        }
+        // 该行需要迁移（明文 / '$' 哈希内联 / 锁定符）。
+        let entry = if field2.starts_with('$') {
+            format!("{name}:{field2}:::::::")
+        } else if field2 == "!" || field2 == "*" {
+            format!("{name}:{field2}:::::::")
+        } else if field2.is_empty() {
+            // 空口令拒绝化：锁定（fail-closed）。
+            format!("{name}:!:::::::")
+        } else {
+            match crypt_sha512(field2) {
+                Some(h) => format!("{name}:{h}:::::::"),
+                None => {
+                    put_str("[init] password migration: crypt failed, account locked\n");
+                    format!("{name}:!:::::::")
+                }
+            }
+        };
+        if shadow_exists {
+            // shadow 已有同名行：以 passwd 侧为准覆盖。
+            if let Some(slot) = sh_lines.iter_mut().find(|l| l.split(':').next() == Some(name)) {
+                if *slot != entry {
+                    *slot = entry;
+                    sh_changed = true;
+                }
+            }
+        } else {
+            sh_lines.push(entry);
+            sh_changed = true;
+        }
+        let mut parts: Vec<String> = line.split(':').map(|s| s.to_string()).collect();
+        parts[1] = "x".to_string(); // 仅字段 2 改写；同值的其他字段不受影响
+        pw_out.push(parts.join(":"));
+        pw_changed = true;
+    }
+
+    // 存量修复:此前先把 passwd 字段 2 改写成 "x" 落盘,之后才写 shadow
+    // ——shadow open 失败或写中途断掉时,明文口令已抹掉、账号永久无法
+    // 登录。现先写 shadow 并读回校验,全部成功才改写 passwd。
+    let mut shadow_ok = true;
+    if sh_changed {
+        let mut content = sh_lines.join("\n");
+        content.push('\n');
+        // 调试期：转储 shadow 首行前 40 字节（验证写入内容）
+        let head: String = content.chars().take(40).collect();
+        // O_CREAT 时即给终态模式 0400（root DAC 写豁免，security.rs allows）。
+        // 不走 create→write→path-chmod 流程：运行时创建的文件在 path-chmod
+        // 后 size 元数据被清零（redoxfs 事务一致性，内核侧待查，Phase 2 项）。
+        let cpath = b"/Config/accounts/shadow\0";
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr() as *const libc::c_char,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o400,
+            )
+        };
+        if fd >= 0 {
+            let bytes = content.as_bytes();
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let n = unsafe {
+                    libc::write(fd, bytes[off..].as_ptr() as *const libc::c_void, bytes.len() - off)
+                };
+                if n <= 0 {
+                    break;
+                }
+                off += n as usize;
+            }
+            unsafe { libc::close(fd) };
+            // 读回验证:写满且长度一致才视为成功——失败则不动 passwd,
+            // 下次启动重试迁移(明文仍在,账号可救)。
+            let expect = content.len() as u64;
+            let rb = std::fs::metadata(SHADOW_PATH).map(|m| m.len()).unwrap_or(u64::MAX);
+            shadow_ok = rb == expect;
+            if shadow_ok {
+                put_str("[init] password migration: shadow written (0400)\n");
+                put_str("[init] shadow head: ");
+                put_str(&head);
+                put_str("\n");
+                put_str("[init] shadow readback len: ");
+                put_u64(rb);
+                put_str("\n");
+            } else {
+                put_str("[init] password migration: shadow write incomplete, keeping passwd plaintext\n");
+            }
+        } else {
+            shadow_ok = false;
+            put_str("[init] password migration: shadow open failed, keeping passwd plaintext\n");
+        }
+    }
+    if pw_changed && shadow_ok {
+        let mut content = pw_out.join("\n");
+        content.push('\n');
+        if std::fs::write(PASSWD_PATH, content).is_ok() {
+            put_str("[init] password migration: passwd updated\n");
+        }
+    }
+}
+
+/// 生成盐 + 调 libsystem crypt(3) 做 $6$（SHA-512）哈希。失败返 None。
+fn crypt_sha512(pass: &str) -> Option<String> {
+    const SALT_CHARS: &[u8] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rnd = [0u8; 12];
+    let rc = unsafe { libc::getrandom(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len(), 0) };
+    if (rc as isize) < 0 {
+        return None;
+    }
+    let mut salt = String::with_capacity(12);
+    for &b in rnd.iter() {
+        salt.push(SALT_CHARS[(b % SALT_CHARS.len() as u8) as usize] as char);
+    }
+    let setting = format!("$6${salt}$");
+    let cpass = std::ffi::CString::new(pass).ok()?;
+    let csalt = std::ffi::CString::new(setting).ok()?;
+    let ret = unsafe { libc::crypt(cpass.as_ptr(), csalt.as_ptr()) };
+    if ret.is_null() {
+        return None;
+    }
+    let hash = unsafe { std::ffi::CStr::from_ptr(ret) }.to_string_lossy().into_owned();
+    Some(hash)
+}
+
 fn main() {
     put_str("[init] FormaOS init (PID 1)\n");
     load_environment();
+    fixup_image_permissions();
+    migrate_password_to_shadow();
 
-    // 拉起 SSM；SSM 随后接管服务编排。
+    // 拉起 sysmgr；sysmgr 随后接管服务编排。
     let mut ssm_pid = fork();
     if ssm_pid == 0 {
         if exec(b"/System/bin/sysmgr\0") < 0 {
@@ -185,12 +361,8 @@ fn main() {
     put_u64(ssm_pid as u64);
     put_str("\n");
 
-    let mut wlast = [0u64; WATCHDOG_SLOTS];
-    let mut wstall = [0u64; WATCHDOG_SLOTS];
-    let mut loops = 0u64;
-
     loop {
-        // 回收退出的子进程；SSM 退出则重启（SSM 自身崩溃由 init 兜底）。
+        // 回收退出的子进程；sysmgr 退出则重启（sysmgr 自身崩溃由 init 兜底）。
         let mut status = 0i32;
         let pid = waitpid_nohang(-1, &mut status);
         if pid == ssm_pid {
@@ -202,67 +374,9 @@ fn main() {
                 }
                 exit(127);
             }
-            put_str("[init] restarted ssm pid=");
+            put_str("[init] restarted sysmgr pid=");
             put_u64(ssm_pid as u64);
             put_str("\n");
-            for s in wstall.iter_mut() {
-                *s = 0;
-            }
-            for l in wlast.iter_mut() {
-                *l = 0;
-            }
-        }
-
-        // 看门狗轮询（每 ~5s 一轮）。
-        loops += 1;
-        if loops >= WDOG_CHECK_LOOPS {
-            loops = 0;
-            for i in 0..WATCHDOG_SERVICES.len() {
-                let name = WATCHDOG_SERVICES[i];
-                let (pid, state) = find_pid_by_name(name);
-                if pid <= 0 {
-                    continue; // 服务暂不在（如正在重启）
-                }
-                // activity now = "last scheduled tick", not runtime_ticks: light services
-                // (tty/sysmgr wake every 10ms) run less than one tick each time,
-                // runtime stalls forever and would be misjudged; any dispatch
-                // (even one instruction) advances last_sched, so only truly
-                // starved/stuck threads stop advancing.
-                let t = unsafe { libsystem::forma_api::forma_last_sched(pid as i32) };
-                // getprocs 返回的 state 是推导值：1=有可运行线程，2=全部线程阻塞。
-                // 全阻塞（login 等输入、sysmgr 睡在 nanosleep）不是僵死：
-                // 不推进 runtime 是正常的，重置计数避免误杀。
-                if state == 2 {
-                    wstall[i] = 0;
-                    wlast[i] = t;
-                    continue;
-                }
-                if wlast[i] != 0 && t == wlast[i] {
-                    wstall[i] += 1;
-                    if wstall[i] >= WDOG_STALL_MAX {
-                        // Root-critical services (sysmgr/tty) must not be SIGKILLed
-                        // until pty slots and child processes are reaped on owner
-                        // exit: killing sysmgr here caused a tty pty alloc -16 restart
-                        // storm, turning one heuristic misjudgement into total
-                        // unavailability. state/last_sched are kernel heuristics;
-                        // under tickless/SMP a briefly-unscheduled thread can be
-                        // misreported as state=1. Report only; a real sysmgr exit is
-                        // still restarted by the waitpid path above. Enable controlled
-                        // auto-recovery after pty owner-release and heartbeat exist.
-                        put_str("[init] watchdog: ");
-                        put_name(name);
-                        put_str(" appears stalled (pid=");
-                        put_u64(pid as u64);
-                        put_str(") - report only, not killing root service\n");
-                        wstall[i] = 0;
-                        wlast[i] = t;
-                        continue;
-                    }
-                } else {
-                    wstall[i] = 0;
-                }
-                wlast[i] = t;
-            }
         }
 
         let req = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };

@@ -240,9 +240,24 @@ unsafe fn svc_wait(base: *mut u8, target: u32, _spins: &mut u32) -> Result<(), E
         }
     }
     if done >= target {
+        // 竞态窗口:定时器已注册、线程已标 Blocked,但请求实际已完成。
+        // 存量修复:此前直接返回 Ok 继续运行——线程带着 Blocked 状态和
+        // 已挂的 1-tick 定时器跑;到期时 tick 把它置 Runnable 并入队
+        // last_cpu,下一次抢占 pick_next 再入队 → 同一 (pid,tid) 双份
+        // 队列项,另一核 steal 后两核同时执行同一线程(内核栈损坏)。
+        // 修复:撤销定时器 + 出队 + 恢复 Running 状态。
+        crate::timer::cancel_for(pid, tid);
+        crate::sched::rq_remove_all(pid, tid);
+        let mut procs = crate::process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                t.sleep_until = 0;
+                t.state = crate::process::ThreadState::Running;
+            }
+        }
+        drop(procs);
         return Ok(());
     }
-    // wait = rip-2 replay: rewind trapframe.rip to the syscall insn
     // then yield. On resume the scheduler restores the trapframe
     // (iret to userland rip-2), so the whole syscall is replayed.
     // v4 used yield_current + continue here, but activate_and_restore
@@ -252,7 +267,7 @@ unsafe fn svc_wait(base: *mut u8, target: u32, _spins: &mut u32) -> Result<(), E
     // number so trap_handler writes rax=nr and iret to rip-2; the
     // replayed syscall re-enters rpc with LAST_HEAD matching and
     // either reads the response or replays again until done/t/o.
-    crate::syscall::REPLAY_NR.store(_nr as u32, core::sync::atomic::Ordering::Relaxed);
+    crate::syscall::set_replay_nr(_nr as u32);
     // Only the idle wakeup path (runqueue empty, no switch) reaches
     // here: rip is already rewound, so return EIO immediately and let
     // the call chain unwind to trap_handler which iret to rip-2.

@@ -28,7 +28,7 @@
 
 use super::{
     block_and_restart_syscall, check_user_ptr, copy_from_user, copy_to_user, copy_user_str, current_proc_slot,
-    EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSYS, EPERM,
+    EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSYS, EPERM, EMSGSIZE,
 };
 use crate::{ipc_namespace, ipc_port, ipc_shm, ipc_signal, process, sched};
 use process::{CapEntry, CapObject, CAP_DUP, CAP_MAP, CAP_READ, CAP_TRANSFER, CAP_WRITE};
@@ -38,12 +38,27 @@ use process::{CapEntry, CapObject, CAP_DUP, CAP_MAP, CAP_READ, CAP_TRANSFER, CAP
 // -----------------------------------------------------------------------
 
 pub(super) fn alloc_cap(slot: usize) -> Option<usize> {
+    // 存量修复:返回空位但不占位——addref 与 set_cap_entry 之间有让点时,
+    // 两线程并发 cap_clone/lookup 会拿到同一个 cap 号(后者覆盖前者)。
+    // 现以保留位(reserved)原子占位:is_free 槽先置 RESERVED,fill_cap
+    // 再写入真对象。CapEntry 无 reserved 态 → 用 fd_entry 同款思路:在
+    // 返回前即写入一个"占位但不完整"的条目由调用方 set_cap_entry 覆盖。
+    // 由于 set_cap_entry 与本函数同持表锁、中间让点在 addref 处,占位
+    // 语义用 rights=0 的有效条目表示(reserved 权限位不存在,0 权限即
+    // 不可用),调用方随后覆盖。
     let mut procs = process::table_locked();
     if let Some(i) = procs[slot].caps.iter().position(|e| e.is_free()) {
+        procs[slot].caps[i] = CapEntry {
+            object: process::CapObject::None,
+            rights: 0,
+        };
         return Some(i);
     }
     procs[slot].caps.try_reserve(1).ok()?;
-    procs[slot].caps.push(CapEntry::free());
+    procs[slot].caps.push(CapEntry {
+        object: process::CapObject::None,
+        rights: 0,
+    });
     Some(procs[slot].caps.len() - 1)
 }
 
@@ -118,8 +133,13 @@ pub(super) fn sys_port_send(
     if entry.rights & CAP_WRITE == 0 {
         return EPERM;
     }
-    let mut buf = [0u8; 256];
-    let n = (msg_len as usize).min(256);
+    let mut buf = [0u8; 4096];
+    // 超长消息拒发(存量修复:此前静默截断到 4096 且报成功,接收方按短
+    // 消息解析 → 协议层数据损坏;PORT_MSG_MAX 检查因截短永不触发)。
+    if msg_len as usize > crate::ipc_port::PORT_MSG_MAX {
+        return EMSGSIZE;
+    }
+    let n = msg_len as usize;
     if n > 0 && copy_from_user(msg_ptr, &mut buf[..n]).is_err() {
         return EFAULT;
     }
@@ -161,6 +181,21 @@ pub(super) fn sys_port_send(
 // -----------------------------------------------------------------------
 // 322 — port_recv (blocking)
 // -----------------------------------------------------------------------
+/// 双检命中后恢复当前线程的调度状态(此前标记为 Blocked 以等待 port 唤醒)。
+fn unblock_port_recv_waiter(pid: u32) {
+    let cur_tid = crate::sched::current_tid();
+    let mut procs = process::table_locked();
+    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+            if t.state == process::ThreadState::Blocked {
+                t.ipc_wait_kind = 0;
+                t.ipc_wait_id = 0;
+                t.state = process::ThreadState::Runnable;
+            }
+        }
+    }
+}
+
 pub(super) fn sys_port_recv(
     cap_fd: u32,
     msg_ptr: u64,
@@ -216,29 +251,51 @@ pub(super) fn sys_port_recv(
             let pid = sched::current_pid();
             let mut procs = process::table_locked();
             if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                if let Some(t) = p.threads.first_mut() {
+                let cur_tid = crate::sched::current_tid();
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                     t.ipc_wait_kind = 2;
                     t.ipc_wait_id = port_id;
+                    t.ipc_block_tick = crate::time::ticks();
                     t.state = process::ThreadState::Blocked;
                 }
             }
             drop(procs);
-            if let Some(msg) = ipc_port::port_dequeue(port_id) {
-            // 双检：消除「dequeue(None) 之后、设 Blocked 之前」消息已入队??            // wake_port_waiters 已跑过的竞态——此时直接消费消息并恢复线程状态 ?
-                crate::idt::serial_hex_line("[R] dbl-hit pid=", pid as u64);
+            if let Some(mut msg) = ipc_port::port_dequeue(port_id) {
+                // 双检：消除「dequeue(None) 之后、设 Blocked 之前」消息已入队、
+                // wake_port_waiters 已跑过的竞态——此时直接消费消息并恢复线程状态。
+                // 存量修复:此前的双检分支只拷 data,随附 caps 被 PortMessage
+                // Drop 释放 addref,接收方永远拿不到能力。现按 carried 路径
+                // 同样语义交付;容量/资源不足时原样放回队首。
+                let count = msg.caps.len();
+                if count > caps_len as usize {
+                    ipc_port::port_requeue_front(port_id, msg);
+                    unblock_port_recv_waiter(pid);
+                    return EINVAL;
+                }
+                let mut slots = alloc::vec::Vec::new();
+                if slots.try_reserve(count).is_err() {
+                    ipc_port::port_requeue_front(port_id, msg);
+                    unblock_port_recv_waiter(pid);
+                    return ENOMEM;
+                }
+                for _ in 0..count {
+                    let Some(new_cap) = alloc_cap(slot) else {
+                        ipc_port::port_requeue_front(port_id, msg);
+                        unblock_port_recv_waiter(pid);
+                        return ENOMEM;
+                    };
+                    slots.push(new_cap);
+                }
                 let n = msg.data.len().min(msg_len as usize);
                 if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
-                let mut procs = process::table_locked();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                    if let Some(t) = p.threads.first_mut() {
-                        if t.state == process::ThreadState::Blocked {
-                            t.ipc_wait_kind = 0;
-                            t.ipc_wait_id = 0;
-                            t.state = process::ThreadState::Runnable;
-                        }
-                    }
+                let caps = core::mem::take(&mut msg.caps);
+                let mut output = [0u8; 32];
+                for ((new_cap, attached), bytes) in slots.into_iter().zip(caps).zip(output.chunks_exact_mut(4)) {
+                    set_cap_entry(slot, new_cap, attached);
+                    bytes.copy_from_slice(&(new_cap as u32).to_le_bytes());
                 }
-                drop(procs);
+                if count > 0 { let _ = copy_to_user(caps_ptr, &output[..count * 4]); }
+                unblock_port_recv_waiter(pid);
                 return n as i32;
             }
             block_and_restart_syscall()
@@ -287,9 +344,11 @@ pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {
     let pid = sched::current_pid();
     let mut procs = process::table_locked();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.first_mut() {
+        let cur_tid = crate::sched::current_tid();
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
             t.ipc_wait_kind = 3;
             t.ipc_wait_id = port_id;
+            t.ipc_block_tick = crate::time::ticks();
             t.state = process::ThreadState::Blocked;
         }
     }
@@ -355,9 +414,11 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
     let pid = sched::current_pid();
     let mut procs = process::table_locked();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.first_mut() {
+        let cur_tid = crate::sched::current_tid();
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
             t.ipc_wait_kind = 1;
             t.ipc_wait_id = sig_id;
+            t.ipc_block_tick = crate::time::ticks();
             t.state = process::ThreadState::Blocked;
         }
     }
@@ -366,7 +427,8 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
     // 双检：消除 ??wake_signal_waiters 的竞态（??port_recv） ??
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.first_mut() {
+            let cur_tid = crate::sched::current_tid();
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                 if t.state == process::ThreadState::Blocked {
                     t.ipc_wait_kind = 0;
                     t.ipc_wait_id = 0;
@@ -575,7 +637,13 @@ pub(super) fn sys_ns_lookup_in(ns_cap: u32, name_ptr: u64, out_ptr: u64) -> i32 
     ipc_port::port_send_addref(port_id);
     let cap = match alloc_cap(slot) { Some(cap) => cap, None => { ipc_port::port_close_send(port_id); return -12; } };
     set_cap_entry(slot, cap, CapEntry { object: CapObject::PortSend(port_id), rights: CAP_WRITE | CAP_TRANSFER | CAP_DUP });
-    if copy_to_user(out_ptr, &(cap as u32).to_le_bytes()).is_err() { return EFAULT; }
+    if copy_to_user(out_ptr, &(cap as u32).to_le_bytes()).is_err() {
+        // 存量修复:失败路径归还 send 引用(此前泄漏,send_refs>0 使端口
+        // 永释放不了)。
+        set_cap_entry(slot, cap, CapEntry::free());
+        ipc_port::port_close_send(port_id);
+        return EFAULT;
+    }
     cap as i32
 }
 
@@ -608,6 +676,7 @@ pub(super) fn sys_ns_lookup(name_ptr: u64, out_cap_ptr: u64) -> i32 {
     if out_cap_ptr != 0 {
         if copy_to_user(out_cap_ptr, &(new_cap as u32).to_le_bytes()).is_err() {
             set_cap_entry(slot, new_cap, CapEntry::free());
+            ipc_port::port_close_send(port_id);
             return EFAULT;
         }
     }
@@ -654,10 +723,9 @@ pub(super) fn sys_cap_close(cap_fd: u32) -> i32 {
     }
     match &entry.object {
         CapObject::PortSend(id) => ipc_port::port_close_send(*id),
-        CapObject::PortRecv(id) => {
-            ipc_port::port_close_recv(*id);
-            ipc_port::port_close_send(*id);
-        }
+        // 每个端口 cap 只关自己的一面(存量修复:cap_clone 只 addref 单面,
+        // 双面 close 会把 send_refs 下溢,端口永释放不了)。
+        CapObject::PortRecv(id) => ipc_port::port_close_recv(*id),
         CapObject::Signal(id) => ipc_signal::signal_close(*id),
         CapObject::ShmRegion(id) => ipc_shm::shm_close(*id),
         CapObject::Namespace(id) => ipc_namespace::ns_close(*id),
@@ -694,7 +762,18 @@ pub(super) fn sys_cap_clone_rights(cap_fd: u32, requested_rights: u32) -> i32 {
     }
     let new_cap = match alloc_cap(slot) {
         Some(c) => c,
-        None => return -12,
+        None => {
+            // 存量修复:OOM 路径归还刚 addref 的引用。
+            match &entry.object {
+                CapObject::PortSend(id) => ipc_port::port_close_send(*id),
+                CapObject::PortRecv(id) => ipc_port::port_close_recv(*id),
+                CapObject::Signal(id) => ipc_signal::signal_close(*id),
+                CapObject::ShmRegion(id) => ipc_shm::shm_close(*id),
+                CapObject::Namespace(id) => ipc_namespace::ns_close(*id),
+                _ => {}
+            }
+            return -12;
+        }
     };
     set_cap_entry(slot, new_cap, CapEntry { object: entry.object, rights: entry.rights & requested_rights });
     new_cap as i32

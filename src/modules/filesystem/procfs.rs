@@ -27,22 +27,35 @@ pub const PID_ENTRIES: [&str; 3] = ["status", "environ", "cwd"];
 pub const MOUNT: &str = "/State/proc";
 /// 兼容挂载点：/proc（保留给依赖旧路径的工具与测试）。
 const LEGACY_MOUNT: &str = "/proc";
+/// 安全挂载点：DAC 审计日志（/State/security/dac）。
+pub const SEC_MOUNT: &str = "/State/security";
+/// 审计日志文件。
+const SEC_DAC: &str = "/State/security/dac";
 
-/// 判断绝对路径是否属于 procfs（"/State/proc" 或兼容别名 "/proc"）。
+/// 判断绝对路径是否属于 procfs（"/State/proc"、兼容别名 "/proc"、
+/// 或安全挂载点 "/State/security"）。
 pub fn is_procfs(abs: &str) -> bool {
-    abs == MOUNT || abs.starts_with("/State/proc/") || abs == LEGACY_MOUNT || abs.starts_with("/proc/")
+    abs == MOUNT
+        || abs.starts_with("/State/proc/")
+        || abs == LEGACY_MOUNT
+        || abs.starts_with("/proc/")
+        || abs == SEC_MOUNT
+        || abs.starts_with("/State/security/")
 }
 
 /// procfs 路径是否为目录（只有挂载点本身是目录）。
 /// procfs 路径是否为目录（挂载点本身，或任一存活进程的 pid 子目录）。
 pub fn is_dir(abs: &str) -> bool {
-    abs == MOUNT || abs == LEGACY_MOUNT || pid_dir(abs).is_some()
+    abs == MOUNT || abs == LEGACY_MOUNT || abs == SEC_MOUNT || pid_dir(abs).is_some()
 }
 
 /// procfs 路径是否存在。
 /// procfs 路径是否存在。
 pub fn exists(abs: &str) -> bool {
     if is_dir(abs) {
+        return true;
+    }
+    if abs == SEC_DAC {
         return true;
     }
     if pid_file(abs).is_some() {
@@ -166,6 +179,10 @@ impl<'a> Buf<'a> {
 /// 未知路径返回 0。
 pub fn generate(abs: &str, out: &mut [u8]) -> usize {
     let mut b = Buf::new(out);
+    if abs == SEC_DAC {
+        gen_dac(&mut b);
+        return b.len;
+    }
     if let Some((pid, file)) = pid_file(abs) {
         match file {
             "environ" => gen_environ(pid, &mut b),
@@ -218,7 +235,31 @@ fn gen_cpuinfo(b: &mut Buf) {
     if feat_sse {
         b.put(b" sse");
     }
+    if crate::fpu::xsave_enabled() {
+        b.put(b" xsave avx");
+        if crate::fpu::xsave_mask() & (1 << 5) != 0 {
+            b.put(b" avx512f");
+        }
+    }
     b.put(b"\n");
+    if crate::fpu::xsave_enabled() {
+        // XCR0 掩码与 XSAVE 区域大小:验证 AVX 状态保存范围。
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let m = crate::fpu::xsave_mask();
+        b.put(b"xcr0\t\t: 0x");
+        let mut started = false;
+        for i in (0..16usize).rev() {
+            let shift = i * 4;
+            let nib = ((m >> shift) & 0xF) as usize;
+            if nib != 0 || started || shift == 0 {
+                b.put(&[HEX[nib]]);
+                started = true;
+            }
+        }
+        b.put(b"\nxsave_area\t: ");
+        b.put_u32(crate::fpu::xsave_area_size());
+        b.put(b" bytes\n");
+    }
 }
 
 fn gen_process(b: &mut Buf) {
@@ -327,6 +368,37 @@ fn gen_cwd(pid: u32, b: &mut Buf) {
     }
 }
 
+/// /State/security/dac — DAC 审计环导出（最旧→最新）。
+/// 格式：`pid=42 euid=1000 op=open obj=/etc/shadow -> EACCES`。
+fn gen_dac(b: &mut Buf) {
+    let (total, dropped) = crate::audit::stats();
+    b.put(b"# dac audit total=");
+    b.put_u64(total);
+    b.put(b" dropped=");
+    b.put_u64(dropped);
+    b.put(b"\n");
+    crate::audit::snapshot(|e| {
+        b.put(b"pid=");
+        b.put_u32(e.pid);
+        b.put(b" euid=");
+        b.put_u32(e.euid);
+        b.put(b" op=");
+        let op_end = e.op.iter().position(|&c| c == 0).unwrap_or(e.op.len());
+        b.put(&e.op[..op_end]);
+        b.put(b" obj=");
+        let obj_end = e.obj.iter().position(|&c| c == 0).unwrap_or(e.obj.len());
+        b.put(&e.obj[..obj_end]);
+        b.put(b" -> ");
+        if e.granted {
+            b.put(b"OK");
+        } else {
+            let en_end = e.errno.iter().position(|&c| c == 0).unwrap_or(e.errno.len());
+            b.put(&e.errno[..en_end]);
+        }
+        b.put(b"\n");
+    });
+}
+
 fn gen_rtc(b: &mut Buf) {
     let dt = crate::time::DateTime::read();
     // "YYYY-MM-DD HH:MM:SS\n"
@@ -356,6 +428,9 @@ fn gen_rtc(b: &mut Buf) {
 pub fn list_dir(abs: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
     if let Some(pid) = pid_dir(abs) {
         return list_pid_dir(pid, start, out);
+    }
+    if abs == SEC_MOUNT {
+        return list_static(&["dac"], start, out);
     }
     let mut written = 0usize;
     let mut emitted = 0usize;
@@ -415,9 +490,14 @@ pub fn list_dir(abs: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
 
 /// pid 目录列举（/State/proc/<pid>/ 下的条目）。
 fn list_pid_dir(_pid: u32, start: usize, out: &mut [u8]) -> (usize, usize) {
+    list_static(&PID_ENTRIES, start, out)
+}
+
+/// 静态条目列表输出（"name\n"，跳过前 start 项）。
+fn list_static(entries: &[&str], start: usize, out: &mut [u8]) -> (usize, usize) {
     let mut written = 0usize;
     let mut emitted = 0usize;
-    for (i, name) in PID_ENTRIES.iter().enumerate() {
+    for (i, name) in entries.iter().enumerate() {
         if i < start {
             continue;
         }

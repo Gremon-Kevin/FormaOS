@@ -1,9 +1,17 @@
 //! Minimal discretionary-access-control primitives.
+//!
+//! Identity is the classic Unix triplet (ruid/euid/suid + rgid/egid/sgid)
+//! plus a supplementary-group list; the rule set follows POSIX.1-2017.
+//! Device and SHM objects stay creator-full-power by design -- file DAC
+//! governs persistent objects only.
 
 pub const ROOT_UID: u32 = 0;
 pub const ROOT_GID: u16 = 0;
 pub const USER_UID: u32 = 1000;
 pub const USER_GID: u16 = 1000;
+
+/// NGROUPS_MAX: fixed-size supplementary-group slots inside `Credentials`.
+pub const NGROUPS_MAX: usize = 16;
 
 pub const S_IRUSR: u16 = 0o400;
 pub const S_IWUSR: u16 = 0o200;
@@ -15,10 +23,22 @@ pub const S_IROTH: u16 = 0o004;
 pub const S_IWOTH: u16 = 0o002;
 pub const S_IXOTH: u16 = 0o001;
 
+/// Setuid/setgid/sticky mode bits (upper permissions beyond rwx).
+pub const S_ISUID: u16 = 0o4000;
+pub const S_ISGID: u16 = 0o2000;
+pub const S_ISVTX: u16 = 0o1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Credentials {
-    pub uid: u32,
-    pub gid: u16,
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub rgid: u16,
+    pub egid: u16,
+    pub sgid: u16,
+    /// Supplementary groups; slot value 0 is unused (gid 0 never needs a
+    /// supplementary entry: euid==0 already grants everything).
+    pub groups: [u16; NGROUPS_MAX],
     pub umask: u16,
     /// Explicit maintenance capability required to modify `/System`.
     pub system_write: bool,
@@ -27,25 +47,235 @@ pub struct Credentials {
 impl Credentials {
     pub const fn root() -> Self {
         Self {
-            uid: ROOT_UID,
-            gid: ROOT_GID,
+            ruid: ROOT_UID,
+            euid: ROOT_UID,
+            suid: ROOT_UID,
+            rgid: ROOT_GID,
+            egid: ROOT_GID,
+            sgid: ROOT_GID,
+            groups: [0; NGROUPS_MAX],
             umask: 0o022,
             system_write: false,
         }
     }
     pub const fn user() -> Self {
         Self {
-            uid: USER_UID,
-            gid: USER_GID,
+            ruid: USER_UID,
+            euid: USER_UID,
+            suid: USER_UID,
+            rgid: USER_GID,
+            egid: USER_GID,
+            sgid: USER_GID,
+            groups: [0; NGROUPS_MAX],
             umask: 0o022,
             system_write: false,
         }
     }
+    /// Privilege question is always answered by the effective UID.
     pub const fn is_root(self) -> bool {
-        self.uid == ROOT_UID
+        self.euid == ROOT_UID
     }
     pub const fn can_write_system(self) -> bool {
         self.is_root() && self.system_write
+    }
+    /// Supplementary-group membership: effective gid or any occupied slot.
+    pub const fn in_group(self, gid: u16) -> bool {
+        if self.egid == gid {
+            return true;
+        }
+        let mut i = 0;
+        while i < NGROUPS_MAX {
+            if self.groups[i] == gid && gid != 0 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    /// Install an identity wholesale (exec of a non-setuid image keeps the
+    /// triplet; login-style transitions replace it).
+    pub fn set_identity(&mut self, uid: u32, gid: u16) {
+        self.ruid = uid;
+        self.euid = uid;
+        self.suid = uid;
+        self.rgid = gid;
+        self.egid = gid;
+        self.sgid = gid;
+        self.groups = [0; NGROUPS_MAX];
+    }
+
+    // ------------------------------------------------------------------
+    // setuid-family semantics (POSIX.1-2017 rule set).
+    //
+    // All return false (caller maps to EPERM) when the transition is not
+    // permitted; a permitted transition is applied in place.
+    // ------------------------------------------------------------------
+
+    /// setuid(2): privileged sets all three; unprivileged may only move the
+    /// effective uid to the real or saved uid.
+    pub fn setuid(&mut self, uid: u32) -> bool {
+        if self.is_root() {
+            self.ruid = uid;
+            self.euid = uid;
+            self.suid = uid;
+            true
+        } else if uid == self.ruid || uid == self.suid {
+            self.euid = uid;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// setgid(2): privileged sets all three; unprivileged may only move the
+    /// effective gid to the real or saved gid.
+    pub fn setgid(&mut self, gid: u16) -> bool {
+        if self.is_root() {
+            self.rgid = gid;
+            self.egid = gid;
+            self.sgid = gid;
+            true
+        } else if gid == self.rgid || gid == self.sgid {
+            self.egid = gid;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// seteuid(2): privileged sets effective; unprivileged may only move the
+    /// effective uid within {ruid, suid}.
+    pub fn seteuid(&mut self, uid: u32) -> bool {
+        if self.is_root() {
+            self.euid = uid;
+            true
+        } else if uid == self.ruid || uid == self.suid {
+            self.euid = uid;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// setegid(2): symmetric to seteuid.
+    pub fn setegid(&mut self, gid: u16) -> bool {
+        if self.is_root() {
+            self.egid = gid;
+            true
+        } else if gid == self.rgid || gid == self.sgid {
+            self.egid = gid;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// setreuid(2).  `None` means "leave unchanged" (the -1 argument).
+    /// Privileged: arbitrary values, saved uid untouched.
+    /// Unprivileged: each new value must come from {ruid, euid, suid}; when
+    /// the effective uid changes, the saved uid follows the new effective
+    /// (the classic swap-then-restore pattern stays available).
+    pub fn setreuid(&mut self, ruid: Option<u32>, euid: Option<u32>) -> bool {
+        let old_r = self.ruid;
+        let old_e = self.euid;
+        let new_r = ruid.unwrap_or(old_r);
+        let new_e = euid.unwrap_or(old_e);
+        let in_set = |v: u32| v == old_r || v == old_e || v == self.suid;
+        if !self.is_root() && (!in_set(new_r) || !in_set(new_e)) {
+            return false;
+        }
+        if self.is_root() {
+            self.ruid = new_r;
+            self.euid = new_e;
+        } else {
+            self.ruid = new_r;
+            if new_e != old_e {
+                self.euid = new_e;
+                self.suid = new_e;
+            }
+        }
+        true
+    }
+
+    /// setregid(2): symmetric to setreuid.
+    pub fn setregid(&mut self, rgid: Option<u16>, egid: Option<u16>) -> bool {
+        let old_r = self.rgid;
+        let old_e = self.egid;
+        let new_r = rgid.unwrap_or(old_r);
+        let new_e = egid.unwrap_or(old_e);
+        let in_set = |v: u16| v == old_r || v == old_e || v == self.sgid;
+        if !self.is_root() && (!in_set(new_r) || !in_set(new_e)) {
+            return false;
+        }
+        if self.is_root() {
+            self.rgid = new_r;
+            self.egid = new_e;
+        } else {
+            self.rgid = new_r;
+            if new_e != old_e {
+                self.egid = new_e;
+                self.sgid = new_e;
+            }
+        }
+        true
+    }
+
+    /// setresuid(2).  `None` means "leave unchanged" (-1).
+    /// Privileged: arbitrary.  Unprivileged: every requested value must be
+    /// one of the current {r, e, s}.
+    pub fn setresuid(
+        &mut self,
+        ruid: Option<u32>,
+        euid: Option<u32>,
+        suid: Option<u32>,
+    ) -> bool {
+        if !self.is_root() {
+            let ok = |v: Option<u32>| match v {
+                None => true,
+                Some(v) => v == self.ruid || v == self.euid || v == self.suid,
+            };
+            if !ok(ruid) || !ok(euid) || !ok(suid) {
+                return false;
+            }
+        }
+        if let Some(v) = ruid {
+            self.ruid = v;
+        }
+        if let Some(v) = euid {
+            self.euid = v;
+        }
+        if let Some(v) = suid {
+            self.suid = v;
+        }
+        true
+    }
+
+    /// setresgid(2): symmetric to setresuid.
+    pub fn setresgid(
+        &mut self,
+        rgid: Option<u16>,
+        egid: Option<u16>,
+        sgid: Option<u16>,
+    ) -> bool {
+        if !self.is_root() {
+            let ok = |v: Option<u16>| match v {
+                None => true,
+                Some(v) => v == self.rgid || v == self.egid || v == self.sgid,
+            };
+            if !ok(rgid) || !ok(egid) || !ok(sgid) {
+                return false;
+            }
+        }
+        if let Some(v) = rgid {
+            self.rgid = v;
+        }
+        if let Some(v) = egid {
+            self.egid = v;
+        }
+        if let Some(v) = sgid {
+            self.sgid = v;
+        }
+        true
     }
 }
 
@@ -56,6 +286,8 @@ pub enum Access {
     Execute,
 }
 
+/// Discretionary check: owner by euid, group by egid or supplementary
+/// membership, then the other bits.  Root bypasses file DAC entirely.
 pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Access) -> bool {
     if creds.is_root() {
         return true;
@@ -65,9 +297,9 @@ pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Acc
         Access::Write => (S_IWUSR, S_IWGRP, S_IWOTH),
         Access::Execute => (S_IXUSR, S_IXGRP, S_IXOTH),
     };
-    let bit = if creds.uid == owner {
+    let bit = if creds.euid == owner {
         owner_bit
-    } else if creds.gid == group {
+    } else if creds.in_group(group) {
         group_bit
     } else {
         other_bit

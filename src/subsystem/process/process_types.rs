@@ -135,18 +135,21 @@ impl Context {
 }
 
 // -----------------------------------------------------------------------
-// 512-byte FXSAVE region (SSE/x87 state).  Must be 16-byte aligned.
-// We embed it directly in Thread so no extra allocation is needed.
+// XSAVE 保存区(x87+SSE+AVX/AVX-512,按 XCR0 掩码)。必须 64 字节对齐
+// (XSAVE 要求;FXSAVE 只要 16)。我们把它直接内嵌进 Thread,无需额外分配。
+// CPU 无 XSAVE 时 sched 回退 FXSAVE 路径,仍写这个缓冲区的前 512 字节。
 // -----------------------------------------------------------------------
 #[derive(Clone, Copy)]
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 pub struct FpuState {
-    pub bytes: [u8; 512],
+    pub bytes: [u8; crate::fpu::FPU_STATE_MAX],
 }
 
 impl FpuState {
     pub const fn zero() -> Self {
-        FpuState { bytes: [0u8; 512] }
+        FpuState {
+            bytes: [0u8; crate::fpu::FPU_STATE_MAX],
+        }
     }
 }
 
@@ -249,7 +252,8 @@ pub struct Thread {
     /// Dynamic-loader read-side epoch; zero means quiescent.
     pub rtld_epoch: u64,
     pub exit_code: i32,
-    /// Saved FPU/SSE state (FXSAVE format, 512 bytes, 16-byte aligned).
+    /// Saved FPU/SSE/AVX state (XSAVE format, 64-byte aligned; legacy
+    /// FXSAVE path uses the first 512 bytes when XSAVE is unavailable).
     /// Only valid when fpu_valid == true.
     pub fpu_state: FpuState,
     /// Whether fpu_state holds a meaningful saved context.
@@ -257,6 +261,9 @@ pub struct Thread {
     pub fpu_valid: bool,
     pub ipc_wait_kind: u8,
     pub ipc_wait_id: u32,
+    /// 阻塞时刻（time::ticks()），用于 IPC 唤醒时计算等待时长，
+    /// 给短等待线程临时优先级提升（prio_boost）。0 = 未在 IPC 等待。
+    pub ipc_block_tick: u64,
     /// Scheduling priority, 0 (lowest) ..= 255 (highest). 128 is the default
     /// interactive band. Band layout documented in docs/CONCURRENCY.md.
     pub priority: u8,
@@ -265,6 +272,19 @@ pub struct Thread {
     /// 2=SCHED_RR（同优先级按 QUANTUM 时间片轮转）。由
     /// sys_sched_setscheduler 设置；tick 抢占逻辑按此区分。
     pub sched_class: u8,
+    // ----------------------------------------------------------------
+    // SCHED_DEADLINE (class 3) 独有字段。deadline_active=false 时忽略。
+    // ----------------------------------------------------------------
+    /// 绝对截止时间（纳秒，time::now_ns 基准）。
+    pub deadline_ns: u64,
+    /// 本周期所需 CPU 时间预算（纳秒，剩余值，消耗递减）。
+    pub runtime_budget_ns: u64,
+    /// 原始预算值（period 到期重置时用）。
+    pub budget_orig_ns: u64,
+    /// 周期长度（纳秒）。period 到期时重置 budget + deadline。
+    pub period_ns: u64,
+    /// 是否激活 DEADLINE 调度（true=参与 band 7 deadline 排序）。
+    pub deadline_active: bool,
     /// Priority-inheritance boost: while this thread holds a Mutex that a
     /// higher-priority thread is waiting on, `prio_boost` raises its
     /// effective scheduling priority (`priority + prio_boost`, saturating)
@@ -321,8 +341,14 @@ impl Thread {
             fpu_valid: false,
             ipc_wait_kind: 0,
             ipc_wait_id: 0,
+            ipc_block_tick: 0,
             priority: 128,
             sched_class: 0,
+            deadline_ns: 0,
+            runtime_budget_ns: 0,
+            budget_orig_ns: 0,
+            period_ns: 0,
+            deadline_active: false,
             prio_boost: 0,
             pi_waiting_on: None,
             last_cpu: 0,
@@ -622,6 +648,6 @@ impl CapEntry {
         }
     }
     pub fn is_free(&self) -> bool {
-        self.object == CapObject::None
+        self.object == CapObject::None && self.rights == 0
     }
 }

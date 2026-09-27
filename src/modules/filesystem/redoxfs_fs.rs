@@ -511,7 +511,17 @@ impl VfsFileSystem for RedoxFs {
             // Path lookup is also used for POSIX existence checks.  Preserve
             // the not-found distinction; collapsing it to EIO prevents
             // touch/open(O_CREAT) from ever reaching the create path.
-            let node = fs.tx(|tx| resolve(tx, path)).map_err(|_| FsError::NotFound)?;
+            let node = match fs.tx(|tx| resolve(tx, path)) {
+                Ok(n) => n,
+                Err(e) => {
+                    // 调试：fork 子进程路径解析失败定位（正式版移除）
+                    crate::println!(
+                        "[dbg] redoxfs lookup fail path={} err={}",
+                        path, e
+                    );
+                    return Err(FsError::NotFound);
+                }
+            };
             let data = node.data();
             let kind = if data.is_dir() {
                 InodeKind::Directory
@@ -555,15 +565,17 @@ impl VfsFileSystem for RedoxFs {
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let node = resolve(tx, path)?;
                 if node.data().is_dir() {
                     return Err(sys_error(FsError::IsDir));
                 }
                 invalidate_file_cache_node(node.id() as u64);
-                let n = tx.write_node(node.ptr(), offset, data, 0, 0)?;
-                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
-                tx.sync_tree(node)?;
-                Ok(n)
+                // mtime 经 write_node 的自带参数在它内部那份 node 副本上生效：
+                // 此处绝不能再对外层 resolve 出的副本 set_mtime+sync_tree ——
+                // write_node 内部会重新 read_tree 并独立 sync，外层再 sync 一份
+                // 陈旧副本会把 size/mtime 回写成写之前的值（运行时新建文件
+                // size=0、缩短重写残留旧尾巴）。
+                tx.write_node(node.ptr(), offset, data, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
         })
@@ -572,12 +584,11 @@ impl VfsFileSystem for RedoxFs {
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let node = resolve(tx, path)?;
                 invalidate_file_cache_node(node.id() as u64);
-                let n = tx.write_node(node.ptr(), node.data().size(), data, 0, 0)?;
-                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
-                tx.sync_tree(node)?;
-                Ok(n)
+                let size = node.data().size();
+                // 同 write_at：mtime 走 write_node 参数，不做外层二次 sync。
+                tx.write_node(node.ptr(), size, data, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
         })
@@ -586,12 +597,11 @@ impl VfsFileSystem for RedoxFs {
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
         with_fs(|fs| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let node = resolve(tx, path)?;
                 invalidate_file_cache_node(node.id() as u64);
-                tx.truncate_node(node.ptr(), len, 0, 0)?;
-                node.data_mut().set_mtime(crate::time::realtime_secs(), 0);
-                tx.sync_tree(node)?;
-                Ok(())
+                // 同 write_at：truncate_node 内部独立 read+sync，外层二次
+                // sync 会把 truncate 前的 size 写回去。
+                tx.truncate_node(node.ptr(), len, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
         })

@@ -77,6 +77,8 @@ mod percpu;
 mod pmm;
 #[path = "core/arch/smp.rs"]
 mod smp;
+#[path = "core/arch/fpu.rs"]
+mod fpu;
 #[path = "core/dmesg.rs"]
 mod dmesg;
 #[path = "core/err.rs"]
@@ -144,6 +146,8 @@ mod redoxfs_fs;
 mod sched;
 #[path = "subsystem/security.rs"]
 mod security;
+#[path = "subsystem/audit.rs"]
+mod audit;
 #[path = "subsystem/syscall/syscall.rs"]
 mod syscall;
 #[path = "subsystem/vfs/vfs.rs"]
@@ -277,6 +281,9 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     gdt::init();
     percpu::init_bsp();
     enable_user_sse();
+    // XSAVE/XCR0:启用 AVX/AVX-512 状态保存(每核 per-CPU;AP 在 ap_main
+    // 调用同一函数)。必须发生在首个用户线程调度前,否则用户态 AVX 指令 #UD。
+    fpu::init_fpu_xsave();
     vmm::enable_pcid();
     vmm::enable_smep();
     vmm::enable_nxe();

@@ -68,8 +68,6 @@ fn cap_retain(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_addref(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_addref(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_addref(*id),
-        CapObject::PortRecv(id) => port_recv_addref(*id as u32),
-        CapObject::PortSend(id) => port_send_addref(*id as u32),
         _ => {}
     }
 }
@@ -81,8 +79,6 @@ fn cap_release(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_close(*id),
-        CapObject::PortRecv(id) => port_close_recv(*id as u32),
-        CapObject::PortSend(id) => port_close_send(*id as u32),
         _ => {}
     }
 }
@@ -122,6 +118,11 @@ pub struct Port {
     pub send_refs: AtomicU32,
     pub recv_refs: AtomicU32,
     pub used: bool,
+    /// 自动模式：创建时默认 true，port_setopt 显式切换后关闭。
+    /// 自动模式下 port_enqueue 根据使用模式自动在 Message/Stream 间切换。
+    pub auto_mode: bool,
+    /// 连续无 caps send 计数（自动模式切换依据）。
+    pub stream_hint: u32,
 }
 
 impl Port {
@@ -140,6 +141,8 @@ impl Port {
             send_refs: AtomicU32::new(0),
             recv_refs: AtomicU32::new(0),
             used: false,
+            auto_mode: true,
+            stream_hint: 0,
         }
     }
 
@@ -200,11 +203,17 @@ pub fn port_create() -> Option<u32> {
 /// Create a Port with a specific real-time class.
 pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
     let id = alloc_port_id();
+    // Audio 类端口默认 Stream 模式（数据面字节流）。
+    let default_mode = if rt_class == RtClass::Audio {
+        PortMode::Stream
+    } else {
+        PortMode::Message
+    };
     let mut g = port_table(id).lock();
     if let Some(p) = g.iter_mut().find(|p| !p.used) {
         p.id = id;
         p.used = true;
-        p.mode = PortMode::Message;
+        p.mode = default_mode;
         p.rt_class = rt_class;
         p.queue.clear();
         p.stream_count = 0;
@@ -212,6 +221,11 @@ pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
         p.stream_tail = 0;
         p.listening = false;
         p.backlog.clear();
+        p.auto_mode = true;
+        p.stream_hint = 0;
+        if p.mode == PortMode::Stream && p.stream_buf.len() < PORT_STREAM_BUF {
+            p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
+        }
         p.send_refs.store(1, Ordering::Relaxed);
         p.recv_refs.store(1, Ordering::Relaxed);
         return Some(id);
@@ -220,7 +234,11 @@ pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
     let mut p = Port::empty();
     p.id = id;
     p.used = true;
+    p.mode = default_mode;
     p.rt_class = rt_class;
+    if p.mode == PortMode::Stream {
+        p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
+    }
     p.send_refs.store(1, Ordering::Relaxed);
     p.recv_refs.store(1, Ordering::Relaxed);
     g.push(p);
@@ -235,6 +253,10 @@ pub fn port_close_send(id: u32) {
         let mut g = port_table(id).lock();
         let mut released = VecDeque::new();
         if let Some(p) = g.iter_mut().find(|p| p.used && p.id == id) {
+        // 下溢防护(存量修复:fetch_sub 在 0 上回绕会让端口永释放不了)。
+        if p.send_refs.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if p.send_refs.fetch_sub(1, Ordering::Relaxed) == 1
             && p.recv_refs.load(Ordering::Relaxed) == 0
         {
@@ -253,6 +275,10 @@ pub fn port_close_recv(id: u32) {
         let mut g = port_table(id).lock();
         let mut released = VecDeque::new();
         if let Some(p) = g.iter_mut().find(|p| p.used && p.id == id) {
+        // 下溢防护(同 port_close_send)。
+        if p.recv_refs.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if p.recv_refs.fetch_sub(1, Ordering::Relaxed) == 1
             && p.send_refs.load(Ordering::Relaxed) == 0
         {
@@ -295,12 +321,56 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
     let mut evicted = None;
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
-    if p.mode != PortMode::Message {
+
+    let has_caps = !msg.caps.is_empty();
+
+    // 自动模式切换检测。
+    if p.auto_mode {
+        // Stream→Message: send 带 caps + stream 无积压 → 回到消息模式。
+        if has_caps && p.mode == PortMode::Stream && p.stream_count == 0 {
+            p.mode = PortMode::Message;
+            p.stream_hint = 0;
+        }
+    }
+
+    // Stream 模式（无论自动还是手动）：port_enqueue 不接收，走 stream_write。
+    if p.mode == PortMode::Stream {
         return Err(EINVAL);
     }
+
     if p.recv_refs.load(Ordering::Relaxed) == 0 {
         return Err(EPIPE);
     }
+
+    // 自动模式：累积无 caps send 计数。连续 ≥8 次 + queue 空 + data ≤上限
+    // → 自动切 Stream 模式，本条数据直接写入 stream 缓冲区。
+    if p.auto_mode {
+        if !has_caps && p.queue.is_empty() && msg.data.len() <= PORT_MSG_MAX {
+            p.stream_hint = p.stream_hint.saturating_add(1);
+            if p.stream_hint >= 8 {
+                // 切换到 Stream 模式。
+                if p.stream_buf.len() < PORT_STREAM_BUF {
+                    p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
+                    p.stream_head = 0;
+                    p.stream_tail = 0;
+                    p.stream_count = 0;
+                }
+                p.mode = PortMode::Stream;
+                p.stream_hint = 0;
+                // 本条数据写入 stream 缓冲区。
+                let n = p.stream_write(&msg.data);
+                drop(g);
+                if n > 0 {
+                    wake_port_waiters(id);
+                }
+                return Ok(());
+            }
+        } else if has_caps {
+            // 带 caps 的 send 重置计数
+            p.stream_hint = 0;
+        }
+    }
+
     // Apply real-time class queue-full policy.
     // Cap the queue at PORT_MSG_MAX messages (arbitrary limit).
     let queue_depth = match p.rt_class {
@@ -338,6 +408,15 @@ pub fn port_dequeue(id: u32) -> Option<PortMessage> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id)?;
     p.queue.pop_front()
+}
+
+/// 把消息放回队首(port_recv 双检路径在 caps 容量不足/资源不足时原样
+/// 退回,不吞消息携带的能力)。
+pub fn port_requeue_front(id: u32, msg: PortMessage) {
+    let mut g = port_table(id).lock();
+    if let Some(p) = g.iter_mut().find(|p| p.used && p.id == id) {
+        p.queue.push_front(msg);
+    }
 }
 
 pub fn port_stream_write(id: u32, data: &[u8]) -> Result<usize, i32> {
@@ -426,6 +505,9 @@ pub fn port_writable(id: u32) -> bool {
 pub fn port_setopt(id: u32, opt: u32) -> Result<(), i32> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
+    // 显式 setopt 关闭自动模式：用户已明确选择。
+    p.auto_mode = false;
+    p.stream_hint = 0;
     match opt {
         PORT_OPT_STREAM => {
             if !p.queue.is_empty() { return Err(EBUSY); }
@@ -474,6 +556,9 @@ pub fn port_accept(listen_id: u32) -> Option<u32> {
 
 fn wake_port_waiters(id: u32) {
     use crate::process::{ProcState, ThreadState};
+    let now = crate::time::ticks();
+    let me = crate::percpu::cpu_id();
+    let mut local_wake = false;
     let mut procs = crate::process::table_locked();
     for p in procs.iter_mut() {
         if matches!(p.state, ProcState::Free | ProcState::Exiting | ProcState::Zombie) {
@@ -484,21 +569,42 @@ fn wake_port_waiters(id: u32) {
                 && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3)
                 && t.ipc_wait_id == id
             {
+                // IPC 优先级提升：短等待给更高 boost。
+                // dt < 1 tick (<10ms): boost=16; 1-4 tick (10-50ms): boost=8; >50ms: 0。
+                let dt = now.saturating_sub(t.ipc_block_tick);
+                let boost = if dt < 1 {
+                    16u8
+                } else if dt < 5 {
+                    8u8
+                } else {
+                    0u8
+                };
+                if boost > t.prio_boost {
+                    t.prio_boost = boost;
+                }
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
+                t.ipc_block_tick = 0;
                 t.state = ThreadState::Runnable;
-                // 唤醒必须入队目标核 + 跨核 IPI（与 futex wake 的 P4.5 修改
-                // 涓€鑷达級锛歯ext_runnable() 鏄函 runqueue dequeue锛屽彧缃?
-                // Runnable 不入队则永远不予调度；异核时目标核 idle hlt
-                // 也无人打断。
                 let prio = t.priority.saturating_add(t.prio_boost);
                 let target_cpu = t.last_cpu as u32;
-                crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
-                if target_cpu != crate::percpu::cpu_id() {
+                if t.deadline_active {
+                    crate::sched::rq_enqueue_dl_on(target_cpu, p.pid, t.tid, prio, t.vruntime, t.deadline_ns);
+                } else {
+                    crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
+                }
+                if target_cpu == me {
+                    local_wake = true;
+                } else {
                     crate::apic::send_ipi(target_cpu as u8);
                 }
             }
         }
+    }
+    drop(procs);
+    // 仅本地唤醒才 schedule()；跨核由 IPI 在目标核触发。
+    if local_wake {
+        crate::sched::schedule();
     }
 }
 

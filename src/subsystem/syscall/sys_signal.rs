@@ -38,8 +38,39 @@ struct SigFrame {
     r15: u64,
     saved_blocked: u64,
     signo: u64,
+    /// 存量修复(信号帧 FPU):1 = 帧内携带有效 FPU 状态,0 = 线程从未
+    /// 用过 FPU。此前信号帧仅 GPR——handler 内任何 SSE/AVX 使用会覆盖
+    /// 被打断上下文的 FPU 状态且不可恢复(媒体/AI 主循环+信号组合必踩)。
+    fpu_saved: u64,
+    /// 完整 XSAVE 保存区(64 字节对齐,repr(C) 自动填充到 192 偏移)。
+    fpu: crate::process::FpuState,
 }
 const SIGFRAME_BYTES: usize = core::mem::size_of::<SigFrame>();
+
+/// sigreturn 恢复前校验用户可控的 FPU 保存区:非法帧直接拒绝——否则
+/// 构造的 XSTATE_BV/MXCSR 可让内核 xrstor/fxrstor #GP 崩溃。
+/// 正常帧由内核 deliver_to_handler 产生,天然通过。
+fn fpu_frame_sane(bytes: &[u8]) -> bool {
+    if crate::fpu::xsave_enabled() {
+        let bv = u64::from_le_bytes(bytes[512..520].try_into().unwrap());
+        // XSTATE_BV 必须 ⊆ XCR0 掩码。
+        if bv & !crate::fpu::xsave_mask() != 0 {
+            return false;
+        }
+        // 保留头(524..576,含 XCOMP_BV)必须为零(legacy 非压缩布局)。
+        if bytes[524..576].iter().any(|&b| b != 0) {
+            return false;
+        }
+    }
+    // FXSAVE 兼容区:保留位 464..512 与 MXCSR 高 16 位必须为零。
+    if bytes[464..512].iter().any(|&b| b != 0) {
+        return false;
+    }
+    if bytes[26..28] != [0, 0] {
+        return false;
+    }
+    true
+}
 
 // -----------------------------------------------------------------------
 // sys_kill(pid, sig)
@@ -53,7 +84,7 @@ fn kill_caller_identity() -> (u32, u32) {
     let me = crate::sched::current_pid();
     let procs = process::table_locked();
     match procs.iter().find(|p| p.pid == me) {
-        Some(p) => (p.creds.uid, if p.sid == 0 { p.pid } else { p.sid }),
+        Some(p) => (p.creds.euid, if p.sid == 0 { p.pid } else { p.sid }),
         None => (0, 0),
     }
 }
@@ -87,7 +118,7 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
         match procs.iter().find(|p| p.pid == pid && p.is_alive()) {
             Some(t) => {
                 let t_sid = if t.sid == 0 { t.pid } else { t.sid };
-                if t_sid != me_sid && t.creds.uid != me_uid {
+                if t_sid != me_sid && t.creds.euid != me_uid {
                     return false;
                 }
             }
@@ -271,7 +302,13 @@ pub fn has_pending_unignored() -> bool {
             continue; // SIGCHLD ??wait    ѣ       read
         }
         let h = p.sig_handlers[s];
-        if h != process::SIG_IGN && (p.sig_pending >> s) & 1 == 1 {
+        // 存量修复:被 sigprocmask 阻塞的信号不得中断阻塞 syscall(POSIX)
+        // ——此前不看 sig_blocked,屏蔽的 SIGTERM 也能让阻塞的 read 假
+        // EINTR,且每次真实事件重复触发。
+        if h != process::SIG_IGN
+            && (p.sig_pending >> s) & 1 == 1
+            && (p.sig_blocked >> s) & 1 == 0
+        {
             return true;
         }
     }
@@ -394,6 +431,27 @@ pub(super) fn sys_sigreturn() -> i32 {
         f.r14 = sf.r14;
         f.r15 = sf.r15;
     }
+    // FPU 恢复(存量修复,见 deliver_to_handler):帧内携带 FPU 态时,
+    // 校验后同步线程槽与硬件(置 TS,下一次 FPU 使用经 #NM 从槽重放,
+    // 槽与硬件已一致)。帧是用户可控内存——fpu_frame_sane 拒绝非法帧,
+    // 否则构造的 XSTATE_BV/MXCSR 可让内核 xrstor/fxrstor #GP。
+    if sf.fpu_saved != 0 {
+        let off = core::mem::offset_of!(SigFrame, fpu);
+        if !fpu_frame_sane(&buf[off..off + core::mem::size_of::<crate::process::FpuState>()]) {
+            return EFAULT;
+        }
+        let cur_tid = crate::sched::current_tid();
+        if let Some(t) = procs[slot]
+            .threads
+            .iter_mut()
+            .find(|t| t.tid == cur_tid)
+        {
+            t.fpu_state = sf.fpu;
+            t.fpu_valid = true;
+        }
+        unsafe { crate::sched::fpu_restore(&sf.fpu) };
+        unsafe { crate::sched::cr0_set_ts() };
+    }
     unsafe { (*fr).rax as i32 }
 }
 
@@ -447,6 +505,30 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         (restorer, saved_blocked, pid)
     };
 
+    // FPU 保存(存量修复,见 SigFrame 注释):TS=0 时 xsave 活寄存器;
+    // TS=1 时活态==线程保存态,直接复制;线程从未用过 FPU 则不携带。
+    let cur_tid = crate::sched::current_tid();
+    let (fpu_state, fpu_saved) = {
+        let cr0: u64;
+        unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack, nomem)) };
+        let mut f = crate::process::FpuState::zero();
+        if cr0 & 8 == 0 {
+            unsafe { crate::sched::fpu_save(&mut f) };
+            (f, 1u64)
+        } else {
+            let mut procs = process::table_locked();
+            match procs[slot]
+                .threads
+                .iter()
+                .find(|t| t.tid == cur_tid)
+                .map(|t| (t.fpu_state, t.fpu_valid))
+            {
+                Some((st, true)) => (st, 1u64),
+                _ => (f, 0u64),
+            }
+        }
+    };
+
     let sf = SigFrame {
         rip: f.rip,
         rsp: f.rsp,
@@ -468,10 +550,13 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         r15: f.r15,
         saved_blocked,
         signo: sig as u64,
+        fpu_saved,
+        fpu: fpu_state,
     };
 
     let mut sp = f.rsp;
-    sp -= SIGFRAME_BYTES as u64;
+    // 64 字节对齐下压(FpuState 要求;repr(C) 中 fpu 偏移 192 也是 64 对齐)。
+    sp = (sp - SIGFRAME_BYTES as u64) & !63;
     let frame_addr = sp;
     let sf_bytes =
         unsafe { core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_BYTES) };

@@ -58,6 +58,9 @@ struct RqItem {
     /// CFS：按 vruntime 排序选最小者；vruntime 增量按 nice/优先级加权。
     /// FIFO/RR：不按 vruntime 排序，FIFO 头先出；RR 按 QUANTUM 轮转。
     vruntime: u64,
+    /// SCHED_DEADLINE：绝对截止时间（纳秒）。band 7 内按 deadline 升序排。
+    /// 非 DEADLINE 线程此字段为 0，不参与 deadline 排序。
+    deadline: u64,
 }
 
 struct RunQueue {
@@ -99,9 +102,12 @@ impl RunQueue {
         // CFS：vruntime==0 时取 min_vruntime 作起点。
         // 同优先级按 vruntime 升序；vruntime 回绕用有符号差比较。
         // OTHER 唤醒提优先级避免惊群；RR/FIFO 唤醒插队首。
+        // SCHED_DEADLINE (band 7)：按 vruntime（实际为 deadline 近似）升序。
+        // 注意：不在 enqueue 内查 deadline 以避免 rq lock → proc table lock
+        // 的锁序反转；deadline 值由调用方经 rq_enqueue_dl 传入。
         let vr = if vruntime == 0 { current_min_vruntime() } else { vruntime };
         let pos = v.partition_point(|x| x.vruntime <= vr);
-        v.insert(pos, RqItem { pid, tid, vruntime: vr });
+        v.insert(pos, RqItem { pid, tid, vruntime: vr, deadline: 0 });
         self.mask |= 1u64 << b;
         self.count += 1;
     }
@@ -140,7 +146,7 @@ impl RunQueue {
         let v = &mut self.buckets[band];
         let vr = if vruntime == 0 { current_min_vruntime() } else { vruntime };
         let pos = v.partition_point(|x| x.vruntime <= vr);
-        v.insert(pos, RqItem { pid, tid, vruntime: vr });
+        v.insert(pos, RqItem { pid, tid, vruntime: vr, deadline: 0 });
         self.mask |= 1u64 << band;
         self.count += 1;
     }
@@ -149,7 +155,7 @@ impl RunQueue {
     /// to the head of its band (POSIX: FIFO threads keep their order).
     fn enqueue_front(&mut self, pid: u32, tid: u32, prio: u8, vruntime: u64) {
         let b = Self::band(prio);
-        self.buckets[b].insert(0, RqItem { pid, tid, vruntime: 0 });
+        self.buckets[b].insert(0, RqItem { pid, tid, vruntime: 0, deadline: 0 });
         self.mask |= 1u64 << b;
         self.count += 1;
     }
@@ -221,6 +227,34 @@ pub(crate) fn rq_enqueue_front(pid: u32, tid: u32, prio: u8) {
 
 pub(crate) fn rq_enqueue_on(cpu: u32, pid: u32, tid: u32, prio: u8, vruntime: u64) {
     with_rq(cpu, |q| q.enqueue(pid, tid, prio, vruntime));
+}
+
+/// Enqueue with explicit deadline (for SCHED_DEADLINE threads).
+/// Caller must already hold the process table lock (to read deadline safely).
+pub(crate) fn rq_enqueue_dl(pid: u32, tid: u32, prio: u8, vruntime: u64, deadline: u64) {
+    with_rq(crate::percpu::cpu_id(), |q| {
+        let b = RunQueue::band(prio);
+        let v = &mut q.buckets[b];
+        let vr = if vruntime == 0 { current_min_vruntime() } else { vruntime };
+        // band 7: 按 deadline 升序插入（deadline=0 排在最前）。
+        let pos = v.partition_point(|x| x.deadline == 0 || (deadline != 0 && x.deadline <= deadline));
+        v.insert(pos, RqItem { pid, tid, vruntime: vr, deadline });
+        q.mask |= 1u64 << b;
+        q.count += 1;
+    });
+}
+
+/// Enqueue on a specific CPU with explicit deadline (for SCHED_DEADLINE).
+pub(crate) fn rq_enqueue_dl_on(cpu: u32, pid: u32, tid: u32, prio: u8, vruntime: u64, deadline: u64) {
+    with_rq(cpu, |q| {
+        let b = RunQueue::band(prio);
+        let v = &mut q.buckets[b];
+        let vr = if vruntime == 0 { current_min_vruntime() } else { vruntime };
+        let pos = v.partition_point(|x| x.deadline == 0 || (deadline != 0 && x.deadline <= deadline));
+        v.insert(pos, RqItem { pid, tid, vruntime: vr, deadline });
+        q.mask |= 1u64 << b;
+        q.count += 1;
+    });
 }
 
 pub(crate) fn rq_count_current() -> u32 {
@@ -388,13 +422,30 @@ pub fn current_min_vruntime() -> u64 {
 }
 
 fn note_vruntime(v: u64) {
-    MIN_VRUNTIME.fetch_min(v, core::sync::atomic::Ordering::Relaxed);
+    // 单调不减下限(存量修复:原 fetch_min 从初始 0 起恒为 0——新线程
+    // 拿 vr=0 插队首可饿死同 band 老线程,CFS 公平性度量整体失效)。
+    // 语义近似 CFS 的 min_vruntime 下限:只升不降,新线程/唤醒线程从
+    // 观测到的最大累计运行量起步,不可能抢在老线程前面。
+    MIN_VRUNTIME.fetch_max(v, core::sync::atomic::Ordering::Relaxed);
 }
 
 // S1: POSIX scheduling classes (values match Linux SCHED_*).
 pub const SCHED_OTHER: u8 = 0;
 pub const SCHED_FIFO: u8 = 1;
 pub const SCHED_RR: u8 = 2;
+pub const SCHED_DEADLINE: u8 = 3;
+
+/// 查询线程的 deadline（纳秒）。0 = 非 DEADLINE 线程。
+fn deadline_of(pid: u32, tid: u32) -> u64 {
+    process::with_table(|procs| {
+        procs.iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+            .filter(|t| t.deadline_active)
+            .map(|t| t.deadline_ns)
+            .unwrap_or(0)
+    })
+}
     // P5 负载均衡：周期检查（不等 idle、不等 spawn），本核就绪数
     // 显著少于最忙核时，从最忙核迁移一个最高优先级线程。
 const BALANCE_PERIOD: u64 = 25; // 25 tick = 250 ms
@@ -469,27 +520,55 @@ fn watchdog_tick(now: u64) {
 // -----------------------------------------------------------------------
 // Called by IRQ0 handler every 10 ms
 // -----------------------------------------------------------------------
+/// 本核当前线程的 tick 簿记(存量修复:此前仅在 BSP tick() 里做——AP 上
+/// 运行的线程 prio_boost 永不衰减,恒以提升级抢占;SCHED_DEADLINE 线程
+/// 永不消耗 runtime_budget,绕过带宽节流长期独占 AP 核)。
+fn tick_current_thread_bookkeeping(now: u64) {
+    let cur_pid = crate::percpu::current_pid();
+    let cur_tid = crate::percpu::current_tid();
+    let tick_ns = 10_000_000u64; // 10ms per tick
+    let now_ns = crate::time::now_ns();
+    process::with_table(|procs| {
+        for p in procs.iter_mut() {
+            if p.pid == cur_pid {
+                for t in p.threads.iter_mut() {
+                    if t.tid == cur_tid {
+                        t.runtime_ticks = t.runtime_ticks.wrapping_add(1);
+                        // IPC prio_boost 衰减：每 5 tick（50ms）减 1，
+                        // 约 50ms 衰减完 boost=8、80ms 衰减完 boost=16。
+                        if t.prio_boost > 0 && now % 5 == 0 {
+                            t.prio_boost = t.prio_boost.saturating_sub(1);
+                        }
+                        // SCHED_DEADLINE：消耗 runtime_budget。
+                        if t.deadline_active {
+                            t.runtime_budget_ns = t.runtime_budget_ns.saturating_sub(tick_ns);
+                            // budget 归零 → 阻塞到下个 period。
+                            if t.runtime_budget_ns == 0 {
+                                t.state = ThreadState::Blocked;
+                                rq_remove_all(cur_pid, cur_tid);
+                            }
+                            // 超过 deadline 仍 runnable → 降级 SCHED_OTHER（惩罚）。
+                            if t.deadline_ns != 0 && now_ns > t.deadline_ns {
+                                t.sched_class = SCHED_OTHER;
+                                t.deadline_active = false;
+                                t.priority = 128;
+                                t.prio_boost = 0;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    });
+}
+
 pub fn tick() {
     time::tick(); // advance wall clock
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
-    {
-        let cur_pid = crate::percpu::current_pid();
-        let cur_tid = crate::percpu::current_tid();
-        process::with_table(|procs| {
-            for p in procs.iter_mut() {
-                if p.pid == cur_pid {
-                    for t in p.threads.iter_mut() {
-                        if t.tid == cur_tid {
-                            t.runtime_ticks = t.runtime_ticks.wrapping_add(1);
-                        }
-                    }
-                    break;
-                }
-            }
-        });
-    }
+    tick_current_thread_bookkeeping(now);
     watchdog_tick(now);
     // 兜底重调度：BSP 用 PIT 驱动，若某次跨核唤醒 IPI 未达/被吞，队列
     // 中已就绪线程也必须每 tick 可见（hlt 空闲核靠 pick_next 切入）。
@@ -524,7 +603,35 @@ pub fn tick() {
             }
         });
     }
-    // P5 运行期负载均衡（BSP 的 PIT tick 同样参与，不在 spawn/idle 时）。
+    // SCHED_DEADLINE period 到期检查：budget 耗尽阻塞的线程在 period 到期时
+    // 重置 budget + deadline 并重新唤醒。这里做 O(N) 全表扫描，但 DEADLINE
+    // 线程数量极少（实时媒体/AI 线程），实际成本可忽略。
+    {
+        let now_ns = crate::time::now_ns();
+        let me = crate::percpu::cpu_id();
+        process::with_table(|procs| {
+            for p in procs.iter_mut() {
+                for t in p.threads.iter_mut() {
+                    if !t.deadline_active || t.period_ns == 0 {
+                        continue;
+                    }
+                    // period 到期：重置 budget + deadline。
+                    if now_ns >= t.deadline_ns {
+                        t.runtime_budget_ns = t.budget_orig_ns;
+                        t.deadline_ns = now_ns + t.period_ns;
+                        if t.state == ThreadState::Blocked {
+                            t.state = ThreadState::Runnable;
+                            let target_cpu = t.last_cpu as u32;
+                            rq_enqueue_dl_on(target_cpu, p.pid, t.tid, 240, 0, t.deadline_ns);
+                            if target_cpu != me {
+                                crate::apic::send_ipi(target_cpu as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
     if balance_tick(BALANCE_PERIOD) {
         periodic_balance();
     }
@@ -768,12 +875,12 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             // thread has actually used the FPU since it was last restored).
             // If TS=1 the thread never touched the FPU this quantum; its
             // saved state is still valid from the last context switch.
-            // Calling fxsave with TS=1 would fault (#NM) and, since we
+            // Calling fpu_save with TS=1 would fault (#NM) and, since we
             // already hold the process table lock, cause a deadlock.
             let cr0: u64;
             unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack, nomem)); }
             if cr0 & 8 == 0 {
-                unsafe { fxsave(&mut t.fpu_state); }
+                unsafe { fpu_save(&mut t.fpu_state); }
                 t.fpu_valid = true;
             }
         }
@@ -871,6 +978,11 @@ pub fn enter_user(
     // low-memory identity map (PML4[0]), so the kernel code/stack we run below
     // remain accessible after the CR3 switch.
     vmm::switch_pd(pd);
+
+    // 存量修复:与 pick_next/activate_and_restore 对齐,首次进入用户态前
+    // 置 CR0.TS——新线程首次 FPU 访问走 #NM → fresh 线程恢复硬件 init
+    // 默认态,不继承引导/前一进程的遗留寄存器。
+    unsafe { cr0_set_ts() };
 
     let entry64 = entry;
     let usp64 = user_stack;
@@ -1027,33 +1139,50 @@ pub fn zombie_reschedule_from_exception() -> ! {
 /// Called from IRQ context (e.g. AHCI completion handler) to make the
 /// owning thread runnable again so the scheduler can resume it.
 pub fn wake_thread(pid: u32, tid: u32) {
-    let mut woke = false;
+    let now = crate::time::ticks();
+    let mut local_wake = false;
     process::with_table(|procs| {
+        let me = crate::percpu::cpu_id();
         for p in procs.iter_mut() {
             if p.pid != pid {
                 continue;
             }
             for t in p.threads.iter_mut() {
-                if t.tid == tid {
-                }
                 if t.tid == tid && t.state == process::ThreadState::Blocked {
+                    // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
+                    // 按等待时长给临时 prio_boost。
+                    if t.ipc_block_tick > 0 {
+                        let dt = now.saturating_sub(t.ipc_block_tick);
+                        let boost = if dt < 1 {
+                            16u8
+                        } else if dt < 5 {
+                            8u8
+                        } else {
+                            0u8
+                        };
+                        if boost > t.prio_boost {
+                            t.prio_boost = boost;
+                        }
+                        t.ipc_block_tick = 0;
+                    }
                     t.state = process::ThreadState::Runnable;
-                    // P4.5: 鍞ら啋浜插拰鈥斺€斿叆闃?last_cpu锛坈ache 浜插拰锛夛紝璺ㄦ牳
-                    // 发 IPI 唤醒该核（hand 位图决定队列内相对顺序）。
                     let prio = t.priority.saturating_add(t.prio_boost);
                     let target_cpu = t.last_cpu as u32;
-                    rq_enqueue_on(target_cpu, pid, tid, prio, t.vruntime);
-                    if target_cpu != crate::percpu::cpu_id() {
+                    if t.deadline_active {
+                        rq_enqueue_dl_on(target_cpu, pid, tid, prio, t.vruntime, t.deadline_ns);
+                    } else {
+                        rq_enqueue_on(target_cpu, pid, tid, prio, t.vruntime);
+                    }
+                    if target_cpu == me {
+                        local_wake = true;
+                    } else {
                         crate::apic::send_ipi(target_cpu as u8);
                     }
-                    woke = true;
                 }
             }
         }
     });
-    // 请求一次重调度：让被唤醒线程在下一个 trap 边界立即可见（IRQ 上下
-    // 文也安全——只是置 per-CPU 标志（真正切换在返回路径执行）。
-    if woke {
+    if local_wake {
         schedule();
     }
 }
@@ -1188,30 +1317,54 @@ pub fn set_pi_waiting_on(pid: u32, tid: u32, lock: Option<u64>) {
 }
 
 // -----------------------------------------------------------------------
-// FPU / SSE state helpers (FXSAVE/FXRSTOR + CR0.TS lazy flag)
+// FPU state helpers (XSAVE/XRSTOR 覆盖 AVX/AVX-512;无 XSAVE 的 CPU 回退
+// FXSAVE/FXRSTOR) + CR0.TS lazy flag。启用见 core/arch/fpu.rs。
 // -----------------------------------------------------------------------
 
-/// Save FPU/SSE state into `dst` using FXSAVE64.
-/// Caller must ensure CR0.TS is clear (FPU accessible) and that `dst`
-/// is 16-byte aligned (guaranteed by FpuState's repr).
+/// Save FPU state into `dst` (XSAVE with the boot-time XCR0 mask, or
+/// FXSAVE fallback). Caller must ensure CR0.TS is clear and that `dst`
+/// is 64-byte aligned (guaranteed by FpuState's repr).
 #[inline]
-pub unsafe fn fxsave(dst: &mut FpuState) {
-    core::arch::asm!(
-        "fxsave64 [{0}]",
-        in(reg) dst.bytes.as_mut_ptr(),
-        options(nostack, preserves_flags),
-    );
+pub unsafe fn fpu_save(dst: &mut FpuState) {
+    if crate::fpu::xsave_enabled() {
+        let mask = crate::fpu::xsave_mask();
+        core::arch::asm!(
+            "xsave64 [{0}]",
+            in(reg) dst.bytes.as_mut_ptr(),
+            in("eax") mask as u32,
+            in("edx") (mask >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    } else {
+        core::arch::asm!(
+            "fxsave64 [{0}]",
+            in(reg) dst.bytes.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
-/// Restore FPU/SSE state from `src` using FXRSTOR64.
-/// Caller must ensure CR0.TS is clear and `src` is 16-byte aligned.
+/// Restore FPU state from `src`. When XSAVE is enabled, a buffer whose
+/// XSTATE_BV (bytes 512..) is zero resets every component to hardware
+/// init state — used for fresh threads.
 #[inline]
-pub unsafe fn fxrstor(src: &FpuState) {
-    core::arch::asm!(
-        "fxrstor64 [{0}]",
-        in(reg) src.bytes.as_ptr(),
-        options(nostack, preserves_flags),
-    );
+pub unsafe fn fpu_restore(src: &FpuState) {
+    if crate::fpu::xsave_enabled() {
+        let mask = crate::fpu::xsave_mask();
+        core::arch::asm!(
+            "xrstor64 [{0}]",
+            in(reg) src.bytes.as_ptr(),
+            in("eax") mask as u32,
+            in("edx") (mask >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    } else {
+        core::arch::asm!(
+            "fxrstor64 [{0}]",
+            in(reg) src.bytes.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// Set CR0.TS (task-switched) to trigger #NM on the next FPU instruction.
@@ -1232,27 +1385,37 @@ pub unsafe fn cr0_clts() {
     core::arch::asm!("clts", options(nostack, preserves_flags));
 }
 
+/// Zeroed FPU state: XRSTOR with XSTATE_BV=0 resets all components to
+/// their hardware init defaults. Used for fresh (never-FPU) threads.
+static FRESH_FPU_STATE: FpuState = FpuState::zero();
+
 /// #NM handler body: restore FPU state for the current thread, clear CR0.TS.
 /// Called from idt_traps::exc_nm.
+///
+/// 进程表锁覆盖整个恢复过程:fpu_state 指针不再脱离锁使用(修复旧实现的
+/// drop 后裸指针在 SMP 下被 reap/clone 复用槽位的竞态)。xrstor/xrstor 零值
+/// 缓冲不会触发异常,持锁安全。
 pub fn nm_restore_fpu() {
     let pid = current_pid();
     let tid = current_tid();
     let mut procs = process::table_locked();
-    let fpu_info = procs
+    let thread = procs
         .iter_mut()
         .find(|p| p.pid == pid)
-        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-        .map(|t| (t.fpu_valid, &t.fpu_state as *const FpuState));
-
-    drop(procs);
-
+        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid));
     unsafe {
         cr0_clts();
-        if let Some((valid, fpu_ptr)) = fpu_info {
-            if valid {
-                fxrstor(&*fpu_ptr);
+        match thread {
+            Some(t) if t.fpu_valid => {
+                fpu_restore(&t.fpu_state);
             }
-            // If fpu_valid == false this is a fresh thread; CLTS is enough —
+            Some(_) if crate::fpu::xsave_enabled() => {
+                // fresh thread:显式恢复硬件 init 默认态(XSTATE_BV=0),
+                // 不再继承上一个线程遗留的活寄存器。
+                fpu_restore(&FRESH_FPU_STATE);
+            }
+            // fresh thread on the FXSAVE fallback path: CLTS is enough —
+            _ => {}
         }
     }
 }
@@ -1285,6 +1448,9 @@ fn irq_restore(flags: u64) {
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
 /// 锛坱ime::tick 鍙窇鍦?IRQ0/BSP锛夈€?
 pub fn tick_ap() {
+    // 存量修复:AP 本核当前线程簿记(优先级衰减/DEADLINE 预算),与 BSP
+    // tick() 对齐——此前这些只在 BSP 跑,AP 线程绕过全部节流。
+    tick_current_thread_bookkeeping(crate::time::ticks());
     if crate::percpu::tick_slice(QUANTUM) && !fifo_holds_cpu() {
         set_resched(true);
     }
@@ -1457,6 +1623,11 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
         if to_fs_base != 0 {
             crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, to_fs_base);
         }
+        // 存量修复(重要):与 pick_next:936 对齐,激活路径必须置 CR0.TS。
+        // 缺失时被唤醒线程以 TS=0 运行,#NM 不触发,惰性恢复被跳过——
+        // 线程直接使用上一个 FPU 使用者的遗留寄存器,该混合态随后又被
+        // xsave 进自己的槽位(FPU 状态跨线程污染;fputest T2 抓到)。
+        cr0_set_ts();
     }
     // Restore the target thread's trap_common frame and iretq into it.
     unsafe {

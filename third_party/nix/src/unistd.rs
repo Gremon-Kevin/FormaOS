@@ -1961,10 +1961,10 @@ pub fn setgroups(groups: &[Gid]) -> Result<()> {
         if #[cfg(any(bsd,
                      solarish,
                      target_os = "aix",
-                     target_os = "cygwin",
-                     target_os = "forma"))] {
+                     target_os = "cygwin"))] {
             type setgroups_ngroups_t = c_int;
         } else {
+            // FormaOS libc setgroups 与 glibc 同 ABI（size_t）
             type setgroups_ngroups_t = size_t;
         }
     }

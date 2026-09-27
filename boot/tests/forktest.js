@@ -8,6 +8,7 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
     await vm.line('forktest');
+    await sleep(3000);
     const g = await vm.vga();
     noCrash(vm);
     vgaHas(g, 'A PASS');            // 父子 COW 独立

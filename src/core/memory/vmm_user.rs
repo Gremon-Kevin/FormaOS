@@ -266,10 +266,22 @@ pub fn lazy_alloc_user_page(
                         *dst.add(word) = 0;
                     }
                 }
-                let _ = super::anon_shm_frame_insert(vma.shm, page_idx, fresh);
-                // 已有缓存条目：inc_refcount 后复用同一帧（跨 fork 共享）。
-                crate::pmm::inc_refcount(fresh);
-                fresh
+                // 存量修复:并发首触竞态下另一核可能已登记同页——此前 insert
+                // 覆盖条目,两进程拿到不同物理帧,MAP_SHARED 静默退化为私有。
+                // 现改用登记者的现有帧,释放本核新帧。
+                match super::anon_shm_frame_insert(vma.shm, page_idx, fresh) {
+                    Ok(()) => {
+                        crate::pmm::inc_refcount(fresh);
+                        fresh
+                    }
+                    Err(existing) => {
+                        if crate::pmm::dec_refcount(fresh) == 0 {
+                            unsafe { free_frame(fresh) };
+                        }
+                        crate::pmm::inc_refcount(existing);
+                        existing
+                    }
+                }
             }
         }
     } else {
@@ -533,7 +545,9 @@ unsafe fn range_is_free(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> b
         // KSHARED pages are still occupied virtual addresses. Treating them
         // as free lets anonymous mmap overlap live loader buffers and causes
         // later user copies to fault on an apparently unrelated address.
-        if pte & PTE_PRESENT != 0 {
+        // 存量修复:SWAPPED 换出页同样占用虚拟地址与 swap 槽,此前被当
+        // 空闲——覆盖会泄漏 swap 槽并破坏换回语义。
+        if pte & (PTE_PRESENT | super::PTE_SWAPPED) != 0 {
             return false;
         }
     }

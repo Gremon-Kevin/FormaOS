@@ -4,9 +4,10 @@ use libc;
 
 pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
-    put_user(buf, &mut n, unsafe { libc::getuid() as i32 });
+    // DAC：提示符显示有效身份（euid/egid）——setuid 降权后的身份即所见。
+    put_user(buf, &mut n, unsafe { libc::geteuid() as i32 });
     put_bytes(buf, &mut n, b":");
-    put_group(buf, &mut n, unsafe { libc::getgid() as i32 });
+    put_group(buf, &mut n, unsafe { libc::getegid() as i32 });
     put_bytes(buf, &mut n, b" [");
     let mut cwd = [0u8; CWD_MAX];
     unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
@@ -16,11 +17,49 @@ pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
     n
 }
 
+/// 未知 uid 从 /Config/accounts/passwd 解析用户名（getpwuid_r 文件实现），
+/// 返回写入 out 的字节数。
+fn pw_name(uid: u32, out: &mut [u8]) -> Option<usize> {
+    let mut pwd: libc::passwd = unsafe { core::mem::zeroed() };
+    let mut pwbuf = [0u8; 256];
+    let mut result: *mut libc::passwd = core::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            &mut pwd,
+            pwbuf.as_mut_ptr() as *mut libc::c_char,
+            pwbuf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *pwd.pw_name.add(len) != 0 && len < out.len() {
+            out[len] = *pwd.pw_name.add(len) as u8;
+            len += 1;
+        }
+    }
+    if len == 0 {
+        None
+    } else {
+        Some(len)
+    }
+}
+
 fn put_user(buf: &mut [u8], n: &mut usize, uid: i32) {
     match uid {
         0 => put_bytes(buf, n, b"root"),
         1000 => put_bytes(buf, n, b"user1"),
-        _ => put_id(buf, n, uid),
+        _ => {
+            let mut name = [0u8; 32];
+            match pw_name(uid as u32, &mut name) {
+                Some(l) => put_bytes(buf, n, &name[..l]),
+                None => put_id(buf, n, uid),
+            }
+        }
     }
 }
 

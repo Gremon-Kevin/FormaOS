@@ -25,7 +25,9 @@ use crate::procfs::{is_procfs, ProcFs};
 use crate::service_fs as svc;
 #[cfg(feature = "redoxfs")]
 use crate::redoxfs_fs;
+use crate::sync::SpinLock;
 use crate::vfs::{Errno, Stat};
+use alloc::collections::BTreeMap;
 
 // -----------------------------------------------------------------------
 // FsBackend — 静态多路复用器（no_std，无堆分配）
@@ -72,16 +74,22 @@ impl FsBackend {
     /// 服务端 err=0 可打开 / err=1 不存在；is_dir 语义在响应位。
     pub fn svc_open_check(&self, abs: &str) -> Result<Stat, Errno> {
         match svc::rpc(self.svc_which(), svc::OP_OPEN, abs.as_bytes(), 0, &mut []) {
-            Ok((st, _)) => Ok(Stat {
-                ino: 0,
-                size: st.size,
-                is_dir: st.is_dir,
-                ctime: st.ctime,
-                mtime: st.mtime,
-                uid: 0,
-                gid: 0,
-                mode: st.mode,
-            }),
+            Ok((st, _)) => {
+                let mut uid = 0u32;
+                let mut gid = 0u16;
+                let mut mode = st.mode;
+                apply_owner(self.svc_which(), abs, &mut uid, &mut gid, &mut mode);
+                Ok(Stat {
+                    ino: 0,
+                    size: st.size,
+                    is_dir: st.is_dir,
+                    ctime: st.ctime,
+                    mtime: st.mtime,
+                    uid,
+                    gid,
+                    mode,
+                })
+            }
             Err(e) => Err(e),
         }
     }
@@ -105,6 +113,49 @@ impl FsBackend {
             FsBackend::Dev => svc::SVC_DEV,
             FsBackend::Sys => svc::SVC_SYS,
             _ => usize::MAX,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// ServiceFs 节点属主表：/dev /sys 节点的 uid/gid/mode 覆盖属性。
+// stat（lookup / svc_open_check）时应用；chmod/chown 写此表（服务
+// 端无持久属性存储）。默认 0:0 + 服务端返回 mode；表内 mode_set
+// 才覆盖 mode。设备组位授权（0660 root:<group>）留待下一期——
+// 数据结构本期就位。
+// -----------------------------------------------------------------------
+static SERVICE_OWNERS: SpinLock<BTreeMap<(usize, [u8; 48]), NodeOwner>> =
+    SpinLock::new(BTreeMap::new());
+
+#[derive(Clone, Copy)]
+struct NodeOwner {
+    uid: u32,
+    gid: u16,
+    mode: u16,
+    mode_set: bool,
+}
+
+fn owner_slot(which: usize, path: &str) -> Option<(usize, [u8; 48])> {
+    let b = path.as_bytes();
+    if b.len() > 48 {
+        return None;
+    }
+    let mut key = [0u8; 48];
+    key[..b.len()].copy_from_slice(b);
+    Some((which, key))
+}
+
+/// 将属主表覆盖应用到一次 stat 结果（uid/gid 总是覆盖，mode 仅在
+/// 表内显式设置过时覆盖）。
+fn apply_owner(which: usize, path: &str, uid: &mut u32, gid: &mut u16, mode: &mut u16) {
+    let Some(key) = owner_slot(which, path) else {
+        return;
+    };
+    if let Some(o) = SERVICE_OWNERS.lock().get(&key) {
+        *uid = o.uid;
+        *gid = o.gid;
+        if o.mode_set {
+            *mode = o.mode;
         }
     }
 }
@@ -140,21 +191,27 @@ impl FileSystem for ServiceFs {
 
     fn lookup(&self, path: &str) -> Result<Inode, FsError> {
         match svc::rpc(self.which, svc::OP_STAT, path.as_bytes(), 0, &mut []) {
-            Ok((st, _)) => Ok(Inode {
-                ino: 0,
-                kind: if st.is_dir {
-                    InodeKind::Directory
-                } else {
-                    InodeKind::File
-                },
-                size: st.size,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                mode: st.mode,
-                ctime: st.ctime,
-                mtime: st.mtime,
-            }),
+            Ok((st, _)) => {
+                let mut uid = 0u32;
+                let mut gid = 0u16;
+                let mut mode = st.mode;
+                apply_owner(self.which, path, &mut uid, &mut gid, &mut mode);
+                Ok(Inode {
+                    ino: 0,
+                    kind: if st.is_dir {
+                        InodeKind::Directory
+                    } else {
+                        InodeKind::File
+                    },
+                    size: st.size,
+                    nlink: 1,
+                    uid,
+                    gid,
+                    mode,
+                    ctime: st.ctime,
+                    mtime: st.mtime,
+                })
+            }
             Err(e) => Err(FsError::from(e)),
         }
     }
@@ -204,16 +261,42 @@ impl FileSystem for ServiceFs {
         Err(FsError::ReadOnly)
     }
 
-    fn chmod(&self, _path: &str, _mode: u16) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+    fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
+        match owner_slot(self.which, path) {
+            Some(key) => {
+                let mut map = SERVICE_OWNERS.lock();
+                let entry = map
+                    .entry(key)
+                    .or_insert(NodeOwner { uid: 0, gid: 0, mode: 0, mode_set: false });
+                entry.mode = mode & 0o7777;
+                entry.mode_set = true;
+                Ok(())
+            }
+            None => Err(FsError::InvalidArg),
+        }
     }
 
     fn set_times(&self, _path: &str, _atime: (u64, u32), _mtime: (u64, u32)) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
 
-    fn chown(&self, _path: &str, _uid: u32, _gid: u32) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+    fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        match owner_slot(self.which, path) {
+            Some(key) => {
+                let mut map = SERVICE_OWNERS.lock();
+                let entry = map
+                    .entry(key)
+                    .or_insert(NodeOwner { uid: 0, gid: 0, mode: 0, mode_set: false });
+                if uid != u32::MAX {
+                    entry.uid = uid;
+                }
+                if gid != u32::MAX {
+                    entry.gid = gid as u16;
+                }
+                Ok(())
+            }
+            None => Err(FsError::InvalidArg),
+        }
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
@@ -390,7 +473,9 @@ fn inode_to_stat(inode: Inode) -> Stat {
         mtime: inode.mtime,
         uid: inode.uid,
         gid: inode.gid,
-        mode: inode.mode,
+        // vfs Stat.mode 契约：纯权限位（类型由 is_dir 表达）。底层文件
+        // 系统（redoxfs）的类型位编码在此剥离——vfs 与具体 FS 解耦。
+        mode: inode.mode & 0o7777,
     }
 }
 

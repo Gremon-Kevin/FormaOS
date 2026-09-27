@@ -4,7 +4,7 @@
 
 use crate::*;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-// forma-libc/src/x86_64.rs 閳?FormaOS x86_64 syscall implementations
+// forma-libc/src/x86_64.rs — FormaOS x86_64 syscall implementations
 //
 // Syscall ABI (System-V x86_64):
 //   rax = syscall number
@@ -152,8 +152,14 @@ extern "C" {
     pub fn getegid() -> gid_t;
     pub fn setuid(uid: uid_t) -> c_int;
     pub fn setgid(gid: gid_t) -> c_int;
+    pub fn seteuid(uid: uid_t) -> c_int;
+    pub fn setegid(gid: gid_t) -> c_int;
     pub fn setreuid(ruid: uid_t, euid: uid_t) -> c_int;
     pub fn setregid(rgid: gid_t, egid: gid_t) -> c_int;
+    pub fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int;
+    pub fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int;
+    pub fn getresuid(ruid: *mut uid_t, euid: *mut uid_t, suid: *mut uid_t) -> c_int;
+    pub fn getresgid(rgid: *mut gid_t, egid: *mut gid_t, sgid: *mut gid_t) -> c_int;
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
     pub fn sigaction(signum: c_int, act: *const sigaction, oldact: *mut sigaction) -> c_int;
     pub fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
@@ -339,6 +345,9 @@ extern "C" {
     pub fn getenv(name: *const c_char) -> *mut c_char;
     pub fn gethostname(name: *mut c_char, len: size_t) -> c_int;
     pub fn getpwuid_r(uid: uid_t, pwd: *mut passwd, buf: *mut c_char, buflen: size_t, result: *mut *mut passwd) -> c_int;
+    pub fn getpwnam_r(name: *const c_char, pwd: *mut passwd, buf: *mut c_char, buflen: size_t, result: *mut *mut passwd) -> c_int;
+    pub fn getgrgid_r(gid: gid_t, grp: *mut group, buf: *mut c_char, buflen: size_t, result: *mut *mut group) -> c_int;
+    pub fn getgrnam_r(name: *const c_char, grp: *mut group, buf: *mut c_char, buflen: size_t, result: *mut *mut group) -> c_int;
     pub fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const addrinfo, res: *mut *mut addrinfo) -> c_int;
     pub fn freeaddrinfo(res: *mut addrinfo);
     pub fn gai_strerror(errcode: c_int) -> *const c_char;
@@ -359,7 +368,28 @@ extern "C" {
     pub fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
     pub fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
     pub fn setsid() -> pid_t;
-    pub fn setgroups(size: c_int, list: *const gid_t) -> c_int;
+    pub fn setgroups(size: size_t, list: *const gid_t) -> c_int;
+    // -- 用户管理面（libsystem 动态符号）：initgroups/getgrouplist 为
+    //    group 文件扫描实现；crypt(3) 为 sha-crypt 后端（$5$/$6$）；
+    //    close_range 暂返 ENOSYS（sudo-rs 自带回退分支）；utmpx 家族为
+    //    musl 同款 no-op（本系统无 utmp 数据库）；getauxval 走初始栈。
+    pub fn initgroups(user: *const c_char, group: gid_t) -> c_int;
+    pub fn getgrouplist(user: *const c_char, base_gid: gid_t, groups: *mut gid_t, ngroups: *mut c_int) -> c_int;
+    pub fn crypt(key: *const c_char, salt: *const c_char) -> *mut c_char;
+    pub fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int;
+    pub fn getauxval(type_: c_ulong) -> c_ulong;
+    pub fn cfgetispeed(termios_p: *const termios) -> c_uint;
+    pub fn cfgetospeed(termios_p: *const termios) -> c_uint;
+    pub fn openpty(amaster: *mut c_int, aslave: *mut c_int, name: *mut c_char, termp: *const termios, winp: *const winsize) -> c_int;
+    pub fn posix_openpt(flags: c_int) -> c_int;
+    pub fn grantpt(fd: c_int) -> c_int;
+    pub fn unlockpt(fd: c_int) -> c_int;
+    pub fn syslog(priority: c_int, format: *const c_char, ...) -> c_int;
+    pub fn setutxent();
+    pub fn endutxent();
+    pub fn getutxent() -> *mut utmpx;
+    pub fn pututxline(ut: *const utmpx) -> *mut utmpx;
+    pub fn updwtmpx(file: *const c_char, ut: *const utmpx);
     pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     pub fn signal(signum: c_int, handler: sig_t) -> sig_t;
     pub fn chroot(path: *const c_char) -> c_int;

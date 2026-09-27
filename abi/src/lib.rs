@@ -6,20 +6,17 @@ pub mod ipc;
 // no_std；内核与用户态（libsystem/dynlib）经 Cargo path 依赖引用本 crate。
 // 历史路径：abi/syscall_numbers.rs（已 crate 化，禁止再用 #[path] 包含）。
 //
-// 编号分区原则（不沿用 Linux 编号顺序）：
-//   1. 经典 Unix 调用直接采用 FreeBSD 谱系编号（sys/kern/syscalls.master，
-//      与 BSD/macOS 传统一致，便于文献对照与生态迁移）；
-//   2. Forma 原生族（BSD 没有的调用）从 640 起按子系统分块，每块 16 宽；
-//      606-639 留给 FreeBSD 上游增长；
-//   3. 预留区：871-899 扩展、900-907 媒体、908-915 IOQ、916-923 AI 加速；
-//   4. 网络调用同样沿用 BSD 编号（socket=97 等），不设独立预留段；
-//   5. errno 数值保持 POSIX 标准（ENOENT=2 等，POSIX.1-2017 定义，四十余
+// 编号分区原则：
+//   1. 编号表按 Forma 自身子系统分块排布，不沿用外部内核的编号表；
+//   2. 原生族从 640 起按子系统分块，每块 16 宽；606-639 留作经典 Unix 族增长；
+//   3. 预留区：883-899 扩展、900-907 媒体、908-915 IOQ、916-923 AI 加速；
+//   4. errno 数值保持 POSIX 标准（ENOENT=2 等，POSIX.1-2017 定义，四十余
 //      年未变，无漂移风险；内核取负值、用户态取正值，与所有 Unix 一致）。
 //
 // 本文件是 syscall 编号的唯一来源：任何其他位置的编号定义都是错误。
 // 修改编号 = 内核 + libsystem 同步重编译（两者均经 abi:: 命名常量引用）。
 
-// ---- 系统控制（BSD 谱系 + Forma 原生） ----
+// ---- 系统控制 ----
 pub const SYS_REBOOT: u32 = 55;
 pub const SYS_GETRANDOM: u32 = 563;
 pub const SYS_SYSLOG: u32 = 659;
@@ -28,7 +25,7 @@ pub const SYS_RTC_READ: u32 = 661;
 pub const SYS_ARCH_PRCTL: u32 = 662;
 pub const SYS_REBOOT_HARD: u32 = 671;
 
-// ---- 进程与线程（BSD 谱系 + Forma 原生） ----
+// ---- 进程与线程 ----
 pub const SYS_EXIT: u32 = 1;
 pub const SYS_FORK: u32 = 2;
 pub const SYS_WAIT4: u32 = 7;
@@ -56,7 +53,7 @@ pub const SYS_FUTEX: u32 = 676;
 pub const SYS_WAIT: u32 = 677;
 pub const SYS_EXIT_GROUP: u32 = 678;
 
-// ---- 内存与共享内存（BSD 谱系 + Forma 原生） ----
+// ---- 内存与共享内存 ----
 pub const SYS_MSYNC: u32 = 65;
 pub const SYS_MUNMAP: u32 = 73;
 pub const SYS_MPROTECT: u32 = 74;
@@ -71,7 +68,7 @@ pub const SYS_SHM_RESIZE: u32 = 646;
 pub const SYS_SHM_UNMAP: u32 = 647;
 pub const SYS_RESIZE: u32 = 648;
 
-// ---- 文件与目录（BSD 谱系 + Forma 原生） ----
+// ---- 文件与目录 ----
 pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
 pub const SYS_OPEN: u32 = 5;
@@ -111,8 +108,12 @@ pub const SYS_STAT_META: u32 = 656;
 pub const SYS_FSTAT_META: u32 = 657;
 pub const SYS_CREAT: u32 = 720;
 pub const SYS_STAT: u32 = 721;
+pub const SYS_LCHOWN: u32 = 722;
+pub const SYS_FACCESSAT: u32 = 723;
+pub const SYS_FCHMODAT: u32 = 724;
+pub const SYS_FCHOWNAT: u32 = 725;
 
-// ---- fd 管理与多路复用（BSD 谱系） ----
+// ---- fd 管理与多路复用 ----
 pub const SYS_DUP: u32 = 41;
 pub const SYS_PIPE: u32 = 42;
 pub const SYS_IOCTL: u32 = 54;
@@ -120,7 +121,7 @@ pub const SYS_DUP2: u32 = 90;
 pub const SYS_SELECT: u32 = 93;
 pub const SYS_POLL: u32 = 209;
 
-// ---- 信号（BSD 谱系 + Forma 原生） ----
+// ---- 信号 ----
 pub const SYS_KILL: u32 = 37;
 pub const SYS_SIGACTION: u32 = 46;
 pub const SYS_SIGPROCMASK: u32 = 48;
@@ -131,7 +132,7 @@ pub const SYS_SIGNAL_WAIT: u32 = 690;
 pub const SYS_SIGNAL_TRYWAIT: u32 = 691;
 pub const SYS_SIGRESTORER: u32 = 692;
 
-// ---- 时间（BSD 谱系 + Forma 原生） ----
+// ---- 时间 ----
 pub const SYS_CLOCK_GETTIME: u32 = 232;
 pub const SYS_NANOSLEEP: u32 = 240;
 pub const SYS_TIMERFD_CREATE: u32 = 704;
@@ -139,7 +140,7 @@ pub const SYS_TIMERFD_SETTIME: u32 = 705;
 pub const SYS_TIMERFD_GETTIME: u32 = 706;
 pub const SYS_CLOCK_NANOSLEEP: u32 = 707;
 
-// ---- 调度（BSD 谱系 + Forma 原生） ----
+// ---- 调度 ----
 pub const SYS_SCHED_SETPARAM: u32 = 327;
 pub const SYS_SCHED_GETPARAM: u32 = 328;
 pub const SYS_SCHED_SETSCHEDULER: u32 = 329;
@@ -150,7 +151,7 @@ pub const SYS_SCHED_SETAFFINITY: u32 = 753;
 pub const SYS_SCHED_GETAFFINITY: u32 = 754;
 pub const SYS_LAST_SCHED: u32 = 755;
 
-// ---- 终端与会话（BSD 谱系 + Forma 原生） ----
+// ---- 终端与会话 ----
 pub const SYS_GETPGRP: u32 = 81;
 pub const SYS_SETPGID: u32 = 82;
 pub const SYS_SETSID: u32 = 147;
@@ -165,7 +166,7 @@ pub const SYS_TCGETPGRP: u32 = 741;
 pub const SYS_TCSETPGRP: u32 = 742;
 pub const SYS_SYSTEM_WRITE: u32 = 743;
 
-// ---- 端口 IPC（Forma 原生） ----
+// ---- 端口 IPC ----
 pub const SYS_PORT_CREATE: u32 = 768;
 pub const SYS_PORT_SEND: u32 = 769;
 pub const SYS_PORT_RECV: u32 = 770;
@@ -174,7 +175,7 @@ pub const SYS_PORT_TRYRECV: u32 = 772;
 pub const SYS_PORT_ACCEPT: u32 = 773;
 pub const SYS_PORT_SETOPT: u32 = 774;
 
-// ---- 命名空间（Forma 原生） ----
+// ---- 命名空间 ----
 pub const SYS_NS_CREATE: u32 = 784;
 pub const SYS_NS_REGISTER: u32 = 785;
 pub const SYS_NS_REGISTER_NAMED: u32 = 786;
@@ -183,7 +184,7 @@ pub const SYS_NS_LOOKUP: u32 = 788;
 pub const SYS_NS_LOOKUP_IN: u32 = 789;
 pub const SYS_NS_LIST: u32 = 790;
 
-// ---- DSM 设备服务（Forma 原生） ----
+// ---- DSM 设备服务 ----
 pub const SYS_DSM_DEVLIST: u32 = 800;
 pub const SYS_DSM_DRIVER_REGISTER: u32 = 801;
 pub const SYS_DSM_DRIVER_HEARTBEAT: u32 = 802;
@@ -197,7 +198,7 @@ pub const SYS_DSM_LOOKUP: u32 = 809;
 pub const SYS_DSM_SVC_REGISTER: u32 = 810;
 pub const SYS_DSM_SVC_QUERY: u32 = 811;
 
-// ---- 动态装载（Forma 原生） ----
+// ---- 动态装载 ----
 pub const SYS_RTLD_ENTER: u32 = 832;
 pub const SYS_RTLD_EPOCH: u32 = 833;
 pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = 834;
@@ -208,7 +209,7 @@ pub const SYS_RTLD_ROLLBACK_TLS: u32 = 838;
 pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = 839;
 pub const SYS_RTLD_REGISTER_FINI: u32 = 840;
 
-// ---- 能力与安全（Forma 原生） ----
+// ---- 能力与安全 ----
 pub const SYS_CAP_CREATE: u32 = 848;
 pub const SYS_CAP_CLONE: u32 = 849;
 pub const SYS_CAP_CLOSE: u32 = 850;
@@ -233,7 +234,21 @@ pub const SYS_GROUP_SET: u32 = 868;
 pub const SYS_SECUREBITS: u32 = 869;
 pub const SYS_PRIVILEGE_DROP: u32 = 870;
 
-// ---- 网络（BSD 谱系，实现时启用） ----
+// POSIX 身份三元组（ruid/euid/suid + rgid/egid/sgid + 补充组）
+pub const SYS_GETEUID: u32 = 871;
+pub const SYS_GETEGID: u32 = 872;
+pub const SYS_GETGROUPS: u32 = 873;
+pub const SYS_SETGROUPS: u32 = 874;
+pub const SYS_SETEUID: u32 = 875;
+pub const SYS_SETEGID: u32 = 876;
+pub const SYS_SETREUID: u32 = 877;
+pub const SYS_SETREGID: u32 = 878;
+pub const SYS_SETRESUID: u32 = 879;
+pub const SYS_SETRESGID: u32 = 880;
+pub const SYS_GETRESUID: u32 = 881;
+pub const SYS_GETRESGID: u32 = 882;
+
+// ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;
 pub const SYS_SENDMSG: u32 = 28;
 pub const SYS_RECVFROM: u32 = 29;
@@ -252,13 +267,18 @@ pub const SYS_SENDTO: u32 = 133;
 pub const SYS_SHUTDOWN: u32 = 134;
 pub const SYS_SOCKETPAIR: u32 = 135;
 
-// ---- 网络辅助（Forma 原生） ----
+// ---- 网络辅助 ----
 pub const SYS_GETIFADDRS: u32 = 666;
 pub const SYS_IF_NAMETOINDEX: u32 = 667;
 
+// ---- IOQ 批量 IPC（908-915 段） ----
+pub const SYS_IOQ_SUBMIT: u32 = 908;
+pub const SYS_IOQ_COMPLETE: u32 = 909;
+pub const SYS_IOQ_POLL: u32 = 910;
+
 // ---- 预留区（尚未实现，禁止占用） ----
-// 871-899  扩展预留
+// 883-899  扩展预留
 // 900-907  媒体管线预留（共享帧 + DSM 服务）
-// 908-915  IOQ 完成队列预留
+// 908-915  IOQ 完成队列（908-910 已实现，911-915 预留）
 // 916-923  AI 加速器预留
 

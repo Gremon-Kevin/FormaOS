@@ -296,10 +296,20 @@ fn current_trapframe() -> *mut TrapFrame {
 // 内核态与用户态驱动经此统一分发。
 /// Nonzero = svc_wait rewound rip-2 and yielded (idle wakeup path);
 /// trap_handler writes rax back to the original syscall number.
-pub(crate) static REPLAY_NR: AtomicU32 = AtomicU32::new(0);
+///
+/// Per-CPU: on SMP two cores can be in the svc_wait replay path
+/// simultaneously; a single global atomic would lose one core's
+/// syscall number. Each CPU owns its own slot.
+static REPLAY_NR: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
 pub(crate) fn take_replay_nr() -> u64 {
-    REPLAY_NR.swap(0, Ordering::Relaxed) as u64
+    let cpu = crate::percpu::cpu_id() as usize;
+    REPLAY_NR[cpu].swap(0, Ordering::Relaxed) as u64
+}
+
+pub(crate) fn set_replay_nr(nr: u32) {
+    let cpu = crate::percpu::cpu_id() as usize;
+    REPLAY_NR[cpu].store(nr, Ordering::Relaxed);
 }
 
 pub(crate) fn block_and_restart_syscall() -> i32 {
@@ -378,10 +388,18 @@ pub(crate) fn current_proc_slot() -> usize {
     slot
 }
 
+/// fd 表上限(存量修复:此前无上限——dup2 任意大 newfd 一次性扩容数十 MB
+/// fd 表,普通用户可反复调用耗尽内核内存;且 set_fd_entry 扩容失败时静默
+/// 跳过,dup2 返回假成功)。
+pub const FD_LIMIT: usize = 4096;
+
 fn alloc_fd(slot: usize) -> Option<usize> {
     let mut procs = process::table_locked();
     if let Some(i) = procs[slot].caps.iter().position(|e| e.is_free()) {
         return Some(i);
+    }
+    if procs[slot].caps.len() >= FD_LIMIT {
+        return None;
     }
     procs[slot].caps.try_reserve(1).ok()?;
     procs[slot].caps.push(CapEntry::free());
@@ -562,8 +580,9 @@ fn str_from_buf(buf: &[u8]) -> &str {
 // items that external callers (idt.rs) need via `crate::syscall::`.
 // -----------------------------------------------------------------------
 mod sys_fs;
-mod sys_ipc;
 mod sys_io;
+mod sys_ioq;
+mod sys_ipc;
 pub(crate) mod sys_mm;
 mod sys_pgrp;
 mod sys_poll;
@@ -577,7 +596,8 @@ pub use sys_ptrace::{ptrace_stop_for_wait, ptrace_syscall_enter};
 pub use sys_signal::deliver_signals;
 
 use sys_fs::{
-    sys_access, sys_chmod, sys_fstat_meta, sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
+    sys_access, sys_chmod, sys_faccessat, sys_fchmodat, sys_fchownat, sys_fstat_meta,
+    sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
 };
 use sys_fs::{
@@ -593,6 +613,7 @@ use sys_ipc::{
     sys_sig_trywait, sys_sig_wait,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe};
+use sys_ioq::{sys_ioq_complete, sys_ioq_poll, sys_ioq_submit};
 use sys_mm::{
     sys_dsm_shm_create, sys_dsm_shm_attach, sys_dsm_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
     sys_rtld_map_shared_image_page, sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
@@ -603,11 +624,13 @@ use sys_pgrp::{
 };
 use sys_ptrace::sys_ptrace;
 use sys_proc::{
-    sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getprocs, sys_rtld_enter,
+    sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getgroups, sys_getprocs,
+    sys_getresgid, sys_getresuid, sys_rtld_enter,
     sys_rtld_register_fini, sys_rtld_register_tls, sys_rtld_rollback_tls,
     sys_rtld_epoch, sys_rtld_tls_module_offset, sys_rtld_unregister_tls,
     sys_sched_getparam, sys_sched_getscheduler, sys_sched_setparam, sys_sched_setscheduler,
-    sys_setgid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
+    sys_setegid, sys_seteuid, sys_setgid, sys_setgroups, sys_setregid, sys_setresgid,
+    sys_setresuid, sys_setreuid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
     sys_waitpid,
 };
 use sys_signal::{sys_kill, sys_sigaction, sys_sigprocmask, sys_sigrestorer, sys_sigreturn};
@@ -645,9 +668,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_CHDIR as u64 => sys_chdir(a),
         n if n == abi::SYS_MKNOD as u64 => sys_mknod(a, b as u32),
         n if n == abi::SYS_GETPID as u64 => sched::current_pid() as i32,
-        n if n == abi::SYS_GETUID as u64 => crate::security::current().uid as i32,
+        n if n == abi::SYS_GETUID as u64 => crate::security::current().ruid as i32,
         n if n == abi::SYS_ACCESS as u64 => sys_access(a, b as u32),
-        n if n == abi::SYS_GETGID as u64 => crate::security::current().gid as i32,
+        n if n == abi::SYS_GETGID as u64 => crate::security::current().rgid as i32,
         n if n == abi::SYS_UMASK as u64 => sys_umask(a as u32),
         n if n == abi::SYS_KILL as u64 => sys_kill(a as i32, b as u32),
         n if n == abi::SYS_RENAME as u64 => sys_rename(a, b),
@@ -689,16 +712,32 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_FSTAT_META as u64 => sys_fstat_meta(a as u32, b),
         n if n == abi::SYS_FSTATAT as u64 => sys_fstatat(a as i32, b, c, d as u32),
         n if n == abi::SYS_UNLINKAT as u64 => sys_unlinkat(a as i32, b, c as u32),
+        n if n == abi::SYS_FACCESSAT as u64 => sys_faccessat(a as i32, b, c as u32, d as u32),
+        n if n == abi::SYS_FCHMODAT as u64 => sys_fchmodat(a as i32, b, c as u32, d as u32),
+        n if n == abi::SYS_FCHOWNAT as u64 => sys_fchownat(a as i32, b, c as u32, d as u32, e as u32),
         n if n == abi::SYS_RENAMEAT as u64 => sys_renameat(a as i32, b, c as i32, d),
         n if n == abi::SYS_FCHDIR as u64 => sys_fchdir(a as u32),
         n if n == abi::SYS_SYMLINK as u64 => sys_symlink(a, b as i32, c),
         n if n == abi::SYS_LINK as u64 => sys_link(a as i32, b, c as i32, d),
+        n if n == abi::SYS_FCNTL as u64 => sys_fs::sys_fcntl(a as u32, b as u32, c),
         n if n == abi::SYS_READLINK as u64 => sys_readlink(a as i32, b, c, d as u32),
         n if n == abi::SYS_UTIMENSAT as u64 => sys_fs::sys_utimensat(a as i32, b, c, d as u32),
         n if n == abi::SYS_FUTIMENS as u64 => sys_fs::sys_futimens(a as u32, b),
         n if n == abi::SYS_SETUID as u64 => sys_setuid(a as u32),
         n if n == abi::SYS_SETGID as u64 => sys_setgid(a as u32),
         n if n == abi::SYS_SYSTEM_WRITE as u64 => sys_system_write(a as u32),
+        n if n == abi::SYS_GETEUID as u64 => crate::security::current().euid as i32,
+        n if n == abi::SYS_GETEGID as u64 => crate::security::current().egid as i32,
+        n if n == abi::SYS_GETGROUPS as u64 => sys_getgroups(a as u32, b),
+        n if n == abi::SYS_SETGROUPS as u64 => sys_setgroups(a as u32, b),
+        n if n == abi::SYS_SETEUID as u64 => sys_seteuid(a as u32),
+        n if n == abi::SYS_SETEGID as u64 => sys_setegid(a as u32),
+        n if n == abi::SYS_SETREUID as u64 => sys_setreuid(a as u32, b as u32),
+        n if n == abi::SYS_SETREGID as u64 => sys_setregid(a as u32, b as u32),
+        n if n == abi::SYS_SETRESUID as u64 => sys_setresuid(a as u32, b as u32, c as u32),
+        n if n == abi::SYS_SETRESGID as u64 => sys_setresgid(a as u32, b as u32, c as u32),
+        n if n == abi::SYS_GETRESUID as u64 => sys_getresuid(a, b, c),
+        n if n == abi::SYS_GETRESGID as u64 => sys_getresgid(a, b, c),
         n if n == abi::SYS_MUNMAP as u64 => sys_munmap(a, b),
         n if n == abi::SYS_FTRUNCATE as u64 => sys_ftruncate(a as u32, b),
         n if n == abi::SYS_WAIT4 as u64 => sys_waitpid(a as i32, b, c as u32),
@@ -792,12 +831,16 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     n if n == abi::SYS_TIMERFD_GETTIME as u64 => return sys_timerfd_gettime(a as u32, b) as i64 as u64,
     n if n == abi::SYS_BOOT_LOG_DUMP as u64 => return sys_fs::sys_boot_log_dump(a as u64, b as u32) as i64 as u64,
     n if n == abi::SYS_CHOWN as u64 => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
+    n if n == abi::SYS_LCHOWN as u64 => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
     n if n == abi::SYS_FSYNC as u64 => return sys_fs::sys_fsync(a as u32) as i64 as u64,
     n if n == abi::SYS_REBOOT_HARD as u64 => { crate::acpi::reboot(); }
     n if n == abi::SYS_FLOCK as u64 => return sys_fs::sys_flock(a as u32, b as u32) as i64 as u64,
     n if n == abi::SYS_FCHMOD as u64 => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
     n if n == abi::SYS_FCHOWN as u64 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
     n if n == abi::SYS_RESIZE as u64 => return sys_fs::sys_resize(a) as i64 as u64,
+    n if n == abi::SYS_IOQ_SUBMIT as u64 => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
+    n if n == abi::SYS_IOQ_COMPLETE as u64 => return sys_ioq_complete(a as u32) as i64 as u64,
+    n if n == abi::SYS_IOQ_POLL as u64 => return sys_ioq_poll(a as u32) as i64 as u64,
         _ => ENOSYS,
     };
     // Preserve negative errno values across the 64-bit syscall ABI.
@@ -868,7 +911,9 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
             if wake_bitset == 0 {
                 return EINVAL;
             }
+            let me = crate::percpu::cpu_id();
             let mut woken = 0;
+            let mut local_wake = false;
             let mut procs = process::table_locked();
             if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid && p.is_alive()) {
                 for thread in proc.threads.iter_mut() {
@@ -883,19 +928,22 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                         thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
                         thread.state = process::ThreadState::Runnable;
                         // P4.5：唤醒入队目标核 + 跨核 IPI。
-                        // wake_thread 路径统一处理入队与 IPI。
                         let prio = thread.priority.saturating_add(thread.prio_boost);
-                        // dequeue 后若线程已非 Runnable 则丢弃。
                         let target_cpu = thread.last_cpu as u32;
                         crate::sched::rq_enqueue_on(target_cpu, pid, thread.tid, prio, thread.vruntime);
-                        if target_cpu != crate::percpu::cpu_id() {
+                        if target_cpu == me {
+                            local_wake = true;
+                        } else {
                             crate::apic::send_ipi(target_cpu as u8);
                         }
                         woken += 1;
                     }
                 }
             }
-            if woken > 0 {
+            drop(procs);
+            // Only request a reschedule if a thread was woken on this CPU;
+            // cross-CPU wakes are handled by the IPI.
+            if local_wake {
                 sched::schedule();
             }
             woken
@@ -905,8 +953,10 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 return EINVAL;
             }
             let requeue_count = usize::try_from(timeout_or_requeue).unwrap_or(usize::MAX);
+            let me = crate::percpu::cpu_id();
             let mut woken = 0;
             let mut moved = 0;
+            let mut local_wake = false;
             let mut procs = process::table_locked();
             if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid && p.is_alive()) {
                 for thread in proc.threads.iter_mut() {
@@ -918,10 +968,11 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                         thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
                         thread.state = process::ThreadState::Runnable;
                         let prio = thread.priority.saturating_add(thread.prio_boost);
-                        // P4.5：同上，FUTEX_WAKE 的唤醒走同一路径。
                         let target_cpu = thread.last_cpu as u32;
                         crate::sched::rq_enqueue_on(target_cpu, pid, thread.tid, prio, thread.vruntime);
-                        if target_cpu != crate::percpu::cpu_id() {
+                        if target_cpu == me {
+                            local_wake = true;
+                        } else {
                             crate::apic::send_ipi(target_cpu as u8);
                         }
                         woken += 1;
@@ -934,7 +985,7 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 }
             }
             drop(procs);
-            if woken != 0 { sched::schedule(); }
+            if local_wake { sched::schedule(); }
             woken
         }
         _ => EINVAL,

@@ -9,6 +9,9 @@
 // This is NOT a Linux emulation layer.
 
 use crate::*;
+use crate::impl_x86_64::posix_error;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 include!("macros.rs");
 
 pub const AT_EACCESS: c_int = 0x200;
@@ -451,7 +454,11 @@ pub extern "C" fn fdatasync(fd: c_int) -> c_int { fsync(fd) }
 #[no_mangle]
 pub extern "C" fn sync() {}
 #[no_mangle]
-pub extern "C" fn flock(_: c_int, _: c_int) -> c_int { 0 }
+pub extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    // 存量修复:假成功 → 真 syscall(内核 flock(2) 已实现;close 释放
+    // 语义本轮已修)。
+    (unsafe { crate::impl_x86_64::errno_wrap(crate::impl_x86_64::syscall2(SYS_flock, fd as u64, op as u64)) }) as c_int
+}
 #[no_mangle]
 pub extern "C" fn posix_fadvise(_: c_int, _: off_t, _: off_t, _: c_int) -> c_int { 0 }
 #[no_mangle]
@@ -503,19 +510,23 @@ pub extern "C" fn nice(_: c_int) -> c_int { 0 }
 #[no_mangle]
 pub extern "C" fn getpriority(_: c_int, _: c_int) -> c_int { 0 }
 #[no_mangle]
-pub extern "C" fn setpriority(_: c_int, _: c_int, _: c_int) -> c_int { 0 }
-#[no_mangle]
-pub extern "C" fn getgroups(size: c_int, list: *mut gid_t) -> c_int {
-    if size < 0 { return -EINVAL; }
-    if size > 0 && !list.is_null() { unsafe { *list = getgid(); } }
-    1
+pub extern "C" fn setpriority(_: c_int, _: c_int, _: c_int) -> c_int {
+    // sched_setparam 已有真实现;优先级 nice 语义未支持,诚实 ENOSYS。
+    posix_error(ENOSYS)
 }
 #[no_mangle]
-pub extern "C" fn waitid(_: c_int, _: c_uint, _: *mut siginfo_t, _: c_int) -> c_int { -ECHILD }
+pub extern "C" fn waitid(_: c_int, _: c_uint, _: *mut siginfo_t, _: c_int) -> c_int {
+    posix_error(ECHILD)
+}
 #[no_mangle]
-pub extern "C" fn sethostname(_: *const c_char, _: size_t) -> c_int { 0 }
+pub extern "C" fn sethostname(_: *const c_char, _: size_t) -> c_int {
+    // 存量修复:假成功 → 诚实 EPERM(内核未实现主机名设置)。
+    posix_error(EPERM)
+}
 #[no_mangle]
-pub extern "C" fn setdomainname(_: *const c_char, _: size_t) -> c_int { 0 }
+pub extern "C" fn setdomainname(_: *const c_char, _: size_t) -> c_int {
+    posix_error(EPERM)
+}
 
 
 #[no_mangle]
@@ -556,11 +567,19 @@ pub extern "C" fn cfsetispeed(termios: *mut crate::termios, speed: speed_t) -> c
 pub extern "C" fn cfmakeraw(termios: *mut crate::termios) {
     if termios.is_null() { return; }
     unsafe {
-        (*termios).c_iflag &= !(IGNBRK | BRKINT | PARMRK | ISTRIP | ICRNL | IXON);
-        (*termios).c_oflag &= !OPOST;
-        (*termios).c_lflag &= !(ECHO | ICANON | ISIG);
-        (*termios).c_cflag &= !0x0300;
-        (*termios).c_cflag |= CS8;
+        // 存量修复:补全 POSIX raw 模式清除位(INLCR/IGNCR/ECHONL/IEXTEN/
+        // CSIZE/PARENB)并设 VMIN=1/VTIME=0——sudo/su 关回显路径依赖完整
+        // raw 语义。位值用字面量规避 u32/u64 常量类型冲突:
+        // IGNBRK 0x1|BRKINT 0x2|PARMRK 0x8|ISTRIP 0x20|INLCR 0x40|
+        // IGNCR 0x80|ICRNL 0x100|IXON 0x400。
+        (*termios).c_iflag &= !0x05EB;
+        (*termios).c_oflag &= !0x0001; // OPOST
+        // ECHO 0x8|ECHONL 0x40|ICANON 0x2|ISIG 0x1|IEXTEN 0x8000。
+        (*termios).c_lflag &= !0x804B;
+        (*termios).c_cflag &= !0x0130; // CSIZE|PARENB
+        (*termios).c_cflag |= 0x0300; // CS8
+        (*termios).c_cc[6] = 1; // VMIN
+        (*termios).c_cc[7] = 0; // VTIME
     }
 }
 #[no_mangle]
@@ -573,7 +592,10 @@ pub extern "C" fn ttyname_r(_fd: c_int, buf: *mut c_char, buflen: size_t) -> c_i
     0
 }
 #[no_mangle]
-pub extern "C" fn clock_settime(_: clockid_t, _: *const timespec) -> c_int { 0 }
+pub extern "C" fn clock_settime(_: clockid_t, _: *const timespec) -> c_int {
+    // 存量修复:假成功(内核无时钟设置能力)→ 诚实 EPERM。
+    posix_error(EPERM)
+}
 #[no_mangle]
 pub extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, size: size_t) -> ssize_t {
     readlink(path, buf, size)
@@ -605,7 +627,9 @@ pub extern "C" fn sigwait(_: *const sigset_t, sig: *mut c_int) -> c_int {
     }
 }
 #[no_mangle]
-pub extern "C" fn sigsuspend(_: *const sigset_t) -> c_int { -EINTR }
+pub extern "C" fn sigsuspend(_: *const sigset_t) -> c_int {
+    posix_error(EINTR)
+}
 #[no_mangle]
 pub extern "C" fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int {
     let rc = sigprocmask(how, set, oldset);
@@ -615,17 +639,37 @@ pub extern "C" fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut
 pub extern "C" fn raise(sig: c_int) -> c_int { kill(getpid(), sig) }
 #[no_mangle]
 pub extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
-    mknodat(AT_FDCWD, path, mode, dev)
+    // 存量修复:此前 mknodat 偷换成 mkdir——调用者以为建设备/FIFO 节点,
+    // 实际建出目录,语义完全错误。内核 mknod 目前只建普通文件(亦非
+    // mknod 语义),诚实返 ENOSYS,等内核设备节点支持后接通。
+    let _ = (path, mode, dev);
+    posix_error(ENOSYS)
 }
 #[no_mangle]
-pub extern "C" fn utimes(_: *const c_char, _: *const timeval) -> c_int { 0 }
+pub extern "C" fn utimes(path: *const c_char, times: *const timeval) -> c_int {
+    // 存量修复:假成功 → 转换为 utimensat(内核已实现真语义)。
+    let mut ts: [timespec; 2] = unsafe { core::mem::zeroed() };
+    if !times.is_null() {
+        for i in 0..2 {
+            let tv = unsafe { *times.add(i) };
+            ts[i].tv_sec = tv.tv_sec as i64;
+            ts[i].tv_nsec = (tv.tv_usec as i64) * 1000;
+        }
+    }
+    utimensat(-100, path, ts.as_ptr(), 0)
+}
 #[no_mangle]
-pub extern "C" fn lutimes(_: *const c_char, _: *const timeval) -> c_int { 0 }
+pub extern "C" fn lutimes(_: *const c_char, _: *const timeval) -> c_int {
+    posix_error(ENOSYS)
+}
 
 
 
 #[no_mangle]
-pub extern "C" fn mkfifoat(_: c_int, _: *const c_char, _: mode_t) -> c_int { 0 }
+pub extern "C" fn mkfifoat(_: c_int, _: *const c_char, _: mode_t) -> c_int {
+    // 存量修复:假成功 → 诚实 ENOSYS(内核 FIFO 节点未支持)。
+    posix_error(ENOSYS)
+}
 #[no_mangle]
 pub extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c_int {
     execve(path, argv, core::ptr::null())
@@ -640,22 +684,8 @@ pub extern "C" fn truncate(path: *const c_char, length: off_t) -> c_int {
     unsafe { close(fd); }
     rc
 }
-#[no_mangle]
-pub extern "C" fn seteuid(uid: uid_t) -> c_int { setuid(uid) }
-#[no_mangle]
-pub extern "C" fn setegid(gid: gid_t) -> c_int { setgid(gid) }
-#[unsafe(no_mangle)]
-pub extern "C" fn getgrouplist(_: *const c_char, group: gid_t, groups: *mut gid_t, ngroups: *mut c_int) -> c_int {
-    if ngroups.is_null() { return -1; }
-    unsafe {
-        if *ngroups < 1 { *ngroups = 1; return -1; }
-        if !groups.is_null() { *groups = group; }
-        *ngroups = 1;
-    }
-    1
-}
-#[no_mangle]
-pub extern "C" fn initgroups(_: *const c_char, _: gid_t) -> c_int { 0 }
+// getgrouplist/initgroups 真实现见本文件末尾（group 文件扫描；
+// 此前的返 -1/0 stub 是假成功，已删除——stub 表审计教训）。
 #[no_mangle]
 pub extern "C" fn pause() -> c_int {
     loop {
@@ -716,29 +746,589 @@ pub extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
 pub extern "C" fn fpathconf(_: c_int, _: c_int) -> c_long { -1 }
 #[no_mangle]
 pub extern "C" fn pathconf(_: *const c_char, _: c_int) -> c_long { -1 }
-#[no_mangle]
-pub extern "C" fn getpwnam_r(_: *const c_char, _: *mut passwd, _: *mut c_char, _: size_t, result: *mut *mut passwd) -> c_int {
-    if !result.is_null() { unsafe { *result = core::ptr::null_mut(); } }
-    ENOENT
+
+// ---------------------------------------------------------------------------
+// getpw*/getgr* — /Config/accounts/{passwd,group} 文件解析（正式路径；
+// 内核 vfs_path.rs 的 /etc/* 别名仅为兼容行为，正式代码禁止依赖）。
+//
+// passwd 行 = 7 字段冒号分隔（POSIX），展开为 10 字段 BSD passwd
+// 布局（pw_class=NULL、pw_change=pw_expire=0）；group 行 =
+// name:passwd:gid:members（members 逗号分隔，成员指针数组一并放调用者
+// 缓冲）。全部查找走固定静态缓冲——无 malloc 依赖路径；持自旋锁防并发
+// 撕裂。_r 变体遵循 POSIX 返回值约定（0 成功 / ENOENT 未找到 / ERANGE
+// 缓冲不足）；非 _r 变体返回静态存储指针（POSIX 允许），未找到返回 NULL。
+// ---------------------------------------------------------------------------
+
+const PW_FILE_MAX: usize = 4096;
+/// 身份数据的正式路径（/etc 仅为未来兼容别名，禁止依赖）。
+const PW_PATH_PASSWD: &[u8] = b"/Config/accounts/passwd\0";
+const PW_PATH_GROUP: &[u8] = b"/Config/accounts/group\0";
+/// group 成员指针数组容量（32 成员 + NULL 终止）。
+const GR_MEM_MAX: usize = 33;
+
+struct PwScratch {
+    lock: AtomicBool,
+    file: [u8; PW_FILE_MAX],
+    /// 非 _r 变体的静态字符串区。
+    out: [u8; PW_FILE_MAX],
+    pwd: passwd,
+    grp: group,
+    grp_mem: [*mut c_char; GR_MEM_MAX],
 }
-#[no_mangle]
-pub extern "C" fn getgrgid_r(_: gid_t, _: *mut group, _: *mut c_char, _: size_t, result: *mut *mut group) -> c_int {
-    if !result.is_null() { unsafe { *result = core::ptr::null_mut(); } }
-    ENOENT
+
+/// Sync wrapper（PwScratch 仅在自旋锁内触碰；仿 lib.rs 的 Heap 先例）。
+struct PwCell(UnsafeCell<PwScratch>);
+unsafe impl Sync for PwCell {}
+
+static PW_SCRATCH: PwCell = PwCell(UnsafeCell::new(PwScratch {
+    lock: AtomicBool::new(false),
+    file: [0; PW_FILE_MAX],
+    out: [0; PW_FILE_MAX],
+    pwd: passwd {
+        pw_name: core::ptr::null_mut(),
+        pw_passwd: core::ptr::null_mut(),
+        pw_uid: 0,
+        pw_gid: 0,
+        pw_gecos: core::ptr::null_mut(),
+        pw_dir: core::ptr::null_mut(),
+        pw_shell: core::ptr::null_mut(),
+        pw_class: core::ptr::null_mut(),
+        pw_change: 0,
+        pw_expire: 0,
+    },
+    grp: group {
+        gr_name: core::ptr::null_mut(),
+        gr_passwd: core::ptr::null_mut(),
+        gr_gid: 0,
+        gr_mem: core::ptr::null_mut(),
+    },
+    grp_mem: [core::ptr::null_mut(); GR_MEM_MAX],
+}));
+
+struct PwGuard;
+
+impl PwGuard {
+    fn acquire() -> Self {
+        let s = unsafe { &*PW_SCRATCH.0.get() };
+        while s.lock.swap(true, core::sync::atomic::Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        PwGuard
+    }
 }
-#[no_mangle]
-pub extern "C" fn getgrnam_r(_: *const c_char, _: *mut group, _: *mut c_char, _: size_t, result: *mut *mut group) -> c_int {
-    if !result.is_null() { unsafe { *result = core::ptr::null_mut(); } }
-    ENOENT
+
+impl Drop for PwGuard {
+    fn drop(&mut self) {
+        let s = unsafe { &*PW_SCRATCH.0.get() };
+        s.lock.store(false, core::sync::atomic::Ordering::Release);
+    }
 }
+
+/// 整文件读入 scratch.file，返回字节数（打开失败返回 0 → 视为空库）。
+fn pw_read_file(s: *mut PwScratch, path: &[u8]) -> usize {
+    let fd = unsafe { open(path.as_ptr() as *const c_char, O_RDONLY) };
+    if fd < 0 {
+        return 0;
+    }
+    let buf = unsafe { core::ptr::addr_of_mut!((*s).file) } as *mut u8;
+    let mut total = 0usize;
+    while total < PW_FILE_MAX {
+        let n = unsafe {
+            read(fd, buf.add(total) as *mut c_void, (PW_FILE_MAX - total) as size_t)
+        };
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    unsafe { close(fd) };
+    total
+}
+
+/// 按分隔符切一行，最多填 out.len() 段（最后一段吞下所有剩余内容）。
+fn split_fields<'a>(line: &'a [u8], sep: u8, out: &mut [&'a [u8]]) -> usize {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    for (i, &b) in line.iter().enumerate() {
+        if b == sep && n + 1 < out.len() {
+            out[n] = &line[start..i];
+            n += 1;
+            start = i + 1;
+        }
+    }
+    out[n] = &line[start..];
+    n + 1
+}
+
+fn parse_u32(b: &[u8]) -> Option<u32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+/// 调用者缓冲内的碰撞分配器：拷 NUL 结尾字符串 / 对齐后放指针数组。
+struct Bump {
+    base: *mut c_char,
+    cap: usize,
+    used: usize,
+}
+
+impl Bump {
+    fn push(&mut self, s: &[u8]) -> Result<*mut c_char, c_int> {
+        if self.used + s.len() + 1 > self.cap {
+            return Err(ERANGE);
+        }
+        unsafe {
+            let p = self.base.add(self.used);
+            core::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, p, s.len());
+            *p.add(s.len()) = 0;
+            self.used += s.len() + 1;
+            Ok(p)
+        }
+    }
+    fn align(&mut self, a: usize) -> Result<(), c_int> {
+        let r = self.used % a;
+        if r != 0 {
+            let pad = a - r;
+            if self.used + pad > self.cap {
+                return Err(ERANGE);
+            }
+            self.used += pad;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    loop {
+        if *p.add(n) as u8 == 0 {
+            break;
+        }
+        n += 1;
+        if n > 256 {
+            return None;
+        }
+    }
+    Some(core::slice::from_raw_parts(p as *const u8, n))
+}
+
+/// 扫描 passwd 文件，找 uid 或 name 命中的行；命中则把字符串复制进
+/// 调用者缓冲并填 pwd（10 字段 BSD 布局）。Ok(true)=命中。
+unsafe fn lookup_passwd(
+    want_uid: Option<uid_t>,
+    want_name: &[u8],
+    pwd: *mut passwd,
+    buf: *mut c_char,
+    buflen: size_t,
+) -> Result<bool, c_int> {
+    let _g = PwGuard::acquire();
+    let s = PW_SCRATCH.0.get();
+    let len = pw_read_file(s, PW_PATH_PASSWD);
+    let file = unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!((*s).file) as *const u8, len)
+    }
+    .to_vec();
+    let mut line_start = 0usize;
+    for i in 0..=len {
+        let at_end = i == len;
+        if at_end || file[i] == b'\n' {
+            let line = &file[line_start..i];
+            line_start = i + 1;
+            if line.is_empty() {
+                continue;
+            }
+            let mut f: [&[u8]; 7] = [&[]; 7];
+            if split_fields(line, b':', &mut f) < 7 {
+                continue;
+            }
+            let uid_ok = match want_uid {
+                Some(u) => parse_u32(f[2]) == Some(u),
+                None => false,
+            };
+            let name_ok = !want_name.is_empty() && f[0] == want_name;
+            if !uid_ok && !name_ok {
+                continue;
+            }
+            let mut b = Bump { base: buf, cap: buflen as usize, used: 0 };
+            let name = b.push(f[0])?;
+            let pass = b.push(f[1])?;
+            let gecos = b.push(f[4])?;
+            let dir = b.push(f[5])?;
+            let shell = b.push(f[6])?;
+            (*pwd).pw_name = name;
+            (*pwd).pw_passwd = pass;
+            (*pwd).pw_uid = parse_u32(f[2]).unwrap_or(0);
+            (*pwd).pw_gid = parse_u32(f[3]).unwrap_or(0);
+            (*pwd).pw_gecos = gecos;
+            (*pwd).pw_dir = dir;
+            (*pwd).pw_shell = shell;
+            (*pwd).pw_class = core::ptr::null_mut();
+            (*pwd).pw_change = 0;
+            (*pwd).pw_expire = 0;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 扫描 group 文件，找 gid 或 name 命中的行；成员指针数组放调用者缓冲。
+unsafe fn lookup_group(
+    want_gid: Option<gid_t>,
+    want_name: &[u8],
+    grp: *mut group,
+    buf: *mut c_char,
+    buflen: size_t,
+) -> Result<bool, c_int> {
+    let _g = PwGuard::acquire();
+    let s = PW_SCRATCH.0.get();
+    let len = pw_read_file(s, PW_PATH_GROUP);
+    let file = unsafe {
+        core::slice::from_raw_parts(core::ptr::addr_of!((*s).file) as *const u8, len)
+    }
+    .to_vec();
+    let mut line_start = 0usize;
+    for i in 0..=len {
+        let at_end = i == len;
+        if at_end || file[i] == b'\n' {
+            let line = &file[line_start..i];
+            line_start = i + 1;
+            if line.is_empty() {
+                continue;
+            }
+            let mut f: [&[u8]; 4] = [&[]; 4];
+            if split_fields(line, b':', &mut f) < 4 {
+                continue;
+            }
+            let gid_ok = match want_gid {
+                Some(g) => parse_u32(f[2]) == Some(g as u32),
+                None => false,
+            };
+            let name_ok = !want_name.is_empty() && f[0] == want_name;
+            if !gid_ok && !name_ok {
+                continue;
+            }
+            let mut b = Bump { base: buf, cap: buflen as usize, used: 0 };
+            let name = b.push(f[0])?;
+            let pass = b.push(f[1])?;
+            let mut mems: [*mut c_char; GR_MEM_MAX] = [core::ptr::null_mut(); GR_MEM_MAX];
+            let mut nm = 0usize;
+            let mut rest = f[3];
+            loop {
+                if nm + 1 >= GR_MEM_MAX {
+                    break;
+                }
+                match rest.iter().position(|&c| c == b',') {
+                    Some(p) => {
+                        let m = &rest[..p];
+                        rest = &rest[p + 1..];
+                        if !m.is_empty() {
+                            mems[nm] = b.push(m)?;
+                            nm += 1;
+                        }
+                    }
+                    None => {
+                        if !rest.is_empty() {
+                            mems[nm] = b.push(rest)?;
+                            nm += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            b.align(core::mem::align_of::<*mut c_char>())?;
+            if (nm + 1) * core::mem::size_of::<*mut c_char>() > b.cap - b.used {
+                return Err(ERANGE);
+            }
+            let arr = b.base.add(b.used) as *mut *mut c_char;
+            for k in 0..=nm {
+                let v = if k < nm { mems[k] } else { core::ptr::null_mut() };
+                core::ptr::write(arr.add(k), v);
+            }
+            b.used += (nm + 1) * core::mem::size_of::<*mut c_char>();
+            (*grp).gr_name = name;
+            (*grp).gr_passwd = pass;
+            (*grp).gr_gid = parse_u32(f[2]).unwrap_or(0);
+            (*grp).gr_mem = arr;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[no_mangle]
-pub extern "C" fn getpwnam(_: *const c_char) -> *mut passwd { core::ptr::null_mut() }
+pub extern "C" fn getpwuid_r(uid: uid_t, pwd: *mut passwd, buf: *mut c_char, buflen: size_t, result: *mut *mut passwd) -> c_int {
+    if result.is_null() {
+        return EINVAL;
+    }
+    unsafe { *result = core::ptr::null_mut(); }
+    match unsafe { lookup_passwd(Some(uid), b"", pwd, buf, buflen) } {
+        Ok(true) => {
+            unsafe { *result = pwd; }
+            0
+        }
+        Ok(false) => ENOENT,
+        Err(e) => e,
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn getpwuid(_: uid_t) -> *mut passwd { core::ptr::null_mut() }
+pub extern "C" fn getpwnam_r(name: *const c_char, pwd: *mut passwd, buf: *mut c_char, buflen: size_t, result: *mut *mut passwd) -> c_int {
+    if result.is_null() {
+        return EINVAL;
+    }
+    unsafe { *result = core::ptr::null_mut(); }
+    let nb = match unsafe { cstr_bytes(name) } {
+        Some(v) => v,
+        None => return EINVAL,
+    };
+    match unsafe { lookup_passwd(None, nb, pwd, buf, buflen) } {
+        Ok(true) => {
+            unsafe { *result = pwd; }
+            0
+        }
+        Ok(false) => ENOENT,
+        Err(e) => e,
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn getgrnam(_: *const c_char) -> *mut group { core::ptr::null_mut() }
+pub extern "C" fn getgrgid_r(gid: gid_t, grp: *mut group, buf: *mut c_char, buflen: size_t, result: *mut *mut group) -> c_int {
+    if result.is_null() {
+        return EINVAL;
+    }
+    unsafe { *result = core::ptr::null_mut(); }
+    match unsafe { lookup_group(Some(gid), b"", grp, buf, buflen) } {
+        Ok(true) => {
+            unsafe { *result = grp; }
+            0
+        }
+        Ok(false) => ENOENT,
+        Err(e) => e,
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn getgrgid(_: gid_t) -> *mut group { core::ptr::null_mut() }
+pub extern "C" fn getgrnam_r(name: *const c_char, grp: *mut group, buf: *mut c_char, buflen: size_t, result: *mut *mut group) -> c_int {
+    if result.is_null() {
+        return EINVAL;
+    }
+    unsafe { *result = core::ptr::null_mut(); }
+    let nb = match unsafe { cstr_bytes(name) } {
+        Some(v) => v,
+        None => return EINVAL,
+    };
+    match unsafe { lookup_group(None, nb, grp, buf, buflen) } {
+        Ok(true) => {
+            unsafe { *result = grp; }
+            0
+        }
+        Ok(false) => ENOENT,
+        Err(e) => e,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// initgroups / getgrouplist — /Config/accounts/group 成员关系扫描。
+// glibc 语义：getgrouplist 入参 *ngroups = 缓冲容量；全部装得下返回组数，
+// 装不下返回 -1 并把 *ngroups 更新为需要的组数。base_gid（主组）总是
+// 第一项，即使 group 文件里没有把 user 列为该组成员。
+// ---------------------------------------------------------------------------
+
+/// 扫描 group 文件（PwGuard 下复用 scratch 文件缓冲），收集 user 属于的
+/// 组 gid：base_gid 先入，随后按文件顺序追加 members 命中的组。
+/// 返回总数（可超过 out 容量；超出部分不写入）。
+unsafe fn collect_member_gids(user: &[u8], base_gid: gid_t, out: &mut [gid_t]) -> usize {
+    let s = PW_SCRATCH.0.get();
+    let _g = PwGuard::acquire();
+    let len = pw_read_file(s, PW_PATH_GROUP);
+    let file = core::slice::from_raw_parts(
+        core::ptr::addr_of!((*s).file) as *const u8,
+        len,
+    ).to_vec();
+
+    let mut n = 0usize;
+    let mut put = |gid: gid_t| {
+        if n < out.len() {
+            out[n] = gid;
+        }
+        n += 1;
+    };
+    put(base_gid);
+    let mut line_start = 0usize;
+    for i in 0..=len {
+        let at_end = i == len;
+        if at_end || file[i] == b'\n' {
+            let line = &file[line_start..i];
+            line_start = i + 1;
+            if line.is_empty() {
+                continue;
+            }
+            let mut f: [&[u8]; 4] = [&[]; 4];
+            if split_fields(line, b':', &mut f) < 4 {
+                continue;
+            }
+            if f[3].split(|&b| b == b',').any(|m| !m.is_empty() && m == user) {
+                put(parse_u32(f[2]).unwrap_or(0) as gid_t);
+            }
+        }
+    }
+    n
+}
+
+/// initgroups 的组数上界（POSIX 无上限；本系统 group 文件规模远小于此）。
+const INITGROUPS_MAX: usize = 64;
+
+#[no_mangle]
+pub extern "C" fn getgrouplist(user: *const c_char, base_gid: gid_t, groups: *mut gid_t, ngroups: *mut c_int) -> c_int {
+    if ngroups.is_null() {
+        return -1;
+    }
+    let cap = unsafe { *ngroups } as usize;
+    let ub = match unsafe { cstr_bytes(user) } {
+        Some(v) => v,
+        None => {
+            unsafe { *ngroups = 0; }
+            return -1;
+        }
+    };
+    let total = unsafe {
+        collect_member_gids(ub, base_gid, if cap == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(groups, cap) } })
+    };
+    unsafe { *ngroups = total as c_int; }
+    if total <= cap {
+        total as c_int
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn initgroups(user: *const c_char, group: gid_t) -> c_int {
+    let ub = match unsafe { cstr_bytes(user) } {
+        Some(v) => v,
+        None => {
+            crate::impl_x86_64::set_errno(EINVAL);
+            return -1;
+        }
+    };
+    let total = unsafe { collect_member_gids(ub, group, &mut []) };
+    if total > INITGROUPS_MAX {
+        crate::impl_x86_64::set_errno(ENOMEM);
+        return -1;
+    }
+    let mut list = [0 as gid_t; INITGROUPS_MAX];
+    unsafe { collect_member_gids(ub, group, &mut list[..]) };
+    crate::impl_x86_64::setgroups(total, list.as_ptr())
+}
+
+/// 非 _r 变体：结果存静态 scratch（POSIX 允许）。
+#[no_mangle]
+pub extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
+    let s = PW_SCRATCH.0.get();
+    let mut res: *mut passwd = core::ptr::null_mut();
+    let rc = unsafe {
+        lookup_passwd(
+            Some(uid),
+            b"",
+            core::ptr::addr_of_mut!((*s).pwd),
+            (*s).out.as_mut_ptr() as *mut c_char,
+            PW_FILE_MAX,
+        )
+    };
+    if rc == Ok(true) {
+        unsafe {
+            res = core::ptr::addr_of_mut!((*s).pwd);
+        }
+    }
+    res
+}
+
+#[no_mangle]
+pub extern "C" fn getpwnam(name: *const c_char) -> *mut passwd {
+    let s = PW_SCRATCH.0.get();
+    let nb = match unsafe { cstr_bytes(name) } {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+    let mut res: *mut passwd = core::ptr::null_mut();
+    let rc = unsafe {
+        lookup_passwd(
+            None,
+            nb,
+            core::ptr::addr_of_mut!((*s).pwd),
+            (*s).out.as_mut_ptr() as *mut c_char,
+            PW_FILE_MAX,
+        )
+    };
+    if rc == Ok(true) {
+        unsafe {
+            res = core::ptr::addr_of_mut!((*s).pwd);
+        }
+    }
+    res
+}
+
+#[no_mangle]
+pub extern "C" fn getgrgid(gid: gid_t) -> *mut group {
+    let s = PW_SCRATCH.0.get();
+    let mut res: *mut group = core::ptr::null_mut();
+    let rc = unsafe {
+        lookup_group(
+            Some(gid),
+            b"",
+            core::ptr::addr_of_mut!((*s).grp),
+            (*s).out.as_mut_ptr() as *mut c_char,
+            PW_FILE_MAX,
+        )
+    };
+    if rc == Ok(true) {
+        unsafe {
+            (*s).grp_mem[0] = core::ptr::null_mut();
+            (*s).grp.gr_mem = (*s).grp_mem.as_mut_ptr();
+            res = core::ptr::addr_of_mut!((*s).grp);
+        }
+    }
+    res
+}
+
+#[no_mangle]
+pub extern "C" fn getgrnam(name: *const c_char) -> *mut group {
+    let s = PW_SCRATCH.0.get();
+    let nb = match unsafe { cstr_bytes(name) } {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+    let mut res: *mut group = core::ptr::null_mut();
+    let rc = unsafe {
+        lookup_group(
+            None,
+            nb,
+            core::ptr::addr_of_mut!((*s).grp),
+            (*s).out.as_mut_ptr() as *mut c_char,
+            PW_FILE_MAX,
+        )
+    };
+    if rc == Ok(true) {
+        unsafe {
+            (*s).grp_mem[0] = core::ptr::null_mut();
+            (*s).grp.gr_mem = (*s).grp_mem.as_mut_ptr();
+            res = core::ptr::addr_of_mut!((*s).grp);
+        }
+    }
+    res
+}
 #[no_mangle]
 pub extern "C" fn strerror(_: c_int) -> *mut c_char { b"FormaOS error\0".as_ptr() as *mut c_char }
 #[no_mangle]
@@ -764,20 +1354,8 @@ pub extern "C" fn symlinkat(target: *const c_char, _dirfd: c_int, linkpath: *con
     unsafe { symlink(target, linkpath) }
 }
 #[no_mangle]
-pub extern "C" fn faccessat(_dirfd: c_int, path: *const c_char, mode: c_int, _flags: c_int) -> c_int {
-    access(path, mode)
-}
-#[no_mangle]
-pub extern "C" fn fchmodat(_dirfd: c_int, path: *const c_char, mode: mode_t, _flags: c_int) -> c_int {
-    chmod(path, mode)
-}
-#[no_mangle]
-pub extern "C" fn fchownat(_dirfd: c_int, path: *const c_char, owner: uid_t, group: gid_t, _flags: c_int) -> c_int {
-    chown(path, owner, group)
-}
-#[no_mangle]
-pub extern "C" fn mknodat(_: c_int, path: *const c_char, mode: mode_t, _: dev_t) -> c_int {
-    mkdir(path, mode)
+pub extern "C" fn mknodat(_: c_int, _path: *const c_char, _: mode_t, _: dev_t) -> c_int {
+    posix_error(ENOSYS)
 }
 #[no_mangle]
 pub extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
@@ -855,8 +1433,8 @@ pub extern "C" fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut off_t, coun
 pub extern "C" fn splice(_: c_int, _: *mut c_void, _: c_int, _: *mut c_void, _: usize, _: c_uint) -> ssize_t { -(ENOSYS as isize) }
 #[unsafe(no_mangle)]
 pub extern "C" fn res_init() -> c_int { 0 }
-#[unsafe(no_mangle)]
-pub extern "C" fn getauxval(_: c_ulong) -> c_ulong { 0 }
+// getauxval 真实现见 impl_x86_64.rs（初始栈 auxv 走栈；原返 0 的假 stub
+// 已删——它会让 shadow multicall 的 AT_EXECFN setuid 校验永远失败）。
 #[unsafe(no_mangle)]
 pub extern "C" fn gnu_get_libc_version() -> *const c_char { b"2.40\0".as_ptr() as *const c_char }
 #[unsafe(no_mangle)]
@@ -956,9 +1534,8 @@ pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, actions: *c
         exit(127);
     }
 
-    let _ = close(0);
-    let _ = close(1);
-    let _ = close(2);
+    // 存量修复:父进程分支此前 close(0/1/2)——spawn 成功即丢掉调用者自己的
+    // stdio(这应是子进程 file_actions 的事)。删除。
     unsafe { *pid = child; }
     0
 }

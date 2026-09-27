@@ -8,12 +8,11 @@ use std::io::Write;
 fn setsid() -> i64 { unsafe { libc::setsid() as i64 } }
 fn setuid(uid: u32) -> i64 { unsafe { libc::setuid(uid) as i64 } }
 fn setgid(gid: u32) -> i64 { unsafe { libc::setgid(gid) as i64 } }
+fn chown(path: &[u8], uid: u32, gid: u32) -> i64 {
+    unsafe { libc::chown(path.as_ptr() as *const libc::c_char, uid, gid) as i64 }
+}
 fn chdir(path: &str) -> i64 { unsafe { libc::chdir(path.as_ptr() as *const libc::c_char) as i64 } }
 fn setenv(key: &[u8], val: &[u8]) -> i64 { unsafe { libc::setenv(key.as_ptr() as *const libc::c_char, val.as_ptr() as *const libc::c_char, 1) as i64 } }
-fn exec(path: &str) -> i64 {
-    let argv: [*const libc::c_char; 2] = [path.as_ptr() as *const libc::c_char, core::ptr::null()];
-    unsafe { libc::execve(path.as_ptr() as *const libc::c_char, argv.as_ptr(), core::ptr::null()) as i64 }
-}
 fn exit(code: i64) -> ! { unsafe { libc::exit(code as i32) } }
 fn nsleep(ms: u64) { let req = libc::timespec { tv_sec: 0, tv_nsec: (ms * 1_000_000) as i64 }; let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) }; }
 fn open(path: &[u8], flags: u32) -> i32 { unsafe { libc::open(path.as_ptr() as *const libc::c_char, flags as i32) } }
@@ -45,12 +44,87 @@ fn set_echo(on: bool) {
 }
 
 fn field<'a>(line: &'a str, index: usize) -> &'a str { line.split(':').nth(index).unwrap_or("") }
-fn authenticate(user: &str, pass: &str, file: &str) -> Option<(u32, u32)> {
+
+/// 认证命中的账号：uid/gid + passwd 行的 home/shell 字段（NUL 结尾 C 串）。
+struct Account {
+    uid: u32,
+    gid: u32,
+    home: [u8; 64],
+    shell: [u8; 64],
+}
+
+fn authenticate(user: &str, pass: &str, file: &str) -> Option<Account> {
     file.lines().find_map(|line| {
-        if field(line, 0) == user && field(line, 1) == pass {
-            Some((field(line, 2).parse().ok()?, field(line, 3).parse().ok()?))
+        if field(line, 0) == user && verify_password(user, pass) {
+            let mut acct = Account {
+                uid: field(line, 2).parse().ok()?,
+                gid: field(line, 3).parse().ok()?,
+                home: [0; 64],
+                shell: [0; 64],
+            };
+            let home = field(line, 5).as_bytes();
+            let shell = field(line, 6).as_bytes();
+            let hl = home.len().min(63);
+            acct.home[..hl].copy_from_slice(&home[..hl]);
+            let sl = shell.len().min(63);
+            acct.shell[..sl].copy_from_slice(&shell[..sl]);
+            Some(acct)
         } else { None }
     })
+}
+
+/// 口令验证：哈希存 /Config/accounts/shadow（$5$/$6$，sha-crypt 后端；
+/// init 首启把 passwd 明文迁移成 shadow + 字段 2 改 "x"）。无 shadow 行、
+/// 哈希不以 '$' 开头（锁定 "!" / "*" / 空）一律拒绝（fail-closed）。
+const AUTH_DEBUG: bool = false; // 链路验证完毕；排查登录问题时临时置 true
+
+fn verify_password(user: &str, pass: &str) -> bool {
+    let shadow = match std::fs::read_to_string("/Config/accounts/shadow") {
+        Ok(v) => v,
+        Err(e) => {
+            if AUTH_DEBUG { println!("login[dbg]: shadow read err={}", e); }
+            return false; // shadow 文件缺失 = 全部拒绝
+        }
+    };
+    let setting = match shadow.lines().find(|l| field(l, 0) == user).map(|l| field(l, 1)) {
+        Some(h) if h.starts_with('$') => h.to_string(),
+        Some(h) => {
+            if AUTH_DEBUG { println!("login[dbg]: entry not $ (len {})", h.len()); }
+            return false;
+        }
+        None => {
+            if AUTH_DEBUG {
+                let head: String = shadow.chars().take(60).collect();
+                println!("login[dbg]: no entry; len={} head={:?}", shadow.len(), head);
+            }
+            return false;
+        }
+    };
+    let cpass = match std::ffi::CString::new(pass) { Ok(v) => v, Err(_) => return false };
+    let csalt = match std::ffi::CString::new(setting.as_str()) { Ok(v) => v, Err(_) => return false };
+    let ret = unsafe { libc::crypt(cpass.as_ptr(), csalt.as_ptr()) };
+    if ret.is_null() {
+        if AUTH_DEBUG { println!("login[dbg]: crypt returned null"); }
+        return false; // libsystem crypt(3)：不支持的方法返 NULL
+    }
+    let got = unsafe { std::ffi::CStr::from_ptr(ret) }.to_bytes();
+    let ok = ct_eq(got, setting.as_bytes());
+    if AUTH_DEBUG && !ok {
+        println!("login[dbg]: mismatch (got len {}, stored len {})", got.len(), setting.len());
+    }
+    ok
+}
+
+/// 常量时间比较（长度不等直接 false；等长时逐字节异或累积）。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// 从 fd 读一整行（canonical 已由 tty 行规程交付，含 \n）。
@@ -72,7 +146,7 @@ fn main() {
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
     // tcsetpgrp 的"同会话"校验（fg/bg 前台切换）基于它。
     let _ = setsid();
-    let passwd = match std::fs::read_to_string("/etc/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /etc/passwd"); exit(1); } };
+    let passwd = match std::fs::read_to_string("/Config/accounts/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /Config/accounts/passwd"); exit(1); } };
 
     // ===== 控制台 pty 接入：open slave → dup2 到 0/1/2 =====
     // 路径来自 sysmgr 传参（argv[1]，services.conf 配置），缺省 /dev/pts/0。
@@ -120,21 +194,31 @@ fn main() {
     set_echo(false); // 密码不回显
     let pass = read_line();
     set_echo(true);  // 恢复回显（shell 阶段需要）
-    if let Some((uid, gid)) = authenticate(&user, &pass, &passwd) {
-        if setgid(gid) < 0 || setuid(uid) < 0 { println!("login: cannot switch identity"); exit(1); }
-        let home: &[u8] = if uid == 0 { b"/Users/root\0" } else { b"/Users/user1\0" };
-        let _ = chdir(unsafe { core::str::from_utf8_unchecked(home) });
+    if let Some(acct) = authenticate(&user, &pass, &passwd) {
+        // 仍持 root：把登录 pts 划给该用户（DAC 下 shell 才能读写自己的
+        // tty；属主表在内核 ServiceFs，chown 经 /dev 转发写入）。
+        let _ = chown(&pts_path, acct.uid, acct.gid);
+        if setgid(acct.gid) < 0 || setuid(acct.uid) < 0 { println!("login: cannot switch identity"); exit(1); }
+        let _ = unsafe { libc::chdir(acct.home.as_ptr() as *const libc::c_char) };
         setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/System/bin\0");
-        setenv(b"HOME\0", home);
+        setenv(b"HOME\0", &acct.home);
         let user_bytes = {
             let mut v = user.as_bytes().to_vec();
             v.push(0);
             v
         };
         setenv(b"USER\0", &user_bytes);
-        setenv(b"SHELL\0", b"/System/bin/sh\0");
+        setenv(b"LOGNAME\0", &user_bytes);
+        setenv(b"SHELL\0", &acct.shell);
         println!();
-        if exec("/System/bin/sh\0") < 0 { println!("login: cannot start shell"); }
+        let argv: [*const libc::c_char; 2] = [
+            acct.shell.as_ptr() as *const libc::c_char,
+            core::ptr::null(),
+        ];
+        let rc = unsafe {
+            libc::execve(acct.shell.as_ptr() as *const libc::c_char, argv.as_ptr(), core::ptr::null())
+        };
+        if rc < 0 { println!("login: cannot start shell (errno={})", -rc); }
     } else { println!(); println!("Login incorrect"); }
     exit(1);
 }

@@ -89,24 +89,37 @@ pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
     /// 参数：a = tid，b = policy，c = *sched_param
 pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     /// SCHED_OTHER 优先级 0..=255（enable 队列）；
-    use crate::sched::{SCHED_FIFO, SCHED_RR};
-    if policy > 2 {
+    use crate::sched::{SCHED_DEADLINE, SCHED_FIFO, SCHED_RR};
+    if policy > 3 {
         return EINVAL;
     }
     if param == 0 {
         return EINVAL;
     }
-    let mut raw = [0u8; 4];
-    if copy_from_user(param, &mut raw).is_err() {
+    // SCHED_DEADLINE: param 指向 {u32 prio, u64 period_ns, u64 runtime_ns} = 20 字节。
+    // 其他类: param 指向 {u32 prio} = 4 字节（POSIX sched_param）。
+    let raw_len = if policy == SCHED_DEADLINE as u32 { 20 } else { 4 };
+    let mut raw = [0u8; 20];
+    if copy_from_user(param, &mut raw[..raw_len]).is_err() {
         return EFAULT;
     }
-    let prio = i32::from_ne_bytes(raw);
+    let prio = i32::from_ne_bytes(raw[..4].try_into().unwrap());
     if !(0..=255).contains(&prio) {
         return EINVAL;
     }
     if (policy == SCHED_FIFO as u32 || policy == SCHED_RR as u32) && prio < 224 {
         return EINVAL; // RT 优先级必须在实时带
     }
+    let (period_ns, runtime_ns) = if policy == SCHED_DEADLINE as u32 {
+        let period = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        let runtime = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+        if period == 0 || runtime == 0 || runtime > period {
+            return EINVAL;
+        }
+        (period, runtime)
+    } else {
+        (0, 0)
+    };
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
     let (found, was_runnable, vruntime) = {
@@ -119,6 +132,21 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
                 t.sched_class = policy as u8;
                 t.priority = prio as u8;
                 t.prio_boost = 0;
+                if policy == SCHED_DEADLINE as u32 {
+                    // DEADLINE 线程进 band 7（priority 强制 240）。
+                    t.priority = 240;
+                    t.deadline_active = true;
+                    t.period_ns = period_ns;
+                    t.runtime_budget_ns = runtime_ns;
+                    t.budget_orig_ns = runtime_ns;
+                    t.deadline_ns = crate::time::now_ns() + period_ns;
+                } else {
+                    t.deadline_active = false;
+                    t.period_ns = 0;
+                    t.runtime_budget_ns = 0;
+                    t.budget_orig_ns = 0;
+                    t.deadline_ns = 0;
+                }
                 was_runnable = t.state == process::ThreadState::Runnable;
                 vruntime = t.vruntime;
                 found = true;
@@ -131,7 +159,8 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     }
     if was_runnable {
         crate::sched::rq_remove(pid, tid);
-        crate::sched::rq_enqueue(pid, tid, prio as u8, vruntime);
+        let ep = if policy == SCHED_DEADLINE as u32 { 240 } else { prio as u8 };
+        crate::sched::rq_enqueue(pid, tid, ep, vruntime);
     }
     0
 }
@@ -909,29 +938,20 @@ pub(super) fn sys_thread_exit(code: i32) -> i32 {
     0
 }
 
-/// Set the calling process' real/effective UID.  This minimal model supports
-/// root (0) and the built-in user account (1000); only root may select a
-/// different identity, while a non-root process may retain its current UID.
+/// Set the calling process' user ID (POSIX setuid(2), triplet semantics):
+/// privileged callers replace ruid/euid/suid wholesale; unprivileged callers
+/// may only move the effective uid onto the real or saved uid.
 pub(super) fn sys_setuid(uid: u32) -> i32 {
     let slot = current_proc_slot();
-    let creds = process::table_locked()[slot].creds;
-    if !creds.is_root() && uid != creds.uid {
+    let mut creds = process::table_locked()[slot].creds;
+    if !creds.setuid(uid) {
         return EPERM;
     }
-    if uid != crate::security::ROOT_UID && uid != crate::security::USER_UID {
-        return EINVAL;
+    if creds.euid != crate::security::ROOT_UID {
+        creds.system_write = false;
     }
-    let mut procs = process::table_locked();
-    let p = &mut procs[slot];
-    p.creds.uid = uid;
-    if uid == crate::security::ROOT_UID {
-        p.creds.gid = crate::security::ROOT_GID;
-    } else {
-        if p.creds.gid == crate::security::ROOT_GID {
-            p.creds.gid = crate::security::USER_GID;
-        }
-        p.creds.system_write = false;
-    }
+    process::table_locked()[slot].creds = creds;
+    audit_cred("setuid", creds.euid);
     0
 }
 
@@ -950,18 +970,276 @@ pub(super) fn sys_system_write(enable: u32) -> i32 {
     0
 }
 
-/// Set the calling process' primary GID.  The built-in group set is root (0)
-/// and users (1000), with the same privilege rule as setuid.
+/// Set the calling process' group ID (POSIX setgid(2), triplet semantics).
 pub(super) fn sys_setgid(gid: u32) -> i32 {
-    let slot = current_proc_slot();
-    let creds = process::table_locked()[slot].creds;
-    if !creds.is_root() && gid as u16 != creds.gid {
-        return EPERM;
-    }
-    if gid != crate::security::ROOT_GID as u32 && gid != crate::security::USER_GID as u32 {
+    if gid > u16::MAX as u32 {
         return EINVAL;
     }
-    process::table_locked()[slot].creds.gid = gid as u16;
+    let slot = current_proc_slot();
+    let mut creds = process::table_locked()[slot].creds;
+    if !creds.setgid(gid as u16) {
+        return EPERM;
+    }
+    process::table_locked()[slot].creds = creds;
+    audit_cred("setgid", creds.egid as u32);
+    0
+}
+
+/// uid/gid syscalls treat the all-ones pattern as POSIX "leave unchanged".
+fn opt_uid(v: u32) -> Option<u32> {
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// A gid argument arrives as a full u32; reject out-of-range values and map
+/// -1 to "unchanged".
+fn opt_gid(v: u32) -> Result<Option<u16>, i32> {
+    if v == u32::MAX {
+        return Ok(None);
+    }
+    if v > u16::MAX as u32 {
+        return Err(EINVAL);
+    }
+    Ok(Some(v as u16))
+}
+
+fn current_creds() -> crate::security::Credentials {
+    let slot = current_proc_slot();
+    process::table_locked()[slot].creds
+}
+
+fn store_creds(creds: crate::security::Credentials) {
+    let slot = current_proc_slot();
+    process::table_locked()[slot].creds = creds;
+}
+
+/// 凭据切换审计：obj = "<tag>=<id>"（栈上格式化，无堆分配）。
+fn audit_cred(tag: &str, value: u32) {
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
+    for &b in tag.as_bytes() {
+        if len < buf.len() {
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    if len < buf.len() {
+        buf[len] = b'=';
+        len += 1;
+    }
+    let mut v = value;
+    let mut tmp = [0u8; 10];
+    let mut i = 0;
+    if v == 0 {
+        tmp[0] = b'0';
+        i = 1;
+    }
+    while v > 0 {
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        i += 1;
+    }
+    for j in (0..i).rev() {
+        if len < buf.len() {
+            buf[len] = tmp[j];
+            len += 1;
+        }
+    }
+    let obj = core::str::from_utf8(&buf[..len]).unwrap_or("");
+    crate::audit::record("cred", obj, true, "");
+}
+
+pub(super) fn sys_seteuid(uid: u32) -> i32 {
+    let mut creds = current_creds();
+    if !creds.seteuid(uid) {
+        return EPERM;
+    }
+    if creds.euid != crate::security::ROOT_UID {
+        creds.system_write = false;
+    }
+    store_creds(creds);
+    audit_cred("seteuid", creds.euid);
+    0
+}
+
+pub(super) fn sys_setegid(gid: u32) -> i32 {
+    let gid = match opt_gid(gid) {
+        Ok(Some(g)) => g,
+        Ok(None) => return 0,
+        Err(e) => return e,
+    };
+    let mut creds = current_creds();
+    if !creds.setegid(gid) {
+        return EPERM;
+    }
+    store_creds(creds);
+    audit_cred("setegid", creds.egid as u32);
+    0
+}
+
+pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> i32 {
+    let mut creds = current_creds();
+    if !creds.setreuid(opt_uid(ruid), opt_uid(euid)) {
+        return EPERM;
+    }
+    if creds.euid != crate::security::ROOT_UID {
+        creds.system_write = false;
+    }
+    store_creds(creds);
+    audit_cred("setreuid", creds.euid);
+    0
+}
+
+pub(super) fn sys_setregid(rgid: u32, egid: u32) -> i32 {
+    let rgid = match opt_gid(rgid) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let egid = match opt_gid(egid) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut creds = current_creds();
+    if !creds.setregid(rgid, egid) {
+        return EPERM;
+    }
+    store_creds(creds);
+    audit_cred("setregid", creds.egid as u32);
+    0
+}
+
+pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> i32 {
+    let mut creds = current_creds();
+    if !creds.setresuid(opt_uid(ruid), opt_uid(euid), opt_uid(suid)) {
+        return EPERM;
+    }
+    if creds.euid != crate::security::ROOT_UID {
+        creds.system_write = false;
+    }
+    store_creds(creds);
+    audit_cred("setresuid", creds.euid);
+    0
+}
+
+pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> i32 {
+    let rgid = match opt_gid(rgid) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let egid = match opt_gid(egid) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let sgid = match opt_gid(sgid) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut creds = current_creds();
+    if !creds.setresgid(rgid, egid, sgid) {
+        return EPERM;
+    }
+    store_creds(creds);
+    audit_cred("setresgid", creds.egid as u32);
+    0
+}
+
+fn write_id(out: u64, v: u32) -> Result<(), i32> {
+    if out == 0 {
+        return Ok(());
+    }
+    let bytes = v.to_le_bytes();
+    if unsafe { copy_to_user(out, &bytes) }.is_err() {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+pub(super) fn sys_getresuid(r_out: u64, e_out: u64, s_out: u64) -> i32 {
+    let creds = current_creds();
+    for (addr, v) in [
+        (r_out, creds.ruid),
+        (e_out, creds.euid),
+        (s_out, creds.suid),
+    ] {
+        if let Err(e) = write_id(addr, v) {
+            return e;
+        }
+    }
+    0
+}
+
+pub(super) fn sys_getresgid(r_out: u64, e_out: u64, s_out: u64) -> i32 {
+    let creds = current_creds();
+    for (addr, v) in [
+        (r_out, creds.rgid as u32),
+        (e_out, creds.egid as u32),
+        (s_out, creds.sgid as u32),
+    ] {
+        if let Err(e) = write_id(addr, v) {
+            return e;
+        }
+    }
+    0
+}
+
+/// getgroups(2): report the supplementary-group list (gid_t = u32 on the
+/// wire).  gidsetsize == 0 is the POSIX size query and writes nothing.
+pub(super) fn sys_getgroups(gidsetsize: u32, list: u64) -> i32 {
+    let creds = current_creds();
+    let mut gids: [u32; crate::security::NGROUPS_MAX] = [0; crate::security::NGROUPS_MAX];
+    let mut n = 0usize;
+    for &g in creds.groups.iter() {
+        if g != 0 {
+            gids[n] = g as u32;
+            n += 1;
+        }
+    }
+    if gidsetsize == 0 {
+        return n as i32;
+    }
+    // POSIX：gidsetsize 只要 ≥ 实际组数即可（调用方按 sysconf(_SC_NGROUPS_MAX)
+    // 分配的更大缓冲同样合法）；只有小于实际组数才是 EINVAL。
+    if (gidsetsize as usize) < n {
+        return EINVAL;
+    }
+    let bytes = unsafe {
+        core::slice::from_raw_parts(gids.as_ptr() as *const u8, n * 4)
+    };
+    if unsafe { copy_to_user(list, bytes) }.is_err() {
+        return EFAULT;
+    }
+    n as i32
+}
+
+/// setgroups(2): root only; at most NGROUPS_MAX entries.
+pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
+    if !current_creds().is_root() {
+        return EPERM;
+    }
+    if gidsetsize as usize > crate::security::NGROUPS_MAX {
+        return EINVAL;
+    }
+    let mut buf = [0u8; crate::security::NGROUPS_MAX * 4];
+    let byte_len = gidsetsize as usize * 4;
+    if byte_len > 0 {
+        if unsafe { copy_from_user(list, &mut buf[..byte_len]) }.is_err() {
+            return EFAULT;
+        }
+    }
+    let mut groups = [0u16; crate::security::NGROUPS_MAX];
+    for i in 0..gidsetsize as usize {
+        let g = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+        if g > u16::MAX as u32 {
+            return EINVAL;
+        }
+        groups[i] = g as u16;
+    }
+    let slot = current_proc_slot();
+    process::table_locked()[slot].creds.groups = groups;
+    crate::audit::record("cred", "setgroups", true, "");
     0
 }
 
@@ -1025,22 +1303,17 @@ pub(super) fn sys_fork() -> i32 {
     // 按状态过滤（ProcState）：spawn(2)/exit
     crate::sched::rq_remove_all(child_pid, 0);
 
+    // clone_fd_table copies the parent's cap table into the child and
+    // addrefs the objects that cap_dup handles (File, PortRecv, PortSend,
+    // PtyMaster, PtySlave). Signal/ShmRegion/Namespace are inherited but
+    // not addref'd by cap_dup, so we handle those here to prevent a child
+    // exit from destroying the parent's endpoint while it is blocked in
+    // port_recv/signal_wait/shm (the IPC regression test relies on this).
     clone_fd_table(parent_slot, child_slot);
-    // Clone capability table into child process
-    {
-        let mut procs = process::table_locked();
-        let parent_caps = procs[parent_slot].caps.clone();
-        procs[child_slot].caps = parent_caps;
-    }
-    // Fork duplicates capability handles. Retain the underlying port ends so
-    // a child exiting cannot destroy the parent's endpoint while it is blocked
-    // in port_recv (the IPC regression test relies on this).
     {
         let caps = process::table_locked()[child_slot].caps.clone();
         for cap in caps {
             match cap.object {
-                process::CapObject::PortRecv(id) => crate::ipc_port::port_recv_addref(id),
-                process::CapObject::PortSend(id) => crate::ipc_port::port_send_addref(id),
                 process::CapObject::Signal(id) => crate::ipc_signal::signal_addref(id),
                 process::CapObject::ShmRegion(id) => crate::ipc_shm::shm_addref(id),
                 process::CapObject::Namespace(id) => crate::ipc_namespace::ns_addref(id),
@@ -1096,6 +1369,22 @@ pub(super) fn sys_fork() -> i32 {
         });
     }
     let mut procs = process::table_locked();
+    // POSIX fork：子进程继承调用线程的 FPU 状态。惰性保存下若 CR0.TS=0
+    // （调用线程自上次切换后用过 FPU），先把活寄存器固化进父线程槽位再复制，
+    // 否则子进程拿到的是陈旧快照或「上一个加载 FPU 的线程」的遗留态。
+    // fork 只复制主线程（threads[0]）；从非主线程 fork 时子进程退化为
+    // init 默认态（fpu_valid=false，首次 FPU 用 #NM 路径重置）。
+    let parent_is_main = sched::current_tid() == 0;
+    let cr0: u64;
+    unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack, nomem)); }
+    if parent_is_main && cr0 & 8 == 0 {
+        unsafe { sched::fpu_save(&mut procs[parent_slot].threads[0].fpu_state); }
+        procs[parent_slot].threads[0].fpu_valid = true;
+    }
+    if parent_is_main {
+        procs[child_slot].threads[0].fpu_state = procs[parent_slot].threads[0].fpu_state;
+        procs[child_slot].threads[0].fpu_valid = procs[parent_slot].threads[0].fpu_valid;
+    }
     procs[child_slot].threads[0].kernel_stack_top = kstk_top;
     procs[child_slot].threads[0].kernel_stack_phys = kstk_phys;
     procs[child_slot].threads[0].kstack_rsp = child_rsp;
@@ -1118,6 +1407,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
+    crate::println!("[dbg] sys_exec enter path={}", path);
 
     let mut argv_store = alloc::vec::Vec::new();
     let mut argv_len = alloc::vec::Vec::new();
@@ -1202,14 +1492,47 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         }
     }
 
+    // DAC gate: execute permission is checked once at the entry point; the
+    // shared-ELF-page cache path needs no further per-page checks.  Virtual
+    // (procfs/service) nodes carry no x bit and are rejected here.
+    if let Err(e) = crate::vfs::check_access(path, crate::security::Access::Execute) {
+        let is_missing = matches!(e, crate::vfs::Errno::ENOENT);
+        crate::audit::record("exec", path, false, if is_missing { "ENOENT" } else { "EACCES" });
+        crate::println!("[dbg] exec check_access failed path={} err={:?}", path, e);
+        return if is_missing { ENOENT } else { EACCES };
+    }
+    crate::audit::record("exec", path, true, "");
+    // POSIX setuid/setgid-exec: capture the image owner before any table
+    // lock is taken (stat needs the process table for cwd resolution).
+    let exec_bits = match crate::vfs::stat(path) {
+        Ok(st) => {
+            let suid = st.mode & crate::security::S_ISUID != 0;
+            let sgid = st.mode & crate::security::S_ISGID != 0;
+            (suid, sgid, st.uid, st.gid, st.ino)
+        }
+        Err(_) => (false, false, 0u32, 0u16, 0u64),
+    };
+
     let loaded = match elf::load(path) {
         Ok(l) => {
             l
         }
         Err(e) => {
+            crate::println!("[dbg] exec elf::load failed path={} err={:?}", path, e);
             return ENOENT;
         }
     };
+
+    // 存量修复(安全):check_access/stat/elf::load 是三次独立路径解析,各自
+    // 取锁、中间有让点——窗口内目标可被 unlink/替换,导致执行从未通过 x 位
+    // 检查的镜像或 SUID 位采自不同 inode。加载后复核 inode:不一致则拒绝。
+    // (彻底方案是按打开的 fd 加载,侵入 elf::load,暂以复核收窄窗口。)
+    if let Ok(st) = crate::vfs::stat(path) {
+        if exec_bits.4 != 0 && st.ino != exec_bits.4 {
+            crate::audit::record("exec", path, false, "EAGAIN");
+            return EAGAIN;
+        }
+    }
 
 
     // Reserve all vectors used to build the initial stack before switching
@@ -1249,6 +1572,23 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     vmm::free_user_pd(&old_pd);
 
     procs[slot].page_dir = loaded.pd;
+    // Apply setuid/setgid-exec: effective and saved ids adopt the image
+    // owner; real ids are untouched (POSIX behaviour).
+    {
+        let (suid, sgid, img_uid, img_gid, _) = exec_bits;
+        let creds = &mut procs[slot].creds;
+        if suid {
+            creds.euid = img_uid;
+            creds.suid = img_uid;
+        }
+        if sgid {
+            creds.egid = img_gid;
+            creds.sgid = img_gid;
+        }
+        if creds.euid != crate::security::ROOT_UID {
+            creds.system_write = false;
+        }
+    }
     procs[slot].threads[0].stack_top = loaded.stack_top;
     procs[slot].user_stack_guard = loaded.stack_guard;
     procs[slot].user_stack_base = loaded.stack_base;
@@ -1279,6 +1619,9 @@ procs[slot].vmas.clear();
         thread.rtld_epoch = 0;
         thread.fpu_valid = false; // new image; old FPU state is stale
     }
+    // CR0.TS 置位:新镜像首次 FPU 访问必须走 #NM → fresh 线程 init 态恢复。
+    // 若不置位(TS=0),新镜像在下一次上下文切换前会直接看到旧镜像的活寄存器。
+    unsafe { crate::sched::cr0_set_ts() };
     // The previous interpreter belongs to the discarded address space. A new
     // PT_INTERP loader will register its own one-shot exit callback.
     procs[slot].rtld_fini = 0;
@@ -1338,6 +1681,18 @@ procs[slot].vmas.clear();
         }
     }
 
+    // AT_EXECFN：内核记录的可执行文件路径（System-V 辅助向量标准条目）。
+    // shadow-utils multicall 的 setuid 加固用它校验 argv[0] 未被偷换。
+    sp -= path.len() as u64 + 1;
+    sp &= !7u64;
+    let execfn_addr = sp;
+    {
+        let mut execfn_bytes = alloc::vec::Vec::with_capacity(path.len() + 1);
+        execfn_bytes.extend_from_slice(path.as_bytes());
+        execfn_bytes.push(0);
+        vmm::write_user(&loaded.pd, execfn_addr, &execfn_bytes);
+    }
+
     // System-V auxiliary vector.  Keep the layout stable for the future
     // dynamic linker; AT_NULL terminates the vector.
     const AT_NULL: u64 = 0;
@@ -1347,8 +1702,9 @@ procs[slot].vmas.clear();
     const AT_PAGESZ: u64 = 6;
     const AT_BASE: u64 = 7;
     const AT_ENTRY: u64 = 9;
+    const AT_EXECFN: u64 = 31;
     const AT_RANDOM: u64 = 25;
-    let auxv: [(u64, u64); 8] = [
+    let auxv: [(u64, u64); 9] = [
         (AT_PHDR, loaded.phdr_addr),
         (AT_PHENT, loaded.phent),
         (AT_PHNUM, loaded.phnum),
@@ -1356,6 +1712,7 @@ procs[slot].vmas.clear();
         (AT_BASE, loaded.interp_base),
         (AT_ENTRY, loaded.program_entry),
         (AT_RANDOM, random_addr),
+        (AT_EXECFN, execfn_addr),
         (AT_NULL, 0),
     ];
     for &(kind, value) in auxv.iter().rev() {

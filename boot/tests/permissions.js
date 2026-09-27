@@ -9,10 +9,13 @@ module.exports = {
     await vm.start();
     await vm.line('touch /tmp/permtest');
     await vm.line('chmod 600 /tmp/permtest');
-    await vm.line('ls /tmp');
+    await vm.line('ls -l /tmp');
     const g = await vm.vga();
     noCrash(vm);
-    vgaHas(g, '-rw------- 0 0 0 permtest');
+    // uutils ls -l 格式(链接数/属主名/日期列与旧内置 ls 不同),只
+    // 严格匹配模式位与文件名。
+    vgaHas(g, '-rw-------');
+    vgaHas(g, 'permtest');
     await vm.stop();
   },
 };

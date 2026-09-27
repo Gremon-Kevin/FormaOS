@@ -11,16 +11,20 @@ pub(super) fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> i32 {
     if check_user_ptr(tp_ptr, 16).is_err() {
         return EFAULT;
     }
-    let total_ns = crate::time::now_ns();
     // P6: 单调纳秒??TSC(now_ns),不再??PIT tick 粗粒度推算 ??
-    let seconds = match clock_id {
-        // CLOCK_REALTIME: RTC calendar time with PIT-derived subsecond precision.
-        0 => realtime_seconds(),
+    // 存量修复:CLOCK_REALTIME 改 RTC 锚定插值(此前 tv_sec=RTC 整秒、
+    // tv_nsec=TSC 纳秒独立走秒,每秒内回跳最多 1s)。
+    let (seconds, nsecs) = match clock_id {
+        // CLOCK_REALTIME: RTC calendar time, TSC-interpolated subsecond.
+        0 => crate::time::realtime_now(),
         // CLOCK_MONOTONIC: boot-relative time, unaffected by RTC reads.
-        1 => total_ns / NSEC_PER_SEC,
+        1 => {
+            let total_ns = crate::time::now_ns();
+            (total_ns / NSEC_PER_SEC, total_ns % NSEC_PER_SEC)
+        }
         _ => return EINVAL,
     };
-    let ts = [seconds as i64, (total_ns % NSEC_PER_SEC) as i64];
+    let ts = [seconds as i64, nsecs as i64];
     let mut raw = [0u8; 16];
     raw[0..8].copy_from_slice(&ts[0].to_le_bytes());
     raw[8..16].copy_from_slice(&ts[1].to_le_bytes());
