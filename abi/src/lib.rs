@@ -274,10 +274,16 @@ pub const SYS_SOCKETPAIR: u32 = 135;
 pub const SYS_GETIFADDRS: u32 = 666;
 pub const SYS_IF_NAMETOINDEX: u32 = 667;
 
-// ---- IOQ 批量 IPC（908-915 段） ----
+// ---- IOQ 统一 I/O 提交原语（908-915 段） ----
 pub const SYS_IOQ_SUBMIT: u32 = 908;
-pub const SYS_IOQ_COMPLETE: u32 = 909;
-pub const SYS_IOQ_POLL: u32 = 910;
+// 909/910 保留（v1 的 Signal 完成/查询已撤销，完成统一走端口 CQE）。
+
+// IoqOpV2 操作类别（40B 布局，见 sys_ioq.rs）。
+pub const IOQ_OP_SEND: u32 = 0;
+pub const IOQ_OP_RECV: u32 = 1;
+pub const IOQ_OP_DOORBELL: u32 = 2;
+pub const IOQ_OP_V2_SIZE: u32 = 32;
+pub const IOQ_MAX_BATCH: u32 = 16;
 
 // ---- 预留区（尚未实现，禁止占用） ----
 // 883-899  扩展预留

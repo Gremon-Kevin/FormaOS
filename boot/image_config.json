@@ -361,6 +361,7 @@
             "fputest",
             "sptest",
             "sigrepro",
+            "ioqtest",
             "spawntest",
             {
                 "name": "useradd",

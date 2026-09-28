@@ -3235,6 +3235,12 @@ pub extern "C" fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps
     unsafe { syscall5(SYS_port_send, cap as u64, msg as u64, msg_len as u64, caps as u64, caps_len as u64) }
 }
 
+/// forma_ioq_submit — IOQ 统一提交原语（批量控制操作 + CQE 完成端口）。
+#[no_mangle]
+pub extern "C" fn forma_ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64 {
+    unsafe { syscall3(SYS_ioq_submit, ops_ptr, count as u64, cqe_port_fd as u64) }
+}
+
 /// forma_port_recv — 阻塞接收消息（可接收权能）。
 #[no_mangle]
 pub extern "C" fn forma_port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64 {

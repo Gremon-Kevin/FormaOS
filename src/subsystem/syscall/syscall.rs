@@ -621,7 +621,7 @@ use sys_ipc::{
     sys_sig_trywait, sys_sig_wait,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe};
-use sys_ioq::{sys_ioq_complete, sys_ioq_poll, sys_ioq_submit};
+use sys_ioq::sys_ioq_submit;
 use sys_mm::{
     sys_dsm_shm_create, sys_dsm_shm_attach, sys_dsm_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
     sys_rtld_map_shared_image_page, sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
@@ -848,8 +848,6 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     n if n == abi::SYS_FCHOWN as u64 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
     n if n == abi::SYS_RESIZE as u64 => return sys_fs::sys_resize(a) as i64 as u64,
     n if n == abi::SYS_IOQ_SUBMIT as u64 => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
-    n if n == abi::SYS_IOQ_COMPLETE as u64 => return sys_ioq_complete(a as u32) as i64 as u64,
-    n if n == abi::SYS_IOQ_POLL as u64 => return sys_ioq_poll(a as u32) as i64 as u64,
         _ => ENOSYS,
     };
     // Preserve negative errno values across the 64-bit syscall ABI.

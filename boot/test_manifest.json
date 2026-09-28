@@ -80,6 +80,9 @@
         "sigrepro": [
             "sigrepro"
         ],
+        "ioqtest": [
+            "ioqtest"
+        ],
         "stress": [
             "hello",
             "forktest",

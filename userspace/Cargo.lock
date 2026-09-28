@@ -253,6 +253,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ioqtest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libioq",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "ipctest"
 version = "0.1.0"
 dependencies = [
@@ -289,6 +298,10 @@ version = "0.2.189"
 
 [[package]]
 name = "libdsm"
+version = "0.1.0"
+
+[[package]]
+name = "libioq"
 version = "0.1.0"
 
 [[package]]

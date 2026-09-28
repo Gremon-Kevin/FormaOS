@@ -43,6 +43,8 @@ members = [
     "fputest",
     "sptest",
     "sigrepro",
+    "libioq",
+    "ioqtest",
     "spawntest",
     "aslrprobe",
     "symtest",
