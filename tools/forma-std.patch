@@ -1,0 +1,3004 @@
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/Cargo.toml nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/Cargo.toml
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/Cargo.toml	2026-09-27 21:38:18.330099200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/Cargo.toml	2026-09-17 13:41:19.190284400 +0800
+@@ -85,6 +85,7 @@
+ rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
+ rustc-std-workspace-alloc = { path = 'rustc-std-workspace-alloc' }
+ rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
++libc = { path = "D:/formasrc/userspace/libc" }
+ 
+ # See comments in `library/windows-sys/Cargo.toml` for why this is patched
+ windows-sys = { path = 'windows-sys' }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/Cargo.toml nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/Cargo.toml
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/Cargo.toml	2026-09-27 21:38:18.326517400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/Cargo.toml	2026-09-17 12:55:31.104607200 +0800
+@@ -33,7 +33,7 @@
+ addr2line = { version = "0.27.0", optional = true, default-features = false }
+ 
+ [target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
+-libc = { version = "0.2.189", default-features = false, features = [
++libc = { path = "D:/formasrc/userspace/libc", version = "0.2.189", default-features = false, features = [
+     'rustc-dep-of-std',
+ ], public = true }
+ 
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/build.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/build.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/build.rs	2026-09-27 21:38:18.432965000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/build.rs	2026-09-17 14:59:45.919597500 +0800
+@@ -18,6 +18,7 @@
+ 
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+     if target_os == "linux"
++    || target_os == "forma"
+         || target_os == "android"
+         || target_os == "netbsd"
+         || target_os == "dragonfly"
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/fs/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/fs/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/fs/tests.rs	2026-09-27 21:38:18.699004700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/fs/tests.rs	2026-09-17 12:55:11.799674000 +0800
+@@ -183,7 +183,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -217,7 +217,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -252,7 +252,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -284,7 +284,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -318,7 +318,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_os = "solaris",
+@@ -1906,7 +1906,7 @@
+         check!(b.created());
+     }
+ 
+-    if cfg!(target_os = "linux") {
++    if cfg!(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) {
+         // Not always available
+         match (a.created(), b.created()) {
+             // It could be that, when the system clock goes backwards (e.g., due time change)
+@@ -2109,7 +2109,7 @@
+ 
+ /// Regression test for https://github.com/rust-lang/rust/issues/50619.
+ #[test]
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ #[cfg_attr(miri, ignore)] // Cannot spawn processes on Miri
+ fn test_read_dir_infinite_loop() {
+     use crate::io::ErrorKind;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/error.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/error.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/error.rs	2026-09-27 21:38:18.658127500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/error.rs	2026-09-17 12:55:11.812601500 +0800
+@@ -51,7 +51,7 @@
+     /// On Linux:
+     ///
+     /// ```
+-    /// # if cfg!(target_os = "linux") {
++    /// # if cfg!(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) {
+     /// use std::io;
+     ///
+     /// let error = io::Error::from_raw_os_error(22);
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/stdio.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/stdio.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/stdio.rs	2026-09-27 21:38:18.633108500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/io/stdio.rs	2026-09-17 12:55:11.816163800 +0800
+@@ -501,7 +501,7 @@
+ }
+ 
+ // only used by platform-dependent io::copy specializations, i.e. unused on some platforms
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+ impl StdinLock<'_> {
+     pub(crate) fn as_mut_buf(&mut self) -> &mut BufReader<impl Read> {
+         &mut self.inner
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/lib.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/lib.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/lib.rs	2026-09-27 21:38:18.397477300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/lib.rs	2026-09-17 16:22:51.926095100 +0800
+@@ -215,7 +215,7 @@
+ 
+ #![cfg_attr(not(restricted_std), stable(feature = "rust1", since = "1.0.0"))]
+ #![cfg_attr(
+-    restricted_std,
++    all(restricted_std, not(target_os = "forma")),
+     unstable(
+         feature = "restricted_std",
+         issue = "none",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/fs.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/fs.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/fs.rs	2026-09-27 21:38:18.676094300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/fs.rs	2026-09-17 12:55:11.862588100 +0800
+@@ -25,8 +25,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -46,8 +46,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -64,8 +64,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -82,8 +82,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -100,8 +100,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -118,8 +118,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -136,8 +136,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -154,8 +154,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -175,8 +175,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -193,8 +193,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -213,8 +213,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -231,8 +231,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -251,8 +251,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -269,8 +269,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -289,8 +289,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -307,8 +307,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+@@ -325,8 +325,8 @@
+     ///
+     /// # Examples
+     ///
+-    #[cfg_attr(target_os = "linux", doc = "```no_run")]
+-    #[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++    #[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++    #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+     /// use std::fs;
+     /// use std::io;
+     /// use std::os::linux::fs::MetadataExt;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/mod.rs	2026-09-27 21:38:18.487433300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/mod.rs	2026-09-17 12:55:11.863599400 +0800
+@@ -1,7 +1,7 @@
+ //! Linux-specific definitions.
+ 
+ #![stable(feature = "raw_ext", since = "1.1.0")]
+-#![doc(cfg(target_os = "linux"))]
++#![doc(cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ 
+ pub mod fs;
+ pub mod net;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/process.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/process.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/process.rs	2026-09-27 21:38:18.691030100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/linux/process.rs	2026-09-17 12:55:11.865110600 +0800
+@@ -22,8 +22,8 @@
+ ///
+ /// # Examples
+ ///
+-#[cfg_attr(target_os = "linux", doc = "```no_run")]
+-#[cfg_attr(not(target_os = "linux"), doc = "```ignore (needs linux)")]
++#[cfg_attr(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), doc = "```no_run")]
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), doc = "```ignore (needs linux)")]
+ /// #![feature(linux_pidfd)]
+ /// use std::os::linux::process::{CommandExt, ChildExt};
+ /// use std::process::Command;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/mod.rs	2026-09-27 21:38:18.475390100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/mod.rs	2026-09-17 12:55:11.867634300 +0800
+@@ -50,7 +50,7 @@
+         pub mod unix;
+         #[cfg(target_vendor = "apple")]
+         pub mod darwin;
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         pub mod linux;
+     }
+     target_family = "wasm" => {
+@@ -77,7 +77,7 @@
+ ))]
+ pub mod fd;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin", doc))]
+ mod net;
+ 
+ // # Ordinary platforms
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/addr.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/addr.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/addr.rs	2026-09-27 21:38:18.646158800 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/addr.rs	2026-09-17 12:55:11.871213600 +0800
+@@ -21,15 +21,15 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// use std::os::unix::net::{UnixListener, SocketAddr};
+-    /// #[cfg(target_os = "linux")]
++    /// #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// use std::os::linux::net::SocketAddrExt;
+     /// #[cfg(target_os = "android")]
+     /// use std::os::android::net::SocketAddrExt;
+@@ -56,15 +56,15 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// use std::os::unix::net::{UnixListener, SocketAddr};
+-    /// #[cfg(target_os = "linux")]
++    /// #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// use std::os::linux::net::SocketAddrExt;
+     /// #[cfg(target_os = "android")]
+     /// use std::os::android::net::SocketAddrExt;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/mod.rs	2026-09-27 21:38:18.483512300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/mod.rs	2026-09-17 12:55:11.872221200 +0800
+@@ -1,6 +1,6 @@
+ //! Linux, Android and Cygwin-specific networking functionality.
+ 
+-#![doc(cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin")))]
++#![doc(cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")))]
+ 
+ #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
+ pub(crate) mod addr;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/socket.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/socket.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/socket.rs	2026-09-27 21:38:18.719909300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/socket.rs	2026-09-17 12:55:11.873259500 +0800
+@@ -25,15 +25,15 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+-    /// #[cfg(target_os = "linux")]
++    /// #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// use std::os::linux::net::UnixSocketExt;
+     /// #[cfg(target_os = "android")]
+     /// use std::os::android::net::UnixSocketExt;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tcp.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tcp.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tcp.rs	2026-09-27 21:38:18.636926000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tcp.rs	2026-09-17 12:55:11.874270100 +0800
+@@ -3,7 +3,7 @@
+ //! [`std::net`]: crate::net
+ 
+ use crate::sys::AsInner;
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ use crate::time::Duration;
+ use crate::{io, net};
+ 
+@@ -24,15 +24,15 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// use std::net::TcpStream;
+-    /// #[cfg(target_os = "linux")]
++    /// #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// use std::os::linux::net::TcpStreamExt;
+     /// #[cfg(target_os = "android")]
+     /// use std::os::android::net::TcpStreamExt;
+@@ -51,15 +51,15 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// use std::net::TcpStream;
+-    /// #[cfg(target_os = "linux")]
++    /// #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// use std::os::linux::net::TcpStreamExt;
+     /// #[cfg(target_os = "android")]
+     /// use std::os::android::net::TcpStreamExt;
+@@ -97,7 +97,7 @@
+     /// stream.set_deferaccept(Duration::from_secs(1u64)).expect("set_deferaccept call failed");
+     /// ```
+     #[unstable(feature = "tcp_deferaccept", issue = "119639")]
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn set_deferaccept(&self, accept: Duration) -> io::Result<()>;
+ 
+     /// Gets the accept delay value of the `TCP_DEFER_ACCEPT` option.
+@@ -107,11 +107,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "android", target_os = "cygwin"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "android", target_os = "cygwin")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")),
+         doc = "```ignore (needs linux)"
+     )]
+     /// #![feature(tcp_deferaccept)]
+@@ -125,7 +125,7 @@
+     /// assert_eq!(stream.deferaccept().unwrap(), Duration::from_secs(1u64));
+     /// ```
+     #[unstable(feature = "tcp_deferaccept", issue = "119639")]
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn deferaccept(&self) -> io::Result<Duration>;
+ }
+ 
+@@ -139,12 +139,12 @@
+         self.as_inner().as_inner().quickack()
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
+         self.as_inner().as_inner().set_deferaccept(accept)
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn deferaccept(&self) -> io::Result<Duration> {
+         self.as_inner().as_inner().deferaccept()
+     }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tests.rs	2026-09-27 21:38:18.702069600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/linux_ext/tests.rs	2026-09-17 12:55:11.875278600 +0800
+@@ -27,7 +27,7 @@
+ }
+ 
+ #[test]
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ fn deferaccept() {
+     use crate::net::tests::LOCALHOST_IP4;
+     use crate::net::{TcpListener, TcpStream};
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/mod.rs	2026-09-27 21:38:18.481461400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/net/mod.rs	2026-09-17 12:55:11.876503600 +0800
+@@ -9,5 +9,5 @@
+         all(target_vendor = "fortanix", target_env = "sgx")
+     )
+ )))]
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin", doc))]
+ pub(super) mod linux_ext;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/mod.rs	2026-09-27 21:38:18.485891600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/mod.rs	2026-09-17 12:55:11.898701100 +0800
+@@ -66,7 +66,7 @@
+     pub use crate::os::illumos::*;
+     #[cfg(target_os = "l4re")]
+     pub use crate::os::l4re::*;
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub use crate::os::linux::*;
+     #[cfg(target_os = "netbsd")]
+     pub use crate::os::netbsd::*;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/addr.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/addr.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/addr.rs	2026-09-27 21:38:18.646158800 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/addr.rs	2026-09-17 12:55:11.899811900 +0800
+@@ -1,6 +1,6 @@
+ use crate::bstr::ByteStr;
+ use crate::ffi::OsStr;
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ use crate::os::net::linux_ext;
+ use crate::os::unix::ffi::OsStrExt;
+ use crate::path::Path;
+@@ -255,7 +255,7 @@
+ 
+         // macOS seems to return a len of 16 and a zeroed sun_path for unnamed addresses
+         if len == 0
+-            || (cfg!(not(any(target_os = "linux", target_os = "android", target_os = "cygwin")))
++            || (cfg!(not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin")))
+                 && self.addr.sun_path[0] == 0)
+         {
+             AddressKind::Unnamed
+@@ -271,8 +271,8 @@
+     }
+ }
+ 
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[stable(feature = "unix_socket_abstract", since = "1.70.0")]
+ impl linux_ext::addr::SocketAddrExt for SocketAddr {
+     fn as_abstract_name(&self) -> Option<&[u8]> {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ancillary.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ancillary.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ancillary.rs	2026-09-27 21:38:18.761483100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ancillary.rs	2026-09-17 12:55:11.900933100 +0800
+@@ -13,7 +13,7 @@
+ // FIXME(#43348): Make libc adapt #[doc(cfg(...))] so we don't need these fake definitions here?
+ #[cfg(all(
+     doc,
+-    not(target_os = "linux"),
++    not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+     not(target_os = "android"),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+@@ -194,7 +194,7 @@
+ #[cfg(all(
+     doc,
+     not(target_os = "android"),
+-    not(target_os = "linux"),
++    not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+     not(target_os = "cygwin"),
+@@ -204,7 +204,7 @@
+ pub struct SocketCred(());
+ 
+ /// Unix credential.
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ #[derive(Clone)]
+ pub struct SocketCred(libc::ucred);
+@@ -219,8 +219,8 @@
+ #[derive(Clone)]
+ pub struct SocketCred(libc::sockcred2);
+ 
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ impl SocketCred {
+     /// Creates a Unix credential struct.
+     ///
+@@ -407,7 +407,7 @@
+ #[cfg(all(
+     doc,
+     not(target_os = "android"),
+-    not(target_os = "linux"),
++    not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+     not(target_os = "netbsd"),
+     not(target_os = "freebsd"),
+     not(target_os = "cygwin"),
+@@ -418,7 +418,7 @@
+ /// This control message contains unix credentials.
+ ///
+ /// The level is equal to `SOL_SOCKET` and the type is equal to `SCM_CREDENTIALS` or `SCM_CREDS`.
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ pub struct ScmCredentials<'a>(AncillaryDataIter<'a, libc::ucred>);
+ 
+@@ -433,7 +433,7 @@
+ #[cfg(any(
+     doc,
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "netbsd",
+     target_os = "freebsd",
+     target_os = "cygwin",
+@@ -462,7 +462,7 @@
+     #[cfg(any(
+         doc,
+         target_os = "android",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+@@ -492,7 +492,7 @@
+     #[cfg(any(
+         doc,
+         target_os = "android",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+@@ -513,7 +513,7 @@
+             match cmsg.cmsg_level {
+                 libc::SOL_SOCKET => match cmsg.cmsg_type {
+                     libc::SCM_RIGHTS => Ok(AncillaryData::as_rights(data)),
+-                    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++                    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+                     libc::SCM_CREDENTIALS => Ok(AncillaryData::as_credentials(data)),
+                     #[cfg(target_os = "freebsd")]
+                     libc::SCM_CREDS2 => Ok(AncillaryData::as_credentials(data)),
+@@ -578,11 +578,11 @@
+ /// # Example
+ ///
+ #[cfg_attr(
+-    any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++    any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+     doc = "```no_run"
+ )]
+ #[cfg_attr(
+-    not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++    not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+     doc = "```ignore (needs unix)"
+ )]
+ /// #![feature(unix_socket_ancillary_data)]
+@@ -624,11 +624,11 @@
+     /// # Example
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore (needs unix)"
+     )]
+     /// # #![allow(unused_mut)]
+@@ -674,11 +674,11 @@
+     /// # Example
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore (needs unix)"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -715,11 +715,11 @@
+     /// # Example
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore (needs unix)"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -762,7 +762,7 @@
+     #[cfg(any(
+         doc,
+         target_os = "android",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "freebsd",
+         target_os = "cygwin",
+@@ -789,11 +789,11 @@
+     /// # Example
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore (needs unix)"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/datagram.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/datagram.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/datagram.rs	2026-09-27 21:38:18.610364500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/datagram.rs	2026-09-17 12:55:11.902024100 +0800
+@@ -1,5 +1,5 @@
+ #[cfg(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+@@ -15,9 +15,9 @@
+ use libc::MSG_NOSIGNAL;
+ 
+ use super::{SocketAddr, sockaddr_un};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ use super::{SocketAncillary, recv_vectored_with_ancillary_from, send_vectored_with_ancillary_to};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ use crate::io::{IoSlice, IoSliceMut};
+ use crate::net::Shutdown;
+ use crate::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+@@ -27,7 +27,7 @@
+ use crate::time::Duration;
+ use crate::{fmt, io};
+ #[cfg(not(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     target_os = "dragonfly",
+     target_os = "freebsd",
+@@ -406,11 +406,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -442,7 +442,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary_from(
+         &self,
+@@ -462,11 +462,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -498,7 +498,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary(
+         &self,
+@@ -612,11 +612,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -642,7 +642,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary_to<P: AsRef<Path>>(
+         &self,
+@@ -660,11 +660,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -690,7 +690,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary(
+         &self,
+@@ -858,11 +858,11 @@
+     /// Set the id of the socket for network filtering purpose
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_set_mark)]
+@@ -874,7 +874,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "linux", target_os = "freebsd", target_os = "openbsd",))]
++    #[cfg(any(doc, any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd",))]
+     #[unstable(feature = "unix_set_mark", issue = "96467")]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+         self.0.set_mark(mark)
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/listener.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/listener.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/listener.rs	2026-09-27 21:38:18.650448100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/listener.rs	2026-09-17 12:55:11.903058200 +0800
+@@ -83,7 +83,7 @@
+             const backlog: core::ffi::c_int = 128;
+             #[cfg(any(
+                 // Silently capped to `/proc/sys/net/core/somaxconn`.
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 // Silently capped to `kern.ipc.soacceptqueue`.
+                 target_os = "freebsd",
+                 // Silently capped to `kern.somaxconn sysctl`.
+@@ -97,7 +97,7 @@
+                 target_os = "redox",
+                 target_os = "espidf",
+                 target_os = "horizon",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "freebsd",
+                 target_os = "openbsd",
+                 target_vendor = "apple",
+@@ -139,9 +139,9 @@
+     pub fn bind_addr(socket_addr: &SocketAddr) -> io::Result<UnixListener> {
+         unsafe {
+             let inner = Socket::new(libc::AF_UNIX, libc::SOCK_STREAM)?;
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+             const backlog: core::ffi::c_int = -1;
+-            #[cfg(not(target_os = "linux"))]
++            #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+             const backlog: core::ffi::c_int = 128;
+             cvt(libc::bind(
+                 inner.as_raw_fd(),
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/mod.rs	2026-09-27 21:38:18.481989800 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/mod.rs	2026-09-17 12:55:11.904063400 +0800
+@@ -4,8 +4,8 @@
+ #![stable(feature = "unix_socket", since = "1.10.0")]
+ 
+ mod addr;
+-#[doc(cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin")))]
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[doc(cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ mod ancillary;
+ mod datagram;
+ mod listener;
+@@ -14,7 +14,7 @@
+ mod tests;
+ #[cfg(any(
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+@@ -28,7 +28,7 @@
+ 
+ #[stable(feature = "unix_socket", since = "1.10.0")]
+ pub use self::addr::*;
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+ pub use self::ancillary::*;
+ #[stable(feature = "unix_socket", since = "1.10.0")]
+@@ -39,7 +39,7 @@
+ pub use self::stream::*;
+ #[cfg(any(
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/stream.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/stream.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/stream.rs	2026-09-27 21:38:18.609732000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/stream.rs	2026-09-17 12:55:11.905600300 +0800
+@@ -1,6 +1,6 @@
+ cfg_select! {
+     any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         target_os = "hurd",
+         target_os = "dragonfly",
+@@ -22,11 +22,11 @@
+ }
+ 
+ use super::{SocketAddr, sockaddr_un};
+-#[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ use super::{SocketAncillary, recv_vectored_with_ancillary_from, send_vectored_with_ancillary_to};
+ #[cfg(any(
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "netbsd",
+@@ -264,7 +264,7 @@
+     #[unstable(feature = "peer_credentials_unix_socket", issue = "42839")]
+     #[cfg(any(
+         target_os = "android",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "dragonfly",
+         target_os = "freebsd",
+         target_os = "netbsd",
+@@ -432,11 +432,11 @@
+     /// Set the id of the socket for network filtering purpose
+     ///
+     #[cfg_attr(
+-        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"),
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
++        not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_set_mark)]
+@@ -448,7 +448,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "linux", target_os = "freebsd", target_os = "openbsd",))]
++    #[cfg(any(doc, any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd",))]
+     #[unstable(feature = "unix_set_mark", issue = "96467")]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+         self.0.set_mark(mark)
+@@ -536,11 +536,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -572,7 +572,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn recv_vectored_with_ancillary(
+         &self,
+@@ -591,11 +591,11 @@
+     /// # Examples
+     ///
+     #[cfg_attr(
+-        any(target_os = "android", target_os = "linux", target_os = "cygwin"),
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"),
+         doc = "```no_run"
+     )]
+     #[cfg_attr(
+-        not(any(target_os = "android", target_os = "linux", target_os = "cygwin")),
++        not(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin")),
+         doc = "```ignore"
+     )]
+     /// #![feature(unix_socket_ancillary_data)]
+@@ -621,7 +621,7 @@
+     ///     Ok(())
+     /// }
+     /// ```
+-    #[cfg(any(doc, target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(doc, target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     #[unstable(feature = "unix_socket_ancillary_data", issue = "76915")]
+     pub fn send_vectored_with_ancillary(
+         &self,
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/tests.rs	2026-09-27 21:38:18.701053200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/tests.rs	2026-09-17 12:55:11.907121700 +0800
+@@ -5,9 +5,9 @@
+ use crate::os::android::net::{SocketAddrExt, UnixSocketExt};
+ #[cfg(target_os = "cygwin")]
+ use crate::os::cygwin::net::{SocketAddrExt, UnixSocketExt};
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ use crate::os::linux::net::{SocketAddrExt, UnixSocketExt};
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ use crate::os::unix::io::AsRawFd;
+ use crate::path::Path;
+ use crate::test_helpers::tmpdir;
+@@ -469,7 +469,7 @@
+     assert_eq!(err.kind(), ErrorKind::InvalidInput);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ #[test]
+ fn abstract_socket_addr_debug() {
+     assert_eq!(
+@@ -483,7 +483,7 @@
+     assert!(UnixStream::connect("\0asdf").is_err());
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_stream_connect() {
+@@ -515,7 +515,7 @@
+     thread.join().unwrap();
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_stream_iter() {
+@@ -538,7 +538,7 @@
+     thread.join().unwrap();
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_datagram_bind_send_to_addr() {
+@@ -560,7 +560,7 @@
+     assert_eq!(addr.as_abstract_name().unwrap(), b"ns1");
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin cannot bind to abstract addr
+ fn test_abstract_datagram_connect_addr() {
+@@ -586,7 +586,7 @@
+     or_panic!(bsock2.recv_from(&mut buf));
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ fn test_abstract_name_too_long() {
+     match SocketAddr::from_abstract_name(
+@@ -600,7 +600,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ fn test_abstract_no_pathname_and_not_unnamed() {
+     let name = b"local";
+@@ -696,7 +696,7 @@
+     assert_eq!(msg, &buf[..]);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ #[test]
+ fn test_send_vectored_fds_unix_stream() {
+     let (s1, s2) = or_panic!(UnixStream::pair());
+@@ -734,7 +734,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ #[test]
+ #[cfg_attr(target_os = "android", ignore)] // Android SELinux rules prevent creating Unix sockets
+ #[cfg_attr(target_os = "cygwin", ignore)] // Cygwin recvmsg doesn't support Unix sockets
+@@ -803,7 +803,7 @@
+     }
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ #[test]
+ #[cfg_attr(target_os = "android", ignore)] // Android SELinux rules prevent creating Unix sockets
+ fn test_send_vectored_with_ancillary_unix_datagram() {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred/tests.rs	2026-09-27 21:38:18.695958800 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred/tests.rs	2026-09-17 12:55:11.908132800 +0800
+@@ -5,7 +5,7 @@
+ #[test]
+ #[cfg(any(
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "dragonfly",
+     target_os = "freebsd",
+     target_os = "openbsd",
+@@ -25,7 +25,7 @@
+ }
+ 
+ #[test]
+-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_vendor = "apple"))]
+ fn test_socket_pair_pids(arg: Type) -> RetType {
+     // Create two connected sockets and get their peer credentials.
+     let (sock_a, sock_b) = UnixStream::pair().unwrap();
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred.rs	2026-09-27 21:38:18.416377600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/os/unix/net/ucred.rs	2026-09-17 12:55:11.909179500 +0800
+@@ -34,10 +34,10 @@
+     target_os = "qnx"
+ ))]
+ pub(super) use self::impl_bsd::peer_cred;
+-#[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+ pub(super) use self::impl_linux::peer_cred;
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "cygwin"))]
+ mod impl_linux {
+     use libc::{SO_PEERCRED, SOL_SOCKET, c_void, getsockopt, socklen_t, ucred};
+ 
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/process/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/process/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/process/tests.rs	2026-09-27 21:38:18.700007100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/process/tests.rs	2026-09-17 12:55:11.934918800 +0800
+@@ -542,7 +542,7 @@
+ #[cfg_attr(any(target_os = "emscripten", target_env = "sgx"), ignore)]
+ fn debug_print() {
+     const PIDFD: &'static str =
+-        if cfg!(target_os = "linux") { "    create_pidfd: false,\n" } else { "" };
++        if cfg!(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) { "    create_pidfd: false,\n" } else { "" };
+ 
+     let mut command = Command::new("some-boring-name");
+ 
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/mod.rs	2026-09-27 21:38:18.474104100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/mod.rs	2026-09-17 12:55:11.957736600 +0800
+@@ -18,7 +18,7 @@
+         all(
+             target_family = "unix",
+             not(any(
+-                all(target_family = "wasm", target_os = "linux"),
++                all(target_family = "wasm", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+                 target_os = "espidf",
+                 target_os = "vita"
+             ))
+@@ -52,7 +52,7 @@
+         mod wasi;
+         pub use wasi::*;
+     }
+-    all(target_family = "wasm", target_os = "linux") => {
++    all(target_family = "wasm", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) => {
+         mod wali;
+         pub use wali::*;
+     }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/args/unix.rs	2026-09-17 12:55:11.959746600 +0800
+@@ -62,7 +62,7 @@
+ }
+ 
+ #[cfg(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     target_os = "freebsd",
+     target_os = "dragonfly",
+@@ -116,7 +116,7 @@
+ 
+     /// glibc passes argc, argv, and envp to functions in .init_array, as a non-standard extension.
+     /// This allows `std::env::args` to work even in a `cdylib`, as it does on macOS and Windows.
+-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+     #[used]
+     #[unsafe(link_section = ".init_array.00099")]
+     static ARGV_INIT_ARRAY: extern "C" fn(
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/env_consts.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/env_consts.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/env_consts.rs	2026-09-27 21:38:18.709108300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/env_consts.rs	2026-09-17 12:55:11.971604800 +0800
+@@ -180,7 +180,7 @@
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ pub mod os {
+     pub const FAMILY: &str = "unix";
+     pub const OS: &str = "linux";
+@@ -378,7 +378,7 @@
+     pub const EXE_EXTENSION: &str = "";
+ }
+ 
+-#[cfg(all(target_family = "wasm", not(any(target_os = "emscripten", target_os = "linux"))))]
++#[cfg(all(target_family = "wasm", not(any(target_os = "emscripten", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))))]
+ pub mod os {
+     pub const FAMILY: &str = "";
+     pub const OS: &str = "";
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/exit.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/exit.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/exit.rs	2026-09-27 21:38:18.726528100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/exit.rs	2026-09-17 12:55:11.972612600 +0800
+@@ -1,5 +1,5 @@
+ cfg_select! {
+-    target_os = "linux" => {
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma") => {
+         /// Mitigation for <https://github.com/rust-lang/rust/issues/126600>
+         ///
+         /// On glibc, `libc::exit` has been observed to not always be thread-safe.
+@@ -94,7 +94,7 @@
+ pub fn exit(code: i32) -> ! {
+     cfg_select! {
+         target_os = "hermit" => unsafe { hermit_abi::exit(code) },
+-        target_os = "linux" => unsafe {
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma") => unsafe {
+             unique_thread_exit();
+             libc::exit(code)
+         },
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs	2026-09-27 21:38:18.753978200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs	2026-09-17 12:55:11.976599800 +0800
+@@ -4,7 +4,7 @@
+ mod tests;
+ 
+ #[cfg(not(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "l4re",
+     target_os = "android",
+     target_os = "hurd",
+@@ -12,7 +12,7 @@
+ use libc::off_t as off64_t;
+ #[cfg(any(
+     target_os = "android",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "l4re",
+     target_os = "hurd",
+ ))]
+@@ -40,7 +40,7 @@
+             -1
+         }
+     }
+-    any(all(target_os = "linux", not(target_env = "musl")), target_os = "android", target_os = "hurd") =>
++    any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")), target_os = "android", target_os = "hurd") =>
+     {
+         // Prefer explicit pread64 for 64-bit offset independently of libc
+         // #[cfg(gnu_file_offset_bits64)].
+@@ -95,7 +95,7 @@
+ #[cfg(any(
+     target_os = "android",
+     target_os = "emscripten",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "nto",
+     target_os = "qnx",
+ ))]
+@@ -109,7 +109,7 @@
+     target_os = "emscripten",
+     target_os = "espidf",
+     target_os = "freebsd",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "netbsd",
+     target_os = "nuttx",
+     target_os = "nto",
+@@ -239,7 +239,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd", // OpenBSD 2.7
+         all(target_os = "macos", target_arch = "aarch64"),
+@@ -265,7 +265,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_vendor = "apple",
+@@ -435,7 +435,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd", // OpenBSD 2.7
+         all(target_os = "macos", target_arch = "aarch64"),
+@@ -461,7 +461,7 @@
+         target_os = "fuchsia",
+         target_os = "hurd",
+         target_os = "illumos",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "openbsd",
+         target_vendor = "apple",
+@@ -569,7 +569,7 @@
+         target_os = "emscripten",
+         target_os = "fuchsia",
+         target_os = "l4re",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "cygwin",
+         target_os = "haiku",
+         target_os = "redox",
+@@ -594,7 +594,7 @@
+         target_os = "emscripten",
+         target_os = "fuchsia",
+         target_os = "l4re",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "cygwin",
+         target_os = "haiku",
+         target_os = "redox",
+@@ -620,7 +620,7 @@
+         Ok(())
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+         unsafe {
+             let v = nonblocking as libc::c_int;
+@@ -629,7 +629,7 @@
+         }
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+         unsafe {
+             let previous = cvt(libc::fcntl(self.as_raw_fd(), libc::F_GETFL))?;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs	2026-09-27 21:38:18.474104100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/mod.rs	2026-09-17 12:55:11.979122700 +0800
+@@ -9,7 +9,7 @@
+     any(target_family = "unix", target_os = "wasi") => {
+         mod unix;
+         use unix as imp;
+-        #[cfg(any(target_os = "linux", target_os = "android"))]
++        #[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+         pub(super) use unix::CachedFileMetadata;
+         #[cfg(not(any(target_os = "fuchsia", target_os = "wasi")))]
+         pub use unix::chroot;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs	2026-09-27 21:38:18.656400200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix/dir.rs	2026-09-17 12:55:11.981652300 +0800
+@@ -2,7 +2,7 @@
+ 
+ cfg_select! {
+     not(any(
+-        all(target_os = "linux", not(target_env = "musl")),
++        all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+         target_os = "l4re",
+         target_os = "android",
+         target_os = "hurd",
+@@ -31,7 +31,7 @@
+ const TRAVERSE_DIRECTORY: i32 =
+     cfg_select! {
+         any(target_os = "freebsd", target_os = "aix") => libc::O_EXEC,
+-        any(target_os = "linux", target_os = "android", target_os = "l4re") => libc::O_PATH,
++        any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "l4re") => libc::O_PATH,
+         target_os = "illumos" => libc::O_SEARCH,
+         _ => libc::O_RDONLY,
+     };
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs	2026-09-17 12:55:11.983174900 +0800
+@@ -6,10 +6,10 @@
+ #[cfg(test)]
+ mod tests;
+ 
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ use libc::c_char;
+ #[cfg(any(
+-    all(target_os = "linux", not(target_env = "musl")),
++    all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+     target_os = "android",
+     target_os = "fuchsia",
+     target_os = "hurd",
+@@ -19,7 +19,7 @@
+ use libc::dirfd;
+ #[cfg(any(target_os = "fuchsia", target_os = "illumos", target_vendor = "apple"))]
+ use libc::fstatat as fstatat64;
+-#[cfg(any(all(target_os = "linux", not(target_env = "musl")), target_os = "hurd"))]
++#[cfg(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")), target_os = "hurd"))]
+ use libc::fstatat64;
+ use libc::{c_int, mode_t};
+ #[cfg(target_os = "android")]
+@@ -28,7 +28,7 @@
+     lstat as lstat64, off64_t, open as open64, stat as stat64,
+ };
+ #[cfg(not(any(
+-    all(target_os = "linux", not(target_env = "musl")),
++    all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+     target_os = "android",
+     target_os = "hurd",
+     target_os = "l4re",
+@@ -42,7 +42,7 @@
+     dirent64, fstat as fstat64, ftruncate as ftruncate64, lseek as lseek64, lstat as lstat64,
+     off_t as off64_t, open as open64, stat as stat64,
+ };
+-#[cfg(any(all(target_os = "linux", not(target_env = "musl")), target_os = "hurd"))]
++#[cfg(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")), target_os = "hurd"))]
+ use libc::{dirent64, fstat64, ftruncate64, lseek64, lstat64, off64_t, open64, stat64};
+ 
+ use crate::ffi::{CStr, OsStr, OsString};
+@@ -60,7 +60,7 @@
+ pub use crate::sys::fs::common::exists;
+ use crate::sys::helpers::run_path_with_cstr;
+ use crate::sys::time::SystemTime;
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ use crate::sys::weak::syscall;
+ #[cfg(target_os = "android")]
+ use crate::sys::weak::weak;
+@@ -98,7 +98,7 @@
+ macro_rules! cfg_has_statx {
+     ({ $($then_tt:tt)* } else { $($else_tt:tt)* }) => {
+         cfg_select! {
+-            all(target_os = "linux", target_env = "gnu") => {
++            all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu") => {
+                 $($then_tt)*
+             }
+             _ => {
+@@ -107,7 +107,7 @@
+         }
+     };
+     ($($block_inner:tt)*) => {
+-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
++        #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+         {
+             $($block_inner)*
+         }
+@@ -315,7 +315,7 @@
+ }
+ 
+ fn get_path_from_fd(fd: c_int) -> Option<PathBuf> {
+-    #[cfg(any(target_os = "linux", target_os = "illumos", target_os = "solaris"))]
++    #[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "illumos", target_os = "solaris"))]
+     fn get_path(fd: c_int) -> Option<PathBuf> {
+         let mut p = PathBuf::from("/proc/self/fd");
+         p.push(&fd.to_string());
+@@ -376,7 +376,7 @@
+     }
+ 
+     #[cfg(not(any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "vxworks",
+         target_os = "freebsd",
+         target_os = "netbsd",
+@@ -852,13 +852,13 @@
+                     }
+                     _ => {
+                         #[cfg(not(any(
+-                            all(target_os = "linux", not(target_env = "musl")),
++                            all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+                             target_os = "hurd",
+                             target_os = "l4re",
+                         )))]
+                         use libc::readdir as readdir64;
+                         #[cfg(any(
+-                            all(target_os = "linux", not(target_env = "musl")),
++                            all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+                             target_os = "hurd",
+                             target_os = "l4re"
+                         ))]
+@@ -1018,7 +1018,7 @@
+ 
+     #[cfg(all(
+         any(
+-            all(target_os = "linux", not(target_env = "musl")),
++            all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+             target_os = "android",
+             target_os = "fuchsia",
+             target_os = "hurd",
+@@ -1049,7 +1049,7 @@
+ 
+     #[cfg(any(
+         not(any(
+-            all(target_os = "linux", not(target_env = "musl")),
++            all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl")),
+             target_os = "android",
+             target_os = "fuchsia",
+             target_os = "hurd",
+@@ -1288,7 +1288,7 @@
+         #[cfg(any(
+             target_os = "freebsd",
+             target_os = "fuchsia",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "cygwin",
+             target_os = "android",
+             target_os = "netbsd",
+@@ -1305,7 +1305,7 @@
+             target_os = "android",
+             target_os = "fuchsia",
+             target_os = "freebsd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "cygwin",
+             target_os = "netbsd",
+             target_os = "openbsd",
+@@ -1326,7 +1326,7 @@
+                 target_os = "freebsd",
+                 target_os = "fuchsia",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -1348,7 +1348,7 @@
+                 target_os = "freebsd",
+                 target_os = "fuchsia",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -1370,7 +1370,7 @@
+                 target_os = "freebsd",
+                 target_os = "fuchsia",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -1404,7 +1404,7 @@
+                 target_os = "freebsd",
+                 target_os = "fuchsia",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -1438,7 +1438,7 @@
+                 target_os = "freebsd",
+                 target_os = "fuchsia",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -1604,7 +1604,7 @@
+             }
+             _ => {
+                 #[cfg(all(
+-                    target_os = "linux",
++                    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                     target_env = "gnu",
+                     target_pointer_width = "32",
+                     not(target_arch = "riscv32")
+@@ -1937,7 +1937,7 @@
+ 
+     // These platforms support `fchmodat`, so utilize this syscall over `open` + `fchmod`
+     #[cfg(any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "macos",
+         target_os = "freebsd",
+         target_os = "openbsd",
+@@ -2159,7 +2159,7 @@
+         _ => {
+             let flags = if follow_symlinks { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+             #[cfg(all(
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_env = "gnu",
+                 target_pointer_width = "32",
+                 not(target_arch = "riscv32")
+@@ -2290,7 +2290,7 @@
+         }
+     }
+ }
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+ pub(in crate::sys) use cfm::CachedFileMetadata;
+ 
+ #[cfg(not(target_vendor = "apple"))]
+@@ -2442,9 +2442,9 @@
+     miri
+ )))]
+ mod remove_dir_impl {
+-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++    #[cfg(not(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")))]
+     use libc::{fdopendir, openat, unlinkat};
+-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+     use libc::{fdopendir, openat64 as openat, unlinkat};
+ 
+     use super::{
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/helpers/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/helpers/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/helpers/mod.rs	2026-09-27 21:38:18.477685400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/helpers/mod.rs	2026-09-17 12:55:11.987972700 +0800
+@@ -5,7 +5,7 @@
+ 
+ #[cfg_attr(not(target_os = "netbsd"), allow(unused))] // Not used on all platforms.
+ mod c_opaque;
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused))] // Not used on all platforms.
+ mod small_c_string;
+ #[cfg_attr(not(target_os = "windows"), allow(unused))] // Not used on all platforms.
+ mod wstr;
+@@ -15,7 +15,7 @@
+ 
+ #[cfg_attr(not(target_os = "netbsd"), allow(unused))] // Not used on all platforms.
+ pub use c_opaque::COpaque;
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused))] // Not used on all platforms.
+ pub use small_c_string::{run_path_with_cstr, run_with_cstr};
+ #[cfg_attr(not(target_os = "windows"), allow(unused))] // Not used on all platforms.
+ pub use wstr::WStrUnits;
+@@ -33,7 +33,7 @@
+     q * numerator + r * numerator / denom
+ }
+ 
+-#[cfg_attr(not(target_os = "linux"), allow(unused))] // Not used on all platforms.
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused))] // Not used on all platforms.
+ pub fn ignore_notfound<T>(result: crate::io::Result<T>) -> crate::io::Result<()> {
+     match result {
+         Err(err) if err.kind() == crate::io::ErrorKind::NotFound => Ok(()),
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs	2026-09-27 21:38:18.754544000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/error/unix.rs	2026-09-17 12:55:11.993705000 +0800
+@@ -12,7 +12,7 @@
+     )))]
+     #[cfg_attr(
+         any(
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "emscripten",
+             target_os = "fuchsia",
+             target_os = "l4re",
+@@ -202,7 +202,7 @@
+         #[cfg_attr(
+             all(
+                 any(
+-                    target_os = "linux",
++                    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                     target_os = "hurd",
+                     target_env = "newlib",
+                     target_os = "cygwin",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux/tests.rs	2026-09-27 21:38:18.709108300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux/tests.rs	2026-09-17 12:55:11.999931700 +0800
+@@ -224,7 +224,7 @@
+     t.join().unwrap();
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+ #[bench]
+ fn bench_socket_pipe_socket_copy(b: &mut test::Bencher) {
+     use super::CopyResult;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs	2026-09-27 21:38:18.756738700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/linux.rs	2026-09-17 12:55:12.001183700 +0800
+@@ -42,9 +42,9 @@
+ //!   progress, they can hit a performance cliff.
+ //! * complexity
+ 
+-#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "hurd")))]
++#[cfg(not(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"), target_os = "hurd")))]
+ use libc::sendfile as sendfile64;
+-#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "hurd"))]
++#[cfg(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"), target_os = "hurd"))]
+ use libc::sendfile64;
+ use libc::{EBADF, EINVAL, ENOSYS, EOPNOTSUPP, EOVERFLOW, EPERM, EXDEV};
+ 
+@@ -826,7 +826,7 @@
+         ) -> libc::ssize_t;
+     );
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     use libc::splice;
+ 
+     match mode {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/mod.rs	2026-09-27 21:38:18.487946400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/kernel_copy/mod.rs	2026-09-17 12:55:12.002193800 +0800
+@@ -1,5 +1,5 @@
+ cfg_select! {
+-    any(target_os = "linux", target_os = "android") => {
++    any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android") => {
+         mod linux;
+     }
+     _ => {}
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/mod.rs	2026-09-27 21:38:18.469253600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/io/mod.rs	2026-09-17 12:55:12.003199100 +0800
+@@ -31,7 +31,7 @@
+ 
+ #[allow(unused_imports, reason = "only used by certain target configurations")]
+ pub use alloc_crate::io::DEFAULT_BUF_SIZE;
+-#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused_imports))]
+ #[cfg(all(
+     target_family = "unix",
+     not(any(target_os = "dragonfly", target_os = "vxworks", target_os = "rtems"))
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/mod.rs	2026-09-27 21:38:18.479855900 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/mod.rs	2026-09-17 12:55:12.003701900 +0800
+@@ -34,13 +34,13 @@
+ pub use pal::*;
+ 
+ /// A trait for viewing representations from std types.
+-#[cfg_attr(not(target_os = "linux"), allow(unused))]
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused))]
+ pub(crate) trait AsInner<Inner: ?Sized> {
+     fn as_inner(&self) -> &Inner;
+ }
+ 
+ /// A trait for viewing representations from std types.
+-#[cfg_attr(not(target_os = "linux"), allow(unused))]
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused))]
+ pub(crate) trait AsInnerMut<Inner: ?Sized> {
+     fn as_inner_mut(&mut self) -> &mut Inner;
+ }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs	2026-09-27 21:38:18.468154900 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/mod.rs	2026-09-17 12:55:12.005712700 +0800
+@@ -37,7 +37,7 @@
+ 
+ #[cfg_attr(
+     // Make sure that this is used on some platforms at least.
+-    not(any(target_os = "linux", target_os = "windows")),
++    not(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "windows")),
+     allow(dead_code)
+ )]
+ fn each_addr<A: crate::net::ToSocketAddrs, F, T>(addr: A, mut f: F) -> crate::io::Result<T>
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/mod.rs	2026-09-27 21:38:18.480959000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/mod.rs	2026-09-17 12:55:12.007764500 +0800
+@@ -63,7 +63,7 @@
+ 
+ cfg_select! {
+     any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         target_os = "hurd",
+         target_os = "dragonfly",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/net/connection/socket/unix.rs	2026-09-17 12:55:12.010372500 +0800
+@@ -71,7 +71,7 @@
+                 target_os = "freebsd",
+                 target_os = "illumos",
+                 target_os = "hurd",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+                 target_os = "cygwin",
+@@ -123,7 +123,7 @@
+                     target_os = "dragonfly",
+                     target_os = "freebsd",
+                     target_os = "illumos",
+-                    target_os = "linux",
++                    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                     target_os = "hurd",
+                     target_os = "netbsd",
+                     target_os = "openbsd",
+@@ -258,7 +258,7 @@
+                 target_os = "dragonfly",
+                 target_os = "freebsd",
+                 target_os = "illumos",
+-                target_os = "linux",
++                any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+                 target_os = "hurd",
+                 target_os = "netbsd",
+                 target_os = "openbsd",
+@@ -358,7 +358,7 @@
+         self.recv_from_with_flags(buf, 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn recv_msg(&self, msg: &mut libc::msghdr) -> io::Result<usize> {
+         let n = cvt(unsafe { libc::recvmsg(self.as_raw_fd(), msg, libc::MSG_CMSG_CLOEXEC) })?;
+         Ok(n as usize)
+@@ -382,7 +382,7 @@
+         self.0.is_write_vectored()
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn send_msg(&self, msg: &mut libc::msghdr) -> io::Result<usize> {
+         let n = cvt(unsafe { libc::sendmsg(self.as_raw_fd(), msg, 0) })?;
+         Ok(n as usize)
+@@ -477,25 +477,25 @@
+         Ok(raw != 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn set_quickack(&self, quickack: bool) -> io::Result<()> {
+         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_QUICKACK, quickack as c_int) }
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn quickack(&self) -> io::Result<bool> {
+         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_QUICKACK)? };
+         Ok(raw != 0)
+     }
+ 
+     // bionic libc makes no use of this flag
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn set_deferaccept(&self, accept: Duration) -> io::Result<()> {
+         let val = cmp::min(accept.as_secs(), c_int::MAX as u64) as c_int;
+         unsafe { setsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, val) }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn deferaccept(&self) -> io::Result<Duration> {
+         let raw: c_int = unsafe { getsockopt(self, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT)? };
+         Ok(Duration::from_secs(raw as _))
+@@ -549,12 +549,12 @@
+         Ok(raw != 0)
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn set_passcred(&self, passcred: bool) -> io::Result<()> {
+         unsafe { setsockopt(self, libc::SOL_SOCKET, libc::SO_PASSCRED, passcred as libc::c_int) }
+     }
+ 
+-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "cygwin"))]
++    #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin"))]
+     pub fn passcred(&self) -> io::Result<bool> {
+         let passcred: libc::c_int =
+             unsafe { getsockopt(self, libc::SOL_SOCKET, libc::SO_PASSCRED)? };
+@@ -611,9 +611,9 @@
+         self.0.set_nonblocking(nonblocking)
+     }
+ 
+-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
++    #[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "freebsd", target_os = "openbsd"))]
+     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         let option = libc::SO_MARK;
+         #[cfg(target_os = "freebsd")]
+         let option = libc::SO_USER_COOKIE;
+@@ -692,7 +692,7 @@
+ // res_init unconditionally, we call it only when we detect we're linking
+ // against glibc version < 2.26. (That is, when we both know its needed and
+ // believe it's thread-safe).
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ fn on_resolver_failure() {
+     use crate::sys;
+ 
+@@ -704,5 +704,5 @@
+     }
+ }
+ 
+-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++#[cfg(not(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")))]
+ fn on_resolver_failure() {}
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf/tests.rs	2026-09-27 21:38:18.697480500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf/tests.rs	2026-09-17 12:55:12.045354000 +0800
+@@ -1,12 +1,12 @@
+ #[test]
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ fn test_glibc_version() {
+     // This mostly just tests that the weak linkage doesn't panic wildly...
+     super::glibc_version();
+ }
+ 
+ #[test]
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ fn test_parse_glibc_version() {
+     let cases = [
+         ("0.0", Some((0, 0))),
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf.rs	2026-09-27 21:38:18.530115600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/conf.rs	2026-09-17 12:55:12.046363900 +0800
+@@ -68,7 +68,7 @@
+     Ok(OsString::from_vec(buf))
+ }
+ 
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ pub fn glibc_version() -> Option<(usize, usize)> {
+     use crate::ffi::CStr;
+ 
+@@ -85,7 +85,7 @@
+ 
+ /// Returns Some((major, minor)) if the string is a valid "x.y" version,
+ /// ignoring any extra dot-separated parts. Otherwise return None.
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ fn parse_glibc_version(version: &str) -> Option<(usize, usize)> {
+     let mut parsed_ints = version.split('.').map(str::parse::<usize>).fuse();
+     match (parsed_ints.next(), parsed_ints.next()) {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/mod.rs	2026-09-27 21:38:18.485891600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/mod.rs	2026-09-17 12:55:12.047899100 +0800
+@@ -53,9 +53,9 @@
+         let mut opened_devnull = -1;
+         #[allow(dead_code, unused_variables, unused_mut)]
+         let mut open_devnull = || {
+-            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++            #[cfg(not(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")))]
+             use libc::open;
+-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
++            #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+             use libc::open64 as open;
+ 
+             if opened_devnull != -1 {
+@@ -357,7 +357,7 @@
+         #[link(name = "fdio")]
+         unsafe extern "C" {}
+     }
+-    all(target_os = "linux", target_env = "uclibc") => {
++    all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "uclibc") => {
+         #[link(name = "dl")]
+         unsafe extern "C" {}
+     }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow.rs	2026-09-27 21:38:18.747581000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/stack_overflow.rs	2026-09-17 12:55:12.049546500 +0800
+@@ -29,7 +29,7 @@
+ #[cfg(all(
+     not(miri),
+     any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+@@ -47,7 +47,7 @@
+ #[cfg(all(
+     not(miri),
+     any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+@@ -62,9 +62,9 @@
+         MAP_ANON, MAP_FAILED, MAP_FIXED, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK,
+         SA_SIGINFO, SIG_DFL, SIGBUS, SIGSEGV, SS_DISABLE, sigaction, sigaltstack, sighandler_t,
+     };
+-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++    #[cfg(not(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")))]
+     use libc::{mmap as mmap64, mprotect, munmap};
+-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
++    #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+     use libc::{mmap64, mprotect, munmap};
+ 
+     use super::Handler;
+@@ -214,14 +214,14 @@
+         #[cfg(any(
+             target_os = "openbsd",
+             target_os = "netbsd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "dragonfly",
+         ))]
+         let flags = MAP_PRIVATE | MAP_ANON | libc::MAP_STACK;
+         #[cfg(not(any(
+             target_os = "openbsd",
+             target_os = "netbsd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "dragonfly",
+         )))]
+         let flags = MAP_PRIVATE | MAP_ANON;
+@@ -330,7 +330,7 @@
+     }
+ 
+     /// Modern kernels on modern hardware can have dynamic signal stack sizes.
+-    #[cfg(all(any(target_os = "linux", target_os = "android"), not(target_env = "uclibc")))]
++    #[cfg(all(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"), not(target_env = "uclibc")))]
+     fn sigstack_size() -> usize {
+         // SAFETY: `getauxval` is always safe to call.
+         let dynamic_sigstksz = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) };
+@@ -341,7 +341,7 @@
+     }
+ 
+     /// Not all OS support hardware where this is needed.
+-    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(target_env = "uclibc"))))]
++    #[cfg(not(all(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"), not(target_env = "uclibc"))))]
+     fn sigstack_size() -> usize {
+         libc::SIGSTKSZ
+     }
+@@ -398,7 +398,7 @@
+         target_os = "freebsd",
+         target_os = "netbsd",
+         target_os = "hurd",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "l4re"
+     ))]
+     fn get_stack_start() -> Option<*mut libc::c_void> {
+@@ -475,9 +475,9 @@
+         let page_size = PAGE_SIZE.load(Ordering::Relaxed);
+ 
+         // this way someone on any unix-y OS can check that all these compile
+-        if cfg!(all(target_os = "linux", not(target_env = "musl"))) {
++        if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), not(target_env = "musl"))) {
+             install_main_guard_linux(page_size)
+-        } else if cfg!(all(target_os = "linux", target_env = "musl")) {
++        } else if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl")) {
+             install_main_guard_linux_musl(page_size)
+         } else if cfg!(target_os = "freebsd") {
+             #[cfg(not(target_os = "freebsd"))]
+@@ -639,7 +639,7 @@
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "hurd",
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "netbsd",
+         target_os = "l4re"
+     ))]
+@@ -679,7 +679,7 @@
+             // for writing.
+             assert_eq!(unsafe { libc::pthread_attr_getguardsize(attr.get(), &mut guardsize) }, 0);
+             if guardsize == 0 {
+-                if cfg!(all(target_os = "linux", target_env = "musl")) {
++                if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl")) {
+                     // musl versions before 1.1.19 always reported guard
+                     // size obtained from pthread_attr_get_np as zero.
+                     // Use page size as a fallback.
+@@ -701,9 +701,9 @@
+             let stackaddr = stackptr.addr();
+             ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd")) {
+                 Some(stackaddr - guardsize..stackaddr)
+-            } else if cfg!(all(target_os = "linux", target_env = "musl")) {
++            } else if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl")) {
+                 Some(stackaddr - guardsize..stackaddr)
+-            } else if cfg!(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))
++            } else if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), any(target_env = "gnu", target_env = "uclibc")))
+             {
+                 // glibc used to include the guard area within the stack, as noted in the BUGS
+                 // section of `man pthread_attr_getguardsize`. This has been corrected starting
+@@ -737,7 +737,7 @@
+ #[cfg(any(
+     miri,
+     not(any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "freebsd",
+         target_os = "hurd",
+         target_os = "macos",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/sync/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/sync/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/sync/mod.rs	2026-09-27 21:38:18.447628000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/sync/mod.rs	2026-09-17 12:55:12.051300700 +0800
+@@ -1,5 +1,5 @@
+ #![cfg(not(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     all(target_os = "emscripten", target_feature = "atomics"),
+     target_os = "freebsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/time.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/time.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/time.rs	2026-09-27 21:38:18.505545900 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/time.rs	2026-09-17 12:55:12.053328100 +0800
+@@ -78,7 +78,7 @@
+ 
+         // Try to use 64-bit time in preparation for Y2038.
+         #[cfg(all(
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_env = "gnu",
+             target_pointer_width = "32",
+             not(target_arch = "riscv32")
+@@ -192,7 +192,7 @@
+     }
+ 
+     #[cfg(all(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_env = "gnu",
+         target_pointer_width = "32",
+         not(target_arch = "riscv32")
+@@ -203,7 +203,7 @@
+ }
+ 
+ #[cfg(all(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_env = "gnu",
+     target_pointer_width = "32",
+     not(target_arch = "riscv32")
+@@ -219,7 +219,7 @@
+ }
+ 
+ #[cfg(all(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_env = "gnu",
+     target_pointer_width = "32",
+     not(target_arch = "riscv32")
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/weak/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/weak/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/weak/mod.rs	2026-09-27 21:38:18.463613500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pal/unix/weak/mod.rs	2026-09-17 12:55:12.054848700 +0800
+@@ -33,20 +33,20 @@
+         // There are a variety of `#[cfg]`s controlling which targets are involved in
+         // each instance of `weak!`. Rather than trying to unify all of
+         // that, we'll just allow that some unix targets don't use this macro at all.
+-        #[cfg_attr(not(target_os = "linux"), allow(unused_macros, dead_code))]
++        #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused_macros, dead_code))]
+         mod weak_linkage;
+-        #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
++        #[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(unused_imports))]
+         pub(crate) use weak_linkage::weak;
+     }
+ }
+ 
+ // GNU/Linux needs the `dlsym` variant to avoid linking to private glibc symbols.
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ mod dlsym;
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ pub(crate) use dlsym::weak as dlsym;
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ mod syscall;
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ pub(crate) use syscall::syscall;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/paths/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/paths/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/paths/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/paths/unix.rs	2026-09-17 12:55:12.077663100 +0800
+@@ -265,7 +265,7 @@
+ }
+ 
+ #[cfg(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "cygwin",
+     target_os = "hurd",
+     target_os = "android",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pipe/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pipe/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pipe/unix.rs	2026-09-27 21:38:18.754544000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/pipe/unix.rs	2026-09-17 12:55:12.083747500 +0800
+@@ -18,7 +18,7 @@
+             target_os = "freebsd",
+             target_os = "hurd",
+             target_os = "illumos",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "netbsd",
+             target_os = "openbsd",
+             target_os = "cygwin",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs	2026-09-27 21:38:18.477685400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/mod.rs	2026-09-17 12:55:12.088887900 +0800
+@@ -23,13 +23,13 @@
+ 
+ // This module is shared by all platforms, but nearly all platforms except for
+ // the "normal" UNIX ones leave some of this code unused.
+-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
++#[cfg_attr(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")), allow(dead_code))]
+ mod env;
+ 
+ pub use env::CommandEnvs;
+ #[unstable(feature = "command_resolved_envs", issue = "149070")]
+ pub use env::CommandResolvedEnvs;
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ pub use imp::PidFd;
+ #[cfg(target_family = "unix")]
+ pub use imp::getppid;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/common.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/common.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/common.rs	2026-09-27 21:38:18.629108000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/common.rs	2026-09-17 12:55:12.092819400 +0800
+@@ -103,7 +103,7 @@
+     stdin: Option<Stdio>,
+     stdout: Option<Stdio>,
+     stderr: Option<Stdio>,
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     create_pidfd: bool,
+     pgroup: Option<pid_t>,
+     setsid: bool,
+@@ -183,7 +183,7 @@
+             stdin: None,
+             stdout: None,
+             stderr: None,
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+             create_pidfd: false,
+             pgroup: None,
+             setsid: false,
+@@ -226,18 +226,18 @@
+         self.setsid = setsid;
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn create_pidfd(&mut self, val: bool) {
+         self.create_pidfd = val;
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+     #[allow(dead_code)]
+     pub fn get_create_pidfd(&self) -> bool {
+         false
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn get_create_pidfd(&self) -> bool {
+         self.create_pidfd
+     }
+@@ -531,7 +531,7 @@
+                 debug_command.field("pgroup", &self.pgroup);
+             }
+ 
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+             {
+                 debug_command.field("create_pidfd", &self.create_pidfd);
+             }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/mod.rs	2026-09-27 21:38:18.486403300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/mod.rs	2026-09-17 12:55:12.094331800 +0800
+@@ -30,11 +30,11 @@
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ mod pidfd;
+ 
+ pub use imp::{ExitStatus, ExitStatusError, Process};
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ pub use pidfd::PidFd;
+ 
+ pub use self::common::{
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix/tests.rs	2026-09-27 21:38:18.702069600 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix/tests.rs	2026-09-17 12:55:12.096463100 +0800
+@@ -23,7 +23,7 @@
+     //   https://github.com/rust-lang/rust/pull/82749#issuecomment-790525956
+     // The purpose of this test is to test our string formatting, not our understanding of the wait
+     // status magic numbers. So restrict these to Linux.
+-    if cfg!(target_os = "linux") {
++    if cfg!(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) {
+         #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+         t(0x0137f, "stopped (not terminated) by signal: 19 (SIGPWR)");
+ 
+@@ -44,7 +44,7 @@
+     // Testing "unrecognised wait status" is hard because the wait.h macros typically
+     // assume that the value came from wait and isn't mad. With the glibc I have here
+     // this works:
+-    if cfg!(all(target_os = "linux", target_env = "gnu")) {
++    if cfg!(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")) {
+         t(0x000ff, "unrecognised wait status: 255 0xff");
+     }
+ }
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unix.rs	2026-09-27 21:45:21.761107500 +0800
+@@ -15,7 +15,7 @@
+ use crate::num::NonZero;
+ use crate::process::StdioPipes;
+ use crate::sys::cvt;
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ use crate::sys::process::PidFd;
+ use crate::{fmt, mem, sys};
+ 
+@@ -74,10 +74,10 @@
+             return Ok((ret, ours));
+         }
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         let (input, output) = sys::net::Socket::new_pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
+ 
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+         let (input, output) = sys::pipe::pipe()?;
+ 
+         // Whatever happens after the fork is almost for sure going to touch or
+@@ -97,7 +97,7 @@
+             crate::panic::always_abort();
+             mem::forget(env_lock); // avoid non-async-signal-safe unlocking
+             drop(input);
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+             if self.get_create_pidfd() {
+                 self.send_pidfd(&output);
+             }
+@@ -124,10 +124,10 @@
+         drop(env_lock);
+         drop(output);
+ 
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         let pidfd = if self.get_create_pidfd() { self.recv_pidfd(&input) } else { -1 };
+ 
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+         let pidfd = -1;
+ 
+         // Safety: We obtained the pidfd (on Linux) using SOCK_SEQPACKET, so it's valid.
+@@ -280,13 +280,13 @@
+     // have the drop glue anyway because this code never returns (the
+     // child will either exec() or invoke libc::exit)
+     #[cfg(not(any(target_os = "tvos", target_os = "watchos")))]
++
+     unsafe fn do_exec(
+         &mut self,
+         stdio: ChildPipes,
+         maybe_envp: Option<&CStringArray>,
+     ) -> Result<!, io::Error> {
+         use crate::sys::{self, cvt_r};
+-
+         if let Some(fd) = stdio.stdin.fd() {
+             cvt_r(|| libc::dup2(fd, libc::STDIN_FILENO))?;
+         }
+@@ -426,8 +426,8 @@
+     #[cfg(not(any(
+         target_os = "freebsd",
+         target_os = "illumos",
+-        all(target_os = "linux", target_env = "gnu"),
+-        all(target_os = "linux", target_env = "musl"),
++        all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"),
++        all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl"),
+         target_os = "nto",
+         target_os = "qnx",
+         target_vendor = "apple",
+@@ -446,8 +446,8 @@
+     #[cfg(any(
+         target_os = "freebsd",
+         target_os = "illumos",
+-        all(target_os = "linux", target_env = "gnu"),
+-        all(target_os = "linux", target_env = "musl"),
++        all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"),
++        all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl"),
+         target_os = "nto",
+         target_os = "qnx",
+         target_vendor = "apple",
+@@ -458,7 +458,7 @@
+         stdio: &ChildPipes,
+         envp: Option<&CStringArray>,
+     ) -> io::Result<Option<Process>> {
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         use core::sync::atomic::{Atomic, AtomicU8, Ordering};
+ 
+         use crate::mem::MaybeUninit;
+@@ -477,7 +477,7 @@
+         }
+ 
+         cfg_select! {
+-            target_os = "linux" => {
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma") => {
+                 use crate::sys::weak::weak;
+ 
+                 weak!(
+@@ -551,7 +551,7 @@
+         }
+ 
+         // Only glibc 2.24+ posix_spawn() supports returning ENOENT directly.
+-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
++        #[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+         {
+             if let Some(version) = sys::pal::conf::glibc_version() {
+                 if version < (2, 24) {
+@@ -612,7 +612,7 @@
+         /// Some platforms can set a new working directory for a spawned process in the
+         /// `posix_spawn` path. This function looks up the function pointer for adding
+         /// such an action to a `posix_spawn_file_actions_t` struct.
+-        #[cfg(not(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin")))]
++        #[cfg(not(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl"), target_os = "cygwin")))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             use crate::sys::weak::weak;
+ 
+@@ -648,7 +648,7 @@
+         /// of the symbol at compile time or know about it upfront.
+         ///
+         /// Cygwin doesn't support weak symbol, so just link it.
+-        #[cfg(any(all(target_os = "linux", target_env = "musl"), target_os = "cygwin"))]
++        #[cfg(any(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "musl"), target_os = "cygwin"))]
+         fn get_posix_spawn_addchdir() -> Option<PosixSpawnAddChdirFn> {
+             // Our minimum required musl supports this function, so we can just use it.
+             Some(libc::posix_spawn_file_actions_addchdir_np)
+@@ -764,7 +764,7 @@
+ 
+             if self.get_setsid() {
+                 cfg_select! {
+-                    all(target_os = "linux", target_env = "gnu") => {
++                    all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu") => {
+                         flags |= libc::POSIX_SPAWN_SETSID as i32;
+                     }
+                     _ => {
+@@ -784,7 +784,7 @@
+             #[cfg(any(target_os = "nto", target_os = "qnx"))]
+             let spawn_fn = retrying_libc_posix_spawnp;
+ 
+-            #[cfg(target_os = "linux")]
++            #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+             if self.get_create_pidfd() && PIDFD_SUPPORTED.load(Ordering::Relaxed) == SPAWN {
+                 let mut pidfd: libc::c_int = -1;
+                 let spawn_res = pidfd_spawnp.get().unwrap()(
+@@ -846,7 +846,7 @@
+         }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn send_pidfd(&self, sock: &crate::sys::net::Socket) {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+@@ -904,7 +904,7 @@
+         }
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     fn recv_pidfd(&self, sock: &crate::sys::net::Socket) -> pid_t {
+         use libc::{CMSG_DATA, CMSG_FIRSTHDR, CMSG_LEN, CMSG_SPACE, SCM_RIGHTS, SOL_SOCKET};
+ 
+@@ -969,12 +969,12 @@
+     // This is None if the user did not request pidfd creation,
+     // or if the pidfd could not be created for some reason
+     // (e.g. the `pidfd_open` syscall was not available).
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pidfd: Option<PidFd>,
+ }
+ 
+ impl Process {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     /// # Safety
+     ///
+     /// `pidfd` must either be -1 (representing no file descriptor) or a valid, exclusively owned file
+@@ -989,7 +989,7 @@
+         Process { pid, status: None, pidfd }
+     }
+ 
+-    #[cfg(not(target_os = "linux"))]
++    #[cfg(not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+     unsafe fn new(pid: pid_t, _pidfd: pid_t) -> Self {
+         Process { pid, status: None }
+     }
+@@ -1009,7 +1009,7 @@
+         if self.status.is_some() {
+             return Ok(());
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             // pidfd_send_signal predates pidfd_open. so if we were able to get an fd then sending signals will work too
+             return pid_fd.send_signal(signal);
+@@ -1022,7 +1022,7 @@
+         if self.status.is_some() {
+             return Ok(());
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             // The `PIDFD_SIGNAL_PROCESS_GROUP` flag requires kernel >= 6.9
+             return pid_fd.send_process_group_signal(signal);
+@@ -1035,7 +1035,7 @@
+         if let Some(status) = self.status {
+             return Ok(status);
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             let status = pid_fd.wait()?;
+             self.status = Some(status);
+@@ -1051,7 +1051,7 @@
+         if let Some(status) = self.status {
+             return Ok(Some(status));
+         }
+-        #[cfg(target_os = "linux")]
++        #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+         if let Some(pid_fd) = self.pidfd.as_ref() {
+             let status = pid_fd.try_wait()?;
+             if let Some(status) = status {
+@@ -1088,7 +1088,7 @@
+         ExitStatus(status)
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+     pub fn from_waitid_siginfo(siginfo: libc::siginfo_t) -> ExitStatus {
+         let status = unsafe { siginfo.si_status() };
+ 
+@@ -1208,7 +1208,7 @@
+         libc::SIGSYS => " (SIGSYS)",
+         // For information on Linux signals, run `man 7 signal`
+         #[cfg(all(
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             any(
+                 target_arch = "x86_64",
+                 target_arch = "x86",
+@@ -1218,7 +1218,7 @@
+         ))]
+         libc::SIGSTKFLT => " (SIGSTKFLT)",
+         #[cfg(any(
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "nto",
+             target_os = "qnx",
+             target_os = "cygwin"
+@@ -1296,7 +1296,7 @@
+     }
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ mod linux_child_ext {
+     use crate::io::ErrorKind;
+     use crate::os::linux::process as os;
+@@ -1328,6 +1328,6 @@
+ mod tests;
+ 
+ // See [`unsupported_wait_status::compare_with_linux`];
+-#[cfg(all(test, target_os = "linux"))]
++#[cfg(all(test, any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ #[path = "unsupported/wait_status.rs"]
+ mod unsupported_wait_status;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs	2026-09-27 21:38:18.700007100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/process/unix/unsupported/wait_status/tests.rs	2026-09-17 12:55:12.099936800 +0800
+@@ -6,7 +6,7 @@
+ // the implementation used on non-Unix `#[cfg(unix)]` platforms.
+ //
+ // I.e. we're using Linux as a proxy for "trad unix".
+-#[cfg(target_os = "linux")]
++#[cfg(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"))]
+ #[test]
+ #[cfg_attr(miri, ignore)] // Miri is too slow
+ fn compare_with_linux() {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs	2026-09-27 21:38:18.464953100 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs	2026-09-17 12:55:12.107570500 +0800
+@@ -1,6 +1,6 @@
+ cfg_select! {
+     // Tier 1
+-    any(target_os = "linux", target_os = "android") => {
++    any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android") => {
+         mod linux;
+         pub use linux::{fill_bytes, hashmap_random_keys};
+     }
+@@ -112,7 +112,7 @@
+ }
+ 
+ #[cfg(not(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     all(target_family = "wasm", target_os = "unknown"),
+     all(target_os = "wasi", not(target_env = "p1")),
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs	2026-09-27 21:38:18.470783200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs	2026-09-17 12:55:12.121351800 +0800
+@@ -1,7 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs	2026-09-27 21:38:18.485171300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs	2026-09-17 12:55:12.124502700 +0800
+@@ -1,6 +1,6 @@
+ cfg_select! {
+     any(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         all(target_os = "emscripten", target_feature = "atomics"),
+         target_os = "freebsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/unix.rs	2026-09-27 21:38:18.755044700 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/futex/unix.rs	2026-09-17 12:55:12.125823300 +0800
+@@ -16,7 +16,7 @@
+ /// Returns directly if the futex doesn't hold the expected value.
+ ///
+ /// Returns false on timeout, and true in all other cases.
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android", target_os = "freebsd"))]
+ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
+     use crate::ptr::null;
+     use crate::sync::atomic::Ordering::Relaxed;
+@@ -57,7 +57,7 @@
+                         umtx_timeout_ptr as *mut _,
+                     )
+                 }
+-                any(target_os = "linux", target_os = "android") => {
++                any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android") => {
+                     // Use FUTEX_WAIT_BITSET rather than FUTEX_WAIT to be able to give an
+                     // absolute time rather than a relative time.
+                     libc::syscall(
+@@ -90,7 +90,7 @@
+ /// or false if no thread was waiting on this futex.
+ ///
+ /// On some platforms, this always returns false.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+ pub fn futex_wake(futex: &Atomic<u32>) -> bool {
+     let ptr = futex as *const Atomic<u32> as *const u32;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+@@ -98,7 +98,7 @@
+ }
+ 
+ /// Wakes up all threads that are waiting on `futex_wait` on this futex.
+-#[cfg(any(target_os = "linux", target_os = "android"))]
++#[cfg(any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "android"))]
+ pub fn futex_wake_all(futex: &Atomic<u32>) {
+     let ptr = futex as *const Atomic<u32> as *const u32;
+     let op = libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG;
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs	2026-09-27 21:38:18.485171300 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs	2026-09-17 12:55:12.129855900 +0800
+@@ -1,7 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs	2026-09-27 21:38:18.455006400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs	2026-09-17 12:55:12.133521100 +0800
+@@ -10,7 +10,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "freebsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs	2026-09-27 21:38:18.463613500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs	2026-09-17 12:55:12.136557400 +0800
+@@ -1,7 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         target_os = "freebsd",
+         target_os = "openbsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs	2026-09-27 21:38:18.460296500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs	2026-09-17 12:55:12.140078200 +0800
+@@ -1,7 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "freebsd",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs	2026-09-27 21:38:18.449220500 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/mod.rs	2026-09-17 12:55:12.144790100 +0800
+@@ -63,7 +63,7 @@
+         #[cfg(any(
+             target_os = "freebsd",
+             target_os = "netbsd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "android",
+             target_os = "solaris",
+             target_os = "illumos",
+@@ -138,7 +138,7 @@
+ #[cfg(not(any(
+     target_os = "freebsd",
+     target_os = "netbsd",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     target_os = "solaris",
+     target_os = "illumos",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs	2026-09-27 21:38:18.753978200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs	2026-09-17 12:55:12.147820500 +0800
+@@ -12,7 +12,7 @@
+ use crate::num::NonZero;
+ use crate::pin::pin;
+ use crate::sys::helpers::COpaque;
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ use crate::sys::weak::dlsym;
+ #[cfg(any(
+     target_os = "solaris",
+@@ -160,7 +160,7 @@
+             target_os = "emscripten",
+             target_os = "fuchsia",
+             target_os = "hurd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "aix",
+             target_vendor = "apple",
+             target_os = "cygwin",
+@@ -171,7 +171,7 @@
+             #[allow(unused_mut)]
+             let mut quota = usize::MAX;
+ 
+-            #[cfg(any(target_os = "android", target_os = "linux"))]
++            #[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+             {
+                 quota = cgroups::quota().max(1);
+                 let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
+@@ -354,7 +354,7 @@
+     // for process inspection (debuggers, trace, `top`, etc.).
+     cfg_select! {
+         // Most platforms have a function returning a `pid_t` or int, which is an `i32`.
+-        any(target_os = "android", target_os = "linux") => {
++        any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")) => {
+             use crate::sys::pal::weak::syscall;
+ 
+             // `libc::gettid` is only available on glibc 2.30+, but the syscall is available
+@@ -406,7 +406,7 @@
+ }
+ 
+ #[cfg(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "nto",
+     target_os = "qnx",
+     target_os = "solaris",
+@@ -441,7 +441,7 @@
+ }
+ 
+ #[cfg(any(
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "freebsd",
+     target_os = "dragonfly",
+     target_os = "nuttx",
+@@ -450,7 +450,7 @@
+ pub fn set_name(name: &CStr) {
+     unsafe {
+         cfg_select! {
+-            any(target_os = "linux", target_os = "cygwin") => {
++            any(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_os = "cygwin") => {
+                 // Linux and Cygwin limits the allowed length of the name.
+                 const TASK_COMM_LEN: usize = 16;
+                 let name = truncate_cstr::<{ TASK_COMM_LEN }>(name);
+@@ -557,7 +557,7 @@
+         any(
+             target_os = "freebsd",
+             target_os = "netbsd",
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "android",
+             target_os = "solaris",
+             target_os = "illumos",
+@@ -660,7 +660,7 @@
+ #[cfg(any(
+     target_os = "freebsd",
+     target_os = "netbsd",
+-    target_os = "linux",
++    any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+     target_os = "android",
+     target_os = "solaris",
+     target_os = "illumos",
+@@ -693,7 +693,7 @@
+     }
+ 
+     #[cfg(all(
+-        target_os = "linux",
++        any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+         target_env = "gnu",
+         target_pointer_width = "32",
+         not(target_arch = "riscv32")
+@@ -835,7 +835,7 @@
+     debug_assert_eq!(ret, 0);
+ }
+ 
+-#[cfg(any(target_os = "android", target_os = "linux"))]
++#[cfg(any(target_os = "android", any(any(target_os = "linux", target_os = "forma"), target_os = "forma")))]
+ mod cgroups {
+     //! Currently not covered
+     //! * cgroup v2 in non-standard mountpoints
+@@ -1061,7 +1061,7 @@
+ // We need that information to avoid blowing up when a small stack
+ // is created in an application with big thread-local storage requirements.
+ // See #6233 for rationale and details.
+-#[cfg(all(target_os = "linux", target_env = "gnu"))]
++#[cfg(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"))]
+ unsafe fn min_stack_size(attr: *const libc::pthread_attr_t) -> usize {
+     // We use dlsym to avoid an ELF version dependency on GLIBC_PRIVATE. (#23628)
+     // We shouldn't really be using such an internal symbol, but there's currently
+@@ -1078,7 +1078,7 @@
+ 
+ // No point in looking up __pthread_get_minstack() on non-glibc platforms.
+ #[cfg(all(
+-    not(all(target_os = "linux", target_env = "gnu")),
++    not(all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu")),
+     not(any(target_os = "netbsd", target_os = "nuttx"))
+ ))]
+ unsafe fn min_stack_size(_: *const libc::pthread_attr_t) -> usize {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs	2026-09-27 21:38:18.464196400 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs	2026-09-17 12:55:12.156983700 +0800
+@@ -71,7 +71,7 @@
+ pub(crate) mod destructors {
+     cfg_select! {
+         any(
+-            target_os = "linux",
++            any(any(target_os = "linux", target_os = "forma"), target_os = "forma"),
+             target_os = "android",
+             target_os = "fuchsia",
+             target_os = "redox",
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/time/unix.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/time/unix.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/time/unix.rs	2026-09-27 21:38:18.753978200 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/sys/time/unix.rs	2026-09-17 12:55:12.162497800 +0800
+@@ -87,7 +87,7 @@
+     }
+ 
+     #[cfg_attr(
+-        not(target_os = "linux"),
++        not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+         allow(unused, reason = "needed by the `sleep_until` on some unix platforms")
+     )]
+     pub(crate) fn into_timespec(self) -> Timespec {
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/thread/tests.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/thread/tests.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/thread/tests.rs	2026-09-27 21:38:18.695958800 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/thread/tests.rs	2026-09-17 12:55:12.170652400 +0800
+@@ -34,7 +34,7 @@
+ 
+ #[cfg(any(
+     // Note: musl didn't add pthread_getname_np until 1.2.3
+-    all(target_os = "linux", target_env = "gnu"),
++    all(any(any(target_os = "linux", target_os = "forma"), target_os = "forma"), target_env = "gnu"),
+     target_vendor = "apple",
+ ))]
+ #[test]
+diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/time.rs nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/time.rs
+--- nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/time.rs	2026-09-27 21:38:18.505046000 +0800
++++ nightly-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/std/src/time.rs	2026-09-17 12:55:12.171829000 +0800
+@@ -407,7 +407,7 @@
+ 
+     // Used by platform specific `sleep_until` implementations such as the one used on Linux.
+     #[cfg_attr(
+-        not(target_os = "linux"),
++        not(any(any(target_os = "linux", target_os = "forma"), target_os = "forma")),
+         allow(unused, reason = "not every platform has a specific `sleep_until`")
+     )]
+     pub(crate) fn into_inner(self) -> time::Instant {
