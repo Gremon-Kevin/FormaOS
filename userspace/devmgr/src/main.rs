@@ -438,7 +438,7 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                 let ok = if name.is_none() {
                     path == b"/dev"
                 } else {
-                    find_device(nodes, name.unwrap()).is_some()
+                    name.unwrap() == b"null" || find_device(nodes, name.unwrap()).is_some()
                 };
                 io_rsp(slot, if ok { 0 } else { 1 }, 0, false, b"");
             }
@@ -450,7 +450,9 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                         io_rsp(slot, 0, 0, true, b"");
                     }
                 } else if let Some(nm) = name {
-                    if let Some(d) = find_device(nodes, nm) {
+                    if nm == b"null" {
+                        io_rsp(slot, 0, 0, false, b"");
+                    } else if let Some(d) = find_device(nodes, nm) {
                         let mut line = [0u8; 80];
                         let ln = device_line(d, &mut line);
                         io_rsp(slot, 0, ln as u64, false, &line[..ln]);
@@ -478,6 +480,12 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                         list[n2] = b'\n';
                         n2 += 1;
                     }
+                    for p2 in [b"null".as_slice()] {
+                        list[n2..n2 + p2.len()].copy_from_slice(p2);
+                        n2 += p2.len();
+                        list[n2] = b'\n';
+                        n2 += 1;
+                    }
                     io_rsp(slot, 0, n2 as u64, true, &list[..n2]);
                 } else {
                     io_rsp(slot, 4, 0, false, b"");
@@ -487,7 +495,7 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                 if path == b"/dev" {
                     io_rsp(slot, 0, 0, true, b"");
                 } else if let Some(nm) = name {
-                    if find_device(nodes, nm).is_some() {
+                    if nm == b"null" || find_device(nodes, nm).is_some() {
                         io_rsp(slot, 0, 0, false, b"");
                     } else {
                         io_rsp(slot, 1, 0, false, b"");
@@ -498,7 +506,15 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
             }
             5 => { // is_dir
                 io_rsp(slot, 0, 0, path == b"/dev", b"");
-            }            _ => io_rsp(slot, 4, 0, false, b""), // EINVAL
+            }            7 => { // write:仅 null 伪设备(丢弃);其余 /dev 信息节点不可写
+                let ok = if path == b"/dev" {
+                    false
+                } else {
+                    name == Some(b"null".as_slice())
+                };
+                io_rsp(slot, if ok { 0 } else { 4 }, 0, false, b"");
+            }
+            _ => io_rsp(slot, 4, 0, false, b""), // EINVAL
         }
         core::ptr::write_volatile(ptr.add(4) as *mut u32, tail.wrapping_add(1));
         core::ptr::write_volatile(ptr.add(8) as *mut u32, tail.wrapping_add(1));

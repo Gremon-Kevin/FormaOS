@@ -348,13 +348,7 @@ pub extern "C" fn vfork() -> pid_t {
 
 #[no_mangle]
 pub extern "C" fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int {
-    // 调试：exec 链路定位（正式版移除）。
-    unsafe { syscall3(SYS_write, 2, b"[dbg] execve enter\n" as *const u8 as u64, 19) };
-    let ret = unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) as c_int };
-    if ret < 0 {
-        unsafe { syscall3(SYS_write, 2, b"[dbg] execve FAIL\n" as *const u8 as u64, 18) };
-    }
-    ret
+    unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) as c_int }
 }
 
 #[no_mangle]
@@ -624,7 +618,16 @@ pub extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return posix_error(EINVAL);
     }
-    pipe(fds)
+    let ret = pipe(fds);
+    if ret != 0 { return ret; }
+    // O_CLOEXEC：经 fcntl F_SETFD 写入内核 CAP_CLOEXEC 位（存量修复:
+    // 此前忽略,sudo-rs errpipe 在 exec 后泄漏写端,父进程 EOF 读永久阻塞）。
+    if flags & O_CLOEXEC != 0 {
+        for i in 0..2 {
+            let _ = unsafe { fcntl(unsafe { *fds.add(i) }, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
+    0
 }
 
 // The signature used by std::sys::pal::unix (variadic, like real libc).
@@ -652,14 +655,22 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, _: ...) -> c_int {
     }
 }
 
-/// close_range(2)：内核暂无此 syscall，返 ENOSYS。调用方（sudo-rs
-/// system/mod.rs）自带"内核不支持 close_range"回退分支逐个 close。
-/// 语义升级（内核补 SYS_CLOSE_RANGE）时替换此 stub 即可。
+/// close_range(2)（SYS_CLOSE_RANGE=726）：批量关闭 fd 或置 exec-关闭位
+/// （CLOSE_RANGE_CLOEXEC）。sudo-rs mark_fds_as_cloexec 依赖。
 #[no_mangle]
 pub unsafe extern "C" fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
-    let _ = (first, last, flags);
-    crate::impl_x86_64::set_errno(ENOSYS);
-    -1
+    let ret = syscall3(
+        crate::forma_abi::SYS_CLOSE_RANGE as u64,
+        first as u64,
+        last as u64,
+        flags as u64,
+    ) as c_int;
+    if ret < 0 {
+        crate::impl_x86_64::set_errno((-ret) as c_int);
+        -1
+    } else {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2820,19 +2831,34 @@ pub extern "C" fn gai_strerror(errcode: c_int) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn socketpair(domain: c_int, type_: c_int, protocol: c_int, sv: *mut c_int) -> c_int {
+    // std 的两个用途都要支持:SOCK_SEQPACKET(spawn 的 exec 错误握手,
+    // Rust 1.8x 起)与 SOCK_STREAM(BinPipe/UnixStream::pair)。二者对
+    // Forma 适配器而言都只是"一对 fd",用 pipe 实现;CLOEXEC/NONBLOCK
+    // 旗标暂无内核语义,接受但忽略。
+    const SOCK_SUPPORTED: c_int = SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET;
     if sv.is_null() || domain != AF_UNIX || protocol != 0 {
         return posix_error(EINVAL);
     }
-    if type_ & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != SOCK_SEQPACKET {
+    let base = type_ & !(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    // 存量修复:SOCK_SEQPACKET(5)=0b101 是独立类型常量而非位组合,
+    // 旧 count_ones()==1 校验把它连同 std spawn 的 CLOEXEC 握手
+    // socketpair 一起恒拒绝(用户态 EINVAL,无 syscall 可见)。
+    if base != SOCK_STREAM && base != SOCK_DGRAM && base != SOCK_SEQPACKET
+        || base & !SOCK_SUPPORTED != 0
+    {
         return posix_error(EINVAL);
     }
-    // std's process PAL uses socketpair only as the exec-error handshake.
-    // This narrow Forma adapter uses two pipes: parent reads from sv[0],
-    // child writes to sv[1]. The parent's copy of the writer is closed after
-    // spawn; the child closes its reader before exec.
     let mut fds = [-1; 2];
     let ret = unsafe { syscall1(SYS_pipe, fds.as_mut_ptr() as u64) };
     if ret < 0 { return posix_error((-ret) as c_int); }
+    // SOCK_CLOEXEC：经 fcntl F_SETFD 写入内核 CAP_CLOEXEC 位。std spawn
+    // 的握手 socketpair 依赖它——exec 后子进程写端自动关闭,父进程才能
+    // 从握手管道读到 EOF;否则 spawn 在子进程存续期间永久阻塞。
+    if type_ & SOCK_CLOEXEC != 0 {
+        for f in fds {
+            let _ = unsafe { fcntl(f, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+    }
     unsafe { core::ptr::write(sv, fds[0]); core::ptr::write(sv.add(1), fds[1]); }
     0
 }
@@ -3008,8 +3034,6 @@ pub extern "C" fn setsid() -> pid_t {
 #[no_mangle]
 pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
     if file.is_null() || argv.is_null() { return posix_error(EINVAL); }
-    // 调试：exec 链路定位（正式版移除）。
-    unsafe { syscall3(SYS_write, 2, b"[dbg] execvp enter\n" as *const u8 as u64, 19) };
     let mut argv_len = 0usize;
     while !unsafe { (*argv.add(argv_len)).is_null() } { argv_len += 1; }
     let mut len = 0usize;
@@ -3017,7 +3041,6 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
     if len == 0 { return posix_error(ENOENT); }
     let has_slash = (0..len).any(|i| unsafe { *file.add(i) == b'/' as c_char });
     if has_slash {
-        unsafe { syscall3(SYS_write, 2, b"[dbg] execvp has_slash -> execve\n" as *const u8 as u64, 30) };
         let ret = unsafe { syscall3(SYS_execve, file as u64, argv as u64, 0) };
         return posix_error((-ret) as c_int);
     }

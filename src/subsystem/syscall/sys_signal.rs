@@ -44,6 +44,11 @@ struct SigFrame {
     fpu_saved: u64,
     /// 完整 XSAVE 保存区(64 字节对齐,repr(C) 自动填充到 192 偏移)。
     fpu: crate::process::FpuState,
+    /// SA_SIGINFO 兼容块(128B,Linux siginfo_t 布局:si_signo/si_errno/
+    /// si_code + 填充)。统一三参投递:rdi=signo、rsi=本块用户地址、
+    /// rdx=0。单参 handler 忽略多余寄存器;sudo-rs 的 Stream 信号处理器
+    /// 直接解引用 rsi,缺此块其事件循环收不到 SIGCHLD。
+    siginfo: [u8; 128],
 }
 const SIGFRAME_BYTES: usize = core::mem::size_of::<SigFrame>();
 
@@ -491,6 +496,9 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
             return;
         }
         deliver_to_handler(slot, sig, handler, f);
+        crate::sched::mark_sig_armed(pid);
+        crate::flight::trace(1, pid as u64); // deliver
+        crate::flight::trace(2, pid as u64); // armed
         return;
     }
 }
@@ -529,6 +537,11 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         }
     };
 
+    // siginfo 块内容:si_signo / si_code=SI_USER,其余为零。
+    let mut si_block = [0u8; 128];
+    si_block[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    si_block[8..12].copy_from_slice(&1i32.to_le_bytes());
+
     let sf = SigFrame {
         rip: f.rip,
         rsp: f.rsp,
@@ -552,12 +565,38 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         signo: sig as u64,
         fpu_saved,
         fpu: fpu_state,
+        siginfo: si_block,
     };
 
     let mut sp = f.rsp;
     // 64 字节对齐下压(FpuState 要求;repr(C) 中 fpu 偏移 192 也是 64 对齐)。
     sp = (sp - SIGFRAME_BYTES as u64) & !63;
     let frame_addr = sp;
+    // 信号帧可能落在栈 VMA 尚未分配的懒页(帧在 rsp 之下,内核
+    // copy_to_user 不触发 #PF,translate 到未映射页会失败/卡死——
+    // sudo-rs 信号处理器即因此间歇冻结)。逐页 ensure 后再落帧。
+    {
+        let procs = process::table_locked();
+        let pd = procs[slot].page_dir;
+        // 向下多覆盖一页:handler 序言/红区写在 frame_addr-8 之下,
+        // 落到未分配懒页上的 #PF 循环会冻结整个系统。
+        let mut page = (frame_addr - 8 - 4096) & !0xFFF;
+        let end = frame_addr + SIGFRAME_BYTES as u64;
+        while page < end {
+            if !vmm::is_user_page_mapped(&pd, page) {
+                let ok = vmm::with_user_page_tables(|| {
+                    vmm::lazy_alloc_user_page(&pd, &procs[slot].vmas, page, true)
+                });
+                if !ok {
+                    drop(procs);
+                    let _ = process::exit(pid, 128 + sig as i32);
+                    wake_parent_of(pid);
+                    return;
+                }
+            }
+            page += 0x1000;
+        }
+    }
     let sf_bytes =
         unsafe { core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_BYTES) };
     if unsafe { copy_to_user(frame_addr, sf_bytes) }.is_err() {
@@ -566,6 +605,10 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         return;
     }
 
+    // SA_SIGINFO 统一投递：rsi=帧内 siginfo 块的用户地址，rdx=0。块内容
+    // 已随 SigFrame 一并写入(见 struct SigFrame.siginfo)。
+    let si_addr = frame_addr + core::mem::offset_of!(SigFrame, siginfo) as u64;
+
     sp -= 8;
     let ret_addr = sp;
     let _ = unsafe { copy_to_user(ret_addr, &restorer.to_le_bytes()) };
@@ -573,4 +616,6 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
     f.rip = handler;
     f.rsp = sp;
     f.rdi = sig as u64;
+    f.rsi = si_addr;
+    f.rdx = 0;
 }

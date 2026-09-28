@@ -766,9 +766,23 @@ fn next_runnable() -> Option<(u32, u32)> {
 /// kernel-stack RSP.  Returns the RSP to restore.  If a switch is needed,
 /// saves `cur_rsp` into the current thread, activates the target thread's
 /// address space + TSS, and returns the target's saved kernel-stack RSP.
-#[no_mangle]
+/// 临时标记：信号帧已装填、handler 待执行（正式版可保留为调度提示）。
+static SIG_ARMED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn mark_sig_armed(pid: u32) {
+    SIG_ARMED.store(pid, core::sync::atomic::Ordering::Relaxed);
+}
+
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     let returns_to_user = frame_returns_to_user(cur_rsp);
+    // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
+    // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
+    // handler 不跑 = sudo-rs event loop 永久挂死）。handler 执行完后由
+    // sigreturn 恢复原上下文，被推迟的切换由后续 tick 完成。
+    let armed = SIG_ARMED.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if armed != 0 && armed == current_pid() && returns_to_user {
+        restore_current_address_space();
+        return cur_rsp;
+    }
     // A timer/AHCI IRQ can nest inside a syscall or other kernel code.  The
     // user scheduler cannot switch CR3 while that ring-0 frame is live: the
     // interrupted kernel path may immediately access MMIO or kernel data.
@@ -794,7 +808,6 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
         // 已阻塞退出且没有后继。执行 sti;hlt 睡到下一个中断（PIT 100Hz
         // 周期醒来），醒来重选：中断处理可能唤醒了睡眠线程、或 tick 报
         // 到期睡眠者放归队列。嵌套中断（在内核帧上进入）用
-        // frame_returns_to_user 按在 pick_next 入口之外，只会 iret 回 hlt
         // frame_returns_to_user 按在 pick_next 入口之外，只会 iret 回 hlt
         let cur_alive = {
             let procs = process::table_locked();

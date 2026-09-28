@@ -277,22 +277,25 @@ fn main() {
         }
     }
 
-    // test12: port Audio RT class + queue full -> EAGAIN
+    // test12: port Audio RT class + 流缓冲写满 -> EAGAIN
+    // （Audio 类端口默认 Stream 模式 + 64KiB 环形缓冲:持续发送直至
+    //   EAGAIN(-11),成功的字节数应为 PORT_STREAM_BUF。）
     {
         let p  = port_create(2);
         let ok = p >= 0;
-        let mut sent = 0i32;
+        let mut sent = 0i64;
+        let mut last = 0i64;
         if ok {
-            for _ in 0..64 {
-                if port_send(p, b"x") == 0 { sent += 1; }
+            for _ in 0..(65536 + 16) {
+                last = port_send(p, b"x");
+                if last == 0 { sent += 1; } else { break; }
             }
         }
-        let full_ret = if ok { port_send(p, b"overflow\0") } else { 0 };
         if p >= 0 { let _ = cap_close(p); }
-        if ok && sent == 64 && full_ret == -11 {
+        if ok && sent == 65536 && last == -11 {
             println!("test12_port_rt_audio: PASS");
         } else {
-            println!("test12_port_rt_audio: FAIL");
+            println!("test12_port_rt_audio: FAIL sent={} last={}", sent, last);
             pass = false;
         }
     }

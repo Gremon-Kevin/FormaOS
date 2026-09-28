@@ -79,6 +79,8 @@ mod pmm;
 mod smp;
 #[path = "core/arch/fpu.rs"]
 mod fpu;
+#[path = "core/flight.rs"]
+mod flight;
 #[path = "core/dmesg.rs"]
 mod dmesg;
 #[path = "core/err.rs"]

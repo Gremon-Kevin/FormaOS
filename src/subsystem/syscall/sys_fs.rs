@@ -782,7 +782,8 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
                 return EFAULT;
             }
-            match crate::ipc_port::port_stream_write(idx as u32, &kbuf[..n]) {
+            let r = crate::ipc_port::port_stream_write(idx as u32, &kbuf[..n]);
+            match r {
                 Ok(r) => r as i32,
                 Err(_) => EPIPE,
             }
@@ -890,8 +891,6 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(372)??
         Ok(f) => f,
         Err(e) => {
-            // 调试：open 失败路径打印（定位 spawn 子进程 ENOENT；正式版移除）
-            crate::println!("[dbg] open failed pid={} path={} err={:?} flags={:#x}", crate::sched::current_pid(), path, e, vfs_flags);
             return map_vfs_errno(e);
         }
     };
@@ -911,6 +910,10 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
             rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
         },
     );
+    // O_CLOEXEC（0o2000000）：std 的 open 全程携带该位，exec 提交点关闭。
+    if flags & 0o2000000 != 0 {
+        fd_set_cloexec_bit(slot, userfd, true);
+    }
     userfd as i32
 }
 
@@ -969,6 +972,10 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
             rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
         },
     );
+    // O_CLOEXEC（0o2000000）：std 的 open 全程携带该位，exec 提交点关闭。
+    if flags & 0o2000000 != 0 {
+        fd_set_cloexec_bit(slot, userfd, true);
+    }
     userfd as i32
 }
 
@@ -1009,6 +1016,29 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(idx as usize),
     }
     set_fd_entry(slot, fd as usize, CapEntry::free());
+    0
+}
+
+/// close_range(2)（SYS_CLOSE_RANGE=726）：批量关闭 [first,last] fd，或
+/// CLOSE_RANGE_CLOEXEC 只置 exec-关闭位。sudo-rs mark_fds_as_cloexec
+/// 先带 CLOSE_RANGE_CLOEXEC 调用，内核不支持时会退回逐 fd 路径。
+pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> i32 {
+    const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    if first > last || flags & !CLOSE_RANGE_CLOEXEC != 0 {
+        return EINVAL;
+    }
+    let hi = (last as usize).min(crate::syscall::FD_LIMIT - 1);
+    if flags & CLOSE_RANGE_CLOEXEC != 0 {
+        let slot = current_proc_slot();
+        for fd in first as usize..=hi {
+            fd_set_cloexec_bit(slot, fd, true);
+        }
+        return 0;
+    }
+    for fd in first as usize..=hi {
+        // 未打开的 fd（EBADF）按 POSIX 跳过。
+        let _ = sys_close(fd as u32);
+    }
     0
 }
 
@@ -1123,9 +1153,23 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                 Err(e) => map_vfs_errno(e),
             }
         }
-        // FD_CLOEXEC：本系统 exec 不做 fd 关闭语义，接受但恒返回 0。
-        F_GETFD => 0,
-        F_SETFD => 0,
+        // FD_CLOEXEC：存于 CapEntry.rights 高位（CAP_CLOEXEC），对任意
+        // cap 类型（File/Port/pty…）统一生效；exec 提交点统一关闭。
+        F_GETFD => {
+            let entry = fd_entry(current_proc_slot(), fd as usize);
+            if entry.is_free() {
+                return EBADF;
+            }
+            entry.cloexec() as i32
+        }
+        F_SETFD => {
+            let slot = current_proc_slot();
+            if fd_entry(slot, fd as usize).is_free() {
+                return EBADF;
+            }
+            fd_set_cloexec_bit(slot, fd as usize, arg & 1 != 0);
+            0
+        }
         F_DUPFD | F_DUPFD_CLOEXEC => {
             let slot = current_proc_slot();
             let entry = fd_entry(slot, fd as usize);
@@ -1148,6 +1192,8 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
             }
             set_fd_entry(slot, newfd, entry.clone());
             super::sys_io::cap_dup(&entry.object);
+            // POSIX:F_DUPFD 清 FD_CLOEXEC;F_DUPFD_CLOEXEC 置位。
+            fd_set_cloexec_bit(slot, newfd, cmd == F_DUPFD_CLOEXEC);
             newfd as i32
         }
         F_GETLK | F_GETLK64 | F_OFD_GETLK => {

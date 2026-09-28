@@ -300,7 +300,7 @@ pub const O_TRUNC: c_int = 0o1000;
 pub const O_APPEND: c_int = 0o2000;
 pub const O_NONBLOCK: c_int = 0o4000;
 pub const O_SYNC: c_int = 0o4010000;
-pub const O_CLOEXEC: c_int = 0o20000000;
+pub const O_CLOEXEC: c_int = 0o2000000;
 pub const O_DIRECTORY: c_int = 0o200000;
 pub const O_NOFOLLOW: c_int = 0o100000;
 
@@ -444,7 +444,10 @@ pub const SOCK_STREAM: c_int = 1;
 pub const SOCK_SEQPACKET: c_int = 5;
 pub const SOCK_DGRAM: c_int = 2;
 pub const SOCK_NONBLOCK: c_int = 0x800;
-pub const SOCK_CLOEXEC: c_int = 0o20000000;
+// 存量修复:原值 0o20000000 多一个八进制位(Linux SOCK_CLOEXEC =
+// 0o2000000 = 0x80000),导致 std spawn 的 socketpair(SOCK_SEQPACKET |
+// SOCK_CLOEXEC)被 EINVAL 拒绝 → sudo 无法 exec 任何命令。
+pub const SOCK_CLOEXEC: c_int = 0o2000000;
 pub const SOL_SOCKET: c_int = 1;
 pub const SO_REUSEADDR: c_int = 2;
 pub const SO_ERROR: c_int = 4;

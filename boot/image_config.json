@@ -359,6 +359,8 @@
             "symtest",
             "dactest",
             "fputest",
+            "sptest",
+            "sigrepro",
             "spawntest",
             {
                 "name": "useradd",

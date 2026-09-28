@@ -229,16 +229,25 @@ impl FileSystem for ServiceFs {
         }
     }
 
-    fn write_at(&self, _path: &str, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
-        Err(FsError::ReadOnly)
+    fn write_at(&self, path: &str, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // OP_WRITE:语义由服务端决定(/dev/null 丢弃、信息节点拒绝)。
+        // 写数据不经通道,offset 字段携带逻辑长度供服务端确认。
+        match svc::rpc(self.which, svc::OP_WRITE, path.as_bytes(), data.len() as u64, &mut []) {
+            Ok(_) => Ok(data.len()),
+            Err(e) => Err(FsError::from(e)),
+        }
     }
 
-    fn append(&self, _path: &str, _data: &[u8]) -> Result<usize, FsError> {
-        Err(FsError::ReadOnly)
+    fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
+        self.write_at(path, 0, data)
     }
 
-    fn truncate(&self, _path: &str, _len: u64) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+    fn truncate(&self, path: &str, _len: u64) -> Result<(), FsError> {
+        // 设备/服务节点:O_TRUNC 为无操作(POSIX 设备语义)。
+        match svc::rpc(self.which, svc::OP_WRITE, path.as_bytes(), 0, &mut []) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(FsError::from(e)),
+        }
     }
 
     fn create(&self, _path: &str) -> Result<(), FsError> {

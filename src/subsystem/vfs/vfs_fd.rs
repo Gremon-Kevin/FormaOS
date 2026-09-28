@@ -92,7 +92,9 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     if access != O_RDONLY || flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
         super::ensure_mutable_path(abs)?;
     }
-    if backend.readonly() && access != O_RDONLY {
+    // 服务后端(/dev /sys)不做内核侧只读拦截:可写性由服务端响应的
+    // mode(0666/0444)+ check_access 决定,写操作经 OP_WRITE 转发。
+    if backend.readonly() && !backend.is_service() && access != O_RDONLY {
         return Err(Errno::EROFS);
     }
     // 服务后端（/dev→devmgr、/sys→sysmgr）：单次 OP_OPEN rpc 合并

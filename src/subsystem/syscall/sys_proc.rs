@@ -1300,7 +1300,6 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].threads[0].priority = parent_priority;
         child_vruntime = procs[child_slot].threads[0].vruntime;
     }
-    // 按状态过滤（ProcState）：spawn(2)/exit
     crate::sched::rq_remove_all(child_pid, 0);
 
     // clone_fd_table copies the parent's cap table into the child and
@@ -1407,7 +1406,6 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
-    crate::println!("[dbg] sys_exec enter path={}", path);
 
     let mut argv_store = alloc::vec::Vec::new();
     let mut argv_len = alloc::vec::Vec::new();
@@ -1743,7 +1741,19 @@ procs[slot].vmas.clear();
     vmm::write_user(&loaded.pd, sp, &(arg_vaddr.len() as u64).to_le_bytes());
 
     procs[slot].threads[0].stack_top = sp;
+    // close-on-exec（POSIX）：映像已确定替换、此后不再有失败路径，关闭带
+    // sudo-rs errpipe 都是端口 fd，不关会让父进程的 EOF 读永久阻塞）。
+    // 收集在表锁内，关闭在 drop 锁后（sys_close 会再取表锁）。
+    let mut cloexec_fds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    for (fd, entry) in procs[slot].caps.iter().enumerate() {
+        if entry.cloexec() {
+            cloexec_fds.push(fd as u32);
+        }
+    }
     drop(procs);
+    for fd in cloexec_fds {
+        let _ = super::sys_fs::sys_close(fd);
+    }
     sched::enter_user(
         loaded.entry,
         sp,

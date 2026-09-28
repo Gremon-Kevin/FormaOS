@@ -1,0 +1,47 @@
+//! 飞行记录器：零扰动的内核事件环形缓冲。
+//!
+//! 事件以 (seq, code, arg) 三字写入静态 ring,无串口 I/O、无锁,
+//! 冻结后经 QMP pmemsave 抓取物理内存解码。ring 在内核 identity 映射区
+//! (<1GiB),物理地址 == 虚拟地址,符号可由 nm kernel.elf 查得。
+#![allow(dead_code)]
+#![allow(static_mut_refs)]
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// 事件槽数(每槽 3 字:seq, code, arg)。
+const SLOTS: usize = 341;
+
+#[no_mangle]
+pub static mut FLIGHT_RING: [[u64; 3]; SLOTS] = [[0; 3]; SLOTS];
+static CURSOR: AtomicU64 = AtomicU64::new(0);
+
+/// 记录一个事件。任意上下文安全(无锁,原子游标)。
+pub fn trace(code: u64, arg: u64) {
+    let seq = CURSOR.fetch_add(1, Ordering::Relaxed);
+    let i = (seq as usize) % SLOTS;
+    unsafe {
+        FLIGHT_RING[i][0] = seq;
+        FLIGHT_RING[i][1] = code;
+        FLIGHT_RING[i][2] = arg;
+    }
+}
+
+/// ring 的物理地址(identity 映射,<1GiB)。
+pub fn ring_phys() -> u64 {
+    core::ptr::addr_of!(FLIGHT_RING) as u64
+}
+
+/// 解码校验魔数。
+pub fn magic() -> u64 {
+    0x464F524D_4149524E
+}
+
+/// ring 槽数(供解码器)。
+pub fn slots() -> u64 {
+    SLOTS as u64
+}
+
+/// 最近事件序号(供解码器校验)。
+pub fn last_seq() -> u64 {
+    CURSOR.load(Ordering::Relaxed)
+}

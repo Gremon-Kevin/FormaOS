@@ -271,6 +271,15 @@ pub(super) extern "x86-interrupt" fn exc_br(f: InterruptFrame) {
     }
 }
 pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
+    // ring-3 #UD：用户态 panic=abort（ud2）落到这里。按 SIGILL 终止该进程
+    // 并切换到下一线程——此前整机 crash dump + halt，把用户态 panic 变成了
+    // 全系统死亡（sudo-rs 信号处理器 panic 即触发此路径）。
+    // 内核态 #UD 仍是真正的内核 bug：crash dump + halt。
+    if f.cs & 3 != 0 {
+        let pid = crate::sched::current_pid();
+        let _ = crate::process::exit(pid, 128 + 4); // SIGILL
+        crate::sched::zombie_reschedule_from_exception();
+    }
     crash_dump(crate::err::Code::ExcUd, "#UD invalid opcode", f.rip, f.cs, f.rflags, None);
     loop {
         unsafe { asm!("hlt") }

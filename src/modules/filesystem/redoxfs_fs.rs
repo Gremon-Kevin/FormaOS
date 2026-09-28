@@ -514,11 +514,6 @@ impl VfsFileSystem for RedoxFs {
             let node = match fs.tx(|tx| resolve(tx, path)) {
                 Ok(n) => n,
                 Err(e) => {
-                    // 调试：fork 子进程路径解析失败定位（正式版移除）
-                    crate::println!(
-                        "[dbg] redoxfs lookup fail path={} err={}",
-                        path, e
-                    );
                     return Err(FsError::NotFound);
                 }
             };

@@ -950,7 +950,7 @@ pub const O_TRUNC: c_int = 0o1000;
 pub const O_APPEND: c_int = 0o2000;
 pub const O_NONBLOCK: c_int = 0o4000;
 pub const O_SYNC: c_int = 0o4010000;
-pub const O_CLOEXEC: c_int = 0o20000000;
+pub const O_CLOEXEC: c_int = 0o2000000;
 pub const O_DIRECTORY: c_int = 0o200000;
 pub const O_NOFOLLOW: c_int = 0o100000;
 

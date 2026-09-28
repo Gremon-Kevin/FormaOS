@@ -486,90 +486,16 @@ function prepareSudoRsSource() {
     // patch 2：backend 文件本体（patches/sudo-rs/ 入库）。
     fs.copyFileSync(path.join(ROOT, 'patches', 'sudo-rs', 'sys_forma.rs'),
         path.join(SUDO_RS_SRC, 'src', 'pam', 'sys_forma.rs'));
-    // 调试插桩（capacity overflow 定位；问题解决后整段移除）。
-    const dbgReplace = (file, from, to) => {
-        const p2 = path.join(SUDO_RS_SRC, file);
-        let t2 = fs.readFileSync(p2, 'utf8');
-        if (!t2.includes(from)) throw new BuildError(`dbg anchor not found in ${file}: ${JSON.stringify(from)}`);
-        fs.writeFileSync(p2, t2.replace(from, to));
-    };
     const patchReplace = (file, from, to) => {
         const p2 = path.join(SUDO_RS_SRC, file);
         let t2 = fs.readFileSync(p2, 'utf8');
         if (!t2.includes(from)) throw new BuildError(`sudo-rs patch: anchor not found in ${file}`);
         fs.writeFileSync(p2, t2.replace(from, to));
     };
-    dbgReplace('src/system/mod.rs',
-        'unsafe fn from_libc(pwd: &libc::passwd) -> Result<User, Error> {',
-        'unsafe fn from_libc(pwd: &libc::passwd) -> Result<User, Error> {\n    std::eprintln!("[dbg] from_libc enter uid={} gid={} name_ptr={:p}", pwd.pw_uid, pwd.pw_gid, pwd.pw_name);');
-    dbgReplace('src/system/mod.rs',
-        '            panic!("user has too many groups (> 65536), this should not happen");\n        };',
-        '            panic!("user has too many groups (> 65536), this should not happen");\n        };\n    std::eprintln!("[dbg] groups filled n={}", groups_buffer.len());');
-    dbgReplace('src/system/mod.rs',
-        '                name: SudoString::new(string_from_ptr(pwd.pw_name))?,',
-        '                name: { std::eprintln!("[dbg] name conv"); let v = string_from_ptr(pwd.pw_name); std::eprintln!("[dbg] name={}", v); SudoString::new(v)? },');
-    dbgReplace('src/system/mod.rs',
-        '                home: SudoPath::new(os_string_from_ptr(pwd.pw_dir).into())?,',
-        '                home: { std::eprintln!("[dbg] home conv"); let v: std::path::PathBuf = os_string_from_ptr(pwd.pw_dir).into(); std::eprintln!("[dbg] home={}", v.as_os_str().to_string_lossy()); SudoPath::new(v)? },');
-    dbgReplace('src/system/mod.rs',
-        '                shell: os_string_from_ptr(pwd.pw_shell).into(),',
-        '                shell: { std::eprintln!("[dbg] shell conv ptr={:p} bytes16={:?}", pwd.pw_shell, std::slice::from_raw_parts(pwd.pw_shell as *const u8, 16)); os_string_from_ptr(pwd.pw_shell).into() },');
-    // 流程标记（定位 overflow 阶段）。
-    dbgReplace('src/sudo/mod.rs',
-        '    crate::log::SudoLogger::new("sudo: ").into_global_logger();',
-        '    crate::log::SudoLogger::new("sudo: ").into_global_logger();\n    std::eprintln!("[dbg] V7 A logger ok");');
-    dbgReplace('src/sudo/mod.rs',
-        'fn sudo_process() -> Result<(), Error> {',
-        'fn sudo_process() -> Result<(), Error> {\n    std::eprintln!("[dbg] V8 sudo_process enter");');
-    dbgReplace('src/sudo/mod.rs',
-        '            if !error.is_silent() {\n                diagnostic::diagnostic!("{error}");\n            }',
-        '            if !error.is_silent() {\n                diagnostic::diagnostic!("{error}");\n            }\n            match std::fs::read_to_string("/State/temp/exec-dbg.txt") {\n                Ok(t) => std::eprintln!("[dbg] exec-dbg file:\n{}", t),\n                Err(e) => std::eprintln!("[dbg] exec-dbg READ FAILED: {} ({:?})", e, e.kind()),\n            }');
-    dbgReplace('src/sudo/mod.rs',
-        '    self_check()?;',
-        '    self_check()?;\n    std::eprintln!("[dbg] B self_check ok");');
-    dbgReplace('src/common/resolve.rs',
-        'pub(crate) fn is_valid_executable(path: &Path) -> bool {',
-        'pub(crate) fn is_valid_executable(path: &Path) -> bool {\n    let isf = path.is_file();\n    let md = fs::metadata(path).map(|m| m.mode()).unwrap_or(0);\n    std::eprintln!("[dbg] is_valid {} is_file={} mode={:o}", path.display(), isf, md);');
-    dbgReplace('src/sudo/mod.rs',
-        '    match SudoAction::from_env() {',
-        '    std::eprintln!("[dbg] C cli parsed");\n    match SudoAction::from_env() {');
-    dbgReplace('src/sudo/pipeline/list.rs',
-        'pub(in crate::sudo) fn run_list(cmd_opts: SudoListOptions) -> Result<(), Error> {',
-        'pub(in crate::sudo) fn run_list(cmd_opts: SudoListOptions) -> Result<(), Error> {\n    std::eprintln!("[dbg] D run_list enter");');
-    dbgReplace('src/sudo/pipeline/list.rs',
-        '    let mut sudoers = super::read_sudoers()?;',
-        '    let mut sudoers = super::read_sudoers()?;\n    std::eprintln!("[dbg] E sudoers parsed");');
-    dbgReplace('src/sudo/pipeline/list.rs',
-        '    let context = Context::from_list_opts(cmd_opts, &mut sudoers)?;',
-        '    let context = Context::from_list_opts(cmd_opts, &mut sudoers)?;\n    std::eprintln!("[dbg] F context ok");');
     // 非-linux 目标的默认管理员组是 BSD "wheel"；FormaOS 组文件用 root。
     patchReplace('src/common/resolve.rs',
         'target_group = Group::from_name(if cfg!(target_os = "linux") {\n                c"root"\n            } else {\n                c"wheel"\n            })?;',
         'target_group = Group::from_name(c"root")?;');
-    dbgReplace('src/system/mod.rs',
-        '    fn from_gid_unchecked(gid: GroupId) -> std::io::Result<Group> {',
-        '    fn from_gid_unchecked(gid: GroupId) -> std::io::Result<Group> {\n    std::eprintln!("[dbg] G from_gid gid={}", gid.inner());');
-    dbgReplace('src/system/mod.rs',
-        '            let result = unsafe {\n                libc::getgrgid_r(',
-        '            std::eprintln!("[dbg] H gr fill attempt buf.len={}", buf.len());\n            let result = unsafe {\n                libc::getgrgid_r(');
-    dbgReplace('src/system/mod.rs',
-        '            match result {\n                // These values signify the lookup could reach a conclusion',
-        '            std::eprintln!("[dbg] I getgrgid_r raw={}", result);\n            match result {\n                // These values signify the lookup could reach a conclusion');
-    dbgReplace('src/system/mod.rs',
-        '        groups.resize_with(num_groups as usize, || {',
-        '        std::eprintln!("[dbg] J getgroups n={}", num_groups);\n        groups.resize_with(num_groups as usize, || {');
-    dbgReplace('src/common/resolve.rs',
-        '        cur_user.groups = User::real_groups()?;',
-        '        cur_user.groups = User::real_groups()?;\n        std::eprintln!("[dbg] J2 real_groups ok");');
-    dbgReplace('src/common/context.rs',
-        '        let current_user = CurrentUser::resolve()?;',
-        '        let current_user = CurrentUser::resolve()?;\n        std::eprintln!("[dbg] L resolve ok");');
-    dbgReplace('src/common/context.rs',
-        '        let override_path = policy.search_path(&hostname, &current_user, &target_user);',
-        '        std::eprintln!("[dbg] M target ok");\n        let override_path = policy.search_path(&hostname, &current_user, &target_user);\n        std::eprintln!("[dbg] N search_path ok");');
-    dbgReplace('src/common/context.rs',
-        '        Ok(Context {\n            hostname,',
-        '        std::eprintln!("[dbg] O command ok");\n        Ok(Context {\n            hostname,');
     // patch 3：总闸放行 forma（sudo-rs 只声明 linux/freebsd；FormaOS 经
     // patch 层提供全部依赖面，门控走 target_os=forma）。
     const sysMod = path.join(SUDO_RS_SRC, 'src', 'system', 'mod.rs');

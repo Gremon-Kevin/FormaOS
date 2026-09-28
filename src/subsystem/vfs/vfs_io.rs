@@ -92,15 +92,27 @@ pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
 
 pub fn stat(path: &str) -> Result<Stat, Errno> {
     let mut abs_buf = [0u8; super::MAX_PATH];
-    let len = super::resolve_into(path, &mut abs_buf)?;
+    let len = match super::resolve_into(path, &mut abs_buf) {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(e);
+        }
+    };
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
     let backend = crate::fs_driver::FsBackend::for_path(abs);
     // Service backends: parent-search check issues stat rpcs that collide
     // with the stat rpc below on replay; skip it for them.
     if !backend.is_service() {
-        super::check_parent_search(path)?;
+        if let Err(e) = super::check_parent_search(path) {
+            return Err(e);
+        }
     }
-    backend.stat(abs)
+    match backend.stat(abs) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            Err(e)
+        }
+    }
 }
 
 pub fn fstat(fdno: usize) -> Result<Stat, Errno> {

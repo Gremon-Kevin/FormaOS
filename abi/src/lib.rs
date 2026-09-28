@@ -104,6 +104,9 @@ pub const SYS_RENAMEAT: u32 = 501;
 pub const SYS_UNLINKAT: u32 = 503;
 pub const SYS_FUTIMENS: u32 = 546;
 pub const SYS_UTIMENSAT: u32 = 547;
+/// close_range(2)：Forma 原生号，归文件操作组（720 块，720-725 已用）。
+/// sudo-rs mark_fds_as_cloexec 依赖。
+pub const SYS_CLOSE_RANGE: u32 = 726;
 pub const SYS_STAT_META: u32 = 656;
 pub const SYS_FSTAT_META: u32 = 657;
 pub const SYS_CREAT: u32 = 720;

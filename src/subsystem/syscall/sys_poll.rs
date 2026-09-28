@@ -384,6 +384,7 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
                     t.ipc_wait_kind = 3;
                     t.ipc_wait_id = 0;
                     t.state = process::ThreadState::Blocked;
+                    crate::flight::trace(3, crate::sched::current_pid() as u64);
                 }
             }
             drop(procs);

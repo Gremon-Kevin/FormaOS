@@ -17,6 +17,9 @@ pub const OP_READDIR: u8 = 4;
 pub const OP_IS_DIR: u8 = 5;
 /// open 专用：一次 rpc 合并 exists+is_dir。
 pub const OP_OPEN: u8 = 6;
+/// 写服务节点(数据不经通道:语义由服务端决定,如 /dev/null 丢弃)。
+/// 请求 offset 字段携带逻辑写入长度,响应 err=0 即确认。
+pub const OP_WRITE: u8 = 7;
 
 /// 共享内存环参数。
 pub const HEADER: usize = 16;

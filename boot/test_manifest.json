@@ -74,6 +74,12 @@
         "fputest": [
             "fputest"
         ],
+        "sptest": [
+            "sptest"
+        ],
+        "sigrepro": [
+            "sigrepro"
+        ],
         "stress": [
             "hello",
             "forktest",

@@ -41,6 +41,8 @@ members = [
     "killtest",
     "dactest",
     "fputest",
+    "sptest",
+    "sigrepro",
     "spawntest",
     "aslrprobe",
     "symtest",

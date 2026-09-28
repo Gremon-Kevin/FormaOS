@@ -616,6 +616,11 @@ pub const CAP_WRITE: u32 = 1 << 1;
 pub const CAP_MAP: u32 = 1 << 2;
 pub const CAP_TRANSFER: u32 = 1 << 3;
 pub const CAP_DUP: u32 = 1 << 4;
+/// fd 级 exec-关闭标志（POSIX FD_CLOEXEC）。存于 CapEntry.rights 高位，
+/// 对任意 cap 类型（File/Port/pty…）统一生效——管道/端口 fd 没有
+/// vfs Fd 条目，此前无处存放该位，导致 std spawn 握手 socketpair 与
+/// sudo-rs errpipe 在 exec 后泄漏、父进程读 EOF 永久阻塞。
+pub const CAP_CLOEXEC: u32 = 1 << 31;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CapObject {
@@ -638,6 +643,21 @@ pub enum CapObject {
 pub struct CapEntry {
     pub object: CapObject,
     pub rights: u32,
+}
+
+impl CapEntry {
+    /// exec-关闭位查询（CAP_CLOEXEC，见常量注释）。
+    pub fn cloexec(&self) -> bool {
+        self.rights & CAP_CLOEXEC != 0 && self.object != CapObject::None
+    }
+
+    pub fn set_cloexec(&mut self, on: bool) {
+        if on {
+            self.rights |= CAP_CLOEXEC;
+        } else {
+            self.rights &= !CAP_CLOEXEC;
+        }
+    }
 }
 
 impl CapEntry {

@@ -1,0 +1,15 @@
+[package]
+name = "sptest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../libc" }
+[[bin]]
+name = "sptest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

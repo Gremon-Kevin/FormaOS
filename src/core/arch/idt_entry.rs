@@ -284,6 +284,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::apic::eoi();
         }
         0x80 => {
+            if crate::sched::current_pid() == 7 {
+            }
             crate::syscall::set_current_trapframe(frame as u64);
             if crate::syscall::ptrace_syscall_enter(frame) {
                 f.rax = (crate::syscall::EINTR as i64) as u64;
@@ -299,6 +301,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             }
         }
         0x81 => {
+            if crate::sched::current_pid() == 7 {
+            }
             crate::syscall::set_current_trapframe(frame as u64);
             if crate::syscall::ptrace_syscall_enter(frame) {
                 f.rax = (crate::syscall::EINTR as i64) as u64;

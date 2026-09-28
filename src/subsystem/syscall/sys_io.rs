@@ -217,6 +217,8 @@ pub(super) fn sys_dup(oldfd: u32) -> i32 {
     };
     set_fd_entry(slot, newfd, src.clone());
     cap_dup(&src.object);
+    // POSIX:dup 出的新描述符不继承 FD_CLOEXEC。
+    fd_set_cloexec_bit(slot, newfd, false);
     newfd as i32
 }
 
@@ -239,5 +241,8 @@ pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
     cap_close(&dst.object);
     set_fd_entry(slot, newfd as usize, src.clone());
     cap_dup(&src.object);
+    // POSIX:dup2 的新描述符不继承 FD_CLOEXEC(std spawn 的 stdio 重定向
+    // 依赖此语义,否则 exec 时把刚 dup2 的 stdout 一并关闭)。
+    fd_set_cloexec_bit(slot, newfd as usize, false);
     newfd as i32
 }

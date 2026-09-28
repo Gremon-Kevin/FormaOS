@@ -93,6 +93,7 @@ pub use forma_abi::ipc::OP_IS_DIR;
 /// open 专用：一次 rpc 合并 exists+is_dir（open 内不再有多个 rpc 调用点，
 /// 避免等待重启后各调用点互相踩 LAST_HEAD 死循环）。
 pub use forma_abi::ipc::OP_OPEN;
+pub use forma_abi::ipc::OP_WRITE;
 
 use forma_abi::ipc::HEADER;
 use forma_abi::ipc::SLOT;

@@ -333,9 +333,22 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
         }
     }
 
-    // Stream 模式（无论自动还是手动）：port_enqueue 不接收，走 stream_write。
+    // Stream 模式（无论自动还是手动）：数据直接写入环形缓冲（RT/audio
+    // 语义）。存量修复:此前恒返 EINVAL,sys_port_send 对 Audio 类端口
+    // 恒失败。满 → EAGAIN,无读者 → EPIPE(与 port_stream_write 同语义,
+    // 但此处已持表锁,不能外调再锁)。部分写入按已写字节成功返回。
     if p.mode == PortMode::Stream {
-        return Err(EINVAL);
+        if p.recv_refs.load(Ordering::Relaxed) == 0 {
+            return Err(EPIPE);
+        }
+        let n = p.stream_write(&msg.data);
+        if n == 0 {
+            return Err(EAGAIN);
+        }
+        let pid = p.id;
+        drop(g);
+        wake_port_waiters(pid);
+        return Ok(());
     }
 
     if p.recv_refs.load(Ordering::Relaxed) == 0 {
@@ -565,9 +578,13 @@ fn wake_port_waiters(id: u32) {
             continue;
         }
         for t in p.threads.iter_mut() {
+            // kind=3 且 wait_id==0 的线程是 poll(-1) 阻塞者：它可能在轮询
+            // 本端口（poll 自带复检，假唤醒无害），必须一并唤醒——否则
+            // 端口数据到达后 poll 永远睡眠（sudo-rs event loop 挂死根因）。
+            let poll_any = t.ipc_wait_kind == 3 && t.ipc_wait_id == 0;
             if t.state == ThreadState::Blocked
                 && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3)
-                && t.ipc_wait_id == id
+                && (t.ipc_wait_id == id || poll_any)
             {
                 // IPC 优先级提升：短等待给更高 boost。
                 // dt < 1 tick (<10ms): boost=16; 1-4 tick (10-50ms): boost=8; >50ms: 0。

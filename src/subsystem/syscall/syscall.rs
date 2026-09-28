@@ -414,6 +414,14 @@ fn fd_entry(slot: usize, fd: usize) -> CapEntry {
         .unwrap_or_else(CapEntry::free)
 }
 
+/// fd 级 exec-关闭位（CAP_CLOEXEC）。对任意 cap 类型统一生效。
+fn fd_set_cloexec_bit(slot: usize, fd: usize, on: bool) {
+    let mut procs = process::table_locked();
+    if let Some(e) = procs[slot].caps.get_mut(fd) {
+        e.set_cloexec(on);
+    }
+}
+
 fn set_fd_entry(slot: usize, fd: usize, entry: CapEntry) {
     let mut procs = process::table_locked();
     let len = procs[slot].caps.len();
@@ -601,7 +609,7 @@ use sys_fs::{
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
 };
 use sys_fs::{
-    sys_chdir, sys_close, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
+    sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
     sys_console_write, sys_mknod, sys_open, sys_openat, sys_pty_alloc, sys_pty_open_slave, sys_pty_query, sys_read, sys_rename, sys_rmdir, sys_rtc_read,
     sys_stat, sys_unlink, sys_write,
 };
@@ -661,6 +669,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_OPENAT as u64 => sys_openat(a as i32, b, c as u32),
         n if n == abi::SYS_MKDIRAT as u64 => sys_mkdirat(a as i32, b, c as u32),
         n if n == abi::SYS_CLOSE as u64 => sys_close(a as u32),
+        n if n == abi::SYS_CLOSE_RANGE as u64 => sys_close_range(a as u32, b as u32, c as u32),
         n if n == abi::SYS_WAIT as u64 => sys_wait(a),
         n if n == abi::SYS_CREAT as u64 => sys_creat(a),
         n if n == abi::SYS_UNLINK as u64 => sys_unlink(a),

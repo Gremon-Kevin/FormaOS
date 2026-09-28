@@ -38,7 +38,7 @@ pub const SO_PASSCRED: c_int = 16;
 pub const SO_NOSIGPIPE: c_int = 36;
 pub const SCM_RIGHTS: c_int = 1;
 pub const SCM_CREDENTIALS: c_int = 2;
-pub const SOCK_CLOEXEC: c_int = 0o20000000;
+pub const SOCK_CLOEXEC: c_int = 0o2000000;
 pub const SOCK_SEQPACKET: c_int = 5;
 
 // signal
