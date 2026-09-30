@@ -56,3 +56,4 @@ disk.img.bak
 
 # Local hardlink/multicall scratch
 /_linktest/
+boot/.formaos-cache-key.pem

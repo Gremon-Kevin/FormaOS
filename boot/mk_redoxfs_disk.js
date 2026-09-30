@@ -15,7 +15,9 @@ const SECTOR = 512;
 const ROOT_LBA = 1024;
 const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 256 * 1024 * 1024;
 const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
-const TRUSTED_CACHE_PUBLIC_KEY = '53a1a3b56daa3584f6068d29196f0f8617329102cca2e891d2eca3fbc85289bb';
+const TRUSTED_CACHE_PUBLIC_KEY = '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
+// 私钥本地保存(gitignored);存在即自动用于签名 generation/closure。
+const CACHE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-cache-key.pem');
 
 function fail(message) { throw new Error(`redoxfs-image: ${message}`); }
 function run(command, args, cwd = ROOT) {
@@ -208,7 +210,10 @@ function writeSystemCache(root) {
     // generations are never allowed to survive an unsigned rebuild.
     const generation = path.join(root, 'State', 'cache', 'dynlinker.generation');
     const closure = path.join(root, 'State', 'cache', 'dynlinker.closure');
-    const privateKey = process.env.FORMAOS_CACHE_PRIVATE_KEY;
+    const privateKey = process.env.FORMAOS_CACHE_PRIVATE_KEY
+        || (fs.existsSync(CACHE_PRIVATE_KEY_FILE)
+            ? fs.readFileSync(CACHE_PRIVATE_KEY_FILE, 'utf8')
+            : undefined);
     if (!privateKey) {
         try { fs.rmSync(generation, { force: true }); } catch {}
         try { fs.rmSync(closure, { force: true }); } catch {}
@@ -366,8 +371,14 @@ function main() {
 
     // The root disk contains only RedoxFS. Firmware boot files are packaged
     // separately on the ESP by the UEFI build step.
+    // 分区尾区留出块级快照 CoW 日志(64 MiB,内核 blkcache 使用),
+    // redoxfs 分区文件相应缩小——内核 FormaDisk::size 报告同一缩减值,
+    // 二者必须一致(此处与内核 SNAP_LOG_BYTES 常量各 64 MiB)。
+    const snapLogBytes = 64 * 1024 * 1024;
+    const partitionBytes = DISK_BYTES - ROOT_LBA * SECTOR - snapLogBytes;
+    if (partitionBytes <= 0) fail('disk too small for snapshot log');
     fs.writeFileSync(output, Buffer.alloc(DISK_BYTES));
-    fs.writeFileSync(partition, Buffer.alloc(DISK_BYTES - ROOT_LBA * SECTOR));
+    fs.writeFileSync(partition, Buffer.alloc(partitionBytes));
     run(ar, [partition, root]);
     const data = fs.readFileSync(partition);
     if (data.length > DISK_BYTES - ROOT_LBA * SECTOR) fail('RedoxFS root partition exceeds disk capacity');

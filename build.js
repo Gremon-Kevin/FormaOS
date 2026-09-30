@@ -656,10 +656,15 @@ function buildFormaStdPackages(packages) {
 function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     const selected = [...new Set(packages)].filter(Boolean);
     if (selected.length === 0) return;
+    // legacy = 独立 workspace 包;shadow/sudo-rs 条目(chpasswd/useradd/sudo 等)
+    // 走 third_party 专用构建流,不是 workspace 成员,混进 -p 会报
+    // "package ID specification ... did not match any packages"。
     const legacy = selected.filter(name =>
         !FORMA_STD_PACKAGES.includes(name)
         && !UUTILS_COMMANDS.includes(name)
         && !DYNAMIC_PACKAGES.includes(name)
+        && !SHADOW_COMMANDS.includes(name)
+        && !PACKAGED_PROGRAMS.some(p => p.name === name && p.buildTarget === 'sudo-rs')
     );
     if (legacy.length > 0) {
         console.log(`==> [2/3] Build selected userspace packages: ${legacy.join(', ')}...`);

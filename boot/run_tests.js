@@ -37,8 +37,11 @@ async function main() {
       const ms = Date.now() - t0;
       console.log(`[FAIL] ${name} (${ms}ms): ${e.message}`);
       results.push({ name, ok: false, ms, err: e.message });
-      await resetAllVms();
     }
+    // 每个测试后无条件重置:取证类测试(bootprobe 等)会 quit+kill 共享
+    // QEMU,复用已死实例会让后续测试全部打在死 socket 上(曾致 shfeat
+    // 假三重错误)。
+    await resetAllVms();
   }
 
   const pass = results.filter(r => r.ok).length;

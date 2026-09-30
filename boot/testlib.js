@@ -53,42 +53,39 @@ async function waitScreen(vm, needle, timeout = 12000) {
 }
 
 function hasPrompt(screen) {
-  return screen.rows.some(row => /\$\s*$/.test(row));
+  // 兼容 $ 与 # 结尾提示符(sh v0.20 起 root 用 #)
+  return screen.rows.some(row => /[$#]\s*$/.test(row));
 }
 
 function promptCount(screen) {
-  return screen.rows.reduce((count, row) => count + (/\$\s*$/.test(row) ? 1 : 0), 0);
+  return screen.rows.reduce((count, row) => count + (/[$#]\s*$/.test(row) ? 1 : 0), 0);
 }
 
 function serialPromptCount(serial) {
-  // 内核 [S] sc/nr 打点会与 shell 提示符挤在同一行（".../root]$ [S] sc pid=..."），
-  // 用提示符特征 "]$" 计数，否则命令完成的 prompt 永远计不到。
+  // 提示符特征计数。兼容两种格式:
+  //   旧: user:group [cwd]$   → "]$"
+  //   新: user@host:cwd$ / #  → " $ " / "# " 行尾(避开 [S] 打点行)
   return serial
     .replace(/\r/g, '')
     .split('\n')
-    .reduce((count, line) => count + (line.includes(']$') ? 1 : 0), 0);
+    .reduce((count, line) => {
+      if (line.includes(']$') || /(#|\$)\s*$/.test(line.trimEnd())) count += 1;
+      return count;
+    }, 0);
 }
 
 async function waitPrompt(vm, timeout = 12000, previous = null) {
   const deadline = Date.now() + testTimeout(timeout);
-  // VGA snapshots contain only a rolling serial tail, so a long command can
-  // evict the old prompt and make the count decrease.  The serial file is
-  // complete and is the reliable completion counter for command waits.
-  const previousSerial = previous && typeof previous === 'object'
-    ? previous.serial
-    : null;
-  const previousPrompts = previousSerial === null
-    ? 0
-    : serialPromptCount(previousSerial);
+  // VGA 是权威信号:GOP 控制台接管后 shell 输出只进 VGA,串口文件在
+  // QEMU 被 kill 时不落盘(只有早期启动镜像内容)。VGA prompt 计数
+  // 与 previous.text(调用方传入的基线屏)对比。
+  const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
+    ? promptCount(previous)
+    : 0;
   while (Date.now() < deadline) {
     const screen = await vm.vga();
     vm._lastVga = screen;
-    const serial = vm.serial();
-    const serialPrompts = serialPromptCount(serial);
-    // GOP consoles do not update the legacy VGA text buffer.  The serial
-    // mirror is the authoritative completion signal; requiring both signals
-    // makes every completed command wait until the timeout.
-    if (serialPrompts > previousPrompts && (!previous || hasPrompt(screen) || serialPrompts > 0)) return screen;
+    if (promptCount(screen) > previousPrompts) return screen;
     await sleep(100);
   }
   throw timeoutError('shell prompt', vm);
@@ -132,6 +129,11 @@ const KEYMAP = {
   '=': 'equal', '_': 'shift+minus', '\\': 'backslash',
   '*': 'shift+8', '+': 'shift+equal', '!': 'shift+1', '?': 'shift+slash',
   '"': 'shift+apostrophe', "'": 'apostrophe',
+  '&': 'shift+7', '~': 'shift+grave_accent', '`': 'grave_accent',
+  '@': 'shift+2', '#': 'shift+3', '$': 'shift+4', '%': 'shift+5',
+  '^': 'shift+6', '(': 'shift+9', ')': 'shift+0',
+  '{': 'shift+bracket_left', '}': 'shift+bracket_right',
+  '[': 'bracket_left', ']': 'bracket_right',
 };
 function keysFor(ch) {
   if (ch >= 'a' && ch <= 'z') return [ch];
@@ -189,6 +191,9 @@ class Vm {
     try { fs.unlinkSync(this.serialF); } catch {}
     const args = [
       '-machine', 'q35',
+      // 缩小 TCG JIT 缓冲(默认 1GiB 提交内存):宿主 C: 盘紧张时
+      // 页面文件放不下会导致 QEMU 启动失败。
+      '-accel', 'tcg,tb-size=256',
       // fputest/XSAVE 验证需要 AVX(qemu64 默认模型没有);内核运行时
       // 探测,对不支持的特性自动回退,对其它回归无影响。
       '-cpu', 'max',
@@ -273,7 +278,10 @@ class Vm {
     const tmp = path.join(__dirname, `_pm_${this.port}_${this.pmemN++}.bin`).replace(/\\/g, '/');
     try { fs.unlinkSync(tmp); } catch {}
     send(this.sock, { execute: 'pmemsave', arguments: { val: addr, size, filename: tmp } });
-    for (let i = 0; i < 40; i++) {
+    // 大块 dump(8MB 级)在 TCG 下写入需要数秒,3.2s 固定等待会读到
+    // 半截文件——按 size 比例放宽(≥1MB 给到 ~24s)。
+    const maxWait = size > (1 << 20) ? 300 : 40;
+    for (let i = 0; i < maxWait; i++) {
       await sleep(80);
       if (fs.existsSync(tmp) && fs.statSync(tmp).size >= size) break;
     }
@@ -319,7 +327,13 @@ class Vm {
 
   async forceStop() {
     try { send(this.sock, { execute: 'quit' }); } catch {}
-    await sleep(200);
+    // 优雅等待 QEMU 退出(清刷写缓存、落盘元数据):强杀会丢 guest 写,
+    // redoxfs 无日志 → 元数据损坏 → 下一台 VM 的 FS 缺文件(电池内
+    // 第二台起全部启动失败的根因)。
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline && this.proc.exitCode === null && !this.proc.signalCode) {
+      await sleep(100);
+    }
     try { this.proc.kill(); } catch {}
     try { this.sock.destroy(); } catch {}
     await sleep(100);

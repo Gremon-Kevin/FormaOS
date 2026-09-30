@@ -83,6 +83,10 @@
         "ioqtest": [
             "ioqtest"
         ],
+        "fsmod": [
+            "fsmod"
+        ],
+        "boottime": [],
         "stress": [
             "hello",
             "forktest",
@@ -116,6 +120,15 @@
         ],
         "wnxtest": [
             "wnxtest"
-        ]
+        ],
+        "daccheck": [],
+        "shfeat": [
+            "sh"
+        ],
+        "bootprobe": [],
+        "kbdprobe": [
+            "sh"
+        ],
+        "kbd2": []
     }
 }

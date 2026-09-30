@@ -1,69 +1,68 @@
-// boot/tests/sudoprobe.js — sudo 场景 + 冻结后飞行记录器抓取(临时诊断)
+// boot/tests/sudoprobe.js - fsmod/sptest failure site flight recorder capture (temporary diagnostics)
 const { Vm, sleep, waitPrompt } = require('../testlib');
 const fs = require('fs');
-const path = require('path');
 
-const RING_ADDR = 0x3a2d00; // nm kernel.elf | grep FLIGHT_RING
-const RING_SIZE = 8192; // 341 slots × 3 × 8,向上对齐
+const DUMP_ADDR = 0xce91000, DUMP_SIZE = 0x580000; // kernel image region
+
+function decode(buf) {
+  const events = [];
+  for (let i = 0; i < 341; i++) {
+    const off = i * 24;
+    const seq = Number(buf.readBigUInt64LE(off));
+    const code = Number(buf.readBigUInt64LE(off + 8) & 0xFFn);
+    const arg = buf.readBigUInt64LE(off + 16).toString();
+    if (seq !== 0 || code !== 0) events.push({ seq, code, arg });
+  }
+  events.sort((a, b) => a.seq - b.seq);
+  return events;
+}
+
+function findRing(buf) {
+  // find 20 consecutive slots with seq strictly increasing (anti-false-positive)
+  const RUN = 20;
+  for (let off = 0; off + RUN * 24 <= buf.length; off += 8) {
+    let prev = buf.readBigUInt64LE(off);
+    if (prev === 0n) continue;
+    let ok = true;
+    for (let k = 1; k < RUN; k++) {
+      const s = buf.readBigUInt64LE(off + k * 24);
+      if (s !== prev + 1n) { ok = false; break; }
+      prev = s;
+    }
+    if (ok) return off;
+  }
+  return -1;
+}
 
 module.exports = {
   name: 'sudoprobe',
-  desc: 'sudo 场景 + 冻结后飞行记录器解码',
+  desc: 'fsmod/sptest failure site flight recorder capture (temporary diagnostics)',
   async run() {
     const vm = new Vm({ reuse: false });
     await vm.start();
     const before = await vm.vga();
     const beforeSerial = vm.serial();
-    await vm.type('sudo cat /Config/accounts/passwd');
+    await vm.type('fsmod');
     await vm.key('ret');
     let hung = false;
     try {
       await waitPrompt(vm, 60000, { text: before.text, serial: beforeSerial });
-    } catch {
-      hung = true;
-      console.log('>>> WEDGE CONFIRMED (prompt timeout)');
-    }
-    // 抓飞行记录器
-    const flightPath = 'D:/formasrc/boot/flight.bin';
-    try { fs.unlinkSync(flightPath); } catch {}
+    } catch { hung = true; }
+    try { fs.unlinkSync('D:/formasrc/boot/flight_full.bin'); } catch {}
     vm.sock.write(JSON.stringify({
       execute: 'pmemsave',
-      arguments: { val: RING_ADDR, size: RING_SIZE, filename: flightPath.replace(/\//g, '\\') },
+      arguments: { val: DUMP_ADDR, size: DUMP_SIZE, filename: 'D:/formasrc/boot/flight_full.bin' },
     }) + '\n');
-    await sleep(1500);
-    // 解码:每槽 3 字 LE:seq, code, arg
-    const buf = fs.readFileSync(flightPath);
-    const events = [];
-    for (let i = 0; i < 341; i++) {
-      const off = i * 24;
-      const seq = buf.readBigUInt64LE(off);
-      const code = buf.readBigUInt64LE(off + 8) & 0xFF;
-      const arg = buf.readBigUInt64LE(off + 16);
-      if (seq !== 0n || code !== 0n) events.push({ seq: Number(seq), code: Number(code), arg });
-    }
-    events.sort((a, b) => a.seq - b.seq);
-    const names = {
-      1: 'SIGCHLD deliver',
-      2: 'handler armed',
-      3: 'poll block',
-      4: 'port write',
-      5: 'port wake',
-      6: 'thread activate',
-      7: 'switch from->to',
-      8: 'thread exit',
-    };
-    console.log(`=== FLIGHT ${hung ? '(WEDGED)' : '(ok)'} events=${events.length} ===`);
-    const tail = hung ? events.slice(-60) : events.slice(-20);
-    for (const e of tail) {
-      const pidA = Number((e.arg >> 32) & 0xFFFF);
-      const pidB = Number(e.arg & 0xFFFF);
-      const len = Number(e.arg & 0xFFFFFFFF);
-      const extra = e.code === 7 ? ` from=${pidB} to=${pidA}`
-        : e.code === 4 ? ` port=${pidA} len=${len}`
-        : ` pid=${Number(e.arg & 0xFFFFFFFF)}`;
-      console.log(`[${String(e.seq).padStart(8)}] ${names[e.code] || 'code ' + e.code}${extra}`);
+    await sleep(2500);
+    const dump = fs.readFileSync('D:/formasrc/boot/flight_full.bin');
+    const ringOff = findRing(dump);
+    console.log('=== ring at offset ' + ringOff + ' (hung=' + hung + ') ===');
+    if (ringOff < 0) { await vm.stop(); return; }
+    const events = decode(dump.slice(ringOff, ringOff + 8192));
+    const names = { 1: 'deliver', 2: 'armed', 3: 'poll-block', 4: 'port-write', 5: 'port-wake', 6: 'activate', 7: 'switch', 8: 'exit', 9: 'restore-count', 10: 'restore-block', 11: 'cow-append' };
+    for (const e of events.slice(-45)) {
+      console.log('[' + String(e.seq).padStart(7) + '] ' + (names[e.code] || 'c' + e.code) + ' arg=' + e.arg);
     }
     await vm.stop();
-    if (hung) throw new Error('wedge reproduced');
   },
 };
