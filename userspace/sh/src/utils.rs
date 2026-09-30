@@ -4,17 +4,36 @@ use libc;
 
 pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
-    // DAC：提示符显示有效身份（euid/egid）——setuid 降权后的身份即所见。
+    // POSIX 惯例:user@host:cwd$。身份取 euid(降权后所见),
+    // 主机名取 gethostname(内核未设时退回 "formaos")。
     put_user(buf, &mut n, unsafe { libc::geteuid() as i32 });
+    put_bytes(buf, &mut n, b"@");
+    put_hostname(buf, &mut n);
     put_bytes(buf, &mut n, b":");
-    put_group(buf, &mut n, unsafe { libc::getegid() as i32 });
-    put_bytes(buf, &mut n, b" [");
     let mut cwd = [0u8; CWD_MAX];
     unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
     let cwd_s = cstr(&cwd);
     put_bytes(buf, &mut n, cwd_s);
-    put_bytes(buf, &mut n, b"]$ ");
+    // root 提示符以 # 结尾,惯例区分特权
+    if unsafe { libc::geteuid() } == 0 {
+        put_bytes(buf, &mut n, b"# ");
+    } else {
+        put_bytes(buf, &mut n, b"$ ");
+    }
     n
+}
+
+fn put_hostname(buf: &mut [u8], n: &mut usize) {
+    let mut host = [0u8; 64];
+    let rc = unsafe { libc::gethostname(host.as_mut_ptr() as *mut libc::c_char, host.len() - 1) };
+    if rc == 0 {
+        let h = cstr(&host);
+        if !h.is_empty() {
+            put_bytes(buf, n, h);
+            return;
+        }
+    }
+    put_bytes(buf, n, b"formaos");
 }
 
 /// 未知 uid 从 /Config/accounts/passwd 解析用户名（getpwuid_r 文件实现），
@@ -130,4 +149,15 @@ pub(crate) fn dec_to_u32(s: &[u8]) -> Option<u32> {
         v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
     }
     Some(v)
+}
+
+/// 有符号十进制(vars 的 $? 展开)。
+pub(crate) fn i32_to_dec(v: i32, buf: &mut [u8]) -> usize {
+    if v < 0 {
+        buf[0] = b'-';
+        let n = u32_to_dec(-(v as i64) as u32, &mut buf[1..]);
+        n + 1
+    } else {
+        u32_to_dec(v as u32, buf)
+    }
 }

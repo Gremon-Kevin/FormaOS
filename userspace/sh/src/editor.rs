@@ -1,8 +1,43 @@
+// sh 行编辑器:逐字节解析输入,支持 VT100/CSI 转义序列与
+// Ctrl-A/E/U/K/W/L/C 行编辑。转义序列的字节可能分多次 read 到达
+// (pty raw 模式按"当前可读"返回),必须逐字节读取 + 截止窗口,
+// 不能一次 read 多字节——那是方向键残留 "A/B/D" 字符的根因。
 use crate::io;
 use crate::history;
 use crate::utils;
 
-pub const MAX_LEN: usize = 256;
+pub const MAX_LEN: usize = 512;
+
+/// ESC 序列后续字节的截止窗口(毫秒):超时视为孤立 ESC 键。
+const ESC_DEADLINE_MS: u64 = 50;
+
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
+/// 读一个字节。deadline=None 时无限等待;Some(t) 到期返回 None。
+/// n<0 = 暂无数据(pty 非阻塞),睡 2ms 重试;n==0 = EOF。
+fn read_byte(deadline: Option<u64>) -> Option<u8> {
+    loop {
+        let mut ch = [0u8; 1];
+        let n = unsafe { libc::read(0, ch.as_mut_ptr() as *mut libc::c_void, 1) };
+        if n == 1 {
+            return Some(ch[0]);
+        }
+        if n == 0 {
+            return None; // EOF(pty 关闭)
+        }
+        if let Some(d) = deadline {
+            if now_ms() >= d {
+                return None;
+            }
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
+        unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+    }
+}
 
 pub struct LineEditor {
     pub buf: [u8; MAX_LEN],
@@ -41,6 +76,15 @@ impl LineEditor {
         self.cursor += 1;
     }
 
+    /// 删除光标处字符(Del 键)。
+    pub fn delete_at_cursor(&mut self) {
+        if self.cursor >= self.len {
+            return;
+        }
+        self.buf.copy_within(self.cursor + 1..self.len, self.cursor);
+        self.len -= 1;
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
@@ -52,51 +96,82 @@ impl LineEditor {
         self.len -= 1;
     }
 
-    /// 光标左移一格，返回移动的格数（0=已到行首）
-    pub fn cursor_left(&mut self) -> usize {
+    /// 删除光标前一个词(Ctrl-W):跳过紧邻空白,再吃掉连续非空白。
+    pub fn backspace_word(&mut self) {
+        let mut i = self.cursor;
+        while i > 0 && (self.buf[i - 1] == b' ' || self.buf[i - 1] == b'\t') {
+            i -= 1;
+        }
+        while i > 0 && self.buf[i - 1] != b' ' && self.buf[i - 1] != b'\t' {
+            i -= 1;
+        }
+        if i < self.cursor {
+            self.buf.copy_within(self.cursor..self.len, i);
+            self.len -= self.cursor - i;
+            self.cursor = i;
+        }
+    }
+
+    pub fn cursor_left(&mut self) -> bool {
         if self.cursor == 0 {
-            return 0;
+            return false;
         }
         self.cursor -= 1;
-        1
+        true
     }
 
-    /// 光标右移一格，返回移动的格数（0=已到行尾）
-    pub fn cursor_right(&mut self) -> usize {
+    pub fn cursor_right(&mut self) -> bool {
         if self.cursor >= self.len {
-            return 0;
+            return false;
         }
         self.cursor += 1;
-        1
+        true
     }
 
-    /// 用 \r + 打印 prompt+buffer 重绘当前行
-    pub fn redraw(&self, prompt: &[u8]) {
-        io::puts(b"\r");
+    pub fn go_home(&mut self) -> usize {
+        let n = self.cursor;
+        self.cursor = 0;
+        n
+    }
+
+    pub fn go_end(&mut self) -> usize {
+        let n = self.len - self.cursor;
+        self.cursor = self.len;
+        n
+    }
+
+    /// Ctrl-U:清空整行。
+    pub fn clear_all(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+    }
+
+    /// Ctrl-K:删除光标到行尾。
+    pub fn kill_to_end(&mut self) {
+        self.len = self.cursor;
+    }
+
+    /// 用 \r + ESC[K 清行后重绘全部内容,光标挪回正确位置。
+    /// 供中段编辑/历史导航/补全列举后使用;行尾追加的正常输入
+    /// 仍走逐字符 echo 快路径,不经过这里。
+    pub fn redraw_line(&self, prompt: &[u8]) {
+        io::puts(b"\r\x1b[K");
         io::puts(prompt);
         io::puts(&self.buf[..self.len]);
-        // 用 \r + prompt + buffer 再画一次，清掉行尾残留
-        io::puts(b"\r");
-        io::puts(prompt);
-        io::puts(&self.buf[..self.len]);
-        // 光标移回正确位置
-        let back = (self.len - self.cursor) as isize;
-        for _ in 0..back {
-            io::puts(b"\x08");
+        if self.len > self.cursor {
+            let mut mv = [0u8; 12];
+            let n = utils::fmt_esc_n(self.len - self.cursor, b'D', &mut mv);
+            io::puts(&mv[..n]);
         }
     }
 
-    /// 清空当前行并重绘（用于历史导航切换）
-    fn clear_and_redraw(&self, prompt: &[u8]) {
-        // 用 \r + 行尾清除 ESC[2K + \r 彻底清行
-        io::puts(b"\r\x1b[2K\r");
-        io::puts(prompt);
-        io::puts(&self.buf[..self.len]);
-        // 光标位置调整
-        let back = (self.len - self.cursor) as isize;
-        for _ in 0..back {
-            io::puts(b"\x08");
-        }
+    fn load_history_entry(&mut self, idx: usize, prompt: &[u8]) {
+        let mut tmp = [0u8; MAX_LEN];
+        let n = history::hist_get(idx, &mut tmp);
+        self.len = n;
+        self.cursor = n;
+        self.buf[..n].copy_from_slice(&tmp[..n]);
+        self.redraw_line(prompt);
     }
 
     /// 上键：回到上一条历史
@@ -111,44 +186,51 @@ impl LineEditor {
             self.saved_len = self.len;
         }
         let cur = self.hist_idx.unwrap_or(usize::MAX);
-        let next = if cur == 0 {
-            0
-        } else if cur == usize::MAX {
-            0 // 首次：跳到第 0 条（最新）
-        } else {
-            cur + 1
-        };
-        // 不超过历史总数
+        let next = if cur == usize::MAX { 0 } else { cur + 1 };
         let idx = if next >= count { count - 1 } else { next };
         self.hist_idx = Some(idx);
-        // 加载历史内容
-        let mut tmp = [0u8; MAX_LEN];
-        let n = history::hist_get(idx, &mut tmp);
-        self.len = n;
-        self.cursor = n;
-        self.buf[..n].copy_from_slice(&tmp[..n]);
-        self.clear_and_redraw(prompt);
+        self.load_history_entry(idx, prompt);
     }
 
     /// 下键：回到下一条历史
     fn history_next(&mut self, prompt: &[u8]) {
         let Some(cur) = self.hist_idx else { return };
         if cur == 0 {
-            // 已回到最新，恢复原始编辑内容
+            // 已回到最新，恢复原始编辑内容(必须重绘:屏幕上还是最后一条
+            // 历史命令,不重绘会让后续编辑全部"看不见",像卡死)。
             self.len = self.saved_len;
             self.cursor = self.saved_len;
             self.buf[..self.saved_len].copy_from_slice(&self.saved_buf[..self.saved_len]);
             self.hist_idx = None;
+            self.redraw_line(prompt);
         } else {
-            let idx = cur - 1;
-            self.hist_idx = Some(idx);
-            let mut tmp = [0u8; MAX_LEN];
-            let n = history::hist_get(idx, &mut tmp);
-            self.len = n;
-            self.cursor = n;
-            self.buf[..n].copy_from_slice(&tmp[..n]);
+            self.hist_idx = Some(cur - 1);
+            self.load_history_entry(cur - 1, prompt);
         }
-        self.clear_and_redraw(prompt);
+    }
+
+    /// PgUp:历史往前翻 5 条;PgDn:往后翻 5 条。
+    fn history_page(&mut self, prompt: &[u8], forward: bool) {
+        let Some(cur) = self.hist_idx else {
+            if !forward {
+                self.history_prev(prompt);
+            }
+            return;
+        };
+        if forward {
+            if cur == 0 {
+                self.history_next(prompt);
+            } else {
+                let idx = cur.saturating_sub(5);
+                self.hist_idx = Some(idx);
+                self.load_history_entry(idx, prompt);
+            }
+        } else {
+            let count = history::hist_count();
+            let idx = (cur + 5).min(count - 1);
+            self.hist_idx = Some(idx);
+            self.load_history_entry(idx, prompt);
+        }
     }
 
     /// 用户输入普通字符时，退出历史导航模式
@@ -157,24 +239,78 @@ impl LineEditor {
     }
 }
 
-pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> usize {
+/// 解析 ESC 后的 CSI/SS3 序列,返回按键事件。
+/// 字节逐个读取(可能分多次到达),带截止窗口;未知序列消费到
+/// 终止字节(0x40-0x7E)后返回 None。
+#[derive(Clone, Copy, PartialEq)]
+enum CsiKey {
+    Up,
+    Down,
+    Right,
+    Left,
+    Home,
+    End,
+    Delete,
+    PgUp,
+    PgDn,
+}
+
+fn read_csi() -> Option<CsiKey> {
+    let deadline = now_ms() + ESC_DEADLINE_MS;
+    // 第二个字节:'['(CSI)或 'O'(SS3)
+    let kind = read_byte(Some(deadline))?;
+    if kind != b'[' && kind != b'O' {
+        return None;
+    }
+    let mut params = [0u8; 8];
+    let mut nparams = 0usize;
+    loop {
+        let b = read_byte(Some(deadline))?;
+        if (0x40..=0x7E).contains(&b) {
+            // 终止字节
+            return match b {
+                b'A' => Some(CsiKey::Up),
+                b'B' => Some(CsiKey::Down),
+                b'C' => Some(CsiKey::Right),
+                b'D' => Some(CsiKey::Left),
+                b'H' => Some(CsiKey::Home),
+                b'F' => Some(CsiKey::End),
+                b'~' => match params.first().copied().unwrap_or(0) {
+                    1 | 7 => Some(CsiKey::Home),
+                    3 => Some(CsiKey::Delete),
+                    4 | 8 => Some(CsiKey::End),
+                    5 => Some(CsiKey::PgUp),
+                    6 => Some(CsiKey::PgDn),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+        if b.is_ascii_digit() && nparams < params.len() {
+            // 数字参数(十进制累积,仅取首个参数值)
+            let slot = &mut params[nparams];
+            *slot = slot.wrapping_mul(10).wrapping_add(b - b'0');
+            if *slot > 99 {
+                nparams += 1; // 防溢出,推进槽
+            }
+        } else if b == b';' && nparams < params.len() {
+            nparams += 1;
+        }
+        // 其他中间字节(如 '?')忽略
+    }
+}
+
+/// 行读取。返回 Ok(len) 正常;Err(()) EOF(pty 关闭)。
+pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
     ed.len = 0;
     ed.cursor = 0;
     ed.hist_idx = None;
     ed.saved_len = 0;
     io::puts(prompt);
     loop {
-        let mut ch = [0u8; 1];
-        let n = unsafe { libc::read(0, ch.as_mut_ptr() as *mut libc::c_void, 1) };
-        if n == 0 {
-            return usize::MAX; // EOF（pty 关闭）：通知调用者退出，避免 len==0→continue 死循环
-        }
-        if n < 0 {
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
-            unsafe { libc::nanosleep(&ts as *const libc::timespec, core::ptr::null_mut()) };
-            continue;
-        }
-        let c = ch[0];
+        let Some(c) = read_byte(None) else {
+            return Err(());
+        };
         match c {
             b'\n' | b'\r' => {
                 io::puts(b"\r\n");
@@ -183,48 +319,120 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> usize {
             0x09 => crate::completion::tab_complete(ed, prompt),
             8 | 127 => {
                 if ed.cursor > 0 {
+                    let mid = ed.cursor < ed.len;
                     ed.backspace();
-                    io::puts(b"\x08 \x08");
+                    if mid {
+                        ed.redraw_line(prompt);
+                    } else {
+                        io::puts(b"\x08 \x08");
+                    }
                 }
             }
-            // ESC：读取后续字节判断方向键/快捷键
-            0x1b => {
-                // 读取转义序列的后续字符
-                let mut esc2 = [0u8; 2];
-                let n2 = unsafe { libc::read(0, esc2.as_mut_ptr() as *mut libc::c_void, 2) };
-                if n2 >= 2 && esc2[0] == b'[' {
-                    match esc2[1] {
-                        // 上键 \x1b[A → 历史前一条
-                        b'A' => ed.history_prev(prompt),
-                        // 下键 \x1b[B → 历史后一条
-                        b'B' => ed.history_next(prompt),
-                        // 右移 \x1b[C
-                        b'C' => {
-                            let moved = ed.cursor_right();
-                            for _ in 0..moved {
-                                io::puts(b"\x1b[C");
-                            }
+            // Ctrl-C:放弃当前行,出新提示符(main 循环 len==0 → 新 prompt)
+            0x03 => {
+                io::puts(b"^C\r\n");
+                ed.len = 0;
+                ed.cursor = 0;
+                break;
+            }
+            0x01 => {
+                // Ctrl-A 行首
+                let n = ed.go_home();
+                if n > 0 {
+                    let mut mv = [0u8; 12];
+                    let m = utils::fmt_esc_n(n, b'D', &mut mv);
+                    io::puts(&mv[..m]);
+                }
+            }
+            0x05 => {
+                // Ctrl-E 行尾
+                let n = ed.go_end();
+                for _ in 0..n {
+                    io::puts(b"\x1b[C");
+                }
+            }
+            0x0b => {
+                // Ctrl-K 删到行尾
+                ed.kill_to_end();
+                io::puts(b"\x1b[K");
+            }
+            0x15 => {
+                // Ctrl-U 清行
+                ed.clear_all();
+                ed.redraw_line(prompt);
+            }
+            0x17 => {
+                // Ctrl-W 删前一个词
+                let old_cur = ed.cursor;
+                ed.backspace_word();
+                let removed = old_cur - ed.cursor;
+                if removed > 0 {
+                    if ed.cursor < ed.len {
+                        ed.redraw_line(prompt);
+                    } else {
+                        for _ in 0..removed {
+                            io::puts(b"\x08 \x08");
                         }
-                        // 左移 \x1b[D
-                        b'D' => {
-                            let moved = ed.cursor_left();
-                            for _ in 0..moved {
-                                io::puts(b"\x08");
-                            }
-                        }
-                        _ => {}
                     }
-                } else if n2 >= 1 {
-                    // 非方向键的 ESC 序列（如 \x1bOH 等），忽略
+                }
+            }
+            0x0c => {
+                // Ctrl-L 清屏重绘
+                io::puts(b"\x1b[2J\x1b[H");
+                ed.redraw_line(prompt);
+            }
+            0x1b => {
+                // ESC:解析 CSI/SS3 序列(逐字节+截止窗口)
+                match read_csi() {
+                    Some(CsiKey::Up) => ed.history_prev(prompt),
+                    Some(CsiKey::Down) => ed.history_next(prompt),
+                    Some(CsiKey::Right) => {
+                        if ed.cursor_right() {
+                            io::puts(b"\x1b[C");
+                        }
+                    }
+                    Some(CsiKey::Left) => {
+                        if ed.cursor_left() {
+                            io::puts(b"\x08");
+                        }
+                    }
+                    Some(CsiKey::Home) => {
+                        let n = ed.go_home();
+                        if n > 0 {
+                            let mut mv = [0u8; 12];
+                            let m = utils::fmt_esc_n(n, b'D', &mut mv);
+                            io::puts(&mv[..m]);
+                        }
+                    }
+                    Some(CsiKey::End) => {
+                        let n = ed.go_end();
+                        for _ in 0..n {
+                            io::puts(b"\x1b[C");
+                        }
+                    }
+                    Some(CsiKey::Delete) => {
+                        if ed.cursor < ed.len {
+                            ed.delete_at_cursor();
+                            ed.redraw_line(prompt);
+                        }
+                    }
+                    Some(CsiKey::PgUp) => ed.history_page(prompt, false),
+                    Some(CsiKey::PgDn) => ed.history_page(prompt, true),
+                    None => {}
                 }
             }
             c if (0x20..=0x7E).contains(&c) => {
                 ed.exit_history();
+                let mid = ed.cursor < ed.len;
                 ed.insert(c);
-                io::puts(&[c]);
+                if mid {
+                    ed.redraw_line(prompt);
+                } else {
+                    io::puts(&[c]);
+                }
             }
             _ => {}
         }
     }
-    ed.len
+    Ok(ed.len)
 }

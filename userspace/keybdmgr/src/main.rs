@@ -150,6 +150,16 @@ impl Decoder {
         }
         if self.e0 {
             self.e0 = false;
+            // 右 Ctrl 释放码 E0 0x9D 必须先于通用 break 检查(与内核
+            // keyboard.rs 一致):否则被 0x80 分支吞掉,ctrl 永久卡住。
+            if sc == 0x9D {
+                self.ctrl = false;
+                return None;
+            }
+            if sc == 0x1D {
+                self.ctrl = true;
+                return None;
+            }
             if sc & 0x80 != 0 {
                 return None;
             }
@@ -163,14 +173,6 @@ impl Decoder {
                 0x53 => KeyEvent::Delete,
                 0x49 => KeyEvent::PageUp,
                 0x51 => KeyEvent::PageDown,
-                0x1D => {
-                    self.ctrl = true;
-                    return None;
-                }
-                0x9D => {
-                    self.ctrl = false;
-                    return None;
-                }
                 _ => KeyEvent::Unknown,
             });
         }
