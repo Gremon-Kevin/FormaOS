@@ -5,6 +5,7 @@ use crate::generation;
 
 const CACHE_PATH: &[u8] = b"/State/cache/dynlinker.socache\0";
 const SHARED_INDEX_PATH: &[u8] = b"/State/cache/dynlinker.shared.index\0";
+pub(crate) const SHARED_IMAGE_PATH: &[u8] = b"/State/cache/dynlinker.shared\0";
 const HEADER: &[u8] = b"FORMAOS-SOCACHE 1";
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
 
@@ -394,6 +395,40 @@ fn hex_value(value: u8) -> Option<u8> {
         b'a'..=b'f' => Some(value - b'a' + 10),
         _ => None,
     }
+}
+
+/// 流式装载来源:打包条目在共享镜像内的区间。只携带偏移/长度,
+/// 不克隆导出与重定位表。
+#[derive(Clone, Copy)]
+pub(crate) struct PackedStreamSource {
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+}
+
+/// 按路径查打包条目的流式装载区间:先整路径(去结尾 NUL)匹配,再按
+/// 基名匹配。索引缺失或条目未打包时返回 None,调用方回退逐库 open,
+/// 装载语义不变。
+pub(crate) fn packed_stream_source(path: &[u8]) -> Option<PackedStreamSource> {
+    let trimmed: &[u8] = if path.last() == Some(&0) {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    let name = trimmed.rsplit(|byte| *byte == b'/').next()?;
+    let raw = read_path(SHARED_INDEX_PATH)?;
+    let entries = parse_packed_index(&raw)?;
+    let hit = entries
+        .iter()
+        .find(|(entry_path, _)| entry_path.as_slice() == trimmed)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(entry_path, _)| entry_path.rsplit(|byte| *byte == b'/').next() == Some(name))
+        })?;
+    Some(PackedStreamSource {
+        offset: hit.1.offset,
+        length: hit.1.length,
+    })
 }
 
 #[cfg(test)]

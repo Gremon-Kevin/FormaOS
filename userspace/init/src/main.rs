@@ -98,7 +98,10 @@ fn dump_boot_log() {
     let path = b"/State/boot.log\0";
     let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644) };
     if fd < 0 { return; }
-    let mut buf = [0u8; 4096];
+    // 大缓冲一次写完:每次 write 都是一个 redoxfs 事务,4K 循环写会把
+    // boot 日志拆成十几个同步落盘事务。
+    let mut buf = Vec::with_capacity(64 * 1024);
+    buf.resize(64 * 1024, 0);
     loop {
         let n = unsafe { libsystem::forma_api::forma_boot_log_dump(buf.as_mut_ptr(), buf.len()) };
         if n <= 0 { break; }
@@ -127,9 +130,24 @@ fn syscall1_raw(n: u64, a: u64) -> i64 {
 /// 首启镜像权限自修复。Windows 宿主打包（redoxfs-ar）无法表达执行位与
 /// 属主：所有文件落盘为 0644、uid/gid 全 0。这里以 root + /System 维护
 /// 令牌把 DAC 元数据修正到位（redoxfs 落盘持久）；幂等，重复执行无副作用。
+///
+/// 启动开销控制：chmod/chown 是完整写事务（节点 CoW 链+分配器日志+头代际，
+/// 全部同步落盘），stat 只是只读查找。逐项先 stat，模式/属主已正确即跳过；
+/// 全部通过后落 /State/.permfix 标记，后续启动单次探测即返回。镜像重打包
+/// 时 disk.img 重建，标记自然消失，fixup 会重新跑一遍。
 fn fixup_image_permissions() {
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
+    // 标记存在 → 已修复过，直接返回（1 次只读查找）。
+    if std::fs::metadata("/State/.permfix").is_ok() {
+        return;
+    }
     let chmod = |path: &str, mode: u32| {
+        if let Ok(md) = std::fs::metadata(path) {
+            if md.permissions().mode() & 0o7777 == mode {
+                return;
+            }
+        }
         let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
     };
     // /System 写保护需要显式维护令牌。
@@ -141,16 +159,19 @@ fn fixup_image_permissions() {
         chmod(dir, 0o755);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
-                let p = entry.path();
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let mode = if matches!(name.as_ref(), "sudo" | "su") {
                     0o4755
-                } else if p.is_dir() {
-                    0o755
                 } else {
                     0o755
                 };
+                let p = entry.path();
+                if let Ok(md) = std::fs::metadata(&p) {
+                    if md.permissions().mode() & 0o7777 == mode {
+                        continue;
+                    }
+                }
                 let _ = std::fs::set_permissions(&p, PermissionsExt::from_mode(mode));
             }
         }
@@ -167,20 +188,46 @@ fn fixup_image_permissions() {
                 } else {
                     0o644
                 };
-                let _ = std::fs::set_permissions(entry.path(), PermissionsExt::from_mode(mode));
+                let p = entry.path();
+                if let Ok(md) = std::fs::metadata(&p) {
+                    if md.permissions().mode() & 0o7777 == mode {
+                        continue;
+                    }
+                }
+                let _ = std::fs::set_permissions(&p, PermissionsExt::from_mode(mode));
             }
         }
     }
-    // 用户家目录：属主划给本人，0700。
-    let _ = unsafe { libc::chown(b"/Users/user1\0".as_ptr() as *const libc::c_char, 1000, 1000) };
+    // 用户家目录：属主划给本人，0700（属主已对则跳过 chown）。
+    if let Ok(md) = std::fs::metadata("/Users/user1") {
+        if !(md.uid() == 1000 && md.gid() == 1000) {
+            let _ = unsafe { libc::chown(b"/Users/user1\0".as_ptr() as *const libc::c_char, 1000, 1000) };
+        }
+    }
     chmod("/Users/user1", 0o700);
-    let _ = unsafe { libc::chown(b"/Users/root\0".as_ptr() as *const libc::c_char, 0, 0) };
+    if let Ok(md) = std::fs::metadata("/Users/root") {
+        if !(md.uid() == 0 && md.gid() == 0) {
+            let _ = unsafe { libc::chown(b"/Users/root\0".as_ptr() as *const libc::c_char, 0, 0) };
+        }
+    }
     chmod("/Users/root", 0o700);
     // 临时目录保持全员可写（sticky）。
     chmod("/State/temp", 0o1777);
 
-
     syscall1_raw(libc::SYS_system_write as u64, 0);
+    // 全部通过才落标记;中途失败(进程崩溃)下次启动会重跑。
+    // fsync:硬复位/QEMU kill 后盘上状态必须推进到标记点,否则标记丢失
+    // 只会导致重复 fixup(幂等,无害,但每次首启都要付 5s 全量代价)。
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("/State/.permfix")
+    {
+        use std::io::Write;
+        let _ = f.write_all(b"ok");
+        let _ = f.sync_all();
+    }
 }
 
 /// 首启口令迁移：/Config/accounts/passwd 的字段 2 明文（旧镜像种子）
@@ -342,13 +389,87 @@ fn crypt_sha512(pass: &str) -> Option<String> {
     Some(hash)
 }
 
-fn main() {
-    put_str("[init] FormaOS init (PID 1)\n");
-    load_environment();
-    fixup_image_permissions();
-    migrate_password_to_shadow();
+/// 启动遥测:CLOCK_MONOTONIC 毫秒(内核全局时钟,跨进程可比)。
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
 
-    // 拉起 sysmgr；sysmgr 随后接管服务编排。
+/// 阶段一(快速):仅保证 /System/bin 可执行。打包器在 Windows 上把文件
+/// 一律写成 0644,服务 exec 的 x 位是 sysmgr/devmgr/... 的前置条件。
+/// 条目少(~15),无条件 chmod,不做逐文件 stat(省一半事务)。
+fn stage1_chmod_system_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions("/System/bin", PermissionsExt::from_mode(0o755));
+    if let Ok(entries) = std::fs::read_dir("/System/bin") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().into_owned();
+            let mode = if matches!(name.as_str(), "sudo" | "su") { 0o4755 } else { 0o755 };
+            let _ = std::fs::set_permissions(entry.path(), PermissionsExt::from_mode(mode));
+        }
+    }
+}
+
+/// boot 就绪标记:全量 fixup + 口令迁移完成后写入。login 经
+/// services.conf 的 `after /State/.bootready` 声明依赖;sysmgr 只认
+/// `after` 机制本身,不知道本标记含义(解耦:依赖声明在配置,不在代码)。
+fn write_bootready() {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("/State/.bootready")
+    {
+        use std::io::Write;
+        let _ = f.write_all(b"ok");
+    }
+}
+
+fn main() {
+    let t0 = now_ms();
+    put_str("[init] FormaOS init (PID 1) t=");
+    put_u64(t0);
+    put_str("ms\n");
+    load_environment();
+    put_str("[init] timing: env +");
+    put_u64(now_ms() - t0);
+    put_str("ms (t=");
+    put_u64(now_ms());
+    put_str(")\n");
+    stage1_chmod_system_bin();
+    put_str("[init] timing: stage1 +");
+    put_u64(now_ms() - t0);
+    put_str("ms (t=");
+    put_u64(now_ms());
+    put_str(")\n");
+
+    // init 的全部文件系统写(fixup/迁移/boot.log/就绪标记)必须在任何
+    // 服务存在之前完成:服务的 exec 流式读盘与 init 写并发时,内核读
+    // 路径会间歇返回错误数据(seek EBADF / digest mismatch,不定时
+    // 发作)。根因(内核 VFS/块缓存并发)待查,先以次序保证正确性。
+    fixup_image_permissions();
+    put_str("[init] timing: fixup +");
+    put_u64(now_ms() - t0);
+    put_str("ms (t=");
+    put_u64(now_ms());
+    put_str(")\n");
+    migrate_password_to_shadow();
+    put_str("[init] timing: shadow-migrate +");
+    put_u64(now_ms() - t0);
+    put_str("ms (t=");
+    put_u64(now_ms());
+    put_str(")\n");
+    dump_boot_log();
+    write_bootready();
+    put_str("[init] timing: bootready +");
+    put_u64(now_ms() - t0);
+    put_str("ms (t=");
+    put_u64(now_ms());
+    put_str(")\n");
+
+    // 写窗口已关闭,拉起 sysmgr;login 的 after 门退化为防御性检查。
     let mut ssm_pid = fork();
     if ssm_pid == 0 {
         if exec(b"/System/bin/sysmgr\0") < 0 {
@@ -356,7 +477,6 @@ fn main() {
         }
         exit(127);
     }
-    dump_boot_log();
     put_str("[init] started sysmgr pid=");
     put_u64(ssm_pid as u64);
     put_str("\n");

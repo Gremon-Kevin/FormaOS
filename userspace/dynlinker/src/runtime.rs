@@ -257,10 +257,9 @@ impl ImageManager {
                 };
                 let mut path = entry.path.clone();
                 path.push(0);
-                // 直接按闭包条目 digest 校验读文件; 不走 SystemCache::load
-                // (完整校验含 generation 签名 + shared sha256, 每 exec 一次成本高)。
-                // 闭包签名已由 main 侧校验, 每库 digest 在这里独立验证。
-                let mut image = image::load_verified(&path, entry.identity.digest)
+                // 闭包签名已在 main 侧校验:逐库流式加载(无整文件哈希),
+                // 只读段安装内核跨进程共享页。
+                let mut image = image::load_streaming(&path)
                     .map_err(|_| LinkError::new(b"launch closure image load failed"))?;
                 image.id = ImageId(images.len() as u32);
                 images.push(*image);

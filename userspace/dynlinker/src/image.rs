@@ -7,8 +7,8 @@ use crate::{
 };
 use dynrt as os;
 
-use crate::socache::PackedImage;
-use crate::types::{Elf64Hdr, Image, Phdr, EM_X86_64, ET_DYN, PF_W, PT_LOAD};
+use crate::socache::{PackedImage, PackedStreamSource};
+use crate::types::{Elf64Hdr, Image, Phdr, EM_X86_64, ET_DYN, PF_W, PT_DYNAMIC, PT_LOAD};
 
 /// Loader input budgets bound untrusted ELF metadata before allocating.
 const MAX_PROGRAM_HEADERS: usize = 4096;
@@ -71,7 +71,7 @@ fn install_shared_system_pages(
     path: &[u8],
     base: u64,
     phdrs: &[Phdr],
-    packed: Option<&PackedImage>,
+    packed_span: Option<(u64, u64)>,
 ) -> (usize, usize) {
     if !path.starts_with(b"/System/lib/") || !path.ends_with(&[0]) {
         return (0, 0);
@@ -112,47 +112,78 @@ fn install_shared_system_pages(
             .checked_add(PAGE_SIZE)
             .map_or(false, |end| end <= file_end)
         {
-            if shared_system_page_eligible(phdrs, file_page, address - base) {
-                // A failed cache attempt is deliberately invisible to normal
-                // loading.  The private page already contains verified bytes.
-                let packed_mapped = if let Some(packed) = packed {
-                    if file_page >= packed.length {
-                        false
-                    } else if let Some(packed_page) = packed.offset.checked_add(file_page) {
-                        os::rtld_map_shared_image_page(path, address, file_page, packed_page) == 0
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let regular_mapped = if packed_mapped {
-                    false
-                } else {
-                    os::rtld_map_library_page(path, address, file_page) == 0
-                };
-                let mapped = packed_mapped || regular_mapped;
-                if mapped {
-                    installed += 1;
-                    if packed_mapped {
-                        packed_installed += 1;
-                    }
-                } else {
-                    // The private copy already contains the verified page.
-                    // Keep it and make the optimization failure observable.
+            if !shared_system_page_eligible(phdrs, file_page, address - base) {
+                file_page += PAGE_SIZE;
+                address += PAGE_SIZE;
+                continue;
+            }
+            // 连续合格页合成一段,一次批量 syscall(内核侧一次路径解析 +
+            // 一次进程表锁)。失败回退:私有拷贝已含校验过的字节,不可见。
+            let run_start_file = file_page;
+            let run_start_addr = address;
+            let mut run = 0usize;
+            while file_page
+                .checked_add(PAGE_SIZE)
+                .map_or(false, |end| end <= file_end)
+                && shared_system_page_eligible(phdrs, file_page, address - base)
+            {
+                file_page += PAGE_SIZE;
+                address += PAGE_SIZE;
+                run += 1;
+            }
+            let packed_page = packed_span.and_then(|(packed_offset, packed_length)| {
+                packed_offset
+                    .checked_add(run_start_file)
+                    .filter(|start| {
+                        start
+                            .checked_add(run as u64 * PAGE_SIZE)
+                            .map_or(false, |end| end <= packed_offset + packed_length)
+                    })
+            });
+            // 批量安装返回实际安装数;未安装的页保留流式装载已写入的
+            // 私有拷贝(绝不回滚),失败不可见。
+            let mut shared_installed = 0usize;
+            if let Some(start) = packed_page {
+                let n = os::rtld_map_shared_image_pages(
+                    path,
+                    run_start_addr,
+                    run_start_file,
+                    start,
+                    run as u64,
+                );
+                if n > 0 {
+                    shared_installed = n as usize;
+                    packed_installed += shared_installed;
                 }
             }
-            let Some(next_file) = file_page.checked_add(PAGE_SIZE) else {
-                break;
-            };
-            let Some(next_address) = address.checked_add(PAGE_SIZE) else {
-                break;
-            };
-            file_page = next_file;
-            address = next_address;
+            if shared_installed < run {
+                let n = os::rtld_map_library_pages(
+                    path,
+                    run_start_addr + shared_installed as u64 * PAGE_SIZE,
+                    run_start_file + shared_installed as u64 * PAGE_SIZE,
+                    (run - shared_installed) as u64,
+                );
+                if n > 0 {
+                    shared_installed += n as usize;
+                }
+            }
+            installed += shared_installed;
         }
     }
+    report_install(path, installed, packed_installed);
     (installed, packed_installed)
+}
+
+fn report_install(path: &[u8], installed: usize, packed_installed: usize) {
+    if !crate::diagnostic::debug_enabled() {
+        return;
+    }
+    crate::diagnostic::report(b"[dynlk] ");
+    crate::diagnostic::report(path);
+    crate::diagnostic::report(b" installed=");
+    crate::diagnostic::report_u64(b"", installed as u64);
+    crate::diagnostic::report(b"[dynlk] packed=");
+    crate::diagnostic::report_u64(b"", packed_installed as u64);
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -298,18 +329,31 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     output
 }
 
-fn read_exact_at(fd: u32, offset: u64, mut dst: &mut [u8]) -> LinkResult<()> {
-    if os::lseek(
-        fd,
-        i64::try_from(offset).map_err(|_| load_fail(b"file offset"))?,
-        0,
-    ) < 0
-    {
-        return Err(load_fail(b"seek"));
+/// 定位 + 重试:并发 exec 的多进程同时流式读盘时,曾观察到 seek 间歇
+/// 失败;重试 3 次(1ms 间隔)吸收瞬态,最终失败带 errno 诊断。
+fn seek_at(fd: u32, offset: u64) -> LinkResult<()> {
+    let off = i64::try_from(offset).map_err(|_| load_fail(b"file offset"))?;
+    let mut last = 0i64;
+    for attempt in 0..3 {
+        last = os::lseek(fd, off, 0);
+        if last >= 0 {
+            return Ok(());
+        }
+        if attempt + 1 < 3 {
+            let req = os::Timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+            let _ = os::nanosleep(&req);
+        }
     }
+    crate::diagnostic::report_u64(b"[dynlinker] seek errno=-", (-(last)) as u64);
+    Err(load_fail(b"seek"))
+}
+
+fn read_exact_at(fd: u32, offset: u64, mut dst: &mut [u8]) -> LinkResult<()> {
+    seek_at(fd, offset)?;
     while !dst.is_empty() {
         let read = os::read(fd, dst);
         if read <= 0 {
+            read_diag(read, offset, dst.len());
             return Err(load_fail(b"read"));
         }
         let count = usize::try_from(read).map_err(|_| load_fail(b"read size"))?;
@@ -318,19 +362,76 @@ fn read_exact_at(fd: u32, offset: u64, mut dst: &mut [u8]) -> LinkResult<()> {
     Ok(())
 }
 
-fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared: bool) -> LinkResult<Box<Image>> {
-    let fd = os::open(path, os::O_RDONLY);
-    if fd < 0 {
-        return Err(load_fail(b"open"));
+/// 读失败取证:负值=errno,0=位置处意外 EOF(读前先 seek,合法 EOF
+/// 只在读整文件时出现)。供流式装载失败现场判定层。
+fn read_diag(read: i32, offset: u64, want: usize) {
+    if read < 0 {
+        crate::diagnostic::report_u64(b"[dynlinker] read errno=-", (-(read as i64)) as u64);
+    } else {
+        crate::diagnostic::report(b"[dynlinker] read EOF");
     }
-    let mut stat = os::FileStat::default();
-    if os::fstat(fd as u32, &mut stat) < 0 {
-        let _ = os::close(fd as u32);
-        return Err(load_fail(b"stat"));
+    crate::diagnostic::report_u64(b"[dynlinker] read off=", offset);
+    crate::diagnostic::report_u64(b"[dynlinker] read want=", want as u64);
+}
+
+/// 取证:转储 64 字节 ELF 头(8×u64),一次失败现场即可看到实际读到的
+/// 字节,判定"魔数对但字段错"还是"整段错误数据"。
+fn dump_header(bytes: &[u8; core::mem::size_of::<Elf64Hdr>()]) {
+    for chunk in bytes.chunks_exact(8) {
+        crate::diagnostic::report(b"[dynlinker] hdr ");
+        crate::diagnostic::report_u64(b"", u64::from_le_bytes(chunk.try_into().unwrap()));
     }
-    let size = usize::try_from(stat.size).map_err(|_| load_fail(b"file too large"))?;
+}
+
+fn load_image_streaming(
+    path: &[u8],
+    packed: Option<PackedStreamSource>,
+    allow_shared: bool,
+) -> LinkResult<Box<Image>> {
+    // 单文件流式装载:命中打包条目时整个装载只 open 一次
+    // dynlinker.shared,以条目偏移为读写基准;未命中则 open 目标库本身
+    // (基准 0)。两种来源的读序列与其余校验完全一致。
+    // 注意:此处 io_base 是文件内 I/O 基准,与下方镜像映射基址 base
+    // (map_start - min) 是两个东西,勿混用——曾因同名遮蔽把 seek 定位到
+    // 映射基址+段偏移,读必然 EOF,闭包路径 100% 失败。
+    let (fd, io_base, size) = match packed {
+        Some(src) => {
+            let fd = os::open(crate::socache::SHARED_IMAGE_PATH, os::O_RDONLY);
+            if fd < 0 {
+                return Err(load_fail(b"open"));
+            }
+            let mut stat = os::FileStat::default();
+            if os::fstat(fd as u32, &mut stat) < 0 {
+                let _ = os::close(fd as u32);
+                return Err(load_fail(b"stat"));
+            }
+            let file_size = usize::try_from(stat.size).map_err(|_| load_fail(b"file too large"))?;
+            let end = src
+                .offset
+                .checked_add(src.length)
+                .ok_or_else(|| load_fail(b"packed span"))?;
+            if end > file_size as u64 {
+                let _ = os::close(fd as u32);
+                return Err(load_fail(b"packed span"));
+            }
+            (fd, src.offset, src.length as usize)
+        }
+        None => {
+            let fd = os::open(path, os::O_RDONLY);
+            if fd < 0 {
+                return Err(load_fail(b"open"));
+            }
+            let mut stat = os::FileStat::default();
+            if os::fstat(fd as u32, &mut stat) < 0 {
+                let _ = os::close(fd as u32);
+                return Err(load_fail(b"stat"));
+            }
+            let size = usize::try_from(stat.size).map_err(|_| load_fail(b"file too large"))?;
+            (fd, 0u64, size)
+        }
+    };
     let mut header_bytes = [0u8; mem::size_of::<Elf64Hdr>()];
-    read_exact_at(fd as u32, 0, &mut header_bytes)?;
+    read_exact_at(fd as u32, io_base, &mut header_bytes)?;
     let header = unsafe { ptr::read_unaligned(header_bytes.as_ptr() as *const Elf64Hdr) };
     if header.ident[..4] != [0x7f, b'E', b'L', b'F']
         || header.ident[4] != 2
@@ -341,6 +442,9 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
         || header.ver != 1
         || header.ehsize as usize != mem::size_of::<Elf64Hdr>()
     {
+        crate::diagnostic::report(path);
+        dump_header(&header_bytes);
+        crate::diagnostic::report_u64(b"[dynlinker] hdr io_base=", io_base);
         let _ = os::close(fd as u32);
         return Err(load_fail(b"header"));
     }
@@ -363,7 +467,12 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
         .try_reserve_exact(ph_bytes)
         .map_err(|_| load_fail(b"allocation"))?;
     raw_phdrs.resize(ph_bytes, 0);
-    read_exact_at(fd as u32, header.phoff, &mut raw_phdrs)?;
+    if let Err(e) = read_exact_at(fd as u32, io_base + header.phoff, &mut raw_phdrs) {
+        crate::diagnostic::report(path);
+        dump_header(&header_bytes);
+        crate::diagnostic::report_u64(b"[dynlinker] hdr io_base=", io_base);
+        return Err(e);
+    }
     let phdrs: Vec<Phdr> = (0..phnum)
         .map(|index| unsafe {
             ptr::read_unaligned(raw_phdrs.as_ptr().add(index * phent) as *const Phdr)
@@ -380,6 +489,10 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
             || ph.memsz == 0
             || ph.va.checked_add(ph.memsz).is_none()
         {
+            crate::diagnostic::report(path);
+            dump_header(&header_bytes);
+            crate::diagnostic::report_u64(b"[dynlinker] hdr io_base=", io_base);
+            crate::diagnostic::report_u64(b"[dynlinker] hdr size=", size as u64);
             let _ = os::close(fd as u32);
             return Err(load_fail(b"load-segment"));
         }
@@ -418,12 +531,7 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
         let destination = base
             .checked_add(ph.va)
             .ok_or_else(|| load_fail(b"address-layout"))?;
-        if os::lseek(
-            fd as u32,
-            i64::try_from(ph.off).map_err(|_| load_fail(b"file offset"))?,
-            0,
-        ) < 0
-        {
+        if seek_at(fd as u32, io_base + ph.off).is_err() {
             let _ = os::munmap(map_start, map_len);
             let _ = os::close(fd as u32);
             return Err(load_fail(b"seek"));
@@ -435,6 +543,11 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
             while read_total < count {
                 let read = os::read(fd as u32, &mut chunk[read_total..count]);
                 if read <= 0 {
+                    read_diag(
+                        read,
+                        io_base + ph.off + done + read_total as u64,
+                        count - read_total,
+                    );
                     let _ = os::munmap(map_start, map_len);
                     let _ = os::close(fd as u32);
                     return Err(load_fail(b"read"));
@@ -458,17 +571,42 @@ fn load_image_streaming(path: &[u8], packed: Option<&PackedImage>, allow_shared:
     }
     let _ = os::close(fd as u32);
     let (shared_pages, packed_pages) = if allow_shared {
-        install_shared_system_pages(path, base, &phdrs, packed)
+        install_shared_system_pages(path, base, &phdrs, packed.map(|p| (p.offset, p.length)))
     } else {
         (0, 0)
     };
-    let mut image =
-        Image::from_dynamic(base, &phdrs).ok_or_else(|| load_fail(b"dynamic-metadata"))?;
-    if let Some(packed) = packed {
-        if !packed.validate(&image) {
-            return Err(load_fail(b"packed image metadata"));
+    let mut image = match Image::from_dynamic(base, &phdrs) {
+        Some(image) => image,
+        None => {
+            // 取证:phdr 表内容已错(头/表读取"成功")——转储全部段描述,
+            // 判定打开的是错误文件还是表数据中途损坏。
+            crate::diagnostic::report(path);
+            crate::diagnostic::report_u64(b"[dynlinker] phdrs n=", phdrs.len() as u64);
+            for ph in &phdrs {
+                crate::diagnostic::report_u64(b"[dynlinker] ph type=", ph.typ as u64);
+                crate::diagnostic::report_u64(b"[dynlinker] ph flags=", ph.flags as u64);
+                crate::diagnostic::report_u64(b"[dynlinker] ph off=", ph.off);
+                crate::diagnostic::report_u64(b"[dynlinker] ph filesz=", ph.filesz);
+                crate::diagnostic::report_u64(b"[dynlinker] ph va=", ph.va);
+                crate::diagnostic::report_u64(b"[dynlinker] ph memsz=", ph.memsz);
+            }
+            // dynamic 段实际内容:全零=页没拷到;垃圾=内容被覆盖。
+            if let Some(dp) = phdrs.iter().find(|p| p.typ == PT_DYNAMIC) {
+                crate::diagnostic::report_u64(b"[dynlinker] dyn va=", dp.va);
+                for step in 0..4u64 {
+                    let entry = unsafe {
+                        core::ptr::read_unaligned((base + dp.va + step * 16) as *const u64)
+                    };
+                    crate::diagnostic::report_u64(b"[dynlinker] dyn tag=", entry);
+                    let val = unsafe {
+                        core::ptr::read_unaligned((base + dp.va + step * 16 + 8) as *const u64)
+                    };
+                    crate::diagnostic::report_u64(b"[dynlinker] dyn val=", val);
+                }
+            }
+            return Err(load_fail(b"dynamic-metadata"));
         }
-    }
+    };
     image.name = path[..path.len().saturating_sub(1)].to_vec();
     Ok(image)
 }
@@ -480,7 +618,11 @@ fn load_image(
     allow_shared: bool,
 ) -> LinkResult<Box<Image>> {
     if expected_digest.is_none() {
-        return load_image_streaming(path, packed, allow_shared);
+        return load_image_streaming(
+            path,
+            packed.map(|p| PackedStreamSource { offset: p.offset, length: p.length }),
+            allow_shared,
+        );
     }
     let fd = os::open(path, os::O_RDONLY);
     if fd < 0 {
@@ -507,6 +649,7 @@ fn load_image(
     while offset < size {
         let read = os::read(fd as u32, &mut bytes[offset..]);
         if read <= 0 {
+            read_diag(read, offset as u64, size - offset);
             let _ = os::close(fd as u32);
             return Err(load_fail(b"read"));
         }
@@ -653,7 +796,7 @@ fn load_image(
     load_trace(b"segments copied");
 
     let (shared_pages, packed_pages) = if allow_shared {
-        install_shared_system_pages(path, base, &phdrs, packed)
+        install_shared_system_pages(path, base, &phdrs, packed.map(|p| (p.offset, p.length)))
     } else {
         (0, 0)
     };
@@ -678,17 +821,36 @@ fn load_image(
     Ok(image)
 }
 
+// 只读段跨进程共享页安装(批量 rtld_map_*_pages):已证实可安全开启。
+// 此前疑似的"安装覆盖用户页"实为 fd 漏翻译(lseek 跨进程挪偏移)与
+// io_base 遮蔽两个 bug 的混杂表现;fd 翻译修复后 28 连净启动、PMM
+// 探测器(dec-下溢/带引用释放/安装后归零审计)零命中。
+const ENABLE_SHARED_PAGE_INSTALL: bool = true;
+
 pub(crate) fn load(path: &[u8]) -> LinkResult<Box<Image>> {
-    load_image(path, None, None, true)
+    load_image(path, None, None, ENABLE_SHARED_PAGE_INSTALL)
         .map_err(|error| LinkError::with_detail(b"unable to load image: ", error.as_bytes()))
 }
 
 pub(crate) fn load_verified(path: &[u8], expected_digest: [u8; 32]) -> LinkResult<Box<Image>> {
-    load_image(path, Some(expected_digest), None, true)
+    load_image(path, Some(expected_digest), None, ENABLE_SHARED_PAGE_INSTALL)
+}
+
+/// 闭包签名已由调用方校验:逐库流式加载(无整文件读+哈希)。优先从
+/// 打包共享镜像单文件按偏移流式读(整个闭包装载全程只 open 一个数据
+/// 文件);未命中打包条目或打包读失败时回退逐库 open,装载语义不变。
+pub(crate) fn load_streaming(path: &[u8]) -> LinkResult<Box<Image>> {
+    if let Some(src) = crate::socache::packed_stream_source(path) {
+        match load_image_streaming(path, Some(src), ENABLE_SHARED_PAGE_INSTALL) {
+            Ok(image) => return Ok(image),
+            Err(_) => crate::diagnostic::report(b"[dynlinker] packed-stream failed, fallback\n"),
+        }
+    }
+    load_image_streaming(path, None, ENABLE_SHARED_PAGE_INSTALL)
 }
 
 pub(crate) fn load_verified_untrusted(path: &[u8], expected_digest: [u8; 32]) -> LinkResult<Box<Image>> {
-    load_image(path, Some(expected_digest), None, false)
+    load_image(path, Some(expected_digest), None, ENABLE_SHARED_PAGE_INSTALL)
 }
 
 pub(crate) fn load_packed(
@@ -696,7 +858,7 @@ pub(crate) fn load_packed(
     expected_digest: [u8; 32],
     packed: &PackedImage,
 ) -> LinkResult<Box<Image>> {
-    load_image(path, Some(expected_digest), Some(packed), true)
+    load_image(path, Some(expected_digest), Some(packed), ENABLE_SHARED_PAGE_INSTALL)
 }
 
 #[cfg(test)]

@@ -142,10 +142,17 @@ fn read_line() -> String {
     out
 }
 
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
 fn main() {
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
     // tcsetpgrp 的"同会话"校验（fg/bg 前台切换）基于它。
     let _ = setsid();
+    println!("[login] started t={}ms", now_ms());
     let passwd = match std::fs::read_to_string("/Config/accounts/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /Config/accounts/passwd"); exit(1); } };
 
     // ===== 控制台 pty 接入：open slave → dup2 到 0/1/2 =====
@@ -186,7 +193,7 @@ fn main() {
     let _ = dup2(sfd as u32, 2);
     let _ = close(sfd as u32);
     
-    print!("FormaOS login: ");
+    print!("[login] prompt t={}ms\nFormaOS login: ", now_ms());
     let _ = std::io::stdout().flush();
     let user = read_line();
     print!("Password: ");

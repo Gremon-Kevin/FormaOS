@@ -73,6 +73,11 @@ pub mod forma_api {
         pub fn forma_port_accept(cap: i64, out_ptr: u64) -> i64;
         pub fn forma_port_poll(cap: i64) -> i64;
         pub fn forma_ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64;
+        pub fn forma_blk_flush() -> i64;
+        pub fn forma_snap_create() -> i64;
+        pub fn forma_snap_list(buf: *mut u8, max: usize) -> i64;
+        pub fn forma_snap_restore(id: u64) -> i64;
+        pub fn forma_snap_delete(id: u64) -> i64;
         pub fn forma_sig_create(init: c_uint) -> i64;
         pub fn forma_sig_post(cap: i64) -> i64;
         pub fn forma_sig_trywait(cap: i64) -> i64;

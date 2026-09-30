@@ -96,6 +96,12 @@ pub type dirent = dirent64;
 // -- Syscall numbers --
 
 pub const SYS_read: c_ulong = crate::forma_abi::SYS_READ as c_ulong;
+pub const SYS_ioq_submit: c_ulong = crate::forma_abi::SYS_IOQ_SUBMIT as c_ulong;
+pub const SYS_blk_flush: c_ulong = crate::forma_abi::SYS_BLK_FLUSH as c_ulong;
+pub const SYS_snap_create: c_ulong = crate::forma_abi::SYS_SNAP_CREATE as c_ulong;
+pub const SYS_snap_list: c_ulong = crate::forma_abi::SYS_SNAP_LIST as c_ulong;
+pub const SYS_snap_restore: c_ulong = crate::forma_abi::SYS_SNAP_RESTORE as c_ulong;
+pub const SYS_snap_delete: c_ulong = crate::forma_abi::SYS_SNAP_DELETE as c_ulong;
 pub const SYS_write: c_ulong = crate::forma_abi::SYS_WRITE as c_ulong;
 pub const SYS_open: c_ulong = crate::forma_abi::SYS_OPEN as c_ulong;
 pub const SYS_close: c_ulong = crate::forma_abi::SYS_CLOSE as c_ulong;

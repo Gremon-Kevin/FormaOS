@@ -45,6 +45,7 @@ members = [
     "sigrepro",
     "libioq",
     "ioqtest",
+    "fsmod",
     "spawntest",
     "aslrprobe",
     "symtest",

@@ -120,11 +120,15 @@ struct Service {
     /// 服务身份（DAC）：0 = 保持 root。child 在 exec 前降权。
     uid: u32,
     gid: u16,
+    /// 启动门（解耦机制）：非空 = fork 前轮询等待该路径出现。
+    /// 依赖声明在 services.conf（`after <路径>`），本服务不知道
+    /// 路径的含义（例：init 写 /State/.bootready 表示 fixup 完成）。
+    after: [u8; 64],
 }
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0 }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64] }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -215,6 +219,12 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
                         _ => { invalid_cred = true; break; }
                     }
                 }
+            } else if tok == b"after" {
+                // 启动门:`after <路径>` — fork 前轮询等待该路径出现
+                // (start_service 内实现,60s 超时 fail-open)。
+                if let Some(v) = fields.next() {
+                    svc.after[..v.len().min(63)].copy_from_slice(&v[..v.len().min(63)]);
+                }
             }
         }
         if invalid_cred {
@@ -288,8 +298,28 @@ fn build_pipes(services: &[Service], pipe_r: &mut [i32; MAX_SERVICES], pipe_w: &
     }
 }
 
+/// `after <路径>` 启动门:轮询等待路径出现。60s 超时 fail-open
+/// (init 若在 fixup 中途崩溃,服务照常启动,告警暴露)。
+fn wait_after_gate(svc: &Service) {
+    if svc.after[0] == 0 {
+        return;
+    }
+    put_str("[sysmgr] waiting for ");
+    put_str(core::str::from_utf8(&svc.after[..svc.after.iter().position(|&c| c == 0).unwrap_or(0)]).unwrap_or("?"));
+    put_str("\n");
+    for _ in 0..600 {
+        if unsafe { libc::access(svc.after.as_ptr() as *const libc::c_char, libc::F_OK) } == 0 {
+            return;
+        }
+        let req = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+        let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
+    }
+    put_str("[sysmgr] WARN after-gate timeout, starting anyway\n");
+}
+
 fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVICES], pipe_r: &[i32; MAX_SERVICES], pipe_w: &[i32; MAX_SERVICES]) {
     let svc = &services[index];
+    wait_after_gate(svc);
     let pid = fork();
     if pid == 0 {
         // child：服务身份降权（DAC）。先 gid 后 uid；0 = 保持 root。
@@ -495,8 +525,17 @@ fn io_serve(ptr: *mut u8, services: &[Service], pids: &[i64; MAX_SERVICES]) {
     }
 }
 
+/// 启动遥测:CLOCK_MONOTONIC 毫秒(与 init/login 同一时钟)。
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
 fn main() {
-    put_str("[sysmgr] FormaOS service manager\n");
+    put_str("[sysmgr] FormaOS service manager t=");
+    put_u64(now_ms());
+    put_str("ms\n");
 
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
@@ -587,6 +626,9 @@ fn main() {
         }
         start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
     }
+    put_str("[sysmgr] all services forked t=");
+    put_u64(now_ms());
+    put_str("ms\n");
 
     // 崩溃退避状态：crash_loop[i] = 上次崩溃时的主循环轮数（每轮 ~10ms）。
     let mut loop_count: u64 = 0;

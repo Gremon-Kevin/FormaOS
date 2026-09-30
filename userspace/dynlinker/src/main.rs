@@ -548,8 +548,12 @@ pub extern "C" fn main() {
     }
 
     let main_ph = unsafe { phdrs(phdr, phnum, phent) };
-    if diagnostic::debug_enabled() {
-    }
+    // 启动耗时遥测(DYNLINKER_DEBUG=true 时输出到 stderr)。
+    let t0 = {
+        let mut ts = os::Timespec::default();
+        unsafe { os::clock_gettime(1, &mut ts) };
+        ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+    };
     let main_base = main_ph
         .iter()
         .find(|p| p.typ == PT_PHDR)
@@ -662,6 +666,12 @@ pub extern "C" fn main() {
     let initial_stack = os::rt::initial_stack();
     if initial_stack.is_null() {
         diagnostic::fatal(b"dynlinker: missing initial stack\n");
+    }
+    if diagnostic::debug_enabled() {
+        let mut ts = os::Timespec::default();
+        unsafe { os::clock_gettime(1, &mut ts) };
+        let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+        diagnostic::report_u64(b"[dynlk] startup ms=", ms.saturating_sub(t0));
     }
     // The kernel validates both addresses and rewrites the pending user
     // return frame. Keeping this transition in the syscall ABI removes the

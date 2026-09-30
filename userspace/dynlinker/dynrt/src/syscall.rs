@@ -103,6 +103,8 @@ pub const SYS_RTLD_ENTER: u32 = forma_abi::SYS_RTLD_ENTER;
 /// Replace an dynlinker reservation page with a validated shared `/System/lib`
 /// page.  This is intentionally not exposed as a general file-backed mmap.
 pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = forma_abi::SYS_RTLD_MAP_LIBRARY_PAGE;
+pub const SYS_RTLD_MAP_LIBRARY_PAGES: u32 = forma_abi::SYS_RTLD_MAP_LIBRARY_PAGES;
+pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGES: u32 = forma_abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES;
 /// Replace an dynlinker reservation page with a page from the validated
 /// packed system shared image. The kernel owns cache-file and ELF checks.
 pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGE: u32 = forma_abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE;
@@ -881,6 +883,39 @@ pub fn rtld_map_shared_image_page(
             target,
             file_offset,
             packed_offset,
+        )
+    }
+}
+
+/// 批量只读页安装：源为 /System/lib 库本体（内核共享页缓存）。
+pub fn rtld_map_library_pages(path: &[u8], target: u64, file_offset: u64, count: u64) -> i32 {
+    unsafe {
+        syscall4(
+            SYS_RTLD_MAP_LIBRARY_PAGES,
+            path.as_ptr() as u64,
+            target,
+            file_offset,
+            count,
+        )
+    }
+}
+
+/// 批量只读页安装：源为打包共享镜像（内核校验 .map 索引覆盖）。
+pub fn rtld_map_shared_image_pages(
+    path: &[u8],
+    target: u64,
+    file_offset: u64,
+    packed_offset: u64,
+    count: u64,
+) -> i32 {
+    unsafe {
+        syscall5(
+            SYS_RTLD_MAP_SHARED_IMAGE_PAGES,
+            path.as_ptr() as u64,
+            target,
+            file_offset,
+            packed_offset,
+            count,
         )
     }
 }

@@ -3235,6 +3235,36 @@ pub extern "C" fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps
     unsafe { syscall5(SYS_port_send, cap as u64, msg as u64, msg_len as u64, caps as u64, caps_len as u64) }
 }
 
+/// forma_blk_flush — 块层 flush(回写 + 设备 FLUSH)。
+#[no_mangle]
+pub extern "C" fn forma_blk_flush() -> i64 {
+    unsafe { syscall1(SYS_blk_flush, 0) }
+}
+
+/// forma_snap_create — 创建块级快照,返回快照 id(负数 = errno)。
+#[no_mangle]
+pub extern "C" fn forma_snap_create() -> i64 {
+    unsafe { syscall1(SYS_snap_create, 0) }
+}
+
+/// forma_snap_list — 列出活跃快照 id(每 id 8 字节 LE),返回个数。
+#[no_mangle]
+pub extern "C" fn forma_snap_list(buf: *mut u8, max: usize) -> i64 {
+    unsafe { syscall2(SYS_snap_list, buf as u64, max as u64) }
+}
+
+/// forma_snap_restore — 恢复快照(整树回滚 + FS 重挂载)。
+#[no_mangle]
+pub extern "C" fn forma_snap_restore(id: u64) -> i64 {
+    unsafe { syscall1(SYS_snap_restore, id) }
+}
+
+/// forma_snap_delete — 删除快照。
+#[no_mangle]
+pub extern "C" fn forma_snap_delete(id: u64) -> i64 {
+    unsafe { syscall1(SYS_snap_delete, id) }
+}
+
 /// forma_ioq_submit — IOQ 统一提交原语（批量控制操作 + CQE 完成端口）。
 #[no_mangle]
 pub extern "C" fn forma_ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64 {
