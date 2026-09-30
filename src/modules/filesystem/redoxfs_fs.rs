@@ -7,6 +7,7 @@ use crate::inode::{Inode as VfsInode, InodeKind};
 use crate::redoxfs_disk::FormaDisk;
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use redoxfs::{Disk, FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
 use syscall::error::{Error as SysError, Result as SysResult, EIO};
 
@@ -330,6 +331,79 @@ fn read_at_uncached_with_node(
 fn read_at_uncached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
     read_at_uncached_with_node(path, offset, buf).map(|(_, n)| n)
 }
+
+/// 可执行/库形态路径(首窗魔数断言的适用范围,避免对任意数据文件误报)。
+fn is_exec_like_path(path: &str) -> bool {
+    path.starts_with("/System/bin/")
+        || path.starts_with("/System/lib/")
+        || path.starts_with("/Apps/")
+        || path.starts_with("/State/cache/")
+}
+
+// ---- 大文件首读断言(间歇错误数据取证) ----
+//
+// 系统内 ≥1MiB 的文件只有 ELF 库/可执行与打包共享镜像,首 16 字节必是
+// 已知魔数。脱靶即取证:串口转储 + 飞行环 + 同节点复读比对 + 块层取证环,
+// 一次失败现场即可判定出错层(文件页缓存 / 路径解析 / 记录数据)。
+fn head_magic_ok(head: &[u8]) -> bool {
+    head.len() >= 4
+        && (&head[0..4] == b"\x7fELF"
+            || head.starts_with(b"#!")
+            || head.starts_with(b"FORMAOS-"))
+}
+
+/// src: 0=路径页缓存首窗 1=node_id 直读 2=同节点复判复读
+fn big_file_head_diag(src: u8, node: u64, size: u64, head: &[u8]) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return; // 每次启动只取证前 4 次,防刷屏
+    }
+    crate::flight::trace(36, ((src as u64) << 56) | (node & 0x00FF_FFFF_FFFF_FFFF));
+    crate::idt::serial_line("[FSDIAG] big-file head magic wrong");
+    crate::idt::serial_hex_line("[FSDIAG] src=", src as u64);
+    crate::idt::serial_hex_line("[FSDIAG] node=", node);
+    crate::idt::serial_hex_line("[FSDIAG] size=", size);
+    let mut h8 = [0u8; 8];
+    h8.copy_from_slice(&head[..8.min(head.len())]);
+    crate::idt::serial_hex_line("[FSDIAG] head8=", u64::from_le_bytes(h8));
+    // 同节点复判复读:独立事务再读同一 node 首 16 字节。
+    let mut again = [0u8; 16];
+    let ptr = TreePtr::<Node>::new(node as u32);
+    let reread = with_fs(|fs| {
+        fs.tx(|tx| {
+            let n = tx.read_tree(ptr)?;
+            if n.data().is_dir() || n.data().size() == 0 {
+                return Ok(0usize);
+            }
+            tx.read_node(ptr, 0, &mut again, 0, 0)
+        })
+        .map_err(fs_error)
+    });
+    match reread {
+        Ok(n2) if n2 >= 8 => {
+            if again[..8] == head[..8.min(head.len())] {
+                // 两次读到同样的错误字节:数据稳定错误 → 陈旧 node/记录指针,
+                // 而非传输层瞬时错位。
+                crate::idt::serial_line("[FSDIAG] reread same (stable wrong data)");
+            } else {
+                // 同一节点两次读出不同内容:下层(记录数据传输)非确定性。
+                crate::idt::serial_line("[FSDIAG] reread DIFFERS (lower layer nondeterministic)");
+                let mut h8b = [0u8; 8];
+                h8b.copy_from_slice(&again[..8]);
+                crate::idt::serial_hex_line("[FSDIAG] again8=", u64::from_le_bytes(h8b));
+            }
+        }
+        Ok(_) => {
+            crate::idt::serial_line("[FSDIAG] reread short");
+        }
+        Err(_) => {
+            crate::idt::serial_line("[FSDIAG] reread failed");
+        }
+    }
+    // 块层取证环:最近脱靶物理读的 (块号, 首 8 字节);同一块两条不同
+    // 记录 = 物理层错误;一致 = 缓存陈旧槽或元数据解析错。
+    crate::blkcache::diag_ring_dump();
+}
 /// Read directly by TreePtr id, bypassing path resolution entirely.
 /// Returns `None` if the id is 0 (uncached) so callers fall back to path lookup.
 pub fn read_at_by_node_id(
@@ -347,10 +421,17 @@ pub fn read_at_by_node_id(
     Some(with_fs(|fs| {
         fs.tx(|tx| {
             let node = tx.read_tree(ptr)?;
-            if offset >= node.data().size() {
+            let size = node.data().size();
+            if offset >= size {
                 return Ok(0);
             }
-            tx.read_node(ptr, offset, buf, 0, 0)
+            let n = tx.read_node(ptr, offset, buf, 0, 0)?;
+            // 大文件首读断言:fd 直读路径(exec 加载的主路径)不经过
+            // 路径页缓存,此处是错误数据的必经观测点。
+            if offset == 0 && size >= 1_000_000 && n >= 16 && !head_magic_ok(&buf[..16]) {
+                big_file_head_diag(1, node_id, size, &buf[..16]);
+            }
+            Ok(n)
         })
             .map_err(fs_error)
     }))
@@ -383,6 +464,20 @@ pub fn resolve_node_id(path: &str) -> u64 {
             let node = resolve(tx, path)?;
             if node.data().is_dir() {
                 return Ok(0u64);
+            }
+            // 双重解析断言:同一事务内再 resolve 一次,两次指向不同节点
+            // = 目录元数据间歇损坏(HTree/块层),open 会拿到错误文件。
+            let again = resolve(tx, path)?;
+            if again.id() != node.id() {
+                static RSLV_DIAG: AtomicU64 = AtomicU64::new(0);
+                if RSLV_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::flight::trace(39, node.id() as u64);
+                    crate::idt::serial_line("[FSDIAG] resolve unstable");
+                    crate::idt::serial_line(path);
+                    crate::idt::serial_hex_line("[FSDIAG] node1=", node.id() as u64);
+                    crate::idt::serial_hex_line("[FSDIAG] node2=", again.id() as u64);
+                    crate::blkcache::diag_ring_dump();
+                }
             }
             Ok(node.id() as u64)
         })
@@ -417,14 +512,14 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
             if e.path_hash == hash && e.page == page && e.path_len == path_len
                 && e.path[..path_bytes.len()] == path_arr[..path_bytes.len()]
             {
-                Some((e.len as usize, e.data))
+                Some((e.len as usize, e.data, e.node))
             } else {
                 None
             }
         };
 
-        let (len, data) = match cached {
-            Some(value) => value,
+        let (len, data, cached_node) = match cached {
+            Some((len, data, node)) => (len, data, node),
             None => {
                 // Batched window read: one tx fills all 8 page slots of the
                 // aligned 32 KiB window, so sequential reads (ELF loading)
@@ -440,6 +535,11 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                     let win_off = win_base as u64 * FILE_CACHE_PAGE as u64;
                     match read_at_uncached_with_node(path, win_off, win_buf) {
                         Ok((node, n)) if n > 0 => {
+                            // 首窗断言:可执行/库路径的首窗必是已知魔数。
+                            // 此处观测路径页缓存填充路径的错误数据。
+                            if win_off == 0 && n >= 16 && !head_magic_ok(&win_buf[..16]) && is_exec_like_path(path) {
+                                big_file_head_diag(0, node, 0, &win_buf[..16]);
+                            }
                             for wp in 0..WIN_PAGES {
                                 let src = wp * FILE_CACHE_PAGE;
                                 if src >= n {
@@ -470,9 +570,14 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                         }
                     }
                 }
-                (cur_len, cur_data)
+                (cur_len, cur_data, 0u64)
             }
         };
+
+        // 首页断言(缓存命中路径):命中槽若非已知魔数 = 陈旧/损坏槽。
+        if page == 0 && len >= 16 && cached_node != 0 && !head_magic_ok(&data[..16]) && is_exec_like_path(path) {
+            big_file_head_diag(3, cached_node, 0, &data[..16]);
+        }
 
         if in_page >= len {
             break;
@@ -488,9 +593,24 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
 }
 
 pub fn mount() -> Result<(), FsError> {
-    let fs = RedoxFileSystem::open(FormaDisk::new(), None, None, true).map_err(fs_error)?;
+    let disk = FormaDisk::new();
+    crate::idt::serial_line("[MOUNT] blkcache inited");
+    let fs = match RedoxFileSystem::open(disk, None, None, true) {
+        Ok(fs) => fs,
+        Err(e) => {
+            crate::idt::serial_line("[MOUNT] open failed");
+            crate::idt::serial_hex_line("[MOUNT] errno=", e.errno as u64);
+            return Err(fs_error(e));
+        }
+    };
     *REDOX.lock() = Some(fs);
     Ok(())
+}
+
+/// 快照恢复后的重挂载:丢弃内存世代/分配器状态,从磁盘重新打开。
+/// 调用方须保证此时无打开文件(restore 语义:整树回滚,open fd 失效)。
+pub fn remount() -> Result<(), FsError> {
+    mount()
 }
 
 pub fn mounted() -> bool {
@@ -501,42 +621,58 @@ pub fn mounted() -> bool {
 
 pub struct RedoxFs;
 
+/// 单次路径解析(lookup 的实体,便于计时包装)。
+fn redox_lookup(fs: &RedoxFs, path: &str) -> Result<VfsInode, FsError> {
+    with_fs(|inner| {
+        let _ = fs;
+        // Path lookup is also used for POSIX existence checks.  Preserve
+        // the not-found distinction; collapsing it to EIO prevents
+        // touch/open(O_CREAT) from ever reaching the create path.
+        let node = match inner.tx(|tx| resolve(tx, path)) {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(FsError::NotFound);
+            }
+        };
+        let data = node.data();
+        let kind = if data.is_dir() {
+            InodeKind::Directory
+        } else if data.is_symlink() {
+            InodeKind::Symlink
+        } else {
+            InodeKind::File
+        };
+        Ok(VfsInode {
+            ino: node.id() as u64,
+            kind,
+            size: data.size(),
+            nlink: data.links().min(u16::MAX as u32) as u16,
+            uid: data.uid(),
+            gid: data.gid().min(u16::MAX as u32) as u16,
+            mode: data.mode() & Node::MODE_PERM,
+            ctime: data.ctime().0,
+            mtime: data.mtime().0,
+        })
+    })
+}
+
 impl VfsFileSystem for RedoxFs {
     fn exists(&self, path: &str) -> bool {
         self.lookup(path).is_ok()
     }
 
     fn lookup(&self, path: &str) -> Result<VfsInode, FsError> {
-        with_fs(|fs| {
-            // Path lookup is also used for POSIX existence checks.  Preserve
-            // the not-found distinction; collapsing it to EIO prevents
-            // touch/open(O_CREAT) from ever reaching the create path.
-            let node = match fs.tx(|tx| resolve(tx, path)) {
-                Ok(n) => n,
-                Err(e) => {
-                    return Err(FsError::NotFound);
-                }
-            };
-            let data = node.data();
-            let kind = if data.is_dir() {
-                InodeKind::Directory
-            } else if data.is_symlink() {
-                InodeKind::Symlink
-            } else {
-                InodeKind::File
-            };
-            Ok(VfsInode {
-                ino: node.id() as u64,
-                kind,
-                size: data.size(),
-                nlink: data.links().min(u16::MAX as u32) as u16,
-                uid: data.uid(),
-                gid: data.gid().min(u16::MAX as u32) as u16,
-                mode: data.mode() & Node::MODE_PERM,
-                ctime: data.ctime().0,
-                mtime: data.mtime().0,
-            })
-        })
+        let t0 = crate::time::now_ns();
+        crate::blkcache::diag_reset();
+        let r = redox_lookup(self, path);
+        let (reads, misses) = crate::blkcache::diag_read();
+        let us = (crate::time::now_ns() - t0) / 1000;
+        // 启动遥测:仅记录慢解析(≥8ms),防打点刷爆飞行环。
+        if us >= 8000 {
+            let arg = (us.min(0xFFFFF) << 20) | ((reads.min(0xFFFF) as u64) << 8) | (misses.min(0xFF) as u64);
+            crate::flight::trace(26, arg);
+        }
+        r
     }
 
     fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {

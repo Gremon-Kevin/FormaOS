@@ -624,7 +624,8 @@ use sys_io::{sys_dup, sys_dup2, sys_pipe};
 use sys_ioq::sys_ioq_submit;
 use sys_mm::{
     sys_dsm_shm_create, sys_dsm_shm_attach, sys_dsm_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
-    sys_rtld_map_shared_image_page, sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
+    sys_rtld_map_library_pages, sys_rtld_map_shared_image_page, sys_rtld_map_shared_image_pages,
+    sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
 };
 use sys_poll::{sys_ioctl, sys_poll, sys_select};
 use sys_pgrp::{
@@ -662,10 +663,29 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     }
     let ret: i32 = match nr {
         n if n == abi::SYS_EXIT as u64 => sys_exit(a as i32),
-        n if n == abi::SYS_FORK as u64 => sys_fork(),
+        n if n == abi::SYS_FORK as u64 => {
+            let t0 = crate::time::now_ns();
+            let r = sys_fork();
+            // 启动遥测:fork 耗时(µs)。
+            crate::flight::trace(23, ((crate::time::now_ns() - t0) / 1000) as u64);
+            r
+        }
+        n if n == abi::SYS_EXECVE as u64 => {
+            let t0 = crate::time::now_ns();
+            let r = sys_exec(a, b);
+            // 成功的 exec 不返回(enter_user);此 trace 只覆盖失败路径。
+            crate::flight::trace(24, ((crate::time::now_ns() - t0) / 1000) as u64);
+            r
+        }
         n if n == abi::SYS_READ as u64 => sys_read(a as u32, b, c as u32),
         n if n == abi::SYS_WRITE as u64 => sys_write(a as u32, b, c as u32),
-        n if n == abi::SYS_OPEN as u64 => sys_open(a, b as u32),
+        n if n == abi::SYS_OPEN as u64 => {
+            let t0 = crate::time::now_ns();
+            let r = sys_open(a, b as u32);
+            // 启动遥测:open(含路径解析)耗时(µs)。
+            crate::flight::trace(25, ((crate::time::now_ns() - t0) / 1000) as u64);
+            r
+        }
         n if n == abi::SYS_OPENAT as u64 => sys_openat(a as i32, b, c as u32),
         n if n == abi::SYS_MKDIRAT as u64 => sys_mkdirat(a as i32, b, c as u32),
         n if n == abi::SYS_CLOSE as u64 => sys_close(a as u32),
@@ -673,7 +693,6 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_WAIT as u64 => sys_wait(a),
         n if n == abi::SYS_CREAT as u64 => sys_creat(a),
         n if n == abi::SYS_UNLINK as u64 => sys_unlink(a),
-        n if n == abi::SYS_EXECVE as u64 => sys_exec(a, b),
         n if n == abi::SYS_CHDIR as u64 => sys_chdir(a),
         n if n == abi::SYS_MKNOD as u64 => sys_mknod(a, b as u32),
         n if n == abi::SYS_GETPID as u64 => sched::current_pid() as i32,
@@ -763,6 +782,10 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_RTLD_ENTER as u64 => sys_rtld_enter(a, b),
         n if n == abi::SYS_RTLD_MAP_LIBRARY_PAGE as u64 => sys_rtld_map_library_page(a, b, c),
         n if n == abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE as u64 => sys_rtld_map_shared_image_page(a, b, c, d),
+        n if n == abi::SYS_RTLD_MAP_LIBRARY_PAGES as u64 => return sys_rtld_map_library_pages(a, b, c, d) as i64 as u64,
+        n if n == abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES as u64 => {
+            return sys_rtld_map_shared_image_pages(a, b, c, d, e) as i64 as u64
+        }
         n if n == abi::SYS_RTLD_TLS_MODULE_OFFSET as u64 => return sys_rtld_tls_module_offset(a),
         n if n == abi::SYS_RTLD_EPOCH as u64 => return sys_rtld_epoch(a, b),
         n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
@@ -848,6 +871,47 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     n if n == abi::SYS_FCHOWN as u64 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
     n if n == abi::SYS_RESIZE as u64 => return sys_fs::sys_resize(a) as i64 as u64,
     n if n == abi::SYS_IOQ_SUBMIT as u64 => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
+        n if n == abi::SYS_MSYNC as u64 => {
+            // msync:块层 flush(地址范围从宽处理为全量,块层无文件语义)。
+            return crate::blkcache::flush().map_or(EIO, |_| 0) as i64 as u64;
+        }
+        n if n == abi::SYS_SNAP_CREATE as u64 => {
+            crate::blkcache::snap_create().map_or(ENOSPC, |id| id as i32)
+        }
+        n if n == abi::SYS_SNAP_LIST as u64 => {
+            // 列表写入用户缓冲:a=buf b=max_count,返回快照数。
+            let ids = crate::blkcache::snap_list();
+            let n = (ids.len() as u32).min(b as u32);
+            let mut fault = false;
+            for (i, id) in ids.iter().take(n as usize).enumerate() {
+                let pa = a + (i as u64) * 8;
+                if unsafe { copy_to_user(pa, &id.to_le_bytes()) }.is_err() {
+                    fault = true;
+                    break;
+                }
+            }
+            if fault {
+                EFAULT
+            } else {
+                n as i32
+            }
+        }
+        n if n == abi::SYS_SNAP_RESTORE as u64 => {
+            let r = crate::blkcache::snap_restore(a as u64);
+            if r.is_err() {
+                EINVAL
+            } else {
+                // 块级回滚使 FS 内存世代失效:重挂载根文件系统。
+                if crate::redoxfs_fs::remount().is_err() {
+                    EIO
+                } else {
+                    0
+                }
+            }
+        }
+        n if n == abi::SYS_SNAP_DELETE as u64 => {
+            crate::blkcache::snap_delete(a as u64).map_or(EINVAL, |_| 0)
+        }
         _ => ENOSYS,
     };
     // Preserve negative errno values across the 64-bit syscall ABI.

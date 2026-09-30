@@ -1401,6 +1401,7 @@ pub(super) fn sys_fork() -> i32 {
 }
 
 pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
+    let exec_t0 = crate::time::now_ns();
     let mut pbuf = [0u8; 256];
     if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
         return EFAULT;
@@ -1754,6 +1755,9 @@ procs[slot].vmas.clear();
     for fd in cloexec_fds {
         let _ = super::sys_fs::sys_close(fd);
     }
+    // 启动遥测:exec 全程耗时(µs,含镜像加载+动态链接器装载)。
+    // 成功的 exec 不返回,必须在 enter_user 前打点。
+    crate::flight::trace(24, ((crate::time::now_ns() - exec_t0) / 1000) as u64);
     sched::enter_user(
         loaded.entry,
         sp,

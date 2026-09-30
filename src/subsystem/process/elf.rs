@@ -349,13 +349,21 @@ fn prefill_shared_window(path: &str, stat: vfs::Stat, file_offset: u64) -> Optio
 /// caller may install it in a user page table.  The returned frame holds a
 /// temporary reference which the caller must release after mapping.
 pub fn shared_system_library_page(path: &str, file_offset: u64) -> Result<(u64, bool), ElfError> {
-    if !path.starts_with("/System/lib/")
-        || path.len() == "/System/lib/".len()
-        || file_offset % PAGE_SIZE as u64 != 0
-    {
+    let mut frames = shared_system_library_pages(path, file_offset, 1)?;
+    Ok(frames.remove(0))
+}
+
+/// `/System/lib` 只读页批量解析的上下文：一次 stat/header/phdr 校验。
+struct SharedLibCtx {
+    stat: vfs::Stat,
+    /// (file_off, file_len, va, memsz, exec, writable) —— 全部 PT_LOAD。
+    loads: Vec<(u64, u64, u64, u64, bool, bool)>,
+}
+
+fn shared_lib_ctx(path: &str) -> Result<SharedLibCtx, ElfError> {
+    if !path.starts_with("/System/lib/") || path.len() == "/System/lib/".len() {
         return Err(ElfError::Invalid);
     }
-
     let stat = fs_stat(path)?;
     let mut header_bytes = [0u8; core::mem::size_of::<Elf64Hdr>()];
     if fs_read_at(path, 0, &mut header_bytes)? != header_bytes.len() {
@@ -372,18 +380,18 @@ pub fn shared_system_library_page(path: &str, file_offset: u64) -> Result<(u64, 
     {
         return Err(ElfError::Invalid);
     }
-
-    let mut ph_bytes = [0u8; core::mem::size_of::<Elf64Phdr>()];
+    let mut loads = Vec::new();
     for index in 0..header.e_phnum as usize {
         let offset = header
             .e_phoff
             .checked_add(index as u64 * header.e_phentsize as u64)
             .ok_or(ElfError::Invalid)?;
+        let mut ph_bytes = [0u8; core::mem::size_of::<Elf64Phdr>()];
         if fs_read_at(path, offset, &mut ph_bytes)? != ph_bytes.len() {
             return Err(ElfError::ReadError);
         }
         let ph = unsafe { core::ptr::read_unaligned(ph_bytes.as_ptr() as *const Elf64Phdr) };
-        if ph.p_type != PT_LOAD || ph.p_flags & 2 != 0 || ph.p_filesz == 0 {
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0 {
             continue;
         }
         let file_end = ph
@@ -392,17 +400,89 @@ pub fn shared_system_library_page(path: &str, file_offset: u64) -> Result<(u64, 
             .ok_or(ElfError::Invalid)?;
         if file_end > stat.size
             || ph.p_offset % PAGE_SIZE as u64 != ph.p_vaddr % PAGE_SIZE as u64
-            || file_offset < ph.p_offset
-            || file_offset
-                .checked_add(PAGE_SIZE as u64)
-                .map_or(true, |end| end > file_end)
         {
             continue;
         }
-        let frame = shared_elf_page(path, stat, file_offset, 0, PAGE_SIZE)?;
-        return Ok((frame, ph.p_flags & 1 != 0));
+        loads.push((
+            ph.p_offset,
+            ph.p_filesz,
+            ph.p_vaddr,
+            ph.p_memsz,
+            ph.p_flags & 1 != 0,
+            ph.p_flags & 2 != 0,
+        ));
     }
-    Err(ElfError::Invalid)
+    Ok(SharedLibCtx { stat, loads })
+}
+
+/// 只做资格判定（覆盖段 + VA 重叠检查），返回该页的可执行位；不取帧。
+fn shared_lib_page_exec_in_ctx(
+    ctx: &SharedLibCtx,
+    file_offset: u64,
+) -> Result<bool, ElfError> {
+    if file_offset % PAGE_SIZE as u64 != 0 {
+        return Err(ElfError::Invalid);
+    }
+    let mut covered = None;
+    for &(off, filesz, va, _memsz, exec, writable) in &ctx.loads {
+        let file_end = off.checked_add(filesz).ok_or(ElfError::Invalid)?;
+        if file_offset >= off && file_offset.checked_add(PAGE_SIZE as u64).map_or(true, |end| end > file_end) {
+            continue;
+        }
+        if writable {
+            continue;
+        }
+        if covered.is_none() {
+            covered = Some((exec, va + (file_offset - off)));
+        }
+    }
+    let Some((exec, virtual_page)) = covered else {
+        return Err(ElfError::Invalid);
+    };
+    let virtual_end = virtual_page + PAGE_SIZE as u64;
+    for &(_, _filesz, va, memsz, _, writable) in &ctx.loads {
+        let seg_end = va.checked_add(memsz).ok_or(ElfError::Invalid)?;
+        if va < virtual_end && seg_end > virtual_page && writable {
+            return Err(ElfError::Invalid);
+        }
+    }
+    Ok(exec)
+}
+
+fn shared_lib_page_in_ctx(
+    ctx: &SharedLibCtx,
+    path: &str,
+    file_offset: u64,
+) -> Result<(u64, bool), ElfError> {
+    let exec = shared_lib_page_exec_in_ctx(ctx, file_offset)?;
+    let frame = shared_elf_page(path, ctx.stat, file_offset, 0, PAGE_SIZE)?;
+    Ok((frame, exec))
+}
+
+/// 批量：一次 stat/header/phdr 校验解析 count 个连续只读页。
+/// 返回的各帧持临时引用；任一页失败即整批失败（已获取的帧由调用方
+/// 依据返回 Err 前的长度释放——本函数 Err 时已自行释放本页之前的帧）。
+pub fn shared_system_library_pages(
+    path: &str,
+    file_offset: u64,
+    count: usize,
+) -> Result<Vec<(u64, bool)>, ElfError> {
+    let ctx = shared_lib_ctx(path)?;
+    let mut out = Vec::new();
+    for index in 0..count {
+        match shared_lib_page_in_ctx(&ctx, path, file_offset + index as u64 * PAGE_SIZE as u64) {
+            Ok((frame, exec)) => out.push((frame, exec)),
+            Err(e) => {
+                for (frame, _) in out {
+                    if pmm::dec_refcount(frame) == 0 {
+                        pmm::free_frame(frame);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Resolve a page from the immutable packed system image. The packed index is
@@ -453,6 +533,62 @@ pub fn shared_packed_system_library_page(
     }
     let frame = shared_elf_page(cache_path, cache_stat, packed_offset, 0, PAGE_SIZE)?;
     Ok((frame, source.1))
+}
+
+/// 批量 packed 页：一次源校验 + 一次索引/镜像 stat，逐页走帧缓存。
+/// 任一页失败整批失败，Err 前已释放已获取帧。
+pub fn shared_packed_system_library_pages(
+    path: &str,
+    file_offset: u64,
+    packed_offset: u64,
+    count: usize,
+) -> Result<Vec<(u64, bool)>, ElfError> {
+    if !path.starts_with("/System/lib/")
+        || path.len() == "/System/lib/".len()
+        || file_offset % PAGE_SIZE as u64 != 0
+        || packed_offset % PAGE_SIZE as u64 != 0
+        || count == 0
+    {
+        return Err(ElfError::Invalid);
+    }
+    let ctx = shared_lib_ctx(path)?;
+    let index_path = "/State/cache/dynlinker.shared.map";
+    let index_stat = fs_stat(index_path)?;
+    if index_stat.size == 0 || index_stat.size > 4096 {
+        return Err(ElfError::Invalid);
+    }
+    let cache_path = "/State/cache/dynlinker.shared";
+    let cache_stat = fs_stat(cache_path)?;
+    if packed_offset
+        .checked_add(count as u64 * PAGE_SIZE as u64)
+        .map_or(true, |end| end > cache_stat.size)
+    {
+        return Err(ElfError::Invalid);
+    }
+    let mut out = Vec::new();
+    for index in 0..count {
+        let src_off = file_offset + index as u64 * PAGE_SIZE as u64;
+        let pk_off = packed_offset + index as u64 * PAGE_SIZE as u64;
+        let result = (|| {
+            let exec = shared_lib_page_exec_in_ctx(&ctx, src_off)?;
+            if !packed_index_lookup(index_path, index_stat, path.as_bytes(), src_off, pk_off) {
+                return Err(ElfError::Invalid);
+            }
+            shared_elf_page(cache_path, cache_stat, pk_off, 0, PAGE_SIZE).map(|frame| (frame, exec))
+        })();
+        match result {
+            Ok(pair) => out.push(pair),
+            Err(e) => {
+                for (frame, _) in out {
+                    if pmm::dec_refcount(frame) == 0 {
+                        pmm::free_frame(frame);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// packed 索引缓存：/State/cache/dynlinker.shared.map 每次 syscall 重读 4KB

@@ -249,6 +249,7 @@ pub fn port_close_send(id: u32) {
     // Drop queued messages after releasing the table lock.  A message can
     // carry a capability to this very port, whose Drop path re-enters this
     // table to release that capability.
+    let mut eof_now = false;
     let released = {
         let mut g = port_table(id).lock();
         let mut released = VecDeque::new();
@@ -257,20 +258,30 @@ pub fn port_close_send(id: u32) {
         if p.send_refs.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if p.send_refs.fetch_sub(1, Ordering::Relaxed) == 1
-            && p.recv_refs.load(Ordering::Relaxed) == 0
-        {
-            p.used = false;
+        if p.send_refs.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // 最后一个写端关闭:进入 EOF 态。此刻正阻塞在该端口
+            // 读(kind=2)的等待者必须被唤醒去观察 EOF,否则读者
+            // 永久睡眠(cat 卡在 wc|cat 尾读、sh 卡 waitpid 的
+            // 控制台假死根因——读者先阻塞、写端后关闭即触发)。
+            eof_now = true;
+            if p.recv_refs.load(Ordering::Relaxed) == 0
+            {
+                p.used = false;
                 released = core::mem::take(&mut p.queue);
-            p.backlog.clear();
+                p.backlog.clear();
+            }
         }
     }
         released
     };
     drop(released);
+    if eof_now {
+        wake_port_waiters(id);
+    }
 }
 
 pub fn port_close_recv(id: u32) {
+    let mut last_recv = false;
     let released = {
         let mut g = port_table(id).lock();
         let mut released = VecDeque::new();
@@ -279,17 +290,23 @@ pub fn port_close_recv(id: u32) {
         if p.recv_refs.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if p.recv_refs.fetch_sub(1, Ordering::Relaxed) == 1
-            && p.send_refs.load(Ordering::Relaxed) == 0
-        {
-            p.used = false;
+        if p.recv_refs.fetch_sub(1, Ordering::Relaxed) == 1 {
+            last_recv = true;
+            if p.send_refs.load(Ordering::Relaxed) == 0
+            {
+                p.used = false;
                 released = core::mem::take(&mut p.queue);
-            p.backlog.clear();
+                p.backlog.clear();
+            }
         }
     }
         released
     };
     drop(released);
+    if last_recv {
+        // 对称:最后一个读者关闭,写者(poll POLLOUT/EPIPE 判定)也要能推进。
+        wake_port_waiters(id);
+    }
 }
 
 pub fn port_send_addref(id: u32) {
@@ -444,6 +461,7 @@ pub fn port_stream_write(id: u32, data: &[u8]) -> Result<usize, i32> {
     let n = p.stream_write(data);
     if n == 0 { return Err(EAGAIN); }
     drop(g);
+    crate::flight::trace(4, ((id as u64) << 32) | n as u64);
     wake_port_waiters(id);
     Ok(n)
 }
@@ -570,6 +588,7 @@ pub fn port_accept(listen_id: u32) -> Option<u32> {
 fn wake_port_waiters(id: u32) {
     use crate::process::{ProcState, ThreadState};
     let now = crate::time::ticks();
+    crate::flight::trace(5, id as u64);
     let me = crate::percpu::cpu_id();
     let mut local_wake = false;
     let mut procs = crate::process::table_locked();

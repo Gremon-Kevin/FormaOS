@@ -79,6 +79,8 @@ mod pmm;
 mod smp;
 #[path = "core/arch/fpu.rs"]
 mod fpu;
+#[path = "core/blkcache.rs"]
+mod blkcache;
 #[path = "core/flight.rs"]
 mod flight;
 #[path = "core/dmesg.rs"]
@@ -344,6 +346,9 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     idt::serial_line("[BOOT] entropy initialized");
     pmm::enable_high_memory();
     heap::enable_expansion();
+    // 飞行环物理地址:内核是 PIE,符号值是镜像内偏移,物理落点每次
+    // 装载不同——打到这里供宿主测试直接 pmemsave 定位。
+    idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
     driver::kbdchan::init();
     // 键盘共享帧：必须 ?PMM 就绪（含高内存）之后分配低地址帧 ?
     driver::uartchan::init();

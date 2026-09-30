@@ -238,6 +238,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         }
         33 => {
             let sc = unsafe { crate::io::inb(0x60) };
+            // 输入链路取证:code 30 = IRQ1 原始 scancode(含 make/break/E0)。
+            // 与用户态最终解码结果对比即可二分丢键发生在内核侧还是
+            // keybdmgr→kbdout→tty 链。
+            crate::flight::trace(30, sc as u64);
             // M4：scancode 进共享通道（中断→用户态），由 keybdmgr 服务解码。
             crate::driver::kbdchan::push(sc);
             crate::syscall::wake_stdin_readers();

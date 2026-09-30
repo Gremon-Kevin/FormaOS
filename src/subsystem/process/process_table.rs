@@ -153,6 +153,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     for (wpid, wtid) in wake_list {
         crate::sched::wake_thread(wpid, wtid);
     }
+    crate::flight::trace(8, slot as u64);
     Ok(())
 }
 

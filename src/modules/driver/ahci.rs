@@ -908,7 +908,9 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                 })
             });
             if idle != Some(true) {
+                let mut spins: u64 = 0;
                 for _ in 0..2_000_000u32 {
+                    spins += 1;
                     let done = AHCI.lock().as_ref().and_then(|c| {
                         let request = c.requests.entries.get(index)?;
                         if request.slot == u8::MAX { return None; }
@@ -920,6 +922,11 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                     });
                     if done == Some(true) { break; }
                     core::hint::spin_loop();
+                }
+                // 诊断:门铃自旋超过 64 次才算异常(正常 14-43 次),
+                // 记录次数以保留飞行环容量给更有价值的事件。
+                if spins >= 64 {
+                    crate::flight::trace(22, spins);
                 }
             }
             // Sample completion after the poll so the state machine below
@@ -1054,6 +1061,47 @@ pub fn read_sectors(lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
     drop(guard);
     block_until_complete(index, false);
     Ok(())
+}
+
+/// FLUSH CACHE EXT(0xEA):非数据命令,清设备写缓存。fsync 落盘屏障。
+pub fn flush_cache() -> Result<(), ()> {
+    let mut guard = AHCI.lock();
+    let controller = guard.as_mut().ok_or(())?;
+    unsafe {
+        let port = port_base(controller);
+        if read32(port, PX_TFD) & 0x88 != 0 {
+            return Err(());
+        }
+        let active = read32(port, PX_CI) | read32(port, PX_SACT);
+        let Some(slot) = (0..controller.slots as usize).find(|slot| active & (1 << slot) == 0)
+        else {
+            return Err(());
+        };
+        let header = (vmm::phys_win(controller.clb) as *mut CmdHeader).add(slot);
+        let table_phys = controller.ctba + (slot as u64) * 4096;
+        let table = vmm::phys_win(table_phys) as *mut CmdTable;
+        core::ptr::write_bytes(table.cast::<u8>(), 0, 4096);
+        (*header).flags = 5; // H2D FIS,无 W 位(非数据命令)
+        (*header).prdtl = 0;
+        (*header).ctba = table_phys as u32;
+        (*table).cfis[0] = 0x27;
+        (*table).cfis[1] = 1 << 7;
+        (*table).cfis[2] = 0xEA; // FLUSH CACHE EXT
+        (*table).cfis[7] = 1 << 6;
+        write32(port, PX_IS, u32::MAX);
+        let slot_bit = 1u32 << slot;
+        controller.active_slots |= slot_bit;
+        write32(port, PX_CI, read32(port, PX_CI) | (1 << slot));
+        for _ in 0..2_000_000u32 {
+            if read32(port, PX_CI) & slot_bit == 0 && read32(port, PX_SACT) & slot_bit == 0 {
+                controller.active_slots &= !slot_bit;
+                return if read32(port, PX_IS) & PX_IS_TFES == 0 { Ok(()) } else { Err(()) };
+            }
+            core::hint::spin_loop();
+        }
+        controller.active_slots &= !slot_bit;
+        Err(())
+    }
 }
 
 pub fn write_sectors(lba: u64, count: u8, buffer: &[u8]) -> Result<(), ()> {

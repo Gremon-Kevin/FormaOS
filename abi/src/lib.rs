@@ -211,6 +211,13 @@ pub const SYS_RTLD_UNREGISTER_TLS: u32 = 837;
 pub const SYS_RTLD_ROLLBACK_TLS: u32 = 838;
 pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = 839;
 pub const SYS_RTLD_REGISTER_FINI: u32 = 840;
+/// 批量只读页安装：一次路径解析，将 [file_offset, file_offset+count*PAGE)
+/// 的系统库只读页安装到 [target, target+count*PAGE)，帧来自内核跨进程
+/// 共享缓存。count 上限 512。
+pub const SYS_RTLD_MAP_LIBRARY_PAGES: u32 = 841;
+/// 同上，但源页取自打包共享镜像的 packed_offset（内核校验 .map 索引
+/// 中 path+offset+len 的覆盖关系）。
+pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGES: u32 = 842;
 
 // ---- 能力与安全 ----
 pub const SYS_CAP_CREATE: u32 = 848;
@@ -283,6 +290,13 @@ pub const IOQ_OP_SEND: u32 = 0;
 pub const IOQ_OP_RECV: u32 = 1;
 pub const IOQ_OP_DOORBELL: u32 = 2;
 pub const IOQ_OP_V2_SIZE: u32 = 32;
+
+// ---- 块级快照(与文件系统解耦的 CoW 日志) ----
+pub const SYS_SNAP_CREATE: u32 = 727;
+pub const SYS_SNAP_LIST: u32 = 728;
+pub const SYS_SNAP_RESTORE: u32 = 729;
+pub const SYS_SNAP_DELETE: u32 = 730;
+pub const SYS_BLK_FLUSH: u32 = 731;
 pub const IOQ_MAX_BATCH: u32 = 16;
 
 // ---- 预留区（尚未实现，禁止占用） ----

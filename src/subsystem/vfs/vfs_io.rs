@@ -25,6 +25,31 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     } else {
         snap.backend.read_at(name, snap.offset, buf)?
     };
+    if n == 0 {
+        // 断言:常规文件在 offset < size 时读返回 0 从不合法。0 = fd 缓存
+        // 的 node_id 陈旧(指向更小节点)或偏移状态损坏——间歇错误数据
+        // 风暴的关键观测点(飞行环 code38,串口节流)。
+        static ZERO_READ_DIAG: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        if let Ok(st) = snap.backend.stat(name) {
+            if snap.offset < st.size
+                && ZERO_READ_DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+            {
+                crate::flight::trace(
+                    38,
+                    ((crate::sched::current_pid() as u64) << 32) | fdno as u64,
+                );
+                crate::idt::serial_line("[FSDIAG] zero read below EOF");
+                crate::idt::serial_hex_line(
+                    "[FSDIAG] pid=",
+                    crate::sched::current_pid() as u64,
+                );
+                crate::idt::serial_hex_line("[FSDIAG] node=", snap.node_id);
+                crate::idt::serial_hex_line("[FSDIAG] off=", snap.offset);
+                crate::idt::serial_hex_line("[FSDIAG] size=", st.size);
+            }
+        }
+    }
     let new_off = snap.offset.checked_add(n as u64).ok_or(Errno::EFBIG)?;
     fd::set_offset(fdno, new_off)?;
     Ok(n)
@@ -52,7 +77,17 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
 }
 
 pub fn lseek(fdno: usize, offset: i64, whence: u8) -> Result<u64, Errno> {
-    let snap = fd::snapshot_fd(fdno)?;
+    let snap = match fd::snapshot_fd(fdno) {
+        Ok(s) => s,
+        Err(e) => {
+            // 取证:exec 风暴中 "seek errno=-9" 的现场观测点(飞行环 code37)。
+            crate::flight::trace(
+                37,
+                ((crate::sched::current_pid() as u64) << 32) | fdno as u64,
+            );
+            return Err(e);
+        }
+    };
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     let size = snap.backend.stat(name).map(|s| s.size).unwrap_or(0);

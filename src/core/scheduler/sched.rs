@@ -603,6 +603,33 @@ pub fn tick() {
             }
         });
     }
+    // [诊断] 睡眠超时未唤醒探测:Blocked 且 sleep_until 已过期 >50ms 的
+    // 线程说明定时器唤醒丢失(丢失唤醒竞态)。每 64 tick 节流打点,
+    // code 35 arg=(pid<<32)|tid,冻结现场抓飞行环即可锁定受害者。
+    {
+        static mut OVERDUE_DIV: u32 = 0;
+        unsafe {
+            OVERDUE_DIV = OVERDUE_DIV.wrapping_add(1);
+        }
+        if unsafe { OVERDUE_DIV } % 64 == 0 {
+            let now_ns = crate::time::now_ns();
+            process::with_table(|procs| {
+                for p in procs.iter_mut() {
+                    for t in p.threads.iter_mut() {
+                        if t.state == ThreadState::Blocked
+                            && t.sleep_until != 0
+                            && now_ns > t.sleep_until + 50_000_000
+                        {
+                            crate::flight::trace(
+                                35,
+                                ((p.pid as u64) << 32) | t.tid as u64,
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
     // SCHED_DEADLINE period 到期检查：budget 耗尽阻塞的线程在 period 到期时
     // 重置 budget + deadline 并重新唤醒。这里做 O(N) 全表扫描，但 DEADLINE
     // 线程数量极少（实时媒体/AI 线程），实际成本可忽略。
@@ -840,6 +867,8 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     };
     let (from_pid, from_tid) = (current_pid(), current_tid());
     let (to_pid, to_tid) = target;
+    // 不打 flight::trace(7)：上下文切换频率会瞬间冲掉整个飞行环，
+    // 使记录器对其他诊断失效（2026-09-29 fsmod 快照调试期间确认）。
     if from_pid == to_pid && from_tid == to_tid {
         if returns_to_user {
             restore_current_address_space();
@@ -1600,6 +1629,7 @@ pub fn idle_wakeup_check() {
     /// trap_common 用户帧（布局与 zombie_reschedule 相同）。成功时 noreturn。
     /// 帧无效返回 false，由调用方决定回退。
 fn activate_and_restore(pid: u32, tid: u32) -> bool {
+    crate::flight::trace(6, pid as u64);
     let mut procs = process::table_locked();
     let mut to_rsp: u64 = 0;
     let mut to_fs_base: u64 = 0;

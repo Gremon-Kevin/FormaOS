@@ -67,6 +67,7 @@ const DMA_LIMIT: u64 = 0x1000_0000; // 256 MiB: legacy-style low DMA window
 // virtio-blk request types
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_S_OK: u8 = 0;
 
 const SECTOR_SIZE: usize = 512;
@@ -501,6 +502,50 @@ pub fn read_sectors(lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), ()> {
         off += n;
     }
     Ok(())
+}
+
+/// FLUSH:VIRTIO_BLK_T_FLUSH(type 4)双描述符链(hdr+status),清设备写缓存。
+pub fn flush_cache() -> Result<(), ()> {
+    let mut b = BLK.lock();
+    let b = b.as_mut().ok_or(())?;
+    unsafe {
+        if b.free_count < 2 {
+            return Err(());
+        }
+        let hdr_phys = b.req_phys;
+        let status_phys = b.req_phys + 64 + 4096;
+        *b.req_hdr = BlkOutHdr { type_: VIRTIO_BLK_T_FLUSH, ioprio: 0, sector: 0 };
+        *b.req_status = 0xFF;
+        let d0 = b.free_head;
+        let d1 = (*b.desc.add(d0 as usize)).next;
+        b.free_head = (*b.desc.add(d1 as usize)).next;
+        b.free_count -= 2;
+        (*b.desc.add(d0 as usize)).addr = hdr_phys;
+        (*b.desc.add(d0 as usize)).len = core::mem::size_of::<BlkOutHdr>() as u32;
+        (*b.desc.add(d0 as usize)).flags = 0x1;
+        (*b.desc.add(d0 as usize)).next = d1;
+        (*b.desc.add(d1 as usize)).addr = status_phys;
+        (*b.desc.add(d1 as usize)).len = 1;
+        (*b.desc.add(d1 as usize)).flags = 0x2;
+        (*b.desc.add(d1 as usize)).next = 0xFFFF;
+        let idx = b.avail_idx;
+        (*b.avail).ring[(idx as usize) % QUEUE_SIZE] = d0;
+        (*b.avail).idx = idx.wrapping_add(1);
+        b.avail_idx = idx.wrapping_add(1);
+        core::ptr::write_volatile(b.notify.add((b.notify_off * b.notify_off_mult) as usize) as *mut u16, 0);
+        let mut spins = 0u64;
+        while spins < 1_000_000 {
+            let uidx = core::ptr::read_volatile(&(*b.used).idx);
+            if uidx != b.last_used {
+                b.last_used = b.last_used.wrapping_add(1);
+                b.free_count += 2;
+                let ok = *b.req_status == VIRTIO_BLK_S_OK;
+                return if ok { Ok(()) } else { Err(()) };
+            }
+            spins += 1;
+        }
+        Err(())
+    }
 }
 
 pub fn write_sectors(lba: u64, count: u32, buffer: &[u8]) -> Result<(), ()> {

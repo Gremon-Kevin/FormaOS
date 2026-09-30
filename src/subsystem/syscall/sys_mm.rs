@@ -353,7 +353,12 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         None
     } else {
         let mut path_buf = [0u8; crate::vfs::MAX_PATH];
-        let path_len = match crate::vfs::fd_path(fd as usize, &mut path_buf) {
+        // 用户 fd → 全局 FDS 索引(cap 表翻译,漏翻会映射到别的进程的文件)。
+        let vfd = match super::sys_fs::resolve_vfd(fd as u32) {
+            Ok(v) => v,
+            Err(_) => return EBADF as i64,
+        };
+        let path_len = match crate::vfs::fd_path(vfd, &mut path_buf) {
             Ok(n) => n,
             Err(_) => return EINVAL as i64,
         };
@@ -369,7 +374,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         // O_RDONLY fd 可 PROT_WRITE 共享映射写回(绕过 vfs::write 的清位
         // 与全部 DAC),无读权限者可读映射。POSIX:prot 与 fd 打开模式
         // 不匹配返 EACCES;映射权限须过 DAC check_access。
-        let fd_mode = match crate::vfs::get_flags(fd as usize) {
+        let fd_mode = match crate::vfs::get_flags(vfd) {
             Ok(f) => (f & 0x03) as u32,
             Err(_) => return EBADF as i64,
         };
@@ -768,6 +773,173 @@ pub(super) fn sys_rtld_map_shared_image_page(
         crate::idt::serial_hex_line("[ELF] packed-page mapping fallback target=", target);
         EINVAL
     }
+}
+
+/// 批量只读页安装的公共尾段:一次取进程表锁,循环替换 PTE。
+/// 单页失败即停止,返回已安装数——调用方(装载器)对未安装页保留
+/// 私有拷贝,绝不回滚解除映射(那会把流式装载已写入的私有页一并
+/// 抹掉,后续访问踩零页 → SIGSEGV)。
+fn rtld_map_pages_common(
+    proc_page_dir: &mut vmm::UserPageDir,
+    frames: &[(u64, bool)],
+    target: u64,
+) -> usize {
+    // 取证:安装前转储首帧内容(节流)。若帧到手即内核内部数据 = 帧获取
+    // 层(缓存/复读)错误;若到手正确而用户页稍后变坏 = 安装/回收层错误。
+    static DIAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if DIAG.load(core::sync::atomic::Ordering::Relaxed) < 8 {
+        DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        for (frame, _) in frames.iter().take(2) {
+            let head = unsafe { core::ptr::read_volatile(vmm::phys_win(*frame) as *const u64) };
+            crate::idt::serial_hex_line("[RTLDIAG] frame=", *frame);
+            crate::idt::serial_hex_line("[RTLDIAG] head=", head);
+        }
+    }
+    let mut installed = 0usize;
+    vmm::with_user_page_tables(|| {
+        for (index, (frame, executable)) in frames.iter().enumerate() {
+            let virt = target + index as u64 * pmm::PAGE_SIZE as u64;
+            if !vmm::replace_user_frame(proc_page_dir, virt, *frame, *executable) {
+                return false;
+            }
+            installed += 1;
+        }
+        true
+    });
+    // 安装后审计:已安装帧在 release 之前 refcount 必 ≥2(cache+lease/temp
+    // 与 PTE)。若已归零 = 帧在本次 syscall 内被提前释放——覆盖用户页的
+    // 页表复用风暴的直接指纹。
+    static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    for (index, (frame, _)) in frames.iter().enumerate() {
+        if index >= installed {
+            break;
+        }
+        let refs = pmm::get_refcount(*frame);
+        if refs == 0 {
+            let n = AUDIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::flight::trace(42, *frame);
+                crate::idt::serial_line("[RTLDIAG] installed frame refcount ZERO before release");
+                crate::idt::serial_hex_line("[RTLDIAG] frame=", *frame);
+                crate::idt::serial_hex_line("[RTLDIAG] target=", target);
+                crate::idt::serial_hex_line("[RTLDIAG] index=", index as u64);
+            }
+        }
+    }
+    installed
+}
+
+fn rtld_batch_validate(target: u64, count: u64, file_offset: u64) -> bool {
+    target % pmm::PAGE_SIZE as u64 != 0
+        || target < vmm::USER_BASE
+        || target >= vmm::USER_MAX
+        || file_offset % pmm::PAGE_SIZE as u64 != 0
+        || count == 0
+        || count > 512
+        || target
+            .checked_add(count * pmm::PAGE_SIZE as u64)
+            .map_or(true, |end| end >= vmm::USER_MAX)
+}
+
+fn rtld_batch_release(frames: &[(u64, bool)]) {
+    for &(frame, _) in frames {
+        if pmm::dec_refcount(frame) == 0 {
+            pmm::free_frame(frame);
+        }
+    }
+}
+
+/// 批量:一次路径解析,把 count 个连续只读库页安装到连续虚拟页。
+/// 页帧来自内核跨进程共享缓存(多次 exec 命中同一物理帧)。
+pub(super) fn sys_rtld_map_library_pages(
+    path_ptr: u64,
+    target: u64,
+    file_offset: u64,
+    count: u64,
+) -> i32 {
+    if rtld_batch_validate(target, count, file_offset) {
+        return EINVAL;
+    }
+    let mut raw_path = [0u8; vfs::MAX_PATH];
+    if copy_user_str(path_ptr, &mut raw_path).is_err() {
+        return EFAULT;
+    }
+    let mut resolved = [0u8; vfs::MAX_PATH];
+    let path_len = match vfs::resolve_into(str_from_buf(&raw_path), &mut resolved) {
+        Ok(length) => length,
+        Err(_) => return EINVAL,
+    };
+    let path = match core::str::from_utf8(&resolved[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return EINVAL,
+    };
+    let frames = match crate::elf::shared_system_library_pages(path, file_offset, count as usize) {
+        Ok(frames) => frames,
+        Err(_) => return EINVAL,
+    };
+    let pid = sched::current_pid();
+    let installed = {
+        let mut procs = process::table_locked();
+        match procs
+            .iter_mut()
+            .find(|proc| proc.pid == pid && proc.is_alive())
+        {
+            Some(proc) => rtld_map_pages_common(&mut proc.page_dir, &frames, target),
+            None => 0,
+        }
+    };
+    rtld_batch_release(&frames);
+    installed as i32
+}
+
+/// 批量 packed 版:源页取自打包共享镜像(内核校验 .map 索引覆盖关系)。
+pub(super) fn sys_rtld_map_shared_image_pages(
+    path_ptr: u64,
+    target: u64,
+    file_offset: u64,
+    packed_offset: u64,
+    count: u64,
+) -> i32 {
+    if rtld_batch_validate(target, count, file_offset)
+        || packed_offset % pmm::PAGE_SIZE as u64 != 0
+    {
+        return EINVAL;
+    }
+    let mut raw_path = [0u8; vfs::MAX_PATH];
+    if copy_user_str(path_ptr, &mut raw_path).is_err() {
+        return EFAULT;
+    }
+    let mut resolved = [0u8; vfs::MAX_PATH];
+    let path_len = match vfs::resolve_into(str_from_buf(&raw_path), &mut resolved) {
+        Ok(length) => length,
+        Err(_) => return EINVAL,
+    };
+    let path = match core::str::from_utf8(&resolved[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return EINVAL,
+    };
+    let frames = match crate::elf::shared_packed_system_library_pages(
+        path,
+        file_offset,
+        packed_offset,
+        count as usize,
+    ) {
+        Ok(frames) => frames,
+        Err(_) => return EINVAL,
+    };
+    let pid = sched::current_pid();
+    let installed = {
+        let mut procs = process::table_locked();
+        match procs
+            .iter_mut()
+            .find(|proc| proc.pid == pid && proc.is_alive())
+        {
+            Some(proc) => rtld_map_pages_common(&mut proc.page_dir, &frames, target),
+            None => 0,
+        }
+    };
+    rtld_batch_release(&frames);
+    installed as i32
 }
 
 pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {

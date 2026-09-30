@@ -292,6 +292,17 @@ pub fn free_frame(phys: PhysAddr) {
     let region = state.regions[index];
     let refs = unsafe { *((region.refcounts_addr as *const u32).add(frame - region.first_frame)) };
     if refs != 0 {
+        // 探测器:带引用释放 = 调用方未先 dec(或引用记账洞)。静默吞掉
+        // 会让账面与实际脱节。
+        static REF_FREE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let n = REF_FREE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 8 {
+            crate::flight::trace(41, phys | ((refs as u64) << 32));
+            crate::idt::serial_line("[PMM] free with refs>0");
+            crate::idt::serial_hex_line("[PMM] frame phys=", phys);
+            crate::idt::serial_hex_line("[PMM] refs=", refs as u64);
+        }
         return;
     }
     mark_free(&mut state, frame);
@@ -352,6 +363,17 @@ pub fn dec_refcount(phys: PhysAddr) -> u32 {
     let r = unsafe { &mut *((region.refcounts_addr as *mut u32).add(frame - region.first_frame)) };
     if *r > 0 {
         *r -= 1;
+    } else {
+        // 探测器:对 0 计数 dec = 某处多 dec(引用记账有洞的指纹)。
+        // 静默吞掉会让洞以"帧提前释放→复用为页表"的形式在别处爆发。
+        static ZERO_DEC: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let n = ZERO_DEC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 8 {
+            crate::flight::trace(40, phys);
+            crate::idt::serial_line("[PMM] dec on zero-ref frame");
+            crate::idt::serial_hex_line("[PMM] frame phys=", phys);
+        }
     }
     *r
 }

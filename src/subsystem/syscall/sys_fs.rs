@@ -79,11 +79,29 @@ fn resolve_at_path(dirfd: i32, path_ptr: u64, out: &mut [u8; vfs::MAX_PATH]) -> 
     vfs::resolve_into(joined, out).map_err(map_vfs_errno)
 }
 
+/// 用户 fd → 全局 FDS 索引(cap 表翻译)。
+///
+/// 全局 FDS 是跨进程共享的单表,用户 fd 只是本进程 cap 表的槽号;漏翻译
+/// 的调用会作用到**其它进程的同号全局槽**——槽空闲则 EBADF("seek errno=-9"),
+/// 占用则静默挪走他人文件偏移(读错位 → header/digest mismatch/EOF 轮转,
+/// 即 exec 间歇失败风暴的总根因)。
+pub(super) fn resolve_vfd(fd: u32) -> Result<usize, i32> {
+    let entry = fd_entry(current_proc_slot(), fd as usize);
+    match entry.object {
+        CapObject::File(v) if v >= 0 => Ok(v as usize),
+        _ => Err(EBADF),
+    }
+}
+
 pub(super) fn sys_lseek(fd: u32, offset: i64, whence: u32) -> i64 {
     if whence > u8::MAX as u32 {
         return EINVAL as i64;
     }
-    match vfs::lseek(fd as usize, offset, whence as u8) {
+    let vfd = match resolve_vfd(fd) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    match vfs::lseek(vfd, offset, whence as u8) {
         Ok(pos) if pos <= i64::MAX as u64 => pos as i64,
         Ok(_) => EFBIG as i64,
         Err(e) => map_vfs_errno(e) as i64,
@@ -91,7 +109,11 @@ pub(super) fn sys_lseek(fd: u32, offset: i64, whence: u32) -> i64 {
 }
 
 pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
-    vfs::truncate_fd(fd as usize, len).map_or_else(map_vfs_errno, |_| 0)
+    let vfd = match resolve_vfd(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    vfs::truncate_fd(vfd, len).map_or_else(map_vfs_errno, |_| 0)
 }
 
 pub(super) fn sys_access(path_ptr: u64, mode: u32) -> i32 {
@@ -1142,15 +1164,15 @@ fn fd_file_key(vfd: usize) -> Option<vfs::FileKey> {
 
 pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
     match cmd {
-        F_GETFL => match vfs::get_flags(fd as usize) {
+        F_GETFL => match resolve_vfd(fd).and_then(|v| vfs::get_flags(v).map_err(map_vfs_errno)) {
             Ok(k) => kernel_flags_to_user(k) as i32,
-            Err(e) => map_vfs_errno(e),
+            Err(e) => e,
         },
         F_SETFL => {
             let (add, rem) = user_setfl_to_kernel(arg as u32);
-            match vfs::set_flags(fd as usize, add, rem) {
+            match resolve_vfd(fd).and_then(|v| vfs::set_flags(v, add, rem).map_err(map_vfs_errno)) {
                 Ok(()) => 0,
-                Err(e) => map_vfs_errno(e),
+                Err(e) => e,
             }
         }
         // FD_CLOEXEC：存于 CapEntry.rights 高位（CAP_CLOEXEC），对任意
@@ -1202,10 +1224,13 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                 return EFAULT;
             }
             let (_, l_whence, l_start, l_len) = parse_flock(&buf);
-            let Some(key) = fd_file_key(fd as usize) else {
+            let Ok(vfd) = resolve_vfd(fd) else {
                 return EBADF;
             };
-            let Ok((start, len)) = flock_range(fd as usize, l_whence, l_start, l_len) else {
+            let Some(key) = fd_file_key(vfd) else {
+                return EBADF;
+            };
+            let Ok((start, len)) = flock_range(vfd, l_whence, l_start, l_len) else {
                 return EINVAL;
             };
             let pid = crate::sched::current_pid();
@@ -1232,10 +1257,13 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                 return EFAULT;
             }
             let (l_type, l_whence, l_start, l_len) = parse_flock(&buf);
-            let Some(key) = fd_file_key(fd as usize) else {
+            let Ok(vfd) = resolve_vfd(fd) else {
                 return EBADF;
             };
-            let Ok((start, len)) = flock_range(fd as usize, l_whence, l_start, l_len) else {
+            let Some(key) = fd_file_key(vfd) else {
+                return EBADF;
+            };
+            let Ok((start, len)) = flock_range(vfd, l_whence, l_start, l_len) else {
                 return EINVAL;
             };
             let pid = crate::sched::current_pid();
@@ -1531,7 +1559,11 @@ pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
     // 存量修复:此前忽略 times_ptr 恒写当前时间——touch 的 explicit 时间
     // 经 futimens 路径时丢失。现与 utimensat 同一解码语义。
     let mut path = [0u8; vfs::MAX_PATH];
-    let len = match vfs::fd_path(fd as usize, &mut path) { Ok(n) => n, Err(_) => return EBADF };
+    let vfd = match resolve_vfd(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let len = match vfs::fd_path(vfd, &mut path) { Ok(n) => n, Err(_) => return EBADF };
     let path = match core::str::from_utf8(&path[..len]) { Ok(s) => s, Err(_) => return EINVAL };
     let mut raw = [0u8; 32];
     if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
@@ -1608,12 +1640,14 @@ pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
     vfs::chown(str_from_buf(&pbuf), uid, gid).map_or_else(map_vfs_errno, |_| 0)
 }
 
-/// fsync(2): RedoxFS is transactional and sync_tree() already flushes metadata
-/// to disk on every mutation, so this is a no-op that only validates the fd.
+/// fsync(2):块层回写全部脏块 + 设备 FLUSH CACHE——与文件系统解耦,
+/// 任何 FS 的数据经 blkcache 写路径都会在此保真。fdatasync 同语义(从宽)。
 pub(super) fn sys_fsync(fd: u32) -> i32 {
     let entry = fd_entry(current_proc_slot(), fd as usize);
     match entry.object {
-        CapObject::File(_) => 0,
+        CapObject::File(_) => {
+            crate::blkcache::flush().map_or(EIO, |_| 0)
+        }
         _ => EBADF,
     }
 }

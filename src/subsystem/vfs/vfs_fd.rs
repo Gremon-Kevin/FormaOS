@@ -123,7 +123,32 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
         return Ok(fd);
     }
 
-    let exists = backend.exists(abs);    if !exists {
+    // 单次解析复用：exists/is_dir/DAC 检查/node-id 缓存全部由同一次
+    // lookup 的 inode 元数据推导。此前每个 open 触发 5-7 次独立路径
+    // 解析（exists、is_dir、check_access×2-3、resolve_node_id），每次
+    // resolve 都是完整 redoxfs htree 遍历（QEMU TCG 下 ~4ms/次）。
+    let ino = match backend.lookup(abs) {
+        Ok(i) => Some(i),
+        Err(_) => None,
+    };
+    let creds = {
+        let pid = crate::sched::current_pid();
+        crate::process::table_locked()
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.creds)
+            .unwrap_or(crate::security::Credentials::root())
+    };
+    // 与 check_access 同语义的 DAC 判定（含拒绝审计），但复用已解析 inode。
+    let check = |ino: &crate::inode::Inode, acc: crate::security::Access| -> Result<(), Errno> {
+        if crate::security::allows(creds, ino.uid, ino.gid, ino.mode, acc) {
+            Ok(())
+        } else {
+            crate::audit::record("access", abs, false, "EACCES");
+            Err(Errno::EACCES)
+        }
+    };
+    if ino.is_none() {
         if flags & O_CREAT != 0 && !backend.readonly() {
             super::check_parent_access(abs)?;
             backend.create(abs)?;
@@ -133,23 +158,25 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
             return Err(Errno::ENOENT);
         }
     } else {
+        let ino = ino.as_ref().unwrap();
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return Err(Errno::EEXIST);
         }
-        if backend.is_dir(abs) {
+        let is_dir = matches!(ino.kind, crate::inode::InodeKind::Directory);
+        if is_dir {
             if access == O_WRONLY || access == O_RDWR {
                 return Err(Errno::EISDIR);
             }
-            super::check_access(abs, crate::security::Access::Read)?;
-            super::check_access(abs, crate::security::Access::Execute)?;
+            check(ino, crate::security::Access::Read)?;
+            check(ino, crate::security::Access::Execute)?;
         }
         if flags & O_TRUNC != 0 && access != O_RDONLY {
-            super::check_access(abs, crate::security::Access::Write)?;
+            check(ino, crate::security::Access::Write)?;
         }
         if access != O_RDONLY {
-            super::check_access(abs, crate::security::Access::Write)?;
+            check(ino, crate::security::Access::Write)?;
         } else {
-            super::check_access(abs, crate::security::Access::Read)?;
+            check(ino, crate::security::Access::Read)?;
         }
     }
     if flags & O_TRUNC != 0 && access != O_RDONLY {
@@ -157,7 +184,11 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
         super::clear_priv_bits_on_write(abs);
     }
     let offset = if flags & O_APPEND != 0 {
-        backend.stat(abs).map(|s| s.size).unwrap_or(0)
+        match ino.as_ref() {
+            Some(i) => i.size,
+            // O_CREAT 新建：size 恒 0。
+            None => backend.stat(abs).map(|s| s.size).unwrap_or(0),
+        }
     } else {
         0
     };
@@ -176,8 +207,16 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     // the path on every read syscall.
     // 缓存 RedoxFS node id 供 mmap / read 快速路径使用。
     // 文件系统无关：经 FileSystem 的 node-id 接口解析，换文件系统只需换实现。
-    f.node_id = if backend == FsBackend::Redox && !backend.is_dir(abs) {
-        backend.resolve_node_id(abs)
+    // 已由单次 lookup 拿到 inode 时直接复用，不再二次 resolve。
+    let ino_is_dir = ino
+        .as_ref()
+        .map(|i| matches!(i.kind, crate::inode::InodeKind::Directory));
+    f.node_id = if backend == FsBackend::Redox && ino_is_dir != Some(true) {
+        match ino.as_ref() {
+            Some(i) if !matches!(i.kind, crate::inode::InodeKind::Directory) => i.ino,
+            // O_CREAT 新建路径：lookup 未命中，仍需解析一次。
+            _ => backend.resolve_node_id(abs),
+        }
     } else {
         0
     };

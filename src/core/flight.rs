@@ -8,8 +8,9 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// 事件槽数(每槽 3 字:seq, code, arg)。
-const SLOTS: usize = 341;
+/// 事件槽数(每槽 3 字:seq, code, arg)。341→4096:输入链路取证需要
+/// 在同一窗口里容纳启动事件 + 数百条原始 scancode(code 30)。
+const SLOTS: usize = 4096;
 
 #[no_mangle]
 pub static mut FLIGHT_RING: [[u64; 3]; SLOTS] = [[0; 3]; SLOTS];

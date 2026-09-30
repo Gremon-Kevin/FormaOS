@@ -493,6 +493,12 @@ impl FsBackend {
         FileSystem::exists(self, abs)
     }
 
+    /// 单次路径解析,返回完整 inode 元数据(供 open 等调用方复用,
+    /// 避免对同一路径反复 resolve)。
+    pub fn lookup(&self, abs: &str) -> Result<crate::inode::Inode, Errno> {
+        FileSystem::lookup(self, abs).map_err(Errno::from)
+    }
+
     pub fn stat(&self, abs: &str) -> Result<Stat, Errno> {
         FileSystem::lookup(self, abs).map(inode_to_stat).map_err(Errno::from)
     }

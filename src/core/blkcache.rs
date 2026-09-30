@@ -1,0 +1,629 @@
+//! blkcache — 块设备缓存 + 回写 + 块级 CoW 快照日志。
+//!
+//! 与文件系统完全解耦:只认 4 KiB 块号(分区相对),任何 FS 驱动经
+//! 此层访问块设备。上层:redoxfs 的 Disk trait 适配(FormaDisk);
+//! 下层:ahci/virtio_blk 物理读写(驱动内部含分区偏移)。
+//!
+//! 锁纪律:所有操作全程持有 CACHE 锁,物理 I/O 在锁内进行
+//! (锁序 CACHE → 设备,全内核一致,无死锁);单写者语义下无争用。
+#![allow(dead_code)]
+
+use crate::sync::SpinLock;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const BLOCK: usize = 4096;
+/// 槽数 8192 ≈ 33.5 MiB。此前 4096 槽在 ~500 块的工作集下撞槽频繁,
+/// 而撞槽逐出会触发全量脏块回写(QEMU AHCI 每 4K op ~1-4ms),是启动
+/// 期文件系统操作缓慢的主源之一。
+const CACHE_BLOCKS: usize = 8192; // ~33.5 MiB
+/// 脏块阈值:超过即回写最旧一半(避免无界积累)。
+const DIRTY_THRESHOLD: usize = 1024;
+const SB_MAGIC: u64 = 0x464F524D_534E5053;
+
+struct Entry {
+    number: u64,
+    data: [u8; BLOCK],
+    dirty: bool,
+    dseq: u64,
+}
+
+/// 简易 u64 集合(开放寻址,容量 2^pow2)。
+struct BSet {
+    keys: Vec<u64>,
+    used: Vec<bool>,
+    mask: usize,
+}
+
+impl BSet {
+    fn new(pow2: usize) -> Self {
+        let cap = 1usize << pow2;
+        let mut keys = Vec::new();
+        keys.resize(cap, 0);
+        let mut used = Vec::new();
+        used.resize(cap, false);
+        Self { keys, used, mask: cap - 1 }
+    }
+    fn slot(&self, v: u64) -> usize {
+        (v.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & self.mask
+    }
+    fn contains(&self, v: u64) -> bool {
+        let mut i = self.slot(v);
+        loop {
+            if !self.used[i] {
+                return false;
+            }
+            if self.keys[i] == v {
+                return true;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    fn insert(&mut self, v: u64) {
+        let mut i = self.slot(v);
+        loop {
+            if !self.used[i] {
+                self.used[i] = true;
+                self.keys[i] = v;
+                return;
+            }
+            if self.keys[i] == v {
+                return;
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+    fn clear(&mut self) {
+        for u in self.used.iter_mut() {
+            *u = false;
+        }
+    }
+}
+
+struct SnapMap {
+    /// 活跃快照 id(创建序)。
+    ids: Vec<u64>,
+    /// 对应已保存块集合。
+    sets: Vec<BSet>,
+}
+
+impl SnapMap {
+    fn add(&mut self, id: u64) {
+        self.ids.push(id);
+        self.sets.push(BSet::new(14));
+    }
+    fn remove(&mut self, id: u64) {
+        if let Some(i) = self.ids.iter().position(|&x| x == id) {
+            self.ids.remove(i);
+            self.sets.remove(i);
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    fn oldest(&self) -> Option<u64> {
+        self.ids.first().copied()
+    }
+    fn saved(&self, i: usize, block: u64) -> bool {
+        self.sets.get(i).map(|s| s.contains(block)).unwrap_or(true)
+    }
+    fn mark_saved(&mut self, i: usize, block: u64) {
+        if let Some(s) = self.sets.get_mut(i) {
+            s.insert(block);
+        }
+    }
+}
+
+struct LogState {
+    /// 日志区起始块(分区相对 4K 块号)。
+    start: u64,
+    /// 日志区总块数(含 1 块超级块)。
+    blocks: u64,
+    /// 记录容量(每记录 2 块:头 + 数据)。
+    cap: u64,
+    /// 下一条记录写入索引。
+    write_idx: u64,
+    next_snap_id: u64,
+}
+
+struct Cache {
+    slots: Vec<Option<Entry>>,
+    dcount: usize,
+    dseq: u64,
+    active: SnapMap,
+    log: LogState,
+    inited: bool,
+}
+
+static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
+    slots: Vec::new(),
+    dcount: 0,
+    dseq: 0,
+    active: SnapMap { ids: Vec::new(), sets: Vec::new() },
+    log: LogState { start: 0, blocks: 0, cap: 0, write_idx: 0, next_snap_id: 1 },
+    inited: false,
+});
+
+fn slot_of(number: u64) -> usize {
+    number.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize % CACHE_BLOCKS
+}
+
+// 诊断计数器:lookup 前后读 reset/read/miss,定位解析路径的物理 I/O。
+static DIAG_READS: AtomicU64 = AtomicU64::new(0);
+static DIAG_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// 诊断:清零块读计数。
+pub fn diag_reset() {
+    DIAG_READS.store(0, Ordering::Relaxed);
+    DIAG_MISSES.store(0, Ordering::Relaxed);
+}
+
+/// 诊断:(总块读, 缓存脱靶)。
+pub fn diag_read() -> (u64, u64) {
+    (DIAG_READS.load(Ordering::Relaxed), DIAG_MISSES.load(Ordering::Relaxed))
+}
+
+// 取证环:最近 64 次脱靶物理读的 (块号, 首 8 字节)。同一块出现两条不同
+// 首字节的记录 = 物理层(驱动/块号换算)间歇返回错误数据;环内一致而
+// 上层读错 = 缓存陈旧槽或元数据解析错。命中路径不进环(热路径)。
+struct DiagEntry {
+    block: u64,
+    head: u64,
+    valid: bool,
+}
+static DIAG_RING: SpinLock<[DiagEntry; 64]> = SpinLock::new([const { DiagEntry {
+    block: 0,
+    head: 0,
+    valid: false,
+} }; 64]);
+static DIAG_RING_IDX: AtomicU64 = AtomicU64::new(0);
+
+fn diag_ring_push(block: u64, data: &[u8; BLOCK]) {
+    let head = u64::from_le_bytes(data[0..8].try_into().unwrap_or([0; 8]));
+    let idx = DIAG_RING_IDX.fetch_add(1, Ordering::Relaxed) as usize % 64;
+    let mut ring = DIAG_RING.lock();
+    ring[idx] = DiagEntry { block, head, valid: true };
+}
+
+/// 诊断:转储取证环(串口),供大文件首读断言的失败现场调用。
+pub fn diag_ring_dump() {
+    let ring = DIAG_RING.lock();
+    let count = DIAG_RING_IDX.load(Ordering::Relaxed) as usize;
+    let start = count.saturating_sub(64);
+    for i in start..count {
+        let e = &ring[i % 64];
+        if e.valid {
+            crate::idt::serial_hex_line("[BLKDIAG] blk=", e.block);
+            crate::idt::serial_hex_line("[BLKDIAG] head=", e.head);
+        }
+    }
+}
+
+/// 物理读(绕过缓存,分区相对块号)。
+fn phys_read(block: u64, buf: &mut [u8]) -> bool {
+    let sectors = (buf.len() / 512) as u8;
+    let lba = block * 8;
+    let ok = if crate::virtio_blk::present() {
+        crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
+    } else {
+        crate::ahci::read_sectors(lba, sectors, buf).is_ok()
+    };
+    if !ok {
+        phys_fail_diag(false, block, sectors);
+    }
+    ok
+}
+
+/// 物理写(绕过缓存)。
+fn phys_write(block: u64, buf: &[u8]) -> bool {
+    let sectors = (buf.len() / 512) as u8;
+    let lba = block * 8;
+    let ok = if crate::virtio_blk::present() {
+        crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
+    } else {
+        crate::ahci::write_sectors(lba, sectors, buf).is_ok()
+    };
+    if !ok {
+        phys_fail_diag(true, block, sectors);
+    }
+    ok
+}
+
+/// 物理 I/O 失败诊断:仅前 8 次打串口,防刷屏。
+fn phys_fail_diag(write: bool, block: u64, sectors: u8) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        crate::idt::serial_line(if write { "[BLK] phys_write FAIL" } else { "[BLK] phys_read FAIL" });
+        crate::idt::serial_hex_line("[BLK] block=", block);
+        crate::idt::serial_hex_line("[BLK] sectors=", sectors as u64);
+    }
+}
+
+/// 超级块最多内联的活跃快照 id 数(超出则退回日志扫描)。
+const SB_MAX_IDS: usize = 64;
+
+/// 持锁写超级块(内联活跃快照 id 列表,挂载时免 O(记录数) 日志扫描)。
+fn persist_sb_locked(c: &mut Cache) {
+    let mut sb = [0u8; BLOCK];
+    sb[0..8].copy_from_slice(&SB_MAGIC.to_le_bytes());
+    sb[8..16].copy_from_slice(&c.log.write_idx.to_le_bytes());
+    sb[16..24].copy_from_slice(&c.log.cap.to_le_bytes());
+    sb[24..32].copy_from_slice(&c.log.next_snap_id.to_le_bytes());
+    let ids = &c.active.ids;
+    let n = ids.len().min(SB_MAX_IDS);
+    sb[32..36].copy_from_slice(&(n as u32).to_le_bytes());
+    for (i, id) in ids.iter().take(n).enumerate() {
+        sb[40 + i * 8..48 + i * 8].copy_from_slice(&id.to_le_bytes());
+    }
+    phys_write(c.log.start, &sb);
+}
+
+/// 初始化(挂载时调用一次):total = 分区总 4K 块数,log_blocks = 尾部日志区块数。
+pub fn init(fs_total_blocks: u64, log_blocks: u64) {
+    let mut c = CACHE.lock();
+    if c.slots.is_empty() {
+        c.slots.resize_with(CACHE_BLOCKS, || None);
+    }
+    // 日志区在 FS extent 之上的尾区(mk 脚本已把 redoxfs extent 缩去日志大小)。
+    c.log = LogState {
+        start: fs_total_blocks,
+        blocks: log_blocks,
+        cap: (log_blocks - 1) / 2,
+        write_idx: 0,
+        next_snap_id: 1,
+    };
+    c.inited = true;
+    crate::flight::trace(15, c.log.start);
+    // 恢复持久化状态:读超级块,重建活跃快照集合(跨重启有效)。
+    // remount 重入:先清空上一世代的活跃快照,防 id/集合重复。
+    c.active = SnapMap { ids: Vec::new(), sets: Vec::new() };
+    let mut sb = [0u8; BLOCK];
+    if phys_read(c.log.start, &mut sb) && u64::from_le_bytes(sb[0..8].try_into().unwrap()) == SB_MAGIC
+    {
+        let wi = u64::from_le_bytes(sb[8..16].try_into().unwrap());
+        let nid = u64::from_le_bytes(sb[24..32].try_into().unwrap());
+        if wi <= c.log.cap {
+            c.log.write_idx = wi;
+            c.log.next_snap_id = nid;
+            // 优先读超级块内联 id 列表(新格式);否则退回逐条扫日志
+            // (旧格式/超容量)。逐条扫描是 O(记录数) 次物理读,随使用
+            // 线性膨胀,是挂载路径的可观启动开销。
+            let id_count = u32::from_le_bytes(sb[32..36].try_into().unwrap()) as usize;
+            let mut ids: Vec<u64> = Vec::new();
+            if id_count > 0 && id_count <= SB_MAX_IDS {
+                for i in 0..id_count {
+                    let id = u64::from_le_bytes(sb[40 + i * 8..48 + i * 8].try_into().unwrap());
+                    if id != 0 {
+                        ids.push(id);
+                    }
+                }
+            } else {
+                // 有效记录数 = write_idx(记录只追加不回收);sb[16..24] 存的是 cap,
+                // 旧代码误当记录数扫描全部槽位,把未写槽位的 sid=0 当幽灵快照收进 active。
+                for r in 0..wi {
+                    let rb = c.log.start + 1 + r * 2;
+                    let mut hdr = [0u8; BLOCK];
+                    if !phys_read(rb, &mut hdr) {
+                        break;
+                    }
+                    let sid = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+                    if sid != 0 && !ids.contains(&sid) {
+                        ids.push(sid);
+                    }
+                }
+            }
+            for id in ids {
+                c.active.add(id);
+            }
+        }
+    }
+}
+
+/// 持锁追加一条日志记录(写穿)。
+fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]) -> bool {
+    crate::flight::trace(11, block);
+    let rb = c.log.start + 1 + c.log.write_idx * 2;
+    let mut hdr = [0u8; BLOCK];
+    hdr[0..8].copy_from_slice(&snap_id.to_le_bytes());
+    hdr[8..16].copy_from_slice(&block.to_le_bytes());
+    if !phys_write(rb, &hdr) {
+        return false;
+    }
+    if !phys_write(rb + 1, data) {
+        return false;
+    }
+    c.log.write_idx += 1;
+    persist_sb_locked(c);
+    true
+}
+
+/// 读(块号 = 分区相对 4K 块;buf 长度须为 4K 倍数)。
+pub fn read_at(block: u64, buffer: &mut [u8]) -> Result<(), ()> {
+    if buffer.is_empty() || buffer.len() % BLOCK != 0 {
+        return Err(());
+    }
+    let mut c = CACHE.lock();
+    if !c.inited {
+        return if phys_read(block, buffer) { Ok(()) } else { Err(()) };
+    }
+    let nblocks = buffer.len() / BLOCK;
+    DIAG_READS.fetch_add(nblocks as u64, Ordering::Relaxed);
+    for i in 0..nblocks {
+        let number = block + i as u64;
+        let slot = slot_of(number);
+        match c.slots[slot].as_ref() {
+            Some(e) if e.number == number => {
+                buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&e.data);
+            }
+            _ => {
+                DIAG_MISSES.fetch_add(1, Ordering::Relaxed);
+                // 撞槽的脏块逐出 = 潜在乱序落盘(若它是 redoxfs header 块,
+                // 其数据块还脏着 → 磁盘世代超前于数据 → 元数据永久不一致)。
+                // 逐出前按 dseq 序回写 ≤ 被逐块 dseq 的前缀——被逐块的依赖
+                // 方写入更晚仍在缓存,前缀即保序,且免去全量回写的放大。
+                if let Some(e) = c.slots[slot].as_ref() {
+                    if e.dirty {
+                        let d = e.dseq;
+                        writeback_locked_inner(&mut c, false, Some(d))?;
+                    }
+                }
+                let mut data = [0u8; BLOCK];
+                if !phys_read(number, &mut data) {
+                    return Err(());
+                }
+                diag_ring_push(number, &data);
+                buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&data);
+                c.slots[slot] = Some(Entry { number, data, dirty: false, dseq: 0 });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 写(写回:标脏;快照 CoW 先行)。
+pub fn write_at(block: u64, buffer: &[u8]) -> Result<(), ()> {
+    if buffer.is_empty() || buffer.len() % BLOCK != 0 {
+        return Err(());
+    }
+    let mut c = CACHE.lock();
+    if !c.inited {
+        return if phys_write(block, buffer) { Ok(()) } else { Err(()) };
+    }
+    let nblocks = buffer.len() / BLOCK;
+    for i in 0..nblocks {
+        let number = block + i as u64;
+        let slot = slot_of(number);
+        let cached = matches!(c.slots[slot].as_ref(), Some(e) if e.number == number);
+        // CoW:为每个未保存该块的活跃快照追加日志记录(同步落盘)。
+        if !c.active.is_empty() {
+            let cur: [u8; BLOCK] = if cached {
+                c.slots[slot].as_ref().unwrap().data
+            } else {
+                let mut old = [0u8; BLOCK];
+                if !phys_read(number, &mut old) {
+                    return Err(());
+                }
+                old
+            };
+            let mut s = 0usize;
+            let mut appended: u64 = 0;
+            while s < c.active.ids.len() {
+                if c.active.saved(s, number) {
+                    s += 1;
+                    continue;
+                }
+                let sid = c.active.ids[s];
+                if !log_append_locked(&mut c, sid, number, &cur) {
+                    // 日志满:逐出最旧活跃快照后重试。
+                    crate::flight::trace(16, sid);
+                    let evict = c.active.oldest();
+                    match evict {
+                        Some(id) => c.active.remove(id),
+                        None => return Err(()),
+                    };
+                    continue;
+                }
+                c.active.mark_saved(s, number);
+                appended += 1;
+                s += 1;
+            }
+            // 诊断:active 非空却零追加 = 该写完全绕过快照保护。
+            if appended == 0 {
+                crate::flight::trace(12, number);
+            }
+        } else {
+            crate::flight::trace(13, number);
+        }
+        // 写穿:同步落盘后仅作读缓存(标 clean)。
+        //
+        // 为什么必须写穿:redoxfs 的 BlockPtr 带内容哈希,崩溃一致性要求
+        // "磁盘状态 = 调用序的严格前缀"。写回缓存下 kill 的边界可能落在
+        // 「事务 N 的头已落盘、事务 N+1 对同一地址的复用写也已落盘、而
+        // 事务 N+1 自己的头未落盘」——回退到头 N 时块内容已被 clobber,
+        // 哈希断裂 → 永久无法挂载(实测复现)。写穿后每次 kill 丢的只是
+        // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
+        c.dseq += 1;
+        let dseq = c.dseq;
+        if !phys_write(number, buffer) {
+            return Err(());
+        }
+        let mut was_dirty = false;
+        // NLL:match 内已结束对 was_dirty 的判定,借用于 match 后释放
+        match c.slots[slot].as_mut() {
+            Some(e) if e.number == number => {
+                e.data[0..buffer.len()].copy_from_slice(buffer);
+                if e.dirty {
+                    e.dirty = false;
+                    was_dirty = true;
+                }
+                e.dseq = dseq;
+            }
+            _ => {
+                // 撞槽:旧内容已同步落盘(写穿语义),直接替换槽位即可。
+                let mut data = [0u8; BLOCK];
+                data[..buffer.len()].copy_from_slice(buffer);
+                c.slots[slot] = Some(Entry { number, data, dirty: false, dseq });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 持锁回写脏块(保持 dseq 序);all=true 全部,false = 最旧一半。
+/// max_dseq = Some(d) 时只回写 dseq ≤ d 的前缀。
+///
+/// 前缀语义保序:被逐块的依赖方(指向它的头/树块)写入更晚、dseq 更大,
+/// 落盘序与事务提交序一致,不会出现"头在盘、数据不在盘"的窗口。
+fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Result<(), ()> {
+    let mut list: Vec<(u64, usize)> = Vec::new();
+    for (i, e) in c.slots.iter().enumerate() {
+        if let Some(e) = e {
+            if e.dirty && max_dseq.map(|d| e.dseq <= d).unwrap_or(true) {
+                list.push((e.dseq, i));
+            }
+        }
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    list.sort_by_key(|x| x.0);
+    // 前缀模式(max_dseq)必须冲完整个前缀:被逐块自身 dseq=max,若按
+    // 半量截断它可能未被冲就替换槽位 = 脏块静默丢弃。
+    let take = if all || max_dseq.is_some() || list.len() <= DIRTY_THRESHOLD {
+        list.len()
+    } else {
+        list.len() / 2
+    };
+    for k in 0..take {
+        let (_, si) = list[k];
+        let data = c.slots[si].as_ref().unwrap().data;
+        let number = c.slots[si].as_ref().unwrap().number;
+        if !phys_write(number, &data) {
+            return Err(());
+        }
+        if let Some(e) = c.slots[si].as_mut() {
+            if e.number == number && e.dirty {
+                e.dirty = false;
+                c.dcount -= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn writeback_locked(c: &mut Cache, all: bool) -> Result<(), ()> {
+    writeback_locked_inner(c, all, None)
+}
+
+/// flush:全部脏块按序回写 + 设备 FLUSH。
+pub fn flush() -> Result<(), ()> {
+    let mut c = CACHE.lock();
+    writeback_locked(&mut c, true)?;
+    drop(c);
+    if crate::virtio_blk::present() {
+        crate::virtio_blk::flush_cache()
+    } else {
+        crate::ahci::flush_cache()
+    }
+}
+
+/// 快照创建(强制 flush 后注册)。返回快照 id。
+pub fn snap_create() -> Result<u64, ()> {
+    let mut c = CACHE.lock();
+    if !c.inited {
+        return Err(());
+    }
+    writeback_locked(&mut c, true)?;
+    let id = c.log.next_snap_id;
+    if c.log.write_idx >= c.log.cap {
+        return Err(()); // 日志满
+    }
+    c.log.next_snap_id += 1;
+    c.active.add(id);
+    persist_sb_locked(&mut c);
+    Ok(id)
+}
+
+/// 快照删除(空间不回收,仅失效)。
+pub fn snap_delete(id: u64) -> Result<(), ()> {
+    let mut c = CACHE.lock();
+    c.active.remove(id);
+    persist_sb_locked(&mut c);
+    Ok(())
+}
+
+/// 快照列表。
+pub fn snap_list() -> Vec<u64> {
+    let c = CACHE.lock();
+    c.active.ids.clone()
+}
+
+/// 快照恢复:受影响块按日志回写磁盘,缓存同步;调用方(syscall 层)
+/// 随后必须重挂载文件系统(内存世代/分配器状态作废)。
+pub fn snap_restore(id: u64) -> Result<(), ()> {
+    let mut c = CACHE.lock();
+    if !c.inited {
+        return Err(());
+    }
+    let (start, cap) = (c.log.start, c.log.cap);
+    // 扫描全部记录,按块收集最早的 snap_id ≥ id 的记录。
+    let mut picked: Vec<(u64, u64, [u8; BLOCK])> = Vec::new();
+    for r in 0..cap {
+        let rb = start + 1 + r * 2;
+        let mut hdr = [0u8; BLOCK];
+        if !phys_read(rb, &mut hdr) {
+            return Err(());
+        }
+        let sid = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let blk = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if sid < id {
+            continue;
+        }
+        let mut data = [0u8; BLOCK];
+        if !phys_read(rb + 1, &mut data) {
+            return Err(());
+        }
+        match picked.iter().position(|x| x.1 == blk) {
+            None => picked.push((sid, blk, data)),
+            Some(pi) if picked[pi].0 > sid => {
+                picked[pi].0 = sid;
+                picked[pi].2 = data;
+            }
+            _ => {}
+        }
+    }
+    crate::flight::trace(9, picked.len() as u64);
+    // 回滚必须写穿:每个拾取块都直接落盘 + 同步缓存(清脏)。
+    // 只改缓存不够——干净块被撞槽逐出时直接丢弃(逐出仅回写脏块),
+    // 磁盘上的快照后内容会静默复活。
+    for (sid, blk, data) in &picked {
+        crate::flight::trace(10, ((*sid as u64) << 32) | (*blk & 0xFFFFFFFF));
+        if !phys_write(*blk, data) {
+            return Err(());
+        }
+        let slot = slot_of(*blk);
+        let mut applied = false;
+        if let Some(e) = c.slots[slot].as_mut() {
+            if e.number == *blk {
+                e.data.copy_from_slice(data);
+                if e.dirty {
+                    e.dirty = false;
+                    c.dcount -= 1;
+                }
+                applied = true;
+            }
+        }
+        if !applied {
+            crate::flight::trace(14, *blk);
+        }
+    }
+    writeback_locked(&mut c, true)?;
+    drop(c);
+    // 回滚落盘后清设备写缓存,保证 restore 对后续读/重启可见。
+    if crate::virtio_blk::present() {
+        crate::virtio_blk::flush_cache()
+    } else {
+        crate::ahci::flush_cache()
+    }
+}
