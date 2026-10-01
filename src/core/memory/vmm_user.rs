@@ -276,7 +276,7 @@ pub fn lazy_alloc_user_page(
                     }
                     Err(existing) => {
                         if crate::pmm::dec_refcount(fresh) == 0 {
-                            unsafe { free_frame(fresh) };
+                            free_frame(fresh)
                         }
                         crate::pmm::inc_refcount(existing);
                         existing
@@ -321,14 +321,14 @@ pub fn lazy_alloc_user_page(
                 // 从 VMA 取可写/可执行属性，传给 swap_in 恢复页时设 PTE 标志。
                 let (writable, exec) = (vma.writable(), vma.prot & VMA_EXEC != 0);
                 if crate::pmm::dec_refcount(frame) == 0 {
-                    unsafe { free_frame(frame) };
+                    free_frame(frame)
                 }
                 return super::swap_in(pd, virt, e, writable, exec);
             }
             if *pte & PTE_PRESENT != 0 {
                 if crate::pmm::dec_refcount(frame) == 0 {
                 // 已映射：释放本路径分配的新帧（避免重复占用），返回 true。
-                    unsafe { free_frame(frame) };
+                    free_frame(frame)
                 }
                 return true;
             }
@@ -350,7 +350,7 @@ flags |= PTE_SHM;
     };
     if !ok {
         if crate::pmm::dec_refcount(frame) == 0 {
-            unsafe { free_frame(frame) };
+            free_frame(frame)
         }
         return false;
     }

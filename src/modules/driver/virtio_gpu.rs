@@ -2250,7 +2250,7 @@ fn try_enable_msix(ctrl: &mut Controller, bus: u8, dev: u8, fun: u8) -> bool {
     let vectors = [MSIX_VECTOR_CTRL, MSIX_VECTOR_CURSOR, MSIX_VECTOR_CONFIG];
     // Deliver to this CPU's LAPIC (physical destination mode) using its boot
     // APIC id, rather than a hardcoded destination 0.
-    let apic_id = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u32;
+    let apic_id = core::arch::x86_64::__cpuid(1).ebx >> 24;
     let msi_addr = 0xFEE0_0000u32 | (apic_id << 12);
     unsafe {
         let base = table_va as *mut u32;

@@ -171,13 +171,26 @@ pub fn init() {
     do_route(10, 42, false, true);
     do_route(11, 43, false, true);
 
-    // 3) 8259 全屏蔽，中断只走 IOAPIC??
-mask_all_pic();
+    // 3) 键盘(IRQ1)回退到 8259 直连:实测 IOAPIC/LAPIC 路径在长 IF 关窗
+    //    (大进程 exec/exit)下会整段丢边沿(QEMU PS/2 队列溢出),而 8259
+    //    IRR 会锁存边沿、sti 后补交付(延迟但不丢)。屏蔽 IOAPIC GSI1
+    //    防双投递,IMR 放行 IRQ1。
+    mask_gsi(1);
+
+    // 4) 8259 掩码:放行 IRQ0(PIT) 与 IRQ1(键盘),其余全屏蔽(中断只走 IOAPIC)。
+    {
+        use crate::io::{io_wait, outb};
+        unsafe {
+            outb(0x21, 0xFC);
+            io_wait();
+            outb(0xA1, 0xFF);
+        }
+    }
 
     if routed_ok {
         crate::dmesg::log(
             crate::dmesg::LOG_INFO,
-            "ioapic: legacy IRQs routed, 8259 masked",
+            "ioapic: legacy IRQs routed; keyboard on 8259, rest via IOAPIC",
         );
     }
 }

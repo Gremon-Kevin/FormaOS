@@ -1015,7 +1015,7 @@ pub(super) fn shared_file_cache_writeback_scan() {
 
 pub(super) fn sys_getenv(key_ptr: u64, out_ptr: u64, out_len: u32) -> i32 {
     let mut kbuf = [0u8; 64];
-    let klen = match unsafe { copy_user_str(key_ptr, &mut kbuf) } {
+    let klen = match copy_user_str(key_ptr, &mut kbuf) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1048,29 +1048,27 @@ pub(super) fn sys_getenv(key_ptr: u64, out_ptr: u64, out_len: u32) -> i32 {
         }
     };
     if klen == 0 {
-        unsafe {
-            if copy_to_user(out_ptr, &tmp[..n]).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_to_user(out_ptr, &tmp[..n]).is_err() {
+            return EFAULT;
         }
         return n as i32;
     }
-    unsafe {
-        if copy_to_user(out_ptr, &tmp[..n + 1]).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(out_ptr, &tmp[..n + 1]).is_err() {
+        return EFAULT;
     }
     n as i32
 }
 
 pub(super) fn sys_setenv(key_ptr: u64, val_ptr: u64) -> i32 {
     let mut kbuf = [0u8; 64];
-    let klen = match unsafe { copy_user_str(key_ptr, &mut kbuf) } {
+    let klen = match copy_user_str(key_ptr, &mut kbuf) {
         Ok(n) => n,
         Err(e) => return e,
     };
     let mut vbuf = [0u8; 128];
-    let vlen = match unsafe { copy_user_str(val_ptr, &mut vbuf) } {
+    let vlen = match copy_user_str(val_ptr, &mut vbuf) {
         Ok(n) => n,
         Err(e) => return e,
     };
@@ -1088,7 +1086,7 @@ pub(super) fn sys_setenv(key_ptr: u64, val_ptr: u64) -> i32 {
 
 pub(super) fn sys_unsetenv(key_ptr: u64) -> i32 {
     let mut kbuf = [0u8; 64];
-    let klen = match unsafe { copy_user_str(key_ptr, &mut kbuf) } {
+    let klen = match copy_user_str(key_ptr, &mut kbuf) {
         Ok(n) => n,
         Err(e) => return e,
     };

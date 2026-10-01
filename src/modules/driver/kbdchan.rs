@@ -40,7 +40,7 @@ pub fn init() {
         Ok(()) => frame,
         Err(existing) => {
             if crate::pmm::dec_refcount(frame) == 0 {
-                unsafe { crate::pmm::free_frames(frame, 1) };
+                crate::pmm::free_frames(frame, 1)
             }
             crate::pmm::inc_refcount(existing);
             existing
@@ -85,6 +85,59 @@ pub fn push(sc: u8) {
         core::ptr::write_volatile(buf.add((tail & (KBD_BUF_SIZE as u32 - 1)) as usize), sc);
         core::ptr::write_volatile(header(ptr).add(1) as *mut u32, next);
         // ??tail 必须在数据之后可见（Release 语义 ?x86 TSO 保证 ?
+    }
+}
+
+/// 时钟 tick 里的键盘兜底轮询:IRQ1 边沿在长 IF 关窗(进程退出/装载的
+/// cli 区间)可能被吞,8042 输出缓冲挂着字节无人取。此处循环排空全部
+/// 待读字节(硬件队列顺序=注入顺序,顺序天然保序),保证键盘不丢键。
+/// 正常路径 IRQ1 已取走字节,OBF=0,本函数零开销;一旦命中即为
+/// 中断丢失的实证(节流打点)。IRQ1 侧配合:入口先查 OBF,空则直接
+/// EOI 返回,避免与本函数抢字节。
+pub fn tick_drain() {
+    static DRAINED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const STAT_PORT: u16 = 0x64;
+    const DATA_PORT: u16 = 0x60;
+    unsafe {
+        let status = crate::io::inb(STAT_PORT);
+        if status & 1 == 0 {
+            return; // OBF=0:无待读字节
+        }
+        // 遥测只进飞行环(code43),严禁串口打印——控制台打印会混入
+        // shell 回显,污染行内容(曾致测试断言被自己的诊断输出破坏)。
+        let n = DRAINED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n == 0 {
+            // 首次兜底即转储 8259 状态:IMR(0x21)/IRR/ISR(OCW3 轮询读)。
+            // 判定 IRQ1 是被屏蔽(IMR bit1=1)、卡在 ISR(EOI 丢失)还是
+            // IRR 有挂起未交付。
+            
+            let imr = crate::io::inb(0x21);
+            crate::io::outb(0x20, 0x0a); // OCW3: read IRR
+            let irr = crate::io::inb(0x20);
+            crate::io::outb(0x20, 0x0b); // OCW3: read ISR
+            let isr = crate::io::inb(0x20);
+            crate::idt::serial_line("[KBD] first fallback, PIC state:");
+            crate::idt::serial_hex_line("[KBD] IMR=", imr as u64);
+            crate::idt::serial_hex_line("[KBD] IRR=", irr as u64);
+            crate::idt::serial_hex_line("[KBD] ISR=", isr as u64);
+        }
+        let _ = n;
+        // 排空所有待读字节(硬件输出缓冲逐字节就绪,读到 OBF=0 为止)。
+        loop {
+            let st = crate::io::inb(STAT_PORT);
+            if st & 1 == 0 {
+                break;
+            }
+            let sc = crate::io::inb(DATA_PORT);
+            crate::flight::trace(43, sc as u64);
+            if st & 0x20 != 0 {
+                // OBF 字节来自鼠标(aux=1):键盘链路不消费,丢弃防止
+                // 队列被鼠标包塞满。本配置无鼠标中断,只能在此丢弃。
+                continue;
+            }
+            push(sc);
+            crate::syscall::wake_stdin_readers();
+        }
     }
 }
 

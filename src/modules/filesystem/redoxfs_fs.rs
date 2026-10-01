@@ -839,7 +839,7 @@ impl VfsFileSystem for RedoxFs {
         let mut guard = REDOX.lock();
         let fs = guard.as_mut().ok_or(FsError::Io)?;
 
-        let disk_size = unsafe { fs.disk.size() }.map_err(|_| FsError::Io)?;
+        let disk_size = fs.disk.size();
         let old_size = fs.header.size();
         let old_blocks = old_size / redoxfs::BLOCK_SIZE;
         let new_blocks = new_size / redoxfs::BLOCK_SIZE;

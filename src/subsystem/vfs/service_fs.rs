@@ -79,7 +79,7 @@ fn channel_base(which: usize) -> Option<*mut u8> {
     // 必须用高端物理映射：rpc 在用户进程页表上下文执行，phys_win 的低
     // 1 GiB identity 快捷在当前 CR3 下不可用（会写到用户页表无映射的
     // 低地址，被 #PF 兜底成错误匿名页），devmgr/sysmgr 侧读不到请求。
-    Some(unsafe { vmm::phys_win_high(phys) })
+    Some(vmm::phys_win_high(phys))
 }
 
 pub use forma_abi::ipc::SvcStat;

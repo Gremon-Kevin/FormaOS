@@ -1,10 +1,20 @@
-# FormaOS: all source text files are UTF-8 with CRLF line endings
-* text=auto eol=crlf
+# 换行符统一:仓库内一律 LF,工作区由 core.autocrlf 决定。
+* text=auto
+*.rs text eol=lf
+*.js text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.ld text eol=lf
+*.S text eol=lf
 
-# Binary / generated artifacts (never text-normalized)
+# 二进制
+*.png binary
+*.jpg binary
+*.ico binary
+*.efi binary
+*.elf binary
 *.img binary
-*.bin binary
-*.zip binary
-*.iso binary
-*.exe binary
-*.dll binary
+*.pem binary

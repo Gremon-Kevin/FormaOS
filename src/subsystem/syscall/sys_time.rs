@@ -28,10 +28,9 @@ pub(super) fn sys_clock_gettime(clock_id: u32, tp_ptr: u64) -> i32 {
     let mut raw = [0u8; 16];
     raw[0..8].copy_from_slice(&ts[0].to_le_bytes());
     raw[8..16].copy_from_slice(&ts[1].to_le_bytes());
-    unsafe {
-        if copy_to_user(tp_ptr, &raw).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(tp_ptr, &raw).is_err() {
+        return EFAULT;
     }
     0
 }
@@ -41,10 +40,9 @@ pub(super) fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> i32 {
         return EFAULT;
     }
     let mut raw = [0u8; 16];
-    unsafe {
-        if copy_from_user(req_ptr, &mut raw).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_from_user(req_ptr, &mut raw).is_err() {
+        return EFAULT;
     }
     let sec = i64::from_le_bytes([
         raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -79,10 +77,9 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
         return EFAULT;
     }
     let mut raw = [0u8; 16];
-    unsafe {
-        if copy_from_user(req_ptr, &mut raw).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_from_user(req_ptr, &mut raw).is_err() {
+        return EFAULT;
     }
     let sec = i64::from_le_bytes([
         raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -128,10 +125,9 @@ pub(super) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
             return EFAULT;
         }
         let zero = [0u8; 16];
-        unsafe {
-            if copy_to_user(rem_ptr, &zero).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_to_user(rem_ptr, &zero).is_err() {
+            return EFAULT;
         }
     }
     0
@@ -208,7 +204,7 @@ pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u6
         ob[8..16].copy_from_slice(&((old.0 % 1_000_000_000) as i64).to_ne_bytes());
         ob[16..24].copy_from_slice(&((old.1 / 1_000_000_000) as i64).to_ne_bytes());
         ob[24..32].copy_from_slice(&((old.1 % 1_000_000_000) as i64).to_ne_bytes());
-        if unsafe { copy_to_user(old_ptr, &ob) }.is_err() {
+        if copy_to_user(old_ptr, &ob).is_err() {
             return EFAULT;
         }
     }
@@ -235,7 +231,7 @@ pub(super) fn sys_timerfd_gettime(fd: u32, curr_ptr: u64) -> i32 {
     ob[8..16].copy_from_slice(&((interval % 1_000_000_000) as i64).to_ne_bytes());
     ob[16..24].copy_from_slice(&((remaining / 1_000_000_000) as i64).to_ne_bytes());
     ob[24..32].copy_from_slice(&((remaining % 1_000_000_000) as i64).to_ne_bytes());
-    if unsafe { copy_to_user(curr_ptr, &ob) }.is_err() {
+    if copy_to_user(curr_ptr, &ob).is_err() {
         return EFAULT;
     }
     0

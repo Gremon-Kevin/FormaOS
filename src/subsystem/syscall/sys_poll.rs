@@ -173,10 +173,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             for (i, v) in ws.iter().enumerate() {
                 raw[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
             }
-            unsafe {
-                if copy_to_user(arg_ptr, &raw).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(arg_ptr, &raw).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -190,10 +189,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 None => return ENOTTY,
             };
             let mut raw = [0u8; 8];
-            unsafe {
-                if copy_from_user(arg_ptr, &mut raw).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_from_user(arg_ptr, &mut raw).is_err() {
+                return EFAULT;
             }
             let mut ws = [0u16; 4];
             for i in 0..4 {
@@ -214,10 +212,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 None => return ENOTTY,
             };
             let pid = crate::pty::pty_get_fg_pid(idx);
-            unsafe {
-                if copy_to_user(arg_ptr, &(pid as i32).to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(arg_ptr, &(pid as i32).to_le_bytes()).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -231,10 +228,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 None => return ENOTTY,
             };
             let t = crate::pty::pty_get_termios(idx).unwrap_or_else(crate::pty::Termios::default_console);
-            unsafe {
-                if copy_to_user(arg_ptr, &raw_termios_bytes(&t)).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(arg_ptr, &raw_termios_bytes(&t)).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -248,10 +244,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 None => return ENOTTY,
             };
             let mut raw = [0u8; 60];
-            unsafe {
-                if copy_from_user(arg_ptr, &mut raw).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_from_user(arg_ptr, &mut raw).is_err() {
+                return EFAULT;
             }
             let t = termios_from_raw(&raw);
             if !crate::pty::pty_set_termios(idx, &t) {
@@ -271,10 +266,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 process::CapObject::PtySlave(idx) => crate::pty::pty_slave_available(idx as usize),
                 _ => 0,
             } as u32;
-            unsafe {
-                if copy_to_user(arg_ptr, &available.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(arg_ptr, &available.to_le_bytes()).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -289,10 +283,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 process::CapObject::PtySlave(i) => i as u32,
                 _ => return ENOTTY,
             };
-            unsafe {
-                if copy_to_user(arg_ptr, &idx.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(arg_ptr, &idx.to_le_bytes()).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -307,10 +300,9 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
                 _ => return ENOTTY,
             };
             let mut raw = [0u8; 4];
-            unsafe {
-                if copy_from_user(arg_ptr, &mut raw).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_from_user(arg_ptr, &mut raw).is_err() {
+                return EFAULT;
             }
             let locked = i32::from_le_bytes(raw) != 0;
             let ok = if locked {
@@ -350,10 +342,9 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         let mut ready = 0i32;
         let mut raw = [[0u8; 8]; 32];
         for i in 0..count {
-            unsafe {
-                if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
+                return EFAULT;
             }
             let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
             let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
@@ -365,10 +356,9 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         }
         if ready != 0 || timeout_ms == 0 || deadline.map_or(false, |d| crate::time::now_ns() >= d) {
             for i in 0..count {
-                unsafe {
-                    if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
-                        return EFAULT;
-                    }
+                
+                if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
+                    return EFAULT;
                 }
             }
             return ready;
@@ -425,10 +415,9 @@ pub(super) fn sys_select(
     let mut timeout_ns = None;
     if timeout_ptr != 0 {
         let mut raw = [0u8; 16];
-        unsafe {
-            if copy_from_user(timeout_ptr, &mut raw).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_from_user(timeout_ptr, &mut raw).is_err() {
+            return EFAULT;
         }
         let sec = i64::from_le_bytes([
             raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
@@ -450,10 +439,9 @@ pub(super) fn sys_select(
         0
     } else {
         let mut b = [0u8; 8];
-        unsafe {
-            if copy_from_user(read_ptr, &mut b).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_from_user(read_ptr, &mut b).is_err() {
+            return EFAULT;
         }
         u64::from_le_bytes(b)
     };
@@ -461,10 +449,9 @@ pub(super) fn sys_select(
         0
     } else {
         let mut b = [0u8; 8];
-        unsafe {
-            if copy_from_user(write_ptr, &mut b).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_from_user(write_ptr, &mut b).is_err() {
+            return EFAULT;
         }
         u64::from_le_bytes(b)
     };
@@ -472,10 +459,9 @@ pub(super) fn sys_select(
         0
     } else {
         let mut b = [0u8; 8];
-        unsafe {
-            if copy_from_user(except_ptr, &mut b).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_from_user(except_ptr, &mut b).is_err() {
+            return EFAULT;
         }
         u64::from_le_bytes(b)
     };
@@ -511,10 +497,9 @@ pub(super) fn sys_select(
         if ready != 0 || timeout_ns == Some(0) || expired {
             for (ptr, mask) in [(read_ptr, rr), (write_ptr, ww), (except_ptr, xx)] {
                 if ptr != 0 {
-                    unsafe {
-                        if copy_to_user(ptr, &mask.to_le_bytes()).is_err() {
-                            return EFAULT;
-                        }
+                    
+                    if copy_to_user(ptr, &mask.to_le_bytes()).is_err() {
+                        return EFAULT;
                     }
                 }
             }

@@ -188,16 +188,14 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         },
     );
 
-    unsafe {
-        if copy_to_user(pipefd_ptr, &(rfd as i32).to_le_bytes()).is_err()
-            || copy_to_user(pipefd_ptr + 4, &(wfd as i32).to_le_bytes()).is_err()
-        {
-            set_fd_entry(slot, rfd, CapEntry::free());
-            set_fd_entry(slot, wfd, CapEntry::free());
-            ipc_port::port_close_recv(idx as u32);
-            ipc_port::port_close_send(idx as u32);
-            return EFAULT;
-        }
+    if copy_to_user(pipefd_ptr, &(rfd as i32).to_le_bytes()).is_err()
+        || copy_to_user(pipefd_ptr + 4, &(wfd as i32).to_le_bytes()).is_err()
+    {
+        set_fd_entry(slot, rfd, CapEntry::free());
+        set_fd_entry(slot, wfd, CapEntry::free());
+        ipc_port::port_close_recv(idx as u32);
+        ipc_port::port_close_send(idx as u32);
+        return EFAULT;
     }
     0
 }

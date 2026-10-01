@@ -565,7 +565,7 @@ pub fn shared_file_frame_release(node: u64, page: u64) {
         let frame = slot.frame;
         slot.in_use = false;
         if crate::pmm::dec_refcount(frame) == 0 {
-            unsafe { crate::pmm::free_frame(frame) };
+            crate::pmm::free_frame(frame)
         }
     }
 }

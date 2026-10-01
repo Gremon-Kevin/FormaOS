@@ -237,14 +237,23 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             pic_eoi(0);
         }
         33 => {
-            let sc = unsafe { crate::io::inb(0x60) };
-            // 输入链路取证:code 30 = IRQ1 原始 scancode(含 make/break/E0)。
-            // 与用户态最终解码结果对比即可二分丢键发生在内核侧还是
-            // keybdmgr→kbdout→tty 链。
-            crate::flight::trace(30, sc as u64);
-            // M4：scancode 进共享通道（中断→用户态），由 keybdmgr 服务解码。
-            crate::driver::kbdchan::push(sc);
-            crate::syscall::wake_stdin_readers();
+            // OBF 守卫:tick 兜底轮询(tick_drain)可能在 IRQ1 交付前已把
+            // 字节取走,此时 OBF=0,读 0x60 只会得到陈旧垃圾。
+            let st = unsafe { crate::io::inb(0x64) };
+            if st & 1 != 0 {
+                let sc = unsafe { crate::io::inb(0x60) };
+                // 输入链路取证:code 30 = IRQ1 原始 scancode(含 make/break/E0)。
+                // 与用户态最终解码结果对比即可二分丢键发生在内核侧还是
+                // keybdmgr→kbdout→tty 链。
+                crate::flight::trace(30, sc as u64);
+                // M4：scancode 进共享通道（中断→用户态），由 keybdmgr 服务解码。
+                crate::driver::kbdchan::push(sc);
+                crate::syscall::wake_stdin_readers();
+            }
+            // LAPIC EOI 必不可少:IOAPIC 接管后 IRQ1 经 LAPIC vector 33 交付,
+            // 只 EOI 8259 不清 LAPIC ISR 位 → 同向量后续中断被抑制
+            // (键盘中断间歇全灭,曾致重负载 fork/exec 后丢键)。
+            crate::apic::eoi();
             pic_eoi(1);
         }
         36 => {
@@ -259,6 +268,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 crate::driver::uartchan::push(b);
             }
             crate::syscall::wake_stdin_readers();
+            // 同 IRQ1:IOAPIC 路径经 LAPIC 交付,漏 EOI 会抑制后续同向量。
+            crate::apic::eoi();
             pic_eoi(4);
         }
         40 => {

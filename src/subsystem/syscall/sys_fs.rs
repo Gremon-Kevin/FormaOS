@@ -43,7 +43,7 @@ const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
 
 fn resolve_at_path(dirfd: i32, path_ptr: u64, out: &mut [u8; vfs::MAX_PATH]) -> Result<usize, i32> {
     let mut raw = [0u8; vfs::MAX_PATH];
-    unsafe { copy_user_str(path_ptr, &mut raw) }.map_err(|_| EFAULT)?;
+    copy_user_str(path_ptr, &mut raw).map_err(|_| EFAULT)?;
     let path = str_from_buf(&raw);
     if path.starts_with('/') || dirfd == AT_FDCWD {
         return vfs::resolve_into(path, out).map_err(map_vfs_errno);
@@ -121,7 +121,7 @@ pub(super) fn sys_access(path_ptr: u64, mode: u32) -> i32 {
         return EINVAL;
     }
     let mut pbuf = [0u8; vfs::MAX_PATH];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     vfs::access(str_from_buf(&pbuf), mode as u8).map_or_else(map_vfs_errno, |_| 0)
@@ -252,7 +252,9 @@ pub(super) fn sys_renameat(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr
 
 pub(super) fn sys_symlink(target_ptr: u64, link_dirfd: i32, link_ptr: u64) -> i32 {
     let mut target = [0u8; vfs::MAX_PATH];
-    if unsafe { copy_user_str(target_ptr, &mut target) }.is_err() { return EFAULT; }
+    if copy_user_str(target_ptr, &mut target).is_err() {
+        return EFAULT;
+    }
     let target_str = str_from_buf(&target);
     let mut link = [0u8; vfs::MAX_PATH];
     let llen = match resolve_at_path(link_dirfd, link_ptr, &mut link) {
@@ -321,15 +323,14 @@ pub(super) fn sys_readlink(dirfd: i32, path_ptr: u64, buf_ptr: u64, buf_len: u32
     // Synthetic procfs exe links are kernel-generated; readlink returns the
     // target string directly and must never follow the link.
     let mut raw = [0u8; 256];
-    if unsafe { copy_from_user(path_ptr, &mut raw) }.is_ok() {
+    if copy_from_user(path_ptr, &mut raw).is_ok() {
         let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         if let Some(target) = proc_exe_target(&raw[..nul]) {
             let bytes = target.as_bytes();
             let n = bytes.len().min(buf_len as usize);
-            unsafe {
-                if copy_to_user(buf_ptr, &bytes[..n]).is_err() {
-                    return EFAULT;
-                }
+
+            if copy_to_user(buf_ptr, &bytes[..n]).is_err() {
+                return EFAULT;
             }
             return n as i32;
         }
@@ -347,10 +348,9 @@ pub(super) fn sys_readlink(dirfd: i32, path_ptr: u64, buf_ptr: u64, buf_len: u32
         Err(e) => return map_vfs_errno(e),
     };
     let n = core::cmp::min(n, buf_len as usize);
-    unsafe {
-        if copy_to_user(buf_ptr, &tmp[..n]).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(buf_ptr, &tmp[..n]).is_err() {
+        return EFAULT;
     }
     n as i32
 }
@@ -367,10 +367,9 @@ fn copy_meta(out_ptr: u64, stat: vfs::Stat) -> i32 {
     out[28..32].copy_from_slice(&stat.uid.to_le_bytes());
     out[32..36].copy_from_slice(&(stat.gid as u32).to_le_bytes());
     out[36..40].copy_from_slice(&(stat.mode as u32).to_le_bytes());
-    unsafe {
-        if copy_to_user(out_ptr, &out).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(out_ptr, &out).is_err() {
+        return EFAULT;
     }
     0
 }
@@ -402,20 +401,18 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             // First drain any pending VT100 escape sequence bytes.
             if let Some(b) = pop_escape_byte(slot) {
-                unsafe {
-                    if copy_to_user(buf_ptr, &[b]).is_err() {
-                        return EFAULT;
-                    }
+                
+                if copy_to_user(buf_ptr, &[b]).is_err() {
+                    return EFAULT;
                 }
                 return 1;
             }
 
             // 串口输入优先（调试台 / -serial stdio 直连）：IRQ4 已 push 进 uartchan 环。
             if let Some(b) = crate::driver::uartchan::pop() {
-                unsafe {
-                    if copy_to_user(buf_ptr, &[b]).is_err() {
-                        return EFAULT;
-                    }
+                
+                if copy_to_user(buf_ptr, &[b]).is_err() {
+                    return EFAULT;
                 }
                 return 1;
             }
@@ -424,10 +421,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 use crate::keyboard::KeyEvent;
                 match crate::keyboard::decode(sc) {
                     Some(KeyEvent::Char(ch)) => {
-                        unsafe {
-                            if copy_to_user(buf_ptr, &[ch]).is_err() {
-                                return EFAULT;
-                            }
+                        
+                        if copy_to_user(buf_ptr, &[ch]).is_err() {
+                            return EFAULT;
                         }
                         return 1;
                     }
@@ -460,20 +456,18 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                     Some(KeyEvent::CtrlChar(c)) => {
                         let code = c - b'a' + 1;
-                        unsafe {
-                            if copy_to_user(buf_ptr, &[code]).is_err() {
-                                return EFAULT;
-                            }
+                        
+                        if copy_to_user(buf_ptr, &[code]).is_err() {
+                            return EFAULT;
                         }
                         return 1;
                     }
                     _ => {
                         // Unknown key — drain remaining esc bytes if any.
                         if let Some(b) = pop_escape_byte(slot) {
-                            unsafe {
-                                if copy_to_user(buf_ptr, &[b]).is_err() {
-                                    return EFAULT;
-                                }
+                            
+                            if copy_to_user(buf_ptr, &[b]).is_err() {
+                                return EFAULT;
                             }
                             return 1;
                         }
@@ -481,10 +475,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 // VT100 sequence: return the first byte immediately.
                 if let Some(b) = pop_escape_byte(slot) {
-                    unsafe {
-                        if copy_to_user(buf_ptr, &[b]).is_err() {
-                            return EFAULT;
-                        }
+                    
+                    if copy_to_user(buf_ptr, &[b]).is_err() {
+                        return EFAULT;
                     }
                     return 1;
                 }
@@ -524,7 +517,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 match vfs::read(vfd as usize, &mut kbuf[..chunk]) {
                     Ok(0) => break,
                     Ok(r) => {
-                        if unsafe { copy_to_user(buf_ptr + total as u64, &kbuf[..r]) }.is_err() {
+                        if copy_to_user(buf_ptr + total as u64, &kbuf[..r]).is_err() {
                             return if total > 0 { total as i32 } else { EFAULT };
                         }
                         total += r;
@@ -552,7 +545,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Ok(0) if crate::ipc_port::port_send_refs(idx as u32) == 0 => return 0,
                     Ok(0) => {}
                     Ok(r) => {
-                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                        if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
                         return r as i32;
@@ -601,10 +594,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 return match crate::timerfd::timerfd_check_and_take(idx, now) {
                     Ok(n) if n > 0 => {
                         let val = n as u64;
-                        unsafe {
-                            if copy_to_user(buf_ptr, &val.to_ne_bytes()).is_err() {
-                                return EFAULT;
-                            }
+                        
+                        if copy_to_user(buf_ptr, &val.to_ne_bytes()).is_err() {
+                            return EFAULT;
                         }
                         8
                     }
@@ -633,7 +625,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Ok(0) if crate::pty::pty_slave_refs(idx as usize) == 0 => return 0, // EOF
                     Ok(0) => {}
                     Ok(r) => {
-                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                        if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
                         return r as i32;
@@ -685,7 +677,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => return 0, // EOF
                     Ok(0) => {}
                     Ok(r) => {
-                        if unsafe { copy_to_user(buf_ptr, &kbuf[..r]) }.is_err() {
+                        if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
                         return r as i32;
@@ -735,7 +727,7 @@ pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
     }
     let n = len.min(4096) as usize;
     let mut kbuf = [0u8; 4096];
-    if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+    if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
         return EFAULT;
     }
     crate::vga::console_write(&kbuf[..n]);
@@ -746,7 +738,9 @@ pub(super) fn sys_boot_log_dump(buf_ptr: u64, len: u32) -> i32 {
     let log = crate::vga::boot_log_take();
     let n = len.min(log.len() as u32) as usize;
     if n == 0 { return 0; }
-    if unsafe { copy_to_user(buf_ptr, &log[..n]) }.is_err() { return EFAULT; }
+    if copy_to_user(buf_ptr, &log[..n]).is_err() {
+        return EFAULT;
+    }
     n as i32
 }
 
@@ -764,7 +758,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         CapObject::Stdout | CapObject::Stderr => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
-            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
             match core::str::from_utf8(&kbuf[..n]) {
@@ -788,7 +782,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
-            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
             match vfs::write(vfd as usize, &kbuf[..n]) {
@@ -801,7 +795,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         CapObject::PortSend(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
-            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
             let r = crate::ipc_port::port_stream_write(idx as u32, &kbuf[..n]);
@@ -814,7 +808,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         CapObject::PtyMaster(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
-            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
             match crate::pty::pty_write_master(idx as usize, &kbuf[..n]) {
@@ -826,7 +820,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         CapObject::PtySlave(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
-            if unsafe { copy_from_user(buf_ptr, &mut kbuf[..n]) }.is_err() {
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
             match crate::pty::pty_write_slave(idx as usize, &kbuf[..n]) {
@@ -841,7 +835,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
 
 pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
@@ -947,7 +941,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
         return EBADF;
     }
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let mut vfs_flags = 0u8;
@@ -1220,7 +1214,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
         }
         F_GETLK | F_GETLK64 | F_OFD_GETLK => {
             let mut buf = [0u8; FLOCK_SIZE];
-            if unsafe { copy_from_user(arg, &mut buf) }.is_err() {
+            if copy_from_user(arg, &mut buf).is_err() {
                 return EFAULT;
             }
             let (_, l_whence, l_start, l_len) = parse_flock(&buf);
@@ -1245,7 +1239,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                     buf[20..22].copy_from_slice(&0i16.to_le_bytes()); // F_UNLCK
                 }
             }
-            match unsafe { copy_to_user(arg, &buf) } {
+            match copy_to_user(arg, &buf) {
                 Ok(()) => 0,
                 Err(_) => EFAULT,
             }
@@ -1253,7 +1247,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
         F_SETLK | F_SETLK64 | F_OFD_SETLK | F_SETLKW | F_SETLKW64 | F_OFD_SETLKW => {
             let wait = matches!(cmd, F_SETLKW | F_SETLKW64 | F_OFD_SETLKW);
             let mut buf = [0u8; FLOCK_SIZE];
-            if unsafe { copy_from_user(arg, &mut buf) }.is_err() {
+            if copy_from_user(arg, &mut buf).is_err() {
                 return EFAULT;
             }
             let (l_type, l_whence, l_start, l_len) = parse_flock(&buf);
@@ -1286,7 +1280,7 @@ pub(super) fn sys_creat(path_ptr: u64) -> i32 {
 
 pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let plen = pbuf.iter().position(|&b| b == 0).unwrap_or(0);
@@ -1302,7 +1296,7 @@ pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
 
 pub(super) fn sys_chdir(path_ptr: u64) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     match vfs::chdir(str_from_buf(&pbuf)) {
@@ -1335,7 +1329,7 @@ pub(super) fn sys_fchdir(fd: u32) -> i32 {
 
 pub(super) fn sys_mknod(path_ptr: u64, _mode: u32) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
@@ -1351,10 +1345,10 @@ pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i32 {
     crate::idt::serial_hex_line("[D] rename pid=", crate::sched::current_pid() as u64);
     let mut ob = [0u8; 256];
     let mut nb = [0u8; 256];
-    if unsafe { copy_user_str(old_ptr, &mut ob) }.is_err() {
+    if copy_user_str(old_ptr, &mut ob).is_err() {
         return EFAULT;
     }
-    if unsafe { copy_user_str(new_ptr, &mut nb) }.is_err() {
+    if copy_user_str(new_ptr, &mut nb).is_err() {
         return EFAULT;
     }
     match vfs::rename(str_from_buf(&ob), str_from_buf(&nb)) {
@@ -1368,7 +1362,7 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
         return EINVAL;
     }
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
@@ -1386,7 +1380,7 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
 
 pub(super) fn sys_rmdir(path_ptr: u64) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     match vfs::rmdir(str_from_buf(&pbuf)) {
@@ -1406,13 +1400,12 @@ pub(super) fn sys_getcwd(buf_ptr: u64, size: u32) -> i32 {
     let cwd = cwd_data.as_str();
     let bytes = cwd.as_bytes();
     let len = bytes.len().min((size as usize).saturating_sub(1));
-    unsafe {
-        if copy_to_user(buf_ptr, &bytes[..len]).is_err() {
-            return EFAULT;
-        }
-        if copy_to_user(buf_ptr + len as u64, b"\0").is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(buf_ptr, &bytes[..len]).is_err() {
+        return EFAULT;
+    }
+    if copy_to_user(buf_ptr + len as u64, b"\0").is_err() {
+        return EFAULT;
     }
     len as i32
 }
@@ -1455,10 +1448,9 @@ pub(super) fn sys_rtc_read(buf_ptr: u64, buf_len: u32) -> i32 {
     write_u8_2(&mut out, 17, dt.second);
     out[19] = b'\n';
 
-    unsafe {
-        if copy_to_user(buf_ptr, &out).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(buf_ptr, &out).is_err() {
+        return EFAULT;
     }
     RTC_STR_LEN as i32
 }
@@ -1477,17 +1469,16 @@ fn copy_stat(out_ptr: u64, stat: vfs::Stat) -> i32 {
     out[28..32].copy_from_slice(&stat.uid.to_le_bytes());
     out[32..36].copy_from_slice(&(stat.gid as u32).to_le_bytes());
     out[36..40].copy_from_slice(&(stat.mode as u32).to_le_bytes());
-    unsafe {
-        if copy_to_user(out_ptr, &out).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(out_ptr, &out).is_err() {
+        return EFAULT;
     }
     0
 }
 
 pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     match vfs::stat(str_from_buf(&pbuf)) {
@@ -1500,7 +1491,7 @@ pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
 
 pub(super) fn sys_stat_meta(path_ptr: u64, out_ptr: u64) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let sp = str_from_buf(&pbuf);
@@ -1522,7 +1513,9 @@ pub(super) fn sys_utimensat(dirfd: i32, path_ptr: u64, times_ptr: u64, flags: u3
     };
     let path = core::str::from_utf8(&path_buf[..path_len]).map_err(|_| EINVAL).unwrap_or("");
     let mut raw = [0u8; 32];
-    if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
+    if times_ptr != 0 && copy_from_user(times_ptr, &mut raw).is_err() {
+        return EFAULT;
+    }
     let now = crate::time::now_ns();
     let now_tv = (now / 1_000_000_000, (now % 1_000_000_000) as u32);
     // decode 返回 None 表示 UTIME_OMIT(保持现有时间)。
@@ -1566,7 +1559,9 @@ pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
     let len = match vfs::fd_path(vfd, &mut path) { Ok(n) => n, Err(_) => return EBADF };
     let path = match core::str::from_utf8(&path[..len]) { Ok(s) => s, Err(_) => return EINVAL };
     let mut raw = [0u8; 32];
-    if times_ptr != 0 && unsafe { copy_from_user(times_ptr, &mut raw) }.is_err() { return EFAULT; }
+    if times_ptr != 0 && copy_from_user(times_ptr, &mut raw).is_err() {
+        return EFAULT;
+    }
     let now = crate::time::now_ns();
     let now_tv = (now / 1_000_000_000, (now % 1_000_000_000) as u32);
     let decode = |off: usize| -> Result<Option<(u64, u32)>, ()> {
@@ -1626,7 +1621,7 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
         return EINVAL;
     }
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     vfs::chmod(str_from_buf(&pbuf), mode as u16).map_or_else(map_vfs_errno, |_| 0)
@@ -1634,7 +1629,7 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
 
 pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     vfs::chown(str_from_buf(&pbuf), uid, gid).map_or_else(map_vfs_errno, |_| 0)
@@ -1842,10 +1837,9 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 let _ = vfs::rewind_readdir_fd(vfd as usize, emitted - serialized);
             }
 
-            unsafe {
-                if copy_to_user(buf_ptr, &out[..dst]).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(buf_ptr, &out[..dst]).is_err() {
+                return EFAULT;
             }
             dst as i32
         }
@@ -1883,11 +1877,10 @@ pub(super) fn sys_pty_alloc(path_ptr: u64, max_len: u32, flags: u32) -> i32 {
         crate::pty::pty_abort(idx);
         return EINVAL;
     }
-    unsafe {
-        if copy_to_user(path_ptr, &path[..n]).is_err() {
-            crate::pty::pty_abort(idx);
-            return EFAULT;
-        }
+    
+    if copy_to_user(path_ptr, &path[..n]).is_err() {
+        crate::pty::pty_abort(idx);
+        return EFAULT;
     }
     set_fd_entry(
         slot,
@@ -1909,10 +1902,9 @@ pub(super) fn sys_pty_query(buf_ptr: u64, max_len: u32, _flags: u32) -> i32 {
     }
     let mut buf = [0u8; 4096];
     let n = crate::pty::pty_query(&mut buf[..max_len as usize]);
-    unsafe {
-        if copy_to_user(buf_ptr, &buf[..n]).is_err() {
-            return EFAULT;
-        }
+    
+    if copy_to_user(buf_ptr, &buf[..n]).is_err() {
+        return EFAULT;
     }
     n as i32
 }

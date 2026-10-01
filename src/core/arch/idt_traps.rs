@@ -571,7 +571,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                             let base = crate::vmm::phys_win(phys + row * 16) as *const u8;
                             let mut b = [0u8; 16];
                             for k in 0..16 {
-                                b[k] = unsafe { *base.add(k) };
+                                b[k] = *base.add(k)
                             }
                             b
                         }) };

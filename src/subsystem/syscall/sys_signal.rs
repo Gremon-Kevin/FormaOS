@@ -599,7 +599,7 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
     }
     let sf_bytes =
         unsafe { core::slice::from_raw_parts(&sf as *const SigFrame as *const u8, SIGFRAME_BYTES) };
-    if unsafe { copy_to_user(frame_addr, sf_bytes) }.is_err() {
+    if copy_to_user(frame_addr, sf_bytes).is_err() {
         let _ = process::exit(pid, 128 + sig as i32);
         wake_parent_of(pid);
         return;
@@ -611,7 +611,7 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
 
     sp -= 8;
     let ret_addr = sp;
-    let _ = unsafe { copy_to_user(ret_addr, &restorer.to_le_bytes()) };
+    let _ = copy_to_user(ret_addr, &restorer.to_le_bytes());
 
     f.rip = handler;
     f.rsp = sp;

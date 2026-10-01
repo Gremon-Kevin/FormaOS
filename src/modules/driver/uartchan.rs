@@ -38,7 +38,7 @@ pub fn init() {
         Ok(()) => frame,
         Err(existing) => {
             if crate::pmm::dec_refcount(frame) == 0 {
-                unsafe { crate::pmm::free_frames(frame, 1) };
+                crate::pmm::free_frames(frame, 1)
             }
             crate::pmm::inc_refcount(existing);
             existing

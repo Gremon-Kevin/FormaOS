@@ -885,7 +885,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
             let mut fault = false;
             for (i, id) in ids.iter().take(n as usize).enumerate() {
                 let pa = a + (i as u64) * 8;
-                if unsafe { copy_to_user(pa, &id.to_le_bytes()) }.is_err() {
+                if copy_to_user(pa, &id.to_le_bytes()).is_err() {
                     fault = true;
                     break;
                 }
@@ -941,7 +941,7 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
             // mappings are not mirrored there, so a direct dereference only
             // happened to work while user space used the old low layout.
             let mut raw = [0u8; core::mem::size_of::<i32>()];
-            if unsafe { copy_from_user(addr, &mut raw) }.is_err() {
+            if copy_from_user(addr, &mut raw).is_err() {
                 return EFAULT;
             }
             if i32::from_ne_bytes(raw) != expected {

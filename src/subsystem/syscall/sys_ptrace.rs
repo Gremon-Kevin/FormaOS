@@ -121,10 +121,9 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             }
             if data != 0 {
                 let bytes = word.to_le_bytes();
-                unsafe {
-                    if copy_to_user(data, &bytes).is_err() {
-                        return EFAULT as i64;
-                    }
+                
+                if copy_to_user(data, &bytes).is_err() {
+                    return EFAULT as i64;
                 }
                 0
             } else {
@@ -156,10 +155,9 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
                 regs.copy_from_slice(&p.ptrace_regs);
             }
             for (i, w) in regs.iter().enumerate() {
-                unsafe {
-                    if copy_to_user(data + (i as u64) * 8, &w.to_le_bytes()).is_err() {
-                        return EFAULT as i64;
-                    }
+                
+                if copy_to_user(data + (i as u64) * 8, &w.to_le_bytes()).is_err() {
+                    return EFAULT as i64;
                 }
             }
             0
@@ -172,10 +170,9 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             let mut regs = [0u64; 27];
             for i in 0..27u64 {
                 let mut buf = [0u8; 8];
-                unsafe {
-                    if copy_from_user(data + i * 8, &mut buf).is_err() {
-                        return EFAULT as i64;
-                    }
+                
+                if copy_from_user(data + i * 8, &mut buf).is_err() {
+                    return EFAULT as i64;
                 }
                 regs[i as usize] = u64::from_le_bytes(buf);
             }

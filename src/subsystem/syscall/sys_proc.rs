@@ -834,10 +834,9 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i32 {
             unsafe {
                 crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, base);
             }
-            unsafe {
-                if copy_to_user(addr, &base.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(addr, &base.to_le_bytes()).is_err() {
+                return EFAULT;
             }
             0
         }
@@ -1151,7 +1150,7 @@ fn write_id(out: u64, v: u32) -> Result<(), i32> {
         return Ok(());
     }
     let bytes = v.to_le_bytes();
-    if unsafe { copy_to_user(out, &bytes) }.is_err() {
+    if copy_to_user(out, &bytes).is_err() {
         return Err(EFAULT);
     }
     Ok(())
@@ -1208,7 +1207,7 @@ pub(super) fn sys_getgroups(gidsetsize: u32, list: u64) -> i32 {
     let bytes = unsafe {
         core::slice::from_raw_parts(gids.as_ptr() as *const u8, n * 4)
     };
-    if unsafe { copy_to_user(list, bytes) }.is_err() {
+    if copy_to_user(list, bytes).is_err() {
         return EFAULT;
     }
     n as i32
@@ -1225,7 +1224,7 @@ pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
     let mut buf = [0u8; crate::security::NGROUPS_MAX * 4];
     let byte_len = gidsetsize as usize * 4;
     if byte_len > 0 {
-        if unsafe { copy_from_user(list, &mut buf[..byte_len]) }.is_err() {
+        if copy_from_user(list, &mut buf[..byte_len]).is_err() {
             return EFAULT;
         }
     }
@@ -1403,7 +1402,7 @@ pub(super) fn sys_fork() -> i32 {
 pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     let exec_t0 = crate::time::now_ns();
     let mut pbuf = [0u8; 256];
-    if unsafe { copy_user_str(path_ptr, &mut pbuf) }.is_err() {
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
@@ -1414,7 +1413,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         let mut i = 0usize;
         loop {
             let mut ptr_bytes = [0u8; 8];
-            if unsafe { copy_from_user(argv_ptr + (i * 8) as u64, &mut ptr_bytes) }.is_err() {
+            if copy_from_user(argv_ptr + (i * 8) as u64, &mut ptr_bytes).is_err() {
                 return EFAULT;
             }
             let strptr = u64::from_le_bytes(ptr_bytes);
@@ -1783,10 +1782,9 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     // WIFSTOPPED：ptrace 的 wait 报告。
         if stat_ptr != 0 {
             let status = super::sys_ptrace::PTRACE_STOP_STATUS;
-            unsafe {
-                if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
+                return EFAULT;
             }
         }
         return stopped_pid as i32;
@@ -1822,10 +1820,9 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
         let _ = process::reap(child_pid);
         if stat_ptr != 0 {
             let status = ((exit_code as u32) & 0xff) << 8;
-            unsafe {
-                if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
+                return EFAULT;
             }
         }
         return child_pid as i32;
@@ -1835,10 +1832,9 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     // WUNTRACED：报告 stop 状态的子进程。
         if stat_ptr != 0 {
             let status = ((stop_sig as u32) << 8) | 0x7f;
-            unsafe {
-                if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
-                    return EFAULT;
-                }
+            
+            if copy_to_user(stat_ptr, &status.to_le_bytes()).is_err() {
+                return EFAULT;
             }
         }
         return child_pid as i32;
@@ -1906,10 +1902,9 @@ pub(super) fn sys_getprocs(buf_ptr: u64, max_count: u32) -> i32 {
         return EFAULT;
     }
     for (index, entry) in entries.iter().enumerate() {
-        unsafe {
-            if copy_to_user(buf_ptr + (index * ENTRY_SIZE) as u64, entry).is_err() {
-                return EFAULT;
-            }
+        
+        if copy_to_user(buf_ptr + (index * ENTRY_SIZE) as u64, entry).is_err() {
+            return EFAULT;
         }
     }
     entries.len() as i32
