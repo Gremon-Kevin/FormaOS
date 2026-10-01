@@ -201,6 +201,11 @@ class Vm {
       '-device', 'ich9-ahci,id=ahci',
       '-drive', `id=root,file=${this.disk},format=raw,if=none`,
       '-device', 'ide-hd,drive=root,bus=ahci.0',
+      // P1 数据盘:/Volumes 自动挂载验收用(存在才挂,ahci.1 端口)。
+      ...(fs.existsSync(path.join(__dirname, 'data.img'))
+          ? ['-drive', `id=data,file=${path.join(__dirname, 'data.img').replace(/\\/g, '/')},format=raw,if=none`,
+             '-device', 'ide-hd,drive=data,bus=ahci.1']
+          : []),
       '-drive', `id=esp,file=fat:rw:${ESP_QEMU},format=raw,if=none`,
       '-device', 'qemu-xhci,id=xhci',
       '-device', 'usb-storage,drive=esp,bus=xhci.0',

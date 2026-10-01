@@ -1256,6 +1256,11 @@ pub fn write_sectors(disk: usize, lba: u64, count: u8, buffer: &[u8]) -> Result<
     block_until_complete(index, true)
 }
 
+/// 已枚举磁盘数。
+pub fn disk_count() -> usize {
+    AHCI.lock().as_ref().map(|c| c.disk_count).unwrap_or(0)
+}
+
 pub fn disk_sectors(disk: usize) -> Option<u64> {
     AHCI.lock().as_ref().and_then(|c| {
         if disk < c.disk_count {

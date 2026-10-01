@@ -122,6 +122,14 @@ function findShadowBinary() {
     }
     return null;
 }
+function findDiskutilsBinary() {
+    const dir = path.join(ROOT, DISKUTILS_BUILD.artifact_dir);
+    for (const name of ['diskutils', 'diskutils.exe']) {
+        const candidate = path.join(dir, name);
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+}
 function declaredEntries(section) {
     return (IMAGE_CONFIG[section]?.list || []).map(entry => ({
         name: entryName(entry),
@@ -142,6 +150,11 @@ const UUTILS_COMMANDS = PACKAGED_PROGRAMS
 const SHADOW_BUILD = IMAGE_CONFIG.build.targets.shadow;
 const SHADOW_COMMANDS = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'shadow')
+    .map(entry => entry.name);
+// diskutils multicall（本仓包，mount/unmount/mkfs/vol 同名分发：argv[0]）。
+const DISKUTILS_BUILD = IMAGE_CONFIG.build.targets.diskutils;
+const DISKUTILS_COMMANDS = PACKAGED_PROGRAMS
+    .filter(entry => entry.buildTarget === 'diskutils')
     .map(entry => entry.name);
 const DYNAMIC_PACKAGES = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'dynamic')
@@ -256,6 +269,8 @@ function buildUserspace({ skipUutils = false } = {}) {
         ...FORMA_STD_PACKAGES,
         ...UUTILS_COMMANDS,
         ...DYNAMIC_PACKAGES,
+        ...DISKUTILS_COMMANDS,
+        'diskutils',
         'forma-std-app',
         // forma-std-app 聚合 forma-std 工作区构建入口；futextest / ipctest 为 std 层回归程序。
         'futextest', 'ipctest',
@@ -282,6 +297,7 @@ function buildUserspace({ skipUutils = false } = {}) {
     buildFormaStdPackages(ALL_STD_PACKAGES);
     if (!skipUutils) buildUutils();
     buildShadow();
+    buildDiskutils();
     buildSudoRs();
 }
 
@@ -566,6 +582,24 @@ function buildSudoRs() {
         },
     });
 }
+function buildDiskutils() {
+    if (DISKUTILS_COMMANDS.length === 0) return;
+    console.log(`==> Build diskutils (multicall): ${DISKUTILS_COMMANDS.join(', ')}...`);
+    sh('cargo', [
+        'build', '--release',
+        '--target', DYNAMIC_TGT,
+        '-p', 'diskutils',
+        '-Zbuild-std=core,compiler_builtins,std,panic_abort',
+        '-Zbuild-std-features=compiler-builtins-mem',
+        '-Zjson-target-spec',
+    ], {
+        cwd: USER_DIR,
+        env: {
+            ...process.env,
+            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+        },
+    });
+}
 function buildShadow() {
     if (SHADOW_COMMANDS.length === 0) return;
     const shadowSrc = prepareShadowSource();
@@ -664,6 +698,7 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
         && !UUTILS_COMMANDS.includes(name)
         && !DYNAMIC_PACKAGES.includes(name)
         && !SHADOW_COMMANDS.includes(name)
+        && !DISKUTILS_COMMANDS.includes(name)
         && !PACKAGED_PROGRAMS.some(p => p.name === name && p.buildTarget === 'sudo-rs')
     );
     if (legacy.length > 0) {
@@ -689,6 +724,7 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     buildFormaStdPackages(selected.filter(name => ALL_STD_PACKAGES.includes(name)));
     if (!skipUutils && selected.some(name => UUTILS_COMMANDS.includes(name))) buildUutils();
     if (selected.some(name => SHADOW_COMMANDS.includes(name))) buildShadow();
+    if (selected.some(name => DISKUTILS_COMMANDS.includes(name))) buildDiskutils();
     if (selected.some(entry => PACKAGED_PROGRAMS.some(p => p.name === entry && p.buildTarget === 'sudo-rs'))) buildSudoRs();
 }
 
@@ -892,7 +928,9 @@ function packDisk({ skipUutils = false } = {}) {
             ? findUutilsBinary()
             : entry.buildTarget === 'shadow'
                 ? findShadowBinary()
-                : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
+                : entry.buildTarget === 'diskutils'
+                    ? findDiskutilsBinary()
+                    : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
         if (bin && fs.existsSync(bin)) args.push('--' + entry.name, path.relative(ROOT, bin));
         else if (!(skipUutils && entry.buildTarget === 'uutils')) missing.push(`${entry.name} (${entry.buildTarget})`);
     }

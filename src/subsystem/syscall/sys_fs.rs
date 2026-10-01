@@ -116,6 +116,80 @@ pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
     vfs::truncate_fd(vfd, len).map_or_else(map_vfs_errno, |_| 0)
 }
 
+// ---- 存储宗卷管理(P1:/Volumes 自动挂载体系,root 权限) ----
+
+fn vol_root_guard() -> i32 {
+    if crate::security::current().is_root() {
+        0
+    } else {
+        EPERM
+    }
+}
+
+/// mount(disk):挂载 AHCI 数据盘到 /Volumes/diskN(名字自动分配)。
+pub(super) fn sys_vol_mount(disk: u32) -> i32 {
+    if let Some(e) = non_zero_or(vol_root_guard()) {
+        return e;
+    }
+    crate::volumes::mount(disk as usize).map_or_else(map_fs_error, |_| 0)
+}
+
+/// umount(name):按名卸载(/Volumes/<name>),先冲块缓存。
+pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
+    if let Some(e) = non_zero_or(vol_root_guard()) {
+        return e;
+    }
+    let mut name = [0u8; 64];
+    if unsafe { copy_user_str(name_ptr, &mut name) }.is_err() {
+        return EFAULT;
+    }
+    let name = str_from_buf(&name);
+    crate::volumes::unmount(name).map_or_else(map_fs_error, |_| 0)
+}
+
+/// vol_rename(old, new):挂载点改名(/Volumes 内)。
+pub(super) fn sys_vol_rename(old_ptr: u64, new_ptr: u64) -> i32 {
+    if let Some(e) = non_zero_or(vol_root_guard()) {
+        return e;
+    }
+    let mut old = [0u8; 64];
+    let mut new = [0u8; 64];
+    if unsafe { copy_user_str(old_ptr, &mut old) }.is_err()
+        || unsafe { copy_user_str(new_ptr, &mut new) }.is_err()
+    {
+        return EFAULT;
+    }
+    let old = str_from_buf(&old);
+    let new = str_from_buf(&new);
+    crate::volumes::rename(old, new).map_or_else(map_fs_error, |_| 0)
+}
+
+fn map_fs_error(e: crate::filesystem::FsError) -> i32 {
+    use crate::filesystem::FsError;
+    match e {
+        FsError::NotFound => ENOENT,
+        FsError::NotDir => ENOTDIR,
+        FsError::IsDir => EISDIR,
+        FsError::Exists => EEXIST,
+        FsError::NoSpace => ENOSPC,
+        FsError::Io => EIO,
+        FsError::InvalidArg => EINVAL,
+        FsError::NameTooLong => ENAMETOOLONG,
+        FsError::NotEmpty => ENOTEMPTY,
+        FsError::ReadOnly => EROFS,
+        FsError::OperationNotPermitted => EPERM,
+        FsError::PermDenied => EACCES,
+    }
+}
+
+fn non_zero_or(v: i32) -> Option<i32> {
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 pub(super) fn sys_access(path_ptr: u64, mode: u32) -> i32 {
     if mode > 7 {
         return EINVAL;

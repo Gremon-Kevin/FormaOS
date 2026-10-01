@@ -607,6 +607,7 @@ use sys_fs::{
     sys_access, sys_chmod, sys_faccessat, sys_fchmodat, sys_fchownat, sys_fstat_meta,
     sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
+    sys_vol_mount, sys_vol_rename, sys_vol_umount,
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
@@ -788,6 +789,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         }
         n if n == abi::SYS_RTLD_TLS_MODULE_OFFSET as u64 => return sys_rtld_tls_module_offset(a),
         n if n == abi::SYS_RTLD_EPOCH as u64 => return sys_rtld_epoch(a, b),
+        n if n == abi::SYS_VOL_MOUNT as u64 => return sys_vol_mount(a as u32) as i64 as u64,
+        n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(b) as i64 as u64,
+        n if n == abi::SYS_VOL_RENAME as u64 => return sys_vol_rename(b, c) as i64 as u64,
         n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
         n if n == abi::SYS_SCHED_SETSCHEDULER as u64 => sys_sched_setscheduler(a as u32, b as u32, c),
         n if n == abi::SYS_SCHED_GETSCHEDULER as u64 => sys_sched_getscheduler(a as u32),

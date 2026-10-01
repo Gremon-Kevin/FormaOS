@@ -154,6 +154,8 @@ mod security;
 mod audit;
 #[path = "subsystem/syscall/syscall.rs"]
 mod syscall;
+#[path = "subsystem/vfs/volumes.rs"]
+pub mod volumes;
 #[path = "subsystem/vfs/vfs.rs"]
 mod vfs;
 
@@ -257,6 +259,8 @@ extern "C" fn ahci_boot_worker() {
             idt::serial_line("[RedoxFS] Mount failed");
         }
     }
+    // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
+    crate::volumes::automount();
     sched::kernel_worker_return();
 }
 

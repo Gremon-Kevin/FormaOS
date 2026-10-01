@@ -57,3 +57,11 @@ disk.img.bak
 # Local hardlink/multicall scratch
 /_linktest/
 boot/.formaos-cache-key.pem
+# 测试/诊断临时产物
+boot/_*.out
+boot/_*.log
+boot/_*.json
+boot/_*.bin
+boot/flight*.bin
+boot/data.img
+boot/_serial_*.log

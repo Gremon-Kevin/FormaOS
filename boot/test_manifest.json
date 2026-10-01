@@ -87,6 +87,7 @@
             "fsmod"
         ],
         "boottime": [],
+        "volumes": [],
         "stress": [
             "hello",
             "forktest",

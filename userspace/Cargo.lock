@@ -133,6 +133,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskutils"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "drvdemo"
 version = "0.1.0"
 dependencies = [

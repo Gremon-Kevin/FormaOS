@@ -258,6 +258,12 @@ pub const SYS_SETRESGID: u32 = 880;
 pub const SYS_GETRESUID: u32 = 881;
 pub const SYS_GETRESGID: u32 = 882;
 
+// ---- 存储宗卷管理（P1：/Volumes 自动挂载体系，root 权限） ----
+pub const SYS_VOL_MOUNT: u32 = 883;   // mount(disk) → /Volumes/diskN 自动命名
+pub const SYS_VOL_UMOUNT: u32 = 884;  // umount(name_ptr) 卸载并冲缓存
+pub const SYS_VOL_RENAME: u32 = 885;  // vol_rename(old_ptr, new_ptr) 挂载点改名
+// 886-899 扩展预留（mkfs 经 P2 fatfs format_volume 另行分配）
+
 // ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;
 pub const SYS_SENDMSG: u32 = 28;

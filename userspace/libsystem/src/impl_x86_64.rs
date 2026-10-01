@@ -3185,6 +3185,24 @@ pub extern "C" fn getdents(fd: c_int, buf: *mut c_char, count: size_t) -> ssize_
     dst as ssize_t
 }
 
+/// forma_vol_mount — 挂载 AHCI 数据盘到 /Volumes/diskN(root)。
+#[no_mangle]
+pub extern "C" fn forma_vol_mount(disk: c_int) -> c_int {
+    unsafe { syscall3(SYS_vol_mount, disk as u64, 0, 0) as c_int }
+}
+
+/// forma_vol_umount — 按名卸载 /Volumes/<name>(root)。
+#[no_mangle]
+pub extern "C" fn forma_vol_umount(name: *const c_char) -> c_int {
+    unsafe { syscall3(SYS_vol_umount, name as u64, 0, 0) as c_int }
+}
+
+/// forma_vol_rename — 挂载点改名(root)。
+#[no_mangle]
+pub extern "C" fn forma_vol_rename(old: *const c_char, new: *const c_char) -> c_int {
+    unsafe { syscall3(SYS_vol_rename, old as u64, new as u64, 0) as c_int }
+}
+
 /// forma_getenv — 内核环境变量查询(key nul 结尾; 值写入 out, 返回长度)。
 #[no_mangle]
 pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t {

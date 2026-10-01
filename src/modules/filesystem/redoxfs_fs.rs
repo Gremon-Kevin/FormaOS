@@ -617,18 +617,153 @@ pub fn mounted() -> bool {
     REDOX.lock().is_some()
 }
 
+// -----------------------------------------------------------------------
+// P1 数据卷适配(redoxfs 专属部分)
+//
+// 卷表/路由//Volumes 合成在 vfs::volumes(文件系统无关的通用层)。
+// 本层只负责:redoxfs 实例的登记(volume_open/close)与按盘号访问
+// (with_volume_fs)。路径路由经 volumes::route 完成。
+// -----------------------------------------------------------------------
+
+/// 每数据卷一个 redoxfs 实例(与 ROOT 平行的登记表)。
+struct VolumeFs {
+    disk: usize,
+    fs: SpinLock<Option<RedoxFileSystem<FormaDisk>>>,
+}
+
+static VOLUME_FS: SpinLock<Vec<VolumeFs>> = SpinLock::new(Vec::new());
+
+/// 打开数据卷的 RedoxFS(挂载路径由 vfs::volumes 管理名字)。
+pub fn volume_open(disk: usize) -> Result<(), FsError> {
+    {
+        let reg = VOLUME_FS.lock();
+        if reg.iter().any(|v| v.disk == disk) {
+            return Err(FsError::InvalidArg);
+        }
+    }
+    let fs = RedoxFileSystem::open(FormaDisk::volume(disk), None, None, true)
+        .map_err(fs_error)?;
+    let mut reg = VOLUME_FS.lock();
+    if reg.iter().any(|v| v.disk == disk) {
+        return Err(FsError::InvalidArg);
+    }
+    reg.push(VolumeFs { disk, fs: SpinLock::new(Some(fs)) });
+    Ok(())
+}
+
+/// 关闭数据卷实例(调用前 blkcache 已 flush)。
+pub fn volume_close(disk: usize) -> Result<(), FsError> {
+    let mut reg = VOLUME_FS.lock();
+    let idx = reg.iter().position(|v| v.disk == disk).ok_or(FsError::NotFound)?;
+    reg.remove(idx);
+    Ok(())
+}
+
+/// 按盘号访问数据卷 redoxfs 实例(卷内相对路径,由 volumes 层路由给出)。
+pub fn with_volume_fs<R>(
+    disk: usize,
+    f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let reg = VOLUME_FS.lock();
+    let entry = reg.iter().find(|v| v.disk == disk).ok_or(FsError::Io)?;
+    let mut guard = entry.fs.lock();
+    let fs = guard.as_mut().ok_or(FsError::Io)?;
+    f(fs, "")
+}
+
+/// 路由分派(适配层唯一入口):/Volumes→数据卷,其余→根卷。
+pub fn with_fs_at<R>(
+    path: &str,
+    f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    match crate::volumes::route(path) {
+        Some(crate::volumes::Route::Volume(disk, rel)) => {
+            with_volume_fs(disk, |fs, _root| f(fs, rel))
+        }
+        Some(crate::volumes::Route::VolumeRoot(disk)) => {
+            with_volume_fs(disk, |fs, _root| f(fs, "/"))
+        }
+        Some(crate::volumes::Route::VolumeMiss) => Err(FsError::NotFound),
+        _ => with_fs(|fs| f(fs, path)),
+    }
+}
+
+/// 双路径版本(rename/hardlink):两路径必须同卷。
+pub fn with_fs_at2<R>(
+    path_a: &str,
+    path_b: &str,
+    f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str, &str) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    fn classify(path: &str) -> Result<(usize, &str), ()> {
+        match crate::volumes::route(path) {
+            Some(crate::volumes::Route::Volume(d, r)) => Ok((d, r)),
+            Some(crate::volumes::Route::VolumeRoot(d)) => Ok((d, "/")),
+            Some(_) => Err(()), // /Volumes 根/未知名不可 rename/hardlink
+            None => Ok((0, path)), // 根卷
+        }
+    }
+    let (da, ra) = match classify(path_a) {
+        Ok(v) => v,
+        Err(()) => return Err(FsError::InvalidArg),
+    };
+    let (db, rb) = match classify(path_b) {
+        Ok(v) => v,
+        Err(()) => return Err(FsError::InvalidArg),
+    };
+    if da != db {
+        return Err(FsError::InvalidArg); // 跨卷:EXDEV 语义
+    }
+    if da == 0 {
+        return with_fs(|fs| f(fs, path_a, path_b));
+    }
+    with_volume_fs(da, |fs, _root| f(fs, ra, rb))
+}
+
+/// 拆解路径为卷内路径(根路径原样)。委托通用层。
+pub fn vol_rel(path: &str) -> &str {
+    crate::volumes::vol_rel(path)
+}
+
+/// /Volumes 层合成查询。委托通用层。
+pub fn volumes_dir_lookup(path: &str) -> Option<bool> {
+    crate::volumes::volumes_dir_lookup(path)
+}
+
+/// /Volumes 根目录枚举。委托通用层。
+pub fn volumes_readdir(start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
+    crate::volumes::volumes_readdir(start, out, typed)
+}
+
 
 
 pub struct RedoxFs;
 
 /// 单次路径解析(lookup 的实体,便于计时包装)。
 fn redox_lookup(fs: &RedoxFs, path: &str) -> Result<VfsInode, FsError> {
-    with_fs(|inner| {
-        let _ = fs;
+    // /Volumes 层合成:目录本身/卷名目录直接给合成 inode。
+    if let Some(is_dir) = volumes_dir_lookup(path) {
+        return if is_dir {
+            Ok(VfsInode {
+                ino: 0x5F564F4C, // "_VOL" 标记值(仅 VFS 层使用,无持久映射)
+                kind: InodeKind::Directory,
+                size: 0,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+                ctime: 0,
+                mtime: 0,
+            })
+        } else {
+            Err(FsError::NotFound)
+        };
+    }
+    let rel = vol_rel(path);
+    with_fs_at(path, |inner, rel| {
         // Path lookup is also used for POSIX existence checks.  Preserve
         // the not-found distinction; collapsing it to EIO prevents
         // touch/open(O_CREAT) from ever reaching the create path.
-        let node = match inner.tx(|tx| resolve(tx, path)) {
+        let node = match inner.tx(|tx| resolve(tx, rel)) {
             Ok(n) => n,
             Err(e) => {
                 return Err(FsError::NotFound);
@@ -694,9 +829,9 @@ impl VfsFileSystem for RedoxFs {
 
 
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let node = resolve(tx, rel)?;
                 if node.data().is_dir() {
                     return Err(sys_error(FsError::IsDir));
                 }
@@ -713,9 +848,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let node = resolve(tx, rel)?;
                 invalidate_file_cache_node(node.id() as u64);
                 let size = node.data().size();
                 // 同 write_at：mtime 走 write_node 参数，不做外层二次 sync。
@@ -726,9 +861,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let node = resolve(tx, path)?;
+                let node = resolve(tx, rel)?;
                 invalidate_file_cache_node(node.id() as u64);
                 // 同 write_at：truncate_node 内部独立 read+sync，外层二次
                 // sync 会把 truncate 前的 size 写回去。
@@ -739,11 +874,12 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn create(&self, path: &str) -> Result<(), FsError> {
-        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        let rel = vol_rel(path);
+        let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
         // Stamp ctime/mtime with the RTC-derived wall clock; passing 0 left
         // every runtime-created file at the Unix epoch ("Jan 1 1970" in ls).
         let now = crate::time::realtime_secs();
-        with_fs(|fs| {
+        with_fs_at(path, |fs, _rel| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
                 tx.create_node(parent.ptr(), name, Node::MODE_FILE | 0o644, now, 0)
@@ -755,8 +891,9 @@ impl VfsFileSystem for RedoxFs {
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
         invalidate_file_cache_path(path);
-        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
-        with_fs(|fs| {
+        let rel = vol_rel(path);
+        let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
+        with_fs_at(path, |fs, _rel| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
                 let node = tx.find_node(parent.ptr(), name)?;
@@ -768,9 +905,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn mkdir(&self, path: &str) -> Result<(), FsError> {
-        let (parent, name) = parent_and_name(path).ok_or(FsError::InvalidArg)?;
+        let rel = vol_rel(path);
+        let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
         let now = crate::time::realtime_secs();
-        with_fs(|fs| {
+        with_fs_at(path, |fs, _rel| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
                 tx.create_node(parent.ptr(), name, Node::MODE_DIR | 0o755, now, 0)
@@ -787,9 +925,11 @@ impl VfsFileSystem for RedoxFs {
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
         invalidate_file_cache_path(old);
         invalidate_file_cache_path(new);
-        let (old_parent, old_name) = parent_and_name(old).ok_or(FsError::InvalidArg)?;
-        let (new_parent, new_name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
-        with_fs(|fs| {
+        let ro = vol_rel(old);
+        let rn = vol_rel(new);
+        let (old_parent, old_name) = parent_and_name(ro).ok_or(FsError::InvalidArg)?;
+        let (new_parent, new_name) = parent_and_name(rn).ok_or(FsError::InvalidArg)?;
+        with_fs_at2(old, new, |fs, _ra, _rb| {
             fs.tx(|tx| {
                 let old_parent = resolve(tx, old_parent)?;
                 let new_parent = resolve(tx, new_parent)?;
@@ -800,9 +940,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let mut node = resolve(tx, rel)?;
                 let kind = node.data().mode() & Node::MODE_TYPE;
                 node.data_mut().set_mode(kind | (mode & Node::MODE_PERM));
                 tx.sync_tree(node)
@@ -812,9 +952,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn set_times(&self, path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let mut node = resolve(tx, rel)?;
                 node.data_mut().set_atime(atime.0, atime.1);
                 node.data_mut().set_mtime(mtime.0, mtime.1);
                 tx.sync_tree(node)
@@ -823,9 +963,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let mut node = resolve(tx, path)?;
+                let mut node = resolve(tx, rel)?;
                 node.data_mut().set_uid(uid);
                 node.data_mut().set_gid(gid);
                 tx.sync_tree(node)
@@ -875,9 +1015,16 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        let result = with_fs(|fs| {
+        // /Volumes 合成目录:卷名枚举在通用层(每项 name+\n)
+        if matches!(
+            crate::volumes::route(path),
+            Some(crate::volumes::Route::VolumesRoot)
+        ) {
+            return crate::volumes::volumes_readdir(start, out, false);
+        }
+        let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let dir = resolve(tx, path)?;
+                let dir = resolve(tx, rel)?;
                 if !dir.data().is_dir() {
                     return Err(sys_error(FsError::NotDir));
                 }
@@ -907,9 +1054,16 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        let result = with_fs(|fs| {
+        // /Volumes 合成目录(dtype=4 表示目录):枚举在通用层
+        if matches!(
+            crate::volumes::route(path),
+            Some(crate::volumes::Route::VolumesRoot)
+        ) {
+            return crate::volumes::volumes_readdir(start, out, true);
+        }
+        let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let dir = resolve(tx, path)?;
+                let dir = resolve(tx, rel)?;
                 if !dir.data().is_dir() { return Err(sys_error(FsError::NotDir)); }
                 let mut children = Vec::new();
                 tx.child_nodes(dir.ptr(), &mut children)?;
@@ -942,8 +1096,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn symlink(&self, target: &str, link: &str) -> Result<(), FsError> {
-        let (parent, name) = parent_and_name(link).ok_or(FsError::InvalidArg)?;
-        with_fs(|fs| {
+        let rel = vol_rel(link);
+        let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
+        with_fs_at(link, |fs, _rel| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
                 let node = tx.create_node(parent.ptr(), name, Node::MODE_SYMLINK | 0o777, 0, 0)?;
@@ -955,9 +1110,9 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readlink(&self, path: &str, out: &mut [u8]) -> Result<usize, FsError> {
-        with_fs(|fs| {
+        with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
-                let node = resolve_once(tx, path)?;
+                let node = resolve_once(tx, rel)?;
                 if !node.data().is_symlink() {
                     return Err(sys_error(FsError::InvalidArg));
                 }
@@ -971,10 +1126,11 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn hardlink(&self, old: &str, new: &str) -> Result<(), FsError> {
-        let (parent, name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
-        with_fs(|fs| {
+        let rn = vol_rel(new);
+        let (parent, name) = parent_and_name(rn).ok_or(FsError::InvalidArg)?;
+        with_fs_at2(old, new, |fs, ro, _rn| {
             fs.tx(|tx| {
-                let node = resolve(tx, old)?;
+                let node = resolve(tx, ro)?;
                 let parent = resolve(tx, parent)?;
                 tx.link_node(parent.ptr(), name, node.ptr())
             })

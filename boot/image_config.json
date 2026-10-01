@@ -214,6 +214,26 @@
         "name": "su",
         "required": false,
         "build_target": "sudo-rs"
+      },
+      {
+        "name": "mount",
+        "required": true,
+        "build_target": "diskutils"
+      },
+      {
+        "name": "unmount",
+        "required": true,
+        "build_target": "diskutils"
+      },
+      {
+        "name": "mkfs",
+        "required": true,
+        "build_target": "diskutils"
+      },
+      {
+        "name": "vol",
+        "required": true,
+        "build_target": "diskutils"
       }
     ]
   },
@@ -446,6 +466,10 @@
         "target_spec": "userspace/x86_64-forma-dynamic.json",
         "cargo_target_dir": "third_party/.cache/shadow-target",
         "artifact_dir": "third_party/.cache/shadow-target/x86_64-forma-dynamic/release"
+      },
+      "diskutils": {
+        "target_spec": "userspace/x86_64-forma-dynamic.json",
+        "artifact_dir": "userspace/target/x86_64-forma-dynamic/release"
       },
       "sudo-rs": {
         "target_spec": "userspace/x86_64-forma-dynamic.json",
