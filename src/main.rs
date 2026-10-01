@@ -349,7 +349,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     // 飞行环物理地址:内核是 PIE,符号值是镜像内偏移,物理落点每次
     // 装载不同——打到这里供宿主测试直接 pmemsave 定位。
     idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
-    driver::kbdchan::init();
+    driver::kbdout::init();
     // 键盘共享帧：必须 ?PMM 就绪（含高内存）之后分配低地址帧 ?
     driver::uartchan::init();
     if vga::enable_framebuffer(unsafe { &*info }) {

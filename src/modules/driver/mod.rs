@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 use crate::sync::spinlock::SpinLock;
 
-pub mod kbdchan;
+pub mod kbdout;
 pub mod uartchan;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -3,7 +3,7 @@
 // ===== tty：控制台 pty 进程（全局唯一） =====
 //
 // 职责（见 docs/modules/tty-design.md §4）：
-//   1. 独占 kbdout 键盘环（login/sh 不再直读）
+//   1. 独占 kbdout 键盘环（内核键盘设备产出；login/sh 不直读）
 //   2. 槽位 0 = 控制台 pty：键盘输入经 libtty 行规程 → 整行写 master
 //   3. 输出线程：read(master) → ONLCR → 写串口（fd 1）
 //

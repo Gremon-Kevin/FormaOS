@@ -4,7 +4,6 @@ members = [
     "ringstress",
     "devmgr",
     "drvdemo",
-    "keybdmgr",
     "fpstress",
     "dsm_list",
     "devfstest",

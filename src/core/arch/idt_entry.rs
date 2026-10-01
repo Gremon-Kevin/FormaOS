@@ -243,12 +243,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             if st & 1 != 0 {
                 let sc = unsafe { crate::io::inb(0x60) };
                 // 输入链路取证:code 30 = IRQ1 原始 scancode(含 make/break/E0)。
-                // 与用户态最终解码结果对比即可二分丢键发生在内核侧还是
-                // keybdmgr→kbdout→tty 链。
                 crate::flight::trace(30, sc as u64);
-                // M4：scancode 进共享通道（中断→用户态），由 keybdmgr 服务解码。
-                crate::driver::kbdchan::push(sc);
-                crate::syscall::wake_stdin_readers();
+                // 键盘是 devmgr 管理的内核设备(D4):内核解码后直接写 kbdout 环
+                // (keybdmgr 已终结,解码在驱动内完成)。
+                crate::driver::kbdout::feed(sc);
             }
             // LAPIC EOI 必不可少:IOAPIC 接管后 IRQ1 经 LAPIC vector 33 交付,
             // 只 EOI 8259 不清 LAPIC ISR 位 → 同向量后续中断被抑制
@@ -258,7 +256,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         }
         36 => {
                         // COM1 RX：读 LSR 直到无数据就绪，字节进串口输入共享通道。
-            // 用户态 keybdmgr 汇聚后写 kbdout，tty/login 经行规程消费。
+            // 字节进串口输入共享通道，tty 经行规程消费。
             loop {
                 let lsr = unsafe { crate::io::inb(0x3F8 + 5) };
                 if lsr & 1 == 0 {

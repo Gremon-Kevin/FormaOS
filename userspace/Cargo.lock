@@ -285,14 +285,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "keybdmgr"
-version = "0.1.0"
-dependencies = [
- "libc",
- "libsystem-sys",
-]
-
-[[package]]
 name = "killtest"
 version = "0.1.0"
 dependencies = [

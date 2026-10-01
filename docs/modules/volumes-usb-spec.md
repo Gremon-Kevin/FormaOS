@@ -9,7 +9,7 @@
 | D1 | USB 大容量存储盘（BBB/UAS）**属于本期**"新磁盘设备自动挂载 /Volumes"范围 | 是，同期做 |
 | D2 | "硬件光标设备"= **鼠标（指点设备）**，devmgr 定位类似 Windows 设备管理器；屏幕呈现由内核 framebuffer 软件光标承担（GPU cursor plane 后议） | 是 |
 | D3 | PS/2 代码删除时机 = **USB 键盘可用并验证后**；过渡期 PS/2 是测试主力 | 是 |
-| D4 | 输入架构**参照 macOS 分层**：内核只产原始 HID 事件（不知道布局），用户态事件服务做布局解码与分发 | 是 |
+| D4 | 输入架构：键盘/鼠标是 **devmgr 管理的普通内核设备**——内核驱动解码并发布事件环（kbdout 等），无独立用户态输入进程（推翻早先"macOS 分层"提案，用户改主意） | 是 |
 | D5 | 文件系统用 crates.io 现成实现：FAT32 用 `fatfs` crate（no_std+alloc，含 format）；exFAT 视 crate 成熟度，无够格 R/W 实现则推迟 | 补充确认 |
 | D6 | 不自研 PS/2 键盘增强；鼠标呈现先软件光标 | 补充确认 |
 
@@ -56,21 +56,21 @@ PCI 枚举 xHCI controller(qemu-xhci) → 运行时寄存器/门铃/事件环
 - MSC 用 **Bulk-Only Transport (BBB)** 先行（简单、QEMU usb-storage 即此协议）；UAS 后置。
 - 设备模型：每个 USB 设备在 devmgr 设备表占位（class、状态、心跳同现有模型）。
 
-### 2.3 输入栈（macOS 分层，D4）
+### 2.3 输入栈（键盘=devmgr 管理的普通设备，D4 修订版）
 
 ```
-内核驱动层(不知布局,只报原始事件):
-  usbhid(USB HID)  /  ps2kbd(过渡期适配器,产同格式事件)
-  → 原始 HID 事件流: (device_id, type: KEY|BUTTON|REL_X|REL_Y, code, value)
-  → 内核事件队列(每类设备一环,SHM)
-用户态:  hidmgr(devmgr 管理,替代 keybdmgr 的正统继任者)
-  → 键盘: 布局表(US QWERTY,自 keybdmgr 迁移) → 字节流 → 现有 kbdout 环(tty 零改动)
-  → 鼠标: 事件供消费(软件光标由内核 framebuffer 绘制,读内核鼠标位置)
+内核设备驱动(解码+事件环发布):
+  ps2kbd(内核,现有)  /  usbkbd、usbmouse(P5,内核 xHCI HID 驱动)
+  → 解码后的输入字节/事件写内核创建的 SHM 事件环
+      键盘: "kbdout" 环(布局与现协议一致,head@0 tail@4 cap@8 data@16)
+      鼠标: "mouseout" 环(按键/相对位移事件)
+  → 设备在 devmgr 设备表占位(kernel=1),从属关系与其它设备一致
+用户态:  tty 直读 kbdout(零改动);光标由内核 framebuffer 软件光标绘制
 ```
 
-- **keybdmgr 删除**；其解码表迁入 hidmgr（布局属用户态，macOS 同款分层）。
-- **tty 消费端零改动**（仍读 kbdout 环）。
-- PS/2 过渡期以"原始事件适配器"形态留在内核（产同格式 HID 事件），USB 键盘验证后整体删除（D3）。
+- **keybdmgr 删除**；解码表（US QWERTY）自 keybdmgr 迁入内核 keyboard 驱动。
+- 无用户态输入事件层（早先 macOS 分层提案作废）。
+- PS/2 过渡期保留现状形态，USB 键盘验证后整体删除（D3）。
 
 ### 2.4 删除清单（Phase 7，D3 触发时）
 
@@ -83,7 +83,7 @@ PCI 枚举 xHCI controller(qemu-xhci) → 运行时寄存器/门铃/事件环
 |---|---|---|
 | P1 | 多盘块层重构 + 挂载表 + /Volumes 自动挂载 + mkfs/mount/unmount/改名（RedoxFS 宗卷） | 双盘启动：/Volumes/disk1 出现；mkfs 后挂载、读写、改名、卸载全通 |
 | P2 | FAT32 R/W（fatfs crate）+ mkfs.fat32 + FAT 卷自动挂载/改名 | FAT 宗卷创建/读/写/重启后数据仍在 |
-| P3 | 输入架构 macOS 化：内核原始 HID 事件 + hidmgr；keybdmgr 删除 | 键盘输入全链路（shfeat）在 hidmgr 路径下通过 |
+| P3 | 键盘=devmgr 普通内核设备：内核解码→kbdout 环；keybdmgr 删除 | 键盘输入全链路（shfeat）在内核解码路径下通过 |
 | P4 | xHCI 骨架：PCI 枚举、事件环、设备枚举、SET_ADDRESS | 枚举出 qemu-xhci 与挂载的 USB 设备描述符（串口日志） |
 | P5 | USB HID keyboard + mouse；PS/2→HID 事件适配器 | USB 键盘全链路打字（shfeat）；鼠标事件流可见 |
 | P6 | USB MSC(BBB)；USB 盘热插拔 → devmgr → /Volumes 自动挂卸 | USB 盘 mkfs/挂载/读写/拔插 |

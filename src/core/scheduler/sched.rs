@@ -565,9 +565,9 @@ fn tick_current_thread_bookkeeping(now: u64) {
 
 pub fn tick() {
     time::tick(); // advance wall clock
-    // 键盘兜底轮询:IRQ1 丢失/迟到时 8042 OBF 挂着待读字节,tick 代排空
-    // (详见 kbdchan::tick_drain;正常路径 OBF=0 零开销)。
-    // BISECT: crate::driver::kbdchan::tick_drain();
+    // 键盘兜底轮询:IRQ1 边沿在长 IF 关窗丢失时,8042 OBF 挂着待读字节,
+    // tick 代排空并走内核解码(详见 kbdout::tick_drain;OBF=0 时零开销)。
+    crate::driver::kbdout::tick_drain();
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
