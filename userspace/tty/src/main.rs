@@ -244,6 +244,8 @@ fn main() {
     }
 
     // 4. 主循环：输入（kbdout→行规程→master）+ 输出（master→ONLCR→串口）
+    //    注意:本循环严禁向 stderr/串口打印诊断(会混入 shell 回显污染
+    //    行内容);存活/流量观测一律走内核飞行环或 pmem 快照。
     let mut st = libtty::LineState::new();
     loop {
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
