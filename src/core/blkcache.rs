@@ -22,6 +22,8 @@ const DIRTY_THRESHOLD: usize = 1024;
 const SB_MAGIC: u64 = 0x464F524D_534E5053;
 
 struct Entry {
+    /// 宗卷号(0=根卷)。跨卷键隔离,槽位键=(vol, number)。
+    vol: u8,
     number: u64,
     data: [u8; BLOCK],
     dirty: bool,
@@ -144,8 +146,11 @@ static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
     inited: false,
 });
 
-fn slot_of(number: u64) -> usize {
-    number.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize % CACHE_BLOCKS
+fn slot_of(vol: usize, number: u64) -> usize {
+    (vol as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(number.wrapping_mul(0x9e37_79b9_7f4a_7c15) as u64) as usize
+        % CACHE_BLOCKS
 }
 
 // 诊断计数器:lookup 前后读 reset/read/miss,定位解析路径的物理 I/O。
@@ -200,13 +205,13 @@ pub fn diag_ring_dump() {
 }
 
 /// 物理读(绕过缓存,分区相对块号)。
-fn phys_read(block: u64, buf: &mut [u8]) -> bool {
+fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8;
+    let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
     let ok = if crate::virtio_blk::present() {
         crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
     } else {
-        crate::ahci::read_sectors(lba, sectors, buf).is_ok()
+        crate::ahci::read_sectors(vol, lba, sectors, buf).is_ok()
     };
     if !ok {
         phys_fail_diag(false, block, sectors);
@@ -215,13 +220,13 @@ fn phys_read(block: u64, buf: &mut [u8]) -> bool {
 }
 
 /// 物理写(绕过缓存)。
-fn phys_write(block: u64, buf: &[u8]) -> bool {
+fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8;
+    let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
     let ok = if crate::virtio_blk::present() {
         crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
     } else {
-        crate::ahci::write_sectors(lba, sectors, buf).is_ok()
+        crate::ahci::write_sectors(vol, lba, sectors, buf).is_ok()
     };
     if !ok {
         phys_fail_diag(true, block, sectors);
@@ -256,7 +261,7 @@ fn persist_sb_locked(c: &mut Cache) {
     for (i, id) in ids.iter().take(n).enumerate() {
         sb[40 + i * 8..48 + i * 8].copy_from_slice(&id.to_le_bytes());
     }
-    phys_write(c.log.start, &sb);
+    phys_write(0, c.log.start, &sb);
 }
 
 /// 初始化(挂载时调用一次):total = 分区总 4K 块数,log_blocks = 尾部日志区块数。
@@ -279,7 +284,7 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
     // remount 重入:先清空上一世代的活跃快照,防 id/集合重复。
     c.active = SnapMap { ids: Vec::new(), sets: Vec::new() };
     let mut sb = [0u8; BLOCK];
-    if phys_read(c.log.start, &mut sb) && u64::from_le_bytes(sb[0..8].try_into().unwrap()) == SB_MAGIC
+    if phys_read(0, c.log.start, &mut sb) && u64::from_le_bytes(sb[0..8].try_into().unwrap()) == SB_MAGIC
     {
         let wi = u64::from_le_bytes(sb[8..16].try_into().unwrap());
         let nid = u64::from_le_bytes(sb[24..32].try_into().unwrap());
@@ -304,7 +309,7 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
                 for r in 0..wi {
                     let rb = c.log.start + 1 + r * 2;
                     let mut hdr = [0u8; BLOCK];
-                    if !phys_read(rb, &mut hdr) {
+                    if !phys_read(0, rb, &mut hdr) {
                         break;
                     }
                     let sid = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
@@ -327,10 +332,10 @@ fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]
     let mut hdr = [0u8; BLOCK];
     hdr[0..8].copy_from_slice(&snap_id.to_le_bytes());
     hdr[8..16].copy_from_slice(&block.to_le_bytes());
-    if !phys_write(rb, &hdr) {
+    if !phys_write(0, rb, &hdr) {
         return false;
     }
-    if !phys_write(rb + 1, data) {
+    if !phys_write(0, rb + 1, data) {
         return false;
     }
     c.log.write_idx += 1;
@@ -339,21 +344,21 @@ fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]
 }
 
 /// 读(块号 = 分区相对 4K 块;buf 长度须为 4K 倍数)。
-pub fn read_at(block: u64, buffer: &mut [u8]) -> Result<(), ()> {
+pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
         return Err(());
     }
     let mut c = CACHE.lock();
     if !c.inited {
-        return if phys_read(block, buffer) { Ok(()) } else { Err(()) };
+        return if phys_read(vol, block, buffer) { Ok(()) } else { Err(()) };
     }
     let nblocks = buffer.len() / BLOCK;
     DIAG_READS.fetch_add(nblocks as u64, Ordering::Relaxed);
     for i in 0..nblocks {
         let number = block + i as u64;
-        let slot = slot_of(number);
+        let slot = slot_of(vol, number);
         match c.slots[slot].as_ref() {
-            Some(e) if e.number == number => {
+            Some(e) if e.vol as usize == vol && e.number == number => {
                 buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&e.data);
             }
             _ => {
@@ -369,12 +374,12 @@ pub fn read_at(block: u64, buffer: &mut [u8]) -> Result<(), ()> {
                     }
                 }
                 let mut data = [0u8; BLOCK];
-                if !phys_read(number, &mut data) {
+                if !phys_read(vol, number, &mut data) {
                     return Err(());
                 }
                 diag_ring_push(number, &data);
                 buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&data);
-                c.slots[slot] = Some(Entry { number, data, dirty: false, dseq: 0 });
+                c.slots[slot] = Some(Entry { vol: vol as u8, number, data, dirty: false, dseq: 0 });
             }
         }
     }
@@ -382,26 +387,27 @@ pub fn read_at(block: u64, buffer: &mut [u8]) -> Result<(), ()> {
 }
 
 /// 写(写回:标脏;快照 CoW 先行)。
-pub fn write_at(block: u64, buffer: &[u8]) -> Result<(), ()> {
+pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
         return Err(());
     }
     let mut c = CACHE.lock();
     if !c.inited {
-        return if phys_write(block, buffer) { Ok(()) } else { Err(()) };
+        return if phys_write(vol, block, buffer) { Ok(()) } else { Err(()) };
     }
     let nblocks = buffer.len() / BLOCK;
     for i in 0..nblocks {
         let number = block + i as u64;
-        let slot = slot_of(number);
-        let cached = matches!(c.slots[slot].as_ref(), Some(e) if e.number == number);
+        let slot = slot_of(vol, number);
+        let cached = matches!(c.slots[slot].as_ref(), Some(e) if e.vol as usize == vol && e.number == number);
         // CoW:为每个未保存该块的活跃快照追加日志记录(同步落盘)。
-        if !c.active.is_empty() {
+        // 快照仅限根卷(卷 0);数据卷写穿不参与快照。
+        if !c.active.is_empty() && vol == 0 {
             let cur: [u8; BLOCK] = if cached {
                 c.slots[slot].as_ref().unwrap().data
             } else {
                 let mut old = [0u8; BLOCK];
-                if !phys_read(number, &mut old) {
+                if !phys_read(vol, number, &mut old) {
                     return Err(());
                 }
                 old
@@ -445,7 +451,7 @@ pub fn write_at(block: u64, buffer: &[u8]) -> Result<(), ()> {
         // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
         c.dseq += 1;
         let dseq = c.dseq;
-        if !phys_write(number, buffer) {
+        if !phys_write(vol, number, buffer) {
             return Err(());
         }
         let mut was_dirty = false;
@@ -463,7 +469,7 @@ pub fn write_at(block: u64, buffer: &[u8]) -> Result<(), ()> {
                 // 撞槽:旧内容已同步落盘(写穿语义),直接替换槽位即可。
                 let mut data = [0u8; BLOCK];
                 data[..buffer.len()].copy_from_slice(buffer);
-                c.slots[slot] = Some(Entry { number, data, dirty: false, dseq });
+                c.slots[slot] = Some(Entry { vol: vol as u8, number, data, dirty: false, dseq });
             }
         }
     }
@@ -498,8 +504,9 @@ fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Re
     for k in 0..take {
         let (_, si) = list[k];
         let data = c.slots[si].as_ref().unwrap().data;
+        let vol = c.slots[si].as_ref().unwrap().vol as usize;
         let number = c.slots[si].as_ref().unwrap().number;
-        if !phys_write(number, &data) {
+        if !phys_write(vol, number, &data) {
             return Err(());
         }
         if let Some(e) = c.slots[si].as_mut() {
@@ -524,7 +531,7 @@ pub fn flush() -> Result<(), ()> {
     if crate::virtio_blk::present() {
         crate::virtio_blk::flush_cache()
     } else {
-        crate::ahci::flush_cache()
+        crate::ahci::flush_cache(0)
     }
 }
 
@@ -572,7 +579,7 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
     for r in 0..cap {
         let rb = start + 1 + r * 2;
         let mut hdr = [0u8; BLOCK];
-        if !phys_read(rb, &mut hdr) {
+        if !phys_read(0, rb, &mut hdr) {
             return Err(());
         }
         let sid = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
@@ -581,7 +588,7 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
             continue;
         }
         let mut data = [0u8; BLOCK];
-        if !phys_read(rb + 1, &mut data) {
+        if !phys_read(0, rb + 1, &mut data) {
             return Err(());
         }
         match picked.iter().position(|x| x.1 == blk) {
@@ -599,10 +606,10 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
     // 磁盘上的快照后内容会静默复活。
     for (sid, blk, data) in &picked {
         crate::flight::trace(10, ((*sid as u64) << 32) | (*blk & 0xFFFFFFFF));
-        if !phys_write(*blk, data) {
+        if !phys_write(0, *blk, data) {
             return Err(());
         }
-        let slot = slot_of(*blk);
+        let slot = slot_of(0, *blk);
         let mut applied = false;
         if let Some(e) = c.slots[slot].as_mut() {
             if e.number == *blk {
@@ -624,6 +631,6 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
     if crate::virtio_blk::present() {
         crate::virtio_blk::flush_cache()
     } else {
-        crate::ahci::flush_cache()
+        crate::ahci::flush_cache(0)
     }
 }

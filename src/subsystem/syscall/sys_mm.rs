@@ -784,17 +784,6 @@ fn rtld_map_pages_common(
     frames: &[(u64, bool)],
     target: u64,
 ) -> usize {
-    // 取证:安装前转储首帧内容(节流)。若帧到手即内核内部数据 = 帧获取
-    // 层(缓存/复读)错误;若到手正确而用户页稍后变坏 = 安装/回收层错误。
-    static DIAG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    if DIAG.load(core::sync::atomic::Ordering::Relaxed) < 8 {
-        DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        for (frame, _) in frames.iter().take(2) {
-            let head = unsafe { core::ptr::read_volatile(vmm::phys_win(*frame) as *const u64) };
-            crate::idt::serial_hex_line("[RTLDIAG] frame=", *frame);
-            crate::idt::serial_hex_line("[RTLDIAG] head=", head);
-        }
-    }
     let mut installed = 0usize;
     vmm::with_user_page_tables(|| {
         for (index, (frame, executable)) in frames.iter().enumerate() {
@@ -807,22 +796,17 @@ fn rtld_map_pages_common(
         true
     });
     // 安装后审计:已安装帧在 release 之前 refcount 必 ≥2(cache+lease/temp
-    // 与 PTE)。若已归零 = 帧在本次 syscall 内被提前释放——覆盖用户页的
-    // 页表复用风暴的直接指纹。
+    // 与 PTE)。若已归零 = 帧在本次 syscall 内被提前释放。遥测只进飞行环
+    // (code42),严禁串口打印(会混入 shell 回显)。
     static AUDIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     for (index, (frame, _)) in frames.iter().enumerate() {
         if index >= installed {
             break;
         }
-        let refs = pmm::get_refcount(*frame);
-        if refs == 0 {
+        if pmm::get_refcount(*frame) == 0 {
             let n = AUDIT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if n < 8 {
                 crate::flight::trace(42, *frame);
-                crate::idt::serial_line("[RTLDIAG] installed frame refcount ZERO before release");
-                crate::idt::serial_hex_line("[RTLDIAG] frame=", *frame);
-                crate::idt::serial_hex_line("[RTLDIAG] target=", target);
-                crate::idt::serial_hex_line("[RTLDIAG] index=", index as u64);
             }
         }
     }

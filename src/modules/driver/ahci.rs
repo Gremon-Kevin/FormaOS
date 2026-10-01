@@ -39,7 +39,11 @@ const CMD_FRE: u32 = 1 << 4;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const SATA_SIG: u32 = 0x0000_0101;
-const PARTITION_LBA: u64 = 1024;
+/// 根卷的分区起始偏移已移交 redoxfs_disk 层(FormaDisk.lba_base):
+/// AHCI 驱动现在面向整盘(LBA=0 起),多盘靠 disk 索引选择端口。
+pub const ROOT_PARTITION_LBA: u64 = 1024;
+/// 多盘上限(q35 ich9-ahci 6 端口,测试场景根盘+数据盘足够)。
+const MAX_AHCI_DISKS: usize = 4;
 const PCI_COMMAND: u8 = 0x04;
 const PCI_INTERRUPT_LINE: u8 = 0x3C;
 const PCI_CAPABILITY_LIST: u8 = 0x34;
@@ -104,6 +108,7 @@ enum RequestState {
 #[derive(Clone, Copy)]
 struct Request {
     state: RequestState,
+    port: usize,
     lba: u64,
     sectors: u16,
     buffer: *mut u8,
@@ -119,6 +124,7 @@ impl Request {
     const fn empty() -> Self {
         Self {
             state: RequestState::Free,
+            port: 0,
             lba: 0,
             sectors: 0,
             buffer: core::ptr::null_mut(),
@@ -195,13 +201,41 @@ impl RequestPool {
     }
 }
 
-struct Controller {
-    hba: *mut u8,
-    port: usize,
+/// 每端口持久状态(P1 多盘):命令表/FB 内存的分配与容量在 IDENT 时确定。
+#[derive(Clone, Copy)]
+struct PortCtx {
+    present: bool,
+    index: usize,
     clb: pmm::PhysAddr,
     fb: pmm::PhysAddr,
     ctba: pmm::PhysAddr,
     sectors: u64,
+    active_slots: u32,
+    complete_slots: u32,
+    failed_slots: u32,
+}
+
+impl PortCtx {
+    const fn absent() -> Self {
+        PortCtx {
+            present: false,
+            index: 0,
+            clb: 0,
+            fb: 0,
+            ctba: 0,
+            sectors: 0,
+            active_slots: 0,
+            complete_slots: 0,
+            failed_slots: 0,
+        }
+    }
+}
+
+struct Controller {
+    hba: *mut u8,
+    /// 已枚举端口(并发:每端口独立命令引擎/槽位掩码,请求携带目标端口)。
+    ports: [PortCtx; MAX_AHCI_DISKS],
+    disk_count: usize,
     pci: PciDevice,
     /// Controller capabilities captured during initialization.  The worker
     /// must not depend on mutable MMIO capability registers while submitting.
@@ -210,13 +244,27 @@ struct Controller {
     slots: u8,
     ncq: bool,
     msi: bool,
-    active_slots: u32,
-    complete_slots: u32,
-    failed_slots: u32,
     requests: RequestPool,
 }
 
 unsafe impl Send for Controller {}
+
+#[inline]
+fn port_ctx(controller: &Controller, port_idx: usize) -> &PortCtx {
+    &controller.ports[port_idx]
+}
+
+#[inline]
+fn port_ctx_mut(controller: &mut Controller, port_idx: usize) -> &mut PortCtx {
+    &mut controller.ports[port_idx]
+}
+
+#[inline]
+unsafe fn port_base_at(controller: &Controller, port_idx: usize) -> *mut u8 {
+    controller
+        .hba
+        .add(HBA_PORT + controller.ports[port_idx].index * PORT_SIZE)
+}
 
 static AHCI: SpinLock<Option<Controller>> = SpinLock::new(None);
 static WORK_ITEM: SpinLock<Option<usize>> = SpinLock::new(None);
@@ -328,9 +376,7 @@ unsafe fn unmask_pic_irq(irq: u8) {
     outb(port, inb(port) & !bit);
 }
 
-unsafe fn port_base(controller: &Controller) -> *mut u8 {
-    controller.hba.add(HBA_PORT + controller.port * PORT_SIZE)
-}
+
 
 unsafe fn wait_clear(port: *mut u8, mask: u32) -> bool {
     // Port-engine startup (PxCR clearing after ST) can take a while under
@@ -348,8 +394,8 @@ unsafe fn wait_clear(port: *mut u8, mask: u32) -> bool {
 /// Reset a failed port without touching request ownership. The caller decides
 /// whether retry is safe: reads may be replayed once, writes must surface an
 /// error because a device can have accepted the data before reporting TFES.
-unsafe fn recover_port(controller: &mut Controller) -> bool {
-    let port = port_base(controller);
+unsafe fn recover_port(controller: &mut Controller, port_idx: usize) -> bool {
+    let port = port_base_at(controller, port_idx);
     let command = read32(port, PX_CMD);
     write32(port, PX_CMD, command & !(CMD_ST | CMD_FRE));
     if !wait_clear(port, CMD_CR | CMD_FR) {
@@ -358,11 +404,11 @@ unsafe fn recover_port(controller: &mut Controller) -> bool {
 
     write32(port, PX_SERR, u32::MAX);
     write32(port, PX_IS, u32::MAX);
-    write32(controller.hba, HBA_IS, 1u32 << controller.port);
-    write32(port, PX_CLB, controller.clb as u32);
-    write32(port, PX_CLB + 4, (controller.clb >> 32) as u32);
-    write32(port, PX_FB, controller.fb as u32);
-    write32(port, PX_FB + 4, (controller.fb >> 32) as u32);
+    write32(controller.hba, HBA_IS, 1u32 << controller.ports[port_idx].index);
+    write32(port, PX_CLB, controller.ports[port_idx].clb as u32);
+    write32(port, PX_CLB + 4, (controller.ports[port_idx].clb >> 32) as u32);
+    write32(port, PX_FB, controller.ports[port_idx].fb as u32);
+    write32(port, PX_FB + 4, (controller.ports[port_idx].fb >> 32) as u32);
     write32(port, PX_CMD, (command & !(CMD_ST | CMD_FRE)) | CMD_FRE | CMD_ST);
     true
 }
@@ -434,6 +480,7 @@ unsafe fn build_prdt(table: *mut CmdTable, buffer: *mut u8, bytes: usize) -> Opt
 /// leave the request owned by the IRQ path.
 unsafe fn submit_command(
     controller: &mut Controller,
+    port_idx: usize,
     command: u8,
     lba: u64,
     sectors: u16,
@@ -444,7 +491,7 @@ unsafe fn submit_command(
     if bytes == 0 || bytes > MAX_PRDT * PRDT_MAX_BYTES {
         return Err(());
     }
-    let port = port_base(controller);
+    let port = port_base_at(controller, port_idx);
     if read32(port, PX_TFD) & 0x88 != 0 {
         crate::idt::serial_hex_line("[AHCI] tfd busy/err=", read32(port, PX_TFD) as u64);
         return Err(());
@@ -454,8 +501,8 @@ unsafe fn submit_command(
         crate::idt::serial_line("[AHCI] no slot");
         return Err(());
     };
-    let header = (vmm::phys_win(controller.clb) as *mut CmdHeader).add(slot);
-    let table_phys = controller.ctba + (slot as u64) * 4096;
+    let header = (vmm::phys_win(controller.ports[port_idx].clb) as *mut CmdHeader).add(slot);
+    let table_phys = controller.ports[port_idx].ctba + (slot as u64) * 4096;
     let table = vmm::phys_win(table_phys) as *mut CmdTable;
     core::ptr::write_bytes(table.cast::<u8>(), 0, 4096);
     // DW0: CFL=5 (20-byte H2D register FIS); bit6 is the W (host→device
@@ -501,7 +548,7 @@ unsafe fn submit_command(
     write32(port, PX_IS, u32::MAX);
     write32(port, PX_SERR, u32::MAX);
     let slot_bit = 1u32 << slot;
-    controller.active_slots |= slot_bit;
+    controller.ports[port_idx].active_slots |= slot_bit;
     write32(port, PX_CI, read32(port, PX_CI) | (1 << slot));
     Ok(slot as u8)
 }
@@ -511,21 +558,22 @@ unsafe fn submit_command(
 /// marks the request complete.
 unsafe fn wait_for_slot(
     controller: &mut Controller,
+    port_idx: usize,
     slot: u8,
     command: u8,
     lba: u64,
 ) -> Result<(), ()> {
-    let port = port_base(controller);
+    let port = port_base_at(controller, port_idx);
     let slot_bit = 1u32 << slot;
     for _ in 0..2_000_000u32 {
         if read32(port, PX_CI) & slot_bit == 0 && read32(port, PX_SACT) & slot_bit == 0 {
             let interrupt_status = read32(port, PX_IS);
             let task_file = read32(port, PX_TFD);
             let ok = interrupt_status & PX_IS_TFES == 0 && task_file & 0x89 == 0;
-            controller.active_slots &= !slot_bit;
-            controller.complete_slots |= slot_bit;
+            controller.ports[port_idx].active_slots &= !slot_bit;
+            controller.ports[port_idx].complete_slots |= slot_bit;
             if !ok {
-                controller.failed_slots |= slot_bit;
+                controller.ports[port_idx].failed_slots |= slot_bit;
             }
             if !ok {
                 crate::idt::serial_hex_line("[AHCI] command=", command as u64);
@@ -541,13 +589,14 @@ unsafe fn wait_for_slot(
     crate::idt::serial_hex_line("[AHCI] timeout lba=", lba);
     crate::idt::serial_hex_line("[AHCI] timeout ci=", read32(port, PX_CI) as u64);
     crate::idt::serial_hex_line("[AHCI] timeout is=", read32(port, PX_IS) as u64);
-    controller.active_slots &= !(1u32 << slot);
-    controller.failed_slots |= 1u32 << slot;
+    controller.ports[port_idx].active_slots &= !(1u32 << slot);
+    controller.ports[port_idx].failed_slots |= 1u32 << slot;
     Err(())
 }
 
 unsafe fn issue_and_wait(
     controller: &mut Controller,
+    port_idx: usize,
     command: u8,
     lba: u64,
     sectors: u16,
@@ -555,8 +604,8 @@ unsafe fn issue_and_wait(
     bytes: usize,
     write: bool,
 ) -> Result<u8, ()> {
-    let slot = submit_command(controller, command, lba, sectors, buffer, bytes, write)?;
-    wait_for_slot(controller, slot, command, lba)?;
+    let slot = submit_command(controller, port_idx, command, lba, sectors, buffer, bytes, write)?;
+    wait_for_slot(controller, port_idx, slot, command, lba)?;
     Ok(slot)
 }
 
@@ -566,6 +615,7 @@ unsafe fn issue_request(controller: &mut Controller, request: Request) -> Result
     let command = if request.write { 0x35 } else { 0x25 };
     let first = issue_and_wait(
         controller,
+        request.port,
         command,
         request.lba,
         request.sectors,
@@ -575,8 +625,9 @@ unsafe fn issue_request(controller: &mut Controller, request: Request) -> Result
     );
     match first {
         Ok(slot) => Ok(slot),
-        Err(()) if !request.write && recover_port(controller) => issue_and_wait(
+        Err(()) if !request.write && recover_port(controller, request.port) => issue_and_wait(
             controller,
+            request.port,
             command,
             request.lba,
             request.sectors,
@@ -606,14 +657,44 @@ pub fn init() -> Result<(), ()> {
     unsafe {
         write32(hba, HBA_GHC, read32(hba, HBA_GHC) | GHC_AE | GHC_IE);
         let implemented = read32(hba, HBA_PI);
+        // P1 多盘:枚举所有 link-up 且 IDENT 成功的端口,每端口一份命令表。
+        // 磁盘序号 = 枚举顺序(disk 0 = 根盘)。
+        let cap0 = read32(hba, HBA_CAP);
+        let mut controller = Controller {
+            hba,
+            ports: [PortCtx::absent(); MAX_AHCI_DISKS],
+            disk_count: 0,
+            pci,
+            cap: cap0,
+            cap2: read32(hba, HBA_CAP2),
+            slots: ((cap0 & 0x1F) + 1).min(32) as u8,
+            ncq: cap0 & (1 << 30) != 0,
+            msi: false,
+            requests: RequestPool::new(),
+        };
+        let mut identify = match pmm::alloc_frame_below(1u64 << 32) {
+            Some(f) => f,
+            None => { crate::idt::serial_line("[AHCI] no ident"); return Err(()); }
+        };
+        crate::idt::serial_line("[AHCI] ident begin");
+        // The IDENTIFY buffer must be read through the forced sparse
+        // mapping: phys_win() shortcuts to the identity VA for frames
+        // below 1 GiB, and on single-CPU boots that identity view can
+        // alias a different physical page (QEMU's DMA lands in real RAM
+        // — prdbc=512 — while the identity read returns zeros, which
+        // fails the whole root mount). phys_win_high() builds and
+        // invalidates the high-half mapping explicitly.
+        let buf_virt = vmm::phys_win_high(identify);
         for port_index in 0..32 {
+            if controller.disk_count >= MAX_AHCI_DISKS {
+                break;
+            }
             if implemented & (1 << port_index) == 0 {
                 continue;
             }
             let port = hba.add(HBA_PORT + port_index * PORT_SIZE);
             let ssts = read32(port, PX_SSTS);
             if ssts & 0x0F != 3 || (ssts >> 8) & 0x0F != 1 || read32(port, 0x24) != SATA_SIG {
-                crate::idt::serial_hex_line("[AHCI] port skip ssts=", ssts as u64);
                 continue;
             }
             write32(port, PX_CMD, read32(port, PX_CMD) & !(CMD_ST | CMD_FRE));
@@ -673,49 +754,21 @@ pub fn init() -> Result<(), ()> {
             // while its waiter never receives IRQ11/MSI.
             write32(port, PX_IE, u32::MAX);
             write32(port, PX_CMD, read32(port, PX_CMD) | CMD_FRE | CMD_ST);
-            let cap = read32(hba, HBA_CAP);
-            let mut controller = Controller {
-                hba,
-                port: port_index,
+            let di = controller.disk_count;
+            controller.ports[di] = PortCtx {
+                present: true,
+                index: port_index,
                 clb,
                 fb,
                 ctba,
                 sectors: 0,
-                pci,
-                cap,
-                cap2: read32(hba, HBA_CAP2),
-                slots: ((cap & 0x1F) + 1).min(32) as u8,
-                ncq: cap & (1 << 30) != 0,
-                msi: false,
                 active_slots: 0,
                 complete_slots: 0,
                 failed_slots: 0,
-                requests: RequestPool::new(),
             };
-            let identify = match pmm::alloc_frame_below(1u64 << 32) {
-                Some(f) => f,
-                None => { crate::idt::serial_line("[AHCI] no ident"); return Err(()); }
-            };
-            crate::idt::serial_line("[AHCI] ident begin");
-            // The IDENTIFY buffer must be read through the forced sparse
-            // mapping: phys_win() shortcuts to the identity VA for frames
-            // below 1 GiB, and on single-CPU boots that identity view can
-            // alias a different physical page (QEMU's DMA lands in real RAM
-            // — prdbc=512 — while the identity read returns zeros, which
-            // fails the whole root mount). phys_win_high() builds and
-            // invalidates the high-half mapping explicitly.
-            let buf_virt = vmm::phys_win_high(identify);
             let mut ident_ok = false;
             for attempt in 0..3u32 {
-                let issued = issue_and_wait(
-                    &mut controller,
-                    0xEC,
-                    0,
-                    0,
-                    buf_virt,
-                    512,
-                    false,
-                );
+                let issued = issue_and_wait(&mut controller, di, 0xEC, 0, 0, buf_virt, 512, false);
                 let sectors = if issued.is_ok() {
                     let words = core::slice::from_raw_parts(buf_virt as *const u16, 256);
                     (words[100] as u64)
@@ -725,50 +778,43 @@ pub fn init() -> Result<(), ()> {
                 } else {
                     0
                 };
-                if issued.is_ok() && sectors > PARTITION_LBA {
-                    controller.sectors = sectors;
+                if issued.is_ok() && sectors > 0 {
+                    controller.ports[di].sectors = sectors;
                     ident_ok = true;
                     break;
                 }
-                // Dump what the controller actually saw: prdbc=512 with an
-                // all-zero/garbage buffer means the transfer direction was
-                // wrong (or the command never ran); clb_reg must match
-                // controller.clb for the doorbell to have processed our list.
-                let header = (vmm::phys_win(controller.clb) as *const CmdHeader).add(0);
-                let prdt0 = (vmm::phys_win(controller.ctba) as *const CmdTable)
-                    .byte_add(core::mem::offset_of!(CmdTable, prdt))
-                    .cast::<Prdt>();
-                let dba = ((*prdt0).dbau as u64) << 32 | (*prdt0).dba as u64;
-                let port = port_base(&controller);
-                crate::idt::serial_hex_line("[AHCI] ident prdbc=", (*header).prdbc as u64);
-                crate::idt::serial_hex_line("[AHCI] ident dba=", dba);
-                crate::idt::serial_hex_line("[AHCI] ident frame=", identify);
-                crate::idt::serial_hex_line(
-                    "[AHCI] ident clb_reg=",
-                    ((read32(port, PX_CLB + 4) as u64) << 32 | read32(port, PX_CLB) as u64),
-                );
-                crate::idt::serial_hex_line("[AHCI] ident tfd=", read32(port, PX_TFD) as u64);
                 if attempt + 1 < 3 {
                     crate::idt::serial_hex_line("[AHCI] ident retry sectors=", sectors);
-                    if !recover_port(&mut controller) {
+                    if !recover_port(&mut controller, di) {
                         break;
                     }
                 }
             }
-            pmm::free_frame(identify);
-            if !ident_ok {
-                return Err(());
+            if ident_ok {
+                crate::idt::serial_hex_line("[AHCI] disk sectors=", controller.ports[di].sectors);
+                controller.disk_count += 1;
+            } else {
+                // 枚举容错:IDENT 失败的端口跳过,不失败整个 init。
+                crate::idt::serial_hex_line("[AHCI] port ident failed, skipped=", port_index as u64);
+                controller.ports[di] = PortCtx::absent();
             }
-            crate::idt::serial_hex_line("[AHCI] ident sectors=", controller.sectors);
-            controller.msi = enable_msi(pci);
-            if !controller.msi {
-                unmask_pic_irq(pci.irq);
+            // identify 缓冲复用:本端口 IDENT 已完成,重置内容供下一端口。
+            if controller.disk_count < MAX_AHCI_DISKS {
+                core::ptr::write_bytes(buf_virt as *mut u8, 0, 512);
             }
-            *AHCI.lock() = Some(controller);
-            return Ok(());
         }
+        if controller.disk_count == 0 {
+            pmm::free_frame(identify);
+            return Err(());
+        }
+        pmm::free_frame(identify);
+        controller.msi = enable_msi(pci);
+        if !controller.msi {
+            unmask_pic_irq(pci.irq);
+        }
+        *AHCI.lock() = Some(controller);
+        Ok(())
     }
-    Err(())
 }
 
 /// Acknowledge AHCI completion for every submitted slot.  Updates request
@@ -783,50 +829,63 @@ pub fn handle_interrupt() {
         let mut guard = AHCI.lock();
         let Some(controller) = guard.as_mut() else { return; };
         unsafe {
-            let port = port_base(controller);
             let controller_is = read32(controller.hba, HBA_IS);
-            let port_bit = 1u32 << controller.port;
-            if controller_is & port_bit == 0 {
-                // Some QEMU/ICH9 combinations complete a legacy INTx command
-                // without latching HBA.IS.  The waiter invokes this same state
-                // machine after an interruptible HLT, so accept a quiescent
-                // active slot as a completion notification fallback.
-                let hardware_active = read32(port, PX_CI) | read32(port, PX_SACT);
-                if controller.active_slots == 0 || hardware_active & controller.active_slots != 0 {
-                    return;
-                }
-            }
-            let status = read32(port, PX_IS);
-            let active = read32(port, PX_CI) | read32(port, PX_SACT);
-            let complete = controller.active_slots & !active;
-            let failed = if status & PX_IS_TFES != 0 || read32(port, PX_TFD) & 0x89 != 0 {
-                complete
-            } else {
-                0
-            };
-            controller.active_slots &= !complete;
-            controller.complete_slots |= complete;
-            controller.failed_slots |= failed;
-            for request in controller.requests.entries.iter_mut() {
-                if request.state != RequestState::Submitted || request.slot == u8::MAX {
+            for di in 0..controller.disk_count {
+                let port_bit = 1u32 << controller.ports[di].index;
+                if controller_is & port_bit == 0 && controller.ports[di].active_slots == 0 {
                     continue;
                 }
-                let bit = 1u32 << request.slot;
-                if complete & bit != 0 {
-                    request.state = if failed & bit != 0 {
-                        RequestState::Failed
+                let port = port_base_at(controller, di);
+                let status = read32(port, PX_IS);
+                let active = read32(port, PX_CI) | read32(port, PX_SACT);
+                let complete = controller.ports[di].active_slots & !active;
+                // 槽位无活动但掩码有挂起 = 完成信号被 QEMU/ICH9 吞掉
+                // (历史 quiescent fallback):按完成处理。
+                if complete == 0 {
+                    if controller.ports[di].active_slots != 0
+                        && active & controller.ports[di].active_slots == 0
+                    {
+                        // fallthrough: 视为全部完成,由下方统一状态机处理
                     } else {
-                        RequestState::Complete
-                    };
-                    // Record the owning thread for a post-lock wakeup.
-                    if wake_count < REQUEST_POOL_SIZE && request.owner_pid != 0 {
-                        wake_list[wake_count] = (request.owner_pid, request.owner_tid);
-                        wake_count += 1;
+                        if status != 0 {
+                            write32(port, PX_IS, status);
+                            write32(controller.hba, HBA_IS, port_bit);
+                        }
+                        continue;
                     }
                 }
+                let failed = if status & PX_IS_TFES != 0 || read32(port, PX_TFD) & 0x89 != 0 {
+                    complete
+                } else {
+                    0
+                };
+                controller.ports[di].active_slots &= !complete;
+                controller.ports[di].complete_slots |= complete;
+                controller.ports[di].failed_slots |= failed;
+                for request in controller.requests.entries.iter_mut() {
+                    if request.state != RequestState::Submitted
+                        || request.slot == u8::MAX
+                        || request.port != di
+                    {
+                        continue;
+                    }
+                    let bit = 1u32 << request.slot;
+                    if complete & bit != 0 {
+                        request.state = if failed & bit != 0 {
+                            RequestState::Failed
+                        } else {
+                            RequestState::Complete
+                        };
+                        // Record the owning thread for a post-lock wakeup.
+                        if wake_count < REQUEST_POOL_SIZE && request.owner_pid != 0 {
+                            wake_list[wake_count] = (request.owner_pid, request.owner_tid);
+                            wake_count += 1;
+                        }
+                    }
+                }
+                write32(port, PX_IS, status);
+                write32(controller.hba, HBA_IS, port_bit);
             }
-            write32(port, PX_IS, status);
-            write32(controller.hba, HBA_IS, port_bit);
         }
     } // AHCI lock released here
 
@@ -841,14 +900,22 @@ pub fn handle_interrupt() {
 /// the only path that rings the AHCI command doorbell; the IRQ handler only
 /// observes completion and changes request state.
 unsafe fn worker_submit_pending(controller: &mut Controller) {
-    while controller.active_slots.count_ones() < controller.slots as u32 {
+    loop {
         let Some(index) = controller.requests.dequeue() else { break; };
         let request = controller.requests.entries[index];
+        let port_slots = controller.ports[request.port].active_slots.count_ones();
+        if port_slots >= controller.slots as u32 {
+            // 该端口槽满:请求压回队首(队头阻塞——同端口保序,跨端口
+            // 由后续 dequeue 继续泵)。
+            controller.requests.requeue_front(index);
+            break;
+        }
         controller.requests.entries[index].state = RequestState::Submitted;
         // Keep the proven DMA EXT command for the first request.  If a
-        // second request is already active, use the controller's queued
-        // command form and make its tag equal to the AHCI slot.
-        let queued = controller.ncq && controller.active_slots != 0;
+        // second request is already active on the same port, use the
+        // controller's queued command form and make its tag equal to the
+        // AHCI slot.
+        let queued = controller.ncq && controller.ports[request.port].active_slots != 0;
         let command = if request.write {
             if queued { 0x61 } else { 0x35 }
         } else if queued {
@@ -858,6 +925,7 @@ unsafe fn worker_submit_pending(controller: &mut Controller) {
         };
         match submit_command(
             controller,
+            request.port,
             command,
             request.lba,
             request.sectors,
@@ -902,7 +970,7 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                 let request = c.requests.entries.get(index)?;
                 if request.slot == u8::MAX { return None; }
                 Some(unsafe {
-                    let port = port_base(c);
+                    let port = port_base_at(c, request.port);
                     let bit = 1u32 << request.slot;
                     read32(port, PX_CI) & bit == 0 && read32(port, PX_SACT) & bit == 0
                 })
@@ -915,7 +983,7 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                         let request = c.requests.entries.get(index)?;
                         if request.slot == u8::MAX { return None; }
                         Some(unsafe {
-                            let port = port_base(c);
+                            let port = port_base_at(c, request.port);
                             let bit = 1u32 << request.slot;
                             read32(port, PX_CI) & bit == 0 && read32(port, PX_SACT) & bit == 0
                         })
@@ -950,11 +1018,16 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                 let retry = {
                     let mut guard = AHCI.lock();
                     if let Some(controller) = guard.as_mut() {
-                        if let Some(request) = controller.requests.entries.get_mut(index) {
-                            if !is_write && request.retries == 0 {
+                        let req_port = controller.requests.entries.get(index).map(|r| r.port);
+                        let can_retry = req_port.is_some() && !is_write
+                            && controller.requests.entries[index].retries == 0;
+                        if let Some(req_port) = req_port {
+                            if can_retry {
+                                let request = &mut controller.requests.entries[index];
                                 request.retries = 1;
                                 request.state = RequestState::Pending;
-                                unsafe { recover_port(controller); }
+                                let port = req_port;
+                                unsafe { recover_port(controller, port); }
                                 if controller.requests.requeue_front(index) {
                                     unsafe { worker_submit_pending(controller); }
                                     true
@@ -967,7 +1040,7 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                                 // Write failures and exhausted retries: reset
                                 // the port so the next command doesn't inherit
                                 // the TFES state, then release the slot.
-                                unsafe { recover_port(controller); }
+                                unsafe { recover_port(controller, req_port); }
                                 controller.requests.release(index);
                                 false
                             }
@@ -1009,13 +1082,16 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
     Err(())
 }
 
-pub fn read_sectors(lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
+pub fn read_sectors(disk: usize, lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
     if count == 0 || buffer.len() < count as usize * 512 {
         return Err(());
     }
     let mut guard = AHCI.lock();
     let controller = guard.as_mut().ok_or(())?;
-    let disk_lba = PARTITION_LBA.checked_add(lba).ok_or(())?;
+    if disk >= controller.disk_count {
+        return Err(());
+    }
+    let disk_lba = lba;
     // PID 0 performs the early RedoxFS mount before a schedulable user
     // context exists and with IRQs masked. Keep that bootstrap path polling;
     // runtime callers use the interrupt-backed request queue below.
@@ -1024,6 +1100,7 @@ pub fn read_sectors(lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
             issue_request(
                 controller,
                 Request {
+                    port: disk,
                     lba: disk_lba,
                     sectors: count as u16,
                     buffer: buffer.as_mut_ptr(),
@@ -1040,6 +1117,7 @@ pub fn read_sectors(lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
     let index = unsafe {
         submit_request(controller, Request {
             state: RequestState::Free,
+            port: disk,
             lba: disk_lba,
             sectors: count as u16,
             buffer: buffer.as_mut_ptr(),
@@ -1064,11 +1142,14 @@ pub fn read_sectors(lba: u64, count: u8, buffer: &mut [u8]) -> Result<(), ()> {
 }
 
 /// FLUSH CACHE EXT(0xEA):非数据命令,清设备写缓存。fsync 落盘屏障。
-pub fn flush_cache() -> Result<(), ()> {
+pub fn flush_cache(disk: usize) -> Result<(), ()> {
     let mut guard = AHCI.lock();
     let controller = guard.as_mut().ok_or(())?;
+    if disk >= controller.disk_count {
+        return Err(());
+    }
     unsafe {
-        let port = port_base(controller);
+        let port = port_base_at(controller, disk);
         if read32(port, PX_TFD) & 0x88 != 0 {
             return Err(());
         }
@@ -1077,45 +1158,68 @@ pub fn flush_cache() -> Result<(), ()> {
         else {
             return Err(());
         };
-        let header = (vmm::phys_win(controller.clb) as *mut CmdHeader).add(slot);
-        let table_phys = controller.ctba + (slot as u64) * 4096;
+        let header = (vmm::phys_win(controller.ports[disk].clb) as *mut CmdHeader).add(slot);
+        let table_phys = controller.ports[disk].ctba + (slot as u64) * 4096;
         let table = vmm::phys_win(table_phys) as *mut CmdTable;
         core::ptr::write_bytes(table.cast::<u8>(), 0, 4096);
-        (*header).flags = 5; // H2D FIS,无 W 位(非数据命令)
+        (*header).flags = 5; // host-to-device, no data
         (*header).prdtl = 0;
+        (*header).prdbc = 0;
         (*header).ctba = table_phys as u32;
+        (*header).ctbau = (table_phys >> 32) as u32;
         (*table).cfis[0] = 0x27;
         (*table).cfis[1] = 1 << 7;
-        (*table).cfis[2] = 0xEA; // FLUSH CACHE EXT
-        (*table).cfis[7] = 1 << 6;
+        (*table).cfis[2] = 0xEA;
+        (*table).cfis[15] = 0; // 置位与语义见 ATA8:FLUSH CACHE EXT 无 LBA/计数
         write32(port, PX_IS, u32::MAX);
-        let slot_bit = 1u32 << slot;
-        controller.active_slots |= slot_bit;
+        controller.ports[disk].active_slots |= 1u32 << slot;
         write32(port, PX_CI, read32(port, PX_CI) | (1 << slot));
-        for _ in 0..2_000_000u32 {
-            if read32(port, PX_CI) & slot_bit == 0 && read32(port, PX_SACT) & slot_bit == 0 {
-                controller.active_slots &= !slot_bit;
-                return if read32(port, PX_IS) & PX_IS_TFES == 0 { Ok(()) } else { Err(()) };
+        // 引导上下文(PID 0)自旋等待;运行时由 IRQ 完成。
+        if crate::sched::current_pid() == 0 {
+            for _ in 0..2_000_000u32 {
+                if read32(port, PX_CI) & (1 << slot) == 0 {
+                    controller.ports[disk].active_slots &= !(1u32 << slot);
+                    return Ok(());
+                }
+                core::hint::spin_loop();
+            }
+            controller.ports[disk].active_slots &= !(1u32 << slot);
+            return Err(());
+        }
+        drop(guard);
+        // 运行时:复用请求等待机制之外的最小自旋(FLUSH 频率极低)。
+        for _ in 0..8_000_000u32 {
+            if read32(port, PX_CI) & (1 << slot) == 0 {
+                AHCI.lock().as_mut().map(|c| {
+                    c.ports[disk].active_slots &= !(1u32 << slot);
+                });
+                return Ok(());
             }
             core::hint::spin_loop();
         }
-        controller.active_slots &= !slot_bit;
+        AHCI.lock().as_mut().map(|c| {
+            c.ports[disk].active_slots &= !(1u32 << slot);
+        });
         Err(())
     }
 }
 
-pub fn write_sectors(lba: u64, count: u8, buffer: &[u8]) -> Result<(), ()> {
+pub fn write_sectors(disk: usize, lba: u64, count: u8, buffer: &[u8]) -> Result<(), ()> {
     if count == 0 || buffer.len() < count as usize * 512 {
         return Err(());
     }
     let mut guard = AHCI.lock();
     let controller = guard.as_mut().ok_or(())?;
-    let disk_lba = PARTITION_LBA.checked_add(lba).ok_or(())?;
+    if disk >= controller.disk_count {
+        return Err(());
+    }
+    let disk_lba = lba;
     if crate::sched::current_pid() == 0 {
         return unsafe {
             issue_request(
                 controller,
                 Request {
+                    port: disk,
                     lba: disk_lba,
                     sectors: count as u16,
                     buffer: buffer.as_ptr() as *mut u8,
@@ -1132,6 +1236,7 @@ pub fn write_sectors(lba: u64, count: u8, buffer: &[u8]) -> Result<(), ()> {
     let index = unsafe {
         submit_request(controller, Request {
             state: RequestState::Free,
+            port: disk,
             lba: disk_lba,
             sectors: count as u16,
             buffer: buffer.as_ptr() as *mut u8,
@@ -1151,11 +1256,14 @@ pub fn write_sectors(lba: u64, count: u8, buffer: &[u8]) -> Result<(), ()> {
     block_until_complete(index, true)
 }
 
-pub fn partition_size() -> Option<u64> {
-    AHCI.lock()
-        .as_ref()
-        .and_then(|controller| controller.sectors.checked_sub(PARTITION_LBA))?
-        .checked_mul(512)
+pub fn disk_sectors(disk: usize) -> Option<u64> {
+    AHCI.lock().as_ref().and_then(|c| {
+        if disk < c.disk_count {
+            Some(c.ports[disk].sectors)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]

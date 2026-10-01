@@ -1,5 +1,8 @@
 //! RedoxFS `Disk` 实现——薄 shim,委托 blkcache(块缓存/回写/快照层)。
 //! 所有块语义都在 blkcache;换文件系统只需实现同一 Disk trait 并复用 blkcache。
+//!
+//! P1 多盘:FormaDisk 携带宗卷号(vol)。vol 0 = 根卷(分区偏移+快照日志);
+//! vol N>0 = 整盘数据卷(无快照,raw 块读经 ahci::read_sectors(vol))。
 
 #![cfg(feature = "redoxfs")]
 
@@ -9,15 +12,43 @@ const BLOCK_SIZE: usize = 4096;
 /// 快照 CoW 日志区大小(64 MiB,从分区尾区扣除,redoxfs 不可见)。
 pub const SNAP_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
-pub struct FormaDisk;
+pub struct FormaDisk {
+    /// 宗卷号(0=根卷);与 ahci 磁盘序号 1:1。
+    vol: usize,
+}
 
 impl FormaDisk {
+    /// 根卷:初始化块缓存层(总块数 = 分区大小 - 快照日志区)。
     pub fn new() -> Self {
-        // 初始化块缓存层:总块数 = 分区大小 - 快照日志区。
-        let total = (crate::ahci::partition_size().unwrap_or(0) - SNAP_LOG_BYTES) / 4096;
+        let part_bytes = (crate::ahci::disk_sectors(0)
+            .unwrap_or(0)
+            .saturating_sub(crate::ahci::ROOT_PARTITION_LBA))
+            * 512;
+        let total = part_bytes.saturating_sub(SNAP_LOG_BYTES) / 4096;
         let log_blocks = SNAP_LOG_BYTES / 4096;
         crate::blkcache::init(total, log_blocks);
-        Self
+        Self { vol: 0 }
+    }
+
+    /// 数据卷(整盘,无快照)。
+    pub fn volume(vol: usize) -> Self {
+        Self { vol }
+    }
+
+    pub fn vol(&self) -> usize {
+        self.vol
+    }
+
+    /// 本卷对 redoxfs 可见的容量(字节)。数据卷无快照扣减。
+    fn volume_bytes(&self) -> u64 {
+        let disk_bytes = crate::ahci::disk_sectors(self.vol).unwrap_or(0) * 512;
+        if self.vol == 0 {
+            disk_bytes
+                .saturating_sub(crate::ahci::ROOT_PARTITION_LBA * 512)
+                .saturating_sub(SNAP_LOG_BYTES)
+        } else {
+            disk_bytes
+        }
     }
 }
 
@@ -28,7 +59,7 @@ impl redoxfs::Disk for FormaDisk {
             crate::idt::serial_hex_line("[DISK] rd block=", block);
             return Err(Error::new(EINVAL));
         }
-        if crate::blkcache::read_at(block, buffer).is_err() {
+        if crate::blkcache::read_at(self.vol, block, buffer).is_err() {
             crate::idt::serial_hex_line("[DISK] rd cache fail blk=", block);
             return Err(Error::new(EIO));
         }
@@ -41,7 +72,7 @@ impl redoxfs::Disk for FormaDisk {
             crate::idt::serial_hex_line("[DISK] wr block=", block);
             return Err(Error::new(EINVAL));
         }
-        if crate::blkcache::write_at(block, buffer).is_err() {
+        if crate::blkcache::write_at(self.vol, block, buffer).is_err() {
             crate::idt::serial_hex_line("[DISK] wr cache fail blk=", block);
             return Err(Error::new(EIO));
         }
@@ -49,7 +80,7 @@ impl redoxfs::Disk for FormaDisk {
     }
 
     fn size(&mut self) -> Result<u64> {
-        // 对 redoxfs 报告扣除快照日志区后的容量。
-        Ok(crate::ahci::partition_size().unwrap_or(0).saturating_sub(SNAP_LOG_BYTES))
+        // 对 redoxfs 报告本卷容量(根卷已扣除分区头与快照日志区)。
+        Ok(self.volume_bytes())
     }
 }
