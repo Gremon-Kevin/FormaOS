@@ -671,67 +671,82 @@ pub fn with_volume_fs<R>(
     f(fs, "")
 }
 
-/// 路由分派(适配层唯一入口):/Volumes→数据卷,其余→根卷。
+/// 卷名标记文件(卷根内):持久化卷名,卸载/重启后重挂仍保留原名。
+const VOLUME_NAME_FILE: &str = "/.forma-volname";
+
+/// 读卷名标记;无标记返回 None。
+pub fn volume_read_name(disk: usize) -> Option<alloc::string::String> {
+    with_volume_fs(disk, |fs, _root| {
+        let node = match fs.tx(|tx| resolve(tx, VOLUME_NAME_FILE)) {
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        let size = node.data().size() as usize;
+        if size == 0 {
+            return Ok(None);
+        }
+        let mut buf = alloc::vec![0u8; size.min(64)];
+        let n = match fs.tx(|tx| tx.read_node(node.ptr(), 0, &mut buf, 0, 0)) {
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = alloc::string::String::from_utf8_lossy(&buf[..n.min(64)]);
+        let trimmed = trimmed.trim();
+        Ok(Some(alloc::string::String::from(trimmed)))
+    })
+    .ok()?
+    .filter(|s| !s.is_empty())
+}
+
+/// 写卷名标记(改名时持久化)。根节点 id 恒为 1(redoxfs 约定)。
+pub fn volume_write_name(disk: usize, name: &str) {
+    let _ = with_volume_fs(disk, |fs, _root| {
+        fs.tx(|tx| {
+            let root = TreePtr::<Node>::new(1);
+            let node = match tx.find_node(root, VOLUME_NAME_FILE) {
+                Ok(n) => n,
+                Err(_) => tx.create_node(root, VOLUME_NAME_FILE, Node::MODE_FILE | 0o644, 0, 0)?,
+            };
+            tx.write_node(node.ptr(), 0, name.as_bytes(), 0, 0).map(|_| ())
+        }).map_err(fs_error)?;
+        Ok(())
+    });
+}
+
+/// 路由分派(适配层唯一入口):/Volumes/<name>→数据卷,其余→根卷。
 pub fn with_fs_at<R>(
     path: &str,
     f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
     match crate::volumes::route(path) {
-        Some(crate::volumes::Route::Volume(disk, rel)) => {
-            with_volume_fs(disk, |fs, _root| f(fs, rel))
-        }
-        Some(crate::volumes::Route::VolumeRoot(disk)) => {
-            with_volume_fs(disk, |fs, _root| f(fs, "/"))
-        }
-        Some(crate::volumes::Route::VolumeMiss) => Err(FsError::NotFound),
-        _ => with_fs(|fs| f(fs, path)),
+        Some((disk, rel, _mount)) => with_volume_fs(disk, |fs, _root| f(fs, rel)),
+        None => with_fs(|fs| f(fs, path)),
     }
 }
 
-/// 双路径版本(rename/hardlink):两路径必须同卷。
+/// 双路径版本(rename/hardlink):两路径必须同卷(或都在根卷)。
 pub fn with_fs_at2<R>(
     path_a: &str,
     path_b: &str,
     f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str, &str) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    fn classify(path: &str) -> Result<(usize, &str), ()> {
-        match crate::volumes::route(path) {
-            Some(crate::volumes::Route::Volume(d, r)) => Ok((d, r)),
-            Some(crate::volumes::Route::VolumeRoot(d)) => Ok((d, "/")),
-            Some(_) => Err(()), // /Volumes 根/未知名不可 rename/hardlink
-            None => Ok((0, path)), // 根卷
+    let ra = crate::volumes::route(path_a);
+    let rb = crate::volumes::route(path_b);
+    match (ra, rb) {
+        (Some((da, rel_a, _)), Some((db, rel_b, _))) if da == db => {
+            with_volume_fs(da, |fs, _root| f(fs, rel_a, rel_b))
         }
+        (Some(_), None) | (None, Some(_)) => Err(FsError::InvalidArg), // 跨卷:EXDEV 语义
+        _ => with_fs(|fs| f(fs, path_a, path_b)),
     }
-    let (da, ra) = match classify(path_a) {
-        Ok(v) => v,
-        Err(()) => return Err(FsError::InvalidArg),
-    };
-    let (db, rb) = match classify(path_b) {
-        Ok(v) => v,
-        Err(()) => return Err(FsError::InvalidArg),
-    };
-    if da != db {
-        return Err(FsError::InvalidArg); // 跨卷:EXDEV 语义
-    }
-    if da == 0 {
-        return with_fs(|fs| f(fs, path_a, path_b));
-    }
-    with_volume_fs(da, |fs, _root| f(fs, ra, rb))
 }
 
 /// 拆解路径为卷内路径(根路径原样)。委托通用层。
 pub fn vol_rel(path: &str) -> &str {
     crate::volumes::vol_rel(path)
-}
-
-/// /Volumes 层合成查询。委托通用层。
-pub fn volumes_dir_lookup(path: &str) -> Option<bool> {
-    crate::volumes::volumes_dir_lookup(path)
-}
-
-/// /Volumes 根目录枚举。委托通用层。
-pub fn volumes_readdir(start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
-    crate::volumes::volumes_readdir(start, out, typed)
 }
 
 
@@ -740,24 +755,6 @@ pub struct RedoxFs;
 
 /// 单次路径解析(lookup 的实体,便于计时包装)。
 fn redox_lookup(fs: &RedoxFs, path: &str) -> Result<VfsInode, FsError> {
-    // /Volumes 层合成:目录本身/卷名目录直接给合成 inode。
-    if let Some(is_dir) = volumes_dir_lookup(path) {
-        return if is_dir {
-            Ok(VfsInode {
-                ino: 0x5F564F4C, // "_VOL" 标记值(仅 VFS 层使用,无持久映射)
-                kind: InodeKind::Directory,
-                size: 0,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                mode: 0o755,
-                ctime: 0,
-                mtime: 0,
-            })
-        } else {
-            Err(FsError::NotFound)
-        };
-    }
     let rel = vol_rel(path);
     with_fs_at(path, |inner, rel| {
         // Path lookup is also used for POSIX existence checks.  Preserve
@@ -1015,13 +1012,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        // /Volumes 合成目录:卷名枚举在通用层(每项 name+\n)
-        if matches!(
-            crate::volumes::route(path),
-            Some(crate::volumes::Route::VolumesRoot)
-        ) {
-            return crate::volumes::volumes_readdir(start, out, false);
-        }
         let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let dir = resolve(tx, rel)?;
@@ -1054,13 +1044,6 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        // /Volumes 合成目录(dtype=4 表示目录):枚举在通用层
-        if matches!(
-            crate::volumes::route(path),
-            Some(crate::volumes::Route::VolumesRoot)
-        ) {
-            return crate::volumes::volumes_readdir(start, out, true);
-        }
         let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let dir = resolve(tx, rel)?;

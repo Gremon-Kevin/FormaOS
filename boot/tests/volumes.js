@@ -19,31 +19,29 @@ module.exports = {
     g = await vm.vga();
     vgaHas(g, 'vol-data');
 
-    // 3. 改名 disk1 → data
-    await vm.line('vol rename disk1 data');
+    // 3. 改名 disk1 → data(普通 mv,内核钩子同步卷表并持久化新卷名)
+    await vm.line('mv /Volumes/disk1 /Volumes/data');
     await vm.line('ls /Volumes');
     g = await vm.vga();
     vgaHas(g, 'data');
-    // 旧名字应消失(不再列出 disk1 —— 通过存在性间接验证:cat 旧路径应失败)
 
     // 4. 改名后路径仍可用
     await vm.line('cat /Volumes/data/probe.txt');
     g = await vm.vga();
     vgaHas(g, 'vol-data');
 
-    // 5. 卸载
+    // 5. 卸载(挂载点文件夹随之删除)
     await vm.line('unmount data');
     await vm.line('ls /Volumes');
     g = await vm.vga();
-
-    // 6. 重挂
+    // 6. 重挂(应保留上次改的卷名 data —— 卷名持久化在卷自身)
     await vm.line('mount 1');
     await vm.line('ls /Volumes');
     g = await vm.vga();
-    vgaHas(g, 'disk1');
+    vgaHas(g, 'data');
 
-    // 7. 卸载后数据持久(重挂后读回)
-    await vm.line('cat /Volumes/disk1/probe.txt');
+    // 7. 重挂后数据持久
+    await vm.line('cat /Volumes/data/probe.txt');
     g = await vm.vga();
     vgaHas(g, 'vol-data');
 

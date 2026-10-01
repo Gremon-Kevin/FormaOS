@@ -1,20 +1,17 @@
 // src/subsystem/vfs/volumes.rs — 存储宗卷体系(文件系统无关的通用层)
 //
-// 职责:卷表(/Volumes 挂载点)、路由(路径→卷+卷内相对路径)、/Volumes
-// 合成目录、挂载/卸载/卷改名、boot 自动挂载。
+// 模型(用户拍板):/Volumes/<name> 是根卷里的**真实文件夹**(挂载点),
+// 且被卷表**标记**。挂载 = 确保挂载点目录存在 + 把数据卷子树接到该路径;
+// 改名 = 普通 mv(vfs rename 钩子发现移动的是挂载点 → 更新卷表);
+// 卸载后挂载点文件夹**随卸载删除**(用户拍板)。卷名持久化在数据卷自身
+// 的标记文件(/.forma-volname)——再次挂载保留原名。
 //
-// 分层(用户拍板:redoxfs_* 只是 redoxfs 的适配层,通用语义剥离于此):
-//   vfs/fs_driver  ── /Volumes 路径仍标为 Redox 后端,由适配层问本层路由
-//   volumes(本层)   ── 卷表 + kind 分派;不认识任何具体 FS 内部
-//   适配层          ── redoxfs_fs(现)/fat32_fs(P2):volume_open/with_volume_fs
-//
-// 卷号即 AHCI 磁盘号;卷 0 = 根卷(不经本层,/Volumes 之外的一切路径)。
+// 分层:redoxfs_* 只是适配层。本层持卷表与路由,不认识具体 FS 内部;
+// 适配层暴露 volume_open/close 供挂载/卸载调用。
 
 use crate::sync::SpinLock;
+use alloc::string::String;
 use alloc::vec::Vec;
-
-pub const VOL_NAME_MAX: usize = 48;
-pub const VOLUMES_MOUNT: &str = "/Volumes";
 
 /// 卷上的文件系统种类(P2 起扩充)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,98 +20,60 @@ pub enum VolumeKind {
 }
 
 struct VolumeEntry {
-    name: [u8; VOL_NAME_MAX],
-    name_len: usize,
-    /// AHCI 磁盘号(=blkcache 卷号)。
     disk: usize,
+    /// 挂载点(根卷内绝对路径,如 /Volumes/disk1)。真实目录。
+    mount: String,
     kind: VolumeKind,
 }
 
 static VOLUMES: SpinLock<Vec<VolumeEntry>> = SpinLock::new(Vec::new());
 
-fn vol_name(entry: &VolumeEntry) -> &str {
-    core::str::from_utf8(&entry.name[..entry.name_len]).unwrap_or("")
-}
+pub const VOLUMES_MOUNT: &str = "/Volumes";
 
-/// 路由结果(相对路径借用自输入 path)。
-pub enum Route<'a> {
-    /// 数据卷(disk 号)+ 卷内相对路径(保留前导 '/')。
-    Volume(usize, &'a str),
-    /// /Volumes 合成目录本身。
-    VolumesRoot,
-    /// /Volumes/<名字>(已挂载卷的根)。
-    VolumeRoot(usize),
-    /// /Volumes 下未知名字(不存在)。
-    VolumeMiss,
-}
-
-/// 路径路由。非 /Volumes 路径返回 None(根卷,由适配层原样处理)。
-pub fn route<'a>(path: &'a str) -> Option<Route<'a>> {
-    let rest = path.strip_prefix(VOLUMES_MOUNT)?;
-    if rest.is_empty() || rest == "/" {
-        return Some(Route::VolumesRoot);
-    }
-    let rel = rest.strip_prefix('/').unwrap_or(rest);
-    if rel.is_empty() {
-        return Some(Route::VolumesRoot);
-    }
+/// 路由:命中数据卷 → Some((disk, 卷内相对路径, 挂载点路径))。
+/// 卷内相对路径保留前导 '/';挂载点本身 → rel='/'。未命中 → None。
+pub fn route<'a>(path: &'a str) -> Option<(usize, &'a str, &'a str)> {
     let volumes = VOLUMES.lock();
-    for (i, e) in volumes.iter().enumerate() {
-        let name = vol_name(e);
-        if rel == name {
-            return Some(Route::VolumeRoot(i));
+    for e in volumes.iter() {
+        let m = e.mount.as_str();
+        if path == m {
+            return Some((e.disk, "/", path));
         }
-        if rel.starts_with(name) && rel.as_bytes().get(name.len()) == Some(&b'/') {
-            return Some(Route::Volume(i, &rel[name.len()..]));
+        if path.starts_with(m) && path.as_bytes().get(m.len()) == Some(&b'/') {
+            return Some((e.disk, &path[m.len()..], &path[..m.len()]));
         }
     }
-    Some(Route::VolumeMiss)
+    None
 }
 
 /// 拆解路径为卷内路径:命中数据卷返回卷内相对路径,否则原路径不变。
-/// 供适配层在闭包外做 parent_and_name 等字符串拆解。
 pub fn vol_rel(path: &str) -> &str {
     match route(path) {
-        Some(Route::Volume(_, r)) => r,
-        _ => path,
+        Some((_, r, _)) => r,
+        None => path,
     }
 }
 
-/// /Volumes 层合成查询:Some(true)=是目录;Some(false)=/Volumes 下
-/// 未知名字(不存在);None=非 /Volumes 路径。
-pub fn volumes_dir_lookup(path: &str) -> Option<bool> {
-    match route(path)? {
-        Route::VolumesRoot | Route::VolumeRoot(_) => Some(true),
-        Route::VolumeMiss => Some(false),
-        Route::Volume(..) => None, // 卷内路径交给卷的 FS
-    }
-}
-
-/// /Volumes 根目录的目录项枚举(dtype 协议:typed 模式 4=DIR)。
-pub fn volumes_readdir(start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
-    let mut written = 0usize;
-    let mut emitted = 0usize;
+/// 挂载点检测:路径恰好是某卷的挂载点 → Some(挂载点路径)。
+pub fn mountpoint_of(path: &str) -> Option<String> {
     let volumes = VOLUMES.lock();
-    for e in volumes.iter().skip(start) {
-        let name = vol_name(e);
-        let needed = name.len() + if typed { 2 } else { 1 };
-        if written + needed > out.len() {
-            break;
-        }
-        if typed {
-            out[written] = 4; // DT_DIR
-            written += 1;
-        }
-        out[written..written + name.len()].copy_from_slice(name.as_bytes());
-        written += name.len();
-        out[written] = b'\n';
-        written += 1;
-        emitted += 1;
-    }
-    (written, emitted)
+    volumes
+        .iter()
+        .find(|e| e.mount == path)
+        .map(|e| e.mount.clone())
 }
 
-/// 挂载数据卷(disk≥1):按 kind 打开对应 FS 并入表,名字 diskN。
+/// 在根卷确保目录存在(内部挂载路径用;绕过 DAC——调用方为内核)。
+fn ensure_root_dir(path: &str) -> Result<(), crate::filesystem::FsError> {
+    use crate::filesystem::FileSystem as VfsFileSystem;
+    let backend = crate::fs_driver::FsBackend::for_path(path);
+    if backend.exists(path) {
+        return Ok(());
+    }
+    backend.mkdir(path).map_err(|e| e.into())
+}
+
+/// 挂载数据卷(disk≥1):确保 /Volumes/diskN 存在,打开对应 FS,入表。
 /// 仅 root(调用层闸)。
 pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
@@ -127,68 +86,99 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
             return Err(FsError::InvalidArg);
         }
     }
-    match VolumeKind::RedoxFs {
-        VolumeKind::RedoxFs => crate::redoxfs_fs::volume_open(disk)?,
+    crate::redoxfs_fs::volume_open(disk)?;
+    // 卷名持久化在卷自身(标记文件 /.forma-volname);跨卸载/重启保留原名。
+    let name = crate::redoxfs_fs::volume_read_name(disk)
+        .unwrap_or_else(|| alloc::format!("disk{}", disk));
+    if name.contains('/') || name.contains('\\') || name.contains("..") {
+        let _ = crate::redoxfs_fs::volume_close(disk);
+        return Err(FsError::InvalidArg);
+    }
+    let mount = alloc::format!("/Volumes/{}", name);
+    ensure_root_dir(VOLUMES_MOUNT).map_err(|e| {
+        let _ = crate::redoxfs_fs::volume_close(disk);
+        e
+    })?;
+    ensure_root_dir(&mount).map_err(|e| {
+        let _ = crate::redoxfs_fs::volume_close(disk);
+        e
+    })?;
+    if crate::redoxfs_fs::volume_read_name(disk).is_none() {
+        crate::redoxfs_fs::volume_write_name(disk, &name);
     }
     let mut volumes = VOLUMES.lock();
-    if volumes.iter().any(|e| e.disk == disk) {
-        return Err(FsError::InvalidArg); // 双检:锁间隙并发挂载
+    if volumes.iter().any(|e| e.disk == disk || e.mount == mount) {
+        let _ = crate::redoxfs_fs::volume_close(disk);
+        return Err(FsError::InvalidArg);
     }
-    let mut name = [0u8; VOL_NAME_MAX];
-    let label = alloc::format!("disk{}", disk);
-    let n = label.len().min(VOL_NAME_MAX);
-    name[..n].copy_from_slice(&label.as_bytes()[..n]);
     volumes.push(VolumeEntry {
-        name,
-        name_len: n,
         disk,
+        mount,
         kind: VolumeKind::RedoxFs,
     });
     Ok(())
 }
 
-/// 卸载:先冲块缓存(全卷保序),适配层丢弃内存世代,再出表。
+/// 卸载:先冲块缓存,适配层丢弃内存世代,再出表;挂载点文件夹**随卸载
+/// 删除**(用户拍板)。接受 "disk1" 或 "/Volumes/disk1"。
+///
+/// 锁纪律:VOLUMES 锁只在查表/出表时持有,**绝不跨 I/O**——rmdir 会经
+/// 适配层回到 route() 再取 VOLUMES 锁,持锁做删目录 = 同锁重入自旋死锁
+/// (曾致卸载后全系统 FS 路径操作冻结、登录挂起)。
 pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
     let _ = crate::blkcache::flush();
-    let mut volumes = VOLUMES.lock();
-    let idx = volumes
-        .iter()
-        .position(|e| vol_name(e) == name)
-        .ok_or(FsError::NotFound)?;
-    let disk = volumes[idx].disk;
-    let kind = volumes[idx].kind;
-    match kind {
+    let (disk, mount) = {
+        let mut volumes = VOLUMES.lock();
+        let idx = volumes
+            .iter()
+            .position(|e| {
+                e.mount == name || e.mount.ends_with(&alloc::format!("/{}", name))
+            })
+            .ok_or(FsError::NotFound)?;
+        let entry = volumes.remove(idx);
+        (entry.disk, entry.mount)
+    }; // VOLUMES 锁已释放
+    match kind_of_disk(disk) {
         VolumeKind::RedoxFs => crate::redoxfs_fs::volume_close(disk)?,
     }
-    volumes.remove(idx);
+    // 挂载点文件夹随卸载删除(此刻路由已不再命中,无锁重入风险)
+    let _ = crate::fs_driver::FsBackend::for_path(&mount).rmdir(&mount);
     Ok(())
 }
 
-/// 卷改名(/Volumes 内 mv):改表内名字即改挂载点。label 持久化随
-/// FAT32/P2 一并做。
-pub fn rename(old: &str, new: &str) -> Result<(), crate::filesystem::FsError> {
-    use crate::filesystem::FsError;
-    if new.is_empty() || new.len() > VOL_NAME_MAX || new.contains('/') {
-        return Err(FsError::InvalidArg);
+fn kind_of_disk(disk: usize) -> VolumeKind {
+    // 当前仅有 RedoxFS 一种数据卷种类;按盘号即知。
+    let _ = disk;
+    VolumeKind::RedoxFs
+}
+
+/// 标记查询:路径是否是活挂载点(已挂载)。活挂载点不可删除(rmdir/unlink
+/// 应拒绝);卸载后标记消失,文件夹照常可删。
+pub fn is_mountpoint(path: &str) -> bool {
+    let volumes = VOLUMES.lock();
+    volumes.iter().any(|e| e.mount == path)
+}
+
+/// VFS rename 钩子:旧路径恰好是挂载点 → 表项跟随新路径,并把新卷名
+/// 持久化到卷自身标记文件(下次挂载保留)。
+/// 目录本身已在根卷被 rename 移动,这里只同步账面。
+pub fn follow_mountpoint_rename(old: &str, new: &str) {
+    let disk = {
+        let mut volumes = VOLUMES.lock();
+        match volumes.iter_mut().find(|e| e.mount == old) {
+            Some(e) => {
+                e.mount = String::from(new);
+                Some(e.disk)
+            }
+            None => None,
+        }
+    };
+    if let Some(disk) = disk {
+        if let Some(name) = new.rsplit('/').next() {
+            crate::redoxfs_fs::volume_write_name(disk, name);
+        }
     }
-    let mut volumes = VOLUMES.lock();
-    let idx = volumes
-        .iter()
-        .position(|e| vol_name(e) == old)
-        .ok_or(FsError::NotFound)?;
-    if volumes
-        .iter()
-        .enumerate()
-        .any(|(i, e)| i != idx && vol_name(e) == new)
-    {
-        return Err(FsError::Exists);
-    }
-    let e = &mut volumes[idx];
-    e.name = [0u8; VOL_NAME_MAX];
-    e.name[..new.len()].copy_from_slice(new.as_bytes());
-    e.name_len = new.len();
-    Ok(())
 }
 
 /// boot 自动挂载:枚举根盘之外的 AHCI 盘,能挂的入表。
@@ -211,14 +201,4 @@ pub fn automount() {
             }
         }
     }
-}
-
-/// 供适配层/调用层列卷名(合成目录与未来 ls -V 用)。
-pub fn volume_names() -> Vec<(usize, alloc::string::String)> {
-    let volumes = VOLUMES.lock();
-    volumes
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.disk, alloc::string::String::from(vol_name(e))))
-        .collect()
 }

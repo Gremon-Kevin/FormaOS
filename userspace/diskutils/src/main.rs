@@ -7,7 +7,7 @@
 //   vol rename <old> <new>     挂载点改名(SYS_VOL_RENAME)
 //   vol list                   列出已挂载卷(读 /Volumes)
 
-use libsystem::forma_api::{forma_vol_mount, forma_vol_rename, forma_vol_umount};
+use libsystem::forma_api::{forma_vol_mount, forma_vol_umount};
 
 fn die(msg: &str) -> ! {
     eprintln!("diskutils: {}", msg);
@@ -51,23 +51,6 @@ fn main() {
             println!("unmounted {}", name);
         }
         "vol" => match args.get(1).map(|s| s.as_str()) {
-            Some("rename") => {
-                let old = args
-                    .get(2)
-                    .unwrap_or_else(|| die("usage: vol rename <old> <new>"))
-                    .clone();
-                let new = args
-                    .get(3)
-                    .unwrap_or_else(|| die("usage: vol rename <old> <new>"))
-                    .clone();
-                let o = std::ffi::CString::new(old.trim_start_matches("/Volumes/")).unwrap();
-                let n = std::ffi::CString::new(new.trim_start_matches("/Volumes/")).unwrap();
-                let rc = unsafe { forma_vol_rename(o.as_ptr(), n.as_ptr()) };
-                if rc != 0 {
-                    die(&format!("rename failed err={}", rc));
-                }
-                println!("renamed {} -> {}", old, new);
-            }
             Some("list") => match std::fs::read_dir("/Volumes") {
                 Ok(entries) => {
                     for e in entries.flatten() {
@@ -76,7 +59,9 @@ fn main() {
                 }
                 Err(e) => die(&format!("read /Volumes failed: {}", e)),
             },
-            _ => die("usage: vol rename <old> <new> | vol list"),
+            // 改名走普通 mv(/Volumes/<old> 是真实文件夹,内核钩子
+            // 会同步卷表并持久化新卷名)
+            _ => die("usage: vol list  (改名用 mv /Volumes/<old> /Volumes/<new>)"),
         },
         "mkfs" => {
             die("mkfs: filesystem formatter lands with fatfs volume support (P2)");

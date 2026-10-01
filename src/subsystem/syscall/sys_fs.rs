@@ -147,23 +147,6 @@ pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
     crate::volumes::unmount(name).map_or_else(map_fs_error, |_| 0)
 }
 
-/// vol_rename(old, new):挂载点改名(/Volumes 内)。
-pub(super) fn sys_vol_rename(old_ptr: u64, new_ptr: u64) -> i32 {
-    if let Some(e) = non_zero_or(vol_root_guard()) {
-        return e;
-    }
-    let mut old = [0u8; 64];
-    let mut new = [0u8; 64];
-    if unsafe { copy_user_str(old_ptr, &mut old) }.is_err()
-        || unsafe { copy_user_str(new_ptr, &mut new) }.is_err()
-    {
-        return EFAULT;
-    }
-    let old = str_from_buf(&old);
-    let new = str_from_buf(&new);
-    crate::volumes::rename(old, new).map_or_else(map_fs_error, |_| 0)
-}
-
 fn map_fs_error(e: crate::filesystem::FsError) -> i32 {
     use crate::filesystem::FsError;
     match e {

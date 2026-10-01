@@ -7,6 +7,10 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
     super::check_sticky(super::parent_of(abs), abs)?;
     super::ensure_mutable_path(abs)?;
+    // 挂载点标记保护:活挂载点(被卷表标记)不可删除
+    if crate::volumes::is_mountpoint(abs) {
+        return Err(Errno::EBUSY);
+    }
     crate::fs_driver::FsBackend::for_path(abs).unlink(abs)
 }
 
@@ -65,6 +69,10 @@ pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
     }
     bk_a.rename(sa, sb)?;
 
+    // 挂载点改名:mv 的是被卷表标记的挂载点 → 卷表跟随新路径,并把
+    // 新卷名持久化到卷自身(下次挂载保留原名)。
+    crate::volumes::follow_mountpoint_rename(sa, sb);
+
     // cwd is stored as an absolute path. Rewrite all affected cwd values so a
     // process remains in the same directory after it or one of its parents is
     // renamed.
@@ -110,6 +118,10 @@ pub fn rmdir(path: &str) -> Result<(), Errno> {
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
     super::check_sticky(super::parent_of(abs), abs)?;
     super::ensure_mutable_path(abs)?;
+    // 挂载点标记保护:活挂载点(被卷表标记)不可删除——先卸载再删
+    if crate::volumes::is_mountpoint(abs) {
+        return Err(Errno::EBUSY);
+    }
     if let Ok(st) = crate::fs_driver::FsBackend::for_path(abs).stat(abs) {
         let procs = crate::process::table_locked();
         if procs
