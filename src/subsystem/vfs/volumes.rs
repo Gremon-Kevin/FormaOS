@@ -13,10 +13,11 @@ use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// 卷上的文件系统种类(P2 起扩充)。
+/// 卷上的文件系统种类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VolumeKind {
     RedoxFs,
+    Fat32,
 }
 
 struct VolumeEntry {
@@ -86,37 +87,65 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
             return Err(FsError::InvalidArg);
         }
     }
-    crate::redoxfs_fs::volume_open(disk)?;
-    // 卷名持久化在卷自身(标记文件 /.forma-volname);跨卸载/重启保留原名。
-    let name = crate::redoxfs_fs::volume_read_name(disk)
-        .unwrap_or_else(|| alloc::format!("disk{}", disk));
+    // 卷类型探测:redoxfs 优先,失败再试 FAT32(空盘两者都失败→NotFound 语义)。
+    crate::idt::serial_line("[mount] probing kind");
+    let (kind, name) = if crate::redoxfs_fs::volume_open(disk).is_ok() {
+        crate::idt::serial_line("[mount] probed redoxfs");
+        (VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk))
+    } else if crate::fat32_fs::volume_open(disk).is_ok() {
+        crate::idt::serial_line("[mount] probed fat32");
+        (VolumeKind::Fat32, crate::fat32_fs::volume_read_name(disk))
+    } else {
+        crate::idt::serial_line("[mount] no FS found");
+        return Err(FsError::NotFound); // 无可识别文件系统
+    };
+    // 卷名持久化在卷自身(标记文件/FAT 卷标);跨卸载/重启保留原名。
+    let name = name.unwrap_or_else(|| alloc::format!("disk{}", disk));
     if name.contains('/') || name.contains('\\') || name.contains("..") {
-        let _ = crate::redoxfs_fs::volume_close(disk);
+        close_volume(kind, disk);
         return Err(FsError::InvalidArg);
     }
     let mount = alloc::format!("/Volumes/{}", name);
-    ensure_root_dir(VOLUMES_MOUNT).map_err(|e| {
-        let _ = crate::redoxfs_fs::volume_close(disk);
-        e
-    })?;
-    ensure_root_dir(&mount).map_err(|e| {
-        let _ = crate::redoxfs_fs::volume_close(disk);
-        e
-    })?;
-    if crate::redoxfs_fs::volume_read_name(disk).is_none() {
-        crate::redoxfs_fs::volume_write_name(disk, &name);
+    crate::idt::serial_line("[mount] ensuring dirs");
+    if ensure_root_dir(VOLUMES_MOUNT).is_err() || ensure_root_dir(&mount).is_err() {
+        close_volume(kind, disk);
+        return Err(FsError::Io);
+    }
+    crate::idt::serial_line("[mount] dirs ensured");
+    // 未持久化过名字的新卷:写入默认名
+    let persisted = match kind {
+        VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
+        VolumeKind::Fat32 => crate::fat32_fs::volume_read_name(disk),
+    };
+    if persisted.is_none() {
+        match kind {
+            VolumeKind::RedoxFs => crate::redoxfs_fs::volume_write_name(disk, &name),
+            VolumeKind::Fat32 => crate::fat32_fs::volume_write_name(disk, &name),
+        }
     }
     let mut volumes = VOLUMES.lock();
     if volumes.iter().any(|e| e.disk == disk || e.mount == mount) {
-        let _ = crate::redoxfs_fs::volume_close(disk);
+        close_volume(kind, disk);
         return Err(FsError::InvalidArg);
     }
     volumes.push(VolumeEntry {
         disk,
         mount,
-        kind: VolumeKind::RedoxFs,
+        kind,
     });
     Ok(())
+}
+
+/// 按种类关闭卷实例。
+fn close_volume(kind: VolumeKind, disk: usize) {
+    match kind {
+        VolumeKind::RedoxFs => {
+            let _ = crate::redoxfs_fs::volume_close(disk);
+        }
+        VolumeKind::Fat32 => {
+            let _ = crate::fat32_fs::volume_close(disk);
+        }
+    }
 }
 
 /// 卸载:先冲块缓存,适配层丢弃内存世代,再出表;挂载点文件夹**随卸载
@@ -128,7 +157,7 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
 pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
     let _ = crate::blkcache::flush();
-    let (disk, mount) = {
+    let (disk, mount, kind) = {
         let mut volumes = VOLUMES.lock();
         let idx = volumes
             .iter()
@@ -137,20 +166,12 @@ pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
             })
             .ok_or(FsError::NotFound)?;
         let entry = volumes.remove(idx);
-        (entry.disk, entry.mount)
+        (entry.disk, entry.mount, entry.kind)
     }; // VOLUMES 锁已释放
-    match kind_of_disk(disk) {
-        VolumeKind::RedoxFs => crate::redoxfs_fs::volume_close(disk)?,
-    }
+    close_volume(kind, disk);
     // 挂载点文件夹随卸载删除(此刻路由已不再命中,无锁重入风险)
     let _ = crate::fs_driver::FsBackend::for_path(&mount).rmdir(&mount);
     Ok(())
-}
-
-fn kind_of_disk(disk: usize) -> VolumeKind {
-    // 当前仅有 RedoxFS 一种数据卷种类;按盘号即知。
-    let _ = disk;
-    VolumeKind::RedoxFs
 }
 
 /// 标记查询:路径是否是活挂载点(已挂载)。活挂载点不可删除(rmdir/unlink
@@ -164,21 +185,50 @@ pub fn is_mountpoint(path: &str) -> bool {
 /// 持久化到卷自身标记文件(下次挂载保留)。
 /// 目录本身已在根卷被 rename 移动,这里只同步账面。
 pub fn follow_mountpoint_rename(old: &str, new: &str) {
-    let disk = {
+    let (disk, kind) = {
         let mut volumes = VOLUMES.lock();
         match volumes.iter_mut().find(|e| e.mount == old) {
             Some(e) => {
                 e.mount = String::from(new);
-                Some(e.disk)
+                (Some(e.disk), Some(e.kind))
             }
-            None => None,
+            None => (None, None),
         }
     };
-    if let Some(disk) = disk {
+    if let (Some(disk), Some(kind)) = (disk, kind) {
         if let Some(name) = new.rsplit('/').next() {
-            crate::redoxfs_fs::volume_write_name(disk, name);
+            match kind {
+                VolumeKind::RedoxFs => crate::redoxfs_fs::volume_write_name(disk, name),
+                VolumeKind::Fat32 => crate::fat32_fs::volume_write_name(disk, name),
+            }
         }
     }
+}
+
+/// 路径属于 FAT 数据卷 → Some(disk)。供根适配层按卷类型分派操作。
+pub fn fat_disk_of(path: &str) -> Option<usize> {
+    let (disk, _, _) = route(path)?;
+    let volumes = VOLUMES.lock();
+    volumes
+        .iter()
+        .find(|e| e.disk == disk && e.kind == VolumeKind::Fat32)
+        .map(|e| e.disk)
+}
+
+/// 格式化数据盘(P1 仅 FAT32;redoxfs mkfs 受第三方 std 门限制走宿主侧)。
+/// 仅 root;要求盘未挂载。
+pub fn mkfs(disk: usize) -> Result<(), crate::filesystem::FsError> {
+    use crate::filesystem::FsError;
+    if disk == 0 || disk >= crate::ahci::disk_count() {
+        return Err(FsError::InvalidArg);
+    }
+    {
+        let volumes = VOLUMES.lock();
+        if volumes.iter().any(|e| e.disk == disk) {
+            return Err(FsError::InvalidArg); // 已挂载的盘不可格式化
+        }
+    }
+    crate::fat32_fs::mkfs_fat32(disk)
 }
 
 /// boot 自动挂载:枚举根盘之外的 AHCI 盘,能挂的入表。

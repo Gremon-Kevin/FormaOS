@@ -147,6 +147,22 @@ pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
     crate::volumes::unmount(name).map_or_else(map_fs_error, |_| 0)
 }
 
+/// mkfs(kind_ptr, disk):格式化数据盘。kind 当前仅 "fat32"。
+pub(super) fn sys_fs_mkfs(disk: u32) -> i32 {
+    if let Some(e) = non_zero_or(vol_root_guard()) {
+        return e;
+    }
+    // 卷名 kind 经 a 寄存器传入的方案弃用——磁盘工具直接调 fat32;
+    // 此处 kind_ptr 语义保留给未来多文件系统(0 = fat32 默认)。
+    if disk == 0 {
+        return EINVAL;
+    }
+    match crate::volumes::mkfs(disk as usize) {
+        Ok(()) => 0,
+        Err(_) => EIO,
+    }
+}
+
 fn map_fs_error(e: crate::filesystem::FsError) -> i32 {
     use crate::filesystem::FsError;
     match e {
@@ -625,12 +641,15 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                 }
                 if crate::ipc_port::port_stream_available(idx as u32) > 0 {
+                    // 自醒守卫：摘除双检窗口内 wake 可能挂上的队列项
+                    //（线程在就绪队列里继续执行 = 两核同跑一栈）。
+                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Runnable;
+                            t.state = crate::process::ThreadState::Running;
                         }
                     }
                     continue;
@@ -706,12 +725,14 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 if crate::pty::pty_master_available(idx as usize) > 0 {
                 // 双检：注册与阻塞之间数据可能已到达（写端已跑 ?wake??
+                // 自醒守卫：同 PortRecv 读路径（rq_remove_all + Running）。
+                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Runnable;
+                            t.state = crate::process::ThreadState::Running;
                         }
                     }
                     continue;
@@ -755,12 +776,14 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                 }
                 if crate::pty::pty_slave_available(idx as usize) > 0 {
+                    // 自醒守卫：同 PortRecv 读路径（rq_remove_all + Running）。
+                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Runnable;
+                            t.state = crate::process::ThreadState::Running;
                         }
                     }
                     continue;
@@ -926,6 +949,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     if path.starts_with("/dev/pts") {
     }
     if let Some(idx) = crate::pty::pty_parse_pts(path) {
+        crate::idt::serial_line("[K] pts open");
         // 记录前台 pid（login exec sh 后 pid 不变）：信号字符 kill 目标。
         let opener = crate::sched::current_pid();
         match crate::pty::pty_slave_open(idx, opener) {

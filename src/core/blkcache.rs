@@ -343,9 +343,42 @@ fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]
     true
 }
 
+/// 卷容量(4K 块):vol 0 = 根卷(init 时登记);数据卷 = 整盘。
+/// 越界读会在 AHCI 上产生 5s 级超时并锁存 TFES(端口毒化),必须前置拦截。
+fn volume_block_limit(vol: usize) -> u64 {
+    static LIMITS: [AtomicU64; MAX_VOLS] = [const { AtomicU64::new(0) }; MAX_VOLS];
+    if vol >= MAX_VOLS {
+        return u64::MAX;
+    }
+    let cached = LIMITS[vol].load(Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let limit = if vol == 0 {
+        // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
+        // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
+        let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
+            .saturating_sub(crate::ahci::ROOT_PARTITION_LBA);
+        let part_bytes = secs * 512;
+        part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
+    } else {
+        crate::ahci::disk_sectors(vol).unwrap_or(0) * 512 / 4096
+    };
+    LIMITS[vol].store(limit, Ordering::Release);
+    limit
+}
+
+const MAX_VOLS: usize = 8;
+
 /// 读(块号 = 分区相对 4K 块;buf 长度须为 4K 倍数)。
 pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
+        return Err(());
+    }
+    // 卷容量边界:越界读会在 AHCI 上超时+锁存 TFES,直接快速失败
+    let nblocks = buffer.len() / BLOCK;
+    let end = block + nblocks as u64;
+    if end > volume_block_limit(vol) {
         return Err(());
     }
     let mut c = CACHE.lock();
@@ -389,6 +422,11 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
 /// 写(写回:标脏;快照 CoW 先行)。
 pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
+        return Err(());
+    }
+    // 卷容量边界(同读路径:越界写会超时+毒化端口)
+    let nblocks_check = buffer.len() / BLOCK;
+    if block + nblocks_check as u64 > volume_block_limit(vol) {
         return Err(());
     }
     let mut c = CACHE.lock();

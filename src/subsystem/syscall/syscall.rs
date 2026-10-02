@@ -607,7 +607,7 @@ use sys_fs::{
     sys_access, sys_chmod, sys_faccessat, sys_fchmodat, sys_fchownat, sys_fstat_meta,
     sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
-    sys_vol_mount, sys_vol_umount,
+    sys_fs_mkfs, sys_vol_mount, sys_vol_umount,
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
@@ -616,8 +616,9 @@ use sys_fs::{
 };
 use sys_ipc::{
     sys_cap_close, sys_cap_clone, sys_cap_clone_rights, sys_cap_get_type, sys_ns_create, sys_ns_list, sys_ns_lookup,
-    sys_ns_lookup_in, sys_ns_register, sys_ns_register_named, sys_ns_unregister, sys_port_accept, sys_port_create, sys_port_poll,
-    sys_port_recv, sys_port_send, sys_port_setopt, sys_port_tryrecv, sys_shm_create,
+    sys_ns_list_ex, sys_ns_lookup_in, sys_ns_register, sys_ns_register_named, sys_ns_set_info, sys_ns_unregister, sys_ns_watch,
+    sys_port_accept, sys_port_create, sys_port_create_ex, sys_port_poll,
+    sys_port_recv, sys_port_recv_timeout, sys_port_send, sys_port_send_ex, sys_port_setopt, sys_port_tryrecv, sys_shm_create,
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_resize, sys_shm_unmap, sys_sig_create, sys_sig_post,
     sys_sig_trywait, sys_sig_wait,
 };
@@ -635,6 +636,7 @@ use sys_pgrp::{
 use sys_ptrace::sys_ptrace;
 use sys_proc::{
     sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getgroups, sys_getprocs,
+    sys_kstat, sys_proc_env, sys_proc_info,
     sys_getresgid, sys_getresuid, sys_rtld_enter,
     sys_rtld_register_fini, sys_rtld_register_tls, sys_rtld_rollback_tls,
     sys_rtld_epoch, sys_rtld_tls_module_offset, sys_rtld_unregister_tls,
@@ -791,6 +793,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_RTLD_EPOCH as u64 => return sys_rtld_epoch(a, b),
         n if n == abi::SYS_VOL_MOUNT as u64 => return sys_vol_mount(a as u32) as i64 as u64,
         n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(b) as i64 as u64,
+        n if n == abi::SYS_FS_MKFS as u64 => return sys_fs_mkfs(a as u32) as i64 as u64,
         n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
         n if n == abi::SYS_SCHED_SETSCHEDULER as u64 => sys_sched_setscheduler(a as u32, b as u32, c),
         n if n == abi::SYS_SCHED_GETSCHEDULER as u64 => sys_sched_getscheduler(a as u32),
@@ -803,6 +806,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_FUTEX as u64 => sys_futex(a, b as i32, c as i32, d, e, f),
         n if n == abi::SYS_GETDENTS64 as u64 => sys_getdents(a as u32, b, c as u32),
         n if n == abi::SYS_GETPROCS as u64 => sys_getprocs(a, b as u32),
+        n if n == abi::SYS_KSTAT as u64 => sys_kstat(a),
+        n if n == abi::SYS_PROC_INFO as u64 => sys_proc_info(a as u32, b),
+        n if n == abi::SYS_PROC_ENV as u64 => sys_proc_env(a as u32, b, c as u32),
         n if n == abi::SYS_CLOCK_GETTIME as u64 => sys_clock_gettime(a as u32, b),
         n if n == abi::SYS_NANOSLEEP as u64 => sys_nanosleep(a, b),
         n if n == abi::SYS_CLOCK_NANOSLEEP as u64 => return sys_clock_nanosleep(a as u32, b as u32, c, d) as i64 as u64,
@@ -815,6 +821,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_PORT_SEND as u64 => sys_port_send(a as u32, b, c as u32, d, e as u32),
         n if n == abi::SYS_PORT_RECV as u64 => sys_port_recv(a as u32, b, c as u32, d, e as u32),
         n if n == abi::SYS_PORT_TRYRECV as u64 => sys_port_tryrecv(a as u32, b, c as u32),
+        n if n == abi::SYS_PORT_RECV_TIMEOUT as u64 => sys_port_recv_timeout(a as u32, b, c as u32, d, e as u32, f as u32),
+        n if n == abi::SYS_PORT_CREATE_EX as u64 => sys_port_create_ex(a as u32, b as u32),
+        n if n == abi::SYS_PORT_SEND_EX as u64 => sys_port_send_ex(a as u32, b, c as u32, d, e as u32, f as u32),
         n if n == abi::SYS_SIGNAL_CREATE as u64 => sys_sig_create(a as u32),
         n if n == abi::SYS_SIGNAL_POST as u64 => sys_sig_post(a as u32),
         n if n == abi::SYS_SIGNAL_WAIT as u64 => sys_sig_wait(a as u32),
@@ -828,6 +837,9 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_NS_REGISTER as u64 => sys_ns_register(a as u32, b as u32),
         n if n == abi::SYS_NS_LOOKUP as u64 => sys_ns_lookup(a, b),
         n if n == abi::SYS_NS_LIST as u64 => sys_ns_list(a, b as u32),
+        n if n == abi::SYS_NS_WATCH as u64 => sys_ns_watch(a as u32, b as u32),
+        n if n == abi::SYS_NS_SET_INFO as u64 => sys_ns_set_info(a as u32, b, c as u32, d, e as u32),
+        n if n == abi::SYS_NS_LIST_EX as u64 => sys_ns_list_ex(a, b as u32),
         n if n == abi::SYS_NS_UNREGISTER as u64 => sys_ns_unregister(a as u32),
         n if n == abi::SYS_CAP_CLOSE as u64 => sys_cap_close(a as u32),
         n if n == abi::SYS_CAP_CLONE as u64 => sys_cap_clone(a as u32),

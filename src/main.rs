@@ -144,6 +144,8 @@ mod process;
 mod procfs;
 #[path = "modules/filesystem/redoxfs_disk.rs"]
 mod redoxfs_disk;
+#[path = "modules/filesystem/fat32_fs.rs"]
+mod fat32_fs;
 #[path = "modules/filesystem/redoxfs_fs.rs"]
 mod redoxfs_fs;
 #[path = "core/scheduler/sched.rs"]
@@ -392,6 +394,7 @@ print!("[BOOT] ACPI... ");
         core::arch::asm!("cli");
     }
     ipc::init();
+    service_fs::init();
     idt::serial_line("[BOOT] process init begin");
     process::init();
     idt::serial_line("[BOOT] process init done");

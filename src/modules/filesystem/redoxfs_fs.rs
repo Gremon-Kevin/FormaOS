@@ -595,7 +595,10 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
 pub fn mount() -> Result<(), FsError> {
     let disk = FormaDisk::new();
     crate::idt::serial_line("[MOUNT] blkcache inited");
-    let fs = match RedoxFileSystem::open(disk, None, None, true) {
+    // header 扫描限定卷首(block_opt=Some(0)):卷格式化时 header ring 就写在
+    // 卷块 0..32,无界扫描会越界读盘尾(每次读 5s AHCI 超时,探测未格式化盘
+    // 时近乎挂死)。
+    let fs = match RedoxFileSystem::open(disk, None, Some(0), true) {
         Ok(fs) => fs,
         Err(e) => {
             crate::idt::serial_line("[MOUNT] open failed");
@@ -641,7 +644,8 @@ pub fn volume_open(disk: usize) -> Result<(), FsError> {
             return Err(FsError::InvalidArg);
         }
     }
-    let fs = RedoxFileSystem::open(FormaDisk::volume(disk), None, None, true)
+    // header 扫描限定卷首(同根卷:越界扫描会在 FAT/未格式化盘上挂死)
+    let fs = RedoxFileSystem::open(FormaDisk::volume(disk), None, Some(0), true)
         .map_err(fs_error)?;
     let mut reg = VOLUME_FS.lock();
     if reg.iter().any(|v| v.disk == disk) {
@@ -794,6 +798,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn lookup(&self, path: &str) -> Result<VfsInode, FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::lookup(disk, crate::volumes::vol_rel(path));
+        }
         let t0 = crate::time::now_ns();
         crate::blkcache::diag_reset();
         let r = redox_lookup(self, path);
@@ -811,6 +819,10 @@ impl VfsFileSystem for RedoxFs {
         if buf.is_empty() {
             return Ok(0);
         }
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::read_at(disk, crate::volumes::vol_rel(path), offset, buf);
+        }
         // Use the page cache for all RedoxFS reads. The cache stores file
         // data only: data writes invalidate by node id (covers hardlink
         // aliases), unlink/rename invalidate by exact path, so the cache
@@ -826,6 +838,10 @@ impl VfsFileSystem for RedoxFs {
 
 
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::write_at(disk, crate::volumes::vol_rel(path), offset, data);
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
@@ -845,6 +861,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::append(disk, crate::volumes::vol_rel(path), data);
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
@@ -858,6 +878,20 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
+        // FAT 数据卷分派(截断到 0 后由上层写回;POSIX ftruncate 语义由
+        // 调用方保证——FAT 仅支持全量截断,部分截断按全量处理后再写回)
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            let rel = crate::volumes::vol_rel(path);
+            if len == 0 {
+                return crate::fat32_fs::truncate(disk, rel, len);
+            }
+            // 部分截断:读旧数据→截断→写回
+            let mut data = alloc::vec![0u8; len as usize];
+            let _ = crate::fat32_fs::read_at(disk, rel, 0, &mut data);
+            crate::fat32_fs::truncate(disk, rel, 0)?;
+            let _ = crate::fat32_fs::write_at(disk, rel, 0, &data);
+            return Ok(());
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
@@ -871,6 +905,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn create(&self, path: &str) -> Result<(), FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::create(disk, crate::volumes::vol_rel(path));
+        }
         let rel = vol_rel(path);
         let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
         // Stamp ctime/mtime with the RTC-derived wall clock; passing 0 left
@@ -887,6 +925,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::unlink(disk, crate::volumes::vol_rel(path));
+        }
         invalidate_file_cache_path(path);
         let rel = vol_rel(path);
         let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
@@ -902,6 +944,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn mkdir(&self, path: &str) -> Result<(), FsError> {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::mkdir(disk, crate::volumes::vol_rel(path));
+        }
         let rel = vol_rel(path);
         let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
         let now = crate::time::realtime_secs();
@@ -920,6 +966,17 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
+        // FAT 数据卷分派(同卷内)
+        if let Some(disk) = crate::volumes::fat_disk_of(old) {
+            if crate::volumes::fat_disk_of(new).is_some() {
+                return crate::fat32_fs::rename(
+                    disk,
+                    crate::volumes::vol_rel(old),
+                    crate::volumes::vol_rel(new),
+                );
+            }
+            return Err(FsError::InvalidArg); // 跨卷:EXDEV 语义
+        }
         invalidate_file_cache_path(old);
         invalidate_file_cache_path(new);
         let ro = vol_rel(old);
@@ -937,6 +994,11 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
+        // FAT 数据卷分派:无权限位,静默接受(POSIX FAT 语义)
+        if crate::volumes::fat_disk_of(path).is_some() {
+            let _ = mode;
+            return Ok(());
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, rel)?;
@@ -949,6 +1011,11 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn set_times(&self, path: &str, atime: (u64, u32), mtime: (u64, u32)) -> Result<(), FsError> {
+        // FAT 数据卷分派:时间戳随写路径更新,此处静默接受
+        if crate::volumes::fat_disk_of(path).is_some() {
+            let _ = (atime, mtime);
+            return Ok(());
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, rel)?;
@@ -960,6 +1027,11 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        // FAT 数据卷分派:无属主,静默接受
+        if crate::volumes::fat_disk_of(path).is_some() {
+            let _ = (uid, gid);
+            return Ok(());
+        }
         with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let mut node = resolve(tx, rel)?;
@@ -1012,6 +1084,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::readdir(disk, crate::volumes::vol_rel(path), start, out, false);
+        }
         let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let dir = resolve(tx, rel)?;
@@ -1044,6 +1120,10 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        // FAT 数据卷分派
+        if let Some(disk) = crate::volumes::fat_disk_of(path) {
+            return crate::fat32_fs::readdir(disk, crate::volumes::vol_rel(path), start, out, true);
+        }
         let result = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let dir = resolve(tx, rel)?;

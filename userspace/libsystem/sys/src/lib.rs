@@ -66,6 +66,7 @@ pub mod forma_api {
         pub fn forma_boot_log_dump(buf: *mut u8, len: size_t) -> ssize_t;
         pub fn forma_vol_mount(disk: c_uint) -> c_int;
         pub fn forma_vol_umount(name: *const c_char) -> c_int;
+        pub fn forma_mkfs(disk: c_uint) -> c_int;
         pub fn forma_mmap(len: usize) -> i64;
         pub fn forma_swapout() -> i32;        pub fn forma_port_create(rt_class: c_uint) -> i64;
         pub fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64;
@@ -96,6 +97,17 @@ pub mod forma_api {
         pub fn forma_ns_unregister(ns_cap: i64) -> i64;
         pub fn forma_ns_register_named(ns: i64, name: *const u8, port: i64) -> i64;
         pub fn forma_ns_lookup_in(ns: i64, name: *const u8, out: *mut u32) -> i64;
+        pub fn forma_ns_watch(watch_cap: i64, ns_filter: u32) -> i32;
+        pub fn forma_ns_set_info(ns: i64, name: *const u8, kind: u32, meta: *const u8, meta_len: usize) -> i32;
+        pub fn forma_port_recv_timeout(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize, timeout_ms: u32) -> i64;
+        pub fn forma_shm_resize(shm_cap: i64, new_size: u64) -> i32;
+        pub fn forma_kstat(out: *mut u8) -> i32;
+        pub fn forma_proc_info(pid: u32, out: *mut u8) -> i32;
+        pub fn forma_proc_env(pid: u32, out: *mut u8, out_len: usize) -> i32;
+        pub fn forma_rtc_read(buf: *mut u8, buf_len: usize) -> i32;
+        pub fn forma_ns_list_ex(buf: *mut u8, buf_len: usize) -> i32;
+        pub fn forma_port_create_ex(rt_class: u32, flags: u32) -> i64;
+        pub fn forma_port_send_ex(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize, band: u32) -> i64;
         pub fn forma_cap_close(cap: i64) -> i64;
         pub fn forma_cap_clone(cap: i64) -> i64;
         pub fn forma_cap_get_type(cap: i64) -> i64;

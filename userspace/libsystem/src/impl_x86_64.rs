@@ -3197,6 +3197,12 @@ pub extern "C" fn forma_vol_umount(name: *const c_char) -> c_int {
     unsafe { syscall3(SYS_vol_umount, name as u64, 0, 0) as c_int }
 }
 
+/// forma_mkfs — 格式化数据盘(FAT32,root)。
+#[no_mangle]
+pub extern "C" fn forma_mkfs(disk: c_uint) -> c_int {
+    unsafe { syscall3(SYS_fs_mkfs, disk as u64, 0, 0) as c_int }
+}
+
 /// forma_getenv — 内核环境变量查询(key nul 结尾; 值写入 out, 返回长度)。
 #[no_mangle]
 pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t {
@@ -3245,6 +3251,30 @@ pub extern "C" fn forma_port_create(rt_class: u32) -> i64 {
 #[no_mangle]
 pub extern "C" fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64 {
     unsafe { syscall5(SYS_port_send, cap as u64, msg as u64, msg_len as u64, caps as u64, caps_len as u64) }
+}
+
+/// forma_port_recv_timeout — 带超时接收（毫秒；0 = tryrecv；超时返 EAGAIN）。
+#[no_mangle]
+pub extern "C" fn forma_port_recv_timeout(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize, timeout_ms: u32) -> i64 {
+    unsafe { syscall6(SYS_port_recv_timeout, cap as u64, buf as u64, buf_len as u64, caps as u64, caps_len as u64, timeout_ms as u64) }
+}
+
+/// forma_ns_watch — 注册 namespace watch 端口（ns_filter=0 关注全部）。
+#[no_mangle]
+pub extern "C" fn forma_ns_watch(watch_cap: i64, ns_filter: u32) -> i32 {
+    unsafe { syscall2(SYS_ns_watch, watch_cap as u64, ns_filter as u64) as i32 }
+}
+
+/// forma_ns_set_info — 设置服务条目类别与元数据。
+#[no_mangle]
+pub extern "C" fn forma_ns_set_info(ns_cap: i64, name: *const c_char, kind: u32, meta: *const u8, meta_len: usize) -> i32 {
+    unsafe { syscall5(SYS_ns_set_info, ns_cap as u64, name as u64, kind as u64, meta as u64, meta_len as u64) as i32 }
+}
+
+/// forma_shm_resize — 调整共享内存区大小（无映射时允许；增长拷贝/缩短截尾）。
+#[no_mangle]
+pub extern "C" fn forma_shm_resize(shm_cap: i64, new_size: u64) -> i32 {
+    unsafe { syscall2(SYS_shm_resize, shm_cap as u64, new_size) as i32 }
 }
 
 /// forma_blk_flush — 块层 flush(回写 + 设备 FLUSH)。
@@ -3461,4 +3491,137 @@ pub extern "C" fn sched_getscheduler(pid: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn sched_getparam(pid: c_int, param: *mut c_int) -> c_int {
     unsafe { syscall2(SYS_sched_getparam, pid as u64, param as u64) as c_int }
+}
+
+// -----------------------------------------------------------------------
+// send_with_reply（Phase B）：基于 RecordHeader 的同步 RPC 便捷封装。
+// 请求 = [RecordHeader][req]，caps[0] = 回复端口 PortRecv 能力；
+// 回复 = [RecordHeader][payload]，correlation 必须原样带回。
+// -----------------------------------------------------------------------
+use forma_abi::ipc::{RecordHeader, REC_MAGIC, REC_FLAG_REPLY, REC_HDR_SIZE};
+
+static NEXT_CORRELATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// 同步 RPC：向 svc_cap 发送 what+req，阻塞等待回复（timeout_ms）。
+/// 成功返回回复载荷字节数（不含头），负值 = errno。
+/// reply_caps 收回复携带的能力（可为空切片）。
+pub fn forma_send_with_reply(
+    svc_cap: i64,
+    what: u32,
+    req: &[u8],
+    reply: &mut [u8],
+    reply_caps: &mut [u32],
+    timeout_ms: u32,
+) -> i64 {
+    if req.len() > 4096 - REC_HDR_SIZE || reply.len() > 4096 - REC_HDR_SIZE {
+        return -90; // EMSGSIZE
+    }
+    // 1. 回复端口（Control 类）。
+    let reply_cap = unsafe { forma_port_create(0) };
+    if reply_cap < 0 { return reply_cap; }
+    let rc = rpc_inner(svc_cap, what, req, reply, reply_caps, timeout_ms, reply_cap);
+    // 2. 关闭回复端口（无论成败）。
+    unsafe { forma_cap_close(reply_cap) };
+    rc
+}
+
+fn rpc_inner(
+    svc_cap: i64,
+    what: u32,
+    req: &[u8],
+    reply: &mut [u8],
+    reply_caps: &mut [u32],
+    timeout_ms: u32,
+    reply_cap: i64,
+) -> i64 {
+    let correlation = NEXT_CORRELATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // 3. 组帧：头 + 请求。
+    let mut frame = [0u8; 4096];
+    let hdr = RecordHeader {
+        magic: REC_MAGIC,
+        flags: REC_FLAG_REPLY,
+        what,
+        _pad: 0,
+        correlation,
+        reply_to: 0,
+        reserved: 0,
+    };
+    let hdr_bytes = unsafe {
+        core::slice::from_raw_parts(
+            &hdr as *const RecordHeader as *const u8,
+            core::mem::size_of::<RecordHeader>(),
+        )
+    };
+    frame[..REC_HDR_SIZE].copy_from_slice(hdr_bytes);
+    frame[REC_HDR_SIZE..REC_HDR_SIZE + req.len()].copy_from_slice(req);
+    let total = REC_HDR_SIZE + req.len();
+    // 4. 发送（caps[0] = 回复端口能力）。
+    let reply_cap32 = reply_cap as u32;
+    let sr = unsafe { forma_port_send(svc_cap, frame.as_ptr(), total, &reply_cap32, 1) };
+    if sr < 0 { return sr; }
+    // 5. 等回复（头+载荷一起收，校验后剥头；回复能力由内核写入 rcaps）。
+    let mut rbuf = [0u8; 4096];
+    let mut rcaps = [0u32; 8];
+    let n = unsafe {
+        forma_port_recv_timeout(reply_cap, rbuf.as_mut_ptr(), 4096, rcaps.as_mut_ptr(), 8, timeout_ms)
+    };
+    if n < 0 { return n; }
+    if (n as usize) < REC_HDR_SIZE { return -22; } // EINVAL
+    // 6. 校验 magic + correlation。
+    let rh = unsafe { &*(rbuf.as_ptr() as *const RecordHeader) };
+    if rh.magic != REC_MAGIC { return -22; }
+    if rh.correlation != correlation { return -22; }
+    let payload = (n as usize) - REC_HDR_SIZE;
+    let take = payload.min(reply.len());
+    reply[..take].copy_from_slice(&rbuf[REC_HDR_SIZE..REC_HDR_SIZE + take]);
+    let cc = reply_caps.len().min(8);
+    reply_caps[..cc].copy_from_slice(&rcaps[..cc]);
+    take as i64
+}
+
+// -----------------------------------------------------------------------
+// Phase P：内核统计/单进程查询（sysmgr 服务 /proc 数据面用）
+// -----------------------------------------------------------------------
+
+/// forma_kstat — 内核全局统计快照（40B：mem_total_kb/mem_free_kb/
+/// idle_ticks/ctx_switches/uptime_secs，各 u64 LE）。0 = 成功。
+#[no_mangle]
+pub extern "C" fn forma_kstat(out: *mut u8) -> i32 {
+    unsafe { syscall1(SYS_kstat, out as u64) as i32 }
+}
+
+/// forma_proc_info — 单进程结构化查询（root-only；184B 记录见 ABI 注释）。
+#[no_mangle]
+pub extern "C" fn forma_proc_info(pid: u32, out: *mut u8) -> i32 {
+    unsafe { syscall2(SYS_proc_info, pid as u64, out as u64) as i32 }
+}
+
+/// forma_proc_env — 单进程环境块拷贝（root-only），返回字节数。
+#[no_mangle]
+pub extern "C" fn forma_proc_env(pid: u32, out: *mut u8, out_len: usize) -> i32 {
+    unsafe { syscall3(SYS_proc_env, pid as u64, out as u64, out_len as u64) as i32 }
+}
+
+/// forma_rtc_read — 读 CMOS RTC（20B "YYYY-MM-DD HH:MM:SS\n"，661）。
+#[no_mangle]
+pub extern "C" fn forma_rtc_read(buf: *mut u8, buf_len: usize) -> i32 {
+    unsafe { syscall2(SYS_rtc_read, buf as u64, buf_len as u64) as i32 }
+}
+
+/// forma_ns_list_ex — 列出服务条目（含 kind/port/meta，128B/条），返回条数。
+#[no_mangle]
+pub extern "C" fn forma_ns_list_ex(buf: *mut u8, buf_len: usize) -> i32 {
+    unsafe { syscall2(SYS_ns_list_ex, buf as u64, buf_len as u64) as i32 }
+}
+
+/// forma_port_create_ex — 扩展创建（flags 位 0 = 抢占式并发流，root-only）。
+#[no_mangle]
+pub extern "C" fn forma_port_create_ex(rt_class: u32, flags: u32) -> i64 {
+    unsafe { syscall2(SYS_port_create_ex, rt_class as u64, flags as u64) }
+}
+
+/// forma_port_send_ex — 按带发送（band>0 需 root 且端口为抢占式）。
+#[no_mangle]
+pub extern "C" fn forma_port_send_ex(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize, band: u32) -> i64 {
+    unsafe { syscall6(SYS_port_send_ex, cap as u64, msg as u64, msg_len as u64, caps as u64, caps_len as u64, band as u64) }
 }

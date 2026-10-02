@@ -189,6 +189,12 @@ class Vm {
     this.port = await reserveQmpPort();
     this.serialF = path.join(__dirname, `_serial_${this.port}.log`).replace(/\\/g, '/');
     try { fs.unlinkSync(this.serialF); } catch {}
+    // P2 FAT 测试盘重置:每轮从未格式化状态开始(sparse truncate 到 64MB 空)。
+    const d2 = path.join(__dirname, 'data2.img');
+    if (fs.existsSync(d2)) {
+      fs.truncateSync(d2, 0);
+      fs.truncateSync(d2, 256 * 1024 * 1024);
+    }
     const args = [
       '-machine', 'q35',
       // 缩小 TCG JIT 缓冲(默认 1GiB 提交内存):宿主 C: 盘紧张时
@@ -205,6 +211,11 @@ class Vm {
       ...(fs.existsSync(path.join(__dirname, 'data.img'))
           ? ['-drive', `id=data,file=${path.join(__dirname, 'data.img').replace(/\\/g, '/')},format=raw,if=none`,
              '-device', 'ide-hd,drive=data,bus=ahci.1']
+          : []),
+      // P2 FAT 测试盘:未格式化空盘(存在才挂,ahci.2 端口;guest 内 mkfs)。
+      ...(fs.existsSync(path.join(__dirname, 'data2.img'))
+          ? ['-drive', `id=data2,file=${path.join(__dirname, 'data2.img').replace(/\\/g, '/')},format=raw,if=none`,
+             '-device', 'ide-hd,drive=data2,bus=ahci.2']
           : []),
       '-drive', `id=esp,file=fat:rw:${ESP_QEMU},format=raw,if=none`,
       '-device', 'qemu-xhci,id=xhci',

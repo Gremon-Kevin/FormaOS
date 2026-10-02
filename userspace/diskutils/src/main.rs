@@ -7,7 +7,7 @@
 //   vol rename <old> <new>     挂载点改名(SYS_VOL_RENAME)
 //   vol list                   列出已挂载卷(读 /Volumes)
 
-use libsystem::forma_api::{forma_vol_mount, forma_vol_umount};
+use libsystem::forma_api::{forma_mkfs, forma_vol_mount, forma_vol_umount};
 
 fn die(msg: &str) -> ! {
     eprintln!("diskutils: {}", msg);
@@ -64,7 +64,27 @@ fn main() {
             _ => die("usage: vol list  (改名用 mv /Volumes/<old> /Volumes/<new>)"),
         },
         "mkfs" => {
-            die("mkfs: filesystem formatter lands with fatfs volume support (P2)");
+            // mkfs fat32 <diskN|N>:格式化数据盘(FAT32)
+            let fs_kind = args.get(1).unwrap_or_else(|| die("usage: mkfs fat32 <diskN|N>")).clone();
+            if fs_kind != "fat32" {
+                die("mkfs: supported kinds: fat32");
+            }
+            let disk = args
+                .get(2)
+                .unwrap_or_else(|| die("usage: mkfs fat32 <diskN|N>"))
+                .clone();
+            let n: u32 = disk
+                .trim_start_matches("disk")
+                .parse()
+                .unwrap_or_else(|_| die("bad disk number"));
+            if n == 0 {
+                die("refusing to format the root disk");
+            }
+            let rc = unsafe { forma_mkfs(n) };
+            if rc != 0 {
+                die(&format!("mkfs fat32 disk{} failed err={}", n, rc));
+            }
+            println!("formatted disk{} as FAT32 (mount: mount {})", n, n);
         }
         _ => die("invoked as mount/unmount/mkfs/vol"),
     }

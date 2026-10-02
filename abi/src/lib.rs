@@ -23,6 +23,17 @@ pub const SYS_SYSLOG: u32 = 659;
 pub const SYS_BOOT_LOG_DUMP: u32 = 660;
 pub const SYS_RTC_READ: u32 = 661;
 pub const SYS_ARCH_PRCTL: u32 = 662;
+/// 内核全局统计快照（Phase P：proc 数据面迁 sysmgr 的结构化出口）：
+/// [0..8) mem_total_kb [8..16) mem_free_kb [16..24) idle_ticks
+/// [24..32) ctx_switches [32..40) uptime_secs。
+pub const SYS_KSTAT: u32 = 669;
+/// 单进程结构化查询（Phase P，root-only；sysmgr 服务 /proc/<pid> 用）：
+/// (pid, out) → out 记录 [0..32) name [32] state [36..40) ppid
+/// [40..44) pgid [44..48) sid [48..52) tty [52..56) threads [56..60) prio
+/// [60..184) cwd（NUL 结尾路径）。
+pub const SYS_PROC_INFO: u32 = 886;
+/// 单进程环境块拷贝（Phase P，root-only）：(pid, out, out_len) → 字节数。
+pub const SYS_PROC_ENV: u32 = 887;
 pub const SYS_REBOOT_HARD: u32 = 671;
 
 // ---- 进程与线程 ----
@@ -177,6 +188,12 @@ pub const SYS_PORT_POLL: u32 = 771;
 pub const SYS_PORT_TRYRECV: u32 = 772;
 pub const SYS_PORT_ACCEPT: u32 = 773;
 pub const SYS_PORT_SETOPT: u32 = 774;
+/// 带超时的接收（毫秒；0 = 立即返回，等价 tryrecv）。同步 RPC 等回复用。
+pub const SYS_PORT_RECV_TIMEOUT: u32 = 775;
+/// 扩展创建（Phase F）：flags 位 0 = 抢占式并发流（root-only）。
+pub const SYS_PORT_CREATE_EX: u32 = 776;
+/// 按带发送（Phase F）：band>0 需 root 且端口为抢占式；band=0 等价 send。
+pub const SYS_PORT_SEND_EX: u32 = 777;
 
 // ---- 命名空间 ----
 pub const SYS_NS_CREATE: u32 = 784;
@@ -186,6 +203,12 @@ pub const SYS_NS_UNREGISTER: u32 = 787;
 pub const SYS_NS_LOOKUP: u32 = 788;
 pub const SYS_NS_LOOKUP_IN: u32 = 789;
 pub const SYS_NS_LIST: u32 = 790;
+/// 注册 watch 端口：登记/注销/信息变更以记录形式投递到该端口。
+pub const SYS_NS_WATCH: u32 = 791;
+/// 设置服务条目的类别与元数据（触发 watch 通知）。
+pub const SYS_NS_SET_INFO: u32 = 792;
+/// 列出服务条目（含 kind/port/meta，128B/条；Phase Q 原生 roster）。
+pub const SYS_NS_LIST_EX: u32 = 793;
 
 // ---- DSM 设备服务 ----
 pub const SYS_DSM_DEVLIST: u32 = 800;
@@ -262,6 +285,7 @@ pub const SYS_GETRESGID: u32 = 882;
 pub const SYS_VOL_MOUNT: u32 = 883;   // mount(disk) → /Volumes/diskN 自动命名
 pub const SYS_VOL_UMOUNT: u32 = 884;  // umount(name_ptr) 卸载并冲缓存
 // 885 预留(卷改名走普通 rename,内核钩子更新卷表)
+pub const SYS_FS_MKFS: u32 = 886;     // mkfs(kind_ptr, disk) 格式化数据盘(FAT32)
 // 886-899 扩展预留（mkfs 经 P2 fatfs format_volume 另行分配）
 
 // ---- 网络（预留，实现时启用） ----
