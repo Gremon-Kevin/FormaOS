@@ -176,6 +176,8 @@ mod virtio_gpu;
 mod virtio_blk;
 #[path = "modules/driver/keyboard.rs"]
 mod keyboard;
+#[path = "modules/driver/xhci.rs"]
+mod xhci;
 #[path = "modules/driver/time.rs"]
 mod time;
 #[path = "modules/driver/mod.rs"]
@@ -263,6 +265,8 @@ extern "C" fn ahci_boot_worker() {
     }
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
+    // P4:xHCI 主机控制器初始化(P5/P6 在此之上接键鼠/存储)。
+    let _ = crate::xhci::init();
     sched::kernel_worker_return();
 }
 

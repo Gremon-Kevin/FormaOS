@@ -568,6 +568,8 @@ pub fn tick() {
     // 键盘兜底轮询:IRQ1 边沿在长 IF 关窗丢失时,8042 OBF 挂着待读字节,
     // tick 代排空并走内核解码(详见 kbdout::tick_drain;OBF=0 时零开销)。
     crate::driver::kbdout::tick_drain();
+    // P4 xHCI:端口扫描/事件环轮询(worker 线程外的轮询通道)。
+    crate::xhci::tick();
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??

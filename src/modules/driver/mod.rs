@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use crate::sync::spinlock::SpinLock;
 
 pub mod kbdout;
+pub mod xhci;
 pub mod uartchan;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,12 +203,18 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
     s.hb_tick = boot_ticks();
     t.count += 1;
     enqueue_locked(&mut t, 0, slot as u32, pid);
+    drop(t);
+    // Phase C：驱动注册广播到 namespace watch（ns_id=0，what 区分来源）。
+    crate::ipc_namespace::ns_notify_driver(
+        forma_abi::ipc::NS_EV_REGISTER, class as u32, &name[..name.len().min(23)],
+    );
     slot as i32
 }
 
 pub fn driver_unregister(slot: usize) -> i32 {
 /// 用户态驱动注销（syscall 356）。仅允许注册者自身注销 ?/// 置空槽位但不压缩数组——压缩会使其余驱动持有 ??slot 号漂移 ?
     let pid = crate::sched::current_pid();
+    let gone;
     let mut t = TABLE.lock();
     if slot >= t.slots.len() || !t.slots[slot].active {
         return crate::syscall::ENOENT;
@@ -216,9 +223,13 @@ pub fn driver_unregister(slot: usize) -> i32 {
         return crate::syscall::EPERM;
     }
     let pid = t.slots[slot].pid;
+    gone = (t.slots[slot].entry.name, t.slots[slot].entry.class as u32);
     t.slots[slot] = Slot::empty();
     t.count = t.count.saturating_sub(1);
     enqueue_locked(&mut t, 1, slot as u32, pid);
+    drop(t);
+    let (name, class) = gone;
+    crate::ipc_namespace::ns_notify_driver(forma_abi::ipc::NS_EV_UNREGISTER, class, &name);
     0
 }
 
@@ -230,7 +241,12 @@ pub fn driver_set_state(slot: usize, state: DriverState) {
         t.slots[slot].entry.state = state;
         if old != state {
             let pid = t.slots[slot].pid;
+            let name = t.slots[slot].entry.name;
+            let class = t.slots[slot].entry.class as u32;
             enqueue_locked(&mut t, 2, slot as u32, pid);
+            drop(t);
+            crate::ipc_namespace::ns_notify_driver(forma_abi::ipc::NS_EV_SET_INFO, (state as u32) << 8 | class, &name);
+            return;
         }
     }
 }
