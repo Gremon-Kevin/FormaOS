@@ -27,4 +27,4 @@ redoxfs = { path = "redoxfs-0.9.1-fixed", default-features = false, features = [
 redox_syscall = { version = "0.9.0", default-features = false }
 chacha20 = { version = "0.10.1", default-features = false, features = ["cipher"] }
 # FAT32 读写/格式化(no_std 自带 io 抽象;LFN+unicode 长文件名)
-fatfs = { git = "https://github.com/rafalh/rust-fatfs", default-features = false, features = ["alloc", "lfn", "unicode"] }
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", default-features = false, features = ["alloc"] }

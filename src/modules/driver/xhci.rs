@@ -348,7 +348,7 @@ unsafe fn cmd_wait(c: &mut XhciController, trb: Trb) -> Result<usize, ()> {
                 // 取证:完成码 + 命令环 dequeue(定位重复失败的来源)
                 crate::idt::serial_hex_line("[XHCI] cmd cc=", cc as u64);
                 crate::idt::serial_hex_line("[XHCI] cmd slot=", slot as u64);
-                crate::idt::serial_hex_line("[XHCI] cmd deq=", evt.0[0]);
+                crate::idt::serial_hex_line("[XHCI] cmd deq=", evt.0[0] as u64);
                 return Err(());
             }
             return Ok(slot);
@@ -679,9 +679,12 @@ pub fn tick() {
         for port in 0..c.max_ports {
             let portsc_addr = c.oper.add(OP_PORTSC0 + port * 16);
             let sc = read32(portsc_addr, 0);
-            // 单次诊断:首个 tick 打印前 8 个端口的 PORTSC
-            static PORT_DIAG: AtomicU64 = AtomicU64::new(0);
-            if port < 8 && PORT_DIAG.fetch_or(1 << port, Ordering::AcqRel) == 0 {
+            // 单次诊断:首个 tick 打印前 8 个端口的 PORTSC(逐端口独立标记)
+            static PORT_DIAG: [AtomicU64; 8] = [
+                AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+                AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+            ];
+            if port < 8 && PORT_DIAG[port].swap(1, Ordering::AcqRel) == 0 {
                 crate::idt::serial_hex_line("[XHCI] portsc[", port as u64);
                 crate::idt::serial_hex_line("[XHCI]        =", sc as u64);
             }
@@ -749,17 +752,20 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     write32(dcbaa_p, slot * 8 + 4, (out >> 32) as u32);
 
     // 3) Address Device(BSR=0:分配地址并设置)
+    crate::idt::serial_line("[XHCI] enum: addressing");
     let mut addr_trb = Trb::zero();
     addr_trb.0[0] = ic as u32;
     addr_trb.0[1] = (ic >> 32) as u32;
     addr_trb.0[3] = (TRB_TYPE_ADDRESS_DEVICE << 10) | 1;
     let _ = cmd_wait(c, addr_trb)?;
     c.slot_state[slot] = 2;
+    crate::idt::serial_line("[XHCI] enum: addressed");
 
     // 4) GET_DESCRIPTOR(Device, 18B)→ 打印 VID/PID
     let mut desc = [0u8; 18];
     let setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
     control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true)?;
+    crate::idt::serial_line("[XHCI] enum: desc read");
     let vid = u16::from_le_bytes([desc[8], desc[9]]);
     let pid = u16::from_le_bytes([desc[10], desc[11]]);
     crate::idt::serial_hex_line("[XHCI] device VID/PID=", ((vid as u64) << 16) | pid as u64);

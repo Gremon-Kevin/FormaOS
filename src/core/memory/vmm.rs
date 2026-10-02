@@ -481,6 +481,25 @@ pub fn map_mmio_2m(phys: u64) -> *mut u8 {
     (MMIO_WINDOW_BASE + (phys & 0x1F_FFFF)) as *mut u8
 }
 
+/// 持久 MMIO 窗口:为设备分配一个**专属** 2MiB PDE 槽位(不再重映射),
+/// 返回稳定的虚拟地址。供多 MMIO 设备并存使用(AHCI 走共享窗口 map_mmio_2m,
+/// xHCI 等新驱动走这里——共享窗口会被任何 map_mmio_2m 调用重映射,
+/// 两设备混用会互相踩踏寄存器访问)。
+///
+/// 槽位从 1 号起(0 号是共享窗口),PDE 索引即窗口序号;上限 512。
+pub fn map_mmio_persistent(phys: u64) -> *mut u8 {
+    static NEXT_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+    let slot = NEXT_SLOT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    assert!(slot < 512, "MMIO persistent window slots exhausted");
+    let aligned = phys & !0x1F_FFFF;
+    unsafe {
+        MMIO_PD.0[slot] = aligned | PTE_HUGE | PTE_PCD | PTE_WRITABLE | PTE_PRESENT;
+        let window_base = MMIO_WINDOW_BASE + (slot as u64) * 0x20_0000;
+        core::arch::asm!("invlpg [{}]", in(reg) window_base, options(nostack, preserves_flags));
+        (window_base + (phys & 0x1F_FFFF)) as *mut u8
+    }
+}
+
 // -----------------------------------------------------------------------
 // MAP_SHARED 文件页共享：同一文件页的 MAP_SHARED 映射跨进程共享同一物理帧（写直达，非 COW）。
 //
