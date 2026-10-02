@@ -7,7 +7,6 @@ use alloc::vec::Vec;
 use crate::sync::spinlock::SpinLock;
 
 pub mod kbdout;
-pub mod xhci;
 pub mod uartchan;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

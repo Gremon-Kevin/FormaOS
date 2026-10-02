@@ -138,8 +138,12 @@ const TRB_TYPE_SETUP: u32 = 2;
 const TRB_TYPE_DATA: u32 = 3;
 const TRB_TYPE_STATUS: u32 = 4;
 const TRB_TYPE_LINK: u32 = 6;
-const TRB_TYPE_ENABLE_SLOT: u32 = 17;
+// 命令 TRB 类型码(xHCI spec 表 6-1;Enable=9/Disable=10——曾误用 17/18,
+// 17 实为 Reset Device,slotid 0 被 QEMU xhci_get_slot 拒绝 → CC5/TRB Error)
+const TRB_TYPE_ENABLE_SLOT: u32 = 9;
+const TRB_TYPE_DISABLE_SLOT: u32 = 10;
 const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
+const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_TYPE_EVAL_CONTEXT: u32 = 13;
 const TRB_TYPE_NOOP: u32 = 23;
 const TRB_EVT_TRANSFER: u32 = 32;
@@ -176,6 +180,11 @@ impl Trb {
 struct XhciController {
     base: *mut u8,
     oper: *mut u8,
+    /// 运行时寄存器基址(init 时按 RTSOFF 求得;勿用 HCCPARAMS1 推导——
+    /// 其低位不是 RtOff,RtOff 在 cap+0x18;曾错算成 base+0x20 使 ERDP
+    /// 应答写进 oper+0x18=CRCR,QEMU 每次写 CRCR 高半段都会把命令环
+    /// dequeue 重载到事件环 → 把陈旧事件 TRB 当命令执行 → CC5 风暴)
+    runtime: *mut u8,
     max_ports: usize,
     max_slots: usize,
     // 环内存(物理地址,零复制;访问经 phys_win)
@@ -269,9 +278,7 @@ fn doorbell_base(c: &XhciController) -> *mut u8 {
 
 #[inline]
 fn runtime_base(c: &XhciController) -> *mut u8 {
-    // 运行时寄存器偏移 HCCPARAMS1[3:0]×32
-    let hcc = unsafe { read32(c.base, RC_HCCPARAMS1) };
-    unsafe { c.base.add((hcc & 0xF) as usize * 32) }
+    c.runtime
 }
 
 /// 事件环 drain:处理全部待处理事件,推进 ERDP(EHB 置位应答)。
@@ -302,20 +309,27 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
                 // 槽位状态机在 wait_cmd 的匹配逻辑里推进;这里仅应答
             }
             TRB_EVT_TRANSFER => {
-                // Transfer Event:完成码 evt.0[2]>>24,端点 evt.0[2]>>16&0x1F
+                // HID 中断 IN 报表:分发 + 重新装载(EP0 事件由
+                // control_transfer 的等待循环自取,不会到这里排队)
+                let cc = evt.0[2] >> 24;
+                let epid = ((evt.0[3] >> 16) & 0x1F) as usize;
+                let eslot = ((evt.0[3] >> 24) & 0xFF) as usize;
+                let remaining = evt.0[2] & 0xFFFFFF;
+                hid_transfer_event(c, eslot, epid, cc, remaining);
             }
             TRB_EVT_PORT_STATUS => {
                 // 端口事件由端口扫描轮询覆盖;仅应答
             }
             _ => {}
         }
-        // 推进 dequeue,回写 ERDP+EHB 应答
+        // 推进 dequeue,回写 ERDP+EHB 应答(指向下一待读槽位——
+        // QEMU 用 ERDP 派生 dp_idx 判满环,恒写基址会假满)
         c.evt_dequeue += 1;
         if c.evt_dequeue >= RING_TRBS - 1 {
             c.evt_dequeue = 0;
             c.evt_cycle ^= 1;
         }
-        let erdp = c.evt_ring as u64 | (1 << 3); // EHB
+        let erdp = (c.evt_ring + (c.evt_dequeue as u64) * TRB_SIZE as u64) | (1 << 3); // EHB
         write64(int0, 0x18, erdp);
         if count >= 256 {
             break;
@@ -345,7 +359,7 @@ unsafe fn cmd_wait(c: &mut XhciController, trb: Trb) -> Result<usize, ()> {
             let slot = ((evt.0[3] >> 24) & 0xFF) as usize;
             let cc = evt.0[2] >> 24;
             if cc != CC_SUCCESS {
-                // 取证:完成码 + 命令环 dequeue(定位重复失败的来源)
+                // 取证:完成码 + 槽位 + 命令环 dequeue
                 crate::idt::serial_hex_line("[XHCI] cmd cc=", cc as u64);
                 crate::idt::serial_hex_line("[XHCI] cmd slot=", slot as u64);
                 crate::idt::serial_hex_line("[XHCI] cmd deq=", evt.0[0] as u64);
@@ -375,10 +389,33 @@ unsafe fn control_transfer(
     // 端点 0 环:复用命令环之后的专用页?骨架阶段:每槽一个 EP0 环,
     // 存放于 DCBAA[0] 之外的自管表(简化:固定复用 input_ctx 页之后)。
     // 这里用独立分配的 EP0 环页(登记在 SLOT_EP0 表)。
-    let ep0_ring = ep0_ring_for(c, slot)?;
-    let mut idx = ep0_ring_tail(c, slot);
-    let cycle = ep0_cycle(c, slot);
-    let base = ep0_ring as *mut Trb;
+    let ep0_ring = ep_ring_for(c, slot, 1)?;
+    let mut idx = ep_tail_cycle(slot, 1).0;
+    let mut cycle = ep_tail_cycle(slot, 1).1;
+    let base = vmm::phys_win(ep0_ring) as *mut Trb;
+    // 控制 TD 整体同一 cycle 位(QEMU xhci_ring_fetch 只在 Link TRB TC 时
+    // 翻转 ccs——曾把 Data/Status 写成 cycle^1 导致取环停在 Setup)。
+    // 推进封装:跨 Link TRB(索引 63)时翻转 cycle 并回写 Link 的 cycle 位。
+    macro_rules! emit {
+        ($trb:expr) => {{
+            write_trb(base.add(idx), &$trb);
+            if idx + 1 >= RING_TRBS - 1 {
+                idx = 0;
+                cycle ^= 1;
+                let link = base.add(RING_TRBS - 1);
+                let mut lt = Trb([
+                    read32(link.cast::<u8>(), 0),
+                    read32(link.cast::<u8>(), 4),
+                    read32(link.cast::<u8>(), 8),
+                    read32(link.cast::<u8>(), 12),
+                ]);
+                lt.0[3] = (lt.0[3] & !1) | cycle;
+                write_trb(link, &lt);
+            } else {
+                idx += 1;
+            }
+        }};
+    }
 
     // Setup Stage(IDT=1,长度 8)
     let mut setup_trb = Trb::zero();
@@ -386,28 +423,26 @@ unsafe fn control_transfer(
     setup_trb.0[1] = u32::from_ne_bytes([setup[4], setup[5], setup[6], setup[7]]);
     setup_trb.0[2] = 8;
     setup_trb.0[3] = (TRB_TYPE_SETUP << 10) | (1 << 6) | cycle; // IDT|cycle
-    write_trb(base.add(idx), &setup_trb);
-    idx = advance(idx);
+    emit!(setup_trb);
 
-    // Data Stage(可选)
+    // Data Stage(可选;DIR bit16:IN=1)
     if data_len > 0 {
         let mut data_trb = Trb::zero();
         data_trb.0[0] = data as u64 as u32;
         data_trb.0[1] = (data as u64 >> 32) as u32;
         data_trb.0[2] = data_len as u32;
         let dir_bit = if dir_in { 1 << 16 } else { 0 };
-        data_trb.0[3] = (TRB_TYPE_DATA << 10) | dir_bit | (cycle ^ 1); // 数据环翻转
-        write_trb(base.add(idx), &data_trb);
-        idx = advance(idx);
+        data_trb.0[3] = (TRB_TYPE_DATA << 10) | dir_bit | cycle;
+        emit!(data_trb);
     }
 
-    // Status Stage(DIR 与数据相反:IN 数据 → OUT status)
+    // Status Stage:DIR(bit16)与数据阶段反向;IOC(bit5)置位才有完成
+    // 事件——曾误把 bit5 当方向位,导致 IN 传输永不收到事件。
     let mut status_trb = Trb::zero();
-    let dir_bit = if dir_in { 0 } else { 1 << 5 };
-    status_trb.0[3] = (TRB_TYPE_STATUS << 10) | dir_bit | (cycle ^ 1);
-    write_trb(base.add(idx), &status_trb);
-    idx = advance(idx);
-    ep0_set_tail(c, slot, idx);
+    let dir_bit = if dir_in { 0 } else { 1 << 16 };
+    status_trb.0[3] = (TRB_TYPE_STATUS << 10) | dir_bit | (1 << 5) | cycle;
+    emit!(status_trb);
+    ep_set_pos(slot, 1, idx, cycle);
 
     // 门铃:slot,target=1(EP0 出队)
     let db = doorbell_base(c);
@@ -425,21 +460,27 @@ unsafe fn control_transfer(
         if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_TRANSFER {
             let cc = evt.0[2] >> 24;
             let bytes = evt.0[2] & 0xFFFFFF;
+            let ev_epid = ((evt.0[3] >> 16) & 0x1F) as usize;
+            let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
             // 消费
             c.evt_dequeue += 1;
             if c.evt_dequeue >= RING_TRBS - 1 {
                 c.evt_dequeue = 0;
                 c.evt_cycle ^= 1;
             }
-            let erdp = c.evt_ring as u64 | (1 << 3);
+            let erdp = (c.evt_ring + (c.evt_dequeue as u64) * TRB_SIZE as u64) | (1 << 3);
             let runtime = runtime_base(c);
             write64(runtime.add(0x20), 0x18, erdp);
+            // 非本槽 EP0 的报表事件(如 HID 中断 IN)转交分发,继续等
+            if ev_slot != slot || ev_epid != 1 {
+                hid_transfer_event(c, ev_slot, ev_epid, cc, bytes);
+                continue;
+            }
             if cc != CC_SUCCESS {
                 crate::idt::serial_hex_line("[XHCI] xfer cc=", cc as u64);
                 return Err(());
             }
-            // 更新 EP0 tail(事件携带 TRB 指针;骨架阶段用推进计数近似)
-            ep0_set_tail(c, slot, idx);
+            ep_set_pos(slot, 1, idx, cycle);
             return Ok(if dir_in { data_len - bytes as usize } else { data_len });
         }
         core::hint::spin_loop();
@@ -460,53 +501,252 @@ unsafe fn write_trb(dst: *mut Trb, trb: &Trb) {
     }
 }
 
-fn advance(idx: usize) -> usize {
-    if idx + 1 >= RING_TRBS - 1 {
-        0
-    } else {
-        idx + 1
-    }
-}
+// EP 环登记:每 (槽位,端点) 一个环页。ep=EPID(1=EP0,3=EP1 IN……)。
+static EP_RINGS: SpinLock<Vec<(usize, usize, u64, usize, u32)>> = SpinLock::new(Vec::new()); // (slot, ep, ring_phys, tail, cycle)
 
-// EP0 环登记:每槽位一个环页;骨架阶段用固定表
-const MAX_SLOTS_TABLE: usize = 64;
-static EP0_RINGS: SpinLock<Vec<(usize, u64, usize, u32)>> = SpinLock::new(Vec::new()); // (slot, ring_phys, tail, cycle)
-
-unsafe fn ep0_ring_for(c: &mut XhciController, slot: usize) -> Result<u64, ()> {
-    let reg = EP0_RINGS.lock();
-    if let Some((_, ring, _, _)) = reg.iter().find(|(s, _, _, _)| *s == slot) {
-        return Ok(*ring);
+unsafe fn ep_ring_for(c: &mut XhciController, slot: usize, ep: usize) -> Result<u64, ()> {
+    let reg = EP_RINGS.lock();
+    if let Some(&(_, _, ring, _, _)) = reg.iter().find(|(s, e, _, _, _)| *s == slot && *e == ep) {
+        return Ok(ring);
     }
     drop(reg);
     let ring = crate::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
     core::ptr::write_bytes(vmm::phys_win(ring), 0, PAGE);
-    // Link TRB(最后一个 TRB):type 6,指向环首,cycle 保持(骨架阶段不翻转)
+    // Link TRB(最后一个 TRB):type 6,指向环首,TC=1(跨环 cycle 翻转)
     let link = (vmm::phys_win(ring) as *mut Trb).add(RING_TRBS - 1);
     let mut link_trb = Trb::zero();
     link_trb.0[0] = ring as u32;
     link_trb.0[1] = (ring >> 32) as u32;
-    link_trb.0[3] = (TRB_TYPE_LINK << 10) | 1; // cycle=1(与环初态一致)
+    link_trb.0[3] = (TRB_TYPE_LINK << 10) | (1 << 1) | 1; // TC|cycle=1
     write_trb(link, &link_trb);
-    EP0_RINGS.lock().push((slot, ring, 0, 1));
+    EP_RINGS.lock().push((slot, ep, ring, 0, 1));
     let _ = c;
     Ok(ring)
 }
 
-fn ep0_ring_tail(_c: &mut XhciController, slot: usize) -> usize {
-    let reg = EP0_RINGS.lock();
-    reg.iter().find(|(s, _, _, _)| *s == slot).map(|(_, _, t, _)| *t).unwrap_or(0)
+fn ep_tail_cycle(slot: usize, ep: usize) -> (usize, u32) {
+    let reg = EP_RINGS.lock();
+    reg.iter()
+        .find(|(s, e, _, _, _)| *s == slot && *e == ep)
+        .map(|(_, _, _, t, c)| (*t, *c))
+        .unwrap_or((0, 1))
 }
 
-fn ep0_cycle(_c: &mut XhciController, slot: usize) -> u32 {
-    let reg = EP0_RINGS.lock();
-    reg.iter().find(|(s, _, _, _)| *s == slot).map(|(_, _, _, c)| *c).unwrap_or(1)
-}
-
-fn ep0_set_tail(_c: &mut XhciController, slot: usize, tail: usize) {
-    let mut reg = EP0_RINGS.lock();
-    if let Some(e) = reg.iter_mut().find(|(s, _, _, _)| *s == slot) {
-        e.2 = tail;
+fn ep_set_pos(slot: usize, ep: usize, tail: usize, cycle: u32) {
+    let mut reg = EP_RINGS.lock();
+    if let Some(e) = reg.iter_mut().find(|(s, ee, _, _, _)| *s == slot && *ee == ep) {
+        e.3 = tail;
+        e.4 = cycle;
     }
+}
+
+fn ep_ring_of(slot: usize, ep: usize) -> Option<u64> {
+    let reg = EP_RINGS.lock();
+    reg.iter()
+        .find(|(s, e, _, _, _)| *s == slot && *e == ep)
+        .map(|(_, _, r, _, _)| *r)
+}
+
+/// 单 TRB 推进(中断 IN 装载用):写环尾→跨 Link 翻 cycle→响门铃。
+unsafe fn ep_push_and_ring(c: &mut XhciController, slot: usize, ep: usize, trb: &mut Trb) {
+    let Some(ring) = ep_ring_of(slot, ep) else { return };
+    let (idx, mut cycle) = ep_tail_cycle(slot, ep);
+    let base = vmm::phys_win(ring) as *mut Trb;
+    trb.0[3] = (trb.0[3] & !1) | cycle;
+    write_trb(base.add(idx), trb);
+    let mut nidx = idx + 1;
+    if nidx >= RING_TRBS - 1 {
+        nidx = 0;
+        cycle ^= 1;
+        let link = base.add(RING_TRBS - 1);
+        let mut lt = Trb([
+            read32(link.cast::<u8>(), 0),
+            read32(link.cast::<u8>(), 4),
+            read32(link.cast::<u8>(), 8),
+            read32(link.cast::<u8>(), 12),
+        ]);
+        lt.0[3] = (lt.0[3] & !1) | cycle;
+        write_trb(link, &lt);
+    }
+    ep_set_pos(slot, ep, nidx, cycle);
+    let db = doorbell_base(c);
+    write32(db, slot * 4, ep as u32);
+}
+
+/// 释放槽位的全部环登记(disable_slot 配对)。
+fn ep_rings_remove(slot: usize) {
+    EP_RINGS.lock().retain(|(s, _, _, _, _)| *s != slot);
+}
+
+// -----------------------------------------------------------------------
+// USB HID(P5):boot 协议键盘/鼠标
+//   枚举后读配置描述符识别接口类 3;SET_PROTOCOL(boot)+SET_IDLE;
+//   Configure Endpoint 使能中断 IN 端点;常驻 Normal TRB 轮询,
+//   Transfer Event(短包/完成)由 drain_events 分发。
+// -----------------------------------------------------------------------
+
+/// HID 设备登记。kind: 1=键盘(boot 报表) 2=鼠标(tablet)。
+struct HidDev {
+    slot: usize,
+    ep: usize,
+    kind: u8,
+    buf: u64,     // 报表缓冲(≤8B,DMA)
+    prev: [u8; 8] // 键盘报表去抖(上一次按下集合)
+}
+
+static HID_DEVS: SpinLock<Vec<HidDev>> = SpinLock::new(Vec::new());
+
+/// HID usage → PS/2 set-1 scancode。返回 (code, extended:e0 前缀)。
+/// 表值按 IBM PS/2 set-1 权威表;曾凭记忆写错致字母互换(r→w/t→z)。
+fn hid_to_ps2(u: u8) -> Option<(u8, bool)> {
+    let c = |code: u8| Some((code, false));
+    let e = |code: u8| Some((code, true));
+    match u {
+        0x04..=0x1D => {
+            // a..z:PS/2 q=0x10..p=0x19,a=0x1E..l=0x26,z=0x2C..m=0x32
+            const AZ: [u8; 26] = [
+                0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24,
+                0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14,
+                0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+            ];
+            c(AZ[(u - 0x04) as usize])
+        }
+        0x1E..=0x27 => c(u - 0x1E + 0x02), // 1..0
+        0x28 => c(0x1C),                   // Enter
+        0x29 => c(0x01),                   // Esc
+        0x2A => c(0x0E),                   // Backspace
+        0x2B => c(0x0F),                   // Tab
+        0x2C => c(0x39),                   // Space
+        0x2D => c(0x0C),                   // -
+        0x2E => c(0x0D),                   // =
+        0x2F => c(0x1A),                   // [
+        0x30 => c(0x1B),                   // ]
+        0x31 => c(0x2B),                   // \
+        0x33 => c(0x27),                   // ;
+        0x34 => c(0x28),                   // '
+        0x35 => c(0x29),                   // `
+        0x36 => c(0x33),                   // ,
+        0x37 => c(0x34),                   // .
+        0x38 => c(0x35),                   // /
+        0x39 => c(0x3A),                   // CapsLock
+        0x3A..=0x43 => c(u - 0x3A + 0x3B), // F1-F10
+        0x44 => c(0x57),                   // F11
+        0x45 => c(0x58),                   // F12
+        0x49 => e(0x52),                   // Insert
+        0x4A => e(0x47),                   // Home
+        0x4B => e(0x49),                   // PgUp
+        0x4C => e(0x53),                   // Delete
+        0x4D => e(0x4F),                   // End
+        0x4E => e(0x51),                   // PgDn
+        0x4F => e(0x4D),                   // →
+        0x50 => e(0x4B),                   // ←
+        0x51 => e(0x50),                   // ↓
+        0x52 => e(0x48),                   // ↑
+        0x53 => c(0x45),                   // NumLock
+        0x54 => e(0x35),                   // KP /
+        0x55 => c(0x37),                   // KP *
+        0x56 => c(0x4A),                   // KP -
+        0x57 => c(0x4E),                   // KP +
+        0x58 => e(0x1C),                   // KP Enter
+        0x59..=0x61 => c(u - 0x59 + 0x4F), // KP 1..9
+        0x62 => c(0x52),                   // KP 0
+        0x63 => c(0x53),                   // KP .
+        _ => None,
+    }
+}
+
+/// 键盘 boot 报表(8B:[mods,res,k1..k6])→ 与上次差异逐键投递 kbdout。
+/// 投递通道复用 PS/2:set-1 make/break 经 keyboard::decode,布局状态机一致。
+/// 键盘 boot 报表(8B:[mods,res,k1..k6])→ 与上次差异逐键投递 kbdout。
+/// 投递通道复用 PS/2:set-1 make/break 经 keyboard::decode,布局状态机一致。
+/// 注:QEMU 挂 usb-kbd 后 send-key 只路由 USB HID,PS/2 收不到键——
+/// 本函数是登录输入的唯一通道(P7 删 PS/2 后硬件上也不会双投递)。
+fn hid_kbd_report(d: &mut HidDev, data: &[u8; 8]) {
+    // 修饰键:bit0..7 → lctrl,lshift,lalt,lgui,rctrl,rshift,ralt,rgui
+    // (code, _, extended:e0 前缀)
+    const MODS: [(u8, bool); 8] = [
+        (0x1D, false), (0x2A, false), (0x38, false), (0x5B, true),
+        (0x1D, true), (0x36, false), (0x38, true), (0x5C, true),
+    ];
+    let prev = d.prev;
+    for (bit, &(code, ext)) in MODS.iter().enumerate() {
+        let mask = 1u8 << bit;
+        let now = data[0] & mask != 0;
+        let was = prev[0] & mask != 0;
+        if now == was {
+            continue;
+        }
+        if ext {
+            crate::driver::kbdout::feed(0xE0);
+        }
+        crate::driver::kbdout::feed(if now { code } else { code | 0x80 });
+    }
+    // 普通键槽 k1..k6(去 0 项;按下集合差分)
+    for i in 2..8 {
+        let u = data[i];
+        if u == 0 {
+            continue;
+        }
+        if prev[2..8].contains(&u) {
+            continue;
+        }
+        if let Some((code, ext)) = hid_to_ps2(u) {
+            if ext {
+                crate::driver::kbdout::feed(0xE0);
+                crate::driver::kbdout::feed(code);
+            } else {
+                crate::driver::kbdout::feed(code);
+            }
+        }
+    }
+    for u in prev.iter().take(8).skip(2) {
+        if *u == 0 || data[2..8].contains(u) {
+            continue;
+        }
+        if let Some((code, ext)) = hid_to_ps2(*u) {
+            if ext {
+                crate::driver::kbdout::feed(0xE0);
+                crate::driver::kbdout::feed(code | 0x80);
+            } else {
+                crate::driver::kbdout::feed(code | 0x80);
+            }
+        }
+    }
+    d.prev = *data;
+}
+
+/// Transfer Event 分发(drain_events 调用):HID 报表消费 + 重新装载。
+unsafe fn hid_transfer_event(c: &mut XhciController, slot: usize, ep: usize, cc: u32, remaining: u32) {
+    let found = {
+        let reg = HID_DEVS.lock();
+        reg.iter().position(|d| d.slot == slot && d.ep == ep)
+    };
+    let Some(i) = found else { return };
+    let (kind, buf) = {
+        let mut reg = HID_DEVS.lock();
+        (reg[i].kind, reg[i].buf)
+    };
+    if cc == CC_SUCCESS || cc == 13 {
+        // CC_SHORT_PACKET:实际收到的字节数 = 装载长度 - remaining
+        let got = 8usize.saturating_sub(remaining as usize).min(8);
+        if got > 0 {
+            let p = vmm::phys_win(buf) as *const u8;
+            let mut report = [0u8; 8];
+            core::ptr::copy_nonoverlapping(p, report.as_mut_ptr(), got);
+            if kind == 1 {
+                let mut reg = HID_DEVS.lock();
+                hid_kbd_report(&mut reg[i], &report);
+            }
+            // kind 2(鼠标):P5b 接 devmgr 光标设备;先只消费不投递
+        }
+    }
+    // 重新装载 Normal TRB(常驻轮询)
+    let mut trb = Trb::zero();
+    trb.0[0] = buf as u32;
+    trb.0[1] = (buf >> 32) as u32;
+    trb.0[2] = 8;
+    trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
+    ep_push_and_ring(c, slot, ep, &mut trb);
 }
 
 // -----------------------------------------------------------------------
@@ -627,6 +867,7 @@ pub fn init() -> Result<(), ()> {
         let c = XhciController {
             base,
             oper,
+            runtime,
             max_ports,
             max_slots,
             dcbaa,
@@ -710,6 +951,19 @@ pub fn tick() {
     }
 }
 
+/// 释放槽位(枚举失败路径/未来热拔):Enable Slot 的配对操作。
+unsafe fn disable_slot(c: &mut XhciController, slot: usize) {
+    let mut trb = Trb::zero();
+    trb.set_type(TRB_TYPE_DISABLE_SLOT, 0);
+    trb.0[3] |= ((slot as u32) & 0xFF) << 24; // Slot ID 在控制 dword[31:24]
+    if cmd_wait(c, trb).is_ok() {
+        c.slot_state[slot] = 0;
+        c.slot_port[slot] = 0;
+        ep_rings_remove(slot);
+        HID_DEVS.lock().retain(|d| d.slot != slot);
+    }
+}
+
 /// 枚举端口:Enable Slot → Input Context → Address Device → GET_DESCRIPTOR。
 unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Result<(), ()> {
     // 上下文尺寸(HCCPARAMS1 CSZ):qemu-xhci 通常 32B
@@ -727,48 +981,178 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     c.slot_state[slot] = 1;
     c.slot_port[slot] = (port + 1) as u8;
 
+    // 后续任一步失败都要 Disable Slot 释放槽位,否则泄漏 64 个之后
+    // 控制器报 CC 5(No Slots Available)——QEMU xhci_process_commands
+    // 在所有槽位已启用时返回该码。
+    macro_rules! fail {
+        ($e:expr) => {{
+            let _ = $e;
+            disable_slot(c, slot);
+            return Err(());
+        }};
+    }
+
     // 2) Input Context:Control ctx + Slot ctx + EP0 ctx(按 CSZ 定位)
+    // 字段布局(与 QEMU hcd-xhci.c 读取方式一致,兼容 Linux):
+    //   Slot dw0 = RouteString[19:0] | Speed[23:20] | ContextEntries[31:27]
+    //   Slot dw1 = RootHubPort[23:16](QEMU xhci_lookup_uport 读此段)
     let ic = c.input_ctx;
     let icp = vmm::phys_win(ic) as *mut u32;
     core::ptr::write_bytes(icp.cast::<u8>(), 0, PAGE);
     // Input Control Context:dword0 = Drop 标志,dword1 = Add 标志
-    // (A1 = Slot,A2 = EP0)
+    // (A1 = Slot,A2 = EP0;QEMU 要求恰好 drop=0/add=0x3)
     write_volatile_u32(icp.add(1), 0b11);
-    // Slot ctx(偏移 = csz 字节):Context Entries=1,RootHubPort,Speed
+    // Slot ctx(偏移 = csz 字节)
     let slot_ctx = icp.add(ic_u32);
-    write_volatile_u32(slot_ctx, 1); // Context Entries = 1
-    write_volatile_u32(
-        slot_ctx.add(1),
-        ((speed_val & 0xF) << 20) | (((port + 1) as u32) << 24),
-    );
-    // EP0 ctx(偏移 = 2×csz):EP Type=4(control),MaxPacketSize=512
+    write_volatile_u32(slot_ctx, (1 << 27) | ((speed_val & 0xF) << 20));
+    write_volatile_u32(slot_ctx.add(1), ((port + 1) as u32) << 16);
+    // EP0 ctx(偏移 = 2×csz):EP Type=4(control),MaxPacketSize=512,
+    // 传输环指针 dw2/dw3(DCS=1,与环初态 cycle 一致)
+    let ep0_ring = match ep_ring_for(c, slot, 1) {
+        Ok(r) => r,
+        Err(_) => fail!(()),
+    };
     let ep0_ctx = icp.add(ic_u32 * 2);
     write_volatile_u32(ep0_ctx.add(1), (4 << 3) | (512 << 16));
+    write_volatile_u32(ep0_ctx.add(2), (ep0_ring as u32) | 1);
+    write_volatile_u32(ep0_ctx.add(3), (ep0_ring >> 32) as u32);
 
-    // DCBAA[slot] = 输出设备上下文地址
+    // DCBAA[slot] = 输出设备上下文地址(QEMU 在 Address 时读取)
     let out = c.dev_ctx + (slot as u64) * 1024;
     let dcbaa_p = vmm::phys_win(c.dcbaa) as *mut u8;
     write32(dcbaa_p, slot * 8, out as u32);
     write32(dcbaa_p, slot * 8 + 4, (out >> 32) as u32);
 
-    // 3) Address Device(BSR=0:分配地址并设置)
+    // 3) Address Device(BSR=0:分配地址并设置)。
+    // Slot ID 必须放在控制字 bits 31:24(QEMU xhci_get_slot 从这里读,
+    // 为 0 直接 CC5/TRB Error)。
     crate::idt::serial_line("[XHCI] enum: addressing");
     let mut addr_trb = Trb::zero();
     addr_trb.0[0] = ic as u32;
     addr_trb.0[1] = (ic >> 32) as u32;
-    addr_trb.0[3] = (TRB_TYPE_ADDRESS_DEVICE << 10) | 1;
-    let _ = cmd_wait(c, addr_trb)?;
+    addr_trb.0[3] = (TRB_TYPE_ADDRESS_DEVICE << 10) | (((slot as u32) & 0xFF) << 24) | 1;
+    if cmd_wait(c, addr_trb).is_err() {
+        fail!(());
+    }
     c.slot_state[slot] = 2;
     crate::idt::serial_line("[XHCI] enum: addressed");
 
     // 4) GET_DESCRIPTOR(Device, 18B)→ 打印 VID/PID
     let mut desc = [0u8; 18];
     let setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
-    control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true)?;
+    if control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true).is_err() {
+        fail!(());
+    }
     crate::idt::serial_line("[XHCI] enum: desc read");
     let vid = u16::from_le_bytes([desc[8], desc[9]]);
     let pid = u16::from_le_bytes([desc[10], desc[11]]);
     crate::idt::serial_hex_line("[XHCI] device VID/PID=", ((vid as u64) << 16) | pid as u64);
+
+    // 5) HID 探测:配置描述符头(9B)→ 总长 → 全量解析接口/端点
+    let mut cfg = [0u8; 64];
+    let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x09, 0x00];
+    if control_transfer(c, slot, setup, cfg.as_mut_ptr(), 9, true).is_err() {
+        fail!(());
+    }
+    let total = u16::from_le_bytes([cfg[2], cfg[3]]) as usize;
+    if total > 1 && total <= 64 {
+        let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total as u8, 0x00];
+        let _ = control_transfer(c, slot, setup, cfg.as_mut_ptr(), total, true);
+    }
+    // 解析:找接口类 3(HID)与其后的中断 IN 端点(bInterfaceProtocol:1=键 2=鼠)
+    let mut hid_kind = 0u8;
+    let mut in_ep = 0u8;
+    let mut in_mps = 8usize;
+    let mut i = 0usize;
+    while i + 2 <= 64 {
+        let len = cfg[i] as usize;
+        if len < 2 || i + len > 64 {
+            break;
+        }
+        match cfg[i + 1] {
+            0x04 if len >= 7 => {
+                // Interface: class=cfg[i+5],protocol=cfg[i+7](len≥9 校验放宽)
+                if cfg[i + 5] == 3 {
+                    hid_kind = *cfg.get(i + 7).unwrap_or(&1);
+                }
+            }
+            0x05 if len >= 7 && hid_kind != 0 && in_ep == 0 => {
+                // Endpoint(bDescriptorType=5):addr=cfg[i+2],attrs=cfg[i+3],mps=cfg[i+4..6]
+                let addr = cfg[i + 2];
+                let attrs = cfg[i + 3];
+                if addr & 0x80 != 0 && attrs & 3 == 3 {
+                    in_ep = addr & 0x0F;
+                    in_mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) as usize;
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if hid_kind != 0 && in_ep != 0 {
+        configure_hid(c, slot, hid_kind, in_ep, in_mps)?;
+        crate::idt::serial_hex_line("[XHCI] hid kind=", hid_kind as u64);
+    }
+    Ok(())
+}
+
+/// HID 配置:SET_PROTOCOL(boot)+SET_IDLE → Configure Endpoint(中断 IN)
+/// → 常驻装载首笔 IN 传输(此后由 drain_events 循环重装)。
+unsafe fn configure_hid(
+    c: &mut XhciController,
+    slot: usize,
+    kind: u8,
+    ep: u8,
+    mps: usize,
+) -> Result<(), ()> {
+    let epid = (ep as usize) * 2 + 1; // IN 端点 EPID = 2n+1(EP1 → 3)
+    // boot 协议 + 关空闲报告(类请求,无数据阶段;失败不致命)
+    let _ = control_transfer(
+        c, slot,
+        [0x21, 0x0B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        core::ptr::null_mut(), 0, false,
+    );
+    let _ = control_transfer(
+        c, slot,
+        [0x21, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        core::ptr::null_mut(), 0, false,
+    );
+    // 报表缓冲(DMA,≤8B 用 1 页)
+    let buf = crate::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    core::ptr::write_bytes(vmm::phys_win(buf), 0, PAGE);
+    let ring = ep_ring_for(c, slot, epid)?;
+    // 输入上下文:drop=0;add = A0(slot)|A(epid)(QEMU 校验 (add&3)==1)
+    let csz: usize = if read32(c.base, RC_HCCPARAMS1) & (1 << 2) != 0 { 64 } else { 32 };
+    let ic_u32 = csz / 4;
+    let ic = c.input_ctx;
+    let icp = vmm::phys_win(ic) as *mut u32;
+    core::ptr::write_bytes(icp.cast::<u8>(), 0, PAGE);
+    write_volatile_u32(icp.add(1), 1 | (1 << epid));
+    // Slot ctx:ContextEntries=epid;RootHubPort 保留
+    let slot_ctx = icp.add(ic_u32);
+    write_volatile_u32(slot_ctx, ((epid as u32) & 0x1F) << 27);
+    write_volatile_u32(slot_ctx.add(1), ((c.slot_port[slot] as u32) & 0xFF) << 16);
+    // EP ctx:QEMU 固定 32B 步长读 ictx+32+32*epid(=ic_u32*(epid+1)),
+    // 与 CSZ 无关——EPID=3 在字节 128(曾写 96,QEMU 读到全零上下文)
+    let epc = icp.add(ic_u32 * (epid + 1));
+    write_volatile_u32(epc, 0); // Interval=1(QEMU 门铃驱动,不做周期门控)
+    write_volatile_u32(epc.add(1), (7 << 3) | ((mps as u32 & 0xFFFF) << 16));
+    write_volatile_u32(epc.add(2), (ring as u32) | 1);
+    write_volatile_u32(epc.add(3), (ring >> 32) as u32);
+    // Configure Endpoint
+    let mut trb = Trb::zero();
+    trb.0[0] = ic as u32;
+    trb.0[1] = (ic >> 32) as u32;
+    trb.0[3] = (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | (((slot as u32) & 0xFF) << 24) | 1;
+    cmd_wait(c, trb)?;
+    // 登记 + 首笔 IN 传输
+    HID_DEVS.lock().push(HidDev { slot, ep: epid, kind, buf, prev: [0; 8] });
+    let mut t = Trb::zero();
+    t.0[0] = buf as u32;
+    t.0[1] = (buf >> 32) as u32;
+    t.0[2] = 8;
+    t.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
+    ep_push_and_ring(c, slot, epid, &mut t);
     Ok(())
 }
 
