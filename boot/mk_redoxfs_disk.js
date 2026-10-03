@@ -450,7 +450,8 @@ function writeGpt(fd, diskSectors, rootLba, partitionSectors) {
     const bhdr = Buffer.from(hdr);
     bhdr.writeBigUInt64LE(BigInt(diskSectors - 1), 24);
     bhdr.writeBigUInt64LE(1n, 32);
-    bhdr.writeBigUInt64LE(crc32(bhdr.subarray(0, 92)), 16);
+    bhdr.writeUInt32LE(0, 16); // spec:计算 CRC 前 CRC 字段须清零
+    bhdr.writeUInt32LE(crc32(bhdr.subarray(0, 92)), 16);
     fs.writeSync(fd, hdr, 0, SECT, 1 * SECT);
     fs.writeSync(fd, ents, 0, ents.length, 2 * SECT);
     fs.writeSync(fd, bhdr, 0, SECT, (diskSectors - 1) * SECT);
@@ -460,7 +461,8 @@ function writeGpt(fd, diskSectors, rootLba, partitionSectors) {
 try {
     main();
 } catch (error) {
-    console.error(error.message);
+    // 打完整堆栈:曾因只打 message 无法定位 BigInt 混算崩溃点
+    console.error(error.stack || error.message);
     fs.rmSync(TEMP, { recursive: true, force: true });
     process.exitCode = 1;
 }

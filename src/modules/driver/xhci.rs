@@ -422,10 +422,12 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
     count
 }
 
-/// 提交命令并等完成事件(有界自旋;TCG 下轮询是主通道)。
+/// 提交命令并等完成事件(墙钟超时 5s——原生毫秒级,TCG 放大 ~30x 仍充裕;
+/// 计数式自旋在原生/虚拟机速度差下语义漂移,墙钟才是真机正确的度量)。
 unsafe fn cmd_wait(c: &mut XhciController, trb: Trb) -> Result<usize, ()> {
     cmd_submit(c, trb)?;
-    for _ in 0..20_000_000u32 {
+    let deadline = crate::time::now_ns() + 5_000_000_000u64;
+    while crate::time::now_ns() < deadline {
         let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
@@ -921,11 +923,16 @@ unsafe fn ep_xfer(
     // NORMAL TRB 不带 DIR 位(bit16 保留——OVMF 也不置;曾置位疑似干扰)
     trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
     ep_push_and_ring(c, slot, epid, &mut trb);
-    for spin in 0..600_000_000u32 {
-        // 等待期间周期性补踢 HID 中断端点:QEMU xHCI 对无数据 NAK 的中断
-        // 传输挂起 retry,只有门铃能重踢——命令在飞时 tick 可能被跳过,
-        // 此处代踢,防止打字与块 I/O 并发时输入断流。
-        if spin & 0xFF_FFFF == 0xFF_FFFF {
+    // 墙钟超时 10s(BOT 大命令/慢 U 盘在 TCG 下需放宽;原生毫秒级)。
+    // 计数式自旋在速度差下语义漂移(600M 原生 0.6s vs TCG ~20s)。
+    let deadline = crate::time::now_ns() + 10_000_000_000u64;
+    let mut next_kick = crate::time::now_ns() + 50_000_000u64;
+    while crate::time::now_ns() < deadline {
+        // 等待期间每 50ms 补踢 HID 中断端点:QEMU xHCI 对无数据 NAK 的
+        // 中断传输挂起 retry,只有门铃能重踢——命令在飞时 tick 可能被
+        // 跳过,此处代踢,防止打字与块 I/O 并发时输入断流。
+        if crate::time::now_ns() >= next_kick {
+            next_kick = crate::time::now_ns() + 50_000_000u64;
             let db = doorbell_base(c);
             let regs = HID_DEVS.lock();
             for d in regs.iter() {
