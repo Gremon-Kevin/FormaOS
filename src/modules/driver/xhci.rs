@@ -315,7 +315,8 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
                 let epid = ((evt.0[3] >> 16) & 0x1F) as usize;
                 let eslot = ((evt.0[3] >> 24) & 0xFF) as usize;
                 let remaining = evt.0[2] & 0xFFFFFF;
-                hid_transfer_event(c, eslot, epid, cc, remaining);
+                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
+                hid_transfer_event(c, eslot, epid, cc, remaining, done);
             }
             TRB_EVT_PORT_STATUS => {
                 // 端口事件由端口扫描轮询覆盖;仅应答
@@ -473,7 +474,8 @@ unsafe fn control_transfer(
             write64(runtime.add(0x20), 0x18, erdp);
             // 非本槽 EP0 的报表事件(如 HID 中断 IN)转交分发,继续等
             if ev_slot != slot || ev_epid != 1 {
-                hid_transfer_event(c, ev_slot, ev_epid, cc, bytes);
+                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
+                hid_transfer_event(c, ev_slot, ev_epid, cc, bytes, done);
                 continue;
             }
             if cc != CC_SUCCESS {
@@ -716,7 +718,14 @@ fn hid_kbd_report(d: &mut HidDev, data: &[u8; 8]) {
 }
 
 /// Transfer Event 分发(drain_events 调用):HID 报表消费 + 重新装载。
-unsafe fn hid_transfer_event(c: &mut XhciController, slot: usize, ep: usize, cc: u32, remaining: u32) {
+unsafe fn hid_transfer_event(
+    c: &mut XhciController,
+    slot: usize,
+    ep: usize,
+    cc: u32,
+    remaining: u32,
+    done_trb: u64, // 完成事件携带的 TRB 指针(QEMU 实际消费位置)
+) {
     let found = {
         let reg = HID_DEVS.lock();
         reg.iter().position(|d| d.slot == slot && d.ep == ep)
@@ -739,6 +748,23 @@ unsafe fn hid_transfer_event(c: &mut XhciController, slot: usize, ep: usize, cc:
             } else if kind == 2 {
                 // usb-tablet 绝对定位:[0]=按钮 [1..2]=X LE16 [3..4]=Y LE16 [5]=dz
                 crate::driver::hidmouse::push_report(&report);
+            }
+        }
+    }
+    // 重装载前先校准 tail:NAK 挂起的 retry 会阻塞 QEMU 取环,盲目 +1
+    // 推进会让我们的 tail 与 QEMU dequeue 永久错位(重装载堆积、输入
+    // 延迟补播)。以完成事件携带的 TRB 指针为准:tail = 完成项 +1。
+    if let Some(ring) = ep_ring_of(slot, ep) {
+        let idx = (done_trb & !0xF).wrapping_sub(ring) / TRB_SIZE as u64;
+        if idx < RING_TRBS as u64 - 1 {
+            let (cur_t, cur_c) = ep_tail_cycle(slot, ep);
+            if idx + 1 == RING_TRBS as u64 - 1 {
+                // 完成项紧邻 Link:下一写入回环首,cycle 翻转
+                if cur_t != 0 {
+                    ep_set_pos(slot, ep, 0, cur_c ^ 1);
+                }
+            } else if (idx as usize) + 1 != cur_t {
+                ep_set_pos(slot, ep, idx as usize + 1, cur_c);
             }
         }
     }
@@ -844,7 +870,8 @@ unsafe fn ep_xfer(
             let erdp = (c.evt_ring + (c.evt_dequeue as u64) * TRB_SIZE as u64) | (1 << 3);
             write64(runtime_base(c).add(0x20), 0x18, erdp);
             if ev_slot != slot || ev_epid != epid {
-                hid_transfer_event(c, ev_slot, ev_epid, cc, remaining);
+                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
+                hid_transfer_event(c, ev_slot, ev_epid, cc, remaining, done);
                 continue;
             }
             if cc == CC_SUCCESS || cc == 13 {
@@ -938,48 +965,98 @@ unsafe fn msc_cmd(
     Ok(transferred)
 }
 
-/// 读扇区(count ≤ 8,512B/扇区)。逐扇区 BOT 命令(单包数据阶段)。
+/// BOT 错误恢复:Mass Storage Reset(类请求)+ 两 bulk 端点 ClearFeature(HALT)。
+/// 状态机被超时/STALL 弄脏后,后续每条 CBW 都被拒——没有这一步,一次
+/// 失败就永久挂死整盘(cd 进卷后首个 readdir 挂死即此)。
+unsafe fn msc_reset_recovery(c: &mut XhciController, m: &mut MscDev) {
+    let _ = control_transfer(
+        c, m.slot,
+        [0x21, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        core::ptr::null_mut(), 0, false,
+    );
+    for &ep_addr in &[(m.ep_out / 2) as u8, 0x80 | (m.ep_in / 2) as u8] {
+        let _ = control_transfer(
+            c, m.slot,
+            [0x02, 0x01, 0x00, 0x00, ep_addr, 0x00, 0x00, 0x00],
+            core::ptr::null_mut(), 0, false,
+        );
+    }
+    crate::idt::serial_line("[XHCI] msc reset recovery");
+}
+
+/// 读扇区(count ≤ 8,512B/扇区)。逐扇区 BOT 命令(单包数据阶段);
+/// 失败自动做复位恢复并整段重试一次。
 pub fn usb_read(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
+    for attempt in 0..2 {
+        if usb_read_once(disk, lba, count, buf).is_ok() {
+            return Ok(());
+        }
+        if attempt == 0 {
+            let mut guard = XHCI.lock();
+            let Some(c) = guard.as_mut() else { return Err(()) };
+            let mut regs = MSC_DEVS.lock();
+            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            unsafe { msc_reset_recovery(c, m) };
+        }
+    }
+    Err(())
+}
+
+fn usb_read_once(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
     let mut guard = XHCI.lock();
     let Some(c) = guard.as_mut() else { return Err(()) };
     let mut regs = MSC_DEVS.lock();
     let Some(m) = regs.get_mut(disk) else { return Err(()) };
-    for i in 0..count as usize {
-        let sector = m.base_lba + lba + i as u64;
-        let mut cb = [0u8; 10];
-        cb[0] = 0x28; // READ(10)(0x0A 是 WRITE(6)——曾写错致 QEMU 方向校验 fatal)
-        cb[2] = (sector >> 24) as u8;
-        cb[3] = (sector >> 16) as u8;
-        cb[4] = (sector >> 8) as u8;
-        cb[5] = sector as u8;
-        cb[7] = 0;
-        cb[8] = 1; // 单扇区:单包数据阶段(多包 DMA 曾收全零)
-        unsafe { msc_cmd(c, m, &cb, Some((buf.as_mut_ptr().add(i * 512), 512, true)))? };
-    }
+    // 单条 READ(10) 覆盖整段(count ≤ 8 = 4K 块):多包数据阶段本身可靠
+    // ——曾误判"多包 DMA 全零",实为读到 MBR 合法内容,逐扇区拆分徒增
+    // 8 倍 BOT 命令数。DMA 落点用驱动暂存页中转。
+    let sector = m.base_lba + lba;
+    let mut cb = [0u8; 10];
+    cb[0] = 0x28; // READ(10)
+    cb[2] = (sector >> 24) as u8;
+    cb[3] = (sector >> 16) as u8;
+    cb[4] = (sector >> 8) as u8;
+    cb[5] = sector as u8;
+    cb[7] = 0;
+    cb[8] = count;
+    unsafe { msc_cmd(c, m, &cb, Some((buf.as_mut_ptr(), count as usize * 512, true)))? };
     Ok(())
 }
 
-/// 写扇区(逐扇区 BOT 命令)。
+/// 写扇区(逐扇区 BOT 命令);失败复位恢复 + 重试一次。
 pub fn usb_write(disk: usize, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
-    let mut guard = XHCI.lock();
-    let Some(c) = guard.as_mut() else { return Err(()) };
-    let mut regs = MSC_DEVS.lock();
-    let Some(m) = regs.get_mut(disk) else { return Err(()) };
-    for i in 0..count as usize {
-        let sector = m.base_lba + lba + i as u64;
-        let mut cb = [0u8; 10];
-        cb[0] = 0x2A; // WRITE(10)
-        cb[2] = (sector >> 24) as u8;
-        cb[3] = (sector >> 16) as u8;
-        cb[4] = (sector >> 8) as u8;
-        cb[5] = sector as u8;
-        cb[7] = 0;
-        cb[8] = 1;
-        unsafe {
-            msc_cmd(c, m, &cb, Some((buf.as_ptr().add(i * 512) as *mut u8, 512, false)))?;
+    for attempt in 0..2 {
+        let ok = (|| -> Result<(), ()> {
+            let mut guard = XHCI.lock();
+            let Some(c) = guard.as_mut() else { return Err(()) };
+            let mut regs = MSC_DEVS.lock();
+            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            let sector = m.base_lba + lba;
+            let mut cb = [0u8; 10];
+            cb[0] = 0x2A; // WRITE(10)
+            cb[2] = (sector >> 24) as u8;
+            cb[3] = (sector >> 16) as u8;
+            cb[4] = (sector >> 8) as u8;
+            cb[5] = sector as u8;
+            cb[7] = 0;
+            cb[8] = count;
+            unsafe {
+                msc_cmd(c, m, &cb, Some((buf.as_ptr() as *mut u8, count as usize * 512, false)))?;
+            }
+            Ok(())
+        })();
+        if ok.is_ok() {
+            return Ok(());
+        }
+        if attempt == 0 {
+            let mut guard = XHCI.lock();
+            let Some(c) = guard.as_mut() else { return Err(()) };
+            let mut regs = MSC_DEVS.lock();
+            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            unsafe { msc_reset_recovery(c, m) };
         }
     }
-    Ok(())
+    Err(())
 }
 
 /// MSC 设备配置:SET_CONFIGURATION → Configure Endpoint(双 bulk)→
@@ -1338,6 +1415,16 @@ pub fn tick() {
             }
         }
         drain_events(c);
+        // HID 中断端点补门铃:QEMU xHCI 对无数据 NAK 的中断传输挂起 retry,
+        // 之后只有门铃能重踢;打字间隔期间无人 kick → 输入断流。每 tick 补
+        // 一脚踢活挂起的 retry(有按键即完成,无按键再 NAK 无害)。
+        let db = doorbell_base(c);
+        {
+            let regs = HID_DEVS.lock();
+            for d in regs.iter() {
+                write32(db, d.slot * 4, d.ep as u32);
+            }
+        }
     }
 }
 
