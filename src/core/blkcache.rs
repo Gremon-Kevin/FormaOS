@@ -571,6 +571,30 @@ fn writeback_locked(c: &mut Cache, all: bool) -> Result<(), ()> {
     writeback_locked_inner(c, all, None)
 }
 
+/// 拔盘:丢弃指定卷的全部缓存块。脏块无处可写一并丢弃——
+/// 安全拔出请先 eject/unmount(会先 flush)。
+pub fn invalidate_vol(vol: usize) {
+    let mut c = CACHE.lock();
+    let mut dropped_dirty = 0usize;
+    for slot in c.slots.iter_mut() {
+        if let Some(e) = slot {
+            if e.vol == vol as u8 {
+                if e.dirty {
+                    dropped_dirty += 1;
+                }
+                *slot = None;
+            }
+        }
+    }
+    drop(c);
+    if dropped_dirty > 0 {
+        crate::idt::serial_hex_line(
+            "[blkcache] WARNING unsafe removal, dirty blocks dropped=",
+            dropped_dirty as u64,
+        );
+    }
+}
+
 /// flush:全部脏块按序回写 + 设备 FLUSH。
 pub fn flush() -> Result<(), ()> {
     let mut c = CACHE.lock();

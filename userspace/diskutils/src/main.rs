@@ -37,10 +37,10 @@ fn main() {
             }
             println!("mounted disk{} -> /Volumes/disk{}", n, n);
         }
-        "unmount" => {
+        "unmount" | "eject" => {
             let name = args
                 .get(1)
-                .unwrap_or_else(|| die("usage: unmount <name>"))
+                .unwrap_or_else(|| die("usage: unmount|eject <name>"))
                 .clone();
             let name = name.trim_start_matches("/Volumes/");
             let cs = std::ffi::CString::new(name).unwrap_or_else(|_| die("bad name"));
@@ -48,7 +48,11 @@ fn main() {
             if rc != 0 {
                 die(&format!("unmount {} failed err={}", name, rc));
             }
-            println!("unmounted {}", name);
+            if invoked == "eject" {
+                println!("{}: flush done, safe to remove", name);
+            } else {
+                println!("unmounted {}", name);
+            }
         }
         "vol" => match args.get(1).map(|s| s.as_str()) {
             Some("list") => match std::fs::read_dir("/Volumes") {

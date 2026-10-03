@@ -326,7 +326,7 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
         // 推进 dequeue,回写 ERDP+EHB 应答(指向下一待读槽位——
         // QEMU 用 ERDP 派生 dp_idx 判满环,恒写基址会假满)
         c.evt_dequeue += 1;
-        if c.evt_dequeue >= RING_TRBS - 1 {
+        if c.evt_dequeue >= RING_TRBS { // 事件环 64 槽全用,无 Link TRB——曾按命令环约定 63 提前回绕,每 64 事件丢一个且 cycle 错位
             c.evt_dequeue = 0;
             c.evt_cycle ^= 1;
         }
@@ -353,7 +353,7 @@ unsafe fn cmd_wait(c: &mut XhciController, trb: Trb) -> Result<usize, ()> {
         if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_CMD_COMPLETE {
             // 消费该事件
             c.evt_dequeue += 1;
-            if c.evt_dequeue >= RING_TRBS - 1 {
+            if c.evt_dequeue >= RING_TRBS { // 事件环 64 槽全用,无 Link TRB——曾按命令环约定 63 提前回绕,每 64 事件丢一个且 cycle 错位
                 c.evt_dequeue = 0;
                 c.evt_cycle ^= 1;
             }
@@ -465,7 +465,7 @@ unsafe fn control_transfer(
             let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
             // 消费
             c.evt_dequeue += 1;
-            if c.evt_dequeue >= RING_TRBS - 1 {
+            if c.evt_dequeue >= RING_TRBS { // 事件环 64 槽全用,无 Link TRB——曾按命令环约定 63 提前回绕,每 64 事件丢一个且 cycle 错位
                 c.evt_dequeue = 0;
                 c.evt_cycle ^= 1;
             }
@@ -797,6 +797,8 @@ struct MscDev {
     tag: u32,
     sectors: u32,  // 512B 扇区数(整盘)
     base_lba: u64, // 分区起始 LBA(MBR 有表时取首分区;裸盘 0)
+    alive: bool,      // false = 已拔出(索引占位保留,卷号稳定)
+    registered: bool, // 已向卷层登记
 }
 
 static MSC_DEVS: SpinLock<Vec<MscDev>> = SpinLock::new(Vec::new());
@@ -863,7 +865,7 @@ unsafe fn ep_xfer(
             let ev_epid = ((evt.0[3] >> 16) & 0x1F) as usize;
             let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
             c.evt_dequeue += 1;
-            if c.evt_dequeue >= RING_TRBS - 1 {
+            if c.evt_dequeue >= RING_TRBS { // 事件环 64 槽全用,无 Link TRB——曾按命令环约定 63 提前回绕,每 64 事件丢一个且 cycle 错位
                 c.evt_dequeue = 0;
                 c.evt_cycle ^= 1;
             }
@@ -995,7 +997,7 @@ pub fn usb_read(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), 
             let mut guard = XHCI.lock();
             let Some(c) = guard.as_mut() else { return Err(()) };
             let mut regs = MSC_DEVS.lock();
-            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
             unsafe { msc_reset_recovery(c, m) };
         }
     }
@@ -1006,7 +1008,7 @@ fn usb_read_once(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(),
     let mut guard = XHCI.lock();
     let Some(c) = guard.as_mut() else { return Err(()) };
     let mut regs = MSC_DEVS.lock();
-    let Some(m) = regs.get_mut(disk) else { return Err(()) };
+    let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
     // 单条 READ(10) 覆盖整段(count ≤ 8 = 4K 块):多包数据阶段本身可靠
     // ——曾误判"多包 DMA 全零",实为读到 MBR 合法内容,逐扇区拆分徒增
     // 8 倍 BOT 命令数。DMA 落点用驱动暂存页中转。
@@ -1030,7 +1032,7 @@ pub fn usb_write(disk: usize, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()>
             let mut guard = XHCI.lock();
             let Some(c) = guard.as_mut() else { return Err(()) };
             let mut regs = MSC_DEVS.lock();
-            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
             let sector = m.base_lba + lba;
             let mut cb = [0u8; 10];
             cb[0] = 0x2A; // WRITE(10)
@@ -1052,7 +1054,7 @@ pub fn usb_write(disk: usize, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()>
             let mut guard = XHCI.lock();
             let Some(c) = guard.as_mut() else { return Err(()) };
             let mut regs = MSC_DEVS.lock();
-            let Some(m) = regs.get_mut(disk) else { return Err(()) };
+            let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
             unsafe { msc_reset_recovery(c, m) };
         }
     }
@@ -1113,6 +1115,8 @@ unsafe fn configure_msc(
         tag: 0,
         sectors: 0,
         base_lba: 0,
+        alive: true,
+        registered: false,
     });
     // READ CAPACITY(10):末 LBA+1 = 扇区数
     let idx = MSC_DEVS.lock().len() - 1;
@@ -1369,15 +1373,6 @@ pub fn tick() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
     }
-    // USB 卷延迟自动挂载:MSC 就绪后等枚举稳定再挂(锁外执行,避免
-    // FS 探测期间卡住 HID 轮询)
-    static USB_MOUNT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
-    if MSC_DEVS.lock().len() > 0 {
-        let n = USB_MOUNT_ATTEMPT.fetch_add(1, Ordering::AcqRel);
-        if n == 32 {
-            crate::volumes::automount_usb();
-        }
-    }
     // try_lock:锁可能被进程上下文的 MSC 命令持有(自旋等 USB 完成)——
     // tick 在中断上下文 lock() 会自旋到死(持有者被抢占无法恢复)。
     // 忙时跳过本轮,命令路径自己 drain 事件。
@@ -1403,6 +1398,21 @@ pub fn tick() {
             }
             let ccs = sc & PS_CCS != 0;
             let speed = (sc >> PS_SPEED_SHIFT) & 0xF;
+            // 热拔出:CSC 置位但载波消失 → 拆槽位(禁用命令+状态清理+
+            // EP 环摘除+HID 摘除);MSC 死标记,卷摘除在锁外对账阶段做
+            if !ccs && changes & PS_CSC_BIT != 0 {
+                if let Some(pos) = c.slot_port.iter().position(|&p| p as usize == port + 1) {
+                    let slot = pos + 1;
+                    if c.slot_state[slot] != 0 {
+                        disable_slot(c, slot);
+                        let mut regs = MSC_DEVS.lock();
+                        if let Some(mm) = regs.iter_mut().find(|mm| mm.slot == slot && mm.alive) {
+                            mm.alive = false;
+                            crate::idt::serial_line("[XHCI] msc detached");
+                        }
+                    }
+                }
+            }
             if ccs && c.slot_port.iter().position(|&p| p as usize == port + 1).is_none() {
                 // 新设备:枚举(有界:每 tick 至多枚举一个端口)
                 c.evt_dequeue = c.evt_dequeue; // noop 保持结构
@@ -1424,6 +1434,25 @@ pub fn tick() {
             for d in regs.iter() {
                 write32(db, d.slot * 4, d.ep as u32);
             }
+        }
+    }
+    drop(guard);
+    // 热插拔对账(锁外,涉及卷层 FS 操作):新 MSC 盘登记占位卷,
+    // 已拔盘摘除卷登记 + 占位目录 + 缓存。
+    let n = MSC_DEVS.lock().len();
+    for i in 0..n {
+        let (alive, registered) = {
+            let regs = MSC_DEVS.lock();
+            let Some(m) = regs.get(i) else { continue };
+            (m.alive, m.registered)
+        };
+        let vol = USB_VOL_BASE + i;
+        if alive && !registered {
+            crate::volumes::register_pending(vol);
+            MSC_DEVS.lock().get_mut(i).unwrap().registered = true;
+        } else if !alive && registered {
+            crate::volumes::usb_detached(i);
+            MSC_DEVS.lock().get_mut(i).unwrap().registered = false;
         }
     }
 }
