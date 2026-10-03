@@ -288,6 +288,7 @@ pub const SYS_VOL_UMOUNT: u32 = 884;  // umount(name_ptr) 卸载并冲缓存
 pub const SYS_FS_MKFS: u32 = 886;     // mkfs(kind_ptr, disk) 格式化数据盘(FAT32)
 // 886-899 扩展预留（mkfs 经 P2 fatfs format_volume 另行分配）
 pub const SYS_VOL_SCAN: u32 = 887;    // scan() USB 热插拔对账(devmgr 周期调用)
+pub const SYS_POINTER_POLL: u32 = 888; // pointer_poll() 取最新定位报表并渲染指针(devmgr 周期调用)
 
 // ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;

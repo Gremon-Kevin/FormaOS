@@ -622,7 +622,7 @@ use sys_ipc::{
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_resize, sys_shm_unmap, sys_sig_create, sys_sig_post,
     sys_sig_trywait, sys_sig_wait,
 };
-use sys_io::{sys_dup, sys_dup2, sys_pipe};
+use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
 use sys_ioq::sys_ioq_submit;
 use sys_mm::{
     sys_dsm_shm_create, sys_dsm_shm_attach, sys_dsm_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
@@ -794,6 +794,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_VOL_MOUNT as u64 => return sys_vol_mount(a as u32) as i64 as u64,
         n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(b) as i64 as u64,
         n if n == abi::SYS_VOL_SCAN as u64 => return sys_vol_scan() as i64 as u64,
+        n if n == abi::SYS_POINTER_POLL as u64 => return sys_pointer_poll() as i64 as u64,
         n if n == abi::SYS_FS_MKFS as u64 => return sys_fs_mkfs(a as u32) as i64 as u64,
         n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
         n if n == abi::SYS_SCHED_SETSCHEDULER as u64 => sys_sched_setscheduler(a as u32, b as u32, c),

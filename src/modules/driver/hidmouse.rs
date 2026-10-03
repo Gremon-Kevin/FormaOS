@@ -41,6 +41,32 @@ pub fn push_report(data: &[u8; 8]) {
     }
 }
 
+/// 取环上最新一条报表(渲染侧只关心最新绝对位置;消费即推进 head)。
+/// 记录 8 字节可能跨环尾,按字节掩码读(与 push_report 对称)。
+pub fn latest() -> Option<(u16, u16, u8)> {
+    let frame = *MOS_FRAME.lock();
+    if frame == 0 {
+        return None;
+    }
+    let ptr = frame as *mut u8;
+    unsafe {
+        let head = core::ptr::read_volatile(ptr as *const u32);
+        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
+        if tail == head {
+            return None;
+        }
+        let last = (tail + MOS_BUF_SIZE as u32 - 8) & (MOS_BUF_SIZE as u32 - 1);
+        let rd = |i: usize| {
+            core::ptr::read_volatile(ptr.add(HEADER + ((last as usize + i) & (MOS_BUF_SIZE - 1))))
+        };
+        let btn = rd(0);
+        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
+        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
+        core::ptr::write_volatile(ptr as *mut u32, tail); // 消费:head 推进到 tail
+        Some((x, y, btn))
+    }
+}
+
 /// boot 时创建 "usbmouse" 共享环并在 DSM 设备表登记。
 pub fn init() {
     let Some(frame) = crate::pmm::alloc_frame_below(0x4000_0000) else {

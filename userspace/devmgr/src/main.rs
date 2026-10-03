@@ -826,6 +826,9 @@ fn main() {
     loop {
         drain_events(&mut pids);
         hb_scan(&mut nodes, &mut pids, &mut hb_stale);
+        // USB 定位设备指针渲染:每轮取最新报表(渲染在内核、本调用仅为
+        // 提供进程上下文——framebuffer 像素写 IRQ 禁入)。
+        unsafe { libsystem::forma_api::forma_pointer_poll() };
         if req_fd >= 0 {
             io_serve_port(req_fd, &mut nodes);
         }

@@ -42,6 +42,16 @@ pub fn wake_stdin_readers() {
     }
 }
 
+/// pointer_poll():取 "usbmouse" 环最新绝对定位报表并渲染内核指针覆盖层。
+/// devmgr 每 10ms 进程上下文调用——渲染含 framebuffer 像素写,IRQ 禁入
+/// (与卷对账同款纪律)。无新报表/无帧缓冲时零成本返回。
+pub(super) fn sys_pointer_poll() -> i32 {
+    if let Some((ax, ay, _btn)) = crate::driver::hidmouse::latest() {
+        crate::vga::pointer_poll(ax as u32, ay as u32);
+    }
+    0
+}
+
 pub fn init_stdio(proc_slot: usize) -> Result<(), &'static str> {
     let mut procs = process::table_locked();
     if procs[proc_slot].caps.try_reserve(3).is_err() {

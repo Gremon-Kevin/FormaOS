@@ -242,6 +242,49 @@ pub struct Writer {
     cursor_move: Option<unsafe fn(x: u32, y: u32, visible: bool)>,
 }
 
+// -----------------------------------------------------------------------
+// 软件鼠标指针覆盖层(USB 绝对定位设备 → 内核渲染,任务 P5b 渲染端)
+//
+// 数据面:hidmouse 的 "usbmouse" 环 → SYS_POINTER_POLL(devmgr 每 10ms
+// 进程上下文调用;含 framebuffer 像素写,绝不可在 IRQ 上下文做——与卷
+// 对账同款纪律)。锁序:先 WRITER 后 POINTER,两者均短临界区不睡眠;
+// write_cell_attr 重绘单元格后若与指针 bbox 相交即补盖 sprite,
+// scroll/redraw 全量重绘后统一补盖一次。
+// -----------------------------------------------------------------------
+
+const PTR_W: usize = 9;
+const PTR_H: usize = 12;
+/// '#'=黑描边 '*'=白填充 '.'=透明;热区=左上(箭头尖)。
+const PTR_BITMAP: [&str; PTR_H] = [
+    "#........",
+    "##.......",
+    "#*#......",
+    "#**#.....",
+    "#***#....",
+    "#****#...",
+    "#*****#..",
+    "#******#.",
+    "#***####.",
+    "#*#*#....",
+    "##..##...",
+    "....##...",
+];
+const PTR_NONE: (usize, usize, usize, usize) = (0, 0, 0, 0);
+
+struct PointerState {
+    px: usize,
+    py: usize,
+    seen: bool,                                   // 收到过绝对定位报表
+    bbox: (usize, usize, usize, usize),           // 屏上 sprite 覆盖区(x0,y0,x1,y1 独占)
+}
+
+static POINTER: SpinLock<PointerState> = SpinLock::new(PointerState {
+    px: 0,
+    py: 0,
+    seen: false,
+    bbox: PTR_NONE,
+});
+
 impl Writer {
     pub const fn new() -> Self {
         Writer {
@@ -300,6 +343,13 @@ impl Writer {
             let y0 = 16 + row * cell_h;
             unsafe { fr(x0 as u32, y0 as u32, cell_w as u32, cell_h as u32); }
         }
+        // 指针覆盖层:单元格重绘若盖掉 sprite 则原位补盖
+        if let Some(fb) = &self.framebuffer {
+            let bbox = POINTER.lock().bbox;
+            if ptr_cell_hit(fb, row, col, bbox) {
+                ptr_stamp(fb);
+            }
+        }
     }
 
     fn redraw_framebuffer(&self) {
@@ -313,6 +363,8 @@ impl Writer {
                 framebuffer.draw_cell(row, col, cell.byte, cell.attr);
             }
         }
+        // 全量重绘覆盖了指针 sprite——重盖一次
+        ptr_stamp(&framebuffer);
     }
 
     fn scroll(&mut self) {
@@ -774,6 +826,131 @@ pub fn enable_virtio_framebuffer(
     WRITER.get().enable_virtio_framebuffer(
         pixels, pixels2, width, height, stride, bgr, flush, flush_rect, cursor_move,
     )
+}
+
+// ------------------------------------------------------------------
+// 软件鼠标指针:渲染实现(自由函数;调用方必须已持 WRITER 锁)
+// ------------------------------------------------------------------
+
+/// 单元格矩形与指针 bbox 是否相交。
+fn ptr_cell_hit(
+    fb: &FramebufferConsole,
+    row: usize,
+    col: usize,
+    bbox: (usize, usize, usize, usize),
+) -> bool {
+    if bbox == PTR_NONE {
+        return false;
+    }
+    let cell_w = (FONT_WIDTH + 1) * fb.scale;
+    let cell_h = (FONT_HEIGHT + 1) * fb.scale;
+    let x0 = 16 + col * cell_w;
+    let y0 = 16 + row * cell_h;
+    x0 < bbox.2 && bbox.0 < x0 + cell_w && y0 < bbox.3 && bbox.1 < y0 + cell_h
+}
+
+/// 在帧缓冲上补盖指针 sprite 并记录 bbox。无可见 sprite(未见过报表/
+/// 无帧缓冲)时为 no-op。
+fn ptr_stamp(fb: &FramebufferConsole) {
+    let mut p = POINTER.lock();
+    if !p.seen {
+        return;
+    }
+    let sx = p.px as i64;
+    let sy = p.py as i64;
+    let mut x0 = usize::MAX;
+    let mut y0 = usize::MAX;
+    let mut x1 = 0usize;
+    let mut y1 = 0usize;
+    for (ry, line) in PTR_BITMAP.iter().enumerate() {
+        for (rx, ch) in line.chars().enumerate() {
+            if ch == '.' {
+                continue;
+            }
+            let color = if ch == '#' { 0x000000 } else { 0xFFFFFF };
+            for sy2 in 0..fb.scale {
+                for sx2 in 0..fb.scale {
+                    let x = sx + ((rx * fb.scale + sx2) as i64);
+                    let y = sy + ((ry * fb.scale + sy2) as i64);
+                    if x < 0 || y < 0 {
+                        continue; // 箭头尖在屏外:clip(热区在尖上,右下仍可见)
+                    }
+                    let (xu, yu) = (x as usize, y as usize);
+                    fb.put_pixel(xu, yu, color);
+                    if xu < x0 {
+                        x0 = xu;
+                    }
+                    if yu < y0 {
+                        y0 = yu;
+                    }
+                    if xu + 1 > x1 {
+                        x1 = xu + 1;
+                    }
+                    if yu + 1 > y1 {
+                        y1 = yu + 1;
+                    }
+                }
+            }
+        }
+    }
+    p.bbox = if x1 > x0 && y1 > y0 { (x0, y0, x1, y1) } else { PTR_NONE };
+    if p.bbox != PTR_NONE {
+        if let Some(fr) = fb.flush_rect {
+            unsafe { fr(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32); }
+        }
+    }
+}
+
+/// 擦除屏上 sprite:按 cell 网格重绘 bbox 覆盖的单元格(cells 是内容
+/// 权威来源,redraw 即恢复),清 bbox。
+fn ptr_erase(w: &Writer, fb: &FramebufferConsole) {
+    let bbox = {
+        let mut p = POINTER.lock();
+        let b = p.bbox;
+        p.bbox = PTR_NONE;
+        b
+    };
+    if bbox == PTR_NONE {
+        return;
+    }
+    let cell_w = (FONT_WIDTH + 1) * fb.scale;
+    let cell_h = (FONT_HEIGHT + 1) * fb.scale;
+    let c0 = bbox.0.saturating_sub(16) / cell_w;
+    let r0 = bbox.1.saturating_sub(16) / cell_h;
+    let c1 = ((bbox.2.saturating_sub(16)) / cell_w + 1).min(COLS);
+    let r1 = ((bbox.3.saturating_sub(16)) / cell_h + 1).min(ROWS);
+    for row in r0..r1 {
+        for col in c0..c1 {
+            let cell = w.cells[row * COLS + col];
+            fb.draw_cell(row, col, cell.byte, cell.attr);
+        }
+    }
+    if let Some(fr) = fb.flush_rect {
+        unsafe { fr(bbox.0 as u32, bbox.1 as u32, (bbox.2 - bbox.0) as u32, (bbox.3 - bbox.1) as u32); }
+    }
+}
+
+/// USB 定位设备渲染入口(SYS_POINTER_POLL;devmgr 进程上下文调用)。
+/// 绝对坐标 0..0x7FFF → 屏幕尺寸;位置未变直接返回(10ms 轮询常态)。
+pub fn pointer_poll(ax: u32, ay: u32) -> i32 {
+    let mut w = WRITER.get();
+    let Some(fb) = w.framebuffer else {
+        return 0; // 无帧缓冲(纯文本 VGA)无指针
+    };
+    let nx = ((ax as u64) * (fb.width as u64) / 0x7FFF) as usize;
+    let ny = ((ay as u64) * (fb.height as u64) / 0x7FFF) as usize;
+    {
+        let mut p = POINTER.lock();
+        if p.seen && p.px == nx && p.py == ny {
+            return 0;
+        }
+        p.px = nx;
+        p.py = ny;
+        p.seen = true;
+    }
+    ptr_erase(&w, &fb);
+    ptr_stamp(&fb);
+    0
 }
 
 // ------------------------------------------------------------------
