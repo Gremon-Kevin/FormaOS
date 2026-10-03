@@ -126,7 +126,7 @@ impl fatfs::Seek for FatIo {
             fatfs::SeekFrom::Start(n) => n as i64,
             fatfs::SeekFrom::Current(d) => self.pos as i64 + d,
             fatfs::SeekFrom::End(d) => {
-                let end = crate::ahci::disk_sectors(self.vol).unwrap_or(0) * 512;
+                let end = vol_sectors(self.vol) * 512;
                 end as i64 + d
             }
         };
@@ -193,6 +193,16 @@ struct FatVolume {
 static FAT_VOLUMES: SpinLock<Vec<FatVolume>> = SpinLock::new(Vec::new());
 
 /// 打开数据卷上的 FAT 文件系统。
+/// 卷 512B 扇区数:AHCI 盘 1.. 或 USB MSC 盘(vol ≥ 8 = usb disk 0..)。
+/// 曾只用 ahci::disk_sectors——USB 卷全为 0,Seek(End)/mkfs 容量全错。
+fn vol_sectors(disk: usize) -> u64 {
+    if disk >= crate::xhci::USB_VOL_BASE {
+        crate::xhci::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64
+    } else {
+        crate::ahci::disk_sectors(disk).unwrap_or(0)
+    }
+}
+
 pub fn volume_open(disk: usize) -> Result<(), FsError> {
     {
         let reg = FAT_VOLUMES.lock();
@@ -224,7 +234,7 @@ pub fn volume_close(disk: usize) -> Result<(), FsError> {
 
 /// FAT 卷的可寻址容量(字节)。
 pub fn volume_bytes(disk: usize) -> u64 {
-    crate::ahci::disk_sectors(disk).unwrap_or(0) * 512
+    vol_sectors(disk) * 512
 }
 
 /// 按盘号访问 FAT 实例。
@@ -244,10 +254,15 @@ fn with_fat_fs<R>(
 // -----------------------------------------------------------------------
 
 pub fn mkfs_fat32(disk: usize) -> Result<(), FsError> {
-    if disk == 0 || disk >= crate::ahci::disk_count() {
+    let usb_ok =
+        disk >= crate::xhci::USB_VOL_BASE && disk < crate::xhci::USB_VOL_BASE + crate::xhci::usb_disk_count();
+    if disk == 0
+        || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
+        || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)
+    {
         return Err(FsError::InvalidArg);
     }
-    let total_bytes = crate::ahci::disk_sectors(disk).unwrap_or(0) * 512;
+    let total_bytes = vol_sectors(disk) * 512;
     let total_sectors = (total_bytes / 512).min(u32::MAX as u64) as u32;
     let mut io = FatIo { vol: disk, pos: 0 };
     fatfs::format_volume(

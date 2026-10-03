@@ -752,8 +752,308 @@ unsafe fn hid_transfer_event(c: &mut XhciController, slot: usize, ep: usize, cc:
 }
 
 // -----------------------------------------------------------------------
-// init 与端口扫描
+// USB MSC(BOT:批量唯一传输)P6
+//   CBW(31B,EP OUT)→ Data(IN/OUT)→ CSW(13B,EP IN)。
+//   同步步进式:每段一 TRB+门铃+等事件(TCG 下轮询是主通道)。
+//   块设备经 blkcache 的 USB 卷段(vol 8+ = usb disk 0..)接入 /Volumes。
 // -----------------------------------------------------------------------
+
+const CBW_SIG: u32 = 0x4342_5355; // 'USBC'
+const CSW_SIG: u32 = 0x5342_5355; // 'USBS'
+
+struct MscDev {
+    slot: usize,
+    ep_out: usize, // EPID(2 = EP1 OUT)
+    ep_in: usize,  // EPID(3 = EP1 IN)
+    cbw: u64,
+    csw: u64,
+    stage: u64, // 数据阶段暂存页(调用方缓冲不可靠 DMA 地址,经 phys_win 拷贝)
+    tag: u32,
+    sectors: u32,  // 512B 扇区数(整盘)
+    base_lba: u64, // 分区起始 LBA(MBR 有表时取首分区;裸盘 0)
+}
+
+static MSC_DEVS: SpinLock<Vec<MscDev>> = SpinLock::new(Vec::new());
+
+pub const USB_VOL_BASE: usize = 8;
+
+pub fn usb_disk_count() -> usize {
+    MSC_DEVS.lock().len()
+}
+
+/// 512B 扇区数。
+pub fn usb_sectors(disk: usize) -> u32 {
+    let reg = MSC_DEVS.lock();
+    reg.get(disk).map(|m| m.sectors).unwrap_or(0)
+}
+
+/// 卷内 4K 块 0 对应的盘 LBA 基址(MBR 分区偏移)。
+pub fn usb_base_lba(disk: usize) -> u64 {
+    let reg = MSC_DEVS.lock();
+    reg.get(disk).map(|m| m.base_lba).unwrap_or(0)
+}
+
+/// 单段传输:提交 Normal TRB→门铃→等匹配事件;不匹配事件转交 HID。
+unsafe fn ep_xfer(
+    c: &mut XhciController,
+    slot: usize,
+    epid: usize,
+    buf: u64,
+    len: usize,
+    dir_in: bool,
+) -> Result<usize, ()> {
+    ep_ring_for(c, slot, epid)?;
+    let mut trb = Trb::zero();
+    trb.0[0] = buf as u32;
+    trb.0[1] = (buf >> 32) as u32;
+    trb.0[2] = (len as u32) & 0x1FFFF;
+    // NORMAL TRB 不带 DIR 位(bit16 保留——OVMF 也不置;曾置位疑似干扰)
+    trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
+    ep_push_and_ring(c, slot, epid, &mut trb);
+    for _ in 0..60_000_000u32 {
+        let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
+        let evt = Trb([
+            read32(evt_ptr.cast::<u8>(), 0),
+            read32(evt_ptr.cast::<u8>(), 4),
+            read32(evt_ptr.cast::<u8>(), 8),
+            read32(evt_ptr.cast::<u8>(), 12),
+        ]);
+        if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_TRANSFER {
+            let cc = evt.0[2] >> 24;
+            let remaining = evt.0[2] & 0xFFFFFF;
+            let ev_epid = ((evt.0[3] >> 16) & 0x1F) as usize;
+            let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
+            c.evt_dequeue += 1;
+            if c.evt_dequeue >= RING_TRBS - 1 {
+                c.evt_dequeue = 0;
+                c.evt_cycle ^= 1;
+            }
+            let erdp = (c.evt_ring + (c.evt_dequeue as u64) * TRB_SIZE as u64) | (1 << 3);
+            write64(runtime_base(c).add(0x20), 0x18, erdp);
+            if ev_slot != slot || ev_epid != epid {
+                hid_transfer_event(c, ev_slot, ev_epid, cc, remaining);
+                continue;
+            }
+            if cc == CC_SUCCESS || cc == 13 {
+                return Ok(len - remaining as usize);
+            }
+            crate::idt::serial_hex_line("[XHCI] msc xfer cc=", cc as u64);
+            return Err(());
+        }
+        core::hint::spin_loop();
+    }
+    crate::idt::serial_line("[XHCI] msc xfer timeout");
+    Err(())
+}
+
+/// 内核虚地址 → DMA 物理地址(恒等区或 PHYS_MAP 别名,与 AHCI 同规则)。
+unsafe fn dma_phys(virt: u64) -> Option<u64> {
+    if virt >= vmm::PHYS_MAP_BASE {
+        Some(virt - vmm::PHYS_MAP_BASE)
+    } else if virt < vmm::BOOTSTRAP_IDENTITY_LIMIT {
+        Some(virt)
+    } else {
+        None
+    }
+}
+
+/// BOT 命令:cb(SCSI 命令,≤16B)+ 可选数据阶段(缓冲指针,长度,IN?,≤4K);
+/// 返回传输字节数。数据经驱动暂存页中转(调用方缓冲的 DMA 地址不可靠:
+/// 内核栈/堆映射非恒等,曾致收数全零)。
+unsafe fn msc_cmd(
+    c: &mut XhciController,
+    m: &mut MscDev,
+    cb: &[u8],
+    data: Option<(*mut u8, usize, bool)>,
+) -> Result<usize, ()> {
+    let (dbuf, dlen, dir_in) = match data {
+        Some((p, len, dir)) => (p, len, dir),
+        None => (core::ptr::null_mut(), 0, false),
+    };
+    // CBW
+    let cbwp = vmm::phys_win(m.cbw) as *mut u8;
+    core::ptr::write_bytes(cbwp, 0, 31);
+    let bp = cbwp as *mut u32;
+    m.tag = m.tag.wrapping_add(1);
+    write_volatile_u32(bp, CBW_SIG);
+    write_volatile_u32(bp.add(1), m.tag);
+    write_volatile_u32(bp.add(2), dlen as u32);
+    *(cbwp.add(12)) = if dir_in { 0x80 } else { 0 };
+    *(cbwp.add(13)) = 0; // LUN
+    *(cbwp.add(14)) = cb.len() as u8;
+    for (i, &b) in cb.iter().enumerate() {
+        *(cbwp.add(15 + i)) = b;
+    }
+    if ep_xfer(c, m.slot, m.ep_out, m.cbw, 31, false).is_err() {
+        return Err(());
+    }
+    // Data(经驱动暂存页中转)
+    let transferred = if dlen > 0 {
+        let sp = vmm::phys_win(m.stage) as *mut u8;
+        if !dir_in {
+            core::ptr::copy_nonoverlapping(dbuf, sp, dlen);
+        }
+        match ep_xfer(c, m.slot, if dir_in { m.ep_in } else { m.ep_out }, m.stage, dlen, dir_in) {
+            Ok(n) => {
+                if dir_in {
+                    core::ptr::copy_nonoverlapping(sp, dbuf, n);
+                }
+                n
+            }
+            Err(_) => return Err(()),
+        }
+    } else {
+        0
+    };
+    // CSW
+    let cswp = vmm::phys_win(m.csw) as *mut u8;
+    core::ptr::write_bytes(cswp, 0, 13);
+    if ep_xfer(c, m.slot, m.ep_in, m.csw, 13, true).is_err() {
+        return Err(());
+    }
+    let sig = read32(cswp, 0);
+    let stag = read32(cswp, 4);
+    let status = *(cswp.add(12));
+    if sig != CSW_SIG || stag != m.tag {
+        crate::idt::serial_line("[XHCI] msc csw bad");
+        return Err(());
+    }
+    if status != 0 {
+        crate::idt::serial_hex_line("[XHCI] msc status=", status as u64);
+        return Err(());
+    }
+    Ok(transferred)
+}
+
+/// 读扇区(count ≤ 8,512B/扇区)。逐扇区 BOT 命令(单包数据阶段)。
+pub fn usb_read(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), ()> {
+    let mut guard = XHCI.lock();
+    let Some(c) = guard.as_mut() else { return Err(()) };
+    let mut regs = MSC_DEVS.lock();
+    let Some(m) = regs.get_mut(disk) else { return Err(()) };
+    for i in 0..count as usize {
+        let sector = m.base_lba + lba + i as u64;
+        let mut cb = [0u8; 10];
+        cb[0] = 0x28; // READ(10)(0x0A 是 WRITE(6)——曾写错致 QEMU 方向校验 fatal)
+        cb[2] = (sector >> 24) as u8;
+        cb[3] = (sector >> 16) as u8;
+        cb[4] = (sector >> 8) as u8;
+        cb[5] = sector as u8;
+        cb[7] = 0;
+        cb[8] = 1; // 单扇区:单包数据阶段(多包 DMA 曾收全零)
+        unsafe { msc_cmd(c, m, &cb, Some((buf.as_mut_ptr().add(i * 512), 512, true)))? };
+    }
+    Ok(())
+}
+
+/// 写扇区(逐扇区 BOT 命令)。
+pub fn usb_write(disk: usize, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
+    let mut guard = XHCI.lock();
+    let Some(c) = guard.as_mut() else { return Err(()) };
+    let mut regs = MSC_DEVS.lock();
+    let Some(m) = regs.get_mut(disk) else { return Err(()) };
+    for i in 0..count as usize {
+        let sector = m.base_lba + lba + i as u64;
+        let mut cb = [0u8; 10];
+        cb[0] = 0x2A; // WRITE(10)
+        cb[2] = (sector >> 24) as u8;
+        cb[3] = (sector >> 16) as u8;
+        cb[4] = (sector >> 8) as u8;
+        cb[5] = sector as u8;
+        cb[7] = 0;
+        cb[8] = 1;
+        unsafe {
+            msc_cmd(c, m, &cb, Some((buf.as_ptr().add(i * 512) as *mut u8, 512, false)))?;
+        }
+    }
+    Ok(())
+}
+
+/// MSC 设备配置:SET_CONFIGURATION → Configure Endpoint(双 bulk)→
+/// READ CAPACITY 探测容量。
+unsafe fn configure_msc(
+    c: &mut XhciController,
+    slot: usize,
+    ep_out: u8,
+    ep_in: u8,
+    mps_out: usize,
+    mps_in: usize,
+) -> Result<(), ()> {
+    let _ = control_transfer(
+        c, slot,
+        [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+        core::ptr::null_mut(), 0, false,
+    );
+    let epid_out = (ep_out & 0x0F) as usize * 2; // OUT: EPID = 2n
+    let epid_in = (ep_in & 0x0F) as usize * 2 + 1; // IN: EPID = 2n+1
+    let cbw = crate::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let csw = crate::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let stage = crate::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let ring_out = ep_ring_for(c, slot, epid_out)?;
+    let ring_in = ep_ring_for(c, slot, epid_in)?;
+    // 输入上下文:drop=0;add = A0|A(epid_out)|A(epid_in)
+    let csz: usize = if read32(c.base, RC_HCCPARAMS1) & (1 << 2) != 0 { 64 } else { 32 };
+    let ic_u32 = csz / 4;
+    let ic = c.input_ctx;
+    let icp = vmm::phys_win(ic) as *mut u32;
+    core::ptr::write_bytes(icp.cast::<u8>(), 0, PAGE);
+    write_volatile_u32(icp.add(1), 1 | (1 << epid_out) | (1 << epid_in));
+    let slot_ctx = icp.add(ic_u32);
+    write_volatile_u32(slot_ctx, ((epid_in as u32) & 0x1F) << 27);
+    write_volatile_u32(slot_ctx.add(1), ((c.slot_port[slot] as u32) & 0xFF) << 16);
+    for (epid, ring, ty, mps) in [(epid_out, ring_out, 2u32, 512), (epid_in, ring_in, 6u32, 512)] {
+        let epc = icp.add(ic_u32 * (epid + 1));
+        write_volatile_u32(epc, 0);
+        write_volatile_u32(epc.add(1), (ty << 3) | ((mps as u32 & 0xFFFF) << 16));
+        write_volatile_u32(epc.add(2), (ring as u32) | 1);
+        write_volatile_u32(epc.add(3), (ring >> 32) as u32);
+    }
+    let mut trb = Trb::zero();
+    trb.0[0] = ic as u32;
+    trb.0[1] = (ic >> 32) as u32;
+    trb.0[3] = (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | (((slot as u32) & 0xFF) << 24) | 1;
+    cmd_wait(c, trb)?;
+    MSC_DEVS.lock().push(MscDev {
+        slot,
+        ep_out: epid_out,
+        ep_in: epid_in,
+        cbw,
+        csw,
+        stage,
+        tag: 0,
+        sectors: 0,
+        base_lba: 0,
+    });
+    // READ CAPACITY(10):末 LBA+1 = 扇区数
+    let idx = MSC_DEVS.lock().len() - 1;
+    let mut cap = [0u8; 8];
+    let mut cb = [0u8; 10];
+    cb[0] = 0x25;
+    {
+        let mut regs = MSC_DEVS.lock();
+        let m = regs.get_mut(idx).ok_or(())?;
+        msc_cmd(c, m, &cb, Some((cap.as_mut_ptr(), cap.len(), true)))?;
+        m.sectors = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]).wrapping_add(1);
+        crate::idt::serial_hex_line("[XHCI] msc sectors=", m.sectors as u64);
+        // 分区基址:LBA0 带 MBR(55AA 签名+有效分区项)时取首分区起始 LBA
+        // (QEMU vvfat ESP 即 MBR+FAT16@63;裸格式化盘无表,基址 0)
+        let mut mbr = [0u8; 512];
+        let mut rc = [0u8; 10];
+        rc[0] = 0x28; // READ(10), LBA 0, 1 扇区
+        rc[8] = 1;
+        msc_cmd(c, m, &rc, Some((mbr.as_mut_ptr(), mbr.len(), true)))?;
+        if mbr[510] == 0x55 && mbr[511] == 0xAA && mbr[0x1BE + 4] != 0 {
+            m.base_lba = u32::from_le_bytes([
+                mbr[0x1BE + 8],
+                mbr[0x1BE + 9],
+                mbr[0x1BE + 10],
+                mbr[0x1BE + 11],
+            ]) as u64;
+        }
+        crate::idt::serial_hex_line("[XHCI] msc base lba=", m.base_lba);
+    }
+    Ok(())
+}
 
 static DISK_COUNT_CACHE: AtomicU64 = AtomicU64::new(0);
 
@@ -916,6 +1216,15 @@ pub fn tick() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
     }
+    // USB 卷延迟自动挂载:MSC 就绪后等枚举稳定再挂(锁外执行,避免
+    // FS 探测期间卡住 HID 轮询)
+    static USB_MOUNT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+    if MSC_DEVS.lock().len() > 0 {
+        let n = USB_MOUNT_ATTEMPT.fetch_add(1, Ordering::AcqRel);
+        if n == 32 {
+            crate::volumes::automount_usb();
+        }
+    }
     let mut guard = XHCI.lock();
     let Some(c) = guard.as_mut() else { return };
     unsafe {
@@ -1061,10 +1370,15 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
         let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total as u8, 0x00];
         let _ = control_transfer(c, slot, setup, cfg.as_mut_ptr(), total, true);
     }
-    // 解析:找接口类 3(HID)与其后的中断 IN 端点(bInterfaceProtocol:1=键 2=鼠)
+    // 解析:接口类 3(HID:protocol 1=键/其余=定位)与类 8(MSC,双 bulk)
     let mut hid_kind = 0u8;
     let mut in_ep = 0u8;
     let mut in_mps = 8usize;
+    let mut msc_dev = false;
+    let mut msc_out = 0u8;
+    let mut msc_out_mps = 0usize;
+    let mut msc_in = 0u8;
+    let mut msc_in_mps = 0usize;
     let mut i = 0usize;
     while i + 2 <= 64 {
         let len = cfg[i] as usize;
@@ -1078,24 +1392,51 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
                 // 非 1 的 HID 接口按定位设备处理。
                 if cfg[i + 5] == 3 {
                     hid_kind = if *cfg.get(i + 7).unwrap_or(&0) == 1 { 1 } else { 2 };
+                } else if cfg[i + 5] == 8 {
+                    msc_dev = true;
                 }
             }
-            0x05 if len >= 7 && hid_kind != 0 && in_ep == 0 => {
+            0x05 if len >= 7 => {
                 // Endpoint(bDescriptorType=5):addr=cfg[i+2],attrs=cfg[i+3],mps=cfg[i+4..6]
                 let addr = cfg[i + 2];
                 let attrs = cfg[i + 3];
-                if addr & 0x80 != 0 && attrs & 3 == 3 {
+                let mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) as usize;
+                if addr & 0x80 != 0 && attrs & 3 == 3 && hid_kind != 0 && in_ep == 0 {
                     in_ep = addr & 0x0F;
-                    in_mps = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) as usize;
+                    in_mps = mps;
+                }
+                if msc_dev && attrs & 3 == 2 {
+                    if addr & 0x80 != 0 && msc_in == 0 {
+                        msc_in = addr & 0x0F;
+                        msc_in_mps = mps;
+                    }
+                    if addr & 0x80 == 0 && msc_out == 0 {
+                        msc_out = addr & 0x0F;
+                        msc_out_mps = mps;
+                    }
                 }
             }
             _ => {}
         }
         i += len;
     }
+    if cfg[0] == 9 && cfg[1] == 2 {
+        crate::idt::serial_hex_line(
+            "[XHCI] probe",
+            ((cfg[2] as u64) << 32) | ((msc_out as u64) << 24) | ((msc_in as u64) << 16)
+                | ((msc_dev as u64) << 8) | (hid_kind as u64),
+        );
+    }
     if hid_kind != 0 && in_ep != 0 {
         configure_hid(c, slot, hid_kind, in_ep, in_mps)?;
         crate::idt::serial_hex_line("[XHCI] hid kind=", hid_kind as u64);
+    }
+    if msc_dev && msc_out != 0 && msc_in != 0 {
+        configure_msc(c, slot, msc_out, msc_in, msc_out_mps, msc_in_mps)?;
+        crate::idt::serial_hex_line(
+            "[XHCI] msc ready disks=",
+            MSC_DEVS.lock().len() as u64,
+        );
     }
     Ok(())
 }

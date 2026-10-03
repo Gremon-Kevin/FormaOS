@@ -78,7 +78,13 @@ fn ensure_root_dir(path: &str) -> Result<(), crate::filesystem::FsError> {
 /// 仅 root(调用层闸)。
 pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
-    if disk == 0 || disk >= crate::ahci::disk_count() {
+    // disk 1..ahci_count = AHCI 数据盘;disk ≥ USB_VOL_BASE = USB MSC 盘
+    let usb_ok = disk >= crate::xhci::USB_VOL_BASE
+        && disk - crate::xhci::USB_VOL_BASE < crate::xhci::usb_disk_count();
+    if disk == 0
+        || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
+        || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)
+    {
         return Err(FsError::InvalidArg);
     }
     {
@@ -246,6 +252,29 @@ pub fn automount() {
             }
             Err(_) => {
                 let mut msg = alloc::format!("[volumes] disk{} has no mountable FS", disk);
+                msg.push('\n');
+                crate::idt::serial_line(&msg);
+            }
+        }
+    }
+    automount_usb();
+}
+
+/// USB MSC 盘自动挂载(xHCI 枚举稳定后由 tick 调用;disk = vol 8+)。
+pub fn automount_usb() {
+    for i in 0..crate::xhci::usb_disk_count() {
+        let disk = crate::xhci::USB_VOL_BASE + i;
+        match mount(disk) {
+            Ok(()) => {
+                let mut msg = alloc::format!(
+                    "[volumes] auto-mounted usb disk{} -> /Volumes/disk{}",
+                    disk, disk
+                );
+                msg.push('\n');
+                crate::idt::serial_line(&msg);
+            }
+            Err(_) => {
+                let mut msg = alloc::format!("[volumes] usb disk{} has no mountable FS", disk);
                 msg.push('\n');
                 crate::idt::serial_line(&msg);
             }

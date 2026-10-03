@@ -205,10 +205,13 @@ pub fn diag_ring_dump() {
 }
 
 /// 物理读(绕过缓存,分区相对块号)。
+/// vol ≥ USB_VOL_BASE 为 USB MSC 盘(整盘,vol-8 = usb disk 序号)。
 fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
     let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
-    let ok = if crate::virtio_blk::present() {
+    let ok = if vol >= crate::xhci::USB_VOL_BASE {
+        crate::xhci::usb_read(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
+    } else if crate::virtio_blk::present() {
         crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
     } else {
         crate::ahci::read_sectors(vol, lba, sectors, buf).is_ok()
@@ -223,7 +226,9 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
 fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
     let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
-    let ok = if crate::virtio_blk::present() {
+    let ok = if vol >= crate::xhci::USB_VOL_BASE {
+        crate::xhci::usb_write(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
+    } else if crate::virtio_blk::present() {
         crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
     } else {
         crate::ahci::write_sectors(vol, lba, sectors, buf).is_ok()
@@ -343,7 +348,8 @@ fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]
     true
 }
 
-/// 卷容量(4K 块):vol 0 = 根卷(init 时登记);数据卷 = 整盘。
+/// 卷容量(4K 块):vol 0 = 根卷(init 时登记);数据卷 = 整盘;
+/// vol ≥ USB_VOL_BASE = USB MSC 盘(整盘)。
 /// 越界读会在 AHCI 上产生 5s 级超时并锁存 TFES(端口毒化),必须前置拦截。
 fn volume_block_limit(vol: usize) -> u64 {
     static LIMITS: [AtomicU64; MAX_VOLS] = [const { AtomicU64::new(0) }; MAX_VOLS];
@@ -354,7 +360,11 @@ fn volume_block_limit(vol: usize) -> u64 {
     if cached != 0 {
         return cached;
     }
-    let limit = if vol == 0 {
+    let limit = if vol >= crate::xhci::USB_VOL_BASE {
+        // USB 盘:整盘扇区扣掉 MBR 分区基址(vvfat ESP = MBR+FAT16@63)
+        let d = vol - crate::xhci::USB_VOL_BASE;
+        (crate::xhci::usb_sectors(d) as u64 - crate::xhci::usb_base_lba(d)) * 512 / 4096
+    } else if vol == 0 {
         // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
         // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
         let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
@@ -368,7 +378,7 @@ fn volume_block_limit(vol: usize) -> u64 {
     limit
 }
 
-const MAX_VOLS: usize = 8;
+const MAX_VOLS: usize = 16;
 
 /// 读(块号 = 分区相对 4K 块;buf 长度须为 4K 倍数)。
 pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
