@@ -147,6 +147,27 @@ pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
     crate::volumes::unmount(name).map_or_else(map_fs_error, |_| 0)
 }
 
+/// vol_name(disk, buf, max):查询该盘登记卷的挂载点名(不含 /Volumes/)。
+/// 返回名字长度;-1=未登记。mount 后的名字由登记顺序/持久名决定。
+pub(super) fn sys_vol_name(disk: u32, buf: u64, max: u32) -> i32 {
+    let Some(name) = crate::volumes::vol_name(disk as usize) else {
+        return -1;
+    };
+    if buf == 0 || max == 0 {
+        return -1;
+    }
+    let n = (name.len() + 1).min(max as usize);
+    if check_user_ptr(buf, n as u64).is_err() {
+        return EFAULT;
+    }
+    let mut out = alloc::vec![0u8; n];
+    out[..name.len()].copy_from_slice(name.as_bytes());
+    if copy_to_user(buf, &out).is_err() {
+        return EFAULT;
+    }
+    name.len() as i32
+}
+
 /// scan():USB 热插拔对账。devmgr 周期调用(root)。把新插 MSC 盘登记为
 /// 占位卷、拔出的盘摘除卷登记。调用纪律:必须在进程上下文——含 root 卷
 /// FS 写(建/删占位目录),绝不可从 IRQ 上下文跑(曾放在 sched tick 直接

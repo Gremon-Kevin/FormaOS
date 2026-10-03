@@ -3215,6 +3215,12 @@ pub extern "C" fn forma_pointer_poll() -> c_int {
     unsafe { syscall3(SYS_pointer_poll, 0, 0, 0) as c_int }
 }
 
+/// forma_vol_name — 查询卷挂载点名(不含 /Volumes/ 前缀;返回长度,-1 未登记)。
+#[no_mangle]
+pub extern "C" fn forma_vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int {
+    unsafe { syscall3(SYS_vol_name, disk as u64, buf as u64, max as u64) as c_int }
+}
+
 /// forma_getenv — 内核环境变量查询(key nul 结尾; 值写入 out, 返回长度)。
 #[no_mangle]
 pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t {

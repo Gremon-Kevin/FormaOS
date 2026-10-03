@@ -45,6 +45,7 @@ members = [
     "libioq",
     "ioqtest",
     "fsmod",
+    "exfattest",
     "spawntest",
     "aslrprobe",
     "symtest",

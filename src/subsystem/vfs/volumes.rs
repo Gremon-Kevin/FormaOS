@@ -316,6 +316,14 @@ pub fn disk_is_exfat(disk: usize) -> bool {
     volumes.iter().any(|e| e.disk == disk && e.kind == VolumeKind::ExFat)
 }
 
+/// 卷的挂载点名(SYS_VOL_NAME)。mount 后的名字由登记顺序/持久名决定,
+/// 调用方不可假设 == diskN。
+pub fn vol_name(disk: usize) -> Option<String> {
+    let volumes = VOLUMES.lock();
+    let e = volumes.iter().find(|e| e.disk == disk)?;
+    Some(alloc::string::String::from(e.mount.rsplit('/').next()?))
+}
+
 /// 格式化数据盘。kind:b'x'=exFAT,其余=FAT32。仅 root;要求盘未挂载。
 pub fn mkfs_kind(disk: usize, kind: u8) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;

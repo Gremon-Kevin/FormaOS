@@ -607,7 +607,7 @@ use sys_fs::{
     sys_access, sys_chmod, sys_faccessat, sys_fchmodat, sys_fchownat, sys_fstat_meta,
     sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
-    sys_fs_mkfs, sys_vol_mount, sys_vol_scan, sys_vol_umount,
+    sys_fs_mkfs, sys_vol_mount, sys_vol_name, sys_vol_scan, sys_vol_umount,
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
@@ -792,7 +792,10 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_RTLD_TLS_MODULE_OFFSET as u64 => return sys_rtld_tls_module_offset(a),
         n if n == abi::SYS_RTLD_EPOCH as u64 => return sys_rtld_epoch(a, b),
         n if n == abi::SYS_VOL_MOUNT as u64 => return sys_vol_mount(a as u32) as i64 as u64,
-        n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(b) as i64 as u64,
+        n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(a) as i64 as u64,
+        n if n == abi::SYS_VOL_NAME as u64 => {
+            return sys_vol_name(a as u32, b, c as u32) as i64 as u64
+        }
         n if n == abi::SYS_VOL_SCAN as u64 => return sys_vol_scan() as i64 as u64,
         n if n == abi::SYS_POINTER_POLL as u64 => return sys_pointer_poll() as i64 as u64,
         n if n == abi::SYS_FS_MKFS as u64 => return sys_fs_mkfs(a as u32, b) as i64 as u64,

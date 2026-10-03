@@ -142,8 +142,10 @@ pub fn volume_open(disk: usize) -> Result<(), FsError> {
         disk,
         bytes_per_sector: 1u32 << bps_shift,
         sectors_per_cluster: 1u32 << spc_shift,
-        fat_offset: u64::from_le_bytes(vbr[0x50..0x54].try_into().unwrap()),
-        cluster_heap_offset: u64::from_le_bytes(vbr[0x58..0x5C].try_into().unwrap()),
+        // FatOffset/ClusterHeapOffset 是 32 位字段(曾误用 u64::from_le_bytes
+        // 解 4 字节切片 → unwrap panic)
+        fat_offset: u32::from_le_bytes(vbr[0x50..0x54].try_into().unwrap()) as u64,
+        cluster_heap_offset: u32::from_le_bytes(vbr[0x58..0x5C].try_into().unwrap()) as u64,
         cluster_count: u32::from_le_bytes(vbr[0x5C..0x60].try_into().unwrap()),
         root_cluster: u32::from_le_bytes(vbr[0x60..0x64].try_into().unwrap()),
     };
@@ -884,22 +886,33 @@ pub fn create(disk: usize, rel: &str) -> Result<(), FsError> {
 }
 
 pub fn mkdir(disk: usize, rel: &str) -> Result<(), FsError> {
+    crate::idt::serial_line("[exfat] mkdir enter");
     let rel = rel.trim_start_matches('/');
     let (parent, name) = split_parent(rel).ok_or(FsError::InvalidArg)?;
-    with_vol_locked(disk, |v, _| {
+    let r = with_vol_locked(disk, |v, _| {
+        crate::idt::serial_line("[exfat] mkdir bm");
         let bm = find_bitmap(v)?;
+        crate::idt::serial_line("[exfat] mkdir resolve");
         let (dir_cluster, _) = resolve(v, parent)?;
+        crate::idt::serial_line("[exfat] mkdir find");
         if dir_find(v, dir_cluster, name)?.is_some() {
             return Err(FsError::Exists);
         }
         // 新目录簇: "." ".." EntrySet + 结束标记
+        crate::idt::serial_line("[exfat] mkdir alloc");
         let dc = alloc_cluster(v, &bm)?;
         dir_add_entry(v, &bm, dir_cluster, name, ATTR_DIRECTORY, dc, 0, true)?;
         let cb = v.cluster_bytes();
         let mut d = vec![0u8; cb as usize];
         write_dot_entries(&mut d, dc, dir_cluster);
-        blk_write(v.disk, v.cluster_byte_off(dc), &d)
-    })
+        let r2 = blk_write(v.disk, v.cluster_byte_off(dc), &d);
+        crate::idt::serial_line("[exfat] mkdir done");
+        r2
+    });
+    if r.is_err() {
+        crate::idt::serial_line("[exfat] mkdir FAIL");
+    }
+    r
 }
 
 /// 写 "." ".." EntrySet(exFAT 要求)。

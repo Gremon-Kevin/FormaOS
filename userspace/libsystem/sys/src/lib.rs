@@ -67,6 +67,7 @@ pub mod forma_api {
         pub fn forma_vol_mount(disk: c_uint) -> c_int;
         pub fn forma_vol_umount(name: *const c_char) -> c_int;
         pub fn forma_vol_scan() -> c_int;
+        pub fn forma_vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int;
         pub fn forma_pointer_poll() -> c_int;
         pub fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int;
         pub fn forma_mmap(len: usize) -> i64;

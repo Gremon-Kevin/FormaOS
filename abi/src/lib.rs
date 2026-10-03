@@ -284,7 +284,7 @@ pub const SYS_GETRESGID: u32 = 882;
 // ---- 存储宗卷管理（P1：/Volumes 自动挂载体系，root 权限） ----
 pub const SYS_VOL_MOUNT: u32 = 883;   // mount(disk) → /Volumes/diskN 自动命名
 pub const SYS_VOL_UMOUNT: u32 = 884;  // umount(name_ptr) 卸载并冲缓存
-// 885 预留(卷改名走普通 rename,内核钩子更新卷表)
+pub const SYS_VOL_NAME: u32 = 885;    // vol_name(disk, buf, max) 查询卷的挂载点名
 pub const SYS_FS_MKFS: u32 = 886;     // mkfs(kind_ptr, disk) 格式化数据盘(FAT32)
 // 886-899 扩展预留（mkfs 经 P2 fatfs format_volume 另行分配）
 pub const SYS_VOL_SCAN: u32 = 887;    // scan() USB 热插拔对账(devmgr 周期调用)

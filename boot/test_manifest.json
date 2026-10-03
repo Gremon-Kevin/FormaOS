@@ -86,6 +86,9 @@
         "fsmod": [
             "fsmod"
         ],
+        "exfattest": [
+            "exfattest"
+        ],
         "boottime": [],
         "volumes": [],
         "stress": [

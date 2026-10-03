@@ -226,6 +226,11 @@
         "build_target": "diskutils"
       },
       {
+        "name": "eject",
+        "required": true,
+        "build_target": "diskutils"
+      },
+      {
         "name": "mkfs",
         "required": true,
         "build_target": "diskutils"
@@ -377,6 +382,7 @@
       "sigrepro",
       "ioqtest",
       "fsmod",
+      "exfattest",
       "spawntest",
       {
         "name": "useradd",
