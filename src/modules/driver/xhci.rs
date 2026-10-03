@@ -1035,20 +1035,70 @@ unsafe fn configure_msc(
         msc_cmd(c, m, &cb, Some((cap.as_mut_ptr(), cap.len(), true)))?;
         m.sectors = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]).wrapping_add(1);
         crate::idt::serial_hex_line("[XHCI] msc sectors=", m.sectors as u64);
-        // 分区基址:LBA0 带 MBR(55AA 签名+有效分区项)时取首分区起始 LBA
-        // (QEMU vvfat ESP 即 MBR+FAT16@63;裸格式化盘无表,基址 0)
+        // 分区基址:GPT 优先(保护 MBR 类型 0xEE → LBA1 GPT 头 → 首个非空
+        // 分区项),否则 MBR 首分区;裸格式化盘(无表无签名)基址 0。
+        // QEMU vvfat ESP = MBR+FAT16@63;真实 U 盘多为 GPT。
         let mut mbr = [0u8; 512];
         let mut rc = [0u8; 10];
         rc[0] = 0x28; // READ(10), LBA 0, 1 扇区
         rc[8] = 1;
         msc_cmd(c, m, &rc, Some((mbr.as_mut_ptr(), mbr.len(), true)))?;
-        if mbr[510] == 0x55 && mbr[511] == 0xAA && mbr[0x1BE + 4] != 0 {
-            m.base_lba = u32::from_le_bytes([
-                mbr[0x1BE + 8],
-                mbr[0x1BE + 9],
-                mbr[0x1BE + 10],
-                mbr[0x1BE + 11],
-            ]) as u64;
+        if mbr[510] == 0x55 && mbr[511] == 0xAA {
+            if mbr[0x1BE + 4] == 0xEE {
+                // GPT:头在 LBA1(签名 "EFI PART"),分区项数组 LBA/数量/项大小
+                let mut hdr = [0u8; 512];
+                let mut gh = [0u8; 10];
+                gh[0] = 0x28;
+                gh[2] = 0; // LBA 1 高字节
+                gh[3] = 0;
+                gh[4] = 0;
+                gh[5] = 1; // LBA 1
+                gh[8] = 1;
+                msc_cmd(c, m, &gh, Some((hdr.as_mut_ptr(), hdr.len(), true)))?;
+                if &hdr[0..8] == b"EFI PART" {
+                    let pe_lba = u64::from_le_bytes([
+                        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
+                    ]);
+                    let esz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as usize;
+                    if pe_lba > 0 && (esz == 128 || esz == 256 || esz == 512) {
+                        let mut ent = [0u8; 512];
+                        let mut re = [0u8; 10];
+                        re[0] = 0x28;
+                        re[5] = pe_lba as u8;
+                        re[4] = (pe_lba >> 8) as u8;
+                        re[3] = (pe_lba >> 16) as u8;
+                        re[2] = (pe_lba >> 24) as u8;
+                        re[8] = 1;
+                        msc_cmd(c, m, &re, Some((ent.as_mut_ptr(), ent.len(), true)))?;
+                        let per = 512 / esz;
+                        for i in 0..per {
+                            let off = i * esz;
+                            let used = ent[off..off + 16].iter().any(|&b| b != 0);
+                            if used {
+                                // 首个非空分区项:first LBA 在项内偏移 32(LE64)
+                                m.base_lba = u64::from_le_bytes([
+                                    ent[off + 32],
+                                    ent[off + 33],
+                                    ent[off + 34],
+                                    ent[off + 35],
+                                    ent[off + 36],
+                                    ent[off + 37],
+                                    ent[off + 38],
+                                    ent[off + 39],
+                                ]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if mbr[0x1BE + 4] != 0 {
+                m.base_lba = u32::from_le_bytes([
+                    mbr[0x1BE + 8],
+                    mbr[0x1BE + 9],
+                    mbr[0x1BE + 10],
+                    mbr[0x1BE + 11],
+                ]) as u64;
+            }
         }
         crate::idt::serial_hex_line("[XHCI] msc base lba=", m.base_lba);
     }
