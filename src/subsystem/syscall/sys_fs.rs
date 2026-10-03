@@ -159,17 +159,16 @@ pub(super) fn sys_vol_scan() -> i32 {
     0
 }
 
-/// mkfs(kind_ptr, disk):格式化数据盘。kind 当前仅 "fat32"。
-pub(super) fn sys_fs_mkfs(disk: u32) -> i32 {
+/// mkfs(disk, kind):格式化数据盘。kind 经 b 寄存器:b'x'=exFAT,
+/// 其余(含 0)=FAT32(默认)。
+pub(super) fn sys_fs_mkfs(disk: u32, kind: u64) -> i32 {
     if let Some(e) = non_zero_or(vol_root_guard()) {
         return e;
     }
-    // 卷名 kind 经 a 寄存器传入的方案弃用——磁盘工具直接调 fat32;
-    // 此处 kind_ptr 语义保留给未来多文件系统(0 = fat32 默认)。
     if disk == 0 {
         return EINVAL;
     }
-    match crate::volumes::mkfs(disk as usize) {
+    match crate::volumes::mkfs_kind(disk as usize, kind as u8) {
         Ok(()) => 0,
         Err(_) => EIO,
     }

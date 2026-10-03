@@ -145,8 +145,8 @@ impl fatfs::Seek for FatIo {
 #[derive(Debug, Clone, Copy)]
 pub struct RtcTimeProvider;
 
-/// Unix 秒 → (年, 月, 日) civil 算法(Howard Hinnant)。
-fn civil_from_secs(secs: u64) -> (u16, u16, u16, u16, u16, u16) {
+/// Unix 秒 → (年, 月, 日) civil 算法(Howard Hinnant)。exFAT 时间戳复用。
+pub fn civil_from_secs(secs: u64) -> (u16, u16, u16, u16, u16, u16) {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     let hour = (rem / 3600) as u16;

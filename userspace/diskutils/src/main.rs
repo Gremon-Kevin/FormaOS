@@ -68,14 +68,19 @@ fn main() {
             _ => die("usage: vol list  (改名用 mv /Volumes/<old> /Volumes/<new>)"),
         },
         "mkfs" => {
-            // mkfs fat32 <diskN|N>:格式化数据盘(FAT32)
-            let fs_kind = args.get(1).unwrap_or_else(|| die("usage: mkfs fat32 <diskN|N>")).clone();
-            if fs_kind != "fat32" {
-                die("mkfs: supported kinds: fat32");
-            }
+            // mkfs fat32|exfat <diskN|N>:格式化数据盘
+            let fs_kind = args
+                .get(1)
+                .unwrap_or_else(|| die("usage: mkfs fat32|exfat <diskN|N>"))
+                .clone();
+            let kind = match fs_kind.as_str() {
+                "fat32" => 0,
+                "exfat" => b'x' as i32,
+                _ => die("mkfs: supported kinds: fat32, exfat"),
+            };
             let disk = args
                 .get(2)
-                .unwrap_or_else(|| die("usage: mkfs fat32 <diskN|N>"))
+                .unwrap_or_else(|| die("usage: mkfs fat32|exfat <diskN|N>"))
                 .clone();
             let n: u32 = disk
                 .trim_start_matches("disk")
@@ -84,11 +89,11 @@ fn main() {
             if n == 0 {
                 die("refusing to format the root disk");
             }
-            let rc = unsafe { forma_mkfs(n) };
+            let rc = unsafe { forma_mkfs(n, kind) };
             if rc != 0 {
-                die(&format!("mkfs fat32 disk{} failed err={}", n, rc));
+                die(&format!("mkfs {} disk{} failed err={}", fs_kind, n, rc));
             }
-            println!("formatted disk{} as FAT32 (mount: mount {})", n, n);
+            println!("formatted disk{} as {} (mount: mount {})", n, fs_kind, n);
         }
         _ => die("invoked as mount/unmount/mkfs/vol"),
     }

@@ -3197,10 +3197,10 @@ pub extern "C" fn forma_vol_umount(name: *const c_char) -> c_int {
     unsafe { syscall3(SYS_vol_umount, name as u64, 0, 0) as c_int }
 }
 
-/// forma_mkfs — 格式化数据盘(FAT32,root)。
+/// forma_mkfs — 格式化数据盘(kind: b'x'=exFAT,0=FAT32;root)。
 #[no_mangle]
-pub extern "C" fn forma_mkfs(disk: c_uint) -> c_int {
-    unsafe { syscall3(SYS_fs_mkfs, disk as u64, 0, 0) as c_int }
+pub extern "C" fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int {
+    unsafe { syscall3(SYS_fs_mkfs, disk as u64, kind as u64, 0) as c_int }
 }
 
 /// forma_vol_scan — USB 热插拔对账(devmgr 周期调用,root;进程上下文纪律)。

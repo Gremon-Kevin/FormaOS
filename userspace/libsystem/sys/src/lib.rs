@@ -68,7 +68,7 @@ pub mod forma_api {
         pub fn forma_vol_umount(name: *const c_char) -> c_int;
         pub fn forma_vol_scan() -> c_int;
         pub fn forma_pointer_poll() -> c_int;
-        pub fn forma_mkfs(disk: c_uint) -> c_int;
+        pub fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int;
         pub fn forma_mmap(len: usize) -> i64;
         pub fn forma_swapout() -> i32;        pub fn forma_port_create(rt_class: c_uint) -> i64;
         pub fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64;

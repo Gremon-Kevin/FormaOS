@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VolumeKind {
     RedoxFs,
+    ExFat,
     Fat32,
     Pending,
 }
@@ -79,7 +80,7 @@ fn promote(idx: usize) {
     // 当前登记顺序给默认名(重启即变,不写入卷)
     let persisted = match kind {
         VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
-        _ => crate::fat32_fs::volume_read_name(disk),
+        _ => crate::datafs::volume_read_name(disk),
     };
     let target = persisted.unwrap_or_else(next_default_name);
     let new_mount = alloc::format!("/Volumes/{}", target);
@@ -98,10 +99,13 @@ fn promote(idx: usize) {
     volumes[idx].mount = new_mount;
 }
 
-/// 探测卷上文件系统(redoxfs 优先,fat32 兜底)。锁外调用。
+/// 探测卷上文件系统(redoxfs 优先,exFAT,再 FAT32 兜底)。锁外调用。
 fn probe_kind(disk: usize) -> Option<(VolumeKind, Option<alloc::string::String>)> {
     if crate::redoxfs_fs::volume_open(disk).is_ok() {
         return Some((VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk)));
+    }
+    if crate::exfat_fs::volume_open(disk).is_ok() {
+        return Some((VolumeKind::ExFat, crate::exfat_fs::volume_read_name(disk)));
     }
     if crate::fat32_fs::volume_open(disk).is_ok() {
         return Some((VolumeKind::Fat32, crate::fat32_fs::volume_read_name(disk)));
@@ -170,11 +174,14 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
             return Ok(());
         }
     }
-    // 卷类型探测:redoxfs 优先,失败再试 FAT32(空盘两者都失败→NotFound 语义)。
+    // 卷类型探测:redoxfs → exFAT → FAT32(全败 → NotFound 语义)。
     crate::idt::serial_line("[mount] probing kind");
     let (kind, name) = if crate::redoxfs_fs::volume_open(disk).is_ok() {
         crate::idt::serial_line("[mount] probed redoxfs");
         (VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk))
+    } else if crate::exfat_fs::volume_open(disk).is_ok() {
+        crate::idt::serial_line("[mount] probed exfat");
+        (VolumeKind::ExFat, crate::exfat_fs::volume_read_name(disk))
     } else if crate::fat32_fs::volume_open(disk).is_ok() {
         crate::idt::serial_line("[mount] probed fat32");
         (VolumeKind::Fat32, crate::fat32_fs::volume_read_name(disk))
@@ -224,6 +231,9 @@ fn close_volume(kind: VolumeKind, disk: usize) {
     match kind {
         VolumeKind::RedoxFs => {
             let _ = crate::redoxfs_fs::volume_close(disk);
+        }
+        VolumeKind::ExFat => {
+            let _ = crate::exfat_fs::volume_close(disk);
         }
         VolumeKind::Fat32 => {
             let _ = crate::fat32_fs::volume_close(disk);
@@ -283,26 +293,31 @@ pub fn follow_mountpoint_rename(old: &str, new: &str) {
         if let Some(name) = new.rsplit('/').next() {
             match kind {
                 VolumeKind::RedoxFs => crate::redoxfs_fs::volume_write_name(disk, name),
-                VolumeKind::Fat32 => crate::fat32_fs::volume_write_name(disk, name),
+                VolumeKind::ExFat | VolumeKind::Fat32 => crate::datafs::volume_write_name(disk, name),
                 VolumeKind::Pending => {}
             }
         }
     }
 }
 
-/// 路径属于 FAT 数据卷 → Some(disk)。供根适配层按卷类型分派操作。
+/// 路径属于 FAT 族数据卷(exFAT/FAT32) → Some(disk)。供根适配层分派。
 pub fn fat_disk_of(path: &str) -> Option<usize> {
     let (disk, _, _) = route(path)?;
     let volumes = VOLUMES.lock();
     volumes
         .iter()
-        .find(|e| e.disk == disk && e.kind == VolumeKind::Fat32)
+        .find(|e| e.disk == disk && matches!(e.kind, VolumeKind::Fat32 | VolumeKind::ExFat))
         .map(|e| e.disk)
 }
 
-/// 格式化数据盘(P1 仅 FAT32;redoxfs mkfs 受第三方 std 门限制走宿主侧)。
-/// 仅 root;要求盘未挂载。
-pub fn mkfs(disk: usize) -> Result<(), crate::filesystem::FsError> {
+/// 该盘登记卷是否 exFAT(datafs 分派用;非 FAT 族卷返回 false)。
+pub fn disk_is_exfat(disk: usize) -> bool {
+    let volumes = VOLUMES.lock();
+    volumes.iter().any(|e| e.disk == disk && e.kind == VolumeKind::ExFat)
+}
+
+/// 格式化数据盘。kind:b'x'=exFAT,其余=FAT32。仅 root;要求盘未挂载。
+pub fn mkfs_kind(disk: usize, kind: u8) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
     if disk == 0 || disk >= crate::ahci::disk_count() {
         return Err(FsError::InvalidArg);
@@ -313,7 +328,11 @@ pub fn mkfs(disk: usize) -> Result<(), crate::filesystem::FsError> {
             return Err(FsError::InvalidArg); // 已挂载的盘不可格式化
         }
     }
-    crate::fat32_fs::mkfs_fat32(disk)
+    if kind == b'x' {
+        crate::exfat_fs::mkfs_exfat(disk)
+    } else {
+        crate::fat32_fs::mkfs_fat32(disk)
+    }
 }
 
 /// boot 自动挂载:枚举根盘之外的 AHCI 盘,能挂的入表。

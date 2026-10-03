@@ -146,6 +146,10 @@ mod procfs;
 mod redoxfs_disk;
 #[path = "modules/filesystem/fat32_fs.rs"]
 mod fat32_fs;
+#[path = "modules/filesystem/exfat_fs.rs"]
+mod exfat_fs;
+#[path = "modules/filesystem/datafs.rs"]
+mod datafs;
 #[path = "modules/filesystem/redoxfs_fs.rs"]
 mod redoxfs_fs;
 #[path = "core/scheduler/sched.rs"]
