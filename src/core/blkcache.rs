@@ -208,7 +208,7 @@ pub fn diag_ring_dump() {
 /// vol ≥ USB_VOL_BASE 为 USB MSC 盘(整盘,vol-8 = usb disk 序号)。
 fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
+    let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
     let ok = if vol >= crate::xhci::USB_VOL_BASE {
         crate::xhci::usb_read(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
     } else if crate::virtio_blk::present() {
@@ -225,7 +225,7 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
 /// 物理写(绕过缓存)。
 fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8 + if vol == 0 { crate::ahci::ROOT_PARTITION_LBA } else { 0 };
+    let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
     let ok = if vol >= crate::xhci::USB_VOL_BASE {
         crate::xhci::usb_write(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
     } else if crate::virtio_blk::present() {
@@ -368,7 +368,7 @@ fn volume_block_limit(vol: usize) -> u64 {
         // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
         // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
         let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
-            .saturating_sub(crate::ahci::ROOT_PARTITION_LBA);
+            .saturating_sub(crate::ahci::root_partition_lba());
         let part_bytes = secs * 512;
         part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
     } else {

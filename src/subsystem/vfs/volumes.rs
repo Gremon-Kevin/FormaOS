@@ -13,11 +13,12 @@ use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// 卷上的文件系统种类。
+/// 卷上的文件系统种类。Pending = 已识别未挂载(首次访问时才真正挂载)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VolumeKind {
     RedoxFs,
     Fat32,
+    Pending,
 }
 
 struct VolumeEntry {
@@ -34,8 +35,25 @@ pub const VOLUMES_MOUNT: &str = "/Volumes";
 /// 路由:命中数据卷 → Some((disk, 卷内相对路径, 挂载点路径))。
 /// 卷内相对路径保留前导 '/';挂载点本身 → rel='/'。未命中 → None。
 pub fn route<'a>(path: &'a str) -> Option<(usize, &'a str, &'a str)> {
+    // 延迟挂载:Pending 卷在首次访问(含挂载点本身)时才探测并真正挂载。
+    // 探测做磁盘 I/O,必须锁外进行(unmount 死锁同款纪律)。
+    let pending_idx = {
+        let volumes = VOLUMES.lock();
+        volumes.iter().position(|e| {
+            e.kind == VolumeKind::Pending
+                && (path == e.mount
+                    || (path.starts_with(&e.mount)
+                        && path.as_bytes().get(e.mount.len()) == Some(&b'/')))
+        })
+    };
+    if let Some(idx) = pending_idx {
+        promote(idx);
+    }
     let volumes = VOLUMES.lock();
     for e in volumes.iter() {
+        if e.kind == VolumeKind::Pending {
+            continue; // 探测失败保持 Pending:回退根卷语义(空目录)
+        }
         let m = e.mount.as_str();
         if path == m {
             return Some((e.disk, "/", path));
@@ -43,6 +61,51 @@ pub fn route<'a>(path: &'a str) -> Option<(usize, &'a str, &'a str)> {
         if path.starts_with(m) && path.as_bytes().get(m.len()) == Some(&b'/') {
             return Some((e.disk, &path[m.len()..], &path[..m.len()]));
         }
+    }
+    None
+}
+
+/// Pending → 真挂载:探测卷上文件系统并原位翻转条目。失败保持 Pending
+/// (下次访问重试;期间路径按根卷语义解析——挂载点本身是真实空目录)。
+fn promote(idx: usize) {
+    let (disk, mount) = {
+        let volumes = VOLUMES.lock();
+        (volumes[idx].disk, volumes[idx].mount.clone())
+    };
+    let Some((kind, name)) = probe_kind(disk) else {
+        return;
+    };
+    let mut volumes = VOLUMES.lock();
+    if volumes[idx].kind != VolumeKind::Pending {
+        return; // 已被并发挂载
+    }
+    // 卷名持久化(标记文件/卷标);失败不影响挂载
+    let name = name.unwrap_or_else(|| alloc::format!("disk{}", disk));
+    let persisted = match kind {
+        VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
+        _ => crate::fat32_fs::volume_read_name(disk),
+    };
+    if persisted.is_none() {
+        match kind {
+            VolumeKind::RedoxFs => {
+                let _ = crate::redoxfs_fs::volume_write_name(disk, &name);
+            }
+            _ => {
+                let _ = crate::fat32_fs::volume_write_name(disk, &name);
+            }
+        }
+    }
+    volumes[idx].kind = kind;
+    let _ = mount;
+}
+
+/// 探测卷上文件系统(redoxfs 优先,fat32 兜底)。锁外调用。
+fn probe_kind(disk: usize) -> Option<(VolumeKind, Option<alloc::string::String>)> {
+    if crate::redoxfs_fs::volume_open(disk).is_ok() {
+        return Some((VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk)));
+    }
+    if crate::fat32_fs::volume_open(disk).is_ok() {
+        return Some((VolumeKind::Fat32, crate::fat32_fs::volume_read_name(disk)));
     }
     None
 }
@@ -89,8 +152,11 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     }
     {
         let volumes = VOLUMES.lock();
-        if volumes.iter().any(|e| e.disk == disk) {
-            return Err(FsError::InvalidArg);
+        // 已有 Pending 条目(同盘):显式 mount 走原位转正;已真挂载才报错
+        if let Some(idx) = volumes.iter().position(|e| e.disk == disk) {
+            if volumes[idx].kind != VolumeKind::Pending {
+                return Err(FsError::InvalidArg);
+            }
         }
     }
     // 卷类型探测:redoxfs 优先,失败再试 FAT32(空盘两者都失败→NotFound 语义)。
@@ -122,15 +188,26 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     let persisted = match kind {
         VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
         VolumeKind::Fat32 => crate::fat32_fs::volume_read_name(disk),
+        VolumeKind::Pending => None,
     };
     if persisted.is_none() {
         match kind {
             VolumeKind::RedoxFs => crate::redoxfs_fs::volume_write_name(disk, &name),
             VolumeKind::Fat32 => crate::fat32_fs::volume_write_name(disk, &name),
+            VolumeKind::Pending => {}
         }
     }
     let mut volumes = VOLUMES.lock();
-    if volumes.iter().any(|e| e.disk == disk || e.mount == mount) {
+    if let Some(idx) = volumes.iter().position(|e| e.disk == disk) {
+        if volumes[idx].kind == VolumeKind::Pending {
+            // Pending 原位转正:卷名以探测到的为准
+            volumes[idx].kind = kind;
+            return Ok(());
+        }
+        close_volume(kind, disk);
+        return Err(FsError::InvalidArg);
+    }
+    if volumes.iter().any(|e| e.mount == mount) {
         close_volume(kind, disk);
         return Err(FsError::InvalidArg);
     }
@@ -151,6 +228,7 @@ fn close_volume(kind: VolumeKind, disk: usize) {
         VolumeKind::Fat32 => {
             let _ = crate::fat32_fs::volume_close(disk);
         }
+        VolumeKind::Pending => {} // 无 FS 实例
     }
 }
 
@@ -206,6 +284,7 @@ pub fn follow_mountpoint_rename(old: &str, new: &str) {
             match kind {
                 VolumeKind::RedoxFs => crate::redoxfs_fs::volume_write_name(disk, name),
                 VolumeKind::Fat32 => crate::fat32_fs::volume_write_name(disk, name),
+                VolumeKind::Pending => {}
             }
         }
     }
@@ -260,24 +339,34 @@ pub fn automount() {
     automount_usb();
 }
 
-/// USB MSC 盘自动挂载(xHCI 枚举稳定后由 tick 调用;disk = vol 8+)。
+/// 登记待挂载卷:仅识别并在 /Volumes 建占位目录,不探测 FS。
+/// 用户首次访问该目录(route 命中 Pending)时才真正挂载。
+pub fn register_pending(disk: usize) {
+    let mount = alloc::format!("/Volumes/disk{}", disk);
+    {
+        let volumes = VOLUMES.lock();
+        if volumes.iter().any(|e| e.disk == disk || e.mount == mount) {
+            return;
+        }
+    }
+    let _ = ensure_root_dir(VOLUMES_MOUNT);
+    if ensure_root_dir(&mount).is_err() {
+        return;
+    }
+    VOLUMES.lock().push(VolumeEntry {
+        disk,
+        mount,
+        kind: VolumeKind::Pending,
+    });
+    let mut msg = alloc::format!("[volumes] usb disk{} recognized (lazy mount)", disk);
+    msg.push('\n');
+    crate::idt::serial_line(&msg);
+}
+
+/// USB MSC 盘识别(xHCI 枚举稳定后由 tick 调用;disk = vol 8+)。
+/// 只登记 Pending,不真正挂载。
 pub fn automount_usb() {
     for i in 0..crate::xhci::usb_disk_count() {
-        let disk = crate::xhci::USB_VOL_BASE + i;
-        match mount(disk) {
-            Ok(()) => {
-                let mut msg = alloc::format!(
-                    "[volumes] auto-mounted usb disk{} -> /Volumes/disk{}",
-                    disk, disk
-                );
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
-            }
-            Err(_) => {
-                let mut msg = alloc::format!("[volumes] usb disk{} has no mountable FS", disk);
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
-            }
-        }
+        register_pending(crate::xhci::USB_VOL_BASE + i);
     }
 }

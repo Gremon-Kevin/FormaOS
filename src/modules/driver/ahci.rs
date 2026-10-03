@@ -41,7 +41,62 @@ const CMD_CR: u32 = 1 << 15;
 const SATA_SIG: u32 = 0x0000_0101;
 /// 根卷的分区起始偏移已移交 redoxfs_disk 层(FormaDisk.lba_base):
 /// AHCI 驱动现在面向整盘(LBA=0 起),多盘靠 disk 索引选择端口。
-pub const ROOT_PARTITION_LBA: u64 = 1024;
+/// 系统盘为 GPT:boot 后 parse_root_gpt() 从分区表解析真实起始 LBA;
+/// 无 GPT 的旧镜像沿用历史约定 1024。
+static ROOT_PARTITION_LBA: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1024);
+
+pub fn root_partition_lba() -> u64 {
+    ROOT_PARTITION_LBA.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 解析系统盘(盘 0)的 GPT:LBA1 "EFI PART" 头 → 首个非空分区项起始
+/// LBA。我们不用 MBR(系统盘无保护 MBR,LBA0 留空);无表/解析失败
+/// 保持 1024 历史约定。须在 AHCI init 完成后调用(read_sectors 走
+/// 轮询路径,不持 AHCI 锁)。
+pub fn parse_root_gpt() {
+    use core::sync::atomic::Ordering;
+    let mut hdr = [0u8; 512];
+    if read_sectors(0, 1, 1, &mut hdr).is_err() {
+        return;
+    }
+    if &hdr[0..8] != b"EFI PART" {
+        return;
+    }
+    let pe_lba = u64::from_le_bytes([
+        hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
+    ]);
+    let count = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]) as usize;
+    let esz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]) as usize;
+    if pe_lba == 0 || esz < 128 || count == 0 || esz * count > 512 * 32 {
+        return;
+    }
+    let sectors = esz * count / 512 + 1;
+    let mut ents = alloc::vec![0u8; sectors * 512];
+    if read_sectors(0, pe_lba, sectors as u8, &mut ents).is_err() {
+        return;
+    }
+    for i in 0..count {
+        let off = i * esz;
+        if ents[off..off + 16].iter().any(|&b| b != 0) {
+            let first = u64::from_le_bytes([
+                ents[off + 32],
+                ents[off + 33],
+                ents[off + 34],
+                ents[off + 35],
+                ents[off + 36],
+                ents[off + 37],
+                ents[off + 38],
+                ents[off + 39],
+            ]);
+            if first > 0 {
+                ROOT_PARTITION_LBA.store(first, Ordering::Release);
+                crate::idt::serial_hex_line("[GPT] root partition lba=", first);
+            }
+            return;
+        }
+    }
+}
 /// 多盘上限(q35 ich9-ahci 6 端口,测试场景根盘+数据盘足够)。
 const MAX_AHCI_DISKS: usize = 4;
 const PCI_COMMAND: u8 = 0x04;

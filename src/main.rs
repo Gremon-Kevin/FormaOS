@@ -234,6 +234,7 @@ extern "C" fn ahci_boot_worker() {
             Ok(()) => {
                 println!("OK");
                 idt::serial_line("[WORKER] AHCI ready");
+                ahci::parse_root_gpt();
                 driver::driver_set_state(
                     driver::driver_register(b"ahci", driver::DeviceClass::Block),
                     driver::DriverState::Ready,

@@ -384,8 +384,77 @@ function main() {
     if (data.length > DISK_BYTES - ROOT_LBA * SECTOR) fail('RedoxFS root partition exceeds disk capacity');
     const fd = fs.openSync(output, 'r+');
     fs.writeSync(fd, data, 0, data.length, ROOT_LBA * SECTOR);
+    writeGpt(fd, DISK_BYTES / SECTOR, ROOT_LBA, partitionBytes / SECTOR);
     fs.closeSync(fd);
-    console.log(`==> RedoxFS root written at LBA ${ROOT_LBA}: ${output}`);
+    console.log(`==> RedoxFS root written at LBA ${ROOT_LBA} (GPT): ${output}`);
+}
+
+// ---- GPT(保护 MBR + 主头 + 分区项 + 备份头)----------------------------
+// 内核 ahci::parse_root_gpt() 从该表解析根分区起始 LBA;不再依赖硬编码。
+// CRC32(多项式 0xEDB88320,标准 zlib 表)。
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+function crc32(buf) {
+    let c = 0xffffffff;
+    for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+}
+// GUID 混合端序编码(前 3 字段小端,后 2 大端)
+function guidBytes(str) {
+    const p = str.split('-');
+    const le = (h) => Buffer.from(h.match(/../g).reverse().join(''), 'hex');
+    return Buffer.concat([
+        le(p[0]), le(p[1]), le(p[2]),
+        Buffer.from(p[3] + p[4], 'hex'),
+    ]);
+}
+const GPT_BASIC_DATA = guidBytes('EBD0A0A2-B9E5-4433-87C0-68B6B72699C7');
+
+function writeGpt(fd, diskSectors, rootLba, partitionSectors) {
+    const SECT = SECTOR;
+    const entrySectors = 32; // 128 项 × 128B
+    // LBA 0 留空:我们不用 MBR(无保护 MBR),纯 GPT。
+    // —— 主头(LBA 1)——
+    const hdr = Buffer.alloc(SECT);
+    hdr.write('EFI PART', 0, 'ascii');
+    hdr.writeUInt32LE(0x00010000, 8); // revision 1.0
+    hdr.writeUInt32LE(92, 12); // header size
+    hdr.writeUInt32LE(0, 16); // CRC 占位
+    hdr.writeUInt32LE(0, 20); // reserved
+    hdr.writeBigUInt64LE(1n, 24); // current LBA
+    hdr.writeBigUInt64LE(BigInt(diskSectors - 1), 32); // backup LBA
+    hdr.writeBigUInt64LE(BigInt(2 + entrySectors), 40); // first usable
+    hdr.writeBigUInt64LE(BigInt(diskSectors - 1 - entrySectors), 48); // last usable
+    crypto.randomFillSync(hdr.subarray(56, 72)); // disk GUID
+    hdr.writeBigUInt64LE(2n, 72); // partition entries LBA
+    hdr.writeUInt32LE(128, 80); // entry count
+    hdr.writeUInt32LE(128, 84); // entry size
+    // —— 分区项(LBA 2..)——
+    const ents = Buffer.alloc(entrySectors * SECT);
+    GPT_BASIC_DATA.copy(ents, 0);
+    crypto.randomFillSync(ents.subarray(16, 32)); // unique GUID
+    ents.writeBigUInt64LE(BigInt(rootLba), 32); // first LBA
+    ents.writeBigUInt64LE(BigInt(rootLba + partitionSectors - 1), 40); // last LBA
+    ents.writeBigUInt64LE(0n, 48); // attributes
+    ents.write('F.o.r.m.a.O.S', 56, 'utf16le'); // name
+    hdr.writeUInt32LE(crc32(ents), 88);
+    hdr.writeUInt32LE(crc32(hdr.subarray(0, 92)), 16);
+    // —— 备份头(最后 LBA)+ 备份项 ——
+    const bhdr = Buffer.from(hdr);
+    bhdr.writeBigUInt64LE(BigInt(diskSectors - 1), 24);
+    bhdr.writeBigUInt64LE(1n, 32);
+    bhdr.writeBigUInt64LE(crc32(bhdr.subarray(0, 92)), 16);
+    fs.writeSync(fd, hdr, 0, SECT, 1 * SECT);
+    fs.writeSync(fd, ents, 0, ents.length, 2 * SECT);
+    fs.writeSync(fd, bhdr, 0, SECT, (diskSectors - 1) * SECT);
+    fs.writeSync(fd, ents, 0, ents.length, (diskSectors - 1 - entrySectors) * SECT);
 }
 
 try {
