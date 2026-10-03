@@ -386,7 +386,9 @@ fn find_hba() -> Option<PciDevice> {
 }
 
 fn find_msi(device: PciDevice) -> Option<u8> {
-    if pci_read(device.bus, device.dev, device.fun, PCI_STATUS) & PCI_STATUS_CAP_LIST == 0 {
+    // PCI_STATUS(0x06)非 4 对齐:pci_read dword 取整到 0x04,CAP_LIST(bit4)
+    // 落在返回值 bit20——按 bit4 测恒为假,MSI 从未启用(一直 INTx 兜底)。
+    if pci_read(device.bus, device.dev, device.fun, PCI_STATUS) & (PCI_STATUS_CAP_LIST << 16) == 0 {
         return None;
     }
     let mut offset = (pci_read(device.bus, device.dev, device.fun, PCI_CAPABILITY_LIST) & 0xFF) as u8;

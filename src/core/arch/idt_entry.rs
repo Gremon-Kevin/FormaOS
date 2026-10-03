@@ -59,6 +59,10 @@ core::arch::global_asm!(
     "irq_ahci_msi_stub:",
     "    push 67",
     "    jmp trap_common",
+    ".global irq_xhci_msi_stub",
+    "irq_xhci_msi_stub:",
+    "    push 68",
+    "    jmp trap_common",
     ".global irq_apic_timer_stub",
     "irq_apic_timer_stub:",
     // AP 的 LAPIC timer / 跨核唤醒 IPI（vector 40）统一走 trap_common：
@@ -185,6 +189,7 @@ extern "C" {
     pub(super) fn irq_msix_stub2();
     pub(super) fn irq_msix_stub3();
     pub(super) fn irq_ahci_msi_stub();
+    pub(super) fn irq_xhci_msi_stub();
     pub(super) fn irq_apic_timer_stub();
     pub(super) fn syscall_entry();
 }
@@ -294,6 +299,13 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         }
         67 => {
             crate::ahci::handle_interrupt();
+            crate::apic::eoi();
+        }
+        68 => {
+            // xHCI MSI:事件环完成/端口变更事件(带 MSI 的控制器;无 MSI 时
+            // 仍由 tick 轮询兜底)。try_lock——持锁者(ep_xfer/cmd_wait)在
+            // 自旋内联取事件,会自服务;中断上下文不可自旋等锁。
+            crate::xhci::handle_interrupt();
             crate::apic::eoi();
         }
         0x80 => {

@@ -2,7 +2,7 @@
 //
 // 设计(spec volumes-usb §2.2):
 //   PCI 枚举 qemu-xhci(1b36:000d) → MMIO(BAR0) → 复位 → DCBAA/命令环/事件环
-//   → 轮询事件环(无 MSI,worker 每 tick drain)→ 端口扫描(CSC)→
+//   → MSI-X 入口 0(退化 MSI,再退化 tick 轮询)驱动事件环 → 端口扫描(CSC)→
 //   Enable Slot → Address Device → GET_DESCRIPTOR → 设备登记到 devmgr 表。
 //
 // 风格与 ahci.rs 一致:裸 volatile MMIO,命令同步提交+有界自旋等待完成,
@@ -87,9 +87,89 @@ fn find_xhci() -> Option<PciDevice> {
 }
 
 // -----------------------------------------------------------------------
-// 寄存器布局(xHCI spec 1.x;所有偏移相对 BAR0)
+// PCI MSI/MSI-X 配置(消息地址=LAPIC 基址|目标 apic,数据=向量 68,边沿触发)
+// 与 ahci.rs 的 MSI 同款;MSI-X 仅编程入口 0(多中断器向量留待 USB3/SMP)。
+// 返回 true = 已启用消息中断;false = 控制器无该能力,保持 tick 轮询兜底。
 // -----------------------------------------------------------------------
 
+unsafe fn pci_cap_offset(bus: u8, dev: u8, fun: u8, want: u8) -> Option<u8> {
+    // PCI_STATUS 在 0x06,非 4 对齐——pci_read 按 dword 取整到 0x04,
+    // 整个 STATUS 位于 dword 高半段:CAP_LIST(bit4)在返回值的 bit20。
+    // 曾按 bit4 测 → 恒判无 cap(AHCI find_msi 同款 bug,MSI 从未启用)。
+    let cmd_status = pci_read(bus, dev, fun, 0x04);
+    if cmd_status & (0x10 << 16) == 0 {
+        return None; // CAP_LIST 未置位
+    }
+    let mut offset = (pci_read(bus, dev, fun, 0x34) & 0xFF) as u8;
+    for _ in 0..48 {
+        if offset < 0x40 || offset & 3 != 0 {
+            return None;
+        }
+        let cap = pci_read(bus, dev, fun, offset);
+        if (cap & 0xFF) as u8 == want {
+            return Some(offset);
+        }
+        offset = ((cap >> 8) & 0xFF) as u8;
+        if offset == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// 编程并启用 MSI-X 入口 0。表必须在 BAR0(qemu-xhci 与多数真卡如此;
+/// 其余 BIR 暂不支持 → 返回 false 走轮询兜底)。
+unsafe fn enable_msix0(bus: u8, dev: u8, fun: u8, mmio: *mut u8) -> bool {
+    let Some(off) = pci_cap_offset(bus, dev, fun, PCI_CAP_ID_MSIX) else {
+        return false;
+    };
+    let cap = pci_read(bus, dev, fun, off);
+    let ctl = (cap >> 16) as u16;
+    let table_size = (ctl & 0x7FF) as u32 + 1;
+    if table_size == 0 {
+        return false;
+    }
+    let tbl = pci_read(bus, dev, fun, off + 4);
+    let bir = tbl >> 29;
+    if bir != 0 {
+        return false; // 表不在 BAR0
+    }
+    let table_off = (tbl & 0x1F_FFF8) as usize;
+    let apic_id = crate::apic::lapic_id() as u32;
+    // 入口 0:地址 / 高地址 / 数据 / 控制(去 mask)
+    let entry = mmio.add(table_off);
+    write32(entry, 0x0, 0xFEE0_0000 | (apic_id << 12));
+    write32(entry, 0x4, 0);
+    write32(entry, 0x8, XHCI_MSI_VECTOR as u32);
+    write32(entry, 0xC, 0);
+    // MSIX Enable(bit15),保持 Function Mask(bit14)为 0
+    pci_write(bus, dev, fun, off, cap | (0x8000u32 << 16));
+    true
+}
+
+unsafe fn enable_msi(bus: u8, dev: u8, fun: u8) -> bool {
+    let Some(off) = pci_cap_offset(bus, dev, fun, PCI_CAP_ID_MSI) else {
+        return false;
+    };
+    let cap = pci_read(bus, dev, fun, off);
+    let control = (cap >> 16) as u16;
+    let is_64bit = control & (1 << 7) != 0;
+    let apic_id = crate::apic::lapic_id() as u32;
+    let address = 0xFEE0_0000u32 | (apic_id << 12);
+    pci_write(bus, dev, fun, off.wrapping_add(4), address);
+    if is_64bit {
+        pci_write(bus, dev, fun, off.wrapping_add(8), 0);
+    }
+    let data_offset = if is_64bit { off.wrapping_add(12) } else { off.wrapping_add(8) };
+    let old_data = pci_read(bus, dev, fun, data_offset);
+    pci_write(bus, dev, fun, data_offset, (old_data & !0xFFFF) | XHCI_MSI_VECTOR as u32);
+    pci_write(bus, dev, fun, off, cap | (1 << 16));
+    true
+}
+
+// -----------------------------------------------------------------------
+// 寄存器布局(xHCI spec 1.x;所有偏移相对 BAR0)
+// -----------------------------------------------------------------------
 // Capability registers
 const RC_CAPLENGTH: usize = 0x00; // u8: operational regs offset
 const RC_HCSPARAMS1: usize = 0x04; // MaxPorts[7:0] MaxIntrs[15:8] MaxSlots[31:27]
@@ -123,6 +203,9 @@ const PS_PRC_SET: u32 = 1 << 4; // Port Reset(写)
 const CMD_RS: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
 const CMD_INTE: u32 = 1 << 2;
+const XHCI_MSI_VECTOR: u8 = 68;
+const PCI_CAP_ID_MSI: u8 = 0x05;
+const PCI_CAP_ID_MSIX: u8 = 0x11;
 const STS_HCH: u32 = 1 << 0;
 const STS_CNR: u32 = 1 << 11;
 
@@ -1309,8 +1392,21 @@ pub fn init() -> Result<(), ()> {
         write64(int0, 0x10, erst as u64); // ERSTBA(写 ERSTSZ 后)
         write64(int0, 0x18, evt_ring as u64); // ERDP
 
-        // 启动
-        write32(oper, OP_USBCMD, CMD_RS);
+        // 消息中断:优先 MSI-X(入口 0),其次 MSI;都不可用保持 tick 轮询
+        let msi_on = if unsafe { enable_msix0(pci.bus, pci.dev, pci.fun, base) } {
+            crate::idt::serial_line("[XHCI] MSI-X entry0 -> vector 68");
+            true
+        } else if unsafe { enable_msi(pci.bus, pci.dev, pci.fun) } {
+            crate::idt::serial_line("[XHCI] MSI -> vector 68");
+            true
+        } else {
+            crate::idt::serial_line("[XHCI] no MSI/MSI-X cap; tick polling fallback");
+            false
+        };
+
+        // 启动(INTE 与 RS 同置:事件完成由 MSI 投递,无 MSI 的控制器
+        // 该位无副作用,tick 轮询照常)
+        write32(oper, OP_USBCMD, CMD_RS | CMD_INTE);
         for _ in 0..5_000_000u32 {
             if read32(oper, OP_USBSTS) & STS_HCH == 0 {
                 break;
@@ -1319,6 +1415,11 @@ pub fn init() -> Result<(), ()> {
         }
         crate::idt::serial_hex_line("[XHCI] usbcmd after start=", read32(oper, OP_USBCMD) as u64);
         crate::idt::serial_hex_line("[XHCI] usbsts=", read32(oper, OP_USBSTS) as u64);
+        // IMAN.IE=1(IP=bit0 写 1 才清,这里不置;IE=bit1)。ERSTBA 已装载
+        // 且 HC 已运行——至此事件完成/端口变更经 MSI 投递到向量 68。
+        if msi_on {
+            write32(int0, 0x00, 1 << 1);
+        }
         crate::idt::serial_hex_line("[XHCI] doorbell off=", ((read32(base, RC_HCCPARAMS1) >> 16) & 0xFFFF) as u64 * 2);
         crate::idt::serial_hex_line("[XHCI] runtime off=", (caplen as u64) + ((read32(base, RC_HCCPARAMS1) & 0xF) as u64) * 32);
         crate::idt::serial_hex_line("[XHCI] pagesize=", read32(oper, OP_PAGESIZE) as u64);
@@ -1366,6 +1467,30 @@ fn doorbell_for(base: *mut u8) -> *mut u8 {
     // 指针而非门铃偏移——曾误用导致门铃写进 cap 块、命令永不执行。
     let dbell = unsafe { read32(base, 0x14) };
     unsafe { base.add(dbell as usize) }
+}
+
+/// MSI/MSI-X 中断入口(向量 68):清 IMAN.IP → drain 事件环。
+/// 中断上下文不可自旋等锁(持有者可能在进程上下文自旋等本中断)——
+/// try_lock 失败直接返回:ep_xfer/cmd_wait 的自旋循环内联消费事件,
+/// 持锁者会自服务。未启用消息中断的控制器本函数永不被投递(tick 兜底)。
+pub fn handle_interrupt() {
+    if XHCI_READY.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    // 投递取证:只记头三次(1/2/4 次进位),证明消息中断真的到达向量 68
+    static MSI_N: AtomicU64 = AtomicU64::new(0);
+    let n = MSI_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n == 2 || n == 4 || n == 64 {
+        crate::idt::serial_hex_line("[XHCI] msi irq #", n);
+    }
+    let Some(mut guard) = XHCI.try_lock() else { return };
+    let Some(c) = guard.as_mut() else { return };
+    unsafe {
+        let int0 = runtime_base(c).add(0x20);
+        // 先清 IP(写 1):drain 期间新事件会重新置位并再发一次 MSI
+        write32(int0, 0x00, read32(int0, 0x00) | 1);
+        drain_events(c);
+    }
 }
 
 /// worker 轮询:端口扫描(CSC 变化→枚举)。
@@ -1437,23 +1562,35 @@ pub fn tick() {
         }
     }
     drop(guard);
-    // 热插拔对账(锁外,涉及卷层 FS 操作):新 MSC 盘登记占位卷,
-    // 已拔盘摘除卷登记 + 占位目录 + 缓存。
-    let n = MSC_DEVS.lock().len();
-    for i in 0..n {
-        let (alive, registered) = {
-            let regs = MSC_DEVS.lock();
-            let Some(m) = regs.get(i) else { continue };
-            (m.alive, m.registered)
-        };
-        let vol = USB_VOL_BASE + i;
-        if alive && !registered {
-            crate::volumes::register_pending(vol);
-            MSC_DEVS.lock().get_mut(i).unwrap().registered = true;
-        } else if !alive && registered {
-            crate::volumes::usb_detached(i);
-            MSC_DEVS.lock().get_mut(i).unwrap().registered = false;
+    // 热插拔对账不在 tick 做:register/摘除含 root 卷 FS 写(建/删占位
+    // 目录),tick 是 IRQ 上下文(IF 关)——撞上持 redoxfs/blkcache 锁的
+    // 线程即自旋冻结全机(曾致 boot 卡死在 init 用户态)。改为快照状态,
+    // 由 devmgr 周期经 SYS_VOL_SCAN → reconcile_volumes 在进程上下文执行。
+}
+
+/// USB 热插拔对账(进程上下文):按 MSC_DEVS 的 alive/registered 快照,
+/// 新盘登记占位卷、拔盘摘除卷登记 + 占位目录 + 缓存。FS 操作全部在
+/// 锁外、devmgr 的进程上下文里进行(SYS_VOL_SCAN;devmgr ~250ms 一轮)。
+pub fn reconcile_volumes() {
+    let mut attach: Vec<usize> = Vec::new();
+    let mut detach: Vec<usize> = Vec::new();
+    {
+        let mut regs = MSC_DEVS.lock();
+        for (i, m) in regs.iter_mut().enumerate() {
+            if m.alive && !m.registered {
+                m.registered = true;
+                attach.push(USB_VOL_BASE + i);
+            } else if !m.alive && m.registered {
+                m.registered = false;
+                detach.push(i);
+            }
         }
+    }
+    for vol in attach {
+        crate::volumes::register_pending(vol);
+    }
+    for i in detach {
+        crate::volumes::usb_detached(i);
     }
 }
 

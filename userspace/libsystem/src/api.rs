@@ -251,6 +251,7 @@ pub const SYS_getenv: c_ulong = crate::forma_abi::SYS_GETENV as c_ulong;
 pub const SYS_vol_mount: c_ulong = crate::forma_abi::SYS_VOL_MOUNT as c_ulong;
 pub const SYS_vol_umount: c_ulong = crate::forma_abi::SYS_VOL_UMOUNT as c_ulong;
 pub const SYS_fs_mkfs: c_ulong = crate::forma_abi::SYS_FS_MKFS as c_ulong;
+pub const SYS_vol_scan: c_ulong = crate::forma_abi::SYS_VOL_SCAN as c_ulong;
 pub const SYS_setenv: c_ulong = crate::forma_abi::SYS_SETENV as c_ulong;
 pub const SYS_unsetenv: c_ulong = crate::forma_abi::SYS_UNSETENV as c_ulong;
 pub const SYS_brk: c_ulong = crate::forma_abi::SYS_BRK as c_ulong;

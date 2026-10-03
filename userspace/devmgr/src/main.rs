@@ -275,16 +275,21 @@ fn load_ondemand(out: &mut [OnDemand; MAX_OND]) -> usize {
     count
 }
 
-/// 控制通道 push：向 sysmgr-ctl 共享帧写入一条 "cmd args" 请求。
-/// 存量修复:此前单槽——同轮两条 on-demand 请求互相覆盖丢失。现与 /sys
-/// io 环同构(head@0/tail@4,buf@16 起 CTL_RING 槽)。
-const CTL_HEADER: usize = 16;
-const CTL_SLOT: usize = 256;
-const CTL_RING: usize = (4096 - CTL_HEADER) / CTL_SLOT;
+/// 控制通知（Phase D）：向 sysmgr 的 "svc:ctl" 请求端口单向 port_send
+/// 一条 "cmd args" 记录。无回复（与旧环形 ctl 的 fire-and-forget 语义一致；
+/// sysmgr 停摆即丢弃，不阻塞驱动路径）。
+fn ns_lookup_cap(name: &[u8]) -> i64 {
+    let mut cap: u32 = 0;
+    let r = unsafe { libsystem::forma_api::forma_ns_lookup(name.as_ptr(), &mut cap) };
+    if r < 0 { -1 } else { cap as i64 }
+}
 
-fn ctl_push(ptr: *mut u8, cmd: &[u8], arg: &[u8]) {
-    if ptr.is_null() {
-        return;
+fn ctl_send(ctl_cap: &mut i64, cmd: &[u8], arg: &[u8]) {
+    if *ctl_cap < 0 {
+        *ctl_cap = ns_lookup_cap(forma_abi::ipc::SVC_NS_CTL);
+        if *ctl_cap < 0 {
+            return;
+        }
     }
     let mut msg = [0u8; 128];
     let mut n = 0usize;
@@ -300,23 +305,16 @@ fn ctl_push(ptr: *mut u8, cmd: &[u8], arg: &[u8]) {
             n += 1;
         }
     }
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
-        if head.wrapping_sub(tail) >= CTL_RING as u32 {
-            // 环满:丢弃(sysmgr 停摆时驱动路径不被阻塞)。
-            return;
-        }
-        let slot = ptr.add(CTL_HEADER + (head as usize % CTL_RING) * CTL_SLOT);
-        core::ptr::write_bytes(slot, 0, CTL_SLOT);
-        core::ptr::copy_nonoverlapping(msg.as_ptr(), slot, 128);
-        core::ptr::write_volatile(ptr as *mut u32, head.wrapping_add(1));
+    let r = unsafe { libsystem::forma_api::forma_port_send(*ctl_cap, msg.as_ptr(), n, core::ptr::null(), 0) };
+    if r < 0 {
+        // 端口失效（sysmgr 重启）：丢弃本次，下次重查。
+        *ctl_cap = -1;
     }
 }
 
 /// 扫描设备表，为缺失用户驱动的设备类请求按需驱动。
 /// 每次先刷新设备表。幂等：若已有用户态同类驱动（kernel=0），不重复请求。
-fn ondemand_scan(nodes: &mut [DeviceNode; MAX_DEVICES], od: &[OnDemand; MAX_OND], od_n: usize, ctl: *mut u8) {
+fn ondemand_scan(nodes: &mut [DeviceNode; MAX_DEVICES], od: &[OnDemand; MAX_OND], od_n: usize, ctl_cap: &mut i64) {
     let _ = enumerate(nodes);
     for i in 0..od_n {
         let class = od[i].class;
@@ -332,40 +330,59 @@ fn ondemand_scan(nodes: &mut [DeviceNode; MAX_DEVICES], od: &[OnDemand; MAX_OND]
         put_str("[devmgr] on-demand request: start ");
         put_name(&od[i].name);
         put_str("\n");
-        ctl_push(ctl, b"start ", &od[i].name[..end]);
+        ctl_send(ctl_cap, b"start ", &od[i].name[..end]);
     }
 }
 
-// ===== /dev io 服务：响应内核 VFS 转发（POSIX 兼容层） =====
-// 程序 open/read/stat/readdir /dev/* 时，内核经 devmgr-io 共享通道把请求
-// 转发到本服务。协议与内核 service_fs.rs 一致：
-//   帧头 [0..4]head [4..8]tail [8..12]done；槽 256B（16 + idx*256）
-//   请求 [0]op [1..129]path [129..137]offset [137..139]len
-//   响应 [139..143]err [143..151]size [151..155]is_dir [155..157]mode
-//         [157..165]ctime [165..173]mtime [173..175]dlen [175..255]data
-const IO_HEADER: usize = 16;
-const IO_SLOT: usize = 256;
-const IO_RING: usize = (4096 - IO_HEADER) / IO_SLOT;
+// ===== /dev io 服务：响应内核 VFS 转发（POSIX 兼容层，Phase D port 化） =====
+// 程序 open/read/stat/readdir /dev/* 时，内核把请求记录发到本服务的
+// 请求端口（发布名 "svc:dev"），caps[0] 携带内核回复端口能力；本服务
+// 处理后经该能力发回响应记录（correlation 原样回带）。
 const IO_DATA_MAX: usize = 80;
 
-fn io_rsp(slot: *mut u8, err: i32, size: u64, is_dir: bool, data: &[u8]) {
+/// 响应帧构造：[RecordHeader(what/correlation 原样)][SvcRspBody]。
+fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &[u8]) -> ([u8; 192], usize) {
     // DAC 语义：目录 0755（other r-x，可穿越搜索）、设备节点 0666
     //（本期设备全开，组位授权下一期）。0444 会在登录用户降权后挡住
     // pts 读写。
     let mode: u16 = if is_dir { 0o755 } else { 0o666 };
+    let hdr = forma_abi::ipc::RecordHeader {
+        magic: forma_abi::ipc::REC_MAGIC,
+        flags: 0,
+        what,
+        _pad: 0,
+        correlation: corr,
+        reply_to: 0,
+        reserved: 0,
+    };
+    let mut d = [0u8; IO_DATA_MAX];
+    let n = data.len().min(IO_DATA_MAX);
+    d[..n].copy_from_slice(&data[..n]);
+    let body = forma_abi::ipc::SvcRspBody {
+        err,
+        size,
+        is_dir: is_dir as u8,
+        mode,
+        ctime: 0,
+        mtime: 0,
+        dlen: n as u32,
+        _pad: 0,
+        data: d,
+    };
+    let mut frame = [0u8; 192];
     unsafe {
-        core::ptr::write_volatile(slot.add(139) as *mut i32, err);
-        core::ptr::write_volatile(slot.add(143) as *mut u64, size);
-        core::ptr::write_volatile(slot.add(151) as *mut u32, is_dir as u32);
-        core::ptr::write_volatile(slot.add(155) as *mut u16, mode);
-        core::ptr::write_volatile(slot.add(157) as *mut u64, 0);
-        core::ptr::write_volatile(slot.add(165) as *mut u64, 0);
-        let n = data.len().min(IO_DATA_MAX);
-        if n > 0 {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), slot.add(175), n);
-        }
-        core::ptr::write_volatile(slot.add(173) as *mut u16, n as u16);
+        core::ptr::copy_nonoverlapping(
+            &hdr as *const forma_abi::ipc::RecordHeader as *const u8,
+            frame.as_mut_ptr(),
+            forma_abi::ipc::REC_HDR_SIZE,
+        );
+        core::ptr::copy_nonoverlapping(
+            &body as *const forma_abi::ipc::SvcRspBody as *const u8,
+            frame.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE),
+            core::mem::size_of::<forma_abi::ipc::SvcRspBody>(),
+        );
     }
+    (frame, forma_abi::ipc::REC_HDR_SIZE + core::mem::size_of::<forma_abi::ipc::SvcRspBody>())
 }
 
 fn find_device<'a>(nodes: &'a [DeviceNode; MAX_DEVICES], name: &[u8]) -> Option<&'a DeviceNode> {
@@ -412,55 +429,123 @@ fn device_line(d: &DeviceNode, out: &mut [u8; 80]) -> usize {
     at
 }
 
-/// 处理 /dev 转发请求（每次刷新设备表，热插拔即时可见）。
-fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
-        if tail == head {
-            return;
+/// Phase Q：把设备表发布进 "dev" namespace（"dev/<名>" → 本解析端口）。
+/// ns_register_named 幂等（无变更不通知），周期调用无副作用。
+fn publish_devices(nodes: &[DeviceNode; MAX_DEVICES], dev_ns: i32, req_fd: i32) {
+    if dev_ns < 0 || req_fd < 0 {
+        return;
+    }
+    for d in nodes.iter() {
+        if d.active == 0 {
+            continue;
         }
-        let slot = ptr.add(IO_HEADER + (tail as usize % IO_RING) * IO_SLOT);
-        let op = *slot.add(0);
-        let mut plen = 0usize;
-        while plen < 128 && *slot.add(1 + plen) != 0 {
-            plen += 1;
-        }
-        let path = core::slice::from_raw_parts(slot.add(1), plen);
-        let _ = enumerate(nodes);
+        let end = d.name.iter().position(|&b| b == 0).unwrap_or(d.name.len());
+        let mut nm = [0u8; 68];
+        nm[..4].copy_from_slice(b"dev/");
+        nm[4..4 + end].copy_from_slice(&d.name[..end]);
+        unsafe { libsystem::forma_api::forma_ns_register_named(dev_ns as i64, nm.as_ptr(), req_fd as i64) };
+    }
+}
 
-        let name = match path.strip_prefix(b"/dev/") {
-            Some(n) if !n.is_empty() => Some(n),
-            _ => None,
-        };
-        match op {
+/// 处理一条 /dev 转发请求（port 版；每次刷新设备表，热插拔即时可见）。
+/// 收一条请求记录（无消息 10ms 返回，保持事件循环粒度），处理后经
+/// caps[0]（内核回复端口能力）发回响应记录。
+fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
+    let mut buf = [0u8; forma_abi::ipc::SVC_REQ_FRAME];
+    let mut rcaps = [0u32; 4];
+    let n = unsafe {
+        libsystem::forma_api::forma_port_recv_timeout(
+            req_fd as i64, buf.as_mut_ptr(), buf.len(), rcaps.as_mut_ptr(), 4, 10,
+        )
+    };
+    if n < forma_abi::ipc::SVC_NATIVE_FRAME as i64 {
+        return; // 无消息或短帧
+    }
+    // 帧长度按动词族判定：DIAL（原生帧 120B）与兼容族（192B）。
+    let what_pre = unsafe { *(buf.as_ptr().add(8) as *const u32) };
+    if what_pre != forma_abi::ipc::SVC_OP_DIAL
+        && n < (forma_abi::ipc::REC_HDR_SIZE + core::mem::size_of::<forma_abi::ipc::SvcReqBody>()) as i64
+    {
+        return; // 兼容族短帧
+    }
+    let (what, corr, path, off) = unsafe {
+        let rh = &*(buf.as_ptr() as *const forma_abi::ipc::RecordHeader);
+        let body = &*(buf.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcReqBody);
+        let end = body.path.iter().position(|&b| b == 0).unwrap_or(forma_abi::ipc::PATH_LEN);
+        (rh.what, rh.correlation, &body.path[..end], body.offset)
+    };
+    let op = what as u8;
+    let _ = enumerate(nodes);
+    // DIAL 响应可携带能力（驱动端口的 fd）；其余臂为空。
+    let mut dial_cap: u32 = 0;
+
+    let name = match path.strip_prefix(b"/dev/") {
+        Some(n) if !n.is_empty() => Some(n),
+        _ => None,
+    };
+    let rsp = match op {
+        x if x == forma_abi::ipc::SVC_OP_DIAL as u8 => { // 原生 DIAL：SvcNativeReq.name=设备名（无路径形状）
+            if n < forma_abi::ipc::SVC_NATIVE_FRAME as i64 {
+                io_rsp_frame(corr, what, 6, 0, false, b"") // EINVAL：短帧
+            } else {
+                let dev_name: &[u8] = unsafe {
+                    let body = &*(buf.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcNativeReq);
+                    let end = body.name.iter().position(|&b| b == 0).unwrap_or(forma_abi::ipc::SVC_NATIVE_FRAME);
+                    &body.name[..end]
+                };
+                let d = find_device(nodes, dev_name);
+                if d.is_some() {
+                    // 驱动/服务已发布 "devdrv/<名>" 端口 → 响应 caps 携带其能力；
+                    // 未发布 → 信息应答（body=设备行，err=0）。
+                    let mut full = [0u8; 72];
+                    full[..7].copy_from_slice(b"devdrv/");
+                    full[7..7 + dev_name.len()].copy_from_slice(dev_name);
+                    let mut dcap: u32 = 0;
+                    let r = unsafe { libsystem::forma_api::forma_ns_lookup(full.as_ptr(), &mut dcap) };
+                    if r >= 0 && dcap != 0 {
+                        dial_cap = dcap;
+                    }
+                    let mut line = [0u8; 80];
+                    let ln = device_line(d.unwrap(), &mut line);
+                    io_rsp_frame(corr, what, 0, ln as u64, false, &line[..ln])
+                } else {
+                    io_rsp_frame(corr, what, 1, 0, false, b"") // ENOENT
+                }
+            }
+        }
             1 => { // exists
                 let ok = if name.is_none() {
                     path == b"/dev"
                 } else {
                     name.unwrap() == b"null" || find_device(nodes, name.unwrap()).is_some()
                 };
-                io_rsp(slot, if ok { 0 } else { 1 }, 0, false, b"");
+                io_rsp_frame(corr, what, if ok { 0 } else { 1 }, 0, false, b"")
             }
             2 | 3 => { // stat / read
                 if path == b"/dev" {
                     if op == 3 {
-                        io_rsp(slot, 5, 0, true, b""); // read dir -> EISDIR
+                        io_rsp_frame(corr, what, 5, 0, true, b"") // read dir -> EISDIR
                     } else {
-                        io_rsp(slot, 0, 0, true, b"");
+                        io_rsp_frame(corr, what, 0, 0, true, b"")
                     }
                 } else if let Some(nm) = name {
                     if nm == b"null" {
-                        io_rsp(slot, 0, 0, false, b"");
+                        io_rsp_frame(corr, what, 0, 0, false, b"")
                     } else if let Some(d) = find_device(nodes, nm) {
                         let mut line = [0u8; 80];
                         let ln = device_line(d, &mut line);
-                        io_rsp(slot, 0, ln as u64, false, &line[..ln]);
+                        // 信息节点一次性内容：offset >= len 即 EOF（内核 fd
+                        // 偏移递增；不判 EOF 会让 std::fs::read/cat 永远读下去）。
+                        if op == 3 && off >= ln as u64 {
+                            io_rsp_frame(corr, what, 0, 0, false, b"")
+                        } else {
+                            io_rsp_frame(corr, what, 0, ln as u64, false, &line[..ln])
+                        }
                     } else {
-                        io_rsp(slot, 1, 0, false, b"");
+                        io_rsp_frame(corr, what, 1, 0, false, b"")
                     }
                 } else {
-                    io_rsp(slot, 4, 0, false, b"");
+                    io_rsp_frame(corr, what, 4, 0, false, b"")
                 }
             }
             4 => { // readdir
@@ -486,42 +571,183 @@ fn io_serve(ptr: *mut u8, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                         list[n2] = b'\n';
                         n2 += 1;
                     }
-                    io_rsp(slot, 0, n2 as u64, true, &list[..n2]);
+                    io_rsp_frame(corr, what, 0, n2 as u64, true, &list[..n2])
                 } else {
-                    io_rsp(slot, 4, 0, false, b"");
+                    io_rsp_frame(corr, what, 4, 0, false, b"")
                 }
             }
             6 => { // open: exists + is_dir merged
                 if path == b"/dev" {
-                    io_rsp(slot, 0, 0, true, b"");
+                    io_rsp_frame(corr, what, 0, 0, true, b"")
                 } else if let Some(nm) = name {
                     if nm == b"null" || find_device(nodes, nm).is_some() {
-                        io_rsp(slot, 0, 0, false, b"");
+                        io_rsp_frame(corr, what, 0, 0, false, b"")
                     } else {
-                        io_rsp(slot, 1, 0, false, b"");
+                        io_rsp_frame(corr, what, 1, 0, false, b"")
                     }
                 } else {
-                    io_rsp(slot, 4, 0, false, b"");
+                    io_rsp_frame(corr, what, 4, 0, false, b"")
                 }
             }
             5 => { // is_dir
-                io_rsp(slot, 0, 0, path == b"/dev", b"");
+                io_rsp_frame(corr, what, 0, 0, path == b"/dev", b"")
             }            7 => { // write:仅 null 伪设备(丢弃);其余 /dev 信息节点不可写
                 let ok = if path == b"/dev" {
                     false
                 } else {
                     name == Some(b"null".as_slice())
                 };
-                io_rsp(slot, if ok { 0 } else { 4 }, 0, false, b"");
+                io_rsp_frame(corr, what, if ok { 0 } else { 4 }, 0, false, b"")
             }
-            _ => io_rsp(slot, 4, 0, false, b""), // EINVAL
+            _ => io_rsp_frame(corr, what, 4, 0, false, b""), // EINVAL
+        };
+        // 响应发送：caps[0] = 内核回复端口能力（用完即关）；
+        // DIAL 响应额外携带驱动端口能力（发送即复制，devmgr 保留己方 fd）。
+        if rcaps[0] != 0 {
+            let (frame, len) = rsp;
+            unsafe {
+                if dial_cap != 0 {
+                    libsystem::forma_api::forma_port_send(rcaps[0] as i64, frame.as_ptr(), len, &dial_cap, 1);
+                    libsystem::forma_api::forma_cap_close(dial_cap as i64);
+                } else {
+                    libsystem::forma_api::forma_port_send(rcaps[0] as i64, frame.as_ptr(), len, core::ptr::null(), 0);
+                }
+                libsystem::forma_api::forma_cap_close(rcaps[0] as i64);
+            }
         }
-        core::ptr::write_volatile(ptr.add(4) as *mut u32, tail.wrapping_add(1));
-        core::ptr::write_volatile(ptr.add(8) as *mut u32, tail.wrapping_add(1));
+}
+
+// ===== 原生查询 CLI（Phase Q：multicall 子命令，直达 svc:dev 记录协议） =====
+fn cli_out(s: &[u8]) {
+    unsafe { libc::write(1, s.as_ptr() as *const libc::c_void, s.len()) };
+}
+fn cli_num(v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    let mut v = v;
+    if v == 0 { i = 19; tmp[19] = b'0'; }
+    while v > 0 { i -= 1; tmp[i] = b'0' + (v % 10) as u8; v /= 10; }
+    cli_out(&tmp[i..]);
+}
+fn cli_nul(s: &[u8]) {
+    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+    cli_out(&s[..end]);
+}
+
+fn cli_main(cmd: &str, arg: Option<&str>) {
+    match cmd {
+        "ls" => {
+            // 原生 roster：NS_LIST_EX 过滤 dev/ 前缀条目
+            let mut entries = [[0u8; 128]; 32];
+            let flat = unsafe { core::mem::transmute::<&mut [[u8; 128]; 32], &mut [u8; 32 * 128]>(&mut entries) };
+            let n = unsafe { libsystem::forma_api::forma_ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
+            for e in entries.iter_mut().take((n as usize).min(32)) {
+                let nm = &e[forma_abi::ipc::NS_LEX_NAME..forma_abi::ipc::NS_LEX_NAME + 64];
+                let end = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
+                if nm[..end].starts_with(b"dev/") {
+                    cli_out(&nm[4..end]); cli_out(b"\n");
+                }
+            }
+        }
+        "dial" => {
+            let Some(name) = arg else { cli_out(b"usage: devmgr dial <device>\n"); return; };
+            // 解析端口：ns_lookup("svc:dev")
+            let mut cap: u32 = 0;
+            let r = unsafe { libsystem::forma_api::forma_ns_lookup(forma_abi::ipc::SVC_NS_DEV.as_ptr(), &mut cap) };
+            if r < 0 { cli_out(b"resolver unreachable\n"); return; }
+            // 原生帧：RecordHeader + SvcNativeReq（无路径形状）
+            let mut frame = [0u8; forma_abi::ipc::SVC_NATIVE_FRAME];
+            let hdr = forma_abi::ipc::RecordHeader {
+                magic: forma_abi::ipc::REC_MAGIC,
+                flags: forma_abi::ipc::REC_FLAG_REPLY,
+                what: forma_abi::ipc::SVC_OP_DIAL,
+                _pad: 0,
+                correlation: 0,
+                reply_to: 0,
+                reserved: 0,
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &hdr as *const forma_abi::ipc::RecordHeader as *const u8,
+                    frame.as_mut_ptr(), forma_abi::ipc::REC_HDR_SIZE);
+                let body = &mut *(frame.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *mut forma_abi::ipc::SvcNativeReq);
+                let n = name.len().min(63);
+                body.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+            }
+            // RPC 往返（内联）：回复端口 + 携带能力发送 + 超时收响应。
+            let reply_fd = unsafe { libsystem::forma_api::forma_port_create(0) };
+            if reply_fd < 0 { cli_out(b"reply port failed\n"); return; }
+            let hdr = {
+                let mut h = forma_abi::ipc::RecordHeader {
+                    magic: forma_abi::ipc::REC_MAGIC,
+                    flags: forma_abi::ipc::REC_FLAG_REPLY,
+                    what: forma_abi::ipc::SVC_OP_DIAL,
+                    _pad: 0,
+                    correlation: 1,
+                    reply_to: 0,
+                    reserved: 0,
+                };
+                // 头 + 原生请求体合一帧
+                let mut f = [0u8; forma_abi::ipc::SVC_NATIVE_FRAME];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        &h as *const forma_abi::ipc::RecordHeader as *const u8,
+                        f.as_mut_ptr(), forma_abi::ipc::REC_HDR_SIZE);
+                    core::ptr::copy_nonoverlapping(
+                        frame[forma_abi::ipc::REC_HDR_SIZE..].as_ptr(),
+                        f.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE),
+                        forma_abi::ipc::SVC_NATIVE_FRAME - forma_abi::ipc::REC_HDR_SIZE);
+                }
+                let _ = &mut h;
+                f
+            };
+            let reply_fd32 = reply_fd as u32;
+            let sr = unsafe { libsystem::forma_api::forma_port_send(cap as i64, hdr.as_ptr(), hdr.len(), &reply_fd32, 1) };
+            if sr < 0 {
+                cli_out(b"dial send failed\n");
+                unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
+                unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+                return;
+            }
+            let mut reply = [0u8; 4096];
+            let mut rcaps = [0u32; 4];
+            let rr = unsafe { libsystem::forma_api::forma_port_recv_timeout(reply_fd, reply.as_mut_ptr(), 4096, rcaps.as_mut_ptr(), 4, 2000) };
+            if rr < 0 {
+                cli_out(b"dial timeout/err r="); cli_num((-rr) as u64); cli_out(b"\n");
+                unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
+                unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+                return;
+            }
+            cli_out(b"dial ok caps0="); cli_num(rcaps[0] as u64);
+            cli_out(b"\n");
+            // 响应体：设备信息行（err=0 时）
+            if (rr as usize) > forma_abi::ipc::REC_HDR_SIZE + 16 {
+                let body = unsafe { &*(reply.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcRspBody) };
+                if body.err == 0 && body.dlen > 0 {
+                    let dn = (body.dlen as usize).min(80);
+                    cli_out(&body.data[..dn]);
+                }
+            }
+            // 归还能力（smoke 测试不持久持有）
+            if rcaps[0] != 0 {
+                unsafe { libsystem::forma_api::forma_cap_close(rcaps[0] as i64) };
+            }
+            unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
+            unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+        }
+        _ => cli_out(b"usage: devmgr <ls|dial <device>>\n"),
     }
 }
 
 fn main() {
+    // multicall（Phase Q）：带子命令 = 原生 CLI，直达 svc:dev 记录协议。
+    // 无参数 = 守护模式（boot 由 sysmgr 拉起）。
+    let mut ai = std::env::args();
+    let _ = ai.next();
+    if let Some(cmd) = ai.next() {
+        cli_main(&cmd, ai.next().as_deref());
+        return;
+    }
     put_str("[devmgr] FormaOS device service manager\n");
 
     let mut nodes = [DeviceNode { name: [0; DEV_NAME_LEN], class: 0, state: 0, kernel: 0, active: 0, slot: 0 }; MAX_DEVICES];
@@ -533,52 +759,43 @@ fn main() {
     // 设备明细仅在内核侧 dmesg 保留;此处只输出汇总行,避免串口刷屏拖慢启动。
     let _ = nodes;
 
-    // 连接 SysMgr 控制通道（按需启动请求）：句柄经固定槽位 2 获取，不按名查找。
-    let ctl: *mut u8 = {
-        let shm = svc_query(2);
-        if shm <= 0 {
-            put_str("[devmgr] ctl query failed\n");
-            core::ptr::null_mut()
+    // /dev 请求端口（Phase D）：创建后经 namespace 发布，内核 VFS 转发
+    // /dev 访问到该端口。ctl（按需启动通知）按需查 "svc:ctl"。
+    let req_fd: i32 = {
+        let fd = unsafe { libsystem::forma_api::forma_port_create(0) };
+        if fd < 0 {
+            put_str("[devmgr] request port create failed err=");
+            put_u64((-fd) as u64);
+            put_str("\n");
+            -1
         } else {
-            let va = dsm_shm_attach(shm as u64);
-            if va <= 0 {
-                put_str("[devmgr] ctl attach failed err=");
-                put_u64((-va) as u64);
+            let ns = unsafe { libsystem::forma_api::forma_ns_create(forma_abi::ipc::SVC_NS_DEV.as_ptr()) };
+            if ns < 0 {
+                put_str("[devmgr] ns create failed err=");
+                put_u64((-ns) as u64);
                 put_str("\n");
-                core::ptr::null_mut()
+                -1
             } else {
-                va as *mut u8
+                let r = unsafe { libsystem::forma_api::forma_ns_register(ns, fd) };
+                if r < 0 {
+                    put_str("[devmgr] ns register failed err=");
+                    put_u64((-r) as u64);
+                    put_str("\n");
+                    -1
+                } else {
+                    put_str("[devmgr] io port ready (svc:dev)\n");
+                    fd as i32
+                }
             }
         }
     };
+    let mut ctl_cap: i64 = -1;
 
-    // /dev io 通道：创建 devmgr-io 共享对象，内核 VFS 转发 /dev 访问到此。
-    let io_ptr: *mut u8 = {
-        let shm = dsm_shm_create(b"devmgr-io\0", 1);
-        if shm <= 0 {
-            put_str("[devmgr] io shm create failed err=");
-            put_u64((-shm) as u64);
-            put_str("\n");
-            core::ptr::null_mut()
-        } else {
-            // 句柄显式上报内核（固定槽位 0，不按名查找）。
-            let r = svc_register(0, shm as u64);
-            if r < 0 {
-                put_str("[devmgr] io svc_register failed err=");
-                put_u64((-r) as u64);
-                put_str("\n");
-            }
-            let va = dsm_shm_attach(shm as u64);
-            if va <= 0 {
-                put_str("[devmgr] io shm attach failed err=");
-                put_u64((-va) as u64);
-                put_str("\n");
-                core::ptr::null_mut()
-            } else {
-                put_str("[devmgr] io channel ready\n");
-                va as *mut u8
-            }
-        }
+    // Phase Q：设备发布 namespace（"dev"）——每台设备一个 "dev/<名>" 条目
+    // 指向本解析端口；原生客户端 ns_lookup("dev/<名>") → DIAL 记录。
+    let dev_ns: i32 = {
+        let ns = unsafe { libsystem::forma_api::forma_ns_create(b"dev\0".as_ptr()) };
+        if ns < 0 { -1 } else { ns as i32 }
     };
 
     // 按需驱动表（services.conf 的 bindclass 条目）。
@@ -596,7 +813,9 @@ fn main() {
     }
 
     // 首次扫描：设备已出现即请求对应驱动。
-    ondemand_scan(&mut nodes, &od, od_n, ctl);
+    ondemand_scan(&mut nodes, &od, od_n, &mut ctl_cap);
+    // Phase Q：首批设备发布进 "dev" namespace。
+    publish_devices(&nodes, dev_ns, req_fd);
 
     // M3 事件循环：轮询事件队列 + 心跳监测 + 按需补拉 + /dev 转发。每 10ms 一轮
     // （响应转发请求的关键：内核 rpc 睡 1 tick(10ms) 后重发，devmgr 需在
@@ -607,15 +826,20 @@ fn main() {
     loop {
         drain_events(&mut pids);
         hb_scan(&mut nodes, &mut pids, &mut hb_stale);
-        if !io_ptr.is_null() {
-            io_serve(io_ptr, &mut nodes);
+        if req_fd >= 0 {
+            io_serve_port(req_fd, &mut nodes);
         }
         rounds += 1;
         if rounds % 25 == 0 {
             // 周期刷新设备表（热插拔后节点数可能变化），并补拉缺失驱动。
-            ondemand_scan(&mut nodes, &od, od_n, ctl);
+            ondemand_scan(&mut nodes, &od, od_n, &mut ctl_cap);
+            publish_devices(&nodes, dev_ns, req_fd);
+            // USB MSC 热插拔对账（进程上下文:含 root 卷 FS 写,tick/IRQ
+            // 禁入——SYS_VOL_SCAN 的调用纪律即本注释）。
+            unsafe { libsystem::forma_api::forma_vol_scan() };
         }
-        let req = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
-        let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
+        // 节拍由 io_serve_port 的 recv_timeout(10ms) 驱动（内核定时睡眠），
+        // 不再叠加 nanosleep——双睡眠曾使响应粒度恶化到 ~20-30ms 且定时器
+        // 堆进出翻倍。
     }
 }

@@ -147,6 +147,18 @@ pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
     crate::volumes::unmount(name).map_or_else(map_fs_error, |_| 0)
 }
 
+/// scan():USB 热插拔对账。devmgr 周期调用(root)。把新插 MSC 盘登记为
+/// 占位卷、拔出的盘摘除卷登记。调用纪律:必须在进程上下文——含 root 卷
+/// FS 写(建/删占位目录),绝不可从 IRQ 上下文跑(曾放在 sched tick 直接
+/// 执行,撞上持 redoxfs/blkcache 锁的线程即 IRQ 内自旋冻结全机)。
+pub(super) fn sys_vol_scan() -> i32 {
+    if let Some(e) = non_zero_or(vol_root_guard()) {
+        return e;
+    }
+    crate::xhci::reconcile_volumes();
+    0
+}
+
 /// mkfs(kind_ptr, disk):格式化数据盘。kind 当前仅 "fat32"。
 pub(super) fn sys_fs_mkfs(disk: u32) -> i32 {
     if let Some(e) = non_zero_or(vol_root_guard()) {

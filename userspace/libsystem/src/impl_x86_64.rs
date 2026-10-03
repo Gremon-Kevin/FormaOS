@@ -3203,6 +3203,12 @@ pub extern "C" fn forma_mkfs(disk: c_uint) -> c_int {
     unsafe { syscall3(SYS_fs_mkfs, disk as u64, 0, 0) as c_int }
 }
 
+/// forma_vol_scan — USB 热插拔对账(devmgr 周期调用,root;进程上下文纪律)。
+#[no_mangle]
+pub extern "C" fn forma_vol_scan() -> c_int {
+    unsafe { syscall3(SYS_vol_scan, 0, 0, 0) as c_int }
+}
+
 /// forma_getenv — 内核环境变量查询(key nul 结尾; 值写入 out, 返回长度)。
 #[no_mangle]
 pub extern "C" fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t {

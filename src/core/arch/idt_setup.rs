@@ -13,7 +13,7 @@ use super::entry::{
     irq0_stub, irq1_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
     irq_apic_timer_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
-    irq_ahci_msi_stub, exc_bp_stub, exc_db_stub, exc_pf_stub, exc_gp_stub,
+    irq_ahci_msi_stub, irq_xhci_msi_stub, exc_bp_stub, exc_db_stub, exc_pf_stub, exc_gp_stub,
 };
 use super::traps::{
     exc_bp, exc_br, exc_db, exc_de, exc_df, exc_gp, exc_nm, exc_nmi, exc_np, exc_of, exc_pf,
@@ -107,6 +107,7 @@ pub fn init() {
         set_handler(65, irq_msix_stub2 as u64, GATE_INT);
         set_handler(66, irq_msix_stub3 as u64, GATE_INT);
         set_handler(67, irq_ahci_msi_stub as u64, GATE_INT);
+        set_handler(68, irq_xhci_msi_stub as u64, GATE_INT);
         // 统一 syscall 入口：仅保留 syscall/sysret 快速路径（LSTAR→syscall_entry），
         // 不再安装 int 0x80 中断门（旁路已移除）。
         load_idt();
