@@ -361,6 +361,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
     driver::kbdout::init();
     // 键盘共享帧：必须 ?PMM 就绪（含高内存）之后分配低地址帧 ?
+    driver::hidmouse::init();
     driver::uartchan::init();
     if vga::enable_framebuffer(unsafe { &*info }) {
         idt::serial_line("[BOOT] GOP console enabled");

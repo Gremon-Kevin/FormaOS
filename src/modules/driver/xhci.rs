@@ -736,8 +736,10 @@ unsafe fn hid_transfer_event(c: &mut XhciController, slot: usize, ep: usize, cc:
             if kind == 1 {
                 let mut reg = HID_DEVS.lock();
                 hid_kbd_report(&mut reg[i], &report);
+            } else if kind == 2 {
+                // usb-tablet 绝对定位:[0]=按钮 [1..2]=X LE16 [3..4]=Y LE16 [5]=dz
+                crate::driver::hidmouse::push_report(&report);
             }
-            // kind 2(鼠标):P5b 接 devmgr 光标设备;先只消费不投递
         }
     }
     // 重新装载 Normal TRB(常驻轮询)
@@ -1071,9 +1073,11 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
         }
         match cfg[i + 1] {
             0x04 if len >= 7 => {
-                // Interface: class=cfg[i+5],protocol=cfg[i+7](len≥9 校验放宽)
+                // Interface: class=cfg[i+5],protocol=cfg[i+7]
+                // QEMU usb-tablet protocol=0(boot 协议只有键盘=1/鼠标=2),
+                // 非 1 的 HID 接口按定位设备处理。
                 if cfg[i + 5] == 3 {
-                    hid_kind = *cfg.get(i + 7).unwrap_or(&1);
+                    hid_kind = if *cfg.get(i + 7).unwrap_or(&0) == 1 { 1 } else { 2 };
                 }
             }
             0x05 if len >= 7 && hid_kind != 0 && in_ep == 0 => {

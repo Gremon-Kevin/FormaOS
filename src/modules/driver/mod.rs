@@ -6,6 +6,7 @@
 use alloc::vec::Vec;
 use crate::sync::spinlock::SpinLock;
 
+pub mod hidmouse;
 pub mod kbdout;
 pub mod uartchan;
 
@@ -29,6 +30,8 @@ pub enum DeviceClass {
     Audio = 6,
     /// 终端（tty/pty，P5 管理）。
     Terminal = 7,
+    /// USB HID 鼠标/定位设备（软件光标数据面，P5b）。
+    Mouse = 8,
 }
 
 /// 驱动/设备生命周期状态（内核 ABI：记录中的 u32 值）。

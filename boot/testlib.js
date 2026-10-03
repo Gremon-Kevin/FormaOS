@@ -221,6 +221,7 @@ class Vm {
       '-device', 'qemu-xhci,id=xhci',
       '-device', 'usb-storage,drive=esp,bus=xhci.0',
       '-device', 'usb-kbd,bus=xhci.0',
+      '-device', 'usb-tablet,bus=xhci.0',
       '-vga', 'std',  // QEMU11: virtio-gpu 不更新 legacy VGA buffer, 用 std 让 pmemsave 可读
       '-m', this.mem,
       '-smp', String(this.smp),
