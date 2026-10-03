@@ -410,6 +410,8 @@ pub fn register_pending(disk: usize) {
         mount,
         kind: VolumeKind::Pending,
     });
+    // 热插拔事件(Added):devmgr/用户态监听者经 sys_dsm_events 可见
+    crate::driver::driver_push_event(0, disk as u32);
     let mut msg = alloc::format!(
         "[volumes] usb disk{} attached (lazy mount; eject before removal)",
         disk
@@ -437,6 +439,8 @@ pub fn usb_detached(disk: usize) {
     if let Some(e) = entry {
         close_volume(e.kind, vol);
         let _ = crate::fs_driver::FsBackend::for_path(&e.mount).rmdir(&e.mount);
+        // 热插拔事件(Removed)
+        crate::driver::driver_push_event(1, vol as u32);
         let mut msg = alloc::format!("[volumes] usb disk{} detached ({} removed)", vol, e.mount);
         msg.push('\n');
         crate::idt::serial_line(&msg);

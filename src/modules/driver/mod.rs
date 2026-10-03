@@ -143,6 +143,14 @@ fn enqueue_locked(t: &mut TableInner, kind: u32, slot: u32, pid: u32) {
     t.ev_tail = next;
 }
 
+/// 内核路径直接推一条设备事件（热插拔:卷登记/摘除等）。kind 语义同
+/// DevEvent:0=Added 1=Removed 2=StateChanged 3=Faulted;slot=盘号/槽位。
+/// 进程上下文调用(卷对账路径本就在 devmgr 的 SYS_VOL_SCAN 上下文)。
+pub fn driver_push_event(kind: u32, slot: u32) {
+    let mut t = TABLE.lock();
+    enqueue_locked(&mut t, kind, slot, 0);
+}
+
 /// 登记一个内核态驱动。`name` 会被截断??23 字节。返回槽位（失败返 ??
 pub fn driver_register(name: &[u8], class: DeviceClass) -> usize {
 /// `usize::MAX`）。通常 ?boot 早期初始化路径调用，也可在运行时调用 ?/// 槽 ??= 第一个空闲槽（活跃槽不压缩、不移动，保持槽位号稳定） ?
