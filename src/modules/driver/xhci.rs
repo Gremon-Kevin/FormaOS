@@ -810,7 +810,20 @@ unsafe fn ep_xfer(
     // NORMAL TRB 不带 DIR 位(bit16 保留——OVMF 也不置;曾置位疑似干扰)
     trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
     ep_push_and_ring(c, slot, epid, &mut trb);
-    for _ in 0..60_000_000u32 {
+    for spin in 0..600_000_000u32 {
+        // 等待期间周期性补踢 HID 中断端点:QEMU xHCI 对无数据 NAK 的中断
+        // 传输挂起 retry,只有门铃能重踢——命令在飞时 tick 可能被跳过,
+        // 此处代踢,防止打字与块 I/O 并发时输入断流。
+        if spin & 0xFF_FFFF == 0xFF_FFFF {
+            let db = doorbell_base(c);
+            let regs = HID_DEVS.lock();
+            for d in regs.iter() {
+                if d.slot != slot {
+                    write32(db, d.slot * 4, d.ep as u32);
+                }
+            }
+        }
+        // (continue 等待本端点事件)
         let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
@@ -1288,7 +1301,10 @@ pub fn tick() {
             crate::volumes::automount_usb();
         }
     }
-    let mut guard = XHCI.lock();
+    // try_lock:锁可能被进程上下文的 MSC 命令持有(自旋等 USB 完成)——
+    // tick 在中断上下文 lock() 会自旋到死(持有者被抢占无法恢复)。
+    // 忙时跳过本轮,命令路径自己 drain 事件。
+    let Some(mut guard) = XHCI.try_lock() else { return };
     let Some(c) = guard.as_mut() else { return };
     unsafe {
         for port in 0..c.max_ports {
@@ -1322,16 +1338,6 @@ pub fn tick() {
             }
         }
         drain_events(c);
-        // HID 中断端点补门铃:QEMU xHCI 对无数据 NAK 的中断传输挂起 retry,
-        // 之后只有门铃能重试;而我们只在收到报表(重试完成)后响门铃——
-        // 按键到来时无人 kick → 输入断流。周期补门铃踢活挂起的 retry。
-        let db = doorbell_base(c);
-        {
-            let regs = HID_DEVS.lock();
-            for d in regs.iter() {
-                write32(db, d.slot * 4, d.ep as u32);
-            }
-        }
     }
 }
 
