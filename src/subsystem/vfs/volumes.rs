@@ -265,6 +265,12 @@ pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     close_volume(kind, disk);
     // 挂载点文件夹随卸载删除(此刻路由已不再命中,无锁重入风险)
     let _ = crate::fs_driver::FsBackend::for_path(&mount).rmdir(&mount);
+    // USB 盘卸载 = 摘登记;清 registered 标志,否则 reconcile 认为已登记
+    // 永不再登记(曾致占位卷卸载后 USB 盘在 /Volumes 永久失踪,卷名空间
+    // 也错位)
+    if disk >= crate::xhci::USB_VOL_BASE {
+        crate::xhci::msc_clear_registered(disk - crate::xhci::USB_VOL_BASE);
+    }
     Ok(())
 }
 

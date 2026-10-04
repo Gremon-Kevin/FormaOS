@@ -1578,6 +1578,13 @@ pub fn tick() {
 /// USB 热插拔对账(进程上下文):按 MSC_DEVS 的 alive/registered 快照,
 /// 新盘登记占位卷、拔盘摘除卷登记 + 占位目录 + 缓存。FS 操作全部在
 /// 锁外、devmgr 的进程上下文里进行(SYS_VOL_SCAN;devmgr ~250ms 一轮)。
+pub fn msc_clear_registered(i: usize) {
+    let mut regs = MSC_DEVS.lock();
+    if let Some(m) = regs.get_mut(i) {
+        m.registered = false;
+    }
+}
+
 pub fn reconcile_volumes() {
     let mut attach: Vec<usize> = Vec::new();
     let mut detach: Vec<usize> = Vec::new();

@@ -317,7 +317,9 @@ fn walk_dir(
         };
         // 组内字节(dir_append_set 保证 EntrySet 不跨簇,这里可连续读)
         let set_bytes = set_len as usize * 32;
-        let mut set = Vec::with_capacity(set_bytes);
+        // 注意:必须 resize 出实际长度——with_capacity 的 len=0,&mut Vec
+        // 强转零长切片,blk_read 静默不读(曾致新建 EntrySet 永远查不到)
+        let mut set = vec![0u8; set_bytes];
         // 防御:若组会跨簇(旧工具写的卷),按链逐扇取——但写路径永不产生
         let contiguous = off_in_cluster + set_bytes as u64 <= v.cluster_bytes();
         if contiguous {
@@ -768,13 +770,17 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
     let mut first = e.first_cluster;
     let mut no_fat = e.no_fat;
     if want_clusters > cur_clusters {
+        // 扩链:位图分配不保证物理连续,一律串 FAT 链并清 NoFatChain——
+        // 曾按连续语义直写未分配簇号,LBA 越界到盘外
         if first < 2 {
-            // 空文件首簇
             first = alloc_cluster(v, &bm)?;
-        } else {
-            extend_chain(v, bm, first, cur_clusters, want_clusters)?;
-            no_fat = false; // 扩展后不再保证连续
+            set_fat_entry(v, first, EOC)?;
         }
+        if want_clusters > 1 {
+            let have = if first < 2 { 0 } else { cur_clusters.max(1) };
+            extend_chain(v, &bm, first, have, want_clusters)?;
+        }
+        no_fat = false;
     }
     // 写数据(沿/按连续寻址)
     let mut done = 0usize;
@@ -802,6 +808,9 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
             coff = 0;
             if no_fat {
                 c += 1;
+                if c >= v.cluster_count + 2 {
+                    return Err(FsError::NoSpace); // 连续写越界防御
+                }
             } else {
                 c = fat_entry(v, c)?;
                 if c == EOC || c < 2 {
