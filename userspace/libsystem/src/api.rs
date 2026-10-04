@@ -254,6 +254,15 @@ pub const SYS_fs_mkfs: c_ulong = crate::forma_abi::SYS_FS_MKFS as c_ulong;
 pub const SYS_vol_scan: c_ulong = crate::forma_abi::SYS_VOL_SCAN as c_ulong;
 pub const SYS_vol_name: c_ulong = crate::forma_abi::SYS_VOL_NAME as c_ulong;
 pub const SYS_pointer_poll: c_ulong = crate::forma_abi::SYS_POINTER_POLL as c_ulong;
+// ---- 用户态驱动框架(UDRV;usbdrv 服务专用) ----
+pub const SYS_udrv_mmio_map: c_ulong = crate::forma_abi::SYS_UDRV_MMIO_MAP as c_ulong;
+pub const SYS_udrv_dma_alloc: c_ulong = crate::forma_abi::SYS_UDRV_DMA_ALLOC as c_ulong;
+pub const SYS_udrv_wait: c_ulong = crate::forma_abi::SYS_UDRV_WAIT as c_ulong;
+pub const SYS_udrv_input_inject: c_ulong = crate::forma_abi::SYS_UDRV_INPUT_INJECT as c_ulong;
+pub const SYS_udrv_blk_register: c_ulong = crate::forma_abi::SYS_UDRV_BLK_REGISTER as c_ulong;
+pub const SYS_udrv_own: c_ulong = crate::forma_abi::SYS_UDRV_OWN as c_ulong;
+pub const SYS_udrv_dev_notify: c_ulong = crate::forma_abi::SYS_UDRV_DEV_NOTIFY as c_ulong;
+pub const SYS_udrv_clr_reg: c_ulong = crate::forma_abi::SYS_UDRV_CLR_REG as c_ulong;
 pub const SYS_setenv: c_ulong = crate::forma_abi::SYS_SETENV as c_ulong;
 pub const SYS_unsetenv: c_ulong = crate::forma_abi::SYS_UNSETENV as c_ulong;
 pub const SYS_brk: c_ulong = crate::forma_abi::SYS_BRK as c_ulong;

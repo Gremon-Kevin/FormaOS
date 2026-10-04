@@ -407,6 +407,41 @@ pub fn map_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool)
     }
 }
 
+/// 映射设备 MMIO 帧到用户空间:同 map_user_frame,但置 PCD(uncached)。
+/// 帧不经 PMM 引用计数(设备内存不参与回收);PTE_SHM 防共享页被 COW 复制。
+pub fn map_user_frame_uc(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
+    if !pd.is_valid()
+        || virt % PAGE_SIZE as u64 != 0
+        || virt < USER_BASE
+        || virt >= USER_MAX
+        || frame & (PAGE_SIZE as u64 - 1) != 0
+    {
+        return false;
+    }
+    unsafe {
+        under_kern_pd(|| {
+            if !range_is_free(pd, virt, 1) {
+                return false;
+            }
+            let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) {
+                Some(table) => table,
+                None => return false,
+            };
+            let pdt = match ensure_table(pdpt, idx(virt, 3), 3) {
+                Some(table) => table,
+                None => return false,
+            };
+            let pt = match ensure_table(pdt, idx(virt, 2), 2) {
+                Some(table) => table,
+                None => return false,
+            };
+            let flags = PTE_USER | PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_NX;
+            *(pt as *mut u64).add(idx(virt, 1)) = frame | flags;
+            true
+        })
+    }
+}
+
 /// Map an existing 2-MiB-aligned physical extent as a writable shared user
 /// huge page. The mapping takes one PMM reference per 4-KiB constituent frame.
 pub fn map_user_huge_frame(pd: &UserPageDir, virt: u64, frame: u64) -> bool {

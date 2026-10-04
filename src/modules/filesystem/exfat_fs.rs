@@ -169,7 +169,7 @@ pub fn volume_close(disk: usize) -> Result<(), FsError> {
 
 pub fn volume_bytes(disk: usize) -> u64 {
     if disk >= crate::xhci::USB_VOL_BASE {
-        crate::xhci::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64 * 512
+        crate::udrv::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64 * 512
     } else {
         crate::ahci::disk_sectors(disk).unwrap_or(0) * 512
     }

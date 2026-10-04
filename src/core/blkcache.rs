@@ -210,7 +210,10 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
     let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
     let ok = if vol >= crate::xhci::USB_VOL_BASE {
-        crate::xhci::usb_read(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
+        let d = vol - crate::xhci::USB_VOL_BASE;
+        // USB 盘全在用户态驱动(usbdrv);未登记 = 设备不在位,快速失败
+        crate::udrv::disk_owned(d)
+            && crate::udrv::blk_request(d, false, lba, sectors as usize, buf).is_ok()
     } else if crate::virtio_blk::present() {
         crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
     } else {
@@ -227,7 +230,13 @@ fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
     let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
     let ok = if vol >= crate::xhci::USB_VOL_BASE {
-        crate::xhci::usb_write(vol - crate::xhci::USB_VOL_BASE, lba, sectors, buf).is_ok()
+        let d = vol - crate::xhci::USB_VOL_BASE;
+        // USB 盘全在用户态驱动(usbdrv);未登记 = 设备不在位,快速失败
+        crate::udrv::disk_owned(d) && {
+            let mut tmp = [0u8; 4096];
+            tmp[..buf.len()].copy_from_slice(buf);
+            crate::udrv::blk_request(d, true, lba, sectors as usize, &mut tmp[..buf.len()]).is_ok()
+        }
     } else if crate::virtio_blk::present() {
         crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
     } else {
@@ -361,9 +370,9 @@ fn volume_block_limit(vol: usize) -> u64 {
         return cached;
     }
     let limit = if vol >= crate::xhci::USB_VOL_BASE {
-        // USB 盘:整盘扇区扣掉 MBR 分区基址(vvfat ESP = MBR+FAT16@63)
+        // USB 盘(用户态驱动):整盘扇区扣掉分区基址;未登记 = 0(不缓存)
         let d = vol - crate::xhci::USB_VOL_BASE;
-        (crate::xhci::usb_sectors(d) as u64 - crate::xhci::usb_base_lba(d)) * 512 / 4096
+        (crate::udrv::usb_sectors(d) as u64 - crate::udrv::usb_base_lba(d)) * 512 / 4096
     } else if vol == 0 {
         // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
         // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
@@ -374,6 +383,11 @@ fn volume_block_limit(vol: usize) -> u64 {
     } else {
         crate::ahci::disk_sectors(vol).unwrap_or(0) * 512 / 4096
     };
+    // 容量 0 不缓存:udrv 盘登记前(驱动枚举中)查询会得到 0,缓存会把
+    // 未就绪态永久毒化(重挂/驱动重启后无法恢复)
+    if limit == 0 {
+        return 0;
+    }
     LIMITS[vol].store(limit, Ordering::Release);
     limit
 }

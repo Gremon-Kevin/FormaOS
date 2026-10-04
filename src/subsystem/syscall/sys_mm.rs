@@ -42,7 +42,7 @@ pub(crate) fn map_log_dump(pid: u64) {
     }
 }
 
-fn find_non_stack_range(proc: &process::Process, pages: usize) -> Option<u64> {
+pub(super) fn find_non_stack_range(proc: &process::Process, pages: usize) -> Option<u64> {
     // demand paging 后 mmap 只登记 VMA、不建叶页表，页表级空闲查找会把
     // 已保留区间误判为空闲。这里改为在"已占用区间"（VMA + 初始栈）的
     // 补集上扫描空洞——占用列表按 base 排序合并后，从随机起点探测。

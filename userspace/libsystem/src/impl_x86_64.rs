@@ -3215,6 +3215,57 @@ pub extern "C" fn forma_pointer_poll() -> c_int {
     unsafe { syscall3(SYS_pointer_poll, 0, 0, 0) as c_int }
 }
 
+// ---- 用户态驱动框架(UDRV;usbdrv 服务专用,root) ----
+
+/// forma_udrv_own — 内核 xhci 控制权移交(驱动重启=设备重置)。
+#[no_mangle]
+pub extern "C" fn forma_udrv_own() -> c_int {
+    unsafe { syscall3(SYS_udrv_own, 0, 0, 0) as c_int }
+}
+
+/// forma_udrv_mmio_map — 映射 xHCI BAR0(UC)进当前进程,返回用户 VA。
+#[no_mangle]
+pub extern "C" fn forma_udrv_mmio_map() -> i64 {
+    unsafe { syscall3(SYS_udrv_mmio_map, 0, 0, 0) }
+}
+
+/// forma_udrv_dma_alloc — 分配一页 <4G DMA 帧,物理地址写 *phys,返回用户 VA。
+#[no_mangle]
+pub extern "C" fn forma_udrv_dma_alloc(pages: c_uint, phys: *mut u64) -> i64 {
+    unsafe { syscall3(SYS_udrv_dma_alloc, pages as u64, phys as u64, 0) }
+}
+
+/// forma_udrv_poll — IRQ 计数提示(驱动轮询循环;低 32 位)。
+#[no_mangle]
+pub extern "C" fn forma_udrv_poll() -> i64 {
+    unsafe { syscall3(SYS_udrv_wait, 0, 0, 0) }
+}
+
+/// forma_udrv_input_inject — HID 解码注入内核输入路径。
+/// kind:1=键盘(原始 Set-1 scancode 字节流) 2=鼠标(8B 绝对报表)。
+#[no_mangle]
+pub extern "C" fn forma_udrv_input_inject(kind: c_uint, ptr: *const u8, len: usize) -> c_int {
+    unsafe { syscall3(SYS_udrv_input_inject, kind as u64, ptr as u64, len as u64) as c_int }
+}
+
+/// forma_udrv_blk_register — 认领 USB 盘槽位(控制页/数据页物理)。
+#[no_mangle]
+pub extern "C" fn forma_udrv_blk_register(slot: c_uint, ctl_phys: u64, data_phys: u64) -> c_int {
+    unsafe { syscall3(SYS_udrv_blk_register, slot as u64, ctl_phys, data_phys) as c_int }
+}
+
+/// forma_udrv_dev_notify — 热插拔通知(上线登记占位卷/下线摘除)。
+#[no_mangle]
+pub extern "C" fn forma_udrv_dev_notify(slot: c_uint, added: c_uint, sectors: u32, base_lba: u64) -> c_int {
+    unsafe { syscall3(SYS_udrv_dev_notify, slot as u64, added as u64, (sectors as u64) << 32 | base_lba as u64) as c_int }
+}
+
+/// forma_udrv_clr_reg — unmount 后重置登记位。
+#[no_mangle]
+pub extern "C" fn forma_udrv_clr_reg(slot: c_uint) -> c_int {
+    unsafe { syscall3(SYS_udrv_clr_reg, slot as u64, 0, 0) as c_int }
+}
+
 /// forma_vol_name — 查询卷挂载点名(不含 /Volumes/ 前缀;返回长度,-1 未登记)。
 #[no_mangle]
 pub extern "C" fn forma_vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int {

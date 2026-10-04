@@ -3,14 +3,15 @@
 // Vectors:
 //   0-14  : CPU exceptions (trap/interrupt gates, ring 0)
 //   32    : IRQ0 — PIT timer → sched::tick() (BSP)
-//   33    : IRQ1 — keyboard
+//   33    : IRQ1 — 保留防御空臂（PS/2 已删;GSI1/IMR 均屏蔽,防毛刺失控）
+//   36    : IRQ4 — COM1 串口输入
 //   40    : AP local LAPIC timer → per-CPU liveness counter
 //
 // In long mode IDT gates are 16 bytes.  Exception handlers print a full
 // register dump before halting.
 
 use super::entry::{
-    irq0_stub, irq1_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
+    irq0_stub, irq33_quiet_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
     irq_apic_timer_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
     irq_ahci_msi_stub, irq_xhci_msi_stub, exc_bp_stub, exc_db_stub, exc_pf_stub, exc_gp_stub,
@@ -97,7 +98,7 @@ pub fn init() {
         set_handler(14, exc_pf as u64, GATE_INT);
         // IRQs
         set_handler(32, irq0_stub as u64, GATE_INT);
-        set_handler(33, irq1_stub as u64, GATE_INT);
+        set_handler(33, irq33_quiet_stub as u64, GATE_INT);
         set_handler(36, irq4_stub as u64, GATE_INT);
         set_handler(40, irq_apic_timer_stub as u64, GATE_INT);
         set_handler(41, irq9_stub as u64, GATE_INT);
@@ -189,8 +190,8 @@ fn remap_pic() {
         io_wait();
         outb(PIC2_DATA, 0x01);
         io_wait();
-        // Unmask timer (IRQ0), keyboard (IRQ1) and COM1 (IRQ4)
-        outb(PIC1_DATA, 0xEC);
+        // Unmask timer (IRQ0) and COM1 (IRQ4); IRQ1(PS/2 键盘) 已随 PS/2 移除屏蔽
+        outb(PIC1_DATA, 0xF6);
         outb(PIC2_DATA, 0xFF);
     }
 }

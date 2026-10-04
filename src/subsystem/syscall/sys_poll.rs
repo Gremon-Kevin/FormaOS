@@ -42,10 +42,7 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
     let mut revents = 0u16;
     match entry.object {
         process::CapObject::Stdin => {
-            if events & POLLIN != 0
-                && (crate::keyboard::pending_scancodes() != 0
-                    || crate::driver::uartchan::pending() != 0)
-            {
+            if events & POLLIN != 0 && crate::driver::uartchan::pending() != 0 {
                 revents |= POLLIN;
             }
         }
@@ -260,7 +257,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             }
             let entry = fd_entry(current_proc_slot(), fd as usize);
             let available = match entry.object {
-                process::CapObject::Stdin => crate::keyboard::pending_scancodes(),
+                process::CapObject::Stdin => crate::driver::uartchan::pending(),
                 process::CapObject::PortRecv(idx) => crate::ipc_port::port_stream_available(idx as u32),
                 process::CapObject::PtyMaster(idx) => crate::pty::pty_master_available(idx as usize),
                 process::CapObject::PtySlave(idx) => crate::pty::pty_slave_available(idx as usize),

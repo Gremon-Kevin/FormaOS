@@ -1,6 +1,6 @@
 // IRQ / syscall entry: unified trap stub
 //
-// All three entries (IRQ0 timer, IRQ1 keyboard, int 0x80 syscall) share one
+// All entries (IRQ0 timer, serial IRQ4, MSI vectors, int 0x80 syscall) share one
 // assembly stub that:
 //   1. pushes a synthetic "int_no" so the Rust handler knows the source,
 //   2. pushes all 15 GPRs (no pusha in long mode) → a full TrapFrame on the
@@ -23,8 +23,8 @@ core::arch::global_asm!(
     "irq0_stub:",
     "    push 32",
     "    jmp trap_common",
-    ".global irq1_stub",
-    "irq1_stub:",
+    ".global irq33_quiet_stub",
+    "irq33_quiet_stub:",
     "    push 33",
     "    jmp trap_common",
     ".global irq4_stub",
@@ -180,7 +180,7 @@ extern "C" {
     pub(super) fn exc_bp_stub();
     pub(super) fn exc_db_stub();
     pub(super) fn irq0_stub();
-    pub(super) fn irq1_stub();
+    pub(super) fn irq33_quiet_stub();
     pub(super) fn irq4_stub();
     pub(super) fn irq9_stub();
     pub(super) fn irq10_stub();
@@ -242,20 +242,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             pic_eoi(0);
         }
         33 => {
-            // OBF 守卫:tick 兜底轮询(tick_drain)可能在 IRQ1 交付前已把
-            // 字节取走,此时 OBF=0,读 0x60 只会得到陈旧垃圾。
-            let st = unsafe { crate::io::inb(0x64) };
-            if st & 1 != 0 {
-                let sc = unsafe { crate::io::inb(0x60) };
-                // 输入链路取证:code 30 = IRQ1 原始 scancode(含 make/break/E0)。
-                crate::flight::trace(30, sc as u64);
-                // 键盘是 devmgr 管理的内核设备(D4):内核解码后直接写 kbdout 环
-                // (keybdmgr 已终结,解码在驱动内完成)。
-                crate::driver::kbdout::feed(sc);
-            }
-            // LAPIC EOI 必不可少:IOAPIC 接管后 IRQ1 经 LAPIC vector 33 交付,
-            // 只 EOI 8259 不清 LAPIC ISR 位 → 同向量后续中断被抑制
-            // (键盘中断间歇全灭,曾致重负载 fork/exec 后丢键)。
+            // IRQ1(PS/2 键盘)已随 PS/2 移除而注销:usb-kbd 是唯一键盘通路
+            // (xHCI HID → kbdout::feed)。IOAPIC 侧 GSI1 同步掩蔽(ioapic.rs)。
+            let _ = f.int_no;
             crate::apic::eoi();
             pic_eoi(1);
         }
@@ -302,10 +291,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::apic::eoi();
         }
         68 => {
-            // xHCI MSI:事件环完成/端口变更事件(带 MSI 的控制器;无 MSI 时
-            // 仍由 tick 轮询兜底)。try_lock——持锁者(ep_xfer/cmd_wait)在
-            // 自旋内联取事件,会自服务;中断上下文不可自旋等锁。
-            crate::xhci::handle_interrupt();
+            // xHCI MSI:USB 驱动全在用户态(usbdrv)——内核仅计数+EOI,
+            // 不碰设备 MMIO;驱动经 SYS_UDRV_POLL 感知中断并自行处理。
+            crate::udrv::on_irq();
             crate::apic::eoi();
         }
         0x80 => {

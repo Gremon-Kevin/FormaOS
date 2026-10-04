@@ -27,13 +27,6 @@ pub const SYS_ARCH_PRCTL: u32 = 662;
 /// [0..8) mem_total_kb [8..16) mem_free_kb [16..24) idle_ticks
 /// [24..32) ctx_switches [32..40) uptime_secs。
 pub const SYS_KSTAT: u32 = 669;
-/// 单进程结构化查询（Phase P，root-only；sysmgr 服务 /proc/<pid> 用）：
-/// (pid, out) → out 记录 [0..32) name [32] state [36..40) ppid
-/// [40..44) pgid [44..48) sid [48..52) tty [52..56) threads [56..60) prio
-/// [60..184) cwd（NUL 结尾路径）。
-pub const SYS_PROC_INFO: u32 = 886;
-/// 单进程环境块拷贝（Phase P，root-only）：(pid, out, out_len) → 字节数。
-pub const SYS_PROC_ENV: u32 = 887;
 pub const SYS_REBOOT_HARD: u32 = 671;
 
 // ---- 进程与线程 ----
@@ -285,10 +278,28 @@ pub const SYS_GETRESGID: u32 = 882;
 pub const SYS_VOL_MOUNT: u32 = 883;   // mount(disk) → /Volumes/diskN 自动命名
 pub const SYS_VOL_UMOUNT: u32 = 884;  // umount(name_ptr) 卸载并冲缓存
 pub const SYS_VOL_NAME: u32 = 885;    // vol_name(disk, buf, max) 查询卷的挂载点名
-pub const SYS_FS_MKFS: u32 = 886;     // mkfs(kind_ptr, disk) 格式化数据盘(FAT32)
-// 886-899 扩展预留（mkfs 经 P2 fatfs format_volume 另行分配）
+pub const SYS_FS_MKFS: u32 = 886;     // mkfs(kind_ptr, disk) 格式化数据盘(FAT32/exFAT)
 pub const SYS_VOL_SCAN: u32 = 887;    // scan() USB 热插拔对账(devmgr 周期调用)
 pub const SYS_POINTER_POLL: u32 = 888; // pointer_poll() 取最新定位报表并渲染指针(devmgr 周期调用)
+/// 单进程结构化查询（root-only；sysmgr 服务 /proc/<pid> 用）：
+/// (pid, out) → out 记录 [0..32) name [32] state [36..40) ppid
+/// [40..44) pgid [44..48) sid [48..52) tty [52..56) threads [56..60) prio
+/// [60..184) cwd（NUL 结尾路径）。
+/// （曾误占 886 与 SYS_FS_MKFS 撞号——内核分派先命中 FS 侧，本臂成死代码）
+pub const SYS_PROC_INFO: u32 = 889;
+/// 单进程环境块拷贝（root-only）：(pid, out, out_len) → 字节数。
+/// （曾误占 887 与 SYS_VOL_SCAN 撞号，同上）
+pub const SYS_PROC_ENV: u32 = 890;
+
+// ---- 用户态驱动框架（UDRV：usbdrv 服务进程专用，root） ----
+pub const SYS_UDRV_MMIO_MAP: u32 = 891;        // mmio_map(bus,dev,len) → 用户 VA(设备 BAR,UC)
+pub const SYS_UDRV_DMA_ALLOC: u32 = 892;       // dma_alloc(size, out_phys*) → 用户 VA(<4G 连续,DMA)
+pub const SYS_UDRV_WAIT: u32 = 893;            // wait(timeout_ms) → 事件位(IRQ/块请求;阻塞)
+pub const SYS_UDRV_INPUT_INJECT: u32 = 894;    // input_inject(kind, ptr, len) → 内核输入路径
+pub const SYS_UDRV_BLK_REGISTER: u32 = 895;    // blk_register(slot,ctl_phys,data_phys) 认领 USB 盘
+pub const SYS_UDRV_OWN: u32 = 896;             // own() 内核 xhci 控制权移交(驱动重启=设备重置)
+pub const SYS_UDRV_DEV_NOTIFY: u32 = 897;      // dev_notify(slot,added,sectors,base_lba) 热插拔
+pub const SYS_UDRV_CLR_REG: u32 = 898;         // clr_reg(slot) 卸载后重置登记位(等价 msc_clear_registered)
 
 // ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;

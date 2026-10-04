@@ -454,7 +454,7 @@ pub use kernel::{
 };
 pub use user::{
     create_user_pd, find_free_user_range, find_random_free_user_range, free_user_pd,
-    lazy_alloc_user_page, map_user_frame, map_user_huge_frame, map_user_pages,
+    lazy_alloc_user_page, map_user_frame, map_user_frame_uc, map_user_huge_frame, map_user_pages,
     map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages,
 };
 pub use swap::{drop_slot, swap_in, swap_out_pass, PTE_SWAPPED};

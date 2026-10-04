@@ -69,6 +69,14 @@ pub mod forma_api {
         pub fn forma_vol_scan() -> c_int;
         pub fn forma_vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int;
         pub fn forma_pointer_poll() -> c_int;
+        pub fn forma_udrv_own() -> c_int;
+        pub fn forma_udrv_mmio_map() -> i64;
+        pub fn forma_udrv_dma_alloc(pages: c_uint, phys: *mut u64) -> i64;
+        pub fn forma_udrv_poll() -> i64;
+        pub fn forma_udrv_input_inject(kind: c_uint, ptr: *const u8, len: usize) -> c_int;
+        pub fn forma_udrv_blk_register(slot: c_uint, ctl_phys: u64, data_phys: u64) -> c_int;
+        pub fn forma_udrv_dev_notify(slot: c_uint, added: c_uint, sectors: u32, base_lba: u64) -> c_int;
+        pub fn forma_udrv_clr_reg(slot: c_uint) -> c_int;
         pub fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int;
         pub fn forma_mmap(len: usize) -> i64;
         pub fn forma_swapout() -> i32;        pub fn forma_port_create(rt_class: c_uint) -> i64;

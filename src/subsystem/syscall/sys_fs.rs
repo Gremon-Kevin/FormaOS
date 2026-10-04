@@ -176,7 +176,9 @@ pub(super) fn sys_vol_scan() -> i32 {
     if let Some(e) = non_zero_or(vol_root_guard()) {
         return e;
     }
-    crate::xhci::reconcile_volumes();
+    // USB 盘全在用户态驱动(usbdrv):卷登记/摘除在本调用(devmgr 进程
+    // 上下文)执行——FS 操作不在 usbdrv 上下文做(死锁规避,见 udrv.rs)
+    crate::udrv::reconcile();
     0
 }
 
@@ -515,78 +517,12 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
 
             // 串口输入优先（调试台 / -serial stdio 直连）：IRQ4 已 push 进 uartchan 环。
             if let Some(b) = crate::driver::uartchan::pop() {
-                
                 if copy_to_user(buf_ptr, &[b]).is_err() {
                     return EFAULT;
                 }
                 return 1;
             }
 
-            if let Some(sc) = crate::keyboard::pop_scancode() {
-                use crate::keyboard::KeyEvent;
-                match crate::keyboard::decode(sc) {
-                    Some(KeyEvent::Char(ch)) => {
-                        
-                        if copy_to_user(buf_ptr, &[ch]).is_err() {
-                            return EFAULT;
-                        }
-                        return 1;
-                    }
-                    Some(KeyEvent::ArrowUp) => {
-                        set_escape_bytes(slot, b"\x1b[A");
-                    }
-                    Some(KeyEvent::ArrowDown) => {
-                        set_escape_bytes(slot, b"\x1b[B");
-                    }
-                    Some(KeyEvent::ArrowRight) => {
-                        set_escape_bytes(slot, b"\x1b[C");
-                    }
-                    Some(KeyEvent::ArrowLeft) => {
-                        set_escape_bytes(slot, b"\x1b[D");
-                    }
-                    Some(KeyEvent::Home) => {
-                        set_escape_bytes(slot, b"\x1b[H");
-                    }
-                    Some(KeyEvent::End) => {
-                        set_escape_bytes(slot, b"\x1b[F");
-                    }
-                    Some(KeyEvent::Delete) => {
-                        set_escape_bytes(slot, b"\x1b[3~");
-                    }
-                    Some(KeyEvent::PageUp) => {
-                        set_escape_bytes(slot, b"\x1b[5~");
-                    }
-                    Some(KeyEvent::PageDown) => {
-                        set_escape_bytes(slot, b"\x1b[6~");
-                    }
-                    Some(KeyEvent::CtrlChar(c)) => {
-                        let code = c - b'a' + 1;
-                        
-                        if copy_to_user(buf_ptr, &[code]).is_err() {
-                            return EFAULT;
-                        }
-                        return 1;
-                    }
-                    _ => {
-                        // Unknown key — drain remaining esc bytes if any.
-                        if let Some(b) = pop_escape_byte(slot) {
-                            
-                            if copy_to_user(buf_ptr, &[b]).is_err() {
-                                return EFAULT;
-                            }
-                            return 1;
-                        }
-                    }
-                }
-                // VT100 sequence: return the first byte immediately.
-                if let Some(b) = pop_escape_byte(slot) {
-                    
-                    if copy_to_user(buf_ptr, &[b]).is_err() {
-                        return EFAULT;
-                    }
-                    return 1;
-                }
-            }
             {
                 let cur_pid = crate::sched::current_pid();
                 // 无数据可读：标记正在 ?stdin 后阻塞，键 ??IRQ 精确唤醒??

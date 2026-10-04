@@ -1,73 +1,8 @@
-// src/keyboard.rs — PS/2 键盘 scancode 解码 + 环形输入缓冲区
+// src/keyboard.rs — Set-1 scancode 解码(PS/2 已删除,USB 键盘经 kbdout::feed 复用)
 //
 // 支持：US QWERTY Set-1 scancode（BIOS 默认）
-// IRQ1 处理器把原始 scancode push 进 RING_BUF，shell 从中 poll。
 
 use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-// -----------------------------------------------------------------------
-// 环形缓冲区（无锁单生产者单消费者）
-// -----------------------------------------------------------------------
-const BUF_SIZE: usize = 64; // 必须是 2 的幂
-
-struct RingBuf {
-    buf: [u8; BUF_SIZE],
-    head: AtomicUsize, // 读指针（consumer）
-    tail: AtomicUsize, // 写指针（producer = IRQ handler）
-}
-
-impl RingBuf {
-    const fn new() -> Self {
-        RingBuf {
-            buf: [0u8; BUF_SIZE],
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-        }
-    }
-
-    /// IRQ 上下文调用，push 一个字节。满则丢弃。
-    fn push(&self, val: u8) {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let next = (tail + 1) & (BUF_SIZE - 1);
-        if next == self.head.load(Ordering::Acquire) {
-            return; // 满，丢弃
-        }
-        // Safety: tail 只由 IRQ（单线程保护模式）写入
-        unsafe {
-            let ptr = self.buf.as_ptr() as *mut u8;
-            ptr.add(tail).write(val);
-        }
-        self.tail.store(next, Ordering::Release);
-    }
-
-    /// 主循环 poll。无数据返回 None。
-    fn pop(&self) -> Option<u8> {
-        let head = self.head.load(Ordering::Relaxed);
-        if head == self.tail.load(Ordering::Acquire) {
-            return None;
-        }
-        let val = unsafe { *self.buf.as_ptr().add(head) };
-        self.head
-            .store((head + 1) & (BUF_SIZE - 1), Ordering::Release);
-        Some(val)
-    }
-}
-
-static RING_BUF: RingBuf = RingBuf::new();
-
-/// 由 IRQ1 处理器调用
-
-/// 由 shell 主循环调用（非阻塞）
-pub fn pop_scancode() -> Option<u8> {
-    RING_BUF.pop()
-}
-
-pub fn pending_scancodes() -> usize {
-    let head = RING_BUF.head.load(Ordering::Acquire);
-    let tail = RING_BUF.tail.load(Ordering::Acquire);
-    (tail + BUF_SIZE - head) & (BUF_SIZE - 1)
-}
 
 // -----------------------------------------------------------------------
 // Scancode Set-1 → ASCII 映射（仅 make codes，忽略 break = sc | 0x80）

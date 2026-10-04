@@ -3,6 +3,7 @@ members = [
         "libdsm",
     "ringstress",
     "devmgr",
+    "usbdrv",
     "drvdemo",
     "fpstress",
     "dsm_list",

@@ -197,7 +197,7 @@ static FAT_VOLUMES: SpinLock<Vec<FatVolume>> = SpinLock::new(Vec::new());
 /// 曾只用 ahci::disk_sectors——USB 卷全为 0,Seek(End)/mkfs 容量全错。
 fn vol_sectors(disk: usize) -> u64 {
     if disk >= crate::xhci::USB_VOL_BASE {
-        crate::xhci::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64
+        crate::udrv::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64
     } else {
         crate::ahci::disk_sectors(disk).unwrap_or(0)
     }
@@ -254,8 +254,8 @@ fn with_fat_fs<R>(
 // -----------------------------------------------------------------------
 
 pub fn mkfs_fat32(disk: usize) -> Result<(), FsError> {
-    let usb_ok =
-        disk >= crate::xhci::USB_VOL_BASE && disk < crate::xhci::USB_VOL_BASE + crate::xhci::usb_disk_count();
+    let usb_ok = disk >= crate::xhci::USB_VOL_BASE
+        && disk < crate::xhci::USB_VOL_BASE + crate::udrv::usb_disk_count();
     if disk == 0
         || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
         || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)

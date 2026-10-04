@@ -168,7 +168,7 @@ mod vfs;
 // ----------------------------------------------------------------
 // ----------------------------------------------------------------
 //  driver/
-//   keyboard    PS/2 键盘驱动（扫描码 ??KeyEvent ??VT100 字节流）
+//   keyboard    Set-1 扫描码解码（USB 键盘经 kbdout::feed 复用;PS/2 已删除）
 //   time        PIT 计时器（100 Hz tick?? CMOS RTC 读 ??
 //  graphics/
 #[path = "modules/driver/ahci.rs"]
@@ -182,6 +182,8 @@ mod virtio_blk;
 mod keyboard;
 #[path = "modules/driver/xhci.rs"]
 mod xhci;
+#[path = "modules/driver/udrv.rs"]
+mod udrv;
 #[path = "modules/driver/time.rs"]
 mod time;
 #[path = "modules/driver/mod.rs"]
@@ -270,8 +272,8 @@ extern "C" fn ahci_boot_worker() {
     }
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
-    // P4:xHCI 主机控制器初始化(P5/P6 在此之上接键鼠/存储)。
-    let _ = crate::xhci::init();
+    // USB 全在用户态驱动(usbdrv 服务):内核不做任何 xHCI 初始化,
+    // 仅在 SYS_UDRV_OWN/MMIO_MAP 时做特权 PCI/MSI 编程。
     sched::kernel_worker_return();
 }
 
@@ -331,7 +333,8 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     // ── 驱动登记（统一设备表，DSM 枚举数据源）─ ??
     driver::driver_set_state(driver::driver_register(b"time", driver::DeviceClass::Timer), driver::DriverState::Ready);
     driver::driver_set_state(driver::driver_register(b"console", driver::DeviceClass::Console), driver::DriverState::Ready);
-    driver::driver_set_state(driver::driver_register(b"ps2kbd", driver::DeviceClass::Keyboard), driver::DriverState::Ready);
+    // 键盘设备不再内核静态登记:USB 全走用户态驱动 usbdrv(DSM 服务),
+    // 由它在枚举完成后向 devmgr 注册并心跳(DSM 统一设备模型)。
     let dt = time::DateTime::read();
     dt.print();
 

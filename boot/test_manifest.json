@@ -130,9 +130,6 @@
             "sh"
         ],
         "bootprobe": [],
-        "kbdprobe": [
-            "sh"
-        ],
         "kbd2": []
     }
 }

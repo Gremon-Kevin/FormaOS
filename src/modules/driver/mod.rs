@@ -189,6 +189,7 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
         5 => DeviceClass::Network,
         6 => DeviceClass::Audio,
         7 => DeviceClass::Terminal,
+        8 => DeviceClass::Mouse, // usbdrv 用户态定位设备(P5b 软件光标数据面)
         _ => return crate::syscall::EINVAL,
     };
     let pid = crate::sched::current_pid();

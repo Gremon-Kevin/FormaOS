@@ -10,6 +10,8 @@ extern "C" {
     fn forma_vol_umount(name: *const libc::c_char) -> c_int;
     fn forma_vol_mount(disk: libc::c_uint) -> c_int;
     fn forma_vol_name(disk: libc::c_uint, buf: *mut libc::c_char, max: usize) -> c_int;
+    // libsystem: SYS_FS_MKFS(886) 封装(kind: b'x'=exFAT,0=FAT32)
+    fn forma_mkfs(disk: libc::c_uint, kind: c_int) -> c_int;
 }
 
 /// mount 后实际挂载点名(顺序默认名可能与 diskN 不同;不可假设)。
@@ -199,7 +201,3 @@ fn exists_dir(path: &str) -> bool {
     r == 0
 }
 
-fn forma_mkfs(disk: u32, kind: c_int) -> c_int {
-    // libsystem-sys 未声明 mkfs(kind 版),走 SYS_FS_MKFS=886(b=kind)
-    unsafe { libc::syscall(886, disk as libc::c_ulong, kind as libc::c_ulong) as c_int }
-}

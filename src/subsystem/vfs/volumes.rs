@@ -145,8 +145,9 @@ fn ensure_root_dir(path: &str) -> Result<(), crate::filesystem::FsError> {
 pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
     // disk 1..ahci_count = AHCI 数据盘;disk ≥ USB_VOL_BASE = USB MSC 盘
+    // (全在用户态驱动 usbdrv 的盘表)
     let usb_ok = disk >= crate::xhci::USB_VOL_BASE
-        && disk - crate::xhci::USB_VOL_BASE < crate::xhci::usb_disk_count();
+        && disk - crate::xhci::USB_VOL_BASE < crate::udrv::usb_disk_count();
     if disk == 0
         || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
         || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)
@@ -269,7 +270,8 @@ pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     // 永不再登记(曾致占位卷卸载后 USB 盘在 /Volumes 永久失踪,卷名空间
     // 也错位)
     if disk >= crate::xhci::USB_VOL_BASE {
-        crate::xhci::msc_clear_registered(disk - crate::xhci::USB_VOL_BASE);
+        let d = disk - crate::xhci::USB_VOL_BASE;
+        crate::udrv::clr_registered(d as u64);
     }
     Ok(())
 }
@@ -456,7 +458,7 @@ pub fn register_pending(disk: usize) {
 /// USB MSC 盘识别(xHCI tick 热插拔对账调用;disk = vol 8+)。
 /// 只登记 Pending,不真正挂载。
 pub fn automount_usb() {
-    for i in 0..crate::xhci::usb_disk_count() {
+    for i in 0..crate::udrv::usb_disk_count() {
         register_pending(crate::xhci::USB_VOL_BASE + i);
     }
 }

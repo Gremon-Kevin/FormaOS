@@ -162,7 +162,6 @@ pub fn init() {
             }
         }
     };
-    do_route(1, 33, false, true);
     // P6-2: BSP 时钟恢复走 PIT（vector 32）：TCG 下 LAPIC one-shot 到期中断
     // 不注入（QEMU TCG 限制），BSP 调度/timer 唤醒必须由 PIT 10ms tick 驱动。
     // AP 仍走 LAPIC one-shot（vector 40）。
@@ -171,17 +170,14 @@ pub fn init() {
     do_route(10, 42, false, true);
     do_route(11, 43, false, true);
 
-    // 3) 键盘(IRQ1)回退到 8259 直连:实测 IOAPIC/LAPIC 路径在长 IF 关窗
-    //    (大进程 exec/exit)下会整段丢边沿(QEMU PS/2 队列溢出),而 8259
-    //    IRR 会锁存边沿、sti 后补交付(延迟但不丢)。屏蔽 IOAPIC GSI1
-    //    防双投递,IMR 放行 IRQ1。
+    // 3) PS/2 键盘(IRQ1)已随 PS/2 移除删除:IOAPIC GSI1 屏蔽,8259 IMR 屏蔽。
     mask_gsi(1);
 
-    // 4) 8259 掩码:放行 IRQ0(PIT) 与 IRQ1(键盘),其余全屏蔽(中断只走 IOAPIC)。
+    // 4) 8259 掩码:仅放行 IRQ0(PIT),其余全屏蔽(中断只走 IOAPIC)。
     {
         use crate::io::{io_wait, outb};
         unsafe {
-            outb(0x21, 0xFC);
+            outb(0x21, 0xFE);
             io_wait();
             outb(0xA1, 0xFF);
         }

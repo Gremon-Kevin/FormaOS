@@ -1,12 +1,12 @@
 // src/modules/driver/kbdout.rs — 键盘驱动数据面(内核态设备)
 //
-// 架构(D4:keybdmgr 终结,键盘=devmgr 管理的普通设备):
-//   IRQ1 → 内核解码(keyboard::decode,带 shift/caps/ctrl/e0 状态)
-//        → 解码字节流写 "kbdout" 共享环(内核创建,devmgr 设备视图)
-//        → tty 直读(布局与旧 keybdmgr 版本一致:head@0 tail@4 cap@8 data@16)
+// 架构(D4:键盘=devmgr 管理的普通设备):
+//   usb-kbd(xHCI HID) → hid_to_ps2 还原 Set-1 扫描码 → feed()
+//   → 内核解码(keyboard::decode,带 shift/caps/ctrl/e0 状态)
+//   → 解码字节流写 "kbdout" 共享环(内核创建,devmgr 设备视图)
+//   → tty 直读(布局与旧 keybdmgr 版本一致:head@0 tail@4 cap@8 data@16)
 //
-// keybdmgr 已删除:键盘是 devmgr 管理的设备(ps2kbd,kernel=1),解码在
-// 内核驱动内完成,不再有独立用户态键盘进程。
+// PS/2(IRQ1/8042/keybdmgr) 已整体删除:usb-kbd 是唯一键盘通路。
 //
 // 布局注:head=消费者(tty)推进,tail=生产者(内核)推进;cap=2048(2 的幂)。
 
@@ -136,33 +136,5 @@ pub fn init() {
     *KBD_FRAME.lock() = frame;
     crate::idt::serial_line("[kbdout] kernel keyboard device ready");
 }
-
-/// 时钟 tick 里的键盘兜底轮询:IRQ1 边沿在长 IF 关窗(大进程 exec/exit)
-/// 可能被吞,8042 输出缓冲挂着字节无人取。此处循环排空全部待读字节
-/// (硬件队列顺序=注入顺序,顺序保序),保证键盘不丢键。
-/// 正常路径 IRQ1 已取走字节,OBF=0,本函数零开销。IRQ1 侧配合:入口先查
-/// OBF,空则直接 EOI 返回,避免与本函数抢字节。
-/// 遥测只进飞行环(code43),严禁串口打印——控制台打印会混入 shell 回显。
-pub fn tick_drain() {
-    const STAT_PORT: u16 = 0x64;
-    const DATA_PORT: u16 = 0x60;
-    unsafe {
-        let status = crate::io::inb(STAT_PORT);
-        if status & 1 == 0 {
-            return; // OBF=0:无待读字节
-        }
-        loop {
-            let st = crate::io::inb(STAT_PORT);
-            if st & 1 == 0 {
-                break;
-            }
-            let sc = crate::io::inb(DATA_PORT);
-            crate::flight::trace(43, sc as u64);
-            if st & 0x20 != 0 {
-                // OBF 字节来自鼠标(aux=1):键盘链路不消费(P5 由 usbmouse 接管)。
-                continue;
-            }
-            feed(sc);
-        }
-    }
-}
+// PS/2 已删除:8042 tick 兜底轮询(tick_drain)随 IRQ1 路径一并移除,
+// usb-kbd(xHCI HID)经 feed() 是唯一键盘通路。
