@@ -101,6 +101,7 @@ fn promote(idx: usize) {
 
 /// 探测卷上文件系统(redoxfs 优先,exFAT,再 FAT32 兜底)。锁外调用。
 fn probe_kind(disk: usize) -> Option<(VolumeKind, Option<alloc::string::String>)> {
+    // USB 设备可以是任何受支持的文件系统:redoxfs/exFAT/FAT32 依次探测
     if crate::redoxfs_fs::volume_open(disk).is_ok() {
         return Some((VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk)));
     }
@@ -144,14 +145,9 @@ fn ensure_root_dir(path: &str) -> Result<(), crate::filesystem::FsError> {
 /// 仅 root(调用层闸)。
 pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
-    // disk 1..ahci_count = AHCI 数据盘;disk ≥ USB_VOL_BASE = USB MSC 盘
-    // (全在用户态驱动 usbdrv 的盘表)
-    let usb_ok = disk >= crate::xhci::USB_VOL_BASE
-        && disk - crate::xhci::USB_VOL_BASE < crate::udrv::usb_disk_count();
-    if disk == 0
-        || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
-        || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)
-    {
+    // disk = 存储注册表统一盘号(0 = 根卷不可再挂;AHCI 数据盘/USB 盘
+    // 按注册顺序编号,一视同仁)
+    if !crate::blkcache::store_valid_data_vol(disk) {
         return Err(FsError::InvalidArg);
     }
     // 已有 Pending 条目(同盘):显式 mount 走原位转正(沿用原挂载点,不建
@@ -269,9 +265,8 @@ pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     // USB 盘卸载 = 摘登记;清 registered 标志,否则 reconcile 认为已登记
     // 永不再登记(曾致占位卷卸载后 USB 盘在 /Volumes 永久失踪,卷名空间
     // 也错位)
-    if disk >= crate::xhci::USB_VOL_BASE {
-        let d = disk - crate::xhci::USB_VOL_BASE;
-        crate::udrv::clr_registered(d as u64);
+    if let Some(slot) = crate::blkcache::store_usb_slot(disk) {
+        crate::xhci::msc_clear_registered(slot);
     }
     Ok(())
 }
@@ -455,18 +450,20 @@ pub fn register_pending(disk: usize) {
     crate::idt::serial_line(&msg);
 }
 
-/// USB MSC 盘识别(xHCI tick 热插拔对账调用;disk = vol 8+)。
-/// 只登记 Pending,不真正挂载。
+/// USB MSC 盘识别(devmgr 周期对账调用)。只登记 Pending,不真正挂载。
 pub fn automount_usb() {
-    for i in 0..crate::udrv::usb_disk_count() {
-        register_pending(crate::xhci::USB_VOL_BASE + i);
+    for i in 0..crate::xhci::usb_disk_count() {
+        if let Some(vol_id) = crate::xhci::usb_vol_id(i) {
+            register_pending(vol_id);
+        }
     }
 }
 
 /// 热拔出:摘除卷登记(Pending 直接删;挂载中先关 FS 实例)、
-/// 删占位目录、丢弃该卷缓存。xHCI tick 锁外调用。
+/// 删占位目录、丢弃该卷缓存。devmgr 对账路径(锁外)调用。
+/// disk = 存储注册表统一盘号。
 pub fn usb_detached(disk: usize) {
-    let vol = crate::xhci::USB_VOL_BASE + disk;
+    let vol = disk;
     let entry = {
         let mut v = VOLUMES.lock();
         v.iter().position(|e| e.disk == vol).map(|i| v.remove(i))

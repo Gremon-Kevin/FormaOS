@@ -176,9 +176,9 @@ pub(super) fn sys_vol_scan() -> i32 {
     if let Some(e) = non_zero_or(vol_root_guard()) {
         return e;
     }
-    // USB 盘全在用户态驱动(usbdrv):卷登记/摘除在本调用(devmgr 进程
-    // 上下文)执行——FS 操作不在 usbdrv 上下文做(死锁规避,见 udrv.rs)
-    crate::udrv::reconcile();
+    // USB MSC 盘与 AHCI 数据盘一视同仁:卷登记/摘除在本调用(devmgr 进程
+    // 上下文)执行——含 root 卷 FS 写,IRQ 上下文禁入。
+    crate::xhci::reconcile_volumes();
     0
 }
 

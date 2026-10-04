@@ -22,7 +22,7 @@ impl FormaDisk {
     pub fn new() -> Self {
         let part_bytes = (crate::ahci::disk_sectors(0)
             .unwrap_or(0)
-            .saturating_sub(crate::ahci::ROOT_PARTITION_LBA))
+            .saturating_sub(crate::ahci::root_partition_lba()))
             * 512;
         let total = part_bytes.saturating_sub(SNAP_LOG_BYTES) / 4096;
         let log_blocks = SNAP_LOG_BYTES / 4096;
@@ -39,12 +39,16 @@ impl FormaDisk {
         self.vol
     }
 
-    /// 本卷对 redoxfs 可见的容量(字节)。数据卷无快照扣减。
+    /// 本卷对 redoxfs 可见的容量(字节)。根卷已扣除分区头与快照日志区;
+    /// 数据卷(AHCI/USB)经存储注册表查容量(统一编号)。
     fn volume_bytes(&self) -> u64 {
-        let disk_bytes = crate::ahci::disk_sectors(self.vol).unwrap_or(0) * 512;
+        if self.vol != 0 {
+            return crate::blkcache::store_sectors(self.vol) * 512;
+        }
+        let disk_bytes = crate::ahci::disk_sectors(0).unwrap_or(0) * 512;
         if self.vol == 0 {
             disk_bytes
-                .saturating_sub(crate::ahci::ROOT_PARTITION_LBA * 512)
+                .saturating_sub(crate::ahci::root_partition_lba() * 512)
                 .saturating_sub(SNAP_LOG_BYTES)
         } else {
             disk_bytes

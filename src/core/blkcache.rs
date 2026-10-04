@@ -204,20 +204,33 @@ pub fn diag_ring_dump() {
     }
 }
 
-/// 物理读(绕过缓存,分区相对块号)。
-/// vol ≥ USB_VOL_BASE 为 USB MSC 盘(整盘,vol-8 = usb disk 序号)。
+/// 物理读(绕过缓存,分区相对块号)。vol = 存储注册表统一盘号。
+/// LBA 偏移:根卷 = 分区头;USB 盘 = MSC 分区基址(base_lba);
+/// AHCI 数据盘为整盘直读(0)。
 fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
-    let ok = if vol >= crate::xhci::USB_VOL_BASE {
-        let d = vol - crate::xhci::USB_VOL_BASE;
-        // USB 盘全在用户态驱动(usbdrv);未登记 = 设备不在位,快速失败
-        crate::udrv::disk_owned(d)
-            && crate::udrv::blk_request(d, false, lba, sectors as usize, buf).is_ok()
-    } else if crate::virtio_blk::present() {
-        crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
-    } else {
-        crate::ahci::read_sectors(vol, lba, sectors, buf).is_ok()
+    let base = match store_kind(vol) {
+        Some(StoreKind::Root) => crate::ahci::root_partition_lba(),
+        Some(StoreKind::Usb) => crate::xhci::usb_base_lba(store_backend(vol).unwrap_or(0)),
+        _ => 0,
+    };
+    let lba = block * 8 + base;
+    let ok = match store_kind(vol) {
+        Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
+            let d = store_backend(vol).unwrap_or(0);
+            if crate::virtio_blk::present() {
+                crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
+            } else {
+                crate::ahci::read_sectors(d, lba, sectors, buf).is_ok()
+            }
+        }
+        Some(StoreKind::Usb) => {
+            // 设备未被驱动认领 = 不在位,快速失败
+            let slot = store_backend(vol).unwrap_or(usize::MAX);
+            slot != usize::MAX
+                && crate::xhci::usb_read(slot, lba, sectors, buf).is_ok()
+        }
+        None => false,
     };
     if !ok {
         phys_fail_diag(false, block, sectors);
@@ -225,22 +238,30 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     ok
 }
 
-/// 物理写(绕过缓存)。
+/// 物理写(绕过缓存)。vol = 存储注册表统一盘号。LBA 偏移同 phys_read。
 fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u8;
-    let lba = block * 8 + if vol == 0 { crate::ahci::root_partition_lba() } else { 0 };
-    let ok = if vol >= crate::xhci::USB_VOL_BASE {
-        let d = vol - crate::xhci::USB_VOL_BASE;
-        // USB 盘全在用户态驱动(usbdrv);未登记 = 设备不在位,快速失败
-        crate::udrv::disk_owned(d) && {
-            let mut tmp = [0u8; 4096];
-            tmp[..buf.len()].copy_from_slice(buf);
-            crate::udrv::blk_request(d, true, lba, sectors as usize, &mut tmp[..buf.len()]).is_ok()
+    let base = match store_kind(vol) {
+        Some(StoreKind::Root) => crate::ahci::root_partition_lba(),
+        Some(StoreKind::Usb) => crate::xhci::usb_base_lba(store_backend(vol).unwrap_or(0)),
+        _ => 0,
+    };
+    let lba = block * 8 + base;
+    let ok = match store_kind(vol) {
+        Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
+            let d = store_backend(vol).unwrap_or(0);
+            if crate::virtio_blk::present() {
+                crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
+            } else {
+                crate::ahci::write_sectors(d, lba, sectors, buf).is_ok()
+            }
         }
-    } else if crate::virtio_blk::present() {
-        crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
-    } else {
-        crate::ahci::write_sectors(vol, lba, sectors, buf).is_ok()
+        Some(StoreKind::Usb) => {
+            let slot = store_backend(vol).unwrap_or(usize::MAX);
+            slot != usize::MAX
+                && crate::xhci::usb_write(slot, lba, sectors, buf).is_ok()
+        }
+        None => false,
     };
     if !ok {
         phys_fail_diag(true, block, sectors);
@@ -279,7 +300,108 @@ fn persist_sb_locked(c: &mut Cache) {
 }
 
 /// 初始化(挂载时调用一次):total = 分区总 4K 块数,log_blocks = 尾部日志区块数。
+// -----------------------------------------------------------------------
+// 存储设备注册表:统一编号,一视同仁。
+// 盘号 = 注册顺序(0 = 根卷,固定首位;AHCI 数据盘随后;USB 盘在
+// usbdrv 登记时动态追加)。任何后端(AHCI/USB/未来的 NVMe/virtio)都
+// 走同一张表,块层/卷层只认盘号,不再有固定分段(旧 USB_VOL_BASE=8 已废)。
+// -----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreKind {
+    Root,
+    Ahci,
+    Usb,
+}
+
+#[derive(Clone, Copy)]
+struct StoreDev {
+    kind: StoreKind,
+    /// 后端索引:Ahci = ahci 盘号;Usb = udrv MSC 槽位。
+    backend: usize,
+    present: bool,
+}
+
+static STORE: SpinLock<Vec<StoreDev>> = SpinLock::new(Vec::new());
+
+/// 登记一块存储设备,返回统一盘号。
+pub fn store_register(kind: StoreKind, backend: usize) -> usize {
+    let mut s = STORE.lock();
+    s.push(StoreDev { kind, backend, present: true });
+    s.len() - 1
+}
+
+pub fn store_kind(id: usize) -> Option<StoreKind> {
+    STORE.lock().get(id).map(|d| d.kind)
+}
+
+/// 后端索引:Ahci = ahci 盘号;Usb = udrv MSC 槽位。
+pub fn store_backend(id: usize) -> Option<usize> {
+    STORE.lock().get(id).map(|d| d.backend)
+}
+
+pub fn store_present(id: usize) -> bool {
+    STORE.lock().get(id).map(|d| d.present).unwrap_or(false)
+}
+
+/// USB 盘号 → udrv MSC 槽位(非 USB 盘 = None)。
+pub fn store_usb_slot(id: usize) -> Option<usize> {
+    match store_kind(id) {
+        Some(StoreKind::Usb) => store_backend(id),
+        _ => None,
+    }
+}
+
+pub fn store_detach(id: usize) {
+    if let Some(d) = STORE.lock().get_mut(id) {
+        d.present = false;
+    }
+}
+
+/// 数据盘合法性(mount/FS 层边界检查):根卷不可再挂;AHCI 数据盘须在
+/// 枚举范围内;USB 盘须已被驱动认领。
+pub fn store_valid_data_vol(id: usize) -> bool {
+    if id == 0 {
+        return false;
+    }
+    match store_kind(id) {
+        Some(StoreKind::Ahci) => {
+            let i = store_backend(id).unwrap_or(0);
+            i >= 1 && i < crate::ahci::disk_count()
+        }
+        Some(StoreKind::Usb) => {
+            let slot = store_backend(id).unwrap_or(usize::MAX);
+            crate::xhci::usb_vol_id(slot).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// 该卷可见的 512B 扇区数(USB 已扣分区基址)。
+pub fn store_sectors(id: usize) -> u64 {
+    match store_kind(id) {
+        Some(StoreKind::Root) => crate::ahci::disk_sectors(0)
+            .unwrap_or(0)
+            .saturating_sub(crate::ahci::root_partition_lba()),
+        Some(StoreKind::Ahci) => crate::ahci::disk_sectors(store_backend(id).unwrap_or(0)).unwrap_or(0),
+        Some(StoreKind::Usb) => {
+            let slot = store_backend(id).unwrap_or(usize::MAX);
+            (crate::xhci::usb_sectors(slot) as u64)
+                .saturating_sub(crate::xhci::usb_base_lba(slot))
+        }
+        None => 0,
+    }
+}
+
 pub fn init(fs_total_blocks: u64, log_blocks: u64) {
+    // 注册表:0 号固定根卷;AHCI 数据盘按枚举序随后。USB 盘由 xHCI
+    // 枚举(configure_msc)动态登记。
+    if STORE.lock().is_empty() {
+        store_register(StoreKind::Root, 0);
+        for i in 1..crate::ahci::disk_count() {
+            store_register(StoreKind::Ahci, i);
+        }
+    }
     let mut c = CACHE.lock();
     if c.slots.is_empty() {
         c.slots.resize_with(CACHE_BLOCKS, || None);
@@ -358,30 +480,36 @@ fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]
 }
 
 /// 卷容量(4K 块):vol 0 = 根卷(init 时登记);数据卷 = 整盘;
-/// vol ≥ USB_VOL_BASE = USB MSC 盘(整盘)。
+/// vol = 存储注册表统一盘号(USB 盘整盘,扇区扣分区基址)。
 /// 越界读会在 AHCI 上产生 5s 级超时并锁存 TFES(端口毒化),必须前置拦截。
 fn volume_block_limit(vol: usize) -> u64 {
     static LIMITS: [AtomicU64; MAX_VOLS] = [const { AtomicU64::new(0) }; MAX_VOLS];
     if vol >= MAX_VOLS {
-        return u64::MAX;
+        // 超出缓存表:按注册表现算(不缓存)
+        return store_sectors(vol) * 512 / 4096;
     }
     let cached = LIMITS[vol].load(Ordering::Acquire);
     if cached != 0 {
         return cached;
     }
-    let limit = if vol >= crate::xhci::USB_VOL_BASE {
-        // USB 盘(用户态驱动):整盘扇区扣掉分区基址;未登记 = 0(不缓存)
-        let d = vol - crate::xhci::USB_VOL_BASE;
-        (crate::udrv::usb_sectors(d) as u64 - crate::udrv::usb_base_lba(d)) * 512 / 4096
-    } else if vol == 0 {
-        // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
-        // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
-        let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
-            .saturating_sub(crate::ahci::root_partition_lba());
-        let part_bytes = secs * 512;
-        part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
-    } else {
-        crate::ahci::disk_sectors(vol).unwrap_or(0) * 512 / 4096
+    let limit = match store_kind(vol) {
+        Some(StoreKind::Usb) => {
+            // USB 盘(内核 MSC 驱动):整盘扇区扣掉分区基址;未登记 = 0(不缓存)
+            let slot = store_backend(vol).unwrap_or(usize::MAX);
+            (crate::xhci::usb_sectors(slot) as u64 - crate::xhci::usb_base_lba(slot)) * 512 / 4096
+        }
+        Some(StoreKind::Root) => {
+            // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
+            // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
+            let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
+                .saturating_sub(crate::ahci::root_partition_lba());
+            let part_bytes = secs * 512;
+            part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
+        }
+        Some(StoreKind::Ahci) => {
+            crate::ahci::disk_sectors(store_backend(vol).unwrap_or(0)).unwrap_or(0) * 512 / 4096
+        }
+        None => 0,
     };
     // 容量 0 不缓存:udrv 盘登记前(驱动枚举中)查询会得到 0,缓存会把
     // 未就绪态永久毒化(重挂/驱动重启后无法恢复)

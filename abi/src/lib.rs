@@ -292,14 +292,11 @@ pub const SYS_PROC_INFO: u32 = 889;
 pub const SYS_PROC_ENV: u32 = 890;
 
 // ---- 用户态驱动框架（UDRV：usbdrv 服务进程专用，root） ----
-pub const SYS_UDRV_MMIO_MAP: u32 = 891;        // mmio_map(bus,dev,len) → 用户 VA(设备 BAR,UC)
-pub const SYS_UDRV_DMA_ALLOC: u32 = 892;       // dma_alloc(size, out_phys*) → 用户 VA(<4G 连续,DMA)
-pub const SYS_UDRV_WAIT: u32 = 893;            // wait(timeout_ms) → 事件位(IRQ/块请求;阻塞)
+// 891/893/895-898 预留(原 UDRV 块请求/传输协议已随 MSC 类驱动内核态化移除;
+// USB 盘与 AHCI 同层,块层直连,见 blkcache 存储注册表)
+pub const SYS_UDRV_HID_READ: u32 = 892;        // hid_read(kind*, buf*) → 原始 HID 报表弹出
 pub const SYS_UDRV_INPUT_INJECT: u32 = 894;    // input_inject(kind, ptr, len) → 内核输入路径
-pub const SYS_UDRV_BLK_REGISTER: u32 = 895;    // blk_register(slot,ctl_phys,data_phys) 认领 USB 盘
-pub const SYS_UDRV_OWN: u32 = 896;             // own() 内核 xhci 控制权移交(驱动重启=设备重置)
-pub const SYS_UDRV_DEV_NOTIFY: u32 = 897;      // dev_notify(slot,added,sectors,base_lba) 热插拔
-pub const SYS_UDRV_CLR_REG: u32 = 898;         // clr_reg(slot) 卸载后重置登记位(等价 msc_clear_registered)
+pub const SYS_UDRV_DBG_PRINT: u32 = 899;       // dbg_print(ptr,len) 驱动调试串口(临时;root only)
 
 // ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;

@@ -1,60 +1,26 @@
-// usbdrv — 用户态 USB 驱动服务(xHCI)
+// usbdrv — 用户态 USB 外设类驱动服务(HID 键盘/鼠标;DSM,受 devmgr 管理)
 //
-// 启动序:forma_udrv_own()(内核移交控制权,驱动重启=设备重置)
-//   → forma_udrv_mmio_map()(BAR0 UC 映射;PCI MEM/BUSMASTER/MSI 编程在内核侧)
-//   → xhci::init(base)(复位控制器、建 DCBAA/命令环/事件环/ERST)
-//   → 端口扫描枚举:HID(键/鼠)→ INPUT_INJECT;MSC → READ CAPACITY →
-//     BLK_REGISTER(ctl/data 两页 DMA)+ DEV_NOTIFY(上线)→ devmgr 挂载 /Volumes
-//   → 主循环:POLL(IRQ 计数)→ 事件环排空 → 块请求服务 → 端口扫描 → 5ms 睡眠
-//
-// 块协议见内核 modules/driver/udrv.rs 头注(控制页+数据页,<4G DMA)。
-// 限制:MMIO 页无 PTE_SHM——本服务不得 fork(单例驱动服务)。
+// 分层契约(真机导向):xHCI 控制器 + MSC 大容量存储类驱动在内核(块层
+// 直连,与 AHCI 同层);本服务只处理 USB 外设类:
+//   HID — SYS_UDRV_HID_READ 取原始中断端点报表 → 解码(Set-1 差分)→
+//         SYS_UDRV_INPUT_INJECT 注入内核输入路径
+//   DSM — 键盘/鼠标上线时 forma_driver_register,主循环心跳,设备表
+//         devmgr 可见
+// 存储设备的登记/挂载与 AHCI 完全一致(存储注册表统一编号),不经本服务。
 
 #![allow(dead_code, static_mut_refs, unused_variables, unused_imports)]
 
 extern crate alloc;
 
 mod kapi;
-mod xhci;
 
-// 内核 API 垫片:移植的 xhci.rs 原样引用 crate::pmm/vmm/idt/time/driver/sync/flight
-mod pmm { pub use crate::kapi::pmm::*; }
-mod vmm { pub use crate::kapi::vmm::*; }
-mod idt { pub use crate::kapi::idt::*; }
-mod time { pub use crate::kapi::time::*; }
-mod flight { pub use crate::kapi::flight::*; }
-mod sync { pub use crate::kapi::sync::*; }
-mod io { pub use crate::kapi::io::*; }
-mod apic { pub fn lapic_id() -> u32 { 0 } } // PCI/MSI 死代码路径的占位
-mod driver {
-    pub mod kbdout { pub use crate::kapi::driver::kbdout::*; }
-    pub mod hidmouse { pub use crate::kapi::driver::hidmouse::*; }
-}
-
-use kapi::dma_alloc_page;
-
-extern "C" {
-    fn forma_udrv_own() -> i32;
-    fn forma_udrv_mmio_map() -> i64;
-    fn forma_udrv_poll() -> i64;
-    fn forma_udrv_input_inject(kind: u32, ptr: *const u8, len: usize) -> i32;
-    fn forma_udrv_blk_register(slot: u32, ctl_phys: u64, data_phys: u64) -> i32;
-    fn forma_udrv_dev_notify(slot: u32, added: u32, sectors: u32, base_lba: u64) -> i32;
-    fn forma_udrv_clr_reg(slot: u32) -> i32;
-    // DSM 设备模型(devmgr 管理)
-    fn forma_driver_register(name: *const u8, class: u32) -> i32;
-    fn forma_driver_set_state(slot: u32, state: u32) -> i32;
-    fn forma_driver_heartbeat(slot: u32) -> i32;
-    fn sched_yield() -> i32;
-}
+use kapi::klog;
 
 // -----------------------------------------------------------------------
-// DSM 设备登记(devmgr 统一管理):驱动即服务,设备上线时注册、
-// 主循环心跳,状态经 devmgr 设备表可见。
+// DSM 设备登记(devmgr 统一管理)
 // -----------------------------------------------------------------------
 
 const CLS_KEYBOARD: u32 = 1;
-const CLS_BLOCK: u32 = 2;
 const CLS_MOUSE: u32 = 8;
 const STATE_READY: u32 = 2;
 
@@ -70,16 +36,16 @@ fn devices() -> &'static mut Vec<(u32, [u8; 16])> {
     }
 }
 
-/// 幂等登记一台设备( Ready 状态,随后主循环心跳)。
+/// 幂等登记一台设备(Ready 状态,随后主循环心跳)。
 fn ensure_device(name: &[u8], class: u32) {
     if devices().iter().any(|(_, n)| &n[..name.len()] == name) {
         return;
     }
     let mut z = [0u8; 16];
     z[..name.len()].copy_from_slice(name);
-    let slot = unsafe { forma_driver_register(z.as_ptr(), class) };
+    let slot = unsafe { kapi::driver_register(z.as_ptr(), class) };
     if slot >= 0 {
-        unsafe { forma_driver_set_state(slot as u32, STATE_READY) };
+        unsafe { kapi::driver_set_state(slot as u32, STATE_READY) };
         devices().push((slot as u32, z));
         klog("[usbdrv] device registered\n");
     }
@@ -87,206 +53,163 @@ fn ensure_device(name: &[u8], class: u32) {
 
 fn heartbeat_all() {
     for (slot, _) in devices().iter() {
-        unsafe { forma_driver_heartbeat(*slot) };
+        unsafe { kapi::driver_heartbeat(*slot) };
     }
-}
-
-/// 内核串口通道(调试输出,与内核 [XHCI] 打印同通道)
-pub fn klog(s: &str) {
-    crate::kapi::serial_log(s);
 }
 
 /// 注入键盘 scancode(Set-1,与内核 HID 相同语义)
 pub fn kbd_inject(sc: u8) {
-    unsafe { forma_udrv_input_inject(1, &sc, 1) };
-}
-
-/// 注入鼠标报表(8 字节)
-pub fn mouse_inject(report: &[u8; 8]) {
-    unsafe { forma_udrv_input_inject(2, report.as_ptr(), 8) };
+    unsafe { kapi::input_inject(1, &[sc]) };
 }
 
 // -----------------------------------------------------------------------
-// 每盘控制页/数据页(块协议,布局与内核 udrv.rs 对齐)
+// HID 键盘类驱动:usage → PS/2 set-1 scancode 解码 + 差分去抖
+// (内核只进原始报表;解码/布局状态机在类侧)
 // -----------------------------------------------------------------------
 
-const CTL_MAGIC: u32 = 0x5544_5256;
-
-struct DiskCtl {
-    ctl_va: *mut u8,
-    data_va: *mut u8,
-    slot: usize,
-}
-unsafe impl Send for DiskCtl {}
-
-static mut DISKS: Option<Vec<DiskCtl>> = None;
-
-fn disks() -> &'static mut Vec<DiskCtl> {
-    unsafe {
-        let p = &raw mut DISKS;
-        if (*p).is_none() {
-            *p = Some(Vec::new());
+/// HID usage → PS/2 set-1 scancode。返回 (code, extended:e0 前缀)。
+/// 表值按 IBM PS/2 set-1 权威表;曾凭记忆写错致字母互换(r→w/t→z)。
+fn hid_to_ps2(u: u8) -> Option<(u8, bool)> {
+    let c = |code: u8| Some((code, false));
+    let e = |code: u8| Some((code, true));
+    match u {
+        0x04..=0x1D => {
+            // a..z:PS/2 q=0x10..p=0x19,a=0x1E..l=0x26,z=0x2C..m=0x32
+            const AZ: [u8; 26] = [
+                0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24,
+                0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14,
+                0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+            ];
+            c(AZ[(u - 0x04) as usize])
         }
-        (*p).as_mut().unwrap()
+        0x1E..=0x27 => c(u - 0x1E + 0x02), // 1..0
+        0x28 => c(0x1C),                   // Enter
+        0x29 => c(0x01),                   // Esc
+        0x2A => c(0x0E),                   // Backspace
+        0x2B => c(0x0F),                   // Tab
+        0x2C => c(0x39),                   // Space
+        0x2D => c(0x0C),                   // -
+        0x2E => c(0x0D),                   // =
+        0x2F => c(0x1A),                   // [
+        0x30 => c(0x1B),                   // ]
+        0x31 => c(0x2B),                   // \
+        0x33 => c(0x27),                   // ;
+        0x34 => c(0x28),                   // '
+        0x35 => c(0x29),                   // `
+        0x36 => c(0x33),                   // ,
+        0x37 => c(0x34),                   // .
+        0x38 => c(0x35),                   // /
+        0x39 => c(0x3A),                   // CapsLock
+        0x3A..=0x43 => c(u - 0x3A + 0x3B), // F1-F10
+        0x44 => c(0x57),                   // F11
+        0x45 => c(0x58),                   // F12
+        0x49 => e(0x52),                   // Insert
+        0x4A => e(0x47),                   // Home
+        0x4B => e(0x49),                   // PgUp
+        0x4C => e(0x53),                   // Delete
+        0x4D => e(0x4F),                   // End
+        0x4E => e(0x51),                   // PgDn
+        0x4F => e(0x4D),                   // →
+        0x50 => e(0x4B),                   // ←
+        0x51 => e(0x50),                   // ↓
+        0x52 => e(0x48),                   // ↑
+        0x53 => c(0x45),                   // NumLock
+        0x54 => e(0x35),                   // KP /
+        0x55 => c(0x37),                   // KP *
+        0x56 => c(0x4A),                   // KP -
+        0x57 => c(0x4E),                   // KP +
+        0x58 => e(0x1C),                   // KP Enter
+        0x59..=0x61 => c(u - 0x59 + 0x4F), // KP 1..9
+        0x62 => c(0x52),                   // KP 0
+        0x63 => c(0x53),                   // KP .
+        _ => None,
     }
 }
 
-/// 起盘:两页 DMA + 登记 + 通知(上线)。sectors/base_lba 由 BOT 枚举求得。
-unsafe fn bring_up_disk(slot: usize, sectors: u32, base_lba: u64) -> bool {
-    let Some((ctl_va, ctl_phys)) = dma_alloc_page() else { return false };
-    let Some((data_va, data_phys)) = dma_alloc_page() else { return false };
-    core::ptr::write_volatile(ctl_va.cast::<u32>(), CTL_MAGIC);
-    core::ptr::write_volatile(ctl_va.add(0x20).cast::<u32>(), 0u32);
-    if forma_udrv_blk_register(slot as u32, ctl_phys, data_phys) != 0 {
-        klog("[usbdrv] blk_register failed\n");
-        return false;
-    }
-    if forma_udrv_dev_notify(slot as u32, 1, sectors, base_lba) != 0 {
-        klog("[usbdrv] dev_notify failed\n");
-        return false;
-    }
-    disks().push(DiskCtl { ctl_va, data_va, slot });
-    klog(&alloc::format!(
-        "[usbdrv] disk{} up (sectors={} base_lba={})\n",
-        slot, sectors, base_lba
-    ));
-    // DSM 登记:块设备归 usbdrv,devmgr 设备表可见
-    let mut name = alloc::format!("usbdisk{}\0", slot).into_bytes();
-    ensure_device(&name, CLS_BLOCK);
-    let _ = &mut name;
-    true
-}
+static mut KBD_PREV: [u8; 8] = [0; 8];
 
-/// 服务块请求:扫描每盘控制页,有未完成请求则执行 BOT 传输并回写状态。
-unsafe fn service_requests() {
-    for d in disks().iter_mut() {
-        let ctl = d.ctl_va;
-        // 心跳+视角取证:ctl+0x2C=扫描计数,ctl+0x30=驱动看到的内核 cookie
-        static mut SCANTICK: u64 = 0;
-        SCANTICK += 1;
-        core::ptr::write_volatile(ctl.add(0x2C).cast::<u64>(), SCANTICK);
-        let kcookie = core::ptr::read_volatile(ctl.add(0x18).cast::<u64>());
-        core::ptr::write_volatile(ctl.add(0x30).cast::<u64>(), kcookie);
-        let magic = core::ptr::read_volatile(ctl.cast::<u32>());
-        if magic != CTL_MAGIC {
+/// 键盘 boot 报表(8B:[mods,res,k1..k6])→ 与上次差分逐键注入。
+/// 注:QEMU 挂 usb-kbd 后 send-key 只路由 USB HID;真机 USB 键盘同源。
+fn kbd_class_report(data: &[u8; 8]) {
+    // 修饰键:bit0..7 → lctrl,lshift,lalt,lgui,rctrl,rshift,ralt,rgui
+    const MODS: [(u8, bool); 8] = [
+        (0x1D, false), (0x2A, false), (0x38, false), (0x5B, true),
+        (0x1D, true), (0x36, false), (0x38, true), (0x5C, true),
+    ];
+    let prev = unsafe { &*(&raw const KBD_PREV as *const [u8; 8]) };
+    for (bit, &(code, ext)) in MODS.iter().enumerate() {
+        let mask = 1u8 << bit;
+        let now = data[0] & mask != 0;
+        let was = prev[0] & mask != 0;
+        if now == was {
             continue;
         }
-        let done = core::ptr::read_volatile(ctl.add(0x20).cast::<u32>());
-        if done == 1 {
-            continue;
+        if ext {
+            kbd_inject(0xE0);
         }
-        let cookie = core::ptr::read_volatile(ctl.add(0x18).cast::<u64>());
-        if cookie == 0 {
-            continue; // 无请求
-        }
-        let rw = core::ptr::read_volatile(ctl.add(0x04));
-        let count = core::ptr::read_volatile(ctl.add(0x05)) as usize;
-        let lba = core::ptr::read_volatile(ctl.add(0x08).cast::<u64>());
-        let len = core::ptr::read_volatile(ctl.add(0x10).cast::<u32>()) as usize;
-        if count == 0 || count > 8 || len > 4096 || len != count * 512 {
-            core::ptr::write_volatile(ctl.add(0x14).cast::<i32>(), -22); // EINVAL
-            core::ptr::write_volatile(ctl.add(0x20).cast::<u32>(), 1u32);
-            continue;
-        }
-        // BOT(数据页即 DMA 缓冲,msc_cmd 内部经 stage 页中转);计时取证
-        let t0 = crate::time::now_ns();
-        let st = if rw == 1 {
-            xhci::usb_write(d.slot, lba, count as u8, core::slice::from_raw_parts(d.data_va, len))
-        } else {
-            xhci::usb_read(d.slot, lba, count as u8, core::slice::from_raw_parts_mut(d.data_va, len))
-        };
-        core::ptr::write_volatile(ctl.add(0x14).cast::<i32>(), if st.is_ok() { 0 } else { -5 });
-        core::ptr::write_volatile(ctl.add(0x20).cast::<u32>(), 1u32);
-        klog(&alloc::format!(
-            "[usbdrv] svc cookie={} ok={} took={}ms\n",
-            cookie,
-            st.is_ok(),
-            (crate::time::now_ns() - t0) / 1_000_000
-        ));
+        kbd_inject(if now { code } else { code | 0x80 });
     }
-}
-
-/// 起盘/拔盘对账:MSC 枚举完成的新盘 → BLK_REGISTER+DEV_NOTIFY(上线);
-/// 端口热拔标记 !alive 的旧盘 → DEV_NOTIFY(下线)+控制页摘除。
-unsafe fn sync_disks() {
-    // 上线
-    let count = xhci::msc_count();
-    for i in 0..count {
-        let owned = disks().iter().any(|d| d.slot == i);
-        if owned {
+    // 普通键槽 k1..k6(去 0 项;按下集合差分)
+    for i in 2..8 {
+        let u = data[i];
+        if u == 0 || prev[2..8].contains(&u) {
             continue;
         }
-        if let Some((sectors, base_lba)) = xhci::msc_info(i) {
-            if sectors > 0 && bring_up_disk(i, sectors, base_lba) {
-                klog("[usbdrv] disk registered\n");
+        if let Some((code, ext)) = hid_to_ps2(u) {
+            if ext {
+                kbd_inject(0xE0);
             }
+            kbd_inject(code);
         }
     }
-    // 下线(倒序摘,防索引漂移)
-    for i in (0..disks().len()).rev() {
-        let d = &disks()[i];
-        if xhci::msc_alive(d.slot) == Some(false) {
-            let _ = forma_udrv_dev_notify(d.slot as u32, 0, 0, 0);
-            disks().remove(i);
-            klog("[usbdrv] disk detached\n");
+    for u in prev.iter().take(8).skip(2) {
+        if *u == 0 || data[2..8].contains(u) {
+            continue;
+        }
+        if let Some((code, ext)) = hid_to_ps2(*u) {
+            if ext {
+                kbd_inject(0xE0);
+            }
+            kbd_inject(code | 0x80);
+        }
+    }
+    unsafe { (&raw mut KBD_PREV).write_volatile(*data) };
+}
+
+/// HID 报表泵:内核 IRQ 环 → 类解码 → 注入
+fn hid_pump() {
+    let mut kind: u32 = 0;
+    let mut buf = [0u8; 8];
+    loop {
+        let got = unsafe { kapi::hid_read(&mut kind, buf.as_mut_ptr()) };
+        if got != 1 {
+            return;
+        }
+        match kind {
+            1 => {
+                ensure_device(b"usbkbd\0", CLS_KEYBOARD);
+                kbd_class_report(&buf);
+            }
+            2 => {
+                // usb-tablet/真机绝对定位鼠标:[0]=按钮 [1..2]=X [3..4]=Y [5]=dz
+                ensure_device(b"usbmouse\0", CLS_MOUSE);
+                unsafe { kapi::input_inject(2, &buf) };
+            }
+            _ => {}
         }
     }
 }
 
 fn main() {
-    klog("[usbdrv] starting\n");
-    unsafe {
-        if forma_udrv_own() != 0 {
-            klog("[usbdrv] OWN rejected\n");
-            return;
-        }
-        let mmio = forma_udrv_mmio_map();
-        if mmio <= 0 {
-            klog("[usbdrv] mmio_map failed\n");
-            return;
-        }
-        klog("[usbdrv] control acquired, initializing controller\n");
-        if xhci::init(mmio as usize).is_err() {
-            klog("[usbdrv] xhci init failed\n");
-            return;
-        }
-    }
-    klog("[usbdrv] running\n");
+    klog("[usbdrv] starting (HID class; storage in kernel)\n");
     let mut round: u64 = 0;
     loop {
         round += 1;
-        unsafe {
-            // 循环阶段标记:ctl+0x2C = (round<<4)|stage
-            // stage: 0=drain 1=service 2=port_scan 3=sync 4=poll/sleep
-            let mark = |stage: u64| {
-                for d in disks().iter() {
-                    core::ptr::write_volatile(
-                        d.ctl_va.add(0x2C).cast::<u64>(),
-                        (round << 4) | stage,
-                    );
-                }
-            };
-            mark(0);
-            xhci::drain_locked();
-            mark(1);
-            service_requests();
-            mark(2);
-            xhci::port_scan();
-            mark(3);
-            sync_disks();
-            mark(4);
-            // HID 设备(USB 键盘/鼠标)枚举完成后登记到 devmgr
-            if xhci::hid_present(1) {
-                ensure_device(b"usbkbd\0", CLS_KEYBOARD);
-            }
-            if xhci::hid_present(2) {
-                ensure_device(b"usbmouse\0", CLS_MOUSE);
-            }
-            if round % 200 == 0 {
-                heartbeat_all(); // ~1s 心跳
-            }
+        // HID 报表泵(原始报表 → 类解码 → 注入)
+        hid_pump();
+        if round % 200 == 0 {
+            heartbeat_all(); // ~1s 心跳
         }
-        let _ = unsafe { forma_udrv_poll() };
         // 忙等延迟(临时:nanosleep/sched_yield 均曾冻结本循环,待查内核原语)
         for _ in 0..2_000_000u32 {
             core::hint::spin_loop();

@@ -102,7 +102,7 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
     sleep_until_deadline(deadline, rem_ptr)
 }
 
-pub(super) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
+pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 /// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
     let slot = current_proc_slot();
     let tid = sched::current_tid();

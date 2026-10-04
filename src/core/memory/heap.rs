@@ -238,6 +238,11 @@ pub fn enable_expansion() {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // 大分配打点:≥1MB 的单笔分配逐笔上串口(定位偶发 OOM 的请求方;
+        // 频率低,不构成串口流量问题)
+        if layout.size() >= 1 << 20 {
+            crate::idt::serial_hex_line("[HEAP] big alloc size=", layout.size() as u64);
+        }
         self.0.lock().alloc(layout)
     }
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {

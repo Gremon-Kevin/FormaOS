@@ -193,14 +193,10 @@ struct FatVolume {
 static FAT_VOLUMES: SpinLock<Vec<FatVolume>> = SpinLock::new(Vec::new());
 
 /// 打开数据卷上的 FAT 文件系统。
-/// 卷 512B 扇区数:AHCI 盘 1.. 或 USB MSC 盘(vol ≥ 8 = usb disk 0..)。
+/// 卷 512B 扇区数:经存储注册表(AHCI/USB 一视同仁)。
 /// 曾只用 ahci::disk_sectors——USB 卷全为 0,Seek(End)/mkfs 容量全错。
 fn vol_sectors(disk: usize) -> u64 {
-    if disk >= crate::xhci::USB_VOL_BASE {
-        crate::udrv::usb_sectors(disk - crate::xhci::USB_VOL_BASE) as u64
-    } else {
-        crate::ahci::disk_sectors(disk).unwrap_or(0)
-    }
+    crate::blkcache::store_sectors(disk)
 }
 
 pub fn volume_open(disk: usize) -> Result<(), FsError> {
@@ -254,12 +250,7 @@ fn with_fat_fs<R>(
 // -----------------------------------------------------------------------
 
 pub fn mkfs_fat32(disk: usize) -> Result<(), FsError> {
-    let usb_ok = disk >= crate::xhci::USB_VOL_BASE
-        && disk < crate::xhci::USB_VOL_BASE + crate::udrv::usb_disk_count();
-    if disk == 0
-        || (disk < crate::xhci::USB_VOL_BASE && disk >= crate::ahci::disk_count())
-        || (disk >= crate::xhci::USB_VOL_BASE && !usb_ok)
-    {
+    if !crate::blkcache::store_valid_data_vol(disk) {
         return Err(FsError::InvalidArg);
     }
     let total_bytes = vol_sectors(disk) * 512;

@@ -182,6 +182,32 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
     true
 }
 
+/// 原始 PTE 读取(诊断用):返回用户 VA 的四级走查叶项(含 flag 位)。
+pub fn user_pte_raw(pd: &UserPageDir, virt: u64) -> Option<u64> {
+    if !pd.is_valid() {
+        return None;
+    }
+    unsafe {
+        under_kern_pd(|| {
+            let pml4 = pd.phys;
+            let e4 = *(phys_win(pml4) as *const u64).add(idx(virt, 4));
+            if e4 & PTE_PRESENT == 0 {
+                return None;
+            }
+            let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(idx(virt, 3));
+            if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+                return Some(e3);
+            }
+            let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(idx(virt, 2));
+            if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
+                return Some(e2);
+            }
+            let e1 = *(phys_win(e2 & ADDR_MASK) as *const u64).add(idx(virt, 1));
+            Some(e1)
+        })
+    }
+}
+
 pub fn map_user_range_reserve(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> bool {
 /// 预留 [base, base+n*PAGE_SIZE) 的虚拟区间：建立 pml4/pdpt/pd 目录层但不分配物理帧，留给 demand paging 按需填充。
     if !pd.is_valid() {

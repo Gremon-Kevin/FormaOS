@@ -182,8 +182,6 @@ mod virtio_blk;
 mod keyboard;
 #[path = "modules/driver/xhci.rs"]
 mod xhci;
-#[path = "modules/driver/udrv.rs"]
-mod udrv;
 #[path = "modules/driver/time.rs"]
 mod time;
 #[path = "modules/driver/mod.rs"]
@@ -272,8 +270,9 @@ extern "C" fn ahci_boot_worker() {
     }
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
-    // USB 全在用户态驱动(usbdrv 服务):内核不做任何 xHCI 初始化,
-    // 仅在 SYS_UDRV_OWN/MMIO_MAP 时做特权 PCI/MSI 编程。
+    // P4:xHCI 主机控制器初始化(硬件层在内核;HID/MSC 类驱动在用户态
+    // usbdrv 服务,经 DEV_LIST/HID_READ/MSC_XFER 消费内核传输原语)。
+    let _ = crate::xhci::init();
     sched::kernel_worker_return();
 }
 

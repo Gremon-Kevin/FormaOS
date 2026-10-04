@@ -598,7 +598,7 @@ mod sys_poll;
 mod sys_ptrace;
 mod sys_proc;
 mod sys_signal;
-mod sys_time;
+pub(crate) mod sys_time;
 pub(crate) mod sys_udrv;
 
 pub use sys_io::{free_fds, init_stdio, wake_stdin_readers};
@@ -801,25 +801,16 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_VOL_SCAN as u64 => return sys_vol_scan() as i64 as u64,
         n if n == abi::SYS_POINTER_POLL as u64 => return sys_pointer_poll() as i64 as u64,
         n if n == abi::SYS_FS_MKFS as u64 => return sys_fs_mkfs(a as u32, b) as i64 as u64,
-        // ---- 用户态驱动框架(UDRV;usbdrv 服务专用,root) ----
-        n if n == abi::SYS_UDRV_MMIO_MAP as u64 => return sys_udrv::sys_udrv_mmio_map() as u64,
-        n if n == abi::SYS_UDRV_DMA_ALLOC as u64 => {
-            return sys_udrv::sys_udrv_dma_alloc(a, b) as u64
+        // ---- 用户态 USB 外设类驱动(usbdrv 服务专用,root) ----
+        n if n == abi::SYS_UDRV_HID_READ as u64 => {
+            return sys_udrv::sys_udrv_hid_read(a, b) as i64 as u64
         }
-        n if n == abi::SYS_UDRV_WAIT as u64 => return sys_udrv::sys_udrv_poll() as i64 as u64,
         n if n == abi::SYS_UDRV_INPUT_INJECT as u64 => {
             return sys_udrv::sys_udrv_input_inject(a, b, c) as i64 as u64
         }
-        n if n == abi::SYS_UDRV_BLK_REGISTER as u64 => {
-            return sys_udrv::sys_udrv_blk_register(a, b, c) as i64 as u64
+        n if n == abi::SYS_UDRV_DBG_PRINT as u64 => {
+            return sys_udrv::sys_udrv_dbg_print(a, b as u32) as i64 as u64
         }
-        n if n == abi::SYS_UDRV_DEV_NOTIFY as u64 => {
-            return sys_udrv::sys_udrv_dev_notify(a, b, c) as i64 as u64
-        }
-        n if n == abi::SYS_UDRV_CLR_REG as u64 => {
-            return sys_udrv::sys_udrv_clr_reg(a) as i64 as u64
-        }
-        n if n == abi::SYS_UDRV_OWN as u64 => return sys_udrv::sys_udrv_own() as i64 as u64,
         n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
         n if n == abi::SYS_SCHED_SETSCHEDULER as u64 => sys_sched_setscheduler(a as u32, b as u32, c),
         n if n == abi::SYS_SCHED_GETSCHEDULER as u64 => sys_sched_getscheduler(a as u32),

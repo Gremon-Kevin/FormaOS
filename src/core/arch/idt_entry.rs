@@ -291,9 +291,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::apic::eoi();
         }
         68 => {
-            // xHCI MSI:USB 驱动全在用户态(usbdrv)——内核仅计数+EOI,
-            // 不碰设备 MMIO;驱动经 SYS_UDRV_POLL 感知中断并自行处理。
-            crate::udrv::on_irq();
+            // xHCI MSI:控制器驱动在内核(硬件层),事件环排空 + HID 报表入环。
+            crate::xhci::handle_interrupt();
             crate::apic::eoi();
         }
         0x80 => {

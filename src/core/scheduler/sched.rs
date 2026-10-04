@@ -565,6 +565,8 @@ fn tick_current_thread_bookkeeping(now: u64) {
 
 pub fn tick() {
     time::tick(); // advance wall clock
+    // P4 xHCI:端口扫描/事件环轮询(worker 线程外的轮询通道)。
+    crate::xhci::tick();
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
