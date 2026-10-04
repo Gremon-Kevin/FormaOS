@@ -308,8 +308,8 @@ fn walk_dir(
         let mut e = [0u8; 32];
         let addr = v.cluster_byte_off(c) + off_in_cluster;
         blk_read(v.disk, addr, &mut e)?;
-        if e[0] == 0x00 || e[0] == 0xFF {
-            return Ok(false); // 结束/无效标记:目录尾
+        if e[0] == 0x00 {
+            return Ok(false); // 结束标记:目录尾(仅 0x00;0xFF=已删条目,跳过)
         }
         let set_len = match e[0] {
             0x85 => e[1] as u64 + 1,
@@ -575,20 +575,26 @@ fn dir_append_set(v: &ExFatVol, bm: &BitmapLoc, dir_cluster: u32, set: &[u8]) ->
     // 找链尾 + 尾簇内第一个结束标记位置
     let mut c = dir_cluster;
     let mut tail_off = 0u64;
+    let mut hops = 0u64; // 环防御(与 walk_dir 的 i_guard 同款)
     loop {
+        hops += 1;
+        if hops > v.cluster_count as u64 {
+            return Err(FsError::Io); // FAT 链成环
+        }
         let next = fat_entry(v, c)?;
         if next != EOC && next >= 2 {
             c = next;
             continue;
         }
-        // 尾簇:扫描空位
+        // 尾簇:扫描空位(只在 0x00 尾标记停——0xFF 是已删条目,落进去
+        // 会把组尾的 0x00 标记写到洞后活条目头上)
         let mut off = 0u64;
         tail_off = 0;
         let mut extended = false;
         loop {
             let mut b = [0u8; 32];
             blk_read(v.disk, v.cluster_byte_off(c) + off, &mut b)?;
-            if b[0] == 0x00 || b[0] == 0xFF {
+            if b[0] == 0x00 {
                 tail_off = off;
                 break;
             }
@@ -718,7 +724,12 @@ fn update_stream_ext(v: &ExFatVol, ent: &DirEnt, first: Option<u32>, data_len: O
 /// 文件簇链扩展(追加至 want 簇;维护 FAT)。
 fn extend_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, cur: u64, want: u64) -> Result<u32, FsError> {
     let mut c = start;
+    let mut hops = 0u64; // 环防御(FAT 成环时 walk 永不到 EOC)
     loop {
+        hops += 1;
+        if hops > v.cluster_count as u64 {
+            return Err(FsError::Io);
+        }
         let next = fat_entry(v, c)?;
         if next == EOC {
             break;
@@ -728,10 +739,12 @@ fn extend_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, cur: u64, want: u64) -
         }
         c = next;
     }
-    while cur < want {
+    let mut n = cur;
+    while n < want {
         let nc = alloc_cluster(v, &bm)?;
         set_fat_entry(v, c, nc)?;
         c = nc;
+        n += 1; // 曾漏自增:每轮都续分配直至位图耗尽(表现为写盘挂死)
     }
     set_fat_entry(v, c, EOC)?;
     Ok(c)
@@ -749,8 +762,7 @@ fn free_data(v: &ExFatVol, bm: &BitmapLoc, ent: &DirEnt) -> Result<(), FsError> 
 
 pub fn write_at(disk: usize, rel: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, lock| {
-        let _ = lock;
+    with_vol_locked(disk, |v, _| {
         let bm = find_bitmap(v)?;
         let (_, ent) = resolve(v, rel)?;
         let e = ent.ok_or(FsError::NotFound)?;
@@ -895,33 +907,22 @@ pub fn create(disk: usize, rel: &str) -> Result<(), FsError> {
 }
 
 pub fn mkdir(disk: usize, rel: &str) -> Result<(), FsError> {
-    crate::idt::serial_line("[exfat] mkdir enter");
     let rel = rel.trim_start_matches('/');
     let (parent, name) = split_parent(rel).ok_or(FsError::InvalidArg)?;
-    let r = with_vol_locked(disk, |v, _| {
-        crate::idt::serial_line("[exfat] mkdir bm");
+    with_vol_locked(disk, |v, _| {
         let bm = find_bitmap(v)?;
-        crate::idt::serial_line("[exfat] mkdir resolve");
         let (dir_cluster, _) = resolve(v, parent)?;
-        crate::idt::serial_line("[exfat] mkdir find");
         if dir_find(v, dir_cluster, name)?.is_some() {
             return Err(FsError::Exists);
         }
         // 新目录簇: "." ".." EntrySet + 结束标记
-        crate::idt::serial_line("[exfat] mkdir alloc");
         let dc = alloc_cluster(v, &bm)?;
         dir_add_entry(v, &bm, dir_cluster, name, ATTR_DIRECTORY, dc, 0, true)?;
         let cb = v.cluster_bytes();
         let mut d = vec![0u8; cb as usize];
         write_dot_entries(&mut d, dc, dir_cluster);
-        let r2 = blk_write(v.disk, v.cluster_byte_off(dc), &d);
-        crate::idt::serial_line("[exfat] mkdir done");
-        r2
-    });
-    if r.is_err() {
-        crate::idt::serial_line("[exfat] mkdir FAIL");
-    }
-    r
+        blk_write(v.disk, v.cluster_byte_off(dc), &d)
+    })
 }
 
 /// 写 "." ".." EntrySet(exFAT 要求)。
@@ -979,12 +980,14 @@ pub fn unlink(disk: usize, rel: &str) -> Result<(), FsError> {
         } else {
             free_data(v, &bm, &e)?;
         }
-        // 项失效:全组 EntryType 置 0
+        // 项失效:全组 EntryType 置 0xFF(已删标记)。绝不可用 0x00——那是
+        // 目录尾标记,会把同簇中排在其后追加的条目全部"截断"不可见
+        // (曾致 rename 追加的新名在 unlink 旧名后永远查不到)
         let mut set = vec![0u8; e.set_entries as usize * 32];
         blk_read(v.disk, e.set_off, &mut set)?;
         let mut off = 0usize;
         while off < set.len() {
-            set[off] = 0x00;
+            set[off] = 0xFF;
             off += 32;
         }
         blk_write(v.disk, e.set_off, &set)

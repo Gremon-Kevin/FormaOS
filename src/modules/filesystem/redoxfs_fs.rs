@@ -946,10 +946,7 @@ impl VfsFileSystem for RedoxFs {
     fn mkdir(&self, path: &str) -> Result<(), FsError> {
         // FAT 数据卷分派
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
-            let rel = crate::volumes::vol_rel(path);
-            let msg = alloc::format!("[mkdir] fat disk={} rel={}", disk, rel);
-            crate::idt::serial_line(&msg);
-            return crate::datafs::mkdir(disk, rel);
+            return crate::datafs::mkdir(disk, crate::volumes::vol_rel(path));
         }
         let rel = vol_rel(path);
         let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;

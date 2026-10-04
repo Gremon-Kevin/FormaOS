@@ -280,19 +280,11 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
                 name,
                 ((mode as u16) & 0o7777) & !crate::security::current().umask,
             );
-            if r.is_err() {
-                let msg = alloc::format!("[mkdirat] chmod failed {:?}\n", r.err());
-                crate::idt::serial_line(&msg);
-            }
             vfs::set_creator_owner(name);
             vfs::inherit_parent_sgid(name, true);
             r.map_or_else(map_vfs_errno, |_| 0)
         }
-        Err(e) => {
-            let msg = alloc::format!("[mkdirat] mkdir failed {:?}\n", e);
-            crate::idt::serial_line(&msg);
-            map_vfs_errno(e)
-        }
+        Err(e) => map_vfs_errno(e),
     }
 }
 
@@ -1487,23 +1479,15 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
-    let msg = alloc::format!("[mkdir-sys] path={}\n", path);
-    crate::idt::serial_line(&msg);
     match vfs::mkdir(path) {
         Ok(_) => {
             let actual = (mode as u16 & 0o7777) & !crate::security::current().umask;
             let r = vfs::chmod(path, actual);
-            let msg2 = alloc::format!("[mkdir-sys] chmod rc={:?}\n", r.err());
-            crate::idt::serial_line(&msg2);
             vfs::set_creator_owner(path);
             vfs::inherit_parent_sgid(path, true);
             r.map_or_else(map_vfs_errno, |_| 0)
         }
-        Err(e) => {
-            let msg3 = alloc::format!("[mkdir-sys] vfs mkdir err={:?}\n", e);
-            crate::idt::serial_line(&msg3);
-            map_vfs_errno(e)
-        }
+        Err(e) => map_vfs_errno(e),
     }
 }
 
