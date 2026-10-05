@@ -1147,6 +1147,29 @@ pub fn yield_current() {
     // 閲嶈瘯/閲嶆锛沚lock 璺緞锛坆lock_and_restart_syscall锛変細 rip-2 閲嶆斁銆?
 }
 
+/// 阻塞当前线程到 dl ticks(带兜底定时器唤醒)。供"内核态等待事件"的
+/// 阻塞路径使用(MSC 传输完成、blkcache 门等):进程表锁内标记 Blocked +
+/// 注册定时器(无丢失唤醒窗口),出队后直接切走。定时器到期或显式
+/// wake_thread(其会撤定时器/重入队)恢复运行。仅限进程上下文。
+pub fn block_current_ticks(dl: u64) {
+    let cur_pid = current_pid();
+    let cur_tid = current_tid();
+    {
+        let mut procs = process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                t.sleep_until = dl;
+                t.state = ThreadState::Blocked;
+                // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
+                crate::timer::add(dl, cur_pid, cur_tid);
+            }
+        }
+    }
+    // 阻塞线程必须离开就绪队列(同 yield_current,防饿死/空转)
+    rq_remove_all(cur_pid, cur_tid);
+    schedule();
+}
+
 /// Voluntarily give another runnable thread a turn without blocking this one.
 ///
 /// This is intentionally separate from `yield_current`: exit and blocking

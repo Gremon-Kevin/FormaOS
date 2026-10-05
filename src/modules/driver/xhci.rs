@@ -400,6 +400,8 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
                 let remaining = evt.0[2] & 0xFFFFFF;
                 let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
                 hid_transfer_event(c, eslot, epid, cc, remaining, done);
+                // MSC bulk 传输完成:唤醒阻塞在 ep_wait 的命令线程
+                msc_transfer_event(eslot, epid, cc, remaining);
             }
             TRB_EVT_PORT_STATUS => {
                 // 端口事件由端口扫描轮询覆盖;仅应答
@@ -880,15 +882,16 @@ pub fn usb_vol_id(disk: usize) -> Option<usize> {
     })
 }
 
-/// 单段传输:提交 Normal TRB→门铃→等匹配事件;不匹配事件转交 HID。
-unsafe fn ep_xfer(
+/// 单段提交:Normal TRB→门铃(只提交,不等待;等待走 ep_wait 阻塞路径)。
+/// dir_in 参数保留对齐调用面(NORMAL TRB 不带 DIR 位,实际不用)。
+unsafe fn ep_submit(
     c: &mut XhciController,
     slot: usize,
     epid: usize,
     buf: u64,
     len: usize,
-    dir_in: bool,
-) -> Result<usize, ()> {
+    _dir_in: bool,
+) -> Result<(), ()> {
     ep_ring_for(c, slot, epid)?;
     let mut trb = Trb::zero();
     trb.0[0] = buf as u32;
@@ -897,25 +900,23 @@ unsafe fn ep_xfer(
     // NORMAL TRB 不带 DIR 位(bit16 保留——OVMF 也不置;曾置位疑似干扰)
     trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5); // IOC
     ep_push_and_ring(c, slot, epid, &mut trb);
+    Ok(())
+}
+
+/// 单段传输自旋版(仅限枚举/configure_msc 的 IRQ 上下文:tick 里不能
+/// 阻塞让出)。进程上下文一律走 ep_submit+ep_wait 阻塞路径。
+unsafe fn ep_xfer_spin(
+    c: &mut XhciController,
+    slot: usize,
+    epid: usize,
+    buf: u64,
+    len: usize,
+    dir_in: bool,
+) -> Result<usize, ()> {
+    ep_submit(c, slot, epid, buf, len, dir_in)?;
     // 墙钟超时 10s(BOT 大命令/慢 U 盘在 TCG 下需放宽;原生毫秒级)。
-    // 计数式自旋在速度差下语义漂移(600M 原生 0.6s vs TCG ~20s)。
     let deadline = crate::time::now_ns() + 10_000_000_000u64;
-    let mut next_kick = crate::time::now_ns() + 50_000_000u64;
     while crate::time::now_ns() < deadline {
-        // 等待期间每 50ms 补踢 HID 中断端点:QEMU xHCI 对无数据 NAK 的
-        // 中断传输挂起 retry,只有门铃能重踢——命令在飞时 tick 可能被
-        // 跳过,此处代踢,防止打字与块 I/O 并发时输入断流。
-        if crate::time::now_ns() >= next_kick {
-            next_kick = crate::time::now_ns() + 50_000_000u64;
-            let db = doorbell_base(c);
-            let regs = HID_DEVS.lock();
-            for d in regs.iter() {
-                if d.slot != slot {
-                    write32(db, d.slot * 4, d.ep as u32);
-                }
-            }
-        }
-        // (continue 等待本端点事件)
         let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
@@ -938,6 +939,9 @@ unsafe fn ep_xfer(
             if ev_slot != slot || ev_epid != epid {
                 let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
                 hid_transfer_event(c, ev_slot, ev_epid, cc, remaining, done);
+                // 枚举自旋消费掉的别盘事件也要唤醒阻塞的 MSC 等待者,
+                // 否则该完成事件被白白吃掉,等待者只能等 10s 超时
+                msc_transfer_event(ev_slot, ev_epid, cc, remaining);
                 continue;
             }
             if cc == CC_SUCCESS || cc == 13 {
@@ -952,6 +956,86 @@ unsafe fn ep_xfer(
     Err(())
 }
 
+/// MSC bulk 传输完成等待槽(单飞:MSC 门全局串行化 BOT 命令,同一时刻
+/// 至多一个 bulk 传输在等)。state:0=等待 1=成功 2=错误完成码。
+struct MscWait {
+    slot: usize,
+    epid: usize,
+    state: u32,
+    remaining: u32,
+    pid: u32,
+    tid: u32,
+}
+static MSC_WAIT: SpinLock<Option<MscWait>> = SpinLock::new(None);
+
+/// 当前线程阻塞到 dl ticks(进程上下文专用;共享实现在 sched::block_current_ticks)。
+fn msc_block_current(dl: u64) {
+    crate::sched::block_current_ticks(dl);
+}
+
+/// 登记 bulk 等待槽。**必须在门铃提交之前调用**——压掉"完成事件先于
+/// 登记到达被 drain 白白消费"的丢失窗口;提交失败时配 ep_wait_cancel。
+fn ep_wait_arm(slot: usize, epid: usize) {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    *MSC_WAIT.lock() = Some(MscWait { slot, epid, state: 0, remaining: 0, pid, tid });
+}
+
+fn ep_wait_cancel() {
+    MSC_WAIT.lock().take();
+}
+
+/// 等 bulk 传输完成(进程上下文,阻塞让出)。原来是持 XHCI 锁自旋轮询
+/// 事件环,每轮 4 次 MMIO 读在 TCG 下全是 VM 退出——挂载的几百次未缓存
+/// 读期间整机 vCPU 被烧光,这就是"挂载后全系统极卡"的根源。现在完成
+/// 事件由 handle_interrupt/tick 的 drain_events 匹配等待槽后唤醒本线程;
+/// 5 tick(50ms)兜底定时器防唤醒丢失,墙钟 10s 超时(与原实现一致)。
+fn ep_wait(slot: usize, epid: usize, len: usize) -> Result<usize, ()> {
+    let deadline = crate::time::now_ns() + 10_000_000_000u64;
+    loop {
+        msc_block_current(crate::time::ticks().saturating_add(5));
+        let res = {
+            let mut w = MSC_WAIT.lock();
+            match w.take() {
+                Some(m) if m.slot == slot && m.epid == epid && m.state == 1 => {
+                    Some(Ok(len - m.remaining as usize))
+                }
+                Some(m) if m.slot == slot && m.epid == epid && m.state == 2 => Some(Err(())),
+                other => {
+                    // 兜底定时器早于完成事件(虚假唤醒):原样重挂继续等
+                    *w = other;
+                    None
+                }
+            }
+        };
+        if let Some(r) = res {
+            return r;
+        }
+        if crate::time::now_ns() >= deadline {
+            MSC_WAIT.lock().take();
+            return Err(());
+        }
+    }
+}
+
+/// 传输完成事件分发(drain_events 调用,IRQ/进程上下文均可):匹配等待
+/// 槽 → 记结果 + 撤兜底定时器 + 唤醒等待线程(与 hid_waiter_wake 同型)。
+fn msc_transfer_event(slot: usize, epid: usize, cc: u32, remaining: u32) {
+    let wake = {
+        let mut w = MSC_WAIT.lock();
+        match w.as_mut() {
+            Some(m) if m.slot == slot && m.epid == epid && m.state == 0 => {
+                m.remaining = remaining;
+                m.state = if cc == CC_SUCCESS || cc == 13 { 1 } else { 2 };
+                (m.pid, m.tid)
+            }
+            _ => return,
+        }
+    };
+    crate::timer::cancel_for(wake.0, wake.1);
+    crate::sched::wake_thread(wake.0, wake.1);
+}
+
 /// 内核虚地址 → DMA 物理地址(恒等区或 PHYS_MAP 别名,与 AHCI 同规则)。
 unsafe fn dma_phys(virt: u64) -> Option<u64> {
     if virt >= vmm::PHYS_MAP_BASE {
@@ -963,10 +1047,10 @@ unsafe fn dma_phys(virt: u64) -> Option<u64> {
     }
 }
 
-/// BOT 命令:cb(SCSI 命令,≤16B)+ 可选数据阶段(缓冲指针,长度,IN?,≤4K);
-/// 返回传输字节数。数据经驱动暂存页中转(调用方缓冲的 DMA 地址不可靠:
-/// 内核栈/堆映射非恒等,曾致收数全零)。
-unsafe fn msc_cmd(
+/// BOT 命令(自旋版,仅限枚举/configure_msc 的 IRQ 上下文——tick 里不能
+/// 阻塞让出;热插拔瞬间短暂持 XHCI 锁自旋,频率为插入事件级,可接受)。
+/// 进程上下文的常规块 I/O 一律走 msc_cmd_block。
+unsafe fn msc_cmd_spin(
     c: &mut XhciController,
     m: &mut MscDev,
     cb: &[u8],
@@ -990,7 +1074,7 @@ unsafe fn msc_cmd(
     for (i, &b) in cb.iter().enumerate() {
         *(cbwp.add(15 + i)) = b;
     }
-    if ep_xfer(c, m.slot, m.ep_out, m.cbw, 31, false).is_err() {
+    if ep_xfer_spin(c, m.slot, m.ep_out, m.cbw, 31, false).is_err() {
         return Err(());
     }
     // Data(经驱动暂存页中转)
@@ -999,7 +1083,7 @@ unsafe fn msc_cmd(
         if !dir_in {
             core::ptr::copy_nonoverlapping(dbuf, sp, dlen);
         }
-        match ep_xfer(c, m.slot, if dir_in { m.ep_in } else { m.ep_out }, m.stage, dlen, dir_in) {
+        match ep_xfer_spin(c, m.slot, if dir_in { m.ep_in } else { m.ep_out }, m.stage, dlen, dir_in) {
             Ok(n) => {
                 if dir_in {
                     core::ptr::copy_nonoverlapping(sp, dbuf, n);
@@ -1014,13 +1098,106 @@ unsafe fn msc_cmd(
     // CSW
     let cswp = vmm::phys_win(m.csw) as *mut u8;
     core::ptr::write_bytes(cswp, 0, 13);
-    if ep_xfer(c, m.slot, m.ep_in, m.csw, 13, true).is_err() {
+    if ep_xfer_spin(c, m.slot, m.ep_in, m.csw, 13, true).is_err() {
         return Err(());
     }
     let sig = read32(cswp, 0);
     let stag = read32(cswp, 4);
     let status = *(cswp.add(12));
     if sig != CSW_SIG || stag != m.tag {
+        crate::idt::serial_line("[XHCI] msc csw bad");
+        return Err(());
+    }
+    if status != 0 {
+        // CSW status=1:设备端拒绝了命令(如 vvfat 拒写)。这不是传输故障,
+        // 复位恢复无意义——标记后跳过 reset,快速失败。
+        BOT_FAIL_KIND.store(1, Ordering::Release);
+        crate::idt::serial_hex_line("[XHCI] msc status=", status as u64);
+        return Err(());
+    }
+    Ok(transferred)
+}
+
+/// 持 XHCI 锁提交一个 bulk TRB。锁只覆盖入环+门铃(微秒级),等待在锁外
+/// ——原来是整个 BOT 事务(CBW+Data+CSW 三段传输)持锁自旋等完成。
+unsafe fn ep_submit_locked(slot: usize, epid: usize, buf: u64, len: usize, dir_in: bool) -> Result<(), ()> {
+    let mut guard = XHCI.lock();
+    let Some(c) = guard.as_mut() else { return Err(()) };
+    ep_submit(c, slot, epid, buf, len, dir_in)
+}
+
+/// BOT 命令(阻塞版,进程上下文):cb(SCSI 命令,≤16B)+ 可选数据阶段
+/// (缓冲指针,长度,IN?,≤4K);返回传输字节数。数据经驱动暂存页中转
+/// (调用方缓冲的 DMA 地址不可靠:内核栈/堆映射非恒等,曾致收数全零)。
+/// 每阶段:登记等待槽 → 提交 → 阻塞等完成;BOT 串行化由 MSC 门提供
+/// (见 bot_xfer),不再持 XHCI 锁。
+unsafe fn msc_cmd_block(
+    disk: usize,
+    cb: &[u8],
+    data: Option<(*mut u8, usize, bool)>,
+) -> Result<usize, ()> {
+    let (dbuf, dlen, dir_in) = match data {
+        Some((p, len, dir)) => (p, len, dir),
+        None => (core::ptr::null_mut(), 0, false),
+    };
+    let (slot, ep_out, ep_in, cbw, stage, csw, tag) = {
+        let mut regs = MSC_DEVS.lock();
+        let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
+        m.tag = m.tag.wrapping_add(1);
+        (m.slot, m.ep_out, m.ep_in, m.cbw, m.stage, m.csw, m.tag)
+    };
+    // CBW
+    let cbwp = vmm::phys_win(cbw) as *mut u8;
+    core::ptr::write_bytes(cbwp, 0, 31);
+    let bp = cbwp as *mut u32;
+    write_volatile_u32(bp, CBW_SIG);
+    write_volatile_u32(bp.add(1), tag);
+    write_volatile_u32(bp.add(2), dlen as u32);
+    *(cbwp.add(12)) = if dir_in { 0x80 } else { 0 };
+    *(cbwp.add(13)) = 0; // LUN
+    *(cbwp.add(14)) = cb.len() as u8;
+    for (i, &b) in cb.iter().enumerate() {
+        *(cbwp.add(15 + i)) = b;
+    }
+    ep_wait_arm(slot, ep_out);
+    if ep_submit_locked(slot, ep_out, cbw, 31, false).is_err() {
+        ep_wait_cancel();
+        return Err(());
+    }
+    ep_wait(slot, ep_out, 31)?;
+    // Data(经驱动暂存页中转)
+    let transferred = if dlen > 0 {
+        let sp = vmm::phys_win(stage) as *mut u8;
+        if !dir_in {
+            core::ptr::copy_nonoverlapping(dbuf, sp, dlen);
+        }
+        let epid = if dir_in { ep_in } else { ep_out };
+        ep_wait_arm(slot, epid);
+        if ep_submit_locked(slot, epid, stage, dlen, dir_in).is_err() {
+            ep_wait_cancel();
+            return Err(());
+        }
+        let n = ep_wait(slot, epid, dlen)?;
+        if dir_in {
+            core::ptr::copy_nonoverlapping(sp, dbuf, n);
+        }
+        n
+    } else {
+        0
+    };
+    // CSW
+    let cswp = vmm::phys_win(csw) as *mut u8;
+    core::ptr::write_bytes(cswp, 0, 13);
+    ep_wait_arm(slot, ep_in);
+    if ep_submit_locked(slot, ep_in, csw, 13, true).is_err() {
+        ep_wait_cancel();
+        return Err(());
+    }
+    ep_wait(slot, ep_in, 13)?;
+    let sig = read32(cswp, 0);
+    let stag = read32(cswp, 4);
+    let status = *(cswp.add(12));
+    if sig != CSW_SIG || stag != tag {
         crate::idt::serial_line("[XHCI] msc csw bad");
         return Err(());
     }
@@ -1053,10 +1230,23 @@ unsafe fn msc_reset_recovery(c: &mut XhciController, m: &mut MscDev) {
     crate::idt::serial_line("[XHCI] msc reset recovery");
 }
 
-/// BOT 阶段探针(诊断):stage 0=空闲 1=持锁传输中;打包 slot 与时间戳。
+/// BOT 阶段探针(诊断):stage 0=空闲 1=BOT 在飞;打包 slot 与时间戳。
 static BOT_DIAG: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
 /// 上次 BOT 失败种类:0=无 1=设备端拒绝(CSW status≠0,复位无意义)
 static BOT_FAIL_KIND: AtomicU32 = AtomicU32::new(0);
+
+/// MSC 门:BOT 命令全局串行化(CBW→Data→CSW 三阶段之间线程阻塞,不许
+/// 被同/异盘命令插队——原串行化由 XHCI 锁跨事务持有提供,事件驱动化后
+/// 改独立阻塞门,等待者睡眠不烧 CPU)。
+static MSC_GATE: crate::sync::BlockGate = crate::sync::BlockGate::new();
+
+fn msc_gate_acquire() {
+    MSC_GATE.acquire();
+}
+
+fn msc_gate_release() {
+    MSC_GATE.release();
+}
 
 /// BOT 传输原语(内核内部):执行一条 10 字节 SCSI 命令,数据经暂存页
 /// 中转。传输故障(超时/相位错)自动复位恢复+重试;设备端拒绝
@@ -1064,44 +1254,31 @@ static BOT_FAIL_KIND: AtomicU32 = AtomicU32::new(0);
 fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<usize, ()> {
     BOT_DIAG.0.store(1, Ordering::Release);
     BOT_DIAG.1.store(crate::time::now_ns(), Ordering::Release);
-    let r = (|| -> Result<usize, ()> {
-        let mut guard = XHCI.lock();
-        let Some(c) = guard.as_mut() else { return Err(()) };
-        let mut regs = MSC_DEVS.lock();
-        let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
+    msc_gate_acquire();
+    let mut attempt = || -> Result<usize, ()> {
         let data = if buf.is_empty() {
             None
         } else {
             Some((buf.as_mut_ptr(), buf.len(), dir_in))
         };
-        unsafe { msc_cmd(c, m, cb, data) }
-    })();
+        unsafe { msc_cmd_block(disk, cb, data) }
+    };
+    let mut r = attempt();
     let fail_kind = BOT_FAIL_KIND.swap(0, Ordering::AcqRel);
     if r.is_err() && fail_kind == 0 {
         // 传输故障:复位恢复 + 整段重试一次
-        let mut guard = XHCI.lock();
-        if let Some(c) = guard.as_mut() {
-            let mut regs = MSC_DEVS.lock();
-            if let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) {
-                unsafe { msc_reset_recovery(c, m) };
+        {
+            let mut guard = XHCI.lock();
+            if let Some(c) = guard.as_mut() {
+                let mut regs = MSC_DEVS.lock();
+                if let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) {
+                    unsafe { msc_reset_recovery(c, m) };
+                }
             }
         }
-        drop(guard);
-        let r2 = (|| -> Result<usize, ()> {
-            let mut guard = XHCI.lock();
-            let Some(c) = guard.as_mut() else { return Err(()) };
-            let mut regs = MSC_DEVS.lock();
-            let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
-            let data = if buf.is_empty() {
-                None
-            } else {
-                Some((buf.as_mut_ptr(), buf.len(), dir_in))
-            };
-            unsafe { msc_cmd(c, m, cb, data) }
-        })();
-        BOT_DIAG.0.store(0, Ordering::Release);
-        return r2;
+        r = attempt();
     }
+    msc_gate_release();
     BOT_DIAG.0.store(0, Ordering::Release);
     r
 }
@@ -1205,7 +1382,7 @@ unsafe fn configure_msc(
     {
         let mut regs = MSC_DEVS.lock();
         let m = regs.get_mut(idx).ok_or(())?;
-        msc_cmd(c, m, &cb, Some((cap.as_mut_ptr(), cap.len(), true)))?;
+        msc_cmd_spin(c, m, &cb, Some((cap.as_mut_ptr(), cap.len(), true)))?;
         m.sectors = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]).wrapping_add(1);
         crate::idt::serial_hex_line("[XHCI] msc sectors=", m.sectors as u64);
         // 分区基址:GPT 优先(LBA1 "EFI PART" 签名 → 首个非空分区项;
@@ -1216,7 +1393,7 @@ unsafe fn configure_msc(
         let mut rc = [0u8; 10];
         rc[0] = 0x28; // READ(10), LBA 0, 1 扇区
         rc[8] = 1;
-        msc_cmd(c, m, &rc, Some((mbr.as_mut_ptr(), mbr.len(), true)))?;
+        msc_cmd_spin(c, m, &rc, Some((mbr.as_mut_ptr(), mbr.len(), true)))?;
         let mut gpt = mbr[0x1BE + 4] == 0xEE; // 保护 MBR
         if !gpt && (mbr[510] != 0x55 || mbr[511] != 0xAA) {
             // 无 MBR:探测 LBA1 是否直接是 GPT 头(纯 GPT 盘)
@@ -1225,7 +1402,7 @@ unsafe fn configure_msc(
             gh[0] = 0x28;
             gh[5] = 1; // LBA 1
             gh[8] = 1;
-            if msc_cmd(c, m, &gh, Some((probe.as_mut_ptr(), probe.len(), true))).is_ok()
+            if msc_cmd_spin(c, m, &gh, Some((probe.as_mut_ptr(), probe.len(), true))).is_ok()
                 && &probe[0..8] == b"EFI PART"
             {
                 gpt = true;
@@ -1241,7 +1418,7 @@ unsafe fn configure_msc(
             gh[4] = 0;
             gh[5] = 1; // LBA 1
             gh[8] = 1;
-            msc_cmd(c, m, &gh, Some((hdr.as_mut_ptr(), hdr.len(), true)))?;
+            msc_cmd_spin(c, m, &gh, Some((hdr.as_mut_ptr(), hdr.len(), true)))?;
             if &hdr[0..8] == b"EFI PART" {
                 let pe_lba = u64::from_le_bytes([
                     hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
@@ -1256,7 +1433,7 @@ unsafe fn configure_msc(
                     re[3] = (pe_lba >> 16) as u8;
                     re[2] = (pe_lba >> 24) as u8;
                     re[8] = 1;
-                    msc_cmd(c, m, &re, Some((ent.as_mut_ptr(), ent.len(), true)))?;
+                    msc_cmd_spin(c, m, &re, Some((ent.as_mut_ptr(), ent.len(), true)))?;
                     let per = 512 / esz;
                     for i in 0..per {
                         let off = i * esz;
@@ -1453,9 +1630,9 @@ fn doorbell_for(base: *mut u8) -> *mut u8 {
 }
 
 /// MSI/MSI-X 中断入口(向量 68):清 IMAN.IP → drain 事件环。
-/// 中断上下文不可自旋等锁(持有者可能在进程上下文自旋等本中断)——
-/// try_lock 失败直接返回:ep_xfer/cmd_wait 的自旋循环内联消费事件,
-/// 持锁者会自服务。未启用消息中断的控制器本函数永不被投递(tick 兜底)。
+/// 中断上下文不可自旋等锁——try_lock 失败直接返回(MSC 命令路径只在
+/// 提交瞬间短暂持锁,等待全程锁是空的,本函数几乎必成)。try_lock
+/// 失败的残余场景由 tick 兜底 drain 覆盖。
 pub fn handle_interrupt() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
@@ -1480,9 +1657,8 @@ pub fn tick() {
     // 门铃补踢/事件排空仍每 tick(输入延迟敏感)。
     static SCAN_DIV: AtomicU64 = AtomicU64::new(0);
     let scan_ports = SCAN_DIV.fetch_add(1, Ordering::AcqRel) % 50 == 0;
-    // try_lock:锁可能被进程上下文的 MSC 命令持有(自旋等 USB 完成)——
-    // tick 在中断上下文 lock() 会自旋到死(持有者被抢占无法恢复)。
-    // 忙时跳过本轮,命令路径自己 drain 事件。
+    // try_lock:MSC 命令路径只在 TRB 提交瞬间短暂持锁(等待在锁外阻塞),
+    // 本函数几乎必成;偶发竞争跳过一轮无害。
     let Some(mut guard) = XHCI.try_lock() else { return };
     let Some(c) = guard.as_mut() else { return };
     unsafe {

@@ -146,6 +146,26 @@ static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
     inited: false,
 });
 
+/// I/O 门:全部公共入口(read_at/write_at/flush/snap_*)先过此门再取
+/// CACHE 锁。临界区含阻塞物理 I/O(USB MSC 传输等待),CACHE 自旋锁
+/// 本身不能睡——门外阻塞让出,持有者睡眠等 I/O 时等待者也睡眠,
+/// IRQ/tick 正常运行(否则"挂载 USB 盘后全系统极卡":每条 USB 命令
+/// 期间其他线程的任何块 I/O 都在自旋等一个睡眠者)。所有外部调用
+/// 路径都是进程上下文(syscall/FS 进程);IRQ 不触碰 blkcache。
+static IO_GATE: crate::sync::BlockGate = crate::sync::BlockGate::new();
+
+struct IoGuard;
+impl Drop for IoGuard {
+    fn drop(&mut self) {
+        IO_GATE.release();
+    }
+}
+
+fn io_gate() -> IoGuard {
+    IO_GATE.acquire();
+    IoGuard
+}
+
 fn slot_of(vol: usize, number: u64) -> usize {
     (vol as u64)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -402,6 +422,7 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
             store_register(StoreKind::Ahci, i);
         }
     }
+    let _g = io_gate();
     let mut c = CACHE.lock();
     if c.slots.is_empty() {
         c.slots.resize_with(CACHE_BLOCKS, || None);
@@ -533,6 +554,7 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if end > volume_block_limit(vol) {
         return Err(());
     }
+    let _g = io_gate();
     let mut c = CACHE.lock();
     if !c.inited {
         return if phys_read(vol, block, buffer) { Ok(()) } else { Err(()) };
@@ -581,6 +603,7 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if block + nblocks_check as u64 > volume_block_limit(vol) {
         return Err(());
     }
+    let _g = io_gate();
     let mut c = CACHE.lock();
     if !c.inited {
         return if phys_write(vol, block, buffer) { Ok(()) } else { Err(()) };
@@ -716,6 +739,7 @@ fn writeback_locked(c: &mut Cache, all: bool) -> Result<(), ()> {
 /// 拔盘:丢弃指定卷的全部缓存块。脏块无处可写一并丢弃——
 /// 安全拔出请先 eject/unmount(会先 flush)。
 pub fn invalidate_vol(vol: usize) {
+    let _g = io_gate();
     let mut c = CACHE.lock();
     let mut dropped_dirty = 0usize;
     for slot in c.slots.iter_mut() {
@@ -739,6 +763,7 @@ pub fn invalidate_vol(vol: usize) {
 
 /// flush:全部脏块按序回写 + 设备 FLUSH。
 pub fn flush() -> Result<(), ()> {
+    let _g = io_gate();
     let mut c = CACHE.lock();
     writeback_locked(&mut c, true)?;
     drop(c);
@@ -751,6 +776,7 @@ pub fn flush() -> Result<(), ()> {
 
 /// 快照创建(强制 flush 后注册)。返回快照 id。
 pub fn snap_create() -> Result<u64, ()> {
+    let _g = io_gate();
     let mut c = CACHE.lock();
     if !c.inited {
         return Err(());
@@ -768,6 +794,7 @@ pub fn snap_create() -> Result<u64, ()> {
 
 /// 快照删除(空间不回收,仅失效)。
 pub fn snap_delete(id: u64) -> Result<(), ()> {
+    let _g = io_gate();
     let mut c = CACHE.lock();
     c.active.remove(id);
     persist_sb_locked(&mut c);
@@ -776,6 +803,7 @@ pub fn snap_delete(id: u64) -> Result<(), ()> {
 
 /// 快照列表。
 pub fn snap_list() -> Vec<u64> {
+    let _g = io_gate();
     let c = CACHE.lock();
     c.active.ids.clone()
 }
@@ -783,6 +811,7 @@ pub fn snap_list() -> Vec<u64> {
 /// 快照恢复:受影响块按日志回写磁盘,缓存同步;调用方(syscall 层)
 /// 随后必须重挂载文件系统(内存世代/分配器状态作废)。
 pub fn snap_restore(id: u64) -> Result<(), ()> {
+    let _g = io_gate();
     let mut c = CACHE.lock();
     if !c.inited {
         return Err(());
