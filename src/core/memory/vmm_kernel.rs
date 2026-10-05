@@ -71,11 +71,19 @@ unsafe fn ensure_child(parent_phys: u64, index: usize) -> u64 {
     child
 }
 
+static PREMAP_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+static PREMAP_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Ensure a 4 KiB page in the sparse high-half physical map is present.
 /// Callers may then retain the returned direct-map pointer.
+///
+/// 注意:本函数只在**启动预映射**(premap_high_map)覆盖不到的物理地址上
+/// 才会写页表。预映射完成后它对全部 RAM 是纯查询(比较 PTE 即返回),
+/// 因为运行时在任意 CR3 上下文写页表页(identity 指针)只在内核页表
+ /// 激活时安全——曾有用户 CR3 上下文的调用静默把 PTE 写进用户地址空间,
+ /// 内核随后 memcpy 到"已 ensure"的别名页 #PF(实测 phys 0x400f9000)。
 pub(super) fn ensure_phys_mapping(phys: u64) {
-    static LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
-    let _guard = LOCK.lock();
+    let _guard = PREMAP_LOCK.lock();
     unsafe {
         if PHYS_MAP_BASE.checked_add(phys).is_none() {
             crate::idt::serial_hex_line("[VMM] ensure_phys_mapping overflow phys=", phys);
@@ -96,13 +104,58 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
         let pt = ensure_child(pd, idx(virt, 2));
         let leaf = table_ptr(pt);
         let slot = idx(virt, 1);
-        let target = phys | PTE_GLOBAL | PTE_WRITABLE | PTE_PRESENT;
+        // target 必须用 4K 对齐页:phys 带偏移会把偏移位写进 PTE 标志位,
+        // 同页不同偏移的调用互相覆盖(PTE 抖动 + 每次误判"新映射")
+        let page = phys & !(crate::pmm::PAGE_SIZE as u64 - 1);
+        let target = page | PTE_GLOBAL | PTE_WRITABLE | PTE_PRESENT;
         let current = *leaf.add(slot);
         if current != target {
-            *leaf.add(slot) = target;
-            core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            // 页已在(无论何种属性变体)则视为已映射,静默返回
+            if current & PTE_PRESENT == 0 || current & ADDR_MASK != page {
+                *leaf.add(slot) = target;
+                core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+                if PREMAP_DONE.load(core::sync::atomic::Ordering::Acquire) {
+                    // 预映射覆盖全部管理 RAM;走到这里说明是 MMIO/非常规物理地址
+                    // (或漏登记的 RAM)——取证而非 panic,保持可用性。
+                    crate::idt::serial_hex_line("[VMM] late phys mapping phys=", phys);
+                }
+            }
         }
     }
+}
+
+/// 启动预映射:把 PMM 管理的全部 RAM 帧一次性映射进 sparse 高端窗口。
+/// **只在内核 CR3 激活的启动早期执行**(identity 页表写安全)。
+/// 之后 phys_win/phys_win_high 对任何 RAM 页的 ensure 都是纯查询——
+/// 运行时任何上下文(含用户 CR3 的 syscall/服务 rpc)访问高端别名都不
+/// 依赖页表分配,页表页也绝不会被运行时复用/清零(此前 PT 页运行时
+/// 分配曾被可疑地与数据帧重叠,清零抹掉已建 PTE → 内核 memcpy #PF)。
+pub fn premap_high_map() {
+    let _guard = PREMAP_LOCK.lock();
+    unsafe {
+        crate::pmm::for_each_frame_range(|first_phys, frame_count| {
+            for i in 0..frame_count {
+                let phys = first_phys + (i as u64) * 0x1000;
+                let virt = PHYS_MAP_BASE + phys;
+                let pml4_slot = idx(virt, 4);
+                if pml4_slot < 256 {
+                    continue;
+                }
+                let pml4 = (&raw const KERN_PML4) as u64;
+                let pdpt = ensure_child(pml4, pml4_slot);
+                let pd = ensure_child(pdpt, idx(virt, 3));
+                let pt = ensure_child(pd, idx(virt, 2));
+                let leaf = table_ptr(pt);
+                let slot = idx(virt, 1);
+                let target = phys | PTE_GLOBAL | PTE_WRITABLE | PTE_PRESENT;
+                // 新映射,无陈旧 TLB 项,无需 invlpg
+                if *leaf.add(slot) != target {
+                    *leaf.add(slot) = target;
+                }
+            }
+        });
+    }
+    PREMAP_DONE.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Make a physical byte range continuously available through the sparse

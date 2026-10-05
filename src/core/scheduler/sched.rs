@@ -1152,22 +1152,38 @@ pub fn yield_current() {
 /// 注册定时器(无丢失唤醒窗口),出队后直接切走。定时器到期或显式
 /// wake_thread(其会撤定时器/重入队)恢复运行。仅限进程上下文。
 pub fn block_current_ticks(dl: u64) {
+    // tick(10ms 粒度)→ 单调 ns:定时器堆/睡眠死线统一用 ns
+    // (pop_due(now_ns) 对齐;裸 tick 计数当死线会永远"已到期")。
+    let deadline_ns = crate::time::deadline_ns_from_ticks(dl);
     let cur_pid = current_pid();
     let cur_tid = current_tid();
     {
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                t.sleep_until = dl;
+                t.sleep_until = deadline_ns;
                 t.state = ThreadState::Blocked;
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
-                crate::timer::add(dl, cur_pid, cur_tid);
+                crate::timer::add(deadline_ns, cur_pid, cur_tid);
             }
         }
     }
     // 阻塞线程必须离开就绪队列(同 yield_current,防饿死/空转)
     rq_remove_all(cur_pid, cur_tid);
+    // tickless 关键:把 LAPIC one-shot 重臂到最近死线。重臂链只在
+    // sched::tick 里延续——若链已断(空闲期无人重臂),阻塞等待会
+    // 既没有兜底唤醒也没有 tick drain,USB MSC 阻塞读曾因此死等 10s
+    // 超时(事件就躺在事件环里没人消费)。
+    arm_timer_deadline_ns(deadline_ns);
     schedule();
+}
+
+/// tickless:把 LAPIC one-shot 重臂到 ns 死线(阻塞注册定时器后调用,
+/// 保证兜底唤醒/死线 tick 必然发生)。进程上下文专用。
+pub fn arm_timer_deadline_ns(deadline_ns: u64) {
+    let now = crate::time::now_ns();
+    let delta = deadline_ns.saturating_sub(now).max(50_000); // ≥50µs
+    crate::apic::arm_ap_timer(crate::apic::ns_to_count(delta));
 }
 
 /// Voluntarily give another runnable thread a turn without blocking this one.

@@ -159,6 +159,13 @@ pub fn now_ns() -> u64 {
     sec_part.saturating_add(rem_part)
 }
 
+/// tick 计数死线 → 单调 ns 死线。定时器堆/sleep_until 统一 ns 单位
+/// (pop_due(now_ns) 比较)——裸 tick 计数当死线会永远 ≤ now_ns,
+/// 即"下一 tick 立刻到期",睡眠精度全废。
+pub fn deadline_ns_from_ticks(dl: u64) -> u64 {
+    now_ns().saturating_add(dl.saturating_sub(ticks()).saturating_mul(10_000_000))
+}
+
 /// boot_start 起的纳秒数（事件耗时/性能基线）。
 pub fn ns_since_boot_start() -> u64 {
     now_ns().saturating_sub(BOOT_START_TICK.load(Ordering::Relaxed).saturating_mul(10_000_000))

@@ -587,3 +587,20 @@ pub fn enable_high_memory() {
         state.regions.len(),
     );
 }
+
+/// 枚举全部管理帧范围 (起始物理地址, 帧数)——供 VMM 启动预映射使用。
+/// **先快照后遍历**:回调内允许 pmm 分配(预映射建页表页要用),持锁
+/// 执行回调会自死锁。
+pub fn for_each_frame_range(mut f: impl FnMut(PhysAddr, usize)) {
+    let ranges: Vec<(PhysAddr, usize)> = {
+        let state = PMM.lock();
+        state
+            .regions
+            .iter()
+            .map(|r| (r.first_frame as PhysAddr * PAGE_SIZE as PhysAddr, r.frame_count))
+            .collect()
+    };
+    for (first_phys, frame_count) in ranges {
+        f(first_phys, frame_count);
+    }
+}

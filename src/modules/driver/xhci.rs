@@ -515,9 +515,13 @@ unsafe fn control_transfer(
 
     // Data Stage(可选;DIR bit16:IN=1)
     if data_len > 0 {
+        // DMA 地址必须经 dma_phys 换算:内核线程栈自 phys_win 别名化后
+        // 是高端 VA(0xffff8000...),裸 VA 当 DMA 地址 = 18TB 垃圾物理,
+        // 设备把数据 DMA 到虚无 → 描述符全零(VID/PID=0 根因)。
+        let Some(dma) = dma_phys(data as u64) else { return Err(()) };
         let mut data_trb = Trb::zero();
-        data_trb.0[0] = data as u64 as u32;
-        data_trb.0[1] = (data as u64 >> 32) as u32;
+        data_trb.0[0] = dma as u32;
+        data_trb.0[1] = (dma >> 32) as u32;
         data_trb.0[2] = data_len as u32;
         let dir_bit = if dir_in { 1 << 16 } else { 0 };
         data_trb.0[3] = (TRB_TYPE_DATA << 10) | dir_bit | cycle;
@@ -758,10 +762,11 @@ pub fn hid_diag_tick() {
     let r = HID_RING.lock();
     let waiting = HID_WAITER.lock().is_some();
     let msg = alloc::format!(
-        "[HID] diag ring={} waiting={} bot={}\n",
+        "[HID] diag ring={} waiting={} bot={} irq={}\n",
         r.len(),
         waiting as u8,
         BOT_DIAG.0.load(Ordering::Acquire),
+        IRQ_COUNT.load(Ordering::Acquire),
     );
     crate::idt::serial_line(&msg);
 }
@@ -994,6 +999,16 @@ fn ep_wait(slot: usize, epid: usize, len: usize) -> Result<usize, ()> {
     let deadline = crate::time::now_ns() + 10_000_000_000u64;
     loop {
         msc_block_current(crate::time::ticks().saturating_add(5));
+        // 防御性内联 drain:tickless 下兜底唤醒与 tick 可能错拍,MSI 也
+        // 可能丢失——醒来先自排空事件环(try_lock:忙则留给 tick/IRQ),
+        // 完成事件经 msc_transfer_event 置 state 后本循环立刻可见
+        if let Some(mut guard) = XHCI.try_lock() {
+            if let Some(c) = guard.as_mut() {
+                unsafe {
+                    drain_events(c);
+                }
+            }
+        }
         let res = {
             let mut w = MSC_WAIT.lock();
             match w.take() {
@@ -1013,6 +1028,7 @@ fn ep_wait(slot: usize, epid: usize, len: usize) -> Result<usize, ()> {
         }
         if crate::time::now_ns() >= deadline {
             MSC_WAIT.lock().take();
+            crate::idt::serial_hex_line("[XHCI] msc wait timeout slot=", slot as u64);
             return Err(());
         }
     }
@@ -1027,6 +1043,9 @@ fn msc_transfer_event(slot: usize, epid: usize, cc: u32, remaining: u32) {
             Some(m) if m.slot == slot && m.epid == epid && m.state == 0 => {
                 m.remaining = remaining;
                 m.state = if cc == CC_SUCCESS || cc == 13 { 1 } else { 2 };
+                if m.state == 2 {
+                    crate::idt::serial_hex_line("[XHCI] msc evt cc=", cc as u64);
+                }
                 (m.pid, m.tid)
             }
             _ => return,
@@ -1142,7 +1161,10 @@ unsafe fn msc_cmd_block(
     };
     let (slot, ep_out, ep_in, cbw, stage, csw, tag) = {
         let mut regs = MSC_DEVS.lock();
-        let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
+        let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else {
+            crate::idt::serial_hex_line("[XHCI] msc cmd dead disk=", disk as u64);
+            return Err(());
+        };
         m.tag = m.tag.wrapping_add(1);
         (m.slot, m.ep_out, m.ep_in, m.cbw, m.stage, m.csw, m.tag)
     };
@@ -1232,6 +1254,8 @@ unsafe fn msc_reset_recovery(c: &mut XhciController, m: &mut MscDev) {
 
 /// BOT 阶段探针(诊断):stage 0=空闲 1=BOT 在飞;打包 slot 与时间戳。
 static BOT_DIAG: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
+/// 中断入口计数(诊断:MSI 在 TCG 下是否真投递;0 = 全靠 tick 轮询)
+static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 上次 BOT 失败种类:0=无 1=设备端拒绝(CSW status≠0,复位无意义)
 static BOT_FAIL_KIND: AtomicU32 = AtomicU32::new(0);
 
@@ -1482,8 +1506,11 @@ pub fn init() -> Result<(), ()> {
         pci.bus, pci.dev, pci.fun, 0x04,
         (command | 0x2 | 0x4) & !0x400, // MEM + BUSMASTER,关 INTx
     );
-    // 持久窗口:xHCI 与 AHCI 并存,共享 MMIO 窗口会被互相重映射踩踏
-    let base = crate::vmm::map_mmio_persistent(pci.abar & !0xF);
+    // 共享高端别名窗口:xHCI 寄存器会被用户 CR3 上下文访问(syscall 内
+    // 的块 I/O 门铃/事件环)——旧的 0xC0000000 持久窗口在 PML4[0],用户
+    // CR3 下门铃写到用户地址空间,设备收不到 → USB 块 I/O 10s 超时。
+    // 高端映射 init 时建好(内核 CR3),各地址空间共享。
+    let base = crate::vmm::map_mmio_high(pci.abar & !0xF, 0x10000);
     crate::idt::serial_line("[XHCI] mmio mapped");
     unsafe {
         let caplen = read32(base, RC_CAPLENGTH) & 0xFF;
@@ -1634,6 +1661,7 @@ fn doorbell_for(base: *mut u8) -> *mut u8 {
 /// 提交瞬间短暂持锁,等待全程锁是空的,本函数几乎必成)。try_lock
 /// 失败的残余场景由 tick 兜底 drain 覆盖。
 pub fn handle_interrupt() {
+    IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1852,9 +1880,14 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     // 4) GET_DESCRIPTOR(Device, 18B)→ 打印 VID/PID
     let mut desc = [0u8; 18];
     let setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
-    if control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true).is_err() {
-        fail!(());
-    }
+    let n = match control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true) {
+        Ok(n) => n,
+        Err(_) => fail!(()),
+    };
+    // 取证:desc 指针(DMA 落点)/传输字节数/首字节(零=数据没到)
+    crate::idt::serial_hex_line("[XHCI] desc ptr=", desc.as_mut_ptr() as u64);
+    crate::idt::serial_hex_line("[XHCI] desc got=", n as u64);
+    crate::idt::serial_hex_line("[XHCI] desc0=", (desc[0] as u64) | ((desc[1] as u64) << 8));
     crate::idt::serial_line("[XHCI] enum: desc read");
     let vid = u16::from_le_bytes([desc[8], desc[9]]);
     let pid = u16::from_le_bytes([desc[10], desc[11]]);

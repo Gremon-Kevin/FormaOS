@@ -42,19 +42,21 @@ pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
     // 空手:阻塞至报表到达(IRQ 唤醒)或 100ms 兜底超时。标记 Blocked 后
     // **必须 set_resched**——pick_next 只在 need_resched 时切换,否则 trap
     // 出口照常 iret,驱动立即再打 syscall → 百万次/秒风暴拖垮全系统。
-    let dl = crate::time::ticks().saturating_add(10);
+    let dl_ns = crate::time::deadline_ns_from_ticks(crate::time::ticks().saturating_add(10));
     {
         let mut procs = crate::process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                t.sleep_until = dl;
+                t.sleep_until = dl_ns;
                 t.state = crate::process::ThreadState::Blocked;
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口。
                 // 无条件标记(容忍队列残留项,出队自愈)
-                crate::timer::add(dl, pid, tid);
+                crate::timer::add(dl_ns, pid, tid);
             }
         }
     }
+    // tickless:重臂 one-shot 到兜底死线(否则空闲期可能无 tick 兜底)
+    crate::sched::arm_timer_deadline_ns(dl_ns);
     crate::sched::schedule();
     0
 }

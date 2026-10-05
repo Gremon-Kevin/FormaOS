@@ -25,9 +25,11 @@ pub const MMIO_WINDOW_BASE: u64 = 0x0000_0000_C000_0000;
 
 #[inline(always)]
 pub fn phys_win(phys: PhysAddr) -> *mut u8 {
-    if phys < BOOTSTRAP_IDENTITY_LIMIT {
-        return phys as *mut u8;
-    }
+    // 一律走共享高端别名,不走 <1GiB identity 捷径:identity VA 只在
+    // 内核 CR3 下指向该物理页,用户 CR3 上下文(syscall 内的块 I/O、
+    // 服务 rpc)下会写到用户地址空间——同物理地址在高端窗口(经
+    // PML4[256] 共享)任何 CR3 都指向同一物理页。启动预映射
+    // (premap_high_map)已覆盖全部 RAM,这里的 ensure 对 RAM 是纯查询。
     let page = phys & !(PAGE_SIZE as u64 - 1);
     kernel::ensure_phys_mapping(page);
     (PHYS_MAP_BASE + phys) as *mut u8
@@ -449,7 +451,7 @@ pub use access::{
 };
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
-    init, init_pat, map_phys_pages, map_physical_range,
+    init, init_pat, map_phys_pages, map_physical_range, premap_high_map,
     switch_kernel_pd, switch_pd,
 };
 pub use user::{
@@ -464,6 +466,21 @@ pub fn phys_win_high(phys: PhysAddr) -> *mut u8 {
 /// 与 phys_win 不同，不走 <1 GiB identity 捷径：identity 仅在 CR3=内核页表时有效，而 service_fs 的 rpc 在用户进程页表上下文执行，identity 地址会写到错误页。用户页经 PML4[256] 与内核共享同一棵高端映射树，故高端映射在任何上下文都安全。
     let page = phys & !(PAGE_SIZE as u64 - 1);
     kernel::ensure_phys_mapping(page);
+    (PHYS_MAP_BASE + phys) as *mut u8
+}
+
+/// 把设备 MMIO 区间映射进**共享高端窗口**(PML4[256] 树,所有 CR3 可见)。
+/// 供会被用户 CR3 上下文访问的设备寄存器使用(xHCI 门铃/事件环在
+/// syscall 内的块 I/O 中触碰);映射在 init(内核 CR3)时建立,GLOBAL
+/// 位使各地址空间共享。返回的 VA 必须保存复用,勿每次重映射。
+pub fn map_mmio_high(phys: u64, size: usize) -> *mut u8 {
+    let aligned = phys & !0xFFF;
+    let end = (phys + size as u64 + 0xFFF) & !0xFFF;
+    let mut p = aligned;
+    while p < end {
+        kernel::ensure_phys_mapping(p);
+        p += 0x1000;
+    }
     (PHYS_MAP_BASE + phys) as *mut u8
 }
 

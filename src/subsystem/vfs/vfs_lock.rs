@@ -168,7 +168,8 @@ pub fn release_pid_locks(pid: u32) {
 fn sleep_one_tick() {
     let pid = crate::sched::current_pid();
     let tid = crate::sched::current_tid();
-    let deadline = crate::time::ticks().saturating_add(1);
+    // tick→ns:定时器堆统一 ns 单位(pop_due(now_ns) 比较)
+    let deadline = crate::time::deadline_ns_from_ticks(crate::time::ticks().saturating_add(1));
     {
         let mut procs = crate::process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
@@ -181,5 +182,7 @@ fn sleep_one_tick() {
             }
         }
     }
+    // tickless:重臂 one-shot 到死线,保证 1-tick 唤醒必然发生
+    crate::sched::arm_timer_deadline_ns(deadline);
     crate::sched::yield_current();
 }

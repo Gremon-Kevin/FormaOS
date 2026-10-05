@@ -362,6 +362,11 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     entropy::init(seed, strong_entropy);
     idt::serial_line("[BOOT] entropy initialized");
     pmm::enable_high_memory();
+    // 全部 RAM 预映射进 sparse 高端窗口(内核 CR3 下;此后运行时任何
+    // 上下文的 ensure 都是纯查询,页表页不再运行时分配——曾致内核
+    // memcpy 写别名页 #PF)。必须在堆扩展/任何用户上下文映射之前。
+    vmm::premap_high_map();
+    idt::serial_line("[BOOT] high map premapped");
     heap::enable_expansion();
     // 飞行环物理地址:内核是 PIE,符号值是镜像内偏移,物理落点每次
     // 装载不同——打到这里供宿主测试直接 pmemsave 定位。
