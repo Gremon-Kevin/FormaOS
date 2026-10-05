@@ -26,16 +26,37 @@ pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
     }
     let mut kind = 0u32;
     let mut buf = [0u8; 8];
-    if !crate::xhci::hid_report_pop(&mut kind, &mut buf) {
-        return 0;
+    // 先登记等待者再 pop(压掉 pop-fail/push 的竞态窗口);虚假唤醒无害
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    crate::xhci::hid_waiter_register(pid, tid);
+    if crate::xhci::hid_report_pop(&mut kind, &mut buf) {
+        if copy_to_user(kind_ptr, &kind.to_le_bytes()).is_err() {
+            return EFAULT;
+        }
+        if copy_to_user(buf_ptr, &buf).is_err() {
+            return EFAULT;
+        }
+        return 1;
     }
-    if copy_to_user(kind_ptr, &kind.to_le_bytes()).is_err() {
-        return EFAULT;
+    // 空手:阻塞至报表到达(IRQ 唤醒)或 100ms 兜底超时。标记 Blocked 后
+    // **必须 set_resched**——pick_next 只在 need_resched 时切换,否则 trap
+    // 出口照常 iret,驱动立即再打 syscall → 百万次/秒风暴拖垮全系统。
+    let dl = crate::time::ticks().saturating_add(10);
+    {
+        let mut procs = crate::process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                t.sleep_until = dl;
+                t.state = crate::process::ThreadState::Blocked;
+                // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口。
+                // 无条件标记(容忍队列残留项,出队自愈)
+                crate::timer::add(dl, pid, tid);
+            }
+        }
     }
-    if copy_to_user(buf_ptr, &buf).is_err() {
-        return EFAULT;
-    }
-    1
+    crate::sched::schedule();
+    0
 }
 
 // -----------------------------------------------------------------------

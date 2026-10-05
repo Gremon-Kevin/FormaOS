@@ -15,7 +15,7 @@
 use crate::sync::SpinLock;
 use crate::vmm;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // -----------------------------------------------------------------------
 // PCI 枚举(复用 ahci.rs 的 PCI 配置空间访问)
@@ -695,18 +695,39 @@ struct HidReport {
 
 static HID_RING: SpinLock<Vec<HidReport>> = SpinLock::new(Vec::new());
 
-fn hid_ring_push(kind: u8, data: &[u8]) {
-    let mut r = HID_RING.lock();
-    if r.len() >= 64 {
-        r.remove(0);
+/// 等待报表的驱动线程(单消费者;irq 灌入时立即唤醒)。
+static HID_WAITER: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
+
+fn hid_waiter_wake() {
+    let waiter = {
+        let mut w = HID_WAITER.lock();
+        w.take()
+    };
+    if let Some((pid, tid)) = waiter {
+        // 撤销兜底定时器(防双份唤醒),再从 IRQ 唤醒(wake_thread 内部
+        // 只对 Blocked 线程置 Runnable 入队;中断出口切换)
+        crate::timer::cancel_for(pid, tid);
+        crate::sched::wake_thread(pid, tid);
     }
-    let mut d = [0u8; 8];
-    let n = data.len().min(8);
-    d[..n].copy_from_slice(&data[..n]);
-    r.push(HidReport { kind, len: n as u8, data: d });
 }
 
-/// SYS_UDRV_HID_READ:弹出至多一份原始报表;无报表返回 false。
+fn hid_ring_push(kind: u8, data: &[u8]) {
+    {
+        let mut r = HID_RING.lock();
+        if r.len() >= 64 {
+            r.remove(0);
+        }
+        let mut d = [0u8; 8];
+        let n = data.len().min(8);
+        d[..n].copy_from_slice(&data[..n]);
+        r.push(HidReport { kind, len: n as u8, data: d });
+    }
+    // 报表进环后立即唤醒等待的类驱动(IRQ 上下文)
+    hid_waiter_wake();
+}
+
+/// SYS_UDRV_HID_READ:弹出至多一份原始报表;无报表返回 false(调用方
+/// 可登记等待者后阻塞,见 hid_waiter_register)。
 pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
     let mut r = HID_RING.lock();
     match r.is_empty() {
@@ -718,6 +739,29 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
             true
         }
     }
+}
+
+/// 登记报表等待线程(空手 hid_read 时;配合 syscall 返回后线程阻塞)。
+pub fn hid_waiter_register(pid: u32, tid: u32) {
+    *HID_WAITER.lock() = Some((pid, tid));
+}
+
+/// 诊断:输入死链定位(tick 周期调用,5s 一行)。ring 深度持续增长 =
+/// IRQ 活着但唤醒丢失;ring 恒 0 且 waiter 恒挂 = IRQ/重装停止。
+pub fn hid_diag_tick() {
+    static DIV: AtomicU64 = AtomicU64::new(0);
+    if DIV.fetch_add(1, Ordering::AcqRel) % 500 != 0 {
+        return;
+    }
+    let r = HID_RING.lock();
+    let waiting = HID_WAITER.lock().is_some();
+    let msg = alloc::format!(
+        "[HID] diag ring={} waiting={} bot={}\n",
+        r.len(),
+        waiting as u8,
+        BOT_DIAG.0.load(Ordering::Acquire),
+    );
+    crate::idt::serial_line(&msg);
 }
 
 /// Transfer Event 分发(drain_events 调用):HID 报表消费 + 重新装载。
@@ -738,6 +782,15 @@ unsafe fn hid_transfer_event(
         let mut reg = HID_DEVS.lock();
         (reg[i].kind, reg[i].buf)
     };
+    if cc != CC_SUCCESS && cc != 13 {
+        // 传输错误(如 QEMU tablet 的 cc=6 超时):**摘除该端点,停止重装载**
+        // ——错误→重装→再错误 是无限中断风暴,会吃光整个 CPU(全系统
+        // 卡死级);真机上一次错误也可能意味着设备已失效,宁可摘除。
+        // 单次打点,风暴不再发生。
+        crate::idt::serial_hex_line("[XHCI] hid ep error cc=", cc as u64);
+        HID_DEVS.lock().remove(i);
+        return;
+    }
     if cc == CC_SUCCESS || cc == 13 {
         // CC_SHORT_PACKET:实际收到的字节数 = 装载长度 - remaining
         let got = 8usize.saturating_sub(remaining as usize).min(8);
@@ -972,6 +1025,9 @@ unsafe fn msc_cmd(
         return Err(());
     }
     if status != 0 {
+        // CSW status=1:设备端拒绝了命令(如 vvfat 拒写)。这不是传输故障,
+        // 复位恢复无意义——标记后跳过 reset,快速失败。
+        BOT_FAIL_KIND.store(1, Ordering::Release);
         crate::idt::serial_hex_line("[XHCI] msc status=", status as u64);
         return Err(());
     }
@@ -997,11 +1053,41 @@ unsafe fn msc_reset_recovery(c: &mut XhciController, m: &mut MscDev) {
     crate::idt::serial_line("[XHCI] msc reset recovery");
 }
 
+/// BOT 阶段探针(诊断):stage 0=空闲 1=持锁传输中;打包 slot 与时间戳。
+static BOT_DIAG: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
+/// 上次 BOT 失败种类:0=无 1=设备端拒绝(CSW status≠0,复位无意义)
+static BOT_FAIL_KIND: AtomicU32 = AtomicU32::new(0);
+
 /// BOT 传输原语(内核内部):执行一条 10 字节 SCSI 命令,数据经暂存页
-/// 中转。失败自动 Mass Storage Reset + ClearFeature(HALT)后整段重试。
+/// 中转。传输故障(超时/相位错)自动复位恢复+重试;设备端拒绝
+/// (CSW status≠0)快速失败——对拒写的盘做复位只会白耗几秒锁。
 fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<usize, ()> {
-    for attempt in 0..2 {
-        let ok = (|| -> Result<usize, ()> {
+    BOT_DIAG.0.store(1, Ordering::Release);
+    BOT_DIAG.1.store(crate::time::now_ns(), Ordering::Release);
+    let r = (|| -> Result<usize, ()> {
+        let mut guard = XHCI.lock();
+        let Some(c) = guard.as_mut() else { return Err(()) };
+        let mut regs = MSC_DEVS.lock();
+        let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
+        let data = if buf.is_empty() {
+            None
+        } else {
+            Some((buf.as_mut_ptr(), buf.len(), dir_in))
+        };
+        unsafe { msc_cmd(c, m, cb, data) }
+    })();
+    let fail_kind = BOT_FAIL_KIND.swap(0, Ordering::AcqRel);
+    if r.is_err() && fail_kind == 0 {
+        // 传输故障:复位恢复 + 整段重试一次
+        let mut guard = XHCI.lock();
+        if let Some(c) = guard.as_mut() {
+            let mut regs = MSC_DEVS.lock();
+            if let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) {
+                unsafe { msc_reset_recovery(c, m) };
+            }
+        }
+        drop(guard);
+        let r2 = (|| -> Result<usize, ()> {
             let mut guard = XHCI.lock();
             let Some(c) = guard.as_mut() else { return Err(()) };
             let mut regs = MSC_DEVS.lock();
@@ -1013,18 +1099,11 @@ fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<
             };
             unsafe { msc_cmd(c, m, cb, data) }
         })();
-        if ok.is_ok() {
-            return ok;
-        }
-        if attempt == 0 {
-            let mut guard = XHCI.lock();
-            let Some(c) = guard.as_mut() else { return Err(()) };
-            let mut regs = MSC_DEVS.lock();
-            let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else { return Err(()) };
-            unsafe { msc_reset_recovery(c, m) };
-        }
+        BOT_DIAG.0.store(0, Ordering::Release);
+        return r2;
     }
-    Err(())
+    BOT_DIAG.0.store(0, Ordering::Release);
+    r
 }
 
 /// 读扇区(count ≤ 8,512B/扇区)。单条 READ(10) 覆盖整段;
@@ -1447,6 +1526,7 @@ pub fn tick() {
             }
         }
         drain_events(c);
+        hid_diag_tick();
         // HID 中断端点补门铃:QEMU xHCI 对无数据 NAK 的中断传输挂起 retry,
         // 之后只有门铃能重踢;打字间隔期间无人 kick → 输入断流。每 tick 补
         // 一脚踢活挂起的 retry(有按键即完成,无按键再 NAK 无害)。

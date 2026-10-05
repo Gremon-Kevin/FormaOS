@@ -28,13 +28,17 @@ const { Vm, sleep } = require('../testlib');
   await vm.type('root'); await vm.key('ret');
   if (!(await waitSerial(/exec \/System\/bin\/sh/, 30, 2000))) throw new Error('shell not started (serial)');
   console.log('SHELL at', ((Date.now() - t0) / 1000) | 0, 's');
-  await sleep(30000); // 等 usbdrv 枚举收敛(TCG 下逐台枚举,较慢)
-  // 不用 vm.line(内部等 VGA 提示符,framebuffer 接管后陈旧)——裸打字。
-  // 统一盘号:0=根卷,1=AHCI 数据盘,2=USB MSC(注册顺序编号)
+  // 等 USB 盘进注册表(串口事件驱动,无固定长睡)
+  if (!(await waitSerial(/msc vol_id=/, 60, 2000))) throw new Error('usb disk not registered');
+  console.log('USB DISK at', ((Date.now() - t0) / 1000) | 0, 's');
   await vm.type('mount 2'); await vm.key('ret');
-  // 跨过 blk_request 45s 超时线;结果全看串口取证
-  await sleep(55000);
-  await vm.type('ls /Volumes'); await vm.key('ret');
+  await sleep(6000);
+  await vm.type('ls /Volumes/disk2'); await vm.key('ret');
+  await sleep(6000);
+  await vm.type('cd /Volumes/disk2'); await vm.key('ret');
+  await sleep(6000);
+  await vm.type('ls'); await vm.key('ret');
+  await sleep(6000);
   await sleep(10000);
   console.log('E2E DONE');
   try { await vm.stop(); } catch {}

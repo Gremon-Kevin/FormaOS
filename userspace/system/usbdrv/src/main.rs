@@ -176,15 +176,17 @@ fn kbd_class_report(data: &[u8; 8]) {
     unsafe { (&raw mut KBD_PREV).write_volatile(*data) };
 }
 
-/// HID 报表泵:内核 IRQ 环 → 类解码 → 注入
-fn hid_pump() {
+/// HID 报表泵:内核 IRQ 环 → 类解码 → 注入。返回注入报表数。
+fn hid_pump() -> u32 {
     let mut kind: u32 = 0;
     let mut buf = [0u8; 8];
+    let mut n = 0u32;
     loop {
         let got = unsafe { kapi::hid_read(&mut kind, buf.as_mut_ptr()) };
         if got != 1 {
-            return;
+            return n;
         }
+        n += 1;
         match kind {
             1 => {
                 ensure_device(b"usbkbd\0", CLS_KEYBOARD);
@@ -202,16 +204,11 @@ fn hid_pump() {
 
 fn main() {
     klog("[usbdrv] starting (HID class; storage in kernel)\n");
-    let mut round: u64 = 0;
     loop {
-        round += 1;
-        // HID 报表泵(原始报表 → 类解码 → 注入)
+        // 阻塞式报表泵:hid_read 空手时在内核阻塞(IRQ 灌入报表即唤醒,
+        // 100ms 兜底重查心跳),驱动零轮询零 CPU;心跳/DSM 心跳由兜底
+        // 唤醒路径顺带驱动(每 100ms 至少一轮)。
         hid_pump();
-        if round % 500 == 0 {
-            heartbeat_all(); // ~1s 心跳
-        }
-        // 内核定时器睡眠(2ms 轮询,键盘延迟无感)。曾因旧的共享页握手
-        // 谜案换过忙等自旋——纯烧 CPU 拖慢全系统,已随 MSC 内核态化废弃。
-        kapi::sleep_ms(2);
+        heartbeat_all();
     }
 }
