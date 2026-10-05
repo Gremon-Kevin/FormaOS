@@ -1,0 +1,23 @@
+[package]
+name = "dynrt"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "dynrt"
+crate-type = ["rlib"]
+
+[features]
+# 原 std 程序入口（_start / __forma_std_trampoline / unwind ABI）已下沉
+# forma-libc（承担 macOS libSystem 角色）。本 feature 仅作 std/no_std 程序
+# 区分开关：std 程序启用（rt.rs 不导出 memcpy/panic_handler，避免与 std 冲突）；
+# no_std 程序不启用（用 rt.rs 的静态 _start 与 panic 处理）。
+std-entry = []
+
+[dependencies]
+forma-abi = { path = "../../../../abi" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

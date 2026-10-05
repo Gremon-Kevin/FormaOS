@@ -12,10 +12,31 @@
 /// 链接 libsystem.so（系统运行时库，含 syscall 封装与 posix 兼容层）
 pub fn link_system() {
     let dir = std::env::var("FORMA_SYSTEM_LIB_DIR").unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../libsystem/target/x86_64-forma-dynamic/release/deps")
-            .to_string_lossy()
-            .into_owned()
+        // 类目化后 crate 深度不一(libs/ 下一层,system|tests/ 下两层):
+        // 逐级向上找 libsystem 的 target deps(兼容 libs/libsystem 布局)
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dir = String::new();
+        let mut cur = manifest.to_path_buf();
+        for _ in 0..6 {
+            let base = cur.join("libsystem");
+            let cand = base
+                .join("target/x86_64-forma-dynamic/release/deps");
+            if cand.is_dir() {
+                dir = cand.to_string_lossy().into_owned();
+                break;
+            }
+            let cand = cur
+                .join("libs/libsystem/target/x86_64-forma-dynamic/release/deps");
+            if cand.is_dir() {
+                dir = cand.to_string_lossy().into_owned();
+                break;
+            }
+            cur = match cur.parent() {
+                Some(p) => p.to_path_buf(),
+                None => break,
+            };
+        }
+        dir
     });
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=dylib=system");

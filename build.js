@@ -171,7 +171,7 @@ let FORMA_STD_TOOLCHAIN;
 // not used in the crate graph"），std 会对接上游 libc 而缺少 forma SYS_* 常
 // 量；构建 std 时必须显式传入这些补丁。
 const PATCH_SOURCES = {
-    libc: 'userspace/libc',
+    libc: 'userspace/libs/libc',
     rustix: 'third_party/rustix',
     nix: 'third_party/nix',
     getrandom: 'third_party/getrandom-0.4.3',
@@ -317,7 +317,7 @@ function buildUutils() {
         '--root', path.dirname(UUTILS_BIN_DIR),
         '--bin', 'coreutils',
         '--config', 'profile.release.lto=true',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
         '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
         '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
         '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
@@ -341,7 +341,7 @@ function buildUutils() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -555,7 +555,7 @@ function buildSudoRs() {
         '--bin', 'su',
         '--config', 'profile.release.lto=true',
         '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
@@ -573,7 +573,7 @@ function buildSudoRs() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -616,7 +616,7 @@ function buildShadow() {
         // 缓存目录向上没有 userspace/.cargo 的 target linker 配置，显式给
         // forma-lld-wrapper（-lcrypt→-lsystem、-pie 丢弃等都在 wrapper 里）。
         '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libc')) + '"',
+        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
         '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
         '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
         '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
@@ -638,7 +638,7 @@ function buildShadow() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -673,7 +673,7 @@ function buildFormaStdPackages(packages) {
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             // std/build.rs 依据 STD_ENV_ARCH 生成架构相关代码，须与 build-std 目标一致。
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release', 'deps'),
             // build-std：std 启用 backtrace_in_libstd。
             // gimli/object/addr2line 等 unwind 依赖经补丁源解析，避免 build.rs 现场重编。
             RUSTFLAGS: process.env.RUSTFLAGS
@@ -1133,7 +1133,7 @@ function doVerify() {
                         // 例外：libc 是 build-std 依赖图的成员，cargo 对该图中
                         // 经 patch 引入的依赖节点不注入 core 依赖边（forma-abi
                         // 会 E0463），因此 libc 保留 #[path] 文件包含。
-                        if (rel.startsWith('userspace' + path.sep + 'libc')) continue;
+                        if (rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'libc')) continue;
                         problems.push(`#[path] include of abi (use the forma-abi crate): ${rel}: ${line.trim()}`);
                     }
                     if (/"rax"\)\s+\d+u64/.test(line) || /syscall\w*\(\s*\d+\s*[,)]/.test(line)) {

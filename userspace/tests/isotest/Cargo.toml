@@ -1,0 +1,15 @@
+[package]
+name = "isotest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+[[bin]]
+name = "isotest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

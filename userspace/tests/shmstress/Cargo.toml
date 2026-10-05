@@ -1,0 +1,11 @@
+[package]
+name = "shmstress"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "shmstress"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }

@@ -1,0 +1,34 @@
+[package]
+name = "formaos-libsystem"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "system"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+
+[dependencies]
+unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }
+libc = { path = "../libc" }
+forma-abi = { path = "../../../abi" }
+# crypt(3) 后端：SHA-crypt（$5$/$6$）核心算法纯 Rust 实现（RustCrypto
+# sha-crypt 0.6 裸摘要接口）。MCF 输出编码用 base64ct 的 Base64ShaCrypt
+# 字母表（LSB-first 6 位组映射由其提供），本 crate 只做规格规定的摘要
+# 字节置换与尾段拼接（0.6 的 mcf 模块走 password-hash PHC 语义，与
+# libxcrypt 的 crypt(3) 字节格式不兼容，不可用）。
+sha-crypt = { version = "0.6", default-features = false }
+base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[workspace]
+members = ["sys"]
+
+[patch.crates-io]
+libc = { path = "../libc" }
+

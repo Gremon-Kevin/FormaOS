@@ -1,65 +1,71 @@
 [workspace]
 members = [
-        "libdsm",
-    "ringstress",
-    "devmgr",
-    "usbdrv",
-    "drvdemo",
-    "fpstress",
-    "dsm_list",
-    "devfstest",
-    "ptystress",
-    "ptytest",
-    "tty",
-    "init",
-    "login",
-    "sh",
-    "ps",
-    "edit",
-    "hello",
-    "forktest",
-    "sigtest",
-    "ipctest",
+    # ---- system/:系统服务与工具(DSM 服务/登录/shell/驱动服务) ----
+    "system/init",
+    "system/sysmgr",
+    "system/devmgr",
+    "system/tty",
+    "system/login",
+    "system/sh",
+    "system/ps",
+    "system/edit",
+    "system/sleep",
+    "system/usbdrv",
+    "system/diskutils",
 
-    "isotest",
-    "stdtest",
-    "stdhello",
-    "stdthread",
-    "schedstress",
+    # ---- libs/:运行库与链接基础设施 ----
+    "libs/libdsm",
+    "libs/libioq",
+    "libs/dynlinker",
+    "libs/dynlib",
+    "libs/fsmod",
 
-
-    "timerfdtest",
-    "lockstress",
-    "pagestress",
-    "ptracestress",
-    "shmstress",
-    "rtstress",
-    "schedprobe",
-    "swapstress",
-    "sysmgr",
-    "sleep",
-    "killtest",
-    "dactest",
-    "fputest",
-    "sptest",
-    "sigrepro",
-    "libioq",
-    "ioqtest",
-    "fsmod",
-    "exfattest",
-    "spawntest",
-    "aslrprobe",
-    "symtest",
-    "dynlinker",
-    "coreutils-test",
-    "diskutils",
-
+    # ---- tests/:功能测试/压力测试/探测程序 ----
+    "tests/coreutils-test",
+    "tests/devfstest",
+    "tests/ptystress",
+    "tests/ptytest",
+    "tests/hello",
+    "tests/forktest",
+    "tests/sigtest",
+    "tests/ipctest",
+    "tests/isotest",
+    "tests/stdtest",
+    "tests/stdhello",
+    "tests/stdthread",
+    "tests/schedstress",
+    "tests/timerfdtest",
+    "tests/lockstress",
+    "tests/pagestress",
+    "tests/ptracestress",
+    "tests/shmstress",
+    "tests/rtstress",
+    "tests/schedprobe",
+    "tests/swapstress",
+    "tests/killtest",
+    "tests/dactest",
+    "tests/fputest",
+    "tests/sptest",
+    "tests/sigrepro",
+    "tests/ioqtest",
+    "tests/exfattest",
+    "tests/spawntest",
+    "tests/aslrprobe",
+    "tests/symtest",
+    "tests/ringstress",
+    "tests/fpstress",
+    "tests/drvdemo",
+    "tests/dsm_list",
+    "tests/dynerror",
+    "tests/dynlarge",
+    "tests/dynprog",
 ]
+
 resolver = "2"
 
 # libsystem 是独立 workspace（no_std + 独立 target + 自管 profile），
 # 程序通过 path 依赖跨 workspace 引用它
-exclude = ["libsystem", "libc"]
+exclude = ["libs/libsystem", "libs/libc"]
 
 [profile.release]
 panic = "abort"
@@ -70,6 +76,6 @@ opt-level = 3
 opt-level = "z"
 
 [patch.crates-io]
-libc = { path = "libc" }
+libc = { path = "libs/libc" }
 nix = { path = "../third_party/nix" }
 rustix = { path = "../third_party/rustix" }

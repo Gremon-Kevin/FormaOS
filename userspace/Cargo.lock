@@ -118,6 +118,7 @@ dependencies = [
 name = "devmgr"
 version = "0.1.0"
 dependencies = [
+ "forma-abi",
  "libc",
  "libsystem-sys",
 ]
@@ -157,11 +158,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynerror"
+version = "0.1.0"
+dependencies = [
+ "dynrt",
+]
+
+[[package]]
+name = "dynlarge"
+version = "0.1.0"
+dependencies = [
+ "dynrt",
+]
+
+[[package]]
 name = "dynlinker"
 version = "0.1.0"
 dependencies = [
  "dynrt",
  "ed25519-dalek",
+]
+
+[[package]]
+name = "dynprobe"
+version = "0.1.0"
+dependencies = [
+ "forma-abi",
+]
+
+[[package]]
+name = "dynprog"
+version = "0.1.0"
+dependencies = [
+ "dynrt",
 ]
 
 [[package]]
@@ -200,6 +229,14 @@ name = "edit"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "exfattest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -616,6 +653,7 @@ dependencies = [
 name = "sysmgr"
 version = "0.1.0"
 dependencies = [
+ "forma-abi",
  "libc",
  "libsystem-sys",
 ]
@@ -646,6 +684,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "usbdrv"
+version = "0.1.0"
+dependencies = [
+ "forma-abi",
+ "libc",
+ "libsystem-sys",
+]
 
 [[package]]
 name = "version_check"

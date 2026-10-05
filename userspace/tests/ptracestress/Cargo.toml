@@ -1,0 +1,12 @@
+[package]
+name = "ptracestress"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ptracestress"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }

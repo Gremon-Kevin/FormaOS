@@ -54,11 +54,6 @@ pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
     if copy_from_user(ptr, &mut buf[..len as usize]).is_err() {
         return EFAULT;
     }
-    // 取证:首笔注入打点(证明用户态 HID 链路通了;此后静默)
-    static FIRST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    if FIRST.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
-        crate::idt::serial_line("[UDRV] input_inject first report");
-    }
     match kind {
         1 => {
             // 键盘:原始 Set-1 scancode 逐字节进 kbdout(与内核 HID 同语义)

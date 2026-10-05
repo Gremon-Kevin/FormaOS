@@ -359,22 +359,22 @@
       {
         "name": "dynprog",
         "build_target": "dynamic",
-        "source_path": "userspace/dynprog/target/x86_64-forma-dynamic/release/dynprog"
+        "source_path": "userspace/tests/dynprog/target/x86_64-forma-dynamic/release/dynprog"
       },
       {
         "name": "dynerror",
         "build_target": "dynamic",
-        "source_path": "userspace/dynerror/target/x86_64-forma-dynamic/release/dynerror"
+        "source_path": "userspace/tests/dynerror/target/x86_64-forma-dynamic/release/dynerror"
       },
       {
         "name": "dynlargeimage",
         "build_target": "dynamic",
-        "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargeimage"
+        "source_path": "userspace/tests/dynlarge/target/x86_64-forma-dynamic/release/dynlargeimage"
       },
       {
         "name": "dynlargesymbols",
         "build_target": "dynamic",
-        "source_path": "userspace/dynlarge/target/x86_64-forma-dynamic/release/dynlargesymbols"
+        "source_path": "userspace/tests/dynlarge/target/x86_64-forma-dynamic/release/dynlargesymbols"
       },
       "ringstress",
       "ipctest",
@@ -435,35 +435,35 @@
       },
       {
         "name": "libsystem.so",
-        "source_path": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so"
+        "source_path": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/libsystem.so"
       },
       {
         "name": "libdynprobe.so",
-        "source_path": "userspace/dynlib/target/x86_64-forma-dynamic/release/libdynprobe.so"
+        "source_path": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/libdynprobe.so"
       },
       {
         "name": "liblazycaller.so",
-        "source_path": "userspace/lazycaller/target/x86_64-forma-dynamic/release/liblazycaller.so"
+        "source_path": "userspace/tests/lazycaller/target/x86_64-forma-dynamic/release/liblazycaller.so"
       },
       {
         "name": "libtlsprobe.so",
-        "source_path": "userspace/tlsprobe/target/x86_64-forma-dynamic/release/libtlsprobe.so"
+        "source_path": "userspace/tests/tlsprobe/target/x86_64-forma-dynamic/release/libtlsprobe.so"
       },
       {
         "name": "libweakprobe.so",
-        "source_path": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so"
+        "source_path": "userspace/tests/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so"
       },
       {
         "name": "libstrongprobe.so",
-        "source_path": "userspace/strongprobe/target/x86_64-forma-dynamic/release/libstrongprobe.so"
+        "source_path": "userspace/tests/strongprobe/target/x86_64-forma-dynamic/release/libstrongprobe.so"
       },
       {
         "name": "liblargeimage.so",
-        "source_path": "userspace/largeimage/target/x86_64-forma-dynamic/release/liblargeimage.so"
+        "source_path": "userspace/tests/largeimage/target/x86_64-forma-dynamic/release/liblargeimage.so"
       },
       {
         "name": "liblargesymbols.so",
-        "source_path": "userspace/largesymbols/target/x86_64-forma-dynamic/release/liblargesymbols.so"
+        "source_path": "userspace/tests/largesymbols/target/x86_64-forma-dynamic/release/liblargesymbols.so"
       }
     ]
   },
@@ -495,15 +495,15 @@
     },
     "dynamic_projects": [
       {
-        "cwd": "userspace/dynlib"
+        "cwd": "userspace/libs/dynlib"
       },
       {
-        "cwd": "userspace/libsystem",
+        "cwd": "userspace/libs/libsystem",
         "env": {
           "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=forma_memcpy -C link-arg=--export-dynamic-symbol=forma_memmove -C link-arg=--export-dynamic-symbol=forma_memset -C link-arg=--export-dynamic-symbol=forma_udivti3 -C link-arg=--export-dynamic-symbol=forma_umodti3 -C link-arg=--export-dynamic-symbol=forma_floatuntidf -C link-arg=--export-dynamic-symbol=forma_powidf2 -C link-arg=--export-dynamic-symbol=forma_floor_export -C link-arg=--export-dynamic-symbol=forma_ceil_export -C link-arg=--export-dynamic-symbol=forma_trunc_export -C link-arg=--export-dynamic-symbol=forma_round_export -C link-arg=--export-dynamic-symbol=forma_truncf_export -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
         },
         "post_build": {
-          "artifact": "userspace/libsystem/target/x86_64-forma-dynamic/release/libsystem.so",
+          "artifact": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/libsystem.so",
           "export_symbols": [
             {
               "from": "forma_memcpy",
@@ -573,62 +573,62 @@
         }
       },
       {
-        "cwd": "userspace/lazycaller",
+        "cwd": "userspace/tests/lazycaller",
         "env": {
-          "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps"
+          "FORMA_DYNLIB_DIR": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps"
         }
       },
       {
-        "cwd": "userspace/tlsprobe"
+        "cwd": "userspace/tests/tlsprobe"
       },
       {
-        "cwd": "userspace/weakprobe",
+        "cwd": "userspace/tests/weakprobe",
         "post_build": {
-          "artifact": "userspace/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so",
+          "artifact": "userspace/tests/weakprobe/target/x86_64-forma-dynamic/release/libweakprobe.so",
           "weaken_symbol": "binding_value"
         }
       },
       {
-        "cwd": "userspace/strongprobe"
+        "cwd": "userspace/tests/strongprobe"
       },
       {
-        "cwd": "userspace/largeimage"
+        "cwd": "userspace/tests/largeimage"
       },
       {
-        "cwd": "userspace/largesymbols"
+        "cwd": "userspace/tests/largesymbols"
       },
       {
         "cwd": "userspace",
-        "manifest": "userspace/dynlinker/Cargo.toml",
+        "manifest": "userspace/libs/dynlinker/Cargo.toml",
         "env": {
           "RUSTFLAGS_APPEND": "--cfg curve25519_dalek_backend=\"serial\" --cfg curve25519_dalek_bits=\"64\" --cfg feature=\"precomputed-tables\" --cfg f16_enabled"
         }
       },
       {
-        "cwd": "userspace/dynprog",
+        "cwd": "userspace/tests/dynprog",
         "env": {
-          "FORMA_DYNLIB_DIR": "userspace/dynlib/target/x86_64-forma-dynamic/release/deps",
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_DYNLIB_DIR": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
         }
       },
       {
-        "cwd": "userspace/dynerror",
+        "cwd": "userspace/tests/dynerror",
         "env": {
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
         }
       },
       {
-        "cwd": "userspace/dynlarge",
+        "cwd": "userspace/tests/dynlarge",
         "env": {
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled -C codegen-units=1"
         }
       },
       {
-        "cwd": "userspace/coreutils-test",
+        "cwd": "userspace/tests/coreutils-test",
         "build_std": true,
         "env": {
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"

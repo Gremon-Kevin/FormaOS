@@ -1,0 +1,16 @@
+[package]
+name = "ptytest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+forma-abi = { path = "../../../abi" }
+[[bin]]
+name = "ptytest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

@@ -5,7 +5,7 @@ diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/C
  rustc-std-workspace-core = { path = 'rustc-std-workspace-core' }
  rustc-std-workspace-alloc = { path = 'rustc-std-workspace-alloc' }
  rustc-std-workspace-std = { path = 'rustc-std-workspace-std' }
-+libc = { path = "D:/formasrc/userspace/libc" }
++libc = { path = "D:/formasrc/userspace/libs/libc" }
  
  # See comments in `library/windows-sys/Cargo.toml` for why this is patched
  windows-sys = { path = 'windows-sys' }
@@ -17,7 +17,7 @@ diff -ru nightly-2026-09-16-x86_64-pc-windows-gnu/lib/rustlib/src/rust/library/s
  
  [target.'cfg(not(all(windows, target_env = "msvc")))'.dependencies]
 -libc = { version = "0.2.189", default-features = false, features = [
-+libc = { path = "D:/formasrc/userspace/libc", version = "0.2.189", default-features = false, features = [
++libc = { path = "D:/formasrc/userspace/libs/libc", version = "0.2.189", default-features = false, features = [
      'rustc-dep-of-std',
  ], public = true }
  

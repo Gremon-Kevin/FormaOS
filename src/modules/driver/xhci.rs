@@ -1221,7 +1221,6 @@ pub fn init() -> Result<(), ()> {
         crate::idt::serial_line("[XHCI] no controller");
         return Err(());
     };
-    crate::idt::serial_hex_line("[XHCI] abar=", pci.abar);
     let command = pci_read(pci.bus, pci.dev, pci.fun, 0x04);
     pci_write(
         pci.bus, pci.dev, pci.fun, 0x04,
@@ -1229,12 +1228,6 @@ pub fn init() -> Result<(), ()> {
     );
     // 持久窗口:xHCI 与 AHCI 并存,共享 MMIO 窗口会被互相重映射踩踏
     let base = crate::vmm::map_mmio_persistent(pci.abar & !0xF);
-    unsafe {
-        let caplen = read32(base, RC_CAPLENGTH) & 0xFF;
-        crate::idt::serial_hex_line("[XHCI] caplen=", caplen as u64);
-        crate::idt::serial_hex_line("[XHCI] hccparams1=", read32(base, RC_HCCPARAMS1) as u64);
-        crate::idt::serial_hex_line("[XHCI] hcsparams1=", read32(base, RC_HCSPARAMS1) as u64);
-    }
     crate::idt::serial_line("[XHCI] mmio mapped");
     unsafe {
         let caplen = read32(base, RC_CAPLENGTH) & 0xFF;
@@ -1303,8 +1296,6 @@ pub fn init() -> Result<(), ()> {
         write64(oper, OP_CRCR, (cmd_ring as u64 & !0xF) | 1);
         write32(oper, OP_CONFIG, (max_slots as u32) & 0x3FF);
         let runtime = runtime_base_for(base, caplen as usize);
-        crate::idt::serial_hex_line("[XHCI] runtime=", runtime as u64 - base as u64);
-        crate::idt::serial_hex_line("[XHCI] doorbell=", doorbell_for(base) as u64 - base as u64);
         let int0 = runtime.add(0x20);
         write32(int0, 0x08, 1); // ERSTSZ = 1
         write64(int0, 0x10, erst as u64); // ERSTBA(写 ERSTSZ 后)
@@ -1331,16 +1322,11 @@ pub fn init() -> Result<(), ()> {
             }
             core::hint::spin_loop();
         }
-        crate::idt::serial_hex_line("[XHCI] usbcmd after start=", read32(oper, OP_USBCMD) as u64);
-        crate::idt::serial_hex_line("[XHCI] usbsts=", read32(oper, OP_USBSTS) as u64);
         // IMAN.IE=1(IP=bit0 写 1 才清,这里不置;IE=bit1)。ERSTBA 已装载
         // 且 HC 已运行——至此事件完成/端口变更经 MSI 投递到向量 68。
         if msi_on {
             write32(int0, 0x00, 1 << 1);
         }
-        crate::idt::serial_hex_line("[XHCI] doorbell off=", ((read32(base, RC_HCCPARAMS1) >> 16) & 0xFFFF) as u64 * 2);
-        crate::idt::serial_hex_line("[XHCI] runtime off=", (caplen as u64) + ((read32(base, RC_HCCPARAMS1) & 0xF) as u64) * 32);
-        crate::idt::serial_hex_line("[XHCI] pagesize=", read32(oper, OP_PAGESIZE) as u64);
 
         let c = XhciController {
             base,
@@ -1395,12 +1381,6 @@ pub fn handle_interrupt() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
     }
-    // 投递取证:只记头三次(1/2/4 次进位),证明消息中断真的到达向量 68
-    static MSI_N: AtomicU64 = AtomicU64::new(0);
-    let n = MSI_N.fetch_add(1, Ordering::Relaxed) + 1;
-    if n == 1 || n == 2 || n == 4 || n == 64 {
-        crate::idt::serial_hex_line("[XHCI] msi irq #", n);
-    }
     let Some(mut guard) = XHCI.try_lock() else { return };
     let Some(c) = guard.as_mut() else { return };
     unsafe {
@@ -1416,58 +1396,54 @@ pub fn tick() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
     }
+    // 端口扫描节流:500ms 一轮(热插拔延迟无感)。每 10ms 读全部 PORTSC
+    // 是纯 MMIO 退出开销(TCG/真机都贵),挂载盘不许拖累系统节奏。
+    // 门铃补踢/事件排空仍每 tick(输入延迟敏感)。
+    static SCAN_DIV: AtomicU64 = AtomicU64::new(0);
+    let scan_ports = SCAN_DIV.fetch_add(1, Ordering::AcqRel) % 50 == 0;
     // try_lock:锁可能被进程上下文的 MSC 命令持有(自旋等 USB 完成)——
     // tick 在中断上下文 lock() 会自旋到死(持有者被抢占无法恢复)。
     // 忙时跳过本轮,命令路径自己 drain 事件。
     let Some(mut guard) = XHCI.try_lock() else { return };
     let Some(c) = guard.as_mut() else { return };
     unsafe {
-        for port in 0..c.max_ports {
-            let portsc_addr = c.oper.add(OP_PORTSC0 + port * 16);
-            let sc = read32(portsc_addr, 0);
-            // 单次诊断:首个 tick 打印前 8 个端口的 PORTSC(逐端口独立标记)
-            static PORT_DIAG: [AtomicU64; 8] = [
-                AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-                AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-            ];
-            if port < 8 && PORT_DIAG[port].swap(1, Ordering::AcqRel) == 0 {
-                crate::idt::serial_hex_line("[XHCI] portsc[", port as u64);
-                crate::idt::serial_hex_line("[XHCI]        =", sc as u64);
-            }
-            // 变化位先清(CSC/PEC/PRC/PLC/WRC 写 1 清)
+        if scan_ports {
+            for port in 0..c.max_ports {
+                let portsc_addr = c.oper.add(OP_PORTSC0 + port * 16);
+                let sc = read32(portsc_addr, 0);
+                // 变化位先清(CSC/PEC/PRC/PLC/WRC 写 1 清)
             let changes = sc & (PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT);
             if changes != 0 {
                 write32(portsc_addr, 0, sc & !(PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT));
             }
-            let ccs = sc & PS_CCS != 0;
-            let speed = (sc >> PS_SPEED_SHIFT) & 0xF;
-            // 热拔出:CSC 置位但载波消失 → 拆槽位(禁用命令+状态清理+
-            // EP 环摘除+HID 摘除);MSC 死标记,卷摘除在锁外对账阶段做
-            if !ccs && changes & PS_CSC_BIT != 0 {
-                if let Some(pos) = c.slot_port.iter().position(|&p| p as usize == port + 1) {
-                    let slot = pos + 1;
-                    if c.slot_state[slot] != 0 {
-                        disable_slot(c, slot);
-                        let mut regs = MSC_DEVS.lock();
-                        if let Some(mm) = regs.iter_mut().find(|mm| mm.slot == slot && mm.alive) {
-                            mm.alive = false;
-                            if mm.vol_id != usize::MAX {
-                                crate::blkcache::store_detach(mm.vol_id);
+                let ccs = sc & PS_CCS != 0;
+                let speed = (sc >> PS_SPEED_SHIFT) & 0xF;
+                // 热拔出:CSC 置位但载波消失 → 拆槽位(禁用命令+状态清理+
+                // EP 环摘除+HID 摘除);MSC 死标记,卷摘除在锁外对账阶段做
+                if !ccs && changes & PS_CSC_BIT != 0 {
+                    if let Some(pos) = c.slot_port.iter().position(|&p| p as usize == port + 1) {
+                        let slot = pos + 1;
+                        if c.slot_state[slot] != 0 {
+                            disable_slot(c, slot);
+                            let mut regs = MSC_DEVS.lock();
+                            if let Some(mm) = regs.iter_mut().find(|mm| mm.slot == slot && mm.alive) {
+                                mm.alive = false;
+                                if mm.vol_id != usize::MAX {
+                                    crate::blkcache::store_detach(mm.vol_id);
+                                }
+                                crate::idt::serial_line("[XHCI] msc detached");
                             }
-                            crate::idt::serial_line("[XHCI] msc detached");
                         }
                     }
                 }
-            }
-            if ccs && c.slot_port.iter().position(|&p| p as usize == port + 1).is_none() {
-                // 新设备:枚举(有界:每 tick 至多枚举一个端口)
-                c.evt_dequeue = c.evt_dequeue; // noop 保持结构
-                let _ = speed;
-                if enumerate_port(c, port, speed as u8).is_ok() {
-                    c.device_count += 1;
-                    crate::idt::serial_hex_line("[XHCI] devices=", c.device_count as u64);
+                if ccs && c.slot_port.iter().position(|&p| p as usize == port + 1).is_none() {
+                    // 新设备:枚举(有界:每轮扫描至多枚举一个端口)
+                    if enumerate_port(c, port, speed as u8).is_ok() {
+                        c.device_count += 1;
+                        crate::idt::serial_hex_line("[XHCI] devices=", c.device_count as u64);
+                    }
+                    break; // 一轮扫描只枚举一个,避免阻塞 worker
                 }
-                break; // 一次 tick 只枚举一个,避免阻塞 worker
             }
         }
         drain_events(c);

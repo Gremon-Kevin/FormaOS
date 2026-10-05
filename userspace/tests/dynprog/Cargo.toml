@@ -1,0 +1,18 @@
+﻿[package]
+name = "dynprog"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dynrt = { path = "../../libs/dynlinker/dynrt" }
+
+
+[[bin]]
+name = "dynprog"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+

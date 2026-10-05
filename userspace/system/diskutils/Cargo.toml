@@ -1,0 +1,12 @@
+[package]
+name = "diskutils"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+
+[[bin]]
+name = "diskutils"
+path = "src/main.rs"

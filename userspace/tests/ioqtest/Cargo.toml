@@ -1,0 +1,18 @@
+[package]
+name = "ioqtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libioq = { path = "../../libs/libioq" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+
+[[bin]]
+name = "ioqtest"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
