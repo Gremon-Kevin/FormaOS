@@ -13,22 +13,25 @@
 pub fn link_system() {
     let dir = std::env::var("FORMA_SYSTEM_LIB_DIR").unwrap_or_else(|_| {
         // 类目化后 crate 深度不一(libs/ 下一层,system|tests/ 下两层):
-        // 逐级向上找 libsystem 的 target deps(兼容 libs/libsystem 布局)
+        // 逐级向上找 libsystem 的链接目录(兼容 libs/libsystem 布局)。
+        // 候选优先级:deps/(cargo 常规布局)→ release/ 顶层(libsystem.so
+        // 由其 build.rs 直接产出,deps/ 不存在——见 build/formaos-libsystem)。
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut dir = String::new();
         let mut cur = manifest.to_path_buf();
         for _ in 0..6 {
-            let base = cur.join("libsystem");
-            let cand = base
-                .join("target/x86_64-forma-dynamic/release/deps");
-            if cand.is_dir() {
-                dir = cand.to_string_lossy().into_owned();
-                break;
+            for base in [cur.join("libsystem"), cur.join("libs/libsystem")] {
+                let rel = base.join("target/x86_64-forma-dynamic/release");
+                if rel.join("deps").is_dir() {
+                    dir = rel.join("deps").to_string_lossy().into_owned();
+                    break;
+                }
+                if rel.join("libsystem.so").exists() {
+                    dir = rel.to_string_lossy().into_owned();
+                    break;
+                }
             }
-            let cand = cur
-                .join("libs/libsystem/target/x86_64-forma-dynamic/release/deps");
-            if cand.is_dir() {
-                dir = cand.to_string_lossy().into_owned();
+            if !dir.is_empty() {
                 break;
             }
             cur = match cur.parent() {
@@ -41,12 +44,11 @@ pub fn link_system() {
     // 干净构建 + workspace 并行时,依赖 crate 的 build.rs 可能先于
     // libsystem 产出运行——空 -L 报"empty search path"难排查,这里
     // 给出明确指引(重跑一次构建即可,首轮 libsystem 会先建成)。
-    if dir.is_empty() || !std::path::Path::new(&dir).is_dir() {
+    if dir.is_empty() {
         panic!(
-            "link_system: libsystem target deps not found at {:?} — \
-             build libsystem first (rerun build.js; first run after a clean \
-             may need a second pass)",
-            dir
+            "link_system: libsystem link dir not found — build libsystem \
+             first (rerun build.js; first run after a clean may need a \
+             second pass)"
         );
     }
     println!("cargo:rustc-link-search=native={dir}");
@@ -64,10 +66,25 @@ pub fn link_libc() {}
 /// 链接 dynprobe.so（动态测试探针库，仅动态测试用）
 pub fn link_dynlib() {
     let dir = std::env::var("FORMA_DYNLIB_DIR").unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../dynlib/target/x86_64-forma-dynamic/release/deps")
-            .to_string_lossy()
-            .into_owned()
+        // dynlib 是 userspace workspace 成员:产物在 workspace 共享 target
+        // (cargo 1.99 起 .so 直接落 release/ 顶层,deps/ 不再必然存在)。
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut cur = manifest.to_path_buf();
+        for _ in 0..6 {
+            let rel = cur.join("target/x86_64-forma-dynamic/release");
+            if rel.join("libdynprobe.so").exists() {
+                return rel.to_string_lossy().into_owned();
+            }
+            let rel = cur.join("libs/dynlib/target/x86_64-forma-dynamic/release");
+            if rel.join("libdynprobe.so").exists() {
+                return rel.to_string_lossy().into_owned();
+            }
+            cur = match cur.parent() {
+                Some(p) => p.to_path_buf(),
+                None => break,
+            };
+        }
+        String::new()
     });
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=dylib=dynprobe");

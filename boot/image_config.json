@@ -359,22 +359,22 @@
       {
         "name": "dynprog",
         "build_target": "dynamic",
-        "source_path": "userspace/tests/dynprog/target/x86_64-forma-dynamic/release/dynprog"
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/dynprog"
       },
       {
         "name": "dynerror",
         "build_target": "dynamic",
-        "source_path": "userspace/tests/dynerror/target/x86_64-forma-dynamic/release/dynerror"
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/dynerror"
       },
       {
         "name": "dynlargeimage",
         "build_target": "dynamic",
-        "source_path": "userspace/tests/dynlarge/target/x86_64-forma-dynamic/release/dynlargeimage"
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/dynlargeimage"
       },
       {
         "name": "dynlargesymbols",
         "build_target": "dynamic",
-        "source_path": "userspace/tests/dynlarge/target/x86_64-forma-dynamic/release/dynlargesymbols"
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/dynlargesymbols"
       },
       "ringstress",
       "ipctest",
@@ -439,7 +439,7 @@
       },
       {
         "name": "libdynprobe.so",
-        "source_path": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/libdynprobe.so"
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/libdynprobe.so"
       },
       {
         "name": "liblazycaller.so",
@@ -575,8 +575,8 @@
       {
         "cwd": "userspace/tests/lazycaller",
         "env": {
-          "FORMA_DYNLIB_DIR": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/deps",
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps"
+          "FORMA_DYNLIB_DIR": "userspace/target/x86_64-forma-dynamic/release",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release"
         }
       },
       {
@@ -608,22 +608,22 @@
       {
         "cwd": "userspace/tests/dynprog",
         "env": {
-          "FORMA_DYNLIB_DIR": "userspace/libs/dynlib/target/x86_64-forma-dynamic/release/deps",
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_DYNLIB_DIR": "userspace/target/x86_64-forma-dynamic/release",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
         }
       },
       {
         "cwd": "userspace/tests/dynerror",
         "env": {
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
         }
       },
       {
         "cwd": "userspace/tests/dynlarge",
         "env": {
-          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release/deps",
+          "FORMA_SYSTEM_LIB_DIR": "userspace/libs/libsystem/target/x86_64-forma-dynamic/release",
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled -C codegen-units=1"
         }
       },
