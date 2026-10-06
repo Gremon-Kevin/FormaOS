@@ -71,6 +71,9 @@
         "dactest": [
             "dactest"
         ],
+        "nettest": [
+            "nettest"
+        ],
         "fputest": [
             "fputest"
         ],

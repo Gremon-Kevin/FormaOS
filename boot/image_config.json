@@ -383,6 +383,7 @@
       "ptystress",
       "symtest",
       "dactest",
+      "nettest",
       "fputest",
       "sptest",
       "sigrepro",

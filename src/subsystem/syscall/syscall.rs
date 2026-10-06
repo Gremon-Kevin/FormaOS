@@ -363,6 +363,15 @@ pub const ENAMETOOLONG: i32 = -36;
 pub const ENOSYS: i32 = -38;
 pub const ENOTEMPTY: i32 = -39;
 pub const EMSGSIZE: i32 = -90;
+// socket 族(POSIX errno 值)
+pub const EOPNOTSUPP: i32 = -95;
+pub const EDESTADDRREQ: i32 = -89;
+pub const EAFNOSUPPORT: i32 = -97;
+pub const EADDRINUSE: i32 = -98;
+pub const EADDRNOTAVAIL: i32 = -99;
+pub const EISCONN: i32 = -106;
+pub const ENOTCONN: i32 = -107;
+pub const ECONNREFUSED: i32 = -111;
 
 // -----------------------------------------------------------------------
 // Per-process capability table — types live in process.rs
@@ -394,7 +403,7 @@ pub(crate) fn current_proc_slot() -> usize {
 /// 跳过,dup2 返回假成功)。
 pub const FD_LIMIT: usize = 4096;
 
-fn alloc_fd(slot: usize) -> Option<usize> {
+pub(crate) fn alloc_fd(slot: usize) -> Option<usize> {
     let mut procs = process::table_locked();
     if let Some(i) = procs[slot].caps.iter().position(|e| e.is_free()) {
         return Some(i);
@@ -598,6 +607,7 @@ mod sys_poll;
 mod sys_ptrace;
 mod sys_proc;
 mod sys_signal;
+mod sys_socket;
 pub(crate) mod sys_time;
 pub(crate) mod sys_udrv;
 
@@ -944,6 +954,21 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_SNAP_DELETE as u64 => {
             crate::blkcache::snap_delete(a as u64).map_or(EINVAL, |_| 0)
         }
+        // ---- socket 族(BSD 号,spec 网络模块 M2/M4) ----
+        n if n == abi::SYS_SOCKET as u64 => sys_socket::sys_socket(a, b, c),
+        n if n == abi::SYS_BIND as u64 => sys_socket::sys_bind(a, b, c),
+        n if n == abi::SYS_LISTEN as u64 => sys_socket::sys_listen(a, b),
+        n if n == abi::SYS_CONNECT as u64 => sys_socket::sys_connect(a, b, c),
+        n if n == abi::SYS_ACCEPT as u64 => sys_socket::sys_accept(a, b, c, d),
+        n if n == abi::SYS_SENDTO as u64 => sys_socket::sys_sendto(a, b, c, d, e, f),
+        n if n == abi::SYS_SEND as u64 => sys_socket::sys_send(a, b, c, d),
+        n if n == abi::SYS_RECVFROM as u64 => sys_socket::sys_recvfrom(a, b, c, d, e, f),
+        n if n == abi::SYS_RECV as u64 => sys_socket::sys_recv(a, b, c, d),
+        n if n == abi::SYS_GETSOCKNAME as u64 => sys_socket::sys_getsockname(a, b, c),
+        n if n == abi::SYS_GETPEERNAME as u64 => sys_socket::sys_getpeername(a, b, c),
+        n if n == abi::SYS_GETSOCKOPT as u64 => sys_socket::sys_getsockopt(a, b, c, d, e),
+        n if n == abi::SYS_SETSOCKOPT as u64 => sys_socket::sys_setsockopt(a, b, c, d, e),
+        n if n == abi::SYS_SHUTDOWN as u64 => sys_socket::sys_shutdown(a, b),
         _ => ENOSYS,
     };
     // Preserve negative errno values across the 64-bit syscall ABI.

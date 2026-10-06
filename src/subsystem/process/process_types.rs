@@ -631,6 +631,7 @@ pub enum CapObject {
     TimerFd(usize),   // TIMERFDS table index（timerfd：read 到期计数 / poll 可读）。
     PortSend(u32),
     PortRecv(u32),
+    Socket(u32), // socket 子系统槽位(subsystem/socket)
     Signal(u32),
     ShmRegion(u32),
     Namespace(u32),

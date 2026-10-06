@@ -164,6 +164,8 @@ mod syscall;
 pub mod volumes;
 #[path = "subsystem/vfs/vfs.rs"]
 mod vfs;
+#[path = "subsystem/socket/mod.rs"]
+mod socket;
 
 // ----------------------------------------------------------------
 // ----------------------------------------------------------------

@@ -4,7 +4,7 @@
 use super::*;
 use crate::ipc_port;
 
-/// Called from IRQ1 (keyboard) handler: wake every thread that is Blocked
+/// Called from the keyboard input path (kbdout::feed): wake every thread that is Blocked
 /// waiting for stdin input so it can retry sys_read.
 ///
 /// 修复：旧实现把「所有进程的所有 Blocked 线程」无条件置 Runnable 且不入
@@ -91,6 +91,7 @@ pub(super) fn cap_dup(obj: &CapObject) {
         // 存量修复:TimerFd 此前不计数——fork 子进程退出会销毁父进程的
         // timer 槽位(slot ABA,槽位复用后父 cap 指向别人的 timer)。
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_addref(*idx as usize),
+        CapObject::Socket(idx) => crate::socket::socket_addref(*idx),
         _ => {}
     }
 }
@@ -117,6 +118,7 @@ fn cap_close(obj: &CapObject) {
         CapObject::Signal(id) => crate::ipc_signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(*id),
+        CapObject::Socket(idx) => crate::socket::socket_close(*idx),
     }
 }
 

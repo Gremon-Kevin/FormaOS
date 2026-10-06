@@ -1,0 +1,271 @@
+//! socket 系统调用(BSD 号)——M2 范围:AF_INET DGRAM loopback 全量,
+//! STREAM 建对象/connect ECONNREFUSED(TCP 由 M3 netstack 接管)。
+//! 参数用户内存访问一律 copy_from_user/copy_to_user(check_user_ptr 门)。
+
+use super::{
+    check_user_ptr, copy_from_user, copy_to_user, current_proc_slot,
+    EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, EINVAL, EISCONN, ENOMEM, ENOTCONN, EOPNOTSUPP,
+    EFAULT, EADDRINUSE, EDESTADDRREQ,
+};
+use super::sys_ipc::{cap_entry, set_cap_entry};
+use crate::process::{CapEntry, CapObject, CAP_READ, CAP_WRITE};
+use crate::socket;
+
+fn sock_obj(slot: usize, fd: usize) -> Option<u32> {
+    match cap_entry(slot, fd).object {
+        CapObject::Socket(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// socket(domain, type, protocol) -> fd
+pub(super) fn sys_socket(domain: u64, type_: u64, _protocol: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = socket::socket_create(domain as u16, (type_ & 0xFF) as u16) else {
+        return EAFNOSUPPORT;
+    };
+    let Some(fd) = super::alloc_fd(slot) else {
+        socket::socket_close(idx as u32);
+        return ENOMEM;
+    };
+    set_cap_entry(slot, fd, CapEntry {
+        object: CapObject::Socket(idx as u32),
+        rights: CAP_READ | CAP_WRITE,
+    });
+    fd as i32
+}
+
+/// bind(fd, sockaddr*, len)
+pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    if len < 8 || check_user_ptr(addr, len).is_err() {
+        return EFAULT;
+    }
+    let mut raw = [0u8; 16];
+    let n = (len as usize).min(16);
+    if copy_from_user(addr, &mut raw[..n]).is_err() {
+        return EFAULT;
+    }
+    let Some((ip, port)) = socket::parse_sockaddr_in(&raw) else {
+        return EAFNOSUPPORT;
+    };
+    match socket::udp_bind(idx, ip, port) {
+        Ok(()) => {
+            socket::socket_set_local(idx, socket::make_sockaddr_in(ip, port), Some((ip, port)));
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// listen(fd, backlog):M2 仅 STREAM 到达此路径;接受调用但无副作用
+/// (TCP 在 M3 由 netstack 处理,loopback TCP 亦然)。
+pub(super) fn sys_listen(fd: u64, _backlog: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    match socket::socket_kind(idx) {
+        Some((_, socket::SOCK_STREAM)) => 0,
+        Some(_) => EOPNOTSUPP,
+        None => EBADF,
+    }
+}
+
+/// connect(fd, sockaddr*, len):UDP = 记录对端;STREAM = loopback 无栈拒绝。
+pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    if len < 8 || check_user_ptr(addr, len).is_err() {
+        return EFAULT;
+    }
+    let mut raw = [0u8; 16];
+    let n = (len as usize).min(16);
+    if copy_from_user(addr, &mut raw[..n]).is_err() {
+        return EFAULT;
+    }
+    let Some((ip, port)) = socket::parse_sockaddr_in(&raw) else {
+        return EAFNOSUPPORT;
+    };
+    match socket::socket_kind(idx) {
+        Some((_, socket::SOCK_DGRAM)) => {
+            if socket::socket_peer(idx).is_some() {
+                return EISCONN;
+            }
+            if socket::socket_implicit_bind(idx, socket::LOOPBACK).is_none() {
+                return EADDRINUSE;
+            }
+            socket::socket_set_peer(idx, socket::make_sockaddr_in(ip, port), None);
+            0
+        }
+        Some((_, socket::SOCK_STREAM)) => ECONNREFUSED, // M3:netstack
+        _ => EBADF,
+    }
+}
+
+/// sendto(fd, buf, len, flags, addr*, addrlen)
+pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    if len == 0 {
+        return 0;
+    }
+    if check_user_ptr(buf, len).is_err() {
+        return EFAULT;
+    }
+    let mut payload = alloc::vec![0u8; len as usize];
+    if copy_from_user(buf, &mut payload).is_err() {
+        return EFAULT;
+    }
+    match socket::socket_kind(idx) {
+        Some((_, socket::SOCK_DGRAM)) => {
+            let dst = if addr != 0 && addrlen >= 8 {
+                if check_user_ptr(addr, addrlen).is_err() {
+                    return EFAULT;
+                }
+                let mut raw = [0u8; 16];
+                let n = (addrlen as usize).min(16);
+                if copy_from_user(addr, &mut raw[..n]).is_err() {
+                    return EFAULT;
+                }
+                socket::parse_sockaddr_in(&raw)
+            } else if let Some(sa) = socket::socket_peer(idx) {
+                socket::parse_sockaddr_in(&sa)
+            } else {
+                None
+            };
+            let Some((dst_ip, dst_port)) = dst else {
+                return if addr == 0 { crate::syscall::EDESTADDRREQ } else { EAFNOSUPPORT };
+            };
+            match socket::udp_send_loopback(idx, dst_ip, dst_port, &payload) {
+                Ok(()) => len as i32,
+                Err(e) => e,
+            }
+        }
+        Some((_, socket::SOCK_STREAM)) => ENOTCONN,
+        _ => EBADF,
+    }
+}
+
+/// send(fd, buf, len, flags) = sendto 无地址(用 peer)
+pub(super) fn sys_send(fd: u64, buf: u64, len: u64, flags: u64) -> i32 {
+    sys_sendto(fd, buf, len, flags, 0, 0)
+}
+
+/// recvfrom(fd, buf, len, flags, addr*, addrlen*) -> 载荷字节数
+pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    if len > 0 && check_user_ptr(buf, len).is_err() {
+        return EFAULT;
+    }
+    if addr != 0 && check_user_ptr(addr, addrlen.min(128)).is_err() {
+        return EFAULT;
+    }
+    if socket::socket_shutdown_flags(idx) & 1 != 0 {
+        return 0; // 读端关闭:EOF
+    }
+    match socket::socket_kind(idx) {
+        Some((_, socket::SOCK_DGRAM)) => {
+            let Some((payload, src)) = socket::udp_recv_record(idx) else {
+                return EAGAIN;
+            };
+            let n = (payload.len() as u64).min(len) as usize;
+            if n > 0 && copy_to_user(buf, &payload[..n]).is_err() {
+                return EFAULT;
+            }
+            if addr != 0 {
+                let outlen = (addrlen as usize).min(16);
+                let _ = copy_to_user(addr, &src[..outlen]);
+                if addrlen >= 4 {
+                    let _ = copy_to_user(addrlen, &(16u32).to_le_bytes());
+                }
+            }
+            n as i32
+        }
+        Some((_, socket::SOCK_STREAM)) => ENOTCONN,
+        _ => EBADF,
+    }
+}
+
+/// recv(fd, buf, len, flags)
+pub(super) fn sys_recv(fd: u64, buf: u64, len: u64, flags: u64) -> i32 {
+    sys_recvfrom(fd, buf, len, flags, 0, 0)
+}
+
+/// getsockname(fd, addr*, len*)
+pub(super) fn sys_getsockname(fd: u64, addr: u64, lenp: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    let Some(sa) = socket::socket_local(idx) else {
+        return EINVAL;
+    };
+    write_sockaddr(addr, lenp, &sa)
+}
+
+/// getpeername(fd, addr*, len*)
+pub(super) fn sys_getpeername(fd: u64, addr: u64, lenp: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    let Some(sa) = socket::socket_peer(idx) else {
+        return ENOTCONN;
+    };
+    write_sockaddr(addr, lenp, &sa)
+}
+
+fn write_sockaddr(addr: u64, lenp: u64, sa: &[u8; 16]) -> i32 {
+    if check_user_ptr(lenp, 4).is_err() || check_user_ptr(addr, 16).is_err() {
+        return EFAULT;
+    }
+    let mut cap = [0u8; 4];
+    if copy_from_user(lenp, &mut cap).is_err() {
+        return EFAULT;
+    }
+    let cap_len = u32::from_le_bytes(cap) as usize;
+    let n = cap_len.min(16);
+    if copy_to_user(addr, &sa[..n]).is_err() {
+        return EFAULT;
+    }
+    if copy_to_user(lenp, &(16u32).to_le_bytes()).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+/// getsockopt(fd, level, optname, optval*, optlen*)——M2:返回 0 值占位。
+pub(super) fn sys_getsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optlen: u64) -> i32 {
+    let slot = current_proc_slot();
+    if sock_obj(slot, fd as usize).is_none() {
+        return EBADF;
+    }
+    if optval == 0 || optlen < 4 || check_user_ptr(optval, 4).is_err() {
+        return EFAULT;
+    }
+    copy_to_user(optval, &0u32.to_le_bytes());
+    copy_to_user(optlen, &4u32.to_le_bytes());
+    0
+}
+
+/// setsockopt(fd, level, optname, optval*, optlen)——M2:吞掉(SO_* 白名单略)。
+pub(super) fn sys_setsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optlen: u64) -> i32 {
+    let slot = current_proc_slot();
+    if sock_obj(slot, fd as usize).is_none() {
+        return EBADF;
+    }
+    if optlen != 0 && (optval == 0 || check_user_ptr(optval, optlen).is_err()) {
+        return EFAULT;
+    }
+    0
+}
+
+/// shutdown(fd, how)
+pub(super) fn sys_shutdown(fd: u64, how: u64) -> i32 {
+    let slot = current_proc_slot();
+    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    socket::socket_shutdown(idx, how as i32);
+    0
+}
+
+/// accept(fd, addr*, len*)——M2:TCP 由 M3 netstack 接管,暂不支持。
+pub(super) fn sys_accept(_fd: u64, _addr: u64, _len: u64, _flags: u64) -> i32 {
+    EOPNOTSUPP
+}

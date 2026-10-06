@@ -1079,6 +1079,7 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(idx as usize),
+        CapObject::Socket(idx) => crate::socket::socket_close(idx),
     }
     set_fd_entry(slot, fd as usize, CapEntry::free());
     0

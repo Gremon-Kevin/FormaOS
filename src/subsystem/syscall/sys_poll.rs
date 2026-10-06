@@ -73,6 +73,16 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
                 revents |= POLLHUP;
             }
         }
+        process::CapObject::Socket(idx) => {
+            // socket fd 可读性 = rx 记录端口有报文;写端 POLLOUT 恒真
+            // (UDP 无发送背压;TCP 由 netstack 时序在 M3 细化)。
+            if events & POLLIN != 0 && crate::socket::udp_has_record(idx) {
+                revents |= POLLIN;
+            }
+            if events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
         process::CapObject::PortSend(id) => {
             if events & POLLOUT != 0 && crate::ipc_port::port_writable(id) {
                 revents |= POLLOUT;
