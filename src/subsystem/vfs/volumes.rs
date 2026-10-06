@@ -69,38 +69,32 @@ pub fn route<'a>(path: &'a str) -> Option<(usize, &'a str, &'a str)> {
 /// Pending → 真挂载:探测卷上文件系统并原位翻转条目。失败保持 Pending
 /// (下次访问重试;期间路径按根卷语义解析——挂载点本身是真实空目录)。
 fn promote(idx: usize) {
-    let (disk, mount) = {
+    let disk = {
         let volumes = VOLUMES.lock();
-        (volumes[idx].disk, volumes[idx].mount.clone())
+        volumes[idx].disk
     };
-    let Some((kind, name)) = probe_kind(disk) else {
-        return;
-    };
-    // 卷上持久化的名字优先(用户改过名,跨卸载/重启保留);无持久化名
-    // **保留占位名**——按登记顺序重编号会让 promote 把 disk2 占位迁移成
-    // disk3 并删掉占位目录,首次 cd /Volumes/disk2 直接 ENOENT(实测)。
-    let persisted = match kind {
-        VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
-        _ => crate::datafs::volume_read_name(disk),
-    };
-    let target = match persisted {
-        Some(name) => name,
-        None => alloc::string::String::from(mount.rsplit('/').next().unwrap_or("disk")),
-    };
-    let new_mount = alloc::format!("/Volumes/{}", target);
-    // 挂载点迁移:占位名 ≠ 目标名 → 建真目录并删占位
-    if new_mount != mount {
-        if ensure_root_dir(&new_mount).is_err() {
-            return;
+    // 附挂后最初几条 BOT 命令会快速失败(设备就绪窗口),单次探测常空手;
+    // 3 次 × 50ms 间隔重试覆盖该窗口。
+    let mut probe = None;
+    for _ in 0..3 {
+        if let Some(pk) = probe_kind(disk) {
+            probe = Some(pk);
+            break;
         }
-        let _ = crate::fs_driver::FsBackend::for_path(&mount).rmdir(&mount);
+        crate::sched::block_current_ticks(crate::time::ticks().saturating_add(5));
     }
+    let Some((kind, _name)) = probe else {
+        return; // 探测失败保持 Pending:下次访问重试,期间按根卷空目录语义
+    };
+    // **懒挂载语义:占位名即最终名,不做卷标迁移。** 卷标迁移与懒挂载
+    // 天然冲突——用户敲的路径(cd /Volumes/disk2)在挂载瞬间消失
+    // (实测 vvfat 卷标 "QEMU VVFAT" → /Volumes/QEMU VVFAT,cd ENOENT)。
+    // 持久化改名将来走显式 vol rename 命令,不在访问路径上做。
     let mut volumes = VOLUMES.lock();
     if volumes[idx].kind != VolumeKind::Pending {
         return; // 已被并发挂载
     }
     volumes[idx].kind = kind;
-    volumes[idx].mount = new_mount;
 }
 
 /// 探测卷上文件系统(redoxfs 优先,exFAT,再 FAT32 兜底)。锁外调用。

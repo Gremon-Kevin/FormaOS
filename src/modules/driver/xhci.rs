@@ -1760,6 +1760,12 @@ pub fn reconcile_volumes() {
     }
     for vol in attach {
         crate::volumes::register_pending(vol);
+        // 取证(临时):模拟 shell 首次访问(cd),验证 route→promote 懒挂载链
+        if let Some(name) = crate::volumes::vol_name(vol) {
+            let p = alloc::format!("/Volumes/{}", name);
+            let hit = crate::volumes::route(&p).is_some();
+            crate::idt::serial_hex_line("[XHCI] lazy route hit=", hit as u64);
+        }
     }
     for vol in detach {
         crate::volumes::usb_detached(vol);
