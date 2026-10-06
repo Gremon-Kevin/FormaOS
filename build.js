@@ -275,6 +275,14 @@ function buildUserspace({ skipUutils = false } = {}) {
         // forma-std-app 聚合 forma-std 工作区构建入口；futextest / ipctest 为 std 层回归程序。
         'futextest', 'ipctest',
     ];
+    // 干净构建(无 target 残留)时,workspace 成员的 build.rs 依赖
+    // libsystem/dynlib 的产出(-L 指向其 deps)——必须先于 workspace
+    // 构建,否则并行竞态下 build.rs 找不到目录,发空 -L 报
+    // "empty search path given via -L"(实测 dynlargesymbols)。
+    buildDynamicTests(p => {
+        const cwd = (p.cwd || '').replace(/\\/g, '/');
+        return cwd === 'userspace/libs/dynlib' || cwd === 'userspace/libs/libsystem';
+    });
     sh('cargo', [
         'build', '--release', '--workspace',
         ...legacyExcludes.flatMap(name => ['--exclude', name]),
@@ -706,6 +714,11 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     }
     const args = ['build', '--release', ...DYNAMIC_BUILD_STD_ARGS];
     for (const name of legacy) args.push('-p', name);
+    // 干净构建时 libs(libsystem/dynlib)须先于依赖其 -L 的包(见 buildUserspace)
+    buildDynamicTests(p => {
+        const cwd = (p.cwd || '').replace(/\\/g, '/');
+        return cwd === 'userspace/libs/dynlib' || cwd === 'userspace/libs/libsystem';
+    });
     if (legacy.length > 0) {
         sh('cargo', args, {
             cwd: USER_DIR,
@@ -728,9 +741,10 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     if (selected.some(entry => PACKAGED_PROGRAMS.some(p => p.name === entry && p.buildTarget === 'sudo-rs'))) buildSudoRs();
 }
 
-function buildDynamicTests() {
+function buildDynamicTests(projectFilter) {
     console.log('==> [3/3] 构建内核 (release, x86_64-unknown-none)...');
     for (const project of IMAGE_CONFIG.build?.dynamic_projects || []) {
+        if (projectFilter && !projectFilter(project)) continue;
         // The loader and probe libraries are no_std. Dynamic std smoke tests
         // explicitly opt into the Forma-patched Rust std below.
         const args = [

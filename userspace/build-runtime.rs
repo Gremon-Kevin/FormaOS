@@ -38,6 +38,17 @@ pub fn link_system() {
         }
         dir
     });
+    // 干净构建 + workspace 并行时,依赖 crate 的 build.rs 可能先于
+    // libsystem 产出运行——空 -L 报"empty search path"难排查,这里
+    // 给出明确指引(重跑一次构建即可,首轮 libsystem 会先建成)。
+    if dir.is_empty() || !std::path::Path::new(&dir).is_dir() {
+        panic!(
+            "link_system: libsystem target deps not found at {:?} — \
+             build libsystem first (rerun build.js; first run after a clean \
+             may need a second pass)",
+            dir
+        );
+    }
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=dylib=system");
     println!("cargo:rerun-if-env-changed=FORMA_SYSTEM_LIB_DIR");
