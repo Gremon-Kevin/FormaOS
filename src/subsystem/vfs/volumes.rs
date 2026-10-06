@@ -76,13 +76,17 @@ fn promote(idx: usize) {
     let Some((kind, name)) = probe_kind(disk) else {
         return;
     };
-    // 卷上持久化的名字优先(用户改过名,跨卸载/重启保留);否则按
-    // 当前登记顺序给默认名(重启即变,不写入卷)
+    // 卷上持久化的名字优先(用户改过名,跨卸载/重启保留);无持久化名
+    // **保留占位名**——按登记顺序重编号会让 promote 把 disk2 占位迁移成
+    // disk3 并删掉占位目录,首次 cd /Volumes/disk2 直接 ENOENT(实测)。
     let persisted = match kind {
         VolumeKind::RedoxFs => crate::redoxfs_fs::volume_read_name(disk),
         _ => crate::datafs::volume_read_name(disk),
     };
-    let target = persisted.unwrap_or_else(next_default_name);
+    let target = match persisted {
+        Some(name) => name,
+        None => alloc::string::String::from(mount.rsplit('/').next().unwrap_or("disk")),
+    };
     let new_mount = alloc::format!("/Volumes/{}", target);
     // 挂载点迁移:占位名 ≠ 目标名 → 建真目录并删占位
     if new_mount != mount {

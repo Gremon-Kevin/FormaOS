@@ -565,12 +565,6 @@ fn tick_current_thread_bookkeeping(now: u64) {
 
 pub fn tick() {
     time::tick(); // advance wall clock
-    // 诊断:IRQ0 tick 存活性(5s 一行;若停则 tick 链在更上层死了)
-    static TICK_DIAG: AtomicU64 = AtomicU64::new(0);
-    let n = TICK_DIAG.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    if n % 500 == 0 {
-        crate::idt::serial_hex_line("[TICK] alive n=", n);
-    }
     // P4 xHCI:端口扫描/事件环轮询(worker 线程外的轮询通道)。
     crate::xhci::tick();
     let now = time::ticks();

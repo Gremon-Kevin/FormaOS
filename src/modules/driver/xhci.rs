@@ -752,25 +752,6 @@ pub fn hid_waiter_register(pid: u32, tid: u32) {
     *HID_WAITER.lock() = Some((pid, tid));
 }
 
-/// 诊断:输入死链定位(tick 周期调用,5s 一行)。ring 深度持续增长 =
-/// IRQ 活着但唤醒丢失;ring 恒 0 且 waiter 恒挂 = IRQ/重装停止。
-pub fn hid_diag_tick() {
-    static DIV: AtomicU64 = AtomicU64::new(0);
-    if DIV.fetch_add(1, Ordering::AcqRel) % 500 != 0 {
-        return;
-    }
-    let r = HID_RING.lock();
-    let waiting = HID_WAITER.lock().is_some();
-    let msg = alloc::format!(
-        "[HID] diag ring={} waiting={} bot={} irq={}\n",
-        r.len(),
-        waiting as u8,
-        BOT_DIAG.0.load(Ordering::Acquire),
-        IRQ_COUNT.load(Ordering::Acquire),
-    );
-    crate::idt::serial_line(&msg);
-}
-
 /// Transfer Event 分发(drain_events 调用):HID 报表消费 + 重新装载。
 unsafe fn hid_transfer_event(
     c: &mut XhciController,
@@ -1252,9 +1233,7 @@ unsafe fn msc_reset_recovery(c: &mut XhciController, m: &mut MscDev) {
     crate::idt::serial_line("[XHCI] msc reset recovery");
 }
 
-/// BOT 阶段探针(诊断):stage 0=空闲 1=BOT 在飞;打包 slot 与时间戳。
-static BOT_DIAG: (AtomicU32, AtomicU64) = (AtomicU32::new(0), AtomicU64::new(0));
-/// 中断入口计数(诊断:MSI 在 TCG 下是否真投递;0 = 全靠 tick 轮询)
+/// 中断入口计数(诊断:MSI 投递活性;0 = 全靠 tick 轮询)
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// 上次 BOT 失败种类:0=无 1=设备端拒绝(CSW status≠0,复位无意义)
 static BOT_FAIL_KIND: AtomicU32 = AtomicU32::new(0);
@@ -1276,8 +1255,6 @@ fn msc_gate_release() {
 /// 中转。传输故障(超时/相位错)自动复位恢复+重试;设备端拒绝
 /// (CSW status≠0)快速失败——对拒写的盘做复位只会白耗几秒锁。
 fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<usize, ()> {
-    BOT_DIAG.0.store(1, Ordering::Release);
-    BOT_DIAG.1.store(crate::time::now_ns(), Ordering::Release);
     msc_gate_acquire();
     let mut attempt = || -> Result<usize, ()> {
         let data = if buf.is_empty() {
@@ -1303,7 +1280,6 @@ fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<
         r = attempt();
     }
     msc_gate_release();
-    BOT_DIAG.0.store(0, Ordering::Release);
     r
 }
 
@@ -1730,7 +1706,6 @@ pub fn tick() {
             }
         }
         drain_events(c);
-        hid_diag_tick();
         // HID 中断端点补门铃:QEMU xHCI 对无数据 NAK 的中断传输挂起 retry,
         // 之后只有门铃能重踢;打字间隔期间无人 kick → 输入断流。每 tick 补
         // 一脚踢活挂起的 retry(有按键即完成,无按键再 NAK 无害)。
