@@ -300,7 +300,7 @@ function vendoredArchiver() {
     const binary = path.join(ROOT, 'redoxfs-0.9.1-fixed', 'target', target, 'release', 'redoxfs-ar.exe');
     if (fs.existsSync(binary)) return binary;
 
-    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'stable-x86_64-pc-windows-gnu';
+    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'nightly-x86_64-pc-windows-gnu';
     console.log('redoxfs-image: building vendored redoxfs-ar (missing after clean)...');
     // --no-default-features：跳过 fuser（FUSE 挂载依赖在 Windows 上无法编译），
     // ar 只需要 redoxfs 文件系统实现本体。
