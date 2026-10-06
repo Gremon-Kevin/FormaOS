@@ -178,6 +178,8 @@ mod ahci;
 mod virtio_gpu;
 #[path = "modules/driver/virtio_blk.rs"]
 mod virtio_blk;
+#[path = "modules/driver/virtio_net.rs"]
+mod virtio_net;
 #[path = "modules/driver/keyboard.rs"]
 mod keyboard;
 #[path = "modules/driver/xhci.rs"]
@@ -251,6 +253,18 @@ extern "C" fn ahci_boot_worker() {
                 driver::driver_set_state(slot, driver::DriverState::Faulted);
             }
         }
+    }
+    // virtio-net(无设备时 absent,不阻塞启动)
+    print!("[WORKER] virtio-net... ");
+    match virtio_net::init() {
+        Ok(()) => {
+            println!("OK");
+            driver::driver_set_state(
+                driver::driver_register(b"net0", driver::DeviceClass::Network),
+                driver::DriverState::Ready,
+            );
+        }
+        Err(()) => println!("absent"),
     }
     match redoxfs_fs::mount() {
         Ok(()) => {

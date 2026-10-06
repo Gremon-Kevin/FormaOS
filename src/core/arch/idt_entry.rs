@@ -295,6 +295,11 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::xhci::handle_interrupt();
             crate::apic::eoi();
         }
+        69 => {
+            // virtio-net MSI-X(表项 0,rx/tx 共享):排空 used 环。
+            crate::virtio_net::handle_interrupt();
+            crate::apic::eoi();
+        }
         0x80 => {
             if crate::sched::current_pid() == 7 {
             }
