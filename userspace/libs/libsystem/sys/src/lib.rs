@@ -71,6 +71,7 @@ pub mod forma_api {
         pub fn forma_pointer_poll() -> c_int;
         pub fn forma_udrv_hid_read(kind: *mut u32, buf: *mut u8) -> c_int;
         pub fn forma_udrv_input_inject(kind: c_uint, ptr: *const u8, len: usize) -> c_int;
+        pub fn forma_udrv_dbg_print(buf: *const u8, len: c_uint) -> c_int;
         pub fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int;
         pub fn forma_mmap(len: usize) -> i64;
         pub fn forma_swapout() -> i32;        pub fn forma_port_create(rt_class: c_uint) -> i64;

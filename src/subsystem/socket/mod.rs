@@ -294,6 +294,15 @@ pub fn socket_implicit_bind(slot: u32, any: NetAddr) -> Option<u16> {
     Some(p)
 }
 
+/// 显式 bind() 后回写 socket 元数据(不设置则发送路径会走隐式绑定,
+/// 以临时端口发出——与 bind announce 的端口错位,回包 demux 失败)。
+fn bind_set_local(slot: u32, a: NetAddr) {
+    if let Some(Some(s)) = SOCKETS.lock().get_mut(slot as usize) {
+        s.bound = Some(a);
+        s.local = Some(a);
+    }
+}
+
 /// bind():登记 UDP 绑定表。端口冲突 EADDRINUSE。
 /// 非 loopback 绑定向 netstack 推 bind announce([4B type=1][28B local])。
 pub fn udp_bind(slot: u32, a: NetAddr) -> Result<(), i32> {
@@ -317,6 +326,7 @@ pub fn udp_bind(slot: u32, a: NetAddr) -> Result<(), i32> {
             None
         }
     };
+    bind_set_local(slot, a);
     if let Some(rec) = announce {
         crate::virtio_net::req_ring_push(&rec);
     }

@@ -71,8 +71,10 @@ const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 const QUEUE_SIZE: usize = 64;
 const DMA_LIMIT: u64 = 0x1000_0000; // 256 MiB low DMA window
 const ETH_HDR: usize = 14;
-const PKT_BUF: usize = 4096; // per-buffer frame (hdr 10B + packet ≤ MTU)
-const NET_HDR: usize = 10; // virtio_net_hdr without num_buffers (no MRG_RXBUF)
+const PKT_BUF: usize = 4096; // per-buffer frame (hdr 12B + packet ≤ MTU)
+// modern(VIRTIO_F_VERSION_1)头部恒为 virtio_net_hdr_v1 12B(含 num_buffers)——
+// 按 legacy 10B 会让设备吃掉帧头 2 字节(pcap 实证:dst mac 缩短)。
+const NET_HDR: usize = 12;
 const RX_BUFFERS: usize = 48; // permanently bound rx descriptors
 const TX_BUFFERS: usize = 32;
 
@@ -141,7 +143,6 @@ struct NetDev {
     // rx bookkeeping: avail 已投递计数(对齐 desc id = 递增序 % QUEUE_SIZE)
     rx_avail_idx: u16,
     rx_last_used: u16,
-    rx_ready: alloc::vec::Vec<(u16, usize)>, // (buffer idx, packet len) 待消费
     tx_buf_phys: [u64; TX_BUFFERS],
     tx_buf_va: [*mut u8; TX_BUFFERS],
     tx_free: alloc::vec::Vec<u16>,
@@ -439,8 +440,15 @@ fn ccfg_write(dev: &NetDev, off: u32, val: u32) {
     unsafe { core::ptr::write_volatile(dev.common.add(off as usize) as *mut u32, val) }
 }
 
+/// u16 字段专用写(queue_select/size/msix_vector/enable——u32 写会连着
+/// 覆盖相邻字段,enable_msix 清掉 queue_enable 的教训)。
+fn ccfg_write16(dev: &NetDev, off: u32, val: u16) {
+    unsafe { core::ptr::write_volatile(dev.common.add(off as usize) as *mut u16, val) }
+}
+
 fn set_status(dev: &mut NetDev, s: u8) {
-    ccfg_write(dev, MOD_DEVICE_STATUS, s as u32);
+    // device_status 是 u8 字段:u32 写会连着踩 config_generation
+    unsafe { core::ptr::write_volatile(dev.common.add(MOD_DEVICE_STATUS as usize) as *mut u8, s) }
 }
 
 struct QueueSetup {
@@ -448,15 +456,15 @@ struct QueueSetup {
 }
 
 fn setup_queue(dev: &mut NetDev, qidx: u32, ring_phys: u64, va: usize) -> QueueSetup {
-    ccfg_write(dev, MOD_QUEUE_SELECT, qidx);
-    ccfg_write(dev, MOD_QUEUE_SIZE, QUEUE_SIZE as u32);
+    ccfg_write16(dev, MOD_QUEUE_SELECT, qidx as u16);
+    ccfg_write16(dev, MOD_QUEUE_SIZE, QUEUE_SIZE as u16);
     ccfg_write(dev, MOD_QUEUE_DESC_LO, ring_phys as u32);
     ccfg_write(dev, MOD_QUEUE_DESC_HI, (ring_phys >> 32) as u32);
     ccfg_write(dev, MOD_QUEUE_AVAIL_LO, (ring_phys + 1024) as u32);
     ccfg_write(dev, MOD_QUEUE_AVAIL_HI, ((ring_phys + 1024) >> 32) as u32);
     ccfg_write(dev, MOD_QUEUE_USED_LO, (ring_phys + 4096) as u32);
     ccfg_write(dev, MOD_QUEUE_USED_HI, ((ring_phys + 4096) >> 32) as u32);
-    ccfg_write(dev, MOD_QUEUE_ENABLE, 1);
+    ccfg_write16(dev, MOD_QUEUE_ENABLE, 1);
     let notify_off = unsafe {
         core::ptr::read_volatile(dev.common.add(MOD_QUEUE_NOTIFY_OFF as usize) as *const u16)
     } as u32;
@@ -493,7 +501,6 @@ pub fn init() -> Result<(), ()> {
         rx_buf_va: [core::ptr::null_mut(); RX_BUFFERS],
         rx_avail_idx: 0,
         rx_last_used: 0,
-        rx_ready: alloc::vec::Vec::new(),
         tx_buf_phys: [0; TX_BUFFERS],
         tx_buf_va: [core::ptr::null_mut(); TX_BUFFERS],
         tx_free: alloc::vec::Vec::new(),
@@ -522,7 +529,8 @@ pub fn init() -> Result<(), ()> {
     ccfg_write(&n, MOD_DRIVER_FEATURE, (feat1 & (VIRTIO_F_VERSION_1 >> 32) as u32) as u32);
 
     set_status(&mut n, VIRTIO_STATUS_FEATURES_OK);
-    if ccfg_read(&n, MOD_DEVICE_STATUS) & VIRTIO_STATUS_FAILED as u32 != 0 {
+    let st8 = unsafe { core::ptr::read_volatile(n.common.add(MOD_DEVICE_STATUS as usize) as *const u8) };
+    if st8 & VIRTIO_STATUS_FAILED as u8 != 0 {
         return Err(());
     }
 
@@ -597,6 +605,8 @@ pub fn init() -> Result<(), ()> {
 
     // 数据面 SHM 环(与用户态 netstack 按名共享)
     let _ = ShmRing::create(b"net0-rx", 128, 2048).and_then(|(_, r)| {
+        // 头 +16 起写本机 MAC(netstack attach 后读作 smoltcp 源地址)
+        unsafe { core::ptr::copy_nonoverlapping(n.mac.as_ptr(), r.base.add(16), 6) };
         *RING_RX.lock() = Some(r);
         Some(())
     });
@@ -673,10 +683,10 @@ fn enable_msix(bus: u8, dev: u8, fun: u8, n: &NetDev) -> bool {
     let ctrl = (cur >> 16) as u16 | (1 << 15);
     let val = (cur & 0x0000_FFFF) | ((ctrl as u32) << 16);
     pci_write(bus, dev, fun, cap.cap_off, val);
-    // rx/tx 队列共享表项 0(vector 69)
+    // rx/tx 队列共享表项 0(vector 69)——u16 写,勿动 queue_enable
     for qidx in 0..2u32 {
-        ccfg_write(n, MOD_QUEUE_SELECT, qidx);
-        ccfg_write(n, MOD_QUEUE_MSIX_VECTOR, 0);
+        ccfg_write16(n, MOD_QUEUE_SELECT, qidx as u16);
+        ccfg_write16(n, MOD_QUEUE_MSIX_VECTOR, 0);
     }
     true
 }
@@ -724,36 +734,13 @@ unsafe fn tx_submit(d: &mut NetDev, data: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// 取一个收包(拷到 buf);缓冲随后自动回投 rx 环。
-pub fn recv_packet(buf: &mut [u8]) -> Option<usize> {
-    let mut g = NET.lock();
-    let d = g.as_mut()?;
-    let (bi, len) = d.rx_ready.pop()?;
-    let n = len.min(buf.len());
-    unsafe {
-        let va = d.rx_buf_va[bi as usize].add(NET_HDR);
-        core::ptr::copy_nonoverlapping(va, buf.as_mut_ptr(), n);
-    }
-    // 回投同一缓冲(重挂 avail)
-    unsafe {
-        let idx = d.rx_avail_idx;
-        {
-            let q = &mut d.qs[0];
-            (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = bi;
-            (*q.avail).idx = idx.wrapping_add(1);
-            q.avail_idx = idx.wrapping_add(1);
-        }
-        notify(d, &d.qs[0], 0);
-    }
-    Some(n)
-}
-
 /// MSI-X 向量 69(rx/tx 共享):排空 used 环。
+/// rx 帧 → net0-rx SHM 环(netstack 消费);rx 缓冲立即回投 avail。
 pub fn handle_interrupt() {
     let Some(mut guard) = NET.try_lock() else { return };
     let Some(d) = guard.as_mut() else { return };
     unsafe {
-        // rx 完成
+        // rx 完成:帧交 SHM 环,缓冲回投(不中转,无消费方依赖)
         let q = &d.qs[0];
         loop {
             let uidx = core::ptr::read_volatile(&(*q.used).idx);
@@ -763,10 +750,17 @@ pub fn handle_interrupt() {
             let elem = &(*q.used).ring[(d.rx_last_used as usize) % QUEUE_SIZE];
             let bi = elem.id as u16;
             let len = (elem.len as usize).saturating_sub(NET_HDR); // 减头
-            d.rx_ready.push((bi, len));
-            if d.rx_ready.len() > QUEUE_SIZE {
-                d.rx_ready.remove(0);
+            let va = d.rx_buf_va[bi as usize].add(NET_HDR);
+            let frame = core::slice::from_raw_parts(va, len);
+            if let Some(r) = RING_RX.lock().as_ref() {
+                r.push(frame);
             }
+            // 回投同一缓冲(重挂 avail)
+            let idx = d.rx_avail_idx;
+            (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = bi;
+            (*q.avail).idx = idx.wrapping_add(1);
+            d.rx_avail_idx = idx.wrapping_add(1);
+            notify(d, q, 0);
             d.rx_last_used = d.rx_last_used.wrapping_add(1);
         }
         // tx 完成(释放缓冲)

@@ -8,6 +8,7 @@ use super::{
     EFAULT, EADDRINUSE, EDESTADDRREQ,
 };
 use super::sys_ipc::{cap_entry, set_cap_entry};
+use crate::syscall::block_and_restart_syscall;
 use crate::process::{CapEntry, CapObject, CAP_READ, CAP_WRITE};
 use crate::socket;
 
@@ -16,6 +17,30 @@ fn sock_obj(slot: usize, fd: usize) -> Option<u32> {
         CapObject::Socket(id) => Some(id),
         _ => None,
     }
+}
+
+/// DGRAM 记录拷出:载荷 → buf,源地址 → sockaddr。
+fn copy_dgram_out(
+    buf: u64,
+    len: u64,
+    addr: u64,
+    addrlen: u64,
+    payload: alloc::vec::Vec<u8>,
+    src: socket::NetAddr,
+) -> i32 {
+    let n = (payload.len() as u64).min(len) as usize;
+    if n > 0 && copy_to_user(buf, &payload[..n]).is_err() {
+        return EFAULT;
+    }
+    if addr != 0 {
+        let (bytes, real) = socket::make_sockaddr(&src);
+        let outlen = (addrlen as usize).min(bytes.len());
+        let _ = copy_to_user(addr, &bytes[..outlen]);
+        if addrlen >= 4 {
+            let _ = copy_to_user(addrlen, &(real as u32).to_le_bytes());
+        }
+    }
+    n as i32
 }
 
 /// socket(domain, type, protocol) -> fd
@@ -171,22 +196,48 @@ pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, 
     }
     match socket::socket_kind(idx) {
         Some((_, socket::SOCK_DGRAM)) => {
+            // MSG_DONTWAIT:非阻塞语义
+            if _flags & 0x40 != 0 {
+                return match socket::udp_recv_record(idx) {
+                    Some((payload, src)) => copy_dgram_out(buf, len, addr, addrlen, payload, src),
+                    None => EAGAIN,
+                };
+            }
             let Some((payload, src)) = socket::udp_recv_record(idx) else {
-                return EAGAIN;
-            };
-            let n = (payload.len() as u64).min(len) as usize;
-            if n > 0 && copy_to_user(buf, &payload[..n]).is_err() {
-                return EFAULT;
-            }
-            if addr != 0 {
-                let (bytes, real) = socket::make_sockaddr(&src);
-                let outlen = (addrlen as usize).min(bytes.len());
-                let _ = copy_to_user(addr, &bytes[..outlen]);
-                if addrlen >= 4 {
-                    let _ = copy_to_user(addrlen, &(real as u32).to_le_bytes());
+                // 阻塞等待:挂到 socket 的 rx 记录端口(同 sys_port_recv 模式);
+                // port_enqueue 唤醒后 syscall 重启,重新 dequeue。
+                let Some(rx) = socket::socket_rx_port(idx) else { return EBADF };
+                let pid = crate::sched::current_pid();
+                {
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        let cur_tid = crate::sched::current_tid();
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                            t.ipc_wait_kind = 2;
+                            t.ipc_wait_id = rx;
+                            t.ipc_block_tick = crate::time::ticks();
+                            t.state = crate::process::ThreadState::Blocked;
+                        }
+                    }
                 }
-            }
-            n as i32
+                if let Some((payload, src)) = socket::udp_recv_record(idx) {
+                    // 双检:记录已在「置 Blocked 前」入队、唤醒已跑过——直接交付
+                    let cur_tid = crate::sched::current_tid();
+                    let mut procs = crate::process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                            crate::sched::rq_remove_all(pid, cur_tid);
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.state = crate::process::ThreadState::Running;
+                        }
+                    }
+                    drop(procs);
+                    return copy_dgram_out(buf, len, addr, addrlen, payload, src);
+                }
+                return block_and_restart_syscall();
+            };
+            copy_dgram_out(buf, len, addr, addrlen, payload, src)
         }
         Some((_, socket::SOCK_STREAM)) => ENOTCONN,
         _ => EBADF,

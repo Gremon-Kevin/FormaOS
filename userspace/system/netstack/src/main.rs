@@ -16,7 +16,7 @@
 
 use libsystem_sys::forma_api::{
     forma_dsm_attach, forma_dsm_lookup, forma_driver_heartbeat, forma_driver_register,
-    forma_driver_set_state,
+    forma_driver_set_state, forma_udrv_dbg_print,
 };
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -176,6 +176,8 @@ impl<'a> TxToken for NetTxToken<'a> {
 }
 
 fn main() {
+    klog("[netstack] service started\n");
+
     // DSM 登记
     let slot = unsafe { forma_driver_register(b"netstack\0".as_ptr() as *const libc::c_char, 5) };
     if slot >= 0 {
@@ -197,7 +199,10 @@ fn main() {
     };
     let mac = rx.mac();
 
-    klog("[netstack] rings attached");
+    klog(&format!(
+        "[netstack] rings attached mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    ));
 
     let mut device = NetDevice { rx, tx };
     let mut iface = Interface::new(
@@ -249,9 +254,10 @@ fn main() {
                         Some((_, h)) => *h,
                         None => {
                             // 未登记(隐式绑定):临时建 socket
+                            // (metadata 槽不可为 0:0 槽 = 一包都发不出/收不进)
                             let mut s = udp::Socket::new(
-                                udp::PacketBuffer::new(vec![], vec![0; 2048]),
-                                udp::PacketBuffer::new(vec![], vec![0; 2048]),
+                                udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 2048]),
+                                udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 2048]),
                             );
                             let _ = s.bind(smoltcp::wire::IpListenEndpoint::from(src_port));
                             let h = sockets.add(s);
@@ -276,8 +282,8 @@ fn main() {
                         continue;
                     }
                     let mut s = udp::Socket::new(
-                        udp::PacketBuffer::new(vec![], vec![0u8; 4096]),
-                        udp::PacketBuffer::new(vec![], vec![0u8; 2048]),
+                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 4096]),
+                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 2048]),
                     );
                     let _ = s.bind(smoltcp::wire::IpListenEndpoint::from(local_port));
                     let h = sockets.add(s);
@@ -297,13 +303,15 @@ fn main() {
             loop {
                 match s.recv_slice(&mut rbuf) {
                     Ok((n, ep)) => {
-                        let mut rec = Vec::with_capacity(32 + n);
-                        // dst = 本地(guest ip + local_port);src = 远端
-                        rec.extend_from_slice(&sockaddr(GUEST_IP, *local_port));
                         let rip = match ep.endpoint.addr {
                             IpAddress::Ipv4(a) => a.octets(),
                             _ => [0; 4],
                         };
+                        let mut rec = Vec::with_capacity(64 + n);
+                        // 统一记录格式:[4B type=2][28B dst][28B src][payload]
+                        rec.extend_from_slice(&2u32.to_le_bytes());
+                        // dst = 本地(guest ip + local_port);src = 远端
+                        rec.extend_from_slice(&sockaddr(GUEST_IP, *local_port));
                         rec.extend_from_slice(&sockaddr(rip, ep.endpoint.port));
                         rec.extend_from_slice(&rbuf[..n]);
                         res.push(&rec);
@@ -325,12 +333,12 @@ fn main() {
 }
 
 /// 内部 28B 地址编码(与内核 addr_internal 一致):family LE、port LE
-/// 主机序、addr 16B。
+/// 主机序、addr 16B(v4 占 addr[12..16],即块内 16..20)。
 fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 28] {
     let mut sa = [0u8; 28];
     sa[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
     sa[2..4].copy_from_slice(&port.to_le_bytes());
-    sa[4..8].copy_from_slice(&ip);
+    sa[16..20].copy_from_slice(&ip);
     sa
 }
 
@@ -349,7 +357,9 @@ fn now_ms() -> u64 {
 }
 
 fn klog(msg: &str) {
-    unsafe { libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    // 驱动调试串口(SYS_UDRV_DBG_PRINT,root only)——stdout 在 sysmgr
+    // 服务下没有 tty,write 不可见。
+    unsafe { forma_udrv_dbg_print(msg.as_ptr(), msg.len() as u32) };
 }
 
 // ---- smoltcp Device 实现(环上收发;token 持环指针) ----
