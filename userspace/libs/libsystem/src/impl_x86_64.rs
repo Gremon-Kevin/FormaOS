@@ -2102,51 +2102,111 @@ pub extern "C" fn sem_destroy(sem: *mut sem_t) -> c_int {
 }
 
 // ---------------------------------------------------------------------------
-// Socket stubs (std may reference these even if not used)
+// Socket(BSD 号,M4:内核 socket 层 = 记录队列端口 + 元数据)
+// send/recv 家族对 port 流 fd(socketpair/pipe 适配)回退 read/write。
 // ---------------------------------------------------------------------------
 
+const SYS_SOCKET_NR: c_ulong = crate::forma_abi::SYS_SOCKET as c_ulong;
+const SYS_BIND_NR: c_ulong = crate::forma_abi::SYS_BIND as c_ulong;
+const SYS_LISTEN_NR: c_ulong = crate::forma_abi::SYS_LISTEN as c_ulong;
+const SYS_CONNECT_NR: c_ulong = crate::forma_abi::SYS_CONNECT as c_ulong;
+const SYS_SENDTO_NR: c_ulong = crate::forma_abi::SYS_SENDTO as c_ulong;
+const SYS_RECVFROM_NR: c_ulong = crate::forma_abi::SYS_RECVFROM as c_ulong;
+const SYS_SHUTDOWN_NR: c_ulong = crate::forma_abi::SYS_SHUTDOWN as c_ulong;
+const SYS_GETSOCKNAME_NR: c_ulong = crate::forma_abi::SYS_GETSOCKNAME as c_ulong;
+const SYS_GETPEERNAME_NR: c_ulong = crate::forma_abi::SYS_GETPEERNAME as c_ulong;
+const SYS_SETSOCKOPT_NR: c_ulong = crate::forma_abi::SYS_SETSOCKOPT as c_ulong;
+const SYS_GETSOCKOPT_NR: c_ulong = crate::forma_abi::SYS_GETSOCKOPT as c_ulong;
+
 #[no_mangle]
-pub extern "C" fn socket(_: c_int, _: c_int, _: c_int) -> c_int { posix_error(ENOSYS) }
-#[no_mangle]
-pub extern "C" fn connect(_: c_int, _: *const sockaddr, _: socklen_t) -> c_int { posix_error(ENOSYS) }
-#[no_mangle]
-pub extern "C" fn bind(_: c_int, _: *const sockaddr, _: socklen_t) -> c_int { posix_error(ENOSYS) }
-#[no_mangle]
-pub extern "C" fn listen(_: c_int, _: c_int) -> c_int { posix_error(ENOSYS) }
-#[no_mangle]
-pub extern "C" fn accept(_: c_int, _: *mut sockaddr, _: *mut socklen_t) -> c_int { posix_error(ENOSYS) }
-#[no_mangle]
-// send/recv/sendto/recvfrom：FormaOS 的 IPC 走 port——socketpair 适配器
-// 返回的 fd 就是内核 port 流端点（SYS_PIPE 建 port 对，stream 模式）。
-// send 家族映射 port 流写（SYS_WRITE），recv 家族映射 port 流读
-// （SYS_READ）；没有独立 socket 层，真网络连接本就 ENOSYS（Forma 网络
-// 栈将按本征 port 架构另行设计）。
-#[no_mangle]
-pub extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, _flags: c_int) -> ssize_t {
-    unsafe { write(fd, buf, len) }
+pub extern "C" fn socket(domain: c_int, type_: c_int, protocol: c_int) -> c_int {
+    let ret = unsafe { syscall3(SYS_SOCKET_NR, domain as u64, type_ as u64, protocol as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
 #[no_mangle]
-pub extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, _flags: c_int) -> ssize_t {
-    unsafe { read(fd, buf, len) }
+pub extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
+    let ret = unsafe { syscall3(SYS_CONNECT_NR, fd as u64, addr as u64, len as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
 #[no_mangle]
-pub extern "C" fn sendto(fd: c_int, buf: *const c_void, len: size_t, _flags: c_int, _addr: *const sockaddr, _addrlen: socklen_t) -> ssize_t {
-    unsafe { write(fd, buf, len) }
+pub extern "C" fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
+    let ret = unsafe { syscall3(SYS_BIND_NR, fd as u64, addr as u64, len as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
 #[no_mangle]
-pub extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: size_t, _flags: c_int, _addr: *mut sockaddr, _addrlen: *mut socklen_t) -> ssize_t {
-    unsafe { read(fd, buf, len) }
+pub extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
+    let ret = unsafe { syscall2(SYS_LISTEN_NR, fd as u64, backlog as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
 #[no_mangle]
-pub extern "C" fn shutdown(_: c_int, _: c_int) -> c_int { posix_error(ENOSYS) }
+pub extern "C" fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+    let ret = unsafe { syscall4(crate::forma_abi::SYS_ACCEPT as c_ulong, fd as u64, addr as u64, len as u64, 0) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
+// send/recv/sendto/recvfrom:socket fd 走 BSD 号;port 流 fd
+// (socketpair/pipe 适配,EBADF 回落)退 read/write——内核 send/recv
+// 按 cap 类型分流,此处回落仅为 AF_UNIX 既有行为兜底。
 #[no_mangle]
-pub extern "C" fn getsockopt(_: c_int, _: c_int, _: c_int, _: *mut c_void, _: *mut socklen_t) -> c_int { posix_error(ENOSYS) }
+pub extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t {
+    let ret = unsafe { syscall4(SYS_SENDTO_NR, fd as u64, buf as u64, len as u64, flags as u64) };
+    if ret < 0 {
+        if (-ret) as c_int == libc::EBADF { return unsafe { write(fd, buf, len) }; }
+        return posix_error_ssize((-ret) as c_int);
+    }
+    ret as ssize_t
+}
 #[no_mangle]
-pub extern "C" fn setsockopt(_: c_int, _: c_int, _: c_int, _: *const c_void, _: socklen_t) -> c_int { posix_error(ENOSYS) }
+pub extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
+    let ret = unsafe { syscall4(SYS_RECVFROM_NR, fd as u64, buf as u64, len as u64, flags as u64) };
+    if ret < 0 {
+        if (-ret) as c_int == libc::EBADF { return unsafe { read(fd, buf, len) }; }
+        return posix_error_ssize((-ret) as c_int);
+    }
+    ret as ssize_t
+}
 #[no_mangle]
-pub extern "C" fn getpeername(_: c_int, _: *mut sockaddr, _: *mut socklen_t) -> c_int { posix_error(ENOSYS) }
+pub extern "C" fn sendto(fd: c_int, buf: *const c_void, len: size_t, flags: c_int, addr: *const sockaddr, addrlen: socklen_t) -> ssize_t {
+    let ret = unsafe { syscall6(SYS_SENDTO_NR, fd as u64, buf as u64, len as u64, flags as u64, addr as u64, addrlen as u64) };
+    if ret < 0 {
+        if (-ret) as c_int == libc::EBADF { return unsafe { write(fd, buf, len) }; }
+        return posix_error_ssize((-ret) as c_int);
+    }
+    ret as ssize_t
+}
 #[no_mangle]
-pub extern "C" fn getsockname(_: c_int, _: *mut sockaddr, _: *mut socklen_t) -> c_int { posix_error(ENOSYS) }
+pub extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int, addr: *mut sockaddr, addrlen: *mut socklen_t) -> ssize_t {
+    let ret = unsafe { syscall6(SYS_RECVFROM_NR, fd as u64, buf as u64, len as u64, flags as u64, addr as u64, addrlen as u64) };
+    if ret < 0 {
+        if (-ret) as c_int == libc::EBADF { return unsafe { read(fd, buf, len) }; }
+        return posix_error_ssize((-ret) as c_int);
+    }
+    ret as ssize_t
+}
+#[no_mangle]
+pub extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    let ret = unsafe { syscall2(SYS_SHUTDOWN_NR, fd as u64, how as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
+#[no_mangle]
+pub extern "C" fn getsockopt(fd: c_int, level: c_int, opt: c_int, val: *mut c_void, vlen: *mut socklen_t) -> c_int {
+    let ret = unsafe { syscall5(SYS_GETSOCKOPT_NR, fd as u64, level as u64, opt as u64, val as u64, vlen as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
+#[no_mangle]
+pub extern "C" fn setsockopt(fd: c_int, level: c_int, opt: c_int, val: *const c_void, vlen: socklen_t) -> c_int {
+    let ret = unsafe { syscall5(SYS_SETSOCKOPT_NR, fd as u64, level as u64, opt as u64, val as u64, vlen as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
+#[no_mangle]
+pub extern "C" fn getpeername(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+    let ret = unsafe { syscall3(SYS_GETPEERNAME_NR, fd as u64, addr as u64, len as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
+#[no_mangle]
+pub extern "C" fn getsockname(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
+    let ret = unsafe { syscall3(SYS_GETSOCKNAME_NR, fd as u64, addr as u64, len as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
 
 pub const PF_INET: c_int = AF_INET;
 pub const PF_UNIX: c_int = AF_UNIX;

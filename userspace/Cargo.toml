@@ -45,6 +45,7 @@ members = [
     "tests/killtest",
     "tests/dactest",
     "tests/nettest",
+    "tests/netstd",
     "tests/fputest",
     "tests/sptest",
     "tests/sigrepro",

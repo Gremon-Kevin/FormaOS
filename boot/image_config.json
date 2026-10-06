@@ -384,6 +384,7 @@
       "symtest",
       "dactest",
       "nettest",
+      "netstd",
       "fputest",
       "sptest",
       "sigrepro",
