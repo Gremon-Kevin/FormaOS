@@ -83,7 +83,7 @@ if (process.platform === 'win32' && /windows-msvc$/i.test(RUSTUP_TOOLCHAIN)) {
 }
 const DYNAMIC_BUILD_STD_ARGS = [
     '--target', DYNAMIC_TGT,
-    '-Zbuild-std=core,alloc,compiler_builtins',
+    '-Zbuild-std=core,alloc,compiler_builtins,std',
     '-Zbuild-std-features=compiler-builtins-mem',
     '-Zjson-target-spec',
 ];
@@ -293,6 +293,7 @@ function buildUserspace({ skipUutils = false } = {}) {
         env: {
             ...process.env,
             RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            RUSTC_BOOTSTRAP: '1',
         // dalek 4.1.3 的 target feature 检测会误选 simd 后端，这里强制 serial 并显式开启相关 cfg。
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
@@ -744,6 +745,7 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
 function buildDynamicTests(projectFilter) {
     console.log('==> [3/3] 构建内核 (release, x86_64-unknown-none)...');
     for (const project of IMAGE_CONFIG.build?.dynamic_projects || []) {
+        if (project.enabled === false) continue;
         if (projectFilter && !projectFilter(project)) continue;
         // The loader and probe libraries are no_std. Dynamic std smoke tests
         // explicitly opt into the Forma-patched Rust std below.

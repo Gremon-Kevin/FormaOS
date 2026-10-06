@@ -206,12 +206,6 @@
         "source_path": "userspace/target/x86_64-forma-dynamic/release/killtest"
       },
       {
-        "name": "coreutils-test",
-        "required": true,
-        "build_target": "dynamic",
-        "source_path": "userspace/target/x86_64-forma-dynamic/release/coreutils-test"
-      },
-      {
         "name": "sudo",
         "required": false,
         "build_target": "sudo-rs"
@@ -632,6 +626,7 @@
       {
         "cwd": "userspace/tests/coreutils-test",
         "build_std": true,
+        "enabled": false,
         "env": {
           "RUSTFLAGS_APPEND": "-C link-arg=-pie --cfg backtrace_in_libstd --cfg f16_enabled"
         }

@@ -567,6 +567,8 @@ pub fn tick() {
     time::tick(); // advance wall clock
     // P4 xHCI:端口扫描/事件环轮询(worker 线程外的轮询通道)。
     crate::xhci::tick();
+    // virtio-net:net0-tx 出站帧排空 + MSI 兜底 + demux 记录转交。
+    crate::virtio_net::tick();
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??

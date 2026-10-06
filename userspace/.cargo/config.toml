@@ -1,7 +1,7 @@
 [build]
-# userspace/x86_64-forma.json does not exist; the dynamic target spec is the
-# only Forma userspace target in the tree.
-target = "x86_64-forma-dynamic"
+# 目标统一由命令行 --target 传入(json 路径):config 里写命名 target
+# 会在 cargo 配置期触发 target probe,而 probe 不带 -Zunstable-options,
+# 在 1.101.0-nightly 上报 "custom targets are unstable" 直接失败。
 
 [target.x86_64-pc-windows-gnu]
 linker = "C:/msys64/mingw64/bin/gcc.exe"

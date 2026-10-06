@@ -167,6 +167,113 @@ unsafe impl Sync for Queue {}
 static NET: SpinLock<Option<NetDev>> = SpinLock::new(None);
 static NET_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+static RING_RX: SpinLock<Option<ShmRing>> = SpinLock::new(None);
+static RING_TX: SpinLock<Option<ShmRing>> = SpinLock::new(None);
+static RING_REQ: SpinLock<Option<ShmRing>> = SpinLock::new(None);
+static RING_RES: SpinLock<Option<ShmRing>> = SpinLock::new(None);
+static RING_REQ_LOCK: SpinLock<()> = SpinLock::new(());
+
+/// app→netstack 请求入队(egress 载荷/bind announce;进程上下文多线程
+/// 并发,由专用锁串行化)。netstack 未就绪返回 false。
+pub fn req_ring_push(data: &[u8]) -> bool {
+    let _g = RING_REQ_LOCK.lock();
+    match RING_REQ.lock().as_ref() {
+        Some(r) => r.push(data),
+        None => false,
+    }
+}
+
+/// netstack→内核 demux 记录出队(内核 tick 调用)。
+fn res_ring_pop(buf: &mut [u8]) -> Option<usize> {
+    RING_RES.lock().as_ref()?.pop(buf)
+}
+
+// ---------------------------------------------------------------------------
+// SHM 数据面环(与用户态 netstack 共享;libdsm RingHeader 同布局约定):
+//   u32 head(写者推进) | u32 tail(读者推进) | u32 cap | u32 slot_size
+//   槽位区从偏移 64 起,每槽 [u32 len][payload..];序号单调,槽 = seq % cap。
+// 四环:net0-rx(NIC→栈帧)/ net0-tx(栈→NIC 帧)/ net0-req(app→栈
+// 请求:egress 载荷 + bind announce)/ net0-res(栈→内核 demux 记录)。
+// ---------------------------------------------------------------------------
+
+pub const RING_HDR: usize = 64;
+
+pub struct ShmRing {
+    base: *mut u8,
+    cap: u32,
+    slot_size: u32,
+}
+
+unsafe impl Send for ShmRing {}
+unsafe impl Sync for ShmRing {}
+
+impl ShmRing {
+    /// 内核侧创建命名环 SHM(连续帧 + 清零 + 登记)。
+    fn create(name: &[u8], slots: u32, slot_size: u32) -> Option<(u64, ShmRing)> {
+        let pages = ((slots * slot_size + RING_HDR as u32 - 1) / crate::pmm::PAGE_SIZE as u32 + 1) as usize;
+        let shm = crate::vmm::anon_shm_alloc_id();
+        let base = crate::pmm::alloc_frames(pages)?;
+        for i in 0..pages {
+            let phys = base + i as u64 * crate::pmm::PAGE_SIZE as u64;
+            unsafe {
+                core::ptr::write_bytes(crate::vmm::phys_win(phys) as *mut u8, 0, crate::pmm::PAGE_SIZE);
+            }
+            crate::pmm::inc_refcount(phys);
+            let _ = crate::vmm::anon_shm_frame_insert(shm, i as u64, phys);
+        }
+        crate::vmm::anon_shm_name_register(shm, name);
+        if !crate::vmm::map_physical_range(base, pages * crate::pmm::PAGE_SIZE) {
+            return None;
+        }
+        let va = crate::vmm::phys_win(base) as *mut u8;
+        unsafe {
+            (va as *mut u32).add(0).write_volatile(0); // head
+            (va as *mut u32).add(1).write_volatile(0); // tail
+            (va as *mut u32).add(2).write_volatile(slots);
+            (va as *mut u32).add(3).write_volatile(slot_size);
+        }
+        Some((shm, ShmRing { base: va, cap: slots, slot_size }))
+    }
+
+    /// 写者:推一条记录(len ≤ slot_size-4)。满则丢(dropped 语义由调用方定)。
+    fn push(&self, data: &[u8]) -> bool {
+        if data.len() + 4 > self.slot_size as usize {
+            return false;
+        }
+        unsafe {
+            let head = (self.base as *const u32).add(0).read_volatile();
+            let tail = (self.base as *const u32).add(1).read_volatile();
+            if head.wrapping_sub(tail) >= self.cap {
+                return false; // 满
+            }
+            let slot = self.base.add(RING_HDR + (head % self.cap) as usize * self.slot_size as usize);
+            (slot as *mut u32).write_volatile(data.len() as u32);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), slot.add(4), data.len());
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            (self.base as *mut u32).add(0).write_volatile(head.wrapping_add(1));
+        }
+        true
+    }
+
+    /// 读者:弹一条记录到 buf。空返回 None。
+    fn pop(&self, buf: &mut [u8]) -> Option<usize> {
+        unsafe {
+            let head = (self.base as *const u32).add(0).read_volatile();
+            let tail = (self.base as *const u32).add(1).read_volatile();
+            if head == tail {
+                return None;
+            }
+            let slot = self.base.add(RING_HDR + (tail % self.cap) as usize * self.slot_size as usize);
+            let len = (slot as *const u32).read_volatile() as usize;
+            let n = len.min(buf.len());
+            core::ptr::copy_nonoverlapping(slot.add(4), buf.as_mut_ptr(), n);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            (self.base as *mut u32).add(1).write_volatile(tail.wrapping_add(1));
+            Some(n)
+        }
+    }
+}
+
 // ---- PCI helpers (mirrors virtio_blk) ----
 
 fn pci_read(bus: u8, dev: u8, fun: u8, off: u8) -> u32 {
@@ -488,6 +595,24 @@ pub fn init() -> Result<(), ()> {
     set_status(&mut n, VIRTIO_STATUS_DRIVER_OK);
     notify(&n, &n.qs[0], 0);
 
+    // 数据面 SHM 环(与用户态 netstack 按名共享)
+    let _ = ShmRing::create(b"net0-rx", 128, 2048).and_then(|(_, r)| {
+        *RING_RX.lock() = Some(r);
+        Some(())
+    });
+    let _ = ShmRing::create(b"net0-tx", 128, 2048).and_then(|(_, r)| {
+        *RING_TX.lock() = Some(r);
+        Some(())
+    });
+    let _ = ShmRing::create(b"net0-req", 64, 4096).and_then(|(_, r)| {
+        *RING_REQ.lock() = Some(r);
+        Some(())
+    });
+    let _ = ShmRing::create(b"net0-res", 64, 4096).and_then(|(_, r)| {
+        *RING_RES.lock() = Some(r);
+        Some(())
+    });
+
     NET_READY.store(1, core::sync::atomic::Ordering::Release);
     *NET.lock() = Some(n);
 
@@ -572,25 +697,28 @@ pub fn send_packet(data: &[u8]) -> Result<(), ()> {
     }
     let mut g = NET.lock();
     let d = g.as_mut().ok_or(())?;
+    unsafe { tx_submit(d, data) }
+}
+
+/// 内部提交(调用方已持 NET 锁)。
+unsafe fn tx_submit(d: &mut NetDev, data: &[u8]) -> Result<(), ()> {
     let Some(bi) = d.tx_free.pop() else {
         return Err(()); // tx 忙:调用方重试(背压)
     };
-    unsafe {
-        let va = d.tx_buf_va[bi as usize];
-        // virtio_net_hdr:全零(GSO_NONE,无 offload)
-        core::ptr::write_bytes(va, 0, NET_HDR);
-        core::ptr::copy_nonoverlapping(data.as_ptr(), va.add(NET_HDR), data.len());
-        let q = &mut d.qs[1]; // tx queue = index 1
-        let di = bi as usize; // desc id = buffer id(独占绑定)
-        (*q.desc.add(di)).addr = d.tx_buf_phys[bi as usize];
-        (*q.desc.add(di)).len = (NET_HDR + data.len()) as u32;
-        (*q.desc.add(di)).flags = 0; // device-readable,单描述符
-        (*q.desc.add(di)).next = 0xFFFF;
-        let idx = q.avail_idx;
-        (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = di as u16;
-        (*q.avail).idx = idx.wrapping_add(1);
-        q.avail_idx = idx.wrapping_add(1);
-    }
+    let va = d.tx_buf_va[bi as usize];
+    // virtio_net_hdr:全零(GSO_NONE,无 offload)
+    core::ptr::write_bytes(va, 0, NET_HDR);
+    core::ptr::copy_nonoverlapping(data.as_ptr(), va.add(NET_HDR), data.len());
+    let q = &mut d.qs[1]; // tx queue = index 1
+    let di = bi as usize; // desc id = buffer id(独占绑定)
+    (*q.desc.add(di)).addr = d.tx_buf_phys[bi as usize];
+    (*q.desc.add(di)).len = (NET_HDR + data.len()) as u32;
+    (*q.desc.add(di)).flags = 0; // device-readable,单描述符
+    (*q.desc.add(di)).next = 0xFFFF;
+    let idx = q.avail_idx;
+    (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = di as u16;
+    (*q.avail).idx = idx.wrapping_add(1);
+    q.avail_idx = idx.wrapping_add(1);
     d.tx_pending += 1;
     notify(d, &d.qs[1], 1);
     Ok(())
@@ -655,4 +783,29 @@ pub fn handle_interrupt() {
             d.tx_last_used = d.tx_last_used.wrapping_add(1);
         }
     }
+}
+
+/// 周期排空(从 sched tick 调用):①net0-tx 环的出站帧;②MSI 丢失兜底
+/// (handle_interrupt 自带 try_lock);③net0-res demux 记录转交 socket 层。
+pub fn tick() {
+    if NET_READY.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    // tx 环:netstack 写的出站帧 → virtqueue
+    {
+        let mut g = NET.lock();
+        let Some(d) = g.as_mut() else { return };
+        let mut buf = [0u8; PKT_BUF];
+        while let Some(n) = (|| RING_TX.lock().as_ref()?.pop(&mut buf))() {
+            let frame = &buf[..n];
+            if unsafe { tx_submit(d, frame) }.is_err() {
+                // tx 缓冲耗尽:帧放回环首不可行(已弹出),丢弃并计数;
+                // netstack 由背压(下次 EAGAIN)自行限速。
+                break;
+            }
+        }
+    }
+    handle_interrupt();
+    // demux:netstack 解好的载荷 → 绑定 socket
+    crate::socket::net_res_tick(res_ring_pop);
 }
