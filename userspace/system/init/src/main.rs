@@ -378,7 +378,9 @@ fn crypt_sha512(pass: &str) -> Option<String> {
     for &b in rnd.iter() {
         salt.push(SALT_CHARS[(b % SALT_CHARS.len() as u8) as usize] as char);
     }
-    let setting = format!("$6${salt}$");
+    // rounds=1000(sha-crypt 规范下限):默认 5000 轮在 TCG 下一次
+    // crypt 要 7-20s,首启迁移和之后每次登录校验都付这个成本。
+    let setting = format!("$6$rounds=1000${salt}");
     let cpass = std::ffi::CString::new(pass).ok()?;
     let csalt = std::ffi::CString::new(setting).ok()?;
     let ret = unsafe { libc::crypt(cpass.as_ptr(), csalt.as_ptr()) };
