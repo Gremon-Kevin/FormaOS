@@ -42,17 +42,17 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i32 {
     if len < 8 || check_user_ptr(addr, len).is_err() {
         return EFAULT;
     }
-    let mut raw = [0u8; 16];
-    let n = (len as usize).min(16);
+    let mut raw = [0u8; 28];
+    let n = (len as usize).min(28);
     if copy_from_user(addr, &mut raw[..n]).is_err() {
         return EFAULT;
     }
-    let Some((ip, port)) = socket::parse_sockaddr_in(&raw) else {
+    let Some(a) = socket::parse_sockaddr(&raw) else {
         return EAFNOSUPPORT;
     };
-    match socket::udp_bind(idx, ip, port) {
+    match socket::udp_bind(idx, a) {
         Ok(()) => {
-            socket::socket_set_local(idx, socket::make_sockaddr_in(ip, port), Some((ip, port)));
+            socket::socket_set_local(idx, a);
             0
         }
         Err(e) => e,
@@ -78,12 +78,12 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
     if len < 8 || check_user_ptr(addr, len).is_err() {
         return EFAULT;
     }
-    let mut raw = [0u8; 16];
-    let n = (len as usize).min(16);
+    let mut raw = [0u8; 28];
+    let n = (len as usize).min(28);
     if copy_from_user(addr, &mut raw[..n]).is_err() {
         return EFAULT;
     }
-    let Some((ip, port)) = socket::parse_sockaddr_in(&raw) else {
+    let Some(a) = socket::parse_sockaddr(&raw) else {
         return EAFNOSUPPORT;
     };
     match socket::socket_kind(idx) {
@@ -91,10 +91,15 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
             if socket::socket_peer(idx).is_some() {
                 return EISCONN;
             }
-            if socket::socket_implicit_bind(idx, socket::LOOPBACK).is_none() {
+            let any = if a.family == socket::AF_INET6 {
+                socket::NetAddr { family: socket::AF_INET6, port: 0, addr: [0; 16] }
+            } else {
+                socket::NetAddr { family: socket::AF_INET, port: 0, addr: [0; 16] }
+            };
+            if socket::socket_implicit_bind(idx, any).is_none() {
                 return EADDRINUSE;
             }
-            socket::socket_set_peer(idx, socket::make_sockaddr_in(ip, port), None);
+            socket::socket_set_peer(idx, a);
             0
         }
         Some((_, socket::SOCK_STREAM)) => ECONNREFUSED, // M3:netstack
@@ -122,21 +127,21 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, ad
                 if check_user_ptr(addr, addrlen).is_err() {
                     return EFAULT;
                 }
-                let mut raw = [0u8; 16];
-                let n = (addrlen as usize).min(16);
+                let mut raw = [0u8; 28];
+                let n = (addrlen as usize).min(28);
                 if copy_from_user(addr, &mut raw[..n]).is_err() {
                     return EFAULT;
                 }
-                socket::parse_sockaddr_in(&raw)
+                socket::parse_sockaddr(&raw)
             } else if let Some(sa) = socket::socket_peer(idx) {
-                socket::parse_sockaddr_in(&sa)
+                Some(sa)
             } else {
                 None
             };
-            let Some((dst_ip, dst_port)) = dst else {
+            let Some(dst) = dst else {
                 return if addr == 0 { crate::syscall::EDESTADDRREQ } else { EAFNOSUPPORT };
             };
-            match socket::udp_send_loopback(idx, dst_ip, dst_port, &payload) {
+            match socket::udp_send(idx, dst, &payload) {
                 Ok(()) => len as i32,
                 Err(e) => e,
             }
@@ -174,10 +179,11 @@ pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, 
                 return EFAULT;
             }
             if addr != 0 {
-                let outlen = (addrlen as usize).min(16);
-                let _ = copy_to_user(addr, &src[..outlen]);
+                let (bytes, real) = socket::make_sockaddr(&src);
+                let outlen = (addrlen as usize).min(bytes.len());
+                let _ = copy_to_user(addr, &bytes[..outlen]);
                 if addrlen >= 4 {
-                    let _ = copy_to_user(addrlen, &(16u32).to_le_bytes());
+                    let _ = copy_to_user(addrlen, &(real as u32).to_le_bytes());
                 }
             }
             n as i32
@@ -212,8 +218,9 @@ pub(super) fn sys_getpeername(fd: u64, addr: u64, lenp: u64) -> i32 {
     write_sockaddr(addr, lenp, &sa)
 }
 
-fn write_sockaddr(addr: u64, lenp: u64, sa: &[u8; 16]) -> i32 {
-    if check_user_ptr(lenp, 4).is_err() || check_user_ptr(addr, 16).is_err() {
+fn write_sockaddr(addr: u64, lenp: u64, a: &socket::NetAddr) -> i32 {
+    let (bytes, real) = socket::make_sockaddr(a);
+    if check_user_ptr(lenp, 4).is_err() || check_user_ptr(addr, bytes.len() as u64).is_err() {
         return EFAULT;
     }
     let mut cap = [0u8; 4];
@@ -221,11 +228,11 @@ fn write_sockaddr(addr: u64, lenp: u64, sa: &[u8; 16]) -> i32 {
         return EFAULT;
     }
     let cap_len = u32::from_le_bytes(cap) as usize;
-    let n = cap_len.min(16);
-    if copy_to_user(addr, &sa[..n]).is_err() {
+    let n = cap_len.min(bytes.len());
+    if copy_to_user(addr, &bytes[..n]).is_err() {
         return EFAULT;
     }
-    if copy_to_user(lenp, &(16u32).to_le_bytes()).is_err() {
+    if copy_to_user(lenp, &(real as u32).to_le_bytes()).is_err() {
         return EFAULT;
     }
     0

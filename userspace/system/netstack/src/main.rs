@@ -235,14 +235,15 @@ fn main() {
             let ty = u32::from_le_bytes(req_buf[0..4].try_into().unwrap());
             match ty {
                 0 => {
-                    // egress:[4B type][16B dst][16B src][payload]
-                    if n < 36 {
+                    // egress:[4B type][28B dst][28B src][payload](内部编码:
+                    // family LE 0..2、port LE 2..4、addr 4..20)
+                    if n < 60 + 1 {
                         continue;
                     }
-                    let src_port = u16::from_be_bytes([req_buf[22], req_buf[23]]);
-                    let dst_ip = [req_buf[8], req_buf[9], req_buf[10], req_buf[11]];
-                    let dst_port = u16::from_be_bytes([req_buf[6], req_buf[7]]);
-                    let payload = &req_buf[36..n];
+                    let src_port = u16::from_le_bytes([req_buf[34], req_buf[35]]);
+                    let dst_port = u16::from_le_bytes([req_buf[6], req_buf[7]]);
+                    let dst_ip = [req_buf[20], req_buf[21], req_buf[22], req_buf[23]];
+                    let payload = &req_buf[60..n];
                     // 按 src 端口找 smoltcp UDP socket
                     let handle = match udp_by_port.iter().find(|(p, _)| *p == src_port) {
                         Some((_, h)) => *h,
@@ -266,11 +267,11 @@ fn main() {
                     let _ = s.send_slice(payload, dst);
                 }
                 1 => {
-                    // bind announce:[4B type][16B local]
-                    if n < 20 {
+                    // bind announce:[4B type][28B internal local]
+                    if n < 32 {
                         continue;
                     }
-                    let local_port = u16::from_be_bytes([req_buf[6], req_buf[7]]);
+                    let local_port = u16::from_le_bytes([req_buf[6], req_buf[7]]);
                     if udp_by_port.iter().any(|(p, _)| *p == local_port) {
                         continue;
                     }
@@ -323,10 +324,12 @@ fn main() {
     }
 }
 
-fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
-    let mut sa = [0u8; 16];
-    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
+/// 内部 28B 地址编码(与内核 addr_internal 一致):family LE、port LE
+/// 主机序、addr 16B。
+fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 28] {
+    let mut sa = [0u8; 28];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    sa[2..4].copy_from_slice(&port.to_le_bytes());
     sa[4..8].copy_from_slice(&ip);
     sa
 }
