@@ -11,7 +11,7 @@ module.exports = {
     const g = await waitScreen(vm, 'Hello FormaOS');
     noCrash(vm);
     vgaHas(g, 'Hello FormaOS');
-    vgaHas(g, '$');
+    vgaHas(g, '#');
     await vm.stop();
   },
 };

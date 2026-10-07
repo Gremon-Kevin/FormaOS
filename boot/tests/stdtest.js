@@ -21,7 +21,7 @@ module.exports = {
     vgaHas(g, '[stdtest] time: PASS');
     vgaHas(g, '[stdtest] mmap-alloc: PASS');
     vgaHas(g, '[stdtest] done');
-    vgaHas(g, '$');
+    vgaHas(g, '#');
     await vm.stop();
   },
 };

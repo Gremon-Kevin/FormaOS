@@ -10,7 +10,7 @@ module.exports = {
     const g = await waitScreen(vm, 'thread result 84');
     noCrash(vm);
     vgaHas(g, 'thread result 84');
-    vgaHas(g, '$');
+    vgaHas(g, '#');
     await vm.stop();
   },
 };
