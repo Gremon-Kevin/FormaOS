@@ -11,13 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static FAILED: AtomicBool = AtomicBool::new(false);
 
-/// sched_yield 调用号。forma 下取自 libc(= forma-abi);宿主 target 仅作
-/// 本地 asm/类型检查,不会执行。
-#[cfg(target_os = "forma")]
-const YIELD_SYS: i64 = libc::SYS_sched_yield;
-#[cfg(not(target_os = "forma"))]
-const YIELD_SYS: i64 = 331;
-
 fn check(name: &str, ok: bool) {
     println!("{} {}", if ok { "[PASS]" } else { "[FAIL]" }, name);
     if !ok {
@@ -200,11 +193,10 @@ unsafe fn avx_hold(pat: *const u64, rounds: u32) -> u64 {
         "vmovdqu ymm5, [rdi + 160]",
         "vmovdqu ymm6, [rdi + 192]",
         "vmovdqu ymm7, [rdi + 224]",
-        // rounds 次 sched_yield。
+        // rounds 次 sched_yield(经 libSystem 封装;程序禁止裸 syscall)。
         "2:",
-        "mov eax, r8d",
-        "syscall",
-        "dec r10d",
+        "call {yld}",
+        "dec r12d",
         "jnz 2b",
         // 校验:逐寄存器与 pat 比较,失配位取反后累计(0 = 全部一致)。
         "xor {out:e}, {out:e}",
@@ -242,13 +234,19 @@ unsafe fn avx_hold(pat: *const u64, rounds: u32) -> u64 {
         "or {out}, rcx",
         "vmovdqu [rdi + 352], ymm0",
         "vmovdqu [rdi + 368], ymm1",
-        in("r8") YIELD_SYS as u64,
-        inout("r10") rounds as u64 => _,
+        yld = sym libc::sched_yield,
+        inout("r12") rounds as u64 => _,
         in("rdi") pat,
+        lateout("rdi") _,
         out = out(reg) mism,
-        out("rax") _,
-        out("rcx") _,
-        out("r11") _,
+        lateout("rax") _,
+        lateout("rcx") _,
+        lateout("rdx") _,
+        lateout("rsi") _,
+        lateout("r8") _,
+        lateout("r9") _,
+        lateout("r10") _,
+        lateout("r11") _,
         out("ymm0") _,
         out("ymm1") _,
         out("ymm2") _,
@@ -258,8 +256,7 @@ unsafe fn avx_hold(pat: *const u64, rounds: u32) -> u64 {
         out("ymm6") _,
         out("ymm7") _,
         out("ymm8") _,
-        options(nostack),
-    );
+            );
     mism
 }
 
@@ -279,9 +276,8 @@ unsafe fn avx512_hold(pat: *const u64, rounds: u32) -> u64 {
         "vmovdqu64 zmm7, [rdi + 448]",
         "vmovdqu64 zmm16, [rdi + 512]",
         "2:",
-        "mov eax, r8d",
-        "syscall",
-        "dec r10d",
+        "call {yld}",
+        "dec r12d",
         "jnz 2b",
         "xor {out:e}, {out:e}",
         "vpcmpeqq k1, zmm0, [rdi]",
@@ -320,11 +316,19 @@ unsafe fn avx512_hold(pat: *const u64, rounds: u32) -> u64 {
         "kmovq r15, k1",
         "not r15",
         "or {out}, r15",
-        in("r8") YIELD_SYS as u64,
-        inout("r10") rounds as u64 => _,
+        yld = sym libc::sched_yield,
+        inout("r12") rounds as u64 => _,
         in("rdi") pat,
+        lateout("rdi") _,
         out = out(reg) mism,
-        out("rax") _,
+        lateout("rax") _,
+        lateout("rcx") _,
+        lateout("rdx") _,
+        lateout("rsi") _,
+        lateout("r8") _,
+        lateout("r9") _,
+        lateout("r10") _,
+        lateout("r11") _,
         out("r15") _,
         out("k1") _,
         out("zmm0") _,
@@ -336,8 +340,7 @@ unsafe fn avx512_hold(pat: *const u64, rounds: u32) -> u64 {
         out("zmm6") _,
         out("zmm7") _,
         out("zmm16") _,
-        options(nostack),
-    );
+            );
     mism
 }
 

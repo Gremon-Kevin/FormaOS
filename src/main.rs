@@ -129,6 +129,8 @@ pub mod pty;
 pub mod timerfd;
 #[path = "subsystem/ipc/port.rs"]
 pub mod ipc_port;
+#[path = "subsystem/ipc/fifo.rs"]
+pub mod ipc_fifo;
 #[path = "subsystem/ipc/shm.rs"]
 pub mod ipc_shm;
 #[path = "subsystem/ipc/signal.rs"]

@@ -1046,6 +1046,7 @@ function doTestFast({ skipUutils = false } = {}) {
 }
 
 function doBuild() {
+    doVerify();
     // Dynamic linking is part of the base system image. Keep manual runs
     // aligned with test images so runtime-loaded libraries are always packed.
     doDynamicBuild();
@@ -1053,6 +1054,7 @@ function doBuild() {
 }
 
 function doBuildNoUutils() {
+    doVerify();
     doDynamicBuild(null, { skipUutils: true });
     console.log('\n==> 打包 disk.img（含 uutils）: ' + DISK);
 }
@@ -1154,6 +1156,16 @@ function doVerify() {
                     }
                     if (/"rax"\)\s+\d+u64/.test(line) || /syscall\w*\(\s*\d+\s*[,)]/.test(line)) {
                         problems.push(`raw numeric syscall: ${rel}: ${line.trim()}`);
+                    }
+                    // 4. 用户约束:常规程序禁止裸 syscall(asm 中直接发起
+                    // 系统调用)。只有 libSystem/libc/动态装载这几层允许。
+                    if (rel.startsWith('userspace' + path.sep)
+                        && !rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'libsystem')
+                        && !rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'libc')
+                        && !rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'dynlib')
+                        && !rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'dynlinker')
+                        && line.includes('"syscall"')) {
+                        problems.push(`raw syscall in program (use libSystem/libc wrappers): ${rel}: ${line.trim()}`);
                     }
                 }
             }

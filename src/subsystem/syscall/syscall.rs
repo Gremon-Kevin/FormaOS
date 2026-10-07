@@ -711,7 +711,7 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_CREAT as u64 => sys_creat(a),
         n if n == abi::SYS_UNLINK as u64 => sys_unlink(a),
         n if n == abi::SYS_CHDIR as u64 => sys_chdir(a),
-        n if n == abi::SYS_MKNOD as u64 => sys_mknod(a, b as u32),
+        n if n == abi::SYS_MKNOD as u64 => sys_mknod(a as i32, b, c as u32),
         n if n == abi::SYS_GETPID as u64 => sched::current_pid() as i32,
         n if n == abi::SYS_GETUID as u64 => crate::security::current().ruid as i32,
         n if n == abi::SYS_ACCESS as u64 => sys_access(a, b as u32),

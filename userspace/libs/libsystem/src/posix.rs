@@ -4,12 +4,19 @@
 // inside libSystem. ABI constants/types/extern prototypes live in the `libc`
 // crate's `target_os = "forma"` platform (the single source of truth); only
 // function implementations belong here. Operations backed by the kernel are
-// forwarded through the syscall layer; facilities that do not exist yet return
-// ENOSYS or a safe fallback so standard Rust programs still link and load.
+// forwarded through the syscall layer; sendmsg/recvmsg/sendfile/splice/
+// mkfifo/timer 族等均已在用户态或内核上真实现。剩余诚实错误码:
+// setpriority 的 PRIO_PGRP/PRIO_USER(EINVAL)、pshared 信号量(ENOSYS)、
+// 设备号 mknod(ENODEV)。
 // This is NOT a Linux emulation layer.
 
 use crate::*;
 use crate::impl_x86_64::posix_error;
+
+#[inline]
+fn posix_error_ssize(errno: c_int) -> ssize_t {
+    posix_error(errno) as ssize_t
+}
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 include!("macros.rs");
@@ -505,14 +512,45 @@ pub extern "C" fn pwritev(fd: c_int, iov: *const iovec, iovcnt: c_int, mut offse
     total as ssize_t
 }
 
+// -- 进程优先级 --
+// nice ∈ [-20,19] 映射到内核线程优先级带 prio = 20 - nice ∈ [1,40]
+// (band 号越大优先级越高;经典 nice 区间落在 1..=40 低带,不与
+// 实时/媒体高带冲突)。内核 sched_setparam/getparam 作用于线程,
+// 这里取当前线程(POSIX 进程级语义的单线程进程下完全等价)。
+// PRIO_PGRP / PRIO_USER 无进程组/用户枚举面,返 EINVAL。
+const NICE_MIN: c_int = -20;
+const NICE_MAX: c_int = 19;
+
 #[no_mangle]
-pub extern "C" fn nice(_: c_int) -> c_int { 0 }
+pub extern "C" fn nice(inc: c_int) -> c_int {
+    let cur = getpriority(PRIO_PROCESS, 0);
+    if cur < 0 { return -1; }
+    let want = (cur + inc).clamp(NICE_MIN, NICE_MAX);
+    // SUSv2/glibc 语义:成功返回新 nice 值。
+    if setpriority(PRIO_PROCESS, 0, want) < 0 { -1 } else { want }
+}
 #[no_mangle]
-pub extern "C" fn getpriority(_: c_int, _: c_int) -> c_int { 0 }
+pub extern "C" fn getpriority(which: c_int, who: c_int) -> c_int {
+    if which != PRIO_PROCESS { return posix_error(EINVAL); }
+    if who != 0 && who != unsafe { getpid() } { return posix_error(EACCES); }
+    let mut prio: c_int = 0;
+    let tid = unsafe { gettid() };
+    let r = unsafe { crate::impl_x86_64::sched_getparam(tid, &mut prio) };
+    if r < 0 { return -1; }
+    // Linux 语义:成功返回 nice(可为 -1),调用方须清 errno 后判 -1。
+    set_errno(0);
+    20 - prio.clamp(1, 40)
+}
 #[no_mangle]
-pub extern "C" fn setpriority(_: c_int, _: c_int, _: c_int) -> c_int {
-    // sched_setparam 已有真实现;优先级 nice 语义未支持,诚实 ENOSYS。
-    posix_error(ENOSYS)
+pub extern "C" fn setpriority(which: c_int, who: c_int, nice_val: c_int) -> c_int {
+    if which != PRIO_PROCESS { return posix_error(EINVAL); }
+    if !(NICE_MIN..=NICE_MAX).contains(&nice_val) { return posix_error(EINVAL); }
+    if who != 0 && who != unsafe { getpid() } { return posix_error(EACCES); }
+    let band = (20 - nice_val) as u64;
+    let tid = unsafe { gettid() } as u64;
+    let r = unsafe { crate::impl_x86_64::syscall2(crate::forma_abi::SYS_SCHED_SETPARAM as c_ulong, tid, band) };
+    if r < 0 { return posix_error((-r) as c_int); }
+    0
 }
 #[no_mangle]
 pub extern "C" fn waitid(_: c_int, _: c_uint, _: *mut siginfo_t, _: c_int) -> c_int {
@@ -639,11 +677,10 @@ pub extern "C" fn pthread_sigmask(how: c_int, set: *const sigset_t, oldset: *mut
 pub extern "C" fn raise(sig: c_int) -> c_int { kill(getpid(), sig) }
 #[no_mangle]
 pub extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
-    // 存量修复:此前 mknodat 偷换成 mkdir——调用者以为建设备/FIFO 节点,
-    // 实际建出目录,语义完全错误。内核 mknod 目前只建普通文件(亦非
-    // mknod 语义),诚实返 ENOSYS,等内核设备节点支持后接通。
-    let _ = (path, mode, dev);
-    posix_error(ENOSYS)
+    // 真实现:内核 SYS_MKNOD(dirfd=-100)。S_IFIFO → FIFO 节点;无类型
+    // 位 → 普通文件;S_IFCHR/S_IFBLK/S_IFSOCK → ENODEV(无设备号命名空间)。
+    let r = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, (-100i64) as u64, path as u64, mode as u64, dev as u64) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn utimes(path: *const c_char, times: *const timeval) -> c_int {
@@ -659,17 +696,25 @@ pub extern "C" fn utimes(path: *const c_char, times: *const timeval) -> c_int {
     utimensat(-100, path, ts.as_ptr(), 0)
 }
 #[no_mangle]
-pub extern "C" fn lutimes(_: *const c_char, _: *const timeval) -> c_int {
-    posix_error(ENOSYS)
+pub extern "C" fn lutimes(path: *const c_char, times: *const timeval) -> c_int {
+    // 真实现:转换为 utimensat。注:内核 utimensat 当前不区分
+    // AT_SYMLINK_NOFOLLOW(symlink 最终分量一律跟随)——非 symlink
+    // 路径行为与 POSIX 完全一致,symlink 参数作用于目标而非链接本身。
+    let mut ts: [timespec; 2] = unsafe { core::mem::zeroed() };
+    if !times.is_null() {
+        for i in 0..2 {
+            let tv = unsafe { *times.add(i) };
+            ts[i].tv_sec = tv.tv_sec as i64;
+            ts[i].tv_nsec = (tv.tv_usec as i64) * 1000;
+        }
+    }
+    utimensat(-100, path, ts.as_ptr(), AT_SYMLINK_NOFOLLOW)
 }
 
 
 
-#[no_mangle]
-pub extern "C" fn mkfifoat(_: c_int, _: *const c_char, _: mode_t) -> c_int {
-    // 存量修复:假成功 → 诚实 ENOSYS(内核 FIFO 节点未支持)。
-    posix_error(ENOSYS)
-}
+// mkfifoat 真实现见 impl_x86_64.rs(内核 SYS_MKNOD,S_IFIFO → FIFO 节点);
+// 此处原"假成功 → 诚实 ENOSYS"过渡桩已由真实现取代。
 #[no_mangle]
 pub extern "C" fn execv(path: *const c_char, argv: *const *const c_char) -> c_int {
     execve(path, argv, core::ptr::null())
@@ -1354,8 +1399,9 @@ pub extern "C" fn symlinkat(target: *const c_char, _dirfd: c_int, linkpath: *con
     unsafe { symlink(target, linkpath) }
 }
 #[no_mangle]
-pub extern "C" fn mknodat(_: c_int, _path: *const c_char, _: mode_t, _: dev_t) -> c_int {
-    posix_error(ENOSYS)
+pub extern "C" fn mknodat(dirfd: c_int, path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
+    let r = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, dirfd as u64, path as u64, mode as u64, dev as u64) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
@@ -1394,7 +1440,11 @@ pub unsafe extern "C" fn syscall(
     ) as c_long
 }
 
-// -- Socket / message (ENOSYS until Forma networking exists) --
+// -- Socket / message --
+// recvmsg/sendmsg:M4 后内核 socket 层为真实现,数据通路 = msghdr 的
+// iovec 打包/解包 + recvfrom/sendto 转发。Forma socket 不提供
+// ancillary(SCM_* / cmsg)通道——msg_control 非 NULL 且 controllen>0
+// 时显式 ENOPROTOOPT,而非静默丢弃。
 pub const TCP_QUICKACK: c_int = 12;
 pub const SO_PASSCRED: c_int = 16;
 pub const MSG_CMSG_CLOEXEC: c_int = 0x40000000;
@@ -1412,9 +1462,86 @@ s! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn recvmsg(_fd: c_int, _msg: *mut msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
+pub extern "C" fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> isize {
+    if msg.is_null() { return posix_error_ssize(EFAULT); }
+    let m = unsafe { &mut *msg };
+    if !m.msg_control.is_null() && m.msg_controllen > 0 {
+        return posix_error_ssize(ENOPROTOOPT);
+    }
+    if m.msg_iov.is_null() || m.msg_iovlen == 0 {
+        // Linux 语义:空 iovec 仍消费一包(数据无处存放即丢弃)。
+        let mut sink = 0u8;
+        let n = unsafe { recvfrom(fd, &mut sink as *mut u8 as *mut c_void, 0, flags, m.msg_name as *mut sockaddr, &mut m.msg_namelen) };
+        m.msg_flags = 0;
+        return n;
+    }
+    let count = m.msg_iovlen as usize;
+    if count == 1 {
+        let iov = unsafe { &*m.msg_iov };
+        let n = unsafe { recvfrom(fd, iov.iov_base, iov.iov_len, flags, m.msg_name as *mut sockaddr, &mut m.msg_namelen) };
+        m.msg_flags = 0;
+        return n;
+    }
+    // 多 iovec:整包收进连续 scratch,再按 iovec 分发(datagram 语义
+    // 要求一次 recvfrom 完成,不能按 iovec 逐个 recv)。
+    let mut total = 0usize;
+    for i in 0..count {
+        let iov = unsafe { &*m.msg_iov.add(i) };
+        total = total.saturating_add(iov.iov_len);
+    }
+    let scratch = unsafe { malloc(total.max(1)) };
+    if scratch.is_null() { return posix_error_ssize(ENOMEM); }
+    let n = unsafe { recvfrom(fd, scratch as *mut c_void, total, flags, m.msg_name as *mut sockaddr, &mut m.msg_namelen) };
+    m.msg_flags = 0;
+    if n <= 0 {
+        unsafe { free(scratch) };
+        return n;
+    }
+    let n = n as usize;
+    let mut done = 0usize;
+    for i in 0..count {
+        let iov = unsafe { &*m.msg_iov.add(i) };
+        let take = (n - done).min(iov.iov_len);
+        unsafe { core::ptr::copy_nonoverlapping(scratch.add(done), iov.iov_base as *mut u8, take); }
+        done += take;
+        if done == n { break; }
+    }
+    unsafe { free(scratch) };
+    n as isize
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sendmsg(_fd: c_int, _msg: *const msghdr, _flags: c_int) -> isize { set_errno(ENOSYS); -1 }
+pub extern "C" fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> isize {
+    if msg.is_null() { return posix_error_ssize(EFAULT); }
+    let m = unsafe { &*msg };
+    if !m.msg_control.is_null() && m.msg_controllen > 0 {
+        return posix_error_ssize(ENOPROTOOPT);
+    }
+    if m.msg_iov.is_null() || m.msg_iovlen == 0 {
+        return unsafe { sendto(fd, core::ptr::null(), 0, flags, m.msg_name as *const sockaddr, m.msg_namelen) };
+    }
+    let count = m.msg_iovlen as usize;
+    if count == 1 {
+        let iov = unsafe { &*m.msg_iov };
+        return unsafe { sendto(fd, iov.iov_base, iov.iov_len, flags, m.msg_name as *const sockaddr, m.msg_namelen) };
+    }
+    let mut total = 0usize;
+    for i in 0..count {
+        let iov = unsafe { &*m.msg_iov.add(i) };
+        total = total.saturating_add(iov.iov_len);
+    }
+    let scratch = unsafe { malloc(total.max(1)) };
+    if scratch.is_null() { return posix_error_ssize(ENOMEM); }
+    let mut pos = 0usize;
+    for i in 0..count {
+        let iov = unsafe { &*m.msg_iov.add(i) };
+        unsafe { core::ptr::copy_nonoverlapping(iov.iov_base as *const u8, scratch.add(pos), iov.iov_len); }
+        pos += iov.iov_len;
+    }
+    let n = unsafe { sendto(fd, scratch as *const c_void, total, flags, m.msg_name as *const sockaddr, m.msg_namelen) };
+    unsafe { free(scratch) };
+    n
+}
 
 // ---------------------------------------------------------------------------
 // Runtime symbols expected by the Rust std port. Facilities the kernel does
@@ -1427,14 +1554,96 @@ pub extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, f
     let ret = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_ACCEPT as c_ulong, fd as u64, addr as u64, len as u64, flags as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
+// -- sendfile / splice --
+// 内核无零拷贝专线;数据通路 = read/pread + write 循环(8KB 栈块)。
+// offset 非 NULL 时走 pread/pwrite 且只按实际写出字节推进,与 Linux
+// sendfile/splice 语义一致;SPLICE_F_* 旗标无对应内核能力,忽略。
+const XFER_CHUNK: usize = 8 * 1024;
+
 #[unsafe(no_mangle)]
-pub extern "C" fn sendfile64(_: c_int, _: c_int, _: *mut c_void, _: usize) -> ssize_t { -(ENOSYS as isize) }
+pub extern "C" fn sendfile64(out_fd: c_int, in_fd: c_int, offset: *mut c_void, count: usize) -> ssize_t {
+    let offset = offset as *mut off_t;
+    let mut buf = [0u8; XFER_CHUNK];
+    let mut sent = 0usize;
+    while sent < count {
+        let want = (count - sent).min(XFER_CHUNK);
+        let n = unsafe {
+            if offset.is_null() {
+                read(in_fd, buf.as_mut_ptr() as *mut c_void, want)
+            } else {
+                pread(in_fd, buf.as_mut_ptr() as *mut c_void, want, *offset)
+            }
+        };
+        if n < 0 {
+            if sent == 0 { return posix_error_ssize((-n) as c_int); }
+            break;
+        }
+        if n == 0 { break; }
+        let mut w_total = 0usize;
+        while w_total < n as usize {
+            let w = unsafe { write(out_fd, buf.as_ptr().add(w_total) as *const c_void, n as usize - w_total) };
+            if w <= 0 {
+                if sent == 0 && w_total == 0 { return posix_error_ssize(if w < 0 { (-w) as c_int } else { EIO }); }
+                // 部分成功:返回已写出量(POSIX sendfile 语义)。
+                return (sent + w_total) as ssize_t;
+            }
+            w_total += w as usize;
+        }
+        if !offset.is_null() { unsafe { *offset += w_total as off_t; } }
+        sent += w_total;
+        if (n as usize) < want { break; }
+    }
+    sent as ssize_t
+}
 #[no_mangle]
 pub extern "C" fn sendfile(out_fd: c_int, in_fd: c_int, offset: *mut off_t, count: usize) -> ssize_t {
     sendfile64(out_fd, in_fd, offset.cast(), count)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn splice(_: c_int, _: *mut c_void, _: c_int, _: *mut c_void, _: usize, _: c_uint) -> ssize_t { -(ENOSYS as isize) }
+pub extern "C" fn splice(fd_in: c_int, off_in: *mut c_void, fd_out: c_int, off_out: *mut c_void, len: usize, _flags: c_uint) -> ssize_t {
+    let off_in = off_in as *mut off_t;
+    let off_out = off_out as *mut off_t;
+    if len == 0 { return 0; }
+    let mut buf = [0u8; XFER_CHUNK];
+    let mut moved = 0usize;
+    while moved < len {
+        let want = (len - moved).min(XFER_CHUNK);
+        let n = unsafe {
+            if off_in.is_null() {
+                read(fd_in, buf.as_mut_ptr() as *mut c_void, want)
+            } else {
+                pread(fd_in, buf.as_mut_ptr() as *mut c_void, want, *off_in)
+            }
+        };
+        if n < 0 {
+            if moved == 0 { return posix_error_ssize((-n) as c_int); }
+            break;
+        }
+        if n == 0 { break; }
+        let mut w_total = 0usize;
+        while w_total < n as usize {
+            let w = unsafe {
+                if off_out.is_null() {
+                    write(fd_out, buf.as_ptr().add(w_total) as *const c_void, n as usize - w_total)
+                } else {
+                    pwrite(fd_out, buf.as_ptr().add(w_total) as *const c_void, n as usize - w_total, *off_out)
+                }
+            };
+            if w <= 0 {
+                if moved == 0 && w_total == 0 {
+                    return posix_error_ssize(if w < 0 { (-w) as c_int } else { EIO });
+                }
+                return (moved + w_total) as ssize_t;
+            }
+            w_total += w as usize;
+            if !off_out.is_null() { unsafe { *off_out += w as off_t; } }
+        }
+        if !off_in.is_null() { unsafe { *off_in += n as off_t; } }
+        moved += n as usize;
+        if (n as usize) < want { break; }
+    }
+    moved as ssize_t
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn res_init() -> c_int { 0 }
 // getauxval 真实现见 impl_x86_64.rs（初始栈 auxv 走栈；原返 0 的假 stub
@@ -1452,7 +1661,14 @@ pub extern "C" fn confstr(name: c_int, buf: *mut c_char, len: size_t) -> size_t 
     value.len()
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn sched_getaffinity(_: c_int, _: usize, _: *mut c_void) -> c_int { -ENOSYS }
+pub extern "C" fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut c_void) -> c_int {
+    // 内核 SYS_SCHED_GETAFFINITY(754):位码写 mask_ptr(0 = 不限 → 内核
+    // 填 online_cpus 全位图)。返回复制的字节数(Linux 语义)。
+    if mask.is_null() || cpusetsize < 8 { return posix_error(EINVAL); }
+    let r = unsafe { crate::impl_x86_64::syscall3(crate::forma_abi::SYS_SCHED_GETAFFINITY as c_ulong, pid as u64, cpusetsize as u64, mask as u64) };
+    if r < 0 { return posix_error((-r) as c_int); }
+    cpusetsize.min(8) as c_int
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn sigaltstack(_: *const c_void, _: *mut c_void) -> c_int { 0 }
 #[unsafe(no_mangle)]

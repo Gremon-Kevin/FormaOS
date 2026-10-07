@@ -333,12 +333,25 @@ pub(super) fn sys_unlinkat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
         Err(e) => return e,
     };
     let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    let was_fifo = if flags & AT_REMOVEDIR == 0 {
+        fifo_unlink_mark(name)
+    } else {
+        None
+    };
     let result = if flags & AT_REMOVEDIR != 0 {
         vfs::rmdir(name)
     } else {
         vfs::unlink(name)
     };
-    result.map_or_else(map_vfs_errno, |_| 0)
+    match result {
+        Ok(_) => {
+            if let Some(ino) = was_fifo {
+                crate::ipc_fifo::remove(ino);
+            }
+            0
+        }
+        Err(e) => map_vfs_errno(e),
+    }
 }
 
 pub(super) fn sys_renameat(old_dirfd: i32, old_ptr: u64, new_dirfd: i32, new_ptr: u64) -> i32 {
@@ -1017,6 +1030,20 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
         return userfd as i32;
     }
 
+    // FIFO 节点:mkfifo/mknod(S_IFIFO) 登记过 → 铸造端口端 fd。
+    // 登记表非空才查(常态零开销);O_RDWR 单 fd 持不了两端能力,EINVAL。
+    if crate::ipc_fifo::has_any() {
+        if let Ok(st) = vfs::stat(&path) {
+            if let Some(port) = crate::ipc_fifo::lookup(st.ino) {
+                match flags & 0x0003 {
+                    1 => return fifo_mint_fd(port, true),
+                    0 => return fifo_mint_fd(port, false),
+                    _ => return EINVAL,
+                }
+            }
+        }
+    }
+
     let vfs_fd = match vfs::open(path, vfs_flags) {
     // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(372)??
         Ok(f) => f,
@@ -1403,8 +1430,15 @@ pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
         crate::idt::serial_write(core::str::from_utf8(&pbuf[..plen]).unwrap_or("?"));
     }
     crate::idt::serial_line("");
-    match vfs::unlink(str_from_buf(&pbuf)) {
-        Ok(_) => 0,
+    let path = str_from_buf(&pbuf);
+    let was_fifo = fifo_unlink_mark(path);
+    match vfs::unlink(path) {
+        Ok(_) => {
+            if let Some(ino) = was_fifo {
+                crate::ipc_fifo::remove(ino);
+            }
+            0
+        }
         Err(e) => map_vfs_errno(e),
     }
 }
@@ -1442,18 +1476,97 @@ pub(super) fn sys_fchdir(fd: u32) -> i32 {
     vfs::chdir(path).map_or_else(map_vfs_errno, |_| 0)
 }
 
-pub(super) fn sys_mknod(path_ptr: u64, _mode: u32) -> i32 {
-    let mut pbuf = [0u8; 256];
-    if copy_user_str(path_ptr, &mut pbuf).is_err() {
-        return EFAULT;
+/// SYS_MKNOD:a = dirfd(AT_FDCWD=-100 或目录 fd),b = path,c = mode。
+/// mknod/mkfifo/mknodat/mkfifoat 统一落点。S_IFIFO → FIFO 节点(建节点
+/// + 内核登记流式端口);无类型位 = 普通文件(BSD 语义);S_IFCHR/
+/// S_IFBLK/S_IFSOCK 无设备号/AF_UNIX 文件面,返 ENODEV。
+pub(super) fn sys_mknod(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFCHR: u32 = 0o020000;
+    const S_IFBLK: u32 = 0o060000;
+    const S_IFSOCK: u32 = 0o140000;
+    if mode & !(0o7777 | S_IFMT) != 0 {
+        return EINVAL;
     }
-    let path = str_from_buf(&pbuf);
+    match mode & S_IFMT {
+        S_IFCHR | S_IFBLK | S_IFSOCK => return ENODEV,
+        _ => {}
+    }
+    let mut pbuf = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut pbuf) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = core::str::from_utf8(&pbuf[..len]).unwrap_or("");
+    let is_fifo = mode & S_IFMT == S_IFIFO;
     let vfs_fd = match vfs::open(path, O_WRONLY | O_CREAT) {
         Ok(f) => f,
         Err(_) => return EIO,
     };
     let _ = vfs::close(vfs_fd);
+    if mode & 0o7777 != 0 {
+        let actual = (mode as u16 & 0o7777) & !crate::security::current().umask;
+        let _ = vfs::chmod(path, actual);
+    }
+    vfs::set_creator_owner(path);
+    if is_fifo {
+        match vfs::stat(path) {
+            Ok(st) => {
+                if !crate::ipc_fifo::register(st.ino) {
+                    let _ = vfs::unlink(path);
+                    return ENOSPC;
+                }
+            }
+            Err(_) => {
+                let _ = vfs::unlink(path);
+                return EIO;
+            }
+        }
+    }
     0
+}
+
+/// FIFO open 铸端:write=true 铸 PortSend(补铸写端),否则 PortRecv。
+/// 返回 fd(>=0)或负 errno。
+fn fifo_mint_fd(port: u32, write: bool) -> i32 {
+    if write {
+        crate::ipc_port::port_send_addref(port);
+    } else {
+        crate::ipc_port::port_recv_addref(port);
+    }
+    let slot = current_proc_slot();
+    let Some(userfd) = alloc_fd(slot) else {
+        if write {
+            crate::ipc_port::port_close_send(port);
+        } else {
+            crate::ipc_port::port_close_recv(port);
+        }
+        return EMFILE;
+    };
+    let (object, rights) = if write {
+        (
+            CapObject::PortSend(port),
+            process::CAP_WRITE | process::CAP_DUP,
+        )
+    } else {
+        (
+            CapObject::PortRecv(port),
+            process::CAP_READ | process::CAP_DUP,
+        )
+    };
+    set_fd_entry(slot, userfd, CapEntry { object, rights });
+    userfd as i32
+}
+
+/// unlink 前标记:路径若是登记在案的 FIFO,返回其 ino(成功后移除登记)。
+fn fifo_unlink_mark(path: &str) -> Option<u64> {
+    if !crate::ipc_fifo::has_any() {
+        return None;
+    }
+    vfs::stat(path)
+        .ok()
+        .and_then(|st| crate::ipc_fifo::lookup(st.ino).map(|_| st.ino))
 }
 
 pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i32 {

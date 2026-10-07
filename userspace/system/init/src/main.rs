@@ -113,18 +113,10 @@ fn dump_boot_log() {
     put_str("[init] boot.log dumped\n");
 }
 
-fn syscall1_raw(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
+// 控制台写闸走 libSystem 导出的 forma_system_write 封装;
+// 程序禁止裸 syscall(用户约束,verify 强制)。
+unsafe extern "C" {
+    fn forma_system_write(onoff: libc::c_int) -> libc::c_int;
 }
 
 /// 首启镜像权限自修复。Windows 宿主打包（redoxfs-ar）无法表达执行位与
@@ -151,7 +143,7 @@ fn fixup_image_permissions() {
         let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
     };
     // /System 写保护需要显式维护令牌。
-    syscall1_raw(libc::SYS_system_write as u64, 1);
+    unsafe { forma_system_write(1) };
 
     // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
     // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
@@ -214,7 +206,7 @@ fn fixup_image_permissions() {
     // 临时目录保持全员可写（sticky）。
     chmod("/State/temp", 0o1777);
 
-    syscall1_raw(libc::SYS_system_write as u64, 0);
+    unsafe { forma_system_write(0) };
     // 全部通过才落标记;中途失败(进程崩溃)下次启动会重跑。
     // fsync:硬复位/QEMU kill 后盘上状态必须推进到标记点,否则标记丢失
     // 只会导致重复 fixup(幂等,无害,但每次首启都要付 5s 全量代价)。

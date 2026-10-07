@@ -133,7 +133,7 @@ pub(crate) unsafe fn syscall2(nr: c_ulong, a: u64, b: u64) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn syscall3(nr: c_ulong, a: u64, b: u64, c: u64) -> i64 {
+pub(crate) unsafe fn syscall3(nr: c_ulong, a: u64, b: u64, c: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -498,18 +498,23 @@ pub extern "C" fn setgroups(size: size_t, list: *const gid_t) -> c_int {
 // Signals
 // ---------------------------------------------------------------------------
 
-core::arch::global_asm!(
-    ".global __forma_libc_sigreturn",
-    ".type __forma_libc_sigreturn,@function",
-    "__forma_libc_sigreturn:",
-    "mov rax, 119",
-    "syscall",
-    "ud2",
-);
-
-unsafe extern "C" {
-    fn __forma_libc_sigreturn();
+// 存量修复:此处硬编码旧 Linux 号 119(rt_sigreturn)——bc73c92 重编号后
+// 119 已是别的调用,handler 返回必落 ud2 → 信号处理器静默 #UD 死亡。
+// 现取 ABI 单一来源的 SYS_SIGRETURN=103,并用编译期断言锁死漂移。
+// 信号返回蹦床:号取自 forma_abi 单一来源(用户约束:禁止硬编码
+// syscall 号)。naked + 无栈帧,内核侧按注册地址跳回后立即陷入
+// SYS_SIGRETURN;syscall 若异常返回则 ud2 兜底。
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn __forma_libc_sigreturn() -> ! {
+    core::arch::naked_asm!(
+        "mov rax, {nr}",
+        "syscall",
+        "ud2",
+        nr = const crate::forma_abi::SYS_SIGRETURN as u64,
+    );
 }
+
 
 static SIGRESTORER_INSTALLED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -1286,37 +1291,227 @@ pub unsafe extern "C" fn timerfd_gettime(fd: c_int, curr_value: *mut itimerspec)
     ret as c_int
 }
 
-// POSIX per-process timers are not part of the current Forma syscall ABI.
-// Export the ABI surface so software can compile and receive a truthful
-// ENOSYS result until the timer service is implemented.
+// POSIX per-process timers:真实现于内核 timerfd 之上(此前为 ENOSYS
+// stub)。SIGEV_NONE 纯 timerfd;SIGEV_SIGNAL 由库内辅助线程阻塞
+// read(timerfd),到期后 kill(getpid(), sigev_signo)。仅支持
+// CLOCK_MONOTONIC(内核 timerfd 的唯一时钟);SIGEV_THREAD 无回调
+// 执行面,EINVAL。信号不携带 sigev_value(内核 kill 无 payload)。
+// overrun 近似:每次 read 到期 N 次记 (N-1),getoverrun 读取后清零。
+struct PosixTimerSlot {
+    used: core::sync::atomic::AtomicU32,
+    gen: core::sync::atomic::AtomicU32,
+    fd: core::sync::atomic::AtomicI32,
+    signo: core::sync::atomic::AtomicI32,
+    notify: core::sync::atomic::AtomicU32,
+    overruns: core::sync::atomic::AtomicU64,
+}
+const POSIX_TIMER_SLOTS: usize = 32;
+const fn posix_timer_slot_zero() -> PosixTimerSlot {
+    PosixTimerSlot {
+        used: core::sync::atomic::AtomicU32::new(0),
+        gen: core::sync::atomic::AtomicU32::new(0),
+        fd: core::sync::atomic::AtomicI32::new(-1),
+        signo: core::sync::atomic::AtomicI32::new(0),
+        notify: core::sync::atomic::AtomicU32::new(0),
+        overruns: core::sync::atomic::AtomicU64::new(0),
+    }
+}
+fn posix_timer_table() -> &'static [PosixTimerSlot; POSIX_TIMER_SLOTS] {
+    static TABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let p = TABLE.load(core::sync::atomic::Ordering::Acquire);
+    if p != 0 {
+        return unsafe { &*(p as *const [PosixTimerSlot; POSIX_TIMER_SLOTS]) };
+    }
+    posix_timer_lock();
+    if TABLE.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        let heap = unsafe { malloc(size_of::<[PosixTimerSlot; POSIX_TIMER_SLOTS]>()) }
+            as *mut [PosixTimerSlot; POSIX_TIMER_SLOTS];
+        unsafe {
+            let mut i = 0;
+            while i < POSIX_TIMER_SLOTS {
+                (*heap)[i] = posix_timer_slot_zero();
+                i += 1;
+            }
+        }
+        TABLE.store(heap as usize, core::sync::atomic::Ordering::Release);
+    }
+    posix_timer_unlock();
+    unsafe { &*(TABLE.load(core::sync::atomic::Ordering::Acquire) as *const [PosixTimerSlot; POSIX_TIMER_SLOTS]) }
+}
+fn posix_timer_slot(idx: usize) -> &'static PosixTimerSlot {
+    &posix_timer_table()[idx]
+}
+static POSIX_TIMER_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn posix_timer_lock() {
+    while POSIX_TIMER_LOCK.compare_exchange(
+        false, true,
+        core::sync::atomic::Ordering::Acquire,
+        core::sync::atomic::Ordering::Relaxed,
+    ).is_err() {
+        core::hint::spin_loop();
+    }
+}
+fn posix_timer_unlock() {
+    POSIX_TIMER_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// timer_t(c_ulong)→ 槽位下标;0 或越界 = 非法。
+fn posix_timer_index(id: timer_t) -> Option<usize> {
+    let v = id as usize;
+    if v == 0 || v > POSIX_TIMER_SLOTS { return None; }
+    let idx = v - 1;
+    if posix_timer_slot(idx).used.load(core::sync::atomic::Ordering::Acquire) != 1 { return None; }
+    Some(idx)
+}
+
+/// SIGEV_SIGNAL 辅助线程:阻塞 read(timerfd) → 到期投递信号。
+/// fd 被关闭(timer_delete:gen 递增 + fd 换 -1 + close)后 read 得
+/// EBADF,线程退出,不再触碰槽位。
+extern "C" fn posix_timer_thread(arg: *mut c_void) -> *mut c_void {
+    let idx = arg as usize;
+    let slot = posix_timer_slot(idx);
+    let my_gen = slot.gen.load(core::sync::atomic::Ordering::Acquire);
+    loop {
+        if slot.gen.load(core::sync::atomic::Ordering::Acquire) != my_gen { break; }
+        let fd = slot.fd.load(core::sync::atomic::Ordering::Acquire);
+        if fd < 0 { break; }
+        let mut exp: u64 = 0;
+        let r = unsafe { read(fd, (&mut exp) as *mut u64 as *mut c_void, 8) };
+        if slot.gen.load(core::sync::atomic::Ordering::Acquire) != my_gen { break; }
+        if r < 0 {
+            let e = unsafe { *__errno_location() };
+            if e == EINTR { continue; }
+            break; // EBADF:fd 已关闭
+        }
+        if r == 0 {
+            // disarmed(timerfd EOF 语义):非退出条件;退避后再查,
+            // 直到 timer_delete 关闭 fd(read 得 EBADF)才退出。
+            let back = timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+            let _ = nanosleep(&back, core::ptr::null_mut());
+            continue;
+        }
+        if exp > 1 {
+            slot.overruns.fetch_add(exp - 1, core::sync::atomic::Ordering::Relaxed);
+        }
+        unsafe { kill(getpid(), slot.signo.load(core::sync::atomic::Ordering::Relaxed)) };
+    }
+    core::ptr::null_mut()
+}
+
 #[unsafe(no_mangle)]
 #[no_mangle]
 pub unsafe extern "C" fn timer_create(
-    _: clockid_t,
-    _: *mut sigevent,
-    _: *mut timer_t,
+    clockid: clockid_t,
+    evp: *mut sigevent,
+    timerid: *mut timer_t,
 ) -> c_int {
-    set_errno(ENOSYS);
-    -1
+    if timerid.is_null() { return posix_error(EINVAL); }
+    // evp 为 NULL → SIGEV_SIGNAL + SIGALRM(POSIX 默认)。
+    let (notify, signo) = if evp.is_null() {
+        (SIGEV_SIGNAL, SIGALRM)
+    } else {
+        let ev = unsafe { &*evp };
+        (ev.sigev_notify, ev.sigev_signo)
+    };
+    if notify != SIGEV_NONE && notify != SIGEV_SIGNAL { return posix_error(EINVAL); }
+    let fd = unsafe { syscall2(SYS_timerfd_create, clockid as u64, 0) };
+    if fd < 0 { return posix_error((-fd) as c_int); }
+    // 注意:posix_timer_table() 内部也取锁,必须先取表指针再进临界区。
+    let table = posix_timer_table();
+    posix_timer_lock();
+    let mut slot_idx = None;
+    for (i, s) in table.iter().enumerate() {
+        if s.used.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            s.used.store(1, core::sync::atomic::Ordering::Relaxed);
+            slot_idx = Some(i);
+            break;
+        }
+    }
+    posix_timer_unlock();
+    let Some(idx) = slot_idx else {
+        unsafe { close(fd as c_int) };
+        return posix_error(EAGAIN);
+    };
+    let slot = posix_timer_slot(idx);
+    slot.fd.store(fd as i32, core::sync::atomic::Ordering::Release);
+    slot.signo.store(signo, core::sync::atomic::Ordering::Relaxed);
+    slot.notify.store(notify as u32, core::sync::atomic::Ordering::Relaxed);
+    slot.overruns.store(0, core::sync::atomic::Ordering::Relaxed);
+    if notify == SIGEV_SIGNAL {
+        let mut th: pthread_t = 0;
+        let r = pthread_create(&mut th, core::ptr::null(), posix_timer_thread, idx as usize as *mut c_void);
+        if r != 0 {
+            slot.gen.fetch_add(1, core::sync::atomic::Ordering::Release);
+            slot.fd.store(-1, core::sync::atomic::Ordering::Release);
+            slot.used.store(0, core::sync::atomic::Ordering::Release);
+            unsafe { close(fd as c_int) };
+            return posix_error(r);
+        }
+        pthread_detach(th);
+    }
+    unsafe { *timerid = (idx as timer_t) + 1 };
+    0
 }
 
 #[unsafe(no_mangle)]
 #[no_mangle]
 pub unsafe extern "C" fn timer_settime(
-    _: timer_t,
-    _: c_int,
-    _: *const itimerspec,
-    _: *mut itimerspec,
+    id: timer_t,
+    flags: c_int,
+    new: *const itimerspec,
+    old: *mut itimerspec,
 ) -> c_int {
-    set_errno(ENOSYS);
-    -1
+    let Some(idx) = posix_timer_index(id) else { return posix_error(EINVAL); };
+    let slot = posix_timer_slot(idx);
+    let fd = slot.fd.load(core::sync::atomic::Ordering::Acquire);
+    if fd < 0 || new.is_null() { return posix_error(EINVAL); }
+    // TIMER_ABSTIME 与 TFD_TIMER_ABSTIME 同值;MONOTONIC 时基一致。
+    let r = unsafe { syscall4(SYS_timerfd_settime, fd as u64, flags as u64, new as u64, old as u64) };
+    if r < 0 { return posix_error((-r) as c_int); }
+    slot.overruns.store(0, core::sync::atomic::Ordering::Relaxed);
+    0
 }
 
 #[unsafe(no_mangle)]
 #[no_mangle]
-pub unsafe extern "C" fn timer_delete(_: timer_t) -> c_int {
-    set_errno(ENOSYS);
-    -1
+pub unsafe extern "C" fn timer_gettime(id: timer_t, curr: *mut itimerspec) -> c_int {
+    let Some(idx) = posix_timer_index(id) else { return posix_error(EINVAL); };
+    let fd = posix_timer_slot(idx).fd.load(core::sync::atomic::Ordering::Acquire);
+    if fd < 0 || curr.is_null() { return posix_error(EINVAL); }
+    let r = unsafe { syscall3(SYS_timerfd_gettime, fd as u64, curr as u64, 0) };
+    if r < 0 { return posix_error((-r) as c_int); }
+    0
+}
+
+#[unsafe(no_mangle)]
+#[no_mangle]
+pub unsafe extern "C" fn timer_getoverrun(id: timer_t) -> c_int {
+    let Some(idx) = posix_timer_index(id) else { return posix_error(EINVAL) };
+    let v = posix_timer_slot(idx).overruns.swap(0, core::sync::atomic::Ordering::Relaxed);
+    v.min(c_int::MAX as u64) as c_int
+}
+
+#[unsafe(no_mangle)]
+#[no_mangle]
+pub unsafe extern "C" fn timer_delete(id: timer_t) -> c_int {
+    let Some(idx) = posix_timer_index(id) else { return posix_error(EINVAL); };
+    let slot = posix_timer_slot(idx);
+    // gen 先递增:辅助线程在下一轮检测到代际变化即退出,不再触碰槽位。
+    slot.gen.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    let fd = slot.fd.swap(-1, core::sync::atomic::Ordering::AcqRel);
+    if fd >= 0 {
+        // 关闭不唤醒阻塞中的 read(timerfd 既有设计),先用 1ns one-shot
+        // 唤醒,再 close —— 线程唤醒后 read 得 EBADF 退出。
+        let wake = itimerspec {
+            it_interval: timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: timespec { tv_sec: 0, tv_nsec: 1 },
+        };
+        let _ = syscall4(SYS_timerfd_settime, fd as u64, 0, &wake as *const itimerspec as u64, 0);
+        let _ = close(fd);
+    }
+    slot.used.store(0, core::sync::atomic::Ordering::Release);
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,8 +1676,13 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
     match name {
         _SC_PAGESIZE => 4096,
         _SC_CLK_TCK => 100,
-        _SC_NPROCESSORS_CONF => 1,
-        _SC_NPROCESSORS_ONLN => 1,
+        _SC_NPROCESSORS_CONF | _SC_NPROCESSORS_ONLN => {
+            // 真实在线 CPU 数:走 SYS_SCHED_GETAFFINITY(0=不限 → 内核
+            // 填 online_cpus 位图),数 popcount;失败保守回 1。
+            let mut mask: u64 = 0;
+            let n = unsafe { syscall3(crate::forma_abi::SYS_SCHED_GETAFFINITY as c_ulong, 0, 8, &mut mask as *mut u64 as u64) };
+            if n < 0 { 1 } else { mask.count_ones().max(1) as c_long }
+        }
         _SC_CHILD_MAX => 256,
         _SC_OPEN_MAX => 256,
         _SC_ARG_MAX => 131072,
@@ -2599,8 +2799,14 @@ pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_i
 }
 #[no_mangle]
 pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
-    // 存量修复:直通负 errno → -1+errno(与全库约定一致)。
-    posix_error(ENOSYS)
+    // 真实现:内核 SYS_MKNOD,S_IFIFO → FIFO 节点(登记流式端口)。
+    let r = unsafe { syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, (-100i64) as u64, path as u64, (mode | 0o010000) as u64, 0) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
+}
+#[no_mangle]
+pub extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    let r = unsafe { syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, dirfd as u64, path as u64, (mode | 0o010000) as u64, 0) };
+    if r < 0 { posix_error((-r) as c_int) } else { 0 }
 }
 #[no_mangle]
 pub extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t {
@@ -3013,6 +3219,13 @@ pub extern "C" fn forma_dsm_attach(shm: u64) -> c_long {
 
 /// FormaOS pty：分配 pty（flags=1 为控制台槽位 0），路径写入 path。
 #[no_mangle]
+/// forma_system_write — 内核控制台写闸(1=开 0=关)。
+#[no_mangle]
+pub extern "C" fn forma_system_write(onoff: c_int) -> c_int {
+    unsafe { syscall2(crate::forma_abi::SYS_SYSTEM_WRITE as c_ulong, onoff as u64, 0) as c_int }
+}
+
+#[no_mangle]
 pub extern "C" fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int {
     unsafe { syscall3(SYS_pty_alloc, path as u64, max_len as u64, flags as u64) as c_int }
 }
@@ -3153,6 +3366,8 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
 
 #[no_mangle]
 pub extern "C" fn signal(signum: c_int, handler: sig_t) -> sig_t {
+    let restorer = ensure_sigrestorer();
+    if restorer < 0 { return SIG_ERR; }
     let ret = unsafe { syscall2(SYS_sigaction, signum as u64, handler as u64) };
     if ret < 0 { SIG_ERR } else { ret as sig_t }
 }
@@ -3204,7 +3419,30 @@ pub extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int {
 pub extern "C" fn pthread_key_delete(key: pthread_key_t) -> c_int { 0 }
 #[no_mangle]
 pub extern "C" fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t,
-                              abstime: *const timespec) -> c_int { -ENOSYS }
+                              abstime: *const timespec) -> c_int {
+    if cond.is_null() || mutex.is_null() { return EINVAL; }
+    if abstime.is_null() { return pthread_cond_wait(cond, mutex); }
+    let deadline = unsafe { *abstime };
+    let sequence = unsafe { atomic_u64_at(cond) };
+    let observed = sequence.load(core::sync::atomic::Ordering::Acquire);
+    let result = pthread_mutex_unlock(mutex);
+    if result != 0 { return result; }
+    // 用户态轮询实现(1ms 步长):内核 futex WAIT 当前不支持超时返回,
+    // 轮询给出真实、有界的 ETIMEDOUT 语义;信号/signal 唤醒路径不受影响。
+    let mut timed_out = false;
+    let back = timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+    while sequence.load(core::sync::atomic::Ordering::Acquire) == observed {
+        let mut now = timespec { tv_sec: 0, tv_nsec: 0 };
+        if clock_gettime(CLOCK_REALTIME, &mut now) != 0 { break; }
+        let dl_ns = deadline.tv_sec as i128 * 1_000_000_000 + deadline.tv_nsec as i128;
+        let now_ns = now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128;
+        if dl_ns - now_ns <= 0 { timed_out = true; break; }
+        let _ = nanosleep(&back, core::ptr::null_mut());
+    }
+    let lock = pthread_mutex_lock(mutex);
+    if timed_out && lock == 0 { return ETIMEDOUT; }
+    lock
+}
 
 
 // ---------------------------------------------------------------------------

@@ -28,18 +28,9 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 static SEGV_CAUGHT: AtomicI32 = AtomicI32::new(0);
 
-// FormaOS requires a per-process sigreturn trampoline. The kernel jumps to
-// the registered restorer to return from a signal handler; without it, no
-// signal is ever delivered. We reuse the sigtest trampoline shape.
-core::arch::global_asm!(
-    ".global __forma_sigreturn_wnx",
-    ".type __forma_sigreturn_wnx,@function",
-    "__forma_sigreturn_wnx:",
-    "mov rax, 119",
-    "syscall",
-    "ud2",
-);
-unsafe extern "C" { fn __forma_sigreturn_wnx(); }
+// 信号返回蹦床由 libSystem 统一提供(sigaction/signal 自动安装
+// forma_sigrestorer);程序自带 restorer 的做法已废止(且旧桩硬编码
+// 119 在 ABI 重编号后本就是坏的)。
 
 extern "C" fn on_sigsegv(_sig: i32) {
     // Reached only when executing the data page faulted. This is the PASS
@@ -94,14 +85,6 @@ fn main() {
         // ---- child ----
         // 4. Install the sigreturn restorer + SIGSEGV handler before touching
         //    the page or executing it.
-        let r = unsafe {
-            libsystem::forma_api::forma_sigrestorer(__forma_sigreturn_wnx as *const () as u64)
-        };
-        if r < 0 {
-            // Without signal delivery we cannot detect the fault reliably; fall
-            // through to the buggy-execute path, which will either SIGSEGV
-            // (uncaught -> killed, parent sees SIGSEGV) or return (FAIL).
-        }
         unsafe { libc::signal(libc::SIGSEGV, on_sigsegv as usize); }
 
         // 5. Write to the COW page -> multi-ref cow_fault on a non-exec page.

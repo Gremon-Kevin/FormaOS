@@ -17,29 +17,18 @@ const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const O_RDWR: u32 = 2;
 
-use forma_abi::{SYS_PTY_ALLOC, SYS_PTY_QUERY};
-
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            in("rsi") b,
-            in("rdx") c,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
+// pty 走 libSystem 导出的 forma_pty_alloc/forma_pty_query 封装;
+// 程序禁止裸 syscall(用户约束,verify 强制)。
+unsafe extern "C" {
+    fn forma_pty_alloc(path: *mut libc::c_char, max_len: libc::size_t, flags: libc::c_uint) -> libc::c_int;
+    fn forma_pty_query(buf: *mut libc::c_char, max_len: libc::size_t) -> libc::c_int;
 }
 
 fn pty_alloc(path: &mut [u8]) -> i32 {
-    syscall3(forma_abi::SYS_PTY_ALLOC as u64, path.as_mut_ptr() as u64, path.len() as u64, 0) as i32
+    unsafe { forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len() as libc::size_t, 0) }
 }
 fn pty_query(buf: &mut [u8]) -> i32 {
-    syscall3(forma_abi::SYS_PTY_QUERY as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0) as i32
+    unsafe { forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len() as libc::size_t) }
 }
 fn open_path(path: &str, flags: u32) -> i32 {
     let mut cbuf = [0u8; 64];

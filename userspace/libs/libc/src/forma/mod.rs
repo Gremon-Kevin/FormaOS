@@ -1759,11 +1759,14 @@ pub const UF_NODUMP: c_uint = 0x1;
 pub const UF_OPAQUE: c_uint = 0x8;
 pub const UF_SETTABLE: c_uint = 0xffff;
 
-// file ops
-pub unsafe fn mknod(_path: *const c_char, _mode: mode_t, _dev: dev_t) -> c_int { -1 }
-pub unsafe fn utimes(_path: *const c_char, _times: *const timeval) -> c_int { 0 }
-pub unsafe fn lutimes(_path: *const c_char, _times: *const timeval) -> c_int { 0 }
-pub unsafe fn mkfifoat(_dirfd: c_int, _path: *const c_char, _mode: mode_t) -> c_int { -1 }
+// file ops（原返 -1/0 的假 stub 已改为链接 libSystem 真实现；
+// mknod S_IFIFO → FIFO 节点、S_IFCHR/S_IFBLK → ENODEV）
+unsafe extern "C" {
+    pub fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int;
+    pub fn utimes(path: *const c_char, times: *const timeval) -> c_int;
+    pub fn lutimes(path: *const c_char, times: *const timeval) -> c_int;
+    pub fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int;
+}
 
 
 // type of file flag
@@ -1774,7 +1777,9 @@ pub type type_of_file_flag = c_uint;
 pub unsafe fn truncate(_path: *const c_char, _len: off_t) -> c_int { -1 }
 
 // exec
-pub unsafe fn execv(_path: *const c_char, _argv: *const *const c_char) -> c_int { -1 }
+unsafe extern "C" {
+    pub fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
+}
 
 // user/group（seteuid/setegid/getgrouplist/initgroups 由 libsystem.so
 // 动态提供真实现，见 x86_64.rs extern 声明；此处不再留返 -1 的 stub）
@@ -1787,9 +1792,11 @@ pub unsafe fn alarm(_seconds: c_uint) -> c_uint { 0 }
 // type of file flag
 
 // misc
-pub unsafe fn sleep(_seconds: c_uint) -> c_uint { 0 }
-pub unsafe fn mkstemp(_template: *mut c_char) -> c_int { -1 }
-pub unsafe fn mkdtemp(_template: *mut c_char) -> *mut c_char { 0 as *mut c_char }
+unsafe extern "C" {
+    pub fn sleep(seconds: c_uint) -> c_uint;
+    pub fn mkstemp(template: *mut c_char) -> c_int;
+    pub fn mkdtemp(template: *mut c_char) -> *mut c_char;
+}
 pub unsafe fn fpathconf(_fd: c_int, _name: c_int) -> c_long { -1 }
 pub unsafe fn pathconf(_path: *const c_char, _name: c_int) -> c_long { -1 }
 

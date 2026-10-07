@@ -6,6 +6,7 @@
 
 pub use crate::ipc_namespace as namespace;
 pub use crate::ipc_port as port;
+pub use crate::ipc_fifo as fifo;
 pub use crate::ipc_shm as shm;
 pub use crate::ipc_signal as signal;
 pub use crate::timerfd as timerfd;

@@ -12,23 +12,9 @@ static CAUGHT: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_signal(sig: i32) { CAUGHT.store(sig as u32, Ordering::SeqCst); }
 
-core::arch::global_asm!(
-    ".global __forma_sigreturn",
-    ".type __forma_sigreturn,@function",
-    "__forma_sigreturn:",
-    // 存量修复:硬编码旧 Linux 号 119 在 ABI 重编号后指向别的调用,
-    // 随后 ud2 必然执行 → 用户态 #UD → 内核整机停机。改走 libc 常量。
-    "mov rax, {sigret}",
-
-    "syscall",
-    "ud2",
-    sigret = const libc::SYS_sigreturn,
-);
-
-unsafe extern "C" { fn __forma_sigreturn(); }
-
+// 信号返回蹦床由 libSystem 统一提供(signal/sigaction 自动安装
+// forma_sigrestorer),程序自带 restorer 的做法已废止。
 fn signal(sig: i64, handler: usize) -> i64 { unsafe { libc::signal(sig as i32, handler) as i64 } }
-fn install_sigreturn() -> i64 { unsafe { libsystem::forma_api::forma_sigrestorer(__forma_sigreturn as *const () as u64) as i64 } }
 fn kill(pid: i64, sig: i64) -> i64 { unsafe { libc::kill(pid as i32, sig as i32) as i64 } }
 fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 fn wait(pid: i64, status: &mut i32) -> i64 { unsafe { libc::waitpid(pid as i32, status, 0) as i64 } }
@@ -51,7 +37,6 @@ fn exit(code: i64) -> ! { unsafe { libc::exit(code as i32) } }
 fn main() {
     let me = unsafe { libc::getpid() as i64 };
     let mut pass = true;
-    if install_sigreturn() < 0 { println!("sigtest: cannot install sigreturn"); exit(1); }
     signal(SIGTERM, on_signal as usize);
     kill(me, SIGTERM);
     for _ in 0..3 { let _ = unsafe { libc::getpid() }; }

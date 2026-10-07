@@ -11,68 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static FAILED: AtomicBool = AtomicBool::new(false);
 
-fn syscall1(n: u64, a: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
-}
-
-fn syscall2(n: u64, a: u64, b: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            in("rsi") b,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
-}
-
-fn syscall3(n: u64, a: u64, b: u64, c: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            in("rsi") b,
-            in("rdx") c,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
-}
-
-fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") n => r,
-            in("rdi") a,
-            in("rsi") b,
-            in("rdx") c,
-            in("r10") d,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    r
-}
-
 fn check(name: &str, ok: bool) {
     println!("{} {}", if ok { "[PASS]" } else { "[FAIL]" }, name);
     if !ok {
@@ -80,15 +18,32 @@ fn check(name: &str, ok: bool) {
     }
 }
 
-const AT_FDCWD: i64 = -100;
+const AT_FDCWD: libc::c_int = -100;
 /// open(2) 的 flags 走用户态 ABI 约定值（O_CREAT=0x40），不是内核 vfs
 /// 内部表示（O_CREAT=0x04）。
-const O_CREAT: i64 = libc::O_CREAT as i64;
-const O_RDWR: i64 = libc::O_RDWR as i64;
+const O_CREAT: libc::c_int = libc::O_CREAT;
+const O_RDWR: libc::c_int = libc::O_RDWR;
 const NGROUPS_MAX: usize = 16;
 
+// 统一走 libc(libSystem) 封装;程序禁止裸 syscall(用户约束,verify 强制)。
+// libc 约定:失败返回 -1 并置 errno(旧裸调用为负 errno,断言已随之调整)。
+unsafe fn x_getresuid(r: &mut u32, e: &mut u32, s: &mut u32) -> i32 {
+    libc::getresuid(r, e, s)
+}
+unsafe fn x_getresgid(r: &mut u32, e: &mut u32, s: &mut u32) -> i32 {
+    libc::getresgid(r, e, s)
+}
+unsafe fn x_open(path: &[u8], flags: libc::c_int) -> i32 {
+    libc::open(path.as_ptr() as *const libc::c_char, flags)
+}
+unsafe fn x_close(fd: i32) -> i32 { libc::close(fd) }
+unsafe fn x_read(fd: i32, buf: &mut [u8]) -> isize {
+    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+}
+unsafe fn errno_now() -> i32 { *libc::__errno_location() }
+
 fn main() {
-    let me = syscall1(forma_abi::SYS_GETEUID as u64, 0);
+    let me = unsafe { libc::geteuid() } as i64;
     let is_root = me == 0;
     println!("dactest: euid={} root={}", me, is_root);
 
@@ -96,87 +51,68 @@ fn main() {
     let mut r_uid: u32 = 0;
     let mut e_uid: u32 = 0;
     let mut s_uid: u32 = 0;
-    let rc = syscall3(
-        forma_abi::SYS_GETRESUID as u64,
-        &mut r_uid as *mut u32 as u64,
-        &mut e_uid as *mut u32 as u64,
-        &mut s_uid as *mut u32 as u64,
-    );
+    let rc = unsafe { x_getresuid(&mut r_uid, &mut e_uid, &mut s_uid) };
     check("getresuid-writeback", rc == 0 && e_uid == me as u32);
     let mut r_gid: u32 = 0;
     let mut e_gid: u32 = 0;
     let mut s_gid: u32 = 0;
-    let rc = syscall3(
-        forma_abi::SYS_GETRESGID as u64,
-        &mut r_gid as *mut u32 as u64,
-        &mut e_gid as *mut u32 as u64,
-        &mut s_gid as *mut u32 as u64,
-    );
-    check("getresgid-writeback", rc == 0 && e_gid == syscall1(forma_abi::SYS_GETEGID as u64, 0) as u32);
+    let rc = unsafe { x_getresgid(&mut r_gid, &mut e_gid, &mut s_gid) };
+    check("getresgid-writeback", rc == 0 && e_gid == unsafe { libc::getegid() } as u32);
 
     // T2 seteuid 边界：非 root 换到不在 {ruid, suid} 的值必须 EPERM；
     // root（特权进程）可设任意值，suid 保留旧 euid 供返回——POSIX 行为。
     if is_root {
-        let rc1 = syscall1(forma_abi::SYS_SETEUID as u64, 1234);
-        let now = syscall1(forma_abi::SYS_GETEUID as u64, 0);
-        let rc2 = syscall1(forma_abi::SYS_SETEUID as u64, 0);
-        let back = syscall1(forma_abi::SYS_GETEUID as u64, 0);
+        let rc1 = unsafe { libc::seteuid(1234) };
+        let now = unsafe { libc::geteuid() } as i64;
+        let rc2 = unsafe { libc::seteuid(0) };
+        let back = unsafe { libc::geteuid() } as i64;
         check("seteuid-privileged-any", rc1 == 0 && now == 1234 && rc2 == 0 && back == 0);
     } else {
-        let rc = syscall1(forma_abi::SYS_SETEUID as u64, 1234);
+        let rc = unsafe { libc::seteuid(1234) };
         check("seteuid-outside-set-eperm", rc < 0);
     }
 
     // T3 seteuid 往返（root 可降可升；非 root 仅原地）。
     if is_root {
         // 防御性复位：前面的测试不应残留非 root euid。
-        let _ = syscall1(forma_abi::SYS_SETEUID as u64, 0);
-        let rc1 = syscall1(forma_abi::SYS_SETEUID as u64, 1000);
-        let mid = syscall1(forma_abi::SYS_GETEUID as u64, 0);
-        let rc2 = syscall1(forma_abi::SYS_SETEUID as u64, 0);
-        let back = syscall1(forma_abi::SYS_GETEUID as u64, 0);
+        let _ = unsafe { libc::seteuid(0) };
+        let rc1 = unsafe { libc::seteuid(1000) };
+        let mid = unsafe { libc::geteuid() } as i64;
+        let rc2 = unsafe { libc::seteuid(0) };
+        let back = unsafe { libc::geteuid() } as i64;
         check("seteuid-roundtrip", rc1 == 0 && mid == 1000 && rc2 == 0 && back == 0);
     } else {
-        let rc = syscall1(forma_abi::SYS_SETEUID as u64, 1000);
+        let rc = unsafe { libc::seteuid(1000) };
         check("seteuid-self-ok", rc == 0);
     }
 
     // T4 setreuid 语义：root 换 ruid 后用 setresuid 整体复位。
     if is_root {
-        let rc1 = syscall2(forma_abi::SYS_SETREUID as u64, 1000, u64::MAX);
-        let new_r = syscall1(forma_abi::SYS_GETUID as u64, 0);
-        let rc2 = syscall3(
-            forma_abi::SYS_SETRESUID as u64,
-            0,
-            0,
-            0,
-        );
-        let restored = syscall1(forma_abi::SYS_GETUID as u64, 0);
+        let rc1 = unsafe { libc::setreuid(1000, u32::MAX) };
+        let new_r = unsafe { libc::getuid() } as i64;
+        let rc2 = unsafe { libc::setresuid(0, 0, 0) };
+        let restored = unsafe { libc::getuid() } as i64;
         check("setreuid-swap-and-restore", rc1 == 0 && new_r == 1000 && rc2 == 0 && restored == 0);
     } else {
-        let rc = syscall2(forma_abi::SYS_SETREUID as u64, u64::MAX, u64::MAX);
+        let rc = unsafe { libc::setreuid(u32::MAX, u32::MAX) };
         check("setreuid-noop-ok", rc == 0);
     }
 
     // T5 setresuid 完整往返。
     if is_root {
-        let rc = syscall3(forma_abi::SYS_SETRESUID as u64, u64::MAX, u64::MAX, u64::MAX);
+        let rc = unsafe { libc::setresuid(u32::MAX, u32::MAX, u32::MAX) };
         check("setresuid-noop-ok", rc == 0);
     } else {
         // 非 root：把 (r,e,s) 各写回自身是允许的。
-        let rc = syscall3(forma_abi::SYS_SETRESUID as u64, 1000, 1000, 1000);
+        let rc = unsafe { libc::setresuid(1000, 1000, 1000) };
         check("setresuid-self-ok", rc == 0);
     }
 
     // T6 getgroups 查询：size=0 探测，再实际读取。
-    let n = syscall2(forma_abi::SYS_GETGROUPS as u64, 0, 0);
+    let n = unsafe { libc::getgroups(0, core::ptr::null_mut()) } as i64;
     let mut gids = [0u32; NGROUPS_MAX];
     let n2 = if n > 0 {
-        syscall2(
-            forma_abi::SYS_GETGROUPS as u64,
-            n as u64,
-            gids.as_mut_ptr() as u64,
-        )
+        (unsafe { libc::getgroups(n as libc::c_int, gids.as_mut_ptr()) } as i64)
     } else {
         0
     };
@@ -185,25 +121,17 @@ fn main() {
     // T7 setgroups：root 可设 16 组、17 个拒绝；非 root 一律 EPERM。
     if is_root {
         let mut full = [1000u32; NGROUPS_MAX];
-        let rc1 = syscall2(
-            forma_abi::SYS_SETGROUPS as u64,
-            NGROUPS_MAX as u64,
-            full.as_mut_ptr() as u64,
-        );
-        let q = syscall2(forma_abi::SYS_GETGROUPS as u64, 0, 0);
+        let rc1 = unsafe { libc::setgroups(NGROUPS_MAX, full.as_ptr()) };
+        let q = unsafe { libc::getgroups(0, core::ptr::null_mut()) } as i64;
         let mut over = [1000u32; NGROUPS_MAX + 1];
-        let rc2 = syscall2(
-            forma_abi::SYS_SETGROUPS as u64,
-            (NGROUPS_MAX + 1) as u64,
-            over.as_mut_ptr() as u64,
-        );
+        let rc2 = unsafe { libc::setgroups(NGROUPS_MAX + 1, over.as_ptr()) };
         // 清空恢复
-        let rc3 = syscall2(forma_abi::SYS_SETGROUPS as u64, 0, 0);
+        let rc3 = unsafe { libc::setgroups(0, core::ptr::null()) };
         check("setgroups-root-capacity", rc1 == 0 && q == NGROUPS_MAX as i64 && rc2 < 0 && rc3 == 0);
         let _ = &mut full;
     } else {
         let one = [1000u32; 1];
-        let rc = syscall2(forma_abi::SYS_SETGROUPS as u64, 1, one.as_ptr() as u64);
+        let rc = unsafe { libc::setgroups(1, one.as_ptr()) };
         check("setgroups-noneroot-eperm", rc < 0);
     }
 
@@ -226,58 +154,49 @@ fn main() {
     // T9 文件 DAC 链路：create → chmod → faccessat → unlink。
     // 预检：逐级 open /State 与 /State/temp，定位 ENOENT 来源。
     let p_state = b"/State\0";
-    let rc_state = syscall3(forma_abi::SYS_OPEN as u64, p_state.as_ptr() as u64, 0, 0);
+    let rc_state = unsafe { x_open(p_state, 0) };
     if rc_state >= 0 {
-        let _ = syscall1(forma_abi::SYS_CLOSE as u64, rc_state as u64);
+        let _ = unsafe { x_close(rc_state) };
     }
     let p_temp = b"/State/temp\0";
-    let rc_temp = syscall3(forma_abi::SYS_OPEN as u64, p_temp.as_ptr() as u64, 0, 0);
+    let rc_temp = unsafe { x_open(p_temp, 0) };
     if rc_temp >= 0 {
-        let _ = syscall1(forma_abi::SYS_CLOSE as u64, rc_temp as u64);
+        let _ = unsafe { x_close(rc_temp) };
     }
     println!(
         "  pre-check open(/State)={} open(/State/temp)={}",
         rc_state, rc_temp
     );
     let path = b"/State/temp/dactest.tmp\0";
-    let fd = syscall3(forma_abi::SYS_OPEN as u64, path.as_ptr() as u64, (O_CREAT | O_RDWR) as u64, 0);
+    let fd = unsafe { x_open(path, O_CREAT | O_RDWR) };
     check("open-create", fd >= 0);
     if fd < 0 {
-        println!("  open-create raw rc={} (errno={})", fd, -fd);
+        println!("  open-create rc={} (errno={})", fd, unsafe { errno_now() });
     }
     if fd >= 0 {
-        let _ = syscall1(forma_abi::SYS_CLOSE as u64, fd as u64);
-        let rc_chmod = syscall4(forma_abi::SYS_FCHMODAT as u64, AT_FDCWD as u64, path.as_ptr() as u64, 0o640, 0);
-        let rc_acc = syscall4(
-            forma_abi::SYS_FACCESSAT as u64,
-            AT_FDCWD as u64,
-            path.as_ptr() as u64,
-            4, // R_OK
-            0,
-        );
-        let rc_unlink = syscall3(forma_abi::SYS_UNLINKAT as u64, AT_FDCWD as u64, path.as_ptr() as u64, 0);
+        let _ = unsafe { x_close(fd) };
+        let rc_chmod = unsafe { libc::fchmodat(AT_FDCWD, path.as_ptr() as *const libc::c_char, 0o640, 0) };
+        let rc_acc = unsafe {
+            libc::faccessat(AT_FDCWD, path.as_ptr() as *const libc::c_char, 4, 0) // R_OK
+        };
+        let rc_unlink = unsafe { libc::unlinkat(AT_FDCWD, path.as_ptr() as *const libc::c_char, 0) };
         check("chmod-access-unlink", rc_chmod == 0 && rc_acc == 0 && rc_unlink == 0);
     }
 
     // T10 exec 无 x 位文件拒绝（services.conf 是 0644）。
     let conf = b"/System/etc/services.conf\0";
     let mut argv = [conf.as_ptr(), core::ptr::null()];
-    let rc = syscall2(forma_abi::SYS_EXECVE as u64, conf.as_ptr() as u64, argv.as_mut_ptr() as u64);
+    let rc = unsafe { libc::execve(conf.as_ptr() as *const libc::c_char, argv.as_ptr() as *const *const libc::c_char, core::ptr::null()) };
     check("exec-no-x-bit-eacces", rc < 0);
     let _ = &mut argv;
 
     // T11 审计环可见：/State/security/dac 可读且含记录头。
     let dac = b"/State/security/dac\0";
-    let fd = syscall3(forma_abi::SYS_OPEN as u64, dac.as_ptr() as u64, 0, 0);
+    let fd = unsafe { x_open(dac, 0) };
     if fd >= 0 {
         let mut buf = [0u8; 128];
-        let n = syscall3(
-            forma_abi::SYS_READ as u64,
-            fd as u64,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-        );
-        let _ = syscall1(forma_abi::SYS_CLOSE as u64, fd as u64);
+        let n = unsafe { x_read(fd, &mut buf) };
+        let _ = unsafe { x_close(fd) };
         let text = core::str::from_utf8(&buf[..(n.max(0) as usize).min(buf.len())]).unwrap_or("");
         check("audit-dac-readable", n > 0 && text.contains("# dac audit"));
     } else {
@@ -288,28 +207,23 @@ fn main() {
     // /Config/accounts/shadow，0400 root；passwd 字段 2 迁移后为 "x"）。
     let shp = b"/Config/accounts/shadow\0";
     if is_root {
-        let fd = syscall3(forma_abi::SYS_OPEN as u64, shp.as_ptr() as u64, 0, 0);
+        let fd = unsafe { x_open(shp, 0) };
         let mut ok = fd >= 0;
         if fd >= 0 {
             let mut buf = [0u8; 128];
-            let n = syscall3(
-                forma_abi::SYS_READ as u64,
-                fd as u64,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-            );
-            let _ = syscall1(forma_abi::SYS_CLOSE as u64, fd as u64);
+            let n = unsafe { x_read(fd, &mut buf) };
+            let _ = unsafe { x_close(fd) };
             let text = core::str::from_utf8(&buf[..(n.max(0) as usize).min(buf.len())]).unwrap_or("");
             // 迁移后应含 $6$ 哈希行（明文种子已被 init 哈希化）
             ok = ok && text.contains("$6$");
         }
         check("shadow-root-readable", ok);
     } else {
-        let fd = syscall3(forma_abi::SYS_OPEN as u64, shp.as_ptr() as u64, 0, 0);
-        // 非 root：0400 root 属主 → open 必须 EACCES（-13）
-        check("shadow-user-eacces", fd == -13);
+        let fd = unsafe { x_open(shp, 0) };
+        // 非 root：0400 root 属主 → open 必须 EACCES
+        check("shadow-user-eacces", fd == -1 && unsafe { errno_now() } == libc::EACCES);
         if fd >= 0 {
-            let _ = syscall1(forma_abi::SYS_CLOSE as u64, fd as u64);
+            let _ = unsafe { x_close(fd) };
         }
     }
 

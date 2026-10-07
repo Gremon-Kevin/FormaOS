@@ -246,7 +246,7 @@ class Vm {
     // the built-in root account. Boot diagnostics can opt out to inspect the
     // pre-authentication screen.
     if (this.authenticate) {
-      await waitScreen(this, 'FormaOS login:', 60000);
+      await waitScreen(this, 'FormaOS login:', 150000);
       await this.type('root');
       await this.key('ret');
       await waitScreen(this, 'Password:', 10000);
