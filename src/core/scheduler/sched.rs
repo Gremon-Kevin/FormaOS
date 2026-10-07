@@ -667,8 +667,8 @@ pub fn tick() {
         periodic_balance();
     }
     // P6 tickless：BSP 的 LAPIC one-shot 到期后在此重装（有就绪线程走 slice；
-    // 空闲→约 1s 兜底）。PIT 已停用（8259 屏蔽、IRQ0 不路由 IOAPIC），若不重装
-    // BSP 只响一次，此后时间片/睡眠唤醒全部失效。
+    // 空闲→10ms,保输入 drain 延迟)。PIT 已停用（8259 屏蔽、IRQ0 不路由
+    // IOAPIC），若不重装 BSP 只响一次，此后时间片/睡眠唤醒全部失效。
     if crate::percpu::cpu_id() == 0 {
         let busy = with_rq(0, |q| q.count) > 0;
         let count = if busy { crate::apic::slice_count() } else { crate::apic::idle_count() };

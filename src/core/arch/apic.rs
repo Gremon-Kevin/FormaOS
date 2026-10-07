@@ -202,7 +202,11 @@ pub fn arm_ap_timer(count: u32) {
 
 /// idle 兜底周期（约 1s）对应的计数。
 pub fn idle_count() -> u32 {
-    count_per_10ms().saturating_mul(100)
+    // 输入延迟敏感:空闲重臂周期 = 10ms(与忙碌 tick 同频)。曾为省电
+    // 用 1s——xHCI 事件环(TCG 下 MSI 不注入)靠 tick drain,空闲打字
+    // 要等最长 1s 才上屏,即"输入卡"的主因。100 次/秒的空转 tick 代价
+    // 可接受(每次仅数条 MMIO 读)。
+    count_per_10ms()
 }
 
 /// 时间片（QUANTUM×10ms）对应的计数。
