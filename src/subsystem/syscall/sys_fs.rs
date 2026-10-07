@@ -627,6 +627,56 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         }
 
         CapObject::PortSend(_) => EBADF,
+        CapObject::Socket(idx) => {
+            // 流 socket:read → TCP 接收(rx 记录端口,块 = 一段连续字节;
+            // 阻塞模式同 PortRecv:挂 ipc_wait 到 rx 端口,入队即唤醒)
+            if check_user_ptr(buf_ptr, len.min(4096) as u64).is_err() {
+                return EFAULT;
+            }
+            if crate::socket::socket_shutdown_flags(idx) & 1 != 0 {
+                return 0;
+            }
+            let Some(rx) = crate::socket::socket_rx_port(idx) else {
+                return EBADF;
+            };
+            if let Some(data) = crate::socket::tcp_recv_record(idx) {
+                let n = (data.len() as u32).min(len) as usize;
+                if n > 0 && copy_to_user(buf_ptr, &data[..n]).is_err() {
+                    return EFAULT;
+                }
+                return n as i32;
+            }
+            let pid = crate::sched::current_pid();
+            {
+                let mut procs = crate::process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                        t.ipc_wait_kind = 2;
+                        t.ipc_wait_id = rx;
+                        t.state = crate::process::ThreadState::Blocked;
+                    }
+                }
+            }
+            // 双检:记录已在「置 Blocked 前」入队、唤醒已跑过——直接交付
+            if let Some(data) = crate::socket::tcp_recv_record(idx) {
+                // 自醒守卫:摘除双检窗口内 wake 可能挂上的队列项
+                crate::sched::rq_remove_all(pid, crate::sched::current_tid());
+                let mut procs = crate::process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                        t.ipc_wait_kind = 0;
+                        t.ipc_wait_id = 0;
+                        t.state = crate::process::ThreadState::Running;
+                    }
+                }
+                let n = (data.len() as u32).min(len) as usize;
+                if n > 0 && copy_to_user(buf_ptr, &data[..n]).is_err() {
+                    return EFAULT;
+                }
+                return n as i32;
+            }
+            block_and_restart_syscall()
+        }
         CapObject::TimerFd(idx) => {
             if check_user_ptr(buf_ptr, len as u64).is_err() {
             // timerfd read: 未到期阻塞 ??deadline 后重放本 syscall;disarm 后返 ?0 (EOF)??
@@ -853,6 +903,21 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
         }
         CapObject::PortRecv(_) => EBADF,
+        CapObject::Socket(idx) => {
+            // 流 socket:write → TCP 发送(netstack 数据面)
+            if !crate::socket::tcp_established(idx) {
+                return crate::syscall::ENOTCONN;
+            }
+            let n = len.min(4096) as usize;
+            let mut kbuf = [0u8; 4096];
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
+                return EFAULT;
+            }
+            match crate::socket::tcp_send_req(idx, &kbuf[..n]) {
+                Ok(()) => n as i32,
+                Err(e) => e,
+            }
+        }
         CapObject::PtyMaster(idx) => {
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];

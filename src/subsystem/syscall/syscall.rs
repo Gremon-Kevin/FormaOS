@@ -372,6 +372,8 @@ pub const EADDRNOTAVAIL: i32 = -99;
 pub const EISCONN: i32 = -106;
 pub const ENOTCONN: i32 = -107;
 pub const ECONNREFUSED: i32 = -111;
+pub const ENETUNREACH: i32 = -101;
+pub const ETIMEDOUT: i32 = -110;
 
 // -----------------------------------------------------------------------
 // Per-process capability table — types live in process.rs

@@ -46,6 +46,8 @@ members = [
     "tests/dactest",
     "tests/nettest",
     "tests/netstd",
+    "system/netstack",
+    "tests/nettcp",
     "tests/fputest",
     "tests/sptest",
     "tests/sigrepro",

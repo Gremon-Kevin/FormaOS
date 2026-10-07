@@ -23,12 +23,14 @@ fn syscall6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
 }
 
 fn check(name: &str, ok: bool) {
+    use std::io::Write;
     if ok {
         println!("[PASS] {}", name);
     } else {
         println!("[FAIL] {}", name);
         FAILED.store(true, Ordering::SeqCst);
     }
+    let _ = std::io::stdout().flush();
 }
 
 const SYS_SOCKET: u64 = 97;
@@ -93,11 +95,16 @@ fn main() {
     let r = syscall6(SYS_BIND, fd2 as u64, sa2.as_ptr() as u64, 16, 0, 0, 0);
     check("bind 冲突 → EADDRINUSE(-98)", r == -98);
 
-    // T8:TCP connect(loopback 无栈)→ ECONNREFUSED
+    // T8:TCP connect(loopback 无监听)→ 失败。M3b 后连接走 netstack:
+    // 无 netstack(无 NIC)→ ENETUNREACH(-101);有 netstack 但 smoltcp
+    // 无 loopback 面,SYN 无应答 → ETIMEDOUT(-110)。两者均为正确拒绝。
     let fd3 = syscall6(SYS_SOCKET, 2, 1, 0, 0, 0, 0); // SOCK_STREAM
     let sa3 = sockaddr_in(9999, [127, 0, 0, 1]);
     let r = syscall6(SYS_CONNECT, fd3 as u64, sa3.as_ptr() as u64, 16, 0, 0, 0);
-    check("TCP connect → ECONNREFUSED(-111)", r == -111);
+    check(
+        "TCP connect(loopback 无监听)→ 拒绝(-101/-110)",
+        r == -101 || r == -110,
+    );
 
     if FAILED.load(Ordering::SeqCst) {
         std::process::exit(1);

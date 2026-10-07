@@ -1422,7 +1422,11 @@ pub extern "C" fn sendmsg(_fd: c_int, _msg: *const msghdr, _flags: c_int) -> isi
 // own (e.g. posix_spawn -> fork+exec).
 // ---------------------------------------------------------------------------
 #[unsafe(no_mangle)]
-pub extern "C" fn accept4(_: c_int, _: *mut c_void, _: *mut c_void, _: c_int) -> c_int { -ENOSYS }
+pub extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, flags: c_int) -> c_int {
+    // std::net::TcpListener::accept 走 accept4(SOCK_CLOEXEC);转发 BSD 号
+    let ret = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_ACCEPT as c_ulong, fd as u64, addr as u64, len as u64, flags as u64) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn sendfile64(_: c_int, _: c_int, _: *mut c_void, _: usize) -> ssize_t { -(ENOSYS as isize) }
 #[no_mangle]

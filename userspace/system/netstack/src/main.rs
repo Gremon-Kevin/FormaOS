@@ -21,6 +21,7 @@ use libsystem_sys::forma_api::{
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 // note: HardwareAddress / wire types re-exported from smoltcp::wire
+use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpAddress, Ipv4Address};
@@ -200,7 +201,8 @@ fn main() {
     let mac = rx.mac();
 
     klog(&format!(
-        "[netstack] rings attached mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
+        "[netstack] rings attached mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}
+",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     ));
 
@@ -221,6 +223,66 @@ fn main() {
 
     let mut sockets = SocketSet::new(vec![]);
     let mut udp_by_port: Vec<(u16, smoltcp::iface::SocketHandle)> = Vec::new();
+
+    // TCP 连接表(M3b):id = 内核 socket 槽位(出站)/ netstack 分配(入站)。
+    // kind:0=outbound/child,1=listener;egress = smoltcp tx 满时暂存,逐轮重试。
+    struct TcpConn {
+        id: u32,
+        h: smoltcp::iface::SocketHandle,
+        kind: u8,
+        port: u16,
+        reported: bool,
+        egress: Vec<Vec<u8>>,
+    }
+    let mut conns: Vec<TcpConn> = Vec::new();
+    let mut closing: Vec<smoltcp::iface::SocketHandle> = Vec::new();
+    // 入站 conn_id 基址:避开内核 socket 槽位号(出站 id = 内核槽位,号小)
+    let mut next_conn: u32 = 0x4000;
+    // 出站 TCP 临时端口(smoltcp connect 要求本地端口非 0,不像 BSD 自动分配)
+    let mut next_eph: u32 = 49152;
+
+    const TCP_BUF: usize = 65536;
+    fn tcp_socket_new() -> tcp::Socket<'static> {
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+            tcp::SocketBuffer::new(vec![0; TCP_BUF]),
+        )
+    }
+    /// 内部 28B 地址编码 → smoltcp 端点。
+    fn endpoint_from_internal(b: &[u8]) -> Option<smoltcp::wire::IpEndpoint> {
+        if b.len() < 20 {
+            return None;
+        }
+        let fam = u16::from_le_bytes([b[0], b[1]]);
+        let port = u16::from_le_bytes([b[2], b[3]]);
+        let mut o = [0u8; 16];
+        o.copy_from_slice(&b[4..20]);
+        let addr = match fam {
+            2 => IpAddress::Ipv4(Ipv4Address::new(o[12], o[13], o[14], o[15])),
+            _ => return None, // v6 TCP 待 proto-ipv6 feature(M3b 先 v4)
+        };
+        Some(smoltcp::wire::IpEndpoint::new(addr, port))
+    }
+    /// 端点 → 内部 28B 地址编码。
+    fn sockaddr_ep(ep: &smoltcp::wire::IpEndpoint) -> [u8; 28] {
+        let mut sa = [0u8; 28];
+        match ep.addr {
+            IpAddress::Ipv4(a) => {
+                sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+                sa[16..20].copy_from_slice(&a.octets());
+            }
+
+        }
+        sa[2..4].copy_from_slice(&ep.port.to_le_bytes());
+        sa
+    }
+    fn res_push(res: &Ring, parts: &[&[u8]]) {
+        let mut rec = Vec::with_capacity(72);
+        for p in parts {
+            rec.extend_from_slice(p);
+        }
+        res.push(&rec);
+    }
 
     // 主循环
     let mut req_buf = [0u8; 4096];
@@ -289,6 +351,80 @@ fn main() {
                     let h = sockets.add(s);
                     udp_by_port.push((local_port, h));
                 }
+                3 => {
+                    // TCP connect:[4B][u32 slot][28B dst]
+                    if n < 36 {
+                        continue;
+                    }
+                    let slot = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                    let Some(remote) = endpoint_from_internal(&req_buf[8..36]) else { continue };
+                    // 去重:内核 syscall 重放会重发同槽位 connect
+                    if conns.iter().any(|c| c.id == slot) {
+                        continue;
+                    }
+                    let s = tcp_socket_new();
+                    let h = sockets.add(s);
+                    let r = sockets.get_mut::<tcp::Socket>(h).connect(
+                        iface.context(),
+                        remote,
+                        smoltcp::wire::IpListenEndpoint {
+                            addr: None,
+                            port: {
+                                next_eph = 49152 + (next_eph - 49152 + 1) % 16384;
+                                next_eph as u16
+                            },
+                        },
+                    );
+                    if r.is_err() {
+                        klog("[netstack] tcp connect failed\n");
+                        sockets.remove(h);
+                        continue;
+                    }
+                    conns.push(TcpConn { id: slot, h, kind: 0, port: 0, reported: false, egress: vec![] });
+                }
+                4 => {
+                    // TCP send:[4B][u32 slot][payload] → 入 conn 的 egress 队列
+                    if n < 8 {
+                        continue;
+                    }
+                    let id = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                    if let Some(c) = conns.iter_mut().find(|c| c.id == id) {
+                        c.egress.push(req_buf[8..n].to_vec());
+                    }
+                }
+                5 => {
+                    // TCP listen:[4B][u32 slot][u16 port][u16 backlog]
+                    if n < 12 {
+                        continue;
+                    }
+                    let slot = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                    let port = u16::from_le_bytes([req_buf[8], req_buf[9]]);
+                    let mut s = tcp_socket_new();
+                    if s.listen(port).is_err() {
+                        klog("[netstack] tcp listen failed
+");
+                        continue;
+                    }
+                    let h = sockets.add(s);
+                    conns.push(TcpConn { id: slot, h, kind: 1, port, reported: false, egress: vec![] });
+                }
+                9 => {
+                    // TCP close:[4B][u32 slot]——优雅关闭:close() 让 smoltcp
+                    // 先排空 tx 缓冲再发 FIN(abort 会丢已缓冲数据);换手
+                    // 完成回到 Closed 后由泵摘除。
+                    if n < 8 {
+                        continue;
+                    }
+                    let id = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                    if let Some(pos) = conns.iter().position(|c| c.id == id) {
+                        let mut c = conns.remove(pos);
+                        if let Some(data) = if c.egress.is_empty() { None } else { Some(c.egress.remove(0)) } {
+                            let _ = sockets.get_mut::<tcp::Socket>(c.h).send_slice(&data);
+                        }
+                        sockets.get_mut::<tcp::Socket>(c.h).close();
+                        closing.push(c.h);
+                    }
+                }
                 _ => {}
             }
         }
@@ -320,6 +456,99 @@ fn main() {
                 }
             }
         }
+
+        // TCP 泵:①状态迁移上报(出站就绪 / listener 收到入连接)
+        let mut i = 0;
+        while i < conns.len() {
+            let st = sockets.get_mut::<tcp::Socket>(conns[i].h).state();
+            let (kind, reported) = (conns[i].kind, conns[i].reported);
+            if st != tcp::State::Established {
+                i += 1;
+                continue;
+            }
+            if kind == 0 && !reported {
+                // 出站连接就绪 → res type=8 [slot][local][remote]
+                let (local, remote) = {
+                    let s = sockets.get_mut::<tcp::Socket>(conns[i].h);
+                    (
+                        s.local_endpoint().map(|e| sockaddr_ep(&e)),
+                        s.remote_endpoint().map(|e| sockaddr_ep(&e)),
+                    )
+                };
+                if let (Some(local), Some(remote)) = (local, remote) {
+                    res_push(&res, &[&8u32.to_le_bytes(), &conns[i].id.to_le_bytes(), &local, &remote]);
+                    conns[i].reported = true;
+                }
+            } else if kind == 1 {
+                // listener 收到入连接:上报 + 把已建立的 socket 迁移到新 conn,
+                // 并为 listener 重建监听 socket(继续收后续连接)
+                let (local, remote, lport) = {
+                    let s = sockets.get_mut::<tcp::Socket>(conns[i].h);
+                    (
+                        s.local_endpoint().map(|e| sockaddr_ep(&e)),
+                        s.remote_endpoint().map(|e| sockaddr_ep(&e)),
+                        conns[i].port,
+                    )
+                };
+                if let (Some(local), Some(remote)) = (local, remote) {
+                    let conn_id = next_conn;
+                    next_conn += 1;
+                    res_push(&res, &[
+                        &6u32.to_le_bytes(),
+                        &conns[i].id.to_le_bytes(),
+                        &conn_id.to_le_bytes(),
+                        &local,
+                        &remote,
+                    ]);
+                    let est = sockets.remove(conns[i].h);
+                    let nh = sockets.add(est);
+                    conns.push(TcpConn { id: conn_id, h: nh, kind: 0, port: 0, reported: true, egress: vec![] });
+                    let mut l = tcp_socket_new();
+                    let _ = l.listen(lport);
+                    conns[i].h = sockets.add(l);
+                }
+            }
+            i += 1;
+        }
+
+        // 关闭换手:FIN 交换完成回到 Closed 后摘除 socket
+        closing.retain(|h| {
+            let st = sockets.get_mut::<tcp::Socket>(*h).state();
+            if matches!(st, tcp::State::Closed) {
+                sockets.remove(*h);
+                false
+            } else {
+                true
+            }
+        });
+
+        // TCP 泵:②egress 暂存重试 + 入站数据 → res type=3
+        let mut rbuf_tcp = [0u8; 4096];
+        conns.retain_mut(|c| {
+            let s = sockets.get_mut::<tcp::Socket>(c.h);
+            while !c.egress.is_empty() && s.state() == tcp::State::Established {
+                match s.send_slice(&c.egress[0]) {
+                    Ok(0) => break, // tx 满,等下轮
+                    Ok(m) if m >= c.egress[0].len() => {
+                        c.egress.remove(0);
+                    }
+                    Ok(m) => {
+                        c.egress[0] = c.egress[0][m..].to_vec();
+                    }
+                    Err(_) => break,
+                }
+            }
+            loop {
+                match s.recv_slice(&mut rbuf_tcp) {
+                    Ok(0) => break,
+                    Ok(m) => {
+                        res_push(&res, &[&3u32.to_le_bytes(), &c.id.to_le_bytes(), &rbuf_tcp[..m]]);
+                    }
+                    Err(_) => break,
+                }
+            }
+            true
+        });
 
         // 下次 poll 时间
         let delay = iface

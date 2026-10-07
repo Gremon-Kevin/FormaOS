@@ -65,12 +65,21 @@ pub struct Socket {
     pub domain: u16,
     pub sock_type: u16,
     pub refs: u32,
-    pub rx_port: u32, // 记录队列:入队记录 = [28B src NetAddr][payload]
+    pub rx_port: u32, // 记录队列:UDP = [28B src][payload];TCP = 裸字节块
     pub local: Option<NetAddr>,
     pub peer: Option<NetAddr>,
     pub bound: Option<NetAddr>,
     pub shutdown_flags: u8, // bit0=shutdown rd, bit1=shutdown wr
     pub used: bool,
+    // TCP(M3b,netstack 数据面):conn_id = netstack 连接 id(出站=本槽位,
+    // 入站=netstack 分配);established 置位后 send/recv 可用;listening 的
+    // socket 收入连接入 pending(accept 队列,存子 socket 槽位)。
+    pub conn_id: u32,
+    pub established: bool,
+    pub listening: bool,
+    pub pending: Vec<u32>,
+    /// connect 超时预算(syscall 重放间持久;100 × 50ms = 5s)
+    pub connect_tries: u32,
 }
 
 static SOCKETS: SpinLock<Vec<Option<Socket>>> = SpinLock::new(Vec::new());
@@ -113,6 +122,11 @@ pub fn socket_create(domain: u16, sock_type: u16) -> Option<usize> {
         bound: None,
         shutdown_flags: 0,
         used: true,
+        conn_id: 0,
+        established: false,
+        listening: false,
+        pending: Vec::new(),
+        connect_tries: 0,
     });
     Some(slot)
 }
@@ -126,17 +140,21 @@ pub fn socket_addref(slot: u32) {
 pub fn socket_close(slot: u32) {
     // 先解除 UDP 绑定(独立锁,避免与 SOCKETS 嵌套)
     UDP_BINDS.lock().retain(|(a, s)| *s != slot);
-    let dead = {
+    let (dead, is_tcp_live) = {
         let mut g = SOCKETS.lock();
         let Some(Some(s)) = g.get_mut(slot as usize) else { return };
         s.refs -= 1;
+        let live = s.sock_type == SOCK_STREAM && (s.established || s.listening);
         if s.refs == 0 {
             s.used = false;
-            true
+            (true, live)
         } else {
-            false
+            (false, false)
         }
     };
+    if dead && is_tcp_live {
+        tcp_close_req(slot);
+    }
     if dead {
         let port = { SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.rx_port) };
         if let Some(p) = port {
@@ -405,6 +423,176 @@ fn sockaddr_of(a: &NetAddr) -> Vec<u8> {
     bytes
 }
 
+// ---------------------------------------------------------------------------
+// TCP 数据面(M3b):netstack(smoltcp TcpSocket)记录面。
+//   req:type=3 connect [u32 slot][28B dst] / 4 send [u32 slot][payload]
+//       / 5 listen [u32 slot][u16 port][u16 backlog] / 9 close [u32 slot]
+//   res:type=3 流数据 [u32 slot][payload] → socket rx 端口(裸字节块)
+//       type=6 入连接 [u32 listener][u32 conn][28B local][28B remote]
+//       type=8 已连接 [u32 slot][28B local][28B remote]
+// ---------------------------------------------------------------------------
+
+/// connect() 请求:push req 后由 net_res_tick(type=8)置 established。
+pub fn tcp_connect_req(slot: u32, dst: NetAddr) -> Result<(), i32> {
+    let mut rec = Vec::with_capacity(36);
+    rec.extend_from_slice(&3u32.to_le_bytes());
+    rec.extend_from_slice(&slot.to_le_bytes());
+    rec.extend_from_slice(&addr_internal(&dst));
+    if crate::virtio_net::req_ring_push(&rec) {
+        Ok(())
+    } else {
+        Err(crate::syscall::ENETUNREACH)
+    }
+}
+
+/// 流发送:载荷分片进 req 环(槽 4096B;片 ≤ 4000B)。
+/// 推 conn_id(出站=槽位;入站=netstack 分配的 0x4000+)而非槽位号——
+/// netstack 按 conn_id 查连接。
+pub fn tcp_send_req(slot: u32, payload: &[u8]) -> Result<(), i32> {
+    let conn = socket_conn_id(slot);
+    for chunk in payload.chunks(4000) {
+        let mut rec = Vec::with_capacity(8 + chunk.len());
+        rec.extend_from_slice(&4u32.to_le_bytes());
+        rec.extend_from_slice(&conn.to_le_bytes());
+        rec.extend_from_slice(chunk);
+        if !crate::virtio_net::req_ring_push(&rec) {
+            return Err(crate::syscall::EAGAIN); // req 环满:netstack 未跟上
+        }
+    }
+    Ok(())
+}
+
+/// listen() 请求。
+pub fn tcp_listen_req(slot: u32, port: u16, backlog: u16) -> Result<(), i32> {
+    let mut rec = Vec::with_capacity(12);
+    rec.extend_from_slice(&5u32.to_le_bytes());
+    rec.extend_from_slice(&slot.to_le_bytes());
+    rec.extend_from_slice(&port.to_le_bytes());
+    rec.extend_from_slice(&backlog.to_le_bytes());
+    if crate::virtio_net::req_ring_push(&rec) {
+        Ok(())
+    } else {
+        Err(crate::syscall::ENETUNREACH)
+    }
+}
+
+/// close():通知 netstack 关闭连接(发送 FIN)。按 conn_id 寻址。
+pub fn tcp_close_req(slot: u32) {
+    let mut rec = Vec::with_capacity(8);
+    rec.extend_from_slice(&9u32.to_le_bytes());
+    rec.extend_from_slice(&socket_conn_id(slot).to_le_bytes());
+    crate::virtio_net::req_ring_push(&rec);
+}
+
+pub fn socket_conn_id(slot: u32) -> u32 {
+    SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.conn_id).unwrap_or(slot)
+}
+
+/// connect 重放计数(syscall 每次重放自增;首放返回 1)。
+pub fn tcp_bump_connect_tries(slot: u32) -> u32 {
+    let mut g = SOCKETS.lock();
+    if let Some(Some(s)) = g.get_mut(slot as usize) {
+        s.connect_tries += 1;
+        s.connect_tries
+    } else {
+        0
+    }
+}
+
+pub fn tcp_reset_connect_tries(slot: u32) {
+    if let Some(Some(s)) = SOCKETS.lock().get_mut(slot as usize) {
+        s.connect_tries = 0;
+    }
+}
+
+pub fn tcp_established(slot: u32) -> bool {
+    SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.established).unwrap_or(false)
+}
+
+pub fn tcp_listening(slot: u32) -> bool {
+    SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.listening).unwrap_or(false)
+}
+
+/// listen() 请求已被 netstack 接受(推完 req 后置位)。
+pub fn tcp_set_listening(slot: u32) {
+    if let Some(Some(s)) = SOCKETS.lock().get_mut(slot as usize) {
+        s.listening = true;
+    }
+}
+
+/// accept():从 listener 的 pending 队列弹一个子 socket 槽位。
+pub fn tcp_pop_pending(listener: u32) -> Option<u32> {
+    let mut g = SOCKETS.lock();
+    let s = g.get_mut(listener as usize)?.as_mut()?;
+    if s.pending.is_empty() {
+        None
+    } else {
+        Some(s.pending.remove(0))
+    }
+}
+
+/// 流接收:从 socket rx 端口出队一块裸字节。
+pub fn tcp_recv_record(slot: u32) -> Option<Vec<u8>> {
+    let rx = socket_rx_port(slot)?;
+    let mut msg = ipc_port::port_dequeue(rx)?;
+    Some(core::mem::take(&mut msg.data))
+}
+
+/// 入站连接 conn_id → 内核子 socket 槽位。
+fn slot_by_conn(conn: u32) -> Option<u32> {
+    SOCKETS
+        .lock()
+        .iter()
+        .position(|s| s.as_ref().is_some_and(|s| s.conn_id == conn))
+        .map(|i| i as u32)
+}
+
+/// 流数据 → socket rx 端口(res type=3)。
+fn tcp_deliver(conn: u32, payload: &[u8]) {
+    // 入站连接 conn_id = netstack 分配(0x4000+),非内核槽位:按 conn_id 反查
+    let slot = if conn < 0x4000 { Some(conn) } else { slot_by_conn(conn) };
+    let Some(slot) = slot else { return };
+    let rx = socket_rx_port(slot);
+    if let Some(rx) = rx {
+        let _ = ipc_port::port_enqueue(rx, ipc_port::PortMessage {
+            msg_type: ipc_port::msg_type::DATA,
+            data: payload.to_vec(),
+            caps: Vec::new(),
+            band: 0,
+        });
+    }
+}
+
+/// 入连接(res type=6):建子 socket 进 listener 的 accept 队列。
+fn tcp_incoming(listener: u32, conn: u32, local: NetAddr, remote: NetAddr) {
+    let Some(child) = socket_create(local.family, SOCK_STREAM) else { return };
+    let child = child as u32;
+    {
+        let mut g = SOCKETS.lock();
+        if let Some(Some(s)) = g.get_mut(child as usize) {
+            s.conn_id = conn;
+            s.local = Some(local);
+            s.bound = Some(local);
+            s.peer = Some(remote);
+            s.established = true;
+        }
+    }
+    if let Some(Some(l)) = SOCKETS.lock().get_mut(listener as usize) {
+        l.pending.push(child);
+    }
+}
+
+/// 出站连接就绪(res type=8)。
+fn tcp_connected(slot: u32, local: NetAddr, remote: NetAddr) {
+    let mut g = SOCKETS.lock();
+    if let Some(Some(s)) = g.get_mut(slot as usize) {
+        s.established = true;
+        s.local = Some(local);
+        s.bound = Some(local);
+        s.peer = Some(remote);
+    }
+}
+
 /// recv 的数据面:从 socket 的 rx 端口出队一条记录,返回 (载荷, 源 NetAddr)。
 /// 记录 = [28B 内部地址][payload]。
 pub fn udp_recv_record(slot: u32) -> Option<(Vec<u8>, NetAddr)> {
@@ -425,38 +613,82 @@ pub fn udp_has_record(slot: u32) -> bool {
 }
 
 /// netstack→内核 demux 记录的周期排空(virtio_net::tick 调用)。
-/// 记录 = [4B type=2][28B dst][28B src][payload](内部地址编码)。
+/// 统一记录 = [4B type][...]:
+///   2 UDP demux:[28B dst][28B src][payload] → 绑定 socket 记录端口
+///   3 流数据:   [u32 slot][payload]        → socket 记录端口(裸字节)
+///   6 入连接:   [u32 listener][u32 conn][28B local][28B remote]
+///   8 已连接:   [u32 slot][28B local][28B remote]
 pub fn net_res_tick(pop: fn(&mut [u8]) -> Option<usize>) {
     let mut buf = [0u8; 4096];
     loop {
         let Some(n) = pop(&mut buf) else { return };
-        if n < 4 + 56 {
+        if n < 4 {
             continue;
         }
         let ty = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        if ty != 2 {
-            continue;
+        match ty {
+            2 => self::udp_demux(&buf[4..n]),
+            3 => {
+                if n >= 8 {
+                    tcp_deliver(
+                        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                        &buf[8..n],
+                    );
+                }
+            }
+            6 => {
+                if n >= 4 + 4 + 4 + 56 {
+                    let listener = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    let conn = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                    if let (Some(local), Some(remote)) = (
+                        addr_from_internal(&buf[12..40]),
+                        addr_from_internal(&buf[40..68]),
+                    ) {
+                        tcp_incoming(listener, conn, local, remote);
+                    }
+                }
+            }
+            8 => {
+                if n >= 4 + 4 + 56 {
+                    let slot = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    if let (Some(local), Some(remote)) = (
+                        addr_from_internal(&buf[8..36]),
+                        addr_from_internal(&buf[36..64]),
+                    ) {
+                        tcp_connected(slot, local, remote);
+                    }
+                }
+            }
+            _ => {}
         }
-        let Some(dst) = addr_from_internal(&buf[4..32]) else { continue };
-        let Some(src) = addr_from_internal(&buf[32..60]) else { continue };
-        let payload = &buf[60..n];
-        let target = {
-            let binds = UDP_BINDS.lock();
-            binds
-                .iter()
-                .find(|(a, _)| a.port == dst.port && (*a == dst || a.addr == [0u8; 16]))
-                .map(|(_, slot)| *slot)
-        };
-        let Some(tslot) = target else { continue };
-        let Some(rx) = socket_rx_port(tslot) else { continue };
-        let mut rec = Vec::with_capacity(28 + payload.len());
-        rec.extend_from_slice(&addr_internal(&src));
-        rec.extend_from_slice(payload);
-        let _ = ipc_port::port_enqueue(rx, ipc_port::PortMessage {
-            msg_type: ipc_port::msg_type::DATA,
-            data: rec,
-            caps: Vec::new(),
-            band: 0,
-        });
     }
+}
+
+/// UDP demux(type=2):按 dst 端口 + 绑定表路由到 socket 记录端口。
+fn udp_demux(buf: &[u8]) {
+    let n = buf.len();
+    if n < 56 {
+        return;
+    }
+    let Some(dst) = addr_from_internal(&buf[0..28]) else { return };
+    let Some(src) = addr_from_internal(&buf[28..56]) else { return };
+    let payload = &buf[56..n];
+    let target = {
+        let binds = UDP_BINDS.lock();
+        binds
+            .iter()
+            .find(|(a, _)| a.port == dst.port && (*a == dst || a.addr == [0u8; 16]))
+            .map(|(_, slot)| *slot)
+    };
+    let Some(tslot) = target else { return };
+    let Some(rx) = socket_rx_port(tslot) else { return };
+    let mut rec = Vec::with_capacity(28 + payload.len());
+    rec.extend_from_slice(&addr_internal(&src));
+    rec.extend_from_slice(payload);
+    let _ = ipc_port::port_enqueue(rx, ipc_port::PortMessage {
+        msg_type: ipc_port::msg_type::DATA,
+        data: rec,
+        caps: Vec::new(),
+        band: 0,
+    });
 }

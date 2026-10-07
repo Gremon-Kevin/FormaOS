@@ -148,7 +148,7 @@ unsafe fn syscall3(nr: c_ulong, a: u64, b: u64, c: u64) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn syscall4(nr: c_ulong, a: u64, b: u64, c: u64, d: u64) -> i64 {
+pub(crate) unsafe fn syscall4(nr: c_ulong, a: u64, b: u64, c: u64, d: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
