@@ -317,9 +317,12 @@ fn load_name_untrusted(
 }
 
 fn already_loaded(images: &[Image], name: &[u8]) -> bool {
-    images
-        .iter()
-        .any(|image| image.end > image.start && (image.soname == name || image.name == name))
+    images.iter().any(|image| {
+        image.end > image.start
+            && (image.soname == name
+                || image.name == name
+                || symbol::name_matches_basename(&image.name, name))
+    })
 }
 
 fn load_name(owner: &Image, name: &[u8], cache: &mut SearchCache) -> Option<Box<Image>> {

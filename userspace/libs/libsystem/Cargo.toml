@@ -8,6 +8,10 @@ name = "system"
 path = "src/lib.rs"
 crate-type = ["cdylib"]
 
+# 本库不设 DT_SONAME:严格两级命名查找下 dynlinker 以 basename 匹配
+# 消费方的 DT_NEEDED("libsystem.so"),与 macOS 的 install-name 语义等价。
+# 注意:Cargo.toml 里写 [build] rustflags 是被 cargo 忽略的键,rustflags
+# 只认 .cargo/config.toml;曾试图经此加 -Wl,-soname 未生效,已撤销。
 
 [dependencies]
 unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }

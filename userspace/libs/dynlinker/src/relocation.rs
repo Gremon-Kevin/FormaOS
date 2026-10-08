@@ -749,6 +749,6 @@ mod tests {
             parent: None
         }];
         let mut scratch = symbol::LookupScratch::new();
-        assert!(apply_all(&images, &namespaces, &mut args, &mut Vec::new(), scratch).is_ok());
+        assert!(apply_all(&images, &namespaces, &mut args, &mut Vec::new(), &mut scratch).is_ok());
     }
 }

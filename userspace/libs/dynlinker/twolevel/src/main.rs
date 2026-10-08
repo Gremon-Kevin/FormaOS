@@ -5,6 +5,12 @@
 //   T2 DT_NEEDED 闭包:依赖库导出可见,provider 指向依赖库
 //   T3 严格两级:闭包外成员的同名导出不可见(扁平查找已删)
 //   T4/T5 版本门控:Verneed 要求与提供方 Verdef 不匹配则解析失败,匹配则成功
+//   T6 运行时符号:loader 自身(<dynlinker>)的 __dynlinker_* 运行时 ABI
+//      对任何消费方可见(无 DT_NEEDED 边指向 loader,查找以它为固定种子)
+//   T7 根程序向上回调:libsystem 的 _start 蹦床 extern "C" main——主程序
+//      (<main>)是每个库作用域的头(ELF 全局作用域语义)
+//   T8 loader 内部符号不泄漏:loader 也导出自己的 main,但 lib 的 main
+//      导入必须绑到根程序而非 loader(2026-10-08 启动死循环的回归锚)
 //
 // 与宿主完全解耦:测试在 Forma 目标上以 no_std 二进制运行,
 // 经 dynrt 的串口 write 输出 PASS/FAIL,退出码 0/1。
@@ -376,6 +382,75 @@ fn main() {
     match resolve_two_level(&images_v2, &namespaces, &images_v2[0], 1, b"foo", &mut scratch) {
         Some((addr, _)) if addr == 0x2000 => check(b"T5 version match resolves", true, &mut fails),
         _ => check(b"T5 version match resolves", false, &mut fails),
+    }
+
+    // T6 运行时符号:loader 镜像(<dynlinker>)不在消费方 DT_NEEDED 闭包内,
+    // 但其导出必须可见——libsystem 的 dlsym 蹦床依赖此语义。
+    let mut c4 = ImgBuilder::new(0, b"test.exe");
+    c4.import(b"__dynlinker_dlsym_with_caller", 1);
+    let consumer_m = finish(&mut c4);
+    let mut ld = ImgBuilder::new(1, b"<dynlinker>");
+    ld.export(b"__dynlinker_dlsym_with_caller", 0x4000, 1, 1);
+    let loader_img = finish(&mut ld);
+    let images_m = [consumer_m, loader_img];
+    let namespaces_m = [Namespace {
+        members: vec![types::ImageId(0), types::ImageId(1)],
+        parent: None,
+    }];
+    match resolve_two_level(&images_m, &namespaces_m, &images_m[0], 1, b"__dynlinker_dlsym_with_caller", &mut scratch)
+    {
+        Some((addr, Some(provider)))
+            if addr == 0x4000 && provider == types::ImageId(1) =>
+        {
+            check(b"T6 runtime loader symbol visible", true, &mut fails)
+        }
+        _ => check(b"T6 runtime loader symbol visible", false, &mut fails),
+    }
+
+    // T7 根程序向上回调:lib(如 libsystem)导入 main,主程序导出 main。
+    let mut lib = ImgBuilder::new(0, b"libsystem.so");
+    lib.import(b"main", 1);
+    let lib_img = finish(&mut lib);
+    let mut exe = ImgBuilder::new(1, b"<main>");
+    exe.export(b"main", 0x5000, 1, 1);
+    let exe_img = finish(&mut exe);
+    let images_u = [lib_img, exe_img];
+    let namespaces_u = [Namespace {
+        members: vec![types::ImageId(0), types::ImageId(1)],
+        parent: None,
+    }];
+    match resolve_two_level(&images_u, &namespaces_u, &images_u[0], 1, b"main", &mut scratch) {
+        Some((addr, Some(provider)))
+            if addr == 0x5000 && provider == types::ImageId(1) =>
+        {
+            check(b"T7 root executable upward main", true, &mut fails)
+        }
+        _ => check(b"T7 root executable upward main", false, &mut fails),
+    }
+
+    // T8 loader 内部符号不泄漏:loader 导出自己的 main,lib 的 main 导入
+    // 必须绑到根程序(0x5000),绝不能绑到 loader(0x9000)。
+    let mut lib2 = ImgBuilder::new(0, b"libsystem.so");
+    lib2.import(b"main", 1);
+    let lib2_img = finish(&mut lib2);
+    let mut exe2 = ImgBuilder::new(1, b"<main>");
+    exe2.export(b"main", 0x5000, 1, 1);
+    let exe2_img = finish(&mut exe2);
+    let mut ld2 = ImgBuilder::new(2, b"<dynlinker>");
+    ld2.export(b"main", 0x9000, 1, 1);
+    let ld2_img = finish(&mut ld2);
+    let images_l = [lib2_img, exe2_img, ld2_img];
+    let namespaces_l = [Namespace {
+        members: vec![types::ImageId(0), types::ImageId(1), types::ImageId(2)],
+        parent: None,
+    }];
+    match resolve_two_level(&images_l, &namespaces_l, &images_l[0], 1, b"main", &mut scratch) {
+        Some((addr, Some(provider)))
+            if addr == 0x5000 && provider == types::ImageId(1) =>
+        {
+            check(b"T8 loader main never leaks", true, &mut fails)
+        }
+        _ => check(b"T8 loader main never leaks", false, &mut fails),
     }
 
     if fails == 0 {

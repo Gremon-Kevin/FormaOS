@@ -157,6 +157,20 @@ pub(crate) fn str_at<'a>(object: &'a Image, offset: u64) -> Option<&'a [u8]> {
     Some(&bytes[..nul])
 }
 
+/// 名字按 basename 比较:用于 DT_NEEDED 与加载镜像名字匹配(libsystem.so
+/// 这类无 SONAME 的库仍可被消费方闭包解析到)。`name` 是 DT_NEEDED 字符串,
+/// `image_name` 是镜像的 name 字段(可能是完整路径)。
+pub(crate) fn name_matches_basename(image_name: &[u8], name: &[u8]) -> bool {
+    if image_name == name {
+        return true;
+    }
+    let name_len = name.len();
+    if image_name.len() < name_len {
+        return false;
+    }
+    &image_name[image_name.len() - name_len..] == name
+}
+
 pub(crate) fn count(object: &Image) -> usize {
     if object.nsyms != 0 {
         return object.nsyms;
@@ -705,7 +719,7 @@ pub(crate) fn lookup_in(images: &[Image], root: usize, name: &[u8]) -> Option<u6
             };
             if let Some(dep) = images
                 .iter()
-                .position(|image| image.soname == needed || image.name == needed)
+                .position(|image| image.soname == needed || name_matches_basename(&image.name, needed))
             {
                 queue.push(dep);
             }
@@ -738,6 +752,34 @@ pub(crate) fn lookup_version_in_namespace(
     )
 }
 
+/// Loader-provided images participate in every consumer's closure: their
+/// exports are the runtime ABI (`__dynlinker_dlsym_with_caller`, lazy
+/// resolver, TLSDESC hooks) that shared libraries implicitly depend on.
+/// dyld supplies the same class of magic symbols on macOS; there is no
+/// DT_NEEDED edge pointing back at the loader, so the walk seeds it
+/// explicitly instead of relying on a namespace-wide scan.
+///
+/// The loader's NON-ABI exports (its own `main`, runtime internals) must
+/// never leak into the namespace: libsystem's upward `main` callback would
+/// bind to the loader's main and re-enter the loader itself. Only
+/// `__dynlinker_*` symbols are served from the runtime image.
+fn is_runtime_image(image: &Image) -> bool {
+    image.name == b"<dynlinker>"
+}
+
+fn runtime_symbol_visible(name: &[u8]) -> bool {
+    name.starts_with(b"__dynlinker_")
+}
+
+/// The main executable heads every library's lookup scope (ELF global-scope
+/// head): libsystem's `_start` trampoline imports the program's `main`
+/// upward, and ELF interposition semantics put the executable first. There
+/// is no DT_NEEDED edge from a library to its consumer, so the walk seeds
+/// it explicitly.
+fn is_root_executable(image: &Image) -> bool {
+    image.name == b"<main>"
+}
+
 pub(crate) fn lookup_version_in_namespace_scratch(
     images: &[Image],
     namespaces: &[crate::types::Namespace],
@@ -755,6 +797,11 @@ pub(crate) fn lookup_version_in_namespace_scratch(
         if !scratch.begin(images.len(), root) {
             return None;
         }
+        for (seed, image) in images.iter().enumerate() {
+            if is_runtime_image(image) || is_root_executable(image) {
+                scratch.push(seed);
+            }
+        }
         let mut weak = None;
         while let Some(object_id) = scratch.take_next() {
             if !scratch.mark_seen(object_id)
@@ -762,8 +809,12 @@ pub(crate) fn lookup_version_in_namespace_scratch(
             {
                 continue;
             }
-            if let Some((address, strong)) = lookup_object_version(&images[object_id], name, wanted)
-            {
+            let object = &images[object_id];
+            if is_runtime_image(object) && !runtime_symbol_visible(name) {
+                // Loader image in scope but the name is not runtime ABI.
+                continue;
+            }
+            if let Some((address, strong)) = lookup_object_version(object, name, wanted) {
                 if strong {
                     return Some((address, Some(images[object_id].id)));
                 }
@@ -775,7 +826,8 @@ pub(crate) fn lookup_version_in_namespace_scratch(
                 };
                 if let Some(dep) = images.iter().position(|image| {
                     namespace.members.contains(&image.id)
-                        && (image.soname == needed || image.name == needed)
+                        && (image.soname == needed
+                            || name_matches_basename(&image.name, needed))
                 }) {
                     scratch.push(dep);
                 }
@@ -1006,7 +1058,7 @@ pub(crate) fn tls_location_in(
             };
             if let Some(dep) = images
                 .iter()
-                .position(|image| image.soname == needed || image.name == needed)
+                .position(|image| image.soname == needed || name_matches_basename(&image.name, needed))
             {
                 queue.push(dep);
             }
