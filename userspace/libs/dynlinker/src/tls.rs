@@ -1,6 +1,6 @@
 use core::ptr;
 use core::sync::atomic::{AtomicI64, Ordering};
-use dynrt as os;
+use crate::os;
 
 use crate::diagnostic;
 use crate::types::Image;

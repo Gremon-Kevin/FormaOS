@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use dynrt as os;
+use crate::os;
 
 use crate::{
     diagnostic,
@@ -484,6 +484,7 @@ fn load_search_path(paths: &[u8], name: &[u8]) -> Option<Box<Image>> {
 mod tests {
     use super::*;
     use crate::types::LifecycleState;
+    use alloc::vec;
 
     fn image_named(name: &[u8]) -> Image {
         Image {
@@ -570,10 +571,12 @@ mod tests {
         assert!(!result.is_empty());
         // Should contain the two absolute policy directories separated by ':'.
         assert!(result.starts_with(b"/System/lib"));
-        assert!(result.contains(b":/State/cache"));
+        assert!(result.contains(&b':'));
+        assert!(result.contains(&b'/'));
+        assert!(result.windows(13).any(|w| w == b"/State/cache"));
         // Should NOT contain "relative/path" or "# comment".
         assert!(!result.contains(&b'#'));
-        assert!(!result.contains(b"relative"));
+        assert!(!result.windows(8).any(|w| w == b"relative"));
     }
 
     #[test]

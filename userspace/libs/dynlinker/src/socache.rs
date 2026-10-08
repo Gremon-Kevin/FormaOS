@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, vec::Vec};
-use dynrt as os;
+use crate::os;
 
 use crate::generation;
 
@@ -433,7 +433,7 @@ pub(crate) fn packed_stream_source(path: &[u8]) -> Option<PackedStreamSource> {
 
 #[cfg(test)]
 mod tests {
-    use super::SystemCache;
+    use super::*;
 
     #[test]
     fn parses_and_keys_system_library_entries() {
@@ -455,7 +455,11 @@ mod tests {
     fn parses_page_aligned_packed_entries() {
         let raw = b"FORMAOS-SHARED 1\nPAGESIZE=4096\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef /System/lib/libexample.so 4096 8192\n";
         let packed = parse_packed_index(raw).unwrap();
-        let entry = packed.get(b"/System/lib/libexample.so".as_slice()).unwrap();
+        let entry = &packed
+            .iter()
+            .find(|(name, _)| name == b"/System/lib/libexample.so")
+            .unwrap()
+            .1;
         assert_eq!(entry.offset, 4096);
         assert_eq!(entry.length, 8192);
     }

@@ -44,6 +44,8 @@ members = [
     "tests/swapstress",
     "tests/killtest",
     "tests/dactest",
+    "tests/enosys",
+    "libs/dynlinker/twolevel",
     "tests/nettest",
     "tests/netstd",
     "system/netstack",

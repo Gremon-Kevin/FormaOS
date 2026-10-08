@@ -1,5 +1,5 @@
 use core::{mem, ptr};
-use dynrt as os;
+use crate::os;
 
 use crate::{
     error::{LinkError, LinkResult},
@@ -267,6 +267,7 @@ fn call_array(image: &Image, address: u64, bytes: u64, reverse: bool) -> LinkRes
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::types::{Image, ImageId, LifecycleState, LoadSegment, PF_X};
 
     fn image_empty() -> Image {
@@ -329,7 +330,7 @@ mod tests {
     #[test]
     fn test_call_zero_addr() {
         let image = image_empty();
-        assert!(call(&image, 0));
+        assert!(call(&image, 0).is_ok());
     }
 
     /// call() with a non-executable address should return false.

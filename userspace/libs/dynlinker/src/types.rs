@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::{mem, ptr, slice};
-use dynrt as os;
+use crate::os;
 
 pub(crate) const PT_LOAD: u32 = 1;
 pub(crate) const PT_DYNAMIC: u32 = 2;

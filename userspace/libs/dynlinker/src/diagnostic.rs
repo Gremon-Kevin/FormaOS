@@ -1,4 +1,4 @@
-use dynrt as os;
+use crate::os;
 
 pub(crate) fn debug_enabled() -> bool {
     let mut value = [0u8; 8];

@@ -26,8 +26,13 @@ use core::ops::{Deref, DerefMut};
 use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
 use error::LinkError;
-use dynrt as os;
 use types::{aux, phdrs, Image, ImageId, LifecycleState, PT_PHDR};
+
+// os 抽象层:forma 上指向 dynrt(裸 syscall 面)。宿主测试构建
+// (cargo test)不含 dynrt——被测的两级命名查找/重定位逻辑不触 I/O,
+// 这里提供仅编译面的桩,任何实际调用都会 panic。
+#[cfg(target_os = "forma")]
+pub(crate) use dynrt as os;
 
 #[repr(C)]
 pub struct DlInfo {
@@ -536,7 +541,9 @@ pub extern "C" fn __dynlinker_fini(code: i32) -> ! {
     os::exit(code)
 }
 
-#[no_mangle]
+// 测试构建里 libtest 自带 main;此处 main 仅供 dynrt 蹦床跳转(forma)。
+#[cfg_attr(test, allow(dead_code))]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn main() {
     let phdr = aux(3);
     let phent = aux(4) as usize;

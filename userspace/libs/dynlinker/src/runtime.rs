@@ -1014,6 +1014,7 @@ impl ImageManager {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::types::{Image, ImageId, LifecycleState, LinkMapNode, SymbolScope};
 
     fn image_empty() -> Image {
@@ -1082,6 +1083,10 @@ mod tests {
                 deps: alloc::vec::Vec::new(),
                 scope: SymbolScope::Global
             }],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
+            }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 0,
             namespace_trust: NamespaceTrust::Trusted,
@@ -1105,6 +1110,10 @@ mod tests {
                 refs: 1,
                 deps: alloc::vec::Vec::new(),
                 scope: SymbolScope::Global
+            }],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
             }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 1,
@@ -1131,6 +1140,10 @@ mod tests {
                 refs: 1,
                 deps: alloc::vec::Vec::new(),
                 scope: SymbolScope::Global
+            }],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
             }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 0,
@@ -1159,6 +1172,10 @@ mod tests {
                 refs: 2,
                 deps: alloc::vec::Vec::new(),
                 scope: SymbolScope::Global
+            }],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
             }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 0,
@@ -1195,6 +1212,10 @@ mod tests {
                     scope: SymbolScope::Global
                 },
             ],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
+            }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 0,
             namespace_trust: NamespaceTrust::Trusted,
@@ -1222,6 +1243,10 @@ mod tests {
                 refs: 1,
                 deps: alloc::vec::Vec::new(),
                 scope: SymbolScope::Global
+            }],
+            namespaces: alloc::vec![Namespace {
+                members: alloc::vec![ImageId(0)],
+                parent: None
             }],
             search_cache: dependency::SearchCache::default(),
             startup_len: 0,

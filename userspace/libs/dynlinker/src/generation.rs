@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use dynrt as os;
+use crate::os;
 
 const PATH: &[u8] = b"/State/cache/dynlinker.generation\0";
 const CLOSURE_PATH: &[u8] = b"/State/cache/dynlinker.closure\0";

@@ -341,6 +341,11 @@ fn exported(symbol: &Sym) -> bool {
 
 /// Global lookup follows the initial link-map order. Strong definitions win;
 /// a weak definition is retained only when no strong definition exists.
+/// 全局扁平查找——仅限 loader 内部魔术符号使用
+/// (`__forma_entry`/`__forma_register_frame_range`/`__register_frame`/
+/// `__deregister_frame`/`__forma_finalize_image`)。用户导入的重定位
+/// 一律走两级命名查找(lookup_version_in_namespace_scratch),不再提供
+/// 扁平回退(用户约束 2026-10-08)。
 pub(crate) fn lookup(images: &[Image], name: &[u8]) -> Option<u64> {
     let mut weak = None;
     for object in images {
@@ -623,99 +628,6 @@ fn lookup_linear_object_version(
     weak
 }
 
-pub(crate) fn lookup_version(
-    images: &[Image],
-    source: &Image,
-    index: usize,
-    name: &[u8],
-) -> Option<u64> {
-    let wanted = version_name(source, version_index(source, index));
-    let mut weak = None;
-    for object in images {
-        if let Some((address, strong)) = lookup_object_version(object, name, wanted) {
-            if strong {
-                return Some(address);
-            }
-            weak = Some(address);
-        }
-    }
-    if wanted.is_some() {
-        return weak;
-    }
-    weak.or_else(|| lookup(images, name))
-}
-
-/// Resolve an undefined reference using the dyld-style two-level preference:
-/// search the consumer and its DT_NEEDED closure before consulting the flat
-/// compatibility namespace. The provider identity is returned alongside the
-/// address so callers can retain the binding decision.
-pub(crate) fn lookup_version_in(
-    images: &[Image],
-    source: &Image,
-    index: usize,
-    name: &[u8],
-) -> Option<(u64, Option<ImageId>)> {
-    let root = source.id.as_usize();
-    if root >= images.len() {
-        return lookup_version(images, source, index, name)
-            .map(|address| (address, provider_for_address(images, address)));
-    }
-    let wanted = version_name(source, version_index(source, index));
-    let mut queue = alloc::vec![root];
-    let mut seen = alloc::vec![false; images.len()];
-    let mut weak = None;
-    let mut head = 0;
-    while head < queue.len() {
-        let object_id = queue[head];
-        head += 1;
-        if seen[object_id] {
-            continue;
-        }
-        seen[object_id] = true;
-        if let Some((address, strong)) = lookup_object_version(&images[object_id], name, wanted) {
-            if strong {
-                return Some((address, Some(images[object_id].id)));
-            }
-            weak = Some((address, Some(images[object_id].id)));
-        }
-        for needed in &images[object_id].needed {
-            let Some(needed) = str_at(&images[object_id], *needed) else {
-                continue;
-            };
-            if let Some(dep) = images
-                .iter()
-                .position(|image| image.soname == needed || image.name == needed)
-            {
-                queue.push(dep);
-            }
-        }
-    }
-    if let Some(value) = weak {
-        return Some(value);
-    }
-    None
-}
-
-pub(crate) fn resolve_in_namespace(
-    images: &[Image],
-    namespaces: &[crate::types::Namespace],
-    namespace_id: usize,
-    scope: SymbolScope,
-    name: &[u8],
-    caller: Option<usize>,
-) -> Option<u64> {
-    let mut scratch = LookupScratch::new();
-    resolve_in_namespace_scratch(
-        images,
-        namespaces,
-        namespace_id,
-        scope,
-        name,
-        caller,
-        &mut scratch,
-    )
-}
-
 pub(crate) fn resolve_in_namespace_scratch(
     images: &[Image],
     namespaces: &[crate::types::Namespace],
@@ -873,25 +785,8 @@ pub(crate) fn lookup_version_in_namespace_scratch(
             return weak;
         }
 
-        // Traditional ELF references do not encode a provider image. Their
-        // compatibility search is still explicit and remains confined to the
-        // current namespace; it must never fall through to every manager
-        // image as the former lookup_version_in fallback did.
-        let mut flat_weak = None;
-        for object in images
-            .iter()
-            .filter(|image| namespace.members.contains(&image.id))
-        {
-            if let Some((address, strong)) = lookup_object_version(object, name, wanted) {
-                if strong {
-                    return Some((address, Some(object.id)));
-                }
-                flat_weak = Some((address, Some(object.id)));
-            }
-        }
-        if flat_weak.is_some() {
-            return flat_weak;
-        }
+        // 严格两级语义(用户约束 2026-10-08):闭包内无此符号即解析失败,
+        // 不再做命名空间内的扁平兼容扫描(旧实现会漏到全部成员)。
         current = namespace.parent;
     }
     None
@@ -1069,43 +964,6 @@ mod tests {
         assert!(str_at(&image, 0).is_none());
     }
 
-    /// Verify resolve dispatches to global lookup when scope is Global.
-    #[test]
-    fn test_resolve_global_empty() {
-        let images: alloc::vec::Vec<Image> = alloc::vec::Vec::new();
-        assert!(resolve(&images, SymbolScope::Global, b"nonexistent", None).is_none());
-    }
-
-    /// Verify resolve dispatches to local lookup when scope is Local.
-    #[test]
-    fn test_resolve_local_empty() {
-        let images: alloc::vec::Vec<Image> = alloc::vec::Vec::new();
-        assert!(resolve(&images, SymbolScope::Local, b"nonexistent", Some(0)).is_none());
-    }
-}
-
-/// Resolve a TLS symbol to `(module_id, module_tls_offset, symbol_offset)`.
-/// The module ID feeds `R_X86_64_DTPMOD64` (and `__tls_get_addr`); the module
-/// offset feeds `R_X86_64_TPOFF64`.
-pub(crate) fn tls_location(images: &[Image], name: &[u8]) -> Option<(u64, i64, u64)> {
-    let mut weak = None;
-    for object in images {
-        for index in 0..count(object) {
-            let symbol = symbol_at(object, index)?;
-            if !exported(&symbol)
-                || symbol.info & 0x0f != STT_TLS
-                || !str_at(object, symbol.name as u64).map_or(false, |candidate| candidate == name)
-            {
-                continue;
-            }
-            let location = (object.id.as_u64(), object.tls_offset, symbol.value);
-            if symbol.info >> 4 == STB_GLOBAL {
-                return Some(location);
-            }
-            weak = Some(location);
-        }
-    }
-    weak
 }
 
 pub(crate) fn tls_location_in(
@@ -1115,8 +973,7 @@ pub(crate) fn tls_location_in(
 ) -> Option<(u64, i64, u64, Option<ImageId>)> {
     let root = source.id.as_usize();
     if root >= images.len() {
-        return tls_location(images, name)
-            .map(|(module, offset, value)| (module, offset, value, None));
+        return None;
     }
     let mut queue = alloc::vec![root];
     let mut seen = alloc::vec![false; images.len()];
@@ -1155,25 +1012,5 @@ pub(crate) fn tls_location_in(
             }
         }
     }
-    tls_location(images, name).map(|(module, offset, value)| (module, offset, value, None))
-}
-
-/// Unified symbol resolution dispatching on `SymbolScope`.
-///
-/// - `Global` — search the full link map (all loaded images).
-/// - `Local` — search only the caller image's dependency closure.  When
-///   `caller` is `None`, falls back to a global search.
-pub(crate) fn resolve(
-    images: &[Image],
-    scope: SymbolScope,
-    name: &[u8],
-    caller: Option<usize>,
-) -> Option<u64> {
-    match scope {
-        SymbolScope::Global => lookup(images, name),
-        SymbolScope::Local => match caller {
-            Some(index) => lookup_in(images, index, name),
-            None => lookup(images, name),
-        },
-    }
+    None
 }

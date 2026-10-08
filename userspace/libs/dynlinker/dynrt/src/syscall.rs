@@ -1006,10 +1006,13 @@ core::arch::global_asm!(
     ".global __libos_sigreturn",
     ".code64",
     "__libos_sigreturn:",
-    "    mov rax, 119", // SYS_SIGRETURN
+    // 存量修复:旧号 119 在 ABI 重编号后指向别的调用,handler 返回即
+    // 触发 ud2 → 进程静默 #UD 死亡。号取自 forma_abi 单一来源。
+    "    mov rax, {sigret}",
     "    syscall",
     "    ud2", // 不可达（内核已切走上下文）
     ".att_syntax prefix",
+    sigret = const forma_abi::SYS_SIGRETURN as u64,
 );
 
 extern "C" {
