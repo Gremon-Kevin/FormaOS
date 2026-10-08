@@ -197,9 +197,12 @@ class Vm {
     }
     const args = [
       '-machine', 'q35',
-      // 缩小 TCG JIT 缓冲(默认 1GiB 提交内存):宿主 C: 盘紧张时
-      // 页面文件放不下会导致 QEMU 启动失败。
-      '-accel', 'tcg,tb-size=256',
+      // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
+      // 虚拟机监控程序平台特性并重启);未启用或未设置时回退 TCG。
+      // 多个 -accel 按序尝试,前面失败自动落到下一个。
+      ...(process.env.FORMA_QEMU_ACCEL === 'whpx'
+        ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=256']
+        : ['-accel', 'tcg,tb-size=256']),
       // fputest/XSAVE 验证需要 AVX(qemu64 默认模型没有);内核运行时
       // 探测,对不支持的特性自动回退,对其它回归无影响。
       '-cpu', 'max',
