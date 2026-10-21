@@ -65,3 +65,12 @@ boot/_*.bin
 boot/flight*.bin
 boot/data.img
 boot/_serial_*.log
+
+# 2026-10-21 清理补丁:run_tests.js 无参时 require boot/tests/ 下全部 .js,
+# 下划线开头的取证脚本会混进全量跑 → 既删存量也挡增量。
+boot/tests/_*
+*.pcap
+boot/forma-boot/esp/NvVars
+
+# 本机会话配置
+.claude/
