@@ -6,14 +6,12 @@ extern crate dynrt;
 
 use dynrt as os;
 
-extern "C" {
-    fn dlopen(path: *const u8, flags: i32) -> *mut u8;
-    fn dlerror() -> *const u8;
-}
+// dl* 符号走 libc 声明层(2026-10-21 起不手抄 extern)。
+use libc::{dlerror, dlopen};
 
 #[no_mangle]
 pub extern "C" fn main() {
-    let handle = unsafe { dlopen(b"/System/bin/hello\0".as_ptr(), 0) };
+    let handle = unsafe { dlopen(b"/System/bin/hello\0".as_ptr() as *const libc::c_char, 0) };
     let error = unsafe { dlerror() };
     if handle.is_null() && !error.is_null() {
         os::write(1, b"[dynerror] invalid ELF: PASS\n");

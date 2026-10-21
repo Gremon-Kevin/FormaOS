@@ -17,7 +17,7 @@ module.exports = {
     vgaHas(g, '[symtest] hard_link(): PASS');
     vgaHas(g, '[symtest] hardlink readback: PASS');
     vgaHas(g, '[symtest] done');
-    vgaHas(g, '$');
+    vgaHas(g, '#');
     await vm.stop();
   },
 };

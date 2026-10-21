@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 static SEGV_CAUGHT: AtomicI32 = AtomicI32::new(0);
 
 // 信号返回蹦床由 libSystem 统一提供(sigaction/signal 自动安装
-// forma_sigrestorer);程序自带 restorer 的做法已废止(且旧桩硬编码
+// sigrestorer);程序自带 restorer 的做法已废止(且旧桩硬编码
 // 119 在 ABI 重编号后本就是坏的)。
 
 extern "C" fn on_sigsegv(_sig: i32) {

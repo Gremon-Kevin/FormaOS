@@ -10,7 +10,7 @@
 
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const BLOCK: usize = 4096;
 /// 槽数 8192 ≈ 33.5 MiB。此前 4096 槽在 ~500 块的工作集下撞槽频繁,
@@ -228,27 +228,31 @@ pub fn diag_ring_dump() {
 /// LBA 偏移:根卷 = 分区头;USB 盘 = MSC 分区基址(base_lba);
 /// AHCI 数据盘为整盘直读(0)。
 fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
-    let sectors = (buf.len() / 512) as u8;
+    // u16:128KiB 预读 = 256 扇区/命令(READ DMA EXT 是 LBA48,16 位计数)。
+    // USB MSC 数据阶段固定 4K 暂存页(xhci::usb_read 内部单命令),超 255
+    // 扇区直接失败——USB 路径从不发大读(预读对其旁路,单块回退)。
+    let sectors = (buf.len() / 512) as u16;
     let base = match store_kind(vol) {
-        Some(StoreKind::Root) => crate::ahci::root_partition_lba(),
-        Some(StoreKind::Usb) => crate::xhci::usb_base_lba(store_backend(vol).unwrap_or(0)),
+        Some(StoreKind::Root) => k_ahci_root_lba(),
+        Some(StoreKind::Usb) => k_usb_base_lba(store_backend(vol).unwrap_or(0)),
         _ => 0,
     };
     let lba = block * 8 + base;
     let ok = match store_kind(vol) {
         Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
             let d = store_backend(vol).unwrap_or(0);
-            if crate::virtio_blk::present() {
-                crate::virtio_blk::read_sectors(lba, sectors as u32, buf).is_ok()
+            if k_vblk_present() {
+                k_vblk_read(lba, sectors as u32, buf)
             } else {
-                crate::ahci::read_sectors(d, lba, sectors, buf).is_ok()
+                k_ahci_read(d, lba, sectors, buf)
             }
         }
         Some(StoreKind::Usb) => {
             // 设备未被驱动认领 = 不在位,快速失败
             let slot = store_backend(vol).unwrap_or(usize::MAX);
             slot != usize::MAX
-                && crate::xhci::usb_read(slot, lba, sectors, buf).is_ok()
+                && sectors <= 255
+                && k_usb_read(slot, lba, sectors as u8, buf)
         }
         None => false,
     };
@@ -260,26 +264,27 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
 
 /// 物理写(绕过缓存)。vol = 存储注册表统一盘号。LBA 偏移同 phys_read。
 fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
-    let sectors = (buf.len() / 512) as u8;
+    let sectors = (buf.len() / 512) as u16;
     let base = match store_kind(vol) {
-        Some(StoreKind::Root) => crate::ahci::root_partition_lba(),
-        Some(StoreKind::Usb) => crate::xhci::usb_base_lba(store_backend(vol).unwrap_or(0)),
+        Some(StoreKind::Root) => k_ahci_root_lba(),
+        Some(StoreKind::Usb) => k_usb_base_lba(store_backend(vol).unwrap_or(0)),
         _ => 0,
     };
     let lba = block * 8 + base;
     let ok = match store_kind(vol) {
         Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
             let d = store_backend(vol).unwrap_or(0);
-            if crate::virtio_blk::present() {
-                crate::virtio_blk::write_sectors(lba, sectors as u32, buf).is_ok()
+            if k_vblk_present() {
+                k_vblk_write(lba, sectors as u32, buf)
             } else {
-                crate::ahci::write_sectors(d, lba, sectors, buf).is_ok()
+                k_ahci_write(d, lba, sectors, buf)
             }
         }
         Some(StoreKind::Usb) => {
             let slot = store_backend(vol).unwrap_or(usize::MAX);
             slot != usize::MAX
-                && crate::xhci::usb_write(slot, lba, sectors, buf).is_ok()
+                && sectors <= 255
+                && k_usb_write(slot, lba, sectors as u8, buf)
         }
         None => false,
     };
@@ -290,7 +295,7 @@ fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
 }
 
 /// 物理 I/O 失败诊断:仅前 8 次打串口,防刷屏。
-fn phys_fail_diag(write: bool, block: u64, sectors: u8) {
+fn phys_fail_diag(write: bool, block: u64, sectors: u16) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     if n < 8 {
@@ -332,6 +337,100 @@ pub enum StoreKind {
     Root,
     Ahci,
     Usb,
+}
+
+// ---------------------------------------------------------------------------
+// kmod 驱动桥接（5 族硬件驱动已迁出内核镜像，经 kmod exports 调用；
+// 未装载/缺函数 = absent 语义：块读返回失败、容量 0、盘数 0）。
+// ---------------------------------------------------------------------------
+
+pub(crate) fn k_ahci_root_lba() -> u64 {
+    crate::kmod::ahci_ops().and_then(|o| o.root_partition_lba).map(|f| unsafe { f() }).unwrap_or(0)
+}
+pub(crate) fn k_ahci_disk_count() -> usize {
+    crate::kmod::ahci_ops().and_then(|o| o.disk_count).map(|f| unsafe { f() }).unwrap_or(0)
+}
+pub(crate) fn k_ahci_disk_sectors(disk: usize) -> u64 {
+    crate::kmod::ahci_ops().and_then(|o| o.disk_sectors).map(|f| unsafe { f(disk) }).unwrap_or(0)
+}
+pub(crate) fn k_ahci_read(disk: usize, lba: u64, sectors: u16, buf: &mut [u8]) -> bool {
+    match crate::kmod::ahci_ops().and_then(|o| o.read_sectors) {
+        Some(f) => unsafe { f(disk, lba, sectors, buf.as_mut_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_ahci_write(disk: usize, lba: u64, sectors: u16, buf: &[u8]) -> bool {
+    match crate::kmod::ahci_ops().and_then(|o| o.write_sectors) {
+        Some(f) => unsafe { f(disk, lba, sectors, buf.as_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_vblk_present() -> bool {
+    crate::kmod::vblk_ops().and_then(|o| o.present).map(|f| unsafe { f() } != 0).unwrap_or(false)
+}
+pub(crate) fn k_vblk_read(lba: u64, count: u32, buf: &mut [u8]) -> bool {
+    match crate::kmod::vblk_ops().and_then(|o| o.read_sectors) {
+        Some(f) => unsafe { f(lba, count, buf.as_mut_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_vblk_write(lba: u64, count: u32, buf: &[u8]) -> bool {
+    match crate::kmod::vblk_ops().and_then(|o| o.write_sectors) {
+        Some(f) => unsafe { f(lba, count, buf.as_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+/// 设备 FLUSH CACHE(virtio-blk 优先,AHCI 盘 0 兜底;0 = 成功)。
+/// 驱动缺席时视为成功(无缓存可清)。
+pub(crate) fn k_flush_cache() -> Result<(), ()> {
+    if k_vblk_present() {
+        match crate::kmod::vblk_ops().and_then(|o| o.flush_cache) {
+            Some(f) => if unsafe { f() } == 0 { Ok(()) } else { Err(()) },
+            None => Ok(()),
+        }
+    } else {
+        match crate::kmod::ahci_ops().and_then(|o| o.flush_cache) {
+            Some(f) => if unsafe { f(0) } == 0 { Ok(()) } else { Err(()) },
+            None => Ok(()),
+        }
+    }
+}
+pub(crate) fn k_usb_base_lba(slot: usize) -> u64 {
+    crate::kmod::usb_ops().and_then(|o| o.base_lba).map(|f| unsafe { f(slot) }).unwrap_or(0)
+}
+pub(crate) fn k_usb_sectors(slot: usize) -> u32 {
+    crate::kmod::usb_ops().and_then(|o| o.sectors).map(|f| unsafe { f(slot) }).unwrap_or(0)
+}
+pub(crate) fn k_usb_read(slot: usize, lba: u64, count: u8, buf: &mut [u8]) -> bool {
+    match crate::kmod::usb_ops().and_then(|o| o.read) {
+        Some(f) => unsafe { f(slot, lba, count, buf.as_mut_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_usb_write(slot: usize, lba: u64, count: u8, buf: &[u8]) -> bool {
+    match crate::kmod::usb_ops().and_then(|o| o.write) {
+        Some(f) => unsafe { f(slot, lba, count, buf.as_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+/// USB 盘是否已被驱动认领（未认领 = None）。
+pub(crate) fn k_usb_vol_id(slot: usize) -> Option<usize> {
+    match crate::kmod::usb_ops().and_then(|o| o.vol_id) {
+        Some(f) => match unsafe { f(slot) } {
+            u64::MAX => None,
+            v => Some(v as usize),
+        },
+        None => None,
+    }
+}
+pub(crate) fn k_usb_disk_count() -> usize {
+    crate::kmod::usb_ops().and_then(|o| o.disk_count).map(|f| unsafe { f() }).unwrap_or(0)
+}
+/// USB 盘卸载后清 registered 标志（reconcile 对账依赖）。
+pub(crate) fn k_usb_msc_clear_registered(slot: usize) {
+    if let Some(f) = crate::kmod::usb_ops().and_then(|o| o.msc_clear_registered) {
+        unsafe { f(slot) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -387,11 +486,11 @@ pub fn store_valid_data_vol(id: usize) -> bool {
     match store_kind(id) {
         Some(StoreKind::Ahci) => {
             let i = store_backend(id).unwrap_or(0);
-            i >= 1 && i < crate::ahci::disk_count()
+            i >= 1 && i < k_ahci_disk_count()
         }
         Some(StoreKind::Usb) => {
             let slot = store_backend(id).unwrap_or(usize::MAX);
-            crate::xhci::usb_vol_id(slot).is_some()
+            k_usb_vol_id(slot).is_some()
         }
         _ => false,
     }
@@ -400,14 +499,13 @@ pub fn store_valid_data_vol(id: usize) -> bool {
 /// 该卷可见的 512B 扇区数(USB 已扣分区基址)。
 pub fn store_sectors(id: usize) -> u64 {
     match store_kind(id) {
-        Some(StoreKind::Root) => crate::ahci::disk_sectors(0)
-            .unwrap_or(0)
-            .saturating_sub(crate::ahci::root_partition_lba()),
-        Some(StoreKind::Ahci) => crate::ahci::disk_sectors(store_backend(id).unwrap_or(0)).unwrap_or(0),
+        Some(StoreKind::Root) => k_ahci_disk_sectors(0)
+            .saturating_sub(k_ahci_root_lba()),
+        Some(StoreKind::Ahci) => k_ahci_disk_sectors(store_backend(id).unwrap_or(0)),
         Some(StoreKind::Usb) => {
             let slot = store_backend(id).unwrap_or(usize::MAX);
-            (crate::xhci::usb_sectors(slot) as u64)
-                .saturating_sub(crate::xhci::usb_base_lba(slot))
+            (k_usb_sectors(slot) as u64)
+                .saturating_sub(k_usb_base_lba(slot))
         }
         None => 0,
     }
@@ -418,7 +516,7 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
     // 枚举(configure_msc)动态登记。
     if STORE.lock().is_empty() {
         store_register(StoreKind::Root, 0);
-        for i in 1..crate::ahci::disk_count() {
+        for i in 1..k_ahci_disk_count() {
             store_register(StoreKind::Ahci, i);
         }
     }
@@ -517,18 +615,18 @@ fn volume_block_limit(vol: usize) -> u64 {
         Some(StoreKind::Usb) => {
             // USB 盘(内核 MSC 驱动):整盘扇区扣掉分区基址;未登记 = 0(不缓存)
             let slot = store_backend(vol).unwrap_or(usize::MAX);
-            (crate::xhci::usb_sectors(slot) as u64 - crate::xhci::usb_base_lba(slot)) * 512 / 4096
+            (k_usb_sectors(slot) as u64).saturating_sub(k_usb_base_lba(slot)) * 512 / 4096
         }
         Some(StoreKind::Root) => {
             // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
             // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
-            let secs = crate::ahci::disk_sectors(0).unwrap_or(0)
-                .saturating_sub(crate::ahci::root_partition_lba());
+            let secs = k_ahci_disk_sectors(0)
+                .saturating_sub(k_ahci_root_lba());
             let part_bytes = secs * 512;
             part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
         }
         Some(StoreKind::Ahci) => {
-            crate::ahci::disk_sectors(store_backend(vol).unwrap_or(0)).unwrap_or(0) * 512 / 4096
+            k_ahci_disk_sectors(store_backend(vol).unwrap_or(0)) * 512 / 4096
         }
         None => 0,
     };
@@ -542,6 +640,80 @@ fn volume_block_limit(vol: usize) -> u64 {
 }
 
 const MAX_VOLS: usize = 16;
+
+/// 脱靶预读窗口(4K 块数)。QEMU AHCI 每条命令的固定开销是毫秒级
+/// (陷阱进出 + 设备模型),此前脱靶一块 = 一条命令,冷顺序读(ELF/
+/// 字体骨架/redoxfs 树)被放大千倍——实测内核→init 12s、fixup 15s 的
+/// 主要成分。32 块 = 128KiB 单命令一次带回(READ DMA EXT 是 LBA48,
+/// 16 位计数上限 65535;QEMU 单命令 256 扇区实测可用)。USB MSC 数据
+/// 阶段落在驱动 4K 暂存页(见 xhci::usb_read),预读会溢出——USB
+/// 路径单块回退,不参与预读。
+const PREFETCH_BLOCKS: usize = 32;
+
+/// read_at 脱靶路径的预读暂存。只在 CACHE 锁内取用(锁序 CACHE →
+/// SCRATCH,单写者语义,无第二处使用),128KiB 静态零页,免逐次堆分配。
+static PREFETCH_SCRATCH: SpinLock<[u8; PREFETCH_BLOCKS * BLOCK]> =
+    SpinLock::new([0u8; PREFETCH_BLOCKS * BLOCK]);
+
+/// 预读命令面包屑预算(串口刷屏闸)。装载期冷读约 30-40 笔,运行期
+/// 每命令一行用于归因固定事务开销;用尽即静默。
+static BLKC_TRACE_BUDGET: AtomicUsize = AtomicUsize::new(40);
+
+fn trace_prefetch(vol: usize, block: u64, want: u64, ms: u64) {
+    let budget = BLKC_TRACE_BUDGET.load(Ordering::Relaxed);
+    if budget == 0 {
+        return;
+    }
+    BLKC_TRACE_BUDGET.fetch_sub(1, Ordering::Relaxed);
+    crate::idt::serial_line("[blkc] pref");
+    crate::idt::serial_hex_line(" vol=", vol as u64);
+    crate::idt::serial_hex_line(" blk=", block);
+    crate::idt::serial_hex_line(" want=", want);
+    crate::idt::serial_hex_line(" ms=", ms);
+}
+
+/// 脱靶填充:一次物理读把 `number..number+want` 连续块带回,目标块经
+/// `out` 返回,其余填进各自槽位。规则:①目标块槽不在此处写——调用方
+/// 稍后自行插回,防止兄弟块撞同槽把目标顶掉;②脏槽一律跳过(预读不
+/// 触发回写放大);③同号已缓存跳过;④干净异号槽直接替换(直映射逐出,
+/// 与常规路径同语义)。预读只读不改写,写穿/快照 CoW 语义不受影响。
+fn read_fill_readahead(c: &mut Cache, vol: usize, number: u64, out: &mut [u8; BLOCK]) -> bool {
+    if matches!(store_kind(vol), Some(StoreKind::Usb) | None) {
+        return phys_read(vol, number, out);
+    }
+    let avail = volume_block_limit(vol).saturating_sub(number);
+    let want = (PREFETCH_BLOCKS as u64).min(avail.max(1));
+    if want <= 1 {
+        return phys_read(vol, number, out);
+    }
+    let t0 = crate::time::now_ns();
+    let mut scratch = PREFETCH_SCRATCH.lock();
+    let len = want as usize * BLOCK;
+    if !phys_read(vol, number, &mut scratch[..len]) {
+        return phys_read(vol, number, out);
+    }
+    trace_prefetch(vol, number, want, (crate::time::now_ns().saturating_sub(t0)) / 1_000_000);
+    out.copy_from_slice(&scratch[..BLOCK]);
+    let req_slot = slot_of(vol, number);
+    for k in 1..want as usize {
+        let nb = number + k as u64;
+        let s = slot_of(vol, nb);
+        if s == req_slot {
+            continue;
+        }
+        let skip = match c.slots[s].as_ref() {
+            Some(e) => (e.vol as usize == vol && e.number == nb) || e.dirty,
+            None => false,
+        };
+        if skip {
+            continue;
+        }
+        let mut data = [0u8; BLOCK];
+        data.copy_from_slice(&scratch[k * BLOCK..(k + 1) * BLOCK]);
+        c.slots[s] = Some(Entry { vol: vol as u8, number: nb, data, dirty: false, dseq: 0 });
+    }
+    true
+}
 
 /// 读(块号 = 分区相对 4K 块;buf 长度须为 4K 倍数)。
 pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
@@ -581,7 +753,7 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
                     }
                 }
                 let mut data = [0u8; BLOCK];
-                if !phys_read(vol, number, &mut data) {
+                if !read_fill_readahead(&mut c, vol, number, &mut data) {
                     return Err(());
                 }
                 diag_ring_push(number, &data);
@@ -767,11 +939,7 @@ pub fn flush() -> Result<(), ()> {
     let mut c = CACHE.lock();
     writeback_locked(&mut c, true)?;
     drop(c);
-    if crate::virtio_blk::present() {
-        crate::virtio_blk::flush_cache()
-    } else {
-        crate::ahci::flush_cache(0)
-    }
+    k_flush_cache()
 }
 
 /// 快照创建(强制 flush 后注册)。返回快照 id。
@@ -871,9 +1039,5 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
     writeback_locked(&mut c, true)?;
     drop(c);
     // 回滚落盘后清设备写缓存,保证 restore 对后续读/重启可见。
-    if crate::virtio_blk::present() {
-        crate::virtio_blk::flush_cache()
-    } else {
-        crate::ahci::flush_cache(0)
-    }
+    k_flush_cache()
 }

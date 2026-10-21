@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
-libsystem-sys = { path = "../../libs/libsystem/sys", package = "libsystem-sys" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
 smoltcp = { version = "0.14", default-features = false, features = [
     "medium-ethernet",
     "proto-ipv4",

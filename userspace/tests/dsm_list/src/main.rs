@@ -6,18 +6,17 @@
 // 直接调 sys_dsm_devlist(351) 枚举内核设备表并打印
 // （name / class / state / kind），供串口验证 DSM 骨架。
 use libc;
+// put_str 统一来自 libsystem::util(2026-10-21 去重)。
+use libsystem::util::put_str;
 
 fn dsm_devlist(buf: u64, max: u32) -> i64 {
-    unsafe { libsystem::forma_api::forma_devlist(buf as *mut u8, max as usize) }
+    unsafe { libsystem::api::devlist(buf as *mut u8, max as usize) }
 }
 
 const DEV_NAME_LEN: usize = 24;
 const DEV_REC_SIZE: usize = 44; // name[24] + class u32 + state u32 + kernel u32 + active u32 + slot u32
 const MAX_DEVICES: usize = 16;
 
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
 fn put_name(name: &[u8]) {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let _ = unsafe { libc::write(1 as i32, (&name[..end]).as_ptr() as *const libc::c_void, (&name[..end]).len() as usize) };

@@ -42,4 +42,35 @@ impl Inode {
     pub fn is_dir(&self) -> bool {
         self.kind == InodeKind::Directory
     }
+
+    /// 合成目录节点（fat32/exfat 等不带真实 inode 元数据的 FS 用）。
+    /// 2026-10-21 统一精简：此前 fat32_fs/exfat_fs 各手抄一份 dir_inode。
+    pub fn dir_default() -> Inode {
+        Inode {
+            ino: 0,
+            kind: InodeKind::Directory,
+            size: 0,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+            ctime: 0,
+            mtime: 0,
+        }
+    }
+
+    /// 合成文件节点（size 已知、其余元数据不承载的 FS 用）。
+    pub fn file_default(size: u64) -> Inode {
+        Inode {
+            ino: 0,
+            kind: InodeKind::File,
+            size,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            ctime: 0,
+            mtime: 0,
+        }
+    }
 }

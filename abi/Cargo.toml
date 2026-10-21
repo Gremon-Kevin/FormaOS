@@ -1,9 +1,9 @@
 [package]
-name = "forma-abi"
+name = "abi"
 version = "0.1.0"
 edition = "2021"
 description = "FormaOS syscall ABI: the single source of syscall numbers"
 
 [lib]
-name = "forma_abi"
+name = "abi"
 path = "src/lib.rs"

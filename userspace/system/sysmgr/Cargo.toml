@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
+abi = { path = "../../../abi" }
 [[bin]]
 name = "sysmgr"
 path = "src/main.rs"

@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 dynrt = { path = "../../libs/dynlinker/dynrt" }
+libc = { path = "../../libs/libc" }
 
 [[bin]]
 name = "dynerror"

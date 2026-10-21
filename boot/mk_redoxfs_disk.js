@@ -322,7 +322,7 @@ function buildRoot(root, cli) {
         fs.writeFileSync(output, substitute(entry.content));
         fs.chmodSync(output, mode(entry.mode, 0o644));
     }
-    for (const sectionName of ['programs', 'tools', 'libraries']) {
+    for (const sectionName of ['programs', 'tools', 'libraries', 'kmods', 'user_drivers']) {
         const section = CONFIG[sectionName];
         if (!section) continue;
         for (const entry of section.list || []) {
@@ -338,7 +338,10 @@ function buildRoot(root, cli) {
             // Keep every uutils command as a regular file in the image. The
             // multicall binary dispatches from argv[0], so no filesystem alias
             // or host-side symlink support is required.
-            putFile(root, destination, input, mode(section.mode, sectionName === 'libraries' ? 0o644 : 0o755));
+            // kmod 是裸二进制页（零重定位 ET_EXEC），永不带执行语义运行，
+            // 统一 0644（libraries 同理）。
+            const defaultMode = (sectionName === 'libraries' || sectionName === 'kmods') ? 0o644 : 0o755;
+            putFile(root, destination, input, mode(section.mode, defaultMode));
         }
     }
     for (const copy of CONFIG.directory_copies || []) {
@@ -347,6 +350,64 @@ function buildRoot(root, cli) {
         const output = path.join(root, ...copy.target_path.split('/').filter(Boolean));
         fs.cpSync(input, output, { recursive: true });
     }
+}
+
+// FormaOS 权限清单:Windows 宿主文件系统无法表达执行位与属主,镜像
+// 内 DAC 元数据由 redoxfs-ar 按 FORMA_PERMFIX_MANIFEST 清单落盘。
+// 规则与 userspace/system/init 的 fixup_image_permissions 严格一致
+// (sudo/su setuid、用户家目录 0700+属主、/State/temp sticky);init
+// 侧保留 stat-first 校验兜底——清单漏项首启仍会被修,只是付单笔事务。
+// 效果:首启 chmod/chown 同步写事务归零(2026-10-10 启动耗时治理)。
+function writePermfixManifest(root) {
+    const lines = [];
+    const add = (p, mode, uid = 0, gid = 0) =>
+        lines.push(`${p.replace(/^\//, '')}\t${mode.toString(8)}\t${uid}\t${gid}`);
+    const walkFiles = (dir, fileMode, special = {}) => {
+        try {
+            for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+                if (e.isFile()) add(`${dir}/${e.name}`, special[e.name] ?? fileMode);
+            }
+        } catch { /* 目录不存在(镜像配置变化)时无操作 */ }
+    };
+    const setuid = { sudo: 0o4755, su: 0o4755 };
+    walkFiles('/System/bin', 0o755, setuid);
+    // 用户态驱动可执行（usbdrv 等经 service.conf 以绝对路径启动）；
+    // .kmod 是数据文件（装载器读页映射），恒 0644。
+    walkFiles('/System/drivers/user', 0o755);
+    walkFiles('/System/drivers/kernel', 0o644);
+    walkFiles('/Apps/system/coreutils', 0o755, setuid);
+    walkFiles('/System/lib', 0o644);
+    walkFiles('/Config/system', 0o644);
+    // 账号敏感文件 0400 与 fixup_image_permissions 同规(漏项会在
+    // 标记烘焙后永不修复——清单必须全量)。
+    walkFiles('/Config/accounts', 0o644, { shadow: 0o400, gshadow: 0o400 });
+    add('/Users/user1', 0o700, 1000, 1000);
+    add('/Users/root', 0o700);
+    add('/State/temp', 0o1777);
+    const file = path.join(TEMP, 'permfix-manifest');
+    fs.writeFileSync(file, lines.join('\n') + '\n');
+    console.log(`redoxfs-image: permfix manifest (${lines.length} entries) -> ${file}`);
+    return file;
+}
+
+// TEMP 卫生:每次打包漏一个 ~200MB 的 .redoxfs-image-<pid> 目录
+// (rootfs.redox + staging root),历史上从不清理(2026-10-10 实测已积
+// 8 个 ≈1.6GB)。两个动作:
+//   1. exit 钩子兜底:无论 fail() 抛出还是正常结束,本 pid 的 TEMP 必删
+//   2. 开头清扫:>1h 的陈旧残留(崩溃/强杀遗留);不碰新目录以防并发打包
+function sweepStaleTempDirs() {
+    try {
+        for (const name of fs.readdirSync(BOOT)) {
+            if (!name.startsWith('.redoxfs-image-')) continue;
+            try {
+                const dir = path.join(BOOT, name);
+                if (fs.statSync(dir).mtimeMs < Date.now() - 3600e3) {
+                    fs.rmSync(dir, { recursive: true, force: true });
+                    console.log(`redoxfs-image: swept stale ${name}`);
+                }
+            } catch { /* 单目录清扫失败不阻断打包 */ }
+        }
+    } catch { /* BOOT 不可读时无操作 */ }
 }
 
 function main() {
@@ -359,11 +420,20 @@ function main() {
     }
 
     fs.rmSync(TEMP, { recursive: true, force: true });
+    sweepStaleTempDirs();
     const root = path.join(TEMP, 'root');
     const partition = path.join(TEMP, 'rootfs.redox');
     fs.mkdirSync(root, { recursive: true });
     buildRoot(root, cli);
     writeSystemCache(root);
+    // 必须在 run(ar, ...) 之前设置:redoxfs-ar 启动时读取该环境变量。
+    process.env.FORMA_PERMFIX_MANIFEST = writePermfixManifest(root);
+    // 打包期烘焙 .permfix 标记(与清单同源生成):dev 流程每次重建
+    // disk.img,运行期标记永远不落盘,fixup 每启都付全量 stat 扫描
+    // (2026-10-16 实测 ~6s)。标记在清单已覆盖 fixup 全量语义后烘焙,
+    // 首启 fixup 单 stat 命中即返回。
+    fs.mkdirSync(path.join(root, 'State'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'State/.permfix'), 'ok');
 
     const ar = resolveHostTool('redoxfs-ar', 'REDOXFS_AR')
         || vendoredArchiver();
@@ -387,6 +457,8 @@ function main() {
     writeGpt(fd, DISK_BYTES / SECTOR, ROOT_LBA, partitionBytes / SECTOR);
     fs.closeSync(fd);
     console.log(`==> RedoxFS root written at LBA ${ROOT_LBA} (GPT): ${output}`);
+    // 成功路径也要回收 TEMP(历史每轮成功打包漏 ~200MB,见 sweepStaleTempDirs 注释)。
+    fs.rmSync(TEMP, { recursive: true, force: true });
 }
 
 // ---- GPT(保护 MBR + 主头 + 分区项 + 备份头)----------------------------

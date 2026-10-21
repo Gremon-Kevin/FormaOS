@@ -142,11 +142,9 @@ fn read_line() -> String {
     out
 }
 
-fn now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-}
+// now_ms 统一来自 libsystem::util(2026-10-21 去重:此前与 init/sysmgr
+// 各自手抄同一实现)。
+use libsystem::util::now_ms;
 
 fn main() {
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
@@ -156,7 +154,7 @@ fn main() {
     let passwd = match std::fs::read_to_string("/Config/accounts/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /Config/accounts/passwd"); exit(1); } };
 
     // ===== 控制台 pty 接入：open slave → dup2 到 0/1/2 =====
-    // 路径来自 sysmgr 传参（argv[1]，services.conf 配置），缺省 /dev/pts/0。
+    // 路径来自 sysmgr 传参（argv[1]，service.conf 配置），缺省 /dev/pts/0。
     let mut pts_path = [0u8; 64];
     let mut pts_len = 0usize;
     if let Some(arg1) = std::env::args().nth(1) {

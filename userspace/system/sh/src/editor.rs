@@ -5,17 +5,14 @@
 use crate::io;
 use crate::history;
 use crate::utils;
+// now_ms 统一来自 libsystem::util(2026-10-21 去重:此前与 init/sysmgr/
+// login 各自手抄同一实现)。
+use libsystem::util::now_ms;
 
 pub const MAX_LEN: usize = 512;
 
 /// ESC 序列后续字节的截止窗口(毫秒):超时视为孤立 ESC 键。
 const ESC_DEADLINE_MS: u64 = 50;
-
-fn now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-}
 
 /// 读一个字节。deadline=None 时无限等待;Some(t) 到期返回 None。
 /// n<0 = 暂无数据(pty 非阻塞),睡 2ms 重试;n==0 = EOF。

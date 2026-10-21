@@ -264,7 +264,7 @@ pub fn unmount(name: &str) -> Result<(), crate::filesystem::FsError> {
     // 永不再登记(曾致占位卷卸载后 USB 盘在 /Volumes 永久失踪,卷名空间
     // 也错位)
     if let Some(slot) = crate::blkcache::store_usb_slot(disk) {
-        crate::xhci::msc_clear_registered(slot);
+        crate::blkcache::k_usb_msc_clear_registered(slot);
     }
     Ok(())
 }
@@ -328,7 +328,7 @@ pub fn vol_name(disk: usize) -> Option<String> {
 /// 格式化数据盘。kind:b'x'=exFAT,其余=FAT32。仅 root;要求盘未挂载。
 pub fn mkfs_kind(disk: usize, kind: u8) -> Result<(), crate::filesystem::FsError> {
     use crate::filesystem::FsError;
-    if disk == 0 || disk >= crate::ahci::disk_count() {
+    if disk == 0 || disk >= crate::blkcache::k_ahci_disk_count() {
         return Err(FsError::InvalidArg);
     }
     {
@@ -346,7 +346,7 @@ pub fn mkfs_kind(disk: usize, kind: u8) -> Result<(), crate::filesystem::FsError
 
 /// boot 自动挂载:枚举根盘之外的 AHCI 盘,能挂的入表。
 pub fn automount() {
-    let count = crate::ahci::disk_count();
+    let count = crate::blkcache::k_ahci_disk_count();
     for disk in 1..count {
         match mount(disk) {
             Ok(()) => {
@@ -450,8 +450,8 @@ pub fn register_pending(disk: usize) {
 
 /// USB MSC 盘识别(devmgr 周期对账调用)。只登记 Pending,不真正挂载。
 pub fn automount_usb() {
-    for i in 0..crate::xhci::usb_disk_count() {
-        if let Some(vol_id) = crate::xhci::usb_vol_id(i) {
+    for i in 0..crate::blkcache::k_usb_disk_count() {
+        if let Some(vol_id) = crate::blkcache::k_usb_vol_id(i) {
             register_pending(vol_id);
         }
     }

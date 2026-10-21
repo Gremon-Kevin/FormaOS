@@ -6,6 +6,7 @@ build = "build.rs"
 
 [dependencies]
 dynrt = { path = "../../libs/dynlinker/dynrt" }
+libc = { path = "../../libs/libc" }
 
 [[bin]]
 name = "dynlargeimage"

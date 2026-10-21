@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "aslrprobe"
 version = "0.1.0"
 dependencies = [
@@ -16,6 +20,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bitflags"
+version = "1.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -25,10 +35,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "cjkout"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
 
 [[package]]
 name = "const-oid"
@@ -93,8 +117,39 @@ dependencies = [
 name = "dactest"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
  "libc",
+]
+
+[[package]]
+name = "defmt"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2953bfe4f93bbd20cc71198842756f77d161884c99ebbabc41d80231ded88d1"
+dependencies = [
+ "bitflags",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
@@ -118,7 +173,7 @@ dependencies = [
 name = "devmgr"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
  "libc",
  "libsystem-sys",
 ]
@@ -162,6 +217,7 @@ name = "dynerror"
 version = "0.1.0"
 dependencies = [
  "dynrt",
+ "libc",
 ]
 
 [[package]]
@@ -169,6 +225,7 @@ name = "dynlarge"
 version = "0.1.0"
 dependencies = [
  "dynrt",
+ "libc",
 ]
 
 [[package]]
@@ -183,7 +240,7 @@ dependencies = [
 name = "dynprobe"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
 ]
 
 [[package]]
@@ -191,13 +248,14 @@ name = "dynprog"
 version = "0.1.0"
 dependencies = [
  "dynrt",
+ "libc",
 ]
 
 [[package]]
 name = "dynrt"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
 ]
 
 [[package]]
@@ -232,6 +290,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "enosys"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "exfattest"
 version = "0.1.0"
 dependencies = [
@@ -251,10 +316,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "forma-abi"
-version = "0.1.0"
 
 [[package]]
 name = "fpstress"
@@ -288,6 +349,25 @@ checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
 dependencies = [
  "typenum",
  "version_check",
+]
+
+[[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
+name = "heapless"
+version = "0.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -333,7 +413,7 @@ dependencies = [
 name = "killtest"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
  "libc",
 ]
 
@@ -348,6 +428,9 @@ version = "0.1.0"
 [[package]]
 name = "libioq"
 version = "0.1.0"
+dependencies = [
+ "libsystem-sys",
+]
 
 [[package]]
 name = "libsystem-sys"
@@ -355,6 +438,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "libtty"
+version = "0.1.0"
 
 [[package]]
 name = "lockstress"
@@ -365,6 +452,37 @@ dependencies = [
 
 [[package]]
 name = "login"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
+
+[[package]]
+name = "netstack"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+ "smoltcp",
+]
+
+[[package]]
+name = "netstd"
+version = "0.1.0"
+
+[[package]]
+name = "nettcp"
+version = "0.1.0"
+
+[[package]]
+name = "nettest"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -423,8 +541,8 @@ dependencies = [
 name = "ptytest"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
  "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -565,6 +683,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "smoltcp"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
+dependencies = [
+ "bitflags",
+ "byteorder",
+ "cfg-if",
+ "defmt",
+ "heapless",
+ "managed",
+]
+
+[[package]]
 name = "spawntest"
 version = "0.1.0"
 dependencies = [
@@ -589,10 +721,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
 name = "stdhello"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libsystem-sys",
 ]
 
 [[package]]
@@ -653,9 +792,29 @@ dependencies = [
 name = "sysmgr"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
  "libc",
  "libsystem-sys",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -671,6 +830,14 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libsystem-sys",
+ "libtty",
+]
+
+[[package]]
+name = "twolevel"
+version = "0.1.0"
+dependencies = [
+ "dynrt",
 ]
 
 [[package]]
@@ -689,7 +856,7 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 name = "usbdrv"
 version = "0.1.0"
 dependencies = [
- "forma-abi",
+ "abi",
  "libc",
  "libsystem-sys",
 ]

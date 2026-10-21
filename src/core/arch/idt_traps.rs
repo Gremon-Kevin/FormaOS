@@ -389,7 +389,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             }) {
                 crate::vmm::CowResult::Resolved => return, // fault resolved, retry
                 crate::vmm::CowResult::Failed => serial_line("[#PF] COW unresolved"),
-                crate::vmm::CowResult::NotCow => {} // normal: not a COW page
+                crate::vmm::CowResult::NotCow => {}
             }
         }
     }
@@ -552,6 +552,201 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             let re = crate::vmm::user_page_entries(&pd, rip_page);
             let rs = alloc::format!("[#PF]  rip page={:016x} pte={:016x}", rip_page, re[3]);
             crate::idt::serial_line(&rs);
+            // 取证(2026-10-10 第二版):崩溃时刻 rip 页物理内容。不走 translate()
+            // ——上一版两次相邻 walk 之间页表被活体改写(用户虚指 0x7180fe2d6000
+            // 被当物理帧),translate 的 phys_win 写带保留位 PTE → RSVD #PF → 在
+            // handler 内二次崩溃。这里直接用 walk-1 已读到的 pte 取物理帧,
+            // 并对帧值做 <4GB 防护(超界即打印原样跳过,绝不 phys_win)。
+            if re[3] & 1 != 0 {
+                let rphys = re[3] & 0x000f_ffff_ffff_f000u64;
+                serial_hex_line("[#PF]  ripmem frame=", rphys);
+                serial_hex_line("[#PF]  ripmem refs=", crate::pmm::get_refcount(rphys) as u64);
+                if rphys < 0x1_0000_0000u64 {
+                    // 页内偏移。曾误写 `f.rip & !0xf`(保留高位)→ phys_win 把
+                    // 用户虚址当物理地址 → RSVD #PF 在 handler 内二次崩溃。
+                    let row0 = f.rip & 0xfffu64;
+                    for row in 0..4u64 {
+                        let bytes = unsafe { crate::vmm::under_kern_pd(|| {
+                            let base = crate::vmm::phys_win(rphys + row0 + row * 16) as *const u8;
+                            let mut b = [0u8; 16];
+                            for k in 0..16 {
+                                b[k] = *base.add(k)
+                            }
+                            b
+                        }) };
+                        let mut s = alloc::format!("[#PF]  ripmem {:016x}  ", rip_page + row0 + row * 16);
+                        for k in 0..16 {
+                            s.push_str(&alloc::format!("{:02x} ", bytes[k]));
+                        }
+                        s.push(' ');
+                        for k in 0..16 {
+                            let c = bytes[k];
+                            s.push(if (32..127).contains(&c) { c as char } else { '.' });
+                        }
+                        crate::idt::serial_line(&s);
+                    }
+                } else {
+                    crate::idt::serial_line("[#PF]  ripmem SKIPPED (frame >= 4GB)");
+                }
+            }
+        }
+        // 取证(2026-10-10 第二版):用户栈回溯。崩溃点 0x2160a 是文件指令
+        // 中间 → 控制流如何进入 outline_impl 只能靠栈上的返回地址链回答。
+        // (InterruptFrame 无 GPR;rustc x86-interrupt 序言压寄存器顺序不保
+        // 证,不做帧下探,只读用户栈。)栈页可能不可映射——逐项防护。
+        {
+            serial_hex_line("[#PF] rsp=", f.rsp);
+            serial_hex_line("[#PF] rflags=", f.rflags);
+            let sp_page = f.rsp & !0xfffu64;
+            let se = crate::vmm::user_page_entries(&pd, sp_page);
+            if se[3] & 1 != 0 && (se[3] & 0x000f_ffff_ffff_f000u64) < 0x1_0000_0000u64 {
+                let sphys = (se[3] & 0x000f_ffff_ffff_f000u64) | (f.rsp & 0xfffu64);
+                // 不跨页:栈指针贴近页尾时截断,避免 phys_win 越界页。
+                let nslots = (((0x1000u64 - (f.rsp & 0xfffu64)) / 8) as usize).min(16);
+                for i in 0..nslots {
+                    let v = unsafe { crate::vmm::under_kern_pd(|| {
+                        let p = crate::vmm::phys_win(sphys + (i as u64) * 8) as *const u64;
+                        *p
+                    }) };
+                    let hint = if (0x7180_0000_0000u64..0x7190_0000_0000u64).contains(&v) {
+                        " <== user code ptr"
+                    } else {
+                        ""
+                    };
+                    crate::idt::serial_line(&alloc::format!("[#PF]  stack[{:2}] {:016x}{}", i, v, hint));
+                }
+            } else {
+                crate::idt::serial_line("[#PF]  stack unreadable");
+            }
+        }
+        // 取证(2026-10-10 第二版):故障进程全页表树扫描,三类异常一次现形:
+        //   GARBAGE      —— present 表项的帧值 ≥4GB(用户虚指被当物理帧,活体腐败)
+        //   UNACCOUNTED  —— USER 叶 PTE 已映射但 PMM refs==0(映射没记账;下一次
+        //                   任何路径 dec/free 即偷帧 → 文本页/页表页被回收复用)
+        //   DUP          —— 同一物理帧被两个以上 USER 叶 PTE 引用(帧双重映射)
+        // 表级帧全程 <4GB 防护:垃圾表即打印并弃该子树,绝不让 phys_win 碰保留位。
+        {
+            const AM: u64 = 0x000f_ffff_ffff_f000u64;
+            const LIM: u64 = 0x1_0000_0000u64;
+            crate::idt::serial_line("[#PF] tree scan begin");
+            let p4 = pd.phys as u64;
+            let mut user_leaves = 0u64;
+            let mut cow = 0u64;
+            let mut shm = 0u64;
+            let mut kshared = 0u64;
+            let mut ledger: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new(); // (frame, va)
+            let p4_ok = p4 < LIM;
+            if p4_ok {
+                unsafe {
+                    crate::vmm::under_kern_pd(|| {
+                        // 表页引用协议(pmm::alloc_table_frame):活表页 refs 恒 1。
+                        // refs≠1 的表页 = 被错 free/被偷/被复用的活体指纹。
+                        let r0 = crate::pmm::get_refcount(p4);
+                        if r0 != 1 {
+                            crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS pml4 table={:x} refs={} (expect 1)", p4, r0));
+                        }
+                        let t4 = crate::vmm::phys_win(p4) as *const u64;
+                        for i4 in 0..512u64 {
+                            let e4 = *t4.add(i4 as usize) & AM;
+                            if e4 == 0 || e4 >= LIM { continue; }
+                            // 内核半区 PML4[256..512) 混有启动静态表(refs==0 合法)
+                            // 与 premap 分配表(refs==1),不检;用户半区必查。
+                            if i4 < 256 {
+                                let r4 = crate::pmm::get_refcount(e4);
+                                if r4 != 1 {
+                                    crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS lvl4[{}] table={:x} refs={} (expect 1)", i4, e4, r4));
+                                }
+                            }
+                            let t3 = crate::vmm::phys_win(e4) as *const u64;
+                            for i3 in 0..512u64 {
+                                let e3 = *t3.add(i3 as usize);
+                                if e3 & 1 == 0 { continue; }
+                                let f3 = e3 & AM;
+                                if e3 & 0x80 != 0 {
+                                    continue; // HUGE(内核 identity)
+                                }
+                                if f3 == 0 || f3 >= LIM {
+                                    crate::idt::serial_line(&alloc::format!("[#PF]  GARBAGE lvl3 va={:016x} entry={:016x} table={:016x}", (i4 << 39) | (i3 << 30), e3, e4));
+                                    continue;
+                                }
+                                // 只查 USER 且非 KSHARED 的自有表页(静态嫁接表 refs==0 合法)。
+                                if e3 & 4 != 0 && e3 & 0x400 == 0 {
+                                    let r3 = crate::pmm::get_refcount(f3);
+                                    if r3 != 1 {
+                                        crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS lvl3 va={:016x} table={:x} refs={} (expect 1)", (i4 << 39) | (i3 << 30), f3, r3));
+                                    }
+                                }
+                                let t2 = crate::vmm::phys_win(f3) as *const u64;
+                                for i2 in 0..512u64 {
+                                    let e2 = *t2.add(i2 as usize);
+                                    if e2 & 1 == 0 { continue; }
+                                    let f2 = e2 & AM;
+                                    if e2 & 0x80 != 0 {
+                                        if e2 & 0x800 != 0 {
+                                            shm += 1;
+                                        }
+                                        // 取证:USER huge-SHM 叶(窗口/控制台缓冲)。
+                                        // clone_subtree 对 huge 叶逐字复制不 inc
+                                        // → 子进程 teardown dec 会偷引用 → 区域
+                                        // 销毁 dec 借用引用后 refs==0 静默 free。
+                                        // 抽查头/中/尾构成帧 refcount,0=已被盗。
+                                        if e2 & 4 != 0 && e2 & 0x800 != 0 && e2 & 0x400 == 0 {
+                                            let base = e2 & AM;
+                                            if base != 0 && base + 0x1ff * 0x1000 < LIM {
+                                                let r0 = crate::pmm::get_refcount(base);
+                                                let rm = crate::pmm::get_refcount(base + 0x100 * 0x1000);
+                                                let rl = crate::pmm::get_refcount(base + 0x1ff * 0x1000);
+                                                crate::idt::serial_line(&alloc::format!(
+                                                    "[#PF]  HUGESHM va={:016x} pde={:016x} refs[0/mid/last]={}/{}/{}",
+                                                    (i4 << 39) | (i3 << 30) | (i2 << 21), e2, r0, rm, rl
+                                                ));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if f2 == 0 || f2 >= LIM {
+                                        crate::idt::serial_line(&alloc::format!("[#PF]  GARBAGE lvl2 va={:016x} entry={:016x} table={:016x}", (i4 << 39) | (i3 << 30) | (i2 << 21), e2, f3));
+                                        continue;
+                                    }
+                                    if e2 & 4 != 0 && e2 & 0x400 == 0 {
+                                        let r2 = crate::pmm::get_refcount(f2);
+                                        if r2 != 1 {
+                                            crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS lvl2 va={:016x} table={:x} refs={} (expect 1)", (i4 << 39) | (i3 << 30) | (i2 << 21), f2, r2));
+                                        }
+                                    }
+                                    let t1 = crate::vmm::phys_win(f2) as *const u64;
+                                    for i1 in 0..512u64 {
+                                        let e1 = *t1.add(i1 as usize);
+                                        if e1 & 1 == 0 || e1 & 4 == 0 { continue; }
+                                        let va = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
+                                        let fr = e1 & AM;
+                                        if e1 & 0x200 != 0 { cow += 1; }
+                                        if e1 & 0x800 != 0 { shm += 1; }
+                                        if e1 & 0x400 != 0 { kshared += 1; }
+                                        if fr >= LIM {
+                                            crate::idt::serial_line(&alloc::format!("[#PF]  GARBAGE leaf va={:016x} pte={:016x} table={:016x}", va, e1, f2));
+                                            continue;
+                                        }
+                                        user_leaves += 1;
+                                        if let Some((_, first_va)) = ledger.iter().find(|(f0, _)| *f0 == fr) {
+                                            crate::idt::serial_line(&alloc::format!("[#PF]  DUP frame={:x} va1={:016x} va2={:016x}", fr, first_va, va));
+                                        } else {
+                                            ledger.push((fr, va));
+                                        }
+                                        if crate::pmm::get_refcount(fr) == 0 {
+                                            crate::idt::serial_line(&alloc::format!("[#PF]  UNACCOUNTED va={:016x} frame={:x} pte={:016x}", va, fr, e1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            crate::idt::serial_line(&alloc::format!("[#PF] tree scan end: user_leaves={} cow={} shm={} kshared={} distinct={}", user_leaves, cow, shm, kshared, ledger.len()));
+            if !p4_ok {
+                serial_hex_line("[#PF]  tree scan skipped, pd phys out of range: ", p4);
+            }
         }
         // Dump the nearest present page after cr2: the faulting slice backs
         // onto a libsystem mmap block (header + payload), so its bytes reveal
@@ -565,7 +760,9 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                 let ee = crate::vmm::user_page_entries(&pd, va);
                 if ee[3] & 1 == 0 { continue; }
                 done = true;
-                if let Some(phys) = crate::vmm::translate(&pd, va) {
+                // 直接用 walk 已读的 pte,不走 translate(垃圾帧防护,同 ripmem)。
+                let phys = ee[3] & 0x000f_ffff_ffff_f000u64;
+                if phys < 0x1_0000_0000u64 {
                     for row in 0..10u64 {
                         let bytes = unsafe { crate::vmm::under_kern_pd(|| {
                             let base = crate::vmm::phys_win(phys + row * 16) as *const u8;
@@ -596,6 +793,16 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         {
             let procs = crate::process::table_locked();
             if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
+                serial_hex_line("[#PF] pid=", pid as u64);
+                // 取证(2026-10-10):故障进程身份(name/exe)——vma 列表无 exe
+                // 映射反常,须先确认崩溃者是谁(tty/sh/cjkout#2/exec 中间态)。
+                {
+                    let n = proc.name_len as usize;
+                    let m = n.min(proc.name.len());
+                    let nm = core::str::from_utf8(&proc.name[..m]).unwrap_or("?");
+                    crate::idt::serial_line(&alloc::format!("[#PF] name={}", nm));
+                    crate::idt::serial_line(&alloc::format!("[#PF] exe={}", proc.exe));
+                }
                 serial_hex_line("[#PF] vma count=", proc.vmas.len() as u64);
                 unsafe {
                     serial_init();
@@ -609,7 +816,12 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                         serial_str(" kind=");
                         serial_byte(if v.kind == crate::vmm::VmaKind::Stack { b'S' } else { b'M' });
                         if v.shared {
-                            serial_str(if v.shm != 0 { " shm" } else { " fsh" });
+                            if v.shm != 0 {
+                                serial_str(" shm=");
+                                serial_hex(v.shm);
+                            } else {
+                                serial_str(" fsh");
+                            }
                         }
                         if v.contains(cr2) {
                             serial_str(" <==CR2");

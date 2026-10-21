@@ -474,6 +474,45 @@ pub(crate) fn nearest_symbol(object: &Image, address: u64) -> Option<(&[u8], u64
     result
 }
 
+/// 镜像的 verdef 列表是否声明了名为 `wanted` 的版本。无版本标记的导出
+/// (versym=1 全局)仅当提供方声明了所请求版本时,才按"默认版本导出"
+/// 参与匹配;镜像根本不提供该版本时,版本化请求必须失败(严格 dyld 语义)。
+fn verdef_declares(object: &Image, wanted: &[u8]) -> bool {
+    if object.verdef == 0 {
+        return false;
+    }
+    let mut at = object.verdef;
+    for _ in 0..object.verdefnum.min(256) {
+        if !object.contains(at, mem::size_of::<Verdef>() as u64) {
+            return false;
+        }
+        let definition = match read_pod::<Verdef>(object, at) {
+            Some(definition) => definition,
+            None => return false,
+        };
+        let aux = at.checked_add(definition.aux as u64);
+        if let Some(aux) = aux {
+            if object.contains(aux, mem::size_of::<Verdaux>() as u64) {
+                if let Some(entry) = read_pod::<Verdaux>(object, aux) {
+                    if let Some(name) = str_at(object, entry.name as u64) {
+                        if name == wanted {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if definition.next == 0 {
+            break;
+        }
+        match at.checked_add(definition.next as u64) {
+            Some(next) => at = next,
+            None => return false,
+        }
+    }
+    false
+}
+
 fn matching_address(
     object: &Image,
     index: usize,
@@ -487,9 +526,17 @@ fn matching_address(
         return None;
     }
     if let Some(wanted) = wanted {
-        let version = version_name(object, version_index(object, index));
-        if version.map_or(true, |version| version != wanted) {
-            return None;
+        let veridx = version_index(object, index);
+        match version_name(object, veridx) {
+            Some(version) => {
+                if version != wanted {
+                    return None;
+                }
+            }
+            None if veridx == 1 && verdef_declares(object, wanted) => {
+                // 全局(无版本)导出 + 提供方声明了该版本:按默认版本匹配。
+            }
+            None => return None,
         }
     }
     object
@@ -762,13 +809,18 @@ pub(crate) fn lookup_version_in_namespace(
 /// The loader's NON-ABI exports (its own `main`, runtime internals) must
 /// never leak into the namespace: libsystem's upward `main` callback would
 /// bind to the loader's main and re-enter the loader itself. Only
-/// `__dynlinker_*` symbols are served from the runtime image.
+/// `__dynlinker_*` symbols are served from the runtime image — plus
+/// `__tls_get_addr`(2026-10-21 补):TLS general-dynamic 模型由编译器直呼
+/// 此名(非前缀族),与 dyld 的 __tlv_bootstrap 同属 loader 魔术符号。
+/// 严格门控(a836d11)遗漏了它:libdynprobe/libtlsprobe 等含 TLS 库的
+/// JUMP_SLOT 全部 "symbol unresolved: __tls_get_addr"(QEMU 实证
+/// closure/relro 超时根因)。实现唯一源=dynlinker/src/tls.rs:203。
 fn is_runtime_image(image: &Image) -> bool {
     image.name == b"<dynlinker>"
 }
 
 fn runtime_symbol_visible(name: &[u8]) -> bool {
-    name.starts_with(b"__dynlinker_")
+    name.starts_with(b"__dynlinker_") || name == b"__tls_get_addr"
 }
 
 /// The main executable heads every library's lookup scope (ELF global-scope

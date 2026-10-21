@@ -7,22 +7,14 @@
 
 use std::io::Write;
 
-extern "C" {
-    fn __errno_location() -> *mut i32;
-    fn socketpair(domain: i32, type_: i32, protocol: i32, sv: *mut i32) -> i32;
-    fn fork() -> i32;
-    fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
-    fn waitpid(pid: i32, status: *mut i32, flags: i32) -> i32;
-    fn close(fd: i32) -> i32;
-    fn _exit(code: i32) -> !;
-}
-
+// 全部符号走 libc 声明层(2026-10-21 起不手抄 extern;errno 定位唯一符号
+// __errno_location)。
 const AF_UNIX: i32 = libc::AF_UNIX;
 const SOCK_SEQPACKET: i32 = libc::SOCK_SEQPACKET;
 const SOCK_CLOEXEC: i32 = libc::SOCK_CLOEXEC;
 
 fn errno() -> i32 {
-    unsafe { *__errno_location() }
+    unsafe { *libc::__errno_location() }
 }
 
 fn main() {
@@ -30,7 +22,7 @@ fn main() {
     unsafe {
         // 1. socketpair（std spawn 的 exec 错误握手通道，经 FormaOS 适配器）
         let mut sv = [-1i32; 2];
-        let rc = socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.as_mut_ptr());
+        let rc = libc::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv.as_mut_ptr());
         println!("1 socketpair rc={} errno={}", rc, errno());
         if rc != 0 {
             return;
@@ -47,15 +39,16 @@ fn main() {
 
         // 3. fork + 子进程 execve 不存在文件（父进程直接 wait，验证
         //    fork/execve 内核链路本身，不经 std）
-        let pid = fork();
+        let pid = libc::fork();
         if pid == 0 {
             let path = b"/no/such/file\0";
-            let argv: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];
-            execve(path.as_ptr(), argv.as_ptr(), argv.as_ptr());
-            _exit(127);
+            let argv: [*const libc::c_char; 2] =
+                [path.as_ptr() as *const libc::c_char, core::ptr::null()];
+            libc::execve(path.as_ptr() as *const libc::c_char, argv.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
         }
         let mut st = 0i32;
-        let wr = waitpid(pid as i32, &mut st, 0);
+        let wr = libc::waitpid(pid, &mut st, 0);
         println!("3b fork+exec-missing waitpid rc={} status={:#x} errno={}", wr, st, errno());
     }
 

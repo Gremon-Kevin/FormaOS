@@ -1,45 +1,42 @@
-// boot/tests/boottime.js — 启动各阶段耗时测量:25ms 轮询串口,给每行打时间戳。
-const { Vm, sleep } = require('../testlib');
+// boot/tests/boottime.js — 启动墙钟耗时测量(2026-10-14 方法论定稿)。
+//
+// testlib vm.start() 默认 authenticate=true——boot+登录+waitPrompt 全发生在
+// start() 内,t0 在 start() 之后会把行戳塌缩。可信墙钟法:
+//   1. authenticate:false → start() 仅拉起 QEMU(QMP 握手即返回);
+//   2. t0 = QEMU spawn 前;提示符墙钟真值 = waitScreen(VGA B8000 轮询,
+//      -vga std 下实时)判 'FormaOS login';
+//   3. 串口行序只作参考(串口 file: 后端 CRT 缓冲 ~4KB,行戳偏晚),
+//      阶段真值以 guest 侧单调钟面包屑为准([init]/[sysmgr] t=、
+//      [dynlk] ms=、[font] io/parse ms、[BOOT] timing 等)。
+const { Vm, sleep, waitScreen } = require('../testlib');
 const fs = require('fs');
 
 module.exports = {
   name: 'boottime',
-  desc: '启动阶段耗时测量(串口行级时间戳)',
+  desc: '启动墙钟耗时(到 login 提示符)+ 串口面包屑全量转储',
   async run() {
-    const vm = new Vm({ reuse: false });
-    await vm.start();
     const t0 = Date.now();
-    let seen = 0;
-    const lines = [];
-    let buf = '';
-    const deadline = t0 + 120000;
-    let done = false;
-    while (!done && Date.now() < deadline) {
-      await sleep(25);
-      const s = vm.serial();
-      if (s.length > seen) {
-        buf += s.slice(seen);
-        seen = s.length;
-        let idx;
-        while ((idx = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, idx).replace(/\r/g, '');
-          buf = buf.slice(idx + 1);
-          lines.push({ t: Date.now() - t0, line });
-          if (line.includes('FormaOS login')) done = true;
-        }
-      }
+    const vm = new Vm({ reuse: false, authenticate: false });
+    await vm.start();
+    console.log(`[boottime] QMP start: ${Date.now() - t0}ms`);
+
+    // 到提示符为止:VGA 轮询(waitScreen 用 pmemsave B8000,实时)。
+    await waitScreen(vm, 'FormaOS login', 240000);
+    const tPrompt = Date.now() - t0;
+    console.log(`[boottime] QEMU spawn -> login prompt (wall): ${tPrompt}ms`);
+
+    // 串口落盘 + 全量转储(行序 + guest 侧 ms 面包屑)。
+    await sleep(1000);
+    const serial = vm.serial();
+    try {
+      fs.writeFileSync('D:/formasrc/boot/_boottime_serial.log', serial);
+      console.log('[boottime] serial -> boot/_boottime_serial.log');
+    } catch (e) {
+      console.log(`[boottime] serial dump failed: ${e.message}`);
     }
-    // 登录进 shell,量到提示符为止(可选:注入 root 登录)
-    for (const l of lines) {
-      console.log(`[${String(l.t).padStart(6)}ms] ${l.line}`);
-    }
-    // 冻结抓飞行记录器(AHCI 门铃自旋计数 trace(22) 等)
-    try { fs.unlinkSync('D:/formasrc/boot/flight_boottime.bin'); } catch {}
-    vm.sock.write(JSON.stringify({
-      execute: 'pmemsave',
-      arguments: { val: 0xce91000, size: 0x800000, filename: 'D:/formasrc/boot/flight_boottime.bin' },
-    }) + '\n');
-    await sleep(2000);
+    console.log('--- serial (full) ---');
+    console.log(serial);
     await vm.stop();
+    console.log(`[boottime] done: prompt wall=${tPrompt}ms`);
   },
 };

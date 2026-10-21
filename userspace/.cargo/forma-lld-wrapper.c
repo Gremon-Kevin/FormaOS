@@ -1,22 +1,185 @@
 #include <windows.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 // LLD wrapper for FormaOS userspace linking.
 // Invokes rust-lld in GNU flavor, translating -Wl, arguments.
+//
+// rust-lld 解析顺序（历史教训：曾只走 `rustc --print sysroot` 的 PATH
+// shim——uutils/shadow 源码树里的 rust-toolchain.toml(channel="stable")
+// 把 shim 解析到 stable-x86_64-pc-windows-msvc，其 rustlib 下没有
+// x86_64-pc-windows-gnu/bin/rust-lld.exe，CreateProcessW 静默失败，
+// 表现为无任何 stderr 输出的退出码 127）：
+//   1. RUSTC 环境变量：cargo→rustc→linker 全链继承，build.js 显式设置，
+//      指向真正构建本次产物的工具链；不受 cwd 的 rust-toolchain.toml 影响。
+//   2. PATH 上的 `rustc --print sysroot`（手动链接兜底）：shim 依次尊重
+//      RUSTUP_TOOLCHAIN 环境变量（rustup-run 上下文正确）→ cwd 上的
+//      rust-toolchain.toml → rustup 默认。
+//   3. 解析 %RUSTUP_HOME%/~\.rustup\settings.toml 的 default_toolchain：
+//      确定性兜底，不受 cwd / shim 任何解析顺序影响。
+// 每个候选都必须实际存在 rust-lld.exe；全失败时把尝试过的路径打到
+// stderr，绝不再静默 127。
+
+static int try_lld(wchar_t *out, size_t cap, const wchar_t *sysroot) {
+    if (swprintf(out, cap,
+                 L"%ls\\lib\\rustlib\\x86_64-pc-windows-gnu\\bin\\rust-lld.exe",
+                 sysroot) <= 0) {
+        return 0;
+    }
+    DWORD attr = GetFileAttributesW(out);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// 从 rustc.exe 的完整路径推 sysroot（去掉文件名与末尾的 bin 一层）。
+// 兼容 / 与 \ 两种分隔符；不是 .../<toolchain>/bin/rustc.exe 布局则拒绝。
+static int sysroot_from_rustc(wchar_t *sysroot, size_t cap, const wchar_t *rustc) {
+    if (wcslen(rustc) >= cap) return 0;
+    wcscpy(sysroot, rustc);
+    wchar_t *p1 = wcsrchr(sysroot, L'\\');
+    wchar_t *p2 = wcsrchr(sysroot, L'/');
+    wchar_t *p = (p2 > p1) ? p2 : p1;
+    if (p == NULL) return 0;
+    *p = 0; // 去掉 rustc.exe
+    p1 = wcsrchr(sysroot, L'\\');
+    p2 = wcsrchr(sysroot, L'/');
+    p = (p2 > p1) ? p2 : p1;
+    if (p == NULL) return 0;
+    if (_wcsicmp(p + 1, L"bin") != 0) return 0;
+    *p = 0; // 去掉 bin
+    return 1;
+}
+
+// 3) rustup settings.toml 的 default_toolchain（确定性，不受 cwd/
+//    shim 解析顺序影响）。
+static int find_rust_lld_rustup_default(wchar_t *out, size_t cap) {
+    const char *rup = getenv("RUSTUP_HOME");
+    char settings[MAX_PATH * 2];
+    char tcdir[MAX_PATH * 2];
+    if (rup && *rup) {
+        _snprintf(settings, sizeof(settings), "%s\\settings.toml", rup);
+        _snprintf(tcdir, sizeof(tcdir), "%s\\toolchains", rup);
+    } else {
+        const char *home = getenv("USERPROFILE");
+        if (home == NULL || *home == 0) return 0;
+        _snprintf(settings, sizeof(settings), "%s\\.rustup\\settings.toml", home);
+        _snprintf(tcdir, sizeof(tcdir), "%s\\.rustup\\toolchains", home);
+    }
+    FILE *f = fopen(settings, "r");
+    if (f == NULL) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        const char *key = strstr(line, "default_toolchain");
+        if (key == NULL) continue;
+        const char *q1 = strchr(key, '"');
+        const char *q2 = (q1 != NULL) ? strchr(q1 + 1, '"') : NULL;
+        if (q1 == NULL || q2 == NULL || q2 <= q1 + 1) continue;
+        size_t n = (size_t)(q2 - q1 - 1);
+        if (n >= 256) n = 255;
+        char name[256];
+        memcpy(name, q1 + 1, n);
+        name[n] = 0;
+        char sysroot_a[MAX_PATH * 2];
+        _snprintf(sysroot_a, sizeof(sysroot_a), "%s\\%s", tcdir, name);
+        wchar_t wsysroot[MAX_PATH * 2];
+        if (MultiByteToWideChar(CP_UTF8, 0, sysroot_a, -1, wsysroot,
+                                (int)(sizeof(wsysroot) / sizeof(wsysroot[0]) - 1))
+            && try_lld(out, cap, wsysroot)) {
+            found = 1;
+        }
+        break; // 只看第一个 default_toolchain
+    }
+    fclose(f);
+    return found;
+}
+
+static int find_rust_lld(wchar_t *out, size_t cap) {
+    // 1) RUSTC 环境变量（cargo/rustc 链路里的首选）。
+    const char *rustc_env = getenv("RUSTC");
+    if (rustc_env && *rustc_env) {
+        wchar_t wrustc[4096], sysroot[4096];
+        if (MultiByteToWideChar(CP_UTF8, 0, rustc_env, -1, wrustc, 4095)
+            && sysroot_from_rustc(sysroot, 4096, wrustc)
+            && try_lld(out, cap, sysroot)) {
+            return 1;
+        }
+    }
+
+    // 2) PATH rustc 兜底（手动链接场景；shim 解析顺序：RUSTUP_TOOLCHAIN
+    //    环境变量 → cwd 的 rust-toolchain.toml → rustup 默认）。
+    FILE *pp = _popen("rustc --print sysroot 2>nul", "r");
+    if (pp == NULL) {
+        fwprintf(stderr, L"forma-lld-wrapper: _popen failed (GetLastError=%lu)\n",
+                 GetLastError());
+    } else {
+        char sysroot_a[4096];
+        size_t n = fread(sysroot_a, 1, sizeof(sysroot_a) - 1, pp);
+        _pclose(pp);
+        while (n > 0 && (sysroot_a[n - 1] == '\n' || sysroot_a[n - 1] == '\r'
+                         || sysroot_a[n - 1] == ' ')) {
+            sysroot_a[--n] = 0;
+        }
+        sysroot_a[n] = 0;
+        if (n > 0) {
+            wchar_t wsysroot[4096];
+            if (MultiByteToWideChar(CP_UTF8, 0, sysroot_a, -1, wsysroot, 4095)
+                && try_lld(out, cap, wsysroot)) {
+                return 1;
+            }
+            fwprintf(stderr,
+                     L"forma-lld-wrapper: sysroot '%hs' has no rust-lld.exe for "
+                     L"x86_64-pc-windows-gnu\n", sysroot_a);
+        } else {
+            fwprintf(stderr,
+                     L"forma-lld-wrapper: `rustc --print sysroot` produced no "
+                     L"output\n");
+        }
+    }
+
+    // 3) rustup 默认工具链（settings.toml；确定性兜底）。
+    if (find_rust_lld_rustup_default(out, cap)) {
+        return 1;
+    }
+
+    if (rustc_env && *rustc_env) {
+        fwprintf(stderr,
+                 L"forma-lld-wrapper: RUSTC='%hs' did not resolve a usable "
+                 L"rust-lld either\n", rustc_env);
+    }
+    return 0;
+}
+
+// 带边界检查的追加，防超长命令行写爆 cmd 缓冲（CreateProcessW 上限
+// 32767 字符；uu_* 多目标产物可能逼近）。
+static int append_w(wchar_t *buf, size_t *len, size_t cap, const wchar_t *s) {
+    size_t n = wcslen(s);
+    if (*len + n + 2 >= cap) return 0;
+    wmemcpy(buf + *len, s, n);
+    *len += n;
+    buf[*len] = 0;
+    return 1;
+}
+
 int wmain(int argc, wchar_t **argv) {
-    static const wchar_t linker[] =
-        L"C:\\Users\\Kevin Greenall\\.rustup\\toolchains\\stable-x86_64-pc-windows-gnu\\lib\\rustlib\\x86_64-pc-windows-gnu\\bin\\rust-lld.exe";
+    wchar_t linker[8192];
+    if (!find_rust_lld(linker, 8192)) {
+        fwprintf(stderr, L"forma-lld-wrapper: cannot locate rust-lld.exe\n");
+        return 127;
+    }
 
     size_t cap = 32768;
     wchar_t *cmd = calloc(cap, sizeof(wchar_t));
     if (cmd == NULL) {
         return 127;
     }
-
-    wcscat(cmd, L"\"");
-    wcscat(cmd, linker);
-    wcscat(cmd, L"\" -flavor gnu --unresolved-symbols=ignore-all");
+    size_t len = 0;
+    if (!append_w(cmd, &len, cap, L"\"") || !append_w(cmd, &len, cap, linker)
+        || !append_w(cmd, &len, cap, L"\" -flavor gnu --unresolved-symbols=ignore-all")) {
+        fwprintf(stderr, L"forma-lld-wrapper: linker command line too long\n");
+        free(cmd);
+        return 127;
+    }
 
     // lld 禁止 -shared 与 -pie 同用：cdylib（-shared）继承全局
     // RUSTFLAGS 的 -pie 时需丢弃 -pie。
@@ -64,23 +227,30 @@ int wmain(int argc, wchar_t **argv) {
                 continue; // 产出 libsystem.so 自身：不链接自己
             }
             if (!libc_emitted) {
-                wcscat(cmd, L" \"-lsystem\"");
+                if (!append_w(cmd, &len, cap, L" \"-lsystem\"")) goto too_long;
                 libc_emitted = 1;
             }
             continue;
         }
         if (wcscmp(argv[i], L"-Wl,-z,origin") == 0) {
-            wcscat(cmd, L" -z origin");
+            if (!append_w(cmd, &len, cap, L" -z origin")) goto too_long;
             continue;
         }
         if (wcsncmp(argv[i], L"-Wl,-rpath,", 11) == 0) {
-            wcscat(cmd, L" -rpath ");
-            wcscat(cmd, argv[i] + 11);
+            if (!append_w(cmd, &len, cap, L" -rpath ")
+                || !append_w(cmd, &len, cap, argv[i] + 11)) goto too_long;
             continue;
         }
-        wcscat(cmd, L" \"");
-        wcscat(cmd, argv[i]);
-        wcscat(cmd, L"\"");
+        if (!append_w(cmd, &len, cap, L" \"")
+            || !append_w(cmd, &len, cap, argv[i])
+            || !append_w(cmd, &len, cap, L"\"")) {
+            goto too_long;
+        }
+        continue;
+    too_long:
+        fwprintf(stderr, L"forma-lld-wrapper: linker command line too long\n");
+        free(cmd);
+        return 127;
     }
 
     STARTUPINFOW si;
@@ -92,6 +262,9 @@ int wmain(int argc, wchar_t **argv) {
     BOOL ok = CreateProcessW(linker, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
     free(cmd);
     if (!ok) {
+        fwprintf(stderr,
+                 L"forma-lld-wrapper: CreateProcessW failed for '%ls' "
+                 L"(GetLastError=%lu)\n", linker, GetLastError());
         return 127;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);

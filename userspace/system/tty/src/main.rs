@@ -15,8 +15,8 @@
 //
 // P1 单线程轮询：poll(master, POLLIN) 非阻塞检查输出，kbdout 轮询输入。
 
-mod libtty;
-
+// 行规程统一来自 libs/libtty（2026-10-21 精简：内嵌分叉副本删除，
+// RawByte/CR→LF/tab 直通语义已合并回上游唯一源）。
 use libc;
 
 const TIOCSPTLCK: u64 = 0x40045431;
@@ -47,18 +47,18 @@ fn sync_line_state(mfd: u32, st: &mut libtty::LineState) {
 // ===== Forma 特有 syscall(经 libc 声明; libc.so 实现与内核直通) =====
 
 fn dsm_lookup(name: &[u8]) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
+    unsafe { libsystem::api::dsm_lookup(name.as_ptr() as *const libc::c_char) }
 }
 fn dsm_attach(shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
+    unsafe { libsystem::api::dsm_attach(shm) }
 }
 fn sys_pty_alloc(path: &mut [u8]) -> i32 {
     // flags=1：控制台分配（槽位 0，双 tty 防呆 EBUSY）
-    unsafe { libsystem::forma_api::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 1) }
+    unsafe { libsystem::api::pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 1) }
 }
 fn sys_pty_query(buf: &mut [u8]) -> i32 {
     // flags=0：枚举全部槽位（每槽 20B）
-    unsafe { libsystem::forma_api::forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
+    unsafe { libsystem::api::pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
 }
 
 // ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
@@ -120,15 +120,14 @@ fn exit(code: i64) -> ! {
 
 // ===== 输出：ONLCR 变换后写串口 =====
 
-/// 渲染到 GPU framebuffer（内核 text console，经 forma_console_write）。
-fn gpu_write(data: &[u8]) {
-    unsafe { libsystem::forma_api::forma_console_write(data.as_ptr(), data.len()) };
-}
-
 /// 串口 + GPU 双写。
+/// GPU 面:字体渲染/字形 LRU/宽字符判定全在用户态(libsystem fbconsole
+/// UCR,懒接管;返回 0 = 渲染器未就绪,此时由内核 Terminus 维护
+/// console 经 fd1 兜底渲染,不双绘)。
+/// 串口面:fd1=Stdout 经内核 print! 镜像串口(接管后内核不再写 GPU),
+/// boot log 同时继续捕获全量输出。
 fn out_serial_gpu(data: &[u8]) {
-    // fd1=Stdout 经内核 print! 已同时镜像到串口与 GPU framebuffer，
-    // 无需再调 gpu_write（否则 GPU 面每字节写两遍）。
+    unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
     let _ = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
 }
 
@@ -177,6 +176,14 @@ fn echo_write(op: libtty::EchoOp) {
 fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
+    // 启动归因遥测:main 进入时刻(墙内单调钟)。
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let ms = (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000;
+        let _ = out.write_all(format!("[tty] main t={ms}ms\n").as_bytes());
+        let _ = out.flush();
+    }
 
     // 1. 等待 kbdout（keybdmgr 可能晚于本服务就绪）
     let mut ready = false;
@@ -232,6 +239,31 @@ fn main() {
         let _ = writeln!(out, "[tty] unlock failed rc={}", rc);
         let _ = out.flush();
     }
+
+    // 3.4 一次性预热 CJK 字体并**立即激活**统一渲染器:骨架读盘
+    //     (表目录 + cmap/hmtx,~1.7MB/16.4MB)+ 按字形 pread(~213B/
+    //     字形)+ LRU 光栅化(TCG 下秒级;旧 fontdue 全量解析 10~13
+    //     分钟的冻结已在 2026-10-10 根除)。
+    //     激活 = 单入口单出口收敛(2026-10-10 用户拍板,对标 Linux/mac
+    //     终端):登录提示符的第一字节(纯 ASCII)起,拉丁/CJK 全部经
+    //     本进程 UCR 同一条 UTF-8 解码 → 网格 → 字形管线 → framebuffer,
+    //     串口镜像照旧走 fd1;不再等"首条非 ASCII 字节"才切换渲染器。
+    //     预热/激活期间线程 Running、runtime_ticks 照常推进,init 看门狗
+    //     不误杀;font.rs trace 有串口面包屑。激活失败(字体缺失/无 fb/
+    //     归属被占)回退内核 Terminus 维护 console,行为与旧版一致。
+    let _ = out.write_all(b"[tty] warming CJK font (one-time)...\n");
+    let _ = out.flush();
+    if unsafe { libsystem::api::font_warm() } == 1 {
+        let _ = out.write_all(b"[tty] CJK font ready\n");
+        if unsafe { libsystem::api::console_activate() } == 1 {
+            let _ = out.write_all(b"[tty] unified console active (Latin+CJK single path)\n");
+        } else {
+            let _ = out.write_all(b"[tty] console activate failed, Terminus fallback\n");
+        }
+    } else {
+        let _ = out.write_all(b"[tty] CJK font unavailable, Terminus fallback\n");
+    }
+    let _ = out.flush();
 
     // 3.5 降权：tty 专用 uid（v1 单用户模型，见 docs tty-design §9 P3）。
     //     初始化（kbdout + console pty）已完成，后续仅用已打开 fd，

@@ -4,6 +4,11 @@
 //!
 //! libsystem-sys 首先是标准 Rust std crate：其符号是对 std 的补充
 //! （对标 macOS libSystem 私有符号），供用户态 std 程序链接。
+//!
+//! Forma target 用 -Zbuild-std 从源码构建 std,该 crate 声明 no_std
+//! 仅意味着不隐式链接 prebuilt std —— Forma 用户态 build graph
+//! (build.js/x86_64-forma-dynamic) 下 libsystem-sys 与 std 同图编译。
+#![no_std]
 
 // ---------------------------------------------------------------------------
 // _start — 可执行程序入口（静态纳入每个 std 可执行文件）。
@@ -39,89 +44,153 @@ pub unsafe extern "C" fn _start() -> () {
 static FORCE_START: unsafe extern "C" fn() -> () = _start;
 
 
-pub mod forma_api {
+pub mod api {
     use libc::{c_char, c_int, c_long, c_uint, size_t, ssize_t};
 
     extern "C" {
-        pub fn forma_getenv(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t;
+        pub fn getenv_raw(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t;
         pub fn system_write(enable: c_int) -> c_int;
         pub fn tty_col() -> c_int;
         pub fn poweroff() -> !;
-        pub fn forma_dsm_lookup(name: *const c_char) -> c_long;
-        pub fn forma_dsm_attach(shm: u64) -> c_long;
-        pub fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
-        pub fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
-        pub fn forma_console_write(buf: *const u8, len: usize) -> isize;
-        pub fn forma_driver_register(name: *const c_char, class: c_uint) -> c_int;
-        pub fn forma_driver_heartbeat(slot: c_uint) -> c_int;
-        pub fn forma_driver_set_state(slot: c_uint, state: c_uint) -> c_int;        pub fn forma_devlist(buf: *mut u8, max: usize) -> i64;
-        pub fn forma_events(buf: *mut u8, max: usize) -> i64;
-        pub fn forma_hb_age(slot: c_uint) -> i64;
-        pub fn forma_shm_create(name: *const c_char, pages: u64) -> i64;
-        pub fn forma_svc_register(which: u64, shm: u64) -> i64;
-        pub fn forma_svc_query(which: u64) -> i64;
-        pub fn forma_getprocs(buf: *mut u8, len: usize) -> i64;
-        pub fn forma_schedstat(pid: c_int) -> u64;
-        pub fn forma_last_sched(pid: c_int) -> u64;
-        pub fn forma_boot_log_dump(buf: *mut u8, len: size_t) -> ssize_t;
-        pub fn forma_vol_mount(disk: c_uint) -> c_int;
-        pub fn forma_vol_umount(name: *const c_char) -> c_int;
-        pub fn forma_vol_scan() -> c_int;
-        pub fn forma_vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int;
-        pub fn forma_pointer_poll() -> c_int;
-        pub fn forma_udrv_hid_read(kind: *mut u32, buf: *mut u8) -> c_int;
-        pub fn forma_udrv_input_inject(kind: c_uint, ptr: *const u8, len: usize) -> c_int;
-        pub fn forma_udrv_dbg_print(buf: *const u8, len: c_uint) -> c_int;
-        pub fn forma_mkfs(disk: c_uint, kind: c_int) -> c_int;
-        pub fn forma_mmap(len: usize) -> i64;
-        pub fn forma_swapout() -> i32;        pub fn forma_port_create(rt_class: c_uint) -> i64;
-        pub fn forma_port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64;
-        pub fn forma_port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64;
-        pub fn forma_port_tryrecv(cap: i64, buf: *mut u8, buf_len: usize) -> i64;
-        pub fn forma_port_setopt(cap: i64, opt: c_uint) -> i64;
-        pub fn forma_port_accept(cap: i64, out_ptr: u64) -> i64;
-        pub fn forma_port_poll(cap: i64) -> i64;
-        pub fn forma_ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64;
-        pub fn forma_blk_flush() -> i64;
-        pub fn forma_snap_create() -> i64;
-        pub fn forma_snap_list(buf: *mut u8, max: usize) -> i64;
-        pub fn forma_snap_restore(id: u64) -> i64;
-        pub fn forma_snap_delete(id: u64) -> i64;
-        pub fn forma_sig_create(init: c_uint) -> i64;
-        pub fn forma_sig_post(cap: i64) -> i64;
-        pub fn forma_sig_trywait(cap: i64) -> i64;
-        pub fn forma_ipc_shm_create(size: usize) -> i64;
-        pub fn forma_ipc_shm_map(cap: i64) -> i64;
-        pub fn forma_ipc_shm_unmap(cap: i64) -> i64;
-        pub fn forma_ipc_shm_get_attrs(cap: i64, out: *mut u8) -> i64;
-        pub fn forma_ipc_shm_create_ex(size: usize, attrs: c_uint) -> i64;
-        pub fn forma_ipc_shm_attrs_ex(cap: i64, out: *mut u8) -> i64;
-        pub fn forma_ns_create(name: *const u8) -> i64;
-        pub fn forma_ns_register(ns: i64, port_cap: i64) -> i64;
-        pub fn forma_ns_lookup(name: *const u8, out_cap: *mut u32) -> i64;
-        pub fn forma_ns_list(buf: *mut u8, len: usize) -> i64;
-        pub fn forma_ns_unregister(ns_cap: i64) -> i64;
-        pub fn forma_ns_register_named(ns: i64, name: *const u8, port: i64) -> i64;
-        pub fn forma_ns_lookup_in(ns: i64, name: *const u8, out: *mut u32) -> i64;
-        pub fn forma_ns_watch(watch_cap: i64, ns_filter: u32) -> i32;
-        pub fn forma_ns_set_info(ns: i64, name: *const u8, kind: u32, meta: *const u8, meta_len: usize) -> i32;
-        pub fn forma_port_recv_timeout(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize, timeout_ms: u32) -> i64;
-        pub fn forma_shm_resize(shm_cap: i64, new_size: u64) -> i32;
-        pub fn forma_kstat(out: *mut u8) -> i32;
-        pub fn forma_proc_info(pid: u32, out: *mut u8) -> i32;
-        pub fn forma_proc_env(pid: u32, out: *mut u8, out_len: usize) -> i32;
-        pub fn forma_rtc_read(buf: *mut u8, buf_len: usize) -> i32;
-        pub fn forma_ns_list_ex(buf: *mut u8, buf_len: usize) -> i32;
-        pub fn forma_port_create_ex(rt_class: u32, flags: u32) -> i64;
-        pub fn forma_port_send_ex(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize, band: u32) -> i64;
-        pub fn forma_cap_close(cap: i64) -> i64;
-        pub fn forma_cap_clone(cap: i64) -> i64;
-        pub fn forma_cap_get_type(cap: i64) -> i64;
-        pub fn forma_cap_clone_rights(cap: i64, rights: c_uint) -> i64;
-        pub fn forma_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64;
-        pub fn forma_sigrestorer(addr: u64) -> c_int;
+        pub fn dsm_lookup(name: *const c_char) -> c_long;
+        pub fn dsm_attach(shm: u64) -> c_long;
+        pub fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
+        pub fn pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
+        pub fn console_write(buf: *const u8, len: usize) -> isize;
+        pub fn console_activate() -> isize;
+        pub fn fb_info(out: *mut u8, len: usize) -> c_int;
+        pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: *const u32) -> c_int;
+        pub fn fb_takeover() -> c_int;
+        pub fn fb_release() -> c_int;
+        pub fn font_warm() -> c_int;
+        pub fn driver_register(name: *const c_char, class: c_uint) -> c_int;
+        pub fn driver_heartbeat(slot: c_uint) -> c_int;
+        pub fn driver_set_state(slot: c_uint, state: c_uint) -> c_int;
+        pub fn devlist(buf: *mut u8, max: usize) -> i64;
+        pub fn events(buf: *mut u8, max: usize) -> i64;
+        pub fn hb_age(slot: c_uint) -> i64;
+        pub fn shm_create(name: *const c_char, pages: u64) -> i64;
+        pub fn svc_register(which: u64, shm: u64) -> i64;
+        pub fn svc_query(which: u64) -> i64;
+        pub fn getprocs(buf: *mut u8, len: usize) -> i64;
+        pub fn schedstat(pid: c_int) -> u64;
+        pub fn last_sched(pid: c_int) -> u64;
+        pub fn boot_log_dump(buf: *mut u8, len: size_t) -> ssize_t;
+        pub fn vol_mount(disk: c_uint) -> c_int;
+        pub fn vol_umount(name: *const c_char) -> c_int;
+        pub fn vol_scan() -> c_int;
+        pub fn vol_name(disk: c_uint, buf: *mut c_char, max: usize) -> c_int;
+        pub fn pointer_poll() -> c_int;
+        pub fn udrv_hid_read(kind: *mut u32, buf: *mut u8) -> c_int;
+        pub fn udrv_input_inject(kind: c_uint, ptr: *const u8, len: usize) -> c_int;
+        pub fn udrv_dbg_print(buf: *const u8, len: c_uint) -> c_int;
+        pub fn mkfs(disk: c_uint, kind: c_int) -> c_int;
+        // 2026-10-21: forma_mmap(len) 便捷声明已删(≡ POSIX mmap 匿名形态)。
+        pub fn swapout() -> i32;
+        pub fn port_create(rt_class: c_uint) -> i64;
+        pub fn port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64;
+        pub fn port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64;
+        pub fn port_tryrecv(cap: i64, buf: *mut u8, buf_len: usize) -> i64;
+        pub fn port_setopt(cap: i64, opt: c_uint) -> i64;
+        pub fn port_accept(cap: i64, out_ptr: u64) -> i64;
+        pub fn port_poll(cap: i64) -> i64;
+        pub fn ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64;
+        pub fn blk_flush() -> i64;
+        pub fn snap_create() -> i64;
+        pub fn snap_list(buf: *mut u8, max: usize) -> i64;
+        pub fn snap_restore(id: u64) -> i64;
+        pub fn snap_delete(id: u64) -> i64;
+        pub fn sig_create(init: c_uint) -> i64;
+        pub fn sig_post(cap: i64) -> i64;
+        pub fn sig_trywait(cap: i64) -> i64;
+        pub fn ipc_shm_create(size: usize) -> i64;
+        pub fn ipc_shm_map(cap: i64) -> i64;
+        pub fn ipc_shm_unmap(cap: i64) -> i64;
+        pub fn ipc_shm_get_attrs(cap: i64, out: *mut u8) -> i64;
+        pub fn ipc_shm_create_ex(size: usize, attrs: c_uint) -> i64;
+        pub fn ipc_shm_attrs_ex(cap: i64, out: *mut u8) -> i64;
+        pub fn ns_create(name: *const u8) -> i64;
+        pub fn ns_register(ns: i64, port_cap: i64) -> i64;
+        pub fn ns_lookup(name: *const u8, out_cap: *mut u32) -> i64;
+        pub fn ns_list(buf: *mut u8, len: usize) -> i64;
+        pub fn ns_unregister(ns_cap: i64) -> i64;
+        pub fn ns_register_named(ns: i64, name: *const u8, port: i64) -> i64;
+        pub fn ns_lookup_in(ns: i64, name: *const u8, out: *mut u32) -> i64;
+        pub fn ns_watch(watch_cap: i64, ns_filter: u32) -> i32;
+        pub fn ns_set_info(ns: i64, name: *const u8, kind: u32, meta: *const u8, meta_len: usize) -> i32;
+        pub fn port_recv_timeout(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize, timeout_ms: u32) -> i64;
+        pub fn shm_resize(shm_cap: i64, new_size: u64) -> i32;
+        pub fn kstat(out: *mut u8) -> i32;
+        pub fn proc_info(pid: u32, out: *mut u8) -> i32;
+        pub fn proc_env(pid: u32, out: *mut u8, out_len: usize) -> i32;
+        pub fn rtc_read(buf: *mut u8, buf_len: usize) -> i32;
+        pub fn ns_list_ex(buf: *mut u8, buf_len: usize) -> i32;
+        pub fn port_create_ex(rt_class: u32, flags: u32) -> i64;
+        pub fn port_send_ex(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize, band: u32) -> i64;
+        pub fn cap_close(cap: i64) -> i64;
+        pub fn cap_clone(cap: i64) -> i64;
+        pub fn cap_get_type(cap: i64) -> i64;
+        pub fn cap_clone_rights(cap: i64, rights: c_uint) -> i64;
+        pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64;
+        pub fn sigrestorer(addr: u64) -> c_int;
         pub fn sched_setscheduler(pid: c_int, policy: c_int, param: *const c_int) -> c_int;
         pub fn sched_getscheduler(pid: c_int) -> c_int;
         pub fn sched_getparam(pid: c_int, param: *mut c_int) -> c_int;
+        // libc crate 移植身份探测(实现见 libsystem.so,当前 189)。
+        // 2026-10-21 收编:此前 stdhello 手抄 extern,统一走本声明层。
+        pub fn libc_version_patch() -> u32;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// util — 用户态系统程序公共小工具(单一实现源)。
+//
+// 2026-10-21 统一精简:此前 put_str/put_u64/now_ms/sleep_ms 在
+// init/devmgr/sysmgr/netstack/login/sh 各自手抄一份,实现漂移
+// (基准时钟、sleep 语义各自为政);全部收编到此处。
+// ---------------------------------------------------------------------------
+pub mod util {
+    /// 写 stdout(失败忽略——早期启动/串口受限场景的尽力输出)。
+    pub fn put_str(s: &str) {
+        unsafe {
+            let _ = libc::write(1, s.as_ptr() as *const libc::c_void, s.len());
+        }
+    }
+
+    /// 十进制输出 u64。
+    pub fn put_u64(v: u64) {
+        if v == 0 {
+            put_str("0");
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut n = v;
+        let mut i = 19usize;
+        while n > 0 {
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i -= 1;
+        }
+        put_str(core::str::from_utf8(&buf[i..]).unwrap_or("?"));
+    }
+
+    /// 单调时钟毫秒(CLOCK_MONOTONIC)。
+    pub fn now_ms() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        }
+        ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+    }
+
+    /// 睡 n ms(nanosleep;中断剩余不补睡)。
+    pub fn sleep_ms(ms: u64) {
+        let ts = libc::timespec {
+            tv_sec: (ms / 1000) as i64,
+            tv_nsec: ((ms % 1000) * 1_000_000) as i64,
+        };
+        unsafe {
+            libc::nanosleep(&ts, core::ptr::null_mut());
+        }
     }
 }

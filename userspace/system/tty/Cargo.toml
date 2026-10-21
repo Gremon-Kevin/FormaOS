@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
+libtty = { path = "../../libs/libtty" }
 
 [[bin]]
 name = "tty"

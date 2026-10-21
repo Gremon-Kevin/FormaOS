@@ -8,7 +8,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
-forma-abi = { path = "../../../abi" }
+abi = { path = "../../../abi" }
 
 [profile.release]
 opt-level = "s"

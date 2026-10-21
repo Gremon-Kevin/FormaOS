@@ -3,14 +3,26 @@
 //! All addresses are physical except `memory_map`, which is a pointer valid in
 //! the page tables installed by the loader when it transfers control.
 
-pub const BOOT_INFO_VERSION: u32 = 3;
+pub const BOOT_INFO_VERSION: u32 = 4;
 pub const MEMORY_USABLE: u32 = 1;
 pub const BOOT_INFO_ENTROPY_VALID: u64 = 1 << 0;
 pub const BOOT_INFO_FRAMEBUFFER_VALID: u64 = 1 << 1;
 pub const BOOT_INFO_ACPI_VALID: u64 = 1 << 2;
+pub const BOOT_INFO_KMODS_VALID: u64 = 1 << 3;
 pub const PIXEL_FORMAT_RGB: u32 = 0;
 pub const PIXEL_FORMAT_BGR: u32 = 1;
 const MAX_MEMORY_MAP_ENTRIES: usize = 1 << 20;
+
+/// v4：forma-boot 交接的引导关键 .kmod（ahci/virtio_blk）。
+/// `phys` 是 loader AllocatePages 的物理基址，`len` 为文件字节数。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KmodRegion {
+    pub slot: u32,
+    pub reserved: u32,
+    pub phys: u64,
+    pub len: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -45,6 +57,9 @@ pub struct BootInfo {
     pub framebuffer_format: u32,
     /// Physical address of the firmware-provided RSDP, when available.
     pub acpi_rsdp: u64,
+    /// v4：引导 kmod 区数组（BOOT_INFO_KMODS_VALID 置位时有效）。
+    pub kmods: *const KmodRegion,
+    pub kmods_len: usize,
 }
 
 impl BootInfo {
@@ -71,6 +86,8 @@ impl BootInfo {
             framebuffer_stride: 0,
             framebuffer_format: 0,
             acpi_rsdp: 0,
+            kmods: core::ptr::null(),
+            kmods_len: 0,
         }
     }
 

@@ -2,6 +2,13 @@
 #![no_std]
 
 pub mod ipc;
+// kmod 模块大量使用 prelude 的 Option/None（FFI niche 指针契约），而
+// libc fork 经 #[path] 文件包含本 crate 时处于 rustc-dep-of-std 的
+// no_core 上下文（无 prelude，54 处 E0425）。libc 只消费上方 SYS_* 常
+// 量、从不引用 kmod——在 dep-of-std 编译里整体剔除；内核/kmods/
+// libsystem 走普通 crate 依赖，不受影响。
+#[cfg(not(feature = "rustc-dep-of-std"))]
+pub mod kmod;
 //
 // no_std；内核与用户态（libsystem/dynlib）经 Cargo path 依赖引用本 crate。
 // 历史路径：abi/syscall_numbers.rs（已 crate 化，禁止再用 #[path] 包含）。
@@ -172,6 +179,37 @@ pub const SYS_TTY_COL: u32 = 740;
 pub const SYS_TCGETPGRP: u32 = 741;
 pub const SYS_TCSETPGRP: u32 = 742;
 pub const SYS_SYSTEM_WRITE: u32 = 743;
+/// 显示子系统(744-759)。架构(用户拍板 2026-10-09):字体渲染(解析/
+/// 光栅化)、字形 alpha 位图 LRU(glyph_store)、宽字符判定全部在用户态
+/// (libsystem 进程内字体栈);内核不存任何字形/位图,只提供"纯像素搬运"
+/// 显示服务。744/745(旧 glyph_put/glyph_clear)已随内核字形仓库一并
+/// 移除,编号保留不复用。
+///
+/// fb_info(out48) → 显示几何 + 内核 console 光标(接管续显用)。
+///   out 布局(48B,全部 u32 LE): [0]width [4]height [8]stride
+///   [12]cell_w [16]cell_h [20]cols [24]rows [28]margin [32]font_px
+///   [36]flags(bit0=bgr) [40]cursor_row [44]cursor_col;无 framebuffer
+///   返回 -1。
+/// fb_blit(x|y<<32, w|h<<32, pixels) → 把用户态合成好的 u32 像素块
+///   写入 framebuffer(含 virtio 双缓冲与 flush_rect);越界 EINVAL。
+/// fb_takeover() → 用户态 console 渲染器接管显示:此后内核 console
+///   的 GPU 镜像与硬件光标停用(串口/boot log 照旧),GPU 由接管方独占。
+///   独占语义:已归属其他进程时返回 -16(EBUSY),调用方回退 fd1 由
+///   属主渲染;接管进程退出时内核自动释放归属。
+/// fb_release() → 接管方主动归还显示归属(字体加载失败回退内核
+///   维护 console 的路径);非属主调用为无害 no-op。
+pub const SYS_FB_INFO: u32 = 746;
+pub const SYS_FB_BLIT: u32 = 747;
+pub const SYS_FB_TAKEOVER: u32 = 748;
+pub const SYS_FB_RELEASE: u32 = 749;
+/// fb_snapshot(out, len) → 导出内核维护 console 的 cells 网格(码点+attr,
+/// 每格 8B:u32 LE 码点 + u32 LE attr,共 cols*rows 格)。接管方用它把屏幕
+/// 历史种子进自己的网格——接管不清屏,新输出从内核光标处流式续写
+/// (2026-10-10 用户要求:CJK 流式输出,不能清掉以往记录)。len 不足 -22;
+/// 无 framebuffer -1。
+pub const SYS_FB_SNAPSHOT: u32 = 750;
+// 744 SYS_GLYPH_PUT   — removed(字形仓库移除,勿复用编号)
+// 745 SYS_GLYPH_CLEAR — removed
 
 // ---- 端口 IPC ----
 pub const SYS_PORT_CREATE: u32 = 768;

@@ -1,0 +1,732 @@
+// fbconsole.rs — 用户态 console 渲染器(UCR):用户字节流 → 屏幕像素。
+//
+// 架构(用户拍板 2026-10-09):字体渲染(font.rs 字形 LRU 光栅化)、
+// alpha 位图合成、宽字符判定与双格放格、行带合成全部在**用户态**
+// (libsystem 进程内);内核只提供纯像素搬运服务(SYS_FB_BLIT)与显示
+// 几何(SYS_FB_INFO)。SYS_FB_TAKEOVER 接管后,内核 console 的 GPU
+// 镜像/硬件光标/指针 sprite 停用(串口与 boot log 照旧),GPU 显示
+// 内容由本渲染器独占产出。
+//
+// 基线排版(2026-10-14 修复"拉丁字形基准线贴顶"):字形位图携带
+// 基线锚点(font.rs GlyphBitmap.top),本端按 font::baseline_px 的
+// 行基线把字形钉到统一基线上;接管激活时全屏重绘一次,把内核
+// Terminus 烘焙的历史内容统一为 Noto 渲染(否则屏上两套字体混排)。
+//
+// 影子行带(2026-10-14 修复"滚动逐行卷动不丝滑"):band 是全文本区
+// 像素的影子缓冲(rows*cell_h 行),行内容只在变脏时重合成;滚动 =
+// 影子带内 copy_within 上移一格像素(免去 23/24 行重合成),末行
+// 重合成;上屏把**连续**脏行合并为单次 fb_blit(滚动=整域一次
+// present,不再逐行刷新可见卷动)。带内唯一烘焙下划线在光标行
+// (flush 无条件重绘 prev/cur 两行维持该不变式;滚动时光标必在
+// 底行,随末行重合成消去)。
+//
+// 激活(tty 启动期显式 console_activate,2026-10-10 用户拍板
+// "拉丁/CJK 同一入口同一出口,像 Linux/mac 终端"):fb_info 对齐几何 →
+// fb_takeover 接管 → fb_snapshot 种子历史网格(不洗屏)→ 字体就绪。
+// 激活后一切字节(含 ASCII)经本渲染器:ANSI/UTF-8 解码、宽字符双格
+// 放格、字形 alpha 合成、行带 blit、下划线光标;串口镜像由调用方
+// (tty fd1)负责。懒激活(流内首条非 ASCII 字节)保留为兼容回退路径。
+// 字体缺失/无 framebuffer:激活失败回退内核维护 console(返回 0)。
+//
+// 线程模型:进程内单线程使用(tty 输出线程),static mut 状态与
+// font.rs 同纪律。
+#![allow(static_mut_refs)]
+
+use crate::font;
+use alloc::vec::Vec;
+// console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
+// 与内核 vga.rs 共用 forma-concore,接管前后字节流端口语义零漂移。
+use concore::{decode_utf8_step, AnsiParser, ParserStep, Utf8State, Utf8Step};
+
+extern "C" {
+    #[link_name = "fb_info"]
+    fn fb_info(out: *mut u8, len: usize) -> i32;
+    #[link_name = "fb_blit"]
+    fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: *const u32) -> i32;
+    #[link_name = "fb_takeover"]
+    fn fb_takeover() -> i32;
+    #[link_name = "fb_release"]
+    fn fb_release() -> i32;
+    #[link_name = "fb_snapshot"]
+    fn fb_snapshot(out: *mut u8, len: usize) -> i32;
+}
+
+/// 渲染器单例;None = 未接管(维护 console 模式)。
+static mut UCR: Option<Ucr> = None;
+
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: u32,
+    attr: u8,
+    /// 东亚宽字符:wide=true 本体格(字形跨两格画),wide_next=true
+    /// continuation 格(不独立渲染,本体已覆盖)。
+    wide: bool,
+    wide_next: bool,
+}
+
+impl Cell {
+    fn space(attr: u8) -> Cell {
+        Cell { ch: b' ' as u32, attr, wide: false, wide_next: false }
+    }
+}
+
+// ANSI/UTF-8 协议状态机:2026-10-21 起收敛至 forma-concore(与内核
+// vga.rs 同一份实现),本文件不再有本地副本;渲染侧只保留 dispatch_csi
+// 命令解释与放格/合成。
+
+/// 用户态 console 渲染器全部状态。几何字段在接管时从 SYS_FB_INFO
+/// 取得,与内核维护 console 的格子网格严格一致(同 cols/rows/cell/
+/// margin),接管续显不跳格。
+struct Ucr {
+    cols: usize,
+    rows: usize,
+    cell_w: usize,
+    cell_h: usize,
+    margin: usize,
+    scale: usize,
+    bgr: bool,
+    /// 内容网格(权威来源;擦除/滚动/重绘全由它还原)
+    cells: Vec<Cell>,
+    col: usize,
+    row: usize,
+    attr: u8,
+    cur_visible: bool,
+    /// 上次 flush 时光标所在行(下划线随光标走,两行无条件重绘)
+    flushed_row: usize,
+    dirty: Vec<bool>,
+    /// 影子行带(整文本区像素:rows*cell_h 行 × band_w 列),内容只在
+    /// 脏行重合成时改写;滚动走带内 copy_within(见文件头)
+    band: Vec<u32>,
+    band_w: usize,
+    /// 行基线(距格顶像素行数,font_ready 时定)
+    baseline: usize,
+    /// 本 flush 周期内发生过滚动:影子带已像素上移,上屏须整域
+    /// 一次 blit(而非逐脏行)
+    scroll_pending: bool,
+    /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
+    ansi: AnsiParser,
+    utf8: Utf8State,
+}
+
+/// fg 合成到 bg,权重 a = 0..255(0=全 bg,255=全 fg)。
+#[inline]
+fn alpha_blend(fg: u32, bg: u32, a: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16] {
+        let f = (fg >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        out |= (((f * a) + (b * (255 - a))) / 255) << shift;
+    }
+    out
+}
+
+impl Ucr {
+    /// 接管初始化:fb_info 对齐几何 → fb_takeover → fb_snapshot 种子
+    /// 历史网格(接管不清屏,2026-10-10 用户要求:CJK 流式输出,不能
+    /// 清掉以往记录)+ 内核光标续显。任一步失败返回 None(调用方永久
+    /// 回退维护 console)。
+    ///
+    /// 种子语义:cells 与内核网格 1:1(码点+attr,单格镜像,wide=false)
+    /// ——屏幕像素本来就是这个网格的内容,不标脏、不重绘,零光栅化
+    /// 开销;此后一切新字节(含 CJK 宽字符)经本渲染器流式追加。
+    /// 首次 flush 重绘光标行(清掉内核烘焙的下划线光标 + 渲染新文本)。
+    /// 快照不可用(旧内核)退化为旧行为:空网格接管。
+    fn takeover_init() -> Option<Ucr> {
+        let mut info = [0u8; 48];
+        unsafe {
+            if fb_info(info.as_mut_ptr(), 48) != 0 {
+                return None;
+            }
+        }
+        let g32 = |o: usize| {
+            u32::from_le_bytes([info[o], info[o + 1], info[o + 2], info[o + 3]])
+        };
+        let cols = g32(20) as usize;
+        let rows = g32(24) as usize;
+        let cell_w = g32(12) as usize;
+        let cell_h = g32(16) as usize;
+        let margin = g32(28) as usize;
+        let font_px = g32(32);
+        let scale = (font_px / 16) as usize; // font_px = FONT_HEIGHT(16)*scale
+        let bgr = g32(36) & 1 != 0;
+        let krow = g32(40) as usize;
+        let kcol = g32(44) as usize;
+        if cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 || font_px == 0 || scale == 0 {
+            return None;
+        }
+        unsafe {
+            if fb_takeover() != 0 {
+                return None;
+            }
+        }
+        font::set_px(font_px as f32);
+        let band_w = cols * cell_w;
+        let row = krow.min(rows - 1);
+        let col = kcol.min(cols - 1);
+        let mut cells = alloc::vec![Cell::space(0x0f); cols * rows];        // 种子历史:内核 cells 1:1 平移(全码点,含接管前已解码的 CJK/
+        // 希腊等)。失败不阻断接管(旧内核无此 syscall 时退化为空网格)。
+        {
+            let mut snap = alloc::vec![0u8; cols * rows * 8];
+            let ok = unsafe { fb_snapshot(snap.as_mut_ptr(), snap.len()) } == 0;
+            if ok {
+                for i in 0..cols * rows {
+                    let ch = u32::from_le_bytes([
+                        snap[i * 8],
+                        snap[i * 8 + 1],
+                        snap[i * 8 + 2],
+                        snap[i * 8 + 3],
+                    ]);
+                    let attr = snap[i * 8 + 4];
+                    cells[i] = Cell { ch, attr, wide: false, wide_next: false };
+                }
+            }
+        }
+        Some(Ucr {
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            margin,
+            scale,
+            bgr,
+            cells,
+            col,
+            row,
+            attr: 0x0F,
+            cur_visible: true,
+            flushed_row: row,
+            dirty: alloc::vec![false; rows],
+            band: alloc::vec![0u32; band_w * cell_h * rows],
+            band_w,
+            baseline: 0, // font_ready 时定(接管先于字体加载)
+            scroll_pending: false,
+            ansi: AnsiParser::new(),
+            utf8: Utf8State::default(),
+        })
+    }
+
+    /// 字体就绪收尾(console_activate 在 ensure_loaded 成功后调用):
+    /// 定行基线 + 全屏重绘——接管前的屏幕像素是内核 Terminus 烘焙的,
+    /// 与新输出的 Noto 排版/基线不一致(混排即"乱");一次性重合成
+    /// 种子网格并整域单次 blit,屏幕统一切换为同一套字体与基线。
+    fn font_ready(&mut self) {
+        self.baseline = font::baseline_px(self.cell_h);
+        for r in 0..self.rows {
+            self.render_row_to_band(r, true);
+            self.dirty[r] = false;
+        }
+        self.blit_rows(0, self.rows);
+        self.flushed_row = self.row;
+    }
+
+    /// CGA 16 色 → framebuffer u32(与内核 vga.rs color() 同构,bgr
+    /// 由 fb_info 传递)。
+    fn color(&self, color: u8) -> u32 {
+        const RGB: [u32; 16] = [
+            0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa,
+            0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
+        ];
+        let rgb = RGB[(color & 0x0f) as usize];
+        if self.bgr {
+            rgb
+        } else {
+            ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+        }
+    }
+
+    /// 单格合成进行带缓冲(影子带,row*cell_h 行基址)。宽字符本体跨
+    /// 两格画满;continuation 格不独立渲染(本体已覆盖)。字形按基线
+    /// 锚点放格(见文件头),越格上下缘自动截断。
+    fn render_cell_into_band(&mut self, row: usize, col: usize) {
+        let cell = self.cells[row * self.cols + col];
+        if cell.wide_next {
+            return;
+        }
+        let bw = self.band_w;
+        let base = row * self.cell_h * bw;
+        let x0 = col * self.cell_w;
+        let gw = if cell.wide { self.cell_w * 2 } else { self.cell_w };
+        let ch = self.cell_h;
+        let fg = self.color(cell.attr & 0x0f);
+        let bg = self.color(cell.attr >> 4);
+
+        // 背景铺满(wide 时铺两格宽)
+        for y in 0..ch {
+            let line = base + y * bw;
+            for x in 0..gw {
+                let px = x0 + x;
+                if px < bw {
+                    self.band[line + px] = bg;
+                }
+            }
+        }
+        if cell.ch == b' ' as u32 {
+            return; // 空格:背景已铺,无前景
+        }
+
+        // 字形 alpha 合成(用户态字体栈 LRU;w==0 哨兵 = 字体缺字形)。
+        // 基线锚定:位图行 gy 落在格内像素行 baseline - top + gy。
+        let glyph = font::glyph(cell.ch);
+        let mut drew = false;
+        if let Some(g) = glyph.filter(|g| g.w > 0) {
+            let sw = (g.w as usize).min(gw);
+            let y_off = self.baseline as isize - g.top as isize;
+            for gy in 0..g.h as usize {
+                let cy = y_off + gy as isize;
+                if cy < 0 || cy >= ch as isize {
+                    continue;
+                }
+                let src = gy * g.w as usize;
+                let line = base + cy as usize * bw;
+                for x in 0..sw {
+                    let a = g.alpha[src + x] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let px = x0 + x;
+                    if px < bw {
+                        self.band[line + px] = alpha_blend(fg, bg, a);
+                    }
+                }
+            }
+            drew = true;
+        }
+        if !drew {
+            // 占位框(细线,明确"字体未承载该字形")
+            self.placeholder_into_band(row, x0, gw - 1, fg);
+        }
+    }
+
+    /// 占位框:1px 边(顶/底/左/右),内部保持 bg。宽字符框宽两格。
+    fn placeholder_into_band(&mut self, row: usize, x0: usize, w: usize, fg: u32) {
+        let bw = self.band_w;
+        let base = row * self.cell_h * bw;
+        let ch = self.cell_h;
+        for x in 0..=w {
+            let px = x0 + x;
+            if px < bw {
+                self.band[base + px] = fg;
+                self.band[base + (ch - 1) * bw + px] = fg;
+            }
+        }
+        for y in 0..ch {
+            let line = base + y * bw;
+            if x0 < bw {
+                self.band[line + x0] = fg;
+            }
+            if w > 0 && x0 + w < bw {
+                self.band[line + x0 + w] = fg;
+            }
+        }
+    }
+
+    /// 渲染一整行内容进影子带(不 blit;上屏由 flush/blit_rows 统一)。
+    /// with_cursor 且行 == 光标行时画下划线(8*scale 宽,2*scale 高,
+    /// 贴格底,与内核维护 console 的 draw_underline 同构)。
+    fn render_row_to_band(&mut self, row: usize, with_cursor: bool) {
+        for col in 0..self.cols {
+            self.render_cell_into_band(row, col);
+        }
+        if with_cursor && self.cur_visible && row == self.row {
+            let bw = self.band_w;
+            let base = row * self.cell_h * bw;
+            let x0 = self.col * self.cell_w;
+            let cw = 8 * self.scale;
+            let y_base = self.cell_h.saturating_sub(3 * self.scale);
+            for y in y_base..y_base + 2 * self.scale {
+                let line = base + y * bw;
+                for x in 0..cw {
+                    let px = x0 + x;
+                    if px < bw {
+                        self.band[line + px] = 0xFFFFFF;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 影子带行区间 [a,b) 上屏:连续行单次 fb_blit(rows 全相邻,同 x
+    /// 同宽)。b<=a 不画。
+    fn blit_rows(&self, a: usize, b: usize) {
+        if b <= a {
+            return;
+        }
+        unsafe {
+            let _ = fb_blit(
+                self.margin as u32,
+                (self.margin + a * self.cell_h) as u32,
+                self.band_w as u32,
+                ((b - a) * self.cell_h) as u32,
+                self.band.as_ptr().add(a * self.cell_h * self.band_w),
+            );
+        }
+    }
+
+    /// 把脏行合成 + 光标相关行上屏。连续脏行合并为单次 blit;周期内
+    /// 发生过滚动(scroll_pending)则整域一次 blit——像素已在影子带
+    /// 里随 copy_within 上移,只需重合成末行,屏幕原子切换不逐行卷动。
+    fn flush(&mut self) {
+        // 光标行(上一帧与本帧)无条件重绘:下划线随光标移动;这也维持
+        // "带内唯一烘焙下划线必在光标行"不变式(滚动旧下划线随末行
+        // 重合成消去)。
+        let prev = self.flushed_row;
+        self.dirty[prev] = true;
+        self.dirty[self.row] = true;
+        if self.scroll_pending {
+            self.scroll_pending = false;
+            for r in 0..self.rows {
+                if self.dirty[r] {
+                    self.render_row_to_band(r, true);
+                    self.dirty[r] = false;
+                }
+            }
+            self.blit_rows(0, self.rows);
+        } else {
+            let mut r = 0;
+            while r < self.rows {
+                if !self.dirty[r] {
+                    r += 1;
+                    continue;
+                }
+                let r0 = r;
+                while r < self.rows && self.dirty[r] {
+                    self.render_row_to_band(r, true);
+                    self.dirty[r] = false;
+                    r += 1;
+                }
+                self.blit_rows(r0, r);
+            }
+        }
+        self.flushed_row = self.row;
+    }
+
+    /// 字节流入口(ANSI 解析 → UTF-8 解码 → 放格)。
+    fn write_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.write_byte(b);
+        }
+    }
+
+    fn write_byte(&mut self, byte: u8) {
+        // 协议状态机在 forma-concore(与内核 vga.rs 字节级同构):Raw 走
+        // 控制字符/UTF-8 上屏路径,Csi 终结分派渲染侧命令,转义序列内部
+        // 字节吞掉不上屏。
+        match self.ansi.feed(byte) {
+            ParserStep::Raw(b) => self.write_raw(b),
+            ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
+            ParserStep::Consumed => {}
+        }
+    }
+
+    /// 写入原始字节(控制字符 + UTF-8 增量解码)。
+    fn write_raw(&mut self, byte: u8) {
+        match byte {
+            b'\n' => {
+                self.col = 0;
+                self.row += 1;
+                if self.row >= self.rows {
+                    self.scroll();
+                }
+                return;
+            }
+            0x08 => {
+                // BS:光标左移一格;当前格是宽字符 continuation 则整字回退
+                if self.col > 0 {
+                    self.col -= 1;
+                    if self.cells[self.row * self.cols + self.col].wide_next && self.col > 0 {
+                        self.col -= 1;
+                    }
+                } else if self.row > 0 {
+                    self.row -= 1;
+                    self.col = self.cols - 1;
+                }
+                return;
+            }
+            0x0D => {
+                self.col = 0;
+                return;
+            }
+            _ => {}
+        }
+        match decode_utf8_step(&mut self.utf8, byte) {
+            Utf8Step::None => {}
+            Utf8Step::Char(ch) => self.put_codepoint(ch),
+            Utf8Step::Invalid => {
+                self.utf8 = Utf8State::default();
+                self.put_codepoint(0xFFFD);
+            }
+        }
+    }
+
+    /// 单码点上屏:宽字符(CJK 等)占两格——本体格 wide=true(跨格
+    /// 画满),continuation 格 wide_next=true(记账不画)。行尾放不下
+    /// 双宽字符:换行再放,不留半截。
+    fn put_codepoint(&mut self, ch: u32) {
+        let wide = font::is_wide(ch);
+        if self.col >= self.cols {
+            self.col = 0;
+            self.row += 1;
+            if self.row >= self.rows {
+                self.scroll();
+            }
+        }
+        if wide && self.col + 1 >= self.cols {
+            self.col = 0;
+            self.row += 1;
+            if self.row >= self.rows {
+                self.scroll();
+            }
+        }
+        let attr = self.attr;
+        if wide {
+            let r = self.row;
+            let c = self.col;
+            self.cells[r * self.cols + c] = Cell { ch, attr, wide: true, wide_next: false };
+            self.col += 1;
+            if self.col < self.cols {
+                self.cells[r * self.cols + self.col] =
+                    Cell { ch, attr, wide: false, wide_next: true };
+            }
+            self.col += 1;
+            self.dirty[r] = true;
+        } else {
+            let r = self.row;
+            let c = self.col;
+            self.cells[r * self.cols + c] = Cell { ch, attr, wide: false, wide_next: false };
+            self.col += 1;
+            self.dirty[r] = true;
+        }
+    }
+
+    /// 内容网格上移一行,末行清空;影子带像素同步 copy_within 上移
+    /// (滚动免去 rows-1 行重合成),末行标脏待重合成;scroll_pending
+    /// 让 flush 整域一次 blit。搬移进历史的像素必须无下划线:新内容
+    /// 行经下方合成循环落带(row 为越界哨兵,不会烘焙下划线);旧底行
+    /// 的烘焙下划线由下方 erase 分支按纯内容重画消去,不变式保持。
+    fn scroll(&mut self) {
+        // 先把待合成脏行落进影子带:它们的 cells 即将整体上移,而带
+        // 内容还停在上一帧——不落带直接像素搬移,会把这批行的新内容
+        // 永久丢掉(2026-10-14 回归:满屏后典型写序 = "行文本\r\n" 单次
+        // write,文本刚标脏就被滚走,屏上只剩逐行上移的光标残影)。
+        // 此时 self.row==rows(越界哨兵),render 的下划线分支不触发。
+        let mut r = 0;
+        let bottom_had_new = self.dirty[self.rows - 1];
+        while r < self.rows {
+            if self.dirty[r] {
+                self.render_row_to_band(r, true);
+                self.dirty[r] = false;
+            }
+            r += 1;
+        }
+        // 底行没落任何新内容却带着上一帧烘焙的下划线时(裸 \r\n 触发
+        // 的滚动),按纯内容重画该行再搬移,免得下划线残影卷进历史。
+        if !bottom_had_new && self.flushed_row == self.rows - 1 {
+            self.render_row_to_band(self.rows - 1, false);
+        }
+        for r in 1..self.rows {
+            for c in 0..self.cols {
+                self.cells[(r - 1) * self.cols + c] = self.cells[r * self.cols + c];
+            }
+        }
+        for c in 0..self.cols {
+            self.cells[(self.rows - 1) * self.cols + c] = Cell::space(self.attr);
+        }
+        let row_h = self.cell_h * self.band_w;
+        self.band.copy_within(row_h..self.rows * row_h, 0);
+        self.dirty[self.rows - 1] = true;
+        self.scroll_pending = true;
+        self.row = self.rows - 1;
+    }
+
+    /// CSI 命令分派(与内核维护 console 同构;光标隐藏/显示改为本
+    /// 渲染器自绘下划线开关)。参数经 ansi.get_param 取,subparam 为
+    /// ESC [ ? 私有模式前缀;协议解析全在 forma-concore。
+    fn dispatch_csi(&mut self, cmd: u8, subparam: bool) {
+        match cmd {
+            b'J' => {
+                let ps = self.ansi.get_param(0, 0);
+                if ps == 2 || ps == 0 {
+                    self.clear_from(ps);
+                }
+            }
+            b'K' => {
+                let ps = self.ansi.get_param(0, 0);
+                self.erase_line(ps);
+            }
+            b'H' | b'f' => {
+                let r = self.ansi.get_param(0, 1).saturating_sub(1).min(self.rows - 1);
+                let c = self.ansi.get_param(1, 1).saturating_sub(1).min(self.cols - 1);
+                self.row = r;
+                self.col = c;
+            }
+            b'A' => {
+                let n = self.ansi.get_param(0, 1);
+                self.row = self.row.saturating_sub(n);
+            }
+            b'B' => {
+                let n = self.ansi.get_param(0, 1);
+                self.row = (self.row + n).min(self.rows - 1);
+            }
+            b'C' => {
+                let n = self.ansi.get_param(0, 1);
+                self.col = (self.col + n).min(self.cols - 1);
+            }
+            b'D' => {
+                let n = self.ansi.get_param(0, 1);
+                self.col = self.col.saturating_sub(n);
+            }
+            b'm' => {
+                let ps = self.ansi.get_param(0, 0);
+                match ps {
+                    0 => {
+                        self.attr = 0x07;
+                    } // 重置:灰白 on 黑
+                    1 => {
+                        self.attr |= 0x08;
+                    } // 粗体:高亮位
+                    7 => {
+                        self.attr = 0x70;
+                    } // 反显:黑 on 灰白
+                    _ => {}
+                }
+            }
+            b'l' if subparam => {
+                // ESC[?25l — 隐藏光标
+                self.cur_visible = false;
+            }
+            b'h' if subparam => {
+                // ESC[?25h — 显示光标
+                self.cur_visible = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// ESC[0J 光标到屏尾 / ESC[2J 全清(光标归位)。写空格 + 标脏。
+    fn clear_from(&mut self, mode: usize) {
+        match mode {
+            0 => {
+                let r0 = self.row;
+                let c0 = self.col;
+                for c in c0..self.cols {
+                    self.cells[r0 * self.cols + c] = Cell::space(self.attr);
+                }
+                self.dirty[r0] = true;
+                for r in (r0 + 1)..self.rows {
+                    for c in 0..self.cols {
+                        self.cells[r * self.cols + c] = Cell::space(self.attr);
+                    }
+                    self.dirty[r] = true;
+                }
+            }
+            2 => {
+                for r in 0..self.rows {
+                    for c in 0..self.cols {
+                        self.cells[r * self.cols + c] = Cell::space(self.attr);
+                    }
+                    self.dirty[r] = true;
+                }
+                self.row = 0;
+                self.col = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// ESC[0K/1K/2K 清行。
+    fn erase_line(&mut self, mode: usize) {
+        let r = self.row;
+        match mode {
+            0 => {
+                for c in self.col..self.cols {
+                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                }
+            }
+            1 => {
+                for c in 0..=self.col {
+                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                }
+            }
+            2 => {
+                for c in 0..self.cols {
+                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                }
+            }
+            _ => {}
+        }
+        self.dirty[r] = true;
+    }
+}
+
+// ------------------------------------------------------------------
+// 模块入口(动态符号;tty/cjkout 等经 libsystem-sys 声明跨 crate 调用)
+// ------------------------------------------------------------------
+
+/// 用户态 console 渲染入口:字节流 → 用户态合成像素 → SYS_FB_BLIT。
+/// 返回 1 = 已渲染(接管后一切字节都走本渲染器);返回 0 = 未渲染,
+/// 调用方应把字节交给内核维护 console(串口 + Terminus GPU 兜底)。
+#[no_mangle]
+pub extern "C" fn console_write(bytes: *const u8, len: usize) -> isize {
+    if bytes.is_null() {
+        return 0;
+    }
+    let data = unsafe { core::slice::from_raw_parts(bytes, len) };
+    unsafe { console_render(data) }
+}
+
+/// 显式激活用户态渲染器(tty 启动期调用):单入口单出口收敛——拉丁
+/// 与 CJK 从登录提示符第一字节起同一条渲染管线(2026-10-10 用户
+/// 要求,对标 Linux/mac 终端)。返回 1=激活成功(此后一切字节含
+/// 纯 ASCII 均由本渲染器渲染);0=失败(无 framebuffer/被其他进程
+/// 独占/字体不可用),调用方回退内核 Terminus 维护 console。幂等。
+#[no_mangle]
+pub extern "C" fn console_activate() -> isize {
+    unsafe { console_activate_impl() }
+}
+
+// 2026-10-21 符号统一:导出名原为 forma_console_activate,改名后与本地
+// 实现同名(E0428)——本地实现让位为 _impl 后缀,导出名保持声明层
+// api::console_activate 期望的 ABI 名。
+/// 激活共享路径:接管(几何对齐 + fb_snapshot 种子)→ 字体确认 →
+/// font_ready(基线 + 全屏重绘统一字体)。属主到手但字体不可用时
+/// 归还显示归属(fb_release)。
+unsafe fn console_activate_impl() -> isize {
+    if UCR.is_some() {
+        return 1;
+    }
+    let mut ucr = match Ucr::takeover_init() {
+        Some(u) => u,
+        None => return 0, // 无 framebuffer / 被其他渲染器独占(EBUSY)
+    };
+    // 激活方(tty)通常已 font_warm,此处为幂等快路径;加载失败:
+    // 归还显示归属,回退内核维护 console。
+    if !crate::font::ensure_loaded() {
+        let _ = fb_release();
+        return 0;
+    }
+    ucr.font_ready();
+    UCR = Some(ucr);
+    1
+}
+
+unsafe fn console_render(data: &[u8]) -> isize {
+    if UCR.is_none() {
+        // 快路:未激活且纯 ASCII 不触发懒接管(tty 已启动期显式激活;
+        // 该分支仅服务未激活的兼容调用方,字节留给内核 Terminus)。
+        if data.iter().all(|b| *b < 0x80) {
+            return 0;
+        }
+        // 懒激活回退:探测显示归属(两条 cheap syscall),已归属其他
+        // 渲染器(tty)时直接回退 fd1 由属主渲染——直连调用方不再各自
+        // 重复分钟级字体加载(2026-10-09 cjkout 与 tty 双加载挂死根因)。
+        if console_activate_impl() == 0 {
+            return 0;
+        }
+    }
+    let ucr = UCR.as_mut().expect("takeover_init guaranteed");
+    ucr.write_bytes(data);
+    ucr.flush();
+    1
+}
+
+

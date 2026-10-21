@@ -10,7 +10,18 @@ const PAGE: usize = 4096;
 fn main() {
     println!("[swapstress] start");
     let len = (PAGES * PAGE) as u64;
-    let base = unsafe { libsystem::forma_api::forma_mmap(len as usize) };
+    // 2026-10-21 符号精简：原 forma_mmap(len) 便捷包装(≡ mmap 匿名 RW
+    // 形态)已删，直接走 POSIX mmap(MAP_ANONYMOUS)。
+    let base = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    } as i64;
     if base < 0 {
         println!("[swapstress] mmap failed: {}", base);
         return;
@@ -30,7 +41,7 @@ fn main() {
     // 强制换出多轮（验证压缩池持续回收与上限）
     let mut n: i32 = 0;
     for _ in 0..4 {
-        n += unsafe { libsystem::forma_api::forma_swapout() };
+        n += unsafe { libsystem::api::swapout() };
     }
     println!("[swapstress] swapout returned {} pages", n);
     // 读回校验（SWAPPED 页触发换入）

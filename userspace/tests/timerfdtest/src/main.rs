@@ -16,12 +16,9 @@ use libc::{
     TFD_TIMER_ABSTIME, EBADF,
 };
 
-extern "C" {
-    fn __errno_location() -> *mut c_int;
-}
-
 fn errno() -> c_int {
-    unsafe { *__errno_location() }
+    // errno 定位走 libc 声明层(__errno_location 为唯一符号,2026-10-21)。
+    unsafe { *libc::__errno_location() }
 }
 
 fn now_ns() -> u64 {

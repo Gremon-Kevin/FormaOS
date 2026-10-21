@@ -16,9 +16,7 @@
 // 不注入 core（forma-abi 会 E0463），故用 #[path] 文件包含。
 // 单一来源不变：指向 abi/src/lib.rs（forma-abi crate 本体）。
 #[path = "../../../../../abi/src/lib.rs"]
-mod forma_abi;
-
-use forma_abi as forma_syscall_abi;
+mod abi;
 
 use crate::*;
 
@@ -119,7 +117,7 @@ pub use self::x86_64::{
     winsize,
     termios, TCSANOW, ICANON, ECHO, ISIG, ICRNL, INLCR, OPOST, ONLCR, VMIN, VTIME,
     clock_gettime, clock_getres,
-    timer_create, timer_settime, timer_delete,
+    timer_create, timer_settime, timer_gettime, timer_delete,
     nanosleep,
     sigaction, sigprocmask, sigreturn,
     getrlimit, setrlimit,
@@ -159,8 +157,6 @@ pub use self::x86_64::{
     syslog,
     setutxent, endutxent, getutxent, pututxline, updwtmpx,
     getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp,
-    forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query,
-    tty_col,
     signal, chroot,
     pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize,
     pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype,
@@ -168,7 +164,7 @@ pub use self::x86_64::{
     pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait,
     pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific,
     pthread_self, pthread_setname_np,
-    __errno_location, errno_location, set_errno,
+    __errno_location, set_errno,
     pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy,
     pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy,
     pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock,
@@ -183,125 +179,125 @@ pub type dirent = dirent64;
 
 // -- Syscall numbers --
 
-pub const SYS_read: c_long = forma_syscall_abi::SYS_READ as c_long;
-pub const SYS_write: c_long = forma_syscall_abi::SYS_WRITE as c_long;
-pub const SYS_open: c_long = forma_syscall_abi::SYS_OPEN as c_long;
-pub const SYS_close: c_long = forma_syscall_abi::SYS_CLOSE as c_long;
-pub const SYS_fork: c_long = forma_syscall_abi::SYS_FORK as c_long;
-pub const SYS_exit: c_long = forma_syscall_abi::SYS_EXIT as c_long;
-pub const SYS_execve: c_long = forma_syscall_abi::SYS_EXECVE as c_long;
-pub const SYS_wait4: c_long = forma_syscall_abi::SYS_WAIT4 as c_long;
-pub const SYS_getpid: c_long = forma_syscall_abi::SYS_GETPID as c_long;
-pub const SYS_getuid: c_long = forma_syscall_abi::SYS_GETUID as c_long;
-pub const SYS_getgid: c_long = forma_syscall_abi::SYS_GETGID as c_long;
-pub const SYS_kill: c_long = forma_syscall_abi::SYS_KILL as c_long;
-pub const SYS_getcwd: c_long = forma_syscall_abi::SYS_GETCWD as c_long;
-pub const SYS_chdir: c_long = forma_syscall_abi::SYS_CHDIR as c_long;
-pub const SYS_unlink: c_long = forma_syscall_abi::SYS_UNLINK as c_long;
-pub const SYS_rename: c_long = forma_syscall_abi::SYS_RENAME as c_long;
-pub const SYS_mkdir: c_long = forma_syscall_abi::SYS_MKDIR as c_long;
-pub const SYS_rmdir: c_long = forma_syscall_abi::SYS_RMDIR as c_long;
-pub const SYS_dup: c_long = forma_syscall_abi::SYS_DUP as c_long;
-pub const SYS_pipe: c_long = forma_syscall_abi::SYS_PIPE as c_long;
-pub const SYS_dup2: c_long = forma_syscall_abi::SYS_DUP2 as c_long;
-pub const SYS_lseek: c_long = forma_syscall_abi::SYS_LSEEK as c_long;
-pub const SYS_ftruncate: c_long = forma_syscall_abi::SYS_FTRUNCATE as c_long;
-pub const SYS_fstat: c_long = forma_syscall_abi::SYS_FSTAT as c_long;
-pub const SYS_stat: c_long = forma_syscall_abi::SYS_STAT as c_long;
-pub const SYS_stat_meta: c_long = forma_syscall_abi::SYS_STAT_META as c_long;
-pub const SYS_fstat_meta: c_long = forma_syscall_abi::SYS_FSTAT_META as c_long;
-pub const SYS_fchmod: c_long = forma_syscall_abi::SYS_FCHMOD as c_long;
-pub const SYS_fchown: c_long = forma_syscall_abi::SYS_FCHOWN as c_long;
-pub const SYS_chmod: c_long = forma_syscall_abi::SYS_CHMOD as c_long;
-pub const SYS_chown: c_long = forma_syscall_abi::SYS_CHOWN as c_long;
-pub const SYS_mmap: c_long = forma_syscall_abi::SYS_MMAP as c_long;
-pub const SYS_munmap: c_long = forma_syscall_abi::SYS_MUNMAP as c_long;
-pub const SYS_mprotect: c_long = forma_syscall_abi::SYS_MPROTECT as c_long;
-pub const SYS_ioctl: c_long = forma_syscall_abi::SYS_IOCTL as c_long;
-pub const SYS_select: c_long = forma_syscall_abi::SYS_SELECT as c_long;
-pub const SYS_poll: c_long = forma_syscall_abi::SYS_POLL as c_long;
+pub const SYS_read: c_long = abi::SYS_READ as c_long;
+pub const SYS_write: c_long = abi::SYS_WRITE as c_long;
+pub const SYS_open: c_long = abi::SYS_OPEN as c_long;
+pub const SYS_close: c_long = abi::SYS_CLOSE as c_long;
+pub const SYS_fork: c_long = abi::SYS_FORK as c_long;
+pub const SYS_exit: c_long = abi::SYS_EXIT as c_long;
+pub const SYS_execve: c_long = abi::SYS_EXECVE as c_long;
+pub const SYS_wait4: c_long = abi::SYS_WAIT4 as c_long;
+pub const SYS_getpid: c_long = abi::SYS_GETPID as c_long;
+pub const SYS_getuid: c_long = abi::SYS_GETUID as c_long;
+pub const SYS_getgid: c_long = abi::SYS_GETGID as c_long;
+pub const SYS_kill: c_long = abi::SYS_KILL as c_long;
+pub const SYS_getcwd: c_long = abi::SYS_GETCWD as c_long;
+pub const SYS_chdir: c_long = abi::SYS_CHDIR as c_long;
+pub const SYS_unlink: c_long = abi::SYS_UNLINK as c_long;
+pub const SYS_rename: c_long = abi::SYS_RENAME as c_long;
+pub const SYS_mkdir: c_long = abi::SYS_MKDIR as c_long;
+pub const SYS_rmdir: c_long = abi::SYS_RMDIR as c_long;
+pub const SYS_dup: c_long = abi::SYS_DUP as c_long;
+pub const SYS_pipe: c_long = abi::SYS_PIPE as c_long;
+pub const SYS_dup2: c_long = abi::SYS_DUP2 as c_long;
+pub const SYS_lseek: c_long = abi::SYS_LSEEK as c_long;
+pub const SYS_ftruncate: c_long = abi::SYS_FTRUNCATE as c_long;
+pub const SYS_fstat: c_long = abi::SYS_FSTAT as c_long;
+pub const SYS_stat: c_long = abi::SYS_STAT as c_long;
+pub const SYS_stat_meta: c_long = abi::SYS_STAT_META as c_long;
+pub const SYS_fstat_meta: c_long = abi::SYS_FSTAT_META as c_long;
+pub const SYS_fchmod: c_long = abi::SYS_FCHMOD as c_long;
+pub const SYS_fchown: c_long = abi::SYS_FCHOWN as c_long;
+pub const SYS_chmod: c_long = abi::SYS_CHMOD as c_long;
+pub const SYS_chown: c_long = abi::SYS_CHOWN as c_long;
+pub const SYS_mmap: c_long = abi::SYS_MMAP as c_long;
+pub const SYS_munmap: c_long = abi::SYS_MUNMAP as c_long;
+pub const SYS_mprotect: c_long = abi::SYS_MPROTECT as c_long;
+pub const SYS_ioctl: c_long = abi::SYS_IOCTL as c_long;
+pub const SYS_select: c_long = abi::SYS_SELECT as c_long;
+pub const SYS_poll: c_long = abi::SYS_POLL as c_long;
 // FormaOS IPC primitives, used by the POSIX unnamed-semaphore adapter.
-pub const SYS_signal_create: c_long = forma_syscall_abi::SYS_SIGNAL_CREATE as c_long;
-pub const SYS_signal_post: c_long = forma_syscall_abi::SYS_SIGNAL_POST as c_long;
-pub const SYS_signal_wait: c_long = forma_syscall_abi::SYS_SIGNAL_WAIT as c_long;
-pub const SYS_signal_trywait: c_long = forma_syscall_abi::SYS_SIGNAL_TRYWAIT as c_long;
-pub const SYS_cap_close: c_long = forma_syscall_abi::SYS_CAP_CLOSE as c_long;
-pub const SYS_dsm_lookup: c_long = forma_syscall_abi::SYS_DSM_LOOKUP as c_long;
-pub const SYS_dsm_attach: c_long = forma_syscall_abi::SYS_DSM_ATTACH as c_long;
-pub const SYS_swapout: c_long = forma_syscall_abi::SYS_SWAPOUT as c_long;
-pub const SYS_system_write: c_long = forma_syscall_abi::SYS_SYSTEM_WRITE as c_long;
-pub const SYS_tty_col: c_long = forma_syscall_abi::SYS_TTY_COL as c_long;
-pub const SYS_pty_alloc: c_long = forma_syscall_abi::SYS_PTY_ALLOC as c_long;
-pub const SYS_pty_query: c_long = forma_syscall_abi::SYS_PTY_QUERY as c_long;
-pub const SYS_pty_open_slave: c_long = forma_syscall_abi::SYS_PTY_OPEN_SLAVE as c_long;
-pub const SYS_clock_gettime: c_long = forma_syscall_abi::SYS_CLOCK_GETTIME as c_long;
-pub const SYS_nanosleep: c_long = forma_syscall_abi::SYS_NANOSLEEP as c_long;
-pub const SYS_timerfd_create: c_long = forma_syscall_abi::SYS_TIMERFD_CREATE as c_long;
-pub const SYS_timerfd_settime: c_long = forma_syscall_abi::SYS_TIMERFD_SETTIME as c_long;
-pub const SYS_timerfd_gettime: c_long = forma_syscall_abi::SYS_TIMERFD_GETTIME as c_long;
-pub const SYS_sigaction: c_long = forma_syscall_abi::SYS_SIGACTION as c_long;
-pub const SYS_sigreturn: c_long = forma_syscall_abi::SYS_SIGRETURN as c_long;
-pub const SYS_sigprocmask: c_long = forma_syscall_abi::SYS_SIGPROCMASK as c_long;
-pub const SYS_sigrestorer: c_long = forma_syscall_abi::SYS_SIGRESTORER as c_long;
-pub const SYS_getrlimit: c_long = forma_syscall_abi::SYS_GETRLIMIT as c_long;
-pub const SYS_getrandom: c_long = forma_syscall_abi::SYS_GETRANDOM as c_long;
-pub const SYS_sysconf: c_long = forma_syscall_abi::SYS_SYSCONF as c_long;
-pub const SYS_sched_yield: c_long = forma_syscall_abi::SYS_SCHED_YIELD as c_long;
-pub const SYS_fcntl: c_long = forma_syscall_abi::SYS_FCNTL as c_long;
-pub const SYS_arch_prctl: c_long = forma_syscall_abi::SYS_ARCH_PRCTL as c_long;
-pub const SYS_getdents64: c_long = forma_syscall_abi::SYS_GETDENTS64 as c_long;
-pub const SYS_set_tid_address: c_long = forma_syscall_abi::SYS_SET_TID_ADDRESS as c_long;
-pub const SYS_reboot: c_long = forma_syscall_abi::SYS_REBOOT as c_long;
-pub const SYS_clone: c_long = forma_syscall_abi::SYS_CLONE as c_long;
-pub const SYS_prlimit64: c_long = forma_syscall_abi::SYS_PRLIMIT64 as c_long;
-pub const SYS_access: c_long = forma_syscall_abi::SYS_ACCESS as c_long;
-pub const SYS_umask: c_long = forma_syscall_abi::SYS_UMASK as c_long;
-pub const SYS_futex: c_long = forma_syscall_abi::SYS_FUTEX as c_long;
-pub const SYS_gettid: c_long = forma_syscall_abi::SYS_GETTID as c_long;
-pub const SYS_thread_exit: c_long = forma_syscall_abi::SYS_THREAD_EXIT as c_long;
+pub const SYS_signal_create: c_long = abi::SYS_SIGNAL_CREATE as c_long;
+pub const SYS_signal_post: c_long = abi::SYS_SIGNAL_POST as c_long;
+pub const SYS_signal_wait: c_long = abi::SYS_SIGNAL_WAIT as c_long;
+pub const SYS_signal_trywait: c_long = abi::SYS_SIGNAL_TRYWAIT as c_long;
+pub const SYS_cap_close: c_long = abi::SYS_CAP_CLOSE as c_long;
+pub const SYS_dsm_lookup: c_long = abi::SYS_DSM_LOOKUP as c_long;
+pub const SYS_dsm_attach: c_long = abi::SYS_DSM_ATTACH as c_long;
+pub const SYS_swapout: c_long = abi::SYS_SWAPOUT as c_long;
+pub const SYS_system_write: c_long = abi::SYS_SYSTEM_WRITE as c_long;
+pub const SYS_tty_col: c_long = abi::SYS_TTY_COL as c_long;
+pub const SYS_pty_alloc: c_long = abi::SYS_PTY_ALLOC as c_long;
+pub const SYS_pty_query: c_long = abi::SYS_PTY_QUERY as c_long;
+pub const SYS_pty_open_slave: c_long = abi::SYS_PTY_OPEN_SLAVE as c_long;
+pub const SYS_clock_gettime: c_long = abi::SYS_CLOCK_GETTIME as c_long;
+pub const SYS_nanosleep: c_long = abi::SYS_NANOSLEEP as c_long;
+pub const SYS_timerfd_create: c_long = abi::SYS_TIMERFD_CREATE as c_long;
+pub const SYS_timerfd_settime: c_long = abi::SYS_TIMERFD_SETTIME as c_long;
+pub const SYS_timerfd_gettime: c_long = abi::SYS_TIMERFD_GETTIME as c_long;
+pub const SYS_sigaction: c_long = abi::SYS_SIGACTION as c_long;
+pub const SYS_sigreturn: c_long = abi::SYS_SIGRETURN as c_long;
+pub const SYS_sigprocmask: c_long = abi::SYS_SIGPROCMASK as c_long;
+pub const SYS_sigrestorer: c_long = abi::SYS_SIGRESTORER as c_long;
+pub const SYS_getrlimit: c_long = abi::SYS_GETRLIMIT as c_long;
+pub const SYS_getrandom: c_long = abi::SYS_GETRANDOM as c_long;
+pub const SYS_sysconf: c_long = abi::SYS_SYSCONF as c_long;
+pub const SYS_sched_yield: c_long = abi::SYS_SCHED_YIELD as c_long;
+pub const SYS_fcntl: c_long = abi::SYS_FCNTL as c_long;
+pub const SYS_arch_prctl: c_long = abi::SYS_ARCH_PRCTL as c_long;
+pub const SYS_getdents64: c_long = abi::SYS_GETDENTS64 as c_long;
+pub const SYS_set_tid_address: c_long = abi::SYS_SET_TID_ADDRESS as c_long;
+pub const SYS_reboot: c_long = abi::SYS_REBOOT as c_long;
+pub const SYS_clone: c_long = abi::SYS_CLONE as c_long;
+pub const SYS_prlimit64: c_long = abi::SYS_PRLIMIT64 as c_long;
+pub const SYS_access: c_long = abi::SYS_ACCESS as c_long;
+pub const SYS_umask: c_long = abi::SYS_UMASK as c_long;
+pub const SYS_futex: c_long = abi::SYS_FUTEX as c_long;
+pub const SYS_gettid: c_long = abi::SYS_GETTID as c_long;
+pub const SYS_thread_exit: c_long = abi::SYS_THREAD_EXIT as c_long;
 
 pub const TIMER_ABSTIME: c_int = 1;
 pub const TFD_TIMER_ABSTIME: c_int = 1;
-pub const SYS_setuid: c_long = forma_syscall_abi::SYS_SETUID as c_long;
-pub const SYS_setpgid: c_long = forma_syscall_abi::SYS_SETPGID as c_long;
-pub const SYS_getpgrp: c_long = forma_syscall_abi::SYS_GETPGRP as c_long;
-pub const SYS_setsid: c_long = forma_syscall_abi::SYS_SETSID as c_long;
-pub const SYS_getpgid: c_long = forma_syscall_abi::SYS_GETPGID as c_long;
-pub const SYS_getsid: c_long = forma_syscall_abi::SYS_GETSID as c_long;
-pub const SYS_tcgetpgrp: c_long = forma_syscall_abi::SYS_TCGETPGRP as c_long;
-pub const SYS_tcsetpgrp: c_long = forma_syscall_abi::SYS_TCSETPGRP as c_long;
-pub const SYS_setgid: c_long = forma_syscall_abi::SYS_SETGID as c_long;
-pub const SYS_fstatat: c_long = forma_syscall_abi::SYS_FSTATAT as c_long;
-pub const SYS_openat: c_long = forma_syscall_abi::SYS_OPENAT as c_long;
-pub const SYS_mkdirat: c_long = forma_syscall_abi::SYS_MKDIRAT as c_long;
-pub const SYS_unlinkat: c_long = forma_syscall_abi::SYS_UNLINKAT as c_long;
-pub const SYS_renameat: c_long = forma_syscall_abi::SYS_RENAMEAT as c_long;
-pub const SYS_fchdir: c_long = forma_syscall_abi::SYS_FCHDIR as c_long;
-pub const SYS_getenv: c_long = forma_syscall_abi::SYS_GETENV as c_long;
-pub const SYS_setenv: c_long = forma_syscall_abi::SYS_SETENV as c_long;
-pub const SYS_unsetenv: c_long = forma_syscall_abi::SYS_UNSETENV as c_long;
-pub const SYS_brk: c_long = forma_syscall_abi::SYS_BRK as c_long;
-pub const SYS_msync: c_long = forma_syscall_abi::SYS_MSYNC as c_long;
-pub const SYS_utimensat: c_long = forma_syscall_abi::SYS_UTIMENSAT as c_long;
-pub const SYS_futimens: c_long = forma_syscall_abi::SYS_FUTIMENS as c_long;
+pub const SYS_setuid: c_long = abi::SYS_SETUID as c_long;
+pub const SYS_setpgid: c_long = abi::SYS_SETPGID as c_long;
+pub const SYS_getpgrp: c_long = abi::SYS_GETPGRP as c_long;
+pub const SYS_setsid: c_long = abi::SYS_SETSID as c_long;
+pub const SYS_getpgid: c_long = abi::SYS_GETPGID as c_long;
+pub const SYS_getsid: c_long = abi::SYS_GETSID as c_long;
+pub const SYS_tcgetpgrp: c_long = abi::SYS_TCGETPGRP as c_long;
+pub const SYS_tcsetpgrp: c_long = abi::SYS_TCSETPGRP as c_long;
+pub const SYS_setgid: c_long = abi::SYS_SETGID as c_long;
+pub const SYS_fstatat: c_long = abi::SYS_FSTATAT as c_long;
+pub const SYS_openat: c_long = abi::SYS_OPENAT as c_long;
+pub const SYS_mkdirat: c_long = abi::SYS_MKDIRAT as c_long;
+pub const SYS_unlinkat: c_long = abi::SYS_UNLINKAT as c_long;
+pub const SYS_renameat: c_long = abi::SYS_RENAMEAT as c_long;
+pub const SYS_fchdir: c_long = abi::SYS_FCHDIR as c_long;
+pub const SYS_getenv: c_long = abi::SYS_GETENV as c_long;
+pub const SYS_setenv: c_long = abi::SYS_SETENV as c_long;
+pub const SYS_unsetenv: c_long = abi::SYS_UNSETENV as c_long;
+pub const SYS_brk: c_long = abi::SYS_BRK as c_long;
+pub const SYS_msync: c_long = abi::SYS_MSYNC as c_long;
+pub const SYS_utimensat: c_long = abi::SYS_UTIMENSAT as c_long;
+pub const SYS_futimens: c_long = abi::SYS_FUTIMENS as c_long;
 
 // POSIX identity triplet + AT-suffixed ownership calls (Forma numbering).
-pub const SYS_geteuid: c_long = forma_syscall_abi::SYS_GETEUID as c_long;
-pub const SYS_getegid: c_long = forma_syscall_abi::SYS_GETEGID as c_long;
-pub const SYS_getgroups: c_long = forma_syscall_abi::SYS_GETGROUPS as c_long;
-pub const SYS_setgroups: c_long = forma_syscall_abi::SYS_SETGROUPS as c_long;
-pub const SYS_seteuid: c_long = forma_syscall_abi::SYS_SETEUID as c_long;
-pub const SYS_setegid: c_long = forma_syscall_abi::SYS_SETEGID as c_long;
-pub const SYS_setreuid: c_long = forma_syscall_abi::SYS_SETREUID as c_long;
-pub const SYS_setregid: c_long = forma_syscall_abi::SYS_SETREGID as c_long;
-pub const SYS_setresuid: c_long = forma_syscall_abi::SYS_SETRESUID as c_long;
-pub const SYS_setresgid: c_long = forma_syscall_abi::SYS_SETRESGID as c_long;
-pub const SYS_getresuid: c_long = forma_syscall_abi::SYS_GETRESUID as c_long;
-pub const SYS_getresgid: c_long = forma_syscall_abi::SYS_GETRESGID as c_long;
-pub const SYS_lchown: c_long = forma_syscall_abi::SYS_LCHOWN as c_long;
-pub const SYS_faccessat: c_long = forma_syscall_abi::SYS_FACCESSAT as c_long;
-pub const SYS_fchmodat: c_long = forma_syscall_abi::SYS_FCHMODAT as c_long;
-pub const SYS_fchownat: c_long = forma_syscall_abi::SYS_FCHOWNAT as c_long;
+pub const SYS_geteuid: c_long = abi::SYS_GETEUID as c_long;
+pub const SYS_getegid: c_long = abi::SYS_GETEGID as c_long;
+pub const SYS_getgroups: c_long = abi::SYS_GETGROUPS as c_long;
+pub const SYS_setgroups: c_long = abi::SYS_SETGROUPS as c_long;
+pub const SYS_seteuid: c_long = abi::SYS_SETEUID as c_long;
+pub const SYS_setegid: c_long = abi::SYS_SETEGID as c_long;
+pub const SYS_setreuid: c_long = abi::SYS_SETREUID as c_long;
+pub const SYS_setregid: c_long = abi::SYS_SETREGID as c_long;
+pub const SYS_setresuid: c_long = abi::SYS_SETRESUID as c_long;
+pub const SYS_setresgid: c_long = abi::SYS_SETRESGID as c_long;
+pub const SYS_getresuid: c_long = abi::SYS_GETRESUID as c_long;
+pub const SYS_getresgid: c_long = abi::SYS_GETRESGID as c_long;
+pub const SYS_lchown: c_long = abi::SYS_LCHOWN as c_long;
+pub const SYS_faccessat: c_long = abi::SYS_FACCESSAT as c_long;
+pub const SYS_fchmodat: c_long = abi::SYS_FCHMODAT as c_long;
+pub const SYS_fchownat: c_long = abi::SYS_FCHOWNAT as c_long;
 
 // Tripwires: libc's aliases must track abi/syscall_numbers.rs exactly.
 // Written as zero-sized array checks instead of assert! because this crate
@@ -317,8 +313,8 @@ const _: [(); 0] = [(); (SYS_openat == 499) as usize - 1];
 const _: [(); 0] = [(); (SYS_fstatat == 493) as usize - 1];
 const _: [(); 0] = [(); (SYS_utimensat == 547) as usize - 1];
 const _: [(); 0] = [(); (SYS_futimens == 546) as usize - 1];
-const _: [(); 0] = [(); (SYS_lseek == forma_syscall_abi::SYS_LSEEK as c_long) as usize - 1];
-const _: [(); 0] = [(); (SYS_sysconf == forma_syscall_abi::SYS_SYSCONF as c_long) as usize - 1];
+const _: [(); 0] = [(); (SYS_lseek == abi::SYS_LSEEK as c_long) as usize - 1];
+const _: [(); 0] = [(); (SYS_sysconf == abi::SYS_SYSCONF as c_long) as usize - 1];
 const _: [(); 0] = [(); (SYS_geteuid == 871) as usize - 1];
 const _: [(); 0] = [(); (SYS_getegid == 872) as usize - 1];
 const _: [(); 0] = [(); (SYS_getgroups == 873) as usize - 1];

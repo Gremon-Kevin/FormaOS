@@ -114,14 +114,47 @@ fn is_used(state: &PmmState, frame: usize) -> bool {
     unsafe { *bitmap_word(region, offset / 32) & (1u32 << (offset % 32)) != 0 }
 }
 
+/// 持锁状态下直接读帧引用计数(不许再锁 PMM)。
+fn frame_refs(state: &PmmState, frame: usize) -> u32 {
+    let index = match region_index(state, frame) {
+        Some(index) => index,
+        None => return 0,
+    };
+    let region = state.regions[index];
+    unsafe { *((region.refcounts_addr as *const u32).add(frame - region.first_frame)) }
+}
+
+/// 探测器:发放仍带引用的帧 = 活帧二卖。位图对自由帧是唯一事实源,
+/// 引用>0 的帧位图位不可能经 free_frame 清除(会被拒)——除非位图被
+/// 外部写穿或复用窗口漏洞。在分配点直接报出帧号+调用点。
+fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) {
+    static HANDOUT: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = HANDOUT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < 8 {
+        crate::flight::trace(43, phys | ((refs as u64) << 32));
+        crate::idt::serial_line("[PMM] HANDOUT of live frame (bit clear, refs>0)");
+        crate::idt::serial_hex_line("[PMM] frame phys=", phys);
+        crate::idt::serial_hex_line("[PMM] refs=", refs as u64);
+        crate::idt::serial_line(&alloc::format!(
+            "[PMM] alloc caller={}:{}",
+            caller.file(),
+            caller.line()
+        ));
+    }
+}
+
 /// Allocate one physical frame.  Returns physical address or None.
+#[track_caller]
 pub fn alloc_frame() -> Option<PhysAddr> {
     alloc_frame_below(PhysAddr::MAX)
 }
 
 /// Allocate one frame below an exclusive physical-address limit. DMA users
 /// with a 32-bit descriptor format must request this explicitly.
+#[track_caller]
 pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
+    let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     // Next-fit: try each region starting from its saved cursor, wrapping once.
     for region_index in 0..state.regions.len() {
@@ -152,6 +185,10 @@ pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
                     }
                     if !is_used(&state, frame) {
                         mark_used(&mut state, frame);
+                        let refs = frame_refs(&state, frame);
+                        if refs != 0 {
+                            probe_handout((frame * PAGE_SIZE) as PhysAddr, refs, caller);
+                        }
                         // Advance cursor past this word for the next call.
                         state.regions[region_index].next_word =
                             if w + 1 < bitmap_words { w + 1 } else { 0 };
@@ -166,16 +203,19 @@ pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
 }
 
 /// Allocate `n` contiguous frames (used for kernel stacks).
+#[track_caller]
 pub fn alloc_frames(n: usize) -> Option<PhysAddr> {
     alloc_frames_on_node(n, None)
 }
 
 /// Allocate contiguous frames from a requested NUMA node. `None` retains the
 /// historic first-available policy; `Some(node)` never silently falls back.
+#[track_caller]
 pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
     if n == 0 {
         return None;
     }
+    let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
@@ -193,6 +233,10 @@ pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
                     for f in start..start + n {
                         mark_used(&mut state, f);
                     }
+                    let refs = frame_refs(&state, start);
+                    if refs != 0 {
+                        probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
+                    }
                     return Some((start * PAGE_SIZE) as PhysAddr);
                 }
             } else {
@@ -207,12 +251,15 @@ pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
 /// Allocate `n` physically-contiguous 2-MiB units with a 2-MiB-aligned base.
 /// This is intentionally separate from `alloc_frames`: a contiguous but
 /// unaligned run cannot be installed as an x86_64 huge PDE.
+#[track_caller]
 pub fn alloc_huge_frames(n: usize) -> Option<PhysAddr> {
     alloc_huge_frames_on_node(n, None)
 }
 
 /// NUMA-aware 2-MiB allocator. See `alloc_frames_on_node` for node policy.
+#[track_caller]
 pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+    let caller = core::panic::Location::caller();
     let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
     if frames == 0 { return None; }
     let mut state = PMM.lock();
@@ -225,6 +272,10 @@ pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr>
         while start.checked_add(frames)? <= end {
             if (start..start + frames).all(|frame| !is_used(&state, frame)) {
                 for frame in start..start + frames { mark_used(&mut state, frame); }
+                let refs = frame_refs(&state, start);
+                if refs != 0 {
+                    probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
+                }
                 return Some((start * PAGE_SIZE) as PhysAddr);
             }
             start = start.checked_add(HUGE_PAGE_FRAMES)?;
@@ -235,10 +286,12 @@ pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr>
 }
 
 /// Allocate `n` contiguous frames below an exclusive physical address limit.
+#[track_caller]
 pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
     if n == 0 {
         return None;
     }
+    let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
@@ -257,6 +310,10 @@ pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
                 if count == n {
                     for f in start..start + n {
                         mark_used(&mut state, f);
+                    }
+                    let refs = frame_refs(&state, start);
+                    if refs != 0 {
+                        probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
                     }
                     return Some((start * PAGE_SIZE) as PhysAddr);
                 }
@@ -277,7 +334,9 @@ pub fn alloc_user_frame() -> Option<PhysAddr> {
 }
 
 /// Free a single frame at physical address.
+#[track_caller]
 pub fn free_frame(phys: PhysAddr) {
+    let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     let frame = phys as usize / PAGE_SIZE;
     if !is_used(&state, frame) {
@@ -302,6 +361,11 @@ pub fn free_frame(phys: PhysAddr) {
             crate::idt::serial_line("[PMM] free with refs>0");
             crate::idt::serial_hex_line("[PMM] frame phys=", phys);
             crate::idt::serial_hex_line("[PMM] refs=", refs as u64);
+            crate::idt::serial_line(&alloc::format!(
+                "[PMM] free caller={}:{}",
+                caller.file(),
+                caller.line()
+            ));
         }
         return;
     }
@@ -313,6 +377,32 @@ pub fn free_frame(phys: PhysAddr) {
 pub fn free_frames(phys: PhysAddr, n: usize) {
     for i in 0..n {
         free_frame(phys + (i * PAGE_SIZE) as PhysAddr);
+    }
+}
+
+// -----------------------------------------------------------------------
+// 页表页专用分配/释放:表页终身持 refs=1。
+//
+// 2026-10-10 崩溃取证(_serial_54944):shell 的 PD 表页被写成 rtld 符号
+// 字符串暂存、正文页被原地清零——PMM 把仍被活页表引用的帧再次发放。
+// 表页此前 refs 恒 0:任何错配的 free_frame(活表页)都会**静默**归还
+// PMM(两个探针都抓不到),alloc 随即改发给新主人,ensure_table 清零/
+// loader 写内容直接踩穿原属主的页表与数据。改为 refs=1 后:
+//   * 错配 free_frame(活表页) → "[PMM] free with refs>0" 探针拒绝;
+//   * 位图被外部清位后改发   → HANDOUT 探针(refs>0 发放)在分配点报出;
+//   * 正常释放必须走 free_table_frame(唯一属主:dec→0→free)。
+// -----------------------------------------------------------------------
+#[track_caller]
+pub fn alloc_table_frame() -> Option<PhysAddr> {
+    let phys = alloc_frame_below(0x4000_0000)?;
+    inc_refcount(phys);
+    Some(phys)
+}
+
+#[track_caller]
+pub fn free_table_frame(phys: PhysAddr) {
+    if dec_refcount(phys) == 0 {
+        free_frame(phys);
     }
 }
 
@@ -548,6 +638,7 @@ pub fn init(info: &BootInfo) {
     let free = state.stats.1 * PAGE_SIZE / 1024;
     let frames = state.stats.1;
     drop(state);
+    publish_lockfree_snapshot();
     println!(
         "[PMM] {} KiB early, {} KiB free ({} frames)",
         total, free, frames
@@ -586,6 +677,8 @@ pub fn enable_high_memory() {
         state.stats.1 * PAGE_SIZE / 1024,
         state.regions.len(),
     );
+    drop(state);
+    publish_lockfree_snapshot();
 }
 
 /// 枚举全部管理帧范围 (起始物理地址, 帧数)——供 VMM 启动预映射使用。
@@ -602,5 +695,90 @@ pub fn for_each_frame_range(mut f: impl FnMut(PhysAddr, usize)) {
     };
     for (first_phys, frame_count) in ranges {
         f(first_phys, frame_count);
+    }
+}
+
+// -----------------------------------------------------------------------
+// IRQ 取证只读快照(无锁)。
+//
+// 周期页表审计运行在 IRQ0 上下文:那里不能拿 PMM 锁——被打断的任务
+// 若正持锁分配,IRQ 内自旋即死锁。regions 的结构(范围 + 元数据地址)
+// 在 init/enable_high_memory 之后不再变动,发布成只读快照即可安全
+// 直读:分配位/引用计数与持锁写者的竞争最多读到瞬态旧值,不影响
+// 腐败判定(腐败是持续态,不是单帧瞬态)。
+// -----------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct LfRegion {
+    first_phys: u64,
+    frame_count: u64,
+    bitmap_addr: usize,
+    refcounts_addr: usize,
+}
+
+const LF_REGIONS_MAX: usize = 16;
+const LF_EMPTY: LfRegion = LfRegion {
+    first_phys: 0,
+    frame_count: 0,
+    bitmap_addr: 0,
+    refcounts_addr: 0,
+};
+static LF_REGIONS: SpinLock<[LfRegion; LF_REGIONS_MAX]> =
+    SpinLock::new([LF_EMPTY; LF_REGIONS_MAX]);
+
+/// 把当前 regions 发布进无锁快照。boot 期调用两次:init 末尾与
+/// enable_high_memory 末尾(锁序恒为 PMM → LF,读取方只碰 LF)。
+pub fn publish_lockfree_snapshot() {
+    let state = PMM.lock();
+    let mut lf = LF_REGIONS.lock();
+    for slot in lf.iter_mut() {
+        *slot = LfRegion { first_phys: 0, frame_count: 0, bitmap_addr: 0, refcounts_addr: 0 };
+    }
+    for (slot, region) in lf.iter_mut().zip(state.regions.iter()) {
+        *slot = LfRegion {
+            first_phys: region.first_frame as u64 * PAGE_SIZE as u64,
+            frame_count: region.frame_count as u64,
+            bitmap_addr: region.bitmap_addr,
+            refcounts_addr: region.refcounts_addr,
+        };
+    }
+}
+
+#[inline]
+fn lf_lookup(phys: u64) -> Option<LfRegion> {
+    let lf = LF_REGIONS.try_lock()?;
+    lf.iter()
+        .find(|r| {
+            r.frame_count != 0
+                && phys >= r.first_phys
+                && phys - r.first_phys < r.frame_count * PAGE_SIZE as u64
+        })
+        .copied()
+}
+
+/// 无锁:帧是否落在 PMM 管理区内(任何 RAM 区域)。
+pub fn frame_is_managed_relaxed(phys: u64) -> bool {
+    lf_lookup(phys).is_some()
+}
+
+/// 无锁:帧分配位(false = 已归还空闲池)。未管理帧返回 true(保守不告警)。
+pub fn frame_in_use_relaxed(phys: u64) -> bool {
+    match lf_lookup(phys) {
+        Some(r) => {
+            let frame = ((phys - r.first_phys) / PAGE_SIZE as u64) as usize;
+            let (word, bit) = (frame / 32, frame % 32);
+            unsafe { *(r.bitmap_addr as *const u32).add(word) & (1u32 << bit) != 0 }
+        }
+        None => true,
+    }
+}
+
+/// 无锁:帧引用计数(取证)。未管理帧返回 0。
+pub fn get_refcount_relaxed(phys: u64) -> u32 {
+    match lf_lookup(phys) {
+        Some(r) => {
+            let frame = ((phys - r.first_phys) / PAGE_SIZE as u64) as usize;
+            unsafe { *(r.refcounts_addr as *const u32).add(frame) }
+        }
+        None => 0,
     }
 }

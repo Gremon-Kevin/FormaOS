@@ -21,7 +21,7 @@
 
 use crate::filesystem::{FileSystem, FsError};
 use crate::inode::{Inode, InodeKind};
-use crate::procfs::{is_procfs, ProcFs};
+use crate::procfs::{is_service_proc, ProcFs};
 use crate::service_fs as svc;
 #[cfg(feature = "redoxfs")]
 use crate::redoxfs_fs;
@@ -49,8 +49,12 @@ pub enum FsBackend {
 impl FsBackend {
     /// 根据已 resolve 的绝对路径自动选择后端。
     pub fn for_path(abs: &str) -> Self {
-        if is_procfs(abs) {
+        if abs == "/State/security" || abs.starts_with("/State/security/") {
+            // 安全审计（DAC 环）内核侧合成，不外迁。
             FsBackend::Proc
+        } else if is_service_proc(abs) {
+            // Phase P：/proc 与 /State/proc 数据面由 sysmgr 服务（svc:sys）。
+            FsBackend::Sys
         } else if abs == "/dev" || abs.starts_with("/dev/") {
             FsBackend::Dev
         } else if abs == "/sys" || abs.starts_with("/sys/") {

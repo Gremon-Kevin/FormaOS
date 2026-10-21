@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 // ABI 编号来自独立 crate（阶段一收敛）；保留 abi 局部名，syscall 模块树
 // 内 159+ 处 abi::SYS_* 引用零改动。
-pub use forma_abi as abi;
+pub use abi;
 
 // -----------------------------------------------------------------------
 // Current trap frame pointer
@@ -558,8 +558,12 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
     let cur_cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_cr3); }
     let cr3_pd = vmm::UserPageDir { phys: (cur_cr3 & !0xFFF) as u64, pcid: 0 };
-    for i in 0..out.len() {
-        let va = match virt.checked_add(i as u64) {
+    // 按页解析 + 页内整块拷贝:resolve_user_phys 每次都是完整 4 级页表
+    // 走查 + CR3 切换,逐字节调用会让 128KB 的 blit 带宽变成 13 万次走查
+    // (TCG 下数分钟级"假死")。走查次数 = 页数,与 write_user 同构。
+    let mut done = 0usize;
+    while done < out.len() {
+        let va = match virt.checked_add(done as u64) {
             Some(v) => v,
             None => return Err(EFAULT),
         };
@@ -567,7 +571,17 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
             Some(p) => p,
             None => return Err(EFAULT),
         };
-        out[i] = unsafe { vmm::under_kern_pd(|| *vmm::phys_win(phys)) };
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (out.len() - done).min(0x1000 - page_off);
+        unsafe {
+            vmm::under_kern_pd(|| {
+                let src = vmm::phys_win(phys) as *const u8;
+                for k in 0..chunk {
+                    out[done + k] = *src.add(k);
+                }
+            });
+        }
+        done += chunk;
     }
     Ok(out.len())
 }
@@ -625,7 +639,8 @@ use sys_fs::{
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
-    sys_console_write, sys_mknod, sys_open, sys_openat, sys_pty_alloc, sys_pty_open_slave, sys_pty_query, sys_read, sys_rename, sys_rmdir, sys_rtc_read,
+    sys_console_write, sys_fb_info, sys_mknod, sys_open, sys_openat, sys_pty_alloc,
+    sys_pty_open_slave, sys_pty_query, sys_read, sys_rename, sys_rmdir, sys_rtc_read,
     sys_stat, sys_unlink, sys_write,
 };
 use sys_ipc::{
@@ -899,6 +914,22 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_PTY_QUERY as u64 => return sys_pty_query(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_PTY_OPEN_SLAVE as u64 => return sys_pty_open_slave(a as u32, b as u32) as i64 as u64,
         n if n == abi::SYS_CONSOLE_WRITE as u64 => return sys_console_write(a, b as u32) as i64 as u64,
+        n if n == abi::SYS_FB_INFO as u64 => return sys_fb_info(a, b as u32) as i64 as u64,
+        n if n == abi::SYS_FB_BLIT as u64 => {
+            let r = sys_fs::sys_fb_blit(a, b, c);
+            return (r as u64) & 0xFFFFFFFF;
+        },
+        n if n == abi::SYS_FB_TAKEOVER as u64 => {
+            let r = sys_fs::sys_fb_takeover();
+            return (r as u64) & 0xFFFFFFFF;
+        },
+        n if n == abi::SYS_FB_RELEASE as u64 => {
+            let r = sys_fs::sys_fb_release();
+            return (r as u64) & 0xFFFFFFFF;
+        },
+        n if n == abi::SYS_FB_SNAPSHOT as u64 => {
+            return sys_fs::sys_fb_snapshot(a, b as u32) as i64 as u64;
+        },
     n if n == abi::SYS_SCHED_SETAFFINITY as u64 => return sys_sched_setaffinity(a as i32, b, c) as i64 as u64,
     n if n == abi::SYS_SCHED_GETAFFINITY as u64 => return sys_sched_getaffinity(a as i32, b, c) as i64 as u64,
     n if n == abi::SYS_LAST_SCHED as u64 => return sys_last_sched(a as i32) as i64 as u64,

@@ -13,7 +13,7 @@ static CAUGHT: AtomicU32 = AtomicU32::new(0);
 extern "C" fn on_signal(sig: i32) { CAUGHT.store(sig as u32, Ordering::SeqCst); }
 
 // 信号返回蹦床由 libSystem 统一提供(signal/sigaction 自动安装
-// forma_sigrestorer),程序自带 restorer 的做法已废止。
+// sigrestorer),程序自带 restorer 的做法已废止。
 fn signal(sig: i64, handler: usize) -> i64 { unsafe { libc::signal(sig as i32, handler) as i64 } }
 fn kill(pid: i64, sig: i64) -> i64 { unsafe { libc::kill(pid as i32, sig as i32) as i64 } }
 fn fork() -> i64 { unsafe { libc::fork() as i64 } }

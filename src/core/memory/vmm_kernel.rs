@@ -61,7 +61,9 @@ unsafe fn ensure_child(parent_phys: u64, index: usize) -> u64 {
     // Page-table metadata is kept in the permanently identity-mapped low
     // region. This is an implementation detail, not a limit on RAM: mapped
     // leaf pages may reside at any physical address reported by the handoff.
-    let child = crate::pmm::alloc_frame_below(0x4000_0000)
+    // 表页走 alloc_table_frame(终身持 refs=1,见 pmm.rs):防错配 free_frame
+    // 静默偷走活的高端映射页表页。
+    let child = crate::pmm::alloc_table_frame()
         .expect("out of low memory for physical-map page tables");
     let child_ptr = table_ptr(child);
     for i in 0..512 {
@@ -117,7 +119,17 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
                 if PREMAP_DONE.load(core::sync::atomic::Ordering::Acquire) {
                     // 预映射覆盖全部管理 RAM;走到这里说明是 MMIO/非常规物理地址
                     // (或漏登记的 RAM)——取证而非 panic,保持可用性。
-                    crate::idt::serial_hex_line("[VMM] late phys mapping phys=", phys);
+                    // 逐页打印曾在 8MB GOP 帧缓冲上映射时刷出 2042 行串口噪音:
+                    // 按 2MiB 区域去重,每区域只记首址,多设备各占一条,
+                    // "VGA LFB 在 0xC00000000"一类的取证价值不丢。
+                    static LAST_LATE_REGION: core::sync::atomic::AtomicU64 =
+                        core::sync::atomic::AtomicU64::new(u64::MAX);
+                    let region = page >> 21;
+                    let prev =
+                        LAST_LATE_REGION.swap(region, core::sync::atomic::Ordering::AcqRel);
+                    if prev != region {
+                        crate::idt::serial_hex_line("[VMM] late phys mapping phys=", phys);
+                    }
                 }
             }
         }
@@ -275,8 +287,8 @@ pub fn aperture_phys(va_base: usize, index: usize) -> Option<u64> {
 
 pub fn switch_pd(pd: &UserPageDir) {
     unsafe {
-        let flags: u64;
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
+        // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
+        let flags = crate::irqsave::save_cli();
         // CR3 with PCID: bits [11:0] = PCID, bit 63 = 0 (flush TLB for this PCID).
         // When PCIDE=0 the low 12 bits of CR3 must be 0, so check first.
         let cr4: u64;
@@ -287,14 +299,13 @@ pub fn switch_pd(pd: &UserPageDir) {
             pd.phys
         };
         core::arch::asm!("mov cr3, {0}", in(reg) cr3);
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
+        crate::irqsave::restore(flags);
     }
 }
 
 pub fn switch_kernel_pd() {
     unsafe {
-        let flags: u64;
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
+        let flags = crate::irqsave::save_cli();
         let cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
         let kpml4 = (&raw const KERN_PML4) as u64;
@@ -306,7 +317,7 @@ pub fn switch_kernel_pd() {
             kpml4
         };
         core::arch::asm!("mov cr3, {0}", in(reg) cr3);
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
+        crate::irqsave::restore(flags);
     }
 }
 

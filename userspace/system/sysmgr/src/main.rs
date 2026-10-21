@@ -7,7 +7,7 @@
 // 取代传统 sysfs 的"以文件系统接口管理服务"：服务是进程，由 SysMgr
 // 直接 fork/exec/waitpid/重启，不暴露任何 sysfs 挂载点。
 //
-// 服务定义来自配置文件 /System/etc/services.conf（声明式，改配置即增删
+// 服务定义来自配置文件 /Config/system/service.conf（声明式，改配置即增删
 // 服务，无需重编译）：
 //   # name     path                   restart   [pipefrom]
 //   drivermgr  /System/bin/drivermgr  true
@@ -26,6 +26,7 @@
 // 用内核调度统计（sys_schedstat=349）监测运行时间推进，僵死则 SIGKILL；
 // 由本服务的 waitpid 循环捕获退出并按策略重启。
 use libc;
+use libsystem::util::{now_ms, put_str, put_u64};
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -68,42 +69,33 @@ fn exit(code: i64) -> ! {
 // attach 后写入 "start <name>" 请求；sysmgr 轮询消费。布局与内核 kbdchan
 // 一致：head/tail/cap 在帧头，buf 在偏移 16。
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
+    unsafe { libsystem::api::shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
+    unsafe { libsystem::api::dsm_attach(shm) }
 }
 fn svc_register(which: u64, shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_svc_register(which, shm) }
+    unsafe { libsystem::api::svc_register(which, shm) }
 }
 
 const CTL_BUF_SIZE: usize = 256;
-const CTL_HEADER: usize = 16;
-const CTL_SLOT: usize = 256;
-const CTL_RING: usize = (4096 - CTL_HEADER) / CTL_SLOT;
-
-/// 读取控制通道下一条请求。返回 Some(消息字节) 或 None（无新消息）。
-/// 存量修复:单槽消费 → 与 devmgr ctl_push 配套的环形消费(tail 推进)。
-fn ctl_poll(ptr: *mut u8, _last_head: &mut u32) -> Option<[u8; 256]> {
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
-        if tail == head {
-            return None;
-        }
-        let slot = ptr.add(CTL_HEADER + (tail as usize % CTL_RING) * CTL_SLOT);
-        let mut msg = [0u8; CTL_BUF_SIZE];
-        core::ptr::copy_nonoverlapping(slot, msg.as_mut_ptr(), CTL_BUF_SIZE);
-        core::ptr::write_volatile(ptr.add(4) as *mut u32, tail.wrapping_add(1));
-        *_last_head = tail;
-        Some(msg)
+/// 读取控制通道下一条请求（Phase D port 版）：ctl 请求端口上非阻塞
+/// tryrecv。devmgr 的按需启动通知经 port_send 直达，无需回复。
+fn ctl_poll(ctl_fd: i32) -> Option<[u8; 128]> {
+    let mut msg = [0u8; 128];
+    let n = unsafe {
+        libsystem::api::port_recv_timeout(ctl_fd as i64, msg.as_mut_ptr(), msg.len(), core::ptr::null_mut(), 0, 0)
+    };
+    if n <= 0 {
+        return None;
     }
+    Some(msg)
 }
 
 // ===== 服务表（配置文件驱动） =====
 
 const MAX_SERVICES: usize = 16;
-const CONF_PATH: &[u8] = b"/System/etc/services.conf\0";
+const CONF_PATH: &[u8] = b"/Config/system/service.conf\0";
 
 #[derive(Clone, Copy)]
 struct Service {
@@ -121,7 +113,7 @@ struct Service {
     uid: u32,
     gid: u16,
     /// 启动门（解耦机制）：非空 = fork 前轮询等待该路径出现。
-    /// 依赖声明在 services.conf（`after <路径>`），本服务不知道
+    /// 依赖声明在 service.conf（`after <路径>`），本服务不知道
     /// 路径的含义（例：init 写 /State/.bootready 表示 fixup 完成）。
     after: [u8; 64],
 }
@@ -146,7 +138,7 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
     let mut count = 0usize;
     let fd = unsafe { libc::open((CONF_PATH).as_ptr() as *const libc::c_char, libc::O_RDONLY as libc::c_int, 0) };
     if fd < 0 {
-        put_str("[sysmgr] WARN cannot open services.conf\n");
+        put_str("[sysmgr] WARN cannot open service.conf\n");
         return 0;
     }
     let mut buf = [0u8; 4096];
@@ -251,26 +243,8 @@ fn parse_num(b: &[u8]) -> Option<u32> {
     Some(v)
 }
 
-// ===== 输出 =====
+// ===== 输出（put_str/put_u64 统一来自 libsystem::util） =====
 
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
-fn put_u64(v: u64) {
-    if v == 0 {
-        put_str("0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut n = v;
-    let mut i = 19;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-    }
-    let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
-}
 fn put_name(name: &[u8]) {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let _ = unsafe { libc::write(1 as i32, (&name[..end]).as_ptr() as *const libc::c_void, (&name[..end]).len() as usize) };
@@ -319,8 +293,11 @@ fn wait_after_gate(svc: &Service) {
 
 fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVICES], pipe_r: &[i32; MAX_SERVICES], pipe_w: &[i32; MAX_SERVICES]) {
     let svc = &services[index];
+    let t_gate0 = now_ms();
     wait_after_gate(svc);
+    let t_gate1 = now_ms();
     let pid = fork();
+    let t_fork = now_ms();
     if pid == 0 {
         // child：服务身份降权（DAC）。先 gid 后 uid；0 = 保持 root。
         // 内核 setuid(root) 会整体替换三元组，故 exec 前一次性完成。
@@ -365,7 +342,15 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
         put_name(&svc.name);
         put_str(" pid=");
         put_u64(pid as u64);
-        put_str("\n");
+        // 启动归因遥测:gate=after 等待,fork=fork() 调用本体
+        // (地址空间克隆 + 子进程排程往返)。t= 墙内单调钟。
+        put_str(" gate=+");
+        put_u64(t_gate1 - t_gate0);
+        put_str(" fork=+");
+        put_u64(t_fork - t_gate1);
+        put_str("ms t=");
+        put_u64(t_fork);
+        put_str("ms\n");
     } else {
         put_str("[sysmgr] fork failed for ");
         put_name(&svc.name);
@@ -377,31 +362,54 @@ fn exit_code(status: i32) -> i32 {
     (status >> 8) & 0xff
 }
 
-// ===== /sys io 服务：响应内核 VFS 转发（POSIX 兼容层） =====
-// 程序 open/read/stat/readdir /sys/* 时，内核经 sysmgr-io 共享通道把请求
-// 转发到本服务。协议与内核 service_fs.rs 一致（同 devmgr-io 布局）。
-const IO_HEADER: usize = 16;
-const IO_SLOT: usize = 256;
-const IO_RING: usize = (4096 - IO_HEADER) / IO_SLOT;
+// ===== /sys io 服务：响应内核 VFS 转发（POSIX 兼容层，Phase D port 化） =====
+// 程序 open/read/stat/readdir /sys/* 时，内核把请求记录发到本服务的请求
+// 端口（发布名 "svc:sys"），caps[0] 携带内核回复端口能力；处理后经该
+// 能力发回响应记录（correlation 原样回带）。
 const IO_DATA_MAX: usize = 80;
 
-fn io_rsp(slot: *mut u8, err: i32, size: u64, is_dir: bool, data: &[u8]) {
+/// 响应帧构造：[RecordHeader(what/correlation 原样)][SvcRspBody]。
+fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &[u8]) -> ([u8; 192], usize) {
     // DAC 语义：目录 0755、服务节点 0666（与 devmgr 一致；0444 会在
     // 登录用户降权后挡住 /sys 节点读写）。
     let mode: u16 = if is_dir { 0o755 } else { 0o666 };
+    let hdr = abi::ipc::RecordHeader {
+        magic: abi::ipc::REC_MAGIC,
+        flags: 0,
+        what,
+        _pad: 0,
+        correlation: corr,
+        reply_to: 0,
+        reserved: 0,
+    };
+    let mut d = [0u8; IO_DATA_MAX];
+    let n = data.len().min(IO_DATA_MAX);
+    d[..n].copy_from_slice(&data[..n]);
+    let body = abi::ipc::SvcRspBody {
+        err,
+        size,
+        is_dir: is_dir as u8,
+        mode,
+        ctime: 0,
+        mtime: 0,
+        dlen: n as u32,
+        _pad: 0,
+        data: d,
+    };
+    let mut frame = [0u8; 192];
     unsafe {
-        core::ptr::write_volatile(slot.add(139) as *mut i32, err);
-        core::ptr::write_volatile(slot.add(143) as *mut u64, size);
-        core::ptr::write_volatile(slot.add(151) as *mut u32, is_dir as u32);
-        core::ptr::write_volatile(slot.add(155) as *mut u16, mode);
-        core::ptr::write_volatile(slot.add(157) as *mut u64, 0);
-        core::ptr::write_volatile(slot.add(165) as *mut u64, 0);
-        let n = data.len().min(IO_DATA_MAX);
-        if n > 0 {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), slot.add(175), n);
-        }
-        core::ptr::write_volatile(slot.add(173) as *mut u16, n as u16);
+        core::ptr::copy_nonoverlapping(
+            &hdr as *const abi::ipc::RecordHeader as *const u8,
+            frame.as_mut_ptr(),
+            abi::ipc::REC_HDR_SIZE,
+        );
+        core::ptr::copy_nonoverlapping(
+            &body as *const abi::ipc::SvcRspBody as *const u8,
+            frame.as_mut_ptr().add(abi::ipc::REC_HDR_SIZE),
+            core::mem::size_of::<abi::ipc::SvcRspBody>(),
+        );
     }
+    (frame, abi::ipc::REC_HDR_SIZE + core::mem::size_of::<abi::ipc::SvcRspBody>())
 }
 
 /// 服务条目内容：`pid=N restart=Y\n`（未启动 pid=0）。
@@ -435,104 +443,142 @@ fn service_line(svc: &Service, pid: i64, out: &mut [u8; 80]) -> usize {
 }
 
 /// 处理 /sys 转发请求。
-fn io_serve(ptr: *mut u8, services: &[Service], pids: &[i64; MAX_SERVICES]) {
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile(ptr.add(4) as *const u32);
-        if tail == head {
-            return;
-        }
-        let slot = ptr.add(IO_HEADER + (tail as usize % IO_RING) * IO_SLOT);
-        let op = *slot.add(0);
-        let mut plen = 0usize;
-        while plen < 128 && *slot.add(1 + plen) != 0 {
-            plen += 1;
-        }
-        let path = core::slice::from_raw_parts(slot.add(1), plen);
+/// 处理一条 /sys 转发请求（port 版）：收一条记录（无消息立即返回，保持
+/// waitpid/重启循环粒度），处理后经 caps[0]（内核回复端口能力）发响应。
+fn io_serve_port(req_fd: i32, services: &[Service], pids: &[i64; MAX_SERVICES]) {
+    let mut buf = [0u8; abi::ipc::SVC_REQ_FRAME];
+    let mut rcaps = [0u32; 4];
+    let n = unsafe {
+        libsystem::api::port_recv_timeout(
+            req_fd as i64, buf.as_mut_ptr(), buf.len(), rcaps.as_mut_ptr(), 4, 0,
+        )
+    };
+    if n < (abi::ipc::REC_HDR_SIZE + core::mem::size_of::<abi::ipc::SvcReqBody>()) as i64 {
+        return; // 无消息或短帧
+    }
+    let (what, corr, path, off) = unsafe {
+        let rh = &*(buf.as_ptr() as *const abi::ipc::RecordHeader);
+        let body = &*(buf.as_ptr().add(abi::ipc::REC_HDR_SIZE) as *const abi::ipc::SvcReqBody);
+        let end = body.path.iter().position(|&b| b == 0).unwrap_or(abi::ipc::PATH_LEN);
+        (rh.what, rh.correlation, &body.path[..end], body.offset)
+    };
+    let op = what as u8;
 
-        let name = match path.strip_prefix(b"/sys/") {
-            Some(n) if !n.is_empty() => Some(n),
-            _ => None,
-        };
-        // 按名查服务（未找到索引 = MAX_SERVICES）
-        let mut idx = MAX_SERVICES;
-        if let Some(nm) = name {
-            for i in 0..services.len() {
-                if name_eq(&services[i].name, nm) {
-                    idx = i;
-                    break;
-                }
+    // Phase P：/proc 与 /State/proc 数据面（内核 procfs 已迁入本服务）。
+    let proc_rel = path.strip_prefix(b"/State/proc/")
+        .or_else(|| path.strip_prefix(b"/proc/"));
+    let proc_root = path == b"/State/proc" || path == b"/proc";
+    if proc_root || proc_rel.is_some() {
+        let rsp = proc_serve(corr, what, op, proc_rel.unwrap_or(b""), off, proc_root);
+        if rcaps[0] != 0 {
+            let (frame, len) = rsp;
+            unsafe {
+                libsystem::api::port_send(rcaps[0] as i64, frame.as_ptr(), len, core::ptr::null(), 0);
+                libsystem::api::cap_close(rcaps[0] as i64);
             }
         }
-        match op {
-            1 => { // exists
-                let ok = if name.is_none() {
-                    path == b"/sys"
-                } else {
-                    idx < services.len()
-                };
-                io_rsp(slot, if ok { 0 } else { 1 }, 0, false, b"");
+        return;
+    }
+
+    let name = match path.strip_prefix(b"/sys/") {
+        Some(n) if !n.is_empty() => Some(n),
+        _ => None,
+    };
+    // 按名查服务（未找到索引 = MAX_SERVICES）
+    let mut idx = MAX_SERVICES;
+    if let Some(nm) = name {
+        for i in 0..services.len() {
+            if name_eq(&services[i].name, nm) {
+                idx = i;
+                break;
             }
-            2 | 3 => { // stat / read
-                if path == b"/sys" {
-                    if op == 3 {
-                        io_rsp(slot, 5, 0, true, b""); // read dir -> EISDIR
-                    } else {
-                        io_rsp(slot, 0, 0, true, b"");
-                    }
-                } else if idx < services.len() {
-                    let mut line = [0u8; 80];
-                    let ln = service_line(&services[idx], pids[idx], &mut line);
-                    io_rsp(slot, 0, ln as u64, false, &line[..ln]);
-                } else {
-                    io_rsp(slot, 1, 0, false, b""); // 服务不存在 -> ENOENT（与 devmgr 一致）
-                }
-            }
-            4 => { // readdir
-                if path == b"/sys" {
-                    let mut list = [0u8; IO_DATA_MAX];
-                    let mut n2 = 0usize;
-                    for i in 0..services.len() {
-                        let end = services[i].name.iter().position(|&b| b == 0).unwrap_or(services[i].name.len());
-                        if n2 + end + 1 > IO_DATA_MAX {
-                            break;
-                        }
-                        list[n2..n2 + end].copy_from_slice(&services[i].name[..end]);
-                        n2 += end;
-                        list[n2] = b'\n';
-                        n2 += 1;
-                    }
-                    io_rsp(slot, 0, n2 as u64, true, &list[..n2]);
-                } else {
-                    io_rsp(slot, 4, 0, false, b"");
-                }
-            }
-            6 => { // open：exists + is_dir 合并（open 内单次 rpc，避免多调用点互踩）
-                if path == b"/sys" {
-                    io_rsp(slot, 0, 0, true, b"");
-                } else if idx < services.len() {
-                    io_rsp(slot, 0, 0, false, b"");
-                } else {
-                    io_rsp(slot, 1, 0, false, b""); // 服务不存在 -> ENOENT（与 devmgr 一致）
-                }
-            }
-            5 => { // is_dir
-                io_rsp(slot, 0, 0, path == b"/sys", b"");
-            }            _ => io_rsp(slot, 4, 0, false, b""), // EINVAL
         }
-        core::ptr::write_volatile(ptr.add(4) as *mut u32, tail.wrapping_add(1));
-        core::ptr::write_volatile(ptr.add(8) as *mut u32, tail.wrapping_add(1));
+    }
+    let rsp = match op {
+        1 => { // exists
+            let ok = if name.is_none() {
+                path == b"/sys"
+            } else {
+                idx < services.len()
+            };
+            io_rsp_frame(corr, what, if ok { 0 } else { 1 }, 0, false, b"")
+        }
+        2 | 3 => { // stat / read
+            if path == b"/sys" {
+                if op == 3 {
+                    io_rsp_frame(corr, what, 5, 0, true, b"") // read dir -> EISDIR
+                } else {
+                    io_rsp_frame(corr, what, 0, 0, true, b"")
+                }
+            } else if idx < services.len() {
+                let mut line = [0u8; 80];
+                let ln = service_line(&services[idx], pids[idx], &mut line);
+                // 信息节点一次性内容：offset >= len 即 EOF（同 devmgr）。
+                if op == 3 && off >= ln as u64 {
+                    io_rsp_frame(corr, what, 0, 0, false, b"")
+                } else {
+                    io_rsp_frame(corr, what, 0, ln as u64, false, &line[..ln])
+                }
+            } else {
+                io_rsp_frame(corr, what, 1, 0, false, b"") // 服务不存在 -> ENOENT（与 devmgr 一致）
+            }
+        }
+        4 => { // readdir
+            if path == b"/sys" {
+                let mut list = [0u8; IO_DATA_MAX];
+                let mut n2 = 0usize;
+                for i in 0..services.len() {
+                    let end = services[i].name.iter().position(|&b| b == 0).unwrap_or(services[i].name.len());
+                    if n2 + end + 1 > IO_DATA_MAX {
+                        break;
+                    }
+                    list[n2..n2 + end].copy_from_slice(&services[i].name[..end]);
+                    n2 += end;
+                    list[n2] = b'\n';
+                    n2 += 1;
+                }
+                io_rsp_frame(corr, what, 0, n2 as u64, true, &list[..n2])
+            } else {
+                io_rsp_frame(corr, what, 4, 0, false, b"")
+            }
+        }
+        6 => { // open：exists + is_dir 合并（open 内单次 rpc，避免多调用点互踩）
+            if path == b"/sys" {
+                io_rsp_frame(corr, what, 0, 0, true, b"")
+            } else if idx < services.len() {
+                io_rsp_frame(corr, what, 0, 0, false, b"")
+            } else {
+                io_rsp_frame(corr, what, 1, 0, false, b"") // 服务不存在 -> ENOENT（与 devmgr 一致）
+            }
+        }
+        5 => { // is_dir
+            io_rsp_frame(corr, what, 0, 0, path == b"/sys", b"")
+        }
+        _ => io_rsp_frame(corr, what, 4, 0, false, b""), // EINVAL
+    };
+    // 响应发送：caps[0] = 内核回复端口能力（用完即关）。
+    if rcaps[0] != 0 {
+        let (frame, len) = rsp;
+        unsafe {
+            libsystem::api::port_send(rcaps[0] as i64, frame.as_ptr(), len, core::ptr::null(), 0);
+            libsystem::api::cap_close(rcaps[0] as i64);
+        }
     }
 }
 
-/// 启动遥测:CLOCK_MONOTONIC 毫秒(与 init/login 同一时钟)。
-fn now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-}
+/// 启动遥测:CLOCK_MONOTONIC 毫秒(与 init/login 同一时钟)——统一来自
+/// libsystem::util::now_ms。
 
 fn main() {
+    // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
+    //（KSTAT/PROC_INFO/NS_LIST_EX），完全不经 /proc //dev 路径。
+    // 无参数 = 守护模式（boot 由 init 拉起）。
+    let mut ai = std::env::args();
+    let _ = ai.next();
+    if let Some(cmd) = ai.next() {
+        cli_main(&cmd, ai.next().as_deref());
+        return;
+    }
     put_str("[sysmgr] FormaOS service manager t=");
     put_u64(now_ms());
     put_str("ms\n");
@@ -541,7 +587,9 @@ fn main() {
     let n = load_services(&mut services);
     put_str("[sysmgr] loaded ");
     put_u64(n as u64);
-    put_str(" services\n");
+    put_str(" services t=");
+    put_u64(now_ms());
+    put_str("ms\n");
     // 服务清单明细从配置可见;仅输出汇总,避免串口刷屏。
     let _ = &services[..n];
 
@@ -549,66 +597,70 @@ fn main() {
     let mut pipe_r = [-1i32; MAX_SERVICES];
     let mut pipe_w = [-1i32; MAX_SERVICES];
     build_pipes(&services[..n], &mut pipe_r, &mut pipe_w);
+    put_str("[sysmgr] pipes ready t=");
+    put_u64(now_ms());
+    put_str("ms\n");
 
-    // 控制通道：创建共享对象供 drivermgr 提交按需启动请求。
-    let ctl_ptr: *mut u8 = {
-        let shm = dsm_shm_create(b"sysmgr-ctl\0", 1);
-        if shm <= 0 {
-            put_str("[sysmgr] ctl shm create failed err=");
-            put_u64((-shm) as u64);
+    // 控制端口（Phase D）：发布 "svc:ctl"，devmgr 的按需启动通知直达。
+    let ctl_fd: i32 = {
+        let fd = unsafe { libsystem::api::port_create(0) };
+        if fd < 0 {
+            put_str("[sysmgr] ctl port create failed err=");
+            put_u64((-fd) as u64);
             put_str("\n");
-            core::ptr::null_mut()
+            -1
         } else {
-            // 句柄显式上报内核（固定槽位 2，不按名查找）。
-            let r = svc_register(2, shm as u64);
-            if r < 0 {
-                put_str("[sysmgr] ctl svc_register failed err=");
-                put_u64((-r) as u64);
+            let ns = unsafe { libsystem::api::ns_create(abi::ipc::SVC_NS_CTL.as_ptr()) };
+            if ns < 0 {
+                put_str("[sysmgr] ctl ns create failed err=");
+                put_u64((-ns) as u64);
                 put_str("\n");
-            }
-            let va = dsm_shm_attach(shm as u64);
-            if va <= 0 {
-                put_str("[sysmgr] ctl shm attach failed err=");
-                put_u64((-va) as u64);
-                put_str("\n");
-                core::ptr::null_mut()
+                -1
             } else {
-                unsafe {
-                    // 初始化：cap 固定
-                    core::ptr::write_volatile((va as *mut u8).add(8) as *mut u32, CTL_BUF_SIZE as u32);
+                let r = unsafe { libsystem::api::ns_register(ns, fd) };
+                if r < 0 {
+                    put_str("[sysmgr] ctl ns register failed err=");
+                    put_u64((-r) as u64);
+                    put_str("\n");
+                    -1
+                } else {
+                    put_str("[sysmgr] ctl port ready (svc:ctl) t=");
+                    put_u64(now_ms());
+                    put_str("ms\n");
+                    fd as i32
                 }
-                put_str("[sysmgr] ctl channel ready\n");
-                va as *mut u8
             }
         }
     };
-    let mut ctl_last_head: u32 = 0;
 
-    // /sys io 通道：创建 sysmgr-io 共享对象，内核 VFS 转发 /sys 访问到此。
-    let io_ptr: *mut u8 = {
-        let shm = dsm_shm_create(b"sysmgr-io\0", 1);
-        if shm <= 0 {
-            put_str("[sysmgr] io shm create failed err=");
-            put_u64((-shm) as u64);
+    // /sys 请求端口（Phase D）：发布 "svc:sys"，内核 VFS 转发 /sys 访问到此。
+    let io_fd: i32 = {
+        let fd = unsafe { libsystem::api::port_create(0) };
+        if fd < 0 {
+            put_str("[sysmgr] io port create failed err=");
+            put_u64((-fd) as u64);
             put_str("\n");
-            core::ptr::null_mut()
+            -1
         } else {
-            // 句柄显式上报内核（固定槽位 1，不按名查找）。
-            let r = svc_register(1, shm as u64);
-            if r < 0 {
-                put_str("[sysmgr] io svc_register failed err=");
-                put_u64((-r) as u64);
+            let ns = unsafe { libsystem::api::ns_create(abi::ipc::SVC_NS_SYS.as_ptr()) };
+            if ns < 0 {
+                put_str("[sysmgr] io ns create failed err=");
+                put_u64((-ns) as u64);
                 put_str("\n");
-            }
-            let va = dsm_shm_attach(shm as u64);
-            if va <= 0 {
-                put_str("[sysmgr] io shm attach failed err=");
-                put_u64((-va) as u64);
-                put_str("\n");
-                core::ptr::null_mut()
+                -1
             } else {
-                put_str("[sysmgr] io channel ready\n");
-                va as *mut u8
+                let r = unsafe { libsystem::api::ns_register(ns, fd) };
+                if r < 0 {
+                    put_str("[sysmgr] io ns register failed err=");
+                    put_u64((-r) as u64);
+                    put_str("\n");
+                    -1
+                } else {
+                    put_str("[sysmgr] io port ready (svc:sys) t=");
+                    put_u64(now_ms());
+                    put_str("ms\n");
+                    fd as i32
+                }
             }
         }
     };
@@ -638,12 +690,12 @@ fn main() {
     loop {
         loop_count = loop_count.wrapping_add(1);
         // /sys 转发：响应内核 VFS 对 /sys/* 的访问。
-        if !io_ptr.is_null() {
-            io_serve(io_ptr, &services[..n], &pids);
+        if io_fd >= 0 {
+            io_serve_port(io_fd, &services[..n], &pids);
         }
-        // 消费控制通道请求：drivermgr 请求按需启动驱动服务。
-        if !ctl_ptr.is_null() {
-            if let Some(msg) = ctl_poll(ctl_ptr, &mut ctl_last_head) {                let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
+        // 消费控制端口请求：devmgr 请求按需启动驱动服务。
+        if ctl_fd >= 0 {
+            if let Some(msg) = ctl_poll(ctl_fd) {                let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
                 let req = &msg[..end];
                 let mut tok = req.split(|&b| b == b' ');
                 if let Some(cmd) = tok.next() {
@@ -714,5 +766,360 @@ fn main() {
         // 让出 CPU；每 10ms 一轮（/sys 转发请求需与 devmgr 同等响应粒度）。
         let req = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
         let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
+    }
+}
+
+// ===== 原生查询 CLI（Phase Q：multicall 子命令，数据源=结构化 ABI） =====
+fn cli_out(s: &[u8]) {
+    unsafe { libc::write(1, s.as_ptr() as *const libc::c_void, s.len()) };
+}
+fn cli_num(v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    let mut v = v;
+    if v == 0 { i = 19; tmp[19] = b'0'; }
+    while v > 0 { i -= 1; tmp[i] = b'0' + (v % 10) as u8; v /= 10; }
+    cli_out(&tmp[i..]);
+}
+fn cli_nul(s: &[u8]) {
+    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+    cli_out(&s[..end]);
+}
+
+fn cli_main(cmd: &str, arg: Option<&str>) {
+    match cmd {
+        "meminfo" => {
+            if let Some(k) = kstat() {
+                cli_out(b"MemTotal:   "); cli_num(k[0]); cli_out(b" kB\n");
+                cli_out(b"MemFree:    "); cli_num(k[1]); cli_out(b" kB\n");
+                cli_out(b"MemUsed:    "); cli_num(k[0].saturating_sub(k[1])); cli_out(b" kB\n");
+            } else { cli_out(b"kstat failed\n"); }
+        }
+        "stat" => {
+            if let Some(k) = kstat() {
+                cli_out(b"cpu  "); cli_num(k[2]); cli_out(b" 0 0 0 0 0 0\n");
+                cli_out(b"ctxt "); cli_num(k[3]); cli_out(b"\n");
+            } else { cli_out(b"kstat failed\n"); }
+        }
+        "uptime" => {
+            if let Some(k) = kstat() { cli_num(k[4]); cli_out(b" s\n"); }
+        }
+        "rtc" => {
+            let mut buf = [0u8; 20];
+            if unsafe { libsystem::api::rtc_read(buf.as_mut_ptr(), 20) } >= 0 {
+                cli_out(&buf);
+            } else { cli_out(b"rtc read failed\n"); }
+        }
+        "version" => cli_out(b"FormaOS version 0.1.0 (x86_64-Rust) #1 SMP\n"),
+        "roster" => {
+            let mut entries = [[0u8; 128]; 32];
+            let flat = unsafe { core::mem::transmute::<&mut [[u8; 128]; 32], &mut [u8; 32 * 128]>(&mut entries) };
+            let n = unsafe { libsystem::api::ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
+            for e in entries.iter_mut().take((n as usize).min(32)) {
+                cli_nul(&e[abi::ipc::NS_LEX_NAME..abi::ipc::NS_LEX_NAME + 64]);
+                cli_out(b" kind="); cli_num(u32::from_le_bytes(e[64..68].try_into().unwrap()) as u64);
+                cli_out(b" port="); cli_num(u32::from_le_bytes(e[68..72].try_into().unwrap()) as u64);
+                cli_out(b"\n");
+            }
+        }
+        "ps" => {
+            let mut entries = [[0u8; 28]; 64];
+            let n = getprocs(&mut entries);
+            for e in &entries[..n] {
+                let pid = u32::from_le_bytes(e[0..4].try_into().unwrap());
+                let ppid = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                cli_num(pid as u64); cli_out(b" ");
+                cli_num(ppid as u64); cli_out(b" ");
+                cli_num(e[8] as u64); cli_out(b" ");
+                cli_nul(&e[12..28]); cli_out(b"\n");
+            }
+        }
+        "status" | "cwd" | "env" => {
+            let Some(a) = arg else { cli_out(b"usage: sysmgr <cmd> <pid>\n"); return; };
+            let mut pid: u32 = 0;
+            for b in a.bytes() { if b.is_ascii_digit() { pid = pid * 10 + (b - b'0') as u32; } }
+            if cmd == "env" {
+                let mut e = [0u8; 512];
+                let n = unsafe { libsystem::api::proc_env(pid, e.as_mut_ptr(), 512) };
+                if n >= 0 { cli_out(&e[..n as usize]); cli_out(b"\n"); } else { cli_out(b"failed\n"); }
+                return;
+            }
+            let mut rec = [0u8; 184];
+            if unsafe { libsystem::api::proc_info(pid, rec.as_mut_ptr()) } < 0 {
+                cli_out(b"no such process\n");
+                return;
+            }
+            if cmd == "cwd" {
+                cli_nul(&rec[60..184]); cli_out(b"\n");
+                return;
+            }
+            cli_out(b"Name: "); cli_nul(&rec[..32]); cli_out(b"\n");
+            cli_out(b"State: "); cli_out(state_str(rec[32]).as_bytes()); cli_out(b"\n");
+            cli_out(b"PPid: "); cli_num(u32::from_le_bytes(rec[36..40].try_into().unwrap()) as u64); cli_out(b"\n");
+            cli_out(b"Threads: "); cli_num(u32::from_le_bytes(rec[52..56].try_into().unwrap()) as u64); cli_out(b"\n");
+            cli_out(b"Cwd: "); cli_nul(&rec[60..184]); cli_out(b"\n");
+        }
+        _ => cli_out(b"usage: sysmgr <meminfo|stat|uptime|rtc|version|roster|ps|status|cwd|env> [pid]\n"),
+    }
+}
+
+// ===== /proc 数据面（Phase P：内核 procfs 迁入；数据源=结构化 ABI） =====
+const PROC_ENTRIES: [&[u8]; 10] = [b"meminfo", b"cpuinfo", b"process", b"uptime", b"rtc",
+    b"version", b"cmdline", b"mounts", b"loadavg", b"stat"];
+
+fn pw(out: &mut [u8], len: &mut usize, s: &[u8]) {
+    let n = s.len().min(out.len().saturating_sub(*len));
+    out[*len..*len + n].copy_from_slice(&s[..n]);
+    *len += n;
+}
+fn pw_u64(out: &mut [u8], len: &mut usize, v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    let mut v = v;
+    if v == 0 { i = 19; tmp[19] = b'0'; }
+    while v > 0 { i -= 1; tmp[i] = b'0' + (v % 10) as u8; v /= 10; }
+    pw(out, len, &tmp[i..]);
+}
+fn pw_u32(out: &mut [u8], len: &mut usize, v: u32) { pw_u64(out, len, v as u64) }
+fn pw_nul_str(out: &mut [u8], len: &mut usize, s: &[u8]) {
+    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+    pw(out, len, &s[..end]);
+}
+
+fn kstat() -> Option<[u64; 5]> {
+    let mut rec = [0u8; 40];
+    if unsafe { libsystem::api::kstat(rec.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    let mut v = [0u64; 5];
+    for i in 0..5 {
+        v[i] = u64::from_le_bytes(rec[i * 8..i * 8 + 8].try_into().unwrap());
+    }
+    Some(v)
+}
+
+fn getprocs(entries: &mut [[u8; 28]; 64]) -> usize {
+    let flat = unsafe { core::mem::transmute::<&mut [[u8; 28]; 64], &mut [u8; 64 * 28]>(entries) };
+    let n = unsafe { libsystem::api::getprocs(flat.as_mut_ptr(), 64) };
+    if n < 0 { 0 } else { n as usize }
+}
+
+fn state_str(s: u8) -> &'static str {
+    match s { 1 => "R (running)", 2 => "S (sleeping)", 3 => "Z (zombie)", 4 => "X (exiting)", 5 => "T (stopped)", _ => "? (unknown)" }
+}
+
+fn proc_cpu_info(out: &mut [u8], len: &mut usize) {
+    unsafe {
+        let r = core::arch::x86_64::__cpuid_count(0, 0);
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&r.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+        pw(out, len, b"vendor_id\t: ");
+        pw(out, len, &vendor);
+        pw(out, len, b"\n");
+        let f = core::arch::x86_64::__cpuid_count(1, 0);
+        pw(out, len, b"flags\t\t:");
+        if f.edx & (1 << 4) != 0 { pw(out, len, b" tsc"); }
+        if f.edx & (1 << 23) != 0 { pw(out, len, b" mmx"); }
+        if f.edx & (1 << 25) != 0 { pw(out, len, b" sse"); }
+        if f.edx & (1 << 26) != 0 { pw(out, len, b" sse2"); }
+        if f.ecx & (1 << 0) != 0 { pw(out, len, b" sse3"); }
+        if f.ecx & (1 << 28) != 0 { pw(out, len, b" avx"); }
+        pw(out, len, b"\n");
+    }
+}
+
+/// 生成 /proc/<rel> 内容（rel 为挂载点内相对路径；空 = 目录本身）。
+fn proc_gen(rel: &[u8], out: &mut [u8]) -> usize {
+    let mut len = 0usize;
+    if rel.is_empty() {
+        return 0;
+    }
+    // per-pid：<pid>/status|environ|cwd
+    if let Some(slash) = rel.iter().position(|&b| b == b'/') {
+        let (pidb, file) = (&rel[..slash], &rel[slash + 1..]);
+        let pid = {
+            let mut v: u32 = 0;
+            for &b in pidb { if b.is_ascii_digit() { v = v * 10 + (b - b'0') as u32; } else { return 0; } }
+            v
+        };
+        let mut rec = [0u8; 184];
+        if unsafe { libsystem::api::proc_info(pid, rec.as_mut_ptr()) } < 0 {
+            return 0;
+        }
+        match file {
+            b"environ" => {
+                let mut e = [0u8; 512];
+                let n = unsafe { libsystem::api::proc_env(pid, e.as_mut_ptr(), 512) };
+                if n > 0 { pw(out, &mut len, &e[..n as usize]); }
+                pw(out, &mut len, b"\n");
+            }
+            b"cwd" => {
+                pw_nul_str(out, &mut len, &rec[60..184]);
+                pw(out, &mut len, b"\n");
+            }
+            _ => {
+                // status：与旧内核 procfs 字段一致
+                pw(out, &mut len, b"Name:\t"); pw_nul_str(out, &mut len, &rec[..32]); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"State:\t"); pw(out, &mut len, state_str(rec[32]).as_bytes()); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Pid:\t"); pw_u32(out, &mut len, pid); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"PPid:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[36..40].try_into().unwrap())); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Pgid:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[40..44].try_into().unwrap())); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Sid:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[44..48].try_into().unwrap())); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Tty:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[48..52].try_into().unwrap())); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Threads:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[52..56].try_into().unwrap())); pw(out, &mut len, b"\n");
+                pw(out, &mut len, b"Priority:\t"); pw_u32(out, &mut len, u32::from_le_bytes(rec[56..60].try_into().unwrap())); pw(out, &mut len, b"\n");
+            }
+        }
+        return len;
+    }
+    match rel {
+        b"meminfo" => {
+            if let Some(k) = kstat() {
+                pw(out, &mut len, b"MemTotal:   "); pw_u64(out, &mut len, k[0]); pw(out, &mut len, b" kB\n");
+                pw(out, &mut len, b"MemFree:    "); pw_u64(out, &mut len, k[1]); pw(out, &mut len, b" kB\n");
+                pw(out, &mut len, b"MemUsed:    "); pw_u64(out, &mut len, k[0].saturating_sub(k[1])); pw(out, &mut len, b" kB\n");
+            }
+        }
+        b"cpuinfo" => proc_cpu_info(out, &mut len),
+        b"process" => {
+            let mut entries = [[0u8; 28]; 64];
+            let n = getprocs(&mut entries);
+            for e in &entries[..n] {
+                let pid = u32::from_le_bytes(e[0..4].try_into().unwrap());
+                let ppid = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                pw_u32(out, &mut len, pid); pw(out, &mut len, b" ");
+                pw_u32(out, &mut len, ppid); pw(out, &mut len, b" ");
+                pw_u32(out, &mut len, e[8] as u32); pw(out, &mut len, b" ");
+                pw_nul_str(out, &mut len, &e[12..28]); pw(out, &mut len, b"\n");
+            }
+        }
+        b"uptime" => {
+            if let Some(k) = kstat() {
+                pw_u64(out, &mut len, k[4]); pw(out, &mut len, b" 0.00\n");
+            }
+        }
+        b"rtc" => {
+            let mut buf = [0u8; 20];
+            if unsafe { libsystem::api::rtc_read(buf.as_mut_ptr(), 20) } >= 0 {
+                pw(out, &mut len, &buf);
+            }
+        }
+        b"version" => pw(out, &mut len, b"FormaOS version 0.1.0 (x86_64-Rust) #1 SMP\n"),
+        b"cmdline" => pw(out, &mut len, b"root=/dev/ahci0 rw\n"),
+        b"mounts" => pw(out, &mut len, b"rootfs / redoxfs rw 0 0\n"),
+        b"loadavg" => {
+            let mut entries = [[0u8; 28]; 64];
+            let n = getprocs(&mut entries);
+            let run = entries[..n].iter().filter(|e| e[8] == 1).count();
+            pw(out, &mut len, b"0.00 0.00 0.00 ");
+            pw_u64(out, &mut len, run as u64); pw(out, &mut len, b"/");
+            pw_u64(out, &mut len, n as u64); pw(out, &mut len, b"\n");
+        }
+        b"stat" => {
+            if let Some(k) = kstat() {
+                pw(out, &mut len, b"cpu  ");
+                pw_u64(out, &mut len, k[2]); pw(out, &mut len, b" 0 0 0 0 0 0\n");
+                pw(out, &mut len, b"ctxt ");
+                pw_u64(out, &mut len, k[3]); pw(out, &mut len, b"\n");
+            }
+        }
+        b"roster" => {
+            let mut entries = [[0u8; 128]; 32];
+            let flat = unsafe { core::mem::transmute::<&mut [[u8; 128]; 32], &mut [u8; 32 * 128]>(&mut entries) };
+            let n = unsafe { libsystem::api::ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
+            for e in entries.iter_mut().take((n as usize).min(32)) {
+                pw_nul_str(out, &mut len, &e[abi::ipc::NS_LEX_NAME..abi::ipc::NS_LEX_NAME + 64]);
+                pw(out, &mut len, b" kind=");
+                pw_u32(out, &mut len, u32::from_le_bytes(e[abi::ipc::NS_LEX_KIND..abi::ipc::NS_LEX_KIND + 4].try_into().unwrap()));
+                pw(out, &mut len, b" port=");
+                pw_u32(out, &mut len, u32::from_le_bytes(e[abi::ipc::NS_LEX_PORT..abi::ipc::NS_LEX_PORT + 4].try_into().unwrap()));
+                pw(out, &mut len, b" meta=");
+                pw_u32(out, &mut len, u32::from_le_bytes(e[abi::ipc::NS_LEX_META_LEN..abi::ipc::NS_LEX_META_LEN + 4].try_into().unwrap()));
+                pw(out, &mut len, b"\n");
+            }
+        }
+        _ => {}
+    }
+    len
+}
+
+/// /proc 路径存在性（op1/op6 用）。
+fn proc_exists(rel: &[u8]) -> bool {
+    if rel.is_empty() { return true; }
+    if let Some(slash) = rel.iter().position(|&b| b == b'/') {
+        let pidb = &rel[..slash];
+        let mut pid: u32 = 0;
+        for &b in pidb { if b.is_ascii_digit() { pid = pid * 10 + (b - b'0') as u32; } else { return false; } }
+        if pid == 0 { return false; }
+        let mut rec = [0u8; 184];
+        let f = &rel[slash + 1..];
+        return unsafe { libsystem::api::proc_info(pid, rec.as_mut_ptr()) } >= 0
+            && (f == b"status" || f == b"environ" || f == b"cwd");
+    }
+    PROC_ENTRIES.iter().any(|e| *e == rel)
+}
+
+/// 生成一条 /proc 转发响应（Phase P）。
+fn proc_serve(corr: u64, what: u32, op: u8, rel: &[u8], off: u64, is_root: bool) -> ([u8; 192], usize) {
+    let is_dir = is_root || (!rel.is_empty() && !rel.contains(&b'/') && rel.iter().all(|b| b.is_ascii_digit()));
+    match op {
+        1 => io_rsp_frame(corr, what, if proc_exists(rel) || is_dir { 0 } else { 1 }, 0, is_dir, b""),
+        4 => { // readdir：顶层 = ENTRIES + pid 目录
+            let mut list = [0u8; IO_DATA_MAX];
+            let mut n2 = 0usize;
+            if is_root {
+                for e in PROC_ENTRIES {
+                    if n2 + e.len() + 1 > IO_DATA_MAX { break; }
+                    list[n2..n2 + e.len()].copy_from_slice(e);
+                    n2 += e.len();
+                    list[n2] = b'\n';
+                    n2 += 1;
+                }
+                let mut entries = [[0u8; 28]; 64];
+                let n = getprocs(&mut entries);
+                for e in &entries[..n] {
+                    let pid = u32::from_le_bytes(e[0..4].try_into().unwrap());
+                    let mut tmp = [0u8; 12];
+                    let mut i = 12;
+                    let mut v = pid;
+                    if v == 0 { i = 11; tmp[11] = b'0'; }
+                    while v > 0 { i -= 1; tmp[i] = b'0' + (v % 10) as u8; v /= 10; }
+                    if n2 + (12 - i) + 2 > IO_DATA_MAX { break; }
+                    list[n2..n2 + (12 - i)].copy_from_slice(&tmp[i..]);
+                    n2 += 12 - i;
+                    list[n2] = b'\n';
+                    n2 += 1;
+                }
+            }
+            io_rsp_frame(corr, what, 0, n2 as u64, true, &list[..n2])
+        }
+        2 | 3 => {
+            if is_root {
+                if op == 3 {
+                    io_rsp_frame(corr, what, 5, 0, true, b"") // read dir -> EISDIR
+                } else {
+                    io_rsp_frame(corr, what, 0, 0, true, b"")
+                }
+            } else {
+                // stat 上报 size=0（Linux /proc 惯例）——不生成内容，消掉
+                // std 读循环里 metadata 触发的多余整文生成。
+                if op == 2 {
+                    io_rsp_frame(corr, what, 0, 0, false, b"")
+                } else if off > 0 {
+                    // 一次性读语义：首次读返回整文，后续读 EOF——不再为
+                    // 每次读重新生成（此前一次 cat 触发 8 次全量生成）。
+                    io_rsp_frame(corr, what, 0, 0, false, b"")
+                } else {
+                    let mut content = [0u8; 1024];
+                    let ln = proc_gen(rel, &mut content);
+                    io_rsp_frame(corr, what, 0, ln as u64, false, &content[..ln])
+                }
+            }
+        }
+        6 => io_rsp_frame(corr, what, if proc_exists(rel) || is_dir { 0 } else { 1 }, 0, is_dir, b""),
+        5 => io_rsp_frame(corr, what, 0, 0, true, b""),
+        _ => io_rsp_frame(corr, what, 4, 0, false, b""),
     }
 }

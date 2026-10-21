@@ -3,16 +3,13 @@
 
 use dynrt as os;
 
-extern "C" {
-    fn dlopen(path: *const u8, flags: i32) -> *mut u8;
-    fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8;
-    fn dlclose(handle: *mut u8) -> i32;
-}
+// dl* 符号走 libc 声明层(2026-10-21 起不手抄 extern)。
+use libc::{dlclose, dlopen, dlsym};
 
 #[no_mangle]
 pub extern "C" fn main() {
-    let handle = unsafe { dlopen(b"/System/lib/liblargeimage.so\0".as_ptr(), 0) };
-    let symbol = unsafe { dlsym(handle, b"largeimage_touch\0".as_ptr()) };
+    let handle = unsafe { dlopen(b"/System/lib/liblargeimage.so\0".as_ptr() as *const libc::c_char, 0) };
+    let symbol = unsafe { dlsym(handle, b"largeimage_touch\0".as_ptr() as *const libc::c_char) };
     let value = if symbol.is_null() {
         0
     } else {

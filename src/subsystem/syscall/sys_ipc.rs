@@ -168,6 +168,7 @@ pub(super) fn sys_port_send(
         msg_type: ipc_port::msg_type::DATA,
         data: buf[..n].to_vec(),
         caps,
+        band: 0,
     };
     match ipc_port::port_enqueue(port_id, msg) {
         Ok(()) => 0,
@@ -187,11 +188,15 @@ fn unblock_port_recv_waiter(pid: u32) {
     let mut procs = process::table_locked();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-            if t.state == process::ThreadState::Blocked {
-                t.ipc_wait_kind = 0;
-                t.ipc_wait_id = 0;
-                t.state = process::ThreadState::Runnable;
-            }
+            // 自醒守卫（与 svc_wait 同）：本线程此刻仍在运行、尚未 yield，
+            // 但双检窗口内 wake_port_waiters 可能已把 Blocked 的自己置
+            // Runnable 并入队——直接继续跑会"线程在就绪队列里执行"，
+            // 调度器切换到它 = 两核同跑一个内核栈（登录期 #PF 实证）。
+            // 必须把可能挂上的队列项摘除并标 Running。
+            crate::sched::rq_remove_all(pid, cur_tid);
+            t.ipc_wait_kind = 0;
+            t.ipc_wait_id = 0;
+            t.state = process::ThreadState::Running;
         }
     }
 }
@@ -329,10 +334,145 @@ pub(super) fn sys_port_tryrecv(cap_fd: u32, msg_ptr: u64, msg_len: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
+// 775 — port_recv_timeout(cap_fd, msg_ptr, msg_len, caps_ptr, caps_len, timeout_ms)
+//   带超时接收：消息 + caps 交付语义与 port_recv 相同；超时返 EAGAIN。
+//   timeout_ms = 0 等价 tryrecv。同步 RPC 等回复的基础原语。
+// -----------------------------------------------------------------------
+pub(super) fn sys_port_recv_timeout(
+    cap_fd: u32,
+    msg_ptr: u64,
+    msg_len: u32,
+    caps_ptr: u64,
+    caps_len: u32,
+    timeout_ms: u32,
+) -> i32 {
+    let slot = current_proc_slot();
+    let port_id = match cap_entry(slot, cap_fd as usize).object {
+        CapObject::PortRecv(id) => {
+            if cap_entry(slot, cap_fd as usize).rights & CAP_READ == 0 { return EPERM; }
+            id
+        }
+        _ => return EBADF,
+    };
+    let deadline = if timeout_ms > 0 {
+        Some(crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000))
+    } else {
+        None
+    };
+    loop {
+        let carried = ipc_port::port_front_cap_count(port_id);
+        if let Some(count) = carried {
+            if (caps_len as usize) < count { return EINVAL; }
+            if count > 0 && check_user_ptr(caps_ptr, (count as u64) * 4).is_err() { return EFAULT; }
+            if msg_len != 0 && check_user_ptr(msg_ptr, msg_len as u64).is_err() { return EFAULT; }
+            let mut slots = alloc::vec::Vec::new();
+            if slots.try_reserve(count).is_err() { return ENOMEM; }
+            for _ in 0..count {
+                let Some(new_cap) = alloc_cap(slot) else { return ENOMEM; };
+                slots.push(new_cap);
+            }
+            if let Some(mut msg) = ipc_port::port_dequeue(port_id) {
+                let n = msg.data.len().min(msg_len as usize);
+                if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+                let caps = core::mem::take(&mut msg.caps);
+                let mut output = [0u8; 32];
+                for ((new_cap, attached), bytes) in slots.into_iter().zip(caps).zip(output.chunks_exact_mut(4)) {
+                    set_cap_entry(slot, new_cap, attached);
+                    bytes.copy_from_slice(&(new_cap as u32).to_le_bytes());
+                }
+                if count > 0 { let _ = copy_to_user(caps_ptr, &output[..count * 4]); }
+                return n as i32;
+            }
+            // front_cap_count 曾报有 caps 但已被别的线程取走：回落空路径。
+        } else if let Some(msg) = ipc_port::port_dequeue(port_id) {
+            let n = msg.data.len().min(msg_len as usize);
+            if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+            return n as i32;
+        }
+        // 队列空：超时判定 → 阻塞等消息或到期。
+        if let Some(dl) = deadline {
+            if crate::time::now_ns() >= dl {
+                return EAGAIN;
+            }
+        } else if timeout_ms == 0 {
+            return EAGAIN;
+        }
+        // 标记 Blocked（kind=2）后睡到 deadline；消息到达由
+        // wake_port_waiters 提前唤醒，循环复查。
+        let pid = sched::current_pid();
+        let cur_tid = crate::sched::current_tid();
+        {
+            let mut procs = process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                    t.ipc_wait_kind = 2;
+                    t.ipc_wait_id = port_id;
+                    t.ipc_block_tick = crate::time::ticks();
+                    t.state = process::ThreadState::Blocked;
+                }
+            }
+        }
+        // 双检：Blocked 设置与消息入队竞态——有消息立即复查。
+        // 自醒守卫：摘除双检窗口内 wake 可能挂上的队列项（见
+        // unblock_port_recv_waiter 同类修复）。
+        if ipc_port::port_has_message(port_id) {
+            crate::sched::rq_remove_all(pid, cur_tid);
+            let mut procs = process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                    t.ipc_wait_kind = 0;
+                    t.ipc_wait_id = 0;
+                    t.state = process::ThreadState::Running;
+                }
+            }
+            continue;
+        }
+        match deadline {
+            Some(dl) => {
+                let rc = super::sys_time::sleep_until_deadline(dl, 0);
+                if rc != 0 { return rc; }
+            }
+            None => {
+                // timeout_ms 无穷大情形不在本调用语义内（0=tryrecv，>0=限时）。
+                return EAGAIN;
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// 791 — ns_watch(watch_port_cap, ns_filter)：注册 watch 端口。
+// -----------------------------------------------------------------------
+pub(super) fn sys_ns_watch(watch_cap_fd: u32, ns_filter: u32) -> i32 {
+    let slot = current_proc_slot();
+    let port_id = match cap_entry(slot, watch_cap_fd as usize).object {
+        CapObject::PortRecv(id) => id,
+        _ => return EBADF,
+    };
+    if ipc_namespace::ns_watch(port_id, ns_filter) { 0 } else { ENOMEM }
+}
+
+// -----------------------------------------------------------------------
+// 792 — ns_set_info(ns_cap, name_ptr, kind, meta_ptr, meta_len)
+// -----------------------------------------------------------------------
+pub(super) fn sys_ns_set_info(ns_cap: u32, name_ptr: u64, kind: u32, meta_ptr: u64, meta_len: u32) -> i32 {
+    let slot = current_proc_slot();
+    let ns_id = match cap_entry(slot, ns_cap as usize).object { CapObject::Namespace(id) => id, _ => return EBADF };
+    let mut name = [0u8; ipc_namespace::NS_NAME_LEN];
+    let n = match copy_user_str(name_ptr, &mut name) { Ok(n) => n, Err(e) => return e };
+    if meta_len as usize > ipc_namespace::NS_META_LEN { return EINVAL; }
+    let mut meta = [0u8; ipc_namespace::NS_META_LEN];
+    if meta_len > 0 {
+        if check_user_ptr(meta_ptr, meta_len as u64).is_err() { return EFAULT; }
+        if copy_from_user(meta_ptr, &mut meta[..meta_len as usize]).is_err() { return EFAULT; }
+    }
+    if ipc_namespace::ns_set_info(ns_id, &name[..n], kind, &meta[..meta_len as usize]) { 0 } else { EINVAL }
+}
+
+// -----------------------------------------------------------------------
 // 343 — port_poll (blocking until message available)
 // -----------------------------------------------------------------------
-pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {    let slot = current_proc_slot();
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortRecv(id) => id,
@@ -425,15 +565,15 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
     drop(procs);
     if ipc_signal::signal_trywait(sig_id).is_ok() {
     // 双检：消除 ??wake_signal_waiters 的竞态（??port_recv） ??
+    // 自醒守卫：同 unblock_port_recv_waiter（rq_remove_all + Running）。
+        crate::sched::rq_remove_all(pid, crate::sched::current_tid());
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             let cur_tid = crate::sched::current_tid();
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                if t.state == process::ThreadState::Blocked {
-                    t.ipc_wait_kind = 0;
-                    t.ipc_wait_id = 0;
-                    t.state = process::ThreadState::Runnable;
-                }
+                t.ipc_wait_kind = 0;
+                t.ipc_wait_id = 0;
+                t.state = process::ThreadState::Running;
             }
         }
         drop(procs);
@@ -563,10 +703,19 @@ pub(super) fn sys_shm_get_attrs_ex(cap_fd: u32, out_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 332 — shm_resize (stub)
+// 332 — shm_resize(new_size)：增长=新连续块+拷贝+释放旧块；缩短=释放尾部帧。
+// 仅当无活跃映射（maps==0）时允许；已有映射进程需重新 shm_map 才见新尺寸。
 // -----------------------------------------------------------------------
-pub(super) fn sys_shm_resize(_cap_fd: u32, _new_size: u64) -> i32 {
-    ENOSYS
+pub(super) fn sys_shm_resize(cap_fd: u32, new_size: u64) -> i32 {
+    let slot = current_proc_slot();
+    let shm_id = match cap_entry(slot, cap_fd as usize).object {
+        CapObject::ShmRegion(id) => id,
+        _ => return EBADF,
+    };
+    match ipc_shm::shm_resize(shm_id, new_size) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -696,6 +845,20 @@ pub(super) fn sys_ns_list(buf_ptr: u64, buf_len: u32) -> i32 {
         let _ = copy_to_user(buf_ptr + (i * ENTRY_SIZE) as u64, name);
     }
     count as i32
+}
+
+// -----------------------------------------------------------------------
+// 793 — ns_list_ex(buf, buf_len)：含 kind/port/meta 的条目（128B/条，
+// NS_LEX_* 布局；Phase Q 原生 roster）。
+// -----------------------------------------------------------------------
+pub(super) fn sys_ns_list_ex(buf_ptr: u64, buf_len: u32) -> i32 {
+    const ENTRY_SIZE: usize = abi::ipc::NS_LIST_EX_SIZE;
+    let max_entries = (buf_len as usize) / ENTRY_SIZE;
+    let entries = ipc_namespace::ns_list_ex(max_entries);
+    for (i, e) in entries.iter().enumerate() {
+        let _ = copy_to_user(buf_ptr + (i * ENTRY_SIZE) as u64, e);
+    }
+    entries.len() as i32
 }
 
 // -----------------------------------------------------------------------
@@ -842,5 +1005,112 @@ pub(super) fn sys_port_accept(cap_fd: u32, _out_ptr: u64) -> i32 {
             new_cap as i32
         }
         None => EAGAIN,
+    }
+}
+
+// -----------------------------------------------------------------------
+// 776 — port_create_ex(rt_class, flags)：flags 位 0 = 抢占式并发流
+//（Phase F）。抢占端口仅 root 可创建（优先级写权限门控的创建侧）；
+// 抢占与 Stream 纪律互斥（流视图永不参与抢占）。
+// -----------------------------------------------------------------------
+pub(super) fn sys_port_create_ex(rt_class: u32, flags: u32) -> i32 {
+    if flags & ipc_port::PORT_FLAG_PREEMPT != 0 && !crate::security::current().is_root() {
+        return EPERM;
+    }
+    let port_id = match ipc_port::port_create_ex(
+        match rt_class {
+            0 => ipc_port::RtClass::Control,
+            1 => ipc_port::RtClass::Event,
+            2 => ipc_port::RtClass::Audio,
+            _ => return EINVAL,
+        },
+        flags,
+    ) {
+        Some(id) => id,
+        None => return EINVAL,
+    };
+    let slot = current_proc_slot();
+    let cap = match alloc_cap(slot) {
+        Some(c) => c,
+        None => {
+            ipc_port::port_close_recv(port_id);
+            ipc_port::port_close_send(port_id);
+            return -12;
+        }
+    };
+    set_cap_entry(slot, cap, CapEntry {
+        object: CapObject::PortRecv(port_id),
+        rights: CAP_READ | CAP_WRITE | CAP_TRANSFER | CAP_DUP,
+    });
+    cap as i32
+}
+
+// -----------------------------------------------------------------------
+// 777 — port_send_ex(cap, msg, len, caps, caps_len, band)：按带发送
+//（Phase F）。band>0 需要 root（优先级写权限门控）且端口为抢占式；
+// band=0 等价 port_send。
+// -----------------------------------------------------------------------
+pub(super) fn sys_port_send_ex(
+    cap_fd: u32,
+    msg_ptr: u64,
+    msg_len: u32,
+    caps_ptr: u64,
+    caps_len: u32,
+    band: u32,
+) -> i32 {
+    if band != 0 {
+        if !crate::security::current().is_root() {
+            return EPERM;
+        }
+        if band as usize >= ipc_port::PORT_BANDS {
+            return EINVAL;
+        }
+    }
+    // 复用 port_send 的构帧逻辑，入队走带分列。
+    let slot = current_proc_slot();
+    let port_id = match cap_entry(slot, cap_fd as usize).object {
+        CapObject::PortSend(id) | CapObject::PortRecv(id) => id,
+        _ => return EBADF,
+    };
+    if cap_entry(slot, cap_fd as usize).rights & CAP_WRITE == 0 {
+        return EPERM;
+    }
+    let mut buf = [0u8; 4096];
+    if msg_len as usize > ipc_port::PORT_MSG_MAX {
+        return EMSGSIZE;
+    }
+    let n = msg_len as usize;
+    if n > 0 && copy_from_user(msg_ptr, &mut buf[..n]).is_err() {
+        return EFAULT;
+    }
+    let mut caps = alloc::vec::Vec::new();
+    if caps_len != 0 {
+        if caps_len as usize > ipc_port::PORT_CAP_MAX {
+            return EINVAL;
+        }
+        if check_user_ptr(caps_ptr, (caps_len as u64) * 4).is_err() {
+            return EFAULT;
+        }
+        let mut raw = [0u8; ipc_port::PORT_CAP_MAX * 4];
+        if copy_from_user(caps_ptr, &mut raw[..caps_len as usize * 4]).is_err() {
+            return EFAULT;
+        }
+        if caps.try_reserve(caps_len as usize).is_err() { return ENOMEM; }
+        for bytes in raw[..caps_len as usize * 4].chunks_exact(4) {
+            let attached = cap_entry(slot, u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+            if attached.is_free() { return EBADF; }
+            if attached.rights & CAP_TRANSFER == 0 { return EPERM; }
+            caps.push(attached);
+        }
+    }
+    let msg = ipc_port::PortMessage {
+        msg_type: ipc_port::msg_type::DATA,
+        data: buf[..n].to_vec(),
+        caps,
+        band: 0,
+    };
+    match ipc_port::port_enqueue_band(port_id, msg, band) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }

@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
-forma-abi = { path = "../../../abi" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
 [[bin]]
 name = "ptytest"
 path = "src/main.rs"

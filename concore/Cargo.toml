@@ -1,0 +1,13 @@
+[package]
+name = "concore"
+version = "0.1.0"
+edition = "2021"
+description = "FormaOS console protocol core: UTF-8 incremental decoder + ANSI/CSI escape parser, shared by kernel vga.rs and userspace fbconsole.rs"
+
+[lib]
+name = "concore"
+path = "src/lib.rs"
+
+# 纯协议层:no_std、零依赖、无渲染后端知识。内核(维护 console)与
+# 用户态接管渲染器(fbconsole)编译同一份状态机,保证字节流端口两侧
+# 的 UTF-8 完整性判定与 CSI 语义永不漂移。

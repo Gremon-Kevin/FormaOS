@@ -61,6 +61,8 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             }
             p.tracer = ppid;
             p.trace_mode = 1;
+            // 0→非零:通知 ptrace_syscall_enter 的零计数快路径失效。
+            crate::process::TRACED_PROCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             0
         }
         PTRACE_ATTACH => {
@@ -74,9 +76,14 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             if p.ppid != me {
                 return EPERM as i64;
             }
+            if p.tracer != 0 {
+                // 已有 tracer:覆盖会破坏 TRACED_PROCS 计数配对。
+                return EPERM as i64;
+            }
             p.tracer = me;
             p.trace_mode = 1;
             p.trace_reported = false;
+            crate::process::TRACED_PROCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             0
         }
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
@@ -194,6 +201,8 @@ pub(super) fn sys_ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
             if request == PTRACE_DETACH {
                 p.tracer = 0;
                 p.trace_mode = 0;
+                // 非零→0:计数归还,之后无人被跟踪时入口钩子恢复零锁快路径。
+                crate::process::TRACED_PROCS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
             } else if request == PTRACE_SINGLESTEP {
                 // 单步：置 trace_mode=3，恢复时由 trap_handler 置 RFLAGS.TF
                 p.trace_mode = 3;
@@ -290,6 +299,13 @@ fn poke_word(pid: u32, addr: u64, data: u64) -> Result<(), i64> {
 /// 当前进程 trace_mode==1 → 保存快照、进入 stop、唤醒 tracer、自旋让出。
 /// 返回 true 表示"本次 syscall 被吞掉"（调用方写 -EINTR 到 rax）。
 pub fn ptrace_syscall_enter(frame: *mut TrapFrame) -> bool {
+    // 零锁快路径:无任何进程被跟踪(TRACED_PROCS==0)时直接放行。
+    // 这个钩子跑在每个 int 0x81(全部系统调用)上,是全系统最高频的
+    // PROCS 锁持有点——它与 IRQ0 相撞就是整机死锁的最大窗口;常态下
+    // (没人调试)这里一个原子读就返回,窗口彻底消失。
+    if crate::process::TRACED_PROCS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
     let slot = super::current_proc_slot();
     let (tracer, want_stop) = {
         let procs = process::table_locked();

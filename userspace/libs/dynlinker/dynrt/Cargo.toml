@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 std-entry = []
 
 [dependencies]
-forma-abi = { path = "../../../../abi" }
+abi = { path = "../../../../abi" }
 
 [profile.release]
 opt-level = "s"

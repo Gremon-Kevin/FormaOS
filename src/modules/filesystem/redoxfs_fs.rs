@@ -349,7 +349,11 @@ fn head_magic_ok(head: &[u8]) -> bool {
     head.len() >= 4
         && (&head[0..4] == b"\x7fELF"
             || head.starts_with(b"#!")
-            || head.starts_with(b"FORMAOS-"))
+            || head.starts_with(b"FORMAOS-")
+            // 字体文件(OTC/OTF/TTF TrueType/TTC 集合)
+            || head.starts_with(b"OTTO")
+            || head.starts_with(b"\x00\x01\x00\x00")
+            || head.starts_with(b"ttcf"))
 }
 
 /// src: 0=路径页缓存首窗 1=node_id 直读 2=同节点复判复读

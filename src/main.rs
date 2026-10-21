@@ -15,7 +15,7 @@ global_asm!(
     ".code64",
     "_start:",
     "cli",
-    // VGA 直 ??'K' 证 ??_start 已执行（??5 格） ?恒等映射??0xB8000 可直接写
+    // VGA 直写 'K' 证明 _start 已执行（第 5 格）；恒等映射下 0xB8000 可直接写
     "lea rsp, [rip + stack_top]",
     "xor rbp, rbp",
     "call kernel_main_boot_info",
@@ -87,6 +87,8 @@ mod flight;
 mod dmesg;
 #[path = "core/err.rs"]
 mod err;
+#[path = "core/irqsave.rs"]
+mod irqsave;
 #[path = "core/klog.rs"]
 mod klog;
 #[path = "core/oom.rs"]
@@ -175,23 +177,17 @@ mod socket;
 //   keyboard    Set-1 扫描码解码（USB 键盘经 kbdout::feed 复用;PS/2 已删除）
 //   time        PIT 计时器（100 Hz tick?? CMOS RTC 读 ??
 //  graphics/
-#[path = "modules/driver/ahci.rs"]
-//   vga         VGA 文本模式驱 ??+ print!/println! 宏（ ?mod vga 声明 ?// ══════════════════════════════════════════════════════════════════════════ ?
-mod ahci;
-#[path = "modules/driver/virtio_gpu.rs"]
-mod virtio_gpu;
-#[path = "modules/driver/virtio_blk.rs"]
-mod virtio_blk;
-#[path = "modules/driver/virtio_net.rs"]
-mod virtio_net;
+//   kmod        内核态可装载驱动（.kmod）装载器；5 族硬件驱动已全部
+//               迁出到 kmods/（ahci/virtio_blk/xhci/virtio_gpu/virtio_net），
+//               内核只保留 DSM 设备表 + 输入环基础设施（kbdout/hidmouse/uartchan）。
 #[path = "modules/driver/keyboard.rs"]
 mod keyboard;
-#[path = "modules/driver/xhci.rs"]
-mod xhci;
 #[path = "modules/driver/time.rs"]
 mod time;
 #[path = "modules/driver/mod.rs"]
 mod driver;
+#[path = "core/kmod.rs"]
+mod kmod;
 #[path = "modules/debug/mod.rs"]
 mod debug;
 
@@ -225,55 +221,30 @@ pub extern "sysv64" fn kernel_main_boot_info(info: *const boot_info::BootInfo) -
 }
 
 
-extern "C" fn ahci_boot_worker() {
-    #[cfg(feature = "redoxfs")]
+/// BootInfo 指针交接：kernel worker（挂盘路径）需要读 v4 的 kmod 区，
+/// 而 worker 是无参 extern "C"。装载在 early init 完成后发生，BootInfo
+/// 的内存（loader 所有）此刻仍然有效（UEFI loader 生命周期覆盖整个 boot）。
+static BOOT_INFO_PTR: core::sync::atomic::AtomicPtr<boot_info::BootInfo> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     {
-        print!("[WORKER] virtio-blk... ");
-        match virtio_blk::init() {
-            Ok(()) => {
-                println!("OK");
-                driver::driver_set_state(
-                    driver::driver_register(b"virtio_blk", driver::DeviceClass::Block),
-                    driver::DriverState::Ready,
-                );
-            }
-            Err(()) => println!("absent"),
+        // 引导关键 .kmod（ahci/virtio_blk）：forma-boot 从 ESP 读入、经
+        // BootInfo v4 交接。装载 = ELF 段映射 + init（内部完成 DSM 注册）。
+        print!("[WORKER] loading boot kmods... ");
+        kmod::load_boot_modules(unsafe { &*BOOT_INFO_PTR.load(core::sync::atomic::Ordering::Acquire) });
+        // AHCI 就绪后解析系统盘 GPT（mount 走 root_partition_lba）。
+        if let Some(gpt) = kmod::ahci_ops().and_then(|o| o.parse_root_gpt) {
+            unsafe { gpt() };
         }
-        print!("[WORKER] AHCI... ");
-        match ahci::init() {
-            Ok(()) => {
-                println!("OK");
-                idt::serial_line("[WORKER] AHCI ready");
-                ahci::parse_root_gpt();
-                driver::driver_set_state(
-                    driver::driver_register(b"ahci", driver::DeviceClass::Block),
-                    driver::DriverState::Ready,
-                );
-            }
-            Err(()) => {
-                println!("failed");
-                idt::serial_line("[WORKER] AHCI initialization failed");
-                let slot = driver::driver_register(b"ahci", driver::DeviceClass::Block);
-                driver::driver_set_state(slot, driver::DriverState::Faulted);
-            }
-        }
+        println!("done");
     }
-    // virtio-net(无设备时 absent,不阻塞启动)
-    print!("[WORKER] virtio-net... ");
-    match virtio_net::init() {
-        Ok(()) => {
-            println!("OK");
-            driver::driver_set_state(
-                driver::driver_register(b"net0", driver::DeviceClass::Network),
-                driver::DriverState::Ready,
-            );
-        }
-        Err(()) => println!("absent"),
-    }
+    // 根文件系统挂载：盘上 .kmod（xhci/virtio_net）的装载点在 mount 之后。
     match redoxfs_fs::mount() {
         Ok(()) => {
+            // println! 同时落 VGA 与串口(串口日志有大量 println-only 行为证),
+            // 此前的显式 serial_line 是逐字节重复的第二遍——已删。
             println!("[RedoxFS] Mounted OK");
-            idt::serial_line("[RedoxFS] Mounted OK");
             // Flush boot console log to /State/boot.log (pre-created in rootfs).
             let log = vga::boot_log_take();
             let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
@@ -288,14 +259,32 @@ extern "C" fn ahci_boot_worker() {
     }
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
-    // P4:xHCI 主机控制器初始化(硬件层在内核;HID/MSC 类驱动在用户态
-    // usbdrv 服务,经 DEV_LIST/HID_READ/MSC_XFER 消费内核传输原语)。
-    let _ = crate::xhci::init();
+    // P4:xHCI 主机控制器(硬件层 .kmod 从 /System/drivers/kernel/ 装载;
+    // HID/MSC 类驱动在用户态 usbdrv 服务,经 DEV_LIST/HID_READ/MSC_XFER
+    // 消费 kmod 的传输原语)。
+    print!("[WORKER] loading xhci kmod... ");
+    if kmod::load_disk_module(abi::kmod::KMOD_XHCI, "/System/drivers/kernel/xhci.kmod") {
+        println!("OK");
+    } else {
+        println!("failed");
+    }
+    // virtio-net（盘上 .kmod；无设备时 absent，不阻塞启动）。DSM 注册
+    // （net0/Network）在 kmod init 内部完成。
+    print!("[WORKER] virtio-net... ");
+    if kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_NET, "/System/drivers/kernel/virtio_net.kmod") {
+        println!("OK");
+    } else {
+        println!("absent");
+    }
     sched::kernel_worker_return();
 }
 
 fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
-    // 最早的诊断输出：直??VGA，证 ?kernel_main 已被调用
+    BOOT_INFO_PTR.store(
+        info as *mut boot_info::BootInfo,
+        core::sync::atomic::Ordering::Release,
+    );
+    // 最早的诊断输出：直达VGA，证明 kernel_main 已被调用
     unsafe {
         let vga = 0xB8000 as *mut u16;
         *vga.add(6) = 0x0700 | b'M' as u16; // col 6: 'M'
@@ -443,23 +432,16 @@ print!("[BOOT] ACPI... ");
     }
     idt::serial_line("[BOOT] AHCI worker done");
 
-    // virtio-gpu initialisation comes after the root filesystem is mounted:
-    // its MMIO mappings and DMA buffers must not disturb the storage path.
+    // virtio-gpu 装载与初始化在根文件系统挂载之后：.kmod 从盘上读入，
+    // 其 MMIO 映射与 DMA 缓冲不得打扰存储路径。
     {
         print!("[BOOT] virtio-gpu... ");
-        match virtio_gpu::init() {
-            Ok(()) => {
-                println!("OK");
-                idt::serial_line("[BOOT] virtio-gpu ready");
-                driver::driver_set_state(
-                    driver::driver_register(b"virtio_gpu", driver::DeviceClass::Display),
-                    driver::DriverState::Ready,
-                );
-            }
-            Err(_) => {
-                println!("not found");
-                idt::serial_line("[BOOT] virtio-gpu not found");
-            }
+        if kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_GPU, "/System/drivers/kernel/virtio_gpu.kmod") {
+            println!("OK");
+            idt::serial_line("[BOOT] virtio-gpu ready");
+        } else {
+            println!("not found");
+            idt::serial_line("[BOOT] virtio-gpu not found");
         }
     }
 
@@ -534,6 +516,13 @@ print!("[BOOT] ACPI... ");
                 const AT_BASE: u64 = 7;
                 const AT_ENTRY: u64 = 9;
                 const AT_RANDOM: u64 = 25;
+                const AT_EXECFN: u64 = 31;
+                // execfn：与 sys_exec 的 AT_EXECFN 对齐（System-V 标准条目）。
+                let execfn = b"/System/bin/init\0";
+                init_sp -= execfn.len() as u64;
+                init_sp &= !7u64;
+                let execfn_addr = init_sp;
+                vmm::write_user(&loaded.pd, init_sp, execfn);
                 let auxv = [
                     (AT_PHDR, loaded.phdr_addr),
                     (AT_PHENT, loaded.phent),
@@ -542,6 +531,7 @@ print!("[BOOT] ACPI... ");
                     (AT_BASE, loaded.interp_base),
                     (AT_ENTRY, loaded.program_entry),
                     (AT_RANDOM, random_addr),
+                    (AT_EXECFN, execfn_addr),
                     (AT_NULL, 0),
                 ];
                 for &(kind, value) in auxv.iter().rev() {
@@ -549,20 +539,26 @@ print!("[BOOT] ACPI... ");
                     vmm::write_user(&loaded.pd, init_sp, &kind.to_le_bytes());
                     vmm::write_user(&loaded.pd, init_sp + 8, &value.to_le_bytes());
                 }
-                // envp[0] = NULL, argv[0] = NULL, argc = 0.
+                // envp[0] = NULL, argv[1] = NULL, argv[0] = &execfn[0], argc = 1.
+                let argv0 = execfn_addr;
                 init_sp -= 8;
                 vmm::write_user(&loaded.pd, init_sp, &0u64.to_le_bytes());
                 init_sp -= 8;
                 vmm::write_user(&loaded.pd, init_sp, &0u64.to_le_bytes());
                 init_sp -= 8;
-                vmm::write_user(&loaded.pd, init_sp, &0u64.to_le_bytes());
+                vmm::write_user(&loaded.pd, init_sp, &argv0.to_le_bytes());
+                init_sp -= 8;
+                vmm::write_user(&loaded.pd, init_sp, &1u64.to_le_bytes());
 
                 // Enter Ring 3 — never returns
-                let boot_ticks = time::ticks_since_boot_start();
+                // PIT tick 靠 IRQ0 累加,而本函数之前整个内核期 IF=0
+                // ("IRQs deferred until init iret")——tick 恒为 0,曾打出
+                // "80ms from PIT init to enter_user" 假基线(init 侧
+                // CLOCK_MONOTONIC 实测 ~12s)。改用 TSC 单调域。
+                let boot_ms = time::ns_since_boot_start() / 1_000_000;
                 println!(
-                    "[BOOT] timing: {}ms ({} ticks @ 100Hz) from PIT init to enter_user",
-                    boot_ticks * (1000 / 100),
-                    boot_ticks,
+                    "[BOOT] timing: {}ms (TSC monotonic) from boot start to enter_user",
+                    boot_ms,
                 );
                 sched::enter_user(loaded.entry, init_sp, kern_stack_top, &loaded.pd, pid, 0);
             }

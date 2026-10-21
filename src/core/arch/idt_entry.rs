@@ -278,26 +278,30 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::sched::idle_wakeup_check();
         }
         41 | 42 | 43 => {
-            crate::ahci::handle_interrupt();
-            crate::virtio_gpu::handle_interrupt();
+            // 驱动中断（kmod 注册制：ahci/virtio_gpu 各自按向量登记）。
+            // INTx 兜底经 IOAPIC→LAPIC 交付：漏 LAPIC EOI 会把 ISR 位
+            // 留置，同向量后续中断全被抑制（与向量 32 同机制）；pic_eoi
+            // 仅 8259 侧兜底。双 EOI 与 32/33/IRQ4 分支同构。
+            crate::kmod::irq_dispatch(f.int_no as u8);
+            crate::apic::eoi();
             pic_eoi((f.int_no - 32) as u8);
         }
         64 | 65 | 66 => {
-            crate::virtio_gpu::handle_interrupt();
+            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
         }
         67 => {
-            crate::ahci::handle_interrupt();
+            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
         }
         68 => {
-            // xHCI MSI:控制器驱动在内核(硬件层),事件环排空 + HID 报表入环。
-            crate::xhci::handle_interrupt();
+            // xHCI MSI:控制器驱动(kmod),事件环排空 + HID 报表入环。
+            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
         }
         69 => {
             // virtio-net MSI-X(表项 0,rx/tx 共享):排空 used 环。
-            crate::virtio_net::handle_interrupt();
+            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
         }
         0x80 => {

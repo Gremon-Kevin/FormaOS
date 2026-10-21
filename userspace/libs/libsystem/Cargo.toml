@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 [dependencies]
 unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }
 libc = { path = "../libc" }
-forma-abi = { path = "../../../abi" }
+abi = { path = "../../../abi" }
 # crypt(3) 后端：SHA-crypt（$5$/$6$）核心算法纯 Rust 实现（RustCrypto
 # sha-crypt 0.6 裸摘要接口）。MCF 输出编码用 base64ct 的 Base64ShaCrypt
 # 字母表（LSB-first 6 位组映射由其提供），本 crate 只做规格规定的摘要
@@ -24,6 +24,18 @@ forma-abi = { path = "../../../abi" }
 # libxcrypt 的 crypt(3) 字节格式不兼容，不可用）。
 sha-crypt = { version = "0.6", default-features = false }
 base64ct = { version = "1.8", default-features = false, features = ["alloc"] }
+# CJK 字体引擎(用户态 console 字形来源):font.rs 用 ttf-parser 做
+# **零拷贝懒解析**(Face::parse 仅表目录,~21µs;字形轮廓按需解析单个
+# charstring)+ 自带扫描线光栅器(无 hinting 灰度 AA,macOS CJK 式),
+# 字形位图 LRU 全在用户态;合成像素经 fbconsole + SYS_FB_BLIT 上屏,
+# 内核零字体知识。弃用 fontdue:其 from_bytes 急切解析全部 ~50k 字形
+# (TCG 10~13 分钟、峰值 ~333MB,2026-10-09 宿主实测),弱设备不可接受。
+# ttf-parser 0.25 与 fontdue 0.9 内部解析器同源同版本(boot/forma-boot
+# 仍用 fontdue,不受影响)。feature 组合与 fontdue 内配置一致。
+ttf-parser = { version = "0.25", default-features = false, features = ["opentype-layout", "no-std-float"] }
+# console 协议核心(UTF-8/CSI 状态机)与内核 vga.rs 同一份实现
+# (concore):接管前后字节流端口语义零漂移。
+concore = { path = "../../../concore" }
 
 [profile.release]
 opt-level = "s"

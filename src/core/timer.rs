@@ -100,6 +100,56 @@ pub fn pop_due(now: u64) -> Option<TimerEntry> {
     }
 }
 
+// -----------------------------------------------------------------------
+// IRQ 上下文安全版（存量修复：整机冻结楔死根因之一）
+//
+//   HEAP 是自旋锁。IRQ0/设备中断在锁被「本核被打断的持有者」占用时
+//   自旋等待 = 死锁：持有者要等 IRQ 返回才可能放锁，而 IRQ 又在等锁。
+//   进程上下文（可中断）自旋等待是安全的——持有者在别的核/稍后推进；
+//   中断上下文绝对不许阻塞在堆锁上。
+//
+//   唤醒协议改为两段式（无丢失）：
+//     peek_due_try  窥视到期条目（不移除）
+//     …try 拿进程表并唤醒…
+//     remove_top_if 确认堆顶仍是被窥视的那条才移除
+//   任何一步锁被占用 → 条目留在堆里，下个 tick 重来，绝不丢失。
+// -----------------------------------------------------------------------
+
+/// 窥视最早到期（deadline <= now）的条目，不移除。堆锁被占用（IRQ
+/// 上下文被打断的持有者持锁）时返回 None——条目不丢，下个 tick 重窥。
+pub fn peek_due_try(now: u64) -> Option<TimerEntry> {
+    let heap = HEAP.try_lock()?;
+    match heap.peek_deadline() {
+        Some(d) if d <= now => heap.items.first().copied(),
+        _ => None,
+    }
+}
+
+/// 若堆顶恰为 `entry` 则弹出并返回 true（确认消费）。堆顶已被并发插入
+/// 的更早条目顶替时返回 false，由调用方重新窥视。
+pub fn remove_top_if(entry: TimerEntry) -> bool {
+    let Some(mut heap) = HEAP.try_lock() else {
+        return false;
+    };
+    match heap.items.first().copied() {
+        Some(e) if e == entry => {
+            heap.pop_min();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// cancel_for 的 IRQ 安全版：堆锁被占用时返回 false，调用方延迟重试
+/// （与唤醒一起寄存到 sched 的 IRQ 延迟环，下个 tick 冲刷）。
+pub fn cancel_for_try(pid: u32, tid: u32) -> bool {
+    let Some(mut heap) = HEAP.try_lock() else {
+        return false;
+    };
+    heap.items.retain(|e| !(e.pid == pid && e.tid == tid));
+    true
+}
+
 /// 撤销某线程的全部未到期定时器（svc_wait 在锁外二次检查发现请求已完成
 /// 时调用：撤销定时器、避免 1-tick 后误唤醒/双入队）。
 pub fn cancel_for(pid: u32, tid: u32) {

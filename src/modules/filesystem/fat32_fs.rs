@@ -20,8 +20,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 // 块设备适配:blkcache → fatfs::io
 // -----------------------------------------------------------------------
 
-// trait 方法进入作用域(file.seek/read/write 等)
-use fatfs::{Read as FatRead, Seek as FatSeek, Write as FatWrite};
+// trait 方法进入作用域(file.seek 等;read/write 已无直接调用)
+use fatfs::Seek as FatSeek;
 
 
 /// fatfs I/O 错误(fatfs::IoError 要求 Debug + 两个构造器)。
@@ -275,54 +275,24 @@ fn fs_err(_: fatfs::Error<FatIoError>) -> FsError {
 }
 
 /// stat:先 file 后 dir;FAT 无属主/权限位,合成 0755/0644。
+/// 合成节点构造统一来自 crate::inode::Inode::{dir_default,file_default}
+/// (2026-10-21 去重:本地 dir_inode/dir_stat/file_stat 删除)。
 pub fn lookup(disk: usize, rel: &str) -> Result<crate::inode::Inode, FsError> {
     let rel = rel.trim_start_matches('/');
     if rel.is_empty() {
         // 卷根
-        return Ok(dir_inode());
+        return Ok(crate::inode::Inode::dir_default());
     }
     with_fat_fs(disk, |fs| {
         let root = fs.root_dir();
         if let Ok(mut file) = root.open_file(rel) {
             let size = file.seek(fatfs::SeekFrom::End(0)).map_err(fs_err)?;
-            return Ok(file_stat(size, false));
+            return Ok(crate::inode::Inode::file_default(size));
         }
         root.open_dir(rel).map_err(fs_err)?;
-        Ok(dir_stat())
+        Ok(crate::inode::Inode::dir_default())
     })
     .map_err(|_| FsError::NotFound) // open_file/open_dir 失败统一 NotFound
-}
-
-fn dir_inode() -> crate::inode::Inode {
-    crate::inode::Inode {
-        ino: 0,
-        kind: crate::inode::InodeKind::Directory,
-        size: 0,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        mode: 0o755,
-        ctime: 0,
-        mtime: 0,
-    }
-}
-
-fn dir_stat() -> crate::inode::Inode {
-    dir_inode()
-}
-
-fn file_stat(size: u64, _ro: bool) -> crate::inode::Inode {
-    crate::inode::Inode {
-        ino: 0,
-        kind: crate::inode::InodeKind::File,
-        size,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        mode: 0o644,
-        ctime: 0,
-        mtime: 0,
-    }
 }
 
 pub fn read_at(disk: usize, rel: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -459,16 +429,8 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
     (written, emitted)
 }
 
-/// FAT 无符号/时间/链接语义:chmod/set_times/chown 无操作,symlink 类拒绝。
-pub fn no_op(_disk: usize, _rel: &str) -> Result<(), FsError> {
-    Ok(())
-}
-
-pub fn not_supported() -> FsError {
-    FsError::OperationNotPermitted
-}
-
 /// 卷标(FAT 原生)——挂载命名优先级高于默认 diskN。
+/// (2026-10-21 精简:零引用的死代码 no_op/not_supported 已删。)
 pub fn volume_label(disk: usize) -> Option<String> {
     let reg = FAT_VOLUMES.lock();
     let entry = reg.iter().find(|v| v.disk == disk)?;

@@ -311,3 +311,47 @@ fn align_up(value: u64) -> Result<u64, &'static str> {
         .map(|value| value & !(PAGE_SIZE - 1))
         .ok_or("address overflow")
 }
+
+/// 读取一个引导 .kmod 并整拷到 LOADER_DATA 页（MaxAddress 之下）。
+/// 内核经 phys_win 消费镜像；内存图把这些页标为非可用，装载后不回收。
+/// 返回 (物理基址, 文件字节数)。
+pub fn load_kmod(name: &[u8]) -> Result<(u64, u64), &'static str> {
+    let data = read_kmod_file(name)?;
+    if data.is_empty() {
+        return Err("kmod file is empty");
+    }
+    let pages = data.len().div_ceil(PAGE_SIZE as usize).max(1);
+    let base = uefi::boot::allocate_pages(
+        AllocateType::MaxAddress(BOOTSTRAP_IDENTITY_LIMIT - 1),
+        MemoryType::LOADER_DATA,
+        pages,
+    )
+    .map_err(|_| "cannot allocate kmod pages")?
+    .as_ptr() as u64;
+    unsafe {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut u8, data.len());
+    }
+    Ok((base, data.len() as u64))
+}
+
+/// 与内核同源的目录回退链：\EFI\FormaOS\ → \EFI\BOOT\ → \。
+/// .kmod 与 kernel.elf 同目录布局由 build.js 保证。
+fn read_kmod_file(name: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let fs_handle = uefi::boot::get_image_file_system(uefi::boot::image_handle())
+        .map_err(|_| "cannot open ESP")?;
+    let name = core::str::from_utf8(name).map_err(|_| "kmod name is not UTF-8")?;
+    let mut paths = Vec::new();
+    for dir in ["\\EFI\\FormaOS\\", "\\EFI\\BOOT\\", "\\"] {
+        let full = alloc::format!("{dir}{name}");
+        if let Ok(p) = CString16::try_from(full.as_str()) {
+            paths.push(p);
+        }
+    }
+    let mut fs = FileSystem::new(fs_handle);
+    for path in paths {
+        if let Ok(data) = fs.read(path.as_ref()) {
+            return Ok(data);
+        }
+    }
+    Err("cannot read kmod")
+}

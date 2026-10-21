@@ -32,7 +32,7 @@ pub(crate) fn parse_and_run(line: &[u8]) {
     }
     if line == b"poweroff".as_slice() {
         history::hist_flush();
-        unsafe { libc::poweroff() };
+        unsafe { libsystem::api::poweroff() };
     }
     let mut status = vars::last_status();
     for (seg, conn) in split_logical(line) {
@@ -280,7 +280,7 @@ fn read_token(line: &[u8], mut i: usize) -> (Vec<u8>, usize) {
 fn home_dir() -> Vec<u8> {
     let mut buf = [0u8; PATH_MAX];
     let n = unsafe {
-        libsystem::forma_api::forma_getenv(b"HOME\0".as_ptr() as *const libc::c_char, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+        libsystem::api::getenv_raw(b"HOME\0".as_ptr() as *const libc::c_char, buf.as_mut_ptr() as *mut libc::c_char, buf.len())
     };
     if n > 0 {
         return buf[..n as usize].to_vec();
@@ -527,7 +527,7 @@ fn cmd_system_write(cmd: &Cmd) -> i32 {
 ");
         return 2;
     };
-    if unsafe { libsystem::forma_api::system_write(enable as libc::c_int) } < 0 {
+    if unsafe { libsystem::api::system_write(enable as libc::c_int) } < 0 {
         io::puts(b"system-write: root required
 ");
         return 1;
@@ -679,7 +679,7 @@ fn cmd_unset(cmd: &Cmd) -> i32 {
 fn cmd_env() {
     let mut block = [0u8; 256];
     let n = unsafe {
-        libsystem::forma_api::forma_getenv(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len())
+        libsystem::api::getenv_raw(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len())
     };
     if n <= 0 {
         return;

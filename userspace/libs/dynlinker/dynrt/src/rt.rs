@@ -317,16 +317,7 @@ fn alloc_error(_layout: core::alloc::Layout) -> ! {
 }
 
 // -----------------------------------------------------------------------
-// libc 补丁版本探测（libc crate 提供 forma_libc_version_patch 符号）
-// std 程序（std-entry）链接 libc crate；静态程序不依赖 libc，不提供。
+// 2026-10-21 符号统一:libc_version_patch 探测(extern + 包装函数)已删
+// ——零调用者(stdhello 原自抄 extern,现已走 libsystem-sys api 声明层)。
+// dynrt 位于 libsystem 之下的自举层,不持有任何 libsystem 符号声明。
 // -----------------------------------------------------------------------
-#[cfg(feature = "std-entry")]
-extern "C" {
-    fn forma_libc_version_patch() -> u32;
-}
-
-/// 返回当前链接的 libc crate 补丁版本号（stdhello 等用它校验 libc 移植身份）。
-#[cfg(feature = "std-entry")]
-pub fn libc_version_patch() -> u32 {
-    unsafe { forma_libc_version_patch() }
-}

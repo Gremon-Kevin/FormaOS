@@ -30,6 +30,7 @@ pub fn context_switches() -> u64 { CTX_SWITCHES.load(Ordering::Relaxed) }
 pub fn incr_context_switch() { CTX_SWITCHES.fetch_add(1, Ordering::Relaxed); }
 use crate::{gdt, process, time, vmm};
 use core::cell::UnsafeCell;
+use crate::sync::SpinLock;
 use process::{FpuState, ProcState, ThreadState};
 
 // -----------------------------------------------------------------------
@@ -528,7 +529,10 @@ fn tick_current_thread_bookkeeping(now: u64) {
     let cur_tid = crate::percpu::current_tid();
     let tick_ns = 10_000_000u64; // 10ms per tick
     let now_ns = crate::time::now_ns();
-    process::with_table(|procs| {
+    // IRQ 上下文(tick/tick_ap):表锁被本核被打断的持有者占用时,阻塞
+    // 自旋 = 整机死锁(持有者要等 IRQ 返回才能放锁)。簿记可跳过一轮,
+    // prio_boost 多保持 10ms、budget 多扣一期,无害。
+    if process::try_with_table(|procs| {
         for p in procs.iter_mut() {
             if p.pid == cur_pid {
                 for t in p.threads.iter_mut() {
@@ -560,15 +564,22 @@ fn tick_current_thread_bookkeeping(now: u64) {
                 break;
             }
         }
-    });
+    })
+    .is_none()
+    {
+        // 表锁被占用:本轮簿记跳过(见上)。
+    }
 }
 
 pub fn tick() {
     time::tick(); // advance wall clock
+    // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
+    // 里撞上表锁被占用的唤醒都寄存在这里,tick 开头 try 冲掉。
+    irq_wake_flush();
     // P4 xHCI:端口扫描/事件环轮询(worker 线程外的轮询通道)。
-    crate::xhci::tick();
     // virtio-net:net0-tx 出站帧排空 + MSI 兜底 + demux 记录转交。
-    crate::virtio_net::tick();
+    // 两者均已迁出内核镜像,经 kmod exports 空判调用。
+    crate::kmod::driver_tick();
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
@@ -581,15 +592,26 @@ pub fn tick() {
         set_resched(true);
     }
     // P3.5：定时器堆驱动睡眠唤醒（替代 O(N) 全进程表扫描）。
-    // pop_due 用关中断保护（IRQ0 上下文 IF 已关，嵌套安全），不取锁。
-    while let Some(due) = crate::timer::pop_due(crate::time::now_ns()) {
-        process::with_table(|procs| {
+    // IRQ0 上下文:堆锁/表锁都可能被本核被打断的持有者占用——阻塞自旋
+    // = 整机死锁(持有者要等 IRQ 返回才可能放锁)。两段式无丢失协议:
+    // peek(try 窥视,不出堆) → try 拿表唤醒 → remove_top_if 确认堆顶
+    // 仍是被窥视的那条才出堆;任何一步撞占用就留给下个 tick,条目不丢。
+    loop {
+        let Some(due) = crate::timer::peek_due_try(crate::time::now_ns()) else {
+            break;
+        };
+        match process::try_with_table(|procs| {
+            let mut matched = false;
             for p in procs.iter_mut() {
                 if p.pid != due.pid {
                     continue;
                 }
                 for t in p.threads.iter_mut() {
-                    if t.tid == due.tid && t.sleep_until != 0 {
+                    // 世代校验:线程当前睡眠死线与堆条目一致才唤醒——
+                    // 过期条目(线程已被端口唤醒重挂/重睡)不得清掉新死线,
+                    // 也不得把 Runnable 线程二次入队(存量 stale-timer 修复)。
+                    if t.tid == due.tid && t.sleep_until == due.deadline {
+                        matched = true;
                         t.sleep_until = 0;
                         if t.state == ThreadState::Blocked {
                             t.state = ThreadState::Runnable;
@@ -605,7 +627,20 @@ pub fn tick() {
                     }
                 }
             }
-        });
+            matched
+        }) {
+            // 唤醒/淘汰完成:确认消费堆条目。堆锁被(本核被打断的)持有者
+            // 占用或堆顶已被并发插入的更早条目顶替时不移除——条目留在堆
+            // 里,下个 tick 重窥(世代校验把已唤醒的当 stale 淘汰,幂等),
+            // 绝不在 IRQ0 里阻塞等堆锁。
+            Some(_matched) => {
+                if !crate::timer::remove_top_if(due) {
+                    break;
+                }
+            }
+            // 表锁被(本核被打断的)持有者占用:条目留在堆里,下个 tick 重试。
+            None => break,
+        }
     }
     // [诊断] 睡眠超时未唤醒探测:Blocked 且 sleep_until 已过期 >50ms 的
     // 线程说明定时器唤醒丢失(丢失唤醒竞态)。每 64 tick 节流打点,
@@ -617,7 +652,8 @@ pub fn tick() {
         }
         if unsafe { OVERDUE_DIV } % 64 == 0 {
             let now_ns = crate::time::now_ns();
-            process::with_table(|procs| {
+            // 纯诊断:表锁被占用就跳过本轮打点(IRQ 内不许阻塞)。
+            if process::try_with_table(|procs| {
                 for p in procs.iter_mut() {
                     for t in p.threads.iter_mut() {
                         if t.state == ThreadState::Blocked
@@ -631,7 +667,10 @@ pub fn tick() {
                         }
                     }
                 }
-            });
+            })
+            .is_none()
+            {
+            }
         }
     }
     // SCHED_DEADLINE period 到期检查：budget 耗尽阻塞的线程在 period 到期时
@@ -640,7 +679,9 @@ pub fn tick() {
     {
         let now_ns = crate::time::now_ns();
         let me = crate::percpu::cpu_id();
-        process::with_table(|procs| {
+        // 表锁被占用就跳过本轮(period 重置顺延 10ms,DEADLINE 线程
+        // budget 顺延一期;绝不在 IRQ0 里阻塞等表锁)。
+        if process::try_with_table(|procs| {
             for p in procs.iter_mut() {
                 for t in p.threads.iter_mut() {
                     if !t.deadline_active || t.period_ns == 0 {
@@ -661,7 +702,10 @@ pub fn tick() {
                     }
                 }
             }
-        });
+        })
+        .is_none()
+        {
+        }
     }
     if balance_tick(BALANCE_PERIOD) {
         periodic_balance();
@@ -1223,52 +1267,166 @@ pub fn zombie_reschedule_from_exception() -> ! {
 }
 /// Called from IRQ context (e.g. AHCI completion handler) to make the
 /// owning thread runnable again so the scheduler can resume it.
+///
+/// 存量修复(整机冻结根因之一):PROCS 是自旋锁,IRQ 上下文在锁被「本核
+/// 被打断的持有者」占用时阻塞自旋 = 整机死锁(持有者要等 IRQ 返回才能
+/// 放锁)。本函数因此改为:先 try,拿不到再退回阻塞等待——退回只对
+/// 「持有者在别的核上继续推进」的场景成立,即只允许进程上下文调用;
+/// 中断上下文(设备 IRQ/xhci tick)必须改用 wake_thread_irq_safe。
 pub fn wake_thread(pid: u32, tid: u32) {
     let now = crate::time::ticks();
+    if let Some(local_wake) = process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+        if local_wake {
+            schedule();
+        }
+        return;
+    }
+    // 表锁被占用:进程上下文(可中断)阻塞等待是安全的——若是本核
+    // 持有者被我们打断,这里不会走到(try 已失败且我们持中断关闭?
+    // 不:int0x80/0x81 系统调用路径 IF 是开的,不会被本核 IRQ 打断
+    // 后又互相等待;跨核持有者持续推进,自旋有限)。
+    let local_wake = process::with_table(|procs| wake_one(procs, now, pid, tid));
+    if local_wake {
+        schedule();
+    }
+}
+
+/// wake_thread 的锁内主体:置 Runnable/入队/跨核 IPI,返回是否本核唤醒。
+/// 必须在 with_table/try_with_table 闭包内调用(持 PROCS)。
+fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> bool {
     let mut local_wake = false;
-    process::with_table(|procs| {
-        let me = crate::percpu::cpu_id();
-        for p in procs.iter_mut() {
-            if p.pid != pid {
-                continue;
-            }
-            for t in p.threads.iter_mut() {
-                if t.tid == tid && t.state == process::ThreadState::Blocked {
-                    // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
-                    // 按等待时长给临时 prio_boost。
-                    if t.ipc_block_tick > 0 {
-                        let dt = now.saturating_sub(t.ipc_block_tick);
-                        let boost = if dt < 1 {
-                            16u8
-                        } else if dt < 5 {
-                            8u8
-                        } else {
-                            0u8
-                        };
-                        if boost > t.prio_boost {
-                            t.prio_boost = boost;
-                        }
-                        t.ipc_block_tick = 0;
-                    }
-                    t.state = process::ThreadState::Runnable;
-                    let prio = t.priority.saturating_add(t.prio_boost);
-                    let target_cpu = t.last_cpu as u32;
-                    if t.deadline_active {
-                        rq_enqueue_dl_on(target_cpu, pid, tid, prio, t.vruntime, t.deadline_ns);
+    let me = crate::percpu::cpu_id();
+    for p in procs.iter_mut() {
+        if p.pid != pid {
+            continue;
+        }
+        for t in p.threads.iter_mut() {
+            if t.tid == tid && t.state == process::ThreadState::Blocked {
+                // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
+                // 按等待时长给临时 prio_boost。
+                if t.ipc_block_tick > 0 {
+                    let dt = now.saturating_sub(t.ipc_block_tick);
+                    let boost = if dt < 1 {
+                        16u8
+                    } else if dt < 5 {
+                        8u8
                     } else {
-                        rq_enqueue_on(target_cpu, pid, tid, prio, t.vruntime);
+                        0u8
+                    };
+                    if boost > t.prio_boost {
+                        t.prio_boost = boost;
                     }
-                    if target_cpu == me {
-                        local_wake = true;
-                    } else {
-                        crate::apic::send_ipi(target_cpu as u8);
-                    }
+                    t.ipc_block_tick = 0;
+                }
+                t.state = process::ThreadState::Runnable;
+                let prio = t.priority.saturating_add(t.prio_boost);
+                let target_cpu = t.last_cpu as u32;
+                if t.deadline_active {
+                    rq_enqueue_dl_on(target_cpu, pid, tid, prio, t.vruntime, t.deadline_ns);
+                } else {
+                    rq_enqueue_on(target_cpu, pid, tid, prio, t.vruntime);
+                }
+                if target_cpu == me {
+                    local_wake = true;
+                } else {
+                    crate::apic::send_ipi(target_cpu as u8);
                 }
             }
         }
-    });
-    if local_wake {
-        schedule();
+    }
+    local_wake
+}
+
+// -----------------------------------------------------------------------
+// IRQ 上下文安全唤醒(延迟环)
+//
+// 设备中断(xhci/ahci 完成)要唤醒等待线程,但表锁/堆锁可能被本核
+// 被打断的持有者占用——IRQ 里阻塞自旋 = 整机死锁。协议:
+//   1. (可选)try 撤定时器兜底
+//   2. try 拿表唤醒(本核命中 → 只置 resched 标志,由 tick 尾部统一切换)
+//   3. 任何一步撞占用 → (pid,tid,cancel) 寄存延迟环,tick 开头冲刷
+// 环自身用叶子自旋锁:持有者只有 IRQ 处理器(IF 已关、不可再被打断、
+// 锁内绝不取其他锁)和 BSP tick 冲刷(锁内只有数组搬运),持有人必然
+// 快速推进,IRQ 内等它是有限的、安全的。
+// -----------------------------------------------------------------------
+
+struct IrqWakeRing {
+    entries: [(u32, u32, bool); 64], // (pid, tid, 需先撤定时器)
+    count: usize,
+}
+
+static IRQ_WAKES: SpinLock<IrqWakeRing> = SpinLock::new(IrqWakeRing {
+    entries: [(0, 0, false); 64],
+    count: 0,
+});
+
+fn defer_irq_wake(pid: u32, tid: u32, cancel_timer: bool) {
+    let mut ring = IRQ_WAKES.lock();
+    if ring.count >= ring.entries.len() {
+        // 满则丢(唤醒方有兜底定时器/轮询自愈),打点供飞行环取证。
+        crate::flight::trace(37, ((pid as u64) << 32) | tid as u64);
+        return;
+    }
+    let idx = ring.count;
+    ring.entries[idx] = (pid, tid, cancel_timer);
+    ring.count = idx + 1;
+}
+
+/// IRQ 上下文安全唤醒:xhci/ahci 完成路径专用。cancel_timer=true 时先
+/// try 撤销兜底定时器(防双份唤醒/双入队),堆锁被占用同样延迟重试。
+pub fn wake_thread_irq_safe(pid: u32, tid: u32) {
+    wake_thread_irq_full(pid, tid, false);
+}
+
+pub fn cancel_and_wake_irq_safe(pid: u32, tid: u32) {
+    wake_thread_irq_full(pid, tid, true);
+}
+
+fn wake_thread_irq_full(pid: u32, tid: u32, cancel_timer: bool) {
+    if cancel_timer && !crate::timer::cancel_for_try(pid, tid) {
+        defer_irq_wake(pid, tid, cancel_timer);
+        return;
+    }
+    let now = crate::time::ticks();
+    match process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+        Some(local_wake) => {
+            // IRQ 里不直接 schedule(依赖 tick 尾部/下个 tick 的统一切换;
+            // 跨核目标核已补 IPI,idle 核经 idle_wakeup_check 立即取走)。
+            if local_wake {
+                set_resched(true);
+            }
+        }
+        None => defer_irq_wake(pid, tid, cancel_timer),
+    }
+}
+
+/// tick 开头冲刷延迟环(IRQ0 上下文,IF 已关):逐条 try 唤醒,任何一步
+/// 仍撞占用就停(条目留队首,下个 tick 继续冲)。
+fn irq_wake_flush() {
+    loop {
+        let (pid, tid, cancel) = {
+            let ring = IRQ_WAKES.lock();
+            if ring.count == 0 {
+                return;
+            }
+            ring.entries[0]
+        };
+        if cancel && !crate::timer::cancel_for_try(pid, tid) {
+            return; // 堆锁仍被占用:下个 tick 再冲
+        }
+        let now = crate::time::ticks();
+        match process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+            Some(local_wake) => {
+                if local_wake {
+                    set_resched(true);
+                }
+                let mut ring = IRQ_WAKES.lock();
+                let cnt = ring.count;
+                ring.entries.copy_within(1..cnt, 0);
+                ring.count = cnt - 1;
+            }
+            None => return, // 表锁仍被占用:留在队首,下个 tick 再冲
+        }
     }
 }
 
@@ -1514,24 +1672,13 @@ pub fn nm_restore_fpu() {
 //  - IPI 唤醒：hand 位图 + 跨核 IPI，idle 核 hlt 才能被打断。
 //    若目标核非 idle，IPI 仅置 need_resched，返回路径才切。
 //    唤醒亲和：优先入队 last_cpu，减少缓存失效。
+// 关中断原语统一来自 crate::irqsave（2026-10-21 去重：本地手抄删除）。
 
-fn irq_save_cli() -> u64 {
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    flags
-}
-
-fn irq_restore(flags: u64) {
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
-}
+use crate::irqsave::{restore as irq_restore, save_cli as irq_save_cli};
 
     /// AP 的本地 APIC 定时器 tick：驱动本核时间片、运行期负载均衡，并重装
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
-/// 锛坱ime::tick 鍙窇鍦?IRQ0/BSP锛夈€?
+/// （time::tick 只跑在 IRQ0/BSP。）
 pub fn tick_ap() {
     // 存量修复:AP 本核当前线程簿记(优先级衰减/DEADLINE 预算),与 BSP
     // tick() 对齐——此前这些只在 BSP 跑,AP 线程绕过全部节流。

@@ -6,82 +6,82 @@
 use core::arch::asm;
 
 // ABI 编号来自独立 crate（阶段一收敛）。
-use forma_abi;
+use abi;
 
 // 系统调用号（Linux i386）
-pub const SYS_EXIT: u32 = forma_abi::SYS_EXIT;
-pub const SYS_FORK: u32 = forma_abi::SYS_FORK;
-pub const SYS_READ: u32 = forma_abi::SYS_READ;
-pub const SYS_WRITE: u32 = forma_abi::SYS_WRITE;
-pub const SYS_OPEN: u32 = forma_abi::SYS_OPEN;
-pub const SYS_OPENAT: u32 = forma_abi::SYS_OPENAT;
-pub const SYS_MKDIRAT: u32 = forma_abi::SYS_MKDIRAT;
-pub const SYS_FSTATAT: u32 = forma_abi::SYS_FSTATAT;
-pub const SYS_UNLINKAT: u32 = forma_abi::SYS_UNLINKAT;
-pub const SYS_RENAMEAT: u32 = forma_abi::SYS_RENAMEAT;
-pub const SYS_CLOSE: u32 = forma_abi::SYS_CLOSE;
-pub const SYS_CREAT: u32 = forma_abi::SYS_CREAT;
-pub const SYS_WAIT4: u32 = forma_abi::SYS_WAIT4;
-pub const SYS_SETPGID: u32 = forma_abi::SYS_SETPGID;
-pub const SYS_GETPGRP: u32 = forma_abi::SYS_GETPGRP;
-pub const SYS_SETSID: u32 = forma_abi::SYS_SETSID;
-pub const SYS_GETPGID: u32 = forma_abi::SYS_GETPGID;
-pub const SYS_GETSID: u32 = forma_abi::SYS_GETSID;
-pub const SYS_TCGETPGRP: u32 = forma_abi::SYS_TCGETPGRP;
-pub const SYS_TCSETPGRP: u32 = forma_abi::SYS_TCSETPGRP;
-pub const SYS_EXECVE: u32 = forma_abi::SYS_EXECVE;
-pub const SYS_GETCWD: u32 = forma_abi::SYS_GETCWD;
-pub const SYS_CHDIR: u32 = forma_abi::SYS_CHDIR;
-pub const SYS_LSEEK: u32 = forma_abi::SYS_LSEEK;
-pub const SYS_ACCESS: u32 = forma_abi::SYS_ACCESS;
-pub const SYS_UMASK: u32 = forma_abi::SYS_UMASK;
-pub const SYS_FTRUNCATE: u32 = forma_abi::SYS_FTRUNCATE;
-pub const SYS_UNLINK: u32 = forma_abi::SYS_UNLINK;
-pub const SYS_RENAME: u32 = forma_abi::SYS_RENAME;
-pub const SYS_MKDIR: u32 = forma_abi::SYS_MKDIR;
-pub const SYS_RMDIR: u32 = forma_abi::SYS_RMDIR;
-pub const SYS_DUP: u32 = forma_abi::SYS_DUP;
-pub const SYS_PIPE: u32 = forma_abi::SYS_PIPE;
-pub const SYS_TTY_COL: u32 = forma_abi::SYS_TTY_COL;
-pub const SYS_GETENV: u32 = forma_abi::SYS_GETENV;
-pub const SYS_SETENV: u32 = forma_abi::SYS_SETENV;
-pub const SYS_UNSETENV: u32 = forma_abi::SYS_UNSETENV;
-pub const SYS_DUP2: u32 = forma_abi::SYS_DUP2;
-pub const SYS_GETPID: u32 = forma_abi::SYS_GETPID;
-pub const SYS_GETUID: u32 = forma_abi::SYS_GETUID;
-pub const SYS_GETGID: u32 = forma_abi::SYS_GETGID;
-pub const SYS_MMAP: u32 = forma_abi::SYS_MMAP;
-pub const SYS_MUNMAP: u32 = forma_abi::SYS_MUNMAP;
-pub const SYS_GETPROCS: u32 = forma_abi::SYS_GETPROCS;
-pub const SYS_STAT: u32 = forma_abi::SYS_STAT;
-pub const SYS_FSTAT: u32 = forma_abi::SYS_FSTAT;
-pub const SYS_GETDENTS64: u32 = forma_abi::SYS_GETDENTS64;
-pub const SYS_CHMOD: u32 = forma_abi::SYS_CHMOD;
-pub const SYS_STAT_META: u32 = forma_abi::SYS_STAT_META;
-pub const SYS_FSTAT_META: u32 = forma_abi::SYS_FSTAT_META;
-pub const SYS_SETUID: u32 = forma_abi::SYS_SETUID;
-pub const SYS_SETGID: u32 = forma_abi::SYS_SETGID;
-pub const SYS_SYSTEM_WRITE: u32 = forma_abi::SYS_SYSTEM_WRITE;
-pub const SYS_SCHEDSTAT: u32 = forma_abi::SYS_SCHEDSTAT;
-pub const SYS_SWAPOUT: u32 = forma_abi::SYS_SWAPOUT;
-pub const SYS_DSM_LOOKUP: u32 = forma_abi::SYS_DSM_LOOKUP;
-pub const SYS_DSM_ATTACH: u32 = forma_abi::SYS_DSM_ATTACH;
-pub const SYS_PTY_ALLOC: u32 = forma_abi::SYS_PTY_ALLOC;
-pub const SYS_PTY_QUERY: u32 = forma_abi::SYS_PTY_QUERY;
-pub const SYS_CLOCK_GETTIME: u32 = forma_abi::SYS_CLOCK_GETTIME;
-pub const SYS_NANOSLEEP: u32 = forma_abi::SYS_NANOSLEEP;
-pub const SYS_IOCTL: u32 = forma_abi::SYS_IOCTL;
-pub const SYS_POLL: u32 = forma_abi::SYS_POLL;
-pub const SYS_SELECT: u32 = forma_abi::SYS_SELECT;
-pub const SYS_REBOOT: u32 = forma_abi::SYS_REBOOT;
-pub const SYS_ARCH_PRCTL: u32 = forma_abi::SYS_ARCH_PRCTL;
-pub const SYS_MPROTECT: u32 = forma_abi::SYS_MPROTECT;
-pub const SYS_CLONE: u32 = forma_abi::SYS_CLONE;
-pub const SYS_SCHED_YIELD: u32 = forma_abi::SYS_SCHED_YIELD;
+pub const SYS_EXIT: u32 = abi::SYS_EXIT;
+pub const SYS_FORK: u32 = abi::SYS_FORK;
+pub const SYS_READ: u32 = abi::SYS_READ;
+pub const SYS_WRITE: u32 = abi::SYS_WRITE;
+pub const SYS_OPEN: u32 = abi::SYS_OPEN;
+pub const SYS_OPENAT: u32 = abi::SYS_OPENAT;
+pub const SYS_MKDIRAT: u32 = abi::SYS_MKDIRAT;
+pub const SYS_FSTATAT: u32 = abi::SYS_FSTATAT;
+pub const SYS_UNLINKAT: u32 = abi::SYS_UNLINKAT;
+pub const SYS_RENAMEAT: u32 = abi::SYS_RENAMEAT;
+pub const SYS_CLOSE: u32 = abi::SYS_CLOSE;
+pub const SYS_CREAT: u32 = abi::SYS_CREAT;
+pub const SYS_WAIT4: u32 = abi::SYS_WAIT4;
+pub const SYS_SETPGID: u32 = abi::SYS_SETPGID;
+pub const SYS_GETPGRP: u32 = abi::SYS_GETPGRP;
+pub const SYS_SETSID: u32 = abi::SYS_SETSID;
+pub const SYS_GETPGID: u32 = abi::SYS_GETPGID;
+pub const SYS_GETSID: u32 = abi::SYS_GETSID;
+pub const SYS_TCGETPGRP: u32 = abi::SYS_TCGETPGRP;
+pub const SYS_TCSETPGRP: u32 = abi::SYS_TCSETPGRP;
+pub const SYS_EXECVE: u32 = abi::SYS_EXECVE;
+pub const SYS_GETCWD: u32 = abi::SYS_GETCWD;
+pub const SYS_CHDIR: u32 = abi::SYS_CHDIR;
+pub const SYS_LSEEK: u32 = abi::SYS_LSEEK;
+pub const SYS_ACCESS: u32 = abi::SYS_ACCESS;
+pub const SYS_UMASK: u32 = abi::SYS_UMASK;
+pub const SYS_FTRUNCATE: u32 = abi::SYS_FTRUNCATE;
+pub const SYS_UNLINK: u32 = abi::SYS_UNLINK;
+pub const SYS_RENAME: u32 = abi::SYS_RENAME;
+pub const SYS_MKDIR: u32 = abi::SYS_MKDIR;
+pub const SYS_RMDIR: u32 = abi::SYS_RMDIR;
+pub const SYS_DUP: u32 = abi::SYS_DUP;
+pub const SYS_PIPE: u32 = abi::SYS_PIPE;
+pub const SYS_TTY_COL: u32 = abi::SYS_TTY_COL;
+pub const SYS_GETENV: u32 = abi::SYS_GETENV;
+pub const SYS_SETENV: u32 = abi::SYS_SETENV;
+pub const SYS_UNSETENV: u32 = abi::SYS_UNSETENV;
+pub const SYS_DUP2: u32 = abi::SYS_DUP2;
+pub const SYS_GETPID: u32 = abi::SYS_GETPID;
+pub const SYS_GETUID: u32 = abi::SYS_GETUID;
+pub const SYS_GETGID: u32 = abi::SYS_GETGID;
+pub const SYS_MMAP: u32 = abi::SYS_MMAP;
+pub const SYS_MUNMAP: u32 = abi::SYS_MUNMAP;
+pub const SYS_GETPROCS: u32 = abi::SYS_GETPROCS;
+pub const SYS_STAT: u32 = abi::SYS_STAT;
+pub const SYS_FSTAT: u32 = abi::SYS_FSTAT;
+pub const SYS_GETDENTS64: u32 = abi::SYS_GETDENTS64;
+pub const SYS_CHMOD: u32 = abi::SYS_CHMOD;
+pub const SYS_STAT_META: u32 = abi::SYS_STAT_META;
+pub const SYS_FSTAT_META: u32 = abi::SYS_FSTAT_META;
+pub const SYS_SETUID: u32 = abi::SYS_SETUID;
+pub const SYS_SETGID: u32 = abi::SYS_SETGID;
+pub const SYS_SYSTEM_WRITE: u32 = abi::SYS_SYSTEM_WRITE;
+pub const SYS_SCHEDSTAT: u32 = abi::SYS_SCHEDSTAT;
+pub const SYS_SWAPOUT: u32 = abi::SYS_SWAPOUT;
+pub const SYS_DSM_LOOKUP: u32 = abi::SYS_DSM_LOOKUP;
+pub const SYS_DSM_ATTACH: u32 = abi::SYS_DSM_ATTACH;
+pub const SYS_PTY_ALLOC: u32 = abi::SYS_PTY_ALLOC;
+pub const SYS_PTY_QUERY: u32 = abi::SYS_PTY_QUERY;
+pub const SYS_CLOCK_GETTIME: u32 = abi::SYS_CLOCK_GETTIME;
+pub const SYS_NANOSLEEP: u32 = abi::SYS_NANOSLEEP;
+pub const SYS_IOCTL: u32 = abi::SYS_IOCTL;
+pub const SYS_POLL: u32 = abi::SYS_POLL;
+pub const SYS_SELECT: u32 = abi::SYS_SELECT;
+pub const SYS_REBOOT: u32 = abi::SYS_REBOOT;
+pub const SYS_ARCH_PRCTL: u32 = abi::SYS_ARCH_PRCTL;
+pub const SYS_MPROTECT: u32 = abi::SYS_MPROTECT;
+pub const SYS_CLONE: u32 = abi::SYS_CLONE;
+pub const SYS_SCHED_YIELD: u32 = abi::SYS_SCHED_YIELD;
 /// S1: POSIX 调度类 syscall（内核编号 143/144/145，见 src/subsystem/syscall）。
-pub const SYS_SCHED_GETPARAM: u32 = forma_abi::SYS_SCHED_GETPARAM;
-pub const SYS_SCHED_SETSCHEDULER: u32 = forma_abi::SYS_SCHED_SETSCHEDULER;
-pub const SYS_SCHED_GETSCHEDULER: u32 = forma_abi::SYS_SCHED_GETSCHEDULER;
+pub const SYS_SCHED_GETPARAM: u32 = abi::SYS_SCHED_GETPARAM;
+pub const SYS_SCHED_SETSCHEDULER: u32 = abi::SYS_SCHED_SETSCHEDULER;
+pub const SYS_SCHED_GETSCHEDULER: u32 = abi::SYS_SCHED_GETSCHEDULER;
 
 /// POSIX 调度策略（与内核 sched.rs SCHED_* 一致）。
 pub const SCHED_OTHER: i32 = 0;
@@ -93,33 +93,33 @@ pub const SCHED_RR: i32 = 2;
 pub struct SchedParam {
     pub sched_priority: i32,
 }
-pub const SYS_RTLD_REGISTER_FINI: u32 = forma_abi::SYS_RTLD_REGISTER_FINI;
-pub const SYS_RTLD_REGISTER_TLS: u32 = forma_abi::SYS_RTLD_REGISTER_TLS;
-pub const SYS_RTLD_UNREGISTER_TLS: u32 = forma_abi::SYS_RTLD_UNREGISTER_TLS;
-pub const SYS_RTLD_ROLLBACK_TLS: u32 = forma_abi::SYS_RTLD_ROLLBACK_TLS;
+pub const SYS_RTLD_REGISTER_FINI: u32 = abi::SYS_RTLD_REGISTER_FINI;
+pub const SYS_RTLD_REGISTER_TLS: u32 = abi::SYS_RTLD_REGISTER_TLS;
+pub const SYS_RTLD_UNREGISTER_TLS: u32 = abi::SYS_RTLD_UNREGISTER_TLS;
+pub const SYS_RTLD_ROLLBACK_TLS: u32 = abi::SYS_RTLD_ROLLBACK_TLS;
 /// Transfer from the dynamic linker to the program entry using the original
 /// System-V entry stack. The kernel validates and installs the return frame.
-pub const SYS_RTLD_ENTER: u32 = forma_abi::SYS_RTLD_ENTER;
+pub const SYS_RTLD_ENTER: u32 = abi::SYS_RTLD_ENTER;
 /// Replace an dynlinker reservation page with a validated shared `/System/lib`
 /// page.  This is intentionally not exposed as a general file-backed mmap.
-pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = forma_abi::SYS_RTLD_MAP_LIBRARY_PAGE;
-pub const SYS_RTLD_MAP_LIBRARY_PAGES: u32 = forma_abi::SYS_RTLD_MAP_LIBRARY_PAGES;
-pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGES: u32 = forma_abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES;
+pub const SYS_RTLD_MAP_LIBRARY_PAGE: u32 = abi::SYS_RTLD_MAP_LIBRARY_PAGE;
+pub const SYS_RTLD_MAP_LIBRARY_PAGES: u32 = abi::SYS_RTLD_MAP_LIBRARY_PAGES;
+pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGES: u32 = abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES;
 /// Replace an dynlinker reservation page with a page from the validated
 /// packed system shared image. The kernel owns cache-file and ELF checks.
-pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGE: u32 = forma_abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE;
+pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGE: u32 = abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE;
 /// Query the kernel-owned TP-relative offset for an active TLS module.
-pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = forma_abi::SYS_RTLD_TLS_MODULE_OFFSET;
+pub const SYS_RTLD_TLS_MODULE_OFFSET: u32 = abi::SYS_RTLD_TLS_MODULE_OFFSET;
 /// Enter/leave/query the kernel-owned loader read-side epoch protocol.
-pub const SYS_RTLD_EPOCH: u32 = forma_abi::SYS_RTLD_EPOCH;
+pub const SYS_RTLD_EPOCH: u32 = abi::SYS_RTLD_EPOCH;
 
 // 信号相关系统调用号（本内核自定，见 src/syscall.rs dispatch）
-pub const SYS_KILL: u32 = forma_abi::SYS_KILL;
-pub const SYS_SIGACTION: u32 = forma_abi::SYS_SIGACTION;
-pub const SYS_RTC_READ: u32 = forma_abi::SYS_RTC_READ; // 读 CMOS RTC → "YYYY-MM-DD HH:MM:SS\n"
-pub const SYS_SIGRETURN: u32 = forma_abi::SYS_SIGRETURN;
-pub const SYS_SIGPROCMASK: u32 = forma_abi::SYS_SIGPROCMASK;
-pub const SYS_SIGRESTORER: u32 = forma_abi::SYS_SIGRESTORER;
+pub const SYS_KILL: u32 = abi::SYS_KILL;
+pub const SYS_SIGACTION: u32 = abi::SYS_SIGACTION;
+pub const SYS_RTC_READ: u32 = abi::SYS_RTC_READ; // 读 CMOS RTC → "YYYY-MM-DD HH:MM:SS\n"
+pub const SYS_SIGRETURN: u32 = abi::SYS_SIGRETURN;
+pub const SYS_SIGPROCMASK: u32 = abi::SYS_SIGPROCMASK;
+pub const SYS_SIGRESTORER: u32 = abi::SYS_SIGRESTORER;
 
 // POSIX 信号号（Linux i386 值）
 pub const SIGHUP: u32 = 1;
@@ -1007,12 +1007,12 @@ core::arch::global_asm!(
     ".code64",
     "__libos_sigreturn:",
     // 存量修复:旧号 119 在 ABI 重编号后指向别的调用,handler 返回即
-    // 触发 ud2 → 进程静默 #UD 死亡。号取自 forma_abi 单一来源。
+    // 触发 ud2 → 进程静默 #UD 死亡。号取自 abi 单一来源。
     "    mov rax, {sigret}",
     "    syscall",
     "    ud2", // 不可达（内核已切走上下文）
     ".att_syntax prefix",
-    sigret = const forma_abi::SYS_SIGRETURN as u64,
+    sigret = const abi::SYS_SIGRETURN as u64,
 );
 
 extern "C" {

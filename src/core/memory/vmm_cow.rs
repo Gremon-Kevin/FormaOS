@@ -2,12 +2,10 @@
 
 use super::access::leaf_pte_ptr;
 use super::*;
-use crate::pmm::{alloc_frame_below, alloc_user_frame, free_frame};
-
-const PAGE_TABLE_LIMIT: u64 = 0x4000_0000;
+use crate::pmm::alloc_user_frame;
 
 unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
-    let dst = alloc_frame_below(PAGE_TABLE_LIMIT)?;
+    let dst = crate::pmm::alloc_table_frame()?;
     crate::pmm::count_table_page(1);
     let destination = phys_win(dst) as *mut u64;
     for index in 0..512 {
@@ -21,22 +19,46 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
 *destination.add(index) = *source.add(index);
             continue;
         }
-        if level == 3 && index == 3 {
-            // 用户 PDPT[3] = 内核 MMIO 区（LAPIC 0xFEE0_0000 等，见 vmm_user::create_user_pd）。直接共享，不克隆：否则会把
-            // LAPIC PTE 递归克隆成 PTE_USER（用户可写 LAPIC，安全式派），且对 0xFEE00000 帧不计 refcount。
-            // 涓斿 0xFEE00000 甯ц璁?refcount銆?
-*destination.add(index) = *source.add(index);
-            continue;
-        }
+        // 教训(2026-10-10 fork 偷帧根因)：这里曾有一个
+        // 「level==3 && index==3 → 原样共享」捷径，前提是"PDPT[3] 恒为内核
+        // MMIO 嫁接"——不成立：随机化的用户库/窗口区同样会落在某个 PML4 槽位
+        // 的 PDPT[3]（现场：shell lib 区 0x7180_c000_0000 = PML4[227].PDPT[3]）。
+        // 捷径把父进程活 PD 整页共享且不计引用，子进程 exec/exit teardown 对它
+        // free_table_frame → 静默 dec 1→0 + free(refs==0) + 转手（三步全躲过
+        // PMM 探针，仅周期审计 kind=1 能抓到）→ 父进程整 GB 范围变垃圾 PDE。
+        // 真正的 MMIO 嫁接（PML4[0] 的 PDPT[3] = MMIO_PD）带 PTE_KSHARED
+        // （见 vmm_user::create_user_pd），走下方 KSHARED 分支原样共享；
+        // 普通用户 PDPT[3] 必须递归克隆出全新 PD，teardown 才能各归各位。
         let entry = *source.add(index);
         if entry & PTE_PRESENT == 0 {
             continue;
         }
         if entry & PTE_HUGE != 0 || entry & PTE_KSHARED != 0 {
-            // Forked user address spaces must retain the U/S permission at
-            // every level. The low identity region is shared only while in
-            // user mode; trap entry switches CR3 back to the kernel table.
-            *destination.add(index) = entry | PTE_USER;
+            // 越权教训(2026-10-10 dump 取证):此前 `entry | PTE_USER` 给克隆
+            // 增设 U 位——父树 identity 2MB 大页是 supervisor(create_user_pd
+            // 显式 `& !PTE_USER`),克隆后却成 0x1e7/0x187(父树 0x1e3/0x183),
+            // fork 子进程可经自身页表直写全部 RAM/内核。USER_BASE=4GB,低位
+            // identity 区永远不可能有合法用户映射。共享必须原样保留父级
+            // U/S:用户自有 HUGE|SHM extent 本带 U(不受影响),identity 与
+            // MMIO 嫁接保持 supervisor。
+            *destination.add(index) = entry;
+            // Huge-SHM extents (window/console buffers via
+            // map_user_huge_frame) hold one PMM reference per 4-KiB
+            // constituent, and free_subtree decs every constituent at
+            // teardown — so the forked child MUST take its own references.
+            // The verbatim copy without them let each forked child
+            // exec/exit silently dec the parent's live window frames to
+            // zero (dec 1→0 + free of refs==0 + re-hand are all
+            // probe-silent), after which glyph rendering kept writing
+            // through the dead mapping into re-handed pages: heap text
+            // smeared into a live page directory (run-8 "GARBAGE lvl2" +
+            // TBLREFS refs=0 + HUGESHM refs 0/0/0 signatures).
+            if level == 2 && entry & PTE_SHM != 0 {
+                let base = entry & ADDR_MASK;
+                for page in 0..512u64 {
+                    crate::pmm::inc_refcount(base + page * crate::pmm::PAGE_SIZE as u64);
+                }
+            }
             continue;
         }
         if level == 1 {
@@ -57,7 +79,7 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
             let child = match clone_subtree(entry & ADDR_MASK, level - 1) {
                 Some(child) => child,
                 None => {
-                    free_frame(dst);
+                    crate::pmm::free_table_frame(dst);
                     return None;
                 }
             };
@@ -75,10 +97,10 @@ pub fn clone_user_pd(src: &UserPageDir) -> Option<UserPageDir> {
     unsafe {
         let cr3: u64;
         core::arch::asm!("mov {0}, cr3", out(reg) cr3);
-        let flags: u64;
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
+        // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
+        let flags = crate::irqsave::save_cli();
         core::arch::asm!("mov cr3, {0}", in(reg) cr3);
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
+        crate::irqsave::restore(flags);
     }
     Some(UserPageDir { phys: new_phys, pcid: super::alloc_pcid() })
 }

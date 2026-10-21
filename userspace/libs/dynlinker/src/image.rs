@@ -524,9 +524,12 @@ fn load_image_streaming(
         }
     };
     // Keep the large I/O buffer off the loader stack. The dependency walk
-    // keeps its Vec metadata in the caller frame, so a 32 KiB local buffer
+    // keeps its Vec metadata in the caller frame, so a large local buffer
     // can otherwise exhaust the small initial user stack.
-    let mut chunk = alloc::vec![0u8; 32 * 1024];
+    // 128 KiB (2026-10-20): 内核 sys_read 单段上限 32 KiB、每段一笔
+    // redoxfs 全价事务——128 KiB 分块 = 4 笔事务,此前 32 KiB 分块在
+    // 4 KiB 分段内核下要 32 笔。字节更少省不了多少,交易数是唯一杠杆。
+    let mut chunk = alloc::vec![0u8; 128 * 1024];
     for ph in phdrs.iter().filter(|ph| ph.typ == PT_LOAD) {
         let destination = base
             .checked_add(ph.va)
@@ -769,11 +772,11 @@ fn load_image(
         if destination < map_start || destination_end > mapping_end {
             return Err(load_fail(b"address-layout"));
         }
-        for index in 0..file_size {
-            unsafe {
-                let byte = ptr::read_volatile(bytes.as_ptr().add(source + index));
-                ptr::write_volatile((destination as *mut u8).add(index), byte);
-            }
+        // 源是堆 Vec、目标是新分配的匿名 mmap,区间不重叠;逐字节
+        // volatile 在 TCG 下每字节都是完整内存往返,大段(libsystem
+        // 262KB)装载纯浪费——bulk 拷贝语义等价。
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr().add(source), destination as *mut u8, file_size);
         }
         if ph.memsz > ph.filesz {
             let mut zero = destination
@@ -783,10 +786,9 @@ fn load_image(
                 .map_err(|_| load_fail(b"load-segment"))?;
             while remaining != 0 {
                 let count = remaining.min(4096);
+                // 同上:目标是新 mmap,无别名——块填 0 语义等价。
                 unsafe {
-                    for index in 0..count {
-                        ptr::write_volatile((zero as *mut u8).add(index), 0);
-                    }
+                    ptr::write_bytes(zero as *mut u8, 0, count);
                 }
                 zero += count as u64;
                 remaining -= count;

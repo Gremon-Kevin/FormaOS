@@ -17,8 +17,8 @@ use crate::pmm;
 use crate::process;
 
 /// /State/proc 下的合成条目（供目录列举使用）。
-pub const ENTRIES: [&str; 10] = ["meminfo", "cpuinfo", "process", "uptime", "rtc",
-    "version", "cmdline", "mounts", "loadavg", "stat"];
+pub const ENTRIES: [&str; 11] = ["meminfo", "cpuinfo", "process", "uptime", "rtc",
+    "version", "cmdline", "mounts", "loadavg", "stat", "roster"];
 
 /// 每个 /State/proc/<pid>/ 目录下的合成条目。
 pub const PID_ENTRIES: [&str; 3] = ["status", "environ", "cwd"];
@@ -34,13 +34,18 @@ const SEC_DAC: &str = "/State/security/dac";
 
 /// 判断绝对路径是否属于 procfs（"/State/proc"、兼容别名 "/proc"、
 /// 或安全挂载点 "/State/security"）。
+/// Phase P：/proc 与 /State/proc 数据面迁 sysmgr（svc:sys 通道），
+/// 内核 procfs 仅保留安全审计（/State/security）。
 pub fn is_procfs(abs: &str) -> bool {
+    abs == SEC_MOUNT || abs.starts_with("/State/security/")
+}
+
+/// proc 数据面（已迁 sysmgr）：/proc 与 /State/proc 前缀走 svc:sys 通道。
+pub fn is_service_proc(abs: &str) -> bool {
     abs == MOUNT
         || abs.starts_with("/State/proc/")
         || abs == LEGACY_MOUNT
         || abs.starts_with("/proc/")
-        || abs == SEC_MOUNT
-        || abs.starts_with("/State/security/")
 }
 
 /// procfs 路径是否为目录（只有挂载点本身是目录）。
@@ -183,28 +188,10 @@ pub fn generate(abs: &str, out: &mut [u8]) -> usize {
         gen_dac(&mut b);
         return b.len;
     }
-    if let Some((pid, file)) = pid_file(abs) {
-        match file {
-            "environ" => gen_environ(pid, &mut b),
-            "cwd" => gen_cwd(pid, &mut b),
-            _ => gen_status(pid, &mut b),
-        }
-        return b.len;
-    }
-    match proc_name(abs) {
-        Some("meminfo") => gen_meminfo(&mut b),
-        Some("cpuinfo") => gen_cpuinfo(&mut b),
-        Some("process") => gen_process(&mut b),
-        Some("uptime") => gen_uptime(&mut b),
-        Some("rtc") => gen_rtc(&mut b),
-        Some("version") => gen_version(&mut b),
-        Some("cmdline") => gen_cmdline(&mut b),
-        Some("mounts") => gen_mounts(&mut b),
-        Some("loadavg") => gen_loadavg(&mut b),
-        Some("stat") => gen_stat(&mut b),
-        _ => {}
-    }
-    b.len
+    // Phase P：其余 proc 文件（meminfo/stat/process/roster/<pid> 等）已迁
+    // sysmgr（svc:sys 通道），内核不再合成。
+    let _ = b;
+    0
 }
 
 fn gen_meminfo(b: &mut Buf) {
@@ -618,6 +605,12 @@ impl FileSystem for ProcFs {
         let offset = usize::try_from(offset).map_err(|_| FsError::InvalidArg)?;
         if !exists(path) {
             return Err(FsError::NotFound);
+        }
+        // 目录自防(与 lookup 的目录语义一致):vfs::read 已不再对
+        // 后端做前置 is_dir 全价查找(每笔 read 一笔查找事务),目录
+        // 判定下沉到各后端自身——这里 generate 目录路径无意义。
+        if is_dir(path) {
+            return Err(FsError::IsDir);
         }
         let mut content = [0u8; 1024];
         let total = generate(path, &mut content);

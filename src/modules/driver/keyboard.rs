@@ -67,7 +67,10 @@ static DECODER: SpinLock<Decoder> = SpinLock::new(Decoder::new());
 /// 将 scancode 转换为 KeyEvent。在主循环中调用（不在 IRQ 中调用）。
 #[derive(Debug, Clone, Copy)]
 pub enum KeyEvent {
-    Char(u8), // 可打印字符或控制字符（如 \n \t \x08）
+    /// 解码出的字符(1-4 字节 UTF-8 序列)。美式硬布局只产单字节 ASCII;
+    /// 多字节留给未来用户态 IME(经 kbdout::feed_utf8 直注入,不走
+    /// scancode 解码)。
+    Char(&'static [u8]),
     Escape,
     ArrowUp,
     ArrowDown,
@@ -182,5 +185,16 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
         ch
     };
 
-    Some(KeyEvent::Char(ch))
+    // 静态 UTF-8 单字节包装:布局表只产 ASCII,返回 &'static [u8] 语义统一,
+    // 未来 IME 层可返回多字节序列。128 项字节数组编译期直表。
+    static SCHARS: [[u8; 1]; 128] = {
+        let mut t = [[0u8]; 128];
+        let mut i = 1usize;
+        while i < 128 {
+            t[i] = [i as u8];
+            i += 1;
+        }
+        t
+    };
+    Some(KeyEvent::Char(&SCHARS[ch as usize]))
 }

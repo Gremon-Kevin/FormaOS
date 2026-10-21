@@ -74,7 +74,7 @@ fn put_hex_u64(v: u64) {
 
 fn main() {
     // Port 消息通道（IPC 主机制）：父创建，子继承 cap 后 send 地址，父 recv。
-    let port_fd = unsafe { libsystem::forma_api::forma_port_create(0) };
+    let port_fd = unsafe { libsystem::api::port_create(0) };
     if port_fd < 0 {
         fail("port create");
     }
@@ -95,11 +95,11 @@ fn main() {
         put_hex_u64(main_addr);
         // 把 VAL 地址（原始 u64，8 字节）发给父进程。
         let ab = addr.to_le_bytes();
-        if unsafe { libsystem::forma_api::forma_port_send(port_fd, ab.as_ptr(), 8, core::ptr::null(), 0) } < 0 {
+        if unsafe { libsystem::api::port_send(port_fd, ab.as_ptr(), 8, core::ptr::null(), 0) } < 0 {
             fail("child send addr");
         }
         // 声明被跟踪：下一次 syscall 入口将停。
-        if unsafe { libsystem::forma_api::forma_ptrace(PTRACE_TRACEME, 0, 0, 0) } < 0 {
+        if unsafe { libsystem::api::ptrace(PTRACE_TRACEME, 0, 0, 0) } < 0 {
             fail("child ptrace traceme");
         }
         // 触发一次 syscall-stop（getpid）。
@@ -109,7 +109,7 @@ fn main() {
         if v != MUTATED {
             fail("child VAL not mutated by tracer");
         }
-        if unsafe { libsystem::forma_api::forma_port_send(port_fd, b"P\n".as_ptr(), 2, core::ptr::null(), 0) } < 0 {
+        if unsafe { libsystem::api::port_send(port_fd, b"P\n".as_ptr(), 2, core::ptr::null(), 0) } < 0 {
             fail("child send confirm");
         }
         unsafe { libc::exit(0) };
@@ -120,7 +120,7 @@ fn main() {
     let cpid = child as u32;
     // 读子进程发来的 VAL 地址（原始 u64，8 字节）。
     let mut ab = [0u8; 8];
-    let n = unsafe { libsystem::forma_api::forma_port_recv(port_fd, ab.as_mut_ptr(), 8, core::ptr::null_mut(), 0) };
+    let n = unsafe { libsystem::api::port_recv(port_fd, ab.as_mut_ptr(), 8, core::ptr::null_mut(), 0) };
     if n != 8 {
         fail("parent recv addr");
     }
@@ -142,7 +142,7 @@ fn main() {
 
     // GETREGS：验证快照（orig_rax 应为 getpid=20）。
     let mut regs = [0u64; 27];
-    if unsafe { libsystem::forma_api::forma_ptrace(PTRACE_GETREGS, cpid as u64, 0, regs.as_mut_ptr() as u64) } < 0 {
+    if unsafe { libsystem::api::ptrace(PTRACE_GETREGS, cpid as u64, 0, regs.as_mut_ptr() as u64) } < 0 {
         fail("ptrace getregs");
     }
     if regs[15] != SYS_getpid as u64 {
@@ -152,7 +152,7 @@ fn main() {
 
     // PEEKDATA：读子进程全局变量，应等于初始值。
     let mut word: u64 = 0;
-    if unsafe { libsystem::forma_api::forma_ptrace(PTRACE_PEEKDATA, cpid as u64, val_addr, (&mut word as *mut u64) as u64) } < 0 {
+    if unsafe { libsystem::api::ptrace(PTRACE_PEEKDATA, cpid as u64, val_addr, (&mut word as *mut u64) as u64) } < 0 {
         fail("ptrace peekdata");
     }
     if word != 0x1111_2222_3333_4444 {
@@ -161,13 +161,13 @@ fn main() {
     ok("PEEKDATA initial value");
 
     // POKEDATA：改写子进程全局变量。
-    if unsafe { libsystem::forma_api::forma_ptrace(PTRACE_POKEDATA, cpid as u64, val_addr, MUTATED) } < 0 {
+    if unsafe { libsystem::api::ptrace(PTRACE_POKEDATA, cpid as u64, val_addr, MUTATED) } < 0 {
         fail("ptrace pokedata");
     }
     ok("POKEDATA mutated child VAL");
 
     // CONT：子进程恢复，跑完并退出。
-    if unsafe { libsystem::forma_api::forma_ptrace(PTRACE_CONT, cpid as u64, 0, 0) } < 0 {
+    if unsafe { libsystem::api::ptrace(PTRACE_CONT, cpid as u64, 0, 0) } < 0 {
         fail("ptrace cont");
     }
 
@@ -184,7 +184,7 @@ fn main() {
 
     // 子进程写回的确认字节。
     let mut b = [0u8; 2];
-    let n = unsafe { libsystem::forma_api::forma_port_recv(port_fd, b.as_mut_ptr(), 2, core::ptr::null_mut(), 0) };
+    let n = unsafe { libsystem::api::port_recv(port_fd, b.as_mut_ptr(), 2, core::ptr::null_mut(), 0) };
     if n != 2 || b[0] != b'P' {
         fail("child confirmation missing");
     }

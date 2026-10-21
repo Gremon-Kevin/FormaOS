@@ -9,11 +9,12 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
-    // Service backends: skip the is_dir rpc (devmgr/sysmgr OP_READ
-    // returns EISDIR for the root dir itself), keeping one rpc point.
-    if !snap.backend.is_service() && snap.backend.is_dir(name) {
-        return Err(Errno::EISDIR);
-    }
+    // 目录判定下沉到后端(2026-10-20):此前每笔 read 前都付一次
+    // is_dir 全价路径查找(redoxfs 树走查事务,与读事务同价)——每笔
+    // 读实际付 2 笔事务。后端各自自防:node_id 快路径非 0 必为普通
+    // 文件(resolve_node_id 对目录返回 0);redoxfs 路径读的缓存填充
+    // 走 read_at_uncached_with_node(自带 IsDir);FAT/exFAT/procfs
+    // 的 read_at 均自带目录检查。service 后端本就跳过(见下)。
     let n = if snap.node_id != 0 {
         match snap.backend.read_at_node_id(snap.node_id, snap.offset, buf) {
             Ok(n) => n,
@@ -25,28 +26,35 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     } else {
         snap.backend.read_at(name, snap.offset, buf)?
     };
-    if n == 0 {
+    if n == 0 && !snap.backend.is_service() {
         // 断言:常规文件在 offset < size 时读返回 0 从不合法。0 = fd 缓存
         // 的 node_id 陈旧(指向更小节点)或偏移状态损坏——间歇错误数据
         // 风暴的关键观测点(飞行环 code38,串口节流)。
+        // 注意:诊断 stat 仅限非 service 后端——service 后端的 stat 是一次
+        // rpc,svc_wait 重放会放弃整个 read syscall 从头重跑,与本次 0 字节
+        // 读构成 3↔2 活锁(read→EOF→stat 阻塞→重放→read→…),信息节点
+        // 的 EOF 读被永久卡死(devfstest 实证)。
+        // 诊断预算(8 次)用尽即整块跳过:此前每次 EOF 读(cat 文件尾/ELF
+        // 末段)都无条件付一笔 stat 全价事务,即便早已不再打日志。
         static ZERO_READ_DIAG: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(0);
-        if let Ok(st) = snap.backend.stat(name) {
-            if snap.offset < st.size
-                && ZERO_READ_DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
-            {
-                crate::flight::trace(
-                    38,
-                    ((crate::sched::current_pid() as u64) << 32) | fdno as u64,
-                );
-                crate::idt::serial_line("[FSDIAG] zero read below EOF");
-                crate::idt::serial_hex_line(
-                    "[FSDIAG] pid=",
-                    crate::sched::current_pid() as u64,
-                );
-                crate::idt::serial_hex_line("[FSDIAG] node=", snap.node_id);
-                crate::idt::serial_hex_line("[FSDIAG] off=", snap.offset);
-                crate::idt::serial_hex_line("[FSDIAG] size=", st.size);
+        if ZERO_READ_DIAG.load(core::sync::atomic::Ordering::Relaxed) < 8 {
+            if let Ok(st) = snap.backend.stat(name) {
+                if snap.offset < st.size {
+                    ZERO_READ_DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    crate::flight::trace(
+                        38,
+                        ((crate::sched::current_pid() as u64) << 32) | fdno as u64,
+                    );
+                    crate::idt::serial_line("[FSDIAG] zero read below EOF");
+                    crate::idt::serial_hex_line(
+                        "[FSDIAG] pid=",
+                        crate::sched::current_pid() as u64,
+                    );
+                    crate::idt::serial_hex_line("[FSDIAG] node=", snap.node_id);
+                    crate::idt::serial_hex_line("[FSDIAG] off=", snap.offset);
+                    crate::idt::serial_hex_line("[FSDIAG] size=", st.size);
+                }
             }
         }
     }
@@ -71,6 +79,9 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     }
     super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
+    // 写事务已换新节点：刷新同路径 fd 的缓存 node id，防陈旧块号
+    // 在后续 read 快路径上命中已复用块（撕裂读防线，见 vfs_fd）。
+    fd::refresh_nodes_for_path(name);
     let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
     fd::set_offset(fdno, new_off)?;
     Ok(buf.len())
@@ -88,13 +99,19 @@ pub fn lseek(fdno: usize, offset: i64, whence: u8) -> Result<u64, Errno> {
             return Err(e);
         }
     };
-    let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
-        .map_err(|_| Errno::EINVAL)?;
-    let size = snap.backend.stat(name).map(|s| s.size).unwrap_or(0);
+    // size 是一次后端事务(redoxfs 全价树走查),只有 SEEK_END 需要。
+    // libsystem 的 pread = lseek(SEEK_CUR)+lseek(SEEK_SET)+read+lseek
+    // (恢复)——stat 无条件前移时每笔 pread 附送 3 笔纯浪费事务
+    // (2026-10-20 发现;SEEK_SET/SEEK_CUR 分支不碰后端即可算出终值)。
     let new_pos = match whence {
         SEEK_SET => offset as i128,
         SEEK_CUR => snap.offset as i128 + offset as i128,
-        SEEK_END => size as i128 + offset as i128,
+        SEEK_END => {
+            let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+                .map_err(|_| Errno::EINVAL)?;
+            let size = snap.backend.stat(name).map(|s| s.size).unwrap_or(0);
+            size as i128 + offset as i128
+        }
         _ => return Err(Errno::EINVAL),
     };
     if new_pos < 0 || new_pos > u64::MAX as i128 {
@@ -122,6 +139,8 @@ pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
     snap.backend.truncate(name, len)?;
     super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
+    // truncate 同样换新节点块：刷新缓存 node id（撕裂读防线）。
+    fd::refresh_nodes_for_path(name);
     Ok(())
 }
 

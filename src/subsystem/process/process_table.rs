@@ -11,9 +11,46 @@ use crate::sync::{SpinLock, SpinLockGuard};
 static PROCS: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 
+/// 全局「被跟踪（tracer≠0）进程」计数。ptrace_syscall_enter 在每个
+/// int 0x81（全部系统调用）都要查表——这是全系统最频繁的 PROCS 锁
+/// 持有者，也是 IRQ0 与之相撞导致整机死锁的最大窗口。计数为 0
+/// （常态）时入口钩子直接返回，零锁开销；增减点与 tracer 字段写点
+/// 一一对应（TRACEME/ATTACH 增、DETACH/reap/discard 减）。
+pub static TRACED_PROCS: AtomicU32 = AtomicU32::new(0);
+
 /// Locked process-table access for scheduler and syscall code.
 pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
     PROCS.lock()
+}
+
+/// 取证快照条目:活进程的 (pid, name, 用户页目录物理地址)。
+#[derive(Clone, Copy)]
+pub struct AuditProc {
+    pub pid: u32,
+    pub name: [u8; super::PROC_NAME_LEN],
+    pub pd_phys: u64,
+}
+
+/// IRQ 上下文取证快照:try_lock 进程表,把活进程的控制字段拷进调用方
+/// 栈缓冲后立即放锁——绝不持锁返回、绝不触碰树本体。锁被(被打断的)
+/// 持有者占用时返回 None,调用方跳过本轮。
+pub fn snapshot_for_audit(out: &mut [AuditProc]) -> Option<usize> {
+    let procs = PROCS.try_lock()?;
+    let mut n = 0usize;
+    for p in procs.iter() {
+        if n >= out.len() {
+            break;
+        }
+        if p.page_dir.is_valid() && p.is_alive() {
+            out[n] = AuditProc {
+                pid: p.pid,
+                name: p.name,
+                pd_phys: p.page_dir.phys,
+            };
+            n += 1;
+        }
+    }
+    Some(n)
 }
 
 
@@ -21,6 +58,16 @@ pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
 pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
     let mut guard = PROCS.lock();
     f(&mut *guard)
+}
+
+/// with_table 的 IRQ 上下文安全版。锁被「本核被打断的持有者」占用时
+/// 自旋等待 = 整机死锁（持有者要等 IRQ 返回才可能放锁）；IRQ 调用方
+/// 必须用本函数，拿不到锁就跳过本轮（簿记/诊断类）或把条目放回
+/// （定时器唤醒类），绝不阻塞。进程上下文（中断开启）自旋安全，
+/// 仍应使用 with_table。
+pub fn try_with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
+    let mut guard = PROCS.try_lock()?;
+    Some(f(&mut *guard))
 }
 
 fn alloc_pid() -> u32 {
@@ -130,6 +177,10 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
         Ok::<_, &'static str>((slot, ppid))
     })?;
     crate::syscall::free_fds(slot);
+    // 显示归属回收:接管渲染器(tty/cjkout 等)死亡时释放独占,
+    // 内核维护 console 恢复 GPU 绘制,避免屏幕孤儿(内核零字体知识,
+    // 只回收归属不碰字形;见 vga.rs release_takeover)。
+    crate::vga::release_takeover(pid);
     // Collect parent thread IDs before releasing the lock so we can wake
     // them after. The parent may be blocked in waitpid(); setting sig_pending
     // alone is not sufficient — the blocked thread must be made Runnable so
@@ -190,6 +241,11 @@ pub fn reap(pid: u32) -> Result<i32, &'static str> {
         }
     }
 
+    if p.tracer != 0 {
+        // 槽位清空即解除跟踪关系：TRACED_PROCS 递减，
+        // 防 ptrace_syscall_enter 的零计数快路径漏停。
+        TRACED_PROCS.fetch_sub(1, Ordering::Relaxed);
+    }
     *p = Process::empty();
     // 兜底清理：SIGKILL 等信号终止不经过 exit 系统调用路径，注册 ??
     crate::driver::driver_cleanup_pid(pid);
@@ -212,6 +268,9 @@ pub fn discard(pid: u32) -> Result<(), &'static str> {
         if t.kernel_stack_phys != 0 {
             crate::pmm::free_frames(t.kernel_stack_phys, KSTACK_FRAMES);
         }
+    }
+    if p.tracer != 0 {
+        TRACED_PROCS.fetch_sub(1, Ordering::Relaxed);
     }
     *p = Process::empty();
     Ok(())

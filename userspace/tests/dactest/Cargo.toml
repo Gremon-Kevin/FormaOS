@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
-forma-abi = { path = "../../../abi" }
+abi = { path = "../../../abi" }
 [[bin]]
 name = "dactest"
 path = "src/main.rs"

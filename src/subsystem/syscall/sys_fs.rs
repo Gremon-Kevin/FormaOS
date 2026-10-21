@@ -3,10 +3,8 @@
 //   rename / mkdir / rmdir / getcwd / rtc_read
 
 use super::*;
-use crate::sync::SpinLock;
 use crate::sync::mutex::Mutex;
 use crate::sync::condvar::Condvar;
-use crate::vfs::Errno;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -178,7 +176,7 @@ pub(super) fn sys_vol_scan() -> i32 {
     }
     // USB MSC 盘与 AHCI 数据盘一视同仁:卷登记/摘除在本调用(devmgr 进程
     // 上下文)执行——含 root 卷 FS 写,IRQ 上下文禁入。
-    crate::xhci::reconcile_volumes();
+    crate::kmod::usb_reconcile_volumes();
     0
 }
 
@@ -564,6 +562,17 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             // 此前整机 File read 随之挂死)。栈帧被放弃无泄漏,重放后重新
             // 分段执行即可。短读即停:管道/设备"返回当前可用量"的语义
             // 不会被凑满循环改变。
+            //
+            // 段大小定 4K(2026-10-20 32K 实验当日回滚,与下方写路径 :971
+            // 同因同修,勿再"对称"放大):读链(vfs→redoxfs tx→树走查
+            // Node/extent 栈缓冲→blkcache→kmod→ahci)实测 ~100KiB 深,
+            // 加 32K 段即 ~132KiB > KSTACK_FRAMES=32(128KiB)——栈底穿
+            // 透,经全 PRESENT 直映射踩进栈下一页的 fb PT(0x23c0000),
+            // init shadow-migrate 读 /etc/shadow 时 PT 512 项被清+磁盘块
+            // 落盘其上,下一次 fb 控制台打印即 #PF(qemu_dump.dmp 取证:
+            // PT 页 +0x758 为当日读盘数据、+0x7d8 为深层链返回地址)。
+            // 大段需求走路径版 32K 窗口页缓存(静态 FILE_CACHE_WIN_BUF,
+            // 不吃内核栈)——勿用栈段/堆 Vec(ERESTART 重放约束见下写路径)。
             let mut kbuf = [0u8; 4096];
             let mut total = 0usize;
             while total < want {
@@ -845,6 +854,76 @@ pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
     n as i32
 }
 
+/// SYS_FB_INFO:显示几何报告(48B,布局见 abi::SYS_FB_INFO 注释)。
+/// 用户态 console 渲染器用它对齐格子/光标几何并续显内核光标位置。
+pub(super) fn sys_fb_info(buf_ptr: u64, len: u32) -> i32 {
+    if (len as usize) < 48 {
+        return -22; // EINVAL:调用方缓冲不足 48B
+    }
+    let mut kbuf = [0u8; 48];
+    let r = crate::vga::fb_info(&mut kbuf);
+    if r < 0 {
+        return r;
+    }
+    if copy_to_user(buf_ptr, &kbuf).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+/// SYS_FB_BLIT:把用户态合成好的 u32 像素块写入 framebuffer(纯像素
+/// 搬运,内核零字体知识)。a=x|y<<32 | b=w|h<<32 | c=pixels 指针。
+pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i64 {
+    let x = (packed_xy & 0xFFFFFFFF) as u32;
+    let y = (packed_xy >> 32) as u32;
+    let w = (packed_wh & 0xFFFFFFFF) as u32;
+    let h = (packed_wh >> 32) as u32;
+    let n = w as usize * h as usize;
+    if n == 0 || n > (1 << 21) {
+        return (-22i64) & 0xFFFFFFFF; // EINVAL(2M 像素 = 8MB 上限)
+    }
+    let mut kbuf = alloc::vec![0u8; n * 4];
+    if copy_from_user(pixels_ptr, &mut kbuf[..]).is_err() {
+        return (-14i64) & 0xFFFFFFFF; // EFAULT
+    }
+    // u32 像素视图(alloc 对齐保证;平台小端)
+    let px: &[u32] =
+        unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, n) };
+    crate::vga::fb_blit(x, y, w, h, px) as i64
+}
+
+/// SYS_FB_TAKEOVER:用户态 console 渲染器独占接管显示(内核 GPU 镜像/
+/// 硬件光标/指针 sprite 停用,串口与 boot log 照旧)。已被其他进程
+/// 接管返回 -16(EBUSY);接管进程退出时内核自动释放归属。
+pub(super) fn sys_fb_takeover() -> i64 {
+    crate::vga::fb_takeover(crate::sched::current_pid()) as i64
+}
+
+/// SYS_FB_RELEASE:接管方主动归还显示归属(字体加载失败回退内核
+/// 维护 console 的路径);非属主调用为无害 no-op。
+pub(super) fn sys_fb_release() -> i64 {
+    crate::vga::release_takeover(crate::sched::current_pid());
+    0
+}
+
+/// SYS_FB_SNAPSHOT:导出内核 console cells(码点+attr,每格 8B,
+/// 80*24 格)。接管方种子历史网格——接管不清屏,CJK 流式续显。
+pub(super) fn sys_fb_snapshot(buf_ptr: u64, len: u32) -> i32 {
+    if (len as usize) < 80 * 24 * 8 {
+        return -22;
+    }
+    // 内核栈不吃 15KB:一次性堆缓冲(syscall 上下文,alloc 可用)。
+    let mut kbuf = alloc::vec![0u8; 80 * 24 * 8];
+    let r = crate::vga::fb_snapshot(&mut kbuf);
+    if r < 0 {
+        return r;
+    }
+    if copy_to_user(buf_ptr, &kbuf).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
 pub(super) fn sys_boot_log_dump(buf_ptr: u64, len: u32) -> i32 {
     let log = crate::vga::boot_log_take();
     let n = len.min(log.len() as u32) as usize;
@@ -879,7 +958,6 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     // (was per-char print!, which interleaved across CPUs)
                 }
                 Err(_) => {
-                    use alloc::string::ToString;
                     let hex: alloc::string::String = kbuf[..n].iter().map(|b| alloc::format!("{:02x}", b)).collect();
                     crate::print!("{}", hex);
                 }
@@ -891,6 +969,13 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if vfd < 0 {
                 return EBADF;
             }
+            // 写段定 4K(2026-10-20 实验后回滚,勿再"对称"放大):32K 栈段
+            // 首跑于 init shadow 写即楔死整机(write 事务链深于 read;elf.rs
+            // ELF_READ_BUF 注释在案:128K 栈缓冲曾实测 #GP)。大段方案均
+            // 撞 ERESTART 约束——SpinLock 静态缓冲在 service 后端 rpc
+            // 重放下永不 Drop=死锁;堆 Vec 重放放弃栈帧=泄漏;外层循环
+            // 凑满与 libc 短写重试的交易数全等=零收益。写不是启动瓶颈
+            // (init 全部写共 ~20 笔事务),4K 稳定即终态。
             let n = len.min(4096) as usize;
             let mut kbuf = [0u8; 4096];
             if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
@@ -995,7 +1080,6 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     if path.starts_with("/dev/pts") {
     }
     if let Some(idx) = crate::pty::pty_parse_pts(path) {
-        crate::idt::serial_line("[K] pts open");
         // 记录前台 pid（login exec sh 后 pid 不变）：信号字符 kill 目标。
         let opener = crate::sched::current_pid();
         match crate::pty::pty_slave_open(idx, opener) {

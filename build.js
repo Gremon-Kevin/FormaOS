@@ -47,6 +47,14 @@ const ROOT      = __dirname;
 const KERNEL_TGT = 'x86_64-unknown-none.json';
 const KERNEL_BIN = path.join(ROOT, 'target', 'x86_64-unknown-none', 'release', 'forma-os');
 const USER_DIR   = path.join(ROOT, 'userspace');
+// 内核模块（.kmod）：每个驱动独立 crate，固定基址静态 ELF，构建产物
+// 集中在 kmods/target/（CARGO_TARGET_DIR 由 buildKmods 统一注入，共享
+// build-std 缓存——RUSTFLAGS 必须五个 crate 完全一致）。
+const KMODS_DIR    = path.join(ROOT, 'kmods');
+const KMOD_TGT_DIR = path.join(KMODS_DIR, 'target', 'x86_64-unknown-none', 'release');
+const KMOD_NAMES   = ['ahci', 'virtio_blk', 'xhci', 'virtio_gpu', 'virtio_net'];
+// forma-boot 从 ESP 读取的引导关键模块（BootInfo v4 交接）。
+const KMOD_BOOT_CRITICAL = ['ahci', 'virtio_blk'];
 function readJson(file) {
     try {
         return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -139,7 +147,7 @@ function declaredEntries(section) {
         sourcePath: typeof entry === 'object' ? entry.source_path : null,
     }));
 }
-const PACKAGED_PROGRAMS = ['programs', 'tools'].flatMap(declaredEntries);
+const PACKAGED_PROGRAMS = ['programs', 'tools', 'user_drivers'].flatMap(declaredEntries);
 const FORMA_STD_PACKAGES = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'forma_std')
     .map(entry => entry.name);
@@ -224,6 +232,31 @@ function buildKernel() {
         '-Zjson-target-spec'], { cwd: ROOT });
 }
 
+// kmod 与内核同为 no_std 自定义 target，但要求零重定位：静态 relocation
+// model + large code model + no-pie，链接脚本把各 crate 钉在 PML4[300]
+// 的 64MB 槽位上。直接调 nightly cargo（不经 rustup 包装），RUSTC 指向
+// 同 toolchain 的 rustc；CARGO_TARGET_DIR/RUSTFLAGS 全 crate 一致以共享
+// build-std 缓存。
+function buildKmods() {
+    console.log('==> 构建内核模块 kmods (5 个, 零重定位固定基址)...');
+    const kmodEnv = {
+        ...process.env,
+        CARGO_TARGET_DIR: path.join(KMODS_DIR, 'target'),
+        RUSTC: process.env.FORMA_RUSTC,
+        RUSTFLAGS: '-C relocation-model=static -C code-model=large -C link-arg=-no-pie',
+    };
+    for (const name of KMOD_NAMES) {
+        sh(process.env.FORMA_CARGO, [
+            'build', '--release',
+            '--target', '../../x86_64-unknown-none.json',
+            '-Zbuild-std=core,alloc,compiler_builtins',
+            '-Zbuild-std-features=compiler-builtins-mem',
+            '-Zjson-target-spec',
+        ], { cwd: path.join(KMODS_DIR, name), env: kmodEnv });
+        requireFile(path.join(KMOD_TGT_DIR, `${name}_kmod`), `kmod ${name}`);
+    }
+}
+
 function buildBootloader() {
     console.log('==> Build UEFI bootloader (release, x86_64-unknown-uefi)...');
     sh('cargo', [
@@ -245,6 +278,13 @@ function buildBootloader() {
     const kernelDestination = path.join(ESP_DIR, 'EFI', 'FormaOS', 'kernel.elf');
     fs.mkdirSync(path.dirname(kernelDestination), { recursive: true });
     fs.copyFileSync(KERNEL_BIN, kernelDestination);
+    // 引导关键 .kmod 与 kernel.elf 同目录（forma-boot 的回退链第一站）。
+    for (const name of KMOD_BOOT_CRITICAL) {
+        const source = path.join(KMOD_TGT_DIR, `${name}_kmod`);
+        requireFile(source, `kmod ${name}`);
+        const destination = path.join(ESP_DIR, 'EFI', 'FormaOS', `${name}.kmod`);
+        fs.copyFileSync(source, destination);
+    }
 }
 
 function doCheck() {
@@ -263,8 +303,9 @@ function doCheck() {
 function buildUserspace({ skipUutils = false } = {}) {
     // LibOS 与 userspace workspace 独立；workspace 内含 libsystem/dynlinker/dynrt/alloc。
     console.log('==> [2/3] 构建 LibOS + Userspace (release, Forma std)...');
-    // Serialize no_std user binary links; Windows GNU lld can crash when
-    // several workspace linkers run concurrently.
+    // Parallel build/link: the concurrent Windows GNU lld crash does not
+    // reproduce on the nightly-2026-09-16 toolchain, so CARGO_BUILD_JOBS
+    // is uncapped everywhere.
     const legacyExcludes = [
         ...FORMA_STD_PACKAGES,
         ...UUTILS_COMMANDS,
@@ -298,7 +339,6 @@ function buildUserspace({ skipUutils = false } = {}) {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
-            CARGO_BUILD_JOBS: '1',
         },
     });
     // 构建 userspace：libsystem/dynlinker/dynrt/alloc 等子 crate + 程序。
@@ -354,7 +394,6 @@ function buildUutils() {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
-            CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: UUTILS_TARGET_DIR,
         },
     });
@@ -586,7 +625,6 @@ function buildSudoRs() {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
-            CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: path.join(ROOT, 'third_party', '.cache', 'sudo-rs-target'),
         },
     });
@@ -651,7 +689,6 @@ function buildShadow() {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
-            CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: path.join(ROOT, SHADOW_BUILD.cargo_target_dir),
         },
     });
@@ -688,7 +725,6 @@ function buildFormaStdPackages(packages) {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked'
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked',
-            CARGO_BUILD_JOBS: '1',
             CARGO_TARGET_DIR: path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..'),
         },
     });
@@ -729,7 +765,6 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
                 RUSTFLAGS: process.env.RUSTFLAGS
                     ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
                     : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
-                CARGO_BUILD_JOBS: '1',
             },
         });
     }
@@ -954,6 +989,10 @@ function packDisk({ skipUutils = false } = {}) {
         const file = entry.source_path ? path.resolve(ROOT, entry.source_path) : null;
         if (!file || !fs.existsSync(file)) missing.push(`${entryName(entry)} (library)`);
     }
+    for (const entry of IMAGE_CONFIG.kmods?.list || []) {
+        const file = entry.source_path ? path.resolve(ROOT, entry.source_path) : null;
+        if (!file || !fs.existsSync(file)) missing.push(`${entryName(entry)} (kmod)`);
+    }
     if (missing.length) throw new BuildError(`required image artifacts are missing:\n  ${missing.join('\n  ')}`);
     args.push('-o', path.relative(ROOT, staging));
     try {
@@ -975,6 +1014,7 @@ function packDisk({ skipUutils = false } = {}) {
 
 function doDynamicBuild(userPackages = null, { skipUutils = false } = {}) {
     buildKernel();
+    buildKmods();
     buildBootloader();
     if (userPackages) buildUserspacePackages(userPackages, { skipUutils });
     else buildUserspace({ skipUutils });
@@ -1004,6 +1044,7 @@ function doFocusedBuild(filters, { skipUutils = false } = {}) {
     if (hasDynamic) doDynamicBuild(packages, { skipUutils: true });
     else {
         buildKernel();
+        buildKmods();
         buildBootloader();
         buildUserspacePackages(packages, { skipUutils });
         packDisk({ skipUutils });
@@ -1068,10 +1109,21 @@ function doRun() {
         '-device', 'ich9-ahci,id=ahci',
         '-drive', `id=root,file=${DISK},format=raw,if=none`,
         '-device', 'ide-hd,drive=root,bus=ahci.0',
-        '-drive', `id=esp,file=fat:ro:${ESP_QEMU},format=raw,if=none`,
+        // ESP 挂 AHCI.1(2026-10-09 排障):QEMU11 下 usb-storage 枚举慢于
+        // OVMF BDS 扫描,固件看不到 ESP 就落进 UEFI Shell;AHCI 同步枚举,
+        // OVMF 能自动引导 \EFI\BOOT\BOOTX64.EFI。fat 用 rw:QEMU11 要求
+        // fat:ro 显式 readonly=on,且与 testlib.js 测试环境保持一致。
+        '-drive', `id=esp,file=fat:rw:${ESP_QEMU},format=raw,if=none`,
+        '-device', 'ide-hd,drive=esp,bus=ahci.1',
+        // usb-kbd/usb-tablet:与 testlib.js 测试环境一致的内核输入路径。
         '-device', 'qemu-xhci,id=xhci',
-        '-device', 'usb-storage,drive=esp,bus=xhci.0',
-        '-m', '256M',
+        '-device', 'usb-kbd,bus=xhci.0',
+        '-device', 'usb-tablet,bus=xhci.0',
+        // 字体栈内存预算(2026-10-09 cjkout 挂死根因):fontdue 全量解析
+        // 16MB NotoSansMonoCJKsc 峰值 ~333MB(宿主实测),256M guest 必然
+        // kernel OOM→panic(且 panic 自身要分配,输出截断后三重错误)。
+        // 1G 预算:字体 333MB + 内核/服务 ~100MB,留足余量。
+        '-m', '1G',
         '-display', 'gtk,grab-on-hover=on',
         '-k', 'en-us',
     ],
@@ -1149,10 +1201,10 @@ function doVerify() {
                     }
                     if (/#[\[]path\s*=\s*"[^"]*abi\//.test(line)) {
                         // 例外：libc 是 build-std 依赖图的成员，cargo 对该图中
-                        // 经 patch 引入的依赖节点不注入 core 依赖边（forma-abi
+                        // 经 patch 引入的依赖节点不注入 core 依赖边（abi
                         // 会 E0463），因此 libc 保留 #[path] 文件包含。
                         if (rel.startsWith('userspace' + path.sep + 'libs' + path.sep + 'libc')) continue;
-                        problems.push(`#[path] include of abi (use the forma-abi crate): ${rel}: ${line.trim()}`);
+                        problems.push(`#[path] include of abi (use the abi crate): ${rel}: ${line.trim()}`);
                     }
                     if (/"rax"\)\s+\d+u64/.test(line) || /syscall\w*\(\s*\d+\s*[,)]/.test(line)) {
                         problems.push(`raw numeric syscall: ${rel}: ${line.trim()}`);

@@ -1,0 +1,11 @@
+[package]
+name = "hostcheck"
+version = "0.1.0"
+edition = "2021"
+
+# 宿主侧两级查找单元测试载体:#[path] 直接包含 dynlinker 的被测模块,
+# 不参与 Forma 镜像构建(独立 workspace,勿并入 userspace 工作区)。
+[workspace]
+
+[dependencies]
+fontdue = "0.9"

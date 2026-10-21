@@ -17,19 +17,10 @@ const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
 const O_RDWR: u32 = 2;
 
-// pty 走 libSystem 导出的 forma_pty_alloc/forma_pty_query 封装;
+// pty 走 libSystem 导出的 pty_alloc/pty_query 封装(声明层 libsystem-sys api);
 // 程序禁止裸 syscall(用户约束,verify 强制)。
-unsafe extern "C" {
-    fn forma_pty_alloc(path: *mut libc::c_char, max_len: libc::size_t, flags: libc::c_uint) -> libc::c_int;
-    fn forma_pty_query(buf: *mut libc::c_char, max_len: libc::size_t) -> libc::c_int;
-}
-
-fn pty_alloc(path: &mut [u8]) -> i32 {
-    unsafe { forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len() as libc::size_t, 0) }
-}
-fn pty_query(buf: &mut [u8]) -> i32 {
-    unsafe { forma_pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len() as libc::size_t) }
-}
+// 2026-10-21 符号统一:手抄 extern 与 &[u8] 同名包装函数已删,直调声明层。
+use libsystem::api::{pty_alloc, pty_query};
 fn open_path(path: &str, flags: u32) -> i32 {
     let mut cbuf = [0u8; 64];
     let n = path.len().min(63);
@@ -63,9 +54,9 @@ fn main() {
 
     // 1. 并发分配 2 ??pty
     let mut p1 = [0u8; 64];
-    let m1 = pty_alloc(&mut p1);
+    let m1 = unsafe { pty_alloc(p1.as_mut_ptr() as *mut libc::c_char, p1.len() as libc::size_t, 0) };
     let mut p2 = [0u8; 64];
-    let m2 = pty_alloc(&mut p2);
+    let m2 = unsafe { pty_alloc(p2.as_mut_ptr() as *mut libc::c_char, p2.len() as libc::size_t, 0) };
     check!("alloc 2 ptys", m1 > 0 && m2 > 0);
     if m1 <= 0 || m2 <= 0 {
         println!("[ptytest] m1={} m2={}", m1, m2);
@@ -149,7 +140,7 @@ fn main() {
 
     // 6. query：槽??1/2 应回收（used=false；槽 0 = console ??tty，始 ?used??
     let mut q = [0u8; 16 * 20];
-    let qn = pty_query(&mut q);
+    let qn = unsafe { pty_query(q.as_mut_ptr() as *mut libc::c_char, q.len() as libc::size_t) };
     check!("query returns live slots", qn >= 3 * 20 && qn % 20 == 0);
     let mut used_after = 0;
     let slots = ((qn / 20) as usize).min(16);
@@ -173,7 +164,7 @@ fn main() {
     let mut nalloc = 0usize;
     for i in 0..16 {
         let mut p = [0u8; 64];
-        let m = pty_alloc(&mut p);
+        let m = unsafe { pty_alloc(p.as_mut_ptr() as *mut libc::c_char, p.len() as libc::size_t, 0) };
         if m < 0 {
             break;
         }
@@ -181,13 +172,13 @@ fn main() {
         nalloc += 1;
     }
     let mut pfull = [0u8; 64];
-    let over = pty_alloc(&mut pfull);
+    let over = unsafe { pty_alloc(pfull.as_mut_ptr() as *mut libc::c_char, pfull.len() as libc::size_t, 0) };
     check!("pool dynamic growth", nalloc >= 14 || over < 0);
     for i in 0..nalloc {
         let _ = unsafe { libc::close(held[i] as u32 as i32) };
     }
     let mut p1b = [0u8; 64];
-    let m1b = pty_alloc(&mut p1b);
+    let m1b = unsafe { pty_alloc(p1b.as_mut_ptr() as *mut libc::c_char, p1b.len() as libc::size_t, 0) };
     check!("slots reusable after full", m1b > 0);
     if m1b > 0 {
         let _ = unsafe { libc::close(m1b as u32 as i32) };

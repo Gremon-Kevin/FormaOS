@@ -43,7 +43,7 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
         // 目录,直接扫平即可)。
         let mut path_buf = [0u8; PATH_MAX];
         let plen = unsafe {
-            libsystem::forma_api::forma_getenv(b"PATH\0".as_ptr() as *const libc::c_char, path_buf.as_mut_ptr() as *mut libc::c_char, path_buf.len())
+            libsystem::api::getenv_raw(b"PATH\0".as_ptr() as *const libc::c_char, path_buf.as_mut_ptr() as *mut libc::c_char, path_buf.len())
         };
         if plen > 0 {
             let path = &path_buf[..(plen as usize).min(PATH_MAX)];
@@ -160,7 +160,7 @@ fn print_space_separated(names: &[Vec<u8>]) {
 fn complete_var(ed: &mut LineEditor, prompt: &[u8], prefix: &[u8]) {
     let mut block = [0u8; 256];
     let n = unsafe {
-        libsystem::forma_api::forma_getenv(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len())
+        libsystem::api::getenv_raw(b"\0".as_ptr() as *const libc::c_char, block.as_mut_ptr() as *mut libc::c_char, block.len())
     };
     if n <= 0 {
         return;

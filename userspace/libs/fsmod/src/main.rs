@@ -4,12 +4,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 static SNAP_ID: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" {
-    fn forma_blk_flush() -> i64;
-    fn forma_snap_create() -> i64;
-    fn forma_snap_restore(id: u64) -> i64;
-    fn forma_snap_list(buf: *mut u8, max: usize) -> i64;
-}
+// 快照/块层符号统一走 libsystem-sys 声明层(2026-10-21 起不手抄 extern)。
+use libsystem::api::{blk_flush, snap_create, snap_list, snap_restore};
 
 fn write_file(path: &str, content: &[u8]) -> bool {
     let mut pathz = [0u8; 128];
@@ -46,11 +42,11 @@ fn main() {
         return;
     }
     unsafe {
-        forma_blk_flush();
+        blk_flush();
     }
 
     // 2. 创建快照。
-    let id = unsafe { forma_snap_create() };
+    let id = unsafe { snap_create() };
     if id <= 0 {
         println!("fsmod: FAIL snap_create {}", id);
         return;
@@ -68,7 +64,7 @@ fn main() {
         return;
     }
     // 4. restore:整树回滚到快照点。
-    let r = unsafe { forma_snap_restore(id as u64) };
+    let r = unsafe { snap_restore(id as u64) };
     if r != 0 {
         println!("fsmod: FAIL restore {}", r);
         return;
@@ -89,7 +85,7 @@ fn main() {
 
     // 6. 快照列表含本快照。
     let mut ids = [0u8; 64];
-    let cnt = unsafe { forma_snap_list(ids.as_mut_ptr(), 8) };
+    let cnt = unsafe { snap_list(ids.as_mut_ptr(), 8) };
     if cnt < 1 {
         println!("fsmod: FAIL snap_list cnt={}", cnt);
         return;

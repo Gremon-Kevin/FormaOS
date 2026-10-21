@@ -14,10 +14,11 @@
 // demux(内核按 UDP 绑定表路由到 socket 的记录端口)。
 // TCP(M3b 后续):smoltcp TCP socket + 同款记录面。
 
-use libsystem_sys::forma_api::{
-    forma_dsm_attach, forma_dsm_lookup, forma_driver_heartbeat, forma_driver_register,
-    forma_driver_set_state, forma_udrv_dbg_print,
+use libsystem::api::{
+    dsm_attach, dsm_lookup, driver_heartbeat, driver_register,
+    driver_set_state, udrv_dbg_print,
 };
+use libsystem::util::{now_ms, sleep_ms};
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 // note: HardwareAddress / wire types re-exported from smoltcp::wire
@@ -46,11 +47,11 @@ struct RingTx<'a> {
 
 impl Ring {
     fn attach(name: &[u8]) -> Option<Ring> {
-        let id = unsafe { forma_dsm_lookup(name.as_ptr() as *const libc::c_char) };
+        let id = unsafe { dsm_lookup(name.as_ptr() as *const libc::c_char) };
         if id <= 0 {
             return None;
         }
-        let base = unsafe { forma_dsm_attach(id as u64) };
+        let base = unsafe { dsm_attach(id as u64) };
         if base <= 0 {
             return None;
         }
@@ -180,9 +181,9 @@ fn main() {
     klog("[netstack] service started\n");
 
     // DSM 登记
-    let slot = unsafe { forma_driver_register(b"netstack\0".as_ptr() as *const libc::c_char, 5) };
+    let slot = unsafe { driver_register(b"netstack\0".as_ptr() as *const libc::c_char, 5) };
     if slot >= 0 {
-        unsafe { forma_driver_set_state(slot as u32, 2 /* Ready */) };
+        unsafe { driver_set_state(slot as u32, 2 /* Ready */) };
     }
 
     // 等驱动建环(驱动可能后于本服务启动:bindclass 按需拉起时驱动
@@ -557,7 +558,7 @@ fn main() {
             .unwrap_or(1)
             .clamp(1, 20);
         sleep_ms(delay);
-        unsafe { forma_driver_heartbeat(slot as u32) };
+        unsafe { driver_heartbeat(slot as u32) };
     }
 }
 
@@ -571,24 +572,10 @@ fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 28] {
     sa
 }
 
-fn sleep_ms(ms: u64) {
-    let ts = libc::timespec { tv_sec: (ms / 1000) as i64, tv_nsec: ((ms % 1000) * 1_000_000) as i64 };
-    unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
-}
-
-fn now_ms() -> u64 {
-    let ts = unsafe {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        libc::clock_gettime(1 /* CLOCK_MONOTONIC */, &mut t);
-        t
-    };
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-}
-
 fn klog(msg: &str) {
     // 驱动调试串口(SYS_UDRV_DBG_PRINT,root only)——stdout 在 sysmgr
     // 服务下没有 tty,write 不可见。
-    unsafe { forma_udrv_dbg_print(msg.as_ptr(), msg.len() as u32) };
+    unsafe { udrv_dbg_print(msg.as_ptr(), msg.len() as u32) };
 }
 
 // ---- smoltcp Device 实现(环上收发;token 持环指针) ----

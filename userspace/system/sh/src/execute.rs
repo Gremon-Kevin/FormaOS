@@ -38,7 +38,7 @@ fn bin_path(tok: &[u8]) -> Vec<u8> {
     }
     let mut pathvar = [0u8; 256];
     let plen = unsafe {
-        libsystem::forma_api::forma_getenv(b"PATH\0".as_ptr() as *const libc::c_char, pathvar.as_mut_ptr() as *mut libc::c_char, pathvar.len())
+        libsystem::api::getenv_raw(b"PATH\0".as_ptr() as *const libc::c_char, pathvar.as_mut_ptr() as *mut libc::c_char, pathvar.len())
     };
     if plen > 0 {
         let path = &pathvar[..plen as usize];

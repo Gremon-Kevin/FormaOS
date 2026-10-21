@@ -164,7 +164,7 @@ class Vm {
   constructor(opts = {}) {
     this.disk    = opts.disk || path.join(ROOT, 'disk.img');
     this.smp     = opts.smp || 1;
-    this.mem     = opts.mem || '256M';
+    this.mem     = opts.mem || process.env.FORMA_QEMU_MEM || '256M';
     this.extra   = opts.extra || [];
     this.authenticate = opts.authenticate !== false;
     this.reuse = opts.reuse !== false;
@@ -311,9 +311,20 @@ class Vm {
     return b;
   }
 
+  // QMP screendump:抓当前屏幕成 PPM(含 framebuffer 渲染的像素字形成像)。
+  // 用于 display-less(-display none)自动化的视觉取证:字形命中与否
+  // (TTF 字形 vs 占位框)在 PPM 里可由后续脚本对比像素色块判断。
+  async screendump(name) {
+    const file = path.join(__dirname, name).replace(/\\/g, '/');
+    send(this.sock, { execute: 'human-monitor-command',
+                      arguments: { 'command-line': `screendump "${file}"` } });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && !fs.existsSync(file)) await sleep(100);
+    return fs.existsSync(file) ? file : null;
+  }
+
   // 抓 VGA 文本（80x25），返回 { rows:[...], text:全文 }
-  async vga() {
-    const v = await this.pmem(0xB8000, 4000);
+  async vga() {    const v = await this.pmem(0xB8000, 4000);
     const vgaRows = [];
     for (let r = 0; r < 25; r++) {
       let s = '';

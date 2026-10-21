@@ -367,6 +367,65 @@ pub fn init() {
 }
 
 // -----------------------------------------------------------------------
+// resize（Phase E）：增长 = 新连续块 + 拷贝 + 释放旧块；缩短 = 释放尾部帧。
+// 仅当无活跃映射（maps==0）时允许；已有映射进程需重新 shm_map 才见新尺寸。
+// 大页区域不支持（物理约束不同，媒体池用 4KiB 区域即可）。
+// -----------------------------------------------------------------------
+pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
+    use crate::syscall::{EBADF, EBUSY, EINVAL, ENOMEM};
+    let rounded = (new_size + 0xFFF) & !0xFFF;
+    if rounded == 0 || rounded > 256 * 1024 * 1024 {
+        return Err(EINVAL);
+    }
+    let reclaim: (u64, usize);
+    {
+        let mut g = region_table(id).lock();
+        let r = match g.iter_mut().find(|r| r.used && r.id == id) {
+            Some(r) => r,
+            None => return Err(EBADF),
+        };
+        if r.maps.load(Ordering::Relaxed) != 0 {
+            return Err(EBUSY);
+        }
+        if r.attrs.huge_pages {
+            return Err(EINVAL);
+        }
+        let old_frames = (r.size / 0x1000) as usize;
+        let new_frames = (rounded / 0x1000) as usize;
+        if new_frames == old_frames {
+            r.size = rounded;
+            return Ok(());
+        }
+        if new_frames > old_frames {
+            // 增长：分配新连续块，经物理直接映射拷贝旧内容，释放旧块。
+            let Some(nphys) = crate::pmm::alloc_frames_on_node(new_frames, Some(r.attrs.numa_node)) else {
+                return Err(ENOMEM);
+            };
+            if old_frames > 0 {
+                unsafe {
+                    let src = (crate::vmm::PHYS_MAP_BASE + r.phys) as *const u8;
+                    let dst = (crate::vmm::PHYS_MAP_BASE + nphys) as *mut u8;
+                    core::ptr::copy_nonoverlapping(src, dst, (old_frames * 0x1000) as usize);
+                }
+            }
+            for i in 0..new_frames {
+                crate::pmm::inc_refcount(nphys + (i * 0x1000) as u64);
+            }
+            reclaim = (r.phys, old_frames);
+            r.phys = nphys;
+            r.size = rounded;
+        } else {
+            // 缩短：释放尾部帧，区域头帧保持不变。
+            r.size = rounded;
+            reclaim = (r.phys + rounded, old_frames - new_frames);
+        }
+    }
+    // 锁外归还帧（帧释放可能触发 PMM 唤醒等待者）。
+    shm_free_frames(reclaim.0, reclaim.1);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------
 // 单元回归测试（cargo test — hosted environment only）
 // 注：shm_create 依赖 PMM，这里通过直接操作 REGIONS 绕过 PMM 进行纯逻辑测试。
 // -----------------------------------------------------------------------

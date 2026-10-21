@@ -9,6 +9,11 @@
 //   信号字符 → Signal（P2 由 tty 杀前台 pid）
 //
 // 本库不发起任何 syscall；所有 IO 由调用者（tty 进程）执行。
+//
+// 2026-10-21 统一精简：本文件是行规程的**唯一实现源**。此前
+// system/tty/src/libtty.rs 内嵌了一份分叉副本（RawByte 增强、CR→LF
+// 翻译、tab 直通），上游零消费者跟着漂移——分叉语义已合并回此处，
+// tty 进程改为 path 依赖本库，内嵌副本删除。
 
 
 pub const LINE_MAX: usize = 512;
@@ -35,6 +40,9 @@ pub enum LineEvent {
     Signal(u8),
     /// 吞掉（控制字符 / ECHO 关闭时的回显抑制）
     Ignore,
+    /// raw 模式：逐字符交付给 master（canonical 模式下的行首 ^D 与
+    /// tab 也走此通道，由调用者决定转发语义）
+    RawByte(u8),
 }
 
 /// 控制字符索引（与内核 pty.rs / POSIX 一致）
@@ -90,9 +98,10 @@ impl LineState {
 ///   - 可见字符入缓冲并回显；退格删尾并回显退格
 ///   - \r/\n 结束行：回显 CRLF + 返回 Line
 ///   - ^C/^\（ISIG）→ Signal；其余控制字符吞掉
+///   - 行首 ^D 与 tab → RawByte 直通（EOF 交付/tab 转发由调用者定）
 ///
 /// raw（ICANON 关，P2 由 tcsetattr 开启）：
-///   - 逐字符返回，调用者须按行把字符写 master
+///   - 逐字符返回（CR 翻译成 LF），调用者按字节写 master
 pub fn tty_line_edit(ch: u8, st: &mut LineState) -> LineEvent {
     // 信号字符优先（ISIG；控制字符值来自内核 termios c_cc）
     if st.isig && (ch == st.cc[VINTR] || ch == st.cc[VQUIT] || ch == st.cc[VSUSP]) {
@@ -100,18 +109,17 @@ pub fn tty_line_edit(ch: u8, st: &mut LineState) -> LineEvent {
         st.clear();
         return LineEvent::Signal(ch);
     }
-    // EOF：^D 在行首（P3 注入 EOF 前保持 Ignore）
+    // EOF：^D 在行首（P3 注入 EOF 前直通为 RawByte，由调用者转发）
     if ch == st.cc[VEOF] && st.len == 0 {
-        return LineEvent::Ignore;
+        return LineEvent::RawByte(ch);
     }
 
     if !st.icanon {
-        // raw 模式：原样交付，不回显编辑
-        return if st.echo {
-            LineEvent::Echo(EchoOp::Char(ch))
-        } else {
-            LineEvent::Ignore
-        };
+        // raw 模式：逐字符交付；CR 翻译成 LF（终端输入规范 ONLCR 侧）。
+        if ch == 13 {
+            return LineEvent::RawByte(10);
+        }
+        return LineEvent::RawByte(ch);
     }
 
     // ---- canonical ----
@@ -133,16 +141,7 @@ pub fn tty_line_edit(ch: u8, st: &mut LineState) -> LineEvent {
             }
         }
         b'\t' => {
-            // tab 进入缓冲（不做补全）
-            if st.len < LINE_MAX {
-                st.buf[st.len] = ch;
-                st.len += 1;
-            }
-            if st.echo {
-                LineEvent::Echo(EchoOp::Char(ch))
-            } else {
-                LineEvent::Ignore
-            }
+            LineEvent::RawByte(ch)
         }
         0x01..=0x1f => {
             // 其余控制字符吞掉

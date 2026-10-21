@@ -113,7 +113,7 @@ pub unsafe extern "C" fn __forma_std_trampoline(
     unsafe {
         core::arch::asm!(
             "syscall",
-            in("rax") crate::forma_abi::SYS_EXIT as u64,
+            in("rax") crate::abi::SYS_EXIT as u64,
             in("rdi") code as u64,
             options(noreturn),
         );

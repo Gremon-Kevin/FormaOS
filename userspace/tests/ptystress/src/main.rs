@@ -44,7 +44,7 @@ const O_RDWR: u32 = 2;
 
 fn sys_pty_alloc(path: &mut [u8]) -> i32 {
     // flags=0：普通分配（槽位 1..，tty 独占槽位 0）
-    unsafe { libsystem::forma_api::forma_pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 0) }
+    unsafe { libsystem::api::pty_alloc(path.as_mut_ptr() as *mut libc::c_char, path.len(), 0) }
 }
 fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 fn nsleep(ms: u64) {
@@ -284,11 +284,11 @@ fn main() {
     //   a) 槽位 0 空闲（裸环境）：第一次成功，第二次 EBUSY
     //   b) 槽位 0 已被 tty 占用（串口验证环境）：第一次即 EBUSY（-16）
     let mut p6 = [0u8; 64];
-    let m6 = unsafe { libsystem::forma_api::forma_pty_alloc(p6.as_mut_ptr() as *mut libc::c_char, p6.len(), 1) };
+    let m6 = unsafe { libsystem::api::pty_alloc(p6.as_mut_ptr() as *mut libc::c_char, p6.len(), 1) };
     if m6 >= 0 {
         let _ = writeln!(out, "[ptystress] console alloc first OK fd={}", m6);
         let mut p7 = [0u8; 64];
-        let m7 = unsafe { libsystem::forma_api::forma_pty_alloc(p7.as_mut_ptr() as *mut libc::c_char, p7.len(), 1) };
+        let m7 = unsafe { libsystem::api::pty_alloc(p7.as_mut_ptr() as *mut libc::c_char, p7.len(), 1) };
         if m7 < 0 {
             let _ = writeln!(out, "[ptystress] console alloc second -> ERR errno={} (expect busy) OK", m7);
         } else {

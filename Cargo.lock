@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -107,6 +111,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "concore"
+version = "0.1.0"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -170,16 +178,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "forma-abi"
-version = "0.1.0"
-
-[[package]]
 name = "forma-os"
 version = "0.21.0"
 dependencies = [
+ "abi",
  "chacha20",
+ "concore",
  "fatfs",
- "forma-abi",
  "redox_syscall",
  "redoxfs",
 ]

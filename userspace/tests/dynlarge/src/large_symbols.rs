@@ -3,18 +3,15 @@
 
 use dynrt as os;
 
-extern "C" {
-    fn dlopen(path: *const u8, flags: i32) -> *mut u8;
-    fn dlsym(handle: *mut u8, name: *const u8) -> *mut u8;
-    fn dlclose(handle: *mut u8) -> i32;
-}
+// dl* 符号走 libc 声明层(2026-10-21 起不手抄 extern)。
+use libc::{dlclose, dlopen, dlsym};
 
 #[no_mangle]
 pub extern "C" fn main() {
     os::write(2, b"[dynlargesymbols] before dlopen\n");
-    let handle = unsafe { dlopen(b"/System/lib/liblargesymbols.so\0".as_ptr(), 0) };
+    let handle = unsafe { dlopen(b"/System/lib/liblargesymbols.so\0".as_ptr() as *const libc::c_char, 0) };
     os::write(2, b"[dynlargesymbols] after dlopen\n");
-    let symbol = unsafe { dlsym(handle, b"large_symbol_69999\0".as_ptr()) };
+    let symbol = unsafe { dlsym(handle, b"large_symbol_69999\0".as_ptr() as *const libc::c_char) };
     os::write(2, b"[dynlargesymbols] after dlsym\n");
     if !handle.is_null() && !symbol.is_null() && unsafe { dlclose(handle) } == 0 {
         os::write(2, b"[dynlargesymbols] after dlclose\n");

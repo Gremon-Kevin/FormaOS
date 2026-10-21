@@ -13,34 +13,35 @@
 // 内核态驱动（time/ahci/console 等）以 kernel=1 标记，经 dsm_ctl 代理管理；
 // 用户态驱动（M4 迁移）以 kernel=0 标记，由 SysMgr 拉启/重启、本服务心跳监测。
 use libc;
+use libsystem::util::{put_str, put_u64};
 
 // ===== 系统调用（统一经 libsystem-sys / libc 封装，无裸 syscall） =====
 fn dsm_devlist(buf: u64, max: u32) -> i64 {
-    unsafe { libsystem::forma_api::forma_devlist(buf as *mut u8, max as usize) }
+    unsafe { libsystem::api::devlist(buf as *mut u8, max as usize) }
 }
 fn dsm_events(buf: u64, max: u32) -> i64 {
-    unsafe { libsystem::forma_api::forma_events(buf as *mut u8, max as usize) }
+    unsafe { libsystem::api::events(buf as *mut u8, max as usize) }
 }
 fn dsm_hb_age(slot: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_hb_age(slot as u32) }
+    unsafe { libsystem::api::hb_age(slot as u32) }
 }
 fn sys_kill(pid: u64, sig: u64) -> i64 {
     unsafe { libc::kill(pid as i32, sig as i32) as i64 }
 }
 fn dsm_shm_lookup(name: &[u8]) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_lookup(name.as_ptr() as *const libc::c_char) }
+    unsafe { libsystem::api::dsm_lookup(name.as_ptr() as *const libc::c_char) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
+    unsafe { libsystem::api::dsm_attach(shm) }
 }
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
+    unsafe { libsystem::api::shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn svc_register(which: u64, shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_svc_register(which, shm) }
+    unsafe { libsystem::api::svc_register(which, shm) }
 }
 fn svc_query(which: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_svc_query(which) }
+    unsafe { libsystem::api::svc_query(which) }
 }
 
 // ===== 设备表 ABI（与内核 DriverEntry 一致） =====
@@ -74,25 +75,7 @@ fn parse_records(buf: &[u8], out: &mut [DeviceNode; MAX_DEVICES]) {
     }
 }
 
-// ===== 输出 =====
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
-fn put_u64(v: u64) {
-    if v == 0 {
-        put_str("0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut n = v;
-    let mut i = 19;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-    }
-    let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
-}
+// ===== 输出（put_str/put_u64 统一来自 libsystem::util） =====
 fn put_name(name: &[u8]) {
     let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
     let _ = unsafe { libc::write(1 as i32, (&name[..end]).as_ptr() as *const libc::c_void, (&name[..end]).len() as usize) };
@@ -207,10 +190,10 @@ fn hb_scan(nodes: &mut [DeviceNode; MAX_DEVICES], pids: &mut [u32; MAX_DEVICES],
     }
 }
 
-// ===== P4 按需启动：设备类 -> 绑定驱动服务（读 services.conf） =====
+// ===== P4 按需启动：设备类 -> 绑定驱动服务（读 service.conf） =====
 // devmgr 从服务配置里读 bindclass 条目：发现该类设备且无用户态驱动
 // 绑定时，经 "sysmgr-ctl" 共享通道请求 SysMgr 拉起对应驱动服务。
-const CONF_PATH: &[u8] = b"/System/etc/services.conf\0";
+const CONF_PATH: &[u8] = b"/Config/system/service.conf\0";
 const MAX_OND: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -280,13 +263,13 @@ fn load_ondemand(out: &mut [OnDemand; MAX_OND]) -> usize {
 /// sysmgr 停摆即丢弃，不阻塞驱动路径）。
 fn ns_lookup_cap(name: &[u8]) -> i64 {
     let mut cap: u32 = 0;
-    let r = unsafe { libsystem::forma_api::forma_ns_lookup(name.as_ptr(), &mut cap) };
+    let r = unsafe { libsystem::api::ns_lookup(name.as_ptr(), &mut cap) };
     if r < 0 { -1 } else { cap as i64 }
 }
 
 fn ctl_send(ctl_cap: &mut i64, cmd: &[u8], arg: &[u8]) {
     if *ctl_cap < 0 {
-        *ctl_cap = ns_lookup_cap(forma_abi::ipc::SVC_NS_CTL);
+        *ctl_cap = ns_lookup_cap(abi::ipc::SVC_NS_CTL);
         if *ctl_cap < 0 {
             return;
         }
@@ -305,7 +288,7 @@ fn ctl_send(ctl_cap: &mut i64, cmd: &[u8], arg: &[u8]) {
             n += 1;
         }
     }
-    let r = unsafe { libsystem::forma_api::forma_port_send(*ctl_cap, msg.as_ptr(), n, core::ptr::null(), 0) };
+    let r = unsafe { libsystem::api::port_send(*ctl_cap, msg.as_ptr(), n, core::ptr::null(), 0) };
     if r < 0 {
         // 端口失效（sysmgr 重启）：丢弃本次，下次重查。
         *ctl_cap = -1;
@@ -346,8 +329,8 @@ fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &
     //（本期设备全开，组位授权下一期）。0444 会在登录用户降权后挡住
     // pts 读写。
     let mode: u16 = if is_dir { 0o755 } else { 0o666 };
-    let hdr = forma_abi::ipc::RecordHeader {
-        magic: forma_abi::ipc::REC_MAGIC,
+    let hdr = abi::ipc::RecordHeader {
+        magic: abi::ipc::REC_MAGIC,
         flags: 0,
         what,
         _pad: 0,
@@ -358,7 +341,7 @@ fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &
     let mut d = [0u8; IO_DATA_MAX];
     let n = data.len().min(IO_DATA_MAX);
     d[..n].copy_from_slice(&data[..n]);
-    let body = forma_abi::ipc::SvcRspBody {
+    let body = abi::ipc::SvcRspBody {
         err,
         size,
         is_dir: is_dir as u8,
@@ -372,17 +355,17 @@ fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &
     let mut frame = [0u8; 192];
     unsafe {
         core::ptr::copy_nonoverlapping(
-            &hdr as *const forma_abi::ipc::RecordHeader as *const u8,
+            &hdr as *const abi::ipc::RecordHeader as *const u8,
             frame.as_mut_ptr(),
-            forma_abi::ipc::REC_HDR_SIZE,
+            abi::ipc::REC_HDR_SIZE,
         );
         core::ptr::copy_nonoverlapping(
-            &body as *const forma_abi::ipc::SvcRspBody as *const u8,
-            frame.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE),
-            core::mem::size_of::<forma_abi::ipc::SvcRspBody>(),
+            &body as *const abi::ipc::SvcRspBody as *const u8,
+            frame.as_mut_ptr().add(abi::ipc::REC_HDR_SIZE),
+            core::mem::size_of::<abi::ipc::SvcRspBody>(),
         );
     }
-    (frame, forma_abi::ipc::REC_HDR_SIZE + core::mem::size_of::<forma_abi::ipc::SvcRspBody>())
+    (frame, abi::ipc::REC_HDR_SIZE + core::mem::size_of::<abi::ipc::SvcRspBody>())
 }
 
 fn find_device<'a>(nodes: &'a [DeviceNode; MAX_DEVICES], name: &[u8]) -> Option<&'a DeviceNode> {
@@ -443,7 +426,7 @@ fn publish_devices(nodes: &[DeviceNode; MAX_DEVICES], dev_ns: i32, req_fd: i32) 
         let mut nm = [0u8; 68];
         nm[..4].copy_from_slice(b"dev/");
         nm[4..4 + end].copy_from_slice(&d.name[..end]);
-        unsafe { libsystem::forma_api::forma_ns_register_named(dev_ns as i64, nm.as_ptr(), req_fd as i64) };
+        unsafe { libsystem::api::ns_register_named(dev_ns as i64, nm.as_ptr(), req_fd as i64) };
     }
 }
 
@@ -451,27 +434,27 @@ fn publish_devices(nodes: &[DeviceNode; MAX_DEVICES], dev_ns: i32, req_fd: i32) 
 /// 收一条请求记录（无消息 10ms 返回，保持事件循环粒度），处理后经
 /// caps[0]（内核回复端口能力）发回响应记录。
 fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
-    let mut buf = [0u8; forma_abi::ipc::SVC_REQ_FRAME];
+    let mut buf = [0u8; abi::ipc::SVC_REQ_FRAME];
     let mut rcaps = [0u32; 4];
     let n = unsafe {
-        libsystem::forma_api::forma_port_recv_timeout(
+        libsystem::api::port_recv_timeout(
             req_fd as i64, buf.as_mut_ptr(), buf.len(), rcaps.as_mut_ptr(), 4, 10,
         )
     };
-    if n < forma_abi::ipc::SVC_NATIVE_FRAME as i64 {
+    if n < abi::ipc::SVC_NATIVE_FRAME as i64 {
         return; // 无消息或短帧
     }
     // 帧长度按动词族判定：DIAL（原生帧 120B）与兼容族（192B）。
     let what_pre = unsafe { *(buf.as_ptr().add(8) as *const u32) };
-    if what_pre != forma_abi::ipc::SVC_OP_DIAL
-        && n < (forma_abi::ipc::REC_HDR_SIZE + core::mem::size_of::<forma_abi::ipc::SvcReqBody>()) as i64
+    if what_pre != abi::ipc::SVC_OP_DIAL
+        && n < (abi::ipc::REC_HDR_SIZE + core::mem::size_of::<abi::ipc::SvcReqBody>()) as i64
     {
         return; // 兼容族短帧
     }
     let (what, corr, path, off) = unsafe {
-        let rh = &*(buf.as_ptr() as *const forma_abi::ipc::RecordHeader);
-        let body = &*(buf.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcReqBody);
-        let end = body.path.iter().position(|&b| b == 0).unwrap_or(forma_abi::ipc::PATH_LEN);
+        let rh = &*(buf.as_ptr() as *const abi::ipc::RecordHeader);
+        let body = &*(buf.as_ptr().add(abi::ipc::REC_HDR_SIZE) as *const abi::ipc::SvcReqBody);
+        let end = body.path.iter().position(|&b| b == 0).unwrap_or(abi::ipc::PATH_LEN);
         (rh.what, rh.correlation, &body.path[..end], body.offset)
     };
     let op = what as u8;
@@ -484,13 +467,13 @@ fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
         _ => None,
     };
     let rsp = match op {
-        x if x == forma_abi::ipc::SVC_OP_DIAL as u8 => { // 原生 DIAL：SvcNativeReq.name=设备名（无路径形状）
-            if n < forma_abi::ipc::SVC_NATIVE_FRAME as i64 {
+        x if x == abi::ipc::SVC_OP_DIAL as u8 => { // 原生 DIAL：SvcNativeReq.name=设备名（无路径形状）
+            if n < abi::ipc::SVC_NATIVE_FRAME as i64 {
                 io_rsp_frame(corr, what, 6, 0, false, b"") // EINVAL：短帧
             } else {
                 let dev_name: &[u8] = unsafe {
-                    let body = &*(buf.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcNativeReq);
-                    let end = body.name.iter().position(|&b| b == 0).unwrap_or(forma_abi::ipc::SVC_NATIVE_FRAME);
+                    let body = &*(buf.as_ptr().add(abi::ipc::REC_HDR_SIZE) as *const abi::ipc::SvcNativeReq);
+                    let end = body.name.iter().position(|&b| b == 0).unwrap_or(abi::ipc::SVC_NATIVE_FRAME);
                     &body.name[..end]
                 };
                 let d = find_device(nodes, dev_name);
@@ -501,7 +484,7 @@ fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
                     full[..7].copy_from_slice(b"devdrv/");
                     full[7..7 + dev_name.len()].copy_from_slice(dev_name);
                     let mut dcap: u32 = 0;
-                    let r = unsafe { libsystem::forma_api::forma_ns_lookup(full.as_ptr(), &mut dcap) };
+                    let r = unsafe { libsystem::api::ns_lookup(full.as_ptr(), &mut dcap) };
                     if r >= 0 && dcap != 0 {
                         dial_cap = dcap;
                     }
@@ -607,12 +590,12 @@ fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
             let (frame, len) = rsp;
             unsafe {
                 if dial_cap != 0 {
-                    libsystem::forma_api::forma_port_send(rcaps[0] as i64, frame.as_ptr(), len, &dial_cap, 1);
-                    libsystem::forma_api::forma_cap_close(dial_cap as i64);
+                    libsystem::api::port_send(rcaps[0] as i64, frame.as_ptr(), len, &dial_cap, 1);
+                    libsystem::api::cap_close(dial_cap as i64);
                 } else {
-                    libsystem::forma_api::forma_port_send(rcaps[0] as i64, frame.as_ptr(), len, core::ptr::null(), 0);
+                    libsystem::api::port_send(rcaps[0] as i64, frame.as_ptr(), len, core::ptr::null(), 0);
                 }
-                libsystem::forma_api::forma_cap_close(rcaps[0] as i64);
+                libsystem::api::cap_close(rcaps[0] as i64);
             }
         }
 }
@@ -640,9 +623,9 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             // 原生 roster：NS_LIST_EX 过滤 dev/ 前缀条目
             let mut entries = [[0u8; 128]; 32];
             let flat = unsafe { core::mem::transmute::<&mut [[u8; 128]; 32], &mut [u8; 32 * 128]>(&mut entries) };
-            let n = unsafe { libsystem::forma_api::forma_ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
+            let n = unsafe { libsystem::api::ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
             for e in entries.iter_mut().take((n as usize).min(32)) {
-                let nm = &e[forma_abi::ipc::NS_LEX_NAME..forma_abi::ipc::NS_LEX_NAME + 64];
+                let nm = &e[abi::ipc::NS_LEX_NAME..abi::ipc::NS_LEX_NAME + 64];
                 let end = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
                 if nm[..end].starts_with(b"dev/") {
                     cli_out(&nm[4..end]); cli_out(b"\n");
@@ -653,14 +636,14 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             let Some(name) = arg else { cli_out(b"usage: devmgr dial <device>\n"); return; };
             // 解析端口：ns_lookup("svc:dev")
             let mut cap: u32 = 0;
-            let r = unsafe { libsystem::forma_api::forma_ns_lookup(forma_abi::ipc::SVC_NS_DEV.as_ptr(), &mut cap) };
+            let r = unsafe { libsystem::api::ns_lookup(abi::ipc::SVC_NS_DEV.as_ptr(), &mut cap) };
             if r < 0 { cli_out(b"resolver unreachable\n"); return; }
             // 原生帧：RecordHeader + SvcNativeReq（无路径形状）
-            let mut frame = [0u8; forma_abi::ipc::SVC_NATIVE_FRAME];
-            let hdr = forma_abi::ipc::RecordHeader {
-                magic: forma_abi::ipc::REC_MAGIC,
-                flags: forma_abi::ipc::REC_FLAG_REPLY,
-                what: forma_abi::ipc::SVC_OP_DIAL,
+            let mut frame = [0u8; abi::ipc::SVC_NATIVE_FRAME];
+            let hdr = abi::ipc::RecordHeader {
+                magic: abi::ipc::REC_MAGIC,
+                flags: abi::ipc::REC_FLAG_REPLY,
+                what: abi::ipc::SVC_OP_DIAL,
                 _pad: 0,
                 correlation: 0,
                 reply_to: 0,
@@ -668,61 +651,61 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             };
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    &hdr as *const forma_abi::ipc::RecordHeader as *const u8,
-                    frame.as_mut_ptr(), forma_abi::ipc::REC_HDR_SIZE);
-                let body = &mut *(frame.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *mut forma_abi::ipc::SvcNativeReq);
+                    &hdr as *const abi::ipc::RecordHeader as *const u8,
+                    frame.as_mut_ptr(), abi::ipc::REC_HDR_SIZE);
+                let body = &mut *(frame.as_mut_ptr().add(abi::ipc::REC_HDR_SIZE) as *mut abi::ipc::SvcNativeReq);
                 let n = name.len().min(63);
                 body.name[..n].copy_from_slice(&name.as_bytes()[..n]);
             }
             // RPC 往返（内联）：回复端口 + 携带能力发送 + 超时收响应。
-            let reply_fd = unsafe { libsystem::forma_api::forma_port_create(0) };
+            let reply_fd = unsafe { libsystem::api::port_create(0) };
             if reply_fd < 0 { cli_out(b"reply port failed\n"); return; }
             let hdr = {
-                let mut h = forma_abi::ipc::RecordHeader {
-                    magic: forma_abi::ipc::REC_MAGIC,
-                    flags: forma_abi::ipc::REC_FLAG_REPLY,
-                    what: forma_abi::ipc::SVC_OP_DIAL,
+                let mut h = abi::ipc::RecordHeader {
+                    magic: abi::ipc::REC_MAGIC,
+                    flags: abi::ipc::REC_FLAG_REPLY,
+                    what: abi::ipc::SVC_OP_DIAL,
                     _pad: 0,
                     correlation: 1,
                     reply_to: 0,
                     reserved: 0,
                 };
                 // 头 + 原生请求体合一帧
-                let mut f = [0u8; forma_abi::ipc::SVC_NATIVE_FRAME];
+                let mut f = [0u8; abi::ipc::SVC_NATIVE_FRAME];
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        &h as *const forma_abi::ipc::RecordHeader as *const u8,
-                        f.as_mut_ptr(), forma_abi::ipc::REC_HDR_SIZE);
+                        &h as *const abi::ipc::RecordHeader as *const u8,
+                        f.as_mut_ptr(), abi::ipc::REC_HDR_SIZE);
                     core::ptr::copy_nonoverlapping(
-                        frame[forma_abi::ipc::REC_HDR_SIZE..].as_ptr(),
-                        f.as_mut_ptr().add(forma_abi::ipc::REC_HDR_SIZE),
-                        forma_abi::ipc::SVC_NATIVE_FRAME - forma_abi::ipc::REC_HDR_SIZE);
+                        frame[abi::ipc::REC_HDR_SIZE..].as_ptr(),
+                        f.as_mut_ptr().add(abi::ipc::REC_HDR_SIZE),
+                        abi::ipc::SVC_NATIVE_FRAME - abi::ipc::REC_HDR_SIZE);
                 }
                 let _ = &mut h;
                 f
             };
             let reply_fd32 = reply_fd as u32;
-            let sr = unsafe { libsystem::forma_api::forma_port_send(cap as i64, hdr.as_ptr(), hdr.len(), &reply_fd32, 1) };
+            let sr = unsafe { libsystem::api::port_send(cap as i64, hdr.as_ptr(), hdr.len(), &reply_fd32, 1) };
             if sr < 0 {
                 cli_out(b"dial send failed\n");
-                unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
-                unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+                unsafe { libsystem::api::cap_close(reply_fd) };
+                unsafe { libsystem::api::cap_close(cap as i64) };
                 return;
             }
             let mut reply = [0u8; 4096];
             let mut rcaps = [0u32; 4];
-            let rr = unsafe { libsystem::forma_api::forma_port_recv_timeout(reply_fd, reply.as_mut_ptr(), 4096, rcaps.as_mut_ptr(), 4, 2000) };
+            let rr = unsafe { libsystem::api::port_recv_timeout(reply_fd, reply.as_mut_ptr(), 4096, rcaps.as_mut_ptr(), 4, 2000) };
             if rr < 0 {
                 cli_out(b"dial timeout/err r="); cli_num((-rr) as u64); cli_out(b"\n");
-                unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
-                unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+                unsafe { libsystem::api::cap_close(reply_fd) };
+                unsafe { libsystem::api::cap_close(cap as i64) };
                 return;
             }
             cli_out(b"dial ok caps0="); cli_num(rcaps[0] as u64);
             cli_out(b"\n");
             // 响应体：设备信息行（err=0 时）
-            if (rr as usize) > forma_abi::ipc::REC_HDR_SIZE + 16 {
-                let body = unsafe { &*(reply.as_ptr().add(forma_abi::ipc::REC_HDR_SIZE) as *const forma_abi::ipc::SvcRspBody) };
+            if (rr as usize) > abi::ipc::REC_HDR_SIZE + 16 {
+                let body = unsafe { &*(reply.as_ptr().add(abi::ipc::REC_HDR_SIZE) as *const abi::ipc::SvcRspBody) };
                 if body.err == 0 && body.dlen > 0 {
                     let dn = (body.dlen as usize).min(80);
                     cli_out(&body.data[..dn]);
@@ -730,10 +713,10 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             }
             // 归还能力（smoke 测试不持久持有）
             if rcaps[0] != 0 {
-                unsafe { libsystem::forma_api::forma_cap_close(rcaps[0] as i64) };
+                unsafe { libsystem::api::cap_close(rcaps[0] as i64) };
             }
-            unsafe { libsystem::forma_api::forma_cap_close(reply_fd) };
-            unsafe { libsystem::forma_api::forma_cap_close(cap as i64) };
+            unsafe { libsystem::api::cap_close(reply_fd) };
+            unsafe { libsystem::api::cap_close(cap as i64) };
         }
         _ => cli_out(b"usage: devmgr <ls|dial <device>>\n"),
     }
@@ -748,7 +731,13 @@ fn main() {
         cli_main(&cmd, ai.next().as_deref());
         return;
     }
-    put_str("[devmgr] FormaOS device service manager\n");
+    put_str("[devmgr] FormaOS device service manager t=");
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        put_u64((ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000);
+    }
+    put_str("ms\n");
 
     let mut nodes = [DeviceNode { name: [0; DEV_NAME_LEN], class: 0, state: 0, kernel: 0, active: 0, slot: 0 }; MAX_DEVICES];
     let mut count = enumerate(&mut nodes);
@@ -762,21 +751,21 @@ fn main() {
     // /dev 请求端口（Phase D）：创建后经 namespace 发布，内核 VFS 转发
     // /dev 访问到该端口。ctl（按需启动通知）按需查 "svc:ctl"。
     let req_fd: i32 = {
-        let fd = unsafe { libsystem::forma_api::forma_port_create(0) };
+        let fd = unsafe { libsystem::api::port_create(0) };
         if fd < 0 {
             put_str("[devmgr] request port create failed err=");
             put_u64((-fd) as u64);
             put_str("\n");
             -1
         } else {
-            let ns = unsafe { libsystem::forma_api::forma_ns_create(forma_abi::ipc::SVC_NS_DEV.as_ptr()) };
+            let ns = unsafe { libsystem::api::ns_create(abi::ipc::SVC_NS_DEV.as_ptr()) };
             if ns < 0 {
                 put_str("[devmgr] ns create failed err=");
                 put_u64((-ns) as u64);
                 put_str("\n");
                 -1
             } else {
-                let r = unsafe { libsystem::forma_api::forma_ns_register(ns, fd) };
+                let r = unsafe { libsystem::api::ns_register(ns, fd) };
                 if r < 0 {
                     put_str("[devmgr] ns register failed err=");
                     put_u64((-r) as u64);
@@ -794,11 +783,11 @@ fn main() {
     // Phase Q：设备发布 namespace（"dev"）——每台设备一个 "dev/<名>" 条目
     // 指向本解析端口；原生客户端 ns_lookup("dev/<名>") → DIAL 记录。
     let dev_ns: i32 = {
-        let ns = unsafe { libsystem::forma_api::forma_ns_create(b"dev\0".as_ptr()) };
+        let ns = unsafe { libsystem::api::ns_create(b"dev\0".as_ptr()) };
         if ns < 0 { -1 } else { ns as i32 }
     };
 
-    // 按需驱动表（services.conf 的 bindclass 条目）。
+    // 按需驱动表（service.conf 的 bindclass 条目）。
     let mut od = [EMPTY_OD; MAX_OND];
     let od_n = load_ondemand(&mut od);
     if od_n > 0 {
@@ -828,7 +817,7 @@ fn main() {
         hb_scan(&mut nodes, &mut pids, &mut hb_stale);
         // USB 定位设备指针渲染:每轮取最新报表(渲染在内核、本调用仅为
         // 提供进程上下文——framebuffer 像素写 IRQ 禁入)。
-        unsafe { libsystem::forma_api::forma_pointer_poll() };
+        unsafe { libsystem::api::pointer_poll() };
         if req_fd >= 0 {
             io_serve_port(req_fd, &mut nodes);
         }
@@ -839,7 +828,7 @@ fn main() {
             publish_devices(&nodes, dev_ns, req_fd);
             // USB MSC 热插拔对账（进程上下文:含 root 卷 FS 写,tick/IRQ
             // 禁入——SYS_VOL_SCAN 的调用纪律即本注释）。
-            unsafe { libsystem::forma_api::forma_vol_scan() };
+            unsafe { libsystem::api::vol_scan() };
         }
         // 节拍由 io_serve_port 的 recv_timeout(10ms) 驱动（内核定时睡眠），
         // 不再叠加 nanosleep——双睡眠曾使响应粒度恶化到 ~20-30ms 且定时器

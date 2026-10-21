@@ -548,7 +548,7 @@ pub extern "C" fn setpriority(which: c_int, who: c_int, nice_val: c_int) -> c_in
     if who != 0 && who != unsafe { getpid() } { return posix_error(EACCES); }
     let band = (20 - nice_val) as u64;
     let tid = unsafe { gettid() } as u64;
-    let r = unsafe { crate::impl_x86_64::syscall2(crate::forma_abi::SYS_SCHED_SETPARAM as c_ulong, tid, band) };
+    let r = unsafe { crate::impl_x86_64::syscall2(crate::abi::SYS_SCHED_SETPARAM as c_ulong, tid, band) };
     if r < 0 { return posix_error((-r) as c_int); }
     0
 }
@@ -679,7 +679,7 @@ pub extern "C" fn raise(sig: c_int) -> c_int { kill(getpid(), sig) }
 pub extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
     // 真实现:内核 SYS_MKNOD(dirfd=-100)。S_IFIFO → FIFO 节点;无类型
     // 位 → 普通文件;S_IFCHR/S_IFBLK/S_IFSOCK → ENODEV(无设备号命名空间)。
-    let r = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, (-100i64) as u64, path as u64, mode as u64, dev as u64) };
+    let r = unsafe { crate::impl_x86_64::syscall4(crate::abi::SYS_MKNOD as c_ulong, (-100i64) as u64, path as u64, mode as u64, dev as u64) };
     if r < 0 { posix_error((-r) as c_int) } else { 0 }
 }
 #[no_mangle]
@@ -1400,7 +1400,7 @@ pub extern "C" fn symlinkat(target: *const c_char, _dirfd: c_int, linkpath: *con
 }
 #[no_mangle]
 pub extern "C" fn mknodat(dirfd: c_int, path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
-    let r = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_MKNOD as c_ulong, dirfd as u64, path as u64, mode as u64, dev as u64) };
+    let r = unsafe { crate::impl_x86_64::syscall4(crate::abi::SYS_MKNOD as c_ulong, dirfd as u64, path as u64, mode as u64, dev as u64) };
     if r < 0 { posix_error((-r) as c_int) } else { 0 }
 }
 #[no_mangle]
@@ -1551,7 +1551,7 @@ pub extern "C" fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> isize 
 #[unsafe(no_mangle)]
 pub extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t, flags: c_int) -> c_int {
     // std::net::TcpListener::accept 走 accept4(SOCK_CLOEXEC);转发 BSD 号
-    let ret = unsafe { crate::impl_x86_64::syscall4(crate::forma_abi::SYS_ACCEPT as c_ulong, fd as u64, addr as u64, len as u64, flags as u64) };
+    let ret = unsafe { crate::impl_x86_64::syscall4(crate::abi::SYS_ACCEPT as c_ulong, fd as u64, addr as u64, len as u64, flags as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { ret as c_int }
 }
 // -- sendfile / splice --
@@ -1665,7 +1665,7 @@ pub extern "C" fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut c_
     // 内核 SYS_SCHED_GETAFFINITY(754):位码写 mask_ptr(0 = 不限 → 内核
     // 填 online_cpus 全位图)。返回复制的字节数(Linux 语义)。
     if mask.is_null() || cpusetsize < 8 { return posix_error(EINVAL); }
-    let r = unsafe { crate::impl_x86_64::syscall3(crate::forma_abi::SYS_SCHED_GETAFFINITY as c_ulong, pid as u64, cpusetsize as u64, mask as u64) };
+    let r = unsafe { crate::impl_x86_64::syscall3(crate::abi::SYS_SCHED_GETAFFINITY as c_ulong, pid as u64, cpusetsize as u64, mask as u64) };
     if r < 0 { return posix_error((-r) as c_int); }
     cpusetsize.min(8) as c_int
 }

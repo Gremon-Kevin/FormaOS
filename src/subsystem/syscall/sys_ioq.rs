@@ -111,7 +111,8 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
                         msg_type: ipc_port::msg_type::DATA,
                         data: buf[..n].to_vec(),
                         caps: alloc::vec::Vec::new(),
-                    };
+            band: 0,
+        };
                     ipc_port::port_enqueue(port_id, msg).is_ok()
                 })();
                 // 临时诊断：SEND 失败原因定位（正式版移除）。
@@ -143,7 +144,8 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
                         msg_type: ipc_port::msg_type::DATA,
                         data: alloc::vec::Vec::new(),
                         caps: alloc::vec::Vec::new(),
-                    };
+            band: 0,
+        };
                     ipc_port::port_enqueue(port_id, msg).is_ok()
                 }
             }
@@ -173,6 +175,7 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
             msg_type: ipc_port::msg_type::DATA,
             data: cqe.to_vec(),
             caps: alloc::vec::Vec::new(),
+            band: 0,
         };
         let _ = ipc_port::port_enqueue(completion_port, msg);
     }

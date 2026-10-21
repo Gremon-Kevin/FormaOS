@@ -46,6 +46,8 @@ pub fn tick() {
     if TICKS.load(Ordering::Relaxed) % 10 == 0 {
         crate::klog::drain();
     }
+    // 周期页表完整性审计(取证):每秒一轮,零锁零分配,详见 vmm_audit.rs。
+    crate::vmm::audit::timer_tick_audit();
 }
 
 /// Milliseconds since boot.
@@ -93,6 +95,19 @@ fn pit_latch() -> u16 {
     }
 }
 
+/// PIT mode-2 计数器到 0 即重装回 DIVISOR：latch 对 (p0>p1) 只是「采样
+/// 未跨重装点」的巧合。p0 落在周期尾段（剩余计数 < 等待窗 5000）时，
+/// 等待窗必然跨过重装点，p0−p1 在 u64 上环绕成 ~2^64 巨值 → 循环立即
+/// 退出 → freq = d_tsc×1193182/巨值 ≈ 0 → "out of range" → 1GHz 兜底。
+/// 命中率 = 5000/11931 ≈ 42% 每次启动，全系统睡眠/死线/单调钟失真。
+///
+/// 修法：恒等式 p1 ≡ p0 − elapsed (mod DIVISOR) → 真实经过计数 =
+/// (p0−p1) mod DIVISOR（窗口 < 一个周期 11931 counts ≈ 10ms，模值唯一
+/// 且随真实经过单调增长，不会假突破）。
+fn pit_elapsed_counts(p0: u64, p1: u64) -> u64 {
+    ((p0 as i32 - p1 as i32).rem_euclid(PIT_DIVISOR as i32)) as u64
+}
+
 /// 用 PIT 100Hz 模式的递减计数校准 TSC 频率：忙等计数差 ≥5000（≈42ms），
 /// freq = Δtsc × 1193182 / Δpit。必须在 AP 启动前、单核下调用。
 /// 校准失败/越界时降级到默认 1 GHz 估算并上报 err 模块。
@@ -102,7 +117,7 @@ pub fn calibrate_tsc() {
     let mut p1;
     loop {
         p1 = pit_latch() as u64;
-        if p0.wrapping_sub(p1) >= 5000 {
+        if pit_elapsed_counts(p0, p1) >= 5000 {
             break;
         }
         unsafe {
@@ -110,8 +125,13 @@ pub fn calibrate_tsc() {
         }
     }
     let t1 = rdtsc();
-    let d_pit = p0.wrapping_sub(p1);
+    let d_pit = pit_elapsed_counts(p0, p1);
     let d_tsc = t1.wrapping_sub(t0);
+    // 取证行:校准原始量。TCG 下 rdtsc 与 PIT 的推进率可能解耦
+    // (rdtsc 疑似按指令吞吐推进),d_pit 是真实时窗(≈4.2ms),freq 偏高
+    // 即坐实。0 频率分支也打一行。
+    crate::idt::serial_hex_line("[CLK] calib d_pit=", d_pit);
+    crate::idt::serial_hex_line("[CLK] calib d_tsc=", d_tsc);
     if d_pit == 0 || d_tsc == 0 {
         crate::err::degrade(
             crate::err::Code::ClkTscCalib,
@@ -143,20 +163,36 @@ pub fn tsc_freq_hz() -> u64 {
 
 /// 单调纳秒时间：TSC 校准后走 rdtsc；未校准（早期）回退 PIT tick 估算。
 /// 用作 hrtimer deadline、clock_gettime(CLOCK_MONOTONIC) 与 tickless 重臂。
+///
+/// 单调夹逼:TSC 频率是启动期估算(校准失败回退 1GHz),f==0 早期路径
+/// 与 TSC 域之间的切换可能产生回跳;定时器堆/sleep_until 全以本函数
+/// 的值为域,回跳会让已注册的 deadline "永不到期"(睡眠唤醒丢失)。
+/// 夹逼只许前进,回跳一律吞掉并返回历史最大值。
+static LAST_MONO_NS: AtomicU64 = AtomicU64::new(0);
+
 pub fn now_ns() -> u64 {
-    let f = TSC_FREQ.load(Ordering::Relaxed);
-    if f == 0 {
-        return ticks().saturating_mul(10_000_000);
+    let ns = {
+        let f = TSC_FREQ.load(Ordering::Relaxed);
+        if f == 0 {
+            ticks().saturating_mul(10_000_000)
+        } else {
+            let t = rdtsc();
+            // 纯 64 位换算（避免 __udivti3：内核无 128 位除法符号）：
+            //   ns = t*1e9/f = (t/f)*1e9 + (t%f)*1e9/f
+            // 余项用 (rem/1000)*1e9/(f/1000) 计算，中间值 ≤ f*1e6 < 1e16 不溢出，
+            // 舍入误差在纳秒级。
+            let sec_part = (t / f).saturating_mul(1_000_000_000);
+            let rem = t % f;
+            let rem_part = ((rem / 1000).saturating_mul(1_000_000_000)) / (f / 1000);
+            sec_part.saturating_add(rem_part)
+        }
+    };
+    let prev = LAST_MONO_NS.fetch_max(ns, Ordering::AcqRel);
+    if ns > prev {
+        ns
+    } else {
+        prev
     }
-    let t = rdtsc();
-    // 纯 64 位换算（避免 __udivti3：内核无 128 位除法符号）：
-    //   ns = t*1e9/f = (t/f)*1e9 + (t%f)*1e9/f
-    // 余项用 (rem/1000)*1e9/(f/1000) 计算，中间值 ≤ f*1e6 < 1e16 不溢出，
-    // 舍入误差在纳秒级。
-    let sec_part = (t / f).saturating_mul(1_000_000_000);
-    let rem = t % f;
-    let rem_part = ((rem / 1000).saturating_mul(1_000_000_000)) / (f / 1000);
-    sec_part.saturating_add(rem_part)
 }
 
 /// tick 计数死线 → 单调 ns 死线。定时器堆/sleep_until 统一 ns 单位

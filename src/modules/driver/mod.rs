@@ -217,7 +217,7 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
     drop(t);
     // Phase C：驱动注册广播到 namespace watch（ns_id=0，what 区分来源）。
     crate::ipc_namespace::ns_notify_driver(
-        forma_abi::ipc::NS_EV_REGISTER, class as u32, &name[..name.len().min(23)],
+        abi::ipc::NS_EV_REGISTER, class as u32, &name[..name.len().min(23)],
     );
     slot as i32
 }
@@ -240,7 +240,7 @@ pub fn driver_unregister(slot: usize) -> i32 {
     enqueue_locked(&mut t, 1, slot as u32, pid);
     drop(t);
     let (name, class) = gone;
-    crate::ipc_namespace::ns_notify_driver(forma_abi::ipc::NS_EV_UNREGISTER, class, &name);
+    crate::ipc_namespace::ns_notify_driver(abi::ipc::NS_EV_UNREGISTER, class, &name);
     0
 }
 
@@ -256,7 +256,7 @@ pub fn driver_set_state(slot: usize, state: DriverState) {
             let class = t.slots[slot].entry.class as u32;
             enqueue_locked(&mut t, 2, slot as u32, pid);
             drop(t);
-            crate::ipc_namespace::ns_notify_driver(forma_abi::ipc::NS_EV_SET_INFO, (state as u32) << 8 | class, &name);
+            crate::ipc_namespace::ns_notify_driver(abi::ipc::NS_EV_SET_INFO, (state as u32) << 8 | class, &name);
             return;
         }
     }

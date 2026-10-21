@@ -43,7 +43,7 @@ SECTIONS = [
 ]
 placed = set()
 out = []
-out.append('// FormaOS ABI crate（forma-abi）— syscall 编号唯一来源')
+out.append('// FormaOS ABI crate（abi）— syscall 编号唯一来源')
 out.append('//')
 out.append('// 编号分区原则：')
 out.append('//   1. 编号表按 Forma 自身子系统分块排布，不沿用外部内核的编号表；')

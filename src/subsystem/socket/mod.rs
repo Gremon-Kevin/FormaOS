@@ -346,7 +346,7 @@ pub fn udp_bind(slot: u32, a: NetAddr) -> Result<(), i32> {
     };
     bind_set_local(slot, a);
     if let Some(rec) = announce {
-        crate::virtio_net::req_ring_push(&rec);
+        crate::kmod::net_req_ring_push(&rec);
     }
     Ok(())
 }
@@ -411,7 +411,7 @@ pub fn udp_send(src_slot: u32, dst: NetAddr, payload: &[u8]) -> Result<(), i32> 
     rec.extend_from_slice(&addr_internal(&dst));
     rec.extend_from_slice(&addr_internal(&src));
     rec.extend_from_slice(payload);
-    if crate::virtio_net::req_ring_push(&rec) {
+    if crate::kmod::net_req_ring_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -438,7 +438,7 @@ pub fn tcp_connect_req(slot: u32, dst: NetAddr) -> Result<(), i32> {
     rec.extend_from_slice(&3u32.to_le_bytes());
     rec.extend_from_slice(&slot.to_le_bytes());
     rec.extend_from_slice(&addr_internal(&dst));
-    if crate::virtio_net::req_ring_push(&rec) {
+    if crate::kmod::net_req_ring_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -455,7 +455,7 @@ pub fn tcp_send_req(slot: u32, payload: &[u8]) -> Result<(), i32> {
         rec.extend_from_slice(&4u32.to_le_bytes());
         rec.extend_from_slice(&conn.to_le_bytes());
         rec.extend_from_slice(chunk);
-        if !crate::virtio_net::req_ring_push(&rec) {
+        if !crate::kmod::net_req_ring_push(&rec) {
             return Err(crate::syscall::EAGAIN); // req 环满:netstack 未跟上
         }
     }
@@ -469,7 +469,7 @@ pub fn tcp_listen_req(slot: u32, port: u16, backlog: u16) -> Result<(), i32> {
     rec.extend_from_slice(&slot.to_le_bytes());
     rec.extend_from_slice(&port.to_le_bytes());
     rec.extend_from_slice(&backlog.to_le_bytes());
-    if crate::virtio_net::req_ring_push(&rec) {
+    if crate::kmod::net_req_ring_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -481,7 +481,7 @@ pub fn tcp_close_req(slot: u32) {
     let mut rec = Vec::with_capacity(8);
     rec.extend_from_slice(&9u32.to_le_bytes());
     rec.extend_from_slice(&socket_conn_id(slot).to_le_bytes());
-    crate::virtio_net::req_ring_push(&rec);
+    crate::kmod::net_req_ring_push(&rec);
 }
 
 pub fn socket_conn_id(slot: u32) -> u32 {

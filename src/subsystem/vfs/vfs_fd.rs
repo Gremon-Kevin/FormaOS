@@ -338,3 +338,53 @@ pub(super) fn set_offset(fdno: usize, off: u64) -> Result<(), Errno> {
     f.offset = off;
     Ok(())
 }
+
+/// 写事务后刷新同路径 fd 缓存的 node id（P8 撕裂读根修配套）。
+///
+/// redoxfs 是 CoW 事务文件系统：write/truncate/unlink/rename 落盘后
+/// 旧节点块可能被释放并转作他用。fd 在 open 时缓存的 node id
+/// （TreePtr 块号）若不刷新，后续 read 快路径会拿陈旧块号按节点读——
+/// 轻则解析失败回退路径读，重则撞上已复用块把无关数据当文件内容
+/// （init 写与 exec 流式读并发时的间歇错误数据风暴）。写路径在成功
+/// 落盘后调用本函数：同路径 fd 的 node id 重解析到当前代节点；
+/// unlink 后路径解析失败得 0，read 自动回退路径读并正确返回 ENOENT。
+pub fn refresh_nodes_for_path(path: &str) {
+    let backend = FsBackend::for_path(path);
+    if backend != FsBackend::Redox {
+        return; // node-id 快路径仅 RedoxFS 提供（其他后端缓存值恒 0）
+    }
+    // 先解析后拿表锁：resolve 是完整盘上路径走查，勿持 FDS 锁做 I/O。
+    let fresh = backend.resolve_node_id(path);
+    let mut table = FDS.lock();
+    for f in table.iter_mut() {
+        if f.used && f.backend == FsBackend::Redox && f.path_str() == path {
+            f.node_id = fresh;
+        }
+    }
+}
+
+/// rename 后把持旧路径的 fd 迁移到新路径（vfs_dir::rename 专用）。
+///
+/// redoxfs 的 rename_node 只改父目录条目名，内容节点块 id 不变——
+/// 持旧路径 fd 的 node_id 依然有效。此前 rename 走 refresh_nodes_
+/// for_path(旧路径)：旧路径已解析不到 → node_id 被刷成 0，此后
+/// 路径读也 ENOENT——rename 前打开的 fd 被错误杀死（POSIX 要求
+/// fd 跟随文件）。这里改写 path、保留 node_id 恢复语义。
+/// 覆盖 rename（新路径原有文件）的旧目标 fd 不归本函数管：它们
+/// 由 rename 后的 refresh_nodes_for_path(新路径) 刷到覆盖者的
+/// 节点（无 open 文件保活架构下的既有取舍，撕裂读防线优先）。
+pub fn migrate_paths_for_rename(old: &str, new: &str) {
+    let new_bytes = new.as_bytes();
+    if new_bytes.len() > MAX_PATH {
+        return;
+    }
+    let mut table = FDS.lock();
+    for f in table.iter_mut() {
+        if f.used && f.backend == FsBackend::Redox && f.path_str() == old {
+            f.path = [0u8; MAX_PATH];
+            f.path[..new_bytes.len()].copy_from_slice(new_bytes);
+            f.pathlen = new_bytes.len() as u16;
+            // node_id 不动：内容节点未换，快路径继续有效。
+        }
+    }
+}

@@ -22,7 +22,8 @@ extern "C" {
     pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     pub fn chdir(path: *const c_char) -> c_int;
     pub fn exit(status: c_int) -> !;
-    pub fn poweroff() -> !;
+    // poweroff 为 FormaOS 私有扩展，2026-10-21 声明层去重：仅保留
+    // libsystem-sys(libsystem::api) 一处声明。
     pub fn setuid(uid: uid_t) -> c_int;
     pub fn setgid(gid: gid_t) -> c_int;
     pub fn setsid() -> pid_t;

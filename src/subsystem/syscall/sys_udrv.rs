@@ -29,8 +29,8 @@ pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
     // 先登记等待者再 pop(压掉 pop-fail/push 的竞态窗口);虚假唤醒无害
     let pid = crate::sched::current_pid();
     let tid = crate::sched::current_tid();
-    crate::xhci::hid_waiter_register(pid, tid);
-    if crate::xhci::hid_report_pop(&mut kind, &mut buf) {
+    crate::kmod::hid_waiter_register(pid, tid);
+    if crate::kmod::hid_report_pop(&mut kind, &mut buf) {
         if copy_to_user(kind_ptr, &kind.to_le_bytes()).is_err() {
             return EFAULT;
         }
@@ -50,7 +50,10 @@ pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
                 t.sleep_until = dl_ns;
                 t.state = crate::process::ThreadState::Blocked;
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口。
-                // 无条件标记(容忍队列残留项,出队自愈)
+                // 先 cancel 再 add:hid_waiter_wake 的 IRQ 路径 cancel_for_try
+                // 拿不到锁时残留条目会随重臂累积(虚假唤醒 + 堆无界增长),
+                // 此处进程上下文拿完整锁清场,保证 ≤1 条活条目。
+                crate::timer::cancel_for(pid, tid);
                 crate::timer::add(dl_ns, pid, tid);
             }
         }
@@ -69,7 +72,20 @@ pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
     if root_guard() != 0 {
         return EPERM;
     }
+    // kind 1/2(键盘 scancode/鼠标 8B 报表)≤8;kind 3(UTF-8 注入)≤64。
     const MAX: usize = 8;
+    const MAX_UTF8: usize = 64;
+    if kind == 3 {
+        if len == 0 || len > MAX_UTF8 as u64 {
+            return EINVAL;
+        }
+        let mut buf = [0u8; MAX_UTF8];
+        if copy_from_user(ptr, &mut buf[..len as usize]).is_err() {
+            return EFAULT;
+        }
+        crate::driver::kbdout::feed_utf8(&buf[..len as usize]);
+        return 0;
+    }
     if len == 0 || len > MAX as u64 {
         return EINVAL;
     }

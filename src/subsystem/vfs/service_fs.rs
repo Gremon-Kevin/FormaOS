@@ -22,12 +22,12 @@ use crate::sync::SpinLock;
 use crate::vfs::Errno;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-pub use forma_abi::ipc::{SVC_DEV, SVC_SYS, SVC_CTL, SVC_CHANNELS};
-pub use forma_abi::ipc::SvcStat;
-pub use forma_abi::ipc::{OP_EXISTS, OP_STAT, OP_READ, OP_READDIR, OP_IS_DIR, OP_OPEN, OP_WRITE};
-pub use forma_abi::ipc::RSP_DATA_MAX;
+pub use abi::ipc::{SVC_DEV, SVC_SYS, SVC_CTL, SVC_CHANNELS};
+pub use abi::ipc::SvcStat;
+pub use abi::ipc::{OP_EXISTS, OP_STAT, OP_READ, OP_READDIR, OP_IS_DIR, OP_OPEN, OP_WRITE};
+pub use abi::ipc::RSP_DATA_MAX;
 
-use forma_abi::ipc::{
+use abi::ipc::{
     RecordHeader, SvcReqBody, SvcRspBody,
     REC_MAGIC, REC_FLAG_REPLY, REC_HDR_SIZE, PATH_LEN,
 };
@@ -72,8 +72,8 @@ fn reply_port(which: usize) -> u32 {
 /// 查找前剥掉。
 fn service_port(which: usize) -> Option<u32> {
     let name: &[u8] = match which {
-        0 => forma_abi::ipc::SVC_NS_DEV,
-        1 => forma_abi::ipc::SVC_NS_SYS,
+        0 => abi::ipc::SVC_NS_DEV,
+        1 => abi::ipc::SVC_NS_SYS,
         _ => return None,
     };
     let bare = if name.last() == Some(&0) { &name[..name.len() - 1] } else { name };
@@ -170,7 +170,7 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
 }
 
 fn build_request(op: u8, path: &[u8], offset: u64, resp_max: u16, corr: u64, reply: u32) -> crate::ipc_port::PortMessage {
-    let mut frame = [0u8; forma_abi::ipc::SVC_REQ_FRAME];
+    let mut frame = [0u8; abi::ipc::SVC_REQ_FRAME];
     let hdr = RecordHeader {
         magic: REC_MAGIC,
         flags: REC_FLAG_REPLY,

@@ -12,20 +12,7 @@
 //   任何持锁路径都可写，永不反向依赖其它锁）。
 //   SMP 阶段 4 需改为 per-CPU buffer 或 irq-safe 锁。
 
-use core::cell::UnsafeCell;
-
-/// Unsafe-cell 静态包装：单核下由「关中断」保证访问原子，
-/// 不引入锁序。unsafe impl Sync 由本模块的访问纪律（cli/恢复）背书。
-struct SyncCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for SyncCell<T> {}
-impl<T> SyncCell<T> {
-    const fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
-    }
-    fn get(&self) -> *mut T {
-        self.0.get()
-    }
-}
+use crate::irqsave::{restore, save_cli, SyncCell};
 
 // 日志级别（与 Linux printk 级别对齐，数值越小越严重）
 pub const LOG_EMERG: u8 = 0;
@@ -102,30 +89,14 @@ impl LogRing {
 
 static RING: SyncCell<LogRing> = SyncCell::new(LogRing::new());
 
-#[inline]
-fn irq_save_cli() -> u64 {
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    flags
-}
-
-#[inline]
-fn irq_restore(flags: u64) {
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
-}
-
 /// 写一条内核日志：进环形缓冲（调用方自行负责是否镜像到串口）。
 /// 可在任何上下文调用（中断、持锁、启动早期），无堆分配。
 pub fn log(level: u8, msg: &str) {
-    let flags = irq_save_cli();
+    let flags = save_cli();
     unsafe {
         (*RING.get()).push(level, msg);
     }
-    irq_restore(flags);
+    restore(flags);
 }
 
 fn push_dec(buf: &mut [u8], start: usize, mut v: u64) -> usize {
@@ -164,7 +135,7 @@ fn level_char(level: u8) -> u8 {
 /// 行格式：`[<seq>] <level-char> <ticks> <text>\n`
 /// 返回写入字节数。调用方持不持锁均可（内部关中断，无锁序依赖）。
 pub fn read_all(out: &mut [u8]) -> usize {
-    let flags = irq_save_cli();
+    let flags = save_cli();
     let written = unsafe {
         let ring = &*RING.get();
         let mut w = 0usize;
@@ -205,7 +176,7 @@ pub fn read_all(out: &mut [u8]) -> usize {
             w
         }
     };
-    irq_restore(flags);
+    restore(flags);
     written
 }
 

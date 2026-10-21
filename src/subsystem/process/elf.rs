@@ -88,12 +88,60 @@ pub enum ElfError {
     ReadError,
 }
 
+// P8 撕裂读根修（elf.rs 侧）：exec 的 128KB 流式读此前每个块都重新做
+// 完整路径解析——init 的写事务与 exec 并发时，相邻块可能解析到不同代
+// 的树（torn read：seek EBADF / digest mismatch / 短读，见 init main.rs
+// 注释）。改为把「路径 → node id」解析一次并记忆：同一次 exec 的所有
+// 块全部按同一节点读，跨文件树抖动不再影响本文件（文件自身未被写时
+// 其节点块在 redoxfs CoW 事务间稳定）。失效时机：
+//   ① read_at_node_id 失败（本文件被写替换）→ 清记忆重解析；
+//   ② invalidate_shared_pages（write/truncate/unlink/rename 落盘）→ 清记忆。
+struct FsNodeMemo {
+    node: u64,
+    len: u16,
+    path: [u8; vfs::MAX_PATH],
+}
+static NODE_MEMO: SpinLock<FsNodeMemo> = SpinLock::new(FsNodeMemo {
+    node: 0,
+    len: 0,
+    path: [0u8; vfs::MAX_PATH],
+});
+
 fn fs_read_at(path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, ElfError> {
-    let r = match FsBackend::for_path(path).read_at(path, offset, buf) {
+    let backend = FsBackend::for_path(path);
+    // 1) 记忆命中：同路径且 node id 仍可读 → 免解析直读。
+    {
+        let memo = NODE_MEMO.lock();
+        if memo.node != 0
+            && memo.len as usize == path.len()
+            && &memo.path[..memo.len as usize] == path.as_bytes()
+        {
+            let node = memo.node;
+            drop(memo);
+            if let Ok(n) = backend.read_at_node_id(node, offset, buf) {
+                return Ok(n);
+            }
+            // 陈旧节点（本文件被写事务替换）→ 清记忆，走重解析。
+            NODE_MEMO.lock().node = 0;
+        }
+    }
+    // 2) 解析一次：node id 有效则按节点读并记忆（非 RedoxFS 解析为 0，跳过）。
+    let node = backend.resolve_node_id(path);
+    if node != 0 {
+        if let Ok(n) = backend.read_at_node_id(node, offset, buf) {
+            let len = path.len().min(vfs::MAX_PATH);
+            let mut memo = NODE_MEMO.lock();
+            memo.node = node;
+            memo.len = len as u16;
+            memo.path[..len].copy_from_slice(&path.as_bytes()[..len]);
+            return Ok(n);
+        }
+    }
+    // 3) 路径读兜底（service 后端 / 节点读失败）。
+    match backend.read_at(path, offset, buf) {
         Ok(n) => Ok(n),
         Err(_) => Err(ElfError::ReadError),
-    };
-    r
+    }
 }
 
 fn fs_stat(path: &str) -> Result<crate::vfs::Stat, ElfError> {
@@ -155,6 +203,9 @@ static SHARED_ELF_PAGES: SpinLock<Vec<SharedElfPage>> = SpinLock::new(Vec::new()
 /// processes retain their mapping references, while future loads create pages
 /// from the new file contents.
 pub fn invalidate_shared_pages(path: &str) {
+    // 节点记忆一并失效：本文件已变更，fs_read_at 记忆的 node id 指向
+    // 旧代节点块（CoW 后可能已复用）。
+    NODE_MEMO.lock().node = 0;
     let hash = path_hash(path);
     let mut cache = SHARED_ELF_PAGES.lock();
     let mut index = 0usize;

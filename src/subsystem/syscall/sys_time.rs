@@ -114,6 +114,11 @@ pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
         };
         thread.sleep_until = deadline;
         thread.state = process::ThreadState::Blocked;
+        // 先撤销同线程全部残留条目再重臂:IRQ 路径的 cancel_for_try 拿不到
+        // 锁时会延迟到 sched 冲刷环,期间线程被虚假唤醒/重睡会双份入堆
+        // (1ms 轮询线程 = 每秒上千条陈旧条目,虚假唤醒 + 堆无界增长)。
+        // cancel_for 用完整锁(进程上下文,锁序 2->3 合法),保证 ≤1 条活条目。
+        crate::timer::cancel_for(pid, tid);
         crate::timer::add(deadline, pid, tid);
         // 定时器堆（level 3）在进程表锁（level 2）内注册：锁 ?2?? 合法 ?        // 同锁内完成可避免「sleep_until 已置但堆无条目」的丢失唤醒窗口 ?
     }

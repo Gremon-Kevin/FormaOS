@@ -49,7 +49,7 @@ pub(crate) fn expand_vars(src: &[u8], dst: &mut [u8]) -> usize {
                 key[..kn].copy_from_slice(&name[..kn]);
                 key[kn] = 0;
                 let mut val = [0u8; 256];
-                let vn = unsafe { libsystem::forma_api::forma_getenv(key.as_ptr() as *const libc::c_char, val.as_mut_ptr() as *mut libc::c_char, val.len()) };
+                let vn = unsafe { libsystem::api::getenv_raw(key.as_ptr() as *const libc::c_char, val.as_mut_ptr() as *mut libc::c_char, val.len()) };
                 if vn > 0 {
                     let vn = (vn as usize).min(val.len());
                     let cp = vn.min(dst.len().saturating_sub(o));

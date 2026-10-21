@@ -22,7 +22,10 @@ opt-level = "s"
 lto = true
 
 [dependencies]
-forma-abi = { path = "abi" }
+abi = { path = "abi" }
+# console 协议核心(UTF-8 增量解码 + ANSI/CSI 状态机):内核 vga.rs 与
+# 用户态 libsystem fbconsole.rs 同一份实现,字节流端口语义零漂移。
+concore = { path = "concore" }
 redoxfs = { path = "redoxfs-0.9.1-fixed", default-features = false, features = ["log"] }
 redox_syscall = { version = "0.9.0", default-features = false }
 chacha20 = { version = "0.10.1", default-features = false, features = ["cipher"] }

@@ -14,6 +14,7 @@
 // 下会误判轻负载服务，且 killing sysmgr 曾触发 pty alloc -16 重启风暴。
 
 use libc;
+use libsystem::util::{now_ms, put_str, put_u64};
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -73,26 +74,7 @@ fn load_environment() {
     load_environment_file(b"/Config/system/environment.conf\0");
 }
 
-// ===== 输出（直写，不经 std 缓冲） =====
-
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
-fn put_u64(v: u64) {
-    if v == 0 {
-        put_str("0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut n = v;
-    let mut i = 19;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-    }
-    let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
-}
+// ===== 输出（直写，不经 std 缓冲；统一来自 libsystem::util） =====
 
 fn dump_boot_log() {
     let path = b"/State/boot.log\0";
@@ -103,21 +85,26 @@ fn dump_boot_log() {
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.resize(64 * 1024, 0);
     loop {
-        let n = unsafe { libsystem::forma_api::forma_boot_log_dump(buf.as_mut_ptr(), buf.len()) };
+        let n = unsafe { libsystem::api::boot_log_dump(buf.as_mut_ptr(), buf.len()) };
         if n <= 0 { break; }
-        let w = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, n as usize) };
-        if w <= 0 { break; }
+        // write 受内核单段上限约束(旧 4K/现 32K)会短写——此前不重试,
+        // boot.log 被静默截断到单段长度。批内循环写满为止。
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = unsafe { libc::write(fd, buf[off..].as_ptr() as *const libc::c_void, n as usize - off) };
+            if w <= 0 { break; }
+            off += w as usize;
+        }
+        if off == 0 { break; }
         if (n as usize) < buf.len() { break; }
     }
     unsafe { libc::close(fd); }
     put_str("[init] boot.log dumped\n");
 }
 
-// 控制台写闸走 libSystem 导出的 forma_system_write 封装;
+// 控制台写闸走 libSystem 绑定层声明的 system_write 封装(原手抄
+// forma_system_write 双胞胎已删,2026-10-21 符号统一);
 // 程序禁止裸 syscall(用户约束,verify 强制)。
-unsafe extern "C" {
-    fn forma_system_write(onoff: libc::c_int) -> libc::c_int;
-}
 
 /// 首启镜像权限自修复。Windows 宿主打包（redoxfs-ar）无法表达执行位与
 /// 属主：所有文件落盘为 0644、uid/gid 全 0。这里以 root + /System 维护
@@ -143,7 +130,7 @@ fn fixup_image_permissions() {
         let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
     };
     // /System 写保护需要显式维护令牌。
-    unsafe { forma_system_write(1) };
+    unsafe { libsystem::api::system_write(1) };
 
     // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
     // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
@@ -169,7 +156,7 @@ fn fixup_image_permissions() {
         }
     }
     // 库与配置：0644。账号敏感文件（shadow/gshadow）例外走 0400。
-    for dir in ["/System/lib", "/System/etc", "/Config/system", "/Config/accounts"] {
+    for dir in ["/System/lib", "/Config/system", "/Config/accounts"] {
         chmod(dir, 0o755);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -206,7 +193,7 @@ fn fixup_image_permissions() {
     // 临时目录保持全员可写（sticky）。
     chmod("/State/temp", 0o1777);
 
-    unsafe { forma_system_write(0) };
+    unsafe { libsystem::api::system_write(0) };
     // 全部通过才落标记;中途失败(进程崩溃)下次启动会重跑。
     // fsync:硬复位/QEMU kill 后盘上状态必须推进到标记点,否则标记丢失
     // 只会导致重复 fixup(幂等,无害,但每次首启都要付 5s 全量代价)。
@@ -383,31 +370,53 @@ fn crypt_sha512(pass: &str) -> Option<String> {
     Some(hash)
 }
 
-/// 启动遥测:CLOCK_MONOTONIC 毫秒(内核全局时钟,跨进程可比)。
-fn now_ms() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut libc::timespec) };
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
-}
+/// 启动遥测:CLOCK_MONOTONIC 毫秒(内核全局时钟,跨进程可比)——
+/// 统一来自 libsystem::util::now_ms。
 
 /// 阶段一(快速):仅保证 /System/bin 可执行。打包器在 Windows 上把文件
 /// 一律写成 0644,服务 exec 的 x 位是 sysmgr/devmgr/... 的前置条件。
-/// 条目少(~15),无条件 chmod,不做逐文件 stat(省一半事务)。
-fn stage1_chmod_system_bin() {
+/// 条目逐项 stat 门控:chmod 是完整同步写事务(节点 CoW 链,毫秒级),
+/// stat 只是只读查找——已修复过的启动全走 stat 短路,零写事务
+/// (此前无条件 chmod,每次启动都付 ~15-20 个写事务)。
+/// 返回 (stat 次数, 实际 chmod 次数)——启动归因:chmod>0 说明镜像
+/// 元数据未烘焙到位(permfix 清单漏项/redoxfs-ar 未应用),每次启动
+/// 都在付同步写事务;chmod==0 时本阶段纯 stat 成本。
+fn stage1_chmod_system_bin() -> (u32, u32) {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions("/System/bin", PermissionsExt::from_mode(0o755));
+    // 探测门:permfix 清单烘焙生效时 /System/bin/init 落盘即带执行位
+    // ——单次 stat 命中即跳过整个目录扫描(2026-10-16 实测 21 次冷
+    // stat ≈ 712ms;manifest 生效时 chmod=0,扫描纯浪费)。
+    if let Ok(md) = std::fs::metadata("/System/bin/init") {
+        if md.permissions().mode() & 0o111 == 0o111 {
+            return (1, 0);
+        }
+    }
+    let mut stats = 0u32;
+    let mut chmods = 0u32;
+    let chmod = |path: &str, mode: u32, stats: &mut u32, chmods: &mut u32| {
+        *stats += 1;
+        if let Ok(md) = std::fs::metadata(path) {
+            if md.permissions().mode() & 0o7777 == mode {
+                return;
+            }
+        }
+        *chmods += 1;
+        let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
+    };
+    chmod("/System/bin", 0o755, &mut stats, &mut chmods);
     if let Ok(entries) = std::fs::read_dir("/System/bin") {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy().into_owned();
             let mode = if matches!(name.as_str(), "sudo" | "su") { 0o4755 } else { 0o755 };
-            let _ = std::fs::set_permissions(entry.path(), PermissionsExt::from_mode(mode));
+            chmod(&entry.path().to_string_lossy(), mode, &mut stats, &mut chmods);
         }
     }
+    (stats, chmods)
 }
 
 /// boot 就绪标记:全量 fixup + 口令迁移完成后写入。login 经
-/// services.conf 的 `after /State/.bootready` 声明依赖;sysmgr 只认
+/// service.conf 的 `after /State/.bootready` 声明依赖;sysmgr 只认
 /// `after` 机制本身,不知道本标记含义(解耦:依赖声明在配置,不在代码)。
 fn write_bootready() {
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -432,12 +441,16 @@ fn main() {
     put_str("ms (t=");
     put_u64(now_ms());
     put_str(")\n");
-    stage1_chmod_system_bin();
+    let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
     put_str("[init] timing: stage1 +");
     put_u64(now_ms() - t0);
     put_str("ms (t=");
     put_u64(now_ms());
-    put_str(")\n");
+    put_str(") stat=");
+    put_u64(st1_stats as u64);
+    put_str(" chmod=");
+    put_u64(st1_chmods as u64);
+    put_str("\n");
 
     // init 的全部文件系统写(fixup/迁移/boot.log/就绪标记)必须在任何
     // 服务存在之前完成:服务的 exec 流式读盘与 init 写并发时,内核读

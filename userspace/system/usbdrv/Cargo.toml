@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
-forma-abi = { path = "../../../abi" }
+abi = { path = "../../../abi" }
 
 [profile.release]
 opt-level = "s"

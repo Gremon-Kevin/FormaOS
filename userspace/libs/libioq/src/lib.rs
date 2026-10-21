@@ -2,7 +2,8 @@
 //!
 //! 模型:批量控制操作(cookie 关联)+ 完成事件以 CQE 消息发回
 //! completion_port(端口 = 统一等待/唤醒原语)。数据面走 SHM 无锁环
-//! (libdsm),IOQ 只碰控制与门铃。零依赖 no_std,可进服务与内核侧。
+//! (libdsm),IOQ 只碰控制与门铃。no_std;ioq_submit 声明走 libsystem-sys
+//! 声明层(2026-10-21 起不手抄 extern)。
 #![no_std]
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -52,9 +53,8 @@ impl IoqOp {
     }
 }
 
-unsafe extern "C" {
-    fn forma_ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64;
-}
+// ioq_submit 走 libsystem-sys 声明层(单一符号源)。
+use libsystem::api::ioq_submit;
 
 /// 批量提交。cqe_port_fd = 完成端口 fd(0 = 不要 CQE)。
 /// 返回实际成功数(负数 = 内核 errno)。
@@ -62,7 +62,7 @@ pub fn submit(ops: &mut [IoqOp], cqe_port_fd: u32) -> i64 {
     if ops.is_empty() || ops.len() > MAX_BATCH {
         return -22; // EINVAL
     }
-    unsafe { forma_ioq_submit(ops.as_ptr() as u64, ops.len() as u32, cqe_port_fd) }
+    unsafe { ioq_submit(ops.as_ptr() as u64, ops.len() as u32, cqe_port_fd) }
 }
 
 /// CQE(16 字节,内核端口消息负载)。

@@ -358,14 +358,10 @@ static PAGE_TABLE_LOCKS: [SpinLock<()>; PAGE_TABLE_STRIPES] =
 pub fn with_user_page_tables<R>(f: impl FnOnce() -> R) -> R {
     let stripe = (crate::sched::current_pid() as usize) % PAGE_TABLE_STRIPES;
     let _guard = PAGE_TABLE_LOCKS[stripe].lock();
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
+    // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
+    let flags = crate::irqsave::save_cli();
     let result = f();
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
+    crate::irqsave::restore(flags);
     result
 }
 
@@ -384,12 +380,7 @@ pub(super) unsafe fn under_kern_pd<R>(f: impl FnOnce() -> R) -> R {
     // Keep all values in compiler-selected registers.  Fixed callee-saved
     // registers are unsafe here: `f` is an ordinary Rust call and LLVM is
     // entitled to use those registers for its own saved state.
-    let flags: u64;
-    core::arch::asm!(
-        "pushfq", "pop {}",
-        "cli",
-        out(reg) flags,
-    );
+    let flags = crate::irqsave::save_cli();
     let saved: u64;
     core::arch::asm!("mov {}, cr3", out(reg) saved, options(nomem, nostack, preserves_flags));
     let kpml4 = (&raw const KERN_PML4) as u64;
@@ -419,7 +410,7 @@ pub(super) unsafe fn under_kern_pd<R>(f: impl FnOnce() -> R) -> R {
         in(reg) restore,
         options(nostack),
     );
-    core::arch::asm!("push {}", "popfq", in(reg) flags);
+    crate::irqsave::restore(flags);
     result
 }
 
@@ -445,13 +436,15 @@ mod user;
 mod lz4;
 #[path = "swap.rs"]
 mod swap;
+#[path = "vmm_audit.rs"]
+pub mod audit;
 
 pub use access::{
     is_user_page_mapped, leaf_pte_ptr, read_user, translate, user_page_entries, write_user,
 };
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
-    init, init_pat, map_phys_pages, map_physical_range, premap_high_map,
+    init, init_pat, map_kernel_aperture, map_phys_pages, map_physical_range, premap_high_map,
     switch_kernel_pd, switch_pd,
 };
 pub use user::{
@@ -698,7 +691,10 @@ pub fn anon_shm_pages(shm: u64) -> u64 {
 
 
 pub fn anon_shm_frame_lookup(shm: u64, page: u64) -> Option<PhysAddr> {
-/// 查匿名共享帧：命中且 refcount>0 返回帧（调用方 inc_refcount）；refcount=0 的 stale 项视为 miss 返回 None。
+/// 查匿名共享帧：命中返回帧（调用方 inc_refcount 记 PTE 引用）。
+/// 条目自 insert 起持有租约引用(见 anon_shm_frame_insert),in_use 条目
+/// 的帧 refcount 恒 ≥1;若读到 refcount=0 说明租约被别处误 dec——按
+/// miss 处理(重新分配新帧),绝不把可能易主的帧映射进用户空间。
     if shm == 0 {
         return None;
     }
@@ -716,6 +712,14 @@ pub fn anon_shm_frame_lookup(shm: u64, page: u64) -> Option<PhysAddr> {
 /// 容量改为 Vec 扩容(见上)。
 /// 返回 Ok(())=frame 已登记;Err(existing)=已有有效条目,调用方应改用
 /// existing 并处置自己的新帧。
+///
+/// 租约引用(2026-10-10 真凶修复):条目登记即 inc 一份租约,条目在
+/// cache 期间帧绝不进自由链。此前条目不持引用——最后一张 PTE 拆除
+/// (munmap/exec/exit)就把帧还给 PMM,缓存里留下悬垂帧值;帧被改发给
+/// 新属主(页表页/正文页,refs≥1)后,同 id 的 lazy fault 以
+/// "refcount>0"复活命中,把活帧映射进窗口缓冲——fbconsole 渲染直接
+/// 写穿 shell 自己的页表/正文(PD 槽变字形数据、正文页被清零、字形基
+/// 指针被抹 NULL → cr2=3 崩溃;全程零 PMM 探针)。
 pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> Result<(), PhysAddr> {
     if shm == 0 || frame == 0 {
         return Ok(());
@@ -727,8 +731,10 @@ pub fn anon_shm_frame_insert(shm: u64, page: u64, frame: PhysAddr) -> Result<(),
     // 空位或 stale 项(同 key 且 refcount=0,帧已释放,条目可复用)。
     if let Some(slot) = cache.iter_mut().find(|e| !e.in_use || (e.shm == shm && e.page == page)) {
         *slot = AnonShmEntry { shm, page, frame, in_use: true };
+        crate::pmm::inc_refcount(frame); // 租约
         return Ok(());
     }
     cache.push(AnonShmEntry { shm, page, frame, in_use: true });
+    crate::pmm::inc_refcount(frame); // 租约
     Ok(())
 }

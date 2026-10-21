@@ -51,9 +51,10 @@ pub fn feed(sc: u8) {
     let mut n = 0usize;
     use crate::keyboard::KeyEvent;
     match ev {
-        KeyEvent::Char(ch) => {
-            out[0] = ch;
-            n = 1;
+        KeyEvent::Char(seq) => {
+            let len = seq.len().min(out.len());
+            out[..len].copy_from_slice(&seq[..len]);
+            n = len;
         }
         KeyEvent::Escape => {
             out[0] = 0x1b;
@@ -105,6 +106,21 @@ pub fn feed(sc: u8) {
         emit_bytes(frame, &out[..n]);
         crate::syscall::wake_stdin_readers();
     }
+}
+
+/// UTF-8 字节流直接入环:IME 服务/自动化注入用,绕过 scancode 解码。
+/// 与 feed() 同语义(写 kbdout 环 + 唤醒 stdin 读端),仅数据来源不同。
+/// len 上限 64 字节(一次 IME commit 的合理上界;环 2048B 天然背压)。
+pub fn feed_utf8(data: &[u8]) {
+    let frame = *KBD_FRAME.lock();
+    if frame == 0 {
+        return;
+    }
+    if data.is_empty() || data.len() > 64 {
+        return;
+    }
+    emit_bytes(frame, data);
+    crate::syscall::wake_stdin_readers();
 }
 
 /// boot 时创建 "kbdout" 共享环(tty 按名 lookup+attach,与旧协议一致)。

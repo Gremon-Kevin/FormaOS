@@ -1,26 +1,24 @@
 //! User page-directory lifecycle and anonymous mappings.
 
 use super::*;
-use crate::pmm::{alloc_frame_below, alloc_user_frame, free_frame};
-
-const PAGE_TABLE_LIMIT: u64 = 0x4000_0000;
+use crate::pmm::{alloc_user_frame, free_frame};
 
 pub fn create_user_pd() -> Option<UserPageDir> {
-    let pml4_phys = alloc_frame_below(PAGE_TABLE_LIMIT)?;
+    let pml4_phys = crate::pmm::alloc_table_frame()?;
     let created = unsafe {
         under_kern_pd(|| {
             let pml4 = phys_win(pml4_phys) as *mut u64;
             for i in 0..512 {
                 *pml4.add(i) = 0;
             }
-            let pdpt_phys = match alloc_frame_below(PAGE_TABLE_LIMIT) {
+            let pdpt_phys = match crate::pmm::alloc_table_frame() {
                 Some(frame) => frame,
                 None => return None,
             };
-            let pd_phys = match alloc_frame_below(PAGE_TABLE_LIMIT) {
+            let pd_phys = match crate::pmm::alloc_table_frame() {
                 Some(frame) => frame,
                 None => {
-                    free_frame(pdpt_phys);
+                    crate::pmm::free_table_frame(pdpt_phys);
                     return None;
                 }
             };
@@ -35,7 +33,13 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             }
             *pdpt.add(0) = pd_phys as u64 | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
             // P6: 用户 PDPT[3] = 内核 MMIO 区（LAPIC 0xFEE0_0000 等，见 create_user_pd）。直接共享、不克隆：否则会把 LAPIC PTE 递归克隆成 PTE_USER（用户可写 LAPIC，安全式派），且对 0xFEE00000 帧不计 refcount。
-*pdpt.add(3) = (&raw const MMIO_PD) as u64 | PTE_WRITABLE | PTE_PRESENT;
+            // PTE_KSHARED 必须置位：free_subtree 以此识别"内核嫁接的共享
+            // 表"并跳过。漏标曾使每次用户进程退出把内核静态 MMIO_PD 表页
+            // 归还 PMM 自由链，随后被下一次 exec 复用为用户数据/页表页，
+            // 又被 map_mmio_2m/persistent 写回踩烂 → 第二次 cjkout exec 启动
+            // 期 libsystem 代码页损坏、近 NULL 读 SIGSEGV、teardown 再沿
+            // 垃圾条目 RSVD #PF 整机 panic（2026-10-10 确定性崩溃取证）。
+            *pdpt.add(3) = (&raw const MMIO_PD) as u64 | PTE_KSHARED | PTE_WRITABLE | PTE_PRESENT;
             *pml4.add(0) = pdpt_phys as u64 | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
             let kern_pml4 = (&raw const KERN_PML4.0) as *const u64;
             for hi in 256..512 {
@@ -49,7 +53,7 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() })
         }
         None => {
-            free_frame(pml4_phys);
+            crate::pmm::free_table_frame(pml4_phys);
             None
         }
     }
@@ -69,7 +73,7 @@ unsafe fn ensure_table(table_phys: u64, index: usize, parent_level: u32) -> Opti
     if entry & PTE_PRESENT != 0 && (parent_level != 3 && parent_level != 2) {
         return None;
     }
-    let child = alloc_frame_below(PAGE_TABLE_LIMIT)?;
+    let child = crate::pmm::alloc_table_frame()?;
     let child_table = phys_win(child) as *mut u64;
     if entry & PTE_PRESENT != 0 && entry & PTE_HUGE != 0 {
         let base = entry & ADDR_MASK;
@@ -780,11 +784,32 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
         if entry & PTE_KSHARED != 0 {
             continue;
         }
+        // 非叶层的 supervisor（无 PTE_USER）表项 = 内核嫁接进来的共享结构
+        // （identity 2MB 大页拷贝 / MMIO 窗口表），不属于本进程，绝不递归、
+        // 绝不 free_frame。本进程自有的中间表项恒带 PTE_USER（create_user_pd
+        // 与 ensure_table 都如此写入）。防呆：即使未来再有嫁接漏标
+        // PTE_KSHARED，也不会把内核静态表页归还 PMM（2026-10-10 MMIO_PD
+        // 被 free 后复用为用户页、map_mmio 写回踩烂 exec#2 代码页的教训）。
+        if level >= 2 && entry & PTE_USER == 0 {
+            continue;
+        }
         if entry & PTE_HUGE != 0 {
             // User page directories inherit kernel identity huge mappings.
             // They have no PTE_SHM marker and must never be returned to PMM.
             if level == 2 && entry & PTE_SHM != 0 {
                 let base = entry & ADDR_MASK;
+                // 真 extent(map_user_huge_frame)基址恒 2MiB 对齐、≥2MiB 且
+                // 落在 PMM 管理 RAM 内;损坏表里的垃圾 HUGE|SHM 条目三者必
+                // 缺其一(cjk11 现场 0xbbff → base=0、0xdfdfdfdfdfdffbff →
+                // 越界)。照常 dec 512 会把任意无关活帧 drain 到 0 再转手
+                // ——偷帧级联的放大器。垃圾只取证,不递减。
+                if base & (2 * 1024 * 1024 - 1) != 0
+                    || base < 2 * 1024 * 1024
+                    || !crate::pmm::frame_is_managed_relaxed(base)
+                {
+                    crate::idt::serial_hex_line("[VMM] free_subtree garbage shm pde=", entry);
+                    continue;
+                }
                 for page in 0..512 {
                     let frame = base + page * PAGE_SIZE as u64;
                     if crate::pmm::dec_refcount(frame) == 0 { free_frame(frame); }
@@ -798,8 +823,17 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
                 free_frame(child);
             }
         } else {
+            // panic 放大器防线:PRESENT 中间表项指向未对齐/非管理帧 =
+            // 损坏表里的垃圾链接(cjk7/cjk11 现场 0xe20004e4ff5b0045 → 子帧
+            // 0x4e4ff5b0000≈48TB)。递归会经 phys_win 晚映射任意 phys,首次
+            // 访问即 RSVD #PF 整机 panic;free_table_frame 还会错放别人的
+            // 帧。垃圾链接只取证,不递归、不释放。
+            if child & 0xFFF != 0 || !crate::pmm::frame_is_managed_relaxed(child) {
+                crate::idt::serial_hex_line("[VMM] free_subtree garbage link=", entry);
+                continue;
+            }
             free_subtree(child, level - 1);
-            free_frame(child);
+            crate::pmm::free_table_frame(child);
             crate::pmm::count_table_page(-1);
         }
     }
@@ -812,6 +846,6 @@ pub fn free_user_pd(pd: &UserPageDir) {
     unsafe {
         under_kern_pd(|| free_subtree(pd.phys, 4));
     }
-    free_frame(pd.phys);
+    crate::pmm::free_table_frame(pd.phys);
     crate::pmm::count_table_page(-1);
 }

@@ -105,7 +105,7 @@ fn put_bytes(dst: &mut [u8], at: &mut usize, src: &[u8]) {
 }
 
 pub(crate) fn print_prompt(buf: &[u8]) {
-    if unsafe { libc::tty_col() } > 0 { io::puts(b"\n"); }
+    if unsafe { libsystem::api::tty_col() } > 0 { io::puts(b"\n"); }
     unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, buf.len()) };
 }
 

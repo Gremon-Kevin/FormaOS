@@ -23,11 +23,7 @@ extern "C" fn timer_handler(_: libc::c_int) {
     SIGNAL_FIRED.store(true, Ordering::SeqCst);
 }
 
-// libc 的 forma 面暂未导出 timer_gettime 声明;libSystem 符号已实现,
-// 此处直接 extern 链接。
-unsafe extern "C" {
-    fn timer_gettime(id: libc::timer_t, cur: *mut libc::itimerspec) -> libc::c_int;
-}
+// timer_gettime 已收编 libc 声明层(2026-10-21),不再手抄 extern。
 
 fn sockaddr_in(port: u16, ip: [u8; 4]) -> libc::sockaddr_in {
     libc::sockaddr_in {
@@ -86,12 +82,12 @@ unsafe fn test_timer_none() {
     let r = libc::timer_settime(tid, 0, &new, std::ptr::null_mut());
     check("timer_settime == 0", r == 0);
     let mut cur: libc::itimerspec = std::mem::zeroed();
-    let r = timer_gettime(tid, &mut cur);
+    let r = libc::timer_gettime(tid, &mut cur);
     check("timer_gettime == 0", r == 0);
     check("timer_gettime remaining <= 50ms",
           cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec <= 50_000_000);
     std::thread::sleep(std::time::Duration::from_millis(150));
-    let r = timer_gettime(tid, &mut cur);
+    let r = libc::timer_gettime(tid, &mut cur);
     check("timer 到期后 value==0", r == 0 && cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0);
     check("timer_delete == 0", libc::timer_delete(tid) == 0);
 }
@@ -191,12 +187,17 @@ unsafe fn test_sendfile_splice() {
     let dst = libc::open(dstp.as_ptr() as *const _, libc::O_WRONLY | libc::O_CREAT, 0o600);
     let n = libc::sendfile(dst, src, std::ptr::null_mut(), payload.len());
     check("sendfile == 总长", n == payload.len() as isize);
+    // 2026-10-21 取证修正:回读不可用写 fd——read(O_WRONLY fd) 是 POSIX
+    // 违例,vfs::read 访问检查拒之以 EACCES,sys_read 又把一切 Err 折叠成
+    // EIO(故旧现场 errno=5 而非 13)。此检查自测试诞生(1df40c3)即红,
+    // 与 sendfile/splice 实现无关。回读用独立 O_RDONLY fd。
     let mut got = vec![0u8; payload.len() + 16];
-    libc::lseek(dst, 0, 0);
-    let n = libc::read(dst, got.as_mut_ptr() as *mut _, got.len());
+    libc::close(dst);
+    let rd = libc::open(dstp.as_ptr() as *const _, libc::O_RDONLY);
+    let n = libc::read(rd, got.as_mut_ptr() as *mut _, got.len());
     check("sendfile 内容一致", n == payload.len() as isize && got[..payload.len()] == payload[..]);
     libc::close(src);
-    libc::close(dst);
+    libc::close(rd);
 
     // splice:文件 → 文件(offset 非 NULL 语义)。
     let _ = libc::unlink(dstp.as_ptr() as *const _);
@@ -205,12 +206,14 @@ unsafe fn test_sendfile_splice() {
     let mut off_in: libc::off_t = 0;
     let n = libc::splice(src, &mut off_in as *mut _ as *mut _, dst, std::ptr::null_mut(), payload.len(), 0);
     check("splice == 总长", n == payload.len() as isize);
+    // 同上:回读用独立 O_RDONLY fd,不在写 fd 上 read()。
     let mut got = vec![0u8; payload.len() + 16];
-    libc::lseek(dst, 0, 0);
-    let n = libc::read(dst, got.as_mut_ptr() as *mut _, got.len());
+    libc::close(dst);
+    let rd = libc::open(dstp.as_ptr() as *const _, libc::O_RDONLY);
+    let n = libc::read(rd, got.as_mut_ptr() as *mut _, got.len());
     check("splice 内容一致", n == payload.len() as isize && got[..payload.len()] == payload[..]);
     libc::close(src);
-    libc::close(dst);
+    libc::close(rd);
     let _ = libc::unlink(srcp.as_ptr() as *const _);
     let _ = libc::unlink(dstp.as_ptr() as *const _);
 }

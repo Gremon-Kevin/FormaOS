@@ -1909,3 +1909,92 @@ pub(super) fn sys_getprocs(buf_ptr: u64, max_count: u32) -> i32 {
     }
     entries.len() as i32
 }
+// -----------------------------------------------------------------------
+// 669 — kstat(out)：内核全局统计快照（Phase P：proc 数据面结构化出口）。
+// 40B：mem_total_kb/mem_free_kb/idle_ticks/ctx_switches/uptime_secs。
+// -----------------------------------------------------------------------
+pub(super) fn sys_kstat(out_ptr: u64) -> i32 {
+    if check_user_ptr(out_ptr, 40).is_err() {
+        return EFAULT;
+    }
+    let mut rec = [0u8; 40];
+    rec[0..8].copy_from_slice(&(crate::pmm::total_kb() as u64).to_le_bytes());
+    rec[8..16].copy_from_slice(&(crate::pmm::free_kb() as u64).to_le_bytes());
+    rec[16..24].copy_from_slice(&crate::sched::idle_ticks().to_le_bytes());
+    rec[24..32].copy_from_slice(&crate::sched::context_switches().to_le_bytes());
+    // uptime：ticks（100Hz）换算秒。
+    let secs = crate::time::ticks() / 100;
+    rec[32..40].copy_from_slice(&secs.to_le_bytes());
+    if copy_to_user(out_ptr, &rec).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+// -----------------------------------------------------------------------
+// 886 — proc_info(pid, out)：单进程结构化查询（root-only；sysmgr 服务
+// /proc/<pid> 用）。184B：name[32] state u8 pad3 ppid/pgid/sid/tty/
+// threads/prio u32×5 cwd[128]（NUL 结尾）。
+// -----------------------------------------------------------------------
+pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
+    if check_user_ptr(out_ptr, 184).is_err() {
+        return EFAULT;
+    }
+    let rec = {
+        let procs = process::table_locked();
+        let Some(p) = procs.iter().find(|p| p.pid == pid && p.state != process::ProcState::Free) else {
+            return ENOENT;
+        };
+        let mut rec = [0u8; 184];
+        let n = (p.name_len as usize).min(32);
+        rec[..n].copy_from_slice(&p.name[..n]);
+        rec[32] = match p.state {
+            process::ProcState::Running | process::ProcState::Sleeping => {
+                if p.threads.iter().any(|t| matches!(t.state, process::ThreadState::Runnable | process::ThreadState::Running)) { 1 } else { 2 }
+            }
+            process::ProcState::Exiting => 4,
+            process::ProcState::Zombie => 3,
+            process::ProcState::Stopped => 5,
+            process::ProcState::Free => 0,
+        };
+        rec[36..40].copy_from_slice(&p.ppid.to_le_bytes());
+        rec[40..44].copy_from_slice(&p.pgid.to_le_bytes());
+        rec[44..48].copy_from_slice(&p.sid.to_le_bytes());
+        rec[48..52].copy_from_slice(&p.tty.to_le_bytes());
+        rec[52..56].copy_from_slice(&(p.thread_count() as u32).to_le_bytes());
+        let prio = p.threads.iter().find(|t| t.tid == p.pid).map(|t| t.priority).unwrap_or(0);
+        rec[56..60].copy_from_slice(&prio.to_le_bytes());
+        let cwd = p.cwd.as_str();
+        let cn = cwd.len().min(127);
+        rec[60..60 + cn].copy_from_slice(&cwd.as_bytes()[..cn]);
+        rec
+    };
+    if copy_to_user(out_ptr, &rec).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+// -----------------------------------------------------------------------
+// 887 — proc_env(pid, out, out_len)：单进程环境块拷贝（root-only）。
+// -----------------------------------------------------------------------
+pub(super) fn sys_proc_env(pid: u32, out_ptr: u64, out_len: u32) -> i32 {
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
+    let bytes = {
+        let procs = process::table_locked();
+        let Some(p) = procs.iter().find(|p| p.pid == pid && p.state != process::ProcState::Free) else {
+            return ENOENT;
+        };
+        let n = (p.env_len as usize).min(p.env.len()).min(out_len as usize);
+        p.env[..n].to_vec()
+    };
+    if !bytes.is_empty() && copy_to_user(out_ptr, &bytes).is_err() {
+        return EFAULT;
+    }
+    bytes.len() as i32
+}

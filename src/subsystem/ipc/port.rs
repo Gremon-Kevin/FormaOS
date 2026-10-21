@@ -1,10 +1,17 @@
-// ipc/port.rs：Port IPC，支持消息模式和流模式（P2/P3）。
+// ipc/port.rs：Port IPC——本仓库唯一 IPC 原语。
 //
-// Port 支持两种模式：
-//   Message 模式：传递带能力句柄的离散消息。
-//   Stream 模式：使用环形缓冲区提供类似 pipe/AF_UNIX SOCK_STREAM 的字节流。
+// 设计法则：
+//   1. Port 是 IPC 主体：本体是离散消息队列（PortMessage = 数据 + 能力槽），
+//      listen/accept、实时类、namespace 都建立在消息之上。
+//   2. 流（Stream 纪律）不是第二种机制，而是消息队列上的字节投影：
+//      写按字节并入队尾 DATA 消息（尾部合并+分块），读跨消息拼接。
+//      pipe/pty/socketpair 是流投影之上的 POSIX 外观——sys_pipe 仅创建
+//      一对流纪律端口，内核不存在独立的 pipe 机制。
+//   3. 内核不理解消息头；what/correlation/reply_to 等语义由
+//      abi::ipc + libsystem 在消息数据内自行约定。
 //
-// 通过 port_setopt(PORT_OPT_STREAM) 切换模式；切换前队列必须为空。
+// 纪律创建时确定（Audio 类默认 Stream，其余 Message）；port_setopt 可在
+// 队列空时切换。
 //
 // Listen/accept 语义（AF_UNIX server 风格）：
 //   port_listen(id)        - 将 Port 置为监听状态。
@@ -16,7 +23,6 @@
 //   346: port_accept(listen_fd, fds_ptr[2])
 
 use crate::{sync::SpinLock, syscall::{EAGAIN, EBADF, EBUSY, EINVAL, EPIPE, EMSGSIZE}};
-use crate::ipc_port;
 use crate::process::{CapEntry, CapObject};
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
@@ -24,7 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const PORT_MSG_MAX: usize = 4096;
 pub const PORT_CAP_MAX: usize = 8;
-pub const PORT_STREAM_BUF: usize = 65536; // 64 KiB ring buffer
+pub const PORT_STREAM_BUF: usize = 65536; // 64 KiB：流纪律字节容量上限（按 queued_bytes 记账）
 pub const PORT_BACKLOG_MAX: usize = 16;
 
 pub const PORT_OPT_STREAM: u32 = 1;
@@ -49,16 +55,20 @@ pub mod msg_type {
     pub const CONTROL:     u32 = 3;
 }
 
+/// 端口纪律：决定消息边界的读写语义。
+/// Message = 离散消息（主体，一条消息一次收发）；
+/// Stream  = 字节投影（写并入队尾消息，读跨消息拼接，边界不可见）。
+/// 两种纪律共享同一消息队列存储，区别只在边界是否可见。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PortMode {
     Message,
     Stream,
 }
 
-//                ڹ      Ϣ ڶ    д   ڼ Ҫ  ֤  Я           󲻱  ͷ ??
+//
 //
 // 语义采用"发送即复制"：入队时对每个 cap addref（对象多一个引用）。
-// PortMessage     ??    / ˿ڹر ʱͨ   Drop  Գ  release??
+// PortMessage 被弹出/端口关闭时通过 Drop 释放引用。
 // 这样发送方持有的 cap 始终有效，接收方拿到一个额外引用。
 //
 fn cap_retain(c: &CapObject) {
@@ -88,6 +98,9 @@ pub struct PortMessage {
     pub msg_type: u32,
     pub data: Vec<u8>,
     pub caps: Vec<CapEntry>,
+    /// 所在优先级带（入队时写定；requeue_front 按它回插原带）。
+    /// Phase F 抢占式并发流：0 = 普通带（默认，纯 FIFO 语义不变）。
+    pub band: u8,
 }
 
 //   Ϣ       ڽ   ʱ ͷ   Я           ã   ֤     ʱ??cap_retain  Գ ??
@@ -103,26 +116,35 @@ pub struct PendingConn {
     pub port_id: u32,
 }
 
+/// 优先级带数（与调度器 8 带对齐；Phase F 抢占式并发流）。
+pub const PORT_BANDS: usize = 8;
+/// 饥饿防护：低带消息超过此时长未被服务则优先救起（1s @100Hz）。
+const PORT_AGING_TICKS: u64 = 100;
+/// port_create_ex 标志位：抢占式并发流（仅 root 可创建）。
+pub const PORT_FLAG_PREEMPT: u32 = 1;
+
 pub struct Port {
     pub id: u32,
+    /// 纪律：Message=离散消息（主体）；Stream=字节投影。见文件头设计法则。
     pub mode: PortMode,
-    /// ʵʱ ࣺ   ƶ     ʱ Ĳ ??
+    /// 实时类：决定队列满时的策略。
     pub rt_class: RtClass,
-    pub queue: VecDeque<PortMessage>,
-    pub stream_buf: Vec<u8>,
-    pub stream_head: usize,
-    pub stream_tail: usize,
-    pub stream_count: usize,
+    /// 唯一存储：按优先级带分列的消息队列。两种纪律共享
+    ///（Stream 恒用带 0，抢占端口禁 Stream——流视图永不参与抢占）。
+    pub queues: [VecDeque<PortMessage>; PORT_BANDS],
+    /// 队首消息已消费字节数（仅 Stream 读产生部分消费；恒 < 队首消息长度）。
+    pub front_consumed: usize,
+    /// 队列待读字节总数 = Σ data.len() - front_consumed（O(1) 容量记账）。
+    pub queued_bytes: usize,
+    /// 抢占式并发流：dequeue 按带从高到低（默认关 = 纯 FIFO，行为不变）。
+    pub preempt: bool,
+    /// 各带最近一次被服务的时间（饥饿防护用）。
+    pub band_served: [u64; PORT_BANDS],
     pub listening: bool,
     pub backlog: VecDeque<PendingConn>,
     pub send_refs: AtomicU32,
     pub recv_refs: AtomicU32,
     pub used: bool,
-    /// 自动模式：创建时默认 true，port_setopt 显式切换后关闭。
-    /// 自动模式下 port_enqueue 根据使用模式自动在 Message/Stream 间切换。
-    pub auto_mode: bool,
-    /// 连续无 caps send 计数（自动模式切换依据）。
-    pub stream_hint: u32,
 }
 
 impl Port {
@@ -131,46 +153,50 @@ impl Port {
             id: 0,
             mode: PortMode::Message,
             rt_class: RtClass::Control,
-            queue: VecDeque::new(),
-            stream_buf: Vec::new(),
-            stream_head: 0,
-            stream_tail: 0,
-            stream_count: 0,
+            queues: Default::default(),
+            front_consumed: 0,
+            queued_bytes: 0,
+            preempt: false,
+            band_served: [0; PORT_BANDS],
             listening: false,
             backlog: VecDeque::new(),
             send_refs: AtomicU32::new(0),
             recv_refs: AtomicU32::new(0),
             used: false,
-            auto_mode: true,
-            stream_hint: 0,
         }
     }
 
-    fn stream_readable(&self) -> bool { self.stream_count > 0 }
-
-    fn stream_read(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.stream_count);
-        let cap = self.stream_buf.len();
-        if cap == 0 { return 0; }
-        for i in 0..n {
-            out[i] = self.stream_buf[self.stream_head];
-            self.stream_head = (self.stream_head + 1) % cap;
-        }
-        self.stream_count -= n;
-        n
+    /// 全带消息总条数（Message 纪律容量记账）。
+    fn total_frames(&self) -> usize {
+        self.queues.iter().map(|q| q.len()).sum()
     }
+}
 
-    fn stream_write(&mut self, src: &[u8]) -> usize {
-        let cap = self.stream_buf.len();
-        if cap == 0 { return 0; }
-        let space = cap - self.stream_count;
-        let n = src.len().min(space);
-        for i in 0..n {
-            self.stream_buf[self.stream_tail] = src[i];
-            self.stream_tail = (self.stream_tail + 1) % cap;
+/// Stream 写的数据面：按字节并入队——优先尾部合并进队尾纯 DATA 消息，
+/// 装不下再分块（≤PORT_MSG_MAX）新建 DATA 消息。调用前须保证 space 足够。
+/// 流投影恒用带 0（抢占端口禁 Stream，流视图永不参与抢占）。
+fn stream_push_bytes(p: &mut Port, mut data: &[u8]) {
+    while !data.is_empty() {
+        if let Some(last) = p.queues[0].back_mut() {
+            if last.msg_type == msg_type::DATA && last.caps.is_empty()
+                && last.data.len() < PORT_MSG_MAX
+            {
+                let n = (PORT_MSG_MAX - last.data.len()).min(data.len());
+                last.data.extend_from_slice(&data[..n]);
+                p.queued_bytes += n;
+                data = &data[n..];
+                continue;
+            }
         }
-        self.stream_count += n;
-        n
+        let n = PORT_MSG_MAX.min(data.len());
+        p.queued_bytes += n;
+        p.queues[0].push_back(PortMessage {
+            msg_type: msg_type::DATA,
+            data: data[..n].to_vec(),
+            caps: alloc::vec![],
+            band: 0,
+        });
+        data = &data[n..];
     }
 }
 
@@ -202,6 +228,16 @@ pub fn port_create() -> Option<u32> {
 
 /// Create a Port with a specific real-time class.
 pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
+    port_create_ex(rt_class, 0)
+}
+
+/// Phase F：创建端口（flags 位 0 = 抢占式并发流；仅 root 可创建，门控在
+/// syscall 层）。抢占端口必须 Message 纪律——流视图永不参与抢占。
+pub fn port_create_ex(rt_class: RtClass, flags: u32) -> Option<u32> {
+    let preempt = flags & PORT_FLAG_PREEMPT != 0;
+    if preempt && rt_class == RtClass::Audio {
+        return None; // Audio 默认 Stream 纪律，与抢占互斥
+    }
     let id = alloc_port_id();
     // Audio 类端口默认 Stream 模式（数据面字节流）。
     let default_mode = if rt_class == RtClass::Audio {
@@ -215,17 +251,13 @@ pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
         p.used = true;
         p.mode = default_mode;
         p.rt_class = rt_class;
-        p.queue.clear();
-        p.stream_count = 0;
-        p.stream_head = 0;
-        p.stream_tail = 0;
+        for q in p.queues.iter_mut() { q.clear(); }
+        p.front_consumed = 0;
+        p.queued_bytes = 0;
+        p.preempt = preempt;
+        p.band_served = [0; PORT_BANDS];
         p.listening = false;
         p.backlog.clear();
-        p.auto_mode = true;
-        p.stream_hint = 0;
-        if p.mode == PortMode::Stream && p.stream_buf.len() < PORT_STREAM_BUF {
-            p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
-        }
         p.send_refs.store(1, Ordering::Relaxed);
         p.recv_refs.store(1, Ordering::Relaxed);
         return Some(id);
@@ -236,9 +268,7 @@ pub fn port_create_with_class(rt_class: RtClass) -> Option<u32> {
     p.used = true;
     p.mode = default_mode;
     p.rt_class = rt_class;
-    if p.mode == PortMode::Stream {
-        p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
-    }
+    p.preempt = preempt;
     p.send_refs.store(1, Ordering::Relaxed);
     p.recv_refs.store(1, Ordering::Relaxed);
     g.push(p);
@@ -267,7 +297,11 @@ pub fn port_close_send(id: u32) {
             if p.recv_refs.load(Ordering::Relaxed) == 0
             {
                 p.used = false;
-                released = core::mem::take(&mut p.queue);
+                for q in p.queues.iter_mut() {
+                    released.extend(q.drain(..));
+                }
+                p.front_consumed = 0;
+                p.queued_bytes = 0;
                 p.backlog.clear();
             }
         }
@@ -295,7 +329,11 @@ pub fn port_close_recv(id: u32) {
             if p.send_refs.load(Ordering::Relaxed) == 0
             {
                 p.used = false;
-                released = core::mem::take(&mut p.queue);
+                for q in p.queues.iter_mut() {
+                    released.extend(q.drain(..));
+                }
+                p.front_consumed = 0;
+                p.queued_bytes = 0;
                 p.backlog.clear();
             }
         }
@@ -324,16 +362,26 @@ pub fn port_recv_addref(id: u32) {
 }
 
 pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
+    port_enqueue_band(id, msg, 0)
+}
+
+/// Phase F：按带入队。band=0 = 普通带（默认 FIFO 语义不变）；
+/// band>0 仅抢占端口接受（门控在 syscall 层），流纪律拒绝。
+pub fn port_enqueue_band(id: u32, mut msg: PortMessage, band: u32) -> Result<(), i32> {
     // Validate before retaining capabilities. This also ensures an early
     // error cannot run PortMessage::drop while holding a port-table lock.
     if msg.data.len() > PORT_MSG_MAX || msg.caps.len() > PORT_CAP_MAX {
         return Err(EMSGSIZE);
     }
+    if band as usize >= PORT_BANDS {
+        return Err(EINVAL);
+    }
     // 关 addref 所有携带能力：无论最终入队成功还是提前返回，
-    // msg ??Drop     Գ  release    ֤    ƽ  ??
+    // msg 在 Drop 时统一 release，引用保证平衡。
     for c in &msg.caps {
         cap_retain(&c.object);
     }
+    msg.band = band as u8;
 
     let mut evicted = None;
     let mut g = port_table(id).lock();
@@ -341,27 +389,22 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
 
     let has_caps = !msg.caps.is_empty();
 
-    // 自动模式切换检测。
-    if p.auto_mode {
-        // Stream→Message: send 带 caps + stream 无积压 → 回到消息模式。
-        if has_caps && p.mode == PortMode::Stream && p.stream_count == 0 {
-            p.mode = PortMode::Message;
-            p.stream_hint = 0;
-        }
-    }
-
-    // Stream 模式（无论自动还是手动）：数据直接写入环形缓冲（RT/audio
-    // 语义）。存量修复:此前恒返 EINVAL,sys_port_send 对 Audio 类端口
-    // 恒失败。满 → EAGAIN,无读者 → EPIPE(与 port_stream_write 同语义,
-    // 但此处已持表锁,不能外调再锁)。部分写入按已写字节成功返回。
+    // Stream 纪律：数据按字节并入消息队列（尾部合并+分块），不携能力。
+    // 满 → EAGAIN，无读者 → EPIPE。部分写入按已写字节成功返回。
+    // RT/audio 语义与容量上限（PORT_STREAM_BUF 字节）与旧字节环一致。
     if p.mode == PortMode::Stream {
         if p.recv_refs.load(Ordering::Relaxed) == 0 {
             return Err(EPIPE);
         }
-        let n = p.stream_write(&msg.data);
-        if n == 0 {
+        if has_caps {
+            return Err(EINVAL);
+        }
+        let space = PORT_STREAM_BUF.saturating_sub(p.queued_bytes);
+        let total = msg.data.len().min(space);
+        if total == 0 {
             return Err(EAGAIN);
         }
+        stream_push_bytes(p, &msg.data[..total]);
         let pid = p.id;
         drop(g);
         wake_port_waiters(pid);
@@ -372,33 +415,10 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
         return Err(EPIPE);
     }
 
-    // 自动模式：累积无 caps send 计数。连续 ≥8 次 + queue 空 + data ≤上限
-    // → 自动切 Stream 模式，本条数据直接写入 stream 缓冲区。
-    if p.auto_mode {
-        if !has_caps && p.queue.is_empty() && msg.data.len() <= PORT_MSG_MAX {
-            p.stream_hint = p.stream_hint.saturating_add(1);
-            if p.stream_hint >= 8 {
-                // 切换到 Stream 模式。
-                if p.stream_buf.len() < PORT_STREAM_BUF {
-                    p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
-                    p.stream_head = 0;
-                    p.stream_tail = 0;
-                    p.stream_count = 0;
-                }
-                p.mode = PortMode::Stream;
-                p.stream_hint = 0;
-                // 本条数据写入 stream 缓冲区。
-                let n = p.stream_write(&msg.data);
-                drop(g);
-                if n > 0 {
-                    wake_port_waiters(id);
-                }
-                return Ok(());
-            }
-        } else if has_caps {
-            // 带 caps 的 send 重置计数
-            p.stream_hint = 0;
-        }
+    // Message 纪律：一条消息一帧，边界保留；实时类作用于消息条数。
+    // 非抢占端口：band>0 拒绝（保持纯 FIFO 语义）。
+    if band != 0 && !p.preempt {
+        return Err(EINVAL);
     }
 
     // Apply real-time class queue-full policy.
@@ -410,16 +430,17 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
         RtClass::Event => PORT_MSG_MAX,
         RtClass::Control => PORT_MSG_MAX,
     };
-    if p.queue.len() >= queue_depth {
+    if p.total_frames() >= queue_depth {
         match p.rt_class {
             RtClass::Control => {
                 // Caller must block 鈥?signal EAGAIN; the syscall layer handles blocking.
                 return Err(EAGAIN);
             }
             RtClass::Event => {
-                // Drop the oldest message to make room for the newest.
+                // Drop the oldest message of the TARGET band to make room.
                 // Defer its Drop until after the table lock is released.
-                evicted = p.queue.pop_front();
+                evicted = p.queues[band as usize].pop_front();
+                p.queued_bytes -= evicted.as_ref().map_or(0, |m| m.data.len());
             }
             RtClass::Audio => {
                 // Never block the real-time thread 鈥?drop this message immediately.
@@ -427,25 +448,56 @@ pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
             }
         }
     }
-    p.queue.push_back(msg);
+    p.queued_bytes += msg.data.len();
+    p.queues[band as usize].push_back(msg);
     drop(g);
     drop(evicted);
     wake_port_waiters(id);
     Ok(())
 }
 
+/// 选带：非抢占端口恒带 0（纯 FIFO）；抢占端口从高带向低带找第一个
+/// 非空带，但低带消息超过 PORT_AGING_TICKS 未被服务时优先救起一条
+/// （饥饿防护，按带独立记账）。
+fn pick_band(p: &Port, now: u64) -> Option<usize> {
+    if !p.preempt {
+        return if p.queues[0].is_empty() { None } else { Some(0) };
+    }
+    let mut highest = None;
+    for b in (0..PORT_BANDS).rev() {
+        if !p.queues[b].is_empty() {
+            highest = Some(b);
+            break;
+        }
+    }
+    let h = highest?;
+    // 饥饿防护：比 h 低的带里若有非空且超过老化阈值未服务的，先救。
+    for b in 0..h {
+        if !p.queues[b].is_empty() && now.saturating_sub(p.band_served[b]) > PORT_AGING_TICKS {
+            return Some(b);
+        }
+    }
+    Some(h)
+}
+
 pub fn port_dequeue(id: u32) -> Option<PortMessage> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id)?;
-    p.queue.pop_front()
+    let band = pick_band(p, crate::time::ticks())?;
+    let msg = p.queues[band].pop_front()?;
+    p.band_served[band] = crate::time::ticks();
+    p.queued_bytes -= msg.data.len() - p.front_consumed;
+    p.front_consumed = 0;
+    Some(msg)
 }
 
 /// 把消息放回队首(port_recv 双检路径在 caps 容量不足/资源不足时原样
-/// 退回,不吞消息携带的能力)。
+/// 退回,不吞消息携带的能力)。按消息自带的 band 回插原带原位。
 pub fn port_requeue_front(id: u32, msg: PortMessage) {
     let mut g = port_table(id).lock();
     if let Some(p) = g.iter_mut().find(|p| p.used && p.id == id) {
-        p.queue.push_front(msg);
+        p.queued_bytes += msg.data.len();
+        p.queues[msg.band as usize].push_front(msg);
     }
 }
 
@@ -458,39 +510,68 @@ pub fn port_stream_write(id: u32, data: &[u8]) -> Result<usize, i32> {
     if p.recv_refs.load(Ordering::Relaxed) == 0 {
         return Err(EPIPE);
     }
-    let n = p.stream_write(data);
-    if n == 0 { return Err(EAGAIN); }
+    // 字节投影写：并入消息队列，容量按字节计（PORT_STREAM_BUF）。
+    let space = PORT_STREAM_BUF.saturating_sub(p.queued_bytes);
+    let total = data.len().min(space);
+    if total == 0 { return Err(EAGAIN); }
+    stream_push_bytes(p, &data[..total]);
     drop(g);
-    crate::flight::trace(4, ((id as u64) << 32) | n as u64);
+    crate::flight::trace(4, ((id as u64) << 32) | total as u64);
     wake_port_waiters(id);
-    Ok(n)
+    Ok(total)
 }
 
+/// 字节投影读：跨消息拼接，从队首消息的 front_consumed 续读，取尽即弹出。
 pub fn port_stream_read(id: u32, out: &mut [u8]) -> Result<usize, i32> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
     if p.mode != PortMode::Stream {
         return Err(EINVAL);
     }
-    if !p.stream_readable() {
+    if p.queues[0].is_empty() {
         if p.send_refs.load(Ordering::Relaxed) == 0 { return Ok(0); } // EOF
         return Err(EAGAIN);
     }
-    let n = p.stream_read(out);
+    let mut n = 0usize;
+    while n < out.len() && !p.queues[0].is_empty() {
+        // 先在不可变借用内完成拷贝决策，再做弹出/记账。
+        let (copy, pop);
+        {
+            let front = p.queues[0].front().expect("queue non-empty checked");
+            let avail = front.data.len() - p.front_consumed;
+            copy = avail.min(out.len() - n);
+            out[n..n + copy]
+                .copy_from_slice(&front.data[p.front_consumed..p.front_consumed + copy]);
+            pop = p.front_consumed + copy == front.data.len();
+        }
+        if pop {
+            let front = p.queues[0].pop_front().expect("front existed");
+            // 只减未消费的剩余字节（已消费部分在非弹出路径逐字节扣过了，
+            // 再减整条会重复扣减 → usize 下溢 → 容量恒 0 → 写端永远 EAGAIN）。
+            p.queued_bytes -= front.data.len() - p.front_consumed;
+            p.front_consumed = 0;
+        } else {
+            p.queued_bytes -= copy;
+            p.front_consumed += copy;
+        }
+        n += copy;
+    }
     drop(g);
     if n != 0 { wake_port_waiters(id); }
     Ok(n)
 }
 
+/// FIONREAD 语义：端口待读字节数（两种纪律统一为 queued_bytes）。
 pub fn port_stream_available(id: u32) -> usize {
     port_table(id).lock().iter().find(|p| p.used && p.id == id)
-        .filter(|p| p.mode == PortMode::Stream).map(|p| p.stream_count).unwrap_or(0)
+        .map(|p| p.queued_bytes).unwrap_or(0)
 }
 
+/// 流纪律剩余可写字节（仅 Stream 纪律有意义；Message 纪律返回 0）。
 pub fn port_stream_space(id: u32) -> usize {
     port_table(id).lock().iter().find(|p| p.used && p.id == id)
         .filter(|p| p.mode == PortMode::Stream)
-        .map(|p| p.stream_buf.len().saturating_sub(p.stream_count)).unwrap_or(0)
+        .map(|p| PORT_STREAM_BUF.saturating_sub(p.queued_bytes)).unwrap_or(0)
 }
 
 pub fn port_send_refs(id: u32) -> u32 {
@@ -506,10 +587,8 @@ pub fn port_recv_refs(id: u32) -> u32 {
 pub fn port_has_message(id: u32) -> bool {
     let g = port_table(id).lock();
     if let Some(p) = g.iter().find(|p| p.used && p.id == id) {
-        return match p.mode {
-            PortMode::Message => !p.queue.is_empty() || !p.backlog.is_empty(),
-            PortMode::Stream  => p.stream_readable(),
-        };
+        // 统一判定：按带分列队列，任一带有数据/有连接即可读。
+        return p.queues.iter().any(|q| !q.is_empty()) || !p.backlog.is_empty();
     }
     false
 }
@@ -519,7 +598,9 @@ pub fn port_has_message(id: u32) -> bool {
 pub fn port_front_cap_count(id: u32) -> Option<usize> {
     let g = port_table(id).lock();
     let p = g.iter().find(|p| p.used && p.id == id)?;
-    p.queue.front().map(|msg| msg.caps.len())
+    // 与 port_dequeue 同一选带逻辑：peek 的必须是下一将被取出的消息。
+    let band = pick_band(p, crate::time::ticks())?;
+    p.queues[band].front().map(|msg| msg.caps.len())
 }
 
 /// Readiness predicate shared by the generic poll implementation.
@@ -528,32 +609,25 @@ pub fn port_writable(id: u32) -> bool {
     let Some(p) = g.iter().find(|p| p.used && p.id == id) else { return false; };
     if p.recv_refs.load(Ordering::Relaxed) == 0 { return false; }
     match p.mode {
-        PortMode::Message => p.queue.len() < PORT_MSG_MAX,
-        PortMode::Stream => p.stream_count < PORT_STREAM_BUF,
+        PortMode::Message => p.total_frames() < PORT_MSG_MAX,
+        PortMode::Stream => p.queued_bytes < PORT_STREAM_BUF,
     }
 }
 
 pub fn port_setopt(id: u32, opt: u32) -> Result<(), i32> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
-    // 显式 setopt 关闭自动模式：用户已明确选择。
-    p.auto_mode = false;
-    p.stream_hint = 0;
     match opt {
         PORT_OPT_STREAM => {
-            if !p.queue.is_empty() { return Err(EBUSY); }
             if p.mode == PortMode::Stream { return Ok(()); }
-            if p.stream_buf.len() < PORT_STREAM_BUF {
-                p.stream_buf = alloc::vec![0u8; PORT_STREAM_BUF];
-            }
-            p.stream_head = 0;
-            p.stream_tail = 0;
-            p.stream_count = 0;
+            // 切换纪律仅在队列空时允许，杜绝同一队列混两种边界语义。
+            if p.queues.iter().any(|q| !q.is_empty()) { return Err(EBUSY); }
             p.mode = PortMode::Stream;
             Ok(())
         }
         PORT_OPT_MSG => {
-            if p.stream_count > 0 { return Err(EBUSY); }
+            if p.mode == PortMode::Message { return Ok(()); }
+            if p.queues.iter().any(|q| !q.is_empty()) { return Err(EBUSY); }
             p.mode = PortMode::Message;
             Ok(())
         }
@@ -618,6 +692,15 @@ fn wake_port_waiters(id: u32) {
                 if boost > t.prio_boost {
                     t.prio_boost = boost;
                 }
+                // 若该线程同时挂有定时睡眠（port_recv_timeout 等 kind=2 且
+                // sleep_until 的组合），port 唤醒后其定时器条目成为陈旧项：
+                // 稍后到期会把**下一个**睡眠的 sleep_until 清零（到期路径
+                // 按 (pid,tid) 匹配不区分代际），使该次睡眠永久丢失超时唤醒
+                // → 服务线程永眠。唤醒时顺手撤销定时器，陈旧条目归零。
+                if t.sleep_until != 0 {
+                    t.sleep_until = 0;
+                    crate::timer::cancel_for(p.pid, t.tid);
+                }
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
                 t.ipc_block_tick = 0;
@@ -659,7 +742,9 @@ mod tests {
     fn reset() { for table in &PORT_TABLES { table.lock().clear(); } }
 
     fn make_msg(data: &[u8]) -> PortMessage {
-        PortMessage { msg_type: msg_type::DATA, data: data.to_vec(), caps: alloc::vec![] }
+        PortMessage { msg_type: msg_type::DATA, data: data.to_vec(), caps: alloc::vec![],
+            band: 0,
+        }
     }
 
     #[test]
@@ -687,7 +772,9 @@ mod tests {
         reset();
         let id = port_create().unwrap();
         let big = vec![0u8; PORT_MSG_MAX + 1];
-        let msg = PortMessage { msg_type: msg_type::DATA, data: big, caps: alloc::vec![] };
+        let msg = PortMessage { msg_type: msg_type::DATA, data: big, caps: alloc::vec![],
+            band: 0,
+        };
         assert_eq!(port_enqueue(id, msg), Err(-90i32)); // EMSGSIZE
     }
 
@@ -775,7 +862,9 @@ mod tests {
         reset();
         let id = port_create().unwrap();
         let cap = CapEntry { object: CapObject::Signal(1), rights: 0 };
-        let msg = PortMessage { msg_type: msg_type::CONTROL, data: alloc::vec![], caps: alloc::vec![cap] };
+        let msg = PortMessage { msg_type: msg_type::CONTROL, data: alloc::vec![], caps: alloc::vec![cap],
+            band: 0,
+        };
         port_enqueue(id, msg).unwrap();
         let received = port_dequeue(id).unwrap();
         assert_eq!(received.caps.len(), 1);
@@ -787,11 +876,26 @@ mod tests {
     fn port_rt_class_audio_drops_on_full() {
         reset();
         let id = port_create_with_class(RtClass::Audio).unwrap();
-        // Fill the queue to capacity.
-        for _ in 0..PORT_MSG_MAX {
-            let _ = port_enqueue(id, make_msg(b"x"));
+        // Audio 类默认 Stream 纪律：容量按字节计（PORT_STREAM_BUF）。
+        // 填满 64 KiB：16 × 4096 字节（PORT_MSG_MAX 恰为单消息上限）。
+        let chunk = [0u8; PORT_MSG_MAX];
+        for _ in 0..(PORT_STREAM_BUF / PORT_MSG_MAX) {
+            let _ = port_enqueue(id, make_msg(&chunk));
         }
         // Audio class: must EAGAIN immediately (never block).
+        let result = port_enqueue(id, make_msg(b"overflow"));
+        assert_eq!(result, Err(-11i32)); // EAGAIN
+    }
+
+    #[test]
+    fn port_rt_class_audio_message_depth() {
+        reset();
+        let id = port_create_with_class(RtClass::Audio).unwrap();
+        // 显式切回 Message 纪律后，Audio 容量按消息条数计（64）。
+        port_setopt(id, PORT_OPT_MSG).unwrap();
+        for _ in 0..64 {
+            let _ = port_enqueue(id, make_msg(b"x"));
+        }
         let result = port_enqueue(id, make_msg(b"overflow"));
         assert_eq!(result, Err(-11i32)); // EAGAIN
     }
@@ -815,10 +919,152 @@ mod tests {
     fn port_message_type_preserved() {
         reset();
         let id = port_create().unwrap();
-        let msg = PortMessage { msg_type: msg_type::CONNECT_REQ, data: alloc::vec![1,2,3], caps: alloc::vec![] };
+        let msg = PortMessage { msg_type: msg_type::CONNECT_REQ, data: alloc::vec![1,2,3], caps: alloc::vec![],
+            band: 0,
+        };
         port_enqueue(id, msg).unwrap();
         let got = port_dequeue(id).unwrap();
         assert_eq!(got.msg_type, msg_type::CONNECT_REQ);
         assert_eq!(got.data, &[1,2,3]);
     }
+
+    // ---- 字节投影（融合后）语义 ----
+
+    #[test]
+    fn port_stream_coalesces_across_messages() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        port_stream_write(id, b"ab").unwrap();
+        port_stream_write(id, b"cde").unwrap();
+        let mut buf = [0u8; 5];
+        let n = port_stream_read(id, &mut buf).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(&buf, b"abcde");
+        assert_eq!(port_stream_available(id), 0);
+    }
+
+    #[test]
+    fn port_stream_partial_consumption_boundary() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        port_stream_write(id, b"abcdef").unwrap();
+        // 逐字节读完 6 字节，再读应 EOF 前的 EAGAIN（写端未关）。
+        for (i, expect) in b"abcdef".iter().enumerate() {
+            let mut one = [0u8; 1];
+            let n = port_stream_read(id, &mut one).unwrap();
+            assert_eq!(n, 1, "byte {i}");
+            assert_eq!(one[0], *expect);
+        }
+        assert_eq!(port_stream_available(id), 0);
+    }
+
+    #[test]
+    fn port_stream_tail_merge_keeps_one_message() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        // 逐字节写 3 次：尾部合并后队列里应只有 1 条消息。
+        for b in b"xyz" {
+            port_stream_write(id, core::slice::from_ref(b)).unwrap();
+        }
+        let msg = port_dequeue(id).unwrap();
+        assert_eq!(msg.data, b"xyz");
+        assert!(port_dequeue(id).is_none());
+    }
+
+    #[test]
+    fn port_stream_eof_after_send_close_with_queued_data() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        port_send_addref(id); // send_refs = 2
+        port_stream_write(id, b"pending").unwrap();
+        port_close_send(id);  // send_refs = 1：写端仍算开着
+        let mut buf = [0u8; 16];
+        assert_eq!(port_stream_read(id, &mut buf).unwrap(), 7);
+        assert_eq!(&buf[..7], b"pending");
+        port_close_send(id);  // send_refs = 0：EOF 态，但积压数据仍可读尽
+        // 上面 7 字节已被读走，此刻队列空 → EOF(0)。
+        assert_eq!(port_stream_read(id, &mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn port_stream_rejects_caps() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        let cap = CapEntry { object: CapObject::Signal(1), rights: 0 };
+        let msg = PortMessage { msg_type: msg_type::DATA, data: b"p".to_vec(), caps: alloc::vec![cap],
+            band: 0,
+        };
+        // 流纪律不传能力：EINVAL，且能力引用必须平衡（Drop 释放）。
+        assert_eq!(port_enqueue(id, msg), Err(-22i32));
+        assert_eq!(port_stream_available(id), 0);
+    }
+
+    #[test]
+    fn port_stream_partial_write_when_full() {
+        reset();
+        let id = port_create().unwrap();
+        port_setopt(id, PORT_OPT_STREAM).unwrap();
+        let chunk = [0u8; PORT_MSG_MAX];
+        let full = PORT_STREAM_BUF / PORT_MSG_MAX;
+        for _ in 0..full {
+            port_stream_write(id, &chunk).unwrap();
+        }
+        // 还剩 0 字节空间：整段写 → EAGAIN。
+        assert_eq!(port_stream_write(id, &chunk), Err(-11i32));
+        // 读掉 2048 字节后：再写 4096 → 部分写 2048。
+        let mut sink = [0u8; 2048];
+        assert_eq!(port_stream_read(id, &mut sink).unwrap(), 2048);
+        let written = port_stream_write(id, &chunk).unwrap();
+        assert_eq!(written, 2048);
+    }
+    // ---- Phase F：抢占式并发流 ----
+
+    #[test]
+    fn port_preempt_band_order() {
+        reset();
+        let id = port_create_ex(RtClass::Control, PORT_FLAG_PREEMPT).unwrap();
+        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0 };
+        port_enqueue_band(id, m(b"low"), 0).unwrap();
+        port_enqueue_band(id, m(b"high"), 5).unwrap();
+        port_enqueue_band(id, m(b"mid"), 3).unwrap();
+        // 抢占端口按带从高到低：5 → 3 → 0。
+        assert_eq!(port_dequeue(id).unwrap().data, b"high");
+        assert_eq!(port_dequeue(id).unwrap().data, b"mid");
+        assert_eq!(port_dequeue(id).unwrap().data, b"low");
+    }
+
+    #[test]
+    fn port_non_preempt_rejects_band() {
+        reset();
+        let id = port_create().unwrap();
+        let m = PortMessage { msg_type: msg_type::DATA, data: b"x".to_vec(), caps: alloc::vec![], band: 0 };
+        assert_eq!(port_enqueue_band(id, m, 2), Err(-22i32)); // EINVAL
+    }
+
+    #[test]
+    fn port_preempt_stream_rejected() {
+        reset();
+        // Audio 默认 Stream 纪律：抢占 + Audio 互斥。
+        assert!(port_create_ex(RtClass::Audio, PORT_FLAG_PREEMPT).is_none());
+    }
+
+    #[test]
+    fn port_preempt_fifo_when_single_band() {
+        reset();
+        let id = port_create_ex(RtClass::Control, PORT_FLAG_PREEMPT).unwrap();
+        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0 };
+        port_enqueue_band(id, m(b"1"), 0).unwrap();
+        port_enqueue_band(id, m(b"2"), 0).unwrap();
+        port_enqueue_band(id, m(b"3"), 0).unwrap();
+        // 同带保持 FIFO。
+        assert_eq!(port_dequeue(id).unwrap().data, b"1");
+        assert_eq!(port_dequeue(id).unwrap().data, b"2");
+        assert_eq!(port_dequeue(id).unwrap().data, b"3");
+    }
 }
+// 追加测试到 tests 模块由下方脚本完成

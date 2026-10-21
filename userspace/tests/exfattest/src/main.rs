@@ -6,18 +6,13 @@ use std::sync::atomic::AtomicI32;
 
 static FAILS: AtomicI32 = AtomicI32::new(0);
 
-extern "C" {
-    fn forma_vol_umount(name: *const libc::c_char) -> c_int;
-    fn forma_vol_mount(disk: libc::c_uint) -> c_int;
-    fn forma_vol_name(disk: libc::c_uint, buf: *mut libc::c_char, max: usize) -> c_int;
-    // libsystem: SYS_FS_MKFS(886) 封装(kind: b'x'=exFAT,0=FAT32)
-    fn forma_mkfs(disk: libc::c_uint, kind: c_int) -> c_int;
-}
+// 卷管理/格式化符号统一走 libsystem-sys 声明层(2026-10-21 起不手抄 extern)。
+use libsystem::api::{mkfs, vol_mount, vol_name, vol_umount};
 
 /// mount 后实际挂载点名(顺序默认名可能与 diskN 不同;不可假设)。
 fn mounted_at(disk: u32) -> Option<String> {
     let mut b = [0u8; 64];
-    let n = unsafe { forma_vol_name(disk, b.as_mut_ptr() as *mut libc::c_char, b.len()) };
+    let n = unsafe { vol_name(disk, b.as_mut_ptr() as *mut libc::c_char, b.len()) };
     if n <= 0 {
         return None;
     }
@@ -105,13 +100,13 @@ fn main() {
     let n: u32 = disk.trim_start_matches("disk").parse().unwrap_or(1);
     // 卸载该盘既有登记(可能挂在意料之外的名字下),格式化后重挂
     if let Some(cur) = mounted_at(n) {
-        unsafe { forma_vol_umount(format!("/Volumes/{}\0", cur).as_ptr() as *const libc::c_char) };
+        unsafe { vol_umount(format!("/Volumes/{}\0", cur).as_ptr() as *const libc::c_char) };
     } else {
-        unsafe { forma_vol_umount(format!("/Volumes/{}\0", disk).as_ptr() as *const libc::c_char) };
+        unsafe { vol_umount(format!("/Volumes/{}\0", disk).as_ptr() as *const libc::c_char) };
     }
-    let mk = unsafe { forma_mkfs(n, b'x' as c_int) };
+    let mk = unsafe { mkfs(n, b'x' as c_int) };
     check(mk == 0, "mkfs exfat");
-    let mo = unsafe { forma_vol_mount(n) };
+    let mo = unsafe { vol_mount(n) };
     check(mo == 0, "mount");
     let Some(name) = mounted_at(n) else {
         fail("vol_name query");
@@ -156,9 +151,9 @@ fn main() {
     check(read_file(&bigp, &mut rb2) < 0, "unlinked gone");
 
     // 5. 重挂持久化
-    let um = unsafe { forma_vol_umount(format!("/Volumes/{}\0", name).as_ptr() as *const libc::c_char) };
+    let um = unsafe { vol_umount(format!("/Volumes/{}\0", name).as_ptr() as *const libc::c_char) };
     check(um == 0, "unmount");
-    check(unsafe { forma_vol_mount(n) } == 0, "remount");
+    check(unsafe { vol_mount(n) } == 0, "remount");
     let rn3 = read_file(&sp2, &mut rb2);
     check(rn3 == 11 && &rb2[..11] == b"hello-exfat", "persist after remount");
 

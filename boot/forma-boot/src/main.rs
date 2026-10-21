@@ -141,6 +141,38 @@ fn boot_kernel(
         kernel.phys_end
     );
 
+    // 引导关键 .kmod（BootInfo v4 交接；ahci/virtio_blk）。缺件不阻塞：
+    // 根盘驱动缺席时内核侧走 Faulted/空转路径（与硬件缺席同语义）。
+    // 槽位号 = abi::kmod 常量（KMOD_AHCI=0、KMOD_VIRTIO_BLK=1）；
+    // 装载器与 abi crate 无依赖，故字面量化并在 build.js 侧对账。
+    let mut kmod_regions = [bootinfo::KmodRegion {
+        slot: 0,
+        reserved: 0,
+        phys: 0,
+        len: 0,
+    }; 2];
+    let mut kmod_count = 0usize;
+    for (slot, name) in [
+        (0u32, "ahci.kmod"),
+        (1u32, "virtio_blk.kmod"),
+    ] {
+        match loader::load_kmod(name.as_bytes()) {
+            Ok((phys, len)) => {
+                log::info!("kmod {} at {:#x} ({} bytes)", name, phys, len);
+                kmod_regions[kmod_count] = bootinfo::KmodRegion {
+                    slot,
+                    reserved: 0,
+                    phys,
+                    len,
+                };
+                kmod_count += 1;
+            }
+            Err(e) => {
+                log::warn!("kmod {} missing: {}", name, e);
+            }
+        }
+    }
+
     // 显示启动状态（仅 F12 路径）
     if display_available {
         ensure_display(&mut display, resolution);
@@ -209,15 +241,25 @@ fn boot_kernel(
         MemoryType::LOADER_DATA,
         1,
     );
+    // v4：KmodRegion 数组页（与 BootInfo 同策略：恒等映射窗内、
+    // LOADER_DATA、ExitBootServices 后存活）。
+    let kmod_info_alloc = uefi::boot::allocate_pages(
+        AllocateType::MaxAddress(BOOTSTRAP_IDENTITY_LIMIT - 1),
+        MemoryType::LOADER_DATA,
+        1,
+    );
 
-    let (mem_map_ptr, boot_info_ptr) = match (map_alloc, boot_info_alloc) {
-        (Ok(m), Ok(b)) => (m.as_ptr() as u64, b.as_ptr() as u64),
-        (Err(_), _) | (Ok(_), Err(_)) => {
-            log::error!("Failed to allocate pages");
-            show_console_error("MEM_ALLOC_FAILED", lang::get("mem_fail", *lang), false);
-            uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None);
-        }
-    };
+    let (mem_map_ptr, boot_info_ptr, kmod_info_ptr) =
+        match (map_alloc, boot_info_alloc, kmod_info_alloc) {
+            (Ok(m), Ok(b), Ok(k)) => {
+                (m.as_ptr() as u64, b.as_ptr() as u64, k.as_ptr() as u64)
+            }
+            _ => {
+                log::error!("Failed to allocate pages");
+                show_console_error("MEM_ALLOC_FAILED", lang::get("mem_fail", *lang), false);
+                uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None);
+            }
+        };
 
     // Capture this while the UEFI system table is still usable. The RSDP
     // itself remains valid after ExitBootServices.
@@ -294,6 +336,22 @@ fn boot_kernel(
     if acpi_rsdp != 0 {
         boot_info.loader_flags |= bootinfo::BOOT_INFO_ACPI_VALID;
         boot_info.acpi_rsdp = acpi_rsdp;
+    }
+
+    // v4：引导 kmod 区数组落页 + 置位。数组页与 BootInfo 同在恒等
+    // 映射窗内，内核 load_boot_modules 经该裸指针读取。
+    if kmod_count > 0 {
+        for i in 0..kmod_count {
+            unsafe {
+                core::ptr::write(
+                    (kmod_info_ptr as *mut bootinfo::KmodRegion).add(i),
+                    kmod_regions[i],
+                );
+            }
+        }
+        boot_info.loader_flags |= bootinfo::BOOT_INFO_KMODS_VALID;
+        boot_info.kmods = kmod_info_ptr as *const bootinfo::KmodRegion;
+        boot_info.kmods_len = kmod_count;
     }
 
     unsafe {

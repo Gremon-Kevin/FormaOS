@@ -3,13 +3,9 @@ name = "libtty"
 version = "0.1.0"
 edition = "2021"
 
-[dependencies]
-std = { version = "0.0.0" }
+# 纯 no_std 行规程库：零依赖、零 syscall（IO 由调用者执行）。
+# 2026-10-21 统一精简：删除幽灵依赖 std = "0.0.0"（无消费者的陈迹），
+# 本库成为行规程唯一实现源，system/tty 以 path 依赖引用。
 
 [lib]
 path = "src/lib.rs"
-
-[profile.release]
-opt-level = "s"
-lto = true
-panic = "abort"

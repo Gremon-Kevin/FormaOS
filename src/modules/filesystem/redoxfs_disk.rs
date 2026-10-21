@@ -20,9 +20,8 @@ pub struct FormaDisk {
 impl FormaDisk {
     /// 根卷:初始化块缓存层(总块数 = 分区大小 - 快照日志区)。
     pub fn new() -> Self {
-        let part_bytes = (crate::ahci::disk_sectors(0)
-            .unwrap_or(0)
-            .saturating_sub(crate::ahci::root_partition_lba()))
+        let part_bytes = crate::blkcache::k_ahci_disk_sectors(0)
+            .saturating_sub(crate::blkcache::k_ahci_root_lba())
             * 512;
         let total = part_bytes.saturating_sub(SNAP_LOG_BYTES) / 4096;
         let log_blocks = SNAP_LOG_BYTES / 4096;
@@ -45,10 +44,10 @@ impl FormaDisk {
         if self.vol != 0 {
             return crate::blkcache::store_sectors(self.vol) * 512;
         }
-        let disk_bytes = crate::ahci::disk_sectors(0).unwrap_or(0) * 512;
+        let disk_bytes = crate::blkcache::k_ahci_disk_sectors(0) * 512;
         if self.vol == 0 {
             disk_bytes
-                .saturating_sub(crate::ahci::root_partition_lba() * 512)
+                .saturating_sub(crate::blkcache::k_ahci_root_lba() * 512)
                 .saturating_sub(SNAP_LOG_BYTES)
         } else {
             disk_bytes

@@ -456,49 +456,23 @@ fn set_checksum(set: &[u8]) -> u16 {
 // -----------------------------------------------------------------------
 // VFS 操作面
 // -----------------------------------------------------------------------
-
-fn dir_inode() -> crate::inode::Inode {
-    crate::inode::Inode {
-        ino: 0,
-        kind: crate::inode::InodeKind::Directory,
-        size: 0,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        mode: 0o755,
-        ctime: 0,
-        mtime: 0,
-    }
-}
-
-fn file_stat(size: u64) -> crate::inode::Inode {
-    crate::inode::Inode {
-        ino: 0,
-        kind: crate::inode::InodeKind::File,
-        size,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        mode: 0o644,
-        ctime: 0,
-        mtime: 0,
-    }
-}
+// 合成节点构造统一来自 crate::inode::Inode::{dir_default,file_default}
+// (2026-10-21 去重:本地 dir_inode/file_stat 删除)。
 
 pub fn lookup(disk: usize, rel: &str) -> Result<crate::inode::Inode, FsError> {
     let rel = rel.trim_start_matches('/');
     if rel.is_empty() {
-        return Ok(dir_inode());
+        return Ok(crate::inode::Inode::dir_default());
     }
     with_vol(disk, |v| {
         let (_, ent) = resolve(v, rel)?;
         match ent {
-            None => Ok(dir_inode()), // rel 为空不会到这里;防御
+            None => Ok(crate::inode::Inode::dir_default()), // rel 为空不会到这里;防御
             Some(e) => {
                 if e.attrs & ATTR_DIRECTORY != 0 {
-                    Ok(dir_inode())
+                    Ok(crate::inode::Inode::dir_default())
                 } else {
-                    Ok(file_stat(e.data_len))
+                    Ok(crate::inode::Inode::file_default(e.data_len))
                 }
             }
         }
@@ -1069,13 +1043,7 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
     (written, emitted)
 }
 
-pub fn no_op(_disk: usize, _rel: &str) -> Result<(), FsError> {
-    Ok(())
-}
-
-pub fn not_supported() -> FsError {
-    FsError::OperationNotPermitted
-}
+// (2026-10-21 精简:零引用的死代码 no_op/not_supported 已删。)
 
 // -----------------------------------------------------------------------
 // 卷标 / 卷名标记

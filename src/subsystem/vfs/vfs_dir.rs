@@ -11,7 +11,13 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     if crate::volumes::is_mountpoint(abs) {
         return Err(Errno::EBUSY);
     }
-    crate::fs_driver::FsBackend::for_path(abs).unlink(abs)
+    crate::fs_driver::FsBackend::for_path(abs).unlink(abs)?;
+    // 撕裂读防线：unlink 后旧节点块随时可被分配器复用——同路径 fd 的
+    // 缓存 node id 与 ELF 共享页缓存都必须失效（此前仅 write/truncate
+    // 挂钩，unlink/rename 漏掉 → 陈旧共享页继续被新 exec 命中）。
+    crate::elf::invalidate_shared_pages(abs);
+    fd::refresh_nodes_for_path(abs);
+    Ok(())
 }
 
 pub fn symlink(target: &str, link: &str) -> Result<(), Errno> {
@@ -68,6 +74,17 @@ pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
     bk_a.rename(sa, sb)?;
+
+    // 撕裂读防线：ELF 共享页按新旧路径各失效一遍；fd 侧分两步——
+    // ① refresh(新路径)：覆盖 rename 时,持新路径的旧目标 fd 刷到
+    //    覆盖者节点（无 open-保活架构下防陈旧块号撞复用块）；
+    // ② migrate(旧→新)：持旧路径的 fd 改写路径、保留 node_id
+    //    （rename_node 不换内容节点,POSIX 要求 fd 跟随文件；此前
+    //    对旧路径做 refresh 会把有效 node_id 刷成 0,fd 被杀死）。
+    crate::elf::invalidate_shared_pages(sa);
+    crate::elf::invalidate_shared_pages(sb);
+    fd::refresh_nodes_for_path(sb);
+    fd::migrate_paths_for_rename(sa, sb);
 
     // 挂载点改名:mv 的是被卷表标记的挂载点 → 卷表跟随新路径,并把
     // 新卷名持久化到卷自身(下次挂载保留原名)。

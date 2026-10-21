@@ -198,6 +198,7 @@ extern "C" {
     pub fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_int;
     pub fn timer_create( _: clockid_t, _: *mut sigevent, _: *mut timer_t, ) -> c_int;
     pub fn timer_settime( _: timer_t, _: c_int, _: *const itimerspec, _: *mut itimerspec, ) -> c_int;
+    pub fn timer_gettime( _: timer_t, _: *mut itimerspec, ) -> c_int;
     pub fn timer_delete(_: timer_t) -> c_int;
     pub fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int;
     pub fn select(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, errorfds: *mut fd_set, timeout: *mut timeval) -> c_int;
@@ -227,7 +228,10 @@ extern "C" {
     pub fn pthread_self() -> pthread_t;
     pub fn pthread_setname_np(_: pthread_t, _: *const c_char) -> c_int;
     pub fn __errno_location() -> *mut c_int;
-    pub fn errno_location() -> *mut c_int;
+    // 2026-10-21 符号统一:裸名 errno_location 声明已删(一方零调用者,
+    // errno 定位唯一走 C ABI 标准名)。实现侧 libsystem.so 仍保留裸名
+    // ABI 别名——预编译 coreutils 的 PLT 有 70 处调用点,属二进制兼容
+    // 契约(见 impl_x86_64.rs 注释);声明层不收编,防止新增一方调用点。
     pub fn set_errno(errno: c_int);
     pub fn pthread_mutex_init(mutex: *mut pthread_mutex_t, _: *const c_void) -> c_int;
     pub fn pthread_mutex_lock(mutex: *mut pthread_mutex_t) -> c_int;
@@ -363,10 +367,9 @@ extern "C" {
     pub fn getsid(pid: pid_t) -> pid_t;
     pub fn tcgetpgrp(fd: c_int) -> pid_t;
     pub fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int;
-    pub fn forma_dsm_lookup(name: *const c_char) -> c_long;
-    pub fn forma_dsm_attach(shm: u64) -> c_long;
-    pub fn forma_pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
-    pub fn forma_pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
+    // 2026-10-21 声明层去重：dsm_lookup/attach、pty_alloc/query
+    // 与 libsystem-sys(libsystem::api) 的声明重复且经 libc 路径零调用者，
+    // 已删除——私有扩展接口只由 libSystem 自己的绑定层暴露。
     pub fn setsid() -> pid_t;
     pub fn setgroups(size: size_t, list: *const gid_t) -> c_int;
     // -- 用户管理面（libsystem 动态符号）：initgroups/getgrouplist 为
@@ -405,5 +408,6 @@ extern "C" {
     pub fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int;
     pub fn pthread_key_delete(key: pthread_key_t) -> c_int;
     pub fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t, abstime: *const timespec) -> c_int;
-    pub fn tty_col() -> c_int;
+    // tty_col 为 FormaOS 私有扩展，2026-10-21 声明层去重：仅保留
+    // libsystem-sys(libsystem::api) 一处声明。
 }

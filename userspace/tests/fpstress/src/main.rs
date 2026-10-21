@@ -14,35 +14,19 @@
 //       以及内核多页共享对象 attach（anon_shm_pages 多页映射）。
 use libc;
 use libdsm::FramePoolHeader;
+// put_str/put_u64 统一来自 libsystem::util(2026-10-21 去重)。
+use libsystem::util::{put_str, put_u64};
 
 fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_shm_create(name.as_ptr() as *const libc::c_char, pages) }
+    unsafe { libsystem::api::shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
 fn dsm_shm_attach(shm: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_dsm_attach(shm) }
+    unsafe { libsystem::api::dsm_attach(shm) }
 }
 fn exit(code: i64) -> ! {
     unsafe { libc::exit(code as i32) }
 }
 
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
-fn put_u64(v: u64) {
-    if v == 0 {
-        put_str("0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut n = v;
-    let mut i = 19;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-    }
-    let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
-}
 
 const FRAMES: u32 = 4;
 const FRAME_SIZE: u32 = 512;

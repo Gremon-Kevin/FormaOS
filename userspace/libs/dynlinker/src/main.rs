@@ -556,10 +556,22 @@ pub extern "C" fn main() {
 
     let main_ph = unsafe { phdrs(phdr, phnum, phent) };
     // 启动耗时遥测(DYNLINKER_DEBUG=true 时输出到 stderr)。
+    // 分段戳(deps/tls/reloc/perm/eh/init)为累计值:上阶段与本阶段
+    // 之差即该阶段耗时——per-exec 启动税归因(2026-10-14 提速治理)。
     let t0 = {
         let mut ts = os::Timespec::default();
         unsafe { os::clock_gettime(1, &mut ts) };
         ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+    };
+    let dbg = diagnostic::debug_enabled();
+    let stamp = |label: &[u8]| {
+        if !dbg {
+            return;
+        }
+        let mut ts = os::Timespec::default();
+        unsafe { os::clock_gettime(1, &mut ts) };
+        let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
+        diagnostic::report_u64(label, ms.saturating_sub(t0));
     };
     let main_base = main_ph
         .iter()
@@ -584,19 +596,29 @@ pub extern "C" fn main() {
     let closure_images = launch_closure
         .as_ref()
         .map(|closure| closure.images.as_slice());
-    if closure_images.is_none() {
-    }
-    let (manager_result, _closure_used) = match closure_images {
+    let (manager_result, closure_used) = match closure_images {
         Some(images) => match runtime::ImageManager::startup_with_closure(main.clone(), images) {
             Ok(manager) => (Ok(manager), true),
             Err(_) => (startup_untrusted(main), false),
         },
         None => (startup_untrusted(main), false),
     };
+    // 2026-10-21:启动路径必须显式可辨(closure.js 契约:trusted 闭包 PASS,
+    // 或显式 untrusted 回退)。旧 unavailable/namespace: UNTRUSTED 标记在
+    // 严格两级查找重做与 af00cc2 调试清理中被删,断言悬空;且 trusted 分支
+    // 历史上从无输出(测试的 closure 分支从未可能命中)。按互斥双分支恢复,
+    // 不受 DYNLINKER_DEBUG 门控——这是测试契约标记,非调试遥测。
+    if closure_used {
+        diagnostic::report(b"[dynlinker] launch closure: PASS\n");
+    } else {
+        diagnostic::report(b"[dynlinker] launch closure: unavailable\n");
+        diagnostic::report(b"[dynlinker] namespace: UNTRUSTED\n");
+    }
     let mut manager = match manager_result {
         Ok(manager) => manager,
         Err(error) => { diagnostic::report(b"dynlinker: dependency load failed: "); diagnostic::report(error.as_bytes()); diagnostic::fatal(b"\n"); }
     };
+    stamp(b"[dynlk] deps ms=");
     let loader_base = aux(7);
     if loader_base != 0 {
         let mut loader = match unsafe { Image::from_loaded(loader_base) } {
@@ -631,9 +653,11 @@ pub extern "C" fn main() {
             diagnostic::fatal(b"dynlinker: TLS registration failed\n");
         }
     }
+    stamp(b"[dynlk] tls ms=");
     if manager.apply_relocations().is_err() {
         diagnostic::fatal(b"dynlinker: relocation failed\n");
     }
+    stamp(b"[dynlk] reloc ms=");
     for image in manager.images_mut() {
         image.set_state(LifecycleState::Relocated);
     }
@@ -643,12 +667,15 @@ pub extern "C" fn main() {
     if lifecycle::tighten_permissions(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: mprotect failed\n");
     }
+    stamp(b"[dynlk] perm ms=");
     if lifecycle::register_eh_frames(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: EH frame registration failed\n");
     }
+    stamp(b"[dynlk] eh ms=");
     if lifecycle::run_initializers(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: initializer failed\n");
     }
+    stamp(b"[dynlk] init ms=");
     for image in manager.images_mut() {
         image.set_state(LifecycleState::Initialized);
     }

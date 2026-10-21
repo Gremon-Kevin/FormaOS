@@ -4,7 +4,7 @@
 // 直连,与 AHCI 同层);本服务只处理 USB 外设类:
 //   HID — SYS_UDRV_HID_READ 取原始中断端点报表 → 解码(Set-1 差分)→
 //         SYS_UDRV_INPUT_INJECT 注入内核输入路径
-//   DSM — 键盘/鼠标上线时 forma_driver_register,主循环心跳,设备表
+//   DSM — 键盘/鼠标上线时 driver_register,主循环心跳,设备表
 //         devmgr 可见
 // 存储设备的登记/挂载与 AHCI 完全一致(存储注册表统一编号),不经本服务。
 
@@ -203,6 +203,38 @@ fn hid_pump() -> u32 {
 }
 
 fn main() {
+    // 启动归因遥测:main 进入时刻(墙内单调钟;dbg 串口)。
+    {
+        let ms = kapi::now_ns() / 1_000_000;
+        let mut line = [0u8; 40];
+        let p = b"[usbdrv] main t=";
+        let mut i = 0usize;
+        while i < p.len() {
+            line[i] = p[i];
+            i += 1;
+        }
+        let mut digits = [0u8; 20];
+        let mut dn = 0usize;
+        let mut n = ms;
+        loop {
+            digits[dn] = b'0' + (n % 10) as u8;
+            dn += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        while dn > 0 {
+            dn -= 1;
+            line[i] = digits[dn];
+            i += 1;
+        }
+        line[i] = b'm';
+        line[i + 1] = b's';
+        line[i + 2] = b'\n';
+        i += 3;
+        klog(core::str::from_utf8(&line[..i]).unwrap_or("[usbdrv] main\n"));
+    }
     klog("[usbdrv] starting (HID class; storage in kernel)\n");
     loop {
         // 阻塞式报表泵:hid_read 空手时在内核阻塞(IRQ 灌入报表即唤醒,

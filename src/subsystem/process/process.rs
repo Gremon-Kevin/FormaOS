@@ -7,6 +7,9 @@ mod threads;
 #[path = "process_types.rs"]
 mod types;
 
-pub use table::{discard, exit, init, reap, spawn, table_locked, with_table};
+pub use table::{
+    discard, exit, init, reap, snapshot_for_audit, spawn, table_locked, try_with_table, with_table,
+    AuditProc, TRACED_PROCS,
+};
 pub use threads::{alive, find, list};
 pub use types::*;

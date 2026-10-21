@@ -14,14 +14,14 @@ use core::{
 };
 use unwinding::custom_eh_frame_finder::{self, EhFrameFinder, FrameInfo, FrameInfoKind};
 // ABI 编号来自独立 crate（阶段一收敛）。
-pub(crate) use forma_abi as forma_abi;
-const SYS_READ: u64 = forma_abi::SYS_READ as u64;
-const SYS_WRITE: u64 = forma_abi::SYS_WRITE as u64;
-const SYS_OPEN: u64 = forma_abi::SYS_OPEN as u64;
-const SYS_CLOSE: u64 = forma_abi::SYS_CLOSE as u64;
-const SYS_GETPID: u64 = forma_abi::SYS_GETPID as u64;
-const SYS_MMAP: u64 = forma_abi::SYS_MMAP as u64;
-const SYS_MUNMAP: u64 = forma_abi::SYS_MUNMAP as u64;
+pub(crate) use abi;
+const SYS_READ: u64 = abi::SYS_READ as u64;
+const SYS_WRITE: u64 = abi::SYS_WRITE as u64;
+const SYS_OPEN: u64 = abi::SYS_OPEN as u64;
+const SYS_CLOSE: u64 = abi::SYS_CLOSE as u64;
+const SYS_GETPID: u64 = abi::SYS_GETPID as u64;
+const SYS_MMAP: u64 = abi::SYS_MMAP as u64;
+const SYS_MUNMAP: u64 = abi::SYS_MUNMAP as u64;
 const PAGE_SIZE: usize = 4096;
 extern "C" {
     fn __dynlinker_dlopen(path: *const u8, flags: u64) -> u64;
@@ -445,8 +445,9 @@ pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
 }
 
 // FormaOS runtime: libc patch version probe (resolved via -lsystem).
+// 2026-10-21 符号统一：原 forma_libc_version_patch 前缀已删。
 #[no_mangle]
-pub extern "C" fn forma_libc_version_patch() -> u32 {
+pub extern "C" fn libc_version_patch() -> u32 {
     189
 }
 
@@ -549,26 +550,10 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut u8, alignment: usize, siz
 pub extern "C" fn system_abi_version() -> u32 {
     1
 }
-#[no_mangle]
-pub unsafe extern "C" fn system_read(fd: u32, buf: *mut u8, len: usize) -> i32 {
-    syscall3(SYS_READ, fd as u64, buf as u64, len as u64)
-}
-#[no_mangle]
-pub unsafe extern "C" fn forma_sys_write(fd: u32, buf: *const u8, len: usize) -> i32 {
-    syscall3(SYS_WRITE, fd as u64, buf as u64, len as u64)
-}
-#[no_mangle]
-pub unsafe extern "C" fn system_open(path: *const u8, flags: u32) -> i32 {
-    syscall2(SYS_OPEN, path as u64, flags as u64)
-}
-#[no_mangle]
-pub extern "C" fn system_close(fd: u32) -> i32 {
-    unsafe { syscall1(SYS_CLOSE, fd as u64) }
-}
-#[no_mangle]
-pub extern "C" fn system_getpid() -> i32 {
-    unsafe { syscall0(SYS_GETPID) }
-}
+// 2026-10-21 符号精简：原裸 syscall 家族 system_read/forma_sys_write/
+// system_open/system_close/system_getpid 全部零调用者(dynrt 有自己的
+// 自举 syscall 层)，已删除。控制台写闸 system_write(enable) 见
+// impl_x86_64.rs(SYS_SYSTEM_WRITE=743)。
 #[no_mangle]
 pub unsafe extern "C" fn dlopen(path: *const u8, flags: i32) -> *mut u8 {
     __dynlinker_dlopen(path, flags as u64) as *mut u8
@@ -715,7 +700,8 @@ fn ensure_eh_frame_finder() {
 }
 #[inline(never)]
 unsafe fn dbg(msg: &[u8]) {
-    unsafe { forma_sys_write(2, msg.as_ptr(), msg.len()); }
+    // 直接走裸 syscall(SYS_WRITE)：forma_sys_write 死包装删除后的内联形态。
+    syscall3(SYS_WRITE, 2, msg.as_ptr() as u64, msg.len() as u64);
 }
 // The loader calls these for every PT_GNU_EH_FRAME mapping. `unwinding`
 // performs the DWARF parsing and implements the complete `_Unwind_*` ABI.
@@ -868,28 +854,31 @@ static FINI_CXA: extern "C" fn() = cxa_finalize_all;
 mod api;
 pub use api::*;
 mod entry;
+pub mod fbconsole;
+pub mod font;
+mod font_sparse;
 mod impl_x86_64;
 mod posix;
-pub use impl_x86_64::{read, write, open, openat, close, exp, log, fork, vfork, execve, wait4, exit, getpid, getppid, getuid, geteuid, getgid, getegid, kill, getcwd, chdir, unlink, rename, mkdir, rmdir, dup, dup2, pipe, pipe2, lseek, ftruncate, fstat, fstatat, stat, fchmod, fchown, brk, mmap, munmap, mprotect, msync, ioctl, select, poll, TIOCGWINSZ, FIONREAD, winsize, clock_gettime, clock_getres, timer_create, timer_settime, timer_delete, nanosleep, sigaction, sigprocmask, sigreturn, getrlimit, setrlimit, getrandom, sysconf, sched_yield, fcntl, arch_prctl, getdents64, set_tid_address, gettid, reboot, clone, prlimit64, access, umask, mkdirat, fchdir, setuid, setgid, seteuid, setegid, setreuid, setregid, setresuid, setresgid, getresuid, getresgid, futex, S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK, S_IRWXU, S_IRUSR, S_IWUSR, S_IXUSR, S_IRWXG, S_IRGRP, S_IWGRP, S_IXGRP, S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX, S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK, abort, _exit, opendir, closedir, readdir_r, fdopendir, dirfd, fsync, chmod, chown, lchown, faccessat, fchmodat, fchownat, mkfifo, readlink, realpath, symlink, linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat, setenv, unsetenv, getenv, gethostname, getaddrinfo, freeaddrinfo, gai_strerror, socketpair, socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt, strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp, getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp, forma_vol_mount, forma_vol_umount, forma_vol_scan, forma_vol_name, forma_pointer_poll,
-forma_udrv_hid_read, forma_udrv_input_inject, forma_udrv_dbg_print,
-forma_dsm_lookup, forma_dsm_attach, forma_pty_alloc, forma_pty_query, forma_driver_register, forma_driver_heartbeat, forma_driver_set_state, forma_console_write, forma_port_recv_timeout, forma_ns_watch, forma_ns_set_info, forma_shm_resize, forma_kstat, forma_proc_info, forma_proc_env, forma_rtc_read, forma_ns_list_ex, forma_send_with_reply, forma_port_create_ex, forma_port_send_ex, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
+pub use impl_x86_64::{read, write, open, openat, close, exp, log, fork, vfork, execve, wait4, exit, getpid, getppid, getuid, geteuid, getgid, getegid, kill, getcwd, chdir, unlink, rename, mkdir, rmdir, dup, dup2, pipe, pipe2, lseek, ftruncate, fstat, fstatat, stat, fchmod, fchown, brk, mmap, munmap, mprotect, msync, ioctl, select, poll, TIOCGWINSZ, FIONREAD, winsize, clock_gettime, clock_getres, timer_create, timer_settime, timer_delete, nanosleep, sigaction, sigprocmask, sigreturn, getrlimit, setrlimit, getrandom, sysconf, sched_yield, fcntl, arch_prctl, getdents64, set_tid_address, gettid, reboot, clone, prlimit64, access, umask, mkdirat, fchdir, setuid, setgid, seteuid, setegid, setreuid, setregid, setresuid, setresgid, getresuid, getresgid, futex, S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK, S_IRWXU, S_IRUSR, S_IWUSR, S_IXUSR, S_IRWXG, S_IRGRP, S_IWGRP, S_IXGRP, S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX, S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK, abort, _exit, opendir, closedir, readdir_r, fdopendir, dirfd, fsync, chmod, chown, lchown, faccessat, fchmodat, fchownat, mkfifo, readlink, realpath, symlink, linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat, setenv, unsetenv, getenv, gethostname, getaddrinfo, freeaddrinfo, gai_strerror, socketpair, socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt, strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp, getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp, vol_mount, vol_umount, vol_scan, vol_name, pointer_poll,
+udrv_hid_read, udrv_input_inject, udrv_dbg_print,
+dsm_lookup, dsm_attach, pty_alloc, pty_query, driver_register, driver_heartbeat, driver_set_state, port_recv_timeout, ns_watch, ns_set_info, shm_resize, kstat, proc_info, proc_env, rtc_read, ns_list_ex, port_create_ex, port_send_ex, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
 pub use posix::*;
 // Forma extensions: process table query / scheduler stats (used by init).
 #[no_mangle]
-pub unsafe extern "C" fn forma_getprocs(buf: *mut u8, len: usize) -> i64 {
-    unsafe { syscall6_raw(crate::forma_abi::SYS_GETPROCS as u64, buf as u64, len as u64, 0, 0, 0, 0) as i64 }
+pub unsafe extern "C" fn getprocs(buf: *mut u8, len: usize) -> i64 {
+    unsafe { syscall6_raw(crate::abi::SYS_GETPROCS as u64, buf as u64, len as u64, 0, 0, 0, 0) as i64 }
 }
 #[no_mangle]
-pub unsafe extern "C" fn forma_schedstat(pid: i32) -> u64 {
-    forma_last_sched(pid)
+pub unsafe extern "C" fn schedstat(pid: i32) -> u64 {
+    last_sched(pid)
 }
 #[no_mangle]
-pub unsafe extern "C" fn forma_boot_log_dump(buf: *mut u8, len: usize) -> isize {
-    unsafe { syscall6_raw(crate::forma_abi::SYS_BOOT_LOG_DUMP as u64, buf as u64, len as u64, 0, 0, 0, 0) as isize }
+pub unsafe extern "C" fn boot_log_dump(buf: *mut u8, len: usize) -> isize {
+    unsafe { syscall6_raw(crate::abi::SYS_BOOT_LOG_DUMP as u64, buf as u64, len as u64, 0, 0, 0, 0) as isize }
 }
 #[no_mangle]
-pub unsafe extern "C" fn forma_last_sched(pid: i32) -> u64 {
-    unsafe { syscall6_raw(crate::forma_abi::SYS_LAST_SCHED as u64, pid as u64, 0, 0, 0, 0, 0) }
+pub unsafe extern "C" fn last_sched(pid: i32) -> u64 {
+    unsafe { syscall6_raw(crate::abi::SYS_LAST_SCHED as u64, pid as u64, 0, 0, 0, 0, 0) }
 }
 pub use posix::sendfile;
 

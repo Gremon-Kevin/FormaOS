@@ -8,12 +8,12 @@ fn main() {
     let pid = unsafe { libc::getpid() };
     println!("[schedprobe] pid={}", pid);
     for i in 0..3u32 {
-        let rt = unsafe { libsystem::forma_api::forma_schedstat(pid) };
+        let rt = unsafe { libsystem::api::schedstat(pid) };
         println!("[schedprobe] sample {}: runtime_ticks={}", i, rt);
         let req = libc::timespec { tv_sec: 1, tv_nsec: 0 };
         let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
     }
-    let rt = unsafe { libsystem::forma_api::forma_schedstat(pid) };
+    let rt = unsafe { libsystem::api::schedstat(pid) };
     println!("[schedprobe] final: runtime_ticks={}", rt);
     println!("[schedprobe] done");
 }

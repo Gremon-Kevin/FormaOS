@@ -1,7 +1,20 @@
-// src/vga.rs — VGA text-mode 80x25 driver（含 ANSI/VT100 转义序列解析）
+// vga.rs — 内核维护模式 text console(80x24,含 ANSI/VT100 解析)。
+//
+// 架构(用户拍板 2026-10-09):字体渲染(TTF/OTF 解析+光栅化)、字形
+// alpha 位图 LRU(原内核 glyph_store,已删)、宽字符判定**全部在用户态**
+// libsystem 进程内字体栈;内核 console 只用内置 Terminus 8x16 点阵渲染
+// **内核自身**输出(早期启动/panic/维护模式),一切码点单格放置。
+// 用户字节流的 CJK 渲染由用户态 fbconsole 合成像素后经 SYS_FB_BLIT
+// 搬运;SYS_FB_TAKEOVER 后内核 GPU 镜像/硬件光标/指针 sprite 停用
+// (串口、boot log、cells 网格照旧维护)。
 use crate::io;
 use core::fmt;
 use core::ptr;
+use abi::kmod::{Kfn_gpu_cb_cursor, Kfn_gpu_cb_flush, Kfn_gpu_cb_flush_rect};
+// console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
+// 内核 vga.rs 与用户态 libsystem fbconsole.rs 共用 forma-concore,
+// 字节流端口语义(sys_console_write / console_write)零漂移。
+use concore::{decode_utf8_step, AnsiParser, ParserStep, Utf8State, Utf8Step};
 
 const VGA_BASE: usize = 0xB8000;
 const COLS: usize = 80;
@@ -42,8 +55,8 @@ struct FramebufferConsole {
     stride: usize,
     bgr: bool,
     scale: usize,
-    flush: Option<unsafe fn()>,
-    flush_rect: Option<unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32)>,
+    flush: Option<Kfn_gpu_cb_flush>,
+    flush_rect: Option<Kfn_gpu_cb_flush_rect>,
 }
 
 impl FramebufferConsole {
@@ -134,64 +147,96 @@ impl FramebufferConsole {
     fn put_pixel_at(&self, base: usize, x: usize, y: usize, color: u32) {
         unsafe { *((base + y * self.stride + x * 4) as *mut u32) = color; }
     }
-    fn draw_cell(&self, row: usize, col: usize, byte: u8, attr: u8) {
+    /// 单格渲染(维护模式)。字形来源只有内置 Terminus 8x16 点阵;
+    /// 未承载(BMP 外或 font_lookup 无映射)画占位框。用户字节流的
+    /// TTF/CJK 渲染在用户态 fbconsole,不经此路径。
+    fn draw_cell(&self, row: usize, col: usize, ch: u32, attr: u8) {
         let cell_w = (FONT_WIDTH + 1) * self.scale;
         let cell_h = (FONT_HEIGHT + 1) * self.scale;
         let x0 = 16 + col * cell_w;
         let y0 = 16 + row * cell_h;
         let fg = self.color(attr & 0x0f);
         let bg = self.color(attr >> 4);
-        let glyph = font_8x16::font_lookup(byte as u16);
-        for y in 0..FONT_HEIGHT {
-            let row_byte = font_8x16::FONT_BYTES[glyph * 16 + y];
-            for x in 0..FONT_WIDTH {
-                let on = row_byte & (0x80 >> x) != 0;
-                let color = if on { fg } else { bg };
-                for sy in 0..self.scale {
-                    for sx in 0..self.scale {
-                        self.put_pixel(x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
-                        if self.pixels2 != 0 {
-                            self.put_pixel_at(self.pixels2, x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
+
+        // 背景铺满单格
+        for x in 0..cell_w {
+            for sy in 0..cell_h {
+                self.put_pixel(x0 + x, y0 + sy, bg);
+                if self.pixels2 != 0 {
+                    self.put_pixel_at(self.pixels2, x0 + x, y0 + sy, bg);
+                }
+            }
+        }
+
+        if ch == b' ' as u32 {
+            return; // 空格:背景已铺,无前景
+        }
+
+        // ① Terminus 8x16 点阵(BMP 内、font_lookup 有映射)
+        if ch <= 0xFFFF {
+            let glyph = font_8x16::font_lookup(ch as u16);
+            if glyph != 0 {
+                for y in 0..FONT_HEIGHT {
+                    let row_byte = font_8x16::FONT_BYTES[glyph * 16 + y];
+                    for x in 0..FONT_WIDTH {
+                        let on = row_byte & (0x80 >> x) != 0;
+                        let color = if on { fg } else { bg };
+                        for sy in 0..self.scale {
+                            for sx in 0..self.scale {
+                                self.put_pixel(x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
+                                if self.pixels2 != 0 {
+                                    self.put_pixel_at(self.pixels2, x0 + x * self.scale + sx, y0 + y * self.scale + sy, color);
+                                }
+                            }
                         }
                     }
                 }
-            }
-            for sx in 0..self.scale {
-                self.put_pixel(x0 + FONT_WIDTH * self.scale + sx, y0 + y * self.scale, bg);
+                return;
             }
         }
-        for x in 0..cell_w {
-            for sy in 0..self.scale {
-                self.put_pixel(x0 + x, y0 + FONT_HEIGHT * self.scale + sy, bg);
-            }
-        }
-        // batch flush by caller
+
+        // ② 占位框(细线,明确"未承载字形")
+        draw_placeholder_box(self, x0, y0, cell_w - 1, cell_h - 1, fg);
     }
 }
 
-// ANSI 状态机状态
-#[derive(Clone, Copy, PartialEq)]
-enum AnsiState {
-    Normal,
-    Esc,        // 收到 ESC (0x1B)
-    CsiBracket, // 收到 ESC [
-    CsiO,       // 收到 ESC O （SS3，方向键 backup）
-    Param,      // 正在累积 CSI 参数
-}
+// ANSI 状态机:2026-10-21 起收敛至 forma-concore(AnsiParser),本文件
+// 不再有本地副本;渲染侧只保留 dispatch_csi 命令解释。
 
 #[derive(Clone, Copy)]
 struct Cell {
-    byte: u8,
+    /// Unicode 码点(UTF-8 解码后)。legacy B8000 文本缓冲只取低 8 位
+    /// (ASCII 截断);framebuffer 渲染走全码点。宽字符判定/双格放格
+    /// 在用户态 fbconsole,内核维护 console 一律单格。
+    ch: u32,
     attr: u8,
 }
 
-const EMPTY_CELL: Cell = Cell {
-    byte: b' ',
-    attr: 0x0f,
-};
+const EMPTY_CELL: Cell = Cell { ch: b' ' as u32, attr: 0x0f };
 
-const MAX_PARAMS: usize = 4;
-const MAX_PARAM_LEN: usize = 8;
+/// 未承载字形时画细框(1px 边,内部 bg),单格宽。
+fn draw_placeholder_box(fb: &FramebufferConsole, x0: usize, y0: usize, w: usize, h: usize, fg: u32) {
+    // 顶/底
+    for x in 0..=w {
+        for d in 0..1usize {
+            fb.put_pixel(x0 + x, y0 + d, fg);
+            fb.put_pixel(x0 + x, y0 + h - d, fg);
+        }
+    }
+    // 左/右
+    for y in 0..=h {
+        fb.put_pixel(x0, y0 + y, fg);
+        if w > 1 {
+            fb.put_pixel(x0 + w, y0 + y, fg);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
+// UTF-8 增量解码与 ANSI/CSI 协议层:forma-concore 唯一实现源(本文件
+// 此前的手抄副本已删)。sys_console_write 是字节流端口,所有调用方
+// 无论是 tty 还是内核自身 print! 都自动获得解码。
+// -----------------------------------------------------------------------
 
 /// Foreground/background colour nibbles (standard CGA palette).
 #[allow(dead_code)]
@@ -226,20 +271,17 @@ pub struct Writer {
     col: usize,
     row: usize,
     attr: u8,
-    // ANSI 状态机
-    ansi_state: AnsiState,
-    ansi_params: [[u8; MAX_PARAM_LEN]; MAX_PARAMS],
-    ansi_plens: [usize; MAX_PARAMS],
-    ansi_nparam: usize,
-    ansi_subparam: bool, // CSI ? 前缀（private mode）
+    utf8: Utf8State,
+    /// ANSI/CSI 协议状态机(forma-concore,与用户态 fbconsole 同源)
+    ansi: AnsiParser,
     framebuffer: Option<FramebufferConsole>,
-    flush: Option<unsafe fn()>,
-    flush_rect: Option<unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32)>,
+    flush: Option<Kfn_gpu_cb_flush>,
+    flush_rect: Option<Kfn_gpu_cb_flush_rect>,
     cells: [Cell; COLS * ROWS],
     sw_row: usize,
     sw_col: usize,
     sw_dirty: bool,
-    cursor_move: Option<unsafe fn(x: u32, y: u32, visible: bool)>,
+    cursor_move: Option<Kfn_gpu_cb_cursor>,
 }
 
 // -----------------------------------------------------------------------
@@ -291,11 +333,12 @@ impl Writer {
             col: 0,
             row: 0,
             attr: 0x0F, // white on black
-            ansi_state: AnsiState::Normal,
-            ansi_params: [[0u8; MAX_PARAM_LEN]; MAX_PARAMS],
-            ansi_plens: [0usize; MAX_PARAMS],
-            ansi_nparam: 0,
-            ansi_subparam: false,
+            utf8: Utf8State {
+                need: 0,
+                acc: 0,
+                min: 0,
+            },
+            ansi: AnsiParser::new(),
             framebuffer: None,
             flush: None,
             flush_rect: None,
@@ -314,26 +357,31 @@ impl Writer {
     pub fn clear(&mut self) {
         for r in 0..ROWS {
             for c in 0..COLS {
-                self.write_cell(r, c, b' ');
+                self.write_cell(r, c, b' ' as u32);
             }
         }
         self.col = 0;
         self.row = 0;
     }
 
-    fn write_cell(&mut self, row: usize, col: usize, byte: u8) {
-        self.write_cell_attr(row, col, byte, self.attr);
+    fn write_cell(&mut self, row: usize, col: usize, ch: u32) {
+        self.write_cell_attr(row, col, ch, self.attr);
     }
 
-    fn write_cell_attr(&mut self, row: usize, col: usize, byte: u8, attr: u8) {
+    fn write_cell_attr(&mut self, row: usize, col: usize, ch: u32, attr: u8) {
         let offset = (row * COLS + col) * 2;
-        self.cells[row * COLS + col] = Cell { byte, attr };
+        self.cells[row * COLS + col] = Cell { ch, attr };
         unsafe {
-            ptr::write_volatile((VGA_BASE + offset) as *mut u8, byte);
+            ptr::write_volatile((VGA_BASE + offset) as *mut u8, (ch & 0xFF) as u8);
             ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, attr);
         }
+        // 用户态渲染器接管后 GPU 归其所有:内核只维护 cells/B8000/
+        // boot log/串口,不再向 framebuffer 写像素。
+        if takeover_active() {
+            return;
+        }
         if let Some(framebuffer) = self.framebuffer {
-            framebuffer.draw_cell(row, col, byte, attr);
+            framebuffer.draw_cell(row, col, ch, attr);
         }
         if let Some(fr) = self.flush_rect {
             let scale = self.framebuffer.map(|fb| fb.scale).unwrap_or(1);
@@ -353,6 +401,9 @@ impl Writer {
     }
 
     fn redraw_framebuffer(&self) {
+        if takeover_active() {
+            return; // GPU 已由用户态渲染器接管,不重绘
+        }
         let Some(framebuffer) = self.framebuffer else {
             return;
         };
@@ -360,7 +411,7 @@ impl Writer {
         for row in 0..ROWS {
             for col in 0..COLS {
                 let cell = self.cells[row * COLS + col];
-                framebuffer.draw_cell(row, col, cell.byte, cell.attr);
+                framebuffer.draw_cell(row, col, cell.ch, cell.attr);
             }
         }
         // 全量重绘覆盖了指针 sprite——重盖一次
@@ -373,12 +424,12 @@ impl Writer {
         for r in 1..ROWS {
             for c in 0..COLS {
                 let cell = self.cells[r * COLS + c];
-                self.write_cell_attr(r - 1, c, cell.byte, cell.attr);
+                self.write_cell_attr(r - 1, c, cell.ch, cell.attr);
             }
         }
         // Clear last row.
         for c in 0..COLS {
-            self.write_cell(ROWS - 1, c, b' ');
+            self.write_cell(ROWS - 1, c, b' ' as u32);
         }
         self.row = ROWS - 1;
         self.redraw_framebuffer();
@@ -388,87 +439,13 @@ impl Writer {
     }
 
     pub fn write_byte(&mut self, byte: u8) {
-        match self.ansi_state {
-            // -------- 正常字符流 --------
-            AnsiState::Normal => {
-                if byte == 0x1B {
-                    self.ansi_state = AnsiState::Esc;
-                } else {
-                    self.write_raw(byte);
-                }
-            }
-            // -------- ESC 已收到 --------
-            AnsiState::Esc => match byte {
-                b'[' => {
-                    self.ansi_state = AnsiState::CsiBracket;
-                    self.ansi_nparam = 0;
-                    self.ansi_subparam = false;
-                    for i in 0..MAX_PARAMS {
-                        self.ansi_plens[i] = 0;
-                    }
-                }
-                b'O' => {
-                    self.ansi_state = AnsiState::CsiO;
-                }
-                _ => {
-                    self.ansi_state = AnsiState::Normal;
-                }
-            },
-            // -------- SS3 方向键（ESC O A/B/C/D）忽略 --------
-            AnsiState::CsiO => {
-                self.ansi_state = AnsiState::Normal;
-            }
-            // -------- ESC [ 已收到，等待参数和命令 --------
-            AnsiState::CsiBracket => {
-                match byte {
-                    b'?' => {
-                        self.ansi_subparam = true;
-                    }
-                    b'0'..=b'9' => {
-                        // 开始积累第一个参数
-                        self.ansi_nparam = 1;
-                        let p = &mut self.ansi_params[0];
-                        let l = &mut self.ansi_plens[0];
-                        if *l < MAX_PARAM_LEN {
-                            p[*l] = byte;
-                            *l += 1;
-                        }
-                        self.ansi_state = AnsiState::Param;
-                    }
-                    _ => {
-                        self.ansi_state = AnsiState::Normal;
-                        self.dispatch_csi(byte, 0);
-                    }
-                }
-            }
-            // -------- 正在累积 CSI 参数 --------
-            AnsiState::Param => {
-                match byte {
-                    b'0'..=b'9' => {
-                        let idx = if self.ansi_nparam == 0 {
-                            0
-                        } else {
-                            self.ansi_nparam - 1
-                        };
-                        let l = &mut self.ansi_plens[idx];
-                        if *l < MAX_PARAM_LEN {
-                            self.ansi_params[idx][*l] = byte;
-                            *l += 1;
-                        }
-                    }
-                    b';' => {
-                        if self.ansi_nparam < MAX_PARAMS {
-                            self.ansi_nparam += 1;
-                        }
-                    }
-                    _ => {
-                        // 终止符，执行 CSI 命令
-                        let n = self.ansi_nparam;
-                        self.ansi_state = AnsiState::Normal;
-                        self.dispatch_csi(byte, n);
-                    }
-                }
-            }
+        // 协议状态机在 forma-concore:Raw 走控制字符/UTF-8 上屏路径,
+        // Csi 终结分派渲染侧命令,转义序列内部字节吞掉不上屏(与用户态
+        // fbconsole 字节级同构)。
+        match self.ansi.feed(byte) {
+            ParserStep::Raw(b) => self.write_raw(b),
+            ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
+            ParserStep::Consumed => {}
         }
         // self.paint_sw_cursor(); // disabled: hangs at dynlinker_entry
     }
@@ -479,7 +456,7 @@ impl Writer {
             // 重画旧光标位置的字符（擦掉旧下划线）
             if self.sw_dirty {
                 let old = self.cells[self.sw_row * COLS + self.sw_col];
-                fb.draw_cell(self.sw_row, self.sw_col, old.byte, old.attr);
+                fb.draw_cell(self.sw_row, self.sw_col, old.ch, old.attr);
             }
             // 画新位置下划线
             fb.draw_underline(self.row, self.col);
@@ -489,68 +466,52 @@ impl Writer {
         }
     }
 
-    /// 解析累积的十进制参数，默认值为 `default`
-    fn get_param(&self, idx: usize, default: usize) -> usize {
-        if idx >= self.ansi_nparam || self.ansi_plens[idx] == 0 {
-            return default;
-        }
-        let mut v = 0usize;
-        let l = self.ansi_plens[idx];
-        for i in 0..l {
-            v = v * 10 + (self.ansi_params[idx][i] - b'0') as usize;
-        }
-        if v == 0 {
-            default
-        } else {
-            v
-        }
-    }
-
-    /// CSI 命令分派
-    fn dispatch_csi(&mut self, cmd: u8, _nparam: usize) {
+    /// CSI 命令分派(参数经 ansi.get_param 取,subparam 为 ESC [ ? 私有
+    /// 模式前缀)。渲染侧命令解释是本文件职责,协议解析全在 concore。
+    fn dispatch_csi(&mut self, cmd: u8, subparam: bool) {
         match cmd {
             // ESC [2J — 清屏
             b'J' => {
-                let ps = self.get_param(0, 0);
+                let ps = self.ansi.get_param(0, 0);
                 if ps == 2 || ps == 0 {
                     self.clear_from(ps);
                 }
             }
             // ESC [2K — 清行
             b'K' => {
-                let ps = self.get_param(0, 0);
+                let ps = self.ansi.get_param(0, 0);
                 self.erase_line(ps);
             }
             // ESC [H  / ESC [row;colH — 光标定位（1-based）
             b'H' | b'f' => {
-                let r = self.get_param(0, 1).saturating_sub(1).min(ROWS - 1);
-                let c = self.get_param(1, 1).saturating_sub(1).min(COLS - 1);
+                let r = self.ansi.get_param(0, 1).saturating_sub(1).min(ROWS - 1);
+                let c = self.ansi.get_param(1, 1).saturating_sub(1).min(COLS - 1);
                 self.row = r;
                 self.col = c;
             }
             // ESC [A — 光标上移
             b'A' => {
-                let n = self.get_param(0, 1);
+                let n = self.ansi.get_param(0, 1);
                 self.row = self.row.saturating_sub(n);
             }
             // ESC [B — 光标下移
             b'B' => {
-                let n = self.get_param(0, 1);
+                let n = self.ansi.get_param(0, 1);
                 self.row = (self.row + n).min(ROWS - 1);
             }
             // ESC [C — 光标右移
             b'C' => {
-                let n = self.get_param(0, 1);
+                let n = self.ansi.get_param(0, 1);
                 self.col = (self.col + n).min(COLS - 1);
             }
             // ESC [D — 光标左移
             b'D' => {
-                let n = self.get_param(0, 1);
+                let n = self.ansi.get_param(0, 1);
                 self.col = self.col.saturating_sub(n);
             }
             // ESC [m — 字符属性（粗体=高亮白、反显、重置）
             b'm' => {
-                let ps = self.get_param(0, 0);
+                let ps = self.ansi.get_param(0, 0);
                 match ps {
                     0 => {
                         self.attr = 0x07;
@@ -565,10 +526,10 @@ impl Writer {
                 }
             }
             // ESC [?25l/h — 光标隐藏/显示（硬件层操作）
-            b'l' if self.ansi_subparam => {
+            b'l' if subparam => {
                 self.disable_hw_cursor();
             }
-            b'h' if self.ansi_subparam => {
+            b'h' if subparam => {
                 self.enable_hw_cursor();
             }
             _ => {}
@@ -582,11 +543,11 @@ impl Writer {
                 let r0 = self.row;
                 let c0 = self.col;
                 for c in c0..COLS {
-                    self.write_cell(r0, c, b' ');
+                    self.write_cell(r0, c, b' ' as u32);
                 }
                 for r in (r0 + 1)..ROWS {
                     for c in 0..COLS {
-                        self.write_cell(r, c, b' ');
+                        self.write_cell(r, c, b' ' as u32);
                     }
                 }
             }
@@ -594,7 +555,7 @@ impl Writer {
             2 => {
                 for r in 0..ROWS {
                     for c in 0..COLS {
-                        self.write_cell(r, c, b' ');
+                        self.write_cell(r, c, b' ' as u32);
                     }
                 }
                 self.row = 0;
@@ -608,17 +569,17 @@ impl Writer {
         match mode {
             0 => {
                 for c in self.col..COLS {
-                    self.write_cell(self.row, c, b' ');
+                    self.write_cell(self.row, c, b' ' as u32);
                 }
             }
             1 => {
                 for c in 0..=self.col {
-                    self.write_cell(self.row, c, b' ');
+                    self.write_cell(self.row, c, b' ' as u32);
                 }
             }
             2 => {
                 for c in 0..COLS {
-                    self.write_cell(self.row, c, b' ');
+                    self.write_cell(self.row, c, b' ' as u32);
                 }
             }
             _ => {}
@@ -627,6 +588,9 @@ impl Writer {
 
     /// 写入原始字节（不经过 ANSI 解析）
     fn write_raw(&mut self, byte: u8) {
+        // 控制字符直接处理(不打断 UTF-8 序列也无妨:序列中途出现控制
+        // 字符本就不合法,让它走 Invalid 替身路径)。必须在 UTF-8 解码
+        // **之前**拦——此前漏拦导致换行/回车/退格全部失效(2026-10-09)。
         match byte {
             b'\n' => {
                 self.col = 0;
@@ -634,30 +598,50 @@ impl Writer {
                 if self.row >= ROWS {
                     self.scroll();
                 }
+                return;
             }
             0x08 => {
+                // BS:光标左移一格(维护模式单格;宽字符整字回退由用户
+                // 态渲染器的行规程/回显路径负责)。
                 if self.col > 0 {
                     self.col -= 1;
                 } else if self.row > 0 {
                     self.row -= 1;
                     self.col = COLS - 1;
                 }
+                return;
             }
             0x0D => {
                 self.col = 0;
-            } // CR
-            byte => {
-                if self.col >= COLS {
-                    self.col = 0;
-                    self.row += 1;
-                    if self.row >= ROWS {
-                        self.scroll();
-                    }
-                }
-                self.write_cell(self.row, self.col, byte);
-                self.col += 1;
+                return;
+            }
+            _ => {}
+        }
+        // UTF-8 增量解码:完整性检查(overlong/代理/越界)不发,非法字节
+        // 立即出 U+FFFD 单格并复位。多字节序列收完后一次性上屏(推进
+        // col),中途不产生格。
+        match decode_utf8_step(&mut self.utf8, byte) {
+            Utf8Step::None => {}
+            Utf8Step::Char(ch) => self.put_codepoint(ch),
+            Utf8Step::Invalid => {
+                self.utf8 = Utf8State::default();
+                self.put_codepoint(0xFFFD);
             }
         }
+    }
+
+    /// 单码点上屏。宽字符判定/双格放格在用户态 fbconsole;内核维护
+    /// console 一律单格(Terminus/占位框)。
+    fn put_codepoint(&mut self, ch: u32) {
+        if self.col >= COLS {
+            self.col = 0;
+            self.row += 1;
+            if self.row >= ROWS {
+                self.scroll();
+            }
+        }
+        self.write_cell(self.row, self.col, ch);
+        self.col += 1;
     }
 
     pub fn write_str_raw(&mut self, s: &str) {
@@ -681,7 +665,7 @@ impl Writer {
         } else {
             return;
         }
-        self.write_cell(self.row, self.col, b' ');
+        self.write_cell(self.row, self.col, b' ' as u32);
         self.update_hw_cursor();
         // Backspace is a standalone operation that may not be followed by a
         // string write, so flush explicitly or the erased cell lingers on
@@ -713,9 +697,9 @@ impl Writer {
         height: usize,
         stride: usize,
         bgr: bool,
-        flush: unsafe fn(),
-        flush_rect: unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32),
-        cursor_move: unsafe fn(x: u32, y: u32, visible: bool),
+        flush: Kfn_gpu_cb_flush,
+        flush_rect: Kfn_gpu_cb_flush_rect,
+        cursor_move: Kfn_gpu_cb_cursor,
     ) -> bool {
         if pixels == 0 || width == 0 || height == 0 || stride < width {
             return false;
@@ -744,13 +728,16 @@ impl Writer {
         }
         if let Some(cm) = self.cursor_move {
             if let Some(fb) = &self.framebuffer {
+                if takeover_active() {
+                    return; // 硬件光标归用户态渲染器管理
+                }
                 let scale = fb.scale as u32;
                 let cell_w = ((FONT_WIDTH + 1) as usize) * (scale as usize);
                 let cell_h = ((FONT_HEIGHT + 1) as usize) * (scale as usize);
                 let x = (16 + self.col * cell_w) as u32;
                 let yoff = ((FONT_HEIGHT - 8) as usize) * scale as usize;
                 let y = (16 + self.row * cell_h + yoff) as u32;
-                unsafe { cm(x, y, true); }
+                unsafe { cm(x, y, 1); }
             }
         }
     }
@@ -805,11 +792,155 @@ pub fn enable_framebuffer(info: &crate::boot_info::BootInfo) -> bool {
 }
 
 /// Render user bytes into the kernel console (mirrors to GPU framebuffer).
-/// Used by SYS_console_write.
+/// Used by SYS_console_write. 用户态 fbconsole 接管前为用户字节流的
+/// GPU 渲染入口;接管后退化为维护模式入口(串口/boot log,不写 GPU)。
 pub fn console_write(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
         WRITER.get().write_str_raw(s);
     }
+}
+
+// ------------------------------------------------------------------
+// 显示服务(用户态 console 渲染器的窄门):内核零字体知识,只做纯
+// 像素搬运与显示归属切换。渲染/字形 LRU/宽字符判定全在用户态。
+// ------------------------------------------------------------------
+
+/// 显示归属:0 = 内核维护,>0 = 接管的用户态渲染器 pid。接管独占
+/// (2026-10-09 cjkout 挂死根因之一:tty 与 cjkout 两个 UCR 各持独立
+/// 格栅互相覆画);第二接管者得 EBUSY 回退 fd1,由属主统一渲染。
+static TAKEOVER_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn takeover_active() -> bool {
+    TAKEOVER_OWNER.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// SYS_FB_TAKEOVER:独占接管显示。返回 0(含属主的幂等重入);无
+/// framebuffer 返回 -1;已被其他进程接管返回 -16(EBUSY)。
+pub fn fb_takeover(pid: u32) -> i32 {
+    let w = WRITER.get();
+    let Some(_fb) = w.framebuffer else {
+        return -1;
+    };
+    match TAKEOVER_OWNER.compare_exchange(
+        0,
+        pid,
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            // 硬件光标立即隐藏,由接管方自绘
+            if let Some(cm) = w.cursor_move {
+                unsafe { cm(0, 0, 0); }
+            }
+            drop(w);
+            0
+        }
+        Err(owner) => {
+            drop(w);
+            if owner == pid { 0 } else { -16 } // EBUSY:回退 fd1 由属主渲染
+        }
+    }
+}
+
+/// 显示归属释放(SYS_FB_RELEASE 主动归还 / 进程退出自动回收):仅属主
+/// 生效。释放后内核维护 console 恢复 GPU 绘制(串口与 cells 全程未断)。
+pub fn release_takeover(pid: u32) {
+    let _ = TAKEOVER_OWNER.compare_exchange(
+        pid,
+        0,
+        core::sync::atomic::Ordering::AcqRel,
+        core::sync::atomic::Ordering::Acquire,
+    );
+}
+
+/// SYS_FB_INFO:48B 显示几何报告(布局见 abi::SYS_FB_INFO 注释)。
+/// 无 framebuffer 返回 -1;out 不足 48B 返回 -22。
+pub fn fb_info(out: &mut [u8]) -> i32 {
+    if out.len() < 48 {
+        return -22;
+    }
+    let w = WRITER.get();
+    let Some(fb) = w.framebuffer else {
+        return -1;
+    };
+    let mut put = |off: usize, v: u32| {
+        out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put(0, fb.width as u32);
+    put(4, fb.height as u32);
+    put(8, fb.stride as u32);
+    put(12, ((FONT_WIDTH + 1) * fb.scale) as u32);
+    put(16, ((FONT_HEIGHT + 1) * fb.scale) as u32);
+    put(20, COLS as u32);
+    put(24, ROWS as u32);
+    put(28, 16); // margin:格子原点 = (16,16)
+    put(32, (FONT_HEIGHT * fb.scale) as u32); // 用户态光栅化像素高
+    let mut flags = 0u32;
+    if fb.bgr {
+        flags |= 1;
+    }
+    put(36, flags);
+    put(40, w.row as u32); // 内核 console 光标:接管续显
+    put(44, w.col as u32);
+    0
+}
+
+/// SYS_FB_SNAPSHOT:导出内核维护 console 的 cells 网格(1:1:码点+attr,
+/// 全码点不截断)。接管方种子历史网格用——接管不清屏,新输出从内核
+/// 光标处流式续写。布局:每格 8B(u32 LE 码点 + u32 LE attr),行主序,
+/// 共 COLS*ROWS 格;out 不足返回 -22。
+pub fn fb_snapshot(out: &mut [u8]) -> i32 {
+    if out.len() < COLS * ROWS * 8 {
+        return -22;
+    }
+    let w = WRITER.get();
+    for i in 0..COLS * ROWS {
+        let cell = w.cells[i];
+        let o = i * 8;
+        out[o..o + 4].copy_from_slice(&cell.ch.to_le_bytes());
+        out[o + 4..o + 8].copy_from_slice(&(cell.attr as u32).to_le_bytes());
+    }
+    0
+}
+
+/// SYS_FB_BLIT:把用户态合成好的 u32 像素块写入 framebuffer(virtio
+/// 双缓冲同写,收尾统一 flush_rect 一次)。越界 -22;数据不足 -14。
+pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) -> i32 {
+    let bw = WRITER.get();
+    let Some(fb) = bw.framebuffer else {
+        return -1;
+    };
+    if w == 0 || h == 0 {
+        return -22;
+    }
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    if x > fb.width || w > fb.width - x || y > fb.height || h > fb.height - y {
+        return -22;
+    }
+    if pixels.len() < w.checked_mul(h).unwrap_or(usize::MAX) {
+        return -14;
+    }
+    for row in 0..h {
+        let src = &pixels[row * w..row * w + w];
+        let dst = (fb.pixels + (y + row) * fb.stride * 4 + x * 4) as *mut u32;
+        unsafe {
+            for col in 0..w {
+                dst.add(col).write_volatile(src[col]);
+            }
+        }
+        if fb.pixels2 != 0 {
+            let dst2 = (fb.pixels2 + (y + row) * fb.stride * 4 + x * 4) as *mut u32;
+            unsafe {
+                for col in 0..w {
+                    dst2.add(col).write_volatile(src[col]);
+                }
+            }
+        }
+    }
+    if let Some(fr) = fb.flush_rect {
+        unsafe { fr(x as u32, y as u32, w as u32, h as u32); }
+    }
+    0
 }
 
 pub fn enable_virtio_framebuffer(
@@ -819,9 +950,9 @@ pub fn enable_virtio_framebuffer(
     height: usize,
     stride: usize,
     bgr: bool,
-    flush: unsafe fn(),
-    flush_rect: unsafe extern "C" fn(x: u32, y: u32, w: u32, h: u32),
-    cursor_move: unsafe fn(x: u32, y: u32, visible: bool),
+    flush: Kfn_gpu_cb_flush,
+    flush_rect: Kfn_gpu_cb_flush_rect,
+    cursor_move: Kfn_gpu_cb_cursor,
 ) -> bool {
     WRITER.get().enable_virtio_framebuffer(
         pixels, pixels2, width, height, stride, bgr, flush, flush_rect, cursor_move,
@@ -922,7 +1053,7 @@ fn ptr_erase(w: &Writer, fb: &FramebufferConsole) {
     for row in r0..r1 {
         for col in c0..c1 {
             let cell = w.cells[row * COLS + col];
-            fb.draw_cell(row, col, cell.byte, cell.attr);
+            fb.draw_cell(row, col, cell.ch, cell.attr);
         }
     }
     if let Some(fr) = fb.flush_rect {
@@ -932,7 +1063,11 @@ fn ptr_erase(w: &Writer, fb: &FramebufferConsole) {
 
 /// USB 定位设备渲染入口(SYS_POINTER_POLL;devmgr 进程上下文调用)。
 /// 绝对坐标 0..0x7FFF → 屏幕尺寸;位置未变直接返回(10ms 轮询常态)。
+/// 用户态渲染器接管后停用(指针 sprite 由接管方自绘)。
 pub fn pointer_poll(ax: u32, ay: u32) -> i32 {
+    if takeover_active() {
+        return 0;
+    }
     let mut w = WRITER.get();
     let Some(fb) = w.framebuffer else {
         return 0; // 无帧缓冲(纯文本 VGA)无指针

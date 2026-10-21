@@ -2,7 +2,7 @@
 
 use std::env;
 use std::process;
-use libsystem::forma_api::redoxfs_resize;
+use libsystem::api::redoxfs_resize;
 
 fn main() {
     let args: Vec<String> = env::args().collect();

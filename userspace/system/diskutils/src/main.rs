@@ -7,7 +7,7 @@
 //   vol rename <old> <new>     挂载点改名(SYS_VOL_RENAME)
 //   vol list                   列出已挂载卷(读 /Volumes)
 
-use libsystem::forma_api::{forma_mkfs, forma_vol_mount, forma_vol_umount};
+use libsystem::api::{mkfs, vol_mount, vol_umount};
 
 fn die(msg: &str) -> ! {
     eprintln!("diskutils: {}", msg);
@@ -31,7 +31,7 @@ fn main() {
                 .trim_start_matches("disk")
                 .parse()
                 .unwrap_or_else(|_| die("bad disk number"));
-            let rc = unsafe { forma_vol_mount(n) };
+            let rc = unsafe { vol_mount(n) };
             if rc != 0 {
                 die(&format!("mount disk{} failed err={}", n, rc));
             }
@@ -44,7 +44,7 @@ fn main() {
                 .clone();
             let name = name.trim_start_matches("/Volumes/");
             let cs = std::ffi::CString::new(name).unwrap_or_else(|_| die("bad name"));
-            let rc = unsafe { forma_vol_umount(cs.as_ptr()) };
+            let rc = unsafe { vol_umount(cs.as_ptr()) };
             if rc != 0 {
                 die(&format!("unmount {} failed err={}", name, rc));
             }
@@ -89,7 +89,7 @@ fn main() {
             if n == 0 {
                 die("refusing to format the root disk");
             }
-            let rc = unsafe { forma_mkfs(n, kind) };
+            let rc = unsafe { mkfs(n, kind) };
             if rc != 0 {
                 die(&format!("mkfs {} disk{} failed err={}", fs_kind, n, rc));
             }

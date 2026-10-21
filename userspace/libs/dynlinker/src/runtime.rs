@@ -179,7 +179,13 @@ struct QuarantinedImage {
 
 impl ImageManager {
     pub(crate) fn startup(main: Box<Image>) -> LinkResult<Box<Self>> {
-        let mut images = Vec::new();
+        // 2026-10-21 容量不变量:dependency::load_all_at_mode 要求 images
+        // 容量 >= 64 —— Vec<Image> 在镜像引用存活期间绝不允许再分配。
+        // startup/startup_with_closure 曾用 Vec::new(),唯 startup_untrusted
+        // 预留 64 槽,导致闭包启动的进程首个 dlopen 即报
+        // "dependency image capacity exhausted"(QEMU large_symbols 实证)。
+        // 与 startup_untrusted 同式用 Box:Vec 头离开小 rtld 启动栈。
+        let mut images = Box::new(Vec::with_capacity(64));
         let mut search_cache = dependency::SearchCache::default();
         images.push(*main);
         dependency::load_all_at(&mut images, &mut search_cache)?;
@@ -193,7 +199,7 @@ impl ImageManager {
             .collect();
         let startup_len = images.len();
         let mut mgr = Self {
-            images,
+            images: *images,
             nodes,
             namespaces: vec![Namespace {
                 members: Vec::new(),
@@ -230,7 +236,11 @@ impl ImageManager {
         // 依赖链, 所以这里按 DT_NEEDED BFS 从闭包中取库: 集合与 untrusted
         // 一致, 顺序由闭包固定, digest 逐一校验。加载不走共享页安装
         // (rtld_map_library_page 尚不稳定), 用 load_verified_untrusted。
-        let mut images = Vec::new();
+        // 2026-10-21 容量不变量:与 startup/startup_untrusted 一致预留 64 槽,
+        // 否则本管理器上的首个 dlopen 在 dependency::load_all_at_mode 的
+        // capacity 检查处失败("dependency image capacity exhausted",
+        // large_symbols QEMU 实证)。Box 让 Vec 头离开小 rtld 启动栈。
+        let mut images = Box::new(Vec::with_capacity(64));
         let mut search_cache = dependency::SearchCache::default();
         images.push(*main);
         let mut queue = 0usize;
@@ -276,7 +286,7 @@ impl ImageManager {
             .collect();
         let startup_len = images.len();
         let mut mgr = Self {
-            images,
+            images: *images,
             nodes,
             namespaces: vec![Namespace {
                 members: Vec::new(),
@@ -966,6 +976,12 @@ impl ImageManager {
         for image in self.images[first..].iter_mut() {
             image.set_state(LifecycleState::Active);
         }
+        // 2026-10-21:af00cc2 调试清理误删了 RELRO 标记,relro.js 的 VGA
+        // 断言([dynlinker] RELRO: PASS)随之悬空。此处按更强语义恢复:
+        // 旧位在 tighten 之前(收紧失败也会打印),现在打在
+        // tighten_permissions_from(PT_GNU_RELRO 真正 mprotect 收紧、执行
+        // 权限保留的落点)成功之后,标记可作测试契约。
+        diagnostic::report(b"[dynlinker] RELRO: PASS\n");
         self.nodes.resize(
             self.images.len(),
             LinkMapNode {

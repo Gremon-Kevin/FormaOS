@@ -495,7 +495,7 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
             wake_parent_of(pid);
             return;
         }
-        deliver_to_handler(slot, sig, handler, f);
+            deliver_to_handler(slot, sig, handler, f);
         crate::sched::mark_sig_armed(pid);
         crate::flight::trace(1, pid as u64); // deliver
         crate::flight::trace(2, pid as u64); // armed

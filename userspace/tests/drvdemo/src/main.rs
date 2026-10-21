@@ -11,38 +11,22 @@
 //
 // 该程序证明：用户态驱动注册/心跳/注销链路 + 崩溃自动重启重绑定。
 use libc;
+// put_str/put_u64 统一来自 libsystem::util(2026-10-21 去重)。
+use libsystem::util::{put_str, put_u64};
 
 fn dsm_register(name: &[u8], class: u32) -> i64 {
-    unsafe { libsystem::forma_api::forma_driver_register(name.as_ptr() as *const libc::c_char, class) as i64 }
+    unsafe { libsystem::api::driver_register(name.as_ptr() as *const libc::c_char, class) as i64 }
 }
 fn dsm_heartbeat(slot: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_driver_heartbeat(slot as u32) as i64 }
+    unsafe { libsystem::api::driver_heartbeat(slot as u32) as i64 }
 }
 fn dsm_set_state(slot: u64, state: u64) -> i64 {
-    unsafe { libsystem::forma_api::forma_driver_set_state(slot as u32, state as u32) as i64 }
+    unsafe { libsystem::api::driver_set_state(slot as u32, state as u32) as i64 }
 }
 fn exit(code: i64) -> ! {
     unsafe { libc::exit(code as i32) }
 }
 
-fn put_str(s: &str) {
-    let _ = unsafe { libc::write(1 as i32, s.as_bytes().as_ptr() as *const libc::c_void, s.as_bytes().len() as usize) };
-}
-fn put_u64(v: u64) {
-    if v == 0 {
-        put_str("0");
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut n = v;
-    let mut i = 19;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i -= 1;
-    }
-    let _ = unsafe { libc::write(1 as i32, (&buf[i + 1..]).as_ptr() as *const libc::c_void, (&buf[i + 1..]).len() as usize) };
-}
 
 fn main() {
     put_str("[drvdemo] user driver starting\n");

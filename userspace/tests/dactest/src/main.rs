@@ -183,8 +183,8 @@ fn main() {
         check("chmod-access-unlink", rc_chmod == 0 && rc_acc == 0 && rc_unlink == 0);
     }
 
-    // T10 exec 无 x 位文件拒绝（services.conf 是 0644）。
-    let conf = b"/System/etc/services.conf\0";
+    // T10 exec 无 x 位文件拒绝（service.conf 是 0644）。
+    let conf = b"/Config/system/service.conf\0";
     let mut argv = [conf.as_ptr(), core::ptr::null()];
     let rc = unsafe { libc::execve(conf.as_ptr() as *const libc::c_char, argv.as_ptr() as *const *const libc::c_char, core::ptr::null()) };
     check("exec-no-x-bit-eacces", rc < 0);
