@@ -362,18 +362,46 @@ pub fn port_recv_addref(id: u32) {
 }
 
 pub fn port_enqueue(id: u32, msg: PortMessage) -> Result<(), i32> {
-    port_enqueue_band(id, msg, 0)
+    port_enqueue_inner(id, msg, 0).map(|_| ())
+}
+
+/// 兼容包装：旧调用方只看成功/失败（丢弃字节数）。需要部分写计数的
+/// 调用方改用 `port_enqueue_band_count`。
+pub fn port_enqueue_band(id: u32, msg: PortMessage, band: u32) -> Result<(), i32> {
+    port_enqueue_inner(id, msg, band).map(|_| ())
+}
+
+/// Message 纪律的每类消息条数上限（与 enqueue/port_writable 共用）。
+fn msg_queue_depth(rt_class: RtClass) -> usize {
+    match rt_class {
+        // Control/audio queues are deliberately bounded tightly so callers
+        // observe back-pressure instead of unbounded kernel memory growth.
+        RtClass::Audio => 64,
+        RtClass::Event => PORT_MSG_MAX,
+        RtClass::Control => PORT_MSG_MAX,
+    }
 }
 
 /// Phase F：按带入队。band=0 = 普通带（默认 FIFO 语义不变）；
 /// band>0 仅抢占端口接受（门控在 syscall 层），流纪律拒绝。
-pub fn port_enqueue_band(id: u32, mut msg: PortMessage, band: u32) -> Result<(), i32> {
+///
+/// 返回值 = 本次实际接受的字节数：Message 纪律恒等于 `msg.data.len()`
+/// （整条入队），Stream 纪律可能因 `PORT_STREAM_BUF` 余量而部分接受。
+/// sys_port_send 应改用本函数并把字节数回传用户，而不是只报成功。
+pub fn port_enqueue_band_count(id: u32, msg: PortMessage, band: u32) -> Result<usize, i32> {
+    port_enqueue_inner(id, msg, band)
+}
+
+fn port_enqueue_inner(id: u32, mut msg: PortMessage, band: u32) -> Result<usize, i32> {
     // Validate before retaining capabilities. This also ensures an early
     // error cannot run PortMessage::drop while holding a port-table lock.
     if msg.data.len() > PORT_MSG_MAX || msg.caps.len() > PORT_CAP_MAX {
+        // 尚未 cap_retain：禁止 Drop 把发送方自己的引用释放掉。
+        msg.caps.clear();
         return Err(EMSGSIZE);
     }
     if band as usize >= PORT_BANDS {
+        msg.caps.clear();
         return Err(EINVAL);
     }
     // 关 addref 所有携带能力：无论最终入队成功还是提前返回，
@@ -404,11 +432,19 @@ pub fn port_enqueue_band(id: u32, mut msg: PortMessage, band: u32) -> Result<(),
         if total == 0 {
             return Err(EAGAIN);
         }
+        // H-49：老化时钟从消息到达开始计（此前只在 dequeue 写，机器
+        // 上线 1 秒后所有低带都被判定"饿死"，实时带永远排在最后）。
+        // 仅在该带由空转非空时打点，避免持续到达把队首消息的等待时间
+        // 无限刷新。
+        let was_empty = p.queues[0].is_empty();
         stream_push_bytes(p, &msg.data[..total]);
+        if was_empty {
+            p.band_served[0] = crate::time::ticks();
+        }
         let pid = p.id;
         drop(g);
         wake_port_waiters(pid);
-        return Ok(());
+        return Ok(total);
     }
 
     if p.recv_refs.load(Ordering::Relaxed) == 0 {
@@ -423,23 +459,29 @@ pub fn port_enqueue_band(id: u32, mut msg: PortMessage, band: u32) -> Result<(),
 
     // Apply real-time class queue-full policy.
     // Cap the queue at PORT_MSG_MAX messages (arbitrary limit).
-    let queue_depth = match p.rt_class {
-        // Control/audio queues are deliberately bounded tightly so callers
-        // observe back-pressure instead of unbounded kernel memory growth.
-        RtClass::Audio => 64,
-        RtClass::Event => PORT_MSG_MAX,
-        RtClass::Control => PORT_MSG_MAX,
-    };
+    let queue_depth = msg_queue_depth(p.rt_class);
+    // H-49：记录目标带入队前是否为空（老化时钟只在空→非空时起算）。
+    let band_was_empty = p.queues[band as usize].is_empty();
     if p.total_frames() >= queue_depth {
         match p.rt_class {
             RtClass::Control => {
                 // Caller must block 鈥?signal EAGAIN; the syscall layer handles blocking.
+                // 契约：Control 满返回 EAGAIN，且与 EPIPE（对端关闭）可区分；
+                // 阻塞重试由 syscall 层负责（当前尚无重试，调用方需自旋）。
                 return Err(EAGAIN);
             }
             RtClass::Event => {
-                // Drop the oldest message of the TARGET band to make room.
-                // Defer its Drop until after the table lock is released.
-                evicted = p.queues[band as usize].pop_front();
+                // Depth 检查是全带总量，逐出也必须落在非空带：目标带为空时
+                // 从最老（编号最低）的非空带取，避免 pop_front 空队列返回
+                // None 后仍继续入队（深度永久超标）。
+                let victim = if !p.queues[band as usize].is_empty() {
+                    band as usize
+                } else {
+                    (0..PORT_BANDS)
+                        .find(|&b| !p.queues[b].is_empty())
+                        .unwrap_or(0)
+                };
+                evicted = p.queues[victim].pop_front();
                 p.queued_bytes -= evicted.as_ref().map_or(0, |m| m.data.len());
             }
             RtClass::Audio => {
@@ -448,12 +490,17 @@ pub fn port_enqueue_band(id: u32, mut msg: PortMessage, band: u32) -> Result<(),
             }
         }
     }
+    let accepted = msg.data.len();
     p.queued_bytes += msg.data.len();
     p.queues[band as usize].push_back(msg);
+    // H-49：老化时钟从入队时刻起算（按带独立，空→非空时打点）。
+    if band_was_empty {
+        p.band_served[band as usize] = crate::time::ticks();
+    }
     drop(g);
     drop(evicted);
     wake_port_waiters(id);
-    Ok(())
+    Ok(accepted)
 }
 
 /// 选带：非抢占端口恒带 0（纯 FIFO）；抢占端口从高带向低带找第一个
@@ -491,16 +538,63 @@ pub fn port_dequeue(id: u32) -> Option<PortMessage> {
     Some(msg)
 }
 
+/// H-50：**原子** peek+dequeue。旧的 `port_front_cap_count`（peek）与
+/// `port_dequeue` 分两次取表锁，中间消息可能被换掉（选带依赖时间），
+/// 导致携带的 cap 数在两次调用间变化——多于 peek 时 `zip()` 截断并
+/// 静默丢弃 CapEntry（对象永久泄漏），少于 peek 时白占 fd 槽位。
+///
+/// 本函数在**一次**表锁内完成选带、校验、出队：
+///   * `Ok(Some(msg))` —— 出队成功，`msg.caps.len() <= max_caps`；
+///   * `Ok(None)`      —— 端口有效但队列为空；
+///   * `Err(EBADF)`    —— 端口不存在；
+///   * `Err(EINVAL)`   —— 下一条消息携带的 cap 数 > `max_caps`，消息原样
+///                       留在队首（未出队、未丢能力）。
+///
+/// syscall 侧应在先按 max_caps 预留 fd 槽后调用本函数；若返回 EINVAL
+/// 直接上报，无需回滚已预留槽位（本函数不消费消息）。
+pub fn port_dequeue_with_caps(id: u32, max_caps: usize) -> Result<Option<PortMessage>, i32> {
+    let mut g = port_table(id).lock();
+    let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
+    let now = crate::time::ticks();
+    let band = match pick_band(p, now) {
+        Some(b) => b,
+        None => return Ok(None),
+    };
+    let Some(front) = p.queues[band].front() else { return Ok(None); };
+    if front.caps.len() > max_caps {
+        return Err(EINVAL);
+    }
+    let msg = match p.queues[band].pop_front() {
+        Some(m) => m,
+        None => return Ok(None),
+    };
+    p.band_served[band] = now;
+    p.queued_bytes -= msg.data.len() - p.front_consumed;
+    p.front_consumed = 0;
+    Ok(Some(msg))
+}
+
 /// 把消息放回队首(port_recv 双检路径在 caps 容量不足/资源不足时原样
 /// 退回,不吞消息携带的能力)。按消息自带的 band 回插原带原位。
 pub fn port_requeue_front(id: u32, msg: PortMessage) {
     let mut g = port_table(id).lock();
     if let Some(p) = g.iter_mut().find(|p| p.used && p.id == id) {
-        p.queued_bytes += msg.data.len();
+        // H-62：dequeue 只扣了未消费字节（data.len() - front_consumed），
+        // 回插必须加回同一数量；加整条会在每次部分消费后退时虚增
+        // queued_bytes，最终让活管道永远显示"满"。
+        let remaining = msg.data.len().saturating_sub(p.front_consumed);
+        p.queued_bytes = p.queued_bytes.saturating_add(remaining);
+        p.front_consumed = 0;
         p.queues[msg.band as usize].push_front(msg);
     }
 }
 
+/// 字节投影写。错误码契约（syscall 层据此区分）：
+///   * `Err(EAGAIN)` (-11) —— 缓冲区满，一个字节都没接受（可重试/阻塞）；
+///   * `Err(EPIPE)` (-32)  —— 对端已关闭（recv_refs == 0），不是"满"；
+///   * `Err(EINVAL)` (-22) —— 端口不是 Stream 纪律；
+///   * `Err(EBADF)` (-9)   —— 端口不存在。
+/// 返回值 = 接受的字节数（可能小于 data.len()，即部分写）。
 pub fn port_stream_write(id: u32, data: &[u8]) -> Result<usize, i32> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
@@ -522,6 +616,8 @@ pub fn port_stream_write(id: u32, data: &[u8]) -> Result<usize, i32> {
 }
 
 /// 字节投影读：跨消息拼接，从队首消息的 front_consumed 续读，取尽即弹出。
+/// 注意：`out.is_empty()` 时按 POSIX read(fd,buf,0) 返回 `Ok(0)`，与 EOF
+/// 的 `Ok(0)` 数值相同——零长度读必须在 syscall 层短路，不能靠返回值判别。
 pub fn port_stream_read(id: u32, out: &mut [u8]) -> Result<usize, i32> {
     let mut g = port_table(id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == id).ok_or(EBADF)?;
@@ -609,9 +705,17 @@ pub fn port_writable(id: u32) -> bool {
     let Some(p) = g.iter().find(|p| p.used && p.id == id) else { return false; };
     if p.recv_refs.load(Ordering::Relaxed) == 0 { return false; }
     match p.mode {
-        PortMode::Message => p.total_frames() < PORT_MSG_MAX,
+        // 与 enqueue 同一张每类深度表：Audio(Message 纪律)上限 64，
+        // 不能按 4096 谎报可写。
+        PortMode::Message => p.total_frames() < msg_queue_depth(p.rt_class),
         PortMode::Stream => p.queued_bytes < PORT_STREAM_BUF,
     }
+}
+
+/// 端口是否存在（供 namespace 发布前校验，避免登记悬空 port_id）。
+pub fn port_exists(id: u32) -> bool {
+    if id == 0 { return false; }
+    port_table(id).lock().iter().any(|p| p.used && p.id == id)
 }
 
 pub fn port_setopt(id: u32, opt: u32) -> Result<(), i32> {

@@ -134,10 +134,12 @@ pub fn prepare(cpu_count: usize) {
 /// 设置 GS-base 是为了 park 期间若有中断能拿到自身 per-CPU 指针而非野指针。
 pub fn init_ap(cpu_id: u32) {
     unsafe {
-        let slots = (&mut *PERCPU.0.get())
-            .as_mut()
-            .expect("per-CPU slots not prepared");
-        let ptr = slots.get_unchecked_mut(cpu_id as usize) as *mut PerCpu as u64;
+        // 共享借用 + as_ptr：不要在这里造出与 BSP 的 &mut 别名。
+        let state: &Option<Vec<PerCpu>> = &*PERCPU.0.get();
+        let slots = state.as_ref().expect("per-CPU slots not prepared");
+        let id = cpu_id as usize;
+        assert!(id < slots.len(), "AP cpu_id {} out of range (slots {})", id, slots.len());
+        let ptr = slots.as_ptr().add(id) as *const PerCpu as *mut PerCpu as u64;
         wrmsr(IA32_GS_BASE, ptr);
         wrmsr(IA32_KERNEL_GS_BASE, ptr);
     }

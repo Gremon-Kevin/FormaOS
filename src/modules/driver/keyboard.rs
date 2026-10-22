@@ -2,7 +2,7 @@
 //
 // 支持：US QWERTY Set-1 scancode（BIOS 默认）
 
-use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // -----------------------------------------------------------------------
 // Scancode Set-1 → ASCII 映射（仅 make codes，忽略 break = sc | 0x80）
@@ -43,26 +43,15 @@ const SC_LCTRL_MAKE: u8 = 0x1D;
 const SC_LCTRL_BREAK: u8 = 0x9D;
 const SC_E0: u8 = 0xE0; // extended prefix
 
-/// 解码器状态（全局）
-struct Decoder {
-    shift: bool,
-    capslock: bool,
-    ctrl: bool,
-    e0: bool, // last byte was 0xE0 prefix
-}
-
-impl Decoder {
-    const fn new() -> Self {
-        Decoder {
-            shift: false,
-            capslock: false,
-            ctrl: false,
-            e0: false,
-        }
-    }
-}
-
-static DECODER: SpinLock<Decoder> = SpinLock::new(Decoder::new());
+/// 解码器状态（全局）。decode() 在 IRQ 上下文调用（kbdout::feed 由
+/// xHCI 中断路径进入），因此不能用 spin lock：若中断打断了同 CPU 上
+/// 正持锁的 decode()，会自死锁。改原子布尔——键盘事件单生产者，
+/// Relaxed 足够保证状态可见性（顺序由同一执行流保证）。
+static SHIFT: AtomicBool = AtomicBool::new(false);
+static CAPSLOCK: AtomicBool = AtomicBool::new(false);
+static CTRL: AtomicBool = AtomicBool::new(false);
+/// 上一字节是 0xE0 前缀
+static E0: AtomicBool = AtomicBool::new(false);
 
 /// 将 scancode 转换为 KeyEvent。在主循环中调用（不在 IRQ 中调用）。
 #[derive(Debug, Clone, Copy)]
@@ -86,25 +75,22 @@ pub enum KeyEvent {
 }
 
 pub fn decode(sc: u8) -> Option<KeyEvent> {
-    let mut dec = DECODER.lock();
-
     // E0 prefix → next byte is extended scancode
     if sc == SC_E0 {
-        dec.e0 = true;
+        E0.store(true, Ordering::Relaxed);
         return None;
     }
 
     // Handle extended (E0-prefixed) scancodes
-    if dec.e0 {
-        dec.e0 = false;
+    if E0.swap(false, Ordering::Relaxed) {
         // 右 Ctrl 释放码 E0 0x9D(存量修复:此前被 0x80 break 分支提前吞掉,
         // 下方 0x9D 清除臂不可达——按一次右 Ctrl 后 ctrl 永久卡住)。
         if sc == 0x9D {
-            dec.ctrl = false;
+            CTRL.store(false, Ordering::Relaxed);
             return None;
         }
         if sc == 0x1D {
-            dec.ctrl = true;
+            CTRL.store(true, Ordering::Relaxed);
             return None;
         }
         // Break codes for extended keys (sc | 0x80)
@@ -127,11 +113,11 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
 
     // Break codes
     if sc == SC_LSHIFT_BREAK || sc == SC_RSHIFT_BREAK {
-        dec.shift = false;
+        SHIFT.store(false, Ordering::Relaxed);
         return None;
     }
     if sc == SC_LCTRL_BREAK {
-        dec.ctrl = false;
+        CTRL.store(false, Ordering::Relaxed);
         return None;
     }
     if sc & 0x80 != 0 {
@@ -141,15 +127,15 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
     // Make codes
     match sc {
         SC_LSHIFT_MAKE | SC_RSHIFT_MAKE => {
-            dec.shift = true;
+            SHIFT.store(true, Ordering::Relaxed);
             return None;
         }
         SC_CAPS_MAKE => {
-            dec.capslock = !dec.capslock;
+            CAPSLOCK.fetch_xor(true, Ordering::Relaxed);
             return None;
         }
         SC_LCTRL_MAKE => {
-            dec.ctrl = true;
+            CTRL.store(true, Ordering::Relaxed);
             return None;
         }
         0x01 => return Some(KeyEvent::Escape),
@@ -160,7 +146,7 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
         return Some(KeyEvent::Unknown);
     }
 
-    let ch = if dec.shift {
+    let ch = if SHIFT.load(Ordering::Relaxed) {
         MAP_SHIFT[sc as usize]
     } else {
         MAP_NORMAL[sc as usize]
@@ -170,13 +156,13 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
     }
 
     // Ctrl+key → CtrlChar
-    if dec.ctrl && ch.is_ascii_alphabetic() {
+    if CTRL.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {
         return Some(KeyEvent::CtrlChar(ch.to_ascii_lowercase()));
     }
 
     // CapsLock 只影响字母
-    let ch = if dec.capslock && ch.is_ascii_alphabetic() {
-        if dec.shift {
+    let ch = if CAPSLOCK.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {
+        if SHIFT.load(Ordering::Relaxed) {
             ch.to_ascii_lowercase()
         } else {
             ch.to_ascii_uppercase()
@@ -196,5 +182,8 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
         }
         t
     };
+    if (ch as usize) >= SCHARS.len() {
+        return Some(KeyEvent::Unknown);
+    }
     Some(KeyEvent::Char(&SCHARS[ch as usize]))
 }

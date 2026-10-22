@@ -113,30 +113,75 @@ pub fn timerfd_addref(idx: usize) {
 
 /// settime：arm/disarm。flags 含 TFD_TIMER_ABSTIME 时 value_ns 为绝对时间，否则相对 now。
 /// 返回 {interval, remaining}；remaining 为剩余时间，未 armed 时为 0。
+///
+/// H-60：截止点提前（或 disarm）时，已在 read 中阻塞的线程注册的 sleep_until
+/// 仍是旧截止点，必须主动唤醒让它们重新判定/按新截止点重睡。唤醒在
+/// TIMERFDS 表锁之外进行（表锁 -> 进程表 属于反序锁）。
 pub fn timerfd_arm(idx: usize, flags: u32, interval_ns: u64, value_ns: u64, now: u64)
     -> Result<(u64, u64), i32> {
-    let mut v = TIMERFDS.lock();
-    let e = match v.get_mut(idx) {
-        Some(e) if e.used => e,
-        _ => return Err(TIMERFD_ERR_BADF),
-    };
-    let old = (e.interval_ns, e.remaining_locked(now));
-    if value_ns == 0 {
-        // disarm：清周期与截止点；已累积的 expirations 保留（Linux 语义：
-        // disarm 后 read 仍返回历史到期次数，随后阻塞）。
-        e.interval_ns = 0;
-        e.next_deadline = 0;
-    } else {
-        let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
-            value_ns
-        } else {
-            now.saturating_add(value_ns)
+    let (old, wake_deadline) = {
+        let mut v = TIMERFDS.lock();
+        let e = match v.get_mut(idx) {
+            Some(e) if e.used => e,
+            _ => return Err(TIMERFD_ERR_BADF),
         };
-        e.interval_ns = interval_ns;
-        e.next_deadline = deadline;
+        let old = (e.interval_ns, e.remaining_locked(now));
+        let old_deadline = e.next_deadline;
+        let mut wake = 0u64;
+        if value_ns == 0 {
+            // disarm：清周期与截止点；已累积的 expirations 保留（Linux 语义：
+            // disarm 后 read 仍返回历史到期次数，随后阻塞）。
+            e.interval_ns = 0;
+            e.next_deadline = 0;
+            // 阻塞读者需要醒来观察 disarm（否则要等旧截止点才返回）。
+            wake = old_deadline;
+        } else {
+            let deadline = if flags & TFD_TIMER_ABSTIME != 0 {
+                value_ns
+            } else {
+                now.saturating_add(value_ns)
+            };
+            e.interval_ns = interval_ns;
+            e.next_deadline = deadline;
+            // 只有更早的截止点才需要提前唤醒；更晚时旧睡眠到点会自行重睡。
+            if old_deadline != 0 && deadline < old_deadline {
+                wake = old_deadline;
+            }
+            // H-59：非 disarm 的重臂才清历史计数（与上面的 disarm 注释一致）。
+            e.expirations = 0;
+        }
+        (old, wake)
+    };
+    if wake_deadline != 0 {
+        timerfd_wake_sleepers(wake_deadline);
     }
-    e.expirations = 0; // 重新 arming 清空历史计数（Linux 行为）
     Ok(old)
+}
+
+/// 唤醒 sleep_until == `deadline` 的阻塞线程（timerfd read 的等待者）。
+/// 这些线程被提前唤醒后会重新检查 timerfd 状态并按新截止点重睡。
+/// 公开给 syscall 层备用：sys_time 若自行缓存旧 deadline 可直接调用。
+pub fn timerfd_wake_sleepers(deadline: u64) {
+    if deadline == 0 {
+        return;
+    }
+    let mut targets = alloc::vec::Vec::new();
+    {
+        let procs = crate::process::table_locked();
+        for p in procs.iter() {
+            for t in p.threads.iter() {
+                if t.state == crate::process::ThreadState::Blocked && t.sleep_until == deadline {
+                    targets.push((p.pid, t.tid));
+                }
+            }
+        }
+    }
+    for (pid, tid) in targets {
+        // 先撤定时器堆里的旧条目：否则旧截止点会把线程从下一次睡眠中
+        // 提前叫醒（陈旧的 (pid,tid) 条目无法区分代际）。
+        crate::timer::cancel_for(pid, tid);
+        crate::sched::wake_thread(pid, tid);
+    }
 }
 
 pub fn timerfd_get(idx: usize, now: u64) -> Result<(u64, u64), i32> {
@@ -178,6 +223,8 @@ pub fn timerfd_readable(idx: usize, now: u64) -> bool {
 
 pub fn timerfd_deadline(idx: usize) -> Result<u64, i32> {
     /// 当前 armed 的 next_deadline（read 阻塞注册用）。0 = 未 armed。
+    /// 注意：sys_read 侧对 0（disarm）目前直接返回 0（EOF 语义），Linux 则
+    /// 应阻塞到重新 arm；该行为由 syscall 层决定，timerfd 侧只暴露此状态。
     let v = TIMERFDS.lock();
     match v.get(idx) {
         Some(e) if e.used => Ok(e.next_deadline),
@@ -221,18 +268,21 @@ pub fn timerfd_valid(idx: usize) -> bool {
 impl TimerFdEntry {
     fn settle_locked(&mut self, now: u64) {
         /// 到期结算：若 now >= next_deadline，累加 expirations 并按 interval 重排（或 disarm）。
+        /// H-58：周期模式必须累加**错过的完整周期数**（periods），只 +1 会
+        /// 丢掉两次 read 之间错过的到期（Linux read 返回自上次读取以来的次数）。
         if self.next_deadline == 0 || now < self.next_deadline {
             return;
         }
-        self.expirations += 1;
         if self.interval_ns > 0 {
             let step = self.interval_ns;
             // 周期模式：按整数倍周期对齐到 now 之后的下一个截止点，避免漂移。
             let base = self.next_deadline;
             let elapsed = now.saturating_sub(base);
             let periods = elapsed / step + 1;
+            self.expirations = self.expirations.saturating_add(periods);
             self.next_deadline = base.saturating_add(step.saturating_mul(periods));
         } else {
+            self.expirations = self.expirations.saturating_add(1);
             self.next_deadline = 0;
             // one-shot：到期即停止。
         }

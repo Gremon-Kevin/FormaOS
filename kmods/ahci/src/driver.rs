@@ -651,6 +651,12 @@ unsafe fn wait_for_slot(
     ksupport::idt::serial_hex_line("[AHCI] timeout is=", read32(port, PX_IS) as u64);
     controller.ports[port_idx].active_slots &= !(1u32 << slot);
     controller.ports[port_idx].failed_slots |= 1u32 << slot;
+    // 超时:设备的 DMA 可能仍在飞行、仍指向调用方缓冲。返回错误前先
+    // 静默端口(清 CMD_ST/FRE 并等 CR/FR 归零),否则调用方释放/复用
+    // 该缓冲后设备仍会往里写。
+    if !recover_port(controller, port_idx) {
+        ksupport::idt::serial_line("[AHCI] timeout recover failed");
+    }
     Err(())
 }
 
@@ -1213,6 +1219,16 @@ pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Res
     r
 }
 
+/// FLUSH 完成判据:PxCI 清零只说明命令槽被释放,不代表成功。必须
+/// 同时看 PxIS.TFES 与 PxTFD 错误位,否则失败的 flush 会被报成成功
+/// (fsync 撒谎,掉电丢已确认数据)。
+#[inline]
+unsafe fn flush_succeeded(port: *mut u8) -> bool {
+    let is = read32(port, PX_IS);
+    let tfd = read32(port, PX_TFD);
+    is & PX_IS_TFES == 0 && tfd & 0x89 == 0
+}
+
 /// FLUSH CACHE EXT(0xEA):非数据命令,清设备写缓存。fsync 落盘屏障。
 pub fn flush_cache(disk: usize) -> Result<(), ()> {
     let mut guard = AHCI.lock();
@@ -1250,7 +1266,15 @@ pub fn flush_cache(disk: usize) -> Result<(), ()> {
         if ksupport::sched::current_pid() == 0 {
             for _ in 0..2_000_000u32 {
                 if read32(port, PX_CI) & (1 << slot) == 0 {
+                    let ok = flush_succeeded(port);
+                    let failed = controller.ports[disk].failed_slots & (1u32 << slot) != 0;
                     controller.ports[disk].active_slots &= !(1u32 << slot);
+                    controller.ports[disk].failed_slots &= !(1u32 << slot);
+                    if !ok || failed {
+                        ksupport::idt::serial_hex_line("[AHCI] flush is=", read32(port, PX_IS) as u64);
+                        ksupport::idt::serial_hex_line("[AHCI] flush tfd=", read32(port, PX_TFD) as u64);
+                        return Err(());
+                    }
                     return Ok(());
                 }
                 core::hint::spin_loop();
@@ -1260,11 +1284,22 @@ pub fn flush_cache(disk: usize) -> Result<(), ()> {
         }
         drop(guard);
         // 运行时:复用请求等待机制之外的最小自旋(FLUSH 频率极低)。
+        // IRQ 可能已清掉 PxIS,所以还要看 failed_slots(IRQ 侧按
+        // TFES/TFD 打标)才算可靠的成功判据。
         for _ in 0..8_000_000u32 {
             if read32(port, PX_CI) & (1 << slot) == 0 {
+                let ok = flush_succeeded(port);
+                let mut failed = false;
                 AHCI.lock().as_mut().map(|c| {
                     c.ports[disk].active_slots &= !(1u32 << slot);
+                    failed = c.ports[disk].failed_slots & (1u32 << slot) != 0;
+                    c.ports[disk].failed_slots &= !(1u32 << slot);
                 });
+                if !ok || failed {
+                    ksupport::idt::serial_hex_line("[AHCI] flush is=", read32(port, PX_IS) as u64);
+                    ksupport::idt::serial_hex_line("[AHCI] flush tfd=", read32(port, PX_TFD) as u64);
+                    return Err(());
+                }
                 return Ok(());
             }
             core::hint::spin_loop();

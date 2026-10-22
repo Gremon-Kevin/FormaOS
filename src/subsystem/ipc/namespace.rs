@@ -88,12 +88,13 @@ pub fn ns_create(name: &[u8]) -> Option<u32> {
     {
         for table in NS_TABLES.iter() {
             let g = table.lock();
+            // 覆盖每个活跃命名空间的**所有**服务（不只 first）：named
+            // 服务同样占名字，重复检测必须全量扫描，否则同名服务可并存。
             if g.iter().any(|e| {
                 e.used
-                    && e.services
-                        .first()
-                        .map(|s| s.name_len == name.len() && &s.name[..name.len()] == name)
-                        .unwrap_or(false)
+                    && e.services.iter().any(|s| {
+                        s.name_len == name.len() && &s.name[..name.len()] == name
+                    })
             }) {
                 return None;
             }
@@ -133,18 +134,27 @@ pub fn ns_lookup(name: &[u8]) -> Option<u32> {
 
 /// Register a port_id under namespace id.
 pub fn ns_register(ns_id: u32, port_id: u32) -> bool {
+    // 只能发布真实存在的端口，避免 ns_lookup 返回悬空 id。
+    if !crate::ipc::port::port_exists(port_id) { return false; }
     let event = {
         let mut g = ns_table(ns_id).lock();
         if let Some(e) = g.iter_mut().find(|e| e.used && e.id == ns_id) {
             if let Some(service) = e.services.first_mut() {
+                let old = service.port_id;
                 service.port_id = port_id;
-                Some((e.id, service.kind, service.name, service.name_len, service.meta_len))
+                Some((e.id, service.kind, service.name, service.name_len, service.meta_len, old))
             } else { return false; }
         } else {
             return false;
         }
     };
-    if let Some((nsid, kind, name, name_len, meta_len)) = event {
+    if let Some((nsid, kind, name, name_len, meta_len, old)) = event {
+        // namespace 自己持有发布端口的 PortSend 引用（锁外做，避免
+        // ns 锁 → port 锁的反序嵌套）。
+        if old != port_id {
+            crate::ipc::port::port_send_addref(port_id);
+            if old != 0 { crate::ipc::port::port_close_send(old); }
+        }
         notify(abi_ipc::NS_EV_REGISTER, nsid, kind, &name[..name_len], meta_len);
     }
     true
@@ -152,25 +162,31 @@ pub fn ns_register(ns_id: u32, port_id: u32) -> bool {
 
 pub fn ns_register_named(ns_id: u32, name: &[u8], port_id: u32) -> bool {
     if name.is_empty() || name.len() > NS_NAME_LEN { return false; }
+    if !crate::ipc::port::port_exists(port_id) { return false; }
     // 仅在新建或 port 变更时通知（幂等重发布不产生 watch 事件）。
     let event = {
         let mut g = ns_table(ns_id).lock();
         let Some(ns) = g.iter_mut().find(|e| e.used && e.id == ns_id) else { return false; };
         if let Some(service) = ns.services.iter_mut().find(|s| s.name_len == name.len() && s.name[..s.name_len] == *name) {
-            if service.port_id == port_id {
+            let old = service.port_id;
+            if old == port_id {
                 None
             } else {
                 service.port_id = port_id;
-                Some((ns.id, service.kind, service.name, service.name_len, service.meta_len))
+                Some((ns.id, service.kind, service.name, service.name_len, service.meta_len, old))
             }
         } else {
             let Some(copied) = copy_name(name) else { return false; };
             if ns.services.try_reserve(1).is_err() { return false; }
             ns.services.push(NsService { name: copied, name_len: name.len(), port_id, kind: 0, meta: [0; NS_META_LEN], meta_len: 0 });
-            Some((ns.id, 0u32, copied, name.len(), 0usize))
+            Some((ns.id, 0u32, copied, name.len(), 0usize, 0u32))
         }
     };
-    if let Some((nsid, kind, nm, name_len, meta_len)) = event {
+    if let Some((nsid, kind, nm, name_len, meta_len, old)) = event {
+        if old != port_id {
+            crate::ipc::port::port_send_addref(port_id);
+            if old != 0 { crate::ipc::port::port_close_send(old); }
+        }
         notify(abi_ipc::NS_EV_REGISTER, nsid, kind, &nm[..name_len.min(NS_NAME_LEN)], meta_len);
     }
     true
@@ -194,27 +210,50 @@ pub fn ns_addref(id: u32) {
 }
 
 pub fn ns_close(ns_id: u32) {
-    let mut g = ns_table(ns_id).lock();
-    if let Some(e) = g.iter_mut().find(|e| e.used && e.id == ns_id) {
-        if e.refs.fetch_sub(1, Ordering::Relaxed) == 1 { e.services.clear(); e.used = false; }
+    let released = {
+        let mut g = ns_table(ns_id).lock();
+        let mut released = alloc::vec::Vec::new();
+        if let Some(e) = g.iter_mut().find(|e| e.used && e.id == ns_id) {
+            // 下溢防护：0 上 fetch_sub 回绕到 u32::MAX，槽位永不回收。
+            if e.refs.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            if e.refs.fetch_sub(1, Ordering::Relaxed) == 1 {
+                for s in e.services.iter() {
+                    if s.port_id != 0 { released.push(s.port_id); }
+                }
+                e.services.clear();
+                e.used = false;
+            }
+        }
+        released
+    };
+    // 锁外归还 namespace 持有的 PortSend 引用（ns 锁 -> port 锁 反序禁止）。
+    for port in released {
+        crate::ipc::port::port_close_send(port);
     }
 }
 
 /// Unregister the port published under a namespace (without closing the ns slot).
 pub fn ns_unregister(ns_id: u32) {
-    let events = {
+    let (events, ports) = {
         let mut g = ns_table(ns_id).lock();
         let mut ev = alloc::vec::Vec::new();
+        let mut ports = alloc::vec::Vec::new();
         if let Some(e) = g.iter_mut().find(|e| e.used && e.id == ns_id) {
             for service in &mut e.services {
                 if service.port_id != 0 {
                     ev.push((e.id, service.kind, service.name, service.name_len, service.meta_len));
+                    ports.push(service.port_id);
                 }
                 service.port_id = 0;
             }
         }
-        ev
+        (ev, ports)
     };
+    for port in ports {
+        crate::ipc::port::port_close_send(port);
+    }
     for (nsid, kind, name, name_len, meta_len) in events {
         notify(abi_ipc::NS_EV_UNREGISTER, nsid, kind, &name[..name_len.min(NS_NAME_LEN)], meta_len);
     }
@@ -223,16 +262,22 @@ pub fn ns_unregister(ns_id: u32) {
 /// Unregister a service by name (sets port_id to 0 for the matching entry).
 pub fn ns_unregister_by_name(name: &[u8]) {
     let mut events = alloc::vec::Vec::new();
+    let mut ports = alloc::vec::Vec::new();
     for table in &NS_TABLES {
         let mut g = table.lock();
         for e in g.iter_mut().filter(|e| e.used) {
             for service in e.services.iter_mut().filter(|s| s.name_len == name.len() && s.name[..s.name_len] == *name) {
                 if service.port_id != 0 {
                     events.push((e.id, service.kind, service.name, service.name_len, service.meta_len));
+                    ports.push(service.port_id);
                 }
                 service.port_id = 0;
             }
         }
+    }
+    // 锁外归还发布引用（与 ns_unregister 同语义；否则同名注销会泄漏 PortSend）。
+    for port in ports {
+        crate::ipc::port::port_close_send(port);
     }
     for (nsid, kind, nm, name_len, meta_len) in events {
         notify(abi_ipc::NS_EV_UNREGISTER, nsid, kind, &nm[..name_len.min(NS_NAME_LEN)], meta_len);
@@ -305,23 +350,36 @@ fn notify(event: u32, ns_id: u32, kind: u32, name: &[u8], meta_len: usize) {
     d[abi_ipc::NS_EV_NAME..abi_ipc::NS_EV_NAME + n].copy_from_slice(&name[..n]);
     d[abi_ipc::NS_EV_META_LEN..abi_ipc::NS_EV_META_LEN + 4].copy_from_slice(&(meta_len as u32).to_le_bytes());
 
-    let mut stale = alloc::vec::Vec::new();
+    // H-54：绝不在持有 WATCHERS（IRQ 关闭的 SpinLock）时调用 port_enqueue
+    // ——那会经 wake_port_waiters 取进程表（level 2），形成 level 0 → 2 的
+    // 反序死锁。先在锁内只收集目标端口，释放后再逐条投递。
+    let mut targets = alloc::vec::Vec::new();
     {
-        let mut g = WATCHERS.lock();
-        for w in g.iter_mut().filter(|w| w.used && (w.ns_filter == 0 || w.ns_filter == ns_id)) {
-            let msg = crate::ipc::port::PortMessage {
-                msg_type: crate::ipc::port::msg_type::DATA,
-                data: payload.to_vec(),
-                caps: alloc::vec![],
+        let g = WATCHERS.lock();
+        for w in g.iter().filter(|w| w.used && (w.ns_filter == 0 || w.ns_filter == ns_id)) {
+            targets.push(w.watch_port);
+        }
+    }
+    let mut stale = alloc::vec::Vec::new();
+    for port in targets {
+        let msg = crate::ipc::port::PortMessage {
+            msg_type: crate::ipc::port::msg_type::DATA,
+            data: payload.to_vec(),
+            caps: alloc::vec![],
             band: 0,
         };
-            if crate::ipc::port::port_enqueue(w.watch_port, msg).is_err() {
-                stale.push(w.watch_port);
+        if crate::ipc::port::port_enqueue(port, msg).is_err() {
+            stale.push(port);
+        }
+    }
+    if !stale.is_empty() {
+        let mut g = WATCHERS.lock();
+        for w in g.iter_mut().filter(|w| w.used) {
+            if stale.contains(&w.watch_port) {
                 w.used = false;
             }
         }
     }
-    let _ = stale;
 }
 
 /// DSM 驱动事件桥（Phase C）：驱动注册/注销/状态变更以 watch 记录广播。
@@ -396,6 +454,11 @@ mod tests {
 
     fn reset() { for table in &NS_TABLES { table.lock().clear(); } }
 
+    /// ns_register 现在拒绝不存在的 port_id，测试必须用真实端口。
+    fn live_port() -> u32 {
+        crate::ipc::port::port_create().expect("port_create")
+    }
+
     #[test]
     fn ns_create_and_lookup_before_register() {
         reset();
@@ -417,15 +480,24 @@ mod tests {
     fn ns_register_enables_lookup() {
         reset();
         let id = ns_create(b"video").unwrap();
-        ns_register(id, 42);
-        assert_eq!(ns_lookup(b"video"), Some(42));
+        let port = live_port();
+        assert!(ns_register(id, port));
+        assert_eq!(ns_lookup(b"video"), Some(port));
+    }
+
+    #[test]
+    fn ns_register_rejects_missing_port() {
+        reset();
+        let id = ns_create(b"noport").unwrap();
+        assert!(!ns_register(id, 0xDEAD_BEEF));
     }
 
     #[test]
     fn ns_unregister_hides_entry() {
         reset();
         let id = ns_create(b"midi").unwrap();
-        ns_register(id, 7);
+        let port = live_port();
+        assert!(ns_register(id, port));
         assert!(ns_lookup(b"midi").is_some());
         ns_unregister(id);
         assert!(ns_lookup(b"midi").is_none());
@@ -436,7 +508,8 @@ mod tests {
         reset();
         let a = ns_create(b"svc_a").unwrap();
         let b = ns_create(b"svc_b").unwrap();
-        ns_register(a, 1);
+        let port = live_port();
+        assert!(ns_register(a, port));
         // b is not registered
         let list = ns_list(16);
         assert_eq!(list.len(), 1);
@@ -448,7 +521,8 @@ mod tests {
     fn ns_close_removes_slot() {
         reset();
         let id = ns_create(b"tmp").unwrap();
-        ns_register(id, 99);
+        let port = live_port();
+        assert!(ns_register(id, port));
         ns_close(id);
         assert!(ns_lookup(b"tmp").is_none());
     }

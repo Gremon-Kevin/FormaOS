@@ -133,11 +133,14 @@ unsafe fn enable_msix0(bus: u8, dev: u8, fun: u8, mmio: *mut u8) -> bool {
         return false;
     }
     let tbl = pci_read(bus, dev, fun, off + 4);
-    let bir = tbl >> 29;
+    // Table BIR 是 dword 的 bits 2:0,Table Offset 是 bits 31:3。
+    // 旧代码 `tbl >> 29` 取的是 offset 的高 3 位(不是 BIR),
+    // `tbl & 0x1F_FFF8` 又把 >=512MiB 的偏移截断。
+    let bir = tbl & 0x7;
     if bir != 0 {
         return false; // 表不在 BAR0
     }
-    let table_off = (tbl & 0x1F_FFF8) as usize;
+    let table_off = (tbl & !0x7) as usize;
     let apic_id = ksupport::apic::lapic_id() as u32;
     // 入口 0:地址 / 高地址 / 数据 / 控制(去 mask)
     let entry = mmio.add(table_off);
@@ -323,13 +326,29 @@ unsafe fn write64(base: *mut u8, offset: usize, value: u64) {
 // 环操作
 // -----------------------------------------------------------------------
 
-/// 写 TRB 到命令环 enqueue 指针,推进(跨 Link TRB),响门铃。
+/// 写 TRB 到命令环 enqueue 指针,推进(跨 Link TRB 回绕),响门铃。
 unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<(), ()> {
-    let idx = c.cmd_enqueue;
-    if idx >= RING_TRBS - 1 {
-        return Err(()); // 环满( Link TRB 处理见下;骨架阶段环深足够)
+    let base = c.cmd_ring as *mut Trb;
+    // 环尾(索引 RING_TRBS-1)是 Link TRB:写满 63 条后必须回绕。
+    // 旧实现只递增 cmd_enqueue,到 63 就 Err —— 命令环 63 条后永不
+    // 可用,所有后续命令(UVC/配置/枚举)全部失败。
+    if c.cmd_enqueue >= RING_TRBS - 1 {
+        let link = base.add(RING_TRBS - 1);
+        // Link 承载本圈 cycle(与 ep_push_and_ring 同一约定):HC 走到
+        // 环尾时仍处于本圈 cycle,读到同值才认有效,再按 TC=1 翻转。
+        let mut lt = Trb([
+            read32(link.cast::<u8>(), 0),
+            read32(link.cast::<u8>(), 4),
+            read32(link.cast::<u8>(), 8),
+            read32(link.cast::<u8>(), 12),
+        ]);
+        lt.0[3] = (lt.0[3] & !1) | c.cmd_cycle;
+        write_trb(link, &lt);
+        c.cmd_cycle ^= 1;
+        c.cmd_enqueue = 0;
     }
-    let slot = (c.cmd_ring as *mut Trb).add(idx);
+    let idx = c.cmd_enqueue;
+    let slot = base.add(idx);
     core::ptr::write_volatile(slot.cast::<u32>().cast::<u8>(), 0u8);
     // 写四个 dword(保留 cycle 位在 dword3)
     let ptr = slot.cast::<u32>();
@@ -346,7 +365,8 @@ unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<(), ()> {
         }
     }
     c.cmd_enqueue += 1;
-    // 响命令环门铃(doorbell 0,target 0)
+    // 响命令环门铃(doorbell 0)。xHCI 5.6.8:doorbell 0 的 DB Target
+    // 必须是 0 —— 写入生产者索引会被 HC(QEMU)忽略,命令永不执行。
     let db = doorbell_base(c);
     write32(db, 0, 0);
     Ok(())
@@ -1094,6 +1114,11 @@ unsafe fn msc_cmd_spin(
         Some((p, len, dir)) => (p, len, dir),
         None => (core::ptr::null_mut(), 0, false),
     };
+    // 暂存页只有 4 KiB:拒绝超长数据阶段。
+    if dlen > MSC_STAGE_BYTES {
+        ksupport::idt::serial_hex_line("[XHCI] msc stage too big=", dlen as u64);
+        return Err(());
+    }
     // CBW
     let cbwp = vmm::phys_win(m.cbw) as *mut u8;
     core::ptr::write_bytes(cbwp, 0, 31);
@@ -1174,6 +1199,11 @@ unsafe fn msc_cmd_block(
         Some((p, len, dir)) => (p, len, dir),
         None => (core::ptr::null_mut(), 0, false),
     };
+    // 暂存页只有 4 KiB:拒绝超长数据阶段。
+    if dlen > MSC_STAGE_BYTES {
+        ksupport::idt::serial_hex_line("[XHCI] msc stage too big=", dlen as u64);
+        return Err(());
+    }
     let (slot, ep_out, ep_in, cbw, stage, csw, tag) = {
         let mut regs = MSC_DEVS.lock();
         let Some(m) = regs.get_mut(disk).filter(|mm| mm.alive) else {
@@ -1285,10 +1315,20 @@ fn msc_gate_release() {
     MSC_GATE.release();
 }
 
+/// MSC 数据阶段暂存页大小(单帧,configure_msc 分配):DMA 与 memcpy
+/// 都必须限制在此范围内,否则跨越物理页边界/写坏相邻页。
+const MSC_STAGE_BYTES: usize = 4096;
+
 /// BOT 传输原语(内核内部):执行一条 10 字节 SCSI 命令,数据经暂存页
 /// 中转。传输故障(超时/相位错)自动复位恢复+重试;设备端拒绝
 /// (CSW status≠0)快速失败——对拒写的盘做复位只会白耗几秒锁。
 fn bot_xfer(disk: usize, cb: &[u8; 10], dir_in: bool, buf: &mut [u8]) -> Result<usize, ()> {
+    // 数据阶段只有一个 4 KiB 暂存页:超长直接拒绝(旧代码把 dlen 原样
+    // 交给 ep_submit / copy_nonoverlapping,>4K 会越界写并 panic)。
+    if buf.len() > MSC_STAGE_BYTES {
+        ksupport::idt::serial_hex_line("[XHCI] msc xfer too big=", buf.len() as u64);
+        return Err(());
+    }
     msc_gate_acquire();
     let mut attempt = || -> Result<usize, ()> {
         let data = if buf.is_empty() {
@@ -1323,6 +1363,15 @@ pub fn usb_read(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), 
     // 单条 READ(10) 覆盖整段(count ≤ 8 = 4K 块):多包数据阶段本身可靠
     // ——曾误判"多包 DMA 全零",实为读到 MBR 合法内容,逐扇区拆分徒增
     // 8 倍 BOT 命令数。DMA 落点用驱动暂存页中转。
+    // 长度按 count*512 夹到缓冲,且不超过单页暂存区。
+    let want = (count as usize)
+        .saturating_mul(512)
+        .min(buf.len())
+        .min(MSC_STAGE_BYTES);
+    if want == 0 {
+        return Err(());
+    }
+    let buf = &mut buf[..want];
     let mut cb = [0u8; 10];
     cb[0] = 0x28; // READ(10)
     cb[2] = (lba >> 24) as u8;
@@ -1336,6 +1385,16 @@ pub fn usb_read(disk: usize, lba: u64, count: u8, buf: &mut [u8]) -> Result<(), 
 
 /// 写扇区(count ≤ 8);失败复位恢复 + 重试一次。
 pub fn usb_write(disk: usize, lba: u64, count: u8, buf: &[u8]) -> Result<(), ()> {
+    // 同上:长度按 count*512 夹到缓冲,且不超过单页暂存区——旧代码
+    // tmp[..buf.len()] 在 buf > 4K 时直接 panic。
+    let want = (count as usize)
+        .saturating_mul(512)
+        .min(buf.len())
+        .min(MSC_STAGE_BYTES);
+    if want == 0 {
+        return Err(());
+    }
+    let buf = &buf[..want];
     let mut cb = [0u8; 10];
     cb[0] = 0x2A; // WRITE(10)
     cb[2] = (lba >> 24) as u8;

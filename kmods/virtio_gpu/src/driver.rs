@@ -603,27 +603,8 @@ impl PendingFence {
 /// 128-byte base block).  We only extract width/height in mm + pixel clock
 /// to compute the preferred resolution; the full EDID parse is deliberately
 /// minimal 鈥?virtio-gpu's GET_DISPLAY_INFO is authoritative when present.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct EdidDetailedTiming {
-    pixel_clock_lo: u8,
-    pixel_clock_hi: u8,
-    h_addr_lo: u8,
-    h_blank_lo: u8,
-    h_addr_hi_blank_hi: u8,
-    v_addr_lo: u8,
-    v_blank_lo: u8,
-    v_addr_hi_blank_hi: u8,
-    h_sync_offset_lo: u8,
-    h_sync_width_lo: u8,
-    v_sync_offset_width: u8,
-    v_sync_hi: u8,
-    width_mm_lo: u8,
-    height_mm_lo: u8,
-    size_hi: u8,
-    border: u8,
-    features: u8,
-}
+/// 该描述符是 18 字节紧凑编码(字段跨字节位域),不定义 repr(C) 结构体、
+/// 也不构造引用——按字节读取见 get_edid。
 
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 // Controller
@@ -930,6 +911,18 @@ fn map_modern_cap(bus: u8, dev: u8, fun: u8, cap: ModernCap, extra_len: u32) -> 
 // Virtqueue setup + descriptor free-list
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 
+/// 描述符表之后的 avail 环偏移 = 16 * queue_size(legacy 规范)。
+const fn vq_avail_off() -> usize {
+    core::mem::size_of::<VirtqDesc>() * QUEUE_SIZE
+}
+
+/// used 环偏移:avail 环之后按 4 KiB 对齐(legacy 规范)。legacy 与
+/// modern 两条传送路径必须用同一布局,所以两边都调用本函数。
+const fn vq_used_off() -> usize {
+    let end = vq_avail_off() + 4 + 2 * QUEUE_SIZE + 2;
+    (end + 4095) & !4095
+}
+
 /// Allocate 2 contiguous pages, zero them, return a Virtq with the
 /// descriptor table / avail / used laid out and a free-list initialised.
 fn alloc_virtq() -> Option<Virtq> {
@@ -942,8 +935,8 @@ fn alloc_virtq() -> Option<Virtq> {
         core::ptr::write_bytes(va, 0, 8192);
     }
     let desc = va as *mut VirtqDesc;
-    let avail = (va as usize + 1024) as *mut VirtqAvail;
-    let used = (va as usize + 4096) as *mut VirtqUsed;
+    let avail = (va as usize + vq_avail_off()) as *mut VirtqAvail;
+    let used = (va as usize + vq_used_off()) as *mut VirtqUsed;
     // Initialise free-list: desc[i].next = i+1
     unsafe {
         for i in 0..QUEUE_SIZE {
@@ -1034,10 +1027,10 @@ unsafe fn setup_queue(ctrl: &mut Controller, index: u16, vq_phys: u64) -> bool {
             let p = vq_phys;
             ctrl.transport.mod_w32(MOD_QUEUE_DESC_LO, (p & 0xFFFF_FFFF) as u32);
             ctrl.transport.mod_w32(MOD_QUEUE_DESC_HI, (p >> 32) as u32);
-            let a = vq_phys + 1024;
+            let a = vq_phys + vq_avail_off() as u64;
             ctrl.transport.mod_w32(MOD_QUEUE_AVAIL_LO, (a & 0xFFFF_FFFF) as u32);
             ctrl.transport.mod_w32(MOD_QUEUE_AVAIL_HI, (a >> 32) as u32);
-            let u = vq_phys + 4096;
+            let u = vq_phys + vq_used_off() as u64;
             ctrl.transport.mod_w32(MOD_QUEUE_USED_LO, (u & 0xFFFF_FFFF) as u32);
             ctrl.transport.mod_w32(MOD_QUEUE_USED_HI, (u >> 32) as u32);
             // Disable MSI-X vector association (use INTx fallback or vector 0).
@@ -1204,6 +1197,13 @@ unsafe fn drain_used(ctrl: &mut Controller) {
     while core::ptr::read_volatile(&used.idx) != vq.last_used {
         let elem = &used.ring[(vq.last_used as usize) % QUEUE_SIZE];
         let head_idx = elem.id as u16;
+        // elem.id 由设备填写:先做边界检查(free_desc_chain 同样检查),
+        // 否则 fence_map / desc 表都会被越界索引(读+写都是 UB)。
+        if head_idx as usize >= QUEUE_SIZE {
+            ksupport::idt::serial_hex_line("[virtio-gpu] bad used id=", head_idx as u64);
+            vq.last_used = vq.last_used.wrapping_add(1);
+            continue;
+        }
         // Check if this head belonged to an async submission (fence_map entry)
         let fence_id = ctrl.fence_map[head_idx as usize];
         if fence_id != 0 {
@@ -1451,17 +1451,17 @@ fn get_edid(ctrl: &mut Controller, scanout_id: u32) -> Option<(u32, u32)> {
             if edid[base] == 0x00 && edid[base + 1] == 0x00 {
                 continue;
             }
-            let timing = &*(edid[base..].as_ptr() as *const EdidDetailedTiming);
-            let pixel_clock = ((timing.pixel_clock_hi as u32) << 8
-                | timing.pixel_clock_lo as u32) as u64;
+            // 按字节读(EDID 描述符是 18 字节紧凑编码,不构造引用):
+            // b[0..2] = pixel clock(LE u16),b[2]/b[3] = h/v 低 8 位,
+            // b[4]/b[7] 高 4 位在 bits7:4。
+            let d = &edid[base..base + 18];
+            let pixel_clock = ((d[1] as u32) << 8 | d[0] as u32) as u64;
             if pixel_clock == 0 {
                 continue;
             }
-            // Horizontal addressable = ((hi bits) << 8) | lo.
-            let h = ((timing.h_addr_hi_blank_hi as u32 & 0xF0) << 4)
-                | timing.h_addr_lo as u32;
-            let v = ((timing.v_addr_hi_blank_hi as u32 & 0xF0) << 4)
-                | timing.v_addr_lo as u32;
+            // Horizontal/vertical addressable = ((hi bits) << 8) | lo.
+            let h = ((d[4] as u32 & 0xF0) << 4) | d[2] as u32;
+            let v = ((d[7] as u32 & 0xF0) << 4) | d[5] as u32;
             if h >= 320 && h <= 8192 && v >= 200 && v <= 8192 {
                 return Some((h, v));
             }
@@ -2607,20 +2607,35 @@ pub fn init() -> Result<(), ()> {
     ctrl.fb_width = w;
     ctrl.fb_height = h;
     ctrl.fb_stride = w;
-    // Double buffer: create second DMA + resource.
+    // Double buffer: create second DMA + resource. 任何失败都回退到单缓冲
+    // (fb_va2 = 0):绝不映射物理页 0,也不伪造 resource id(旧代码用 999)。
     let bytes2 = (w as usize) * (h as usize) * 4;
     let pages = (bytes2 + 4095) / 4096;
-    let phys2 = pmm::alloc_frames(pages).unwrap_or(0);
-    ksupport::vmm::map_physical_range(phys2, bytes2);
-    let va2 = ksupport::vmm::phys_win(phys2) as *mut u32;
-    let rid2 = ctrl.resource_alloc.alloc().unwrap_or(999);
-    resource_create_2d(&mut ctrl, rid2, 0, w, h);
-    resource_attach_backing_explicit(&mut ctrl, rid2, phys2, false, 0, bytes2);
-    unsafe { core::ptr::write_bytes(va2 as *mut u8, 0, bytes2); }
-    ctrl.fb_va2 = va2;
-    ctrl.fb_phys2 = phys2;
-    ctrl.back_rid = rid2;
+    ctrl.fb_va2 = core::ptr::null_mut();
+    ctrl.fb_phys2 = 0;
+    ctrl.back_rid = 0;
     ctrl.flip_idx = 0;
+    if let Some(phys2) = pmm::alloc_frames(pages).filter(|p| *p != 0) {
+        if !ksupport::vmm::map_physical_range(phys2, bytes2) {
+            ksupport::idt::serial_line("[virtio-gpu] double buffer map failed");
+        } else if let Some(rid2) = ctrl.resource_alloc.alloc() {
+            let va2 = ksupport::vmm::phys_win(phys2) as *mut u32;
+            if resource_create_2d(&mut ctrl, rid2, 0, w, h)
+                && resource_attach_backing_explicit(&mut ctrl, rid2, phys2, false, 0, bytes2)
+            {
+                unsafe { core::ptr::write_bytes(va2 as *mut u8, 0, bytes2); }
+                ctrl.fb_va2 = va2;
+                ctrl.fb_phys2 = phys2;
+                ctrl.back_rid = rid2;
+            } else {
+                ksupport::idt::serial_line("[virtio-gpu] double buffer resource failed");
+            }
+        } else {
+            ksupport::idt::serial_line("[virtio-gpu] double buffer rid alloc failed");
+        }
+    } else {
+        ksupport::idt::serial_line("[virtio-gpu] double buffer alloc failed");
+    }
 
     // 鈹€鈹€ Interrupt delivery: MSI-X multi-vector, PIC INTx fallback 鈹€鈹€鈹€鈹€鈹€鈹€
     let msix = try_enable_msix(&mut ctrl, bus, dev, fun);

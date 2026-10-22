@@ -14,7 +14,8 @@ use super::entry::{
     irq0_stub, irq33_quiet_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
     irq_apic_timer_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
-    irq_ahci_msi_stub, irq_xhci_msi_stub, exc_bp_stub, exc_db_stub, exc_pf_stub, exc_gp_stub,
+    irq_ahci_msi_stub, irq_xhci_msi_stub, irq_virtio_net_msi_stub,
+    exc_bp_stub, exc_db_stub,
 };
 use super::traps::{
     exc_bp, exc_br, exc_db, exc_de, exc_df, exc_gp, exc_nm, exc_nmi, exc_np, exc_of, exc_pf,
@@ -49,11 +50,11 @@ impl IdtEntry {
             zero: 0,
         }
     }
-    fn new(handler: u64, selector: u16, type_attr: u8) -> Self {
+    fn new_ist(handler: u64, selector: u16, type_attr: u8, ist: u8) -> Self {
         IdtEntry {
             offset_low: (handler & 0xFFFF) as u16,
             selector,
-            ist: 0,
+            ist: ist & 0x7,
             type_attr,
             offset_mid: ((handler >> 16) & 0xFFFF) as u16,
             offset_high: ((handler >> 32) & 0xFFFF_FFFF) as u32,
@@ -84,13 +85,16 @@ pub fn init() {
         set_handler(3, exc_bp_stub as u64, GATE_INT);
         set_handler(4, exc_of as u64, GATE_TRAP);
         set_handler(5, exc_br as u64, GATE_TRAP);
-        set_handler(6, exc_ud as u64, GATE_TRAP);
+        // #UD/#GP 的处理程序可调用 process::exit → zombie_reschedule 并切换
+        // 内核栈；栈切换期间绝不能被中断（与 #PF 同理），故必须是中断门。
+        set_handler(6, exc_ud as u64, GATE_INT);
         set_handler(7, exc_nm as u64, GATE_TRAP);
-        set_handler(8, exc_df as u64, GATE_TRAP);
+        // #DF 走 IST1（独立栈）：坏内核栈上的双故障仍能执行 crash_dump。
+        set_handler_ist(8, exc_df as u64, GATE_INT, 1);
         set_handler(10, exc_ts as u64, GATE_TRAP);
         set_handler(11, exc_np as u64, GATE_TRAP);
         set_handler(12, exc_ss as u64, GATE_TRAP);
-        set_handler(13, exc_gp as u64, GATE_TRAP);
+        set_handler(13, exc_gp as u64, GATE_INT);
         // 页错误处理程序必须用 **中断门**（IF 自动清零）。COW 解析过程中会读写
         // 当前进程的页表（用物理地址直接寻址），若用陷阱门（IF=1）则处理期间
         // 可能被 IRQ0 定时器打断 → sched::pick_next 切换 CR3 → 物理指针失效 →
@@ -109,6 +113,10 @@ pub fn init() {
         set_handler(66, irq_msix_stub3 as u64, GATE_INT);
         set_handler(67, irq_ahci_msi_stub as u64, GATE_INT);
         set_handler(68, irq_xhci_msi_stub as u64, GATE_INT);
+        // virtio-net MSI-X 使用向量 69（idt_entry 的 69 => 分支已存在）。
+        // 此前 IDT 到 68 为止：首个入站中断命中不存在的表项 -> ring0 #GP
+        // -> crash_dump+hlt，整机停机。
+        set_handler(69, irq_virtio_net_msi_stub as u64, GATE_INT);
         // 统一 syscall 入口：仅保留 syscall/sysret 快速路径（LSTAR→syscall_entry），
         // 不再安装 int 0x80 中断门（旁路已移除）。
         load_idt();
@@ -132,7 +140,11 @@ unsafe fn load_idt() {
 }
 
 unsafe fn set_handler(v: usize, h: u64, attr: u8) {
-    let e = IdtEntry::new(h, crate::gdt::KERNEL_CODE_SEL, attr);
+    set_handler_ist(v, h, attr, 0);
+}
+
+unsafe fn set_handler_ist(v: usize, h: u64, attr: u8, ist: u8) {
+    let e = IdtEntry::new_ist(h, crate::gdt::KERNEL_CODE_SEL, attr, ist);
     (&raw mut IDT).cast::<IdtEntry>().add(v).write(e);
 }
 

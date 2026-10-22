@@ -144,8 +144,15 @@ impl FramebufferConsole {
         }
     }
 
+    /// 双缓冲写像素。base 是 BYTE 地址(phys_win 返回 *mut u8),
+    /// 像素 (x,y) 的字节偏移是 (y*stride + x) * 4 —— 行项必须乘 4,
+    /// 否则 pitch 变成 1/4 走花;并且必须与 put_pixel 一样裁剪到
+    /// width/height,避免网格比 framebuffer 宽时越界写。
     fn put_pixel_at(&self, base: usize, x: usize, y: usize, color: u32) {
-        unsafe { *((base + y * self.stride + x * 4) as *mut u32) = color; }
+        if x < self.width && y < self.height {
+            let pixel = (base + (y * self.stride + x) * 4) as *mut u32;
+            unsafe { ptr::write_volatile(pixel, color) };
+        }
     }
     /// 单格渲染(维护模式)。字形来源只有内置 Terminus 8x16 点阵;
     /// 未承载(BMP 外或 font_lookup 无映射)画占位框。用户字节流的
@@ -817,8 +824,18 @@ pub fn enable_framebuffer(info: &crate::boot_info::BootInfo) -> bool {
 /// Used by SYS_console_write. 用户态 fbconsole 接管前为用户字节流的
 /// GPU 渲染入口;接管后退化为维护模式入口(串口/boot log,不写 GPU)。
 pub fn console_write(data: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(data) {
-        WRITER.get().write_str_raw(s);
+    // 逐字节喂增量解码器:非法/被截断的 UTF-8 序列渲染成 U+FFFD,
+    // 而不是整块丢弃(旧实现用 str::from_utf8,任何非法字节让整批
+    // 数据静默消失,分片到达的多字节序列也永远上不了屏)。
+    // 收尾与 write_str_raw 一致(光标/刷屏),否则渲染结果不落显存。
+    let mut w = WRITER.get();
+    boot_log_push(data);
+    for &b in data {
+        w.write_byte(b);
+    }
+    w.update_hw_cursor();
+    if let Some(flush) = w.flush {
+        unsafe { flush() };
     }
 }
 

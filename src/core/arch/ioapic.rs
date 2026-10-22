@@ -14,7 +14,7 @@ pub const IOAPIC_DEFAULT_BASE: u32 = 0xFEC0_0000;
 
 const REG_SEL: usize = 0x00;
 const REG_WIN: usize = 0x10;
-const REG_VER: u8 = 0x01;
+const REG_VER: u32 = 0x01;
 const REG_REDIR_BASE: u32 = 0x10;
 // IOREDTBL[n]：低 32 位寄存器为 0x10+2n，高 32 位寄存器为 0x10+2n+1。
 
@@ -25,27 +25,33 @@ const REDIR_DM_FIXED: u64 = 0;
 
 static IOAPIC_BASE: AtomicU32 = AtomicU32::new(IOAPIC_DEFAULT_BASE);
 
-fn read_reg(reg: u8) -> u32 {
+fn read_reg(reg: u32) -> u32 {
     let base = IOAPIC_BASE.load(Ordering::Relaxed) as usize;
     unsafe {
-        write_volatile((base + REG_SEL) as *mut u32, reg as u32);
+        write_volatile((base + REG_SEL) as *mut u32, reg);
         read_volatile((base + REG_WIN) as *mut u32)
     }
 }
 
-fn write_reg(reg: u8, val: u32) {
+fn write_reg(reg: u32, val: u32) {
     let base = IOAPIC_BASE.load(Ordering::Relaxed) as usize;
     unsafe {
-        write_volatile((base + REG_SEL) as *mut u32, reg as u32);
+        write_volatile((base + REG_SEL) as *mut u32, reg);
         write_volatile((base + REG_WIN) as *mut u32, val);
     }
+}
+
+/// 重定向表实际项数（VER 寄存器 bits23:16 = 最大项号，即 items-1）。
+/// gsi*2+0x10 会超过 8 位，绝不能截断成 u8（会写错寄存器/越界）。
+fn redir_entries() -> u32 {
+    ((read_reg(REG_VER) >> 16) & 0xFF) + 1
 }
 
 pub fn read_redir(gsi: u32) -> u64 {
 /// 读取重定向表项（gsi 为全局系统中断号，减去 gsi_base 后作为索引）。
     let reg = REG_REDIR_BASE + gsi * 2;
-    let lo = read_reg(reg as u8) as u64;
-    let hi = read_reg((reg + 1) as u8) as u64;
+    let lo = read_reg(reg) as u64;
+    let hi = read_reg(reg + 1) as u64;
     lo | (hi << 32)
 }
 
@@ -53,8 +59,8 @@ pub fn read_redir(gsi: u32) -> u64 {
 pub fn write_redir(gsi: u32, entry: u64) {
 // 这样可避免中间状态将中断投递到错误向量。
     let reg = REG_REDIR_BASE + gsi * 2;
-    write_reg((reg + 1) as u8, ((entry >> 32) & 0xFFFF_FFFF) as u32);
-    write_reg(reg as u8, (entry & 0xFFFF_FFFF) as u32);
+    write_reg(reg + 1, ((entry >> 32) & 0xFFFF_FFFF) as u32);
+    write_reg(reg, (entry & 0xFFFF_FFFF) as u32);
 }
 
 pub fn mask_gsi(gsi: u32) {
@@ -63,9 +69,9 @@ pub fn mask_gsi(gsi: u32) {
 
 pub fn route(gsi: u32, vector: u8, level: bool, active_high: bool) -> Result<(), ()> {
 /// ??GSI 路由到本 CPU（BSP）LAPIC 的固定向量 ?/// level / active_high： ??MADT IRQ source override 或设备事实决定 ??
-    let ver = read_reg(REG_VER);
-    let max_gsi = ((ver >> 16) & 0xFF) as u32;
-    if gsi > max_gsi {
+    // 真实可编程范围由硬件项数决定（0..entries），不能按 max_gsi 截断后
+    // 把 gsi*2+0x10 塞进 u8。
+    if gsi >= redir_entries() {
         return Err(());
     }
     let mut entry: u64 = REDIR_DM_FIXED | (vector as u64);
@@ -110,7 +116,7 @@ pub fn init() {
     IOAPIC_BASE.store(base, Ordering::Relaxed);
 
     let ver = read_reg(REG_VER);
-    let max_gsi = ((ver >> 16) & 0xFF) as u32;
+    let max_gsi = redir_entries() - 1;
     crate::println!(
         "[IOAPIC] base={:#010x} ver={:#x} max_gsi={}",
         base,

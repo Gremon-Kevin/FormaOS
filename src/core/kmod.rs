@@ -330,12 +330,23 @@ unsafe extern "sysv64" fn b_irq_nop() {}
 
 /// IRQ 分发入口（idt_entry 驱动向量分支调用）。关中断上下文执行。
 pub fn irq_dispatch(vector: u8) {
-    let hooks = IRQ_HOOKS.lock();
-    for i in 0..hooks.0 {
-        let (v, f) = hooks.1[i];
-        if v == vector {
-            unsafe { f() };
+    // 锁内只取出匹配的 handler 地址,释放锁后再调用。若中断打断的
+    // 正是同 CPU 上的 b_register_irq(持有同一把锁),在锁内调用
+    // handler 会自死锁。
+    let mut handlers: [Option<unsafe extern "sysv64" fn()>; IRQ_HOOK_MAX] = [None; IRQ_HOOK_MAX];
+    let mut n = 0usize;
+    {
+        let hooks = IRQ_HOOKS.lock();
+        for i in 0..hooks.0 {
+            let (v, f) = hooks.1[i];
+            if v == vector && n < IRQ_HOOK_MAX {
+                handlers[n] = Some(f);
+                n += 1;
+            }
         }
+    }
+    for f in handlers.iter().take(n).flatten() {
+        unsafe { f() };
     }
 }
 
@@ -689,11 +700,11 @@ pub fn load_disk_module(kind: u32, path: &str) -> bool {
     if stat.size == 0 || stat.size > 4 * 1024 * 1024 {
         return false;
     }
-    let mut buf = Vec::with_capacity(stat.size as usize);
-    unsafe {
-        let cap = buf.capacity();
-        buf.set_len(cap);
-    }
+    // 必须按 stat.size 精确初始化:Vec::with_capacity 可能分配多于
+    // size 的容量,set_len(capacity) 会把未初始化内存当作已初始化
+    // 交给 ELF 解析器(UB + 非确定行为)。
+    let mut buf = Vec::new();
+    buf.resize(stat.size as usize, 0u8);
     let backend = crate::fs_driver::FsBackend::for_path(path);
     let mut done = 0usize;
     while done < buf.len() {

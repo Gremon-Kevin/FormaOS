@@ -36,7 +36,15 @@ pub fn register(ino: u64) -> bool {
     }
     // 释放 send 主引用:此后写端由 open 时补铸,send_refs==0 即读者 EOF。
     ipc_port::port_close_send(port);
-    FIFOS.lock().insert(ino, port);
+    // 已有登记 = 幂等 no-op：旧实现直接 insert 覆盖，旧 Port 的 recv 主引用
+    // 永远不再释放（端口永久泄漏）。查重与插入在同一把锁内完成。
+    let mut g = FIFOS.lock();
+    if g.contains_key(&ino) {
+        drop(g);
+        ipc_port::port_close_recv(port);
+        return true;
+    }
+    g.insert(ino, port);
     true
 }
 

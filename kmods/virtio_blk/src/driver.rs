@@ -36,6 +36,7 @@ const PCI_CAP_ID_VNDR: u8 = 0x09;
 const VIRTIO_PCI_CAP_COMMON: u8 = 1;
 const VIRTIO_PCI_CAP_ISR: u8 = 3;
 const VIRTIO_PCI_CAP_NOTIFY: u8 = 2;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 
 const VIRTIO_VENDOR_ID: u32 = 0x1AF4;
 const VIRTIO_BLK_DEVICE_ID: u32 = 0x1001;
@@ -125,6 +126,8 @@ struct ModernCaps {
     common: ModernCap,
     isr: ModernCap,
     notify: ModernCap,
+    /// device-specific config（virtio-blk: capacity 等）
+    device: ModernCap,
     notify_mul: u32,
 }
 
@@ -149,6 +152,9 @@ struct BlkDev {
     req_status: *mut u8,
     req_phys: u64,
     disk_sectors: u64,
+    /// 超时后设备可能仍在写引用过的内存:置位后拒绝后续 submit,
+    /// 避免迟到完成项被下一个请求误认(H-69)。
+    stalled: bool,
 }
 
 unsafe impl Send for BlkDev {}
@@ -238,6 +244,7 @@ fn find_modern_caps(bus: u8, dev: u8, fun: u8) -> Option<ModernCaps> {
     let mut common: Option<ModernCap> = None;
     let mut isr: Option<ModernCap> = None;
     let mut notify: Option<ModernCap> = None;
+    let mut device: Option<ModernCap> = None;
     let mut notify_mul = 1u32;
     let mut ptr = (pci_read(bus, dev, fun, PCI_CAPABILITY_LIST) & 0xFF) as u8;
     while ptr != 0 {
@@ -259,6 +266,7 @@ fn find_modern_caps(bus: u8, dev: u8, fun: u8) -> Option<ModernCaps> {
                             notify = Some(cap);
                             notify_mul = if cap_len >= 20 { pci_read(bus, dev, fun, ptr + 16) } else { 1 };
                         }
+                        VIRTIO_PCI_CAP_DEVICE_CFG => device = Some(cap),
                         _ => {}
                     }
                 }
@@ -266,7 +274,7 @@ fn find_modern_caps(bus: u8, dev: u8, fun: u8) -> Option<ModernCaps> {
         }
         ptr = next;
     }
-    Some(ModernCaps { common: common?, isr: isr?, notify: notify?, notify_mul })
+    Some(ModernCaps { common: common?, isr: isr?, notify: notify?, device: device?, notify_mul })
 }
 
 fn pci_read_cap(bus: u8, dev: u8, fun: u8, off: u8) -> (u8, u8) {
@@ -317,11 +325,14 @@ pub fn init() -> Result<(), ()> {
         req_status: core::ptr::null_mut(),
         req_phys: 0,
         disk_sectors: 0,
+        stalled: false,
     };
 
     set_status(&mut b, 0);
     let common_va = map_bar(bus, dev, fun, caps.common.bar, caps.common.offset, caps.common.length).ok_or(())?;
     let notify_va = map_bar(bus, dev, fun, caps.notify.bar, caps.notify.offset, caps.notify.length).ok_or(())?;
+    // device-config 空间（capacity u64 在 offset 0），独立于 common/notify BAR。
+    let dev_cfg_va = map_bar(bus, dev, fun, caps.device.bar, caps.device.offset, caps.device.length).ok_or(())?;
     b.common = common_va;
     b.notify = notify_va;
 
@@ -384,25 +395,35 @@ pub fn init() -> Result<(), ()> {
     ccfg_write(&b, MOD_QUEUE_USED_HI, ((phys + 4096) >> 32) as u32);
     ccfg_write(&b, MOD_QUEUE_ENABLE, 1);
     b.notify_off = unsafe { core::ptr::read_volatile(b.common.add(MOD_QUEUE_NOTIFY_OFF as usize) as *const u16) } as u32;
+    // notify BAR 需覆盖 notify_off * notify_off_mult(可能超出 capability
+    // 的 length),否则通知写落到未映射页。
+    let notify_need = (b.notify_off * b.notify_off_mult) as usize + 2;
+    if notify_need > caps.notify.length as usize {
+        b.notify = map_bar(bus, dev, fun, caps.notify.bar, caps.notify.offset, notify_need as u32).ok_or(())?;
+    }
 
     set_status(&mut b, VIRTIO_STATUS_DRIVER_OK);
 
-    // discover disk size via a few probe reads; QEMU exposes capacity in
-    // device config space (u64 at offset 0) — read it directly.
-    b.disk_sectors = read_capacity(&b);
+    // 从 device-config 读容量:struct virtio_blk_config { capacity: u64; ... }
+    // 位于 device-config 窗口 offset 0，单位 512 字节扇区。
+    b.disk_sectors = read_capacity(dev_cfg_va);
 
     *BLK.lock() = Some(b);
     ksupport::idt::serial_line("[virtio-blk] ready");
     Ok(())
 }
 
-fn read_capacity(b: &BlkDev) -> u64 {
-    // Modern block device config space: capacity u64 at offset 0 (BAR-independent,
-    // but our common-cfg window does not cover it; fall back to a probe read of
-    // the first sector to detect size on access. Return 0 = unknown; size is
-    // discovered lazily by read_at (RedoxFS passes its own size).
-    let _ = b;
-    0
+/// 读 virtio-blk 容量。device-config BAR(window offset 已由 capability 定位)
+/// 的 offset 0 是 `struct virtio_blk_config { capacity: u64; ... }`,单位
+/// 512 字节扇区。旧实现无条件返回 0,导致 Root 卷块上限为 0、读写全被拒。
+/// 注意:本驱动只走 modern transport(find_modern_caps 失败即 init Err),
+/// 没有 legacy IO-bar 路径;legacy 设备由 AHCI/NVMe 兜底。
+fn read_capacity(dev_cfg: *mut u8) -> u64 {
+    unsafe {
+        let lo = core::ptr::read_volatile(dev_cfg as *const u32) as u64;
+        let hi = core::ptr::read_volatile((dev_cfg as *const u32).add(1)) as u64;
+        lo | (hi << 32)
+    }
 }
 
 pub fn present() -> bool {
@@ -414,6 +435,9 @@ pub fn disk_sectors() -> u64 {
 }
 
 unsafe fn submit(b: &mut BlkDev, type_: u32, sector: u64, data: *mut u8, len: usize) -> Result<(), ()> {
+    if b.stalled {
+        return Err(());
+    }
     // Build descriptor chain:
     //   desc0: out  hdr
     //   desc1: data (in for read, out for write)
@@ -486,15 +510,40 @@ unsafe fn submit(b: &mut BlkDev, type_: u32, sector: u64, data: *mut u8, len: us
         }
         spins += 1;
     }
+    // 超时:请求可能仍在设备内部。把描述符链原样还回 free list,并把
+    // last_used 与设备 used.idx 对齐;然后标记 stalled —— 后续 submit
+    // 直接失败,否则迟到的完成项会被下一个请求误认,导致释放新请求的
+    // 描述符并把旧状态当成新结果。
+    unsafe {
+        (*b.desc.add(d2 as usize)).next = b.free_head;
+        b.free_head = d0;
+        b.free_count += 3;
+        b.last_used = core::ptr::read_volatile(&(*b.used).idx);
+    }
+    b.stalled = true;
     Err(())
 }
 
+/// 传输字节数:由 count*512 决定,夹到 buffer 长度,并向下取整到
+/// 512 的整数倍(virtio 要求数据段长度是扇区倍数)。非空缓冲但算不出
+/// 整扇区 = 调用方参数不一致,报错而不是静默不传。
+fn xfer_bytes(count: u32, buf_len: usize) -> Result<usize, ()> {
+    let want = (count as usize)
+        .saturating_mul(SECTOR_SIZE)
+        .min(buf_len)
+        & !(SECTOR_SIZE - 1);
+    if want == 0 && buf_len != 0 {
+        return Err(());
+    }
+    Ok(want)
+}
+
 pub fn read_sectors(lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), ()> {
-    let _ = count;
+    let want = xfer_bytes(count, buffer.len())?;
     let chunk = 4096usize;
     let mut off = 0usize;
-    while off < buffer.len() {
-        let n = (buffer.len() - off).min(chunk);
+    while off < want {
+        let n = (want - off).min(chunk);
         let mut b = BLK.lock();
         let b = b.as_mut().ok_or(())?;
         unsafe {
@@ -511,6 +560,9 @@ pub fn read_sectors(lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), ()> {
 pub fn flush_cache() -> Result<(), ()> {
     let mut b = BLK.lock();
     let b = b.as_mut().ok_or(())?;
+    if b.stalled {
+        return Err(());
+    }
     unsafe {
         if b.free_count < 2 {
             return Err(());
@@ -540,23 +592,33 @@ pub fn flush_cache() -> Result<(), ()> {
         while spins < 1_000_000 {
             let uidx = core::ptr::read_volatile(&(*b.used).idx);
             if uidx != b.last_used {
-                b.last_used = b.last_used.wrapping_add(1);
+                // 与 submit() 的完成路径一致:把 d0->d1 链还回 free list,
+                // 否则每次 flush 净丢 2 个描述符而 free_count 仍回加,
+                // ~32 次后 desc[63].next 仍是 0xFFFF,下一次 submit 越界写。
+                (*b.desc.add(d1 as usize)).next = b.free_head;
+                b.free_head = d0;
                 b.free_count += 2;
+                b.last_used = b.last_used.wrapping_add(1);
                 let ok = *b.req_status == VIRTIO_BLK_S_OK;
                 return if ok { Ok(()) } else { Err(()) };
             }
             spins += 1;
         }
+        (*b.desc.add(d1 as usize)).next = b.free_head;
+        b.free_head = d0;
+        b.free_count += 2;
+        b.last_used = core::ptr::read_volatile(&(*b.used).idx);
+        b.stalled = true;
         Err(())
     }
 }
 
 pub fn write_sectors(lba: u64, count: u32, buffer: &[u8]) -> Result<(), ()> {
-    let _ = count;
+    let want = xfer_bytes(count, buffer.len())?;
     let chunk = 4096usize;
     let mut off = 0usize;
-    while off < buffer.len() {
-        let n = (buffer.len() - off).min(chunk);
+    while off < want {
+        let n = (want - off).min(chunk);
         let mut b = BLK.lock();
         let b = b.as_mut().ok_or(())?;
         unsafe {

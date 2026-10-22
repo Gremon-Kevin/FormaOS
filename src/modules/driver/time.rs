@@ -236,8 +236,20 @@ pub struct DateTime {
 
 impl DateTime {
     pub fn read() -> Self {
-        // Wait for RTC update to finish
-        while cmos_read(0x0A) & 0x80 != 0 {}
+        // 读前等 UIP 清零,读【后】再复检:只查读前不够——7 个寄存器读到
+        // 一半发生更新,日期与时间就会混跨两秒(月末甚至混两个日期)。
+        // 复检不一致就整体重读(最多 8 次,之后接受现状)。
+        for _ in 0..8 {
+            while cmos_read(0x0A) & 0x80 != 0 {}
+            let dt = Self::read_regs();
+            if cmos_read(0x0A) & 0x80 == 0 {
+                return dt;
+            }
+        }
+        Self::read_regs()
+    }
+
+    fn read_regs() -> Self {
         let status_b = cmos_read(0x0B);
         let is_bcd = status_b & 0x04 == 0;
         let is_12h = status_b & 0x02 == 0;
@@ -284,13 +296,15 @@ impl DateTime {
         let century = if c > 0 { c as u16 } else { 20 };
         let year = century * 100 + y as u16;
 
+        // 防垃圾寄存器:month 直接当数组下标用(0 会下溢 panic),
+        // 其余字段越界会让 epoch 换算溢出。统一夹到合法范围。
         DateTime {
-            year,
-            month: mo,
-            day: d,
-            hour: h,
-            minute: m,
-            second: s,
+            year: if year < 1970 { 1970 } else { year },
+            month: mo.clamp(1, 12),
+            day: d.clamp(1, 31),
+            hour: h.min(23),
+            minute: m.min(59),
+            second: s.min(59),
         }
     }
 
@@ -326,7 +340,9 @@ pub fn realtime_secs() -> u64 {
         days += if is_leap_year(year) { 366 } else { 365 };
         year += 1;
     }
-    for month in 1..dt.month {
+    // month 用作数组下标:read() 已夹到 1..=12,这里再兜一次底。
+    let month = dt.month.clamp(1, 12);
+    for month in 1..month {
         days += MONTH_DAYS[(month - 1) as usize] as u64;
         if month == 2 && is_leap_year(dt.year) {
             days += 1;

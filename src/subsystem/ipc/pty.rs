@@ -203,13 +203,16 @@ fn init_slot(e: &mut PtyEntry, idx: usize, owner: u32) -> Result<usize, &'static
 ///   master_rx: recv=1（master 收到 slave 的 open）；send=1（slave open 后）
 pub fn pty_alloc(owner: u32, console: bool) -> Result<usize, &'static str> {
     let mut g = PTYS.lock();
-    if console {
-        if g.is_empty() {
-            if g.try_reserve(1).is_err() {
-                return Err("pty: oom");
-            }
-            g.push(EMPTY);
+    // 槽位 0 永久保留给 console pty：非 console 分配也必须从 1 起扫描。
+    // 旧实现空表时 g.len()-1 == 0，第一个普通 pty 落进 0，随后
+    // pty_alloc(console=true) 永远报 "slot 0 busy" —— 没有登录 shell。
+    if g.is_empty() {
+        if g.try_reserve(1).is_err() {
+            return Err("pty: oom");
         }
+        g.push(EMPTY);
+    }
+    if console {
         if g[0].used {
             return Err("pty: slot 0 busy");
         }
@@ -513,13 +516,15 @@ pub fn pty_slave_path(idx: usize, out: &mut [u8]) -> usize {
         i += 1;
     }
     let mut v = idx;
-    let mut digits = [0u8; 8];
+    // 十进制位数上界：usize 最多 20 位，绝不越界写（旧实现固定 8 字节，
+    // slot >= 1e8 会 panic）。
+    let mut digits = [0u8; 20];
     let mut dc = 0usize;
     if v == 0 {
         digits[0] = b'0';
         dc = 1;
     }
-    while v > 0 {
+    while v > 0 && dc < digits.len() {
         digits[dc] = b'0' + (v % 10) as u8;
         v /= 10;
         dc += 1;

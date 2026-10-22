@@ -66,6 +66,10 @@ pub struct ShmMapping {
     pub va: u64,
 }
 
+/// `mappings[].va` 的"映射进行中"哨兵。0 曾是失败值，第二映射者会把它
+/// 当成失败立即返回 0；u64::MAX 超出 USER_MAX，可安全区分。
+const SHM_VA_IN_PROGRESS: u64 = u64::MAX;
+
 impl ShmRegion {
     const fn empty() -> Self {
         ShmRegion {
@@ -118,8 +122,12 @@ fn shm_try_free(r: &mut ShmRegion) -> Option<(u64, usize)> {
 fn shm_free_frames(phys: u64, frames: usize) {
     for i in 0..frames {
         let frame = phys + (i * 0x1000) as u64;
-        let _ = crate::pmm::dec_refcount(frame);
-        crate::pmm::free_frame(frame);
+        // 只归还最后一个引用（镜像 vmm_user::unmap_user_pages 的 dec→free）。
+        // 无条件 free 会把仍被映射引用的帧交还 PMM（free_frame 会拒绝，
+        // 但账面引用会在这里被多减）。
+        if crate::pmm::dec_refcount(frame) == 0 {
+            crate::pmm::free_frame(frame);
+        }
     }
 }
 
@@ -208,8 +216,13 @@ pub fn shm_close(id: u32) {
         let mut g = region_table(id).lock();
         match g.iter_mut().find(|r| r.used && r.id == id) {
             Some(r) => {
-                r.refs.fetch_sub(1, Ordering::Relaxed);
-                shm_try_free(r)
+                // 下溢防护：0 上 fetch_sub 会回绕到 u32::MAX -> 区域与帧永久泄漏。
+                if r.refs.load(Ordering::Relaxed) == 0 {
+                    None
+                } else {
+                    r.refs.fetch_sub(1, Ordering::Relaxed);
+                    shm_try_free(r)
+                }
             }
             None => None,
         }
@@ -239,21 +252,56 @@ pub fn shm_attrs_extended(id: u32) -> Option<(u64, u64, ShmAttrs)> {
 /// 这样在映射尚未完成时，close 也不会把物理帧释放掉（TOCTOU 修复）。
 pub fn shm_map_current(id: u32, addr_hint: u64) -> u64 {
     let pid = crate::sched::current_pid();
-    let (phys, size, huge) = {
+    // 已有映射（已完成或正在由另一线程建立）？完成则直接返回 VA；进行中
+    // 则短暂等待首个映射者写回（旧实现用 va=0 占位，第二映射者会当成
+    // 失败返回 0，用户态看到随机失败）。
+    let existing = {
         let mut g = region_table(id).lock();
         match g.iter_mut().find(|r| r.used && r.id == id) {
             Some(r) => {
                 if let Some(mapping) = r.mappings.iter().find(|m| m.pid == pid) {
-                    return mapping.va;
+                    Some(mapping.va)
+                } else {
+                    if r.mappings.try_reserve(1).is_err() { return 0; }
+                    r.maps.fetch_add(1, Ordering::Relaxed);
+                    // Reserve the process slot before mapping, so close cannot
+                    // free the frames between this point and map_user_frame.
+                    r.mappings.push(ShmMapping { pid, va: SHM_VA_IN_PROGRESS });
+                    None
                 }
-                if r.mappings.try_reserve(1).is_err() { return 0; }
-                r.maps.fetch_add(1, Ordering::Relaxed);
-                // Reserve the process slot before mapping, so close cannot
-                // free the frames between this point and map_user_frame.
-                r.mappings.push(ShmMapping { pid, va: 0 });
-                (r.phys, r.size, r.attrs.huge_pages)
             }
             None => return 0,
+        }
+    };
+    if let Some(va) = existing {
+        if va != SHM_VA_IN_PROGRESS {
+            return va;
+        }
+        // 并发第二映射者：等首个映射完成（有界自旋，失败交给调用方重试）。
+        for _ in 0..10_000 {
+            unsafe { core::arch::asm!("pause", options(nomem, nostack)); }
+            let cur = {
+                let g = region_table(id).lock();
+                g.iter()
+                    .find(|r| r.used && r.id == id)
+                    .and_then(|r| r.mappings.iter().find(|m| m.pid == pid).map(|m| m.va))
+            };
+            match cur {
+                Some(v) if v != SHM_VA_IN_PROGRESS => return v,
+                Some(_) => continue,
+                None => return 0,
+            }
+        }
+        return 0;
+    }
+    let (phys, size, huge) = {
+        let g = region_table(id).lock();
+        match g.iter().find(|r| r.used && r.id == id) {
+            Some(r) => (r.phys, r.size, r.attrs.huge_pages),
+            None => {
+                shm_release_map(id, pid);
+                return 0;
+            }
         }
     };
     let procs = crate::process::table_locked();
@@ -321,7 +369,7 @@ pub fn shm_unmap_current(id: u32) -> bool {
             None => return false,
         }
     };
-    if va == 0 {
+    if va == 0 || va == SHM_VA_IN_PROGRESS {
         return false;
     }
     let pid = crate::sched::current_pid();
@@ -377,8 +425,88 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
     if rounded == 0 || rounded > 256 * 1024 * 1024 {
         return Err(EINVAL);
     }
-    let reclaim: (u64, usize);
-    {
+
+    // H-55：先在不持区域锁（level 5）时读快照并分配（PMM = level 3），
+    // 锁内只复核/换指针/拷贝，杜绝 level 5 → level 3 的锁序反转。
+    let (old_phys, cur_size, huge, node) = {
+        let g = region_table(id).lock();
+        match g.iter().find(|r| r.used && r.id == id) {
+            Some(r) => (r.phys, r.size, r.attrs.huge_pages, r.attrs.numa_node),
+            None => return Err(EBADF),
+        }
+    };
+    if huge {
+        return Err(EINVAL);
+    }
+    let old_frames = (cur_size / 0x1000) as usize;
+    let new_frames = (rounded / 0x1000) as usize;
+
+    if new_frames == old_frames {
+        let mut g = region_table(id).lock();
+        let r = match g.iter_mut().find(|r| r.used && r.id == id) {
+            Some(r) => r,
+            None => return Err(EBADF),
+        };
+        if r.maps.load(Ordering::Relaxed) != 0 {
+            return Err(EBUSY);
+        }
+        r.size = rounded;
+        return Ok(());
+    }
+
+    if new_frames > old_frames {
+        // 增长：锁外分配新连续块（投机分配；状态变化则归还）。
+        let Some(nphys) = crate::pmm::alloc_frames_on_node(new_frames, Some(node)) else {
+            return Err(ENOMEM);
+        };
+        // 区域所有权引用先记在新帧上（inc_refcount 会取 PMM 锁，必须在
+        // 区域锁之外完成；失败路径用 shm_free_frames 成对 dec→free）。
+        for i in 0..new_frames {
+            crate::pmm::inc_refcount(nphys + (i * 0x1000) as u64);
+        }
+        let outcome: Result<(u64, usize), i32> = {
+            let mut g = region_table(id).lock();
+            match g.iter_mut().find(|r| r.used && r.id == id) {
+                Some(r)
+                    if r.maps.load(Ordering::Relaxed) == 0
+                        && !r.attrs.huge_pages
+                        && r.phys == old_phys
+                        && r.size == cur_size =>
+                {
+                    // 拷贝旧内容（纯内存访问，不取任何锁；旧块在本锁内不会被释放）。
+                    if old_frames > 0 {
+                        unsafe {
+                            let src = (crate::vmm::PHYS_MAP_BASE + r.phys) as *const u8;
+                            let dst = (crate::vmm::PHYS_MAP_BASE + nphys) as *mut u8;
+                            core::ptr::copy_nonoverlapping(src, dst, (old_frames * 0x1000) as usize);
+                        }
+                    }
+                    let reclaim = (r.phys, old_frames);
+                    r.phys = nphys;
+                    r.size = rounded;
+                    Ok(reclaim)
+                }
+                // 复核快照：分配期间区域被别的 resize/close 换掉或开始映射。
+                Some(_) => Err(EBUSY),
+                None => Err(EBADF),
+            }
+        };
+        match outcome {
+            Ok(reclaim) => {
+                // 锁外归还旧帧（帧释放可能触发 PMM 唤醒等待者）。
+                shm_free_frames(reclaim.0, reclaim.1);
+                Ok(())
+            }
+            Err(e) => {
+                // 投机分配未被采用：成对 dec→free 归还。
+                shm_free_frames(nphys, new_frames);
+                Err(e)
+            }
+        }
+    } else {
+
+    // 缩短：释放尾部帧，区域头帧保持不变。
+    let reclaim = {
         let mut g = region_table(id).lock();
         let r = match g.iter_mut().find(|r| r.used && r.id == id) {
             Some(r) => r,
@@ -390,39 +518,16 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
         if r.attrs.huge_pages {
             return Err(EINVAL);
         }
-        let old_frames = (r.size / 0x1000) as usize;
-        let new_frames = (rounded / 0x1000) as usize;
-        if new_frames == old_frames {
-            r.size = rounded;
-            return Ok(());
+        if r.phys != old_phys || r.size != cur_size {
+            return Err(EBUSY);
         }
-        if new_frames > old_frames {
-            // 增长：分配新连续块，经物理直接映射拷贝旧内容，释放旧块。
-            let Some(nphys) = crate::pmm::alloc_frames_on_node(new_frames, Some(r.attrs.numa_node)) else {
-                return Err(ENOMEM);
-            };
-            if old_frames > 0 {
-                unsafe {
-                    let src = (crate::vmm::PHYS_MAP_BASE + r.phys) as *const u8;
-                    let dst = (crate::vmm::PHYS_MAP_BASE + nphys) as *mut u8;
-                    core::ptr::copy_nonoverlapping(src, dst, (old_frames * 0x1000) as usize);
-                }
-            }
-            for i in 0..new_frames {
-                crate::pmm::inc_refcount(nphys + (i * 0x1000) as u64);
-            }
-            reclaim = (r.phys, old_frames);
-            r.phys = nphys;
-            r.size = rounded;
-        } else {
-            // 缩短：释放尾部帧，区域头帧保持不变。
-            r.size = rounded;
-            reclaim = (r.phys + rounded, old_frames - new_frames);
-        }
-    }
+        r.size = rounded;
+        (r.phys + rounded, old_frames - new_frames)
+    };
     // 锁外归还帧（帧释放可能触发 PMM 唤醒等待者）。
     shm_free_frames(reclaim.0, reclaim.1);
     Ok(())
+    }
 }
 
 // -----------------------------------------------------------------------

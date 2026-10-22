@@ -97,7 +97,10 @@ impl Tss {
             ist7: 0,
             _res2: 0,
             _res3: 0,
-            iopb: 0,
+            // iopb = sizeof(Tss) = TSS limit + 1：I/O 位图整体落在 limit 之外
+            // = 无 I/O 位图（用户态 I/O 一律 #GP）。0 会让 CPU 把 TSS 本身
+            // 当作位图解释。
+            iopb: core::mem::size_of::<Tss>() as u16,
         }
     }
 }
@@ -130,11 +133,26 @@ const GD: u8 = 0b1000_0000; // G only (data / no L)
 // BSP 用 GDTS[0]，AP 按逻辑 cpu_id 用 GDTS[cpu_id]，selector 全局一致。
 // 每核只写自己的槽，无跨核竞态（SyncCell 的 Sync 由该访问纪律背书）。
 // -----------------------------------------------------------------------
-const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = 64;
 
 struct CpuGdt {
     entries: [GdtEntry; 7],
     tss: Tss,
+    /// #DF 专用 IST 栈（每个 CPU 一份）。双故障常因内核栈损坏而触发，
+    /// 复用坏栈会直接三重故障重启，故必须切到独立栈。
+    ist: IstStack,
+}
+
+/// IST1 栈：2 页足够 crash_dump（浅调用链）。
+const IST_BYTES: usize = 2 * 4096;
+
+#[repr(C, align(16))]
+struct IstStack([u8; IST_BYTES]);
+
+impl IstStack {
+    const fn new() -> Self {
+        IstStack([0; IST_BYTES])
+    }
 }
 
 impl CpuGdt {
@@ -150,6 +168,7 @@ impl CpuGdt {
                 GdtEntry::null(),         // 0x30 TSS high (filled at runtime)
             ],
             tss: Tss::zero(),
+            ist: IstStack::new(),
         }
     }
 }
@@ -191,6 +210,12 @@ fn setup_tss_descriptor(gdt: &mut CpuGdt) {
     unsafe {
         *high = (tss_base >> 32) & 0xFFFF_FFFF;
     }
+}
+
+/// 把 TSS.ist1 指向本核专用 IST 栈顶（栈向下生长）。
+fn setup_ist(gdt: &mut CpuGdt) {
+    let base = gdt.ist.0.as_ptr() as u64;
+    gdt.tss.ist1 = base + IST_BYTES as u64;
 }
 
 /// lgdt + 重载数据段 + 远跳重载 CS。
@@ -247,6 +272,7 @@ pub const TSS_SEL: u16 = 0x28;
 pub fn init() {
     // BSP：cpu_id() 在 percpu::init_bsp 之后才可用，此处固定槽 0。
     let gdt = unsafe { &mut *GDTS[0].get() };
+    setup_ist(gdt);
     setup_tss_descriptor(gdt);
     let base = &raw const gdt.entries as u64;
     load_gdt_segments(base);
@@ -267,7 +293,11 @@ pub fn kernel_stack() -> u64 {
 /// CS/DS/... 即可。本阶段 AP 仅 park 在 idle、不进用户态，故**跳过 ltr**（无需
 /// 自己的 TSS.rsp0；ring3→ring0 栈切换不会发生在 AP 上）。
 pub fn load_on_ap(cpu_id: u32) {
-    let gdt = unsafe { &mut *GDTS[cpu_id as usize].get() };
+    let id = cpu_id as usize;
+    // 越界拒绝：GDTS 只有 MAX_CPUS 槽，越界索引会写到别的静态对象上。
+    assert!(id < MAX_CPUS, "AP logical cpu_id {} >= MAX_CPUS {}", id, MAX_CPUS);
+    let gdt = unsafe { &mut *GDTS[id].get() };
+    setup_ist(gdt);
     setup_tss_descriptor(gdt);
     let base = &raw const gdt.entries as u64;
     load_gdt_segments(base);

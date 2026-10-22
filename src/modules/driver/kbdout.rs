@@ -10,9 +10,13 @@
 //
 // 布局注:head=消费者(tty)推进,tail=生产者(内核)推进;cap=2048(2 的幂)。
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use crate::sync::SpinLock;
 
-static KBD_FRAME: SpinLock<u64> = SpinLock::new(0);
+/// 帧物理地址 init 后不变;feed()/feed_utf8() 可能来自 IRQ 上下文,
+/// 用原子量避免 spin lock 自死锁。
+static KBD_FRAME: AtomicU64 = AtomicU64::new(0);
 static KBD_SHM: SpinLock<u64> = SpinLock::new(0);
 
 const HEADER: usize = 16;
@@ -41,7 +45,7 @@ fn emit_bytes(frame: u64, data: &[u8]) {
 
 /// IRQ 上下文:消费一个原始 scancode,内核解码后写 kbdout 环。
 pub fn feed(sc: u8) {
-    let frame = *KBD_FRAME.lock();
+    let frame = KBD_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return;
     }
@@ -112,7 +116,7 @@ pub fn feed(sc: u8) {
 /// 与 feed() 同语义(写 kbdout 环 + 唤醒 stdin 读端),仅数据来源不同。
 /// len 上限 64 字节(一次 IME commit 的合理上界;环 2048B 天然背压)。
 pub fn feed_utf8(data: &[u8]) {
-    let frame = *KBD_FRAME.lock();
+    let frame = KBD_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return;
     }
@@ -149,7 +153,7 @@ pub fn init() {
         core::ptr::write_bytes(ptr, 0, crate::pmm::PAGE_SIZE);
         *(ptr.add(8) as *mut u32) = KBD_BUF_SIZE as u32;
     }
-    *KBD_FRAME.lock() = frame;
+    KBD_FRAME.store(frame, Ordering::Release);
     crate::idt::serial_line("[kbdout] kernel keyboard device ready");
 }
 // PS/2 已删除:8042 tick 兜底轮询(tick_drain)随 IRQ1 路径一并移除,

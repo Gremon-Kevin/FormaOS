@@ -124,8 +124,12 @@ core::arch::global_asm!(
     "mov ds, ax",
     "mov es, ax",
     "mov ss, ax",
-    // 取栈顶（ApBootData.stack_top @ 0x8F10）。
+    // 取栈顶（ApBootData.stack_top @ 0x8F10）。同时作为第一个参数放进
+    // rdi 传给 ap_main —— C-10：ap_main 绝不能在置在线计数后再读共享
+    // 启动块，否则 BSP 可能已把下一颗 AP 的 stack_top 写进来（两核共用
+    // 一个内核栈）。trampoline 先消费、ap_main 只收寄存器值。
     "mov rsp, [0x8F10]",
+    "mov rdi, [0x8F10]",
     "xor rbp, rbp",
     // 取 ap_main 入口（@ 0x8F08）并跳转（不返回）。
     "mov rax, [0x8F08]",
@@ -157,7 +161,11 @@ extern "C" {
 // AP 内核入口：由 trampoline 跳入（长模式、复用 KERN_PML4、临时栈已就绪）。
 // -----------------------------------------------------------------------
 #[no_mangle]
-extern "C" fn ap_main() -> ! {
+extern "C" fn ap_main(stack_top: u64) -> ! {
+    // C-10：stack_top 由 trampoline 在跳转前从共享启动块读出后经 rdi 传入。
+    // 本函数置 AP_ONLINE_COUNT 之后 BSP 即可复用该启动块写下一颗 AP 的
+    // stack_top，因此这里绝不能再回读 0x8F10（否则会装上别人的栈）。
+    //
     // 用 LAPIC ID 作 cpu 索引最稳（与 apic_ids 对应），但本阶段简单起见用在线计数
     // 递增分配逻辑 cpu_id（BSP=0，AP 依启动顺序 1,2,3...）。
     let cpu_id = AP_ONLINE_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
@@ -180,11 +188,7 @@ extern "C" fn ap_main() -> ! {
     crate::idt::serial_smp_line(cpu_id, apic);
 
     // SMP 阶段 4 第一块：AP 要用自己的 TSS.rsp0 —— 中断从 ring3 进 ring0
-    // 需要 AP 自己的内核栈（trampoline 传入的 stack_top）。
-    let stack_top = unsafe {
-        let bd = (TRAMPOLINE_PA + BOOTDATA_OFF) as *const ApBootData;
-        (*bd).stack_top
-    };
+    // 需要 AP 自己的内核栈（trampoline 经寄存器传入的 stack_top）。
     crate::gdt::set_kernel_stack(stack_top);
     crate::apic::init_ap_timer();
 
@@ -197,7 +201,8 @@ extern "C" fn ap_main() -> ! {
 // -----------------------------------------------------------------------
 pub fn start_aps() {
     let ids = crate::acpi::cpu_apic_ids();
-    let total = ids.len();
+    // GDT/TSS 每核一份，索引上界 MAX_CPUS：多出来的核不启动（而不是越界）。
+    let total = ids.len().min(crate::gdt::MAX_CPUS);
     crate::percpu::prepare(total);
     if total <= 1 {
         println!("[SMP] single CPU (no AP to start)");
@@ -220,7 +225,7 @@ pub fn start_aps() {
     println!("[SMP] starting {} AP(s), BSP apic={}", total - 1, bsp_apic);
 
     let mut started = 0u32;
-    for &apic_id in ids.iter() {
+    for &apic_id in ids.iter().take(total) {
         if apic_id == bsp_apic {
             continue;
         } // 跳过 BSP 自己
@@ -263,7 +268,11 @@ pub fn start_aps() {
         if ok {
             started += 1;
         } else {
-            println!("[SMP] AP apic={} did not come online (timeout)", apic_id);
+            // C-10：超时说明该 AP 尚未消费启动块（也还没置在线计数）。
+            // 继续下一颗会覆盖它尚未读取的 stack_top -> 两核共用栈，
+            // 因此宁可停止后续 AP 启动，绝不复用未确认消费的槽位。
+            println!("[SMP] AP apic={} did not come online (timeout); stopping AP bring-up", apic_id);
+            break;
         }
     }
 

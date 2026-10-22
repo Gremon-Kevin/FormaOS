@@ -9,16 +9,18 @@
 // 消费者暂缺(图形合成器后续接入);devmgr 设备表以 Mouse 类登记,
 // 设备可见即为本阶段验收。数据面先行,渲染挂到显示合成层后零改动。
 
-use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-static MOS_FRAME: SpinLock<u64> = SpinLock::new(0);
+/// 帧物理地址在 init 后不变;xHCI IRQ 路径会读它,故用原子量而不是
+/// spin lock(中断打断持锁的同 CPU 上下文会自死锁)。
+static MOS_FRAME: AtomicU64 = AtomicU64::new(0);
 
 const HEADER: usize = 16;
 const MOS_BUF_SIZE: usize = 2048;
 
 /// xHCI 报表投递(kind=2 路径调用)。
 pub fn push_report(data: &[u8; 8]) {
-    let frame = *MOS_FRAME.lock();
+    let frame = MOS_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return;
     }
@@ -44,7 +46,7 @@ pub fn push_report(data: &[u8; 8]) {
 /// 取环上最新一条报表(渲染侧只关心最新绝对位置;消费即推进 head)。
 /// 记录 8 字节可能跨环尾,按字节掩码读(与 push_report 对称)。
 pub fn latest() -> Option<(u16, u16, u8)> {
-    let frame = *MOS_FRAME.lock();
+    let frame = MOS_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return None;
     }
@@ -91,7 +93,7 @@ pub fn init() {
         core::ptr::write_bytes(ptr, 0, crate::pmm::PAGE_SIZE);
         *(ptr.add(8) as *mut u32) = MOS_BUF_SIZE as u32;
     }
-    *MOS_FRAME.lock() = frame;
+    MOS_FRAME.store(frame, Ordering::Release);
     crate::driver::driver_register(b"usbmouse", crate::driver::DeviceClass::Mouse);
     crate::idt::serial_line("[usbmouse] kernel pointing device ready");
 }

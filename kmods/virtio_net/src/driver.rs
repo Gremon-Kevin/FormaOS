@@ -561,6 +561,19 @@ pub fn init() -> Result<(), ()> {
         q.notify_off = s.notify_off;
     }
 
+    // notify BAR 原先只按 capability 的 length 映射,而真正要写的偏移是
+    // notify_off * notify_off_mult(可能超出 length):按需扩大到覆盖所有
+    // 会被通知的队列,否则会写未映射页。
+    let need = n
+        .qs
+        .iter()
+        .map(|q| (q.notify_off * n.notify_off_mult) as usize + 2)
+        .max()
+        .unwrap_or(0);
+    if need > caps.notify.length as usize {
+        n.notify = map_bar(bus, dev, fun, caps.notify.bar, caps.notify.offset, need as u32).ok_or(())?;
+    }
+
     // rx 缓冲池:每 desc 永久绑定一帧,单 WRITE 描述符
     for i in 0..RX_BUFFERS {
         let phys = pmm::alloc_frames_below(1, DMA_LIMIT).ok_or(())?;
@@ -657,8 +670,9 @@ fn enable_msix(bus: u8, dev: u8, fun: u8, n: &NetDev) -> bool {
     if cap.table_size < 1 {
         return false;
     }
-    let bar_reg = 0x10u8 + cap.table_bir * 4;
-    let bar_base = read_bar(bus, dev, fun, bar_reg);
+    // cap.table_bir 是 BAR 索引,read_bar 内部会再算 0x10 + idx*4;
+    // 旧代码先手动加 0x10 再传进去,table_bir==0 时读到的其实是 BAR4。
+    let bar_base = read_bar(bus, dev, fun, cap.table_bir);
     if bar_base == 0 {
         return false;
     }
@@ -752,16 +766,18 @@ pub fn handle_interrupt() {
                 break;
             }
             let elem = &(*q.used).ring[(d.rx_last_used as usize) % QUEUE_SIZE];
-            let bi = elem.id as u16;
-            let len = (elem.len as usize).saturating_sub(NET_HDR); // 减头
-            let va = d.rx_buf_va[bi as usize].add(NET_HDR);
+            // elem.id 是设备返回值:取模夹到 RX_BUFFERS,避免越界索引
+            // rx_buf_va;len 也必须夹到缓冲大小(否则 from_raw_parts 越界)。
+            let bi = (elem.id as usize) % RX_BUFFERS;
+            let len = (elem.len as usize).saturating_sub(NET_HDR).min(PKT_BUF - NET_HDR);
+            let va = d.rx_buf_va[bi].add(NET_HDR);
             let frame = core::slice::from_raw_parts(va, len);
             if let Some(r) = RING_RX.lock().as_ref() {
                 r.push(frame);
             }
             // 回投同一缓冲(重挂 avail)
             let idx = d.rx_avail_idx;
-            (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = bi;
+            (*q.avail).ring[(idx as usize) % QUEUE_SIZE] = bi as u16;
             (*q.avail).idx = idx.wrapping_add(1);
             d.rx_avail_idx = idx.wrapping_add(1);
             notify(d, q, 0);
@@ -775,8 +791,9 @@ pub fn handle_interrupt() {
                 break;
             }
             let elem = &(*q.used).ring[(d.tx_last_used as usize) % QUEUE_SIZE];
-            let bi = elem.id as u16;
-            d.tx_free.push(bi);
+            // 同上:设备回的 id 必须夹到 TX_BUFFERS 才能回 tx_free。
+            let bi = (elem.id as usize) % TX_BUFFERS;
+            d.tx_free.push(bi as u16);
             d.tx_pending = d.tx_pending.saturating_sub(1);
             d.tx_last_used = d.tx_last_used.wrapping_add(1);
         }

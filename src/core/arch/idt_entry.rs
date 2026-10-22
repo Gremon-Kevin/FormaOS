@@ -63,6 +63,10 @@ core::arch::global_asm!(
     "irq_xhci_msi_stub:",
     "    push 68",
     "    jmp trap_common",
+    ".global irq_virtio_net_msi_stub",
+    "irq_virtio_net_msi_stub:",
+    "    push 69",
+    "    jmp trap_common",
     ".global irq_apic_timer_stub",
     "irq_apic_timer_stub:",
     // AP 的 LAPIC timer / 跨核唤醒 IPI（vector 40）统一走 trap_common：
@@ -149,9 +153,13 @@ core::arch::global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    // The saved frame contains 21 qwords. Align RSP for the System-V call
-    // and pass the frame immediately above the alignment slot.
+    // The saved frame contains 21 qwords. SysV requires RSP % 16 == 0 at the
+    // call site (the call itself pushes 8, so the callee enters at %16 == 8).
+    // After 5 CPU-pushed qwords + int_no + 15 GPRs RSP is %16 == 8 here, so
+    // reserve one alignment slot. Frame pointer (rdi) stays the original RSP;
+    // the return value in rax is still the frame base restored by `mov rsp,rax`.
     "    mov rdi, rsp",      // rdi = &TrapFrame (System-V arg1)
+    "    sub rsp, 8",        // alignment slot: RSP % 16 == 0 before call
     "    call trap_handler", // returns RSP to restore in rax
     "    mov rsp, rax",      // switch to (possibly different) kernel stack
     "    pop r15",
@@ -175,8 +183,6 @@ core::arch::global_asm!(
 );
 
 extern "C" {
-    pub(super) fn exc_pf_stub();
-    pub(super) fn exc_gp_stub();
     pub(super) fn exc_bp_stub();
     pub(super) fn exc_db_stub();
     pub(super) fn irq0_stub();
@@ -190,6 +196,7 @@ extern "C" {
     pub(super) fn irq_msix_stub3();
     pub(super) fn irq_ahci_msi_stub();
     pub(super) fn irq_xhci_msi_stub();
+    pub(super) fn irq_virtio_net_msi_stub();
     pub(super) fn irq_apic_timer_stub();
     pub(super) fn syscall_entry();
 }
@@ -377,6 +384,15 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                         f.rflags |= 0x100;
                     }
                 }
+            } else if f.cs & 3 == 3 {
+                // C-01：ring-3 #DB/#BP 绝不允许进入内核 gdb stub（未认证的
+                // 串口调试口可读写任意内核内存且会永久阻塞）。按 SIGTRAP
+                // 投递给进程：出口 deliver_signals 调 handler，SIG_DFL 则
+                // 以 128+SIGTRAP 终止该进程。已挂 tracer 的单步分支在上方。
+                let mut procs = crate::process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                    p.sig_pending |= 1u64 << 5; // SIGTRAP
+                }
             } else {
                 // 内核态 #BP/#DB：进入 gdb stub
                 let sig = 5u8;
@@ -387,60 +403,6 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     f.rflags |= 0x100;
                 }
             }
-        }
-        14 => {
-            // #PF：先尝试 COW/demand-paging/swapin 恢复，失败才进 gdb stub
-            let ec = crate::idt::pf_error_code();
-            let is_write = ec & 0x2 != 0;
-            let is_user = ec & 0x4 != 0;
-            let cr2: u64;
-            unsafe { core::arch::asm!("mov {}, cr2", out(reg) cr2); }
-
-            let mut resolved = false;
-            if is_write && is_user {
-                let pid = crate::sched::current_pid();
-                let mut procs = crate::process::table_locked();
-                if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
-                    match crate::vmm::with_user_page_tables(|| {
-                        crate::vmm::cow_fault(&proc.page_dir, cr2)
-                    }) {
-                        crate::vmm::CowResult::Resolved => resolved = true,
-                        crate::vmm::CowResult::Failed => {}
-                        crate::vmm::CowResult::NotCow => {}
-                    }
-                }
-            }
-            if !resolved && is_user {
-                // demand paging / swapin
-                let pid = crate::sched::current_pid();
-                let mut procs = crate::process::table_locked();
-                let has_vma = procs.iter().find(|p| p.pid == pid)
-                    .map(|proc| crate::vmm::vma_find(&proc.vmas, cr2).is_some())
-                    .unwrap_or(false);
-                if has_vma {
-                    let ok = procs.iter().find(|p| p.pid == pid)
-                        .map(|proc| {
-                            crate::vmm::with_user_page_tables(|| {
-                                crate::vmm::lazy_alloc_user_page(&proc.page_dir, &proc.vmas, cr2, is_write)
-                            })
-                        })
-                        .unwrap_or(false);
-                    if ok { resolved = true; }
-                }
-            }
-            if !resolved {
-                // 真正的硬 fault：进 gdb stub
-                crate::debug::gdbstub::enter_full(f, 11);
-            }
-        }
-        13 => {
-            // #GP：ring-3 走 SIGSEGV terminate，ring-0 进 gdb stub
-            if f.cs & 3 != 0 {
-                let pid = crate::sched::current_pid();
-                let _ = crate::process::exit(pid, 128 + 11); // SIGSEGV
-                crate::sched::zombie_reschedule_from_exception();
-            }
-            crate::debug::gdbstub::enter_full(f, 11);
         }
         _ => {}
     }
