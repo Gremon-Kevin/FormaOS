@@ -103,7 +103,12 @@ impl KernHeap {
         if align <= ALIGN {
             let mut prev: *mut *mut FreeNode = &mut self.free_head;
             let mut cur = self.free_head;
-            while !cur.is_null() {
+            // 防御:被破坏的 next(重复释放成环)会让 first-fit 永不返回。
+            // 上限远超正常节点数;超限直接放弃空闲链,走 bump/expansion。
+            let mut visited = 0usize;
+            const MAX_WALK: usize = 1 << 20;
+            while !cur.is_null() && visited < MAX_WALK {
+                visited += 1;
                 let node = unsafe { &mut *cur };
                 if node.size >= need {
                     unsafe { *prev = node.next; }
@@ -154,15 +159,16 @@ impl KernHeap {
             None => return ptr::null_mut(),
         };
         EXPANSION_ALLOCS.fetch_add(1, Ordering::Relaxed);
-        unsafe {
-            // Physical-address prefix (8 bytes) precedes the size/flags header
-            // so dealloc can return the whole extent to PMM.
-            *(block_addr as *mut u64) = phys;
-        }
         let payload_addr = round_up(block_addr + 8 + HEADER, align);
         let header_addr = payload_addr - HEADER;
         let usable = frames * crate::pmm::PAGE_SIZE - (payload_addr - block_addr);
         unsafe {
+            // 物理地址前缀必须紧贴 size/flags 头(header-8):dealloc 用
+            // ptr-16 定位它。align>16 时 payload 会远离 block_addr,旧实现
+            // 把前缀写在 block_addr,dealloc 读到的是对齐填充(0) →
+            // free_frames(0, n) 直接毒化 PMM 空闲链,后续任意分配
+            // (如 RedoxFS add_dir_entry 的排序 Vec)拿到废页/越界指针。
+            *((header_addr - 8) as *mut u64) = phys;
             let h = header_addr as *mut u32;
             *h = usable as u32;
             *h.add(1) = 1 | EXPANSION_BIT | ((frames as u32) << 16);
@@ -178,11 +184,37 @@ impl KernHeap {
         let flags = unsafe { *header.add(1) };
         if flags & EXPANSION_BIT != 0 {
             // Page-backed extent: return the frames to PMM.  The physical
-            // address lives in the 8-byte prefix before the size/flags header.
+            // address lives in the 8-byte prefix immediately before the
+            // size/flags header (alloc writes it at header-8).
             let phys = unsafe { *(ptr as *const u64).sub(2) };
             let frames = ((flags >> 16) & 0xFFFF) as usize;
-            if frames != 0 {
+            // 头被破坏时 free_frames(垃圾) 会毒化 PMM 空闲链,把后续
+            // 分配(RedoxFS 的 Vec 等)引到废页。非法头只泄漏本 extent,
+            // 并在首次发生时留一条串口取证。
+            let page = crate::pmm::PAGE_SIZE as u64;
+            let sane = frames != 0
+                && phys != 0
+                && phys % page == 0
+                && phys.checked_add(frames as u64 * page).is_some();
+            if sane {
                 crate::pmm::free_frames(phys, frames);
+            } else {
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    crate::println!(
+                        "[HEAP] corrupt expansion header ptr={:#x} phys={:#x} frames={}",
+                        ptr as usize, phys, frames
+                    );
+                }
+            }
+            return;
+        }
+        // 已释放块(flags bit0=0)再次释放会往空闲链插重复节点/成环,
+        // 之后两次分配拿到同一块 → 两方互相踩内存。只泄漏,不扩大破坏。
+        if flags & 1 == 0 {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                crate::println!("[HEAP] double free ignored ptr={:#x}", ptr as usize);
             }
             return;
         }
@@ -234,6 +266,38 @@ pub fn init() {
 pub fn enable_expansion() {
     EXPANSION_ENABLED.store(true, Ordering::Release);
     crate::println!("[HEAP] Page-backed expansion enabled");
+}
+
+/// 启动自检:覆盖空闲链复用、bump 与页后备扩展三条路径,以及
+/// align>16 的扩展块释放(物理前缀必须紧贴头)。RedoxFS 首次写目录项
+/// 会大量分配；扩展块头布局若有误会在这里明确 panic，而不是等到
+/// FS 写入时以 #PF 的形式暴露成随机崩溃。
+pub fn selftest() {
+    for &align in &[8usize, 16, 32, 64, 256, 4096] {
+        // 3 MiB 超过 2 MiB bootstrap 区，强制走页后备扩展路径。
+        for &size in &[1usize, 24, 260, 4096, 7000, 130 * 1024, 3 * 1024 * 1024] {
+            let layout = Layout::from_size_align(size, align).expect("heap selftest layout");
+            let p = unsafe { ALLOCATOR.alloc(layout) };
+            if p.is_null() {
+                panic!("heap selftest: alloc(size={}, align={}) returned null", size, align);
+            }
+            if (p as usize) % align != 0 {
+                panic!("heap selftest: alloc(size={}, align={}) misaligned", size, align);
+            }
+            unsafe {
+                for i in 0..size {
+                    p.add(i).write((i as u8) ^ 0xA5);
+                }
+                for i in 0..size {
+                    if p.add(i).read() != (i as u8) ^ 0xA5 {
+                        panic!("heap selftest: data mismatch at size={} align={}", size, align);
+                    }
+                }
+                ALLOCATOR.dealloc(p, layout);
+            }
+        }
+    }
+    crate::println!("[HEAP] selftest ok (align 8..4096, expansion free)");
 }
 
 unsafe impl GlobalAlloc for LockedHeap {

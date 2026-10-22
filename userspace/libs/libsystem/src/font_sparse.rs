@@ -51,36 +51,6 @@ fn trace_num(n: usize) {
     trace(&buf[i..]);
 }
 
-// now_ms 统一复用 crate::font::now_ms(2026-10-21 去重:此前两份手抄)。
-use crate::font::now_ms;
-
-/// 每拷贝面包屑预算:装载期 ~35 拷贝 + 首批懒窗口;用尽即静默(cjk
-/// 全量测试 65535 字形不可刷屏)。单线程契约(Cell 无需原子)。
-static TRACE_BUDGET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(48);
-
-/// [fsio] off=.. len=.. n=.. ms=..:每个真实发起 pread 的拷贝一行。
-/// n = 合并后 pread 事务数,ms = 本拷贝墙内耗时——散布骨架的固定
-/// 事务开销 vs 字节比例直接可读(2026-10-16 归因仪器)。
-fn trace_copy(off: usize, len: usize, preads: usize, ms: u64) {
-    if preads == 0 {
-        return; // 全命中已载页:零事务,不打
-    }
-    let budget = TRACE_BUDGET.load(core::sync::atomic::Ordering::Relaxed);
-    if budget == 0 {
-        return;
-    }
-    TRACE_BUDGET.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    trace(b"[fsio] off=");
-    trace_num(off);
-    trace(b" len=");
-    trace_num(len);
-    trace(b" n=");
-    trace_num(preads);
-    trace(b" ms=");
-    trace_num(ms as usize);
-    trace(b"\n");
-}
-
 // ------------------------------------------------------------------
 // I/O 上下文:fd + 稀疏缓冲 + 4K 页已载位图 + 读入字节/事务计数
 // ------------------------------------------------------------------
@@ -145,7 +115,9 @@ impl Io {
         if end > self.size {
             return None;
         }
-        let t0 = now_ms();
+        // 装载期有数万次"页已命中"的 copy(charset 逐项/INDEX 逐字形):
+        // 这里只做页位图查表,不再为每次 copy 打时间戳(clock_gettime 是
+        // syscall,单 vCPU 下累计秒级)。
         let p0 = off / 4096;
         let p1 = (end + 4095) / 4096;
         let total_pages = (self.size + 4095) / 4096;
@@ -188,7 +160,6 @@ impl Io {
         }
         self.bytes += len;
         self.reads += preads;
-        trace_copy(off, len, preads, now_ms().saturating_sub(t0));
         Some(())
     }
 }

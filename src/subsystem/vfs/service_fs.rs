@@ -155,12 +155,6 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
                 crate::idt::serial_line("[rpc] enqueue failed");
                 return Err(Errno::ENOENT);
             }
-            // 诊断（临时）
-            {
-                let mut m = alloc::format!("[rpc] submit op={} corr={}", op, corr);
-                m.push('\n');
-                crate::idt::serial_line(&m);
-            }
             let mut p = [0u8; PATH_LEN];
             p[..path.len()].copy_from_slice(path);
             *g = Some(Inflight { corr, op, off: offset, path: p, path_len: path.len(), tick: crate::time::ticks() });

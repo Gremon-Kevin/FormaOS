@@ -66,7 +66,13 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 
 ## 4. 决策基线
 
-- 保持 no_std / 无堆 / 无动态分派：静态 `FsBackend` 枚举 + trait 方法分派，换 FS 只换实现。
+- 保持 `no_std`；**允许且必须有动态分配**：VFS 路由层（`FsBackend` 枚举 + trait
+  分派）本身不分配，但具体 FS 实现可以使用内核全局堆。RedoxFS 的 htree 目录项
+  分裂（`add_dir_entry`）就用 `Vec<(HTreeHash, DirEntry)>` 排序——是否依赖堆
+  完全由目标 FS 决定，不能用"无堆"约束 FS 实现。
+  因此内核堆是 FS 的硬依赖：必须支持 SST/多核（`LockedHeap` + cli spinlock）、
+  页后备扩展（PMM 帧），并对 double-free / 扩展块头损坏做防御（见
+  `src/core/memory/heap.rs`）。
 - 用户态程序只走 POSIX 层（`/dev`、`/sys` 仅存在于 POSIX 兼容层，转发 devmgr/sysmgr）。
 - 第三方源码（redoxfs、rust-src、libc）一律不改：解耦靠自研适配层完成。
 - node-id 抽象保持 FS 无关，避免 mmap/共享帧写回直接依赖具体 FS。

@@ -71,7 +71,7 @@ extern "C" {
 /// ASCII 进度面包屑(经 fd1 镜像串口):长路径静默会被误判为挂死
 /// (2026-10-09 cjkout 交互排查教训)。纯 ASCII 经 write(1) 走内核
 /// Stdout,不递归进入本渲染器。
-fn trace(msg: &[u8]) {
+pub(crate) fn trace(msg: &[u8]) {
     unsafe {
         let _ = sys_write(1, msg.as_ptr() as *const c_void, msg.len());
     }
@@ -119,7 +119,7 @@ pub fn ensure_loaded() -> bool {
 }
 
 /// 十进制 usize 面包屑(骨架读量/文件尺寸)。
-fn trace_num(n: usize) {
+pub(crate) fn trace_num(n: usize) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     let mut v = n;
@@ -173,8 +173,6 @@ fn load_font() -> Option<Face<'static>> {
             let _ = unsafe { sys_close(fd) };
             continue;
         }
-        trace(b"[font] loading skeleton (on-demand)...\n");
-        let t_io0 = now_ms();
         let df = match crate::font_sparse::load(fd, map as *mut u8, size) {
             Some(df) => df,
             None => {
@@ -183,7 +181,6 @@ fn load_font() -> Option<Face<'static>> {
                 continue;
             }
         };
-        let t_io1 = now_ms();
         // mmap 生命期 = 进程(永不解除);fd 常开供字形 pread。
         // 切片零拷贝给 Face——写入与只读切片并存,与文件私有映射
         // 的缺页回填同语义(见 font_sparse.rs 头注)。
@@ -196,18 +193,6 @@ fn load_font() -> Option<Face<'static>> {
                 continue;
             }
         };
-        let t_parse = now_ms();
-        trace(b"[font] skeleton ");
-        trace_num(df.io_bytes);
-        trace(b"/");
-        trace_num(size);
-        trace(b" B (io +");
-        trace_num((t_io1 - t_io0) as usize);
-        trace(b"ms, parse +");
-        trace_num((t_parse - t_io1) as usize);
-        trace(b"ms, preads ");
-        trace_num(df.reads);
-        trace(b"), CJK ready (lazy per-glyph pread)\n");
         unsafe {
             SPARSE = Some(df);
         }
@@ -223,17 +208,24 @@ fn load_font() -> Option<Face<'static>> {
 /// 单字形条目:alpha 8bpp 行优先,w×h。top = 基线锚点(位图顶到
 /// 基线的像素行数;负 = 位图整段在基线之下)。w==0 为"字体无此字形"
 /// 哨兵(负缓存,避免缺字码点反复查 cmap)。
+/// `blank` 区分两种 w==0:false = 字体真的没有该码点(画占位框);
+/// true = cmap 有映射但轮廓为空(各种 Unicode 空格/零宽/组合符),
+/// 应整体留白——否则空格会画成空心方块。
 #[derive(Clone)]
 pub struct GlyphBitmap {
     pub w: u32,
     pub h: u32,
     pub top: i32,
     pub alpha: alloc::vec::Vec<u8>,
+    pub blank: bool,
 }
 
 impl GlyphBitmap {
     fn empty() -> Self {
-        GlyphBitmap { w: 0, h: 0, top: 0, alpha: alloc::vec::Vec::new() }
+        GlyphBitmap { w: 0, h: 0, top: 0, alpha: alloc::vec::Vec::new(), blank: false }
+    }
+    fn blank() -> Self {
+        GlyphBitmap { w: 0, h: 0, top: 0, alpha: alloc::vec::Vec::new(), blank: true }
     }
 }
 
@@ -254,7 +246,9 @@ pub fn set_px(px: f32) {
 }
 
 /// 取字形:按码点查 LRU,miss 则懒解析+光栅化单个字形并缓存。返回:
-///   Some(位图) — w>0 可用;w==0 为"字体无此字形"(调用方画占位框)
+///   Some(位图) — w>0 可用;w==0 时看 `blank`:
+///                 blank=true  → 字形存在但无轮廓(空格等),整体留白
+///                 blank=false → 字体缺该码点(调用方画占位框)
 ///   None        — 字体栈未就绪(调用方整体回退,不缓存)
 /// 命中即 touch(移到尾部);容量满丢最旧。
 pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
@@ -281,7 +275,9 @@ pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
             } else {
                 match rasterize_glyph(font, gi, unsafe { LRU_PX }) {
                     Some(bmp) => bmp,
-                    None => GlyphBitmap::empty(),
+                    // cmap 命中但轮廓为空(空格/零宽/组合符/纯 advance):
+                    // 这是有效字形,消费方必须留白而不是画占位框。
+                    None => GlyphBitmap::blank(),
                 }
             }
         }
@@ -509,7 +505,28 @@ fn rasterize_glyph(face: &Face, gi: GlyphId, px: f32) -> Option<GlyphBitmap> {
             alpha.push(a.clamp(0.0, 255.0) as u8);
         }
     }
-    Some(GlyphBitmap { w: w as u32, h: h as u32, top, alpha })
+    Some(GlyphBitmap { w: w as u32, h: h as u32, top, alpha, blank: false })
+}
+
+/// 空白/零宽码点:Unicode 各类空格、零宽与格式符。这些码点没有可见
+/// 墨迹,无论字体是否承载都必须留白——此前缺字路径会把它们画成空心
+/// 方块(用户可见的"部分空格是方块")。宽字符判定仍走 is_wide。
+pub fn is_blank(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x00A0            // NO-BREAK SPACE
+        | 0x00AD          // SOFT HYPHEN
+        | 0x1680          // OGHAM SPACE MARK
+        | 0x180E          // MONGOLIAN VOWEL SEPARATOR
+        | 0x2000..=0x200F // en/em/thin/hair space … ZWSP/ZWNJ/ZWJ
+        | 0x2028 | 0x2029 // LINE/PARAGRAPH SEPARATOR
+        | 0x202F          // NARROW NO-BREAK SPACE
+        | 0x205F          // MEDIUM MATHEMATICAL SPACE
+        | 0x2060..=0x2064 // WORD JOINER … INVISIBLE PLUS
+        | 0x3000          // IDEOGRAPHIC SPACE
+        | 0xFE00..=0xFE0F // VARIATION SELECTOR-1..16
+        | 0xFEFF          // ZERO WIDTH NO-BREAK SPACE / BOM
+    )
 }
 
 /// 行基线(距格顶像素行数):按字体 hhea 上升/下降比例分配格高。

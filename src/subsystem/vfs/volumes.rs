@@ -170,18 +170,13 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
         }
     }
     // 卷类型探测:redoxfs → exFAT → FAT32(全败 → NotFound 语义)。
-    crate::idt::serial_line("[mount] probing kind");
     let (kind, name) = if crate::redoxfs_fs::volume_open(disk).is_ok() {
-        crate::idt::serial_line("[mount] probed redoxfs");
         (VolumeKind::RedoxFs, crate::redoxfs_fs::volume_read_name(disk))
     } else if crate::exfat_fs::volume_open(disk).is_ok() {
-        crate::idt::serial_line("[mount] probed exfat");
         (VolumeKind::ExFat, crate::exfat_fs::volume_read_name(disk))
     } else if crate::fat32_fs::volume_open(disk).is_ok() {
-        crate::idt::serial_line("[mount] probed fat32");
         (VolumeKind::Fat32, crate::fat32_fs::volume_read_name(disk))
     } else {
-        crate::idt::serial_line("[mount] no FS found");
         return Err(FsError::NotFound); // 无可识别文件系统
     };
     // 默认名按登记顺序;探测到的持久化名(用户改过名)优先
@@ -359,6 +354,25 @@ pub fn automount() {
             }
             Err(_) => {
                 let mut msg = alloc::format!("[volumes] disk{} has no mountable FS", disk);
+                msg.push('\n');
+                crate::idt::serial_line(&msg);
+            }
+        }
+    }
+    // NVMe 数据命名空间（根盘 = 命名空间 0；1.. 为数据卷）。
+    let (nv_base, nv_count) = crate::blkcache::nvme_data_vol_range();
+    for vol in nv_base..nv_base + nv_count {
+        match mount(vol) {
+            Ok(()) => {
+                let mut msg = alloc::format!(
+                    "[volumes] auto-mounted nvme{} -> /Volumes/disk{}",
+                    vol - nv_base + 1, vol
+                );
+                msg.push('\n');
+                crate::idt::serial_line(&msg);
+            }
+            Err(_) => {
+                let mut msg = alloc::format!("[volumes] nvme{} has no mountable FS", vol - nv_base + 1);
                 msg.push('\n');
                 crate::idt::serial_line(&msg);
             }

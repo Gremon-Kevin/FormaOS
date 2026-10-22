@@ -11,6 +11,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 // even when the faulting context has a broken page table. QEMU is launched
 // with `-serial file:...` so this ends up in a log file for headless debugging.
 static SERIAL_READY: AtomicBool = AtomicBool::new(false);
+/// COM1 是否真的存在。真机(尤其笔记本)常无串口:LSR 读回 0x00/0xFF
+/// 时必须在首字节后关闭输出,否则每个字节最多 10 万次端口轮询,
+/// 几百行 boot log 会把启动拖成秒级。
+static SERIAL_PRESENT: AtomicBool = AtomicBool::new(true);
 // Simple test-and-set spinlock to prevent interleaved output across CPUs.
 static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
 
@@ -39,13 +43,20 @@ outb(0x3F8 + 1, 0x01);
     outb(0x3F8 + 3, 0x03);
     outb(0x3F8 + 2, 0xC7);
     outb(0x3F8 + 4, 0x0B);
+    // 探测:真实 16550 初始化后 LSR 至少 THRE(0x20) 为 1(QEMU 读 0x60)。
+    // 0x00(无设备)或 0xFF(浮空)都视为无串口,后续所有输出直接丢弃。
+    let lsr = crate::io::inb(0x3F8 + 5);
+    SERIAL_PRESENT.store(lsr != 0x00 && lsr != 0xFF, Ordering::Relaxed);
     SERIAL_READY.store(true, Ordering::Relaxed);
 }
 unsafe fn serial_byte(b: u8) {
     use crate::io::{inb, outb};
+    if !SERIAL_PRESENT.load(Ordering::Relaxed) {
+        return;
+    }
     // A missing or wedged UART must never stop kernel boot or crash handling.
-    // QEMU's COM1 normally becomes ready immediately; real hardware may not.
-    for _ in 0..100_000u32 {
+    // 真机 UART 可能被 BIOS 禁用/流控卡住:有限轮询后丢字节,绝不无限等。
+    for _ in 0..20_000u32 {
         if inb(0x3F8 + 5) & 0x20 != 0 {
             outb(0x3F8, b);
             return;

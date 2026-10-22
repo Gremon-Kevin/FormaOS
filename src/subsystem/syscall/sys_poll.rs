@@ -394,7 +394,18 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             if rc != 0 {
                 return rc;
             }
-            continue;
+            // 已标记 Blocked + 登记定时器 + 置 need_resched:sleep_until_deadline
+            // 只负责让出,真正的切换发生在 trap 出口(pick_next)。这里必须
+            // **返回用户态**并把 revents 清零(超时语义),绝不能在本 syscall
+            // 内 continue 重试——那会绕过 trap 出口、永不让出 CPU(实测
+            // 控制台 poll 在单核下 100% 空转、整机被独占)。定时器到期唤醒
+            // 后用户态看到 0;若期间有事件,下一轮 poll 立即命中。
+            for i in 0..count {
+                if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
+                    return EFAULT;
+                }
+            }
+            return 0;
         }
         unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
         core::hint::spin_loop();

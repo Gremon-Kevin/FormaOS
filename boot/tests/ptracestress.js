@@ -20,7 +20,7 @@ module.exports = {
     vgaHas(g, '[ptracestress] POKEDATA mutated child VAL');
     vgaHas(g, '[ptracestress] waitpid #2 = WIFEXITED(0)');
     vgaHas(g, '[ptracestress] PASS');
-    vgaHas(g, '$');
+    vgaHas(g, '@formaos:');
     await vm.stop();
   },
 };

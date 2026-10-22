@@ -100,9 +100,10 @@ struct Ucr {
     band_w: usize,
     /// 行基线(距格顶像素行数,font_ready 时定)
     baseline: usize,
-    /// 本 flush 周期内发生过滚动:影子带已像素上移,上屏须整域
-    /// 一次 blit(而非逐脏行)
-    scroll_pending: bool,
+    /// 内容网格发生过滚动:影子带不再做逐行像素搬移(满屏 8MB memmove,
+    /// TCG 下 ~100ms/次),而是 flush 时按 cell 全量重合成后整屏一次
+    /// blit(~50ms)。
+    full_redraw: bool,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -181,6 +182,18 @@ impl Ucr {
                 }
             }
         }
+        // 影子带:每个像素都会在首次 blit 前被 render_cell_into_band 写满
+        // (每格先整块铺背景色,宽字符连第二格一起铺),无需先零初始化。
+        // 4MB 的 memset/首次触碰在 TCG 单核下是数秒级开销(实测 band
+        // 分配+清零占接管阶段的大头)。
+        let band = {
+            let n = band_w * cell_h * rows;
+            let mut v: Vec<u32> = Vec::with_capacity(n);
+            // SAFETY: 下面所有渲染路径都会在读取前写满 [0, n);u32 无非法
+            // 位模式;若未来新增"只写部分行就 blit"的路径,必须改回清零。
+            unsafe { v.set_len(n) };
+            v
+        };
         Some(Ucr {
             cols,
             rows,
@@ -196,10 +209,10 @@ impl Ucr {
             cur_visible: true,
             flushed_row: row,
             dirty: alloc::vec![false; rows],
-            band: alloc::vec![0u32; band_w * cell_h * rows],
+            band,
             band_w,
             baseline: 0, // font_ready 时定(接管先于字体加载)
-            scroll_pending: false,
+            full_redraw: false,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -264,11 +277,12 @@ impl Ucr {
             return; // 空格:背景已铺,无前景
         }
 
-        // 字形 alpha 合成(用户态字体栈 LRU;w==0 哨兵 = 字体缺字形)。
+        // 字形 alpha 合成(用户态字体栈 LRU;w==0 时按 blank 区分
+        // "字形无轮廓"与"字体缺字形")。
         // 基线锚定:位图行 gy 落在格内像素行 baseline - top + gy。
         let glyph = font::glyph(cell.ch);
         let mut drew = false;
-        if let Some(g) = glyph.filter(|g| g.w > 0) {
+        if let Some(g) = glyph.as_ref().filter(|g| g.w > 0) {
             let sw = (g.w as usize).min(gw);
             let y_off = self.baseline as isize - g.top as isize;
             for gy in 0..g.h as usize {
@@ -291,7 +305,11 @@ impl Ucr {
             }
             drew = true;
         }
-        if !drew {
+        // blank:cmap 有该码点但轮廓为空(Unicode 空格/零宽/组合符),
+        // 或该码点语义上就是空白/零宽(字体可能根本没承载,如 ZWSP)。
+        // 背景已铺好,直接留白——此前会被当成缺字画成空心方块。
+        let blank = matches!(glyph.as_ref(), Some(g) if g.blank) || font::is_blank(cell.ch);
+        if !drew && !blank {
             // 占位框(细线,明确"字体未承载该字形")
             self.placeholder_into_band(row, x0, gw - 1, fg);
         }
@@ -362,9 +380,8 @@ impl Ucr {
         }
     }
 
-    /// 把脏行合成 + 光标相关行上屏。连续脏行合并为单次 blit;周期内
-    /// 发生过滚动(scroll_pending)则整域一次 blit——像素已在影子带
-    /// 里随 copy_within 上移,只需重合成末行,屏幕原子切换不逐行卷动。
+    /// 把脏行合成 + 光标相关行上屏。连续脏行合并为单次 blit;发生过
+    /// 滚动(full_redraw)则按 cell 全量重合成后整屏一次 blit。
     fn flush(&mut self) {
         // 光标行(上一帧与本帧)无条件重绘:下划线随光标移动;这也维持
         // "带内唯一烘焙下划线必在光标行"不变式(滚动旧下划线随末行
@@ -372,15 +389,17 @@ impl Ucr {
         let prev = self.flushed_row;
         self.dirty[prev] = true;
         self.dirty[self.row] = true;
-        if self.scroll_pending {
-            self.scroll_pending = false;
+        if self.full_redraw {
+            // 整带按 cell 重合成后一次上屏。不做"延迟合并":控制台是被动
+            // 渲染器,输出停止后没有后续写触发补刷,全屏应用(编辑器)会
+            // 停在旧画面。滚动本身的 8MB 像素搬移已移除,这里只剩一次
+            // 整屏 blit(~50ms)。
             for r in 0..self.rows {
-                if self.dirty[r] {
-                    self.render_row_to_band(r, true);
-                    self.dirty[r] = false;
-                }
+                self.render_row_to_band(r, true);
+                self.dirty[r] = false;
             }
             self.blit_rows(0, self.rows);
+            self.full_redraw = false;
         } else {
             let mut r = 0;
             while r < self.rows {
@@ -498,31 +517,10 @@ impl Ucr {
         }
     }
 
-    /// 内容网格上移一行,末行清空;影子带像素同步 copy_within 上移
-    /// (滚动免去 rows-1 行重合成),末行标脏待重合成;scroll_pending
-    /// 让 flush 整域一次 blit。搬移进历史的像素必须无下划线:新内容
-    /// 行经下方合成循环落带(row 为越界哨兵,不会烘焙下划线);旧底行
-    /// 的烘焙下划线由下方 erase 分支按纯内容重画消去,不变式保持。
+    /// 内容网格上移一行,末行清空。影子带**不做** 8MB copy_within:
+    /// 满屏滚动曾是最大单笔开销(TCG 下每次 ~100ms)。改为标脏 +
+    /// full_redraw,flush 时按 cell 全量重合成 + 整屏一次 blit。
     fn scroll(&mut self) {
-        // 先把待合成脏行落进影子带:它们的 cells 即将整体上移,而带
-        // 内容还停在上一帧——不落带直接像素搬移,会把这批行的新内容
-        // 永久丢掉(2026-10-14 回归:满屏后典型写序 = "行文本\r\n" 单次
-        // write,文本刚标脏就被滚走,屏上只剩逐行上移的光标残影)。
-        // 此时 self.row==rows(越界哨兵),render 的下划线分支不触发。
-        let mut r = 0;
-        let bottom_had_new = self.dirty[self.rows - 1];
-        while r < self.rows {
-            if self.dirty[r] {
-                self.render_row_to_band(r, true);
-                self.dirty[r] = false;
-            }
-            r += 1;
-        }
-        // 底行没落任何新内容却带着上一帧烘焙的下划线时(裸 \r\n 触发
-        // 的滚动),按纯内容重画该行再搬移,免得下划线残影卷进历史。
-        if !bottom_had_new && self.flushed_row == self.rows - 1 {
-            self.render_row_to_band(self.rows - 1, false);
-        }
         for r in 1..self.rows {
             for c in 0..self.cols {
                 self.cells[(r - 1) * self.cols + c] = self.cells[r * self.cols + c];
@@ -531,10 +529,8 @@ impl Ucr {
         for c in 0..self.cols {
             self.cells[(self.rows - 1) * self.cols + c] = Cell::space(self.attr);
         }
-        let row_h = self.cell_h * self.band_w;
-        self.band.copy_within(row_h..self.rows * row_h, 0);
         self.dirty[self.rows - 1] = true;
-        self.scroll_pending = true;
+        self.full_redraw = true;
         self.row = self.rows - 1;
     }
 

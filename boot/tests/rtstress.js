@@ -16,7 +16,7 @@ module.exports = {
     vgaHas(g, '[rtstress] RT preempts OTHER OK');
     vgaHas(g, '[rtstress] FIFO no-timeslice OK');
     vgaHas(g, '[rtstress] PASS');
-    vgaHas(g, '$');
+    vgaHas(g, '@formaos:');
     await vm.stop();
   },
 };

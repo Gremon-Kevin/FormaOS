@@ -211,7 +211,11 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     let ino_is_dir = ino
         .as_ref()
         .map(|i| matches!(i.kind, crate::inode::InodeKind::Directory));
-    f.node_id = if backend == FsBackend::Redox && ino_is_dir != Some(true) {
+    // 数据卷（/Volumes/<name>/…）的节点号属于卷内 FS 的编号空间，根 FS 的
+    // 按节点号读路径（read_at_by_node_id）会读到别的文件；卷内文件一律
+    // 不缓存节点号，退回按路径读写。
+    let on_volume = crate::volumes::route(abs).is_some();
+    f.node_id = if backend == FsBackend::Redox && ino_is_dir != Some(true) && !on_volume {
         match ino.as_ref() {
             Some(i) if !matches!(i.kind, crate::inode::InodeKind::Directory) => i.ino,
             // O_CREAT 新建路径：lookup 未命中，仍需解析一次。

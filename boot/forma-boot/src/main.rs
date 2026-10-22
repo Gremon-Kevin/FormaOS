@@ -150,11 +150,12 @@ fn boot_kernel(
         reserved: 0,
         phys: 0,
         len: 0,
-    }; 2];
+    }; 3];
     let mut kmod_count = 0usize;
     for (slot, name) in [
         (0u32, "ahci.kmod"),
         (1u32, "virtio_blk.kmod"),
+        (5u32, "nvme.kmod"),
     ] {
         match loader::load_kmod(name.as_bytes()) {
             Ok((phys, len)) => {

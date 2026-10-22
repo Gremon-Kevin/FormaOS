@@ -563,16 +563,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             // 分段执行即可。短读即停:管道/设备"返回当前可用量"的语义
             // 不会被凑满循环改变。
             //
-            // 段大小定 4K(2026-10-20 32K 实验当日回滚,与下方写路径 :971
-            // 同因同修,勿再"对称"放大):读链(vfs→redoxfs tx→树走查
-            // Node/extent 栈缓冲→blkcache→kmod→ahci)实测 ~100KiB 深,
-            // 加 32K 段即 ~132KiB > KSTACK_FRAMES=32(128KiB)——栈底穿
-            // 透,经全 PRESENT 直映射踩进栈下一页的 fb PT(0x23c0000),
-            // init shadow-migrate 读 /etc/shadow 时 PT 512 项被清+磁盘块
-            // 落盘其上,下一次 fb 控制台打印即 #PF(qemu_dump.dmp 取证:
-            // PT 页 +0x758 为当日读盘数据、+0x7d8 为深层链返回地址)。
-            // 大段需求走路径版 32K 窗口页缓存(静态 FILE_CACHE_WIN_BUF,
-            // 不吃内核栈)——勿用栈段/堆 Vec(ERESTART 重放约束见下写路径)。
+            // 段大小 4K(2026-10-20 32K 实验因栈深 132KiB > 128KiB 回滚;
+            // 8K 实测栈用量已达 113KiB/128KiB,余量仅 ~15KiB,而窗口
+            // 缓存命中后每段开销已可忽略——不值得冒险,维持 4K)。
+            // 大段需求走窗口页缓存(静态 FILE_CACHE_WIN_BUF,不吃内核栈)。
             let mut kbuf = [0u8; 4096];
             let mut total = 0usize;
             while total < want {
@@ -757,7 +751,6 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
                             t.ipc_wait_kind = 2;
-                            crate::println!("[read] pty waiter pid={} tid={} port={}", pid, crate::sched::current_tid(), port_id);
                             t.ipc_wait_id = port_id;
                             t.state = crate::process::ThreadState::Blocked;
                         }
@@ -873,6 +866,15 @@ pub(super) fn sys_fb_info(buf_ptr: u64, len: u32) -> i32 {
 
 /// SYS_FB_BLIT:把用户态合成好的 u32 像素块写入 framebuffer(纯像素
 /// 搬运,内核零字体知识)。a=x|y<<32 | b=w|h<<32 | c=pixels 指针。
+///
+/// 分块搬运:按"整行组"切块,每块 ≤ 32 KiB,用**栈缓冲**而不是
+/// `Vec` 一次装下整屏(控制台整屏 ~4 MB):
+///   - 单核 TCG 下 4 MB 的内核堆分配/首次触碰是秒级开销(实测接管
+///     阶段的最大单项);
+///   - 不持任何全局锁跨拷贝,中断保持开启(静态全局缓冲要么持自旋锁
+///     跨 4 MB 拷贝,要么引入跨线程覆盖风险);
+///   - 块大小按行宽动态计算,宽度不同自动适配。
+/// 单行超过 32 KiB(>8192 px)的极端矩形退回一次性堆缓冲路径。
 pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i64 {
     let x = (packed_xy & 0xFFFFFFFF) as u32;
     let y = (packed_xy >> 32) as u32;
@@ -882,14 +884,41 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
     if n == 0 || n > (1 << 21) {
         return (-22i64) & 0xFFFFFFFF; // EINVAL(2M 像素 = 8MB 上限)
     }
-    let mut kbuf = alloc::vec![0u8; n * 4];
-    if copy_from_user(pixels_ptr, &mut kbuf[..]).is_err() {
-        return (-14i64) & 0xFFFFFFFF; // EFAULT
+    let row_bytes = w as usize * 4;
+
+    if row_bytes > 32 * 1024 {
+        // 极宽矩形(>8192 px/行):回落整块堆缓冲(无控制台会走这里)。
+        let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if kbuf.try_reserve_exact(n * 4).is_err() {
+            return (-12i64) & 0xFFFFFFFF; // ENOMEM
+        }
+        unsafe { kbuf.set_len(n * 4) };
+        if copy_from_user(pixels_ptr, &mut kbuf[..]).is_err() {
+            return (-14i64) & 0xFFFFFFFF; // EFAULT
+        }
+        let px: &[u32] =
+            unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, n) };
+        return crate::vga::fb_blit(x, y, w, h, px) as i64;
     }
-    // u32 像素视图(alloc 对齐保证;平台小端)
-    let px: &[u32] =
-        unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, n) };
-    crate::vga::fb_blit(x, y, w, h, px) as i64
+
+    const CHUNK: usize = 32 * 1024;
+    let mut kbuf = [0u8; CHUNK];
+    let rows_per_chunk = (CHUNK / row_bytes).max(1);
+    let mut r0 = 0usize;
+    while r0 < h as usize {
+        let rows = rows_per_chunk.min(h as usize - r0);
+        let bytes = rows * row_bytes;
+        if copy_from_user(pixels_ptr + (r0 * row_bytes) as u64, &mut kbuf[..bytes]).is_err() {
+            return (-14i64) & 0xFFFFFFFF; // EFAULT
+        }
+        let px: &[u32] =
+            unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, bytes / 4) };
+        if crate::vga::fb_blit(x, y + r0 as u32, w, rows as u32, px) < 0 {
+            return (-22i64) & 0xFFFFFFFF;
+        }
+        r0 += rows;
+    }
+    0
 }
 
 /// SYS_FB_TAKEOVER:用户态 console 渲染器独占接管显示(内核 GPU 镜像/
@@ -1654,7 +1683,6 @@ fn fifo_unlink_mark(path: &str) -> Option<u64> {
 }
 
 pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i32 {
-    crate::idt::serial_hex_line("[D] rename pid=", crate::sched::current_pid() as u64);
     let mut ob = [0u8; 256];
     let mut nb = [0u8; 256];
     if copy_user_str(old_ptr, &mut ob).is_err() {

@@ -246,6 +246,7 @@ pub fn store_kind_from_u32(kind: u32) -> Option<crate::blkcache::StoreKind> {
         KMOD_STORE_ROOT => Some(StoreKind::Root),
         KMOD_STORE_AHCI => Some(StoreKind::Ahci),
         KMOD_STORE_USB => Some(StoreKind::Usb),
+        KMOD_STORE_NVME => Some(StoreKind::Nvme),
         _ => None,
     }
 }
@@ -425,6 +426,9 @@ pub fn ahci_ops() -> Option<&'static AhciOps> {
 }
 pub fn vblk_ops() -> Option<&'static VirtioBlkOps> {
     exports(KMOD_VIRTIO_BLK).map(|e| &e.vblk)
+}
+pub fn nvme_ops() -> Option<&'static NvmeOps> {
+    exports(KMOD_NVME).map(|e| &e.nvme)
 }
 pub fn usb_ops() -> Option<&'static UsbOps> {
     exports(KMOD_XHCI).map(|e| &e.usb)

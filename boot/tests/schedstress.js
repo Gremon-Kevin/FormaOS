@@ -14,7 +14,7 @@ module.exports = {
     noCrash(vm);
     vgaHas(g, '[schedstress] launching 48 threads');
     vgaHas(g, '[schedstress] all 48 joined OK');
-    vgaHas(g, '$'); // 程序退出回到 shell
+    vgaHas(g, '@formaos:'); // 程序退出回到 shell
     await vm.stop();
   },
 };

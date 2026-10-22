@@ -170,20 +170,7 @@ fn install_shared_system_pages(
             installed += shared_installed;
         }
     }
-    report_install(path, installed, packed_installed);
     (installed, packed_installed)
-}
-
-fn report_install(path: &[u8], installed: usize, packed_installed: usize) {
-    if !crate::diagnostic::debug_enabled() {
-        return;
-    }
-    crate::diagnostic::report(b"[dynlk] ");
-    crate::diagnostic::report(path);
-    crate::diagnostic::report(b" installed=");
-    crate::diagnostic::report_u64(b"", installed as u64);
-    crate::diagnostic::report(b"[dynlk] packed=");
-    crate::diagnostic::report_u64(b"", packed_installed as u64);
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {

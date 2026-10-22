@@ -7,8 +7,12 @@ module.exports = {
   async run() {
     const vm = new Vm();
     await vm.start();
-    await vm.line('forktest');
-    await sleep(3000);
+    // 不阻塞等提示符:程序结束前提示符不会回来。以串口终态为准
+    // (TCG 下动态链接启动可能数秒,固定 3s 采样会误判)。
+    await vm.line('forktest', { wait: false });
+    // C 段 30 次 fork（每次复制 shell 的 COW 页表，TCG 下秒级）——
+    // 终态等待给足 300s，避免固定窗口误判。
+    for (let i = 0; i < 600 && !vm.serial().includes('forktest done'); i++) await sleep(500);
     const g = await vm.vga();
     noCrash(vm);
     vgaHas(g, 'A PASS');            // 父子 COW 独立

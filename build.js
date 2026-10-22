@@ -52,9 +52,9 @@ const USER_DIR   = path.join(ROOT, 'userspace');
 // build-std 缓存——RUSTFLAGS 必须五个 crate 完全一致）。
 const KMODS_DIR    = path.join(ROOT, 'kmods');
 const KMOD_TGT_DIR = path.join(KMODS_DIR, 'target', 'x86_64-unknown-none', 'release');
-const KMOD_NAMES   = ['ahci', 'virtio_blk', 'xhci', 'virtio_gpu', 'virtio_net'];
+const KMOD_NAMES   = ['ahci', 'virtio_blk', 'nvme', 'xhci', 'virtio_gpu', 'virtio_net'];
 // forma-boot 从 ESP 读取的引导关键模块（BootInfo v4 交接）。
-const KMOD_BOOT_CRITICAL = ['ahci', 'virtio_blk'];
+const KMOD_BOOT_CRITICAL = ['ahci', 'virtio_blk', 'nvme'];
 function readJson(file) {
     try {
         return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -95,6 +95,51 @@ const DYNAMIC_BUILD_STD_ARGS = [
     '-Zbuild-std-features=compiler-builtins-mem',
     '-Zjson-target-spec',
 ];
+
+// --- x86_64-forma-dynamic + std 的规范化构建环境 -------------------------
+// cargo 的 unit 哈希 = target + profile + features + RUSTFLAGS + build.rs
+// 观察到的环境变量。同一 CARGO_TARGET_DIR 内只要有一项不同,libc/std 就
+// 会整图重编:此前 workspace / forma_std 包 / diskutils 三步各带一套
+// flags 与 FORMA_SYSTEM_LIB_DIR/STD_ENV_ARCH,实测在 userspace/target 里
+// 留下 8 份 libc(4 份 std 图 + 4 份直接依赖)。三个入口统一走下面
+// 的常量/工厂,同一次构建内 libc 只剩"std 图 + 直接依赖"两份。
+const DYNAMIC_BASE_RUSTFLAGS = [
+    '--cfg curve25519_dalek_backend="serial"',
+    '--cfg curve25519_dalek_bits="64"',
+    '--cfg feature="precomputed-tables"',
+    '--cfg f16_enabled',
+    '--cfg backtrace_in_libstd',
+    '-C link-arg=-pie',
+    '-Z force-unstable-if-unmarked',
+].join(' ');
+const DYNAMIC_CARGO_TARGET_DIR = path.join(ROOT, 'userspace', 'target');
+// libsystem.so 由独立 workspace 产出;build.rs 的 rerun-if-env-changed
+// 让"设/不设"或不同路径也变成一次全量重编,故所有入口统一传同一值。
+const LIBSYSTEM_LINK_DIR = path.join(
+    ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release',
+);
+
+function dynamicRustflags(extra = '') {
+    const base = process.env.RUSTFLAGS
+        ? `${process.env.RUSTFLAGS} ${DYNAMIC_BASE_RUSTFLAGS}`
+        : DYNAMIC_BASE_RUSTFLAGS;
+    return extra ? `${base} ${extra}` : base;
+}
+
+function dynamicEnv(extra = {}) {
+    return {
+        ...process.env,
+        RUSTC_BOOTSTRAP,
+        // build-std 的 std 源码须与 rustc 同 sysroot(prepareToolchain 注释)。
+        RUSTC: FORMA_STD_TOOLCHAIN.rustc,
+        // std/build.rs 依据 STD_ENV_ARCH 生成架构相关代码。
+        STD_ENV_ARCH: 'x86_64',
+        FORMA_SYSTEM_LIB_DIR: LIBSYSTEM_LINK_DIR,
+        RUSTFLAGS: dynamicRustflags(),
+        CARGO_TARGET_DIR: DYNAMIC_CARGO_TARGET_DIR,
+        ...extra,
+    };
+}
 
 function windowsCompilerPath(env) {
     if (env.MINGW_BIN) return env.MINGW_BIN;
@@ -303,6 +348,7 @@ function doCheck() {
 function buildUserspace({ skipUutils = false } = {}) {
     // LibOS 与 userspace workspace 独立；workspace 内含 libsystem/dynlinker/dynrt/alloc。
     console.log('==> [2/3] 构建 LibOS + Userspace (release, Forma std)...');
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
     // Parallel build/link: the concurrent Windows GNU lld crash does not
     // reproduce on the nightly-2026-09-16 toolchain, so CARGO_BUILD_JOBS
     // is uncapped everywhere.
@@ -330,16 +376,9 @@ function buildUserspace({ skipUutils = false } = {}) {
         ...DYNAMIC_BUILD_STD_ARGS,
     ], {
         cwd: USER_DIR,
-        // dalek 4.1.3 在 stable 下需要固定工具链，统一用 1.97.0 构建。
-        env: {
-            ...process.env,
+        env: dynamicEnv({
             RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
-            RUSTC_BOOTSTRAP: '1',
-        // dalek 4.1.3 的 target feature 检测会误选 simd 后端，这里强制 serial 并显式开启相关 cfg。
-            RUSTFLAGS: process.env.RUSTFLAGS
-                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
-                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
-        },
+        }),
     });
     // 构建 userspace：libsystem/dynlinker/dynrt/alloc 等子 crate + 程序。
     buildDynamicTests();
@@ -625,14 +664,18 @@ function buildSudoRs() {
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
+            // shadow/sudo/uutils 各自的 workspace 根不同 → cargo profile
+            // 哈希不同(实测 3 组),共用 target dir 无法复用 std/libc,
+            // 保持各自独立目录。
             CARGO_TARGET_DIR: path.join(ROOT, 'third_party', '.cache', 'sudo-rs-target'),
         },
     });
 }
 function buildDiskutils() {
     if (DISKUTILS_COMMANDS.length === 0) return;
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
     console.log(`==> Build diskutils (multicall): ${DISKUTILS_COMMANDS.join(', ')}...`);
-    sh('cargo', [
+    sh(FORMA_STD_TOOLCHAIN.cargo, [
         'build', '--release',
         '--target', DYNAMIC_TGT,
         '-p', 'diskutils',
@@ -641,10 +684,9 @@ function buildDiskutils() {
         '-Zjson-target-spec',
     ], {
         cwd: USER_DIR,
-        env: {
-            ...process.env,
-            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
-        },
+        // 与 workspace / forma_std 包同一套 flags+env:复用已编好的
+        // std/libc,否则这一步会把两者整图重编一遍。
+        env: dynamicEnv(),
     });
 }
 function buildShadow() {
@@ -713,20 +755,9 @@ function buildFormaStdPackages(packages) {
     if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
     sh(FORMA_STD_TOOLCHAIN.cargo, args, {
         cwd: USER_DIR,
-        env: {
-            ...process.env,
-            RUSTC_BOOTSTRAP,
-            RUSTC: FORMA_STD_TOOLCHAIN.rustc,
-            // std/build.rs 依据 STD_ENV_ARCH 生成架构相关代码，须与 build-std 目标一致。
-            STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release'),
-            // build-std：std 启用 backtrace_in_libstd。
-            // gimli/object/addr2line 等 unwind 依赖经补丁源解析，避免 build.rs 现场重编。
-            RUSTFLAGS: process.env.RUSTFLAGS
-                ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked'
-                : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd -C link-arg=-pie -Z force-unstable-if-unmarked',
-            CARGO_TARGET_DIR: path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..'),
-        },
+        // 与 workspace / diskutils 同一套 flags+env(见 DYNAMIC_BASE_RUSTFLAGS
+        // 注释):libc/std 直接命中缓存,不再重编。
+        env: dynamicEnv(),
     });
 }
 
@@ -735,6 +766,7 @@ function buildFormaStdPackages(packages) {
 function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     const selected = [...new Set(packages)].filter(Boolean);
     if (selected.length === 0) return;
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
     // legacy = 独立 workspace 包;shadow/sudo-rs 条目(chpasswd/useradd/sudo 等)
     // 走 third_party 专用构建流,不是 workspace 成员,混进 -p 会报
     // "package ID specification ... did not match any packages"。
@@ -759,13 +791,10 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     if (legacy.length > 0) {
         sh('cargo', args, {
             cwd: USER_DIR,
-            env: {
-                ...process.env,
+            // 与 buildUserspace 同一套 flags+env(缓存共享)。
+            env: dynamicEnv({
                 RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
-                RUSTFLAGS: process.env.RUSTFLAGS
-                    ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd'
-                    : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd',
-            },
+            }),
         });
     }
     // [3/3] 内核构建完成；清理临时产物后打包 disk.img。
@@ -1105,6 +1134,13 @@ function doRun() {
     console.log('\n==> 启动 QEMU (GTK, keyboard grab on hover)...');
     sh(QEMU, [
         '-machine', 'q35',
+        // 加速器/CPU:TCG。4 vCPU(MTTCG)把 login 墙钟从 ~77s 降到 ~25s;
+        // 曾暴露内核堆 expansion 物理前缀错位(init 写目录项 #PF),
+        // 已修 + 启动自检。FORMA_QEMU_SMP=1 可回到单核最小并发。
+        // WHPX 与本仓库 OVMF(DEBUG 构建)在 PlatformPei 阶段 #GP,不可用。
+        '-accel', 'tcg,thread=multi,tb-size=256',
+        '-cpu', 'max',
+        '-smp', String(process.env.FORMA_QEMU_SMP || 4),
         '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
         '-device', 'ich9-ahci,id=ahci',
         '-drive', `id=root,file=${DISK},format=raw,if=none`,

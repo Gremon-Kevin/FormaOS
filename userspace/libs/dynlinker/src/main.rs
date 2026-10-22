@@ -555,24 +555,6 @@ pub extern "C" fn main() {
     }
 
     let main_ph = unsafe { phdrs(phdr, phnum, phent) };
-    // 启动耗时遥测(DYNLINKER_DEBUG=true 时输出到 stderr)。
-    // 分段戳(deps/tls/reloc/perm/eh/init)为累计值:上阶段与本阶段
-    // 之差即该阶段耗时——per-exec 启动税归因(2026-10-14 提速治理)。
-    let t0 = {
-        let mut ts = os::Timespec::default();
-        unsafe { os::clock_gettime(1, &mut ts) };
-        ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
-    };
-    let dbg = diagnostic::debug_enabled();
-    let stamp = |label: &[u8]| {
-        if !dbg {
-            return;
-        }
-        let mut ts = os::Timespec::default();
-        unsafe { os::clock_gettime(1, &mut ts) };
-        let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
-        diagnostic::report_u64(label, ms.saturating_sub(t0));
-    };
     let main_base = main_ph
         .iter()
         .find(|p| p.typ == PT_PHDR)
@@ -618,7 +600,6 @@ pub extern "C" fn main() {
         Ok(manager) => manager,
         Err(error) => { diagnostic::report(b"dynlinker: dependency load failed: "); diagnostic::report(error.as_bytes()); diagnostic::fatal(b"\n"); }
     };
-    stamp(b"[dynlk] deps ms=");
     let loader_base = aux(7);
     if loader_base != 0 {
         let mut loader = match unsafe { Image::from_loaded(loader_base) } {
@@ -653,11 +634,9 @@ pub extern "C" fn main() {
             diagnostic::fatal(b"dynlinker: TLS registration failed\n");
         }
     }
-    stamp(b"[dynlk] tls ms=");
     if manager.apply_relocations().is_err() {
         diagnostic::fatal(b"dynlinker: relocation failed\n");
     }
-    stamp(b"[dynlk] reloc ms=");
     for image in manager.images_mut() {
         image.set_state(LifecycleState::Relocated);
     }
@@ -667,15 +646,12 @@ pub extern "C" fn main() {
     if lifecycle::tighten_permissions(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: mprotect failed\n");
     }
-    stamp(b"[dynlk] perm ms=");
     if lifecycle::register_eh_frames(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: EH frame registration failed\n");
     }
-    stamp(b"[dynlk] eh ms=");
     if lifecycle::run_initializers(manager.images()).is_err() {
         diagnostic::fatal(b"dynlinker: initializer failed\n");
     }
-    stamp(b"[dynlk] init ms=");
     for image in manager.images_mut() {
         image.set_state(LifecycleState::Initialized);
     }
@@ -700,12 +676,6 @@ pub extern "C" fn main() {
     let initial_stack = os::rt::initial_stack();
     if initial_stack.is_null() {
         diagnostic::fatal(b"dynlinker: missing initial stack\n");
-    }
-    if diagnostic::debug_enabled() {
-        let mut ts = os::Timespec::default();
-        unsafe { os::clock_gettime(1, &mut ts) };
-        let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
-        diagnostic::report_u64(b"[dynlk] startup ms=", ms.saturating_sub(t0));
     }
     // The kernel validates both addresses and rewrites the pending user
     // return frame. Keeping this transition in the syscall ABI removes the

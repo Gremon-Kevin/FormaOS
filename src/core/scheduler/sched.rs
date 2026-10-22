@@ -941,7 +941,11 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             if t.sched_class != SCHED_FIFO {
                 let now = crate::time::ticks();
                 let base = if t.vruntime == 0 { current_min_vruntime() } else { t.vruntime };
-                t.vruntime = base.wrapping_add(now.saturating_sub(t.last_switch_ticks));
+                // 运行段增量要钳制:线程创建时 last_switch_ticks=0,若它
+                // 一直未被切出,第一次切出会把"整机 uptime"计入 vruntime,
+                // 该线程随即被排到队尾而饿死数十秒(单核实测 20s 级停顿)。
+                let delta = now.saturating_sub(t.last_switch_ticks).min(2);
+                t.vruntime = base.wrapping_add(delta);
                 note_vruntime(t.vruntime);
             }
             if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {

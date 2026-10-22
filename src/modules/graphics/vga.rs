@@ -168,8 +168,8 @@ impl FramebufferConsole {
             }
         }
 
-        if ch == b' ' as u32 {
-            return; // 空格:背景已铺,无前景
+        if ch == b' ' as u32 || is_blank_codepoint(ch) {
+            return; // 空格/空白码点:背景已铺,无前景
         }
 
         // ① Terminus 8x16 点阵(BMP 内、font_lookup 有映射)
@@ -213,6 +213,28 @@ struct Cell {
 }
 
 const EMPTY_CELL: Cell = Cell { ch: b' ' as u32, attr: 0x0f };
+
+/// 空白码点:Unicode 各类空格/零宽/格式符。Terminus 8x16 只承载可见
+/// 字符,这些码点没有点阵但语义是"空白"——必须留白,不能落进占位框
+/// (否则显示为空心方块)。用户态 fbconsole 用 libsystem 的
+/// `font::is_blank`,两表需保持同步。
+fn is_blank_codepoint(ch: u32) -> bool {
+    matches!(
+        ch,
+        0x00A0            // NO-BREAK SPACE
+        | 0x00AD          // SOFT HYPHEN
+        | 0x1680          // OGHAM SPACE MARK
+        | 0x180E          // MONGOLIAN VOWEL SEPARATOR
+        | 0x2000..=0x200F // en/em/thin/hair space … ZWSP/ZWNJ/ZWJ
+        | 0x2028 | 0x2029 // LINE/PARAGRAPH SEPARATOR
+        | 0x202F          // NARROW NO-BREAK SPACE
+        | 0x205F          // MEDIUM MATHEMATICAL SPACE
+        | 0x2060..=0x2064 // WORD JOINER … INVISIBLE PLUS
+        | 0x3000          // IDEOGRAPHIC SPACE
+        | 0xFE00..=0xFE0F // VARIATION SELECTOR-1..16
+        | 0xFEFF          // ZERO WIDTH NO-BREAK SPACE / BOM
+    )
+}
 
 /// 未承载字形时画细框(1px 边,内部 bg),单格宽。
 fn draw_placeholder_box(fb: &FramebufferConsole, x0: usize, y0: usize, w: usize, h: usize, fg: u32) {
@@ -924,16 +946,14 @@ pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) -> i32 {
         let src = &pixels[row * w..row * w + w];
         let dst = (fb.pixels + (y + row) * fb.stride * 4 + x * 4) as *mut u32;
         unsafe {
-            for col in 0..w {
-                dst.add(col).write_volatile(src[col]);
-            }
+            // 整行 memcpy:framebuffer 是普通 RAM/线性映射,逐像素
+            // write_volatile 会禁止向量化(2M 像素整屏滚动 = 秒级)。
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, w);
         }
         if fb.pixels2 != 0 {
             let dst2 = (fb.pixels2 + (y + row) * fb.stride * 4 + x * 4) as *mut u32;
             unsafe {
-                for col in 0..w {
-                    dst2.add(col).write_volatile(src[col]);
-                }
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst2, w);
             }
         }
     }

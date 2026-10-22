@@ -436,45 +436,17 @@ fn main() {
     put_u64(t0);
     put_str("ms\n");
     load_environment();
-    put_str("[init] timing: env +");
-    put_u64(now_ms() - t0);
-    put_str("ms (t=");
-    put_u64(now_ms());
-    put_str(")\n");
     let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
-    put_str("[init] timing: stage1 +");
-    put_u64(now_ms() - t0);
-    put_str("ms (t=");
-    put_u64(now_ms());
-    put_str(") stat=");
-    put_u64(st1_stats as u64);
-    put_str(" chmod=");
-    put_u64(st1_chmods as u64);
-    put_str("\n");
+    let _ = (st1_stats, st1_chmods);
 
     // init 的全部文件系统写(fixup/迁移/boot.log/就绪标记)必须在任何
     // 服务存在之前完成:服务的 exec 流式读盘与 init 写并发时,内核读
     // 路径会间歇返回错误数据(seek EBADF / digest mismatch,不定时
     // 发作)。根因(内核 VFS/块缓存并发)待查,先以次序保证正确性。
     fixup_image_permissions();
-    put_str("[init] timing: fixup +");
-    put_u64(now_ms() - t0);
-    put_str("ms (t=");
-    put_u64(now_ms());
-    put_str(")\n");
     migrate_password_to_shadow();
-    put_str("[init] timing: shadow-migrate +");
-    put_u64(now_ms() - t0);
-    put_str("ms (t=");
-    put_u64(now_ms());
-    put_str(")\n");
     dump_boot_log();
     write_bootready();
-    put_str("[init] timing: bootready +");
-    put_u64(now_ms() - t0);
-    put_str("ms (t=");
-    put_u64(now_ms());
-    put_str(")\n");
 
     // 写窗口已关闭,拉起 sysmgr;login 的 after 门退化为防御性检查。
     let mut ssm_pid = fork();

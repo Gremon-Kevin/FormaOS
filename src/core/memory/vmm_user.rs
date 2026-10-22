@@ -506,7 +506,10 @@ pub fn replace_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: b
         return false;
     }
     let replaced = unsafe {
-        under_kern_pd(|| {
+        // 页表访问全走 phys_win 高端别名(PML4[256] 共享),任意 CR3 下有效;
+        // 此前每页一次 under_kern_pd(两次 CR3 写 + 全 TLB 失效)。共享页
+        // 替换对 1.4MB 镜像约 350 页,TCG 下实测占 exec 的 ~8.7s。
+        (|| -> Option<u64> {
             let pdpt = ensure_table(pd.phys, idx(virt, 4), 4)?;
             let pdt = ensure_table(pdpt, idx(virt, 3), 3)?;
             let pt = ensure_table(pdt, idx(virt, 2), 2)?;
@@ -522,7 +525,7 @@ pub fn replace_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: b
             *pte_ref = frame | flags;
             crate::pmm::inc_refcount(frame);
             Some(previous & ADDR_MASK)
-        })
+        })()
     };
     let Some(previous) = replaced else {
         return false;

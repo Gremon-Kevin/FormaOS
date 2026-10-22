@@ -237,6 +237,8 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
         if let Some(gpt) = kmod::ahci_ops().and_then(|o| o.parse_root_gpt) {
             unsafe { gpt() };
         }
+        // NVMe 根盘：同样在挂载前解析命名空间 0 的 GPT（真机首选后端）。
+        crate::blkcache::k_nvme_parse_gpt(0);
         println!("done");
     }
     // 根文件系统挂载：盘上 .kmod（xhci/virtio_net）的装载点在 mount 之后。
@@ -375,6 +377,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     vmm::premap_high_map();
     idt::serial_line("[BOOT] high map premapped");
     heap::enable_expansion();
+    heap::selftest();
     // 飞行环物理地址:内核是 PIE,符号值是镜像内偏移,物理落点每次
     // 装载不同——打到这里供宿主测试直接 pmemsave 定位。
     idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
@@ -501,13 +504,6 @@ print!("[BOOT] ACPI... ");
                 // sys_exec. Dynamic programs enter dynlinker first, whose
                 // libos startup locates envp and then the auxiliary vector.
                 idt::serial_line("[BOOT] init ELF loaded");
-                crate::println!(
-                    "[BOOT] dynlinker_entry={:016x} init_entry={:016x} dynlinker_base={:016x} phdr={:016x}",
-                    loaded.entry,
-                    loaded.program_entry,
-                    loaded.interp_base,
-                    loaded.phdr_addr
-                );
                 const AT_NULL: u64 = 0;
                 const AT_PHDR: u64 = 3;
                 const AT_PHENT: u64 = 4;

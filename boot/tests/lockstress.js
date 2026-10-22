@@ -16,7 +16,7 @@ module.exports = {
     noCrash(vm);
     vgaHas(g, '[lockstress] launching 8 alloc threads');
     vgaHas(g, '[lockstress] all 8 alloc + file OK');
-    vgaHas(g, '$');
+    vgaHas(g, '@formaos:');
     await vm.stop();
   },
 };

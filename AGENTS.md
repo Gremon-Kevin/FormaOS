@@ -30,6 +30,14 @@
 
 ## Verification
 
-`cargo check --target x86_64-unknown-none.json`
+The custom JSON target needs `-Zbuild-std` (the toolchain's prebuilt
+`x86_64-unknown-none` std is stale vs. rustc, so `core` must be rebuilt from
+`rust-src`). Plain `cargo check --target x86_64-unknown-none.json` fails with
+"couldn't find crate `core`". Use:
+
+```
+cargo check "-Zbuild-std=core,alloc,compiler_builtins" "-Zbuild-std-features=compiler-builtins-mem" -Zjson-target-spec --target x86_64-unknown-none.json
+```
+
 `node build.js test`
 `node boot/run_tests.js <name>`

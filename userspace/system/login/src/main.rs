@@ -150,6 +150,12 @@ fn main() {
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
     // tcsetpgrp 的"同会话"校验（fg/bg 前台切换）基于它。
     let _ = setsid();
+    // 启动段临时进 RT 带:单核下本进程的启动(读 passwd/打开 pts/打印
+    // 提示符)与 tty 的字体预热/接管、usbdrv/devmgr 启动重叠;CFS 下
+    // 这段纯启动工作会被反复切走(实测 started→prompt ~8s)。提示符
+    // 落屏后立刻降回 SCHED_OTHER,之后进入 read() 阻塞态,不受影响。
+    let rt_param = libc::sched_param { sched_priority: 230 };
+    let _ = unsafe { libc::sched_setscheduler(0, 1 /* SCHED_FIFO */, &rt_param) };
     println!("[login] started t={}ms", now_ms());
     let passwd = match std::fs::read_to_string("/Config/accounts/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /Config/accounts/passwd"); exit(1); } };
 
@@ -193,6 +199,9 @@ fn main() {
     
     print!("[login] prompt t={}ms\nFormaOS login: ", now_ms());
     let _ = std::io::stdout().flush();
+    // 启动段结束:降回普通调度类,进入交互阻塞读取。
+    let normal = libc::sched_param { sched_priority: 128 };
+    let _ = unsafe { libc::sched_setscheduler(0, 0 /* SCHED_OTHER */, &normal) };
     let user = read_line();
     print!("Password: ");
     let _ = std::io::stdout().flush();

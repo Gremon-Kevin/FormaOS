@@ -317,7 +317,6 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 // userland replay (iret to rip-2) re-enters with the
                 // correct nr in rax.
                 let rp = crate::syscall::take_replay_nr();
-                if rp != 0 { crate::idt::serial_hex_line("[TRAP] replay nr=", rp); }
                 f.rax = if rp != 0 { rp } else { ret };
             }
         }

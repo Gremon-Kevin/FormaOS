@@ -313,6 +313,28 @@ fn prefill_shared_window(path: &str, stat: vfs::Stat, file_offset: u64) -> Optio
     if file_offset % PAGE_SIZE as u64 != 0 {
         return None;
     }
+    // 先查缓存:窗口预填会把整窗 32 页都插入 SHARED_ELF_PAGES,调用方
+    // (elf::load 的 share_candidates 循环)却是逐页调用——此前每页都
+    // 无条件重读 128KB 窗口,350 页 × 128KB ≈ 45MB,TCG 下实测 8.8s,
+    // 占 exec 的绝大部分。命中直接返回带租约的 frame。
+    let key = SharedElfPageKey {
+        path_hash: path_hash(path),
+        inode: stat.ino,
+        size: stat.size,
+        mtime: stat.mtime,
+        file_offset,
+        data_offset: 0,
+        data_len: PAGE_SIZE as u16,
+    };
+    if let Some(frame) = SHARED_ELF_PAGES
+        .lock()
+        .iter()
+        .find(|page| page.key == key)
+        .map(|page| page.frame)
+    {
+        pmm::inc_refcount(frame);
+        return Some(frame);
+    }
     let win_start = file_offset & !(WIN - 1);
     let avail = stat.size.saturating_sub(win_start);
     if avail == 0 {
@@ -1309,23 +1331,43 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
             }
         }
 
-        // Populate every mapped page before any optional shared-page
-        // replacement. This keeps the initial image load correctness-critical
-        // and independent from the page-sharing optimization.
-        let mut src_off = foffset;
-        let mut dst_virt = vaddr;
-        let mut remaining = filesz;
-        let mut chunk_buf = ELF_READ_BUF.lock();
-        while remaining > 0 {
-            let to_read = remaining.min(READ_BUF as u64) as usize;
-            let n = fs_read_at(path, src_off, &mut chunk_buf[..to_read])?;
-            if n != to_read {
-                return Err(ElfError::ReadError);
+        // Populate the private (non-shared) bytes before optional shared-page
+        // replacement. 只读段里将要被共享页替换的整页不需要先读进私有帧:
+        // 那些字节随后会被 prefill/共享缓存覆盖。此前无条件全段读取,
+        // 1.4MB 镜像 = 11 笔 128KB 事务白白多读一遍。
+        {
+            let mut populate = |rel_start: u64, rel_end: u64| -> Result<(), ElfError> {
+                let mut src_off = foffset.checked_add(rel_start).ok_or(ElfError::Invalid)?;
+                let mut dst_virt = vaddr.checked_add(rel_start).ok_or(ElfError::Invalid)?;
+                let mut remaining = rel_end.saturating_sub(rel_start);
+                let mut chunk_buf = ELF_READ_BUF.lock();
+                while remaining > 0 {
+                    let to_read = remaining.min(READ_BUF as u64) as usize;
+                    let n = fs_read_at(path, src_off, &mut chunk_buf[..to_read])?;
+                    if n != to_read {
+                        return Err(ElfError::ReadError);
+                    }
+                    vmm::write_user(&pd, dst_virt, &chunk_buf[..n]);
+                    src_off += n as u64;
+                    dst_virt += n as u64;
+                    remaining -= n as u64;
+                }
+                Ok(())
+            };
+            if share_candidates.is_empty() {
+                populate(0, filesz)?;
+            } else {
+                let head = share_candidates[0].saturating_sub(vaddr).min(filesz);
+                if head > 0 {
+                    populate(0, head)?;
+                }
+                let tail_start = share_candidates[share_candidates.len() - 1]
+                    .saturating_add(PAGE_SIZE as u64)
+                    .saturating_sub(vaddr);
+                if tail_start < filesz {
+                    populate(tail_start, filesz)?;
+                }
             }
-            vmm::write_user(&pd, dst_virt, &chunk_buf[..n]);
-            src_off += n as u64;
-            dst_virt += n as u64;
-            remaining -= n as u64;
         }
         // BSS: zero bytes from filesz..memsz are already zeroed (map_user_pages zeroes frames)
 

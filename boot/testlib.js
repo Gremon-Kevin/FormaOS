@@ -118,6 +118,17 @@ function reserveQmpPort() {
   });
 }
 
+/// 同时预留两个互不相同的空闲端口(QMP + 串口),避免两次单独预留
+/// 拿到同一个端口。
+async function reserveTwoPorts() {
+  for (let i = 0; i < 20; i++) {
+    const a = await reserveQmpPort();
+    const b = await reserveQmpPort();
+    if (a !== b && a !== 0 && b !== 0) return [a, b];
+  }
+  throw new Error('unable to reserve two distinct loopback ports');
+}
+
 let PORT_SEQ = 55700 + Math.floor(Math.random() * 200);
 const ACTIVE_VMS = new Set();
 
@@ -159,11 +170,21 @@ function connectRetry(port, maxTries = 40) {
   });
 }
 
+// 默认 vCPU 数:4(TCG MTTCG)。单 vCPU 下内核对任一阻塞都会串行化整机
+// (实测 login 墙钟 77s → 4 vCPU 25s)。此前 4 vCPU 偶发 init 写 RedoxFS
+// 目录项时 #PF,根因是内核堆 expansion 块的物理前缀错位(align>16 时
+// dealloc 用垃圾 phys 回写 PMM 空闲链),已在 heap.rs 修复并加启动自检。
+// 需要最小并发诊断时用 FORMA_QEMU_SMP=1 覆盖。
+function defaultSmp() {
+    const n = Number(process.env.FORMA_QEMU_SMP);
+    return Number.isInteger(n) && n > 0 ? n : 4;
+}
+
 // 一个受控的 QEMU 实例
 class Vm {
   constructor(opts = {}) {
     this.disk    = opts.disk || path.join(ROOT, 'disk.img');
-    this.smp     = opts.smp || 1;
+    this.smp     = opts.smp || defaultSmp();
     this.mem     = opts.mem || process.env.FORMA_QEMU_MEM || '256M';
     this.extra   = opts.extra || [];
     this.authenticate = opts.authenticate !== false;
@@ -186,7 +207,7 @@ class Vm {
 
   async start() {
     if (this.started) return;
-    this.port = await reserveQmpPort();
+    [this.port, this.serialPort] = await reserveTwoPorts();
     this.serialF = path.join(__dirname, `_serial_${this.port}.log`).replace(/\\/g, '/');
     try { fs.unlinkSync(this.serialF); } catch {}
     // P2 FAT 测试盘重置:每轮从未格式化状态开始(sparse truncate 到 64MB 空)。
@@ -230,14 +251,32 @@ class Vm {
       '-smp', String(this.smp),
       '-display', 'none',
       '-no-reboot', '-no-shutdown',
-      '-serial', `file:${this.serialF}`,
+      // 串口走 TCP socket(不用 file):file 后端有 ~4KB 缓冲,日志量少时
+      // 小写入(登录提示/命令提示符)会滞留几十秒,登录/提示符判定假超时。
+      '-chardev', `socket,id=forma_ser,host=127.0.0.1,port=${this.serialPort},server=on,wait=off`,
+      '-serial', 'chardev:forma_ser',
       '-qmp', `tcp:127.0.0.1:${this.port},server,nowait`,
       ...this.extra,
     ];
     this.proc = spawn(QEMU, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     this.stderr = '';
+    this.serialBuf = '';
+    this.serialSock = null;
     this.proc.stderr.on('data', d => { this.stderr += d.toString(); });
     this.proc.on('error', e => { this.spawnErr = e; });
+    // 串口 socket:立即连接并持续累积(实测 file: 后端会缓冲小写入)。
+    for (let i = 0; i < 100 && !this.serialSock; i++) {
+      await new Promise(resolve => {
+        const s = net.connect(this.serialPort, '127.0.0.1', () => {
+          this.serialSock = s;
+          s.on('data', d => { this.serialBuf += d.toString('utf8'); });
+          s.on('error', () => {});
+          resolve();
+        });
+        s.once('error', () => { try { s.destroy(); } catch {} resolve(); });
+      });
+      if (!this.serialSock) await sleep(100);
+    }
     await this.waitForQmp(15000);
     if (this.spawnErr) throw new Error(`QEMU failed to start: ${this.spawnErr.message}`);
     if (this.exited()) throw new Error(`QEMU exited before QMP connection (code ${this.proc.exitCode})${this.stderr ? `\n${this.stderr}` : ''}`);
@@ -250,12 +289,41 @@ class Vm {
     // pre-authentication screen.
     if (this.authenticate) {
       await waitScreen(this, 'FormaOS login:', 150000);
-      await this.type('root');
-      await this.key('ret');
-      await waitScreen(this, 'Password:', 10000);
-      await this.type('root');
-      await this.key('ret');
-      await waitPrompt(this, 60000);
+      // 输入路径就绪:内核 usbdrv 注册 HID 之后注入按键才有效。4 vCPU
+      // 启动更快,login 提示可能早于 usbdrv 注册——不等就会丢键。
+      for (let i = 0; i < 40 && !this.serial().includes('device registered'); i++) {
+        await sleep(500);
+      }
+      // HID 泵/PS2 注入在 "device registered" 之后还有一段启动窗口,立刻
+      // 注入会丢首批按键;留 3s 稳定期。
+      await sleep(3000);
+      // 登录判定用串口增量(本次尝试之后的新输出):TTF 接管后控制台只写
+      // framebuffer,B8000 文本面没有登录行。串口行是唯一文本来源。
+      const waitTail = async (from, needle, ms) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          if (this.serial().slice(from).includes(needle)) return true;
+          await sleep(100);
+        }
+        return false;
+      };
+      let logged_in = false;
+      for (let attempt = 0; attempt < 3 && !logged_in; attempt++) {
+        const mark = this.serial().length;
+        await this.type('root');
+        await this.key('ret');
+        if (!(await waitTail(mark, 'Password:', 10000))) {
+          await sleep(500);
+          continue;
+        }
+        await this.type('root');
+        await this.key('ret');
+        logged_in = await waitTail(mark, 'root@formaos', 25000);
+        if (!logged_in) await sleep(500);
+      }
+      if (!logged_in) {
+        throw new Error('login failed: 3 次尝试未获得 root shell 提示符');
+      }
       this.authenticated = true;
     }
     this.started = true;
@@ -343,11 +411,13 @@ class Vm {
       .split('\n')
       .slice(-200);
     const rows = [...vgaRows, ...serialRows];
-    return { rows, text: rows.join('\n') };
+    // vgaText = 仅 B8000 文本面(80x24,内核 console 同步写);登录等
+    // "当前屏幕"判定用它,避免串口文件缓冲/历史行造成陈旧匹配。
+    return { rows, text: rows.join('\n'), vgaText: vgaRows.join('\n') };
   }
 
   // 读当前串口日志
-  serial() { try { return fs.readFileSync(this.serialF, 'utf8'); } catch { return ''; } }
+  serial() { if (this.serialBuf !== undefined) return this.serialBuf; try { return fs.readFileSync(this.serialF, 'utf8'); } catch { return ''; } }
 
   // QEMU 是否已复位/退出（三重错误在 -no-reboot 下会让进程退出）
   exited() { return this.proc && this.proc.exitCode !== null; }
@@ -368,6 +438,8 @@ class Vm {
     }
     try { this.proc.kill(); } catch {}
     try { this.sock.destroy(); } catch {}
+    try { if (this.serialSock) this.serialSock.destroy(); } catch {}
+    this.serialSock = null;
     await sleep(100);
     try { fs.unlinkSync(this.serialF); } catch {}
     ACTIVE_VMS.delete(this);

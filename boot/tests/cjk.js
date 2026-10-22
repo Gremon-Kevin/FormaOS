@@ -31,6 +31,9 @@ async function loginRoot(vm) {
   await vm.type('root');
   await vm.key('ret');
   for (let i = 0; i < 60 && !vm.serial().includes('root@formaos'); i++) await sleep(1000);
+  if (!vm.serial().includes('root@formaos')) {
+    throw new Error('login failed: 未出现 root shell 提示符(按键注入竞态)');
+  }
 }
 
 // —— 假通过/楔死防护(2026-10-10 cjk7 楔死复盘)——
@@ -75,9 +78,8 @@ async function run() {
   // 骨架(稀疏 mmap,字形 pread 补页)+ 字形位图 LRU(~百 KB/进程),
   // 无 fontdue 时代 ~333MB 解析峰值(那是当时被迫给 1G 的原因,已随
   // fontdue 弃用消除)。
-  const vm = new Vm({ reuse: false, authenticate: false });
+  const vm = new Vm({ reuse: false });
   await vm.start();
-  await loginRoot(vm);
   console.log('shell ready');
   // 登录后基线截图 + 串口水位:后续终态判定只认键入后的增量(见文件头)。
   const baseShot = await shot(vm, '_dbg_cjk_screen0.ppm');
@@ -87,8 +89,9 @@ async function run() {
   await vm.line('cjkout', { wait: false });
   let done = false;
   // 首跑窗口:骨架读盘(1.71MB 稀疏设计 2026-10-10)+ 字形 pread + 光栅化。
-  // 冷缓存实测 ~12min(TCG+宿主盘缓存全冷),热缓存 <1min,取 900s。
-  for (let i = 0; i < 900 && !done; i++) {
+  // 冷缓存旧实测 ~12min(TCG);2026-10-22 起文件读走 node 窗口缓存 + 共享
+  // ELF 页缓存,冷启动降到秒级,300s 已留足余量(避免登录竞态时挂 15 分钟)。
+  for (let i = 0; i < 300 && !done; i++) {
     crashCheck(vm, 'cjkout 阶段:');
     const tail = vm.serial().slice(mark1);
     if (tail.includes('cjkout: all green') || tail.includes('cjkout: FAIL')) done = true;

@@ -118,18 +118,9 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
                 core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
                 if PREMAP_DONE.load(core::sync::atomic::Ordering::Acquire) {
                     // 预映射覆盖全部管理 RAM;走到这里说明是 MMIO/非常规物理地址
-                    // (或漏登记的 RAM)——取证而非 panic,保持可用性。
-                    // 逐页打印曾在 8MB GOP 帧缓冲上映射时刷出 2042 行串口噪音:
-                    // 按 2MiB 区域去重,每区域只记首址,多设备各占一条,
-                    // "VGA LFB 在 0xC00000000"一类的取证价值不丢。
-                    static LAST_LATE_REGION: core::sync::atomic::AtomicU64 =
-                        core::sync::atomic::AtomicU64::new(u64::MAX);
-                    let region = page >> 21;
-                    let prev =
-                        LAST_LATE_REGION.swap(region, core::sync::atomic::Ordering::AcqRel);
-                    if prev != region {
-                        crate::idt::serial_hex_line("[VMM] late phys mapping phys=", phys);
-                    }
+                    // (或漏登记的 RAM)——静默按需映射,保持可用性。
+                    // (曾逐页/逐区域打印,8MB GOP 帧缓冲映射会刷出上千行;
+                    //  真机诊断改为串口显式探针而非常态日志。)
                 }
             }
         }

@@ -1149,39 +1149,12 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
 /// PID 0 `[ahci0]` 各自独立预算,用尽即静默。ms = 命令提交→完成墙内
 /// 耗(含 HLT 定时回退等待);与 blkcache [blkc] 联读可分离固定事务
 /// 开销与调度/等待成分。
-static AHCI_TRACE_RT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(64);
-static AHCI_TRACE_BOOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(24);
 
-fn trace_cmd(tag: &[u8], lba: u64, count: u16, ms: u64, ok: bool) {
-    let boot = ksupport::sched::current_pid() == 0;
-    let budget = if boot {
-        AHCI_TRACE_BOOT.load(core::sync::atomic::Ordering::Relaxed)
-    } else {
-        AHCI_TRACE_RT.load(core::sync::atomic::Ordering::Relaxed)
-    };
-    if budget == 0 {
-        return;
-    }
-    if boot {
-        AHCI_TRACE_BOOT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    } else {
-        AHCI_TRACE_RT.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-    }
-    ksupport::idt::serial_line(if boot { "[ahci0]" } else { "[ahci]" });
-    ksupport::idt::serial_line(unsafe { core::str::from_utf8_unchecked(tag) });
-    ksupport::idt::serial_hex_line(" lba=", lba);
-    ksupport::idt::serial_hex_line(" n=", count as u64);
-    ksupport::idt::serial_hex_line(" ms=", ms);
-    if !ok {
-        ksupport::idt::serial_line(" FAIL");
-    }
-}
 
 pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Result<(), ()> {
     if count == 0 || buffer.len() < count as usize * 512 {
         return Err(());
     }
-    let t0 = ksupport::time::now_ns();
     let mut guard = AHCI.lock();
     let controller = guard.as_mut().ok_or(())?;
     if disk >= controller.disk_count {
@@ -1208,7 +1181,6 @@ pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Res
             .map(|_| ())
         };
         drop(guard);
-        trace_cmd(b" rd", disk_lba, count, (ksupport::time::now_ns().saturating_sub(t0)) / 1_000_000, r.is_ok());
         return r;
     }
     let pid = ksupport::sched::current_pid();
@@ -1238,7 +1210,6 @@ pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Res
     unsafe { worker_submit_pending(controller); }
     drop(guard);
     let r = block_until_complete(index, false);
-    trace_cmd(b" rd", disk_lba, count, (ksupport::time::now_ns().saturating_sub(t0)) / 1_000_000, r.is_ok());
     r
 }
 
@@ -1309,7 +1280,6 @@ pub fn write_sectors(disk: usize, lba: u64, count: u16, buffer: &[u8]) -> Result
     if count == 0 || buffer.len() < count as usize * 512 {
         return Err(());
     }
-    let t0 = ksupport::time::now_ns();
     let mut guard = AHCI.lock();
     let controller = guard.as_mut().ok_or(())?;
     if disk >= controller.disk_count {
@@ -1333,7 +1303,6 @@ pub fn write_sectors(disk: usize, lba: u64, count: u16, buffer: &[u8]) -> Result
             .map(|_| ())
         };
         drop(guard);
-        trace_cmd(b" wr", disk_lba, count, (ksupport::time::now_ns().saturating_sub(t0)) / 1_000_000, r.is_ok());
         return r;
     }
     let pid = ksupport::sched::current_pid();
@@ -1360,7 +1329,6 @@ pub fn write_sectors(disk: usize, lba: u64, count: u16, buffer: &[u8]) -> Result
     unsafe { worker_submit_pending(controller); }
     drop(guard);
     let r = block_until_complete(index, true);
-    trace_cmd(b" wr", disk_lba, count, (ksupport::time::now_ns().saturating_sub(t0)) / 1_000_000, r.is_ok());
     r
 }
 

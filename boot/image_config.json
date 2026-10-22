@@ -112,7 +112,7 @@
     {
       "path": "/Config/system/environment.conf",
       "mode": "0644",
-      "content": "RUST_BACKTRACE=1\nDYNLINKER_DEBUG=true\n"
+      "content": "RUST_BACKTRACE=1\n"
     },
     {
       "path": "/Config/login.defs",

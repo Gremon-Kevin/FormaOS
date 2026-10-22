@@ -574,12 +574,10 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
         let page_off = (va & 0xFFF) as usize;
         let chunk = (out.len() - done).min(0x1000 - page_off);
         unsafe {
-            vmm::under_kern_pd(|| {
-                let src = vmm::phys_win(phys) as *const u8;
-                for k in 0..chunk {
-                    out[done + k] = *src.add(k);
-                }
-            });
+            // phys_win 高端别名在任意 CR3 下有效;整块拷贝替代逐字节循环
+            // (8MB 的 FB blit 逐字节 = 200 万次循环,TCG 下秒级)。
+            let src = vmm::phys_win(phys) as *const u8;
+            core::ptr::copy_nonoverlapping(src, out[done..].as_mut_ptr(), chunk);
         }
         done += chunk;
     }

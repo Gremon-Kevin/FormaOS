@@ -232,27 +232,31 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
     // USB MSC 数据阶段固定 4K 暂存页(xhci::usb_read 内部单命令),超 255
     // 扇区直接失败——USB 路径从不发大读(预读对其旁路,单块回退)。
     let sectors = (buf.len() / 512) as u16;
-    let base = match store_kind(vol) {
-        Some(StoreKind::Root) => k_ahci_root_lba(),
-        Some(StoreKind::Usb) => k_usb_base_lba(store_backend(vol).unwrap_or(0)),
+    let kind = store_kind(vol);
+    let backend = store_backend(vol).unwrap_or(0);
+    let base = match kind {
+        Some(StoreKind::Root) => k_root_partition_lba(),
+        Some(StoreKind::Usb) => k_usb_base_lba(backend),
         _ => 0,
     };
     let lba = block * 8 + base;
-    let ok = match store_kind(vol) {
-        Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
-            let d = store_backend(vol).unwrap_or(0);
-            if k_vblk_present() {
+    let ok = match kind {
+        Some(StoreKind::Root) => {
+            if k_nvme_present() {
+                k_nvme_read(0, lba, sectors as u32, buf)
+            } else if k_vblk_present() {
                 k_vblk_read(lba, sectors as u32, buf)
             } else {
-                k_ahci_read(d, lba, sectors, buf)
+                k_ahci_read(backend, lba, sectors, buf)
             }
         }
+        Some(StoreKind::Ahci) => k_ahci_read(backend, lba, sectors, buf),
+        Some(StoreKind::Nvme) => k_nvme_read(backend, lba, sectors as u32, buf),
         Some(StoreKind::Usb) => {
             // 设备未被驱动认领 = 不在位,快速失败
-            let slot = store_backend(vol).unwrap_or(usize::MAX);
-            slot != usize::MAX
+            backend != usize::MAX
                 && sectors <= 255
-                && k_usb_read(slot, lba, sectors as u8, buf)
+                && k_usb_read(backend, lba, sectors as u8, buf)
         }
         None => false,
     };
@@ -265,26 +269,30 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
 /// 物理写(绕过缓存)。vol = 存储注册表统一盘号。LBA 偏移同 phys_read。
 fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     let sectors = (buf.len() / 512) as u16;
-    let base = match store_kind(vol) {
-        Some(StoreKind::Root) => k_ahci_root_lba(),
-        Some(StoreKind::Usb) => k_usb_base_lba(store_backend(vol).unwrap_or(0)),
+    let kind = store_kind(vol);
+    let backend = store_backend(vol).unwrap_or(0);
+    let base = match kind {
+        Some(StoreKind::Root) => k_root_partition_lba(),
+        Some(StoreKind::Usb) => k_usb_base_lba(backend),
         _ => 0,
     };
     let lba = block * 8 + base;
-    let ok = match store_kind(vol) {
-        Some(StoreKind::Root) | Some(StoreKind::Ahci) => {
-            let d = store_backend(vol).unwrap_or(0);
-            if k_vblk_present() {
+    let ok = match kind {
+        Some(StoreKind::Root) => {
+            if k_nvme_present() {
+                k_nvme_write(0, lba, sectors as u32, buf)
+            } else if k_vblk_present() {
                 k_vblk_write(lba, sectors as u32, buf)
             } else {
-                k_ahci_write(d, lba, sectors, buf)
+                k_ahci_write(backend, lba, sectors, buf)
             }
         }
+        Some(StoreKind::Ahci) => k_ahci_write(backend, lba, sectors, buf),
+        Some(StoreKind::Nvme) => k_nvme_write(backend, lba, sectors as u32, buf),
         Some(StoreKind::Usb) => {
-            let slot = store_backend(vol).unwrap_or(usize::MAX);
-            slot != usize::MAX
+            backend != usize::MAX
                 && sectors <= 255
-                && k_usb_write(slot, lba, sectors as u8, buf)
+                && k_usb_write(backend, lba, sectors as u8, buf)
         }
         None => false,
     };
@@ -337,6 +345,8 @@ pub enum StoreKind {
     Root,
     Ahci,
     Usb,
+    /// NVMe 数据命名空间（backend = 命名空间序号）。
+    Nvme,
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +378,77 @@ pub(crate) fn k_ahci_write(disk: usize, lba: u64, sectors: u16, buf: &[u8]) -> b
 pub(crate) fn k_vblk_present() -> bool {
     crate::kmod::vblk_ops().and_then(|o| o.present).map(|f| unsafe { f() } != 0).unwrap_or(false)
 }
+pub(crate) fn k_vblk_sectors() -> u64 {
+    crate::kmod::vblk_ops().and_then(|o| o.disk_sectors).map(|f| unsafe { f() }).unwrap_or(0)
+}
+pub(crate) fn k_nvme_present() -> bool {
+    crate::kmod::nvme_ops().and_then(|o| o.present).map(|f| unsafe { f() } != 0).unwrap_or(false)
+}
+pub(crate) fn k_nvme_ns_count() -> usize {
+    crate::kmod::nvme_ops().and_then(|o| o.namespace_count).map(|f| unsafe { f() }).unwrap_or(0)
+}
+pub(crate) fn k_nvme_read(ns: usize, lba: u64, count: u32, buf: &mut [u8]) -> bool {
+    match crate::kmod::nvme_ops().and_then(|o| o.read_sectors) {
+        Some(f) => unsafe { f(ns, lba, count, buf.as_mut_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_nvme_write(ns: usize, lba: u64, count: u32, buf: &[u8]) -> bool {
+    match crate::kmod::nvme_ops().and_then(|o| o.write_sectors) {
+        Some(f) => unsafe { f(ns, lba, count, buf.as_ptr(), buf.len()) == 0 },
+        None => false,
+    }
+}
+pub(crate) fn k_nvme_sectors(ns: usize) -> u64 {
+    crate::kmod::nvme_ops().and_then(|o| o.disk_sectors).map(|f| unsafe { f(ns) }).unwrap_or(0)
+}
+pub(crate) fn k_nvme_root_lba(ns: usize) -> u64 {
+    crate::kmod::nvme_ops().and_then(|o| o.root_partition_lba).map(|f| unsafe { f(ns) }).unwrap_or(1024)
+}
+pub(crate) fn k_nvme_parse_gpt(ns: usize) {
+    if let Some(f) = crate::kmod::nvme_ops().and_then(|o| o.parse_root_gpt) {
+        unsafe { f(ns) };
+    }
+}
+pub(crate) fn k_nvme_flush(ns: usize) -> Result<(), ()> {
+    match crate::kmod::nvme_ops().and_then(|o| o.flush_cache) {
+        Some(f) => if unsafe { f(ns) } == 0 { Ok(()) } else { Err(()) },
+        None => Ok(()),
+    }
+}
+
+/// 根盘后端选择：NVMe > virtio-blk > AHCI（真机优先 NVMe）。
+/// NVMe 根盘固定用命名空间 0。
+pub(crate) fn k_root_disk_sectors() -> u64 {
+    if k_nvme_present() {
+        k_nvme_sectors(0)
+    } else if k_vblk_present() {
+        k_vblk_sectors()
+    } else {
+        k_ahci_disk_sectors(0)
+    }
+}
+pub(crate) fn k_root_partition_lba() -> u64 {
+    if k_nvme_present() {
+        k_nvme_root_lba(0)
+    } else if k_vblk_present() {
+        0
+    } else {
+        k_ahci_root_lba()
+    }
+}
+
+/// NVMe 数据命名空间（序号 1..）在统一存储注册表中的起始卷号与数量。
+/// 0 = 未注册。
+static NVME_DATA_BASE: AtomicUsize = AtomicUsize::new(0);
+pub fn nvme_data_vol_range() -> (usize, usize) {
+    let base = NVME_DATA_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        (0, 0)
+    } else {
+        (base, k_nvme_ns_count().saturating_sub(1))
+    }
+}
 pub(crate) fn k_vblk_read(lba: u64, count: u32, buf: &mut [u8]) -> bool {
     match crate::kmod::vblk_ops().and_then(|o| o.read_sectors) {
         Some(f) => unsafe { f(lba, count, buf.as_mut_ptr(), buf.len()) == 0 },
@@ -383,7 +464,14 @@ pub(crate) fn k_vblk_write(lba: u64, count: u32, buf: &[u8]) -> bool {
 /// 设备 FLUSH CACHE(virtio-blk 优先,AHCI 盘 0 兜底;0 = 成功)。
 /// 驱动缺席时视为成功(无缓存可清)。
 pub(crate) fn k_flush_cache() -> Result<(), ()> {
-    if k_vblk_present() {
+    if k_nvme_present() {
+        // 逐命名空间 flush（NVMe flush 是 per-namespace 命令）。
+        let n = k_nvme_ns_count();
+        for ns in 0..n {
+            k_nvme_flush(ns)?;
+        }
+        Ok(())
+    } else if k_vblk_present() {
         match crate::kmod::vblk_ops().and_then(|o| o.flush_cache) {
             Some(f) => if unsafe { f() } == 0 { Ok(()) } else { Err(()) },
             None => Ok(()),
@@ -488,6 +576,10 @@ pub fn store_valid_data_vol(id: usize) -> bool {
             let i = store_backend(id).unwrap_or(0);
             i >= 1 && i < k_ahci_disk_count()
         }
+        Some(StoreKind::Nvme) => {
+            let ns = store_backend(id).unwrap_or(usize::MAX);
+            ns >= 1 && ns < k_nvme_ns_count()
+        }
         Some(StoreKind::Usb) => {
             let slot = store_backend(id).unwrap_or(usize::MAX);
             k_usb_vol_id(slot).is_some()
@@ -499,9 +591,10 @@ pub fn store_valid_data_vol(id: usize) -> bool {
 /// 该卷可见的 512B 扇区数(USB 已扣分区基址)。
 pub fn store_sectors(id: usize) -> u64 {
     match store_kind(id) {
-        Some(StoreKind::Root) => k_ahci_disk_sectors(0)
-            .saturating_sub(k_ahci_root_lba()),
+        Some(StoreKind::Root) => k_root_disk_sectors()
+            .saturating_sub(k_root_partition_lba()),
         Some(StoreKind::Ahci) => k_ahci_disk_sectors(store_backend(id).unwrap_or(0)),
+        Some(StoreKind::Nvme) => k_nvme_sectors(store_backend(id).unwrap_or(0)),
         Some(StoreKind::Usb) => {
             let slot = store_backend(id).unwrap_or(usize::MAX);
             (k_usb_sectors(slot) as u64)
@@ -518,6 +611,17 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
         store_register(StoreKind::Root, 0);
         for i in 1..k_ahci_disk_count() {
             store_register(StoreKind::Ahci, i);
+        }
+        // NVMe 数据命名空间（序号 1..）登记为数据卷；根盘用命名空间 0。
+        if k_nvme_present() {
+            let n = k_nvme_ns_count();
+            if n > 1 {
+                let base = STORE.lock().len();
+                for ns in 1..n {
+                    store_register(StoreKind::Nvme, ns);
+                }
+                NVME_DATA_BASE.store(base, Ordering::Release);
+            }
         }
     }
     let _g = io_gate();
@@ -620,13 +724,16 @@ fn volume_block_limit(vol: usize) -> u64 {
         Some(StoreKind::Root) => {
             // 根卷:必须与 init 登记的 total 一致(扣分区头+快照日志区)——
             // 否则快照日志区会被当作可写块,破坏快照恢复(fsmod 抓到过)
-            let secs = k_ahci_disk_sectors(0)
-                .saturating_sub(k_ahci_root_lba());
+            let secs = k_root_disk_sectors()
+                .saturating_sub(k_root_partition_lba());
             let part_bytes = secs * 512;
             part_bytes.saturating_sub(crate::redoxfs_disk::SNAP_LOG_BYTES) / 4096
         }
         Some(StoreKind::Ahci) => {
             k_ahci_disk_sectors(store_backend(vol).unwrap_or(0)) * 512 / 4096
+        }
+        Some(StoreKind::Nvme) => {
+            k_nvme_sectors(store_backend(vol).unwrap_or(0)) * 512 / 4096
         }
         None => 0,
     };
@@ -655,23 +762,6 @@ const PREFETCH_BLOCKS: usize = 32;
 static PREFETCH_SCRATCH: SpinLock<[u8; PREFETCH_BLOCKS * BLOCK]> =
     SpinLock::new([0u8; PREFETCH_BLOCKS * BLOCK]);
 
-/// 预读命令面包屑预算(串口刷屏闸)。装载期冷读约 30-40 笔,运行期
-/// 每命令一行用于归因固定事务开销;用尽即静默。
-static BLKC_TRACE_BUDGET: AtomicUsize = AtomicUsize::new(40);
-
-fn trace_prefetch(vol: usize, block: u64, want: u64, ms: u64) {
-    let budget = BLKC_TRACE_BUDGET.load(Ordering::Relaxed);
-    if budget == 0 {
-        return;
-    }
-    BLKC_TRACE_BUDGET.fetch_sub(1, Ordering::Relaxed);
-    crate::idt::serial_line("[blkc] pref");
-    crate::idt::serial_hex_line(" vol=", vol as u64);
-    crate::idt::serial_hex_line(" blk=", block);
-    crate::idt::serial_hex_line(" want=", want);
-    crate::idt::serial_hex_line(" ms=", ms);
-}
-
 /// 脱靶填充:一次物理读把 `number..number+want` 连续块带回,目标块经
 /// `out` 返回,其余填进各自槽位。规则:①目标块槽不在此处写——调用方
 /// 稍后自行插回,防止兄弟块撞同槽把目标顶掉;②脏槽一律跳过(预读不
@@ -686,13 +776,11 @@ fn read_fill_readahead(c: &mut Cache, vol: usize, number: u64, out: &mut [u8; BL
     if want <= 1 {
         return phys_read(vol, number, out);
     }
-    let t0 = crate::time::now_ns();
     let mut scratch = PREFETCH_SCRATCH.lock();
     let len = want as usize * BLOCK;
     if !phys_read(vol, number, &mut scratch[..len]) {
         return phys_read(vol, number, out);
     }
-    trace_prefetch(vol, number, want, (crate::time::now_ns().saturating_sub(t0)) / 1_000_000);
     out.copy_from_slice(&scratch[..BLOCK]);
     let req_slot = slot_of(vol, number);
     for k in 1..want as usize {

@@ -48,18 +48,18 @@
 // ---------------------------------------------------------------------------
 
 /// ABI 版本；内核与 kmod 双侧编译时断言一致。
-pub const KMOD_ABI_VERSION: u32 = 1;
+pub const KMOD_ABI_VERSION: u32 = 2;
 
 /// kmod 槽位 VA 基址（PML4[300]）。装载器用它 + slot 序号算链接基址。
 pub const KMOD_AREA_BASE: u64 = 0xFFFF_9600_0000_0000;
 /// 每 slot 16 GiB（0x4_0000_0000）：与各 kmod link.ld 的实际槽位基址
-/// （0x9600/0x9604/0x9608/0x960c/0x9610）一致；驱动镜像 KB~百 KB 级，
-/// 剩余区间留给 RW 段与堆的延展。PML4[300] 覆盖 512 GiB，5 槽绰绰。
+/// （0x9600/0x9604/0x9608/0x960c/0x9610/0x9614）一致；驱动镜像 KB~百 KB 级，
+/// 剩余区间留给 RW 段与堆的延展。PML4[300] 覆盖 512 GiB，6 槽绰绰。
 /// （历史值 0x0400_0000=64MB 与 link.ld 漂移——装载器按 64MB 算出的
 /// slot 基址比实际链接地址低 16GB，kind 1..4 全部被 entry-in-slot 检查
 /// 误拒，实测 2026-10-16。）
 pub const KMOD_SLOT_SIZE: u64 = 0x4_0000_0000;
-pub const KMOD_SLOT_COUNT: u32 = 5;
+pub const KMOD_SLOT_COUNT: u32 = 6;
 
 /// 驱动族编号（= slot 序号）。
 pub const KMOD_AHCI: u32 = 0;
@@ -67,6 +67,7 @@ pub const KMOD_VIRTIO_BLK: u32 = 1;
 pub const KMOD_XHCI: u32 = 2;
 pub const KMOD_VIRTIO_GPU: u32 = 3;
 pub const KMOD_VIRTIO_NET: u32 = 4;
+pub const KMOD_NVME: u32 = 5;
 
 pub const fn kmod_slot_base(slot: u32) -> u64 {
     KMOD_AREA_BASE + (slot as u64) * KMOD_SLOT_SIZE
@@ -76,6 +77,7 @@ pub const fn kmod_slot_base(slot: u32) -> u64 {
 pub const KMOD_STORE_ROOT: u32 = 0;
 pub const KMOD_STORE_AHCI: u32 = 1;
 pub const KMOD_STORE_USB: u32 = 2;
+pub const KMOD_STORE_NVME: u32 = 3;
 
 /// DSM 设备类别（与 driver::DeviceClass 的 #[repr(u32)] 一致）。
 pub const KMOD_CLASS_CONSOLE: u32 = 0;
@@ -94,7 +96,7 @@ pub const KMOD_STATE_READY: u32 = 2;
 pub const KMOD_STATE_FAULTED: u32 = 3;
 
 /// 引导装载上限（forma-boot 侧 BootInfo v4 数组容量）。
-pub const KMOD_BOOT_MAX: usize = 2;
+pub const KMOD_BOOT_MAX: usize = 4;
 
 // ---------------------------------------------------------------------------
 // 函数指针类型
@@ -288,6 +290,30 @@ pub struct VirtioBlkOps {
     pub disk_sectors: Option<unsafe extern "sysv64" fn() -> u64>,
 }
 
+/// NVMe 块设备族（blkcache 消费；真机根盘首选后端）。
+///
+/// 多控制器 / 多命名空间：`ns` = 全局扁平命名空间号（按控制器枚举序展开，
+/// 0 = 第一个控制器首个活动命名空间，根盘用它；其余均为数据卷）。
+/// lba/count 均为 512B 扇区，调用方按 4KiB 块对齐（blkcache 的块号 ×8）。
+/// 驱动内部按该命名空间的 LBA 大小换算。
+#[repr(C)]
+pub struct NvmeOps {
+    /// (ns, lba, count_sectors, buf, buf_len) -> 0=Ok
+    pub read_sectors: Option<unsafe extern "sysv64" fn(ns: usize, lba: u64, count: u32, buf: *mut u8, buf_len: usize) -> u64>,
+    pub write_sectors: Option<unsafe extern "sysv64" fn(ns: usize, lba: u64, count: u32, buf: *const u8, buf_len: usize) -> u64>,
+    pub flush_cache: Option<unsafe extern "sysv64" fn(ns: usize) -> u64>,
+    /// 1 = 控制器已就绪（含至少一个活动命名空间）
+    pub present: Option<unsafe extern "sysv64" fn() -> u8>,
+    /// 活动命名空间总数（跨全部已枚举控制器）
+    pub namespace_count: Option<unsafe extern "sysv64" fn() -> usize>,
+    /// 命名空间容量（512B 扇区数）
+    pub disk_sectors: Option<unsafe extern "sysv64" fn(ns: usize) -> u64>,
+    /// 该命名空间系统分区起始 LBA（GPT 解析结果；缺省 1024）
+    pub root_partition_lba: Option<unsafe extern "sysv64" fn(ns: usize) -> u64>,
+    /// 挂盘前解析该命名空间 GPT。
+    pub parse_root_gpt: Option<unsafe extern "sysv64" fn(ns: usize)>,
+}
+
 /// xHCI 的 USB MSC 块面（blkcache 消费）。
 #[repr(C)]
 pub struct UsbOps {
@@ -337,6 +363,7 @@ pub struct KmodExports {
     pub usb: UsbOps,
     pub hid: HidOps,
     pub net: NetOps,
+    pub nvme: NvmeOps,
 }
 
 impl KmodExports {
@@ -375,6 +402,16 @@ impl KmodExports {
             },
             hid: HidOps { report_pop: None, waiter_register: None },
             net: NetOps { tick: None, req_ring_push: None },
+            nvme: NvmeOps {
+                read_sectors: None,
+                write_sectors: None,
+                flush_cache: None,
+                present: None,
+                namespace_count: None,
+                disk_sectors: None,
+                root_partition_lba: None,
+                parse_root_gpt: None,
+            },
         }
     }
 }

@@ -763,8 +763,10 @@ fn main() {
             }
         }
 
-        // 让出 CPU；每 10ms 一轮（/sys 转发请求需与 devmgr 同等响应粒度）。
-        let req = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+        // 让出 CPU；每 50ms 一轮（/sys 转发请求需与 devmgr 同等响应粒度）。
+        // 曾在单核下用 10ms：每轮 3~4 个系统调用 × ~1ms 唤醒开销 ≈ 单核
+        // 30% CPU 被空转的 sysmgr 吃掉（smp1 全系统慢 2.7× 的主因之一）。
+        let req = libc::timespec { tv_sec: 0, tv_nsec: 50_000_000 };
         let _ = unsafe { libc::nanosleep(&req as *const libc::timespec, core::ptr::null_mut()) };
     }
 }

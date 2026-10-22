@@ -240,17 +240,20 @@ fn main() {
         let _ = out.flush();
     }
 
-    // 3.4 一次性预热 CJK 字体并**立即激活**统一渲染器:骨架读盘
-    //     (表目录 + cmap/hmtx,~1.7MB/16.4MB)+ 按字形 pread(~213B/
-    //     字形)+ LRU 光栅化(TCG 下秒级;旧 fontdue 全量解析 10~13
-    //     分钟的冻结已在 2026-10-10 根除)。
-    //     激活 = 单入口单出口收敛(2026-10-10 用户拍板,对标 Linux/mac
-    //     终端):登录提示符的第一字节(纯 ASCII)起,拉丁/CJK 全部经
-    //     本进程 UCR 同一条 UTF-8 解码 → 网格 → 字形管线 → framebuffer,
-    //     串口镜像照旧走 fd1;不再等"首条非 ASCII 字节"才切换渲染器。
-    //     预热/激活期间线程 Running、runtime_ticks 照常推进,init 看门狗
-    //     不误杀;font.rs trace 有串口面包屑。激活失败(字体缺失/无 fb/
-    //     归属被占)回退内核 Terminus 维护 console,行为与旧版一致。
+    // 3.4 预热 CJK 字体并激活统一渲染器(拉丁+CJK 单管线)。字体装载
+    //     开销已在两端压过:骨架 I/O 走文件窗口缓存,Io::copy 不再对
+    //     "页已命中"的拷贝打 clock_gettime(装载期数万次,单 vCPU 下秒级)。
+    //     激活失败(字体缺失/无 fb/归属被占)回退内核 Terminus console。
+    //
+    // 预热/接管期间临时进入 SCHED_FIFO 实时带:单核下这里的骨架解析 +
+    // 全屏 TTF 合成要 5~10s,而同一时刻 login/devmgr/usbdrv 也在启动,
+    // 唯一 CPU 被摊薄(实测 tty 只有 ~50%)。FIFO 让这几秒吃满 CPU,
+    // 完成后立刻降回 SCHED_OTHER。选择 FIFO 而非 RR:内核的
+    // fifo_holds_cpu() 会在"没有更高带就绪"时不触发时间片抢占,FIFO
+    // 能真正独占;RR 每个 tick 都会让出一次(实测只有 ~50%)。这段
+    // 路径是纯计算+阻塞 I/O,无自旋,时长有界。
+    let rt_param = libc::sched_param { sched_priority: 230 };
+    let _ = unsafe { libc::sched_setscheduler(0, 1 /* SCHED_FIFO */, &rt_param) };
     let _ = out.write_all(b"[tty] warming CJK font (one-time)...\n");
     let _ = out.flush();
     if unsafe { libsystem::api::font_warm() } == 1 {
@@ -264,6 +267,11 @@ fn main() {
         let _ = out.write_all(b"[tty] CJK font unavailable, Terminus fallback\n");
     }
     let _ = out.flush();
+    // 降回普通调度类(CFS):tty 主循环的 poll 可能立即返回(控制台 fd
+    // 常报可读),常驻 FIFO 会独占 CPU 饿死 login/服务(实测提示符不再
+    // 出现)。交互唤醒延迟的优化留给 input 路径本身,不能靠长期 RT。
+    let normal = libc::sched_param { sched_priority: 128 };
+    let _ = unsafe { libc::sched_setscheduler(0, 0 /* SCHED_OTHER */, &normal) };
 
     // 3.5 降权：tty 专用 uid（v1 单用户模型，见 docs tty-design §9 P3）。
     //     初始化（kbdout + console pty）已完成，后续仅用已打开 fd，
@@ -279,6 +287,12 @@ fn main() {
     //    注意:本循环严禁向 stderr/串口打印诊断(会混入 shell 回显污染
     //    行内容);存活/流量观测一律走内核飞行环或 pmem 快照。
     let mut st = libtty::LineState::new();
+    // stdin（服务管道/串口）是否仍可读。EOF/HUP 后必须停止把它放进
+    // poll 集合:pipe 写端关闭时 poll 会永久返回 POLLIN|POLLHUP、
+    // read 返回 0，主循环会 100% 空转（单核下把整机 CPU 吃光，是
+    // 启动后"空闲仍满核 + 输入/命令秒级延迟"的根因）。kbdout 是
+    // 独立输入源，不受影响。
+    let mut stdin_open = true;
     loop {
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
@@ -290,7 +304,11 @@ fn main() {
             libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
         ];
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1) };
+        // 超时 10ms：poll 在数据到达时立即返回（输入延迟与超时无关），
+        // 超时只决定空闲重查周期。曾用 1ms：单核下每秒 1000 次唤醒，
+        // 每次系统调用/调度往返耗掉可观的唯一 CPU。
+        let nfds = if stdin_open { 2 } else { 1 };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 10) };
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
             // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
             let mut buf = [0u8; 1024];
@@ -299,11 +317,14 @@ fn main() {
                 out_transform_and_write(&buf[..n as usize]);
             }
         }
-        if pr > 0 && pfds[1].revents & (libc::POLLIN | 0x0010) != 0 {
+        if stdin_open && pr > 0 && pfds[1].revents & (libc::POLLIN | 0x0010) != 0 {
             // 串口输入：与 kbdout 同权，进行规程。
             let mut ibuf = [0u8; 128];
             let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
-            if n > 0 {
+            if n <= 0 {
+                // EOF/HUP：停止轮询 stdin（否则 poll 永久就绪 → 空转）。
+                stdin_open = false;
+            } else {
                 sync_line_state(mfd as u32, &mut st);
                 for &ch in &ibuf[..n as usize] {
                     match libtty::tty_line_edit(ch, &mut st) {

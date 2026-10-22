@@ -3,66 +3,61 @@
 use super::*;
 
 pub fn translate(pd: &UserPageDir, virt: u64) -> Option<crate::pmm::PhysAddr> {
-    unsafe {
-        under_kern_pd(|| {
-            let pml4 = phys_win(pd.phys) as *const u64;
-            let e4 = *pml4.add(idx(virt, 4));
-            if e4 & PTE_PRESENT == 0 {
-                return None;
-            }
-            let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
-            let e3 = *pdpt.add(idx(virt, 3));
-            if e3 & PTE_PRESENT == 0 {
-                return None;
-            }
-            if e3 & PTE_HUGE != 0 {
-                return Some(((e3 & ADDR_MASK) & !0x3FFF_FFFF) | (virt & 0x3FFF_FFFF));
-            }
-            let pd2 = phys_win(e3 & ADDR_MASK) as *const u64;
-            let e2 = *pd2.add(idx(virt, 2));
-            if e2 & PTE_PRESENT == 0 {
-                return None;
-            }
-            if e2 & PTE_HUGE != 0 {
-                return Some(((e2 & ADDR_MASK) & !0x1F_FFFF) | (virt & 0x1F_FFFF));
-            }
-            let pt = phys_win(e2 & ADDR_MASK) as *const u64;
-            let e1 = *pt.add(idx(virt, 1));
-            if e1 & PTE_PRESENT == 0 {
-                return None;
-            }
-            Some((e1 & ADDR_MASK) | (virt & 0xFFF))
-        })
+    // 只经 phys_win 高端别名访问页表(PML4[256] 在任意 CR3 下共享)。
+    // 此前每页都包 under_kern_pd(两次 CR3 写 + 全 TLB 失效),ELF 装载
+    // 1.4MB 段 = ~350 页,TCG 下累计 ~10s——exec 慢的根因。
+    let pml4 = phys_win(pd.phys) as *const u64;
+    let e4 = unsafe { *pml4.add(idx(virt, 4)) };
+    if e4 & PTE_PRESENT == 0 {
+        return None;
     }
+    let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
+    let e3 = unsafe { *pdpt.add(idx(virt, 3)) };
+    if e3 & PTE_PRESENT == 0 {
+        return None;
+    }
+    if e3 & PTE_HUGE != 0 {
+        return Some(((e3 & ADDR_MASK) & !0x3FFF_FFFF) | (virt & 0x3FFF_FFFF));
+    }
+    let pd2 = phys_win(e3 & ADDR_MASK) as *const u64;
+    let e2 = unsafe { *pd2.add(idx(virt, 2)) };
+    if e2 & PTE_PRESENT == 0 {
+        return None;
+    }
+    if e2 & PTE_HUGE != 0 {
+        return Some(((e2 & ADDR_MASK) & !0x1F_FFFF) | (virt & 0x1F_FFFF));
+    }
+    let pt = phys_win(e2 & ADDR_MASK) as *const u64;
+    let e1 = unsafe { *pt.add(idx(virt, 1)) };
+    if e1 & PTE_PRESENT == 0 {
+        return None;
+    }
+    Some((e1 & ADDR_MASK) | (virt & 0xFFF))
 }
 
 pub fn is_user_page_mapped(pd: &UserPageDir, virt: u64) -> bool {
-    unsafe {
-        under_kern_pd(|| {
-            let pml4 = phys_win(pd.phys) as *const u64;
-            let e4 = *pml4.add(idx(virt, 4));
-            if e4 & PTE_PRESENT == 0 || e4 & PTE_USER == 0 {
-                return false;
-            }
-            let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
-            let e3 = *pdpt.add(idx(virt, 3));
-            if e3 & PTE_PRESENT == 0 || e3 & PTE_USER == 0 || e3 & PTE_HUGE != 0 {
-                return false;
-            }
-            let pdt = phys_win(e3 & ADDR_MASK) as *const u64;
-            let e2 = *pdt.add(idx(virt, 2));
-            if e2 & PTE_PRESENT == 0 || e2 & PTE_USER == 0 || e2 & PTE_HUGE != 0 {
-                return false;
-            }
-            let pt = phys_win(e2 & ADDR_MASK) as *const u64;
-            let e1 = *pt.add(idx(virt, 1));
-            // PTE_KSHARED denotes an identity-mapped kernel page produced
-            // while splitting a legacy huge mapping. It is not an ELF page
-            // and must be replaced by map_user_pages, even if the hierarchy
-            // is user-accessible.
-            e1 & (PTE_PRESENT | PTE_USER) == (PTE_PRESENT | PTE_USER) && e1 & PTE_KSHARED == 0
-        })
+    let pml4 = phys_win(pd.phys) as *const u64;
+    let e4 = unsafe { *pml4.add(idx(virt, 4)) };
+    if e4 & PTE_PRESENT == 0 || e4 & PTE_USER == 0 {
+        return false;
     }
+    let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
+    let e3 = unsafe { *pdpt.add(idx(virt, 3)) };
+    if e3 & PTE_PRESENT == 0 || e3 & PTE_USER == 0 || e3 & PTE_HUGE != 0 {
+        return false;
+    }
+    let pdt = phys_win(e3 & ADDR_MASK) as *const u64;
+    let e2 = unsafe { *pdt.add(idx(virt, 2)) };
+    if e2 & PTE_PRESENT == 0 || e2 & PTE_USER == 0 || e2 & PTE_HUGE != 0 {
+        return false;
+    }
+    let pt = phys_win(e2 & ADDR_MASK) as *const u64;
+    let e1 = unsafe { *pt.add(idx(virt, 1)) };
+    // PTE_KSHARED denotes an identity-mapped kernel page produced
+    // while splitting a legacy huge mapping. It is not an ELF page
+    // and must be replaced by map_user_pages, even if the hierarchy
+    // is user-accessible.
+    e1 & (PTE_PRESENT | PTE_USER) == (PTE_PRESENT | PTE_USER) && e1 & PTE_KSHARED == 0
 }
 
 /// Return the four paging-structure entries covering `virt`.
@@ -128,16 +123,13 @@ pub fn write_user(pd: &UserPageDir, mut virt: u64, data: &[u8]) {
         };
         let page_off = (virt & 0xFFF) as usize;
         let chunk = (data.len() - src).min(PAGE_SIZE - page_off);
+        // phys_win 返回 PML4[256] 共享高端别名,在任何 CR3(含用户页表)
+        // 下都指向同一物理页——这里不需要切内核 CR3。此前每个 4KiB 块
+        // 都包一次 under_kern_pd(两次 CR3 写 + 全 TLB 失效),1.4MB ELF
+        // 段 = ~350 次切换,TCG 下实测拖成 ~10s(exec 主要开销)。
         let phys_dst = phys_win(phys);
         unsafe {
-            // phys_win 的 identity 指针只在 CR3 为内核页表时可靠
-            // （用户页表低 1GB 映射与内核不一致）。deref 必须发生在
-            // 内核 CR3 下，否则会写到错误的物理位置。
-            under_kern_pd(|| {
-                for i in 0..chunk {
-                    *phys_dst.add(i) = data[src + i];
-                }
-            });
+            core::ptr::copy_nonoverlapping(data[src..].as_ptr(), phys_dst, chunk);
         }
         src += chunk;
         virt += chunk as u64;
@@ -153,14 +145,10 @@ pub fn read_user(pd: &UserPageDir, mut virt: u64, data: &mut [u8]) -> bool {
         };
         let page_off = (virt & 0xFFF) as usize;
         let chunk = (data.len() - dst).min(PAGE_SIZE - page_off);
+        // 同 write_user:高端别名在任何 CR3 下有效,无需逐页切 CR3。
         let phys_src = phys_win(phys);
         unsafe {
-            // 与 write_user 相同：identity 指针必须在内核 CR3 下 deref。
-            under_kern_pd(|| {
-                for i in 0..chunk {
-                    data[dst + i] = *phys_src.add(i);
-                }
-            });
+            core::ptr::copy_nonoverlapping(phys_src, data[dst..].as_mut_ptr(), chunk);
         }
         dst += chunk;
         virt += chunk as u64;

@@ -228,9 +228,6 @@ pub fn timer_tick_audit() {
     if n == AUDIT_PERIOD {
         crate::idt::serial_hex_line("[AUDIT] armed procs=", count as u64);
     }
-    if n % HEARTBEAT_PERIOD == 0 {
-        crate::idt::serial_hex_line("[AUDIT] alive t_ms=", crate::time::millis());
-    }
     // 每轮共享一份预算;任一进程的树把它耗尽即截断本轮走查。
     let mut budget = AUDIT_BUDGET_VISITS;
     let mut exhausted = false;
