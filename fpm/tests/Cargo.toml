@@ -1,0 +1,12 @@
+[package]
+name = "fpm-windows-integration-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fpm-core = { path = "../fpm-core" }
+
+[[test]]
+name = "positive_fixtures"
+path = "positive_fixtures.rs"

@@ -1,0 +1,13 @@
+{
+  "id": "org.forma.runtime",
+  "name": "Forma Runtime",
+  "type": "runtime",
+  "version": "1.0.0",
+  "arch": "x86_64",
+  "min_kernel_abi": 1,
+  "entry": "bin/runtime",
+  "exports": { "host": "bin/runtime", "host_libs": "lib" },
+  "files": ["bin/runtime"],
+  "checksums": { "bin/runtime": "sha256-fc5e273bf9a83c5634714fed844171d0bd4e23d16eba5a4150eebae9289a43db" },
+  "source": { "type": "local", "url": "" }
+}

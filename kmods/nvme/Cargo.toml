@@ -1,0 +1,19 @@
+[package]
+name = "kmod-nvme"
+version = "0.1.0"
+edition = "2021"
+description = "NVMe 内核态可装载驱动（slot 5，固定基址静态 ELF）"
+
+[[bin]]
+name = "nvme_kmod"
+path = "src/main.rs"
+
+[dependencies]
+abi = { path = "../../abi" }
+forma-kmod-support = { path = "../support" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

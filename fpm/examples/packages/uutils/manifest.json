@@ -1,0 +1,16 @@
+{
+  "id": "org.forma.uutils",
+  "name": "Forma uutils",
+  "type": "app",
+  "version": "1.1.0",
+  "arch": "x86_64",
+  "min_kernel_abi": 1,
+  "permission_schema": 1,
+  "system": true,
+  "install_root": "coreutils",
+  "entry": "/Apps/system/coreutils/bin/ls",
+  "files": ["bin/ls"],
+  "checksums": { "bin/ls": "sha256-4201dd3183f4fa16aee4f73218b8fe4aed35d2c7d5ac92552b262515f879091e" },
+  "permissions": ["fs:read:/"],
+  "source": { "type": "preinstalled", "url": "" }
+}

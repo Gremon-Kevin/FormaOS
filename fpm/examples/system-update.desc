@@ -1,0 +1,19 @@
+{
+  "update_id": "forma-2026-001",
+  "from": "1.0.0",
+  "to": "1.1.0",
+  "signature": "development-fixture",
+  "resolved_lock": {
+    "kernel_abi": 1,
+    "system_lib_versions": { "libos": "1.1.0", "libstd": "1.1.0" },
+    "packages": [
+      { "id": "org.forma.uutils", "version": "1.1.0", "sha256": "sha256-0000000000000000000000000000000000000000000000000000000000000000", "dep_kernel_abi": 1, "artifact": "full", "reboot_required": false },
+      { "id": "org.forma.editor", "version": "1.1.0", "sha256": "sha256-1111111111111111111111111111111111111111111111111111111111111111", "dep_kernel_abi": 1, "artifact": "full", "reboot_required": false }
+    ]
+  },
+  "packages": [
+    { "path": "packages/uutils.fap", "type": "app", "target": "apps/system/coreutils", "reboot_required": false },
+    { "path": "packages/editor.fap", "type": "app", "reboot_required": false }
+  ],
+  "config": [{ "path": "/Config/os-release", "action": "replace", "sha256": "sha256-2222222222222222222222222222222222222222222222222222222222222222" }]
+}

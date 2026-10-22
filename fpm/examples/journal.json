@@ -1,0 +1,8 @@
+{
+  "state": "Prepared",
+  "staged": "examples/.staged/editor.fap",
+  "target": "examples/installed/editor.fap",
+  "backup": null,
+  "payload_hash": "",
+  "schema_version": 1
+}
