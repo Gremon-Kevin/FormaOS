@@ -189,15 +189,18 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
             pmm::free_frame(frame);
             return false;
         }
+        // 先把目标帧清零:解压流若短于 PAGE_SIZE,未覆盖的尾部绝不能
+        // 把上一任占用者的物理内存(内核堆/页表/别的进程数据)泄露给
+        // 用户页。
+        let dst = core::slice::from_raw_parts_mut(phys_win(frame), PAGE_SIZE);
+        dst.fill(0);
         if SLOTS[i].len >= PAGE_SIZE {
             // verbatim frame (lz4 disabled): direct copy
             let s = core::slice::from_raw_parts(phys_win(SLOTS[i].data), PAGE_SIZE);
-            let d = core::slice::from_raw_parts_mut(phys_win(frame), PAGE_SIZE);
-            d.copy_from_slice(s);
+            dst.copy_from_slice(s);
             true
         } else {
             let comp = core::slice::from_raw_parts(phys_win(SLOTS[i].data), SLOTS[i].len);
-            let dst = core::slice::from_raw_parts_mut(phys_win(frame), PAGE_SIZE);
             lz4::decompress(comp, dst)
         }
     };

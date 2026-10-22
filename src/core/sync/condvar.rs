@@ -33,15 +33,20 @@ impl Condvar {
     pub fn wait<'a, T>(&self, mutex: &'a Mutex<T>, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let me = (crate::sched::current_pid(), crate::sched::current_tid());
         // Enqueue *before* releasing the mutex (lost-wakeup prevention).
-        {
+        let parked = {
             let mut w = self.waiters.lock();
             if !w.iter().any(|x| *x == me) {
                 w.push(me);
             }
-        }
+            // 仍持有 waiters 锁时置 Blocked:notify_one 必须先拿这把锁才能
+            // 取走我们,因此它一定看得到 Blocked,唤醒不会丢。
+            crate::sched::park_current_prepare()
+        };
         // Release the mutex (this also wakes any *mutex* waiters).
         drop(guard);
-        crate::sched::yield_current();
+        if parked {
+            crate::sched::yield_current();
+        }
         // Re-acquire. Parked means we lost the race and must wait again;
         // the waker guarantees we are in the queue until acquisition.
         loop {

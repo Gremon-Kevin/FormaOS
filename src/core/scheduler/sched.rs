@@ -176,7 +176,10 @@ impl RunQueue {
         for b in 0..RUNQ_BANDS {
             let v = &mut self.buckets[b];
             if let Some(i) = v.iter().position(|it| it.pid == pid && it.tid == tid) {
-                v.swap_remove(i);
+                // 必须保序删除:带内是 FIFO,且入队用 partition_point 按
+                // vruntime 二分插入(要求有序)。swap_remove 会把队尾提到
+                // 洞上,同时破坏 FIFO 与 vruntime 排序。
+                v.remove(i);
                 if v.is_empty() {
                     self.mask &= !(1u64 << b);
                 }
@@ -1112,33 +1115,43 @@ pub fn enter_user(
 // Yield: block current thread and request a reschedule.  The actual switch
 // happens when control returns to the trap stub (pick_next).
 // -----------------------------------------------------------------------
-pub fn yield_current() {
+
+/// 把当前线程标记为 Blocked 并移出就绪队列。
+///
+/// **必须在发布到任何等待队列之前调用**（且最好在释放"保护唤醒者"的
+/// 那把锁之前），否则唤醒者在这个窗口里 `wake_thread` 只会看到 Running，
+/// 唤醒丢失 → 互斥锁/条件变量永久卡死。
+///
+/// 若窗口内已经发生过一次唤醒（`wake_pending`），本函数放弃阻塞并
+/// 返回 `false`，调用方应当直接重试而不是让出。
+pub fn park_current_prepare() -> bool {
     let mut procs = process::table_locked();
-    let mut demoted = false;
     let cur_pid = current_pid();
     let cur_tid = current_tid();
-    let cur_rip = crate::percpu::current_trapframe();
+    let mut park = false;
     if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-            // Only demote a live thread.  A thread that has already been
-            // marked Exited (via sys_exit) must stay Exited so the scheduler
-            // never re-runs it; blindly setting Blocked here would corrupt
-            // that state.
-            // P-fix (watchdog 误杀)：只有 Running（正在本核运行、主动让出）才降级为 Blocked。
-            // ??wake/timer  Ѱ  state   Ϊ Runnable   ¼  ѵ     Ŀ    ӣ   `r
-            // 不得覆盖已 Blocked，否则 rq_remove_all 会清掉刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
-            if matches!(t.state, ThreadState::Running) {
+            if t.wake_pending {
+                // 已被唤醒：消费掉这次唤醒，保持可运行。
+                t.wake_pending = false;
+            } else if matches!(t.state, ThreadState::Running) {
+                // 只有 Running（正在本核运行、主动让出）才降级为 Blocked。
+                // 已 Blocked/Exited 的不得覆盖：覆盖会让 rq_remove_all 清掉
+                // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
                 t.state = ThreadState::Blocked;
-                demoted = true;
+                park = true;
             }
         }
     }
-    // P2：阻塞线程必须离开就绪队列（防饿死；yield 时线程通常在
-    // Running 状态、本就不在队列）。
-    if demoted {
+    // 阻塞线程必须离开就绪队列（防饿死；yield 时线程通常本就不在队列）。
+    if park {
         rq_remove_all(cur_pid, cur_tid);
     }
-    drop(procs);
+    park
+}
+
+pub fn yield_current() {
+    park_current_prepare();
     // P6：内核态显式让出。pick_next 只在 trap 返回用户态时切换。
     // 若阻塞点位于内核循环（如 ptrace syscall-stop 自旋、同步等待等），
     // 仅置 resched 标志会永远不被消费，同步就绪线程饿死。这里直接从
@@ -1180,6 +1193,12 @@ pub fn yield_current() {
         }
     }
     if let Some((pid, tid)) = next {
+        // 自切换防护：park 期间被唤醒会把自己重新入队。若选中的正是
+        // 当前线程，直接返回让调用方重试（绝不能 activate_and_restore
+        // 自己——那会重放当前 trap frame，把系统调用再执行一遍）。
+        if pid == current_pid() && tid == current_tid() {
+            return;
+        }
         activate_and_restore(pid, tid); // noreturn
     }
     // 本核队列空：短暂 idle（sti;hlt）等中断唤醒（PIT/IPI 打断后返回
@@ -1305,7 +1324,17 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
             continue;
         }
         for t in p.threads.iter_mut() {
-            if t.tid == tid && t.state == process::ThreadState::Blocked {
+            if t.tid != tid {
+                continue;
+            }
+            if t.state == process::ThreadState::Running {
+                // 目标仍在运行 = 它正处于"已登记等待队列、还没真正让出"
+                // 的窗口里。记下这次唤醒，让 park_current_prepare 放弃
+                // 阻塞；否则这次唤醒会被丢弃，等待者永远睡下去。
+                t.wake_pending = true;
+                continue;
+            }
+            if t.state == process::ThreadState::Blocked {
                 // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
                 // 按等待时长给临时 prio_boost。
                 if t.ipc_block_tick > 0 {
@@ -1518,12 +1547,33 @@ pub fn set_sched_class(pid: u32, tid: u32, class: u8) -> bool {
     true
 }
 
+/// IRQ 上下文专用的非阻塞取值:一次拿到 (sched_class, effective_priority)。
+/// 取不到进程表锁时返回 None —— 调用方按"本 tick 不抢占"处理。
+/// 绝不能在中断里用阻塞式 `with_table`:若本核被打断的持有者正持锁,
+/// 就会在关中断状态下无限自旋 = 整机死锁。
+fn current_class_and_prio_try() -> Option<(u8, u8)> {
+    let pid = current_pid();
+    let tid = current_tid();
+    process::try_with_table(|procs| {
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+            .map(|t| (t.sched_class, t.priority.saturating_add(t.prio_boost)))
+    })
+    .flatten()
+}
+
 fn fifo_holds_cpu() -> bool {
     /// S1：tick 到期检查 FIFO 抢占与时间片耗尽；OTHER/RR 按量子轮转。
-    if current_sched_class() != SCHED_FIFO {
+    let Some((class, eff)) = current_class_and_prio_try() else {
+        // 表锁被占用(另一 CPU 正在改进程表):本 tick 跳过抢占判断。
+        return false;
+    };
+    if class != SCHED_FIFO {
         return false;
     }
-    let cur_band = (current_effective_priority() >> 5) as usize;
+    let cur_band = (eff >> 5) as usize;
     with_rq(crate::percpu::cpu_id(), |q| {
         q.highest_band().is_none_or(|b| b <= cur_band)
     })

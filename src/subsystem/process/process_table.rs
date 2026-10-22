@@ -172,6 +172,10 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
         for thread in p.threads.iter_mut() {
             if thread.state != ThreadState::Free {
                 thread.state = ThreadState::Exited;
+                // 文档状态机铁律:block/exit 必须出队。残留条目会抬高
+                // RunQueue::count(负载均衡指标),并可能被"复活"——线程槽
+                // 复位后新线程复用同一 tid,同一 (pid,tid) 出现两次。
+                crate::sched::rq_remove_all(pid, thread.tid);
             }
         }
         Ok::<_, &'static str>((slot, ppid))

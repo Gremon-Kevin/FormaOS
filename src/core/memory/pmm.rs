@@ -127,6 +127,33 @@ fn frame_refs(state: &PmmState, frame: usize) -> u32 {
 /// 探测器:发放仍带引用的帧 = 活帧二卖。位图对自由帧是唯一事实源,
 /// 引用>0 的帧位图位不可能经 free_frame 清除(会被拒)——除非位图被
 /// 外部写穿或复用窗口漏洞。在分配点直接报出帧号+调用点。
+/// 在 PMM 锁内格式化调用点，**绝不分配**。
+///
+/// 曾经这里用 `alloc::format!`：那会在持有 PMM 自旋锁时去拿堆锁，而
+/// `heap::alloc` 又会在持有堆锁时调 `pmm::alloc_frames` —— PMM→heap 与
+/// heap→PMM 的 AB-BA 死锁。改为写入栈上定长缓冲。
+fn fmt_caller(buf: &mut [u8], prefix: &str, caller: &core::panic::Location<'_>) -> usize {
+    struct Sink<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+    impl core::fmt::Write for Sink<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let room = self.buf.len().saturating_sub(self.len);
+            let n = s.len().min(room);
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    let mut sink = Sink { buf, len: 0 };
+    let _ = core::fmt::write(
+        &mut sink,
+        format_args!("{} caller={}:{}", prefix, caller.file(), caller.line()),
+    );
+    sink.len
+}
+
 fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) {
     static HANDOUT: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
@@ -136,11 +163,9 @@ fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) 
         crate::idt::serial_line("[PMM] HANDOUT of live frame (bit clear, refs>0)");
         crate::idt::serial_hex_line("[PMM] frame phys=", phys);
         crate::idt::serial_hex_line("[PMM] refs=", refs as u64);
-        crate::idt::serial_line(&alloc::format!(
-            "[PMM] alloc caller={}:{}",
-            caller.file(),
-            caller.line()
-        ));
+        let mut buf = [0u8; 160];
+        let n = fmt_caller(&mut buf, "[PMM] alloc", caller);
+        crate::idt::serial_line(core::str::from_utf8(&buf[..n]).unwrap_or("[PMM] alloc caller=?"));
     }
 }
 
@@ -361,11 +386,9 @@ pub fn free_frame(phys: PhysAddr) {
             crate::idt::serial_line("[PMM] free with refs>0");
             crate::idt::serial_hex_line("[PMM] frame phys=", phys);
             crate::idt::serial_hex_line("[PMM] refs=", refs as u64);
-            crate::idt::serial_line(&alloc::format!(
-                "[PMM] free caller={}:{}",
-                caller.file(),
-                caller.line()
-            ));
+            let mut buf = [0u8; 160];
+            let n = fmt_caller(&mut buf, "[PMM] free", caller);
+            crate::idt::serial_line(core::str::from_utf8(&buf[..n]).unwrap_or("[PMM] free caller=?"));
         }
         return;
     }

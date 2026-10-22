@@ -40,7 +40,9 @@ pub(super) fn sys_sched_setparam(tid: u32, prio: u32) -> i32 {
         return ESRCH;
     }
     if was_runnable {
-        crate::sched::rq_remove(pid, tid);
+        // 必须跨全部 CPU 出队:线程通常挂在 last_cpu 上,只清本核队列会
+        // 让同一个 (pid,tid) 同时存在于两个 runqueue → 双核跑同一内核栈。
+        crate::sched::rq_remove_all(pid, tid);
         crate::sched::rq_enqueue(pid, tid, prio as u8, vruntime);
     }
     0
@@ -162,7 +164,7 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
         return ESRCH;
     }
     if was_runnable {
-        crate::sched::rq_remove(pid, tid);
+        crate::sched::rq_remove_all(pid, tid);
         let ep = if policy == SCHED_DEADLINE as u32 { 240 } else { prio as u8 };
         crate::sched::rq_enqueue(pid, tid, ep, vruntime);
     }

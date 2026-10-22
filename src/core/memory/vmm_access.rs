@@ -43,13 +43,22 @@ pub fn is_user_page_mapped(pd: &UserPageDir, virt: u64) -> bool {
     }
     let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
     let e3 = unsafe { *pdpt.add(idx(virt, 3)) };
-    if e3 & PTE_PRESENT == 0 || e3 & PTE_USER == 0 || e3 & PTE_HUGE != 0 {
+    if e3 & PTE_PRESENT == 0 || e3 & PTE_USER == 0 {
         return false;
+    }
+    // 1 GiB 大页是**已映射**的用户页。此前返回 false 会让调用方(需求
+    // 分页/ELF 装载/地址分配)把活映射当成空洞,在上面覆盖安装普通页。
+    if e3 & PTE_HUGE != 0 {
+        return true;
     }
     let pdt = phys_win(e3 & ADDR_MASK) as *const u64;
     let e2 = unsafe { *pdt.add(idx(virt, 2)) };
-    if e2 & PTE_PRESENT == 0 || e2 & PTE_USER == 0 || e2 & PTE_HUGE != 0 {
+    if e2 & PTE_PRESENT == 0 || e2 & PTE_USER == 0 {
         return false;
+    }
+    // 2 MiB 大页同理(窗口/控制台共享缓冲走 map_user_huge_frame)。
+    if e2 & PTE_HUGE != 0 {
+        return true;
     }
     let pt = phys_win(e2 & ADDR_MASK) as *const u64;
     let e1 = unsafe { *pt.add(idx(virt, 1)) };

@@ -276,8 +276,16 @@ impl<T> Mutex<T> {
         if let Some(owner) = inner.owner {
             propagate_boost(owner, wprio, 0);
         }
+        // 仍在持有 inner 时置 Blocked。owner 必须先拿到 inner 才能 unlock,
+        // 因此它随后的 wake_thread 一定看得到 Blocked —— 否则唤醒会落进
+        // "已登记但仍是 Running" 的窗口被丢弃,这把锁永久锁死。
+        // park_current_prepare 返回 false 表示窗口内已经来过一次唤醒,
+        // 此时不要让出,直接返回让调用方重试获取。
+        let parked = crate::sched::park_current_prepare();
         drop(inner);
-        crate::sched::yield_current();
+        if parked {
+            crate::sched::yield_current();
+        }
         MutexAcquire::Parked
     }
 }

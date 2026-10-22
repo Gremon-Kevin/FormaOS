@@ -50,6 +50,10 @@ pub fn create_user_pd() -> Option<UserPageDir> {
     };
     match created {
         Some(_) => {
+            // 与 free_user_pd/free_subtree 的 -1/表 记账对称:这里建了
+            // PML4/PDPT/PD 三张表,必须 +3,否则计数器单调变负,页表
+            // 泄漏探测器彻底失真。
+            crate::pmm::count_table_page(3);
             Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() })
         }
         None => {
@@ -476,7 +480,10 @@ pub fn map_user_frame_uc(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
 /// huge page. The mapping takes one PMM reference per 4-KiB constituent frame.
 pub fn map_user_huge_frame(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
     const HUGE: u64 = 2 * 1024 * 1024;
-    if !pd.is_valid() || virt % HUGE != 0 || frame % HUGE != 0 || virt < USER_BASE || virt + HUGE > USER_MAX { return false; }
+    // virt + HUGE 必须用 checked_add:溢出会回绕成一个小值绕过 USER_MAX,
+    // 让 ensure_table 去解析 pml4[511](用户 PD 里那是内核高端表)。
+    let Some(end) = virt.checked_add(HUGE) else { return false };
+    if !pd.is_valid() || virt % HUGE != 0 || frame % HUGE != 0 || virt < USER_BASE || end > USER_MAX { return false; }
     let installed = unsafe { under_kern_pd(|| {
         if !range_is_free(pd, virt, 512) { return false; }
         let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) { Some(table) => table, None => return false };
@@ -602,12 +609,21 @@ unsafe fn range_is_free(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> b
             continue;
         }
         let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(idx(virt, 3));
-        if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+        if e3 & PTE_PRESENT == 0 {
             continue;
         }
+        if e3 & PTE_HUGE != 0 {
+            // 1 GiB 大页覆盖的 VA 是**已占用**,不是空闲。当成空闲会让
+            // 匿名 mmap 落在活映射上,并把大页拆成用户可写叶子。
+            return false;
+        }
         let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(idx(virt, 2));
-        if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
+        if e2 & PTE_PRESENT == 0 {
             continue;
+        }
+        if e2 & PTE_HUGE != 0 {
+            // 2 MiB huge 映射(窗口/控制台共享缓冲)同理:已占用。
+            return false;
         }
         let pte = *(phys_win(e2 & ADDR_MASK) as *const u64).add(idx(virt, 1));
         // KSHARED pages are still occupied virtual addresses. Treating them
@@ -717,6 +733,10 @@ pub fn protect_user_pages(
     }
     unsafe {
         under_kern_pd(|| {
+            // 第一遍：只校验，绝不改动任何 PTE。
+            // 原实现把 `return false` 放在改标志的循环里，中途遇到一个
+            // huge/KSHARED 页就会在"前面几页已经改完"的状态下失败 ——
+            // mprotect 报错但地址空间权限已被改了一半。
             for page in 0..num_pages {
                 let virt = virt_base + page as u64 * PAGE_SIZE as u64;
                 let e4 = *(phys_win(pd.phys) as *const u64).add(idx(virt, 4));
@@ -734,13 +754,33 @@ pub fn protect_user_pages(
                 if e2 & PTE_HUGE != 0 {
                     return false;
                 }
+                let pte = *(phys_win(e2 & ADDR_MASK) as *const u64).add(idx(virt, 1));
+                if pte & PTE_PRESENT == 0 {
+                    continue;
+                }
+                if pte & PTE_KSHARED != 0 {
+                    return false;
+                }
+            }
+            // 第二遍：应用权限。校验已全部通过，这里不会再提前返回。
+            for page in 0..num_pages {
+                let virt = virt_base + page as u64 * PAGE_SIZE as u64;
+                let e4 = *(phys_win(pd.phys) as *const u64).add(idx(virt, 4));
+                if e4 & PTE_PRESENT == 0 {
+                    continue;
+                }
+                let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(idx(virt, 3));
+                if e3 & PTE_PRESENT == 0 {
+                    continue;
+                }
+                let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(idx(virt, 2));
+                if e2 & PTE_PRESENT == 0 {
+                    continue;
+                }
                 let pte_ref = (phys_win(e2 & ADDR_MASK) as *mut u64).add(idx(virt, 1));
                 let pte = *pte_ref;
                 if pte & PTE_PRESENT == 0 {
                     continue; // demand-paging reserve: VMA governs fault-time perms
-                }
-                if pte & PTE_KSHARED != 0 {
-                    return false;
                 }
                 let mut flags = pte;
                 if writable {

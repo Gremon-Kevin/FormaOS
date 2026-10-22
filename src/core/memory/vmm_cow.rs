@@ -97,9 +97,13 @@ pub fn clone_user_pd(src: &UserPageDir) -> Option<UserPageDir> {
     unsafe {
         let cr3: u64;
         core::arch::asm!("mov {0}, cr3", out(reg) cr3);
+        // 显式清 NOFLUSH(bit 63) 后重载 CR3。clone_subtree 已把父进程叶子
+        // 改成只读,必须让 CPU 丢掉可能仍为可写的旧翻译;否则父进程写入
+        // 会绕过 COW 直接落进与子进程共享的帧。PCID 低位原样保留。
+        let flush = cr3 & !(1u64 << 63);
         // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
         let flags = crate::irqsave::save_cli();
-        core::arch::asm!("mov cr3, {0}", in(reg) cr3);
+        core::arch::asm!("mov cr3, {0}", in(reg) flush, options(nostack));
         crate::irqsave::restore(flags);
     }
     Some(UserPageDir { phys: new_phys, pcid: super::alloc_pcid() })

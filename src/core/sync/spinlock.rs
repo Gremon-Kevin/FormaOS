@@ -40,7 +40,17 @@ impl<T> SpinLock<T> {
         {
             Some(SpinLockGuard { lock: self, saved_flags })
         } else {
-            unsafe { core::arch::asm!("sti") };
+            // 恢复进入时的中断状态,而不是无条件 sti。try_lock 的调用方
+            // 可能来自 IRQ 上下文(try_with_table/peek_due_try/...):裸 sti
+            // 会让定时器 IRQ 嵌套进设备 IRQ 处理程序,在中断处理程序中间
+            // 切换 CR3/TSS/内核栈。
+            unsafe {
+                core::arch::asm!(
+                    "push {flags}",
+                    "popfq",
+                    flags = in(reg) saved_flags,
+                );
+            }
             None
         }
     }
