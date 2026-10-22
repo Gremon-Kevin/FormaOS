@@ -10,7 +10,7 @@ const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 static TLS_OP_LOCK: SpinLock<()> = SpinLock::new(());
 
-/// SYS_SCHED_SETPARAM (201): set the base priority of one of this process's
+/// SYS_SCHED_SETPARAM (327): set the base priority of one of this process's
 /// own threads.  a = tid, b = priority 0..=255 (band policy in
 /// docs/CONCURRENCY.md).  A Runnable thread is re-enqueued so its runqueue
 /// band follows immediately; a Running thread picks the new priority up on
@@ -46,7 +46,7 @@ pub(super) fn sys_sched_setparam(tid: u32, prio: u32) -> i32 {
     0
 }
 
-    /// S1: SYS_SCHED_GETSCHEDULER (145) — POSIX sched_getscheduler
+    /// S1: SYS_SCHED_GETSCHEDULER (330) — POSIX sched_getscheduler
 pub(super) fn sys_sched_getscheduler(tid: u32) -> i32 {
     /// 返回 0=SCHED_OTHER 1=SCHED_FIFO 2=SCHED_RR
     let pid = sched::current_pid();
@@ -63,7 +63,7 @@ pub(super) fn sys_sched_getscheduler(tid: u32) -> i32 {
 }
 
 pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
-    /// S1: SYS_SCHED_GETPARAM (143) — POSIX sched_getparam
+    /// S1: SYS_SCHED_GETPARAM (328) — POSIX sched_getparam
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
     let prio = {
@@ -78,14 +78,16 @@ pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
     if param == 0 {
         return EINVAL;
     }
-    let raw = (prio as u32).to_ne_bytes();
+    // 存量修复:此前用 to_ne_bytes 编、from_ne_bytes 解——x86_64 上恰好等价,
+    // 但与 sched_param 的其余字段(小端)不一致,且换架构即错。统一小端。
+    let raw = (prio as u32).to_le_bytes();
     match copy_to_user(param, &raw) {
         Ok(()) => 0,
         Err(e) => e,
     }
 }
 
-    /// S1: SYS_SCHED_SETSCHEDULER (144) — POSIX sched_setscheduler
+    /// S1: SYS_SCHED_SETSCHEDULER (329) — POSIX sched_setscheduler
     /// 参数：a = tid，b = policy，c = *sched_param
 pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     /// SCHED_OTHER 优先级 0..=255（enable 队列）；
@@ -103,7 +105,9 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     if copy_from_user(param, &mut raw[..raw_len]).is_err() {
         return EFAULT;
     }
-    let prio = i32::from_ne_bytes(raw[..4].try_into().unwrap());
+    // 存量修复:priority 此前用 from_ne_bytes 解——与 sched_param 其余字段
+    // (小端)不一致,跨架构即错。统一小端。
+    let prio = i32::from_le_bytes(raw[..4].try_into().unwrap());
     if !(0..=255).contains(&prio) {
         return EINVAL;
     }
@@ -169,7 +173,7 @@ pub(super) fn sys_rtld_register_fini(entry: u64) -> i32 {
     if entry < vmm::USER_BASE || entry >= vmm::USER_MAX {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     process::table_locked()[slot].rtld_fini = entry;
     0
 }
@@ -235,7 +239,7 @@ pub(super) fn sys_rtld_register_tls(
     {
         return EFAULT;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let module = process::TlsModule {
         init,
         filesz,
@@ -280,7 +284,8 @@ pub(super) fn sys_rtld_unregister_tls(id: u64) -> i32 {
 /// Return the kernel-owned TP-relative offset for an active TLS module.
 /// Zero means that the module is not registered in the current process.
 pub(super) fn sys_rtld_tls_module_offset(id: u64) -> u64 {
-    let slot = current_proc_slot();
+    // 0 = 未注册(本函数既有的失败约定);进程不在表内时同样返 0。
+    let Some(slot) = current_proc_slot() else { return 0; };
     let table = process::table_locked();
     table[slot]
         .tls_modules
@@ -293,7 +298,8 @@ pub(super) fn sys_rtld_tls_module_offset(id: u64) -> u64 {
 /// Loader read-side epoch protocol. The kernel owns live-thread state while
 /// the loader owns retirement decisions.
 pub(super) fn sys_rtld_epoch(op: u64, value: u64) -> u64 {
-    let slot = current_proc_slot();
+    // 进程不在表内(理论上不可达):epoch 恒为 0(调用方按“无 epoch”处理)。
+    let Some(slot) = current_proc_slot() else { return 0; };
     let tid = sched::current_tid();
     let mut table = process::table_locked();
     let proc = &mut table[slot];
@@ -331,7 +337,7 @@ pub(super) fn sys_rtld_rollback_tls(id: u64) -> i32 {
 
 fn unregister_tls(id: u64, force: bool) -> i32 {
     let _tls_guard = TLS_OP_LOCK.lock();
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let module = {
         let table = process::table_locked();
         let Some(&module) = table[slot].tls_modules.get(id as usize) else {
@@ -798,7 +804,7 @@ fn clone_tls_template(pid: u32) -> Option<(alloc::vec::Vec<u64>, u64)> {
 }
 
 pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     match code {
         ARCH_SET_FS => {
             if addr != 0 && (addr < vmm::USER_BASE || addr >= vmm::USER_MAX) {
@@ -845,7 +851,7 @@ pub(super) fn sys_arch_prctl(code: u64, addr: u64) -> i32 {
 }
 
 pub(super) fn sys_exit(code: i32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let fini = {
         let mut table = process::table_locked();
         let entry = table[slot].rtld_fini;
@@ -941,7 +947,7 @@ pub(super) fn sys_thread_exit(code: i32) -> i32 {
 /// privileged callers replace ruid/euid/suid wholesale; unprivileged callers
 /// may only move the effective uid onto the real or saved uid.
 pub(super) fn sys_setuid(uid: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut creds = process::table_locked()[slot].creds;
     if !creds.setuid(uid) {
         return EPERM;
@@ -960,7 +966,7 @@ pub(super) fn sys_system_write(enable: u32) -> i32 {
     if enable > 1 {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     if !procs[slot].creds.is_root() {
         return EPERM;
@@ -974,7 +980,7 @@ pub(super) fn sys_setgid(gid: u32) -> i32 {
     if gid > u16::MAX as u32 {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut creds = process::table_locked()[slot].creds;
     if !creds.setgid(gid as u16) {
         return EPERM;
@@ -1006,12 +1012,27 @@ fn opt_gid(v: u32) -> Result<Option<u16>, i32> {
 }
 
 fn current_creds() -> crate::security::Credentials {
-    let slot = current_proc_slot();
+    // 进程不在表内(理论上不可达):返回**非特权**凭据——绝不返回 root
+    // (否则一次兜底就是提权)。
+    let Some(slot) = current_proc_slot() else {
+        return crate::security::Credentials {
+            ruid: u32::MAX,
+            euid: u32::MAX,
+            suid: u32::MAX,
+            rgid: u16::MAX,
+            egid: u16::MAX,
+            sgid: u16::MAX,
+            groups: [0; crate::security::NGROUPS_MAX],
+            umask: 0o022,
+            system_write: false,
+        };
+    };
     process::table_locked()[slot].creds
 }
 
 fn store_creds(creds: crate::security::Credentials) {
-    let slot = current_proc_slot();
+    // 进程不在表内(理论上不可达):无处可存,直接丢弃。
+    let Some(slot) = current_proc_slot() else { return; };
     process::table_locked()[slot].creds = creds;
 }
 
@@ -1236,7 +1257,7 @@ pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
         }
         groups[i] = g as u16;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     process::table_locked()[slot].creds.groups = groups;
     crate::audit::record("cred", "setgroups", true, "");
     0
@@ -1244,7 +1265,7 @@ pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
 
 pub(super) fn sys_fork() -> i32 {
     let parent_pid = sched::current_pid();
-    let parent_slot = current_proc_slot();
+    let Some(parent_slot) = current_proc_slot() else { return ESRCH; };
     let (
         name,
         env,
@@ -1545,6 +1566,18 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         return ENOMEM;
     }
 
+    // System-V AT_RANDOM payload.  The bytes are drawn **before** the
+    // address-space commit point (vmm::switch_pd below): after the commit
+    // there must be no error return at all.  Previously the entropy fill
+    // happened after switch_pd/free_user_pd and could still return ENOMEM —
+    // the caller then resumed the OLD image inside the NEW (already freed)
+    // address space with no stack → SIGSEGV and a half-migrated process.
+    let mut random = [0u8; 16];
+    if !crate::entropy::fill(&mut random) {
+        vmm::free_user_pd(&loaded.pd);
+        return ENOMEM;
+    }
+
     let pid = sched::current_pid();
     let mut procs = process::table_locked();
     let slot = match procs.iter().position(|p| p.pid == pid) {
@@ -1643,11 +1676,8 @@ procs[slot].vmas.clear();
     let mut sp = loaded.stack_top;
 
     // System-V AT_RANDOM payload. It is placed in the initial stack and the
-    // auxiliary vector exposes only its user-space address.
-    let mut random = [0u8; 16];
-    if !crate::entropy::fill(&mut random) {
-        return ENOMEM;
-    }
+    // auxiliary vector exposes only its user-space address.  (The bytes were
+    // drawn before the address-space commit point — see above.)
     sp -= random.len() as u64;
     sp &= !15u64;
     let random_addr = sp;
@@ -1932,9 +1962,9 @@ pub(super) fn sys_kstat(out_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 886 — proc_info(pid, out)：单进程结构化查询（root-only；sysmgr 服务
+// 889 — proc_info(pid, out)：单进程结构化查询（root-only；sysmgr 服务
 // /proc/<pid> 用）。184B：name[32] state u8 pad3 ppid/pgid/sid/tty/
-// threads/prio u32×5 cwd[128]（NUL 结尾）。
+// threads/prio u32×5 cwd[124]（cwd 起点 60，NUL 结尾）。
 // -----------------------------------------------------------------------
 pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
     if !crate::security::current().is_root() {
@@ -1949,7 +1979,9 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
             return ENOENT;
         };
         let mut rec = [0u8; 184];
-        let n = (p.name_len as usize).min(32);
+        // 存量修复:p.name 是 [u8; PROC_NAME_LEN](16B)——此前按 32 截断,
+        // 一旦 name_len > 16 就会越界 panic。
+        let n = (p.name_len as usize).min(process::PROC_NAME_LEN);
         rec[..n].copy_from_slice(&p.name[..n]);
         rec[32] = match p.state {
             process::ProcState::Running | process::ProcState::Sleeping => {
@@ -1965,11 +1997,19 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
         rec[44..48].copy_from_slice(&p.sid.to_le_bytes());
         rec[48..52].copy_from_slice(&p.tty.to_le_bytes());
         rec[52..56].copy_from_slice(&(p.thread_count() as u32).to_le_bytes());
-        let prio = p.threads.iter().find(|t| t.tid == p.pid).map(|t| t.priority).unwrap_or(0);
+        // 存量修复:此前用 t.tid == p.pid 找线程——Thread::tid 是线程**槽位号**
+        // (与 pid 无关),永远匹配不上,prio 恒为 0。改取主线程槽(0)的优先级。
+        let prio = p.threads.first().map(|t| t.priority).unwrap_or(0);
         rec[56..60].copy_from_slice(&prio.to_le_bytes());
         let cwd = p.cwd.as_str();
-        let cn = cwd.len().min(127);
+        // 存量修复:cwd 字段只有 rec[60..184) = 124 字节——此前按 127 截断,
+        // 越界 slice 直接 panic(内核 abort)。
+        let cn = cwd.len().min(124);
         rec[60..60 + cn].copy_from_slice(&cwd.as_bytes()[..cn]);
+        if cn == 124 {
+            // 字段被填满:末字节改写为 NUL,保持 abi 约定的「NUL 结尾路径」。
+            rec[60 + cn - 1] = 0;
+        }
         rec
     };
     if copy_to_user(out_ptr, &rec).is_err() {
@@ -1979,7 +2019,7 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 887 — proc_env(pid, out, out_len)：单进程环境块拷贝（root-only）。
+// 890 — proc_env(pid, out, out_len)：单进程环境块拷贝（root-only）。
 // -----------------------------------------------------------------------
 pub(super) fn sys_proc_env(pid: u32, out_ptr: u64, out_len: u32) -> i32 {
     if !crate::security::current().is_root() {

@@ -13,6 +13,7 @@
 use crate::filesystem::FsError;
 use crate::sync::SpinLock;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -187,7 +188,8 @@ type FatFsInstance = fatfs::FileSystem<FatIo, RtcTimeProvider, fatfs::LossyOemCp
 
 struct FatVolume {
     disk: usize,
-    fs: SpinLock<Option<FatFsInstance>>,
+    /// Arc:注册表锁外仍需持有实例锁做 I/O(注册表元素会被增删,不能借引用)。
+    fs: Arc<SpinLock<Option<FatFsInstance>>>,
 }
 
 static FAT_VOLUMES: SpinLock<Vec<FatVolume>> = SpinLock::new(Vec::new());
@@ -216,7 +218,7 @@ pub fn volume_open(disk: usize) -> Result<(), FsError> {
     if reg.iter().any(|v| v.disk == disk) {
         return Err(FsError::InvalidArg);
     }
-    reg.push(FatVolume { disk, fs: SpinLock::new(Some(fs)) });
+    reg.push(FatVolume { disk, fs: Arc::new(SpinLock::new(Some(fs))) });
     Ok(())
 }
 
@@ -234,13 +236,19 @@ pub fn volume_bytes(disk: usize) -> u64 {
 }
 
 /// 按盘号访问 FAT 实例。
+/// 锁纪律:注册表锁**只在查表时**持有(Arc 克隆后立即释放),I/O 期间
+/// 只持该卷自己的实例锁。注册表锁是关中断自旋锁,跨磁盘 I/O 会让
+/// 全系统(IRQ/tick)停摆。
 fn with_fat_fs<R>(
     disk: usize,
     f: impl FnOnce(&mut FatFsInstance) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let reg = FAT_VOLUMES.lock();
-    let entry = reg.iter().find(|v| v.disk == disk).ok_or(FsError::Io)?;
-    let mut guard = entry.fs.lock();
+    let fs_arc = {
+        let reg = FAT_VOLUMES.lock();
+        let entry = reg.iter().find(|v| v.disk == disk).ok_or(FsError::Io)?;
+        entry.fs.clone()
+    };
+    let mut guard = fs_arc.lock();
     let fs = guard.as_mut().ok_or(FsError::Io)?;
     f(fs)
 }
@@ -347,15 +355,45 @@ pub fn append(disk: usize, rel: &str, data: &[u8]) -> Result<usize, FsError> {
     })
 }
 
-pub fn truncate(disk: usize, rel: &str, _len: u64) -> Result<(), FsError> {
+/// 单文件长度上限(字节):ftruncate 的长度是用户可控的,不得据此
+/// 在内核堆上分配任意大的缓冲。
+pub const MAX_FILE_LEN: u64 = 1024 * 1024 * 1024;
+
+/// truncate:把文件截到 len(POSIX ftruncate 语义)。
+/// fatfs 的 File::truncate() 截到**当前游标**,因此收缩前必须先 seek;
+/// 增长(fatfs 不支持直接扩长)改为从 EOF 起分块补 0。
+pub fn truncate(disk: usize, rel: &str, len: u64) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
+    if len > MAX_FILE_LEN {
+        return Err(FsError::InvalidArg);
+    }
     with_fat_fs(disk, |fs| {
         let mut file = fs.root_dir().open_file(rel).map_err(fs_err)?;
-        file.truncate().map_err(fs_err)
+        let size = file.seek(fatfs::SeekFrom::End(0)).map_err(fs_err)?;
+        if len <= size {
+            // 收缩:seek 到目标长度(fatfs 的 seek 不会越过 EOF,len<=size 安全)
+            file.seek(fatfs::SeekFrom::Start(len)).map_err(fs_err)?;
+            file.truncate().map_err(fs_err)
+        } else {
+            // 增长:从 EOF 起分块写 0(固定大小缓冲,绝不按 len 分配)
+            file.seek(fatfs::SeekFrom::End(0)).map_err(fs_err)?;
+            let mut chunk = [0u8; 4096];
+            let mut pos = size;
+            while pos < len {
+                let n = chunk.len().min((len - pos) as usize);
+                let written = fatfs::Write::write(&mut file, &chunk[..n]).map_err(fs_err)?;
+                if written == 0 {
+                    return Err(FsError::Io);
+                }
+                pos += written as u64;
+            }
+            Ok(())
+        }
     })
 }
 
-pub fn create(disk: usize, rel: &str) -> Result<(), FsError> {
+/// 创建文件。FAT 无权限位:_mode 被忽略(权限由 VFS 层合成)。
+pub fn create(disk: usize, rel: &str, _mode: u32) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
     with_fat_fs(disk, |fs| {
         fs.root_dir().create_file(rel).map_err(fs_err)?;
@@ -396,16 +434,20 @@ pub fn exists(disk: usize, rel: &str) -> bool {
 }
 
 /// readdir:非 typed(每项 name+\n)与 typed(dtype 字节+name+\n)。
+/// 返回 (写入字节数, **本次实际写出的条目数**)。跳过的条目数必须与
+/// 写出的条目数分开统计:调用方把返回值当增量推进 start,若把跳过的
+/// 也算进增量,后续条目会被永久跳过。
 pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
     let rel = rel.trim_start_matches('/');
     let mut written = 0usize;
     let mut emitted = 0usize;
+    let mut skipped = 0usize;
     let _ = with_fat_fs(disk, |fs| {
         let dir = fs.root_dir().open_dir(rel).map_err(fs_err)?;
         for r in dir.iter() {
             let entry = r.map_err(fs_err)?;
-            if emitted < start {
-                emitted += 1;
+            if skipped < start {
+                skipped += 1;
                 continue;
             }
             let name = entry.file_name();
@@ -432,9 +474,12 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
 /// 卷标(FAT 原生)——挂载命名优先级高于默认 diskN。
 /// (2026-10-21 精简:零引用的死代码 no_op/not_supported 已删。)
 pub fn volume_label(disk: usize) -> Option<String> {
-    let reg = FAT_VOLUMES.lock();
-    let entry = reg.iter().find(|v| v.disk == disk)?;
-    let mut guard = entry.fs.lock();
+    let fs_arc = {
+        let reg = FAT_VOLUMES.lock();
+        let entry = reg.iter().find(|v| v.disk == disk)?;
+        entry.fs.clone()
+    };
+    let mut guard = fs_arc.lock();
     let fs = guard.as_mut()?;
     let label = fs.volume_label();
     let trimmed = alloc::string::String::from(label.trim());

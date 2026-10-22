@@ -32,7 +32,7 @@ fn in_group(p: &process::Process, gid: u32) -> bool {
 pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
     let me = sched::current_pid();
     let target_pid = if pid == 0 { me } else { pid };
-    let (target_exists, target_sid, is_session_leader, my_sid) = {
+    let (target_exists, target_sid, is_session_leader, my_sid, target_ppid) = {
     // 可读阶段：收集校验所需属性（避免表上可变/不可变借用冲突）。
         let procs = process::table_locked();
         let target = match procs.iter().find(|p| p.pid == target_pid && p.is_alive()) {
@@ -49,15 +49,21 @@ pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
         } else {
             sid
         };
-        (true, sid, target.pid == sid, my_sid)
+        (true, sid, target.pid == sid, my_sid, target.ppid)
     };
     if is_session_leader {
     // 会话首进程保留组长身份（POSIX：会话首进程不可成为新组成员）。
         return EPERM;
     }
-    if target_pid != me && my_sid != target_sid {
-    // 跨进程调用保留同会话约束（本轮不实现父对子 setpgid 的校验）。
-        return EPERM;
+    if target_pid != me {
+        // 存量修复(权限):此前只校验同会话——同会话的**任意**进程都能被
+        // 别的进程 regroup。POSIX:setpgid 只能作用于调用者自身或其子进程。
+        if target_ppid != me {
+            return EPERM;
+        }
+        if my_sid != target_sid {
+            return EPERM;
+        }
     }
     let new_group = if pgid == 0 { target_pid } else { pgid };
     if new_group != target_pid {

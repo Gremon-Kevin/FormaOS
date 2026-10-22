@@ -104,7 +104,7 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
 
 pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 /// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let tid = sched::current_tid();
     let pid = sched::current_pid();
     {
@@ -148,7 +148,7 @@ pub(super) fn sys_timerfd_create(clock_id: u32, flags: u32) -> i32 {
         Ok(i) => i,
         Err(e) => return e,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let userfd = match alloc_fd(slot) {
         Some(f) => f,
         None => {
@@ -169,7 +169,7 @@ pub(super) fn sys_timerfd_create(clock_id: u32, flags: u32) -> i32 {
 
 pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u64) -> i32 {
 /// timerfd_settime(fd, flags, new_ptr, old_ptr)：arm/disarm??/// flags ??0 = TFD_TIMER_ABSTIME（绝对单调截止点） ?
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     let process::CapObject::TimerFd(idx) = entry.object else {
         return if entry.is_free() { EBADF } else { EINVAL };
@@ -218,7 +218,7 @@ pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u6
 
 pub(super) fn sys_timerfd_gettime(fd: u32, curr_ptr: u64) -> i32 {
 /// timerfd_gettime(fd, curr_ptr)：返 ?{it_interval, it_value(剩余纳秒)}??
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     let process::CapObject::TimerFd(idx) = entry.object else {
         return if entry.is_free() { EBADF } else { EINVAL };

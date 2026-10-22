@@ -173,7 +173,7 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
     }
 }
 
-/// SYS_DSM_KBD_ATTACH(358)：把内核键盘 scancode 共享通道（1 页）
+/// SYS_DSM_ATTACH(808)：把内核键盘 scancode 共享通道（1 页）
 /// 映射进当前进程地址空间（只读）。返回用户虚拟地址；失败返回负 errno。
 ///
 /// 机制：分配匿名共享对象 id，把内核保留帧预登记进全局共享帧缓存；
@@ -229,7 +229,7 @@ pub(super) fn sys_dsm_shm_attach(shm: u64) -> i64 {
     ENOMEM as i64
 }
 
-/// SYS_DSM_SHM_CREATE(358)：用户态驱动/服务创建共享对象。
+/// SYS_DSM_SHM_CREATE(807)：用户态驱动/服务创建共享对象。
 /// `name_ptr` 指向 NUL 结尾名字（≤23 字节），`pages` 为页数。
 /// 分配 pages 个连续帧并登记到全局匿名共享表；返回共享对象 id。
 pub(super) fn sys_dsm_shm_create(name_ptr: u64, pages: u64) -> i64 {
@@ -270,7 +270,7 @@ pub(super) fn sys_dsm_shm_create(name_ptr: u64, pages: u64) -> i64 {
     shm as i64
 }
 
-/// SYS_DSM_SHM_LOOKUP(360)：按名字查共享对象 id。未找到返回 ENOENT。
+/// SYS_DSM_SHM_LOOKUP(809)：按名字查共享对象 id。未找到返回 ENOENT。
 pub(super) fn sys_dsm_shm_lookup(name_ptr: u64) -> i64 {
     let mut name = [0u8; 24];
     let n = match copy_user_str(name_ptr, &mut name) {
@@ -283,13 +283,14 @@ pub(super) fn sys_dsm_shm_lookup(name_ptr: u64) -> i64 {
     }
 }
 
-/// SYS_SVC_REGISTER(361)：服务进程把 /dev、/sys 转发通道的共享对象句柄
+/// SYS_SVC_REGISTER(810)：服务进程把 /dev、/sys 转发通道的共享对象句柄
 /// 显式上报给内核。内核存入固定槽位（不按名字查找），供 service_fs 转发。
 pub(super) fn sys_svc_register(which: u64, shm: u64) -> i64 {
     // 存量修复(安全):此调用此前无任何权限校验——任意用户进程可把
     // /dev、/sys 的内核 rpc 通道换成自己的共享对象,读全部设备请求、
     // 伪造设备响应。仅 root(devmgr/sysmgr)可注册。
-    let creds = crate::process::table_locked()[current_proc_slot()].creds;
+    let Some(cur_slot) = current_proc_slot() else { return ESRCH as i64; };
+    let creds = crate::process::table_locked()[cur_slot].creds;
     if !creds.is_root() {
         return EPERM as i64;
     }
@@ -307,7 +308,7 @@ pub(super) fn sys_svc_register(which: u64, shm: u64) -> i64 {
     }
 }
 
-/// SYS_SVC_QUERY(362)：服务进程查询转发通道句柄（0 = 未注册）。
+/// SYS_SVC_QUERY(811)：服务进程查询转发通道句柄（0 = 未注册）。
 pub(super) fn sys_svc_query(which: u64) -> i64 {
     crate::service_fs::channel_handle(which as usize) as i64
 }
@@ -403,8 +404,10 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         let map_pages = ((map_bytes + pmm::PAGE_SIZE as u64 - 1) / pmm::PAGE_SIZE as u64) as usize;
         let backend = crate::fs_driver::FsBackend::for_path(path);
         // 优先用 fd 表缓存的 node id（open 时解析，免二次 resolve；也解耦具体 FS）。
+        // 存量修复(安全):此处必须用**已解析的全局 fd**(vfd)——fd_node_id 索引
+        // 的是全局 FDS 表,传用户 fd 会取到另一个(别的进程)全局 fd 的 node id。
         let node = {
-            let cached = crate::vfs::fd_node_id(fd as usize);
+            let cached = crate::vfs::fd_node_id(vfd);
             if cached != 0 {
                 cached
             } else {
@@ -1009,7 +1012,7 @@ pub(super) fn sys_getenv(key_ptr: u64, out_ptr: u64, out_len: u32) -> i32 {
     if check_user_ptr(out_ptr, out_len as u64).is_err() {
         return EFAULT;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut tmp = [0u8; process::ENV_BYTES];
     let n = {
         let procs = process::table_locked();
@@ -1059,7 +1062,7 @@ pub(super) fn sys_setenv(key_ptr: u64, val_ptr: u64) -> i32 {
     if klen == 0 {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     if procs[slot].env_set(&kbuf[..klen], &vbuf[..vlen]) {
         0
@@ -1077,7 +1080,7 @@ pub(super) fn sys_unsetenv(key_ptr: u64) -> i32 {
     if klen == 0 {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     procs[slot].env_unset(&kbuf[..klen]);
     0

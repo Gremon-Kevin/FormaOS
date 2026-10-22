@@ -19,14 +19,16 @@ pub struct FormaDisk {
 
 impl FormaDisk {
     /// 根卷:初始化块缓存层(总块数 = 分区大小 - 快照日志区)。
-    pub fn new() -> Self {
+    /// 失败(日志区未划出等)→ Err:调用方必须拒绝挂载,不能带着半初始化的
+    /// 块缓存继续跑(写穿会越过日志区 = 静默损坏)。
+    pub fn new() -> Result<Self, syscall::error::Error> {
         let part_bytes = crate::blkcache::k_root_disk_sectors()
             .saturating_sub(crate::blkcache::k_root_partition_lba())
             * 512;
         let total = part_bytes.saturating_sub(SNAP_LOG_BYTES) / 4096;
         let log_blocks = SNAP_LOG_BYTES / 4096;
-        crate::blkcache::init(total, log_blocks);
-        Self { vol: 0 }
+        crate::blkcache::init(total, log_blocks).map_err(|_| Error::new(EIO))?;
+        Ok(Self { vol: 0 })
     }
 
     /// 数据卷(整盘,无快照)。

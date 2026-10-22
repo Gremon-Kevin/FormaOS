@@ -86,7 +86,9 @@ pub trait FileSystem {
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError>;
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError>;
 
-    fn create(&self, path: &str) -> Result<(), FsError>;
+    /// 创建普通文件。mode = 权限位(已由 VFS 层应用 umask);
+    /// 不带权限位的 FS(FAT 族)可忽略。
+    fn create(&self, path: &str, mode: u32) -> Result<(), FsError>;
     fn unlink(&self, path: &str) -> Result<(), FsError>;
     fn mkdir(&self, path: &str) -> Result<(), FsError>;
     fn rmdir(&self, path: &str) -> Result<(), FsError>;
@@ -143,15 +145,24 @@ pub trait FileSystem {
     /// Like `readdir`, but prefixes each record with its POSIX `d_type`.
     /// The default keeps older filesystems compatible and reports unknown.
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        let mut raw = [0u8; 1024];
-        let (written, emitted) = self.readdir(path, start, &mut raw[..out.len().min(1024)]);
+        if out.is_empty() {
+            return (0, 0);
+        }
+        // 原始缓冲按 out.len() 分配(此前固定 1024 字节:out 更大时
+        // 目录尾部条目被截掉;out 更小时浪费)。
+        let mut raw = alloc::vec![0u8; out.len()];
+        let (written, emitted) = self.readdir(path, start, &mut raw[..]);
         let mut src = 0usize;
         let mut dst = 0usize;
         let mut converted = 0usize;
         while src < written {
-            let end = raw[src..written].iter().position(|&b| b == b'\n')
-                .map(|i| src + i).unwrap_or(written);
-            let name_len = end.saturating_sub(src);
+            // 只处理完整的 '\n' 结尾记录(尾部残缺记录丢弃,绝不输出
+            // 半截文件名)。
+            let Some(rel) = raw[src..written].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let end = src + rel;
+            let name_len = end - src;
             if dst + name_len + 2 > out.len() { break; }
             out[dst] = 0;
             dst += 1;
@@ -159,7 +170,7 @@ pub trait FileSystem {
             dst += name_len;
             out[dst] = b'\n';
             dst += 1;
-            src = end.saturating_add(1);
+            src = end + 1;
             converted += 1;
         }
         (dst, emitted.min(converted))

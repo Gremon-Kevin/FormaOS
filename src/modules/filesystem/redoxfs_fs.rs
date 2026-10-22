@@ -6,6 +6,7 @@ use crate::filesystem::{FileSystem as VfsFileSystem, FsError};
 use crate::inode::{Inode as VfsInode, InodeKind};
 use crate::redoxfs_disk::FormaDisk;
 use crate::sync::SpinLock;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use redoxfs::{Disk, FileSystem as RedoxFileSystem, Node, TreeData, TreePtr};
@@ -22,6 +23,9 @@ static REDOX: SpinLock<Option<RedoxFileSystem<FormaDisk>>> = SpinLock::new(None)
 const FILE_CACHE_PAGE: usize = 4096;
 const FILE_CACHE_ENTRIES: usize = 512;
 const FILE_CACHE_PATH: usize = 128;
+/// 单文件长度上限(字节):ftruncate 的长度是用户可控的,不得据此在
+/// 内核堆上分配任意大的缓冲,也不该让一次 ftruncate 把整卷写满。
+pub const MAX_FILE_LEN: u64 = 1024 * 1024 * 1024;
 /// Window for batched read-ahead: one redoxfs transaction fills 32 page slots
 /// (one record), because every tx deep-clones the allocator (~10 ms in QEMU).
 const FILE_CACHE_WIN: usize = 128 * 1024;
@@ -234,7 +238,14 @@ fn parent_and_name(path: &str) -> Option<(&str, &str)> {
     Some((if split == 0 { "/" } else { &trimmed[..split] }, name))
 }
 
-fn normalize_path<'a>(path: &str, buf: &'a mut [u8; crate::vfs::MAX_PATH]) -> &'a str {
+/// 路径规范化(消解 "."/".."、拼成绝对路径)。
+/// **超长必须报错,不得静默截断**:截断后的路径会指向另一个文件
+/// (或根本不存在),调用方会以为操作成功。
+fn normalize_path<'a>(
+    path: &str,
+    buf: &'a mut [u8; crate::vfs::MAX_PATH],
+) -> Result<&'a str, FsError> {
+    let max = crate::vfs::MAX_PATH;
     let mut len = 1usize;
     buf[0] = b'/';
     for part in path.split('/') {
@@ -251,21 +262,20 @@ fn normalize_path<'a>(path: &str, buf: &'a mut [u8; crate::vfs::MAX_PATH]) -> &'
             }
             continue;
         }
-        if len > 1 {
-            if len < crate::vfs::MAX_PATH {
-                buf[len] = b'/';
-                len += 1;
-            }
-        }
         let bytes = part.as_bytes();
-        let copy = bytes.len().min(crate::vfs::MAX_PATH - len);
-        buf[len..len + copy].copy_from_slice(&bytes[..copy]);
-        len += copy;
-        if len >= crate::vfs::MAX_PATH {
-            break;
+        // 需要 len + 分隔符 + bytes.len() <= max(超出即 ENAMETOOLONG)
+        let sep = usize::from(len > 1);
+        if len + sep + bytes.len() > max {
+            return Err(FsError::NameTooLong);
         }
+        if len > 1 {
+            buf[len] = b'/';
+            len += 1;
+        }
+        buf[len..len + bytes.len()].copy_from_slice(bytes);
+        len += bytes.len();
     }
-    core::str::from_utf8(&buf[..len]).unwrap_or("/")
+    core::str::from_utf8(&buf[..len]).map_err(|_| FsError::InvalidArg)
 }
 
 fn resolve_once(
@@ -289,7 +299,9 @@ fn resolve(tx: &mut redoxfs::Transaction<'_, FormaDisk>, path: &str) -> SysResul
     // Use two stack buffers and ping-pong between them to avoid heap allocation.
     let mut bufs = [[0u8; crate::vfs::MAX_PATH]; 2];
     let mut which = 0usize;
-    let current_len_init = normalize_path(path, &mut bufs[which]).len();
+    let current_len_init = normalize_path(path, &mut bufs[which])
+        .map_err(sys_error)?
+        .len();
     let mut current_len = current_len_init;
     for _ in 0..16 {
         let current_str =
@@ -311,7 +323,7 @@ fn resolve(tx: &mut redoxfs::Transaction<'_, FormaDisk>, path: &str) -> SysResul
             core::str::from_utf8(&target_buf[..size]).map_err(|_| sys_error(FsError::InvalidArg))?;
         let next = which ^ 1;
         if target.starts_with('/') {
-            let s = normalize_path(target, &mut bufs[next]);
+            let s = normalize_path(target, &mut bufs[next]).map_err(sys_error)?;
             current_len = s.len();
         } else {
             // relative symlink: join with parent of current
@@ -333,7 +345,7 @@ fn resolve(tx: &mut redoxfs::Transaction<'_, FormaDisk>, path: &str) -> SysResul
             jlen += copy;
             let joined =
                 core::str::from_utf8(&join_buf[..jlen]).map_err(|_| sys_error(FsError::Io))?;
-            let s = normalize_path(joined, &mut bufs[next]);
+            let s = normalize_path(joined, &mut bufs[next]).map_err(sys_error)?;
             current_len = s.len();
         }
         which = next;
@@ -668,7 +680,7 @@ fn read_at_node_cached(node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, 
 }
 
 pub fn mount() -> Result<(), FsError> {
-    let disk = FormaDisk::new();
+    let disk = FormaDisk::new().map_err(fs_error)?;
     crate::idt::serial_line("[MOUNT] blkcache inited");
     // header 扫描限定卷首(block_opt=Some(0)):卷格式化�?header ring 就写�?    // 卷块 0..32,无界扫描会越界读盘尾(每次�?5s AHCI 超时,探测未格式化�?    // 时近乎挂�?�?
     let fs = match RedoxFileSystem::open(disk, None, Some(0), true) {
@@ -701,7 +713,8 @@ pub fn mounted() -> bool {
 /// 每数据卷一个 redoxfs 实例(与 ROOT 平行的登记表)。
 struct VolumeFs {
     disk: usize,
-    fs: SpinLock<Option<RedoxFileSystem<FormaDisk>>>,
+    /// Arc:注册表锁外仍需持有实例锁做 I/O(注册表元素会被增删,不能借引用)。
+    fs: Arc<SpinLock<Option<RedoxFileSystem<FormaDisk>>>>,
 }
 
 static VOLUME_FS: SpinLock<Vec<VolumeFs>> = SpinLock::new(Vec::new());
@@ -721,7 +734,7 @@ pub fn volume_open(disk: usize) -> Result<(), FsError> {
     if reg.iter().any(|v| v.disk == disk) {
         return Err(FsError::InvalidArg);
     }
-    reg.push(VolumeFs { disk, fs: SpinLock::new(Some(fs)) });
+    reg.push(VolumeFs { disk, fs: Arc::new(SpinLock::new(Some(fs))) });
     Ok(())
 }
 
@@ -738,9 +751,14 @@ pub fn with_volume_fs<R>(
     disk: usize,
     f: impl FnOnce(&mut RedoxFileSystem<FormaDisk>, &str) -> Result<R, FsError>,
 ) -> Result<R, FsError> {
-    let reg = VOLUME_FS.lock();
-    let entry = reg.iter().find(|v| v.disk == disk).ok_or(FsError::Io)?;
-    let mut guard = entry.fs.lock();
+    // 锁纪律:注册表锁只在查表时持有(Arc 克隆后立即释放),I/O 期间只持
+    // 该卷自己的实例锁。注册表锁是关中断自旋锁,跨磁盘 I/O = 全系统停摆。
+    let fs_arc = {
+        let reg = VOLUME_FS.lock();
+        let entry = reg.iter().find(|v| v.disk == disk).ok_or(FsError::Io)?;
+        entry.fs.clone()
+    };
+    let mut guard = fs_arc.lock();
     let fs = guard.as_mut().ok_or(FsError::Io)?;
     f(fs, "")
 }
@@ -824,6 +842,48 @@ pub fn vol_rel(path: &str) -> &str {
 }
 
 pub struct RedoxFs;
+
+/// 分配日志里**最高已分配块**的下一块(= 收缩水位线)。
+/// 收缩到该位置以下会截断已分配块:数据仍在盘上,但分配器不再知道
+/// 它被占用 → 同一块被再次分配 → 数据损坏。
+fn highest_allocated_end(fs: &mut RedoxFileSystem<FormaDisk>) -> Result<u64, FsError> {
+    let mut max_end = 0u64;
+    fs.tx(|tx| {
+        let mut alloc_ptr = tx.header.alloc;
+        while !alloc_ptr.is_null() {
+            let alloc = tx.read_block(alloc_ptr)?;
+            alloc_ptr = alloc.data().prev;
+            for entry in alloc.data().entries.iter() {
+                let count = entry.count();
+                if count < 0 {
+                    // 已分配:覆盖 [index, index + |count|)
+                    let end = entry.index() + (-count) as u64;
+                    if end > max_end {
+                        max_end = end;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .map_err(fs_error)?;
+    Ok(max_end)
+}
+
+/// 块索引是否已在分配器的空闲表里(空闲 = 可被分配)。
+/// 已在空闲表里的块**不得**再 deallocate:同一块会出现在两处空闲
+/// 表 → 双重分配。
+fn allocator_block_free(alloc: &redoxfs::Allocator, index: u64) -> bool {
+    for (level, set) in alloc.levels().iter().enumerate() {
+        let size = 1u64 << level;
+        for &start in set.iter() {
+            if start <= index && index < start.saturating_add(size) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// 单次路径解析(lookup 的实�?便于计时包装)�?/// 未走缓存的解�?�?lookup 主体 + 慢解析遥�?�?
 fn lookup_uncached(fs: &RedoxFs, path: &str) -> Result<VfsInode, FsError> {
@@ -922,12 +982,17 @@ impl VfsFileSystem for RedoxFs {
 
 
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        bump_fs_gen();
+        // 世代递增挪到写落盘**之后**(见函数末尾):提前递增会让 inode
+        // 缓存把旧 inode 存到新世代下(缓存命中陈旧元数据)。
         // FAT 数据卷分�?
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
-            return crate::datafs::write_at(disk, crate::volumes::vol_rel(path), offset, data);
+            let r = crate::datafs::write_at(disk, crate::volumes::vol_rel(path), offset, data);
+            if r.is_ok() {
+                bump_fs_gen();
+            }
+            return r;
         }
-        with_fs_at(path, |fs, rel| {
+        let written = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 if node.data().is_dir() {
@@ -939,16 +1004,22 @@ impl VfsFileSystem for RedoxFs {
                 tx.write_node(node.ptr(), offset, data, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
-        })
+        })?;
+        bump_fs_gen();
+        Ok(written)
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
-        bump_fs_gen();
+        // 世代递增挪到写落盘之后(同 write_at)。
         // FAT 数据卷分�?
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
-            return crate::datafs::append(disk, crate::volumes::vol_rel(path), data);
+            let r = crate::datafs::append(disk, crate::volumes::vol_rel(path), data);
+            if r.is_ok() {
+                bump_fs_gen();
+            }
+            return r;
         }
-        with_fs_at(path, |fs, rel| {
+        let r = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 invalidate_file_cache_node(node.id() as u64);
@@ -957,25 +1028,27 @@ impl VfsFileSystem for RedoxFs {
                 tx.write_node(node.ptr(), size, data, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
-        })
+        })?;
+        bump_fs_gen();
+        Ok(r)
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
-        bump_fs_gen();
+        // 长度上限:len 是用户可控的,不得据此分配任意大的内核缓冲,
+        // 也不该让一次 ftruncate 把整卷写满。
+        if len > MAX_FILE_LEN {
+            return Err(FsError::InvalidArg);
+        }
+        // 世代递增挪到截断落盘之后(同 write_at)。
         // FAT 数据卷分�?截断�?0 后由上层写回;POSIX ftruncate 语义�?        // 调用方保证——FAT 仅支持全量截�?部分截断按全量处理后再写�?
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
             let rel = crate::volumes::vol_rel(path);
-            if len == 0 {
-                return crate::datafs::truncate(disk, rel, len);
-            }
-            // 部分截断:读旧数据→截断→写回
-            let mut data = alloc::vec![0u8; len as usize];
-            let _ = crate::datafs::read_at(disk, rel, 0, &mut data);
-            crate::datafs::truncate(disk, rel, 0)?;
-            let _ = crate::datafs::write_at(disk, rel, 0, &data);
-            return Ok(());
+            // FAT 族 truncate 按目标长度截断(fat32:fatfs seek+truncate;
+            // exFAT:自研 truncate 分配/释放簇链并补零新增区间)。
+            // **绝不按用户长度分配缓冲**(旧实现 vec![0u8; len] → OOM abort)。
+            return crate::datafs::truncate(disk, rel, len);
         }
-        with_fs_at(path, |fs, rel| {
+        let r = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 invalidate_file_cache_node(node.id() as u64);
@@ -983,25 +1056,32 @@ impl VfsFileSystem for RedoxFs {
                 tx.truncate_node(node.ptr(), len, crate::time::realtime_secs(), 0)
             })
             .map_err(fs_error)
-        })
+        });
+        if r.is_ok() {
+            bump_fs_gen();
+        }
+        r
     }
 
-    fn create(&self, path: &str) -> Result<(), FsError> {
+    fn create(&self, path: &str, mode: u32) -> Result<(), FsError> {
         bump_node_gen();
         bump_fs_gen();
         // FAT 数据卷分�?
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
-            return crate::datafs::create(disk, crate::volumes::vol_rel(path));
+            return crate::datafs::create(disk, crate::volumes::vol_rel(path), mode);
         }
         let rel = vol_rel(path);
         let (parent, name) = parent_and_name(rel).ok_or(FsError::InvalidArg)?;
         // Stamp ctime/mtime with the RTC-derived wall clock; passing 0 left
         // every runtime-created file at the Unix epoch ("Jan 1 1970" in ls).
         let now = crate::time::realtime_secs();
+        // mode 由 VFS 层传入(已应用 umask):此前硬编码 0o644,
+        // O_CREAT 的 mode 参数被完全忽略。
+        let node_mode = Node::MODE_FILE | ((mode & 0o7777) as u16 & Node::MODE_PERM);
         with_fs_at(path, |fs, _rel| {
             fs.tx(|tx| {
                 let parent = resolve(tx, parent)?;
-                tx.create_node(parent.ptr(), name, Node::MODE_FILE | 0o644, now, 0)
+                tx.create_node(parent.ptr(), name, node_mode, now, 0)
                     .map(|_| ())
             })
             .map_err(fs_error)
@@ -1139,18 +1219,29 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn resize(&self, new_size: u64) -> Result<(), FsError> {
-        bump_fs_gen();
         use redoxfs::{BlockAddr, BlockMeta};
         let mut guard = REDOX.lock();
         let fs = guard.as_mut().ok_or(FsError::Io)?;
 
-        let disk_size = fs.disk.size();
+        let disk_size = fs.disk.size().map_err(fs_error)?;
         let old_size = fs.header.size();
         let old_blocks = old_size / redoxfs::BLOCK_SIZE;
         let new_blocks = new_size / redoxfs::BLOCK_SIZE;
 
         if new_blocks == old_blocks {
             return Ok(());
+        }
+        // 不得把卷撑到超过物理盘容量
+        if new_size > disk_size {
+            return Err(FsError::InvalidArg);
+        }
+
+        // 收缩水位线:分配日志里**最高已分配块**的下一块。收缩到该
+        // 位置以下会截断已分配块(数据仍在盘上但分配器不再知道它被
+        // 占用 → 同一块被再次分配 → 数据损坏)。
+        let min_size = highest_allocated_end(fs)? * redoxfs::BLOCK_SIZE;
+        if new_size < min_size {
+            return Err(FsError::InvalidArg);
         }
 
         let (start, end, shrink) = if new_blocks < old_blocks {
@@ -1159,22 +1250,41 @@ impl VfsFileSystem for RedoxFs {
             (old_blocks, new_blocks, false)
         };
 
+        // 分配器改动:失败必须回滚(半改的分配器会把越界块发出去)。
+        let saved = fs.allocator().clone();
         unsafe {
             let allocator = fs.allocator_mut();
             for index in start..end {
                 let addr = BlockAddr::new(index, BlockMeta::default());
                 if shrink {
-                    allocator.allocate_exact(addr);
-                } else {
+                    // 收缩:把越界块标记为已用(否则分配器会把它交给新文件)
+                    match allocator.allocate_exact(addr) {
+                        Some(a) if a.index() == index => {}
+                        _ => {
+                            *fs.allocator_mut() = saved;
+                            return Err(FsError::Io);
+                        }
+                    }
+                } else if !allocator_block_free(allocator, index) {
+                    // 增长:新范围此前不可用 → 释放为空闲(已在空闲表里
+                    // 的块不能重复 deallocate:会造成双重空闲)。
                     allocator.deallocate(addr);
                 }
             }
         }
 
         fs.tx(|tx| {
-            tx.header.size = new_blocks.into();
+            // header.size 的单位是**字节**(与 redoxfs 上游 resize.rs 一致;
+            // 此前写的是块数 → 超级块 size 变成块数 → 卷容量读成 1/N)。
+            tx.header.size = new_size.into();
+            // 必须置位:否则 Transaction::sync() 直接返回,超级块永不落盘。
+            tx.header_changed = true;
+            // 强制 squash:把分配器改动写进分配日志并落盘超级块。
+            tx.sync(true)?;
             Ok(())
         }).map_err(fs_error)?;
+        // 世代在元数据真正落盘之后递增
+        bump_fs_gen();
 
         Ok(())
     }

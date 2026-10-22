@@ -67,11 +67,11 @@ pub fn truncate(disk: usize, rel: &str, len: u64) -> Result<(), crate::filesyste
     }
 }
 
-pub fn create(disk: usize, rel: &str) -> Result<(), crate::filesystem::FsError> {
+pub fn create(disk: usize, rel: &str, mode: u32) -> Result<(), crate::filesystem::FsError> {
     if is_exfat(disk) {
-        crate::exfat_fs::create(disk, rel)
+        crate::exfat_fs::create(disk, rel, mode)
     } else {
-        crate::fat32_fs::create(disk, rel)
+        crate::fat32_fs::create(disk, rel, mode)
     }
 }
 

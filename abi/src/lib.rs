@@ -363,7 +363,7 @@ pub const SYS_IF_NAMETOINDEX: u32 = 667;
 pub const SYS_IOQ_SUBMIT: u32 = 908;
 // 909/910 保留（v1 的 Signal 完成/查询已撤销，完成统一走端口 CQE）。
 
-// IoqOpV2 操作类别（40B 布局，见 sys_ioq.rs）。
+// IoqOpV2 操作类别（32B 布局，见 sys_ioq.rs 的 IOQ_OP_SIZE）。
 pub const IOQ_OP_SEND: u32 = 0;
 pub const IOQ_OP_RECV: u32 = 1;
 pub const IOQ_OP_DOORBELL: u32 = 2;

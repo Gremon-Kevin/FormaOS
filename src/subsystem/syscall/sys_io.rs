@@ -96,8 +96,8 @@ pub(super) fn cap_dup(obj: &CapObject) {
     }
 }
 
-/// fd 条目被关闭（dup2 覆盖 / 进程退出）时释放其内核对象。
-fn cap_close(obj: &CapObject) {
+/// fd 条目被关闭（dup2 覆盖 / 进程退出 / cap_close）时释放其内核对象。
+pub(super) fn cap_close(obj: &CapObject) {
     match obj {
         CapObject::None
         | CapObject::Stdin
@@ -164,7 +164,7 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
         }
         None => return ENOSPC,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let rfd = match alloc_fd(slot) {
         Some(f) => f,
         None => {
@@ -213,7 +213,7 @@ pub(super) fn sys_pipe(pipefd_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_dup(oldfd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let src = fd_entry(slot, oldfd as usize);
     if src.is_free() {
         return EBADF;
@@ -233,7 +233,7 @@ pub(super) fn sys_dup(oldfd: u32) -> i32 {
 }
 
 pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let src = fd_entry(slot, oldfd as usize);
     if src.is_free() {
         return EBADF;

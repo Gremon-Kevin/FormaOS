@@ -558,6 +558,19 @@ use crate::filesystem::{FileSystem, FsError};
 use crate::inode::Inode as VfsInode;
 use crate::inode::InodeKind;
 
+/// 合成文件节点的 inode 号:按路径做 FNV-1a 哈希(稳定、可区分)。
+/// 此前所有 procfs 文件都报 ino == 2 → 同一"文件"的多个别名无法
+/// 区分(硬链接检测、缓存键、/proc 里的 inode 表全乱)。
+fn path_ino(path: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in path.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    // 置高位:0 保留给"未知"
+    hash | (1u64 << 63)
+}
+
 /// 零尺寸标记结构体，实现 FileSystem trait（只读）。
 pub struct ProcFs;
 
@@ -589,7 +602,7 @@ impl FileSystem for ProcFs {
         let mut tmp = [0u8; 1024];
         let size = generate(path, &mut tmp) as u64;
         Ok(VfsInode {
-            ino: 2,
+            ino: path_ino(path),
             kind: InodeKind::Virtual,
             size,
             nlink: 1,
@@ -632,7 +645,7 @@ impl FileSystem for ProcFs {
     fn truncate(&self, _path: &str, _len: u64) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
-    fn create(&self, _path: &str) -> Result<(), FsError> {
+    fn create(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
     fn unlink(&self, _path: &str) -> Result<(), FsError> {

@@ -254,7 +254,7 @@ impl FileSystem for ServiceFs {
         }
     }
 
-    fn create(&self, _path: &str) -> Result<(), FsError> {
+    fn create(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
         Err(FsError::ReadOnly)
     }
 
@@ -397,8 +397,8 @@ impl FileSystem for FsBackend {
         self.with_fs(|fs| fs.truncate(path, len))
     }
 
-    fn create(&self, path: &str) -> Result<(), FsError> {
-        self.with_fs(|fs| fs.create(path))
+    fn create(&self, path: &str, mode: u32) -> Result<(), FsError> {
+        self.with_fs(|fs| fs.create(path, mode))
     }
 
     fn unlink(&self, path: &str) -> Result<(), FsError> {
@@ -527,8 +527,9 @@ impl FsBackend {
         FileSystem::truncate(self, abs, len).map_err(Errno::from)
     }
 
-    pub fn create(&self, abs: &str) -> Result<(), Errno> {
-        FileSystem::create(self, abs).map_err(Errno::from)
+    /// 创建文件。mode = 权限位(已应用 umask);不带权限位的 FS 忽略。
+    pub fn create(&self, abs: &str, mode: u32) -> Result<(), Errno> {
+        FileSystem::create(self, abs, mode).map_err(Errno::from)
     }
 
     pub fn unlink(&self, abs: &str) -> Result<(), Errno> {

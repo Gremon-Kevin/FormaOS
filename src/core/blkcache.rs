@@ -23,7 +23,9 @@ const SB_MAGIC: u64 = 0x464F524D_534E5053;
 
 struct Entry {
     /// 宗卷号(0=根卷)。跨卷键隔离,槽位键=(vol, number)。
-    vol: u8,
+    /// 宽度 = u32:卷号在存储注册表里是 usize(可 > 255),截成 u8 会让
+    /// 高编号卷与别的卷撞键(读出别的卷的块)。
+    vol: u32,
     number: u64,
     data: [u8; BLOCK],
     dirty: bool,
@@ -50,8 +52,10 @@ impl BSet {
         (v.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) & self.mask
     }
     fn contains(&self, v: u64) -> bool {
+        // 探测上限 = 槽数:表满时必须停(否则死循环)。
+        let cap = self.keys.len();
         let mut i = self.slot(v);
-        loop {
+        for _ in 0..cap {
             if !self.used[i] {
                 return false;
             }
@@ -60,20 +64,24 @@ impl BSet {
             }
             i = (i + 1) & self.mask;
         }
+        false
     }
-    fn insert(&mut self, v: u64) {
+    /// 插入。表满(探测 cap 次仍未找到空槽)返回 false——绝不无限自旋。
+    fn insert(&mut self, v: u64) -> bool {
+        let cap = self.keys.len();
         let mut i = self.slot(v);
-        loop {
+        for _ in 0..cap {
             if !self.used[i] {
                 self.used[i] = true;
                 self.keys[i] = v;
-                return;
+                return true;
             }
             if self.keys[i] == v {
-                return;
+                return true; // 已存在
             }
             i = (i + 1) & self.mask;
         }
+        false // 表满
     }
     fn clear(&mut self) {
         for u in self.used.iter_mut() {
@@ -109,9 +117,12 @@ impl SnapMap {
     fn saved(&self, i: usize, block: u64) -> bool {
         self.sets.get(i).map(|s| s.contains(block)).unwrap_or(true)
     }
-    fn mark_saved(&mut self, i: usize, block: u64) {
-        if let Some(s) = self.sets.get_mut(i) {
-            s.insert(block);
+    /// 标记块已存快照。集合表满时返回 false(调用方须优雅失败:
+    /// 逐出该快照,不得让该块"绕过快照保护"被改写)。
+    fn mark_saved(&mut self, i: usize, block: u64) -> bool {
+        match self.sets.get_mut(i) {
+            Some(s) => s.insert(block),
+            None => true,
         }
     }
 }
@@ -130,7 +141,6 @@ struct LogState {
 
 struct Cache {
     slots: Vec<Option<Entry>>,
-    dcount: usize,
     dseq: u64,
     active: SnapMap,
     log: LogState,
@@ -139,7 +149,6 @@ struct Cache {
 
 static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
     slots: Vec::new(),
-    dcount: 0,
     dseq: 0,
     active: SnapMap { ids: Vec::new(), sets: Vec::new() },
     log: LogState { start: 0, blocks: 0, cap: 0, write_idx: 0, next_snap_id: 1 },
@@ -239,7 +248,13 @@ fn phys_read(vol: usize, block: u64, buf: &mut [u8]) -> bool {
         Some(StoreKind::Usb) => k_usb_base_lba(backend),
         _ => 0,
     };
-    let lba = block * 8 + base;
+    let lba = match block.checked_mul(8).and_then(|v| v.checked_add(base)) {
+        Some(v) => v,
+        None => {
+            phys_fail_diag(false, block, sectors);
+            return false;
+        }
+    };
     let ok = match kind {
         Some(StoreKind::Root) => {
             if k_nvme_present() {
@@ -276,7 +291,13 @@ fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
         Some(StoreKind::Usb) => k_usb_base_lba(backend),
         _ => 0,
     };
-    let lba = block * 8 + base;
+    let lba = match block.checked_mul(8).and_then(|v| v.checked_add(base)) {
+        Some(v) => v,
+        None => {
+            phys_fail_diag(true, block, sectors);
+            return false;
+        }
+    };
     let ok = match kind {
         Some(StoreKind::Root) => {
             if k_nvme_present() {
@@ -604,7 +625,10 @@ pub fn store_sectors(id: usize) -> u64 {
     }
 }
 
-pub fn init(fs_total_blocks: u64, log_blocks: u64) {
+/// 初始化(挂载时调用一次):total = 分区总 4K 块数,log_blocks = 尾部日志区块数。
+/// log_blocks == 0(日志区未划出)时返回 Err——快照 CoW 无处落盘,
+/// 宁可拒绝挂载也不能让快照日志与数据区重叠。
+pub fn init(fs_total_blocks: u64, log_blocks: u64) -> Result<(), ()> {
     // 注册表:0 号固定根卷;AHCI 数据盘按枚举序随后。USB 盘由 xHCI
     // 枚举(configure_msc)动态登记。
     if STORE.lock().is_empty() {
@@ -626,6 +650,11 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
     }
     let _g = io_gate();
     let mut c = CACHE.lock();
+    if log_blocks == 0 {
+        // 日志区未划出:无法做快照 CoW。拒绝初始化(调用方挂载失败),
+        // 绝不让 write_idx 落到日志区之外(写穿数据区 = 静默损坏)。
+        return Err(());
+    }
     if c.slots.is_empty() {
         c.slots.resize_with(CACHE_BLOCKS, || None);
     }
@@ -633,7 +662,9 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
     c.log = LogState {
         start: fs_total_blocks,
         blocks: log_blocks,
-        cap: (log_blocks - 1) / 2,
+        // 每条记录占 2 块(头+数据),超级块占 1 块。saturating_sub 防
+        // log_blocks == 0 时的下溢(已在上面拒绝,但此处仍需自洽)。
+        cap: log_blocks.saturating_sub(1) / 2,
         write_idx: 0,
         next_snap_id: 1,
     };
@@ -647,7 +678,9 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
     {
         let wi = u64::from_le_bytes(sb[8..16].try_into().unwrap());
         let nid = u64::from_le_bytes(sb[24..32].try_into().unwrap());
-        if wi <= c.log.cap {
+        // write_idx 必须落在有效记录区间 [0, cap):== cap 表示"下一条记录
+        // 已越出日志区",不是合法记录数(恢复它会让下一条日志写到区外)。
+        if wi < c.log.cap {
             c.log.write_idx = wi;
             c.log.next_snap_id = nid;
             // 优先读超级块内联 id 列表(新格式);否则退回逐条扫日志
@@ -680,13 +713,22 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) {
             for id in ids {
                 c.active.add(id);
             }
+        } else if nid != 0 {
+            // 日志已满(write_idx >= cap):活跃快照无法恢复,但快照 id
+            // 计数器必须单调(否则新快照会复用旧 id,与日志里的记录混淆)。
+            c.log.next_snap_id = nid;
         }
     }
+    Ok(())
 }
 
-/// 持锁追加一条日志记录(写穿)。
+/// 持锁追加一条日志记录(写穿)。日志区已满(write_idx >= cap)时返回
+/// false——由 write_at 的"逐出最旧快照后重试"循环处理,绝不写到日志区外。
 fn log_append_locked(c: &mut Cache, snap_id: u64, block: u64, data: &[u8; BLOCK]) -> bool {
     crate::flight::trace(11, block);
+    if c.log.write_idx >= c.log.cap {
+        return false;
+    }
     let rb = c.log.start + 1 + c.log.write_idx * 2;
     let mut hdr = [0u8; BLOCK];
     hdr[0..8].copy_from_slice(&snap_id.to_le_bytes());
@@ -798,7 +840,7 @@ fn read_fill_readahead(c: &mut Cache, vol: usize, number: u64, out: &mut [u8; BL
         }
         let mut data = [0u8; BLOCK];
         data.copy_from_slice(&scratch[k * BLOCK..(k + 1) * BLOCK]);
-        c.slots[s] = Some(Entry { vol: vol as u8, number: nb, data, dirty: false, dseq: 0 });
+        c.slots[s] = Some(Entry { vol: vol as u32, number: nb, data, dirty: false, dseq: 0 });
     }
     true
 }
@@ -808,9 +850,10 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
         return Err(());
     }
-    // 卷容量边界:越界读会在 AHCI 上超时+锁存 TFES,直接快速失败
+    // 卷容量边界:越界读会在 AHCI 上超时+锁存 TFES,直接快速失败。
+    // 溢出安全的加法:block + nblocks 不得回绕(回绕后 end 变小 → 越界读通过)。
     let nblocks = buffer.len() / BLOCK;
-    let end = block + nblocks as u64;
+    let end = block.checked_add(nblocks as u64).ok_or(())?;
     if end > volume_block_limit(vol) {
         return Err(());
     }
@@ -819,7 +862,6 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if !c.inited {
         return if phys_read(vol, block, buffer) { Ok(()) } else { Err(()) };
     }
-    let nblocks = buffer.len() / BLOCK;
     DIAG_READS.fetch_add(nblocks as u64, Ordering::Relaxed);
     for i in 0..nblocks {
         let number = block + i as u64;
@@ -846,7 +888,7 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
                 }
                 diag_ring_push(number, &data);
                 buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&data);
-                c.slots[slot] = Some(Entry { vol: vol as u8, number, data, dirty: false, dseq: 0 });
+                c.slots[slot] = Some(Entry { vol: vol as u32, number, data, dirty: false, dseq: 0 });
             }
         }
     }
@@ -858,9 +900,10 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if buffer.is_empty() || buffer.len() % BLOCK != 0 {
         return Err(());
     }
-    // 卷容量边界(同读路径:越界写会超时+毒化端口)
-    let nblocks_check = buffer.len() / BLOCK;
-    if block + nblocks_check as u64 > volume_block_limit(vol) {
+    // 卷容量边界(同读路径:越界写会超时+毒化端口);加法溢出安全。
+    let nblocks = buffer.len() / BLOCK;
+    let end = block.checked_add(nblocks as u64).ok_or(())?;
+    if end > volume_block_limit(vol) {
         return Err(());
     }
     let _g = io_gate();
@@ -868,9 +911,11 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if !c.inited {
         return if phys_write(vol, block, buffer) { Ok(()) } else { Err(()) };
     }
-    let nblocks = buffer.len() / BLOCK;
     for i in 0..nblocks {
         let number = block + i as u64;
+        // 每次迭代只处理本块对应的 4KiB 切片:此前把整个 buffer 反复
+        // 写到每个 LBA(重叠写)且按 buffer.len() 拷进 4KiB 槽(越界 panic)。
+        let blkbuf = &buffer[i * BLOCK..(i + 1) * BLOCK];
         let slot = slot_of(vol, number);
         let cached = matches!(c.slots[slot].as_ref(), Some(e) if e.vol as usize == vol && e.number == number);
         // CoW:为每个未保存该块的活跃快照追加日志记录(同步落盘)。
@@ -903,7 +948,13 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
                     };
                     continue;
                 }
-                c.active.mark_saved(s, number);
+                if !c.active.mark_saved(s, number) {
+                    // 快照块集合已满(哈希表装不下):无法保证该块被快照
+                    // 保护 → 逐出该快照(不逐出会让写绕过快照保护)。
+                    crate::flight::trace(17, sid);
+                    c.active.remove(sid);
+                    continue; // 元素左移,同一下标重新检查
+                }
                 appended += 1;
                 s += 1;
             }
@@ -924,14 +975,16 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
         // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
         c.dseq += 1;
         let dseq = c.dseq;
-        if !phys_write(vol, number, buffer) {
+        if !phys_write(vol, number, blkbuf) {
             return Err(());
         }
         let mut was_dirty = false;
         // NLL:match 内已结束对 was_dirty 的判定,借用于 match 后释放
         match c.slots[slot].as_mut() {
-            Some(e) if e.number == number => {
-                e.data[0..buffer.len()].copy_from_slice(buffer);
+            // 槽位键必须同时匹配卷号与块号:只比 e.number 会让别的卷的
+            // 同号块被当成本卷的块覆盖(跨卷数据混淆)。
+            Some(e) if e.vol as usize == vol && e.number == number => {
+                e.data.copy_from_slice(blkbuf);
                 if e.dirty {
                     e.dirty = false;
                     was_dirty = true;
@@ -941,8 +994,8 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
             _ => {
                 // 撞槽:旧内容已同步落盘(写穿语义),直接替换槽位即可。
                 let mut data = [0u8; BLOCK];
-                data[..buffer.len()].copy_from_slice(buffer);
-                c.slots[slot] = Some(Entry { vol: vol as u8, number, data, dirty: false, dseq });
+                data.copy_from_slice(blkbuf);
+                c.slots[slot] = Some(Entry { vol: vol as u32, number, data, dirty: false, dseq });
             }
         }
     }
@@ -983,9 +1036,8 @@ fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Re
             return Err(());
         }
         if let Some(e) = c.slots[si].as_mut() {
-            if e.number == number && e.dirty {
+            if e.vol as usize == vol && e.number == number && e.dirty {
                 e.dirty = false;
-                c.dcount -= 1;
             }
         }
     }
@@ -1004,7 +1056,7 @@ pub fn invalidate_vol(vol: usize) {
     let mut dropped_dirty = 0usize;
     for slot in c.slots.iter_mut() {
         if let Some(e) = slot {
-            if e.vol == vol as u8 {
+            if e.vol as usize == vol {
                 if e.dirty {
                     dropped_dirty += 1;
                 }
@@ -1111,11 +1163,12 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
         let slot = slot_of(0, *blk);
         let mut applied = false;
         if let Some(e) = c.slots[slot].as_mut() {
-            if e.number == *blk {
+            // 快照只覆盖根卷:必须同时匹配卷号(0)与块号,否则别的卷的
+            // 同号块会被快照内容覆盖(跨卷数据混淆)。
+            if e.vol == 0 && e.number == *blk {
                 e.data.copy_from_slice(data);
                 if e.dirty {
                     e.dirty = false;
-                    c.dcount -= 1;
                 }
                 applied = true;
             }

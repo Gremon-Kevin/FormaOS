@@ -7,7 +7,9 @@ use crate::sync::SpinLock;
 #[derive(Clone, Copy)]
 pub(super) struct Fd {
     pub(super) used: bool,
-    pub(super) refcnt: u16,
+    /// 引用计数(dup 共享)。u32:u16 会在大量 dup 后饱和 → close 一次
+    /// 就把 fd 释放掉(其他引用变成悬空 fd)。
+    pub(super) refcnt: u32,
     pub(super) flags: u8,
     pub(super) offset: u64,
     pub(super) backend: FsBackend,
@@ -73,7 +75,7 @@ fn alloc_fd(table: &mut Vec<Fd>) -> Result<usize, Errno> {
     Ok(table.len() - 1)
 }
 
-pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
+pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     let mut abs_buf = [0u8; MAX_PATH];
     let abs_len = resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..abs_len]).map_err(|_| Errno::EINVAL)?;
@@ -151,7 +153,10 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
     if ino.is_none() {
         if flags & O_CREAT != 0 && !backend.readonly() {
             super::check_parent_access(abs)?;
-            backend.create(abs)?;
+            // mode 应用 umask:VFS 层统一做一次(调用方传的可能是原始
+            // mode)。umask 再取一次是幂等的。
+            let fmode = (mode & 0o7777) & !(crate::security::current().umask as u32);
+            backend.create(abs, fmode)?;
             super::set_creator_owner(abs);
             super::inherit_parent_sgid(abs, false);
         } else {
@@ -228,9 +233,9 @@ pub fn open(path: &str, flags: u8) -> Result<usize, Errno> {
 }
 
 /// Open `path` relative to an already-open directory description.
-pub fn open_at(dirfd: usize, path: &str, flags: u8) -> Result<usize, Errno> {
+pub fn open_at(dirfd: usize, path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     if path.starts_with('/') {
-        return open(path, flags);
+        return open(path, flags, mode);
     }
     let dir = with_fd(dirfd, |f| Ok(*f))?;
     if !dir.backend.is_dir(dir.path_str()) {
@@ -252,7 +257,7 @@ pub fn open_at(dirfd: usize, path: &str, flags: u8) -> Result<usize, Errno> {
     }
     joined[len..len + path.len()].copy_from_slice(path.as_bytes());
     let joined = core::str::from_utf8(&joined[..len + path.len()]).map_err(|_| Errno::EINVAL)?;
-    open(joined, flags)
+    open(joined, flags, mode)
 }
 
 pub fn close(fd: usize) -> Result<(), Errno> {

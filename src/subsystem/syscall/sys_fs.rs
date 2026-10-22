@@ -46,10 +46,11 @@ fn resolve_at_path(dirfd: i32, path_ptr: u64, out: &mut [u8; vfs::MAX_PATH]) -> 
     if path.starts_with('/') || dirfd == AT_FDCWD {
         return vfs::resolve_into(path, out).map_err(map_vfs_errno);
     }
-    if dirfd < 0 || fd_entry(current_proc_slot(), dirfd as usize).is_free() {
+    let Some(slot) = current_proc_slot() else { return Err(ESRCH); };
+    if dirfd < 0 || fd_entry(slot, dirfd as usize).is_free() {
         return Err(EBADF);
     }
-    let entry = fd_entry(current_proc_slot(), dirfd as usize);
+    let entry = fd_entry(slot, dirfd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return Err(ENOTDIR),
@@ -84,7 +85,8 @@ fn resolve_at_path(dirfd: i32, path_ptr: u64, out: &mut [u8; vfs::MAX_PATH]) -> 
 /// 占用则静默挪走他人文件偏移(读错位 → header/digest mismatch/EOF 轮转,
 /// 即 exec 间歇失败风暴的总根因)。
 pub(super) fn resolve_vfd(fd: u32) -> Result<usize, i32> {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return Err(ESRCH); };
+    let entry = fd_entry(slot, fd as usize);
     match entry.object {
         CapObject::File(v) if v >= 0 => Ok(v as usize),
         _ => Err(EBADF),
@@ -236,7 +238,7 @@ pub(super) fn sys_umask(mask: u32) -> i32 {
     if mask & !0o7777 != 0 {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     let old = procs[slot].creds.umask;
     procs[slot].creds.umask = mask as u16;
@@ -496,7 +498,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     if len == 0 {
         return 0;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
 
     match entry.object {
@@ -882,7 +884,7 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
     let h = (packed_wh >> 32) as u32;
     let n = w as usize * h as usize;
     if n == 0 || n > (1 << 21) {
-        return (-22i64) & 0xFFFFFFFF; // EINVAL(2M 像素 = 8MB 上限)
+        return -22i64; // EINVAL(2M 像素 = 8MB 上限)
     }
     let row_bytes = w as usize * 4;
 
@@ -890,11 +892,11 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
         // 极宽矩形(>8192 px/行):回落整块堆缓冲(无控制台会走这里)。
         let mut kbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if kbuf.try_reserve_exact(n * 4).is_err() {
-            return (-12i64) & 0xFFFFFFFF; // ENOMEM
+            return -12i64; // ENOMEM
         }
         unsafe { kbuf.set_len(n * 4) };
         if copy_from_user(pixels_ptr, &mut kbuf[..]).is_err() {
-            return (-14i64) & 0xFFFFFFFF; // EFAULT
+            return -14i64; // EFAULT
         }
         let px: &[u32] =
             unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, n) };
@@ -909,12 +911,12 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
         let rows = rows_per_chunk.min(h as usize - r0);
         let bytes = rows * row_bytes;
         if copy_from_user(pixels_ptr + (r0 * row_bytes) as u64, &mut kbuf[..bytes]).is_err() {
-            return (-14i64) & 0xFFFFFFFF; // EFAULT
+            return -14i64; // EFAULT
         }
         let px: &[u32] =
             unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, bytes / 4) };
         if crate::vga::fb_blit(x, y + r0 as u32, w, rows as u32, px) < 0 {
-            return (-22i64) & 0xFFFFFFFF;
+            return -22i64;
         }
         r0 += rows;
     }
@@ -967,7 +969,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     if len == 0 {
         return 0;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     if entry.is_free() {
         return EBADF;
@@ -975,47 +977,73 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     match entry.object {
         CapObject::None => EBADF,
         CapObject::Stdout | CapObject::Stderr => {
-            let n = len.min(4096) as usize;
+            // 存量修复:此前固定只写 4096 字节就返回——POSIX 要求 write()
+            // 写满请求量,而本内核 libc 的 write 包装**不重试**短写,
+            // >4K 的输出被静默截断(数据丢失)。改为循环写完;分块处按
+            // UTF-8 字符边界切(不劈开多字节字符)。
             let mut kbuf = [0u8; 4096];
-            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
-                return EFAULT;
-            }
-            match core::str::from_utf8(&kbuf[..n]) {
-                Ok(s) => {
-                    // Single lock acquisition for the whole line
-                    crate::print!("{}", s);
-                    // (was per-char print!, which interleaved across CPUs)
+            let mut total = 0usize;
+            let want = len as usize;
+            while total < want {
+                let chunk = (want - total).min(4096);
+                if copy_from_user(buf_ptr + total as u64, &mut kbuf[..chunk]).is_err() {
+                    return if total > 0 { total as i32 } else { EFAULT };
                 }
-                Err(_) => {
-                    let hex: alloc::string::String = kbuf[..n].iter().map(|b| alloc::format!("{:02x}", b)).collect();
-                    crate::print!("{}", hex);
+                // 末尾若是半个字符且后面还有数据,退到字符边界(剩余字节
+                // 留到下一块与后续数据拼成完整字符)。
+                let mut n = chunk;
+                if let Err(e) = core::str::from_utf8(&kbuf[..chunk]) {
+                    if e.error_len().is_none() && total + chunk < want && e.valid_up_to() > 0 {
+                        n = e.valid_up_to();
+                    }
                 }
+                match core::str::from_utf8(&kbuf[..n]) {
+                    Ok(s) => {
+                        // Single lock acquisition for the whole line
+                        crate::print!("{}", s);
+                        // (was per-char print!, which interleaved across CPUs)
+                    }
+                    Err(_) => {
+                        let hex: alloc::string::String = kbuf[..n].iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                        crate::print!("{}", hex);
+                    }
+                }
+                total += n;
             }
-            n as i32
+            total as i32
         }
         CapObject::Stdin => EBADF,
         CapObject::File(vfd) => {
             if vfd < 0 {
                 return EBADF;
             }
-            // 写段定 4K(2026-10-20 实验后回滚,勿再"对称"放大):32K 栈段
-            // 首跑于 init shadow 写即楔死整机(write 事务链深于 read;elf.rs
-            // ELF_READ_BUF 注释在案:128K 栈缓冲曾实测 #GP)。大段方案均
-            // 撞 ERESTART 约束——SpinLock 静态缓冲在 service 后端 rpc
-            // 重放下永不 Drop=死锁;堆 Vec 重放放弃栈帧=泄漏;外层循环
-            // 凑满与 libc 短写重试的交易数全等=零收益。写不是启动瓶颈
-            // (init 全部写共 ~20 笔事务),4K 稳定即终态。
-            let n = len.min(4096) as usize;
+            // 存量修复:此前固定只写 4096 字节就返回(静默截断)。POSIX
+            // 要求 write() 写满请求量,而本内核 libc 的 write 包装不重试
+            // 短写——>4K 的写直接丢数据。改为按 4K 分段写完(与 sys_read
+            // 的分段读同款:栈上缓冲、不跨事务持全局锁,ERESTART 重放只丢
+            // 栈帧不泄漏堆;vfs::write 每次调用自带上一次写完后的偏移)。
             let mut kbuf = [0u8; 4096];
-            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
-                return EFAULT;
-            }
-            match vfs::write(vfd as usize, &kbuf[..n]) {
-                Ok(r) => {
-                    r as i32
+            let mut total = 0usize;
+            let want = len as usize;
+            while total < want {
+                let chunk = (want - total).min(4096);
+                if copy_from_user(buf_ptr + total as u64, &mut kbuf[..chunk]).is_err() {
+                    return if total > 0 { total as i32 } else { EFAULT };
                 }
-                Err(_) => EIO,
+                match vfs::write(vfd as usize, &kbuf[..chunk]) {
+                    Ok(0) => break,
+                    Ok(r) => {
+                        total += r;
+                        if r < chunk {
+                            break; // 后端短写:POSIX 允许,按已写量返回
+                        }
+                    }
+                    Err(_) => {
+                        return if total > 0 { total as i32 } else { EIO };
+                    }
+                }
             }
+            total as i32
         }
         CapObject::PortSend(idx) => {
             let n = len.min(4096) as usize;
@@ -1073,7 +1101,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
 }
 
-pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
+pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     let mut pbuf = [0u8; 256];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
@@ -1124,7 +1152,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
                 };
             }
         }
-        let slot = current_proc_slot();
+        let Some(slot) = current_proc_slot() else { return ESRCH; };
         let userfd = match alloc_fd(slot) {
             Some(f) => f,
             None => {
@@ -1157,14 +1185,14 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
         }
     }
 
-    let vfs_fd = match vfs::open(path, vfs_flags) {
-    // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(372)??
+    let vfs_fd = match vfs::open(path, vfs_flags, mode) {
+    // ??open()）拦 ?"/dev/pts/N" 并转 ?SYS_PTY_OPEN_SLAVE(738)??
         Ok(f) => f,
         Err(e) => {
             return map_vfs_errno(e);
         }
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let userfd = match alloc_fd(slot) {
         Some(f) => f,
         None => {
@@ -1187,11 +1215,12 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32) -> i32 {
     userfd as i32
 }
 
-pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
+pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i32 {
     if dirfd == -100 {
-        return sys_open(path_ptr, flags);
+        return sys_open(path_ptr, flags, mode);
     } // AT_FDCWD
-    if dirfd < 0 || fd_entry(current_proc_slot(), dirfd as usize).is_free() {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    if dirfd < 0 || fd_entry(slot, dirfd as usize).is_free() {
         return EBADF;
     }
     let mut pbuf = [0u8; 256];
@@ -1217,13 +1246,13 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
     if flags & 0x400 != 0 {
         vfs_flags |= O_APPEND;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, dirfd as usize);
     let dir_vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
     };
-    let vfs_fd = match vfs::open_at(dir_vfd as usize, str_from_buf(&pbuf), vfs_flags) {
+    let vfs_fd = match vfs::open_at(dir_vfd as usize, str_from_buf(&pbuf), vfs_flags, mode) {
         Ok(fd) => fd,
         Err(e) => return map_vfs_errno(e),
     };
@@ -1250,7 +1279,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32) -> i32 {
 }
 
 pub(super) fn sys_close(fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     let obj_desc = match &entry.object {
         CapObject::None => 0u32,
@@ -1300,7 +1329,7 @@ pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> i32 {
     }
     let hi = (last as usize).min(crate::syscall::FD_LIMIT - 1);
     if flags & CLOSE_RANGE_CLOEXEC != 0 {
-        let slot = current_proc_slot();
+        let Some(slot) = current_proc_slot() else { return ESRCH; };
         for fd in first as usize..=hi {
             fd_set_cloexec_bit(slot, fd, true);
         }
@@ -1427,14 +1456,15 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
         // FD_CLOEXEC：存于 CapEntry.rights 高位（CAP_CLOEXEC），对任意
         // cap 类型（File/Port/pty…）统一生效；exec 提交点统一关闭。
         F_GETFD => {
-            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let Some(slot) = current_proc_slot() else { return ESRCH; };
+            let entry = fd_entry(slot, fd as usize);
             if entry.is_free() {
                 return EBADF;
             }
             entry.cloexec() as i32
         }
         F_SETFD => {
-            let slot = current_proc_slot();
+            let Some(slot) = current_proc_slot() else { return ESRCH; };
             if fd_entry(slot, fd as usize).is_free() {
                 return EBADF;
             }
@@ -1442,7 +1472,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
             0
         }
         F_DUPFD | F_DUPFD_CLOEXEC => {
-            let slot = current_proc_slot();
+            let Some(slot) = current_proc_slot() else { return ESRCH; };
             let entry = fd_entry(slot, fd as usize);
             if entry.is_free() {
                 return EBADF;
@@ -1451,17 +1481,27 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
             if !matches!(entry.object, CapObject::File(v) if v >= 0) {
                 return EINVAL;
             }
+            // 存量修复(安全):arg 是用户给的裸偏移——此前 set_fd_entry 会把
+            // fd 表一次性扩到 arg+1 项(100 万 ≈ 10MB),普通用户反复调用即
+            // 耗尽内核内存;且扩容失败时静默跳过安装,函数却返回 newfd
+            // (幽灵 fd,newfd as i32 还可能为负)。与 dup2 同款:受 FD_LIMIT
+            // 约束,越界返 EINVAL;安装失败返 EMFILE。
+            if arg as usize >= FD_LIMIT {
+                return EINVAL;
+            }
             let mut newfd = arg as usize;
             loop {
                 if fd_entry(slot, newfd).is_free() {
                     break;
                 }
                 newfd += 1;
-                if newfd > 4096 {
+                if newfd >= FD_LIMIT {
                     return EMFILE;
                 }
             }
-            set_fd_entry(slot, newfd, entry.clone());
+            if !set_fd_entry(slot, newfd, entry.clone()) {
+                return EMFILE;
+            }
             super::sys_io::cap_dup(&entry.object);
             // POSIX:F_DUPFD 清 FD_CLOEXEC;F_DUPFD_CLOEXEC 置位。
             fd_set_cloexec_bit(slot, newfd, cmd == F_DUPFD_CLOEXEC);
@@ -1530,7 +1570,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
 }
 
 pub(super) fn sys_creat(path_ptr: u64) -> i32 {
-    sys_open(path_ptr, 0x0041) // O_WRONLY | O_CREAT
+    sys_open(path_ptr, 0x0041, 0o666) // O_WRONLY | O_CREAT, default creat(2) mode
 }
 
 pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
@@ -1568,7 +1608,7 @@ pub(super) fn sys_chdir(path_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_fchdir(fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
@@ -1613,7 +1653,7 @@ pub(super) fn sys_mknod(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
     };
     let path = core::str::from_utf8(&pbuf[..len]).unwrap_or("");
     let is_fifo = mode & S_IFMT == S_IFIFO;
-    let vfs_fd = match vfs::open(path, O_WRONLY | O_CREAT) {
+    let vfs_fd = match vfs::open(path, O_WRONLY | O_CREAT, 0o644) {
         Ok(f) => f,
         Err(_) => return EIO,
     };
@@ -1648,7 +1688,7 @@ fn fifo_mint_fd(port: u32, write: bool) -> i32 {
     } else {
         crate::ipc_port::port_recv_addref(port);
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(userfd) = alloc_fd(slot) else {
         if write {
             crate::ipc_port::port_close_send(port);
@@ -1932,7 +1972,8 @@ pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -1945,7 +1986,8 @@ pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_fstat_meta(fd: u32, out_ptr: u64) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -1978,7 +2020,8 @@ pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
 /// fsync(2):块层回写全部脏块 + 设备 FLUSH CACHE——与文件系统解耦,
 /// 任何 FS 的数据经 blkcache 写路径都会在此保真。fdatasync 同语义(从宽)。
 pub(super) fn sys_fsync(fd: u32) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     match entry.object {
         CapObject::File(_) => {
             crate::blkcache::flush().map_or(EIO, |_| 0)
@@ -1999,7 +2042,8 @@ static FLOCKS: Mutex<BTreeMap<usize, FlockEntry>> = Mutex::new(BTreeMap::new());
 static FLOCK_CV: Condvar = Condvar::new();
 
 pub(super) fn sys_flock(fd: u32, op: u32) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v as usize,
         _ => return EBADF,
@@ -2089,7 +2133,8 @@ pub(super) fn flock_release_pid(pid: u32) {
 /// fchmod(2): change mode of an open file by fd.
 pub(super) fn sys_fchmod(fd: u32, mode: u32) -> i32 {
     if mode > 0o7777 { return EINVAL; }
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -2103,7 +2148,8 @@ pub(super) fn sys_fchmod(fd: u32, mode: u32) -> i32 {
 
 /// fchown(2): change owner/group of an open file by fd.
 pub(super) fn sys_fchown(fd: u32, uid: u32, gid: u32) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -2116,7 +2162,8 @@ pub(super) fn sys_fchown(fd: u32, uid: u32, gid: u32) -> i32 {
 }
 
 pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
-    let entry = fd_entry(current_proc_slot(), fd as usize);
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -2189,10 +2236,10 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
 }
 
-/// SYS_PTY_ALLOC(370): 分配一个 pty，创建 master fd，并把 slave 路径
+/// SYS_PTY_ALLOC(736): 分配一个 pty，创建 master fd，并把 slave 路径
 /// （"/dev/pts/N"）写入用户缓冲。返回 master fd（O_RDWR 语义）。
 pub(super) fn sys_pty_alloc(path_ptr: u64, max_len: u32, flags: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let pid = crate::sched::current_pid();
     let idx = match crate::pty::pty_alloc(pid, flags & 1 != 0) {
         Ok(i) => i,
@@ -2233,7 +2280,7 @@ pub(super) fn sys_pty_alloc(path_ptr: u64, max_len: u32, flags: u32) -> i32 {
     userfd as i32
 }
 
-/// SYS_PTY_QUERY(371): 枚举 pty 槽位状态（tty 崩溃恢复对齐池表）。
+/// SYS_PTY_QUERY(737): 枚举 pty 槽位状态（tty 崩溃恢复对齐池表）。
 /// 每槽 20B：used u32, gen u32, owner u32, master_refs u32, slave_refs u32。
 /// 返回写入字节数；buffer 不足截断。
 pub(super) fn sys_pty_query(buf_ptr: u64, max_len: u32, _flags: u32) -> i32 {
@@ -2249,12 +2296,12 @@ pub(super) fn sys_pty_query(buf_ptr: u64, max_len: u32, _flags: u32) -> i32 {
     n as i32
 }
 
-/// SYS_PTY_OPEN_SLAVE(372): 打开 pty slave 端。
+/// SYS_PTY_OPEN_SLAVE(738): 打开 pty slave 端。
 /// 经 VFS 兼容层 /dev 前缀（POSIX 兼容），forma-libc open()
 /// 解析 "/dev/pts/N" 后把 N 经本 syscall 打开 slave 端。
 /// 槽位被锁（OCSPTLCK）时返回 EACCES；不存在返回 ENOENT。
 pub(super) fn sys_pty_open_slave(idx: u32, _flags: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let opener = crate::sched::current_pid();
     let r = crate::pty::pty_slave_open(idx as usize, opener);
     match r {

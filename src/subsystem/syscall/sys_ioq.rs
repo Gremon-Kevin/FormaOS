@@ -4,7 +4,7 @@
 // 控制/数据分离:批量数据走 SHM 无锁环(libdsm),内核只碰门铃与内联
 // 控制负载(≤4096);SEND_ZC 已撤销(见路线图"控制/数据分离"决策)。
 //
-// IoqOpV2 布局(40 字节,no_core 兼容):
+// IoqOpV2 布局(32 字节,no_core 兼容):
 //   [ 0]  kind      u8   0=SEND 1=RECV 2=DOORBELL
 //   [ 1]  flags     u8   保留
 //   [2..4] _pad     u16
@@ -24,7 +24,7 @@
 
 use super::{
     check_user_ptr, copy_from_user, copy_to_user, current_proc_slot, EAGAIN, EFAULT, EINVAL,
-    EPERM,
+    EPERM, ESRCH,
 };
 use crate::ipc_port;
 use crate::process::{self, CapEntry, CapObject, CAP_READ, CAP_WRITE};
@@ -57,7 +57,7 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
         return EFAULT;
     }
 
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let completion_port = if completion_port_fd != 0 {
         match cap_entry(slot, completion_port_fd as usize).object {
             CapObject::PortRecv(id) | CapObject::PortSend(id) => id,

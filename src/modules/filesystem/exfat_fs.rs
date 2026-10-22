@@ -21,6 +21,7 @@
 use crate::filesystem::FsError;
 use crate::sync::SpinLock;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -80,7 +81,13 @@ impl ExFatVol {
     fn cluster_bytes(&self) -> u64 {
         self.bytes_per_sector as u64 * self.sectors_per_cluster as u64
     }
+    /// 簇 → 字节偏移。簇号 < 2 非法(0/1 为保留):返回 0 而不是下溢
+    /// (c=0 时 (c-2) 下溢成 0xFFFF_FFFF_FFFF_FFFE → 越界 LBA 读)。
+    /// 调用方必须在使用前校验簇号 >= 2。
     fn cluster_byte_off(&self, c: u32) -> u64 {
+        if c < 2 {
+            return 0;
+        }
         (self.cluster_heap_offset + (c as u64 - 2) * self.sectors_per_cluster as u64)
             * self.bytes_per_sector as u64
     }
@@ -93,8 +100,9 @@ const EOC: u32 = 0xFFFF_FFFF;
 
 struct ExFatVolume {
     vol: ExFatVol,
-    /// 元数据修改互斥(目录项写/簇分配等复合操作串行化)
-    io_lock: SpinLock<()>,
+    /// 元数据修改互斥(目录项写/簇分配等复合操作串行化)。
+    /// Arc:注册表锁外仍需持有它做 I/O(注册表元素会被增删,不能借引用)。
+    io_lock: Arc<SpinLock<()>>,
 }
 
 static EXFAT_VOLUMES: SpinLock<Vec<ExFatVolume>> = SpinLock::new(Vec::new());
@@ -107,13 +115,23 @@ fn with_vol<R>(disk: usize, f: impl FnOnce(&ExFatVol) -> Result<R, FsError>) -> 
     f(&vol)
 }
 
-fn with_vol_locked<R>(
-    disk: usize,
-    f: impl FnOnce(&ExFatVol, &SpinLock<()>) -> Result<R, FsError>,
-) -> Result<R, FsError> {
+/// 取卷 + 该卷的 io_lock(Arc 克隆),**不持注册表锁**。
+/// 注册表锁绝不跨磁盘 I/O(IRQ 关中断自旋锁跨 I/O = 全系统停顿)。
+fn vol_and_lock(disk: usize) -> Result<(ExFatVol, Arc<SpinLock<()>>), FsError> {
     let reg = EXFAT_VOLUMES.lock();
     let v = reg.iter().find(|v| v.vol.disk == disk).ok_or(FsError::Io)?;
-    f(&v.vol, &v.io_lock)
+    Ok((v.vol, v.io_lock.clone()))
+}
+
+/// 卷内串行化入口:取 io_lock 后再执行闭包(元数据修改必须互斥)。
+/// io_lock 在闭包内已持有 —— 闭包**不得**再次加锁(自死锁)。
+fn with_vol_locked<R>(
+    disk: usize,
+    f: impl FnOnce(&ExFatVol) -> Result<R, FsError>,
+) -> Result<R, FsError> {
+    let (vol, io_lock) = vol_and_lock(disk)?;
+    let _guard = io_lock.lock();
+    f(&vol)
 }
 
 // -----------------------------------------------------------------------
@@ -156,7 +174,7 @@ pub fn volume_open(disk: usize) -> Result<(), FsError> {
     if reg.iter().any(|v| v.vol.disk == disk) {
         return Err(FsError::InvalidArg);
     }
-    reg.push(ExFatVolume { vol, io_lock: SpinLock::new(()) });
+    reg.push(ExFatVolume { vol, io_lock: Arc::new(SpinLock::new(())) });
     Ok(())
 }
 
@@ -175,19 +193,30 @@ pub fn volume_bytes(disk: usize) -> u64 {
 // FAT/位图/簇分配
 // -----------------------------------------------------------------------
 
+/// 读 FAT 项。簇号 < 2 非法:FAT[0]/FAT[1] 是保留项(0xFFFFFFF8/0xFFFFFFFF),
+/// 读它们会被误当成媒体描述符/链尾,写它们会毁掉整张 FAT。
 fn fat_entry(v: &ExFatVol, c: u32) -> Result<u32, FsError> {
+    if c < 2 {
+        return Err(FsError::Io);
+    }
     let mut b = [0u8; 4];
     blk_read(v.disk, v.fat_byte_off(c), &mut b)?;
     Ok(u32::from_le_bytes(b))
 }
 
+/// 写 FAT 项。簇号 < 2 一律拒绝(绝不写 FAT[0]/FAT[1])。
 fn set_fat_entry(v: &ExFatVol, c: u32, val: u32) -> Result<(), FsError> {
+    if c < 2 {
+        return Err(FsError::Io);
+    }
     blk_write(v.disk, v.fat_byte_off(c), &val.to_le_bytes())
 }
 
 /// 分配位图描述(根目录的 0x81 项;FirstCluster+DataLength)。
 struct BitmapLoc {
+    /// 位图首簇(位图按 FAT 链跨多簇存放)。
     cluster: u32,
+    /// 位图字节长度(覆盖 cluster_count 个簇)。
     len_bytes: u64,
 }
 
@@ -202,6 +231,9 @@ fn find_bitmap(v: &ExFatVol) -> Result<BitmapLoc, FsError> {
             0x81 => {
                 let cluster = u32::from_le_bytes(e[4..8].try_into().unwrap());
                 let len = u64::from_le_bytes(e[8..16].try_into().unwrap());
+                if cluster < 2 || len == 0 {
+                    return Err(FsError::NotFound);
+                }
                 return Ok(BitmapLoc { cluster, len_bytes: len });
             }
             _ => byte_off += 32,
@@ -210,16 +242,44 @@ fn find_bitmap(v: &ExFatVol) -> Result<BitmapLoc, FsError> {
     Err(FsError::NotFound)
 }
 
+/// 位图内字节偏移 → 卷上字节地址(沿位图的 FAT 链跨簇寻址)。
+/// 越出位图长度 → Err(防止把位图当成数据区乱写)。
+fn bm_byte_off(v: &ExFatVol, bm: &BitmapLoc, off: u64) -> Result<u64, FsError> {
+    if off >= bm.len_bytes {
+        return Err(FsError::Io);
+    }
+    let cb = v.cluster_bytes();
+    let idx = off / cb;
+    let mut c = bm.cluster;
+    for _ in 0..idx {
+        let next = fat_entry(v, c)?;
+        if next == EOC || next < 2 {
+            return Err(FsError::Io); // 位图链断裂
+        }
+        c = next;
+    }
+    Ok(v.cluster_byte_off(c) + off % cb)
+}
+
+/// 位图第 cluster-2 位是否已用。
 fn bm_bit(v: &ExFatVol, bm: &BitmapLoc, cluster: u32) -> Result<bool, FsError> {
+    if cluster < 2 {
+        return Err(FsError::Io);
+    }
     let off = (cluster - 2) as u64 / 8;
+    let addr = bm_byte_off(v, bm, off)?;
     let mut b = [0u8; 1];
-    blk_read(v.disk, v.cluster_byte_off(bm.cluster) + off, &mut b)?;
+    blk_read(v.disk, addr, &mut b)?;
     Ok(b[0] & (1 << ((cluster - 2) % 8)) != 0)
 }
 
+/// 置/清位图第 cluster-2 位。
 fn bm_set(v: &ExFatVol, bm: &BitmapLoc, cluster: u32, on: bool) -> Result<(), FsError> {
+    if cluster < 2 {
+        return Err(FsError::Io);
+    }
     let off = (cluster - 2) as u64 / 8;
-    let addr = v.cluster_byte_off(bm.cluster) + off;
+    let addr = bm_byte_off(v, bm, off)?;
     let mut b = [0u8; 1];
     blk_read(v.disk, addr, &mut b)?;
     let mask = 1u8 << ((cluster - 2) % 8);
@@ -229,15 +289,17 @@ fn bm_set(v: &ExFatVol, bm: &BitmapLoc, cluster: u32, on: bool) -> Result<(), Fs
 
 /// 分配一个簇:位图置位 + FAT 写 EOC + 数据区清零。
 fn alloc_cluster(v: &ExFatVol, bm: &BitmapLoc) -> Result<u32, FsError> {
-    for c in 2..v.cluster_count + 2 {
+    let last = v.cluster_count.saturating_add(2);
+    for c in 2..last {
         if !bm_bit(v, bm, c)? {
             bm_set(v, bm, c, true)?;
             set_fat_entry(v, c, EOC)?;
             let mut zero = [0u8; 4096];
             let cb = v.cluster_bytes();
-            let mut off = v.cluster_byte_off(c);
-            while off < v.cluster_byte_off(c) + cb {
-                let take = (cb - (off - v.cluster_byte_off(c))).min(4096) as usize;
+            let base = v.cluster_byte_off(c);
+            let mut off = base;
+            while off < base + cb {
+                let take = (cb - (off - base)).min(4096) as usize;
                 blk_write(v.disk, off, &mut zero[..take])?;
                 off += take as u64;
             }
@@ -252,7 +314,8 @@ fn alloc_cluster(v: &ExFatVol, bm: &BitmapLoc) -> Result<u32, FsError> {
 fn free_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, clusters: u64) -> Result<(), FsError> {
     let mut c = start;
     let mut n = 0u64;
-    while c >= 2 && c < v.cluster_count + 2 && n <= clusters + 1 {
+    let last = v.cluster_count.saturating_add(2);
+    while c >= 2 && c < last && n <= clusters + 1 {
         let next = fat_entry(v, c)?;
         bm_set(v, bm, c, false)?;
         set_fat_entry(v, c, 0)?;
@@ -321,14 +384,18 @@ fn walk_dir(
         if contiguous {
             blk_read(v.disk, addr, &mut set)?;
         } else {
+            // 跨簇组:必须**新建**缓冲(此前往已按 set_bytes 预填零的
+            // Vec 上 extend,解析出的字节落在预填零之后 → 字段全错)。
+            let mut fresh = Vec::with_capacity(set_bytes);
             let mut so = addr;
             for _ in 0..set_len {
                 let mut b = [0u8; 32];
                 let cc = cluster_of_byte(v, dir_cluster, so - v.cluster_byte_off(dir_cluster))?;
                 blk_read(v.disk, v.cluster_byte_off(cc) + (so - v.cluster_byte_off(cc)), &mut b)?;
-                set.extend_from_slice(&b);
+                fresh.extend_from_slice(&b);
                 so += 32;
             }
+            set = fresh;
         }
         let mut ent = DirEnt {
             attrs: 0,
@@ -423,6 +490,11 @@ fn resolve(v: &ExFatVol, rel: &str) -> Result<(u32, Option<DirEnt>), FsError> {
         if i + 1 < comps.len() && e.attrs & ATTR_DIRECTORY == 0 {
             return Err(FsError::NotDir);
         }
+        // 下钻目录:首簇必须已分配(>=2)。first_cluster == 0 表示空/损坏项,
+        // 继续下钻会用 0 当簇号(下溢成越界 LBA)。
+        if i + 1 < comps.len() && e.first_cluster < 2 {
+            return Err(FsError::Io);
+        }
         dir_cluster = e.first_cluster;
         cur = Some(e);
     }
@@ -483,6 +555,10 @@ fn chain_read(v: &ExFatVol, ent: &DirEnt, offset: u64, buf: &mut [u8]) -> Result
     if offset >= ent.data_len {
         return Ok(0);
     }
+    // 首簇非法(<2):链无从寻址(0 会让 cluster_byte_off 下溢 → 越界 LBA 读)。
+    if ent.first_cluster < 2 {
+        return Err(FsError::Io);
+    }
     let want = (ent.data_len - offset).min(buf.len() as u64) as usize;
     let cb = v.cluster_bytes();
     let mut done = 0usize;
@@ -502,6 +578,9 @@ fn chain_read(v: &ExFatVol, ent: &DirEnt, offset: u64, buf: &mut [u8]) -> Result
         c = ent.first_cluster + (cidx as u32);
     }
     while done < want {
+        if c < 2 {
+            return Err(FsError::Io);
+        }
         let take = ((cb - coff) as usize).min(want - done);
         let addr = v.cluster_byte_off(c) + coff;
         blk_read(v.disk, addr, &mut buf[done..done + take])?;
@@ -511,7 +590,7 @@ fn chain_read(v: &ExFatVol, ent: &DirEnt, offset: u64, buf: &mut [u8]) -> Result
             coff = 0;
             if ent.no_fat {
                 c += 1;
-                if c >= v.cluster_count + 2 {
+                if c >= v.cluster_count.saturating_add(2) {
                     break;
                 }
             } else {
@@ -527,7 +606,7 @@ fn chain_read(v: &ExFatVol, ent: &DirEnt, offset: u64, buf: &mut [u8]) -> Result
 
 pub fn read_at(disk: usize, rel: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let (_, ent) = resolve(v, rel)?;
         let e = ent.ok_or(FsError::NotFound)?;
         if e.attrs & ATTR_DIRECTORY != 0 {
@@ -662,8 +741,12 @@ fn dir_add_entry(
 }
 
 /// 重写既有 EntrySet(StreamExt 字段+时间戳+校验和)。
+/// EntrySet 长度 = (set_entries + 1) * 32(主项 + set_entries 个次项):
+/// 此前按 set_entries * 32 分配 → 截断了最后一个次项,且校验和只覆盖
+/// 截断后的部分(写回的组 = 损坏的组)。
 fn update_stream_ext(v: &ExFatVol, ent: &DirEnt, first: Option<u32>, data_len: Option<u64>, valid: Option<u64>, no_fat: Option<bool>) -> Result<(), FsError> {
-    let mut set = vec![0u8; ent.set_entries as usize * 32];
+    let set_bytes = (ent.set_entries as usize + 1) * 32;
+    let mut set = vec![0u8; set_bytes];
     blk_read(v.disk, ent.set_off, &mut set)?;
     // StreamExt 在第 2 项
     let so = 32usize;
@@ -692,15 +775,19 @@ fn update_stream_ext(v: &ExFatVol, ent: &DirEnt, first: Option<u32>, data_len: O
 }
 
 /// 文件簇链扩展(追加至 want 簇;维护 FAT)。
-fn extend_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, cur: u64, want: u64) -> Result<u32, FsError> {
+/// 实际链长由 FAT 链现走现数(不用调用方传的估计值——估计值偏小会
+/// 多分配簇,偏大会少分配 → 链长与 data_len 不符)。
+fn extend_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, want: u64) -> Result<u32, FsError> {
     let mut c = start;
     let mut hops = 0u64; // 环防御(FAT 成环时 walk 永不到 EOC)
+    let mut n = 0u64; // 实际链长
     loop {
         hops += 1;
         if hops > v.cluster_count as u64 {
             return Err(FsError::Io);
         }
         let next = fat_entry(v, c)?;
+        n += 1;
         if next == EOC {
             break;
         }
@@ -709,7 +796,6 @@ fn extend_chain(v: &ExFatVol, bm: &BitmapLoc, start: u32, cur: u64, want: u64) -
         }
         c = next;
     }
-    let mut n = cur;
     while n < want {
         let nc = alloc_cluster(v, &bm)?;
         set_fat_entry(v, c, nc)?;
@@ -732,21 +818,24 @@ fn free_data(v: &ExFatVol, bm: &BitmapLoc, ent: &DirEnt) -> Result<(), FsError> 
 
 pub fn write_at(disk: usize, rel: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (_, ent) = resolve(v, rel)?;
-        let e = ent.ok_or(FsError::NotFound)?;
+        let mut e = ent.ok_or(FsError::NotFound)?;
         if e.attrs & ATTR_DIRECTORY != 0 {
             return Err(FsError::IsDir);
         }
-        file_write_locked(v, &bm, &e, offset, data)
+        file_write_locked(v, &bm, &mut e, offset, data)
     })
 }
 
 /// 文件写(io_lock 已持)。偏移任意;自动扩链;同步 StreamExt。
-fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+/// e 为可变引用:写后回写内存态(首簇/长度/NoFatChain),调用方继续写时
+/// 不会重复分配首簇或算出不一致的 want_clusters。
+fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &mut DirEnt, offset: u64, data: &[u8]) -> Result<usize, FsError> {
     let cb = v.cluster_bytes();
-    let end = offset + data.len() as u64;
+    // offset + len 溢出检查(否则 end 回绕 → want_clusters 变小 → 写越界)。
+    let end = offset.checked_add(data.len() as u64).ok_or(FsError::InvalidArg)?;
     let cur_clusters = if e.data_len == 0 { 0 } else { (e.data_len + cb - 1) / cb };
     let want_clusters = (end + cb - 1) / cb;
     let mut first = e.first_cluster;
@@ -758,15 +847,15 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
             first = alloc_cluster(v, &bm)?;
             set_fat_entry(v, first, EOC)?;
         }
-        if want_clusters > 1 {
-            let have = if first < 2 { 0 } else { cur_clusters.max(1) };
-            extend_chain(v, &bm, first, have, want_clusters)?;
-        }
+        extend_chain(v, &bm, first, want_clusters)?;
         no_fat = false;
     }
     // 写数据(沿/按连续寻址)
     let mut done = 0usize;
     let mut c = first;
+    if c < 2 {
+        return Err(FsError::Io);
+    }
     let mut cidx = (offset / cb) as u64;
     let mut coff = offset % cb;
     let mut chain_idx = 0u64;
@@ -781,6 +870,9 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
         c = first + (cidx as u32);
     }
     while done < data.len() {
+        if c < 2 {
+            return Err(FsError::Io);
+        }
         let take = ((cb - coff) as usize).min(data.len() - done);
         let addr = v.cluster_byte_off(c) + coff;
         blk_write(v.disk, addr, &data[done..done + take])?;
@@ -790,7 +882,7 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
             coff = 0;
             if no_fat {
                 c += 1;
-                if c >= v.cluster_count + 2 {
+                if c >= v.cluster_count.saturating_add(2) {
                     return Err(FsError::NoSpace); // 连续写越界防御
                 }
             } else {
@@ -804,69 +896,113 @@ fn file_write_locked(v: &ExFatVol, bm: &BitmapLoc, e: &DirEnt, offset: u64, data
     // 更新 StreamExt:data/valid 长度、首簇、NoFatChain、时间戳、校验和
     let new_len = end.max(e.data_len);
     update_stream_ext(v, e, Some(first), Some(new_len), Some(new_len), Some(no_fat))?;
+    // 回写内存态(调用方可能继续写同一文件)
+    e.first_cluster = first;
+    e.data_len = new_len;
+    e.valid_len = new_len;
+    e.no_fat = no_fat;
     Ok(done)
 }
 
 pub fn append(disk: usize, rel: &str, data: &[u8]) -> Result<usize, FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (_, ent) = resolve(v, rel)?;
-        let e = ent.ok_or(FsError::NotFound)?;
+        let mut e = ent.ok_or(FsError::NotFound)?;
         if e.attrs & ATTR_DIRECTORY != 0 {
             return Err(FsError::IsDir);
         }
-        file_write_locked(v, &bm, &e, e.data_len, data)
+        let off = e.data_len;
+        file_write_locked(v, &bm, &mut e, off, data)
     })
 }
 
 pub fn truncate(disk: usize, rel: &str, len: u64) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (_, ent) = resolve(v, rel)?;
-        let e = ent.ok_or(FsError::NotFound)?;
+        let mut e = ent.ok_or(FsError::NotFound)?;
         if e.attrs & ATTR_DIRECTORY != 0 {
             return Err(FsError::IsDir);
         }
+        let cb = v.cluster_bytes();
         if len == 0 {
             free_data(v, &bm, &e)?;
+            e.first_cluster = 0;
+            e.data_len = 0;
+            e.valid_len = 0;
             update_stream_ext(v, &e, Some(0), Some(0), Some(0), Some(true))?;
-        } else {
-            // 截到 len:仍占簇数变化时释放尾部簇(简化:>=len 保持,超出释放)
-            let cb = v.cluster_bytes();
-            let cur_clusters = (e.data_len + cb - 1) / cb;
-            let want_clusters = (len + cb - 1) / cb;
-            if want_clusters < cur_clusters {
-                // 收缩:沿链走到 want 处,其后释放
-                let mut c = e.first_cluster;
-                let mut idx = 1u64;
-                while idx < want_clusters {
-                    c = fat_entry(v, c)?;
-                    if c == EOC || c < 2 {
-                        return Err(FsError::Io);
-                    }
-                    idx += 1;
-                }
-                if let Some(next) = { let n = fat_entry(v, c)?; (n != EOC && n >= 2).then_some(n) } {
-                    set_fat_entry(v, c, EOC)?;
-                    let clusters = cur_clusters - want_clusters;
-                    free_chain(v, &bm, next, clusters)?;
-                }
-                // 收缩后恢复连续不变式不可行 → 清 NoFatChain
-                update_stream_ext(v, &e, None, Some(len), Some(len), Some(false))?;
-            } else {
-                update_stream_ext(v, &e, None, Some(len), Some(len), None)?;
+            return Ok(());
+        }
+        let cur_clusters = if e.data_len == 0 { 0 } else { (e.data_len + cb - 1) / cb };
+        let want_clusters = (len + cb - 1) / cb;
+        if want_clusters < cur_clusters {
+            // 收缩:沿链走到 want 处,其后释放。
+            // 首簇必须已分配:first_cluster == 0(从未分配的空文件)时
+            // fat_entry(0) 读到 FAT[0]=0xFFFFFFF8(媒体描述符),随后
+            // set_fat_entry(0, EOC) 会**毁掉 FAT[0]**(整张 FAT 报废)。
+            if e.first_cluster < 2 {
+                return Err(FsError::Io);
             }
+            let mut c = e.first_cluster;
+            let mut idx = 1u64;
+            while idx < want_clusters {
+                c = fat_entry(v, c)?;
+                if c == EOC || c < 2 {
+                    return Err(FsError::Io);
+                }
+                idx += 1;
+            }
+            let next = fat_entry(v, c)?;
+            if next != EOC && next >= 2 {
+                set_fat_entry(v, c, EOC)?;
+                let clusters = cur_clusters - want_clusters;
+                free_chain(v, &bm, next, clusters)?;
+            }
+            // 收缩后恢复连续不变式不可行 → 清 NoFatChain
+            e.data_len = len;
+            e.valid_len = len;
+            update_stream_ext(v, &e, None, Some(len), Some(len), Some(false))?;
+        } else if want_clusters > cur_clusters {
+            // 增长:必须先把簇链扩到 want_clusters 再更新长度。
+            // 否则 first_cluster 仍为 0 → 读路径 cluster_byte_off(0)
+            // 下溢成 0xFFFF_FFFF_FFFF_FFFE → 越界 LBA 读(任意位置读)。
+            let mut first = e.first_cluster;
+            if first < 2 {
+                first = alloc_cluster(v, &bm)?;
+                set_fat_entry(v, first, EOC)?;
+            }
+            extend_chain(v, &bm, first, want_clusters)?;
+            e.first_cluster = first;
+            e.no_fat = false;
+            // 新增区间必须为 0(POSIX ftruncate 增长语义):旧尾簇里的
+            // 残留数据要清掉(新分配的簇由 alloc_cluster 清零)。
+            let old_len = e.data_len;
+            let mut pos = old_len;
+            let mut zero = [0u8; 4096];
+            while pos < len {
+                let n = ((len - pos) as usize).min(zero.len());
+                file_write_locked(v, &bm, &mut e, pos, &zero[..n])?;
+                pos += n as u64;
+            }
+            e.data_len = len;
+            e.valid_len = len;
+            update_stream_ext(v, &e, Some(first), Some(len), Some(len), Some(false))?;
+        } else {
+            e.data_len = len;
+            e.valid_len = len;
+            update_stream_ext(v, &e, None, Some(len), Some(len), None)?;
         }
         Ok(())
     })
 }
 
-pub fn create(disk: usize, rel: &str) -> Result<(), FsError> {
+pub fn create(disk: usize, rel: &str, _mode: u32) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
     let (parent, name) = split_parent(rel).ok_or(FsError::InvalidArg)?;
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (dir_cluster, _) = resolve(v, parent)?;
         if dir_find(v, dir_cluster, name)?.is_some() {
@@ -879,7 +1015,7 @@ pub fn create(disk: usize, rel: &str) -> Result<(), FsError> {
 pub fn mkdir(disk: usize, rel: &str) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
     let (parent, name) = split_parent(rel).ok_or(FsError::InvalidArg)?;
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (dir_cluster, _) = resolve(v, parent)?;
         if dir_find(v, dir_cluster, name)?.is_some() {
@@ -926,7 +1062,7 @@ fn split_parent(rel: &str) -> Option<(&str, &str)> {
 
 pub fn unlink(disk: usize, rel: &str) -> Result<(), FsError> {
     let rel = rel.trim_start_matches('/');
-    with_vol_locked(disk, |v, _| {
+    with_vol_locked(disk, |v| {
         let bm = find_bitmap(v)?;
         let (parent, name) = split_parent(rel).ok_or(FsError::InvalidArg)?;
         let (dir_cluster, _) = resolve(v, parent)?;
@@ -953,7 +1089,9 @@ pub fn unlink(disk: usize, rel: &str) -> Result<(), FsError> {
         // 项失效:全组 EntryType 置 0xFF(已删标记)。绝不可用 0x00——那是
         // 目录尾标记,会把同簇中排在其后追加的条目全部"截断"不可见
         // (曾致 rename 追加的新名在 unlink 旧名后永远查不到)
-        let mut set = vec![0u8; e.set_entries as usize * 32];
+        // 组长度 = (set_entries + 1) * 32(主项 + 次项);此前按
+        // set_entries * 32 只标了 e[1] 项,漏掉主项 → 组首仍是活项。
+        let mut set = vec![0u8; (e.set_entries as usize + 1) * 32];
         blk_read(v.disk, e.set_off, &mut set)?;
         let mut off = 0usize;
         while off < set.len() {
@@ -968,6 +1106,10 @@ pub fn rmdir(disk: usize, rel: &str) -> Result<(), FsError> {
     self::unlink(disk, rel)
 }
 
+/// rename 复制语义的单文件上限(字节)。超过则拒绝:分配缓冲按盘上
+/// 字段(e.data_len) sizing,坏卷上的巨大字段会直接打爆内核堆。
+const RENAME_COPY_MAX: u64 = 64 * 1024 * 1024;
+
 /// rename:复制语义(建新→拷数据→删旧)。大文件性能有限,正确性优先;
 /// FAT32 走 fatfs 原生 rename,exFAT 自研层先用朴素路径。
 pub fn rename(disk: usize, old_rel: &str, new_rel: &str) -> Result<(), FsError> {
@@ -977,11 +1119,15 @@ pub fn rename(disk: usize, old_rel: &str, new_rel: &str) -> Result<(), FsError> 
         let (_, ent) = with_vol(disk, |v| resolve(v, old_rel))?;
         match ent {
             Some(e) if e.attrs & ATTR_DIRECTORY == 0 => {
+                // 缓冲大小上限 = min(卷容量, 配置上限):盘上的 data_len
+                // 是不可信输入,不得直接拿来分配。
+                let cap = volume_bytes(disk).min(RENAME_COPY_MAX);
+                if e.data_len > cap {
+                    return Err(FsError::InvalidArg);
+                }
                 let mut buf = vec![0u8; e.data_len as usize];
-                with_vol_locked(disk, |v, _| {
-                    let bm = find_bitmap(v)?;
+                with_vol_locked(disk, |v| {
                     chain_read(v, &e, 0, &mut buf)?;
-                    let _ = bm;
                     Ok(())
                 })?;
                 Some(buf)
@@ -991,7 +1137,7 @@ pub fn rename(disk: usize, old_rel: &str, new_rel: &str) -> Result<(), FsError> 
         }
     };
     if let Some(data) = data {
-        self::create(disk, new_rel)?;
+        self::create(disk, new_rel, 0o644)?;
         self::write_at(disk, new_rel, 0, &data)?;
         self::unlink(disk, old_rel)?;
     }
@@ -1005,7 +1151,11 @@ pub fn exists(disk: usize, rel: &str) -> bool {
 pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
     let rel = rel.trim_start_matches('/');
     let mut written = 0usize;
+    // emitted = 本次**实际写出**的条目数;skipped = 被 start 跳过的条目数。
+    // 二者必须分开:调用方把返回值当"增量"用来推进 start,若把跳过的
+    // 条目也算进增量,start 会越过实际条目 → 后续条目永远读不到。
     let mut emitted = 0usize;
+    let mut skipped = 0usize;
     let _ = with_vol(disk, |v| {
         let (dir_cluster, ent) = resolve(v, rel)?;
         let dc = match &ent {
@@ -1017,8 +1167,8 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
             if e.name == "." || e.name == ".." {
                 return false;
             }
-            if emitted < start {
-                emitted += 1;
+            if skipped < start {
+                skipped += 1;
                 return false;
             }
             let is_dir = e.attrs & ATTR_DIRECTORY != 0;
@@ -1100,7 +1250,7 @@ pub fn volume_write_name(disk: usize, name: &str) {
     if self::exists(disk, "/.forma-volname") {
         let _ = truncate(disk, "/.forma-volname", 0);
     } else {
-        let _ = create(disk, "/.forma-volname");
+        let _ = create(disk, "/.forma-volname", 0o644);
     }
     let _ = write_at(disk, "/.forma-volname", 0, name.as_bytes());
 }
@@ -1200,17 +1350,22 @@ pub fn mkfs_exfat(disk: usize) -> Result<(), FsError> {
     }
     set_fat_entry_raw(disk, fat_off, 0, 0xFFFF_FFF8)?;
     set_fat_entry_raw(disk, fat_off, 1, EOC)?;
-    // 簇堆清零(只清前 2 簇:根目录+位图;其余零落盘=已零,blkcache 全新盘
-    // 下层为 0——但数据盘可能有旧内容,故整堆清零太贵;簇只有位图标 1
-    // 才有效,旧内容无害)
-    let mut root = [0u8; 4096]; // 1 簇(4KB)
-    let mut bm_data = vec![0u8; ((cluster_count as usize) + 7) / 8 + 8];
-    bm_data[0] = 0b0000_0011; // 簇 2(根)、簇 3(位图)已用
+    // 分配位图:覆盖 cluster_count 个簇 → bm_len 字节;按 FAT 链跨多簇存放。
+    // 此前只写 4096 字节(1 簇)却声明 bm_len = (cluster_count+7)/8
+    // (1 GiB 卷 = 32736 字节)→ 高编号簇的分配位落在**数据簇**里 →
+    // 同一簇被分配两次 → 数据损坏。
+    let cluster_bytes = (1u64 << spc_shift) * 512; // 每簇字节数
+    let bm_len = ((cluster_count as u64) + 7) / 8;
+    let bm_clusters = ((bm_len + cluster_bytes - 1) / cluster_bytes).max(1) as u32;
+    // 根目录(簇 2)+ 位图(bm_clusters 个簇)至少要留一个数据簇
+    if cluster_count < 1 + bm_clusters + 1 {
+        return Err(FsError::NoSpace);
+    }
     // 根目录:位图 EntrySet(0x81)+ 结束
+    let mut root = [0u8; 4096]; // 1 簇(4KB)
     root[0] = 0x81;
     root[1] = 0x00; // First bitmap
-    root[4..8].copy_from_slice(&3u32.to_le_bytes());
-    let bm_len = ((cluster_count as u64) + 7) / 8;
+    root[4..8].copy_from_slice(&3u32.to_le_bytes()); // 位图首簇 = 3
     root[8..16].copy_from_slice(&bm_len.to_le_bytes());
     let v = ExFatVol {
         disk,
@@ -1222,11 +1377,31 @@ pub fn mkfs_exfat(disk: usize) -> Result<(), FsError> {
         root_cluster,
     };
     blk_write(disk, v.cluster_byte_off(2), &root[..4096])?;
-    // 位图簇(簇 3)
-    let mut bm_cluster = vec![0u8; 4096];
-    let take = (bm_data.len()).min(4096);
-    bm_cluster[..take].copy_from_slice(&bm_data[..take]);
-    blk_write(disk, v.cluster_byte_off(3), &bm_cluster)?;
+    // 位图数据:bm_len 字节,置位"已用"簇(根目录 + 位图自身占用的簇)。
+    let mut bm_data = vec![0u8; bm_len as usize];
+    for c in 2..=(2 + bm_clusters) {
+        let bit = (c - 2) as usize;
+        bm_data[bit / 8] |= 1u8 << (bit % 8);
+    }
+    // 位图按 FAT 链跨 bm_clusters 个簇存放:逐簇写 FAT 链 + 数据。
+    let cb = cluster_bytes as usize;
+    let mut page = vec![0u8; cb];
+    for i in 0..bm_clusters as usize {
+        let c = 3 + i as u32;
+        // FAT 链:3 → 4 → … → 末簇(EOC)
+        if i + 1 < bm_clusters as usize {
+            set_fat_entry_raw(disk, fat_off, c, 3 + i as u32 + 1)?;
+        } else {
+            set_fat_entry_raw(disk, fat_off, c, EOC)?;
+        }
+        let start = i * cb;
+        let take = (bm_len as usize - start).min(cb);
+        for b in page.iter_mut() {
+            *b = 0;
+        }
+        page[..take].copy_from_slice(&bm_data[start..start + take]);
+        blk_write(disk, v.cluster_byte_off(c), &page)?;
+    }
     Ok(())
 }
 

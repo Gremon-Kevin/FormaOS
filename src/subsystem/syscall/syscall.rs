@@ -57,7 +57,7 @@ fn sys_schedstat(pid: i32) -> u64 {
 }
 
 fn sys_last_sched(pid: i32) -> u64 {
-/// SYS_LAST_SCHED(384): init 看门狗活性判定——返回进程所有线程最近一??
+/// SYS_LAST_SCHED(755): init 看门狗活性判定——返回进程所有线程最近一??
 /// 被调度器选中的时刻（time::ticks()）的最大值。轻负载服务（tty/sysmgr
 /// ??10ms 醒来一次）每次运行不足一 ?tick，runtime_ticks 不推进但
 /// last_sched_tick 必推进，看门狗以此判僵死避免误杀。pid<=0 返 ??0??
@@ -83,7 +83,7 @@ fn sys_last_sched(pid: i32) -> u64 {
 }
 
 fn sys_sched_setaffinity(pid: i32, _len: u64, mask_ptr: u64) -> i32 {
-/// SYS_SCHED_SETAFFINITY(378)/GETAFFINITY(379): CPU 亲和位码读写。
+/// SYS_SCHED_SETAFFINITY(753)/GETAFFINITY(754): CPU 亲和位码读写。
     let mut buf = [0u8; 8];
     if copy_from_user(mask_ptr, &mut buf).is_err() {
         return EFAULT;
@@ -167,7 +167,7 @@ fn sys_syslog(kind: i32, buf: u64, len: usize) -> i32 {
     n as i32
 }
 
-/// SYS_DSM_DEVLIST(351): DSM 设备列表枚举。返回所有已注册 DSM 设备的
+/// SYS_DSM_DEVLIST(800): DSM 设备列表枚举。返回所有已注册 DSM 设备的
 ///   [4..) 条目数组，每条 44 字节：name[24] + class u32 + ...
 ///            + active u32 + slot u32
 fn sys_dsm_devlist(buf: u64, max: u32) -> i32 {
@@ -209,7 +209,7 @@ fn sys_dsm_devlist(buf: u64, max: u32) -> i32 {
 }
 
 fn sys_dsm_driver_register(name_ptr: u64, class: u32) -> i32 {
-/// SYS_DSM_DRIVER_REGISTER(352): 注册用户态 DSM 驱动，返回 driver id。
+/// SYS_DSM_DRIVER_REGISTER(801): 注册用户态 DSM 驱动，返回 driver id。
     if name_ptr == 0 || check_user_ptr(name_ptr, 24).is_err() {
         return EFAULT;
     }
@@ -221,11 +221,11 @@ fn sys_dsm_driver_register(name_ptr: u64, class: u32) -> i32 {
 }
 
 fn sys_dsm_heartbeat(slot: usize) -> i32 {
-/// SYS_DSM_DRIVER_HEARTBEAT(353): 驱动心跳上报（类似 touch）。
+/// SYS_DSM_DRIVER_HEARTBEAT(802): 驱动心跳上报（类似 touch）。
     crate::driver::driver_heartbeat(slot)
 }
 
-/// SYS_DSM_EVENTS(354): 取 DSM 事件队列，非阻塞。
+/// SYS_DSM_EVENTS(804): 取 DSM 事件队列，非阻塞。
 ///   [8..12) pid u32
 ///   [12..16) pad
 fn sys_dsm_events(buf: u64, max: u32) -> i32 {
@@ -255,17 +255,17 @@ fn sys_dsm_events(buf: u64, max: u32) -> i32 {
 }
 
 fn sys_dsm_hb_age(slot: usize) -> i64 {
-/// SYS_DSM_HB_AGE(355): 查驱动心跳年龄（最久未心跳的驱动）。
+/// SYS_DSM_HB_AGE(805): 查驱动心跳年龄（最久未心跳的驱动）。
     crate::driver::driver_hb_age(slot)
 }
 
 fn sys_dsm_driver_unregister(slot: usize) -> i32 {
-/// SYS_DSM_DRIVER_UNREGISTER(356): 注销 DSM 驱动。
+/// SYS_DSM_DRIVER_UNREGISTER(803): 注销 DSM 驱动。
     crate::driver::driver_unregister(slot)
 }
 
 fn sys_dsm_set_state(slot: usize, state: u32) -> i32 {
-/// SYS_DSM_SET_STATE(357): 设置 DSM 驱动状态。
+/// SYS_DSM_SET_STATE(806): 设置 DSM 驱动状态。
     let state = match state {
         0 => crate::driver::DriverState::Present,
         1 => crate::driver::DriverState::Bound,
@@ -386,18 +386,24 @@ fn proc_slot_for_pid(pid: u32) -> Option<usize> {
         .position(|p| p.pid == pid && p.state != ProcState::Free)
 }
 
-pub(crate) fn current_proc_slot() -> usize {
+/// 当前进程在进程表中的槽位。
+///
+/// 存量修复:此前 pid 不在进程表内时**静默回退到 slot 0**(空闲进程)——
+/// 之后每一次 `procs[slot]` 访问都打到空闲进程身上(改它的 fd 表、信号
+/// 掩码、环境块、cap 表……)。现在返回 `None`,由调用方按 ESRCH 失败返回,
+/// 不再误伤空闲进程。
+pub(crate) fn current_proc_slot() -> Option<usize> {
     // fd 分配：在当前进程的 caps 表中找一个空位。
     let pid = sched::current_pid();
     // 返回 fd（表索引）；满则扩容。
     if let Some((cpid, slot)) = crate::percpu::cached_proc_slot() {
         if cpid == pid {
-            return slot;
+            return Some(slot);
         }
     }
-    let slot = proc_slot_for_pid(pid).unwrap_or(0);
+    let slot = proc_slot_for_pid(pid)?;
     crate::percpu::set_cached_proc_slot(pid, slot);
-    slot
+    Some(slot)
 }
 
 /// fd 表上限(存量修复:此前无上限——dup2 任意大 newfd 一次性扩容数十 MB
@@ -434,14 +440,24 @@ fn fd_set_cloexec_bit(slot: usize, fd: usize, on: bool) {
     }
 }
 
-fn set_fd_entry(slot: usize, fd: usize, entry: CapEntry) {
+/// fd 表项安装。返回 false = 扩容失败(条目**未**安装)——调用方必须据此
+/// 报错,不能返回一个从未安装的 fd(存量修复:此前扩容失败时静默跳过,
+/// dup2/F_DUPFD 仍返回 newfd,调用方拿到幽灵描述符)。
+fn set_fd_entry(slot: usize, fd: usize, entry: CapEntry) -> bool {
     let mut procs = process::table_locked();
     let len = procs[slot].caps.len();
-    if fd >= len && procs[slot].caps.try_reserve(fd + 1 - len).is_ok() {
+    if fd >= len {
+        if procs[slot].caps.try_reserve(fd + 1 - len).is_err() {
+            return false;
+        }
         procs[slot].caps.resize_with(fd + 1, CapEntry::free);
     }
-    if let Some(dst) = procs[slot].caps.get_mut(fd) {
-        *dst = entry;
+    match procs[slot].caps.get_mut(fd) {
+        Some(dst) => {
+            *dst = entry;
+            true
+        }
+        None => false,
     }
 }
 
@@ -711,12 +727,12 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_WRITE as u64 => sys_write(a as u32, b, c as u32),
         n if n == abi::SYS_OPEN as u64 => {
             let t0 = crate::time::now_ns();
-            let r = sys_open(a, b as u32);
+            let r = sys_open(a, b as u32, c as u32);
             // 启动遥测:open(含路径解析)耗时(µs)。
             crate::flight::trace(25, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
         }
-        n if n == abi::SYS_OPENAT as u64 => sys_openat(a as i32, b, c as u32),
+        n if n == abi::SYS_OPENAT as u64 => sys_openat(a as i32, b, c as u32, d as u32),
         n if n == abi::SYS_MKDIRAT as u64 => sys_mkdirat(a as i32, b, c as u32),
         n if n == abi::SYS_CLOSE as u64 => sys_close(a as u32),
         n if n == abi::SYS_CLOSE_RANGE as u64 => sys_close_range(a as u32, b as u32, c as u32),
@@ -915,15 +931,17 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
         n if n == abi::SYS_FB_INFO as u64 => return sys_fb_info(a, b as u32) as i64 as u64,
         n if n == abi::SYS_FB_BLIT as u64 => {
             let r = sys_fs::sys_fb_blit(a, b, c);
-            return (r as u64) & 0xFFFFFFFF;
+            // 统一符号扩展 64 位 errno(此前 & 0xFFFFFFFF 零扩展:原始 syscall
+            // 消费者按 rax<0 判错会把 0xFFFFFFEA 当成功)。
+            return (r as i64) as u64;
         },
         n if n == abi::SYS_FB_TAKEOVER as u64 => {
             let r = sys_fs::sys_fb_takeover();
-            return (r as u64) & 0xFFFFFFFF;
+            return (r as i64) as u64;
         },
         n if n == abi::SYS_FB_RELEASE as u64 => {
             let r = sys_fs::sys_fb_release();
-            return (r as u64) & 0xFFFFFFFF;
+            return (r as i64) as u64;
         },
         n if n == abi::SYS_FB_SNAPSHOT as u64 => {
             return sys_fs::sys_fb_snapshot(a, b as u32) as i64 as u64;

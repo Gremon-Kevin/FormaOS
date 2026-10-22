@@ -20,7 +20,8 @@ const POLLNVAL: u16 = 0x0020;
 
 fn pty_idx_of(fd: u32) -> Option<usize> {
 /// ??pty   λ      master/slave fd    ɣ   ??pty      None??
-    match fd_entry(current_proc_slot(), fd as usize).object {
+    let slot = current_proc_slot()?;
+    match fd_entry(slot, fd as usize).object {
         process::CapObject::PtyMaster(i) => Some(i as usize),
         process::CapObject::PtySlave(i) => Some(i as usize),
         _ => None,
@@ -31,7 +32,8 @@ fn poll_fd_entry(fd: i32) -> Option<process::CapEntry> {
     if fd < 0 {
         return None;
     }
-    Some(fd_entry(current_proc_slot(), fd as usize))
+    let slot = current_proc_slot()?;
+    Some(fd_entry(slot, fd as usize))
 }
 
 pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
@@ -165,7 +167,8 @@ fn termios_from_raw(raw: &[u8; 60]) -> crate::pty::Termios {
 }
 
 pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
-    if fd_entry(current_proc_slot(), fd as usize).is_free() {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    if fd_entry(slot, fd as usize).is_free() {
         return EBADF;
     }
     match request {
@@ -265,7 +268,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             if check_user_ptr(arg_ptr, 4).is_err() {
                 return EFAULT;
             }
-            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let entry = fd_entry(slot, fd as usize);
             let available = match entry.object {
                 process::CapObject::Stdin => crate::driver::uartchan::pending(),
                 process::CapObject::PortRecv(idx) => crate::ipc_port::port_stream_available(idx as u32),
@@ -284,7 +287,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             // 取 pty 默认号（master/slave fd 均可）；arg 指向 int。
                 return EFAULT;
             }
-            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let entry = fd_entry(slot, fd as usize);
             let idx = match entry.object {
                 process::CapObject::PtyMaster(i) => i as u32,
                 process::CapObject::PtySlave(i) => i as u32,
@@ -301,7 +304,7 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
             // 以 master fd 可调用；arg 指向 int，0 = 解锁，非 0 = 上锁。
                 return EFAULT;
             }
-            let entry = fd_entry(current_proc_slot(), fd as usize);
+            let entry = fd_entry(slot, fd as usize);
             let idx = match entry.object {
                 process::CapObject::PtyMaster(i) => i as usize,
                 _ => return ENOTTY,
@@ -331,8 +334,18 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
     }
 }
 
+/// poll(2) 单次可提交的 fd 数上限(内核 revents 缓冲 32 项)。
+const POLL_MAX_FDS: usize = 32;
+
 pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
-    let count = (nfds as usize).min(32);
+    // 存量修复:此前静默把 nfds 截到 32——超出部分的 fd 既没被轮询,
+    // 其 revents 也从不写回,调用方读到的是**陈旧** revents(静默错答)。
+    // 内核 revents 缓冲只支持 32 项,超出返 EINVAL(让调用方知道),
+    // 而不是给一份半真半假的答案。
+    if nfds as usize > POLL_MAX_FDS {
+        return EINVAL;
+    }
+    let count = nfds as usize;
     if count == 0 {
         return 0;
     }
@@ -515,13 +528,32 @@ pub(super) fn sys_select(
         if ready != 0 || timeout_ns == Some(0) || expired {
             for (ptr, mask) in [(read_ptr, rr), (write_ptr, ww), (except_ptr, xx)] {
                 if ptr != 0 {
-                    
+
                     if copy_to_user(ptr, &mask.to_le_bytes()).is_err() {
                         return EFAULT;
                     }
                 }
             }
             return ready;
+        }
+        // 存量修复:NULL timeout(无限等待)此前是 ring 0 里开中断自旋——
+        // 烧掉一整个核、永不让出,调用方还可能永远等不到事件。改用与
+        // sys_poll 相同的 kind=3 阻塞路径:标记 Blocked 并让出 CPU,
+        // 由端口/信号的生产者唤醒后重放本 syscall。
+        if timeout_ns.is_none() {
+            let pid = crate::sched::current_pid();
+            let mut procs = crate::process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                let cur_tid = crate::sched::current_tid();
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                    t.ipc_wait_kind = 3;
+                    t.ipc_wait_id = 0;
+                    t.state = process::ThreadState::Blocked;
+                    crate::flight::trace(3, crate::sched::current_pid() as u64);
+                }
+            }
+            drop(procs);
+            return block_and_restart_syscall();
         }
         unsafe {
             core::arch::asm!("sti", options(nomem, nostack));

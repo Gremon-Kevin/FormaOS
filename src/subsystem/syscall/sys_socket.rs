@@ -4,8 +4,8 @@
 
 use super::{
     check_user_ptr, copy_from_user, copy_to_user, current_proc_slot,
-    EAFNOSUPPORT, EAGAIN, EBADF, ECONNREFUSED, EINVAL, EISCONN, ENOMEM, ENOTCONN, EOPNOTSUPP,
-    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT,
+    EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EISCONN, EMSGSIZE, ENOMEM, ENOTCONN, EOPNOTSUPP,
+    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH,
 };
 use super::sys_ipc::{cap_entry, set_cap_entry};
 use crate::syscall::block_and_restart_syscall;
@@ -20,10 +20,15 @@ fn sock_obj(slot: usize, fd: usize) -> Option<u32> {
 }
 
 /// DGRAM 记录拷出:载荷 → buf,源地址 → sockaddr。
+///
+/// `addrlen` 是 **socklen_t\***(libc `recvfrom` 约定:传入容量、回收真实
+/// 长度),与 `sendto` 的第 6 参(长度值)不同。`addr_cap` 是调用方声明的
+/// sockaddr 缓冲容量。
 fn copy_dgram_out(
     buf: u64,
     len: u64,
     addr: u64,
+    addr_cap: usize,
     addrlen: u64,
     payload: alloc::vec::Vec<u8>,
     src: socket::NetAddr,
@@ -34,18 +39,20 @@ fn copy_dgram_out(
     }
     if addr != 0 {
         let (bytes, real) = socket::make_sockaddr(&src);
-        let outlen = (addrlen as usize).min(bytes.len());
-        let _ = copy_to_user(addr, &bytes[..outlen]);
-        if addrlen >= 4 {
-            let _ = copy_to_user(addrlen, &(real as u32).to_le_bytes());
+        // 只写调用方声明容量内的字节(POSIX:min(*addrlen, sizeof(sockaddr)))。
+        let outlen = addr_cap.min(bytes.len());
+        if outlen > 0 && copy_to_user(addr, &bytes[..outlen]).is_err() {
+            return EFAULT;
         }
+        // 回写真实长度(socklen_t* 约定);失败不掩盖已交付的载荷。
+        let _ = copy_to_user(addrlen, &(real as u32).to_le_bytes());
     }
     n as i32
 }
 
 /// socket(domain, type, protocol) -> fd
 pub(super) fn sys_socket(domain: u64, type_: u64, _protocol: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = socket::socket_create(domain as u16, (type_ & 0xFF) as u16) else {
         return EAFNOSUPPORT;
     };
@@ -62,7 +69,7 @@ pub(super) fn sys_socket(domain: u64, type_: u64, _protocol: u64) -> i32 {
 
 /// bind(fd, sockaddr*, len)
 pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     if len < 8 || check_user_ptr(addr, len).is_err() {
         return EFAULT;
@@ -86,7 +93,7 @@ pub(super) fn sys_bind(fd: u64, addr: u64, len: u64) -> i32 {
 
 /// listen(fd, backlog):登记 listener 并向 netstack 推 listen 请求。
 pub(super) fn sys_listen(fd: u64, backlog: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     match socket::socket_kind(idx) {
         Some((_, socket::SOCK_STREAM)) => {
@@ -105,7 +112,7 @@ pub(super) fn sys_listen(fd: u64, backlog: u64) -> i32 {
 /// connect(fd, sockaddr*, len):UDP = 记录对端;STREAM = netstack TCP
 /// (阻塞至连接建立,res type=8 置 established;10s 超时)。
 pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     if len < 8 || check_user_ptr(addr, len).is_err() {
         return EFAULT;
@@ -163,16 +170,31 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
 }
 
 /// sendto(fd, buf, len, flags, addr*, addrlen)
+///
+/// 第 6 参 `addrlen` 是**长度值**(与 recvfrom 的 socklen_t* 不同)。
 pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     if len == 0 {
         return 0;
     }
+    // 存量修复(安全):len 是用户给的裸 u64——此前直接 alloc::vec![0u8; len]
+    // 让普通用户一次请求就能吃掉内核堆(alloc_error_handler 是
+    // panic!("kernel OOM")+abort,整机挂)。按 64 KiB 封顶,超出返 EMSGSIZE
+    // (与 sys_read 的 32 KiB 封顶、sys_ioq 的 4096 同款纪律)。
+    const MAX_SEND: u64 = 64 * 1024;
+    if len > MAX_SEND {
+        return EMSGSIZE;
+    }
     if check_user_ptr(buf, len).is_err() {
         return EFAULT;
     }
-    let mut payload = alloc::vec![0u8; len as usize];
+    // 预分配失败走 ENOMEM 而不是 alloc_error_handler(整机 abort)。
+    let mut payload = alloc::vec::Vec::new();
+    if payload.try_reserve_exact(len as usize).is_err() {
+        return ENOMEM;
+    }
+    payload.resize(len as usize, 0);
     if copy_from_user(buf, &mut payload).is_err() {
         return EFAULT;
     }
@@ -220,14 +242,33 @@ pub(super) fn sys_send(fd: u64, buf: u64, len: u64, flags: u64) -> i32 {
 }
 
 /// recvfrom(fd, buf, len, flags, addr*, addrlen*) -> 载荷字节数
+///
+/// ABI 说明(存量修复):第 6 参 `addrlen` 是 **socklen_t\***(libc `recvfrom`
+/// 传 `&mut socklen_t`),不是长度值——`sendto` 的第 6 参才是长度。此前的
+/// 实现把 `addrlen` 当长度用(容量取 `min(addrlen, 16)`,恒为 16),并额外
+/// 往 `addrlen` 这个「长度值」上写 4 字节真实长度。现按 socklen_t* 约定:
+/// 先读调用方声明的 sockaddr 容量 → 只写容量内的字节 → 回写真实长度。
 pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     if len > 0 && check_user_ptr(buf, len).is_err() {
         return EFAULT;
     }
-    if addr != 0 && check_user_ptr(addr, addrlen.min(128)).is_err() {
-        return EFAULT;
+    // 源地址容量:调用方在 *addrlen 里声明 sockaddr 缓冲大小。
+    let mut addr_cap = 0usize;
+    if addr != 0 {
+        if check_user_ptr(addrlen, 4).is_err() {
+            return EFAULT;
+        }
+        let mut raw = [0u8; 4];
+        if copy_from_user(addrlen, &mut raw).is_err() {
+            return EFAULT;
+        }
+        addr_cap = u32::from_le_bytes(raw) as usize;
+        // sockaddr 最大 28B(sockaddr_in6);容量只用于裁剪拷贝长度。
+        if check_user_ptr(addr, addr_cap.min(28) as u64).is_err() {
+            return EFAULT;
+        }
     }
     if socket::socket_shutdown_flags(idx) & 1 != 0 {
         return 0; // 读端关闭:EOF
@@ -237,7 +278,9 @@ pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, 
             // MSG_DONTWAIT:非阻塞语义
             if _flags & 0x40 != 0 {
                 return match socket::udp_recv_record(idx) {
-                    Some((payload, src)) => copy_dgram_out(buf, len, addr, addrlen, payload, src),
+                    Some((payload, src)) => {
+                        copy_dgram_out(buf, len, addr, addr_cap, addrlen, payload, src)
+                    }
                     None => EAGAIN,
                 };
             }
@@ -271,11 +314,11 @@ pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, 
                         }
                     }
                     drop(procs);
-                    return copy_dgram_out(buf, len, addr, addrlen, payload, src);
+                    return copy_dgram_out(buf, len, addr, addr_cap, addrlen, payload, src);
                 }
                 return block_and_restart_syscall();
             };
-            copy_dgram_out(buf, len, addr, addrlen, payload, src)
+            copy_dgram_out(buf, len, addr, addr_cap, addrlen, payload, src)
         }
         Some((_, socket::SOCK_STREAM)) => {
             // 流 = 字节投影:rx 端口上每条记录是一块连续字节,recv 返回
@@ -336,7 +379,7 @@ pub(super) fn sys_recv(fd: u64, buf: u64, len: u64, flags: u64) -> i32 {
 
 /// getsockname(fd, addr*, len*)
 pub(super) fn sys_getsockname(fd: u64, addr: u64, lenp: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     let Some(sa) = socket::socket_local(idx) else {
         return EINVAL;
@@ -346,7 +389,7 @@ pub(super) fn sys_getsockname(fd: u64, addr: u64, lenp: u64) -> i32 {
 
 /// getpeername(fd, addr*, len*)
 pub(super) fn sys_getpeername(fd: u64, addr: u64, lenp: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     let Some(sa) = socket::socket_peer(idx) else {
         return ENOTCONN;
@@ -376,7 +419,7 @@ fn write_sockaddr(addr: u64, lenp: u64, a: &socket::NetAddr) -> i32 {
 
 /// getsockopt(fd, level, optname, optval*, optlen*)——M2:返回 0 值占位。
 pub(super) fn sys_getsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optlen: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     if sock_obj(slot, fd as usize).is_none() {
         return EBADF;
     }
@@ -390,7 +433,7 @@ pub(super) fn sys_getsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optle
 
 /// setsockopt(fd, level, optname, optval*, optlen)——M2:吞掉(SO_* 白名单略)。
 pub(super) fn sys_setsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optlen: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     if sock_obj(slot, fd as usize).is_none() {
         return EBADF;
     }
@@ -402,7 +445,7 @@ pub(super) fn sys_setsockopt(fd: u64, _level: u64, _opt: u64, optval: u64, optle
 
 /// shutdown(fd, how)
 pub(super) fn sys_shutdown(fd: u64, how: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     socket::socket_shutdown(idx, how as i32);
     0
@@ -411,7 +454,7 @@ pub(super) fn sys_shutdown(fd: u64, how: u64) -> i32 {
 /// accept(fd, addr*, len*):从 listener 的 pending 队列取子 socket
 /// (netstack res type=6 入队);无连接时阻塞等待。
 pub(super) fn sys_accept(fd: u64, addr: u64, _len: u64, _flags: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
     if !socket::tcp_listening(idx) {
         return EINVAL;

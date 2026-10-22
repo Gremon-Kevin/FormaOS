@@ -306,7 +306,7 @@ pub fn ptrace_syscall_enter(frame: *mut TrapFrame) -> bool {
     if crate::process::TRACED_PROCS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
         return false;
     }
-    let slot = super::current_proc_slot();
+    let Some(slot) = super::current_proc_slot() else { return false; };
     let (tracer, want_stop) = {
         let procs = process::table_locked();
         (procs[slot].tracer, procs[slot].trace_mode == 1)

@@ -296,7 +296,7 @@ fn effective_group(pid: i32) -> u32 {
 ///   ǰ     Ƿ    δ    δ     Ե  źţ   ҵ  ?? ն  ź  ã ??///     ϵͳ   û  Ѻ ݴ˷ ??EINTR     trap     ·  ??deliver_signals
 pub fn has_pending_unignored() -> bool {
 /// 处理默认动作（SIGINT/QUIT/TSTP 等），避免重放后再阻塞吞掉信号。
-    let slot = crate::syscall::current_proc_slot();
+    let Some(slot) = crate::syscall::current_proc_slot() else { return false; };
     let procs = process::table_locked();
     let p = &procs[slot];
     for s in 0..process::NSIG {
@@ -351,7 +351,18 @@ pub(super) fn sys_sigaction(sig: u32, handler: u64) -> i32 {
     if sig == process::SIGKILL {
         return EINVAL;
     }
-    let slot = current_proc_slot();
+    // 存量修复(安全):handler 是用户给的裸地址,此前直接写进 sig_handlers
+    // 并作为 iret 的返回目标。非规范地址让 ring 0 执行 iretq 时触发 #GP,
+    // exc_gp 见 f.cs&3==0 → crash_dump()+hlt——普通用户一次 sigaction 即可
+    // 让整机停机。只接受 SIG_DFL/SIG_IGN 哨兵或 [USER_BASE, USER_MAX) 内的
+    // 用户态地址。
+    if handler != process::SIG_DFL
+        && handler != process::SIG_IGN
+        && (handler < vmm::USER_BASE || handler >= vmm::USER_MAX)
+    {
+        return EFAULT;
+    }
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     let old = procs[slot].sig_handlers[sig as usize];
     procs[slot].sig_handlers[sig as usize] = handler as u64;
@@ -359,32 +370,52 @@ pub(super) fn sys_sigaction(sig: u32, handler: u64) -> i32 {
 }
 
 pub(super) fn sys_sigrestorer(addr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     process::table_locked()[slot].sig_restorer = addr as u64;
     0
 }
 
 pub(super) fn sys_sigprocmask(how: u32, set: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     let old = procs[slot].sig_blocked;
-    let set = (set as u64) & !(1u64 << process::SIGKILL);
+    // POSIX:SIGKILL/SIGSTOP 不可被屏蔽(此前只挡了 SIGKILL)。
+    let never = (1u64 << process::SIGKILL) | (1u64 << process::SIGSTOP);
+    let set = (set as u64) & !never;
     let new = match how {
         SIG_BLOCK => old | set,
         SIG_UNBLOCK => old & !set,
         SIG_SETMASK => set,
         _ => return EINVAL,
-    };
+    } & !never;
     procs[slot].sig_blocked = new;
     old as i32
 }
+
+// -----------------------------------------------------------------------
+// sys_sigreturn
+// -----------------------------------------------------------------------
+/// 信号帧里禁止出现的 RFLAGS 位。
+///   bit 6  TF  trap flag —— ring 3 可用 POPFQ 置位;置位后下一条用户指令
+///         触发 #DB,而 idt_entry.rs 把 ring-3 的 #DB 路由进**未认证**的
+///         gdbstub(可经串口读写任意内核内存并永久阻塞)。信号帧完全由用户
+///         控制 → sigreturn 恢复 TF = 一步登顶内核。
+///   bit 10 DF  方向标志 —— 用户态字符串指令的方向;内核恢复时保留会让
+///         后续约定(以及部分内核态字符串例程)出现方向性偏差。
+///   其余为原有拒绝位(NP/IOPL/NT/VM 等特权位)。
+const RFLAGS_FORBIDDEN: u64 =
+    (1 << 6) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 17);
+/// 投递信号帧时从用户上下文里清掉的位(TF/DF)。用户若自行置了 TF,信号
+/// 投递后即丢失——内核生成的帧永远不带 TF,sigreturn 的拒绝位才不会
+/// 误伤正常 handler 返回(Linux 同款:进入 handler 前清 TF/DF)。
+const RFLAGS_CLEAR_ON_DELIVERY: u64 = (1 << 6) | (1 << 10);
 
 pub(super) fn sys_sigreturn() -> i32 {
     let fr = current_trapframe();
     if fr.is_null() {
         return EFAULT;
     }
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     let pd = procs[slot].page_dir;
 
@@ -405,7 +436,7 @@ pub(super) fn sys_sigreturn() -> i32 {
         || sf.rip >= vmm::USER_MAX
         || sf.rsp < vmm::USER_BASE
         || sf.rsp >= vmm::USER_MAX
-        || sf.rflags & ((1 << 12) | (1 << 13) | (1 << 14) | (1 << 17)) != 0
+        || sf.rflags & RFLAGS_FORBIDDEN != 0
         || sf.rflags & 2 == 0
         || !vmm::is_user_page_mapped(&pd, sf.rip)
         || !vmm::is_user_page_mapped(&pd, sf.rsp)
@@ -413,13 +444,27 @@ pub(super) fn sys_sigreturn() -> i32 {
         return EFAULT;
     }
 
-    procs[slot].sig_blocked = sf.saved_blocked;
+    // FPU 区也要先校验再落盘:此前先写 rip/rsp/rflags/全部 GPR 与
+    // sig_blocked,再校验 FPU 区——校验失败返 EFAULT 时上下文已被改写一半。
+    // 现改为「先全量校验(含 FPU 合理性),后统一生效」。
+    if sf.fpu_saved != 0 {
+        let off = core::mem::offset_of!(SigFrame, fpu);
+        if !fpu_frame_sane(&buf[off..off + core::mem::size_of::<crate::process::FpuState>()]) {
+            return EFAULT;
+        }
+    }
+
+    // POSIX:SIGKILL/SIGSTOP 不可被屏蔽。saved_blocked 由用户控制,直接采纳
+    // 等于允许用户自己把 SIGKILL 屏蔽掉。
+    procs[slot].sig_blocked = sf.saved_blocked
+        & !((1u64 << process::SIGKILL) | (1u64 << process::SIGSTOP));
 
     unsafe {
         let f = &mut *fr;
         f.rip = sf.rip;
         f.rsp = sf.rsp;
-        f.rflags = sf.rflags;
+        // 双重保险:即便上面的拒绝位被绕过,恢复时也强制清掉 TF/DF 等。
+        f.rflags = sf.rflags & !RFLAGS_FORBIDDEN;
         f.rax = sf.rax;
         f.rbx = sf.rbx;
         f.rcx = sf.rcx;
@@ -440,11 +485,8 @@ pub(super) fn sys_sigreturn() -> i32 {
     // 校验后同步线程槽与硬件(置 TS,下一次 FPU 使用经 #NM 从槽重放,
     // 槽与硬件已一致)。帧是用户可控内存——fpu_frame_sane 拒绝非法帧,
     // 否则构造的 XSTATE_BV/MXCSR 可让内核 xrstor/fxrstor #GP。
+    // (帧已在上面统一校验过,此处只做落地。)
     if sf.fpu_saved != 0 {
-        let off = core::mem::offset_of!(SigFrame, fpu);
-        if !fpu_frame_sane(&buf[off..off + core::mem::size_of::<crate::process::FpuState>()]) {
-            return EFAULT;
-        }
         let cur_tid = crate::sched::current_tid();
         if let Some(t) = procs[slot]
             .threads
@@ -472,7 +514,8 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
         return;
     }
 
-    let slot = current_proc_slot();
+    // 进程不在表内(理论上不可达):无信号可投递。
+    let Some(slot) = current_proc_slot() else { return; };
     loop {
         let (sig, handler, pid) = {
             let mut procs = process::table_locked();
@@ -545,7 +588,9 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
     let sf = SigFrame {
         rip: f.rip,
         rsp: f.rsp,
-        rflags: f.rflags,
+        // TF/DF 不进帧:否则用户自设的 TF 会让 sigreturn 的拒绝位误伤
+        // 正常返回(也会给「帧内藏 TF」留下可乘之机)。
+        rflags: f.rflags & !RFLAGS_CLEAR_ON_DELIVERY,
         rax: f.rax,
         rbx: f.rbx,
         rcx: f.rcx,

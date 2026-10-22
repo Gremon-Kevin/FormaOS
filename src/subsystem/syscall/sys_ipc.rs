@@ -1,34 +1,34 @@
 // sys_ipc.rs — IPC syscall implementations (320-343)
 //
-// Syscall numbers:
-//   320  port_create(rt_class) -> cap_fd
-//   321  port_send(cap_fd, msg_ptr, msg_len, caps_ptr, caps_len) -> i32
-//   322  port_recv(cap_fd, msg_ptr, msg_len, caps_ptr, caps_len) -> i32
-//   323  port_tryrecv(cap_fd, msg_ptr, msg_len) -> i32
-//   324  sig_create(init_count) -> cap_fd
-//   325  sig_post(cap_fd) -> i32
-//   326  sig_wait(cap_fd) -> i32
-//   327  sig_trywait(cap_fd) -> i32
-//   328  shm_create(size) -> cap_fd
-//   329  shm_map(cap_fd) -> u64
-//   330  shm_unmap(cap_fd) -> i32
-//   331  shm_get_attrs(cap_fd, out_ptr) -> i32
-//   332  shm_resize(cap_fd, new_size) -> i32
-//   333  ns_create(name_ptr) -> cap_fd
-//   334  ns_register(ns_cap, port_cap_fd) -> i32
-//   335  ns_lookup(name_ptr, out_cap_ptr) -> i32
-//   336  ns_list(buf_ptr, buf_len) -> i32
-//   337  ns_unregister(ns_cap) -> i32
-//   338  cap_close(cap_fd) -> i32
-//   339  cap_clone(cap_fd) -> new_cap_fd
-//   340  cap_get_type(cap_fd) -> i32
-//   341  port_setopt(cap_fd, opt) -> i32
-//   342  port_accept(cap_fd, out_ptr) -> i32
-//   343  port_poll(cap_fd) -> i32
+// Syscall numbers(以 abi/src/lib.rs 为准):
+//   768  port_create(rt_class) -> cap_fd
+//   769  port_send(cap_fd, msg_ptr, msg_len, caps_ptr, caps_len) -> i32
+//   770  port_recv(cap_fd, msg_ptr, msg_len, caps_ptr, caps_len) -> i32
+//   772  port_tryrecv(cap_fd, msg_ptr, msg_len) -> i32
+//   688  signal_create(init_count) -> cap_fd
+//   689  signal_post(cap_fd) -> i32
+//   690  signal_wait(cap_fd) -> i32
+//   691  signal_trywait(cap_fd) -> i32
+//   641  shm_create(size) -> cap_fd
+//   645  shm_map(cap_fd) -> u64
+//   647  shm_unmap(cap_fd) -> i32
+//   643  shm_get_attrs(cap_fd, out_ptr) -> i32
+//   646  shm_resize(cap_fd, new_size) -> i32
+//   784  ns_create(name_ptr) -> cap_fd
+//   785  ns_register(ns_cap, port_cap_fd) -> i32
+//   788  ns_lookup(name_ptr, out_cap_ptr) -> i32
+//   790  ns_list(buf_ptr, buf_len) -> i32
+//   787  ns_unregister(ns_cap) -> i32
+//   850  cap_close(cap_fd) -> i32
+//   849  cap_clone(cap_fd) -> new_cap_fd
+//   856  cap_get_type(cap_fd) -> i32
+//   774  port_setopt(cap_fd, opt) -> i32
+//   773  port_accept(cap_fd, out_ptr) -> i32
+//   771  port_poll(cap_fd) -> i32
 
 use super::{
     block_and_restart_syscall, check_user_ptr, copy_from_user, copy_to_user, copy_user_str, current_proc_slot,
-    EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSYS, EPERM, EMSGSIZE,
+    EAGAIN, EBADF, EFAULT, EINVAL, ENOENT, ENOMEM, EPERM, EMSGSIZE, ESRCH,
 };
 use crate::{ipc_namespace, ipc_port, ipc_shm, ipc_signal, process, sched};
 use process::{CapEntry, CapObject, CAP_DUP, CAP_MAP, CAP_READ, CAP_TRANSFER, CAP_WRITE};
@@ -85,7 +85,7 @@ pub(super) fn set_cap_entry(slot: usize, cap: usize, entry: CapEntry) {
 }
 
 // -----------------------------------------------------------------------
-// 320 — port_create
+// 768 — port_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_create(rt_class: u32) -> i32 {
     let rtc = match rt_class {
@@ -98,7 +98,7 @@ pub(super) fn sys_port_create(rt_class: u32) -> i32 {
         Some(id) => id,
         None => return -12,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let cap = match alloc_cap(slot) {
         Some(c) => c,
         None => {
@@ -115,7 +115,7 @@ pub(super) fn sys_port_create(rt_class: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 321 — port_send
+// 769 — port_send
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_send(
     cap_fd: u32,
@@ -124,7 +124,7 @@ pub(super) fn sys_port_send(
     caps_ptr: u64,
     caps_len: u32,
 ) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortSend(id) | CapObject::PortRecv(id) => id,
@@ -180,7 +180,7 @@ pub(super) fn sys_port_send(
 }
 
 // -----------------------------------------------------------------------
-// 322 — port_recv (blocking)
+// 770 — port_recv (blocking)
 // -----------------------------------------------------------------------
 /// 双检命中后恢复当前线程的调度状态(此前标记为 Blocked 以等待 port 唤醒)。
 fn unblock_port_recv_waiter(pid: u32) {
@@ -208,7 +208,7 @@ pub(super) fn sys_port_recv(
     caps_ptr: u64,
     caps_len: u32,
 ) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortRecv(id) => id,
@@ -216,6 +216,12 @@ pub(super) fn sys_port_recv(
     };
     if entry.rights & CAP_READ == 0 {
         return EPERM;
+    }
+    // 存量修复(数据完整性):消息在出队前先校验用户缓冲——此前先 dequeue
+    // 再拷贝且忽略 copy_to_user 失败,坏指针会让消息被静默吞掉(对端永远
+    // 等不到回复,协议层死锁)。
+    if msg_len != 0 && check_user_ptr(msg_ptr, msg_len as u64).is_err() {
+        return EFAULT;
     }
     let carried = ipc_port::port_front_cap_count(port_id);
     if let Some(count) = carried {
@@ -233,7 +239,11 @@ pub(super) fn sys_port_recv(
         match ipc_port::port_dequeue(port_id) {
             Some(mut msg) => {
                 let n = msg.data.len().min(msg_len as usize);
-                if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+                if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                    // 拷贝失败:消息(含随附 caps)放回队首,不丢消息。
+                    ipc_port::port_requeue_front(port_id, msg);
+                    return EFAULT;
+                }
                 let caps = core::mem::take(&mut msg.caps);
                 let mut output = [0u8; 32];
                 for ((new_cap, attached), bytes) in slots.into_iter().zip(caps).zip(output.chunks_exact_mut(4)) {
@@ -249,7 +259,11 @@ pub(super) fn sys_port_recv(
     match ipc_port::port_dequeue(port_id) {
         Some(msg) => {
             let n = msg.data.len().min(msg_len as usize);
-            if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+            if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                // 拷贝失败:消息放回队首(对端不被饿死),报 EFAULT。
+                ipc_port::port_requeue_front(port_id, msg);
+                return EFAULT;
+            }
             n as i32
         }
         None => {
@@ -292,7 +306,12 @@ pub(super) fn sys_port_recv(
                     slots.push(new_cap);
                 }
                 let n = msg.data.len().min(msg_len as usize);
-                if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+                if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                    // 拷贝失败:消息放回队首(不丢),线程恢复运行态。
+                    ipc_port::port_requeue_front(port_id, msg);
+                    unblock_port_recv_waiter(pid);
+                    return EFAULT;
+                }
                 let caps = core::mem::take(&mut msg.caps);
                 let mut output = [0u8; 32];
                 for ((new_cap, attached), bytes) in slots.into_iter().zip(caps).zip(output.chunks_exact_mut(4)) {
@@ -309,10 +328,10 @@ pub(super) fn sys_port_recv(
 }
 
 // -----------------------------------------------------------------------
-// 323 — port_tryrecv (non-blocking)
+// 772 — port_tryrecv (non-blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_tryrecv(cap_fd: u32, msg_ptr: u64, msg_len: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortRecv(id) => id,
@@ -321,10 +340,16 @@ pub(super) fn sys_port_tryrecv(cap_fd: u32, msg_ptr: u64, msg_len: u32) -> i32 {
     if entry.rights & CAP_READ == 0 {
         return EPERM;
     }
+    // 出队前先校验用户缓冲(否则坏指针会让消息被静默吞掉)。
+    if msg_len != 0 && check_user_ptr(msg_ptr, msg_len as u64).is_err() {
+        return EFAULT;
+    }
     match ipc_port::port_dequeue(port_id) {
         Some(msg) => {
             let n = msg.data.len().min(msg_len as usize);
             if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                // 拷贝失败:消息放回队首(不丢)。
+                ipc_port::port_requeue_front(port_id, msg);
                 return EFAULT;
             }
             n as i32
@@ -346,7 +371,7 @@ pub(super) fn sys_port_recv_timeout(
     caps_len: u32,
     timeout_ms: u32,
 ) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let port_id = match cap_entry(slot, cap_fd as usize).object {
         CapObject::PortRecv(id) => {
             if cap_entry(slot, cap_fd as usize).rights & CAP_READ == 0 { return EPERM; }
@@ -359,6 +384,10 @@ pub(super) fn sys_port_recv_timeout(
     } else {
         None
     };
+    // 出队前先校验用户缓冲(否则坏指针会让消息被静默吞掉,对端永远等不到)。
+    if msg_len != 0 && check_user_ptr(msg_ptr, msg_len as u64).is_err() {
+        return EFAULT;
+    }
     loop {
         let carried = ipc_port::port_front_cap_count(port_id);
         if let Some(count) = carried {
@@ -373,7 +402,11 @@ pub(super) fn sys_port_recv_timeout(
             }
             if let Some(mut msg) = ipc_port::port_dequeue(port_id) {
                 let n = msg.data.len().min(msg_len as usize);
-                if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+                if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                    // 拷贝失败:消息放回队首(不丢)。
+                    ipc_port::port_requeue_front(port_id, msg);
+                    return EFAULT;
+                }
                 let caps = core::mem::take(&mut msg.caps);
                 let mut output = [0u8; 32];
                 for ((new_cap, attached), bytes) in slots.into_iter().zip(caps).zip(output.chunks_exact_mut(4)) {
@@ -386,7 +419,11 @@ pub(super) fn sys_port_recv_timeout(
             // front_cap_count 曾报有 caps 但已被别的线程取走：回落空路径。
         } else if let Some(msg) = ipc_port::port_dequeue(port_id) {
             let n = msg.data.len().min(msg_len as usize);
-            if n > 0 { let _ = copy_to_user(msg_ptr, &msg.data[..n]); }
+            if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
+                // 拷贝失败:消息放回队首(不丢)。
+                ipc_port::port_requeue_front(port_id, msg);
+                return EFAULT;
+            }
             return n as i32;
         }
         // 队列空：超时判定 → 阻塞等消息或到期。
@@ -444,7 +481,7 @@ pub(super) fn sys_port_recv_timeout(
 // 791 — ns_watch(watch_port_cap, ns_filter)：注册 watch 端口。
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_watch(watch_cap_fd: u32, ns_filter: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let port_id = match cap_entry(slot, watch_cap_fd as usize).object {
         CapObject::PortRecv(id) => id,
         _ => return EBADF,
@@ -456,7 +493,7 @@ pub(super) fn sys_ns_watch(watch_cap_fd: u32, ns_filter: u32) -> i32 {
 // 792 — ns_set_info(ns_cap, name_ptr, kind, meta_ptr, meta_len)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_set_info(ns_cap: u32, name_ptr: u64, kind: u32, meta_ptr: u64, meta_len: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let ns_id = match cap_entry(slot, ns_cap as usize).object { CapObject::Namespace(id) => id, _ => return EBADF };
     let mut name = [0u8; ipc_namespace::NS_NAME_LEN];
     let n = match copy_user_str(name_ptr, &mut name) { Ok(n) => n, Err(e) => return e };
@@ -470,9 +507,10 @@ pub(super) fn sys_ns_set_info(ns_cap: u32, name_ptr: u64, kind: u32, meta_ptr: u
 }
 
 // -----------------------------------------------------------------------
-// 343 — port_poll (blocking until message available)
+// 771 — port_poll (blocking until message available)
 // -----------------------------------------------------------------------
-pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {    let slot = current_proc_slot();
+pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortRecv(id) => id,
@@ -497,14 +535,14 @@ pub(super) fn sys_port_poll(cap_fd: u32) -> i32 {    let slot = current_proc_slo
 }
 
 // -----------------------------------------------------------------------
-// 324 — sig_create
+// 688 — signal_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_create(init_count: u32) -> i32 {
     let sig_id = match ipc_signal::signal_create_with_count(init_count) {
         Some(id) => id,
         None => return -12,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let cap = match alloc_cap(slot) {
         Some(c) => c,
         None => {
@@ -520,10 +558,10 @@ pub(super) fn sys_sig_create(init_count: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 325 — sig_post
+// 689 — signal_post
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_post(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let sig_id = match entry.object {
         CapObject::Signal(id) => id,
@@ -536,10 +574,10 @@ pub(super) fn sys_sig_post(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 326 — sig_wait (blocking)
+// 690 — signal_wait (blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let sig_id = match entry.object {
         CapObject::Signal(id) => id,
@@ -583,10 +621,10 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 327 — sig_trywait (non-blocking)
+// 691 — signal_trywait (non-blocking)
 // -----------------------------------------------------------------------
 pub(super) fn sys_sig_trywait(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let sig_id = match entry.object {
         CapObject::Signal(id) => id,
@@ -602,7 +640,7 @@ pub(super) fn sys_sig_trywait(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 328 — shm_create
+// 641 — shm_create
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_create(size: u64) -> i32 {
     sys_shm_create_with_attrs(size, ipc_shm::ShmAttrs::default_for(size))
@@ -616,7 +654,7 @@ pub(super) fn sys_shm_create_with_attrs(size: u64, attrs: ipc_shm::ShmAttrs) -> 
         Some(id) => id,
         None => return -12,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let cap = match alloc_cap(slot) {
         Some(c) => c,
         None => {
@@ -638,10 +676,10 @@ pub(super) fn sys_shm_create_ex(size: u64, attr_bits: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 329 — shm_map (returns u64 virtual address)
+// 645 — shm_map (returns u64 virtual address)
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_map(cap_fd: u32) -> u64 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH as u64; };
     let entry = cap_entry(slot, cap_fd as usize);
     let shm_id = match entry.object {
         CapObject::ShmRegion(id) => id,
@@ -654,10 +692,10 @@ pub(super) fn sys_shm_map(cap_fd: u32) -> u64 {
 }
 
 // -----------------------------------------------------------------------
-// 330 — shm_unmap
+// 647 — shm_unmap
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_unmap(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let shm_id = match entry.object {
         CapObject::ShmRegion(id) => id,
@@ -667,10 +705,10 @@ pub(super) fn sys_shm_unmap(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 331 — shm_get_attrs: out_ptr receives [phys: u64, size: u64]
+// 643 — shm_get_attrs: out_ptr receives [phys: u64, size: u64]
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_get_attrs(cap_fd: u32, out_ptr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let shm_id = match entry.object {
         CapObject::ShmRegion(id) => id,
@@ -691,7 +729,7 @@ pub(super) fn sys_shm_get_attrs(cap_fd: u32, out_ptr: u64) -> i32 {
 
 /// Extended attributes: `[phys:u64, size:u64, attr_bits:u32, reserved:u32]`.
 pub(super) fn sys_shm_get_attrs_ex(cap_fd: u32, out_ptr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let CapObject::ShmRegion(shm_id) = entry.object else { return EBADF; };
     let Some((phys, size, attrs)) = ipc_shm::shm_attrs_extended(shm_id) else { return EBADF; };
@@ -703,11 +741,11 @@ pub(super) fn sys_shm_get_attrs_ex(cap_fd: u32, out_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 332 — shm_resize(new_size)：增长=新连续块+拷贝+释放旧块；缩短=释放尾部帧。
+// 646 — shm_resize(new_size)：增长=新连续块+拷贝+释放旧块；缩短=释放尾部帧。
 // 仅当无活跃映射（maps==0）时允许；已有映射进程需重新 shm_map 才见新尺寸。
 // -----------------------------------------------------------------------
 pub(super) fn sys_shm_resize(cap_fd: u32, new_size: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let shm_id = match cap_entry(slot, cap_fd as usize).object {
         CapObject::ShmRegion(id) => id,
         _ => return EBADF,
@@ -719,7 +757,7 @@ pub(super) fn sys_shm_resize(cap_fd: u32, new_size: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 333 — ns_create(name_ptr)
+// 784 — ns_create(name_ptr)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {
     let mut name_buf = [0u8; 64];
@@ -731,7 +769,7 @@ pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {
         Some(id) => id,
         None => return -12,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let cap = match alloc_cap(slot) {
         Some(c) => c,
         None => {
@@ -747,10 +785,10 @@ pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 334 — ns_register(ns_cap, port_cap_fd) -> i32
+// 785 — ns_register(ns_cap, port_cap_fd) -> i32
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_register(ns_cap: u32, port_cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let ns_entry = cap_entry(slot, ns_cap as usize);
     let ns_id = match ns_entry.object {
         CapObject::Namespace(id) => id,
@@ -767,7 +805,7 @@ pub(super) fn sys_ns_register(ns_cap: u32, port_cap_fd: u32) -> i32 {
 /// New namespace API: publish `name` below `ns_cap`, allowing a namespace to
 /// contain multiple services such as audio/server and audio/midi.
 pub(super) fn sys_ns_register_named(ns_cap: u32, name_ptr: u64, port_cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let ns_id = match cap_entry(slot, ns_cap as usize).object { CapObject::Namespace(id) => id, _ => return EBADF };
     let port_id = match cap_entry(slot, port_cap_fd as usize).object { CapObject::PortSend(id) | CapObject::PortRecv(id) => id, _ => return EBADF };
     let mut name = [0u8; ipc_namespace::NS_NAME_LEN];
@@ -778,7 +816,7 @@ pub(super) fn sys_ns_register_named(ns_cap: u32, name_ptr: u64, port_cap_fd: u32
 /// New namespace API: look up `name` within `ns_cap` instead of the legacy
 /// global name table and return a derived PortSend capability through `out`.
 pub(super) fn sys_ns_lookup_in(ns_cap: u32, name_ptr: u64, out_ptr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let ns_id = match cap_entry(slot, ns_cap as usize).object { CapObject::Namespace(id) => id, _ => return EBADF };
     let mut name = [0u8; ipc_namespace::NS_NAME_LEN];
     let n = match copy_user_str(name_ptr, &mut name) { Ok(n) => n, Err(_) => return EFAULT };
@@ -797,10 +835,10 @@ pub(super) fn sys_ns_lookup_in(ns_cap: u32, name_ptr: u64, out_ptr: u64) -> i32 
 }
 
 // -----------------------------------------------------------------------
-// 335 — ns_lookup(name_ptr, out_cap_ptr) -> i32
+// 788 — ns_lookup(name_ptr, out_cap_ptr) -> i32
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_lookup(name_ptr: u64, out_cap_ptr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut name_buf = [0u8; 64];
     let n = match copy_user_str(name_ptr, &mut name_buf) {
         Ok(n) => n,
@@ -833,7 +871,7 @@ pub(super) fn sys_ns_lookup(name_ptr: u64, out_cap_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 336 — ns_list(buf_ptr, buf_len) -> count
+// 790 — ns_list(buf_ptr, buf_len) -> count
 //   Each entry: [name: [u8; 64]] = 64 bytes
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_list(buf_ptr: u64, buf_len: u32) -> i32 {
@@ -862,10 +900,10 @@ pub(super) fn sys_ns_list_ex(buf_ptr: u64, buf_len: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 337 — ns_unregister(ns_cap)
+// 787 — ns_unregister(ns_cap)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_unregister(ns_cap: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let ns_entry = cap_entry(slot, ns_cap as usize);
     let ns_id = match ns_entry.object {
         CapObject::Namespace(id) => id,
@@ -876,30 +914,26 @@ pub(super) fn sys_ns_unregister(ns_cap: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 338 — cap_close
+// 850 — cap_close
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_close(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     if entry.is_free() {
         return EBADF;
     }
-    match &entry.object {
-        CapObject::PortSend(id) => ipc_port::port_close_send(*id),
-        // 每个端口 cap 只关自己的一面(存量修复:cap_clone 只 addref 单面,
-        // 双面 close 会把 send_refs 下溢,端口永释放不了)。
-        CapObject::PortRecv(id) => ipc_port::port_close_recv(*id),
-        CapObject::Signal(id) => ipc_signal::signal_close(*id),
-        CapObject::ShmRegion(id) => ipc_shm::shm_close(*id),
-        CapObject::Namespace(id) => ipc_namespace::ns_close(*id),
-        _ => {}
-    }
+    // 存量修复:此前只释放 Port/Signal/Shm/Namespace——File/Socket/TimerFd/
+    // Pty 的内核对象从不释放(全局槽位泄漏、引用计数失衡)。完整析构在
+    // sys_io::cap_close(含 flock 释放 + vfs::close + socket/timerfd/pty 关闭)。
+    // 端口 cap 仍只关自己的一面(存量修复:cap_clone 只 addref 单面,双面
+    // close 会把 send_refs 下溢,端口永释放不了)。
+    super::sys_io::cap_close(&entry.object);
     set_cap_entry(slot, cap_fd as usize, CapEntry::free());
     0
 }
 
 // -----------------------------------------------------------------------
-// 339 — cap_clone
+// 849 — cap_clone
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_clone(cap_fd: u32) -> i32 {
     sys_cap_clone_rights(cap_fd, u32::MAX)
@@ -907,7 +941,7 @@ pub(super) fn sys_cap_clone(cap_fd: u32) -> i32 {
 
 /// Duplicate a capability while retaining only requested rights.
 pub(super) fn sys_cap_clone_rights(cap_fd: u32, requested_rights: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     if entry.is_free() {
         return EBADF;
@@ -915,39 +949,26 @@ pub(super) fn sys_cap_clone_rights(cap_fd: u32, requested_rights: u32) -> i32 {
     if entry.rights & CAP_DUP == 0 {
         return EPERM;
     }
-    match &entry.object {
-        CapObject::PortSend(id) => ipc_port::port_send_addref(*id),
-        CapObject::PortRecv(id) => ipc_port::port_recv_addref(*id),
-        CapObject::Signal(id) => ipc_signal::signal_addref(*id),
-        CapObject::ShmRegion(id) => ipc_shm::shm_addref(*id),
-        CapObject::Namespace(id) => ipc_namespace::ns_addref(*id),
-        _ => {}
-    }
+    // 存量修复(安全):此前只对 Port/Signal/Shm/Namespace addref,File/
+    // Socket/TimerFd/Pty 的 cap 克隆不增引用计数——原 cap 关闭后全局槽位
+    // 被释放并被别的进程复用,克隆出的 cap 读到别的进程的文件/套接字。
+    // 统一走 sys_io::cap_dup(与 dup/fork 同一路径)。
+    // 先占 cap 号再 addref:alloc 失败时无需回滚已加的引用。
     let new_cap = match alloc_cap(slot) {
         Some(c) => c,
-        None => {
-            // 存量修复:OOM 路径归还刚 addref 的引用。
-            match &entry.object {
-                CapObject::PortSend(id) => ipc_port::port_close_send(*id),
-                CapObject::PortRecv(id) => ipc_port::port_close_recv(*id),
-                CapObject::Signal(id) => ipc_signal::signal_close(*id),
-                CapObject::ShmRegion(id) => ipc_shm::shm_close(*id),
-                CapObject::Namespace(id) => ipc_namespace::ns_close(*id),
-                _ => {}
-            }
-            return -12;
-        }
+        None => return ENOMEM,
     };
+    super::sys_io::cap_dup(&entry.object);
     set_cap_entry(slot, new_cap, CapEntry { object: entry.object, rights: entry.rights & requested_rights });
     new_cap as i32
 }
 
 // -----------------------------------------------------------------------
-// 340 — cap_get_type
+// 856 — cap_get_type
 //   0=none, 1=PortSend, 2=PortRecv, 3=Signal, 4=ShmRegion, 5=Namespace
 // -----------------------------------------------------------------------
 pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     match entry.object {
         CapObject::None => 0,
@@ -961,11 +982,11 @@ pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 341 — port_setopt(cap_fd, opt)
+// 774 — port_setopt(cap_fd, opt)
 //   opt=PORT_OPT_STREAM(1): stream mode  opt=PORT_OPT_MSG(2): message mode
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_setopt(cap_fd: u32, opt: u32) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortSend(id) | CapObject::PortRecv(id) => id,
@@ -978,11 +999,11 @@ pub(super) fn sys_port_setopt(cap_fd: u32, opt: u32) -> i32 {
 }
 
 // -----------------------------------------------------------------------
-// 342 — port_accept: accept a pending connection, returns new port cap_fd
-// 342 — 
+// 773 — port_accept: accept a pending connection, returns new port cap_fd
+// 773 — 
 // -----------------------------------------------------------------------
 pub(super) fn sys_port_accept(cap_fd: u32, _out_ptr: u64) -> i32 {
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = cap_entry(slot, cap_fd as usize);
     let port_id = match entry.object {
         CapObject::PortRecv(id) => id,
@@ -1029,7 +1050,7 @@ pub(super) fn sys_port_create_ex(rt_class: u32, flags: u32) -> i32 {
         Some(id) => id,
         None => return EINVAL,
     };
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let cap = match alloc_cap(slot) {
         Some(c) => c,
         None => {
@@ -1067,7 +1088,7 @@ pub(super) fn sys_port_send_ex(
         }
     }
     // 复用 port_send 的构帧逻辑，入队走带分列。
-    let slot = current_proc_slot();
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let port_id = match cap_entry(slot, cap_fd as usize).object {
         CapObject::PortSend(id) | CapObject::PortRecv(id) => id,
         _ => return EBADF,
