@@ -9,8 +9,105 @@ use std::process::Stdio;
 const CAT: &str = "/Apps/system/coreutils/cat";
 const PASSWD: &str = "/etc/passwd"; // POSIX 兼容别名(物理 /Config/accounts/passwd)
 
+fn errno_of(r: i64) -> i32 {
+    if r < 0 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// 最裸的 pipe+fork+write+read（不经 std、不经 exec）。
+fn raw_pipe_probe() {
+    let mut fds = [0i32; 2];
+    let pr = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if pr != 0 {
+        println!("T0 raw pipe: pipe failed errno={}", errno_of(pr as i64));
+        return;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::write(fds[1], b"ok".as_ptr() as *const libc::c_void, 2);
+            libc::close(fds[1]);
+            libc::_exit(0);
+        }
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut b = [0u8; 4];
+    let n = unsafe { libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 4) };
+    println!("T0 raw pipe: n={} errno={}", n, errno_of(n as i64));
+    unsafe { libc::close(fds[0]) };
+    let mut st = 0i32;
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+}
+
+/// 同上，但子进程先 dup2 到 fd 1 再写。
+fn raw_pipe_dup2_probe() {
+    let mut fds = [0i32; 2];
+    let pr = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if pr != 0 {
+        println!("T0b raw dup2: pipe failed errno={}", errno_of(pr as i64));
+        return;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::dup2(fds[1], 1);
+            libc::close(fds[1]);
+            libc::write(1, b"hi".as_ptr() as *const libc::c_void, 2);
+            libc::_exit(0);
+        }
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut b = [0u8; 4];
+    let n = unsafe { libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 4) };
+    println!("T0b raw dup2: n={} errno={}", n, errno_of(n as i64));
+    unsafe { libc::close(fds[0]) };
+    let mut st = 0i32;
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+}
+
+/// 只 pipe stdout，手动读——绕开 std `output()` 的 poll 双管道路径。
+fn spawn_stdout_only() {
+    use std::io::Read;
+    let mut c = Command::new(CAT);
+    c.arg(PASSWD);
+    c.stdout(Stdio::piped());
+    c.stderr(Stdio::null());
+    c.stdin(Stdio::null());
+    match c.spawn() {
+        Ok(mut ch) => {
+            let mut v = Vec::new();
+            match ch.stdout.take() {
+                Some(mut s) => match s.read_to_end(&mut v) {
+                    Ok(_) => println!("T0c spawn+stdout-only: OK len={}", v.len()),
+                    Err(e) => println!(
+                        "T0c spawn+stdout-only: read ERR {} raw={:?}",
+                        e,
+                        e.raw_os_error()
+                    ),
+                },
+                None => println!("T0c spawn+stdout-only: stdout missing"),
+            }
+            let _ = ch.wait();
+        }
+        Err(e) => println!(
+            "T0c spawn+stdout-only: spawn ERR {} raw={:?}",
+            e,
+            e.raw_os_error()
+        ),
+    }
+}
+
 fn main() {
     println!("sptest: std Command spawn isolation");
+    raw_pipe_probe();
+    raw_pipe_dup2_probe();
+    spawn_stdout_only();
+
     // 1. 绝对路径 + 无 pre_exec
     match Command::new(CAT).arg(PASSWD).output() {
         Ok(o) => println!(

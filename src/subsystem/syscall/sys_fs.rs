@@ -596,13 +596,23 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if check_user_ptr(buf_ptr, n as u64).is_err() {
                 return EFAULT;
             }
+            // fd 被 fcntl(F_SETFL, O_NONBLOCK) 置为非阻塞时，空读必须返回
+            // EAGAIN 让调用方回去 poll，不能在 syscall 里睡死。
+            let nonblock = {
+                let Some(s) = current_proc_slot() else { return ESRCH; };
+                fd_entry(s, fd as usize).rights & process::CAP_NONBLOCK != 0
+            };
             let mut kbuf = [0u8; 4096];
             loop {
                 match crate::ipc_port::port_stream_read(idx as u32, &mut kbuf[..n]) {
                     // POSIX pipe EOF: once every writer is closed, an empty
                     // read completes with 0 rather than sleeping forever.
                     Ok(0) if crate::ipc_port::port_send_refs(idx as u32) == 0 => return 0,
-                    Ok(0) => {}
+                    Ok(0) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Ok(r) => {
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
@@ -612,7 +622,11 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     // 空 + 写端存活 → EAGAIN：阻塞重放，不是错误。此前被误
                     // 映射为 EIO——std spawn 的 CLOEXEC 握手首读必然为空
                     // （子进程尚未写）→ EIO → panic（spawntest 实证）。
-                    Err(e) if e == EAGAIN => {}
+                    Err(e) if e == EAGAIN => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
@@ -1456,15 +1470,60 @@ fn fd_file_key(vfd: usize) -> Option<vfs::FileKey> {
 
 pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
     match cmd {
-        F_GETFL => match resolve_vfd(fd).and_then(|v| vfs::get_flags(v).map_err(map_vfs_errno)) {
-            Ok(k) => kernel_flags_to_user(k) as i32,
-            Err(e) => e,
-        },
+        F_GETFL => {
+            // 管道/pty/socket 这类 cap 不是 vfs fd：只能回答 O_NONBLOCK
+            // （存在 CapEntry.rights 里），其余位无意义。
+            if resolve_vfd(fd).is_err() {
+                let Some(slot) = current_proc_slot() else { return ESRCH; };
+                let e = fd_entry(slot, fd as usize);
+                if e.is_free() {
+                    return EBADF;
+                }
+                return if e.rights & process::CAP_NONBLOCK != 0 { 0x0400 } else { 0 };
+            }
+            match resolve_vfd(fd).and_then(|v| vfs::get_flags(v).map_err(map_vfs_errno)) {
+                Ok(k) => kernel_flags_to_user(k) as i32,
+                Err(e) => e,
+            }
+        }
         F_SETFL => {
             let (add, rem) = user_setfl_to_kernel(arg as u32);
-            match resolve_vfd(fd).and_then(|v| vfs::set_flags(v, add, rem).map_err(map_vfs_errno)) {
-                Ok(()) => 0,
-                Err(e) => e,
+            match resolve_vfd(fd) {
+                Ok(v) => match vfs::set_flags(v, add, rem).map_err(map_vfs_errno) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                },
+                Err(_) => {
+                    // 非 vfs fd（管道/端口/pty/socket）：O_NONBLOCK 记在
+                    // CapEntry.rights 上，读路径据此返回 EAGAIN 而不是阻塞。
+                    let Some(slot) = current_proc_slot() else { return ESRCH; };
+                    let mut e = fd_entry(slot, fd as usize);
+                    if e.is_free() {
+                        return EBADF;
+                    }
+                    let supported = matches!(
+                        e.object,
+                        CapObject::PortRecv(_)
+                            | CapObject::PortSend(_)
+                            | CapObject::PtyMaster(_)
+                            | CapObject::PtySlave(_)
+                            | CapObject::Socket(_)
+                            | CapObject::Signal(_)
+                            | CapObject::TimerFd(_)
+                    );
+                    if !supported {
+                        return EBADF;
+                    }
+                    if arg & 0x0400 != 0 {
+                        e.rights |= process::CAP_NONBLOCK;
+                    } else {
+                        e.rights &= !process::CAP_NONBLOCK;
+                    }
+                    if !set_fd_entry(slot, fd as usize, e) {
+                        return EMFILE;
+                    }
+                    0
+                }
             }
         }
         // FD_CLOEXEC：存于 CapEntry.rights 高位（CAP_CLOEXEC），对任意

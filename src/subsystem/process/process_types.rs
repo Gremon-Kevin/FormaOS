@@ -616,6 +616,11 @@ pub const CAP_WRITE: u32 = 1 << 1;
 pub const CAP_MAP: u32 = 1 << 2;
 pub const CAP_TRANSFER: u32 = 1 << 3;
 pub const CAP_DUP: u32 = 1 << 4;
+/// fd 级非阻塞标志（POSIX O_NONBLOCK）。管道/pty/socket 这类 cap 没有
+/// vfs Fd 条目，`fcntl(F_SETFL)` 无处存放该位；std 的 `Command::output()`
+/// 正是先对管道 `set_nonblocking(true)` 再 poll，此前 F_SETFL 走
+/// `resolve_vfd`（只认 File）直接返回 EBADF，导致 `output()` 必然 panic。
+pub const CAP_NONBLOCK: u32 = 1 << 5;
 /// fd 级 exec-关闭标志（POSIX FD_CLOEXEC）。存于 CapEntry.rights 高位，
 /// 对任意 cap 类型（File/Port/pty…）统一生效——管道/端口 fd 没有
 /// vfs Fd 条目，此前无处存放该位，导致 std spawn 握手 socketpair 与
