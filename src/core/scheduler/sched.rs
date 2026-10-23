@@ -879,6 +879,44 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     }
     set_resched(false);
 
+    // SCHED_FIFO：同优先级不轮转。
+    //
+    // POSIX 规定 FIFO 线程只在三种情况下让出 CPU：自己阻塞/退出、被更高
+    // 优先级抢占、显式 sched_yield。此前这里只要 need_resched 就从运行队列
+    // 队头取一个线程——同优先级的另一个 FIFO 线程因此会顶掉当前线程，
+    // 表现成 RR 语义（rtstress 实证：B 先于 A 完成，FIFO 排序被破坏）。
+    //
+    // 在真正切换前挡一道：当前是 FIFO、自身仍可运行、且队里没有更高
+    // 优先级的 band，就继续跑当前线程。
+    if let Some((class, eff)) = current_class_and_prio_try() {
+        if class == SCHED_FIFO {
+            let cur_band = (eff >> 5) as usize;
+            let higher_pending = with_rq(crate::percpu::cpu_id(), |q| {
+                q.highest_band().is_some_and(|b| b > cur_band)
+            });
+            if !higher_pending {
+                let pid = current_pid();
+                let tid = current_tid();
+                let cur_alive = process::try_with_table(|procs| {
+                    procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                        .is_some_and(|t| {
+                            matches!(t.state, ThreadState::Runnable | ThreadState::Running)
+                        })
+                })
+                .unwrap_or(false);
+                if cur_alive {
+                    if returns_to_user {
+                        restore_current_address_space();
+                    }
+                    return cur_rsp;
+                }
+            }
+        }
+    }
+
     let target = loop {
         if let Some(t) = next_runnable() {
             break t;
