@@ -203,6 +203,12 @@
         "source_path": "userspace/target/x86_64-forma-dynamic/release/fpstress"
       },
       {
+        "name": "bench",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma-dynamic/release/bench"
+      },
+      {
         "name": "tty",
         "required": true,
         "build_target": "dynamic",

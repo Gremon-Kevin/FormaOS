@@ -1019,18 +1019,32 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
             // 存量修复:此前固定只写 4096 字节就返回(静默截断)。POSIX
             // 要求 write() 写满请求量,而本内核 libc 的 write 包装不重试
-            // 短写——>4K 的写直接丢数据。改为按 4K 分段写完(与 sys_read
-            // 的分段读同款:栈上缓冲、不跨事务持全局锁,ERESTART 重放只丢
-            // 栈帧不泄漏堆;vfs::write 每次调用自带上一次写完后的偏移)。
-            let mut kbuf = [0u8; 4096];
-            let mut total = 0usize;
+            // 短写——>4K 的写直接丢数据。
+            //
+            // 运行速度关键:redoxfs 的**每次** `vfs::write` 都是一个完整
+            // 事务,事务提交点会触发提交屏障(把脏块刷到设备)。按 4 KiB
+            // 分段 = 一次 1 MiB 写要 256 次事务/256 次落盘,实测只有
+            // 333 KiB/s。改用 64 KiB 堆缓冲把事务数降到 1/16
+            // (分配失败时退回 4 KiB 栈缓冲,不改变正确性)。
+            const BIG_CHUNK: usize = 64 * 1024;
             let want = len as usize;
+            let mut heap: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            let big_ok = want > 4096 && heap.try_reserve_exact(BIG_CHUNK.min(want)).is_ok();
+            let mut stack_buf = [0u8; 4096];
+            let buf: &mut [u8] = if big_ok {
+                heap.resize(BIG_CHUNK.min(want), 0);
+                &mut heap[..]
+            } else {
+                &mut stack_buf[..]
+            };
+            let chunk_max = buf.len();
+            let mut total = 0usize;
             while total < want {
-                let chunk = (want - total).min(4096);
-                if copy_from_user(buf_ptr + total as u64, &mut kbuf[..chunk]).is_err() {
+                let chunk = (want - total).min(chunk_max);
+                if copy_from_user(buf_ptr + total as u64, &mut buf[..chunk]).is_err() {
                     return if total > 0 { total as i32 } else { EFAULT };
                 }
-                match vfs::write(vfd as usize, &kbuf[..chunk]) {
+                match vfs::write(vfd as usize, &buf[..chunk]) {
                     Ok(0) => break,
                     Ok(r) => {
                         total += r;

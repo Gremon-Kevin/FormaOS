@@ -280,16 +280,34 @@ pub fn switch_pd(pd: &UserPageDir) {
     unsafe {
         // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
         let flags = crate::irqsave::save_cli();
-        // CR3 with PCID: bits [11:0] = PCID, bit 63 = 0 (flush TLB for this PCID).
-        // When PCIDE=0 the low 12 bits of CR3 must be 0, so check first.
         let cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
-        let cr3 = if cr4 & (1 << 17) != 0 {
+        let pcide = cr4 & (1 << 17) != 0;
+        let cr3 = if pcide {
             pd.phys | (pd.pcid as u64 & 0xFFF)
         } else {
             pd.phys
         };
-        core::arch::asm!("mov cr3, {0}", in(reg) cr3);
+        // 运行速度关键：这是**每次系统调用返回**的热路径。
+        //
+        // 若目标就是当前地址空间，直接返回——不写 CR3。写 CR3 即使带
+        // NOFLUSH 也要打断流水/触发模拟器工作；而无条件带刷新的写还会
+        // 把用户进程的 TLB 项全部作废，回来每条指令都要重走页表。
+        //
+        // 与 trap_handler 的配套改动：系统调用期间不再切到内核页表
+        // （用户 PD 已映射内核高半区 + MMIO），所以进出内核 CR3 不变，
+        // 这里命中 already 直接跳过。
+        let cur: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cur, options(nostack, nomem, preserves_flags));
+        let already = if pcide {
+            (cur & !(1u64 << 63)) == cr3
+        } else {
+            cur == cr3
+        };
+        if !already {
+            // 真正切换地址空间时必须刷新（PCID 会被复用，留着旧翻译不安全）。
+            core::arch::asm!("mov cr3, {0}", in(reg) cr3);
+        }
         crate::irqsave::restore(flags);
     }
 }

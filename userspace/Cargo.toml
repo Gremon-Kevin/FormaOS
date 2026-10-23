@@ -61,6 +61,7 @@ members = [
     "tests/symtest",
     "tests/ringstress",
     "tests/fpstress",
+    "tests/bench",
     "tests/drvdemo",
     "tests/dsm_list",
     "tests/dynerror",

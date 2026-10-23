@@ -233,12 +233,20 @@ pub struct TrapFrame {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
-    // Entering through an interrupt gate does not change CR3, so switch to the
-    // kernel page directory before a Rust handler accesses kernel state.
-    // `pick_next` restores the selected user page table before iretq.
-    if f.cs & 3 == 3 {
-        crate::vmm::switch_kernel_pd();
-    }
+    // 运行速度关键：这里**不再**切到内核页目录。
+    //
+    // 用户 PD（create_user_pd）已经把内核高半区（PML4[256..512]）和 MMIO
+    // 嫁接（PDPT[3]）都映射进来了，内核态代码访问内核数据走的就是高半区，
+    // 在用户 CR3 下同样有效。切到 KERN_PML4 再切回来意味着每个系统调用
+    // 两次写 CR3（其中返回那次还带 TLB 刷新），把用户进程的 TLB 项全部
+    // 作废——实测 syscall 13.3µs，是运行速度的最大单项开销。
+    //
+    // 不切之后，`pick_next` 里的 restore_current_address_space 会看到
+    // "目标就是当前 CR3"直接跳过，一次 CR3 写都没有。
+    //
+    // 依赖前提：内核态在 trap 路径上不访问低 1GiB 恒等映射。低恒等区只有
+    // 引导期代码在用；trap 路径的物理内存访问统一走 phys_win（高半区）。
+    let _ = f.cs;
     match f.int_no {
         32 => {
             let _tc = crate::time::ticks();
