@@ -164,18 +164,34 @@ static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
 /// IRQ/tick 正常运行(否则"挂载 USB 盘后全系统极卡":每条 USB 命令
 /// 期间其他线程的任何块 I/O 都在自旋等一个睡眠者)。所有外部调用
 /// 路径都是进程上下文(syscall/FS 进程);IRQ 不触碰 blkcache。
-static IO_GATE: crate::sync::BlockGate = crate::sync::BlockGate::new();
+/// 每个卷一把门(按卷号取模),而不是一把全局门。
+///
+/// 一把全局门会让"挂载 USB 盘时写 USB"阻塞根卷的所有 I/O —— 多盘并发
+/// 直接退化成全系统串行。跨卷操作(快照、拔盘、缓存初始化)走独立槽位,
+/// 不和任何真实卷互相阻塞。
+const IO_GATE_SLOTS: usize = 16;
+const IO_GATE_GLOBAL: usize = IO_GATE_SLOTS - 1;
 
-struct IoGuard;
+static IO_GATES: [crate::sync::BlockGate; IO_GATE_SLOTS] =
+    [const { crate::sync::BlockGate::new() }; IO_GATE_SLOTS];
+
+struct IoGuard {
+    slot: usize,
+}
 impl Drop for IoGuard {
     fn drop(&mut self) {
-        IO_GATE.release();
+        IO_GATES[self.slot].release();
     }
 }
 
-fn io_gate() -> IoGuard {
-    IO_GATE.acquire();
-    IoGuard
+fn io_gate(vol: usize) -> IoGuard {
+    let slot = if vol == usize::MAX {
+        IO_GATE_GLOBAL
+    } else {
+        vol % IO_GATE_GLOBAL
+    };
+    IO_GATES[slot].acquire();
+    IoGuard { slot }
 }
 
 fn slot_of(vol: usize, number: u64) -> usize {
@@ -651,7 +667,7 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) -> Result<(), ()> {
             }
         }
     }
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     if log_blocks == 0 {
         // 日志区未划出:无法做快照 CoW。拒绝初始化(调用方挂载失败),
@@ -860,7 +876,7 @@ pub fn read_at(vol: usize, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
     if end > volume_block_limit(vol) {
         return Err(());
     }
-    let _g = io_gate();
+    let _g = io_gate(vol);
     let mut c = CACHE.lock();
     if !c.inited {
         return if phys_read(vol, block, buffer) { Ok(()) } else { Err(()) };
@@ -909,7 +925,7 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if end > volume_block_limit(vol) {
         return Err(());
     }
-    let _g = io_gate();
+    let _g = io_gate(vol);
     let mut c = CACHE.lock();
     if !c.inited {
         return if phys_write(vol, block, buffer) { Ok(()) } else { Err(()) };
@@ -967,57 +983,40 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
             crate::flight::trace(13, number);
         }
     }
-    // 一次设备命令写完整段，但必须**自适应**：AHCI 的 PRDT 只有 8 项
-    // (MAX_PRDT)，一个非物理连续的 128 KiB 缓冲需要 32 项，build_prdt 会
-    // 直接返回 None → 写失败。所以先试大批次，失败就折半重试，最小到单块。
+    // 写回缓存:只更新缓存并标脏,不立刻落盘。
     //
-    // 写穿语义不变：数据仍然在返回前落到设备。
+    // 为什么现在可以安全写回:redoxfs 的崩溃一致性要求"磁盘状态 = 调用序
+    // 的严格前缀"。只要**事务提交点**之前把所有脏块按 dseq 序刷下去,回退到
+    // 任一事务头时数据都还在。为此 `redoxfs::Disk` 增加了 `flush()` 屏障,
+    // `Transaction::sync()` 提交前调用它(见 redoxfs-0.9.1-fixed/mod.rs 与
+    // transaction.rs)。没有这个屏障就绝不能写回 —— 会出现"头已落盘、数据
+    // 还在缓存"的断裂(实测复现过:哈希不匹配、永久无法挂载)。
     //
-    // 为什么必须写穿：redoxfs 的 BlockPtr 带内容哈希，崩溃一致性要求
-    // "磁盘状态 = 调用序的严格前缀"。写回缓存下 kill 的边界可能落在
-    // 「事务 N 的头已落盘、事务 N+1 对同一地址的复用写也已落盘、而
-    // 事务 N+1 自己的头未落盘」——回退到头 N 时块内容已被 clobber,
-    // 哈希断裂 → 永久无法挂载(实测复现)。写穿后每次 kill 丢的只是
-    // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
-    let mut off = 0usize;
-    while off < buffer.len() {
-        let mut span = (WRITE_BATCH_BLOCKS * BLOCK).min(buffer.len() - off);
-        let mut progressed = false;
-        while span >= BLOCK {
-            let end = off + span;
-            if phys_write(vol, block + (off / BLOCK) as u64, &buffer[off..end]) {
-                off = end;
-                progressed = true;
-                break;
-            }
-            span /= 2;
-        }
-        if !progressed {
-            // 连单块都不成功:设备错误,放弃。
-            return Err(());
-        }
-    }
-    // 第二遍：写穿成功 → 更新读缓存并标 clean。
+    // 收益:同一事务内对同一块的多次写合并成一次;相邻块由 writeback 批量
+    // 提交;fsync/sync 之外的路径不再每条 4 KiB 一次同步设备往返。
     for i in 0..nblocks {
         let number = block + i as u64;
         let blkbuf = &buffer[i * BLOCK..(i + 1) * BLOCK];
         let slot = slot_of(vol, number);
         c.dseq += 1;
         let dseq = c.dseq;
-        match c.slots[slot].as_mut() {
-            // 槽位键必须同时匹配卷号与块号:只比 e.number 会让别的卷的
-            // 同号块被当成本卷的块覆盖(跨卷数据混淆)。
-            Some(e) if e.vol as usize == vol && e.number == number => {
-                e.data.copy_from_slice(blkbuf);
-                e.dirty = false;
-                e.dseq = dseq;
+        let hit = matches!(c.slots[slot].as_ref(), Some(e) if e.vol as usize == vol && e.number == number);
+        if !hit {
+            // 撞槽:槽里是别的块。它若是脏的,必须先按 dseq 序刷掉这个前缀,
+            // 否则替换槽位会静默丢一个脏块(writeback_locked_inner 保证前缀)。
+            if c.slots[slot].as_ref().is_some_and(|e| e.dirty) {
+                let evicted = c.slots[slot].as_ref().unwrap().dseq;
+                if writeback_locked_inner(&mut c, false, Some(evicted)).is_err() {
+                    return Err(());
+                }
             }
-            _ => {
-                // 撞槽:旧内容已同步落盘(写穿语义),直接替换槽位即可。
-                let mut data = [0u8; BLOCK];
-                data.copy_from_slice(blkbuf);
-                c.slots[slot] = Some(Entry { vol: vol as u32, number, data, dirty: false, dseq });
-            }
+            let mut data = [0u8; BLOCK];
+            data.copy_from_slice(blkbuf);
+            c.slots[slot] = Some(Entry { vol: vol as u32, number, data, dirty: true, dseq });
+        } else if let Some(e) = c.slots[slot].as_mut() {
+            e.data.copy_from_slice(blkbuf);
+            e.dirty = true;
+            e.dseq = dseq;
         }
     }
     Ok(())
@@ -1072,7 +1071,7 @@ fn writeback_locked(c: &mut Cache, all: bool) -> Result<(), ()> {
 /// 拔盘:丢弃指定卷的全部缓存块。脏块无处可写一并丢弃——
 /// 安全拔出请先 eject/unmount(会先 flush)。
 pub fn invalidate_vol(vol: usize) {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     let mut dropped_dirty = 0usize;
     for slot in c.slots.iter_mut() {
@@ -1094,9 +1093,20 @@ pub fn invalidate_vol(vol: usize) {
     }
 }
 
+/// 只把脏块按序回写到设备，**不**发设备级 FLUSH。
+///
+/// 供 redoxfs 的事务提交屏障使用：它需要的是"写过的块已到达设备"，
+/// 与原来写穿语义同级；设备内部缓存的 FLUSH 留给显式 fsync/unmount
+/// （`flush()`）去做——每个事务都发一条 ATA FLUSH CACHE 太贵。
+pub fn flush_dirty() -> Result<(), ()> {
+    let _g = io_gate(usize::MAX);
+    let mut c = CACHE.lock();
+    writeback_locked(&mut c, true)
+}
+
 /// flush:全部脏块按序回写 + 设备 FLUSH。
 pub fn flush() -> Result<(), ()> {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     writeback_locked(&mut c, true)?;
     drop(c);
@@ -1105,7 +1115,7 @@ pub fn flush() -> Result<(), ()> {
 
 /// 快照创建(强制 flush 后注册)。返回快照 id。
 pub fn snap_create() -> Result<u64, ()> {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     if !c.inited {
         return Err(());
@@ -1123,7 +1133,7 @@ pub fn snap_create() -> Result<u64, ()> {
 
 /// 快照删除(空间不回收,仅失效)。
 pub fn snap_delete(id: u64) -> Result<(), ()> {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     c.active.remove(id);
     persist_sb_locked(&mut c);
@@ -1132,7 +1142,7 @@ pub fn snap_delete(id: u64) -> Result<(), ()> {
 
 /// 快照列表。
 pub fn snap_list() -> Vec<u64> {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let c = CACHE.lock();
     c.active.ids.clone()
 }
@@ -1140,7 +1150,7 @@ pub fn snap_list() -> Vec<u64> {
 /// 快照恢复:受影响块按日志回写磁盘,缓存同步;调用方(syscall 层)
 /// 随后必须重挂载文件系统(内存世代/分配器状态作废)。
 pub fn snap_restore(id: u64) -> Result<(), ()> {
-    let _g = io_gate();
+    let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     if !c.inited {
         return Err(());

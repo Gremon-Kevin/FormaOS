@@ -336,6 +336,13 @@ impl<'a, D: Disk> Transaction<'a, D> {
         }
 
         self.header_changed = false;
+        // 提交屏障：请求把所有脏块真正落到设备。
+        //
+        // 块缓存是写回的（write_at 只更新缓存并标脏）。redoxfs 的崩溃一致性
+        // 依赖"磁盘状态 = 调用序的严格前缀"：只要在事务提交点（头块写完之后）
+        // 把脏块按序刷下去，回退到任一事务头时数据都还在。
+        // Disk 的默认实现是空操作（不关心持久性的后端可以忽略）。
+        unsafe { self.fs.disk.flush()? };
         Ok(true)
     }
 

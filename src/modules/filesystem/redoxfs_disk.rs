@@ -88,4 +88,13 @@ impl redoxfs::Disk for FormaDisk {
         // 对 redoxfs 报告本卷容量(根卷已扣除分区头与快照日志区)。
         Ok(self.volume_bytes())
     }
+
+    /// 事务提交屏障：把块缓存里的脏块按 dseq 序刷到设备。
+    ///
+    /// 块缓存是写回的(`write_at` 只标脏),而 redoxfs 的崩溃一致性要求
+    /// "磁盘状态 = 调用序的严格前缀"。`Transaction::sync()` 写完事务头之后
+    /// 调用这里,保证回退到任一事务头时数据都已在盘上。
+    unsafe fn flush(&mut self) -> Result<()> {
+        crate::blkcache::flush_dirty().map_err(|_| Error::new(EIO))
+    }
 }
