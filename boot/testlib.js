@@ -52,13 +52,25 @@ async function waitScreen(vm, needle, timeout = 12000) {
   throw timeoutError(`screen text ${JSON.stringify(needle)}`, vm);
 }
 
+// 控制台异步噪声:动态链接器每次 launcher 都会印一行契约标记
+// (`[dynlinker] launch closure: PASS`,closure.js 断言依赖它)。后台作业
+// (`sleep 1 &`)启动时这行会落在提示符**同一行**末尾,把提示符挤到行中间,
+// 提示符判定就假超时——shfeat 的 `sleep 1 &` 之后必挂就是这个(可复现)。
+// 判提示符前先剥掉这类已知噪声,内容断言(closure.js 等)仍然看原文。
+function stripConsoleNoise(row) {
+  return row
+    .replace(/\[dynlinker\] launch closure: (PASS|unavailable)/g, '')
+    .replace(/\[dynlinker\] namespace: UNTRUSTED/g, '')
+    .replace(/\s+$/, '');
+}
+
 function hasPrompt(screen) {
   // 兼容 $ 与 # 结尾提示符(sh v0.20 起 root 用 #)
-  return screen.rows.some(row => /[$#]\s*$/.test(row));
+  return screen.rows.some(row => /[$#]\s*$/.test(stripConsoleNoise(row)));
 }
 
 function promptCount(screen) {
-  return screen.rows.reduce((count, row) => count + (/[$#]\s*$/.test(row) ? 1 : 0), 0);
+  return screen.rows.reduce((count, row) => count + (/[$#]\s*$/.test(stripConsoleNoise(row)) ? 1 : 0), 0);
 }
 
 function serialPromptCount(serial) {
@@ -69,7 +81,8 @@ function serialPromptCount(serial) {
     .replace(/\r/g, '')
     .split('\n')
     .reduce((count, line) => {
-      if (line.includes(']$') || /(#|\$)\s*$/.test(line.trimEnd())) count += 1;
+      const clean = stripConsoleNoise(line);
+      if (clean.includes(']$') || /(#|\$)\s*$/.test(clean.trimEnd())) count += 1;
       return count;
     }, 0);
 }
