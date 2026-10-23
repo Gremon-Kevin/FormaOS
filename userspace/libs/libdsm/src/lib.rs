@@ -114,7 +114,7 @@ impl RingHeader {
 }
 
 // ===================== 帧池 =====================
-// 布局（§2.3，64 字节）：
+// 布局（§2.3，**严格 64 字节**，帧区自偏移 CHAN_HEADER=64 起）：
 //   [0..4)   magic u32 = FP_MAGIC
 //   [4..8)   version u32 = 1
 //   [8..12)  count u32（帧槽数，2 的幂，≤32）
@@ -122,10 +122,15 @@ impl RingHeader {
 //   [16..20) write_idx u32（生产者写位，水位）
 //   [20..24) read_idx u32（消费者读位，水位）
 //   [24..28) ready_mask u32（已提交未归还位图）
-//   [28..36) seq u64（总提交序号）
-//   [36..40) flags u32
-//   [40..64) pad
+//   [28..32) _pad0 u32（seq 的 8 字节对齐填充）
+//   [32..40) seq u64（总提交序号）
+//   [40..44) flags u32
+//   [44..64) pad [u32; 5]
 //   [64..)   帧区 [count][frame_size]
+//
+// 存量修复：此前 seq:u64 紧跟 ready_mask(偏移 28)，repr(C) 会给它补 4 字节
+// 对齐 → 尾部 pad 变 72 字节，帧区从 64 开始就与头部最后 8 字节**重叠**。
+// 现在把 4 字节对齐填充显式写出来，结构体恰好 64 字节（下方有编译期断言）。
 #[repr(C)]
 pub struct FramePoolHeader {
     pub magic: u32,
@@ -135,10 +140,13 @@ pub struct FramePoolHeader {
     pub write_idx: u32,
     pub read_idx: u32,
     pub ready_mask: u32,
+    pub _pad0: u32,
     pub seq: u64,
     pub flags: u32,
-    pub pad: [u32; 6],
+    pub pad: [u32; 5],
 }
+
+const _: () = assert!(core::mem::size_of::<FramePoolHeader>() == CHAN_HEADER);
 
 impl FramePoolHeader {
     /// 初始化帧池。`count` 必须为 2 的幂且 ≤32，`64 + count*frame_size`
@@ -154,6 +162,7 @@ impl FramePoolHeader {
         self.write_idx = 0;
         self.read_idx = 0;
         self.ready_mask = 0;
+        self._pad0 = 0;
         self.seq = 0;
         self.flags = flags;
         true

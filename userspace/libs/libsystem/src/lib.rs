@@ -118,7 +118,9 @@ unsafe fn syscall6_raw(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) 
     asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _, options(nostack));
     ret
 }
-const MAP_ANONYMOUS_SYS: u64 = 0x20; // 与内核 sys_mm.rs 判定一致
+// 与内核 sys_mm.rs 判定一致的匿名映射位:唯一来源是 api.rs 的
+// MAP_ANONYMOUS(0x20)。曾有第二份 MAP_ANONYMOUS_SYS 常量且值不同。
+const MAP_ANON: u64 = MAP_ANONYMOUS as u64;
 // Keep these in the base shared ABI. `libsystem.so` itself uses memory
 // operations, so relying on copies emitted into each executable makes its
 // relocations depend on non-exported compiler-builtins symbols.
@@ -165,6 +167,10 @@ const SMALL_MAX: usize = 2048;
 const SMALL_ALIGN_MAX: usize = 16;
 const MAGIC_LARGE: u64 = 0x464f524d_41414c4c; // "FORM AALL"
 const MAGIC_SMALL: u64 = 0x464f524d_534d4c4c; // "FORM SMLL"
+/// 已归还的小块:magic 换成它,再次 free 时可以直接拒绝(不重复入链)。
+/// 存量修复:此前已释放块的 magic 仍为 MAGIC_SMALL,双重释放会把同一个
+/// 节点插进空闲链表两次 → 链表成环,两个活跃分配拿到同一块内存。
+const MAGIC_SMALL_FREE: u64 = 0x464f524d_53465245; // "FORM SFRE"
 
 #[repr(C, align(16))]
 struct BlockHeader {
@@ -251,7 +257,7 @@ unsafe fn arena_cell(cap: usize) -> *mut u8 {
                 0,
                 want as u64,
                 3, /*RW*/
-                MAP_ANONYMOUS_SYS,
+                MAP_ANON,
                 (-1i64) as u64,
                 0,
             ) as usize;
@@ -272,7 +278,7 @@ unsafe fn arena_cell(cap: usize) -> *mut u8 {
                         0,
                         want as u64,
                         3, /*RW*/
-                        MAP_ANONYMOUS_SYS,
+                        MAP_ANON,
                         (-1i64) as u64,
                         0,
                     ) as usize;
@@ -312,6 +318,9 @@ unsafe fn allocate_small(size: usize) -> *mut u8 {
     if !payload.is_null() {
         let node = payload as *mut FreeNode;
         heap.free_lists[idx] = (*node).next;
+        // 出链即恢复"在用"magic,double free 才能被 free() 识别。
+        let header = (payload as usize - HEADER_SIZE) as *mut BlockHeader;
+        (*header).magic = MAGIC_SMALL;
     } else {
         payload = arena_cell(cap);
     }
@@ -345,7 +354,7 @@ unsafe fn allocate_large(size: usize, alignment: usize) -> *mut u8 {
         None => return core::ptr::null_mut(),
     };
     let mapping =
-        syscall6_raw(SYS_MMAP, 0, total as u64, 3 /*RW*/, MAP_ANONYMOUS_SYS, (-1i64) as u64, 0)
+        syscall6_raw(SYS_MMAP, 0, total as u64, 3 /*RW*/, MAP_ANON, (-1i64) as u64, 0)
             as *mut u8;
     if (mapping as isize) < 0 || mapping.is_null() {
         return core::ptr::null_mut();
@@ -412,6 +421,10 @@ pub extern "C" fn free(ptr: *mut u8) {
         let header = (ptr as usize - HEADER_SIZE) as *mut BlockHeader;
         match (*header).magic {
             MAGIC_LARGE => {
+                // 大块:先废掉 magic,再 munmap;若映射仍可读(典型情况是
+                // 重复 free 同一指针,munmap 已把页还掉则读到的是新映射,
+                // 无法可靠判定),至少不会二次 unmap 同一个区间。
+                (*header).magic = 0;
                 let _ = syscall2_raw(SYS_MUNMAP, (*header).arg0, (*header).arg1);
             }
             MAGIC_SMALL => {
@@ -420,11 +433,22 @@ pub extern "C" fn free(ptr: *mut u8) {
                     return;
                 }
                 heap_lock();
+                // 锁内复核 magic:并发/递归双重释放时只有第一次能入链,
+                // 后续一律拒绝(否则空闲链表成环 → 两个活跃分配别名)。
+                if (*header).magic != MAGIC_SMALL {
+                    heap_unlock();
+                    return;
+                }
+                (*header).magic = MAGIC_SMALL_FREE;
                 let heap = &mut *HEAP.0.get();
                 let node = ptr as *mut FreeNode;
                 (*node).next = heap.free_lists[idx];
                 heap.free_lists[idx] = node;
                 heap_unlock();
+            }
+            MAGIC_SMALL_FREE => {
+                // 双重释放:静默拒绝(保持 C 语义不 abort,但不再破坏堆)。
+                return;
             }
             _ => {}
         }
@@ -861,7 +885,7 @@ mod impl_x86_64;
 mod posix;
 pub use impl_x86_64::{read, write, open, openat, close, exp, log, fork, vfork, execve, wait4, exit, getpid, getppid, getuid, geteuid, getgid, getegid, kill, getcwd, chdir, unlink, rename, mkdir, rmdir, dup, dup2, pipe, pipe2, lseek, ftruncate, fstat, fstatat, stat, fchmod, fchown, brk, mmap, munmap, mprotect, msync, ioctl, select, poll, TIOCGWINSZ, FIONREAD, winsize, clock_gettime, clock_getres, timer_create, timer_settime, timer_delete, nanosleep, sigaction, sigprocmask, sigreturn, getrlimit, setrlimit, getrandom, sysconf, sched_yield, fcntl, arch_prctl, getdents64, set_tid_address, gettid, reboot, clone, prlimit64, access, umask, mkdirat, fchdir, setuid, setgid, seteuid, setegid, setreuid, setregid, setresuid, setresgid, getresuid, getresgid, futex, S_IFMT, S_IFIFO, S_IFCHR, S_IFDIR, S_IFBLK, S_IFREG, S_IFLNK, S_IFSOCK, S_IRWXU, S_IRUSR, S_IWUSR, S_IXUSR, S_IRWXG, S_IRGRP, S_IWGRP, S_IXGRP, S_IRWXO, S_IROTH, S_IWOTH, S_IXOTH, S_ISUID, S_ISGID, S_ISVTX, S_ISDIR, S_ISREG, S_ISLNK, S_ISFIFO, S_ISBLK, S_ISCHR, S_ISSOCK, abort, _exit, opendir, closedir, readdir_r, fdopendir, dirfd, fsync, chmod, chown, lchown, faccessat, fchmodat, fchownat, mkfifo, readlink, realpath, symlink, linkat, unlinkat, utimensat, futimens, pread, pwrite, readv, writev, lstat, setenv, unsetenv, getenv, gethostname, getaddrinfo, freeaddrinfo, gai_strerror, socketpair, socket, connect, bind, listen, accept, send, recv, sendto, recvfrom, shutdown, getsockname, getpeername, getsockopt, setsockopt, strlen, strnlen, strerror_r, waitpid, killpg, setpgid, setsid, setgroups, execvp, getpgrp, getpgid, getsid, tcgetpgrp, tcsetpgrp, vol_mount, vol_umount, vol_scan, vol_name, pointer_poll,
 udrv_hid_read, udrv_input_inject, udrv_dbg_print,
-dsm_lookup, dsm_attach, pty_alloc, pty_query, driver_register, driver_heartbeat, driver_set_state, port_recv_timeout, ns_watch, ns_set_info, shm_resize, kstat, proc_info, proc_env, rtc_read, ns_list_ex, port_create_ex, port_send_ex, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
+dsm_lookup, dsm_attach, pty_alloc, pty_query, driver_register, driver_heartbeat, driver_set_state, port_recv_timeout, ns_watch, ns_set_info, shm_resize, kstat, proc_info, proc_env, rtc_read, ns_list_ex, port_create_ex, port_send_ex, signal, chroot, pthread_attr_init, pthread_attr_destroy, pthread_attr_setstacksize, pthread_attr_getstacksize, telldir, pthread_mutexattr_init, pthread_mutexattr_destroy, pthread_mutexattr_settype, pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock, pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait, pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific, pthread_self, pthread_setname_np, pthread_equal, __errno_location, errno_location, set_errno, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy, pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy, pthread_rwlock_rdlock, pthread_rwlock_wrlock, pthread_rwlock_unlock, pthread_spin_init, pthread_spin_lock, pthread_spin_trylock, pthread_spin_unlock, pthread_spin_destroy, sbrk, isatty, uname, sysinfo, clock_nanosleep, fd_set, FD_SETSIZE, FD_ZERO, FD_SET, FD_CLR, FD_ISSET};
 pub use posix::*;
 // Forma extensions: process table query / scheduler stats (used by init).
 #[no_mangle]

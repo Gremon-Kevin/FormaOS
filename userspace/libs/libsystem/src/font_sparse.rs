@@ -83,9 +83,17 @@ impl Io {
         unsafe { core::slice::from_raw_parts(self.buf, self.size) }
     }
     fn page_test(&self, p: usize) -> bool {
+        // 位图容量 128 字 = 8192 页 = 32MB;越界一律视为"未载",不让
+        // 形制损坏的字体把索引写出数组。
+        if p >> 6 >= PAGES_WORDS {
+            return false;
+        }
         (self.pages[p >> 6] >> (p & 63)) & 1 == 1
     }
     fn page_set(&mut self, p: usize) {
+        if p >> 6 >= PAGES_WORDS {
+            return;
+        }
         self.pages[p >> 6] |= 1 << (p & 63);
     }
     /// 读前扩窗:缺页段的一次 pread 前向扩到该字节数(止于首个已载页/
@@ -362,6 +370,12 @@ impl DiskFont {
 /// 未读区域保持零页。成功后即可 Face::parse,配合 ensure_glyph
 /// 按字形补数据。
 pub fn load(fd: c_int, buf: *mut u8, size: usize) -> Option<DiskFont> {
+    // 页位图容量上限 32MB(font.rs 的形制上限):更大的"字体"直接拒绝,
+    // 否则位图索引必然越界(存量缺陷)。
+    const MAX_FONT_BYTES: usize = PAGES_WORDS * 64 * 4096;
+    if size == 0 || size > MAX_FONT_BYTES {
+        return None;
+    }
     let mut io = Io { fd, buf, size, pages: [0; PAGES_WORDS], bytes: 0, reads: 0 };
     // 1. sfnt 表目录
     io.copy(0, 12)?;

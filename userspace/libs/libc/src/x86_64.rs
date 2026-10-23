@@ -226,6 +226,7 @@ extern "C" {
     pub fn uname(uts: *mut utsname) -> c_int;
     pub fn sysinfo(info: *mut sysinfo) -> c_int;
     pub fn pthread_self() -> pthread_t;
+    pub fn pthread_equal(a: pthread_t, b: pthread_t) -> c_int;
     pub fn pthread_setname_np(_: pthread_t, _: *const c_char) -> c_int;
     pub fn __errno_location() -> *mut c_int;
     // 2026-10-21 符号统一:裸名 errno_location 声明已删(一方零调用者,

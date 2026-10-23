@@ -392,8 +392,24 @@ fn apply_one(
         return Ok(());
     }
     let symbol_index = (rela.info >> 32) as usize;
+    // 目标写入宽度由重定位类型决定:32 位类型只要求 4 字节 headroom,
+    // 其余(GLOB_DAT/JUMP_SLOT/64/TLS*/COPY...)按 8(或 TLSDESC 的 16)。
+    // 存量缺陷:此前一律按 8 校验,末条 32 位重定位落在镜像最后 4 字节
+    // 的合法镜像会被拒绝。
+    let write_size: u64 = match relocation_type {
+        R_X86_64_PC32
+        | R_X86_64_PLT32
+        | R_X86_64_GOTPCREL
+        | R_X86_64_GOTPCRELX
+        | R_X86_64_REX_GOTPCRELX
+        | R_X86_64_32
+        | R_X86_64_32S
+        | R_X86_64_SIZE32 => 4,
+        R_X86_64_TLSDESC => 16,
+        _ => 8,
+    };
     let destination = match image.base.checked_add(rela.off) {
-        Some(addr) if image.contains(addr, 8) => addr,
+        Some(addr) if image.contains(addr, write_size) => addr,
         _ => return Err(fail(b"[dynlinker] relocation: invalid destination\n")),
     };
 

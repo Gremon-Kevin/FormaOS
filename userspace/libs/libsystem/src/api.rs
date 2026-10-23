@@ -363,7 +363,9 @@ pub const PROT_EXEC: c_int = 4;
 pub const PROT_NONE: c_int = 0;
 pub const MAP_PRIVATE: c_int = 2;
 pub const MAP_SHARED: c_int = 1;
-pub const MAP_ANONYMOUS: c_int = 0o2000;
+// 0x20 与内核 sys_mm.rs(MAP_ANONYMOUS=0x20)及 libc 侧一致;
+// 此前的 0o2000 是另一套编号,内核不认(仅因 fd==-1 才碰巧走匿名分支)。
+pub const MAP_ANONYMOUS: c_int = 0x20;
 pub const MAP_FIXED: c_int = 0o100000;
 pub const MAP_FAILED: *mut c_void = !0isize as _;
 

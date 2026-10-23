@@ -1374,8 +1374,71 @@ pub extern "C" fn getgrnam(name: *const c_char) -> *mut group {
     }
     res
 }
+/// errno → 英文消息(glibc 同款措辞,含结尾 NUL 的静态字节串)。
+/// strerror/strerror_r 共用;未知 errno 回 "Unknown error"(不编造)。
+pub(crate) fn error_message(errnum: c_int) -> &'static [u8] {
+    match errnum {
+        1 => b"Operation not permitted\0",
+        2 => b"No such file or directory\0",
+        3 => b"No such process\0",
+        4 => b"Interrupted system call\0",
+        5 => b"Input/output error\0",
+        6 => b"No such device or address\0",
+        7 => b"Argument list too long\0",
+        8 => b"Exec format error\0",
+        9 => b"Bad file descriptor\0",
+        10 => b"No child processes\0",
+        11 => b"Resource temporarily unavailable\0",
+        12 => b"Cannot allocate memory\0",
+        13 => b"Permission denied\0",
+        14 => b"Bad address\0",
+        15 => b"Block device required\0",
+        16 => b"Device or resource busy\0",
+        17 => b"File exists\0",
+        18 => b"Invalid cross-device link\0",
+        19 => b"No such device\0",
+        20 => b"Not a directory\0",
+        21 => b"Is a directory\0",
+        22 => b"Invalid argument\0",
+        23 => b"Too many open files in system\0",
+        24 => b"Too many open files\0",
+        25 => b"Inappropriate ioctl for device\0",
+        26 => b"Text file busy\0",
+        27 => b"File too large\0",
+        28 => b"No space left on device\0",
+        29 => b"Illegal seek\0",
+        30 => b"Read-only file system\0",
+        31 => b"Too many links\0",
+        32 => b"Broken pipe\0",
+        33 => b"Numerical argument out of domain\0",
+        34 => b"Numerical result out of range\0",
+        35 => b"Resource deadlock avoided\0",
+        36 => b"File name too long\0",
+        37 => b"No locks available\0",
+        38 => b"Function not implemented\0",
+        39 => b"Directory not empty\0",
+        40 => b"Too many levels of symbolic links\0",
+        95 => b"Operation not supported\0",
+        98 => b"Address already in use\0",
+        99 => b"Cannot assign requested address\0",
+        103 => b"Software caused connection abort\0",
+        104 => b"Connection reset by peer\0",
+        106 => b"Transport endpoint is already connected\0",
+        107 => b"Transport endpoint is not connected\0",
+        110 => b"Connection timed out\0",
+        111 => b"Connection refused\0",
+        113 => b"No route to host\0",
+        116 => b"Stale file handle\0",
+        122 => b"Disk quota exceeded\0",
+        _ => b"Unknown error\0",
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn strerror(_: c_int) -> *mut c_char { b"FormaOS error\0".as_ptr() as *mut c_char }
+pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
+    // 存量修复:此前恒返 "FormaOS error",errno 完全不可辨识。
+    error_message(errnum).as_ptr() as *mut c_char
+}
 #[no_mangle]
 pub extern "C" fn setlocale(_: c_int, locale: *const c_char) -> *mut c_char { locale as *mut c_char }
 #[no_mangle]

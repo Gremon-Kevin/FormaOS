@@ -155,6 +155,11 @@ impl Ucr {
         if cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 || font_px == 0 || scale == 0 {
             return None;
         }
+        // 字形高(font_px = 16*scale)必须放得进一格:8*cell_h 是下划线/
+        // 占位框等 8px 字形逻辑的硬上界,越界会写到影子带之外。
+        if font_px > 8 * cell_h as u32 {
+            return None;
+        }
         unsafe {
             if fb_takeover() != 0 {
                 return None;
@@ -166,8 +171,16 @@ impl Ucr {
         let col = kcol.min(cols - 1);
         let mut cells = alloc::vec![Cell::space(0x0f); cols * rows];        // 种子历史:内核 cells 1:1 平移(全码点,含接管前已解码的 CJK/
         // 希腊等)。失败不阻断接管(旧内核无此 syscall 时退化为空网格)。
-        {
-            let mut snap = alloc::vec![0u8; cols * rows * 8];
+        //
+        // 存量修复:fb_snapshot 的**内核侧**网格是硬编码 80x24
+        // (sys_fs.rs 要求 len >= 80*24*8)。此前按上报几何分配,几何
+        // 不一致时内核返 EINVAL,接管静默丢历史。现固定按内核网格
+        // 分配;仅当上报几何也是 80x24 时才按行主序 1:1 平移
+        // (几何不同则行宽不同,线性搬会串行)。
+        const SNAP_COLS: usize = 80;
+        const SNAP_ROWS: usize = 24;
+        if cols == SNAP_COLS && rows == SNAP_ROWS {
+            let mut snap = alloc::vec![0u8; SNAP_COLS * SNAP_ROWS * 8];
             let ok = unsafe { fb_snapshot(snap.as_mut_ptr(), snap.len()) } == 0;
             if ok {
                 for i in 0..cols * rows {
@@ -350,8 +363,11 @@ impl Ucr {
             let base = row * self.cell_h * bw;
             let x0 = self.col * self.cell_w;
             let cw = 8 * self.scale;
+            // 下划线贴格底:y_base 可能 < 2*scale(cell_h 很小的极端几何),
+            // 终点必须 clamp 到 cell_h,否则写到影子带下一行/带外。
             let y_base = self.cell_h.saturating_sub(3 * self.scale);
-            for y in y_base..y_base + 2 * self.scale {
+            let y_end = (y_base + 2 * self.scale).min(self.cell_h);
+            for y in y_base..y_end {
                 let line = base + y * bw;
                 for x in 0..cw {
                     let px = x0 + x;
@@ -556,19 +572,20 @@ impl Ucr {
                 self.col = c;
             }
             b'A' => {
-                let n = self.ansi.get_param(0, 1);
+                // 显式 0(ESC[0A)按 0 位移处理;缺省才取 1。
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
                 self.row = self.row.saturating_sub(n);
             }
             b'B' => {
-                let n = self.ansi.get_param(0, 1);
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
                 self.row = (self.row + n).min(self.rows - 1);
             }
             b'C' => {
-                let n = self.ansi.get_param(0, 1);
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
                 self.col = (self.col + n).min(self.cols - 1);
             }
             b'D' => {
-                let n = self.ansi.get_param(0, 1);
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
                 self.col = self.col.saturating_sub(n);
             }
             b'm' => {

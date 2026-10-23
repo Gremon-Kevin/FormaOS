@@ -171,27 +171,25 @@ fn module_offset(module: u64) -> i64 {
         Ok(value) => value,
         Err(_) => return 0,
     };
-    let old_capacity = dtv_ptr().map(|(_, capacity)| capacity).unwrap_or(0);
-    let needs_kernel_sync = index >= old_capacity;
     if !ensure_dtv_capacity(index.saturating_add(1)) {
         return 0;
     }
     if let Some((dtv, capacity)) = dtv_ptr() {
         if index < capacity {
-            if needs_kernel_sync {
-                let offset = os::rtld_tls_module_offset(module);
-                if offset != 0 {
-                    unsafe {
-                        (*dtv.add(index)).store(offset, Ordering::Release);
-                    }
-                }
-                return offset;
-            }
+            // 存量修复:判据不是"槽位是否新扩"而是"槽位是否已有值"。
+            // 槽位存在但值为 0 时(新线程 DTV 清零/扩容后未同步)直接把
+            // 0 当模块偏移返回 = 静默解析到错误的 TLS 变量。
             let current = unsafe { (*dtv.add(index)).load(Ordering::Acquire) };
             if current != 0 {
                 return current;
             }
-            return 0;
+            let offset = os::rtld_tls_module_offset(module);
+            if offset != 0 {
+                unsafe {
+                    (*dtv.add(index)).store(offset, Ordering::Release);
+                }
+            }
+            return offset;
         }
     }
     0

@@ -234,21 +234,27 @@ impl AnsiParser {
         }
     }
 
-    /// 解析累积的十进制参数,默认值为 `default`(0 值取默认)。
-    /// 仅在收到 Csi 事件后由 dispatch_csi 调用。
-    pub fn get_param(&self, idx: usize, default: usize) -> usize {
+    /// 取第 idx 个参数:None = 该位置**没有**参数(缺省),Some(0) = 显式写了 0。
+    /// 调用方需要区分"缺省"与"显式 0"(如 CSI 光标位移)时必须用这个。
+    pub fn get_param_opt(&self, idx: usize) -> Option<usize> {
         if idx >= self.nparam || self.plens[idx] == 0 {
-            return default;
+            return None;
         }
         let mut v = 0usize;
         let l = self.plens[idx];
         for i in 0..l {
             v = v * 10 + (self.params[idx][i] - b'0') as usize;
         }
-        if v == 0 {
-            default
-        } else {
-            v
+        Some(v)
+    }
+
+    /// 解析累积的十进制参数,默认值为 `default`(缺省或 0 值都取默认)。
+    /// 保持既有语义供内核侧渲染器使用;需要区分显式 0 的调用方用
+    /// get_param_opt。
+    pub fn get_param(&self, idx: usize, default: usize) -> usize {
+        match self.get_param_opt(idx) {
+            Some(0) | None => default,
+            Some(v) => v,
         }
     }
 }

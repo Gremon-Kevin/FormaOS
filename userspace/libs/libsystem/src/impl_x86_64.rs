@@ -208,25 +208,52 @@ pub extern "C" fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t
 // std always calls it with 3 args (path, flags, mode). Provide the symbol
 // via #[no_mangle] and expose the variadic signature via an extern "C" decl.
 //
+// 存量修复(H-76):mode 只在 O_CREAT/O_TMPFILE 时才是实参。此前无条件读
+// rdx——两参调用(open(path, O_RDONLY))取的是未初始化寄存器(UB)。现按
+// flags 判定:仅当调用点真的压了 mode 槽位时才读 rdx,否则显式传 0。
+//
 // POSIX 兼容层：内核 VFS 已无 /dev 概念。open("/dev/pts/N") 在此处拦截，
 // 解析出 N 后转调 SYS_pty_open_slave，其他路径走 SYS_open。
-#[no_mangle]
-pub unsafe extern "C" fn open(path: *const c_char, flag: c_int, _: ...) -> c_int {
-    let mode: u64;
-    unsafe { core::arch::asm!("mov {}, rdx", out(reg) mode, options(nostack, nomem, preserves_flags)); }
+#[inline]
+fn open_takes_mode(flag: c_int) -> bool {
+    const O_TMPFILE: c_int = 0o20000000 | O_DIRECTORY;
+    flag & O_CREAT != 0 || flag & O_TMPFILE == O_TMPFILE
+}
+
+/// 变参 mode 槽位读取:x86_64 SysV 里第 3/第 4 个实参在 rdx / rcx。
+/// 只在 flags 真的消费 mode 时读,否则返回 0(避免读未初始化寄存器)。
+#[inline]
+unsafe fn open_vararg_mode(flag: c_int, from_rcx: bool) -> u64 {
+    if !open_takes_mode(flag) {
+        return 0;
+    }
+    let m: u64;
+    if from_rcx {
+        unsafe { core::arch::asm!("mov {}, rcx", out(reg) m, options(nostack, nomem, preserves_flags)); }
+    } else {
+        unsafe { core::arch::asm!("mov {}, rdx", out(reg) m, options(nostack, nomem, preserves_flags)); }
+    }
+    m
+}
+
+/// open 的实体(含 /dev/pts/N 翻译)。所有 open* 入口共用,保证别名不会
+/// 绕过 pty 兼容层。
+unsafe fn open_common(path: *const c_char, flag: c_int, mode: u64) -> c_int {
     if !path.is_null() {
         let p = unsafe { core::ffi::CStr::from_ptr(path) };
         if let Some(idx) = parse_pts_path(p.to_bytes()) {
             let ret = unsafe { syscall2(SYS_pty_open_slave, idx as u64, flag as u64) as c_int };
-            if ret < 0 { posix_error(-ret) } else { ret }
-        } else {
-            let ret = unsafe { syscall3(SYS_open, path as u64, flag as u64, mode) as c_int };
-            if ret < 0 { posix_error(-ret) } else { ret }
+            return if ret < 0 { posix_error(-ret) } else { ret };
         }
-    } else {
-        let ret = unsafe { syscall3(SYS_open, path as u64, flag as u64, mode) as c_int };
-        if ret < 0 { posix_error(-ret) } else { ret }
     }
+    let ret = unsafe { syscall3(SYS_open, path as u64, flag as u64, mode) as c_int };
+    if ret < 0 { posix_error(-ret) } else { ret }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn open(path: *const c_char, flag: c_int, _: ...) -> c_int {
+    let mode = unsafe { open_vararg_mode(flag, false) };
+    unsafe { open_common(path, flag, mode) }
 }
 
 // ---- 64-bit off_t 别名（Linux gnu ABI：x86_64 上 *64 ≡ 非 *64）----
@@ -236,15 +263,20 @@ pub unsafe extern "C" fn open(path: *const c_char, flag: c_int, _: ...) -> c_int
 // 问题（flags 寄存器在子进程首次 syscall 时为 0），固定 3 参 ABI 绕开。
 #[no_mangle]
 pub unsafe extern "C" fn open3(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
-    open(path, flags, mode as c_int)
+    // 定长 3 参入口:mode 显式给出,不进变参寄存器推断。
+    unsafe { open_common(path, flags, mode as u64) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn open64(path: *const c_char, flag: c_int, _: ...) -> c_int {
-    open(path, flag)
+    // 变参别名:std 的 File::create 走 open64(path, flags, mode) 三参,
+    // 故 mode 仍按 flags 判定是否可读(不读未初始化的 rdx)。
+    let mode = unsafe { open_vararg_mode(flag, false) };
+    unsafe { open_common(path, flag, mode) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn openat64(dirfd: c_int, path: *const c_char, flag: c_int, _: ...) -> c_int {
-    openat(dirfd, path, flag)
+    let mode = unsafe { open_vararg_mode(flag, true) };
+    unsafe { openat_common(dirfd, path, flag, mode) }
 }
 #[no_mangle]
 pub unsafe extern "C" fn fcntl64(fd: c_int, cmd: c_int, _: ...) -> c_int {
@@ -306,24 +338,25 @@ fn parse_pts_path(p: &[u8]) -> Option<u32> {
 // std calls it with either 3 args (no mode) or 4 args (with mode). The 4th
 // arg arrives in rcx (SysV x86_64 vararg convention). Provide the symbol via
 // #[no_mangle] and expose the variadic signature via an extern "C" decl in lib.rs.
+//
+// 存量修复(H-76):同上,只有 O_CREAT/O_TMPFILE 才读 rcx(mode),其余显式 0。
 #[no_mangle]
 pub unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flag: c_int, _: ...) -> c_int {
-    let mode: u64;
-    unsafe { core::arch::asm!("mov {}, rcx", out(reg) mode, options(nostack, nomem, preserves_flags)); }
-    // openat(AT_FDCWD, "/dev/pts/N") ≡ open("/dev/pts/N")：同样拦截翻译。
+    let mode = unsafe { open_vararg_mode(flag, true) };
+    unsafe { openat_common(dirfd, path, flag, mode) }
+}
+
+/// openat 的实体:openat(AT_FDCWD, "/dev/pts/N") ≡ open("/dev/pts/N")。
+unsafe fn openat_common(dirfd: c_int, path: *const c_char, flag: c_int, mode: u64) -> c_int {
     if dirfd == -100 && !path.is_null() {
         let p = unsafe { core::ffi::CStr::from_ptr(path) };
         if let Some(idx) = parse_pts_path(p.to_bytes()) {
             let ret = unsafe { syscall2(SYS_pty_open_slave, idx as u64, flag as u64) as c_int };
-            if ret < 0 { posix_error(-ret) } else { ret }
-        } else {
-            let ret = unsafe { syscall4(SYS_openat, dirfd as u64, path as u64, flag as u64, mode) as c_int };
-            if ret < 0 { posix_error(-ret) } else { ret }
+            return if ret < 0 { posix_error(-ret) } else { ret };
         }
-    } else {
-        let ret = unsafe { syscall4(SYS_openat, dirfd as u64, path as u64, flag as u64, mode) as c_int };
-        if ret < 0 { posix_error(-ret) } else { ret }
     }
+    let ret = unsafe { syscall4(SYS_openat, dirfd as u64, path as u64, flag as u64, mode) as c_int };
+    if ret < 0 { posix_error(-ret) } else { ret }
 }
 
 #[no_mangle]
@@ -348,7 +381,7 @@ pub extern "C" fn vfork() -> pid_t {
 
 #[no_mangle]
 pub extern "C" fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int {
-    unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -395,42 +428,42 @@ pub extern "C" fn getegid() -> gid_t {
 
 #[no_mangle]
 pub extern "C" fn setuid(uid: uid_t) -> c_int {
-    unsafe { syscall1(SYS_setuid, uid as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_setuid, uid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setgid(gid: gid_t) -> c_int {
-    unsafe { syscall1(SYS_setgid, gid as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_setgid, gid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn seteuid(uid: uid_t) -> c_int {
-    unsafe { syscall1(SYS_seteuid, uid as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_seteuid, uid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setegid(gid: gid_t) -> c_int {
-    unsafe { syscall1(SYS_setegid, gid as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_setegid, gid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setreuid(ruid: uid_t, euid: uid_t) -> c_int {
-    unsafe { syscall2(SYS_setreuid, ruid as u64, euid as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_setreuid, ruid as u64, euid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setregid(rgid: gid_t, egid: gid_t) -> c_int {
-    unsafe { syscall2(SYS_setregid, rgid as u64, egid as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_setregid, rgid as u64, egid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
-    unsafe { syscall3(SYS_setresuid, ruid as u64, euid as u64, suid as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_setresuid, ruid as u64, euid as u64, suid as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int {
-    unsafe { syscall3(SYS_setresgid, rgid as u64, egid as u64, sgid as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_setresgid, rgid as u64, egid as u64, sgid as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -439,7 +472,7 @@ pub extern "C" fn getresuid(
     euid: *mut uid_t,
     suid: *mut uid_t,
 ) -> c_int {
-    unsafe { syscall3(SYS_getresuid, ruid as u64, euid as u64, suid as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_getresuid, ruid as u64, euid as u64, suid as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -448,7 +481,7 @@ pub extern "C" fn getresgid(
     egid: *mut gid_t,
     sgid: *mut gid_t,
 ) -> c_int {
-    unsafe { syscall3(SYS_getresgid, rgid as u64, egid as u64, sgid as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_getresgid, rgid as u64, egid as u64, sgid as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -458,7 +491,7 @@ pub extern "C" fn faccessat(
     mode: c_int,
     flags: c_int,
 ) -> c_int {
-    unsafe { syscall4(SYS_faccessat, dirfd as u64, path as u64, mode as u64, flags as u64) as c_int }
+    errno_wrap(unsafe { syscall4(SYS_faccessat, dirfd as u64, path as u64, mode as u64, flags as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -468,7 +501,7 @@ pub extern "C" fn fchmodat(
     mode: mode_t,
     flags: c_int,
 ) -> c_int {
-    unsafe { syscall4(SYS_fchmodat, dirfd as u64, path as u64, mode as u64, flags as u64) as c_int }
+    errno_wrap(unsafe { syscall4(SYS_fchmodat, dirfd as u64, path as u64, mode as u64, flags as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -479,9 +512,18 @@ pub extern "C" fn fchownat(
     group: gid_t,
     flags: c_int,
 ) -> c_int {
-    unsafe {
-        syscall4(SYS_fchownat, dirfd as u64, path as u64, owner as u64, group as u64) as c_int
-    }
+    // 存量修复:此前只发 4 个参数,sys_fchownat 读第 5 个(r8=flags)拿到
+    // 未初始化寄存器。内核分发签名是 (dirfd, path, owner, group, flags)。
+    errno_wrap(unsafe {
+        syscall5(
+            SYS_fchownat,
+            dirfd as u64,
+            path as u64,
+            owner as u64,
+            group as u64,
+            flags as u64,
+        )
+    }) as c_int
 }
 
 #[no_mangle]
@@ -541,27 +583,74 @@ pub extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
     errno_wrap(unsafe { syscall2(SYS_kill, pid as u64, sig as u64) }) as c_int
 }
 
+// 信号处理函数用户态缓存表(H-74)。
+//
+// 内核 sys_sigaction 的返回值是 `old as i32`——旧处理函数地址被截断成
+// 32 位,而用户地址恒 >= USER_BASE(0x1_0000_0000):0x1_0000_1234 回来
+// 只剩 0x1234。用户态无法从返回值恢复旧地址,故在此按 signum 缓存
+// 最近一次安装的 handler 与 sa_mask,由本表回答 oldact。
+// 局限(已知):被 SIG_DFL/SIG_IGN 之外的外部路径改写(如 exec 后重置)
+// 不会经本表,首次安装前的旧值按 SIG_DFL 报——与 POSIX 允许的近似一致。
+// 内核侧正确修法见报告:回填用户指针或改用 64 位返回槽。
+const SIG_NSIG: usize = 32;
+static SIG_HANDLER_CACHE: [core::sync::atomic::AtomicUsize; SIG_NSIG] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; SIG_NSIG]; // 0 = SIG_DFL
+static SIG_MASK_CACHE: [[core::sync::atomic::AtomicUsize; 4]; SIG_NSIG] =
+    [const { [const { core::sync::atomic::AtomicUsize::new(0) }; 4] }; SIG_NSIG];
+
+/// 内核返回值是否真的是 errno:内核错误恒在 (-4096, 0),其余负数是被
+/// 截断的旧值(掩码 bit31 / 处理函数低 32 位)而非错误(IS_ERR_VALUE)。
+#[inline]
+fn kernel_is_error(ret: i64) -> bool {
+    ret < 0 && ret > -4096
+}
+
 #[no_mangle]
 pub extern "C" fn sigaction(signum: c_int, act: *const sigaction, oldact: *mut sigaction) -> c_int {
-    let handler = if act.is_null() {
-        0u64
-    } else {
-        unsafe { (*act).sa_sigaction as u64 }
-    };
-    if !act.is_null() {
-        let restorer = ensure_sigrestorer();
-        if restorer < 0 { return restorer; }
+    if signum <= 0 || signum as usize >= SIG_NSIG {
+        return posix_error(EINVAL);
     }
-    let ret = unsafe { syscall2(SYS_sigaction, signum as u64, handler) };
-    if ret >= 0 && !oldact.is_null() {
+    use core::sync::atomic::Ordering;
+    let slot = signum as usize;
+    let mut old_mask = [0usize; 4];
+    for i in 0..4 {
+        old_mask[i] = SIG_MASK_CACHE[slot][i].load(Ordering::Acquire);
+    }
+    let old_handler = SIG_HANDLER_CACHE[slot].load(Ordering::Acquire);
+    // 纯查询(act == NULL)不得改动内核状态:此前仍以 handler=0 调内核,
+    // 等于把处理函数悄悄重置为 SIG_DFL。
+    if act.is_null() {
+        if oldact.is_null() {
+            return 0;
+        }
         unsafe {
-            (*oldact).sa_sigaction = ret as usize;
-            (*oldact).sa_mask = sigset_t { __val: [0; 4] };
+            (*oldact).sa_sigaction = old_handler;
+            (*oldact).sa_mask = sigset_t { __val: [old_mask[0] as u64, old_mask[1] as u64, old_mask[2] as u64, old_mask[3] as u64] };
+            (*oldact).sa_flags = 0;
+            (*oldact).sa_restorer = core::option::Option::None;
+        }
+        return 0;
+    }
+    let handler = unsafe { (*act).sa_sigaction as u64 };
+    let restorer = ensure_sigrestorer();
+    if restorer < 0 { return posix_error(-restorer); }
+    let ret = unsafe { syscall2(SYS_sigaction, signum as u64, handler) };
+    if kernel_is_error(ret) {
+        return posix_error((-ret) as c_int);
+    }
+    SIG_HANDLER_CACHE[slot].store(handler as usize, Ordering::Release);
+    for i in 0..4 {
+        SIG_MASK_CACHE[slot][i].store(unsafe { (*act).sa_mask.__val[i] as usize }, Ordering::Release);
+    }
+    if !oldact.is_null() {
+        unsafe {
+            (*oldact).sa_sigaction = old_handler;
+            (*oldact).sa_mask = sigset_t { __val: [old_mask[0] as u64, old_mask[1] as u64, old_mask[2] as u64, old_mask[3] as u64] };
             (*oldact).sa_flags = 0;
             (*oldact).sa_restorer = core::option::Option::None;
         }
     }
-    if ret < 0 { ret as c_int } else { 0 }
+    0
 }
 
 #[no_mangle]
@@ -574,18 +663,20 @@ pub extern "C" fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sig
     } else {
         unsafe { (*set).__val[0] << 1 }
     };
-    // 内核自定义 ABI：成功返回旧掩码值（>=0），失败返回 -errno。
+    // 内核自定义 ABI：成功返回旧掩码值，失败返回 -errno。
     // POSIX 语义：成功必须返回 0，旧掩码经 oldset 指针写回——原样透传
     // 旧掩码会被 shadow 的 `ret != 0` 检查误判为失败（errno 0）。
-    let ret = unsafe { syscall2(SYS_sigprocmask, how as u64, mask) } as c_int;
-    if ret >= 0 {
-        if !oldset.is_null() {
-            unsafe { (*oldset).__val = [(ret as u64) >> 1, 0, 0, 0]; }
-        }
-        0
-    } else {
-        ret
+    // 旧掩码是 64 位值的低 32 位,符号扩展会把 bit31 变成 32 个伪 bit,
+    // 且 bit31 置位时返回值看起来像 errno——两者都按无符号 + IS_ERR_VALUE
+    // 判定修正。
+    let ret = unsafe { syscall2(SYS_sigprocmask, how as u64, mask) } as i64;
+    if kernel_is_error(ret) {
+        return posix_error((-ret) as c_int);
     }
+    if !oldset.is_null() {
+        unsafe { (*oldset).__val = [((ret as u32) >> 1) as u64, 0, 0, 0]; }
+    }
+    0
 }
 
 #[no_mangle]
@@ -998,60 +1089,60 @@ pub unsafe extern "C" fn crypt(key: *const c_char, salt: *const c_char) -> *mut 
 
 #[no_mangle]
 pub extern "C" fn unlink(path: *const c_char) -> c_int {
-    unsafe { syscall1(SYS_unlink, path as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_unlink, path as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flag: c_int) -> c_int {
-    unsafe { syscall3(SYS_unlinkat, dirfd as u64, path as u64, flag as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_unlinkat, dirfd as u64, path as u64, flag as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn rename(oldpath: *const c_char, newpath: *const c_char) -> c_int {
-    unsafe { syscall2(SYS_rename, oldpath as u64, newpath as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_rename, oldpath as u64, newpath as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn renameat(olddirfd: c_int, oldpath: *const c_char,
                 newdirfd: c_int, newpath: *const c_char) -> c_int {
-    unsafe { syscall4(SYS_renameat, olddirfd as u64, oldpath as u64,
-                      newdirfd as u64, newpath as u64) as c_int }
+    errno_wrap(unsafe { syscall4(SYS_renameat, olddirfd as u64, oldpath as u64,
+                      newdirfd as u64, newpath as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
-    unsafe { syscall2(SYS_mkdir, path as u64, mode as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_mkdir, path as u64, mode as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
-    unsafe { syscall3(SYS_mkdirat, dirfd as u64, path as u64, mode as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_mkdirat, dirfd as u64, path as u64, mode as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn rmdir(path: *const c_char) -> c_int {
-    unsafe { syscall1(SYS_rmdir, path as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_rmdir, path as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn chdir(path: *const c_char) -> c_int {
-    unsafe { syscall1(SYS_chdir, path as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_chdir, path as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn fchdir(fd: c_int) -> c_int {
-    unsafe { syscall1(SYS_fchdir, fd as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_fchdir, fd as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn getcwd(buf: *mut c_char, size: size_t) -> *mut c_char {
     let ret = unsafe { syscall2(SYS_getcwd, buf as u64, size as u64) };
-    if ret < 0 { core::ptr::null_mut() } else { buf }
+    if ret < 0 { posix_error((-ret) as c_int); core::ptr::null_mut() } else { buf }
 }
 
 #[no_mangle]
 pub extern "C" fn access(path: *const c_char, amode: c_int) -> c_int {
-    unsafe { syscall2(SYS_access, path as u64, amode as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_access, path as u64, amode as u64) }) as c_int
 }
 
 #[no_mangle]
@@ -1171,12 +1262,12 @@ pub extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut stat, fla
 
 #[no_mangle]
 pub extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
-    unsafe { syscall2(SYS_fchmod, fd as u64, mode as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_fchmod, fd as u64, mode as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int {
-    unsafe { syscall3(SYS_fchown, fd as u64, owner as u64, group as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_fchown, fd as u64, owner as u64, group as u64) }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,12 +1276,13 @@ pub extern "C" fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
-    unsafe { syscall3(SYS_lseek, fd as u64, offset as u64, whence as u64) as off_t }
+    // off_t 成功值可以是任意非负偏移;失败按 POSIX 返 -1 + errno。
+    errno_wrap(unsafe { syscall3(SYS_lseek, fd as u64, offset as u64, whence as u64) }) as off_t
 }
 
 #[no_mangle]
 pub extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
-    unsafe { syscall2(SYS_ftruncate, fd as u64, length as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_ftruncate, fd as u64, length as u64) }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,27 +1296,33 @@ pub extern "C" fn mmap(addr: *mut c_void, length: size_t, prot: c_int, flags: c_
         syscall6(SYS_mmap, addr as u64, length as u64, prot as u64,
                  flags as u64, fd as u64, offset as u64)
     };
-    if ret < 0 { MAP_FAILED } else { ret as *mut c_void }
+    // 指针返回值保持 POSIX:mmap 失败返 MAP_FAILED(不是 -1),errno 置位。
+    if ret < 0 {
+        set_errno((-ret) as c_int);
+        MAP_FAILED
+    } else {
+        ret as *mut c_void
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn munmap(addr: *mut c_void, length: size_t) -> c_int {
-    unsafe { syscall2(SYS_munmap, addr as u64, length as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_munmap, addr as u64, length as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn mprotect(addr: *mut c_void, length: size_t, prot: c_int) -> c_int {
-    unsafe { syscall3(SYS_mprotect, addr as u64, length as u64, prot as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_mprotect, addr as u64, length as u64, prot as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn msync(addr: *mut c_void, length: size_t, flags: c_int) -> c_int {
-    unsafe { syscall3(SYS_msync, addr as u64, length as u64, flags as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_msync, addr as u64, length as u64, flags as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn brk(addr: *mut c_void) -> c_int {
-    unsafe { syscall1(SYS_brk, addr as u64) as c_int }
+    errno_wrap(unsafe { syscall1(SYS_brk, addr as u64) }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,7 +1349,9 @@ pub extern "C" fn clock_getres(clock_id: clockid_t, res: *mut timespec) -> c_int
 
 #[no_mangle]
 pub extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_int {
-    unsafe { syscall2(SYS_nanosleep, req as u64, 0u64) as c_int }
+    // 存量修复:此前 rem 恒传 NULL——EINTR 早醒时调用方拿不到剩余时间
+    // (std 的 sleep 循环会按整段重睡)。内核 nanosleep(a=req, b=rem)。
+    errno_wrap(unsafe { syscall2(SYS_nanosleep, req as u64, rem as u64) }) as c_int
 }
 
 // P2 timerfd: timer file descriptors (syscall 381/382/383).
@@ -1588,7 +1688,7 @@ pub type nfds_t = c_ulong;
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, _: ...) -> c_int {
     let arg: u64;
     unsafe { core::arch::asm!("mov {}, rdx", out(reg) arg, options(nostack, nomem, preserves_flags)); }
-    unsafe { syscall3(SYS_ioctl, fd as u64, request, arg) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_ioctl, fd as u64, request, arg) }) as c_int
 }
 
 pub const TIOCGWINSZ: c_ulong = 0x5413;
@@ -1609,7 +1709,12 @@ impl_copy_clone!(winsize);
 
 #[no_mangle]
 pub extern "C" fn getrlimit(resource: c_uint, rlim: *mut rlimit) -> c_int {
-    // No direct syscall; return reasonable defaults
+    // 内核无 SYS_GETRLIMIT(abi 编号存在但未实现),资源上限统一按
+    // "不限制"回答;但 rlim 是必填出参——NULL 必须报 EINVAL,不能解引用。
+    if rlim.is_null() {
+        return posix_error(EINVAL);
+    }
+    let _ = resource;
     unsafe {
         (*rlim).rlim_cur = rlim_t::MAX / 2;
         (*rlim).rlim_max = rlim_t::MAX;
@@ -1619,11 +1724,27 @@ pub extern "C" fn getrlimit(resource: c_uint, rlim: *mut rlimit) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn setrlimit(resource: c_uint, rlim: *const rlimit) -> c_int {
+    // 无内核限制面:接受但不生效(调用方拿到的仍是 getrlimit 的"不限制")。
+    if rlim.is_null() {
+        return posix_error(EINVAL);
+    }
+    let _ = resource;
     0
 }
 
 #[no_mangle]
 pub extern "C" fn prlimit64(pid: pid_t, resource: c_uint, new_limit: *const rlimit, old_limit: *mut rlimit) -> c_int {
+    // 存量修复:此前忽略 new_limit 并假成功(调用方以为限制已设置)。
+    // 无内核限制面 → 设置请求如实报 ENOSYS;仅查询时等价 getrlimit。
+    if !new_limit.is_null() {
+        return posix_error(ENOSYS);
+    }
+    if old_limit.is_null() {
+        return posix_error(EINVAL);
+    }
+    if pid != 0 && pid != unsafe { getpid() } {
+        return posix_error(ESRCH);
+    }
     getrlimit(resource, old_limit)
 }
 
@@ -1709,7 +1830,9 @@ pub const _SC_SAVED_IDS: c_int = 8;
 
 #[no_mangle]
 pub extern "C" fn sched_yield() -> c_int {
-    0
+    // 存量修复:此前是恒定返 0 的空桩——协作式让出完全失效(自旋等待
+    // 线程占满单 vCPU)。内核 331 已实现,直通并转 POSIX errno。
+    errno_wrap(unsafe { syscall0(SYS_sched_yield) }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -1723,7 +1846,11 @@ pub extern "C" fn arch_prctl(code: c_ulong, addr: c_ulong) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn set_tid_address(tidptr: *mut c_int) -> pid_t {
-    0
+    // 存量修复:此前假成功——调用方(std/glibc 兼容路径)据此认为内核会
+    // 在退出时清 *tidptr,实际永不发生。内核没有该 syscall(abi 675 未
+    // 实现),如实报 ENOSYS 让调用方走回退路径。
+    let _ = tidptr;
+    posix_error(ENOSYS) as pid_t
 }
 
 #[no_mangle]
@@ -1782,8 +1909,39 @@ pub extern "C" fn clone(flags: c_int, stack: *mut c_void, parent_tid: *mut c_int
 
 #[no_mangle]
 pub extern "C" fn uname(uts: *mut utsname) -> c_int {
+    // 存量修复:此前 release/version 是"1.0.0"/"#1"这类编造值。内核无
+    // 版本 syscall,唯一可推导的运行期身份是本库补丁号(libc_version_patch),
+    // 故 release 取它、version 标注内核名——sysname/nodename/machine 本就
+    // 是事实常量。
+    if uts.is_null() {
+        return posix_error(EINVAL);
+    }
+    let patch = crate::libc_version_patch();
+    let mut rel = [0u8; 32];
+    let rel_len = {
+        let prefix = b"0.2.";
+        let mut n = 0usize;
+        while n < prefix.len() {
+            rel[n] = prefix[n];
+            n += 1;
+        }
+        let mut digits = [0u8; 12];
+        let mut d = 0usize;
+        let mut v = patch;
+        loop {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+            if v == 0 { break; }
+        }
+        while d > 0 {
+            d -= 1;
+            rel[n] = digits[d];
+            n += 1;
+        }
+        n
+    };
     unsafe {
-        use core::slice::from_raw_parts_mut;
         let name = b"FormaOS\0";
         let sys = &mut (*uts).sysname;
         for i in 0..name.len() { sys[i] = name[i] as c_char; }
@@ -1794,12 +1952,11 @@ pub extern "C" fn uname(uts: *mut utsname) -> c_int {
         for i in 0..nodename.len() { nod[i] = nodename[i] as c_char; }
         for i in nodename.len()..65 { nod[i] = 0; }
 
-        let release = b"1.0.0\0";
-        let rel = &mut (*uts).release;
-        for i in 0..release.len() { rel[i] = release[i] as c_char; }
-        for i in release.len()..65 { rel[i] = 0; }
+        let r = &mut (*uts).release;
+        for i in 0..rel_len { r[i] = rel[i] as c_char; }
+        for i in rel_len..65 { r[i] = 0; }
 
-        let version = b"#1\0";
+        let version = b"#1 forma\0";
         let ver = &mut (*uts).version;
         for i in 0..version.len() { ver[i] = version[i] as c_char; }
         for i in version.len()..65 { ver[i] = 0; }
@@ -1809,30 +1966,51 @@ pub extern "C" fn uname(uts: *mut utsname) -> c_int {
         for i in 0..machine.len() { mach[i] = machine[i] as c_char; }
         for i in machine.len()..65 { mach[i] = 0; }
 
-        let domain = b"\0";
         let dom = &mut (*uts).domainname;
-        dom[0] = 0;
-        for i in 1..65 { dom[i] = 0; }
+        for i in 0..65 { dom[i] = 0; }
     }
     0
 }
 
+// kstat 快照布局(abi 注释 = 内核 sys_kstat):40B LE
+//   [0..8) mem_total_kb [8..16) mem_free_kb [16..24) idle_ticks
+//   [24..32) ctx_switches [32..40) uptime_secs
+fn kernel_kstat() -> Option<[u64; 5]> {
+    let mut raw = [0u64; 5];
+    let ret = unsafe { syscall1(crate::abi::SYS_KSTAT as c_ulong, raw.as_mut_ptr() as u64) };
+    if ret < 0 {
+        return None;
+    }
+    Some(raw)
+}
+
 #[no_mangle]
 pub extern "C" fn sysinfo(info: *mut sysinfo) -> c_int {
+    // 存量修复:此前返回整组编造数值(定时器 0、内存 256MB、1 个进程);
+    // 现取内核 kstat 真实值;取不到就如实报 ENOSYS,不假装成功。
+    if info.is_null() {
+        return posix_error(EINVAL);
+    }
+    let Some(stat) = kernel_kstat() else {
+        return posix_error(ENOSYS);
+    };
     unsafe {
-        (*info).uptime = 0;
-        (*info).loads = [0, 0, 0];
-        (*info).totalram = 256 * 1024 * 1024 / 4; // 256MB in kB
-        (*info).freeram = 200 * 1024;
+        (*info).uptime = stat[4] as c_long;
+        (*info).loads = [0, 0, 0]; // 无负载均值面:保持 0(可推导,非编造)
+        (*info).totalram = stat[0] as c_ulong;
+        (*info).freeram = stat[1] as c_ulong;
         (*info).sharedram = 0;
         (*info).bufferram = 0;
         (*info).totalswap = 0;
         (*info).freeswap = 0;
-        (*info).procs = 1;
+        // 进程数经 SYS_GETPROCS 实数(最多 64 项),失败保守回 1(本进程)。
+        let mut procs = [0u8; 28 * 64];
+        let n = syscall2(crate::abi::SYS_GETPROCS as c_ulong, procs.as_mut_ptr() as u64, 64);
+        (*info).procs = if n > 0 { n as c_ushort } else { 1 };
         (*info).pad = 0;
         (*info).totalhigh = 0;
         (*info).freehigh = 0;
-        (*info).mem_unit = 4096;
+        (*info).mem_unit = 1024; // totalram/freeram 单位为 KiB
         (*info)._padding = [0; 8];
     }
     0
@@ -1843,7 +2021,18 @@ pub extern "C" fn sysinfo(info: *mut sysinfo) -> c_int {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn pthread_self() -> pthread_t { (gettid() as pthread_t) + 1 }
+pub extern "C" fn pthread_self() -> pthread_t {
+    // 与 pthread_create 同一命名空间:pthread_create 创建的线程返回
+    // 自己的槽位地址(由线程启动时写入 TLS 行末位),主线程没有槽位,
+    // 返回 tid+1 这一"非槽位"哨兵(slot 地址恒远大于它)。
+    if let Some(row) = tls_current_row() {
+        let handle = row[TLS_SELF].load(core::sync::atomic::Ordering::Acquire);
+        if handle != 0 {
+            return handle as pthread_t;
+        }
+    }
+    (gettid() as pthread_t) + 1
+}
 
 #[no_mangle]
 pub extern "C" fn pthread_setname_np(_: pthread_t, _: *const c_char) -> c_int { 0 }
@@ -2037,145 +2226,496 @@ pub extern "C" fn pthread_cond_destroy(cond: *mut pthread_cond_t) -> c_int {
     0
 }
 
-const PTHREAD_STACK_SIZE: usize = 64 * 1024;
+// ---------------------------------------------------------------------------
+// 线程生命周期
+//
+// 存量修复(C-29):原实现由 worker 在**自己栈上跑着**的时候就发布
+// PTHREAD_FINISHED,join 方见到即 munmap 工作栈 + free 记录 —— 正在
+// 执行 futex()/clear_thread_specific()/SYS_THREAD_EXIT 的线程随即
+// SIGSEGV,记录还是释放后使用。C-30:detach 分支更糟,永不回收
+// (每线程泄漏 64KiB 栈 + 记录)。
+//
+// 现契约:
+//   1. worker 先做完所有**会用到工作栈**的收尾(结果写回、TLS 清槽);
+//   2. 终态发布 + 退出合并成一段**无栈裸汇编**
+//      (__forma_pthread_finish):发布终态之后该线程只剩寄存器与
+//      syscall,不再读写记录与工作栈 —— join 方据此才可安全回收;
+//   3. join 方以"自旋让出 + 1ms 有界睡眠"轮询终态(见 pthread_join:
+//      本内核 FUTEX_WAIT 的"比较→入队"非原子,唯一一次唤醒可能丢失,
+//      且不支持超时,阻塞等待会永久挂起);
+//   4. detached 线程的终态是 DETACHED_FINISHED,由下一次线程操作
+//      (create/join/detach)统一收割 —— 退出线程绝不解映射自己脚下
+//      的栈。回收权由"状态 CAS"独占,记录体常驻静态数组、永不
+//      free,因此并发收割不会踩到已释放内存。
+//
+// 已知限制:槽位(即 pthread_t 值)会重用;对已 join 过的旧 pthread_t
+// 再 join 属 POSIX UB(与 glibc 相同),这里只保证不越界、不二次释放。
+// ---------------------------------------------------------------------------
+
+const PTHREAD_STACK_SIZE: usize = 256 * 1024; // = std 的 DEFAULT_MIN_STACK_SIZE
+const PTHREAD_STACK_MIN: usize = 16 * 1024;
+const PTHREAD_STACK_MAX: usize = 8 * 1024 * 1024;
+const PTHREAD_FREE: c_int = 0;
 const PTHREAD_RUNNING: c_int = 1;
 const PTHREAD_FINISHED: c_int = 2;
 const PTHREAD_DETACHED: c_int = 3;
+const PTHREAD_DETACHED_FINISHED: c_int = 4;
+const PTHREAD_RECLAIMING: c_int = 5;
 
-#[repr(C)]
-struct PthreadRecord {
-    state: core::sync::atomic::AtomicI32,
-    result: core::sync::atomic::AtomicUsize,
-    start: extern "C" fn(*mut c_void) -> *mut c_void,
-    arg: *mut c_void,
-    stack: *mut c_void,
+use core::sync::atomic::{AtomicI32, AtomicUsize};
+
+/// 线程槽位数(同时是进程内并发 pthread 上限)。
+const PTHREAD_SLOTS: usize = 128;
+
+/// 线程记录。全部字段用原子量:槽位可被下一个 create 复用,而收割方
+/// 可能还在读(记录本身常驻 .bss,永不解映射,故无 UAF)。
+struct PthreadSlot {
+    state: AtomicI32,
+    result: AtomicUsize,
+    start: AtomicUsize,
+    arg: AtomicUsize,
+    stack: AtomicUsize,
+    map_len: AtomicUsize,
+}
+
+impl PthreadSlot {
+    const fn new() -> Self {
+        PthreadSlot {
+            state: AtomicI32::new(PTHREAD_FREE),
+            result: AtomicUsize::new(0),
+            start: AtomicUsize::new(0),
+            arg: AtomicUsize::new(0),
+            stack: AtomicUsize::new(0),
+            map_len: AtomicUsize::new(0),
+        }
+    }
+}
+
+static PTHREAD_TABLE: [PthreadSlot; PTHREAD_SLOTS] =
+    [const { PthreadSlot::new() }; PTHREAD_SLOTS];
+
+/// join 等待判据(worker 发布终态后递增并 FUTEX_WAKE)。join 侧实际以
+/// 轮询为主(见 pthread_join 的说明:本内核 FUTEX_WAIT 存在丢唤醒窗口
+/// 且不支持超时),此字保留为"退出通知"协议的一部分,供后续内核
+/// futex 实现修正后直接改为阻塞等待。
+static PTHREAD_EXIT_SEQ: AtomicI32 = AtomicI32::new(0);
+
+/// 无栈收尾:发布终态 → (通知)唤醒 join 方 → SYS_THREAD_EXIT。
+///
+/// 参数:rdi = &slot.state,rsi = &PTHREAD_EXIT_SEQ。
+/// 写完 [rdi] 之后不再访问 slot/工作栈(只有寄存器、一次静态字上的
+/// FUTEX_WAKE 和 SYS_THREAD_EXIT),这是 join 方能立即 munmap 的
+/// 唯一依据。join 侧不依赖该唤醒(见其轮询说明)。
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+unsafe extern "C" fn __forma_pthread_finish(_state: *mut c_int, _seq: *mut c_int) -> ! {
+    core::arch::naked_asm!(
+        // eax = DETACHED_FINISHED;若原状态不是 DETACHED 则取 FINISHED。
+        "mov eax, 4",
+        "mov ecx, 2",
+        "cmp dword ptr [rdi], 3",
+        "cmovne eax, ecx",
+        "mov dword ptr [rdi], eax",
+        // 静态序号递增(唤醒判据,防丢失唤醒)
+        "lock inc dword ptr [rsi]",
+        // futex(seq, FUTEX_WAKE|FUTEX_PRIVATE, INT_MAX, NULL, NULL, 0)
+        "mov rax, {futex_nr}",
+        "mov rdi, rsi",
+        "mov esi, {wake}",
+        "mov edx, 0x7fffffff",
+        "xor r10d, r10d",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "syscall",
+        // SYS_THREAD_EXIT(0):不返回
+        "mov rax, {exit_nr}",
+        "xor edi, edi",
+        "syscall",
+        "2:",
+        "pause",
+        "jmp 2b",
+        futex_nr = const crate::abi::SYS_FUTEX as u64,
+        exit_nr = const crate::abi::SYS_THREAD_EXIT as u64,
+        wake = const (FUTEX_WAKE | FUTEX_PRIVATE_FLAG) as u32,
+    );
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __forma_pthread_start_inner(record: *mut PthreadRecord) -> ! {
-    let result = unsafe { ((*record).start)((*record).arg) };
-    unsafe {
-        (*record).result.store(result as usize, core::sync::atomic::Ordering::Release);
-        if (*record).state.load(core::sync::atomic::Ordering::Acquire) != PTHREAD_DETACHED {
-            (*record).state.store(PTHREAD_FINISHED, core::sync::atomic::Ordering::Release);
-        }
-        let _ = futex(
-            core::ptr::addr_of_mut!((*record).state) as *mut c_int,
-            FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
-            c_int::MAX,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            0,
-        );
-        clear_thread_specific();
-        let _ = syscall1(SYS_thread_exit, 0);
+extern "C" fn __forma_pthread_start_inner(slot: *const PthreadSlot) -> ! {
+    if slot.is_null() {
+        // 无记录即无法登记/回收:直接退出线程,不执行用户函数。
+        unsafe { syscall1(SYS_thread_exit, 0) };
+        loop { core::hint::spin_loop(); }
     }
-    loop { core::hint::spin_loop(); }
+    let slot = unsafe { &*slot };
+    // 自 handle:pthread_self() 必须与 pthread_create 交给调用方的
+    // pthread_t 是同一命名空间(同一个槽位地址)。这里由线程自己写,
+    // 父线程无需抢跑。
+    if let Some(row) = tls_current_row() {
+        row[TLS_SELF].store(slot as *const _ as usize, Ordering::Release);
+    }
+    let start: extern "C" fn(*mut c_void) -> *mut c_void =
+        unsafe { core::mem::transmute(slot.start.load(Ordering::Acquire)) };
+    let arg = slot.arg.load(Ordering::Acquire) as *mut c_void;
+    let result = start(arg);
+    // 用户态收尾:结果写回 + TLS 清槽(都可能用工作栈,必须在终态
+    // 发布之前完成)。
+    slot.result.store(result as usize, Ordering::Release);
+    clear_thread_specific();
+    unsafe {
+        __forma_pthread_finish(
+            core::ptr::addr_of!(slot.state) as *mut c_int,
+            core::ptr::addr_of!(PTHREAD_EXIT_SEQ) as *mut c_int,
+        )
+    }
+}
+
+#[inline]
+fn pthread_slot_from_handle(thread: pthread_t) -> Option<&'static PthreadSlot> {
+    // pthread_t 是 c_ulong;地址运算统一按 usize(同一 64 位宽)。
+    let thread = thread as usize;
+    let base = core::ptr::addr_of!(PTHREAD_TABLE) as usize;
+    let stride = core::mem::size_of::<PthreadSlot>();
+    let end = base + core::mem::size_of::<[PthreadSlot; PTHREAD_SLOTS]>();
+    if thread < base || thread >= end || stride == 0 {
+        return None;
+    }
+    let off = thread - base;
+    if off % stride != 0 {
+        return None;
+    }
+    let slot = &PTHREAD_TABLE[off / stride];
+    match slot.state.load(Ordering::Acquire) {
+        PTHREAD_FREE | PTHREAD_RECLAIMING => None,
+        _ => Some(slot),
+    }
+}
+
+fn pthread_alloc_slot() -> Option<&'static PthreadSlot> {
+    for slot in PTHREAD_TABLE.iter() {
+        if slot
+            .state
+            .compare_exchange(
+                PTHREAD_FREE,
+                PTHREAD_RUNNING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
+
+/// 抢回收权。`expect` 为终态;抢到后调用方独占该记录(可以解映射栈)。
+fn pthread_take(slot: &'static PthreadSlot, expect: c_int) -> bool {
+    slot.state
+        .compare_exchange(
+            expect,
+            PTHREAD_RECLAIMING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// 归还槽位:先解映射工作栈(含 guard 页),再放回空闲态,供下一次
+/// pthread_create 复用。
+fn pthread_release(slot: &'static PthreadSlot) {
+    let stack = slot.stack.load(Ordering::Acquire) as *mut c_void;
+    let len = slot.map_len.load(Ordering::Acquire);
+    if !stack.is_null() && len != 0 {
+        let _ = munmap(stack, len);
+    }
+    slot.stack.store(0, Ordering::Release);
+    slot.map_len.store(0, Ordering::Release);
+    slot.result.store(0, Ordering::Release);
+    slot.start.store(0, Ordering::Release);
+    slot.arg.store(0, Ordering::Release);
+    slot.state.store(PTHREAD_FREE, Ordering::Release);
+}
+
+/// 收割已经退出的 detached 线程(终态 DETACHED_FINISHED)。由 create/
+/// join/detach 顺带调用:无人再 create 的进程不会无限增长(线程数受
+/// PTHREAD_SLOTS 约束),下一次线程操作即回收。
+fn pthread_reap_detached() {
+    for slot in PTHREAD_TABLE.iter() {
+        if slot.state.load(Ordering::Acquire) == PTHREAD_DETACHED_FINISHED
+            && pthread_take(slot, PTHREAD_DETACHED_FINISHED)
+        {
+            pthread_release(slot);
+        }
+    }
+}
+
+// -- pthread_attr_t:不透明 c_void 的旁路属性表 -------------------------------
+// libc 把 pthread_attr_t 声明为 c_void(零尺寸),std 用 COpaque 分配,写
+// 进调用方对象会踩栈。故按属性对象的**地址**登记栈大小,attr 本身仍
+// 只当身份令牌(token)。表满则 create 回退默认栈,不报错。
+const PTHREAD_ATTR_SLOTS: usize = 32;
+
+struct PthreadAttrEntry {
+    key: AtomicUsize,
+    stack_size: AtomicUsize,
+}
+
+impl PthreadAttrEntry {
+    const fn new() -> Self {
+        PthreadAttrEntry { key: AtomicUsize::new(0), stack_size: AtomicUsize::new(0) }
+    }
+}
+
+static PTHREAD_ATTR_TABLE: [PthreadAttrEntry; PTHREAD_ATTR_SLOTS] =
+    [const { PthreadAttrEntry::new() }; PTHREAD_ATTR_SLOTS];
+
+fn pthread_attr_bind(attr: *mut c_void, stack_size: usize) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    let key = attr as usize;
+    for entry in PTHREAD_ATTR_TABLE.iter() {
+        let current = entry.key.load(Ordering::Acquire);
+        if current == key {
+            entry.stack_size.store(stack_size, Ordering::Release);
+            return 0;
+        }
+        if current == 0
+            && entry
+                .key
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            entry.stack_size.store(stack_size, Ordering::Release);
+            return 0;
+        }
+    }
+    0 // 表满:静默回退默认栈
+}
+
+fn pthread_attr_unbind(attr: *mut c_void) {
+    if attr.is_null() {
+        return;
+    }
+    let key = attr as usize;
+    for entry in PTHREAD_ATTR_TABLE.iter() {
+        let current = entry.key.load(Ordering::Acquire);
+        if current == key
+            && entry
+                .key
+                .compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            entry.stack_size.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn pthread_attr_stack_size(attr: *const c_void) -> usize {
+    if attr.is_null() {
+        return PTHREAD_STACK_SIZE;
+    }
+    let key = attr as usize;
+    for entry in PTHREAD_ATTR_TABLE.iter() {
+        if entry.key.load(Ordering::Acquire) == key {
+            let size = entry.stack_size.load(Ordering::Acquire);
+            if size >= PTHREAD_STACK_MIN && size <= PTHREAD_STACK_MAX {
+                // mmap 长度与栈顶都按页对齐(非对齐长度会让 munmap/
+                // 栈顶计算依赖内核的取整行为)。
+                return (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            }
+            break;
+        }
+    }
+    PTHREAD_STACK_SIZE
 }
 
 #[no_mangle]
-pub extern "C" fn pthread_create(thread: *mut pthread_t, _: *const c_void,
+pub extern "C" fn pthread_create(thread: *mut pthread_t, attr: *const c_void,
                       start: extern "C" fn(*mut c_void) -> *mut c_void,
                       arg: *mut c_void) -> c_int {
-    if thread.is_null() { return EINVAL; }
-    let stack = mmap(core::ptr::null_mut(), PTHREAD_STACK_SIZE,
+    if thread.is_null() {
+        return EINVAL;
+    }
+    pthread_reap_detached();
+    let Some(slot) = pthread_alloc_slot() else { return EAGAIN };
+    let size = pthread_attr_stack_size(attr);
+    // 末尾多映射一页做 guard。
+    //
+    // 注意:当前内核 sys_mprotect 拒绝 prot==0(sys_mm.rs: "prot == 0 →
+    // EINVAL"),所以 PROT_NONE 护栏**尚未生效**——这里保留调用,等内核
+    // 支持 PROT_NONE 后无需再改用户态(报告已列为依赖项)。在此之前
+    // 这多出的一页是无害的普通可读写页,栈仍是 size 字节。
+    let map_len = size + PAGE_SIZE;
+    let stack = mmap(core::ptr::null_mut(), map_len,
         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if stack as usize == MAP_FAILED as usize { return EAGAIN; }
-    let record = malloc(core::mem::size_of::<PthreadRecord>()) as *mut PthreadRecord;
-    if record.is_null() {
-        let _ = munmap(stack, PTHREAD_STACK_SIZE);
+    if stack as usize == MAP_FAILED as usize {
+        slot.state.store(PTHREAD_FREE, Ordering::Release);
         return EAGAIN;
     }
+    let _ = mprotect(stack, PAGE_SIZE, PROT_NONE);
+    slot.start.store(start as usize, Ordering::Relaxed);
+    slot.arg.store(arg as usize, Ordering::Relaxed);
+    slot.result.store(0, Ordering::Relaxed);
+    slot.stack.store(stack as usize, Ordering::Relaxed);
+    slot.map_len.store(map_len, Ordering::Release);
+    let slot_addr = slot as *const PthreadSlot as usize;
+    let stack_top = stack as usize + map_len;
     unsafe {
-        core::ptr::write(record, PthreadRecord {
-            state: core::sync::atomic::AtomicI32::new(PTHREAD_RUNNING),
-            result: core::sync::atomic::AtomicUsize::new(0), start, arg, stack,
-        });
-        let child_stack = (stack as usize + PTHREAD_STACK_SIZE - core::mem::size_of::<usize>()) as *mut usize;
-        *child_stack = record as usize;
+        let child_stack = (stack_top - core::mem::size_of::<usize>()) as *mut usize;
+        *child_stack = slot_addr;
         let tid = syscall3(SYS_clone, __forma_pthread_start as usize as u64, child_stack as u64, 0);
         if tid < 0 {
-            let _ = munmap(stack, PTHREAD_STACK_SIZE);
-            free(record as *mut u8);
-            return tid as c_int;
+            let _ = munmap(stack, map_len);
+            slot.stack.store(0, Ordering::Release);
+            slot.map_len.store(0, Ordering::Release);
+            slot.start.store(0, Ordering::Release);
+            slot.arg.store(0, Ordering::Release);
+            slot.state.store(PTHREAD_FREE, Ordering::Release);
+            // POSIX:pthread_create 返回正的错误号(不是 -1+errno)。
+            return (-tid) as c_int;
         }
-        // P4.5 修复：内核线程槽位复用（tid=slot），新线程可能拿到已退出
-        // 线程用过的槽，其 key 值（std CURRENT 等）残留非零 -> 启动即
-        // abort。clone 成功后先清掉该槽的全部 key 值。
-        let slot = (tid as usize) % TLS_THREAD_LIMIT;
-        for value in TLS_VALUES[slot].iter() {
-            value.store(0, core::sync::atomic::Ordering::Release);
-        }
-        *thread = record as pthread_t;
+        // 子线程槽位的旧 key 值由**退出线程自己**在退出前清掉
+        // (clear_thread_specific)。此前父线程在 clone 之后清,既与
+        // 子线程的首次 setspecific 抢跑,也按 tid%128 别名踩到别的
+        // 线程(含主线程)的行。
+        *thread = slot_addr as pthread_t;
     }
     0
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_join(thread: pthread_t, result: *mut *mut c_void) -> c_int {
-    if thread == 0 { return EINVAL; }
-    let record = thread as *mut PthreadRecord;
+    let Some(slot) = pthread_slot_from_handle(thread) else { return EINVAL };
+    // 等待终态。**不用阻塞式 futex**:本内核 sys_futex 的 FUTEX_WAIT 是
+    // "先比较值、再取进程表锁入队",两步之间有一个窗口——若 worker 的
+    // 唯一一次 FUTEX_WAKE 正好落在窗口里,唤醒就丢了(该内核也不支持
+    // WAIT 超时),join 会永久挂起。故:短自旋 + sched_yield,之后按 1ms
+    // 有界睡眠轮询;最坏代价是长任务的 join 多 ≤1ms 延迟,但不会挂。
+    let mut spins = 0u32;
     loop {
-        let state = unsafe { (*record).state.load(core::sync::atomic::Ordering::Acquire) };
+        let state = slot.state.load(Ordering::Acquire);
         if state == PTHREAD_FINISHED {
             break;
         }
-        if state == PTHREAD_DETACHED { return EINVAL; }
-        let _ = futex(
-            unsafe { core::ptr::addr_of_mut!((*record).state) as *mut c_int },
-            FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
-            PTHREAD_RUNNING,
-            core::ptr::null(), core::ptr::null_mut(), 0,
-        );
+        if state == PTHREAD_DETACHED
+            || state == PTHREAD_DETACHED_FINISHED
+            || state == PTHREAD_FREE
+            || state == PTHREAD_RECLAIMING
+        {
+            return EINVAL;
+        }
+        if spins < 128 {
+            spins += 1;
+            let _ = sched_yield();
+        } else {
+            let tick = timespec { tv_sec: 0, tv_nsec: 1_000_000 };
+            let _ = nanosleep(&tick, core::ptr::null_mut());
+        }
+    }
+    // 独占回收:抢不到说明并发 detach 已接管(并发 join+detach 是 UB)。
+    if !pthread_take(slot, PTHREAD_FINISHED) {
+        return EINVAL;
     }
     if !result.is_null() {
-        unsafe { *result = (*record).result.load(core::sync::atomic::Ordering::Acquire) as *mut c_void; }
+        unsafe { *result = slot.result.load(Ordering::Acquire) as *mut c_void; }
     }
-    let stack = unsafe { (*record).stack };
-    let _ = munmap(stack, PTHREAD_STACK_SIZE);
-    free(record as *mut u8);
+    pthread_release(slot);
     0
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_detach(thread: pthread_t) -> c_int {
-    if thread == 0 { return EINVAL; }
-    let record = thread as *mut PthreadRecord;
-    match unsafe { (*record).state.compare_exchange(PTHREAD_RUNNING, PTHREAD_DETACHED,
-        core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire) } {
+    let Some(slot) = pthread_slot_from_handle(thread) else { return EINVAL };
+    match slot.state.compare_exchange(
+        PTHREAD_RUNNING,
+        PTHREAD_DETACHED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
         Ok(_) => 0,
         Err(PTHREAD_FINISHED) => {
-            let stack = unsafe { (*record).stack };
-            unsafe { (*record).state.store(PTHREAD_DETACHED, core::sync::atomic::Ordering::Release); }
-            let _ = munmap(stack, PTHREAD_STACK_SIZE);
-            free(record as *mut u8);
+            // 已退出且无人 join:此刻工作栈确定不再使用,直接收割。
+            // (worker 也能看到 DETACHED 并写 DETACHED_FINISHED,两条
+            // 路径靠状态 CAS 互斥,栈只解映射一次。)
+            let _ = slot.state.compare_exchange(
+                PTHREAD_FINISHED,
+                PTHREAD_DETACHED_FINISHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if pthread_take(slot, PTHREAD_DETACHED_FINISHED) {
+                pthread_release(slot);
+            }
             0
         }
         Err(_) => EINVAL,
     }
 }
 
+// -- 线程私有数据(TLS key)-------------------------------------------------
+// 行按内核真实线程槽位(tid = slot)直接索引,分块按需分配:此前是
+// tid % 128 的固定表,进程线程槽位 >= 128 时新线程与**主线程**共用
+// 一行,spawn 时清零直接踩掉主线程的 std CURRENT。
 const TLS_KEY_LIMIT: usize = 32;
-// P4.5 修复：原实现只有 4 个线程槽，tid>=4 全部映射到槽 3——std 的
-// CURRENT（pthread key）被所有高 tid 线程共享，并发 spawn 时第二个
-// 线程 init 即看到残留 handle -> "current thread handle already set"
-// abort。现在槽数对齐内核线程槽位（tid=slot 复用），并按 tid 取模。
-const TLS_THREAD_LIMIT: usize = 128;
-static TLS_NEXT_KEY: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static TLS_VALUES: [[core::sync::atomic::AtomicUsize; TLS_KEY_LIMIT]; TLS_THREAD_LIMIT] =
-    [const { [const { core::sync::atomic::AtomicUsize::new(0) }; TLS_KEY_LIMIT] }; TLS_THREAD_LIMIT];
+/// 行内末格存"自 handle"(见 pthread_self),键值只占前 TLS_KEY_LIMIT 格。
+const TLS_SELF: usize = TLS_KEY_LIMIT;
+const TLS_ROW_LEN: usize = TLS_KEY_LIMIT + 1;
+const TLS_ROWS_PER_CHUNK: usize = 32;
+/// 32 * 64 = 2048 个线程槽位(TLS 行 2KiB/块,按需映射)。
+const TLS_CHUNKS: usize = 64;
 
-#[inline]
-fn tls_thread_slot() -> usize {
-    let tid = gettid() as usize;
-    tid % TLS_THREAD_LIMIT
+type TlsRow = [AtomicUsize; TLS_ROW_LEN];
+type TlsChunk = [TlsRow; TLS_ROWS_PER_CHUNK];
+
+static TLS_NEXT_KEY: AtomicUsize = AtomicUsize::new(0);
+static TLS_CHUNK_TABLE: [AtomicUsize; TLS_CHUNKS] =
+    [const { AtomicUsize::new(0) }; TLS_CHUNKS];
+
+fn tls_chunk(index: usize) -> Option<&'static TlsChunk> {
+    if index >= TLS_CHUNKS {
+        return None;
+    }
+    let published = TLS_CHUNK_TABLE[index].load(Ordering::Acquire);
+    if published != 0 {
+        return Some(unsafe { &*(published as *const TlsChunk) });
+    }
+    let fresh = malloc(core::mem::size_of::<TlsChunk>()) as *mut TlsChunk;
+    if fresh.is_null() {
+        return None;
+    }
+    unsafe { core::ptr::write_bytes(fresh as *mut u8, 0, core::mem::size_of::<TlsChunk>()) };
+    match TLS_CHUNK_TABLE[index].compare_exchange(
+        0,
+        fresh as usize,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Some(unsafe { &*fresh }),
+        Err(winner) => {
+            free(fresh as *mut u8);
+            Some(unsafe { &*(winner as *const TlsChunk) })
+        }
+    }
+}
+
+fn tls_row_for(tid: usize) -> Option<&'static TlsRow> {
+    let chunk = tls_chunk(tid / TLS_ROWS_PER_CHUNK)?;
+    Some(&chunk[tid % TLS_ROWS_PER_CHUNK])
+}
+
+fn tls_current_row() -> Option<&'static TlsRow> {
+    tls_row_for(gettid() as usize)
 }
 
 fn clear_thread_specific() {
-    let thread = tls_thread_slot();
-    for value in TLS_VALUES[thread].iter() {
-        value.store(0, core::sync::atomic::Ordering::Release);
+    if let Some(row) = tls_current_row() {
+        // 只清键值,保留 TLS_SELF(自 handle,pthread_self 用)。
+        for value in row[..TLS_KEY_LIMIT].iter() {
+            value.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -2185,7 +2725,7 @@ pub extern "C" fn pthread_key_create(
     _: core::option::Option<extern "C" fn(*mut c_void)>,
 ) -> c_int {
     if key.is_null() { return EINVAL; }
-    let slot = TLS_NEXT_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let slot = TLS_NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     if slot >= TLS_KEY_LIMIT { return EAGAIN; }
     unsafe { *key = (slot + 1) as pthread_key_t; }
     0
@@ -2195,16 +2735,30 @@ pub extern "C" fn pthread_key_create(
 pub extern "C" fn pthread_getspecific(key: pthread_key_t) -> *mut c_void {
     let slot = key as usize;
     if slot == 0 || slot > TLS_KEY_LIMIT { return core::ptr::null_mut(); }
-    TLS_VALUES[tls_thread_slot()][slot - 1]
-        .load(core::sync::atomic::Ordering::Relaxed) as *mut c_void
+    match tls_current_row() {
+        Some(row) => row[slot - 1].load(Ordering::Acquire) as *mut c_void,
+        None => core::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_setspecific(key: pthread_key_t, value: *mut c_void) -> c_int {
     let slot = key as usize;
     if slot == 0 || slot > TLS_KEY_LIMIT { return EINVAL; }
-    TLS_VALUES[tls_thread_slot()][slot - 1].store(value as usize, core::sync::atomic::Ordering::Relaxed);
-    0
+    match tls_current_row() {
+        Some(row) => {
+            row[slot - 1].store(value as usize, Ordering::Release);
+            0
+        }
+        None => ENOMEM,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn pthread_equal(a: pthread_t, b: pthread_t) -> c_int {
+    // pthread_t 在本实现里是"线程槽位地址"(主线程为 tid+1 哨兵),
+    // 同一命名空间,故相等即同一线程。
+    (a == b) as c_int
 }
 
 #[no_mangle]
@@ -2212,11 +2766,11 @@ pub extern "C" fn pthread_once(once: *mut pthread_once_t, init: extern "C" fn())
     if once.is_null() { return EINVAL; }
     let state = unsafe { atomic_u64_at(once) };
     loop {
-        match state.compare_exchange(0, 1, core::sync::atomic::Ordering::Acquire,
-                                     core::sync::atomic::Ordering::Acquire) {
+        match state.compare_exchange(0, 1, Ordering::Acquire,
+                                     Ordering::Acquire) {
             Ok(_) => {
                 init();
-                state.store(2, core::sync::atomic::Ordering::Release);
+                state.store(2, Ordering::Release);
                 return 0;
             }
             Err(2) => return 0,
@@ -2426,28 +2980,47 @@ pub const PF_UNIX: c_int = AF_UNIX;
 #[no_mangle]
 pub extern "C" fn sbrk(increment: c_long) -> *mut c_void {
     // Use mmap-backed bump allocation for predictable allocator behavior.
+    //
+    // 存量修复:此前把负增量当 u64 加(回绕成天文数字)、且游标更新无锁
+    // (并发 sbrk 会给出重叠区间)。现按有符号偏移计算并整体持锁;
+    // sbrk(0) 返回当前游标,sbrk(-n) 回退(不越过起点)。
     use core::sync::atomic::{AtomicU64, Ordering};
     // Keep the legacy sbrk arena in step with malloc's std-capable arena.
     const HEAP_SIZE: u64 = 16 * 1024 * 1024;
     static HEAP_BASE: AtomicU64 = AtomicU64::new(0);
     static HEAP_CURSOR: AtomicU64 = AtomicU64::new(0);
+    static SBRK_LOCK: AtomicBool = AtomicBool::new(false);
 
-    let base = HEAP_BASE.load(Ordering::Relaxed);
+    while SBRK_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+
+    let mut base = HEAP_BASE.load(Ordering::Relaxed);
     if base == 0 {
         let ptr = mmap(core::ptr::null_mut(), HEAP_SIZE as size_t,
                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if ptr as u64 == MAP_FAILED as u64 { return core::ptr::null_mut(); }
-        HEAP_BASE.store(ptr as u64, Ordering::Relaxed);
-        HEAP_CURSOR.store(ptr as u64, Ordering::Relaxed);
-        if increment == 0 { return ptr; }
-        HEAP_CURSOR.store((ptr as u64) + increment as u64, Ordering::Relaxed);
-        return ptr;
+        if ptr as u64 == MAP_FAILED as u64 {
+            SBRK_LOCK.store(false, Ordering::Release);
+            set_errno(ENOMEM);
+            return core::ptr::null_mut();
+        }
+        base = ptr as u64;
+        HEAP_BASE.store(base, Ordering::Relaxed);
+        HEAP_CURSOR.store(base, Ordering::Relaxed);
     }
 
     let old = HEAP_CURSOR.load(Ordering::Relaxed);
-    let new = old + increment as u64;
-    if new > base + HEAP_SIZE { return core::ptr::null_mut(); }
-    HEAP_CURSOR.store(new, Ordering::Relaxed);
+    // 有符号偏移:wrapping_add 覆盖正负两种情况,再做区间校验。
+    let new = old.wrapping_add(increment as i64 as u64);
+    let ok = new >= base && new <= base + HEAP_SIZE;
+    if ok {
+        HEAP_CURSOR.store(new, Ordering::Relaxed);
+    }
+    SBRK_LOCK.store(false, Ordering::Release);
+    if !ok {
+        set_errno(ENOMEM);
+        return !0 as *mut c_void; // (void*)-1
+    }
     old as *mut c_void
 }
 
@@ -2487,18 +3060,10 @@ pub extern "C" fn tcsetattr(fd: c_int, _actions: c_int, termios_p: *const termio
 
 
 
-#[repr(C)]
-pub struct termios {
-    pub c_iflag: c_ulong,
-    pub c_oflag: c_ulong,
-    pub c_cflag: c_ulong,
-    pub c_lflag: c_ulong,
-    pub c_line: c_uchar,
-    pub c_cc: [c_uchar; 32],
-    pub c_ispeed: c_ulong,
-    pub c_ospeed: c_ulong,
-}
-impl_copy_clone!(termios);
+// termios 定义集中在 posix.rs(60 字节 u32 线格式,与内核 sys_poll.rs
+// 的 TCGETS/TCSETS 布局一致)。此前此处另有一套 88 字节 c_ulong 版本,
+// 导出的 tcgetattr/tcsetattr 用的是错误那套 → 内核按 60 字节写入,
+// 用户侧字段全部错位。已删除重复定义,统一使用 posix.rs 的 termios。
 
 pub const TCSANOW: c_int = 0;
 pub const ICANON: c_ulong = 0x00000002;
@@ -2782,6 +3347,18 @@ pub extern "C" fn rewinddir(dirp: *mut DIR) {
     }
 }
 
+/// telldir(3):返回当前目录流位置cookie(缓冲区内的游标)。seekdir 在
+/// 本实现里是 no-op,故此 cookie 只保证"同一流内单调、可用于判断是否
+/// 走到流首",与 glibc 的 d_off cookie 语义一致的部分仅此而已。
+#[no_mangle]
+pub extern "C" fn telldir(dirp: *mut DIR) -> c_long {
+    if dirp.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    unsafe { (*(dirp as *mut DirState)).pos as c_long }
+}
+
 // ---------------------------------------------------------------------------
 // File sync / metadata
 // ---------------------------------------------------------------------------
@@ -2794,16 +3371,16 @@ pub extern "C" fn fsync(fd: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
-    unsafe { syscall2(SYS_chmod, path as u64, mode as u64) as c_int }
+    errno_wrap(unsafe { syscall2(SYS_chmod, path as u64, mode as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn chown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int {
-    unsafe { syscall3(SYS_chown, path as u64, owner as u64, group as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_chown, path as u64, owner as u64, group as u64) }) as c_int
 }
 #[no_mangle]
 pub extern "C" fn lchown(path: *const c_char, owner: uid_t, group: gid_t) -> c_int {
-    unsafe { syscall3(SYS_lchown, path as u64, owner as u64, group as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_lchown, path as u64, owner as u64, group as u64) }) as c_int
 }
 #[no_mangle]
 pub extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
@@ -2818,37 +3395,55 @@ pub extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c
 }
 #[no_mangle]
 pub extern "C" fn readlink(path: *const c_char, buf: *mut c_char, bufsiz: size_t) -> ssize_t {
-    unsafe { syscall4(SYS_readlink, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64) as isize }
+    errno_wrap(unsafe {
+        syscall4(SYS_readlink, (-100i64) as u64, path as u64, buf as u64, bufsiz as u64)
+    }) as ssize_t
 }
 #[no_mangle]
 pub extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
-    unsafe { syscall3(SYS_symlink, target as u64, (-100i64) as u64, linkpath as u64) as c_int }
+    errno_wrap(unsafe { syscall3(SYS_symlink, target as u64, (-100i64) as u64, linkpath as u64) }) as c_int
 }
 #[no_mangle]
 pub extern "C" fn linkat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char, _flags: c_int) -> c_int {
-    unsafe { syscall4(SYS_link, olddirfd as u64, oldpath as u64, newdirfd as u64, newpath as u64) as c_int }
+    errno_wrap(unsafe { syscall4(SYS_link, olddirfd as u64, oldpath as u64, newdirfd as u64, newpath as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
     // POSIX：resolved == NULL → malloc(PATH_MAX) 并返回拷贝（调用方 free）。
     // 本实现不做符号链接解析（FormaOS 路径无 symlinks 场景），仅按字面拷贝。
-    let target = if resolved.is_null() {
+    // 存量修复:此前失败路径泄漏 malloc 缓冲,且先写调用方缓冲再判长度
+    // (溢出时已破坏入参)。先量长度 + 校验,再一次性拷贝。
+    if path.is_null() {
+        set_errno(EINVAL);
+        return core::ptr::null_mut();
+    }
+    let mut len = 0usize;
+    loop {
+        if len >= 4096 {
+            // 超长:不写任何缓冲,如实报 ENAMETOOLONG。
+            set_errno(ENAMETOOLONG);
+            return core::ptr::null_mut();
+        }
+        if unsafe { *path.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let owned = resolved.is_null();
+    let target = if owned {
         let buf = unsafe { libc::malloc(4096) } as *mut c_char;
-        if buf.is_null() { return core::ptr::null_mut(); }
+        if buf.is_null() {
+            set_errno(ENOMEM);
+            return core::ptr::null_mut();
+        }
         buf
     } else {
         resolved
     };
     unsafe {
-        let mut i = 0usize;
-        loop {
-            let c = *path.add(i);
-            *(target as *mut u8).add(i) = c as u8;
-            if c == 0 { break; }
-            i += 1;
-            if i >= 4096 { return core::ptr::null_mut(); }
-        }
+        core::ptr::copy_nonoverlapping(path as *const u8, target as *mut u8, len);
+        *target.add(len) = 0;
     }
     target
 }
@@ -2875,23 +3470,53 @@ pub extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
 
 // ---------------------------------------------------------------------------
 // pread/pwrite/readv/writev
+//
+// 内核没有 SYS_PREAD/SYS_PWRITE(报告已知缺陷:原子性只能靠内核补一个
+// syscall)。此处的模拟严格化:lseek 失败不再被忽略,任何一步失败都
+// 按 POSIX 报错并尽量恢复原文件偏移;管道/套接字这类不可 seek 的 fd
+// 直接 ESPIPE(不再读出错误位置的数据却报成功)。
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn lseek_restore(fd: c_int, old: off_t) {
+    if old >= 0 {
+        let _ = lseek(fd, old, SEEK_SET);
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn pread(fd: c_int, buf: *mut c_void, count: size_t, offset: off_t) -> ssize_t {
     let old = lseek(fd, 0, SEEK_CUR);
-    lseek(fd, offset, SEEK_SET);
+    if old < 0 {
+        let errno = unsafe { *__errno_location() };
+        if errno == ESPIPE { return posix_error_ssize(ESPIPE); }
+        return -1 as ssize_t;
+    }
+    if lseek(fd, offset, SEEK_SET) < 0 {
+        let errno = unsafe { *__errno_location() };
+        lseek_restore(fd, old);
+        return posix_error_ssize(if errno == 0 { EINVAL } else { errno });
+    }
     let n = read(fd, buf, count);
-    if old >= 0 { lseek(fd, old, SEEK_SET); }
+    lseek_restore(fd, old);
     n
 }
 
 #[no_mangle]
 pub extern "C" fn pwrite(fd: c_int, buf: *const c_void, count: size_t, offset: off_t) -> ssize_t {
     let old = lseek(fd, 0, SEEK_CUR);
-    lseek(fd, offset, SEEK_SET);
+    if old < 0 {
+        let errno = unsafe { *__errno_location() };
+        if errno == ESPIPE { return posix_error_ssize(ESPIPE); }
+        return -1 as ssize_t;
+    }
+    if lseek(fd, offset, SEEK_SET) < 0 {
+        let errno = unsafe { *__errno_location() };
+        lseek_restore(fd, old);
+        return posix_error_ssize(if errno == 0 { EINVAL } else { errno });
+    }
     let n = write(fd, buf, count);
-    if old >= 0 { lseek(fd, old, SEEK_SET); }
+    lseek_restore(fd, old);
     n
 }
 
@@ -3158,9 +3783,10 @@ pub extern "C" fn strnlen(s: *const c_char, maxlen: size_t) -> size_t {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn strerror_r(_: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
+pub extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
     if buf.is_null() || buflen == 0 { return EINVAL; }
-    let msg = b"FormaOS error\0";
+    // 与 strerror 共用同一张 errno 消息表(存量修复:此前恒 "FormaOS error")。
+    let msg = crate::posix::error_message(errnum);
     let count = core::cmp::min(buflen as usize, msg.len());
     unsafe {
         core::ptr::copy_nonoverlapping(msg.as_ptr() as *const c_char, buf, count);
@@ -3376,7 +4002,10 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
         let end = path[start..path_len].iter().position(|&b| b == b':')
             .map(|n| start + n).unwrap_or(path_len);
         let dir_len = end - start;
-        let prefix_len = if dir_len == 0 { 1 } else { dir_len + 1 };
+        // 空 PATH 分量 = 当前目录(POSIX):必须生成 "./prog" 而不是
+        // "/prog"(后者是根目录下的绝对路径,execvp 会执行完全不同的
+        // 程序——存量修复:此前 '.' 写在 0 又被 '/' 覆盖)。
+        let prefix_len = if dir_len == 0 { 2 } else { dir_len + 1 };
         let total = prefix_len.saturating_add(len);
         if total + 1 <= 512 {
             let mut candidate = [0u8; 512];
@@ -3413,10 +4042,19 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
 
 #[no_mangle]
 pub extern "C" fn signal(signum: c_int, handler: sig_t) -> sig_t {
-    let restorer = ensure_sigrestorer();
-    if restorer < 0 { return SIG_ERR; }
-    let ret = unsafe { syscall2(SYS_sigaction, signum as u64, handler as u64) };
-    if ret < 0 { SIG_ERR } else { ret as sig_t }
+    // 与 sigaction 同一条路径:旧处理函数由用户态缓存给出(H-74:内核
+    // 返回的旧值被截断到 32 位,不能直接当 sig_t 用)。
+    let act = sigaction {
+        sa_sigaction: handler,
+        sa_mask: sigset_t { __val: [0; 4] },
+        sa_flags: 0,
+        sa_restorer: core::option::Option::None,
+    };
+    let mut old: sigaction = unsafe { core::mem::zeroed() };
+    if sigaction(signum, &act, &mut old) != 0 {
+        return SIG_ERR;
+    }
+    old.sa_sigaction
 }
 
 #[no_mangle]
@@ -3430,11 +4068,34 @@ pub extern "C" fn chroot(path: *const c_char) -> c_int {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn pthread_attr_init(attr: *mut pthread_attr_t) -> c_int { 0 }
+pub extern "C" fn pthread_attr_init(attr: *mut pthread_attr_t) -> c_int {
+    // pthread_attr_t 在本 ABI 里是不透明 c_void(libc 侧零尺寸),真实
+    // 属性值按对象地址记在旁路表里,绝不写调用方内存。
+    pthread_attr_bind(attr as *mut c_void, PTHREAD_STACK_SIZE)
+}
 #[no_mangle]
-pub extern "C" fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_int { 0 }
+pub extern "C" fn pthread_attr_destroy(attr: *mut pthread_attr_t) -> c_int {
+    pthread_attr_unbind(attr as *mut c_void);
+    0
+}
 #[no_mangle]
-pub extern "C" fn pthread_attr_setstacksize(attr: *mut pthread_attr_t, stacksize: size_t) -> c_int { 0 }
+pub extern "C" fn pthread_attr_setstacksize(attr: *mut pthread_attr_t, stacksize: size_t) -> c_int {
+    // 存量修复:此前恒返 0 并丢弃值(std 请求 >=256KiB 却拿到 64KiB)。
+    // 现在真的存,并按 POSIX 用 EINVAL 拒绝过小/过大(要求页对齐由
+    // 调用方负责:std 收到 EINVAL 会按页上取整后重试)。
+    if attr.is_null() || stacksize < PTHREAD_STACK_MIN || stacksize > PTHREAD_STACK_MAX {
+        return EINVAL;
+    }
+    pthread_attr_bind(attr as *mut c_void, stacksize)
+}
+#[no_mangle]
+pub extern "C" fn pthread_attr_getstacksize(attr: *const pthread_attr_t, stacksize: *mut size_t) -> c_int {
+    if stacksize.is_null() {
+        return EINVAL;
+    }
+    unsafe { *stacksize = pthread_attr_stack_size(attr as *const c_void); }
+    0
+}
 
 #[no_mangle]
 pub extern "C" fn pthread_mutexattr_init(attr: *mut pthread_mutexattr_t) -> c_int { 0 }

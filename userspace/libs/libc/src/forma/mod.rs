@@ -163,7 +163,7 @@ pub use self::x86_64::{
     pthread_condattr_init, pthread_condattr_destroy, pthread_condattr_setclock,
     pthread_mutex_trylock, pthread_key_delete, pthread_cond_timedwait,
     pthread_create, pthread_join, pthread_detach, pthread_key_create, pthread_getspecific, pthread_setspecific,
-    pthread_self, pthread_setname_np,
+    pthread_self, pthread_setname_np, pthread_equal,
     __errno_location, set_errno,
     pthread_mutex_init, pthread_mutex_lock, pthread_mutex_unlock, pthread_mutex_destroy,
     pthread_cond_init, pthread_cond_wait, pthread_cond_signal, pthread_cond_broadcast, pthread_cond_destroy,
