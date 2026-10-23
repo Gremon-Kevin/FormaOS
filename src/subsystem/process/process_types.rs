@@ -234,11 +234,6 @@ pub struct Thread {
     pub tid: u32,
     pub kind: ThreadKind,
     pub state: ThreadState,
-    /// 丢唤醒防护：`wake_thread` 命中一个仍是 Running 的目标（典型是
-    /// "刚登记进等待队列、尚未真正让出"的窗口）时置位。随后的
-    /// `park_current_prepare` 见到该位就放弃阻塞并返回 false，调用方
-    /// 直接重试获取，而不是睡过去等一个已经发生过的唤醒。
-    pub wake_pending: bool,
     pub ctx: Context,
     pub stack_top: u64,         // virtual stack top (user VA)
     pub kernel_stack_top: u64,  // kernel-mode stack top for this thread
@@ -330,7 +325,6 @@ impl Thread {
             tid: 0,
             kind: ThreadKind::User,
             state: ThreadState::Free,
-            wake_pending: false,
             ctx: Context::zero(),
             stack_top: 0,
             kernel_stack_top: 0,

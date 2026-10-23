@@ -1822,8 +1822,8 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
         return stopped_pid as i32;
     }
     let wuntraced = options & 2 != 0;
-    let (found_child, zombie, stopped) = {
-        let procs = process::table_locked();
+    let (found_child, zombie, stopped, parked) = {
+        let mut procs = process::table_locked();
         let mut found_child = false;
         let mut zombie = None;
         let mut stopped = None;
@@ -1845,7 +1845,27 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
                 }
             }
         }
-        (found_child, zombie, stopped)
+        // 没有任何可报告的子进程 → 在**同一把锁内**把当前线程置 Blocked。
+        //
+        // 这是 waitpid 丢唤醒的关键:原实现先释放进程表锁、之后才在
+        // yield_current 里变 Blocked;而 exit() 是在锁内只收集 Blocked 的
+        // 父线程。父进程若正好处在这段窗口(仍是 Running),唤醒就被丢掉,
+        // 随后永远睡下去 —— 表现为子进程跑完、shell 再也不出提示符。
+        // 在锁内置 Blocked 后,exit() 要么看到我们已 Blocked(会唤醒),
+        // 要么它先跑完(我们随后在锁内就会看到僵尸)。
+        let mut parked = false;
+        if found_child && zombie.is_none() && stopped.is_none() && !wnohang {
+            let cur_tid = sched::current_tid();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                    if matches!(t.state, process::ThreadState::Running) {
+                        t.state = process::ThreadState::Blocked;
+                        parked = true;
+                    }
+                }
+            }
+        }
+        (found_child, zombie, stopped, parked)
     };
 
     if let Some((child_pid, exit_code)) = zombie {
@@ -1878,6 +1898,10 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     if wnohang {
         return 0;
     }
+    // parked=true 表示已在锁内置好 Blocked；即使它被 exit() 抢先唤醒
+    // （变成 Runnable 并入队），yield_current 也会因为"不是 Running"而
+    // 不重复降级，直接走一次调度 —— 自切换防护会把我们捞回来重试。
+    let _ = parked;
     block_and_restart_syscall()
 }
 

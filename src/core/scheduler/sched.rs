@@ -1131,10 +1131,7 @@ pub fn park_current_prepare() -> bool {
     let mut park = false;
     if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-            if t.wake_pending {
-                // 已被唤醒：消费掉这次唤醒，保持可运行。
-                t.wake_pending = false;
-            } else if matches!(t.state, ThreadState::Running) {
+            if matches!(t.state, ThreadState::Running) {
                 // 只有 Running（正在本核运行、主动让出）才降级为 Blocked。
                 // 已 Blocked/Exited 的不得覆盖：覆盖会让 rq_remove_all 清掉
                 // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
@@ -1324,17 +1321,7 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
             continue;
         }
         for t in p.threads.iter_mut() {
-            if t.tid != tid {
-                continue;
-            }
-            if t.state == process::ThreadState::Running {
-                // 目标仍在运行 = 它正处于"已登记等待队列、还没真正让出"
-                // 的窗口里。记下这次唤醒，让 park_current_prepare 放弃
-                // 阻塞；否则这次唤醒会被丢弃，等待者永远睡下去。
-                t.wake_pending = true;
-                continue;
-            }
-            if t.state == process::ThreadState::Blocked {
+            if t.tid == tid && t.state == process::ThreadState::Blocked {
                 // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
                 // 按等待时长给临时 prio_boost。
                 if t.ipc_block_tick > 0 {
