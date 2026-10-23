@@ -389,6 +389,19 @@ impl FileSystem for FsBackend {
         self.with_fs(|fs| fs.write_at(path, offset, data))
     }
 
+    fn write_at_tracked(
+        &self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(usize, u64), FsError> {
+        self.with_fs(|fs| fs.write_at_tracked(path, offset, data))
+    }
+
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
+        self.with_fs(|fs| fs.append_tracked(path, data))
+    }
+
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
         self.with_fs(|fs| fs.append(path, data))
     }
@@ -515,6 +528,20 @@ impl FsBackend {
         FileSystem::write_at(self, abs, offset, data)
             .map(|_| ())
             .map_err(Errno::from)
+    }
+
+    /// 写并带回节点 id（避免调用方再开一个只做 resolve 的事务）。
+    pub fn write_at_tracked(
+        &self,
+        abs: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(usize, u64), Errno> {
+        FileSystem::write_at_tracked(self, abs, offset, data).map_err(Errno::from)
+    }
+
+    pub fn append_tracked(&self, abs: &str, data: &[u8]) -> Result<(usize, u64), Errno> {
+        FileSystem::append_tracked(self, abs, data).map_err(Errno::from)
     }
 
     pub fn append(&self, abs: &str, data: &[u8]) -> Result<(), Errno> {

@@ -982,55 +982,79 @@ impl VfsFileSystem for RedoxFs {
 
 
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.write_at_tracked(path, offset, data).map(|(n, _)| n)
+    }
+
+    fn write_at_tracked(
+        &self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(usize, u64), FsError> {
         // 世代递增挪到写落盘**之后**(见函数末尾):提前递增会让 inode
         // 缓存把旧 inode 存到新世代下(缓存命中陈旧元数据)。
-        // FAT 数据卷分�?
+        // FAT 数据卷分支
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
             let r = crate::datafs::write_at(disk, crate::volumes::vol_rel(path), offset, data);
             if r.is_ok() {
                 bump_fs_gen();
             }
-            return r;
+            return r.map(|n| (n, 0));
         }
-        let written = with_fs_at(path, |fs, rel| {
+        let (written, node_id) = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 if node.data().is_dir() {
                     return Err(sys_error(FsError::IsDir));
                 }
-                invalidate_file_cache_node(node.id() as u64);
+                let id = node.id() as u64;
+                invalidate_file_cache_node(id);
                 // mtime 经 write_node 的自带参数在它内部那份 node 副本上生效：
-                // 此处绝不能再对外�?resolve 出的副本 set_mtime+sync_tree —�?                // write_node 内部会重�?read_tree 并独�?sync，外层再 sync 一�?                // 陈旧副本会把 size/mtime 回写成写之前的值（运行时新建文�?                // size=0、缩短重写残留旧尾巴）�?
+                // 此处绝不能再对刚 resolve 出的副本 set_mtime+sync_tree ——
+                // write_node 内部会重新 read_tree 并独立 sync，外层再 sync 一次
+                // 陈旧副本会把 size/mtime 回写成写之前的值（运行时新建文件
+                // size=0、缩短重写残留旧尾巴）。
                 tx.write_node(node.ptr(), offset, data, crate::time::realtime_secs(), 0)
+                    .map(|n| (n, id))
             })
             .map_err(fs_error)
         })?;
         bump_fs_gen();
-        Ok(written)
+        // 与 `resolve_node_id` 保持一致:卷路由路径不提供 node id 快路径
+        // (那边返回 0),否则 fd 会拿一个跨 FS 无意义的块号去读。
+        let node_id = if crate::volumes::route(path).is_some() { 0 } else { node_id };
+        Ok((written, node_id))
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
+        self.append_tracked(path, data).map(|(n, _)| n)
+    }
+
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
         // 世代递增挪到写落盘之后(同 write_at)。
-        // FAT 数据卷分�?
+        // FAT 数据卷分支
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
             let r = crate::datafs::append(disk, crate::volumes::vol_rel(path), data);
             if r.is_ok() {
                 bump_fs_gen();
             }
-            return r;
+            return r.map(|n| (n, 0));
         }
-        let r = with_fs_at(path, |fs, rel| {
+        let (r, node_id) = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
-                invalidate_file_cache_node(node.id() as u64);
+                let id = node.id() as u64;
+                invalidate_file_cache_node(id);
                 let size = node.data().size();
                 // 同 write_at：mtime 走 write_node 参数，不做外层二次 sync。
                 tx.write_node(node.ptr(), size, data, crate::time::realtime_secs(), 0)
+                    .map(|n| (n, id))
             })
             .map_err(fs_error)
         })?;
         bump_fs_gen();
-        Ok(r)
+        let node_id = if crate::volumes::route(path).is_some() { 0 } else { node_id };
+        Ok((r, node_id))
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {

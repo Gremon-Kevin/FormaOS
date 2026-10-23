@@ -357,6 +357,15 @@ pub(super) fn set_offset(fdno: usize, off: u64) -> Result<(), Errno> {
 /// （init 写与 exec 流式读并发时的间歇错误数据风暴）。写路径在成功
 /// 落盘后调用本函数：同路径 fd 的 node id 重解析到当前代节点；
 /// unlink 后路径解析失败得 0，read 自动回退路径读并正确返回 ENOENT。
+pub fn set_nodes_for_path(path: &str, node_id: u64) {
+    let mut table = FDS.lock();
+    for f in table.iter_mut() {
+        if f.used && f.backend == FsBackend::Redox && f.path_str() == path {
+            f.node_id = node_id;
+        }
+    }
+}
+
 pub fn refresh_nodes_for_path(path: &str) {
     let backend = FsBackend::for_path(path);
     if backend != FsBackend::Redox {

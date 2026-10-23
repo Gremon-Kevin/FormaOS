@@ -83,6 +83,27 @@ pub trait FileSystem {
 
     fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError>;
     fn write_at(&self, path: &str, offset: u64, data: &[u8]) -> Result<usize, FsError>;
+
+    /// 同 `write_at`，但把本次写入后该路径的节点 id 一并带回来。
+    ///
+    /// RedoxFS 在写事务里本来就已经 `resolve` 出了节点，顺手返回即可；
+    /// 这样调用方刷新 fd 的 `node_id` 时就不必再开一个"只做 resolve"的
+    /// 事务。实测每次 `write` 有近一半时间耗在那第二个事务上。
+    /// 返回 0 表示该后端不提供（调用方退回 `refresh_nodes_for_path`）。
+    fn write_at_tracked(
+        &self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(usize, u64), FsError> {
+        Ok((self.write_at(path, offset, data)?, 0))
+    }
+
+    /// 同 `append`，附带节点 id（语义同 [`write_at_tracked`]）。
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
+        Ok((self.append(path, data)?, 0))
+    }
+
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError>;
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError>;
 

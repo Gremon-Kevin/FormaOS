@@ -72,16 +72,21 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     super::ensure_mutable_path(name)?;
-    if snap.flags & O_APPEND != 0 {
-        snap.backend.append(name, buf)?;
+    let node_id = if snap.flags & O_APPEND != 0 {
+        snap.backend.append_tracked(name, buf)?.1
     } else {
-        snap.backend.write_at(name, snap.offset, buf)?;
-    }
+        snap.backend.write_at_tracked(name, snap.offset, buf)?.1
+    };
     super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
     // 写事务已换新节点：刷新同路径 fd 的缓存 node id，防陈旧块号
     // 在后续 read 快路径上命中已复用块（撕裂读防线，见 vfs_fd）。
-    fd::refresh_nodes_for_path(name);
+    // 写事务本身已经解析出节点，直接用它，不再开第二个只做 resolve 的事务。
+    if node_id != 0 {
+        fd::set_nodes_for_path(name, node_id);
+    } else {
+        fd::refresh_nodes_for_path(name);
+    }
     let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
     fd::set_offset(fdno, new_off)?;
     Ok(buf.len())

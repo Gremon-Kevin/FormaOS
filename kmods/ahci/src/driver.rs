@@ -1026,8 +1026,12 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
     // Maximum number of scheduler yields before we declare a timeout and give
     // up.  At 100 Hz and a 20-ms quantum this is 5 seconds of wall time.
     const MAX_YIELDS: usize = 500;
+    /// 紧轮询轮数上限。每轮约 64 次 pause + 一次完成核算（几十 µs），
+    /// 足以覆盖任何正常命令；超时才落到 HLT 兜底。
+    const FAST_POLL_ROUNDS: usize = 2000;
 
     let mut polled = false;
+    let mut fast_polled = false;
     for _ in 0..MAX_YIELDS {
         // Bounded hardware doorbell poll before sleeping. On q35/ICH9 the
         // PCI INTx completion is not delivered (no IOAPIC support yet), so
@@ -1126,15 +1130,44 @@ fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
                 handle_interrupt();
             }
             Some(RequestState::Pending | RequestState::Submitted) => {
-                // Sample completion before and after sleeping.  QEMU ICH9 can
-                // raise the legacy interrupt line before PxCI becomes visibly
-                // idle; the IRQ-path handle_interrupt therefore sees active
-                // hardware bits and returns without marking the request
-                // complete.  A manual poll after the HLT catches that race.
-                unsafe {
-                    core::arch::asm!("cli", options(nomem, nostack));
+                // 先紧轮询，只在真的等不到时才 HLT。
+                //
+                // 原实现直接 `sti; hlt`。命令刚下发时 PxCI 还没置位，第一次
+                // 探测"硬件看起来空闲"是假象，handle_interrupt 因 active_slots
+                // 与硬件位对不上而标不了完成；于是白睡一次。而 q35/ICH9 的 PCI
+                // INTx 不投递，能唤醒 HLT 的只有 100Hz 定时器 —— 每条命令固定
+                // 多花约 10ms。
+                if !fast_polled {
+                    fast_polled = true;
+                    for _ in 0..FAST_POLL_ROUNDS {
+                        for _ in 0..64 {
+                            core::hint::spin_loop();
+                        }
+                        unsafe {
+                            core::arch::asm!("cli", options(nomem, nostack));
+                        }
+                        handle_interrupt();
+                        unsafe {
+                            core::arch::asm!("sti", options(nomem, nostack));
+                        }
+                        let st = AHCI
+                            .lock()
+                            .as_ref()
+                            .and_then(|c| c.requests.entries.get(index))
+                            .map(|r| r.state);
+                        if matches!(
+                            st,
+                            Some(RequestState::Complete)
+                                | Some(RequestState::Failed)
+                                | Some(RequestState::Free)
+                                | None
+                        ) {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                handle_interrupt();
+                // 慢设备兜底：仍然睡到下一次中断（可能只是定时器 tick）。
                 unsafe {
                     core::arch::asm!("sti", "hlt", options(nomem, nostack));
                 }

@@ -153,6 +153,58 @@ struct Cache {
     active: SnapMap,
     log: LogState,
     inited: bool,
+    /// 脏槽位图（每 bit 一个槽）。回写只遍历置位的 bit，不再全表扫描
+    /// 8192 个槽 —— 槽内联 4 KiB 数据，全扫一遍要踩 33 MiB 内存，
+    /// 而每个 redoxfs 事务提交点都会走一次回写。
+    dirty: Vec<u64>,
+    dirty_count: usize,
+}
+
+impl Cache {
+    #[inline]
+    fn mark_dirty(&mut self, slot: usize) {
+        let w = slot / 64;
+        let b = 1u64 << (slot % 64);
+        match self.dirty.get_mut(w) {
+            Some(word) => {
+                if *word & b == 0 {
+                    *word |= b;
+                    self.dirty_count += 1;
+                }
+            }
+            None => {}
+        }
+    }
+
+    #[inline]
+    fn clear_dirty(&mut self, slot: usize) {
+        let w = slot / 64;
+        let b = 1u64 << (slot % 64);
+        if let Some(word) = self.dirty.get_mut(w) {
+            if *word & b != 0 {
+                *word &= !b;
+                self.dirty_count -= 1;
+            }
+        }
+    }
+
+    /// 槽位被丢弃/替换后重建位图（极少走，全扫一次无妨）。
+    fn rebuild_dirty(&mut self) {
+        for w in self.dirty.iter_mut() {
+            *w = 0;
+        }
+        let mut n = 0usize;
+        for i in 0..self.slots.len() {
+            if self.slots[i].as_ref().is_some_and(|e| e.dirty) {
+                let w = i / 64;
+                if w < self.dirty.len() {
+                    self.dirty[w] |= 1u64 << (i % 64);
+                    n += 1;
+                }
+            }
+        }
+        self.dirty_count = n;
+    }
 }
 
 static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
@@ -161,6 +213,8 @@ static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
     active: SnapMap { ids: Vec::new(), sets: Vec::new() },
     log: LogState { start: 0, blocks: 0, cap: 0, write_idx: 0, next_snap_id: 1 },
     inited: false,
+    dirty: Vec::new(),
+    dirty_count: 0,
 });
 
 /// I/O 门:全部公共入口(read_at/write_at/flush/snap_*)先过此门再取
@@ -682,6 +736,10 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) -> Result<(), ()> {
     if c.slots.is_empty() {
         c.slots.resize_with(CACHE_BLOCKS, || None);
     }
+    if c.dirty.len() != CACHE_BLOCKS.div_ceil(64) {
+        c.dirty = alloc::vec![0u64; CACHE_BLOCKS.div_ceil(64)];
+        c.dirty_count = 0;
+    }
     // 日志区在 FS extent 之上的尾区(mk 脚本已把 redoxfs extent 缩去日志大小)。
     c.log = LogState {
         start: fs_total_blocks,
@@ -1018,10 +1076,12 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
             let mut data = [0u8; BLOCK];
             data.copy_from_slice(blkbuf);
             c.slots[slot] = Some(Entry { vol: vol as u32, number, data, dirty: true, dseq });
+            c.mark_dirty(slot);
         } else if let Some(e) = c.slots[slot].as_mut() {
             e.data.copy_from_slice(blkbuf);
             e.dirty = true;
             e.dseq = dseq;
+            c.mark_dirty(slot);
         }
     }
     Ok(())
@@ -1034,10 +1094,21 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
 /// 落盘序与事务提交序一致,不会出现"头在盘、数据不在盘"的窗口。
 fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Result<(), ()> {
     let mut list: Vec<(u64, usize)> = Vec::new();
-    for (i, e) in c.slots.iter().enumerate() {
-        if let Some(e) = e {
-            if e.dirty && max_dseq.map(|d| e.dseq <= d).unwrap_or(true) {
-                list.push((e.dseq, i));
+    // 只遍历脏位图:8192 bit = 128 个字,而不是 8192 个 4 KiB 槽位。
+    if c.dirty_count != 0 {
+        for w in 0..c.dirty.len() {
+            let mut bits = c.dirty[w];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let i = w * 64 + b;
+                let Some(e) = c.slots.get(i).and_then(|s| s.as_ref()) else { continue };
+                if !e.dirty {
+                    continue;
+                }
+                if max_dseq.map(|d| e.dseq <= d).unwrap_or(true) {
+                    list.push((e.dseq, i));
+                }
             }
         }
     }
@@ -1108,10 +1179,15 @@ fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Re
 
         for r in 0..run {
             let (_, sr) = list[k + r];
+            let mut cleared = false;
             if let Some(e) = c.slots[sr].as_mut() {
                 if e.vol as usize == vol && e.number == number + r as u64 && e.dirty {
                     e.dirty = false;
+                    cleared = true;
                 }
+            }
+            if cleared {
+                c.clear_dirty(sr);
             }
         }
         k += run;
@@ -1138,6 +1214,9 @@ pub fn invalidate_vol(vol: usize) {
                 *slot = None;
             }
         }
+    }
+    if dropped_dirty > 0 {
+        c.rebuild_dirty();
     }
     drop(c);
     if dropped_dirty > 0 {
@@ -1248,6 +1327,7 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
         }
         let slot = slot_of(0, *blk);
         let mut applied = false;
+        let mut was_dirty = false;
         if let Some(e) = c.slots[slot].as_mut() {
             // 快照只覆盖根卷:必须同时匹配卷号(0)与块号,否则别的卷的
             // 同号块会被快照内容覆盖(跨卷数据混淆)。
@@ -1255,9 +1335,13 @@ pub fn snap_restore(id: u64) -> Result<(), ()> {
                 e.data.copy_from_slice(data);
                 if e.dirty {
                     e.dirty = false;
+                    was_dirty = true;
                 }
                 applied = true;
             }
+        }
+        if was_dirty {
+            c.clear_dirty(slot);
         }
         if !applied {
             crate::flight::trace(14, *blk);
