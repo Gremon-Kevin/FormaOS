@@ -576,6 +576,8 @@ fn tick_current_thread_bookkeeping(now: u64) {
 
 pub fn tick() {
     time::tick(); // advance wall clock
+    crate::prof::tick(); // 临时:syscall/PF top 榜
+    crate::prof::tick_begin(); // 临时:tick 分段计时
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
     // 里撞上表锁被占用的唤醒都寄存在这里,tick 开头 try 冲掉。
     irq_wake_flush();
@@ -583,6 +585,7 @@ pub fn tick() {
     // virtio-net:net0-tx 出站帧排空 + MSI 兜底 + demux 记录转交。
     // 两者均已迁出内核镜像,经 kmod exports 空判调用。
     crate::kmod::driver_tick();
+    crate::prof::tick_mark(0); // 临时:driver_tick 段
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
@@ -713,6 +716,7 @@ pub fn tick() {
     if balance_tick(BALANCE_PERIOD) {
         periodic_balance();
     }
+    crate::prof::tick_mark(1); // 临时:定时器堆+全表扫描段
     // P6 tickless：BSP 的 LAPIC one-shot 到期后在此重装（有就绪线程走 slice；
     // 空闲→10ms,保输入 drain 延迟)。PIT 已停用（8259 屏蔽、IRQ0 不路由
     // IOAPIC），若不重装 BSP 只响一次，此后时间片/睡眠唤醒全部失效。
@@ -728,6 +732,7 @@ pub fn tick() {
             schedule();
         }
     }
+    crate::prof::tick_end(); // 临时:tick 总耗时
 }
 
 // -----------------------------------------------------------------------
@@ -779,6 +784,7 @@ fn restore_current_address_space() {
 
 /// Request a reschedule at the next trap-stub boundary.
 pub fn schedule() {
+    crate::prof::sched_enter(); // 临时:调度次数
     set_resched(true);
 }
 
@@ -1239,9 +1245,9 @@ pub fn yield_current() {
     // 本核队列空：短暂 idle（sti;hlt）等中断唤醒（PIT/IPI 打断后返回
     //  ˴      ÷  ؼ         ˻  ѻ ??IPI+idle_wakeup_check    ߣ ??
     crate::percpu::set_in_idle(true);
+    crate::prof::idle_halt(); // 临时:idle-halt 计数
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
     crate::percpu::set_in_idle(false);
-    // 醒来且无切换发生（例如 PIT tick 打断）：返回调用方，由调用方
     // 閲嶈瘯/閲嶆锛沚lock 璺緞锛坆lock_and_restart_syscall锛変細 rip-2 閲嶆斁銆?
 }
 

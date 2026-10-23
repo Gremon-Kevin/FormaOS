@@ -2096,7 +2096,13 @@ pub(super) fn sys_fsync(fd: u32) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
     match entry.object {
-        CapObject::File(_) => {
+        CapObject::File(vfd) => {
+            // 先把本 fd 的写后缓冲落成真正的写事务，再做块层回写。
+            if vfd >= 0 {
+                if crate::vfs::flush_fd(vfd as usize).is_err() {
+                    return EIO;
+                }
+            }
             crate::blkcache::flush().map_or(EIO, |_| 0)
         }
         _ => EBADF,

@@ -341,6 +341,24 @@ pub(super) fn sys_ioctl(fd: u32, request: u64, arg_ptr: u64) -> i32 {
 /// poll(2) 单次可提交的 fd 数上限(内核 revents 缓冲 32 项)。
 const POLL_MAX_FDS: usize = 32;
 
+/// 标记/清除"有界超时 poll 等待者"(ipc_wait_kind=4)。
+/// 键盘输入(feed)据此精确唤醒;kind 0/4 互换,不覆盖别的等待原因。
+fn mark_timeout_waiter(on: bool) {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let mut procs = crate::process::table_locked();
+    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+            if on {
+                t.ipc_wait_kind = 4;
+                t.ipc_wait_id = 0; // poll 语义：任意 fd，不绑端口
+            } else if t.ipc_wait_kind == 4 {
+                t.ipc_wait_kind = 0;
+            }
+        }
+    }
+}
+
 pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
     // 存量修复:此前静默把 nfds 截到 32——超出部分的 fd 既没被轮询,
     // 其 revents 也从不写回,调用方读到的是**陈旧** revents(静默错答)。
@@ -405,9 +423,19 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             return block_and_restart_syscall();
         }
         // 有界超时：定时阻塞到 deadline（睡眠，不 spin）。
-        // 睡眠期间到达的事件最迟在 deadline 后重检时被观察到（<= timeout_ms 延迟）。
+        // 等待者标记成 kind=4：控制台输入(kbdout 共享环，无 poll 语义)到达
+        // 时 feed() 直接唤醒本线程——否则 tty 每字符要等满一次超时才来消费。
+        //
+        // 注意：这里**只能睡一次、重扫一次就返回**，不能在 ring 0 里循环重睡。
+        // 本内核 schedule() 只置 need_resched，真正的线程切换发生在 trap
+        // 出口；在 syscall 内部循环调用 sleep_until_deadline 不会让出 CPU，
+        // 实测退化成 37 万次/秒的 schedule 风暴、把单核吃满（tty 的
+        // poll(10ms) 是唯一热点）。提前唤醒(控制台输入/端口消息)导致的重扫
+        // 可能空手返回 0——调用方本来就在循环里重试，语义可接受。
         if timeout_ms > 0 {
+            mark_timeout_waiter(true);
             let rc = super::sys_time::sleep_until_deadline(deadline.unwrap_or(0), 0);
+            mark_timeout_waiter(false);
             if rc != 0 {
                 return rc;
             }
@@ -415,9 +443,6 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             // 立刻返回，不能睡满超时空手回 0。此前这里直接 `return 0`，
             // 于是"信号处理器往 socketpair 写完 → 主线程 poll 已就绪"
             // 这种正常用法会稳定失败（sigrepro 实证：round 0 poll=0）。
-            //
-            // 只重扫**一次**再返回：不 `continue`。continue 会在单核上原地
-            // 重试、绕过 trap 出口永不让出 CPU（历史实测整机被独占）。
             let mut ready2 = 0i32;
             for i in 0..count {
                 if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {

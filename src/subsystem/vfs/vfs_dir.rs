@@ -11,6 +11,8 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     if crate::volumes::is_mountpoint(abs) {
         return Err(Errno::EBUSY);
     }
+    // 写后缓冲：名字消失之前先落地，别让 unlink 之后缓冲再去写旧路径。
+    super::wbuf::flush_path(abs)?;
     crate::fs_driver::FsBackend::for_path(abs).unlink(abs)?;
     // 撕裂读防线：unlink 后旧节点块随时可被分配器复用——同路径 fd 的
     // 缓存 node id 与 ELF 共享页缓存都必须失效（此前仅 write/truncate
@@ -73,6 +75,10 @@ pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
     if bk_a != bk_b {
         return Err(Errno::EINVAL);
     }
+    // 写后缓冲：改名之前把新旧两个路径的数据都落下（旧路径马上就没了，
+    // 新路径可能被覆盖）。不先落会出现"缓冲写着旧名字"的悬挂数据。
+    super::wbuf::flush_path(sa)?;
+    super::wbuf::flush_path(sb)?;
     bk_a.rename(sa, sb)?;
 
     // 撕裂读防线：ELF 共享页按新旧路径各失效一遍；fd 侧分两步——

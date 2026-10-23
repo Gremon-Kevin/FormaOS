@@ -16,18 +16,34 @@ static SERIAL_READY: AtomicBool = AtomicBool::new(false);
 /// 几百行 boot log 会把启动拖成秒级。
 static SERIAL_PRESENT: AtomicBool = AtomicBool::new(true);
 // Simple test-and-set spinlock to prevent interleaved output across CPUs.
+// 曾长期定义但**从未被调用**：多核同时打诊断行会按字节交错
+// （`[SMP] CPU 1 timer active` → `[SMP] CPUSMP] CPU 21U 3 tttiiimmmeerr…`），
+// 直接把 smp/fputest 的断言打死。现在所有整行输出入口都过这把锁。
 static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
-unsafe fn serial_lock() {
-    while SERIAL_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+unsafe fn serial_lock() -> u64 {
+    // 先关中断再抢锁：中断处理器里的同一条串口输出不能在"持锁者被打断"
+    // 时自死锁。抢不到（另一个核在崩溃 dump 里持锁）也有上限——宁愿交错，
+    // 不能在崩溃路径上死等。
+    let flags: u64;
+    core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+    for _ in 0..2_000_000u32 {
+        if SERIAL_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return flags;
+        }
         core::arch::asm!("pause");
     }
+    flags
 }
 
 #[inline(always)]
-unsafe fn serial_unlock() {
+unsafe fn serial_unlock(flags: u64) {
     SERIAL_LOCK.store(false, Ordering::Release);
+    core::arch::asm!("push {}", "popfq", in(reg) flags);
 }
 unsafe fn serial_init() {
     if SERIAL_READY.load(Ordering::Relaxed) {
@@ -69,34 +85,43 @@ unsafe fn serial_str(s: &str) {
     }
 }
 
+/// 整行互斥（见 SERIAL_LOCK）：跨核并发写 COM1 会按字节交错。
+fn with_serial_lock(f: impl FnOnce()) {
+    unsafe {
+        let flags = serial_lock();
+        f();
+        serial_unlock(flags);
+    }
+}
+
 /// Mirror console text to COM1. Unlike `serial_line`, this preserves prompts
 /// and partial lines so a headless UEFI session remains fully observable.
 pub fn serial_write(message: &str) {
-    unsafe {
+    with_serial_lock(|| unsafe {
         serial_init();
         serial_str(message);
-    }
+    });
 }
 
 pub fn serial_smp_line(cpu_id: u32, apic_id: u8) {
 // SMP：本核崩溃时唤醒其他核做 crash_dump；VGA WRITER 串行化。
-    unsafe {
+    with_serial_lock(|| unsafe {
         serial_init();
         serial_str("[SMP] CPU ");
         serial_dec(cpu_id as u64);
         serial_str(" (APIC ");
         serial_dec(apic_id as u64);
         serial_str(") online\r\n");
-    }
+    });
 }
 
 pub fn serial_smp_tick(cpu_id: u32) {
-    unsafe {
+    with_serial_lock(|| unsafe {
         serial_init();
         serial_str("[SMP] CPU ");
         serial_dec(cpu_id as u64);
         serial_str(" timer active\r\n");
-    }
+    });
 }
 
 /// Write a short kernel diagnostic line to COM1.
@@ -107,11 +132,11 @@ pub fn serial_smp_tick(cpu_id: u32) {
 /// giving the running system a readable log via syslog(103).
 pub fn serial_line(message: &str) {
     crate::dmesg::log(crate::dmesg::LOG_INFO, message);
-    unsafe {
+    with_serial_lock(|| unsafe {
         serial_init();
         serial_str(message);
         serial_str("\r\n");
-    }
+    });
 }
 
 pub fn klog_line(message: &str) {
@@ -121,12 +146,12 @@ pub fn klog_line(message: &str) {
 
 /// Emit one labelled hexadecimal value through COM1 without relying on VGA.
 pub fn serial_hex_line(label: &str, value: u64) {
-    unsafe {
+    with_serial_lock(|| unsafe {
         serial_init();
         serial_str(label);
         serial_hex(value);
         serial_str("\r\n");
-    }
+    });
 }
 
 unsafe fn serial_hex(v: u64) {
@@ -384,6 +409,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
     // error_code bit 1 = write fault, bit 2 = user-mode fault
     let is_write = error_code & 0x2 != 0;
     let is_user = error_code & 0x4 != 0;
+    crate::prof::page_fault();
 
     let cr2: u64;
     unsafe {

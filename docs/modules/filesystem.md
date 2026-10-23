@@ -76,3 +76,24 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 - 用户态程序只走 POSIX 层（`/dev`、`/sys` 仅存在于 POSIX 兼容层，转发 devmgr/sysmgr）。
 - 第三方源码（redoxfs、rust-src、libc）一律不改：解耦靠自研适配层完成。
 - node-id 抽象保持 FS 无关，避免 mmap/共享帧写回直接依赖具体 FS。
+
+## 5. 写后缓冲（write-behind，`vfs_wbuf.rs`）
+
+RedoxFS 的**每一笔** `write_at` 都是完整事务（htree 走查 + 提交屏障），所以
+"用户态按 4 KiB 写 1 MiB（256 次系统调用）"会变成 256 次事务。`src/subsystem/vfs/vfs_wbuf.rs`
+在 VFS 层把同一 vfd 的连续写聚合成 64 KiB 才下发一次：
+
+- 缓冲表是 `static WBUF: SpinLock<BTreeMap<usize, Wbuf>>`，键是 vfd（dup/fork 共享同一
+  vfd → 共享同一缓冲，与 open-file description 语义一致）。条目里同时记 backend 与
+  绝对路径，fd 关闭后 vfd 号被复用时仍按**原路径**下发。
+- 只对 `FsBackend::Redox`、非 `O_APPEND`、非数据卷（`volumes::route` 为 None）、
+  单笔 < 64 KiB 的写生效；其余全部走原来的直写路径。缓冲分配失败（`try_reserve`）时
+  调用方退回直写，不丢数据。
+- **一致性铁律**：任何"要看内容/大小"的动作之前必须先落下缓冲——`read`（按路径，含
+  其它 fd 的未下发数据）、`lseek(SEEK_END)`/`fstat`/`ftruncate`/`fsync`（本 fd）、
+  `open`/`stat`/`unlink`/`rename`（按路径，在名字变化之前）、`msync`（全量）、进程退出
+  （`free_fds` → `cap_close` → `close`）。落下是一次写事务 → 节点 id 换了，`read` 会
+  重取快照，防陈旧块号（撕裂读防线）。
+- 实测（`userspace/tests/bench`，QEMU TCG）：1 MiB 按 4 KiB 写 **1645 ms → 141 ms**，
+  与单笔 1 MiB 写（144 ms）持平——两者现在都是 16 次事务。
+

@@ -641,7 +641,7 @@ mod sys_socket;
 pub(crate) mod sys_time;
 pub(crate) mod sys_udrv;
 
-pub use sys_io::{free_fds, init_stdio, wake_stdin_readers};
+pub use sys_io::{free_fds, init_stdio, wake_poll_waiters, wake_stdin_readers};
 pub use sys_ptrace::{ptrace_stop_for_wait, ptrace_syscall_enter};
 pub use sys_signal::deliver_signals;
 
@@ -695,8 +695,16 @@ use sys_time::{sys_clock_gettime, sys_nanosleep, sys_clock_nanosleep, sys_timerf
 // Main dispatcher
 // -----------------------------------------------------------------------
 pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let t0 = crate::prof::syscall_enter(nr);
+    let r = dispatch_inner(nr, a, b, c, d, e, f);
+    crate::prof::syscall_exit(nr, t0);
+    r
+}
+
+fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     // Keep the dispatcher number in the ABI's native register width. The
     // canonical table remains u32, and comparisons below widen those values.
+    crate::prof::syscall_hit(nr);
 
     if nr == abi::SYS_MMAP as u64 {
         return sys_mmap(a, b, c as u32, d as u32, e, f) as u64;
@@ -964,6 +972,8 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
     n if n == abi::SYS_IOQ_SUBMIT as u64 => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_MSYNC as u64 => {
             // msync:块层 flush(地址范围从宽处理为全量,块层无文件语义)。
+            // 写后缓冲也要一并落下,否则 msync 之后数据还可能停在内存里。
+            crate::vfs::flush_all();
             return crate::blkcache::flush().map_or(EIO, |_| 0) as i64 as u64;
         }
         n if n == abi::SYS_SNAP_CREATE as u64 => {

@@ -778,9 +778,12 @@ fn wake_port_waiters(id: u32) {
             // kind=3 且 wait_id==0 的线程是 poll(-1) 阻塞者：它可能在轮询
             // 本端口（poll 自带复检，假唤醒无害），必须一并唤醒——否则
             // 端口数据到达后 poll 永远睡眠（sudo-rs event loop 挂死根因）。
-            let poll_any = t.ipc_wait_kind == 3 && t.ipc_wait_id == 0;
+            // kind=4 是有界超时 poll（sys_poll 的超时分支）：同样可能在等
+            // 本端口（tty 用 poll(master,10ms) 排空 shell 输出），提前唤醒
+            // 后没就绪会继续睡到原 deadline，语义不变。
+            let poll_any = (t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4) && t.ipc_wait_id == 0;
             if t.state == ThreadState::Blocked
-                && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3)
+                && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4)
                 && (t.ipc_wait_id == id || poll_any)
             {
                 // IPC 优先级提升：短等待给更高 boost。

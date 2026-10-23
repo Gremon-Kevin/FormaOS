@@ -125,6 +125,9 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
         return Ok(fd);
     }
 
+    // 写后缓冲：open 之后马上要读 inode 元数据（exists/size/O_TRUNC/
+    // O_APPEND），同路径的未下发数据必须先落盘，否则 size 与内容都是旧的。
+    super::wbuf::flush_path(abs)?;
     // 单次解析复用：exists/is_dir/DAC 检查/node-id 缓存全部由同一次
     // lookup 的 inode 元数据推导。此前每个 open 触发 5-7 次独立路径
     // 解析（exists、is_dir、check_access×2-3、resolve_node_id），每次
@@ -261,6 +264,10 @@ pub fn open_at(dirfd: usize, path: &str, flags: u8, mode: u32) -> Result<usize, 
 }
 
 pub fn close(fd: usize) -> Result<(), Errno> {
+    // close 是数据的最后一个落点：先下发本 fd 的写后缓冲。
+    // 失败不阻止关闭——缓冲仍留在表里，等下一次一致性点（或该 vfd 号被
+    // 复用时的目标不连续检查）重试，数据不会丢。
+    let _ = super::wbuf::flush_fd(fd);
     with_fd(fd, |f| {
         if f.refcnt > 1 {
             f.refcnt -= 1;
@@ -301,6 +308,9 @@ pub fn get_flags(fd: usize) -> Result<u8, Errno> {
 /// fcntl F_SETFL：置/清内核 open flags 位（调用层只传 O_APPEND 这类
 /// 可动态改的位；O_NONBLOCK 内核暂无语义，调用层不传入）。
 pub fn set_flags(fd: usize, add: u8, remove: u8) -> Result<(), Errno> {
+    // O_APPEND 会改变后续写的落点（EOF 而不是 fd 偏移）：先把已聚合的
+    // 缓冲落下，否则追加会插到未下发数据之前，两段数据错位。
+    let _ = super::wbuf::flush_fd(fd);
     with_fd(fd, |f| {
         f.flags = (f.flags | add) & !remove;
         Ok(())

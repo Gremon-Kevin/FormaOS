@@ -73,6 +73,8 @@ mod io;
 mod mem;
 #[path = "core/arch/percpu.rs"]
 mod percpu;
+#[path = "core/prof.rs"]
+mod prof;
 #[path = "core/memory/pmm.rs"]
 mod pmm;
 #[path = "core/arch/smp.rs"]

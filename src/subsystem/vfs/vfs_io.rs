@@ -2,10 +2,20 @@ use super::{fd, Errno, Stat, O_APPEND, O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEE
 
 pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     // Snapshot under FDS lock, then call backend unlocked (service rpc yields).
-    let snap = fd::snapshot_fd(fdno)?;
+    let mut snap = fd::snapshot_fd(fdno)?;
     let access = snap.flags & 0x03;
     if access != O_RDONLY && access != O_RDWR {
         return Err(Errno::EACCES);
+    }
+    // 写后缓冲：按路径落下（同路径其它 fd 的未下发数据也必须能被读到）。
+    // 下发是一次写事务 → 节点 id 变了，快照要重取，否则按陈旧节点读。
+    let flushed = {
+        let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+            .map_err(|_| Errno::EINVAL)?;
+        super::wbuf::flush_path(name)?
+    };
+    if flushed {
+        snap = fd::snapshot_fd(fdno)?;
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
@@ -72,6 +82,30 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     super::ensure_mutable_path(name)?;
+    // 写后缓冲：RedoxFS 普通文件的连续写先聚合，攒满 64 KiB 才下一次事务
+    // （见 vfs_wbuf）。排除项：
+    //   O_APPEND —— 追加要读文件大小，缓冲会让 size 滞后；
+    //   数据卷   —— 节点号属于卷内 FS 编号空间，走路径慢路径最稳；
+    //   单笔 ≥64 KiB —— 已经是一整块，没必要多搬一次内存。
+    if snap.backend == crate::fs_driver::FsBackend::Redox
+        && snap.flags & O_APPEND == 0
+        && buf.len() < super::wbuf::LIMIT
+        && crate::volumes::route(name).is_none()
+    {
+        match super::wbuf::append(fdno, snap.backend, name, snap.offset, buf) {
+            Ok(()) => {
+                // 权限语义仍按"写入"时点算：非 root 写 setuid 文件立刻清位。
+                super::clear_priv_bits_on_write(name);
+                crate::elf::invalidate_shared_pages(name);
+                let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
+                fd::set_offset(fdno, new_off)?;
+                return Ok(buf.len());
+            }
+            // 缓冲分配失败（内存紧张）：退回直接写，语义不变。
+            Err(Errno::ENOSPC) => {}
+            Err(e) => return Err(e),
+        }
+    }
     let node_id = if snap.flags & O_APPEND != 0 {
         snap.backend.append_tracked(name, buf)?.1
     } else {
@@ -93,6 +127,11 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
 }
 
 pub fn lseek(fdno: usize, offset: i64, whence: u8) -> Result<u64, Errno> {
+    // SEEK_END 要问后端文件大小：先落下本 fd 的写后缓冲，否则 size 滞后
+    // （SEEK_SET/SEEK_CUR 纯偏移计算，不必付这笔钱）。
+    if whence == SEEK_END {
+        super::wbuf::flush_fd(fdno)?;
+    }
     let snap = match fd::snapshot_fd(fdno) {
         Ok(s) => s,
         Err(e) => {
@@ -132,6 +171,8 @@ pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
     if access != O_WRONLY && access != O_RDWR {
         return Err(Errno::EACCES);
     }
+    // 截断前先落下本 fd 的写后缓冲：否则截断之后的缓冲会把数据写回去。
+    super::wbuf::flush_fd(fdno)?;
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     super::ensure_mutable_path(name)?;
@@ -166,6 +207,8 @@ pub fn stat(path: &str) -> Result<Stat, Errno> {
             return Err(e);
         }
     }
+    // 写后缓冲：stat 必须看到缓冲里的数据（size/mtime），先按路径落下。
+    super::wbuf::flush_path(abs)?;
     match backend.stat(abs) {
         Ok(s) => Ok(s),
         Err(e) => {
@@ -175,6 +218,8 @@ pub fn stat(path: &str) -> Result<Stat, Errno> {
 }
 
 pub fn fstat(fdno: usize) -> Result<Stat, Errno> {
+    // 本 fd 的写后缓冲先落下，否则 size 滞后于已成功的 write()。
+    super::wbuf::flush_fd(fdno)?;
     let snap = fd::snapshot_fd(fdno)?;
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;

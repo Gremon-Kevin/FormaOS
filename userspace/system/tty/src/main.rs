@@ -173,6 +173,25 @@ fn echo_write(op: libtty::EchoOp) {
     }
 }
 
+/// 回显字节序列化(供批量合并):写进 out 并返回字节数。
+/// 调用方保证 out 至少还剩 3 字节(最长的是退格的 "\x08 \x08")。
+fn echo_bytes(op: libtty::EchoOp, out: &mut [u8]) -> usize {
+    match op {
+        libtty::EchoOp::Char(c) => {
+            out[0] = c;
+            1
+        }
+        libtty::EchoOp::Backspace => {
+            out[..3].copy_from_slice(b"\x08 \x08");
+            3
+        }
+        libtty::EchoOp::Newline => {
+            out[..2].copy_from_slice(b"\r\n");
+            2
+        }
+    }
+}
+
 fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
@@ -368,13 +387,26 @@ fn main() {
             }
         }
 
-        // ---- 输入面：kbdout（批量消费，消除每字符 poll 延迟）----
+        // ---- 输入面:kbdout(批量消费 + 回显合并)----
+        // 回显合并:此前每字符一次 out_serial_gpu = 一次 fb_blit 系统调用 +
+        // 一次同步 virtio-gpu flush(TCG 下单字符几十毫秒,是"打字一顿一顿"
+        // 的主要成分)。同一个唤醒周期里排队的字节合成一次上屏。
         sync_line_state(mfd as u32, &mut st);
+        let mut ebuf = [0u8; 512];
+        let mut elen = 0usize;
         while let Some(ch) = kbd_char() {
+            if ebuf.len() - elen < 3 {
+                out_serial_gpu(&ebuf[..elen]);
+                elen = 0;
+            }
             match libtty::tty_line_edit(ch, &mut st) {
-                libtty::LineEvent::Echo(op) => echo_write(op),
+                libtty::LineEvent::Echo(op) => {
+                    elen += echo_bytes(op, &mut ebuf[elen..]);
+                }
                 libtty::LineEvent::Line => {
-                    // canonical 行结束：回显 CRLF + 交付整行（含 \n）
+                    // canonical 行结束:回显 CRLF + 交付整行(含 \n)
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
                     echo_write(libtty::EchoOp::Newline);
                     let mut line = [0u8; libtty::LINE_MAX + 1];
                     line[..st.len].copy_from_slice(&st.buf[..st.len]);
@@ -383,6 +415,8 @@ fn main() {
                     st.clear();
                 }
                 libtty::LineEvent::Signal(c) => {
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
                     // 回显 ^X（ECHOCTL 语义的简化）
                     let mut e = [0u8; 3];
                     e[0] = b'^';
@@ -407,12 +441,17 @@ fn main() {
                     }
                 }
                 libtty::LineEvent::RawByte(b) => {
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
                     let bb = [b];
                     let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
                 }
                 libtty::LineEvent::Ignore => {}
             }
         }
-        // 无键盘输入：直接回循环顶，poll(1ms) 负责定时睡眠。
+        if elen > 0 {
+            out_serial_gpu(&ebuf[..elen]);
+        }
+        // 无键盘输入：直接回循环顶，poll 负责定时睡眠。
     }
 }

@@ -42,6 +42,47 @@ pub fn wake_stdin_readers() {
     }
 }
 
+/// 控制台输入到达时唤醒"有界超时 poll/select"等待者(kind=4)。
+///
+/// 背景:tty 用 `poll(master, stdin, 10ms)` 等输出,同时把 kbdout 共享环
+/// 当第三路输入源——共享环没有 poll 语义,键盘事件唤不醒等待者,只能等
+/// 超时到点才被消费。单核 TCG 下实测每字符固定多付一次超时睡眠,表现
+/// 为"打一个字顿一下"。这里在键盘 IRQ 路径把 kind=4 的等待者叫醒:
+/// poll 提前返回 → 调用方(rescan 后没就绪会**继续睡到原 deadline**)回
+/// 环顶抽一次 kbdout,输入延迟从 ~10ms 降到一次调度往返。
+///
+/// IRQ 安全:与 wake_stdin_readers 同一纪律——只拿进程表自旋锁、用栈上
+/// 固定数组收起目标、出了锁再 wake_thread。bounded 8 个足够(控制台只有
+/// 一个 tty),多出来的下一个 tick 兜底。
+pub fn wake_poll_waiters() {
+    use process::{ProcState, ThreadState};
+    let mut targets = [(0u32, 0u32); 8];
+    let mut n = 0usize;
+    {
+        let mut procs = process::table_locked();
+        for p in procs.iter_mut() {
+            if matches!(
+                p.state,
+                ProcState::Free | ProcState::Exiting | ProcState::Zombie
+            ) {
+                continue;
+            }
+            for t in p.threads.iter_mut() {
+                if t.ipc_wait_kind == 4 && t.state == ThreadState::Blocked {
+                    t.ipc_wait_kind = 0;
+                    if n < targets.len() {
+                        targets[n] = (p.pid, t.tid);
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (pid, tid) in targets.iter().take(n) {
+        crate::sched::wake_thread(*pid, *tid);
+    }
+}
+
 /// pointer_poll():取 "usbmouse" 环最新绝对定位报表并渲染内核指针覆盖层。
 /// devmgr 每 10ms 进程上下文调用——渲染含 framebuffer 像素写,IRQ 禁入
 /// (与卷对账同款纪律)。无新报表/无帧缓冲时零成本返回。

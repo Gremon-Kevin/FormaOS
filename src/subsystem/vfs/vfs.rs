@@ -80,6 +80,8 @@ mod fd;
 mod io;
 #[path = "vfs_lock.rs"]
 mod lock;
+#[path = "vfs_wbuf.rs"]
+mod wbuf;
 #[path = "vfs_path.rs"]
 mod path;
 
@@ -93,6 +95,7 @@ pub use self::lock::{
     unlock_record_lock, FileKey, F_RDLCK, F_UNLCK, F_WRLCK,
 };
 pub use self::path::{chdir, getcwd, lexical_resolve_into, resolve_into};
+pub use self::wbuf::{flush_all, flush_fd};
 
 /// The system image is immutable independently of POSIX ownership.  This is
 /// intentionally enforced in VFS so root cannot modify boot-critical files.

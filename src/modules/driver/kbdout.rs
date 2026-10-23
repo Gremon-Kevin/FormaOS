@@ -108,6 +108,10 @@ pub fn feed(sc: u8) {
     }
     if n > 0 {
         emit_bytes(frame, &out[..n]);
+        // 控制台输入到了:kbdout 是共享环(无 poll 语义),必须显式叫醒
+        // 正在做有界超时 poll 的消费者(tty),否则它要等满 poll 超时才
+        // 来消费——单核下单字符延迟就是这个超时。
+        crate::syscall::wake_poll_waiters();
         crate::syscall::wake_stdin_readers();
     }
 }
@@ -124,6 +128,7 @@ pub fn feed_utf8(data: &[u8]) {
         return;
     }
     emit_bytes(frame, data);
+    crate::syscall::wake_poll_waiters();
     crate::syscall::wake_stdin_readers();
 }
 
