@@ -38,7 +38,7 @@ ttf-parser = { version = "0.25", default-features = false, features = ["opentype
 concore = { path = "../../../concore" }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 panic = "abort"
 

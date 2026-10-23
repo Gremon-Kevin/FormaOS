@@ -20,6 +20,6 @@ name = "netstack"
 path = "src/main.rs"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 panic = "abort"

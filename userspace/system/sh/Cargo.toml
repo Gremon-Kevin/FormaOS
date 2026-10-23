@@ -12,6 +12,6 @@ libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto       = true
 panic     = "abort"

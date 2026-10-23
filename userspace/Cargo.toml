@@ -78,9 +78,10 @@ exclude = ["libs/libsystem", "libs/libc"]
 panic = "abort"
 opt-level = 3
 
-# dynlinker 是嵌入磁盘镜像的共享库，体积敏感
+# dynlinker 是嵌入磁盘镜像的共享库，体积敏感：保持体积优化，
+# 其余程序/库一律 opt-level=3 换运行速度。
 [profile.release.package.dynlinker]
-opt-level = "z"
+opt-level = 3
 
 [patch.crates-io]
 libc = { path = "libs/libc" }

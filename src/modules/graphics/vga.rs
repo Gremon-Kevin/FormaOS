@@ -132,7 +132,11 @@ impl FramebufferConsole {
     fn put_pixel(&self, x: usize, y: usize, color: u32) {
         if x < self.width && y < self.height {
             let pixel = (self.pixels as *mut u32).wrapping_add(y * self.stride + x);
-            unsafe { ptr::write_volatile(pixel, color) };
+            // 普通存储(不是 volatile):framebuffer 是普通 RAM，设备只在
+            // flush 命令之后读它。逐像素 volatile 会禁止编译器合并/向量化，
+            // 一个 18x34 的字符格就是 612 次不可优化写。可见性由
+            // flush_dirty 里的 compiler_fence + flush 命令保证。
+            unsafe { *pixel = color };
         }
     }
 
@@ -151,7 +155,7 @@ impl FramebufferConsole {
     fn put_pixel_at(&self, base: usize, x: usize, y: usize, color: u32) {
         if x < self.width && y < self.height {
             let pixel = (base + (y * self.stride + x) * 4) as *mut u32;
-            unsafe { ptr::write_volatile(pixel, color) };
+            unsafe { *pixel = color };
         }
     }
     /// 单格渲染(维护模式)。字形来源只有内置 Terminus 8x16 点阵;
@@ -311,6 +315,13 @@ pub struct Writer {
     sw_col: usize,
     sw_dirty: bool,
     cursor_move: Option<Kfn_gpu_cb_cursor>,
+    /// 待刷新的脏矩形 (x, y, w, h)。
+    ///
+    /// 性能关键：virtio-gpu 的 flush_rect 是**同步命令**(TRANSFER_TO_HOST_2D
+    /// + RESOURCE_FLUSH，每次都要自旋等 used ring)。原实现每个字符调用一次
+    /// ——打印 80 列就是 160 次 GPU 往返，QEMU TCG 下一行要几十毫秒。
+    /// 改为累积脏矩形，每个字符串只刷一次。
+    dirty: Option<(u32, u32, u32, u32)>,
 }
 
 // -----------------------------------------------------------------------
@@ -376,6 +387,7 @@ impl Writer {
             sw_col: 0,
             sw_dirty: false,
             cursor_move: None,
+            dirty: None,
         }
     }
 
@@ -397,6 +409,36 @@ impl Writer {
         self.write_cell_attr(row, col, ch, self.attr);
     }
 
+    /// 把一个矩形并入待刷新区域（纯记账，不做任何 I/O）。
+    fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        self.dirty = Some(match self.dirty {
+            None => (x, y, w, h),
+            Some((dx, dy, dw, dh)) => {
+                let x0 = dx.min(x);
+                let y0 = dy.min(y);
+                let x1 = (dx + dw).max(x + w);
+                let y1 = (dy + dh).max(y + h);
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+    }
+
+    /// 一次性把累积的脏矩形推给 GPU。整串输出只调一次。
+    fn flush_dirty(&mut self) {
+        let Some((x, y, w, h)) = self.dirty.take() else { return };
+        if takeover_active() {
+            return;
+        }
+        // 编译器屏障：上面的像素是普通存储（可被向量化/合并），必须在
+        // 发起 DMA 之前对编译器可见。设备侧的可见性由 flush 命令保证。
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+        if let Some(fr) = self.flush_rect {
+            unsafe { fr(x, y, w, h); }
+        } else if let Some(flush) = self.flush {
+            unsafe { flush() };
+        }
+    }
+
     fn write_cell_attr(&mut self, row: usize, col: usize, ch: u32, attr: u8) {
         let offset = (row * COLS + col) * 2;
         self.cells[row * COLS + col] = Cell { ch, attr };
@@ -412,14 +454,13 @@ impl Writer {
         if let Some(framebuffer) = self.framebuffer {
             framebuffer.draw_cell(row, col, ch, attr);
         }
-        if let Some(fr) = self.flush_rect {
-            let scale = self.framebuffer.map(|fb| fb.scale).unwrap_or(1);
-            let cell_w = (FONT_WIDTH + 1) * scale;
-            let cell_h = (FONT_HEIGHT + 1) * scale;
-            let x0 = 16 + col * cell_w;
-            let y0 = 16 + row * cell_h;
-            unsafe { fr(x0 as u32, y0 as u32, cell_w as u32, cell_h as u32); }
-        }
+        // 只记账,不立即 flush(见 dirty 字段的注释)。
+        let scale = self.framebuffer.map(|fb| fb.scale).unwrap_or(1);
+        let cell_w = (FONT_WIDTH + 1) * scale;
+        let cell_h = (FONT_HEIGHT + 1) * scale;
+        let x0 = 16 + col * cell_w;
+        let y0 = 16 + row * cell_h;
+        self.mark_dirty(x0 as u32, y0 as u32, cell_w as u32, cell_h as u32);
         // 指针覆盖层:单元格重绘若盖掉 sprite 则原位补盖
         if let Some(fb) = &self.framebuffer {
             let bbox = POINTER.lock().bbox;
@@ -448,22 +489,44 @@ impl Writer {
     }
 
     fn scroll(&mut self) {
-        // UEFI GOP mode does not guarantee reliable reads from legacy text
-        // memory, so the writer-owned cells are the source of truth.
+        // 性能关键：原实现逐格调用 write_cell_attr（每格都要 draw_cell +
+        // 一次同步 GPU flush），然后整屏重绘 + 整屏 flush。一次滚屏 =
+        // 1920 次 GPU 往返。这里改为：只搬 cells 数组 + 一次整屏重绘 +
+        // 一次 flush。
         for r in 1..ROWS {
             for c in 0..COLS {
                 let cell = self.cells[r * COLS + c];
-                self.write_cell_attr(r - 1, c, cell.ch, cell.attr);
+                self.cells[(r - 1) * COLS + c] = cell;
             }
         }
-        // Clear last row.
+        let blank = Cell { ch: b' ' as u32, attr: self.attr };
         for c in 0..COLS {
-            self.write_cell(ROWS - 1, c, b' ' as u32);
+            self.cells[(ROWS - 1) * COLS + c] = blank;
         }
+        // B8000 文本内存一次性同步（旧路径经 write_cell_attr 顺带写过）。
+        self.sync_text_memory();
         self.row = ROWS - 1;
+        if takeover_active() {
+            return;
+        }
         self.redraw_framebuffer();
-        if let Some(fr) = self.flush_rect {
-            unsafe { fr(0, 0, 1024, 768); }
+        // 整屏脏区，由调用方（write_str_raw）统一 flush 一次。
+        let (w, h) = self
+            .framebuffer
+            .map(|fb| (fb.width as u32, fb.height as u32))
+            .unwrap_or((1024, 768));
+        self.mark_dirty(0, 0, w, h);
+    }
+
+    /// 把 cells 数组整体写回 VGA 文本内存（B8000）。
+    fn sync_text_memory(&self) {
+        for i in 0..COLS * ROWS {
+            let cell = self.cells[i];
+            let offset = i * 2;
+            unsafe {
+                ptr::write_volatile((VGA_BASE + offset) as *mut u8, (cell.ch & 0xFF) as u8);
+                ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, cell.attr);
+            }
         }
     }
 
@@ -679,9 +742,8 @@ impl Writer {
             self.write_byte(b);
         }
         self.update_hw_cursor();
-        if let Some(flush) = self.flush {
-            unsafe { flush() };
-        }
+        // 整串只 flush 一次（脏矩形累积），而不是每字符一次 + 整屏一次。
+        self.flush_dirty();
     }
 
     /// 删除光标前一个字符（用空格覆盖并左移光标）
@@ -699,9 +761,7 @@ impl Writer {
         // Backspace is a standalone operation that may not be followed by a
         // string write, so flush explicitly or the erased cell lingers on
         // the virtio-gpu framebuffer until the next write.
-        if let Some(flush) = self.flush {
-            unsafe { flush() };
-        }
+        self.flush_dirty();
     }
 
     /// Get current cursor position.

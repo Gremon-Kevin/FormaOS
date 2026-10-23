@@ -13,6 +13,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const BLOCK: usize = 4096;
+/// 写穿时单条设备命令覆盖的块数（128 KiB）。一次大写入不再拆成
+/// 每 4 KiB 一条同步命令。
+const WRITE_BATCH_BLOCKS: usize = 32;
 /// 槽数 8192 ≈ 33.5 MiB。此前 4096 槽在 ~500 块的工作集下撞槽频繁,
 /// 而撞槽逐出会触发全量脏块回写(QEMU AHCI 每 4K op ~1-4ms),是启动
 /// 期文件系统操作缓慢的主源之一。
@@ -911,11 +914,9 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
     if !c.inited {
         return if phys_write(vol, block, buffer) { Ok(()) } else { Err(()) };
     }
+    // 第一遍：快照 CoW 记账（需要读旧块内容），不落盘。
     for i in 0..nblocks {
         let number = block + i as u64;
-        // 每次迭代只处理本块对应的 4KiB 切片:此前把整个 buffer 反复
-        // 写到每个 LBA(重叠写)且按 buffer.len() 拷进 4KiB 槽(越界 panic)。
-        let blkbuf = &buffer[i * BLOCK..(i + 1) * BLOCK];
         let slot = slot_of(vol, number);
         let cached = matches!(c.slots[slot].as_ref(), Some(e) if e.vol as usize == vol && e.number == number);
         // CoW:为每个未保存该块的活跃快照追加日志记录(同步落盘)。
@@ -965,30 +966,50 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
         } else {
             crate::flight::trace(13, number);
         }
-        // 写穿:同步落盘后仅作读缓存(标 clean)。
-        //
-        // 为什么必须写穿:redoxfs 的 BlockPtr 带内容哈希,崩溃一致性要求
-        // "磁盘状态 = 调用序的严格前缀"。写回缓存下 kill 的边界可能落在
-        // 「事务 N 的头已落盘、事务 N+1 对同一地址的复用写也已落盘、而
-        // 事务 N+1 自己的头未落盘」——回退到头 N 时块内容已被 clobber,
-        // 哈希断裂 → 永久无法挂载(实测复现)。写穿后每次 kill 丢的只是
-        // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
-        c.dseq += 1;
-        let dseq = c.dseq;
-        if !phys_write(vol, number, blkbuf) {
+    }
+    // 一次设备命令写完整段，但必须**自适应**：AHCI 的 PRDT 只有 8 项
+    // (MAX_PRDT)，一个非物理连续的 128 KiB 缓冲需要 32 项，build_prdt 会
+    // 直接返回 None → 写失败。所以先试大批次，失败就折半重试，最小到单块。
+    //
+    // 写穿语义不变：数据仍然在返回前落到设备。
+    //
+    // 为什么必须写穿：redoxfs 的 BlockPtr 带内容哈希，崩溃一致性要求
+    // "磁盘状态 = 调用序的严格前缀"。写回缓存下 kill 的边界可能落在
+    // 「事务 N 的头已落盘、事务 N+1 对同一地址的复用写也已落盘、而
+    // 事务 N+1 自己的头未落盘」——回退到头 N 时块内容已被 clobber,
+    // 哈希断裂 → 永久无法挂载(实测复现)。写穿后每次 kill 丢的只是
+    // 调用序严格前缀之外的内容,redoxfs 原生崩溃模型直接适用。
+    let mut off = 0usize;
+    while off < buffer.len() {
+        let mut span = (WRITE_BATCH_BLOCKS * BLOCK).min(buffer.len() - off);
+        let mut progressed = false;
+        while span >= BLOCK {
+            let end = off + span;
+            if phys_write(vol, block + (off / BLOCK) as u64, &buffer[off..end]) {
+                off = end;
+                progressed = true;
+                break;
+            }
+            span /= 2;
+        }
+        if !progressed {
+            // 连单块都不成功:设备错误,放弃。
             return Err(());
         }
-        let mut was_dirty = false;
-        // NLL:match 内已结束对 was_dirty 的判定,借用于 match 后释放
+    }
+    // 第二遍：写穿成功 → 更新读缓存并标 clean。
+    for i in 0..nblocks {
+        let number = block + i as u64;
+        let blkbuf = &buffer[i * BLOCK..(i + 1) * BLOCK];
+        let slot = slot_of(vol, number);
+        c.dseq += 1;
+        let dseq = c.dseq;
         match c.slots[slot].as_mut() {
             // 槽位键必须同时匹配卷号与块号:只比 e.number 会让别的卷的
             // 同号块被当成本卷的块覆盖(跨卷数据混淆)。
             Some(e) if e.vol as usize == vol && e.number == number => {
                 e.data.copy_from_slice(blkbuf);
-                if e.dirty {
-                    e.dirty = false;
-                    was_dirty = true;
-                }
+                e.dirty = false;
                 e.dseq = dseq;
             }
             _ => {

@@ -13,5 +13,5 @@ abi = { path = "../../abi" }
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 3
 lto = true

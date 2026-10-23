@@ -14,6 +14,6 @@ forma-kmod-support = { path = "../support" }
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
