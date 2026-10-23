@@ -16,6 +16,11 @@ const BLOCK: usize = 4096;
 /// 写穿时单条设备命令覆盖的块数（128 KiB）。一次大写入不再拆成
 /// 每 4 KiB 一条同步命令。
 const WRITE_BATCH_BLOCKS: usize = 32;
+/// 回写合并上限(块):与 WRITE_BATCH_BLOCKS 同量级,留出 PRDT 折半余量。
+const WB_BATCH: usize = 32;
+/// 回写合并用的暂存区(仅 writeback 路径使用,持 CACHE 时再取它)。
+static WB_SCRATCH: crate::sync::SpinLock<[u8; WB_BATCH * BLOCK]> =
+    crate::sync::SpinLock::new([0u8; WB_BATCH * BLOCK]);
 /// 槽数 8192 ≈ 33.5 MiB。此前 4096 槽在 ~500 块的工作集下撞槽频繁,
 /// 而撞槽逐出会触发全量脏块回写(QEMU AHCI 每 4K op ~1-4ms),是启动
 /// 期文件系统操作缓慢的主源之一。
@@ -1047,19 +1052,69 @@ fn writeback_locked_inner(c: &mut Cache, all: bool, max_dseq: Option<u64>) -> Re
     } else {
         list.len() / 2
     };
-    for k in 0..take {
+    // 连续块合并:顺序写(复制文件、解压、日志)在缓存里就是一段连续块号。
+    // 逐块 `phys_write` 意味着每 4 KiB 一条**同步** AHCI 命令,TCG 下每条约
+    // 1~3ms —— 一次 1 MiB 写要几百条。按 runs 合并成一条命令(受 AHCI
+    // PRDT 8 项限制,失败就折半)。
+    let mut k = 0usize;
+    while k < take {
         let (_, si) = list[k];
-        let data = c.slots[si].as_ref().unwrap().data;
         let vol = c.slots[si].as_ref().unwrap().vol as usize;
         let number = c.slots[si].as_ref().unwrap().number;
-        if !phys_write(vol, number, &data) {
-            return Err(());
+
+        let mut run = 1usize;
+        while run < WB_BATCH && k + run < take {
+            let (_, sj) = list[k + run];
+            let Some(e) = c.slots[sj].as_ref() else { break };
+            if e.vol as usize != vol || e.number != number + run as u64 {
+                break;
+            }
+            run += 1;
         }
-        if let Some(e) = c.slots[si].as_mut() {
-            if e.vol as usize == vol && e.number == number && e.dirty {
-                e.dirty = false;
+
+        if run == 1 {
+            let data = c.slots[si].as_ref().unwrap().data;
+            if !phys_write(vol, number, &data) {
+                return Err(());
+            }
+        } else {
+            let mut scratch = WB_SCRATCH.lock();
+            for r in 0..run {
+                let (_, sr) = list[k + r];
+                scratch[r * BLOCK..(r + 1) * BLOCK]
+                    .copy_from_slice(&c.slots[sr].as_ref().unwrap().data);
+            }
+            let mut off = 0usize;
+            while off < run {
+                let mut span = run - off;
+                let mut done = false;
+                while span > 0 {
+                    if phys_write(
+                        vol,
+                        number + off as u64,
+                        &scratch[off * BLOCK..(off + span) * BLOCK],
+                    ) {
+                        off += span;
+                        done = true;
+                        break;
+                    }
+                    span /= 2;
+                }
+                if !done {
+                    return Err(());
+                }
             }
         }
+
+        for r in 0..run {
+            let (_, sr) = list[k + r];
+            if let Some(e) = c.slots[sr].as_mut() {
+                if e.vol as usize == vol && e.number == number + r as u64 && e.dirty {
+                    e.dirty = false;
+                }
+            }
+        }
+        k += run;
     }
     Ok(())
 }
