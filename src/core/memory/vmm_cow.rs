@@ -93,6 +93,12 @@ pub fn clone_user_pd(src: &UserPageDir) -> Option<UserPageDir> {
     if !src.is_valid() {
         return Some(UserPageDir::invalid());
     }
+    // 先把父进程的换出页全部换回：clone_subtree 不认 SWAPPED 表项，
+    // 跳过会让子进程这些 VA 变成未映射、首次访问拿到全新零页。
+    // 池为空时 swap_in_all 立即返回，不产生任何额外工作。
+    if !super::swap_in_all(src) {
+        return None;
+    }
     let new_phys = unsafe { under_kern_pd(|| clone_subtree(src.phys, 4)) }?;
     unsafe {
         let cr3: u64;

@@ -452,7 +452,7 @@ pub use user::{
     lazy_alloc_user_page, map_user_frame, map_user_frame_uc, map_user_huge_frame, map_user_pages,
     map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages, user_pte_raw,
 };
-pub use swap::{drop_slot, swap_in, swap_out_pass, PTE_SWAPPED};
+pub use swap::{drop_slot, pool_used_slots, swap_in, swap_in_all, swap_out_pass, PTE_SWAPPED};
 
 /// 强制高端物理映射并返回 PHYS_MAP_BASE+phys 的虚拟地址。
 pub fn phys_win_high(phys: PhysAddr) -> *mut u8 {

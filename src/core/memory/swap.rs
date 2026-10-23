@@ -8,6 +8,7 @@ use super::{
 };
 use crate::pmm::{self, PhysAddr, PAGE_SIZE};
 use crate::process::{ProcState, Process};
+use crate::sync::SpinLock;
 
 pub const PTE_SWAPPED: u64 = 1 << 51;
 /// SWAPPED PTE 位布局：高位存换出槽号，低位保留原页标志（NX/W/PWT/PCD）。
@@ -32,6 +33,16 @@ static mut POOL_MAX_FRAMES: usize = 0;
 static mut COMP_BUF: [u8; PAGE_SIZE + PAGE_SIZE / 255 + 16] = [0u8; PAGE_SIZE + PAGE_SIZE / 255 + 16];
 /// 换出扫描入口（见模块文档）。
 
+/// 换出池保护。
+///
+/// `swap_out_pass` 只由缺页路径在持有进程表锁时调用（自身串行），但
+/// `swap_in` / `drop_slot` 会从别的 CPU 的缺页或进程退出路径并发进入。
+/// 没有这把锁时槽位会被撕裂（data 来自旧条目、len/in_use 来自新条目）
+/// → 把陈旧长度解压进用户页，或把已重新分配给别人的帧再 free 一次。
+///
+/// 锁序：PROCS(2) → SWAP → PMM(3)。
+static SWAP_LOCK: SpinLock<()> = SpinLock::new(());
+
 fn pool_ready() {
     unsafe {
         if POOL_MAX_FRAMES == 0 {
@@ -42,6 +53,7 @@ fn pool_ready() {
 }
 
 fn alloc_slot() -> Option<u32> {
+    let _g = SWAP_LOCK.lock();
     unsafe {
         for i in 1..SLOT_COUNT {
             if !SLOTS[i].in_use {
@@ -55,10 +67,17 @@ fn alloc_slot() -> Option<u32> {
 
 pub fn drop_slot(slot: u32) {
 /// 缺页恢复：从换出槽读回解压，重装 PTE 并恢复原标志。
-    free_slot(slot);
+    let _g = SWAP_LOCK.lock();
+    unsafe { free_slot_locked(slot) };
 }
 
 fn free_slot(slot: u32) {
+    let _g = SWAP_LOCK.lock();
+    unsafe { free_slot_locked(slot) };
+}
+
+/// 调用方必须已持有 `SWAP_LOCK`。
+unsafe fn free_slot_locked(slot: u32) {
     unsafe {
         let i = slot as usize;
         if i < SLOT_COUNT && SLOTS[i].in_use {
@@ -68,6 +87,20 @@ fn free_slot(slot: u32) {
                 POOL_FRAMES -= 1;
             }
         }
+    }
+}
+
+/// 池里当前有多少个槽在用。用于判断"是否值得走换出页相关的重活"。
+pub fn pool_used_slots() -> usize {
+    let _g = SWAP_LOCK.lock();
+    unsafe {
+        let mut n = 0usize;
+        for i in 1..SLOT_COUNT {
+            if SLOTS[i].in_use {
+                n += 1;
+            }
+        }
+        n
     }
 }
 
@@ -168,6 +201,64 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
     freed
 }
 
+/// fork 前把父进程所有换出页换回内存。
+///
+/// `clone_subtree` 以 `PTE_PRESENT` 判定"已映射",而换出页是
+/// `PRESENT=0 | SWAPPED=1`。不先换回的话这些 VA 在子进程里变成完全
+/// 未映射,首次访问走需求分页拿到一块全新的零页 —— fork 后子进程读到
+/// 零而不是父进程的数据(静默数据损坏)。
+///
+/// **只在池里确实有换出页时才走这条重活**：常规场景(没有任何页被换出)
+/// 直接返回,既省掉一次全页表遍历,也避免在 fork 热路径上引入额外行为。
+pub fn swap_in_all(pd: &UserPageDir) -> bool {
+    if !pd.is_valid() {
+        return true;
+    }
+    if pool_used_slots() == 0 {
+        return true;
+    }
+    unsafe { super::under_kern_pd(|| swap_in_all_walk(pd)) }
+}
+
+fn swap_in_all_walk(pd: &UserPageDir) -> bool {
+    unsafe {
+        for i4 in 0..256usize {
+            let e4 = *(phys_win(pd.phys) as *const u64).add(i4);
+            if e4 & PTE_PRESENT == 0 {
+                continue;
+            }
+            for i3 in 0..512usize {
+                let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(i3);
+                if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+                    continue;
+                }
+                for i2 in 0..512usize {
+                    let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(i2);
+                    if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
+                        continue;
+                    }
+                    for i1 in 0..512usize {
+                        let pte = *(phys_win(e2 & ADDR_MASK) as *const u64).add(i1);
+                        if pte & PTE_SWAPPED == 0 {
+                            continue;
+                        }
+                        let virt = ((i4 as u64) << 39)
+                            | ((i3 as u64) << 30)
+                            | ((i2 as u64) << 21)
+                            | ((i1 as u64) << 12);
+                        let writable = pte & PTE_WRITABLE != 0;
+                        let exec = pte & PTE_NX == 0;
+                        if !swap_in(pd, virt, pte, writable, exec) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool) -> bool {
 /// 换出扫描入口。
     let slot = ((pte >> 12) & 0xFFFF_FFFF) as u32;
@@ -175,6 +266,8 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
         crate::idt::serial_line("[swap] swap-in: bad slot 0");
         return false;
     }
+    // 槽位在解压期间必须稳定(见 SWAP_LOCK 的注释)。
+    let _g = SWAP_LOCK.lock();
     let frame = match pmm::alloc_frame() {
         Some(f) => f,
         None => {
@@ -209,7 +302,9 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
         pmm::free_frame(frame);
         return false;
     }
-    free_slot(slot);
+    // 槽内容已读入内存,回收它(仍持锁:释放的帧不能被并发 swap_in 复用)。
+    unsafe { free_slot_locked(slot) };
+    drop(_g);
     let mut flags = PTE_PRESENT | PTE_USER;
     // 压缩页内容到换出缓冲。
     if writable {
@@ -239,6 +334,7 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
 pub fn pool_stats() -> (usize, usize, usize) {
 /// 释放换出槽。
     pool_ready();
+    let _g = SWAP_LOCK.lock();
     let mut used_slots = 0usize;
     unsafe {
         for i in 1..SLOT_COUNT {
