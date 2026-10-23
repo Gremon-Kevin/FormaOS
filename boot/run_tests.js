@@ -49,6 +49,10 @@ async function main() {
   console.log('\n========== 测试汇总 ==========');
   for (const r of results) {
     console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.name.padEnd(16)} ${r.ms}ms${r.ok ? '' : '  <- ' + r.err.split('\n')[0]}`);
+    if (!r.ok) {
+      // 完整错误里有 VGA/串口尾部,是定位失败的唯一线索,不要吞掉。
+      for (const line of r.err.split('\n').slice(1)) console.log(`        ${line}`);
+    }
   }
   console.log(`==============================`);
   console.log(`总计 ${results.length}  通过 ${pass}  失败 ${fail}`);

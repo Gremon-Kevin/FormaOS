@@ -67,6 +67,10 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
         process::CapObject::PortRecv(id) => {
             if events & POLLIN != 0
                 && (crate::ipc_port::port_has_message(id)
+                    // 流式 port（pipe() 建的就是这种）数据在流缓冲里，
+                    // 不在消息队列——只看 port_has_message 永远报不可读，
+                    // 读端会一直等到写端关闭（sigrepro / std 双管道实证）。
+                    || crate::ipc_port::port_stream_available(id) > 0
                     || crate::ipc_port::port_send_refs(id) == 0)
             {
                 revents |= POLLIN;
@@ -407,18 +411,32 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             if rc != 0 {
                 return rc;
             }
-            // 已标记 Blocked + 登记定时器 + 置 need_resched:sleep_until_deadline
-            // 只负责让出,真正的切换发生在 trap 出口(pick_next)。这里必须
-            // **返回用户态**并把 revents 清零(超时语义),绝不能在本 syscall
-            // 内 continue 重试——那会绕过 trap 出口、永不让出 CPU(实测
-            // 控制台 poll 在单核下 100% 空转、整机被独占)。定时器到期唤醒
-            // 后用户态看到 0;若期间有事件,下一轮 poll 立即命中。
+            // 睡眠期间到达的事件必须报出去：POSIX poll 一旦有 fd 就绪就
+            // 立刻返回，不能睡满超时空手回 0。此前这里直接 `return 0`，
+            // 于是"信号处理器往 socketpair 写完 → 主线程 poll 已就绪"
+            // 这种正常用法会稳定失败（sigrepro 实证：round 0 poll=0）。
+            //
+            // 只重扫**一次**再返回：不 `continue`。continue 会在单核上原地
+            // 重试、绕过 trap 出口永不让出 CPU（历史实测整机被独占）。
+            let mut ready2 = 0i32;
+            for i in 0..count {
+                if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
+                    return EFAULT;
+                }
+                let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
+                let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
+                let revents = poll_one(fd, events);
+                raw[i][6..8].copy_from_slice(&revents.to_le_bytes());
+                if revents != 0 {
+                    ready2 += 1;
+                }
+            }
             for i in 0..count {
                 if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
                     return EFAULT;
                 }
             }
-            return 0;
+            return ready2;
         }
         unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
         core::hint::spin_loop();
