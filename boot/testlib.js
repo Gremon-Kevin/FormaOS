@@ -78,7 +78,7 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
   const deadline = Date.now() + testTimeout(timeout);
   // VGA 是权威信号:GOP 控制台接管后 shell 输出只进 VGA,串口文件在
   // QEMU 被 kill 时不落盘(只有早期启动镜像内容)。VGA prompt 计数
-  // 与 previous.text(调用方传入的基线屏)对比。
+  // 与 previous(调用方传入的基线屏,必须带 rows)对比。
   const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
     ? promptCount(previous)
     : 0;
@@ -86,9 +86,22 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
     const screen = await vm.vga();
     vm._lastVga = screen;
     if (promptCount(screen) > previousPrompts) return screen;
+    // 滚屏时旧提示符被滚走、新提示符顶上来,总数不增(恒为 1)。
+    // 兜底:屏幕变了 + 最后一条非空行是提示符。回显期间最后一行是
+    // "root@...# hello" 这种以命令文本结尾的形式,不会误触发。
+    if (previous && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
     await sleep(100);
   }
   throw timeoutError('shell prompt', vm);
+}
+
+/// 最后一条非空行是否以提示符结尾($ 或 #)。
+function lastLineIsPrompt(screen) {
+  for (let i = screen.rows.length - 1; i >= 0; i--) {
+    if (screen.rows[i].trim() === '') continue;
+    return /[$#]\s*$/.test(screen.rows[i]);
+  }
+  return false;
 }
 
 async function waitVgaChange(vm, previous, timeout = 12000) {
@@ -303,6 +316,12 @@ class Vm {
         const end = Date.now() + ms;
         while (Date.now() < end) {
           if (this.serial().slice(from).includes(needle)) return true;
+          // TTF/CJK 渲染器接管控制台后,shell 的行可能只落到 framebuffer
+          // (B8000 文本面没有),串口也可能滞后 —— VGA 同样是权威来源。
+          try {
+            const screen = await this.vga();
+            if (screen.text.includes(needle)) return true;
+          } catch {}
           await sleep(100);
         }
         return false;
@@ -312,13 +331,13 @@ class Vm {
         const mark = this.serial().length;
         await this.type('root');
         await this.key('ret');
-        if (!(await waitTail(mark, 'Password:', 10000))) {
+        if (!(await waitTail(mark, 'Password:', testTimeout(10000)))) {
           await sleep(500);
           continue;
         }
         await this.type('root');
         await this.key('ret');
-        logged_in = await waitTail(mark, 'root@formaos', 25000);
+        logged_in = await waitTail(mark, 'root@formaos', testTimeout(25000));
         if (!logged_in) await sleep(500);
       }
       if (!logged_in) {
@@ -357,8 +376,15 @@ class Vm {
     const beforeSerial = this.serial();
     await this.type(str);
     await this.key('ret');
+    // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
+    // 提示符,可能在命令真正开始前就误判完成。
+    await sleep(400);
     return wait
-      ? waitPrompt(this, 30000, { text: before.text, serial: beforeSerial })
+      // 基线必须带上 `rows`:waitPrompt 用 promptCount(previous) 算基准值,
+      // 只传 text 会让它以为"之前屏幕上没有提示符"(previousPrompts=0),
+      // 于是第一次轮询就立刻返回 —— 命令还没跑完,测试随后抓到的 VGA 里
+      // 当然没有输出("VGA missing ...")。
+      ? waitPrompt(this, 30000, { text: before.text, rows: before.rows, serial: beforeSerial })
       : waitVgaChange(this, before.text);
   }
 
