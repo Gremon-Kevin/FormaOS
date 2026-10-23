@@ -986,6 +986,10 @@ fn proc_gen(rel: &[u8], out: &mut [u8]) -> usize {
         }
         b"cpuinfo" => proc_cpu_info(out, &mut len),
         b"process" => {
+            // 表头不可省：ps/测试都按 "PID PPID STATE NAME" 认表（内核侧
+            // procfs::gen_process 同款）。迁移到本服务时表头漏了，ps 只剩
+            // 数据行，stress 用例稳定失败。
+            pw(out, &mut len, b"  PID  PPID  STATE  NAME\n");
             let mut entries = [[0u8; 28]; 64];
             let n = getprocs(&mut entries);
             for e in &entries[..n] {
