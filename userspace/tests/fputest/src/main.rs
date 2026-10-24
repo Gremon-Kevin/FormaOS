@@ -232,8 +232,10 @@ unsafe fn avx_hold(pat: *const u64, rounds: u32) -> u64 {
         "vpmovmskb ecx, ymm8",
         "not ecx",
         "or {out}, rcx",
-        "vmovdqu [rdi + 352], ymm0",
-        "vmovdqu [rdi + 368], ymm1",
+        // 注意:此处曾有两句 `vmovdqu [rdi+352/368], ymm0/1` —— pat 是
+        // [u64;48]=384B,+368 写 32B 会越界 16 字节,踩掉调用者栈上的返回
+        // 地址,表现为 ring-3 #GP(rip 飞到堆地址)、T2 之后全灭。这两句
+        // 没有任何消费者(校验只覆盖 0..256),删除。
         yld = sym libc::sched_yield,
         inout("r12") rounds as u64 => _,
         in("rdi") pat,

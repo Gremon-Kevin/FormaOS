@@ -46,9 +46,19 @@ fn main() {
             unsafe { libc::_exit(0) };
         }
         let mut fds = [libc::pollfd { fd: rx, events: libc::POLLIN, revents: 0 }];
+        let t0 = std::time::Instant::now();
         let pr = unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) };
+        let dt = t0.elapsed().as_millis();
         if pr <= 0 {
-            println!("sigrepro: round {} poll={} FAIL", round, pr);
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            println!(
+                "sigrepro: round {} poll={} errno={} dt={}ms sent={} FAIL",
+                round,
+                pr,
+                errno,
+                dt,
+                SENT.load(Ordering::Relaxed)
+            );
             return;
         }
         let mut info = [0u8; 128];
