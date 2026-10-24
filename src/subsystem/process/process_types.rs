@@ -249,6 +249,12 @@ pub struct Thread {
     pub futex_bitset: u32,
     /// Timer tick at which this thread's nanosleep completes.
     pub sleep_until: u64, // 绝对单调纳秒唤醒截止（P6 hrtimer，0 = 未在睡）。
+    /// poll(2) 有界超时的绝对截止（单调 ns，0 = 无在途 poll）。阻塞点会重放
+    /// 整条 syscall，重放必须沿用同一个截止点，否则超时窗口被无限推后。
+    pub poll_deadline_ns: u64,
+    /// 本次 poll 已重放次数（上限 2000）：任何重放活锁都在这里被掐断，
+    /// 退化成"按当前扫描结果返回"，绝不把 tty 的 poll 拖成整机挂死。
+    pub poll_replays: u16,
     /// Dynamic-loader read-side epoch; zero means quiescent.
     pub rtld_epoch: u64,
     pub exit_code: i32,
@@ -335,6 +341,8 @@ impl Thread {
             futex_addr: 0,
             futex_bitset: u32::MAX,
             sleep_until: 0,
+            poll_deadline_ns: 0,
+            poll_replays: 0,
             rtld_epoch: 0,
             exit_code: 0,
             fpu_state: FpuState::zero(),

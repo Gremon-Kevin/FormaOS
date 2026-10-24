@@ -102,6 +102,46 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
     sleep_until_deadline(deadline, rem_ptr)
 }
 
+/// 定时睡眠 + 重放整条 syscall（poll 有界超时专用）。
+///
+/// 与 sleep_until_deadline 的区别：后者用 schedule() 只置 need_resched，
+/// syscall 内部并不会真正让出；本函数用 block_and_restart_syscall()（内部
+/// yield_current 立即切走）并把 RIP 回退 2 字节，醒来后整条 syscall 重放。
+pub(crate) fn sleep_until_deadline_restart(deadline: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH };
+    let tid = sched::current_tid();
+    let pid = sched::current_pid();
+    {
+        let mut procs = process::table_locked();
+        let Some(thread) = procs[slot].threads.iter_mut().find(|t| t.tid == tid) else {
+            return ESRCH;
+        };
+        thread.sleep_until = deadline;
+        thread.state = process::ThreadState::Blocked;
+        // 先清同线程残留条目再重臂，保证 ≤1 条活条目（与上同款）。
+        crate::timer::cancel_for(pid, tid);
+        crate::timer::add(deadline, pid, tid);
+    }
+    // 丢失唤醒防线（置状态后复查）：唤醒方只认 Blocked。若信号在"上一次
+    // 检查"与"标成 Blocked"之间到达，唤醒方看到 Running、唤醒列表为空。
+    // 命中就撤回睡眠,回退 RIP 让 trap 出口先跑 handler。
+    if crate::syscall::sys_signal::has_pending_unignored() {
+        {
+            let mut procs = process::table_locked();
+            if let Some(t) = procs[slot].threads.iter_mut().find(|t| t.tid == tid) {
+                if t.state == process::ThreadState::Blocked {
+                    t.state = process::ThreadState::Running;
+                }
+                t.sleep_until = 0;
+            }
+        }
+        crate::timer::cancel_for(pid, tid);
+        return crate::syscall::block_and_restart_syscall();
+    }
+    crate::sched::arm_timer_deadline_ns(deadline);
+    crate::syscall::block_and_restart_syscall()
+}
+
 pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 /// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
     let Some(slot) = current_proc_slot() else { return ESRCH; };

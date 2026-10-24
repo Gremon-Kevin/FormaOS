@@ -359,6 +359,33 @@ fn mark_timeout_waiter(on: bool) {
     }
 }
 
+/// 当前线程的 poll 状态读写（有界超时跨 syscall 重放保持用）。
+fn poll_state_get() -> (u64, u16) {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let mut procs = crate::process::table_locked();
+    procs
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        .map(|t| (t.poll_deadline_ns, t.poll_replays))
+        .unwrap_or((0, 0))
+}
+
+fn poll_state_set(d: u64, replays: u16) {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let mut procs = crate::process::table_locked();
+    if let Some(t) = procs
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+    {
+        t.poll_deadline_ns = d;
+        t.poll_replays = replays;
+    }
+}
+
 pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
     // 存量修复:此前静默把 nfds 截到 32——超出部分的 fd 既没被轮询,
     // 其 revents 也从不写回,调用方读到的是**陈旧** revents(静默错答)。
@@ -374,9 +401,17 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
     if check_user_ptr(fds_ptr, (count * 8) as u64).is_err() {
         return EFAULT;
     }
-    let deadline = if timeout_ms > 0 {
+    let mut deadline = if timeout_ms > 0 {
     // P6: 瓒呮椂鏀逛负鍗曡皟绾崇(now_ns),ms 鐩存帴鎹㈢畻銆?
-        Some(crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000))
+        // 跨重放保持绝对截止（见 Thread::poll_deadline_ns）。
+        let (stored, _) = poll_state_get();
+        if stored != 0 {
+            Some(stored)
+        } else {
+            let d = crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000);
+            poll_state_set(d, 0);
+            Some(d)
+        }
     } else {
         None
     };
@@ -397,6 +432,10 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             }
         }
         if ready != 0 || timeout_ms == 0 || deadline.map_or(false, |d| crate::time::now_ns() >= d) {
+            // 本次 poll 结束：清掉跨重放保持的截止点与重放计数。
+            if timeout_ms > 0 {
+                poll_state_set(0, 0);
+            }
             for i in 0..count {
                 
                 if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
@@ -422,46 +461,38 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             drop(procs);
             return block_and_restart_syscall();
         }
-        // 有界超时：定时阻塞到 deadline（睡眠，不 spin）。
-        // 等待者标记成 kind=4：控制台输入(kbdout 共享环，无 poll 语义)到达
-        // 时 feed() 直接唤醒本线程——否则 tty 每字符要等满一次超时才来消费。
+        // 有界超时：切片阻塞 + 整条 syscall 重放。
         //
-        // 注意：这里**只能睡一次、重扫一次就返回**，不能在 ring 0 里循环重睡。
-        // 本内核 schedule() 只置 need_resched，真正的线程切换发生在 trap
-        // 出口；在 syscall 内部循环调用 sleep_until_deadline 不会让出 CPU，
-        // 实测退化成 37 万次/秒的 schedule 风暴、把单核吃满（tty 的
-        // poll(10ms) 是唯一热点）。提前唤醒(控制台输入/端口消息)导致的重扫
-        // 可能空手返回 0——调用方本来就在循环里重试，语义可接受。
+        // 为什么必须重放：sleep_until_deadline 在 syscall 内部不会切换
+        // （schedule() 只置 need_resched，切换在 trap 出口），"先算结果、
+        // 出口才睡"的实现永远看不见睡眠期间 handler 写入的数据
+        // （sigrepro：SIGCHLD handler 往 socketpair 写完，poll 仍返回 0）。
+        //
+        // 为什么分片（每片 ≤20ms）：唤醒本身有丢唤醒窗口（信号在阻塞判定
+        // 与标记 Blocked 之间到达时，唤醒方看到 Running、唤醒列表为空）。
+        // 分片后即使这一片白睡，下一片照样回到 trap 出口把挂起信号投递给
+        // 用户态 handler，handler 写完重放就看见了——不依赖唤醒可靠。
+        // 重放上限 2000 只是活锁兜底（5s 超时 ≈ 250 片，远低于上限）。
         if timeout_ms > 0 {
+            let (stored, replays) = poll_state_get();
+            if replays >= 2000 {
+                poll_state_set(0, 0);
+                mark_timeout_waiter(false);
+                return 0;
+            }
+            let dl = stored.max(deadline.unwrap_or(0));
+            poll_state_set(dl, replays + 1);
+            // 入睡前复查（置状态后的第二次机会）。
+            if super::sys_signal::has_pending_unignored() {
+                mark_timeout_waiter(false);
+                return block_and_restart_syscall();
+            }
             mark_timeout_waiter(true);
-            let rc = super::sys_time::sleep_until_deadline(deadline.unwrap_or(0), 0);
+            let now = crate::time::now_ns();
+            let slice = dl.min(now.saturating_add(20_000_000));
+            let rc = super::sys_time::sleep_until_deadline_restart(slice);
             mark_timeout_waiter(false);
-            if rc != 0 {
-                return rc;
-            }
-            // 睡眠期间到达的事件必须报出去：POSIX poll 一旦有 fd 就绪就
-            // 立刻返回，不能睡满超时空手回 0。此前这里直接 `return 0`，
-            // 于是"信号处理器往 socketpair 写完 → 主线程 poll 已就绪"
-            // 这种正常用法会稳定失败（sigrepro 实证：round 0 poll=0）。
-            let mut ready2 = 0i32;
-            for i in 0..count {
-                if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
-                    return EFAULT;
-                }
-                let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
-                let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
-                let revents = poll_one(fd, events);
-                raw[i][6..8].copy_from_slice(&revents.to_le_bytes());
-                if revents != 0 {
-                    ready2 += 1;
-                }
-            }
-            for i in 0..count {
-                if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
-                    return EFAULT;
-                }
-            }
-            return ready2;
+            return rc;
         }
         unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
         core::hint::spin_loop();
