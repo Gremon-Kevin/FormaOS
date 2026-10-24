@@ -405,13 +405,30 @@ class Vm {
     // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
     // 提示符,可能在命令真正开始前就误判完成。
     await sleep(400);
-    return wait
-      // 基线必须带上 `rows`:waitPrompt 用 promptCount(previous) 算基准值,
-      // 只传 text 会让它以为"之前屏幕上没有提示符"(previousPrompts=0),
-      // 于是第一次轮询就立刻返回 —— 命令还没跑完,测试随后抓到的 VGA 里
-      // 当然没有输出("VGA missing ...")。
-      ? waitPrompt(this, 30000, { text: before.text, rows: before.rows, serial: beforeSerial })
-      : waitVgaChange(this, before.text);
+    if (!wait) return waitVgaChange(this, before.text);
+    // 基线必须带上 `rows`:waitPrompt 用 promptCount(previous) 算基准值,
+    // 只传 text 会让它以为"之前屏幕上没有提示符"(previousPrompts=0),
+    // 于是第一次轮询就立刻返回 —— 命令还没跑完,测试随后抓到的 VGA 里
+    // 当然没有输出("VGA missing ...")。
+    const prev = { text: before.text, rows: before.rows, serial: beforeSerial };
+    try {
+      return await waitPrompt(this, 30000, prev);
+    } catch (e) {
+      // 输入注入竞态兜底:QEMU send-key → xHCI HID 偶发丢键(cjk 的登录
+      // 重试就是因为这个)。丢了半截命令时 shell 正在等回车,整行没进去时
+      // shell 还在旧提示符上。先补一个回车收尾,再整行重打一次。
+      await this.key('ret');
+      await sleep(600);
+      const retryBase = this.serial();
+      await this.type(str);
+      await this.key('ret');
+      await sleep(400);
+      return waitPrompt(this, 30000, {
+        text: before.text,
+        rows: before.rows,
+        serial: retryBase.length > beforeSerial.length ? beforeSerial : retryBase,
+      });
+    }
   }
 
   // 抓一块物理内存
