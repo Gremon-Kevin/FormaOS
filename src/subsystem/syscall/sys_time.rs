@@ -104,10 +104,11 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
 
 /// 定时睡眠 + 重放整条 syscall（poll 有界超时专用）。
 ///
-/// 与 sleep_until_deadline 的区别：后者用 schedule() 只置 need_resched，
-/// syscall 内部并不会真正让出；本函数用 block_and_restart_syscall()（内部
-/// yield_current 立即切走）并把 RIP 回退 2 字节，醒来后整条 syscall 重放。
-pub(crate) fn sleep_until_deadline_restart(deadline: u64) -> i32 {
+/// `arm_timer=false`：定时器条目已由首轮装好（deadline 未变），本次只阻塞。
+/// 必须这样——每次重放都 cancel+add 会让定时器堆每秒进出上百次，与 tick 的
+/// peek_due_try 抢堆时可能丢条目 → 等待线程永远不醒（实测 tty 在
+/// "unified console active" 之后偶发不出 login 提示符）。
+pub(crate) fn sleep_until_deadline_restart(deadline: u64, arm_timer: bool) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH };
     let tid = sched::current_tid();
     let pid = sched::current_pid();
@@ -118,13 +119,14 @@ pub(crate) fn sleep_until_deadline_restart(deadline: u64) -> i32 {
         };
         thread.sleep_until = deadline;
         thread.state = process::ThreadState::Blocked;
-        // 先清同线程残留条目再重臂，保证 ≤1 条活条目（与上同款）。
-        crate::timer::cancel_for(pid, tid);
-        crate::timer::add(deadline, pid, tid);
+        if arm_timer {
+            // 先清同线程残留条目再重臂，保证 ≤1 条活条目（与上同款）。
+            crate::timer::cancel_for(pid, tid);
+            crate::timer::add(deadline, pid, tid);
+        }
     }
     // 丢失唤醒防线（置状态后复查）：唤醒方只认 Blocked。若信号在"上一次
     // 检查"与"标成 Blocked"之间到达，唤醒方看到 Running、唤醒列表为空。
-    // 命中就撤回睡眠,回退 RIP 让 trap 出口先跑 handler。
     if crate::syscall::sys_signal::has_pending_unignored() {
         {
             let mut procs = process::table_locked();
@@ -138,7 +140,9 @@ pub(crate) fn sleep_until_deadline_restart(deadline: u64) -> i32 {
         crate::timer::cancel_for(pid, tid);
         return crate::syscall::block_and_restart_syscall();
     }
-    crate::sched::arm_timer_deadline_ns(deadline);
+    if arm_timer {
+        crate::sched::arm_timer_deadline_ns(deadline);
+    }
     crate::syscall::block_and_restart_syscall()
 }
 

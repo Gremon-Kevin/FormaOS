@@ -442,29 +442,42 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
     let mut written = 0usize;
     let mut emitted = 0usize;
     let mut skipped = 0usize;
-    let _ = with_fat_fs(disk, |fs| {
-        let dir = fs.root_dir().open_dir(rel).map_err(fs_err)?;
-        for r in dir.iter() {
-            let entry = r.map_err(fs_err)?;
-            if skipped < start {
-                skipped += 1;
-                continue;
-            }
-            let name = entry.file_name();
-            let is_dir = entry.is_dir();
-            let needed = name.len() + if typed { 2 } else { 1 };
-            if written + needed > out.len() {
-                break;
-            }
-            if typed {
-                out[written] = if is_dir { 4 } else { 8 };
+    macro_rules! emit {
+        ($dir:expr) => {{
+            for r in $dir.iter() {
+                let entry = r.map_err(fs_err)?;
+                if skipped < start {
+                    skipped += 1;
+                    continue;
+                }
+                let name = entry.file_name();
+                let is_dir = entry.is_dir();
+                let needed = name.len() + if typed { 2 } else { 1 };
+                if written + needed > out.len() {
+                    break;
+                }
+                if typed {
+                    out[written] = if is_dir { 4 } else { 8 };
+                    written += 1;
+                }
+                out[written..written + name.len()].copy_from_slice(name.as_bytes());
+                written += name.len();
+                out[written] = b'\n';
                 written += 1;
+                emitted += 1;
             }
-            out[written..written + name.len()].copy_from_slice(name.as_bytes());
-            written += name.len();
-            out[written] = b'\n';
-            written += 1;
-            emitted += 1;
+        }};
+    }
+    let _ = with_fat_fs(disk, |fs| {
+        // 卷根：vol_rel 是 "/"，trim 后为空串——open_dir("") 必失败，此前
+        // 直接把 FAT 卷根的 ls 变成空列表（`ls /Volumes/disk1` 什么都不显示，
+        // 单文件 cat 却正常）。空相对路径必须直接用 root_dir()。
+        if rel.is_empty() {
+            let root = fs.root_dir();
+            emit!(root);
+        } else {
+            let dir = fs.root_dir().open_dir(rel).map_err(fs_err)?;
+            emit!(dir);
         }
         Ok(())
     });

@@ -1261,12 +1261,16 @@ pub fn block_current_ticks(dl: u64) {
     let deadline_ns = crate::time::deadline_ns_from_ticks(dl);
     let cur_pid = current_pid();
     let cur_tid = current_tid();
+    let mut exit_state = false;
     {
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                t.sleep_until = deadline_ns;
-                t.state = ThreadState::Blocked;
+                exit_state = matches!(t.state, ThreadState::Exited);
+                if !exit_state {
+                    t.sleep_until = deadline_ns;
+                    t.state = ThreadState::Blocked;
+                }
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
                 crate::timer::add(deadline_ns, cur_pid, cur_tid);
             }
@@ -1279,7 +1283,21 @@ pub fn block_current_ticks(dl: u64) {
     // 既没有兜底唤醒也没有 tick drain,USB MSC 阻塞读曾因此死等 10s
     // 超时(事件就躺在事件环里没人消费)。
     arm_timer_deadline_ns(deadline_ns);
-    schedule();
+    // 必须 yield_current(立即切走),不能用 schedule():后者只置
+    // need_resched、真正切换要等 trap 出口,而本函数的调用方(BlockGate /
+    // 卷探测 / USB MSC 等待)都在 syscall 里**循环重试**——schedule() 会让
+    // 它们变成"每秒上百万次 schedule 的空转",门一有竞争就吃满一个核。
+    // yield_current 内部选下一个就绪线程并现场切换,队列空则 hlt 等中断。
+    //
+    // 例外:线程已 Exited(进程退出路径里的 free_fds→close→写缓存 flush
+    // 可能撞 io 门)不得 park——唤醒方只认 Blocked,wake_one 对 Exited 线程
+    // 直接跳过,切走就再也回不来,子进程退不完、父进程 wait4 永远挂住。
+    // 退出路径退化成置标志(紧随其后的 trap 出口/上下文切换会接手)。
+    if exit_state {
+        schedule();
+    } else {
+        yield_current();
+    }
 }
 
 /// tickless:把 LAPIC one-shot 重臂到 ns 死线(阻塞注册定时器后调用,

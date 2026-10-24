@@ -474,6 +474,37 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         // 用户态 handler，handler 写完重放就看见了——不依赖唤醒可靠。
         // 重放上限 2000 只是活锁兜底（5s 超时 ≈ 250 片，远低于上限）。
         if timeout_ms > 0 {
+            // 短超时（控制台 tty 的 poll(10ms) 每秒上百次）走**已验证的老路径**：
+            // 睡一次、重扫一次就返回。新机制只用于长超时（真正的"等事件"），
+            // 把重放的风险面收敛到 sigrepro/sudo-rs 这类长等场景。
+            if timeout_ms <= 50 {
+                mark_timeout_waiter(true);
+                let rc = super::sys_time::sleep_until_deadline(deadline.unwrap_or(0), 0);
+                mark_timeout_waiter(false);
+                if rc != 0 {
+                    return rc;
+                }
+                let mut ready2 = 0i32;
+                for i in 0..count {
+                    if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
+                        return EFAULT;
+                    }
+                    let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
+                    let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
+                    let revents = poll_one(fd, events);
+                    raw[i][6..8].copy_from_slice(&revents.to_le_bytes());
+                    if revents != 0 {
+                        ready2 += 1;
+                    }
+                }
+                poll_state_set(0, 0);
+                for i in 0..count {
+                    if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
+                        return EFAULT;
+                    }
+                }
+                return ready2;
+            }
             let (stored, replays) = poll_state_get();
             if replays >= 2000 {
                 poll_state_set(0, 0);
@@ -489,8 +520,13 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             }
             mark_timeout_waiter(true);
             let now = crate::time::now_ns();
+            // 长超时切成 20ms 片：即使丢唤醒，下一片也会回到 trap 出口把
+            // 挂起信号投递给 handler。短超时（tty 的 10ms）本身就是一片，
+            // 首轮装好定时器后重放不再动定时器堆。
             let slice = dl.min(now.saturating_add(20_000_000));
-            let rc = super::sys_time::sleep_until_deadline_restart(slice);
+            let need_arm = replays == 0 || slice < dl;
+            let block_dl = if need_arm { slice } else { dl };
+            let rc = super::sys_time::sleep_until_deadline_restart(block_dl, need_arm);
             mark_timeout_waiter(false);
             return rc;
         }
@@ -629,9 +665,10 @@ pub(super) fn sys_select(
             drop(procs);
             return block_and_restart_syscall();
         }
-        unsafe {
-            core::arch::asm!("sti", options(nomem, nostack));
-        }
-        core::hint::spin_loop();
+        // 有超时但未到期：开中断自旋会烧掉整个核（且单核下把整机饿死）。
+        // select 目前无调用方，但这是同款地雷：改成真正让出——yield_current
+        // 现场切到下一个就绪线程（队列空则 hlt 等中断），返回后重新扫描。
+        // 截止点用本栈帧里的 start，跨 yield 保持，超时语义不变。
+        crate::sched::yield_current();
     }
 }
