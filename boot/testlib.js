@@ -231,13 +231,12 @@ class Vm {
     this.sock    = null;
     this.started = false;
     this.authenticated = false;
-    /// 输入通路：'serial'（tty 的 stdin，默认——确定性最好）或 'hid'
-    /// （QEMU send-key → xHCI → usbdrv → kbdout）。
-    /// 用例命令默认走串口：HID 通路在负载下有偶发整体停摆（xHCI HID 中断
-    /// 端点超时后不再补投，boot 日志那条 [XHCI] xfer timeout），会让
-    /// "打一串命令"的用例随机卡死（shfeat/bootprobe 实证）。键盘通路本身
-    /// 由 kbd2/cjk 用 vm.type/vm.key 直接覆盖，不受此默认值影响。
-    this.inputMode = 'serial';
+    /// 输入通路：'hid'（QEMU send-key → xHCI，默认）或 'serial'（tty 的
+    /// stdin，仅作 HID 楔死时的会话级降级）。
+    /// 默认必须是 HID：串口通道一旦被 tty 判成 EOF/HUP（`stdin_open=false`）
+    /// 就会被永久忽略，用串口当默认会让整串命令静默丢失（实测 shfeat 745s
+    /// 全超时）。键盘通路本身由 kbd2/cjk 用 vm.type/vm.key 直接覆盖。
+    this.inputMode = 'hid';
     this._lastVga = null;
     const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate });
     if (this.reuse && SESSION_VMS.has(sessionKey)) return SESSION_VMS.get(sessionKey);
@@ -405,6 +404,12 @@ class Vm {
   }
   // 输入一行并回车
   async line(str, { wait = true } = {}) {
+    // 命令间留一点间隔：连发时 tty 的 pty 交付环可能被灌满，短写丢弃
+    // 整行（tty 侧已改成写满重试，这里再降低触发概率）。
+    if (this._lastLineAt && Date.now() - this._lastLineAt < 120) {
+      await sleep(120 - (Date.now() - this._lastLineAt));
+    }
+    this._lastLineAt = Date.now();
     const before = await this.vga();
     const beforeSerial = this.serial();
     const prev = { text: before.text, rows: before.rows, serial: beforeSerial };
