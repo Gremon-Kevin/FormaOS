@@ -64,6 +64,7 @@ boot/_*.json
 boot/_*.bin
 boot/flight*.bin
 boot/data.img
+boot/data2.img
 boot/_serial_*.log
 
 # 2026-10-21 清理补丁:run_tests.js 无参时 require boot/tests/ 下全部 .js,
