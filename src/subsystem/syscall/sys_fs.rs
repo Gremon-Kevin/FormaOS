@@ -547,7 +547,14 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                 }
             }
-            block_and_restart_syscall()
+            // 有界阻塞(100ms)：串口 stdin 与**所有**以 Stdin 为 fd0 的进程
+            // 共享同一个 uart 环。poll 报 POLLIN 之后、read 真正取字节之前，
+            // 字节可能被别的读端拿走 → read 在这里无限阻塞，tty 就再也不回
+            // 自己的主循环（现场取证：tty st=Blocked kind=0 无定时器，
+            // shell 侧 pty 读每 100ms 空转、提示符永不出现）。
+            // 带超时阻塞 = 最坏 100ms 后自己重跑一次 read，字节真到了立刻返回。
+            let dl = crate::time::now_ns().saturating_add(100_000_000);
+            return super::sys_time::sleep_until_deadline_restart(dl, true);
         }
         CapObject::Stdout | CapObject::Stderr => EBADF,
         CapObject::File(vfd) => {

@@ -1,24 +1,58 @@
-// src/core/prof.rs — 临时 syscall / 缺页采样器（单核满核归因用）。
+// src/core/prof.rs — 现场归因采样器（syscall 计数 / 耗时 / 调度 / 环形记录）。
 //
-// 目的：单核空闲时 CPU 被吃满，RIP 采样只能看到"内核在很多地方跑"，
-// 无法指名道姓。这里在 syscall 入口按 nr 计数、并记下最近一次调用者 pid，
-// 每 2 秒把 top 8 打到串口；缺页(top 3)同样统计。
+// 用途：满核、缺页风暴、控制台卡死这类"没有崩溃信息"的问题，靠这里把
+// 现场搬到串口。全部 hook 在 ENABLED=false 时是 inline 空操作，编译器整段
+// 消除，零开销。
 //
-// 诊断用完即删（或把 ENABLED 置 false 留作现场工具）。
-
-use core::sync::atomic::{AtomicU64, Ordering};
+// 注意：开启后每 2s 打一批统计、每 8s 打 48 条 syscall 环形记录、每 32s
+// 打一次进程/线程状态快照。串口是逐字节轮询的慢通道，长时间开启本身会
+// 拖慢整机（实测能把测试拖到超时）——只在定向取证时开。
 
 use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// 打开即采样（现场归因时置 true）。false 时所有 hook 都是 inline 空操作，
-/// 编译器整段消除，零开销。**注意：开启后每 2s 会向串口打上百行（含
-/// syscall 环形记录），串口是逐字节轮询的慢通道，长时间开启本身会拖慢整机
-/// 甚至造成测试超时——只在定向取证时开。**
 pub const ENABLED: bool = false;
 
+/// 分项开关：只留最小开销的一项，避免诊断本身改变时序把 bug 藏起来。
+/// 环形记录要每次 syscall 取锁+读时钟，开销最大；统计 dump 每 2s 打几十行
+/// 串口，也会显著放慢系统。定向取证时按需只开一项。
+const RING_ON: bool = false;
+const STATS_ON: bool = false;
+const PST_ON: bool = true;
+
+const MAXNR: usize = 512;
+
+static HITS: [AtomicU64; MAXNR] = [const { AtomicU64::new(0) }; MAXNR];
+static LAST_PID: [AtomicU64; MAXNR] = [const { AtomicU64::new(0) }; MAXNR];
+static PF_HITS: AtomicU64 = AtomicU64::new(0);
+static PF_PID: AtomicU64 = AtomicU64::new(0);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static DUMP_ID: AtomicU64 = AtomicU64::new(0);
+
+// tick 分段计时（ns）：0=driver_tick 段，1=定时器堆+扫描段，2=尾部。
+static TICK_T0: AtomicU64 = AtomicU64::new(0);
+static TICK_LAST: AtomicU64 = AtomicU64::new(0);
+static TICK_SUM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static TICK_MAX: AtomicU64 = AtomicU64::new(0);
+static TICK_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TICK_N: AtomicU64 = AtomicU64::new(0);
+
+// 单次 syscall 最长耗时（"少而超长"的调用：卷扫描/块 I/O）。
+static SLOW_MAX: AtomicU64 = AtomicU64::new(0);
+static SLOW_NR: AtomicU64 = AtomicU64::new(0);
+static SLOW_PID: AtomicU64 = AtomicU64::new(0);
+
+// 空闲 halt 次数 / 调度次数 / 最近一次调度的 pid。
+static IDLE_N: AtomicU64 = AtomicU64::new(0);
+static SCHED_N: AtomicU64 = AtomicU64::new(0);
+static SCHED_PID: AtomicU64 = AtomicU64::new(0);
+static SCHED_TID: AtomicU64 = AtomicU64::new(0);
+static LAST_NR: AtomicU64 = AtomicU64::new(0);
+static LAST_NR_PID: AtomicU64 = AtomicU64::new(0);
+
 // ---------------------------------------------------------------------
-// syscall 环形记录（卡死取证）：最近 256 次系统调用，带 pid/tid/nr/首参。
-// 卡死时（没人再调 syscall）环里就是"最后发生了什么"——比逐个假设快得多。
+// syscall 环形记录：最近 RING_LEN 次系统调用（pid/tid/nr/首参/时间）。
+// 卡死时没人再调 syscall，环里就是"最后发生了什么"。
 // ---------------------------------------------------------------------
 const RING_LEN: usize = 256;
 
@@ -53,7 +87,6 @@ fn ring_push(nr: u64, a0: u64) {
     g.1 = idx + 1;
 }
 
-/// 打印最近 `want` 条 syscall 记录（按时间顺序，附相对现在的毫秒数）。
 fn ring_dump(want: usize) {
     let (snap, total) = {
         let g = RING.lock();
@@ -64,15 +97,14 @@ fn ring_dump(want: usize) {
     if total == 0 {
         return;
     }
-    let n = want.min(if total < RING_LEN { total } else { RING_LEN });
+    let have = if total < RING_LEN { total } else { RING_LEN };
+    let n = want.min(have);
     let now = crate::time::now_ns();
     crate::idt::serial_hex_line("[RING] entries=", total as u64);
     for k in 0..n {
-        // 从最旧到最新
         let idx = (total + RING_LEN - n + k) % RING_LEN;
         let e = snap[idx];
-        let age_ms = now.saturating_sub(e.t_ns) / 1_000_000;
-        crate::idt::serial_hex_line("[RING] age_ms=", age_ms);
+        crate::idt::serial_hex_line("[RING] age_ms=", now.saturating_sub(e.t_ns) / 1_000_000);
         crate::idt::serial_hex_line("[RING]   pid=", e.pid as u64);
         crate::idt::serial_hex_line("[RING]   tid=", e.tid as u64);
         crate::idt::serial_hex_line("[RING]   nr=", e.nr as u64);
@@ -80,58 +112,36 @@ fn ring_dump(want: usize) {
     }
 }
 
-const MAXNR: usize = 512;
-
-static HITS: [AtomicU64; MAXNR] = [const { AtomicU64::new(0) }; MAXNR];
-static LAST_PID: [AtomicU64; MAXNR] = [const { AtomicU64::new(0) }; MAXNR];
-static PF_HITS: AtomicU64 = AtomicU64::new(0);
-static PF_PID: AtomicU64 = AtomicU64::new(0);
-static TICKS: AtomicU64 = AtomicU64::new(0);
-static DUMP_ID: AtomicU64 = AtomicU64::new(0);
-
-// tick 分段计时（ns）：0=driver_tick 段，1=定时器堆+扫描段，2=尾部。
-static TICK_T0: AtomicU64 = AtomicU64::new(0);
-static TICK_LAST: AtomicU64 = AtomicU64::new(0);
-static TICK_SUM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static TICK_MAX: AtomicU64 = AtomicU64::new(0);
-static TICK_TOTAL: AtomicU64 = AtomicU64::new(0);
-static TICK_N: AtomicU64 = AtomicU64::new(0);
-
-// 单次 syscall 最长耗时（诊断"少而超长"的调用：卷扫描/块 I/O）
-static SLOW_MAX: AtomicU64 = AtomicU64::new(0);
-static SLOW_NR: AtomicU64 = AtomicU64::new(0);
-static SLOW_PID: AtomicU64 = AtomicU64::new(0);
-
-// 空闲 halt 次数 / 调度次数：区分"中断风暴"与"有线程一直可运行"
-static IDLE_N: AtomicU64 = AtomicU64::new(0);
-static SCHED_N: AtomicU64 = AtomicU64::new(0);
-static SCHED_PID: AtomicU64 = AtomicU64::new(0);
-static SCHED_TID: AtomicU64 = AtomicU64::new(0);
-static LAST_NR: AtomicU64 = AtomicU64::new(0);
-static LAST_NR_PID: AtomicU64 = AtomicU64::new(0);
+// ---------------------------------------------------------------------
+// 入口 hook
+// ---------------------------------------------------------------------
 
 #[inline]
-pub fn idle_halt() {
-    if ENABLED {
-        IDLE_N.fetch_add(1, Ordering::Relaxed);
+pub fn syscall_hit(nr: u64) {
+    if !ENABLED {
+        return;
     }
+    let n = nr as usize;
+    if n >= MAXNR {
+        return;
+    }
+    HITS[n].fetch_add(1, Ordering::Relaxed);
+    LAST_PID[n].store(crate::sched::current_pid() as u64, Ordering::Relaxed);
 }
 
 #[inline]
-pub fn sched_enter() {
-    if ENABLED {
-        SCHED_N.fetch_add(1, Ordering::Relaxed);
-        // 廉价 percpu 读（不走进程表扫描）：1M/s 的频率下不能再用 current_pid()。
-        SCHED_PID.store(crate::percpu::current_pid() as u64, Ordering::Relaxed);
-        SCHED_TID.store(crate::percpu::current_tid() as u64, Ordering::Relaxed);
+pub fn syscall_ring(nr: u64, a0: u64) {
+    if !ENABLED {
+        return;
     }
+    ring_push(nr, a0);
 }
 
-pub fn syscall_enter(_nr: u64) -> u64 {
+pub fn syscall_enter(nr: u64) -> u64 {
     if !ENABLED {
         return 0;
     }
-    LAST_NR.store(_nr, Ordering::Relaxed);
+    LAST_NR.store(nr, Ordering::Relaxed);
     LAST_NR_PID.store(crate::percpu::current_pid() as u64, Ordering::Relaxed);
     crate::time::now_ns()
 }
@@ -148,6 +158,35 @@ pub fn syscall_exit(nr: u64, t0: u64) {
     }
 }
 
+#[inline]
+pub fn page_fault() {
+    if !ENABLED {
+        return;
+    }
+    PF_HITS.fetch_add(1, Ordering::Relaxed);
+    PF_PID.store(crate::sched::current_pid() as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn idle_halt() {
+    if ENABLED {
+        IDLE_N.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn sched_enter() {
+    if ENABLED {
+        SCHED_N.fetch_add(1, Ordering::Relaxed);
+        SCHED_PID.store(crate::percpu::current_pid() as u64, Ordering::Relaxed);
+        SCHED_TID.store(crate::percpu::current_tid() as u64, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------
+// tick 分段计时
+// ---------------------------------------------------------------------
+
 pub fn tick_begin() {
     if !ENABLED {
         return;
@@ -158,10 +197,7 @@ pub fn tick_begin() {
 }
 
 pub fn tick_mark(idx: usize) {
-    if !ENABLED {
-        return;
-    }
-    if idx >= 3 {
+    if !ENABLED || idx >= 3 {
         return;
     }
     let now = crate::time::now_ns();
@@ -174,8 +210,10 @@ pub fn tick_end() {
         return;
     }
     let now = crate::time::now_ns();
-    let tail = now.saturating_sub(TICK_LAST.load(Ordering::Relaxed));
-    TICK_SUM[2].fetch_add(tail, Ordering::Relaxed);
+    TICK_SUM[2].fetch_add(
+        now.saturating_sub(TICK_LAST.load(Ordering::Relaxed)),
+        Ordering::Relaxed,
+    );
     let total = now.saturating_sub(TICK_T0.load(Ordering::Relaxed));
     TICK_TOTAL.fetch_add(total, Ordering::Relaxed);
     TICK_N.fetch_add(1, Ordering::Relaxed);
@@ -184,50 +222,29 @@ pub fn tick_end() {
     }
 }
 
-#[inline]
-pub fn syscall_hit(nr: u64) {
-    if !ENABLED {
-        return;
-    }
-    let n = nr as usize;
-    if n >= MAXNR {
-        return;
-    }
-    HITS[n].fetch_add(1, Ordering::Relaxed);
-    LAST_PID[n].store(crate::sched::current_pid() as u64, Ordering::Relaxed);
-}
+// ---------------------------------------------------------------------
+// 周期 dump（tick 尾部，每 2s 一个窗口）
+// ---------------------------------------------------------------------
 
-/// 记录一次 syscall（环形取证）。与 syscall_hit 分开，避免热路径上多取锁；
-/// 诊断期两者都开，开销可接受。
-#[inline]
-pub fn syscall_ring(nr: u64, a0: u64) {
-    if !ENABLED {
-        return;
-    }
-    ring_push(nr, a0);
-}
-
-#[inline]
-pub fn page_fault() {
-    if !ENABLED {
-        return;
-    }
-    PF_HITS.fetch_add(1, Ordering::Relaxed);
-    PF_PID.store(crate::sched::current_pid() as u64, Ordering::Relaxed);
-}
-
-/// 10ms tick 尾部调用；每 200 tick（2s）打一次 top 榜并清零。
 pub fn tick() {
-    if !ENABLED {
+    if !ENABLED || (!STATS_ON && !PST_ON && !RING_ON) {
         return;
     }
     let t = TICKS.fetch_add(1, Ordering::Relaxed);
-    if t % 200 != 199 {
+    // PST 周期更长（32s）；统计/环形按 2s 窗口。
+    let want_pst = PST_ON && t % 3200 == 3199;
+    let want_stats = STATS_ON && t % 200 == 199;
+    let want_ring = RING_ON && STATS_ON && t % 800 == 799;
+    if !want_pst && !want_stats {
         return;
     }
     let id = DUMP_ID.fetch_add(1, Ordering::Relaxed);
+    if !want_stats {
+        // 只打 PST
+        pst_dump();
+        return;
+    }
     crate::idt::serial_hex_line("[PROF] window=", id);
-    // 找 top 8（每轮选最大值，简单且不占栈）
     let mut used = [false; MAXNR];
     for _ in 0..16 {
         let mut best = usize::MAX;
@@ -246,10 +263,9 @@ pub fn tick() {
             break;
         }
         used[best] = true;
-        let pid = LAST_PID[best].load(Ordering::Relaxed);
         crate::idt::serial_hex_line("[PROF] nr=", best as u64);
         crate::idt::serial_hex_line("[PROF]   cnt=", bestv);
-        crate::idt::serial_hex_line("[PROF]   pid=", pid);
+        crate::idt::serial_hex_line("[PROF]   pid=", LAST_PID[best].load(Ordering::Relaxed));
         HITS[best].store(0, Ordering::Relaxed);
     }
     let pf = PF_HITS.swap(0, Ordering::Relaxed);
@@ -257,7 +273,6 @@ pub fn tick() {
         crate::idt::serial_hex_line("[PROF] pf cnt=", pf);
         crate::idt::serial_hex_line("[PROF] pf pid=", PF_PID.load(Ordering::Relaxed));
     }
-    // tick 分段：总耗时/段0(driver_tick)/段1(定时器堆+扫描)/段2(尾部)/最大
     let n = TICK_N.swap(0, Ordering::Relaxed);
     let total = TICK_TOTAL.swap(0, Ordering::Relaxed);
     let d0 = TICK_SUM[0].swap(0, Ordering::Relaxed);
@@ -276,14 +291,57 @@ pub fn tick() {
     crate::idt::serial_hex_line("[PROF] sched_tid=", SCHED_TID.load(Ordering::Relaxed));
     crate::idt::serial_hex_line("[PROF] last_nr=", LAST_NR.load(Ordering::Relaxed));
     crate::idt::serial_hex_line("[PROF] last_nr_pid=", LAST_NR_PID.load(Ordering::Relaxed));
-    // 每 4 个窗口(8s)打一次 syscall 环形记录：卡死时这就是现场。
-    if id % 4 == 0 {
-        ring_dump(48);
-    }
+
     let slow = SLOW_MAX.swap(0, Ordering::Relaxed);
     if slow != 0 {
         crate::idt::serial_hex_line("[PROF] slow_ns=", slow);
         crate::idt::serial_hex_line("[PROF] slow_nr=", SLOW_NR.load(Ordering::Relaxed));
         crate::idt::serial_hex_line("[PROF] slow_pid=", SLOW_PID.load(Ordering::Relaxed));
     }
+
+    // 每 16 个窗口(32s)打一次进程/线程状态快照：卡死时直接看出目标线程是
+    // Blocked(哪种 wait kind / 还有没有定时器) 还是 Runnable 没被调度。
+    if id % 16 == 0 {
+        pst_dump();
+    }
+
+    // 每 4 个窗口(8s)打一次 syscall 环形记录。
+    if RING_ON && id % 4 == 0 {
+        ring_dump(48);
+    }
+}
+
+/// 进程/线程状态快照：卡死时直接看出目标线程是 Blocked(哪种 wait kind /
+/// 还有没有定时器) 还是 Runnable 没被调度。
+fn pst_dump() {
+    let now = crate::time::now_ns();
+    // I/O 门持有者：gate 卡死取证的关键——"谁拿着门不放"。
+    let owners = crate::blkcache::io_gate_owners();
+    for (i, o) in owners.iter().enumerate() {
+        if *o != 0 {
+            crate::idt::serial_hex_line("[GATE] slot=", i as u64);
+            crate::idt::serial_hex_line("[GATE]  owner=", *o);
+        }
+    }
+    crate::process::try_with_table(|procs| {
+        for p in procs.iter() {
+            if matches!(p.state, crate::process::ProcState::Free) {
+                continue;
+            }
+            for th in p.threads.iter() {
+                if matches!(th.state, crate::process::ThreadState::Free) {
+                    continue;
+                }
+                crate::idt::serial_hex_line("[PST] pid=", p.pid as u64);
+                crate::idt::serial_hex_line("[PST]  tid=", th.tid as u64);
+                crate::idt::serial_hex_line("[PST]  st=", th.state as u64);
+                crate::idt::serial_hex_line("[PST]  kind=", th.ipc_wait_kind as u64);
+                crate::idt::serial_hex_line("[PST]  wait_id=", th.ipc_wait_id as u64);
+                crate::idt::serial_hex_line(
+                    "[PST]  sleep_left_ms=",
+                    th.sleep_until.saturating_sub(now) / 1_000_000,
+                );
+            }
+        }
+    });
 }

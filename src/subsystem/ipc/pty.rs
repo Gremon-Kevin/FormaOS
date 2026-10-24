@@ -329,7 +329,10 @@ pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     if !used {
         return Err(PtyError::BadIndex);
     }
-    ipc_port::port_stream_write(pid, data).map_err(write_error)
+    let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
+    // pty 通配唤醒：端口 id 随槽位重开而变，按 id 精确唤醒会打空。
+    ipc_port::wake_all_port_waiters();
+    r
 }
 pub fn pty_read_slave(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     let (used, pid) = {
@@ -355,7 +358,10 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     if !used {
         return Err(PtyError::BadIndex);
     }
-    ipc_port::port_stream_write(pid, data).map_err(write_error)
+    let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
+    // 同理：tty 的 master 读端(id 也可能变)一并通配唤醒。
+    ipc_port::wake_all_port_waiters();
+    r
 }
 
 // --- TIOCSPTLCK / TIOCGPTN ioctl 处理 ---

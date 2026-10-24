@@ -253,6 +253,15 @@ fn io_gate(vol: usize) -> IoGuard {
     IoGuard { slot }
 }
 
+/// 取证：全部 I/O 门的持有者（pid<<32|tid，0 = 空闲）。
+pub fn io_gate_owners() -> [u64; IO_GATE_SLOTS] {
+    let mut out = [0u64; IO_GATE_SLOTS];
+    for i in 0..IO_GATE_SLOTS {
+        out[i] = IO_GATES[i].owner();
+    }
+    out
+}
+
 fn slot_of(vol: usize, number: u64) -> usize {
     (vol as u64)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)

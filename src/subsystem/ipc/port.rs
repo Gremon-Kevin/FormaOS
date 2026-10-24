@@ -764,9 +764,25 @@ pub fn port_accept(listen_id: u32) -> Option<u32> {
 }
 
 fn wake_port_waiters(id: u32) {
+    wake_port_waiters_impl(Some(id));
+}
+
+/// pty 专用：唤醒**所有** kind=2 阻塞者（不看 wait_id）。
+///
+/// pty 的端口 id 会随槽位重开（login 重启/卸载重挂）变化，按 id 精确唤醒
+/// 在 id 变化后会打空——线程永久 Blocked（现场：shell st=Blocked kind=2
+/// wait_id=6，此后 300s 零系统调用、提示符不回）。多醒一次是安全的：读端
+/// 醒来都会重查 "pty 是否有字节可读"，没有就继续睡。
+pub fn wake_all_port_waiters() {
+    wake_port_waiters_impl(None);
+}
+
+fn wake_port_waiters_impl(id: Option<u32>) {
     use crate::process::{ProcState, ThreadState};
     let now = crate::time::ticks();
-    crate::flight::trace(5, id as u64);
+    if let Some(x) = id {
+        crate::flight::trace(5, x as u64);
+    }
     let me = crate::percpu::cpu_id();
     let mut local_wake = false;
     let mut procs = crate::process::table_locked();
@@ -782,9 +798,13 @@ fn wake_port_waiters(id: u32) {
             // 本端口（tty 用 poll(master,10ms) 排空 shell 输出），提前唤醒
             // 后没就绪会继续睡到原 deadline，语义不变。
             let poll_any = (t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4) && t.ipc_wait_id == 0;
+            let id_match = match id {
+                Some(x) => t.ipc_wait_id == x,
+                None => true, // pty 通配：槽位重开后 id 不可信
+            };
             if t.state == ThreadState::Blocked
                 && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4)
-                && (t.ipc_wait_id == id || poll_any)
+                && (id_match || poll_any)
             {
                 // IPC 优先级提升：短等待给更高 boost。
                 // dt < 1 tick (<10ms): boost=16; 1-4 tick (10-50ms): boost=8; >50ms: 0。
