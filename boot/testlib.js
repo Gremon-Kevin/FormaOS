@@ -95,10 +95,19 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
   const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
     ? promptCount(previous)
     : 0;
+  // 串口增量兜底:串口缓冲是 append-only,提示符计数只增不减,不受滚屏/
+  // 后台作业把旧提示符行顶掉的影响（`[1] 20` 之后 VGA 行数常常不增,
+  // 曾让 shfeat/bootprobe 稳定假超时）。
+  const previousSerialPrompts = previous && typeof previous.serial === 'string'
+    ? serialPromptCount(previous.serial)
+    : -1;
   while (Date.now() < deadline) {
     const screen = await vm.vga();
     vm._lastVga = screen;
     if (promptCount(screen) > previousPrompts) return screen;
+    if (previousSerialPrompts >= 0 && serialPromptCount(vm.serial()) > previousSerialPrompts) {
+      return screen;
+    }
     // 滚屏时旧提示符被滚走、新提示符顶上来,总数不增(恒为 1)。
     // 兜底:屏幕变了 + 最后一条非空行是提示符。回显期间最后一行是
     // "root@...# hello" 这种以命令文本结尾的形式,不会误触发。

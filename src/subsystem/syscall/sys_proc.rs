@@ -1902,7 +1902,11 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     // （变成 Runnable 并入队），yield_current 也会因为"不是 Running"而
     // 不重复降级，直接走一次调度 —— 自切换防护会把我们捞回来重试。
     let _ = parked;
-    block_and_restart_syscall()
+    // 兜底定时器（20ms）：唤醒若因任何竞态丢失，最多 20ms 后自己重放一次，
+    // 绝不把 shell 永久挂在 waitpid 上（"子进程跑完、提示符再也不出"就是
+    // 这个症状；sudo2/bootprobe 在连跑压力下偶发）。
+    let dl = crate::time::now_ns().saturating_add(20_000_000);
+    super::sys_time::sleep_until_deadline_restart(dl, true)
 }
 
 pub(super) fn sys_getprocs(buf_ptr: u64, max_count: u32) -> i32 {

@@ -665,10 +665,9 @@ pub(super) fn sys_select(
             drop(procs);
             return block_and_restart_syscall();
         }
-        // 有超时但未到期：开中断自旋会烧掉整个核（且单核下把整机饿死）。
-        // select 目前无调用方，但这是同款地雷：改成真正让出——yield_current
-        // 现场切到下一个就绪线程（队列空则 hlt 等中断），返回后重新扫描。
-        // 截止点用本栈帧里的 start，跨 yield 保持，超时语义不变。
-        crate::sched::yield_current();
+        // 有超时但未到期：开中断自旋会烧掉整个核（单核下把整机饿死）。
+        // select 目前无调用方，这里保持"置 resched + 让 trap 出口接手"的
+        // 保守做法：裸 spin 换成 schedule()（只置标志），不做现场切换。
+        crate::sched::schedule();
     }
 }

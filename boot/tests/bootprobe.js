@@ -4,10 +4,11 @@ const { Vm, sleep } = require('../testlib');
 const fs = require('fs');
 
 function rec(vm, tag) {
-  return vm.vga().then(g => {
-    const lines = g.text.split('\n').filter(l => l.trim()).slice(-22).join('\n');
-    fs.appendFileSync('D:/formasrc/boot/_probe_results.log', '--- ' + tag + ' ---\n' + lines + '\n');
-  });
+  // 取串口尾部而不是 vm.vga()：vga() 每次要 pmemsave 8MB framebuffer，
+  // 连续 12 次会把 QMP/send-key 管线拖垮，后续 vm.line 假超时（本用例曾
+  // 稳定在 200s 处超时）。串口是 append-only 的权威文本，且零成本。
+  const lines = vm.serial().split('\n').filter(l => l.trim()).slice(-22).join('\n');
+  fs.appendFileSync('D:/formasrc/boot/_probe_results.log', '--- ' + tag + ' ---\n' + lines + '\n');
 }
 
 module.exports = {

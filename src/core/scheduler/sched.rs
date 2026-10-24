@@ -648,34 +648,46 @@ pub fn tick() {
             None => break,
         }
     }
-    // [诊断] 睡眠超时未唤醒探测:Blocked 且 sleep_until 已过期 >50ms 的
-    // 线程说明定时器唤醒丢失(丢失唤醒竞态)。每 64 tick 节流打点,
-    // code 35 arg=(pid<<32)|tid,冻结现场抓飞行环即可锁定受害者。
+    // 丢失唤醒自愈:Blocked 且 sleep_until 已过期 >50ms 的线程,说明定时器
+    // 唤醒丢了(堆竞态/入队丢失)。只打点(原实现)等于看着它永久睡死——
+    // 现场就是"控制台停止回显、shell 再也不出提示符"。
+    // 这里直接**强制唤醒**:置 Runnable + 重新入队,该线程的阻塞 syscall
+    // 会重放/recheck,反复睡是幂等的。每 16 tick(160ms)扫一次表,代价可接受。
     {
         static mut OVERDUE_DIV: u32 = 0;
         unsafe {
             OVERDUE_DIV = OVERDUE_DIV.wrapping_add(1);
         }
-        if unsafe { OVERDUE_DIV } % 64 == 0 {
+        if unsafe { OVERDUE_DIV } % 16 == 0 {
             let now_ns = crate::time::now_ns();
-            // 纯诊断:表锁被占用就跳过本轮打点(IRQ 内不许阻塞)。
+            let mut victims: [(u32, u32); 8] = [(0, 0); 8];
+            let mut n = 0usize;
+            // IRQ 内不阻塞:表锁被占就留给下一轮。
             if process::try_with_table(|procs| {
                 for p in procs.iter_mut() {
+                    if matches!(p.state, process::ProcState::Free | process::ProcState::Zombie) {
+                        continue;
+                    }
                     for t in p.threads.iter_mut() {
                         if t.state == ThreadState::Blocked
                             && t.sleep_until != 0
                             && now_ns > t.sleep_until + 50_000_000
                         {
-                            crate::flight::trace(
-                                35,
-                                ((p.pid as u64) << 32) | t.tid as u64,
-                            );
+                            crate::flight::trace(35, ((p.pid as u64) << 32) | t.tid as u64);
+                            if n < victims.len() {
+                                victims[n] = (p.pid, t.tid);
+                                n += 1;
+                            }
                         }
                     }
                 }
             })
-            .is_none()
+            .is_some()
             {
+                for (pid, tid) in victims.iter().take(n) {
+                    // 表外唤醒:wake_thread 自带"只唤醒 Blocked+入队+IPI"。
+                    crate::sched::wake_thread(*pid, *tid);
+                }
             }
         }
     }
@@ -1261,16 +1273,12 @@ pub fn block_current_ticks(dl: u64) {
     let deadline_ns = crate::time::deadline_ns_from_ticks(dl);
     let cur_pid = current_pid();
     let cur_tid = current_tid();
-    let mut exit_state = false;
     {
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                exit_state = matches!(t.state, ThreadState::Exited);
-                if !exit_state {
-                    t.sleep_until = deadline_ns;
-                    t.state = ThreadState::Blocked;
-                }
+                t.sleep_until = deadline_ns;
+                t.state = ThreadState::Blocked;
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
                 crate::timer::add(deadline_ns, cur_pid, cur_tid);
             }
@@ -1283,21 +1291,10 @@ pub fn block_current_ticks(dl: u64) {
     // 既没有兜底唤醒也没有 tick drain,USB MSC 阻塞读曾因此死等 10s
     // 超时(事件就躺在事件环里没人消费)。
     arm_timer_deadline_ns(deadline_ns);
-    // 必须 yield_current(立即切走),不能用 schedule():后者只置
-    // need_resched、真正切换要等 trap 出口,而本函数的调用方(BlockGate /
-    // 卷探测 / USB MSC 等待)都在 syscall 里**循环重试**——schedule() 会让
-    // 它们变成"每秒上百万次 schedule 的空转",门一有竞争就吃满一个核。
-    // yield_current 内部选下一个就绪线程并现场切换,队列空则 hlt 等中断。
-    //
-    // 例外:线程已 Exited(进程退出路径里的 free_fds→close→写缓存 flush
-    // 可能撞 io 门)不得 park——唤醒方只认 Blocked,wake_one 对 Exited 线程
-    // 直接跳过,切走就再也回不来,子进程退不完、父进程 wait4 永远挂住。
-    // 退出路径退化成置标志(紧随其后的 trap 出口/上下文切换会接手)。
-    if exit_state {
-        schedule();
-    } else {
-        yield_current();
-    }
+    // 只置 need_resched:真正的切换在 trap 出口/下一个调度点。**不要**换成
+    // yield_current——它会在任意调用点现场切走(BlockGate 的调用链里可能
+    // 仍持有文件系统/块层内部状态),实测在 boot/login 阶段触发内核 GP。
+    schedule();
 }
 
 /// tickless:把 LAPIC one-shot 重臂到 ns 死线(阻塞注册定时器后调用,
