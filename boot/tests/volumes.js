@@ -4,12 +4,14 @@
 // `s.includes(needle)`，而启动日志里就有 "usb disk1 attached"，于是
 // "disk1 已挂载"永远为真、bootstrap 被跳过，后续全部级联失败。
 // 另外 mkfs 打印的是小写 "fat32"，原断言写 "FAT32" 永不命中。
-const { Vm, noCrash, sleep } = require('../testlib');
+const { Vm, noCrash, sleep, ensureVolumeFixtures } = require('../testlib');
 
 module.exports = {
   name: 'volumes',
   desc: '/Volumes 自动挂载+卷读写+mv 改名+卸载重挂+FAT32',
   async run() {
+    // 数据盘 fixture 必须在 new Vm() 之前就位（testlib 只在文件存在时挂盘）。
+    ensureVolumeFixtures();
     const vm = new Vm();
     await vm.start();
 

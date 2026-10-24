@@ -242,18 +242,10 @@ class Vm {
       fs.truncateSync(d2, 0);
       fs.truncateSync(d2, 256 * 1024 * 1024);
     }
-    // 数据盘 fixture（两者都被 .gitignore，fresh checkout 里不存在；此前
-    // volumes 用例因此把 USB ESP 当成 /Volumes/disk1，写盘被 MSC 拒绝后
-    // 级联挂死 200 秒）。这里按需创建稀疏零盘：data.img 由用例首次运行
-    // 时在 guest 内 mkfs，data2.img 留给 mkfs 用例自己格式化。
-    const d1 = path.join(__dirname, 'data.img');
-    for (const [p, size] of [[d1, 64 * 1024 * 1024], [d2, 256 * 1024 * 1024]]) {
-      if (!fs.existsSync(p)) {
-        const fd = fs.openSync(p, 'w');
-        fs.ftruncateSync(fd, size);
-        fs.closeSync(fd);
-      }
-    }
+    // 数据盘 fixture 由需要它们的用例（volumes）在 new Vm() 之前显式创建，
+    // 见 ensureVolumeFixtures()。不能在这里无条件创建：那会让**所有**用例
+    // 都多挂两块盘，启动/调度时序整体偏移（shfeat 的后台作业提示符判定
+    // 因此从稳定通过变成 200 秒超时）。
     const args = [
       '-machine', 'q35',
       // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
@@ -532,8 +524,24 @@ function noCrash(vm) {
   assert(!vm.exited(), 'QEMU 已复位/退出（疑似三重错误）');
 }
 
+/// 创建 /Volumes 用例需要的数据盘 fixture（两者都被 .gitignore，fresh
+/// checkout 里不存在）。必须在 `new Vm()` 之前调用——testlib 只在文件存在
+/// 时才把盘挂上。data.img 只给文件系统头留着（由用例首次在 guest 内 mkfs），
+/// data2.img 是"未格式化空盘"。
+function ensureVolumeFixtures() {
+  const d1 = path.join(__dirname, 'data.img');
+  const d2f = path.join(__dirname, 'data2.img');
+  for (const [p, size] of [[d1, 64 * 1024 * 1024], [d2f, 256 * 1024 * 1024]]) {
+    if (!fs.existsSync(p)) {
+      const fd = fs.openSync(p, 'w');
+      fs.ftruncateSync(fd, size);
+      fs.closeSync(fd);
+    }
+  }
+}
+
 module.exports = {
   Vm, sleep, waitScreen, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
-  ROOT, QEMU,
+  ensureVolumeFixtures, ROOT, QEMU,
 };
