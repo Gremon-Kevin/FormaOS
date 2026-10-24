@@ -192,6 +192,34 @@ fn echo_bytes(op: libtty::EchoOp, out: &mut [u8]) -> usize {
     }
 }
 
+/// 把整行写满 pty 主端。
+///
+/// pty 背后是端口流缓冲：环满时 `write` 会**短写**（只吃一部分），此前
+/// tty 用 `let _ = write(...)` 忽略返回值 → 整行或行尾丢失，shell 永远
+/// 收不到那条命令（现场：命令已回显但从不执行、提示符再也不回，
+/// shfeat 的 `echo done-marker` 稳定踩到）。
+fn write_line_all(fd: i32, data: &[u8]) {
+    let mut off = 0usize;
+    let mut waits = 0usize;
+    while off < data.len() && waits < 4000 {
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[off..].as_ptr() as *const libc::c_void,
+                data.len() - off,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+        } else {
+            // EAGAIN / 0：读端还没消费，让出 1ms 再试（上限 ~4s 后放弃，
+            // 避免真的卡死在这里）。
+            waits += 1;
+            nsleep(1);
+        }
+    }
+}
+
 fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
@@ -353,7 +381,7 @@ fn main() {
                             let mut line = [0u8; libtty::LINE_MAX + 1];
                             line[..st.len].copy_from_slice(&st.buf[..st.len]);
                             line[st.len] = b'\n';
-                            let _ = unsafe { libc::write(mfd as i32, line[..st.len + 1].as_ptr() as *const libc::c_void, st.len + 1) };
+                            write_line_all(mfd as i32, &line[..st.len + 1]);
                             st.clear();
                         }
                         libtty::LineEvent::Signal(c) => {
@@ -411,7 +439,7 @@ fn main() {
                     let mut line = [0u8; libtty::LINE_MAX + 1];
                     line[..st.len].copy_from_slice(&st.buf[..st.len]);
                     line[st.len] = b'\n';
-                    let _ = unsafe { libc::write(mfd as i32, line[..st.len + 1].as_ptr() as *const libc::c_void, st.len + 1) };
+                    write_line_all(mfd as i32, &line[..st.len + 1]);
                     st.clear();
                 }
                 libtty::LineEvent::Signal(c) => {

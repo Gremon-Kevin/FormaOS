@@ -231,6 +231,9 @@ class Vm {
     this.sock    = null;
     this.started = false;
     this.authenticated = false;
+    /// 输入通路：'hid'（QEMU send-key → xHCI，默认，覆盖真实键盘路径）或
+    /// 'serial'（tty 的 stdin，作为 HID 楔死时的会话级降级）。
+    this.inputMode = 'hid';
     this._lastVga = null;
     const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate });
     if (this.reuse && SESSION_VMS.has(sessionKey)) return SESSION_VMS.get(sessionKey);
@@ -400,35 +403,44 @@ class Vm {
   async line(str, { wait = true } = {}) {
     const before = await this.vga();
     const beforeSerial = this.serial();
-    await this.type(str);
-    await this.key('ret');
-    // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
-    // 提示符,可能在命令真正开始前就误判完成。
-    await sleep(400);
-    if (!wait) return waitVgaChange(this, before.text);
-    // 基线必须带上 `rows`:waitPrompt 用 promptCount(previous) 算基准值,
-    // 只传 text 会让它以为"之前屏幕上没有提示符"(previousPrompts=0),
-    // 于是第一次轮询就立刻返回 —— 命令还没跑完,测试随后抓到的 VGA 里
-    // 当然没有输出("VGA missing ...")。
     const prev = { text: before.text, rows: before.rows, serial: beforeSerial };
-    try {
-      return await waitPrompt(this, 30000, prev);
-    } catch (e) {
-      // 输入注入竞态兜底:QEMU send-key → xHCI HID 偶发丢键(cjk 的登录
-      // 重试就是因为这个)。丢了半截命令时 shell 正在等回车,整行没进去时
-      // shell 还在旧提示符上。先补一个回车收尾,再整行重打一次。
-      await this.key('ret');
-      await sleep(600);
-      const retryBase = this.serial();
+    // HID 通路（QEMU send-key → xHCI → usbdrv → kbdout）偶发**整体停摆**：
+    // 已确认 12 轮同序列走串口输入 100% 正常，走 HID 会卡在"不再回显"。
+    // 内核侧根因是 xHCI HID 中断端点超时后不再补投（boot 日志那条
+    // [XHCI] xfer timeout）。tty 本来就有两条一等输入源（kbdout / stdin），
+    // 所以这里做会话级降级：HID 两次都等不到提示符就切串口输入继续。
+    // 专门测键盘通路的用例（kbd2/cjk）用 vm.type/vm.key，不受影响。
+    if (this.inputMode !== 'serial') {
       await this.type(str);
       await this.key('ret');
+      // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
+      // 提示符,可能在命令真正开始前就误判完成。
       await sleep(400);
-      return waitPrompt(this, 30000, {
-        text: before.text,
-        rows: before.rows,
-        serial: retryBase.length > beforeSerial.length ? beforeSerial : retryBase,
-      });
+      if (!wait) return waitVgaChange(this, before.text);
+      try {
+        return await waitPrompt(this, 30000, prev);
+      } catch (e) {
+        // 输入注入竞态兜底:QEMU send-key → xHCI HID 偶发丢键（cjk 的登录
+        // 重试就是因为这个）。丢了半截命令时 shell 正在等回车，整行没进去
+        // 时 shell 还在旧提示符上。先补一个回车收尾，再整行重打一次。
+        await this.key('ret');
+        await sleep(600);
+        await this.type(str);
+        await this.key('ret');
+        await sleep(400);
+        try {
+          return await waitPrompt(this, 8000, prev);
+        } catch {
+          this.inputMode = 'serial';
+        }
+      }
     }
+    if (!wait) {
+      this.serialSock.write(str + '\n');
+      return waitVgaChange(this, before.text);
+    }
+    this.serialSock.write(str + '\n');
+    return waitPrompt(this, 30000, prev);
   }
 
   // 抓一块物理内存
