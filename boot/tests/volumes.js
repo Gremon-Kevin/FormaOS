@@ -13,7 +13,7 @@ module.exports = {
     // 数据盘 fixture 必须在 new Vm() 之前重置就位（testlib 只在文件存在时
     // 挂盘；每轮重置保证卷名从 disk1 开始，不受上一轮改名影响）。
     ensureVolumeFixtures();
-    const vm = new Vm();
+    const vm = new Vm({ dataDisks: true });
     await vm.start();
 
     // 发一条命令。短命令用 vm.line 的提示符等待（命令真的跑完才返回）；

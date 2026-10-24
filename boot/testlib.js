@@ -241,6 +241,10 @@ class Vm {
     this.smp     = opts.smp || defaultSmp();
     this.mem     = opts.mem || process.env.FORMA_QEMU_MEM || '256M';
     this.extra   = opts.extra || [];
+    /// 是否挂数据盘 fixture（data.img / data2.img）。**只有 volumes 用例需要**：
+    /// 这两个文件一旦存在，旧逻辑会让所有用例的 VM 都多挂两块盘，启动与块 IO
+    /// 时序整体偏移（shfeat 等交互用例因此从稳定通过变成偶发 350s 超时）。
+    this.dataDisks = opts.dataDisks === true;
     this.authenticate = opts.authenticate !== false;
     this.reuse = opts.reuse !== false;
     this.port    = PORT_SEQ++;
@@ -295,13 +299,13 @@ class Vm {
       '-device', 'ich9-ahci,id=ahci',
       '-drive', `id=root,file=${this.disk},format=raw,if=none`,
       '-device', 'ide-hd,drive=root,bus=ahci.0',
-      // P1 数据盘:/Volumes 自动挂载验收用(存在才挂,ahci.1 端口)。
-      ...(fs.existsSync(path.join(__dirname, 'data.img'))
+      // P1 数据盘:/Volumes 自动挂载验收用(仅 volumes 用例显式要求时挂)。
+      ...(this.dataDisks && fs.existsSync(path.join(__dirname, 'data.img'))
           ? ['-drive', `id=data,file=${path.join(__dirname, 'data.img').replace(/\\/g, '/')},format=raw,if=none`,
              '-device', 'ide-hd,drive=data,bus=ahci.1']
           : []),
-      // P2 FAT 测试盘:未格式化空盘(存在才挂,ahci.2 端口;guest 内 mkfs)。
-      ...(fs.existsSync(path.join(__dirname, 'data2.img'))
+      // P2 FAT 测试盘:未格式化空盘(仅 volumes 用例显式要求时挂)。
+      ...(this.dataDisks && fs.existsSync(path.join(__dirname, 'data2.img'))
           ? ['-drive', `id=data2,file=${path.join(__dirname, 'data2.img').replace(/\\/g, '/')},format=raw,if=none`,
              '-device', 'ide-hd,drive=data2,bus=ahci.2']
           : []),

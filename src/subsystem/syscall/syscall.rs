@@ -705,6 +705,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     // Keep the dispatcher number in the ABI's native register width. The
     // canonical table remains u32, and comparisons below widen those values.
     crate::prof::syscall_hit(nr);
+    crate::prof::syscall_ring(nr, a);
 
     if nr == abi::SYS_MMAP as u64 {
         return sys_mmap(a, b, c as u32, d as u32, e, f) as u64;

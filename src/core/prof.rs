@@ -8,9 +8,77 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// 打开即采样（诊断期 true）。置 false 后所有 hook 都是 inline 空操作，
-/// 编译器整段消除，零开销——需要现场归因时改回 true 重编即可。
+use crate::sync::SpinLock;
+
+/// 打开即采样（现场归因时置 true）。false 时所有 hook 都是 inline 空操作，
+/// 编译器整段消除，零开销。**注意：开启后每 2s 会向串口打上百行（含
+/// syscall 环形记录），串口是逐字节轮询的慢通道，长时间开启本身会拖慢整机
+/// 甚至造成测试超时——只在定向取证时开。**
 pub const ENABLED: bool = false;
+
+// ---------------------------------------------------------------------
+// syscall 环形记录（卡死取证）：最近 256 次系统调用，带 pid/tid/nr/首参。
+// 卡死时（没人再调 syscall）环里就是"最后发生了什么"——比逐个假设快得多。
+// ---------------------------------------------------------------------
+const RING_LEN: usize = 256;
+
+#[derive(Clone, Copy)]
+struct RingEnt {
+    pid: u32,
+    tid: u32,
+    nr: u32,
+    a0: u64,
+    t_ns: u64,
+}
+
+impl RingEnt {
+    const fn zero() -> Self {
+        RingEnt { pid: 0, tid: 0, nr: 0, a0: 0, t_ns: 0 }
+    }
+}
+
+static RING: SpinLock<([RingEnt; RING_LEN], usize)> =
+    SpinLock::new(([RingEnt::zero(); RING_LEN], 0));
+
+fn ring_push(nr: u64, a0: u64) {
+    let mut g = RING.lock();
+    let idx = g.1 % RING_LEN;
+    g.0[idx] = RingEnt {
+        pid: crate::percpu::current_pid(),
+        tid: crate::percpu::current_tid(),
+        nr: (nr & 0xffff_ffff) as u32,
+        a0,
+        t_ns: crate::time::now_ns(),
+    };
+    g.1 = idx + 1;
+}
+
+/// 打印最近 `want` 条 syscall 记录（按时间顺序，附相对现在的毫秒数）。
+fn ring_dump(want: usize) {
+    let (snap, total) = {
+        let g = RING.lock();
+        let mut snap = [RingEnt::zero(); RING_LEN];
+        snap.copy_from_slice(&g.0);
+        (snap, g.1)
+    };
+    if total == 0 {
+        return;
+    }
+    let n = want.min(if total < RING_LEN { total } else { RING_LEN });
+    let now = crate::time::now_ns();
+    crate::idt::serial_hex_line("[RING] entries=", total as u64);
+    for k in 0..n {
+        // 从最旧到最新
+        let idx = (total + RING_LEN - n + k) % RING_LEN;
+        let e = snap[idx];
+        let age_ms = now.saturating_sub(e.t_ns) / 1_000_000;
+        crate::idt::serial_hex_line("[RING] age_ms=", age_ms);
+        crate::idt::serial_hex_line("[RING]   pid=", e.pid as u64);
+        crate::idt::serial_hex_line("[RING]   tid=", e.tid as u64);
+        crate::idt::serial_hex_line("[RING]   nr=", e.nr as u64);
+        crate::idt::serial_hex_line("[RING]   a0=", e.a0);
+    }
+}
 
 const MAXNR: usize = 512;
 
@@ -129,6 +197,16 @@ pub fn syscall_hit(nr: u64) {
     LAST_PID[n].store(crate::sched::current_pid() as u64, Ordering::Relaxed);
 }
 
+/// 记录一次 syscall（环形取证）。与 syscall_hit 分开，避免热路径上多取锁；
+/// 诊断期两者都开，开销可接受。
+#[inline]
+pub fn syscall_ring(nr: u64, a0: u64) {
+    if !ENABLED {
+        return;
+    }
+    ring_push(nr, a0);
+}
+
 #[inline]
 pub fn page_fault() {
     if !ENABLED {
@@ -198,6 +276,10 @@ pub fn tick() {
     crate::idt::serial_hex_line("[PROF] sched_tid=", SCHED_TID.load(Ordering::Relaxed));
     crate::idt::serial_hex_line("[PROF] last_nr=", LAST_NR.load(Ordering::Relaxed));
     crate::idt::serial_hex_line("[PROF] last_nr_pid=", LAST_NR_PID.load(Ordering::Relaxed));
+    // 每 4 个窗口(8s)打一次 syscall 环形记录：卡死时这就是现场。
+    if id % 4 == 0 {
+        ring_dump(48);
+    }
     let slow = SLOW_MAX.swap(0, Ordering::Relaxed);
     if slow != 0 {
         crate::idt::serial_hex_line("[PROF] slow_ns=", slow);
