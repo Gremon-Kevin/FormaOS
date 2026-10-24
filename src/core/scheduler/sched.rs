@@ -233,6 +233,37 @@ pub(crate) fn rq_enqueue_on(cpu: u32, pid: u32, tid: u32, prio: u8, vruntime: u6
     with_rq(cpu, |q| q.enqueue(pid, tid, prio, vruntime));
 }
 
+/// 取证：打印每核就绪队列（band → 条目 pid/tid）与计数。
+/// 用来区分"线程丢出队列"与"在队列里但没被选中"。
+pub fn rq_dump() {
+    for cpu in 0..RUNQ_CPUS {
+        let (mask, count, vals) = with_rq(cpu as u32, |q| {
+            let mut v: [(u32, u32, usize); 8] = [(0, 0, 0); 8];
+            let mut n = 0usize;
+            for b in 0..RUNQ_BANDS {
+                for it in q.buckets[b].iter() {
+                    if n < 8 {
+                        v[n] = (it.pid, it.tid, b);
+                        n += 1;
+                    }
+                }
+            }
+            (q.mask, q.count, (v, n))
+        });
+        if count == 0 {
+            continue;
+        }
+        crate::idt::serial_hex_line("[RQ] cpu=", cpu as u64);
+        crate::idt::serial_hex_line("[RQ]  count=", count as u64);
+        crate::idt::serial_hex_line("[RQ]  mask=", mask);
+        for (pid, tid, b) in vals.0.iter().take(vals.1) {
+            crate::idt::serial_hex_line("[RQ]   band=", *b as u64);
+            crate::idt::serial_hex_line("[RQ]    pid=", *pid as u64);
+            crate::idt::serial_hex_line("[RQ]    tid=", *tid as u64);
+        }
+    }
+}
+
 /// Enqueue with explicit deadline (for SCHED_DEADLINE threads).
 /// Caller must already hold the process table lock (to read deadline safely).
 pub(crate) fn rq_enqueue_dl(pid: u32, tid: u32, prio: u8, vruntime: u64, deadline: u64) {

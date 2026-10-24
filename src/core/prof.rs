@@ -315,6 +315,8 @@ pub fn tick() {
 /// 还有没有定时器) 还是 Runnable 没被调度。
 fn pst_dump() {
     let now = crate::time::now_ns();
+    // 就绪队列内容：区分"线程丢出队列"与"在队列里但没被选中"。
+    crate::sched::rq_dump();
     // I/O 门持有者：gate 卡死取证的关键——"谁拿着门不放"。
     let owners = crate::blkcache::io_gate_owners();
     for (i, o) in owners.iter().enumerate() {
