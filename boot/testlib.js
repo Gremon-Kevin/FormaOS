@@ -524,19 +524,21 @@ function noCrash(vm) {
   assert(!vm.exited(), 'QEMU 已复位/退出（疑似三重错误）');
 }
 
-/// 创建 /Volumes 用例需要的数据盘 fixture（两者都被 .gitignore，fresh
-/// checkout 里不存在）。必须在 `new Vm()` 之前调用——testlib 只在文件存在
-/// 时才把盘挂上。data.img 只给文件系统头留着（由用例首次在 guest 内 mkfs），
-/// data2.img 是"未格式化空盘"。
+/// 重置 /Volumes 用例的数据盘 fixture（两者都被 .gitignore）：
+/// data.img 清成 64MB 空盘（用例内首次 mkfs，卷名从 disk1 开始），
+/// data2.img 清成 256MB 空盘（用例内 mkfs fat32）。必须在 `new Vm()` 之前
+/// 调用——testlib 只在文件存在时才把盘挂上。
+///
+/// 必须**每轮重置**：上一轮改名会把卷名持久化进卷自身，留下 "data"，
+/// 下一轮自动挂成 /Volumes/data，而用例按 disk1 判断 → 去格式化一个
+/// 已挂载的卷 → 挂死（实测 240s 超时）。
 function ensureVolumeFixtures() {
   const d1 = path.join(__dirname, 'data.img');
   const d2f = path.join(__dirname, 'data2.img');
   for (const [p, size] of [[d1, 64 * 1024 * 1024], [d2f, 256 * 1024 * 1024]]) {
-    if (!fs.existsSync(p)) {
-      const fd = fs.openSync(p, 'w');
-      fs.ftruncateSync(fd, size);
-      fs.closeSync(fd);
-    }
+    const fd = fs.openSync(p, 'w');
+    fs.ftruncateSync(fd, size);
+    fs.closeSync(fd);
   }
 }
 

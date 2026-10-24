@@ -10,7 +10,8 @@ module.exports = {
   name: 'volumes',
   desc: '/Volumes 自动挂载+卷读写+mv 改名+卸载重挂+FAT32',
   async run() {
-    // 数据盘 fixture 必须在 new Vm() 之前就位（testlib 只在文件存在时挂盘）。
+    // 数据盘 fixture 必须在 new Vm() 之前重置就位（testlib 只在文件存在时
+    // 挂盘；每轮重置保证卷名从 disk1 开始，不受上一轮改名影响）。
     ensureVolumeFixtures();
     const vm = new Vm();
     await vm.start();

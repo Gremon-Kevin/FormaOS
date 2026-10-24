@@ -491,9 +491,12 @@ pub fn volume_label(disk: usize) -> Option<String> {
 }
 
 /// 读卷名标记(与 redoxfs 数据卷同协议 /.forma-volname;无则回退卷标)。
-pub fn volume_read_name(disk: usize) -> Option<String> {
-    let marker = with_fat_fs(disk, |fs| {
-        let Ok(mut file) = fs.root_dir().open_file(".forma-volname") else {
+/// 标记文件名用 8.3 形态 `FORMVOLN`:FAT 上创建带点的 LFN 名会失败
+/// （`sh: cannot open output file` 实证），改名持久化会静默丢失。读侧
+/// 兼容老的 `.forma-volname`,再回退到卷标。
+fn read_name_marker(disk: usize, fname: &str) -> Option<String> {
+    let got = with_fat_fs(disk, |fs| {
+        let Ok(mut file) = fs.root_dir().open_file(fname) else {
             return Ok(None);
         };
         let mut buf = alloc::vec![0u8; 64];
@@ -506,17 +509,25 @@ pub fn volume_read_name(disk: usize) -> Option<String> {
         let s = alloc::string::String::from_utf8_lossy(&buf[..n]);
         Ok(Some(alloc::string::String::from(s.trim())))
     })
-    .ok()?
-    .filter(|s| !s.is_empty());
-    marker.or_else(|| volume_label(disk))
+    .ok()
+    .flatten()
+    .filter(|s: &alloc::string::String| !s.is_empty());
+    got
 }
 
-/// 写卷名标记(改名时持久化到卷自身)。
+pub fn volume_read_name(disk: usize) -> Option<String> {
+    read_name_marker(disk, "FORMVOLN")
+        .or_else(|| read_name_marker(disk, ".forma-volname"))
+        .or_else(|| volume_label(disk))
+}
+
+/// 写卷名标记(改名时持久化到卷自身)。只写 8.3 名,原因见上。
 pub fn volume_write_name(disk: usize, name: &str) {
+    const MARKER: &str = "FORMVOLN";
     let _ = with_fat_fs(disk, |fs| {
-        let mut file = match fs.root_dir().create_file(".forma-volname") {
+        let mut file = match fs.root_dir().create_file(MARKER) {
             Ok(f) => f,
-            Err(_) => match fs.root_dir().open_file(".forma-volname") {
+            Err(_) => match fs.root_dir().open_file(MARKER) {
                 Ok(f) => f,
                 Err(_) => return Err(FsError::Io),
             },
