@@ -87,31 +87,50 @@ function serialPromptCount(serial) {
     }, 0);
 }
 
+// 命令是否已被回显（输入到位的判据）。tty 逐字符回显，且 dynlinker 横幅
+// 可能插在回显中间（"sle[dyeplinker]…ep 1 &"），所以两边都去掉空白和
+// 已知噪声再比前缀。
+async function echoSeen(vm, mark, str, ms) {
+  const needle = str.replace(/\s+/g, '').slice(0, Math.min(10, str.length));
+  if (!needle) return true;
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const s = vm.serial().slice(mark).replace(/\[dynlinker\][^\n]*/g, '').replace(/\s+/g, '');
+    if (s.includes(needle)) return true;
+    await sleep(100);
+  }
+  return false;
+}
+
 async function waitPrompt(vm, timeout = 12000, previous = null) {
   const deadline = Date.now() + testTimeout(timeout);
-  // VGA 是权威信号:GOP 控制台接管后 shell 输出只进 VGA,串口文件在
-  // QEMU 被 kill 时不落盘(只有早期启动镜像内容)。VGA prompt 计数
-  // 与 previous(调用方传入的基线屏,必须带 rows)对比。
   const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
     ? promptCount(previous)
     : 0;
-  // 串口增量兜底:串口缓冲是 append-only,提示符计数只增不减,不受滚屏/
-  // 后台作业把旧提示符行顶掉的影响（`[1] 20` 之后 VGA 行数常常不增,
-  // 曾让 shfeat/bootprobe 稳定假超时）。
   const previousSerialPrompts = previous && typeof previous.serial === 'string'
     ? serialPromptCount(previous.serial)
     : -1;
+  // 串口优先：`vm.vga()` 是 QMP pmemsave，会**暂停 vCPU**。此循环以 10Hz
+  // 轮询，连跑一串命令期间会产生几千次暂停——足以把注键/执行时序搅乱
+  // （实测 shfeat 约一半运行卡在"命令已回显但不执行、提示符不回"；
+  //  bootprobe 之前也是被 8MB pmemsave×12 拖死，改串口后稳定）。
+  // 串口是纯内存快照，零成本，且 shell 提示符一定会镜像到串口(fd1)。
+  let lastVgaCheck = 0;
   while (Date.now() < deadline) {
-    const screen = await vm.vga();
-    vm._lastVga = screen;
-    if (promptCount(screen) > previousPrompts) return screen;
     if (previousSerialPrompts >= 0 && serialPromptCount(vm.serial()) > previousSerialPrompts) {
+      // 命中后补一次屏幕快照给调用方（多数调用方只用 .text）。
+      const screen = await vm.vga();
+      vm._lastVga = screen;
       return screen;
     }
-    // 滚屏时旧提示符被滚走、新提示符顶上来,总数不增(恒为 1)。
-    // 兜底:屏幕变了 + 最后一条非空行是提示符。回显期间最后一行是
-    // "root@...# hello" 这种以命令文本结尾的形式,不会误触发。
-    if (previous && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
+    // VGA 兜底：每 500ms 才抓一次（给"提示符只在 B8000 上"的历史路径留活口）。
+    if (Date.now() - lastVgaCheck >= 500) {
+      lastVgaCheck = Date.now();
+      const screen = await vm.vga();
+      vm._lastVga = screen;
+      if (promptCount(screen) > previousPrompts) return screen;
+      if (previous && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
+    }
     await sleep(100);
   }
   throw timeoutError('shell prompt', vm);
@@ -236,7 +255,7 @@ class Vm {
     /// 默认必须是 HID：串口通道一旦被 tty 判成 EOF/HUP（`stdin_open=false`）
     /// 就会被永久忽略，用串口当默认会让整串命令静默丢失（实测 shfeat 745s
     /// 全超时）。键盘通路本身由 kbd2/cjk 用 vm.type/vm.key 直接覆盖。
-    this.inputMode = 'hid';
+    this.inputMode = process.env.FORMA_TEST_INPUT === 'serial' ? 'serial' : 'hid';
     this._lastVga = null;
     const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate });
     if (this.reuse && SESSION_VMS.has(sessionKey)) return SESSION_VMS.get(sessionKey);
@@ -426,22 +445,26 @@ class Vm {
       // 提示符,可能在命令真正开始前就误判完成。
       await sleep(400);
       if (!wait) return waitVgaChange(this, before.text);
+      // 输入是否真的到位？tty 逐字符回显，命令发完 2s 内串口增量里仍看不到
+      // 回显 = HID 通路断了（xHCI HID 端点超时后不再补投）。此时立刻切
+      // 串口重发，而不是傻等 150s 超时——这是 HID 楔死能被自动兜住的关键。
+      if (!(await echoSeen(this, beforeSerial, str, 2000))) {
+        const retryMark = this.serial().length;
+        await this.type(str);
+        await this.key('ret');
+        await sleep(500);
+        if (!(await echoSeen(this, retryMark, str, 1500))) {
+          this.inputMode = 'serial';
+          this.serialSock.write(str + '\n');
+          if (!wait) return waitVgaChange(this, before.text);
+          return waitPrompt(this, 30000, prev);
+        }
+      }
       try {
         return await waitPrompt(this, 30000, prev);
       } catch (e) {
-        // 输入注入竞态兜底:QEMU send-key → xHCI HID 偶发丢键（cjk 的登录
-        // 重试就是因为这个）。丢了半截命令时 shell 正在等回车，整行没进去
-        // 时 shell 还在旧提示符上。先补一个回车收尾，再整行重打一次。
-        await this.key('ret');
-        await sleep(600);
-        await this.type(str);
-        await this.key('ret');
-        await sleep(400);
-        try {
-          return await waitPrompt(this, 8000, prev);
-        } catch {
-          this.inputMode = 'serial';
-        }
+        // 命令确实进去了但没等到提示符：可能是慢命令(旧行为保留长等待)。
+        return await waitPrompt(this, 30000, prev);
       }
     }
     if (!wait) {

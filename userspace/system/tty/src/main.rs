@@ -218,6 +218,11 @@ fn write_line_all(fd: i32, data: &[u8]) {
             nsleep(1);
         }
     }
+    // 交付不完整 = 数据丢失，必须留痕（串口只记这一行，不进 VGA）。
+    if off < data.len() {
+        let msg = format!("[tty] line DROP wrote={}/{}\n", off, data.len());
+        let _ = unsafe { libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    }
 }
 
 fn main() {
@@ -340,6 +345,12 @@ fn main() {
     // 启动后"空闲仍满核 + 输入/命令秒级延迟"的根因）。kbdout 是
     // 独立输入源，不受影响。
     let mut stdin_open = true;
+    // stdin 一旦读到 EOF/HUP 就**不能永久停用**：串口输入是 tty 的第二条
+    // 一等输入源（调试台/自动化注入都走它），永久停用会让之后所有串口
+    // 输入被静默吞掉（实测 harness 的串口兜底因此完全失效）。
+    // 这里改成"暂停 ~500ms（50 轮 × 10ms poll）再试"：既能避免 poll 永久
+    // 就绪导致的空转，又能在对端恢复后重新启用。
+    let mut stdin_skip_iters: u32 = 0;
     loop {
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
@@ -354,6 +365,13 @@ fn main() {
         // 超时 10ms：poll 在数据到达时立即返回（输入延迟与超时无关），
         // 超时只决定空闲重查周期。曾用 1ms：单核下每秒 1000 次唤醒，
         // 每次系统调用/调度往返耗掉可观的唯一 CPU。
+        // stdin 到期重试（见 stdin_skip_iters 注释）。
+        if !stdin_open && stdin_skip_iters > 0 {
+            stdin_skip_iters -= 1;
+            if stdin_skip_iters == 0 {
+                stdin_open = true;
+            }
+        }
         let nfds = if stdin_open { 2 } else { 1 };
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 10) };
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
@@ -369,8 +387,9 @@ fn main() {
             let mut ibuf = [0u8; 128];
             let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
             if n <= 0 {
-                // EOF/HUP：停止轮询 stdin（否则 poll 永久就绪 → 空转）。
+                // EOF/HUP：只暂停 ~500ms（不能永久停用，见上方注释）。
                 stdin_open = false;
+                stdin_skip_iters = 50;
             } else {
                 sync_line_state(mfd as u32, &mut st);
                 for &ch in &ibuf[..n as usize] {

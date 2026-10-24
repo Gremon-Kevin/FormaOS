@@ -786,10 +786,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                     continue;
                 }
-                let r = block_and_restart_syscall();
-                if r < 0 {
-                    return r; // EINTR（信号打??read，交 ?-4 给用户态）
-                }
+                // 兜底定时器(100ms):理由同 PtySlave 分支(丢唤醒自愈)。
+                let dl = crate::time::now_ns().saturating_add(100_000_000);
+                let _ = super::sys_time::sleep_until_deadline_restart(dl, true);
+                continue;
             }
         }
 
@@ -837,10 +837,13 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                     continue;
                 }
-                let r = block_and_restart_syscall();
-                if r < 0 {
-                    return r; // EINTR（信号打??read，交 ?-4 给用户态）
-                }
+                // 兜底定时器(100ms):pty 读是控制台链上最后一个"无超时阻塞点",
+                // 唤醒一旦丢失就是 shell 永久不读键盘/serial(表现为命令已回显
+                // 但永不执行、提示符不回;单核也复现)。带超时阻塞 = 丢唤醒最多
+                // 100ms 后自己重放一次 read,数据到了立刻返回。
+                let dl = crate::time::now_ns().saturating_add(100_000_000);
+                let _ = super::sys_time::sleep_until_deadline_restart(dl, true);
+                continue;
             }
         }
         _ => EBADF,
