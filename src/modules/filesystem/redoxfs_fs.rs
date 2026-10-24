@@ -1162,6 +1162,26 @@ impl VfsFileSystem for RedoxFs {
     fn rename(&self, old: &str, new: &str) -> Result<(), FsError> {
         bump_node_gen();
         bump_fs_gen();
+        // 挂载点改名(mv /Volumes/disk1 /Volumes/data):两边都是**根卷里的
+        // 普通目录**，不是卷内路径。必须抢在下面所有卷路由判定之前处理——
+        // 否则 route(old)=Some / route(new)=None 会被当成跨卷 rename 报
+        // EINVAL，with_fs_at2 也会把旧路径映射成卷内 "/"（parent_and_name
+        // 直接失败）。改名后 VFS 钩子 follow_mountpoint_rename 负责同步
+        // 卷表并把新卷名写回卷自身。
+        if crate::volumes::is_mountpoint(old) {
+            invalidate_file_cache_path(old);
+            invalidate_file_cache_path(new);
+            let (old_parent, old_name) = parent_and_name(old).ok_or(FsError::InvalidArg)?;
+            let (new_parent, new_name) = parent_and_name(new).ok_or(FsError::InvalidArg)?;
+            return with_fs(|fs| {
+                fs.tx(|tx| {
+                    let old_parent = resolve(tx, old_parent)?;
+                    let new_parent = resolve(tx, new_parent)?;
+                    tx.rename_node(old_parent.ptr(), old_name, new_parent.ptr(), new_name)
+                })
+                .map_err(fs_error)
+            });
+        }
         // FAT 数据卷分�?同卷�?
         if let Some(disk) = crate::volumes::fat_disk_of(old) {
             if crate::volumes::fat_disk_of(new).is_some() {

@@ -242,6 +242,18 @@ class Vm {
       fs.truncateSync(d2, 0);
       fs.truncateSync(d2, 256 * 1024 * 1024);
     }
+    // 数据盘 fixture（两者都被 .gitignore，fresh checkout 里不存在；此前
+    // volumes 用例因此把 USB ESP 当成 /Volumes/disk1，写盘被 MSC 拒绝后
+    // 级联挂死 200 秒）。这里按需创建稀疏零盘：data.img 由用例首次运行
+    // 时在 guest 内 mkfs，data2.img 留给 mkfs 用例自己格式化。
+    const d1 = path.join(__dirname, 'data.img');
+    for (const [p, size] of [[d1, 64 * 1024 * 1024], [d2, 256 * 1024 * 1024]]) {
+      if (!fs.existsSync(p)) {
+        const fd = fs.openSync(p, 'w');
+        fs.ftruncateSync(fd, size);
+        fs.closeSync(fd);
+      }
+    }
     const args = [
       '-machine', 'q35',
       // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
