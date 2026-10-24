@@ -1113,14 +1113,15 @@ fn proc_serve(corr: u64, what: u32, op: u8, rel: &[u8], off: u64, is_root: bool)
                 // std 读循环里 metadata 触发的多余整文生成。
                 if op == 2 {
                     io_rsp_frame(corr, what, 0, 0, false, b"")
-                } else if off > 0 {
-                    // 一次性读语义：首次读返回整文，后续读 EOF——不再为
-                    // 每次读重新生成（此前一次 cat 触发 8 次全量生成）。
-                    io_rsp_frame(corr, what, 0, 0, false, b"")
                 } else {
+                    // 按偏移返回**剩余**内容。此前 "off>0 一律 EOF" 的一次性
+                    // 语义会被短读打死：std 的 read_to_end 首次只探 32 字节
+                    // （PROBE_SIZE），第二次读 off=32 就拿到 EOF —— ps 输出因此
+                    // 稳定截断在 "0 0 1 i"（shell/stress 用例实证）。
                     let mut content = [0u8; 1024];
                     let ln = proc_gen(rel, &mut content);
-                    io_rsp_frame(corr, what, 0, ln as u64, false, &content[..ln])
+                    let start = core::cmp::min(off as usize, ln);
+                    io_rsp_frame(corr, what, 0, (ln - start) as u64, false, &content[start..ln])
                 }
             }
         }
