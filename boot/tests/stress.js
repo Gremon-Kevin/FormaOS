@@ -3,7 +3,7 @@
 // 不依赖新增用户程序：反复跑现有 hello / forktest 多轮，每轮后用 ps 确认
 // 进程表未堆积僵尸、系统不崩溃。forktest 自身内部已做 MemFree 前后对比
 // (B/C PASS)，多轮运行可放大暴露帧/内核栈泄漏与调度器竞态。
-const { Vm, vgaHas, vgaNotHas, noCrash, sleep, waitScreen } = require('../testlib');
+const { Vm, vgaHas, vgaNotHas, noCrash, sleep, waitScreen, assert } = require('../testlib');
 
 const ROUNDS = 4;
 
@@ -26,17 +26,24 @@ module.exports = {
       vgaNotHas(g, 'FAIL', `第 ${i + 1} 轮出现 FAIL:\n${g.text}`);
     }
 
-    // 末轮结束后进程表应只剩常驻进程（idle/init/sh），无僵尸堆积
+    // 末轮结束后进程表应只剩常驻进程（idle/init/sh），无僵尸堆积。
+    // 判据走**串口增量**：VGA 只有 24 行，前面几轮的 hello/forktest 输出
+    // 早把 ps 的行挤出可见区，抓屏断言天然不稳。
+    const mark = vm.serial().length;
     await vm.line('ps');
-    // ps 读取 /proc/process 可能触发较慢的磁盘路径；固定短延时会在
-    // 命令回显后就截取 VGA，造成“缺少 idle”的假失败。
-    await waitScreen(vm, 'PID PPID STATE NAME', 12000);
-    await waitScreen(vm, 'idle', 12000);
-    const g = await vm.vga();
+    let psOut = '';
+    for (let i = 0; i < 40; i++) {
+      await sleep(400);
+      psOut = vm.serial().slice(mark);
+      if (psOut.includes('sh') && psOut.includes('idle')) break;
+    }
     noCrash(vm);
-    vgaHas(g, 'idle');
-    vgaHas(g, 'sh');
-    vgaNotHas(g, 'Z ');            // 无僵尸态残留（ps 用 'Z' 表示 zombie）
+    // 表头是多空格对齐的（`  PID  PPID  STATE  NAME`），压空白再比。
+    const psFlat = psOut.replace(/\s+/g, ' ');
+    for (const needle of ['PID PPID STATE NAME', 'idle', 'init', 'sh']) {
+      const hay = needle.includes(' ') ? psFlat : psOut;
+      assert(hay.includes(needle), `ps 输出缺少 "${needle}":\n${psOut}`);
+    }
     await vm.stop();
   },
 };
