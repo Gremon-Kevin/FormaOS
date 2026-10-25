@@ -366,6 +366,19 @@ fn main() {
     let mut st = libtty::LineState::new();
     // 待投递输入（非阻塞）：见 PendingInput 的注释——绝不在写上阻塞。
     let mut pend = PendingInput::new();
+    // pty 主端置非阻塞（实测 F_GETFL 回读确认生效：0x0 → 0x800）。
+    //
+    // 理由：poll 与 read 之间没有原子性——"poll 报可读"之后 read 完全可能
+    // 阻塞（数据被先取走/竞态）。一旦阻塞，tty 既不再读主端（shell 输出没
+    // 人显示）也不再看 stdin（注入无回显），现场就是"整块控制台死"。
+    // 内核 pty 读已支持 O_NONBLOCK→EAGAIN，这里把主端(tty 的命脉)设为
+    // 非阻塞；stdin(0) 是内核 Stdin 通道，本来就有 100ms 有界阻塞。
+    unsafe {
+        let fl = libc::fcntl(mfd as i32, libc::F_GETFL, 0);
+        if fl >= 0 {
+            let _ = libc::fcntl(mfd as i32, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
     // stdin（服务管道/串口）是否仍可读。EOF/HUP 后必须停止把它放进
     // poll 集合:pipe 写端关闭时 poll 会永久返回 POLLIN|POLLHUP、
     // read 返回 0，主循环会 100% 空转（单核下把整机 CPU 吃光，是

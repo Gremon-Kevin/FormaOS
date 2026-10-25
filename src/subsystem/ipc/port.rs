@@ -222,6 +222,20 @@ fn port_table(id: u32) -> &'static SpinLock<Vec<Port>> {
     &PORT_TABLES[(id as usize) % PORT_SHARDS]
 }
 
+/// 取证：当前端口的引用计数（写端/读端/排队字节）。
+///
+/// 用途：管道读端永远等不到 EOF（`send_refs` 不归零）时，确认到底有几个
+/// 写端引用还活着。
+pub fn port_refs(id: u32) -> Option<(u32, u32, usize)> {
+    let g = port_table(id).lock();
+    let p = g.iter().find(|p| p.used && p.id == id)?;
+    Some((
+        p.send_refs.load(Ordering::Relaxed),
+        p.recv_refs.load(Ordering::Relaxed),
+        p.queued_bytes,
+    ))
+}
+
 pub fn port_create() -> Option<u32> {
     port_create_with_class(RtClass::Control)
 }
