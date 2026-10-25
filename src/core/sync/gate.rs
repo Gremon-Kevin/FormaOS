@@ -52,6 +52,10 @@ impl BlockGate {
                 }
             }
             spins += 1;
+            if spins == 100 {
+                // 等门约 1s：定点取证（前 3 次，无周期性输出）。
+                crate::prof::stuck_gate_report(self.owner());
+            }
             if spins < 2000 {
                 // 前 2000 轮现场让出：yield_current 会真正切到下一个就绪线程
                 // （队列空则 hlt 等中断），持有者因此能推进并释放。

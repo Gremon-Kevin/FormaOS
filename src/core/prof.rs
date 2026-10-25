@@ -9,7 +9,7 @@
 // 拖慢整机（实测能把测试拖到超时）——只在定向取证时开。
 
 use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const ENABLED: bool = false;
 
@@ -49,6 +49,10 @@ static SCHED_PID: AtomicU64 = AtomicU64::new(0);
 static SCHED_TID: AtomicU64 = AtomicU64::new(0);
 static LAST_NR: AtomicU64 = AtomicU64::new(0);
 static LAST_NR_PID: AtomicU64 = AtomicU64::new(0);
+
+/// 每 pid 的 syscall 计数（pid & 15 取模，仅用于"谁还活着"的判读）。
+/// 每次 syscall 一次原子加，开销可忽略——比环形记录安全得多。
+static PID_SYS: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 
 // ---------------------------------------------------------------------
 // syscall 环形记录：最近 RING_LEN 次系统调用（pid/tid/nr/首参/时间）。
@@ -127,6 +131,9 @@ pub fn syscall_hit(nr: u64) {
     }
     HITS[n].fetch_add(1, Ordering::Relaxed);
     LAST_PID[n].store(crate::sched::current_pid() as u64, Ordering::Relaxed);
+    // 每 pid 一次原子加（判读"谁还在跑"）。
+    let pid = crate::percpu::current_pid() as usize;
+    PID_SYS[pid & 15].fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -311,10 +318,36 @@ pub fn tick() {
     }
 }
 
+/// 定点取证：I/O 门等待超过 ~1s 时调用（只前 3 次）：打印持有者、当前线程
+/// 与全部线程状态。**无周期性输出**，几乎不改变时序（这是卡死类问题取证
+/// 的关键：周期性串口输出会把 bug 藏起来）。
+pub fn stuck_gate_report(owner: u64) {
+    static REPORTED: AtomicU64 = AtomicU64::new(0);
+    let n = REPORTED.fetch_add(1, Ordering::Relaxed);
+    if n >= 3 {
+        return;
+    }
+    crate::idt::serial_hex_line("[STUCK] report=", n);
+    crate::idt::serial_hex_line("[STUCK] owner=", owner);
+    crate::idt::serial_hex_line(
+        "[STUCK] me=",
+        ((crate::percpu::current_pid() as u64) << 32) | crate::percpu::current_tid() as u64,
+    );
+    pst_dump();
+}
+
 /// 进程/线程状态快照：卡死时直接看出目标线程是 Blocked(哪种 wait kind /
 /// 还有没有定时器) 还是 Runnable 没被调度。
 fn pst_dump() {
     let now = crate::time::now_ns();
+    // 每 pid 的 syscall 计数（自上次 dump 起）：判断"谁还活着/在重放"。
+    for i in 0..16 {
+        let c = PID_SYS[i].swap(0, Ordering::Relaxed);
+        if c != 0 {
+            crate::idt::serial_hex_line("[PSYS] slot=", i as u64);
+            crate::idt::serial_hex_line("[PSYS]  count=", c as u64);
+        }
+    }
     // 就绪队列内容：区分"线程丢出队列"与"在队列里但没被选中"。
     crate::sched::rq_dump();
     // I/O 门持有者：gate 卡死取证的关键——"谁拿着门不放"。
