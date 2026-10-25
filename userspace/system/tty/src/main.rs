@@ -192,36 +192,61 @@ fn echo_bytes(op: libtty::EchoOp, out: &mut [u8]) -> usize {
     }
 }
 
-/// 把整行写满 pty 主端。
+/// 待投递到 pty 主端的输入字节（跨主循环迭代保留）。
 ///
-/// pty 背后是端口流缓冲：环满时 `write` 会**短写**（只吃一部分），此前
-/// tty 用 `let _ = write(...)` 忽略返回值 → 整行或行尾丢失，shell 永远
-/// 收不到那条命令（现场：命令已回显但从不执行、提示符再也不回，
-/// shfeat 的 `echo done-marker` 稳定踩到）。
-fn write_line_all(fd: i32, data: &[u8]) {
-    let mut off = 0usize;
-    let mut waits = 0usize;
-    while off < data.len() && waits < 4000 {
-        let n = unsafe {
-            libc::write(
-                fd,
-                data[off..].as_ptr() as *const libc::c_void,
-                data.len() - off,
-            )
-        };
-        if n > 0 {
-            off += n as usize;
-        } else {
-            // EAGAIN / 0：读端还没消费，让出 1ms 再试（上限 ~4s 后放弃，
-            // 避免真的卡死在这里）。
-            waits += 1;
-            nsleep(1);
+/// **为什么必须是非阻塞队列**：tty 是单线程循环，既要"写输入到主端"，又要
+/// "读主端把 shell 输出显示出来"。如果它阻塞在写上（主端缓冲满），shell 就会
+/// 阻塞在"写输出"上（tty 没在读）→ **双向管道互锁**，两边永远不推进。
+/// 现场形态：命令行回显到一半停住、串口彻底安静（UART LSR=0x60 空闲，说明
+/// 根本不是串口背压）、系统其余部分正常。bootprobe/sudo2 偶发 300~750s
+/// 超时就是它。
+///
+/// 现在写只做"尽力投递"：短写就把剩余留在队列里，下一轮循环（10ms）继续；
+/// 队列满才留痕丢弃。这样 tty 永远不会卡在写上，主端输出能持续被读走，
+/// shell 得以排空，队列随之排空。
+struct PendingInput {
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl PendingInput {
+    const fn new() -> Self {
+        Self { buf: [0u8; 4096], len: 0 }
+    }
+    fn push(&mut self, data: &[u8]) {
+        let space = self.buf.len() - self.len;
+        let n = data.len().min(space);
+        self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+        self.len += n;
+        if n < data.len() {
+            let msg = "[tty] input queue full, bytes dropped\n";
+            let _ = unsafe {
+                libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
+            };
         }
     }
-    // 交付不完整 = 数据丢失，必须留痕（串口只记这一行，不进 VGA）。
-    if off < data.len() {
-        let msg = format!("[tty] line DROP wrote={}/{}\n", off, data.len());
-        let _ = unsafe { libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    /// 尽力投递；返回 true 表示已全部写出。
+    fn flush(&mut self, fd: i32) -> bool {
+        let mut off = 0usize;
+        while off < self.len {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    self.buf[off..self.len].as_ptr() as *const libc::c_void,
+                    self.len - off,
+                )
+            };
+            if n > 0 {
+                off += n as usize;
+            } else {
+                break;
+            }
+        }
+        if off > 0 {
+            self.buf.copy_within(off..self.len, 0);
+            self.len -= off;
+        }
+        self.len == 0
     }
 }
 
@@ -339,6 +364,8 @@ fn main() {
     //    注意:本循环严禁向 stderr/串口打印诊断(会混入 shell 回显污染
     //    行内容);存活/流量观测一律走内核飞行环或 pmem 快照。
     let mut st = libtty::LineState::new();
+    // 待投递输入（非阻塞）：见 PendingInput 的注释——绝不在写上阻塞。
+    let mut pend = PendingInput::new();
     // stdin（服务管道/串口）是否仍可读。EOF/HUP 后必须停止把它放进
     // poll 集合:pipe 写端关闭时 poll 会永久返回 POLLIN|POLLHUP、
     // read 返回 0，主循环会 100% 空转（单核下把整机 CPU 吃光，是
@@ -373,6 +400,13 @@ fn main() {
             }
         }
         let nfds = if stdin_open { 2 } else { 1 };
+        // 先把上一轮没投递完的输入尽力写出去（非阻塞，写不完就留着）。
+        // **必须在 poll 之前**：这样 tty 绝不会卡在写上，主端输出能持续
+        // 被读走，shell 才能排空 → 打破"tty 等 shell 读输入 / shell 等
+        // tty 读输出"的双向管道互锁。
+        if pend.len != 0 {
+            pend.flush(mfd as i32);
+        }
         let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 10) };
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
             // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
@@ -386,10 +420,13 @@ fn main() {
             // 串口输入：与 kbdout 同权，进行规程。
             let mut ibuf = [0u8; 128];
             let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
-            if n <= 0 {
+            if n == 0 {
                 // EOF/HUP：只暂停 ~500ms（不能永久停用，见上方注释）。
                 stdin_open = false;
                 stdin_skip_iters = 50;
+            } else if n < 0 {
+                // EAGAIN（fd 已置 O_NONBLOCK）：本轮没数据，什么都不做。
+                // 绝不能把 EAGAIN 当成 EOF——那会把串口输入反复停用 500ms。
             } else {
                 sync_line_state(mfd as u32, &mut st);
                 for &ch in &ibuf[..n as usize] {
@@ -400,7 +437,8 @@ fn main() {
                             let mut line = [0u8; libtty::LINE_MAX + 1];
                             line[..st.len].copy_from_slice(&st.buf[..st.len]);
                             line[st.len] = b'\n';
-                            write_line_all(mfd as i32, &line[..st.len + 1]);
+                            pend.push(&line[..st.len + 1]);
+                            pend.flush(mfd as i32);
                             st.clear();
                         }
                         libtty::LineEvent::Signal(c) => {
@@ -458,7 +496,8 @@ fn main() {
                     let mut line = [0u8; libtty::LINE_MAX + 1];
                     line[..st.len].copy_from_slice(&st.buf[..st.len]);
                     line[st.len] = b'\n';
-                    write_line_all(mfd as i32, &line[..st.len + 1]);
+                    pend.push(&line[..st.len + 1]);
+                    pend.flush(mfd as i32);
                     st.clear();
                 }
                 libtty::LineEvent::Signal(c) => {

@@ -752,18 +752,35 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if check_user_ptr(buf_ptr, n as u64).is_err() {
                 return EFAULT;
             }
+            // 与 PortRecv 一致：fcntl(F_SETFL, O_NONBLOCK) 之后空读必须返回
+            // EAGAIN 而不是在 syscall 里睡死。控制台 tty 靠这条把主循环变成
+            // 全非阻塞——否则"poll 说可读、read 却阻塞"会让 tty 永久卡在
+            // read(master) 上，它待投递的输入写不出去、shell 输出也没人读，
+            // 双向管道互锁（bootprobe/sudo2 偶发整块控制台死的真因）。
+            let nonblock = {
+                let Some(s) = current_proc_slot() else { return ESRCH; };
+                fd_entry(s, fd as usize).rights & process::CAP_NONBLOCK != 0
+            };
             let mut kbuf = [0u8; 4096];
             loop {
                 match crate::pty::pty_read_master(idx as usize, &mut kbuf[..n]) {
                     Ok(0) if crate::pty::pty_slave_refs(idx as usize) == 0 => return 0, // EOF
-                    Ok(0) => {}
+                    Ok(0) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Ok(r) => {
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
                         return r as i32;
                     }
-                    Err(crate::pty::PtyError::WouldBlock) => {}
+                    Err(crate::pty::PtyError::WouldBlock) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
@@ -805,18 +822,31 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if check_user_ptr(buf_ptr, n as u64).is_err() {
                 return EFAULT;
             }
+            // 同 PtyMaster：非阻塞时空读返回 EAGAIN（见上方注释）。
+            let nonblock = {
+                let Some(s) = current_proc_slot() else { return ESRCH; };
+                fd_entry(s, fd as usize).rights & process::CAP_NONBLOCK != 0
+            };
             let mut kbuf = [0u8; 4096];
             loop {
                 match crate::pty::pty_read_slave(idx as usize, &mut kbuf[..n]) {
                     Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => return 0, // EOF
-                    Ok(0) => {}
+                    Ok(0) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Ok(r) => {
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
                         return r as i32;
                     }
-                    Err(crate::pty::PtyError::WouldBlock) => {}
+                    Err(crate::pty::PtyError::WouldBlock) => {
+                        if nonblock {
+                            return EAGAIN;
+                        }
+                    }
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
@@ -1489,7 +1519,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                 if e.is_free() {
                     return EBADF;
                 }
-                return if e.rights & process::CAP_NONBLOCK != 0 { 0x0400 } else { 0 };
+                return if e.rights & process::CAP_NONBLOCK != 0 { 0x0800 } else { 0 }; // O_NONBLOCK(Linux ABI, libc O_NONBLOCK=0x800)
             }
             match resolve_vfd(fd).and_then(|v| vfs::get_flags(v).map_err(map_vfs_errno)) {
                 Ok(k) => kernel_flags_to_user(k) as i32,
@@ -1524,7 +1554,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                     if !supported {
                         return EBADF;
                     }
-                    if arg & 0x0400 != 0 {
+                    if arg & 0x0800 != 0 {
                         e.rights |= process::CAP_NONBLOCK;
                     } else {
                         e.rights &= !process::CAP_NONBLOCK;
