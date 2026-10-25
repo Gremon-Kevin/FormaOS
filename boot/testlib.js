@@ -52,6 +52,30 @@ async function waitScreen(vm, needle, timeout = 12000) {
   throw timeoutError(`screen text ${JSON.stringify(needle)}`, vm);
 }
 
+// 串口优先的文本等待（登录提示这类"一定会在串口出现"的里程碑）。
+//
+// 只用 `waitScreen` 是危险的：`vm.vga()` 是 8MB pmemsave，而且 TTF 控制台
+// 接管后 B8000 文本面可能没有内容 —— 实测 `bootprobe` 因此偶发 750s 假
+// 超时（VGA 空白，串口里明明已经有 "FormaOS login:"）。串口是权威文本源
+// 且零成本，VGA 只在串口没命中时低频兜底（每 1s 一次）。
+async function waitScreenOrSerial(vm, needle, timeout = 12000) {
+  const deadline = Date.now() + testTimeout(timeout);
+  let lastVgaCheck = 0;
+  while (Date.now() < deadline) {
+    if (vm.serial().includes(needle)) return vm._lastVga;
+    if (Date.now() - lastVgaCheck >= 1000) {
+      lastVgaCheck = Date.now();
+      try {
+        const screen = await vm.vga();
+        vm._lastVga = screen;
+        if (screen.text.includes(needle)) return screen;
+      } catch {}
+    }
+    await sleep(100);
+  }
+  throw timeoutError(`screen/serial text ${JSON.stringify(needle)}`, vm);
+}
+
 // 控制台异步噪声:动态链接器每次 launcher 都会印一行契约标记
 // (`[dynlinker] launch closure: PASS`,closure.js 断言依赖它)。后台作业
 // (`sleep 1 &`)启动时这行会落在提示符**同一行**末尾,把提示符挤到行中间,
@@ -88,14 +112,20 @@ function serialPromptCount(serial) {
 }
 
 // 命令是否已被回显（输入到位的判据）。tty 逐字符回显，且 dynlinker 横幅
-// 可能插在回显中间（"sle[dyeplinker]…ep 1 &"），所以两边都去掉空白和
-// 已知噪声再比前缀。
+// 可能插在回显中间（"sle[dyeplinker]…ep 1 &"）。
+//
+// 判据必须比**整行**：只比前 10 个字符时，"行被截断"（HID 中途丢键，实测
+// 停在 `... wc -l < /`）会被当成"已回显"，随后整行又追加到残行后面 → 变成
+// 永远执行不了的垃圾行，最后以 300s 假超时收场。
+// 噪声按**固定短语**剥离（不能按 `[dynlinker][^\n]*` 剥：那会把横幅后面的
+// 回显一起吃掉，反而制造假阴性）。
 async function echoSeen(vm, mark, str, ms) {
-  const needle = str.replace(/\s+/g, '').slice(0, Math.min(10, str.length));
+  const needle = str.replace(/\s+/g, '');
   if (!needle) return true;
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    const s = vm.serial().slice(mark).replace(/\[dynlinker\][^\n]*/g, '').replace(/\s+/g, '');
+    const s = stripConsoleNoise(vm.serial().slice(mark)).replace(/\[dynlinker\][^\n]*$/gm, '')
+      .replace(/\s+/g, '');
     if (s.includes(needle)) return true;
     await sleep(100);
   }
@@ -363,7 +393,7 @@ class Vm {
     // the built-in root account. Boot diagnostics can opt out to inspect the
     // pre-authentication screen.
     if (this.authenticate) {
-      await waitScreen(this, 'FormaOS login:', 150000);
+      await waitScreenOrSerial(this, 'FormaOS login:', 150000);
       // 输入路径就绪:内核 usbdrv 注册 HID 之后注入按键才有效。4 vCPU
       // 启动更快,login 提示可能早于 usbdrv 注册——不等就会丢键。
       for (let i = 0; i < 40 && !this.serial().includes('device registered'); i++) {
@@ -450,40 +480,49 @@ class Vm {
     // 所以这里做会话级降级：HID 两次都等不到提示符就切串口输入继续。
     // 专门测键盘通路的用例（kbd2/cjk）用 vm.type/vm.key，不受影响。
     if (this.inputMode !== 'serial') {
-      await this.type(str);
-      await this.key('ret');
-      // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
-      // 提示符,可能在命令真正开始前就误判完成。
-      await sleep(400);
-      if (!wait) return waitVgaChange(this, before.text);
-      // 输入是否真的到位？tty 逐字符回显，命令发完 2s 内串口增量里仍看不到
-      // 回显 = HID 通路断了（xHCI HID 端点超时后不再补投）。此时立刻切
-      // 串口重发，而不是傻等 150s 超时——这是 HID 楔死能被自动兜住的关键。
-      if (!(await echoSeen(this, beforeSerial, str, 2000))) {
-        const retryMark = this.serial().length;
+      // HID 通路（QEMU send-key → xHCI → usbdrv → kbdout）在高频连打时会
+      // **中途丢字符**（实测命令行停在 `... wc -l < /`）。旧逻辑只比回显
+      // 前 10 个字符 + 重发整行，会把新行追加到残行后面变成垃圾行，然后
+      // 300s 假超时。
+      //
+      // 这里的处理：整行回显必须**完整**才算送达；不完整就先发 Ctrl-U
+      // 清掉残行再重发（最多 3 次），仍不完整才切串口。
+      // 注意：只有"回显不完整"才重发——那种情况下 shell 根本没收到完整
+      // 行，重发不可能造成命令被执行两次。
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          await this.key('ctrl+u'); // 清行（tty VKILL=0x15 / sh 内置编辑器都支持）
+          await sleep(150);
+        }
+        const mark = this.serial().length;
         await this.type(str);
         await this.key('ret');
-        await sleep(500);
-        if (!(await echoSeen(this, retryMark, str, 1500))) {
-          this.inputMode = 'serial';
-          this.serialSock.write(str + '\n');
-          if (!wait) return waitVgaChange(this, before.text);
-          return waitPrompt(this, 30000, prev);
+        // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
+        // 提示符,可能在命令真正开始前就误判完成。
+        await sleep(400);
+        if (!wait) return waitVgaChange(this, before.text);
+        if (await echoSeen(this, mark, str, 2000)) {
+          // 整行完整回显 = 命令已完整交给 shell：正常等提示符（慢命令允许长等）。
+          try {
+            return await waitPrompt(this, 60000, prev);
+          } catch (e) {
+            return await waitPrompt(this, 60000, prev);
+          }
         }
       }
-      try {
-        return await waitPrompt(this, 30000, prev);
-      } catch (e) {
-        // 命令确实进去了但没等到提示符：可能是慢命令(旧行为保留长等待)。
-        return await waitPrompt(this, 30000, prev);
-      }
+      // HID 连续 3 次都没把整行送进去 → 会话级降级到串口（tty 的第二条
+      // 一等输入源）。先 Ctrl-U 清掉可能的残行。
+      this.inputMode = 'serial';
+      this.serialSock.write('\x15' + str + '\n');
+      if (!wait) return waitVgaChange(this, before.text);
+      return waitPrompt(this, 60000, prev);
     }
     if (!wait) {
       this.serialSock.write(str + '\n');
       return waitVgaChange(this, before.text);
     }
     this.serialSock.write(str + '\n');
-    return waitPrompt(this, 30000, prev);
+    return waitPrompt(this, 60000, prev);
   }
 
   // 抓一块物理内存

@@ -254,9 +254,13 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
     //    若 serial dump 路径未稳定，本路径保持最小依赖。
 
     // 2) VGA panel (best-effort; may fail if CR3 is broken).
-    crate::vga::WRITER
-        .get()
-        .set_colour(crate::vga::Colour::LightRed, crate::vga::Colour::Black);
+    //
+    // **有界获取**：异常可能恰好发生在"本 CPU 正持有 WRITER 打印"期间，
+    // 这时 `get()` 会无限自旋 → 崩溃路径自己把自己锁死，连串口 dump 都
+    // 出不来。拿不到就只走串口。
+    if let Some(mut w) = crate::vga::WRITER.try_get_bounded() {
+        w.set_colour(crate::vga::Colour::LightRed, crate::vga::Colour::Black);
+    }
     println!();
     println!("*** KERNEL EXCEPTION: {} ***", name);
     println!(
@@ -269,11 +273,10 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
     println!("  CR2={:#018x}  CR3={:#018x}", cr2, cr3);
     println!("  PID={}  TID={}", pid, tid);
     println!("  Uptime: {}ms", up);
-    crate::vga::WRITER
-        .get()
-        .set_colour(crate::vga::Colour::White, crate::vga::Colour::Black);
+    if let Some(mut w) = crate::vga::WRITER.try_get_bounded() {
+        w.set_colour(crate::vga::Colour::White, crate::vga::Colour::Black);
+    }
 }
-
 // -----------------------------------------------------------------------
 // Exception handlers
 // -----------------------------------------------------------------------

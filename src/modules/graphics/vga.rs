@@ -871,6 +871,26 @@ impl GlobalWriter {
     pub fn get(&self) -> SpinLockGuard<'_, Writer> {
         self.0.lock()
     }
+
+    /// 有界获取：**控制台输出永远不允许把整机拖死**。
+    ///
+    /// 现场（bootprobe 约 1/3 概率在 10~25 条命令后整块控制台死掉，串口
+    /// 注入也无响应，而 CPU0 停在 idle）：只要有一个线程持着 WRITER 之后
+    /// 卡住（或在持锁期间被更慢的东西拖住），所有打印都会无限自旋——
+    /// 而且不少调用点关着中断，等于该 CPU 直接报废；tty 的每次输出也走
+    /// 这里，于是"控制台死、输入也没回显"。
+    ///
+    /// 这里给打印路径加一个有界自旋（约数百毫秒的量级）：拿不到就**放弃
+    /// 这次输出**。丢几行屏幕文本，好过整机冻死。
+    pub fn try_get_bounded(&self) -> Option<SpinLockGuard<'_, Writer>> {
+        for _ in 0..500_000u32 {
+            if let Some(g) = self.0.try_lock() {
+                return Some(g);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
 }
 
 /// Enable GOP framebuffer mirroring after the kernel has installed its own
@@ -888,7 +908,12 @@ pub fn console_write(data: &[u8]) {
     // 而不是整块丢弃(旧实现用 str::from_utf8,任何非法字节让整批
     // 数据静默消失,分片到达的多字节序列也永远上不了屏)。
     // 收尾与 write_str_raw 一致(光标/刷屏),否则渲染结果不落显存。
-    let mut w = WRITER.get();
+    //
+    // 有界获取:tty 的每次输出都走这里。锁被卡住的持有者占着时宁可丢这
+    // 一帧,也不能让 tty 永久卡在 sys_console_write 里(控制台/输入全死)。
+    let Some(mut w) = WRITER.try_get_bounded() else {
+        return;
+    };
     boot_log_push(data);
     for &b in data {
         w.write_byte(b);
@@ -1191,8 +1216,11 @@ pub fn pointer_poll(ax: u32, ay: u32) -> i32 {
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {{
-        let mut w = $crate::vga::WRITER.get();
-        let _ = core::fmt::write(&mut *w, format_args!($($arg)*));
+        // 有界获取：控制台锁被卡住的持有者占着时，宁可丢这次输出也不能
+        // 自旋死（见 GlobalWriter::try_get_bounded 的现场说明）。
+        if let Some(mut w) = $crate::vga::WRITER.try_get_bounded() {
+            let _ = core::fmt::write(&mut *w, format_args!($($arg)*));
+        }
     }};
 }
 
