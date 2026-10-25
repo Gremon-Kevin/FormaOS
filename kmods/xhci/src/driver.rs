@@ -235,6 +235,8 @@ const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
 const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_TYPE_EVAL_CONTEXT: u32 = 13;
 const TRB_TYPE_NOOP: u32 = 23;
+const TRB_TYPE_RESET_EP: u32 = 14;
+const TRB_TYPE_SET_DEQ: u32 = 16;
 const TRB_EVT_TRANSFER: u32 = 32;
 const TRB_EVT_CMD_COMPLETE: u32 = 33;
 const TRB_EVT_PORT_STATUS: u32 = 34;
@@ -388,7 +390,21 @@ fn runtime_base(c: &XhciController) -> *mut u8 {
 }
 
 /// ERDP 前瞻槽数(假满修复,见 evt_consume 注释)。
-const ERDP_LEAD: usize = 4;
+/// ERDP 前瞻槽数。
+///
+/// QEMU 的"满环"判定是 `producer_idx == er_dv`（er_dv 来自我们写的 ERDP），
+/// 而**事件的写入位置始终是它自己的 producer_idx**（现场数据坐实：写了
+/// cursor+4 的 ERDP 后，事件仍落在 cursor 处，不是 cursor+4）。所以前瞻
+/// 只等于"环的有效容量"，不丢事件。
+///
+/// 以前是 4：意味着只要有 4 个事件没被及时消费，QEMU 就判满，然后按它的
+/// 怪行为**跳槽 + 翻转 cycle** 继续写 —— 内核游标就此永久错相位（现场：
+/// 游标处躺着 cycle=1 的合法 TRANSFER 事件，内核在等 cycle=0），之后所有
+/// 事件都读不到 → HID 报表不再派发 → **键盘输入永久消失**（shfeat 必现）。
+/// 改成 56（64 槽留 8 槽回绕余量）：要 56 个事件同时积压才可能判满，
+/// IRQ 逐事件消费 + 类驱动 100ms 轮询兜底，实际上不可能发生，跳槽这条
+/// 路径等于被关闭。
+const ERDP_LEAD: usize = 56;
 
 /// 2026-10-13 tty 输入楔死根因修复(cjk8/cjk13 取证 + 256MB dump,两次
 /// 实验交叉验证):
@@ -415,6 +431,7 @@ unsafe fn evt_consume(c: &mut XhciController) {
         c.evt_dequeue = 0;
         c.evt_cycle ^= 1;
     }
+    // ERDP = 消费位置 + 前瞻（前瞻 = 环有效容量，见 ERDP_LEAD 注释）。
     let lead = (c.evt_dequeue + ERDP_LEAD) % RING_TRBS;
     let erdp = c.evt_ring + (lead as u64) * TRB_SIZE as u64 | (1 << 3); // EHB 承重,勿清零
     write64(runtime_base(c).add(0x20), 0x18, erdp);
@@ -472,8 +489,18 @@ unsafe fn drain_events(c: &mut XhciController) -> usize {
 /// 提交命令并等完成事件(墙钟超时 5s——原生毫秒级,TCG 放大 ~30x 仍充裕;
 /// 计数式自旋在原生/虚拟机速度差下语义漂移,墙钟才是真机正确的度量)。
 unsafe fn cmd_wait(c: &mut XhciController, trb: Trb) -> Result<usize, ()> {
+    cmd_wait_dl(c, trb, 5_000_000_000u64)
+}
+
+/// 带自定义超时的命令等待（端点复活路径用短超时：绝不在进程上下文里
+/// 为一个坏端点持有 XHCI 锁自旋 5s）。
+unsafe fn cmd_wait_dl(
+    c: &mut XhciController,
+    trb: Trb,
+    timeout_ns: u64,
+) -> Result<usize, ()> {
     cmd_submit(c, trb)?;
-    let deadline = ksupport::time::now_ns() + 5_000_000_000u64;
+    let deadline = ksupport::time::now_ns() + timeout_ns;
     while ksupport::time::now_ns() < deadline {
         let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
@@ -736,6 +763,11 @@ struct HidDev {
     ep: usize,
     kind: u8,
     buf: u64, // 报表缓冲(≤8B,DMA)
+    /// 连续传输错误次数(成功一次即清零)。
+    errs: u32,
+    /// 退避截止时刻(ns,0=未退避)。到期后由 hid_report_pop 的 100ms
+    /// 轮询节奏重装端点——绝不在 IRQ 上下文里重试(见 hid_transfer_event)。
+    parked_until: u64,
 }
 
 static HID_DEVS: SpinLock<Vec<HidDev>> = SpinLock::new(Vec::new());
@@ -789,18 +821,233 @@ fn hid_ring_push(kind: u8, data: &[u8]) {
     hid_waiter_wake();
 }
 
+/// 原位重贴所有 HID 中断端点的 tail TRB（幂等自愈）。
+///
+/// 现场实证（shfeat 卡死时 dump）：键盘端点 `tail=61 cyc=1`，但 tail 处
+/// TRB 的 cycle 位是 **0** —— 也就是说这个 TRB 对 QEMU 是"未生效"的：
+/// 控制器永远不会去取它 → 永远没有完成事件 → 报表永远不到 → 键盘输入
+/// 永久消失（usbdrv、tty、shell 都还在正常轮询，看起来像整机卡住）。
+///
+/// 成因是完成事件里的 tail 校准只移动位置、不重写 TRB：一旦校准点上的
+/// TRB 还是上一圈的（cycle 相反），它就不会被发现。这里用**当前 ring
+/// cycle** 把 tail 位的 TRB 原样重写一遍：
+///   - 健康时：写入内容与原 TRB 完全一致（TRB 是幂等的，QEMU 重取无副作用）；
+///   - 失配时：正好把它救回来。
+/// 不推进 tail、不新增 TRB，所以不会造成双入队/重复报表。
+fn hid_rearm_all() {
+    let devs: Vec<(usize, usize, u64)> = {
+        let reg = HID_DEVS.lock();
+        reg.iter().map(|d| (d.slot, d.ep, d.buf)).collect()
+    };
+    if devs.is_empty() {
+        return;
+    }
+    let Some(mut g) = XHCI.try_lock() else { return };
+    let Some(c) = g.as_mut() else { return };
+    for (slot, ep, buf) in devs {
+        let Some(ring) = ep_ring_of(slot, ep) else { continue };
+        let (idx, cyc) = ep_tail_cycle(slot, ep);
+        unsafe {
+            let base = vmm::phys_win(ring) as *mut Trb;
+            let mut trb = Trb::zero();
+            trb.0[0] = buf as u32;
+            trb.0[1] = (buf >> 32) as u32;
+            trb.0[2] = 8;
+            trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5) | (cyc & 1); // IOC + cycle
+            write_trb(base.add(idx), &trb);
+            let db = doorbell_base(c);
+            write32(db, slot * 4, ep as u32);
+        }
+    }
+}
+
 /// SYS_UDRV_HID_READ:弹出至多一份原始报表;无报表返回 false(调用方
 /// 可登记等待者后阻塞,见 hid_waiter_register)。
 pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
+    // 退避到期的中断端点在**这里**复活,不在 IRQ 上下文重试。
+    // 本函数由类驱动(usbdrv)以 ~100ms 周期调用,天然限速:即使端点
+    // 彻底坏了,最多 10 次/秒的复位尝试,不会形成中断风暴。
+    hid_revive_parked();
+    // 事件环兜底抽取。
+    //
+    // MSI-X 中断一旦丢失(QEMU 事件环满后会停发中断,只把事件写进环里;
+    // 真机上 INTx/MSI 也可能丢),中断上下文的 drain_events 就永不再执行:
+    // 环里明明躺着 HID 报表,却没人取——**键盘输入永久消失,而系统其它
+    // 一切正常**(tty 在 poll、usbdrv 在轮询、shell 在等输入)。这正是
+    // shfeat "命令回显到一半再也不动"的现场形态。
+    //
+    // 类驱动每 ~100ms 调本函数,正好作为独立的轮询兜底:顺手 drain 一次
+    // 事件环,中断丢了也能在 100ms 内补上。try_lock 拿不到(IRQ 正持有)
+    // 就跳过,下个周期再说。
+    if let Some(mut g) = XHCI.try_lock() {
+        if let Some(c) = g.as_mut() {
+            unsafe {
+                drain_events(c);
+            }
+        }
+    }
+    let now = ksupport::time::now_ns();
+    // 长时间没报表就原位重贴 tail TRB（幂等自愈，见 hid_rearm_all）。
+    // 每 500ms 一次：健康时是与原内容逐字节相同的写入，几乎无开销。
+    {
+        let idle_ns = now.saturating_sub(unsafe { HID_LAST_OK_NS });
+        if idle_ns > 500_000_000 {
+            hid_rearm_all();
+        }
+    }
     let mut r = HID_RING.lock();
     match r.is_empty() {
-        true => false,
+        true => {
+            // 长时间没有报表时打一次现场(最多 3 次):事件环游标/期望 cycle/
+            // 前 4 槽原始 dword/IMAN。用于区分"环里没事件(设备没投)"与
+            // "环里有事件但游标/cycle 错位"。
+            unsafe {
+                if HID_FIRST_NS == 0 {
+                    HID_FIRST_NS = now;
+                }
+                if HID_LAST_OK_NS == 0 {
+                    HID_LAST_OK_NS = now;
+                }
+                // 只在"系统已经跑起来（≥45s，启动/登录期不算）+ 空闲 ≥3s"
+                // 时取证，避免配额被启动期的正常空闲吃掉。
+                if HID_DIAG
+                    && now.saturating_sub(HID_FIRST_NS) > 45_000_000_000
+                    && now.saturating_sub(HID_LAST_OK_NS) > 3_000_000_000
+                    && HID_DIAG_N < 8
+                {
+                    HID_DIAG_N += 1;
+                    drop(r);
+                    if let Some(mut g) = XHCI.try_lock() {
+                        if let Some(c) = g.as_mut() {
+                            ksupport::idt::serial_hex_line("[XR] deq=", c.evt_dequeue as u64);
+                            ksupport::idt::serial_hex_line("[XR] cycle=", c.evt_cycle as u64);
+                            ksupport::idt::serial_hex_line("[XR] ring=", c.evt_ring);
+                            let erdp = read64(runtime_base(c).add(0x20), 0x18);
+                            ksupport::idt::serial_hex_line("[XR] erdp=", erdp);
+                            for i in 0..4usize {
+                                let p = (c.evt_ring as *mut u32).add(i * 4).cast::<u8>();
+                                let d2 = read32(p, 8) as u64;
+                                let d3 = read32(p, 12) as u64;
+                                ksupport::idt::serial_hex_line("[XR] d2=", d2);
+                                ksupport::idt::serial_hex_line("[XR] d3=", d3);
+                            }
+                            let iman = read32(runtime_base(c).add(0x20), 0) as u64;
+                            ksupport::idt::serial_hex_line("[XR] iman=", iman);
+                            // 事件游标处的 TRB（判断是"空环"还是"错位"）
+                            let cur = (c.evt_ring as *mut u32).add(c.evt_dequeue * 4).cast::<u8>();
+                            ksupport::idt::serial_hex_line("[XR] curd3=", read32(cur, 12) as u64);
+                            ksupport::idt::serial_hex_line("[XR] curd2=", read32(cur, 8) as u64);
+                            // HID 端点环状态：tail/cycle + tail 处 TRB + Link TRB
+                            // 的 cycle。QEMU 只认"cycle 与本圈一致"的 TRB，tail
+                            // 失配就是"TRB 没被武装"（永远不会有完成事件）。
+                            let devs: Vec<(usize, usize)> = HID_DEVS
+                                .lock()
+                                .iter()
+                                .map(|d| (d.slot, d.ep))
+                                .collect();
+                            for (slot, ep) in devs {
+                                ksupport::idt::serial_hex_line("[XH] slotep=", ((slot as u64) << 32) | ep as u64);
+                                if let Some(ring) = ep_ring_of(slot, ep) {
+                                    let (tail, cyc) = ep_tail_cycle(slot, ep);
+                                    let base = vmm::phys_win(ring) as *mut u8;
+                                    ksupport::idt::serial_hex_line("[XH] tail=", tail as u64);
+                                    ksupport::idt::serial_hex_line("[XH] cyc=", cyc as u64);
+                                    let tp = base.add(tail * TRB_SIZE);
+                                    ksupport::idt::serial_hex_line("[XH] taild3=", read32(tp, 12) as u64);
+                                    let lp = base.add((RING_TRBS - 1) * TRB_SIZE);
+                                    ksupport::idt::serial_hex_line("[XH] linkd3=", read32(lp, 12) as u64);
+                                }
+                            }
+                            ksupport::idt::serial_hex_line(
+                                "[XR] hid=",
+                                HID_DEVS.lock().len() as u64,
+                            );
+                        }
+                    }
+                    return false;
+                }
+            }
+            false
+        }
         false => {
             let rep = r.remove(0);
             *kind_out = rep.kind as u32;
             *buf = rep.data;
+            unsafe {
+                HID_LAST_OK_NS = now;
+            }
             true
         }
+    }
+}
+
+/// 上次成功弹出报表的时刻(ns) / 现场诊断配额（见 hid_report_pop）。
+static mut HID_LAST_OK_NS: u64 = 0;
+static mut HID_FIRST_NS: u64 = 0;
+static mut HID_DIAG_N: u32 = 0;
+
+/// HID 现场 dump 开关（默认关闭，编译期消除）。排查"输入永久停"时置 true：
+/// 空闲 3s 后打事件环游标/cycle、游标处 TRB、各 HID 端点环 tail/cycle/TRB。
+const HID_DIAG: bool = false;
+
+/// 复活被退避的中断 IN 端点。
+///
+/// 现场（shfeat 必现"输入永久停"）：快速连打几十条命令后 HID 环打满，
+/// QEMU 对中断 IN 端点回一次 `cc=6`(Stall)——原实现在这里把端点从
+/// HID_DEVS 里 **永久摘除**，之后再没有任何报表被重装/投递：键盘输入
+/// 永久死亡，而 usbdrv 仍在 100ms 轮询空环、tty 仍在 poll、shell 仍在
+/// 等输入——全系统看着都活着，就是没有一个字符进 kbdout。这就是
+/// "命令回显到一半突然不动、提示符再也不回来"的真因。
+///
+/// 正确做法（xHCI 6.2.3）：Stall 会把端点置 HALTED，光重装 TRB 无效，
+/// 必须先 Reset Endpoint 再 Set TR Dequeue Pointer 后才能重新装载。
+fn hid_revive_parked() {
+    let now = ksupport::time::now_ns();
+    let due: Vec<(usize, usize, u64)> = {
+        let reg = HID_DEVS.lock();
+        reg.iter()
+            .filter(|d| d.parked_until != 0 && now >= d.parked_until)
+            .map(|d| (d.slot, d.ep, d.buf))
+            .collect()
+    };
+    if due.is_empty() {
+        return;
+    }
+    // IRQ 上下文正持锁就跳过：下个 100ms 轮到再试。
+    let Some(mut guard) = XHCI.try_lock() else { return };
+    let Some(c) = guard.as_mut() else { return };
+    for (slot, ep, buf) in due {
+        unsafe {
+            // 1) 复位端点：清 HALTED
+            let mut re = Trb::zero();
+            re.0[3] = (TRB_TYPE_RESET_EP << 10) | ((slot as u32) << 24) | ((ep as u32) << 16);
+            let _ = cmd_wait_dl(c, re, 100_000_000);
+            // 2) 重设 dequeue 指针（DCS = 环当前 cycle）
+            if let Some(ring) = ep_ring_of(slot, ep) {
+                let (tail, cycle) = ep_tail_cycle(slot, ep);
+                let deq = ring + (tail as u64) * TRB_SIZE as u64;
+                let mut sd = Trb::zero();
+                sd.0[0] = (deq as u32) | (cycle & 1);
+                sd.0[1] = (deq >> 32) as u32;
+                sd.0[3] = (TRB_TYPE_SET_DEQ << 10) | ((slot as u32) << 24) | ((ep as u32) << 16);
+                let _ = cmd_wait_dl(c, sd, 100_000_000);
+            }
+            // 3) 重新贴一份常驻 Normal TRB
+            let mut t = Trb::zero();
+            t.0[0] = buf as u32;
+            t.0[1] = (buf >> 32) as u32;
+            t.0[2] = 8;
+            t.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5);
+            ep_push_and_ring(c, slot, ep, &mut t);
+        }
+        {
+            let mut reg = HID_DEVS.lock();
+            if let Some(d) = reg.iter_mut().find(|d| d.slot == slot && d.ep == ep) {
+                d.parked_until = 0;
+                d.errs = 0;
+            }
+        }
+        ksupport::idt::serial_hex_line("[XHCI] hid ep revived slot=", slot as u64);
     }
 }
 
@@ -828,13 +1075,40 @@ unsafe fn hid_transfer_event(
         (reg[i].kind, reg[i].buf)
     };
     if cc != CC_SUCCESS && cc != 13 {
-        // 传输错误(如 QEMU tablet 的 cc=6 超时):**摘除该端点,停止重装载**
-        // ——错误→重装→再错误 是无限中断风暴,会吃光整个 CPU(全系统
-        // 卡死级);真机上一次错误也可能意味着设备已失效,宁可摘除。
-        // 单次打点,风暴不再发生。
-        ksupport::idt::serial_hex_line("[XHCI] hid ep error cc=", cc as u64);
-        HID_DEVS.lock().remove(i);
-        return;
+        // 传输错误(如 QEMU 环满后的 cc=6 Stall)。
+        //
+        // **绝不能像以前那样永久摘除端点**：摘除后没有任何人再重装 TRB，
+        // 键盘输入永久死亡，而类驱动/tty 都还在正常轮询——症状是"命令
+        // 回显到一半卡住、提示符再也不回来"，看起来像整机卡死，实际只是
+        // 输入端点被自己关掉了（shfeat 必现，实测）。
+        //
+        // 也不能在 IRQ 上下文里立刻重试：错误→重装→再错误是无限中断
+        // 风暴（会吃光 CPU）。所以：前 2 次立即重装（瞬时错误自愈），
+        // 第 3 次起退避 1s，由 hid_report_pop 的 100ms 轮询节奏复活
+        // （最多 1 次/s，见 hid_revive_parked）。
+        let park = {
+            let mut reg = HID_DEVS.lock();
+            match reg.get_mut(i) {
+                Some(e) => {
+                    e.errs = e.errs.saturating_add(1);
+                    if e.errs >= 3 {
+                        e.parked_until =
+                            ksupport::time::now_ns().saturating_add(1_000_000_000);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        ksupport::idt::serial_hex_line("[XHCI] hid ep err cc=", cc as u64);
+        // 错误事件同样要校准 tail（否则重装会与 HC 的 dequeue 错位），
+        // 所以这里不 return，走下面的统一校准 + 重装。
+        if park {
+            ksupport::idt::serial_hex_line("[XHCI] hid ep park slot=", slot as u64);
+            return;
+        }
     }
     if cc == CC_SUCCESS || cc == 13 {
         // CC_SHORT_PACKET:实际收到的字节数 = 装载长度 - remaining
@@ -845,6 +1119,11 @@ unsafe fn hid_transfer_event(
             core::ptr::copy_nonoverlapping(p, report.as_mut_ptr(), got);
             // 原始报表进环,类驱动(usbdrv)解码后经 INPUT_INJECT 注入
             hid_ring_push(kind, &report[..got]);
+        }
+        // 成功一次即清零错误计数(退避中的端点不会有成功事件)。
+        let mut reg = HID_DEVS.lock();
+        if let Some(e) = reg.get_mut(i) {
+            e.errs = 0;
         }
     }
     // 重装载前先校准 tail:NAK 挂起的 retry 会阻塞 QEMU 取环,盲目 +1
@@ -2062,7 +2341,7 @@ unsafe fn configure_hid(
     trb.0[3] = (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | (((slot as u32) & 0xFF) << 24) | 1;
     cmd_wait(c, trb)?;
     // 登记 + 首笔 IN 传输
-    HID_DEVS.lock().push(HidDev { slot, ep: epid, kind, buf });
+    HID_DEVS.lock().push(HidDev { slot, ep: epid, kind, buf, errs: 0, parked_until: 0 });
     let mut t = Trb::zero();
     t.0[0] = buf as u32;
     t.0[1] = (buf >> 32) as u32;

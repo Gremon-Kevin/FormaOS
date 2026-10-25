@@ -110,15 +110,22 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
   const previousSerialPrompts = previous && typeof previous.serial === 'string'
     ? serialPromptCount(previous.serial)
     : -1;
-  // 串口优先：`vm.vga()` 是 QMP pmemsave，会**暂停 vCPU**。此循环以 10Hz
-  // 轮询，连跑一串命令期间会产生几千次暂停——足以把注键/执行时序搅乱
-  // （实测 shfeat 约一半运行卡在"命令已回显但不执行、提示符不回"；
-  //  bootprobe 之前也是被 8MB pmemsave×12 拖死，改串口后稳定）。
-  // 串口是纯内存快照，零成本，且 shell 提示符一定会镜像到串口(fd1)。
+  // 基线串口快照的**长度**：判提示符只看"这条命令新增的输出"。
+  //
+  // 以前比的是全量缓冲的提示符计数，而基线快照几乎总停在提示符行尾：
+  // 下一条命令的回显会把那一行破坏掉（计数 N→N-1），新提示符回来后只
+  // 回到 N —— **永远不可能 > N**，于是每条命令都得靠 VGA 兜底才不超时；
+  // 一旦 VGA 快照不及时（pmemsave 暂停 vCPU、tty 未 blit），就假超时。
+  // 实测量化（`sleep 1 &`）：count 1 → 0 → 1，全程没有 >1。
+  const serialBase = previous && typeof previous.serial === 'string' ? previous.serial.length : -1;
   let lastVgaCheck = 0;
   while (Date.now() < deadline) {
+    if (serialBase >= 0 && serialPromptCount(vm.serial().slice(serialBase)) > 0) {
+      const screen = await vm.vga();
+      vm._lastVga = screen;
+      return screen;
+    }
     if (previousSerialPrompts >= 0 && serialPromptCount(vm.serial()) > previousSerialPrompts) {
-      // 命中后补一次屏幕快照给调用方（多数调用方只用 .text）。
       const screen = await vm.vga();
       vm._lastVga = screen;
       return screen;
