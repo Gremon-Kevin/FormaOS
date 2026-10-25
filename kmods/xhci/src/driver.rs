@@ -821,46 +821,6 @@ fn hid_ring_push(kind: u8, data: &[u8]) {
     hid_waiter_wake();
 }
 
-/// 原位重贴所有 HID 中断端点的 tail TRB（幂等自愈）。
-///
-/// 现场实证（shfeat 卡死时 dump）：键盘端点 `tail=61 cyc=1`，但 tail 处
-/// TRB 的 cycle 位是 **0** —— 也就是说这个 TRB 对 QEMU 是"未生效"的：
-/// 控制器永远不会去取它 → 永远没有完成事件 → 报表永远不到 → 键盘输入
-/// 永久消失（usbdrv、tty、shell 都还在正常轮询，看起来像整机卡住）。
-///
-/// 成因是完成事件里的 tail 校准只移动位置、不重写 TRB：一旦校准点上的
-/// TRB 还是上一圈的（cycle 相反），它就不会被发现。这里用**当前 ring
-/// cycle** 把 tail 位的 TRB 原样重写一遍：
-///   - 健康时：写入内容与原 TRB 完全一致（TRB 是幂等的，QEMU 重取无副作用）；
-///   - 失配时：正好把它救回来。
-/// 不推进 tail、不新增 TRB，所以不会造成双入队/重复报表。
-fn hid_rearm_all() {
-    let devs: Vec<(usize, usize, u64)> = {
-        let reg = HID_DEVS.lock();
-        reg.iter().map(|d| (d.slot, d.ep, d.buf)).collect()
-    };
-    if devs.is_empty() {
-        return;
-    }
-    let Some(mut g) = XHCI.try_lock() else { return };
-    let Some(c) = g.as_mut() else { return };
-    for (slot, ep, buf) in devs {
-        let Some(ring) = ep_ring_of(slot, ep) else { continue };
-        let (idx, cyc) = ep_tail_cycle(slot, ep);
-        unsafe {
-            let base = vmm::phys_win(ring) as *mut Trb;
-            let mut trb = Trb::zero();
-            trb.0[0] = buf as u32;
-            trb.0[1] = (buf >> 32) as u32;
-            trb.0[2] = 8;
-            trb.0[3] = (TRB_TYPE_NORMAL << 10) | (1 << 5) | (cyc & 1); // IOC + cycle
-            write_trb(base.add(idx), &trb);
-            let db = doorbell_base(c);
-            write32(db, slot * 4, ep as u32);
-        }
-    }
-}
-
 /// SYS_UDRV_HID_READ:弹出至多一份原始报表;无报表返回 false(调用方
 /// 可登记等待者后阻塞,见 hid_waiter_register)。
 pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
@@ -887,14 +847,10 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
         }
     }
     let now = ksupport::time::now_ns();
-    // 长时间没报表就原位重贴 tail TRB（幂等自愈，见 hid_rearm_all）。
-    // 每 500ms 一次：健康时是与原内容逐字节相同的写入，几乎无开销。
-    {
-        let idle_ns = now.saturating_sub(unsafe { HID_LAST_OK_NS });
-        if idle_ns > 500_000_000 {
-            hid_rearm_all();
-        }
-    }
+    // 长时间没报表时**不要**去"重贴 tail"：`ep_tail_cycle` 指向的是
+    // **下一个空闲槽**，已武装的 TRB 在 tail-1。往 tail 写 TRB 等于多武装
+    // 一个 → 每个按键产生两次完成 → 报表错乱/首字符丢失（实测 dactest
+    // 被打成 actest）。端点的野状态交给"错误退避 + 复活"那条路径。
     let mut r = HID_RING.lock();
     match r.is_empty() {
         true => {
