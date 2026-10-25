@@ -166,7 +166,7 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
       const screen = await vm.vga();
       vm._lastVga = screen;
       if (promptCount(screen) > previousPrompts) return screen;
-      if (previous && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
+      if (previous && typeof previous.text === 'string' && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
     }
     await sleep(100);
   }
@@ -470,9 +470,17 @@ class Vm {
       await sleep(120 - (Date.now() - this._lastLineAt));
     }
     this._lastLineAt = Date.now();
-    const before = await this.vga();
+    // **不要**在这里无条件抓 `vm.vga()`：它是 QMP pmemsave(8MB)，会暂停
+    // vCPU。bootprobe 23 条命令 = 23 次暂停，足以把后台作业(fork/exec)的
+    // 时序搅乱 —— 实测每条都抓时 bootprobe 4/4 卡死在 `sleep 1 > file &`。
+    // 只有 `wait:false`（调用方要"屏幕变化"）才需要预先拍快照。
+    const before = wait ? null : await this.vga();
     const beforeSerial = this.serial();
-    const prev = { text: before.text, rows: before.rows, serial: beforeSerial };
+    const prev = {
+      text: before ? before.text : undefined,
+      rows: before ? before.rows : undefined,
+      serial: beforeSerial,
+    };
     // HID 通路（QEMU send-key → xHCI → usbdrv → kbdout）偶发**整体停摆**：
     // 已确认 12 轮同序列走串口输入 100% 正常，走 HID 会卡在"不再回显"。
     // 内核侧根因是 xHCI HID 中断端点超时后不再补投（boot 日志那条
@@ -491,6 +499,7 @@ class Vm {
       // 行，重发不可能造成命令被执行两次。
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) {
+          process.stderr.write(`[harness] line retry #${attempt}: ${JSON.stringify(str.slice(0, 30))}\n`);
           await this.key('ctrl+u'); // 清行（tty VKILL=0x15 / sh 内置编辑器都支持）
           await sleep(150);
         }
