@@ -24,13 +24,11 @@ module.exports = {
     noCrash(vm);
     serialHas(s, '[symtest] start');
     serialHas(s, '[symtest] seed file: PASS');
+    serialHas(s, '[symtest] symlink(): PASS');
     serialHas(s, '[symtest] readlink(): PASS');
+    serialHas(s, '[symtest] hard_link(): PASS');
     serialHas(s, '[symtest] hardlink readback: PASS');
     serialHas(s, '[symtest] done');
-    // TODO(已知缺陷): symlink()/hard_link() 在 root 卷返回 EIO(errno=5)。
-    // 修好后这里补：
-    //   serialHas(s, '[symtest] symlink(): PASS');
-    //   serialHas(s, '[symtest] hard_link(): PASS');
     await vm.stop();
   },
 };

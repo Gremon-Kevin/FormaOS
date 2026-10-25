@@ -12,6 +12,13 @@ fn main() {
     let lnk = "/State/temp/symtest.lnk";
     let hard = "/State/temp/symtest.hard";
 
+    // 幂等：镜像跨运行持久，上一次留下的链接会让 create 报"已存在"。
+    // （内核侧又把 EEXIST 统一映射成 EIO，看起来像"文件系统不支持符号链接"
+    //   ——实测删掉旧文件后 symlink()/hard_link() 都能 PASS。）
+    let _ = std::fs::remove_file(lnk);
+    let _ = std::fs::remove_file(hard);
+    let _ = std::fs::remove_file(src);
+
     if std::fs::write(src, payload).is_ok() {
         out.write_all(b"[symtest] seed file: PASS\n").ok();
     } else {
