@@ -74,6 +74,20 @@ fn main() {
                 io::puts(&expanded[..elen.min(60)]);
                 io::puts(b"\n");
             }
+            // 取证：下一个空闲 fd 号（只前 8 次，避免污染串口）。
+            // 已用它排除"shell fd 泄漏"：管道命令连打时 nextfd 恒定。
+            static FD_N: AtomicU32 = AtomicU32::new(0);
+            if FD_N.fetch_add(1, Ordering::Relaxed) < 8 {
+                let nfd = unsafe {
+                    libc::open(b"/State/.fdprobe\0".as_ptr() as *const libc::c_char,
+                               libc::O_WRONLY | libc::O_CREAT, 0o644)
+                };
+                if nfd >= 0 {
+                    let txt = format!("[sh] nextfd={}\n", nfd);
+                    io::puts(txt.as_bytes());
+                    unsafe { libc::close(nfd) };
+                }
+            }
         }
     }
     history::hist_flush();

@@ -664,8 +664,13 @@ pub fn anon_shm_name_register(shm: u64, name: &[u8]) -> bool {
         slot.name[..n].copy_from_slice(&name[..n]);
         slot.shm = shm;
         slot.in_use = true;
+        let used = t.iter().filter(|e| e.in_use).count();
+        if used >= ANON_SHM_NAME_CAP - 8 {
+            crate::idt::serial_hex_line("[SHM] names_used=", used as u64);
+        }
         return true;
     }
+    crate::idt::serial_hex_line("[SHM] name table FULL cap=", ANON_SHM_NAME_CAP as u64);
     false
 }
 
