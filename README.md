@@ -17,6 +17,7 @@ document under `docs/modules/` for a narrow task.
 node build.js          # build kernel, userspace and disk image
 node build.js test     # build and run regression tests
 node build.js run      # build and start QEMU
+node build.js fpm      # build only the fpm package manager (Forma target)
 ```
 
 Toolchain requirements: Rust from `rust-toolchain.toml`, Node.js, NASM and
@@ -26,45 +27,56 @@ On Windows, `build.js` uses Rust's GNU host toolchain by default to avoid the
 MSYS `link.exe` conflict; set `FORMA_RUSTUP_TOOLCHAIN` to select another
 installed toolchain.
 
-The kernel uses the vendored `redoxfs-0.9.1-fixed/` path dependency (no
+The kernel uses the vendored `third_party/redoxfs/` path dependency (no
 crates.io download). Image assembly uses the host archiver built from the
 same vendor tree; `build.js` points `REDOXFS_AR` at it automatically.
 
 ## Layout
 
 ```text
-boot/                  UEFI loader, ESP packaging, root image, and regression tools
-src/core/              architecture, memory, scheduler and synchronization
-src/subsystem/         processes, VFS, IPC and syscalls
-src/modules/           drivers, RedoxFS, procfs and graphics
-userspace/libc/        libc declarations and FormaOS adapter used by the std build
-userspace/libsystem/   libsystem.so: dynamic runtime (syscall wrappers, POSIX layer)
-userspace/<program>/   init, login, shell and command-line programs
-redoxfs-0.9.1-fixed/   vendored RedoxFS 0.9.1 (kernel dependency + host archiver)
+boot/loader/           UEFI bootloader source, assets and docs
+boot/image/            image layout, profiles, RedoxFS image builder
+boot/test/             QEMU harness, regression cases and fixtures
+kernel/src/            architecture, memory, scheduler, VFS, IPC and syscalls
+drivers/kernel/        loadable .kmod drivers
+drivers/user/          user-space driver services
+userspace/libs/        libc, libsystem, dynlinker, dynlib and runtime libraries
+userspace/services/    init, login, sysmgr, devmgr, tty and netstack
+userspace/tools/       shell, ps, edit, diskutils and diagnostics
+userspace/tests/       functional, stress and probe binaries
+packages/fpm/          package manager (self-contained workspace)
+shared/abi/            syscall numbers, structures and wire formats
+shared/concore/        console protocol core shared by kernel and libsystem
+third_party/           vendored dependencies, forks and local patches
+tools/build/           modular build orchestration
+assets/                fonts and icons
 docs/modules/          concise AI context by subsystem
 ```
 
 ## Architecture Contracts
 
-- Kernel target: `x86_64-unknown-none`; userspace targets use
-  `userspace/x86_64-forma-dynamic.json`.
-- Syscall ABI and numbers are shared by `int 0x80` and `syscall/sysret`.
+- Kernel target: `kernel/x86_64-unknown-none.json`; userspace target:
+  `userspace/x86_64-forma.json`.
+- Syscall ABI and numbers are shared by `int 0x80` and `syscall/sysret`;
+  `shared/abi` is the only source of syscall numbers.
 - VFS routes to RedoxFS, ProcFS, or the Dev/Sys service backends; callers must
   not depend on filesystem internals.
-- `/System/bin` is restricted to `init`, `login`, and `sh`; replaceable
-  command-line tools live in `/Tools/coreutils`.
+- `/System/bin` contains image-injected, non-bundle system executables
+  (TCB, recovery and system management); it must not contain tests.
+  Replaceable system commands live in `/Apps/system/coreutils`; test programs
+  live in `/Apps/system/tests` and only appear in the test image profile.
 - Image contents, build targets, dynamic build projects, and focused-test
-  dependencies are declared in `boot/image_config.json` and
-  `boot/test_manifest.json`; do not duplicate those lists in build scripts.
+  dependencies are declared in `boot/image/image_config.json` and
+  `boot/test/test_manifest.json`; do not duplicate those lists in build scripts.
 - The kernel generates its default `PATH` from the image manifest. The shell
   searches `$PATH`, and command completion enumerates its first directory.
-- `target/`, `userspace/target/`, images, logs, and `boot/.redoxfs-image/` are
-  generated artifacts.
+- `*/target/`, `disk.img`, `boot/loader/esp/`, logs, and
+  `boot/test/fixtures/*.img` are generated artifacts.
 
 ## Documentation
 
 - [Filesystems and VFS](docs/modules/filesystem.md)
-- [DSM design](docs/modules/dsm-design.md)
+- [devmgr design](docs/modules/devmgr-design.md)
 - [Service architecture](docs/modules/service-architecture.md)
 - [TTY design](docs/modules/tty-design.md)
 - [GDB stub design](docs/modules/gdb-stub-design.md)

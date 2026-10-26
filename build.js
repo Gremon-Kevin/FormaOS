@@ -3,9 +3,9 @@
 //
 // 用法：
 //   node build.js            默认 build：构建内核+用户态+打包 disk.img
-//   node build.js build      LibOS/Userspace/Kernel 全量构建 + 打包 disk.img
+//   node build.js build      LibOS/Homepace/Kernel 全量构建 + 打包 disk.img
 //   node build.js run        build 后启动 QEMU（GTK 窗口，交互测试）
-//   node build.js test       build 测试镜像后跑 boot/run_tests.js 串口聚合测试
+//   node build.js test       build 测试镜像后跑 boot/test/run_tests.js 串口聚合测试
 //   node build.js test hello boot   只跑指定测试用例（按名匹配）
 //   node build.js test-no-uutils stdhello  跳过 uutils 那步（仅跑 std 测试）
 //   node build.js build-no-uutils  跳过 uutils 构建，直接打包 disk.img
@@ -20,7 +20,7 @@ const cp   = require('child_process');
 const fs   = require('fs');
 const crypto = require('crypto');
 const path = require('path');
-const prepareToolchain = require('./tools/prepare_toolchain.js');
+const prepareToolchain = require('./tools/build/prepare_toolchain.js');
 
 // 构建 std：用本仓库 fork 的 libc 0.2.189 配合 build-std，nightly 不必需。
 // 不 fork libc 时，build-std 会拉 crates.io 上游 libc（[patch] 未生效）。
@@ -40,17 +40,18 @@ process.env.FORMA_RUSTC ||= process.env.FORMA_RUSTC ||
 const RUSTC_BOOTSTRAP = '1';
 const ROOT      = __dirname;
 
-// redoxfs 用 vendored 的 redoxfs-0.9.1-fixed；构建见 mk_redoxfs_disk.js。
+// redoxfs 用 vendored 的 third_party/redoxfs；构建见 mk_redoxfs_disk.js。
 // 打包靠 `redoxfs-ar DISK FOLDER`（mk_redoxfs_disk.js 封装）。
 // 不预设 REDOXFS_AR：clean 会删除 vendored target/，预设路径会变成悬空
 // ENOENT。mk_redoxfs_disk.js 的 vendoredArchiver() 会按需自动重建。
-const KERNEL_TGT = 'x86_64-unknown-none.json';
-const KERNEL_BIN = path.join(ROOT, 'target', 'x86_64-unknown-none', 'release', 'forma-os');
+const KERNEL_DIR = path.join(ROOT, 'kernel');
+const KERNEL_TGT = path.join(KERNEL_DIR, 'x86_64-unknown-none.json');
+const KERNEL_BIN = path.join(KERNEL_DIR, 'target', 'x86_64-unknown-none', 'release', 'forma-os');
 const USER_DIR   = path.join(ROOT, 'userspace');
 // 内核模块（.kmod）：每个驱动独立 crate，固定基址静态 ELF，构建产物
-// 集中在 kmods/target/（CARGO_TARGET_DIR 由 buildKmods 统一注入，共享
+// 集中在 drivers/kernel/target/（CARGO_TARGET_DIR 由 buildKmods 统一注入，共享
 // build-std 缓存——RUSTFLAGS 必须五个 crate 完全一致）。
-const KMODS_DIR    = path.join(ROOT, 'kmods');
+const KMODS_DIR    = path.join(ROOT, 'drivers', 'kernel');
 const KMOD_TGT_DIR = path.join(KMODS_DIR, 'target', 'x86_64-unknown-none', 'release');
 const KMOD_NAMES   = ['ahci', 'virtio_blk', 'nvme', 'xhci', 'virtio_gpu', 'virtio_net'];
 // forma-boot 从 ESP 读取的引导关键模块（BootInfo v4 交接）。
@@ -62,8 +63,8 @@ function readJson(file) {
         throw new Error(`${path.relative(ROOT, file)}: invalid JSON: ${error.message}`);
     }
 }
-const IMAGE_CONFIG = readJson(path.join(ROOT, 'boot', 'image_config.json'));
-const TEST_MANIFEST = readJson(path.join(ROOT, 'boot', 'test_manifest.json'));
+const IMAGE_CONFIG = readJson(path.join(ROOT, 'boot', 'image', 'image_config.json'));
+const TEST_MANIFEST = readJson(path.join(ROOT, 'boot', 'test', 'test_manifest.json'));
 // Keep build-std artifacts separate from the legacy target cache. Cargo does
 // not always invalidate a patched libc inside the build-std dependency graph.
 const DYNAMIC_BUILD = IMAGE_CONFIG.build.targets.dynamic;
@@ -72,9 +73,9 @@ const UUTILS_TARGET_DIR = path.join(ROOT, UUTILS_BUILD.cargo_target_dir);
 const UUTILS_BIN_DIR = path.join(ROOT, UUTILS_BUILD.artifact_dir);
 const DYNAMIC_TGT = path.join(ROOT, DYNAMIC_BUILD.target_spec);
 const DISK       = path.join(ROOT, 'disk.img');
-const UEFI_DIR   = path.join(ROOT, 'boot', 'forma-boot');
+const UEFI_DIR   = path.join(ROOT, 'boot', 'loader');
 const ESP_DIR    = path.join(UEFI_DIR, 'esp');
-const OVMF       = path.join(UEFI_DIR, 'ovmf', 'OVMF.fd');
+const OVMF       = path.join(ROOT, 'third_party', 'ovmf', 'OVMF.fd');
 const ESP_QEMU   = ESP_DIR.replace(/\\/g, '/');
 const QEMU       = process.env.QEMU || 'qemu-system-x86_64';
 // The project uses the GNU host toolchain on Windows. `stable` otherwise
@@ -96,7 +97,7 @@ const DYNAMIC_BUILD_STD_ARGS = [
     '-Zjson-target-spec',
 ];
 
-// --- x86_64-forma-dynamic + std 的规范化构建环境 -------------------------
+// --- x86_64-forma + std 的规范化构建环境 -------------------------
 // cargo 的 unit 哈希 = target + profile + features + RUSTFLAGS + build.rs
 // 观察到的环境变量。同一 CARGO_TARGET_DIR 内只要有一项不同,libc/std 就
 // 会整图重编:此前 workspace / forma_std 包 / diskutils 三步各带一套
@@ -116,7 +117,7 @@ const DYNAMIC_CARGO_TARGET_DIR = path.join(ROOT, 'userspace', 'target');
 // libsystem.so 由独立 workspace 产出;build.rs 的 rerun-if-env-changed
 // 让"设/不设"或不同路径也变成一次全量重编,故所有入口统一传同一值。
 const LIBSYSTEM_LINK_DIR = path.join(
-    ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release',
+    ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release',
 );
 
 function dynamicRustflags(extra = '') {
@@ -193,6 +194,8 @@ function declaredEntries(section) {
     }));
 }
 const PACKAGED_PROGRAMS = ['programs', 'tools', 'user_drivers'].flatMap(declaredEntries);
+// 测试程序只在 test profile 进镜像，release 镜像不包含。
+const TEST_PROGRAMS = declaredEntries('test_programs');
 const FORMA_STD_PACKAGES = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'forma_std')
     .map(entry => entry.name);
@@ -209,9 +212,20 @@ const DISKUTILS_BUILD = IMAGE_CONFIG.build.targets.diskutils;
 const DISKUTILS_COMMANDS = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'diskutils')
     .map(entry => entry.name);
-const DYNAMIC_PACKAGES = PACKAGED_PROGRAMS
-    .filter(entry => entry.buildTarget === 'dynamic')
+// FPM 是独立 workspace（fpm/），按 Forma 目标单独构建；程序随镜像进入 /System/bin。
+const FPM_BUILD = IMAGE_CONFIG.build.targets.forma;
+const FPM_COMMANDS = [...PACKAGED_PROGRAMS, ...TEST_PROGRAMS]
+    .filter(entry => entry.buildTarget === 'forma')
     .map(entry => entry.name);
+const USER_DRIVER_DIR = path.join(ROOT, 'drivers', 'user');
+const USER_DRIVER_COMMANDS = PACKAGED_PROGRAMS
+    .filter(entry => entry.buildTarget === 'dynamic' && IMAGE_CONFIG.user_drivers?.list?.some(e => entryName(e) === entry.name))
+    .map(entry => entry.name);
+const DYNAMIC_PACKAGES = PACKAGED_PROGRAMS
+    .filter(entry => entry.buildTarget === 'dynamic' && !USER_DRIVER_COMMANDS.includes(entry.name))
+    .map(entry => entry.name);
+// 这些名字由 buildDynamicTests 的独立 project 产出，不是 userspace workspace 的 -p 包。
+const DYNAMIC_SPECIAL = ['dynprog', 'dynerror', 'dynlargeimage', 'dynlargesymbols'];
 // 构建 std 与 userspace：dynprog/dynerror/dynlargeimage/dynlargesymbols 经 buildDynamicTests 处理。
 // 同 workspace 构建，避免重复编译。
 const ALL_STD_PACKAGES = [...new Set(
@@ -274,7 +288,7 @@ function buildKernel() {
     console.log('==> [1/3] 构建内核 (release, x86_64-unknown-none)...');
     sh('cargo', ['build', '--release', '--target', KERNEL_TGT, '--features', 'redoxfs',
         '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
-        '-Zjson-target-spec'], { cwd: ROOT });
+        '-Zjson-target-spec'], { cwd: KERNEL_DIR });
 }
 
 // kmod 与内核同为 no_std 自定义 target，但要求零重定位：静态 relocation
@@ -293,7 +307,7 @@ function buildKmods() {
     for (const name of KMOD_NAMES) {
         sh(process.env.FORMA_CARGO, [
             'build', '--release',
-            '--target', '../../x86_64-unknown-none.json',
+            '--target', KERNEL_TGT,
             '-Zbuild-std=core,alloc,compiler_builtins',
             '-Zbuild-std-features=compiler-builtins-mem',
             '-Zjson-target-spec',
@@ -323,7 +337,7 @@ function buildBootloader() {
     const kernelDestination = path.join(ESP_DIR, 'EFI', 'FormaOS', 'kernel.elf');
     fs.mkdirSync(path.dirname(kernelDestination), { recursive: true });
     fs.copyFileSync(KERNEL_BIN, kernelDestination);
-    // 引导关键 .kmod 与 kernel.elf 同目录（forma-boot 的回退链第一站）。
+    // 引导关键 .kmod 与 kernel.elf 同目录（boot/loader 的回退链第一站）。
     for (const name of KMOD_BOOT_CRITICAL) {
         const source = path.join(KMOD_TGT_DIR, `${name}_kmod`);
         requireFile(source, `kmod ${name}`);
@@ -336,13 +350,72 @@ function doCheck() {
     console.log('==> Check PIE kernel...');
     sh('cargo', ['check', '--release', '--target', KERNEL_TGT, '--features', 'redoxfs',
         '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
-        '-Zjson-target-spec'], { cwd: ROOT });
+        '-Zjson-target-spec'], { cwd: KERNEL_DIR });
     console.log('==> Check UEFI bootloader...');
     sh('cargo', [
         'check', '--release', '--target', 'x86_64-unknown-uefi',
         '-Zbuild-std=core,alloc,compiler_builtins',
         '-Zbuild-std-features=compiler-builtins-mem',
     ], { cwd: UEFI_DIR });
+}
+
+function buildFpm() {
+    if (FPM_COMMANDS.length === 0) return;
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
+    console.log(`==> Build fpm (${FPM_COMMANDS.join(', ')}) for Forma target...`);
+    const args = [
+        'build', '--release',
+        '--manifest-path', path.join(ROOT, 'packages', 'fpm', 'Cargo.toml'),
+        '--target', path.join(ROOT, FPM_BUILD.target_spec),
+        '-Zbuild-std=core,alloc,compiler_builtins,std',
+        '-Zbuild-std-features=compiler-builtins-mem',
+        '-Zjson-target-spec',
+        '-p', 'fpm-cli', '--bins',
+    ];
+    // fpm 是独立 workspace，cargo 的 [patch] 不跨 manifest；libc/rustix/nix/
+    // getrandom 必须与镜像其余用户态使用同一套 forma fork。
+    for (const pkg of Object.keys(PATCH_SOURCES)) {
+        args.push('--config',
+            `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
+    }
+    if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
+    sh('cargo', args, {
+        cwd: path.join(ROOT, 'packages', 'fpm'),
+        env: dynamicEnv({
+            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            CARGO_TARGET_DIR: path.join(ROOT, FPM_BUILD.cargo_target_dir),
+        }),
+    });
+    for (const name of FPM_COMMANDS) {
+        requireFile(path.join(ROOT, FPM_BUILD.artifact_dir, name), `fpm program ${name}`);
+    }
+}
+
+function buildUserDrivers() {
+    if (USER_DRIVER_COMMANDS.length === 0) return;
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
+    console.log(`==> Build user drivers (${USER_DRIVER_COMMANDS.join(', ')})...`);
+    const args = [
+        'build', '--release',
+        '--manifest-path', path.join(USER_DRIVER_DIR, 'Cargo.toml'),
+        '--target', DYNAMIC_TGT,
+        '-Zbuild-std=core,alloc,compiler_builtins,std',
+        '-Zbuild-std-features=compiler-builtins-mem',
+        '-Zjson-target-spec',
+        '-p', 'usbdrv',
+    ];
+    for (const pkg of Object.keys(PATCH_SOURCES)) {
+        args.push('--config',
+            `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
+    }
+    if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
+    sh('cargo', args, {
+        cwd: USER_DRIVER_DIR,
+        env: dynamicEnv({
+            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            CARGO_TARGET_DIR: path.join(USER_DRIVER_DIR, 'target'),
+        }),
+    });
 }
 
 function buildUserspace({ skipUutils = false } = {}) {
@@ -357,6 +430,8 @@ function buildUserspace({ skipUutils = false } = {}) {
         ...UUTILS_COMMANDS,
         ...DYNAMIC_PACKAGES,
         ...DISKUTILS_COMMANDS,
+        ...FPM_COMMANDS,
+        ...USER_DRIVER_COMMANDS,
         'diskutils',
         'forma-std-app',
         // forma-std-app 聚合 forma-std 工作区构建入口；futextest / ipctest 为 std 层回归程序。
@@ -387,6 +462,8 @@ function buildUserspace({ skipUutils = false } = {}) {
     buildShadow();
     buildDiskutils();
     buildSudoRs();
+    buildFpm();
+    buildUserDrivers();
 }
 
 function buildUutils() {
@@ -429,7 +506,7 @@ function buildUutils() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -503,7 +580,7 @@ function prepareShadowSource() {
         ['/etc/passwd', '/Config/accounts/passwd'],
         ['/etc/group', '/Config/accounts/group'],
         ['/etc/login.defs', '/Config/login.defs'],
-        ['/etc/skel', '/Users/skel'],
+        ['/etc/skel', '/Home/skel'],
         ['/etc/shells', '/Config/shells'],
         ['/etc/.pwd.lock', '/Config/accounts/.pwd.lock'],
         ['/etc/subuid', '/Config/accounts/subuid'],
@@ -641,7 +718,7 @@ function buildSudoRs() {
         '--bin', 'sudo',
         '--bin', 'su',
         '--config', 'profile.release.lto=true',
-        '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
+        '--config', 'target.x86_64-forma.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
         '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
@@ -660,7 +737,7 @@ function buildSudoRs() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -704,7 +781,7 @@ function buildShadow() {
         '--config', 'profile.release.lto=true',
         // 缓存目录向上没有 userspace/.cargo 的 target linker 配置，显式给
         // forma-lld-wrapper（-lcrypt→-lsystem、-pie 丢弃等都在 wrapper 里）。
-        '--config', 'target.x86_64-forma-dynamic.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
+        '--config', 'target.x86_64-forma.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
         '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
         '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
         '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
@@ -727,7 +804,7 @@ function buildShadow() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
-            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma-dynamic', 'release'),
+            FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
                 : '--cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined,
@@ -774,8 +851,11 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
         !FORMA_STD_PACKAGES.includes(name)
         && !UUTILS_COMMANDS.includes(name)
         && !DYNAMIC_PACKAGES.includes(name)
+        && !DYNAMIC_SPECIAL.includes(name)
         && !SHADOW_COMMANDS.includes(name)
         && !DISKUTILS_COMMANDS.includes(name)
+        && !FPM_COMMANDS.includes(name)
+        && !USER_DRIVER_COMMANDS.includes(name)
         && !PACKAGED_PROGRAMS.some(p => p.name === name && p.buildTarget === 'sudo-rs')
     );
     if (legacy.length > 0) {
@@ -804,6 +884,8 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     if (selected.some(name => SHADOW_COMMANDS.includes(name))) buildShadow();
     if (selected.some(name => DISKUTILS_COMMANDS.includes(name))) buildDiskutils();
     if (selected.some(entry => PACKAGED_PROGRAMS.some(p => p.name === entry && p.buildTarget === 'sudo-rs'))) buildSudoRs();
+    buildFpm();
+    buildUserDrivers();
 }
 
 function buildDynamicTests(projectFilter) {
@@ -994,13 +1076,17 @@ function exportElfDynamicSymbols(file, symbolNames) {
     fs.writeFileSync(file, data);
 }
 
-function packDisk({ skipUutils = false } = {}) {
+function packDisk({ skipUutils = false, includeTests = false } = {}) {
     requireFile(KERNEL_BIN, 'kernel');
     const staging = `${DISK}.tmp-${process.pid}`;
     removeFile(staging);
-    const args = ['boot/mk_redoxfs_disk.js'];
+    const args = ['boot/image/mk_redoxfs_disk.js'];
+    if (includeTests) args.push('--include-tests', 'yes');
     const missing = [];
-    for (const entry of PACKAGED_PROGRAMS) {
+    const imageEntries = includeTests
+        ? [...PACKAGED_PROGRAMS, ...TEST_PROGRAMS]
+        : PACKAGED_PROGRAMS;
+    for (const entry of imageEntries) {
         const artifactDir = IMAGE_CONFIG.build?.targets?.[entry.buildTarget]?.artifact_dir;
         const output = artifactDir ? path.join(ROOT, artifactDir) : null;
         if (!output) throw new BuildError(`no artifact directory for ${entry.buildTarget}`);
@@ -1041,16 +1127,16 @@ function packDisk({ skipUutils = false } = {}) {
     }
 }
 
-function doDynamicBuild(userPackages = null, { skipUutils = false } = {}) {
+function doDynamicBuild(userPackages = null, { skipUutils = false, includeTests = false } = {}) {
     buildKernel();
     buildKmods();
     buildBootloader();
     if (userPackages) buildUserspacePackages(userPackages, { skipUutils });
     else buildUserspace({ skipUutils });
-    packDisk({ skipUutils });
+    packDisk({ skipUutils, includeTests });
 }
 
-function doFocusedBuild(filters, { skipUutils = false } = {}) {
+function doFocusedBuild(filters, { skipUutils = false, includeTests = true } = {}) {
     // packDisk() creates one coherent system image rather than a per-test
     // subset. A clean tree therefore needs every non-uutils image program,
     // even when the caller selected only one regression. Keep the selected
@@ -1060,6 +1146,7 @@ function doFocusedBuild(filters, { skipUutils = false } = {}) {
         ...PACKAGED_PROGRAMS
             .filter(entry => entry.buildTarget !== 'uutils')
             .map(entry => entry.name),
+        ...TEST_PROGRAMS.map(entry => entry.name),
     ];
     let hasDynamic = false;
     for (const name of filters) {
@@ -1070,13 +1157,13 @@ function doFocusedBuild(filters, { skipUutils = false } = {}) {
     // Dynamic regressions exercise the loader and need no coreutils. Keeping
     // uutils out of this path also prevents unrelated host-libc link failures
     // from masking a dynamic-loader result.
-    if (hasDynamic) doDynamicBuild(packages, { skipUutils: true });
+    if (hasDynamic) doDynamicBuild(packages, { skipUutils: true, includeTests });
     else {
         buildKernel();
         buildKmods();
         buildBootloader();
         buildUserspacePackages(packages, { skipUutils });
-        packDisk({ skipUutils });
+        packDisk({ skipUutils, includeTests });
     }
     return true;
 }
@@ -1106,13 +1193,13 @@ function doTestFast({ skipUutils = false } = {}) {
     const requested = process.argv.slice(3)
         .map(n => TEST_MANIFEST.aliases?.[n] || n);
     const filters = skipUutils ? filterTestsForUutils(requested) : requested;
-    if (filters.length === 0) doDynamicBuild(null, { skipUutils });
-    else if (!doFocusedBuild(filters, { skipUutils })) {
+    if (filters.length === 0) doDynamicBuild(null, { skipUutils, includeTests: true });
+    else if (!doFocusedBuild(filters, { skipUutils, includeTests: true })) {
         console.warn('   Unknown test filter; falling back to a full build');
-        doDynamicBuild(null, { skipUutils });
+        doDynamicBuild(null, { skipUutils, includeTests: true });
     }
     console.log('\n==> Running boot regression tests...');
-    sh('node', ['boot/run_tests.js', ...filters], { cwd: ROOT });
+    sh('node', ['boot/test/run_tests.js', ...filters], { cwd: ROOT });
 }
 
 function doBuild() {
@@ -1127,6 +1214,12 @@ function doBuildNoUutils() {
     doVerify();
     doDynamicBuild(null, { skipUutils: true });
     console.log('\n==> 打包 disk.img（含 uutils）: ' + DISK);
+}
+
+function doBuildFpm() {
+    buildFpm();
+    console.log(`\n==> fpm 构建完成: ${FPM_COMMANDS.join(', ')}`);
+    console.log(`    产物目录: ${path.join(ROOT, FPM_BUILD.artifact_dir)}`);
 }
 
 function doRun() {
@@ -1195,7 +1288,7 @@ function removeTargetDirectories(root) {
 // 离线运行（node build.js verify），不依赖 QEMU。
 function doVerify() {
     const problems = [];
-    const abiDir = path.join(ROOT, 'abi', 'src');
+    const abiDir = path.join(ROOT, 'shared', 'abi', 'src');
     const abiFiles = [];
     (function walk(dir) {
         for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -1220,7 +1313,7 @@ function doVerify() {
     if (numbers.size === 0) problems.push('no SYS_ constants found under abi/src');
 
     // 2. abi 之外禁止：第二 SYS_ 数字表 / #[path] 包含 abi / asm 硬编号
-    const scanRoots = [path.join(ROOT, 'src'), path.join(ROOT, 'userspace')];
+    const scanRoots = [path.join(ROOT, 'kernel', 'src'), path.join(ROOT, 'userspace'), path.join(ROOT, 'drivers')];
     for (const rootDir of scanRoots) {
         (function walk(dir) {
             if (dir.includes(`${path.sep}target${path.sep}`) || /\\target$/.test(dir) || dir.endsWith(`${path.sep}abi`)) return;
@@ -1289,8 +1382,9 @@ function doClean() {
     ]) removeFileIfPresent(file);
     rmrf(path.join(UEFI_DIR, 'esp'));
 
-    const bootDir = path.join(ROOT, 'boot');
-    if (fs.existsSync(bootDir)) {
+    const bootDirs = [path.join(ROOT, 'boot', 'image'), path.join(ROOT, 'boot', 'test')];
+    for (const bootDir of bootDirs) {
+        if (!fs.existsSync(bootDir)) continue;
         for (const name of fs.readdirSync(bootDir)) {
             if (name.startsWith('.redoxfs-image-')) rmrf(path.join(bootDir, name));
             if (/^_serial_.*\.log$/.test(name) || /^_iret_.*\.log$/.test(name)) {
@@ -1316,10 +1410,11 @@ switch (cmd) {
     case 'test-no-uutils': doTestFast({ skipUutils: true }); break;
     case 'build-no-uutils': doBuildNoUutils(); break;
     case 'dynamic-test': doDynamicBuild(null, { skipUutils: true }); break;
+    case 'fpm': doBuildFpm(); break;
     case 'pack-no-uutils': packDisk({ skipUutils: true }); break;
     case 'clean': doClean(); break;
     case 'verify': doVerify(); break;
     default:
-        console.log('用法: node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|clean]');
+        console.log('用法: node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|fpm|pack-no-uutils|clean|verify]');
         process.exit(1);
 }

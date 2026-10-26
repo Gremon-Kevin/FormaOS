@@ -97,7 +97,7 @@ GDB 标准帧：rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8-r15, rip, eflags, cs,
 ## 8. 文件布局
 
 ```
-src/modules/debug/
+kernel/src/debug/
   gdbstub.rs      # RSP 状态机 + 包解析
   gdb_io.rs       # UART 读写抽象（串口/UDP 可替换）
   gdb_break.rs    # 断点表管理

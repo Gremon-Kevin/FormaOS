@@ -2,7 +2,7 @@
 //!
 //! 模型:批量控制操作(cookie 关联)+ 完成事件以 CQE 消息发回
 //! completion_port(端口 = 统一等待/唤醒原语)。数据面走 SHM 无锁环
-//! (libdsm),IOQ 只碰控制与门铃。no_std;ioq_submit 声明走 libsystem-sys
+//! (libdevmgr),IOQ 只碰控制与门铃。no_std;ioq_submit 声明走 libsystem-sys
 //! 声明层(2026-10-21 起不手抄 extern)。
 #![no_std]
 

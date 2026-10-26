@@ -15,7 +15,7 @@
 // libc 是 build-std 依赖图成员：cargo 对该图中经 patch 引入的新依赖节点
 // 不注入 core（forma-abi 会 E0463），故用 #[path] 文件包含。
 // 单一来源不变：指向 abi/src/lib.rs（forma-abi crate 本体）。
-#[path = "../../../../../abi/src/lib.rs"]
+#[path = "../../../../../shared/abi/src/lib.rs"]
 mod abi;
 
 use crate::*;
@@ -222,8 +222,8 @@ pub const SYS_signal_post: c_long = abi::SYS_SIGNAL_POST as c_long;
 pub const SYS_signal_wait: c_long = abi::SYS_SIGNAL_WAIT as c_long;
 pub const SYS_signal_trywait: c_long = abi::SYS_SIGNAL_TRYWAIT as c_long;
 pub const SYS_cap_close: c_long = abi::SYS_CAP_CLOSE as c_long;
-pub const SYS_dsm_lookup: c_long = abi::SYS_DSM_LOOKUP as c_long;
-pub const SYS_dsm_attach: c_long = abi::SYS_DSM_ATTACH as c_long;
+pub const SYS_devmgr_lookup: c_long = abi::SYS_DEVMGR_LOOKUP as c_long;
+pub const SYS_devmgr_attach: c_long = abi::SYS_DEVMGR_ATTACH as c_long;
 pub const SYS_swapout: c_long = abi::SYS_SWAPOUT as c_long;
 pub const SYS_system_write: c_long = abi::SYS_SYSTEM_WRITE as c_long;
 pub const SYS_tty_col: c_long = abi::SYS_TTY_COL as c_long;

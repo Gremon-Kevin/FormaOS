@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 std-entry = []
 
 [dependencies]
-abi = { path = "../../../../abi" }
+abi = { path = "../../../../shared/abi" }
 
 [profile.release]
 opt-level = "s"

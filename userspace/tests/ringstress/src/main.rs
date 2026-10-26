@@ -1,5 +1,5 @@
 
-// ringstress — libdsm 共享内存数据通道压测（DSM M1）
+// ringstress — libdevmgr 共享内存数据通道压测（devmgr M1）
 //
 // 覆盖：
 //   1) SPSC 环形缓冲：父(生产者)写 1000 条 → fork 后子(消费者)读回校验
@@ -10,7 +10,7 @@
 #![feature(restricted_std)]
 
 
-use libdsm::{FramePoolHeader, RingHeader, DSM_MAGIC};
+use libdevmgr::{FramePoolHeader, RingHeader, DEVMGR_MAGIC};
 
 const SYS_exit: u64 = 1;
 const SYS_fork: u64 = 2;
@@ -111,7 +111,7 @@ fn main() {
     if !ring.init(RING_CAP, RING_SLOT, 0) {
         fail("ring init");
     }
-    if !ring.valid() || ring.magic != DSM_MAGIC {
+    if !ring.valid() || ring.magic != DEVMGR_MAGIC {
         fail("ring magic");
     }
 

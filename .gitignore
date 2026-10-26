@@ -14,10 +14,10 @@
 /hdd.img
 /redoxfs-*.img
 /_std-migration-backup-*/
-/boot/.redoxfs-image/
+/boot/image/.redoxfs-image/
 /userspace/target-std-fresh*/
-/boot/_serial_*.log
-/boot/_iret_*.log
+/boot/test/_serial_*.log
+/boot/test/_iret_*.log
 /userspace/build-errors-*.txt
 
 # Logs / debug output
@@ -32,7 +32,7 @@
 shot*.png
 diag*.png
 screen.png
-/boot/.redoxfs-image-*/
+/boot/image/.redoxfs-image-*/
 
 # Local cargo config (machine-specific toolchain paths)
 .cargo/config.toml
@@ -56,22 +56,22 @@ disk.img.bak
 
 # Local hardlink/multicall scratch
 /_linktest/
-boot/.formaos-cache-key.pem
+boot/image/.formaos-cache-key.pem
 # 测试/诊断临时产物
-boot/_*.out
-boot/_*.log
-boot/_*.json
-boot/_*.bin
-boot/flight*.bin
-boot/data.img
-boot/data2.img
-boot/_serial_*.log
+boot/test/_*.out
+boot/test/_*.log
+boot/test/_*.json
+boot/test/_*.bin
+boot/test/fixtures/flight*.bin
+boot/test/fixtures/data.img
+boot/test/fixtures/data2.img
+boot/test/_serial_*.log
 
 # 2026-10-21 清理补丁:run_tests.js 无参时 require boot/tests/ 下全部 .js,
 # 下划线开头的取证脚本会混进全量跑 → 既删存量也挡增量。
-boot/tests/_*
+boot/test/cases/_*
 *.pcap
-boot/forma-boot/esp/NvVars
+boot/loader/esp/
 
 # 本机会话配置
 .claude/

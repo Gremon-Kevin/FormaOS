@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
-abi = { path = "../../../abi" }
+abi = { path = "../../../shared/abi" }
 [[bin]]
 name = "killtest"
 path = "src/main.rs"

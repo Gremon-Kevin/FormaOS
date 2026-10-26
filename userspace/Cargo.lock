@@ -177,6 +177,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "devlist"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "devmgr"
 version = "0.1.0"
 dependencies = [
@@ -205,14 +213,6 @@ dependencies = [
 
 [[package]]
 name = "drvdemo"
-version = "0.1.0"
-dependencies = [
- "libc",
- "libsystem-sys",
-]
-
-[[package]]
-name = "dsm_list"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -329,7 +329,7 @@ name = "fpstress"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libdsm",
+ "libdevmgr",
  "libsystem-sys",
 ]
 
@@ -429,7 +429,7 @@ name = "libc"
 version = "0.2.189"
 
 [[package]]
-name = "libdsm"
+name = "libdevmgr"
 version = "0.1.0"
 
 [[package]]
@@ -562,11 +562,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "redoxfs-resize"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "ringstress"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libdsm",
+ "libdevmgr",
 ]
 
 [[package]]
@@ -858,15 +866,6 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
-
-[[package]]
-name = "usbdrv"
-version = "0.1.0"
-dependencies = [
- "abi",
- "libc",
- "libsystem-sys",
-]
 
 [[package]]
 name = "version_check"

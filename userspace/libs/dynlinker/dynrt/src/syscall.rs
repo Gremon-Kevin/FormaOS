@@ -64,8 +64,8 @@ pub const SYS_SETGID: u32 = abi::SYS_SETGID;
 pub const SYS_SYSTEM_WRITE: u32 = abi::SYS_SYSTEM_WRITE;
 pub const SYS_SCHEDSTAT: u32 = abi::SYS_SCHEDSTAT;
 pub const SYS_SWAPOUT: u32 = abi::SYS_SWAPOUT;
-pub const SYS_DSM_LOOKUP: u32 = abi::SYS_DSM_LOOKUP;
-pub const SYS_DSM_ATTACH: u32 = abi::SYS_DSM_ATTACH;
+pub const SYS_DEVMGR_LOOKUP: u32 = abi::SYS_DEVMGR_LOOKUP;
+pub const SYS_DEVMGR_ATTACH: u32 = abi::SYS_DEVMGR_ATTACH;
 pub const SYS_PTY_ALLOC: u32 = abi::SYS_PTY_ALLOC;
 pub const SYS_PTY_QUERY: u32 = abi::SYS_PTY_QUERY;
 pub const SYS_CLOCK_GETTIME: u32 = abi::SYS_CLOCK_GETTIME;
@@ -78,7 +78,7 @@ pub const SYS_ARCH_PRCTL: u32 = abi::SYS_ARCH_PRCTL;
 pub const SYS_MPROTECT: u32 = abi::SYS_MPROTECT;
 pub const SYS_CLONE: u32 = abi::SYS_CLONE;
 pub const SYS_SCHED_YIELD: u32 = abi::SYS_SCHED_YIELD;
-/// S1: POSIX 调度类 syscall（内核编号 143/144/145，见 src/subsystem/syscall）。
+/// S1: POSIX 调度类 syscall（内核编号 143/144/145，见 kernel/src/syscall）。
 pub const SYS_SCHED_GETPARAM: u32 = abi::SYS_SCHED_GETPARAM;
 pub const SYS_SCHED_SETSCHEDULER: u32 = abi::SYS_SCHED_SETSCHEDULER;
 pub const SYS_SCHED_GETSCHEDULER: u32 = abi::SYS_SCHED_GETSCHEDULER;
@@ -397,14 +397,14 @@ pub fn waitpid(pid: u32, status: &mut i32) -> i32 {
 }
 
 /// waitpid with options（作业控制：WUNTRACED=2）。
-/// FormaOS DSM：按名查找共享内存段（name 为 NUL 结尾字节串），返回句柄。
-pub fn dsm_lookup(name: &[u8]) -> i32 {
-    unsafe { syscall1(SYS_DSM_LOOKUP, name.as_ptr() as u64) }
+/// FormaOS devmgr：按名查找共享内存段（name 为 NUL 结尾字节串），返回句柄。
+pub fn devmgr_lookup(name: &[u8]) -> i32 {
+    unsafe { syscall1(SYS_DEVMGR_LOOKUP, name.as_ptr() as u64) }
 }
 
-/// FormaOS DSM：映射共享内存段，返回用户虚拟地址。
-pub fn dsm_attach(shm: u64) -> i32 {
-    unsafe { syscall1(SYS_DSM_ATTACH, shm) }
+/// FormaOS devmgr：映射共享内存段，返回用户虚拟地址。
+pub fn devmgr_attach(shm: u64) -> i32 {
+    unsafe { syscall1(SYS_DEVMGR_ATTACH, shm) }
 }
 
 /// FormaOS pty：分配 pty（flags=1 为控制台槽位 0），路径写入 path。

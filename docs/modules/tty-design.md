@@ -53,7 +53,7 @@
 
 * 当前无 GUI，tty 即主入口；"GUI 崩溃后应急后备" 是未来定位。
 
-## 2. 内核 pty 原语（新增 `src/subsystem/vfs/pty.rs`）
+## 2. 内核 pty 原语（新增 `kernel/src/vfs/pty.rs`）
 
 ### 2.1 对象模型
 
@@ -295,7 +295,7 @@ services.conf 追加：
 > **P0 / P1 已完成（2026-09-12 本地构建 + 串口直验）**：
 > - P0：`run_p0.py`（等 shell prompt 后运行 ptystress）——**10/10 全 PASS**：alloc /dev/pts/1、locked slave EACCES、unlock、master→slave、slave→master、close master→EOF、fork 阻塞读唤醒、EOF2（slave 全关→master read==0）、16KB 压力、乱序关闭 100 轮、**双 tty 防呆（console 槽位 0 EBUSY）**。
 > - P1：`run_p1_full.py`——**全 PASS**：login root/root → shell 可交互；**sendkey 注入 100 键 canonical 回显完整无丢键**；ps 多行输出完整无丢输出；pwd 正常；退格编辑（abcdef 退 3 格 + g → abcg）生效。
-> - 实现落点：内核 `src/subsystem/ipc/pty.rs` + syscall 370（三参：path/max_len/flags，flags&1=console）+ `src/subsystem/syscall/sys_fs.rs`（sys_read 三分支 waiter 模式）；用户态 `userspace/tty`（控制台 pty + kbdout 收编 + libtty 行规程 + ONLCR）+ `userspace/libtty`（no_std 行规程库）+ `userspace/login`、`userspace/sh`（迁移 /dev/pts/0 标准 fd）；init 看门狗纳入 tty。
+> - 实现落点：内核 `kernel/src/ipc/pty.rs` + syscall 370（三参：path/max_len/flags，flags&1=console）+ `kernel/src/syscall/sys_fs.rs`（sys_read 三分支 waiter 模式）；用户态 `userspace/tty`（控制台 pty + kbdout 收编 + libtty 行规程 + ONLCR）+ `userspace/libtty`（no_std 行规程库）+ `userspace/login`、`userspace/sh`（迁移 /dev/pts/0 标准 fd）；init 看门狗纳入 tty。
 > - 待办（P3 起）：多 pty IPC、崩溃恢复、安全回归、降权；P4 看门狗长跑。
 >
 > **P2 已完成（2026-09-13 本地构建 + 串口直验，`_verify_p2.py`）**：

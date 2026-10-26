@@ -1,0 +1,33 @@
+[package]
+name = "forma-os"
+version = "0.21.0"
+edition = "2021"
+autolib = false
+
+[features]
+default = ["redoxfs"]
+redoxfs = []
+
+[[bin]]
+name = "forma-os"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+
+[dependencies]
+abi = { path = "../shared/abi" }
+# console 协议核心(UTF-8 增量解码 + ANSI/CSI 状态机):内核 vga.rs 与
+# 用户态 libsystem fbconsole.rs 同一份实现,字节流端口语义零漂移。
+concore = { path = "../shared/concore" }
+redoxfs = { path = "../third_party/redoxfs", default-features = false, features = ["log"] }
+redox_syscall = { version = "0.9.0", default-features = false }
+chacha20 = { version = "0.10.1", default-features = false, features = ["cipher"] }
+# FAT32 读写/格式化(no_std 自带 io 抽象;LFN+unicode 长文件名)
+fatfs = { git = "https://github.com/rafalh/rust-fatfs", default-features = false, features = ["alloc"] }

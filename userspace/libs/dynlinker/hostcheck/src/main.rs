@@ -1,6 +1,6 @@
 use fontdue::{Font, FontSettings};
 fn main() {
-    let bytes = std::fs::read("D:/formasrc/boot/forma-boot/assets/fonts/NotoSansMonoCJKsc-Regular.otf").unwrap();
+    let bytes = std::fs::read("D:/formasrc/boot/loader/assets/fonts/NotoSansMonoCJKsc-Regular.otf").unwrap();
     println!("read {} bytes", bytes.len());
     let t0 = std::time::Instant::now();
     let font = Font::from_bytes(bytes, FontSettings::default()).unwrap();

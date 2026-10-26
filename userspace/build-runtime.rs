@@ -21,7 +21,7 @@ pub fn link_system() {
         let mut cur = manifest.to_path_buf();
         for _ in 0..6 {
             for base in [cur.join("libsystem"), cur.join("libs/libsystem")] {
-                let rel = base.join("target/x86_64-forma-dynamic/release");
+                let rel = base.join("target/x86_64-forma/release");
                 if rel.join("deps").is_dir() {
                     dir = rel.join("deps").to_string_lossy().into_owned();
                     break;
@@ -71,11 +71,11 @@ pub fn link_dynlib() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut cur = manifest.to_path_buf();
         for _ in 0..6 {
-            let rel = cur.join("target/x86_64-forma-dynamic/release");
+            let rel = cur.join("target/x86_64-forma/release");
             if rel.join("libdynprobe.so").exists() {
                 return rel.to_string_lossy().into_owned();
             }
-            let rel = cur.join("libs/dynlib/target/x86_64-forma-dynamic/release");
+            let rel = cur.join("libs/dynlib/target/x86_64-forma/release");
             if rel.join("libdynprobe.so").exists() {
                 return rel.to_string_lossy().into_owned();
             }

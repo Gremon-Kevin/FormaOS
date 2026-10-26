@@ -16,18 +16,18 @@ fs_driver.rs  ← FsBackend 固有门面（Errno 签名，POSIX 边界）+ with_
     ├─ FsBackend::Dev   → ServiceFs::DEV → 转发 devmgr（共享通道 devmgr-io）
     └─ FsBackend::Sys   → ServiceFs::SYS → 转发 sysmgr（共享通道 sysmgr-io）
         ↓
-subsystem/vfs/filesystem.rs ← FileSystem trait（唯一 FS 契约）
+kernel/src/vfs/filesystem.rs ← FileSystem trait（唯一 FS 契约）
         ↓
-modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
+kernel/src/fs/*         ← 具体实现（redoxfs_fs / procfs / …）
 ```
 
-- `FileSystem` trait（`src/subsystem/vfs/filesystem.rs`）：`exists/lookup/read_at/write_at/
+- `FileSystem` trait（`kernel/src/vfs/filesystem.rs`）：`exists/lookup/read_at/write_at/
   append/truncate/create/unlink/mkdir/rmdir/rename/chmod/symlink/readlink/mkfifo/hardlink/
   readdir/readdir_typed/readonly/resize`，另含 node-id 直读直写接口
   （`read_at_node_id/write_at_node_id/resolve_node_id`，供 mmap 文件映射/共享帧写回使用；
   不支持的 FS 默认 EINVAL/0），附带 `FsError`（12 种错误码，与 vfs::Errno 双向 `From`）与
   `readdir_typed` 默认实现。
-- `FsBackend`（`src/subsystem/vfs/fs_driver.rs`）：静态多路复用器。固有方法
+- `FsBackend`（`kernel/src/vfs/fs_driver.rs`）：静态多路复用器。固有方法
   （Errno 签名）是调用方的唯一调用面，内部 `impl FileSystem for FsBackend`
   逐方法经 `with_fs` 路由到具体 FS；换 FS 只改 `with_fs` 分支。
 - `ServiceFs`（同文件）：`/dev`、`/sys` 的一等 FileSystem 实现，RPC 转发到
@@ -40,21 +40,21 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 | # | 位置 | 耦合内容 | 解耦处理 |
 |---|------|---------|---------|
 | 1 | `src/main.rs` `ahci_boot_worker()` | `match redoxfs_fs::mount()` **未包 cfg** | 包 `#[cfg(feature="redoxfs")]`（已修） |
-| 2 | `src/subsystem/vfs/fs_driver.rs` `with_fs()` | `FsBackend::Redox => f(&redoxfs_fs::RedoxFs)` **未包 cfg** | cfg 门控 + 关闭时回退 ProcFs（已修） |
-| 3 | `src/modules/filesystem/redoxfs_fs.rs` node-id 三方法 | 调用本模块 `read_at_by_node_id` 等 | 模块文件头 `#![cfg(feature="redoxfs")]` 自门控；关闭时 FsBackend 走 FileSystem trait 默认 EINVAL/0 |
-| 4 | `src/subsystem/vfs/fs_driver.rs` `use crate::redoxfs_fs;` | 无条件 use | cfg 门控（已修） |
+| 2 | `kernel/src/vfs/fs_driver.rs` `with_fs()` | `FsBackend::Redox => f(&redoxfs_fs::RedoxFs)` **未包 cfg** | cfg 门控 + 关闭时回退 ProcFs（已修） |
+| 3 | `kernel/src/fs/redoxfs_fs.rs` node-id 三方法 | 调用本模块 `read_at_by_node_id` 等 | 模块文件头 `#![cfg(feature="redoxfs")]` 自门控；关闭时 FsBackend 走 FileSystem trait 默认 EINVAL/0 |
+| 4 | `kernel/src/vfs/fs_driver.rs` `use crate::redoxfs_fs;` | 无条件 use | cfg 门控（已修） |
 | 5 | `src/main.rs` 模块声明 | `mod redoxfs_disk;` `mod redoxfs_fs;`（`#![cfg]` 在模块文件内，保留即可） | 无需改：模块文件自带 `#![cfg(feature="redoxfs")]`，关 feature 时为空模块 |
-| 6 | `Cargo.toml` | `default = ["redoxfs"]`、`redoxfs = { path = "redoxfs-0.9.1-fixed" }` | 保留：feature 开关即解耦开关 |
+| 6 | `Cargo.toml` | `default = ["redoxfs"]`、`redoxfs = { path = "third_party/redoxfs" }` | 保留：feature 开关即解耦开关 |
 | 7 | `procfs.rs` | 无 redoxfs 依赖 | 无 |
-| 8 | `src/modules/driver/ahci.rs` | `#![cfg(feature="redoxfs")]` 把通用 SATA 驱动绑死在 redoxfs 上 | 已移除：AHCI 是根盘通用块设备驱动，换 FS 仍需读盘（已修） |
-| 9 | `src/core/arch/idt_entry.rs` | 无条件 `crate::ahci::handle_interrupt()` | 随 ahci 模块解绑后自然可用（已修） |
+| 8 | `kernel/src/platform/ahci.rs` | `#![cfg(feature="redoxfs")]` 把通用 SATA 驱动绑死在 redoxfs 上 | 已移除：AHCI 是根盘通用块设备驱动，换 FS 仍需读盘（已修） |
+| 9 | `kernel/src/arch/idt_entry.rs` | 无条件 `crate::ahci::handle_interrupt()` | 随 ahci 模块解绑后自然可用（已修） |
 
 关闭 feature 的构建验证：`cargo check --target x86_64-unknown-none.json --no-default-features`
 （预期通过；Redox 后端回退为 Proc 合成只读后端）。
 
 ## 3. 更换文件系统（如原生 FS）的标准步骤
 
-1. 在 `src/modules/filesystem/` 新建 `myfs_fs.rs`，`impl FileSystem for MyFs`
+1. 在 `kernel/src/fs/` 新建 `myfs_fs.rs`，`impl FileSystem for MyFs`
    （实现 `lookup/read_at/write_at/…`；node-id 接口按需实现）。
 2. 在 `src/main.rs` 注册模块：`#[path = "modules/filesystem/myfs_fs.rs"] mod myfs_fs;`
    （内部 `#![cfg(feature="myfs")]` + Cargo feature 开关）。
@@ -72,7 +72,7 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
   完全由目标 FS 决定，不能用"无堆"约束 FS 实现。
   因此内核堆是 FS 的硬依赖：必须支持 SST/多核（`LockedHeap` + cli spinlock）、
   页后备扩展（PMM 帧），并对 double-free / 扩展块头损坏做防御（见
-  `src/core/memory/heap.rs`）。
+  `kernel/src/mm/heap.rs`）。
 - 用户态程序只走 POSIX 层（`/dev`、`/sys` 仅存在于 POSIX 兼容层，转发 devmgr/sysmgr）。
 - 第三方源码（redoxfs、rust-src、libc）一律不改：解耦靠自研适配层完成。
 - node-id 抽象保持 FS 无关，避免 mmap/共享帧写回直接依赖具体 FS。
@@ -80,7 +80,7 @@ modules/filesystem/*         ← 具体实现（redoxfs_fs / procfs / …）
 ## 5. 写后缓冲（write-behind，`vfs_wbuf.rs`）
 
 RedoxFS 的**每一笔** `write_at` 都是完整事务（htree 走查 + 提交屏障），所以
-"用户态按 4 KiB 写 1 MiB（256 次系统调用）"会变成 256 次事务。`src/subsystem/vfs/vfs_wbuf.rs`
+"用户态按 4 KiB 写 1 MiB（256 次系统调用）"会变成 256 次事务。`kernel/src/vfs/vfs_wbuf.rs`
 在 VFS 层把同一 vfd 的连续写聚合成 64 KiB 才下发一次：
 
 - 缓冲表是 `static WBUF: SpinLock<BTreeMap<usize, Wbuf>>`，键是 vfd（dup/fork 共享同一

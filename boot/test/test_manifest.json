@@ -1,0 +1,144 @@
+{
+  "common_packages": [
+    "init",
+    "login",
+    "sh"
+  ],
+  "aliases": {
+    "dynprog": "dynamic",
+    "dynerror": "dynamic_error"
+  },
+  "dynamic_tests": [
+    "relro",
+    "closure",
+    "large_image",
+    "large_symbols",
+    "stdhello"
+  ],
+  "packages": {
+    "boot": [],
+    "dynamic": [],
+    "dynamic_error": [],
+    "relro": [],
+    "closure": [],
+    "large_image": [],
+    "large_symbols": [],
+    "shell": [
+      "ls",
+      "echo",
+      "ps"
+    ],
+    "hello": [
+      "hello"
+    ],
+    "fpm": [
+      "fpm"
+    ],
+    "edit": [
+      "edit",
+      "ls",
+      "cat"
+    ],
+    "forktest": [
+      "forktest"
+    ],
+    "isolation": [
+      "isotest"
+    ],
+    "permissions": [
+      "touch",
+      "ls"
+    ],
+    "platform": [
+      "stdtest",
+      "forktest"
+    ],
+    "signal": [
+      "sigtest"
+    ],
+    "smp": [
+      "echo"
+    ],
+    "stdhello": [
+      "stdhello"
+    ],
+    "stdtest": [
+      "stdtest"
+    ],
+    "stdthread": [
+      "stdthread"
+    ],
+    "aslr": [
+      "aslrprobe"
+    ],
+    "dactest": [
+      "dactest"
+    ],
+    "nettest": [
+      "nettest"
+    ],
+    "fputest": [
+      "fputest"
+    ],
+    "sptest": [
+      "sptest",
+      "cat"
+    ],
+    "sigrepro": [
+      "sigrepro"
+    ],
+    "ioqtest": [
+      "ioqtest"
+    ],
+    "fsmod": [
+      "fsmod"
+    ],
+    "exfattest": [
+      "exfattest"
+    ],
+    "boottime": [],
+    "volumes": [
+      "ls"
+    ],
+    "stress": [
+      "hello",
+      "forktest",
+      "ps"
+    ],
+    "tools_completion": [
+      "stdhello",
+      "stdtest",
+      "stdthread"
+    ],
+    "lockstress": [
+      "lockstress"
+    ],
+    "pagestress": [
+      "pagestress"
+    ],
+    "ptracestress": [
+      "ptracestress"
+    ],
+    "rtstress": [
+      "rtstress"
+    ],
+    "schedstress": [
+      "schedstress"
+    ],
+    "shmstress": [
+      "shmstress"
+    ],
+    "symtest": [
+      "symtest"
+    ],
+    "daccheck": [],
+    "shfeat": [
+      "sh"
+    ],
+    "bootprobe": [],
+    "kbd2": [],
+    "enosys": [
+      "enosys"
+    ]
+  }
+}

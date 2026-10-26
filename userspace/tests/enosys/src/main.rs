@@ -36,7 +36,7 @@ fn sockaddr_in(port: u16, ip: [u8; 4]) -> libc::sockaddr_in {
 
 unsafe fn test_fifo() {
     // FIFO 数据路径:mkfifo → 写端写入 → 读端读出 → 写端关闭 → 读端 EOF。
-    let path = b"/Users/root/enosys_fifo\0";
+    let path = b"/Home/root/enosys_fifo\0";
     let _ = libc::unlink(path.as_ptr() as *const _);
     let r = libc::mkfifo(path.as_ptr() as *const _, 0o600);
     check("mkfifo == 0", r == 0);
@@ -59,7 +59,7 @@ unsafe fn test_fifo() {
     check("fifo EOF(写端关闭后 read==0)", n == 0);
     libc::close(rfd);
     // 设备号 mknod → ENODEV(无设备号命名空间)。
-    let devpath = b"/Users/root/enosys_dev\0";
+    let devpath = b"/Home/root/enosys_dev\0";
     let r = libc::mknod(devpath.as_ptr() as *const _, 0o020000 | 0o600, 0);
     check("mknod(S_IFCHR) → ENODEV", r == -1 && *libc::__errno_location() == libc::ENODEV);
     let _ = libc::unlink(devpath.as_ptr() as *const _);
@@ -165,8 +165,8 @@ unsafe fn test_msg() {
 }
 
 unsafe fn test_sendfile_splice() {
-    let srcp = b"/Users/root/enosys_src\0";
-    let dstp = b"/Users/root/enosys_dst\0";
+    let srcp = b"/Home/root/enosys_src\0";
+    let dstp = b"/Home/root/enosys_dst\0";
     let _ = libc::unlink(srcp.as_ptr() as *const _);
     let _ = libc::unlink(dstp.as_ptr() as *const _);
     let payload: Vec<u8> = (0..20000u32).map(|i| (i % 251) as u8).collect();

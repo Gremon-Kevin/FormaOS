@@ -1,0 +1,13 @@
+[workspace]
+members = ["usbdrv"]
+resolver = "2"
+
+[patch.crates-io]
+libc = { path = "../../userspace/libs/libc" }
+rustix = { path = "../../third_party/rustix" }
+nix = { path = "../../third_party/nix" }
+getrandom = { path = "../../third_party/getrandom-0.4.3" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3

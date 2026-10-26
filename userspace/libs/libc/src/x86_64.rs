@@ -368,7 +368,7 @@ extern "C" {
     pub fn getsid(pid: pid_t) -> pid_t;
     pub fn tcgetpgrp(fd: c_int) -> pid_t;
     pub fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int;
-    // 2026-10-21 声明层去重：dsm_lookup/attach、pty_alloc/query
+    // 2026-10-21 声明层去重：devmgr_lookup/attach、pty_alloc/query
     // 与 libsystem-sys(libsystem::api) 的声明重复且经 libc 路径零调用者，
     // 已删除——私有扩展接口只由 libSystem 自己的绑定层暴露。
     pub fn setsid() -> pid_t;

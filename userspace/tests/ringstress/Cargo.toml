@@ -9,4 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
-libdsm = { path = "../../libs/libdsm" }
+libdevmgr = { path = "../../libs/libdevmgr" }

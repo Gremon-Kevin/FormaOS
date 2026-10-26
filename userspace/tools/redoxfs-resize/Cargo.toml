@@ -1,0 +1,12 @@
+[package]
+name = "redoxfs-resize"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+
+[[bin]]
+name = "redoxfs-resize"
+path = "src/main.rs"

@@ -1,0 +1,726 @@
+//! Kmod 装载器与注册中心：内核态驱动（.kmod）的运行时设施。
+//!
+//! .kmod 是固定基址静态 ELF（见 `abi::kmod` 模块头注释）：
+//!   - 引导关键模块（ahci/virtio_blk）由 forma-boot 从 ESP 读进内存、
+//!     经 BootInfo v4 交接，本模块在挂盘 worker 里装载；
+//!   - 其余模块（xhci/virtio_gpu/virtio_net）在根文件系统挂载后由
+//!     [`load_disk_module`] 从 /System/drivers/kernel/ 读盘装载。
+//!
+//! 本模块职责：
+//!   1. 构造 [`KmodApi`]（内核 → kmod 服务函数表，全部 sysv64 桥接）；
+//!   2. ELF 解析 + PMM 取帧 + `map_kernel_aperture` 映射（可执行，无 NX）
+//!      + 段拷贝 + 调入口拿 [`KmodExports`]；
+//!   3. IRQ hook 表（kmod init 经 api.register_irq 注册，idt_entry 查表分发）；
+//!   4. exports 访问器：blkcache/sys_udrv/sched/socket 等内核消费者
+//!      从这里拿驱动出口（未装载 = None，消费者按 absent 降级）。
+//!
+//! 布局纪律：桥接函数只做 ABI 转换，不夹业务逻辑；KmodApi 在 const
+//! 上下文构造一次（函数指针全是内核 .text 静址）。
+
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use alloc::vec::Vec;
+use abi::kmod::*;
+
+use crate::sync::SpinLock;
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：console / port I/O
+// ---------------------------------------------------------------------------
+
+unsafe extern "sysv64" fn b_serial_line(ptr: *const u8, len: usize) {
+    if len != 0 {
+        crate::idt::serial_line(unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) });
+    }
+}
+
+unsafe extern "sysv64" fn b_serial_hex_line(ptr: *const u8, len: usize, value: u64) {
+    if len != 0 {
+        crate::idt::serial_hex_line(
+            unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) },
+            value,
+        );
+    }
+}
+
+unsafe extern "sysv64" fn b_inb(port: u16) -> u8 {
+    unsafe { crate::io::inb(port) }
+}
+unsafe extern "sysv64" fn b_inw(port: u16) -> u16 {
+    unsafe { crate::io::inw(port) }
+}
+unsafe extern "sysv64" fn b_inl(port: u16) -> u32 {
+    unsafe { crate::io::inl(port) }
+}
+unsafe extern "sysv64" fn b_outb(port: u16, value: u8) {
+    unsafe { crate::io::outb(port, value) }
+}
+unsafe extern "sysv64" fn b_outw(port: u16, value: u16) {
+    unsafe { crate::io::outw(port, value) }
+}
+unsafe extern "sysv64" fn b_outl(port: u16, value: u32) {
+    unsafe { crate::io::outl(port, value) }
+}
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：heap / PMM
+// ---------------------------------------------------------------------------
+
+unsafe extern "sysv64" fn b_alloc(size: usize, align: usize) -> *mut u8 {
+    use alloc::alloc::{alloc, Layout};
+    let align = align.max(1) & !(align.max(1) - 1); // 0 → 1，非 2 幂防御
+    let align = if align.is_power_of_two() { align } else { 1 };
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    match unsafe { Layout::from_size_align(size, align) } {
+        Ok(layout) => unsafe { alloc(layout) },
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+
+unsafe extern "sysv64" fn b_free(ptr: *mut u8, size: usize, align: usize) {
+    use alloc::alloc::{dealloc, Layout};
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    let align = if align.is_power_of_two() { align.max(1) } else { 1 };
+    if let Ok(layout) = unsafe { Layout::from_size_align(size, align) } {
+        unsafe { dealloc(ptr, layout) }
+    }
+}
+
+unsafe extern "sysv64" fn b_alloc_frames(n: usize) -> u64 {
+    crate::pmm::alloc_frames(n).unwrap_or(0)
+}
+
+unsafe extern "sysv64" fn b_alloc_frame_below(limit: u64) -> u64 {
+    crate::pmm::alloc_frame_below(limit).unwrap_or(0)
+}
+
+unsafe extern "sysv64" fn b_inc_refcount(phys: u64) {
+    crate::pmm::inc_refcount(phys)
+}
+
+unsafe extern "sysv64" fn b_alloc_frames_below(n: usize, limit: u64) -> u64 {
+    crate::pmm::alloc_frames_below(n, limit).unwrap_or(0)
+}
+
+unsafe extern "sysv64" fn b_free_frame(phys: u64) {
+    crate::pmm::free_frame(phys)
+}
+
+unsafe extern "sysv64" fn b_free_frames(phys: u64, n: usize) {
+    crate::pmm::free_frames(phys, n)
+}
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：VMM
+// ---------------------------------------------------------------------------
+
+unsafe extern "sysv64" fn b_phys_win(phys: u64) -> *mut u8 {
+    crate::vmm::phys_win(phys)
+}
+
+unsafe extern "sysv64" fn b_map_physical_range(phys: u64, len: usize) -> u8 {
+    crate::vmm::map_physical_range(phys, len) as u8
+}
+
+unsafe extern "sysv64" fn b_map_mmio_high(phys: u64, len: usize) -> *mut u8 {
+    crate::vmm::map_mmio_high(phys, len)
+}
+
+unsafe extern "sysv64" fn b_phys_win_high(phys: u64) -> *mut u8 {
+    crate::vmm::phys_win_high(phys)
+}
+
+unsafe extern "sysv64" fn b_map_mmio_2m(phys: u64) -> *mut u8 {
+    crate::vmm::map_mmio_2m(phys)
+}
+
+unsafe extern "sysv64" fn b_map_phys_pages(phys: u64, len: usize, flags: u64) -> *mut u8 {
+    crate::vmm::map_phys_pages(phys, len, flags)
+}
+
+unsafe extern "sysv64" fn b_shm_alloc_id() -> u64 {
+    crate::vmm::anon_shm_alloc_id()
+}
+
+unsafe extern "sysv64" fn b_shm_insert(shm: u64, page: u64, frame: u64) -> u64 {
+    match crate::vmm::anon_shm_frame_insert(shm, page, frame) {
+        Ok(()) => 0,
+        Err(existing) => existing,
+    }
+}
+
+unsafe extern "sysv64" fn b_shm_name(shm: u64, name: *const u8, len: usize) -> u8 {
+    if name.is_null() || len == 0 {
+        return 0;
+    }
+    let name = unsafe { core::slice::from_raw_parts(name, len) };
+    crate::vmm::anon_shm_name_register(shm, name) as u8
+}
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：scheduler / time / apic / flight
+// ---------------------------------------------------------------------------
+
+unsafe extern "sysv64" fn b_current_pid() -> u32 {
+    crate::sched::current_pid()
+}
+unsafe extern "sysv64" fn b_current_tid() -> u32 {
+    crate::sched::current_tid()
+}
+unsafe extern "sysv64" fn b_wake_thread_irq_safe(pid: u32, tid: u32) {
+    crate::sched::wake_thread_irq_safe(pid, tid)
+}
+unsafe extern "sysv64" fn b_block_current_ticks(deadline_ticks: u64) {
+    crate::sched::block_current_ticks(deadline_ticks)
+}
+unsafe extern "sysv64" fn b_cancel_and_wake_irq_safe(pid: u32, tid: u32) {
+    crate::sched::cancel_and_wake_irq_safe(pid, tid)
+}
+unsafe extern "sysv64" fn b_now_ns() -> u64 {
+    crate::time::now_ns()
+}
+unsafe extern "sysv64" fn b_ticks() -> u64 {
+    crate::time::ticks()
+}
+unsafe extern "sysv64" fn b_lapic_id() -> u32 {
+    crate::apic::lapic_id() as u32
+}
+unsafe extern "sysv64" fn b_flight_trace(code: u64, arg: u64) {
+    crate::flight::trace(code, arg)
+}
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：devmgr 设备表 / blkcache store / 卷管理
+// ---------------------------------------------------------------------------
+
+pub fn class_from_u32(class: u32) -> Option<crate::driver::DeviceClass> {
+    use crate::driver::DeviceClass;
+    match class {
+        KMOD_CLASS_CONSOLE => Some(DeviceClass::Console),
+        KMOD_CLASS_KEYBOARD => Some(DeviceClass::Keyboard),
+        KMOD_CLASS_BLOCK => Some(DeviceClass::Block),
+        KMOD_CLASS_DISPLAY => Some(DeviceClass::Display),
+        KMOD_CLASS_TIMER => Some(DeviceClass::Timer),
+        KMOD_CLASS_NETWORK => Some(DeviceClass::Network),
+        KMOD_CLASS_TERMINAL => Some(DeviceClass::Terminal),
+        KMOD_CLASS_MOUSE => Some(DeviceClass::Mouse),
+        _ => None,
+    }
+}
+
+unsafe extern "sysv64" fn b_driver_register(name: *const u8, len: usize, class: u32) -> i32 {
+    let Some(class) = class_from_u32(class) else { return -1 };
+    if name.is_null() || len == 0 {
+        return -1;
+    }
+    let name = unsafe { core::slice::from_raw_parts(name, len) };
+    let slot = crate::driver::driver_register(name, class);
+    if slot == usize::MAX {
+        -1
+    } else {
+        slot as i32
+    }
+}
+
+unsafe extern "sysv64" fn b_driver_set_state(slot: i32, state: u32) {
+    use crate::driver::DriverState;
+    let state = match state {
+        KMOD_STATE_PRESENT => DriverState::Present,
+        KMOD_STATE_BOUND => DriverState::Bound,
+        KMOD_STATE_READY => DriverState::Ready,
+        KMOD_STATE_FAULTED => DriverState::Faulted,
+        _ => return,
+    };
+    if slot >= 0 {
+        crate::driver::driver_set_state(slot as usize, state);
+    }
+}
+
+pub fn store_kind_from_u32(kind: u32) -> Option<crate::blkcache::StoreKind> {
+    use crate::blkcache::StoreKind;
+    match kind {
+        KMOD_STORE_ROOT => Some(StoreKind::Root),
+        KMOD_STORE_AHCI => Some(StoreKind::Ahci),
+        KMOD_STORE_USB => Some(StoreKind::Usb),
+        KMOD_STORE_NVME => Some(StoreKind::Nvme),
+        _ => None,
+    }
+}
+
+unsafe extern "sysv64" fn b_store_register(kind: u32, backend: usize) -> i32 {
+    let Some(kind) = store_kind_from_u32(kind) else { return -1 };
+    crate::blkcache::store_register(kind, backend) as i32
+}
+
+unsafe extern "sysv64" fn b_store_detach(store: i32) {
+    if store >= 0 {
+        crate::blkcache::store_detach(store as usize);
+    }
+}
+
+unsafe extern "sysv64" fn b_vol_register_pending(disk: usize) {
+    crate::volumes::register_pending(disk);
+}
+
+unsafe extern "sysv64" fn b_vol_usb_detached(disk: usize) {
+    crate::volumes::usb_detached(disk);
+}
+
+// ---------------------------------------------------------------------------
+// sysv64 桥接：网络解复用 / framebuffer 接管 / IRQ 注册
+// ---------------------------------------------------------------------------
+
+// socket::net_res_tick 的回调参数是 Rust fn 指针，无法携带 pop 指针。
+// 暂存到全局（net_res_tick 是同步调用，pop 仅在其栈期内被 shim 回读；
+// 该路径只从 BSP sched tick 进入，无并发）。
+use core::sync::atomic::AtomicU64;
+static NET_POP_SLOT: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "sysv64" fn b_net_res_tick(pop: Kfn_net_pop) {
+    NET_POP_SLOT.store(pop as u64, Ordering::Release);
+    crate::socket::net_res_tick(net_pop_shim);
+    NET_POP_SLOT.store(0, Ordering::Release);
+}
+
+fn net_pop_shim(buf: &mut [u8]) -> Option<usize> {
+    let raw = NET_POP_SLOT.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let pop: Kfn_net_pop = unsafe { core::mem::transmute(raw) };
+    let n = unsafe { pop(buf.as_mut_ptr(), buf.len()) };
+    if n == 0 { None } else { Some(n as usize) }
+}
+
+unsafe extern "sysv64" fn b_fb_enable_virtio(
+    pixels: usize,
+    pixels2: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    bgr: u8,
+    flush: Kfn_gpu_cb_flush,
+    flush_rect: Kfn_gpu_cb_flush_rect,
+    cursor_move: Kfn_gpu_cb_cursor,
+) -> u8 {
+    crate::vga::enable_virtio_framebuffer(
+        pixels,
+        pixels2,
+        width,
+        height,
+        stride,
+        bgr != 0,
+        flush,
+        flush_rect,
+        cursor_move,
+    ) as u8
+}
+
+/// IRQ hook 表：kmod init 经 api.register_irq 登记，装载完成后永不变
+/// （无卸载语义），idt_entry 的 41..43/64..69 分支查此表调用。
+const IRQ_HOOK_MAX: usize = 16;
+static IRQ_HOOKS: SpinLock<(usize, [(u8, unsafe extern "sysv64" fn()); IRQ_HOOK_MAX])> =
+    SpinLock::new((0, [(0, b_irq_nop); IRQ_HOOK_MAX]));
+
+unsafe extern "sysv64" fn b_irq_nop() {}
+
+/// IRQ 分发入口（idt_entry 驱动向量分支调用）。关中断上下文执行。
+pub fn irq_dispatch(vector: u8) {
+    // 锁内只取出匹配的 handler 地址,释放锁后再调用。若中断打断的
+    // 正是同 CPU 上的 b_register_irq(持有同一把锁),在锁内调用
+    // handler 会自死锁。
+    let mut handlers: [Option<unsafe extern "sysv64" fn()>; IRQ_HOOK_MAX] = [None; IRQ_HOOK_MAX];
+    let mut n = 0usize;
+    {
+        let hooks = IRQ_HOOKS.lock();
+        for i in 0..hooks.0 {
+            let (v, f) = hooks.1[i];
+            if v == vector && n < IRQ_HOOK_MAX {
+                handlers[n] = Some(f);
+                n += 1;
+            }
+        }
+    }
+    for f in handlers.iter().take(n).flatten() {
+        unsafe { f() };
+    }
+}
+
+unsafe extern "sysv64" fn b_register_irq(vector: u8, handler: unsafe extern "sysv64" fn()) -> u8 {
+    let mut hooks = IRQ_HOOKS.lock();
+    if hooks.0 >= IRQ_HOOK_MAX {
+        return 0;
+    }
+    let idx = hooks.0;
+    hooks.1[idx] = (vector, handler);
+    hooks.0 += 1;
+    1
+}
+
+// ---------------------------------------------------------------------------
+// KmodApi（const 构造：全静态函数指针）
+// ---------------------------------------------------------------------------
+
+pub static KMOD_API: KmodApi = KmodApi {
+    abi_version: KMOD_ABI_VERSION,
+    page_size: crate::pmm::PAGE_SIZE as u32,
+    serial_line: b_serial_line,
+    serial_hex_line: b_serial_hex_line,
+    inb: b_inb,
+    inw: b_inw,
+    inl: b_inl,
+    outb: b_outb,
+    outw: b_outw,
+    outl: b_outl,
+    alloc: b_alloc,
+    free: b_free,
+    alloc_frames: b_alloc_frames,
+    alloc_frame_below: b_alloc_frame_below,
+    inc_refcount: b_inc_refcount,
+    phys_win: b_phys_win,
+    map_physical_range: b_map_physical_range,
+    map_mmio_high: b_map_mmio_high,
+    anon_shm_alloc_id: b_shm_alloc_id,
+    anon_shm_frame_insert: b_shm_insert,
+    anon_shm_name_register: b_shm_name,
+    current_pid: b_current_pid,
+    current_tid: b_current_tid,
+    wake_thread_irq_safe: b_wake_thread_irq_safe,
+    block_current_ticks: b_block_current_ticks,
+    cancel_and_wake_irq_safe: b_cancel_and_wake_irq_safe,
+    now_ns: b_now_ns,
+    ticks: b_ticks,
+    lapic_id: b_lapic_id,
+    flight_trace: b_flight_trace,
+    driver_register: b_driver_register,
+    driver_set_state: b_driver_set_state,
+    store_register: b_store_register,
+    store_detach: b_store_detach,
+    vol_register_pending: b_vol_register_pending,
+    vol_usb_detached: b_vol_usb_detached,
+    net_res_tick: b_net_res_tick,
+    fb_enable_virtio: b_fb_enable_virtio,
+    register_irq: b_register_irq,
+
+    // -- v1.1 追加区（顺序与 abi::kmod::KmodApi 一致）--
+    alloc_frames_below: b_alloc_frames_below,
+    free_frame: b_free_frame,
+    free_frames: b_free_frames,
+    phys_win_high: b_phys_win_high,
+    map_mmio_2m: b_map_mmio_2m,
+    map_phys_pages: b_map_phys_pages,
+};
+
+// ---------------------------------------------------------------------------
+// exports 注册中心（无锁读：装载完成后指针永驻）
+// ---------------------------------------------------------------------------
+
+static EXPORTS: [AtomicPtr<KmodExports>; KMOD_SLOT_COUNT as usize] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; KMOD_SLOT_COUNT as usize];
+
+/// 取某驱动族的 exports（未装载 = None）。
+pub fn exports(kind: u32) -> Option<&'static KmodExports> {
+    if kind >= KMOD_SLOT_COUNT {
+        return None;
+    }
+    let p = EXPORTS[kind as usize].load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+/// 消费者快捷通道：按族取 ops 子表。
+pub fn ahci_ops() -> Option<&'static AhciOps> {
+    exports(KMOD_AHCI).map(|e| &e.ahci)
+}
+pub fn vblk_ops() -> Option<&'static VirtioBlkOps> {
+    exports(KMOD_VIRTIO_BLK).map(|e| &e.vblk)
+}
+pub fn nvme_ops() -> Option<&'static NvmeOps> {
+    exports(KMOD_NVME).map(|e| &e.nvme)
+}
+pub fn usb_ops() -> Option<&'static UsbOps> {
+    exports(KMOD_XHCI).map(|e| &e.usb)
+}
+pub fn hid_ops() -> Option<&'static HidOps> {
+    exports(KMOD_XHCI).map(|e| &e.hid)
+}
+pub fn net_ops() -> Option<&'static NetOps> {
+    exports(KMOD_VIRTIO_NET).map(|e| &e.net)
+}
+/// sched::tick 的驱动 tick 通道（xhci 与 virtio_net 各自空判；原
+/// crate::xhci::tick / crate::virtio_net::tick 直调点统一改走这里）。
+pub fn driver_tick() {
+    if let Some(t) = usb_ops().and_then(|o| o.tick) {
+        unsafe { t() };
+    }
+    if let Some(t) = net_ops().and_then(|o| o.tick) {
+        unsafe { t() };
+    }
+}
+/// sys_udrv:登记 HID 报表等待者（先登记再 pop,压竞态窗口）。
+pub fn hid_waiter_register(pid: u32, tid: u32) {
+    if let Some(f) = hid_ops().and_then(|o| o.waiter_register) {
+        unsafe { f(pid, tid) };
+    }
+}
+/// sys_udrv:弹出一份原始 HID 中断报表;false = 队列空。报表体固定 8 字节。
+pub fn hid_report_pop(kind: &mut u32, buf: &mut [u8; 8]) -> bool {
+    match hid_ops().and_then(|o| o.report_pop) {
+        Some(f) => unsafe { f(kind as *mut u32, buf.as_mut_ptr()) != 0 },
+        None => false,
+    }
+}
+/// sys_vol_scan:USB 热插拔对账（devmgr 进程上下文,IRQ 上下文禁入）。
+pub fn usb_reconcile_volumes() {
+    if let Some(f) = usb_ops().and_then(|o| o.reconcile_volumes) {
+        unsafe { f() };
+    }
+}
+/// socket 发送路径:virtio-net 请求环压入;false = 环满/驱动缺席。
+pub fn net_req_ring_push(buf: &[u8]) -> bool {
+    match net_ops().and_then(|o| o.req_ring_push) {
+        Some(f) => unsafe { f(buf.as_ptr(), buf.len()) != 0 },
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 装载核心
+// ---------------------------------------------------------------------------
+
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS_64: u8 = 2;
+const EM_X86_64: u16 = 62;
+const ET_EXEC: u16 = 2;
+const PT_LOAD: u32 = 1;
+const PHDR_MAX: usize = 16;
+
+#[repr(C, packed)]
+struct Elf64PhdrView {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn phdr_at(image: &[u8], index: usize) -> Option<Elf64PhdrView> {
+    let phoff = u64::from_le_bytes(image[32..40].try_into().ok()?) as usize;
+    let phentsize = u16::from_le_bytes(image[54..56].try_into().ok()?) as usize;
+    let off = phoff.checked_add(index.checked_mul(phentsize)?)?;
+    let end = off.checked_add(core::mem::size_of::<Elf64PhdrView>())?;
+    if end > image.len() {
+        return None;
+    }
+    // packed 结构直接 from_raw_parts 读取（镜像内对齐无保证）。
+    Some(unsafe { core::ptr::read_unaligned(image.as_ptr().add(off) as *const Elf64PhdrView) })
+}
+
+/// 装载一个 .kmod 镜像到它的专属槽位并调入口。
+///
+/// 步骤：ELF64 头校验 → 逐 PT_LOAD 段独立取帧/映射/拷贝 → 调
+/// `kmod_main(&KMOD_API)` 拿 exports → 校验 ABI/kind → 调 `exports.init`。
+/// 装载是单向的（无卸载）：失败只打串口，映射与帧不回收（一次性
+/// boot 路径；运行期模块装载失败则该族保持 absent）。
+///
+/// PTE 权限说明：所有段统一 PRESENT|WRITABLE、不带 NX——text 可执行
+/// 由「无 NX 位」获得；text 同时可写是接受项（kmod 无越权场景，与
+/// 内核镜像自身段权限模型一致）。
+pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'static str> {
+    if kind >= KMOD_SLOT_COUNT {
+        return Err("kmod kind out of range");
+    }
+    if image.len() < 64 {
+        return Err("kmod image too short");
+    }
+    if image[0..4] != ELF_MAGIC || image[4] != ELFCLASS_64 {
+        return Err("kmod bad ELF magic/class");
+    }
+    let e_type = u16::from_le_bytes(image[16..18].try_into().unwrap());
+    let e_machine = u16::from_le_bytes(image[18..20].try_into().unwrap());
+    let e_entry = u64::from_le_bytes(image[24..32].try_into().unwrap());
+    let e_phnum = u16::from_le_bytes(image[56..58].try_into().unwrap()) as usize;
+    if e_type != ET_EXEC || e_machine != EM_X86_64 {
+        return Err("kmod not static x86-64 ELF");
+    }
+    let slot_base = kmod_slot_base(kind);
+    if e_entry < slot_base || e_entry >= slot_base + KMOD_SLOT_SIZE {
+        // 防呆：入口必须落在该族槽位区间内（构建产物与 slot 表漂移）。
+        // 入口符号不必恰在槽位基址——链接器把 kmod_main 放在镜像头部之后。
+        crate::idt::serial_hex_line("[KMOD] entry outside slot, kind=", kind as u64);
+        crate::idt::serial_hex_line("[KMOD] entry=", e_entry);
+        return Err("kmod entry outside slot");
+    }
+    if e_phnum == 0 || e_phnum > PHDR_MAX {
+        return Err("kmod phnum out of range");
+    }
+    let slot_end = slot_base + KMOD_SLOT_SIZE;
+    let flags: u64 = crate::vmm::PTE_PRESENT | crate::vmm::PTE_WRITABLE;
+
+    // 相邻 PT_LOAD 常共享边界页（ahci：text 止于 0x353F，rodata 起于
+    // 0x3540，RW 起于 0x3c00——三段同住 0x3000 页）。逐段独立 alloc+map
+    // 会重映射共享页，后段的帧顶掉前段已拷入的内容（实测 text 里的
+    // memcpy 首指令被替换成垃圾 → #UD）。改为两遍：先按页粒度归并
+    // 全部段的页集合（每页恰好一帧），按连续 run 建映射，再统一拷段。
+    let mut seg_pages: Vec<(usize, u64)> = Vec::new(); // (VA 页基址, 物理帧)
+    for i in 0..e_phnum {
+        let ph = phdr_at(image, i).ok_or("kmod phdr out of range")?;
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        if ph.p_vaddr < slot_base || ph.p_vaddr + ph.p_memsz > slot_end {
+            return Err("kmod segment outside slot");
+        }
+        let start = (ph.p_vaddr as usize) & !(crate::pmm::PAGE_SIZE - 1);
+        let end = ((ph.p_vaddr + ph.p_memsz) as usize + crate::pmm::PAGE_SIZE - 1)
+            & !(crate::pmm::PAGE_SIZE - 1);
+        let mut page = start;
+        while page < end {
+            if !seg_pages.iter().any(|(va, _)| *va == page) {
+                let phys = crate::pmm::alloc_frames(1).ok_or("kmod no frames")?;
+                seg_pages.push((page, phys));
+            }
+            page += crate::pmm::PAGE_SIZE;
+        }
+    }
+    seg_pages.sort_by_key(|(va, _)| *va);
+    let mut run = 0;
+    while run < seg_pages.len() {
+        let mut end = run;
+        while end + 1 < seg_pages.len()
+            && seg_pages[end + 1].0 == seg_pages[end].0 + crate::pmm::PAGE_SIZE
+        {
+            end += 1;
+        }
+        let frames: Vec<u64> = seg_pages[run..=end].iter().map(|(_, phys)| *phys).collect();
+        if !crate::vmm::map_kernel_aperture(seg_pages[run].0, &frames, flags) {
+            return Err("kmod aperture map failed");
+        }
+        run = end + 1;
+    }
+
+    // 段内容拷贝（filesz）+ BSS 清零（memsz 尾差）。映射已稳定，共享
+    // 边界页两侧的写入落在同一物理帧，互不覆盖。
+    for i in 0..e_phnum {
+        let ph = phdr_at(image, i).ok_or("kmod phdr out of range")?;
+        if ph.p_type != PT_LOAD {
+            continue;
+        }
+        let dst = ph.p_vaddr as *mut u8;
+        let filesz = ph.p_filesz as usize;
+        if ph.p_offset as usize + filesz > image.len() {
+            return Err("kmod filesz exceeds image");
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(image.as_ptr().add(ph.p_offset as usize), dst, filesz);
+            if ph.p_memsz > ph.p_filesz {
+                core::ptr::write_bytes(dst.add(filesz), 0, (ph.p_memsz - ph.p_filesz) as usize);
+            }
+        }
+    }
+
+    // 调入口拿 exports。
+    let entry: unsafe extern "sysv64" fn(*const KmodApi) -> *const KmodExports =
+        unsafe { core::mem::transmute(e_entry) };
+    let exports_ptr = unsafe { entry(&KMOD_API) };
+    if exports_ptr.is_null() {
+        return Err("kmod entry returned null");
+    }
+    let exports: &'static KmodExports = unsafe { &*exports_ptr };
+    if exports.abi_version != KMOD_ABI_VERSION {
+        return Err("kmod abi version mismatch");
+    }
+    if exports.kind != kind {
+        return Err("kmod kind mismatch");
+    }
+    if let Some(init) = exports.init {
+        if unsafe { init() } != 0 {
+            return Err("kmod init failed");
+        }
+    }
+    EXPORTS[kind as usize].store(exports_ptr as *mut KmodExports, Ordering::Release);
+    crate::idt::serial_hex_line("[KMOD] loaded kind=", kind as u64);
+    Ok(exports)
+}
+
+// ---------------------------------------------------------------------------
+// 装载入口：引导（BootInfo v4）与盘上（根文件系统已挂载）
+// ---------------------------------------------------------------------------
+
+/// 装载 BootInfo v4 交接的引导模块（ahci/virtio_blk：forma-boot 从
+/// ESP 读入、AllocatePages 固定的物理区）。在挂盘 worker 里、任何
+/// 块设备访问之前调用。
+pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
+    if info.kmods.is_null() {
+        crate::idt::serial_line("[KMOD] no boot modules handed off");
+        return;
+    }
+    for i in 0..info.kmods_len.min(KMOD_BOOT_MAX) {
+        let region = unsafe { &*info.kmods.add(i) };
+        if region.phys == 0 || region.len == 0 {
+            continue;
+        }
+        let slot = region.slot;
+        // 镜像跨多页且是 LOADER_DATA（PMM 不管理 → 高端预映射不覆盖）；
+        // phys_win 只保证单页，越界页直接 #PF（实测 CR2=镜像第二页）。
+        // 先 map_physical_range 全程铺页（vga.rs 帧缓冲同款），再取裸指针。
+        if !crate::vmm::map_physical_range(region.phys, region.len as usize) {
+            crate::idt::serial_line("[KMOD] boot module phys range overflow");
+            continue;
+        }
+        let image = unsafe {
+            core::slice::from_raw_parts(crate::vmm::phys_win(region.phys), region.len as usize)
+        };
+        match load_elf(slot, image) {
+            Ok(_) => {}
+            Err(e) => {
+                crate::idt::serial_line("[KMOD] boot module load failed:");
+                crate::idt::serial_line(e);
+            }
+        }
+    }
+}
+
+/// 从根文件系统装载一个盘上模块（挂载完成后：xhci/virtio_gpu/virtio_net）。
+pub fn load_disk_module(kind: u32, path: &str) -> bool {
+    let stat = match crate::fs_driver::FsBackend::for_path(path).stat(path) {
+        Ok(s) => s,
+        Err(_) => {
+            crate::idt::serial_line("[KMOD] module missing on disk");
+            return false;
+        }
+    };
+    // .kmod 是 KB 级小镜像；上限 4MB 防御坏文件。
+    if stat.size == 0 || stat.size > 4 * 1024 * 1024 {
+        return false;
+    }
+    // 必须按 stat.size 精确初始化:Vec::with_capacity 可能分配多于
+    // size 的容量,set_len(capacity) 会把未初始化内存当作已初始化
+    // 交给 ELF 解析器(UB + 非确定行为)。
+    let mut buf = Vec::new();
+    buf.resize(stat.size as usize, 0u8);
+    let backend = crate::fs_driver::FsBackend::for_path(path);
+    let mut done = 0usize;
+    while done < buf.len() {
+        match backend.read_at(path, done as u64, &mut buf[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => return false,
+        }
+    }
+    buf.truncate(done);
+    match load_elf(kind, &buf) {
+        Ok(_) => true,
+        Err(e) => {
+            crate::idt::serial_line("[KMOD] disk module load failed:");
+            crate::idt::serial_line(e);
+            false
+        }
+    }
+}

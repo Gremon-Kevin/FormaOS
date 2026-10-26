@@ -6,7 +6,7 @@ fn main() {
         // deps/ 优先(cargo 常规布局),否则 release/ 顶层——libsystem.so
         // 由其 build.rs 直接产出到顶层,deps/ 在新 cargo 布局下不必然存在。
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../libsystem/target/x86_64-forma-dynamic/release");
+            .join("../libsystem/target/x86_64-forma/release");
         let deps = base.join("deps");
         if deps.is_dir() {
             deps.to_string_lossy().into_owned()

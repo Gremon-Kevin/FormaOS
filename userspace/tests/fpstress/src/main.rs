@@ -1,10 +1,10 @@
 #![feature(restricted_std)]
 
 
-// ===== fpstress：libdsm 帧池 + 多页共享 attach 验证（P1 + M1 FramePool） =====
+// ===== fpstress：libdevmgr 帧池 + 多页共享 attach 验证（P1 + M1 FramePool） =====
 //
 // 行为：
-//   1. 经 SYS_DSM_SHM_CREATE(358) 创建 "fpdemo" 共享对象（2 页）并 attach
+//   1. 经 SYS_DEVMGR_SHM_CREATE(358) 创建 "fpdemo" 共享对象（2 页）并 attach
 //   2. 初始化帧池：4 槽 × 512B（布局 §2.3）
 //   3. 生产者 produce 4 帧（帧 i 填充 0x30+i），第 5 次应失败（满）
 //   4. 消费者 consume 校验每帧内容（ready_mask 提交/归还）
@@ -13,15 +13,15 @@
 // 证明：驱动 → 业务共享内存数据面的帧池形态（零拷贝 + ready_mask 门铃），
 //       以及内核多页共享对象 attach（anon_shm_pages 多页映射）。
 use libc;
-use libdsm::FramePoolHeader;
+use libdevmgr::FramePoolHeader;
 // put_str/put_u64 统一来自 libsystem::util(2026-10-21 去重)。
 use libsystem::util::{put_str, put_u64};
 
-fn dsm_shm_create(name: &[u8], pages: u64) -> i64 {
+fn devmgr_shm_create(name: &[u8], pages: u64) -> i64 {
     unsafe { libsystem::api::shm_create(name.as_ptr() as *const libc::c_char, pages) }
 }
-fn dsm_shm_attach(shm: u64) -> i64 {
-    unsafe { libsystem::api::dsm_attach(shm) }
+fn devmgr_shm_attach(shm: u64) -> i64 {
+    unsafe { libsystem::api::devmgr_attach(shm) }
 }
 fn exit(code: i64) -> ! {
     unsafe { libc::exit(code as i32) }
@@ -33,14 +33,14 @@ const FRAME_SIZE: u32 = 512;
 
 fn main() {
     put_str("[fpstress] start\n");
-    let shm = dsm_shm_create(b"fpdemo\0", 2);
+    let shm = devmgr_shm_create(b"fpdemo\0", 2);
     if shm <= 0 {
         put_str("[fpstress] create failed err=");
         put_u64((-shm) as u64);
         put_str("\n");
         exit(1);
     }
-    let va = dsm_shm_attach(shm as u64);
+    let va = devmgr_shm_attach(shm as u64);
     if va <= 0 {
         put_str("[fpstress] attach failed err=");
         put_u64((-va) as u64);

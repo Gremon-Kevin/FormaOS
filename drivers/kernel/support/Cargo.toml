@@ -1,0 +1,17 @@
+[package]
+name = "forma-kmod-support"
+version = "0.1.0"
+edition = "2021"
+description = "kmod 共享运行时：KmodApi 转发层 + 内核服务镜像模块（静态链接进每个 .kmod）"
+
+[lib]
+name = "ksupport"
+path = "src/lib.rs"
+
+[dependencies]
+abi = { path = "../../../shared/abi" }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true

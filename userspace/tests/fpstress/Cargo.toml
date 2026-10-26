@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
-libdsm = { path = "../../libs/libdsm" }
+libdevmgr = { path = "../../libs/libdevmgr" }
 
 [[bin]]
 name = "fpstress"

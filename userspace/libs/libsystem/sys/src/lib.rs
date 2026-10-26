@@ -7,7 +7,7 @@
 //!
 //! Forma target 用 -Zbuild-std 从源码构建 std,该 crate 声明 no_std
 //! 仅意味着不隐式链接 prebuilt std —— Forma 用户态 build graph
-//! (build.js/x86_64-forma-dynamic) 下 libsystem-sys 与 std 同图编译。
+//! (build.js/x86_64-forma) 下 libsystem-sys 与 std 同图编译。
 #![no_std]
 
 // ---------------------------------------------------------------------------
@@ -52,8 +52,9 @@ pub mod api {
         pub fn system_write(enable: c_int) -> c_int;
         pub fn tty_col() -> c_int;
         pub fn poweroff() -> !;
-        pub fn dsm_lookup(name: *const c_char) -> c_long;
-        pub fn dsm_attach(shm: u64) -> c_long;
+        pub fn devmgr_lookup(name: *const c_char) -> c_long;
+        pub fn devmgr_attach(shm: u64) -> c_long;
+        pub fn redoxfs_resize(new_size: u64) -> c_long;
         pub fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
         pub fn pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
         pub fn console_write(buf: *const u8, len: usize) -> isize;

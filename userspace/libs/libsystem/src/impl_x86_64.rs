@@ -3839,16 +3839,22 @@ pub extern "C" fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int {
     unsafe { syscall2(SYS_tcsetpgrp, fd as u64, pgrp as u64) as c_int }
 }
 
-/// FormaOS DSM：按名查找共享内存段（name 需以 NUL 结尾）。
+/// Resize the mounted root filesystem (SYS_RESIZE=648).
 #[no_mangle]
-pub extern "C" fn dsm_lookup(name: *const c_char) -> c_long {
-    unsafe { syscall1(SYS_dsm_lookup, name as u64) as c_long }
+pub extern "C" fn redoxfs_resize(new_size: u64) -> c_long {
+    unsafe { syscall1(crate::abi::SYS_RESIZE as c_ulong, new_size) as c_long }
 }
 
-/// FormaOS DSM：映射共享内存段，返回用户虚拟地址。
+/// FormaOS devmgr：按名查找共享内存段（name 需以 NUL 结尾）。
 #[no_mangle]
-pub extern "C" fn dsm_attach(shm: u64) -> c_long {
-    unsafe { syscall1(SYS_dsm_attach, shm) as c_long }
+pub extern "C" fn devmgr_lookup(name: *const c_char) -> c_long {
+    unsafe { syscall1(SYS_devmgr_lookup, name as u64) as c_long }
+}
+
+/// FormaOS devmgr：映射共享内存段，返回用户虚拟地址。
+#[no_mangle]
+pub extern "C" fn devmgr_attach(shm: u64) -> c_long {
+    unsafe { syscall1(SYS_devmgr_attach, shm) as c_long }
 }
 
 // 2026-10-21 符号统一：forma_system_write 与 system_write 是同义双胞胎
@@ -3953,7 +3959,7 @@ pub extern "C" fn hb_age(slot: u32) -> i64 {
     unsafe { syscall1(SYS_hb_age, slot as u64) as i64 }
 }
 
-/// FormaOS DSM：按名创建共享内存段（syscall 358）。
+/// FormaOS devmgr：按名创建共享内存段（syscall 358）。
 #[no_mangle]
 pub extern "C" fn shm_create(name: *const c_char, pages: u64) -> i64 {
     unsafe { syscall2(SYS_shm_create, name as u64, pages) as i64 }
