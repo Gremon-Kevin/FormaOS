@@ -156,7 +156,20 @@ fn exit(code: i64) -> ! {
 /// boot log 同时继续捕获全量输出。
 fn out_serial_gpu(data: &[u8]) {
     unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
-    let _ = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
+    let n = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
+    // 取证：fd1（串口镜像 / harness 的权威文本通道）写失败时必须留痕。
+    // 现场形态是"屏幕（framebuffer 渲染）正常、串口整块静音"——如果这里
+    // 打印出来，就证明是 write(1) 失败（fd 被换掉/失效），而不是渲染问题。
+    // 诊断通过 console_write 走**屏幕**，因为串口此时已经不可用。
+    if n < 0 {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 3 {
+            let e = unsafe { *libc::__errno_location() };
+            let msg = format!("[tty] fd1 write failed n={} errno={}\n", n, e);
+            unsafe { libsystem::api::console_write(msg.as_ptr(), msg.len()) };
+        }
+    }
 }
 
 fn out_transform_and_write(data: &[u8]) {

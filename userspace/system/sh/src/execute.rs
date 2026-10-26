@@ -319,6 +319,16 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
             let _ = unsafe { libc::setpgid(pid, pid) };
             pids.push(pid);
         } else {
+            // fork 失败：**必须把已建的管道端关掉**，否则残留的写端会让
+            // 已跑起来的阶段永远等不到 EOF（实测控制台就卡在这里：
+            // `echo x | wc -w` 回显后既无输出也无提示符）。
+            for p in &pipes {
+                unsafe { libc::close(p[0]) };
+                unsafe { libc::close(p[1]) };
+            }
+            for r in &redirs {
+                close_redirects(r);
+            }
             io::puts(b"fork: failed\n");
             return 1;
         }
@@ -336,20 +346,43 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
     let mut last_status = 0i32;
     for (i, pid) in pids.iter().enumerate() {
         let mut st = 0i32;
+        // **有界等待**（自愈）：管道阶段可能永远等不到 EOF / 不出结果，
+        // 阻塞式 waitpid 会把整个会话永久挂死——现象是"命令回显了、既没有
+        // 输出也没有提示符"（串口与屏幕内容完全一致，tty 本身没问题）。
+        // 这里用 WNOHANG 轮询；约 2s（100 × 20ms）仍不退出就报点并 SIGKILL
+        // 该阶段，保证 shell 一定回到提示符。
+        // 注：不能用 std::time::Instant —— 本环境单调时钟不走，基于时间的
+        // 超时永远不触发（已实测）；也不能用极小睡眼，调度粒度会把 2000 轮
+        // 拖成几分钟，所以取 100 轮 × 20ms。
+        let mut iters = 0u32;
         loop {
-            let r = unsafe { libc::waitpid(*pid, &mut st, 2) };
-            if r == *pid {
-                if (st & 0xff) == 0x7f && i + 1 == n {
-                    // 尾段被 ^Z 停止:登记作业
-                    let jn = jobs::job_add(*pid as u32, *pid as u32, &stages[i].argv[0], false);
-                    if let Some(idx) = jobs::job_by_num(jn) {
-                        jobs::job_set_state(idx, jobs::JS_STOPPED);
+            let r = unsafe { libc::waitpid(*pid, &mut st, 1 /* WNOHANG */) };
+            if r == *pid || r < 0 {
+                if r == *pid {
+                    if (st & 0xff) == 0x7f && i + 1 == n {
+                        // 尾段被 ^Z 停止:登记作业
+                        let jn = jobs::job_add(*pid as u32, *pid as u32, &stages[i].argv[0], false);
+                        if let Some(idx) = jobs::job_by_num(jn) {
+                            jobs::job_set_state(idx, jobs::JS_STOPPED);
+                        }
                     }
+                    last_status = exit_code(st);
                 }
-                last_status = exit_code(st);
                 break;
             }
-            break;
+            iters += 1;
+            if iters >= 100 {
+                eprintln!(
+                    "[sh] pipeline stage timeout: {}",
+                    core::str::from_utf8(&stages[i].argv[0]).unwrap_or("?")
+                );
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+                let _ = unsafe { libc::waitpid(*pid, &mut st, 0) };
+                last_status = 124;
+                break;
+            }
+            let ts = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+            let _ = unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
         }
     }
     let _ = unsafe { libc::tcsetpgrp(0, sh_pg as i32) };
