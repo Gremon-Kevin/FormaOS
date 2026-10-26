@@ -64,6 +64,37 @@ fn dump_pty_holders(idx: usize) {
                 crate::idt::serial_hex_line("[PTY]  master=", master as u64);
             }
         }
+        // fd 0/1/2 的**对象类型**（0=None 1=Stdin 2=Stdout 3=File
+        // 4=PortRecv 5=PortSend 6=PtyMaster 7=PtySlave 8=Socket…），
+        // 用来判断"谁的标准输入已经不是控制台 pty 了"。
+        for fd in 0..3usize {
+            if let Some(e) = p.caps.get(fd) {
+                let kind: u64 = match e.object {
+                    process::CapObject::None => 0,
+                    process::CapObject::Stdin => 1,
+                    process::CapObject::Stdout => 2,
+                    process::CapObject::Stderr => 2,
+                    process::CapObject::File(_) => 3,
+                    process::CapObject::PortRecv(_) => 4,
+                    process::CapObject::PortSend(_) => 5,
+                    process::CapObject::PtyMaster(_) => 6,
+                    process::CapObject::PtySlave(_) => 7,
+                    process::CapObject::Socket(_) => 8,
+                    process::CapObject::Signal(_) => 9,
+                    process::CapObject::TimerFd(_) => 10,
+                    _ => 11,
+                };
+                let extra: u64 = match e.object {
+                    process::CapObject::PtySlave(i) | process::CapObject::PtyMaster(i) => i as u64,
+                    process::CapObject::PortRecv(i) | process::CapObject::PortSend(i) => i as u64,
+                    _ => 0,
+                };
+                crate::idt::serial_hex_line("[PTY] stdio pid=", p.pid as u64);
+                crate::idt::serial_hex_line("[PTY]  fdidx=", fd as u64);
+                crate::idt::serial_hex_line("[PTY]  kind=", kind);
+                crate::idt::serial_hex_line("[PTY]  id=", extra);
+            }
+        }
     }
 }
 
