@@ -134,6 +134,12 @@ async function echoSeen(vm, mark, str, ms) {
 
 async function waitPrompt(vm, timeout = 12000, previous = null) {
   const deadline = Date.now() + testTimeout(timeout);
+  // 控制台/会话偶发卡住（命令回显了、但既不输出也不回提示符；屏幕（VGA）
+  // 其实是活的）。以前这里会死等到 300s×2，一次卡住就烧掉 10 分钟。
+  // 现在：超过 ~20s 就发一次 Ctrl-C 尝试中断前景命令，再等 ~10s；
+  // 提示符回来就继续（会话保住），回不来才失败——失败也是"快失败"。
+  const intrAt = Date.now() + testTimeout(20000);
+  let intrSent = false;
   const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
     ? promptCount(previous)
     : 0;
@@ -167,6 +173,15 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
       vm._lastVga = screen;
       if (promptCount(screen) > previousPrompts) return screen;
       if (previous && typeof previous.text === 'string' && screen.text !== previous.text && lastLineIsPrompt(screen)) return screen;
+    }
+    // 超过 ~20s 没提示符：发一次 Ctrl-C 打断卡住的前景命令（会话自愈），
+    // 之后再不来就快失败——不再干等 300s。
+    if (!intrSent && Date.now() >= intrAt) {
+      intrSent = true;
+      try {
+        if (vm.inputMode === 'serial') vm.serialSock.write('\x03');
+        else await vm.key('ctrl+c');
+      } catch {}
     }
     await sleep(100);
   }

@@ -910,7 +910,61 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         crate::sched::zombie_reschedule_from_exception();
     }
 
-    // Kernel-mode unresolvable fault: a real kernel bug — dump and halt.
+    // Kernel-mode unresolvable fault.
+    //
+    // **策略**：若这是"用户进程的 syscall 里"炸的（pid>1 且进程活着），按
+    // POSIX 语义终止该进程并继续调度，而不是 halt 整机。
+    //
+    // 现场就是被这条坑的：`volumes`/管道负载下出现
+    //     #PF error=0x8(RSVD), RIP=0x10006, CS=垃圾  (栈被破坏的坏帧)
+    // 于是进内核态分支 → crash_dump + hlt → **整个控制台永久静音**，
+    // 测试表现为 300~750s 超时。一条命令的内核态错误不该带走整机。
+    //
+    // 只有故障发生在内核自身上下文（pid 0/1，或定位不到进程）时才 halt。
+    let cur_pid = crate::sched::current_pid();
+    let killable = cur_pid > 1
+        && crate::process::try_with_table(|procs| {
+            procs.iter().any(|p| p.pid == cur_pid && p.is_alive())
+        })
+        .unwrap_or(false);
+    if killable {
+        crate::err::warn(
+            crate::err::Code::ExcPf,
+            "kernel-mode fault in user syscall -> SIGSEGV process (kernel stays alive)",
+        );
+        serial_line("[#PF] kernel-mode fault in user syscall -> kill process");
+        serial_hex_line("[#PF] pid=", cur_pid as u64);
+        serial_hex_line("[#PF] cr2=", cr2);
+        serial_hex_line("[#PF] err=", error_code);
+        serial_hex_line("[#PF] rip=", f.rip);
+        serial_hex_line("[#PF] cs=", f.cs);
+        let _ = crate::process::exit(cur_pid, 128 + crate::process::SIGSEGV as i32);
+        {
+            let mut procs = crate::process::table_locked();
+            let ppid = procs
+                .iter()
+                .find(|p| p.pid == cur_pid)
+                .map(|p| p.ppid)
+                .unwrap_or(0);
+            let mut targets = alloc::vec::Vec::new();
+            if let Some(parent) = procs.iter_mut().find(|p| p.pid == ppid && p.is_alive()) {
+                for t in parent.threads.iter_mut() {
+                    if t.state == crate::process::ThreadState::Blocked {
+                        targets.push((parent.pid, t.tid));
+                    }
+                }
+                if parent.state == crate::process::ProcState::Sleeping {
+                    parent.state = crate::process::ProcState::Running;
+                }
+            }
+            drop(procs);
+            for (wpid, wtid) in targets {
+                crate::sched::wake_thread(wpid, wtid);
+            }
+        }
+        crate::sched::zombie_reschedule_from_exception();
+    }
+
     crash_dump(crate::err::Code::ExcPf, "#PF page fault", f.rip, f.cs, f.rflags, Some(error_code));
     loop {
         unsafe { asm!("hlt") }

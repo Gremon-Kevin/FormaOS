@@ -108,6 +108,29 @@ fn exec_child(path: &[u8], cmd: &Cmd, r_in: Option<i32>, r_out: Option<i32>, r_e
 /// 父进程侧打开重定向文件,返回 (in_fd, out_fd, err_fd)。
 /// 重定向的 open 必须发生在 fork 之前:子进程持有 COW 的文件系统
 /// 状态副本,子进程里 create 会以陈旧分配器视图写盘(块别名)。
+/// 打开一个重定向文件，并保证 fd ≥ 3。
+///
+/// **为什么必须挪到高位**：`open()` 返回 0/1/2 是可能的（fd 表有空洞时）。
+/// 那样重定向文件会占住 shell 自己的 stdio，随后 `close_redirects` 一关，
+/// shell 的 fd1 就没了 —— 之后**所有输出（含提示符）都写不出去**。
+/// 现场：每次卡死都紧跟在一个带 `> file` 的管道命令之后（bootprobe 卡在
+/// `echo ~`、shfeat 卡在 `echo "a b  c" | wc -w` 之后的命令），屏幕停在上
+/// 一条命令的回显上，串口再无任何字节。与 `login` 的 dup2(x,x) 是同一类 bug。
+fn open_high(path: &[u8], flags: i32) -> i32 {
+    let mut fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, flags) };
+    if fd < 0 {
+        return fd;
+    }
+    if fd < 3 {
+        let hi = unsafe { libc::fcntl(fd, libc::F_DUPFD, 3) };
+        if hi >= 3 {
+            unsafe { libc::close(fd) };
+            fd = hi;
+        }
+    }
+    fd
+}
+
 fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
     use libc::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
     let mut r_in = None;
@@ -116,7 +139,7 @@ fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
     if let Some(f) = &cmd.stdin {
         let mut buf = [0u8; PATH_MAX];
         utils::copy_cstr(f, &mut buf);
-        let fd = unsafe { libc::open(buf.as_ptr() as *const libc::c_char, O_RDONLY) };
+        let fd = open_high(&buf, O_RDONLY);
         if fd >= 0 {
             r_in = Some(fd);
         } else {
@@ -127,7 +150,7 @@ fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
         let mut buf = [0u8; PATH_MAX];
         utils::copy_cstr(f, &mut buf);
         let flags = if cmd.append { O_WRONLY | O_CREAT | O_APPEND } else { O_WRONLY | O_CREAT | O_TRUNC };
-        let fd = unsafe { libc::open(buf.as_ptr() as *const libc::c_char, flags) };
+        let fd = open_high(&buf, flags);
         if fd >= 0 {
             r_out = Some(fd);
         } else {
@@ -137,7 +160,7 @@ fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
     if let Some(f) = &cmd.stderr {
         let mut buf = [0u8; PATH_MAX];
         utils::copy_cstr(f, &mut buf);
-        let fd = unsafe { libc::open(buf.as_ptr() as *const libc::c_char, O_WRONLY | O_CREAT | O_TRUNC) };
+        let fd = open_high(&buf, O_WRONLY | O_CREAT | O_TRUNC);
         if fd >= 0 {
             r_err = Some(fd);
         } else {
