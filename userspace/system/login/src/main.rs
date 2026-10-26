@@ -192,9 +192,29 @@ fn main() {
         }, sfd);
         exit(1);
     }
-    let _ = dup2(sfd as u32, 0);
-    let _ = dup2(sfd as u32, 1);
-    let _ = dup2(sfd as u32, 2);
+    // **必须**先把 sfd 挪到 ≥3 再 dup2/close。
+    //
+    // 现场（决定性取证）：卡死时 shell 的 fd0 是 `CapObject::Stdin` 而**不是**
+    // console pty 的 slave —— 说明这次 fd 接管没生效，整个会话退化成"shell 与
+    // tty 抢同一个内核 Stdin"，于是：pty 的 slave_refs 变 0、tty 看到
+    // POLLIN|POLLHUP 空转（实测 405 syscall/s）、命令偶发回显一半/不执行。
+    //
+    // 成因就在下面这段：若 `open` 恰好返回 0/1/2（fd 表有空洞时可能），
+    // `dup2(sfd, sfd)` 是 no-op，随后 `close(sfd)` 反而把那个标准 fd 关掉，
+    // 之后再被内核的 Stdin/Stdout 占位——静默退化，没有任何报错。
+    if sfd < 3 {
+        let hi = unsafe { libc::fcntl(sfd as i32, libc::F_DUPFD, 3) };
+        if hi >= 3 {
+            let _ = close(sfd as u32);
+            sfd = hi;
+        }
+    }
+    for fd in 0..3u32 {
+        if dup2(sfd as u32, fd) < 0 {
+            println!("login: dup2(stdin/out/err) failed fd={}", fd);
+            exit(1);
+        }
+    }
     let _ = close(sfd as u32);
     
     print!("[login] prompt t={}ms\nFormaOS login: ", now_ms());
