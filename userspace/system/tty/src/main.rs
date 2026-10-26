@@ -114,6 +114,34 @@ fn nsleep(ms: u64) {
     let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
 }
 
+/// 单调毫秒（CLOCK_MONOTONIC）。用于**阶段超时自报**：正常路径零成本，
+/// 某一阶段（poll/read/write/ioctl）卡住 >1.5s 时直接说出卡在哪一步。
+fn now_ms() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let _ = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
+/// 阶段自报：`let v = staged!(3, { ... });`
+///
+/// 目的：控制台整块卡死时，串口里直接留下"卡在哪个 syscall"的字样。
+/// 这个 bug 已经反复证明"外部采样（vCPU 寄存器/周期性 dump）会把现象
+/// 藏起来或给出误导性结果"，只有被测进程自己报才可靠。
+macro_rules! staged {
+    ($id:expr, $body:expr) => {{
+        let __t0 = now_ms();
+        let __r = $body;
+        let __dt = now_ms().saturating_sub(__t0);
+        if __dt > 1500 {
+            let msg = format!("[tty] STALL phase={} ms={}\n", $id, __dt);
+            let _ = unsafe {
+                libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
+            };
+        }
+        __r
+    }};
+}
+
 fn exit(code: i64) -> ! {
     unsafe { libc::exit(code as i32) }
 }
@@ -410,21 +438,25 @@ fn main() {
         // 被读走，shell 才能排空 → 打破"tty 等 shell 读输入 / shell 等
         // tty 读输出"的双向管道互锁。
         if pend.len != 0 {
-            pend.flush(mfd as i32);
+            staged!(51, { pend.flush(mfd as i32) });
         }
-        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 10) };
+        let pr = staged!(1, { unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 10) } });
         if pr > 0 && pfds[0].revents & (libc::POLLIN | 0x0010) != 0 {
             // POLLIN 或 POLLHUP(0x10)：读可用或对端全关（返回 0）
             let mut buf = [0u8; 1024];
-            let n = unsafe { libc::read(mfd as i32, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = staged!(2, {
+                unsafe { libc::read(mfd as i32, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+            });
             if n > 0 {
-                out_transform_and_write(&buf[..n as usize]);
+                staged!(3, { out_transform_and_write(&buf[..n as usize]) });
             }
         }
         if stdin_open && pr > 0 && pfds[1].revents & (libc::POLLIN | 0x0010) != 0 {
             // 串口输入：与 kbdout 同权，进行规程。
             let mut ibuf = [0u8; 128];
-            let n = unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) };
+            let n = staged!(4, {
+                unsafe { libc::read(0, ibuf.as_mut_ptr() as *mut libc::c_void, ibuf.len()) }
+            });
             if n == 0 {
                 // EOF/HUP：只暂停 ~500ms（不能永久停用，见上方注释）。
                 stdin_open = false;
@@ -481,12 +513,12 @@ fn main() {
         // 回显合并:此前每字符一次 out_serial_gpu = 一次 fb_blit 系统调用 +
         // 一次同步 virtio-gpu flush(TCG 下单字符几十毫秒,是"打字一顿一顿"
         // 的主要成分)。同一个唤醒周期里排队的字节合成一次上屏。
-        sync_line_state(mfd as u32, &mut st);
+        staged!(6, { sync_line_state(mfd as u32, &mut st) });
         let mut ebuf = [0u8; 512];
         let mut elen = 0usize;
         while let Some(ch) = kbd_char() {
             if ebuf.len() - elen < 3 {
-                out_serial_gpu(&ebuf[..elen]);
+                staged!(7, { out_serial_gpu(&ebuf[..elen]) });
                 elen = 0;
             }
             match libtty::tty_line_edit(ch, &mut st) {

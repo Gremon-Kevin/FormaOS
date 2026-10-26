@@ -36,6 +36,37 @@ fn poll_fd_entry(fd: i32) -> Option<process::CapEntry> {
     Some(fd_entry(slot, fd as usize))
 }
 
+/// pty 引用计数取证：console pty 报 `slave_refs==0` 时，列出所有仍持有它的
+/// fd（pid/fd/方向）。用来指认"谁多减了一次引用"或"谁是幽灵持有者"。
+fn dump_pty_holders(idx: usize) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 3 {
+        return;
+    }
+    crate::idt::serial_hex_line("[PTY] hup idx=", idx as u64);
+    crate::idt::serial_hex_line("[PTY] master_refs=", crate::pty::pty_master_refs(idx) as u64);
+    crate::idt::serial_hex_line("[PTY] slave_refs=", crate::pty::pty_slave_refs(idx) as u64);
+    let procs = process::table_locked();
+    for p in procs.iter() {
+        if matches!(p.state, process::ProcState::Free) {
+            continue;
+        }
+        for (fd, e) in p.caps.iter().enumerate() {
+            let (hit, master) = match e.object {
+                process::CapObject::PtyMaster(i) => (i as usize == idx, true),
+                process::CapObject::PtySlave(i) => (i as usize == idx, false),
+                _ => (false, false),
+            };
+            if hit {
+                crate::idt::serial_hex_line("[PTY] holder pid=", p.pid as u64);
+                crate::idt::serial_hex_line("[PTY]  fd=", fd as u64);
+                crate::idt::serial_hex_line("[PTY]  master=", master as u64);
+            }
+        }
+    }
+}
+
 pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
     let entry = match poll_fd_entry(fd) {
         Some(e) if !e.is_free() => e,
@@ -103,6 +134,13 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             }
         }
         process::CapObject::PtyMaster(idx) => {
+            // 取证：console pty（槽 0）出现 `slave_refs==0` 时，tty 会永远看到
+            // POLLIN|POLLHUP 并空转（read 返 EOF 被忽略），而 shell 其实还
+            // 活着、就阻塞在同一个 pty 的 slave 读上 —— 说明**引用计数被提前
+            // 减到 0**。这里把 refs 与所有持有该 pty 的 fd 打出来，指认漏/多减者。
+            if idx as usize == 0 && crate::pty::pty_slave_refs(0) == 0 {
+                dump_pty_holders(0);
+            }
             if events & POLLIN != 0
                 && (crate::pty::pty_master_available(idx as usize) != 0
                     || crate::pty::pty_slave_refs(idx as usize) == 0)

@@ -60,6 +60,21 @@ fn main() {
         let mut expanded = [0u8; LINE_MAX * 2];
         let elen = vars::expand_vars(cmd_bytes, &mut expanded);
         command::parse_and_run(&expanded[..elen]);
+
+        // 自检（取证）：控制台孤儿化时，串口里 tty 会看到 slave_refs==0
+        // 永远 POLLHUP 空转、而 shell 卡在读一个管道/端口。这里在每条命令
+        // 之后检查 stdin 是否还是 tty，一旦不是就报出**上一条命令**，
+        // 直接指认是哪类命令把 fd 0 弄丢的（只报前 3 次）。
+        {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static LOST: AtomicU32 = AtomicU32::new(0);
+            if LOST.load(Ordering::Relaxed) < 3 && unsafe { libc::isatty(0) } == 0 {
+                LOST.fetch_add(1, Ordering::Relaxed);
+                io::puts(b"[sh] stdin lost after: ");
+                io::puts(&expanded[..elen.min(60)]);
+                io::puts(b"\n");
+            }
+        }
     }
     history::hist_flush();
 }

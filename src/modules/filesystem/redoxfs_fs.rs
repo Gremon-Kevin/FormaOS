@@ -216,11 +216,38 @@ fn invalidate_file_cache_path(path: &str) {
     }
 }
 
-fn fs_error<T>(_err: T) -> FsError {
-    FsError::Io
+fn fs_error(err: SysError) -> FsError {
+    // 按 errno 保真映射（旧实现一律 `FsError::Io` → 用户态只看到 EIO）。
+    //
+    // 这不是洁癖：现场就踩过——`symtest` 在持久化镜像上重复创建已存在的
+    // 路径，EEXIST 被报成 EIO，看起来像"文件系统不支持符号链接"，
+    // 白查了一轮。只映射 redox_syscall 里确实导出的常量，其余保守回退 EIO。
+    use syscall::error::{EEXIST, EINVAL, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
+    match err.errno {
+        EEXIST => FsError::Exists,
+        ENOENT => FsError::NotFound,
+        ENOTDIR => FsError::NotDir,
+        EISDIR => FsError::IsDir,
+        ENOSPC => FsError::NoSpace,
+        ENOTEMPTY => FsError::NotEmpty,
+        EINVAL => FsError::InvalidArg,
+        _ => FsError::Io,
+    }
 }
-fn sys_error(_err: FsError) -> SysError {
-    SysError::new(EIO)
+
+fn sys_error(err: FsError) -> SysError {
+    use syscall::error::{EEXIST, EINVAL, EISDIR, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
+    let e = match err {
+        FsError::NotFound => ENOENT,
+        FsError::NotDir => ENOTDIR,
+        FsError::IsDir => EISDIR,
+        FsError::Exists => EEXIST,
+        FsError::NoSpace => ENOSPC,
+        FsError::NotEmpty => ENOTEMPTY,
+        FsError::InvalidArg => EINVAL,
+        _ => EIO,
+    };
+    SysError::new(e)
 }
 
 fn components(path: &str) -> impl Iterator<Item = &str> {
