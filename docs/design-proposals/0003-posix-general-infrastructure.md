@@ -212,7 +212,13 @@ WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），�
 - `mlock` 以 VMA 为粒度置位（非页粒度），记账对同一 VMA 的多次部分锁定是近似值。
 - `pselect` 的超时走 `select` 的轮询路径（相对超时，精度 = tick）。
 - `aio_*` 无线程池上限，也不支持 `lio_listio`。
-- **唤醒延迟的根因已定位：LAPIC one-shot 在本平台不投递**（2026-10-27，实测）。
+- **唤醒延迟已修复**（2026-10-27，实测）：根因是 APIC 定时器校准在启动早期
+  读不到有效递减，`wrapping_sub` 回绕成 4.29e9，再 /8 得到 5.4e8 counts/10ms
+  （≈54GHz），于是每次 one-shot 都装成"几小时"，vector 40 从未触发、所有唤醒
+  只能等 100Hz PIT。给校准加合理性区间（40k..100k，越界保留默认 62500）后，
+  唤醒抖动 **p50 9.9ms → 0.42ms（min 69µs）**。`SCHED_SPORADIC` 也随即可用。
+
+- 历史结论（已过时，保留作记录）：LAPIC one-shot 在本平台不投递
   在 `jitterprobe` 里同时统计两个中断源：`pit(32)=9 / apic(40)=0`（108ms 窗口），
   即 **vector 40 从未触发**，`arm_ap_timer()` 的所有 one-shot 全部落空；所有唤醒
   只能等 100Hz 的 PIT，因此任何超时都会多等最多一个 tick。
