@@ -9,7 +9,13 @@
 // 锁无关：单生产者（IRQ4?? 单消费者（keybdmgr 单线程），原子读写在
 // x86 上 ??u32 对齐访问是原子的；IRQ 上下文不开锁 ??
 
-pub const UART_BUF_SIZE: usize = 256; // 2 的幂，便于掩码取模。
+/// 环容量。整个通道只有**一帧** 4 KiB（`init` 里 `alloc_frame_below`），
+/// 头部 16 B + 缓冲必须 ≤ 4096，所以上限就是 2048。
+///
+/// 256 B 在 115200 波特下只有 ~22 ms 的数据量，而 tty 侧 `sys_read(stdin)`
+/// 最长睡 100 ms 再重试（见 sys_fs.rs），一次粘贴/连打字就会溢出丢字节。
+/// 2048 B ≈ 178 ms，覆盖两个轮询周期。
+pub const UART_BUF_SIZE: usize = 2048; // 2 的幂，便于掩码取模。
 const HEADER: usize = 16;
 
 static mut UART_FRAME: u64 = 0;

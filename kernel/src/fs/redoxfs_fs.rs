@@ -21,14 +21,23 @@ use syscall::error::{Error as SysError, Result as SysResult, EIO};
 static REDOX: SpinLock<Option<RedoxFileSystem<FormaDisk>>> = SpinLock::new(None);
 
 const FILE_CACHE_PAGE: usize = 4096;
-const FILE_CACHE_ENTRIES: usize = 512;
+/// 页缓存槽数。每个槽 ~4.25 KiB（4 KiB 数据 + 元数据），2048 槽 ≈ 8.7 MiB。
+///
+/// 512 槽（2 MiB 驻留文件数据）只够一个中型动态链接程序的工作集：
+/// 现代应用（Rust 二进制 2-4 MiB + 若干库 + 配置文件）一跑就把整张表冲掉，
+/// 表现为「第二次读同一个文件仍然走盘」。2048 槽 ≈ 8 MiB 驻留数据，
+/// 与 32 MiB 的块缓存形成「文件页 → 磁盘块」两级，比例也合理。
+const FILE_CACHE_ENTRIES: usize = 2048;
 const FILE_CACHE_PATH: usize = 128;
 /// 单文件长度上限(字节):ftruncate 的长度是用户可控的,不得据此在
 /// 内核堆上分配任意大的缓冲,也不该让一次 ftruncate 把整卷写满。
 pub const MAX_FILE_LEN: u64 = 1024 * 1024 * 1024;
 /// Window for batched read-ahead: one redoxfs transaction fills 32 page slots
 /// (one record), because every tx deep-clones the allocator (~10 ms in QEMU).
-const FILE_CACHE_WIN: usize = 128 * 1024;
+///
+/// 256 KiB = 64 页 = 两条记录。顺序读（ELF/dynlinker、`cat`、编译器读头文件）
+/// 每 256 KiB 才付一次事务开销；窗口本身是静态缓冲，不占内核栈。
+const FILE_CACHE_WIN: usize = 256 * 1024;
 static FILE_CACHE_WIN_BUF: SpinLock<[u8; FILE_CACHE_WIN]> = SpinLock::new([0u8; FILE_CACHE_WIN]);
 
 /// Open-addressing hash table slot. Each slot is keyed by (path_hash XOR page).
@@ -62,7 +71,7 @@ impl CachedFilePage {
 }
 
 // Static hash table — avoids runtime heap allocation for the cache structure.
-// Each entry is ~4.5 KiB; 512 slots ≈ 2.3 MiB of BSS.
+// Each entry is ~4.3 KiB; FILE_CACHE_ENTRIES slots ≈ 8.7 MiB of BSS (2048 slots).
 //
 // P3/P4: the cache lock is striped (FILE_CACHE_SHARDS independent tables,
 // one lock each) so concurrent readers of different files never contend.
@@ -104,7 +113,10 @@ fn file_hash(path: &str) -> u64 {
 // (一笔事�?~5ms)。写操作�?FS_GEN 加一,缓存随即整体失效——保守但
 // 正确(数据或元数据一变就重新解析)。仅缓存成功结果�?�?6 字节路径�?
 const INODE_CACHE_PATH: usize = 96;
-const INODE_CACHE_ENTRIES: usize = 512;
+/// inode/stat 缓存槽数。每槽 ~120 B，2048 槽 ≈ 250 KiB。
+/// `ls -R`、构建系统的「stat 一万个文件」这类现代负载下，512 槽会被冲光，
+/// 每次未命中都是一次完整 htree 走查（QEMU 下 ~5 ms）。
+const INODE_CACHE_ENTRIES: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct CachedInode {
