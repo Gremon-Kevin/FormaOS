@@ -357,6 +357,19 @@ pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) ->
     vfs::access(name, mode as u8, flags & AT_EACCESS != 0).map_or_else(map_vfs_errno, |_| 0)
 }
 
+/// POSIX chmod 权限：必须是文件 owner 或 root（否则 EPERM）。
+fn chmod_permitted(name: &str) -> bool {
+    let cred = crate::security::current();
+    if cred.is_root() {
+        return true;
+    }
+    match vfs::stat(name) {
+        Ok(st) => st.uid == cred.euid,
+        // 路径不存在/不可读：放行给 vfs::chmod，由它返回正确 errno（ENOENT 等）。
+        Err(_) => true,
+    }
+}
+
 pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) -> i32 {
     if mode & !0o7777 != 0 {
         return EINVAL;
@@ -367,6 +380,10 @@ pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) ->
         Err(e) => return e,
     };
     let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    // POSIX：只有 owner 或 root 能改 mode。
+    if !chmod_permitted(name) {
+        return EPERM;
+    }
     vfs::chmod(name, mode as u16).map_or_else(map_vfs_errno, |_| 0)
 }
 
@@ -2286,7 +2303,11 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
-    vfs::chmod(str_from_buf(&pbuf), mode as u16).map_or_else(map_vfs_errno, |_| 0)
+    let name = str_from_buf(&pbuf);
+    if !chmod_permitted(name) {
+        return EPERM;
+    }
+    vfs::chmod(name, mode as u16).map_or_else(map_vfs_errno, |_| 0)
 }
 
 pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
@@ -2294,7 +2315,20 @@ pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
-    vfs::chown(str_from_buf(&pbuf), uid, gid).map_or_else(map_vfs_errno, |_| 0)
+    let name = str_from_buf(&pbuf);
+    // POSIX：改 owner 需要 root；改 group 需要 owner 或 root。
+    let cred = crate::security::current();
+    if !cred.is_root() {
+        let is_owner = vfs::stat(name).map(|st| st.uid == cred.euid).unwrap_or(false);
+        if !is_owner {
+            return EPERM;
+        }
+        // 非 root 改 owner 一律拒绝（POSIX 用 -1 表示"不变"）。
+        if uid != u32::MAX && uid != cred.euid {
+            return EPERM;
+        }
+    }
+    vfs::chown(name, uid, gid).map_or_else(map_vfs_errno, |_| 0)
 }
 
 /// fsync(2):块层回写全部脏块 + 设备 FLUSH CACHE——与文件系统解耦,
@@ -2468,6 +2502,10 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
     let mut kbuf = [0u8; 1024];
 
+    // 目录绝对路径（用于稳定 inode），每次 getdents 只解析一次。
+    let mut dpath = [0u8; vfs::MAX_PATH];
+    let dpath_len = vfs::fd_path(vfd as usize, &mut dpath).unwrap_or(0);
+    let dir_path: &[u8] = &dpath[..dpath_len];
     match vfs::readdir_fd_typed(vfd as usize, &mut kbuf[..n]) {
         Ok((written, emitted)) => {
 
@@ -2496,7 +2534,23 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     break;
                 }
                 let is_dir = dtype == 4;
-                out[dst + 0..dst + 8].copy_from_slice(&(entry_index + 1).to_le_bytes());
+                // 稳定 inode：用「目录绝对路径 + 名字」的 FNV-1a，而不是列表序号。
+                // 序号每次列目录都会变，`find`/`du`/`tar` 的 (dev,ino) 去重与环检测
+                // 会因此失效（不同目录里的同名文件还会撞号）。
+                let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in dir_path.iter() {
+                    ino ^= *b as u64;
+                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                if !dir_path.ends_with(b"/") {
+                    ino ^= b'/' as u64;
+                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                for b in name.iter() {
+                    ino ^= *b as u64;
+                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                out[dst + 0..dst + 8].copy_from_slice(&ino.to_le_bytes());
                 out[dst + 8..dst + 16].copy_from_slice(&((entry_index + 1) as i64).to_le_bytes());
                 out[dst + 16..dst + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
                 out[dst + 18] = if is_dir { 4 } else { 8 };
