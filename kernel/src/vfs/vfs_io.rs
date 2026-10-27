@@ -68,8 +68,10 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
             }
         }
     }
+    // 并发读写同一 fd 时用 CAS 推进偏移：别的线程已经移动过就放弃本次
+    // 推进（不覆盖），数据仍按本次实际读到的偏移返回。
     let new_off = snap.offset.checked_add(n as u64).ok_or(Errno::EFBIG)?;
-    fd::set_offset(fdno, new_off)?;
+    let _ = fd::advance(fdno, snap.offset, new_off);
     Ok(n)
 }
 
@@ -98,7 +100,7 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
                 super::clear_priv_bits_on_write(name);
                 crate::elf::invalidate_shared_pages(name);
                 let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
-                fd::set_offset(fdno, new_off)?;
+                let _ = fd::advance(fdno, snap.offset, new_off);
                 return Ok(buf.len());
             }
             // 缓冲分配失败（内存紧张）：退回直接写，语义不变。
@@ -122,7 +124,7 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
         fd::refresh_nodes_for_path(name);
     }
     let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
-    fd::set_offset(fdno, new_off)?;
+    let _ = fd::advance(fdno, snap.offset, new_off);
     Ok(buf.len())
 }
 

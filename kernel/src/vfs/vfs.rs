@@ -34,6 +34,7 @@ pub enum Errno {
     EBUSY,
     EAGAIN,
     EXDEV,
+    EMFILE,
 }
 
 impl Errno {
@@ -56,6 +57,7 @@ impl Errno {
             Errno::EBUSY => "device or resource busy",
             Errno::EAGAIN => "resource temporarily unavailable",
             Errno::EXDEV => "invalid cross-device link",
+            Errno::EMFILE => "too many open files",
         }
     }
 }

@@ -1,6 +1,6 @@
 # 设计提案 0005：拆全局锁（C1 / C2 / C3 / P0-3 / P1-9）
 
-状态：**L1 已实施并验证（2026-10-28）；L2/L3 仍为 DRAFT，等待批准。**
+状态：**L1 / L2 已实施并验证（2026-10-28）；L3 仍为 DRAFT，等待批准。**
 日期：2026-10-27（草案）/ 2026-10-28（L1 实施记录见 §9）。
 依据：`architecture-review-2026-10-26.md` §3.4（C1–C4）与 §五（P0-3、P1-9）。
 取代关系：无。与 `0004`（VFS 文件身份）**有交集但顺序独立**——本文只动锁与归属，
@@ -78,26 +78,54 @@ fd 表落定后再动，避免同一批调用点改两遍。
 - 量测方式见 §9.2：原本设想的 `bigblitprobe` 前提不成立，已改用
   「临界区上界」这一可验证的事实指标。
 
-## 3. L2：per-process fd 表 + 每打开文件锁（C2 / P1-9a）
+## 3. L2：fd 表去全局锁 + 每打开文件锁（C2 / P1-9a，**已实施**）
 
-### 3.1 设计
+### 3.1 设计（最终实现）
 
-- `Fd` 表从全局 `FDS: SpinLock<Vec<Fd>>` 移到 `Process.files: RwLock<Vec<Fd>>`
-  （vfd 编号仍是进程内索引，对用户 ABI 不变）。
-- `Fd.offset` 改成 `AtomicU64`，`read`/`write` 用 `fetch_add` 做原子推进；
-  `O_APPEND` 与 `lseek` 需要"取当前值+决定位置"的语义，用一把**每 fd** 的
-  `AtomicBool` 自旋锁（只在 append/lseek 路径上）。
-- `WBUF`（写后缓冲）从全局 `BTreeMap` 改成挂在 `Fd`/backend 上的每文件缓冲。
+文档原稿写的是「`Fd` 表搬进 `Process.files`」。实现时否掉了这个方向：
+`Process` 位于全局 `PROCS` 之后，把 fd 表塞进 `Process` 等于让**每一笔**
+fd 操作都去抢 `PROCS`——比现状（一把 `FDS` 锁）更糟。
+
+真正的结构划分是：
+- **每进程的 fd 映射本来就在 `Process.caps`**（用户 fd 号 → `CapObject::File(vfd)`）；
+- 全局的只是**打开文件描述（vfd）表**，它是 dup/fork 共享 offset 的落点。
+
+所以 L2 改成把 vfd 表本身去全局锁：
+
+```rust
+const MAX_FDS: usize = 1024;              // 固定容量（= RLIMIT_NOFILE 默认值）
+static FDS: [Fd; MAX_FDS];                // 不再移动，可无锁取槽
+struct Fd {
+    used: AtomicBool,                     // 槽位占用
+    refcnt: AtomicU32,                    // dup/fork 共享
+    flags: AtomicU32,
+    offset: AtomicU64,                    // 顺序 IO 用 CAS 推进
+    meta: SpinLock<FdMeta>,               // 路径/后端/node_id/写后缓冲：每 fd 一把
+}
+```
+
+- 分配走 `compare_exchange(used)`，没有全表锁；`close` 先清元数据再让出槽位
+  （反过来会让刚被复用的槽被旧 close 抹掉路径）。
+- 顺序读写用 `advance(expected, new)`（CAS）推进 offset；CAS 失败说明别的
+  线程已经移动过，**不覆盖**——这正是旧实现 `snapshot + store` 丢更新的地方。
+- 写后缓冲从全局 `BTreeMap<vfd, Wbuf>` 搬进 `FdMeta.wbuf`；`flush_path` /
+  `flush_all` 改为逐 fd 加锁扫描，I/O 一律在锁外。
+- `set_nodes_for_path` / `refresh_nodes_for_path` / `migrate_paths_for_rename`
+  同样改为逐 fd 锁扫描（写事务后的节点号刷新不再需要全表锁）。
+- fd 号耗尽返回 `EMFILE`（新增 `vfs::Errno::EMFILE` → -24；旧实现借用 `ENOSPC`）。
 
 ### 3.2 与 0004 的关系
 
-0004 的 V0 会把 `Fd.path` 换成 `OpenFile → Inode`。**本文的 L2 必须先做**：
-否则 0004 会把全局表再搬一次。做完 L2 后，0004 V0 只是把 `Fd` 内部字段换掉。
+0004 的 V0 会把 `Fd.path` 换成 `OpenFile → Inode`。L2 完成后，V0 只需替换
+`FdMeta` 的内容，不必再搬表。
 
 ### 3.3 验收
 
-- `lockstress`（并发 append/读同一文件）、`ptystress`、`stdthread`。
-- 新断言：两个线程对同一 fd 并发 `write` 1MB，最终文件长度 == 2MB 且无重叠（offset 原子性）。
+- `hello`、`fsmod`（写后缓冲 + fsync + CoW）、`forktest`（dup/fork 共享）、
+  `shell`、`shfeat`（管道/重定向/dup2）、`stdtest`、`volumes`（多卷 fd）、
+  `shmstress`、`pagestress`、`enosys`、`permissions` 全绿。
+- 并发 offset 的专属断言（两线程对同一 fd 各写 1 MB → 2 MB 且无重叠）
+  **尚未落成用例**，见 §10.3。
 
 ## 4. L3：per-CPU 内核堆（C3 / P1-9c）
 
@@ -128,7 +156,7 @@ fd 表落定后再动，避免同一批调用点改两遍。
 | 阶段 | 内容 | 回滚方式 |
 |---|---|---|
 | **L1** | 用户拷贝逐页取锁（已实施） | 单函数局部改动，`git revert` 即恢复旧行为，无持久状态 |
-| **L2** | fd 表进程内 + offset 原子 | `FDS` 保留为"兼容查询"，新路径走进程内；出问题只切回读取函数 |
+| **L2** | vfd 表去全局锁（每 fd 元数据锁 + 原子 offset + 每 fd 写后缓冲） | 单文件改动，`git revert` 即回到全局 `FDS` 锁实现 |
 | **L3** | per-CPU slab | slab 命中率置 0 即退回全局堆 |
 
 每阶段单独构建、单独跑验收；**不允许两个阶段合并提交**（0003 §11.2.1 的教训）。
@@ -145,7 +173,7 @@ fd 表落定后再动，避免同一批调用点改两遍。
 ## 8. 需批准的决策（L2/L3 仍待批）
 
 1. ~~**L1 只 Arc 化 `AddressSpace`**~~ → 最终采用更小的「逐页取锁」，见 §2.1（已验证）。
-2. **L2 在 0004 V0 之前做**（避免 fd 表搬两次）？
+2. ~~**L2 在 0004 V0 之前做**~~ → 已完成（见 §3、§10）。
 3. **L3 只对 ≤256B 开 slab**，大块仍走全局堆？
 4. **本批不动 IF=0 模型**（C4 只缩小临界区）？
 5. ~~加 `bigblitprobe` 作 L1 硬指标~~ → 前提不成立，改为 §9.2 的临界区上界判据。
@@ -212,3 +240,45 @@ CS = 0x580**（GDT 索引 0xB0，不存在）。即：某处构造/复用的 tra
 建议单独立项（不在 L1 范围）：在 `iretq` 前校验帧内 CS/RIP 合法性并在非法时打印
 构造点，先把「谁写坏了 CS」定位。
 
+
+## 10. 实施记录（L2，2026-10-28）
+
+### 10.1 改动
+
+`kernel/src/vfs/vfs_fd.rs`（重写）、`vfs_wbuf.rs`（重写）、`vfs_io.rs`、
+`vfs_dir.rs`、`vfs.rs`（新增 `Errno::EMFILE`）、`syscall/sys_fs.rs`（EMFILE 映射）。
+
+- vfd 表：`SpinLock<Vec<Fd>>` → 固定容量 `[Fd; 1024]`；槽位用 `AtomicBool` 认领。
+- 每 fd 元数据锁 `SpinLock<FdMeta>`（路径 / 后端 / node_id / 写后缓冲）。
+- `offset: AtomicU64`；顺序读写 `compare_exchange` 推进，`lseek` 用 store。
+- 写后缓冲从全局 `BTreeMap` 移入 `FdMeta.wbuf`；`flush_path`/`flush_all`
+  逐 fd 加锁扫描，I/O 在锁外。
+- `close` 顺序改为「先清元数据、再 release 槽位」，避免复用竞态抹掉新 fd 的路径。
+- fd 耗尽返回 `EMFILE`（-24），不再借用 `ENOSPC`。
+
+ABI 不变：用户 fd 号仍是进程能力表槽位；dup/fork 共享同一 vfd → 共享
+offset 与写后缓冲；vfd 编号分配顺序（从 3 起、取最小空闲）不变。
+
+### 10.2 验证
+
+| 用例 | 结果 | 覆盖点 |
+|---|---|---|
+| `hello` | PASS 36 s | 基本 open/read/close |
+| `fsmod` | PASS 40 s | 写后缓冲 + fsync + 块级 CoW |
+| `forktest` | PASS 37 s | fork 后父子共享 vfd / 反复回收 |
+| `shell` / `shfeat` | PASS 39 s / 70 s | 重定向、管道、dup2、glob |
+| `stdtest` | PASS 36 s | std::fs 全套 |
+| `volumes` | PASS 233 s | 多卷路由 + 改名 + 重挂 |
+| `shmstress` / `pagestress` | PASS | mmap 用 fd_path/fd_node_id |
+| `enosys` / `permissions` | PASS | 建/删/权限/消息队列 |
+
+### 10.3 遗留
+
+1. **并发 offset 的专属用例未落地**（§3.3 的最后一条）。需要新探针
+   `fdraceprobe`：两个线程对同一 fd 各写 1 MiB，断言最终大小 2 MiB 且内容
+   无重叠。改动只涉及测试镜像，不动内核。
+2. `O_APPEND` 的「取 EOF → 写 → 推进」仍是路径级的（append 走 `append_tracked`，
+   不经过 fd 偏移），未加每 fd 串行化；多个 fd 同时追加同一文件时由后端
+   事务串行化保序。
+3. 句柄容量固定 1024。若将来要支持 `RLIMIT_NOFILE` 更高，需要改成按进程
+   池化 + 全局 slab，而不是继续放大静态数组。

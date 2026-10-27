@@ -1,78 +1,131 @@
+// vfs_fd.rs — 打开文件描述（vfd）表。
+//
+// 2026-10-28（L2，架构审阅 C2 / P1-9a）：
+// 旧实现是 `static FDS: SpinLock<Vec<Fd>>`——全系统所有打开文件共用一把
+// 自旋锁，且 `offset` 是非原子的 u64（读改写会丢更新）。现在：
+//
+//   * 表是**固定容量静态数组**（`MAX_FDS`），不再有"全表一把锁"：每个
+//     fd 只在自己被打开/关闭/查询元数据时短暂取自己的元数据锁；
+//   * `offset` 是 `AtomicU64`，顺序读写用 CAS 推进（`advance`），
+//     `lseek` 用 store；并发读写同一 fd 不再互相覆盖偏移；
+//   * 写后缓冲（wbuf）挂在 fd 自己的元数据里，不再走全局 BTreeMap；
+//   * dup/fork 共享同一个 vfd → 共享同一份 offset 与缓冲（POSIX
+//     open-file description 语义不变）。
+//
+// 用户可见的 fd 号仍由进程能力表的槽位决定（`CapObject::File(vfd)`），
+// 所以 ABI、fd 编号语义、磁盘布局都不变。
+
 use super::{
     resolve_into, Errno, MAX_PATH, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-#[derive(Clone, Copy)]
-pub(super) struct Fd {
-    pub(super) used: bool,
-    /// 引用计数(dup 共享)。u32:u16 会在大量 dup 后饱和 → close 一次
-    /// 就把 fd 释放掉(其他引用变成悬空 fd)。
-    pub(super) refcnt: u32,
-    pub(super) flags: u8,
-    pub(super) offset: u64,
+/// vfd 表容量。与 Linux 的 `RLIMIT_NOFILE` 默认值一致；溢出返回 EMFILE。
+pub(super) const MAX_FDS: usize = 1024;
+
+/// fd 的可变元数据：只在拥有它的操作里短暂加锁。
+pub(super) struct FdMeta {
     pub(super) backend: FsBackend,
-    /// Cached RedoxFS node id (TreePtr block id). 0 = not cached / not applicable.
-    /// Set at open time for FsBackend::Redox regular files; avoids path re-resolution
-    /// on every read syscall.
-    pub(super) node_id: u64,
     pub(super) path: [u8; MAX_PATH],
     pub(super) pathlen: u16,
+    /// Cached RedoxFS node id (TreePtr block id)。0 = 未缓存/不适用。
+    pub(super) node_id: u64,
+    /// 写后缓冲（见 vfs_wbuf）：与 vfd 同生命周期，dup/fork 共享。
+    pub(super) wbuf: Option<Box<super::wbuf::Wbuf>>,
 }
 
-impl Fd {
+impl FdMeta {
     const fn empty() -> Self {
-        Fd {
-            used: false,
-            refcnt: 0,
-            flags: 0,
-            offset: 0,
+        FdMeta {
             backend: FsBackend::Redox,
-            node_id: 0,
             path: [0u8; MAX_PATH],
             pathlen: 0,
+            node_id: 0,
+            wbuf: None,
         }
     }
     pub(super) fn path_bytes(&self) -> &[u8] {
         &self.path[..self.pathlen as usize]
     }
-    pub(super) fn path_str(&self) -> &str {
-        core::str::from_utf8(self.path_bytes()).unwrap_or("")
+    fn set_path(&mut self, path: &[u8]) {
+        let n = path.len().min(MAX_PATH);
+        self.path = [0u8; MAX_PATH];
+        self.path[..n].copy_from_slice(&path[..n]);
+        self.pathlen = n as u16;
     }
 }
 
-use alloc::vec::Vec;
+pub(super) struct Fd {
+    used: AtomicBool,
+    /// 引用计数(dup/fork 共享)。u32：u16 会在大量 dup 后饱和。
+    refcnt: AtomicU32,
+    /// 内核 open flags（低 8 位；O_APPEND 等可变位由 fcntl 改）。
+    flags: AtomicU32,
+    offset: AtomicU64,
+    meta: SpinLock<FdMeta>,
+}
 
-static FDS: SpinLock<Vec<Fd>> = SpinLock::new(Vec::new());
+impl Fd {
+    const fn empty() -> Self {
+        Fd {
+            used: AtomicBool::new(false),
+            refcnt: AtomicU32::new(0),
+            flags: AtomicU32::new(0),
+            offset: AtomicU64::new(0),
+            meta: SpinLock::new(FdMeta::empty()),
+        }
+    }
+}
 
-/// Access one shared open-file description while holding the table lock.
-pub(super) fn with_fd<R>(
-    fd: usize,
-    f: impl FnOnce(&mut Fd) -> Result<R, Errno>,
-) -> Result<R, Errno> {
-    let mut table = FDS.lock();
-    if !table.get(fd).map(|f| f.used).unwrap_or(false) {
+static FDS: [Fd; MAX_FDS] = [const { Fd::empty() }; MAX_FDS];
+
+/// 取一个已打开 fd 的句柄（无全局锁：只做边界 + used 检查）。
+fn get(fdno: usize) -> Result<&'static Fd, Errno> {
+    let f = FDS.get(fdno).ok_or(Errno::EBADF)?;
+    if !f.used.load(Ordering::Acquire) {
         return Err(Errno::EBADF);
     }
-    f(table.get_mut(fd).expect("checked fd entry"))
+    Ok(f)
 }
 
-fn alloc_fd(table: &mut Vec<Fd>) -> Result<usize, Errno> {
-    if table.len() < 4 {
-        table
-            .try_reserve(4 - table.len())
-            .map_err(|_| Errno::ENOSPC)?;
-        table.resize(4, Fd::empty());
-    }
-    for i in 3..table.len() {
-        if !table[i].used {
+pub(super) fn with_fd<R>(
+    fdno: usize,
+    f: impl FnOnce(&mut FdMeta) -> Result<R, Errno>,
+) -> Result<R, Errno> {
+    let e = get(fdno)?;
+    let mut meta = e.meta.lock();
+    f(&mut meta)
+}
+
+/// 分配一个空闲槽（CAS 认领，无全局扫描锁）。
+fn alloc_fd() -> Result<usize, Errno> {
+    for (i, e) in FDS.iter().enumerate().skip(3) {
+        if e.used
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
             return Ok(i);
         }
     }
-    table.try_reserve(1).map_err(|_| Errno::ENOSPC)?;
-    table.push(Fd::empty());
-    Ok(table.len() - 1)
+    Err(Errno::EMFILE)
+}
+
+fn init_slot(fdno: usize, flags: u8, backend: FsBackend, path: &[u8]) {
+    let e = &FDS[fdno];
+    e.refcnt.store(1, Ordering::Relaxed);
+    e.flags.store(flags as u32, Ordering::Relaxed);
+    e.offset.store(0, Ordering::Relaxed);
+    {
+        let mut m = e.meta.lock();
+        *m = FdMeta::empty();
+        m.backend = backend;
+        m.set_path(path);
+    }
+    // used 已在 alloc_fd 里置位；元数据在此之后才被别的线程看到，
+    // 而 fd 号要等 open 返回才交给调用方，所以这里不再需要额外屏障。
 }
 
 pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
@@ -110,18 +163,8 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
         }
         // 服务端只读（readonly 已拦写）；目录/设备以 O_RDONLY 打开，
         // offset 恒 0（O_APPEND 无意义）。O_CREAT 由 readonly 拒绝。
-        let mut table = FDS.lock();
-        let fd = alloc_fd(&mut *table)?;
-        let f = &mut table[fd];
-        f.used = true;
-        f.refcnt = 1;
-        f.flags = flags;
-        f.offset = 0;
-        f.backend = backend;
-        f.path = [0u8; MAX_PATH];
-        f.path[..abs_len].copy_from_slice(&abs_buf[..abs_len]);
-        f.pathlen = abs_len as u16;
-        f.node_id = 0;
+        let fd = alloc_fd()?;
+        init_slot(fd, flags, backend, &abs_buf[..abs_len]);
         return Ok(fd);
     }
 
@@ -200,17 +243,9 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     } else {
         0
     };
-    let mut table = FDS.lock();
-    let fd = alloc_fd(&mut *table)?;
-    let f = &mut table[fd];
-    f.used = true;
-    f.refcnt = 1;
-    f.flags = flags;
-    f.offset = offset;
-    f.backend = backend;
-    f.path = [0u8; MAX_PATH];
-    f.path[..abs_len].copy_from_slice(&abs_buf[..abs_len]);
-    f.pathlen = abs_len as u16;
+    let fd = alloc_fd()?;
+    init_slot(fd, flags, backend, &abs_buf[..abs_len]);
+    FDS[fd].offset.store(offset, Ordering::Relaxed);
     // Cache the RedoxFS node id for regular readable files to avoid re-resolving
     // the path on every read syscall.
     // 缓存 RedoxFS node id 供 mmap / read 快速路径使用。
@@ -223,7 +258,7 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     // 按节点号读路径（read_at_by_node_id）会读到别的文件；卷内文件一律
     // 不缓存节点号，退回按路径读写。
     let on_volume = crate::volumes::route(abs).is_some();
-    f.node_id = if backend == FsBackend::Redox && ino_is_dir != Some(true) && !on_volume {
+    let node_id = if backend == FsBackend::Redox && ino_is_dir != Some(true) && !on_volume {
         match ino.as_ref() {
             Some(i) if !matches!(i.kind, crate::inode::InodeKind::Directory) => i.ino,
             // O_CREAT 新建路径：lookup 未命中，仍需解析一次。
@@ -232,6 +267,10 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     } else {
         0
     };
+    {
+        let mut m = FDS[fd].meta.lock();
+        m.node_id = node_id;
+    }
     Ok(fd)
 }
 
@@ -240,12 +279,12 @@ pub fn open_at(dirfd: usize, path: &str, flags: u8, mode: u32) -> Result<usize, 
     if path.starts_with('/') {
         return open(path, flags, mode);
     }
-    let dir = with_fd(dirfd, |f| Ok(*f))?;
-    if !dir.backend.is_dir(dir.path_str()) {
+    let snap = snapshot_fd(dirfd)?;
+    if !snap.backend.is_dir(snap.path_str()) {
         return Err(Errno::ENOTDIR);
     }
     let mut joined = [0u8; MAX_PATH];
-    let base = dir.path_bytes();
+    let base = &snap.path[..snap.pathlen as usize];
     let mut len = base.len();
     if len >= MAX_PATH {
         return Err(Errno::ENAMETOOLONG);
@@ -264,62 +303,69 @@ pub fn open_at(dirfd: usize, path: &str, flags: u8, mode: u32) -> Result<usize, 
 }
 
 pub fn close(fd: usize) -> Result<(), Errno> {
+    let e = get(fd)?;
     // close 是数据的最后一个落点：先下发本 fd 的写后缓冲。
-    // 失败不阻止关闭——缓冲仍留在表里，等下一次一致性点（或该 vfd 号被
-    // 复用时的目标不连续检查）重试，数据不会丢。
+    // 失败不阻止关闭——缓冲仍留在 fd 里，等下一次一致性点重试。
     let _ = super::wbuf::flush_fd(fd);
-    with_fd(fd, |f| {
-        if f.refcnt > 1 {
-            f.refcnt -= 1;
-        } else {
-            *f = Fd::empty();
-        }
-        Ok(())
-    })
+    if e.refcnt.load(Ordering::Acquire) > 1 {
+        e.refcnt.fetch_sub(1, Ordering::AcqRel);
+        return Ok(());
+    }
+    // 最后一个引用：先清元数据、再让出槽位。
+    //
+    // 顺序很重要：若先 `used=false`，另一个线程可能立刻 alloc_fd 抢到该槽并
+    // 写入新路径，随后这里 `*meta = empty()` 会把**新 fd** 的路径抹掉。
+    // 先清、后放行则 alloc 只能在元数据干净之后才看得到这个槽。
+    *e.meta.lock() = FdMeta::empty();
+    e.refcnt.store(0, Ordering::Relaxed);
+    e.flags.store(0, Ordering::Relaxed);
+    e.offset.store(0, Ordering::Relaxed);
+    e.used.store(false, Ordering::Release);
+    Ok(())
 }
 
 pub fn dup(fd: usize) -> Result<usize, Errno> {
-    with_fd(fd, |f| {
-        f.refcnt = f.refcnt.saturating_add(1);
-        Ok(fd)
-    })
+    let e = get(fd)?;
+    e.refcnt.fetch_add(1, Ordering::AcqRel);
+    Ok(fd)
 }
 
 pub fn fd_path(fd: usize, out: &mut [u8; MAX_PATH]) -> Result<usize, Errno> {
-    with_fd(fd, |f| {
-        let n = f.pathlen as usize;
-        out[..n].copy_from_slice(f.path_bytes());
+    with_fd(fd, |m| {
+        let n = m.pathlen as usize;
+        out[..n].copy_from_slice(m.path_bytes());
         Ok(n)
     })
 }
 
 /// 返回 fd 缓存的 node id（open 时解析）；非 Redox 或目录为 0。
 /// 文件系统无关：node id 仅作为不透明句柄传给 FileSystem 的 node-id 接口。
-/// Cached node id for the fd (parsed at open); 0 = not cached / not applicable.
 pub fn fd_node_id(fd: usize) -> u64 {
-    with_fd(fd, |f| Ok::<u64, Errno>(f.node_id)).unwrap_or(0)
+    with_fd(fd, |m| Ok::<u64, Errno>(m.node_id)).unwrap_or(0)
 }
 
 /// fcntl F_GETFL：返回 fd 的内核 open flags（user ABI 值由调用层转换）。
 pub fn get_flags(fd: usize) -> Result<u8, Errno> {
-    with_fd(fd, |f| Ok(f.flags))
+    let e = get(fd)?;
+    Ok(e.flags.load(Ordering::Acquire) as u8)
 }
 
 /// fcntl F_SETFL：置/清内核 open flags 位（调用层只传 O_APPEND 这类
 /// 可动态改的位；O_NONBLOCK 内核暂无语义，调用层不传入）。
 pub fn set_flags(fd: usize, add: u8, remove: u8) -> Result<(), Errno> {
+    let e = get(fd)?;
     // O_APPEND 会改变后续写的落点（EOF 而不是 fd 偏移）：先把已聚合的
     // 缓冲落下，否则追加会插到未下发数据之前，两段数据错位。
     let _ = super::wbuf::flush_fd(fd);
-    with_fd(fd, |f| {
-        f.flags = (f.flags | add) & !remove;
-        Ok(())
-    })
+    let cur = e.flags.load(Ordering::Acquire);
+    let next = (cur | add as u32) & !(remove as u32);
+    e.flags.store(next, Ordering::Release);
+    Ok(())
 }
 
-/// Snapshot of copyable fd fields for backend calls outside the FDS lock.
+/// Snapshot of copyable fd fields for backend calls outside any fd lock.
 /// Service backends (/dev /sys) rpc yields; calling them while holding
-/// the lock would deadlock on re-entry.
+/// the metadata lock would deadlock on re-entry.
 pub(super) struct FdSnap {
     pub backend: FsBackend,
     pub path: [u8; MAX_PATH],
@@ -329,33 +375,81 @@ pub(super) struct FdSnap {
     pub flags: u8,
 }
 
-pub(super) fn snapshot_fd(fdno: usize) -> Result<FdSnap, Errno> {
-    let mut table = FDS.lock();
-    let f = table.get(fdno).ok_or(Errno::EBADF)?;
-    if !f.used {
-        return Err(Errno::EBADF);
+impl FdSnap {
+    pub(super) fn path_str(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.pathlen as usize]).unwrap_or("")
     }
+}
+
+pub(super) fn snapshot_fd(fdno: usize) -> Result<FdSnap, Errno> {
+    let e = get(fdno)?;
+    let offset = e.offset.load(Ordering::Acquire);
+    let flags = e.flags.load(Ordering::Acquire) as u8;
+    let m = e.meta.lock();
     let mut p = [0u8; MAX_PATH];
-    let n = f.pathlen as usize;
-    p[..n].copy_from_slice(f.path_bytes());
+    let n = m.pathlen as usize;
+    p[..n].copy_from_slice(m.path_bytes());
     Ok(FdSnap {
-        backend: f.backend,
+        backend: m.backend,
         path: p,
-        pathlen: f.pathlen,
-        offset: f.offset,
-        node_id: f.node_id,
-        flags: f.flags,
+        pathlen: m.pathlen,
+        offset,
+        node_id: m.node_id,
+        flags,
     })
 }
 
 pub(super) fn set_offset(fdno: usize, off: u64) -> Result<(), Errno> {
-    let mut table = FDS.lock();
-    let f = table.get_mut(fdno).ok_or(Errno::EBADF)?;
-    if !f.used {
-        return Err(Errno::EBADF);
-    }
-    f.offset = off;
+    let e = get(fdno)?;
+    e.offset.store(off, Ordering::Release);
     Ok(())
+}
+
+pub(super) fn offset(fdno: usize) -> Result<u64, Errno> {
+    Ok(get(fdno)?.offset.load(Ordering::Acquire))
+}
+
+/// 把 offset 从 `expected` 推进到 `new`；并发下若别的线程已经移动过
+/// offset，返回 false（调用方不得覆盖，否则会丢更新——这就是旧实现
+/// 「snapshot + store」的缺陷）。
+pub(super) fn advance(fdno: usize, expected: u64, new: u64) -> Result<bool, Errno> {
+    let e = get(fdno)?;
+    Ok(e.offset
+        .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok())
+}
+
+/// 扫描全部 fd 并执行闭包（写事务后刷新节点号、rename 迁移路径）。
+/// 只锁每个 fd 自己的元数据，没有全表锁。
+fn for_each_meta(mut f: impl FnMut(&mut FdMeta)) {
+    for e in FDS.iter() {
+        if !e.used.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut m = e.meta.lock();
+        f(&mut m);
+    }
+}
+
+/// 带 fd 号的全表扫描（写后缓冲 flush_path/flush_all 用）。
+pub(super) fn for_each_open_fd(mut f: impl FnMut(usize, &mut FdMeta)) {
+    for (i, e) in FDS.iter().enumerate() {
+        if !e.used.load(Ordering::Acquire) {
+            continue;
+        }
+        let mut m = e.meta.lock();
+        f(i, &mut m);
+    }
+}
+
+/// 只对某个 fd 的元数据做一次操作（fd 不存在返回 None）。
+pub(super) fn with_meta<R>(fdno: usize, f: impl FnOnce(&mut FdMeta) -> R) -> Option<R> {
+    let e = FDS.get(fdno)?;
+    if !e.used.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut m = e.meta.lock();
+    Some(f(&mut m))
 }
 
 /// 写事务后刷新同路径 fd 缓存的 node id（P8 撕裂读根修配套）。
@@ -368,12 +462,14 @@ pub(super) fn set_offset(fdno: usize, off: u64) -> Result<(), Errno> {
 /// 落盘后调用本函数：同路径 fd 的 node id 重解析到当前代节点；
 /// unlink 后路径解析失败得 0，read 自动回退路径读并正确返回 ENOENT。
 pub fn set_nodes_for_path(path: &str, node_id: u64) {
-    let mut table = FDS.lock();
-    for f in table.iter_mut() {
-        if f.used && f.backend == FsBackend::Redox && f.path_str() == path {
-            f.node_id = node_id;
+    let bytes = path.as_bytes();
+    for_each_meta(|m| {
+        if m.backend == FsBackend::Redox && m.pathlen as usize == bytes.len()
+            && m.path_bytes() == bytes
+        {
+            m.node_id = node_id;
         }
-    }
+    });
 }
 
 pub fn refresh_nodes_for_path(path: &str) {
@@ -381,14 +477,9 @@ pub fn refresh_nodes_for_path(path: &str) {
     if backend != FsBackend::Redox {
         return; // node-id 快路径仅 RedoxFS 提供（其他后端缓存值恒 0）
     }
-    // 先解析后拿表锁：resolve 是完整盘上路径走查，勿持 FDS 锁做 I/O。
+    // 先解析后扫描：resolve 是完整盘上路径走查，勿在取 fd 锁时做 I/O。
     let fresh = backend.resolve_node_id(path);
-    let mut table = FDS.lock();
-    for f in table.iter_mut() {
-        if f.used && f.backend == FsBackend::Redox && f.path_str() == path {
-            f.node_id = fresh;
-        }
-    }
+    set_nodes_for_path(path, fresh);
 }
 
 /// rename 后把持旧路径的 fd 迁移到新路径（vfs_dir::rename 专用）。
@@ -398,21 +489,19 @@ pub fn refresh_nodes_for_path(path: &str) {
 /// for_path(旧路径)：旧路径已解析不到 → node_id 被刷成 0，此后
 /// 路径读也 ENOENT——rename 前打开的 fd 被错误杀死（POSIX 要求
 /// fd 跟随文件）。这里改写 path、保留 node_id 恢复语义。
-/// 覆盖 rename（新路径原有文件）的旧目标 fd 不归本函数管：它们
-/// 由 rename 后的 refresh_nodes_for_path(新路径) 刷到覆盖者的
-/// 节点（无 open 文件保活架构下的既有取舍，撕裂读防线优先）。
 pub fn migrate_paths_for_rename(old: &str, new: &str) {
+    let old_bytes = old.as_bytes();
     let new_bytes = new.as_bytes();
     if new_bytes.len() > MAX_PATH {
         return;
     }
-    let mut table = FDS.lock();
-    for f in table.iter_mut() {
-        if f.used && f.backend == FsBackend::Redox && f.path_str() == old {
-            f.path = [0u8; MAX_PATH];
-            f.path[..new_bytes.len()].copy_from_slice(new_bytes);
-            f.pathlen = new_bytes.len() as u16;
+    for_each_meta(|m| {
+        if m.backend == FsBackend::Redox
+            && m.pathlen as usize == old_bytes.len()
+            && m.path_bytes() == old_bytes
+        {
+            m.set_path(new_bytes);
             // node_id 不动：内容节点未换，快路径继续有效。
         }
-    }
+    });
 }

@@ -214,10 +214,9 @@ fn readdir_fd_impl(fdno: usize, buf: &mut [u8], typed: bool) -> Result<(usize, u
     Ok((written, emitted))
 }
 
-pub fn rewind_readdir_fd(fdno: usize, entries: usize) -> Result<(), Errno> {    fd::with_fd(fdno, |f| {
-        f.offset = f.offset.saturating_sub(entries as u64);
-        Ok(())
-    })
+pub fn rewind_readdir_fd(fdno: usize, entries: usize) -> Result<(), Errno> {
+    let cur = fd::offset(fdno)?;
+    fd::set_offset(fdno, cur.saturating_sub(entries as u64))
 }
 
 pub fn fd_is_dir(fdno: usize) -> bool {

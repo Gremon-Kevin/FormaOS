@@ -71,6 +71,7 @@ fn map_vfs_errno(err: vfs::Errno) -> i32 {
         vfs::Errno::EBUSY => EBUSY,
         vfs::Errno::EAGAIN => EAGAIN,
         vfs::Errno::EXDEV => EXDEV,
+        vfs::Errno::EMFILE => EMFILE,
         _ => EIO,
     }
 }
