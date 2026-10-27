@@ -3641,6 +3641,15 @@ pub extern "C" fn mq_getattr(mqdes: mqd_t, attr: *mut mq_attr) -> c_int {
     0
 }
 
+/// 诊断：读回 `[armed_at, deadline, woke_at]`（纳秒），用于定位唤醒延迟。
+#[no_mangle]
+pub extern "C" fn forma_time_diag(out: *mut u64) -> c_int {
+    if out.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall1(SYS_time_diag, out as u64) }) as c_int
+}
+
 /// `sigaltstack`：备用信号栈（配合 SA_ONSTACK，栈溢出时仍能执行 handler）。
 #[no_mangle]
 pub extern "C" fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> c_int {

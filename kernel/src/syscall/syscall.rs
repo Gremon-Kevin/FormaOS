@@ -729,7 +729,7 @@ use sys_proc::{
     sys_waitpid,
 };
 use sys_signal::{sys_kill, sys_sigaction, sys_sigaction_ex, sys_sigaltstack, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
-use sys_time::{sys_clock_gettime, sys_nanosleep, sys_clock_nanosleep, sys_timerfd_create, sys_timerfd_settime, sys_timerfd_gettime};
+use sys_time::{sys_clock_gettime, sys_clock_nanosleep, sys_nanosleep, sys_time_diag, sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime};
 
 // -----------------------------------------------------------------------
 // Main dispatcher
@@ -971,6 +971,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_MQ_GETATTR as u64 => sys_mq_getattr(a as u32, b),
         n if n == abi::SYS_SIGACTION_EX as u64 => sys_sigaction_ex(a as u32, b, c as u32),
         n if n == abi::SYS_SIGALTSTACK as u64 => sys_sigaltstack(a, b),
+        n if n == abi::SYS_TIME_DIAG as u64 => sys_time_diag(a),
         n if n == abi::SYS_PSELECT as u64 => {
             sys_pselect(a as u32, b, c, d, e, f)
         }

@@ -212,7 +212,17 @@ WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），�
 - `mlock` 以 VMA 为粒度置位（非页粒度），记账对同一 VMA 的多次部分锁定是近似值。
 - `pselect` 的超时走 `select` 的轮询路径（相对超时，精度 = tick）。
 - `aio_*` 无线程池上限，也不支持 `lio_listio`。
-- **唤醒延迟 = 一个 tick 的量化 + QEMU 抖动**（已用 `jitterprobe` 量化，2026-10-27）：
+- **唤醒延迟的根因已定位：LAPIC one-shot 在本平台不投递**（2026-10-27，实测）。
+  在 `jitterprobe` 里同时统计两个中断源：`pit(32)=9 / apic(40)=0`（108ms 窗口），
+  即 **vector 40 从未触发**，`arm_ap_timer()` 的所有 one-shot 全部落空；所有唤醒
+  只能等 100Hz 的 PIT，因此任何超时都会多等最多一个 tick。
+  已验证无效的修法：①重臂取「最早截止点」的最小值；②`INITIAL=0` 再装载 +
+  重写 LVT；③把 PIT 提到 1kHz（整机 3 核满载、登录超时，已回退）。
+  下一步只能从两处突破：**(a)** 让 LAPIC timer 真正投递（查 TPR/LVT/divide
+  与 QEMU 的 LAPIC 模型，或改用 TSC-deadline 模式）；**(b)** 用 PIT mode 0 做
+  一次性截止中断（需要处理与 100Hz 系统 tick 的复用）。**都不适合再盲改。**
+
+- 历史数据（同一平台）：
   `clock_nanosleep(10ms)` 超调 p50 ≈ 9.1ms、max 42ms；`nanosleep(10ms)` p50 ≈ 9.4ms；
   `cond_timedwait(10ms)` p50 ≈ 8.4ms、min 0.5ms。三者一致 ⇒ **不是重放路径的问题**，
   而是「到期后要等下一次定时器中断」的 100Hz 量化（+ TCG 下的抖动）。

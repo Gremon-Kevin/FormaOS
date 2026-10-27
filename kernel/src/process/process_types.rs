@@ -288,6 +288,10 @@ pub struct Thread {
     /// 阻塞经「重放整条 syscall」实现，重放时相对超时不能重新计时，故截止点
     /// 存在线程上、由重放入口统一裁决（与 `poll_deadline_ns` 同构）。
     pub futex_deadline_ns: u64,
+    /// 诊断：本线程最近一次定时睡眠的 [注册时刻, 截止, 唤醒时刻]（纳秒）。
+    pub diag_arm: u64,
+    pub diag_dl: u64,
+    pub diag_woke: u64,
     /// Timer tick at which this thread's nanosleep completes.
     pub sleep_until: u64, // 绝对单调纳秒唤醒截止（P6 hrtimer，0 = 未在睡）。
     /// poll(2) 有界超时的绝对截止（单调 ns，0 = 无在途 poll）。阻塞点会重放
@@ -382,6 +386,9 @@ impl Thread {
             futex_addr: 0,
             futex_bitset: u32::MAX,
             futex_deadline_ns: 0,
+            diag_arm: 0,
+            diag_dl: 0,
+            diag_woke: 0,
             ipc_wait_deadline_ns: 0,
             pselect_saved_mask: 0,
             pselect_armed: false,

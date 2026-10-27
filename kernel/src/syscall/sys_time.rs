@@ -146,6 +146,37 @@ pub(crate) fn sleep_until_deadline_restart(deadline: u64, arm_timer: bool) -> i3
     crate::syscall::block_and_restart_syscall()
 }
 
+/// 688 — time_diag(out[3])：读回最近一次定时器唤醒的三个时刻
+/// `[armed_at, deadline, woke_at]`（纳秒）。仅用于定位唤醒延迟。
+pub(super) fn sys_time_diag(out_ptr: u64) -> i32 {
+    if check_user_ptr(out_ptr, 40).is_err() {
+        return EFAULT;
+    }
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let (arm, dl, woke, tcount, tat) = {
+        let procs = crate::process::table_locked();
+        let t = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid));
+        match t {
+            Some(t) => (t.diag_arm, t.diag_dl, t.diag_woke, 0u64, 0u64),
+            None => (0u64, 0u64, 0u64, 0u64, 0u64),
+        }
+    };
+    let mut raw = [0u8; 40];
+    raw[0..8].copy_from_slice(&arm.to_le_bytes());
+    raw[8..16].copy_from_slice(&dl.to_le_bytes());
+    raw[16..24].copy_from_slice(&woke.to_le_bytes());
+    raw[24..32].copy_from_slice(&tcount.to_le_bytes());
+    raw[32..40].copy_from_slice(&tat.to_le_bytes());
+    if copy_to_user(out_ptr, &raw).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
 pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 /// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
     let Some(slot) = current_proc_slot() else { return ESRCH; };
@@ -168,6 +199,24 @@ pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
     }
     // Tickless: arm the local one-shot timer before blocking.  Without this
     // a 1ms nanosleep on an idle AP can sleep forever (no periodic tick).
+    // 诊断：记录本线程的注册时刻（按 tid 归属，避免被其它进程的睡眠污染）。
+    {
+        use crate::process::Thread;
+        let _ = core::mem::size_of::<Thread>();
+        let pid = crate::sched::current_pid();
+        let tid = crate::sched::current_tid();
+        let now = crate::time::now_ns();
+        let mut procs = crate::process::table_locked();
+        if let Some(t) = procs
+            .iter_mut()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        {
+            t.diag_arm = now;
+            t.diag_dl = deadline;
+            t.diag_woke = 0;
+        }
+    }
     crate::sched::arm_timer_deadline_ns(deadline);
     // 请求重调度：返回路径（trap stub）把本线程切走；到期 ?tick_ap()
     crate::sched::schedule();

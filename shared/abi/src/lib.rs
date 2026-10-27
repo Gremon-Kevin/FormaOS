@@ -109,6 +109,8 @@ pub const SYS_SIGACTION_EX: u32 = 685;
 pub const SYS_SIGALTSTACK: u32 = 686;
 /// mq_timedsend：满队列时按截止阻塞的发送。
 pub const SYS_MQ_TIMEDSEND: u32 = 687;
+/// 诊断：读回最近一次定时器唤醒时刻（[armed_at, deadline, woke_at]）。
+pub const SYS_TIME_DIAG: u32 = 698;
 pub const SYS_RESIZE: u32 = 648;
 
 // ---- 文件与目录 ----
