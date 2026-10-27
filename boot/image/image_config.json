@@ -775,6 +775,7 @@
       "aioprobe",
       "mqprobe",
       "sigaltprobe",
+      "jitterprobe",
       "cjkout",
       "netstd",
       "nettcp",

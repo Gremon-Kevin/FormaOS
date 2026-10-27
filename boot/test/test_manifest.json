@@ -169,6 +169,9 @@
     ],
     "sigaltprobe": [
       "sigaltprobe"
+    ],
+    "jitterprobe": [
+      "jitterprobe"
     ]
   }
 }

@@ -2947,13 +2947,60 @@ pub extern "C" fn pthread_once(once: *mut pthread_once_t, init: extern "C" fn())
 }
 
 #[no_mangle]
+#[no_mangle]
 pub extern "C" fn clock_nanosleep(
-    _: clockid_t,
-    _: c_int,
+    clockid: clockid_t,
+    flags: c_int,
     req: *const timespec,
     rem: *mut timespec,
 ) -> c_int {
-    nanosleep(req, rem)
+    if req.is_null() {
+        return posix_error(EINVAL);
+    }
+    // 存量缺陷修复：此前本函数**忽略 clockid 与 flags** 直接转给 nanosleep，
+    // 于是 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, t) 把"绝对时刻"
+    // 当成"相对时长"睡（t 是从开机算起的秒数 → 实际睡几十秒到几小时）。
+    // 这是帧节奏/周期任务的标准写法，必须真实现。
+    const TIMER_ABSTIME: c_int = 1;
+    let absolute = flags & TIMER_ABSTIME != 0;
+    let t = unsafe { *req };
+    if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
+        return posix_error(EINVAL);
+    }
+    // 内核只支持 CLOCK_MONOTONIC；REALTIME 的绝对时刻在这里换算。
+    let (target, out_flags) = if absolute && clockid == CLOCK_REALTIME {
+        let mut now_rt: timespec = unsafe { core::mem::zeroed() };
+        let mut now_mono: timespec = unsafe { core::mem::zeroed() };
+        unsafe {
+            clock_gettime(CLOCK_REALTIME, &mut now_rt);
+            clock_gettime(CLOCK_MONOTONIC, &mut now_mono);
+        }
+        let rt_ns = now_rt.tv_sec as i128 * 1_000_000_000 + now_rt.tv_nsec as i128;
+        let mono_ns = now_mono.tv_sec as i128 * 1_000_000_000 + now_mono.tv_nsec as i128;
+        let dl_ns = t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128;
+        let mut mono_target = mono_ns + (dl_ns - rt_ns);
+        if mono_target < 0 {
+            mono_target = 0;
+        }
+        (
+            timespec {
+                tv_sec: (mono_target / 1_000_000_000) as i64,
+                tv_nsec: (mono_target % 1_000_000_000) as i64,
+            },
+            TIMER_ABSTIME as u32,
+        )
+    } else {
+        (t, (flags as u32) & TIMER_ABSTIME as u32)
+    };
+    errno_wrap(unsafe {
+        syscall4(
+            SYS_clock_nanosleep,
+            CLOCK_MONOTONIC as u64,
+            out_flags as u64,
+            &target as *const timespec as u64,
+            rem as u64,
+        )
+    }) as c_int
 }
 
 #[no_mangle]

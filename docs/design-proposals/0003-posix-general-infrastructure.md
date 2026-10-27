@@ -212,9 +212,18 @@ WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），�
 - `mlock` 以 VMA 为粒度置位（非页粒度），记账对同一 VMA 的多次部分锁定是近似值。
 - `pselect` 的超时走 `select` 的轮询路径（相对超时，精度 = tick）。
 - `aio_*` 无线程池上限，也不支持 `lio_listio`。
-- **唤醒延迟约为截止值的 2 倍**：30ms 超时实测 63-78ms，20ms 唤醒实测 81ms，
-  而 1ms 超时 ≈10ms。功能正确，但延迟不是 tick 量化能解释的（否则应是 30-40ms），
-  需要用 `jitterprobe` 记录「截止 vs 实际唤醒 ns」定位，已列为 P4 的前置条件。
+- **唤醒延迟 = 一个 tick 的量化 + QEMU 抖动**（已用 `jitterprobe` 量化，2026-10-27）：
+  `clock_nanosleep(10ms)` 超调 p50 ≈ 9.1ms、max 42ms；`nanosleep(10ms)` p50 ≈ 9.4ms；
+  `cond_timedwait(10ms)` p50 ≈ 8.4ms、min 0.5ms。三者一致 ⇒ **不是重放路径的问题**，
+  而是「到期后要等下一次定时器中断」的 100Hz 量化（+ TCG 下的抖动）。
+  要把 p50 压到亚毫秒级，必须让**截止点直接驱动 APIC one-shot**（现在 tick 仍按
+  idle/切片周期重臂，把截止点盖掉了）。这是 P4 的前置条件。
+
+- **`clock_nanosleep` 曾完全忽略 `clockid`/`flags`**（libsystem 里直接转调
+  `nanosleep`）：于是 `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, t)` 把
+  「绝对时刻」当「相对时长」睡——10ms 的绝对睡眠实际睡到开机后的第 t 秒（表现为整机
+  挂起）。这是帧节奏/周期任务的标准写法，已按 POSIX 实现（含 REALTIME→MONOTONIC 换算），
+  `jitterprobe` A 段（绝对睡眠）现为 ALL GREEN。
 
 ### 11.2.1 P4 / P5 的尝试与回退（2026-10-27 晚）
 

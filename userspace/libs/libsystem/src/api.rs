@@ -279,6 +279,8 @@ pub const SYS_timerfd_create: c_ulong = crate::abi::SYS_TIMERFD_CREATE as c_ulon
 pub const SYS_timerfd_settime: c_ulong = crate::abi::SYS_TIMERFD_SETTIME as c_ulong;
 pub const SYS_timerfd_gettime: c_ulong = crate::abi::SYS_TIMERFD_GETTIME as c_ulong;
 pub const SYS_nanosleep: c_ulong = crate::abi::SYS_NANOSLEEP as c_ulong;
+/// 绝对/相对睡眠（此前缺失：clock_nanosleep 直接退化成 nanosleep）。
+pub const SYS_clock_nanosleep: c_ulong = crate::abi::SYS_CLOCK_NANOSLEEP as c_ulong;
 pub const SYS_sigaction: c_ulong = crate::abi::SYS_SIGACTION as c_ulong;
 pub const SYS_sigreturn: c_ulong = crate::abi::SYS_SIGRETURN as c_ulong;
 pub const SYS_sigprocmask: c_ulong = crate::abi::SYS_SIGPROCMASK as c_ulong;
