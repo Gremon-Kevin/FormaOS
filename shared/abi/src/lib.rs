@@ -79,6 +79,15 @@ pub const SYS_SHM_GET_ATTRS_EX: u32 = 644;
 pub const SYS_SHM_MAP: u32 = 645;
 pub const SYS_SHM_RESIZE: u32 = 646;
 pub const SYS_SHM_UNMAP: u32 = 647;
+/// shm_open(name, flags, mode) → cap fd：POSIX 命名内存对象（名字在核内小表）。
+pub const SYS_SHM_OPEN: u32 = 648;
+/// shm_unlink(name)：只删名字，fd 与映射继续有效（正确 unlink-open 语义）。
+pub const SYS_SHM_UNLINK: u32 = 649;
+/// POSIX 驻留保证（VMA_PINNED + RLIMIT_MEMLOCK）。
+pub const SYS_MLOCK: u32 = 650;
+pub const SYS_MUNLOCK: u32 = 651;
+pub const SYS_MLOCKALL: u32 = 652;
+pub const SYS_MUNLOCKALL: u32 = 653;
 pub const SYS_RESIZE: u32 = 648;
 
 // ---- 文件与目录 ----
@@ -384,11 +393,6 @@ pub const SYS_SNAP_LIST: u32 = 728;
 pub const SYS_SNAP_RESTORE: u32 = 729;
 pub const SYS_SNAP_DELETE: u32 = 730;
 pub const SYS_BLK_FLUSH: u32 = 731;
-// POSIX memory locking (general real-time low-latency primitive).
-pub const SYS_MLOCK: u32 = 732;
-pub const SYS_MUNLOCK: u32 = 733;
-pub const SYS_MLOCKALL: u32 = 734;
-pub const SYS_MUNLOCKALL: u32 = 735;
 pub const IOQ_MAX_BATCH: u32 = 16;
 
 // ---- 预留区（尚未实现，禁止占用） ----

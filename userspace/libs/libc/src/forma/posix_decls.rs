@@ -36,6 +36,15 @@ extern "C" {
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
     /// sigqueue(pid, sig, sigval)：带值投递（POSIX.1b）。
     pub fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int;
+    /// POSIX 命名内存对象。
+    pub fn shm_open(name: *const c_char, flags: c_int, mode: mode_t) -> c_int;
+    pub fn shm_unlink(name: *const c_char) -> c_int;
+
+    /// POSIX 驻留保证：锁定页面禁止换出（受 RLIMIT_MEMLOCK 约束）。
+    pub fn mlock(addr: *const c_void, len: size_t) -> c_int;
+    pub fn munlock(addr: *const c_void, len: size_t) -> c_int;
+    pub fn mlockall(flags: c_int) -> c_int;
+    pub fn munlockall() -> c_int;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn getpid() -> pid_t;

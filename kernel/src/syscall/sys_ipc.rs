@@ -795,6 +795,62 @@ pub(super) fn sys_shm_resize(cap_fd: u32, new_size: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
+// 648 — shm_open(name, flags, mode) → cap fd（POSIX 命名内存对象）
+// -----------------------------------------------------------------------
+pub(super) fn sys_shm_open(name_ptr: u64, flags: u32, mode: u32) -> i32 {
+    let mut name = [0u8; ipc_shm::SHM_NAME_MAX];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    let shm_id = match ipc_shm::shm_open_named(
+        &name[..n],
+        flags,
+        mode as u16,
+        cred.euid,
+        cred.egid as u32,
+    ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let Some(slot) = current_proc_slot() else {
+        ipc_shm::shm_close(shm_id);
+        return ESRCH;
+    };
+    let cap = match alloc_cap(slot) {
+        Some(c) => c,
+        None => {
+            ipc_shm::shm_close(shm_id);
+            return ENOMEM;
+        }
+    };
+    // shm_open 只接受读写打开（POSIX 内存对象无只读语义）。
+    if flags & 3 == 0 {
+        ipc_shm::shm_close(shm_id);
+        return EINVAL;
+    }
+    set_cap_entry(slot, cap, CapEntry {
+        object: CapObject::ShmRegion(shm_id),
+        rights: CAP_READ | CAP_WRITE | CAP_MAP | CAP_TRANSFER | CAP_DUP,
+    });
+    cap as i32
+}
+
+// -----------------------------------------------------------------------
+// 649 — shm_unlink(name)：只删名字，fd/映射继续有效
+// -----------------------------------------------------------------------
+pub(super) fn sys_shm_unlink(name_ptr: u64) -> i32 {
+    let mut name = [0u8; ipc_shm::SHM_NAME_MAX];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    ipc_shm::shm_unlink_named(&name[..n], cred.euid, cred.egid as u32)
+}
+
+// -----------------------------------------------------------------------
 // 784 — ns_create(name_ptr)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {

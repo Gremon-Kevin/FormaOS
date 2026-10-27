@@ -162,10 +162,16 @@ WP8 ──→ WP4 命名信号量（shm 支撑）
 | WP5 mq | 未开始 | — |
 | WP6 pselect | 未开始 | — |
 | WP7 AIO | 未开始 | — |
-| WP8 shm_open | 未开始；**已确认 `sys_mmap` 不认 `ShmRegion` fd**，非小改 | — |
-| WP9 mlock/RLIMIT | 未开始 | — |
+| WP8 shm_open | **已落地** | `shmopenprobe` ALL GREEN（13 项：含 fork 后真共享、unlink-open） |
+| WP9 mlock/RLIMIT | **已落地** | `mlockprobe` ALL GREEN（14 项：含限额 `ENOMEM` 强制） |
 
-新增 syscall（Forma 私有段）：`SYS_SIGQUEUE=693`、`SYS_SIGEVENT=694`。
+新增 syscall（Forma 私有段）：`SYS_SIGQUEUE=693`、`SYS_SIGEVENT=694`、
+`SYS_SHM_OPEN=648`、`SYS_SHM_UNLINK=649`、`SYS_MLOCK=650`、`SYS_MUNLOCK=651`、
+`SYS_MLOCKALL=652`、`SYS_MUNLOCKALL=653`。
+
+WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），并且
+`munmap` 会按 VA 找到区域释放映射引用；`fstat`/`ftruncate` 也认 shm fd。
+`clone_subtree` 对 `PTE_SHM` 页跳过 COW，所以 fork 后是**真共享**而不是拷贝。
 
 实测发现（需在 WP1.1 修）：**超时唤醒仍是 10ms tick 量化**——1ms 超时实测 ~10ms，
 30ms 超时实测 ~61ms，20ms 定时器实测 ~69ms。功能正确、精度未达标，`arm_timer_deadline_ns`

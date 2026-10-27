@@ -531,6 +531,137 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
 }
 
 // -----------------------------------------------------------------------
+// POSIX 命名共享内存对象（shm_open / shm_unlink）
+//
+// 名字只存在于核内小表，**不经过文件系统**——文件 unlink-open 在本 VFS 里
+// 语义不成立（fd 会随路径失效），所以不能拿文件模拟内存对象。
+// 对象本体仍是 `ShmRegion` cap：unlink 只删名字，fd 与既有映射继续有效。
+// -----------------------------------------------------------------------
+
+pub const SHM_NAME_MAX: usize = 64;
+
+pub struct ShmNameEntry {
+    pub name: Vec<u8>,
+    pub id: u32,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+static SHM_NAMES: SpinLock<Vec<ShmNameEntry>> = SpinLock::new(Vec::new());
+
+/// POSIX 名字：以 '/' 开头，其后不含 '/'，长度 1..=SHM_NAME_MAX。
+fn shm_name_ok(name: &[u8]) -> bool {
+    name.len() >= 2 && name.len() <= SHM_NAME_MAX && name[0] == b'/' && !name[1..].contains(&b'/')
+}
+
+fn shm_perm_ok(entry: &ShmNameEntry, uid: u32, gid: u32, want: u16) -> bool {
+    if uid == 0 {
+        return true; // root 绕过 DAC（与文件一致）
+    }
+    let bits = if uid == entry.uid {
+        (entry.mode >> 6) & 7
+    } else if gid == entry.gid {
+        (entry.mode >> 3) & 7
+    } else {
+        entry.mode & 7
+    };
+    bits & want == want
+}
+
+/// 打开/创建命名对象，返回 `ShmRegion` id（调用方负责分配 cap 并持有引用）。
+pub fn shm_open_named(name: &[u8], flags: u32, mode: u16, uid: u32, gid: u32) -> Result<u32, i32> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    const EINVAL: i32 = -22;
+    const EEXIST: i32 = -17;
+    const ENOENT: i32 = -2;
+    const EACCES: i32 = -13;
+    const ENOMEM: i32 = -12;
+
+    if !shm_name_ok(name) {
+        return Err(EINVAL);
+    }
+    let create = flags & O_CREAT != 0;
+    let excl = flags & O_EXCL != 0;
+    {
+        let names = SHM_NAMES.lock();
+        if let Some(entry) = names.iter().find(|e| e.name == name) {
+            if create && excl {
+                return Err(EEXIST);
+            }
+            // 读写：shm_open 一律至少要求读写（POSIX 不允许 O_RDONLY 打开内存对象）
+            if !shm_perm_ok(entry, uid, gid, 6) {
+                return Err(EACCES);
+            }
+            let id = entry.id;
+            drop(names);
+            shm_addref(id);
+            return Ok(id);
+        }
+        if !create {
+            return Err(ENOENT);
+        }
+    }
+    // 新建：先给一页占位，实际长度由 ftruncate 决定（POSIX 初值 0）。
+    let id = shm_create(0x1000).ok_or(ENOMEM)?;
+    let mut names = SHM_NAMES.lock();
+    if let Some(entry) = names.iter().find(|e| e.name == name) {
+        // 并发创建竞态：采用先到者的对象，归还自己这份。
+        let existing = entry.id;
+        drop(names);
+        shm_close(id);
+        if create && excl {
+            return Err(EEXIST);
+        }
+        shm_addref(existing);
+        return Ok(existing);
+    }
+    let mut owned = Vec::new();
+    if owned.try_reserve(name.len()).is_err() || names.try_reserve(1).is_err() {
+        drop(names);
+        shm_close(id);
+        return Err(ENOMEM);
+    }
+    owned.extend_from_slice(name);
+    names.push(ShmNameEntry {
+        name: owned,
+        id,
+        mode: mode & 0o777,
+        uid,
+        gid,
+    });
+    Ok(id)
+}
+
+/// 删除名字。对象本体与已打开的 fd/映射不受影响（正确 unlink-open 语义）。
+pub fn shm_unlink_named(name: &[u8], uid: u32, gid: u32) -> i32 {
+    const EINVAL: i32 = -22;
+    const ENOENT: i32 = -2;
+    const EACCES: i32 = -13;
+    if !shm_name_ok(name) {
+        return EINVAL;
+    }
+    let mut names = SHM_NAMES.lock();
+    let Some(index) = names.iter().position(|e| e.name == name) else {
+        return ENOENT;
+    };
+    if !shm_perm_ok(&names[index], uid, gid, 2) {
+        return EACCES;
+    }
+    let entry = names.remove(index);
+    drop(names);
+    // 名字持有的一份引用随 unlink 释放；fd/映射仍持有各自的引用。
+    shm_close(entry.id);
+    0
+}
+
+/// 名字表用量（诊断用，不进 ABI）。
+pub fn shm_named_count() -> usize {
+    SHM_NAMES.lock().len()
+}
+
+// -----------------------------------------------------------------------
 // 单元回归测试（cargo test — hosted environment only）
 // 注：shm_create 依赖 PMM，这里通过直接操作 REGIONS 绕过 PMM 进行纯逻辑测试。
 // -----------------------------------------------------------------------

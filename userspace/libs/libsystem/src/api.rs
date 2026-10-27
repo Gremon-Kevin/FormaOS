@@ -117,6 +117,14 @@ pub const SYS_kill: c_ulong = crate::abi::SYS_KILL as c_ulong;
 pub const SYS_sigqueue: c_ulong = crate::abi::SYS_SIGQUEUE as c_ulong;
 /// 完成事件投递（sigevent → 信号），code 决定 si_code。
 pub const SYS_sigevent: c_ulong = crate::abi::SYS_SIGEVENT as c_ulong;
+/// POSIX 命名内存对象：shm_open/shm_unlink（名字在核内小表）。
+pub const SYS_shm_open: c_ulong = crate::abi::SYS_SHM_OPEN as c_ulong;
+pub const SYS_shm_unlink: c_ulong = crate::abi::SYS_SHM_UNLINK as c_ulong;
+/// POSIX 驻留保证（mlock 家族）。
+pub const SYS_mlock: c_ulong = crate::abi::SYS_MLOCK as c_ulong;
+pub const SYS_munlock: c_ulong = crate::abi::SYS_MUNLOCK as c_ulong;
+pub const SYS_mlockall: c_ulong = crate::abi::SYS_MLOCKALL as c_ulong;
+pub const SYS_munlockall: c_ulong = crate::abi::SYS_MUNLOCKALL as c_ulong;
 pub const SYS_getcwd: c_ulong = crate::abi::SYS_GETCWD as c_ulong;
 pub const SYS_chdir: c_ulong = crate::abi::SYS_CHDIR as c_ulong;
 pub const SYS_unlink: c_ulong = crate::abi::SYS_UNLINK as c_ulong;
@@ -426,6 +434,10 @@ pub const SIGSEGV: c_int = 11;
 pub const SIGUSR2: c_int = 12;
 pub const SIGPIPE: c_int = 13;
 pub const SIGALRM: c_int = 14;
+
+/// `mlockall` 标志（POSIX）。
+pub const MCL_CURRENT: c_int = 1;
+pub const MCL_FUTURE: c_int = 2;
 
 // `siginfo_t.si_code` 来源码（POSIX/Linux 数值）。
 pub const SI_USER: c_int = 0;

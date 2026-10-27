@@ -148,6 +148,12 @@
     ],
     "sigqueueprobe": [
       "sigqueueprobe"
+    ],
+    "shmopenprobe": [
+      "shmopenprobe"
+    ],
+    "mlockprobe": [
+      "mlockprobe"
     ]
   }
 }

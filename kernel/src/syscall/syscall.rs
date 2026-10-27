@@ -658,6 +658,7 @@ mod sys_fs;
 mod sys_io;
 mod sys_ioq;
 mod sys_ipc;
+mod sys_memlock;
 pub(crate) mod sys_mm;
 mod sys_pgrp;
 mod sys_resource;
@@ -691,11 +692,13 @@ use sys_ipc::{
     sys_ns_list_ex, sys_ns_lookup_in, sys_ns_register, sys_ns_register_named, sys_ns_set_info, sys_ns_unregister, sys_ns_watch,
     sys_port_accept, sys_port_create, sys_port_create_ex, sys_port_poll,
     sys_port_recv, sys_port_recv_timeout, sys_port_send, sys_port_send_ex, sys_port_setopt, sys_port_tryrecv, sys_shm_create,
-    sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_resize, sys_shm_unmap, sys_sig_create, sys_sig_post,
+    sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_open,
+    sys_shm_resize, sys_shm_unlink, sys_shm_unmap, sys_sig_create, sys_sig_post,
     sys_sig_trywait, sys_sig_wait,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
 use sys_ioq::sys_ioq_submit;
+use sys_memlock::{sys_mlock, sys_mlockall, sys_munlock, sys_munlockall};
 use sys_mm::{
     sys_devmgr_shm_create, sys_devmgr_shm_attach, sys_devmgr_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
     sys_rtld_map_library_pages, sys_rtld_map_shared_image_page, sys_rtld_map_shared_image_pages,
@@ -947,6 +950,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SIGNAL_TRYWAIT as u64 => sys_sig_trywait(a as u32),
         n if n == abi::SYS_SHM_CREATE as u64 => sys_shm_create(a),
         n if n == abi::SYS_SHM_MAP as u64 => return sys_shm_map(a as u32),
+        n if n == abi::SYS_SHM_OPEN as u64 => sys_shm_open(a, b as u32, c as u32),
+        n if n == abi::SYS_SHM_UNLINK as u64 => sys_shm_unlink(a),
+        n if n == abi::SYS_MLOCK as u64 => sys_mlock(a, b),
+        n if n == abi::SYS_MUNLOCK as u64 => sys_munlock(a, b),
+        n if n == abi::SYS_MLOCKALL as u64 => sys_mlockall(a as u32),
+        n if n == abi::SYS_MUNLOCKALL as u64 => sys_munlockall(),
         n if n == abi::SYS_SHM_UNMAP as u64 => sys_shm_unmap(a as u32),
         n if n == abi::SYS_SHM_GET_ATTRS as u64 => sys_shm_get_attrs(a as u32, b),
         n if n == abi::SYS_SHM_RESIZE as u64 => sys_shm_resize(a as u32, b),

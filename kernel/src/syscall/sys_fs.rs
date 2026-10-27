@@ -150,8 +150,16 @@ pub(super) fn sys_lseek(fd: u32, offset: i64, whence: u32) -> i64 {
 
 pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    if !fd_entry(slot, fd as usize).has(process::CAP_WRITE) {
+    let entry = fd_entry(slot, fd as usize);
+    if !entry.has(process::CAP_WRITE) {
         return EPERM;
+    }
+    // POSIX：命名内存对象用 ftruncate 决定长度（shm_open 初值为一页占位）。
+    if let CapObject::ShmRegion(shm_id) = entry.object {
+        return match crate::ipc_shm::shm_resize(shm_id, len) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
     }
     let vfd = match resolve_vfd(fd) {
         Ok(v) => v,
@@ -2215,6 +2223,21 @@ pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
 pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
+    // POSIX：shm_open 返回的 fd 参与 fstat（普通内存对象视图）。
+    if let CapObject::ShmRegion(shm_id) = entry.object {
+        let size = crate::ipc_shm::shm_attrs(shm_id).map(|(_, s)| s).unwrap_or(0);
+        let stat = vfs::Stat {
+            ino: shm_id as u64,
+            size,
+            is_dir: false,
+            ctime: 0,
+            mtime: crate::time::realtime_secs(),
+            uid: 0,
+            gid: 0,
+            mode: 0o100600,
+        };
+        return copy_stat(out_ptr, stat);
+    }
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
@@ -2229,6 +2252,21 @@ pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
 pub(super) fn sys_fstat_meta(fd: u32, out_ptr: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
+    // POSIX：shm_open 返回的 fd 参与 fstat（libc 的 fstat 走 fstat_meta）。
+    if let CapObject::ShmRegion(shm_id) = entry.object {
+        let size = crate::ipc_shm::shm_attrs(shm_id).map(|(_, s)| s).unwrap_or(0);
+        let stat = vfs::Stat {
+            ino: shm_id as u64,
+            size,
+            is_dir: false,
+            ctime: 0,
+            mtime: crate::time::realtime_secs(),
+            uid: 0,
+            gid: 0,
+            mode: 0o100600,
+        };
+        return copy_meta(out_ptr, stat);
+    }
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,

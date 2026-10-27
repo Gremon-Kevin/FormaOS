@@ -503,6 +503,10 @@ pub struct Process {
     /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
     /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
     pub sig_info: [SigInfo; NSIG],
+    /// `mmap(MAP_SHARED)` 得到的 shm 映射：(用户 VA, ShmRegion id)。
+    /// `munmap` 靠它找到对应区域并释放映射引用（否则映射计数泄漏，
+    /// 区域永远等不到释放）。
+    pub shm_maps: Vec<(u64, u32)>,
     // -------------------------------------------------------------------
     // Resource table锛圥rocess Resource 鈥?Phase 3.1锛?
     // -------------------------------------------------------------------
@@ -565,6 +569,7 @@ impl Process {
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
         sig_info: [SigInfo::user(); NSIG],
+        shm_maps: Vec::new(),
             cwd: ProcCwd::root(),
             esc: EscBuf::empty(),
             mmap_brk: 0,

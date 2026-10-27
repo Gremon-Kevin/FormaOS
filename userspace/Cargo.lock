@@ -487,6 +487,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
+name = "mlockprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "netstack"
 version = "0.1.0"
 dependencies = [
@@ -681,6 +688,13 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shmopenprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

@@ -163,7 +163,7 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
             if s < e {
                 vmm::vma_insert(
                     &mut proc.vmas,
-                    vmm::Vma { base: s, end: e, prot: vma_prot, kind: v.kind, shared: v.shared, shm: v.shm },
+                    vmm::Vma { base: s, end: e, prot: vma_prot | (v.prot & vmm::VMA_PINNED), kind: v.kind, shared: v.shared, shm: v.shm },
                 );
             }
         }
@@ -346,6 +346,52 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         None => return EINVAL as i64,
     };
     let pid = sched::current_pid();
+
+    // POSIX：`mmap` 一个 shm 能力 fd（MAP_SHARED）——零拷贝共享内存对象。
+    // 必须在文件映射解析之前判掉：shm cap 不是 VFS fd，`resolve_vfd` 会 EBADF。
+    // 只支持整对象映射（offset == 0）；窗口映射需要页级记账，暂不做。
+    if !map_anon {
+        let shm = {
+            let Some(slot) = current_proc_slot() else { return ESRCH as i64; };
+            let entry = super::fd_entry(slot, fd as usize);
+            match entry.object {
+                crate::process::CapObject::ShmRegion(id) => Some((id, entry.rights)),
+                _ => None,
+            }
+        };
+        if let Some((shm_id, rights)) = shm {
+            if !map_shared || offset != 0 {
+                return EINVAL as i64; // shm 无私有映射语义、无窗口映射
+            }
+            if rights & crate::process::CAP_MAP == 0 {
+                return EPERM as i64;
+            }
+            if prot & PROT_WRITE != 0 && rights & crate::process::CAP_WRITE == 0 {
+                return EPERM as i64;
+            }
+            let size = match crate::ipc_shm::shm_attrs(shm_id) {
+                Some((_, size)) => size,
+                None => return EBADF as i64,
+            };
+            if span > size {
+                return EINVAL as i64;
+            }
+            let va = crate::ipc_shm::shm_map_current(shm_id, addr);
+            if va == 0 {
+                return ENOMEM as i64;
+            }
+            // 记账：munmap 依此释放映射引用（否则 maps 计数泄漏，区域永不释放）。
+            {
+                let mut procs = process::table_locked();
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                    if p.shm_maps.try_reserve(1).is_ok() {
+                        p.shm_maps.push((va, shm_id));
+                    }
+                }
+            }
+            return va as i64;
+        }
+    }
     // ── 文件映射：文件信息必须在进程表锁外解析。vfs::stat 的 check_access
     //    内部会再次获取进程表锁（持锁调用 = 同核自旋锁重入死锁，整机冻结）；
     //    且 REDOX 锁与进程表锁锁序相反，持进程表锁做盘 IO 存在交叉死锁风险。
@@ -493,7 +539,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
                     vmm::Vma {
                         base,
                         end,
-                        prot: vma_prot,
+                        prot: vma_prot | if proc.mlock_future { vmm::VMA_PINNED } else { 0 },
                         kind: vmm::VmaKind::Mmap,
                         shared: map_shared,
                         shm: shm_id,
@@ -667,7 +713,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             vmm::Vma {
                 base,
                 end: map_end,
-                prot: vma_prot,
+                prot: vma_prot | if proc.mlock_future { vmm::VMA_PINNED } else { 0 },
                 kind: vmm::VmaKind::Mmap,
                 shared: map_shared,
                 shm: 0,
@@ -954,6 +1000,23 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
     };
     if end > vmm::USER_MMAP_MAX {
         return EINVAL;
+    }
+    // shm 映射：按 VA 找到区域，交给 shm 自己的 unmap（释放映射引用与页表）。
+    {
+        let pid = sched::current_pid();
+        let mut found = None;
+        {
+            let mut procs = process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                if let Some(i) = p.shm_maps.iter().position(|(va, _)| *va == addr) {
+                    found = Some(p.shm_maps.remove(i).1);
+                }
+            }
+        }
+        if let Some(shm_id) = found {
+            crate::ipc_shm::shm_unmap_current(shm_id);
+            return 0;
+        }
     }
     let pid = sched::current_pid();
     // 短持锁解除映射；写回必须在进程表锁外做（write_at 走 REDOX 锁，

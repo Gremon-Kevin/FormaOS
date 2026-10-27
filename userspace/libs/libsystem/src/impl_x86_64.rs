@@ -606,6 +606,51 @@ pub fn sigevent_post(signo: c_int, value: u64, code: c_int) -> c_int {
     }) as c_int
 }
 
+/// `shm_open` —— POSIX 命名内存对象。返回普通 fd，可 `ftruncate`/`mmap`/`fstat`。
+/// 名字空间在核内小表，不经文件系统：`shm_unlink` 后 fd 与映射继续有效。
+#[no_mangle]
+pub extern "C" fn shm_open(name: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    if name.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall3(SYS_shm_open, name as u64, flags as u64, mode as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    if name.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall1(SYS_shm_unlink, name as u64) }) as c_int
+}
+
+/// POSIX 驻留保证：锁定区间禁止换出（内核 VMA_PINNED + RLIMIT_MEMLOCK）。
+#[no_mangle]
+pub extern "C" fn mlock(addr: *const c_void, len: size_t) -> c_int {
+    if addr.is_null() || len == 0 {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall2(SYS_mlock, addr as u64, len as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn munlock(addr: *const c_void, len: size_t) -> c_int {
+    if addr.is_null() || len == 0 {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall2(SYS_munlock, addr as u64, len as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn mlockall(flags: c_int) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_mlockall, flags as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn munlockall() -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_munlockall, 0) }) as c_int
+}
+
 // 信号处理函数用户态缓存表(H-74)。
 //
 // 内核 sys_sigaction 的返回值是 `old as i32`——旧处理函数地址被截断成

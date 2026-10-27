@@ -1130,6 +1130,10 @@ pub const RLIMIT_CORE: c_uint = 4;
 pub const RLIMIT_RSS: c_uint = 5;
 pub const RLIMIT_MEMLOCK: c_uint = 8;
 pub const RLIMIT_AS: c_uint = 9;
+
+// mlockall 标志（POSIX）。
+pub const MCL_CURRENT: c_int = 1;
+pub const MCL_FUTURE: c_int = 2;
 pub const RLIMIT_LOCKS: c_uint = 10;
 pub const RLIMIT_SIGPENDING: c_uint = 11;
 pub const RLIMIT_MSGQUEUE: c_uint = 12;

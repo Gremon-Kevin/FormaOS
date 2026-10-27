@@ -768,6 +768,8 @@
       "enosys",
       "timedwaitprobe",
       "sigqueueprobe",
+      "shmopenprobe",
+      "mlockprobe",
       "cjkout",
       "netstd",
       "nettcp",
