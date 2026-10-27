@@ -88,6 +88,15 @@ pub const SYS_MLOCK: u32 = 650;
 pub const SYS_MUNLOCK: u32 = 651;
 pub const SYS_MLOCKALL: u32 = 652;
 pub const SYS_MUNLOCKALL: u32 = 653;
+/// 带截止的信号量等待（`sem_timedwait` 内核侧）。
+pub const SYS_SIGNAL_WAIT_TO: u32 = 654;
+/// 信号量当前计数（`sem_getvalue`）。
+pub const SYS_SIGNAL_VALUE: u32 = 655;
+/// POSIX 命名信号量。
+pub const SYS_SEM_OPEN: u32 = 695;
+pub const SYS_SEM_UNLINK: u32 = 696;
+/// `pselect`：原子信号掩码 + 就绪等待。
+pub const SYS_PSELECT: u32 = 697;
 pub const SYS_RESIZE: u32 = 648;
 
 // ---- 文件与目录 ----

@@ -604,6 +604,86 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
     }
 }
 
+/// pselect：原子安装临时信号掩码 + select。
+/// 本内核的信号只在 trap 出口投递，因此「装掩码 → 首次扫描 → 阻塞」之间
+/// 没有任何用户态返回点，掩码是真的原子（不是 libsystem 里的两段拼接）。
+/// 重放沿用首次保存的原掩码（`Thread::pselect_armed`）。
+pub(super) fn sys_pselect(
+    nfds: u32,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    timeout_ptr: u64,
+    sigmask_ptr: u64,
+) -> i32 {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    if sigmask_ptr != 0 {
+        if check_user_ptr(sigmask_ptr, 8).is_err() {
+            return EFAULT;
+        }
+        let armed = {
+            let procs = crate::process::table_locked();
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                .map(|t| t.pselect_armed)
+                .unwrap_or(false)
+        };
+        if !armed {
+            let mut raw = [0u8; 8];
+            if copy_from_user(sigmask_ptr, &mut raw).is_err() {
+                return EFAULT;
+            }
+            let never = (1u64 << crate::process::SIGKILL) | (1u64 << crate::process::SIGSTOP);
+            let want = u64::from_le_bytes(raw) & !never;
+            let mut procs = crate::process::table_locked();
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                let old = p.sig_blocked;
+                p.sig_blocked = want;
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                    t.pselect_saved_mask = old;
+                    t.pselect_armed = true;
+                }
+            }
+        }
+    }
+    let ret = sys_select(nfds, read_ptr, write_ptr, except_ptr, timeout_ptr);
+    // 重放返回的是 syscall 号：掩码与原值必须原样保留，下次进入继续用。
+    if ret == abi::SYS_PSELECT as i32 {
+        return ret;
+    }
+    // 真正的返回：恢复原掩码。
+    {
+        let mut procs = crate::process::table_locked();
+        let mut restore = None;
+        if let Some(t) = procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+        {
+            if t.pselect_armed {
+                restore = Some(t.pselect_saved_mask);
+            }
+        }
+        if let Some(old) = restore {
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                p.sig_blocked = old;
+            }
+            if let Some(t) = procs
+                .iter_mut()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+            {
+                t.pselect_armed = false;
+                t.pselect_saved_mask = 0;
+            }
+        }
+    }
+    ret
+}
+
 pub(super) fn sys_select(
     nfds: u32,
     read_ptr: u64,

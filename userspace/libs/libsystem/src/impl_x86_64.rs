@@ -2988,6 +2988,356 @@ pub extern "C" fn sem_trywait(sem: *mut sem_t) -> c_int {
     let ret = unsafe { syscall1(SYS_signal_trywait, *sem as u64) };
     if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
 }
+
+/// `sem_timedwait`：一次阻塞到绝对截止（REALTIME），到点 `ETIMEDOUT`。
+#[no_mangle]
+pub extern "C" fn sem_timedwait(sem: *mut sem_t, abstime: *const timespec) -> c_int {
+    if sem.is_null() || abstime.is_null() { return posix_error(EINVAL); }
+    // 实时钟绝对值 → 单调绝对纳秒（内核定时器堆/截止点统一用单调 ns）。
+    let deadline = unsafe { *abstime };
+    let mut now_rt = timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut now_mono = timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe {
+        clock_gettime(CLOCK_REALTIME, &mut now_rt);
+        clock_gettime(CLOCK_MONOTONIC, &mut now_mono);
+    }
+    let rt_ns = now_rt.tv_sec as i128 * 1_000_000_000 + now_rt.tv_nsec as i128;
+    let mono_ns = now_mono.tv_sec as i128 * 1_000_000_000 + now_mono.tv_nsec as i128;
+    let dl_ns = deadline.tv_sec as i128 * 1_000_000_000 + deadline.tv_nsec as i128;
+    let target = mono_ns + (dl_ns - rt_ns);
+    let target = if target < 0 { 0 } else { target as u64 };
+    let ret = unsafe { syscall2(SYS_signal_wait_to, *sem as u64, target) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
+}
+
+/// `sem_getvalue`：当前计数（POSIX 允许返回 0 表示"有等待者"）。
+#[no_mangle]
+pub extern "C" fn sem_getvalue(sem: *mut sem_t, sval: *mut c_int) -> c_int {
+    if sem.is_null() || sval.is_null() { return posix_error(EINVAL); }
+    let ret = unsafe { syscall1(SYS_signal_value, *sem as u64) };
+    if ret < 0 { return posix_error((-ret) as c_int); }
+    unsafe { *sval = ret as c_int };
+    0
+}
+
+/// `sem_open`：POSIX 命名信号量，返回 `sem_t*`（本 ABI 为 8 字节，存 cap 号）。
+/// 注意：C 侧是变参函数；这里按固定四参实现（x86-64 SysV 下寄存器布局一致），
+/// 非创建路径忽略 `value`。
+#[no_mangle]
+pub extern "C" fn sem_open(
+    name: *const c_char,
+    oflag: c_int,
+    mode: mode_t,
+    value: c_uint,
+) -> *mut sem_t {
+    if name.is_null() {
+        posix_error(EINVAL);
+        return core::ptr::null_mut();
+    }
+    let ret = unsafe {
+        syscall4(
+            SYS_sem_open,
+            name as u64,
+            oflag as u64,
+            mode as u64,
+            value as u64,
+        )
+    };
+    if ret < 0 {
+        posix_error((-ret) as c_int);
+        return core::ptr::null_mut();
+    }
+    let slot = unsafe { malloc(size_of::<sem_t>()) } as *mut sem_t;
+    if slot.is_null() {
+        unsafe { syscall1(SYS_cap_close, ret as u64) };
+        posix_error(ENOMEM);
+        return core::ptr::null_mut();
+    }
+    unsafe { *slot = ret as sem_t };
+    slot
+}
+
+/// `sem_close`：关闭命名信号量句柄（名字仍在，直到 sem_unlink）。
+#[no_mangle]
+pub extern "C" fn sem_close(sem: *mut sem_t) -> c_int {
+    if sem.is_null() { return posix_error(EINVAL); }
+    let id = unsafe { *sem };
+    let ret = unsafe { syscall1(SYS_cap_close, id as u64) };
+    unsafe { free(sem as *mut u8) };
+    if ret < 0 { posix_error((-ret) as c_int) } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn sem_unlink(name: *const c_char) -> c_int {
+    if name.is_null() { return posix_error(EINVAL); }
+    errno_wrap(unsafe { syscall1(SYS_sem_unlink, name as u64) }) as c_int
+}
+
+// ---------------------------------------------------------------------------
+// POSIX AIO：线程池 + pread/pwrite + sigevent 完成投递
+// ---------------------------------------------------------------------------
+
+static mut AIO_MUTEX: pthread_mutex_t = 0;
+static mut AIO_COND: pthread_cond_t = 0;
+
+fn aio_mtx() -> *mut pthread_mutex_t {
+    unsafe { core::ptr::addr_of_mut!(AIO_MUTEX) }
+}
+fn aio_cnd() -> *mut pthread_cond_t {
+    unsafe { core::ptr::addr_of_mut!(AIO_COND) }
+}
+
+/// 工作线程：同步 I/O + 完成发布 + `sigevent` 投递。
+extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
+    let cb = arg as *mut aiocb;
+    if cb.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cb_ref = unsafe { &mut *cb };
+    let n: ssize_t = if cb_ref.aio_lio_opcode == LIO_WRITE {
+        unsafe {
+            pwrite(
+                cb_ref.aio_fildes,
+                cb_ref.aio_buf,
+                cb_ref.aio_nbytes,
+                cb_ref.aio_offset,
+            )
+        }
+    } else {
+        unsafe {
+            pread(
+                cb_ref.aio_fildes,
+                cb_ref.aio_buf,
+                cb_ref.aio_nbytes,
+                cb_ref.aio_offset,
+            )
+        }
+    };
+    let err = if n < 0 {
+        unsafe { *__errno_location() }
+    } else {
+        0
+    };
+    // 在锁内发布：读者要么看不到完成，要么看到完整的 result/error。
+    unsafe {
+        pthread_mutex_lock(aio_mtx());
+        cb_ref.__result = n;
+        cb_ref.__error = err;
+        cb_ref.__state = 1;
+        pthread_cond_broadcast(aio_cnd());
+        pthread_mutex_unlock(aio_mtx());
+    }
+    // 完成事件（SI_ASYNCIO）。SIGEV_NONE 不投递。
+    let ev = cb_ref.aio_sigevent;
+    if ev.sigev_notify == SIGEV_SIGNAL {
+        let value = unsafe { ev.sigev_value.sival_ptr as u64 };
+        sigevent_post(ev.sigev_signo, value, SI_ASYNCIO);
+    }
+    core::ptr::null_mut()
+}
+
+fn aio_init_sync() {
+    static INIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if INIT.swap(1, core::sync::atomic::Ordering::AcqRel) == 0 {
+        unsafe {
+            pthread_mutex_init(aio_mtx(), core::ptr::null());
+            pthread_cond_init(aio_cnd(), core::ptr::null());
+        }
+    }
+}
+
+fn aio_submit(cb: *mut aiocb, opcode: c_int) -> c_int {
+    if cb.is_null() {
+        return posix_error(EINVAL);
+    }
+    aio_init_sync();
+    unsafe {
+        (*cb).aio_lio_opcode = opcode;
+        (*cb).__state = 0;
+        (*cb).__error = 0;
+        (*cb).__result = -1;
+    }
+    let mut th: pthread_t = 0;
+    let r = pthread_create(&mut th, core::ptr::null(), aio_worker, cb as *mut c_void);
+    if r != 0 {
+        return posix_error(r);
+    }
+    pthread_detach(th);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn aio_read(cb: *mut aiocb) -> c_int {
+    aio_submit(cb, LIO_READ)
+}
+
+#[no_mangle]
+pub extern "C" fn aio_write(cb: *mut aiocb) -> c_int {
+    aio_submit(cb, LIO_WRITE)
+}
+
+#[no_mangle]
+pub extern "C" fn aio_error(cb: *const aiocb) -> c_int {
+    if cb.is_null() {
+        return posix_error(EINVAL);
+    }
+    let state = unsafe { (*cb).__state };
+    if state == 0 {
+        EINPROGRESS
+    } else {
+        unsafe { (*cb).__error }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aio_return(cb: *mut aiocb) -> ssize_t {
+    if cb.is_null() {
+        return posix_error(EINVAL) as ssize_t;
+    }
+    // 回收：POSIX 要求每个请求恰好调用一次 aio_return。
+    unsafe {
+        let r = (*cb).__result;
+        (*cb).__state = 2;
+        r
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aio_cancel(fd: c_int, cb: *mut aiocb) -> c_int {
+    let _ = fd;
+    if cb.is_null() {
+        return AIO_NOTCANCELED;
+    }
+    match unsafe { (*cb).__state } {
+        0 => AIO_NOTCANCELED,
+        _ => AIO_ALLDONE,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn aio_fsync(op: c_int, cb: *mut aiocb) -> c_int {
+    let _ = op;
+    if cb.is_null() {
+        return posix_error(EINVAL);
+    }
+    aio_init_sync();
+    let fd = unsafe { (*cb).aio_fildes };
+    let r = fsync(fd);
+    let err = if r != 0 {
+        unsafe { *__errno_location() }
+    } else {
+        0
+    };
+    unsafe {
+        pthread_mutex_lock(aio_mtx());
+        (*cb).__result = r as ssize_t;
+        (*cb).__error = err;
+        (*cb).__state = 1;
+        pthread_cond_broadcast(aio_cnd());
+        pthread_mutex_unlock(aio_mtx());
+    }
+    0
+}
+
+/// `aio_suspend`：等到列表中任一请求完成，或超时（相对 timespec）。
+#[no_mangle]
+pub extern "C" fn aio_suspend(
+    list: *const *const aiocb,
+    nent: c_int,
+    timeout: *const timespec,
+) -> c_int {
+    if list.is_null() || nent <= 0 {
+        return posix_error(EINVAL);
+    }
+    aio_init_sync();
+    let deadline = if timeout.is_null() {
+        None
+    } else {
+        let t = unsafe { *timeout };
+        if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
+            return posix_error(EINVAL);
+        }
+        let mut now: timespec = unsafe { core::mem::zeroed() };
+        unsafe { clock_gettime(CLOCK_REALTIME, &mut now) };
+        let mut d = timespec {
+            tv_sec: now.tv_sec + t.tv_sec,
+            tv_nsec: now.tv_nsec + t.tv_nsec,
+        };
+        while d.tv_nsec >= 1_000_000_000 {
+            d.tv_nsec -= 1_000_000_000;
+            d.tv_sec += 1;
+        }
+        Some(d)
+    };
+    unsafe { pthread_mutex_lock(aio_mtx()) };
+    loop {
+        let mut done = false;
+        for i in 0..nent as usize {
+            let cb = unsafe { *list.add(i) };
+            if !cb.is_null() && unsafe { (*cb).__state } >= 1 {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            unsafe { pthread_mutex_unlock(aio_mtx()) };
+            return 0;
+        }
+        match deadline {
+            Some(d) => unsafe {
+                pthread_cond_timedwait(aio_cnd(), aio_mtx(), &d);
+            },
+            None => unsafe {
+                pthread_cond_wait(aio_cnd(), aio_mtx());
+            },
+        };
+        // 超时判定：到点且仍无完成 → ETIMEDOUT。
+        if let Some(d) = deadline {
+            let mut now: timespec = unsafe { core::mem::zeroed() };
+            unsafe { clock_gettime(CLOCK_REALTIME, &mut now) };
+            let dn = d.tv_sec as i128 * 1_000_000_000 + d.tv_nsec as i128;
+            let nn = now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128;
+            if nn >= dn {
+                let mut any = false;
+                for i in 0..nent as usize {
+                    let cb = unsafe { *list.add(i) };
+                    if !cb.is_null() && unsafe { (*cb).__state } >= 1 {
+                        any = true;
+                        break;
+                    }
+                }
+                unsafe { pthread_mutex_unlock(aio_mtx()) };
+                if !any {
+                    return posix_error(ETIMEDOUT);
+                }
+                return 0;
+            }
+        }
+    }
+}
+
+/// `pselect`：原子信号掩码 + 就绪等待（内核实现，不是两段拼接）。
+#[no_mangle]
+pub extern "C" fn pselect(
+    nfds: c_int,
+    readfds: *mut fd_set,
+    writefds: *mut fd_set,
+    exceptfds: *mut fd_set,
+    timeout: *const timespec,
+    sigmask: *const sigset_t,
+) -> c_int {
+    errno_wrap(unsafe {
+        syscall6(
+            SYS_pselect,
+            nfds as u64,
+            readfds as u64,
+            writefds as u64,
+            exceptfds as u64,
+            timeout as u64,
+            sigmask as u64,
+        )
+    }) as c_int
+}
 #[no_mangle]
 pub extern "C" fn sem_post(sem: *mut sem_t) -> c_int {
     if sem.is_null() { return posix_error(EINVAL); }

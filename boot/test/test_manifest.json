@@ -154,6 +154,15 @@
     ],
     "mlockprobe": [
       "mlockprobe"
+    ],
+    "semprobe": [
+      "semprobe"
+    ],
+    "pselectprobe": [
+      "pselectprobe"
+    ],
+    "aioprobe": [
+      "aioprobe"
     ]
   }
 }

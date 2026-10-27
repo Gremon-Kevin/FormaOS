@@ -1,0 +1,14 @@
+[package]
+name = "semprobe"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "semprobe"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+
+[profile.release]
+opt-level = 2

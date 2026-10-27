@@ -851,6 +851,143 @@ pub(super) fn sys_shm_unlink(name_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
+// 654 — signal_wait_to(cap_fd, deadline_ns)：带截止的等待
+// -----------------------------------------------------------------------
+/// `sem_timedwait` 的内核侧：一次阻塞到绝对截止（单调纳秒），到点返回
+/// `ETIMEDOUT`。与 `FUTEX_WAIT` 用同一套「截止点跨重放保持」模型。
+pub(super) fn sys_sig_wait_to(cap_fd: u32, deadline_ns: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = cap_entry(slot, cap_fd as usize);
+    let sig_id = match entry.object {
+        CapObject::Signal(id) => id,
+        _ => return EBADF,
+    };
+    if entry.rights & CAP_READ == 0 {
+        return EPERM;
+    }
+    let pid = sched::current_pid();
+    let tid = sched::current_tid();
+    // 重放沿用首个截止点（相对超时重新计时 = 永不超时）。
+    let stored = {
+        let mut procs = process::table_locked();
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+            .map(|t| t.ipc_wait_deadline_ns)
+            .unwrap_or(0)
+    };
+    let deadline = if stored != 0 { stored } else { deadline_ns };
+    if deadline != 0 && crate::time::now_ns() >= deadline {
+        ipc_wait_clear(pid, tid);
+        return super::ETIMEDOUT;
+    }
+    if ipc_signal::signal_trywait(sig_id).is_ok() {
+        ipc_wait_clear(pid, tid);
+        return 0;
+    }
+    // 首轮才装定时器（重放重复 cancel+add 会丢条目，见 sys_time 注释）。
+    let arm = deadline != 0 && stored == 0;
+    {
+        let mut procs = process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                t.ipc_wait_kind = 1;
+                t.ipc_wait_id = sig_id;
+                t.ipc_block_tick = crate::time::ticks();
+                t.ipc_wait_deadline_ns = deadline;
+                t.state = process::ThreadState::Blocked;
+                if arm {
+                    t.sleep_until = deadline;
+                    crate::timer::cancel_for(pid, tid);
+                    crate::timer::add(deadline, pid, tid);
+                }
+            }
+        }
+    }
+    if arm {
+        crate::sched::arm_timer_deadline_ns(deadline);
+    }
+    block_and_restart_syscall()
+}
+
+fn ipc_wait_clear(pid: u32, tid: u32) {
+    let mut procs = process::table_locked();
+    if let Some(t) = procs
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+    {
+        t.ipc_wait_kind = 0;
+        t.ipc_wait_id = 0;
+        t.ipc_wait_deadline_ns = 0;
+    }
+}
+
+// -----------------------------------------------------------------------
+// 655 — signal_value(cap_fd)：当前计数（非阻塞）
+// -----------------------------------------------------------------------
+pub(super) fn sys_sig_value(cap_fd: u32) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = cap_entry(slot, cap_fd as usize);
+    let sig_id = match entry.object {
+        CapObject::Signal(id) => id,
+        _ => return EBADF,
+    };
+    if entry.rights & CAP_READ == 0 {
+        return EPERM;
+    }
+    ipc_signal::signal_count(sig_id) as i32
+}
+
+// -----------------------------------------------------------------------
+// 656 — sem_open(name, flags, mode, value)：POSIX 命名信号量
+// -----------------------------------------------------------------------
+pub(super) fn sys_sem_open(name_ptr: u64, flags: u32, mode: u32, init: u32) -> i32 {
+    let mut name = [0u8; 64];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    let sig_id = match ipc_signal::signal_open_named(
+        &name[..n], flags, mode as u16, cred.euid, cred.egid as u32, init,
+    ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let Some(slot) = current_proc_slot() else {
+        ipc_signal::signal_close(sig_id);
+        return ESRCH;
+    };
+    let cap = match alloc_cap(slot) {
+        Some(c) => c,
+        None => {
+            ipc_signal::signal_close(sig_id);
+            return ENOMEM;
+        }
+    };
+    set_cap_entry(slot, cap, CapEntry {
+        object: CapObject::Signal(sig_id),
+        rights: CAP_READ | CAP_WRITE | CAP_DUP | CAP_TRANSFER,
+    });
+    cap as i32
+}
+
+// -----------------------------------------------------------------------
+// 657 — sem_unlink(name)
+// -----------------------------------------------------------------------
+pub(super) fn sys_sem_unlink(name_ptr: u64) -> i32 {
+    let mut name = [0u8; 64];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    ipc_signal::signal_unlink_named(&name[..n], cred.euid, cred.egid as u32)
+}
+
+// -----------------------------------------------------------------------
 // 784 — ns_create(name_ptr)
 // -----------------------------------------------------------------------
 pub(super) fn sys_ns_create(name_ptr: u64) -> i32 {

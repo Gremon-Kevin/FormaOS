@@ -694,7 +694,8 @@ use sys_ipc::{
     sys_port_recv, sys_port_recv_timeout, sys_port_send, sys_port_send_ex, sys_port_setopt, sys_port_tryrecv, sys_shm_create,
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_open,
     sys_shm_resize, sys_shm_unlink, sys_shm_unmap, sys_sig_create, sys_sig_post,
-    sys_sig_trywait, sys_sig_wait,
+    sys_sig_trywait, sys_sig_wait, sys_sem_open, sys_sem_unlink, sys_sig_value,
+    sys_sig_wait_to,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
 use sys_ioq::sys_ioq_submit;
@@ -704,7 +705,7 @@ use sys_mm::{
     sys_rtld_map_library_pages, sys_rtld_map_shared_image_page, sys_rtld_map_shared_image_pages,
     sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
 };
-use sys_poll::{sys_ioctl, sys_poll, sys_select};
+use sys_poll::{sys_ioctl, sys_poll, sys_pselect, sys_select};
 use sys_resource::{sys_getrlimit, sys_prlimit64};
 use sys_security::{
     sys_audit_open, sys_audit_read, sys_audit_set_filter, sys_cap_grant, sys_cap_query,
@@ -956,6 +957,13 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_MUNLOCK as u64 => sys_munlock(a, b),
         n if n == abi::SYS_MLOCKALL as u64 => sys_mlockall(a as u32),
         n if n == abi::SYS_MUNLOCKALL as u64 => sys_munlockall(),
+        n if n == abi::SYS_SIGNAL_WAIT_TO as u64 => sys_sig_wait_to(a as u32, b),
+        n if n == abi::SYS_SIGNAL_VALUE as u64 => sys_sig_value(a as u32),
+        n if n == abi::SYS_SEM_OPEN as u64 => sys_sem_open(a, b as u32, c as u32, d as u32),
+        n if n == abi::SYS_SEM_UNLINK as u64 => sys_sem_unlink(a),
+        n if n == abi::SYS_PSELECT as u64 => {
+            sys_pselect(a as u32, b, c, d, e, f)
+        }
         n if n == abi::SYS_SHM_UNMAP as u64 => sys_shm_unmap(a as u32),
         n if n == abi::SYS_SHM_GET_ATTRS as u64 => sys_shm_get_attrs(a as u32, b),
         n if n == abi::SYS_SHM_RESIZE as u64 => sys_shm_resize(a as u32, b),

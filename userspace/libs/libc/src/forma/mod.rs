@@ -1425,6 +1425,46 @@ pub struct sigevent {
 }
 impl_copy_clone!(sigevent);
 
+// ---------------------------------------------------------------------------
+// POSIX AIO（异步 I/O 控制块）。布局由本 ABI 定义并在 libsystem 中实现；
+// 尾部三个字段是内核无关于的实现内核态（状态/错误/结果），由库独占。
+// ---------------------------------------------------------------------------
+#[repr(C)]
+pub struct aiocb {
+    pub aio_fildes: c_int,
+    pub aio_lio_opcode: c_int,
+    pub aio_reqprio: c_int,
+    pub __pad0: c_int,
+    pub aio_buf: *mut c_void,
+    pub aio_nbytes: size_t,
+    pub aio_offset: off_t,
+    pub aio_sigevent: sigevent,
+    /// 0 = 进行中，1 = 完成，2 = 已回收（内部字段）
+    pub __state: c_int,
+    pub __error: c_int,
+    pub __pad1: c_int,
+    pub __result: ssize_t,
+}
+impl_copy_clone!(aiocb);
+
+pub const AIO_CANCELED: c_int = 0;
+pub const AIO_NOTCANCELED: c_int = 1;
+pub const AIO_ALLDONE: c_int = 2;
+
+pub const LIO_READ: c_int = 0;
+pub const LIO_WRITE: c_int = 1;
+pub const LIO_NOP: c_int = 2;
+
+extern "C" {
+    pub fn aio_read(cb: *mut aiocb) -> c_int;
+    pub fn aio_write(cb: *mut aiocb) -> c_int;
+    pub fn aio_error(cb: *const aiocb) -> c_int;
+    pub fn aio_return(cb: *mut aiocb) -> ssize_t;
+    pub fn aio_suspend(list: *const *const aiocb, nent: c_int, timeout: *const timespec) -> c_int;
+    pub fn aio_cancel(fd: c_int, cb: *mut aiocb) -> c_int;
+    pub fn aio_fsync(op: c_int, cb: *mut aiocb) -> c_int;
+}
+
 #[repr(C)]
 pub struct dirent64 {
     pub d_ino: ino64_t,

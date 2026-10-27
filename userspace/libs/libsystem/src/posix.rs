@@ -638,20 +638,8 @@ pub extern "C" fn clock_settime(_: clockid_t, _: *const timespec) -> c_int {
 pub extern "C" fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, size: size_t) -> ssize_t {
     readlink(path, buf, size)
 }
-#[no_mangle]
-pub extern "C" fn pselect(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, errorfds: *mut fd_set, timeout: *const timespec, _: *const sigset_t) -> c_int {
-    let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
-    let tv_ptr = if timeout.is_null() {
-        core::ptr::null_mut()
-    } else {
-        unsafe {
-            tv.tv_sec = (*timeout).tv_sec;
-            tv.tv_usec = ((*timeout).tv_nsec / 1000) as usec_t;
-        }
-        &mut tv
-    };
-    select(nfds, readfds, writefds, errorfds, tv_ptr)
-}
+// pselect 由 impl_x86_64 提供（内核原子掩码实现），此处不再重复定义。
+
 #[no_mangle]
 pub extern "C" fn sigwait(_: *const sigset_t, sig: *mut c_int) -> c_int {
     // Block until a signal is delivered; report EINTR rather than ENOSYS so

@@ -125,6 +125,12 @@ pub const SYS_mlock: c_ulong = crate::abi::SYS_MLOCK as c_ulong;
 pub const SYS_munlock: c_ulong = crate::abi::SYS_MUNLOCK as c_ulong;
 pub const SYS_mlockall: c_ulong = crate::abi::SYS_MLOCKALL as c_ulong;
 pub const SYS_munlockall: c_ulong = crate::abi::SYS_MUNLOCKALL as c_ulong;
+/// 带截止的信号量等待 / 计数 / 命名信号量 / pselect。
+pub const SYS_signal_wait_to: c_ulong = crate::abi::SYS_SIGNAL_WAIT_TO as c_ulong;
+pub const SYS_signal_value: c_ulong = crate::abi::SYS_SIGNAL_VALUE as c_ulong;
+pub const SYS_sem_open: c_ulong = crate::abi::SYS_SEM_OPEN as c_ulong;
+pub const SYS_sem_unlink: c_ulong = crate::abi::SYS_SEM_UNLINK as c_ulong;
+pub const SYS_pselect: c_ulong = crate::abi::SYS_PSELECT as c_ulong;
 pub const SYS_getcwd: c_ulong = crate::abi::SYS_GETCWD as c_ulong;
 pub const SYS_chdir: c_ulong = crate::abi::SYS_CHDIR as c_ulong;
 pub const SYS_unlink: c_ulong = crate::abi::SYS_UNLINK as c_ulong;
@@ -434,6 +440,33 @@ pub const SIGSEGV: c_int = 11;
 pub const SIGUSR2: c_int = 12;
 pub const SIGPIPE: c_int = 13;
 pub const SIGALRM: c_int = 14;
+
+// ---------------------------------------------------------------------------
+// POSIX AIO 控制块（与 libc 侧同一布局；尾部为库内部状态）
+// ---------------------------------------------------------------------------
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct aiocb {
+    pub aio_fildes: c_int,
+    pub aio_lio_opcode: c_int,
+    pub aio_reqprio: c_int,
+    pub __pad0: c_int,
+    pub aio_buf: *mut c_void,
+    pub aio_nbytes: size_t,
+    pub aio_offset: off_t,
+    pub aio_sigevent: sigevent,
+    pub __state: c_int,
+    pub __error: c_int,
+    pub __pad1: c_int,
+    pub __result: ssize_t,
+}
+
+pub const AIO_CANCELED: c_int = 0;
+pub const AIO_NOTCANCELED: c_int = 1;
+pub const AIO_ALLDONE: c_int = 2;
+pub const LIO_READ: c_int = 0;
+pub const LIO_WRITE: c_int = 1;
+pub const LIO_NOP: c_int = 2;
 
 /// `mlockall` 标志（POSIX）。
 pub const MCL_CURRENT: c_int = 1;

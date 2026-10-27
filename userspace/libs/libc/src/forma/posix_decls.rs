@@ -45,6 +45,23 @@ extern "C" {
     pub fn munlock(addr: *const c_void, len: size_t) -> c_int;
     pub fn mlockall(flags: c_int) -> c_int;
     pub fn munlockall() -> c_int;
+
+    /// POSIX 信号量（命名 + 带超时）。
+    pub fn sem_timedwait(sem: *mut sem_t, abstime: *const timespec) -> c_int;
+    pub fn sem_getvalue(sem: *mut sem_t, sval: *mut c_int) -> c_int;
+    pub fn sem_open(name: *const c_char, oflag: c_int, mode: mode_t, value: c_uint) -> *mut sem_t;
+    pub fn sem_close(sem: *mut sem_t) -> c_int;
+    pub fn sem_unlink(name: *const c_char) -> c_int;
+
+    /// 原子信号掩码 + 就绪等待。
+    pub fn pselect(
+        nfds: c_int,
+        readfds: *mut fd_set,
+        writefds: *mut fd_set,
+        exceptfds: *mut fd_set,
+        timeout: *const timespec,
+        sigmask: *const sigset_t,
+    ) -> c_int;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn getpid() -> pid_t;
@@ -65,7 +82,9 @@ extern "C" {
     pub fn getdents64(fd: c_int, dirp: *mut c_void, count: size_t) -> ssize_t;
     pub fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint) -> c_int;
     pub fn sem_wait(sem: *mut sem_t) -> c_int;
+    pub fn sem_trywait(sem: *mut sem_t) -> c_int;
     pub fn sem_post(sem: *mut sem_t) -> c_int;
+    pub fn sem_destroy(sem: *mut sem_t) -> c_int;
 
     pub fn mmap(addr: *mut c_void, length: size_t, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, length: size_t) -> c_int;

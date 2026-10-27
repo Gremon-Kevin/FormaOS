@@ -7,6 +7,13 @@ name = "abi"
 version = "0.1.0"
 
 [[package]]
+name = "aioprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "aslrprobe"
 version = "0.1.0"
 dependencies = [
@@ -557,6 +564,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pselectprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ptracestress"
 version = "0.1.0"
 dependencies = [
@@ -631,6 +645,13 @@ dependencies = [
 
 [[package]]
 name = "schedstress"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "semprobe"
 version = "0.1.0"
 dependencies = [
  "libc",

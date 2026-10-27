@@ -179,6 +179,114 @@ fn wake_signal_waiters(id: u32) {
     }
 }
 
+// -----------------------------------------------------------------------
+// POSIX 命名信号量（sem_open/sem_unlink）
+// 名字在核内小表，不经文件系统；unlink 只删名字，已打开的 fd 继续有效。
+// -----------------------------------------------------------------------
+pub struct SemNameEntry {
+    pub name: Vec<u8>,
+    pub id: u32,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+static SEM_NAMES: SpinLock<Vec<SemNameEntry>> = SpinLock::new(Vec::new());
+
+fn sem_name_ok(name: &[u8]) -> bool {
+    name.len() >= 2 && name.len() <= 64 && name[0] == b'/' && !name[1..].contains(&b'/')
+}
+
+fn sem_perm_ok(e: &SemNameEntry, uid: u32, gid: u32, want: u16) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let bits = if uid == e.uid {
+        (e.mode >> 6) & 7
+    } else if gid == e.gid {
+        (e.mode >> 3) & 7
+    } else {
+        e.mode & 7
+    };
+    bits & want == want
+}
+
+/// 打开/创建命名信号量，返回 Signal id（调用方持有一份引用）。
+pub fn signal_open_named(
+    name: &[u8],
+    flags: u32,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    init: u32,
+) -> Result<u32, i32> {
+    const O_CREAT: u32 = 0o100;
+    const O_EXCL: u32 = 0o200;
+    if !sem_name_ok(name) {
+        return Err(-22);
+    }
+    let create = flags & O_CREAT != 0;
+    let excl = flags & O_EXCL != 0;
+    {
+        let names = SEM_NAMES.lock();
+        if let Some(e) = names.iter().find(|e| e.name == name) {
+            if create && excl {
+                return Err(-17);
+            }
+            if !sem_perm_ok(e, uid, gid, 6) {
+                return Err(-13);
+            }
+            let id = e.id;
+            drop(names);
+            signal_addref(id);
+            return Ok(id);
+        }
+        if !create {
+            return Err(-2);
+        }
+    }
+    let Some(id) = signal_create_with_count(init) else {
+        return Err(-12);
+    };
+    let mut names = SEM_NAMES.lock();
+    if let Some(e) = names.iter().find(|e| e.name == name) {
+        let existing = e.id;
+        drop(names);
+        signal_close(id);
+        if create && excl {
+            return Err(-17);
+        }
+        signal_addref(existing);
+        return Ok(existing);
+    }
+    let mut owned = Vec::new();
+    if owned.try_reserve(name.len()).is_err() || names.try_reserve(1).is_err() {
+        drop(names);
+        signal_close(id);
+        return Err(-12);
+    }
+    owned.extend_from_slice(name);
+    names.push(SemNameEntry { name: owned, id, mode: mode & 0o777, uid, gid });
+    Ok(id)
+}
+
+pub fn signal_unlink_named(name: &[u8], uid: u32, gid: u32) -> i32 {
+    if !sem_name_ok(name) {
+        return -22;
+    }
+    let mut names = SEM_NAMES.lock();
+    let Some(i) = names.iter().position(|e| e.name == name) else {
+        return -2;
+    };
+    if !sem_perm_ok(&names[i], uid, gid, 2) {
+        return -13;
+    }
+    let e = names.remove(i);
+    drop(names);
+    signal_close(e.id);
+    0
+}
+
 pub fn init() {
     for table in &SIGNAL_TABLES { table.lock().clear(); }
 }

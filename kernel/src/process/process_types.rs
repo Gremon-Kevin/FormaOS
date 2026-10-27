@@ -277,6 +277,13 @@ pub struct Thread {
     pub futex_addr: u64,
     /// WAIT_BITSET mask for this futex waiter (MATCH_ANY for FUTEX_WAIT).
     pub futex_bitset: u32,
+    /// SEM/MQ 带超时等待的绝对截止（单调纳秒，0 = 无在途超时）。
+    /// 与 `futex_deadline_ns` 同构：重放时不能把相对超时重新计时。
+    pub ipc_wait_deadline_ns: u64,
+    /// `pselect` 跨重放保存的原始信号掩码与"已安装"标记。
+    /// pselect 会重放整条 syscall，重放时若再次保存就会把新掩码当成原掩码。
+    pub pselect_saved_mask: u64,
+    pub pselect_armed: bool,
     /// FUTEX_WAIT/WAIT_BITSET 的绝对截止（单调纳秒，0 = 无在途超时）。
     /// 阻塞经「重放整条 syscall」实现，重放时相对超时不能重新计时，故截止点
     /// 存在线程上、由重放入口统一裁决（与 `poll_deadline_ns` 同构）。
@@ -375,6 +382,9 @@ impl Thread {
             futex_addr: 0,
             futex_bitset: u32::MAX,
             futex_deadline_ns: 0,
+            ipc_wait_deadline_ns: 0,
+            pselect_saved_mask: 0,
+            pselect_armed: false,
             sleep_until: 0,
             poll_deadline_ns: 0,
             poll_replays: 0,
