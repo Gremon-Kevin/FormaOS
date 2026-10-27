@@ -1839,13 +1839,31 @@ unsafe fn exec_with_path(
         return execve(file, argv, envp);
     }
     let mut scratch = [0u8; 512];
+    // PATH 优先取调用方 envp 里的；**没有就退回本进程的 PATH**。
+    //
+    // 这一步是关键：Rust std 的 `Command` 在设置过 env 时可能传一个不含 PATH
+    // 的环境数组。若这里不回退，`posix_spawnp("sysmgr", ...)` 就变成
+    // `execve("sysmgr")` → ENOENT → 子进程 exit(127) → 服务起不齐 → 卡在登录
+    // （这正是上一轮"启用 envp 就挂死"的原因）。
     let found = match env_lookup(envp, b"PATH") {
         Some((p, len)) => {
             let n = len.min(scratch.len());
             core::ptr::copy_nonoverlapping(p as *const u8, scratch.as_mut_ptr(), n);
             Some(n)
         }
-        None => None,
+        None => {
+            let p = getenv(b"PATH\0".as_ptr() as *const c_char);
+            if p.is_null() {
+                None
+            } else {
+                let mut len = 0usize;
+                while *p.add(len) != 0 && len < scratch.len() {
+                    scratch[len] = *p.add(len) as u8;
+                    len += 1;
+                }
+                Some(len)
+            }
+        }
     };
     if let Some(plen) = found {
         let path = &scratch[..plen];
@@ -1893,10 +1911,13 @@ pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, actions: *c
             }
         }
         // POSIX：envp 必须传给新进程（此前被丢弃，`Command::env` 之类失效）。
-        // 暂时只用 execvp（继承 environ）。`exec_with_path` 在开机阶段
-        // 让服务启动挂死（待定位），先回退，保留函数供后续修复。
-        let _ = &exec_with_path; // 保留引用，避免 dead_code 告警
-        let rc = execvp(file, argv);
+        // POSIX：envp 必须传给新进程；文件名不含 '/' 时按 PATH 搜索
+        // （PATH 优先取 envp，缺失则退回本进程 PATH）。
+        let rc = if envp.is_null() {
+            execvp(file, argv)
+        } else {
+            unsafe { exec_with_path(file, argv, envp) }
+        };
         let _ = rc;
         exit(127);
     }
