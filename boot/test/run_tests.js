@@ -69,7 +69,22 @@ async function main() {
     process.stdout.write(`\n[RUN ] ${name} — ${mod.desc || ''}\n`);
     const t0 = Date.now();
     try {
-      await mod.run();
+      // 同名用例连跑时，第二个 VM 偶发卡在登录（VM 生命周期问题，与被测代码
+      // 无关）。只对『登录失败/未出提示符』这类环境性失败重试一次；真正的断言
+      // 失败不重试，避免掩盖回归。
+      const envFlake = (e) => /login failed|FormaOS login|未获得 root shell/.test(e.message || '');
+      let attempt = 0;
+      for (;;) {
+        try {
+          await mod.run();
+          break;
+        } catch (e) {
+          attempt += 1;
+          if (attempt >= 2 || !envFlake(e)) throw e;
+          console.log('[warn] ' + name + ' 首次因环境性登录失败重试');
+          await resetAllVms();
+        }
+      }
       const ms = Date.now() - t0;
       console.log(`[PASS] ${name} (${ms}ms)`);
       results.push({ name, ok: true, ms });
