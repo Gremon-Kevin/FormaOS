@@ -1239,6 +1239,32 @@ fn forma_le_u64(buf: &[u8], offset: usize) -> u64 {
     ])
 }
 
+/// 稳定 inode：40 字节线上格式没有 inode 字段，用路径的 FNV-1a 作为稳定
+/// 标识（同一路径多次 stat 稳定；rename 后变化——已知近似）。
+fn path_ino_bytes(p: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in p {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn path_ino(p: *const c_char) -> u64 {
+    if p.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while len < 4096 {
+        if unsafe { *p.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(p as *const u8, len) };
+    path_ino_bytes(s)
+}
+
 fn decode_forma_meta(buf: &[u8; 40], out: &mut stat) {
     let size = forma_le_u64(buf, 0);
     let is_dir = forma_le_u32(buf, 8);
@@ -1275,7 +1301,10 @@ pub extern "C" fn stat(path: *const c_char, buf: *mut stat) -> c_int {
     if ret < 0 {
         return posix_error((-ret) as c_int);
     }
-    unsafe { decode_forma_meta(&raw, &mut *buf); }
+    unsafe {
+        decode_forma_meta(&raw, &mut *buf);
+        (*buf).st_ino = path_ino(path);
+    }
     0
 }
 
@@ -2708,7 +2737,15 @@ pub extern "C" fn pthread_create(thread: *mut pthread_t, attr: *const c_void,
     }
     pthread_reap_detached();
     let Some(slot) = pthread_alloc_slot() else { return EAGAIN };
-    let size = pthread_attr_stack_size(attr);
+    let mut size = pthread_attr_stack_size(attr);
+    // RLIMIT_STACK：线程栈不超过当前软上限（POSIX 语义；超限按上限收敛）。
+    {
+        let mut lim: rlimit = rlimit { rlim_cur: 0, rlim_max: 0 };
+        let r = unsafe { syscall2(SYS_getrlimit, RLIMIT_STACK as u64, &mut lim as *mut _ as u64) };
+        if r == 0 && lim.rlim_cur != u64::MAX && lim.rlim_cur >= 4096 && (size as u64) > lim.rlim_cur {
+            size = lim.rlim_cur as usize;
+        }
+    }
     // 末尾多映射一页做 guard。
     //
     // 注意:当前内核 sys_mprotect 拒绝 prot==0(sys_mm.rs: "prot == 0 →

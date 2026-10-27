@@ -347,6 +347,29 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
     };
     let pid = sched::current_pid();
 
+    // RLIMIT_AS：虚拟地址空间总量上限（POSIX 语义，超限 ENOMEM）。
+    if let Some(limit) = {
+        let procs = process::table_locked();
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.rlimits[abi::resource::RLIMIT_AS as usize].cur)
+    } {
+        if limit != abi::resource::RLIM_INFINITY {
+            let used: u64 = {
+                let procs = process::table_locked();
+                procs
+                    .iter()
+                    .find(|p| p.pid == pid)
+                    .map(|p| p.vmas.iter().map(|v| v.end.saturating_sub(v.base)).sum())
+                    .unwrap_or(0)
+            };
+            if used.saturating_add(span) > limit {
+                return ENOMEM as i64;
+            }
+        }
+    }
+
     // POSIX：`mmap` 一个 shm 能力 fd（MAP_SHARED）——零拷贝共享内存对象。
     // 必须在文件映射解析之前判掉：shm cap 不是 VFS fd，`resolve_vfd` 会 EBADF。
     // 只支持整对象映射（offset == 0）；窗口映射需要页级记账，暂不做。
