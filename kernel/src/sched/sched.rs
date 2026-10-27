@@ -357,13 +357,20 @@ pub(crate) fn rq_remove(pid: u32, tid: u32) -> bool {
 /// 把子进程入队。最核心（可能跨核），fork 需在子进程完全初始化前把
 /// 它从所有核摈除，避免另一核调度到半初始化子进程（带未复制/kstack 未设）。
 pub(crate) fn rq_remove_all(pid: u32, tid: u32) -> bool {
-    let mut removed = false;
-    for c in 0..crate::smp::online_cpus() {
-        if with_rq(c, |q| q.remove(pid, tid)) {
-            removed = true;
-        }
-    }
-    removed
+    // 2026-10-28：不再从就绪队列里摘条目——队列条目只是「可能可运行」的
+    // 提示，`Thread.state` 才是权威。
+    //
+    // 旧实现被用在「持表锁把线程置 Blocked → 放锁 → rq_remove_all」之间。
+    // 这个窗口里另一个核可以完成唤醒（置 Runnable + 入队），随后这里的出队
+    // 把刚入队的条目删掉：线程停在 Runnable 却不在任何队列，永远不会再被
+    // 调度。启动期实测 pid 2/3/4/5 同时卡在该状态（Runnable、kstack_rsp 已
+    // 保存、但四个核的队列里一个都没有），登录提示符因此永不出现。
+    //
+    // 现在出队方（next_runnable / yield_current / idle）一律以状态为准：
+    // Blocked/Exited 的残留条目在出队时 O(1) 丢弃，重复条目由认领（claim）
+    // 去重。唤醒与阻塞之间不再有「谁先谁后」的窗口。
+    let _ = (pid, tid);
+    false
 }
 
 #[repr(C)]
@@ -531,6 +538,64 @@ static WATCHDOG_LAST_TICK: core::sync::atomic::AtomicU64 =
 static WATCHDOG_STRIKES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+/// 一次性诊断（2026-10-28）：启动后 5s 把调度器状态每个线程打一行。
+///
+/// 「卡在 sysmgr 启动」有两种完全不同的现场，日志里的表现形式一样：
+///   * 线程 Runnable 但没有核在跑它 —— 调度器丢线程（入队/认领 bug）；
+///   * 线程 Blocked 在等一个不会来的唤醒 —— 唤醒路径 bug。
+/// 记下 pid/tid/状态/last_cpu/kstack_rsp 与各核队列长度即可区分。
+/// 用 try_with_table：定时器 IRQ 里不阻塞等表锁。
+pub fn dump_sched_once(now: u64) {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STAGE: AtomicU8 = AtomicU8::new(0);
+    // 三次快照：1s / 3s / 6s。故障点约在 1.8–2.2s，3s 那次才看得到卡住后的状态。
+    const MARKS: [u64; 3] = [100, 300, 600];
+    let stage = STAGE.load(Ordering::Relaxed) as usize;
+    if stage >= MARKS.len() || now < MARKS[stage] {
+        return;
+    }
+    // 注意：这里是定时器 IRQ 上下文，**不能分配内存**（堆锁可能正被被
+    // 打断的代码持有 → IRQ 里自旋 = 整机死锁）。全部用 serial_hex_line。
+    // 表锁被占则本 tick 跳过、下个 tick 重试（不能因此丢快照）。
+    let dumped = process::try_with_table(|procs| {
+        crate::idt::serial_hex_line("[SCHED] snapshot ticks=", now);
+        for cpu in 0..(RUNQ_CPUS as u32).min(8) {
+            let n = with_rq(cpu, |q| q.count) as u64;
+            crate::idt::serial_hex_line("[SCHED] rq cpu|count=", ((cpu as u64) << 32) | n);
+        }
+        for p in procs.iter() {
+            if matches!(p.state, ProcState::Free) {
+                continue;
+            }
+            crate::idt::serial_hex_line(
+                "[SCHED] proc pid|state=",
+                (p.pid as u64) | ((p.state as u64) << 32),
+            );
+            for t in p.threads.iter() {
+                if matches!(t.state, ThreadState::Free) {
+                    continue;
+                }
+                // tid | state<<32 | last_cpu<<40 | has_kstack<<48
+                let v = (t.tid as u64)
+                    | ((t.state as u64) << 32)
+                    | ((t.last_cpu as u64) << 40)
+                    | (((t.kstack_rsp != 0) as u64) << 48);
+                crate::idt::serial_hex_line("[SCHED] thr tid|st|cpu|ksp=", v);
+                // pid | tid | kernel_stack_phys>>12 —— 两个线程同一 phys 即共栈。
+                crate::idt::serial_hex_line(
+                    "[SCHED] thr pid|tid|kphys=",
+                    ((p.pid as u64) << 56)
+                        | ((t.tid as u64) << 48)
+                        | ((t.kernel_stack_phys >> 12) & 0xFFFF_FFFF),
+                );
+            }
+        }
+    });
+    if dumped.is_some() {
+        STAGE.store((stage + 1) as u8, Ordering::Relaxed);
+    }
+}
+
 fn watchdog_tick(now: u64) {
     use core::sync::atomic::Ordering;
     let last = WATCHDOG_LAST_TICK.swap(now, Ordering::Relaxed);
@@ -634,6 +699,7 @@ pub fn tick() {
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
     tick_current_thread_bookkeeping(now);
     watchdog_tick(now);
+    dump_sched_once(now);
     // 兜底重调度：BSP 用 PIT 驱动，若某次跨核唤醒 IPI 未达/被吞，队列
     // 中已就绪线程也必须每 tick 可见（hlt 空闲核靠 pick_next 切入）。
     // S1: SCHED_FIFO hold: do not yield on tick unless a higher band is ready.
@@ -875,24 +941,44 @@ fn next_runnable() -> Option<(u32, u32)> {
             return None;
         };
         scanned = scanned.saturating_add(1);
+        // 认领（claim）：Runnable → Running 必须在**同一次**持表内完成。
+        //
+        // 此前这里是「出队 → 持表查一次状态 → 放锁 → 稍后在 pick_next 里
+        // 再持表置 Running」。两个核可以同时通过 Runnable 检查，然后把同一个
+        // 线程放到两个核上跑：两边共用同一个内核栈，各自在栈顶压自己的 trap
+        // 帧，后压的覆盖先压的 → iretq 弹出别人的 RIP/CS（现场：error 0x580，
+        // 同一 PID/TID 同时出现在两个 CPU，RSP 相差不到 0x100）。
+        // 认领把这个 check-then-set 合成一个原子步骤。
         let info = process::with_table(|procs| {
-            procs
-                .iter()
+            let t = procs
+                .iter_mut()
                 .find(|p| p.pid == pid)
-                .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-                .map(|t| (t.state, t.affinity, t.priority, t.prio_boost, t.vruntime))
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))?;
+            if !matches!(t.state, ThreadState::Runnable) {
+                return None;
+            }
+            t.state = ThreadState::Running;
+            Some((t.affinity, t.priority, t.prio_boost, t.vruntime))
         });
-        let Some((state, aff, prio, boost, vruntime)) = info else {
-            // 出队的线程在表中找不到（已被 reap）：丢弃，继续扫下一个。
-            continue;
-        };
-        if !matches!(state, ThreadState::Runnable) {
+        let Some((aff, prio, boost, vruntime)) = info else {
             if scanned >= 4096 {
                 return None;
             }
             continue;
-        }
+        };
         if !affinity_ok(aff, me) {
+            // 退认领再交给亲和核：否则线程会停在 Running 而没人运行它。
+            process::with_table(|procs| {
+                if let Some(t) = procs
+                    .iter_mut()
+                    .find(|p| p.pid == pid)
+                    .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+                {
+                    if matches!(t.state, ThreadState::Running) {
+                        t.state = ThreadState::Runnable;
+                    }
+                }
+            });
             let target = first_affine_cpu(aff, me);
             rq_enqueue_on(target, pid, tid, prio.saturating_add(boost), vruntime);
             if target != me {
@@ -1097,6 +1183,9 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 // kstack + state are ready). If it still happens, put it back
                 // for the next round instead of silently losing it.
                 let ep = t.priority.saturating_add(t.prio_boost);
+                // 已被 next_runnable 认领为 Running；放回队列前必须退回
+                // Runnable，否则这线程再也不会被调度（没有核会运行它）。
+                t.state = ThreadState::Runnable;
                 rq_enqueue(to_pid, to_tid, ep, t.vruntime);
                 return cur_rsp;
             }
@@ -2047,6 +2136,14 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     let mut target_pd = vmm::UserPageDir::invalid();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+            // 认领（2026-10-28）：这里必须与 next_runnable 同一条规则——
+            // 只有 Runnable 才能被激活。若状态已是 Running，说明另一个核
+            // 已经认领/正在跑它；此时切过去就等于两个核共用同一内核栈
+            // （trap 帧互相覆盖 → iretq 弹垃圾 → #GP 0x580 / RIP=0x800a）。
+            // 直接放弃本次切换，让调用方重试。
+            if !matches!(t.state, ThreadState::Runnable) {
+                return false;
+            }
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
                 t.state = ThreadState::Running;
                 t.last_switch_ticks = crate::time::ticks();

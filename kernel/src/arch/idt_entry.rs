@@ -233,6 +233,21 @@ pub struct TrapFrame {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 诊断（2026-10-28）：入口帧的 CS 只可能是 0x08（内核）或 0x23（用户）——
+    // 这两个字节由 CPU 压栈。若入口就已经非法，说明压栈用的内核栈本身不对
+    // （RSP0 / percpu.kernel_rsp 被踩），而不是后面的处理把帧写坏了。
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static ENTRY_N: AtomicU32 = AtomicU32::new(0);
+        if f.cs != 0x08 && f.cs != 0x23 && ENTRY_N.fetch_add(1, Ordering::Relaxed) < 4 {
+            unsafe {
+                crate::idt::serial_line(&alloc::format!(
+                    "[TRAP] ENTRY-BAD {}",
+                    describe_frame(frame as u64, frame as u64)
+                ));
+            }
+        }
+    }
     // 运行速度关键：这里**不再**切到内核页目录。
     //
     // 用户 PD（create_user_pd）已经把内核高半区（PML4[256..512]）和 MMIO
@@ -419,5 +434,79 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     crate::syscall::set_current_trapframe(frame as u64);
     crate::syscall::deliver_signals(frame);
     let next_rsp = crate::sched::pick_next(frame as u64);
+    validate_outgoing_frame(next_rsp, frame as u64);
     next_rsp
+}
+
+/// 诊断（2026-10-28）：启动期偶发 `iretq` 弹出非法 CS（`error_code=0x580`，
+/// 即 GDT 索引 0xB0 不存在）。在真正 `iretq` 之前校验即将被弹出的那一帧，
+/// 把「谁交出了坏帧」钉在第一条日志上，而不是等 iretq 自己 #GP。
+///
+/// 只做观测：不修改帧、不改变控制流（坏帧随后仍会 #GP，但现场先有了）。
+/// 限次 4 条，避免故障循环把串口刷满。
+fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    unsafe {
+        let f = &*(next_rsp as *const TrapFrame);
+        let cs_ok = f.cs == 0x08 || f.cs == 0x23;
+        // 内核态帧的 SS 在长模式下不参与寻址（内核/AP 上可能是 0，实测 AP 上
+        // 定时器嵌套帧就是 ss=0），只有回 ring 3 的帧才必须带 user SS。
+        let ss_ok = f.cs != 0x23 || f.ss == 0x1B;
+        if cs_ok && ss_ok {
+            return;
+        }
+        if N.fetch_add(1, Ordering::Relaxed) >= 4 {
+            return;
+        }
+        crate::idt::serial_line(&alloc::format!(
+            "[IRET] BAD {}", describe_frame(next_rsp, cur_frame)
+        ));
+    }
+}
+
+/// 一帧的全部诊断信息，**单行**输出：崩溃后多行日志会被截断。
+unsafe fn describe_frame(next_rsp: u64, cur_frame: u64) -> alloc::string::String {
+    let f = &*(next_rsp as *const TrapFrame);
+    let mut s = alloc::format!(
+        "rsp={:#x} cs={:#x} ss={:#x} rip={:#x} int={:#x} pid={} tid={} cpu={} same={}",
+        next_rsp, f.cs, f.ss, f.rip, f.int_no,
+        crate::sched::current_pid(), crate::sched::current_tid(), crate::percpu::cpu_id(),
+        (next_rsp == cur_frame) as u8,
+    );
+    // 同一内核栈被多个线程使用 = 帧被另一线程踩掉的直接证据。
+    let (mut phys, mut dup) = (0u64, alloc::string::String::new());
+    {
+        let procs = crate::process::table_locked();
+        let pid = crate::sched::current_pid();
+        let tid = crate::sched::current_tid();
+        for p in procs.iter() {
+            for t in p.threads.iter() {
+                if p.pid == pid && t.tid == tid {
+                    phys = t.kernel_stack_phys;
+                }
+            }
+        }
+        if phys != 0 {
+            for p in procs.iter() {
+                for t in p.threads.iter() {
+                    if t.kernel_stack_phys == phys && !(p.pid == pid && t.tid == tid) {
+                        dup.push_str(&alloc::format!(
+                            " [dup {}:{} {:?} rsp={:#x}]", p.pid, t.tid, t.state, t.kstack_rsp
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    s.push_str(&alloc::format!(" stack_phys={:#x}", phys));
+    s.push_str(&dup);
+    s.push_str(" f:");
+    for i in 0..21u64 {
+        s.push_str(&alloc::format!(
+            " {:x}",
+            core::ptr::read_volatile((next_rsp + i * 8) as *const u64)
+        ));
+    }
+    s
 }

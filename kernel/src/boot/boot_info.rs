@@ -109,3 +109,37 @@ impl BootInfo {
             && self.kernel_phys_end <= 0x4000_0000
     }
 }
+
+// -----------------------------------------------------------------------
+// 内核镜像装载区间（诊断用）
+//
+// 崩溃现场打印的 RIP 是**物理/恒等地址**，随每次引导的装载基址漂移
+// （`MaxAddress` 分配），单看十六进制无法定位到符号。这里在 boot 时记下
+// 装载区间，crash dump 再把它换算成「镜像内偏移」，可直接对 `llvm-nm`
+// 查符号。
+// -----------------------------------------------------------------------
+static IMAGE_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IMAGE_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_kernel_image(start: u64, end: u64) {
+    IMAGE_START.store(start, core::sync::atomic::Ordering::Relaxed);
+    IMAGE_END.store(end, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// (start, end)；未初始化时为 (0, 0)。
+pub fn kernel_image() -> (u64, u64) {
+    (
+        IMAGE_START.load(core::sync::atomic::Ordering::Relaxed),
+        IMAGE_END.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 把地址换算成内核镜像内偏移；不在镜像内返回 None。
+pub fn kernel_image_offset(addr: u64) -> Option<u64> {
+    let (start, end) = kernel_image();
+    if start != 0 && addr >= start && addr < end {
+        Some(addr - start)
+    } else {
+        None
+    }
+}

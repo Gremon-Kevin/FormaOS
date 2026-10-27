@@ -368,6 +368,10 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
         }
     }
     unsafe { pmm::init(&*info) };
+    boot_info::set_kernel_image(
+        unsafe { (*info).kernel_phys_start },
+        unsafe { (*info).kernel_phys_end },
+    );
     idt::serial_line("[BOOT] PMM initialized");
 
     let seed = unsafe { (*info).entropy_seed };

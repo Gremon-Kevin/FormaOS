@@ -211,6 +211,13 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
         serial_str("  RFLAGS=");
         serial_hex(rflags);
         serial_str("\r\n");
+        // 装载基址每次引导都不同（loader 用 MaxAddress 分配），绝对地址无法
+        // 直接对符号。打印镜像内偏移 = 可直接 `llvm-nm` 查到的 vaddr。
+        if let Some(off) = crate::boot_info::kernel_image_offset(rip) {
+            serial_str("  RIP-IMAGE=");
+            serial_hex(off);
+            serial_str("\r\n");
+        }
         if let Some(e) = err {
             serial_str("  error_code=");
             serial_hex(e);
@@ -244,6 +251,12 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
             serial_str("]=");
             let val: u64 = unsafe { core::ptr::read_volatile((rsp + i * 8) as *const u64) };
             serial_hex(val);
+            // 落在内核镜像里的表项是返回地址，顺手给镜像内偏移。
+            if let Some(off) = crate::boot_info::kernel_image_offset(val) {
+                serial_str("<+");
+                serial_hex(off);
+                serial_str(">");
+            }
         }
         serial_str("\r\n");
         serial_str("ms\r\n");
