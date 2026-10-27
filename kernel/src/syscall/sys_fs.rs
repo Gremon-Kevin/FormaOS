@@ -2174,11 +2174,19 @@ pub(super) fn sys_utimensat(dirfd: i32, path_ptr: u64, times_ptr: u64, flags: u3
         if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return Err(()); }
         Ok(Some((sec as u64, nsec as u32)))
     };
+    // `explicit_time`：任一时间戳是显式值（既非 NOW 也非 OMIT）。
+    let mut explicit_time = false;
     let (atime, mtime) = if times_ptr == 0 {
         (now_tv, now_tv)
     } else {
         let a = match decode(0) { Ok(v) => v, Err(_) => return EINVAL };
         let m = match decode(16) { Ok(v) => v, Err(_) => return EINVAL };
+        // UTIME_NOW 编码在 nsec 里，decode 已归一成现在；剩下能确定的显式值：
+        // NOW/OMIT 都会让 raw 的 nsec 等于哨兵值，这里据此判定。
+        let a_nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let m_nsec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+        let sentinel = |v: i64| v == 0x3fff_ffff || v == 0x3fff_fffe;
+        explicit_time = !sentinel(a_nsec) || !sentinel(m_nsec);
         // OMIT 字段以文件当前时间填充(set_times 无 per-field 语义)。
         match vfs::stat(path) {
             Ok(st) => (
@@ -2189,6 +2197,20 @@ pub(super) fn sys_utimensat(dirfd: i32, path_ptr: u64, times_ptr: u64, flags: u3
             Err(_) => (a.unwrap_or(now_tv), m.unwrap_or(now_tv)),
         }
     };
+    // POSIX 权限：
+    //  - times 为 NULL、或全部是 UTIME_NOW/UTIME_OMIT → 需要写权限或 owner；
+    //  - 任意显式时间戳 → 需要 owner 或 root。
+    let cred = crate::security::current();
+    let owner_or_root = cred.is_root()
+        || vfs::stat(path).map(|st| st.uid == cred.euid).unwrap_or(false);
+    if !owner_or_root {
+        if explicit_time {
+            return EPERM;
+        }
+        if vfs::check_access(path, crate::security::Access::Write).is_err() {
+            return EACCES;
+        }
+    }
     match vfs::set_times(path, atime, mtime) {
         Ok(()) => 0,
         Err(e) => map_vfs_errno(e),
@@ -2219,11 +2241,19 @@ pub(super) fn sys_futimens(fd: u32, times_ptr: u64) -> i32 {
         if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return Err(()); }
         Ok(Some((sec as u64, nsec as u32)))
     };
+    // `explicit_time`：任一时间戳是显式值（既非 NOW 也非 OMIT）。
+    let mut explicit_time = false;
     let (atime, mtime) = if times_ptr == 0 {
         (now_tv, now_tv)
     } else {
         let a = match decode(0) { Ok(v) => v, Err(_) => return EINVAL };
         let m = match decode(16) { Ok(v) => v, Err(_) => return EINVAL };
+        // UTIME_NOW 编码在 nsec 里，decode 已归一成现在；剩下能确定的显式值：
+        // NOW/OMIT 都会让 raw 的 nsec 等于哨兵值，这里据此判定。
+        let a_nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let m_nsec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+        let sentinel = |v: i64| v == 0x3fff_ffff || v == 0x3fff_fffe;
+        explicit_time = !sentinel(a_nsec) || !sentinel(m_nsec);
         match vfs::stat(path) {
             Ok(st) => (
                 a.unwrap_or((st.ctime / 1_000_000_000, (st.ctime % 1_000_000_000) as u32)),

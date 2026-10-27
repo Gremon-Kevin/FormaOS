@@ -3250,6 +3250,7 @@ extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
             func(ev.sigev_value);
         }
     }
+    AIO_INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     core::ptr::null_mut()
 }
 
@@ -3263,6 +3264,11 @@ fn aio_init_sync() {
     }
 }
 
+/// 并发 AIO 上限：每个请求一个线程，无上限时大规模提交会把线程表打满。
+/// 超过上限时**内联同步执行**（语义仍正确：状态机不变，只是不并行）。
+const AIO_MAX_INFLIGHT: u32 = 32;
+static AIO_INFLIGHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn aio_submit(cb: *mut aiocb, opcode: c_int) -> c_int {
     if cb.is_null() {
         return posix_error(EINVAL);
@@ -3274,9 +3280,18 @@ fn aio_submit(cb: *mut aiocb, opcode: c_int) -> c_int {
         (*cb).__error = 0;
         (*cb).__result = -1;
     }
+    if AIO_INFLIGHT.load(core::sync::atomic::Ordering::Acquire) >= AIO_MAX_INFLIGHT {
+        // 达到上限：同步执行（不占新线程）。worker 内部会自行减计数，
+        // 这里先加再调用以保持配对。
+        AIO_INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        aio_worker(cb as *mut c_void);
+        return 0;
+    }
+    AIO_INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     let mut th: pthread_t = 0;
     let r = pthread_create(&mut th, core::ptr::null(), aio_worker, cb as *mut c_void);
     if r != 0 {
+        AIO_INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
         return posix_error(r);
     }
     pthread_detach(th);
@@ -3637,6 +3652,10 @@ pub extern "C" fn mq_notify(mqdes: mqd_t, sevp: *const sigevent) -> c_int {
         let ev = unsafe { &*sevp };
         if ev.sigev_notify == SIGEV_NONE {
             (0u32, 0u64, 0u32)
+        } else if ev.sigev_notify == SIGEV_THREAD {
+            // SIGEV_THREAD 需要内核回调用户函数（当前内核没有这条路径）。
+            // 明确返回 ENOTSUP，而不是静默当成 SIGEV_SIGNAL 处理。
+            return posix_error(ENOTSUP);
         } else {
             let v = unsafe { ev.sigev_value.sival_ptr as u64 };
             (ev.sigev_signo as u32, v, 1u32)

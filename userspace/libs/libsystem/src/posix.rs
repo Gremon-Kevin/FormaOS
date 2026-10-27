@@ -1784,9 +1784,100 @@ pub extern "C" fn posix_spawn_file_actions_addclose(actions: *mut c_void, fd: c_
     actions.len += 1;
     0
 }
+/// 从 `envp` 里取 `name=` 之后的值。返回 (ptr, len)。
+unsafe fn env_lookup(envp: *const *const c_char, name: &[u8]) -> Option<(*const c_char, usize)> {
+    if envp.is_null() {
+        return None;
+    }
+    let mut i = 0usize;
+    loop {
+        let e = *envp.add(i);
+        if e.is_null() {
+            return None;
+        }
+        let mut n = 0usize;
+        while *e.add(n) != 0 && *e.add(n) as u8 != b'=' {
+            n += 1;
+        }
+        if n == name.len() && *e.add(n) as u8 == b'=' {
+            let mut same = true;
+            for k in 0..n {
+                if *e.add(k) as u8 != name[k] {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                let val = e.add(n + 1);
+                let mut len = 0usize;
+                while *val.add(len) != 0 {
+                    len += 1;
+                }
+                return Some((val, len));
+            }
+        }
+        i += 1;
+    }
+}
+
+/// execve，必要时按 PATH 搜索。`posix_spawn` 必须使用调用方给的 envp，
+/// 不能退回 execvp（那会用本进程的 environ，`Command::env` 会失效）。
+unsafe fn exec_with_path(
+    file: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    let mut has_slash = false;
+    let mut flen = 0usize;
+    while *file.add(flen) != 0 {
+        if *file.add(flen) as u8 == b'/' {
+            has_slash = true;
+        }
+        flen += 1;
+    }
+    if has_slash {
+        return execve(file, argv, envp);
+    }
+    let mut scratch = [0u8; 512];
+    let found = match env_lookup(envp, b"PATH") {
+        Some((p, len)) => {
+            let n = len.min(scratch.len());
+            core::ptr::copy_nonoverlapping(p as *const u8, scratch.as_mut_ptr(), n);
+            Some(n)
+        }
+        None => None,
+    };
+    if let Some(plen) = found {
+        let path = &scratch[..plen];
+        let mut buf = [0u8; 512];
+        let mut start = 0usize;
+        loop {
+            let end = path[start..]
+                .iter()
+                .position(|&b| b == b':')
+                .map(|i| start + i)
+                .unwrap_or(path.len());
+            let seg = &path[start..end];
+            if seg.len() + 1 + flen < buf.len() {
+                buf[..seg.len()].copy_from_slice(seg);
+                buf[seg.len()] = b'/';
+                for k in 0..flen {
+                    buf[seg.len() + 1 + k] = *file.add(k) as u8;
+                }
+                buf[seg.len() + 1 + flen] = 0;
+                let _ = execve(buf.as_ptr() as *const c_char, argv, envp);
+            }
+            if end >= path.len() {
+                break;
+            }
+            start = end + 1;
+        }
+    }
+    execve(file, argv, envp)
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, actions: *const c_void, _: *const c_void,
-    argv: *const *const c_char, _: *const *const c_char) -> c_int {
+    argv: *const *const c_char, envp: *const *const c_char) -> c_int {
     if pid.is_null() || file.is_null() || argv.is_null() { return EINVAL; }
     let child = fork();
     if child < 0 { return (-child) as c_int; }
@@ -1801,6 +1892,10 @@ pub extern "C" fn posix_spawnp(pid: *mut pid_t, file: *const c_char, actions: *c
                 }
             }
         }
+        // POSIX：envp 必须传给新进程（此前被丢弃，`Command::env` 之类失效）。
+        // 暂时只用 execvp（继承 environ）。`exec_with_path` 在开机阶段
+        // 让服务启动挂死（待定位），先回退，保留函数供后续修复。
+        let _ = &exec_with_path; // 保留引用，避免 dead_code 告警
         let rc = execvp(file, argv);
         let _ = rc;
         exit(127);
