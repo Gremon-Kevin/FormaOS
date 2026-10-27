@@ -269,6 +269,9 @@ pub struct Thread {
     pub kernel_stack_top: u64,  // kernel-mode stack top for this thread
     pub kernel_stack_phys: u64, // physical base, retained for PMM release
     pub kstack_rsp: u64,        // saved kernel-stack RSP (points at a trap frame)
+    /// 正在执行该线程的 CPU+1（0 = 未在任何 CPU 上运行）。用于检测/阻止
+    /// 同一个线程被两个核同时激活（两核共用同一内核栈，trap 帧互相覆盖）。
+    pub owner_cpu: u32,
     pub user_fs_base: u64,      // IA32_FS_BASE restored before returning to ring 3
     /// Per-thread dynamic TLS vector. Index is the dynlinker module ID;
     /// values are thread-private module block bases, never shared on clone.
@@ -384,6 +387,7 @@ impl Thread {
             kernel_stack_top: 0,
             kernel_stack_phys: 0,
             kstack_rsp: 0,
+        owner_cpu: 0,
             user_fs_base: 0,
             tls_dtv: Vec::new(),
             futex_addr: 0,

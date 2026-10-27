@@ -234,6 +234,108 @@ impl KernHeap {
 }
 
 // -----------------------------------------------------------------------
+// per-CPU slab（L3 / 架构审阅 C3、P1-9c）
+//
+// 全局 `LockedHeap` 每次分配都要 `cli` + 抢一把自旋锁；启动期 4 个核同时
+// 做 fork/exec/VFS 时这把锁是热点。这里给 **小对象**（≤256 B、align ≤ 8）
+// 增加 per-CPU 杂志缓存：
+//
+//   * 命中时只关中断、动本核的单链表，不碰全局锁；
+//   * 空/满时按 BATCH 个向全局堆批量进货/退货，全局锁只在批量路径出现；
+//   * 大对象、超额对齐、页后备扩展块（EXPANSION_BIT）一律走全局堆，
+//     语义与诊断（重复释放/头损坏）完全不变。
+//
+// 分配出去的块仍由全局堆的 8 字节头记录大小，所以两种来源的块可以自由
+// 归还（dealloc 只看头里的 size/flags 决定回杂志还是回全局堆）。
+// -----------------------------------------------------------------------
+const SLAB_MAX: usize = 256;
+const SLAB_CLASSES: usize = 6; // 8,16,32,64,128,256
+const SLAB_BATCH: usize = 16;
+const SLAB_MAG_CAP: usize = 64;
+
+#[inline]
+fn slab_class(size: usize) -> Option<(usize, usize)> {
+    // 返回 (class index, 该类块大小)：8/16/32/64/128/256 的 2 的幂。
+    let mut blk = ALIGN;
+    let mut i = 0;
+    while blk < size {
+        blk <<= 1;
+        i += 1;
+    }
+    if i >= SLAB_CLASSES {
+        None
+    } else {
+        Some((i, blk))
+    }
+}
+
+struct SlabMag {
+    head: *mut u8,
+    len: usize,
+}
+
+impl SlabMag {
+    const fn empty() -> Self {
+        SlabMag {
+            head: ptr::null_mut(),
+            len: 0,
+        }
+    }
+    #[inline]
+    unsafe fn pop(&mut self) -> Option<*mut u8> {
+        if self.head.is_null() {
+            return None;
+        }
+        let p = self.head;
+        self.head = *(p as *mut *mut u8);
+        self.len -= 1;
+        Some(p)
+    }
+    #[inline]
+    unsafe fn push(&mut self, p: *mut u8) -> bool {
+        if self.len >= SLAB_MAG_CAP {
+            return false;
+        }
+        *(p as *mut *mut u8) = self.head;
+        self.head = p;
+        self.len += 1;
+        true
+    }
+}
+
+struct SlabCell {
+    mags: UnsafeCell<[SlabMag; SLAB_CLASSES]>,
+}
+unsafe impl Sync for SlabCell {}
+
+static SLABS: [SlabCell; crate::gdt::MAX_CPUS] = [const {
+    SlabCell {
+        mags: UnsafeCell::new([const { SlabMag::empty() }; SLAB_CLASSES]),
+    }
+}; crate::gdt::MAX_CPUS];
+
+/// 关中断守卫：杂志是 per-CPU 的，但 IRQ 处理器也会分配内存，必须互斥。
+struct IrqOff(u64);
+impl IrqOff {
+    #[inline]
+    fn new() -> Self {
+        let flags: u64;
+        unsafe {
+            core::arch::asm!("pushfq", "pop {f}", "cli", f = out(reg) flags);
+        }
+        IrqOff(flags)
+    }
+}
+impl Drop for IrqOff {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            core::arch::asm!("push {f}", "popfq", f = in(reg) self.0);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------
 // Global allocator wrapper
 // -----------------------------------------------------------------------
 struct LockedHeap(SpinLock<KernHeap>);
@@ -302,9 +404,75 @@ pub fn selftest() {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // 小对象走本核杂志（关中断，无全局锁）。
+        if layout.align() <= ALIGN {
+            if let Some((class, blk)) = slab_class(layout.size().max(ALIGN)) {
+                let cpu = crate::percpu::cpu_id() as usize;
+                if cpu < crate::gdt::MAX_CPUS {
+                    let _irq = IrqOff::new();
+                    let mags = &mut *SLABS[cpu].mags.get();
+                    let mag = &mut mags[class];
+                    if let Some(p) = mag.pop() {
+                        return p;
+                    }
+                    // 批量进货：一次拿 BATCH 个，只付一次全局锁。
+                    let l = Layout::from_size_align_unchecked(blk, ALIGN);
+                    let mut first: *mut u8 = core::ptr::null_mut();
+                    let mut got = 0usize;
+                    {
+                        let mut heap = self.0.lock();
+                        for _ in 0..SLAB_BATCH {
+                            let p = heap.alloc(l);
+                            if p.is_null() {
+                                break;
+                            }
+                            if got == 0 {
+                                first = p;
+                            } else {
+                                mag.push(p);
+                            }
+                            got += 1;
+                        }
+                    }
+                    if got > 0 {
+                        return first;
+                    }
+                }
+            }
+        }
         self.0.lock().alloc(layout)
     }
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // 小对象回本核杂志；头里的 size/flags 是权威（块可能来自批量进货）。
+        if layout.align() <= ALIGN {
+            let h = (ptr as *mut u32).sub(2);
+            let size = *h as usize;
+            let flags = *h.add(1);
+            if size >= ALIGN && size <= SLAB_MAX && flags & 1 == 1 && size & (size - 1) == 0 {
+                if let Some((class, blk)) = slab_class(size) {
+                    if blk == size {
+                        let cpu = crate::percpu::cpu_id() as usize;
+                        if cpu < crate::gdt::MAX_CPUS {
+                            let _irq = IrqOff::new();
+                            let mags = &mut *SLABS[cpu].mags.get();
+                            // 杂志满：把本批退回全局堆（批量，最多 BATCH 个），
+                            // 保证不无限占住物理内存。
+                            if !mags[class].push(ptr) {
+                                let mut heap = self.0.lock();
+                                heap.dealloc(ptr);
+                                for _ in 0..SLAB_BATCH {
+                                    match mags[class].pop() {
+                                        Some(p) => heap.dealloc(p),
+                                        None => break,
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         self.0.lock().dealloc(ptr);
     }
 }

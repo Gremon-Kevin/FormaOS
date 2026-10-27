@@ -1141,6 +1141,8 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             }
             if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {
                 t.state = ThreadState::Runnable;
+                // 交出 CPU：清 owner（否则下一个核会误判"已在别处运行"）。
+                t.owner_cpu = 0;
                 // P2：出场的可运行线程回到就绪队列，等下一轮轮转
                 // （dequeue 时移出并置 Running）。
                 // S1: FIFO 琚姠鍗犲悗鍥為槦棣栦繚鎸佹搴忥紱OTHER/RR 鍥為槦灏捐疆杞€?
@@ -1189,6 +1191,29 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 rq_enqueue(to_pid, to_tid, ep, t.vruntime);
                 return cur_rsp;
             }
+            // 双核共栈防护：owner_cpu 非 0 且不是本核，说明这个线程在另一
+            // 个核上还没交出 CPU。此时切过去会让两个核共用同一个内核栈，
+            // trap 帧互相覆盖（现场：iretq 弹出 0x580 之类的垃圾 CS）。
+            // 放弃本次切换，把线程放回队列，让本核重选。
+            let me = crate::percpu::cpu_id() + 1;
+            let owner = t.owner_cpu;
+            if owner != 0 && owner != me {
+                static N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::idt::serial_hex_line(
+                        "[SCHED] double-run refused pid|tid=",
+                        ((to_pid as u64) << 32) | to_tid as u64,
+                    );
+                    crate::idt::serial_hex_line(
+                        "[SCHED] owner|cpu=",
+                        ((owner as u64) << 32) | (me as u64 - 1),
+                    );
+                }
+                t.state = ThreadState::Runnable;
+                return cur_rsp;
+            }
+            t.owner_cpu = me;
             t.state = ThreadState::Running;
             t.last_switch_ticks = crate::time::ticks();
             // 活性信号：每次被调度器选中运行都刷新。轻负载服务每次运行
@@ -1327,6 +1352,8 @@ pub fn park_current_prepare() -> bool {
                 // 已 Blocked/Exited 的不得覆盖：覆盖会让 rq_remove_all 清掉
                 // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
                 t.state = ThreadState::Blocked;
+                // 主动让出：清 owner，唤醒方才能重新调度它。
+                t.owner_cpu = 0;
                 park = true;
             }
         }
@@ -1414,6 +1441,7 @@ pub fn block_current_ticks(dl: u64) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                 t.sleep_until = deadline_ns;
                 t.state = ThreadState::Blocked;
+                t.owner_cpu = 0;
                 // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
                 crate::timer::add(deadline_ns, cur_pid, cur_tid);
             }
@@ -2144,6 +2172,13 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             if !matches!(t.state, ThreadState::Runnable) {
                 return false;
             }
+            // 同上：另一个核还持有它时不能激活。
+            let me = crate::percpu::cpu_id() + 1;
+            let owner = t.owner_cpu;
+            if owner != 0 && owner != me {
+                return false;
+            }
+            t.owner_cpu = me;
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
                 t.state = ThreadState::Running;
                 t.last_switch_ticks = crate::time::ticks();
