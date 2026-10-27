@@ -605,6 +605,8 @@ pub fn shm_open_named(name: &[u8], flags: u32, mode: u16, uid: u32, gid: u32) ->
     }
     // 新建：先给一页占位，实际长度由 ftruncate 决定（POSIX 初值 0）。
     let id = shm_create(0x1000).ok_or(ENOMEM)?;
+    // 名字持有一份引用，unlink 只释放这一份（fd/映射继续有效）。
+    shm_addref(id);
     let mut names = SHM_NAMES.lock();
     if let Some(entry) = names.iter().find(|e| e.name == name) {
         // 并发创建竞态：采用先到者的对象，归还自己这份。

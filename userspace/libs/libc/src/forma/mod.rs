@@ -1451,6 +1451,19 @@ pub const AIO_CANCELED: c_int = 0;
 pub const AIO_NOTCANCELED: c_int = 1;
 pub const AIO_ALLDONE: c_int = 2;
 
+// POSIX 消息队列类型（stack_t 已在 posix_std_ext 定义，勿重复）。
+pub type mqd_t = c_int;
+
+#[repr(C)]
+pub struct mq_attr {
+    pub mq_flags: c_long,
+    pub mq_maxmsg: c_long,
+    pub mq_msgsize: c_long,
+    pub mq_curmsgs: c_long,
+    __pad: [c_long; 4],
+}
+impl_copy_clone!(mq_attr);
+
 pub const LIO_READ: c_int = 0;
 pub const LIO_WRITE: c_int = 1;
 pub const LIO_NOP: c_int = 2;

@@ -1720,8 +1720,7 @@ pub extern "C" fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut c_
     if r < 0 { return posix_error((-r) as c_int); }
     cpusetsize.min(8) as c_int
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn sigaltstack(_: *const c_void, _: *mut c_void) -> c_int { 0 }
+// sigaltstack 由 impl_x86_64 提供（内核实现），此处不再提供空桩。
 #[unsafe(no_mangle)]
 pub extern "C" fn __xpg_strerror_r(errnum: c_int, buf: *mut c_char, buflen: size_t) -> c_int {
     strerror_r(errnum, buf, buflen)

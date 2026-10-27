@@ -280,6 +280,7 @@ fn cap_type(object: &CapObject) -> u32 {
         CapObject::PortRecv(_) => sb::CAP_TYPE_PORT_RECV,
         CapObject::Signal(_) => sb::CAP_TYPE_SIGNAL,
         CapObject::ShmRegion(_) => sb::CAP_TYPE_SHM,
+        CapObject::Mq(_) => sb::CAP_TYPE_MQ,
         CapObject::Namespace(_) => sb::CAP_TYPE_NS,
         CapObject::Sandbox(_) => sb::CAP_TYPE_SANDBOX,
         CapObject::File(_) => sb::CAP_TYPE_FILE,

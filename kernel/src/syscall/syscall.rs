@@ -695,6 +695,7 @@ use sys_ipc::{
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_open,
     sys_shm_resize, sys_shm_unlink, sys_shm_unmap, sys_sig_create, sys_sig_post,
     sys_sig_trywait, sys_sig_wait, sys_sem_open, sys_sem_unlink, sys_sig_value,
+    sys_mq_open, sys_mq_send, sys_mq_recv, sys_mq_notify, sys_mq_unlink, sys_mq_getattr,
     sys_sig_wait_to,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
@@ -727,7 +728,7 @@ use sys_proc::{
     sys_setresuid, sys_setreuid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
     sys_waitpid,
 };
-use sys_signal::{sys_kill, sys_sigaction, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
+use sys_signal::{sys_kill, sys_sigaction, sys_sigaction_ex, sys_sigaltstack, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
 use sys_time::{sys_clock_gettime, sys_nanosleep, sys_clock_nanosleep, sys_timerfd_create, sys_timerfd_settime, sys_timerfd_gettime};
 
 // -----------------------------------------------------------------------
@@ -961,6 +962,14 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SIGNAL_VALUE as u64 => sys_sig_value(a as u32),
         n if n == abi::SYS_SEM_OPEN as u64 => sys_sem_open(a, b as u32, c as u32, d as u32),
         n if n == abi::SYS_SEM_UNLINK as u64 => sys_sem_unlink(a),
+        n if n == abi::SYS_MQ_OPEN as u64 => sys_mq_open(a, b as u32, c as u32, d as u32, e as u32),
+        n if n == abi::SYS_MQ_SEND as u64 => sys_mq_send(a as u32, b, c as u32, d as u32),
+        n if n == abi::SYS_MQ_RECV as u64 => sys_mq_recv(a as u32, b, c as u32, d, e),
+        n if n == abi::SYS_MQ_NOTIFY as u64 => sys_mq_notify(a as u32, b as u32, c, d as u32),
+        n if n == abi::SYS_MQ_UNLINK as u64 => sys_mq_unlink(a),
+        n if n == abi::SYS_MQ_GETATTR as u64 => sys_mq_getattr(a as u32, b),
+        n if n == abi::SYS_SIGACTION_EX as u64 => sys_sigaction_ex(a as u32, b, c as u32),
+        n if n == abi::SYS_SIGALTSTACK as u64 => sys_sigaltstack(a, b),
         n if n == abi::SYS_PSELECT as u64 => {
             sys_pselect(a as u32, b, c, d, e, f)
         }

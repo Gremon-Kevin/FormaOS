@@ -369,6 +369,79 @@ pub(super) fn sys_sigaction(sig: u32, handler: u64) -> i32 {
     old as i32
 }
 
+/// SA_ONSTACK：handler 在 sigaltstack 上执行（栈溢出场景可用）。
+pub const SA_ONSTACK: u32 = 0x0800_0000;
+/// SS_DISABLE（POSIX stack_t.ss_flags）。
+pub const SS_DISABLE: u32 = 2;
+
+/// sigaction_ex(sig, handler, flags)：带 flags 的 sigaction（保留旧入口）。
+pub(super) fn sys_sigaction_ex(sig: u32, handler: u64, flags: u32) -> i32 {
+    let r = sys_sigaction(sig, handler);
+    if r < 0 {
+        return r;
+    }
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    process::table_locked()[slot].sig_flags[sig as usize] = flags;
+    0
+}
+
+/// sigaltstack(ss, old)：安装/查询/禁用备用信号栈。
+/// `stack_t` 布局：ss_sp@0, ss_flags@8 (i32), ss_size@16 (u64)，共 24 字节。
+pub(super) fn sys_sigaltstack(ss_ptr: u64, old_ptr: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    if old_ptr != 0 {
+        if check_user_ptr(old_ptr, 24).is_err() {
+            return EFAULT;
+        }
+        let (sp, size, flags) = {
+            let procs = process::table_locked();
+            (
+                procs[slot].sig_altstack_sp,
+                procs[slot].sig_altstack_size,
+                procs[slot].sig_altstack_flags,
+            )
+        };
+        let mut raw = [0u8; 24];
+        raw[0..8].copy_from_slice(&sp.to_le_bytes());
+        raw[8..12].copy_from_slice(&(flags as i32).to_le_bytes());
+        raw[16..24].copy_from_slice(&size.to_le_bytes());
+        if copy_to_user(old_ptr, &raw).is_err() {
+            return EFAULT;
+        }
+    }
+    if ss_ptr == 0 {
+        return 0;
+    }
+    if check_user_ptr(ss_ptr, 24).is_err() {
+        return EFAULT;
+    }
+    let mut raw = [0u8; 24];
+    if copy_from_user(ss_ptr, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let sp = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let flags = i32::from_le_bytes(raw[8..12].try_into().unwrap()) as u32;
+    let size = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let mut procs = process::table_locked();
+    let p = &mut procs[slot];
+    if p.on_altstack {
+        return EBUSY; // POSIX：正在使用备用栈时不能修改
+    }
+    if flags & SS_DISABLE != 0 {
+        p.sig_altstack_sp = 0;
+        p.sig_altstack_size = 0;
+        p.sig_altstack_flags = SS_DISABLE;
+        return 0;
+    }
+    if sp < vmm::USER_BASE || size < 1024 || sp.saturating_add(size) > vmm::USER_MAX {
+        return EINVAL;
+    }
+    p.sig_altstack_sp = sp;
+    p.sig_altstack_size = size;
+    p.sig_altstack_flags = 0;
+    0
+}
+
 pub(super) fn sys_sigrestorer(addr: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     process::table_locked()[slot].sig_restorer = addr as u64;
@@ -391,6 +464,11 @@ pub(super) fn sys_sigevent(pid: i32, sig: u32, value: u64, code: i32) -> i32 {
         return EINVAL;
     }
     sigqueue_post(pid, sig, value, code as i16)
+}
+
+/// 内核内部完成事件投递（mq_notify/AIO/timer 共用）。`pub(super)` 供 sys_ipc 使用。
+pub(super) fn post_event(pid: u32, sig: u32, value: u64, code: i16) -> i32 {
+    sigqueue_post(pid as i32, sig, value, code)
 }
 
 fn sigqueue_post(pid: i32, sig: u32, value: u64, code: i16) -> i32 {
@@ -487,6 +565,8 @@ pub(super) fn sys_sigreturn() -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     let pd = procs[slot].page_dir;
+    // 从备用栈返回：清标记，允许下次再次切换。
+    procs[slot].on_altstack = false;
 
     let usp = unsafe { (*fr).rsp };
     let mut buf = [0u8; SIGFRAME_BYTES];
@@ -692,7 +772,27 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         siginfo: si_block,
     };
 
-    let mut sp = f.rsp;
+    // SA_ONSTACK：在备用信号栈上落帧（栈溢出时仍能执行 handler）。
+    let (alt_top, on_alt) = {
+        let procs = process::table_locked();
+        let p = &procs[slot];
+        let usable = p.sig_flags[sig as usize] & SA_ONSTACK != 0
+            && p.sig_altstack_size >= 1024
+            && p.sig_altstack_flags & SS_DISABLE == 0
+            && !p.on_altstack;
+        (
+            if usable {
+                (p.sig_altstack_sp + p.sig_altstack_size) & !0xF
+            } else {
+                0
+            },
+            usable,
+        )
+    };
+    if on_alt {
+        process::table_locked()[slot].on_altstack = true;
+    }
+    let mut sp = if on_alt { alt_top } else { f.rsp };
     // 64 字节对齐下压(FpuState 要求;repr(C) 中 fpu 偏移 192 也是 64 对齐)。
     sp = (sp - SIGFRAME_BYTES as u64) & !63;
     let frame_addr = sp;

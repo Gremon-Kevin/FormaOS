@@ -97,6 +97,16 @@ pub const SYS_SEM_OPEN: u32 = 695;
 pub const SYS_SEM_UNLINK: u32 = 696;
 /// `pselect`：原子信号掩码 + 就绪等待。
 pub const SYS_PSELECT: u32 = 697;
+/// POSIX 消息队列（mq_open/send/recv/notify/unlink/getattr）。
+pub const SYS_MQ_OPEN: u32 = 679;
+pub const SYS_MQ_SEND: u32 = 680;
+pub const SYS_MQ_RECV: u32 = 681;
+pub const SYS_MQ_NOTIFY: u32 = 682;
+pub const SYS_MQ_UNLINK: u32 = 683;
+pub const SYS_MQ_GETATTR: u32 = 684;
+/// 带 flags 的 sigaction（SA_ONSTACK 等）与备用信号栈。
+pub const SYS_SIGACTION_EX: u32 = 685;
+pub const SYS_SIGALTSTACK: u32 = 686;
 pub const SYS_RESIZE: u32 = 648;
 
 // ---- 文件与目录 ----

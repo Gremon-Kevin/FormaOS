@@ -53,6 +53,8 @@ members = [
     "tests/semprobe",
     "tests/pselectprobe",
     "tests/aioprobe",
+    "tests/mqprobe",
+    "tests/sigaltprobe",
     "tests/cjkout",
     "tests/dynlinker-symtest",
     "tests/nettest",

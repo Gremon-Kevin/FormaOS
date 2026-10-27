@@ -248,6 +248,8 @@ pub fn signal_open_named(
     let Some(id) = signal_create_with_count(init) else {
         return Err(-12);
     };
+    // 名字持有一份引用，unlink 只释放这一份。
+    signal_addref(id);
     let mut names = SEM_NAMES.lock();
     if let Some(e) = names.iter().find(|e| e.name == name) {
         let existing = e.id;

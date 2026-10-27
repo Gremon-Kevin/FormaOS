@@ -513,6 +513,14 @@ pub struct Process {
     /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
     /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
     pub sig_info: [SigInfo; NSIG],
+    /// 每个信号的 `sa_flags`（目前只关心 SA_ONSTACK）。
+    pub sig_flags: [u32; NSIG],
+    /// 备用信号栈（sigaltstack）：sp / size / flags（SS_DISABLE）。
+    pub sig_altstack_sp: u64,
+    pub sig_altstack_size: u64,
+    pub sig_altstack_flags: u32,
+    /// 当前是否正在备用栈上执行 handler（sigreturn 清除）。
+    pub on_altstack: bool,
     /// `mmap(MAP_SHARED)` 得到的 shm 映射：(用户 VA, ShmRegion id)。
     /// `munmap` 靠它找到对应区域并释放映射引用（否则映射计数泄漏，
     /// 区域永远等不到释放）。
@@ -579,6 +587,11 @@ impl Process {
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
         sig_info: [SigInfo::user(); NSIG],
+        sig_flags: [0; NSIG],
+        sig_altstack_sp: 0,
+        sig_altstack_size: 0,
+        sig_altstack_flags: 2,
+        on_altstack: false,
         shm_maps: Vec::new(),
             cwd: ProcCwd::root(),
             esc: EscBuf::empty(),
@@ -738,6 +751,8 @@ pub enum CapObject {
     Socket(u32), // socket 子系统槽位(subsystem/socket)
     Signal(u32),
     ShmRegion(u32),
+    /// POSIX 消息队列对象（mq_open 返回的句柄）。
+    Mq(u32),
     Namespace(u32),
     /// Sandbox policy token (index into security::sandbox::TOKENS).
     Sandbox(u32),

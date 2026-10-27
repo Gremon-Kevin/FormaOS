@@ -163,6 +163,12 @@
     ],
     "aioprobe": [
       "aioprobe"
+    ],
+    "mqprobe": [
+      "mqprobe"
+    ],
+    "sigaltprobe": [
+      "sigaltprobe"
     ]
   }
 }

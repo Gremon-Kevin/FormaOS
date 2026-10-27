@@ -773,6 +773,8 @@
       "semprobe",
       "pselectprobe",
       "aioprobe",
+      "mqprobe",
+      "sigaltprobe",
       "cjkout",
       "netstd",
       "nettcp",

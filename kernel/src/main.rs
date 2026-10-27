@@ -139,6 +139,9 @@ pub mod ipc_fifo;
 pub mod ipc_shm;
 #[path = "ipc/signal.rs"]
 pub mod ipc_signal;
+/// POSIX 消息队列（mq_open/mq_send/mq_receive/mq_notify）。
+#[path = "ipc/mq.rs"]
+pub mod ipc_mq;
 
 // IPC sub-namespace lives in ipc/mod.rs. The direct compatibility
 // modules above stay public because existing syscall code uses those paths.

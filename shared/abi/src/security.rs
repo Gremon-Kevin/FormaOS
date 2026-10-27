@@ -37,6 +37,8 @@ pub const CAP_TYPE_SOCKET: u32 = 11;
 pub const CAP_TYPE_STDIN: u32 = 12;
 pub const CAP_TYPE_STDOUT: u32 = 13;
 pub const CAP_TYPE_STDERR: u32 = 14;
+/// POSIX 消息队列对象（mq_open 句柄）。
+pub const CAP_TYPE_MQ: u32 = 15;
 
 // cap_query output: { type: u32, rights: u32, reserved: u64 }
 pub const CAP_INFO_SIZE: usize = 16;

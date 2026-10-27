@@ -159,6 +159,7 @@ pub(super) fn cap_close(obj: &CapObject) {
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(*idx as usize),
         CapObject::Signal(id) => crate::ipc_signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(*id),
+        CapObject::Mq(id) => crate::ipc_mq::mq_close(*id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(*id),
         CapObject::Socket(idx) => crate::socket::socket_close(*idx),
         CapObject::Sandbox(id) => crate::security::sandbox::close(*id),

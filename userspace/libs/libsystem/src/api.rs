@@ -131,6 +131,40 @@ pub const SYS_signal_value: c_ulong = crate::abi::SYS_SIGNAL_VALUE as c_ulong;
 pub const SYS_sem_open: c_ulong = crate::abi::SYS_SEM_OPEN as c_ulong;
 pub const SYS_sem_unlink: c_ulong = crate::abi::SYS_SEM_UNLINK as c_ulong;
 pub const SYS_pselect: c_ulong = crate::abi::SYS_PSELECT as c_ulong;
+/// POSIX 消息队列。
+pub const SYS_mq_open: c_ulong = crate::abi::SYS_MQ_OPEN as c_ulong;
+pub const SYS_mq_send: c_ulong = crate::abi::SYS_MQ_SEND as c_ulong;
+pub const SYS_mq_recv: c_ulong = crate::abi::SYS_MQ_RECV as c_ulong;
+pub const SYS_mq_notify: c_ulong = crate::abi::SYS_MQ_NOTIFY as c_ulong;
+pub const SYS_mq_unlink: c_ulong = crate::abi::SYS_MQ_UNLINK as c_ulong;
+pub const SYS_mq_getattr: c_ulong = crate::abi::SYS_MQ_GETATTR as c_ulong;
+/// 带 flags 的 sigaction / 备用信号栈。
+pub const SYS_sigaction_ex: c_ulong = crate::abi::SYS_SIGACTION_EX as c_ulong;
+pub const SYS_sigaltstack: c_ulong = crate::abi::SYS_SIGALTSTACK as c_ulong;
+
+pub const SA_ONSTACK: c_int = 0x0800_0000;
+pub const SS_ONSTACK: c_int = 1;
+pub const SS_DISABLE: c_int = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct stack_t {
+    pub ss_sp: *mut c_void,
+    pub ss_flags: c_int,
+    pub ss_size: size_t,
+}
+
+pub type mqd_t = c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mq_attr {
+    pub mq_flags: c_long,
+    pub mq_maxmsg: c_long,
+    pub mq_msgsize: c_long,
+    pub mq_curmsgs: c_long,
+    pub __pad: [c_long; 4],
+}
 pub const SYS_getcwd: c_ulong = crate::abi::SYS_GETCWD as c_ulong;
 pub const SYS_chdir: c_ulong = crate::abi::SYS_CHDIR as c_ulong;
 pub const SYS_unlink: c_ulong = crate::abi::SYS_UNLINK as c_ulong;

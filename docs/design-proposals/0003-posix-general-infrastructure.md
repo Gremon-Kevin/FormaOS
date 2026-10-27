@@ -156,18 +156,26 @@ WP8 ──→ WP4 命名信号量（shm 支撑）
 | WP | 状态 | 证据 |
 |---|---|---|
 | WP1 截止唤醒 | **已落地** | `timedwaitprobe` ALL GREEN（7 项）；`enosys` PASS |
-| WP2 siginfo/sigqueue/sigevent | **核心已落地**（缺 `sigaltstack`/`SA_ONSTACK`） | `sigqueueprobe` ALL GREEN（9 项） |
+| WP2 siginfo/sigqueue/sigevent | **已落地**（含 `sigaltstack`/`SA_ONSTACK`） | `sigqueueprobe`（9 项）、`sigaltprobe` |
 | WP3 timer_create | **SIGEV_SIGNAL 已带值**（仍每定时器一线程；`SIGEV_THREAD` 未做） | `sigqueueprobe` 的 `si_code == SI_TIMER` + `si_value` |
-| WP4 sem | 已有 `sem_init/wait/trywait/post/destroy`（`pshared` 仍 ENOSYS）；缺 `sem_timedwait/getvalue/open` | — |
-| WP5 mq | 未开始 | — |
-| WP6 pselect | 未开始 | — |
-| WP7 AIO | 未开始 | — |
+| WP4 sem | **已落地**（`sem_timedwait/getvalue/open/close/unlink` 补齐；`pshared` 仍 ENOSYS） | `semprobe` ALL GREEN（14 项） |
+| WP5 mq | **已落地** | `mqprobe` ALL GREEN（12 项：优先级/容量/超时/唤醒/notify/unlink） |
+| WP6 pselect | **已落地**（内核原子掩码，删掉了旧的用户态非原子实现） | `pselectprobe` ALL GREEN（7 项） |
+| WP7 AIO | **已落地**（纯用户态线程池 + `sigevent` 完成投递） | `aioprobe` ALL GREEN（11 项） |
 | WP8 shm_open | **已落地** | `shmopenprobe` ALL GREEN（13 项：含 fork 后真共享、unlink-open） |
 | WP9 mlock/RLIMIT | **已落地** | `mlockprobe` ALL GREEN（14 项：含限额 `ENOMEM` 强制） |
 
 新增 syscall（Forma 私有段）：`SYS_SIGQUEUE=693`、`SYS_SIGEVENT=694`、
 `SYS_SHM_OPEN=648`、`SYS_SHM_UNLINK=649`、`SYS_MLOCK=650`、`SYS_MUNLOCK=651`、
-`SYS_MLOCKALL=652`、`SYS_MUNLOCKALL=653`。
+`SYS_MLOCKALL=652`、`SYS_MUNLOCKALL=653`、`SYS_SIGNAL_WAIT_TO=654`、
+`SYS_SIGNAL_VALUE=655`、`SYS_MQ_OPEN=679`、`SYS_MQ_SEND=680`、`SYS_MQ_RECV=681`、
+`SYS_MQ_NOTIFY=682`、`SYS_MQ_UNLINK=683`、`SYS_MQ_GETATTR=684`、
+`SYS_SIGACTION_EX=685`、`SYS_SIGALTSTACK=686`、`SYS_SEM_OPEN=695`、
+`SYS_SEM_UNLINK=696`、`SYS_PSELECT=697`。
+
+> 教训（已修）：新号段先查 `abi` 全表——`656/657/658` 早已被
+> `STAT_META/FSTAT_META/GETPROCS` 占用，撞号会让 dispatch 命中**先出现**的分支，
+> 表现为"新 syscall 静默走错实现"（`sem_open` 首次失败即此因）。
 
 WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），并且
 `munmap` 会按 VA 找到区域释放映射引用；`fstat`/`ftruncate` 也认 shm fd。
@@ -176,3 +184,27 @@ WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），�
 实测发现（需在 WP1.1 修）：**超时唤醒仍是 10ms tick 量化**——1ms 超时实测 ~10ms，
 30ms 超时实测 ~61ms，20ms 定时器实测 ~69ms。功能正确、精度未达标，`arm_timer_deadline_ns`
 这条 one-shot 路径没有真正摆脱 tick 驱动。
+
+### 11.1 本批验收汇总（全部 QEMU 实跑）
+
+| 探针 | 断言数 | 结果 |
+|---|---:|---|
+| `timedwaitprobe` | 7 | ALL GREEN |
+| `sigqueueprobe` | 9 | ALL GREEN |
+| `semprobe` | 14 | ALL GREEN |
+| `mqprobe` | 12 | ALL GREEN |
+| `pselectprobe` | 7 | ALL GREEN |
+| `aioprobe` | 11 | ALL GREEN |
+| `shmopenprobe` | 13 | ALL GREEN |
+| `mlockprobe` | 14 | ALL GREEN |
+| `sigaltprobe` | 8 | ALL GREEN |
+
+### 11.2 已知遗留（明确非目标，不是遗漏）
+
+- `timer_create` 仍是「每定时器一个辅助线程 + timerfd」；`SIGEV_THREAD` 未实现。
+- `sem_init(pshared=1)` 仍 `ENOSYS`（需要跨进程共享存储协议；命名信号量已可用）。
+- `mq_notify` 只支持 `SIGEV_SIGNAL`；注册语义是「空→非空」一次性。
+- `mq_send` 满队列返回 `EAGAIN` 而非阻塞（POSIX 允许，但非默认体验）。
+- `mlock` 以 VMA 为粒度置位（非页粒度），记账对同一 VMA 的多次部分锁定是近似值。
+- `pselect` 的超时走 `select` 的轮询路径（相对超时，精度 = tick）。
+- `aio_*` 无线程池上限，也不支持 `lio_listio`。

@@ -62,6 +62,33 @@ extern "C" {
         timeout: *const timespec,
         sigmask: *const sigset_t,
     ) -> c_int;
+
+    // POSIX 消息队列（记录 + 优先级，容量受 attr 限制）。
+    pub fn mq_open(
+        name: *const c_char,
+        oflag: c_int,
+        mode: mode_t,
+        maxmsg: c_uint,
+        msgsize: c_uint,
+    ) -> mqd_t;
+    pub fn mq_send(mqdes: mqd_t, msg_ptr: *const c_char, msg_len: size_t, msg_prio: c_uint) -> c_int;
+    pub fn mq_receive(
+        mqdes: mqd_t,
+        msg_ptr: *mut c_char,
+        msg_len: size_t,
+        msg_prio: *mut c_uint,
+    ) -> ssize_t;
+    pub fn mq_timedreceive(
+        mqdes: mqd_t,
+        msg_ptr: *mut c_char,
+        msg_len: size_t,
+        msg_prio: *mut c_uint,
+        abstime: *const timespec,
+    ) -> ssize_t;
+    pub fn mq_notify(mqdes: mqd_t, sevp: *const sigevent) -> c_int;
+    pub fn mq_unlink(name: *const c_char) -> c_int;
+    pub fn mq_getattr(mqdes: mqd_t, attr: *mut mq_attr) -> c_int;
+
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn getpid() -> pid_t;

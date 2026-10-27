@@ -501,6 +501,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "netstack"
 version = "0.1.0"
 dependencies = [
@@ -720,6 +727,13 @@ dependencies = [
 
 [[package]]
 name = "shmstress"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "sigaltprobe"
 version = "0.1.0"
 dependencies = [
  "libc",

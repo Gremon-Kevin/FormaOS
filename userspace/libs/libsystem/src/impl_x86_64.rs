@@ -702,7 +702,9 @@ pub extern "C" fn sigaction(signum: c_int, act: *const sigaction, oldact: *mut s
     let handler = unsafe { (*act).sa_sigaction as u64 };
     let restorer = ensure_sigrestorer();
     if restorer < 0 { return posix_error(-restorer); }
-    let ret = unsafe { syscall2(SYS_sigaction, signum as u64, handler) };
+    // 带 flags 的入口：SA_ONSTACK 等由内核记录（旧入口保留兼容）。
+    let flags = unsafe { (*act).sa_flags } as u64;
+    let ret = unsafe { syscall3(SYS_sigaction_ex, signum as u64, handler, flags) };
     if kernel_is_error(ret) {
         return posix_error((-ret) as c_int);
     }
@@ -3314,6 +3316,180 @@ pub extern "C" fn aio_suspend(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX 消息队列
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn mq_open(
+    name: *const c_char,
+    oflag: c_int,
+    mode: mode_t,
+    maxmsg: c_uint,
+    msgsize: c_uint,
+) -> mqd_t {
+    if name.is_null() {
+        posix_error(EINVAL);
+        return -1;
+    }
+    let ret = unsafe {
+        syscall5(
+            SYS_mq_open,
+            name as u64,
+            oflag as u64,
+            mode as u64,
+            maxmsg as u64,
+            msgsize as u64,
+        )
+    };
+    if ret < 0 {
+        posix_error((-ret) as c_int);
+        return -1;
+    }
+    ret as mqd_t
+}
+
+#[no_mangle]
+pub extern "C" fn mq_send(
+    mqdes: mqd_t,
+    msg_ptr: *const c_char,
+    msg_len: size_t,
+    msg_prio: c_uint,
+) -> c_int {
+    if msg_ptr.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe {
+        syscall4(
+            SYS_mq_send,
+            mqdes as u64,
+            msg_ptr as u64,
+            msg_len as u64,
+            msg_prio as u64,
+        )
+    }) as c_int
+}
+
+fn mq_timedreceive_impl(
+    mqdes: mqd_t,
+    msg_ptr: *mut c_char,
+    msg_len: size_t,
+    msg_prio: *mut c_uint,
+    abstime: *const timespec,
+) -> ssize_t {
+    if msg_ptr.is_null() {
+        return posix_error(EINVAL) as ssize_t;
+    }
+    let deadline = if abstime.is_null() {
+        0
+    } else {
+        // REALTIME 绝对时刻 → 单调绝对纳秒。
+        let t = unsafe { *abstime };
+        let mut now_rt: timespec = unsafe { core::mem::zeroed() };
+        let mut now_mono: timespec = unsafe { core::mem::zeroed() };
+        unsafe {
+            clock_gettime(CLOCK_REALTIME, &mut now_rt);
+            clock_gettime(CLOCK_MONOTONIC, &mut now_mono);
+        }
+        let rt_ns = now_rt.tv_sec as i128 * 1_000_000_000 + now_rt.tv_nsec as i128;
+        let mono_ns = now_mono.tv_sec as i128 * 1_000_000_000 + now_mono.tv_nsec as i128;
+        let dl_ns = t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128;
+        let target = mono_ns + (dl_ns - rt_ns);
+        if target < 0 { 0 } else { target as u64 }
+    };
+    let ret = unsafe {
+        syscall5(
+            SYS_mq_recv,
+            mqdes as u64,
+            msg_ptr as u64,
+            msg_len as u64,
+            msg_prio as u64,
+            deadline,
+        )
+    };
+    if ret < 0 {
+        posix_error_ssize((-ret) as c_int)
+    } else {
+        ret as ssize_t
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mq_receive(
+    mqdes: mqd_t,
+    msg_ptr: *mut c_char,
+    msg_len: size_t,
+    msg_prio: *mut c_uint,
+) -> ssize_t {
+    mq_timedreceive_impl(mqdes, msg_ptr, msg_len, msg_prio, core::ptr::null())
+}
+
+#[no_mangle]
+pub extern "C" fn mq_timedreceive(
+    mqdes: mqd_t,
+    msg_ptr: *mut c_char,
+    msg_len: size_t,
+    msg_prio: *mut c_uint,
+    abstime: *const timespec,
+) -> ssize_t {
+    mq_timedreceive_impl(mqdes, msg_ptr, msg_len, msg_prio, abstime)
+}
+
+#[no_mangle]
+pub extern "C" fn mq_notify(mqdes: mqd_t, sevp: *const sigevent) -> c_int {
+    let (signo, value, enable) = if sevp.is_null() {
+        (0u32, 0u64, 0u32)
+    } else {
+        let ev = unsafe { &*sevp };
+        if ev.sigev_notify == SIGEV_NONE {
+            (0u32, 0u64, 0u32)
+        } else {
+            let v = unsafe { ev.sigev_value.sival_ptr as u64 };
+            (ev.sigev_signo as u32, v, 1u32)
+        }
+    };
+    errno_wrap(unsafe {
+        syscall4(SYS_mq_notify, mqdes as u64, signo as u64, value, enable as u64)
+    }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn mq_unlink(name: *const c_char) -> c_int {
+    if name.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall1(SYS_mq_unlink, name as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn mq_getattr(mqdes: mqd_t, attr: *mut mq_attr) -> c_int {
+    if attr.is_null() {
+        return posix_error(EINVAL);
+    }
+    let mut raw = [0u8; 16];
+    let r = unsafe { syscall2(SYS_mq_getattr, mqdes as u64, raw.as_mut_ptr() as u64) };
+    if r < 0 {
+        return posix_error((-r) as c_int);
+    }
+    let maxmsg = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as c_long;
+    let msgsize = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as c_long;
+    let cur = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as c_long;
+    unsafe {
+        (*attr).mq_flags = 0;
+        (*attr).mq_maxmsg = maxmsg;
+        (*attr).mq_msgsize = msgsize;
+        (*attr).mq_curmsgs = cur;
+        (*attr).__pad = [0; 4];
+    }
+    0
+}
+
+/// `sigaltstack`：备用信号栈（配合 SA_ONSTACK，栈溢出时仍能执行 handler）。
+#[no_mangle]
+pub extern "C" fn sigaltstack(ss: *const stack_t, old: *mut stack_t) -> c_int {
+    errno_wrap(unsafe { syscall2(SYS_sigaltstack, ss as u64, old as u64) }) as c_int
 }
 
 /// `pselect`：原子信号掩码 + 就绪等待（内核实现，不是两段拼接）。

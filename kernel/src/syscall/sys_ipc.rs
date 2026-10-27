@@ -851,6 +851,256 @@ pub(super) fn sys_shm_unlink(name_ptr: u64) -> i32 {
 }
 
 // -----------------------------------------------------------------------
+// 679-684 — POSIX 消息队列
+// -----------------------------------------------------------------------
+fn mq_of(slot: usize, fd: u32, want: u32) -> Result<u32, i32> {
+    let entry = cap_entry(slot, fd as usize);
+    let id = match entry.object {
+        CapObject::Mq(id) => id,
+        _ => return Err(EBADF),
+    };
+    if entry.rights & want == 0 {
+        return Err(EPERM);
+    }
+    Ok(id)
+}
+
+/// 679 — mq_open(name, flags, mode, maxmsg, msgsize) → cap fd
+pub(super) fn sys_mq_open(
+    name_ptr: u64,
+    flags: u32,
+    mode: u32,
+    maxmsg: u32,
+    msgsize: u32,
+) -> i32 {
+    let mut name = [0u8; crate::ipc_mq::MQ_NAME_MAX];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    let mq_id = match crate::ipc_mq::mq_open_named(
+        &name[..n],
+        flags,
+        mode as u16,
+        cred.euid,
+        cred.egid as u32,
+        maxmsg,
+        msgsize,
+    ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let Some(slot) = current_proc_slot() else {
+        crate::ipc_mq::mq_close(mq_id);
+        return ESRCH;
+    };
+    let cap = match alloc_cap(slot) {
+        Some(c) => c,
+        None => {
+            crate::ipc_mq::mq_close(mq_id);
+            return ENOMEM;
+        }
+    };
+    set_cap_entry(slot, cap, CapEntry {
+        object: CapObject::Mq(mq_id),
+        rights: CAP_READ | CAP_WRITE | CAP_DUP | CAP_TRANSFER,
+    });
+    cap as i32
+}
+
+/// 680 — mq_send(fd, buf, len, prio)
+pub(super) fn sys_mq_send(fd: u32, buf_ptr: u64, len: u32, prio: u32) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let mq_id = match mq_of(slot, fd, CAP_WRITE) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if len == 0 || len > crate::ipc_mq::MQ_MSGSIZE_LIMIT || check_user_ptr(buf_ptr, len as u64).is_err() {
+        return EINVAL;
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    if copy_from_user(buf_ptr, &mut buf).is_err() {
+        return EFAULT;
+    }
+    let queued = match crate::ipc_mq::mq_send(mq_id, prio, &buf) {
+        Ok(()) => true,
+        Err(e) => return e,
+    };
+    if queued {
+        // 通知 + 唤醒阻塞的接收者。
+        if let Some(n) = crate::ipc_mq::mq_take_notify(mq_id) {
+            crate::syscall::sys_signal::post_event(n.pid, n.signo, n.value, process::SI_MESGQ);
+        }
+        wake_mq_waiters(mq_id);
+    }
+    0
+}
+
+/// 681 — mq_recv(fd, buf, buflen, prio_out, deadline_ns)
+pub(super) fn sys_mq_recv(
+    fd: u32,
+    buf_ptr: u64,
+    buflen: u32,
+    prio_ptr: u64,
+    deadline_ns: u64,
+) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let mq_id = match mq_of(slot, fd, CAP_READ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if buflen == 0 || buflen > crate::ipc_mq::MQ_MSGSIZE_LIMIT {
+        return EINVAL;
+    }
+    if check_user_ptr(buf_ptr, buflen as u64).is_err() {
+        return EFAULT;
+    }
+    if prio_ptr != 0 && check_user_ptr(prio_ptr, 4).is_err() {
+        return EFAULT;
+    }
+    let pid = sched::current_pid();
+    let tid = sched::current_tid();
+    let stored = thread_wait_deadline(pid, tid);
+    let deadline = if stored != 0 { stored } else { deadline_ns };
+    if deadline != 0 && crate::time::now_ns() >= deadline {
+        ipc_wait_clear(pid, tid);
+        return super::ETIMEDOUT;
+    }
+    let mut buf = alloc::vec![0u8; buflen as usize];
+    match crate::ipc_mq::mq_recv(mq_id, &mut buf) {
+        Ok((n, prio)) => {
+            ipc_wait_clear(pid, tid);
+            if copy_to_user(buf_ptr, &buf[..n]).is_err() {
+                return EFAULT;
+            }
+            if prio_ptr != 0 && copy_to_user(prio_ptr, &prio.to_le_bytes()).is_err() {
+                return EFAULT;
+            }
+            return n as i32;
+        }
+        Err(e) if e != EAGAIN => return e,
+        Err(_) => {}
+    }
+    let arm = deadline != 0 && stored == 0;
+    {
+        let mut procs = process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                t.ipc_wait_kind = 5;
+                t.ipc_wait_id = mq_id;
+                t.ipc_block_tick = crate::time::ticks();
+                t.ipc_wait_deadline_ns = deadline;
+                t.state = process::ThreadState::Blocked;
+                if arm {
+                    t.sleep_until = deadline;
+                    crate::timer::cancel_for(pid, tid);
+                    crate::timer::add(deadline, pid, tid);
+                }
+            }
+        }
+    }
+    if arm {
+        crate::sched::arm_timer_deadline_ns(deadline);
+    }
+    block_and_restart_syscall()
+}
+
+/// 682 — mq_notify(fd, signo, value, enable)
+pub(super) fn sys_mq_notify(fd: u32, signo: u32, value: u64, enable: u32) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let mq_id = match mq_of(slot, fd, CAP_READ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    let notify = if enable != 0 {
+        if signo == 0 || signo >= process::NSIG as u32 {
+            return EINVAL;
+        }
+        Some(crate::ipc_mq::MqNotify {
+            pid: crate::sched::current_pid(),
+            signo,
+            value,
+        })
+    } else {
+        None
+    };
+    match crate::ipc_mq::mq_set_notify(mq_id, notify) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// 683 — mq_unlink(name)
+pub(super) fn sys_mq_unlink(name_ptr: u64) -> i32 {
+    let mut name = [0u8; crate::ipc_mq::MQ_NAME_MAX];
+    let n = match copy_user_str(name_ptr, &mut name) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let cred = crate::security::current();
+    crate::ipc_mq::mq_unlink_named(&name[..n], cred.euid, cred.egid as u32)
+}
+
+/// 684 — mq_getattr(fd, out) → [maxmsg, msgsize, curmsgs, 0]
+pub(super) fn sys_mq_getattr(fd: u32, out_ptr: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let mq_id = match mq_of(slot, fd, CAP_READ) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if check_user_ptr(out_ptr, 16).is_err() {
+        return EFAULT;
+    }
+    let (maxmsg, msgsize, cur) = match crate::ipc_mq::mq_getattr(mq_id) {
+        Some(v) => v,
+        None => return EBADF,
+    };
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&maxmsg.to_le_bytes());
+    out[4..8].copy_from_slice(&msgsize.to_le_bytes());
+    out[8..12].copy_from_slice(&cur.to_le_bytes());
+    if copy_to_user(out_ptr, &out).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+fn thread_wait_deadline(pid: u32, tid: u32) -> u64 {
+    let procs = process::table_locked();
+    procs
+        .iter()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+        .map(|t| t.ipc_wait_deadline_ns)
+        .unwrap_or(0)
+}
+
+fn wake_mq_waiters(mq_id: u32) {
+    let me = crate::percpu::cpu_id();
+    let mut wake: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+    {
+        let mut procs = process::table_locked();
+        for p in procs.iter_mut() {
+            for t in p.threads.iter_mut() {
+                if t.state == process::ThreadState::Blocked
+                    && t.ipc_wait_kind == 5
+                    && t.ipc_wait_id == mq_id
+                {
+                    t.ipc_wait_kind = 0;
+                    t.ipc_wait_id = 0;
+                    t.state = process::ThreadState::Runnable;
+                    let prio = t.priority.saturating_add(t.prio_boost);
+                    crate::sched::rq_enqueue_on(t.last_cpu as u32, p.pid, t.tid, prio, t.vruntime);
+                    wake.push((p.pid, t.tid));
+                }
+            }
+        }
+    }
+    let _ = (me, wake);
+}
+
+// -----------------------------------------------------------------------
 // 654 — signal_wait_to(cap_fd, deadline_ns)：带截止的等待
 // -----------------------------------------------------------------------
 /// `sem_timedwait` 的内核侧：一次阻塞到绝对截止（单调纳秒），到点返回
@@ -1207,6 +1457,7 @@ pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
         CapObject::PortRecv(_) => 2,
         CapObject::Signal(_) => 3,
         CapObject::ShmRegion(_) => 4,
+        CapObject::Mq(_) => 5,
         CapObject::Namespace(_) => 5,
         CapObject::Sandbox(_) => 6,
         CapObject::File(_) => abi::security::CAP_TYPE_FILE as i32,
