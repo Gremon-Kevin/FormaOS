@@ -165,7 +165,33 @@ pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    vfs::truncate_fd(vfd, len).map_or_else(map_vfs_errno, |_| 0)
+    let r = vfs::truncate_fd(vfd, len);
+    if r.is_ok() {
+        let mut pbuf = [0u8; vfs::MAX_PATH];
+        if let Ok(n) = vfs::fd_path(vfd, &mut pbuf) {
+            if let Ok(name) = core::str::from_utf8(&pbuf[..n]) {
+                drop_setid_on_write(name);
+            }
+        }
+    }
+    r.map_or_else(map_vfs_errno, |_| 0)
+}
+
+/// 非 root 截断一个 set-id 文件时清掉 setuid/setgid 位。
+///
+/// POSIX 不强制（Linux 语义），但这堵住了"改内容后仍保留提权位"的经典提权路径。
+/// 只在 truncate/带 O_TRUNC 的 open 上做：普通 write 每次都 stat 代价太高，
+/// 而"先截断再写"已经覆盖了绝大多数真实替换流程。
+fn drop_setid_on_write(path: &str) {
+    let cred = crate::security::current();
+    if cred.is_root() {
+        return;
+    }
+    if let Ok(st) = vfs::stat(path) {
+        if st.mode & 0o6000 != 0 {
+            let _ = vfs::chmod(path, st.mode & !0o6000);
+        }
+    }
 }
 
 // ---- 存储宗卷管理(P1:/Volumes 自动挂载体系,root 权限) ----

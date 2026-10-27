@@ -525,6 +525,9 @@ pub struct Process {
     /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
     /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
     pub sig_info: [SigInfo; NSIG],
+    /// POSIX mlock 的页粒度锁定区间（用户 VA，页对齐）。`mlockall` 仍用
+    /// VMA_PINNED 整段标记；两者在 swap 路径上叠加生效。
+    pub locked: Vec<(u64, u64)>,
     /// 每个信号的 `sa_flags`（目前只关心 SA_ONSTACK）。
     pub sig_flags: [u32; NSIG],
     /// 备用信号栈（sigaltstack）：sp / size / flags（SS_DISABLE）。
@@ -599,6 +602,7 @@ impl Process {
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
         sig_info: [SigInfo::user(); NSIG],
+        locked: Vec::new(),
         sig_flags: [0; NSIG],
         sig_altstack_sp: 0,
         sig_altstack_size: 0,

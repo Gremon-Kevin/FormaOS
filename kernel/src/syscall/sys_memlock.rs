@@ -5,6 +5,7 @@
 //! `RLIMIT_MEMLOCK` 是唯一配额点：超出返回 `ENOMEM`（POSIX 行为）。
 
 use super::{current_proc_slot, EINVAL, ENOMEM, ESRCH};
+use alloc::vec::Vec;
 use crate::process;
 use crate::vmm;
 use abi::resource as rl;
@@ -29,21 +30,16 @@ fn page_range(addr: u64, len: u64) -> Result<(u64, u64), i32> {
 }
 
 fn pinned_bytes(p: &process::Process) -> u64 {
-    p.vmas
-        .iter()
-        .filter(|v| v.prot & vmm::VMA_PINNED != 0)
-        .map(|v| v.end - v.base)
-        .sum()
+    p.locked.iter().map(|&(s, e)| e - s).sum()
 }
 
 /// 覆盖区间里已经 pinned 的部分（避免重复计费）。
 fn already_pinned(p: &process::Process, start: u64, end: u64) -> u64 {
-    p.vmas
+    p.locked
         .iter()
-        .filter(|v| v.prot & vmm::VMA_PINNED != 0)
-        .map(|v| {
-            let s = v.base.max(start);
-            let e = v.end.min(end);
+        .map(|&(s, e)| {
+            let s = s.max(start);
+            let e = e.min(end);
             if e > s { e - s } else { 0 }
         })
         .sum()
@@ -63,19 +59,33 @@ pub(super) fn sys_mlock(addr: u64, len: u64) -> i32 {
     if limit != rl::RLIM_INFINITY && pinned_bytes(p) + want > limit {
         return ENOMEM;
     }
-    let mut hit = false;
-    for v in p.vmas.iter_mut() {
-        if v.base < end && start < v.end {
-            v.prot |= vmm::VMA_PINNED;
-            hit = true;
+    // 页粒度：区间内必须确有映射，否则明确报 ENOMEM（避免"锁住了空操作"）。
+    let mapped = p.vmas.iter().any(|v| v.base < end && start < v.end);
+    if !mapped {
+        return ENOMEM;
+    }
+    // 记录到进程的锁定区间（swap_out_pass 按页检查），并合并重叠段。
+    if p.locked.try_reserve(1).is_err() {
+        return ENOMEM;
+    }
+    p.locked.push((start, end));
+    p.locked.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(s, e) in p.locked.iter() {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => {
+                if e > last.1 {
+                    last.1 = e;
+                }
+            }
+            _ => merged.push((s, e)),
         }
     }
-    // 区间内没有任何映射（或只有 guard）：POSIX 允许，但这里明确报 ENOMEM，
-    // 避免调用方以为"锁住了"其实是空操作。
-    if hit { 0 } else { ENOMEM }
+    p.locked = merged;
+    0
 }
 
-/// 651 — munlock(addr, len)：解除区间锁定。
+/// 651 — munlock(addr, len)：解除区间锁定（页粒度，支持部分解除）。
 pub(super) fn sys_munlock(addr: u64, len: u64) -> i32 {
     let (start, end) = match page_range(addr, len) {
         Ok(v) => v,
@@ -83,11 +93,22 @@ pub(super) fn sys_munlock(addr: u64, len: u64) -> i32 {
     };
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
-    for v in procs[slot].vmas.iter_mut() {
-        if v.base < end && start < v.end {
-            v.prot &= !vmm::VMA_PINNED;
+    let p = &mut procs[slot];
+    let mut keep: Vec<(u64, u64)> = Vec::new();
+    for &(s, e) in p.locked.iter() {
+        if e <= start || end <= s {
+            keep.push((s, e));
+            continue;
+        }
+        // 与解除区间相交：保留左右残留。
+        if s < start {
+            keep.push((s, start));
+        }
+        if end < e {
+            keep.push((end, e));
         }
     }
+    p.locked = keep;
     0
 }
 
@@ -121,6 +142,7 @@ pub(super) fn sys_munlockall() -> i32 {
     let mut procs = process::table_locked();
     let p = &mut procs[slot];
     p.mlock_future = false;
+    p.locked.clear();
     for v in p.vmas.iter_mut() {
         v.prot &= !vmm::VMA_PINNED;
     }

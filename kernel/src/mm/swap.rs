@@ -130,6 +130,14 @@ pub fn swap_out_pass(procs: &mut [Process]) -> usize {
                 if freed >= PASS_LIMIT {
                     break 'outer;
                 }
+                // POSIX mlock 的**页粒度**：命中 locked 区间的页不换出
+                // （VMA_PINNED 只覆盖 mlockall 的整段）。
+                if !proc.locked.is_empty()
+                    && proc.locked.iter().any(|&(s, e)| page >= s && page < e)
+                {
+                    page += PAGE_SIZE as u64;
+                    continue;
+                }
                 unsafe {
                 // 压缩页内容到换出缓冲。
                     if POOL_FRAMES >= POOL_MAX_FRAMES {
