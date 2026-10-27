@@ -184,7 +184,7 @@ impl FpuState {
 }
 
 /// Per-process 褰撳墠宸ヤ綔鐩綍锛圲TF-8 缁濆璺緞锛屼互 "/" 寮€澶达級銆?
-pub const PROC_CWD_LEN: usize = 128;
+pub const PROC_CWD_LEN: usize = 512;
 
 #[derive(Clone, Copy)]
 pub struct ProcCwd {

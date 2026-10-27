@@ -13,7 +13,7 @@ pub const SEEK_SET: u8 = 0;
 pub const SEEK_CUR: u8 = 1;
 pub const SEEK_END: u8 = 2;
 
-pub const MAX_PATH: usize = 128;
+pub const MAX_PATH: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Errno {

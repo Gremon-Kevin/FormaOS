@@ -1641,7 +1641,7 @@ fn flock_range(
 }
 
 fn fd_file_key(vfd: usize) -> Option<vfs::FileKey> {
-    let mut pbuf = [0u8; 128];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     let n = vfs::fd_path(vfd, &mut pbuf).ok()?;
     Some(vfs::file_key(vfs::fd_node_id(vfd), &pbuf[..n]))
 }

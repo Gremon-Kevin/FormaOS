@@ -1151,7 +1151,7 @@ pub(super) fn sys_setenv(key_ptr: u64, val_ptr: u64) -> i32 {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let mut vbuf = [0u8; 128];
+    let mut vbuf = [0u8; crate::vfs::MAX_PATH];
     let vlen = match copy_user_str(val_ptr, &mut vbuf) {
         Ok(n) => n,
         Err(e) => return e,

@@ -1256,7 +1256,7 @@ pub const fn WIFCONTINUED(status: c_int) -> bool { false }
 // -- dirent constants --
 
 pub const NAME_MAX: c_int = 255;
-pub const PATH_MAX: c_int = 4096;
+pub const PATH_MAX: c_int = 512; // 与内核 vfs::MAX_PATH 一致（不再宣称 4096）
 
 // -- Type definitions --
 
