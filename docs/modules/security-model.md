@@ -1,0 +1,149 @@
+# 安全模型（v1）
+
+状态：2026-10-26 落地。本文是 `kernel/src/security.rs`、`kernel/src/security/sandbox.rs`、
+`kernel/src/syscall/sys_security.rs` 的权威说明。修改安全语义前先读本文。
+
+## 1. 分层
+
+```
+身份/DAC        Credentials (ruid/euid/suid + rgid/egid/sgid + groups)
+                vfs::check_access → security::allows
+能力            Process.caps: Vec<CapEntry>（fd = cap 索引）
+                CapEntry { object, rights }
+沙箱            Process.sandbox: SandboxPolicy（单调收紧）
+                Process.privilege_locked: bool
+审计            audit.rs 环形缓冲（按 AUDIT_* 过滤）
+随机            security/entropy.rs ChaCha20（SYS_GETRANDOM）
+硬件加固        CR4.SMEP（已启用）；SMAP/KPTI 暂未启用
+```
+
+安全决策的单一口径：
+
+- **文件持久对象**：Unix DAC（`security::allows`），root 绕过；`/System` 另有
+  `system_write` 维护位。
+- **fd/设备/IPC 对象**：`CapEntry.rights`。打开/创建时授予，`cap_restrict`
+  只能删除，不能增加。
+- **进程级限制**：`SandboxPolicy` 与 `privilege_locked`，fork/exec 继承，不可撤销。
+
+## 2. 能力权限
+
+`shared/abi/src/security.rs` 定义：
+
+| 位 | 含义 |
+|---|---|
+| `CAP_READ` | 读/接收数据 |
+| `CAP_WRITE` | 写/发送数据、修改对象状态 |
+| `CAP_MAP` | 映射共享内存 |
+| `CAP_TRANSFER` | 可复制到其他进程（port cap / cap_grant） |
+| `CAP_DUP` | 本进程内 dup/fork 复制 |
+| `CAP_NONBLOCK` | fd 标志（非权限） |
+| `CAP_CLOEXEC` | fd 标志（非权限） |
+
+授予规则：
+
+- `open/openat`：按 `O_RDONLY/O_WRONLY/O_RDWR` 派生 READ/WRITE；
+  始终授予 `DUP|TRANSFER`。
+- `pipe`：读端 `READ|DUP`，写端 `WRITE|DUP`。
+- `port_create`/`signal_create`/`shm_create`/`ns_create`：创建者获得对应
+  读写/映射/传输/复制位。
+- `socket`/`pty`/`timerfd`：创建者获得 READ|WRITE（timerfd 另加 DUP）。
+
+强制点：
+
+| 操作 | 需要的权限 |
+|---|---|
+| `read()`（File/Pty/Socket/PortRecv/TimerFd/Stdin） | `CAP_READ` |
+| `write()`（File/Pty/Socket/PortSend/Stdout/Stderr） | `CAP_WRITE` |
+| `send/recv`（socket） | `CAP_WRITE`/`CAP_READ` |
+| `mmap` 文件映射 | `CAP_READ`/`CAP_WRITE`（按 prot） |
+| `shm_map` | `CAP_MAP` |
+| `port_send`/`port_recv` | `CAP_WRITE`/`CAP_READ` |
+| `signal_post`/`signal_wait` | `CAP_WRITE`/`CAP_READ` |
+| `ns_register`/`ns_lookup` | `CAP_WRITE`/`CAP_READ` |
+| `timerfd_settime` | `CAP_WRITE` |
+| `dup`/`dup2`/`F_DUPFD` | `CAP_DUP` |
+| `ftruncate` | `CAP_WRITE` |
+
+缺失权限时，文件/管道/socket 返回 `EACCES`，IPC 对象返回 `EPERM`。
+
+## 3. 能力管理 syscall
+
+| 号 | 调用 | 语义 |
+|---|---|---|
+| 855 | `cap_query(fd, out)` | 写 16B `{type:u32, rights:u32, reserved:u64}` |
+| 851 | `cap_restrict(fd, mask)` | 只保留 `mask` 中的权限；CLOEXEC/NONBLOCK 保留 |
+| 854/852 | `cap_transfer/cap_grant(fd, pid, out_fd)` | 向目标进程安装副本；需 `CAP_TRANSFER`；非 root 仅同 euid；目标 privilege_locked 拒绝 |
+| 853 | `cap_revoke(fd)` | 关闭本进程内所有指向同一对象的 cap（跨进程撤销未实现） |
+
+类型码（`CAP_TYPE_*`）：0 none、1 PortSend、2 PortRecv、3 Signal、4 Shm、
+5 Namespace、6 Sandbox、7 File、8 PtyMaster、9 PtySlave、10 TimerFd、
+11 Socket、12 Stdin、13 Stdout、14 Stderr。
+
+## 4. 沙箱
+
+`SandboxPolicy { flags, max_fds, applied }`；`sandbox_create` 返回 token fd，
+`sandbox_enter` 应用到调用进程。`tighten()` 只允许 OR flags / 取更小 max_fds。
+
+| flag | 强制点 |
+|---|---|
+| `SB_PRIVILEGE_LOCKED` | setuid/setgid/setgroups、system_write、ptrace、cap_grant、exec 的 SUID/SGID |
+| `SB_READONLY_FS` | 所有 FS 变更 syscall、`open/openat` 的写/创建/截断、snapshot/blk_flush |
+| `SB_NO_EXEC` | `execve`、`mmap/mprotect` 的 PROT_EXEC、RTLD 映射/进入 |
+| `SB_NO_NET` | socket/connect/bind/listen/accept/send/recv/... |
+| `SB_NO_DEV` | 打开 `/dev`、`/sys`；openat 的 dirfd 位于 `/dev`/`/sys` |
+| `SB_NO_RAWIO` | pty/fb/console/udrv/devmgr/vol/mkfs 等设备与原始 I/O |
+| `max_fds` | `alloc_fd`/`alloc_cap` 的额外 fd 上限（不计 stdio 0/1/2） |
+
+策略继承：`fork` 复制 `Process.sandbox` 与 `privilege_locked`；`exec` 保留。
+策略不可撤销；`sandbox_query_policy(-1, out)` 查询当前进程。
+
+## 5. 凭据与 privilege_locked
+
+- `privilege_drop(flags)`：不可逆。euid/egid/suid/sgid ← ruid/rgid，
+  `system_write=false`，`privilege_locked=true`；`PRIV_DROP_GROUPS` 清补充组。
+- `cred_get(out)`：112B 快照（三组 id、groups、umask、system_write、
+  privilege_locked、sandbox flags）。
+- `privilege_locked` 下所有 set*id/setgroups 返回 `EPERM`；exec 的 SUID/SGID
+  被抑制；`cap_grant` 被拒绝。
+- `SYS_SYSTEM_WRITE` 在 privilege_locked 下返回 `EPERM`。
+
+## 6. 审计
+
+环形 512 条，`AUDIT_ALL` 默认开启；`audit_set_filter` 按 class 过滤：
+
+`AUDIT_DAC`、`AUDIT_CRED`、`AUDIT_CAP`、`AUDIT_SANDBOX`、`AUDIT_EXEC`、
+`AUDIT_NET`。
+
+- `audit_open(flags)`：root；`AUDIT_OPEN_FROM_START` 从 seq 1 开始，否则从当前末尾。
+- `audit_read(buf, len)`：root；返回 96B 记录数组（seq/pid/uid/class/granted/
+  op/obj/errno）。
+- `/State/security/dac` 仍导出文本视图；`audit` 记录包含所有 class。
+
+## 7. 随机
+
+`SYS_GETRANDOM(buf, len, flags)` → `security/entropy.rs` 的 ChaCha20。
+libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
+`GRND_NONBLOCK/GRND_RANDOM/GRND_INSECURE` 仅做参数校验（内核流始终就绪）。
+
+## 8. 硬件/内核加固现状
+
+- **SMEP 已启用**（`vmm::enable_smep`，CR4 bit 20）。`create_user_pd`/COW
+  克隆保持内核低恒等区与高半区 supervisor，故不再需要 4K 拆分。
+- **SMAP 未启用**：`vmm::detect_smap` 仍只报告。用户拷贝当前经 `phys_win`
+  高端别名完成（不是直接解引用用户 VA），但尚未完成全量异常表/stac-clac
+  审计，故不贸然开启。
+- **KPTI 未启用**：用户 CR3 仍包含内核高半区，换取 syscall 不切 CR3 的速度。
+- `.kmod` 仍为 ring-0、无签名；本版本安全模型不覆盖模块供应链。
+- 无 MAC/LSM/seccomp；沙箱是进程级自愿限制，不是内核强制隔离。
+
+## 9. 已知边界（v1 明确不做）
+
+1. `cap_revoke` 只撤销本进程；跨进程撤销需要对象代际/全局扫描。
+2. `cap_grant` 允许同 euid 进程间注入 fd；这是能力模型选择，不是 DAC 绕过。
+3. `AUDIT_NET` 尚未产生事件（socket 数据面未埋点）。
+4. `SB_NO_EXEC` 不是 JIT 沙箱：已映射的可执行页仍可执行；它阻止新的
+   exec/RTLD/PROT_EXEC 映射。
+5. 沙箱路径规则只覆盖 `/dev`、`/sys` 与 FS 写操作，没有 per-path allowlist。
+6. SMAP/KPTI、模块签名、MAC 是下一阶段工作。
+7. PCID 回绕不冲刷、跨核 TLB shootdown 缺失仍属内存安全待修项，不因本层
+   的 cap/sandbox 改进而消失。

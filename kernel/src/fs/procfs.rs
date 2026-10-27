@@ -365,7 +365,11 @@ fn gen_dac(b: &mut Buf) {
     b.put_u64(dropped);
     b.put(b"\n");
     crate::audit::snapshot(|e| {
-        b.put(b"pid=");
+        b.put(b"seq=");
+        b.put_u64(e.seq);
+        b.put(b" class=");
+        b.put_u32(e.class);
+        b.put(b" pid=");
         b.put_u32(e.pid);
         b.put(b" euid=");
         b.put_u32(e.euid);

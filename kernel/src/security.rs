@@ -1,9 +1,16 @@
-//! Minimal discretionary-access-control primitives.
+//! Security primitives: Unix credentials/DAC, monotonic sandboxes, and
+//! no-new-privileges state.
 //!
 //! Identity is the classic Unix triplet (ruid/euid/suid + rgid/egid/sgid)
 //! plus a supplementary-group list; the rule set follows POSIX.1-2017.
 //! Device and SHM objects stay creator-full-power by design -- file DAC
 //! governs persistent objects only.
+
+#[path = "security/sandbox.rs"]
+pub mod sandbox;
+
+pub use sandbox::SandboxPolicy;
+use abi::security as sb;
 
 pub const ROOT_UID: u32 = 0;
 pub const ROOT_GID: u16 = 0;
@@ -74,6 +81,12 @@ impl Credentials {
     /// Privilege question is always answered by the effective UID.
     pub const fn is_root(self) -> bool {
         self.euid == ROOT_UID
+    }
+    /// POSIX access(2) identity: real uid/gid, effective ids are ignored.
+    pub const fn as_real(mut self) -> Self {
+        self.euid = self.ruid;
+        self.egid = self.rgid;
+        self
     }
     pub const fn can_write_system(self) -> bool {
         self.is_root() && self.system_write
@@ -290,6 +303,11 @@ pub enum Access {
 /// membership, then the other bits.  Root bypasses file DAC entirely.
 pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Access) -> bool {
     if creds.is_root() {
+        // POSIX: root may execute a file only when at least one execute bit is
+        // set.  Read/write remain unrestricted for root.
+        if matches!(access, Access::Execute) {
+            return mode & (S_IXUSR | S_IXGRP | S_IXOTH) != 0;
+        }
         return true;
     }
     let (owner_bit, group_bit, other_bit) = match access {
@@ -314,4 +332,50 @@ pub fn current() -> Credentials {
         .find(|p| p.pid == pid)
         .map(|p| p.creds)
         .unwrap_or(Credentials::root())
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox / no-new-privileges queries
+// ---------------------------------------------------------------------------
+
+/// Policy currently installed on the calling process.  A missing process is
+/// treated as fully restricted (fail closed) for security decisions.
+pub fn current_sandbox() -> SandboxPolicy {
+    let pid = crate::sched::current_pid();
+    crate::process::table_locked()
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.sandbox)
+        .unwrap_or(SandboxPolicy { flags: sb::SB_ALL, max_fds: 1, applied: true })
+}
+
+pub fn sandbox_flags() -> u32 {
+    current_sandbox().flags
+}
+
+pub fn sandbox_denied(flag: u32) -> bool {
+    sandbox_flags() & flag != 0
+}
+
+pub fn privilege_locked() -> bool {
+    let pid = crate::sched::current_pid();
+    crate::process::table_locked()
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.privilege_locked)
+        .unwrap_or(true)
+}
+
+/// Apply a token policy to the calling process.  Only tightening is possible.
+pub fn apply_sandbox(policy: SandboxPolicy) -> bool {
+    let pid = crate::sched::current_pid();
+    let mut procs = crate::process::table_locked();
+    let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else {
+        return false;
+    };
+    proc.sandbox.tighten(&policy);
+    if policy.has(sb::SB_PRIVILEGE_LOCKED) {
+        proc.privilege_locked = true;
+    }
+    true
 }

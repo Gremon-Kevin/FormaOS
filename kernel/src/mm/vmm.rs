@@ -58,6 +58,9 @@ pub(super) const PTE_KSHARED: u64 = 1 << 10;
 pub const VMA_READ: u32 = 1;
 pub const VMA_WRITE: u32 = 2;
 pub const VMA_EXEC: u32 = 4;
+/// POSIX mlock: never swap this interval.  The bit is part of `prot` so the
+/// existing VMA split/merge logic preserves it for free.
+pub const VMA_PINNED: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VmaKind {
@@ -263,11 +266,24 @@ pub fn cpu_has_smep() -> bool {
 /// 大页在用户 PD 中拆 4K 并对内核 text 区间置 supervisor),或 syscall
 /// 入口真正切 CR3。在此之前与 SMAP 同策略:检测但禁用。
 pub fn enable_smep() {
-    crate::err::degrade(
-        crate::err::Code::SecSmepUnavail,
-        "smep: disabled by design (kernel text is U/S=1 in user CR3s); \
-         requires identity-page 4K split before enabling",
-    );
+    if !cpu_has_smep() {
+        crate::err::degrade(
+            crate::err::Code::SecSmepUnavail,
+            "smep: CPU lacks SMEP; supervisor may execute user pages",
+        );
+        return;
+    }
+    // User page directories keep the kernel low identity map and high-half
+    // direct map supervisor-only (create_user_pd clears PTE_USER; COW clone
+    // preserves the parent U/S bit), so enabling SMEP no longer requires the
+    // historical identity-page split.
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
+        cr4 |= 1 << 20; // SMEP
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, nomem, preserves_flags));
+    }
+    crate::dmesg::log(crate::dmesg::LOG_INFO, "smep: CR4.SMEP enabled");
 }
 
 /// Whether the CPU supports SMAP (CPUID.07H:EBX[20]).

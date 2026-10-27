@@ -583,6 +583,29 @@ pub extern "C" fn kill(pid: pid_t, sig: c_int) -> c_int {
     errno_wrap(unsafe { syscall2(SYS_kill, pid as u64, sig as u64) }) as c_int
 }
 
+/// `sigqueue(pid, sig, sigval)` —— 带值投递（POSIX.1b）。
+/// `sigval` 是 8 字节联合体：按整数视图交给内核，指针视图由接收方按同一
+/// 8 字节解释（`siginfo_t.si_value`）。
+#[no_mangle]
+pub extern "C" fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int {
+    let raw = unsafe { value.sival_ptr as u64 };
+    errno_wrap(unsafe { syscall3(SYS_sigqueue, pid as u64, sig as u64, raw) }) as c_int
+}
+
+/// 完成事件投递（`sigevent` 的 SIGEV_SIGNAL 形态）——投递给当前进程。
+/// `code` 决定接收方看到的 `si_code`：SI_TIMER / SI_MESGQ / SI_ASYNCIO。
+pub fn sigevent_post(signo: c_int, value: u64, code: c_int) -> c_int {
+    errno_wrap(unsafe {
+        syscall4(
+            SYS_sigevent,
+            getpid() as u64,
+            signo as u64,
+            value,
+            code as u64,
+        )
+    }) as c_int
+}
+
 // 信号处理函数用户态缓存表(H-74)。
 //
 // 内核 sys_sigaction 的返回值是 `old as i32`——旧处理函数地址被截断成
@@ -1391,11 +1414,11 @@ pub unsafe extern "C" fn timerfd_gettime(fd: c_int, curr_value: *mut itimerspec)
     ret as c_int
 }
 
-// POSIX per-process timers:真实现于内核 timerfd 之上(此前为 ENOSYS
-// stub)。SIGEV_NONE 纯 timerfd;SIGEV_SIGNAL 由库内辅助线程阻塞
-// read(timerfd),到期后 kill(getpid(), sigev_signo)。仅支持
-// CLOCK_MONOTONIC(内核 timerfd 的唯一时钟);SIGEV_THREAD 无回调
-// 执行面,EINVAL。信号不携带 sigev_value(内核 kill 无 payload)。
+// POSIX per-process timers:真实现于内核 timerfd 之上。SIGEV_NONE 纯
+// timerfd;SIGEV_SIGNAL 由库内辅助线程阻塞 read(timerfd),到期后
+// sigqueue(getpid(), sigev_signo, sigev_value) 投递——携带值，与
+// POSIX `siginfo_t.si_value` 一致。仅支持 CLOCK_MONOTONIC(内核 timerfd
+// 的唯一时钟);SIGEV_THREAD 无回调执行面,EINVAL。
 // overrun 近似:每次 read 到期 N 次记 (N-1),getoverrun 读取后清零。
 struct PosixTimerSlot {
     used: core::sync::atomic::AtomicU32,
@@ -1404,6 +1427,8 @@ struct PosixTimerSlot {
     signo: core::sync::atomic::AtomicI32,
     notify: core::sync::atomic::AtomicU32,
     overruns: core::sync::atomic::AtomicU64,
+    /// `sigevent.sigev_value`：随到期信号投递（si_value）。
+    value: core::sync::atomic::AtomicU64,
 }
 const POSIX_TIMER_SLOTS: usize = 32;
 const fn posix_timer_slot_zero() -> PosixTimerSlot {
@@ -1414,6 +1439,7 @@ const fn posix_timer_slot_zero() -> PosixTimerSlot {
         signo: core::sync::atomic::AtomicI32::new(0),
         notify: core::sync::atomic::AtomicU32::new(0),
         overruns: core::sync::atomic::AtomicU64::new(0),
+        value: core::sync::atomic::AtomicU64::new(0),
     }
 }
 fn posix_timer_table() -> &'static [PosixTimerSlot; POSIX_TIMER_SLOTS] {
@@ -1494,7 +1520,10 @@ extern "C" fn posix_timer_thread(arg: *mut c_void) -> *mut c_void {
         if exp > 1 {
             slot.overruns.fetch_add(exp - 1, core::sync::atomic::Ordering::Relaxed);
         }
-        unsafe { kill(getpid(), slot.signo.load(core::sync::atomic::Ordering::Relaxed)) };
+        // 到期投递：携带 sigev_value，且 si_code = SI_TIMER（POSIX）。
+        let value = slot.value.load(core::sync::atomic::Ordering::Relaxed);
+        let signo = slot.signo.load(core::sync::atomic::Ordering::Relaxed);
+        sigevent_post(signo, value, SI_TIMER);
     }
     core::ptr::null_mut()
 }
@@ -1508,11 +1537,15 @@ pub unsafe extern "C" fn timer_create(
 ) -> c_int {
     if timerid.is_null() { return posix_error(EINVAL); }
     // evp 为 NULL → SIGEV_SIGNAL + SIGALRM(POSIX 默认)。
-    let (notify, signo) = if evp.is_null() {
-        (SIGEV_SIGNAL, SIGALRM)
+    let (notify, signo, value) = if evp.is_null() {
+        (SIGEV_SIGNAL, SIGALRM, 0u64)
     } else {
         let ev = unsafe { &*evp };
-        (ev.sigev_notify, ev.sigev_signo)
+        (
+            ev.sigev_notify,
+            ev.sigev_signo,
+            unsafe { ev.sigev_value.sival_ptr as u64 },
+        )
     };
     if notify != SIGEV_NONE && notify != SIGEV_SIGNAL { return posix_error(EINVAL); }
     let fd = unsafe { syscall2(SYS_timerfd_create, clockid as u64, 0) };
@@ -1538,6 +1571,7 @@ pub unsafe extern "C" fn timer_create(
     slot.signo.store(signo, core::sync::atomic::Ordering::Relaxed);
     slot.notify.store(notify as u32, core::sync::atomic::Ordering::Relaxed);
     slot.overruns.store(0, core::sync::atomic::Ordering::Relaxed);
+    slot.value.store(value, core::sync::atomic::Ordering::Relaxed);
     if notify == SIGEV_SIGNAL {
         let mut th: pthread_t = 0;
         let r = pthread_create(&mut th, core::ptr::null(), posix_timer_thread, idx as usize as *mut c_void);
@@ -1709,43 +1743,38 @@ impl_copy_clone!(winsize);
 
 #[no_mangle]
 pub extern "C" fn getrlimit(resource: c_uint, rlim: *mut rlimit) -> c_int {
-    // 内核无 SYS_GETRLIMIT(abi 编号存在但未实现),资源上限统一按
-    // "不限制"回答;但 rlim 是必填出参——NULL 必须报 EINVAL,不能解引用。
     if rlim.is_null() {
         return posix_error(EINVAL);
     }
-    let _ = resource;
-    unsafe {
-        (*rlim).rlim_cur = rlim_t::MAX / 2;
-        (*rlim).rlim_max = rlim_t::MAX;
-    }
-    0
+    errno_wrap(unsafe { syscall2(SYS_getrlimit, resource as u64, rlim as u64) }) as c_int
 }
 
 #[no_mangle]
 pub extern "C" fn setrlimit(resource: c_uint, rlim: *const rlimit) -> c_int {
-    // 无内核限制面:接受但不生效(调用方拿到的仍是 getrlimit 的"不限制")。
     if rlim.is_null() {
         return posix_error(EINVAL);
     }
-    let _ = resource;
-    0
+    errno_wrap(unsafe {
+        syscall4(SYS_prlimit64, 0, resource as u64, rlim as u64, 0)
+    }) as c_int
 }
 
 #[no_mangle]
-pub extern "C" fn prlimit64(pid: pid_t, resource: c_uint, new_limit: *const rlimit, old_limit: *mut rlimit) -> c_int {
-    // 存量修复:此前忽略 new_limit 并假成功(调用方以为限制已设置)。
-    // 无内核限制面 → 设置请求如实报 ENOSYS;仅查询时等价 getrlimit。
-    if !new_limit.is_null() {
-        return posix_error(ENOSYS);
-    }
-    if old_limit.is_null() {
-        return posix_error(EINVAL);
-    }
-    if pid != 0 && pid != unsafe { getpid() } {
-        return posix_error(ESRCH);
-    }
-    getrlimit(resource, old_limit)
+pub extern "C" fn prlimit64(
+    pid: pid_t,
+    resource: c_uint,
+    new_limit: *const rlimit,
+    old_limit: *mut rlimit,
+) -> c_int {
+    errno_wrap(unsafe {
+        syscall4(
+            SYS_prlimit64,
+            pid as u64,
+            resource as u64,
+            new_limit as u64,
+            old_limit as u64,
+        )
+    }) as c_int
 }
 
 // ---------------------------------------------------------------------------
@@ -1753,39 +1782,25 @@ pub extern "C" fn prlimit64(pid: pid_t, resource: c_uint, new_limit: *const rlim
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn getrandom(buf: *mut c_void, buflen: size_t, _flags: c_uint) -> ssize_t {
-    // FormaOS doesn't have a getrandom syscall. Use a simple LCG seeded
-    // from clock_gettime + address of this function for non-predictable output.
-    // This is sufficient for Rust std's HashMap random keys (anti-collision),
-    // not for cryptographic use.
-    if buf.is_null() || buflen == 0 {
-        return 0;
+pub extern "C" fn getrandom(buf: *mut c_void, buflen: size_t, flags: c_uint) -> ssize_t {
+    // Backed by the kernel ChaCha20 CSPRNG (SYS_GETRANDOM).  The previous
+    // userspace LCG was explicitly non-cryptographic.
+    if buf.is_null() {
+        return errno_wrap(unsafe { syscall3(SYS_getrandom, 0, 0, flags as u64) }) as ssize_t;
     }
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static SEED: AtomicU64 = AtomicU64::new(0);
+    errno_wrap(unsafe {
+        syscall3(SYS_getrandom, buf as u64, buflen as u64, flags as u64)
+    }) as ssize_t
+}
 
-    let mut state = SEED.load(Ordering::Relaxed);
-    if state == 0 {
-        // Seed from clock + function pointer (unpredictable enough for hashing)
-        let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { clock_gettime(0, &mut ts); }
-        let seed: i64 = ts.tv_sec.wrapping_mul(1000000003)
-            .wrapping_add(ts.tv_nsec as time_t)
-            .wrapping_add(getrandom as i64);
-        state = if seed == 0 { 1 } else { seed as u64 };
-        SEED.store(state, Ordering::Relaxed);
+#[no_mangle]
+pub extern "C" fn getentropy(buf: *mut c_void, len: size_t) -> c_int {
+    // POSIX.1-2024: at most 256 bytes, EIO above that.
+    if len > 256 {
+        return posix_error(EIO);
     }
-
-    unsafe {
-        let bytes = core::slice::from_raw_parts_mut(buf as *mut u8, buflen as usize);
-        for i in 0..bytes.len() {
-            // LCG: state = state * a + c (Numerical Recipes parameters)
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            bytes[i] = ((state >> (i % 64) as u64) & 0xFF) as u8;
-        }
-        SEED.store(state, Ordering::Relaxed);
-    }
-    buflen as ssize_t
+    let r = getrandom(buf, len, 0);
+    if r == len as ssize_t { 0 } else { r as c_int }
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,6 +2112,78 @@ unsafe fn atomic_u64_at(ptr: *mut c_ulong) -> &'static core::sync::atomic::Atomi
     unsafe { &*(ptr as *const core::sync::atomic::AtomicU64) }
 }
 
+/// 条件变量的等待字。`pthread_cond_t` 在本 ABI 里是 8 字节标量，
+/// 前 4 字节即 futex 比较字（必须与内核的 i32 比较同宽）。
+#[inline]
+unsafe fn atomic_i32_at(ptr: *mut c_int) -> &'static core::sync::atomic::AtomicI32 {
+    unsafe { &*(ptr as *const core::sync::atomic::AtomicI32) }
+}
+
+// ---------------------------------------------------------------------------
+// POSIX 条件变量时钟（pthread_condattr_setclock / pthread_cond_timedwait）
+//
+// POSIX 规定 cond 记住创建时 attr 的时钟，之后 `pthread_cond_timedwait`
+// 的 abstime 按该时钟解释（默认 CLOCK_REALTIME）。这里用「对象地址 → 属性」
+// 的旁路表实现，绝不写调用方内存（与 pthread_attr 同做法），也绝不靠
+// 数值大小去猜时钟。
+// ---------------------------------------------------------------------------
+const COND_SIDE_SLOTS: usize = 64;
+
+struct CondSideEntry {
+    key: core::sync::atomic::AtomicUsize,
+    clock: core::sync::atomic::AtomicI32,
+}
+
+impl CondSideEntry {
+    const fn new() -> Self {
+        CondSideEntry {
+            key: core::sync::atomic::AtomicUsize::new(0),
+            clock: core::sync::atomic::AtomicI32::new(CLOCK_REALTIME),
+        }
+    }
+}
+
+static COND_ATTR_TABLE: [CondSideEntry; COND_SIDE_SLOTS] =
+    [const { CondSideEntry::new() }; COND_SIDE_SLOTS];
+static COND_CLOCK_TABLE: [CondSideEntry; COND_SIDE_SLOTS] =
+    [const { CondSideEntry::new() }; COND_SIDE_SLOTS];
+
+fn cond_side_bind(table: &[CondSideEntry], key: usize, clock: c_int) {
+    for entry in table.iter() {
+        let cur = entry.key.load(Ordering::Acquire);
+        if cur == key {
+            entry.clock.store(clock, Ordering::Release);
+            return;
+        }
+        if cur == 0
+            && entry
+                .key
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            entry.clock.store(clock, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn cond_side_get(table: &[CondSideEntry], key: usize) -> c_int {
+    for entry in table.iter() {
+        if entry.key.load(Ordering::Acquire) == key {
+            return entry.clock.load(Ordering::Acquire);
+        }
+    }
+    CLOCK_REALTIME
+}
+
+fn cond_side_unbind(table: &[CondSideEntry], key: usize) {
+    for entry in table.iter() {
+        let _ = entry
+            .key
+            .compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_mutex_init(mutex: *mut pthread_mutex_t, _: *const c_void) -> c_int {
     if mutex.is_null() { return EINVAL; }
@@ -2182,22 +2269,29 @@ pub extern "C" fn pthread_rwlock_destroy(lock: *mut pthread_rwlock_t) -> c_int {
 }
 
 #[no_mangle]
-pub extern "C" fn pthread_cond_init(cond: *mut pthread_cond_t, _: *const c_void) -> c_int {
+pub extern "C" fn pthread_cond_init(cond: *mut pthread_cond_t, attr: *const c_void) -> c_int {
     if cond.is_null() { return EINVAL; }
-    unsafe { atomic_u64_at(cond).store(0, core::sync::atomic::Ordering::Relaxed); }
+    unsafe { atomic_i32_at(cond as *mut c_int).store(0, Ordering::Relaxed); }
+    // 记住 attr 的时钟：timedwait 的 abstime 按它解释（默认 REALTIME）。
+    let clock = if attr.is_null() {
+        CLOCK_REALTIME
+    } else {
+        cond_side_get(&COND_ATTR_TABLE, attr as usize)
+    };
+    cond_side_bind(&COND_CLOCK_TABLE, cond as usize, clock);
     0
 }
 
 #[no_mangle]
 pub extern "C" fn pthread_cond_wait(cond: *mut pthread_cond_t, mutex: *mut pthread_mutex_t) -> c_int {
     if cond.is_null() || mutex.is_null() { return EINVAL; }
-    let sequence = unsafe { atomic_u64_at(cond) };
-    let observed = sequence.load(core::sync::atomic::Ordering::Acquire);
+    let sequence = unsafe { atomic_i32_at(cond as *mut c_int) };
+    let observed = sequence.load(Ordering::Acquire);
     let result = pthread_mutex_unlock(mutex);
     if result != 0 { return result; }
-    while sequence.load(core::sync::atomic::Ordering::Acquire) == observed {
+    while sequence.load(Ordering::Acquire) == observed {
         let _ = futex(cond as *mut c_int, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
-                      observed as c_int, core::ptr::null(), core::ptr::null_mut(), 0);
+                      observed, core::ptr::null(), core::ptr::null_mut(), 0);
     }
     pthread_mutex_lock(mutex)
 }
@@ -2205,7 +2299,7 @@ pub extern "C" fn pthread_cond_wait(cond: *mut pthread_cond_t, mutex: *mut pthre
 #[no_mangle]
 pub extern "C" fn pthread_cond_signal(cond: *mut pthread_cond_t) -> c_int {
     if cond.is_null() { return EINVAL; }
-    unsafe { atomic_u64_at(cond).fetch_add(1, core::sync::atomic::Ordering::Release); }
+    unsafe { atomic_i32_at(cond as *mut c_int).fetch_add(1, Ordering::Release); }
     let _ = futex(cond as *mut c_int, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1,
                   core::ptr::null(), core::ptr::null_mut(), 0);
     0
@@ -2214,7 +2308,7 @@ pub extern "C" fn pthread_cond_signal(cond: *mut pthread_cond_t) -> c_int {
 #[no_mangle]
 pub extern "C" fn pthread_cond_broadcast(cond: *mut pthread_cond_t) -> c_int {
     if cond.is_null() { return EINVAL; }
-    unsafe { atomic_u64_at(cond).fetch_add(1, core::sync::atomic::Ordering::Release); }
+    unsafe { atomic_i32_at(cond as *mut c_int).fetch_add(1, Ordering::Release); }
     let _ = futex(cond as *mut c_int, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, c_int::MAX,
                   core::ptr::null(), core::ptr::null_mut(), 0);
     0
@@ -2223,6 +2317,7 @@ pub extern "C" fn pthread_cond_broadcast(cond: *mut pthread_cond_t) -> c_int {
 #[no_mangle]
 pub extern "C" fn pthread_cond_destroy(cond: *mut pthread_cond_t) -> c_int {
     if cond.is_null() { return EINVAL; }
+    cond_side_unbind(&COND_CLOCK_TABLE, cond as usize);
     0
 }
 
@@ -4111,11 +4206,29 @@ pub extern "C" fn pthread_mutexattr_destroy(attr: *mut pthread_mutexattr_t) -> c
 pub extern "C" fn pthread_mutexattr_settype(attr: *mut pthread_mutexattr_t, type_: c_int) -> c_int { 0 }
 
 #[no_mangle]
-pub extern "C" fn pthread_condattr_init(attr: *mut pthread_condattr_t) -> c_int { 0 }
+pub extern "C" fn pthread_condattr_init(attr: *mut pthread_condattr_t) -> c_int {
+    if attr.is_null() { return EINVAL; }
+    cond_side_bind(&COND_ATTR_TABLE, attr as usize, CLOCK_REALTIME);
+    0
+}
 #[no_mangle]
-pub extern "C" fn pthread_condattr_destroy(attr: *mut pthread_condattr_t) -> c_int { 0 }
+pub extern "C" fn pthread_condattr_destroy(attr: *mut pthread_condattr_t) -> c_int {
+    if attr.is_null() { return EINVAL; }
+    cond_side_unbind(&COND_ATTR_TABLE, attr as usize);
+    0
+}
 #[no_mangle]
-pub extern "C" fn pthread_condattr_setclock(attr: *mut pthread_condattr_t, clock_id: clockid_t) -> c_int { 0 }
+pub extern "C" fn pthread_condattr_setclock(attr: *mut pthread_condattr_t, clock_id: clockid_t) -> c_int {
+    if attr.is_null() { return EINVAL; }
+    // POSIX 只允许 REALTIME/MONOTONIC；其余必须拒绝。存量实现无条件返回 0，
+    // 于是 std 以为时钟是 MONOTONIC 而传 MONOTONIC 的 abstime，实现却按
+    // REALTIME 比较 —— 超时因此永不触发（历史 asynctest 卡死点）。
+    if clock_id != CLOCK_REALTIME && clock_id != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    cond_side_bind(&COND_ATTR_TABLE, attr as usize, clock_id as c_int);
+    0
+}
 
 #[no_mangle]
 pub extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c_int {
@@ -4136,26 +4249,31 @@ pub extern "C" fn pthread_cond_timedwait(cond: *mut pthread_cond_t, mutex: *mut 
                               abstime: *const timespec) -> c_int {
     if cond.is_null() || mutex.is_null() { return EINVAL; }
     if abstime.is_null() { return pthread_cond_wait(cond, mutex); }
-    let deadline = unsafe { *abstime };
-    let sequence = unsafe { atomic_u64_at(cond) };
-    let observed = sequence.load(core::sync::atomic::Ordering::Acquire);
+    // abstime 的时钟基准由 pthread_condattr_setclock 决定（默认 REALTIME），
+    // 直接交给内核按绝对截止阻塞 —— 不做 1ms 轮询、也不靠数值大小猜时钟。
+    let clock = cond_side_get(&COND_CLOCK_TABLE, cond as usize);
+    let sequence = unsafe { atomic_i32_at(cond as *mut c_int) };
+    let observed = sequence.load(Ordering::Acquire);
     let result = pthread_mutex_unlock(mutex);
     if result != 0 { return result; }
-    // 用户态轮询实现(1ms 步长):内核 futex WAIT 当前不支持超时返回,
-    // 轮询给出真实、有界的 ETIMEDOUT 语义;信号/signal 唤醒路径不受影响。
-    let mut timed_out = false;
-    let back = timespec { tv_sec: 0, tv_nsec: 1_000_000 };
-    while sequence.load(core::sync::atomic::Ordering::Acquire) == observed {
-        let mut now = timespec { tv_sec: 0, tv_nsec: 0 };
-        if clock_gettime(CLOCK_REALTIME, &mut now) != 0 { break; }
-        let dl_ns = deadline.tv_sec as i128 * 1_000_000_000 + deadline.tv_nsec as i128;
-        let now_ns = now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128;
-        if dl_ns - now_ns <= 0 { timed_out = true; break; }
-        let _ = nanosleep(&back, core::ptr::null_mut());
+    let mut rc: c_int = 0;
+    while sequence.load(Ordering::Acquire) == observed {
+        let op = if clock == CLOCK_REALTIME {
+            FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME
+        } else {
+            FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG
+        };
+        rc = unsafe {
+            syscall6(SYS_futex, cond as u64, op as u64, observed as u64,
+                     abstime as u64, 0, FUTEX_BITSET_MATCH_ANY as u64) as c_int
+        };
+        // <0：到点(-ETIMEDOUT)或出错；其余是虚假唤醒，按同一绝对截止继续等。
+        if rc < 0 { break; }
     }
     let lock = pthread_mutex_lock(mutex);
-    if timed_out && lock == 0 { return ETIMEDOUT; }
-    lock
+    if lock != 0 { return lock; }
+    if rc == -ETIMEDOUT { return ETIMEDOUT; }
+    0
 }
 
 
@@ -4507,6 +4625,78 @@ pub extern "C" fn cap_get_type(cap: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn cap_clone_rights(cap: i64, rights: u32) -> i64 {
     unsafe { syscall2(SYS_cap_clone_r, cap as u64, rights as u64) }
+}
+
+#[no_mangle]
+pub extern "C" fn cap_query(cap: i64, out: *mut c_void) -> c_int {
+    errno_wrap(unsafe { syscall2(SYS_cap_query, cap as u64, out as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn cap_restrict(cap: i64, rights: u32) -> c_int {
+    errno_wrap(unsafe { syscall2(SYS_cap_restrict, cap as u64, rights as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn cap_grant(cap: i64, pid: c_int, out: *mut c_int) -> c_int {
+    errno_wrap(unsafe { syscall3(SYS_cap_grant, cap as u64, pid as u64, out as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn cap_transfer(cap: i64, pid: c_int, out: *mut c_int) -> c_int {
+    errno_wrap(unsafe { syscall3(SYS_cap_transfer, cap as u64, pid as u64, out as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn cap_revoke(cap: i64) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_cap_revoke, cap as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn sandbox_create(flags: u32, max_fds: u32) -> c_int {
+    errno_wrap(unsafe { syscall2(SYS_sandbox_create, flags as u64, max_fds as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn sandbox_enter(token: c_int) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_sandbox_enter, token as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn sandbox_set_policy(token: c_int, flags: u32, max_fds: u32) -> c_int {
+    errno_wrap(unsafe {
+        syscall3(SYS_sandbox_set_policy, token as u64, flags as u64, max_fds as u64)
+    }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn sandbox_query_policy(token: c_int, out: *mut c_void) -> c_int {
+    errno_wrap(unsafe { syscall2(SYS_sandbox_query, token as u64, out as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn audit_open(flags: u32) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_audit_open, flags as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn audit_read(buf: *mut c_void, len: size_t) -> ssize_t {
+    errno_wrap(unsafe { syscall2(SYS_audit_read, buf as u64, len as u64) }) as ssize_t
+}
+
+#[no_mangle]
+pub extern "C" fn audit_set_filter(mask: u32) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_audit_set_filter, mask as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn privilege_drop(flags: u32) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_privilege_drop, flags as u64) }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn cred_get(out: *mut c_void) -> c_int {
+    errno_wrap(unsafe { syscall1(SYS_cred_get, out as u64) }) as c_int
 }
 
 /// ptrace — 进程跟踪原语。

@@ -113,6 +113,10 @@ pub const SYS_getpid: c_ulong = crate::abi::SYS_GETPID as c_ulong;
 pub const SYS_getuid: c_ulong = crate::abi::SYS_GETUID as c_ulong;
 pub const SYS_getgid: c_ulong = crate::abi::SYS_GETGID as c_ulong;
 pub const SYS_kill: c_ulong = crate::abi::SYS_KILL as c_ulong;
+/// sigqueue(pid, sig, sigval)：带值投递（POSIX.1b）。
+pub const SYS_sigqueue: c_ulong = crate::abi::SYS_SIGQUEUE as c_ulong;
+/// 完成事件投递（sigevent → 信号），code 决定 si_code。
+pub const SYS_sigevent: c_ulong = crate::abi::SYS_SIGEVENT as c_ulong;
 pub const SYS_getcwd: c_ulong = crate::abi::SYS_GETCWD as c_ulong;
 pub const SYS_chdir: c_ulong = crate::abi::SYS_CHDIR as c_ulong;
 pub const SYS_unlink: c_ulong = crate::abi::SYS_UNLINK as c_ulong;
@@ -207,6 +211,20 @@ pub const SYS_shm_resize: c_ulong = crate::abi::SYS_SHM_RESIZE as c_ulong;
 pub const SYS_cap_clone: c_ulong = crate::abi::SYS_CAP_CLONE as c_ulong;
 pub const SYS_cap_get_type: c_ulong = crate::abi::SYS_CAP_GET_TYPE as c_ulong;
 pub const SYS_cap_clone_r: c_ulong = crate::abi::SYS_CAP_CLONE_RIGHTS as c_ulong;
+pub const SYS_cap_query: c_ulong = crate::abi::SYS_CAP_QUERY as c_ulong;
+pub const SYS_cap_restrict: c_ulong = crate::abi::SYS_CAP_RESTRICT as c_ulong;
+pub const SYS_cap_grant: c_ulong = crate::abi::SYS_CAP_GRANT as c_ulong;
+pub const SYS_cap_transfer: c_ulong = crate::abi::SYS_CAP_TRANSFER as c_ulong;
+pub const SYS_cap_revoke: c_ulong = crate::abi::SYS_CAP_REVOKE as c_ulong;
+pub const SYS_sandbox_create: c_ulong = crate::abi::SYS_SANDBOX_CREATE as c_ulong;
+pub const SYS_sandbox_enter: c_ulong = crate::abi::SYS_SANDBOX_ENTER as c_ulong;
+pub const SYS_sandbox_set_policy: c_ulong = crate::abi::SYS_SANDBOX_SET_POLICY as c_ulong;
+pub const SYS_sandbox_query: c_ulong = crate::abi::SYS_SANDBOX_QUERY_POLICY as c_ulong;
+pub const SYS_audit_open: c_ulong = crate::abi::SYS_AUDIT_OPEN as c_ulong;
+pub const SYS_audit_read: c_ulong = crate::abi::SYS_AUDIT_READ as c_ulong;
+pub const SYS_audit_set_filter: c_ulong = crate::abi::SYS_AUDIT_SET_FILTER as c_ulong;
+pub const SYS_privilege_drop: c_ulong = crate::abi::SYS_PRIVILEGE_DROP as c_ulong;
+pub const SYS_cred_get: c_ulong = crate::abi::SYS_CRED_GET as c_ulong;
 pub const SYS_clock_gettime: c_ulong = crate::abi::SYS_CLOCK_GETTIME as c_ulong;
 pub const SYS_timerfd_create: c_ulong = crate::abi::SYS_TIMERFD_CREATE as c_ulong;
 pub const SYS_timerfd_settime: c_ulong = crate::abi::SYS_TIMERFD_SETTIME as c_ulong;
@@ -408,6 +426,13 @@ pub const SIGSEGV: c_int = 11;
 pub const SIGUSR2: c_int = 12;
 pub const SIGPIPE: c_int = 13;
 pub const SIGALRM: c_int = 14;
+
+// `siginfo_t.si_code` 来源码（POSIX/Linux 数值）。
+pub const SI_USER: c_int = 0;
+pub const SI_QUEUE: c_int = -1;
+pub const SI_TIMER: c_int = -2;
+pub const SI_MESGQ: c_int = -3;
+pub const SI_ASYNCIO: c_int = -4;
 pub const SIGTERM: c_int = 15;
 pub const SIGCONT: c_int = 18;
 pub const SIGSTOP: c_int = 19;
@@ -541,6 +566,8 @@ pub const FUTEX_WAIT_BITSET: c_int = 9;
 pub const FUTEX_WAKE_BITSET: c_int = 10;
 pub const FUTEX_BITSET_MATCH_ANY: c_int = -1;
 pub const FUTEX_PRIVATE_FLAG: c_int = 128;
+/// 绝对超时按实时钟解释（仅对 FUTEX_WAIT_BITSET/WAKE_BITSET 有意义）。
+pub const FUTEX_CLOCK_REALTIME: c_int = 256;
 
 // -- arch_prctl codes --
 

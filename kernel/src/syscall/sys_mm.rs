@@ -381,6 +381,17 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         };
         let want_read = prot & (PROT_READ | PROT_EXEC) != 0;
         let want_write = prot & PROT_WRITE != 0;
+        if let Some(slot) = current_proc_slot() {
+            let entry = fd_entry(slot, fd as usize);
+            if want_read && !entry.has(process::CAP_READ) {
+                return EACCES as i64;
+            }
+            if want_write && !entry.has(process::CAP_WRITE) {
+                return EACCES as i64;
+            }
+        } else {
+            return ESRCH as i64;
+        }
         if want_write && fd_mode == crate::vfs::O_RDONLY as u32 {
             return EACCES as i64;
         }

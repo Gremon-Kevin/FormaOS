@@ -255,6 +255,174 @@ fn main() {
         }
     }
 
+    // T14 CSPRNG: the kernel getrandom must produce distinct, non-zero bytes.
+    {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        let ra = unsafe { libc::getrandom(a.as_mut_ptr() as *mut libc::c_void, a.len(), 0) };
+        let rb = unsafe { libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, b.len(), 0) };
+        let nonzero = a.iter().any(|&x| x != 0);
+        check("getrandom-csprng", ra == 32 && rb == 32 && nonzero && a != b);
+    }
+
+    // T15 capability rights: an O_RDWR file starts with READ|WRITE, then
+    // cap_restrict(CAP_READ) makes write() fail without closing the fd.
+    {
+        let path = b"/State/temp/sectest-cap\0";
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr() as *const libc::c_char,
+                libc::O_RDWR | libc::O_CREAT,
+                0o600 as libc::mode_t,
+            )
+        };
+        let mut ok = fd >= 0;
+        if fd >= 0 {
+            let mut info = [0u8; abi::security::CAP_INFO_SIZE];
+            let q = unsafe {
+                libc::cap_query(fd, info.as_mut_ptr() as *mut libc::c_void)
+            };
+            let ty = u32::from_le_bytes(info[0..4].try_into().unwrap());
+            let rights = u32::from_le_bytes(info[4..8].try_into().unwrap());
+            let r = unsafe {
+                libc::cap_restrict(fd, abi::security::CAP_READ)
+            };
+            let w = unsafe { libc::write(fd, b"x".as_ptr() as *const libc::c_void, 1) };
+            ok = ok
+                && q == 0
+                && ty == abi::security::CAP_TYPE_FILE
+                && rights & abi::security::CAP_READ != 0
+                && rights & abi::security::CAP_WRITE != 0
+                && r == 0
+                && w == -1
+                && unsafe { errno_now() } == libc::EACCES;
+            let _ = unsafe { x_close(fd) };
+            let _ = unsafe { libc::unlink(path.as_ptr() as *const libc::c_char) };
+        }
+        check("cap-rights-restrict", ok);
+    }
+
+    // T15b POSIX RLIMIT_NOFILE: run in a clean child so inherited fds do not
+    // make the result depend on earlier tests.
+    {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            for fd in 3..64 {
+                let _ = unsafe { libc::close(fd) };
+            }
+            let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) };
+            let low = libc::rlimit { rlim_cur: 6, rlim_max: old.rlim_max };
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) };
+            let mut n = 0usize;
+            let mut emfile = false;
+            while n < 8 {
+                let fd = unsafe {
+                    libc::open(b"/State\0".as_ptr() as *const libc::c_char, libc::O_RDONLY)
+                };
+                if fd < 0 {
+                    emfile = unsafe { errno_now() } == libc::EMFILE;
+                    break;
+                }
+                n += 1;
+            }
+            let ok = got == 0 && set == 0 && n == 3 && emfile;
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        } else if pid > 0 {
+            let mut status = 0;
+            let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+            check("rlimit-nofile", status == 0);
+        } else {
+            check("rlimit-nofile", false);
+        }
+    }
+
+    // T15c POSIX RLIMIT_NPROC is enforced at fork.
+    {
+        let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut old) };
+        let low = libc::rlimit { rlim_cur: 1, rlim_max: old.rlim_max };
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &low) };
+        let pid = unsafe { libc::fork() };
+        let denied = pid < 0 && unsafe { errno_now() } == libc::EAGAIN;
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        } else if pid > 0 {
+            let mut status = 0;
+            let _ = unsafe { libc::waitpid(pid, &mut status, 0) };
+        }
+        let restore = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &old) };
+        check("rlimit-nproc", got == 0 && set == 0 && denied && restore == 0);
+    }
+
+    // T16 audit: root can open the ring and read packed records.
+    if is_root {
+        let mut buf = [0u8; abi::security::AUDIT_RECORD_SIZE * 8];
+        let opened = unsafe { libc::audit_open(abi::security::AUDIT_OPEN_FROM_START) };
+        let n = if opened == 0 {
+            unsafe { libc::audit_read(buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+        } else {
+            -1
+        };
+        check("audit-open-read", opened == 0 && n >= abi::security::AUDIT_RECORD_SIZE as isize);
+    }
+
+    // T17 sandbox: READONLY_FS must deny a write open after entry.  This is
+    // deliberately last (policies are monotonic and cannot be removed).
+    {
+        let token = unsafe { libc::sandbox_create(abi::security::SB_READONLY_FS, 0) };
+        let entered = if token >= 0 {
+            unsafe { libc::sandbox_enter(token) }
+        } else {
+            -1
+        };
+        let fd = unsafe {
+            libc::open(
+                b"/State/temp/sectest-sb\0".as_ptr() as *const libc::c_char,
+                libc::O_WRONLY | libc::O_CREAT,
+                0o600 as libc::mode_t,
+            )
+        };
+        let denied = fd == -1 && unsafe { errno_now() } == libc::EPERM;
+        if fd >= 0 {
+            let _ = unsafe { x_close(fd) };
+        }
+        let mut info = [0u8; abi::security::SANDBOX_INFO_SIZE];
+        let q = unsafe {
+            libc::sandbox_query_policy(-1, info.as_mut_ptr() as *mut libc::c_void)
+        };
+        let flags = u32::from_le_bytes(info[0..4].try_into().unwrap());
+        check(
+            "sandbox-readonly-fs",
+            token >= 0
+                && entered == 0
+                && denied
+                && q == 0
+                && flags & abi::security::SB_READONLY_FS != 0,
+        );
+        if token >= 0 {
+            let _ = unsafe { x_close(token) };
+        }
+    }
+
+    // T18 privilege drop: irreversible, sets privilege_locked and rejects a later
+    // credential raise.
+    {
+        let r = unsafe { libc::privilege_drop(0) };
+        let mut info = [0u8; abi::security::CRED_INFO_SIZE];
+        let q = unsafe { libc::cred_get(info.as_mut_ptr() as *mut libc::c_void) };
+        let flags = u32::from_le_bytes(info[96..100].try_into().unwrap());
+        let raise = unsafe { libc::setuid(4242) };
+        check(
+            "privilege-drop",
+            r == 0
+                && q == 0
+                && flags & abi::security::CRED_FLAG_PRIVILEGE_LOCKED != 0
+                && raise == -1
+                && unsafe { errno_now() } == libc::EPERM,
+        );
+    }
+
     if FAILED.load(Ordering::SeqCst) {
         println!("dactest: FAIL");
         std::process::exit(1);

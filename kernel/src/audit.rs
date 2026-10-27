@@ -16,8 +16,12 @@ const ERRNO_MAX: usize = 8;
 
 #[derive(Clone, Copy)]
 pub struct AuditEntry {
+    /// Absolute sequence number, starting at 1.
+    pub seq: u64,
     pub pid: u32,
     pub euid: u32,
+    /// AUDIT_* class bit.
+    pub class: u32,
     pub op: [u8; OP_MAX],
     pub obj: [u8; OBJ_MAX],
     pub granted: bool,
@@ -34,12 +38,16 @@ struct Ring {
     total: u64,
     /// 因锁内截断等原因丢弃的记录数。
     dropped: u64,
+    /// AUDIT_* filter mask.  0 disables recording entirely.
+    filter: u32,
 }
 
 static RING: SpinLock<Ring> = SpinLock::new(Ring {
     buf: [AuditEntry {
+        seq: 0,
         pid: 0,
         euid: 0,
+        class: 0,
         op: [0; OP_MAX],
         obj: [0; OBJ_MAX],
         granted: false,
@@ -49,6 +57,7 @@ static RING: SpinLock<Ring> = SpinLock::new(Ring {
     len: 0,
     total: 0,
     dropped: 0,
+    filter: abi::security::AUDIT_ALL,
 });
 
 fn fill_tag(dst: &mut [u8], src: &[u8]) {
@@ -59,14 +68,30 @@ fn fill_tag(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-/// 记录一条审计事件。op/errno 用短标签（"access"/"exec"/"chmod"/"chown"/
-/// "cred"/"sticky"；errno 如 "EACCES"/"EPERM"，批准事件传 ""）。
+/// 记录一条 DAC 审计事件。op/errno 用短标签（"access"/"exec"/"chmod"/
+/// "chown"/"cred"/"sticky"；errno 如 "EACCES"/"EPERM"，批准事件传 ""）。
 pub fn record(op: &str, obj: &str, granted: bool, errno: &str) {
+    record_class(abi::security::AUDIT_DAC, op, obj, granted, errno);
+}
+
+/// 记录一条按 class 过滤的审计事件。安全子系统的所有新增事件都应走这里，
+/// 避免 DAC 热路径的过滤策略影响凭据/能力/沙箱事件。
+pub fn record_class(class: u32, op: &str, obj: &str, granted: bool, errno: &str) {
+    // Take the process-table lock *before* the audit ring: audit_set_filter
+    // takes PROCS -> RING, so the reverse order here would deadlock.
+    let pid = crate::sched::current_pid();
+    let euid = crate::security::current().euid;
     let mut r = RING.lock();
+    if r.filter & class == 0 {
+        return;
+    }
     let head = r.head;
+    let seq = r.total + 1;
     let slot = &mut r.buf[head];
-    slot.pid = crate::sched::current_pid();
-    slot.euid = crate::security::current().euid;
+    slot.seq = seq;
+    slot.pid = pid;
+    slot.euid = euid;
+    slot.class = class;
     fill_tag(&mut slot.op, op.as_bytes());
     fill_tag(&mut slot.obj, obj.as_bytes());
     fill_tag(&mut slot.errno, errno.as_bytes());
@@ -75,7 +100,65 @@ pub fn record(op: &str, obj: &str, granted: bool, errno: &str) {
     if r.len < AUDIT_CAP {
         r.len += 1;
     }
-    r.total += 1;
+    r.total = seq;
+}
+
+/// Next absolute sequence number (used by audit_open).
+pub fn next_seq() -> u64 {
+    RING.lock().total + 1
+}
+
+pub fn set_filter(mask: u32) {
+    RING.lock().filter = mask;
+}
+
+#[allow(dead_code)]
+pub fn filter() -> u32 {
+    RING.lock().filter
+}
+
+fn put_u32(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut [u8], off: usize, v: u64) {
+    out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Serialize up to `out.len() / AUDIT_RECORD_SIZE` entries newer than
+/// `cursor` (absolute seq).  Returns (bytes_written, next_cursor).
+pub fn read_since(cursor: u64, out: &mut [u8]) -> (usize, u64) {
+    const REC: usize = abi::security::AUDIT_RECORD_SIZE;
+    let max = out.len() / REC;
+    if max == 0 {
+        return (0, cursor);
+    }
+    let r = RING.lock();
+    let start = (r.head + AUDIT_CAP - r.len) % AUDIT_CAP;
+    let mut written = 0usize;
+    let mut next = cursor;
+    for i in 0..r.len {
+        let e = &r.buf[(start + i) % AUDIT_CAP];
+        if e.seq == 0 || e.seq < cursor {
+            continue;
+        }
+        if written / REC >= max {
+            break;
+        }
+        let rec = &mut out[written..written + REC];
+        rec.fill(0);
+        put_u64(rec, 0, e.seq);
+        put_u32(rec, 8, e.pid);
+        put_u32(rec, 12, e.euid);
+        put_u32(rec, 16, e.class);
+        put_u32(rec, 20, if e.granted { 1 } else { 0 });
+        rec[24..24 + OP_MAX].copy_from_slice(&e.op);
+        rec[32..32 + OBJ_MAX].copy_from_slice(&e.obj);
+        rec[80..80 + ERRNO_MAX].copy_from_slice(&e.errno);
+        written += REC;
+        next = e.seq + 1;
+    }
+    (written, next)
 }
 
 /// 按最旧→最新顺序遍历快照（在锁内逐条回调；回调不得再拿 RING 锁）。

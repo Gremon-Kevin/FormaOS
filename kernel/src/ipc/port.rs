@@ -78,6 +78,7 @@ fn cap_retain(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_addref(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_addref(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_addref(*id),
+        CapObject::Sandbox(id) => crate::security::sandbox::addref(*id),
         _ => {}
     }
 }
@@ -89,6 +90,7 @@ fn cap_release(c: &CapObject) {
         CapObject::Signal(id) => crate::ipc::signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc::shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc::namespace::ns_close(*id),
+        CapObject::Sandbox(id) => crate::security::sandbox::close(*id),
         _ => {}
     }
 }

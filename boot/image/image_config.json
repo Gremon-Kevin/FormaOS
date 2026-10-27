@@ -720,6 +720,12 @@
         "source_path": "userspace/target/x86_64-forma/release/stdhello",
         "required": false
       },
+      {
+        "name": "asynctest",
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/asynctest",
+        "required": false
+      },
       "stdthread",
       "schedstress",
       "timerfdtest",
@@ -760,6 +766,8 @@
       "dactest",
       "nettest",
       "enosys",
+      "timedwaitprobe",
+      "sigqueueprobe",
       "cjkout",
       "netstd",
       "nettcp",

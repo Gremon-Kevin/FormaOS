@@ -120,6 +120,9 @@ pub fn swap_out_pass(procs: &mut [Process]) -> usize {
             if freed >= PASS_LIMIT {
                 break 'outer;
             }
+            if vma.prot & crate::vmm::VMA_PINNED != 0 {
+                continue;
+            }
             // 遍历页表项，识别可换出的冷页。
             let mut page = vma.base;
             // 跳过不可换出页（内核/共享/PIN）。

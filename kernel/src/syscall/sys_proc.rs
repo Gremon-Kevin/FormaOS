@@ -949,6 +949,9 @@ pub(super) fn sys_thread_exit(code: i32) -> i32 {
 /// privileged callers replace ruid/euid/suid wholesale; unprivileged callers
 /// may only move the effective uid onto the real or saved uid.
 pub(super) fn sys_setuid(uid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut creds = process::table_locked()[slot].creds;
     if !creds.setuid(uid) {
@@ -968,6 +971,9 @@ pub(super) fn sys_system_write(enable: u32) -> i32 {
     if enable > 1 {
         return EINVAL;
     }
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
     if !procs[slot].creds.is_root() {
@@ -981,6 +987,9 @@ pub(super) fn sys_system_write(enable: u32) -> i32 {
 pub(super) fn sys_setgid(gid: u32) -> i32 {
     if gid > u16::MAX as u32 {
         return EINVAL;
+    }
+    if crate::security::privilege_locked() {
+        return EPERM;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut creds = process::table_locked()[slot].creds;
@@ -1071,10 +1080,13 @@ fn audit_cred(tag: &str, value: u32) {
         }
     }
     let obj = core::str::from_utf8(&buf[..len]).unwrap_or("");
-    crate::audit::record("cred", obj, true, "");
+    crate::audit::record_class(abi::security::AUDIT_CRED, "cred", obj, true, "");
 }
 
 pub(super) fn sys_seteuid(uid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let mut creds = current_creds();
     if !creds.seteuid(uid) {
         return EPERM;
@@ -1088,6 +1100,9 @@ pub(super) fn sys_seteuid(uid: u32) -> i32 {
 }
 
 pub(super) fn sys_setegid(gid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let gid = match opt_gid(gid) {
         Ok(Some(g)) => g,
         Ok(None) => return 0,
@@ -1103,6 +1118,9 @@ pub(super) fn sys_setegid(gid: u32) -> i32 {
 }
 
 pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let mut creds = current_creds();
     if !creds.setreuid(opt_uid(ruid), opt_uid(euid)) {
         return EPERM;
@@ -1116,6 +1134,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> i32 {
 }
 
 pub(super) fn sys_setregid(rgid: u32, egid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let rgid = match opt_gid(rgid) {
         Ok(v) => v,
         Err(e) => return e,
@@ -1134,6 +1155,9 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> i32 {
 }
 
 pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let mut creds = current_creds();
     if !creds.setresuid(opt_uid(ruid), opt_uid(euid), opt_uid(suid)) {
         return EPERM;
@@ -1147,6 +1171,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> i32 {
 }
 
 pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     let rgid = match opt_gid(rgid) {
         Ok(v) => v,
         Err(e) => return e,
@@ -1238,6 +1265,9 @@ pub(super) fn sys_getgroups(gidsetsize: u32, list: u64) -> i32 {
 
 /// setgroups(2): root only; at most NGROUPS_MAX entries.
 pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
+    if crate::security::privilege_locked() {
+        return EPERM;
+    }
     if !current_creds().is_root() {
         return EPERM;
     }
@@ -1261,7 +1291,7 @@ pub(super) fn sys_setgroups(gidsetsize: u32, list: u64) -> i32 {
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     process::table_locked()[slot].creds.groups = groups;
-    crate::audit::record("cred", "setgroups", true, "");
+    crate::audit::record_class(abi::security::AUDIT_CRED, "cred", "setgroups", true, "");
     0
 }
 
@@ -1306,6 +1336,20 @@ pub(super) fn sys_fork() -> i32 {
         .position(|&b| b == 0)
         .unwrap_or(process::PROC_NAME_LEN);
     let name_str = core::str::from_utf8(&name[..nlen]).unwrap_or("?");
+
+    // POSIX RLIMIT_NPROC is per real uid.
+    let nproc = process::table_locked()[parent_slot].rlimits
+        [abi::resource::RLIMIT_NPROC as usize]
+        .cur;
+    if nproc != abi::resource::RLIM_INFINITY {
+        let count = process::table_locked()
+            .iter()
+            .filter(|p| p.is_alive() && p.creds.ruid == creds.ruid)
+            .count();
+        if count as u64 >= nproc {
+            return EAGAIN;
+        }
+    }
 
     let child_pid = match process::spawn(name_str, parent_pid) {
         Ok(p) => p,
@@ -1422,7 +1466,7 @@ pub(super) fn sys_fork() -> i32 {
     child_pid as i32
 }
 
-pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
+pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
     let exec_t0 = crate::time::now_ns();
     let mut pbuf = [0u8; 256];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
@@ -1484,7 +1528,50 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
 
     let mut env_store = alloc::vec::Vec::new();
     let mut env_len = alloc::vec::Vec::new();
-    {
+    if envp_ptr != 0 {
+        // execve(2): a non-NULL envp replaces the environment.  NULL keeps the
+        // inherited environment for the path-only execve callers in this tree.
+        let mut i = 0usize;
+        loop {
+            let mut ptr_bytes = [0u8; 8];
+            if copy_from_user(envp_ptr + (i * 8) as u64, &mut ptr_bytes).is_err() {
+                return EFAULT;
+            }
+            let strptr = u64::from_le_bytes(ptr_bytes);
+            if strptr == 0 {
+                break;
+            }
+            if i >= 256 {
+                return E2BIG;
+            }
+            let start = env_store.len();
+            loop {
+                let mut byte = [0u8; 1];
+                if copy_from_user(strptr + (env_store.len() - start) as u64, &mut byte).is_err() {
+                    return EFAULT;
+                }
+                if byte[0] == 0 {
+                    break;
+                }
+                if env_store.len() >= process::ENV_BYTES {
+                    return E2BIG;
+                }
+                if env_store.try_reserve(1).is_err() {
+                    return ENOMEM;
+                }
+                env_store.push(byte[0]);
+            }
+            if env_store.len() + 1 > process::ENV_BYTES {
+                return E2BIG;
+            }
+            if env_store.try_reserve(1).is_err() || env_len.try_reserve(1).is_err() {
+                return ENOMEM;
+            }
+            env_store.push(0);
+            env_len.push(env_store.len() - start);
+            i += 1;
+        }
+    } else {
         let pid = sched::current_pid();
         let procs = process::table_locked();
         if let Some(proc) = procs.iter().find(|p| p.pid == pid) {
@@ -1518,11 +1605,17 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     // (procfs/service) nodes carry no x bit and are rejected here.
     if let Err(e) = crate::vfs::check_access(path, crate::security::Access::Execute) {
         let is_missing = matches!(e, crate::vfs::Errno::ENOENT);
-        crate::audit::record("exec", path, false, if is_missing { "ENOENT" } else { "EACCES" });
+        crate::audit::record_class(
+            abi::security::AUDIT_EXEC,
+            "exec",
+            path,
+            false,
+            if is_missing { "ENOENT" } else { "EACCES" },
+        );
         crate::println!("[dbg] exec check_access failed path={} err={:?}", path, e);
         return if is_missing { ENOENT } else { EACCES };
     }
-    crate::audit::record("exec", path, true, "");
+    crate::audit::record_class(abi::security::AUDIT_EXEC, "exec", path, true, "");
     // POSIX setuid/setgid-exec: capture the image owner before any table
     // lock is taken (stat needs the process table for cwd resolution).
     let exec_bits = match crate::vfs::stat(path) {
@@ -1533,6 +1626,10 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
         }
         Err(_) => (false, false, 0u32, 0u16, 0u64),
     };
+    // privilege_locked (and its sandbox equivalent) suppresses setuid/setgid on
+    // exec; the image is still executable, but credentials cannot be raised.
+    let suppress_setid = crate::security::privilege_locked()
+        || crate::security::sandbox_denied(abi::security::SB_PRIVILEGE_LOCKED);
 
     let loaded = match elf::load(path) {
         Ok(l) => {
@@ -1550,7 +1647,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     // (彻底方案是按打开的 fd 加载,侵入 elf::load,暂以复核收窄窗口。)
     if let Ok(st) = crate::vfs::stat(path) {
         if exec_bits.4 != 0 && st.ino != exec_bits.4 {
-            crate::audit::record("exec", path, false, "EAGAIN");
+            crate::audit::record_class(abi::security::AUDIT_EXEC, "exec", path, false, "EAGAIN");
             return EAGAIN;
         }
     }
@@ -1605,16 +1702,25 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64) -> i32 {
     vmm::free_user_pd(&old_pd);
 
     procs[slot].page_dir = loaded.pd;
+    // Commit the environment that was placed on the new stack.  This is the
+    // environment inherited by a later fork/exec and exposed via /proc.
+    {
+        let mut block = [0u8; process::ENV_BYTES];
+        let n = env_store.len().min(process::ENV_BYTES);
+        block[..n].copy_from_slice(&env_store[..n]);
+        procs[slot].env = block;
+        procs[slot].env_len = n as u16;
+    }
     // Apply setuid/setgid-exec: effective and saved ids adopt the image
     // owner; real ids are untouched (POSIX behaviour).
     {
         let (suid, sgid, img_uid, img_gid, _) = exec_bits;
         let creds = &mut procs[slot].creds;
-        if suid {
+        if suid && !suppress_setid {
             creds.euid = img_uid;
             creds.suid = img_uid;
         }
-        if sgid {
+        if sgid && !suppress_setid {
             creds.egid = img_gid;
             creds.sgid = img_gid;
         }

@@ -375,6 +375,75 @@ pub(super) fn sys_sigrestorer(addr: u64) -> i32 {
     0
 }
 
+/// `sigqueue(pid, sig, sigval)` —— 带值投递（POSIX.1b）。
+///
+/// 标准信号不排队：同号信号只保留最近一次携带的值，这与 POSIX 对非实时
+/// 信号的定义一致；权限检查与 `kill` 完全相同（不新增投递通道）。
+pub(super) fn sys_sigqueue(pid: i32, sig: u32, value: u64) -> i32 {
+    sigqueue_post(pid, sig, value, process::SI_QUEUE)
+}
+
+/// 内核/库内部完成事件的投递（`sigevent` 的 SIGEV_SIGNAL 形态）。
+/// 与 `sigqueue` 同一通道，只是 `si_code` 由调用方给出：
+/// `SI_TIMER`（timer_create）、`SI_MESGQ`（mq_notify）、`SI_ASYNCIO`（AIO）。
+pub(super) fn sys_sigevent(pid: i32, sig: u32, value: u64, code: i32) -> i32 {
+    if !(-4..=0).contains(&code) {
+        return EINVAL;
+    }
+    sigqueue_post(pid, sig, value, code as i16)
+}
+
+fn sigqueue_post(pid: i32, sig: u32, value: u64, code: i16) -> i32 {
+    if sig == 0 || sig >= process::NSIG as u32 {
+        return EINVAL;
+    }
+    let (me_uid, me_sid) = kill_caller_identity();
+    let me_pid = crate::sched::current_pid();
+    let targets: alloc::vec::Vec<u32> = if pid > 0 {
+        alloc::vec![pid as u32]
+    } else {
+        let gid = effective_group(pid);
+        process::table_locked()
+            .iter()
+            .filter(|p| p.is_alive() && proc_group(p) == gid)
+            .map(|p| p.pid)
+            .collect()
+    };
+    if targets.is_empty() {
+        return ESRCH;
+    }
+    if !kill_permitted(me_uid, me_sid, &targets, sig) {
+        return EPERM;
+    }
+    let mut info = process::SigInfo::user();
+    info.value = value;
+    info.code = code;
+    info.sender = me_pid;
+    info.uid = me_uid as u32;
+    let mut blocked = alloc::vec::Vec::new();
+    let mut procs = process::table_locked();
+    for target_pid in targets {
+        let Some(target) = procs.iter_mut().find(|p| p.pid == target_pid && p.is_alive()) else {
+            continue;
+        };
+        target.sig_info[sig as usize] = info;
+        target.sig_pending |= 1u64 << sig;
+        for t in target.threads.iter_mut() {
+            if t.state == process::ThreadState::Blocked {
+                blocked.push((target.pid, t.tid));
+            }
+        }
+        if target.state == process::ProcState::Sleeping {
+            target.state = process::ProcState::Running;
+        }
+    }
+    drop(procs);
+    for (wpid, wtid) in blocked {
+        crate::sched::wake_thread(wpid, wtid);
+    }
+    0
+}
+
 pub(super) fn sys_sigprocmask(how: u32, set: u32) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let mut procs = process::table_locked();
@@ -547,13 +616,16 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
 }
 
 fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
-    let (restorer, saved_blocked, pid) = {
+    let (restorer, saved_blocked, pid, info) = {
         let mut procs = process::table_locked();
         let restorer = procs[slot].sig_restorer;
         let saved_blocked = procs[slot].sig_blocked;
         let pid = procs[slot].pid;
+        // 取走本次投递携带的值并复位：下一次 kill() 不得继承旧 si_value。
+        let info = procs[slot].sig_info[sig as usize];
+        procs[slot].sig_info[sig as usize] = process::SigInfo::user();
         procs[slot].sig_blocked |= 1u64 << sig;
-        (restorer, saved_blocked, pid)
+        (restorer, saved_blocked, pid, info)
     };
 
     // FPU 保存(存量修复,见 SigFrame 注释):TS=0 时 xsave 活寄存器;
@@ -580,10 +652,17 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         }
     };
 
-    // siginfo 块内容:si_signo / si_code=SI_USER,其余为零。
+    // siginfo 块内容：si_signo / si_code / si_pid / si_uid / si_value。
+    // 标准信号不排队，值来自 sig_info[sig]（sigqueue/内核事件写入）。
     let mut si_block = [0u8; 128];
     si_block[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
-    si_block[8..12].copy_from_slice(&1i32.to_le_bytes());
+    si_block[8..12].copy_from_slice(&(info.code as i32).to_le_bytes());
+    si_block[16..20].copy_from_slice(&(info.sender as i32).to_le_bytes());
+    si_block[20..24].copy_from_slice(&(info.uid as i32).to_le_bytes());
+    if info.code != process::SI_USER {
+        // _rt.si_sigval / SI_TIMER 的 si_sigval 在本 ABI 统一放在 24..32。
+        si_block[24..32].copy_from_slice(&info.value.to_le_bytes());
+    }
 
     let sf = SigFrame {
         rip: f.rip,

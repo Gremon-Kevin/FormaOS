@@ -289,7 +289,7 @@ function defaultSmp() {
 // 一个受控的 QEMU 实例
 class Vm {
   constructor(opts = {}) {
-    this.disk    = opts.disk || path.join(ROOT, 'disk.img');
+    this.disk    = opts.disk || process.env.FORMA_TEST_DISK || path.join(ROOT, 'disk.img');
     this.smp     = opts.smp || defaultSmp();
     this.mem     = opts.mem || process.env.FORMA_QEMU_MEM || '256M';
     this.extra   = opts.extra || [];

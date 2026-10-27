@@ -1,0 +1,172 @@
+# 设计提案 0003：通用基础设施（POSIX 契约，P1–P3 合并交付）
+
+状态：**APPROVED（2026-10-27）— 进入实现。**
+范围：**P1 + P2 + P3 一次性交付**（截止唤醒/实时信号 → 异步与通知 → 内存对象与配额）。
+不在本批：P4 `SCHED_SPORADIC`、P5 兼容性收敛（依赖本批，单独排期）。
+上级文档：`posix-infrastructure.md`、`architecture-review-2026-10-26.md`、`0001`、`0002`。
+
+## 0. 一句话
+
+把 POSIX 的**实时档**（.1b/.1c）做完整：时间、信号、完成、队列、共享内存、配额。
+媒体创意与 AI 只作为验收负载；内核 ABI 保持 Forma 自有编号。
+
+## 1. 三条约束
+
+1. **只有通用基础设施进 OS 表面。** 判断标准沿用 `posix-infrastructure.md` §1 四条：
+   对普通 POSIX 程序有意义、无需声明自己是媒体/AI 程序、能用 POSIX 对象表达、安全边界通用。
+2. **只符合 POSIX，不模仿 Linux**：新能力优先取自 POSIX 有而 Linux 缺失或模型不同的语义；
+   新 syscall 用 Forma 自有号段；不复刻 epoll/io_uring/eventfd/`SCHED_DEADLINE`/cgroup/seccomp。
+3. **（2026-10-27 批准修订）允许新增 OS 级对象**，但必须通过 §8 红线与 §1 四条；
+   媒体/AI 专用对象仍然不做。
+
+> 决策 5 由「不新增 OS 级媒体对象」改为「**可以新增，但必须是通用对象**」。
+> 判据不变：环形缓冲/完成对象/时钟域如果对所有程序有意义就可以进 OS 表面；
+> 「媒体流/镜头/素材」这类语义仍然只能留在用户态。
+
+## 2. 现代环境基线（本批实现的验收前提）
+
+不是功能，是**必须同时满足的形态要求**：
+
+| # | 要求 | 本批如何体现 |
+|---|---|---|
+| 1 | **64 位时间、纳秒精度**，无 Y2038 | 所有新接口用 `timespec`(64/64) 或绝对 ns；内核只暴露 `now_ns`，不暴露 tick |
+| 2 | **O(1) 控制面**，唤醒路径不扫全表 | 截止唤醒用定时器堆；对象等待用对象内等待队列，不扫 `PROCS` |
+| 3 | **不在持锁/关中断期间做用户拷贝** | 新的 IPC/队列路径只拷元数据；大块数据走 `shm`+`mmap` |
+| 4 | **能力默认拒绝** | 新对象（mq/sem/shm/timer/aio）创建时派生最小 rights，跨进程传递必须显式 |
+| 5 | **异步是一等形态** | `sigevent` 统一完成投递；`pselect` 统一就绪；不发明第二套事件循环 |
+| 6 | **可观测** | 每对象计数（入队/丢弃/超时/超配额），不是事后 `serial_hex_line` 取证 |
+| 7 | **可复现构建、可离线** | `build.js` 支持 `CARGO_NET_OFFLINE=1`；镜像构建不依赖网络索引 |
+| 8 | **多核可伸缩** | 对象锁按对象分片；截止唤醒跨核 IPI；不在新路径引入新的全局锁 |
+| 9 | **失败可降级** | 超配额返回 `EAGAIN/ENOMEM`，不 panic、不静默丢数据 |
+
+## 3. 为什么"照 POSIX 做"就不像 Linux
+
+| POSIX 原语 | Linux 的实际形态 | 我们采用 POSIX 的理由 |
+|---|---|---|
+| `SCHED_SPORADIC`（period+budget+补充） | 未实现 | 周期预算的 POSIX 原生答案（P4） |
+| `aio_*` + `sigevent` | 用户态线程池拼装，语义弱 | 完成通知统一模型 |
+| `mq_*` / `sem_*` | 被 epoll/eventfd/io_uring 取代 | 队列/信号量是通用对象 |
+| `pselect` 原子掩码 | 有 | 无冲突，直接做 |
+| `timer_create` + `sigevent` | 常被 timerfd 取代 | 定时器应能投递信号/线程 |
+| 就绪/完成 | epoll / io_uring 两套私有模型 | `poll` 就绪 + `sigevent`/AIO 完成 |
+
+## 4. 依赖顺序与工作包（P1–P3 合并）
+
+```text
+WP0 构建/观测基线
+WP1 截止唤醒 ──┬─→ WP4 timedwait/timedreceive
+               ├─→ WP6 pselect 超时
+               └─→ WP7 aio_suspend 超时
+WP2 siginfo/sigqueue/sigevent ──┬─→ WP3 timer_create
+                                ├─→ WP5 mq_notify
+                                └─→ WP7 AIO 完成投递
+WP8 shm_open + mmap ──→ WP9 mlock/RLIMIT
+WP8 ──→ WP4 命名信号量（shm 支撑）
+```
+
+| WP | 内容 | 内核改动 | 验收 |
+|---|---|---|---|
+| **WP0** | 离线构建 + `jitterprobe` 基线 | 无 | `CARGO_NET_OFFLINE=1` 可构建；产出 p50/p99/max 抖动数字 |
+| **WP1** | 截止唤醒：一次阻塞、绝对截止、到点返回 | 定时器堆唤醒 + 跨重放截止保持（FUTEX_WAIT 超时为首个客户端） | `pthread_cond_timedwait` 真 `ETIMEDOUT`（`timedwaitprobe`）；顺带清掉生产路径的调试打印 |
+| **WP2** | `siginfo`/`sigqueue`/`sigaltstack`/`SA_SIGINFO`/`sigevent` | 信号队列带 `sigval`；`sigevent` → 信号/线程投递 | `sigqueue` 值可达；`sigaltstack` 生效 |
+| **WP3** | `timer_create/settime/gettime/delete` | 复用定时器堆，投递走 `sigevent` | 周期/单次/绝对三种；精度 ≤ 2 tick |
+| **WP4** | `sem_open/init/wait/timedwait/post/getvalue/close/unlink/destroy` | 无（futex + shm 组合） | 跨进程计数；`sem_timedwait` 到点 `ETIMEDOUT` |
+| **WP5** | `mq_open/send/receive/timedreceive/notify/getattr/setattr/close/unlink` | 内核小对象表 + 每队列锁 | 跨进程收发；`mq_notify` 投递；满队列 `EAGAIN` |
+| **WP6** | `pselect`（原子 sigmask） | 复用 poll 路径 | 等待与信号不丢；超时精度 |
+| **WP7** | `aio_read/write/error/return/suspend/cancel` | 无（libsystem 线程池 + `sigevent`） | 信号/轮询两种完成；`aio_suspend` 超时 |
+| **WP8** | `shm_open/shm_unlink/ftruncate/mmap(MAP_SHARED)` | `ShmRegion` 加名字/权限/引用计数 | unlink 后 fd 与映射仍有效 |
+| **WP9** | `mlock/munlock/mlockall/munlockall` + `RLIMIT_MEMLOCK/AS/DATA/STACK` | VMA pinned 位 + 记账点 | 超限 `ENOMEM`；换出压力下 pinned 页不动 |
+
+**顺序理由**（不是偏好）：
+
+- `WP1` 是 `sem_timedwait`/`mq_timedreceive`/`aio_suspend`/`pselect` 的共同前置，先做。
+- `WP2` 是 `timer_create`/`mq_notify`/AIO 完成的共同前置，和 `WP1` 并行开发、先合并。
+- `WP4` 的**命名信号量**需要 `WP8` 的内存对象（否则只能用内核对象，违背最小化），所以 `WP8` 提到 `WP4` 前。
+- `WP7` 依赖 `WP1`（超时）+ `WP2`（完成投递）+ `WP6`（`aio_suspend` 就绪），放最后。
+
+## 5. 内核 / 用户态分工
+
+内核只加四类**机制**，无媒体名词：
+
+| 机制 | 形态 | 归属 WP |
+|---|---|---|
+| 截止唤醒 | 绝对单调截止 + 定时器堆 + 跨核唤醒 | WP1 |
+| 完成投递 | `sigevent` → 信号 / 线程 | WP2 |
+| 内存对象 | 名字表 + pin 计数 + IOMMU 域 + 记账 | WP8/WP9 |
+| 队列对象 | 每队列锁 + 容量/优先级 + 通知 | WP5 |
+
+用户态承载：环形缓冲、管线图、时钟域绑定。**允许**做成 OS 级对象（决策 5 修订），
+但必须先在 `WP5`/`WP8` 之后用测量证明「`mq + shm + poll` 组合不够」，否则优先用组合。
+
+## 6. 验收
+
+**A. 一致性（主验收）**：每个 WP 对照 POSIX.1-2017 章节列函数清单，逐条用例，
+命名与 §4 表格一一对应。不引入 Linux 测试套件。
+
+**B. 场景负载（辅助验收，只证明基础设施够用）**：
+
+| 负载 | 指标 |
+|---|---|
+| 周期任务 | `deadline_wait` 下唤醒抖动 p99 ≤ 2 tick |
+| 大对象共享 | 跨进程 `shm` 零拷贝，内核拷贝次数 = 0 |
+| 异步完成 | 64 个并发 AIO 完成，信号/轮询两种观察方式均无丢失 |
+
+指标不达标时，修**通用机制**（配额/预算/唤醒路径），不新增专用接口。这是防止
+「benchmark 倒逼专用通道」的闸门。
+
+## 7. 红线清单（评审每个 WP 时逐条过）
+
+1. 新增 Linux 私有对象/模型（epoll、io_uring、eventfd 语义、netlink、cgroup、seccomp、LSM hook）。
+2. 新 syscall 占用 Linux 号段，或照抄 Linux 语义缺陷。
+3. 引入「媒体/AI 专用」设备、通道、对象、调度类或特权 syscall。
+4. 用内核策略（格式、编解码、路由、优先级决策）替代用户态决策。
+5. 为某个 benchmark 在通用原语上开特判分支。
+6. 在持全局锁/关中断期间做用户拷贝或大块内存操作。
+
+## 8. 与既有文档的关系
+
+- `posix-infrastructure.md`：本提案细化 §3/§6，顺序改为依赖驱动；§5 非目标继续有效，追加 §7 红线。
+- `0001`：**Tokio 不在本批范围**，其集成单独排期；任何 WP 的验收都不得依赖 Tokio。
+  其 §4.1/§4.2 并入 WP8/WP9。
+- `0002`：技术实现保留，**动机改写**为 POSIX 超时语义（不是 Linux futex 兼容）。
+- 架构审阅条目：C6/G3（重放与粒度）→ WP1；B3/B4（能力真执行）→ WP5/WP8；
+  C1/C4（全局锁/IF=0）→ 现代环境基线 #3/#8，作为约束而非独立目标。
+
+## 9. 批准记录（2026-10-27）
+
+| # | 决策 | 结果 |
+|---|---|---|
+| 1 | 验收以 POSIX 章节为主、场景负载为辅 | **同意** |
+| 2 | P1 先做截止唤醒 + siginfo/sigqueue/sigevent | **同意，且 P1/P2/P3 合并交付** |
+| 3 | `SCHED_SPORADIC` 作为周期预算的 POSIX 答案，不引入 `SCHED_DEADLINE` | **同意**（P4 落地） |
+| 4 | 新 syscall 用 Forma 自有号段，存量不动 | **同意** |
+| 5 | 用户态不新增 OS 级媒体对象 | **修订为：可以新增，但必须是通用对象** |
+
+## 10. 本批完成定义（DoD）
+
+- WP1–WP9 各自的 POSIX 章节用例全绿，且无 Linux 私有形态（§7 逐条过）。
+- 不再以 `asynctest`/Tokio 作为任何验收条件；WP1 用 `timedwaitprobe`（纯 POSIX）验证超时语义。
+- `jitterprobe` 有可复现数字（p50/p99/max）。
+- 新增/修改的 syscall 全部落在 Forma 号段，`shared/abi` 与 libc 声明同步，`docs` 回写。
+- 生产路径无临时调试打印（`[CVM]`、`[PST]` 之类）；观测统一走计数/trace 接口。
+- 过程中若发现需要偏离本提案，先改文档再改代码。
+
+## 11. 实施进度（2026-10-27）
+
+| WP | 状态 | 证据 |
+|---|---|---|
+| WP1 截止唤醒 | **已落地** | `timedwaitprobe` ALL GREEN（7 项）；`enosys` PASS |
+| WP2 siginfo/sigqueue/sigevent | **核心已落地**（缺 `sigaltstack`/`SA_ONSTACK`） | `sigqueueprobe` ALL GREEN（9 项） |
+| WP3 timer_create | **SIGEV_SIGNAL 已带值**（仍每定时器一线程；`SIGEV_THREAD` 未做） | `sigqueueprobe` 的 `si_code == SI_TIMER` + `si_value` |
+| WP4 sem | 已有 `sem_init/wait/trywait/post/destroy`（`pshared` 仍 ENOSYS）；缺 `sem_timedwait/getvalue/open` | — |
+| WP5 mq | 未开始 | — |
+| WP6 pselect | 未开始 | — |
+| WP7 AIO | 未开始 | — |
+| WP8 shm_open | 未开始；**已确认 `sys_mmap` 不认 `ShmRegion` fd**，非小改 | — |
+| WP9 mlock/RLIMIT | 未开始 | — |
+
+新增 syscall（Forma 私有段）：`SYS_SIGQUEUE=693`、`SYS_SIGEVENT=694`。
+
+实测发现（需在 WP1.1 修）：**超时唤醒仍是 10ms tick 量化**——1ms 超时实测 ~10ms，
+30ms 超时实测 ~61ms，20ms 定时器实测 ~69ms。功能正确、精度未达标，`arm_timer_deadline_ns`
+这条 one-shot 路径没有真正摆脱 tick 驱动。

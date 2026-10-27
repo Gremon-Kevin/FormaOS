@@ -8,10 +8,12 @@
 
 'use strict';
 const fs   = require('fs');
+const os   = require('os');
 const path = require('path');
 const { stopAllVms, resetAllVms } = require('./testlib');
 
 const TESTS_DIR = path.join(__dirname, 'cases');
+const SOURCE_DISK = path.join(__dirname, '..', '..', 'disk.img');
 
 async function main() {
   const filter = process.argv.slice(2);
@@ -23,7 +25,12 @@ async function main() {
   if (files.length === 0) { console.log('没有匹配的用例'); process.exit(1); }
 
   const results = [];
-  for (const f of files) {
+  for (const [index, f] of files.entries()) {
+    // 每个用例使用独立的 disk.img 副本：前一个用例的 fs 写入/rename/journal
+    // 残留会污染后一个用例（已知 KI-4），全量跑时表现为随机 #PF/超时。
+    const tempDisk = path.join(os.tmpdir(), `forma-test-${process.pid}-${index}.img`);
+    fs.copyFileSync(SOURCE_DISK, tempDisk);
+    process.env.FORMA_TEST_DISK = tempDisk;
     const mod = require(path.join(TESTS_DIR, f));
     const name = mod.name || path.basename(f, '.js');
     process.stdout.write(`\n[RUN ] ${name} — ${mod.desc || ''}\n`);
@@ -37,11 +44,14 @@ async function main() {
       const ms = Date.now() - t0;
       console.log(`[FAIL] ${name} (${ms}ms): ${e.message}`);
       results.push({ name, ok: false, ms, err: e.message });
+    } finally {
+      // 每个测试后无条件重置:取证类测试(bootprobe 等)会 quit+kill 共享
+      // QEMU,复用已死实例会让后续测试全部打在死 socket 上(曾致 shfeat
+      // 假三重错误)。
+      await resetAllVms();
+      delete process.env.FORMA_TEST_DISK;
+      try { fs.rmSync(tempDisk, { force: true }); } catch {}
     }
-    // 每个测试后无条件重置:取证类测试(bootprobe 等)会 quit+kill 共享
-    // QEMU,复用已死实例会让后续测试全部打在死 socket 上(曾致 shfeat
-    // 假三重错误)。
-    await resetAllVms();
   }
 
   const pass = results.filter(r => r.ok).length;

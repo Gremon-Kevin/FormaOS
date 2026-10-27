@@ -3,6 +3,46 @@
 //   rename / mkdir / rmdir / getcwd / rtc_read
 
 use super::*;
+
+/// Rights granted to a file descriptor at open time.  The capability table is
+/// the enforcement point for read/write; deriving rights from the access mode
+/// keeps O_RDONLY/O_WRONLY/O_RDWR meaningful even after cap_restrict.
+fn file_rights(vfs_flags: u8) -> u32 {
+    let mut rights = process::CAP_DUP | process::CAP_TRANSFER;
+    if vfs_flags & 0x03 != O_WRONLY {
+        rights |= process::CAP_READ;
+    }
+    if vfs_flags & 0x03 != O_RDONLY {
+        rights |= process::CAP_WRITE;
+    }
+    rights
+}
+
+fn read_right_mask(object: &CapObject) -> u32 {
+    match object {
+        CapObject::File(_)
+        | CapObject::PtyMaster(_)
+        | CapObject::PtySlave(_)
+        | CapObject::TimerFd(_)
+        | CapObject::Socket(_)
+        | CapObject::PortRecv(_)
+        | CapObject::Stdin => process::CAP_READ,
+        _ => 0,
+    }
+}
+
+fn write_right_mask(object: &CapObject) -> u32 {
+    match object {
+        CapObject::File(_)
+        | CapObject::PtyMaster(_)
+        | CapObject::PtySlave(_)
+        | CapObject::Socket(_)
+        | CapObject::PortSend(_)
+        | CapObject::Stdout
+        | CapObject::Stderr => process::CAP_WRITE,
+        _ => 0,
+    }
+}
 use crate::sync::mutex::Mutex;
 use crate::sync::condvar::Condvar;
 use alloc::collections::BTreeMap;
@@ -109,6 +149,10 @@ pub(super) fn sys_lseek(fd: u32, offset: i64, whence: u32) -> i64 {
 }
 
 pub(super) fn sys_ftruncate(fd: u32, len: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    if !fd_entry(slot, fd as usize).has(process::CAP_WRITE) {
+        return EPERM;
+    }
     let vfd = match resolve_vfd(fd) {
         Ok(v) => v,
         Err(e) => return e,
@@ -231,7 +275,8 @@ pub(super) fn sys_access(path_ptr: u64, mode: u32) -> i32 {
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
-    vfs::access(str_from_buf(&pbuf), mode as u8).map_or_else(map_vfs_errno, |_| 0)
+    // POSIX access(2): real uid/gid, not effective.
+    vfs::access(str_from_buf(&pbuf), mode as u8, false).map_or_else(map_vfs_errno, |_| 0)
 }
 
 pub(super) fn sys_umask(mask: u32) -> i32 {
@@ -290,14 +335,18 @@ pub(super) fn sys_mkdirat(dirfd: i32, path_ptr: u64, mode: u32) -> i32 {
     }
 }
 
-pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) -> i32 {
+pub(super) fn sys_faccessat(dirfd: i32, path_ptr: u64, mode: u32, flags: u32) -> i32 {
+    const AT_EACCESS: u32 = 0x200;
+    if flags & !AT_EACCESS != 0 {
+        return EINVAL;
+    }
     let mut path = [0u8; vfs::MAX_PATH];
     let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
         Ok(n) => n,
         Err(e) => return e,
     };
     let name = core::str::from_utf8(&path[..len]).unwrap_or("");
-    vfs::access(name, mode as u8).map_or_else(map_vfs_errno, |_| 0)
+    vfs::access(name, mode as u8, flags & AT_EACCESS != 0).map_or_else(map_vfs_errno, |_| 0)
 }
 
 pub(super) fn sys_fchmodat(dirfd: i32, path_ptr: u64, mode: u32, _flags: u32) -> i32 {
@@ -500,6 +549,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
+    if !entry.has(read_right_mask(&entry.object)) {
+        return EACCES;
+    }
 
     match entry.object {
         CapObject::None => EBADF,
@@ -1070,6 +1122,9 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     if entry.is_free() {
         return EBADF;
     }
+    if !entry.has(write_right_mask(&entry.object)) {
+        return EACCES;
+    }
     match entry.object {
         CapObject::None => EBADF,
         CapObject::Stdout | CapObject::Stderr => {
@@ -1218,7 +1273,15 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     }
     let path = str_from_buf(&pbuf);
 
-
+    // Sandbox: /dev and /sys are device/control surfaces, not ordinary files.
+    if crate::security::sandbox_denied(abi::security::SB_NO_DEV)
+        && (path == "/dev"
+            || path.starts_with("/dev/")
+            || path == "/sys"
+            || path.starts_with("/sys/"))
+    {
+        return EPERM;
+    }
 
     let mut vfs_flags: u8 = 0;
     match flags & 0x0003 {
@@ -1315,7 +1378,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
         userfd,
         CapEntry {
             object: CapObject::File(vfs_fd as i32),
-            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+            rights: file_rights(vfs_flags),
         },
     );
     // O_CLOEXEC（0o2000000）：std 的 open 全程携带该位，exec 提交点关闭。
@@ -1333,9 +1396,32 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
     if dirfd < 0 || fd_entry(slot, dirfd as usize).is_free() {
         return EBADF;
     }
+    if crate::security::sandbox_denied(abi::security::SB_NO_DEV) {
+        if let CapObject::File(vfd) = fd_entry(slot, dirfd as usize).object {
+            if vfd >= 0 {
+                let mut dir = [0u8; vfs::MAX_PATH];
+                if let Ok(n) = vfs::fd_path(vfd as usize, &mut dir) {
+                    if let Ok(s) = core::str::from_utf8(&dir[..n]) {
+                        if s == "/dev" || s.starts_with("/dev/") || s == "/sys" || s.starts_with("/sys/") {
+                            return EPERM;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut pbuf = [0u8; 256];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
+    }
+    let path = str_from_buf(&pbuf);
+    if crate::security::sandbox_denied(abi::security::SB_NO_DEV)
+        && (path == "/dev"
+            || path.starts_with("/dev/")
+            || path == "/sys"
+            || path.starts_with("/sys/"))
+    {
+        return EPERM;
     }
     let mut vfs_flags = 0u8;
     match flags & 3 {
@@ -1362,7 +1448,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,
     };
-    let vfs_fd = match vfs::open_at(dir_vfd as usize, str_from_buf(&pbuf), vfs_flags, mode) {
+    let vfs_fd = match vfs::open_at(dir_vfd as usize, path, vfs_flags, mode) {
         Ok(fd) => fd,
         Err(e) => return map_vfs_errno(e),
     };
@@ -1378,7 +1464,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
         userfd,
         CapEntry {
             object: CapObject::File(vfs_fd as i32),
-            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
+            rights: file_rights(vfs_flags),
         },
     );
     // O_CLOEXEC（0o2000000）：std 的 open 全程携带该位，exec 提交点关闭。
@@ -1424,6 +1510,7 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(id),
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(idx as usize),
         CapObject::Socket(idx) => crate::socket::socket_close(idx),
+        CapObject::Sandbox(id) => crate::security::sandbox::close(id),
     }
     set_fd_entry(slot, fd as usize, CapEntry::free());
     0
@@ -1636,12 +1723,16 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
             if !matches!(entry.object, CapObject::File(v) if v >= 0) {
                 return EINVAL;
             }
+            if entry.rights & process::CAP_DUP == 0 {
+                return EPERM;
+            }
             // 存量修复(安全):arg 是用户给的裸偏移——此前 set_fd_entry 会把
             // fd 表一次性扩到 arg+1 项(100 万 ≈ 10MB),普通用户反复调用即
             // 耗尽内核内存;且扩容失败时静默跳过安装,函数却返回 newfd
             // (幽灵 fd,newfd as i32 还可能为负)。与 dup2 同款:受 FD_LIMIT
             // 约束,越界返 EINVAL;安装失败返 EMFILE。
-            if arg as usize >= FD_LIMIT {
+            let nofile = super::sys_resource::nofile_limit(slot);
+            if arg as usize >= nofile {
                 return EINVAL;
             }
             let mut newfd = arg as usize;
@@ -1650,7 +1741,7 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
                     break;
                 }
                 newfd += 1;
-                if newfd >= FD_LIMIT {
+                if newfd >= nofile {
                     return EMFILE;
                 }
             }
@@ -1733,11 +1824,6 @@ pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
-    let plen = pbuf.iter().position(|&b| b == 0).unwrap_or(0);
-    if plen > 0 {
-        crate::idt::serial_write(core::str::from_utf8(&pbuf[..plen]).unwrap_or("?"));
-    }
-    crate::idt::serial_line("");
     let path = str_from_buf(&pbuf);
     let was_fifo = fifo_unlink_mark(path);
     match vfs::unlink(path) {
@@ -2325,6 +2411,9 @@ pub(super) fn sys_fchown(fd: u32, uid: u32, gid: u32) -> i32 {
 pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
+    if !entry.has(process::CAP_READ) {
+        return EACCES;
+    }
     let vfd = match entry.object {
         CapObject::File(v) if v >= 0 => v,
         _ => return EBADF,

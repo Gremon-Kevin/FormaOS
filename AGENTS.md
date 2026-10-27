@@ -15,7 +15,9 @@
 | Processes, scheduler, ELF | source: `kernel/src/sched/`, `kernel/src/process/` |
 | Syscall ABI and dispatch | source: `shared/abi/`, `kernel/src/syscall/` |
 | VFS, RedoxFS, procfs, pipe | `docs/modules/filesystem.md` |
-| Identity and permissions | source: `kernel/src/security/` |
+| Identity, capabilities, sandbox, audit | `docs/modules/security-model.md`, source: `kernel/src/security/`, `kernel/src/syscall/sys_security.rs` |
+| POSIX infrastructure and general-purpose primitives | `docs/modules/posix-infrastructure.md` |
+| Architecture review / known defects | `docs/architecture-review-2026-10-26.md` |
 | AHCI, keyboard, RTC, VGA | source: `kernel/src/platform/`, `kernel/src/graphics/` |
 | devmgr, service managers, TTY | `docs/modules/devmgr-design.md`, `docs/modules/service-architecture.md`, `docs/modules/tty-design.md` |
 | GDB stub debugging | `docs/modules/gdb-stub-design.md` |

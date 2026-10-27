@@ -101,15 +101,15 @@ pub fn init_stdio(proc_slot: usize) -> Result<(), &'static str> {
     procs[proc_slot].caps.resize_with(3, CapEntry::free);
     procs[proc_slot].caps[0] = CapEntry {
         object: CapObject::Stdin,
-        rights: process::CAP_READ,
+        rights: process::CAP_READ | process::CAP_DUP,
     };
     procs[proc_slot].caps[1] = CapEntry {
         object: CapObject::Stdout,
-        rights: process::CAP_WRITE,
+        rights: process::CAP_WRITE | process::CAP_DUP,
     };
     procs[proc_slot].caps[2] = CapEntry {
         object: CapObject::Stderr,
-        rights: process::CAP_WRITE,
+        rights: process::CAP_WRITE | process::CAP_DUP,
     };
     Ok(())
 }
@@ -133,6 +133,7 @@ pub(super) fn cap_dup(obj: &CapObject) {
         // timer 槽位(slot ABA,槽位复用后父 cap 指向别人的 timer)。
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_addref(*idx as usize),
         CapObject::Socket(idx) => crate::socket::socket_addref(*idx),
+        CapObject::Sandbox(id) => crate::security::sandbox::addref(*id),
         _ => {}
     }
 }
@@ -160,6 +161,7 @@ pub(super) fn cap_close(obj: &CapObject) {
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(*id),
         CapObject::Namespace(id) => crate::ipc_namespace::ns_close(*id),
         CapObject::Socket(idx) => crate::socket::socket_close(*idx),
+        CapObject::Sandbox(id) => crate::security::sandbox::close(*id),
     }
 }
 
@@ -279,12 +281,14 @@ pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
     if src.is_free() {
         return EBADF;
     }
+    if src.rights & process::CAP_DUP == 0 {
+        return EPERM;
+    }
     if oldfd == newfd {
         return newfd as i32;
     }
-    // 存量修复:newfd 超出 fd 表上限此前静默假成功(set_fd_entry 扩容失败
-    // 跳过仍返回 newfd)。POSIX:越界返 EBADF。
-    if newfd as usize >= crate::syscall::FD_LIMIT {
+    // POSIX: newfd must be below RLIMIT_NOFILE (and the kernel hard limit).
+    if newfd as usize >= super::sys_resource::nofile_limit(slot) {
         return EBADF;
     }
     // close newfd if occupied

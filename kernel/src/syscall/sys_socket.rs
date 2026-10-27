@@ -5,17 +5,29 @@
 use super::{
     check_user_ptr, copy_from_user, copy_to_user, current_proc_slot,
     EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EISCONN, EMSGSIZE, ENOMEM, ENOTCONN, EOPNOTSUPP,
-    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH,
+    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH, EPERM,
 };
 use super::sys_ipc::{cap_entry, set_cap_entry};
 use crate::syscall::block_and_restart_syscall;
-use crate::process::{CapEntry, CapObject, CAP_READ, CAP_WRITE};
+use crate::process::{CapEntry, CapObject, CAP_DUP, CAP_READ, CAP_WRITE};
 use crate::socket;
 
 fn sock_obj(slot: usize, fd: usize) -> Option<u32> {
     match cap_entry(slot, fd).object {
         CapObject::Socket(id) => Some(id),
         _ => None,
+    }
+}
+
+/// Look up a socket fd and require a capability right.  Data-path operations
+/// use this so cap_restrict(CAP_READ) is honoured by send/recv as well as by
+/// the generic read/write entry points.
+fn sock_obj_right(slot: usize, fd: usize, need: u32) -> Result<u32, i32> {
+    let entry = cap_entry(slot, fd);
+    match entry.object {
+        CapObject::Socket(id) if entry.has(need) => Ok(id),
+        CapObject::Socket(_) => Err(EPERM),
+        _ => Err(EBADF),
     }
 }
 
@@ -62,7 +74,7 @@ pub(super) fn sys_socket(domain: u64, type_: u64, _protocol: u64) -> i32 {
     };
     set_cap_entry(slot, fd, CapEntry {
         object: CapObject::Socket(idx as u32),
-        rights: CAP_READ | CAP_WRITE,
+        rights: CAP_READ | CAP_WRITE | CAP_DUP,
     });
     fd as i32
 }
@@ -174,7 +186,10 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
 /// 第 6 参 `addrlen` 是**长度值**(与 recvfrom 的 socklen_t* 不同)。
 pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    let idx = match sock_obj_right(slot, fd as usize, CAP_WRITE) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     if len == 0 {
         return 0;
     }
@@ -250,7 +265,10 @@ pub(super) fn sys_send(fd: u64, buf: u64, len: u64, flags: u64) -> i32 {
 /// 先读调用方声明的 sockaddr 容量 → 只写容量内的字节 → 回写真实长度。
 pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, addrlen: u64) -> i32 {
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    let Some(idx) = sock_obj(slot, fd as usize) else { return EBADF };
+    let idx = match sock_obj_right(slot, fd as usize, CAP_READ) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     if len > 0 && check_user_ptr(buf, len).is_err() {
         return EFAULT;
     }
@@ -474,7 +492,7 @@ pub(super) fn sys_accept(fd: u64, addr: u64, _len: u64, _flags: u64) -> i32 {
             };
             set_cap_entry(slot, nfd, CapEntry {
                 object: CapObject::Socket(child),
-                rights: CAP_READ | CAP_WRITE,
+                rights: CAP_READ | CAP_WRITE | CAP_DUP,
             });
             return nfd as i32;
         }

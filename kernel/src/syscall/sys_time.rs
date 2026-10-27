@@ -166,6 +166,9 @@ pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
         crate::timer::add(deadline, pid, tid);
         // 定时器堆（level 3）在进程表锁（level 2）内注册：锁 ?2?? 合法 ?        // 同锁内完成可避免「sleep_until 已置但堆无条目」的丢失唤醒窗口 ?
     }
+    // Tickless: arm the local one-shot timer before blocking.  Without this
+    // a 1ms nanosleep on an idle AP can sleep forever (no periodic tick).
+    crate::sched::arm_timer_deadline_ns(deadline);
     // 请求重调度：返回路径（trap stub）把本线程切走；到期 ?tick_ap()
     crate::sched::schedule();
     // 从定时器堆弹出并唤醒。sleep 未被信号中断，rem 恒 ??0??
@@ -205,7 +208,7 @@ pub(super) fn sys_timerfd_create(clock_id: u32, flags: u32) -> i32 {
         userfd,
         CapEntry {
             object: process::CapObject::TimerFd(idx),
-            rights: process::CAP_READ | process::CAP_DUP,
+            rights: process::CAP_READ | process::CAP_WRITE | process::CAP_DUP,
         },
     );
     userfd as i32
@@ -218,6 +221,9 @@ pub(super) fn sys_timerfd_settime(fd: u32, flags: u32, new_ptr: u64, old_ptr: u6
     let process::CapObject::TimerFd(idx) = entry.object else {
         return if entry.is_free() { EBADF } else { EINVAL };
     };
+    if !entry.has(process::CAP_WRITE) {
+        return EPERM;
+    }
     let mut kv = [0u8; 32];
     // POSIX itimerspec：{it_interval, it_value}，各 ?{tv_sec: i64, tv_nsec: i64}??    // 纳 ??= sec*1e9 + nsec（ ??nsec 按借位语义取正） ?
     if check_user_ptr(new_ptr, 32).is_err() {

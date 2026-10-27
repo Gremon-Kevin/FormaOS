@@ -110,6 +110,16 @@ pub(crate) fn ensure_mutable_path(path: &str) -> Result<(), Errno> {
 }
 
 pub fn check_access(path: &str, access: crate::security::Access) -> Result<(), Errno> {
+    check_access_as(path, access, false)
+}
+
+/// `real == true` implements POSIX access(2): real uid/gid are used.
+/// `real == false` uses effective ids (open/exec/faccessat AT_EACCESS).
+pub fn check_access_as(
+    path: &str,
+    access: crate::security::Access,
+    real: bool,
+) -> Result<(), Errno> {
     let mut abs_buf = [0u8; MAX_PATH];
     let len = resolve_into(path, &mut abs_buf)?;
     let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
@@ -118,11 +128,14 @@ pub fn check_access(path: &str, access: crate::security::Access) -> Result<(), E
     }
     let stat = crate::fs_driver::FsBackend::for_path(abs).stat(abs)?;
     let pid = crate::sched::current_pid();
-    let creds = crate::process::table_locked()
+    let mut creds = crate::process::table_locked()
         .iter()
         .find(|p| p.pid == pid)
         .map(|p| p.creds)
         .unwrap_or(crate::security::Credentials::root());
+    if real {
+        creds = creds.as_real();
+    }
     if crate::security::allows(creds, stat.uid, stat.gid, stat.mode, access) {
         Ok(())
     } else {
@@ -357,7 +370,9 @@ pub(crate) fn clear_priv_bits_on_write(path: &str) {
     }
 }
 
-pub fn access(path: &str, mode: u8) -> Result<(), Errno> {
+/// POSIX access(2) / faccessat(2).  `effective == false` selects real ids
+/// (access/faccessat without AT_EACCESS); true selects effective ids.
+pub fn access(path: &str, mode: u8, effective: bool) -> Result<(), Errno> {
     if mode & !0x07 != 0 {
         return Err(Errno::EINVAL);
     }
@@ -365,13 +380,13 @@ pub fn access(path: &str, mode: u8) -> Result<(), Errno> {
         return stat(path).map(|_| ());
     }
     if mode & 4 != 0 {
-        check_access(path, crate::security::Access::Read)?;
+        check_access_as(path, crate::security::Access::Read, !effective)?;
     }
     if mode & 2 != 0 {
-        check_access(path, crate::security::Access::Write)?;
+        check_access_as(path, crate::security::Access::Write, !effective)?;
     }
     if mode & 1 != 0 {
-        check_access(path, crate::security::Access::Execute)?;
+        check_access_as(path, crate::security::Access::Execute, !effective)?;
     }
     Ok(())
 }

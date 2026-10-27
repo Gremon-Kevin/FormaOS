@@ -76,6 +76,9 @@ docs/modules/          concise AI context by subsystem
 ## Documentation
 
 - [Filesystems and VFS](docs/modules/filesystem.md)
+- [Security model](docs/modules/security-model.md)
+- [POSIX infrastructure](docs/modules/posix-infrastructure.md)
+- [Architecture review 2026-10-26](docs/architecture-review-2026-10-26.md)
 - [devmgr design](docs/modules/devmgr-design.md)
 - [Service architecture](docs/modules/service-architecture.md)
 - [TTY design](docs/modules/tty-design.md)

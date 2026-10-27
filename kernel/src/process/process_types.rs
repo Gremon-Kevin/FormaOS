@@ -30,10 +30,40 @@ pub const SIGTSTP: u32 = 20;
 pub const SIG_DFL: u64 = 0;
 /// Handler value meaning "ignore" (SIG_IGN).
 pub const SIG_IGN: u64 = 1;
+
+// `siginfo_t.si_code` 取值（POSIX/Linux 数值；只覆盖我们产生的来源）。
+pub const SI_USER: i16 = 0;
+pub const SI_QUEUE: i16 = -1;
+pub const SI_TIMER: i16 = -2;
+pub const SI_MESGQ: i16 = -3;
+pub const SI_ASYNCIO: i16 = -4;
+
+/// 一次待投递信号的 `siginfo_t` 元数据。
+///
+/// 标准信号不排队（POSIX）：同号信号只保留最近一次携带的值，这与
+/// `sigqueue` 对非实时信号的语义一致。`value` 是 `sigval` 的整数视图，
+/// 指针视图由用户态按同一 8 字节解释。
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub value: u64,
+    /// `si_code`：SI_USER / SI_QUEUE / SI_TIMER / SI_MESGQ / SI_ASYNCIO。
+    pub code: i16,
+    /// `si_pid`：发送者 pid。
+    pub sender: u32,
+    /// `si_uid`：发送者 uid。
+    pub uid: u32,
+}
+
+impl SigInfo {
+    pub const fn user() -> Self {
+        SigInfo { value: 0, code: SI_USER, sender: 0, uid: 0 }
+    }
+}
+
 /// Per-process environment block size (bytes).  Holds nul-terminated
 /// `KEY=VALUE` entries packed back-to-back (envp style).  Inherited on
 /// fork and preserved across exec (Unix semantics).
-pub const ENV_BYTES: usize = 256;
+pub const ENV_BYTES: usize = 4096;
 /// Per-process kernel-stack size in 4-KiB frames.
 /// Must comfortably hold a trap frame and nested filesystem transaction
 /// buffers used while servicing syscalls.
@@ -247,6 +277,10 @@ pub struct Thread {
     pub futex_addr: u64,
     /// WAIT_BITSET mask for this futex waiter (MATCH_ANY for FUTEX_WAIT).
     pub futex_bitset: u32,
+    /// FUTEX_WAIT/WAIT_BITSET 的绝对截止（单调纳秒，0 = 无在途超时）。
+    /// 阻塞经「重放整条 syscall」实现，重放时相对超时不能重新计时，故截止点
+    /// 存在线程上、由重放入口统一裁决（与 `poll_deadline_ns` 同构）。
+    pub futex_deadline_ns: u64,
     /// Timer tick at which this thread's nanosleep completes.
     pub sleep_until: u64, // 绝对单调纳秒唤醒截止（P6 hrtimer，0 = 未在睡）。
     /// poll(2) 有界超时的绝对截止（单调 ns，0 = 无在途 poll）。阻塞点会重放
@@ -340,6 +374,7 @@ impl Thread {
             tls_dtv: Vec::new(),
             futex_addr: 0,
             futex_bitset: u32::MAX,
+            futex_deadline_ns: 0,
             sleep_until: 0,
             poll_deadline_ns: 0,
             poll_replays: 0,
@@ -374,6 +409,28 @@ impl Thread {
             ThreadState::Runnable | ThreadState::Running | ThreadState::Blocked
         )
     }
+}
+
+// -----------------------------------------------------------------------
+// POSIX resource limits
+// -----------------------------------------------------------------------
+#[derive(Clone, Copy)]
+pub struct Rlimit {
+    pub cur: u64,
+    pub max: u64,
+}
+
+impl Rlimit {
+    pub const fn infinity() -> Self {
+        Self { cur: abi::resource::RLIM_INFINITY, max: abi::resource::RLIM_INFINITY }
+    }
+}
+
+const fn default_rlimits() -> [Rlimit; abi::resource::RLIMIT_NLIMITS] {
+    let mut r = [Rlimit::infinity(); abi::resource::RLIMIT_NLIMITS];
+    r[abi::resource::RLIMIT_NPROC as usize] = Rlimit { cur: 256, max: 256 };
+    r[abi::resource::RLIMIT_NOFILE as usize] = Rlimit { cur: 4096, max: 4096 };
+    r
 }
 
 // -----------------------------------------------------------------------
@@ -415,6 +472,16 @@ pub struct Process {
     pub exit_code: i32,
     /// Process credentials used by VFS discretionary-access checks.
     pub creds: crate::security::Credentials,
+    /// POSIX resource limits; inherited across fork and preserved across exec.
+    pub rlimits: [Rlimit; abi::resource::RLIMIT_NLIMITS],
+    /// mlockall(MCL_FUTURE): new VMAs start pinned.
+    pub mlock_future: bool,
+    /// Once set, credential-raising operations and setuid-on-exec are denied.
+    pub privilege_locked: bool,
+    /// Monotonic sandbox policy (inherited across fork/exec).
+    pub sandbox: crate::security::sandbox::SandboxPolicy,
+    /// Absolute audit cursor for audit_read (0 = not opened).
+    pub audit_cursor: u64,
     pub threads: Vec<Thread>,
     pub page_dir: UserPageDir, // user page directory (CR3); invalid for kernel
     /// Environment block: packed nul-terminated `KEY=VALUE` entries.
@@ -433,6 +500,9 @@ pub struct Process {
     /// pushes it as the handler's return address so the handler `ret`s into it,
     /// which then invokes sys_sigreturn to restore the interrupted context).
     pub sig_restorer: u64,
+    /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
+    /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
+    pub sig_info: [SigInfo; NSIG],
     // -------------------------------------------------------------------
     // Resource table锛圥rocess Resource 鈥?Phase 3.1锛?
     // -------------------------------------------------------------------
@@ -481,6 +551,11 @@ impl Process {
             exe: alloc::string::String::new(),
             exit_code: 0,
             creds: crate::security::Credentials::root(),
+            rlimits: default_rlimits(),
+            mlock_future: false,
+            privilege_locked: false,
+            sandbox: crate::security::sandbox::SandboxPolicy::none(),
+            audit_cursor: 0,
             threads: Vec::new(),
             page_dir: UserPageDir::invalid(),
             env: [0u8; ENV_BYTES],
@@ -489,6 +564,7 @@ impl Process {
             sig_blocked: 0,
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
+        sig_info: [SigInfo::user(); NSIG],
             cwd: ProcCwd::root(),
             esc: EscBuf::empty(),
             mmap_brk: 0,
@@ -648,6 +724,8 @@ pub enum CapObject {
     Signal(u32),
     ShmRegion(u32),
     Namespace(u32),
+    /// Sandbox policy token (index into security::sandbox::TOKENS).
+    Sandbox(u32),
     Stdin,
     Stdout,
     Stderr,
@@ -660,6 +738,11 @@ pub struct CapEntry {
 }
 
 impl CapEntry {
+    /// True when every bit in `need` is present on this capability.
+    pub fn has(&self, need: u32) -> bool {
+        need == 0 || self.rights & need == need
+    }
+
     /// exec-关闭位查询（CAP_CLOEXEC，见常量注释）。
     pub fn cloexec(&self) -> bool {
         self.rights & CAP_CLOEXEC != 0 && self.object != CapObject::None

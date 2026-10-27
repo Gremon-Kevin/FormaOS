@@ -65,6 +65,71 @@ function readJson(file) {
 }
 const IMAGE_CONFIG = readJson(path.join(ROOT, 'boot', 'image', 'image_config.json'));
 const TEST_MANIFEST = readJson(path.join(ROOT, 'boot', 'test', 'test_manifest.json'));
+
+// ---------------------------------------------------------------------------
+// Incremental image cache
+// ---------------------------------------------------------------------------
+// Cargo already reuses its target trees. The expensive part of repeated test
+// runs is rebuilding the kernel/bootloader/kmods and repacking disk.img when
+// no image input changed.  Cache the newest input mtime and only rebuild when
+// a source/manifest/build script is newer than disk.img.
+function newestUnder(entry, newest) {
+    let st;
+    try { st = fs.statSync(entry); } catch { return newest; }
+    if (st.isDirectory()) {
+        const base = path.basename(entry);
+        if (CACHE_SKIP_DIRS.has(base) || base.startsWith('.redoxfs-image-')) return newest;
+        for (const name of fs.readdirSync(entry)) {
+            if (CACHE_SKIP_FILES.has(name)) continue;
+            if (name.startsWith('.redoxfs-image-') || name.startsWith('_dbg_')) continue;
+            newest = newestUnder(path.join(entry, name), newest);
+        }
+        return newest;
+    }
+    return Math.max(newest, st.mtimeMs);
+}
+
+function imageProfile({ filters = [], includeTests = false, skipUutils = false } = {}) {
+    if (!includeTests) return `full${skipUutils ? ':no-uutils' : ''}`;
+    if (filters.length === 0) return `test:all${skipUutils ? ':no-uutils' : ''}`;
+    return `test:${skipUutils ? 'no-uutils:' : ''}${[...filters].sort().join(',')}`;
+}
+
+function newestImageInput(includeTests) {
+    let newest = 0;
+    const roots = [
+        'kernel/src', 'kernel/Cargo.toml', 'kernel/linker.ld', 'kernel/x86_64-unknown-none.json',
+        'shared', 'drivers', 'assets',
+        'userspace/libs', 'userspace/services', 'userspace/tools',
+        'userspace/Cargo.toml', 'userspace/Cargo.lock', 'userspace/x86_64-forma.json',
+        'boot/image', 'boot/loader/src', 'packages/fpm',
+        'build.js', 'tools/build',
+    ];
+    if (includeTests) {
+        roots.push('userspace/tests', 'boot/test/test_manifest.json');
+    }
+    for (const rel of roots) newest = newestUnder(path.join(ROOT, rel), newest);
+    return newest;
+}
+
+function canReuseImage(profile) {
+    if (FORCE_BUILD) return false;
+    if (!fs.existsSync(DISK)) return false;
+    let stamp;
+    try { stamp = JSON.parse(fs.readFileSync(BUILD_STAMP, 'utf8')); } catch { return false; }
+    if (stamp.profile !== profile) return false;
+    const includeTests = profile.startsWith('test:');
+    const newest = newestImageInput(includeTests);
+    const diskMtime = fs.statSync(DISK).mtimeMs;
+    // 2s tolerance for filesystem timestamp granularity.
+    return newest <= diskMtime + 2000;
+}
+
+function markImageBuilt(profile) {
+    try {
+        fs.writeFileSync(BUILD_STAMP, JSON.stringify({ profile, builtAt: Date.now() }, null, 2) + '\n');
+    } catch { /* cache is best-effort */ }
+}
 // Keep build-std artifacts separate from the legacy target cache. Cargo does
 // not always invalidate a patched libc inside the build-std dependency graph.
 const DYNAMIC_BUILD = IMAGE_CONFIG.build.targets.dynamic;
@@ -73,6 +138,10 @@ const UUTILS_TARGET_DIR = path.join(ROOT, UUTILS_BUILD.cargo_target_dir);
 const UUTILS_BIN_DIR = path.join(ROOT, UUTILS_BUILD.artifact_dir);
 const DYNAMIC_TGT = path.join(ROOT, DYNAMIC_BUILD.target_spec);
 const DISK       = path.join(ROOT, 'disk.img');
+const BUILD_STAMP = path.join(ROOT, '.forma-build-stamp.json');
+const FORCE_BUILD = process.env.FORMA_FORCE_BUILD === '1' || process.argv.includes('--force');
+const CACHE_SKIP_DIRS = new Set(['target', '.git', 'node_modules', '.cache', 'esp', 'dist']);
+const CACHE_SKIP_FILES = new Set(['rootfs.redox', 'disk.img', '.forma-build-stamp.json']);
 const UEFI_DIR   = path.join(ROOT, 'boot', 'loader');
 const ESP_DIR    = path.join(UEFI_DIR, 'esp');
 const OVMF       = path.join(ROOT, 'third_party', 'ovmf', 'OVMF.fd');
@@ -286,7 +355,8 @@ function sh(cmd, args, opts) {
 
 function buildKernel() {
     console.log('==> [1/3] 构建内核 (release, x86_64-unknown-none)...');
-    sh('cargo', ['build', '--release', '--target', KERNEL_TGT, '--features', 'redoxfs',
+    const offline = process.env.FORMA_OFFLINE === '1' ? ['--offline'] : [];
+    sh('cargo', ['build', '--release', ...offline, '--target', KERNEL_TGT, '--features', 'redoxfs',
         '-Zbuild-std=core,alloc,compiler_builtins', '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec'], { cwd: KERNEL_DIR });
 }
@@ -307,6 +377,7 @@ function buildKmods() {
     for (const name of KMOD_NAMES) {
         sh(process.env.FORMA_CARGO, [
             'build', '--release',
+            ...(process.env.FORMA_OFFLINE === '1' ? ['--offline'] : []),
             '--target', KERNEL_TGT,
             '-Zbuild-std=core,alloc,compiler_builtins',
             '-Zbuild-std-features=compiler-builtins-mem',
@@ -1076,7 +1147,7 @@ function exportElfDynamicSymbols(file, symbolNames) {
     fs.writeFileSync(file, data);
 }
 
-function packDisk({ skipUutils = false, includeTests = false } = {}) {
+function packDisk({ skipUutils = false, includeTests = false, profile = null } = {}) {
     requireFile(KERNEL_BIN, 'kernel');
     const staging = `${DISK}.tmp-${process.pid}`;
     removeFile(staging);
@@ -1121,6 +1192,7 @@ function packDisk({ skipUutils = false, includeTests = false } = {}) {
             fs.copyFileSync(staging, DISK);
             removeFile(staging);
         }
+        markImageBuilt(profile || imageProfile({ includeTests, skipUutils }));
     } catch (error) {
         removeFile(staging);
         throw error;
@@ -1128,15 +1200,29 @@ function packDisk({ skipUutils = false, includeTests = false } = {}) {
 }
 
 function doDynamicBuild(userPackages = null, { skipUutils = false, includeTests = false } = {}) {
+    const profile = imageProfile({
+        filters: userPackages || [],
+        includeTests,
+        skipUutils,
+    });
+    if (canReuseImage(profile)) {
+        console.log(`[REUSE] image inputs unchanged (${profile})`);
+        return;
+    }
     buildKernel();
     buildKmods();
     buildBootloader();
     if (userPackages) buildUserspacePackages(userPackages, { skipUutils });
     else buildUserspace({ skipUutils });
-    packDisk({ skipUutils, includeTests });
+    packDisk({ skipUutils, includeTests, profile });
 }
 
 function doFocusedBuild(filters, { skipUutils = false, includeTests = true } = {}) {
+    const profile = imageProfile({ filters, includeTests, skipUutils });
+    if (canReuseImage(profile)) {
+        console.log(`[REUSE] image inputs unchanged (${profile})`);
+        return true;
+    }
     // packDisk() creates one coherent system image rather than a per-test
     // subset. A clean tree therefore needs every non-uutils image program,
     // even when the caller selected only one regression. Keep the selected
@@ -1163,7 +1249,7 @@ function doFocusedBuild(filters, { skipUutils = false, includeTests = true } = {
         buildKmods();
         buildBootloader();
         buildUserspacePackages(packages, { skipUutils });
-        packDisk({ skipUutils, includeTests });
+        packDisk({ skipUutils, includeTests, profile });
     }
     return true;
 }
@@ -1193,8 +1279,12 @@ function doTestFast({ skipUutils = false } = {}) {
     const requested = process.argv.slice(3)
         .map(n => TEST_MANIFEST.aliases?.[n] || n);
     const filters = skipUutils ? filterTestsForUutils(requested) : requested;
-    if (filters.length === 0) doDynamicBuild(null, { skipUutils, includeTests: true });
-    else if (!doFocusedBuild(filters, { skipUutils, includeTests: true })) {
+    const profile = imageProfile({ filters, includeTests: true, skipUutils });
+    if (canReuseImage(profile)) {
+        console.log(`[REUSE] disk.img unchanged (${profile}); skipping build`);
+    } else if (filters.length === 0) {
+        doDynamicBuild(null, { skipUutils, includeTests: true });
+    } else if (!doFocusedBuild(filters, { skipUutils, includeTests: true })) {
         console.warn('   Unknown test filter; falling back to a full build');
         doDynamicBuild(null, { skipUutils, includeTests: true });
     }

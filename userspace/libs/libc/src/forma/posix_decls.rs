@@ -34,6 +34,8 @@ extern "C" {
     pub fn poll(fds: *mut pollfd, nfds: usize, timeout: c_int) -> c_int;
     pub fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_int;
     pub fn kill(pid: pid_t, sig: c_int) -> c_int;
+    /// sigqueue(pid, sig, sigval)：带值投递（POSIX.1b）。
+    pub fn sigqueue(pid: pid_t, sig: c_int, value: sigval) -> c_int;
     pub fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     pub fn unsetenv(name: *const c_char) -> c_int;
     pub fn getpid() -> pid_t;
@@ -67,6 +69,23 @@ extern "C" {
     pub fn strerror(errnum: c_int) -> *mut c_char;
     pub fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
     pub fn nl_langinfo(item: nl_item) -> *mut c_char;
+
+    // FormaOS capability / sandbox / audit primitives.  The wire formats are
+    // documented in shared/abi/src/security.rs.
+    pub fn cap_query(cap: c_int, out: *mut c_void) -> c_int;
+    pub fn cap_restrict(cap: c_int, rights: u32) -> c_int;
+    pub fn cap_grant(cap: c_int, pid: pid_t, out: *mut c_int) -> c_int;
+    pub fn cap_transfer(cap: c_int, pid: pid_t, out: *mut c_int) -> c_int;
+    pub fn cap_revoke(cap: c_int) -> c_int;
+    pub fn sandbox_create(flags: u32, max_fds: u32) -> c_int;
+    pub fn sandbox_enter(token: c_int) -> c_int;
+    pub fn sandbox_set_policy(token: c_int, flags: u32, max_fds: u32) -> c_int;
+    pub fn sandbox_query_policy(token: c_int, out: *mut c_void) -> c_int;
+    pub fn audit_open(flags: u32) -> c_int;
+    pub fn audit_read(buf: *mut c_void, len: size_t) -> ssize_t;
+    pub fn audit_set_filter(mask: u32) -> c_int;
+    pub fn privilege_drop(flags: u32) -> c_int;
+    pub fn cred_get(out: *mut c_void) -> c_int;
 }
 
 #[repr(C)]

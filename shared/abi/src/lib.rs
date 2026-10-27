@@ -2,6 +2,8 @@
 #![no_std]
 
 pub mod ipc;
+pub mod resource;
+pub mod security;
 // kmod 模块大量使用 prelude 的 Option/None（FFI niche 指针契约），而
 // libc fork 经 #[path] 文件包含本 crate 时处于 rustc-dep-of-std 的
 // no_core 上下文（无 prelude，54 处 E0425）。libc 只消费上方 SYS_* 常
@@ -145,6 +147,13 @@ pub const SYS_SIGNAL_POST: u32 = 689;
 pub const SYS_SIGNAL_WAIT: u32 = 690;
 pub const SYS_SIGNAL_TRYWAIT: u32 = 691;
 pub const SYS_SIGRESTORER: u32 = 692;
+/// sigqueue(pid, sig, sigval)：带值投递（POSIX.1b 实时信号的基础）。
+/// `sigval` 按 8 字节整数传递；标准信号不排队，同号只保留最近一次的值。
+pub const SYS_SIGQUEUE: u32 = 693;
+/// sigevent(pid, sig, value, code)：完成事件投递（timer/mq/aio 共用）。
+/// `code` ∈ {SI_TIMER, SI_MESGQ, SI_ASYNCIO, SI_QUEUE, SI_USER}；
+/// 与 SIGQUEUE 同一通道，只改 `si_code`，不新增特权路径。
+pub const SYS_SIGEVENT: u32 = 694;
 
 // ---- 时间 ----
 pub const SYS_CLOCK_GETTIME: u32 = 232;
@@ -375,6 +384,11 @@ pub const SYS_SNAP_LIST: u32 = 728;
 pub const SYS_SNAP_RESTORE: u32 = 729;
 pub const SYS_SNAP_DELETE: u32 = 730;
 pub const SYS_BLK_FLUSH: u32 = 731;
+// POSIX memory locking (general real-time low-latency primitive).
+pub const SYS_MLOCK: u32 = 732;
+pub const SYS_MUNLOCK: u32 = 733;
+pub const SYS_MLOCKALL: u32 = 734;
+pub const SYS_MUNLOCKALL: u32 = 735;
 pub const IOQ_MAX_BATCH: u32 = 16;
 
 // ---- 预留区（尚未实现，禁止占用） ----

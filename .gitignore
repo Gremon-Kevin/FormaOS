@@ -11,6 +11,7 @@
 
 # Disk images (build output)
 /disk.img
+/.forma-build-stamp.json
 /hdd.img
 /redoxfs-*.img
 /_std-migration-backup-*/

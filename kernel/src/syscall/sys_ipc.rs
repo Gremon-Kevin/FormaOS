@@ -47,12 +47,41 @@ pub(super) fn alloc_cap(slot: usize) -> Option<usize> {
     // 语义用 rights=0 的有效条目表示(reserved 权限位不存在,0 权限即
     // 不可用),调用方随后覆盖。
     let mut procs = process::table_locked();
-    if let Some(i) = procs[slot].caps.iter().position(|e| e.is_free()) {
+    let max = procs[slot].sandbox.max_fds;
+    if max != 0 {
+        // max_fds counts additional descriptors, excluding stdio (0/1/2).
+        let used = procs[slot]
+            .caps
+            .iter()
+            .skip(3)
+            .filter(|e| !e.is_free())
+            .count();
+        if used >= max as usize {
+            return None;
+        }
+    }
+    let nofile = {
+        let limit = procs[slot].rlimits[abi::resource::RLIMIT_NOFILE as usize].cur;
+        if limit == abi::resource::RLIM_INFINITY {
+            crate::syscall::FD_LIMIT
+        } else {
+            (limit as usize).min(crate::syscall::FD_LIMIT)
+        }
+    };
+    let scan = procs[slot].caps.len().min(nofile);
+    if let Some(i) = procs[slot].caps[3.min(scan)..scan]
+        .iter()
+        .position(|e| e.is_free())
+        .map(|i| i + 3.min(scan))
+    {
         procs[slot].caps[i] = CapEntry {
             object: process::CapObject::None,
             rights: 0,
         };
         return Some(i);
+    }
+    if procs[slot].caps.len() >= nofile {
+        return None;
     }
     procs[slot].caps.try_reserve(1).ok()?;
     procs[slot].caps.push(CapEntry {
@@ -986,7 +1015,16 @@ pub(super) fn sys_cap_get_type(cap_fd: u32) -> i32 {
         CapObject::Signal(_) => 3,
         CapObject::ShmRegion(_) => 4,
         CapObject::Namespace(_) => 5,
-        _ => 0,
+        CapObject::Sandbox(_) => 6,
+        CapObject::File(_) => abi::security::CAP_TYPE_FILE as i32,
+        CapObject::PtyMaster(_) => abi::security::CAP_TYPE_PTY_MASTER as i32,
+        CapObject::PtySlave(_) => abi::security::CAP_TYPE_PTY_SLAVE as i32,
+        CapObject::TimerFd(_) => abi::security::CAP_TYPE_TIMERFD as i32,
+        CapObject::Socket(_) => abi::security::CAP_TYPE_SOCKET as i32,
+        CapObject::Stdin => abi::security::CAP_TYPE_STDIN as i32,
+        CapObject::Stdout => abi::security::CAP_TYPE_STDOUT as i32,
+        CapObject::Stderr => abi::security::CAP_TYPE_STDERR as i32,
+        CapObject::None => 0,
     }
 }
 

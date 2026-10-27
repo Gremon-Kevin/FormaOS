@@ -343,6 +343,7 @@ pub const EIO: i32 = -5;
 pub const EBADF: i32 = -9;
 pub const ECHILD: i32 = -10;
 pub const EAGAIN: i32 = -11;
+pub const E2BIG: i32 = -7;
 pub const ENOMEM: i32 = -12;
 pub const EFAULT: i32 = -14;
 pub const EACCES: i32 = -13;
@@ -413,10 +414,36 @@ pub const FD_LIMIT: usize = 4096;
 
 pub(crate) fn alloc_fd(slot: usize) -> Option<usize> {
     let mut procs = process::table_locked();
-    if let Some(i) = procs[slot].caps.iter().position(|e| e.is_free()) {
+    let max = procs[slot].sandbox.max_fds;
+    if max != 0 {
+        // max_fds counts additional descriptors, excluding stdio (0/1/2).
+        let used = procs[slot]
+            .caps
+            .iter()
+            .skip(3)
+            .filter(|e| !e.is_free())
+            .count();
+        if used >= max as usize {
+            return None;
+        }
+    }
+    let nofile = {
+        let limit = procs[slot].rlimits[abi::resource::RLIMIT_NOFILE as usize].cur;
+        if limit == abi::resource::RLIM_INFINITY {
+            FD_LIMIT
+        } else {
+            (limit as usize).min(FD_LIMIT)
+        }
+    };
+    let scan = procs[slot].caps.len().min(nofile);
+    if let Some(i) = procs[slot].caps[3.min(scan)..scan]
+        .iter()
+        .position(|e| e.is_free())
+        .map(|i| i + 3.min(scan))
+    {
         return Some(i);
     }
-    if procs[slot].caps.len() >= FD_LIMIT {
+    if procs[slot].caps.len() >= nofile {
         return None;
     }
     procs[slot].caps.try_reserve(1).ok()?;
@@ -633,6 +660,8 @@ mod sys_ioq;
 mod sys_ipc;
 pub(crate) mod sys_mm;
 mod sys_pgrp;
+mod sys_resource;
+mod sys_security;
 mod sys_poll;
 mod sys_ptrace;
 mod sys_proc;
@@ -673,6 +702,12 @@ use sys_mm::{
     sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
 };
 use sys_poll::{sys_ioctl, sys_poll, sys_select};
+use sys_resource::{sys_getrlimit, sys_prlimit64};
+use sys_security::{
+    sys_audit_open, sys_audit_read, sys_audit_set_filter, sys_cap_grant, sys_cap_query,
+    sys_cap_restrict, sys_cap_revoke, sys_cred_get, sys_getrandom, sys_privilege_drop,
+    sys_sandbox_create, sys_sandbox_enter, sys_sandbox_query, sys_sandbox_set_policy,
+};
 use sys_pgrp::{
     sys_getpgid, sys_getpgrp, sys_getsid, sys_setpgid, sys_setsid, sys_tcgetpgrp, sys_tcsetpgrp,
 };
@@ -688,7 +723,7 @@ use sys_proc::{
     sys_setresuid, sys_setreuid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
     sys_waitpid,
 };
-use sys_signal::{sys_kill, sys_sigaction, sys_sigprocmask, sys_sigrestorer, sys_sigreturn};
+use sys_signal::{sys_kill, sys_sigaction, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
 use sys_time::{sys_clock_gettime, sys_nanosleep, sys_clock_nanosleep, sys_timerfd_create, sys_timerfd_settime, sys_timerfd_gettime};
 
 // -----------------------------------------------------------------------
@@ -706,6 +741,17 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     // canonical table remains u32, and comparisons below widen those values.
     crate::prof::syscall_hit(nr);
     crate::prof::syscall_ring(nr, a);
+
+    // Sandbox enforcement is checked only for security-sensitive calls so the
+    // ordinary read/write path does not take the process-table lock twice.
+    if sys_security::maybe_sensitive(nr) {
+        let sb = crate::security::sandbox_flags();
+        if sb != 0 {
+            if let Some(err) = sys_security::gate(sb, nr, b, c) {
+                return (err as i64) as u64;
+            }
+        }
+    }
 
     if nr == abi::SYS_MMAP as u64 {
         return sys_mmap(a, b, c as u32, d as u32, e, f) as u64;
@@ -727,7 +773,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         }
         n if n == abi::SYS_EXECVE as u64 => {
             let t0 = crate::time::now_ns();
-            let r = sys_exec(a, b);
+            let r = sys_exec(a, b, c);
             // 成功的 exec 不返回(enter_user);此 trace 只覆盖失败路径。
             crate::flight::trace(24, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
@@ -756,6 +802,8 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_GETGID as u64 => crate::security::current().rgid as i32,
         n if n == abi::SYS_UMASK as u64 => sys_umask(a as u32),
         n if n == abi::SYS_KILL as u64 => sys_kill(a as i32, b as u32),
+        n if n == abi::SYS_SIGQUEUE as u64 => sys_sigqueue(a as i32, b as u32, c),
+        n if n == abi::SYS_SIGEVENT as u64 => sys_sigevent(a as i32, b as u32, c, d as i32),
         n if n == abi::SYS_RENAME as u64 => sys_rename(a, b),
         n if n == abi::SYS_MKDIR as u64 => sys_mkdir(a, b as u32),
         n if n == abi::SYS_RMDIR as u64 => sys_rmdir(a),
@@ -811,6 +859,8 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SYSTEM_WRITE as u64 => sys_system_write(a as u32),
         n if n == abi::SYS_GETEUID as u64 => crate::security::current().euid as i32,
         n if n == abi::SYS_GETEGID as u64 => crate::security::current().egid as i32,
+        n if n == abi::SYS_GETRLIMIT as u64 => sys_getrlimit(a as u32, b),
+        n if n == abi::SYS_PRLIMIT64 as u64 => sys_prlimit64(a as i32, b as u32, c, d),
         n if n == abi::SYS_GETGROUPS as u64 => sys_getgroups(a as u32, b),
         n if n == abi::SYS_SETGROUPS as u64 => sys_setgroups(a as u32, b),
         n if n == abi::SYS_SETEUID as u64 => sys_seteuid(a as u32),
@@ -917,6 +967,26 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SHM_CREATE_EX as u64 => sys_shm_create_ex(a, b as u32),
         n if n == abi::SYS_SHM_GET_ATTRS_EX as u64 => sys_shm_get_attrs_ex(a as u32, b),
         n if n == abi::SYS_CAP_CLONE_RIGHTS as u64 => sys_cap_clone_rights(a as u32, b as u32),
+        n if n == abi::SYS_CAP_QUERY as u64 => sys_cap_query(a as u32, b),
+        n if n == abi::SYS_CAP_RESTRICT as u64 => sys_cap_restrict(a as u32, b as u32),
+        n if n == abi::SYS_CAP_GRANT as u64 || n == abi::SYS_CAP_TRANSFER as u64 => {
+            sys_cap_grant(a as u32, b as i32, c)
+        }
+        n if n == abi::SYS_CAP_REVOKE as u64 => sys_cap_revoke(a as u32),
+        n if n == abi::SYS_SANDBOX_CREATE as u64 => {
+            sys_sandbox_create(a as u32, b as u32)
+        }
+        n if n == abi::SYS_SANDBOX_ENTER as u64 => sys_sandbox_enter(a as u32),
+        n if n == abi::SYS_SANDBOX_SET_POLICY as u64 => {
+            sys_sandbox_set_policy(a as u32, b as u32, c as u32)
+        }
+        n if n == abi::SYS_SANDBOX_QUERY_POLICY as u64 => sys_sandbox_query(a as u32, b),
+        n if n == abi::SYS_AUDIT_OPEN as u64 => sys_audit_open(a as u32),
+        n if n == abi::SYS_AUDIT_READ as u64 => sys_audit_read(a, b as u32),
+        n if n == abi::SYS_AUDIT_SET_FILTER as u64 => sys_audit_set_filter(a as u32),
+        n if n == abi::SYS_PRIVILEGE_DROP as u64 => sys_privilege_drop(a as u32),
+        n if n == abi::SYS_CRED_GET as u64 => sys_cred_get(a),
+        n if n == abi::SYS_GETRANDOM as u64 => sys_getrandom(a, b as u32, c as u32),
         n if n == abi::SYS_NS_REGISTER_NAMED as u64 => sys_ns_register_named(a as u32, b, c as u32),
         n if n == abi::SYS_NS_LOOKUP_IN as u64 => sys_ns_lookup_in(a as u32, b, c),
         n if n == abi::SYS_SCHEDSTAT as u64 => return sys_schedstat(a as i32),
@@ -1035,6 +1105,55 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     (ret as i64) as u64
 }
 
+/// FUTEX_WAIT 的 timeout 是**相对** timespec；FUTEX_WAIT_BITSET 是**绝对** timespec
+/// （带 FUTEX_CLOCK_REALTIME 时绝对值为实时钟）。统一换算成单调绝对纳秒。
+/// 返回 `Ok(0)` 表示调用方没给 timeout（永久等待）。
+fn futex_timeout_deadline(ptr: u64, absolute: bool, realtime: bool) -> Result<u64, i32> {
+    if ptr == 0 {
+        return Ok(0);
+    }
+    if check_user_ptr(ptr, 16).is_err() {
+        return Err(EFAULT);
+    }
+    let mut raw = [0u8; 16];
+    if copy_from_user(ptr, &mut raw).is_err() {
+        return Err(EFAULT);
+    }
+    let sec = i64::from_ne_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    let ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    let now = crate::time::now_ns();
+    if !absolute {
+        return Ok(now.saturating_add(ns));
+    }
+    if !realtime {
+        return Ok(ns);
+    }
+    // 实时钟绝对值 → 单调绝对纳秒：按「目标 - 当前实时」折算偏移。
+    let (rs, rn) = crate::time::realtime_now();
+    let rt_now = rs.saturating_mul(1_000_000_000).saturating_add(rn);
+    Ok(now.saturating_add(ns.saturating_sub(rt_now)))
+}
+
+/// 结束一次带超时的 futex 等待（被唤醒后重放进来的出口）。
+/// 截止点必须清零：否则下一次 FUTEX_WAIT（可能是别的地址）会继承旧截止。
+fn futex_clear_deadline(pid: u32) {
+    let tid = sched::current_tid();
+    let mut procs = process::table_locked();
+    if let Some(thread) = procs
+        .iter_mut()
+        .find(|p| p.pid == pid)
+        .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+    {
+        thread.futex_deadline_ns = 0;
+    }
+}
+
 /// Minimal private futex implementation for threads in one FormaOS process.
 /// Waiting syscalls are restarted after wakeup so the userspace atomic word is
 /// rechecked by the caller, matching the normal futex spurious-wakeup model.
@@ -1062,6 +1181,8 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 return EFAULT;
             }
             if i32::from_ne_bytes(raw) != expected {
+                // 重放入口：用户字已被唤醒方改写，本次等待结束。
+                futex_clear_deadline(pid);
                 return EAGAIN;
             }
             let wait_bitset = if operation == FUTEX_WAIT {
@@ -1072,6 +1193,15 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
             if wait_bitset == 0 {
                 return EINVAL;
             }
+            // 超时参数：FUTEX_WAIT 相对、FUTEX_WAIT_BITSET 绝对（可带实时钟位）。
+            let deadline_arg = match futex_timeout_deadline(
+                timeout_or_requeue,
+                operation == FUTEX_WAIT_BITSET,
+                op & FUTEX_CLOCK_REALTIME != 0,
+            ) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
             let tid = sched::current_tid();
             let mut procs = process::table_locked();
             let proc = match procs.iter_mut().find(|p| p.pid == pid && p.is_alive()) {
@@ -1082,9 +1212,35 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 Some(thread) => thread,
                 None => return ESRCH,
             };
+            // 重放必须沿用首个截止点：相对超时每次重放重新计时等于永不超时。
+            let deadline = if thread.futex_deadline_ns != 0 {
+                thread.futex_deadline_ns
+            } else {
+                deadline_arg
+            };
+            if deadline != 0 && crate::time::now_ns() >= deadline {
+                thread.futex_deadline_ns = 0;
+                thread.futex_addr = 0;
+                thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
+                return ETIMEDOUT;
+            }
+            // 只有首轮才装定时器：重放时重复 cancel+add 会让定时器堆抖动并丢条目。
+            let arm = deadline != 0 && thread.futex_deadline_ns == 0;
             thread.futex_addr = addr;
             thread.futex_bitset = wait_bitset;
+            thread.futex_deadline_ns = deadline;
+            if arm {
+                // Blocked 与定时器注册在同一次持锁内完成（无丢失唤醒窗口）。
+                thread.state = process::ThreadState::Blocked;
+                thread.sleep_until = deadline;
+                crate::timer::cancel_for(pid, tid);
+                crate::timer::add(deadline, pid, tid);
+            }
             drop(procs);
+            if arm {
+                // tickless：把本核 one-shot 重臂到最近死线。
+                crate::sched::arm_timer_deadline_ns(deadline);
+            }
             block_and_restart_syscall()
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
