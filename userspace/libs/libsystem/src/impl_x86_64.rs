@@ -1476,6 +1476,8 @@ struct PosixTimerSlot {
     overruns: core::sync::atomic::AtomicU64,
     /// `sigevent.sigev_value`：随到期信号投递（si_value）。
     value: core::sync::atomic::AtomicU64,
+    /// SIGEV_THREAD：到期后由辅助线程调用的函数地址（`_sigev_un[0]`）。
+    notify_fn: core::sync::atomic::AtomicU64,
 }
 const POSIX_TIMER_SLOTS: usize = 32;
 const fn posix_timer_slot_zero() -> PosixTimerSlot {
@@ -1487,6 +1489,7 @@ const fn posix_timer_slot_zero() -> PosixTimerSlot {
         notify: core::sync::atomic::AtomicU32::new(0),
         overruns: core::sync::atomic::AtomicU64::new(0),
         value: core::sync::atomic::AtomicU64::new(0),
+        notify_fn: core::sync::atomic::AtomicU64::new(0),
     }
 }
 fn posix_timer_table() -> &'static [PosixTimerSlot; POSIX_TIMER_SLOTS] {
@@ -1567,10 +1570,20 @@ extern "C" fn posix_timer_thread(arg: *mut c_void) -> *mut c_void {
         if exp > 1 {
             slot.overruns.fetch_add(exp - 1, core::sync::atomic::Ordering::Relaxed);
         }
-        // 到期投递：携带 sigev_value，且 si_code = SI_TIMER（POSIX）。
+        // 到期投递：SIGEV_SIGNAL 携带 si_value（si_code=SI_TIMER）；
+        // SIGEV_THREAD 由本辅助线程直接调用通知函数。
         let value = slot.value.load(core::sync::atomic::Ordering::Relaxed);
         let signo = slot.signo.load(core::sync::atomic::Ordering::Relaxed);
-        sigevent_post(signo, value, SI_TIMER);
+        let notify = slot.notify.load(core::sync::atomic::Ordering::Relaxed);
+        if notify == SIGEV_THREAD as u32 {
+            let f = slot.notify_fn.load(core::sync::atomic::Ordering::Relaxed);
+            if f != 0 {
+                let func: extern "C" fn(sigval) = unsafe { core::mem::transmute(f as usize) };
+                func(sigval { sival_ptr: value as *mut c_void });
+            }
+        } else {
+            sigevent_post(signo, value, SI_TIMER);
+        }
     }
     core::ptr::null_mut()
 }
@@ -1594,7 +1607,9 @@ pub unsafe extern "C" fn timer_create(
             unsafe { ev.sigev_value.sival_ptr as u64 },
         )
     };
-    if notify != SIGEV_NONE && notify != SIGEV_SIGNAL { return posix_error(EINVAL); }
+    if notify != SIGEV_NONE && notify != SIGEV_SIGNAL && notify != SIGEV_THREAD {
+        return posix_error(EINVAL);
+    }
     let fd = unsafe { syscall2(SYS_timerfd_create, clockid as u64, 0) };
     if fd < 0 { return posix_error((-fd) as c_int); }
     // 注意:posix_timer_table() 内部也取锁,必须先取表指针再进临界区。
@@ -1619,7 +1634,17 @@ pub unsafe extern "C" fn timer_create(
     slot.notify.store(notify as u32, core::sync::atomic::Ordering::Relaxed);
     slot.overruns.store(0, core::sync::atomic::Ordering::Relaxed);
     slot.value.store(value, core::sync::atomic::Ordering::Relaxed);
-    if notify == SIGEV_SIGNAL {
+    // SIGEV_THREAD：`_sigev_un[0]` 存通知函数地址。
+    let notify_fn = if notify == SIGEV_THREAD {
+        unsafe { (*evp)._sigev_un[0] as u64 }
+    } else {
+        0
+    };
+    slot.notify_fn
+        .store(notify_fn, core::sync::atomic::Ordering::Relaxed);
+    // SIGEV_SIGNAL 与 SIGEV_THREAD 都需要辅助线程守着 timerfd；
+    // SIGEV_NONE 是纯 timerfd，不需要线程。
+    if notify != SIGEV_NONE {
         let mut th: pthread_t = 0;
         let r = pthread_create(&mut th, core::ptr::null(), posix_timer_thread, idx as usize as *mut c_void);
         if r != 0 {
@@ -3134,6 +3159,12 @@ extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
     if ev.sigev_notify == SIGEV_SIGNAL {
         let value = unsafe { ev.sigev_value.sival_ptr as u64 };
         sigevent_post(ev.sigev_signo, value, SI_ASYNCIO);
+    } else if ev.sigev_notify == SIGEV_THREAD {
+        let f = unsafe { ev._sigev_un[0] as usize };
+        if f != 0 {
+            let func: extern "C" fn(sigval) = unsafe { core::mem::transmute(f) };
+            func(ev.sigev_value);
+        }
     }
     core::ptr::null_mut()
 }
@@ -3348,9 +3379,28 @@ pub extern "C" fn mq_open(
         posix_error((-ret) as c_int);
         return -1;
     }
+    mqd_set_nonblock(ret as mqd_t, oflag & O_NONBLOCK != 0);
     ret as mqd_t
 }
 
+/// O_NONBLOCK 标记（按 mqd 记录；mqd 是内核 cap 号，范围很小）。
+static MQD_NONBLOCK: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+
+fn mqd_set_nonblock(mqdes: mqd_t, on: bool) {
+    if mqdes >= 0 && (mqdes as usize) < MQD_NONBLOCK.len() {
+        MQD_NONBLOCK[mqdes as usize].store(on as u32, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn mqd_nonblock(mqdes: mqd_t) -> bool {
+    mqdes >= 0
+        && (mqdes as usize) < MQD_NONBLOCK.len()
+        && MQD_NONBLOCK[mqdes as usize].load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// POSIX：满队列时 `mq_send` 阻塞（除非 O_NONBLOCK）。阻塞实现走
+/// `mq_timedsend`（deadline 0 = 永久），与接收共用同一套截止机制。
 #[no_mangle]
 pub extern "C" fn mq_send(
     mqdes: mqd_t,
@@ -3361,15 +3411,73 @@ pub extern "C" fn mq_send(
     if msg_ptr.is_null() {
         return posix_error(EINVAL);
     }
+    let deadline = if mqd_nonblock(mqdes) {
+        // 非阻塞：交给内核 send（满 → EAGAIN），不进入等待。
+        return errno_wrap(unsafe {
+            syscall4(SYS_mq_send, mqdes as u64, msg_ptr as u64, msg_len as u64, msg_prio as u64)
+        }) as c_int;
+    } else {
+        0u64
+    };
     errno_wrap(unsafe {
-        syscall4(
-            SYS_mq_send,
+        syscall5(
+            SYS_mq_timedsend,
             mqdes as u64,
             msg_ptr as u64,
             msg_len as u64,
             msg_prio as u64,
+            deadline,
         )
     }) as c_int
+}
+
+fn mq_timedsend_impl(
+    mqdes: mqd_t,
+    msg_ptr: *const c_char,
+    msg_len: size_t,
+    msg_prio: c_uint,
+    abstime: *const timespec,
+) -> c_int {
+    if msg_ptr.is_null() {
+        return posix_error(EINVAL);
+    }
+    let deadline = if abstime.is_null() {
+        0
+    } else {
+        let t = unsafe { *abstime };
+        let mut now_rt: timespec = unsafe { core::mem::zeroed() };
+        let mut now_mono: timespec = unsafe { core::mem::zeroed() };
+        unsafe {
+            clock_gettime(CLOCK_REALTIME, &mut now_rt);
+            clock_gettime(CLOCK_MONOTONIC, &mut now_mono);
+        }
+        let rt_ns = now_rt.tv_sec as i128 * 1_000_000_000 + now_rt.tv_nsec as i128;
+        let mono_ns = now_mono.tv_sec as i128 * 1_000_000_000 + now_mono.tv_nsec as i128;
+        let dl_ns = t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128;
+        let target = mono_ns + (dl_ns - rt_ns);
+        if target < 0 { 0 } else { target as u64 }
+    };
+    errno_wrap(unsafe {
+        syscall5(
+            SYS_mq_timedsend,
+            mqdes as u64,
+            msg_ptr as u64,
+            msg_len as u64,
+            msg_prio as u64,
+            deadline,
+        )
+    }) as c_int
+}
+
+#[no_mangle]
+pub extern "C" fn mq_timedsend(
+    mqdes: mqd_t,
+    msg_ptr: *const c_char,
+    msg_len: size_t,
+    msg_prio: c_uint,
+    abstime: *const timespec,
+) -> c_int {
+    mq_timedsend_impl(mqdes, msg_ptr, msg_len, msg_prio, abstime)
 }
 
 fn mq_timedreceive_impl(

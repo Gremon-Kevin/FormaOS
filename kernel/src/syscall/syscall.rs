@@ -695,7 +695,7 @@ use sys_ipc::{
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_open,
     sys_shm_resize, sys_shm_unlink, sys_shm_unmap, sys_sig_create, sys_sig_post,
     sys_sig_trywait, sys_sig_wait, sys_sem_open, sys_sem_unlink, sys_sig_value,
-    sys_mq_open, sys_mq_send, sys_mq_recv, sys_mq_notify, sys_mq_unlink, sys_mq_getattr,
+    sys_mq_open, sys_mq_send, sys_mq_recv, sys_mq_notify, sys_mq_unlink, sys_mq_getattr, sys_mq_timedsend,
     sys_sig_wait_to,
 };
 use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
@@ -966,6 +966,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_MQ_SEND as u64 => sys_mq_send(a as u32, b, c as u32, d as u32),
         n if n == abi::SYS_MQ_RECV as u64 => sys_mq_recv(a as u32, b, c as u32, d, e),
         n if n == abi::SYS_MQ_NOTIFY as u64 => sys_mq_notify(a as u32, b as u32, c, d as u32),
+        n if n == abi::SYS_MQ_TIMEDSEND as u64 => sys_mq_timedsend(a as u32, b, c as u32, d as u32, e),
         n if n == abi::SYS_MQ_UNLINK as u64 => sys_mq_unlink(a),
         n if n == abi::SYS_MQ_GETATTR as u64 => sys_mq_getattr(a as u32, b),
         n if n == abi::SYS_SIGACTION_EX as u64 => sys_sigaction_ex(a as u32, b, c as u32),
@@ -1250,8 +1251,10 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
                 return ETIMEDOUT;
             }
-            // 只有首轮才装定时器：重放时重复 cancel+add 会让定时器堆抖动并丢条目。
-            let arm = deadline != 0 && thread.futex_deadline_ns == 0;
+            // 只在「当前没有在途定时器」时装：首轮、或定时器已触发但重放
+            // 判定尚未到点（早到 1µs 即会永久睡死，直到 tick 自愈强唤醒）。
+            // 重复 cancel+add 会丢条目（见 sys_time 注释），故以 sleep_until 为准。
+            let arm = deadline != 0 && thread.sleep_until != deadline;
             thread.futex_addr = addr;
             thread.futex_bitset = wait_bitset;
             thread.futex_deadline_ns = deadline;

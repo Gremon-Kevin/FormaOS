@@ -125,6 +125,45 @@ fn test_timer_sigevent(magic: u64) {
     unsafe { libc::timer_delete(id) };
 }
 
+static THREAD_HIT: AtomicBool = AtomicBool::new(false);
+static THREAD_VALUE: AtomicU64 = AtomicU64::new(0);
+
+/// SIGEV_THREAD 的通知函数（由库辅助线程调用）。
+extern "C" fn on_timer_thread(v: libc::sigval) {
+    THREAD_VALUE.store(unsafe { v.sival_ptr as u64 }, Ordering::SeqCst);
+    THREAD_HIT.store(true, Ordering::SeqCst);
+}
+
+/// 5) SIGEV_THREAD：库线程直接调用通知函数（不经信号）。
+fn test_timer_thread_notify(magic: u64) {
+    use std::time::{Duration, Instant};
+    THREAD_HIT.store(false, Ordering::SeqCst);
+    let mut ev: libc::sigevent = unsafe { core::mem::zeroed() };
+    ev.sigev_notify = libc::SIGEV_THREAD;
+    ev.sigev_value = libc::sigval {
+        sival_ptr: magic as *mut core::ffi::c_void,
+    };
+    ev._sigev_un[0] = on_timer_thread as usize as libc::c_long;
+    let mut id: libc::timer_t = 0;
+    let r = unsafe { libc::timer_create(libc::CLOCK_MONOTONIC, &mut ev, &mut id) };
+    check("timer_create(SIGEV_THREAD)", r == 0);
+    let it = libc::itimerspec {
+        it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+        it_value: libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 },
+    };
+    let _ = unsafe { libc::timer_settime(id, 0, &it, core::ptr::null_mut()) };
+    let t0 = Instant::now();
+    while !THREAD_HIT.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    check("SIGEV_THREAD callback ran", THREAD_HIT.load(Ordering::SeqCst));
+    check(
+        "SIGEV_THREAD got sigev_value",
+        THREAD_VALUE.load(Ordering::SeqCst) == magic,
+    );
+    unsafe { libc::timer_delete(id) };
+}
+
 fn main() {
     println!("sigqueueprobe: start");
     let me = unsafe { libc::getpid() } as u32;
@@ -190,6 +229,7 @@ fn main() {
 
     // 4) sigevent → sigqueue（POSIX 定时器）。
     test_timer_sigevent(0x5555_aaaa_1234_0001);
+    test_timer_thread_notify(0x5448_5245_4144_0002);
 
     if FAILED.load(Ordering::SeqCst) {
         println!("sigqueueprobe: FAIL");

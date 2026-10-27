@@ -91,12 +91,43 @@ fn main() {
         n == lo.len() as isize && prio == 1,
     );
 
-    // 3) 队列满
+    // 3) 队列满：O_NONBLOCK 句柄 EAGAIN；阻塞句柄按截止 ETIMEDOUT/成功。
+    let qn = unsafe {
+        libc::mq_open(
+            name,
+            libc::O_RDWR | libc::O_NONBLOCK,
+            0o600,
+            4,
+            64,
+        )
+    };
+    check("mq_open(O_NONBLOCK)", qn >= 0);
     for _ in 0..4 {
         unsafe { libc::mq_send(q, lo.as_ptr() as *const libc::c_char, lo.len(), 1) };
     }
-    let r = unsafe { libc::mq_send(q, hi.as_ptr() as *const libc::c_char, hi.len(), 9) };
-    check("full queue -> EAGAIN", r != 0 && errno() == libc::EAGAIN);
+    let r = unsafe { libc::mq_send(qn, hi.as_ptr() as *const libc::c_char, hi.len(), 9) };
+    check("O_NONBLOCK full -> EAGAIN", r != 0 && errno() == libc::EAGAIN);
+    // 已过期的截止 → ETIMEDOUT（不睡）
+    let mut past: libc::timespec = unsafe { core::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut past) };
+    past.tv_sec -= 1;
+    let r = unsafe {
+        libc::mq_timedsend(q, hi.as_ptr() as *const libc::c_char, hi.len(), 9, &past)
+    };
+    check(
+        "full + past deadline -> ETIMEDOUT",
+        r != 0 && errno() == libc::ETIMEDOUT,
+    );
+    // 腾一个位置后应能发送
+    unsafe { libc::mq_receive(q, buf.as_mut_ptr() as *mut libc::c_char, 64, &mut prio) };
+    let mut soon: libc::timespec = unsafe { core::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut soon) };
+    soon.tv_sec += 1;
+    let r = unsafe {
+        libc::mq_timedsend(q, hi.as_ptr() as *const libc::c_char, hi.len(), 9, &soon)
+    };
+    check("timedsend after drain", r == 0);
+    unsafe { libc::close(qn) };
     // 清空
     for _ in 0..4 {
         unsafe { libc::mq_receive(q, buf.as_mut_ptr() as *mut libc::c_char, 64, &mut prio) };

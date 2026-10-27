@@ -214,6 +214,8 @@ pub const SA_RESTART: c_int = 0x1000_0000;
 pub const SA_NODEFER: c_int = 0x4000_0000;
 pub const SA_RESETHAND: c_int = 0x8000_0000u32 as c_int;
 pub const SIGEV_SIGNAL: c_int = 0;
+/// 由库线程执行 `sigev_notify_function(sigev_value)`。
+pub const SIGEV_THREAD: c_int = 2;
 pub const SIGEV_NONE: c_int = 1;
 pub const PIPE_BUF: usize = 4096;
 pub const P_ALL: c_int = 0;

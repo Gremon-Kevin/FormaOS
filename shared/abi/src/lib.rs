@@ -107,6 +107,8 @@ pub const SYS_MQ_GETATTR: u32 = 684;
 /// 带 flags 的 sigaction（SA_ONSTACK 等）与备用信号栈。
 pub const SYS_SIGACTION_EX: u32 = 685;
 pub const SYS_SIGALTSTACK: u32 = 686;
+/// mq_timedsend：满队列时按截止阻塞的发送。
+pub const SYS_MQ_TIMEDSEND: u32 = 687;
 pub const SYS_RESIZE: u32 = 648;
 
 // ---- 文件与目录 ----

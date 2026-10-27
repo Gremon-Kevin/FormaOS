@@ -138,6 +138,7 @@ pub const SYS_mq_recv: c_ulong = crate::abi::SYS_MQ_RECV as c_ulong;
 pub const SYS_mq_notify: c_ulong = crate::abi::SYS_MQ_NOTIFY as c_ulong;
 pub const SYS_mq_unlink: c_ulong = crate::abi::SYS_MQ_UNLINK as c_ulong;
 pub const SYS_mq_getattr: c_ulong = crate::abi::SYS_MQ_GETATTR as c_ulong;
+pub const SYS_mq_timedsend: c_ulong = crate::abi::SYS_MQ_TIMEDSEND as c_ulong;
 /// 带 flags 的 sigaction / 备用信号栈。
 pub const SYS_sigaction_ex: c_ulong = crate::abi::SYS_SIGACTION_EX as c_ulong;
 pub const SYS_sigaltstack: c_ulong = crate::abi::SYS_SIGALTSTACK as c_ulong;

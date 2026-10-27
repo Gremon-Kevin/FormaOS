@@ -86,6 +86,13 @@ extern "C" {
         abstime: *const timespec,
     ) -> ssize_t;
     pub fn mq_notify(mqdes: mqd_t, sevp: *const sigevent) -> c_int;
+    pub fn mq_timedsend(
+        mqdes: mqd_t,
+        msg_ptr: *const c_char,
+        msg_len: size_t,
+        msg_prio: c_uint,
+        abstime: *const timespec,
+    ) -> c_int;
     pub fn mq_unlink(name: *const c_char) -> c_int;
     pub fn mq_getattr(mqdes: mqd_t, attr: *mut mq_attr) -> c_int;
 

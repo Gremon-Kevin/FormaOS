@@ -932,7 +932,7 @@ pub(super) fn sys_mq_send(fd: u32, buf_ptr: u64, len: u32, prio: u32) -> i32 {
         if let Some(n) = crate::ipc_mq::mq_take_notify(mq_id) {
             crate::syscall::sys_signal::post_event(n.pid, n.signo, n.value, process::SI_MESGQ);
         }
-        wake_mq_waiters(mq_id);
+        wake_mq_waiters(mq_id, 5);
     }
     0
 }
@@ -961,7 +961,7 @@ pub(super) fn sys_mq_recv(
     }
     let pid = sched::current_pid();
     let tid = sched::current_tid();
-    let stored = thread_wait_deadline(pid, tid);
+    let (stored, armed_sleep) = thread_wait_state(pid, tid);
     let deadline = if stored != 0 { stored } else { deadline_ns };
     if deadline != 0 && crate::time::now_ns() >= deadline {
         ipc_wait_clear(pid, tid);
@@ -977,12 +977,14 @@ pub(super) fn sys_mq_recv(
             if prio_ptr != 0 && copy_to_user(prio_ptr, &prio.to_le_bytes()).is_err() {
                 return EFAULT;
             }
+            // 腾出空位：唤醒阻塞中的发送者。
+            wake_mq_waiters(mq_id, 6);
             return n as i32;
         }
         Err(e) if e != EAGAIN => return e,
         Err(_) => {}
     }
-    let arm = deadline != 0 && stored == 0;
+    let arm = deadline != 0 && !(stored != 0 && armed_sleep == deadline);
     {
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
@@ -1066,17 +1068,82 @@ pub(super) fn sys_mq_getattr(fd: u32, out_ptr: u64) -> i32 {
     0
 }
 
-fn thread_wait_deadline(pid: u32, tid: u32) -> u64 {
+/// 687 — mq_timedsend(fd, buf, len, prio, deadline_ns)
+pub(super) fn sys_mq_timedsend(
+    fd: u32,
+    buf_ptr: u64,
+    len: u32,
+    prio: u32,
+    deadline_ns: u64,
+) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let mq_id = match mq_of(slot, fd, CAP_WRITE) {
+        Ok(id) => id,
+        Err(e) => return e,
+    };
+    if len == 0 || len > crate::ipc_mq::MQ_MSGSIZE_LIMIT || check_user_ptr(buf_ptr, len as u64).is_err()
+    {
+        return EINVAL;
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    if copy_from_user(buf_ptr, &mut buf).is_err() {
+        return EFAULT;
+    }
+    let pid = sched::current_pid();
+    let tid = sched::current_tid();
+    let (stored, armed_sleep) = thread_wait_state(pid, tid);
+    let deadline = if stored != 0 { stored } else { deadline_ns };
+    if deadline != 0 && crate::time::now_ns() >= deadline {
+        ipc_wait_clear(pid, tid);
+        return super::ETIMEDOUT;
+    }
+    match crate::ipc_mq::mq_send(mq_id, prio, &buf) {
+        Ok(()) => {
+            ipc_wait_clear(pid, tid);
+            if let Some(n) = crate::ipc_mq::mq_take_notify(mq_id) {
+                crate::syscall::sys_signal::post_event(n.pid, n.signo, n.value, process::SI_MESGQ);
+            }
+            wake_mq_waiters(mq_id, 5);
+            return 0;
+        }
+        Err(e) if e != EAGAIN => return e,
+        Err(_) => {}
+    }
+    let arm = deadline != 0 && !(stored != 0 && armed_sleep == deadline);
+    {
+        let mut procs = process::table_locked();
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                t.ipc_wait_kind = 6;
+                t.ipc_wait_id = mq_id;
+                t.ipc_block_tick = crate::time::ticks();
+                t.ipc_wait_deadline_ns = deadline;
+                t.state = process::ThreadState::Blocked;
+                if arm {
+                    t.sleep_until = deadline;
+                    crate::timer::cancel_for(pid, tid);
+                    crate::timer::add(deadline, pid, tid);
+                }
+            }
+        }
+    }
+    if arm {
+        crate::sched::arm_timer_deadline_ns(deadline);
+    }
+    block_and_restart_syscall()
+}
+
+fn thread_wait_state(pid: u32, tid: u32) -> (u64, u64) {
     let procs = process::table_locked();
     procs
         .iter()
         .find(|p| p.pid == pid)
         .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-        .map(|t| t.ipc_wait_deadline_ns)
-        .unwrap_or(0)
+        .map(|t| (t.ipc_wait_deadline_ns, t.sleep_until))
+        .unwrap_or((0, 0))
 }
 
-fn wake_mq_waiters(mq_id: u32) {
+fn wake_mq_waiters(mq_id: u32, kind: u8) {
     let me = crate::percpu::cpu_id();
     let mut wake: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
     {
@@ -1084,7 +1151,7 @@ fn wake_mq_waiters(mq_id: u32) {
         for p in procs.iter_mut() {
             for t in p.threads.iter_mut() {
                 if t.state == process::ThreadState::Blocked
-                    && t.ipc_wait_kind == 5
+                    && t.ipc_wait_kind == kind
                     && t.ipc_wait_id == mq_id
                 {
                     t.ipc_wait_kind = 0;
@@ -1118,14 +1185,14 @@ pub(super) fn sys_sig_wait_to(cap_fd: u32, deadline_ns: u64) -> i32 {
     let pid = sched::current_pid();
     let tid = sched::current_tid();
     // 重放沿用首个截止点（相对超时重新计时 = 永不超时）。
-    let stored = {
+    let (stored, armed_sleep) = {
         let mut procs = process::table_locked();
         procs
             .iter()
             .find(|p| p.pid == pid)
             .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| t.ipc_wait_deadline_ns)
-            .unwrap_or(0)
+            .map(|t| (t.ipc_wait_deadline_ns, t.sleep_until))
+            .unwrap_or((0, 0))
     };
     let deadline = if stored != 0 { stored } else { deadline_ns };
     if deadline != 0 && crate::time::now_ns() >= deadline {
@@ -1136,8 +1203,8 @@ pub(super) fn sys_sig_wait_to(cap_fd: u32, deadline_ns: u64) -> i32 {
         ipc_wait_clear(pid, tid);
         return 0;
     }
-    // 首轮才装定时器（重放重复 cancel+add 会丢条目，见 sys_time 注释）。
-    let arm = deadline != 0 && stored == 0;
+    // 只在没有在途定时器时装（早醒后重放必须重新装，否则永久睡死）。
+    let arm = deadline != 0 && !(stored != 0 && armed_sleep == deadline);
     {
         let mut procs = process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {

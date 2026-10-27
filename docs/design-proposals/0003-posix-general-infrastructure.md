@@ -201,10 +201,24 @@ WP8 要点：`mmap` 现在认 shm 能力 fd（`MAP_SHARED`、`offset==0`），�
 
 ### 11.2 已知遗留（明确非目标，不是遗漏）
 
-- `timer_create` 仍是「每定时器一个辅助线程 + timerfd」；`SIGEV_THREAD` 未实现。
+本批已收口的项（此前列为遗留，现已实现并验证）：
+`SIGEV_THREAD`（`timer_create` 与 AIO 都支持）、`mq_send` 的阻塞语义
+（默认阻塞、`O_NONBLOCK` 才 `EAGAIN`、`mq_timedsend` 带截止）。
+
+仍未做：
+
 - `sem_init(pshared=1)` 仍 `ENOSYS`（需要跨进程共享存储协议；命名信号量已可用）。
-- `mq_notify` 只支持 `SIGEV_SIGNAL`；注册语义是「空→非空」一次性。
-- `mq_send` 满队列返回 `EAGAIN` 而非阻塞（POSIX 允许，但非默认体验）。
+- `mq_notify` 只支持 `SIGEV_SIGNAL`（`SIGEV_THREAD` 需要内核回调用户函数，暂不做）。
 - `mlock` 以 VMA 为粒度置位（非页粒度），记账对同一 VMA 的多次部分锁定是近似值。
 - `pselect` 的超时走 `select` 的轮询路径（相对超时，精度 = tick）。
 - `aio_*` 无线程池上限，也不支持 `lio_listio`。
+- **唤醒延迟约为截止值的 2 倍**：30ms 超时实测 63-78ms，20ms 唤醒实测 81ms，
+  而 1ms 超时 ≈10ms。功能正确，但延迟不是 tick 量化能解释的（否则应是 30-40ms），
+  需要用 `jitterprobe` 记录「截止 vs 实际唤醒 ns」定位，已列为 P4 的前置条件。
+
+### 11.3 未进入本批的设计范围
+
+`0003` §4 的 **P4（`SCHED_SPORADIC` 周期预算）** 与 **P5（兼容性收敛：stat 字段、
+getdents 稳定 inode、`O_DIRECTORY/O_NOFOLLOW/O_PATH/O_CLOEXEC`、`PATH_MAX/ARG_MAX`、
+`utimensat` 权限规则、`chmod/chown` 的 setuid/setgid 清除、`posix_spawn` 文件动作）**
+仍按原计划单独立项——它们各自需要独立的 ABI 决策与验证窗口，不属于 P1–P3。

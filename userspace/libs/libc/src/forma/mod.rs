@@ -1791,6 +1791,8 @@ pub const SA_RESTART: c_int = 0x10000000;
 
 pub const SIGEV_NONE: c_int = 1;
 pub const SIGEV_SIGNAL: c_int = 0;
+/// 由库创建线程执行 `sigev_notify_function(sigev_value)`。
+pub const SIGEV_THREAD: c_int = 2;
 
 extern "C" {
         pub fn pselect(nfds: c_int, readfds: *mut fd_set, writefds: *mut fd_set, errorfds: *mut fd_set, timeout: *const timespec, sigmask: *const sigset_t) -> c_int;
