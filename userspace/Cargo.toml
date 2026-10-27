@@ -50,6 +50,7 @@ members = [
     "tests/sigqueueprobe",
     "tests/shmopenprobe",
     "tests/mlockprobe",
+    "tests/fdraceprobe",
     "tests/semprobe",
     "tests/pselectprobe",
     "tests/aioprobe",

@@ -13,7 +13,11 @@ const BOOT = __dirname;
 const CONFIG = JSON.parse(fs.readFileSync(path.join(BOOT, 'image_config.json'), 'utf8'));
 const SECTOR = 512;
 const ROOT_LBA = 1024;
-const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 256 * 1024 * 1024;
+// 根文件系统容量。RedoxFS 从镜像尾部推算可用空间（256 MiB 盘 ≈ 200 MB FS），
+// 2026-10-28 加 fdraceprobe 后把 200 MB 撑满，redoxfs 返回 ENOSPC——在 Windows
+// 上 io::Error 的 raw code 也是 28，显示成「打印机缺纸」，极易误判成磁盘满/
+// 权限问题。留 50% 余量。
+const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 384 * 1024 * 1024;
 const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
 const TRUSTED_CACHE_PUBLIC_KEY = '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
 // 私钥本地保存(gitignored);存在即自动用于签名 generation/closure。

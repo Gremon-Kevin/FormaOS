@@ -409,14 +409,22 @@ pub(super) fn offset(fdno: usize) -> Result<u64, Errno> {
     Ok(get(fdno)?.offset.load(Ordering::Acquire))
 }
 
-/// 把 offset 从 `expected` 推进到 `new`；并发下若别的线程已经移动过
-/// offset，返回 false（调用方不得覆盖，否则会丢更新——这就是旧实现
-/// 「snapshot + store」的缺陷）。
-pub(super) fn advance(fdno: usize, expected: u64, new: u64) -> Result<bool, Errno> {
+/// **预留**一段文件偏移：返回本次 IO 的起点，然后把 offset 原子推进 len。
+///
+/// 这是 POSIX 对「同一 fd 上并发 read/write」的保证：每次调用拿到互不重叠
+/// 的区间，短读/短写再 `unreserve` 归还没用掉的部分。旧实现是
+/// 「snapshot 读 offset → 做 IO → store 新 offset」，两个线程会拿到同一个
+/// 起点、后写覆盖先写（丢数据），而且后完成的那个还会把 offset 改小。
+pub(super) fn reserve(fdno: usize, len: u64) -> Result<u64, Errno> {
     let e = get(fdno)?;
-    Ok(e.offset
-        .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok())
+    Ok(e.offset.fetch_add(len, Ordering::AcqRel))
+}
+
+/// 归还预留但没用掉的长度（短读/短写/失败）。
+pub(super) fn unreserve(fdno: usize, len: u64) -> Result<(), Errno> {
+    let e = get(fdno)?;
+    e.offset.fetch_sub(len, Ordering::AcqRel);
+    Ok(())
 }
 
 /// 扫描全部 fd 并执行闭包（写事务后刷新节点号、rename 迁移路径）。

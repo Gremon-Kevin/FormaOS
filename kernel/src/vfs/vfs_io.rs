@@ -25,16 +25,31 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     // 文件(resolve_node_id 对目录返回 0);redoxfs 路径读的缓存填充
     // 走 read_at_uncached_with_node(自带 IsDir);FAT/exFAT/procfs
     // 的 read_at 均自带目录检查。service 后端本就跳过(见下)。
+    // 预留本笔读的区间：并发读同一 fd 的两个线程拿到互不重叠的偏移，
+    // 短读再把没用到的部分归还（POSIX 的文件位置语义）。
+    let off = fd::reserve(fdno, buf.len() as u64)?;
     let n = if snap.node_id != 0 {
-        match snap.backend.read_at_node_id(snap.node_id, snap.offset, buf) {
+        match snap.backend.read_at_node_id(snap.node_id, off, buf) {
             Ok(n) => n,
             // A cached RedoxFS node id is only an optimization.  If the
             // backend cannot resolve it (for example after a metadata
             // transaction), retry through the canonical path lookup.
-            Err(_) => snap.backend.read_at(name, snap.offset, buf)?,
+            Err(_) => match snap.backend.read_at(name, off, buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fd::unreserve(fdno, buf.len() as u64);
+                    return Err(e);
+                }
+            },
         }
     } else {
-        snap.backend.read_at(name, snap.offset, buf)?
+        match snap.backend.read_at(name, off, buf) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fd::unreserve(fdno, buf.len() as u64);
+                return Err(e);
+            }
+        }
     };
     if n == 0 && !snap.backend.is_service() {
         // 断言:常规文件在 offset < size 时读返回 0 从不合法。0 = fd 缓存
@@ -50,7 +65,7 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
             core::sync::atomic::AtomicU64::new(0);
         if ZERO_READ_DIAG.load(core::sync::atomic::Ordering::Relaxed) < 8 {
             if let Ok(st) = snap.backend.stat(name) {
-                if snap.offset < st.size {
+                if off < st.size {
                     ZERO_READ_DIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     crate::flight::trace(
                         38,
@@ -62,16 +77,15 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
                         crate::sched::current_pid() as u64,
                     );
                     crate::idt::serial_hex_line("[FSDIAG] node=", snap.node_id);
-                    crate::idt::serial_hex_line("[FSDIAG] off=", snap.offset);
+                    crate::idt::serial_hex_line("[FSDIAG] off=", off);
                     crate::idt::serial_hex_line("[FSDIAG] size=", st.size);
                 }
             }
         }
     }
-    // 并发读写同一 fd 时用 CAS 推进偏移：别的线程已经移动过就放弃本次
-    // 推进（不覆盖），数据仍按本次实际读到的偏移返回。
-    let new_off = snap.offset.checked_add(n as u64).ok_or(Errno::EFBIG)?;
-    let _ = fd::advance(fdno, snap.offset, new_off);
+    if (n as u64) < buf.len() as u64 {
+        let _ = fd::unreserve(fdno, buf.len() as u64 - n as u64);
+    }
     Ok(n)
 }
 
@@ -84,34 +98,59 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     super::ensure_mutable_path(name)?;
+    // 预留本笔写的区间（POSIX：同一 fd 上的并发写互不覆盖）。
+    // O_APPEND 的目标由后端按 EOF 决定，不能预占偏移——走 append 分支时
+    // 不预留，成功后再把偏移推进到末尾。
+    let append = snap.flags & O_APPEND != 0;
+    let off = if append { snap.offset } else { fd::reserve(fdno, buf.len() as u64)? };
     // 写后缓冲：RedoxFS 普通文件的连续写先聚合，攒满 64 KiB 才下一次事务
     // （见 vfs_wbuf）。排除项：
     //   O_APPEND —— 追加要读文件大小，缓冲会让 size 滞后；
     //   数据卷   —— 节点号属于卷内 FS 编号空间，走路径慢路径最稳；
     //   单笔 ≥64 KiB —— 已经是一整块，没必要多搬一次内存。
     if snap.backend == crate::fs_driver::FsBackend::Redox
-        && snap.flags & O_APPEND == 0
+        && !append
         && buf.len() < super::wbuf::LIMIT
         && crate::volumes::route(name).is_none()
     {
-        match super::wbuf::append(fdno, snap.backend, name, snap.offset, buf) {
+        match super::wbuf::append(fdno, snap.backend, name, off, buf) {
             Ok(()) => {
                 // 权限语义仍按"写入"时点算：非 root 写 setuid 文件立刻清位。
                 super::clear_priv_bits_on_write(name);
                 crate::elf::invalidate_shared_pages(name);
-                let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
-                let _ = fd::advance(fdno, snap.offset, new_off);
                 return Ok(buf.len());
             }
             // 缓冲分配失败（内存紧张）：退回直接写，语义不变。
             Err(Errno::ENOSPC) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                if !append {
+                    let _ = fd::unreserve(fdno, buf.len() as u64);
+                }
+                return Err(e);
+            }
         }
     }
-    let node_id = if snap.flags & O_APPEND != 0 {
-        snap.backend.append_tracked(name, buf)?.1
+    let node_id = if append {
+        let (n, node) = match snap.backend.append_tracked(name, buf) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        // O_APPEND：偏移推进到本次写入之后（并发追加由后端事务保序）。
+        let _ = fd::reserve(fdno, n as u64);
+        node
     } else {
-        snap.backend.write_at_tracked(name, snap.offset, buf)?.1
+        match snap.backend.write_at_tracked(name, off, buf) {
+            Ok((n, node)) => {
+                if (n as u64) < buf.len() as u64 {
+                    let _ = fd::unreserve(fdno, buf.len() as u64 - n as u64);
+                }
+                node
+            }
+            Err(e) => {
+                let _ = fd::unreserve(fdno, buf.len() as u64);
+                return Err(e);
+            }
+        }
     };
     super::clear_priv_bits_on_write(name);
     crate::elf::invalidate_shared_pages(name);
@@ -123,8 +162,6 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     } else {
         fd::refresh_nodes_for_path(name);
     }
-    let new_off = snap.offset.checked_add(buf.len() as u64).ok_or(Errno::EFBIG)?;
-    let _ = fd::advance(fdno, snap.offset, new_off);
     Ok(buf.len())
 }
 

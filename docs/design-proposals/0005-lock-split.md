@@ -274,9 +274,10 @@ offset 与写后缓冲；vfd 编号分配顺序（从 3 起、取最小空闲）
 
 ### 10.3 遗留
 
-1. **并发 offset 的专属用例未落地**（§3.3 的最后一条）。需要新探针
-   `fdraceprobe`：两个线程对同一 fd 各写 1 MiB，断言最终大小 2 MiB 且内容
-   无重叠。改动只涉及测试镜像，不动内核。
+1. ~~并发 offset 的专属用例未落地~~ → 已落地 `fdraceprobe`：两个线程共享
+   同一 fd 各写 1 MiB，断言文件恰好 2 MiB、每个 4 KiB 块内容单一、两种图案
+   各 256 块。为此把 `advance`（CAS，失败不覆盖）换成 `reserve/unreserve`
+   （`fetch_add` 预留 + 短写归还），并发写获得互不重叠的区间。
 2. `O_APPEND` 的「取 EOF → 写 → 推进」仍是路径级的（append 走 `append_tracked`，
    不经过 fd 偏移），未加每 fd 串行化；多个 fd 同时追加同一文件时由后端
    事务串行化保序。

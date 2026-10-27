@@ -770,6 +770,7 @@
       "sigqueueprobe",
       "shmopenprobe",
       "mlockprobe",
+        "fdraceprobe",
       "semprobe",
       "pselectprobe",
       "aioprobe",

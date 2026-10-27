@@ -1,0 +1,14 @@
+[package]
+name = "fdraceprobe"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "fdraceprobe"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+
+[profile.release]
+opt-level = 2

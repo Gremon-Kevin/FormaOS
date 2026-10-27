@@ -155,6 +155,9 @@
     "mlockprobe": [
       "mlockprobe"
     ],
+    "fdraceprobe": [
+      "fdraceprobe"
+    ],
     "semprobe": [
       "semprobe"
     ],
