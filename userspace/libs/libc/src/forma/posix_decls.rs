@@ -155,6 +155,24 @@ pub struct sched_param {
     pub sched_priority: c_int,
 }
 
+/// SCHED_SPORADIC 的扩展参数（POSIX ss_* 字段）；独立结构以免破坏
+/// 既有 4 字节 `sched_param` 的调用方。
+#[repr(C)]
+pub struct sched_param_sporadic {
+    pub sched_priority: c_int,
+    pub sched_ss_low_priority: c_int,
+    pub sched_ss_repl_period_ns: u64,
+    pub sched_ss_init_budget_ns: u64,
+}
+
+extern "C" {
+    pub fn sched_setscheduler_sporadic(
+        pid: pid_t,
+        policy: c_int,
+        param: *const sched_param_sporadic,
+    ) -> c_int;
+}
+
 // glibc ABI values; must stay in sync with userspace/libsystem/src/posix.rs
 // (libsystem.so implements nl_langinfo and switches on these exact numbers).
 pub type nl_item = c_int;

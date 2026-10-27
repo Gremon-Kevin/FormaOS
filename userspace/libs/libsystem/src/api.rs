@@ -509,6 +509,21 @@ pub const LIO_NOP: c_int = 2;
 
 /// `mlockall` 标志（POSIX）。
 pub const MCL_CURRENT: c_int = 1;
+pub const SCHED_OTHER: c_int = 0;
+pub const SCHED_FIFO: c_int = 1;
+pub const SCHED_RR: c_int = 2;
+pub const SCHED_DEADLINE: c_int = 3;
+pub const SCHED_SPORADIC: c_int = 4;
+
+/// SCHED_SPORADIC 扩展参数（与内核 24 字节布局一致）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sparam {
+    pub sched_priority: c_int,
+    pub sched_ss_low_priority: c_int,
+    pub sched_ss_repl_period_ns: u64,
+    pub sched_ss_init_budget_ns: u64,
+}
 pub const MCL_FUTURE: c_int = 2;
 
 // `siginfo_t.si_code` 来源码（POSIX/Linux 数值）。

@@ -469,6 +469,7 @@ pub const SCHED_OTHER: u8 = 0;
 pub const SCHED_FIFO: u8 = 1;
 pub const SCHED_RR: u8 = 2;
 pub const SCHED_DEADLINE: u8 = 3;
+pub const SCHED_SPORADIC: u8 = 4;
 
 /// 查询线程的 deadline（纳秒）。0 = 非 DEADLINE 线程。
 fn deadline_of(pid: u32, tid: u32) -> u64 {
@@ -582,11 +583,22 @@ fn tick_current_thread_bookkeeping(now: u64) {
                             t.runtime_budget_ns = t.runtime_budget_ns.saturating_sub(tick_ns);
                             // budget 归零 → 阻塞到下个 period。
                             if t.runtime_budget_ns == 0 {
+                                // SCHED_SPORADIC：预算耗尽 → 降 low_priority 等补充期。
+                                if t.sched_class == SCHED_SPORADIC && t.sporadic_low != 0 {
+                                    t.priority = t.sporadic_low;
+                                }
                                 t.state = ThreadState::Blocked;
                                 rq_remove_all(cur_pid, cur_tid);
                             }
                             // 超过 deadline 仍 runnable → 降级 SCHED_OTHER（惩罚）。
-                            if t.deadline_ns != 0 && now_ns > t.deadline_ns {
+                            // 只对 SCHED_DEADLINE 做「超期降级」。SCHED_SPORADIC 的
+                            // 超期由补充期处理：若这里也把它降成 SCHED_OTHER，会清掉
+                            // `deadline_active`，补充期循环随后 `continue` 永不唤醒，
+                            // 线程就永久 Blocked（实测整机挂死）。
+                            if t.sched_class == SCHED_DEADLINE
+                                && t.deadline_ns != 0
+                                && now_ns > t.deadline_ns
+                            {
                                 t.sched_class = SCHED_OTHER;
                                 t.deadline_active = false;
                                 t.priority = 128;
@@ -740,6 +752,10 @@ pub fn tick() {
                     if now_ns >= t.deadline_ns {
                         t.runtime_budget_ns = t.budget_orig_ns;
                         t.deadline_ns = now_ns + t.period_ns;
+                        // SCHED_SPORADIC：补充期恢复高优先级。
+                        if t.sched_class == SCHED_SPORADIC && t.sporadic_prio != 0 {
+                            t.priority = t.sporadic_prio;
+                        }
                         if t.state == ThreadState::Blocked {
                             t.state = ThreadState::Runnable;
                             let target_cpu = t.last_cpu as u32;

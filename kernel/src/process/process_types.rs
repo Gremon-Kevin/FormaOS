@@ -336,6 +336,9 @@ pub struct Thread {
     pub period_ns: u64,
     /// 是否激活 DEADLINE 调度（true=参与 band 7 deadline 排序）。
     pub deadline_active: bool,
+    /// SCHED_SPORADIC：预算耗尽期的低优先级 + 补充期恢复的高优先级（0=未配置）。
+    pub sporadic_low: u8,
+    pub sporadic_prio: u8,
     /// Priority-inheritance boost: while this thread holds a Mutex that a
     /// higher-priority thread is waiting on, `prio_boost` raises its
     /// effective scheduling priority (`priority + prio_boost`, saturating)
@@ -409,6 +412,8 @@ impl Thread {
             budget_orig_ns: 0,
             period_ns: 0,
             deadline_active: false,
+            sporadic_low: 0,
+            sporadic_prio: 0,
             prio_boost: 0,
             pi_waiting_on: None,
             last_cpu: 0,

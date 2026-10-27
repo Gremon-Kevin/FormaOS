@@ -5448,6 +5448,21 @@ pub extern "C" fn sigrestorer(addr: u64) -> i32 {
 
 /// sched_setscheduler — 设置调度策略与优先级（POSIX sched_param 首字段即优先级）。
 #[no_mangle]
+/// SCHED_SPORADIC：扩展参数（24 字节）走同一内核入口。
+#[no_mangle]
+pub extern "C" fn sched_setscheduler_sporadic(
+    pid: c_int,
+    policy: c_int,
+    param: *const sparam,
+) -> c_int {
+    if param.is_null() {
+        return posix_error(EINVAL);
+    }
+    errno_wrap(unsafe { syscall3(SYS_sched_setscheduler, pid as u64, policy as u64, param as u64) })
+        as c_int
+}
+
+#[no_mangle]
 pub extern "C" fn sched_setscheduler(pid: c_int, policy: c_int, param: *const c_int) -> c_int {
     unsafe { syscall3(SYS_sched_setscheduler, pid as u64, policy as u64, param as u64) as c_int }
 }

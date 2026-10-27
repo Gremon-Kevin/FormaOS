@@ -93,8 +93,8 @@ pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
     /// 参数：a = tid，b = policy，c = *sched_param
 pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     /// SCHED_OTHER 优先级 0..=255（enable 队列）；
-    use crate::sched::{SCHED_DEADLINE, SCHED_FIFO, SCHED_RR};
-    if policy > 3 {
+    use crate::sched::{SCHED_DEADLINE, SCHED_FIFO, SCHED_RR, SCHED_SPORADIC};
+    if policy > 4 {
         return EINVAL;
     }
     if param == 0 {
@@ -102,8 +102,12 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     }
     // SCHED_DEADLINE: param 指向 {u32 prio, u64 period_ns, u64 runtime_ns} = 20 字节。
     // 其他类: param 指向 {u32 prio} = 4 字节（POSIX sched_param）。
-    let raw_len = if policy == SCHED_DEADLINE as u32 { 20 } else { 4 };
-    let mut raw = [0u8; 20];
+    let raw_len = match policy {
+        p if p == SCHED_DEADLINE as u32 => 20,
+        p if p == SCHED_SPORADIC as u32 => 24,
+        _ => 4,
+    };
+    let mut raw = [0u8; 24];
     if copy_from_user(param, &mut raw[..raw_len]).is_err() {
         return EFAULT;
     }
@@ -116,16 +120,25 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     if (policy == SCHED_FIFO as u32 || policy == SCHED_RR as u32) && prio < 224 {
         return EINVAL; // RT 优先级必须在实时带
     }
-    let (period_ns, runtime_ns) = if policy == SCHED_DEADLINE as u32 {
-        let period = u64::from_le_bytes(raw[4..12].try_into().unwrap());
-        let runtime = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-        if period == 0 || runtime == 0 || runtime > period {
-            return EINVAL;
-        }
-        (period, runtime)
-    } else {
-        (0, 0)
-    };
+    let (sporadic_low, sporadic_prio, period_ns, runtime_ns) =
+        if policy == SCHED_SPORADIC as u32 {
+            let low = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+            let period = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            let budget = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+            if low > 255 || period == 0 || budget == 0 || budget > period {
+                return EINVAL;
+            }
+            (low as u8, prio as u8, period, budget)
+        } else if policy == SCHED_DEADLINE as u32 {
+            let period = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+            let runtime = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+            if period == 0 || runtime == 0 || runtime > period {
+                return EINVAL;
+            }
+            (0u8, 0u8, period, runtime)
+        } else {
+            (0u8, 0u8, 0u64, 0u64)
+        };
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
     let (found, was_runnable, vruntime) = {
@@ -138,20 +151,23 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
                 t.sched_class = policy as u8;
                 t.priority = prio as u8;
                 t.prio_boost = 0;
-                if policy == SCHED_DEADLINE as u32 {
-                    // DEADLINE 线程进 band 7（priority 强制 240）。
+                if policy == SCHED_DEADLINE as u32 || policy == SCHED_SPORADIC as u32 {
                     t.priority = 240;
                     t.deadline_active = true;
                     t.period_ns = period_ns;
                     t.runtime_budget_ns = runtime_ns;
                     t.budget_orig_ns = runtime_ns;
                     t.deadline_ns = crate::time::now_ns() + period_ns;
+                    t.sporadic_low = sporadic_low;
+                    t.sporadic_prio = sporadic_prio;
                 } else {
                     t.deadline_active = false;
                     t.period_ns = 0;
                     t.runtime_budget_ns = 0;
                     t.budget_orig_ns = 0;
                     t.deadline_ns = 0;
+                    t.sporadic_low = 0;
+                    t.sporadic_prio = 0;
                 }
                 was_runnable = t.state == process::ThreadState::Runnable;
                 vruntime = t.vruntime;

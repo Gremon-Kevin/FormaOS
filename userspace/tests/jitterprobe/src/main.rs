@@ -10,7 +10,7 @@
 //! 若 `dl→woke` 大 ⇒ 定时器/中断问题。
 
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn say(s: &str) {
     println!("jitterprobe: {}", s);
@@ -52,6 +52,44 @@ fn stats(mut v: Vec<i64>, label: &str) {
         p50 / 1000,
         max / 1000
     ));
+}
+
+/// P4：SCHED_SPORADIC —— 设置/回读/非法预算拒绝/不被饿死。
+fn test_sporadic() {
+    // 内核 `sched_setscheduler/getscheduler` 的参数是 **tid**（0 = 当前线程），
+    // 不是 pid —— 传 getpid() 会得到 ESRCH。
+    let me = 0;
+    let p = libc::sched_param_sporadic {
+        sched_priority: 240,
+        sched_ss_low_priority: 100,
+        sched_ss_repl_period_ns: 10_000_000, // 10ms 周期
+        sched_ss_init_budget_ns: 2_000_000,  // 2ms 预算
+    };
+    let r = unsafe { libc::sched_setscheduler_sporadic(me, libc::SCHED_SPORADIC, &p) };
+    say(&format!("sporadic setscheduler={}", r));
+    let got = unsafe { libc::sched_getscheduler(0) };
+    say(&format!("sporadic getscheduler={}", got));
+
+    let bad = libc::sched_param_sporadic {
+        sched_priority: 240,
+        sched_ss_low_priority: 100,
+        sched_ss_repl_period_ns: 1_000_000,
+        sched_ss_init_budget_ns: 5_000_000,
+    };
+    let rb = unsafe { libc::sched_setscheduler_sporadic(me, libc::SCHED_SPORADIC, &bad) };
+    say(&format!("sporadic bad-budget={}", rb));
+
+    // 预算内仍必须能跑（不被永久停住）；跑 100ms 观察进度。
+    let t0 = Instant::now();
+    let mut spins = 0u64;
+    while t0.elapsed() < Duration::from_millis(100) {
+        spins = spins.wrapping_add(1);
+        core::hint::spin_loop();
+    }
+    say(&format!("sporadic spins={} (must be > 0)", spins > 0));
+
+    let normal = libc::sched_param { sched_priority: 128 };
+    let _ = unsafe { libc::sched_setscheduler(me, libc::SCHED_OTHER, &normal) };
 }
 
 fn main() {
@@ -136,5 +174,6 @@ fn main() {
         }
     }
 
+    test_sporadic();
     say("ALL GREEN");
 }
