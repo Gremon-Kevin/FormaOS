@@ -7,11 +7,12 @@ module.exports = {
   async run() {
     const vm = new Vm();
     await vm.start();
+    const crashMark = vm.mark();
     await vm.line('touch /tmp/permtest');
     await vm.line('chmod 600 /tmp/permtest');
     await vm.line('ls -l /tmp');
     const g = await vm.vga();
-    noCrash(vm);
+    noCrash(vm, crashMark);
     // uutils ls -l 格式(链接数/属主名/日期列与旧内置 ls 不同),只
     // 严格匹配模式位与文件名。
     vgaHas(g, '-rw-------');

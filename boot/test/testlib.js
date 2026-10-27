@@ -606,6 +606,9 @@ class Vm {
   // 读当前串口日志
   serial() { if (this.serialBuf !== undefined) return this.serialBuf; try { return fs.readFileSync(this.serialF, 'utf8'); } catch { return ''; } }
 
+  /// 串口当前位置（给 `noCrash(vm, vm.mark())` 用：只看这一点之后的内容）。
+  mark() { return this.serial().length; }
+
   // QEMU 是否已复位/退出（三重错误在 -no-reboot 下会让进程退出）
   exited() { return this.proc && this.proc.exitCode !== null; }
 
@@ -661,8 +664,13 @@ function vgaNotHasNormalized(vm_vga, needle, msg) {
 function serialHas(txt, needle, msg) {
   assert(txt.includes(needle), msg || `串口未包含 "${needle}"\n--- SERIAL ---\n${txt}`);
 }
-function noCrash(vm) {
-  const s = vm.serial();
+/// 只检查 `from` 之后的串口内容（默认从头）。
+///
+/// 为什么需要：一个用例经常在同一个 VM 里连续跑多条命令，其中某条可能来自
+/// 已知有问题的探针（例如 asynctest）。从头扫描会把**更早**的 panic 文本算到
+/// 当前用例头上，产生假阳性（实测把 aslr 误报成"内核异常"）。
+function noCrash(vm, from = 0) {
+  const s = vm.serial().slice(from);
   assert(!/KERNEL EXCEPTION|KERNEL PANIC|check_exception/.test(s),
     `检测到内核异常/panic:\n${s}`);
   assert(!vm.exited(), 'QEMU 已复位/退出（疑似三重错误）');

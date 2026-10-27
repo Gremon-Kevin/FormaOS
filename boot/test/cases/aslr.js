@@ -47,6 +47,8 @@ module.exports = {
   async run() {
     const vm = new Vm();
     await vm.start();
+    // 只看本次用例开始之后的串口（避免同 VM 里更早的探针输出污染）
+    const crashMark = vm.mark();
     const observed = [new Set(), new Set(), new Set()];
 
     for (let run = 0; run < RUNS; run++) {
@@ -66,7 +68,7 @@ module.exports = {
     for (const values of observed) {
       assert(values.size >= 2, `ASLR layout did not vary across ${RUNS} runs`);
     }
-    noCrash(vm);
+    noCrash(vm, crashMark);
     await vm.stop();
   },
 };

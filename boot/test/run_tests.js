@@ -16,6 +16,39 @@ const TESTS_DIR = path.join(__dirname, 'cases');
 const SOURCE_DISK = path.join(__dirname, '..', '..', 'disk.img');
 
 async function main() {
+  // 清掉上一次被中断的构建留下的临时镜像/临时 rootfs 目录。
+  //
+  // 这些残留会让下一次 build.js 判定"镜像未变"而跳过重打包，或让测试用到
+  // 半写的 disk.img —— 表现是卡在登录（实测误判过 PATH_MAX 与
+  // SCHED_SPORADIC 两次"改动致命"）。启动时清一遍，代价可忽略。
+  {
+    let removed = 0;
+    const root = path.join(__dirname, "..", "..");
+    try {
+      for (const name of fs.readdirSync(root)) {
+        if (name.startsWith("disk.img.tmp-")) {
+          try { fs.rmSync(path.join(root, name), { force: true }); removed++; } catch {}
+        }
+      }
+    } catch {}
+    const imgDir = path.join(__dirname, "..", "image");
+    try {
+      for (const name of fs.readdirSync(imgDir)) {
+        if (name.startsWith(".redoxfs-image-")) {
+          try { fs.rmSync(path.join(imgDir, name), { recursive: true, force: true }); removed++; } catch {}
+        }
+      }
+    } catch {}
+    if (removed > 0) console.log(`[clean] 清理了 ${removed} 个残留构建产物`);
+  }
+  if (!fs.existsSync(SOURCE_DISK)) {
+    console.error(`缺少 disk.img（${SOURCE_DISK}）：先运行 node build.js`);
+    process.exit(2);
+  }
+  if (fs.statSync(SOURCE_DISK).size < 64 * 1024 * 1024) {
+    console.error("disk.img 体积异常，疑似构建被中断；请重新 node build.js");
+    process.exit(2);
+  }
   const filter = process.argv.slice(2);
   const files = fs.readdirSync(TESTS_DIR)
     .filter(f => f.endsWith('.js'))
