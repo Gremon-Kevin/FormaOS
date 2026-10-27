@@ -252,6 +252,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             let _tc = crate::time::ticks();
             // P6-2: BSP 时钟由 PIT 驱动（IOAPIC GSI2 → vector 32）。LAPIC 需 EOI
             // 清 ISR，否则同 vector 后续中断被抑制（8259 已 mask，pic_eoi 仅兜底）。
+            // PIT 是**可靠**的 100Hz 系统 tick（LAPIC one-shot 即使丢失也不会
+            // 让时间停摆，故保留它）；vector 40 只负责排空到期定时器 + 重臂。
             crate::sched::tick();
             crate::apic::eoi();
             pic_eoi(0);

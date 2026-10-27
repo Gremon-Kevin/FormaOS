@@ -22,6 +22,7 @@ const REG_ID: u32 = 0x020; // Local APIC ID
 const REG_VER: u32 = 0x030; // Local APIC Version
 const REG_EOI: u32 = 0x0B0; // End Of Interrupt
 const REG_SVR: u32 = 0x0F0; // Spurious Interrupt Vector Register
+const REG_TPR: u32 = 0x080; // Task Priority Register（>0 会屏蔽同级及更低优先级中断）
 const REG_LVT_TIMER: u32 = 0x320; // Local Vector Table: timer
 const REG_TIMER_INITIAL: u32 = 0x380;
 const REG_TIMER_CURRENT: u32 = 0x390; // current count (decrements toward 0)
@@ -158,8 +159,21 @@ pub fn init_ap_timer() {
     let t1 = read(REG_TIMER_CURRENT);
     let elapsed = t0.wrapping_sub(t1);
     if elapsed > 0 {
-        // elapsed ≈ 80ms 内递减量 → /8 = 每 10ms。
-        APIC_COUNT_PER_10MS.store(elapsed / 8, Ordering::Relaxed);
+        let per_10ms = elapsed / 8;
+        // 合理性校验：LAPIC 定时器是「总线时钟 ÷16」（QEMU 100MHz → 6.25MHz
+        // → 每 10ms ≈ 62500 个计数）。早期启动阶段定时器常常还没真正开始
+        // 递减，`wrapping_sub` 会得到 ≈4.29e9 这种回绕值；旧代码直接除以 8
+        // 存入 5.4e8 —— `arm_ap_timer()` 于是把 one-shot 装成"几小时"，
+        // **vector 40 永不触发，所有超时只能等 PIT**（实测 p50 晚一个 tick）。
+        // 超出合理范围就保留默认值。
+        if (40_000..=100_000).contains(&per_10ms) {
+            APIC_COUNT_PER_10MS.store(per_10ms, Ordering::Relaxed);
+        } else {
+            crate::err::degrade(
+                crate::err::Code::ClkApicTimer,
+                "APIC timer calibration implausible; keeping default 62500 counts/10ms",
+            );
+        }
     } else {
         // 校准失败：保留默认 160ns/count 估算，上报 err 模块供排错。
         crate::err::degrade(
@@ -183,6 +197,34 @@ pub fn count_per_10ms() -> u32 {
 /// 校准失败时上报 err 模块，由调度器降级回 PIT。
 pub fn init_bsp_timer() {
     init_ap_timer();
+    // 诊断：LAPIC 定时器在本平台从未投递（vector 40 计数恒为 0）。把关键
+    // 寄存器读回并验证 CURRENT 是否在递减，用来区分「没启动」与「被屏蔽」。
+    {
+        let svr = read(REG_SVR);
+        let tpr = read(REG_TPR);
+        let lvt = read(REG_LVT_TIMER);
+        let div = read(REG_TIMER_DIVIDE);
+        let cur = read(REG_TIMER_CURRENT);
+        let (x2, apic_en) = unsafe {
+            let lo: u32;
+            let hi: u32;
+            core::arch::asm!("rdmsr", in("ecx") 0x1Bu32, out("eax") lo, out("edx") hi);
+            let _ = hi;
+            ((lo >> 10) & 1, (lo >> 11) & 1)
+        };
+        crate::println!(
+            "[APIC-T] svr={:#x} tpr={:#x} lvt={:#x} div={:#x} cur={} x2apic={} apic_en={}",
+            svr, tpr, lvt, div, cur, x2, apic_en
+        );
+        let c0 = read(REG_TIMER_CURRENT);
+        for _ in 0..2_000_000 {
+            core::hint::spin_loop();
+        }
+        let c1 = read(REG_TIMER_CURRENT);
+        crate::println!("[APIC-T] count {} -> {} (delta {})", c0, c1, c0.wrapping_sub(c1));
+        let irq = AP_TIMER_TICKS[0].load(Ordering::Relaxed);
+        crate::println!("[APIC-T] timer irqs so far = {}", irq);
+    }
     crate::dmesg::log(crate::dmesg::LOG_INFO, "apic: BSP local timer one-shot (tickless)");
 }
 

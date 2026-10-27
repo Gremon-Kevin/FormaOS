@@ -40,6 +40,15 @@ pub fn ticks_since_boot_start() -> u64 {
 
 /// Called from IRQ0 handler every 10 ms.
 pub fn tick() {
+    // PIT 与 LAPIC one-shot 都会调到这里（两个源各自 ~100Hz）。用 5ms 最小
+    // 间隔把 `TICKS` 锁在 **100Hz**：否则墙钟/配额会以 2 倍速前进，时间片减半。
+    static LAST_TICK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = now_ns();
+    let last = LAST_TICK_NS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 5_000_000 {
+        return;
+    }
+    LAST_TICK_NS.store(now, Ordering::Relaxed);
     TICKS.fetch_add(1, Ordering::Relaxed);
     // 每 10 tick（100ms）把 klog pending 缓冲批量刷到串口。
     // 高频日志不再逐行同步阻塞内核路径；紧急日志仍走 serial_line 直出。

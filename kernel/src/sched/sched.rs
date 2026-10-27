@@ -765,8 +765,7 @@ pub fn tick() {
     // IOAPIC），若不重装 BSP 只响一次，此后时间片/睡眠唤醒全部失效。
     if crate::percpu::cpu_id() == 0 {
         let busy = with_rq(0, |q| q.count) > 0;
-        let count = if busy { crate::apic::slice_count() } else { crate::apic::idle_count() };
-        crate::apic::arm_ap_timer(count);
+        arm_default_or_deadline(busy);
     }
     if crate::percpu::tick_slice(QUANTUM) {
         // S1: SCHED_FIFO 线程时间片到期也不 位——除非有更 ??band 就绪 ?
@@ -1330,7 +1329,87 @@ pub fn block_current_ticks(dl: u64) {
 
 /// tickless:把 LAPIC one-shot 重臂到 ns 死线(阻塞注册定时器后调用,
 /// 保证兜底唤醒/死线 tick 必然发生)。进程上下文专用。
+/// 全局最早登记截止点：定时器中断收尾时用它决定下一次 one-shot，
+/// 避免「默认周期重臂」把更近的截止点盖掉（那会固定多等一个 tick）。
+pub static ARMED_DL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn note_armed_deadline(deadline_ns: u64) {
+    let now = crate::time::now_ns();
+    let cur = ARMED_DL.load(core::sync::atomic::Ordering::Relaxed);
+    let next = if cur > now { cur.min(deadline_ns) } else { deadline_ns };
+    ARMED_DL.store(next, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// LAPIC one-shot 到期（vector 40）：排空定时器堆 + 重臂。
+/// 不做时间/配额记账——那是 PIT 那个 100Hz tick 的职责，两个源都记会 2x。
+/// 排空到期的定时器堆并唤醒睡眠线程（IRQ 安全：peek(try) → try 拿表 → 确认）。
+pub fn drain_due_timers() {
+    loop {
+        let Some(due) = crate::timer::peek_due_try(crate::time::now_ns()) else {
+            break;
+        };
+        match process::try_with_table(|procs| {
+            let mut matched = false;
+            for p in procs.iter_mut() {
+                if p.pid != due.pid {
+                    continue;
+                }
+                for t in p.threads.iter_mut() {
+                    if t.tid == due.tid && t.sleep_until == due.deadline {
+                        matched = true;
+                        t.sleep_until = 0;
+                        if t.state == ThreadState::Blocked {
+                            t.state = ThreadState::Runnable;
+                            let prio = t.priority.saturating_add(t.prio_boost);
+                            let target_cpu = t.last_cpu as u32;
+                            rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
+                            if target_cpu != crate::percpu::cpu_id() {
+                                crate::apic::send_ipi(target_cpu as u8);
+                            }
+                        }
+                    }
+                }
+            }
+            matched
+        }) {
+            Some(_matched) => {
+                if !crate::timer::remove_top_if(due) {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+}
+
+pub fn on_apic_timer() {
+    // 只排空：**不在这里重臂**。重臂由 PIT 的 tick() 统一做（min(默认, 最早
+    // 截止点)）。若 APIC 自己也不断重臂，一个"刚好差几十微秒"的截止点会
+    // 形成 50µs 级的中断风暴，启动阶段直接把机器拖死（实测）。
+    drain_due_timers();
+}
+
+/// tick 收尾重臂：min(默认周期, 本核最早截止点)。
+fn arm_default_or_deadline(busy: bool) {
+    let default_ns = if busy {
+        (QUANTUM as u64).saturating_mul(10_000_000)
+    } else {
+        10_000_000
+    };
+    let now = crate::time::now_ns();
+    let mut arm_ns = default_ns;
+    let pending = ARMED_DL.load(core::sync::atomic::Ordering::Relaxed);
+    if pending > now {
+        let delta = (pending - now).max(50_000);
+        if delta < default_ns {
+            arm_ns = delta;
+        }
+    }
+    crate::apic::arm_ap_timer(crate::apic::ns_to_count(arm_ns));
+}
+
 pub fn arm_timer_deadline_ns(deadline_ns: u64) {
+    note_armed_deadline(deadline_ns);
     let now = crate::time::now_ns();
     let delta = deadline_ns.saturating_sub(now).max(50_000); // ≥50µs
     crate::apic::arm_ap_timer(crate::apic::ns_to_count(delta));
@@ -1824,12 +1903,7 @@ pub fn tick_ap() {
     //     ·    ©       ó ˯    BSP ??PIT          ر ??
     if crate::percpu::cpu_id() != 0 {
         let busy = with_rq(crate::percpu::cpu_id(), |q| q.count) > 0;
-        let count = if busy {
-            crate::apic::slice_count()
-        } else {
-            crate::apic::idle_count()
-        };
-        crate::apic::arm_ap_timer(count);
+        arm_default_or_deadline(busy);
     }
 }
 
