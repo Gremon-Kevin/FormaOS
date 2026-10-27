@@ -558,11 +558,28 @@ fn try_swap_in(pd: &vmm::UserPageDir, vmas: &[vmm::Vma], virt: u64) -> Option<cr
     }
 }
 
+/// L1（架构审阅 C1 / P0-3）：用户拷贝不再在**整个循环**里持有 `PROCS`。
+///
+/// 旧实现从第一页到最后一页一直持着全局进程表锁，而 syscall 入口又清着 IF，
+/// 所以一次 8MB 的 blit 会把整机（含其它核）堵在「全局锁 + 不可抢占」里。
+/// 现在锁只覆盖「一页的地址解析」（translate / swap-in / 惰性分配），
+/// 页内的 `copy_nonoverlapping` 在锁外完成。
+///
+/// 为什么不做「整段一次快照」：快照会让并发 `munmap` 之后的页解析看到过期
+/// VMA，进而在已解除映射的地址上重新分配页（复活映射 + 泄漏帧）。逐页重新
+/// 取锁保证每一页看到的 VMA 表都是当前的。
+fn with_user_space<R>(pid: u32, f: impl FnOnce(&vmm::UserPageDir, &[vmm::Vma]) -> R) -> Option<R> {
+    let procs = process::table_locked();
+    let proc = procs.iter().find(|p| p.pid == pid)?;
+    Some(f(&proc.page_dir, &proc.vmas))
+}
+
 fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
     if virt < vmm::USER_BASE || virt >= vmm::USER_MAX {
         return Err(EFAULT);
     }
     let pid = sched::current_pid();
+    // 字符串有界（路径 ≤ MAX_PATH），持锁跨越它有界且极短，保持原语义最稳。
     let procs = process::table_locked();
     let proc = procs.iter().find(|p| p.pid == pid).ok_or(EFAULT)?;
     // syscall 入口：保存用户 CR3，切内核页表，分发后恢复。
@@ -596,8 +613,6 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
 fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
     check_user_ptr(virt, out.len() as u64)?;
     let pid = sched::current_pid();
-    let procs = process::table_locked();
-    let proc = procs.iter().find(|p| p.pid == pid).ok_or(EFAULT)?;
     let cur_cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_cr3); }
     let cr3_pd = vmm::UserPageDir { phys: (cur_cr3 & !0xFFF) as u64, pcid: 0 };
@@ -610,9 +625,10 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
             Some(v) => v,
             None => return Err(EFAULT),
         };
-        let phys = match resolve_user_phys(&cr3_pd, &proc.page_dir, &proc.vmas, va) {
-            Some(p) => p,
-            None => return Err(EFAULT),
+        // L1：锁只覆盖这一页的解析，页内拷贝不持 PROCS。
+        let phys = match with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va)) {
+            Some(Some(p)) => p,
+            _ => return Err(EFAULT),
         };
         let page_off = (va & 0xFFF) as usize;
         let chunk = (out.len() - done).min(0x1000 - page_off);
@@ -630,13 +646,17 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
 fn copy_to_user(virt: u64, src: &[u8]) -> Result<(), i32> {
     check_user_ptr(virt, src.len() as u64)?;
     let pid = sched::current_pid();
-    let procs = process::table_locked();
-    let proc = procs.iter().find(|p| p.pid == pid).ok_or(EFAULT)?;
-    let pd = proc.page_dir;
+    // L1：页目录取一次；写前检查逐页取锁（短临界区），大块拷贝不持 PROCS。
+    let pd = match with_user_space(pid, |pd, _| *pd) {
+        Some(pd) => pd,
+        None => return Err(EFAULT),
+    };
     let mut va = virt;
     let end = virt.checked_add(src.len() as u64).ok_or(EFAULT)?;
     while va < end {
-        if !vmm::ensure_user_writable(&pd, &proc.vmas, va) {
+        let ok = with_user_space(pid, |pd, vmas| vmm::ensure_user_writable(pd, vmas, va))
+            .ok_or(EFAULT)?;
+        if !ok {
             return Err(EFAULT);
         }
         va = (va & !0xFFF) + 0x1000;

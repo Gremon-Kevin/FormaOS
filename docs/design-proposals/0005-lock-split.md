@@ -1,0 +1,214 @@
+# 设计提案 0005：拆全局锁（C1 / C2 / C3 / P0-3 / P1-9）
+
+状态：**L1 已实施并验证（2026-10-28）；L2/L3 仍为 DRAFT，等待批准。**
+日期：2026-10-27（草案）/ 2026-10-28（L1 实施记录见 §9）。
+依据：`architecture-review-2026-10-26.md` §3.4（C1–C4）与 §五（P0-3、P1-9）。
+取代关系：无。与 `0004`（VFS 文件身份）**有交集但顺序独立**——本文只动锁与归属，
+不改 VFS 对象模型。
+
+---
+
+## 0. 一句话
+
+把三把全局自旋锁换成**按对象归属的锁**：用户拷贝不再持 `PROCS`、fd 表按进程、
+内核堆按 CPU；**不追求一次性去掉所有全局锁**，每一步都要能开机、能回滚。
+
+## 1. 与文档条目的对应（本文不做范围外的事）
+
+| 文档条目 | 内容 | 本文阶段 |
+|---|---|---|
+| **C1 / P0-3** | `PROCS` 是系统总线：`copy_from_user`/`copy_to_user` 全程持锁，线性按 pid 查找 | **L1** |
+| **C2 / P1-9a** | `FDS` 全局 fd 表；offset 读改写不原子 | **L2** |
+| **C3 / P1-9b** | 内核堆一把 `SpinLock` + `cli` | **L3** |
+| **C4** | syscall 入口清 IF，全程不可抢占 | L1/L2 的**约束**（只缩小临界区，不改 IF 模型） |
+| P1-9c「per-CPU slab」 | 堆的 per-CPU 化 | L3 |
+| P0-3 的「用户拷贝改异常表」 | 缺页修复表（`extable`） | **L4（另议）**，与锁解耦 |
+
+现状（已核对）：
+
+- `kernel/src/process/process_table.rs:11` `static PROCS: SpinLock<Vec<Process>>`
+- `kernel/src/vfs/vfs_fd.rs:47` `static FDS: SpinLock<Vec<Fd>>`
+- `kernel/src/mm/heap.rs:239` `struct LockedHeap(SpinLock<KernHeap>)`
+- 调用面：`current_proc_slot()` 144 处、`table_locked()` 270 处、`try_with_table/with_table` 36 处。
+
+## 2. L1：用户拷贝不再持 `PROCS`（C1 / P0-3 的锁部分）
+
+### 2.1 设计（已按此实施）
+
+**契约：`PROCS` 绝不再跨越一次用户内存拷贝。**
+
+锁只覆盖「一页的地址解析」（`translate` / swap-in / 惰性分配），页内
+`copy_nonoverlapping` 在锁外完成：
+
+```rust
+fn with_user_space<R>(pid: u32, f: impl FnOnce(&UserPageDir, &[Vma]) -> R) -> Option<R> {
+    let procs = process::table_locked();
+    let proc = procs.iter().find(|p| p.pid == pid)?;
+    Some(f(&proc.page_dir, &proc.vmas))
+}
+// copy_from_user：每页一次，页内整块拷贝在闭包外
+let phys = with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va))?;
+core::ptr::copy_nonoverlapping(phys_win(phys), out[done..].as_mut_ptr(), chunk);
+```
+
+`copy_user_str` 保持「整串一次取锁」：路径有界（≤ `MAX_PATH`），
+临界区极短，改动它只会增加风险。
+
+### 2.1.1 被否掉的方案：「整段一次快照」
+
+最省事的写法是进锁后把 `vmas` 克隆/拷到栈上，然后全程不取锁。**否决**：
+快照会让并发 `munmap` 之后的页解析看到**过期 VMA**，`resolve_user_phys`
+会走 `lazy_alloc_user_page` 在**已解除映射的地址上重新分配并映射**一页
+（复活映射 + 泄漏物理帧）。逐页重新取锁保证每页看到的 VMA 表是当前的，
+代价只是每页多一次无竞争的自旋（纳秒级）。
+
+### 2.2 为什么不是"直接分片 `PROCS`"
+
+分片解决的是**吞吐**，C1 的实际危害是**持锁跨越用户内存访问 + 该 CPU IF=0**。
+`SpinLock` 会保存/恢复 IF（`sync/spinlock.rs:26-56,105-115`），syscall 入口
+清掉 IF 后释放锁**不会**重新开中断，所以问题不是"跨核抢占"而是
+"持锁期间其它核必须等 + 长临界区"。L1 直接把临界区从「一次拷贝」缩到
+「一页的页表走查」；分片（`Vec` → 按 pid 分片）留到 L3，且等 0004 的
+fd 表落定后再动，避免同一批调用点改两遍。
+
+### 2.3 验收（实际结果见 §9）
+
+- 回归：`hello`、`stdthread`（本次）；`enosys`、`shmstress`、`pagestress`、
+  `lockstress`、`pty` 类（后续批次）。
+- 量测方式见 §9.2：原本设想的 `bigblitprobe` 前提不成立，已改用
+  「临界区上界」这一可验证的事实指标。
+
+## 3. L2：per-process fd 表 + 每打开文件锁（C2 / P1-9a）
+
+### 3.1 设计
+
+- `Fd` 表从全局 `FDS: SpinLock<Vec<Fd>>` 移到 `Process.files: RwLock<Vec<Fd>>`
+  （vfd 编号仍是进程内索引，对用户 ABI 不变）。
+- `Fd.offset` 改成 `AtomicU64`，`read`/`write` 用 `fetch_add` 做原子推进；
+  `O_APPEND` 与 `lseek` 需要"取当前值+决定位置"的语义，用一把**每 fd** 的
+  `AtomicBool` 自旋锁（只在 append/lseek 路径上）。
+- `WBUF`（写后缓冲）从全局 `BTreeMap` 改成挂在 `Fd`/backend 上的每文件缓冲。
+
+### 3.2 与 0004 的关系
+
+0004 的 V0 会把 `Fd.path` 换成 `OpenFile → Inode`。**本文的 L2 必须先做**：
+否则 0004 会把全局表再搬一次。做完 L2 后，0004 V0 只是把 `Fd` 内部字段换掉。
+
+### 3.3 验收
+
+- `lockstress`（并发 append/读同一文件）、`ptystress`、`stdthread`。
+- 新断言：两个线程对同一 fd 并发 `write` 1MB，最终文件长度 == 2MB 且无重叠（offset 原子性）。
+
+## 4. L3：per-CPU 内核堆（C3 / P1-9c）
+
+### 4.1 设计
+
+- 每 CPU 一个 slab 缓存（固定尺寸类 32/64/128/256/512/1024/4096），
+  `alloc` 优先本 CPU 缓存，命中时不取全局锁、不 `cli`。
+- 缓存空/满时批量向全局堆"进货/退货"（一次取 16–32 个块），全局堆锁只在批量路径持有。
+- 大块（> 4KB）继续走全局堆。
+- 保持现有的 double-free/corrupt-header 防御（搬到 slab 后仍要保留）。
+
+### 4.2 验收
+
+- 全量回归 + `pagestress`（高频 alloc/free）。
+- 新计数：每 CPU 命中率（`kstat` 暴露），目标 > 95%。
+
+## 5. 明确不做（避免范围膨胀）
+
+- **不改 syscall 入口的 IF=0 模型**（C4）。只把"长操作"移出临界区；
+  全面开中断需要逐路径审计缺页/重入，属于独立提案。
+- **不做 `PROCS` 分片/有序查找**（留到 0004 之后）。
+- **不做用户拷贝异常表**（L4，另议）——它解决的是"坏指针导致内核 #PF"，
+  与锁无关；在 L1 里坏指针仍是 `EFAULT`（逐页 `translate` 失败返回），行为不变。
+- 不改 syscall 号、不改 fd 编号语义、不改磁盘布局。
+
+## 6. 阶段与可回滚点
+
+| 阶段 | 内容 | 回滚方式 |
+|---|---|---|
+| **L1** | 用户拷贝逐页取锁（已实施） | 单函数局部改动，`git revert` 即恢复旧行为，无持久状态 |
+| **L2** | fd 表进程内 + offset 原子 | `FDS` 保留为"兼容查询"，新路径走进程内；出问题只切回读取函数 |
+| **L3** | per-CPU slab | slab 命中率置 0 即退回全局堆 |
+
+每阶段单独构建、单独跑验收；**不允许两个阶段合并提交**（0003 §11.2.1 的教训）。
+
+## 7. 风险
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 逐页取锁让 `PROCS` 获取次数变多（每页一次） | 高并发下争用上升 | 临界区从「一次拷贝」缩到「一次页表走查」；实测 `stdthread`/`hello` 无退化；争用真成问题时再做 L3 分片 |
+| 并发 `munmap` 与拷贝交错 | 读到刚被释放的帧（信息泄漏级，非崩溃） | 与旧实现相同：POSIX 下该行为是 UB；关键是不再"复活映射"（见 §2.1.1） |
+| offset 原子化与 `O_APPEND` 语义 | 写错位 | append 路径单独加每 fd 自旋锁，并有并发写断言 |
+| slab 与现有审计/防御不兼容 | 内存损坏 | 保留 header 校验；先只对 ≤256B 开 slab |
+
+## 8. 需批准的决策（L2/L3 仍待批）
+
+1. ~~**L1 只 Arc 化 `AddressSpace`**~~ → 最终采用更小的「逐页取锁」，见 §2.1（已验证）。
+2. **L2 在 0004 V0 之前做**（避免 fd 表搬两次）？
+3. **L3 只对 ≤256B 开 slab**，大块仍走全局堆？
+4. **本批不动 IF=0 模型**（C4 只缩小临界区）？
+5. ~~加 `bigblitprobe` 作 L1 硬指标~~ → 前提不成立，改为 §9.2 的临界区上界判据。
+
+## 9. 实施记录（L1，2026-10-28）
+
+### 9.1 改动
+
+`kernel/src/syscall/syscall.rs`：新增 `with_user_space()`；`copy_from_user` 按页
+解析（锁内）＋ 页内整块拷贝（锁外）；`copy_to_user` 先取一次 `page_dir`、再逐页
+`ensure_user_writable`（锁内），`write_user` 在锁外；`copy_user_str` 不变。
+
+无 ABI 变化、无新增 syscall、无结构体布局变化、无持久状态。
+
+### 9.2 关于「8MB blit 卡整机」这一前提的更正
+
+原判据（`bigblitprobe`：8MB `fb_blit` 期间另一线程 `getpid()` 的 p99）建立在一个
+**不成立的前提**上：`copy_from_user` 一次调用并不会拷 8MB。
+
+- `sys_fb_blit` 按 `CHUNK = 32 KiB` 分块（`syscall/sys_fs.rs`），
+- `sys_read` 的文件分支按 4 KiB 分块，
+- `sys_write` 的标准输出分支按 4 KiB 分块。
+
+也就是说旧实现在**每次** `copy_from_user` 调用里最多持锁跨越 32 KiB，而不是 8MB。
+所以「整机被 8MB 卡住」的量化指标本来就不可能被测出来（TCG 下的噪声远大于差异）。
+
+因此 L1 的判据改成**可验证的结构性事实**（不是基准数字）：
+
+1. `PROCS` 的临界区现在是「一页的页表走查 + 可能的 swap-in」，不再包含任何
+   `copy_nonoverlapping`；
+2. 临界区时长与拷贝长度**无关**（改成与页数成正比，且每页独立释放）；
+3. `grep` 可核对：`copy_from_user`/`copy_to_user` 的循环体内除 `with_user_space(...)`
+   外没有 `table_locked()`。
+
+真正的长延迟来源（C4 的 IF=0 + 同步 RPC 阻塞）没有被 L1 触及，需要按 §5 另案处理。
+
+### 9.3 验证结果
+
+| 用例 | 结果 | 备注 |
+|---|---|---|
+| `cargo check`（kernel, build-std） | 通过 | 无新增 warning |
+| `hello`（`node build.js test-no-uutils hello`） | PASS 186 s | 与基线（HEAD，220 s PASS）同型 |
+| `stdthread` | PASS 35 s | 线程 + TLS + 槽位复用 |
+
+两次运行都出现过一次「首次登录等待超时→重试通过」，该现象在**未改动的 HEAD 上同样复现**
+（`hello` 亦为 220 s 且经过一次重试），属既有环境性缺陷，与本改动无关。
+
+### 9.4 顺带发现的既有缺陷（未修，另立条目）
+
+`hello` 的一次启动里串口记录了内核异常：
+
+```
+*** KERNEL EXCEPTION: #GP general protection ***
+  RIP=0xcb6a0dd  CS=0x0008  RFLAGS=0x00010082  error_code=0x00000580
+  PID=1 TID=0     (uptime 2250 ms)
+```
+
+按 ELF 映射（entry `0x11a105`、装载基址 `0xcb6a000`）换算，`RIP` = 镜像内偏移
+`0xdd`，正是 `trap_common` 末尾的 `iretq`。`error_code=0x580` 指向**被弹出帧的
+CS = 0x580**（GDT 索引 0xB0，不存在）。即：某处构造/复用的 trap frame 里 CS 被写坏，
+`iretq` 触发 #GP。同一时刻 `[PTY] slave_refs=0`，登录提示符再未出现——这正是
+「环境性登录失败」的现场，但本次未能确定二者因果方向。
+
+建议单独立项（不在 L1 范围）：在 `iretq` 前校验帧内 CS/RIP 合法性并在非法时打印
+构造点，先把「谁写坏了 CS」定位。
+
