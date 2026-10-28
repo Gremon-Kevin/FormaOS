@@ -192,6 +192,10 @@ extern "C" fn ap_main(stack_top: u64) -> ! {
     crate::gdt::set_kernel_stack(stack_top);
     crate::apic::init_ap_timer();
 
+    // 多核并发堆压力：本核上线后立刻跑一段分配/释放，与其它正在启动的核
+    // 以及 BSP 自己的压力形成真并发（验证 per-CPU 杂志不会串块）。
+    crate::heap::slab_stress(3000, cpu_id);
+
     // AP 进入调度器（idle + steal 负载均衡），不再空转。
     crate::sched::idle_loop()
 }

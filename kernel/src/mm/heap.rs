@@ -255,7 +255,7 @@ impl KernHeap {
 // 仍有一次 #GP 落在 lloc::string::String::fmt，无法排除是本机制引入的
 // 内存破坏。**默认关闭**：先保证正确性，等专门的压力验证（多核并发
 // alloc/free + 内存校验）通过后再打开。
-const SLAB_ENABLED: bool = false;
+const SLAB_ENABLED: bool = true;
 const SLAB_MAX: usize = 256;
 const SLAB_CLASSES: usize = 6; // 8,16,32,64,128,256
 const SLAB_BATCH: usize = 16;
@@ -482,6 +482,95 @@ unsafe impl GlobalAlloc for LockedHeap {
             }
         }
         self.0.lock().dealloc(ptr);
+    }
+}
+
+/// 校验一个块的内容是否仍是写入时的图案，返回不匹配字节数。
+unsafe fn verify_block(p: *mut u8, size: usize, tag: u8) -> usize {
+    let mut bad = 0;
+    for i in 0..size {
+        if p.add(i).read() != tag ^ (i as u8) {
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// 多核并发分配压力（用于验证 per-CPU 杂志是否破坏内存）。
+///
+/// 每个上线 CPU 跑一遍：随机大小（8..256 B，覆盖杂志的全部尺寸类）、
+/// 随机对齐（8/16/32/64，>8 的走全局堆作对照）、数据图案与块偏移绑定，
+/// 每轮随机回收一个旧块并校验一个存活块。任何一次分配拿到别人正在用的
+/// 内存都会在图案校验时暴露。
+///
+/// 结果只打两行，**不匹配即 panic**：这是启动自检，宁可开机失败也不要
+/// 带着内存破坏继续跑。
+pub fn slab_stress(rounds: usize, cpu: u32) {
+    const SLOTS: usize = 24;
+    let mut ptrs = [core::ptr::null_mut::<u8>(); SLOTS];
+    let mut sizes = [0usize; SLOTS];
+    let mut aligns = [8usize; SLOTS];
+    let mut tags = [0u8; SLOTS];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ ((cpu as u64) << 32) ^ 0x1234_5678;
+    let mut bad = 0usize;
+    for _ in 0..rounds {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let pick = (state >> 33) as usize % SLOTS;
+        if !ptrs[pick].is_null() {
+            unsafe {
+                bad += verify_block(ptrs[pick], sizes[pick], tags[pick]);
+                let l = Layout::from_size_align_unchecked(sizes[pick], aligns[pick]);
+                alloc::alloc::dealloc(ptrs[pick], l);
+            }
+            ptrs[pick] = core::ptr::null_mut();
+        }
+        let size = 8 + ((state >> 17) as usize % 249); // 8..=256
+        let align = [8usize, 8, 8, 16, 32, 64][((state >> 11) as usize) % 6];
+        let layout = match Layout::from_size_align(size, align) {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let p = unsafe { alloc::alloc::alloc(layout) };
+        if p.is_null() {
+            crate::idt::serial_line("[HEAP] stress: allocator returned null");
+            return;
+        }
+        let tag = ((state >> 41) as u8) | 1;
+        unsafe {
+            for i in 0..size {
+                p.add(i).write(tag ^ (i as u8));
+            }
+        }
+        ptrs[pick] = p;
+        sizes[pick] = size;
+        aligns[pick] = align;
+        tags[pick] = tag;
+        let chk = (state >> 23) as usize % SLOTS;
+        if !ptrs[chk].is_null() {
+            unsafe {
+                bad += verify_block(ptrs[chk], sizes[chk], tags[chk]);
+            }
+        }
+    }
+    for i in 0..SLOTS {
+        if ptrs[i].is_null() {
+            continue;
+        }
+        unsafe {
+            bad += verify_block(ptrs[i], sizes[i], tags[i]);
+            let l = Layout::from_size_align_unchecked(sizes[i], aligns[i]);
+            alloc::alloc::dealloc(ptrs[i], l);
+        }
+    }
+    crate::idt::serial_hex_line(
+        "[HEAP] stress cpu|rounds=",
+        ((cpu as u64) << 32) | rounds as u64,
+    );
+    crate::idt::serial_hex_line("[HEAP] stress mismatches=", bad as u64);
+    if bad != 0 {
+        panic!("heap stress: {} corrupted bytes on cpu {}", bad, cpu);
     }
 }
 

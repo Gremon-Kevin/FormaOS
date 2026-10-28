@@ -422,6 +422,9 @@ print!("[BOOT] ACPI... ");
     // P6-1c: IOAPIC 接 ??legacy 外设中断（键 ?串 ??直通备胎）??259 全屏蔽 ?    // 必须 ?IDT（向量已装） ?LAPIC（EOI 机制）就绪后调用??
     smp::start_aps();
     apic::init_bsp_timer();
+    // 多核并发堆压力（BSP 侧）：AP 刚各自跑过一遍，这里再跑一遍与它们的
+    // 尾部重叠，覆盖"多个核同时进货/退货"的窗口。失败即 panic。
+    heap::slab_stress(3000, 0);
     // P6: BSP 改由本 ??APIC one-shot 驱动调度（tickless）；IF 尚未打开??    // 第一 ?vector 40 会延迟到 enter_user 之后才触发 ?
 
     // No scheduler state or user trap frame exists yet. Keep IRQ0 masked
