@@ -1381,7 +1381,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
         let userfd = match alloc_fd(slot) {
             Some(f) => f,
             None => {
-                crate::pty::pty_close_slave(idx);
+                crate::pty::pty_close_slave(idx, false);
                 return EMFILE;
             }
         };
@@ -1551,8 +1551,8 @@ pub(super) fn sys_close(fd: u32) -> i32 {
         }
         CapObject::PortRecv(idx) => crate::ipc_port::port_close_recv(idx as u32),
         CapObject::PortSend(idx) => crate::ipc_port::port_close_send(idx as u32),
-        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize),
-        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize),
+        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(idx as usize, true),
+        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(idx as usize, true),
         // 每个端口 cap 只关自己的一面(存量修复:第二个 PortSend/PortRecv
         // arm 不可达死代码,且 recv 连带关 send 的语义与引用计数矛盾——
         // cap_clone 只 addref 单面,双面 close 会把 send_refs 减到下溢,
@@ -1772,12 +1772,17 @@ pub(super) fn sys_fcntl(fd: u32, cmd: u32, arg: u64) -> i32 {
             if entry.is_free() {
                 return EBADF;
             }
-            // 仅 File cap 支持（F_DUPFD 消费者 rustix/stdio 重定向均为文件）。
-            if !matches!(entry.object, CapObject::File(v) if v >= 0) {
-                return EINVAL;
-            }
             if entry.rights & process::CAP_DUP == 0 {
                 return EPERM;
+            }
+            // 任意 cap 类型都可 dup（POSIX F_DUPFD）。此前只允许 File：
+            // login 在「open("/dev/pts/N") 恰好返回 0/1/2」时会用
+            // fcntl(F_DUPFD,3) 把 pty slave 挪出标准 fd 区，EINVAL 让这次
+            // 挪动静默失败，随后 dup2(sfd,sfd) 变成 no-op、close(sfd) 反而
+            // 关掉标准 fd —— 会话退化成「shell 抢内核 Stdin」，pty 的
+            // slave_refs 掉到 0，tty 拿到 POLLHUP 空转，登录提示符永不出现。
+            if matches!(entry.object, CapObject::File(v) if v < 0) {
+                return EBADF;
             }
             // 存量修复(安全):arg 是用户给的裸偏移——此前 set_fd_entry 会把
             // fd 表一次性扩到 arg+1 项(100 万 ≈ 10MB),普通用户反复调用即
@@ -2716,7 +2721,7 @@ pub(super) fn sys_pty_open_slave(idx: u32, _flags: u32) -> i32 {
     let userfd = match alloc_fd(slot) {
         Some(f) => f,
         None => {
-            crate::pty::pty_close_slave(idx as usize);
+            crate::pty::pty_close_slave(idx as usize, false);
             return EMFILE;
         }
     };

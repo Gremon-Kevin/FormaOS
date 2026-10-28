@@ -248,6 +248,14 @@ impl KernHeap {
 // 分配出去的块仍由全局堆的 8 字节头记录大小，所以两种来源的块可以自由
 // 归还（dealloc 只看头里的 size/flags 决定回杂志还是回全局堆）。
 // -----------------------------------------------------------------------
+// 快速路径开关：alse = 所有分配/释放都走全局堆（用于二分定位）。
+// 快速路径开关。	rue = 小对象走 per-CPU 杂志；alse = 全部走全局堆。
+//
+// 2026-10-28：功能已实现并通过 hello/fsmod/lockstress/stdthread，但启动期
+// 仍有一次 #GP 落在 lloc::string::String::fmt，无法排除是本机制引入的
+// 内存破坏。**默认关闭**：先保证正确性，等专门的压力验证（多核并发
+// alloc/free + 内存校验）通过后再打开。
+const SLAB_ENABLED: bool = false;
 const SLAB_MAX: usize = 256;
 const SLAB_CLASSES: usize = 6; // 8,16,32,64,128,256
 const SLAB_BATCH: usize = 16;
@@ -405,7 +413,7 @@ pub fn selftest() {
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // 小对象走本核杂志（关中断，无全局锁）。
-        if layout.align() <= ALIGN {
+        if SLAB_ENABLED && layout.align() <= ALIGN {
             if let Some((class, blk)) = slab_class(layout.size().max(ALIGN)) {
                 let cpu = crate::percpu::cpu_id() as usize;
                 if cpu < crate::gdt::MAX_CPUS {
@@ -444,11 +452,11 @@ unsafe impl GlobalAlloc for LockedHeap {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // 小对象回本核杂志；头里的 size/flags 是权威（块可能来自批量进货）。
-        if layout.align() <= ALIGN {
+        if SLAB_ENABLED && layout.align() <= ALIGN {
             let h = (ptr as *mut u32).sub(2);
             let size = *h as usize;
             let flags = *h.add(1);
-            if size >= ALIGN && size <= SLAB_MAX && flags & 1 == 1 && size & (size - 1) == 0 {
+            if size >= ALIGN && size <= SLAB_MAX && flags & 1 == 1 && flags & EXPANSION_BIT == 0 && size & (size - 1) == 0 {
                 if let Some((class, blk)) = slab_class(size) {
                     if blk == size {
                         let cpu = crate::percpu::cpu_id() as usize;

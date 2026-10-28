@@ -154,8 +154,8 @@ pub(super) fn cap_close(obj: &CapObject) {
         }
         CapObject::PortRecv(id) => crate::ipc_port::port_close_recv(*id),
         CapObject::PortSend(id) => crate::ipc_port::port_close_send(*id),
-        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(*idx as usize),
-        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(*idx as usize),
+        CapObject::PtyMaster(idx) => crate::pty::pty_close_master(*idx as usize, false),
+        CapObject::PtySlave(idx) => crate::pty::pty_close_slave(*idx as usize, false),
         CapObject::TimerFd(idx) => crate::timerfd::timerfd_close(*idx as usize),
         CapObject::Signal(id) => crate::ipc_signal::signal_close(*id),
         CapObject::ShmRegion(id) => crate::ipc_shm::shm_close(*id),
@@ -293,10 +293,20 @@ pub(super) fn sys_dup2(oldfd: u32, newfd: u32) -> i32 {
         return EBADF;
     }
     // close newfd if occupied
+    //
+    // 顺序：先 dup 源、再安装、最后关目标。旧实现先 `cap_close(dst)` 再
+    // `cap_dup(src)`：当 newfd 与 oldfd 指向同一对象且引用计数为 1 时
+    // （login 的 dup2(sfd, 0) 在 fd 0 已是同一 pty 时就会发生），先关会让
+    // 对象在中途被释放，随后的 cap_dup 因为 `used==false` 变成空操作，
+    // 结果装上一个指向已释放 pty 的 cap —— slave_refs 归 0、tty 收到
+    // POLLHUP、登录会话永久卡死。
     let dst = fd_entry(slot, newfd as usize);
-    cap_close(&dst.object);
-    set_fd_entry(slot, newfd as usize, src.clone());
     cap_dup(&src.object);
+    if !set_fd_entry(slot, newfd as usize, src.clone()) {
+        cap_close(&src.object);
+        return EMFILE;
+    }
+    cap_close(&dst.object);
     // POSIX:dup2 的新描述符不继承 FD_CLOEXEC(std spawn 的 stdio 重定向
     // 依赖此语义,否则 exec 时把刚 dup2 的 stdout 一并关闭)。
     fd_set_cloexec_bit(slot, newfd as usize, false);

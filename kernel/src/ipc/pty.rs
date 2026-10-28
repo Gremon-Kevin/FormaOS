@@ -268,10 +268,44 @@ pub fn pty_slave_addref(idx: usize) {
     }
 }
 
-pub fn pty_close_master(idx: usize) {
+/// 统计当前仍持有该 pty slave/master 的 fd 个数（cap 表是权威）。
+///
+/// 调用点（`sys_*::close`）在关闭对象之后才清 cap 槽，所以调用 pty_close_*
+/// 时本次要关的那个 cap 仍在表里——返回值要减 1 才是"真正剩下的持有者"。
+fn caps_count(idx: usize, master: bool) -> u32 {
+    let procs = crate::process::table_locked();
+    let mut n = 0u32;
+    for p in procs.iter() {
+        if matches!(p.state, crate::process::ProcState::Free) {
+            continue;
+        }
+        for e in p.caps.iter() {
+            let hit = if master {
+                matches!(e.object, crate::process::CapObject::PtyMaster(i) if i as usize == idx)
+            } else {
+                matches!(e.object, crate::process::CapObject::PtySlave(i) if i as usize == idx)
+            };
+            if hit {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+pub fn pty_close_master(idx: usize, still_in_table: bool) {
+    // 幽灵 close 防护：引用计数一旦被多减一次就会掉到 0，此时端口被关掉，
+    // tty 立刻拿到 POLLHUP，而持有者的 cap 还在——登录会话永久卡死。
+    // cap 表是权威：还有其它持有者就把计数拉回去，并**跳过**端口关闭
+    // （每个持有者在 open/dup 时都加过一次端口引用，关闭必须一一对应）。
+    let holders = if still_in_table { caps_count(idx, true).saturating_sub(1) } else { caps_count(idx, true) };
     let mut g = PTYS.lock();
     if let Some(e) = g.get_mut(idx) {
         if !e.used {
+            return;
+        }
+        if holders > 0 {
+            e.master_refs = holders;
             return;
         }
         e.master_refs = e.master_refs.saturating_sub(1);
@@ -283,10 +317,15 @@ pub fn pty_close_master(idx: usize) {
     }
 }
 
-pub fn pty_close_slave(idx: usize) {
+pub fn pty_close_slave(idx: usize, still_in_table: bool) {
+    let holders = if still_in_table { caps_count(idx, false).saturating_sub(1) } else { caps_count(idx, false) };
     let mut g = PTYS.lock();
     if let Some(e) = g.get_mut(idx) {
         if !e.used {
+            return;
+        }
+        if holders > 0 {
+            e.slave_refs = holders;
             return;
         }
         e.slave_refs = e.slave_refs.saturating_sub(1);
