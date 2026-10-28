@@ -216,7 +216,17 @@ fn main() {
         }
     }
     let _ = close(sfd as u32);
-    
+
+    // 诊断（临时）：把 fd 接管结果打出来。会话卡死时如果 fd0 不是 tty，
+    // 说明 dup2/F_DUPFD 这条接管路径又退化了（提示符仍然可见，因为 fd1 对）。
+    {
+        let i0 = unsafe { libc::isatty(0) };
+        let i1 = unsafe { libc::isatty(1) };
+        let i2 = unsafe { libc::isatty(2) };
+        print!("[login] takeover sfd=0x{:x} isatty={},{},{}\n", sfd, i0, i1, i2);
+        let _ = std::io::stdout().flush();
+    }
+
     print!("[login] prompt t={}ms\nFormaOS login: ", now_ms());
     let _ = std::io::stdout().flush();
     // 启动段结束:降回普通调度类,进入交互阻塞读取。

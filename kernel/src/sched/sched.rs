@@ -1211,6 +1211,11 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                     );
                 }
                 t.state = ThreadState::Runnable;
+                // 线程在 next_runnable 里已被认领（出队），这里放弃激活就必须
+                // 重新入队：否则它停在 Runnable 却不在任何队列里，永远不再被
+                // 调度（这正是"服务进程起来了但从不运行"的现场）。
+                let ep2 = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue(to_pid, to_tid, ep2, t.vruntime);
                 return cur_rsp;
             }
             t.owner_cpu = me;
@@ -2176,6 +2181,9 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             let me = crate::percpu::cpu_id() + 1;
             let owner = t.owner_cpu;
             if owner != 0 && owner != me {
+                // 调用方已经从队列里取出了它，放弃激活必须放回队列。
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue(pid, tid, ep, t.vruntime);
                 return false;
             }
             t.owner_cpu = me;
