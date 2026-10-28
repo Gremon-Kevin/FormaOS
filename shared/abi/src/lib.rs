@@ -111,7 +111,7 @@ pub const SYS_SIGALTSTACK: u32 = 686;
 pub const SYS_MQ_TIMEDSEND: u32 = 687;
 /// 诊断：读回最近一次定时器唤醒时刻（[armed_at, deadline, woke_at]）。
 pub const SYS_TIME_DIAG: u32 = 698;
-pub const SYS_RESIZE: u32 = 648;
+pub const SYS_RESIZE: u32 = 699;
 
 // ---- 文件与目录 ----
 pub const SYS_READ: u32 = 3;

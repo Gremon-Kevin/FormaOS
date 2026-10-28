@@ -54,6 +54,11 @@ impl Wbuf {
 ///
 /// `off` 必须是这一笔写的绝对文件偏移。返回 Err(ENOSPC) 表示内存不够——
 /// 调用方退回直接写即可，数据不会丢。
+///
+/// 连续性检查与入缓冲必须在**同一次**元数据锁内完成。旧实现分两步
+/// （先查 flush_first、再入缓冲），两个线程并发写同一个 fd 时会在两步之间
+/// 换掉缓冲：后到的数据被直接 append 到与自身偏移不连续的缓冲里，落盘时
+/// 就写到了别人的区间（fdraceprobe 抓到的「4 KiB 块内混有两种图案」）。
 pub(super) fn append(
     fdno: usize,
     backend: FsBackend,
@@ -65,45 +70,56 @@ pub(super) fn append(
         return Err(Errno::ENAMETOOLONG);
     }
     let bytes = path.as_bytes();
-    // 1) 目标变了 / 偏移不连续 / 会撑破上限：先把旧缓冲落下再重新开段。
-    let flush_first = fd::with_meta(fdno, |m| match m.wbuf.as_ref() {
-        Some(w) => {
-            w.off + w.data.len() as u64 != off
-                || w.backend != backend
-                || !w.matches(bytes)
-                || w.data.len() + data.len() > LIMIT
-        }
-        None => false,
-    })
-    .ok_or(Errno::EBADF)?;
-    if flush_first {
-        flush_fd(fdno)?;
+    enum Act {
+        Done,
+        Flush,
+        NoSpace,
     }
-    // 2) 入缓冲。
-    fd::with_meta(fdno, |m| {
-        if let Some(w) = m.wbuf.as_mut() {
-            if w.data.try_reserve(data.len()).is_err() {
-                return Err(Errno::ENOSPC);
+    // 最多重试若干次：每次冲突都会先把旧缓冲落下，正常情况下一次即成功。
+    for _ in 0..8 {
+        let act = fd::with_meta(fdno, |m| match m.wbuf.as_mut() {
+            Some(w)
+                if w.off + w.data.len() as u64 == off
+                    && w.backend == backend
+                    && w.matches(bytes) =>
+            {
+                if w.data.len() + data.len() > LIMIT {
+                    return Act::Flush;
+                }
+                if w.data.try_reserve(data.len()).is_err() {
+                    return Act::NoSpace;
+                }
+                w.data.extend_from_slice(data);
+                Act::Done
             }
-            w.data.extend_from_slice(data);
-            return Ok(());
+            Some(_) => Act::Flush,
+            None => {
+                let mut w = Box::new(Wbuf {
+                    data: Vec::new(),
+                    off,
+                    backend,
+                    path: [0u8; MAX_PATH],
+                    pathlen: path.len() as u16,
+                });
+                if w.data.try_reserve(data.len()).is_err() {
+                    return Act::NoSpace;
+                }
+                w.path[..path.len()].copy_from_slice(bytes);
+                w.data.extend_from_slice(data);
+                m.wbuf = Some(w);
+                Act::Done
+            }
+        })
+        .ok_or(Errno::EBADF)?;
+        match act {
+            Act::Done => return Ok(()),
+            Act::NoSpace => return Err(Errno::ENOSPC),
+            Act::Flush => {
+                flush_fd(fdno)?;
+            }
         }
-        let mut w = Box::new(Wbuf {
-            data: Vec::new(),
-            off,
-            backend,
-            path: [0u8; MAX_PATH],
-            pathlen: path.len() as u16,
-        });
-        if w.data.try_reserve(data.len()).is_err() {
-            return Err(Errno::ENOSPC);
-        }
-        w.path[..path.len()].copy_from_slice(bytes);
-        w.data.extend_from_slice(data);
-        m.wbuf = Some(w);
-        Ok(())
-    })
-    .ok_or(Errno::EBADF)?
+    }
+    Err(Errno::EAGAIN)
 }
 
 /// 下发一个 fd 的缓冲。无缓冲 = 空操作。

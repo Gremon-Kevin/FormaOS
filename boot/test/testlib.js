@@ -23,7 +23,10 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const TEST_TIMEOUT_SCALE = Math.max(1, Number(process.env.FORMA_TEST_TIMEOUT_SCALE || 5));
 const testTimeout = timeout => Math.ceil(timeout * TEST_TIMEOUT_SCALE);
 const UEFI_DIR = path.join(ROOT, 'boot', 'loader');
-const ESP = path.join(UEFI_DIR, 'esp');
+// 允许测试运行器给每个用例指定**独立的 ESP 副本**：QEMU 用 `fat:rw:` 直接写
+// 这个目录，VM 被强杀时可能留下半写状态，导致下一台机器卡在引导（实测
+// "第二个 VM 登录失败"）。独立副本把这个状态彻底隔离。
+const ESP = process.env.FORMA_TEST_ESP || path.join(UEFI_DIR, 'esp');
 const OVMF = path.join(ROOT, 'third_party', 'ovmf', 'OVMF.fd');
 const ESP_QEMU = ESP.replace(/\\/g, '/');
 
@@ -448,7 +451,12 @@ class Vm {
         if (!logged_in) await sleep(500);
       }
       if (!logged_in) {
-        throw new Error('login failed: 3 次尝试未获得 root shell 提示符');
+        // 带串口尾部：区分"没等到登录/密码提示符"与"认证过了但 shell 提示符
+        // 没出现"——这两类失败在串口上的最后一行完全不同。
+        const tail = this.serial().split('\n').slice(-25).join('\n');
+        throw new Error(
+          'login failed: 3 次尝试未获得 root shell 提示符\n--- serial tail ---\n' + tail,
+        );
       }
       this.authenticated = true;
     }
