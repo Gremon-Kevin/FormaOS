@@ -134,11 +134,17 @@ fn read_line() -> String {
     let mut ch = [0u8; 1];
     loop {
         let n = read(0, &mut ch);
-                if n <= 0 { break; }
+        if n <= 0 {
+            // 0/负 = 对端 EOF 或错误：这是"登录卡死"最常见的死法
+            // （pty slave 被误判为无主 → master 侧 HUP）。
+            println!("[login] read_line n={}", n);
+            break;
+        }
         let c = ch[0];
         if c == b'\n' || c == b'\r' { break; }
         out.push(c as char);
     }
+    println!("[login] line len={} '{}'", out.len(), out);
     out
 }
 

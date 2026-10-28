@@ -18,7 +18,8 @@
 use ksupport::sync::SpinLock;
 use ksupport::vmm;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, Ordering as AtomicOrdering};
 
 // -----------------------------------------------------------------------
 // PCI 枚举(复用 ahci.rs 的 PCI 配置空间访问)
@@ -783,7 +784,39 @@ struct HidReport {
     data: [u8; 8],
 }
 
-static HID_RING: SpinLock<Vec<HidReport>> = SpinLock::new(Vec::new());
+/// 原始 HID 报表环（IRQ 生产 / HID_READ 消费）。
+///
+/// **无锁 SPSC**：生产者是事件环抽取（可能在 IRQ 上下文），消费者是类驱动
+/// 的 `SYS_UDRV_HID_READ`。旧实现是 `SpinLock<Vec<_>>` + `try_lock`：
+/// 生产者拿不到锁就 **直接丢这份报表**——类驱动持锁的那一瞬间正好到达的
+/// 按键会永久消失。实测现象是"提示符出来了、`root` 也回显了，但回车丢"，
+/// 于是登录永远走不到 `Password:`，也没有任何错误日志。
+///
+/// 满则丢最旧（输入流宁可丢帧不可阻塞 IRQ），与旧行为一致。
+const HID_RING_CAP: usize = 64;
+
+struct HidRing {
+    buf: UnsafeCell<[HidReport; HID_RING_CAP]>,
+    /// 消费者推进（Append 头）
+    head: AtomicU32,
+    /// 生产者推进
+    tail: AtomicU32,
+}
+unsafe impl Sync for HidRing {}
+
+static HID_RING: HidRing = HidRing {
+    buf: UnsafeCell::new(
+        [const {
+            HidReport {
+                kind: 0,
+                len: 0,
+                data: [0u8; 8],
+            }
+        }; HID_RING_CAP],
+    ),
+    head: AtomicU32::new(0),
+    tail: AtomicU32::new(0),
+};
 
 /// 等待报表的驱动线程(单消费者;irq 灌入时立即唤醒)。
 static HID_WAITER: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
@@ -803,22 +836,50 @@ fn hid_waiter_wake() {
 }
 
 fn hid_ring_push(kind: u8, data: &[u8]) {
-    {
-        // 输入流宁可丢帧不可阻塞 IRQ 上下文:环被占用(类驱动正弹出
-        // 报表)就丢这份,下个按键/移动事件自会再进。
-        let Some(mut r) = HID_RING.try_lock() else {
-            return;
-        };
-        if r.len() >= 64 {
-            r.remove(0);
-        }
-        let mut d = [0u8; 8];
-        let n = data.len().min(8);
-        d[..n].copy_from_slice(&data[..n]);
-        r.push(HidReport { kind, len: n as u8, data: d });
+    let tail = HID_RING.tail.load(AtomicOrdering::Relaxed) as usize;
+    let head = HID_RING.head.load(AtomicOrdering::Acquire) as usize;
+    let next = (tail + 1) % HID_RING_CAP;
+    // 满：丢最旧（推进消费者头），保证"最新按键一定进环"。
+    if next == head {
+        HID_RING
+            .head
+            .store(((head + 1) % HID_RING_CAP) as u32, AtomicOrdering::Release);
     }
+    let mut d = [0u8; 8];
+    let n = data.len().min(8);
+    d[..n].copy_from_slice(&data[..n]);
+    unsafe {
+        let slot = (*HID_RING.buf.get()).as_mut_ptr().add(tail);
+        core::ptr::write(
+            slot,
+            HidReport {
+                kind,
+                len: n as u8,
+                data: d,
+            },
+        );
+    }
+    HID_RING
+        .tail
+        .store(next as u32, AtomicOrdering::Release);
     // 报表进环后立即唤醒等待的类驱动(IRQ 上下文)
     hid_waiter_wake();
+}
+
+/// 弹出一份报表；空返回 false。无锁，永不与生产者互斥。
+fn hid_ring_pop(out: &mut HidReport) -> bool {
+    let head = HID_RING.head.load(AtomicOrdering::Relaxed) as usize;
+    let tail = HID_RING.tail.load(AtomicOrdering::Acquire) as usize;
+    if head == tail {
+        return false;
+    }
+    unsafe {
+        *out = core::ptr::read((*HID_RING.buf.get()).as_ptr().add(head));
+    }
+    HID_RING
+        .head
+        .store(((head + 1) % HID_RING_CAP) as u32, AtomicOrdering::Release);
+    true
 }
 
 /// SYS_UDRV_HID_READ:弹出至多一份原始报表;无报表返回 false(调用方
@@ -851,9 +912,20 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
     // **下一个空闲槽**，已武装的 TRB 在 tail-1。往 tail 写 TRB 等于多武装
     // 一个 → 每个按键产生两次完成 → 报表错乱/首字符丢失（实测 dactest
     // 被打成 actest）。端点的野状态交给"错误退避 + 复活"那条路径。
-    let mut r = HID_RING.lock();
-    match r.is_empty() {
-        true => {
+    // 无锁弹出：不再与 IRQ 生产者互斥，也不会因为锁被占用而假报"没有数据"。
+    let mut rep = HidReport {
+        kind: 0,
+        len: 0,
+        data: [0u8; 8],
+    };
+    if hid_ring_pop(&mut rep) {
+        *kind_out = rep.kind as u32;
+        *buf = rep.data;
+        unsafe {
+            HID_LAST_OK_NS = now;
+        }
+        return true;
+    }
             // 长时间没有报表时打一次现场(最多 3 次):事件环游标/期望 cycle/
             // 前 4 槽原始 dword/IMAN。用于区分"环里没事件(设备没投)"与
             // "环里有事件但游标/cycle 错位"。
@@ -872,7 +944,6 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                     && HID_DIAG_N < 8
                 {
                     HID_DIAG_N += 1;
-                    drop(r);
                     if let Some(mut g) = XHCI.try_lock() {
                         if let Some(c) = g.as_mut() {
                             ksupport::idt::serial_hex_line("[XR] deq=", c.evt_dequeue as u64);
@@ -923,18 +994,7 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                     return false;
                 }
             }
-            false
-        }
-        false => {
-            let rep = r.remove(0);
-            *kind_out = rep.kind as u32;
-            *buf = rep.data;
-            unsafe {
-                HID_LAST_OK_NS = now;
-            }
-            true
-        }
-    }
+    false
 }
 
 /// 上次成功弹出报表的时刻(ns) / 现场诊断配额（见 hid_report_pop）。

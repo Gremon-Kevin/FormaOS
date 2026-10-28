@@ -233,6 +233,27 @@ pub struct TrapFrame {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 栈水位哨兵：内核栈只有 128 KiB（KSTACK_FRAMES=32），实测深路径
+    // （read → VFS → redoxfs）已用到 113 KiB。溢出不会 #PF——栈下方的物理
+    // 帧在直接映射里照样可写——只会静默踩坏别人的内存，随后以随机 #GP/#PF
+    // 的形式在别处爆掉。这里在入口处看一眼水位，低于 8 KiB 余量就报一次。
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let rsp: u64;
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)); }
+        let top = crate::gdt::kernel_stack();
+        let size = (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE as usize) as u64;
+        if top != 0 && rsp > top.saturating_sub(size) && rsp < top.saturating_sub(size - 8192) {
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::idt::serial_hex_line("[STACK] low watermark rsp=", rsp);
+                crate::idt::serial_hex_line("[STACK] top=", top);
+                crate::idt::serial_hex_line("[STACK] used=", top.saturating_sub(rsp));
+                crate::idt::serial_hex_line("[STACK] pid=", crate::sched::current_pid() as u64);
+                crate::idt::serial_hex_line("[STACK] int=", f.int_no);
+            }
+        }
+    }
     // 诊断（2026-10-28）：入口帧的 CS 只可能是 0x08（内核）或 0x23（用户）——
     // 这两个字节由 CPU 压栈。若入口就已经非法，说明压栈用的内核栈本身不对
     // （RSP0 / percpu.kernel_rsp 被踩），而不是后面的处理把帧写坏了。
