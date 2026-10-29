@@ -358,6 +358,13 @@ pub struct Thread {
     pub pi_waiting_on: Option<u64>,
     /// P4.5：上次运行核（唤醒亲和 / 负载均衡均依据；首次调度由 pick_next 自愈）。
     pub last_cpu: u8,
+    /// 双核共栈防线：当前正在运行该线程的核（`cpu_id()+1`，0 = 不在任何核上）。
+    ///
+    /// **判定必须同时要求 `state == Running`**：阻塞路径有 20 多处直接
+    /// `state = Blocked`，逐一清 owner 是漏一处就误判的来源（旧实现正因为
+    /// 漏清而把合法线程拒绝激活，服务线程长时间不被调度）。把 owner 和
+    /// state 绑在一起看，陈旧 owner 在非 Running 状态下自然失效。
+    pub owner_cpu: u8,
     /// P6：CPU 亲和位码（bit i = 允许核 i），0 = 不限（默认）。
     /// 由 sys_sched_setaffinity 设置；唤醒/选核均按此过滤。
     pub affinity: u64,
@@ -423,6 +430,7 @@ impl Thread {
             prio_boost: 0,
             pi_waiting_on: None,
             last_cpu: 0,
+            owner_cpu: 0,
     affinity: 0,
             stdin_waiting: false,
             runtime_ticks: 0,
