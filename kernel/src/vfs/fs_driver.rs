@@ -398,7 +398,7 @@ impl FileSystem for FsBackend {
         self.with_fs(|fs| fs.write_at_tracked(path, offset, data))
     }
 
-    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64, u64), FsError> {
         self.with_fs(|fs| fs.append_tracked(path, data))
     }
 
@@ -540,7 +540,7 @@ impl FsBackend {
         FileSystem::write_at_tracked(self, abs, offset, data).map_err(Errno::from)
     }
 
-    pub fn append_tracked(&self, abs: &str, data: &[u8]) -> Result<(usize, u64), Errno> {
+    pub fn append_tracked(&self, abs: &str, data: &[u8]) -> Result<(usize, u64, u64), Errno> {
         FileSystem::append_tracked(self, abs, data).map_err(Errno::from)
     }
 

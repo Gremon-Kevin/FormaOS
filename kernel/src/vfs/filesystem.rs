@@ -99,9 +99,14 @@ pub trait FileSystem {
         Ok((self.write_at(path, offset, data)?, 0))
     }
 
-    /// 同 `append`，附带节点 id（语义同 [`write_at_tracked`]）。
-    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
-        Ok((self.append(path, data)?, 0))
+    /// 同 `append`，附带节点 id 与**写入后的文件大小**（语义同 [`write_at_tracked`]）。
+    ///
+    /// 第三项是 O_APPEND 的落点：调用方据此把 fd 偏移设成真实 EOF。旧实现
+    /// 用 `fetch_add(n)` 推进，只在"没有别的 fd 同时追加"时才恰好等于 EOF。
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64, u64), FsError> {
+        // 默认实现拿不到"写入后的真实大小"（trait 未要求 stat），返回 0 表示
+        // 未知，调用方会回退到 offset + n。RedoxFS 实现提供精确值。
+        Ok((self.append(path, data)?, 0, 0))
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError>;

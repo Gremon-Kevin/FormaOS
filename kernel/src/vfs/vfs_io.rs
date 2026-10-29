@@ -131,12 +131,23 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
         }
     }
     let node_id = if append {
-        let (n, node) = match snap.backend.append_tracked(name, buf) {
+        // O_APPEND 的「取 EOF → 写 → 推进偏移」必须**按 fd 保持一致**：
+        // 后端事务已经保证 EOF 取值与写入原子（跨 fd 也保序），这里再把
+        // fd 偏移设成写入后的真实大小。旧实现用 `reserve()`（fetch_add）
+        // 累加，共享 fd / 多 fd 追加同一文件时偏移会漂离 EOF。
+        // 不在这里跨 I/O 持有自旋锁：本仓库的约定是"元数据锁只保护取出
+        // 数据，I/O 一律在锁外"（见 vfs_wbuf::flush_fd），后端的 tx 可能
+        // 阻塞，持锁跨越会把整机卡在 IF=0 的自旋上。
+        let (n, node, new_size) = match snap.backend.append_tracked(name, buf) {
             Ok(r) => r,
             Err(e) => return Err(e),
         };
-        // O_APPEND：偏移推进到本次写入之后（并发追加由后端事务保序）。
-        let _ = fd::reserve(fdno, n as u64);
+        if new_size != 0 {
+            // 真实 EOF（后端事务内取 size + 本笔写入）——用 store 而不是累加。
+            let _ = fd::set_offset(fdno, new_size);
+        } else {
+            let _ = fd::reserve(fdno, n as u64);
+        }
         node
     } else {
         match snap.backend.write_at_tracked(name, off, buf) {

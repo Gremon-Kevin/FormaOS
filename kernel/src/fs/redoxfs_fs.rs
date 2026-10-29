@@ -1066,20 +1066,23 @@ impl VfsFileSystem for RedoxFs {
     }
 
     fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
-        self.append_tracked(path, data).map(|(n, _)| n)
+        self.append_tracked(path, data).map(|(n, _, _)| n)
     }
 
-    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64), FsError> {
+    fn append_tracked(&self, path: &str, data: &[u8]) -> Result<(usize, u64, u64), FsError> {
         // 世代递增挪到写落盘之后(同 write_at)。
         // FAT 数据卷分支
         if let Some(disk) = crate::volumes::fat_disk_of(path) {
-            let r = crate::datafs::append(disk, crate::volumes::vol_rel(path), data);
+            let rel = crate::volumes::vol_rel(path);
+            let r = crate::datafs::append(disk, rel, data);
             if r.is_ok() {
                 bump_fs_gen();
             }
-            return r.map(|n| (n, 0));
+            // 追加后的真实大小：供调用方把 fd 偏移设成 EOF（见 vfs_io::write）。
+            let size = crate::datafs::lookup(disk, rel).map(|i| i.size).unwrap_or(0);
+            return r.map(|n| (n, 0, size));
         }
-        let (r, node_id) = with_fs_at(path, |fs, rel| {
+        let (r, node_id, new_size) = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 let id = node.id() as u64;
@@ -1087,13 +1090,13 @@ impl VfsFileSystem for RedoxFs {
                 let size = node.data().size();
                 // 同 write_at：mtime 走 write_node 参数，不做外层二次 sync。
                 tx.write_node(node.ptr(), size, data, crate::time::realtime_secs(), 0)
-                    .map(|n| (n, id))
+                    .map(|n| (n, id, size + n as u64))
             })
             .map_err(fs_error)
         })?;
         bump_fs_gen();
         let node_id = if crate::volumes::route(path).is_some() { 0 } else { node_id };
-        Ok((r, node_id))
+        Ok((r, node_id, new_size))
     }
 
     fn truncate(&self, path: &str, len: u64) -> Result<(), FsError> {
