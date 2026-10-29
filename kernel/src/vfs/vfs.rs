@@ -91,6 +91,7 @@ pub use self::dir::{
     fd_is_dir, hardlink, mkdir, readdir_fd_typed, readlink, rename, rewind_readdir_fd, rmdir, symlink, unlink,
 };
 pub use self::fd::{close, dup, fd_node_id, fd_path, get_flags, open, open_at, set_flags};
+pub(crate) use self::fd::init_table;
 pub use self::io::{fstat, lseek, read, stat, truncate_fd, write};
 pub use self::lock::{
     file_key, get_conflicting_lock, release_file_locks, release_pid_locks, set_record_lock,

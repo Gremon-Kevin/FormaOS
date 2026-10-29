@@ -56,6 +56,9 @@ static INFLIGHT: [SpinLock<Option<Inflight>>; KERN_CHANNELS] = [
 
 /// boot 初始化：创建内核回复端口。
 pub fn init() {
+    // 句柄表第一块在进入用户态之前就分配好：open 走的是 syscall 路径
+    // （IF=0），别让它第一次调用时才从内核堆拿一块 100+ KiB 的槽数组。
+    crate::vfs::init_table();
     for i in 0..KERN_CHANNELS {
         let id = crate::ipc_port::port_create_with_class(crate::ipc_port::RtClass::Control)
             .expect("service_fs reply port");

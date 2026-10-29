@@ -4,8 +4,9 @@
 // 旧实现是 `static FDS: SpinLock<Vec<Fd>>`——全系统所有打开文件共用一把
 // 自旋锁，且 `offset` 是非原子的 u64（读改写会丢更新）。现在：
 //
-//   * 表是**固定容量静态数组**（`MAX_FDS`），不再有"全表一把锁"：每个
-//     fd 只在自己被打开/关闭/查询元数据时短暂取自己的元数据锁；
+//   * 表**按需分块**（`FDS_CHUNK` 槽/块，块从内核堆分配、地址稳定），不再有
+//     "全表一把锁"，也不再为未用到的句柄白占静态 BSS；每个 fd 只在自己被
+//     打开/关闭/查询元数据时短暂取自己的元数据锁；
 //   * `offset` 是 `AtomicU64`，顺序读写用 CAS 推进（`advance`），
 //     `lseek` 用 store；并发读写同一 fd 不再互相覆盖偏移；
 //   * 写后缓冲（wbuf）挂在 fd 自己的元数据里，不再走全局 BTreeMap；
@@ -21,10 +22,16 @@ use super::{
 use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// vfd 表容量。与 Linux 的 `RLIMIT_NOFILE` 默认值一致；溢出返回 EMFILE。
-pub(super) const MAX_FDS: usize = 1024;
+/// 句柄表按块（chunk）增长，而不是固定 1024 个静态槽：
+/// `RLIMIT_NOFILE` 默认 4096，固定 1024 会把"能开的 fd 数"卡在全局表上，
+/// 而且 1024×MAX_PATH 的静态数组白占 BSS。块指针数组本身无锁（AtomicPtr），
+/// `get()` 仍只做地址换算 + used 检查。
+const FDS_CHUNK: usize = 256;
+/// 65536 与 sandbox `max_fds` 的上界一致。
+const FDS_MAX_CHUNKS: usize = 256;
 
 /// fd 的可变元数据：只在拥有它的操作里短暂加锁。
 pub(super) struct FdMeta {
@@ -80,11 +87,79 @@ impl Fd {
     }
 }
 
-static FDS: [Fd; MAX_FDS] = [const { Fd::empty() }; MAX_FDS];
+struct ChunkSlot(AtomicPtr<Fd>);
+unsafe impl Sync for ChunkSlot {}
 
-/// 取一个已打开 fd 的句柄（无全局锁：只做边界 + used 检查）。
+static CHUNKS: [ChunkSlot; FDS_MAX_CHUNKS] =
+    [const { ChunkSlot(AtomicPtr::new(core::ptr::null_mut())) }; FDS_MAX_CHUNKS];
+/// 已确保存在的块数（0..=FDS_MAX_CHUNKS，只增不减）。
+static CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn chunk_ptr(c: usize) -> Option<*mut Fd> {
+    if c >= FDS_MAX_CHUNKS {
+        return None;
+    }
+    let p = CHUNKS[c].0.load(Ordering::Acquire);
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+/// 确保第 `c` 块存在：按需从内核堆分配，块地址稳定、永不搬移。
+fn ensure_chunk(c: usize) -> Option<*mut Fd> {
+    if let Some(p) = chunk_ptr(c) {
+        return Some(p);
+    }
+    if c >= FDS_MAX_CHUNKS {
+        return None;
+    }
+    let mut v: alloc::vec::Vec<Fd> = alloc::vec::Vec::with_capacity(FDS_CHUNK);
+    for _ in 0..FDS_CHUNK {
+        v.push(Fd::empty());
+    }
+    let p = alloc::boxed::Box::into_raw(v.into_boxed_slice()) as *mut Fd;
+    match CHUNKS[c].0.compare_exchange(
+        core::ptr::null_mut(),
+        p,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            CHUNK_COUNT.fetch_max(c + 1, Ordering::Release);
+            Some(p)
+        }
+        Err(existing) => {
+            // 别的核先装上了同一块：回收自己这份，统一用已有的。
+            unsafe {
+                drop(alloc::boxed::Box::from_raw(core::slice::from_raw_parts_mut(
+                    p, FDS_CHUNK,
+                )));
+            }
+            Some(existing)
+        }
+    }
+}
+
+/// fd 号 → 槽位（不做 used 检查；块尚未分配则 None）。
+#[inline]
+fn slot(fdno: usize) -> Option<&'static Fd> {
+    let c = fdno / FDS_CHUNK;
+    let p = chunk_ptr(c)?;
+    Some(unsafe { &*p.add(fdno % FDS_CHUNK) })
+}
+
+/// 进入用户态之前预分配第一块（见 `service_fs::init`）。失败不致命：
+/// 首次 open 时还会再试一次，只是把分配挪回 syscall 路径。
+pub(crate) fn init_table() {
+    let _ = ensure_chunk(0);
+}
+
+/// 取一个已打开 fd 的句柄（无全局锁：只做地址换算 + used 检查）。
 fn get(fdno: usize) -> Result<&'static Fd, Errno> {
-    let f = FDS.get(fdno).ok_or(Errno::EBADF)?;
+    let f = slot(fdno).ok_or(Errno::EBADF)?;
     if !f.used.load(Ordering::Acquire) {
         return Err(Errno::EBADF);
     }
@@ -100,21 +175,45 @@ pub(super) fn with_fd<R>(
     f(&mut meta)
 }
 
-/// 分配一个空闲槽（CAS 认领，无全局扫描锁）。
+/// 分配一个空闲槽（CAS 认领，无全局扫描锁；现有块满了再按需开新块）。
 fn alloc_fd() -> Result<usize, Errno> {
-    for (i, e) in FDS.iter().enumerate().skip(3) {
-        if e.used
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Ok(i);
+    let count = CHUNK_COUNT.load(Ordering::Acquire);
+    for c in 0..count {
+        if let Some(p) = chunk_ptr(c) {
+            for off in 0..FDS_CHUNK {
+                let i = c * FDS_CHUNK + off;
+                if i < 3 {
+                    continue;
+                }
+                let e = unsafe { &*p.add(off) };
+                if e.used
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(i);
+                }
+            }
+        }
+    }
+    if count < FDS_MAX_CHUNKS {
+        if let Some(p) = ensure_chunk(count) {
+            for off in 0..FDS_CHUNK {
+                let i = count * FDS_CHUNK + off;
+                let e = unsafe { &*p.add(off) };
+                if e.used
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Ok(i);
+                }
+            }
         }
     }
     Err(Errno::EMFILE)
 }
 
 fn init_slot(fdno: usize, flags: u8, backend: FsBackend, path: &[u8]) {
-    let e = &FDS[fdno];
+    let Some(e) = slot(fdno) else { return };
     e.refcnt.store(1, Ordering::Relaxed);
     e.flags.store(flags as u32, Ordering::Relaxed);
     e.offset.store(0, Ordering::Relaxed);
@@ -245,7 +344,9 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     };
     let fd = alloc_fd()?;
     init_slot(fd, flags, backend, &abs_buf[..abs_len]);
-    FDS[fd].offset.store(offset, Ordering::Relaxed);
+    if let Some(e) = slot(fd) {
+        e.offset.store(offset, Ordering::Relaxed);
+    }
     // Cache the RedoxFS node id for regular readable files to avoid re-resolving
     // the path on every read syscall.
     // 缓存 RedoxFS node id 供 mmap / read 快速路径使用。
@@ -268,8 +369,10 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
         0
     };
     {
-        let mut m = FDS[fd].meta.lock();
-        m.node_id = node_id;
+        if let Some(e) = slot(fd) {
+            let mut m = e.meta.lock();
+            m.node_id = node_id;
+        }
     }
     Ok(fd)
 }
@@ -430,29 +533,40 @@ pub(super) fn unreserve(fdno: usize, len: u64) -> Result<(), Errno> {
 /// 扫描全部 fd 并执行闭包（写事务后刷新节点号、rename 迁移路径）。
 /// 只锁每个 fd 自己的元数据，没有全表锁。
 fn for_each_meta(mut f: impl FnMut(&mut FdMeta)) {
-    for e in FDS.iter() {
-        if !e.used.load(Ordering::Acquire) {
-            continue;
+    let count = CHUNK_COUNT.load(Ordering::Acquire);
+    for c in 0..count {
+        let Some(p) = chunk_ptr(c) else { continue };
+        for off in 0..FDS_CHUNK {
+            let e = unsafe { &*p.add(off) };
+            if !e.used.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut m = e.meta.lock();
+            f(&mut m);
         }
-        let mut m = e.meta.lock();
-        f(&mut m);
     }
 }
 
 /// 带 fd 号的全表扫描（写后缓冲 flush_path/flush_all 用）。
 pub(super) fn for_each_open_fd(mut f: impl FnMut(usize, &mut FdMeta)) {
-    for (i, e) in FDS.iter().enumerate() {
-        if !e.used.load(Ordering::Acquire) {
-            continue;
+    let count = CHUNK_COUNT.load(Ordering::Acquire);
+    for c in 0..count {
+        let Some(p) = chunk_ptr(c) else { continue };
+        for off in 0..FDS_CHUNK {
+            let i = c * FDS_CHUNK + off;
+            let e = unsafe { &*p.add(off) };
+            if !e.used.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut m = e.meta.lock();
+            f(i, &mut m);
         }
-        let mut m = e.meta.lock();
-        f(i, &mut m);
     }
 }
 
 /// 只对某个 fd 的元数据做一次操作（fd 不存在返回 None）。
 pub(super) fn with_meta<R>(fdno: usize, f: impl FnOnce(&mut FdMeta) -> R) -> Option<R> {
-    let e = FDS.get(fdno)?;
+    let e = slot(fdno)?;
     if !e.used.load(Ordering::Acquire) {
         return None;
     }
