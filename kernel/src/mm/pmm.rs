@@ -435,8 +435,16 @@ pub fn count_table_page(delta: isize) {
     TABLE_PAGES.fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn total_kb() -> usize {
+/// 诊断：某物理页当前是否仍被 PMM 视为「已占用」。
+///
+/// 用于确认"栈被提前还回去"：坏帧所在的页如果已经是 FREE，说明这块内存
+/// 已经被还给了 PMM（随后被堆/页缓存复用），而不是被谁原地写坏。
+pub fn frame_in_use(phys: u64) -> bool {
     let state = PMM.lock();
+    is_used(&state, (phys / PAGE_SIZE as u64) as usize)
+}
+
+pub fn total_kb() -> usize {    let state = PMM.lock();
     state.stats.0 * PAGE_SIZE / 1024
 }
 pub fn free_kb() -> usize {
