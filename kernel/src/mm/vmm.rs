@@ -461,7 +461,7 @@ pub use access::{
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
     init, init_pat, map_kernel_aperture, map_phys_pages, map_physical_range, premap_high_map,
-    audit_table_refs,    switch_kernel_pd, switch_pd,
+    audit_table_refs, identity_restore, identity_unmap,    switch_kernel_pd, switch_pd,
 };
 pub use user::{
     create_user_pd, find_free_user_range, find_random_free_user_range, free_user_pd,

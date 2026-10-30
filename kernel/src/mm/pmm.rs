@@ -468,6 +468,9 @@ static KSTACK_MAP: [core::sync::atomic::AtomicU64; KSTACK_MAP_WORDS] =
 
 /// 标记一段内核栈帧（alloc 之后立刻调用）。
 pub fn kstack_mark(phys: u64, frames: usize) {
+    // 同时摘掉这几页的恒等别名：如果残余崩溃的写者是经恒等映射写的，
+    // 它会在这里 #PF，RIP 就是写者（见 vmm_kernel::IDENTITY_GUARD）。
+    crate::vmm::identity_unmap(phys, frames as u64 * PAGE_SIZE as u64);
     for i in 0..frames {
         let f = (phys / PAGE_SIZE as u64) as usize + i;
         if f < KSTACK_MAP_BITS {
@@ -478,12 +481,14 @@ pub fn kstack_mark(phys: u64, frames: usize) {
 
 /// 清除标记（属主释放前调用，之后 free_frames 才放行）。
 pub fn kstack_unmark(phys: u64, frames: usize) {
+    // 先清标记（随后的 free_frames 才放行），再恢复恒等别名。
     for i in 0..frames {
         let f = (phys / PAGE_SIZE as u64) as usize + i;
         if f < KSTACK_MAP_BITS {
             KSTACK_MAP[f / 64].fetch_and(!(1u64 << (f % 64)), core::sync::atomic::Ordering::Relaxed);
         }
     }
+    crate::vmm::identity_restore(phys, frames as u64 * PAGE_SIZE as u64);
 }
 
 fn kstack_frame_marked(frame: usize) -> bool {

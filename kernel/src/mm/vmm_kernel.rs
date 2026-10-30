@@ -408,3 +408,109 @@ pub fn init_pat() {
         crate::percpu::wrmsr(IA32_PAT, pat);
     }
 }
+
+// ——— 恒等映射别名控制（诊断设施，2026-10-30）———
+//
+// 内核栈经 `phys_win` 的高端别名访问，同一物理页在 <1 GiB 还有一份**恒等
+// 映射**（2 MiB 大页）。残余崩溃的写者抓不到（DR 只匹配线性地址），如果是
+// 经恒等别名写的，把栈帧那几页恒等映射**摘掉**，写者就会 #PF 停在它的 RIP
+// 上。摘除/恢复都发生在栈的分配/回收路径（不在 trap 内），不影响 trap 自身
+// 的栈使用。
+
+/// 调试开关：为内核栈帧摘掉恒等别名。
+pub const IDENTITY_GUARD: bool = false;
+
+fn reload_cr3() {
+    unsafe {
+        let cr3: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack));
+        core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
+    }
+}
+
+/// 把覆盖 `va` 的 2 MiB 大页拆成 4 KiB 页，返回对应 PT 的物理地址。
+unsafe fn split_huge_for(va: u64) -> Option<u64> {
+    let pml4 = (&raw const KERN_PML4) as *const u64;
+    let e4 = core::ptr::read_volatile(pml4.add(idx(va, 4)));
+    if e4 & PTE_PRESENT == 0 {
+        return None;
+    }
+    let t3 = table_ptr(e4 & ADDR_MASK);
+    let e3 = core::ptr::read_volatile(t3.add(idx(va, 3)));
+    if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+        return None;
+    }
+    let t2 = table_ptr(e3 & ADDR_MASK);
+    let slot2 = idx(va, 2);
+    let e2 = core::ptr::read_volatile(t2.add(slot2));
+    if e2 & PTE_PRESENT == 0 {
+        return None;
+    }
+    if e2 & PTE_HUGE == 0 {
+        return Some(e2 & ADDR_MASK);
+    }
+    let pt = crate::pmm::alloc_table_frame()?;
+    let base = e2 & ADDR_MASK;
+    let flags = (e2 & 0xFFF & !PTE_HUGE) | PTE_PRESENT | PTE_WRITABLE | PTE_GLOBAL;
+    let ptp = table_ptr(pt);
+    for i in 0..512usize {
+        core::ptr::write_volatile(ptp.add(i), base + (i as u64) * 0x1000 | flags);
+    }
+    core::ptr::write_volatile(t2.add(slot2), pt | PTE_PRESENT | PTE_WRITABLE);
+    Some(pt)
+}
+
+/// 摘掉 [phys, phys+len) 的恒等映射（4 KiB 粒度）。
+pub fn identity_unmap(phys: u64, len: u64) -> bool {
+    if !IDENTITY_GUARD || phys == 0 || len == 0 || phys >= 0x4000_0000 {
+        return false;
+    }
+    unsafe {
+        let mut page = phys & !0xFFF;
+        let end = (phys + len + 0xFFF) & !0xFFF;
+        let mut ok = true;
+        while page < end {
+            let Some(pt) = split_huge_for(page) else {
+                ok = false;
+                break;
+            };
+            let ptp = table_ptr(pt);
+            core::ptr::write_volatile(ptp.add(idx(page, 1)), 0u64);
+            page += 0x1000;
+        }
+        reload_cr3();
+        ok
+    }
+}
+
+/// 恢复 [phys, phys+len) 的恒等映射。
+pub fn identity_restore(phys: u64, len: u64) {
+    if !IDENTITY_GUARD || phys == 0 || len == 0 || phys >= 0x4000_0000 {
+        return;
+    }
+    unsafe {
+        let mut page = phys & !0xFFF;
+        let end = (phys + len + 0xFFF) & !0xFFF;
+        while page < end {
+            let pml4 = (&raw const KERN_PML4) as *const u64;
+            let e4 = core::ptr::read_volatile(pml4.add(idx(page, 4)));
+            if e4 & PTE_PRESENT != 0 {
+                let t3 = table_ptr(e4 & ADDR_MASK);
+                let e3 = core::ptr::read_volatile(t3.add(idx(page, 3)));
+                if e3 & PTE_PRESENT != 0 && e3 & PTE_HUGE == 0 {
+                    let t2 = table_ptr(e3 & ADDR_MASK);
+                    let e2 = core::ptr::read_volatile(t2.add(idx(page, 2)));
+                    if e2 & PTE_PRESENT != 0 && e2 & PTE_HUGE == 0 {
+                        let ptp = table_ptr(e2 & ADDR_MASK);
+                        core::ptr::write_volatile(
+                            ptp.add(idx(page, 1)),
+                            page | PTE_PRESENT | PTE_WRITABLE | PTE_GLOBAL,
+                        );
+                    }
+                }
+            }
+            page += 0x1000;
+        }
+        reload_cr3();
+    }
+}
