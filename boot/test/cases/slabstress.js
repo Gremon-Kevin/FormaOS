@@ -33,6 +33,26 @@ module.exports = {
           `堆压力校验失败：${bad.length} 条记录，异常 ${nonZero.length} 条\n` + nonZero.join('\n'),
         );
       }
+      // 0005 §11.3.2：每尺寸类都要有命中/未命中计数，且命中不能全为 0
+      // （3000 轮 × 4 核的小对象分配，正常应几乎全部命中本核杂志）。
+      const hitsLines = s.match(/\[HEAP\] slab hits size\|hits=/g) || [];
+      const missLines = s.match(/\[HEAP\] slab miss size\|miss=/g) || [];
+      if (hitsLines.length < 6 || missLines.length < 6) {
+        throw new Error(`slab 命中率统计缺失：hits=${hitsLines.length} miss=${missLines.length}`);
+      }
+      let totalHits = 0;
+      for (const m of s.matchAll(/\[HEAP\] slab hits size\|hits=0x([0-9a-f]+)/g)) {
+        totalHits += Number(BigInt('0x' + m[1]) & 0xffffffffn);
+      }
+      if (totalHits === 0) {
+        throw new Error('slab 命中计数为 0（per-CPU 杂志没有命中？）');
+      }
+      let totalMiss = 0;
+      for (const m of s.matchAll(/\[HEAP\] slab miss size\|miss=0x([0-9a-f]+)/g)) {
+        totalMiss += Number(BigInt('0x' + m[1]) & 0xffffffffn);
+      }
+      const rate = ((100 * totalHits) / (totalHits + totalMiss)).toFixed(1);
+      console.log(`      slab hits=${totalHits} miss=${totalMiss} rate=${rate}%`);
     } finally {
       await vm.stop();
     }

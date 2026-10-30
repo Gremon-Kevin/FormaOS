@@ -2092,6 +2092,30 @@ pub(super) fn sys_getprocs(buf_ptr: u64, max_count: u32) -> i32 {
     entries.len() as i32
 }
 // -----------------------------------------------------------------------
+// 700 — slabstat(out)：per-CPU 内核堆杂志的每尺寸类命中/未命中统计
+// （0005 §11.3.2）。记录 SLAB_CLASSES×24B：size u64 / hits u64 / misses u64。
+// -----------------------------------------------------------------------
+pub(super) fn sys_slabstat(out_ptr: u64) -> i32 {
+    const CLASSES: usize = crate::heap::SLAB_CLASS_COUNT;
+    const REC: usize = CLASSES * 24;
+    if check_user_ptr(out_ptr, REC as u64).is_err() {
+        return EFAULT;
+    }
+    let st = crate::heap::slab_stats();
+    let mut rec = [0u8; REC];
+    for c in 0..CLASSES {
+        let off = c * 24;
+        rec[off..off + 8].copy_from_slice(&(crate::heap::slab_class_size(c) as u64).to_le_bytes());
+        rec[off + 8..off + 16].copy_from_slice(&st[c].0.to_le_bytes());
+        rec[off + 16..off + 24].copy_from_slice(&st[c].1.to_le_bytes());
+    }
+    if copy_to_user(out_ptr, &rec).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+// -----------------------------------------------------------------------
 // 669 — kstat(out)：内核全局统计快照（Phase P：proc 数据面结构化出口）。
 // 40B：mem_total_kb/mem_free_kb/idle_ticks/ctx_switches/uptime_secs。
 // -----------------------------------------------------------------------

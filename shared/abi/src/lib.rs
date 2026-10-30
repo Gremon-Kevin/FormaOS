@@ -112,6 +112,10 @@ pub const SYS_MQ_TIMEDSEND: u32 = 687;
 /// 诊断：读回最近一次定时器唤醒时刻（[armed_at, deadline, woke_at]）。
 pub const SYS_TIME_DIAG: u32 = 698;
 pub const SYS_RESIZE: u32 = 699;
+/// slab 尺寸类统计：`slabstat(out)` 写 `SLAB_CLASSES × 24` 字节
+/// （每类 size/hits/misses 各一个 u64）。用于评估 per-CPU 杂志命中率
+/// （0005 §11.3.2）。新号段，不动既有编号。
+pub const SYS_SLABSTAT: u32 = 700;
 
 // ---- 文件与目录 ----
 pub const SYS_READ: u32 = 3;

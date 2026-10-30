@@ -16,7 +16,7 @@ use crate::sync::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // -----------------------------------------------------------------------
 // Bootstrap heap region (2 MiB, in BSS)
@@ -261,6 +261,50 @@ const SLAB_CLASSES: usize = 6; // 8,16,32,64,128,256
 const SLAB_BATCH: usize = 16;
 const SLAB_MAG_CAP: usize = 64;
 
+/// 杂志命中率统计（§11.3.2）。全部是 Relaxed 的 per-CPU 计数，热路径上
+/// 只是本核缓存行上的一次加，不跨核抢同一行。
+///
+/// - `hits`：直接从本核杂志拿到的次数（零全局锁）；
+/// - `misses`：杂志为空、被迫进货的次数（进货一次批量 `SLAB_BATCH` 块）；
+/// - `refills`：实际从全局堆拿到的块数；`returns`：退回全局的块数。
+///
+/// 命中率 = hits / (hits + misses)。misses 计"事件"而不是"块"，才能和
+/// hits 同量纲。
+static SLAB_HITS: [[AtomicU64; SLAB_CLASSES]; crate::gdt::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SLAB_CLASSES] }; crate::gdt::MAX_CPUS];
+static SLAB_MISSES: [[AtomicU64; SLAB_CLASSES]; crate::gdt::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SLAB_CLASSES] }; crate::gdt::MAX_CPUS];
+static SLAB_REFILLS: [[AtomicU64; SLAB_CLASSES]; crate::gdt::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SLAB_CLASSES] }; crate::gdt::MAX_CPUS];
+static SLAB_RETURNS: [[AtomicU64; SLAB_CLASSES]; crate::gdt::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; SLAB_CLASSES] }; crate::gdt::MAX_CPUS];
+
+/// 每尺寸类的块大小（索引即 class）。
+#[inline]
+pub fn slab_class_size(i: usize) -> usize {
+    let mut blk = ALIGN;
+    for _ in 0..i {
+        blk <<= 1;
+    }
+    blk
+}
+
+pub const SLAB_CLASS_COUNT: usize = SLAB_CLASSES;
+
+/// 汇总各核的 (hits, misses, refills, returns)，按尺寸类。
+pub fn slab_stats() -> [(u64, u64, u64, u64); SLAB_CLASSES] {
+    let mut out = [(0u64, 0u64, 0u64, 0u64); SLAB_CLASSES];
+    for cpu in 0..crate::gdt::MAX_CPUS {
+        for c in 0..SLAB_CLASSES {
+            out[c].0 += SLAB_HITS[cpu][c].load(Ordering::Relaxed);
+            out[c].1 += SLAB_MISSES[cpu][c].load(Ordering::Relaxed);
+            out[c].2 += SLAB_REFILLS[cpu][c].load(Ordering::Relaxed);
+            out[c].3 += SLAB_RETURNS[cpu][c].load(Ordering::Relaxed);
+        }
+    }
+    out
+}
+
 #[inline]
 fn slab_class(size: usize) -> Option<(usize, usize)> {
     // 返回 (class index, 该类块大小)：8/16/32/64/128/256 的 2 的幂。
@@ -421,8 +465,10 @@ unsafe impl GlobalAlloc for LockedHeap {
                     let mags = &mut *SLABS[cpu].mags.get();
                     let mag = &mut mags[class];
                     if let Some(p) = mag.pop() {
+                        SLAB_HITS[cpu][class].fetch_add(1, Ordering::Relaxed);
                         return p;
                     }
+                    SLAB_MISSES[cpu][class].fetch_add(1, Ordering::Relaxed);
                     // 批量进货：一次拿 BATCH 个，只付一次全局锁。
                     let l = Layout::from_size_align_unchecked(blk, ALIGN);
                     let mut first: *mut u8 = core::ptr::null_mut();
@@ -443,6 +489,7 @@ unsafe impl GlobalAlloc for LockedHeap {
                         }
                     }
                     if got > 0 {
+                        SLAB_REFILLS[cpu][class].fetch_add(got as u64, Ordering::Relaxed);
                         return first;
                     }
                 }
@@ -465,15 +512,24 @@ unsafe impl GlobalAlloc for LockedHeap {
                             let mags = &mut *SLABS[cpu].mags.get();
                             // 杂志满：把本批退回全局堆（批量，最多 BATCH 个），
                             // 保证不无限占住物理内存。
-                            if !mags[class].push(ptr) {
+                            if mags[class].push(ptr) {
+                                SLAB_RETURNS[cpu][class].fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                // 杂志满：把本批退回全局堆（批量，最多 BATCH 个），
+                                // 保证不无限占住物理内存。
                                 let mut heap = self.0.lock();
                                 heap.dealloc(ptr);
+                                let mut back = 0u64;
                                 for _ in 0..SLAB_BATCH {
                                     match mags[class].pop() {
-                                        Some(p) => heap.dealloc(p),
+                                        Some(p) => {
+                                            heap.dealloc(p);
+                                            back += 1;
+                                        }
                                         None => break,
                                     }
                                 }
+                                SLAB_RETURNS[cpu][class].fetch_add(back, Ordering::Relaxed);
                             }
                             return;
                         }
@@ -569,6 +625,21 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
         ((cpu as u64) << 32) | rounds as u64,
     );
     crate::idt::serial_hex_line("[HEAP] stress mismatches=", bad as u64);
+    // 命中率快照（每尺寸类一行；size 在高 32 位，计数在低 32 位）。
+    // 只由 BSP 打一次：统计本身是全核汇总。
+    if cpu == 0 {
+        let st = slab_stats();
+        for c in 0..SLAB_CLASSES {
+            crate::idt::serial_hex_line(
+                "[HEAP] slab hits size|hits=",
+                ((slab_class_size(c) as u64) << 32) | (st[c].0 & 0xFFFF_FFFF),
+            );
+            crate::idt::serial_hex_line(
+                "[HEAP] slab miss size|miss=",
+                ((slab_class_size(c) as u64) << 32) | (st[c].1 & 0xFFFF_FFFF),
+            );
+        }
+    }
     if bad != 0 {
         panic!("heap stress: {} corrupted bytes on cpu {}", bad, cpu);
     }

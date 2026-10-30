@@ -739,7 +739,7 @@ use sys_pgrp::{
 use sys_ptrace::sys_ptrace;
 use sys_proc::{
     sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getgroups, sys_getprocs,
-    sys_kstat, sys_proc_env, sys_proc_info,
+    sys_kstat, sys_slabstat, sys_proc_env, sys_proc_info,
     sys_getresgid, sys_getresuid, sys_rtld_enter,
     sys_rtld_register_fini, sys_rtld_register_tls, sys_rtld_rollback_tls,
     sys_rtld_epoch, sys_rtld_tls_module_offset, sys_rtld_unregister_tls,
@@ -949,6 +949,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_GETDENTS64 as u64 => sys_getdents(a as u32, b, c as u32),
         n if n == abi::SYS_GETPROCS as u64 => sys_getprocs(a, b as u32),
         n if n == abi::SYS_KSTAT as u64 => sys_kstat(a),
+        n if n == abi::SYS_SLABSTAT as u64 => sys_slabstat(a),
         n if n == abi::SYS_PROC_INFO as u64 => sys_proc_info(a as u32, b),
         n if n == abi::SYS_PROC_ENV as u64 => sys_proc_env(a as u32, b, c as u32),
         n if n == abi::SYS_CLOCK_GETTIME as u64 => sys_clock_gettime(a as u32, b),
