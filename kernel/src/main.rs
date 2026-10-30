@@ -439,6 +439,14 @@ print!("[BOOT] ACPI... ");
     idt::serial_line("[BOOT] process init begin");
     process::init();
     idt::serial_line("[BOOT] process init done");
+    // 页表页审计：所有可达表页的 refcount 必须恰好为 1。某个表页被提前
+    // 释放后又被当数据/栈用时，它仍挂在页表里——之后任何建映射的 PTE 写
+    // 都会落到那块内存上（能同时解释栈被写坏与堆块被莫名写入）。
+    {
+        let (tables, bad) = vmm::audit_table_refs();
+        idt::serial_hex_line("[PTAUDIT] tables=", tables);
+        idt::serial_hex_line("[PTAUDIT] bad=", bad);
+    }
 
     // Boot storage work runs on a real kernel-only context and stack.  It
     // cannot return through the user iret path; the trampoline switches back

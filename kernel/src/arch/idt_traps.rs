@@ -716,6 +716,14 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                     }
                 });
             }
+            // 表页本身是否落在某个内核栈区间里？若是，说明这个页同时被当
+            // 页表页和栈用（页表页被提前释放后又被分配成栈，写 PTE 就会
+            // 直接改栈内容——坏帧里出现 PTE 形态的值正是这个指纹）。
+            let in_kstack = |phys: u64| -> bool {
+                kstk_ranges
+                    .iter()
+                    .any(|(lo, hi)| *hi != 0 && phys >= *lo && phys < *hi)
+            };
             let p4_ok = p4 < LIM;
             if p4_ok {
                 unsafe {
@@ -757,6 +765,12 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                                         crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS lvl3 va={:016x} table={:x} refs={} (expect 1)", (i4 << 39) | (i3 << 30), f3, r3));
                                     }
                                 }
+                                if in_kstack(f3) {
+                                    crate::idt::serial_line(&alloc::format!(
+                                        "[#PF]  KSTACK-TBL lvl3 table={:x}",
+                                        f3
+                                    ));
+                                }
                                 let t2 = crate::vmm::phys_win(f3) as *const u64;
                                 for i2 in 0..512u64 {
                                     let e2 = *t2.add(i2 as usize);
@@ -794,6 +808,12 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                                         if r2 != 1 {
                                             crate::idt::serial_line(&alloc::format!("[#PF]  TBLREFS lvl2 va={:016x} table={:x} refs={} (expect 1)", (i4 << 39) | (i3 << 30) | (i2 << 21), f2, r2));
                                         }
+                                    }
+                                    if in_kstack(f2) {
+                                        crate::idt::serial_line(&alloc::format!(
+                                            "[#PF]  KSTACK-TBL lvl2 table={:x}",
+                                            f2
+                                        ));
                                     }
                                     let t1 = crate::vmm::phys_win(f2) as *const u64;
                                     for i1 in 0..512u64 {

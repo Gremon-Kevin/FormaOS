@@ -133,6 +133,62 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
 /// 运行时任何上下文(含用户 CR3 的 syscall/服务 rpc)访问高端别名都不
 /// 依赖页表分配,页表页也绝不会被运行时复用/清零(此前 PT 页运行时
 /// 分配曾被可疑地与数据帧重叠,清零抹掉已建 PTE → 内核 memcpy #PF)。
+/// 启动期页表页审计：遍历内核 PML4 全部可达的表页，检查 refcount 是否
+/// 恰好为 1（`alloc_table_frame` 的协议）。
+///
+/// 动机：若某个表页被提前释放（refs 归 0）后又被分配成数据/栈，它仍挂在
+/// 页表里——之后任何"建立映射"的 PTE 写都会落到那块内存上。这能同时解释
+/// 两类现场：内核栈被写坏（坏帧里出现 PTE 形态的值）、以及页后备堆块被
+/// 莫名写入几十字节。返回 (表页数, 异常数)。
+pub fn audit_table_refs() -> (u64, u64) {
+    let mut tables = 0u64;
+    let mut bad = 0u64;
+    unsafe {
+        let pml4 = (&raw const KERN_PML4) as *const u64;
+        for i4 in 0..512usize {
+            let e4 = core::ptr::read_volatile(pml4.add(i4));
+            if e4 & PTE_PRESENT == 0 || e4 & PTE_HUGE != 0 {
+                continue;
+            }
+            let t4 = table_ptr(e4 & ADDR_MASK);
+            tables += 1;
+            if crate::pmm::get_refcount(e4 & ADDR_MASK) != 1 {
+                bad += 1;
+                crate::idt::serial_hex_line("[PTAUDIT] bad l4 idx|refs=", ((i4 as u64) << 32) | crate::pmm::get_refcount(e4 & ADDR_MASK) as u64);
+            }
+            for i3 in 0..512usize {
+                let e3 = core::ptr::read_volatile(t4.add(i3));
+                if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
+                    continue;
+                }
+                let t3 = table_ptr(e3 & ADDR_MASK);
+                tables += 1;
+                if crate::pmm::get_refcount(e3 & ADDR_MASK) != 1 {
+                    bad += 1;
+                    crate::idt::serial_hex_line("[PTAUDIT] bad l3 va|refs=", (((i4 << 9) | i3) as u64) << 32 | crate::pmm::get_refcount(e3 & ADDR_MASK) as u64);
+                }
+                for i2 in 0..512usize {
+                    let e2 = core::ptr::read_volatile(t3.add(i2));
+                    if e2 & PTE_PRESENT == 0 || e2 & PTE_HUGE != 0 {
+                        continue;
+                    }
+                    tables += 1;
+                    if crate::pmm::get_refcount(e2 & ADDR_MASK) != 1 {
+                        bad += 1;
+                        let idx = (((i4 << 9) | i3) << 9 | i2) as u64;
+                        crate::idt::serial_hex_line(
+                            "[PTAUDIT] bad l2 idx|refs=",
+                            (idx << 32)
+                                | crate::pmm::get_refcount(e2 & ADDR_MASK) as u64,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    (tables, bad)
+}
+
 pub fn premap_high_map() {
     let _guard = PREMAP_LOCK.lock();
     unsafe {
