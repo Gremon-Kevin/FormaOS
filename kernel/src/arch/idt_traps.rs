@@ -80,6 +80,25 @@ unsafe fn serial_byte(b: u8) {
     }
 }
 unsafe fn serial_str(s: &str) {
+    // 诊断：被打印的文本缓冲区如果落在**内核栈帧**上，说明某块堆缓冲与
+    // 内核栈同一物理帧——写日志就等于写栈（现场坏帧里出现整段串口文本
+    // "…p follow_GP] ker…" 正是这个指纹）。
+    #[cfg(not(test))]
+    {
+        let p = s.as_ptr() as u64;
+        let phys = if p >= crate::vmm::PHYS_MAP_BASE {
+            p - crate::vmm::PHYS_MAP_BASE
+        } else {
+            p
+        };
+        if crate::pmm::kstack_frame_marked_in(phys) {
+            static N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                serial_byte(b'!');
+            }
+        }
+    }
     for &b in s.as_bytes() {
         serial_byte(b);
     }

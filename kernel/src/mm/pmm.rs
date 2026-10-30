@@ -154,6 +154,25 @@ fn fmt_caller(buf: &mut [u8], prefix: &str, caller: &core::panic::Location<'_>) 
     sink.len
 }
 
+/// 探测器：把**已标记为内核栈**的帧发给别人 = 栈会被新主人写坏。
+///
+/// 内核栈不参与 refcount，所以 `probe_handout`（refs>0 才报）抓不到它；
+/// 这里用 `kstack_mark` 的位图。现场：栈页仍显示"已占用"，但连打印控制台
+/// 文本的缓冲区都落在栈帧上（坏帧里出现整段串口文本）。
+fn probe_kstack_handout(frame: usize, caller: &core::panic::Location<'_>) {
+    if !kstack_frame_marked(frame) {
+        return;
+    }
+    static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        crate::idt::serial_line("[PMM] handout of KSTACK frame");
+        crate::idt::serial_hex_line("[PMM] kf frame=", (frame * PAGE_SIZE) as u64);
+        let mut buf = [0u8; 160];
+        let k = fmt_caller(&mut buf, "[PMM] kf alloc", caller);
+        crate::idt::serial_line(core::str::from_utf8(&buf[..k]).unwrap_or("[PMM] kf caller=?"));
+    }
+}
+
 fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) {
     static HANDOUT: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
@@ -214,6 +233,7 @@ pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
                         if refs != 0 {
                             probe_handout((frame * PAGE_SIZE) as PhysAddr, refs, caller);
                         }
+                        probe_kstack_handout(frame, caller);
                         // Advance cursor past this word for the next call.
                         state.regions[region_index].next_word =
                             if w + 1 < bitmap_words { w + 1 } else { 0 };
@@ -261,6 +281,9 @@ pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
                     let refs = frame_refs(&state, start);
                     if refs != 0 {
                         probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
+                    }
+                    for f in start..start + n {
+                        probe_kstack_handout(f, caller);
                     }
                     return Some((start * PAGE_SIZE) as PhysAddr);
                 }
@@ -339,6 +362,9 @@ pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
                     let refs = frame_refs(&state, start);
                     if refs != 0 {
                         probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
+                    }
+                    for f in start..start + n {
+                        probe_kstack_handout(f, caller);
                     }
                     return Some((start * PAGE_SIZE) as PhysAddr);
                 }
