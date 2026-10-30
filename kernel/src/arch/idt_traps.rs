@@ -698,6 +698,24 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             let mut shm = 0u64;
             let mut kshared = 0u64;
             let mut ledger: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new(); // (frame, va)
+            // 内核栈物理区间：用户页表里若出现指向它们的 PTE，用户写就会改到
+            // 内核栈（trap 帧就在栈上）。DR 写断点按线性地址匹配，抓不到别名。
+            let mut kstk_ranges = [(0u64, 0u64); 8];
+            {
+                let mut n = 0usize;
+                let pages = (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64;
+                let _ = crate::process::try_with_table(|procs| {
+                    for p in procs.iter() {
+                        for t in p.threads.iter() {
+                            if t.kernel_stack_phys != 0 && n < 8 {
+                                kstk_ranges[n] =
+                                    (t.kernel_stack_phys, t.kernel_stack_phys + pages);
+                                n += 1;
+                            }
+                        }
+                    }
+                });
+            }
             let p4_ok = p4 < LIM;
             if p4_ok {
                 unsafe {
@@ -791,6 +809,15 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                                             continue;
                                         }
                                         user_leaves += 1;
+                                        // 内核栈别名检查
+                                        for (lo, hi) in kstk_ranges.iter() {
+                                            if *hi != 0 && fr >= *lo && fr < *hi {
+                                                crate::idt::serial_line(&alloc::format!(
+                                                    "[#PF]  KSTACK-ALIAS va={:016x} pte={:016x}",
+                                                    va, e1
+                                                ));
+                                            }
+                                        }
                                         if let Some((_, first_va)) = ledger.iter().find(|(f0, _)| *f0 == fr) {
                                             crate::idt::serial_line(&alloc::format!("[#PF]  DUP frame={:x} va1={:016x} va2={:016x}", fr, first_va, va));
                                         } else {

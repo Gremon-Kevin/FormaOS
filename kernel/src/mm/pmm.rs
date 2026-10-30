@@ -364,6 +364,21 @@ pub fn free_frame(phys: PhysAddr) {
     let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     let frame = phys as usize / PAGE_SIZE;
+    // 内核栈帧打标：任何非属主释放都拒绝。内核栈不参与 refcount，所以
+    // 过去任何"算错的 phys/frames"都能把它悄悄还给 PMM，随后被堆/页缓存
+    // 复写——trap 帧就在栈上，iretq 于是弹出垃圾（现场见 0005 §12.6）。
+    // 属主释放前会先 unmark（见 process::retire_kstack），所以这里能区分。
+    if kstack_frame_marked(frame) {
+        static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_line("[PMM] refused free of kstack frame");
+            crate::idt::serial_hex_line("[PMM] kf phys=", phys);
+            let mut buf = [0u8; 160];
+            let k = fmt_caller(&mut buf, "[PMM] kf", caller);
+            crate::idt::serial_line(core::str::from_utf8(&buf[..k]).unwrap_or("[PMM] kf caller=?"));
+        }
+        return;
+    }
     if !is_used(&state, frame) {
         return;
     }
@@ -435,8 +450,48 @@ pub fn count_table_page(delta: isize) {
     TABLE_PAGES.fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// 诊断：某物理页当前是否仍被 PMM 视为「已占用」。
-///
+// -----------------------------------------------------------------------
+// 内核栈帧标记表
+//
+// 内核栈用 alloc_frames 直接拿连续帧、不参与 refcount（COW 用的是另一套），
+// 所以任何"phys/frames 算错"的 free_frames 都能悄悄把**正在使用的栈**还给
+// PMM；随后堆/页缓存经 phys_win 复写它，trap 帧（就在栈上）被写坏，iretq
+// 弹出垃圾 CS/RIP。表现是随机崩溃、且坏帧所在页仍显示"已占用"。
+//
+// 这里给内核栈帧打标：free_frame 遇到带标的帧直接拒绝并取证；属主释放前
+// 先 unmark（process::retire_kstack）。覆盖 2 GiB 物理内存（64K 位 = 8 KiB）。
+// -----------------------------------------------------------------------
+const KSTACK_MAP_BITS: usize = 512 * 1024;
+const KSTACK_MAP_WORDS: usize = KSTACK_MAP_BITS / 64;
+static KSTACK_MAP: [core::sync::atomic::AtomicU64; KSTACK_MAP_WORDS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; KSTACK_MAP_WORDS];
+
+/// 标记一段内核栈帧（alloc 之后立刻调用）。
+pub fn kstack_mark(phys: u64, frames: usize) {
+    for i in 0..frames {
+        let f = (phys / PAGE_SIZE as u64) as usize + i;
+        if f < KSTACK_MAP_BITS {
+            KSTACK_MAP[f / 64].fetch_or(1u64 << (f % 64), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// 清除标记（属主释放前调用，之后 free_frames 才放行）。
+pub fn kstack_unmark(phys: u64, frames: usize) {
+    for i in 0..frames {
+        let f = (phys / PAGE_SIZE as u64) as usize + i;
+        if f < KSTACK_MAP_BITS {
+            KSTACK_MAP[f / 64].fetch_and(!(1u64 << (f % 64)), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn kstack_frame_marked(frame: usize) -> bool {
+    frame < KSTACK_MAP_BITS
+        && KSTACK_MAP[frame / 64].load(core::sync::atomic::Ordering::Relaxed) & (1u64 << (frame % 64)) != 0
+}
+
+/// 诊断：某物理页当前是否仍被 PMM 视为「已占用」。///
 /// 用于确认"栈被提前还回去"：坏帧所在的页如果已经是 FREE，说明这块内存
 /// 已经被还给了 PMM（随后被堆/页缓存复用），而不是被谁原地写坏。
 pub fn frame_in_use(phys: u64) -> bool {

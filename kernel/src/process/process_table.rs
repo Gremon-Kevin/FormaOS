@@ -43,6 +43,7 @@ pub fn retire_kstack(phys: u64) {
         return;
     }
     if phys != current_kstack_phys() {
+        crate::pmm::kstack_unmark(phys, KSTACK_FRAMES);
         crate::pmm::free_frames(phys, KSTACK_FRAMES);
         return;
     }
@@ -53,6 +54,7 @@ pub fn retire_kstack(phys: u64) {
     let old = KSTACK_GRAVEYARD[cpu].swap(phys, Ordering::AcqRel);
     if old != 0 && old != phys {
         // 上一轮退休的栈：那时本核已经切走过，可以放。
+        crate::pmm::kstack_unmark(old, KSTACK_FRAMES);
         crate::pmm::free_frames(old, KSTACK_FRAMES);
     }
 }
@@ -71,6 +73,7 @@ pub fn drain_kstack_graveyard() {
             .compare_exchange(old, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
+        crate::pmm::kstack_unmark(old, KSTACK_FRAMES);
         crate::pmm::free_frames(old, KSTACK_FRAMES);
     }
 }

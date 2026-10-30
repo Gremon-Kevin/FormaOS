@@ -433,6 +433,7 @@ pub extern "C" fn kernel_worker_return() -> ! {
 /// kernel context and the caller resumes on its original bootstrap stack.
 pub fn run_kernel_worker(entry: extern "C" fn() -> ()) -> Result<(), ()> {
     let phys = crate::pmm::alloc_frames(process::KSTACK_FRAMES).ok_or(())?;
+    crate::pmm::kstack_mark(phys, process::KSTACK_FRAMES);
     let top = crate::vmm::phys_win(phys) as u64 + process::KSTACK_FRAMES as u64 * 4096;
     unsafe {
         WORKER_STACK_PHYS = phys;
@@ -443,6 +444,7 @@ pub fn run_kernel_worker(entry: extern "C" fn() -> ()) -> Result<(), ()> {
         };
         *((top - 8) as *mut u64) = 0;
         sched_kernel_switch(&raw mut WORKER_BOOTSTRAP, &raw const WORKER_CONTEXT);
+        crate::pmm::kstack_unmark(WORKER_STACK_PHYS, process::KSTACK_FRAMES);
         crate::pmm::free_frames(WORKER_STACK_PHYS, process::KSTACK_FRAMES);
         WORKER_STACK_PHYS = 0;
     }
