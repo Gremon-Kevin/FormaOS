@@ -496,6 +496,11 @@ fn kstack_frame_marked(frame: usize) -> bool {
         && KSTACK_MAP[frame / 64].load(core::sync::atomic::Ordering::Relaxed) & (1u64 << (frame % 64)) != 0
 }
 
+/// 供页表页使用：该物理地址所在帧是否被标记为内核栈帧。
+pub fn kstack_frame_marked_in(phys: u64) -> bool {
+    kstack_frame_marked((phys / PAGE_SIZE as u64) as usize)
+}
+
 /// 诊断：某物理页当前是否仍被 PMM 视为「已占用」。///
 /// 用于确认"栈被提前还回去"：坏帧所在的页如果已经是 FREE，说明这块内存
 /// 已经被还给了 PMM（随后被堆/页缓存复用），而不是被谁原地写坏。

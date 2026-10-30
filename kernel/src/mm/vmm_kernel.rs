@@ -49,8 +49,21 @@ pub fn init() {
 
 unsafe fn table_ptr(phys: u64) -> *mut u64 {
     assert!(phys < 0x4000_0000, "page-table page outside bootstrap map");
+    // 诊断：页表页（唯一常规使用恒等指针的地方）如果同时被标记成内核栈帧，
+    // 说明同一物理帧被当成两种东西用——写 PTE 就会直接改栈内容（坏帧里出现
+    // PTE 形态的值正是这个指纹）。只报告、不改变行为。
+    if TABLE_ALIAS_GUARD && crate::pmm::kstack_frame_marked_in(phys) {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_hex_line("[PT] table page is a kstack frame phys=", phys);
+            crate::idt::serial_hex_line("[PT] cpu=", crate::percpu::cpu_id() as u64);
+        }
+    }
     phys as *mut u64
 }
+
+/// 调试开关：页表页与内核栈帧重叠检查。
+pub const TABLE_ALIAS_GUARD: bool = true;
 
 unsafe fn ensure_child(parent_phys: u64, index: usize) -> u64 {
     let parent = table_ptr(parent_phys);
