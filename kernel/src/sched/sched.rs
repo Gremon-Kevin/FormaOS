@@ -1003,6 +1003,9 @@ pub fn mark_sig_armed(pid: u32) {
 }
 
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
+    // 内核栈延迟释放：退休的栈要等本核确实离开它之后才还给 PMM
+    // （见 process_table::retire_kstack —— 提前释放会让堆把栈覆盖成数据）。
+    crate::process::drain_kstack_graveyard();
     let returns_to_user = frame_returns_to_user(cur_rsp);
     // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
     // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，

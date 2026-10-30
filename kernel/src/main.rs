@@ -81,6 +81,8 @@ mod pmm;
 mod smp;
 #[path = "arch/fpu.rs"]
 mod fpu;
+#[path = "arch/dbgwatch.rs"]
+mod dbgwatch;
 #[path = "core/blkcache.rs"]
 mod blkcache;
 #[path = "core/flight.rs"]

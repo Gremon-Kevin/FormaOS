@@ -699,7 +699,8 @@ fn reap_exited_threads(pid: u32) {
         }
     }
     for stack in retired.iter().copied() {
-        pmm::free_frames(stack, process::KSTACK_FRAMES);
+        // 其中可能包含本核当前栈（最后一个线程自己退出时），延迟释放。
+        process::retire_kstack(stack);
     }
 }
 

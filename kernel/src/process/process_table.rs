@@ -2,7 +2,7 @@
 use super::*;
 use crate::println;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // Global process table (purely in RAM)
 // -----------------------------------------------------------------------
@@ -10,6 +10,70 @@ use crate::sync::{SpinLock, SpinLockGuard};
 
 static PROCS: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
+
+// -----------------------------------------------------------------------
+// 内核栈延迟释放
+//
+// 现场（0005 §9.4 / §12.4）：`[IRET] BAD ... same=1 stack_phys=0x2365000`，
+// 帧里出现 `0x5959…` 这种重复图案 —— 正在使用的**内核栈物理帧**被
+// `free_frames` 还给 PMM，随后被堆/页缓存拿去写，`iretq` 于是弹出垃圾
+// CS/RIP。硬件写断点抓不到写入者：堆是通过 `phys_win` 的另一个虚拟别名
+// 写的，而调试寄存器只匹配线性地址。
+//
+// 规则：只有「不是本核当前栈」的内核栈才允许立刻释放；是本核当前栈就挂到
+// 本核坟场，等下一次调度（此刻已切到别的栈）再放。每核一个槽足够：退休
+// 频繁时旧槽内容必然是更早一轮的，可以直接放。
+// -----------------------------------------------------------------------
+static KSTACK_GRAVEYARD: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+/// 本核当前内核栈的物理基址（栈顶是高端直映射 VA）。
+fn current_kstack_phys() -> u64 {
+    let top = crate::gdt::kernel_stack();
+    let base = crate::vmm::PHYS_MAP_BASE;
+    if top < base {
+        return 0;
+    }
+    (top - base).saturating_sub((KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64)
+}
+
+/// 退休一块内核栈：不是当前栈就立刻释放，否则推迟到下一次调度。
+pub fn retire_kstack(phys: u64) {
+    if phys == 0 {
+        return;
+    }
+    if phys != current_kstack_phys() {
+        crate::pmm::free_frames(phys, KSTACK_FRAMES);
+        return;
+    }
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu >= crate::gdt::MAX_CPUS {
+        return; // 泄漏一块栈也好过踩正在用的栈
+    }
+    let old = KSTACK_GRAVEYARD[cpu].swap(phys, Ordering::AcqRel);
+    if old != 0 && old != phys {
+        // 上一轮退休的栈：那时本核已经切走过，可以放。
+        crate::pmm::free_frames(old, KSTACK_FRAMES);
+    }
+}
+
+/// 在调度点调用：把本核坟场里「已经不是当前栈」的那块释放掉。
+pub fn drain_kstack_graveyard() {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu >= crate::gdt::MAX_CPUS {
+        return;
+    }
+    let cur = current_kstack_phys();
+    let old = KSTACK_GRAVEYARD[cpu].load(Ordering::Acquire);
+    if old != 0
+        && old != cur
+        && KSTACK_GRAVEYARD[cpu]
+            .compare_exchange(old, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        crate::pmm::free_frames(old, KSTACK_FRAMES);
+    }
+}
 
 /// 全局「被跟踪（tracer≠0）进程」计数。ptrace_syscall_enter 在每个
 /// int 0x81（全部系统调用）都要查表——这是全系统最频繁的 PROCS 锁
@@ -241,7 +305,8 @@ pub fn reap(pid: u32) -> Result<i32, &'static str> {
     // base + KSTACK_FRAMES*4096, so the base is top - KSTACK_FRAMES*4096.
     for t in p.threads.iter() {
         if t.kernel_stack_phys != 0 {
-            crate::pmm::free_frames(t.kernel_stack_phys, KSTACK_FRAMES);
+            // 可能正是本核当前栈（退出路径就在它上面跑），必须延迟释放。
+            retire_kstack(t.kernel_stack_phys);
         }
     }
 
@@ -270,7 +335,8 @@ pub fn discard(pid: u32) -> Result<(), &'static str> {
     crate::ipc_shm::shm_release_process_mappings(pid);
     for t in p.threads.iter() {
         if t.kernel_stack_phys != 0 {
-            crate::pmm::free_frames(t.kernel_stack_phys, KSTACK_FRAMES);
+            // 可能正是本核当前栈（退出路径就在它上面跑），必须延迟释放。
+            retire_kstack(t.kernel_stack_phys);
         }
     }
     if p.tracer != 0 {

@@ -233,6 +233,8 @@ pub struct TrapFrame {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 硬件写断点：盯 PID 1 最外层 trap 帧的 rip/cs 槽（见 arch/dbgwatch.rs）。
+    crate::dbgwatch::enter(frame as u64, f.int_no, crate::sched::current_pid());
     // 栈水位哨兵：内核栈只有 128 KiB（KSTACK_FRAMES=32），实测深路径
     // （read → VFS → redoxfs）已用到 113 KiB。溢出不会 #PF——栈下方的物理
     // 帧在直接映射里照样可写——只会静默踩坏别人的内存，随后以随机 #GP/#PF
@@ -386,6 +388,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             }
         }
         3 | 1 => {
+            // 硬件写断点优先：命中我们布防的 trap 帧槽位时，先取证再按普通
+            // 中断返回（不能落进下面的 ptrace/gdbstub 路径，那会改写 rflags）。
+            if f.int_no == 1 && crate::dbgwatch::on_db(f.rip) {
+            } else {
             // 先检查是否是 ptrace 单步（trace_mode==3）
             let pid = crate::sched::current_pid();
             let is_ptrace_ss = {
@@ -449,12 +455,14 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     f.rflags |= 0x100;
                 }
             }
+            } // dbgwatch 分支的 else
         }
         _ => {}
     }
     crate::syscall::set_current_trapframe(frame as u64);
     crate::syscall::deliver_signals(frame);
     let next_rsp = crate::sched::pick_next(frame as u64);
+    crate::dbgwatch::leave();
     validate_outgoing_frame(next_rsp, frame as u64);
     next_rsp
 }
