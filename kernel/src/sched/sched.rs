@@ -698,6 +698,9 @@ fn tick_current_thread_bookkeeping(now: u64) {
 
 pub fn tick() {
     time::tick(); // advance wall clock
+    // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
+    // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
+    crate::syscall::watchdog_check(crate::percpu::cpu_id());
     crate::prof::tick(); // 临时:syscall/PF top 榜
     crate::prof::tick_begin(); // 临时:tick 分段计时
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
@@ -2044,6 +2047,8 @@ use crate::irqsave::{restore as irq_restore, save_cli as irq_save_cli};
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
 /// （time::tick 只跑在 IRQ0/BSP。）
 pub fn tick_ap() {
+    // 系统调用看门狗（同 tick()）：由其他核报告挂住的 syscall。
+    crate::syscall::watchdog_check(crate::percpu::cpu_id());
     // 存量修复:AP 本核当前线程簿记(优先级衰减/DEADLINE 预算),与 BSP
     // tick() 对齐——此前这些只在 BSP 跑,AP 线程绕过全部节流。
     tick_current_thread_bookkeeping(crate::time::ticks());

@@ -366,7 +366,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             if crate::syscall::ptrace_syscall_enter(frame) {
                 f.rax = (crate::syscall::EINTR as i64) as u64;
             } else {
+                crate::syscall::watch_enter(f.rax, f.rip);
                 let ret = crate::syscall::dispatch(f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp);
+                crate::syscall::watch_leave();
                 // rpc replay: svc_wait rewound rip-2 and yielded;
                 // write back the original syscall number so the
                 // userland replay (iret to rip-2) re-enters with the
@@ -382,7 +384,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             if crate::syscall::ptrace_syscall_enter(frame) {
                 f.rax = (crate::syscall::EINTR as i64) as u64;
             } else {
+                // 看门狗登记：本核正在内核里执行哪个 syscall（见 syscall.rs）。
+                crate::syscall::watch_enter(f.rax, f.rip);
                 let ret = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+                crate::syscall::watch_leave();
                 let rp = crate::syscall::take_replay_nr();
                 f.rax = if rp != 0 { rp } else { ret };
             }
@@ -461,6 +466,8 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     }
     crate::syscall::set_current_trapframe(frame as u64);
     crate::syscall::deliver_signals(frame);
+    // 交 CPU 之前清登记：阻塞型 syscall（block_and_restart 重放）不算挂住。
+    crate::syscall::watch_leave();
     let next_rsp = crate::sched::pick_next(frame as u64);
     crate::dbgwatch::leave();
     validate_outgoing_frame(next_rsp, frame as u64);

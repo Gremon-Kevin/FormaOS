@@ -754,6 +754,89 @@ use sys_time::{sys_clock_gettime, sys_clock_nanosleep, sys_nanosleep, sys_time_d
 // -----------------------------------------------------------------------
 // Main dispatcher
 // -----------------------------------------------------------------------
+// -----------------------------------------------------------------------
+// 系统调用看门狗
+//
+// 两个登录失败的形态（0005 §12.10）都表现为"某个系统调用永久挂住"：
+//   * sysmgr 的 `access("/State/.bootready")` / `nanosleep` 循环再不前进，
+//     连 60 s fail-open 告警都没打；
+//   * 提示符出现后按键无人消费（tty read 挂住）。
+// 挂住的核 IF=0，自己的定时器进不来，所以由**其它核**的 tick 检查并打印。
+//
+// 记录的是"当前正在内核里执行的 syscall"；走 block_and_restart 阻塞的
+// syscall 会在 pick_next 之前被清掉（它已经交出了 CPU，不算挂住），唤醒后
+// 重放时会重新登记。
+// -----------------------------------------------------------------------
+const WATCH_STUCK_TICKS: u64 = 300; // 3 s @100 Hz
+const WATCH_MAX_CPUS: usize = crate::gdt::MAX_CPUS;
+
+static W_NR: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+static W_PID: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+static W_RIP: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+static W_START: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+static W_REPORTED: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+
+#[inline]
+pub fn watch_enter(nr: u64, rip: u64) {
+    let c = crate::percpu::cpu_id() as usize;
+    if c >= WATCH_MAX_CPUS {
+        return;
+    }
+    W_PID[c].store(crate::sched::current_pid() as u64, core::sync::atomic::Ordering::Relaxed);
+    W_RIP[c].store(rip, core::sync::atomic::Ordering::Relaxed);
+    W_START[c].store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
+    W_NR[c].store(nr + 1, core::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn watch_leave() {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < WATCH_MAX_CPUS {
+        W_NR[c].store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 由定时器调用：检查其它核上是否有 syscall 超时未返回。
+pub fn watchdog_check(my_cpu: u32) {
+    let now = crate::time::ticks();
+    for c in 0..WATCH_MAX_CPUS {
+        if c as u32 == my_cpu {
+            continue;
+        }
+        if W_NR[c].load(core::sync::atomic::Ordering::Acquire) == 0 {
+            continue;
+        }
+        let start = W_START[c].load(core::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(start) < WATCH_STUCK_TICKS {
+            continue;
+        }
+        // 同一次调用只报一次（start 变了才会再报）。
+        if W_REPORTED[c].load(core::sync::atomic::Ordering::Relaxed) == start {
+            continue;
+        }
+        W_REPORTED[c].store(start, core::sync::atomic::Ordering::Relaxed);
+        crate::idt::serial_line("[SYSCALL] stuck (no return for >3s)");
+        crate::idt::serial_hex_line(
+            "[SYSCALL] cpu|nr=",
+            ((c as u64) << 32) | (W_NR[c].load(core::sync::atomic::Ordering::Relaxed) - 1),
+        );
+        crate::idt::serial_hex_line(
+            "[SYSCALL] pid=",
+            W_PID[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
+        crate::idt::serial_hex_line(
+            "[SYSCALL] user_rip=",
+            W_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
+        crate::idt::serial_hex_line("[SYSCALL] ticks_ago=", now.saturating_sub(start));
+    }
+}
+
 pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
     let t0 = crate::prof::syscall_enter(nr);
     let r = dispatch_inner(nr, a, b, c, d, e, f);
