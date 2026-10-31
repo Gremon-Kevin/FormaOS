@@ -344,6 +344,15 @@ pub fn pty_slave_refs(idx: usize) -> u32 {
     PTYS.lock().get(idx).map(|e| e.slave_refs).unwrap_or(0)
 }
 
+/// 诊断计数：按键经 pty 进/出的字节数，以及写失败次数。
+/// 登录卡死时用来判断是「根本没进 pty」还是「进了但没人读」。
+pub static PTY_BYTES_IN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PTY_BYTES_OUT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static PTY_WRITE_FAILS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 pub fn pty_read_master(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     let (used, pid) = {
         let g = PTYS.lock();
@@ -369,6 +378,14 @@ pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
         return Err(PtyError::BadIndex);
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
+    match &r {
+        Ok(n) => {
+            PTY_BYTES_IN.fetch_add(*n as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        Err(_) => {
+            PTY_WRITE_FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // pty 通配唤醒：端口 id 随槽位重开而变，按 id 精确唤醒会打空。
     ipc_port::wake_all_port_waiters();
     r
@@ -384,7 +401,11 @@ pub fn pty_read_slave(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     if !used {
         return Err(PtyError::BadIndex);
     }
-    ipc_port::port_stream_read(pid, buf).map_err(read_error)
+    let r = ipc_port::port_stream_read(pid, buf).map_err(read_error);
+    if let Ok(n) = &r {
+        PTY_BYTES_OUT.fetch_add(*n as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+    r
 }
 pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     let (used, pid) = {

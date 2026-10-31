@@ -561,6 +561,18 @@ pub fn dump_sched_once(now: u64) {
     // 表锁被占则本 tick 跳过、下个 tick 重试（不能因此丢快照）。
     let dumped = process::try_with_table(|procs| {
         crate::idt::serial_hex_line("[SCHED] snapshot ticks=", now);
+    // 登录链路诊断：pty 进/出的字节数与写失败次数。失败启动时看这两个数：
+    //   in==0            → 按键根本没进 pty（tty 服务/驱动侧）
+    //   in>0 且 out==0   → 进了但没人读（login 侧/唤醒丢失）
+    crate::idt::serial_hex_line(
+        "[PTY] bytes in|out=",
+        ((crate::pty::PTY_BYTES_IN.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
+            | (crate::pty::PTY_BYTES_OUT.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF),
+    );
+    crate::idt::serial_hex_line(
+        "[PTY] write_fails=",
+        crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
+    );
         for cpu in 0..(RUNQ_CPUS as u32).min(8) {
             let n = with_rq(cpu, |q| q.count) as u64;
             crate::idt::serial_hex_line("[SCHED] rq cpu|count=", ((cpu as u64) << 32) | n);
