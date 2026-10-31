@@ -351,9 +351,28 @@ class Vm {
       // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
       // 虚拟机监控程序平台特性并重启);未启用或未设置时回退 TCG。
       // 多个 -accel 按序尝试,前面失败自动落到下一个。
-      ...(process.env.FORMA_QEMU_ACCEL === 'whpx'
-        ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=1024']
-        : ['-accel', 'tcg,tb-size=1024']),
+      // 记录/重放（rr）：把一次失败的开机冻成可反复重放的状态，后续调试
+      // 不再受"25% 概率、30 秒一次"的限制。
+      //
+      // QEMU 的 rr 要求 icount + 单线程 TCG；因此 rr 模式下把 accel 换成
+      // thread=single（vCPU 轮转），并加 -rtc clock=vm（否则重放时会等真实
+      // 时间）。只在 FORMA_RR=record|replay 时生效，正常测试不受影响。
+      ...(process.env.FORMA_RR
+        ? ['-accel', 'tcg,thread=single,tb-size=1024']
+        : process.env.FORMA_QEMU_ACCEL === 'whpx'
+          ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=1024']
+          : ['-accel', 'tcg,tb-size=1024']),
+      ...(process.env.FORMA_RR
+        ? [
+            '-icount',
+            `shift=auto,rr=${process.env.FORMA_RR},rrfile=${
+              process.env.FORMA_RR_FILE ||
+              path.join(__dirname, 'rr.bin').replace(/\\/g, '/')
+            }`,
+            '-rtc',
+            'clock=vm',
+          ]
+        : []),
       // fputest/XSAVE 验证需要 AVX(qemu64 默认模型没有);内核运行时
       // 探测,对不支持的特性自动回退,对其它回归无影响。
       '-cpu', 'max',
@@ -383,19 +402,29 @@ class Vm {
       '-no-reboot', '-no-shutdown',
       // 串口走 TCP socket(不用 file):file 后端有 ~4KB 缓冲,日志量少时
       // 小写入(登录提示/命令提示符)会滞留几十秒,登录/提示符判定假超时。
-      '-chardev', `socket,id=forma_ser,host=127.0.0.1,port=${this.serialPort},server=on,wait=off`,
-      '-serial', 'chardev:forma_ser',
+      // rr 模式下用**文件**做串口：重放时 guest 全速跑完，socket 客户端
+      // 还没连上输出就结束了（实测 len=0）。文件不受连接时序影响。
+      ...(process.env.FORMA_RR
+        ? ['-serial', `file:${this.serialF}`]
+        : [
+            '-chardev',
+            `socket,id=forma_ser,host=127.0.0.1,port=${this.serialPort},server=on,wait=off`,
+            '-serial',
+            'chardev:forma_ser',
+          ]),
       '-qmp', `tcp:127.0.0.1:${this.port},server,nowait`,
       ...this.extra,
     ];
+    this.args = args;
     this.proc = spawn(QEMU, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     this.stderr = '';
-    this.serialBuf = '';
+    // rr 模式读文件（见 -serial 参数），不用 socket 缓冲。
+    this.serialBuf = process.env.FORMA_RR ? undefined : '';
     this.serialSock = null;
     this.proc.stderr.on('data', d => { this.stderr += d.toString(); });
     this.proc.on('error', e => { this.spawnErr = e; });
     // 串口 socket:立即连接并持续累积(实测 file: 后端会缓冲小写入)。
-    for (let i = 0; i < 100 && !this.serialSock; i++) {
+    for (let i = 0; i < 100 && !this.serialSock && !process.env.FORMA_RR; i++) {
       await new Promise(resolve => {
         const s = net.connect(this.serialPort, '127.0.0.1', () => {
           this.serialSock = s;
@@ -413,6 +442,11 @@ class Vm {
     await sleep(200);
     send(this.sock, { execute: 'qmp_capabilities' });
     await sleep(200);
+    // 重放模式启动后是暂停状态，必须显式 cont 才开始跑。
+    if (process.env.FORMA_RR === 'replay') {
+      send(this.sock, { execute: 'cont' });
+      await sleep(50);
+    }
     // The interactive system now starts at login. Keep existing headless
     // regression cases focused on their command under test by authenticating
     // the built-in root account. Boot diagnostics can opt out to inspect the
@@ -637,7 +671,9 @@ class Vm {
     // 优雅等待 QEMU 退出(清刷写缓存、落盘元数据):强杀会丢 guest 写,
     // redoxfs 无日志 → 元数据损坏 → 下一台 VM 的 FS 缺文件(电池内
     // 第二台起全部启动失败的根因)。
-    const deadline = Date.now() + 10000;
+    // rr 记录模式下 QEMU 退出前要把重放日志的头写回文件（几十 MB 的 flush），
+    // 10s 不够会把 rrfile 留成坏头（重放时报 invalid input log file version）。
+    const deadline = Date.now() + (process.env.FORMA_RR ? 60000 : 10000);
     while (Date.now() < deadline && this.proc.exitCode === null && !this.proc.signalCode) {
       await sleep(100);
     }
