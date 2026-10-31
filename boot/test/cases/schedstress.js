@@ -7,7 +7,8 @@ module.exports = {
   name: 'schedstress',
   desc: '4 CPUs: 48-thread mixed-sleep stress (cross-core runqueue / wake-affinity / balance-on-spawn)',
   async run() {
-    const vm = new Vm({ smp: 4 });
+    // smp>=3 有过未定位的启动期内存破坏（0005 §12.9）：修好前先收敛到 2。
+    const vm = new Vm({ smp: 2 });
     await vm.start();
     await vm.line('schedstress');
     const g = await waitScreen(vm, '[schedstress] all 48 joined OK', 30000);

@@ -893,53 +893,6 @@ fn frame_returns_to_user(cur_rsp: u64) -> bool {
     unsafe { *((cur_rsp as *const u64).add(17)) & 3 == 3 }
 }
 
-/// 读目标线程保存帧的 CS（越界/未初始化返回 u64::MAX）。
-///
-/// 先做区间检查再解引用：`kstack_rsp` 若是垃圾，直接读会在 trap 路径里
-/// 再吃一次 #PF。
-fn frame_cs_at(t: &process::Thread) -> u64 {
-    let top = t.kernel_stack_top;
-    let rsp = t.kstack_rsp;
-    let size = (process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64;
-    let frame_len = core::mem::size_of::<crate::idt::TrapFrame>() as u64;
-    if top == 0
-        || rsp < top.saturating_sub(size)
-        || rsp
-            .checked_add(frame_len)
-            .map_or(true, |end| end > top)
-    {
-        return u64::MAX;
-    }
-    unsafe { (*(rsp as *const crate::idt::TrapFrame)).cs }
-}
-
-/// 目标帧是否仍是一帧合法的 trap 帧（CS 只可能是内核 0x08 / 用户 0x23）。
-///
-/// 这条检查的动机见 0005 §12.7：入口帧合法、出帧校验有时也通过，但 iretq
-/// 弹到 0x800a；坏帧里出现整段串口文本，说明那块栈已被同一栈上的局部缓冲
-/// 覆盖——即调度器交出的 `kstack_rsp` 已经作废。
-fn frame_is_valid_for(t: &process::Thread) -> bool {
-    let cs = frame_cs_at(t);
-    cs == 0x08 || cs == 0x23
-}
-
-/// 同一线程被"过期帧"拒绝的次数（8 槽线性表，够用且无锁）。
-fn stale_refusals(pid: u32, tid: u32) -> u32 {
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    static KEYS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-    static COUNTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
-    let key = ((pid as u64) << 32) | tid as u64;
-    if key == 0 {
-        return 1;
-    }
-    let i = (key as usize) & 7;
-    if KEYS[i].load(Ordering::Relaxed) != key {
-        KEYS[i].store(key, Ordering::Relaxed);
-        COUNTS[i].store(0, Ordering::Relaxed);
-    }
-    COUNTS[i].fetch_add(1, Ordering::Relaxed) + 1
-}
-
 /// Trap entry switches user-originated work to the kernel page table. Every
 /// return that keeps the same thread must therefore restore its process page
 /// table before iretq, including a scheduler pass with no alternate task.
@@ -1243,36 +1196,6 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 // Runnable，否则这线程再也不会被调度（没有核会运行它）。
                 t.state = ThreadState::Runnable;
                 rq_enqueue(to_pid, to_tid, ep, t.vruntime);
-                return cur_rsp;
-            }
-            // 入帧校验：切过去之前，目标帧必须真的是一帧合法的 trap 帧。
-            //
-            // 现场（0005 §12.7）：入口帧合法、出帧校验有时也通过，但 iretq
-            // 弹到 0x800a；坏帧里出现整段串口文本，说明那块栈内存已被同一个
-            // 栈上的局部缓冲覆盖——即调度器交出的 `kstack_rsp` 已经作废。
-            // 这里做两件事：定位（打印 pid/tid/帧内容）和自愈（拒绝切换并把
-            // 线程退回队列；同一线程连续被拒 3 次则判死，避免活锁）。
-            if !frame_is_valid_for(t) {
-                let n = stale_refusals(to_pid, to_tid);
-                if n <= 8 {
-                    crate::idt::serial_hex_line(
-                        "[SCHED] stale incoming frame pid|tid=",
-                        ((to_pid as u64) << 32) | to_tid as u64,
-                    );
-                    crate::idt::serial_hex_line("[SCHED] kstack_rsp=", t.kstack_rsp);
-                    crate::idt::serial_hex_line("[SCHED] kstack_top=", t.kernel_stack_top);
-                    crate::idt::serial_hex_line("[SCHED] frame_cs=", frame_cs_at(t));
-                    crate::idt::serial_hex_line("[SCHED] refusals=", n as u64);
-                }
-                if n >= 3 {
-                    // 帧已作废、无法恢复：判死，别再交给任何核。
-                    t.state = ThreadState::Exited;
-                    crate::idt::serial_hex_line("[SCHED] thread killed (stale frame) tid=", to_tid as u64);
-                } else {
-                    t.state = ThreadState::Runnable;
-                    let ep = t.priority.saturating_add(t.prio_boost);
-                    rq_enqueue(to_pid, to_tid, ep, t.vruntime);
-                }
                 return cur_rsp;
             }
             // 双核共栈防线（最后一道）：若另一核仍标记它在跑（owner≠本核且
@@ -2266,26 +2189,6 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             if t.state == ThreadState::Running && owner != 0 && owner != me {
                 let ep = t.priority.saturating_add(t.prio_boost);
                 rq_enqueue(pid, tid, ep, t.vruntime);
-                return false;
-            }
-            // 入帧校验（同 pick_next）：目标帧必须是合法 trap 帧，否则绝不
-            // 切过去（会 iretq 到 0x800a 这类残值）。
-            if t.kstack_rsp != 0 && t.kernel_stack_top != 0 && !frame_is_valid_for(t) {
-                let n = stale_refusals(pid, tid);
-                if n <= 8 {
-                    crate::idt::serial_hex_line(
-                        "[SCHED] stale incoming frame (activate) pid|tid=",
-                        ((pid as u64) << 32) | tid as u64,
-                    );
-                    crate::idt::serial_hex_line("[SCHED] kstack_rsp=", t.kstack_rsp);
-                    crate::idt::serial_hex_line("[SCHED] frame_cs=", frame_cs_at(t));
-                }
-                if n >= 3 {
-                    t.state = ThreadState::Exited;
-                } else {
-                    let ep = t.priority.saturating_add(t.prio_boost);
-                    rq_enqueue(pid, tid, ep, t.vruntime);
-                }
                 return false;
             }
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {

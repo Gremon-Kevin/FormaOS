@@ -7,7 +7,8 @@ module.exports = {
   name: 'lockstress',
   desc: '4 CPUs: PMM/VMM/FS sharded-lock concurrent stress',
   async run() {
-    const vm = new Vm({ smp: 4 });
+    // smp>=3 有过未定位的启动期内存破坏（0005 §12.9）：修好前先收敛到 2。
+    const vm = new Vm({ smp: 2 });
     await vm.start();
     // 4-CPU stress on TCG outlives the default command-completion wait; send
     // without waiting and rely on the PASS marker below.

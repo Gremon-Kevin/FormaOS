@@ -459,16 +459,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         }
         _ => {}
     }
-    // 只在**从用户态进来**的帧上更新 current_trapframe。
-    //
-    // 嵌套的内核态 trap（定时器 IRQ、#PF、#DB、#BP…）一旦把指针挪到自己的
-    // 帧上，返回后那个帧就作废了；随后同一笔 syscall 里的 sys_exec /
-    // sys_rtld_enter / rt_sigreturn / block_and_restart 会通过这个指针改写
-    // 一块**已被更深调用复用**的栈区——表现为 iretq 弹出 0x800a / 0x297
-    // 这类残值，且入口帧、出帧校验都可能显示"正常"。
-    if f.cs & 3 == 3 {
-        crate::syscall::set_current_trapframe(frame as u64);
-    }
+    crate::syscall::set_current_trapframe(frame as u64);
     crate::syscall::deliver_signals(frame);
     let next_rsp = crate::sched::pick_next(frame as u64);
     crate::dbgwatch::leave();

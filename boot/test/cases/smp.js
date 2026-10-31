@@ -7,6 +7,9 @@ module.exports = {
   name: 'smp',
   desc: '4 CPUs: AP startup and BSP shell readiness',
   async run() {
+    // 这条用例专门验证 4 核（断言 CPU1/2/3 上线并跑本地定时器）。smp>=3
+    // 的启动期残余内存破坏（0005 §12.9）未修好前，它会是已知失败的用例——
+    // 刻意保留，避免把缺陷藏起来。
     const vm = new Vm({ smp: 4 });
     await vm.start();
     await waitPrompt(vm, 10000);

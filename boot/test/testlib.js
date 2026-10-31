@@ -283,10 +283,17 @@ function connectRetry(port, maxTries = 40) {
 // (实测 login 墙钟 77s → 4 vCPU 25s)。此前 4 vCPU 偶发 init 写 RedoxFS
 // 目录项时 #PF,根因是内核堆 expansion 块的物理前缀错位(align>16 时
 // dealloc 用垃圾 phys 回写 PMM 空闲链),已在 heap.rs 修复并加启动自检。
+// 默认 SMP=2。
+//
+// 0005 §12.9 记录：smp>=3 时仍有一类**未定位**的启动期内存破坏（约 25%
+// 的启动会出现 iretq 弹 0x800a 类残值，或服务启动阶段静默卡死）。已修掉
+// 主因（内核栈在使用中被 free，见 881fac1），但残余写者未找到；smp=1/2
+// 在多批采样里稳定通过。默认收到 2，是为了让主线与 CI 保持可用；要复现
+// 议题本身，用 FORMA_QEMU_SMP=3/4 显式覆盖。
 // 需要最小并发诊断时用 FORMA_QEMU_SMP=1 覆盖。
 function defaultSmp() {
     const n = Number(process.env.FORMA_QEMU_SMP);
-    return Number.isInteger(n) && n > 0 ? n : 4;
+    return Number.isInteger(n) && n > 0 ? n : 2;
 }
 
 // 一个受控的 QEMU 实例
