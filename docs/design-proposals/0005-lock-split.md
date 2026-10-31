@@ -446,6 +446,14 @@ smp>=3 时，约 1/4 的启动会出现：
 
 1. **影子内存式检查**：每帧记属主类型，把 `memcpy/memset/PTE 写/堆分配`
    等少数入口统一包装成带检查版本。注意它抓不到"任意一条普通 store"。
-2. **QEMU record/replay**（`-record`/`-replay`）：把失败那次开机冻成可反复
-   重放的状态，才能做指令级回溯；当前每次 30 s、25% 成功率无法稳定复现。
+2. **QEMU record/replay**（已落地：提交 `e883d6b` + `boot/test/_rr_raw.js`）：
+   - 记录：`node boot/test/_rr_raw.js record`（`-icount shift=auto,rr=record` +
+     `tcg,thread=single` + `-rtc clock=vm`；由独立 QMP 客户端 `quit` 并等进程
+     真正退出——**rrfile 的头在 shutdown 时回写**，用 kill 收尾会得到全 0 头，
+     重放直接 `invalid input log file version`）；
+   - 重放：`node boot/test/_rr_raw.js replay`（QEMU 起始暂停，QMP 连上后发
+     `cont`）；实测**两次重放的串口字节完全一致**，确定性已验证；
+   - 限制：① 重放比记录慢约 6 倍（单线程 TCG + 校验）；② `-serial file:` 在
+     日志末尾会让 QEMU 报 `Missing character write event` 并中止重放——抓崩溃
+     用 `-serial null`（20 s ≈ 63 MB），再在重放侧挂 gdbstub（`-s`）看状态。
 3. 窄窗口只读 + 噪音过滤（见上），先验证 12/12 是否仍是合法写。
