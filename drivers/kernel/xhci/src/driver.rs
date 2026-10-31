@@ -835,12 +835,17 @@ fn hid_waiter_wake() {
     }
 }
 
+/// 诊断：HID 报表进环次数 / 因环满被丢弃次数（键盘输入链路第一段）。
+pub static HID_PUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static HID_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn hid_ring_push(kind: u8, data: &[u8]) {
     let tail = HID_RING.tail.load(AtomicOrdering::Relaxed) as usize;
     let head = HID_RING.head.load(AtomicOrdering::Acquire) as usize;
     let next = (tail + 1) % HID_RING_CAP;
     // 满：丢最旧（推进消费者头），保证"最新按键一定进环"。
     if next == head {
+        HID_DROPPED.fetch_add(1, AtomicOrdering::Relaxed);
         HID_RING
             .head
             .store(((head + 1) % HID_RING_CAP) as u32, AtomicOrdering::Release);
@@ -859,6 +864,7 @@ fn hid_ring_push(kind: u8, data: &[u8]) {
             },
         );
     }
+    HID_PUSHED.fetch_add(1, AtomicOrdering::Relaxed);
     HID_RING
         .tail
         .store(next as u32, AtomicOrdering::Release);
@@ -2033,6 +2039,16 @@ pub fn handle_interrupt() {
 pub fn tick() {
     if XHCI_READY.load(Ordering::Acquire) == 0 {
         return;
+    }
+    // 诊断：键盘输入链路第一段 —— HID 报表有没有进内核环。前 60 s 每 3 s 打一遍，
+    // 登录卡死时可直接判断按键是否到达内核。
+    {
+        static T: AtomicU64 = AtomicU64::new(0);
+        let n = T.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 300 == 0 && n <= 6000 {
+            ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
+            ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
+        }
     }
     // 端口扫描节流:500ms 一轮(热插拔延迟无感)。每 10ms 读全部 PORTSC
     // 是纯 MMIO 退出开销(TCG/真机都贵),挂载盘不许拖累系统节奏。

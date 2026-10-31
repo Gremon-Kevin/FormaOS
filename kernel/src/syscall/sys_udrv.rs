@@ -68,7 +68,11 @@ pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
 // SYS_UDRV_INPUT_INJECT(kind, ptr, len) -> i32
 // -----------------------------------------------------------------------
 
+/// 诊断：INPUT_INJECT 注入次数（键盘/鼠标输入链路在**内核侧**的唯一入口）。
+pub static INJECT_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
+    INJECT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if root_guard() != 0 {
         return EPERM;
     }

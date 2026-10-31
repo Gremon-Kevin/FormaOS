@@ -835,6 +835,37 @@ pub fn watchdog_check(my_cpu: u32) {
         );
         crate::idt::serial_hex_line("[SYSCALL] ticks_ago=", now.saturating_sub(start));
     }
+    // CPU 静默检测：某核超过 3 s 没进定时器 → 打印它最后一条 trap。
+    // 这正是登录/启动卡死的形态：BSP 的 tick 停了，AP 还活着。
+    static SILENT_REPORTED: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+    for c in 0..WATCH_MAX_CPUS {
+        if c as u32 == my_cpu {
+            continue;
+        }
+        let lt = crate::sched::LAST_TICK[c].load(core::sync::atomic::Ordering::Relaxed);
+        if lt == 0 {
+            continue; // 该核还没上线/还没进过一次 tick
+        }
+        if now.saturating_sub(lt) < WATCH_STUCK_TICKS {
+            continue;
+        }
+        if SILENT_REPORTED[c].load(core::sync::atomic::Ordering::Relaxed) == lt {
+            continue;
+        }
+        SILENT_REPORTED[c].store(lt, core::sync::atomic::Ordering::Relaxed);
+        crate::idt::serial_line("[TICK] cpu silent (no timer for >3s)");
+        crate::idt::serial_hex_line("[TICK] cpu=", c as u64);
+        crate::idt::serial_hex_line("[TICK] ticks_ago=", now.saturating_sub(lt));
+        crate::idt::serial_hex_line(
+            "[TICK] last_int=",
+            crate::idt::LAST_TRAP_INT[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
+        crate::idt::serial_hex_line(
+            "[TICK] last_rip=",
+            crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
+    }
 }
 
 pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {

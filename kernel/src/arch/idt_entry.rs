@@ -230,9 +230,24 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
+/// 每核最后一条 trap 的 (int_no, 被中断的 RIP)——用于某核"不再进定时器"时看它停在哪。
+pub static LAST_TRAP_INT: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+pub static LAST_TRAP_RIP: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 记录本核最后一条 trap（向量 + 被中断的 RIP）：某核"不再进定时器"时，
+    // 由别的核把它停在哪里打出来（见 syscall::watchdog_check）。
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        if c < crate::gdt::MAX_CPUS {
+            LAST_TRAP_INT[c].store(f.int_no, core::sync::atomic::Ordering::Relaxed);
+            LAST_TRAP_RIP[c].store(f.rip, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // 硬件写断点：盯 PID 1 最外层 trap 帧的 rip/cs 槽（见 arch/dbgwatch.rs）。
     crate::dbgwatch::enter(frame as u64, f.int_no, crate::sched::current_pid());
     // 栈水位哨兵：内核栈只有 128 KiB（KSTACK_FRAMES=32），实测深路径

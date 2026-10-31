@@ -44,7 +44,13 @@ fn emit_bytes(frame: u64, data: &[u8]) {
 }
 
 /// IRQ 上下文:消费一个原始 scancode,内核解码后写 kbdout 环。
+/// 诊断：内核侧收到的扫描码数 / 解出的字节数（PS/2 IRQ1 与 usb-kbd 都汇到
+/// 这里再进 kbdout 环）。
+pub static FEED_SCANCODES: AtomicU64 = AtomicU64::new(0);
+pub static FEED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub fn feed(sc: u8) {
+    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
     let frame = KBD_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return;
@@ -107,6 +113,7 @@ pub fn feed(sc: u8) {
         KeyEvent::Unknown => {}
     }
     if n > 0 {
+        FEED_BYTES.fetch_add(n as u64, Ordering::Relaxed);
         emit_bytes(frame, &out[..n]);
         // 控制台输入到了:kbdout 是共享环(无 poll 语义),必须显式叫醒
         // 正在做有界超时 poll 的消费者(tty),否则它要等满 poll 超时才

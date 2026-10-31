@@ -573,6 +573,7 @@ pub fn dump_sched_once(now: u64) {
         "[PTY] write_fails=",
         crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
     );
+
         for cpu in 0..(RUNQ_CPUS as u32).min(8) {
             let n = with_rq(cpu, |q| q.count) as u64;
             crate::idt::serial_hex_line("[SCHED] rq cpu|count=", ((cpu as u64) << 32) | n);
@@ -696,11 +697,45 @@ fn tick_current_thread_bookkeeping(now: u64) {
     }
 }
 
+/// 每 3 s 打一行输入链路计数（按键在 ~13 s 后才发生，快照的 1/3/6 s 采样
+/// 看不到）。失败启动时看这几个数停在哪一段：内核扫描码/解出字节/
+/// INPUT_INJECT/pty 进/pty 出。
+fn diag_input_tick() {
+    use core::sync::atomic::Ordering;
+    static T: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let n = T.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 300 != 0 {
+        return;
+    }
+    crate::idt::serial_hex_line(
+        "[IN] scan|byte=",
+        ((crate::driver::kbdout::FEED_SCANCODES.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
+            | (crate::driver::kbdout::FEED_BYTES.load(Ordering::Relaxed) & 0xFFFF_FFFF),
+    );
+    crate::idt::serial_hex_line(
+        "[IN] inject=",
+        crate::syscall::sys_udrv::INJECT_COUNT.load(Ordering::Relaxed),
+    );
+    crate::idt::serial_hex_line(
+        "[IN] pty in|out=",
+        ((crate::pty::PTY_BYTES_IN.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
+            | (crate::pty::PTY_BYTES_OUT.load(Ordering::Relaxed) & 0xFFFF_FFFF),
+    );
+}
+
+/// Per-CPU heartbeat: tick counter at the last timer tick (detects a CPU that
+/// stopped taking timer interrupts entirely).
+pub static LAST_TICK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
 pub fn tick() {
     time::tick(); // advance wall clock
+    LAST_TICK[crate::percpu::cpu_id() as usize]
+        .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
+    diag_input_tick();
     crate::prof::tick(); // 临时:syscall/PF top 榜
     crate::prof::tick_begin(); // 临时:tick 分段计时
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
@@ -2047,6 +2082,8 @@ use crate::irqsave::{restore as irq_restore, save_cli as irq_save_cli};
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
 /// （time::tick 只跑在 IRQ0/BSP。）
 pub fn tick_ap() {
+    LAST_TICK[crate::percpu::cpu_id() as usize]
+        .store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
     // 系统调用看门狗（同 tick()）：由其他核报告挂住的 syscall。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
     // 存量修复:AP 本核当前线程簿记(优先级衰减/DEADLINE 预算),与 BSP
