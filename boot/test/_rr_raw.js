@@ -23,7 +23,7 @@ const disk = path.join(ROOT, 'disk.img').replace(/\\/g, '/');
 const args = [
     '-machine', 'q35',
     '-accel', 'tcg,thread=single,tb-size=1024',
-    '-cpu', 'max', '-m', '256M', '-smp', '1',
+    '-cpu', 'max', '-m', '256M', '-smp', String(Number(process.env.FORMA_QEMU_SMP || 1)),
     '-drive', `if=pflash,format=raw,readonly=on,file=${ovmf}`,
     '-device', 'ich9-ahci,id=ahci',
     '-drive', `id=root,file=${disk},format=raw,if=none`,
@@ -68,13 +68,24 @@ function send(sock, obj) {
     for (let i = 0; i < 60 && !sock; i++) {
         try { sock = await connect(); } catch { await sleep(250); }
     }
-    if (!sock) { console.log('no qmp'); try { proc.kill(); } catch {} return; }
+    if (!sock) { console.log('no qmp; stderr=' + stderr.trim().slice(-600)); try { proc.kill(); } catch {} return; }
     send(sock, { execute: 'qmp_capabilities' });
     await sleep(300);
     if (mode === 'replay') {
         send(sock, { execute: 'cont' });   // 重放启动是暂停态
     }
-    await sleep(Number(process.env.FORMA_RR_WAIT || 25000));
+    // 边等边看串口：出现崩溃标记就立刻收尾（日志正好停在崩溃点）。
+    const budget = Number(process.env.FORMA_RR_WAIT || 25000);
+    const until = Date.now() + budget;
+    let crashed = false;
+    while (Date.now() < until) {
+        await sleep(500);
+        try {
+            const s = fs.readFileSync(serial, 'latin1');
+            if (s.includes('KERNEL EXCEPTION') || s.includes('[IRET] BAD')) { crashed = true; break; }
+            if (s.includes('FormaOS login:')) break;
+        } catch {}
+    }
 
     const serialLen = fs.existsSync(serial) ? fs.statSync(serial).size : 0;
     send(sock, { execute: 'quit' });

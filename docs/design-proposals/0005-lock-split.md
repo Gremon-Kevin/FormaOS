@@ -456,4 +456,7 @@ smp>=3 时，约 1/4 的启动会出现：
    - 限制：① 重放比记录慢约 6 倍（单线程 TCG + 校验）；② `-serial file:` 在
      日志末尾会让 QEMU 报 `Missing character write event` 并中止重放——抓崩溃
      用 `-serial null`（20 s ≈ 63 MB），再在重放侧挂 gdbstub（`-s`）看状态。
+   - **致命限制（实测）**：`qemu-system-x86_64: Record/replay is not supported
+     with multiple CPUs` —— QEMU 的 rr 只支持单 vCPU，而本缺陷只在 smp>=3 复现。
+     **所以 rr 无法用于这个缺陷**，这条路到此为止。
 3. 窄窗口只读 + 噪音过滤（见上），先验证 12/12 是否仍是合法写。
