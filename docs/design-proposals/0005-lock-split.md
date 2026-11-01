@@ -651,3 +651,39 @@ RIP 相同标 `SAME`（真停住）；静止在 `hlt` 的核必然 SAME，避免
 2. **未枚举**：查 `enumerate_port` 在失败启动里停在哪一步（现在有
    `[XHCI] ep0 retry` 日志，可加 `[XHCI] enum port/step=`）。
 3. 端点停滞若仍出现，把看门狗日志（`hid ep revived`）与 `deq` 对齐看。
+
+### 12.11.8 决定性现场：`no-prompt` 是 **PROCS 自旋死锁**（两核同一 RIP）
+
+把 QMP 的 RIP 做符号化之后（§12.11.7），`no-prompt` 类失败的第一个现场就
+直接指到了锁：
+
+```
+cpu0 rip=0x0c4d3196  <SpinLock<Vec<Process>>>::lock+0xb6  SAME
+cpu1 rip=0x0c4d3196  <SpinLock<Vec<Process>>>::lock+0xb6  SAME
+```
+
+反汇编该地址确认就是退避循环里的 `pause`（`0x4a196: f3 90`），**两个核都在
+自旋抢 `PROCS`**，且 1 秒后仍是同一地址。串口最后输出停在：
+
+```
+[sysmgr] all services forked t= 10435ms
+[dynlinker] namespace: UNTRUSTED   (×2)
+```
+
+即 fork 完 login（pid 6）之后立刻死锁 —— 正是 §12.2/§5 里推迟的 `PROCS`
+热点路径。
+
+两个核都停在"抢锁失败后的退避"上，说明：持有者要么**在同一核上递归获取**
+（自死锁），要么持锁去做另一件事而卡在那里。`[LOCK] slow` 探针这次**没有
+输出**（同一构建里探针代码确实存在，反汇编可见 `REPORTS` 的 xadd），这条
+本身也是待查项：可能死锁发生在探针的串口路径之前，或两核都在
+`lock+0xb6` 但 `%ebx` 计数被重置。下一步应当直接在 `report_slow` 里加一个
+"进入即写单字节"的无条件标记来验证探针是否执行。
+
+这条发现把 `no-prompt` 从"不明停摆"变成了**可复现的锁问题**，而且正好落在
+0005 的范畴内：`PROCS` 的持有者必须不跨阻塞点、不递归获取。建议下一步：
+
+1. 在 `table_locked()` 的持有期间加"递归获取检测"（每 CPU 记录当前持有的
+   锁地址，重入即 panic 打印调用点），直接抓自死锁；
+2. 若确认是"持锁做 I/O/分配"，把该操作移出临界区（与 §12.2 同一原则）；
+3. 补一条 boot 期单测：fork/exec 并发下 PROCS 不出现 >1s 的持有。
