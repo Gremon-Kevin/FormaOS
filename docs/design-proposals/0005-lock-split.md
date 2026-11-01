@@ -617,3 +617,37 @@ EP0 `cc=6` 重试（3 次失败 + 1 次超时）的事件数吻合，怀疑重�
   syscall 上（`[SYSCALL] stuck` 现在为 0，说明不在 dispatch 内）。
 - `no-prompt`：仍然缺一个"必醒见证者"，目标是把停摆那一刻的 RIP 落到
   符号（QMP 可读，但需要符号表映射）。
+
+### 12.11.7 符号化取证 + HID 停滞看门狗 + 三条失败路径（2026-11-01 收尾）
+
+**符号化**（`boot/test/sym.js`，提交 `24573ac`）：内核 ELF 链接基址为 0
+（`kernel/linker.ld`），运行时由引导器搬到物理 base（串口
+`Kernel loaded: entry=..., physical=0x...`）。运行时 RIP − base 即符号地址，
+`llvm-nm -C` 建表并缓存。失败时 `_loginstudy.js` 连采两次寄存器（间隔 1 s），
+RIP 相同标 `SAME`（真停住）；静止在 `hlt` 的核必然 SAME，避免把"单次采样
+恰好落在某个函数里"误读成卡死。
+
+**用这个工具，`after-user` 的定性彻底确定**：两核 RIP 相同、`SAME`、`HLT=1`
+—— 内核健康，只是在等不来的输入。
+
+**三条互不相同的失败路径**（20 次采样，17 通过）：
+
+| 路径 | 现场 |
+|---|---|
+| HID 端点停滞 | 端点已武装、门铃在踢，硬件零事件；`pushed` 停在启动时的 0–2 |
+| xHCI 未枚举 | `first HID report` 无、`HID_DEVS` 空，看门狗无对象可复位 |
+| 内核崩溃 | `[#PF] kernel-mode fault in user syscall` → `#UD` → `#GP` → `crash_dump`；该启动里 `[XR] deq=0x4566a20`（环长 64）说明控制器结构体被写坏 —— **A 类内存破坏在 smp=2 的现场** |
+
+**看门狗**（提交 `af9e2cd`）：`hid_report_pop` 里若 >15 s 上电且连续 5 s
+无任何报表，对 HID 端点做 Reset Endpoint + Set TR Deq + 重贴常驻 TRB，
+限速 5 s/次。只覆盖第一条路径；成功率相对早前（约 70–75%）小幅改善，
+但样本不足以断言因果。
+
+下一步优先级（按现场强度）：
+
+1. **`[XR] deq=0x4566a20` 这条**最有价值：控制器结构体被写坏，和 A 类
+   （ireteq 坏帧）可能是同一个写者。做法：给 `XhciController` 前后加
+   canary，崩溃时打印 canary 与 `[XR] deq` 历史，定位首次越界时刻。
+2. **未枚举**：查 `enumerate_port` 在失败启动里停在哪一步（现在有
+   `[XHCI] ep0 retry` 日志，可加 `[XHCI] enum port/step=`）。
+3. 端点停滞若仍出现，把看门狗日志（`hid ep revived`）与 `deq` 对齐看。
