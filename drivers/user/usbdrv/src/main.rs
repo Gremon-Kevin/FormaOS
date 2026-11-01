@@ -181,10 +181,15 @@ fn hid_pump() -> u32 {
     let mut kind: u32 = 0;
     let mut buf = [0u8; 8];
     let mut n = 0u32;
+    let mut first = true;
     loop {
         let got = unsafe { kapi::hid_read(&mut kind, buf.as_mut_ptr()) };
         if got != 1 {
             return n;
+        }
+        if first {
+            first = false;
+            klog("[usbdrv] first HID report\n");
         }
         n += 1;
         match kind {

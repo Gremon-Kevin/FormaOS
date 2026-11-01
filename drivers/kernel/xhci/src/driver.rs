@@ -896,6 +896,8 @@ fn hid_waiter_wake() {
 /// 诊断：HID 报表进环次数 / 因环满被丢弃次数（键盘输入链路第一段）。
 pub static HID_PUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static HID_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 诊断：SYS_UDRV_HID_READ 被调用次数（对照 push，判断弹出是否另有来源）。
+pub static HID_POPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn hid_ring_push(kind: u8, data: &[u8]) {
     let tail = HID_RING.tail.load(AtomicOrdering::Relaxed) as usize;
@@ -983,6 +985,7 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
         data: [0u8; 8],
     };
     if hid_ring_pop(&mut rep) {
+        HID_POPS.fetch_add(1, AtomicOrdering::Relaxed);
         *kind_out = rep.kind as u32;
         *buf = rep.data;
         unsafe {
@@ -1003,7 +1006,7 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                 // 只在"系统已经跑起来（≥45s，启动/登录期不算）+ 空闲 ≥3s"
                 // 时取证，避免配额被启动期的正常空闲吃掉。
                 if HID_DIAG
-                    && now.saturating_sub(HID_FIRST_NS) > 45_000_000_000
+                    && now.saturating_sub(HID_FIRST_NS) > 8_000_000_000
                     && now.saturating_sub(HID_LAST_OK_NS) > 3_000_000_000
                     && HID_DIAG_N < 8
                 {
@@ -1024,6 +1027,13 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                             }
                             let iman = read32(runtime_base(c).add(0x20), 0) as u64;
                             ksupport::idt::serial_hex_line("[XR] iman=", iman);
+                            // USBSTS:bit3=HSE(事件环满)、bit2=EINT、bit12=HCE。
+                            // HSE 置位意味着"硬件认为环满了"→ 之后所有事件都
+                            // 不再写入 → HID 整次启动无声。
+                            let usbsts = read32(c.base, 0x04) as u64;
+                            ksupport::idt::serial_hex_line("[XR] usbsts=", usbsts);
+                            let cmd = read32(c.base, 0x00) as u64;
+                            ksupport::idt::serial_hex_line("[XR] usbcmd=", cmd);
                             // 事件游标处的 TRB（判断是"空环"还是"错位"）
                             let cur = (c.evt_ring as *mut u32).add(c.evt_dequeue * 4).cast::<u8>();
                             ksupport::idt::serial_hex_line("[XR] curd3=", read32(cur, 12) as u64);
@@ -1045,6 +1055,11 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                                     ksupport::idt::serial_hex_line("[XH] cyc=", cyc as u64);
                                     let tp = base.add(tail * TRB_SIZE);
                                     ksupport::idt::serial_hex_line("[XH] taild3=", read32(tp, 12) as u64);
+                                    // 已武装的那一笔 TRB（tail-1）：d3 含 type/IOC/cycle，
+                                    // 与环的 cyc 不一致就是"TRB 没被硬件认"。
+                                    let armed = (tail + RING_TRBS - 1) % RING_TRBS;
+                                    let ap = base.add(armed * TRB_SIZE);
+                                    ksupport::idt::serial_hex_line("[XH] armd3=", read32(ap, 12) as u64);
                                     let lp = base.add((RING_TRBS - 1) * TRB_SIZE);
                                     ksupport::idt::serial_hex_line("[XH] linkd3=", read32(lp, 12) as u64);
                                 }
@@ -2106,6 +2121,7 @@ pub fn tick() {
         if n % 300 == 0 && n <= 6000 {
             ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
+            ksupport::idt::serial_hex_line("[HID] pops=", HID_POPS.load(Ordering::Relaxed));
             // 已登记的 HID 端点表：区分"没枚举出设备"和"设备在但不来报表"。
             let (ndev, npark, slot, ep) = {
                 let reg = HID_DEVS.lock();
