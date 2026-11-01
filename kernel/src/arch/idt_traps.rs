@@ -158,6 +158,23 @@ pub fn serial_line(message: &str) {
     });
 }
 
+/// 无锁串口行：直接逐字节写 UART，不碰 `SERIAL_LOCK`。
+///
+/// 专用场景是"自旋等锁"探针：如果它去抢串口锁，而串口锁正是被冻结的那把，
+/// 探针自己就会死在那——那样就永远看不到现场。最坏情况只是和别的输出交错，
+/// 不会卡住。
+pub fn serial_raw_hex_line(label: &str, value: u64) {
+    unsafe {
+        serial_init();
+        for &b in label.as_bytes() {
+            serial_byte(b);
+        }
+        serial_hex(value);
+        serial_byte(b'\r');
+        serial_byte(b'\n');
+    }
+}
+
 pub fn klog_line(message: &str) {
 // 早期 trap 入口：dmesg ring + klog pending 初始化，PIT tick 归零。
     crate::klog::log_line(message);

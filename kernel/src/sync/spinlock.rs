@@ -1,9 +1,20 @@
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// 慢获取阈值：自旋这么多次还没拿到，就报一次现场。
+///
+/// 每轮至少一次 `spin_loop`（退避后可达 64 次），1<<17 轮量级是几十毫秒——
+/// 正常的锁持有是微秒级，能到这儿说明**对方卡住了或者自己死等**。
+const SLOW_SPINS: u32 = 1 << 17;
 
 pub struct SpinLock<T> {
     locked: AtomicBool,
+    /// 诊断：持锁 CPU 的 id + 1（0 = 没人持有）。
+    ///
+    /// 只用于"谁卡住了"的现场取证，不参与互斥语义；因此用 Relaxed 存取，
+    /// 不影响正确性，最坏只是读到过期的持有者。
+    owner: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -19,6 +30,7 @@ impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
+            owner: AtomicU32::new(0),
             data: UnsafeCell::new(value),
         }
     }
@@ -38,6 +50,8 @@ impl<T> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
+            self.owner
+                .store(crate::percpu::cpu_id() + 1, Ordering::Relaxed);
             Some(SpinLockGuard { lock: self, saved_flags })
         } else {
             // 恢复进入时的中断状态,而不是无条件 sti。try_lock 的调用方
@@ -65,6 +79,7 @@ impl<T> SpinLock<T> {
             );
         }
         let mut backoff = 1u32;
+        let mut spins: u32 = 0;
         while self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -74,10 +89,51 @@ impl<T> SpinLock<T> {
                 core::hint::spin_loop();
             }
             backoff = backoff.saturating_mul(2).min(64);
+            // 只报一次：卡住之后每次循环都打印会把串口刷爆，也没新信息。
+            if spins < SLOW_SPINS {
+                spins += 1;
+                if spins == SLOW_SPINS {
+                    self.report_slow();
+                }
+            }
         }
+        self.owner
+            .store(crate::percpu::cpu_id() + 1, Ordering::Relaxed);
         SpinLockGuard {
             lock: self,
             saved_flags,
+        }
+    }
+
+    /// 等锁超过阈值时的现场取证（无锁输出，绝不会再被串口锁兜住）。
+    fn report_slow(&self) {
+        static REPORTS: AtomicU32 = AtomicU32::new(0);
+        // 全局限流：一次卡死通常有多把锁排队，前几条足够定位。
+        if REPORTS.fetch_add(1, Ordering::Relaxed) >= 12 {
+            return;
+        }
+        let me = crate::percpu::cpu_id();
+        let owner = self.owner.load(Ordering::Relaxed);
+        let owner_cpu = owner.wrapping_sub(1) as usize;
+        crate::idt::serial_raw_hex_line(
+            "[LOCK] slow addr=",
+            self as *const Self as u64,
+        );
+        crate::idt::serial_raw_hex_line("[LOCK] waiter_cpu=", me as u64);
+        crate::idt::serial_raw_hex_line("[LOCK] owner_cpu=", owner_cpu as u64);
+        if owner != 0 && owner_cpu < crate::gdt::MAX_CPUS {
+            crate::idt::serial_raw_hex_line(
+                "[LOCK] owner_epi=",
+                crate::idt::EPI_STAGE[owner_cpu].load(Ordering::Relaxed),
+            );
+            crate::idt::serial_raw_hex_line(
+                "[LOCK] owner_int=",
+                crate::idt::LAST_TRAP_INT[owner_cpu].load(Ordering::Relaxed),
+            );
+            crate::idt::serial_raw_hex_line(
+                "[LOCK] owner_rip=",
+                crate::idt::LAST_TRAP_RIP[owner_cpu].load(Ordering::Relaxed),
+            );
         }
     }
 
@@ -85,6 +141,7 @@ impl<T> SpinLock<T> {
     /// CPUs can observe it. Normal callers must use `lock`.
     pub unsafe fn bootstrap_init(&self, f: impl FnOnce(&mut T)) {
         f(&mut *self.data.get());
+        self.owner.store(0, Ordering::Relaxed);
         self.locked.store(false, Ordering::Release);
     }
 }
@@ -104,6 +161,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
+        self.lock.owner.store(0, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
         unsafe {
             core::arch::asm!(
