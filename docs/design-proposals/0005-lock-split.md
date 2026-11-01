@@ -497,3 +497,55 @@ smp>=3 时，约 1/4 的启动会出现：
    INPUT_INJECT 之后还是 pty 之前。
 3. 服务没起：检查 sysmgr 的 `after /State/.bootready` gate 与该时刻进程状态
    （B 类第三种形态里 tick 是正常的，所以不是调度停摆）。
+
+## 12.11 B 类取证（2026-11-01 续）
+
+### 12.11.1 关键否证：多数"卡死"其实**不是卡死**
+
+用 QMP 在超时后直接读每个 vCPU 的寄存器（`boot/test/testlib.js::registers()`，
+HMP `cpu N` + `info registers`），失败现场的结论改变了对 B 类的判断：
+
+- `after-user` 失败的启动：**两个核 RIP 完全相同、`HLT=1`**，都在 idle
+  `sti; hlt` 里，`CS=08 CPL=0`、`RFL=0x293`。机器健康、定时器正常、
+  `enosys=0`——**内核没卡**，只是"没有任何键到过内核"（`[IN] scan|byte=0`、
+  `[HID] pushed=0`、usbdrv 的 `device registered` 从未出现）。
+- 因此 §12.10 里"BSP 卡在内核 IF=0"这一条**被推翻**（至少对 `after-user`
+  形态）。用 `[IN]` 采样数少来判定"BSP 停摆"不可靠：**采样少也可能只是
+  没有输入**（安静的系统 3 s 才打一行，键盘没到时看起来同样稀疏）。
+
+### 12.11.2 输入链路的真正断点：xHCI 中断 IN 端点一个报表都不来
+
+- `[XHCI] xfer cc=0x6`（USB Transaction Error）出现在枚举阶段；
+- `control_transfer` 原来一次失败即 `fail!`，整个端口枚举放弃；
+- 已改为 `control_transfer_once` + `ep0_recover`（Reset Endpoint + Set TR
+  Dequeue）后重试 3 次（提交 `38d34c0`）；
+- 新增 3 s 诊断 `[HID] devs|parked=`、`[HID] slot|ep=`。失败启动里实测
+  `devs|parked=0x2_0`（两台 HID 已登记、无 parked）而 `pushed=0`：
+  **端点登记成功，但中断 IN 传输永远不完成**。下一个要查的就是这里
+  （事件环/门铃/端点 cycle，而不是枚举）。
+
+### 12.11.3 新增取证设施
+
+- `[LOCK] slow addr= / waiter_cpu= / owner_cpu= / owner_epi= / owner_int= /
+  owner_rip=`：自旋锁超过 2^17 轮时打印一次，**走无锁串口直写**
+  （`serial_raw_hex_line`），避免被"串口锁正好被冻结的核持有"兜住（提交
+  `0123715`）。实测 10 次启动里 0 命中——本轮没有出现自旋等锁的冻结。
+- `[TICK] ... idle=` / `epi_stage=`：把"空闲的核不再 tick"这种正常情况与
+  真卡死区分开（提交 `1183201`）。实测成功启动里的告警全是 `idle=1`。
+- `[IN] enosys|last=`：排除"号没实现 / 调用方死循环重试"。实测成功与失败
+  启动里**全为 0**；另核对 `shared/abi` 277 个 `SYS_*` 号码全不重复、
+  dispatch 无重复分支与数字字面量分支（提交 `b4ec725`）。
+- harness 侧：注入后对比内核 `[IN] scan|byte=` 计数判断"按键是否真的到达"，
+  没到达就多等 2 s 重发（提交 `f7d254f`），避免把"输入没到"误判成密码错。
+
+### 12.11.4 结论与下一步
+
+| 形态 | 结论 | 下一步 |
+|---|---|---|
+| `after-user` | **系统健康、无输入**：xHCI HID 中断 IN 不产生报表 | 查事件环/门铃/端点 cycle；核对 QEMU 侧 `usb-kbd` 是否收到 SET_INTERFACE/CONFIG |
+| `no-prompt` | 启动未到 login，且此时 AP 也已停（`[SCHED]` 快照打到一半） | 仍需一个"必醒"的见证者：AP 的 LAPIC 是 one-shot，睡下去就不再醒 |
+| `after-password` | 扫描码只到 6–11/20（部分丢失） | 在 usbdrv/tty 之间加段计数 |
+
+"必醒见证者"的候选：把 AP 定时器改成周期性（代价是 idle 功耗），或在
+PIT/tick 之外加一个 BSP 自检（例如 NMI 自我触发）。在拿到 `no-prompt` 的
+核内现场前，不要再去猜 BSP 卡在哪。
