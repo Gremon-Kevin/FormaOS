@@ -733,6 +733,19 @@ fn diag_input_tick() {
 pub static LAST_TICK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
+/// Per-CPU flag: 1 = currently parked in the idle `sti; hlt`.
+/// Lets the watchdog tell "idle and waiting" from "stuck with IF=0".
+pub static IN_IDLE: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+#[inline]
+fn idle_mark(v: u64) {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < crate::gdt::MAX_CPUS {
+        IN_IDLE[c].store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn tick() {
     time::tick(); // advance wall clock
     LAST_TICK[crate::percpu::cpu_id() as usize]
@@ -1163,7 +1176,9 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
         // 若线程已被唤醒（IPI / timer 直接切走，idle_wakeup_check），
         // 鍚﹀垯鍥炲埌寰幆閲嶉€夈€?
         crate::percpu::set_in_idle(true);
+        idle_mark(1);
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)); }
+        idle_mark(0);
         crate::percpu::set_in_idle(false);
     };
     let (from_pid, from_tid) = (current_pid(), current_tid());
@@ -1484,7 +1499,9 @@ pub fn yield_current() {
     //  ˴      ÷  ؼ         ˻  ѻ ??IPI+idle_wakeup_check    ߣ ??
     crate::percpu::set_in_idle(true);
     crate::prof::idle_halt(); // 临时:idle-halt 计数
+    idle_mark(1);
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
+    idle_mark(0);
     crate::percpu::set_in_idle(false);
     // 閲嶈瘯/閲嶆锛沚lock 璺緞锛坆lock_and_restart_syscall锛変細 rip-2 閲嶆斁銆?
 }
@@ -1648,7 +1665,9 @@ pub fn zombie_reschedule_from_exception() -> ! {
     // No runnable thread found; spin with interrupts enabled so the next timer
     // tick can eventually wake a blocked thread.
     loop {
-        unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) }
+        idle_mark(1);
+    unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
+    idle_mark(0);
     }
 }
 /// Called from IRQ context (e.g. AHCI completion handler) to make the
@@ -2148,7 +2167,9 @@ pub fn idle_loop() -> ! {
             idle_wakeup_check();
         }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
-        unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) }
+        idle_mark(1);
+    unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
+    idle_mark(0);
         crate::percpu::set_in_idle(false);
     }
 }

@@ -869,6 +869,16 @@ pub fn watchdog_check(my_cpu: u32) {
             "[TICK] last_rip=",
             crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
         );
+        // 区分"空闲"与"卡死"：idle=1 说明它正常停在 hlt 里；
+        // epi_stage 非 0 说明它卡在 trap 收尾的某一步（1..6）。
+        crate::idt::serial_hex_line(
+            "[TICK] idle=",
+            crate::sched::IN_IDLE[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
+        crate::idt::serial_hex_line(
+            "[TICK] epi_stage=",
+            crate::idt::EPI_STAGE[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
     }
 }
 

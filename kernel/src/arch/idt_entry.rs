@@ -236,6 +236,20 @@ pub static LAST_TRAP_INT: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] 
 pub static LAST_TRAP_RIP: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
+/// trap 收尾段阶段号（0 = 不在 trap 路径里）：
+///   1 入口 → 2 dispatch 之后 → 3 deliver_signals 之后
+///   → 4 pick_next 之前 → 5 pick_next 之后 → 6 出帧校验之后（即将 iretq）
+/// 某核卡死在 IF=0 时，由别的核用这个号说出它停在哪一步。
+pub static EPI_STAGE: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+#[inline]
+fn epi(cpu: usize, stage: u64) {
+    if cpu < crate::gdt::MAX_CPUS {
+        EPI_STAGE[cpu].store(stage, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
@@ -246,6 +260,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         if c < crate::gdt::MAX_CPUS {
             LAST_TRAP_INT[c].store(f.int_no, core::sync::atomic::Ordering::Relaxed);
             LAST_TRAP_RIP[c].store(f.rip, core::sync::atomic::Ordering::Relaxed);
+            epi(c, 1);
         }
     }
     // 硬件写断点：盯 PID 1 最外层 trap 帧的 rip/cs 槽（见 arch/dbgwatch.rs）。
@@ -479,13 +494,34 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         }
         _ => {}
     }
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        epi(c, 2);
+    }
     crate::syscall::set_current_trapframe(frame as u64);
     crate::syscall::deliver_signals(frame);
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        epi(c, 3);
+    }
     // 交 CPU 之前清登记：阻塞型 syscall（block_and_restart 重放）不算挂住。
     crate::syscall::watch_leave();
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        epi(c, 4);
+    }
     let next_rsp = crate::sched::pick_next(frame as u64);
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        epi(c, 5);
+    }
     crate::dbgwatch::leave();
     validate_outgoing_frame(next_rsp, frame as u64);
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        epi(c, 6);
+        epi(c, 0);
+    }
     next_rsp
 }
 
