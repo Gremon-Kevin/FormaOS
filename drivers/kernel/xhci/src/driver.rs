@@ -985,7 +985,13 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
         data: [0u8; 8],
     };
     if hid_ring_pop(&mut rep) {
-        HID_POPS.fetch_add(1, AtomicOrdering::Relaxed);
+        let n = HID_POPS.fetch_add(1, AtomicOrdering::Relaxed);
+        // 实例对照（前 4 次）：pop 侧看到的静态地址必须与 tick 侧一致。
+        if n < 4 {
+            ksupport::idt::serial_hex_line("[DIAG] pop_self=", &XHCI as *const _ as u64);
+            ksupport::idt::serial_hex_line("[DIAG] pop_push=", &HID_PUSHED as *const _ as u64);
+            ksupport::idt::serial_hex_line("[DIAG] pop_n=", n + 1);
+        }
         *kind_out = rep.kind as u32;
         *buf = rep.data;
         unsafe {
@@ -2118,17 +2124,31 @@ pub fn tick() {
     {
         static T: AtomicU64 = AtomicU64::new(0);
         let n = T.fetch_add(1, Ordering::Relaxed) + 1;
-        if n % 300 == 0 && n <= 6000 {
+        // 窗口要覆盖到"登录+打字"之后：之前是 6000 tick（约 60 s 内的采样），
+        // 结果所有 [HID] 打印都发生在按键**之前**，看起来像"计数器永远是 0"。
+        if n % 300 == 0 && n <= 24000 {
             ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] pops=", HID_POPS.load(Ordering::Relaxed));
             // 事件环消费游标：打字时它应当推进（每份报表 = 一个 Transfer
             // Event）。停滞说明"设备不投事件"或"投了但被跳过"。
-            let deq = match XHCI.try_lock() {
-                Some(g) => g.as_ref().map(|c| c.evt_dequeue as u64).unwrap_or(0xffff_ffff),
-                None => 0xffff_fffe,
+            let (deq, caddr, cbase) = match XHCI.try_lock() {
+                Some(g) => match g.as_ref() {
+                    Some(c) => (c.evt_dequeue as u64, c as *const _ as u64, c.base as u64),
+                    None => (0xffff_ffff, 0, 0),
+                },
+                None => (0xffff_fffe, 0, 0),
             };
             ksupport::idt::serial_hex_line("[XR] deq=", deq);
+            // 实例对照：tick 侧看到的静态地址/控制器地址，必须与
+            // hid_report_pop 侧打印的一致；不一致就是同一驱动被装了两份。
+            // 只打前 4 次（实测一致，之后无需重复）。
+            if n <= 1200 {
+                ksupport::idt::serial_hex_line("[DIAG] tick_self=", &XHCI as *const _ as u64);
+                ksupport::idt::serial_hex_line("[DIAG] tick_push=", &HID_PUSHED as *const _ as u64);
+                ksupport::idt::serial_hex_line("[DIAG] tick_ctl=", caddr);
+                ksupport::idt::serial_hex_line("[DIAG] tick_base=", cbase);
+            }
             // 已登记的 HID 端点表：区分"没枚举出设备"和"设备在但不来报表"。
             let (ndev, npark, slot, ep) = {
                 let reg = HID_DEVS.lock();
