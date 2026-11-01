@@ -460,3 +460,40 @@ smp>=3 时，约 1/4 的启动会出现：
      with multiple CPUs` —— QEMU 的 rr 只支持单 vCPU，而本缺陷只在 smp>=3 复现。
      **所以 rr 无法用于这个缺陷**，这条路到此为止。
 3. 窄窗口只读 + 噪音过滤（见上），先验证 12/12 是否仍是合法写。
+## 12.10 登录/启动卡死（B 类，未定位，2026-11-01）
+
+**与 §12.9 是两件事**：A 只在 smp>=3 的启动期崩溃；B 在**任意核数**都可能出现，
+表现为"登录链路走不完"。用 `boot/test/_loginstudy.js`（boot → 等 login →
+发 root → 等 shell）在 smp=2 连跑 20+ 次，成功率约 50–60%。
+
+### 观测设施（已提交）
+
+- `[IN] scan|byte / inject / pty in|out`（每 3 s 一行）：输入链路四段计数。
+  成功启动里四段同步递增（"root" = 20 扫描码 → 20 → 10/10 字节）。
+- `[TICK] cpu silent`：某核 >3 s 未进定时器，由其它核打印它的 `last_int` /
+  `last_rip`。
+- `[SYSCALL] stuck`：某核的 syscall >3 s 未返回（只覆盖 `dispatch` 期间）。
+
+### 失败拆成三类（各自独立）
+
+| 形态 | 特征 | 判定 |
+|---|---|---|
+| `after-user` / `no-prompt`（BSP 停摆） | `[IN]` 采样只有 1–2 个、`[SCHED]` 快照只有 1 条 | **BSP 卡在内核 IF=0**，AP 仍在跑 |
+| `after-password` | 扫描码只到 6–11 个（应 20） | **按键部分丢失**（tty/pty 段） |
+| `no-prompt`（tick 正常） | `[IN]` 采样 100+，但登录服务没起 | 与 BSP 无关，服务启动链问题 |
+
+### 已排除
+
+- **不是"空闲睡死"**：给 4 个 `sti; hlt` 之前都武装 10 ms 兜底定时器后，
+  失败率与现场**完全不变** → BSP 不是停在 hlt 里等唤醒，而是卡在 IF=0 的内核路径。
+- **不是 syscall 挂住**：看门狗 0 命中（BSP 卡在 `dispatch` 之外）。
+- **不是快照锁序**：把 `[SCHED]` 快照改成"持锁取数、放锁打印"后失败率不变。
+
+### 下一步（明确）
+
+1. 把"最后位置"记录从 `dispatch` 扩展到 trap 收尾段（`deliver_signals` →
+   `pick_next` → `iretq`），用阶段号 + `int_no` 定位 BSP 卡在哪一步。
+2. 输入丢失：把计数推进到 usbdrv/tty 服务内部（用户态），确认丢在
+   INPUT_INJECT 之后还是 pty 之前。
+3. 服务没起：检查 sysmgr 的 `after /State/.bootready` gate 与该时刻进程状态
+   （B 类第三种形态里 tick 是正常的，所以不是调度停摆）。
