@@ -2122,6 +2122,13 @@ pub fn tick() {
             ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] pops=", HID_POPS.load(Ordering::Relaxed));
+            // 事件环消费游标：打字时它应当推进（每份报表 = 一个 Transfer
+            // Event）。停滞说明"设备不投事件"或"投了但被跳过"。
+            let deq = match XHCI.try_lock() {
+                Some(g) => g.as_ref().map(|c| c.evt_dequeue as u64).unwrap_or(0xffff_ffff),
+                None => 0xffff_fffe,
+            };
+            ksupport::idt::serial_hex_line("[XR] deq=", deq);
             // 已登记的 HID 端点表：区分"没枚举出设备"和"设备在但不来报表"。
             let (ndev, npark, slot, ep) = {
                 let reg = HID_DEVS.lock();
