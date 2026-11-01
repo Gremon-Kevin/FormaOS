@@ -1,0 +1,79 @@
+// 内核符号解析：把 QMP 抓到的运行时 RIP 落回函数名。
+//
+// 内核 ELF 链接基址是 0（kernel/linker.ld: `. = 0`），运行时由引导器整体搬到
+// 物理地址 base 上，串口里 `Kernel loaded: entry=..., physical=0x...` 就是
+// 那个 base。所以：符号地址 = 运行时地址 - base。
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+
+const ELF = path.join(__dirname, '..', '..', 'kernel', 'target', 'x86_64-unknown-none', 'release', 'forma-os');
+const CACHE = path.join(__dirname, '_symcache.json');
+
+function nmPath() {
+    const home = process.env.USERPROFILE || process.env.HOME || '';
+    const cand = path.join(
+        home, '.rustup', 'toolchains', 'nightly-x86_64-pc-windows-gnu',
+        'lib', 'rustlib', 'x86_64-pc-windows-gnu', 'bin', 'llvm-nm.exe',
+    );
+    return fs.existsSync(cand) ? cand : 'llvm-nm';
+}
+
+let syms = null;
+
+function load() {
+    if (syms) return syms;
+    try {
+        const st = fs.statSync(ELF);
+        if (fs.existsSync(CACHE)) {
+            const c = JSON.parse(fs.readFileSync(CACHE, 'utf8'));
+            if (c.mtime === st.mtimeMs && c.nm === nmPath()) {
+                syms = c.syms;
+                return syms;
+            }
+        }
+        const out = execFileSync(nmPath(), ['-C', '--numeric-sort', ELF], {
+            encoding: 'utf8', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const list = [];
+        for (const line of out.split(/\r?\n/)) {
+            const m = line.match(/^([0-9a-fA-F]{8,16})\s+([A-Za-z])\s+(.+)$/);
+            if (!m) continue;
+            list.push([parseInt(m[1], 16), m[3].trim()]);
+        }
+        list.sort((a, b) => a[0] - b[0]);
+        syms = list;
+        fs.writeFileSync(CACHE, JSON.stringify({ mtime: st.mtimeMs, nm: nmPath(), syms: list }));
+    } catch {
+        syms = [];
+    }
+    return syms;
+}
+
+/// 链接地址 → `name+0xoff`；找不到返回 null。
+function resolve(link) {
+    const s = load();
+    let lo = 0, hi = s.length - 1, best = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (s[mid][0] <= link) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (best < 0) return null;
+    const [addr, name] = s[best];
+    const off = link - addr;
+    return off === 0 ? name : `${name}+0x${off.toString(16)}`;
+}
+
+/// 从串口文本里取内核装载基址（`physical=0x...`）。
+function loadBase(serialText) {
+    const m = serialText.match(/Kernel loaded: entry=0x[0-9a-fA-F]+, physical=0x([0-9a-fA-F]+)/);
+    return m ? parseInt(m[1], 16) : null;
+}
+
+/// 运行时地址 → `name+0xoff`。
+function resolveRuntime(rt, base) {
+    if (base == null) return null;
+    return resolve(rt - base);
+}
+
+module.exports = { resolve, resolveRuntime, loadBase, load };

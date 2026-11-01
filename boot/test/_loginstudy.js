@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Vm, sleep } = require('./testlib');
+const sym = require('./sym');
 
 (async () => {
     const idx = process.env.FORMA_RUN_IDX || '0';
@@ -47,11 +48,21 @@ const { Vm, sleep } = require('./testlib');
         // 也常常睡在 idle，不能指望它当见证者）。
         try {
             const regs = await vm.registers();
+            await sleep(1000);
+            const regs2 = await vm.registers();
+            const base = sym.loadBase(vm.serial());
             regs.forEach((r, i) => {
                 const rip = (r.match(/RIP=([0-9a-f]+)/i) || [])[1] || '?';
+                const rip2 = ((regs2[i] || '').match(/RIP=([0-9a-f]+)/i) || [])[1] || '?';
                 const cr3 = (r.match(/CR3=([0-9a-f]+)/i) || [])[1] || '?';
                 const hlt = /HLT=1/i.test(r) ? ' HLT' : '';
-                console.log(`  cpu${i} rip=0x${rip} cr3=0x${cr3}${hlt}`);
+                const stuck = rip === rip2 ? ' SAME' : '';
+                let symName = '';
+                if (rip !== '?' && base != null) {
+                    const n = sym.resolveRuntime(parseInt(rip, 16), base);
+                    if (n) symName = ` ${n}`;
+                }
+                console.log(`  cpu${i} rip=0x${rip}${symName}${hlt}${stuck} (1s later 0x${rip2}) cr3=0x${cr3}`);
             });
             extra = '\n' + regs.map((r, i) => `--- cpu${i} ---\n${r}`).join('\n');
         } catch (e) {
