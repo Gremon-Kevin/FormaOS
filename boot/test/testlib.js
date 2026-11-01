@@ -522,6 +522,42 @@ class Vm {
     throw new Error(`QEMU QMP did not become ready within ${timeout}ms${this.stderr ? `\n${this.stderr}` : ''}`);
   }
 
+  // QMP 请求/响应（`send` 是单向的；这里需要读回 HMP 的文本输出）。
+  qmp(cmd, args) {
+    return new Promise((resolve) => {
+      const id = `q${this._qmpSeq = (this._qmpSeq || 0) + 1}`;
+      const sock = this.sock;
+      const onData = (buf) => {
+        for (const line of buf.toString('utf8').split('\n')) {
+          if (!line.trim()) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.id === id) {
+            sock.off('data', onData);
+            resolve(msg);
+          }
+        }
+      };
+      sock.on('data', onData);
+      send(sock, { execute: cmd, arguments: args, id });
+      setTimeout(() => { try { sock.off('data', onData); } catch {} resolve(null); }, 8000);
+    });
+  }
+
+  /// 抓所有 vCPU 的寄存器现场（HMP `info registers`）。
+  ///
+  /// 内核侧冻结时，"哪个核停在哪条指令"是最直接的证据；而 AP 自己也常常
+  /// 睡在 idle 里，不能指望它当见证者。QEMU 从外面看是永远清醒的。
+  async registers() {
+    const out = [];
+    for (let i = 0; i < this.smp; i++) {
+      await this.qmp('human-monitor-command', { 'command-line': `cpu ${i}` });
+      const r = await this.qmp('human-monitor-command', { 'command-line': 'info registers' });
+      out.push((r && r.return) || '');
+    }
+    return out;
+  }
+
   async key(combo) {
     const keys = combo.split('+').map(k => ({ type: 'qcode', data: k }));
     send(this.sock, { execute: 'send-key', arguments: { keys } });

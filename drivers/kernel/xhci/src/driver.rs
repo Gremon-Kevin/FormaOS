@@ -535,8 +535,10 @@ unsafe fn cmd_wait_dl(
 // 控制传输(端点 0)
 // -----------------------------------------------------------------------
 
-/// 控制传输:setup(8B)+ 可选数据 + status;返回传输字节数。
-unsafe fn control_transfer(
+/// 控制传输(端点 0)。
+///
+/// 单次尝试，失败时**不**推进 EP0 环的登记位置（调用方负责恢复+重试）。
+unsafe fn control_transfer_once(
     c: &mut XhciController,
     slot: usize,
     setup: [u8; 8],
@@ -651,6 +653,62 @@ unsafe fn control_transfer(
     }
     ksupport::idt::serial_line("[XHCI] xfer timeout");
     Err(())
+}
+
+/// EP0 出错后的恢复：Reset Endpoint + Set TR Dequeue Pointer。
+///
+/// 现场（登录失败批次的整次启动 `[HID] pushed=0`）：枚举阶段的
+/// GET_DESCRIPTOR(Device) 偶发返回 `cc=6`（USB Transaction Error，属于
+/// 暂时性错误），旧实现直接 `fail!` 放弃端口 —— 于是**这一次启动再也
+/// 没有任何 HID 输入**，而两个 CPU 都安安静静地停在 idle `hlt`（QMP
+/// `info registers` 取证：两核 RIP 相同、HLT=1）。用户看到的现象就是
+/// "登录提示符出来了，敲什么都没反应"。
+///
+/// 正确做法：事务错误是暂时的，复位端点点（清 HALTED）并把 dequeue 指针
+/// 拨回登记位置，然后重试传输。
+unsafe fn ep0_recover(c: &mut XhciController, slot: usize) {
+    let mut re = Trb::zero();
+    re.0[3] = (TRB_TYPE_RESET_EP << 10) | ((slot as u32) << 24) | (1u32 << 16);
+    let _ = cmd_wait_dl(c, re, 100_000_000);
+    if let Some(ring) = ep_ring_of(slot, 1) {
+        let (tail, cycle) = ep_tail_cycle(slot, 1);
+        let deq = ring + (tail as u64) * TRB_SIZE as u64;
+        let mut sd = Trb::zero();
+        sd.0[0] = (deq as u32) | (cycle & 1);
+        sd.0[1] = (deq >> 32) as u32;
+        sd.0[3] = (TRB_TYPE_SET_DEQ << 10) | ((slot as u32) << 24) | (1u32 << 16);
+        let _ = cmd_wait_dl(c, sd, 100_000_000);
+    }
+    // 设备退出错误状态需要一点时间；纯自旋（此处 IF=0，不能用定时器）。
+    for _ in 0..2_000_000u32 {
+        core::hint::spin_loop();
+    }
+}
+
+/// 控制传输：失败时复位端点并重试（最多 3 次）。
+unsafe fn control_transfer(
+    c: &mut XhciController,
+    slot: usize,
+    setup: [u8; 8],
+    data: *mut u8,
+    data_len: usize,
+    dir_in: bool,
+) -> Result<usize, ()> {
+    let mut attempt = 0u32;
+    loop {
+        match control_transfer_once(c, slot, setup, data, data_len, dir_in) {
+            Ok(n) => return Ok(n),
+            Err(()) => {
+                attempt += 1;
+                ksupport::idt::serial_hex_line("[XHCI] ep0 retry slot=", slot as u64);
+                ksupport::idt::serial_hex_line("[XHCI] ep0 retry attempt=", attempt as u64);
+                if attempt >= 3 {
+                    return Err(());
+                }
+                ep0_recover(c, slot);
+            }
+        }
+    }
 }
 
 unsafe fn write_trb(dst: *mut Trb, trb: &Trb) {
@@ -2048,6 +2106,24 @@ pub fn tick() {
         if n % 300 == 0 && n <= 6000 {
             ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
             ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
+            // 已登记的 HID 端点表：区分"没枚举出设备"和"设备在但不来报表"。
+            let (ndev, npark, slot, ep) = {
+                let reg = HID_DEVS.lock();
+                (
+                    reg.len(),
+                    reg.iter().filter(|d| d.parked_until != 0).count(),
+                    reg.first().map(|d| d.slot).unwrap_or(0),
+                    reg.first().map(|d| d.ep).unwrap_or(0),
+                )
+            };
+            ksupport::idt::serial_hex_line(
+                "[HID] devs|parked=",
+                ((ndev as u64) << 32) | npark as u64,
+            );
+            ksupport::idt::serial_hex_line(
+                "[HID] slot|ep=",
+                ((slot as u64) << 32) | ep as u64,
+            );
         }
     }
     // 端口扫描节流:500ms 一轮(热插拔延迟无感)。每 10ms 读全部 PORTSC
