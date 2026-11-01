@@ -721,6 +721,11 @@ fn diag_input_tick() {
         ((crate::pty::PTY_BYTES_IN.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
             | (crate::pty::PTY_BYTES_OUT.load(Ordering::Relaxed) & 0xFFFF_FFFF),
     );
+    crate::idt::serial_hex_line(
+        "[IN] enosys|last=",
+        ((crate::syscall::ENOSYS_COUNT.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
+            | (crate::syscall::ENOSYS_LAST.load(Ordering::Relaxed) & 0xFFFF_FFFF),
+    );
 }
 
 /// Per-CPU heartbeat: tick counter at the last timer tick (detects a CPU that

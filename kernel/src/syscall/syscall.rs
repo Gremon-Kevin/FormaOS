@@ -362,6 +362,10 @@ pub const EBUSY: i32 = -16;
 pub const EPIPE: i32 = -32;
 pub const ENAMETOOLONG: i32 = -36;
 pub const ENOSYS: i32 = -38;
+
+/// 诊断：返回 ENOSYS 的次数与最近一次的系统调用号。
+pub static ENOSYS_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static ENOSYS_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub const ENOTEMPTY: i32 = -39;
 pub const EMSGSIZE: i32 = -90;
 // socket 族(POSIX errno 值)
@@ -1262,7 +1266,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_GETSOCKOPT as u64 => sys_socket::sys_getsockopt(a, b, c, d, e),
         n if n == abi::SYS_SETSOCKOPT as u64 => sys_socket::sys_setsockopt(a, b, c, d, e),
         n if n == abi::SYS_SHUTDOWN as u64 => sys_socket::sys_shutdown(a, b),
-        _ => ENOSYS,
+        _ => {
+            // 诊断：未实现的号（调用方可能在死循环里重试它）。
+            ENOSYS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ENOSYS_LAST.store(nr, core::sync::atomic::Ordering::Relaxed);
+            ENOSYS
+        }
     };
     // Preserve negative errno values across the 64-bit syscall ABI.
     (ret as i64) as u64
