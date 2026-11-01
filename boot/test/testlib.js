@@ -478,11 +478,15 @@ class Vm {
         return false;
       };
       let logged_in = false;
-      for (let attempt = 0; attempt < 3 && !logged_in; attempt++) {
+      for (let attempt = 0; attempt < 4 && !logged_in; attempt++) {
         const mark = this.serial().length;
+        const in0 = this.inputScancodes();
         await this.type('root');
         await this.key('ret');
         if (!(await waitTail(mark, 'Password:', testTimeout(10000)))) {
+          // 内核侧计数（[IN] scan|byte=）没动 → 按键根本没到内核（输入设备
+          // 还没就绪 / 首批注入被丢）。这时多等一会儿再重发，别当成密码错。
+          if (this.inputScancodes() === in0) await sleep(2000);
           await sleep(500);
           continue;
         }
@@ -525,6 +529,15 @@ class Vm {
   }
   async type(str) {
     for (const ch of str) { const c = keysFor(ch); if (c) await this.key(c[0]); }
+  }
+
+  /// 内核侧输入计数（`[IN] scan|byte=0x<scan><byte>` 的扫描码部分）。
+  /// 用于验证注入的按键是否真的到达内核；拿不到就返回 0。
+  inputScancodes() {
+    const m = [...this.serial().matchAll(/\[IN\] scan\|byte=0x([0-9a-f]+)/g)];
+    if (m.length === 0) return 0;
+    const v = BigInt('0x' + m[m.length - 1][1]);
+    return Number(v >> 32n);
   }
   // 输入一行并回车
   async line(str, { wait = true } = {}) {
