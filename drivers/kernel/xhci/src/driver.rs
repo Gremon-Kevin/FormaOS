@@ -1104,32 +1104,15 @@ const HID_DIAG: bool = false;
 /// 必须先 Reset Endpoint 再 Set TR Dequeue Pointer 后才能重新装载。
 fn hid_revive_parked() {
     let now = ksupport::time::now_ns();
-    // 停滞看门狗：整条 HID 通路长时间一份报表都没有，而且从来没有"错误
-    // 完成事件"来触发退避复活（本缺陷的现场就是：端点武装着、门铃每 tick
-    // 补踢，但硬件一个事件都不产生）。这种状态只能靠主动复位端点打破：
-    // Reset Endpoint → Set TR Dequeue → 重贴常驻 TRB。
-    //
-    // 阈值 5 s、且系统已运行 15 s 以上，避免启动期误伤；复位本身是微秒级，
-    // 唯一代价是"正好落在复位窗口里的那一次按键"可能丢失。
-    let stale = unsafe {
-        HID_FIRST_NS != 0
-            && now.saturating_sub(HID_FIRST_NS) > 15_000_000_000
-            && now.saturating_sub(HID_LAST_OK_NS.max(HID_FIRST_NS)) > 5_000_000_000
-    };
     let due: Vec<(usize, usize, u64)> = {
         let reg = HID_DEVS.lock();
         reg.iter()
-            .filter(|d| (d.parked_until != 0 && now >= d.parked_until) || stale)
+            .filter(|d| d.parked_until != 0 && now >= d.parked_until)
             .map(|d| (d.slot, d.ep, d.buf))
             .collect()
     };
     if due.is_empty() {
         return;
-    }
-    if stale {
-        unsafe {
-            HID_LAST_OK_NS = now;
-        }
     }
     // IRQ 上下文正持锁就跳过：下个 100ms 轮到再试。
     let Some(mut guard) = XHCI.try_lock() else { return };
