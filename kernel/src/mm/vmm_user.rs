@@ -876,7 +876,9 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
                 continue;
             }
             free_subtree(child, level - 1);
-            crate::pmm::free_table_frame(child);
+            // 延迟释放（§12.13）：另一个核可能仍持有该地址空间的 CR3，
+            // 立即回 PMM 会让帧被复用后写坏别人。
+            crate::pmm::retire_table_frame(child);
             crate::pmm::count_table_page(-1);
         }
     }
@@ -889,6 +891,7 @@ pub fn free_user_pd(pd: &UserPageDir) {
     unsafe {
         under_kern_pd(|| free_subtree(pd.phys, 4));
     }
-    crate::pmm::free_table_frame(pd.phys);
+    // 根表同样延迟释放（§12.13）。
+    crate::pmm::retire_table_frame(pd.phys);
     crate::pmm::count_table_page(-1);
 }

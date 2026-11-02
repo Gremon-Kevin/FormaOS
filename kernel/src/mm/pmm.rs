@@ -471,7 +471,63 @@ pub fn free_table_frame(phys: PhysAddr) {
 }
 
 static TABLE_PAGES: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
-/// Track live page-table pages (clone +1, free -1) to detect fork/exec table leaks.
+
+/// 延迟释放的页表帧（0005 §12.13）。
+///
+/// 现场：smp>=3 启动期偶发坏帧/内存破坏（`RIP=0x800a` 类）。进程退出时
+/// `vmm_user::free_subtree` 把整棵页表**立即**还给 PMM；若此时另一个核仍
+/// 持有该地址空间的 CR3（还没切走）或正在走这张表，帧被立刻复用就会把别人
+/// 写坏 —— 与当年"内核栈在使用中被 free"同一类问题。
+///
+/// 处理方式与内核实栈一致：**先退休，2 s 后再真正释放**。退休表满时保底
+/// 立即释放，绝不泄漏。
+struct TableGrave {
+    ent: [(u64, u64); 256],
+    n: usize,
+}
+
+static TABLE_GRAVE: SpinLock<TableGrave> = SpinLock::new(TableGrave {
+    ent: [(0, 0); 256],
+    n: 0,
+});
+
+/// 退休一张页表帧（等 2 s 再还 PMM）。
+pub fn retire_table_frame(phys: PhysAddr) {
+    if phys == 0 {
+        return;
+    }
+    let now = crate::time::now_ns();
+    let mut expired = [0u64; 16];
+    let mut ne = 0usize;
+    {
+        let mut g = TABLE_GRAVE.lock();
+        // 先把到期项摘出来（free 需要 PMM 锁，不能在本锁内做）
+        let mut i = 0;
+        while i < g.n {
+            if g.ent[i].1 <= now {
+                if ne < expired.len() {
+                    expired[ne] = g.ent[i].0;
+                    ne += 1;
+                }
+                g.n -= 1;
+                g.ent[i] = g.ent[g.n];
+            } else {
+                i += 1;
+            }
+        }
+        if g.n < g.ent.len() {
+            let n = g.n;
+            g.ent[n] = (phys, now.saturating_add(2_000_000_000));
+            g.n = n + 1;
+        } else if ne < expired.len() {
+            expired[ne] = phys;
+            ne += 1;
+        }
+    }
+    for p in expired.iter().take(ne) {
+        free_table_frame(*p);
+    }
+}/// Track live page-table pages (clone +1, free -1) to detect fork/exec table leaks.
 pub fn count_table_page(delta: isize) {
     TABLE_PAGES.fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
 }
