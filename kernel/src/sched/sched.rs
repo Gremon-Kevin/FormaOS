@@ -218,6 +218,35 @@ fn with_rq<T>(cpu: u32, f: impl FnOnce(&mut RunQueue) -> T) -> T {
     r
 }
 
+/// 非阻塞版 `with_rq`：拿不到就返回 None。
+///
+/// 定时器 IRQ（`tick`）里**绝不能阻塞**在任何锁上：被打断的线程可能正持着
+/// 那把锁，而它要等 IRQ 返回才可能放锁 —— 立刻互锁。`with_rq` 用 cli 保护
+/// 自己核的持有窗口，所以跨核等待通常很短；但"很短"在启动期会被高频 tick
+/// 放大成整机停摆（0005 §12.11.11 现场：`[SCHED]` 快照打完最后一行后卡住）。
+/// 诊断路径拿不到就跳过，比卡住整机好。
+fn try_with_rq<T>(cpu: u32, f: impl FnOnce(&mut RunQueue) -> T) -> Option<T> {
+    let flags = irq_save_cli();
+    let cell = &RUNQUEUES[cpu as usize];
+    if cell
+        .lock
+        .compare_exchange(
+            false,
+            true,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        irq_restore(flags);
+        return None;
+    }
+    let r = f(unsafe { &mut *cell.q.get() });
+    cell.lock.store(false, core::sync::atomic::Ordering::Release);
+    irq_restore(flags);
+    Some(r)
+}
+
 /// Make (pid, tid) runnable on this CPU (effective priority at enqueue).
 pub(crate) fn rq_enqueue(pid: u32, tid: u32, prio: u8, vruntime: u64) {
     with_rq(crate::percpu::cpu_id(), |q| q.enqueue(pid, tid, prio, vruntime));
@@ -615,8 +644,17 @@ pub fn dump_sched_once(now: u64) {
             crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
         );
         for cpu in 0..(RUNQ_CPUS as u32).min(8) {
-            let n = with_rq(cpu, |q| q.count) as u64;
-            crate::idt::serial_hex_line("[SCHED] rq cpu|count=", ((cpu as u64) << 32) | n);
+            // IRQ 上下文：拿不到 runqueue 锁就跳过，绝不自旋（见 try_with_rq）。
+            match try_with_rq(cpu, |q| q.count) {
+                Some(n) => crate::idt::serial_hex_line(
+                    "[SCHED] rq cpu|count=",
+                    ((cpu as u64) << 32) | n as u64,
+                ),
+                None => crate::idt::serial_hex_line(
+                    "[SCHED] rq busy cpu=",
+                    cpu as u64,
+                ),
+            }
         }
         for i in 0..nproc {
             crate::idt::serial_hex_line("[SCHED] proc pid|state=", snap[i].0);
@@ -625,6 +663,8 @@ pub fn dump_sched_once(now: u64) {
                 crate::idt::serial_hex_line("[SCHED] thr pid|tid|kphys=", snap[i].1[k].1);
             }
         }
+        // 完成标记：串口停在这一行之前 = 卡在打印；之后 = 卡在 tick 的后续。
+        crate::idt::serial_hex_line("[SCHED] snapshot done stage=", stage as u64);
     }
     if dumped.is_some() {
         STAGE.store((stage + 1) as u8, Ordering::Relaxed);
