@@ -76,10 +76,28 @@ static uint64_t g_lo = 0xffff800000200000ull;
 static uint64_t g_hi = 0xffff800000600000ull;
 static int g_kptr = 0;
 static Rec *g_ring;
-static size_t g_cap = 4096;
+static size_t g_cap = 2048;
 static size_t g_n;      /* 已写入条数（含覆盖） */
+static size_t g_flush = 20000; /* 每这么多条把环形缓冲整体刷一次文件 */
 static int g_dumped;
 static FILE *g_out;
+
+/* 把环形缓冲按时间顺序整体写进文件（覆盖写，只保留最近 g_cap 条）。 */
+static void dump_ring(void) {
+    if (!g_out) return;
+    size_t total = g_n < g_cap ? g_n : g_cap;
+    fseek(g_out, 0, SEEK_SET);
+    fprintf(g_out, "[LOGGER] writes=%zu kept=%zu range=%llx..%llx kptr=%d\n",
+            g_n, total, (unsigned long long)g_lo, (unsigned long long)g_hi, g_kptr);
+    size_t start = g_n > g_cap ? g_n % g_cap : 0;
+    for (size_t k = 0; k < total; k++) {
+        Rec *r = &g_ring[(start + k) % g_cap];
+        fprintf(g_out, "[LOGGER] vcpu=%u pc=%llx va=%llx val=%llx sz=%u\n",
+                r->vcpu, (unsigned long long)r->pc, (unsigned long long)r->va,
+                (unsigned long long)r->val, r->size);
+    }
+    fflush(g_out);
+}
 
 static void record(unsigned vcpu, uint64_t pc, uint64_t va, uint64_t val, unsigned size) {
     if (g_kptr && !(val >= 0xffff800000000000ull)) return;
@@ -91,13 +109,10 @@ static void record(unsigned vcpu, uint64_t pc, uint64_t va, uint64_t val, unsign
     g_ring[idx].vcpu = vcpu;
     g_ring[idx].size = size;
     g_n++;
-    // out= 时立刻落盘：QMP `quit` 退出路径下 atexit 未必触发，
-    // 逐条写+flush 保证被强杀也留得下证据。
-    if (g_out && g_n <= 65536) {
-        fprintf(g_out, "[LOGGER] vcpu=%u pc=%llx va=%llx val=%llx sz=%u\n",
-                vcpu, (unsigned long long)pc, (unsigned long long)va,
-                (unsigned long long)val, size);
-        fflush(g_out);
+    // 周期性把环形缓冲整体刷到文件：崩溃时文件里总是"最近的 g_cap 条"，
+    // 而不是最早的 6 万条。开销约 g_cap/g_flush（默认 ~10%）。
+    if (g_out && (g_n % g_flush) == 0) {
+        dump_ring();
     }
 }
 
@@ -152,7 +167,6 @@ static void at_exit(qemu_plugin_id_t id, void *ud) {
     fflush(f);
     if (g_out) fclose(g_out);
 }
-
 EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const void *info, int argc, char **argv) {
     (void)info;
     for (int i = 0; i < argc; i++) {
@@ -162,6 +176,7 @@ EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const void *info, int argc, 
         else if (!strncmp(a, "kptr=", 5)) g_kptr = atoi(a + 5);
         else if (!strncmp(a, "max=", 4)) { size_t m = (size_t)atoi(a + 4); if (m > 16) g_cap = m; }
         else if (!strncmp(a, "out=", 4)) g_out = fopen(a + 4, "w");
+        else if (!strncmp(a, "flush=", 6)) { size_t m = (size_t)atoi(a + 6); if (m > 1024) g_flush = m; }
     }
     g_ring = calloc(g_cap, sizeof(Rec));
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans);
