@@ -1161,3 +1161,46 @@ rsp=0xffff800004c80480     ← 内核栈
 A 类内存破坏的定位，目前**不是缺观测设备，而是缺"可预测的受害者地址"**。
 在拿到它之前，继续加探针（本轮已加过：页表退休、owner 哨兵、栈哨兵、帧
 校验、QEMU `-d int`、gdbstub）都只是在碰运气。
+
+### 12.16 QEMU TCG 插件打通（Windows）—— 能记录每一条写
+
+**结论：插件在 Windows 上可用**（这是此前判断错误的地方）。关键点：
+
+1. DLL 需要导入库：`qemu_plugin.def` + `dlltool -k -d qemu_plugin.def -l
+   libqemu_plugin.a`；QEMU 的 exe **确实导出** `qemu_plugin_*`；
+2. 不要依赖 glib：手写最小 API 声明即可编译；
+3. **必须 `-accel tcg`**；
+4. `qemu_plugin_register_atexit_cb` 在 QMP `quit` 退出路径下不一定触发 ——
+   改成**每记录一条就写文件并 flush**。
+
+实测（`boot/test/plugin/logwrites.c` + `boot/test/_plugprobe.js`）：
+
+```
+[LOGGER] first tb: insns=3                       ← 翻译回调确实被调用
+[LOGGER] vcpu=0 pc=fe5f9f2 va=de96000 val=30646870 sz=4
+[LOGGER] vcpu=0 pc=c5072c3 va=ffff8000023a4858 val=ffff800080000040 sz=8
+```
+
+即 `{写入指令 PC, 目标 VA, 写入值, 宽度}` 全部拿到。3.3 MB / 6.5 万条只是一次
+启动的一小段。
+
+顺带纠正一个此前一直用错的地址假设：**内核栈在 `0xffff8000_02xxxxxx`
+（物理 32 MB 上下），不是 `0xffff8000_002xxxxx`**——之前把量级算错了 10 倍，
+所以第一次筛"栈区间"时零命中。
+
+### 12.16.1 怎么用它抓 A 类写入者
+
+```
+FORMA_QEMU_SMP=4 FORMA_RUN_IDX=n \
+FORMA_PLUGIN_ARGS='lo=0xffff800002000000,hi=0xffff800008000000,kptr=1,max=32,out=...' \
+node boot/test/_plugprobe.js
+```
+
+- `kptr=1` 只记录"写入值像内核指针"的写 —— 正好对应我们抓到过的指纹
+  （`owner` 字段里出现 `0xffff8000`，即栈指针的高半）；
+- 失败启动跑完后看文件尾部的记录：`pc` 就是写入指令地址，用
+  `boot/test/sym.js` 换算成符号即可点名函数。
+
+尚未完成的一步：把"最后 N 条"改成**环形缓冲 + 崩溃时导出**（现在写满 65536
+条就不再写，保留的是最早的而不是最接近崩溃的）。改动很小：把 immediate
+write 换成 ring + 在 `#DF/#GP` 的 QEMU 退出路径或定期 flush 时倒出。
