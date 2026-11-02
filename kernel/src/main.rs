@@ -91,6 +91,8 @@ mod flight;
 mod dmesg;
 #[path = "core/err.rs"]
 mod err;
+#[path = "core/diag.rs"]
+pub mod diag;
 #[path = "core/irqsave.rs"]
 mod irqsave;
 #[path = "core/klog.rs"]

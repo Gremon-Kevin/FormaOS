@@ -220,6 +220,19 @@ unsafe fn serial_dec(mut v: u64) {
 }
 
 fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64, err: Option<u64>) {
+    // 统一中枢：先把这次崩溃记进事件树，再倒出最近 16 条，回答"崩之前
+    // 发生过什么"。全部走无锁串口，可在崩溃路径安全调用（§12.17）。
+    crate::diag::emit(
+        crate::diag::Domain::Irq,
+        match err {
+            Some(e) => 0x1000 | (e as u16 & 0xFF),
+            None => 0x1001,
+        },
+        rip,
+        cs,
+        rflags,
+    );
+    crate::diag::dump_tail(16);
     let (cr2, cr3): (u64, u64);
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2);
@@ -1033,6 +1046,28 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             procs.iter().any(|p| p.pid == cur_pid && p.is_alive())
         })
         .unwrap_or(false);
+    // 但"杀掉进程"这条路自己要拿进程表锁：如果故障发生时**本核已经握着
+    // PROCS**，走下去就是自死锁（现场会表现为"两个核都停在 PROCS::lock"，
+    // 正是 0005 §12.11.8 抓到过的那种形态）。这种情况必须直接停机并 dump，
+    // 而不是假装还能继续。
+    if killable && crate::process::procs_held_here() {
+        serial_line("[#PF] FATAL: kernel fault while holding PROCS -> halt");
+        serial_hex_line("[#PF] pid=", cur_pid as u64);
+        serial_hex_line("[#PF] cr2=", cr2);
+        serial_hex_line("[#PF] err=", error_code);
+        serial_hex_line("[#PF] rip=", f.rip);
+        crash_dump(
+            crate::err::Code::ExcPf,
+            "page fault while holding PROCS",
+            f.rip,
+            f.cs,
+            f.rflags,
+            Some(error_code),
+        );
+        loop {
+            unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
+        }
+    }
     if killable {
         crate::err::warn(
             crate::err::Code::ExcPf,
