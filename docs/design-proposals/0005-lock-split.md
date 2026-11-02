@@ -847,3 +847,41 @@ PROCS 跨串口打印（两处）、PROCS 跨 runqueue 锁、IRQ 里阻塞取 RQ
 下一步（尚未做）：在 tty 的 `libtty::tty_line_edit` 之后加"交付了多少字节
 给 pty master"的计数，与 `pend.flush` 的返回值一起打，就能区分"行规程吞掉"
 与"写主端失败/阻塞"。
+
+### 12.11.15 输入链路闭环：tty 三段计数 + "after-password" 其实是等待窗口太短
+
+给 tty 加了输入交付的五段计数（仅在 kbdout 有新消费时每 500 ms 打一次，
+必须走 `out_serial_gpu` —— tty 的 fd 1 是 pty 主端，`write(1, …)` 不进串口）：
+
+| 结果 | taken | pushed | flushed | drops | partial |
+|---|---|---|---|---|---|
+| 通过 | 10 | 10 | 10 | 0 | 0 |
+| `after-password` 失败 | 6 | 5 | 5 | 0 | 0 |
+
+10 = 两次尝试（`root`+回车 ×2）各 5 字节；失败侧只有第一次的 5 字节走完，
+**没有丢弃、没有部分写** —— tty 这一段是健康的。
+
+再看失败启动的日志，里面有：
+
+```
+[login] line len=4 'root'
+Password:
+```
+
+即 login 收到了整行、也打印了提示符，只是**比 harness 的 10 s 等待更晚**。
+所以 `after-password` 不是丢输入，是等待窗口太短。已把 `'Password:'` 的
+等待从 10 s 提到 40 s（`testlib.js` / `_loginstudy.js`，提交 `532c25f`）。
+
+实测 10 次采样：**7 通过**，`after-password` 一类消失。剩余 3 次失败里
+tty 计数 `taken` 全为 0、连 `[tty] kbdout first byte` 都没有 —— 输入一份
+都没到 tty，属"HID 静默"这条（见 §12.11.7 的三条失败路径）。
+
+至此输入链路每一段都有可信指标：
+
+| 层 | 指标 | 通过值 |
+|---|---|---|
+| USB 环 | `[HID] pushed/pops` | 20 / 20 |
+| 类驱动 | `[usbdrv] beat rep/keys` | 20 / 20 |
+| 内核注入+解码 | `[IN] inject` / `[IN] scan\|byte` | 0x14 / 10-5 |
+| tty 交付 | `[tty] in taken/pushed/flushed` | 10 / 10 / 10 |
+| login 消费 | `[login] line len=…` + `Password:` | 有 |
