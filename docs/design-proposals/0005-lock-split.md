@@ -1315,3 +1315,57 @@ pc=0xc5435e0 SpinLock<sched::IrqWakeRing>::lock
 下一步：继续在 smp=4 上采样，等一个崩溃样本；预期会在崩溃前打出
 `[IRET] BAD rip=0x93` 之类的记录，并带上当时的 `cs/rsp/flags`。拿到它就能
 顺着"谁写了这个返回地址"往上追（配合 `logwrites` 插件按 `va` 过滤）。
+
+## 12.17 统一错误/事件中枢（树状结构）
+
+### 12.17.1 为什么需要它
+
+本会话里"同一个事实有多个口径"直接导致了五次误判：
+
+| 事实 | 当时的多个来源 | 结果 |
+|---|---|---|
+| 输入到没到 | `[HID] pushed/pops`、`[usbdrv] beat`、`[IN] inject`、`[tty] taken` | 其中两三个口径本身是错的（打印窗口、路径不对） |
+| 锁卡没卡 | `[LOCK] slow`、`[TICK] silent`、QMP 寄存器 | 各自有假阳性/假阴性 |
+
+再加上错误路径本身也是各写各的：`serial_line`、`err::warn`、`dmesg::log`、
+`klog`、`[IRET]`/`[#PF]`/`[LOCK]`/`[XR]` 的 ad-hoc 打印。
+
+### 12.17.2 结构：树，不是表
+
+```
+root
+├─ Domain（1 字节）  Boot / Sched / Mm / Vmm / Irq / Ipc / Vfs / Usb / Input / Tty / Security / Sync / Power / Diag
+│   └─ code（2 字节，域内自定）
+│       └─ a / b / c（三个 64 位参数：地址 / 计数 / 码值）
+```
+
+- 一棵树的路径唯一确定"谁、什么类别、什么事"，不再需要 grep 十几个前缀；
+- 三个通用参数足够表达"地址+计数+码值"，避免每个子系统自造格式；
+- 统一格式 `[EV] d|code=… a=… b=… c=…` 可被脚本直接解析成时间线。
+
+### 12.17.3 实现约束
+
+- **无锁、不分配、不取任何 spinlock**，只用 `serial_raw_hex_line`（直接
+  outb）—— 因此可在 IRQ、临界区、panic 路径调用；
+- 512 条无锁环，`record()` 只入环（热路径零串口开销），`emit()` 入环并打印；
+- 全局开关 `diag::set_enabled()`，热路径调用点可先查 `diag::enabled()`。
+
+### 12.17.4 已接入
+
+- `crash_dump`：崩溃先记为 `Domain::Irq, code=0x1000|err`，随后
+  `dump_tail(16)` —— 崩溃现场自带"此前 16 条事件"。
+
+### 12.17.5 后续迁移清单（按收益排序）
+
+1. **输入链路**：`kbdout::feed`（Usb/Input）、`sys_udrv` 注入、`pty` 写、
+   `tty` 读取 —— 四段都报同一个 `code`（如 Input/0x01..0x04），
+   以后"输入断在哪"只需看一条时间线；
+2. **锁与调度**：`SpinLock::report_slow`、`[DEAD] procs_held`、
+   `[TICK] silent` 统一进 `Domain::Sync / Sched`；
+3. **内存**：`pmm` 的 free-with-refs / 栈守卫、`vmm` 的 free_subtree 垃圾项
+   进 `Domain::Mm / Vmm`；
+4. **服务启动**：sysmgr 的 gate、login 的 stdio、tty 的 relay 进
+   `Domain::Ipc / Boot`。
+
+迁移只做"增加一路输出"，不动既有输出，风险低且可逐步验证（每条都在成功
+启动上确认无噪声后再依赖它）。
