@@ -72,20 +72,47 @@ fn kbdout_init() -> bool {
         }
         let shm = devmgr_lookup(b"kbdout\0");
         if shm <= 0 {
+            kbd_log_once(1);
             return false;
         }
         let va = devmgr_attach(shm as u64);
         if va <= 0 {
+            kbd_log_once(2);
             return false;
         }
         // 脏环防护：magic 检查（P1 最小：cap 必须为 2 的幂且在合理范围）
         let cap = core::ptr::read_volatile((va as *const u32).add(2)) as u32;
         if cap < 16 || cap > (1 << 20) || !cap.is_power_of_two() {
+            kbd_log_once(3);
             return false;
         }
         KBD_PTR = va as *mut u8;
         true
     }
+}
+
+/// 输入链路取证：kbdout 映射失败 / 首次取到字节，各打一次。
+///
+/// 现场（0005 §12.11.13）：失败启动里内核已解出 5 个字节（`[IN] scan|byte`
+/// 有值），但 `[PTY] bytes in|out` 一直是 0 —— 字节停在 kbdout 环里没进 pty。
+/// 这两个标记用来区分"tty 根本没映射到环"与"映射了但取不到/取到后没写出去"。
+static mut KBD_LOGGED: u8 = 0;
+fn kbd_log_once(step: u8) {
+    let msg: &[u8] = match step {
+        1 => b"[tty] kbdout lookup FAILED\n",
+        2 => b"[tty] kbdout attach FAILED\n",
+        3 => b"[tty] kbdout cap INVALID\n",
+        4 => b"[tty] kbdout first byte\n",
+        _ => return,
+    };
+    unsafe {
+        let seen = &raw const KBD_LOGGED;
+        if (*seen) & (1 << (step - 1)) != 0 {
+            return;
+        }
+        (*(&raw mut KBD_LOGGED)) |= 1 << (step - 1);
+    }
+    out_serial_gpu(msg);
 }
 
 fn kbd_char() -> Option<u8> {
@@ -105,6 +132,7 @@ fn kbd_char() -> Option<u8> {
         }
         let b = core::ptr::read_volatile(ptr.add(16 + (head & (cap - 1)) as usize));
         core::ptr::write_volatile(ptr as *mut u32, (head + 1) & (cap - 1));
+        kbd_log_once(4);
         Some(b)
     }
 }
