@@ -35,6 +35,43 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// 哨兵校验：`owner` 只可能是 0（无人持有）或 `cpu+1`（≤ MAX_CPUS+1）。
+    ///
+    /// 现场（0005 §12.13.2）：smp=4 的 `[LOCK] slow` 里 `owner` 读出来是
+    /// `0xffff8000` —— 内核栈地址的**高半**，典型"8 字节指针写进了 4 字节
+    /// 字段"。这里在每次加锁/查持有者时用一次 Relaxed load 做区间校验，
+    /// 一旦越界就把**当前 trap 的 int/rip 与 epi 阶段**打出来 —— 这比等到
+    /// 事后崩溃干净得多，能直接指认"是在哪条路径上被写坏的"。
+    #[inline]
+    fn check_owner_sane(&self, me: u32) {
+        let v = self.owner.load(Ordering::Relaxed);
+        if v <= crate::gdt::MAX_CPUS as u32 + 1 {
+            return;
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+            return;
+        }
+        crate::idt::serial_raw_hex_line("[OWNER] bad addr=", self as *const Self as u64);
+        crate::idt::serial_raw_hex_line("[OWNER] bad val=", v as u64);
+        crate::idt::serial_raw_hex_line("[OWNER] cpu=", me as u64);
+        let c = me as usize;
+        if c < crate::gdt::MAX_CPUS {
+            crate::idt::serial_raw_hex_line(
+                "[OWNER] int=",
+                crate::idt::LAST_TRAP_INT[c].load(Ordering::Relaxed),
+            );
+            crate::idt::serial_raw_hex_line(
+                "[OWNER] rip=",
+                crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed),
+            );
+            crate::idt::serial_raw_hex_line(
+                "[OWNER] epi=",
+                crate::idt::EPI_STAGE[c].load(Ordering::Relaxed),
+            );
+        }
+    }
+
     /// 当前持有者 CPU（None = 无人持有）。仅诊断用。
     #[inline]
     pub fn holder(&self) -> Option<u32> {
@@ -72,6 +109,7 @@ impl<T> SpinLock<T> {
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let me = crate::percpu::cpu_id();
+        self.check_owner_sane(me);
         self.check_reentry(me);
         let saved_flags: u64;
         unsafe {
@@ -106,6 +144,7 @@ impl<T> SpinLock<T> {
     }
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let me = crate::percpu::cpu_id();
+        self.check_owner_sane(me);
         self.check_reentry(me);
         let saved_flags: u64;
         unsafe {
