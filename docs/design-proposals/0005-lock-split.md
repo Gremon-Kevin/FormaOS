@@ -745,3 +745,27 @@ process::try_with_table(|procs| {      // ← 持 PROCS
 
 下一步：在这两个点加阶段标记（sysmgr 的 bootready gate / login 的 stdio
 建立），并考虑用 `-s` gdbstub 作为 QMP 失效时的备选取证手段。
+
+### 12.11.11 第二处"持 PROCS 打印"（已修）+ 阶段标记
+
+`dump_pty_holders`（`kernel/src/syscall/sys_poll.rs`）与 §12.11.10 的
+`[SCHED]` 快照是**同一类缺陷**：取 `table_locked()` 后对每个进程的每个 fd
+连打 4 行串口（10 个进程 ≈ 上百行），把最热的 PROCS 按在同步 PIO 上几十
+毫秒。现场完全对应：`no-prompt` 失败时串口恰好停在 `[PTY] stdio pid=6`
+这几行**中间**，之后再无输出，另一核卡在 `PROCS::lock`。
+
+已改为锁内定长拷贝（≤40 行）、锁外逐行打印（提交 `8573637`）。
+
+同时给 sysmgr 的 after-gate 轮询加了阶段标记（每 1 s 一行
+`[sysmgr] gate i=N`，提交 `2936c43`）：i 持续增长 = gate 一直没等到文件；
+i 停住 = 卡在某次 `access/nanosleep` 里。
+
+**实测**：`hello` PASS；登录采样 12 次 9 通过（无 `no-prompt`），随后 8 次
+里出现 1 次 `no-prompt`，停点**仍在 `[SCHED]` 快照最后一行之后**，且
+`gate i=` 一行都没出现（说明 sysmgr 的 `put_str` 走 tty→serial，此时已经
+发不出去；或根本没进 gate 循环）。
+
+结论：两处"持 PROCS 打印"已消除，但 `no-prompt` 仍未根治。剩余可疑点是
+`[SCHED]` 快照里**锁外**那段 `with_rq(cpu, …)` 循环 —— 若另一核在持
+runqueue 锁的情况下等 PROCS，则 BSP 在 IRQ 里取 RQ 同样会互锁。下一步：
+把 RQ 计数也改成"先取快照再打印"，或直接去掉这段诊断（它只在启动早期用）。
