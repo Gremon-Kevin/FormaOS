@@ -91,6 +91,14 @@ static void record(unsigned vcpu, uint64_t pc, uint64_t va, uint64_t val, unsign
     g_ring[idx].vcpu = vcpu;
     g_ring[idx].size = size;
     g_n++;
+    // out= 时立刻落盘：QMP `quit` 退出路径下 atexit 未必触发，
+    // 逐条写+flush 保证被强杀也留得下证据。
+    if (g_out && g_n <= 65536) {
+        fprintf(g_out, "[LOGGER] vcpu=%u pc=%llx va=%llx val=%llx sz=%u\n",
+                vcpu, (unsigned long long)pc, (unsigned long long)va,
+                (unsigned long long)val, size);
+        fflush(g_out);
+    }
 }
 
 static void mem_cb(unsigned vcpu, uint32_t info, uint64_t vaddr, void *ud) {
@@ -110,7 +118,14 @@ static void mem_cb(unsigned vcpu, uint32_t info, uint64_t vaddr, void *ud) {
 
 static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     (void)id;
+    static int once;
     size_t n = qemu_plugin_tb_n_insns(tb);
+    if (!once) {
+        once = 1;
+        FILE *f = g_out ? g_out : stderr;
+        fprintf(f, "[LOGGER] first tb: insns=%zu\n", n);
+        fflush(f);
+    }
     for (size_t i = 0; i < n; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint64_t va = qemu_plugin_insn_vaddr(insn);
