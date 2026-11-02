@@ -59,6 +59,7 @@ fn heartbeat_all() {
 
 /// 注入键盘 scancode(Set-1,与内核 HID 相同语义)
 pub fn kbd_inject(sc: u8) {
+    KEYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     unsafe { kapi::input_inject(1, &[sc]) };
 }
 
@@ -128,6 +129,32 @@ fn hid_to_ps2(u: u8) -> Option<(u8, bool)> {
 
 static mut KBD_PREV: [u8; 8] = [0; 8];
 
+/// 输入链路在**类驱动侧**的两段计数：
+///   收到几份 HID 报表 / 解出并注入了几个字节。
+/// 与内核侧的 `[HID] pushed/pops`、`[IN] inject` 对不上时，就能判断丢在
+/// "内核环→驱动"还是"驱动→注入"。
+static REPORTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static KEYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// klog 一行 `prefix + 0xHEX`。
+fn klog_hex(prefix: &str, v: u64) {
+    let mut buf = [0u8; 48];
+    let p = prefix.as_bytes();
+    let mut n = p.len().min(40);
+    buf[..n].copy_from_slice(&p[..n]);
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xF) as u8;
+        buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        n += 1;
+        if n >= buf.len() - 2 {
+            break;
+        }
+    }
+    buf[n] = b'\n';
+    n += 1;
+    klog(core::str::from_utf8(&buf[..n]).unwrap_or("[usbdrv]\n"));
+}
+
 /// 键盘 boot 报表(8B:[mods,res,k1..k6])→ 与上次差分逐键注入。
 /// 注:QEMU 挂 usb-kbd 后 send-key 只路由 USB HID;真机 USB 键盘同源。
 fn kbd_class_report(data: &[u8; 8]) {
@@ -191,6 +218,14 @@ fn hid_pump() -> u32 {
             first = false;
             klog("[usbdrv] first HID report\n");
         }
+        let n_rep = REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        if n_rep % 20 == 0 {
+            klog_hex("[usbdrv] reports=", n_rep);
+            klog_hex(
+                "[usbdrv] keys=",
+                KEYS.load(core::sync::atomic::Ordering::Relaxed),
+            );
+        }
         n += 1;
         match kind {
             1 => {
@@ -241,11 +276,26 @@ fn main() {
         klog(core::str::from_utf8(&line[..i]).unwrap_or("[usbdrv] main\n"));
     }
     klog("[usbdrv] starting (HID class; storage in kernel)\n");
+    // 心跳：每 3 s 打一次链路两段计数。失败启动时能直接看出停在
+    // "一份报表都没收到"还是"收到了但没注入"。
+    let mut last_beat = kapi::now_ns();
     loop {
         // 阻塞式报表泵:hid_read 空手时在内核阻塞(IRQ 灌入报表即唤醒,
         // 100ms 兜底重查心跳),驱动零轮询零 CPU;心跳/devmgr 心跳由兜底
         // 唤醒路径顺带驱动(每 100ms 至少一轮)。
         hid_pump();
         heartbeat_all();
+        let now = kapi::now_ns();
+        if now.saturating_sub(last_beat) > 3_000_000_000 {
+            last_beat = now;
+            klog_hex(
+                "[usbdrv] beat rep=",
+                REPORTS.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat keys=",
+                KEYS.load(core::sync::atomic::Ordering::Relaxed),
+            );
+        }
     }
 }
