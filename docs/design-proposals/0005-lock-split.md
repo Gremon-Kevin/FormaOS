@@ -885,3 +885,29 @@ tty 计数 `taken` 全为 0、连 `[tty] kbdout first byte` 都没有 —— 输
 | 内核注入+解码 | `[IN] inject` / `[IN] scan\|byte` | 0x14 / 10-5 |
 | tty 交付 | `[tty] in taken/pushed/flushed` | 10 / 10 / 10 |
 | login 消费 | `[login] line len=…` + `Password:` | 有 |
+
+### 12.11.16 输出设备上下文不可用于判定端点状态（QEMU 限制）
+
+想用"读回输出设备上下文的 EP state"区分两种情况：
+
+- 端点没被 Configure Endpoint 使能（EP state = Disabled）；
+- 使能了但设备一个报表都不投（EP state = Running，却没有完成事件）。
+
+实测（4 次采样，1 失败 3 通过）读数**完全相同**：
+
+```
+[EPC] devctx=0x45e0800
+[EPC] csz|slot=0x20_2          ← CSZ=32B, slot=2
+[EPC] slotd0=0x18300000         ← QEMU 写过（Address Device 填的 Slot Context）
+[EPC] slotd1=0x00060000
+[EPC] epd0..epd3 = 0           ← 端点项恒为 0
+[EPC] ic_d1=0x80038  ic_d2=0xb680001   ← 我自己写的输入上下文读得回来
+```
+
+即：**地址换算是对的**（Slot Context 与输入上下文都读到了正确的值），但
+QEMU 的 xHCI 在 Configure Endpoint 时**不回写 Output EP Context**，所以
+端点状态永远是 0，也就无法用它区分成败。
+
+结论：这条线索到此为止，已把该诊断删掉（提交 `35fad4f`），避免每次启动
+多打 20 行噪声。"有没有完成事件"（`[HID] pushed` / `[XR] deq` 是否前进）
+仍是唯一可信的判据。
