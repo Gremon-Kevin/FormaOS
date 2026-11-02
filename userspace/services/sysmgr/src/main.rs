@@ -281,9 +281,16 @@ fn wait_after_gate(svc: &Service) {
     put_str("[sysmgr] waiting for ");
     put_str(core::str::from_utf8(&svc.after[..svc.after.iter().position(|&c| c == 0).unwrap_or(0)]).unwrap_or("?"));
     put_str("\n");
-    for _ in 0..600 {
+    for i in 0..600 {
         if unsafe { libc::access(svc.after.as_ptr() as *const libc::c_char, libc::F_OK) } == 0 {
             return;
+        }
+        // 阶段标记：每 10 次（1 s）打一行，用来区分"gate 一直没等到"与
+        // "卡在某次 access/nanosleep 里"（后者会看到 n 停在原处）。
+        if i % 10 == 0 {
+            put_str("[sysmgr] gate i=");
+            put_u64(i as u64);
+            put_str("\n");
         }
         let req = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
         let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
