@@ -253,6 +253,15 @@ fn epi(cpu: usize, stage: u64) {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 注：这里曾试过"KERNEL_GS_BASE 高 16 位不是 0xffff 就报错"的 swapgs
+    // 失衡检测，实测**通过的启动里也报 32 次** —— per-CPU 基址在 identity
+    // 映射的低地址区（0x0c5…）本来就合法，判据不成立，已移除。
+    // 若再查 swapgs 失衡，正确做法是维护一张"已知 per-CPU 基址"表做**成员
+    // 判定**，而不是按地址范围猜（0005 §12.13）。
+    // 现场（smp>=3 内存破坏）：`[LOCK] slow` 里 owner 字段是 0xffff8000
+    // （内核栈地址的**高半**）、waiter_cpu 是 0x000054c6375adbd8 这种
+    // **用户栈形态**的地址 —— 指向"指针的一半被写进错误位置"或
+    // `percpu::cpu_id()` 读到垃圾，两种情况都值得再查。
     // 记录本核最后一条 trap（向量 + 被中断的 RIP）：某核"不再进定时器"时，
     // 由别的核把它停在哪里打出来（见 syscall::watchdog_check）。
     {
