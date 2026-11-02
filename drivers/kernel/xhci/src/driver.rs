@@ -2491,6 +2491,11 @@ unsafe fn configure_hid(
     trb.0[1] = (ic >> 32) as u32;
     trb.0[3] = (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | (((slot as u32) & 0xFF) << 24) | 1;
     cmd_wait(c, trb)?;
+    // 注：不要试图从**输出设备上下文**读端点状态来区分"端点没使能"与
+    // "使能了但不投报表"——实测（2026-11-02）QEMU 的 xHCI 只在 Address
+    // Device 时填 Slot Context，Configure Endpoint 不写回 EP Context：
+    // 成功与失败的启动里 `slotd0/slotd1` 都有值而 `epd0..3` 全是 0。
+    // 这条线索到此为止，端点状态只能从"有没有完成事件"间接判断。
     // 登记 + 首笔 IN 传输
     HID_DEVS.lock().push(HidDev { slot, ep: epid, kind, buf, errs: 0, parked_until: 0 });
     let mut t = Trb::zero();
