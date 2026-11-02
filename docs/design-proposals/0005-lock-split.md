@@ -706,3 +706,42 @@ cpu1 rip=0x0c4d3196  <SpinLock<Vec<Process>>>::lock+0xb6  SAME
 （8 s 超时，`rip=0x?`）。这比 10.4 s 的 `all services forked` 死锁更早，
 是新的、更靠前的现场——下一步优先查它（在 sysmgr 的 fork/exec 入口加阶段
 标记，并把 QMP 侧的 `-s` gdbstub 作为备选取证手段）。
+
+### 12.11.10 PROCS 长临界区：`[SCHED]` 快照在 IRQ 里持锁打印（已修）
+
+用户判断"更可能是 proc 的问题"，顺着这条线查到了具体代码：
+
+`dump_sched_once` 原本是
+
+```rust
+process::try_with_table(|procs| {      // ← 持 PROCS
+    serial_hex_line("[SCHED] snapshot …");
+    for cpu in .. { with_rq(cpu, …) }  // ← 顺带取每核 runqueue 锁
+    for p in procs.iter() { serial_hex_line(…); … }
+});
+```
+
+即：**在 timer IRQ 里、握着最热的 PROCS、逐行写串口，还取 RQ 锁**。串口
+是同步 PIO，一行几十微秒到毫秒级；整张表几十行，等于把 PROCS 在最坏的
+上下文里长期占住。§12.11.8 抓到的"两核同停在 `PROCS::lock` 的 `pause`"、
+以及多次 `no-prompt` 恰好停在 `[SCHED] thr …` 这一行之后不再输出，都与它
+吻合。
+
+已改为**锁内定长拷贝、锁外打印**（≤12 进程 × ≤4 线程，栈上数组，不分配、
+不打印、不取 RQ 锁），提交 `8e06c81`。
+
+同轮还做了两件事：
+
+- 移除上一版"每核持有锁表"（`held.rs`）：每次加锁/解锁多一次 `rdmsr` +
+  数组扫描，会扰动启动时序且 12 次采样零命中；改为一律用锁自带的 `owner`
+  字段（一次 Relaxed load）做重入检测（`[LOCK] REENTRY`）与持锁断言
+  （`sched::check_procs_held`，在 `schedule()`/`pick_next()` 入口检查
+  "是否握着 PROCS 进调度"，命中打 `[DEAD] procs_held_at/cpu/rip`）。
+  实测 `[DEAD]`/`[LOCK]` 均未命中 —— 这些启动里没有"持 PROCS 调度"，
+  也没有慢锁。
+- 修复后 12 次采样仍 8 通过，但 `no-prompt` 的停点后移到了服务启动链：
+  `[PTY] stdio pid=6 …`（login 建 stdio/pty）与
+  `[sysmgr] waiting for /State/.bootready`。两处 QMP 取寄存器仍超时。
+
+下一步：在这两个点加阶段标记（sysmgr 的 bootready gate / login 的 stdio
+建立），并考虑用 `-s` gdbstub 作为 QMP 失效时的备选取证手段。
