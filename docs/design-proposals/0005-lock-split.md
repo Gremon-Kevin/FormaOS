@@ -911,3 +911,42 @@ QEMU 的 xHCI 在 Configure Endpoint 时**不回写 Output EP Context**，所以
 结论：这条线索到此为止，已把该诊断删掉（提交 `35fad4f`），避免每次启动
 多打 20 行噪声。"有没有完成事件"（`[HID] pushed` / `[XR] deq` 是否前进）
 仍是唯一可信的判据。
+
+### 12.11.17 QEMU trace 定位：不是 HID，是**内核事件环消费停摆**
+
+用 `-trace usb_xhci_*`（脚本 `boot/test/_xhcitrace.js`，提交 `a4b6683`）拿到
+QEMU 侧证据。12 次采样（10 通过 / 2 失败），对照通过样本 xtr1 与失败样本
+xtr7：
+
+| 计数 | 通过 xtr1 | 失败 xtr7 |
+|---|---|---|
+| `ep_kick` s2e3（键盘） | 16258 | 15907 |
+| `ep_kick` s3e3 | 16166 | 15847 |
+| `xfer_start` s2e3 | **22** | **6** |
+| `xfer_success`（总量） | 306 | 290 |
+| `queue_event` | 399 | 383 |
+| `[XR] deq`（内核） | 37 → 57 | **恒 37**（53 个采样） |
+
+失败启动里 QEMU 照样收到门铃（1.6 万次）、照样起传输、**s2e3 的传输也照样
+完成**（`xfer_start` 与同指针的 `xfer_success` 都在）、事件也照样入队
+（383 次）——但内核的事件环消费游标 `deq` 从头到尾冻在 37。
+
+**结论：问题不在 USB/HID，而在内核的 xHCI 事件环消费。** QEMU 把事件写进
+环里，内核再也看不见；"键盘没输入"只是它的下游表现。
+
+可疑点（按可能性排序）：
+
+1. **ERDP 前瞻写（`ERDP_LEAD = 56`，即 `deq-8`）**：告诉硬件的消费位置比
+   实际落后 8 个槽。若硬件在此期间写满到该位置附近，会置 HSE 并停写；而
+   我们的消费者停在更前面，永远等不到新事件 —— 与"deq 冻结 + 事件仍在
+   入队"完全吻合。
+2. 事件环 cycle 位与 QEMU 的翻转时机不一致（QEMU 只在 Link TRB 的 TC 上
+   翻转 ccs）。
+3. 消费游标被某条路径多推了（例如 control_transfer 的等待循环与
+   drain_events 并发消费）。
+
+下一步（已明确）：在 `drain_events` 里加"停滞检测"——若 `queue_event` 侧
+（可用 USBSTS/ERDP 与环内 TRB 的 cycle 对比）显示环里有新事件而 `deq` 已
+>1 s 不动，就做一次**事件环重同步**：把 `evt_dequeue` 拨回 ERDP 指示的
+位置、按该位置 TRB 的 cycle 重置 `evt_cycle`、写 ERDP 清 EHB。这条既是
+诊断也是自愈。
