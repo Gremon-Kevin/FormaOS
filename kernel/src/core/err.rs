@@ -129,6 +129,16 @@ pub fn warn(code: Code, msg: &str) {
 }
 
 fn emit(level: u8, code: Code, msg: &str) {
+    // 结构化镜像：文本仍由 dmesg 输出（人读），同时在统一中枢里留一条
+    // 有域/码/长度的记录，便于崩溃后按时间线排查（AGENTS.md 单一职责：
+    // 文本→dmesg，结构化→diag，这里只是同一事件的两面，不是两套来源）。
+    crate::diag::record(
+        crate::diag::Domain::Diag,
+        code as u16,
+        level as u64,
+        msg.len() as u64,
+        0,
+    );
     let tag = tag_of(code);
     // "[err:" (5) + tag + "] " (2) + msg
     let mut buf = [0u8; MAX_MSG];
