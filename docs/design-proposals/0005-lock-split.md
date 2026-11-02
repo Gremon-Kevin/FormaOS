@@ -813,3 +813,37 @@ PROCS 跨串口打印（两处）、PROCS 跨 runqueue 锁、IRQ 里阻塞取 RQ
 `iters`（循环次数）、`kbd_hits`（`kbd_char()` 取到字节的次数）、
 `flush_err`（`pend.flush` 失败次数）。三个数一起看就能区分"循环停了"
 与"循环在跑但环里取不到"。
+
+### 12.11.14 更正：`[PTY] bytes in|out` 不是控制台输入的计数器
+
+在 tty 侧加了 `[tty] kbdout first byte` 与映射失败标记后，10 次采样的结果
+推翻上一条结论：
+
+| 样本 | `kbdout first byte` | `[IN] inject` | 结果 |
+|---|---|---|---|
+| 通过的启动 | **有** | 0x14 | shell |
+| `after-user` | 有 | 0x0a | 未推进 |
+| `after-password` | 有 | 0x10 | 未推进 |
+| `no-prompt` | **无** | 0 | 启动早停 |
+
+两个事实：
+
+1. `[PTY] bytes in|out` 在**通过的启动里也恒为 0** —— 它不是控制台输入的
+   计数器（控制台输入不走那条 `pty_write` 路径）。§12.11.13 据此推出的
+   "5 个字节没进 pty"**作废**。
+2. 剩下两类输入失败里，**tty 都已经从 `kbdout` 取到了字节**，映射也没失败。
+   所以断点不在 USB、不在内核解码、也不在 tty 读环，而在**更下游**：
+   tty 的行规程/写主端，或 login 侧的读取与响应。
+
+现在可靠的输入链路观测点（都验证过）：
+
+| 层 | 指标 | 通过 | 失败（输入类） |
+|---|---|---|---|
+| 内核环 | `[HID] pushed/pops` | 20 | 0 / 2 / 10（取决于形态） |
+| 类驱动 | `[usbdrv] beat rep/keys` | 20 | 0 或 10 |
+| 内核注入 | `[IN] inject` | 0x14 | 0 或 0x0a |
+| tty 读取 | `[tty] kbdout first byte` | 有 | 有 |
+
+下一步（尚未做）：在 tty 的 `libtty::tty_line_edit` 之后加"交付了多少字节
+给 pty master"的计数，与 `pend.flush` 的返回值一起打，就能区分"行规程吞掉"
+与"写主端失败/阻塞"。
