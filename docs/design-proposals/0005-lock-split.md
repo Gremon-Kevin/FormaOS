@@ -788,3 +788,28 @@ runqueue 锁的情况下等 PROCS，则 BSP 在 IRQ 里取 RQ 同样会互锁。
 至此 §12.11.8 抓到的"两核同停在 `PROCS::lock`"的三条可能来源都已处理：
 PROCS 跨串口打印（两处）、PROCS 跨 runqueue 锁、IRQ 里阻塞取 RQ。剩下的
 失败收敛到输入链路（`after-user`），与 proc 无关。
+
+### 12.11.13 输入链路端到端测量：断点在 tty→pty 那一段
+
+在 usbdrv 里加了类驱动侧两段计数（`[usbdrv] beat rep=/keys=`，每 3 s），
+配合内核已有的 `[HID] pushed/pops`、`[IN] scan|byte`、`[PTY] bytes in|out`，
+可以把整条链路一次性量出来。10 次采样（8 通过）的两个失败给出**两种**结论：
+
+| 样本 | usbdrv 收到报表 | 注入字节 | 内核解码 scan/byte | `[PTY] bytes in|out` |
+|---|---|---|---|---|
+| L4 | 0 | 0 | 0 / 0 | 0 |
+| L9 | **10** | **10** | **10 / 5** | **0** |
+
+- L4：HID 一份报表都没来（USB/枚举侧，另一条线）；
+- L9：**报表 → 注入 → 内核解码（5 字节）全部正常，但一个字节都没进 pty**，
+  且 `[PTY] write_fails == 0` —— 不是写失败，是**根本没写**。
+
+也就是说 5 个字节停在 `kbdout` 共享环里，tty 服务没有把它们交给 pty。tty
+的主循环里 `kbd_char()` 每轮都会抽环（约 10ms 一次），所以要么主循环卡在
+别处（例如 `pend.flush(mfd)` 写主端阻塞、`poll` 超时被拉长），要么
+`kbd_char()` 取不到。
+
+下一步（最小增量）：在 tty 主循环里加三个计数并周期打印 ——
+`iters`（循环次数）、`kbd_hits`（`kbd_char()` 取到字节的次数）、
+`flush_err`（`pend.flush` 失败次数）。三个数一起看就能区分"循环停了"
+与"循环在跑但环里取不到"。
