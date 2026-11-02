@@ -135,6 +135,11 @@ static mut KBD_PREV: [u8; 8] = [0; 8];
 /// "内核环→驱动"还是"驱动→注入"。
 static REPORTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static KEYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 按 kind 分类的报表数，以及"键盘报表差分后一个扫描码都没产生"的次数。
+/// 用来区分"报表没来"与"报表来了但内容/差分没产出"。
+static RPT_KBD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RPT_MOUSE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static KBD_ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// klog 一行 `prefix + 0xHEX`。
 fn klog_hex(prefix: &str, v: u64) {
@@ -229,10 +234,16 @@ fn hid_pump() -> u32 {
         n += 1;
         match kind {
             1 => {
+                RPT_KBD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let before = KEYS.load(core::sync::atomic::Ordering::Relaxed);
                 ensure_device(b"usbkbd\0", CLS_KEYBOARD);
                 kbd_class_report(&buf);
+                if KEYS.load(core::sync::atomic::Ordering::Relaxed) == before {
+                    KBD_ZERO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
             }
             2 => {
+                RPT_MOUSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // usb-tablet/真机绝对定位鼠标:[0]=按钮 [1..2]=X [3..4]=Y [5]=dz
                 ensure_device(b"usbmouse\0", CLS_MOUSE);
                 unsafe { kapi::input_inject(2, &buf) };
@@ -295,6 +306,18 @@ fn main() {
             klog_hex(
                 "[usbdrv] beat keys=",
                 KEYS.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat kbd=",
+                RPT_KBD.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat mouse=",
+                RPT_MOUSE.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat zero=",
+                KBD_ZERO.load(core::sync::atomic::Ordering::Relaxed),
             );
         }
     }
