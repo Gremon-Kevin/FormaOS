@@ -687,3 +687,22 @@ cpu1 rip=0x0c4d3196  <SpinLock<Vec<Process>>>::lock+0xb6  SAME
    锁地址，重入即 panic 打印调用点），直接抓自死锁；
 2. 若确认是"持锁做 I/O/分配"，把该操作移出临界区（与 §12.2 同一原则）；
 3. 补一条 boot 期单测：fork/exec 并发下 PROCS 不出现 >1s 的持有。
+
+### 12.11.9 锁现场三件套（提交 `f14284d`）
+
+针对 §12.11.8 的"两核都在等 PROCS、没人在放"，把三种可能都做成可观测：
+
+1. **每核持有锁登记**（`sync/held.rs`，无锁原子数组，4 槽/核）；
+2. **同核重入检测**：`lock()` 进入时若本核已持有同一把锁，立刻无锁串口打印
+   `[LOCK] REENTRY cpu/addr/rip`（重入必然自旋到死，必须在自旋前报）；
+3. **锁序反转可见**：`report_slow` 增打 `locked=`、`waiter_holds=`、
+   `owner_holds=`；
+4. **自愈**（只在明确安全时）：持有者核 `IN_IDLE==1`（睡在 idle 的 `sti;hlt`
+   里，不可能在临界区），或 `locked=true` 但 `owner==0`（标志残留），则主动
+   释放并打印 `stole_from_idle` / `freed_stale`。
+
+**本轮 20 次采样没有复现 PROCS 死锁**，但抓到 2 次更早的停点：串口停在
+`[init] started sysmgr pid= 2`（约 9.3 s），且 QMP `info registers` 返回空
+（8 s 超时，`rip=0x?`）。这比 10.4 s 的 `all services forked` 死锁更早，
+是新的、更靠前的现场——下一步优先查它（在 sysmgr 的 fork/exec 入口加阶段
+标记，并把 QMP 侧的 `-s` gdbstub 作为备选取证手段）。
