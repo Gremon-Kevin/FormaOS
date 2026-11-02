@@ -549,6 +549,15 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         // 内核态帧的 SS 在长模式下不参与寻址（内核/AP 上可能是 0，实测 AP 上
         // 定时器嵌套帧就是 ss=0），只有回 ring 3 的帧才必须带 user SS。
         let ss_ok = f.cs != 0x23 || f.ss == 0x1B;
+        // 注（2026-11-02）：这里试过追加两条判据 —— `rflags.bit1 必须为 1`
+        // 与 `回用户态时 rip 必须落在低半区`，外加"内核栈底部哨兵"校验。
+        // 实测**通过的启动里也会各报 4 次**（哨兵 12 次），说明：
+        //   * 嵌套/内核帧的 rflags 不保证 bit1；
+        //   * 本系统的用户 RIP 可以落在高半区；
+        //   * `CUR_KSTACK[cpu]` 在 trap 时刻未必等于当前实际使用的栈
+        //     （内核线程/idle 栈未登记）。
+        // 三条都不成立，已移除（0005 §12.13.5）。哨兵写入保留在
+        // `pmm::kstack_guard_init`，等有正确的"当前栈"来源再用。
         if cs_ok && ss_ok {
             return;
         }

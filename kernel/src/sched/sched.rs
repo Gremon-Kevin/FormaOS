@@ -1061,6 +1061,10 @@ pub(crate) fn check_procs_held(site: u64) {
     }
 }
 
+/// 本核当前内核栈基址（物理），供 trap 出口校验栈底哨兵（§12.13.5）。
+pub static CUR_KSTACK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
 pub fn schedule() {
     check_procs_held(1);
     crate::prof::sched_enter(); // 临时:调度次数
@@ -2367,6 +2371,12 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
                 let kstk = t.kernel_stack_top;
                 if kstk != 0 {
                     gdt::set_kernel_stack(kstk);
+                }
+                // 记录本核当前内核栈基址，供 trap 出口校验栈底哨兵
+                // （0005 §12.13.5）。
+                let c = crate::percpu::cpu_id() as usize;
+                if c < crate::gdt::MAX_CPUS {
+                    CUR_KSTACK[c].store(t.kernel_stack_phys, core::sync::atomic::Ordering::Relaxed);
                 }
             }
         }

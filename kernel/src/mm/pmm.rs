@@ -549,8 +549,36 @@ static KSTACK_MAP: [core::sync::atomic::AtomicU64; KSTACK_MAP_WORDS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; KSTACK_MAP_WORDS];
 
 /// 标记一段内核栈帧（alloc 之后立刻调用）。
-pub fn kstack_mark(phys: u64, frames: usize) {
-    // 同时摘掉这几页的恒等别名：如果残余崩溃的写者是经恒等映射写的，
+/// 内核栈底部哨兵（0005 §12.13.5）。
+///
+/// 内核栈自顶向下生长：top = base + KSTACK_FRAMES*4096，越界就是往 `base`
+/// 以下写。这里在 `base` 起始的 16 字节写一对固定图案，trap 出口回读校验
+/// —— 能直接抓到"栈溢出把 trap 帧/邻近结构写坏"这种形态。
+pub const KSTACK_GUARD_MAGIC: u64 = 0x4755_4152_444b_5354; // "GUARDKST"
+
+pub fn kstack_guard_init(phys: u64) {
+    if phys == 0 {
+        return;
+    }
+    unsafe {
+        let p = crate::vmm::phys_win(phys) as *mut u64;
+        core::ptr::write_volatile(p, KSTACK_GUARD_MAGIC);
+        core::ptr::write_volatile(p.add(1), !KSTACK_GUARD_MAGIC);
+    }
+}
+
+pub fn kstack_guard_ok(phys: u64) -> bool {
+    if phys == 0 {
+        return true;
+    }
+    unsafe {
+        let p = crate::vmm::phys_win(phys) as *const u64;
+        core::ptr::read_volatile(p) == KSTACK_GUARD_MAGIC
+            && core::ptr::read_volatile(p.add(1)) == !KSTACK_GUARD_MAGIC
+    }
+}
+
+pub fn kstack_mark(phys: u64, frames: usize) {    // 同时摘掉这几页的恒等别名：如果残余崩溃的写者是经恒等映射写的，
     // 它会在这里 #PF，RIP 就是写者（见 vmm_kernel::IDENTITY_GUARD）。
     crate::vmm::identity_unmap(phys, frames as u64 * PAGE_SIZE as u64);
     for i in 0..frames {

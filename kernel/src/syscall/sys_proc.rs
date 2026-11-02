@@ -588,6 +588,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
     };
     // 打标：这块栈只允许属主释放（见 pmm::kstack_mark）。
     pmm::kstack_mark(kstack_phys, process::KSTACK_FRAMES);
+    pmm::kstack_guard_init(kstack_phys);
     let kstack_top =
         vmm::phys_win(kstack_phys) as u64 + process::KSTACK_FRAMES as u64 * pmm::PAGE_SIZE as u64;
     let frame_size = core::mem::size_of::<TrapFrame>() as u64;
@@ -1442,6 +1443,7 @@ pub(super) fn sys_fork() -> i32 {
         }
     };
     pmm::kstack_mark(kstk_phys, process::KSTACK_FRAMES);
+    pmm::kstack_guard_init(kstk_phys);
     let kstk_top = vmm::phys_win(kstk_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;
 
     let frame_size = core::mem::size_of::<TrapFrame>() as u64;
