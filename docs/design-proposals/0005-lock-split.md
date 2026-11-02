@@ -769,3 +769,22 @@ i 停住 = 卡在某次 `access/nanosleep` 里。
 `[SCHED]` 快照里**锁外**那段 `with_rq(cpu, …)` 循环 —— 若另一核在持
 runqueue 锁的情况下等 PROCS，则 BSP 在 IRQ 里取 RQ 同样会互锁。下一步：
 把 RQ 计数也改成"先取快照再打印"，或直接去掉这段诊断（它只在启动早期用）。
+
+### 12.11.12 IRQ 里最后一个阻塞点：`with_rq`（已改非阻塞）
+
+`[SCHED]` 快照虽然已经"锁内拷贝、锁外打印"，但打印阶段仍对每个 CPU 调
+`with_rq`（自旋版）。IRQ 上下文里阻塞在任何锁上都是禁忌：被打断的代码可能
+正持着那把锁，它要等 IRQ 返回才可能放锁 —— 立刻互锁。
+
+改为 `try_with_rq`：拿不到就打 `[SCHED] rq busy cpu=` 跳过。同时加一行
+`[SCHED] snapshot done stage=N` 作为分界：停在这行前 = 卡在打印；停在之后
+= 卡在 tick 的后续。
+
+**实测（12 次登录采样）**：6 通过，失败全部是 `after-user`（输入类）。
+每一次失败里 `snapshot done` 的 stage 0/1/2 **都完整打印**，`rq busy` 为 0
+—— 说明快照不再卡住，"两核停在 PROCS 打印"这条路径已消除；本批没有再出现
+`no-prompt`。
+
+至此 §12.11.8 抓到的"两核同停在 `PROCS::lock`"的三条可能来源都已处理：
+PROCS 跨串口打印（两处）、PROCS 跨 runqueue 锁、IRQ 里阻塞取 RQ。剩下的
+失败收敛到输入链路（`after-user`），与 proc 无关。
