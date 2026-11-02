@@ -49,8 +49,26 @@ fn emit_bytes(frame: u64, data: &[u8]) {
 pub static FEED_SCANCODES: AtomicU64 = AtomicU64::new(0);
 pub static FEED_BYTES: AtomicU64 = AtomicU64::new(0);
 
-pub fn feed(sc: u8) {
-    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
+/// `(consumer_head, producer_tail)` —— 只读快照。
+///
+/// 环的**唯一所有者**是本模块（消费者是 tty，通过共享内存推进 head，没有
+/// 系统调用）。统一中枢要回答"输入到底有没有被消费"，只需采样这两个游标，
+/// 不必让 tty 再开一条上报通道（AGENTS.md 单一职责）。
+pub fn positions() -> (u32, u32) {
+    let frame = KBD_FRAME.load(Ordering::Acquire);
+    if frame == 0 {
+        return (0, 0);
+    }
+    unsafe {
+        let p = frame as *const u32;
+        (
+            core::ptr::read_volatile(p),
+            core::ptr::read_volatile(p.add(1)),
+        )
+    }
+}
+
+pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
     // 统一中枢：输入链路第 1 段（只入环，不打印；§12.17.5）。
     crate::diag::record(crate::diag::Domain::Input, 1, sc as u64, 0, 0);
     let frame = KBD_FRAME.load(Ordering::Acquire);

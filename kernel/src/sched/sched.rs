@@ -786,6 +786,18 @@ fn diag_input_tick() {
         ((crate::syscall::ENOSYS_COUNT.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
             | (crate::syscall::ENOSYS_LAST.load(Ordering::Relaxed) & 0xFFFF_FFFF),
     );
+    // 统一中枢：输入链路第 4 段（tty 是否消费）。环的所有者 kbdout 提供
+    // 只读游标快照，避免 tty 再开一条平行上报通道（AGENTS.md 单一职责）。
+    {
+        let (head, tail) = crate::driver::kbdout::positions();
+        crate::diag::record(
+            crate::diag::Domain::Input,
+            4,
+            head as u64,
+            tail as u64,
+            0,
+        );
+    }
 }
 
 /// Per-CPU heartbeat: tick counter at the last timer tick (detects a CPU that
