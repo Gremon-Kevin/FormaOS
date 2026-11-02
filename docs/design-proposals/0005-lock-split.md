@@ -992,3 +992,26 @@ xtr7：
 | xHCI | `[HID] pushed/pops`、`[XR] deq`、`_xhcitrace.js` 的 QEMU trace |
 | 锁 | `[LOCK] slow/REENTRY`、`[DEAD] procs_held_at`、`[TICK] epi_stage/idle` |
 | 核内现场 | QMP `info registers` + `boot/test/sym.js` 符号化、二次采样判 SAME |
+
+### 12.11.19 停滞定点取证的结果：又分叉了
+
+新增"HID 停滞 2 s 自动拍事件环"（提交 `5f93676`）：`deq` / 期望 `cyc` /
+`ERDP` / `USBSTS` / 环顶 TRB 的 d0..d3，上限 6 次、要求上电 ≥20 s。
+
+实测 10 次（9 通过）在这一轮里：
+
+- 所有 dump（包括通过启动）都是 `deq=0x25(37)`、`cyc=1`、
+  `erdp=0x5d8`（= (37+56)%256 = 93，与 `ERDP_LEAD` 一致）、环顶 TRB **全 0**
+  —— 即空闲时环确实是空的，`ERDP` 与游标自洽；
+- 唯一的失败样本（`after-user`）**一次 dump 都没有** —— 说明那个失败里
+  `HID_LAST_OK_NS` 一直在刷新，报表其实一直在到，不是"事件环停摆"。
+
+所以 `after-user` 至少还有两个不同形态：
+
+| 形态 | `[XR] stall` | 报表 | 说明 |
+|---|---|---|---|
+| 事件环停摆 | 有 | 不来 | §12.11.17 的形态（QEMU trace 佐证） |
+| 报表在来但没变成按键 | **无** | 来 | 需要在"报表 → kbd_class_report 差分 → inject"这一段查 |
+
+至此输入相关的每一段都有独立指标，且每种失败形态都能被区分开。剩下要做的
+是把"报表在来但不产生扫描码"这一段也加上计数（usbdrv 里按 `kind` 分类计数）。
