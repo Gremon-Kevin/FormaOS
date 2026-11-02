@@ -278,6 +278,40 @@ struct PendingInput {
     len: usize,
 }
 
+/// 输入交付链路的五个计数（tty 内部）：
+///   taken  从 kbdout 环取到的字节
+///   pushed  进入待投递缓冲（行规程交付的行 / Raw 字节）
+///   flushed 真正 write(pty master) 成功的字节
+///   drops   缓冲满被丢弃的字节
+///   partial flush 没能全部写完的次数
+/// 失败启动里这五个数一起看就能定位是"取到没交付""交付没写出去"还是"卡住"。
+static IN_TAKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IN_PUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IN_FLUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IN_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IN_PARTIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 打一行 `prefix=0xHEX` 到 stdout（与 tty 其它诊断同路径）。
+fn tty_hex(prefix: &str, v: u64) {
+    let mut buf = [0u8; 64];
+    let p = prefix.as_bytes();
+    let mut n = p.len().min(48);
+    buf[..n].copy_from_slice(&p[..n]);
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xF) as u8;
+        buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        n += 1;
+        if n >= buf.len() - 2 {
+            break;
+        }
+    }
+    buf[n] = b'\n';
+    n += 1;
+    // 必须走 out_serial_gpu：tty 的 fd 1 是 pty 主端，write(1) 不会出现在
+    // 串口日志里（上一版就是这样，一行都看不到）。
+    out_serial_gpu(&buf[..n]);
+}
+
 impl PendingInput {
     const fn new() -> Self {
         Self { buf: [0u8; 4096], len: 0 }
@@ -287,7 +321,9 @@ impl PendingInput {
         let n = data.len().min(space);
         self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
         self.len += n;
+        IN_PUSHED.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
         if n < data.len() {
+            IN_DROPS.fetch_add((data.len() - n) as u64, core::sync::atomic::Ordering::Relaxed);
             let msg = "[tty] input queue full, bytes dropped\n";
             let _ = unsafe {
                 libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
@@ -314,9 +350,35 @@ impl PendingInput {
         if off > 0 {
             self.buf.copy_within(off..self.len, 0);
             self.len -= off;
+            IN_FLUSHED.fetch_add(off as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+        if self.len != 0 {
+            IN_PARTIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         self.len == 0
     }
+}
+
+/// 每 500 ms 打一次输入交付计数（仅当 kbdout 有新消费时）。
+fn tty_beat() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST_TAKEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let taken = IN_TAKEN.load(Ordering::Relaxed);
+    if taken == LAST_TAKEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = now_ms();
+    if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < 500 {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    LAST_TAKEN.store(taken, Ordering::Relaxed);
+    tty_hex("[tty] in taken=", taken);
+    tty_hex("[tty] in pushed=", IN_PUSHED.load(Ordering::Relaxed));
+    tty_hex("[tty] in flushed=", IN_FLUSHED.load(Ordering::Relaxed));
+    tty_hex("[tty] in drops=", IN_DROPS.load(Ordering::Relaxed));
+    tty_hex("[tty] in partial=", IN_PARTIAL.load(Ordering::Relaxed));
 }
 
 fn main() {
@@ -463,6 +525,7 @@ fn main() {
             libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
         ];
+        tty_beat();
         // 超时 10ms：poll 在数据到达时立即返回（输入延迟与超时无关），
         // 超时只决定空闲重查周期。曾用 1ms：单核下每秒 1000 次唤醒，
         // 每次系统调用/调度往返耗掉可观的唯一 CPU。
@@ -558,6 +621,7 @@ fn main() {
         let mut ebuf = [0u8; 512];
         let mut elen = 0usize;
         while let Some(ch) = kbd_char() {
+            IN_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if ebuf.len() - elen < 3 {
                 staged!(7, { out_serial_gpu(&ebuf[..elen]) });
                 elen = 0;
