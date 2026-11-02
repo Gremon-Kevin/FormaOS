@@ -1247,3 +1247,45 @@ node boot/test/_plugprobe.js
 ```
 
 崩溃样本的尾部记录里，`pc` 就是写入指令 —— 用 `sym.js` 换算即可点名。
+
+### 12.16.4 第一次用插件抓到"崩前最后的写"——并发现崩溃形态是**跳到小地址/负 errno**
+
+smp=4 连跑 6 次（插件 + 环形缓冲 + `kptr=1`，只看"写内核栈区间且值是内核指针"）：
+
+| 样本 | 结果 | 异常 |
+|---|---|---|
+| L1 | shell | — |
+| L2 | no-prompt | `#DF` |
+| L3 | after-user | `#PF` |
+| L4 | no-prompt | — |
+| L5 | no-prompt | `#PF` |
+| L6 | no-prompt | `#PF` |
+
+用 `sym.js` 把崩溃样本尾部记录的 `pc` 换算成符号（示例 L2）：
+
+```
+pc=0xc4fffb1 trap_handler+0x2b1
+pc=0xc52d489 vmm::kernel::ensure_phys_mapping+0x9
+pc=0xc5452c9 SpinLock<()>::lock+0x9
+pc=0xc5435e0 SpinLock<sched::IrqWakeRing>::lock
+...  → 全部是往"自己这一帧"的栈槽写栈指针（正常栈保存）
+```
+
+**更关键的是崩溃点的寄存器组合**：
+
+| 样本 | RIP | CS | CR2 | PID |
+|---|---|---|---|---|
+| L5 | `0x93` | 0x08 | `0xfffffffffffffff2`（**-14 = -EFAULT**） | 1 |
+| L6 | `0x97` | 0x08 | `0xffffffffffffffda`（**-38 = -ENOSYS**） | 1 |
+
+即：**控制流跳到了一个极小地址（0x93 / 0x97，与历史现场的 0x800a 同类），
+而该地址处的"指令"访问了 `-EFAULT` / `-ENOSYS` 这样的负值**。
+
+这说明崩溃形态其实是：**某个返回码/错误码被当成了函数指针或返回地址**，
+而不是随机的"野写"。L5 尾部 100 条写记录只有**一个 PC**
+（`SpinLock<vga::Writer>::try_lock+0x1`）在同一栈槽反复写 —— 典型"故障 →
+返回 → 再故障"的重试循环。
+
+下一步（范围已收窄）：在 `iretq` 前后与 syscall 返回路径上校验
+"目标 RIP 是不是一个合法的代码地址"（现在只校验了 CS/SS）；配合插件的
+写记录，把"谁把 0x93 写进返回地址"直接抓出来。
