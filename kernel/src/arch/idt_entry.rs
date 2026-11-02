@@ -549,20 +549,32 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         // 内核态帧的 SS 在长模式下不参与寻址（内核/AP 上可能是 0，实测 AP 上
         // 定时器嵌套帧就是 ss=0），只有回 ring 3 的帧才必须带 user SS。
         let ss_ok = f.cs != 0x23 || f.ss == 0x1B;
-        // 注（2026-11-02）：这里试过追加两条判据 —— `rflags.bit1 必须为 1`
-        // 与 `回用户态时 rip 必须落在低半区`，外加"内核栈底部哨兵"校验。
-        // 实测**通过的启动里也会各报 4 次**（哨兵 12 次），说明：
-        //   * 嵌套/内核帧的 rflags 不保证 bit1；
-        //   * 本系统的用户 RIP 可以落在高半区；
-        //   * `CUR_KSTACK[cpu]` 在 trap 时刻未必等于当前实际使用的栈
-        //     （内核线程/idle 栈未登记）。
-        // 三条都不成立，已移除（0005 §12.13.5）。哨兵写入保留在
-        // `pmm::kstack_guard_init`，等有正确的"当前栈"来源再用。
-        if cs_ok && ss_ok {
+        // 目标 RIP 的**范围**校验（0005 §12.16.4）。
+        //
+        // 现场：A 类崩溃的 RIP 是 0x93 / 0x97 / 0x800a 这种极小值，CR2 是
+        // -EFAULT/-ENOSYS —— 控制流跳到了一个"错误码/小整数"上。这比随机
+        // 野写更具体：某个返回码被当成了返回地址。
+        //
+        // 规则（刻意只按"合法代码在哪"判断，不猜其它）：
+        //   * 回用户态：RIP 必须在 0x10000..2^47（用户代码段低半区）；
+        //   * 回内核态：RIP 要么在内核 identity 窗口 [0x0800_0000, 0x2000_0000)，
+        //     要么在高半区（phys 映射 0xffff8000_… / kmod 0xffff9608_…）。
+        let rip_ok = if f.cs == 0x23 {
+            f.rip >= 0x1_0000 && (f.rip >> 47) == 0
+        } else {
+            (f.rip >= 0x0800_0000 && f.rip < 0x2000_0000)
+                || f.rip >= 0xffff_8000_0000_0000
+        };
+        if cs_ok && ss_ok && rip_ok {
             return;
         }
         if N.fetch_add(1, Ordering::Relaxed) >= 4 {
             return;
+        }
+        if !rip_ok {
+            crate::idt::serial_hex_line("[IRET] BAD rip=", f.rip);
+            crate::idt::serial_hex_line("[IRET] BAD cs=", f.cs);
+            crate::idt::serial_hex_line("[IRET] BAD rsp|flags=", (f.rsp & 0xFFFF_FFFF) << 32 | (f.rflags & 0xFFFF_FFFF));
         }
         crate::idt::serial_line(&alloc::format!(
             "[IRET] BAD {}", describe_frame(next_rsp, cur_frame)
