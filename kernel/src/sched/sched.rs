@@ -556,56 +556,76 @@ pub fn dump_sched_once(now: u64) {
     if stage >= MARKS.len() || now < MARKS[stage] {
         return;
     }
-    // 注意：这里是定时器 IRQ 上下文，**不能分配内存**（堆锁可能正被被
-    // 打断的代码持有 → IRQ 里自旋 = 整机死锁）。全部用 serial_hex_line。
-    // 表锁被占则本 tick 跳过、下个 tick 重试（不能因此丢快照）。
+    // 锁内只做**拷贝**：不打印、不取 runqueue 锁、不分配。
+    //
+    // 这段原来是在 `try_with_table(|procs| { … serial_hex_line … })` 里直接
+    // 打印整张表 —— 等于在 timer IRQ 里、握着最热的 PROCS、逐行写串口，
+    // 还要顺带取每核 runqueue 锁。现场（0005 §12.11.8/§12.11.10）`no-prompt`
+    // 失败恰好停在 `[SCHED] thr …` 这一行，之后再无输出、另一核卡在
+    // `PROCS::lock` —— 与"锁被 IRQ 里的慢 I/O 长期占住"完全吻合。
+    const MAXP: usize = 12;
+    const MAXT: usize = 4;
+    // 每进程：(pid | state<<32, [(thr_v1, thr_v2); MAXT])
+    let mut snap: [(u64, [(u64, u64); MAXT]); MAXP] = [(0, [(0, 0); MAXT]); MAXP];
+    let mut nthr = [0u8; MAXP];
+    let mut nproc = 0usize;
     let dumped = process::try_with_table(|procs| {
+        for p in procs.iter() {
+            if matches!(p.state, ProcState::Free) || nproc >= MAXP {
+                continue;
+            }
+            snap[nproc].0 = (p.pid as u64) | ((p.state as u64) << 32);
+            let mut k = 0usize;
+            for t in p.threads.iter() {
+                if matches!(t.state, ThreadState::Free) || k >= MAXT {
+                    continue;
+                }
+                // tid | state<<32 | last_cpu<<40 | has_kstack<<48
+                let v1 = (t.tid as u64)
+                    | ((t.state as u64) << 32)
+                    | ((t.last_cpu as u64) << 40)
+                    | (((t.kstack_rsp != 0) as u64) << 48);
+                // pid | tid | kernel_stack_phys>>12 —— 两个线程同一 phys 即共栈。
+                let v2 = ((p.pid as u64) << 56)
+                    | ((t.tid as u64) << 48)
+                    | ((t.kernel_stack_phys >> 12) & 0xFFFF_FFFF);
+                snap[nproc].1[k] = (v1, v2);
+                k += 1;
+            }
+            nthr[nproc] = k as u8;
+            nproc += 1;
+        }
+        true
+    });
+    // 锁外打印：与"另一核等 PROCS"彻底解耦。
+    if dumped.is_some() {
         crate::idt::serial_hex_line("[SCHED] snapshot ticks=", now);
-    // 登录链路诊断：pty 进/出的字节数与写失败次数。失败启动时看这两个数：
-    //   in==0            → 按键根本没进 pty（tty 服务/驱动侧）
-    //   in>0 且 out==0   → 进了但没人读（login 侧/唤醒丢失）
-    crate::idt::serial_hex_line(
-        "[PTY] bytes in|out=",
-        ((crate::pty::PTY_BYTES_IN.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
-            | (crate::pty::PTY_BYTES_OUT.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF),
-    );
-    crate::idt::serial_hex_line(
-        "[PTY] write_fails=",
-        crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
-    );
-
+        // 登录链路诊断：pty 进/出的字节数与写失败次数。失败启动时看这两个数：
+        //   in==0            → 按键根本没进 pty（tty 服务/驱动侧）
+        //   in>0 且 out==0   → 进了但没人读（login 侧/唤醒丢失）
+        crate::idt::serial_hex_line(
+            "[PTY] bytes in|out=",
+            ((crate::pty::PTY_BYTES_IN.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF)
+                << 32)
+                | (crate::pty::PTY_BYTES_OUT.load(core::sync::atomic::Ordering::Relaxed)
+                    & 0xFFFF_FFFF),
+        );
+        crate::idt::serial_hex_line(
+            "[PTY] write_fails=",
+            crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
+        );
         for cpu in 0..(RUNQ_CPUS as u32).min(8) {
             let n = with_rq(cpu, |q| q.count) as u64;
             crate::idt::serial_hex_line("[SCHED] rq cpu|count=", ((cpu as u64) << 32) | n);
         }
-        for p in procs.iter() {
-            if matches!(p.state, ProcState::Free) {
-                continue;
-            }
-            crate::idt::serial_hex_line(
-                "[SCHED] proc pid|state=",
-                (p.pid as u64) | ((p.state as u64) << 32),
-            );
-            for t in p.threads.iter() {
-                if matches!(t.state, ThreadState::Free) {
-                    continue;
-                }
-                // tid | state<<32 | last_cpu<<40 | has_kstack<<48
-                let v = (t.tid as u64)
-                    | ((t.state as u64) << 32)
-                    | ((t.last_cpu as u64) << 40)
-                    | (((t.kstack_rsp != 0) as u64) << 48);
-                crate::idt::serial_hex_line("[SCHED] thr tid|st|cpu|ksp=", v);
-                // pid | tid | kernel_stack_phys>>12 —— 两个线程同一 phys 即共栈。
-                crate::idt::serial_hex_line(
-                    "[SCHED] thr pid|tid|kphys=",
-                    ((p.pid as u64) << 56)
-                        | ((t.tid as u64) << 48)
-                        | ((t.kernel_stack_phys >> 12) & 0xFFFF_FFFF),
-                );
+        for i in 0..nproc {
+            crate::idt::serial_hex_line("[SCHED] proc pid|state=", snap[i].0);
+            for k in 0..nthr[i] as usize {
+                crate::idt::serial_hex_line("[SCHED] thr tid|st|cpu|ksp=", snap[i].1[k].0);
+                crate::idt::serial_hex_line("[SCHED] thr pid|tid|kphys=", snap[i].1[k].1);
             }
         }
-    });
+    }
     if dumped.is_some() {
         STAGE.store((stage + 1) as u8, Ordering::Relaxed);
     }
