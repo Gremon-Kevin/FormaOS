@@ -950,3 +950,45 @@ xtr7：
 >1 s 不动，就做一次**事件环重同步**：把 `evt_dequeue` 拨回 ERDP 指示的
 位置、按该位置 TRB 的 cycle 重置 `evt_cycle`、写 ERDP 清 EHB。这条既是
 诊断也是自愈。
+
+### 12.11.18 事件环扩槽（缓解）+ 放弃自动重同步
+
+**放弃的方案**：在 `drain_events` 里"cycle 不匹配就采纳生产者的 cycle"。
+危险在于空闲时环顶那条 TRB 只是上一圈的残留（dword3 非零、cycle 反），这条
+启发式会在**健康系统**上反复误判、翻转期望 cycle，把好系统弄坏。已弃用。
+
+**采用的缓解**：`RING_TRBS` 64 → 256（命令环 / 事件环 / EP 环统一）。事件环
+原来只用整页的 1/4（4096/16 = 256 槽，实际只配了 64），启动期枚举突发一旦
+让消费者落后一整圈，生产者的 cycle 位翻转后就永远对不上。环本来就按页分配，
+**不增加内存**；Link TRB 仍在索引 255（页内）。
+
+**实测**：12 次登录采样 8 通过；剩余失败里 `deq` 仍冻在 37 —— 说明"落后整
+圈"即使存在也不是唯一成因，根因仍未定位。本改动作为零成本缓解保留。
+
+## 12.12 现状小结（2026-11-02）
+
+**已修并验证**：
+
+- PROCS 跨串口打印三处（`dump_sched_once`、`dump_pty_holders`、IRQ 里的
+  `with_rq` 阻塞）—— 见 §12.11.10–12.11.12；
+- 内核栈延迟释放、栈帧打标、fd 分块、O_APPEND 真 EOF、per-CPU slab（99.5%
+  命中）、`owner_cpu` 双核共栈防线（§12.1–12.5）；
+- HID EP0 失败即放弃枚举 → 复位端点重试 3 次（§12.11.2）；
+- harness：注入送达校验、密码等待 10 s → 40 s（§12.11.15）。
+
+**仍未定位**：
+
+1. **xHCI 事件环消费停摆**（§12.11.17）：QEMU trace 证明事件被入队而内核
+   `deq` 冻结，是"HID 静默"类输入失败的根因所在。已扩槽缓解，未根治。
+2. **smp≥3 启动期内存破坏**（§12.9）：`RIP=0x800a` 类坏帧，约 25%。
+3. **启动早停**（`no-prompt`）：停在服务启动链（`started sysmgr` /
+   `all services forked` / `[PTY] stdio`），QMP 取寄存器常超时。
+
+**可用的取证设施**（都已验证在成功路径上非零）：
+
+| 用途 | 入口 |
+|---|---|
+| 输入链路 | `[usbdrv] beat rep/keys`、`[IN] scan|byte`、`[tty] in taken/pushed/flushed`、`[login] line len=` |
+| xHCI | `[HID] pushed/pops`、`[XR] deq`、`_xhcitrace.js` 的 QEMU trace |
+| 锁 | `[LOCK] slow/REENTRY`、`[DEAD] procs_held_at`、`[TICK] epi_stage/idle` |
+| 核内现场 | QMP `info registers` + `boot/test/sym.js` 符号化、二次采样判 SAME |
