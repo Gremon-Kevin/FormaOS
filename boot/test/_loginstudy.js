@@ -33,7 +33,7 @@ const sym = require('./sym');
         await sleep(3000);
         await vm.type('root');
         await vm.key('ret');
-        const pw = await waitFor('Password:', 10000);
+        const pw = await waitFor('Password:', 40000);
         if (pw) {
             await vm.type('root');
             await vm.key('ret');

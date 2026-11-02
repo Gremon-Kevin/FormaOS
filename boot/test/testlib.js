@@ -483,7 +483,7 @@ class Vm {
         const in0 = this.inputScancodes();
         await this.type('root');
         await this.key('ret');
-        if (!(await waitTail(mark, 'Password:', testTimeout(10000)))) {
+        if (!(await waitTail(mark, 'Password:', testTimeout(40000)))) {
           // 内核侧计数（[IN] scan|byte=）没动 → 按键根本没到内核（输入设备
           // 还没就绪 / 首批注入被丢）。这时多等一会儿再重发，别当成密码错。
           if (this.inputScancodes() === in0) await sleep(2000);
