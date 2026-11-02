@@ -51,6 +51,8 @@ pub static FEED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub fn feed(sc: u8) {
     FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
+    // 统一中枢：输入链路第 1 段（只入环，不打印；§12.17.5）。
+    crate::diag::record(crate::diag::Domain::Input, 1, sc as u64, 0, 0);
     let frame = KBD_FRAME.load(Ordering::Acquire);
     if frame == 0 {
         return;

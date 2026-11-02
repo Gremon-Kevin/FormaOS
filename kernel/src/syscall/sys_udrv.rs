@@ -73,6 +73,8 @@ pub static INJECT_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 
 pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
     INJECT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // 统一中枢：输入链路第 2 段（类驱动注入）。
+    crate::diag::record(crate::diag::Domain::Input, 2, kind, len, 0);
     if root_guard() != 0 {
         return EPERM;
     }

@@ -381,6 +381,8 @@ pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     match &r {
         Ok(n) => {
             PTY_BYTES_IN.fetch_add(*n as u64, core::sync::atomic::Ordering::Relaxed);
+            // 统一中枢：输入链路第 3 段（写进 pty）。只入环，不打印。
+            crate::diag::record(crate::diag::Domain::Input, 3, *n as u64, idx as u64, 0);
         }
         Err(_) => {
             PTY_WRITE_FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
