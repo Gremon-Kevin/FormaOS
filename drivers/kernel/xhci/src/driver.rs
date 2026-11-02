@@ -1016,6 +1016,50 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                 if HID_LAST_OK_NS == 0 {
                     HID_LAST_OK_NS = now;
                 }
+                // 停滞 2 s 的定点取证：只拍"事件环此刻长什么样"这几行。
+                // 这是 §12.11.17 的最后一环——QEMU trace 已证明事件被入队而
+                // 我们看不见，这里要拿到"我们卡在哪个索引/期望什么 cycle/
+                // 硬件写的 TRB 是什么样"，才能判定是 cycle 错位、ERDP/EHB
+                // 处理问题，还是硬件根本没写到我们看的位置。
+                {
+                    static STALL_N: AtomicU32 = AtomicU32::new(0);
+                    if now.saturating_sub(HID_FIRST_NS) > 20_000_000_000
+                        && now.saturating_sub(HID_LAST_OK_NS) > 2_000_000_000
+                        && STALL_N.load(AtomicOrdering::Relaxed) < 6
+                    {
+                        if let Some(g) = XHCI.try_lock() {
+                            if let Some(c) = g.as_ref() {
+                                if STALL_N.fetch_add(1, AtomicOrdering::Relaxed) < 6 {
+                                    ksupport::idt::serial_hex_line(
+                                        "[XR] stall deq=",
+                                        c.evt_dequeue as u64,
+                                    );
+                                    ksupport::idt::serial_hex_line(
+                                        "[XR] stall cyc=",
+                                        c.evt_cycle as u64,
+                                    );
+                                    let erdp = read64(runtime_base(c).add(0x20), 0x18);
+                                    ksupport::idt::serial_hex_line("[XR] stall erdp=", erdp);
+                                    ksupport::idt::serial_hex_line(
+                                        "[XR] stall usbsts=",
+                                        read32(c.base, 0x04) as u64,
+                                    );
+                                    let p =
+                                        (c.evt_ring as *mut u32).add(c.evt_dequeue * 4).cast::<u8>();
+                                    for (k, off) in
+                                        [(0u64, 0usize), (1, 4), (2, 8), (3, 12)]
+                                    {
+                                        let v = read32(p, off) as u64;
+                                        ksupport::idt::serial_hex_line(
+                                            "[XR] stall d=",
+                                            (k << 32) | v,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // 只在"系统已经跑起来（≥45s，启动/登录期不算）+ 空闲 ≥3s"
                 // 时取证，避免配额被启动期的正常空闲吃掉。
                 if HID_DIAG
