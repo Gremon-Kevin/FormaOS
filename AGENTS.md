@@ -29,6 +29,15 @@
 - Page tables, COW, boot assembly, linker scripts, and target JSON are high-risk.
 - Before editing, locate direct callers with `rg`; verify only the narrowest relevant check.
 - Do not scan the entire `userspace/` tree or historical documentation for a narrow task.
+- **单一职责：同一件事只能有一个模块、一个 API 做。**
+  绝不出现"同功能多个实现/多个 API/多个计数器"并存。新增能力时先找现有
+  的唯一入口并扩展它；若必须替换，就在同一次改动里删掉旧路径（并同步更新
+  测试与文档）。典型反面例子（本仓库实际踩过）：
+  * 输入链路同时存在 `kbdout` 共享环、`uartchan`、`SYS_UDRV_INPUT_INJECT`、
+    pty 写入四套计数，口径不一致导致连续五次误判；
+  * 诊断打印同时存在 `serial_line` / `serial_hex_line` / `dmesg::log` /
+    `klog` / `err::warn` 多条路径。结构化事件统一走 `kernel/src/core/diag.rs`
+    （`Domain → code → a/b/c`），不要再新增平行通道。
 
 ## Verification
 

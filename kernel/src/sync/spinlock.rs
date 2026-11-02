@@ -97,6 +97,13 @@ impl<T> SpinLock<T> {
             return;
         }
         crate::idt::serial_raw_hex_line("[LOCK] REENTRY cpu=", me as u64);
+        crate::diag::record(
+            crate::diag::Domain::Sync,
+            0x0002,
+            self as *const Self as u64,
+            me as u64,
+            0,
+        );
         crate::idt::serial_raw_hex_line("[LOCK] REENTRY addr=", self as *const Self as u64);
         let c = me as usize;
         if c < crate::gdt::MAX_CPUS {
@@ -190,30 +197,24 @@ impl<T> SpinLock<T> {
         }
         let owner = self.owner.load(Ordering::Relaxed);
         let owner_cpu = owner.wrapping_sub(1);
-        crate::idt::serial_raw_hex_line(
-            "[LOCK] slow addr=",
+        // 统一中枢（Sync 域）：慢获取/重入都进同一棵树，崩溃时能倒出时间线。
+        crate::diag::record(
+            crate::diag::Domain::Sync,
+            0x0001,
             self as *const Self as u64,
+            owner_cpu as u64,
+            me as u64,
         );
-        crate::idt::serial_raw_hex_line("[LOCK] waiter_cpu=", me as u64);
-        crate::idt::serial_raw_hex_line("[LOCK] owner_cpu=", owner_cpu as u64);
-        crate::idt::serial_raw_hex_line(
-            "[LOCK] locked=",
-            self.locked.load(Ordering::Relaxed) as u64,
+        crate::diag::emit(
+            crate::diag::Domain::Sync,
+            0x0001,
+            self as *const Self as u64,
+            ((owner_cpu as u64) << 32) | (me as u64),
+            crate::idt::LAST_TRAP_RIP[me as usize].load(Ordering::Relaxed),
         );
         let oc = owner_cpu as usize;
         if owner != 0 && oc < crate::gdt::MAX_CPUS {
-            crate::idt::serial_raw_hex_line(
-                "[LOCK] owner_epi=",
-                crate::idt::EPI_STAGE[oc].load(Ordering::Relaxed),
-            );
-            crate::idt::serial_raw_hex_line(
-                "[LOCK] owner_int=",
-                crate::idt::LAST_TRAP_INT[oc].load(Ordering::Relaxed),
-            );
-            crate::idt::serial_raw_hex_line(
-                "[LOCK] owner_rip=",
-                crate::idt::LAST_TRAP_RIP[oc].load(Ordering::Relaxed),
-            );
+
             // 自愈：持有者就睡在 idle 的 `sti; hlt` 里 —— 它不可能正在
             // 临界区执行（持锁期间 IF=0，halt 后永远醒不来）。这种"锁被
             // 闲置核永久占住"只能主动放掉，否则整机就此停摆。

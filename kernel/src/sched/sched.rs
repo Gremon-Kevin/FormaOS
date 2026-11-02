@@ -1051,14 +1051,18 @@ pub(crate) fn check_procs_held(site: u64) {
         return;
     }
     let cpu = crate::percpu::cpu_id() as usize;
-    crate::idt::serial_raw_hex_line("[DEAD] procs_held_at=", site);
-    crate::idt::serial_raw_hex_line("[DEAD] cpu=", cpu as u64);
-    if cpu < crate::gdt::MAX_CPUS {
-        crate::idt::serial_raw_hex_line(
-            "[DEAD] rip=",
-            crate::idt::LAST_TRAP_RIP[cpu].load(core::sync::atomic::Ordering::Relaxed),
-        );
-    }
+    let rip = if cpu < crate::gdt::MAX_CPUS {
+        crate::idt::LAST_TRAP_RIP[cpu].load(core::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    };
+    crate::diag::emit(
+        crate::diag::Domain::Sched,
+        0x0001,
+        site,
+        cpu as u64,
+        rip,
+    );
 }
 
 /// 本核当前内核栈基址（物理），供 trap 出口校验栈底哨兵（§12.13.5）。

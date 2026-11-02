@@ -858,7 +858,13 @@ pub fn watchdog_check(my_cpu: u32) {
             continue;
         }
         SILENT_REPORTED[c].store(lt, core::sync::atomic::Ordering::Relaxed);
-        crate::idt::serial_line("[TICK] cpu silent (no timer for >3s)");
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            0x0002,
+            c as u64,
+            crate::idt::LAST_TRAP_INT[c].load(core::sync::atomic::Ordering::Relaxed),
+            crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
         crate::idt::serial_hex_line("[TICK] cpu=", c as u64);
         crate::idt::serial_hex_line("[TICK] ticks_ago=", now.saturating_sub(lt));
         crate::idt::serial_hex_line(
