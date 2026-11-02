@@ -90,6 +90,18 @@ pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
     PROCS.lock()
 }
 
+/// 本核当前是否持有进程表锁。
+///
+/// 用于致命模式断言：**持有 PROCS 时进入调度/IPC 等待**会把整机锁死
+/// （另一个核要 PROCS → 自旋；本核在等别人 → 双向等待）。现场
+/// （0005 §12.11.8）正是 fork 完服务后两个核都停在 `PROCS::lock` 的
+/// `pause` 上，所以这里要能直接回答"调度时有没有握着 PROCS"。
+///
+/// 实现只用锁自带的 owner 字段（一次 Relaxed load），无额外记账开销。
+pub fn procs_held_here() -> bool {
+    PROCS.holder() == Some(crate::percpu::cpu_id())
+}
+
 /// 取证快照条目:活进程的 (pid, name, 用户页目录物理地址)。
 #[derive(Clone, Copy)]
 pub struct AuditProc {

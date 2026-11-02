@@ -977,7 +977,32 @@ fn restore_current_address_space() {
 }
 
 /// Request a reschedule at the next trap-stub boundary.
+/// 致命模式断言：持有进程表锁时进入调度/IPC 等待。
+///
+/// 这是"整机双向锁死"的经典形态：本核握着 PROCS 去等（另一个核/事件），
+/// 而另一个核要 PROCS → 两个核都停在 `PROCS::lock` 的 `pause` 上，谁也
+/// 不会推进。现场见 0005 §12.11.8。用无锁串口打印，site 用来区分入口。
+pub(crate) fn check_procs_held(site: u64) {
+    if !crate::process::procs_held_here() {
+        return;
+    }
+    static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let cpu = crate::percpu::cpu_id() as usize;
+    crate::idt::serial_raw_hex_line("[DEAD] procs_held_at=", site);
+    crate::idt::serial_raw_hex_line("[DEAD] cpu=", cpu as u64);
+    if cpu < crate::gdt::MAX_CPUS {
+        crate::idt::serial_raw_hex_line(
+            "[DEAD] rip=",
+            crate::idt::LAST_TRAP_RIP[cpu].load(core::sync::atomic::Ordering::Relaxed),
+        );
+    }
+}
+
 pub fn schedule() {
+    check_procs_held(1);
     crate::prof::sched_enter(); // 临时:调度次数
     set_resched(true);
 }
@@ -1073,6 +1098,7 @@ pub fn mark_sig_armed(pid: u32) {
 }
 
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
+    check_procs_held(2);
     // 内核栈延迟释放：退休的栈要等本核确实离开它之后才还给 PMM
     // （见 process_table::retire_kstack —— 提前释放会让堆把栈覆盖成数据）。
     crate::process::drain_kstack_graveyard();

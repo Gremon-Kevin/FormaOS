@@ -10,7 +10,6 @@
 //   spinlock.rs -> crate::sync::{SpinLock, Mutex, Condvar}
 pub mod condvar;
 pub mod gate;
-pub mod held;
 pub mod mutex;
 pub mod spinlock;
 

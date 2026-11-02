@@ -2,8 +2,6 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::sync::held;
-
 /// 慢获取阈值：自旋这么多次还没拿到，就报一次现场。
 ///
 /// 每轮至少一次 `spin_loop`（退避后可达 64 次），1<<17 轮量级是几十毫秒——
@@ -37,29 +35,44 @@ impl<T> SpinLock<T> {
         }
     }
 
-    /// 同核重入检测（只报一次/每 8 次限流，无锁串口）。
-    fn check_reentry(&self) {
-        let me = crate::percpu::cpu_id() as usize;
-        let addr = self as *const Self as u64;
-        if held::has(me, addr) {
-            static N: AtomicU32 = AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::idt::serial_raw_hex_line("[LOCK] REENTRY cpu=", me as u64);
-                crate::idt::serial_raw_hex_line("[LOCK] REENTRY addr=", addr);
-                let rip = if me < crate::gdt::MAX_CPUS {
-                    crate::idt::LAST_TRAP_RIP[me].load(Ordering::Relaxed)
-                } else {
-                    0
-                };
-                crate::idt::serial_raw_hex_line("[LOCK] REENTRY rip=", rip);
-            }
+    /// 当前持有者 CPU（None = 无人持有）。仅诊断用。
+    #[inline]
+    pub fn holder(&self) -> Option<u32> {
+        let v = self.owner.load(Ordering::Relaxed);
+        if v == 0 {
+            None
+        } else {
+            Some(v - 1)
+        }
+    }
+
+    /// 同核重入：本核已经持有这把锁。
+    ///
+    /// 重入必然自旋到死，所以必须在进入自旋**之前**报出来。判断只用
+    /// `owner` 字段（一次 Relaxed load），不加任何额外开销。
+    #[inline]
+    fn check_reentry(&self, me: u32) {
+        if self.owner.load(Ordering::Relaxed) != me + 1 {
+            return;
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+            return;
+        }
+        crate::idt::serial_raw_hex_line("[LOCK] REENTRY cpu=", me as u64);
+        crate::idt::serial_raw_hex_line("[LOCK] REENTRY addr=", self as *const Self as u64);
+        let c = me as usize;
+        if c < crate::gdt::MAX_CPUS {
+            crate::idt::serial_raw_hex_line(
+                "[LOCK] REENTRY rip=",
+                crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed),
+            );
         }
     }
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        // 重入在 try_lock 上不会死锁（拿不到就返回 None），但仍值得报一次：
-        // 同一核持有这把锁期间再来拿，说明上层的临界区设计有问题。
-        self.check_reentry();
+        let me = crate::percpu::cpu_id();
+        self.check_reentry(me);
         let saved_flags: u64;
         unsafe {
             core::arch::asm!(
@@ -74,9 +87,7 @@ impl<T> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            let me = crate::percpu::cpu_id();
             self.owner.store(me + 1, Ordering::Relaxed);
-            held::push(me as usize, self as *const Self as u64);
             Some(SpinLockGuard { lock: self, saved_flags })
         } else {
             // 恢复进入时的中断状态,而不是无条件 sti。try_lock 的调用方
@@ -94,6 +105,8 @@ impl<T> SpinLock<T> {
         }
     }
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let me = crate::percpu::cpu_id();
+        self.check_reentry(me);
         let saved_flags: u64;
         unsafe {
             core::arch::asm!(
@@ -105,9 +118,6 @@ impl<T> SpinLock<T> {
         }
         let mut backoff = 1u32;
         let mut spins: u32 = 0;
-        // 同核重入：本核已经持有这把锁，再拿必然自旋到死。必须在进入自旋
-        // **之前**报出来（拿到之后就不可能是重入了）。
-        self.check_reentry();
         while self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -121,29 +131,26 @@ impl<T> SpinLock<T> {
             if spins < SLOW_SPINS {
                 spins += 1;
                 if spins == SLOW_SPINS {
-                    self.report_slow();
+                    self.report_slow(me);
                 }
             }
         }
-        self.check_reentry();
-        let me = crate::percpu::cpu_id();
         self.owner.store(me + 1, Ordering::Relaxed);
-        held::push(me as usize, self as *const Self as u64);
         SpinLockGuard {
             lock: self,
             saved_flags,
         }
     }
+
     /// 等锁超过阈值时的现场取证（无锁输出，绝不会再被串口锁兜住）。
-    fn report_slow(&self) {
+    fn report_slow(&self, me: u32) {
         static REPORTS: AtomicU32 = AtomicU32::new(0);
         // 全局限流：一次卡死通常有多把锁排队，前几条足够定位。
         if REPORTS.fetch_add(1, Ordering::Relaxed) >= 12 {
             return;
         }
-        let me = crate::percpu::cpu_id();
         let owner = self.owner.load(Ordering::Relaxed);
-        let owner_cpu = owner.wrapping_sub(1) as usize;
+        let owner_cpu = owner.wrapping_sub(1);
         crate::idt::serial_raw_hex_line(
             "[LOCK] slow addr=",
             self as *const Self as u64,
@@ -154,32 +161,27 @@ impl<T> SpinLock<T> {
             "[LOCK] locked=",
             self.locked.load(Ordering::Relaxed) as u64,
         );
-        // 等锁的这个核自己还拿着哪些锁（锁序反转时能直接看出来）。
-        held::dump(me as usize, "[LOCK] waiter_holds=");
-        if owner != 0 && owner_cpu < crate::gdt::MAX_CPUS {
-            held::dump(owner_cpu, "[LOCK] owner_holds=");
+        let oc = owner_cpu as usize;
+        if owner != 0 && oc < crate::gdt::MAX_CPUS {
             crate::idt::serial_raw_hex_line(
                 "[LOCK] owner_epi=",
-                crate::idt::EPI_STAGE[owner_cpu].load(Ordering::Relaxed),
+                crate::idt::EPI_STAGE[oc].load(Ordering::Relaxed),
             );
             crate::idt::serial_raw_hex_line(
                 "[LOCK] owner_int=",
-                crate::idt::LAST_TRAP_INT[owner_cpu].load(Ordering::Relaxed),
+                crate::idt::LAST_TRAP_INT[oc].load(Ordering::Relaxed),
             );
             crate::idt::serial_raw_hex_line(
                 "[LOCK] owner_rip=",
-                crate::idt::LAST_TRAP_RIP[owner_cpu].load(Ordering::Relaxed),
+                crate::idt::LAST_TRAP_RIP[oc].load(Ordering::Relaxed),
             );
             // 自愈：持有者就睡在 idle 的 `sti; hlt` 里 —— 它不可能正在
             // 临界区执行（持锁期间 IF=0，halt 后永远醒不来）。这种"锁被
             // 闲置核永久占住"只能主动放掉，否则整机就此停摆。
-            if crate::sched::IN_IDLE[owner_cpu].load(Ordering::Relaxed) == 1 {
+            if crate::sched::IN_IDLE[oc].load(Ordering::Relaxed) == 1 {
                 self.owner.store(0, Ordering::Relaxed);
                 self.locked.store(false, Ordering::Release);
-                crate::idt::serial_raw_hex_line(
-                    "[LOCK] stole_from_idle owner=",
-                    owner_cpu as u64,
-                );
+                crate::idt::serial_raw_hex_line("[LOCK] stole_from_idle owner=", oc as u64);
             }
         } else if owner == 0 {
             // locked=true 却没有任何持有者：标志残留（守护者已消失）。
@@ -212,9 +214,6 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
-        let addr = self.lock as *const SpinLock<T> as u64;
-        let me = crate::percpu::cpu_id();
-        held::remove(me as usize, addr);
         self.lock.owner.store(0, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
         unsafe {
