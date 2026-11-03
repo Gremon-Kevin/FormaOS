@@ -429,13 +429,37 @@ class Vm {
       await new Promise(resolve => {
         const s = net.connect(this.serialPort, '127.0.0.1', () => {
           this.serialSock = s;
-          s.on('data', d => { this.serialBuf += d.toString('utf8'); });
+          s.on('data', d => {
+            this.serialBuf += d.toString('utf8');
+            this.lastSerial = Date.now();
+            // FORMA_FAST_FAIL=1：一旦出现崩溃签名立刻杀 QEMU，把单次采样从
+            // 91–222 s 压到 ~40 s，这样"每臂 ≥10 次"的 A/B 才跑得动（§12.23.3）。
+            if (process.env.FORMA_FAST_FAIL === '1' && !this.fastFailed &&
+                /\[FAULT\] (pf|ud) rip outside code=|KERNEL EXCEPTION|KERNEL PANIC/.test(this.serialBuf)) {
+              this.fastFailed = true;
+              try { this.proc.kill('SIGKILL'); } catch {}
+            }
+          });
           s.on('error', () => {});
           resolve();
         });
         s.once('error', () => { try { s.destroy(); } catch {} resolve(); });
       });
       if (!this.serialSock) await sleep(100);
+    }
+    // FORMA_FAST_STALL=<秒>：串口静默超过该秒数即判"停摆"并杀 QEMU。
+    // 停摆是当前最常见的失败形态（91/222 s 空等），压到 25 s 才能做大样本 A/B。
+    if (process.env.FORMA_FAST_STALL) {
+      const ms = parseInt(process.env.FORMA_FAST_STALL, 10) * 1000;
+      this._stall = setInterval(() => {
+        if (this.fastFailed) return;
+        if (this.lastSerial && Date.now() - this.lastSerial > ms) {
+          this.fastFailed = true;
+          this.stalled = true;
+          try { this.proc.kill('SIGKILL'); } catch {}
+          clearInterval(this._stall);
+        }
+      }, 500);
     }
     await this.waitForQmp(15000);
     if (this.spawnErr) throw new Error(`QEMU failed to start: ${this.spawnErr.message}`);
