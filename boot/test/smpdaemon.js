@@ -80,6 +80,12 @@ function main() {
         const rec = { ts: new Date().toISOString(), arm, case: kase, smp: Number(smp), secs, ...body };
         fs.appendFileSync(out, JSON.stringify(rec) + '\n', 'utf8');
         console.log(`pass=${rec.pass} stage=${rec.stage} ${secs}s fault=${rec.fault || '-'} exc=${rec.exc || '-'}`);
+        // 一次命中即可判定"这个改动没用"——不必跑满（§12.27 的教训）。
+        // FORMA_DAEMON_KEEP_GOING=1 时才继续跑完。
+        if ((rec.fault || rec.exc) && process.env.FORMA_DAEMON_KEEP_GOING !== '1') {
+            console.log('[daemon] hit an error -> stop early');
+            break;
+        }
     }
     console.log('[daemon] done');
 }
