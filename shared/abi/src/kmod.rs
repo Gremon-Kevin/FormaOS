@@ -48,7 +48,7 @@
 // ---------------------------------------------------------------------------
 
 /// ABI 版本；内核与 kmod 双侧编译时断言一致。
-pub const KMOD_ABI_VERSION: u32 = 2;
+pub const KMOD_ABI_VERSION: u32 = 3;
 
 /// kmod 槽位 VA 基址（PML4[300]）。装载器用它 + slot 序号算链接基址。
 pub const KMOD_AREA_BASE: u64 = 0xFFFF_9600_0000_0000;
@@ -116,10 +116,27 @@ pub type Kfn_outl = unsafe extern "sysv64" fn(port: u16, value: u32);
 /// (size, align) -> ptr；0 = 失败。配对 [`KmodApi::free`]。
 pub type Kfn_alloc = unsafe extern "sysv64" fn(size: usize, align: usize) -> *mut u8;
 pub type Kfn_free = unsafe extern "sysv64" fn(ptr: *mut u8, size: usize, align: usize);
-/// (n_frames) -> 物理基址；0 = 失败（连续帧）。
-pub type Kfn_alloc_frames = unsafe extern "sysv64" fn(n: usize) -> u64;
-/// (below_limit) -> 物理帧；0 = 失败（DMA 低位帧）。
-pub type Kfn_alloc_frame_below = unsafe extern "sysv64" fn(limit: u64) -> u64;
+/// 帧用途标签：与内核 `pmm::FrameKind` 一一对应。
+///
+/// 模块 ABI 只有 [`Kfn_alloc_kind`] 一个分配入口；`a`/`b` 按标签解释：
+/// `Any`/`Table`/`Zeroed` 忽略；`Below` a=物理上限；`Contig` a=帧数；
+/// `ContigBelow` a=帧数,b=物理上限；`ContigOnNode` a=帧数,b=NUMA 节点；
+/// `HugeOnNode` a=2-MiB 单元数,b=NUMA 节点。
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKindTag {
+    Any = 0,
+    Below = 1,
+    Contig = 2,
+    ContigBelow = 3,
+    ContigOnNode = 4,
+    Table = 5,
+    Zeroed = 6,
+    HugeOnNode = 7,
+}
+
+/// (kind, a, b) -> 物理基址；0 = 失败。唯一的帧分配 ABI 入口。
+pub type Kfn_alloc_kind = unsafe extern "sysv64" fn(kind: FrameKindTag, a: u64, b: u64) -> u64;
 pub type Kfn_inc_refcount = unsafe extern "sysv64" fn(phys: u64);
 pub type Kfn_phys_win = unsafe extern "sysv64" fn(phys: u64) -> *mut u8;
 pub type Kfn_map_bool = unsafe extern "sysv64" fn(phys: u64, len: usize) -> u8;
@@ -160,8 +177,6 @@ pub type Kfn_fb_enable = unsafe extern "sysv64" fn(
 /// (vector, handler) -> 1=注册成功。中断到达时关中断上下文直调 handler。
 pub type Kfn_register_irq =
     unsafe extern "sysv64" fn(vector: u8, handler: unsafe extern "sysv64" fn()) -> u8;
-/// (n_frames, below_limit) -> 连续物理帧基址；0 = 失败。
-pub type Kfn_alloc_frames_below = unsafe extern "sysv64" fn(n: usize, limit: u64) -> u64;
 /// (phys) 释放单帧（引用计数已归零的帧）。
 pub type Kfn_free_frame = unsafe extern "sysv64" fn(phys: u64);
 /// (phys, n) 释放 n 连续帧。
@@ -203,8 +218,7 @@ pub struct KmodApi {
     pub free: Kfn_free,
 
     // -- PMM --
-    pub alloc_frames: Kfn_alloc_frames,
-    pub alloc_frame_below: Kfn_alloc_frame_below,
+    pub alloc_kind: Kfn_alloc_kind,
     pub inc_refcount: Kfn_inc_refcount,
 
     // -- VMM --
@@ -253,8 +267,7 @@ pub struct KmodApi {
     // -- 中断注册 --
     pub register_irq: Kfn_register_irq,
 
-    // -- PMM 帧族扩展（多帧限位分配/释放；v1.1 追加区，顺序固定）--
-    pub alloc_frames_below: Kfn_alloc_frames_below,
+    // -- PMM 帧族扩展（释放；v1.1 追加区，顺序固定）--
     pub free_frame: Kfn_free_frame,
     pub free_frames: Kfn_free_frames,
 

@@ -739,7 +739,7 @@ unsafe fn ep_ring_for(c: &mut XhciController, slot: usize, ep: usize) -> Result<
         return Ok(ring);
     }
     drop(reg);
-    let ring = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let ring = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
     core::ptr::write_bytes(vmm::phys_win(ring), 0, PAGE);
     // Link TRB(最后一个 TRB):type 6,指向环首,TC=1(跨环 cycle 翻转)
     let link = (vmm::phys_win(ring) as *mut Trb).add(RING_TRBS - 1);
@@ -1855,9 +1855,9 @@ unsafe fn configure_msc(
     );
     let epid_out = (ep_out & 0x0F) as usize * 2; // OUT: EPID = 2n
     let epid_in = (ep_in & 0x0F) as usize * 2 + 1; // IN: EPID = 2n+1
-    let cbw = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-    let csw = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-    let stage = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let cbw = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+    let csw = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+    let stage = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
     let ring_out = ep_ring_for(c, slot, epid_out)?;
     let ring_in = ep_ring_for(c, slot, epid_in)?;
     // 输入上下文:drop=0;add = A0|A(epid_out)|A(epid_in)
@@ -2030,12 +2030,12 @@ pub fn init() -> Result<(), ()> {
         let max_slots = (params1 & 0xFF) as usize;
 
         // 分配:DCBAA / 命令环 / 事件环 / ERST / 输入上下文 / 设备上下文
-        let dcbaa = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-        let cmd_ring = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-        let evt_ring = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-        let erst = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-        let input_ctx = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
-        let dev_ctx = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+        let dcbaa = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+        let cmd_ring = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+        let evt_ring = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+        let erst = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+        let input_ctx = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
+        let dev_ctx = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
         for addr in [dcbaa, cmd_ring, evt_ring, erst, input_ctx, dev_ctx] {
             core::ptr::write_bytes(vmm::phys_win(addr), 0, PAGE);
         }
@@ -2499,7 +2499,7 @@ unsafe fn configure_hid(
         core::ptr::null_mut(), 0, false,
     );
     // 报表缓冲(DMA,≤8B 用 1 页)
-    let buf = ksupport::pmm::alloc_frame_below(1u64 << 32).ok_or(())?;
+    let buf = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
     core::ptr::write_bytes(vmm::phys_win(buf), 0, PAGE);
     let ring = ep_ring_for(c, slot, epid)?;
     // 输入上下文:drop=0;add = A0(slot)|A(epid)(QEMU 校验 (add&3)==1)

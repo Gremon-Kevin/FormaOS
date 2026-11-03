@@ -1,4 +1,4 @@
-﻿//! virtio-gpu 2D driver (legacy + modern PCI transport).
+//! virtio-gpu 2D driver (legacy + modern PCI transport).
 //!
 //! Implements the virtio-gpu paravirtualized display device:
 //!
@@ -926,7 +926,7 @@ const fn vq_used_off() -> usize {
 /// Allocate 2 contiguous pages, zero them, return a Virtq with the
 /// descriptor table / avail / used laid out and a free-list initialised.
 fn alloc_virtq() -> Option<Virtq> {
-    let phys = pmm::alloc_frames_below(2, DMA_LIMIT)?;
+    let phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 2 as u64, DMA_LIMIT)?;
     if !vmm::map_physical_range(phys, 8192) {
         return None;
     }
@@ -1625,7 +1625,7 @@ fn transfer_and_flush_rect_rid(ctrl: &mut Controller, r: Rect, rid: u32) -> bool
 fn alloc_fb_dma(w: u32, h: u32) -> Option<(u64, bool, usize, *mut u32, usize)> {
     let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let pages = (bytes + 4095) / 4096;
-    let p = pmm::alloc_frames_below(pages, DMA_LIMIT)?;
+    let p = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, pages as u64, DMA_LIMIT)?;
     if !vmm::map_physical_range(p, bytes) {
         pmm::free_frames(p, pages);
         return None;
@@ -2036,7 +2036,7 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
     let cursor_bytes = CURSOR_MAX * CURSOR_MAX * 4;
     let cursor_pages = (cursor_bytes + 4095) / 4096;
 
-    let phys = match pmm::alloc_frames_below(cursor_pages, DMA_LIMIT) {
+    let phys = match pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, cursor_pages as u64, DMA_LIMIT) {
         Some(p) => p,
         None => {
             ctrl.cursor_hw_ok = false;
@@ -2472,8 +2472,8 @@ pub fn init() -> Result<(), ()> {
     let mut cvq = alloc_virtq().ok_or(())?;
 
     // Command / response DMA buffers.
-    let cmd_phys = pmm::alloc_frame_below(DMA_LIMIT).ok_or(())?;
-    let resp_phys = pmm::alloc_frame_below(DMA_LIMIT).ok_or(())?;
+    let cmd_phys = pmm::alloc_kind(pmm::FrameKindTag::Below, DMA_LIMIT, 0).ok_or(())?;
+    let resp_phys = pmm::alloc_kind(pmm::FrameKindTag::Below, DMA_LIMIT, 0).ok_or(())?;
     vmm::map_physical_range(cmd_phys, 4096);
     vmm::map_physical_range(resp_phys, 4096);
     let cmd_va = vmm::phys_win(cmd_phys) as *mut u8;
@@ -2615,7 +2615,7 @@ pub fn init() -> Result<(), ()> {
     ctrl.fb_phys2 = 0;
     ctrl.back_rid = 0;
     ctrl.flip_idx = 0;
-    if let Some(phys2) = pmm::alloc_frames(pages).filter(|p| *p != 0) {
+    if let Some(phys2) = pmm::alloc_kind(pmm::FrameKindTag::Contig, pages as u64, 0).filter(|p| *p != 0) {
         if !ksupport::vmm::map_physical_range(phys2, bytes2) {
             ksupport::idt::serial_line("[virtio-gpu] double buffer map failed");
         } else if let Some(rid2) = ctrl.resource_alloc.alloc() {

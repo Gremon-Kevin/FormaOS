@@ -362,16 +362,11 @@ pub mod pmm {
     /// 与内核 pmm::PhysAddr 同型（物理帧地址）。
     pub type PhysAddr = u64;
 
-    pub fn alloc_frames(n: usize) -> Option<u64> {
-        let v = unsafe { (super::api().alloc_frames)(n) };
-        (v != 0).then_some(v)
-    }
-    pub fn alloc_frame_below(limit: u64) -> Option<u64> {
-        let v = unsafe { (super::api().alloc_frame_below)(limit) };
-        (v != 0).then_some(v)
-    }
-    pub fn alloc_frames_below(n: usize, limit: u64) -> Option<u64> {
-        let v = unsafe { (super::api().alloc_frames_below)(n, limit) };
+    pub use abi::kmod::FrameKindTag;
+
+    /// 唯一的帧分配入口，与内核 `pmm::alloc_kind` 一一对应。
+    pub fn alloc_kind(kind: FrameKindTag, a: u64, b: u64) -> Option<u64> {
+        let v = unsafe { (super::api().alloc_kind)(kind, a, b) };
         (v != 0).then_some(v)
     }
     pub fn inc_refcount(phys: u64) {

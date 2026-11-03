@@ -289,32 +289,17 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
     None
 }
 
-/// Contiguous frames pinned to a NUMA node. `FrameKind` has no node axis, so
-/// the few node-pinned callers (shm) use this entry; it shares the one
-/// contiguous implementation with `alloc_kind`.
+/// 2-MiB 对齐的连续大页。只有 `FrameKind::HugeOnNode` 调用；节点必选，
+/// 避免"钉核失败静默回退"。
 #[track_caller]
-pub fn alloc_contig_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
-    alloc_contig(n, node, PhysAddr::MAX)
-}
-
-/// Allocate `n` physically-contiguous 2-MiB units with a 2-MiB-aligned base.
-/// This is intentionally separate from `alloc_kind`: a contiguous but
-/// unaligned run cannot be installed as an x86_64 huge PDE.
-#[track_caller]
-pub fn alloc_huge_frames(n: usize) -> Option<PhysAddr> {
-    alloc_huge_frames_on_node(n, None)
-}
-
-/// NUMA-aware 2-MiB allocator. See `alloc_contig_on_node` for node policy.
-#[track_caller]
-pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+fn alloc_huge_units(n: usize, node: u8) -> Option<PhysAddr> {
     let caller = core::panic::Location::caller();
     let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
     if frames == 0 { return None; }
     let mut state = PMM.lock();
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
-        if node.is_some() && node != Some(region.numa_node) { continue; }
+        if region.numa_node != node { continue; }
         let first = region.first_frame;
         let end = first.checked_add(region.frame_count)?;
         let mut start = (first + HUGE_PAGE_FRAMES - 1) & !(HUGE_PAGE_FRAMES - 1);
@@ -420,10 +405,14 @@ pub enum FrameKind {
     Contig(usize),
     /// 连续 n 帧且低于上限。
     ContigBelow(usize, PhysAddr),
+    /// 连续 n 帧，钉在 NUMA 节点（shm）。
+    ContigOnNode(usize, u8),
     /// 页表页：分配后 refcount=1，释放必须走页表协议。
     Table,
     /// 分配后清零。
     Zeroed,
+    /// 连续 n 个 2-MiB 单元，钉在 NUMA 节点（shm huge pages）。
+    HugeOnNode(usize, u8),
 }
 
 /// 帧分配的唯一入口（名字带 _kind 以避免与 `alloc::alloc::alloc` 冲突）。
@@ -434,6 +423,7 @@ pub fn alloc_kind(kind: FrameKind) -> Option<PhysAddr> {
         FrameKind::Below(limit) => alloc_one(limit),
         FrameKind::Contig(n) => alloc_contig(n, None, PhysAddr::MAX),
         FrameKind::ContigBelow(n, limit) => alloc_contig(n, None, limit),
+        FrameKind::ContigOnNode(n, node) => alloc_contig(n, Some(node), PhysAddr::MAX),
         FrameKind::Table => {
             let phys = alloc_one(0x4000_0000)?;
             inc_refcount(phys);
@@ -444,6 +434,7 @@ pub fn alloc_kind(kind: FrameKind) -> Option<PhysAddr> {
             crate::vmm::phys_slice_mut(phys, PAGE_SIZE).fill(0);
             Some(phys)
         }
+        FrameKind::HugeOnNode(n, node) => alloc_huge_units(n, node),
     }
 }
 

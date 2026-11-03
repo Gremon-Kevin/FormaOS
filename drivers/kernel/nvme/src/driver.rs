@@ -266,7 +266,7 @@ fn timeout_ns(ms: u64) -> u64 {
 }
 
 unsafe fn alloc_dma(phys_out: &mut u64, zva: &mut *mut u8) -> bool {
-    let Some(p) = pmm::alloc_frame_below(1u64 << 32) else {
+    let Some(p) = pmm::alloc_kind(pmm::FrameKindTag::Below, 1u64 << 32, 0) else {
         return false;
     };
     *phys_out = p;
@@ -664,7 +664,7 @@ unsafe fn init_ctrl(bus: u8, dev: u8, fun: u8) -> Result<Ctrl, ()> {
             }
         }
         // 弹跳缓冲：128KiB 连续帧（跨页未对齐传输用），必须页对齐。
-        match pmm::alloc_frames(BOUNCE_FRAMES) {
+        match pmm::alloc_kind(pmm::FrameKindTag::Contig, BOUNCE_FRAMES as u64, 0) {
             Some(p) => {
                 bounce_phys = p;
                 bounce_va = vmm::phys_win_high(p);

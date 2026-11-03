@@ -217,7 +217,7 @@ impl ShmRing {
     fn create(name: &[u8], slots: u32, slot_size: u32) -> Option<(u64, ShmRing)> {
         let pages = ((slots * slot_size + RING_HDR as u32 - 1) / ksupport::pmm::PAGE_SIZE as u32 + 1) as usize;
         let shm = ksupport::vmm::anon_shm_alloc_id();
-        let base = ksupport::pmm::alloc_frames(pages)?;
+        let base = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Contig, pages as u64, 0)?;
         for i in 0..pages {
             let phys = base + i as u64 * ksupport::pmm::PAGE_SIZE as u64;
             unsafe {
@@ -548,7 +548,7 @@ pub fn init() -> Result<(), ()> {
 
     // rx/tx 各一个环(2 帧布局:desc@0 avail@1024 used@4096)
     for qidx in 0..2usize {
-        let phys = pmm::alloc_frames_below(2, DMA_LIMIT).ok_or(())?;
+        let phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 2 as u64, DMA_LIMIT).ok_or(())?;
         if !vmm::map_physical_range(phys, 8192) {
             return Err(());
         }
@@ -576,7 +576,7 @@ pub fn init() -> Result<(), ()> {
 
     // rx 缓冲池:每 desc 永久绑定一帧,单 WRITE 描述符
     for i in 0..RX_BUFFERS {
-        let phys = pmm::alloc_frames_below(1, DMA_LIMIT).ok_or(())?;
+        let phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 1 as u64, DMA_LIMIT).ok_or(())?;
         if !vmm::map_physical_range(phys, PKT_BUF) {
             return Err(());
         }
@@ -586,7 +586,7 @@ pub fn init() -> Result<(), ()> {
 
     // tx 缓冲池(空闲链)
     for i in 0..TX_BUFFERS {
-        let phys = pmm::alloc_frames_below(1, DMA_LIMIT).ok_or(())?;
+        let phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 1 as u64, DMA_LIMIT).ok_or(())?;
         if !vmm::map_physical_range(phys, PKT_BUF) {
             return Err(());
         }

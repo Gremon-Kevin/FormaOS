@@ -354,7 +354,7 @@ pub fn init() -> Result<(), ()> {
     }
 
     // allocate virtqueue (2 frames = 8 KiB, enough for desc+avail+used)
-    let phys = pmm::alloc_frames_below(2, DMA_LIMIT).ok_or(())?;
+    let phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 2 as u64, DMA_LIMIT).ok_or(())?;
     if !vmm::map_physical_range(phys, 8192) {
         return Err(());
     }
@@ -374,7 +374,7 @@ pub fn init() -> Result<(), ()> {
     }
 
     // allocate pinned request buffer (1 frame)
-    let req_phys = pmm::alloc_frames_below(2, DMA_LIMIT).ok_or(())?;
+    let req_phys = pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 2 as u64, DMA_LIMIT).ok_or(())?;
     if !vmm::map_physical_range(req_phys, 8192) {
         return Err(());
     }

@@ -738,7 +738,7 @@ pub fn init() -> Result<(), ()> {
             msi: false,
             requests: RequestPool::new(),
         };
-        let mut identify = match pmm::alloc_frame_below(1u64 << 32) {
+        let mut identify = match pmm::alloc_kind(pmm::FrameKindTag::Below, 1u64 << 32, 0) {
             Some(f) => f,
             None => { ksupport::idt::serial_line("[AHCI] no ident"); return Err(()); }
         };
@@ -793,18 +793,18 @@ pub fn init() -> Result<(), ()> {
                 ksupport::idt::serial_line("[AHCI] comreset link down");
                 continue;
             }
-            let clb = match pmm::alloc_frame_below(1u64 << 32) {
+            let clb = match pmm::alloc_kind(pmm::FrameKindTag::Below, 1u64 << 32, 0) {
                 Some(f) => f,
                 None => { ksupport::idt::serial_line("[AHCI] no clb"); return Err(()); }
             };
-            let fb = match pmm::alloc_frame_below(1u64 << 32) {
+            let fb = match pmm::alloc_kind(pmm::FrameKindTag::Below, 1u64 << 32, 0) {
                 Some(f) => f,
                 None => { ksupport::idt::serial_line("[AHCI] no fb"); return Err(()); }
             };
             // Each command slot needs an independent 4 KiB command table.
             // The controller advertises at most 32 slots, and all tables must
             // remain below 4 GiB for legacy AHCI implementations.
-            let ctba = match pmm::alloc_frames_below(32, 1u64 << 32) {
+            let ctba = match pmm::alloc_kind(pmm::FrameKindTag::ContigBelow, 32 as u64, 1u64 << 32) {
                 Some(f) => f,
                 None => { ksupport::idt::serial_line("[AHCI] no ctba"); return Err(()); }
             };

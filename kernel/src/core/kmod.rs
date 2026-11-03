@@ -110,20 +110,23 @@ unsafe extern "sysv64" fn b_free(ptr: *mut u8, size: usize, align: usize) {
     }
 }
 
-unsafe extern "sysv64" fn b_alloc_frames(n: usize) -> u64 {
-    crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(n)).unwrap_or(0)
-}
-
-unsafe extern "sysv64" fn b_alloc_frame_below(limit: u64) -> u64 {
-    crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(limit)).unwrap_or(0)
+unsafe extern "sysv64" fn b_alloc_kind(kind: FrameKindTag, a: u64, b: u64) -> u64 {
+    use crate::pmm::FrameKind;
+    let kind = match kind {
+        FrameKindTag::Any => FrameKind::Any,
+        FrameKindTag::Below => FrameKind::Below(a),
+        FrameKindTag::Contig => FrameKind::Contig(a as usize),
+        FrameKindTag::ContigBelow => FrameKind::ContigBelow(a as usize, b),
+        FrameKindTag::ContigOnNode => FrameKind::ContigOnNode(a as usize, b as u8),
+        FrameKindTag::Table => FrameKind::Table,
+        FrameKindTag::Zeroed => FrameKind::Zeroed,
+        FrameKindTag::HugeOnNode => FrameKind::HugeOnNode(a as usize, b as u8),
+    };
+    crate::pmm::alloc_kind(kind).unwrap_or(0)
 }
 
 unsafe extern "sysv64" fn b_inc_refcount(phys: u64) {
     crate::pmm::inc_refcount(phys)
-}
-
-unsafe extern "sysv64" fn b_alloc_frames_below(n: usize, limit: u64) -> u64 {
-    crate::pmm::alloc_kind(crate::pmm::FrameKind::ContigBelow(n, limit)).unwrap_or(0)
 }
 
 unsafe extern "sysv64" fn b_free_frame(phys: u64) {
@@ -399,8 +402,7 @@ pub static KMOD_API: KmodApi = KmodApi {
     outl: b_outl,
     alloc: b_alloc,
     free: b_free,
-    alloc_frames: b_alloc_frames,
-    alloc_frame_below: b_alloc_frame_below,
+    alloc_kind: b_alloc_kind,
     inc_refcount: b_inc_refcount,
     phys_win: b_phys_win,
     map_physical_range: b_map_physical_range,
@@ -428,7 +430,6 @@ pub static KMOD_API: KmodApi = KmodApi {
     register_irq: b_register_irq,
 
     // -- v1.1 追加区（顺序与 abi::kmod::KmodApi 一致）--
-    alloc_frames_below: b_alloc_frames_below,
     free_frame: b_free_frame,
     free_frames: b_free_frames,
     phys_win_high: b_phys_win_high,
