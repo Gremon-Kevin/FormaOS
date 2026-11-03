@@ -377,6 +377,11 @@ pub(super) extern "x86-interrupt" fn exc_br(f: InterruptFrame) {
     }
 }
 pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
+    // 同 exc_pf：先判断"是不是已经在执行非法代码"（§12.19）。
+    if !crate::idt::code_ptr_valid(f.rip, f.cs) {
+        crate::idt::serial_hex_line("[FAULT] ud rip outside code=", f.rip);
+        crate::diag::emit(crate::diag::Domain::Irq, 0x0005, f.rip, f.cs, 0);
+    }
     // ring-3 #UD：用户态 panic=abort（ud2）落到这里。按 SIGILL 终止该进程
     // 并切换到下一线程——此前整机 crash dump + halt，把用户态 panic 变成了
     // 全系统死亡（sudo-rs 信号处理器 panic 即触发此路径）。
@@ -475,6 +480,12 @@ pub(super) extern "x86-interrupt" fn exc_gp(f: InterruptFrame, error_code: u64) 
 }
 // 无 error code 的中断号清单。x86-interrupt ABI 会自动补 error code。
 pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) {
+    // 已在执行非法代码？`x86-interrupt` 处理器绕过 trap_common，
+    // iretq 校验抓不到这种帧（0005 §12.19）。
+    if !crate::idt::code_ptr_valid(f.rip, f.cs) {
+        crate::idt::serial_hex_line("[FAULT] pf rip outside code=", f.rip);
+        crate::diag::emit(crate::diag::Domain::Irq, 0x0004, f.rip, f.cs, 0);
+    }
 // 有 error code 的中断号清单。CPU 自动压入 (frame, error_code)。
     // error_code bit 1 = write fault, bit 2 = user-mode fault
     let is_write = error_code & 0x2 != 0;

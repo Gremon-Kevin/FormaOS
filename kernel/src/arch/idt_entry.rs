@@ -540,6 +540,21 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
 ///
 /// 只做观测：不修改帧、不改变控制流（坏帧随后仍会 #GP，但现场先有了）。
 /// 限次 4 条，避免故障循环把串口刷满。
+/// 目标/故障 RIP 是否落在合法代码区（唯一实现，`validate_outgoing_frame`
+/// 与 `exc_pf`/`exc_ud` 共用；AGENTS.md 单一职责）。
+///
+/// 现场（§12.16.4）：A 类崩溃的 RIP 是 0x93 / 0x97 / 0x800a 这种极小值，
+/// 而 `x86-interrupt` 处理器绕过 `trap_common`，所以 iretq 校验抓不到它们。
+pub fn code_ptr_valid(rip: u64, cs: u64) -> bool {
+    if cs == 0x23 {
+        // 用户态：低半区且不低于 64 KiB（0x800a 这种值会被判为非法）。
+        rip >= 0x1_0000 && (rip >> 47) == 0
+    } else {
+        // 内核态：identity 窗口，或 phys 映射 / kmod 的高半区。
+        (rip >= 0x0800_0000 && rip < 0x2000_0000) || rip >= 0xffff_8000_0000_0000
+    }
+}
+
 fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
@@ -559,12 +574,7 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         //   * 回用户态：RIP 必须在 0x10000..2^47（用户代码段低半区）；
         //   * 回内核态：RIP 要么在内核 identity 窗口 [0x0800_0000, 0x2000_0000)，
         //     要么在高半区（phys 映射 0xffff8000_… / kmod 0xffff9608_…）。
-        let rip_ok = if f.cs == 0x23 {
-            f.rip >= 0x1_0000 && (f.rip >> 47) == 0
-        } else {
-            (f.rip >= 0x0800_0000 && f.rip < 0x2000_0000)
-                || f.rip >= 0xffff_8000_0000_0000
-        };
+        let rip_ok = code_ptr_valid(f.rip, f.cs);
         if cs_ok && ss_ok && rip_ok {
             return;
         }

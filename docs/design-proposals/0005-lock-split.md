@@ -1448,3 +1448,39 @@ vmm::map_range(phys, len) -> &mut [u8] // 带长度的安全视图
 - 在**成功启动**上零噪声/零行为差异；
 - 旧入口要么删除、要么 `#[deprecated]` 且**只有一层转发**（不再有第二份实现）；
 - 有明确的"唯一入口"测试（例如 `rg 'PHYS_MAP_BASE'` 只允许出现在 `vmm` 内）。
+
+## 12.19 A 类崩溃：确认"已在执行垃圾地址"，并把校验补到 x86-interrupt 路径
+
+### 12.19.1 关键否证：`[IRET] BAD` 从不触发
+
+§12.16.5 加的 iretq 目标 RIP 校验在多次崩溃样本里**一次都没命中**。原因很明确：
+`exc_pf` / `exc_ud` 是 `x86-interrupt` 处理器，**绕过 `trap_common` 与
+`pick_next`**，那条校验根本没有机会执行。
+
+### 12.19.2 补上：`code_ptr_valid` 成为唯一实现，故障处理器直接调用
+
+- `idt_entry::code_ptr_valid(rip, cs)`：目标/故障 RIP 是否落在合法代码区
+  （用户：`0x10000..2^47`；内核：identity 窗口或高半区）；
+- `validate_outgoing_frame` 改用它（删掉内联重复逻辑）；
+- **`exc_pf` / `exc_ud` 入口也调用它**，非法即打
+  `[FAULT] pf|ud rip outside code=0x…` 并记入 diag（`Irq/0x0004|0x0005`）。
+
+### 12.19.3 实测（smp=4，5 次采样，1 通过）
+
+| 样本 | 结果 | `[FAULT]` | 异常 |
+|---|---|---|---|
+| L1 | no-prompt | **`pf rip outside code=0x97`** | `#PF` |
+| L2 | shell | — | — |
+| L3 | after-user | —（RIP 合法） | `#PF` |
+| L4 | no-prompt | —（RIP 合法） | `#PF` |
+| L5 | no-prompt | **`pf rip outside code=0x800a`** | `#PF` |
+
+结论：**崩溃发生时 CPU 已经在执行 `0x97` / `0x800a` 这种极小地址**（不是
+"iretq 前一刻才被写坏"）。这排除了"帧在校验之后被改"的可能，把问题锁定为
+**控制流被转移到了一个小整数上**（坏 `ret` 返回地址，或坏间接 `call`）。
+
+### 12.19.4 下一步
+
+用已就绪的 `logwrites` 插件监听**用户栈顶部**
+（`lo=0x7fffff000000, hi=0x800000000000`），记录"谁把 `0x97`/`0x800a` 这类值
+写进栈帧"；`pc` 即写入指令，`sym.js` 换算即得函数。

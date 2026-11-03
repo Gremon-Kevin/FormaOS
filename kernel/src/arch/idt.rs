@@ -7,6 +7,7 @@ mod setup;
 #[path = "idt_traps.rs"]
 mod traps;
 
+pub use entry::code_ptr_valid;
 pub use entry::{TrapFrame, EPI_STAGE, LAST_TRAP_INT, LAST_TRAP_RIP};
 pub use setup::{init, init_syscall, load_on_ap, InterruptFrame};
 pub use traps::serial_raw_hex_line;
