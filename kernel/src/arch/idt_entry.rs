@@ -582,11 +582,10 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         // 坏帧所在物理页是否还在 PMM 的"已占用"集合里？用裸 out 打两个
         // 单字节标记（串口环可能丢长行）：'U'=仍占用，'F'=已空闲。
         {
-            let base = crate::vmm::PHYS_MAP_BASE;
-            if next_rsp >= base {
-                let used = crate::pmm::frame_in_use(next_rsp - base);
+            if let Some(off) = crate::vmm::win_to_phys(next_rsp) {
+                let used = crate::pmm::frame_in_use(off);
                 let pages = (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64;
-                let stack_base = (next_rsp - base) & !(pages - 1);
+                let stack_base = off & !(pages - 1);
                 let base_used = crate::pmm::frame_in_use(stack_base);
                 unsafe {
                     core::arch::asm!(

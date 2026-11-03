@@ -11,7 +11,7 @@
 
 use crate::println;
 use crate::sync::SpinLock;
-use crate::vmm::{map_physical_range, BOOTSTRAP_IDENTITY_LIMIT, PHYS_MAP_BASE};
+use crate::vmm::{map_physical_range, BOOTSTRAP_IDENTITY_LIMIT};
 use alloc::vec::Vec;
 use core::ptr;
 

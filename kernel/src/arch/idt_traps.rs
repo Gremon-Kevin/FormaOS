@@ -288,10 +288,9 @@ fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64
         // 崩溃时这块栈页在 PMM 里还是"已占用"吗？若是 FREE，说明栈被提前
         // 还给 PMM（随后被堆/页缓存复用），而不是被谁原地写坏。
         {
-            let base = crate::vmm::PHYS_MAP_BASE;
-            if rsp >= base {
+            if let Some(off) = crate::vmm::win_to_phys(rsp) {
                 serial_str("  stack_page_used=");
-                serial_dec(crate::pmm::frame_in_use(rsp - base) as u64);
+                serial_dec(crate::pmm::frame_in_use(off) as u64);
                 serial_str("\r\n");
             }
         }
