@@ -31,7 +31,7 @@ pub type PhysAddr = u64;
 // (2-MiB huge pages) and user pages get their OWN PDPT/PD/PT subtrees; a user
 // leaf PTE no longer overwrites the kernel identity map (they diverge deep in
 // the tree, not at the top).  The zone therefore adds no value and is removed:
-// `alloc_user_frame` is now a plain alias of `alloc_frame`.
+// there is only `alloc_frame` for generic frames.
 
 // Keep the entire low 8 MiB permanently out of the dynamic allocator. The
 // bootloader, kernel image, static page tables, and early DMA buffers all live
