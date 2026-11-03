@@ -449,6 +449,44 @@ pub fn free_frames(phys: PhysAddr, n: usize) {
 //   * 位图被外部清位后改发   → HANDOUT 探针(refs>0 发放)在分配点报出;
 //   * 正常释放必须走 free_table_frame(唯一属主:dec→0→free)。
 // -----------------------------------------------------------------------
+/// 帧的**用途**：把"低于 4 GiB / 连续 / 页表记账 / 清零"这些契约编码进类型，
+/// 取代"按名字分裂"的一套 API（0005 §12.18.2 第 2 步）。
+///
+/// 这是唯一入口的骨架：迁移期 `alloc()` 内部暂时调用既有实现，等全部调用点
+/// 切换完成后，第 3 步会把 `alloc_frame_below` / `alloc_frames` /
+/// `alloc_frames_below` / `alloc_table_frame` **全部删除**（不留转发）。
+#[derive(Clone, Copy, Debug)]
+pub enum FrameKind {
+    /// 任意普通帧。
+    Any,
+    /// 必须低于给定物理上限（32 位 DMA 描述符的设备）。
+    Below(PhysAddr),
+    /// 连续 n 帧（内核栈等）。
+    Contig(usize),
+    /// 连续 n 帧且低于上限。
+    ContigBelow(usize, PhysAddr),
+    /// 页表页：分配后 refcount=1，释放必须走页表协议。
+    Table,
+    /// 分配后清零。
+    Zeroed,
+}
+
+/// 帧分配的唯一入口（迁移中；名字带 _kind 以避免与 lloc::alloc::alloc 冲突）。
+pub fn alloc_kind(kind: FrameKind) -> Option<PhysAddr> {
+    match kind {
+        FrameKind::Any => alloc_frame(),
+        FrameKind::Below(limit) => alloc_frame_below(limit),
+        FrameKind::Contig(n) => alloc_frames(n),
+        FrameKind::ContigBelow(n, limit) => alloc_frames_below(n, limit),
+        FrameKind::Table => alloc_table_frame(),
+        FrameKind::Zeroed => {
+            let phys = alloc_frame()?;
+            crate::vmm::phys_slice_mut(phys, PAGE_SIZE).fill(0);
+            Some(phys)
+        }
+    }
+}
+
 #[track_caller]
 pub fn alloc_table_frame() -> Option<PhysAddr> {
     let phys = alloc_frame_below(0x4000_0000)?;
