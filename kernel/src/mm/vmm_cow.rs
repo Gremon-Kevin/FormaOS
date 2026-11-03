@@ -2,7 +2,7 @@
 
 use super::access::leaf_pte_ptr;
 use super::*;
-use crate::pmm::alloc_user_frame;
+use crate::pmm::alloc_frame;
 
 unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
     let dst = crate::pmm::alloc_table_frame()?;
@@ -147,7 +147,7 @@ pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> CowResult {
                     CowResult::Resolved
                 }
                 _ => {
-                    let new_frame = match alloc_user_frame() {
+                    let new_frame = match alloc_frame() {
                         Some(frame) => frame,
                         None => return CowResult::Failed,
                     };

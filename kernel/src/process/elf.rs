@@ -255,7 +255,7 @@ fn shared_elf_page(
         return Ok(page.frame);
     }
 
-    let frame = pmm::alloc_user_frame().ok_or(ElfError::MapFailed)?;
+    let frame = pmm::alloc_frame().ok_or(ElfError::MapFailed)?;
     let mut page_bytes = [0u8; PAGE_SIZE];
     if data_len != 0 {
         let end = data_offset as usize + data_len as usize;
@@ -377,7 +377,7 @@ fn prefill_shared_window(path: &str, stat: vfs::Stat, file_offset: u64) -> Optio
                 continue;
             }
         }
-        let Some(frame) = pmm::alloc_user_frame() else {
+        let Some(frame) = pmm::alloc_frame() else {
             return current;
         };
         unsafe {

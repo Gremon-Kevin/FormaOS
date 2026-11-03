@@ -377,13 +377,6 @@ pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
     None
 }
 
-/// User-frame allocator.  Under 4-level paging there is no PDE[1] collision,
-/// so this is simply an alias of `alloc_frame` (the "user zone" is retired).
-#[inline]
-pub fn alloc_user_frame() -> Option<PhysAddr> {
-    alloc_frame()
-}
-
 /// Free a single frame at physical address.
 #[track_caller]
 pub fn free_frame(phys: PhysAddr) {

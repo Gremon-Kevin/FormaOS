@@ -1,7 +1,7 @@
 //! User page-directory lifecycle and anonymous mappings.
 
 use super::*;
-use crate::pmm::{alloc_user_frame, free_frame};
+use crate::pmm::{alloc_frame, free_frame};
 
 pub fn create_user_pd() -> Option<UserPageDir> {
     let pml4_phys = crate::pmm::alloc_table_frame()?;
@@ -141,7 +141,7 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
     let mut mapped = 0;
     for page in 0..num_pages {
         let virt = virt_base + page as u64 * PAGE_SIZE as u64;
-        let frame = match alloc_user_frame() {
+        let frame = match alloc_frame() {
             Some(frame) => frame,
             None => {
                 crate::idt::serial_line("[VMM] user map out of frames");
@@ -288,7 +288,7 @@ pub fn lazy_alloc_user_page(
                 shared_frame
             }
             None => {
-                let fresh = match alloc_user_frame() {
+                let fresh = match alloc_frame() {
                     Some(f) => f,
                     None => return false,
                 };
@@ -319,7 +319,7 @@ pub fn lazy_alloc_user_page(
             }
         }
     } else {
-        let fresh = match alloc_user_frame() {
+        let fresh = match alloc_frame() {
             Some(f) => f,
             None => { crate::idt::serial_line("[LA] fail anon"); return false; }
         };

@@ -604,7 +604,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             let frame = match vmm::shared_file_frame_lookup(node, page_key) {
                 Some(f) => f,
                 None => {
-                    let f = match pmm::alloc_user_frame() {
+                    let f = match pmm::alloc_frame() {
                         Some(f) => f,
                         None => {
                             ok = false;
@@ -676,7 +676,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             let want = ((map_bytes - i as u64 * pmm::PAGE_SIZE as u64).min(
                 pmm::PAGE_SIZE as u64,
             )) as usize;
-            let frame = match pmm::alloc_user_frame() {
+            let frame = match pmm::alloc_frame() {
                 Some(f) => f,
                 None => {
                     ok = false;
