@@ -9,7 +9,7 @@
 // 锁无关：单生产者（IRQ4?? 单消费者（keybdmgr 单线程），原子读写在
 // x86 上 ??u32 对齐访问是原子的；IRQ 上下文不开锁 ??
 
-/// 环容量。整个通道只有**一帧** 4 KiB（`init` 里 `alloc_frame_below`），
+/// 环容量。整个通道只有**一帧** 4 KiB（`init` 里 `FrameKind::Below`），
 /// 头部 16 B + 缓冲必须 ≤ 4096，所以上限就是 2048。
 ///
 /// 256 B 在 115200 波特下只有 ~22 ms 的数据量，而 tty 侧 `sys_read(stdin)`
@@ -25,7 +25,7 @@ static mut UART_SHM: u64 = 0;
 
 pub fn init() {
 /// boot 早期初始化：分配共享帧、清零、登记到匿名共享表并注册名字??
-    let frame = crate::pmm::alloc_frame_below(0x4000_0000);
+    let frame = crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(0x4000_0000));
     let frame = match frame {
         Some(f) => f,
         None => {

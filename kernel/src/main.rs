@@ -506,7 +506,7 @@ print!("[BOOT] ACPI... ");
                 let random_addr = init_sp;
                 vmm::write_user(&loaded.pd, random_addr, &random);
 
-                let kern_stack_phys = pmm::alloc_frames(process::KSTACK_FRAMES)
+                let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES))
                     .expect("no memory for init kernel stack");
                 let kern_stack_top =
                     vmm::phys_win(kern_stack_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;

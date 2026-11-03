@@ -74,9 +74,9 @@ unsafe fn ensure_child(parent_phys: u64, index: usize) -> u64 {
     // Page-table metadata is kept in the permanently identity-mapped low
     // region. This is an implementation detail, not a limit on RAM: mapped
     // leaf pages may reside at any physical address reported by the handoff.
-    // 表页走 alloc_table_frame(终身持 refs=1,见 pmm.rs):防错配 free_frame
+    // 表页走 FrameKind::Table(终身持 refs=1,见 pmm.rs):防错配 free_frame
     // 静默偷走活的高端映射页表页。
-    let child = crate::pmm::alloc_table_frame()
+    let child = crate::pmm::alloc_kind(crate::pmm::FrameKind::Table)
         .expect("out of low memory for physical-map page tables");
     let child_ptr = table_ptr(child);
     for i in 0..512 {
@@ -147,7 +147,7 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
 /// 依赖页表分配,页表页也绝不会被运行时复用/清零(此前 PT 页运行时
 /// 分配曾被可疑地与数据帧重叠,清零抹掉已建 PTE → 内核 memcpy #PF)。
 /// 启动期页表页审计：遍历内核 PML4 全部可达的表页，检查 refcount 是否
-/// 恰好为 1（`alloc_table_frame` 的协议）。
+/// 恰好为 1（`FrameKind::Table` 的协议）。
 ///
 /// 动机：若某个表页被提前释放（refs 归 0）后又被分配成数据/栈，它仍挂在
 /// 页表里——之后任何"建立映射"的 PTE 写都会落到那块内存上。这能同时解释
@@ -462,7 +462,7 @@ unsafe fn split_huge_for(va: u64) -> Option<u64> {
     if e2 & PTE_HUGE == 0 {
         return Some(e2 & ADDR_MASK);
     }
-    let pt = crate::pmm::alloc_table_frame()?;
+    let pt = crate::pmm::alloc_kind(crate::pmm::FrameKind::Table)?;
     let base = e2 & ADDR_MASK;
     let flags = (e2 & 0xFFF & !PTE_HUGE) | PTE_PRESENT | PTE_WRITABLE | PTE_GLOBAL;
     let ptp = table_ptr(pt);

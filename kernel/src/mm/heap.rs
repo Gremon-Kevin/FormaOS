@@ -154,7 +154,7 @@ impl KernHeap {
         // For over-aligned requests we allocate extra frames so we can align
         // the payload within the returned block.
         let frames = (8 + HEADER + align + need + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
-        let (block_addr, phys) = match crate::pmm::alloc_frames(frames) {
+        let (block_addr, phys) = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames)) {
             Some(p) => (crate::vmm::phys_win(p) as usize, p),
             None => return ptr::null_mut(),
         };

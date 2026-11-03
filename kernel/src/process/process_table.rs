@@ -297,7 +297,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
 ///     — `free_user_pd` `dec_refcount`s each frame so COW-shared frames are
 ///     only freed when the last owner goes away), and
 ///   * every live thread's kernel stack (`KSTACK_FRAMES` contiguous frames,
-///     allocated by fork/exec via `pmm::alloc_frames`).
+///     allocated by fork/exec via `pmm::FrameKind::Contig`).
 /// `exit()` only marks the process a zombie; it must NOT free these, because
 /// the parent may still `wait()` on the zombie and the scheduler may still
 /// touch the slot until it is reaped.

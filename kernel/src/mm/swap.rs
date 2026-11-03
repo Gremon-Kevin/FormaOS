@@ -162,7 +162,7 @@ pub fn swap_out_pass(procs: &mut [Process]) -> usize {
 let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut_ptr(), COMP_BUF.len()) }; let c = lz4::compress_max(src, comp, PAGE_SIZE); if c == 0 || c >= PAGE_SIZE { PAGE_SIZE } else { c } }; // lz4 compressed when beneficial: adversarial pages degrade and are slow under TCG
                     let slot_opt = alloc_slot();
                     if let Some(slot) = slot_opt {
-                        if let Some(dst) = pmm::alloc_frame() {
+                        if let Some(dst) = pmm::alloc_kind(pmm::FrameKind::Any) {
                             let d = unsafe {
                                 core::slice::from_raw_parts_mut(phys_win(dst), clen)
                             };
@@ -200,7 +200,7 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
                             }
                         } else {
                             unsafe { SLOTS[slot as usize] = EMPTY_SLOT; }
-                                crate::idt::serial_line("[SW] alloc_frame FAILED");
+                                crate::idt::serial_line("[SW] alloc_kind FAILED");
                             // 释放换出槽。
                         }
                     }
@@ -279,7 +279,7 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
     }
     // 槽位在解压期间必须稳定(见 SWAP_LOCK 的注释)。
     let _g = SWAP_LOCK.lock();
-    let frame = match pmm::alloc_frame() {
+    let frame = match pmm::alloc_kind(pmm::FrameKind::Any) {
         Some(f) => f,
         None => {
             crate::idt::serial_line("[swap] swap-in: alloc failed");

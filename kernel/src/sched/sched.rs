@@ -461,7 +461,7 @@ pub extern "C" fn kernel_worker_return() -> ! {
 /// never receives a synthetic user iret frame; it returns through the saved
 /// kernel context and the caller resumes on its original bootstrap stack.
 pub fn run_kernel_worker(entry: extern "C" fn() -> ()) -> Result<(), ()> {
-    let phys = crate::pmm::alloc_frames(process::KSTACK_FRAMES).ok_or(())?;
+    let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(process::KSTACK_FRAMES)).ok_or(())?;
     crate::pmm::kstack_mark(phys, process::KSTACK_FRAMES);
     let top = crate::vmm::phys_win(phys) as u64 + process::KSTACK_FRAMES as u64 * 4096;
     unsafe {

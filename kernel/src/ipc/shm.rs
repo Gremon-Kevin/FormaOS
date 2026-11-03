@@ -170,7 +170,7 @@ pub fn shm_create_with_attrs(size: u64, attrs: ShmAttrs) -> Option<u32> {
     let phys = if attrs.huge_pages {
         crate::pmm::alloc_huge_frames_on_node(frames / huge_frames, node)?
     } else {
-        crate::pmm::alloc_frames_on_node(frames, node)?
+        crate::pmm::alloc_contig_on_node(frames, node)?
     };
     for i in 0..frames { crate::pmm::inc_refcount(phys + (i * 0x1000) as u64); }
     let id = alloc_shm_id();
@@ -456,7 +456,7 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
 
     if new_frames > old_frames {
         // 增长：锁外分配新连续块（投机分配；状态变化则归还）。
-        let Some(nphys) = crate::pmm::alloc_frames_on_node(new_frames, Some(node)) else {
+        let Some(nphys) = crate::pmm::alloc_contig_on_node(new_frames, Some(node)) else {
             return Err(ENOMEM);
         };
         // 区域所有权引用先记在新帧上（inc_refcount 会取 PMM 锁，必须在

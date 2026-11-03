@@ -245,7 +245,7 @@ pub(super) fn sys_devmgr_shm_create(name_ptr: u64, pages: u64) -> i64 {
     let shm = vmm::anon_shm_alloc_id();
     // 分配连续帧并逐页登记。缺页时 lazy_alloc_user_page 经 anon_shm_frame_lookup
     // 命中这些帧（refcount 由 pmm 借用 + 每次映射 inc）。
-    let base = match crate::pmm::alloc_frames(pages as usize) {
+    let base = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(pages as usize)) {
         Some(b) => b,
         None => return ENOMEM as i64,
     };
@@ -604,7 +604,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             let frame = match vmm::shared_file_frame_lookup(node, page_key) {
                 Some(f) => f,
                 None => {
-                    let f = match pmm::alloc_frame() {
+                    let f = match pmm::alloc_kind(pmm::FrameKind::Any) {
                         Some(f) => f,
                         None => {
                             ok = false;
@@ -676,7 +676,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             let want = ((map_bytes - i as u64 * pmm::PAGE_SIZE as u64).min(
                 pmm::PAGE_SIZE as u64,
             )) as usize;
-            let frame = match pmm::alloc_frame() {
+            let frame = match pmm::alloc_kind(pmm::FrameKind::Any) {
                 Some(f) => f,
                 None => {
                     ok = false;

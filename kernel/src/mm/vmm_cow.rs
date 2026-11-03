@@ -2,10 +2,10 @@
 
 use super::access::leaf_pte_ptr;
 use super::*;
-use crate::pmm::alloc_frame;
+use crate::pmm::{alloc_kind, FrameKind};
 
 unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
-    let dst = crate::pmm::alloc_table_frame()?;
+    let dst = alloc_kind(FrameKind::Table)?;
     crate::pmm::count_table_page(1);
     let destination = phys_win(dst) as *mut u64;
     for index in 0..512 {
@@ -147,7 +147,7 @@ pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> CowResult {
                     CowResult::Resolved
                 }
                 _ => {
-                    let new_frame = match alloc_frame() {
+                    let new_frame = match alloc_kind(FrameKind::Any) {
                         Some(frame) => frame,
                         None => return CowResult::Failed,
                     };

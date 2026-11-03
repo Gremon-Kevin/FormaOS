@@ -1,21 +1,21 @@
 //! User page-directory lifecycle and anonymous mappings.
 
 use super::*;
-use crate::pmm::{alloc_frame, free_frame};
+use crate::pmm::{alloc_kind, free_frame, FrameKind};
 
 pub fn create_user_pd() -> Option<UserPageDir> {
-    let pml4_phys = crate::pmm::alloc_table_frame()?;
+    let pml4_phys = alloc_kind(FrameKind::Table)?;
     let created = unsafe {
         under_kern_pd(|| {
             let pml4 = phys_win(pml4_phys) as *mut u64;
             for i in 0..512 {
                 *pml4.add(i) = 0;
             }
-            let pdpt_phys = match crate::pmm::alloc_table_frame() {
+            let pdpt_phys = match alloc_kind(FrameKind::Table) {
                 Some(frame) => frame,
                 None => return None,
             };
-            let pd_phys = match crate::pmm::alloc_table_frame() {
+            let pd_phys = match alloc_kind(FrameKind::Table) {
                 Some(frame) => frame,
                 None => {
                     crate::pmm::free_table_frame(pdpt_phys);
@@ -77,7 +77,7 @@ unsafe fn ensure_table(table_phys: u64, index: usize, parent_level: u32) -> Opti
     if entry & PTE_PRESENT != 0 && (parent_level != 3 && parent_level != 2) {
         return None;
     }
-    let child = crate::pmm::alloc_table_frame()?;
+    let child = alloc_kind(FrameKind::Table)?;
     let child_table = phys_win(child) as *mut u64;
     if entry & PTE_PRESENT != 0 && entry & PTE_HUGE != 0 {
         let base = entry & ADDR_MASK;
@@ -141,7 +141,7 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
     let mut mapped = 0;
     for page in 0..num_pages {
         let virt = virt_base + page as u64 * PAGE_SIZE as u64;
-        let frame = match alloc_frame() {
+        let frame = match alloc_kind(FrameKind::Any) {
             Some(frame) => frame,
             None => {
                 crate::idt::serial_line("[VMM] user map out of frames");
@@ -288,18 +288,11 @@ pub fn lazy_alloc_user_page(
                 shared_frame
             }
             None => {
-                let fresh = match alloc_frame() {
+                // Zeroed 把"清零"契约放在分配点上，避免与手工清零分叉。
+                let fresh = match alloc_kind(FrameKind::Zeroed) {
                     Some(f) => f,
                     None => return false,
                 };
-                // 清零新帧（防止物理页残留被用户读到）。
-                unsafe {
-                // 清零新帧（防止物理页残留泄漏）。
-                    let dst = phys_win(fresh) as *mut u64;
-                    for word in 0..PAGE_SIZE / 8 {
-                        *dst.add(word) = 0;
-                    }
-                }
                 // 存量修复:并发首触竞态下另一核可能已登记同页——此前 insert
                 // 覆盖条目,两进程拿到不同物理帧,MAP_SHARED 静默退化为私有。
                 // 现改用登记者的现有帧,释放本核新帧。
@@ -319,17 +312,10 @@ pub fn lazy_alloc_user_page(
             }
         }
     } else {
-        let fresh = match alloc_frame() {
+        let fresh = match alloc_kind(FrameKind::Zeroed) {
             Some(f) => f,
             None => { crate::idt::serial_line("[LA] fail anon"); return false; }
         };
-        unsafe {
-        // 清零新帧（防止物理页残留泄漏）。
-            let dst = phys_win(fresh) as *mut u64;
-            for word in 0..PAGE_SIZE / 8 {
-                *dst.add(word) = 0;
-            }
-        }
         crate::pmm::inc_refcount(fresh);
         fresh
     };

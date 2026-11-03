@@ -772,7 +772,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             if p4_ok {
                 unsafe {
                     crate::vmm::under_kern_pd(|| {
-                        // 表页引用协议(pmm::alloc_table_frame):活表页 refs 恒 1。
+                        // 表页引用协议(pmm::FrameKind::Table):活表页 refs 恒 1。
                         // refs≠1 的表页 = 被错 free/被偷/被复用的活体指纹。
                         let r0 = crate::pmm::get_refcount(p4);
                         if r0 != 1 {

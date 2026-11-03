@@ -111,11 +111,11 @@ unsafe extern "sysv64" fn b_free(ptr: *mut u8, size: usize, align: usize) {
 }
 
 unsafe extern "sysv64" fn b_alloc_frames(n: usize) -> u64 {
-    crate::pmm::alloc_frames(n).unwrap_or(0)
+    crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(n)).unwrap_or(0)
 }
 
 unsafe extern "sysv64" fn b_alloc_frame_below(limit: u64) -> u64 {
-    crate::pmm::alloc_frame_below(limit).unwrap_or(0)
+    crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(limit)).unwrap_or(0)
 }
 
 unsafe extern "sysv64" fn b_inc_refcount(phys: u64) {
@@ -123,7 +123,7 @@ unsafe extern "sysv64" fn b_inc_refcount(phys: u64) {
 }
 
 unsafe extern "sysv64" fn b_alloc_frames_below(n: usize, limit: u64) -> u64 {
-    crate::pmm::alloc_frames_below(n, limit).unwrap_or(0)
+    crate::pmm::alloc_kind(crate::pmm::FrameKind::ContigBelow(n, limit)).unwrap_or(0)
 }
 
 unsafe extern "sysv64" fn b_free_frame(phys: u64) {
@@ -604,7 +604,7 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
         let mut page = start;
         while page < end {
             if !seg_pages.iter().any(|(va, _)| *va == page) {
-                let phys = crate::pmm::alloc_frames(1).ok_or("kmod no frames")?;
+                let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Any).ok_or("kmod no frames")?;
                 seg_pages.push((page, phys));
             }
             page += crate::pmm::PAGE_SIZE;

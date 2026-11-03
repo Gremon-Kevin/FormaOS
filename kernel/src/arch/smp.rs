@@ -235,7 +235,7 @@ pub fn start_aps() {
         } // 跳过 BSP 自己
 
         // 2) 为该 AP 分配内核栈，填 ApBootData。
-        let stack_phys = match crate::pmm::alloc_frames(AP_STACK_FRAMES) {
+        let stack_phys = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(AP_STACK_FRAMES)) {
             Some(p) => p,
             None => {
                 println!("[SMP] no memory for AP {} stack", apic_id);

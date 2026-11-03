@@ -31,7 +31,7 @@ pub type PhysAddr = u64;
 // (2-MiB huge pages) and user pages get their OWN PDPT/PD/PT subtrees; a user
 // leaf PTE no longer overwrites the kernel identity map (they diverge deep in
 // the tree, not at the top).  The zone therefore adds no value and is removed:
-// there is only `alloc_frame` for generic frames.
+// generic frames are requested as `FrameKind::Any`.
 
 // Keep the entire low 8 MiB permanently out of the dynamic allocator. The
 // bootloader, kernel image, static page tables, and early DMA buffers all live
@@ -130,7 +130,7 @@ fn frame_refs(state: &PmmState, frame: usize) -> u32 {
 /// 在 PMM 锁内格式化调用点，**绝不分配**。
 ///
 /// 曾经这里用 `alloc::format!`：那会在持有 PMM 自旋锁时去拿堆锁，而
-/// `heap::alloc` 又会在持有堆锁时调 `pmm::alloc_frames` —— PMM→heap 与
+/// `heap::alloc` 又会在持有堆锁时调 `pmm::alloc_kind` —— PMM→heap 与
 /// heap→PMM 的 AB-BA 死锁。改为写入栈上定长缓冲。
 fn fmt_caller(buf: &mut [u8], prefix: &str, caller: &core::panic::Location<'_>) -> usize {
     struct Sink<'a> {
@@ -188,16 +188,12 @@ fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) 
     }
 }
 
-/// Allocate one physical frame.  Returns physical address or None.
+/// Single-frame search below an exclusive physical-address limit.
+///
+/// Private on purpose: callers describe what the frame is *for* via
+/// [`FrameKind`], so the limit cannot be forgotten at a DMA call site.
 #[track_caller]
-pub fn alloc_frame() -> Option<PhysAddr> {
-    alloc_frame_below(PhysAddr::MAX)
-}
-
-/// Allocate one frame below an exclusive physical-address limit. DMA users
-/// with a 32-bit descriptor format must request this explicitly.
-#[track_caller]
-pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
+fn alloc_one(limit: PhysAddr) -> Option<PhysAddr> {
     let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
     // Next-fit: try each region starting from its saved cursor, wrapping once.
@@ -247,16 +243,10 @@ pub fn alloc_frame_below(limit: PhysAddr) -> Option<PhysAddr> {
     None
 }
 
-/// Allocate `n` contiguous frames (used for kernel stacks).
+/// Single contiguous-run search behind `alloc_kind`. `node` pins a NUMA node
+/// (shm only); `limit` is an exclusive physical-address ceiling.
 #[track_caller]
-pub fn alloc_frames(n: usize) -> Option<PhysAddr> {
-    alloc_frames_on_node(n, None)
-}
-
-/// Allocate contiguous frames from a requested NUMA node. `None` retains the
-/// historic first-available policy; `Some(node)` never silently falls back.
-#[track_caller]
-pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr> {
     if n == 0 {
         return None;
     }
@@ -265,84 +255,6 @@ pub fn alloc_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
         if node.is_some() && node != Some(region.numa_node) { continue; }
-        let mut start = 0usize;
-        let mut count = 0usize;
-        for offset in 0..region.frame_count {
-            let frame = region.first_frame + offset;
-            if !is_used(&state, frame) {
-                if count == 0 {
-                    start = frame;
-                }
-                count += 1;
-                if count == n {
-                    for f in start..start + n {
-                        mark_used(&mut state, f);
-                    }
-                    let refs = frame_refs(&state, start);
-                    if refs != 0 {
-                        probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
-                    }
-                    for f in start..start + n {
-                        probe_kstack_handout(f, caller);
-                    }
-                    return Some((start * PAGE_SIZE) as PhysAddr);
-                }
-            } else {
-                count = 0;
-            }
-        }
-    }
-    crate::oom::note_alloc_failure(n);
-    None
-}
-
-/// Allocate `n` physically-contiguous 2-MiB units with a 2-MiB-aligned base.
-/// This is intentionally separate from `alloc_frames`: a contiguous but
-/// unaligned run cannot be installed as an x86_64 huge PDE.
-#[track_caller]
-pub fn alloc_huge_frames(n: usize) -> Option<PhysAddr> {
-    alloc_huge_frames_on_node(n, None)
-}
-
-/// NUMA-aware 2-MiB allocator. See `alloc_frames_on_node` for node policy.
-#[track_caller]
-pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
-    let caller = core::panic::Location::caller();
-    let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
-    if frames == 0 { return None; }
-    let mut state = PMM.lock();
-    for region_index in 0..state.regions.len() {
-        let region = state.regions[region_index];
-        if node.is_some() && node != Some(region.numa_node) { continue; }
-        let first = region.first_frame;
-        let end = first.checked_add(region.frame_count)?;
-        let mut start = (first + HUGE_PAGE_FRAMES - 1) & !(HUGE_PAGE_FRAMES - 1);
-        while start.checked_add(frames)? <= end {
-            if (start..start + frames).all(|frame| !is_used(&state, frame)) {
-                for frame in start..start + frames { mark_used(&mut state, frame); }
-                let refs = frame_refs(&state, start);
-                if refs != 0 {
-                    probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
-                }
-                return Some((start * PAGE_SIZE) as PhysAddr);
-            }
-            start = start.checked_add(HUGE_PAGE_FRAMES)?;
-        }
-    }
-    crate::oom::note_alloc_failure(frames);
-    None
-}
-
-/// Allocate `n` contiguous frames below an exclusive physical address limit.
-#[track_caller]
-pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
-    if n == 0 {
-        return None;
-    }
-    let caller = core::panic::Location::caller();
-    let mut state = PMM.lock();
-    for region_index in 0..state.regions.len() {
-        let region = state.regions[region_index];
         let mut start = 0usize;
         let mut count = 0usize;
         for offset in 0..region.frame_count {
@@ -374,6 +286,51 @@ pub fn alloc_frames_below(n: usize, limit: PhysAddr) -> Option<PhysAddr> {
         }
     }
     crate::oom::note_alloc_failure(n);
+    None
+}
+
+/// Contiguous frames pinned to a NUMA node. `FrameKind` has no node axis, so
+/// the few node-pinned callers (shm) use this entry; it shares the one
+/// contiguous implementation with `alloc_kind`.
+#[track_caller]
+pub fn alloc_contig_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+    alloc_contig(n, node, PhysAddr::MAX)
+}
+
+/// Allocate `n` physically-contiguous 2-MiB units with a 2-MiB-aligned base.
+/// This is intentionally separate from `alloc_kind`: a contiguous but
+/// unaligned run cannot be installed as an x86_64 huge PDE.
+#[track_caller]
+pub fn alloc_huge_frames(n: usize) -> Option<PhysAddr> {
+    alloc_huge_frames_on_node(n, None)
+}
+
+/// NUMA-aware 2-MiB allocator. See `alloc_contig_on_node` for node policy.
+#[track_caller]
+pub fn alloc_huge_frames_on_node(n: usize, node: Option<u8>) -> Option<PhysAddr> {
+    let caller = core::panic::Location::caller();
+    let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
+    if frames == 0 { return None; }
+    let mut state = PMM.lock();
+    for region_index in 0..state.regions.len() {
+        let region = state.regions[region_index];
+        if node.is_some() && node != Some(region.numa_node) { continue; }
+        let first = region.first_frame;
+        let end = first.checked_add(region.frame_count)?;
+        let mut start = (first + HUGE_PAGE_FRAMES - 1) & !(HUGE_PAGE_FRAMES - 1);
+        while start.checked_add(frames)? <= end {
+            if (start..start + frames).all(|frame| !is_used(&state, frame)) {
+                for frame in start..start + frames { mark_used(&mut state, frame); }
+                let refs = frame_refs(&state, start);
+                if refs != 0 {
+                    probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
+                }
+                return Some((start * PAGE_SIZE) as PhysAddr);
+            }
+            start = start.checked_add(HUGE_PAGE_FRAMES)?;
+        }
+    }
+    crate::oom::note_alloc_failure(frames);
     None
 }
 
@@ -430,7 +387,7 @@ pub fn free_frame(phys: PhysAddr) {
 }
 
 /// Free `n` contiguous frames starting at physical address `phys`.
-/// Pairs with `alloc_frames(n)` (used for kernel stacks).
+/// Pairs with `FrameKind::Contig(n)` (used for kernel stacks).
 pub fn free_frames(phys: PhysAddr, n: usize) {
     for i in 0..n {
         free_frame(phys + (i * PAGE_SIZE) as PhysAddr);
@@ -450,11 +407,9 @@ pub fn free_frames(phys: PhysAddr, n: usize) {
 //   * 正常释放必须走 free_table_frame(唯一属主:dec→0→free)。
 // -----------------------------------------------------------------------
 /// 帧的**用途**：把"低于 4 GiB / 连续 / 页表记账 / 清零"这些契约编码进类型，
-/// 取代"按名字分裂"的一套 API（0005 §12.18.2 第 2 步）。
+/// 取代"按名字分裂"的一套 API（0005 §12.18.2）。
 ///
-/// 这是唯一入口的骨架：迁移期 `alloc()` 内部暂时调用既有实现，等全部调用点
-/// 切换完成后，第 3 步会把 `alloc_frame_below` / `alloc_frames` /
-/// `alloc_frames_below` / `alloc_table_frame` **全部删除**（不留转发）。
+/// 这是帧分配的**唯一**入口；旧的分名 API 已全部删除，不留转发。
 #[derive(Clone, Copy, Debug)]
 pub enum FrameKind {
     /// 任意普通帧。
@@ -471,27 +426,25 @@ pub enum FrameKind {
     Zeroed,
 }
 
-/// 帧分配的唯一入口（迁移中；名字带 _kind 以避免与 lloc::alloc::alloc 冲突）。
+/// 帧分配的唯一入口（名字带 _kind 以避免与 `alloc::alloc::alloc` 冲突）。
+#[track_caller]
 pub fn alloc_kind(kind: FrameKind) -> Option<PhysAddr> {
     match kind {
-        FrameKind::Any => alloc_frame(),
-        FrameKind::Below(limit) => alloc_frame_below(limit),
-        FrameKind::Contig(n) => alloc_frames(n),
-        FrameKind::ContigBelow(n, limit) => alloc_frames_below(n, limit),
-        FrameKind::Table => alloc_table_frame(),
+        FrameKind::Any => alloc_one(PhysAddr::MAX),
+        FrameKind::Below(limit) => alloc_one(limit),
+        FrameKind::Contig(n) => alloc_contig(n, None, PhysAddr::MAX),
+        FrameKind::ContigBelow(n, limit) => alloc_contig(n, None, limit),
+        FrameKind::Table => {
+            let phys = alloc_one(0x4000_0000)?;
+            inc_refcount(phys);
+            Some(phys)
+        }
         FrameKind::Zeroed => {
-            let phys = alloc_frame()?;
+            let phys = alloc_one(PhysAddr::MAX)?;
             crate::vmm::phys_slice_mut(phys, PAGE_SIZE).fill(0);
             Some(phys)
         }
     }
-}
-
-#[track_caller]
-pub fn alloc_table_frame() -> Option<PhysAddr> {
-    let phys = alloc_frame_below(0x4000_0000)?;
-    inc_refcount(phys);
-    Some(phys)
 }
 
 #[track_caller]
@@ -566,7 +519,7 @@ pub fn count_table_page(delta: isize) {
 // -----------------------------------------------------------------------
 // 内核栈帧标记表
 //
-// 内核栈用 alloc_frames 直接拿连续帧、不参与 refcount（COW 用的是另一套），
+// 内核栈用 FrameKind::Contig 直接拿连续帧、不参与 refcount（COW 用的是另一套），
 // 所以任何"phys/frames 算错"的 free_frames 都能悄悄把**正在使用的栈**还给
 // PMM；随后堆/页缓存经 phys_win 复写它，trap 帧（就在栈上）被写坏，iretq
 // 弹出垃圾 CS/RIP。表现是随机崩溃、且坏帧所在页仍显示"已占用"。

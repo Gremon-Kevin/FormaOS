@@ -582,7 +582,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
     } else {
         (alloc::vec::Vec::new(), fs_base)
     };
-    let kstack_phys = match pmm::alloc_frames(process::KSTACK_FRAMES) {
+    let kstack_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
         Some(stack) => stack,
         None => return ENOMEM,
     };
@@ -1435,7 +1435,7 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].vmas = procs[parent_slot].vmas.clone();
     }
 
-    let kstk_phys = match pmm::alloc_frames(process::KSTACK_FRAMES) {
+    let kstk_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
         Some(p) => p,
         None => {
             let _ = process::discard(child_pid);
