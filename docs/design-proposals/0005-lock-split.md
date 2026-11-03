@@ -1670,3 +1670,28 @@ usbdrv 加 `FORMA_USBDRV_NOPOLL` 测试模式：只枚举、不提交中断 IN �
 - `node boot/test/smpstats.js` 一行汇总
 - 单次 ≈ 37–222 s，12 次约 20 分钟；`pass` 对不同臂不可比（无键盘进不了 shell），
   **只比 `fault`/`exc`**。
+
+## 12.25 基线（n=24，smp=4）：崩溃率 25%，与键盘无关
+
+数据文件：`boot/test/baseline-smp4-24.jsonl`（每行一采样，字段
+`arm/stage/secs/pass/fault/exc`）。`master` @ `15989c1`。
+
+| 臂 | n | 到 shell | `[FAULT]` | 异常 | 平均耗时 |
+|---|---|---|---|---|---|
+| `kbd` | 12 | 4 (33%) | **3 (25%)** | 6 (50%) | 94 s |
+| `nokbd` | 12 | —（无键盘登录不了） | **3 (25%)** | 4 (33%) | 98 s |
+
+### 12.25.1 基线值（后续改动必须与它比较）
+
+- **`[FAULT]` 率 ≈ 25%**（两臂一致，确认与键盘/设备无关）；
+- 登录成功率 ≈ 33%（`kbd` 臂）；
+- 失效形态排序：**停摆 > 异常 > `[FAULT]`**，且 `[FAULT]` 与停摆常常同时出现；
+- 命中签名仍为 `0x93` / `0x97` / `0x800a`（小整数），偶见 `0x20c48a4b5`。
+
+### 12.25.2 判据使用规则（固化）
+
+1. 任何改动都用同一条命令复测：`FORMA_QEMU_SMP=4 FORMA_DAEMON_ITERS=24 node boot/test/smpdaemon.js`
+   然后 `node boot/test/smpstats.js`；
+2. **只比 `fault` 与 `exc` 列**，`pass` 在不同臂间不可比（`nokbd` 永远进不了 shell）；
+3. 单次 24 采样约 40 分钟；结论以 `fault` 是否从 3/12 降到 0 为准，
+   1–2 次的差异一律视为噪声（§12.23.3）。

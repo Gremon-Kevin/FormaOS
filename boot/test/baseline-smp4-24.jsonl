@@ -1,0 +1,24 @@
+{"ts":"2026-11-03T14:25:23.296Z","arm":"kbd","case":"login","smp":4,"secs":118,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T14:26:55.137Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T14:28:26.838Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:30:24.449Z","arm":"nokbd","case":"login","smp":4,"secs":118,"pass":false,"stage":"after-user","fault":"pf@0x0000000000000097","exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:31:02.243Z","arm":"kbd","case":"login","smp":4,"secs":38,"pass":true,"stage":"shell","fault":null,"exc":null}
+{"ts":"2026-11-03T14:32:34.112Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T14:34:33.362Z","arm":"kbd","case":"login","smp":4,"secs":119,"pass":false,"stage":"after-user","fault":null,"exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:36:05.127Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T14:36:42.853Z","arm":"kbd","case":"login","smp":4,"secs":38,"pass":true,"stage":"shell","fault":null,"exc":null}
+{"ts":"2026-11-03T14:38:14.607Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T14:42:26.432Z","arm":"kbd","case":"login","smp":4,"secs":252,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T14:44:23.883Z","arm":"nokbd","case":"login","smp":4,"secs":117,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T14:45:01.208Z","arm":"kbd","case":"login","smp":4,"secs":37,"pass":true,"stage":"shell","fault":null,"exc":null}
+{"ts":"2026-11-03T14:46:58.821Z","arm":"nokbd","case":"login","smp":4,"secs":118,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T14:47:35.627Z","arm":"kbd","case":"login","smp":4,"secs":37,"pass":true,"stage":"shell","fault":null,"exc":null}
+{"ts":"2026-11-03T14:49:07.425Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":"pf@0x000000000000800a","exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:50:39.096Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":"#DF double fault ***"}
+{"ts":"2026-11-03T14:52:10.776Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T14:53:42.608Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":"pf@0x0000000000000093","exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:55:14.269Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":"#UD invalid opcode ***"}
+{"ts":"2026-11-03T14:56:46.074Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":"pf@0x0000000000000097","exc":"#PF page fault ***"}
+{"ts":"2026-11-03T14:58:17.832Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T15:00:14.571Z","arm":"kbd","case":"login","smp":4,"secs":117,"pass":false,"stage":"after-user","fault":"pf@0x0000000000000097","exc":"#PF page fault ***"}
+{"ts":"2026-11-03T15:01:46.222Z","arm":"nokbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":"pf@0x0000000000000093","exc":"#PF page fault ***"}
