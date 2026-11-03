@@ -75,7 +75,8 @@ typedef struct {
 static uint64_t g_lo = 0xffff800000200000ull;
 static uint64_t g_hi = 0xffff800000600000ull;
 static int g_kptr = 0;
-static uint64_t g_val = 0; /* 非 0 时只记录"写入值恰好等于它"的写 */
+static uint64_t g_val = 0; /* 非 0 时只记录"值恰好等于它"的访问（见 g_rw） */
+static int g_rw = 2;       /* 2=只写(默认) 1=只读 3=读写；读时 val 是装进寄存器的值 */
 static Rec *g_ring;
 static size_t g_cap = 2048;
 static size_t g_n;      /* 已写入条数（含覆盖） */
@@ -147,7 +148,7 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint64_t va = qemu_plugin_insn_vaddr(insn);
         qemu_plugin_register_vcpu_mem_cb(insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS,
-                                         QEMU_PLUGIN_MEM_W, (void *)(uintptr_t)va);
+                                         g_rw, (void *)(uintptr_t)va);
     }
 }
 
@@ -179,6 +180,9 @@ EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const void *info, int argc, 
         else if (!strncmp(a, "max=", 4)) { size_t m = (size_t)atoi(a + 4); if (m > 16) g_cap = m; }
         else if (!strncmp(a, "out=", 4)) g_out = fopen(a + 4, "w");
         else if (!strncmp(a, "val=", 4)) g_val = strtoull(a + 4, NULL, 0);
+        else if (!strncmp(a, "rw=", 3))
+            g_rw = (!strncmp(a + 3, "R", 1) && a[4] == 'W') ? 3
+                 : (!strncmp(a + 3, "R", 1)) ? 1 : 2;
         else if (!strncmp(a, "flush=", 6)) { size_t m = (size_t)atoi(a + 6); if (m > 1024) g_flush = m; }
     }
     g_ring = calloc(g_cap, sizeof(Rec));
