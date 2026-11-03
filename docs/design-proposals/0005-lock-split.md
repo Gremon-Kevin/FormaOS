@@ -1369,3 +1369,82 @@ root
 
 迁移只做"增加一路输出"，不动既有输出，风险低且可逐步验证（每条都在成功
 启动上确认无噪声后再依赖它）。
+
+## 12.18 统一：内存管理（按"一事一模块"盘点）
+
+用户指出"不仅是结构化事件，内存管理等等其它功能也要统一"。这里先把 MM
+里**现存的重复**点清（都是本会话实际碰到过的），再给出迁移顺序。
+
+### 12.18.1 现存重复（按严重度排序）
+
+**① 物理↔虚拟换算（最危险，已经害过人）**
+
+```
+vmm::phys_win(p)            // 到处都是
+p - vmm::PHYS_MAP_BASE      // 手写的反向换算
+(x as *mut u8) / .cast::<u8>() / as *const u64  // 三种写法混用
+```
+
+本会话我据此把内核栈区间算错了 **10 倍**（`0xffff8000_0020_0000`
+vs `0xffff8000_0200_0000`），导致插件"零命中"的假象。**这是唯一一处
+必须立刻统一的地方**：应提供
+
+```rust
+vmm::PhysAddr → *mut u8 / *const u8   // 唯一的映射/反映射 API
+vmm::map_range(phys, len) -> &mut [u8] // 带长度的安全视图
+```
+并禁止外部再手写 `PHYS_MAP_BASE` 算术。
+
+**② 帧分配/释放入口过多**
+
+| 分配 | 释放 | 备注 |
+|---|---|---|
+| `alloc_frame` / `alloc_frame_below` | `free_frame` | 基础 |
+| `alloc_user_frame` | `free_frame` | 只是加了 zero |
+| `alloc_table_frame` | `free_table_frame` / `retire_table_frame` | 页表专用 |
+| `alloc_frames` / `alloc_frames_below` | `free_frames` | 连续帧 |
+| — | `kstack_mark/unmark` + `identity_unmap` | 栈专用 |
+
+`inc_refcount/dec_refcount` 散落在调用点，谁该减、谁不该减靠人记。应统一为
+**"分配即记账、释放即校验"的单入口**（例如 `Frame::alloc(kind)` /
+`Frame::free(self)`，kind 决定 zero/表/栈/连续）。
+
+**③ 页表遍历/修改有多个实现**
+
+`free_subtree`、`cow_fault`、`ensure_phys_mapping`、`with_user_page_tables`、
+`under_kern_pd`、`map_user_huge_frame` —— 各自处理"若不存在则建表"的逻辑，
+边界条件（PTE_USER/PTE_KSHARED/PTE_HUGE/垃圾项）重复判断，且**判据不完全
+一致**（`free_subtree` 有垃圾守卫，别处没有）。应抽出一个
+`walk_or_create(pd, va, level, flags)` 的唯一实现。
+
+**④ 地址空间的"当前"状态**
+
+`percpu.current_pd`、`vmm::switch_pd`、`restore_current_address_space`、
+`with_user_page_tables`、`under_kern_pd` —— 切换与查询分散；本会话就因为
+"哪个 CPU 当前在哪个地址空间"不清楚，反复排除方向。
+
+**⑤ 用户内存拷贝**
+
+`copy_from_user`/`copy_to_user` 与 `copy_from_user_slice` 之类的变体，
+加上手写的 extable 检查点；错误码（EFAULT）路径不一致（本会话的崩溃形态正是
+"错误码被当返回值/地址用"）。
+
+### 12.18.2 迁移顺序（每步都可单独验证）
+
+1. **地址换算单入口**（最低风险、最高收益）：加 `vmm::phys_slice(phys,len)`，
+   把 `PHYS_MAP_BASE` 的手写算术从所有外部代码里删掉；
+2. **帧分配统一**：`Frame::alloc(kind)` / `free(self)`，内部维护 refcount 与
+   栈/页表标记；`pmm::free_frames` 等旧名保留为 `#[deprecated]` 壳，逐个迁移；
+3. **页表 walker 统一**：先抽 `walk_or_create`，再让 `free_subtree` /
+   `cow_fault` / `ensure_phys_mapping` 共用；垃圾项守卫随之只有一处；
+4. **地址空间状态**：`current_as()` 单一查询 + `switch_to(as)` 单一入口；
+5. **用户拷贝**：`copy_from_user`/`copy_to_user` 统一 extable 与错误码，
+   禁止再出现"返回值当指针"的写法。
+
+### 12.18.3 验收标准（沿用 §12.14 的教训）
+
+每一项统一都必须满足：
+
+- 在**成功启动**上零噪声/零行为差异；
+- 旧入口要么删除、要么 `#[deprecated]` 且**只有一层转发**（不再有第二份实现）；
+- 有明确的"唯一入口"测试（例如 `rg 'PHYS_MAP_BASE'` 只允许出现在 `vmm` 内）。
