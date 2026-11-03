@@ -1542,3 +1542,48 @@ B 组则在 91–222 s 之间随机停摆或崩在 `0x97`/`0x800a`。
 
 `keyboard::decode` 的边界守卫原本只查 `MAP_NORMAL.len()`，把"两张表等长"
 当隐式前提；改为同时检查 `MAP_SHIFT.len()`（在 IRQ 上下文里越界即 panic）。
+
+## 12.22 A/B 第二组：崩溃与"是否按键"无关，只与设备是否挂载有关
+
+### 12.22.1 方法
+
+键盘设备**挂载**（默认 QEMU 命令行），但在 `[FAULT]` 出现之前**没有任何按
+键输入**（`typedBefore=false`，boot 阶段 harness 尚未发 `send-key`）。
+
+### 12.22.2 结果（smp=4，4 次）
+
+| 样本 | 结果 | `[FAULT]` | 出错前是否按键 |
+|---|---|---|---|
+| L1 | no-prompt | — | 否 |
+| L2 | no-prompt | — | 否 |
+| L3 | no-prompt | **`pf rip outside code=0x93`** | **否** |
+| L4 | no-prompt | — | 否 |
+
+与 §12.21 合起来：
+
+| 键盘设备 | 采样 | 到达 `after-user` | `[FAULT]` |
+|---|---|---|---|
+| 不挂 | 4 | **4/4**（115–116 s） | 0 |
+| 挂（零按键） | 4 | 0/4 | **1**（`0x93`） |
+
+### 12.22.3 结论
+
+**按键解码路径（`keyboard::decode`）无罪**：一次键都没按也能崩。
+
+问题落在**设备挂载后就会自己跑的路径**上：
+
+- xHCI 的周期传输 / 中断环（ATC 事件、Transfer Event）;
+- usbdrv 的 HID 报文轮询（含"零报文"/空闲报文）；
+- 这两者到 `kbdout` 的投递与 `[IN]` 计数。
+
+这与 §12.19.2「返回地址链落在 keyboard 区」并不矛盾——`kbdout::feed` 会被
+HID **空闲报文**调用，而不是被按键调用。
+
+### 12.22.4 下一步
+
+在 `boot/test/testlib.js` 再开一个开关 `FORMA_NO_USB_KBD_IRQ`（或直接给
+usbdrv 加 `FORMA_USBDRV_NOPOLL` 测试模式：只枚举、不提交中断 IN 传输），
+采 4 次：
+
+- 不再崩 ⇒ 锁定 **xHCI 周期传输/HID 轮询**；
+- 仍崩 ⇒ 锁定 **枚举/attach 阶段**（配置、SET_INTERFACE、首个 HID 描述符）。
