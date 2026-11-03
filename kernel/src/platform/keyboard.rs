@@ -142,7 +142,10 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
         _ => {}
     }
 
-    if (sc as usize) >= MAP_NORMAL.len() {
+    // 两张布局表必须同时越界检查：此前只查 MAP_NORMAL.len()，等于把
+    // “MAP_SHIFT 与 MAP_NORMAL 等长”当成隐式前提；任一表改动就会在 IRQ
+    // 上下文里 panic（键盘解码跑在中断里）。
+    if (sc as usize) >= MAP_NORMAL.len() || (sc as usize) >= MAP_SHIFT.len() {
         return Some(KeyEvent::Unknown);
     }
 
