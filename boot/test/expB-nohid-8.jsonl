@@ -1,0 +1,8 @@
+{"ts":"2026-11-03T15:31:14.857Z","arm":"kbd","case":"login","smp":4,"secs":114,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T15:33:09.024Z","arm":"kbd","case":"login","smp":4,"secs":114,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T15:34:40.754Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T15:36:12.507Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T15:37:44.160Z","arm":"kbd","case":"login","smp":4,"secs":92,"pass":false,"stage":"no-prompt","fault":null,"exc":null}
+{"ts":"2026-11-03T15:39:37.811Z","arm":"kbd","case":"login","smp":4,"secs":114,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T15:41:31.317Z","arm":"kbd","case":"login","smp":4,"secs":114,"pass":false,"stage":"after-user","fault":null,"exc":null}
+{"ts":"2026-11-03T15:43:24.899Z","arm":"kbd","case":"login","smp":4,"secs":114,"pass":false,"stage":"after-user","fault":null,"exc":"#UD invalid opcode ***"}
