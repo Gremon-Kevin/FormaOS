@@ -34,8 +34,28 @@ unsafe extern "sysv64" fn b_serial_line(ptr: *const u8, len: usize) {
     }
 }
 
-unsafe extern "sysv64" fn b_serial_hex_line(ptr: *const u8, len: usize, value: u64) {
-    if len != 0 {
+/// 模块 → 统一事件中枢。域编号与 `diag::Domain` 一致（见 shared/abi）。
+unsafe extern "sysv64" fn b_diag_record(domain: u32, code: u32, a: u64, b: u64, c: u64) {
+    let d = match domain {
+        1 => crate::diag::Domain::Boot,
+        2 => crate::diag::Domain::Sched,
+        3 => crate::diag::Domain::Mm,
+        4 => crate::diag::Domain::Vmm,
+        5 => crate::diag::Domain::Irq,
+        6 => crate::diag::Domain::Ipc,
+        7 => crate::diag::Domain::Vfs,
+        8 => crate::diag::Domain::Usb,
+        9 => crate::diag::Domain::Input,
+        10 => crate::diag::Domain::Tty,
+        11 => crate::diag::Domain::Security,
+        12 => crate::diag::Domain::Sync,
+        13 => crate::diag::Domain::Power,
+        _ => crate::diag::Domain::Diag,
+    };
+    crate::diag::record(d, code as u16, a, b, c);
+}
+
+unsafe extern "sysv64" fn b_serial_hex_line(ptr: *const u8, len: usize, value: u64) {    if len != 0 {
         crate::idt::serial_hex_line(
             unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) },
             value,
@@ -370,6 +390,7 @@ pub static KMOD_API: KmodApi = KmodApi {
     page_size: crate::pmm::PAGE_SIZE as u32,
     serial_line: b_serial_line,
     serial_hex_line: b_serial_hex_line,
+    diag_record: b_diag_record,
     inb: b_inb,
     inw: b_inw,
     inl: b_inl,

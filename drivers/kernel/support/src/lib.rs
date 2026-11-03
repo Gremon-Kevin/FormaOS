@@ -36,9 +36,14 @@ pub fn set_api(api: *const KmodApi) {
     API.store(api as *mut KmodApi, Ordering::Release);
 }
 
+/// 把结构化事件报进内核的统一中枢（diag）。域编号见 `abi::kmod`/`diag::Domain`。
+#[inline]
+pub fn diag_record(domain: u32, code: u32, a: u64, b: u64, c: u64) {
+    unsafe { (api().diag_record)(domain, code, a, b, c) }
+}
+
 #[inline(always)]
-pub fn api() -> &'static KmodApi {
-    let p = API.load(Ordering::Acquire);
+pub fn api() -> &'static KmodApi {    let p = API.load(Ordering::Acquire);
     if p.is_null() {
         // kmod_main 未运行就触达内核服务 = 装载序破坏。除了停机没有
         // 安全出口（连串口都在 api 表里）。

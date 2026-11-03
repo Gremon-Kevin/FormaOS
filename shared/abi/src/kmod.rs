@@ -104,6 +104,9 @@ pub const KMOD_BOOT_MAX: usize = 4;
 
 pub type Kfn_serial = unsafe extern "sysv64" fn(ptr: *const u8, len: usize);
 pub type Kfn_serial_hex = unsafe extern "sysv64" fn(ptr: *const u8, len: usize, value: u64);
+/// 统一事件中枢（diag）：模块把结构化事件报进内核的同一棵树。
+pub type Kfn_diag_record =
+    unsafe extern "sysv64" fn(domain: u32, code: u32, a: u64, b: u64, c: u64);
 pub type Kfn_inb = unsafe extern "sysv64" fn(port: u16) -> u8;
 pub type Kfn_inw = unsafe extern "sysv64" fn(port: u16) -> u16;
 pub type Kfn_inl = unsafe extern "sysv64" fn(port: u16) -> u32;
@@ -185,6 +188,7 @@ pub struct KmodApi {
     // -- console / serial --
     pub serial_line: Kfn_serial,
     pub serial_hex_line: Kfn_serial_hex,
+    pub diag_record: Kfn_diag_record,
 
     // -- port I/O --
     pub inb: Kfn_inb,

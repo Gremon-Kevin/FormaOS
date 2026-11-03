@@ -2178,46 +2178,30 @@ pub fn tick() {
         // 窗口要覆盖到"登录+打字"之后：之前是 6000 tick（约 60 s 内的采样），
         // 结果所有 [HID] 打印都发生在按键**之前**，看起来像"计数器永远是 0"。
         if n % 300 == 0 && n <= 24000 {
-            ksupport::idt::serial_hex_line("[HID] pushed=", HID_PUSHED.load(Ordering::Relaxed));
-            ksupport::idt::serial_hex_line("[HID] dropped=", HID_DROPPED.load(Ordering::Relaxed));
-            ksupport::idt::serial_hex_line("[HID] pops=", HID_POPS.load(Ordering::Relaxed));
-            // 事件环消费游标：打字时它应当推进（每份报表 = 一个 Transfer
-            // Event）。停滞说明"设备不投事件"或"投了但被跳过"。
-            let (deq, caddr, cbase) = match XHCI.try_lock() {
-                Some(g) => match g.as_ref() {
-                    Some(c) => (c.evt_dequeue as u64, c as *const _ as u64, c.base as u64),
-                    None => (0xffff_ffff, 0, 0),
-                },
-                None => (0xffff_fffe, 0, 0),
+            // 统一中枢（Usb 域）：输入链路 USB 侧的四个量一次记齐。
+            // 模块经 ksupport 转发，与内核其它子系统共用同一棵事件树
+            // （AGENTS.md 单一职责：结构化事件只走 diag）。
+            let deq = match XHCI.try_lock() {
+                Some(g) => g.as_ref().map(|c| c.evt_dequeue as u64).unwrap_or(0xffff_ffff),
+                None => 0xffff_fffe,
             };
-            ksupport::idt::serial_hex_line("[XR] deq=", deq);
-            // 实例对照：tick 侧看到的静态地址/控制器地址，必须与
-            // hid_report_pop 侧打印的一致；不一致就是同一驱动被装了两份。
-            // 只打前 4 次（实测一致，之后无需重复）。
-            if n <= 1200 {
-                ksupport::idt::serial_hex_line("[DIAG] tick_self=", &XHCI as *const _ as u64);
-                ksupport::idt::serial_hex_line("[DIAG] tick_push=", &HID_PUSHED as *const _ as u64);
-                ksupport::idt::serial_hex_line("[DIAG] tick_ctl=", caddr);
-                ksupport::idt::serial_hex_line("[DIAG] tick_base=", cbase);
-            }
-            // 已登记的 HID 端点表：区分"没枚举出设备"和"设备在但不来报表"。
             let (ndev, npark, slot, ep) = {
                 let reg = HID_DEVS.lock();
                 (
-                    reg.len(),
-                    reg.iter().filter(|d| d.parked_until != 0).count(),
-                    reg.first().map(|d| d.slot).unwrap_or(0),
-                    reg.first().map(|d| d.ep).unwrap_or(0),
+                    reg.len() as u64,
+                    reg.iter().filter(|d| d.parked_until != 0).count() as u64,
+                    reg.first().map(|d| d.slot).unwrap_or(0) as u64,
+                    reg.first().map(|d| d.ep).unwrap_or(0) as u64,
                 )
             };
-            ksupport::idt::serial_hex_line(
-                "[HID] devs|parked=",
-                ((ndev as u64) << 32) | npark as u64,
+            ksupport::diag_record(
+                8, // Domain::Usb
+                1,
+                HID_PUSHED.load(Ordering::Relaxed),
+                HID_POPS.load(Ordering::Relaxed),
+                HID_DROPPED.load(Ordering::Relaxed),
             );
-            ksupport::idt::serial_hex_line(
-                "[HID] slot|ep=",
-                ((slot as u64) << 32) | ep as u64,
-            );
+            ksupport::diag_record(8, 2, deq, (ndev << 32) | npark, (slot << 16) | ep);
         }
     }
     // 端口扫描节流:500ms 一轮(热插拔延迟无感)。每 10ms 读全部 PORTSC
