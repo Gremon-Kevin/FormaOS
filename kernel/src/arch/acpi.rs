@@ -27,7 +27,7 @@ fn map_table_region(phys: usize) -> *mut u8 {
     }
     let page = p & !(0x1000 - 1);
     map_physical_range(page, 0x200000);
-    (PHYS_MAP_BASE + p) as *mut u8
+    crate::vmm::phys_ptr::<u8>(p)
 }
 
 // -----------------------------------------------------------------------

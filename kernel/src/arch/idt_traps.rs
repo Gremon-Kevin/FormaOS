@@ -86,11 +86,7 @@ unsafe fn serial_str(s: &str) {
     #[cfg(not(test))]
     {
         let p = s.as_ptr() as u64;
-        let phys = if p >= crate::vmm::PHYS_MAP_BASE {
-            p - crate::vmm::PHYS_MAP_BASE
-        } else {
-            p
-        };
+        let phys = crate::vmm::win_to_phys(p).unwrap_or(p);
         if crate::pmm::kstack_frame_marked_in(phys) {
             static N: core::sync::atomic::AtomicU32 =
                 core::sync::atomic::AtomicU32::new(0);

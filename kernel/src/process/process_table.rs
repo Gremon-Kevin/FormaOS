@@ -30,11 +30,10 @@ static KSTACK_GRAVEYARD: [AtomicU64; crate::gdt::MAX_CPUS] =
 /// 本核当前内核栈的物理基址（栈顶是高端直映射 VA）。
 fn current_kstack_phys() -> u64 {
     let top = crate::gdt::kernel_stack();
-    let base = crate::vmm::PHYS_MAP_BASE;
-    if top < base {
-        return 0;
+    match crate::vmm::win_to_phys(top) {
+        Some(off) => off.saturating_sub((KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64),
+        None => 0,
     }
-    (top - base).saturating_sub((KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64)
 }
 
 /// 退休一块内核栈：不是当前栈就立刻释放，否则推迟到下一次调度。

@@ -476,8 +476,8 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
                     // 拷贝旧内容（纯内存访问，不取任何锁；旧块在本锁内不会被释放）。
                     if old_frames > 0 {
                         unsafe {
-                            let src = (crate::vmm::PHYS_MAP_BASE + r.phys) as *const u8;
-                            let dst = (crate::vmm::PHYS_MAP_BASE + nphys) as *mut u8;
+                            let src = crate::vmm::phys_ptr::<u8>(r.phys);
+                            let dst = crate::vmm::phys_ptr::<u8>(nphys);
                             core::ptr::copy_nonoverlapping(src, dst, (old_frames * 0x1000) as usize);
                         }
                     }
