@@ -75,6 +75,7 @@ typedef struct {
 static uint64_t g_lo = 0xffff800000200000ull;
 static uint64_t g_hi = 0xffff800000600000ull;
 static int g_kptr = 0;
+static uint64_t g_val = 0; /* 非 0 时只记录"写入值恰好等于它"的写 */
 static Rec *g_ring;
 static size_t g_cap = 2048;
 static size_t g_n;      /* 已写入条数（含覆盖） */
@@ -101,6 +102,7 @@ static void dump_ring(void) {
 
 static void record(unsigned vcpu, uint64_t pc, uint64_t va, uint64_t val, unsigned size) {
     if (g_kptr && !(val >= 0xffff800000000000ull)) return;
+    if (g_val != 0 && val != g_val) return;
     if (!g_ring) return;
     size_t idx = g_n % g_cap;
     g_ring[idx].pc = pc;
@@ -176,6 +178,7 @@ EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const void *info, int argc, 
         else if (!strncmp(a, "kptr=", 5)) g_kptr = atoi(a + 5);
         else if (!strncmp(a, "max=", 4)) { size_t m = (size_t)atoi(a + 4); if (m > 16) g_cap = m; }
         else if (!strncmp(a, "out=", 4)) g_out = fopen(a + 4, "w");
+        else if (!strncmp(a, "val=", 4)) g_val = strtoull(a + 4, NULL, 0);
         else if (!strncmp(a, "flush=", 6)) { size_t m = (size_t)atoi(a + 6); if (m > 1024) g_flush = m; }
     }
     g_ring = calloc(g_cap, sizeof(Rec));
