@@ -39,6 +39,37 @@ pub fn kern_pml4_phys() -> PhysAddr {
     (&raw const KERN_PML4) as u64
 }
 
+/// **唯一**的"物理地址 → 内核可访问指针"入口（0005 §12.18.1①）。
+///
+/// 外部代码一律用这三个函数，禁止再手写 `PHYS_MAP_BASE + phys` 算术：
+/// 本会话就因为手算换算把内核栈区间错算了 10 倍，得出"插件零命中"的假象。
+#[inline]
+pub fn phys_ptr<T>(phys: PhysAddr) -> *mut T {
+    phys_win(phys) as *mut T
+}
+
+/// 物理区间 → 可读写切片（长度按字节）。
+#[inline]
+pub fn phys_slice_mut(phys: PhysAddr, len: usize) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(phys_ptr::<u8>(phys), len) }
+}
+
+/// 物理区间 → 只读切片。
+#[inline]
+pub fn phys_slice(phys: PhysAddr, len: usize) -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(phys_ptr::<u8>(phys), len) }
+}
+
+/// 高端别名指针 → 物理地址（`phys_per_win` 的逆运算，唯一实现）。
+#[inline]
+pub fn win_to_phys(virt: u64) -> Option<PhysAddr> {
+    if virt >= PHYS_MAP_BASE {
+        Some(virt - PHYS_MAP_BASE)
+    } else {
+        None
+    }
+}
+
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
 pub(super) const PTE_USER: u64 = 1 << 2;
