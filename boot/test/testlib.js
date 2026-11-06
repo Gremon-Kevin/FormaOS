@@ -391,13 +391,24 @@ class Vm {
              '-device', 'ide-hd,drive=data2,bus=ahci.2']
           : []),
       '-drive', `id=esp,file=fat:rw:${ESP_QEMU},format=raw,if=none`,
-      '-device', 'qemu-xhci,id=xhci',
-      '-device', 'usb-storage,drive=esp,bus=xhci.0',
-      // FORMA_NO_KBD=1：不挂键盘设备，用于 A/B 取证（崩溃是否依赖键盘 IRQ 路径）。
-      // FORMA_NO_HID=1：不挂任何 HID 设备（键盘+数位板），但保留 xHCI 与 usb-storage。
-      // 用来区分"键盘"与"xHCI/HID 轮询路径"——之前只拔键盘时数位板还在跑。
-      ...(process.env.FORMA_NO_KBD === '1' || process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-kbd,bus=xhci.0']),
-      ...(process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-tablet,bus=xhci.0']),
+      // FORMA_NO_XHCI=1：整块 xHCI 控制器都不挂（连 USB 存储一起），用于
+      // 对照"故障是否来自 xHCI 这条链"。注意：测试镜像的 ESP 平时就挂在
+      // usb-storage 上，直接拔控制器会连引导盘一起消失（固件阶段就找不到
+      // BOOTX64.EFI，内核根本没启动，日志停在 PXE）。
+      // 因此这一臂把 ESP 改挂到 AHCI 的最后一个端口（ahci.3）：固件仍能
+      // 从 ESP 引导，而内核侧完全没有 xHCI。**不要用 virtio-blk 挂 ESP**
+      // （实测会让根盘编号错位：RedoxFS 挂到了 ESP 上，init 找不到）。
+      ...(process.env.FORMA_NO_XHCI === '1' ? [
+        '-device', 'ide-hd,drive=esp,bus=ahci.3',
+      ] : [
+        '-device', 'qemu-xhci,id=xhci',
+        '-device', 'usb-storage,drive=esp,bus=xhci.0',
+        // FORMA_NO_KBD=1：不挂键盘设备，用于 A/B 取证（崩溃是否依赖键盘 IRQ 路径）。
+        // FORMA_NO_HID=1：不挂任何 HID 设备（键盘+数位板），但保留 xHCI 与 usb-storage。
+        // 用来区分"键盘"与"xHCI/HID 轮询路径"——之前只拔键盘时数位板还在跑。
+        ...(process.env.FORMA_NO_KBD === '1' || process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-kbd,bus=xhci.0']),
+        ...(process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-tablet,bus=xhci.0']),
+      ]),
       '-vga', 'std',  // QEMU11: virtio-gpu 不更新 legacy VGA buffer, 用 std 让 pmemsave 可读
       '-m', this.mem,
       '-smp', String(this.smp),
@@ -480,14 +491,6 @@ class Vm {
     // pre-authentication screen.
     if (this.authenticate) {
       await waitScreenOrSerial(this, 'FormaOS login:', 150000);
-      // 输入路径就绪:内核 usbdrv 注册 HID 之后注入按键才有效。4 vCPU
-      // 启动更快,login 提示可能早于 usbdrv 注册——不等就会丢键。
-      for (let i = 0; i < 40 && !this.serial().includes('device registered'); i++) {
-        await sleep(500);
-      }
-      // HID 泵/PS2 注入在 "device registered" 之后还有一段启动窗口,立刻
-      // 注入会丢首批按键;留 3s 稳定期。
-      await sleep(3000);
       // 登录判定用串口增量(本次尝试之后的新输出):TTF 接管后控制台只写
       // framebuffer,B8000 文本面没有登录行。串口行是唯一文本来源。
       const waitTail = async (from, needle, ms) => {
@@ -504,8 +507,44 @@ class Vm {
         }
         return false;
       };
+      // 串口登录优先（除非用例显式要求 HID 登录）：tty 的 stdin 是内核
+      // **一等输入源**，登录不依赖 QEMU send-key→xHCI→usbdrv 这条有已知
+      // 枚举抖动的链路（0005 §12.30/§12.35：偶发 cc=6/stall + EP0 超时后
+      // usb-kbd 根本没注册，send-key 永远进不了内核）。这里只读串口增量，
+      // 不做昂贵的 VGA pmemsave，登录通常 1–2s 完成。
+      // 专门测 HID 的用例仍用 vm.type/vm.key 注入，不受登录方式影响。
+      const waitSerialTail = async (from, needle, ms) => {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          if (this.serial().slice(from).includes(needle)) return true;
+          await sleep(50);
+        }
+        return false;
+      };
       let logged_in = false;
-      for (let attempt = 0; attempt < 4 && !logged_in; attempt++) {
+      if (this.serialSock) {
+        for (let attempt = 0; attempt < 3 && !logged_in; attempt++) {
+          const mark = this.serial().length;
+          this.serialSock.write('\x15root\n');
+          if (await waitSerialTail(mark, 'Password:', testTimeout(15000))) {
+            const m2 = this.serial().length;
+            this.serialSock.write('root\n');
+            logged_in = await waitSerialTail(m2, 'root@formaos', testTimeout(20000));
+          }
+          if (!logged_in) await sleep(300);
+        }
+      }
+      // HID 登录兜底：串口输入不可用（或用例禁用）时，等 usbdrv 注册后
+      // 用 send-key 登录。4 vCPU 启动更快，login 提示可能早于 usbdrv 注册。
+      if (!logged_in) {
+        for (let i = 0; i < 40 && !this.serial().includes('device registered'); i++) {
+          await sleep(500);
+        }
+        // HID 泵/PS2 注入在 "device registered" 之后还有一段启动窗口，立刻
+        // 注入会丢首批按键；留 3s 稳定期。
+        await sleep(3000);
+      }
+      for (let attempt = 0; attempt < (logged_in ? 0 : 4); attempt++) {
         const mark = this.serial().length;
         const in0 = this.inputScancodes();
         await this.type('root');
@@ -521,6 +560,22 @@ class Vm {
         await this.key('ret');
         logged_in = await waitTail(mark, 'root@formaos', testTimeout(25000));
         if (!logged_in) await sleep(500);
+      }
+      // 最后再用串口试一轮（HID 路径耗尽后）：tty 的串口 stdin 是内核
+      // **一等输入源**，不依赖 usb-kbd 是否枚举成功。不修改 inputMode ——
+      // 专门测 HID 的用例仍按原通路注入按键，若 HID 真坏会在自己的断言处
+      // 失败，不会被登录方式掩盖。
+      if (!logged_in && this.serialSock) {
+        for (let attempt = 0; attempt < 3 && !logged_in; attempt++) {
+          const mark = this.serial().length;
+          this.serialSock.write('\x15root\n');
+          if (await waitSerialTail(mark, 'Password:', testTimeout(15000))) {
+            const m2 = this.serial().length;
+            this.serialSock.write('root\n');
+            logged_in = await waitSerialTail(m2, 'root@formaos', testTimeout(20000));
+          }
+          if (!logged_in) await sleep(300);
+        }
       }
       if (!logged_in) {
         // 带串口尾部：区分"没等到登录/密码提示符"与"认证过了但 shell 提示符
@@ -571,15 +626,19 @@ class Vm {
     });
   }
 
-  /// 抓所有 vCPU 的寄存器现场（HMP `info registers`）。
+  /// 抓所有 vCPU 的寄存器现场。
   ///
-  /// 内核侧冻结时，"哪个核停在哪条指令"是最直接的证据；而 AP 自己也常常
-  /// 睡在 idle 里，不能指望它当见证者。QEMU 从外面看是永远清醒的。
+  /// 必须用 QMP `human-monitor-command` 的 `cpu-index` 参数选核：旧实现先
+  /// 发一条 `cpu N` 再发 `info registers`，每次都是独立的 HMP 调用，
+  /// 选择不保证保留——实测四个核返回**完全相同**的 RIP/RSP/CR3（不可能），
+  /// 会把"各核停在不同锁上"误判成"全停一处"。`info registers -a` 在本机
+  /// QEMU 上也不可用（返回空），所以走 cpu-index。
   async registers() {
     const out = [];
     for (let i = 0; i < this.smp; i++) {
-      await this.qmp('human-monitor-command', { 'command-line': `cpu ${i}` });
-      const r = await this.qmp('human-monitor-command', { 'command-line': 'info registers' });
+      const r = await this.qmp('human-monitor-command', {
+        'command-line': 'info registers', 'cpu-index': i,
+      });
       out.push((r && r.return) || '');
     }
     return out;

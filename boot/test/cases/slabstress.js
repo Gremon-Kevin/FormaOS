@@ -12,7 +12,9 @@ module.exports = {
   name: 'slabstress',
   desc: '启动期 4 核并发堆压力：随机分配/图案校验，mismatches 必须为 0',
   async run() {
-    const vm = new Vm();
+    // 本用例断言"4 个核各有一行 stress round"。testlib 的默认 SMP 已为
+    // 主线/CI 收到 2，这里必须显式要 4，否则永远凑不齐 4 条记录。
+    const vm = new Vm({ smp: 4 });
     await vm.start();
     try {
       await vm.line('echo slab-ok');

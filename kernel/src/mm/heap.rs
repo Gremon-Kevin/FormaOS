@@ -201,9 +201,9 @@ impl KernHeap {
             } else {
                 static REPORTED: AtomicBool = AtomicBool::new(false);
                 if !REPORTED.swap(true, Ordering::Relaxed) {
-                    crate::println!(
-                        "[HEAP] corrupt expansion header ptr={:#x} phys={:#x} frames={}",
-                        ptr as usize, phys, frames
+                    crate::dmesg::log(
+                        crate::dmesg::LOG_ERR,
+                        "[HEAP] corrupt expansion header (ptr/phys/frames dropped)",
                     );
                 }
             }
@@ -214,7 +214,10 @@ impl KernHeap {
         if flags & 1 == 0 {
             static REPORTED: AtomicBool = AtomicBool::new(false);
             if !REPORTED.swap(true, Ordering::Relaxed) {
-                crate::println!("[HEAP] double free ignored ptr={:#x}", ptr as usize);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_WARN,
+                    "[HEAP] double free ignored (ptr dropped, leak to avoid corruption)",
+                );
             }
             return;
         }

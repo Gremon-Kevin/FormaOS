@@ -76,7 +76,15 @@ pub const ENV_BYTES: usize = 4096;
 // 现场包括 memcpy 写 phys≈7.6 GiB（直接映射越界）与 iretq 弹垃圾 CS——
 // 与"栈溢出踩坏相邻物理帧"的特征一致。128 KiB → 512 KiB（与上面注释要求
 // 的 bootstrap 同档）。每线程多 384 KiB，10 线程 ≈ 4 MiB，可接受。
-pub const KSTACK_FRAMES: usize = 32;
+//
+// 2026-11-04（0005 §12.33）：上面这次扩容当时**没有真正落地**（常量仍是
+// 32 = 128 KiB，与注释矛盾）。最小启动链（只有 tty+login）在 smp>=2 下
+// 崩溃的现场正是：内核栈里全是刚读进来的 CJK 字体数据，`ret` 弹出
+// 0x2400e8032400e803 这种字体字节当返回地址。字体读取走 redoxfs +
+// 窗口缓存，实测栈用量已 ≥113 KiB，128 KiB 只剩 ~15 KiB 余量，一次深
+// 调用就溢出到相邻物理帧（另一线程的内核栈）。
+// 现在按注释本意落到 512 KiB（128 帧），并把守卫检查接到 trap 入口。
+pub const KSTACK_FRAMES: usize = 128;
 
 #[derive(Clone, Copy)]
 pub struct TlsModule {

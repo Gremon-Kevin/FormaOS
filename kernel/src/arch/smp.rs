@@ -281,4 +281,23 @@ pub fn start_aps() {
     }
 
     println!("[SMP] {} of {} AP(s) online", started, total - 1);
+
+    // 诊断加固（0005 §12.33）：AP 已按"在线计数"确认离开 trampoline，该页
+    // 之后不再需要。它是低地址、恒等映射、可执行的"死代码页"：一旦返回
+    // 地址/函数指针被写坏成 0x8000..0x8FFF 段的值（现场 RIP=0x8019/
+    // 0x800a），CPU 会静默执行 16 位 trampoline 字节串，把状态越搅越乱
+    // 却没有任何异常可抓。
+    // 用 0xCC(int3) 填满：任意偏移落进来都立刻 #BP；配合 trap_handler 的
+    // "内核态 #BP 且 RIP 不在合法代码区 → crash_dump + halt"分支，能把
+    // 这种野跳变成可归因的崩溃现场（RIP/RSP/PID/TID/CR3 全部落串口）。
+    // 该页在 PMM 的 `DYNAMIC_ALLOC_FLOOR_FRAME`（低 8 MiB）保留区内，
+    // 不会被动态分配器复用。
+    if started > 0 {
+        unsafe {
+            let p = TRAMPOLINE_PA as *mut u8;
+            for i in 0..4096usize {
+                core::ptr::write_volatile(p.add(i), 0xCC);
+            }
+        }
+    }
 }

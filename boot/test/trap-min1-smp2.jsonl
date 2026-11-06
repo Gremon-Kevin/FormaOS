@@ -1,0 +1,2 @@
+{"ts":"2026-11-03T17:40:50.480Z","arm":"min1","case":"login","smp":2,"secs":15,"disk":"disk.min1.img","error":false,"pass":true,"stage":"shell","fault":null,"exc":null,"xhci":"absent","slots":0,"xto":0,"xerr":0,"revived":0,"ep0retry":0,"rep":0,"scan":0}
+{"ts":"2026-11-03T17:42:30.603Z","arm":"min1","case":"login","smp":2,"secs":100,"disk":"disk.min1.img","error":true,"pass":false,"stage":"after-user","fault":null,"exc":"#GP general protection ***","xhci":"absent","slots":0,"xto":0,"xerr":0,"revived":0,"ep0retry":0,"rep":0,"scan":0}

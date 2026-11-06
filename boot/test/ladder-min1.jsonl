@@ -1,0 +1,1 @@
+{"ts":"2026-11-03T16:54:26.172Z","arm":"min1","case":"login","smp":4,"secs":92,"disk":"disk.min1.img","error":true,"pass":false,"stage":"no-prompt","fault":null,"exc":null,"xhci":"absent","slots":0,"xto":0,"xerr":0,"revived":0,"ep0retry":0,"rep":0,"scan":0}

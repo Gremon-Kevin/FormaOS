@@ -1635,7 +1635,6 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
             false,
             if is_missing { "ENOENT" } else { "EACCES" },
         );
-        crate::println!("[dbg] exec check_access failed path={} err={:?}", path, e);
         return if is_missing { ENOENT } else { EACCES };
     }
     crate::audit::record_class(abi::security::AUDIT_EXEC, "exec", path, true, "");
@@ -1658,8 +1657,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
         Ok(l) => {
             l
         }
-        Err(e) => {
-            crate::println!("[dbg] exec elf::load failed path={} err={:?}", path, e);
+        Err(_e) => {
             return ENOENT;
         }
     };

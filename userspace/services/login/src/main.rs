@@ -135,22 +135,15 @@ fn read_line() -> String {
     loop {
         let n = read(0, &mut ch);
         if n <= 0 {
-            // 0/负 = 对端 EOF 或错误：这是"登录卡死"最常见的死法
-            // （pty slave 被误判为无主 → master 侧 HUP）。
-            println!("[login] read_line n={}", n);
+            // 0/负 = 对端 EOF 或错误：登录会话终止。
             break;
         }
         let c = ch[0];
         if c == b'\n' || c == b'\r' { break; }
         out.push(c as char);
     }
-    println!("[login] line len={} '{}'", out.len(), out);
     out
 }
-
-// now_ms 统一来自 libsystem::util(2026-10-21 去重:此前与 init/sysmgr
-// 各自手抄同一实现)。
-use libsystem::util::now_ms;
 
 fn main() {
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
@@ -162,7 +155,6 @@ fn main() {
     // 落屏后立刻降回 SCHED_OTHER,之后进入 read() 阻塞态,不受影响。
     let rt_param = libc::sched_param { sched_priority: 230 };
     let _ = unsafe { libc::sched_setscheduler(0, 1 /* SCHED_FIFO */, &rt_param) };
-    println!("[login] started t={}ms", now_ms());
     let passwd = match std::fs::read_to_string("/Config/accounts/passwd") { Ok(v) => v, Err(_) => { println!("login: cannot open /Config/accounts/passwd"); exit(1); } };
 
     // ===== 控制台 pty 接入：open slave → dup2 到 0/1/2 =====
@@ -223,17 +215,7 @@ fn main() {
     }
     let _ = close(sfd as u32);
 
-    // 诊断（临时）：把 fd 接管结果打出来。会话卡死时如果 fd0 不是 tty，
-    // 说明 dup2/F_DUPFD 这条接管路径又退化了（提示符仍然可见，因为 fd1 对）。
-    {
-        let i0 = unsafe { libc::isatty(0) };
-        let i1 = unsafe { libc::isatty(1) };
-        let i2 = unsafe { libc::isatty(2) };
-        print!("[login] takeover sfd=0x{:x} isatty={},{},{}\n", sfd, i0, i1, i2);
-        let _ = std::io::stdout().flush();
-    }
-
-    print!("[login] prompt t={}ms\nFormaOS login: ", now_ms());
+    print!("FormaOS login: ");
     let _ = std::io::stdout().flush();
     // 启动段结束:降回普通调度类,进入交互阻塞读取。
     let normal = libc::sched_param { sched_priority: 128 };
@@ -260,6 +242,7 @@ fn main() {
         setenv(b"USER\0", &user_bytes);
         setenv(b"LOGNAME\0", &user_bytes);
         setenv(b"SHELL\0", &acct.shell);
+        println!("Welcome to FormaOS — logged in as {}", user);
         println!();
         let argv: [*const libc::c_char; 2] = [
             acct.shell.as_ptr() as *const libc::c_char,

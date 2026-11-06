@@ -317,7 +317,7 @@ pub fn init(rsdp_address: Option<u64>) {
     let rsdp = match rsdp {
         Some(p) => p,
         None => {
-            println!("[ACPI] RSDP not found");
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "acpi: RSDP not found");
             return;
         }
     };
@@ -326,7 +326,7 @@ pub fn init(rsdp_address: Option<u64>) {
 
     let fadt = find_fadt(rsdp);
     if fadt.is_null() {
-        println!("[ACPI] FADT not found");
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "acpi: FADT not found");
         return;
     }
 
@@ -394,7 +394,7 @@ fn find_fadt(rsdp: *const Rsdp) -> *const Fadt {
 fn parse_madt(rsdp: *const Rsdp) {
     let madt = find_table(rsdp, b"APIC");
     if madt.is_null() {
-        println!("[ACPI] MADT not found ??assuming single CPU");
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "acpi: MADT not found, assuming single CPU");
         return;
     }
     let total_len = unsafe { ptr::read_volatile(core::ptr::addr_of!((*madt).length)) } as usize;
@@ -464,27 +464,6 @@ fn parse_madt(rsdp: *const Rsdp) {
         apic_ids.push(0);
     } // safety: at least the BSP
 
-    if ioapic_addr != 0 {
-        println!(
-            "[ACPI] MADT: LAPIC @ {:#010x}, {} CPU(s) enabled, I/O APIC @ {:#010x} (GSI base {})",
-            lapic_addr,
-            apic_ids.len(),
-            ioapic_addr,
-            ioapic_gsi_base
-        );
-        for (irq, gsi, flags) in &irq_overrides {
-            println!(
-                "[ACPI] MADT: IRQ source override IRQ{} -> GSI{} flags={:#x}",
-                irq, gsi, flags
-            );
-        }
-    } else {
-        println!(
-            "[ACPI] MADT: LAPIC @ {:#010x}, {} CPU(s) enabled, no I/O APIC",
-            lapic_addr,
-            apic_ids.len()
-        );
-    }
     *MADT.lock() = Some(MadtInfo {
         lapic_addr,
         apic_ids,
@@ -531,52 +510,35 @@ pub fn cpu_count() -> usize {
 // Power-off  (ACPI S5 / SLP_EN)
 // -----------------------------------------------------------------------
 pub fn power_off() -> ! {
-    println!("[ACPI] Initiating system power-off (S5)...");
+    println!("System is shutting down...");
     let info = {
         let guard = ACPI.lock();
         match *guard {
             Some(i) => i,
             None => {
-                println!("[ACPI] Not initialised ??QEMU fallback");
                 qemu_shutdown();
             }
         }
     };
 
-    println!(
-        "[ACPI] PM1a={:#x} PM1b={:#x} SLP_TYPa={:#x} SLP_TYPb={:#x}",
-        info.pm1a_cnt_blk, info.pm1b_cnt_blk, info.slp_typa, info.slp_typb
-    );
-
     // Ensure ACPI mode is active (SCI_EN = bit 0 of PM1a_CNT must be 1).
     let pm1a_cur = unsafe { crate::io::inw(info.pm1a_cnt_blk as u16) };
     let sci_en = pm1a_cur & 1;
-    println!("[ACPI] PM1a_CNT current={:#x} SCI_EN={}", pm1a_cur, sci_en);
 
     if sci_en == 0 {
         if info.smi_cmd != 0 && info.acpi_enable != 0 {
             // Legacy path: ask firmware to switch ACPI mode via SMI command.
-            println!("[ACPI] Enabling ACPI mode via SMI cmd {:#x} val={:#x}...",
-                info.smi_cmd, info.acpi_enable);
             unsafe { crate::io::outb(info.smi_cmd as u16, info.acpi_enable); }
-            let mut ok = false;
             for _ in 0..10000 {
                 if unsafe { crate::io::inw(info.pm1a_cnt_blk as u16) } & 1 != 0 {
-                    ok = true;
                     break;
                 }
                 unsafe { crate::io::io_wait(); }
             }
-            if !ok {
-                println!("[ACPI] Warning: SCI_EN did not set via SMI");
-            }
         } else {
             // UEFI / QEMU path: write SCI_EN=1 directly into PM1a_CNT.
             // On QEMU q35 the ICH9-PM allows this; it clears reserved bits.
-            println!("[ACPI] Enabling ACPI mode by writing SCI_EN directly...");
             unsafe { crate::io::outw(info.pm1a_cnt_blk as u16, pm1a_cur | 1); }
-            let after = unsafe { crate::io::inw(info.pm1a_cnt_blk as u16) };
-            println!("[ACPI] PM1a_CNT after SCI_EN write: {:#x}", after);
         }
     }
 
@@ -587,27 +549,18 @@ pub fn power_off() -> ! {
 
     // SLP_EN = bit 13, SLP_TYP = bits 12:10
     let slp_val_a = ((info.slp_typa & 0x7) as u16) << 10 | (1u16 << 13);
-    println!(
-        "[ACPI] Writing {:#x} to PM1a_CNT ({:#x})",
-        slp_val_a, info.pm1a_cnt_blk
-    );
     unsafe {
         crate::io::outw(info.pm1a_cnt_blk as u16, slp_val_a);
     }
 
     if info.pm1b_cnt_blk != 0 {
         let slp_val_b = ((info.slp_typb & 0x7) as u16) << 10 | (1u16 << 13);
-        println!(
-            "[ACPI] Writing {:#x} to PM1b_CNT ({:#x})",
-            slp_val_b, info.pm1b_cnt_blk
-        );
         unsafe {
             crate::io::outw(info.pm1b_cnt_blk as u16, slp_val_b);
         }
     }
 
     // If ACPI didn't respond, try QEMU debug-exit as a last resort
-    println!("[ACPI] S5 write done ??if still running, trying QEMU fallback...");
     unsafe {
         crate::io::outw(0x604, 0x2000);
     }
@@ -623,7 +576,7 @@ pub fn power_off() -> ! {
 /// which is universally supported by QEMU and real hardware. ACPI FADT
 /// reset register would be the preferred path, but 8042 is a reliable fallback.
 pub fn reboot() -> ! {
-    println!("[ACPI] Initiating system reboot...");
+    println!("System is rebooting...");
     unsafe {
         // Wait for 8042 input buffer to drain, then pulse the reset line.
         for _ in 0..10000 {

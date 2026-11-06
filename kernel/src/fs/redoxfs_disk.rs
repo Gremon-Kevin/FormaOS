@@ -60,12 +60,11 @@ impl FormaDisk {
 impl redoxfs::Disk for FormaDisk {
     unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         if buffer.is_empty() || buffer.len() % BLOCK_SIZE != 0 {
-            crate::idt::serial_hex_line("[DISK] rd bad len=", buffer.len() as u64);
-            crate::idt::serial_hex_line("[DISK] rd block=", block);
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "[DISK] read bad length");
             return Err(Error::new(EINVAL));
         }
         if crate::blkcache::read_at(self.vol, block, buffer).is_err() {
-            crate::idt::serial_hex_line("[DISK] rd cache fail blk=", block);
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[DISK] read cache fail");
             return Err(Error::new(EIO));
         }
         Ok(buffer.len())
@@ -73,12 +72,11 @@ impl redoxfs::Disk for FormaDisk {
 
     unsafe fn write_at(&mut self, block: u64, buffer: &[u8]) -> Result<usize> {
         if buffer.is_empty() || buffer.len() % BLOCK_SIZE != 0 {
-            crate::idt::serial_hex_line("[DISK] wr bad len=", buffer.len() as u64);
-            crate::idt::serial_hex_line("[DISK] wr block=", block);
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "[DISK] write bad length");
             return Err(Error::new(EINVAL));
         }
         if crate::blkcache::write_at(self.vol, block, buffer).is_err() {
-            crate::idt::serial_hex_line("[DISK] wr cache fail blk=", block);
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[DISK] write cache fail");
             return Err(Error::new(EIO));
         }
         Ok(buffer.len())
@@ -93,8 +91,11 @@ impl redoxfs::Disk for FormaDisk {
     ///
     /// 块缓存是写回的(`write_at` 只标脏),而 redoxfs 的崩溃一致性要求
     /// "磁盘状态 = 调用序的严格前缀"。`Transaction::sync()` 写完事务头之后
-    /// 调用这里,保证回退到任一事务头时数据都已在盘上。
+    /// redoxfs 事务提交屏障：writeback 全部脏块 + 发设备 FLUSH CACHE，
+    /// 保证回退到任一事务头时数据都已在盘上（断电/非正常退出可恢复）。
+    /// 此前用 flush_dirty（不发设备 FLUSH）→ 第一次启动的写入不持久，
+    /// 第二次启动 mount 拿不到文件。
     unsafe fn flush(&mut self) -> Result<()> {
-        crate::blkcache::flush_dirty().map_err(|_| Error::new(EIO))
+        crate::blkcache::flush().map_err(|_| Error::new(EIO))
     }
 }

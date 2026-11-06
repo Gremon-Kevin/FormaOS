@@ -274,19 +274,31 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     }
     // 硬件写断点：盯 PID 1 最外层 trap 帧的 rip/cs 槽（见 arch/dbgwatch.rs）。
     crate::dbgwatch::enter(frame as u64, f.int_no, crate::sched::current_pid());
-    // 栈水位哨兵：内核栈只有 128 KiB（KSTACK_FRAMES=32），实测深路径
-    // （read → VFS → redoxfs）已用到 113 KiB。溢出不会 #PF——栈下方的物理
-    // 帧在直接映射里照样可写——只会静默踩坏别人的内存，随后以随机 #GP/#PF
-    // 的形式在别处爆掉。这里在入口处看一眼水位，低于 8 KiB 余量就报一次。
+    // 栈水位哨兵：内核栈 512 KiB（KSTACK_FRAMES=128，见 process_types），
+    // 深路径（read → VFS → redoxfs）实测可到 ~113 KiB 以上；一旦越过栈底
+    // 不会 #PF——栈下方物理帧在 phys_win 里照样可写——只会静默踩坏相邻
+    // 物理帧（另一线程的内核栈）。这里在入口处校验栈底哨兵：坏了就报，
+    // 并且只报前 4 次（避免刷屏）。
     {
         use core::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
+        let c = crate::percpu::cpu_id() as usize;
+        if c < crate::gdt::MAX_CPUS {
+            let base = crate::sched::CUR_KSTACK[c].load(Ordering::Relaxed);
+            if !crate::pmm::kstack_guard_ok(base) && N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::idt::serial_line("[STACK] guard overwritten (kernel stack overflow)");
+                crate::idt::serial_hex_line("[STACK] base=", base);
+                crate::idt::serial_hex_line("[STACK] int=", f.int_no);
+                crate::idt::serial_hex_line("[STACK] rip=", f.rip);
+                crate::idt::serial_hex_line("[STACK] pid=", crate::sched::current_pid() as u64);
+            }
+        }
         let rsp: u64;
         unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)); }
         let top = crate::gdt::kernel_stack();
         let size = (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE as usize) as u64;
         if top != 0 && rsp > top.saturating_sub(size) && rsp < top.saturating_sub(size - 8192) {
-            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::idt::serial_hex_line("[STACK] low watermark rsp=", rsp);
                 crate::idt::serial_hex_line("[STACK] top=", top);
                 crate::idt::serial_hex_line("[STACK] used=", top.saturating_sub(rsp));
@@ -488,6 +500,23 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 let mut procs = crate::process::table_locked();
                 if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
                     p.sig_pending |= 1u64 << 5; // SIGTRAP
+                }
+            } else if !code_ptr_valid(f.rip, f.cs) {
+                // 内核态 #BP 且 RIP 不在合法代码区：这不是真的断点，而是
+                // 控制流已经跑到非法地址（典型：被写坏的返回地址落进
+                // 0x8000 AP trampoline 死页，现场 RIP=0x8019/0x800a）。
+                // **绝不进 gdb stub**——那是未认证调试口，且会永久等客户端。
+                // 直接留完整现场并停机，供自动化 harness 抓取。
+                super::traps::crash_dump(
+                    crate::err::Code::ExcBp,
+                    "#BP rip outside code (wild jump)",
+                    f.rip,
+                    f.cs,
+                    f.rflags,
+                    None,
+                );
+                loop {
+                    unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
                 }
             } else {
                 // 内核态 #BP/#DB：进入 gdb stub

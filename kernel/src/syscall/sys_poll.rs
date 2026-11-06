@@ -36,105 +36,6 @@ fn poll_fd_entry(fd: i32) -> Option<process::CapEntry> {
     Some(fd_entry(slot, fd as usize))
 }
 
-/// pty 引用计数取证：console pty 报 `slave_refs==0` 时，列出所有仍持有它的
-/// fd（pid/fd/方向）。用来指认"谁多减了一次引用"或"谁是幽灵持有者"。
-fn dump_pty_holders(idx: usize) {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) >= 3 {
-        return;
-    }
-    crate::idt::serial_hex_line("[PTY] hup idx=", idx as u64);
-    crate::idt::serial_hex_line("[PTY] master_refs=", crate::pty::pty_master_refs(idx) as u64);
-    crate::idt::serial_hex_line("[PTY] slave_refs=", crate::pty::pty_slave_refs(idx) as u64);
-    // 锁内只**拷贝**，锁外再打印。
-    //
-    // 原来这里是 `let procs = process::table_locked();` 然后对每个进程的每个
-    // fd 连打 4 行串口 —— 等于把最热的 PROCS 按在同步 PIO 上几十毫秒。
-    // 现场（0005 §12.11.10）：`no-prompt` 失败恰好停在 `[PTY] stdio pid=6`
-    // 这几行中间，之后再无输出，另一核卡在 `PROCS::lock`。
-    const MAXROWS: usize = 40;
-    let mut rows: [(u64, u64, u64, u64); MAXROWS] = [(0, 0, 0, 0); MAXROWS];
-    let mut nrow = 0usize;
-    {
-        let procs = process::table_locked();
-        for p in procs.iter() {
-            if matches!(p.state, process::ProcState::Free) {
-                continue;
-            }
-            for (fd, e) in p.caps.iter().enumerate() {
-                if nrow >= MAXROWS {
-                    break;
-                }
-                let (hit, master) = match e.object {
-                    process::CapObject::PtyMaster(i) => (i as usize == idx, true),
-                    process::CapObject::PtySlave(i) => (i as usize == idx, false),
-                    _ => (false, false),
-                };
-                if hit {
-                    rows[nrow] = (p.pid as u64, fd as u64, master as u64, 0);
-                    nrow += 1;
-                }
-            }
-        }
-    }
-    for i in 0..nrow {
-        let (pid, fd, master, _) = rows[i];
-        crate::idt::serial_hex_line("[PTY] holder pid=", pid);
-        crate::idt::serial_hex_line("[PTY]  fd=", fd);
-        crate::idt::serial_hex_line("[PTY]  master=", master);
-    }
-    // fd 0/1/2 的**对象类型**（0=None 1=Stdin 2=Stdout 3=File
-    // 4=PortRecv 5=PortSend 6=PtyMaster 7=PtySlave 8=Socket…），
-    // 用来判断"谁的标准输入已经不是控制台 pty 了"。
-    let mut stdio: [(u64, u64, u64, u64); MAXROWS] = [(0, 0, 0, 0); MAXROWS];
-    let mut nstd = 0usize;
-    {
-        let procs = process::table_locked();
-        for p in procs.iter() {
-            if matches!(p.state, process::ProcState::Free) {
-                continue;
-            }
-            for fd in 0..3usize {
-                if nstd >= MAXROWS {
-                    break;
-                }
-                if let Some(e) = p.caps.get(fd) {
-                    let kind: u64 = match e.object {
-                        process::CapObject::None => 0,
-                        process::CapObject::Stdin => 1,
-                        process::CapObject::Stdout => 2,
-                        process::CapObject::Stderr => 2,
-                        process::CapObject::File(_) => 3,
-                        process::CapObject::PortRecv(_) => 4,
-                        process::CapObject::PortSend(_) => 5,
-                        process::CapObject::PtyMaster(_) => 6,
-                        process::CapObject::PtySlave(_) => 7,
-                        process::CapObject::Socket(_) => 8,
-                        process::CapObject::Signal(_) => 9,
-                        process::CapObject::TimerFd(_) => 10,
-                        _ => 11,
-                    };
-                    let extra: u64 = match e.object {
-                        process::CapObject::PtySlave(i) | process::CapObject::PtyMaster(i) => i as u64,
-                        process::CapObject::PortRecv(i) | process::CapObject::PortSend(i) => i as u64,
-                        _ => 0,
-                    };
-                    stdio[nstd] = (p.pid as u64, fd as u64, kind, extra);
-                    nstd += 1;
-                }
-            }
-        }
-    }
-    for i in 0..nstd {
-        let (pid, fd, kind, extra) = stdio[i];
-        crate::idt::serial_hex_line("[PTY] stdio pid=", pid);
-        crate::idt::serial_hex_line("[PTY]  fdidx=", fd);
-        crate::idt::serial_hex_line("[PTY]  kind=", kind);
-        crate::idt::serial_hex_line("[PTY]  id=", extra);
-    }
-}
-
 pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
     let entry = match poll_fd_entry(fd) {
         Some(e) if !e.is_free() => e,
@@ -202,13 +103,6 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             }
         }
         process::CapObject::PtyMaster(idx) => {
-            // 取证：console pty（槽 0）出现 `slave_refs==0` 时，tty 会永远看到
-            // POLLIN|POLLHUP 并空转（read 返 EOF 被忽略），而 shell 其实还
-            // 活着、就阻塞在同一个 pty 的 slave 读上 —— 说明**引用计数被提前
-            // 减到 0**。这里把 refs 与所有持有该 pty 的 fd 打出来，指认漏/多减者。
-            if idx as usize == 0 && crate::pty::pty_slave_refs(0) == 0 {
-                dump_pty_holders(0);
-            }
             if events & POLLIN != 0
                 && (crate::pty::pty_master_available(idx as usize) != 0
                     || crate::pty::pty_slave_refs(idx as usize) == 0)

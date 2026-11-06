@@ -745,23 +745,39 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
+                let tid = crate::sched::current_tid();
+                // 兜底定时器（0005 §12.35）：阻塞读没有超时会放大"标记 Blocked
+                // → 检查空 → 让出"这个窗口里的丢唤醒。实测现场：tty 已把
+                // 20 字节 flush 进 pty master（`[tty] in flushed=20`），login
+                // 却永远没读到一行（`[login] line` 不出现），整机两核 idle。
+                // 与 sys_udrv_hid_read 同策略：进程表锁内登记 100ms 兜底，
+                // 丢了唤醒就靠它重启 syscall 重查（数据在则立刻读走）。
+                let dl_ns = crate::time::deadline_ns_from_ticks(
+                    crate::time::ticks().saturating_add(10),
+                );
                 {
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
                             t.ipc_wait_kind = 2;
                             t.ipc_wait_id = idx as u32;
                             t.state = crate::process::ThreadState::Blocked;
+                            t.sleep_until = dl_ns;
+                            // 先 cancel 再 add：重放时不会累积多条活定时器。
+                            crate::timer::cancel_for(pid, tid);
+                            crate::timer::add(dl_ns, pid, tid);
                         }
                     }
                 }
+                crate::sched::arm_timer_deadline_ns(dl_ns);
                 if crate::ipc_port::port_stream_available(idx as u32) > 0 {
                     // 自醒守卫：摘除双检窗口内 wake 可能挂上的队列项
                     //（线程在就绪队列里继续执行 = 两核同跑一栈）。
-                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
+                    crate::timer::cancel_for(pid, tid);
+                    crate::sched::rq_remove_all(pid, tid);
                     let mut procs = crate::process::table_locked();
                     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
                             t.state = crate::process::ThreadState::Running;

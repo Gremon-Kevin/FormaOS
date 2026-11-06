@@ -462,19 +462,34 @@ fn main() {
     // 路径是纯计算+阻塞 I/O,无自旋,时长有界。
     let rt_param = libc::sched_param { sched_priority: 230 };
     let _ = unsafe { libc::sched_setscheduler(0, 1 /* SCHED_FIFO */, &rt_param) };
-    let _ = out.write_all(b"[tty] warming CJK font (one-time)...\n");
-    let _ = out.flush();
-    if unsafe { libsystem::api::font_warm() } == 1 {
-        let _ = out.write_all(b"[tty] CJK font ready\n");
-        if unsafe { libsystem::api::console_activate() } == 1 {
-            let _ = out.write_all(b"[tty] unified console active (Latin+CJK single path)\n");
+    // 诊断开关（0005 §12.33.6）：跳过 16 MiB 字体预热/接管，用来二分
+    // "剩余崩溃是否只由这条最长路径触发"。由 /Config/system/environment.conf
+    // 的 FORMA_NO_FONT=1 打开，默认关闭。
+    //
+    // 0005 §12.34（默认策略）：字体预热**默认推迟到登录后按需加载**
+    // （console_render 的懒接管路径），只有显式 FORMA_FONT_WARM=1 才在
+    // 启动窗口里做。原因：16 MiB OTF 的读盘是启动期最深/最长的内核路径，
+    // 而"启动有概率无法登录"不应被一个纯显示优化拖着一起失败。
+    let want_warm = std::env::var_os("FORMA_FONT_WARM").is_some()
+        && std::env::var_os("FORMA_NO_FONT").is_none();
+    if want_warm {
+        let _ = out.write_all(b"[tty] warming CJK font (one-time)...\n");
+        let _ = out.flush();
+        if unsafe { libsystem::api::font_warm() } == 1 {
+            let _ = out.write_all(b"[tty] CJK font ready\n");
+            if unsafe { libsystem::api::console_activate() } == 1 {
+                let _ = out.write_all(b"[tty] unified console active (Latin+CJK single path)\n");
+            } else {
+                let _ = out.write_all(b"[tty] console activate failed, Terminus fallback\n");
+            }
         } else {
-            let _ = out.write_all(b"[tty] console activate failed, Terminus fallback\n");
+            let _ = out.write_all(b"[tty] CJK font unavailable, Terminus fallback\n");
         }
+        let _ = out.flush();
     } else {
-        let _ = out.write_all(b"[tty] CJK font unavailable, Terminus fallback\n");
+        let _ = out.write_all(b"[tty] font warm deferred to first CJK output\n");
+        let _ = out.flush();
     }
-    let _ = out.flush();
     // 降回普通调度类(CFS):tty 主循环的 poll 可能立即返回(控制台 fd
     // 常报可读),常驻 FIFO 会独占 CPU 饿死 login/服务(实测提示符不再
     // 出现)。交互唤醒延迟的优化留给 input 路径本身,不能靠长期 RT。

@@ -1182,6 +1182,10 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 内核栈延迟释放：退休的栈要等本核确实离开它之后才还给 PMM
     // （见 process_table::retire_kstack —— 提前释放会让堆把栈覆盖成数据）。
     crate::process::drain_kstack_graveyard();
+    // 页表同样延迟 2s 退休（防止另一核还持有该 CR3）；退休队列必须有独立
+    // 的时间驱动排空口，否则最后一批退出的页表帧永远不还 PMM（forktest
+    // 实测 30 次 fork/exit 稳定残留 960 KiB）。
+    crate::pmm::drain_table_graveyard();
     let returns_to_user = frame_returns_to_user(cur_rsp);
     // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
     // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
@@ -2377,6 +2381,13 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
                 rq_enqueue(pid, tid, ep, t.vruntime);
                 return false;
             }
+            // 注（0005 §12.33.7）：曾在此加过"用 CUR_KSTACK[owner_cpu] 交叉
+            // 校验栈是否仍被另一核占用"的实证防线。实测它**会误报**：
+            // CUR_KSTACK[oc] 只在 oc 激活新线程时才被覆盖，线程被切走后仍
+            // 保留它的栈地址；oc 短暂离开 idle（IN_IDLE 0/1 抖动）时就会
+            // 命中，于是合法线程被反复拒绝激活 → 启动直接卡死
+            // （现场：DOUBLE-CLAIM=3、[tty]/[login] 一行都没打）。
+            // 该防线已移除；双核共栈要另找无歧义的判据。
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
                 t.state = ThreadState::Running;
                 t.owner_cpu = me;

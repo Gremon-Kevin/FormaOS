@@ -731,22 +731,9 @@ fn main() {
         cli_main(&cmd, ai.next().as_deref());
         return;
     }
-    put_str("[devmgr] FormaOS device manager t=");
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        put_u64((ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000);
-    }
-    put_str("ms\n");
-
     let mut nodes = [DeviceNode { name: [0; DEV_NAME_LEN], class: 0, state: 0, kernel: 0, active: 0, slot: 0 }; MAX_DEVICES];
     let mut count = enumerate(&mut nodes);
-
-    put_str("[devmgr] enumerated ");
-    put_u64(count as u64);
-    put_str(" slots\n");
-    // 设备明细仅在内核侧 dmesg 保留;此处只输出汇总行,避免串口刷屏拖慢启动。
-    let _ = nodes;
+    let _ = &nodes[..count];
 
     // /dev 请求端口（Phase D）：创建后经 namespace 发布，内核 VFS 转发
     // /dev 访问到该端口。ctl（按需启动通知）按需查 "svc:ctl"。
@@ -772,7 +759,6 @@ fn main() {
                     put_str("\n");
                     -1
                 } else {
-                    put_str("[devmgr] io port ready (svc:dev)\n");
                     fd as i32
                 }
             }
@@ -790,16 +776,7 @@ fn main() {
     // 按需驱动表（service.conf 的 bindclass 条目）。
     let mut od = [EMPTY_OD; MAX_OND];
     let od_n = load_ondemand(&mut od);
-    if od_n > 0 {
-        put_str("[devmgr] on-demand classes: ");
-        for i in 0..od_n {
-            put_name(&od[i].name);
-            put_str("=");
-            put_str(class_name(od[i].class));
-            put_str(" ");
-        }
-        put_str("\n");
-    }
+    let _ = &od[..od_n];
 
     // 首次扫描：设备已出现即请求对应驱动。
     ondemand_scan(&mut nodes, &od, od_n, &mut ctl_cap);

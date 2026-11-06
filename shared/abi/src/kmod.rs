@@ -342,8 +342,10 @@ pub struct UsbOps {
     pub sectors: Option<unsafe extern "sysv64" fn(disk: usize) -> u32>,
     pub base_lba: Option<unsafe extern "sysv64" fn(disk: usize) -> u64>,
     pub msc_clear_registered: Option<unsafe extern "sysv64" fn(disk: usize)>,
+    /// 进程上下文 MSC 热插拔对账（devmgr SYS_VOL_SCAN）。禁止 IRQ 上下文调用
+    /// （含 root 卷 FS 写）。
     pub reconcile_volumes: Option<unsafe extern "sysv64" fn()>,
-    /// sched::tick 每轮调用：门铃补踢 + 事件排空 + 500ms 节流端口扫描。
+    /// sched::tick 每轮调用（IRQ 上下文）：端口扫描/枚举 + 门铃补踢 + 事件排空。
     pub tick: Option<unsafe extern "sysv64" fn()>,
 }
 

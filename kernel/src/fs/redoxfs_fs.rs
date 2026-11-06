@@ -725,8 +725,7 @@ pub fn mount() -> Result<(), FsError> {
     let fs = match RedoxFileSystem::open(disk, None, Some(0), true) {
         Ok(fs) => fs,
         Err(e) => {
-            crate::idt::serial_line("[MOUNT] open failed");
-            crate::idt::serial_hex_line("[MOUNT] errno=", e.errno as u64);
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[MOUNT] redoxfs open failed");
             return Err(fs_error(e));
         }
     };
@@ -1048,11 +1047,6 @@ impl VfsFileSystem for RedoxFs {
                 }
                 let id = node.id() as u64;
                 invalidate_file_cache_node(id);
-                // mtime 经 write_node 的自带参数在它内部那份 node 副本上生效：
-                // 此处绝不能再对刚 resolve 出的副本 set_mtime+sync_tree ——
-                // write_node 内部会重新 read_tree 并独立 sync，外层再 sync 一次
-                // 陈旧副本会把 size/mtime 回写成写之前的值（运行时新建文件
-                // size=0、缩短重写残留旧尾巴）。
                 tx.write_node(node.ptr(), offset, data, crate::time::realtime_secs(), 0)
                     .map(|n| (n, id))
             })

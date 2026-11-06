@@ -466,43 +466,59 @@ static TABLE_GRAVE: SpinLock<TableGrave> = SpinLock::new(TableGrave {
     n: 0,
 });
 
-/// 退休一张页表帧（等 2 s 再还 PMM）。
-pub fn retire_table_frame(phys: PhysAddr) {
-    if phys == 0 {
-        return;
-    }
+/// 排空已到期的退休页表帧。
+///
+/// **必须由独立的时间驱动路径调用**：此前只有 `retire_table_frame` 在插入
+/// 新条目时顺手清理，于是"最后一批退出"的页表会永远留在队列里——fork/exit
+/// 30 次后 MemFree 稳定少 960 KiB（= 240 张表 ≈ 8 张/次），看起来像泄漏，
+/// 实际是没人来收尸。
+pub fn drain_table_graveyard() {
     let now = crate::time::now_ns();
-    let mut expired = [0u64; 16];
+    let mut expired = [0u64; 32];
     let mut ne = 0usize;
     {
         let mut g = TABLE_GRAVE.lock();
-        // 先把到期项摘出来（free 需要 PMM 锁，不能在本锁内做）
         let mut i = 0;
-        while i < g.n {
+        while i < g.n && ne < expired.len() {
             if g.ent[i].1 <= now {
-                if ne < expired.len() {
-                    expired[ne] = g.ent[i].0;
-                    ne += 1;
-                }
+                expired[ne] = g.ent[i].0;
+                ne += 1;
                 g.n -= 1;
                 g.ent[i] = g.ent[g.n];
             } else {
                 i += 1;
             }
         }
+    }
+    // free_table_frame 需要 PMM 锁，绝不能在本锁内做。
+    for p in expired.iter().take(ne) {
+        free_table_frame(*p);
+    }
+}
+
+/// 退休一张页表帧（等 2 s 再还 PMM）。
+pub fn retire_table_frame(phys: PhysAddr) {
+    if phys == 0 {
+        return;
+    }
+    let now = crate::time::now_ns();
+    {
+        let mut g = TABLE_GRAVE.lock();
         if g.n < g.ent.len() {
             let n = g.n;
             g.ent[n] = (phys, now.saturating_add(2_000_000_000));
             g.n = n + 1;
-        } else if ne < expired.len() {
-            expired[ne] = phys;
-            ne += 1;
+        } else {
+            // 队列满时保底立即释放，绝不泄漏。
+            drop(g);
+            free_table_frame(phys);
+            return;
         }
     }
-    for p in expired.iter().take(ne) {
-        free_table_frame(*p);
-    }
-}/// Track live page-table pages (clone +1, free -1) to detect fork/exec table leaks.
+    drain_table_graveyard();
+}
+
+/// Track live page-table pages (clone +1, free -1) to detect fork/exec table leaks.
 pub fn count_table_page(delta: isize) {
     TABLE_PAGES.fetch_add(delta, core::sync::atomic::Ordering::Relaxed);
 }
@@ -555,6 +571,9 @@ pub fn kstack_guard_ok(phys: u64) -> bool {
 
 pub fn kstack_mark(phys: u64, frames: usize) {    // 同时摘掉这几页的恒等别名：如果残余崩溃的写者是经恒等映射写的，
     // 它会在这里 #PF，RIP 就是写者（见 vmm_kernel::IDENTITY_GUARD）。
+    // 栈底哨兵在同一入口初始化：所有内核栈都必须先经过 kstack_mark，
+    // 这样 trap 入口的"溢出检查"不会在未初始化的栈上报假阳性。
+    kstack_guard_init(phys);
     crate::vmm::identity_unmap(phys, frames as u64 * PAGE_SIZE as u64);
     for i in 0..frames {
         let f = (phys / PAGE_SIZE as u64) as usize + i;

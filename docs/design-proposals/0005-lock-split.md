@@ -1808,3 +1808,420 @@ xHCI 控制器本身、`usb-storage` 路径、以及枚举本身（`nohid` 仍�
   仍崩 ⇒ 与"输入事件"无关；
 - 真正该做的是：**保留 HID 设备、但在 `usbdrv` 里关掉中断 IN 的提交**（只枚举），
   这样两臂的"后续阶段"完全一致，只差轮询这一件事。
+
+## 12.29 定位并修复：xHCI 两处真实缺陷（EP0 环 Link cycle / 槽位设备上下文越界）
+
+按用户要求：测试项直接放进 `smpdaemon.js`，**一次出错即停**（不跑满、直接继续修）。
+
+### 12.29.1 缺陷 A：EP0 环跨 Link 时把**新** cycle 写进 Link
+
+`control_transfer_once` 的 `emit!` 在索引到达 `RING_TRBS-1` 时先
+`cycle ^= 1`，再把**翻转后**的 cycle 写进 Link TRB。xHCI 语义是
+"Link 承载本圈 cycle，HC 读到同值才认有效，再按 TC=1 自己翻到下一圈"。
+写了新 cycle 后，HC 在本圈看到反相 cycle → 判定 Link 无效 → **永久停在
+环尾**，EP0 之后所有控制传输都失败（GET_DESCRIPTOR 读不到、HID 不再
+配置、USB 盘不再枚举）。`ep_push_and_ring` 与命令环 `cmd_submit` 一直
+是正确写法（先写 Link 再翻转），**只有 EP0 写反了**。
+
+修复：先按本圈 cycle 写 Link，再 `idx=0; cycle^=1`。
+
+### 12.29.2 缺陷 B：设备上下文共用一页，槽位号越界即 DMA 写穿
+
+旧实现只有一页 `dev_ctx`，`DCBAA[slot] = dev_ctx + slot*1024`。QEMU 的
+Enable Slot 槽位号是**轮转分配**的（disable 不回卷），一次枚举失败重试
+后 slotid 就变成 4、5……，`slot>=4` 时 DCBAA 已越出一页——QEMU 随后按
+该地址回写 1 KiB 设备上下文，**直接踩坏相邻物理帧**。
+
+修复：每槽位独占一页（`dev_ctx: [u64; 64]`，Enable/Address 时按需分配，
+Disable 时清 DCBAA 项并还帧），并在 Enable Slot 后校验 `slot <= max_slots`；
+枚举失败的端口退避 2s，避免重试风暴。
+
+### 12.29.3 缺陷 C（尝试后回退）：把端口枚举搬出定时器 IRQ
+
+枚举要发控制传输（单笔失败 500ms × 3 次重试），跑在定时器 IRQ（IF=0）
+里会冻结整机。曾把它搬到 devmgr 的 `SYS_VOL_SCAN → xhci::poll()`，实测
+**该进程上下文路径没有跑起来**：整份启动日志零条 `[XHCI]`，HID 完全不
+枚举（`hid` 臂直接 `after-user`、`rep=0`）。为避免把回归混进 A/B 基线，
+本轮**回退**该改动，IRQ 内枚举保持原状；搬迁留作独立改动（需要先证明
+`SYS_VOL_SCAN` 会调进 kmod）。
+
+### 12.29.4 测试项：`boot/test/smpdaemon.js`（一次出错即停）
+
+见 §12.31。判据：`[FAULT]`、`KERNEL EXCEPTION`、或没进到 shell，任一命中
+即停止本轮（退出码 1），失败样本日志保留为 `_daemon_fail_<idx>.log`。
+
+## 12.30 A/B 结论：**xHCI/HID 不是"启动有概率无法登录"的原因**
+
+### 12.30.1 方法
+
+给 `testlib.js` 加 `FORMA_NO_XHCI=1`：QEMU 不挂 `qemu-xhci`（连 USB 存储、
+键盘、数位板一起），但测试镜像的 ESP 本来就挂在 usb-storage 上，直接拔
+控制器会在固件阶段就找不到引导盘。因此该臂把 ESP 改挂 AHCI 的
+`ahci.3`（实测 virtio-blk 挂 ESP 会让根盘编号错位，RedoxFS 挂到 ESP 上）。
+登录统一改走串口（`FORMA_STUDY_INPUT=serial`），保证三个臂跑**同一套**
+"启动 → root/root → shell"负载，只差 USB 设备。
+
+### 12.30.2 结果（smp=4，同一镜像，一次出错即停）
+
+| 臂 | xHCI | HID | 结果 | 现场 |
+|---|---|---|---|---|
+| `noxhci` | **无** | **无** | `no-prompt` 92s | 根盘挂载成功、`[XHCI] no controller`、`[init] started sysmgr` 后**停住**（`[sysmgr]` 第一行都没打） |
+| `nohid` | 有 | **无** | `no-prompt` 92s + **`pf@0x97`** | `#PF` 页错误（经典小整数 RIP） |
+| `hid`（历史基线） | 有 | 有 | 25% `[FAULT]`/异常（§12.25） | — |
+
+### 12.30.3 结论
+
+**把 HID 去掉、甚至把整个 xHCI 控制器去掉，故障照样出现**：一个样本停在
+`sysmgr` 启动早期（无任何异常），另一个带回 `0x97` 的 `#PF`。因此：
+
+- §12.27 的"拔 HID 后干净"确实只是"少跑了半套系统"（与 §12.28 一致）；
+- HID/xHCI 只是**受害者/放大器**（它一坏，键盘输入没了，看起来就像
+  "登录坏了"）；
+- 真正的失效面回到：**服务启动链早停** + **`0x93/0x97/0x800a` 随机控制流
+  破坏**（A 类，仍未定位）。
+
+### 12.30.4 下一步：最小启动链阶梯
+
+不再从"完整系统"里减设备，而是从**刚好能启动的最小链**向上加（§12.31）：
+
+```
+min1 (tty+login) → min2 (+devmgr) → min3 (+usbdrv) → hid (完整 + xHCI + HID)
+```
+
+每一级先要求"连续稳定"，再加下一级；一旦某级首次出错就停，按现场修。
+
+## 12.31 最小启动链阶梯（进行中）
+
+### 12.31.1 构建：镜像变体（不改 image_config 本体）
+
+`mk_redoxfs_disk.js` 新增 `FORMA_FIXED_FILE_OVERRIDE`（`镜像路径=宿主文件`，
+多条用 `;`），`build.js` 新增 `FORMA_VARIANT` / `FORMA_DISK_OUT`（变体名
+进入 profile 与构建戳，避免不同变体复用同一张镜像）：
+
+```powershell
+$env:FORMA_VARIANT='min1'
+$env:FORMA_DISK_OUT='disk.min1.img'
+$env:FORMA_FIXED_FILE_OVERRIDE='/Config/system/service.conf=boot/test/fixtures/service-min1.conf'
+node build.js build-no-uutils       # uutils 需要联网，离线/弱网环境用这个
+```
+
+服务集阶梯（`boot/test/fixtures/`）：
+
+| 镜像 | service.conf | 启动的服务 |
+|---|---|---|
+| `disk.min1.img` | `service-min1.conf` | tty + login |
+| `disk.min2.img` | `service-min2.conf` | tty + login + devmgr |
+| `disk.min3.img` | `service-min3.conf` | tty + login + devmgr + usbdrv |
+| `disk.img` | 完整 | 全部 + 按需 netstack |
+
+daemon 的 `minN` 臂会自动使用对应镜像，并且**不挂 xHCI**（ESP 走 AHCI，
+登录走串口），这样"服务集"是唯一变量。
+
+### 12.31.2 已测结果（全部一次出错即停）
+
+| 配置 | n | 结果 |
+|---|---|---|
+| `min1 @ smp=1` | 8 | **8/8 通过**（12–14s/轮） |
+| `min1 @ smp=4` | 1 | **失败**：`no-prompt`，停在 `[init] started sysmgr` 之后；QMP `info registers -a` 显示 BSP 在 `<SpinLock<()>>::lock` 自旋 |
+| `noxhci @ smp=4`（完整服务集/无控制器） | 1 | 失败：同一停点 |
+| `nohid @ smp=4`（完整服务集/xHCI 无 HID） | 1 | 失败：`no-prompt` + `pf@0x97` |
+
+### 12.31.3 当前判断
+
+- `smp=1` 最小链完全稳定；
+- `smp=4` 最小链（只有 tty+login、无 USB）仍然卡死在 sysmgr 启动早期，
+  且 BSP 停在 `SpinLock::lock` —— 说明这是**多核启动期的锁/唤醒问题**，
+  与服务集、HID、xHCI 都无关；
+- 下一步：`min1` 在 `smp=2`、`smp=3` 各跑 8 轮，用二分确定从几核开始出现；
+  再用修好的 `info registers -a` 拿到"每个核各自停在哪、谁持锁"。
+
+### 12.31.4 工具修正：`registers()` 用 `cpu-index`
+
+旧实现逐核 `cpu N` + `info registers`，但每次 `human-monitor-command` 是
+独立 HMP 调用，`cpu N` 的选择不保证保留——四个核返回了完全相同的
+RIP/RSP/CR3（不可能），会把"多核各自停在不同锁上"误判成"全停一处"。
+`info registers -a` 在本机 QEMU 上返回空，最终改为 QMP
+`human-monitor-command` 的 `cpu-index` 参数逐核取。
+
+## 12.32 最小链阶梯结果：故障在 `smp>=2` 就出现，是内核侧竞态
+
+### 12.32.1 阶梯数据（全部"一次出错即停"）
+
+| 配置 | n | 结果 |
+|---|---|---|
+| `min1 @ smp=1` | 8 | **8/8 通过**（12–14s/轮） |
+| `min1 @ smp=2` | 1 | **失败** `no-prompt` 110s |
+| `min1 @ smp=4` | 1 | **失败** `no-prompt` 92s |
+| `min1 @ smp=2`（关掉 tty/login 的临时 RT 带） | 1 | **仍失败**（同一停点） |
+
+`min1` = 只起 `tty + login`，无 xHCI、无 HID、无 devmgr/usbdrv/netstack。
+
+### 12.32.2 失败现场（smp=2，`cpu-index` 逐核）
+
+```
+cpu1: RIP=sys_write+0x360   RSP=ffff800004ebeca0  CS=0008
+cpu0: RIP=0x0000000000008019 RSP=ffff800004ebebd0  CS=0008  SS=0000  IF=0
+```
+
+两点：
+
+1. 一个核在 `sys_write`，另一个核**已经跳到 0x8019 执行**——正是
+   `0x93/0x97/0x800a` 那一族"小整数当代码指针"；
+2. 两核 RSP 只差 `0xD0`、CR3 相同 ⇒ 同一内核栈上出现两个执行流的形态
+   （与 §12.9"双核共栈"同类）。
+
+另外：**0x8000 是 AP 启动 trampoline 的固定物理页**（`smp.rs`
+`TRAMPOLINE_PA=0x8000`，启动后仍留在恒等映射里、可执行）。跳进
+`0x8019` 不会缺页（低 1 GiB 恒等映射），于是 CPU 静默执行 16 位模式
+代码，随后把状态越搅越乱——这解释了为什么这类崩溃"没有 `[FAULT]`、
+只有随机小整数 RIP"。
+
+### 12.32.3 已排除
+
+- **HID/xHCI**：§12.30，去掉它们照样失败；
+- **tty/login 的临时 SCHED_FIFO 启动带**：关掉后 `min1@smp=2` 仍然失败，
+  停点不变；
+- **服务集**：最小服务集（只有 tty+login）就会失败；
+- **设备/DMA**：该配置没有 USB，也没有额外磁盘（ESP 走 AHCI）。
+
+### 12.32.4 当前结论与下一步
+
+故障是**内核多核启动/切换路径的竞态**，与用户态服务、USB、HID 无关。
+下一步按收益排序：
+
+1. **把低地址 trampoline 页在 AP 启动完成后撤掉映射/置 NX**：让"跳进
+   0x8000 段"立刻 `#PF`，由 `exc_pf` 打出 `[FAULT] pf rip outside
+   code=` 与完整现场（现在它是静默执行垃圾，最难查）；
+2. **抓写入者**：`logwrites` 插件已加 `vmax=`（只记录"非零小值"写），
+   对内核栈区间 `0xffff800004000000..0xffff800006000000` 过滤
+   `val=0x8019`，拿到写入指令 PC（注意插件会拖慢时序，可能改变命中率）；
+3. **双核共栈判据**：`activate_and_restore` 里"状态仍是 Runnable 才走到
+   这里"的 owner 防线是**不可达代码**（Running 已在上一条 `return false`），
+   需要重新梳理"谁能把 Running 线程再入队"。
+
+## 12.33 根因：内核栈扩容当年没落地（128 KiB），深路径溢出踩坏相邻物理帧
+
+### 12.33.1 触发与现场
+
+`min1`（只有 tty+login，无 xHCI/HID）在 `smp=2` 下第 2 次采样就抓到：
+
+```
+*** KERNEL EXCEPTION: #GP general protection ***
+  RIP=0x2400e8032400e803  CS=0x08  CR2=0x46dd61b2a008  CR3=0xa581000
+  PID=3  TID=0  RSP=0xffff800004ebdcc8  CPU=0
+  stack_page_used=1
+  stack: [2..7] 全是 0xXX00e803XX00e803 形态
+```
+
+崩溃前最后一条日志是 tty 的 `[tty] warming CJK font (one-time)...`。
+
+### 12.33.2 判定：堆栈里是字体文件字节
+
+把 `RIP` / 栈上的模式 `03 e8 00 24 03 e8 00 24` 拿去搜
+`assets/fonts/NotoSansMonoCJKsc-Regular.otf`（16 MB），在 **15,703,792**
+处命中；`03e8004403e8003f` / `03e8002803e80025` 同样命中。
+即：CPU 正在把**字体文件数据**当代码执行，内核栈里也全是字体字节。
+`stack_page_used=1` 说明这块栈帧在 PMM 里仍"已占用"——不是被提前释放复用，
+而是**在用的栈被写穿**。
+
+### 12.33.3 根因：`KSTACK_FRAMES` 与注释矛盾
+
+`process_types.rs` 的注释写着：
+
+> 128 KiB → **512 KiB**（与上面注释要求的 bootstrap 同档）。每线程多
+> 384 KiB，10 线程 ≈ 4 MiB，可接受。
+
+但常量一直是 `pub const KSTACK_FRAMES: usize = 32;`（32×4 KiB = 128 KiB）
+——**2026-10-28 那次扩容没有真正落地**。而 `sys_read` 的注释自己写着
+"8K 实测栈用量已达 113 KiB/128 KiB，余量仅 ~15 KiB"。字体读取走
+`read → VFS → redoxfs 窗口缓存` 的最深路径，一次深调用就越过 128 KiB，
+自顶向下写进相邻物理帧（另一线程的内核栈 / 页缓存），随后 `ret` 从被
+字体字节覆盖的栈槽弹出返回地址 → 跳到字体数据里执行 → `#GP`。
+
+这也解释了所有历史现象：
+
+- 现场是 `0x93/0x97/0x800a/0x8019` 这类"小整数"或随机值当 RIP——其实是
+  栈上被覆盖进去的数据；
+- 只有启动/大文件 IO/交互期才偶发（深路径才够深）；
+- 与 HID/xHCI 无关（§12.30），`smp=1` 下更容易"侥幸不溢出"；
+- `smp=4` 时 sysmgr 第一行都打不出来：它的栈同样被相邻栈的溢出踩坏。
+
+### 12.33.4 修复
+
+1. `KSTACK_FRAMES = 128`（512 KiB），按注释本意落地；每线程多 384 KiB，
+   十几线程 ≈ 6 MiB，可接受；
+2. 把一直没被调用的栈底守卫接上：
+   - `kstack_mark()` 统一初始化栈底哨兵（所有内核栈都经过这里）；
+   - `main.rs` 的 init 栈补 `kstack_guard_init`；
+   - `trap_handler` 入口校验 `kstack_guard_ok(CUR_KSTACK[cpu])`，
+     越界即打 `[STACK] guard overwritten (kernel stack overflow)` +
+     base/int/rip/pid（限流 4 次）。
+3. 保留 §12.32 的 trampoline（0x8000 死页）`int3` 填充 +
+   "内核态 #BP 且 RIP 非法 → crash_dump"：把野跳从"静默执行垃圾"变成
+   可归因的崩溃现场。
+
+### 12.33.5 验收
+
+`min1 @ smp=2` 连续 8 轮、`smp=4` 连续 8 轮不得再出现
+`[FAULT]`/异常/登录失败；`[STACK] guard overwritten` 必须为 0
+（若出现说明还有更深路径需要收敛栈用量）。
+
+### 12.33.6 实测：明显改善但未清零（第二形态仍在）
+
+`min1 @ smp=2`，8 轮、一次出错即停：
+
+| 版本 | 结果 |
+|---|---|
+| 修复前（128 KiB 栈） | 第 2 轮即崩（`#GP`，RIP=字体数据） |
+| 512 KiB 栈 + 守卫 + trampoline 探针 | **前 6 轮全过**，第 7 轮 `#UD` 停止 |
+
+第 7 轮的三个现场（同一 CR3、同一 PID=3/tty，Uptime 相同）：
+
+```
+#UD  RIP=0xc865bae  (镜像偏移 0x3e9bae = heap::HEAP_MEM+0x124a6e)
+#BP  RIP=0x8001     (被 int3 填充的 trampoline 页 —— 新探针按预期抓到野跳)
+#BP  RIP=0x8002     (同上；栈里再次出现字体字节 0xXX00e803…)
+[STACK] guard overwritten = 0（本轮不是栈底溢出）
+```
+
+说明：
+
+1. **栈溢出这一形态确实被修掉了**：6 连过 + `stack_page_used=1` 且守卫完好；
+2. **trampoline `int3` 探针有效**：野跳被从"静默执行垃圾"变成可打印的
+   `[FAULT]`/`#BP`，能直接看到落点 0x8001/0x8002；
+3. **还剩第二种"数据当代码"形态**：返回地址/间接目标被写成 **堆地址**
+   （`HEAP_MEM+…`）或字体数据。下一步应在这条路径上找写入者：
+   - 给 `sys_read` 的 4 KiB `kbuf` 两端加 canary，确认 `vfs::read` 是否
+     越过 `buf.len()` 写（redoxfs 窗口缓存 `win_buf` 是 256 KiB 静态区，
+     `cur_data` 是 4 KiB 栈局部，二者与 `read_node` 返回值的关系要复核）；
+   - 用 `logwrites` 的 `val=` / `vmax=` 对"写入内核栈且值落在
+     `HEAP_MEM` 区间"的 store 抓 `pc`；
+   - tty 的 `font_warm` 读 16 MiB OTF 是最深/最长的路径，优先在这条
+     路径上做二分（例如先停掉 `font_warm`、只 `console_activate`，看是否
+     仍会触发）。
+
+### 12.33.7 追加实验：双核共栈检测器（已回退——会误报）
+
+在 `activate_and_restore` 加过"实证版"双核共栈防线：交叉比对
+`owner_cpu` 所指核的 `CUR_KSTACK` 是否仍是本线程的栈、且该核不在 idle。
+
+第一次 8 轮（前 5 过、第 6 轮 `#GP`）时它命中 0 次；但在随后一次
+`hid @ smp=4` 采样里它命中 **3 次并把启动直接卡死**（`[tty]/[login]`
+一行都没打）。原因是判据有歧义：
+
+- `CUR_KSTACK[oc]` 只在该核激活**新线程**时才被覆盖，线程被切走后仍
+  保留它的栈地址；
+- `IN_IDLE[oc]` 在 `sti;hlt` 前后 0/1 抖动。
+
+两者一组合，合法 Runnable 线程会被反复误拒 → 饿死。**该防线已移除**，
+双核共栈要另找无歧义判据（例如每线程一个 CAS 认领位，阻塞/切出时清零）。
+
+> 修复并未结束：§12.33.4 的栈扩容把故障率明显压下来（同一配置 1/2 →
+> 5-6/7），但上面这条第二形态仍在，需继续按 §12.33.6/7 的线索收口。
+
+### 12.33.8 字体路径二分：`FORMA_NO_FONT=1`
+
+给 tty 加诊断开关（读 `/Config/system/environment.conf` 的
+`FORMA_NO_FONT=1`，默认关）跳过 16 MiB 字体预热/接管；用
+`FORMA_FIXED_FILE_OVERRIDE` 同时替换 `service.conf` 与 `environment.conf`
+做出 `disk.min1nf.img`：
+
+```
+min1nf @ smp=2（8 轮，一次出错即停）：前 6 轮全过，第 7 轮 no-prompt
+```
+
+结果分成两件事：
+
+1. **"数据当代码"（#GP/#UD，RIP=字体字节/HEAP_MEM+…）在这 7 轮里一次都
+   没出现** ⇒ 该形态由字体读取路径触发（16 MiB OTF → 最深 read 路径）；
+2. 但出现**另一种失败**：`no-prompt`，且串口现场是
+
+```
+[login] started t=9671ms
+[TICK] cpu=1 ticks_ago=0x12c(300 ticks=3s) last_int=0x81 last_rip=<user>
+[TICK] idle=1 epi_stage=4
+（稍后 QMP: 两核都在 trap_handler 的 HLT 空闲循环里）
+```
+
+即：CPU1 在 syscall（int 0x81）收尾的 `pick_next` 里卡了 >3 秒
+（`epi_stage=4` = 已过 dispatch/信号、还没走完 `pick_next`），随后系统
+两个核都进入 idle，但 login 停在 `[login] started` 之后——
+`open("/dev/pts/0")` 等待 tty 的唤醒丢了，login 永久 Blocked。
+这是**丢唤醒/锁跨 idle** 的形态（与 §12.11.10 的 PROCS 类同源），
+不是内存破坏。
+
+### 12.33.9 两个残余形态的结论
+
+| 形态 | 触发面 | 现场 | 下一步 |
+|---|---|---|---|
+| A：数据当代码 | tty 读 16 MiB 字体（最深 read 路径） | `#GP/#UD`，RIP=字体/堆数据，`[STACK] guard=0` | 在 `sys_read`/redoxfs 窗口缓存加 canary；用插件 `val=` 抓写入者 |
+| B：丢唤醒 | login↔tty 启动握手（`open(pts)`） | `no-prompt`，`[TICK] epi_stage=4` + 两核 idle | 查 `pick_next`/`process::table_locked` 的跨 idle 持锁与 service-wait 唤醒 |
+
+A 形态已确认与 `KSTACK_FRAMES` 扩容强相关（扩容前 1/2 崩，扩容后 5-6/7
+过），B 形态在关掉字体后暴露出来，与字体无关。
+
+## 12.34 默认策略：字体预热移出启动/登录关键路径
+
+结合 §12.33.8 的二分（关掉字体预热后 A 形态 6 轮内不再出现），把 tty 的
+16 MiB OTF 预热从"登录前的启动窗口"移出：
+
+- **默认**：启动期不预热、不接管控制台，打印
+  `[tty] font warm deferred to first CJK output`；
+- CJK 仍可用：首次出现非 ASCII 字节时由 `console_render` 的懒接管路径
+  加载（既有实现），只是那一次会慢；
+- 需要恢复旧行为时，在 `/Config/system/environment.conf` 里加
+  `FORMA_FONT_WARM=1`；
+- `FORMA_NO_FONT=1` 仍然保留，用于彻底跳过（诊断用）。
+
+理由：字体预热是纯显示优化，却是启动期**最深、最长**的内核读路径
+（16 MiB OTF）。"启动有概率无法登录"不应该被它拖进同一个失败面。
+
+## 12.35 第二个根因：pty/port 阻塞读没有兜底超时（丢唤醒即永久睡死）
+
+### 12.35.1 现场
+
+`smp=4`、`hid` 臂第 2 轮失败（`after-user`，199 s，无异常）：
+
+```
+[tty] in taken=0x17  pushed=0x14  flushed=0x14  drops=0  partial=0
+[login] started / takeover / prompt      ← 提示符已出
+（没有 [login] line len=…）               ← login 一行都没读到
+[TICK] cpu=2 ticks_ago=0x12c last_int=0x81 epi_stage=4
+```
+
+即：**tty 已经把 20 字节 flush 进 pty master，login 却永远没被唤醒**。
+`epi_stage=4` 说明那个核正卡在 syscall 收尾的 `pick_next`，随后两核都
+进入 idle —— 典型的"丢唤醒"。
+
+### 12.35.2 根因
+
+`sys_read` 的 `CapObject::PortRecv` 分支（pty slave/master 读都走它）：
+
+1. `port_stream_read` 返回 EAGAIN（空）；
+2. 进程表锁内置 `Blocked` + `ipc_wait_kind=2`；
+3. 双检 `port_stream_available`；
+4. `block_and_restart_syscall()` 让出。
+
+第 3 步与第 4 步之间、以及第 2 步之前都可能与写端
+`pty_write_* → wake_all_port_waiters()` 交叉：唤醒看到的状态不是
+`Blocked`、或线程尚未真正离开运行队列，**唤醒被丢掉**，而这条阻塞读
+**没有任何兜底定时器** —— 一旦丢掉就是永久 Blocked（两核随后都 idle）。
+
+### 12.35.3 修复
+
+与 `SYS_UDRV_HID_READ`（早已这样做）统一：阻塞读在**同一把进程表锁内**
+登记 100 ms 兜底定时器（`sleep_until` + `cancel_for` + `add`），并
+`arm_timer_deadline_ns`；唤醒丢失时定时器到期会把线程放回，
+`block_and_restart_syscall` 重放 syscall、重新检查端口（数据在就立刻读走）。
+
+- 最大额外延迟 100 ms（与 HID 读一致），不是永久挂死；
+- 自醒守卫路径同时 `cancel_for`，避免重放累积活定时器。
+
+
+
+
+
+
+
+
+

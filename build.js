@@ -90,9 +90,21 @@ function newestUnder(entry, newest) {
 }
 
 function imageProfile({ filters = [], includeTests = false, skipUutils = false } = {}) {
-    if (!includeTests) return `full${skipUutils ? ':no-uutils' : ''}`;
-    if (filters.length === 0) return `test:all${skipUutils ? ':no-uutils' : ''}`;
-    return `test:${skipUutils ? 'no-uutils:' : ''}${[...filters].sort().join(',')}`;
+    if (!includeTests) return `full${skipUutils ? ':no-uutils' : ''}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
+    if (filters.length === 0) return `test:all${skipUutils ? ':no-uutils' : ''}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
+    return `test:${skipUutils ? 'no-uutils:' : ''}${[...filters].sort().join(',')}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
+}
+
+// 非 dynamic 的 focused 构建每次都编译**同一套**程序（全部非 uutils 程序 +
+// 全部 test_programs，见 doFocusedBuild），镜像内容与选了哪个用例无关。
+// 因此缓存 key 只用"静态 focused"这一档，hello/forktest/slabstress 可以
+// 共用同一张 disk.img；dynamic 用例仍按 filter 区分（其包集合确实不同）。
+function staticFocusedProfile(skipUutils) {
+    return `test:focused${skipUutils ? ':no-uutils' : ''}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
+}
+
+function isDynamicTest(name) {
+    return (TEST_MANIFEST.dynamic_tests || []).includes(name);
 }
 
 function newestImageInput(includeTests) {
@@ -108,7 +120,14 @@ function newestImageInput(includeTests) {
     if (includeTests) {
         roots.push('userspace/tests', 'boot/test/test_manifest.json');
     }
-    for (const rel of roots) newest = newestUnder(path.join(ROOT, rel), newest);
+    // 构建期固定文件覆盖（最小启动链的 service.conf 等）：被覆盖的文件
+    // 也是镜像输入，改了必须重打镜像。
+    const override = process.env.FORMA_FIXED_FILE_OVERRIDE || '';
+    for (const part of override.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx > 0) roots.push(part.slice(idx + 1).trim());
+    }
+    for (const rel of roots) newest = newestUnder(path.isAbsolute(rel) ? rel : path.join(ROOT, rel), newest);
     return newest;
 }
 
@@ -137,8 +156,11 @@ const UUTILS_BUILD = IMAGE_CONFIG.build.targets.uutils;
 const UUTILS_TARGET_DIR = path.join(ROOT, UUTILS_BUILD.cargo_target_dir);
 const UUTILS_BIN_DIR = path.join(ROOT, UUTILS_BUILD.artifact_dir);
 const DYNAMIC_TGT = path.join(ROOT, DYNAMIC_BUILD.target_spec);
-const DISK       = path.join(ROOT, 'disk.img');
-const BUILD_STAMP = path.join(ROOT, '.forma-build-stamp.json');
+const DISK       = path.join(ROOT, process.env.FORMA_DISK_OUT || 'disk.img');
+// 镜像变体（例如最小启动链的 service.conf）：变体名进入 profile 与构建戳，
+// 避免不同变体互相复用镜像。
+const IMAGE_VARIANT = process.env.FORMA_VARIANT || '';
+const BUILD_STAMP = path.join(ROOT, `.forma-build-stamp${IMAGE_VARIANT ? '.' + IMAGE_VARIANT : ''}.json`);
 const FORCE_BUILD = process.env.FORMA_FORCE_BUILD === '1' || process.argv.includes('--force');
 const CACHE_SKIP_DIRS = new Set(['target', '.git', 'node_modules', '.cache', 'esp', 'dist']);
 const CACHE_SKIP_FILES = new Set(['rootfs.redox', 'disk.img', '.forma-build-stamp.json']);
@@ -1217,8 +1239,8 @@ function doDynamicBuild(userPackages = null, { skipUutils = false, includeTests 
     packDisk({ skipUutils, includeTests, profile });
 }
 
-function doFocusedBuild(filters, { skipUutils = false, includeTests = true } = {}) {
-    const profile = imageProfile({ filters, includeTests, skipUutils });
+function doFocusedBuild(filters, { skipUutils = false, includeTests = true, profile: forcedProfile = null } = {}) {
+    const profile = forcedProfile || imageProfile({ filters, includeTests, skipUutils });
     if (canReuseImage(profile)) {
         console.log(`[REUSE] image inputs unchanged (${profile})`);
         return true;
@@ -1279,12 +1301,15 @@ function doTestFast({ skipUutils = false } = {}) {
     const requested = process.argv.slice(3)
         .map(n => TEST_MANIFEST.aliases?.[n] || n);
     const filters = skipUutils ? filterTestsForUutils(requested) : requested;
-    const profile = imageProfile({ filters, includeTests: true, skipUutils });
+    const focused = filters.length > 0 && !filters.some(isDynamicTest);
+    const profile = focused
+        ? staticFocusedProfile(skipUutils)
+        : imageProfile({ filters, includeTests: true, skipUutils });
     if (canReuseImage(profile)) {
         console.log(`[REUSE] disk.img unchanged (${profile}); skipping build`);
     } else if (filters.length === 0) {
         doDynamicBuild(null, { skipUutils, includeTests: true });
-    } else if (!doFocusedBuild(filters, { skipUutils, includeTests: true })) {
+    } else if (!doFocusedBuild(filters, { skipUutils, includeTests: true, profile: focused ? profile : null })) {
         console.warn('   Unknown test filter; falling back to a full build');
         doDynamicBuild(null, { skipUutils, includeTests: true });
     }
@@ -1326,7 +1351,7 @@ function doRun() {
         '-smp', String(process.env.FORMA_QEMU_SMP || 4),
         '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
         '-device', 'ich9-ahci,id=ahci',
-        '-drive', `id=root,file=${DISK},format=raw,if=none`,
+        '-drive', `id=root,file=${DISK},format=raw,if=none,cache=writethrough`,
         '-device', 'ide-hd,drive=root,bus=ahci.0',
         // ESP 挂 AHCI.1(2026-10-09 排障):QEMU11 下 usb-storage 枚举慢于
         // OVMF BDS 扫描,固件看不到 ESP 就落进 UEFI Shell;AHCI 同步枚举,

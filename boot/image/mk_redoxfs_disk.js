@@ -320,10 +320,25 @@ function buildRoot(root, cli) {
         fs.mkdirSync(output, { recursive: true });
         fs.chmodSync(output, mode(entry.mode, 0o755));
     }
+    // 构建期固定文件覆盖（镜像路径=宿主文件，多条用 ';' 分隔）。用于
+    // 最小启动链等变体：例如把 /Config/system/service.conf 换成只含
+    // tty+login 的版本，而不改 image_config.json 本体。
+    const overrides = new Map();
+    for (const part of (process.env.FORMA_FIXED_FILE_OVERRIDE || '').split(';')) {
+        const idx = part.indexOf('=');
+        if (idx > 0) overrides.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
     for (const entry of CONFIG.fixed_files || []) {
         const output = path.join(root, ...entry.path.split('/').filter(Boolean));
         fs.mkdirSync(path.dirname(output), { recursive: true });
-        fs.writeFileSync(output, substitute(entry.content));
+        const host = overrides.get(entry.path);
+        if (host) {
+            const file = path.isAbsolute(host) ? host : path.resolve(ROOT, host);
+            if (!fs.existsSync(file)) fail(`fixed file override missing: ${file}`);
+            fs.writeFileSync(output, fs.readFileSync(file));
+        } else {
+            fs.writeFileSync(output, substitute(entry.content));
+        }
         fs.chmodSync(output, mode(entry.mode, 0o644));
     }
     const sections = ['programs', 'tools', 'libraries', 'kmods', 'user_drivers'];

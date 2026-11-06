@@ -12,6 +12,9 @@
 # Disk images (build output)
 /disk.img
 /.forma-build-stamp.json
+# 启动链阶梯变体（boot/test/smpdaemon.js 的 minN 臂）
+/disk.min*.img
+/.forma-build-stamp.*.json
 /hdd.img
 /redoxfs-*.img
 /_std-migration-backup-*/

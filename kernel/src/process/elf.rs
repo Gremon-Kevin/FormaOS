@@ -1449,8 +1449,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
         .checked_add(USER_STACK_GUARD_PAGES as u64 * PAGE_SIZE as u64)
         .ok_or(ElfError::MapFailed)?;
     if !vmm::map_user_pages(&pd, stack_base, USER_STACK_PAGES) {
-        crate::idt::serial_line("[ELF] user stack map failed");
-        crate::println!("[ELF] map stack failed base={:x}", stack_base);
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[ELF] user stack map failed");
         vmm::free_user_pd(&pd);
         return Err(ElfError::MapFailed);
     }

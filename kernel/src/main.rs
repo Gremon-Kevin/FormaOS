@@ -253,10 +253,7 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     // 根文件系统挂载：盘上 .kmod（xhci/virtio_net）的装载点在 mount 之后。
     match redoxfs_fs::mount() {
         Ok(()) => {
-            // println! 同时落 VGA 与串口(串口日志有大量 println-only 行为证),
-            // 此前的显式 serial_line 是逐字节重复的第二遍——已删。
             println!("[RedoxFS] Mounted OK");
-            // Flush boot console log to /State/boot.log (pre-created in rootfs).
             let log = vga::boot_log_take();
             let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
             if nid != 0 && !log.is_empty() {
@@ -508,6 +505,7 @@ print!("[BOOT] ACPI... ");
 
                 let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES))
                     .expect("no memory for init kernel stack");
+                pmm::kstack_guard_init(kern_stack_phys);
                 let kern_stack_top =
                     vmm::phys_win(kern_stack_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;
 

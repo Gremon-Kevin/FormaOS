@@ -197,34 +197,6 @@ pub fn count_per_10ms() -> u32 {
 /// 校准失败时上报 err 模块，由调度器降级回 PIT。
 pub fn init_bsp_timer() {
     init_ap_timer();
-    // 诊断：LAPIC 定时器在本平台从未投递（vector 40 计数恒为 0）。把关键
-    // 寄存器读回并验证 CURRENT 是否在递减，用来区分「没启动」与「被屏蔽」。
-    {
-        let svr = read(REG_SVR);
-        let tpr = read(REG_TPR);
-        let lvt = read(REG_LVT_TIMER);
-        let div = read(REG_TIMER_DIVIDE);
-        let cur = read(REG_TIMER_CURRENT);
-        let (x2, apic_en) = unsafe {
-            let lo: u32;
-            let hi: u32;
-            core::arch::asm!("rdmsr", in("ecx") 0x1Bu32, out("eax") lo, out("edx") hi);
-            let _ = hi;
-            ((lo >> 10) & 1, (lo >> 11) & 1)
-        };
-        crate::println!(
-            "[APIC-T] svr={:#x} tpr={:#x} lvt={:#x} div={:#x} cur={} x2apic={} apic_en={}",
-            svr, tpr, lvt, div, cur, x2, apic_en
-        );
-        let c0 = read(REG_TIMER_CURRENT);
-        for _ in 0..2_000_000 {
-            core::hint::spin_loop();
-        }
-        let c1 = read(REG_TIMER_CURRENT);
-        crate::println!("[APIC-T] count {} -> {} (delta {})", c0, c1, c0.wrapping_sub(c1));
-        let irq = AP_TIMER_TICKS[0].load(Ordering::Relaxed);
-        crate::println!("[APIC-T] timer irqs so far = {}", irq);
-    }
     crate::dmesg::log(crate::dmesg::LOG_INFO, "apic: BSP local timer one-shot (tickless)");
 }
 

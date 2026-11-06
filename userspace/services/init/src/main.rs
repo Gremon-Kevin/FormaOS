@@ -14,7 +14,7 @@
 // 下会误判轻负载服务，且 killing sysmgr 曾触发 pty alloc -16 重启风暴。
 
 use libc;
-use libsystem::util::{now_ms, put_str, put_u64};
+use libsystem::util::{put_str, put_u64};
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -99,7 +99,6 @@ fn dump_boot_log() {
         if (n as usize) < buf.len() { break; }
     }
     unsafe { libc::close(fd); }
-    put_str("[init] boot.log dumped\n");
 }
 
 // 控制台写闸走 libSystem 绑定层声明的 system_write 封装(原手抄
@@ -289,8 +288,6 @@ fn migrate_password_to_shadow() {
     if sh_changed {
         let mut content = sh_lines.join("\n");
         content.push('\n');
-        // 调试期：转储 shadow 首行前 40 字节（验证写入内容）
-        let head: String = content.chars().take(40).collect();
         // O_CREAT 时即给终态模式 0400（root DAC 写豁免，security.rs allows）。
         // 不走 create→write→path-chmod 流程：运行时创建的文件在 path-chmod
         // 后 size 元数据被清零（redoxfs 事务一致性，内核侧待查，Phase 2 项）。
@@ -321,13 +318,7 @@ fn migrate_password_to_shadow() {
             let rb = std::fs::metadata(SHADOW_PATH).map(|m| m.len()).unwrap_or(u64::MAX);
             shadow_ok = rb == expect;
             if shadow_ok {
-                put_str("[init] password migration: shadow written (0400)\n");
-                put_str("[init] shadow head: ");
-                put_str(&head);
-                put_str("\n");
-                put_str("[init] shadow readback len: ");
-                put_u64(rb);
-                put_str("\n");
+                // 迁移成功：静默落盘，不向控制台输出哈希内容。
             } else {
                 put_str("[init] password migration: shadow write incomplete, keeping passwd plaintext\n");
             }
@@ -340,7 +331,7 @@ fn migrate_password_to_shadow() {
         let mut content = pw_out.join("\n");
         content.push('\n');
         if std::fs::write(PASSWD_PATH, content).is_ok() {
-            put_str("[init] password migration: passwd updated\n");
+            // passwd 已更新为无密码字段：静默。
         }
     }
 }
@@ -369,9 +360,6 @@ fn crypt_sha512(pass: &str) -> Option<String> {
     let hash = unsafe { std::ffi::CStr::from_ptr(ret) }.to_string_lossy().into_owned();
     Some(hash)
 }
-
-/// 启动遥测:CLOCK_MONOTONIC 毫秒(内核全局时钟,跨进程可比)——
-/// 统一来自 libsystem::util::now_ms。
 
 /// 阶段一(快速):仅保证 /System/bin 可执行。打包器在 Windows 上把文件
 /// 一律写成 0644,服务 exec 的 x 位是 sysmgr/devmgr/... 的前置条件。
@@ -431,18 +419,11 @@ fn write_bootready() {
 }
 
 fn main() {
-    let t0 = now_ms();
-    put_str("[init] FormaOS init (PID 1) t=");
-    put_u64(t0);
-    put_str("ms\n");
+    put_str("FormaOS init started\n");
     load_environment();
     let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
     let _ = (st1_stats, st1_chmods);
 
-    // init 的全部文件系统写(fixup/迁移/boot.log/就绪标记)必须在任何
-    // 服务存在之前完成:服务的 exec 流式读盘与 init 写并发时,内核读
-    // 路径会间歇返回错误数据(seek EBADF / digest mismatch,不定时
-    // 发作)。根因(内核 VFS/块缓存并发)待查,先以次序保证正确性。
     fixup_image_permissions();
     migrate_password_to_shadow();
     dump_boot_log();

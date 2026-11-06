@@ -26,7 +26,7 @@
 // 用内核调度统计（sys_schedstat=349）监测运行时间推进，僵死则 SIGKILL；
 // 由本服务的 waitpid 循环捕获退出并按策略重启。
 use libc;
-use libsystem::util::{now_ms, put_str, put_u64};
+use libsystem::util::{put_str, put_u64};
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -278,33 +278,22 @@ fn wait_after_gate(svc: &Service) {
     if svc.after[0] == 0 {
         return;
     }
-    put_str("[sysmgr] waiting for ");
-    put_str(core::str::from_utf8(&svc.after[..svc.after.iter().position(|&c| c == 0).unwrap_or(0)]).unwrap_or("?"));
-    put_str("\n");
     for i in 0..600 {
         if unsafe { libc::access(svc.after.as_ptr() as *const libc::c_char, libc::F_OK) } == 0 {
             return;
         }
-        // 阶段标记：每 10 次（1 s）打一行，用来区分"gate 一直没等到"与
-        // "卡在某次 access/nanosleep 里"（后者会看到 n 停在原处）。
-        if i % 10 == 0 {
-            put_str("[sysmgr] gate i=");
-            put_u64(i as u64);
-            put_str("\n");
-        }
         let req = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
         let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) };
     }
-    put_str("[sysmgr] WARN after-gate timeout, starting anyway\n");
+    put_str("[sysmgr] WARN after-gate timeout, starting anyway: ");
+    put_name(&svc.name);
+    put_str("\n");
 }
 
 fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVICES], pipe_r: &[i32; MAX_SERVICES], pipe_w: &[i32; MAX_SERVICES]) {
     let svc = &services[index];
-    let t_gate0 = now_ms();
     wait_after_gate(svc);
-    let t_gate1 = now_ms();
     let pid = fork();
-    let t_fork = now_ms();
     if pid == 0 {
         // child：服务身份降权（DAC）。先 gid 后 uid；0 = 保持 root。
         // 内核 setuid(root) 会整体替换三元组，故 exec 前一次性完成。
@@ -349,15 +338,7 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
         put_name(&svc.name);
         put_str(" pid=");
         put_u64(pid as u64);
-        // 启动归因遥测:gate=after 等待,fork=fork() 调用本体
-        // (地址空间克隆 + 子进程排程往返)。t= 墙内单调钟。
-        put_str(" gate=+");
-        put_u64(t_gate1 - t_gate0);
-        put_str(" fork=+");
-        put_u64(t_fork - t_gate1);
-        put_str("ms t=");
-        put_u64(t_fork);
-        put_str("ms\n");
+        put_str("\n");
     } else {
         put_str("[sysmgr] fork failed for ");
         put_name(&svc.name);
@@ -573,9 +554,6 @@ fn io_serve_port(req_fd: i32, services: &[Service], pids: &[i64; MAX_SERVICES]) 
     }
 }
 
-/// 启动遥测:CLOCK_MONOTONIC 毫秒(与 init/login 同一时钟)——统一来自
-/// libsystem::util::now_ms。
-
 fn main() {
     // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
     //（KSTAT/PROC_INFO/NS_LIST_EX），完全不经 /proc //dev 路径。
@@ -586,17 +564,9 @@ fn main() {
         cli_main(&cmd, ai.next().as_deref());
         return;
     }
-    put_str("[sysmgr] FormaOS service manager t=");
-    put_u64(now_ms());
-    put_str("ms\n");
 
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
-    put_str("[sysmgr] loaded ");
-    put_u64(n as u64);
-    put_str(" services t=");
-    put_u64(now_ms());
-    put_str("ms\n");
     // 服务清单明细从配置可见;仅输出汇总,避免串口刷屏。
     let _ = &services[..n];
 
@@ -604,9 +574,6 @@ fn main() {
     let mut pipe_r = [-1i32; MAX_SERVICES];
     let mut pipe_w = [-1i32; MAX_SERVICES];
     build_pipes(&services[..n], &mut pipe_r, &mut pipe_w);
-    put_str("[sysmgr] pipes ready t=");
-    put_u64(now_ms());
-    put_str("ms\n");
 
     // 控制端口（Phase D）：发布 "svc:ctl"，devmgr 的按需启动通知直达。
     let ctl_fd: i32 = {
@@ -631,9 +598,6 @@ fn main() {
                     put_str("\n");
                     -1
                 } else {
-                    put_str("[sysmgr] ctl port ready (svc:ctl) t=");
-                    put_u64(now_ms());
-                    put_str("ms\n");
                     fd as i32
                 }
             }
@@ -663,9 +627,6 @@ fn main() {
                     put_str("\n");
                     -1
                 } else {
-                    put_str("[sysmgr] io port ready (svc:sys) t=");
-                    put_u64(now_ms());
-                    put_str("ms\n");
                     fd as i32
                 }
             }
@@ -676,18 +637,10 @@ fn main() {
     for i in 0..n {
         // 按需服务（bindclass 非空）不预启动：等 drivermgr 请求。
         if services[i].is_ondemand() {
-            put_str("[sysmgr] on-demand ");
-            put_name(&services[i].name);
-            put_str(" (bind ");
-            put_name(&services[i].bindclass);
-            put_str(")\n");
             continue;
         }
         start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
     }
-    put_str("[sysmgr] all services forked t=");
-    put_u64(now_ms());
-    put_str("ms\n");
 
     // 崩溃退避状态：crash_loop[i] = 上次崩溃时的主循环轮数（每轮 ~10ms）。
     let mut loop_count: u64 = 0;

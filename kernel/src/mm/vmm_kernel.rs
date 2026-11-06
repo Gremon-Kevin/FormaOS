@@ -41,10 +41,6 @@ pub fn init() {
         let cr3 = (&raw const KERN_PML4) as u64;
         core::arch::asm!("mov cr3, {0}", in(reg) cr3);
     }
-    println!(
-        "[VMM] 4-level paging active (identity 0-1 GiB, sparse physical map @ {:#x})",
-        PHYS_MAP_BASE
-    );
 }
 
 unsafe fn table_ptr(phys: u64) -> *mut u64 {

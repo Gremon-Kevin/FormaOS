@@ -225,12 +225,10 @@ impl<T> Mutex<T> {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if cfg!(debug_assertions) && spins > SPIN_TIMEOUT {
-                let (op, ot) = {
-                    let g = self.inner.lock();
-                    g.owner.unwrap_or((0, 0))
-                };
-                crate::idt::serial_hex_line("[MUTEX] lock_spin timeout, owner pid=", op as u64);
-                crate::idt::serial_hex_line("[MUTEX] owner tid=", ot as u64);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_ERR,
+                    "mutex: lock_spin timeout (possible deadlock)",
+                );
                 panic!("Mutex::lock_spin timeout (possible deadlock)");
             }
         }

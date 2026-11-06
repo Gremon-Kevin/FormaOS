@@ -39,19 +39,28 @@ fn main() {
     let mut st = 0; wait(pid, &mut st);
     println!("A {}: parent x==1 (COW independent)", if x == 1 { "PASS" } else { "FAIL" });
 
+    // 内核栈（KSTACK_FRAMES=128 → 512 KiB/线程）在进程退出后要**延迟 2 s**
+    // 才归还 PMM（PMM 的 kstack 退休队列，防止另一核仍在用的栈被立即复用，
+    // 见 process_table::retire_kstack）。fork 循环结束时最后几份栈还在退休
+    // 窗口里，立刻读 MemFree 会把它们误判成泄漏（12 次 fork ≈ 960 KiB）。
+    // 先等过退休窗口再测量；这里断言的是"最终回收"，不是"0ms 内回收"。
     let before = mem_free_kb();
     for _ in 0..12 { let child = fork(); if child == 0 { exit(0); } let mut s = 0; wait(child, &mut s); }
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     let after = mem_free_kb();
-    let diff = before.abs_diff(after);
-    println!("B MemFree {} -> {} diff {} KiB", before, after, diff);
-    println!("B {}: repeated fork/exit reclaimed frames", if diff < 64 { "PASS" } else { "FAIL" });
+    // 只罚"可用内存变少"（真泄漏 / 帧没归还）。测量窗口内后台服务释放
+    // 退休页表/栈会让 after > before —— 那不是泄漏，不能算失败。
+    let lost = before.saturating_sub(after);
+    println!("B MemFree {} -> {} lost {} KiB", before, after, lost);
+    println!("B {}: repeated fork/exit reclaimed frames", if lost < 64 { "PASS" } else { "FAIL" });
 
     let before = mem_free_kb();
     for _ in 0..30 { let child = fork(); if child == 0 { exit(0); } let mut s = 0; wait(child, &mut s); }
+    std::thread::sleep(std::time::Duration::from_millis(2500));
     let after = mem_free_kb();
-    let diff = before.abs_diff(after);
-    println!("C MemFree {} -> {} diff {} KiB", before, after, diff);
-    println!("C {}: repeated fork/exit reclaimed frames", if diff < 64 { "PASS" } else { "FAIL" });
+    let lost = before.saturating_sub(after);
+    println!("C MemFree {} -> {} lost {} KiB", before, after, lost);
+    println!("C {}: repeated fork/exit reclaimed frames", if lost < 64 { "PASS" } else { "FAIL" });
     let _ = getpid(); let _ = kill(-1, 0);
     println!("== forktest done ==");
 }

@@ -115,16 +115,7 @@ pub fn init() {
     }
     IOAPIC_BASE.store(base, Ordering::Relaxed);
 
-    let ver = read_reg(REG_VER);
-    let max_gsi = redir_entries() - 1;
-    crate::println!(
-        "[IOAPIC] base={:#010x} ver={:#x} max_gsi={}",
-        base,
-        ver,
-        max_gsi
-    );
-
-    for gsi in 0..=max_gsi {
+    for gsi in 0..redir_entries() {
     // 1) ??mask，避免初始化期间误投递 ?
         mask_gsi(gsi);
     }

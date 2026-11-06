@@ -201,10 +201,7 @@ pub(super) fn sys_port_send(
     };
     match ipc_port::port_enqueue(port_id, msg) {
         Ok(()) => 0,
-        Err(e) => {
-            crate::idt::serial_hex_line("[S] send err pid=", crate::sched::current_pid() as u64);
-            e
-        }
+        Err(e) => e,
     }
 }
 

@@ -1,39 +1,109 @@
-// smpdaemon.js — 长时间无人值守采样器（回答"是不是键盘/某开关的问题"这类需要 n≥10 的问题）。
+// smpdaemon.js — 无人值守 A/B 复现器（测试项就在本文件里）
 //
-// 用法（PowerShell）：
-//   $env:FORMA_QEMU_SMP='4'; $env:FORMA_DAEMON_ITERS='12'; $env:FORMA_DAEMON_ARMS='kbd,nokbd'
-//   node boot/test/smpdaemon.js
+// 目的：用"关掉 xHCI / 关掉 HID"的对照，判断"启动有概率出错无法登录"
+// 到底是不是 xHCI / HID 这条链的问题。三个臂跑**同一套**"启动 → 登录 →
+// shell"负载，只差 USB 设备；没有 HID 的臂改用串口输入，保证 A/B 可比。
 //
-// 行为：
-//   * 按 arms 轮流切换臂（kbd=挂 usb-kbd，nokbd=不挂），保证两臂在同一时段、同一负载下采样；
-//   * 每次跑一个探针（默认轻量的 _loginstudy.js，单次 36–220 s），把
-//     结果/耗时/崩溃签名 追加进 JSONL；重跑会继续追加（不覆盖）。
+// 用法（PowerShell）:
+//   node boot/test/smpdaemon.js                       // 默认 smp=4、9 轮、三臂轮转
+//   FORMA_DAEMON_ITERS=12 FORMA_DAEMON_ARMS=hid node boot/test/smpdaemon.js
+//   FORMA_DAEMON_RUNNER=tests FORMA_DAEMON_CASES=kbd2 node boot/test/smpdaemon.js
 //
-// 探针选择 FORMA_DAEMON_RUNNER=study(默认) | tests
-//    study : boot/test/_loginstudy.js（快，输出 stage=shell/no-prompt/after-user）
-//    tests : boot/test/run_tests.js <case>（正式用例，慢，一轮要拉起多次 QEMU）
+// 臂（每轮一个 QEMU）:
+//   hid    xHCI + usb-storage + usb-kbd + usb-tablet；登录走 HID 注入
+//   nohid  xHCI + usb-storage（无任何 HID）；登录走串口
+//   noxhci 完全不带 qemu-xhci（无 HID、无 USB 存储）；登录走串口
+//   nokbd  xHCI + usb-tablet（无键盘）；登录走串口
 //
-// 单次结果字段：ts, arm, case, pass, secs, stage, fault（[FAULT] 的 rip，或 null）, exc（异常名或 null）
+// 判据（一次命中即停，§12.28.3）:
+//   * [FAULT] pf|ud rip outside code=… / KERNEL EXCEPTION → 失败，立即停；
+//   * 没进到 shell → 失败，立即停（三个臂都该能登录，负载一致）；
+//   * 失败样本串口日志保留为 _daemon_fail_<idx>.log。
+//   只有 FORMA_DAEMON_KEEP_GOING=1 才跑满。
+
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..', '..');
-const iters = parseInt(process.env.FORMA_DAEMON_ITERS || '12', 10);
-const arms = (process.env.FORMA_DAEMON_ARMS || 'kbd,nokbd').split(',').map(s => s.trim()).filter(Boolean);
+const iters = parseInt(process.env.FORMA_DAEMON_ITERS || '9', 10);
+const arms = (process.env.FORMA_DAEMON_ARMS || 'min1,min2,min3,hid').split(',').map(s => s.trim()).filter(Boolean);
 const cases = (process.env.FORMA_DAEMON_CASES || 'login').split(',').map(s => s.trim()).filter(Boolean);
 const out = process.env.FORMA_DAEMON_OUT || path.join(__dirname, '_smpdaemon.jsonl');
-const smp = process.env.FORMA_QEMU_SMP || '2';
+const smp = process.env.FORMA_QEMU_SMP || '4';
 const runner = process.env.FORMA_DAEMON_RUNNER || 'study';
 
 let seq = 0;
 
+/// 臂 → QEMU 设备开关 + 镜像 + 输入通路。
+///
+/// 阶梯（由少到多，daemon 默认按此顺序轮转，遇错即停）：
+///   min1  tty+login                    （无 xHCI，串口登录，最小镜像）
+///   min2  +devmgr
+///   min3  +usbdrv
+///   hid   完整 service.conf + xHCI + HID（真实路径）
+///   nohid 完整镜像、xHCI、无 HID
+///   noxhci 完整镜像、无 xHCI（ESP 走 AHCI）
+function armConf(arm) {
+    const min = /^min(\d)(nf)?$/.exec(arm);
+    if (min) {
+        return {
+            FORMA_NO_XHCI: '1', FORMA_NO_HID: '0', FORMA_NO_KBD: '0',
+            input: 'serial', loginExpected: true,
+            disk: `disk.min${min[1]}${min[2] ? 'nf' : ''}.img`,
+        };
+    }
+    if (arm === 'noxhci') {
+        return { FORMA_NO_XHCI: '1', FORMA_NO_HID: '0', FORMA_NO_KBD: '0', input: 'serial', loginExpected: true };
+    }
+    if (arm === 'nohid') {
+        return { FORMA_NO_XHCI: '0', FORMA_NO_HID: '1', FORMA_NO_KBD: '0', input: 'serial', loginExpected: true };
+    }
+    if (arm === 'nokbd') {
+        return { FORMA_NO_XHCI: '0', FORMA_NO_HID: '0', FORMA_NO_KBD: '1', input: 'serial', loginExpected: true };
+    }
+    // hid / kbd（历史名）
+    return { FORMA_NO_XHCI: '0', FORMA_NO_HID: '0', FORMA_NO_KBD: '0', input: 'hid', loginExpected: true };
+}
+
+function qemuEnv(arm) {
+    const { input, loginExpected, disk, ...e } = armConf(arm);
+    const env = { ...e, FORMA_STUDY_INPUT: input };
+    if (disk) env.FORMA_TEST_DISK = disk;
+    return env;
+}
+
+/// 从串口日志里取 xHCI/HID 侧的关键计数（判断坏在哪一段）。
+function xhciEvidence(text) {
+    const count = (re) => (text.match(re) || []).length;
+    const lastHex = (re) => {
+        const m = [...text.matchAll(re)];
+        return m.length ? parseInt(m[m.length - 1][1], 16) : 0;
+    };
+    const slots = [...text.matchAll(/\[XHCI\] enum slot=0x([0-9a-f]+)/g)]
+        .map(m => parseInt(m[1], 16));
+    return {
+        xhci: /\[XHCI\] init ok/.test(text) ? 'ok' : (/\[XHCI\] no controller/.test(text) ? 'absent' : 'none'),
+        slots: slots.length ? Math.max(...slots) : 0,
+        xto: count(/\[XHCI\] xfer timeout/g),
+        xerr: count(/\[XHCI\] hid ep err cc=/g),
+        revived: count(/\[XHCI\] hid ep revived/g),
+        ep0retry: count(/\[XHCI\] ep0 retry attempt=/g),
+        rep: lastHex(/\[usbdrv\] beat rep=(?:0x)?([0-9a-f]+)/g),
+        scan: lastHex(/\[IN\] scan\|byte=0x([0-9a-f]+)/g),
+    };
+}
+
 function runStudy(arm, kase) {
-    const idx = ++seq + 900; // 用大序号，避免和手工 _login_N.log 撞车
+    const idx = ++seq + 900; // 大序号，避免和手工 _login_N.log 撞车
     const env = {
         ...process.env, FORMA_QEMU_SMP: smp, FORMA_RUN_IDX: String(idx),
-        FORMA_NO_KBD: arm === 'nokbd' ? '1' : '0',
+        ...qemuEnv(arm),
     };
+    const disk = env.FORMA_TEST_DISK || 'disk.img';
+    if (!fs.existsSync(path.join(root, disk))) {
+        throw new Error(`arm=${arm} 需要的镜像不存在: ${disk}（先按 docs §12.31 构建该阶梯镜像）`);
+    }
     const logPath = path.join(__dirname, `_login_${idx}.log`);
     try { fs.unlinkSync(logPath); } catch {}
     const r = spawnSync(process.execPath, [path.join(__dirname, '_loginstudy.js')], {
@@ -45,31 +115,48 @@ function runStudy(arm, kase) {
     const both = `${text}\n${log}`;
     const fm = both.match(/\[FAULT\] (pf|ud) rip outside code=0x([0-9a-f]+)/);
     const em = both.match(/KERNEL EXCEPTION: ([^\r\n]*)/);
+    const ev = xhciEvidence(both);
+    // 失败现场保留：删掉就没法继续修了。
+    const keep = !!(fm || em || stage !== 'shell');
+    if (keep && fs.existsSync(logPath)) {
+        try { fs.copyFileSync(logPath, path.join(__dirname, `_daemon_fail_${idx}.log`)); } catch {}
+    }
     try { fs.unlinkSync(logPath); } catch {}
     return {
         pass: stage === 'shell', stage,
         fault: fm ? `${fm[1]}@0x${fm[2]}` : null,
         exc: em ? em[1].trim() : null,
+        ...ev,
     };
 }
 
 function runTests(arm, kase) {
-    const env = { ...process.env, FORMA_QEMU_SMP: smp, FORMA_NO_KBD: arm === 'nokbd' ? '1' : '0' };
+    const env = { ...process.env, FORMA_QEMU_SMP: smp, ...qemuEnv(arm) };
+    const disk = env.FORMA_TEST_DISK || 'disk.img';
+    if (!fs.existsSync(path.join(root, disk))) {
+        throw new Error(`arm=${arm} 需要的镜像不存在: ${disk}`);
+    }
     const r = spawnSync(process.execPath, [path.join(__dirname, 'run_tests.js'), kase], {
         cwd: root, env, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024,
     });
     const text = `${r.stdout || ''}\n${r.stderr || ''}`;
     const fm = text.match(/\[FAULT\] (pf|ud) rip outside code=0x([0-9a-f]+)/);
     const em = text.match(/KERNEL EXCEPTION: ([^\r\n]*)/);
+    const ok = /\[PASS\]/.test(text) && !/\[FAIL\]/.test(text);
     return {
-        pass: /\[PASS\]/.test(text) && !/\[FAIL\]/.test(text), stage: '-',
+        pass: ok, stage: ok ? 'shell' : 'fail',
         fault: fm ? `${fm[1]}@0x${fm[2]}` : null,
         exc: em ? em[1].trim() : null,
+        ...xhciEvidence(text),
     };
 }
 
 function main() {
     console.log(`[daemon] runner=${runner} smp=${smp} iters=${iters} arms=${arms.join('/')} cases=${cases.join('/')} out=${out}`);
+    console.log('[daemon] 判据: 任一 [FAULT]/异常/登录失败 → 本轮立即停止');
+    console.log('[daemon] 阶梯: min1(tty+login) → min2(+devmgr) → min3(+usbdrv) → hid(完整+xHCI+HID)');
+    console.log('[daemon] 对照: nohid(xHCI 无 HID) / noxhci(无控制器) / nokbd(无键盘)');
+    let failures = 0;
     for (let i = 0; i < iters; i++) {
         const arm = arms[i % arms.length];
         const kase = cases[Math.floor(i / arms.length) % cases.length];
@@ -77,17 +164,30 @@ function main() {
         const t0 = Date.now();
         const body = runner === 'tests' ? runTests(arm, kase) : runStudy(arm, kase);
         const secs = Math.round((Date.now() - t0) / 1000);
-        const rec = { ts: new Date().toISOString(), arm, case: kase, smp: Number(smp), secs, ...body };
+        const error = !!(body.fault || body.exc || body.stage !== 'shell');
+        const rec = {
+            ts: new Date().toISOString(), arm, case: kase, smp: Number(smp), secs,
+            disk: process.env.FORMA_TEST_DISK || (armConf(arm).disk || 'disk.img'),
+            error, ...body,
+        };
         fs.appendFileSync(out, JSON.stringify(rec) + '\n', 'utf8');
-        console.log(`pass=${rec.pass} stage=${rec.stage} ${secs}s fault=${rec.fault || '-'} exc=${rec.exc || '-'}`);
-        // 一次命中即可判定"这个改动没用"——不必跑满（§12.27 的教训）。
-        // FORMA_DAEMON_KEEP_GOING=1 时才继续跑完。
-        if ((rec.fault || rec.exc) && process.env.FORMA_DAEMON_KEEP_GOING !== '1') {
-            console.log('[daemon] hit an error -> stop early');
-            break;
+        console.log(
+            `pass=${rec.pass} stage=${rec.stage} ${secs}s disk=${rec.disk} ` +
+            `fault=${rec.fault || '-'} exc=${rec.exc || '-'} ` +
+            `xhci=${rec.xhci} slot=${rec.slots} xto=${rec.xto} xerr=${rec.xerr} ` +
+            `ep0r=${rec.ep0retry} rep=${rec.rep} scan=${rec.scan}` +
+            (error ? '  <== ERROR' : ''),
+        );
+        if (error) {
+            failures++;
+            if (process.env.FORMA_DAEMON_KEEP_GOING !== '1') {
+                console.log('[daemon] hit an error -> stop early (fix first, do not run the rest)');
+                break;
+            }
         }
     }
     console.log('[daemon] done');
+    if (failures) process.exitCode = 1;
 }
 
 main();

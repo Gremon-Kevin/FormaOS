@@ -79,6 +79,12 @@ unsafe fn serial_byte(b: u8) {
         }
     }
 }
+/// 单次串口输出上限。一个被写坏的 `&str`（尤其 fmt/日志路径上的
+/// Arguments）如果 len 变成几 MB，会把整机拖在 COM1 上，日志也会被
+/// 无意义的零/rodata 淹没（0005 §12.33.6 现场：17 MB 串口输出）。
+/// 崩溃现场的单行文本远小于此，截断比整机卡死好。
+const MAX_SERIAL_CALL: usize = 8192;
+
 unsafe fn serial_str(s: &str) {
     // 诊断：被打印的文本缓冲区如果落在**内核栈帧**上，说明某块堆缓冲与
     // 内核栈同一物理帧——写日志就等于写栈（现场坏帧里出现整段串口文本
@@ -95,8 +101,15 @@ unsafe fn serial_str(s: &str) {
             }
         }
     }
-    for &b in s.as_bytes() {
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(MAX_SERIAL_CALL);
+    for &b in &bytes[..n] {
         serial_byte(b);
+    }
+    if n < bytes.len() {
+        for &b in b"...[truncated]\r\n" {
+            serial_byte(b);
+        }
     }
 }
 
@@ -215,7 +228,7 @@ unsafe fn serial_dec(mut v: u64) {
     }
 }
 
-fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64, err: Option<u64>) {
+pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64, err: Option<u64>) {
     // 统一中枢：先把这次崩溃记进事件树，再倒出最近 16 条，回答"崩之前
     // 发生过什么"。全部走无锁串口，可在崩溃路径安全调用（§12.17）。
     crate::diag::emit(

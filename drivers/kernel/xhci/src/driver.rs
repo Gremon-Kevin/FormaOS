@@ -292,7 +292,16 @@ struct XhciController {
     evt_ring: u64,
     erst: u64,
     input_ctx: u64,  // Address Device 输入上下文(复用)
-    dev_ctx: u64,    // 设备上下文输出缓冲(复用)
+    /// 每槽位一个输出设备上下文页（0 = 未分配）。
+    ///
+    /// **不能**像旧实现那样共用一页再按 `slot * 1024` 偏移：QEMU 的
+    /// Enable Slot 槽位号是**轮转分配**的（每次 enable 取下一个，disable
+    /// 不回卷），一次枚举失败重试就会把 slotid 推到 4、5……，而
+    /// `DCBAA[slot]` 指向 `dev_ctx + slot*1024` 早已越过那一页——QEMU
+    /// 随后按该地址 DMA 写 1 KiB 设备上下文，直接踩坏相邻物理帧里的
+    /// 内核数据（表现为随机 #PF/#UD、跳到 0x93/0x800a 这类小整数）。
+    /// 槽位上下文本身就 ≤2 KiB（32/64B × 32 项），一槽一页足够。
+    dev_ctx: [u64; 64],
     cmd_enqueue: usize, // 命令环 TRB 索引
     cmd_cycle: u32,
     evt_dequeue: usize,
@@ -300,6 +309,9 @@ struct XhciController {
     /// 每槽位:已分配(Enable Slot 成功)与已设地址(Address Device 成功)
     slot_state: [u8; 64],  // 0=空 1=已启用 2=已寻址
     slot_port: [u8; 64],   // 槽位→根端口(1-based)
+    /// 每根端口下次允许枚举的时刻(ns)。枚举失败（控制传输超时）后
+    /// 退避，避免"失败→下一轮 500ms 又来→再 1.5s 超时"的抖动风暴。
+    port_backoff_ns: [u64; 64],
     device_count: usize,
 }
 
@@ -338,7 +350,9 @@ unsafe fn write64(base: *mut u8, offset: usize, value: u64) {
 
 /// 写 TRB 到命令环 enqueue 指针,推进(跨 Link TRB 回绕),响门铃。
 unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<(), ()> {
-    let base = c.cmd_ring as *mut Trb;
+    // 帧按 `Below 4G` 分配，而恒等映射只覆盖低 1 GiB——QEMU 256M 下恰好
+    // 总在范围内，真机大内存就会直接 #PF。环一律经 phys_win 访问。
+    let base = vmm::phys_win(c.cmd_ring) as *mut Trb;
     // 环尾(索引 RING_TRBS-1)是 Link TRB:写满 63 条后必须回绕。
     // 旧实现只递增 cmd_enqueue,到 63 就 Err —— 命令环 63 条后永不
     // 可用,所有后续命令(UVC/配置/枚举)全部失败。
@@ -450,7 +464,7 @@ unsafe fn evt_consume(c: &mut XhciController) {
 unsafe fn drain_events(c: &mut XhciController) -> usize {
     let mut count = 0usize;
     loop {
-        let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
+        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
             read32(evt_ptr.cast::<u8>(), 4),
@@ -510,7 +524,7 @@ unsafe fn cmd_wait_dl(
     cmd_submit(c, trb)?;
     let deadline = ksupport::time::now_ns() + timeout_ns;
     while ksupport::time::now_ns() < deadline {
-        let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
+        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
             read32(evt_ptr.cast::<u8>(), 4),
@@ -567,8 +581,14 @@ unsafe fn control_transfer_once(
         ($trb:expr) => {{
             write_trb(base.add(idx), &$trb);
             if idx + 1 >= RING_TRBS - 1 {
-                idx = 0;
-                cycle ^= 1;
+                // 跨 Link TRB：Link 必须承载**本圈**的 cycle。HC 此刻仍
+                // 处于本圈，读到同值才认这条 Link 有效，并按 TC=1 自己
+                // 翻转到下一圈。旧实现先 `cycle ^= 1` 再把**新** cycle
+                // 写进 Link —— HC 在本圈看到反相 cycle，判定无效后永久
+                // 停在环尾：EP0 从此所有控制传输失败（VID/PID 读不到、
+                // HID 不再配置、USB 盘不再枚举），且每次启动是否跨过
+                // 255 个 EP0 TRB 取决于枚举重试次数，故表现为"有概率
+                // 登录不了"。与 ep_push_and_ring 的既有修复同一约定。
                 let link = base.add(RING_TRBS - 1);
                 let mut lt = Trb([
                     read32(link.cast::<u8>(), 0),
@@ -578,6 +598,8 @@ unsafe fn control_transfer_once(
                 ]);
                 lt.0[3] = (lt.0[3] & !1) | cycle;
                 write_trb(link, &lt);
+                idx = 0;
+                cycle ^= 1;
             } else {
                 idx += 1;
             }
@@ -629,7 +651,7 @@ unsafe fn control_transfer_once(
         if (i & 0xFFFF) == 0 && ksupport::time::now_ns() >= deadline {
             break;
         }
-        let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
+        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
             read32(evt_ptr.cast::<u8>(), 4),
@@ -1391,7 +1413,7 @@ unsafe fn ep_xfer_spin(
     // 墙钟超时 10s(BOT 大命令/慢 U 盘在 TCG 下需放宽;原生毫秒级)。
     let deadline = ksupport::time::now_ns() + 10_000_000_000u64;
     while ksupport::time::now_ns() < deadline {
-        let evt_ptr = (c.evt_ring as *mut Trb).add(c.evt_dequeue);
+        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
         let evt = Trb([
             read32(evt_ptr.cast::<u8>(), 0),
             read32(evt_ptr.cast::<u8>(), 4),
@@ -2028,6 +2050,10 @@ pub fn init() -> Result<(), ()> {
         // 注:与 spec 位段不同,但与 Linux 驱动读取方式一致。
         let max_ports = ((params1 >> 24) & 0xFF) as usize;
         let max_slots = (params1 & 0xFF) as usize;
+        // 初始化现场（A/B 取证：`noxhci` 臂应看到 "no controller"，其余臂
+        // 应看到 ports/slots，便于区分"没挂控制器"与"控制器在但枚举没跑"）。
+        ksupport::idt::serial_hex_line("[XHCI] max ports=", max_ports as u64);
+        ksupport::idt::serial_hex_line("[XHCI] max slots=", max_slots as u64);
 
         // 分配:DCBAA / 命令环 / 事件环 / ERST / 输入上下文 / 设备上下文
         let dcbaa = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
@@ -2035,8 +2061,7 @@ pub fn init() -> Result<(), ()> {
         let evt_ring = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
         let erst = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
         let input_ctx = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
-        let dev_ctx = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
-        for addr in [dcbaa, cmd_ring, evt_ring, erst, input_ctx, dev_ctx] {
+        for addr in [dcbaa, cmd_ring, evt_ring, erst, input_ctx] {
             core::ptr::write_bytes(vmm::phys_win(addr), 0, PAGE);
         }
 
@@ -2112,18 +2137,20 @@ pub fn init() -> Result<(), ()> {
             evt_ring,
             erst,
             input_ctx,
-            dev_ctx,
+            dev_ctx: [0; 64],
             cmd_enqueue: 0,
             cmd_cycle: 1,
             evt_dequeue: 0,
             evt_cycle: 1,
             slot_state: [0; 64],
             slot_port: [0; 64],
+            port_backoff_ns: [0; 64],
             device_count: 0,
         };
         *XHCI.lock() = Some(c);
         XHCI_READY.store(1, Ordering::Release);
         MSI_ON.store(msi_on as u64, Ordering::Release);
+        ksupport::idt::serial_line("[XHCI] init ok");
         Ok(())
     }
 }
@@ -2207,6 +2234,11 @@ pub fn tick() {
     // 端口扫描节流:500ms 一轮(热插拔延迟无感)。每 10ms 读全部 PORTSC
     // 是纯 MMIO 退出开销(TCG/真机都贵),挂载盘不许拖累系统节奏。
     // 门铃补踢/事件排空仍每 tick(输入延迟敏感)。
+    //
+    // 注意:端口扫描/枚举目前仍在定时器 IRQ（IF=0）里做，枚举失败的重试
+    // （500ms×3）会让整机瞬时冻结。已排期为后续独立改动（搬到进程上下文
+    // 的内核 worker），本轮先保持既有可用行为，避免为了搬移而改变
+    // A/B 的基线（见 docs §12.30）。
     static SCAN_DIV: AtomicU64 = AtomicU64::new(0);
     let scan_ports = SCAN_DIV.fetch_add(1, Ordering::AcqRel) % 50 == 0;
     // try_lock:MSC 命令路径只在 TRB 提交瞬间短暂持锁(等待在锁外阻塞),
@@ -2215,14 +2247,20 @@ pub fn tick() {
     let Some(c) = guard.as_mut() else { return };
     unsafe {
         if scan_ports {
+            let now = ksupport::time::now_ns();
             for port in 0..c.max_ports {
                 let portsc_addr = c.oper.add(OP_PORTSC0 + port * 16);
                 let sc = read32(portsc_addr, 0);
                 // 变化位先清(CSC/PEC/PRC/PLC/WRC 写 1 清)
-            let changes = sc & (PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT);
-            if changes != 0 {
-                write32(portsc_addr, 0, sc & !(PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT));
-            }
+                let changes =
+                    sc & (PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT);
+                if changes != 0 {
+                    write32(
+                        portsc_addr,
+                        0,
+                        sc & !(PS_CSC_BIT | PS_PEC_BIT | PS_PRC_BIT | PS_PLC_BIT | PS_WRC_BIT),
+                    );
+                }
                 let ccs = sc & PS_CCS != 0;
                 let speed = (sc >> PS_SPEED_SHIFT) & 0xF;
                 // 热拔出:CSC 置位但载波消失 → 拆槽位(禁用命令+状态清理+
@@ -2244,9 +2282,23 @@ pub fn tick() {
                     }
                 }
                 if ccs && c.slot_port.iter().position(|&p| p as usize == port + 1).is_none() {
-                    // 新设备:枚举(有界:每轮扫描至多枚举一个端口)
-                    if enumerate_port(c, port, speed as u8).is_ok() {
-                        c.device_count += 1;
+                    // 新设备:枚举(有界:每轮扫描至多枚举一个端口)。
+                    // 失败退避 2s：控制传输超时意味着这次枚举要烧掉 1.5s，
+                    // 立刻重来只会让 IRQ 侧反复冻结。
+                    if now >= c.port_backoff_ns[port] {
+                        match enumerate_port(c, port, speed as u8) {
+                            Ok(()) => {
+                                c.device_count += 1;
+                                c.port_backoff_ns[port] = 0;
+                            }
+                            Err(()) => {
+                                c.port_backoff_ns[port] = now.saturating_add(2_000_000_000);
+                                ksupport::idt::serial_hex_line(
+                                    "[XHCI] enum fail port=",
+                                    (port + 1) as u64,
+                                );
+                            }
+                        }
                     }
                     break; // 一轮扫描只枚举一个,避免阻塞 worker
                 }
@@ -2323,6 +2375,19 @@ unsafe fn disable_slot(c: &mut XhciController, slot: usize) {
         c.slot_port[slot] = 0;
         ep_rings_remove(slot);
         HID_DEVS.lock().retain(|d| d.slot != slot);
+        // 输出设备上下文页随槽位释放（QEMU 在 Disable Slot 完成后不再
+        // 引用它；保留会随枚举重试逐次泄漏，64 个槽位很快耗尽）。
+        let ctx = c.dev_ctx[slot];
+        if ctx != 0 {
+            // 先清 DCBAA 项再还帧：避免槽位号被重新启用前，任何残留
+            // 引用仍指向已释放的物理页（QEMU 只对活动槽位 DMA，但让
+            // 表与所有权保持一致成本为零）。
+            let dcbaa_p = vmm::phys_win(c.dcbaa) as *mut u8;
+            write32(dcbaa_p, slot * 8, 0);
+            write32(dcbaa_p, slot * 8 + 4, 0);
+            c.dev_ctx[slot] = 0;
+            ksupport::pmm::free_frame(ctx);
+        }
     }
 }
 
@@ -2337,11 +2402,24 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     let mut trb = Trb::zero();
     trb.set_type(TRB_TYPE_ENABLE_SLOT, 0);
     let slot = cmd_wait(c, trb)?;
-    if slot == 0 || slot >= 64 {
+    if slot == 0 || slot >= 64 || slot > c.max_slots {
+        // 越界即释放：否则 QEMU 轮转分配的槽位号迟早越出本驱动的
+        // per-slot 表（dev_ctx/slot_state，长度 64）。
+        if slot > 0 && slot < 64 {
+            let mut dt = Trb::zero();
+            dt.set_type(TRB_TYPE_DISABLE_SLOT, 0);
+            dt.0[3] |= ((slot as u32) & 0xFF) << 24;
+            let _ = cmd_wait(c, dt);
+        }
         return Err(());
     }
     c.slot_state[slot] = 1;
     c.slot_port[slot] = (port + 1) as u8;
+    // 槽位号诊断（每设备一行）：QEMU 的槽位号是轮转分配的，枚举失败重试
+    // 会把 slotid 推高；旧实现按 slot*1024 复用一页设备上下文，slot≥4
+    // 就是 QEMU 向页外 DMA 写 —— 这行是那条路径唯一的现场依据。
+    ksupport::idt::serial_hex_line("[XHCI] enum slot=", slot as u64);
+    ksupport::idt::serial_hex_line("[XHCI] enum port=", (port + 1) as u64);
 
     // 后续任一步失败都要 Disable Slot 释放槽位,否则泄漏 64 个之后
     // 控制器报 CC 5(No Slots Available)——QEMU xhci_process_commands
@@ -2379,8 +2457,23 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     write_volatile_u32(ep0_ctx.add(2), (ep0_ring as u32) | 1);
     write_volatile_u32(ep0_ctx.add(3), (ep0_ring >> 32) as u32);
 
-    // DCBAA[slot] = 输出设备上下文地址(QEMU 在 Address 时读取)
-    let out = c.dev_ctx + (slot as u64) * 1024;
+    // DCBAA[slot] = 输出设备上下文地址(QEMU 在 Address 时读取/回写)。
+    // 每槽独占一页：槽位号由 QEMU 轮转分配（disable 不回卷），复用一页
+    // 按 slot*1024 偏移会在 slot≥4 时越过页尾，QEMU 的 DMA 回写就会踩
+    // 坏相邻物理帧（详见 XhciController.dev_ctx 注释）。
+    if c.dev_ctx[slot] == 0 {
+        let ctx = match ksupport::pmm::alloc_kind(
+            ksupport::pmm::FrameKindTag::Below,
+            1u64 << 32,
+            0,
+        ) {
+            Some(p) => p,
+            None => fail!(()),
+        };
+        core::ptr::write_bytes(vmm::phys_win(ctx), 0, PAGE);
+        c.dev_ctx[slot] = ctx;
+    }
+    let out = c.dev_ctx[slot];
     let dcbaa_p = vmm::phys_win(c.dcbaa) as *mut u8;
     write32(dcbaa_p, slot * 8, out as u32);
     write32(dcbaa_p, slot * 8 + 4, (out >> 32) as u32);

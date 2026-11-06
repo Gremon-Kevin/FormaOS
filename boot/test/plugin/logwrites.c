@@ -76,6 +76,7 @@ static uint64_t g_lo = 0xffff800000200000ull;
 static uint64_t g_hi = 0xffff800000600000ull;
 static int g_kptr = 0;
 static uint64_t g_val = 0; /* 非 0 时只记录"值恰好等于它"的访问（见 g_rw） */
+static uint64_t g_vmax = 0; /* 非 0 时只记录 val < g_vmax（抓"小整数写进栈"） */
 static int g_rw = 2;       /* 2=只写(默认) 1=只读 3=读写；读时 val 是装进寄存器的值 */
 static Rec *g_ring;
 static size_t g_cap = 2048;
@@ -104,6 +105,9 @@ static void dump_ring(void) {
 static void record(unsigned vcpu, uint64_t pc, uint64_t va, uint64_t val, unsigned size) {
     if (g_kptr && !(val >= 0xffff800000000000ull)) return;
     if (g_val != 0 && val != g_val) return;
+    // vmax：只留"非零的小值"（0x93/0x97/0x800a 这类被当成返回地址的整数）。
+    // 必须排除 0——否则栈上清零的 store 会把环冲爆。
+    if (g_vmax && (val == 0 || val >= g_vmax)) return;
     if (!g_ring) return;
     size_t idx = g_n % g_cap;
     g_ring[idx].pc = pc;
@@ -180,6 +184,7 @@ EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const void *info, int argc, 
         else if (!strncmp(a, "max=", 4)) { size_t m = (size_t)atoi(a + 4); if (m > 16) g_cap = m; }
         else if (!strncmp(a, "out=", 4)) g_out = fopen(a + 4, "w");
         else if (!strncmp(a, "val=", 4)) g_val = strtoull(a + 4, NULL, 0);
+        else if (!strncmp(a, "vmax=", 5)) g_vmax = strtoull(a + 5, NULL, 0);
         else if (!strncmp(a, "rw=", 3))
             g_rw = (!strncmp(a + 3, "R", 1) && a[4] == 'W') ? 3
                  : (!strncmp(a + 3, "R", 1)) ? 1 : 2;

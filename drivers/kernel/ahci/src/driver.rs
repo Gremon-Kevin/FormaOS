@@ -1022,164 +1022,43 @@ unsafe fn submit_request(controller: &mut Controller, request: Request) -> Optio
 ///
 /// Retry semantics: reads are replayed once after a port reset; writes return
 /// EIO immediately on failure.
-fn block_until_complete(index: usize, is_write: bool) -> Result<(), ()> {
-    // Maximum number of scheduler yields before we declare a timeout and give
-    // up.  At 100 Hz and a 20-ms quantum this is 5 seconds of wall time.
-    const MAX_YIELDS: usize = 500;
-    /// 紧轮询轮数上限。每轮约 64 次 pause + 一次完成核算（几十 µs），
-    /// 足以覆盖任何正常命令；超时才落到 HLT 兜底。
-    const FAST_POLL_ROUNDS: usize = 2000;
-
-    let mut polled = false;
-    let mut fast_polled = false;
-    for _ in 0..MAX_YIELDS {
-        // Bounded hardware doorbell poll before sleeping. On q35/ICH9 the
-        // PCI INTx completion is not delivered (no IOAPIC support yet), so
-        // this poll is what actually catches command completion; the HLT
-        // below remains as the fallback for slow or IRQ-driven hardware.
-        if !polled {
-            polled = true;
-            let idle = AHCI.lock().as_ref().and_then(|c| {
-                let request = c.requests.entries.get(index)?;
-                if request.slot == u8::MAX { return None; }
-                Some(unsafe {
-                    let port = port_base_at(c, request.port);
-                    let bit = 1u32 << request.slot;
-                    read32(port, PX_CI) & bit == 0 && read32(port, PX_SACT) & bit == 0
-                })
-            });
-            if idle != Some(true) {
-                let mut spins: u64 = 0;
-                for _ in 0..2_000_000u32 {
-                    spins += 1;
-                    let done = AHCI.lock().as_ref().and_then(|c| {
-                        let request = c.requests.entries.get(index)?;
-                        if request.slot == u8::MAX { return None; }
-                        Some(unsafe {
-                            let port = port_base_at(c, request.port);
-                            let bit = 1u32 << request.slot;
-                            read32(port, PX_CI) & bit == 0 && read32(port, PX_SACT) & bit == 0
-                        })
-                    });
-                    if done == Some(true) { break; }
-                    core::hint::spin_loop();
-                }
-                // 诊断:门铃自旋超过 64 次才算异常(正常 14-43 次),
-                // 记录次数以保留飞行环容量给更有价值的事件。
-                if spins >= 64 {
-                    ksupport::flight::trace(22, spins);
-                }
-            }
-            // Sample completion after the poll so the state machine below
-            // observes the finished request without waiting for an IRQ.
-            unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
-            handle_interrupt();
-            unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
-        }
-        let state = AHCI
-            .lock()
-            .as_ref()
-            .and_then(|c| c.requests.entries.get(index))
-            .map(|r| r.state);
-
-        match state {
-            Some(RequestState::Complete) => {
-                AHCI.lock().as_mut().map(|c| c.requests.release(index));
-                return Ok(());
-            }
-            Some(RequestState::Failed) | None => {
-                let retry = {
-                    let mut guard = AHCI.lock();
-                    if let Some(controller) = guard.as_mut() {
-                        let req_port = controller.requests.entries.get(index).map(|r| r.port);
-                        let can_retry = req_port.is_some() && !is_write
-                            && controller.requests.entries[index].retries == 0;
-                        if let Some(req_port) = req_port {
-                            if can_retry {
-                                let request = &mut controller.requests.entries[index];
-                                request.retries = 1;
-                                request.state = RequestState::Pending;
-                                let port = req_port;
-                                unsafe { recover_port(controller, port); }
-                                if controller.requests.requeue_front(index) {
-                                    unsafe { worker_submit_pending(controller); }
-                                    true
-                                } else {
-                                    // 队列满:放弃重试,释放槽位。
-                                    controller.requests.release(index);
-                                    false
-                                }
-                            } else {
-                                // Write failures and exhausted retries: reset
-                                // the port so the next command doesn't inherit
-                                // the TFES state, then release the slot.
-                                unsafe { recover_port(controller, req_port); }
-                                controller.requests.release(index);
-                                false
-                            }
-                        } else { false }
-                    } else { false }
-                };
-                if !retry {
-                    return Err(());
-                }
-                // After re-submitting, poll and wait for the IRQ.
-                unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
-                handle_interrupt();
-                unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)); }
-                handle_interrupt();
-            }
-            Some(RequestState::Pending | RequestState::Submitted) => {
-                // 先紧轮询，只在真的等不到时才 HLT。
-                //
-                // 原实现直接 `sti; hlt`。命令刚下发时 PxCI 还没置位，第一次
-                // 探测"硬件看起来空闲"是假象，handle_interrupt 因 active_slots
-                // 与硬件位对不上而标不了完成；于是白睡一次。而 q35/ICH9 的 PCI
-                // INTx 不投递，能唤醒 HLT 的只有 100Hz 定时器 —— 每条命令固定
-                // 多花约 10ms。
-                if !fast_polled {
-                    fast_polled = true;
-                    for _ in 0..FAST_POLL_ROUNDS {
-                        for _ in 0..64 {
-                            core::hint::spin_loop();
-                        }
-                        unsafe {
-                            core::arch::asm!("cli", options(nomem, nostack));
-                        }
-                        handle_interrupt();
-                        unsafe {
-                            core::arch::asm!("sti", options(nomem, nostack));
-                        }
-                        let st = AHCI
-                            .lock()
-                            .as_ref()
-                            .and_then(|c| c.requests.entries.get(index))
-                            .map(|r| r.state);
-                        if matches!(
-                            st,
-                            Some(RequestState::Complete)
-                                | Some(RequestState::Failed)
-                                | Some(RequestState::Free)
-                                | None
-                        ) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                // 慢设备兜底：仍然睡到下一次中断（可能只是定时器 tick）。
-                unsafe {
-                    core::arch::asm!("sti", "hlt", options(nomem, nostack));
-                }
-                handle_interrupt();
-            }
-            Some(RequestState::Free) => {
-                return Err(());
-            }
-        }
+/// Simplified completion wait: hold AHCI lock, poll PX_CI + check PX_IS/PX_TFD.
+fn block_until_complete(index: usize, _is_write: bool) -> Result<(), ()> {
+    let mut guard = AHCI.lock();
+    let Some(controller) = guard.as_mut() else { return Err(()); };
+    let request = controller.requests.entries.get(index).ok_or(())?;
+    if request.slot == u8::MAX {
+        controller.requests.release(index);
+        return Err(());
     }
-
-    // Timeout: clean up the orphaned request and return an error.
+    let port_idx = request.port;
+    let slot = request.slot;
+    let slot_bit = 1u32 << slot;
+    unsafe {
+        let port = port_base_at(controller, port_idx);
+        for _ in 0..2_000_000u32 {
+            if read32(port, PX_CI) & slot_bit == 0 && read32(port, PX_SACT) & slot_bit == 0 {
+                let is = read32(port, PX_IS);
+                let tfd = read32(port, PX_TFD);
+                let ok = is & PX_IS_TFES == 0 && tfd & 0x89 == 0;
+                controller.ports[port_idx].active_slots &= !slot_bit;
+                controller.ports[port_idx].complete_slots |= slot_bit;
+                if !ok { controller.ports[port_idx].failed_slots |= slot_bit; }
+                write32(port, PX_IS, u32::MAX);
+                write32(controller.hba, HBA_IS, 1u32 << controller.ports[port_idx].index);
+                controller.requests.entries[index].state = if ok { RequestState::Complete } else { RequestState::Failed };
+                drop(guard);
+                AHCI.lock().as_mut().map(|c| c.requests.release(index));
+                return if ok { Ok(()) } else { Err(()) };
+            }
+            core::hint::spin_loop();
+        }
+        controller.ports[port_idx].active_slots &= !slot_bit;
+        controller.ports[port_idx].failed_slots |= slot_bit;
+        controller.requests.entries[index].state = RequestState::Failed;
+        recover_port(controller, port_idx);
+    }
+    drop(guard);
     AHCI.lock().as_mut().map(|c| c.requests.release(index));
     Err(())
 }
@@ -1200,28 +1079,6 @@ pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Res
         return Err(());
     }
     let disk_lba = lba;
-    // PID 0 performs the early RedoxFS mount before a schedulable user
-    // context exists and with IRQs masked. Keep that bootstrap path polling;
-    // runtime callers use the interrupt-backed request queue below.
-    if ksupport::sched::current_pid() == 0 {
-        let r = unsafe {
-            issue_request(
-                controller,
-                Request {
-                    port: disk,
-                    lba: disk_lba,
-                    sectors: count,
-                    buffer: buffer.as_mut_ptr(),
-                    bytes: count as usize * 512,
-                    write: false,
-                    ..Request::empty()
-                },
-            )
-            .map(|_| ())
-        };
-        drop(guard);
-        return r;
-    }
     let pid = ksupport::sched::current_pid();
     let tid = ksupport::sched::current_tid();
     let index = unsafe {
@@ -1243,13 +1100,9 @@ pub fn read_sectors(disk: usize, lba: u64, count: u16, buffer: &mut [u8]) -> Res
         drop(guard);
         return Err(());
     };
-    // Pump the hardware queue immediately so the request is in-flight before
-    // we yield. IRQ completion will wake us; the actual CR3 switch happens in
-    // pick_next when control returns to the trap stub boundary.
     unsafe { worker_submit_pending(controller); }
     drop(guard);
-    let r = block_until_complete(index, false);
-    r
+    block_until_complete(index, false)
 }
 
 /// FLUSH 完成判据:PxCI 清零只说明命令槽被释放,不代表成功。必须
@@ -1295,40 +1148,13 @@ pub fn flush_cache(disk: usize) -> Result<(), ()> {
         write32(port, PX_IS, u32::MAX);
         controller.ports[disk].active_slots |= 1u32 << slot;
         write32(port, PX_CI, read32(port, PX_CI) | (1 << slot));
-        // 引导上下文(PID 0)自旋等待;运行时由 IRQ 完成。
-        if ksupport::sched::current_pid() == 0 {
-            for _ in 0..2_000_000u32 {
-                if read32(port, PX_CI) & (1 << slot) == 0 {
-                    let ok = flush_succeeded(port);
-                    let failed = controller.ports[disk].failed_slots & (1u32 << slot) != 0;
-                    controller.ports[disk].active_slots &= !(1u32 << slot);
-                    controller.ports[disk].failed_slots &= !(1u32 << slot);
-                    if !ok || failed {
-                        ksupport::idt::serial_hex_line("[AHCI] flush is=", read32(port, PX_IS) as u64);
-                        ksupport::idt::serial_hex_line("[AHCI] flush tfd=", read32(port, PX_TFD) as u64);
-                        return Err(());
-                    }
-                    return Ok(());
-                }
-                core::hint::spin_loop();
-            }
-            controller.ports[disk].active_slots &= !(1u32 << slot);
-            return Err(());
-        }
-        drop(guard);
-        // 运行时:复用请求等待机制之外的最小自旋(FLUSH 频率极低)。
-        // IRQ 可能已清掉 PxIS,所以还要看 failed_slots(IRQ 侧按
-        // TFES/TFD 打标)才算可靠的成功判据。
-        for _ in 0..8_000_000u32 {
+        // 持锁轮询 PX_CI + 检查 PX_IS/PX_TFD（与 block_until_complete 同风格）
+        for _ in 0..2_000_000u32 {
             if read32(port, PX_CI) & (1 << slot) == 0 {
                 let ok = flush_succeeded(port);
-                let mut failed = false;
-                AHCI.lock().as_mut().map(|c| {
-                    c.ports[disk].active_slots &= !(1u32 << slot);
-                    failed = c.ports[disk].failed_slots & (1u32 << slot) != 0;
-                    c.ports[disk].failed_slots &= !(1u32 << slot);
-                });
-                if !ok || failed {
+                controller.ports[disk].active_slots &= !(1u32 << slot);
+                if !ok {
+                    controller.ports[disk].failed_slots |= 1u32 << slot;
                     ksupport::idt::serial_hex_line("[AHCI] flush is=", read32(port, PX_IS) as u64);
                     ksupport::idt::serial_hex_line("[AHCI] flush tfd=", read32(port, PX_TFD) as u64);
                     return Err(());
@@ -1337,9 +1163,7 @@ pub fn flush_cache(disk: usize) -> Result<(), ()> {
             }
             core::hint::spin_loop();
         }
-        AHCI.lock().as_mut().map(|c| {
-            c.ports[disk].active_slots &= !(1u32 << slot);
-        });
+        controller.ports[disk].active_slots &= !(1u32 << slot);
         Err(())
     }
 }
@@ -1354,25 +1178,6 @@ pub fn write_sectors(disk: usize, lba: u64, count: u16, buffer: &[u8]) -> Result
         return Err(());
     }
     let disk_lba = lba;
-    if ksupport::sched::current_pid() == 0 {
-        let r = unsafe {
-            issue_request(
-                controller,
-                Request {
-                    port: disk,
-                    lba: disk_lba,
-                    sectors: count,
-                    buffer: buffer.as_ptr() as *mut u8,
-                    bytes: count as usize * 512,
-                    write: true,
-                    ..Request::empty()
-                },
-            )
-            .map(|_| ())
-        };
-        drop(guard);
-        return r;
-    }
     let pid = ksupport::sched::current_pid();
     let tid = ksupport::sched::current_tid();
     let index = unsafe {
@@ -1396,8 +1201,7 @@ pub fn write_sectors(disk: usize, lba: u64, count: u16, buffer: &[u8]) -> Result
     };
     unsafe { worker_submit_pending(controller); }
     drop(guard);
-    let r = block_until_complete(index, true);
-    r
+    block_until_complete(index, true)
 }
 
 /// 已枚举磁盘数。
