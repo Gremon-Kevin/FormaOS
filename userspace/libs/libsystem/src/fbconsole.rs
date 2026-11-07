@@ -36,7 +36,9 @@ use crate::font;
 use alloc::vec::Vec;
 // console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
 // 与内核 vga.rs 共用 forma-concore,接管前后字节流端口语义零漂移。
-use concore::{decode_utf8_step, AnsiParser, ParserStep, Utf8State, Utf8Step};
+use concore::{
+    decode_utf8_step, palette_rgb, AnsiParser, ColorSlot, ParserStep, Style, Utf8State, Utf8Step,
+};
 
 extern "C" {
     #[link_name = "fb_info"]
@@ -57,7 +59,7 @@ static mut UCR: Option<Ucr> = None;
 #[derive(Clone, Copy)]
 struct Cell {
     ch: u32,
-    attr: u8,
+    style: Style,
     /// 东亚宽字符:wide=true 本体格(字形跨两格画),wide_next=true
     /// continuation 格(不独立渲染,本体已覆盖)。
     wide: bool,
@@ -65,8 +67,8 @@ struct Cell {
 }
 
 impl Cell {
-    fn space(attr: u8) -> Cell {
-        Cell { ch: b' ' as u32, attr, wide: false, wide_next: false }
+    fn space(style: Style) -> Cell {
+        Cell { ch: b' ' as u32, style, wide: false, wide_next: false }
     }
 }
 
@@ -89,7 +91,7 @@ struct Ucr {
     cells: Vec<Cell>,
     col: usize,
     row: usize,
-    attr: u8,
+    style: Style,
     cur_visible: bool,
     /// 上次 flush 时光标所在行(下划线随光标走,两行无条件重绘)
     flushed_row: usize,
@@ -119,6 +121,16 @@ fn alpha_blend(fg: u32, bg: u32, a: u32) -> u32 {
         out |= (((f * a) + (b * (255 - a))) / 255) << shift;
     }
     out
+}
+
+/// 旧 CGA u8 attr(低4位 fg、高4位 bg)映射到新 Style。
+/// 用于 fb_snapshot 种子网格与初始/回退样式,保持接管前后颜色一致。
+fn legacy_style(attr: u8) -> Style {
+    Style {
+        fg: ColorSlot::Palette(attr & 0x0f),
+        bg: ColorSlot::Palette(attr >> 4),
+        ..Style::terminal_default()
+    }
 }
 
 impl Ucr {
@@ -169,7 +181,7 @@ impl Ucr {
         let band_w = cols * cell_w;
         let row = krow.min(rows - 1);
         let col = kcol.min(cols - 1);
-        let mut cells = alloc::vec![Cell::space(0x0f); cols * rows];        // 种子历史:内核 cells 1:1 平移(全码点,含接管前已解码的 CJK/
+        let mut cells = alloc::vec![Cell::space(legacy_style(0x0f)); cols * rows]; // 种子历史:内核 cells 1:1 平移(全码点,含接管前已解码的 CJK/
         // 希腊等)。失败不阻断接管(旧内核无此 syscall 时退化为空网格)。
         //
         // 存量修复:fb_snapshot 的**内核侧**网格是硬编码 80x24
@@ -191,7 +203,7 @@ impl Ucr {
                         snap[i * 8 + 3],
                     ]);
                     let attr = snap[i * 8 + 4];
-                    cells[i] = Cell { ch, attr, wide: false, wide_next: false };
+                    cells[i] = Cell { ch, style: legacy_style(attr), wide: false, wide_next: false };
                 }
             }
         }
@@ -218,7 +230,7 @@ impl Ucr {
             cells,
             col,
             row,
-            attr: 0x0F,
+            style: legacy_style(0x0F),
             cur_visible: true,
             flushed_row: row,
             dirty: alloc::vec![false; rows],
@@ -245,18 +257,24 @@ impl Ucr {
         self.flushed_row = self.row;
     }
 
-    /// CGA 16 色 → framebuffer u32(与内核 vga.rs color() 同构,bgr
-    /// 由 fb_info 传递)。
-    fn color(&self, color: u8) -> u32 {
-        const RGB: [u32; 16] = [
-            0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa,
-            0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
-        ];
-        let rgb = RGB[(color & 0x0f) as usize];
+    /// ColorSlot → framebuffer u32。Default 色:前景白(15)、背景黑(0);
+    /// Palette 经共享 palette_rgb;Rgb 直接取。bgr 由 fb_info 传递。
+    fn resolve_color(&self, slot: ColorSlot, is_fg: bool) -> u32 {
+        let (r, g, b) = match slot {
+            ColorSlot::Default => {
+                if is_fg {
+                    palette_rgb(15)
+                } else {
+                    palette_rgb(0)
+                }
+            }
+            ColorSlot::Palette(n) => palette_rgb(n),
+            ColorSlot::Rgb(r, g, b) => (r, g, b),
+        };
         if self.bgr {
-            rgb
+            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
         } else {
-            ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
         }
     }
 
@@ -273,8 +291,16 @@ impl Ucr {
         let x0 = col * self.cell_w;
         let gw = if cell.wide { self.cell_w * 2 } else { self.cell_w };
         let ch = self.cell_h;
-        let fg = self.color(cell.attr & 0x0f);
-        let bg = self.color(cell.attr >> 4);
+        // reverse:交换前景/背景槽;默认色仍按各自方向解析。
+        let (fg_slot, bg_slot) = if cell.style.reverse {
+            (cell.style.bg, cell.style.fg)
+        } else {
+            (cell.style.fg, cell.style.bg)
+        };
+        let fg = self.resolve_color(fg_slot, true);
+        let bg = self.resolve_color(bg_slot, false);
+        // dim:字形覆盖率减半(前景向背景收敛)。
+        let dim_scale = if cell.style.dim { 1 } else { 0 };
 
         // 背景铺满(wide 时铺两格宽)
         for y in 0..ch {
@@ -287,6 +313,9 @@ impl Ucr {
             }
         }
         if cell.ch == b' ' as u32 {
+            if cell.style.underline {
+                self.draw_text_underline(base, x0, gw, bw, fg);
+            }
             return; // 空格:背景已铺,无前景
         }
 
@@ -306,9 +335,12 @@ impl Ucr {
                 let src = gy * g.w as usize;
                 let line = base + cy as usize * bw;
                 for x in 0..sw {
-                    let a = g.alpha[src + x] as u32;
+                    let mut a = g.alpha[src + x] as u32;
                     if a == 0 {
                         continue;
+                    }
+                    if dim_scale == 1 {
+                        a /= 2;
                     }
                     let px = x0 + x;
                     if px < bw {
@@ -325,6 +357,22 @@ impl Ucr {
         if !drew && !blank {
             // 占位框(细线,明确"字体未承载该字形")
             self.placeholder_into_band(row, x0, gw - 1, fg);
+        }
+        // underline:格底一条前景线(独立于光标下划线)。
+        if cell.style.underline {
+            self.draw_text_underline(base, x0, gw, bw, fg);
+        }
+    }
+
+    /// 文本下划线:贴格底 1*scale 高的前景线(wide 时画两格宽)。
+    fn draw_text_underline(&mut self, base: usize, x0: usize, gw: usize, bw: usize, fg: u32) {
+        let y = (self.cell_h - self.scale).min(self.cell_h - 1);
+        let line = base + y * bw;
+        for x in 0..gw {
+            let px = x0 + x;
+            if px < bw {
+                self.band[line + px] = fg;
+            }
         }
     }
 
@@ -513,22 +561,22 @@ impl Ucr {
                 self.scroll();
             }
         }
-        let attr = self.attr;
+        let style = self.style;
         if wide {
             let r = self.row;
             let c = self.col;
-            self.cells[r * self.cols + c] = Cell { ch, attr, wide: true, wide_next: false };
+            self.cells[r * self.cols + c] = Cell { ch, style, wide: true, wide_next: false };
             self.col += 1;
             if self.col < self.cols {
                 self.cells[r * self.cols + self.col] =
-                    Cell { ch, attr, wide: false, wide_next: true };
+                    Cell { ch, style, wide: false, wide_next: true };
             }
             self.col += 1;
             self.dirty[r] = true;
         } else {
             let r = self.row;
             let c = self.col;
-            self.cells[r * self.cols + c] = Cell { ch, attr, wide: false, wide_next: false };
+            self.cells[r * self.cols + c] = Cell { ch, style, wide: false, wide_next: false };
             self.col += 1;
             self.dirty[r] = true;
         }
@@ -544,7 +592,7 @@ impl Ucr {
             }
         }
         for c in 0..self.cols {
-            self.cells[(self.rows - 1) * self.cols + c] = Cell::space(self.attr);
+            self.cells[(self.rows - 1) * self.cols + c] = Cell::space(self.style);
         }
         self.dirty[self.rows - 1] = true;
         self.full_redraw = true;
@@ -590,19 +638,8 @@ impl Ucr {
                 self.col = self.col.saturating_sub(n);
             }
             b'm' => {
-                let ps = self.ansi.get_param(0, 0);
-                match ps {
-                    0 => {
-                        self.attr = 0x07;
-                    } // 重置:灰白 on 黑
-                    1 => {
-                        self.attr |= 0x08;
-                    } // 粗体:高亮位
-                    7 => {
-                        self.attr = 0x70;
-                    } // 反显:黑 on 灰白
-                    _ => {}
-                }
+                // 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
+                self.ansi.apply_sgr(&mut self.style);
             }
             b'l' if subparam => {
                 // ESC[?25l — 隐藏光标
@@ -623,12 +660,12 @@ impl Ucr {
                 let r0 = self.row;
                 let c0 = self.col;
                 for c in c0..self.cols {
-                    self.cells[r0 * self.cols + c] = Cell::space(self.attr);
+                    self.cells[r0 * self.cols + c] = Cell::space(self.style);
                 }
                 self.dirty[r0] = true;
                 for r in (r0 + 1)..self.rows {
                     for c in 0..self.cols {
-                        self.cells[r * self.cols + c] = Cell::space(self.attr);
+                        self.cells[r * self.cols + c] = Cell::space(self.style);
                     }
                     self.dirty[r] = true;
                 }
@@ -636,7 +673,7 @@ impl Ucr {
             2 => {
                 for r in 0..self.rows {
                     for c in 0..self.cols {
-                        self.cells[r * self.cols + c] = Cell::space(self.attr);
+                        self.cells[r * self.cols + c] = Cell::space(self.style);
                     }
                     self.dirty[r] = true;
                 }
@@ -653,17 +690,17 @@ impl Ucr {
         match mode {
             0 => {
                 for c in self.col..self.cols {
-                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                    self.cells[r * self.cols + c] = Cell::space(self.style);
                 }
             }
             1 => {
                 for c in 0..=self.col {
-                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                    self.cells[r * self.cols + c] = Cell::space(self.style);
                 }
             }
             2 => {
                 for c in 0..self.cols {
-                    self.cells[r * self.cols + c] = Cell::space(self.attr);
+                    self.cells[r * self.cols + c] = Cell::space(self.style);
                 }
             }
             _ => {}

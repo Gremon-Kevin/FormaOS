@@ -14,7 +14,9 @@ use abi::kmod::{Kfn_gpu_cb_cursor, Kfn_gpu_cb_flush, Kfn_gpu_cb_flush_rect};
 // console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
 // 内核 vga.rs 与用户态 libsystem fbconsole.rs 共用 forma-concore,
 // 字节流端口语义(sys_console_write / console_write)零漂移。
-use concore::{decode_utf8_step, AnsiParser, ParserStep, Utf8State, Utf8Step};
+use concore::{
+    decode_utf8_step, palette_rgb, AnsiParser, ColorSlot, ParserStep, Style, Utf8State, Utf8Step,
+};
 
 const VGA_BASE: usize = 0xB8000;
 const COLS: usize = 80;
@@ -101,16 +103,24 @@ impl FramebufferConsole {
         })
     }
 
-    fn color(&self, color: u8) -> u32 {
-        const RGB: [u32; 16] = [
-            0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa,
-            0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
-        ];
-        let rgb = RGB[color as usize & 0x0f];
+    /// ColorSlot → framebuffer u32。Default 色:前景白(15)、背景黑(0);
+    /// Palette 经共享 palette_rgb;Rgb 直接取。bgr 由 framebuffer 几何携带。
+    fn resolve_color(&self, slot: ColorSlot, is_fg: bool) -> u32 {
+        let (r, g, b) = match slot {
+            ColorSlot::Default => {
+                if is_fg {
+                    palette_rgb(15)
+                } else {
+                    palette_rgb(0)
+                }
+            }
+            ColorSlot::Palette(n) => palette_rgb(n),
+            ColorSlot::Rgb(r, g, b) => (r, g, b),
+        };
         if self.bgr {
-            rgb
+            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
         } else {
-            ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
         }
     }
 
@@ -161,13 +171,23 @@ impl FramebufferConsole {
     /// 单格渲染(维护模式)。字形来源只有内置 Terminus 8x16 点阵;
     /// 未承载(BMP 外或 font_lookup 无映射)画占位框。用户字节流的
     /// TTF/CJK 渲染在用户态 fbconsole,不经此路径。
-    fn draw_cell(&self, row: usize, col: usize, ch: u32, attr: u8) {
+    fn draw_cell(&self, row: usize, col: usize, ch: u32, style: Style) {
         let cell_w = (FONT_WIDTH + 1) * self.scale;
         let cell_h = (FONT_HEIGHT + 1) * self.scale;
         let x0 = 16 + col * cell_w;
         let y0 = 16 + row * cell_h;
-        let fg = self.color(attr & 0x0f);
-        let bg = self.color(attr >> 4);
+        // reverse:交换前景/背景槽。
+        let (fg_slot, bg_slot) = if style.reverse {
+            (style.bg, style.fg)
+        } else {
+            (style.fg, style.bg)
+        };
+        let mut fg = self.resolve_color(fg_slot, true);
+        let bg = self.resolve_color(bg_slot, false);
+        // dim:前景向背景做 50% 混合(Terminus 二值点阵,无 alpha)。
+        if style.dim {
+            fg = blend_u32(fg, bg, 128, self.bgr);
+        }
 
         // 背景铺满单格
         for x in 0..cell_w {
@@ -180,6 +200,9 @@ impl FramebufferConsole {
         }
 
         if ch == b' ' as u32 || is_blank_codepoint(ch) {
+            if style.underline {
+                self.draw_ker_underline(x0, y0, cell_w, fg);
+            }
             return; // 空格/空白码点:背景已铺,无前景
         }
 
@@ -202,12 +225,29 @@ impl FramebufferConsole {
                         }
                     }
                 }
+                if style.underline {
+                    self.draw_ker_underline(x0, y0, cell_w, fg);
+                }
                 return;
             }
         }
 
         // ② 占位框(细线,明确"未承载字形")
         draw_placeholder_box(self, x0, y0, cell_w - 1, cell_h - 1, fg);
+    }
+
+    /// 文本下划线:贴格底 2*scale 高的前景线。
+    fn draw_ker_underline(&self, x0: usize, y0: usize, cell_w: usize, fg: u32) {
+        let cell_h = (FONT_HEIGHT + 1) * self.scale;
+        let y_base = y0 + cell_h - 2 * self.scale;
+        for sy in 0..(2 * self.scale) {
+            for x in 0..cell_w {
+                self.put_pixel(x0 + x, y_base + sy, fg);
+                if self.pixels2 != 0 {
+                    self.put_pixel_at(self.pixels2, x0 + x, y_base + sy, fg);
+                }
+            }
+        }
     }
 }
 
@@ -220,10 +260,10 @@ struct Cell {
     /// (ASCII 截断);framebuffer 渲染走全码点。宽字符判定/双格放格
     /// 在用户态 fbconsole,内核维护 console 一律单格。
     ch: u32,
-    attr: u8,
+    style: Style,
 }
 
-const EMPTY_CELL: Cell = Cell { ch: b' ' as u32, attr: 0x0f };
+const EMPTY_CELL: Cell = Cell { ch: b' ' as u32, style: Style::terminal_default() };
 
 /// 空白码点:Unicode 各类空格/零宽/格式符。Terminus 8x16 只承载可见
 /// 字符,这些码点没有点阵但语义是"空白"——必须留白,不能落进占位框
@@ -294,16 +334,42 @@ pub enum Colour {
     White = 15,
 }
 
-#[inline]
-fn make_attr(fg: Colour, bg: Colour) -> u8 {
-    (bg as u8) << 4 | (fg as u8)
+/// 两个 framebuffer u32 按权重 a(0..255,fg 占比)逐通道混合。
+/// 通道字节位置与 bgr 无关,直接对三字节做线性插值。
+fn blend_u32(fg: u32, bg: u32, a: u32, _bgr: bool) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16] {
+        let f = (fg >> shift) & 0xff;
+        let b = (bg >> shift) & 0xff;
+        out |= (((f * a) + (b * (255 - a))) / 255) << shift;
+    }
+    out
+}
+
+/// Style → legacy CGA u8(供 B8000 文本缓冲)。Palette 取索引低4位;
+/// Default/Rgb 无法在文本模式表达,回退默认(fg15/bg0);bold 置 0x08。
+fn style_to_legacy(s: Style) -> u8 {
+    let fg = match s.fg {
+        ColorSlot::Palette(n) => n & 0x0f,
+        ColorSlot::Default => 15,
+        ColorSlot::Rgb(..) => 7,
+    };
+    let bg = match s.bg {
+        ColorSlot::Palette(n) => n & 0x0f,
+        ColorSlot::Default | ColorSlot::Rgb(..) => 0,
+    };
+    let mut attr = (bg << 4) | fg;
+    if s.bold {
+        attr |= 0x08;
+    }
+    attr
 }
 
 /// Global VGA writer — single-instance, column/row tracked.
 pub struct Writer {
     col: usize,
     row: usize,
-    attr: u8,
+    style: Style,
     utf8: Utf8State,
     /// ANSI/CSI 协议状态机(forma-concore,与用户态 fbconsole 同源)
     ansi: AnsiParser,
@@ -372,7 +438,7 @@ impl Writer {
         Writer {
             col: 0,
             row: 0,
-            attr: 0x0F, // white on black
+            style: Style::terminal_default(),
             utf8: Utf8State {
                 need: 0,
                 acc: 0,
@@ -392,7 +458,11 @@ impl Writer {
     }
 
     pub fn set_colour(&mut self, fg: Colour, bg: Colour) {
-        self.attr = make_attr(fg, bg);
+        self.style = Style {
+            fg: ColorSlot::Palette(fg as u8),
+            bg: ColorSlot::Palette(bg as u8),
+            ..Style::terminal_default()
+        };
     }
 
     pub fn clear(&mut self) {
@@ -406,7 +476,7 @@ impl Writer {
     }
 
     fn write_cell(&mut self, row: usize, col: usize, ch: u32) {
-        self.write_cell_attr(row, col, ch, self.attr);
+        self.write_cell_attr(row, col, ch, self.style);
     }
 
     /// 把一个矩形并入待刷新区域（纯记账，不做任何 I/O）。
@@ -439,12 +509,13 @@ impl Writer {
         }
     }
 
-    fn write_cell_attr(&mut self, row: usize, col: usize, ch: u32, attr: u8) {
+    fn write_cell_attr(&mut self, row: usize, col: usize, ch: u32, style: Style) {
         let offset = (row * COLS + col) * 2;
-        self.cells[row * COLS + col] = Cell { ch, attr };
+        self.cells[row * COLS + col] = Cell { ch, style };
+        let legacy = style_to_legacy(style);
         unsafe {
             ptr::write_volatile((VGA_BASE + offset) as *mut u8, (ch & 0xFF) as u8);
-            ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, attr);
+            ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, legacy);
         }
         // 用户态渲染器接管后 GPU 归其所有:内核只维护 cells/B8000/
         // boot log/串口,不再向 framebuffer 写像素。
@@ -452,7 +523,7 @@ impl Writer {
             return;
         }
         if let Some(framebuffer) = self.framebuffer {
-            framebuffer.draw_cell(row, col, ch, attr);
+            framebuffer.draw_cell(row, col, ch, style);
         }
         // 只记账,不立即 flush(见 dirty 字段的注释)。
         let scale = self.framebuffer.map(|fb| fb.scale).unwrap_or(1);
@@ -481,7 +552,7 @@ impl Writer {
         for row in 0..ROWS {
             for col in 0..COLS {
                 let cell = self.cells[row * COLS + col];
-                framebuffer.draw_cell(row, col, cell.ch, cell.attr);
+                framebuffer.draw_cell(row, col, cell.ch, cell.style);
             }
         }
         // 全量重绘覆盖了指针 sprite——重盖一次
@@ -499,7 +570,7 @@ impl Writer {
                 self.cells[(r - 1) * COLS + c] = cell;
             }
         }
-        let blank = Cell { ch: b' ' as u32, attr: self.attr };
+        let blank = Cell { ch: b' ' as u32, style: self.style };
         for c in 0..COLS {
             self.cells[(ROWS - 1) * COLS + c] = blank;
         }
@@ -525,7 +596,7 @@ impl Writer {
             let offset = i * 2;
             unsafe {
                 ptr::write_volatile((VGA_BASE + offset) as *mut u8, (cell.ch & 0xFF) as u8);
-                ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, cell.attr);
+                ptr::write_volatile((VGA_BASE + offset + 1) as *mut u8, style_to_legacy(cell.style));
             }
         }
     }
@@ -549,7 +620,7 @@ impl Writer {
             // 重画旧光标位置的字符（擦掉旧下划线）
             if self.sw_dirty {
                 let old = self.cells[self.sw_row * COLS + self.sw_col];
-                fb.draw_cell(self.sw_row, self.sw_col, old.ch, old.attr);
+                fb.draw_cell(self.sw_row, self.sw_col, old.ch, old.style);
             }
             // 画新位置下划线
             fb.draw_underline(self.row, self.col);
@@ -602,21 +673,9 @@ impl Writer {
                 let n = self.ansi.get_param(0, 1);
                 self.col = self.col.saturating_sub(n);
             }
-            // ESC [m — 字符属性（粗体=高亮白、反显、重置）
+            // ESC [m — 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
             b'm' => {
-                let ps = self.ansi.get_param(0, 0);
-                match ps {
-                    0 => {
-                        self.attr = 0x07;
-                    } // 重置：灰白 on 黑
-                    1 => {
-                        self.attr |= 0x08;
-                    } // 粗体：高亮位
-                    7 => {
-                        self.attr = 0x70;
-                    } // 反显：黑 on 灰白
-                    _ => {}
-                }
+                self.ansi.apply_sgr(&mut self.style);
             }
             // ESC [?25l/h — 光标隐藏/显示（硬件层操作）
             b'l' if subparam => {
@@ -1023,7 +1082,7 @@ pub fn fb_snapshot(out: &mut [u8]) -> i32 {
         let cell = w.cells[i];
         let o = i * 8;
         out[o..o + 4].copy_from_slice(&cell.ch.to_le_bytes());
-        out[o + 4..o + 8].copy_from_slice(&(cell.attr as u32).to_le_bytes());
+        out[o + 4..o + 8].copy_from_slice(&(style_to_legacy(cell.style) as u32).to_le_bytes());
     }
     0
 }
@@ -1176,7 +1235,7 @@ fn ptr_erase(w: &Writer, fb: &FramebufferConsole) {
     for row in r0..r1 {
         for col in c0..c1 {
             let cell = w.cells[row * COLS + col];
-            fb.draw_cell(row, col, cell.ch, cell.attr);
+            fb.draw_cell(row, col, cell.ch, cell.style);
         }
     }
     if let Some(fr) = fb.flush_rect {

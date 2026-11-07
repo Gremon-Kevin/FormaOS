@@ -105,6 +105,50 @@ pub const MAX_PARAM_LEN: usize = 8;
 /// OSC 载荷缓冲上限(标题等;超出部分丢弃但仍消费,不回退到 Normal)。
 pub const OSC_MAX: usize = 256;
 
+// ---------------------------------------------------------------------------
+// 终端样式模型(内核 vga 与用户态 fbconsole 共用)
+// ---------------------------------------------------------------------------
+
+/// 单个颜色槽:默认色 / 调色板索引(16 或 256 色)/ 24bit 真彩。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ColorSlot {
+    /// 终端默认前景或背景(由渲染侧映射到具体 RGB)
+    Default,
+    /// 调色板索引:0-15 标准/亮色,16-255 扩展色
+    Palette(u8),
+    /// 24bit 真彩色
+    Rgb(u8, u8, u8),
+}
+
+/// 单格完整样式:前景/背景 + 六个属性位。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Style {
+    pub fg: ColorSlot,
+    pub bg: ColorSlot,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub blink: bool,
+    pub reverse: bool,
+}
+
+impl Style {
+    /// 终端默认样式:默认前景 on 默认背景,无属性。
+    pub const fn terminal_default() -> Style {
+        Style {
+            fg: ColorSlot::Default,
+            bg: ColorSlot::Default,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
+            blink: false,
+            reverse: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum AnsiState {
     Normal,
@@ -311,12 +355,123 @@ impl AnsiParser {
     pub fn get_osc(&self) -> &[u8] {
         &self.osc_buf[..self.osc_len]
     }
+
+    /// CSI m(SGR):按 ECMA-48 顺序把当前序列参数应用到 `style`。
+    ///
+    /// 支持:0/1/2/3/4/5/6/7/9/22/23/24/25/27;30-37、40-47;
+    /// 90-97、100-107;38;5;n、48;5;n;38;2;r;g;b、48;2;r;g;b;
+    /// 39/49。空参数(裸 ESC[m)按 0 处理。
+    pub fn apply_sgr(&self, style: &mut Style) {
+        // 缺省参数(裸 m 或参数槽为空)按 0 处理。
+        if self.nparam == 0 {
+            *style = Style::terminal_default();
+            return;
+        }
+        let val = |idx: usize| -> usize {
+            if idx >= self.nparam {
+                return 0;
+            }
+            let mut v = 0usize;
+            for i in 0..self.plens[idx] {
+                v = v * 10 + (self.params[idx][i] - b'0') as usize;
+            }
+            v
+        };
+        let mut i = 0usize;
+        while i < self.nparam {
+            let p = val(i);
+            match p {
+                0 => *style = Style::terminal_default(),
+                1 => style.bold = true,
+                2 => style.dim = true,
+                3 => style.italic = true,
+                4 => style.underline = true,
+                5 | 6 => style.blink = true,
+                7 => style.reverse = true,
+                22 => {
+                    style.bold = false;
+                    style.dim = false;
+                }
+                23 => style.italic = false,
+                24 => style.underline = false,
+                25 => style.blink = false,
+                27 => style.reverse = false,
+                30..=37 => style.fg = ColorSlot::Palette((p - 30) as u8),
+                40..=47 => style.bg = ColorSlot::Palette((p - 40) as u8),
+                90..=97 => style.fg = ColorSlot::Palette((p - 90 + 8) as u8),
+                100..=107 => style.bg = ColorSlot::Palette((p - 100 + 8) as u8),
+                38 => {
+                    if let Some((slot, adv)) = self.extended_color(i, val) {
+                        style.fg = slot;
+                        i += adv;
+                    }
+                }
+                48 => {
+                    if let Some((slot, adv)) = self.extended_color(i, val) {
+                        style.bg = slot;
+                        i += adv;
+                    }
+                }
+                39 => style.fg = ColorSlot::Default,
+                49 => style.bg = ColorSlot::Default,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// 解析 38/48 后的扩展颜色,返回 (颜色, 额外消耗的参数数)。
+    /// `38;5;n`(adv=2)或 `38;2;r;g;b`(adv=4)。
+    fn extended_color(
+        &self,
+        i: usize,
+        val: impl Fn(usize) -> usize,
+    ) -> Option<(ColorSlot, usize)> {
+        let mode = val(i + 1);
+        match mode {
+            5 => {
+                let n = val(i + 2) as u8;
+                Some((ColorSlot::Palette(n), 2))
+            }
+            2 => {
+                let r = val(i + 2) as u8;
+                let g = val(i + 3) as u8;
+                let b = val(i + 4) as u8;
+                Some((ColorSlot::Rgb(r, g, b), 4))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Default for AnsiParser {
     fn default() -> Self {
         AnsiParser::new()
     }
+}
+
+/// 调色板索引 → RGB。0-15 标准 CGA 色;16-231 为 6×6×6 立方体;
+/// 232-255 为 24 级灰阶。内核 vga 与 UCR 共用,保证同索引同色。
+pub fn palette_rgb(index: u8) -> (u8, u8, u8) {
+    const CGA: [(u8, u8, u8); 16] = [
+        (0, 0, 0), (0, 0, 170), (0, 170, 0), (0, 170, 170),
+        (170, 0, 0), (170, 0, 170), (170, 85, 0), (170, 170, 170),
+        (85, 85, 85), (85, 85, 255), (85, 255, 85), (85, 255, 255),
+        (255, 85, 85), (255, 85, 255), (255, 255, 85), (255, 255, 255),
+    ];
+    if index < 16 {
+        return CGA[index as usize];
+    }
+    if index < 232 {
+        const STEP: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let n = (index - 16) as usize;
+        let r = n / 36;
+        let g = (n / 6) % 6;
+        let b = n % 6;
+        return (STEP[r], STEP[g], STEP[b]);
+    }
+    let v = 8 + (index - 232) * 10;
+    (v, v, v)
 }
 
 #[cfg(test)]
@@ -416,5 +571,61 @@ mod tests {
             }
         }
         assert_eq!(got, Some(0x4E2D));
+    }
+
+    fn run_sgr(seq: &[u8]) -> Style {
+        let mut p = AnsiParser::new();
+        for &b in seq {
+            p.feed(b);
+        }
+        let mut s = Style::terminal_default();
+        p.apply_sgr(&mut s);
+        s
+    }
+
+    #[test]
+    fn sgr_bare_m_resets() {
+        let s = run_sgr(b"\x1b[m");
+        assert_eq!(s, Style::terminal_default());
+    }
+
+    #[test]
+    fn sgr_basic_fg_color() {
+        let s = run_sgr(b"\x1b[31m");
+        assert_eq!(s.fg, ColorSlot::Palette(1));
+        let s = run_sgr(b"\x1b[94m");
+        assert_eq!(s.fg, ColorSlot::Palette(12));
+    }
+
+    #[test]
+    fn sgr_256_color() {
+        let s = run_sgr(b"\x1b[38;5;200m");
+        assert_eq!(s.fg, ColorSlot::Palette(200));
+        let s = run_sgr(b"\x1b[48;5;17m");
+        assert_eq!(s.bg, ColorSlot::Palette(17));
+    }
+
+    #[test]
+    fn sgr_truecolor() {
+        let s = run_sgr(b"\x1b[38;2;10;20;30m");
+        assert_eq!(s.fg, ColorSlot::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn sgr_bold_and_reset() {
+        let s = run_sgr(b"\x1b[1m");
+        assert!(s.bold);
+        let s = run_sgr(b"\x1b[1;0m");
+        assert!(!s.bold);
+        assert_eq!(s, Style::terminal_default());
+    }
+
+    #[test]
+    fn palette_256_cube_and_gray() {
+        assert_eq!(palette_rgb(16), (0, 0, 0));
+        assert_eq!(palette_rgb(231), (255, 255, 255));
+        assert_eq!(palette_rgb(232), (8, 8, 8));
+        assert_eq!(palette_rgb(255), (238, 238, 238));
+        assert_eq!(palette_rgb(1), (0, 0, 170));
     }
 }
