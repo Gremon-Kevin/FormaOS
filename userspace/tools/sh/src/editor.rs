@@ -109,6 +109,46 @@ impl LineEditor {
         }
     }
 
+    /// Alt-B：光标向左移动一个词（先跳空白，再跳非空白到词首）。
+    pub fn move_word_left(&mut self) {
+        let mut i = self.cursor;
+        while i > 0 && (self.buf[i - 1] == b' ' || self.buf[i - 1] == b'\t') {
+            i -= 1;
+        }
+        while i > 0 && self.buf[i - 1] != b' ' && self.buf[i - 1] != b'\t' {
+            i -= 1;
+        }
+        self.cursor = i;
+    }
+
+    /// Alt-F：光标向右移动一个词（先跳非空白到词尾，再跳空白到下一词首）。
+    pub fn move_word_right(&mut self) {
+        let mut i = self.cursor;
+        while i < self.len && self.buf[i] != b' ' && self.buf[i] != b'\t' {
+            i += 1;
+        }
+        while i < self.len && (self.buf[i] == b' ' || self.buf[i] == b'\t') {
+            i += 1;
+        }
+        self.cursor = i;
+    }
+
+    /// Alt-D：删除光标到下一个词尾之间的字符。
+    pub fn delete_word_right(&mut self) {
+        let start = self.cursor;
+        let mut i = start;
+        while i < self.len && self.buf[i] != b' ' && self.buf[i] != b'\t' {
+            i += 1;
+        }
+        while i < self.len && (self.buf[i] == b' ' || self.buf[i] == b'\t') {
+            i += 1;
+        }
+        if i > start {
+            self.buf.copy_within(i..self.len, start);
+            self.len -= i - start;
+        }
+    }
+
     pub fn cursor_left(&mut self) -> bool {
         if self.cursor == 0 {
             return false;
@@ -252,13 +292,25 @@ enum CsiKey {
     PgDn,
 }
 
-fn read_csi() -> Option<CsiKey> {
+/// ESC 后第二个字节起的统一解析：CSI/SS3 走方向/编辑键，
+/// 普通字节作为 Alt+键 事件返回。
+enum EscKey {
+    Csi(CsiKey),
+    Alt(u8),
+}
+
+fn read_esc() -> Option<EscKey> {
     let deadline = now_ms() + ESC_DEADLINE_MS;
-    // 第二个字节:'['(CSI)或 'O'(SS3)
+    // 第二个字节:'['(CSI)或 'O'(SS3)，否则为 Alt+普通字节
     let kind = read_byte(Some(deadline))?;
     if kind != b'[' && kind != b'O' {
-        return None;
+        return Some(EscKey::Alt(kind));
     }
+    read_csi_rest(kind).map(EscKey::Csi)
+}
+
+fn read_csi_rest(kind: u8) -> Option<CsiKey> {
+    let deadline = now_ms() + ESC_DEADLINE_MS;
     let mut params = [0u8; 8];
     let mut nparams = 0usize;
     loop {
@@ -389,21 +441,21 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                 ed.redraw_line(prompt);
             }
             0x1b => {
-                // ESC:解析 CSI/SS3 序列(逐字节+截止窗口)
-                match read_csi() {
-                    Some(CsiKey::Up) => ed.history_prev(prompt),
-                    Some(CsiKey::Down) => ed.history_next(prompt),
-                    Some(CsiKey::Right) => {
+                // ESC：统一解析 CSI/SS3 序列或 Alt+普通字节（逐字节+截止窗口）
+                match read_esc() {
+                    Some(EscKey::Csi(CsiKey::Up)) => ed.history_prev(prompt),
+                    Some(EscKey::Csi(CsiKey::Down)) => ed.history_next(prompt),
+                    Some(EscKey::Csi(CsiKey::Right)) => {
                         if ed.cursor_right() {
                             io::puts(b"\x1b[C");
                         }
                     }
-                    Some(CsiKey::Left) => {
+                    Some(EscKey::Csi(CsiKey::Left)) => {
                         if ed.cursor_left() {
                             io::puts(b"\x08");
                         }
                     }
-                    Some(CsiKey::Home) => {
+                    Some(EscKey::Csi(CsiKey::Home)) => {
                         let n = ed.go_home();
                         if n > 0 {
                             let mut mv = [0u8; 12];
@@ -411,20 +463,26 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                             io::puts(&mv[..m]);
                         }
                     }
-                    Some(CsiKey::End) => {
+                    Some(EscKey::Csi(CsiKey::End)) => {
                         let n = ed.go_end();
                         for _ in 0..n {
                             io::puts(b"\x1b[C");
                         }
                     }
-                    Some(CsiKey::Delete) => {
+                    Some(EscKey::Csi(CsiKey::Delete)) => {
                         if ed.cursor < ed.len {
                             ed.delete_at_cursor();
                             ed.redraw_line(prompt);
                         }
                     }
-                    Some(CsiKey::PgUp) => ed.history_page(prompt, false),
-                    Some(CsiKey::PgDn) => ed.history_page(prompt, true),
+                    Some(EscKey::Csi(CsiKey::PgUp)) => ed.history_page(prompt, false),
+                    Some(EscKey::Csi(CsiKey::PgDn)) => ed.history_page(prompt, true),
+                    Some(EscKey::Alt(b)) => match b {
+                        b'b' => { ed.move_word_left(); ed.redraw_line(prompt); }
+                        b'f' => { ed.move_word_right(); ed.redraw_line(prompt); }
+                        b'd' => { ed.delete_word_right(); ed.redraw_line(prompt); }
+                        _ => {}
+                    },
                     None => {}
                 }
             }

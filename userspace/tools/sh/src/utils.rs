@@ -46,10 +46,11 @@ fn prompt_theme() -> Theme {
             block.len(),
         )
     };
-    if rc > 0 && cstr(&block) == b"powerline" {
-        Theme::Powerline
-    } else {
+    // 默认 Powerline（zsh 风格背景高亮）；仅显式 plain 才关闭。
+    if rc > 0 && cstr(&block) == b"plain" {
         Theme::Plain
+    } else {
+        Theme::Powerline
     }
 }
 
@@ -69,7 +70,9 @@ fn build_prompt_powerline(buf: &mut [u8]) -> usize {
     put_bytes(buf, &mut n, b"\x1b[97m ");
     let mut cwd = [0u8; CWD_MAX];
     unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
-    put_bytes(buf, &mut n, cstr(&cwd));
+    let mut disp = [0u8; CWD_MAX];
+    let dlen = shorten_home(cstr(&cwd), &mut disp);
+    put_bytes(buf, &mut n, &disp[..dlen]);
     put_bytes(buf, &mut n, b" ");
     // 结尾三角:前景=段2深灰,背景默认(49),随后重置属性。
     put_bytes(buf, &mut n, b"\x1b[38;5;238;49m\xee\x82\xb0\x1b[0m ");
@@ -206,6 +209,32 @@ pub(crate) fn copy_cstr(src: &[u8], dst: &mut [u8]) {
 pub(crate) fn cstr(buf: &[u8]) -> &[u8] {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     &buf[..n]
+}
+
+/// 把 cwd 中的 $HOME 前缀缩写为 `~`（zsh 风格），结果写入 out，返回长度。
+/// 非 home 路径或取不到 HOME 时原样写入。
+pub(crate) fn shorten_home(cwd: &[u8], out: &mut [u8]) -> usize {
+    let mut home = [0u8; CWD_MAX];
+    let rc = unsafe {
+        libsystem::api::getenv_raw(
+            b"HOME\0".as_ptr() as *const libc::c_char,
+            home.as_mut_ptr() as *mut libc::c_char,
+            home.len(),
+        )
+    };
+    if rc > 0 {
+        let h = cstr(&home);
+        if !h.is_empty() && cwd.starts_with(h) {
+            let rest = &cwd[h.len()..];
+            let n = 1 + rest.len();
+            out[0] = b'~';
+            out[1..n].copy_from_slice(rest);
+            return n;
+        }
+    }
+    let n = cwd.len().min(out.len());
+    out[..n].copy_from_slice(&cwd[..n]);
+    n
 }
 
 pub(crate) fn u32_to_dec(mut v: u32, buf: &mut [u8]) -> usize {
