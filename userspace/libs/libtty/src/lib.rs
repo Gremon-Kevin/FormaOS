@@ -97,7 +97,7 @@ impl LineState {
 /// canonical（ICANON）：
 ///   - 可见字符入缓冲并回显；退格删尾并回显退格
 ///   - \r/\n 结束行：回显 CRLF + 返回 Line
-///   - ^C/^\（ISIG）→ Signal；其余控制字符吞掉
+///   - ^C/^\（ISIG）→ Signal；^U（VKILL）清行；其余控制字符 RawByte 直通
 ///   - 行首 ^D 与 tab → RawByte 直通（EOF 交付/tab 转发由调用者定）
 ///
 /// raw（ICANON 关，P2 由 tcsetattr 开启）：
@@ -143,11 +143,22 @@ pub fn tty_line_edit(ch: u8, st: &mut LineState) -> LineEvent {
         b'\t' => {
             LineEvent::RawByte(ch)
         }
-        0x01..=0x1f => {
-            // 其余控制字符吞掉
-            LineEvent::Ignore
+        // VKILL（^U）：清空整行（canonical 行编辑）。回显 CRLF 让光标另起一行。
+        x if x == st.cc[VKILL] => {
+            st.clear();
+            if st.echo {
+                LineEvent::Echo(EchoOp::Newline)
+            } else {
+                LineEvent::Ignore
+            }
         }
-        0x7f => LineEvent::Ignore,
+        0x01..=0x1f => {
+            // 其余控制字符（Ctrl-S/Ctrl-Q/Ctrl-A 等）在此 termios 下不承担
+            // 行规程特殊功能（信号字符已在上方拦截、IXON 关闭时无流控职责），
+            // 作为原始字节直通前台程序，由全屏编辑器自行解释；否则 edit 的
+            // 保存/退出等快捷键会在本行规程被永久吞掉。
+            LineEvent::RawByte(ch)
+        }
         c => {
             if st.len < LINE_MAX {
                 st.buf[st.len] = c;
@@ -159,5 +170,57 @@ pub fn tty_line_edit(ch: u8, st: &mut LineState) -> LineEvent {
                 LineEvent::Ignore
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_chars_pass_through_in_canonical() {
+        let mut st = LineState::new();
+        // Ctrl-S(19)/Ctrl-Q(17)/Ctrl-A(1)/Ctrl-K(11) 均 RawByte 直通，不再被吞
+        for c in [1u8, 11, 17, 19, 5] {
+            assert_eq!(tty_line_edit(c, &mut st), LineEvent::RawByte(c));
+        }
+        // 控制字符不入 canonical 行缓冲
+        assert_eq!(st.len, 0);
+    }
+
+    #[test]
+    fn vkill_clears_line() {
+        let mut st = LineState::new();
+        tty_line_edit(b'a', &mut st);
+        tty_line_edit(b'b', &mut st);
+        assert_eq!(st.len, 2);
+        // ^U = cc[VKILL] = 0x15
+        assert_eq!(tty_line_edit(0x15, &mut st),
+                   LineEvent::Echo(EchoOp::Newline));
+        assert_eq!(st.len, 0);
+    }
+
+    #[test]
+    fn signal_chars_still_intercepted() {
+        let mut st = LineState::new();
+        assert_eq!(tty_line_edit(0x03, &mut st), LineEvent::Signal(0x03)); // ^C
+        assert_eq!(tty_line_edit(0x1c, &mut st), LineEvent::Signal(0x1c)); // ^\
+    }
+
+    #[test]
+    fn backspace_and_visible_chars_work() {
+        let mut st = LineState::new();
+        tty_line_edit(b'x', &mut st);
+        assert_eq!(tty_line_edit(127, &mut st),
+                   LineEvent::Echo(EchoOp::Backspace));
+        assert_eq!(st.len, 0);
+    }
+
+    #[test]
+    fn raw_mode_passes_every_byte() {
+        let mut st = LineState::new();
+        st.icanon = false;
+        assert_eq!(tty_line_edit(0x13, &mut st), LineEvent::RawByte(0x13));
+        assert_eq!(tty_line_edit(13, &mut st), LineEvent::RawByte(10)); // CR->LF
     }
 }
