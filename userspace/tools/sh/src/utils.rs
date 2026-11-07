@@ -10,6 +10,9 @@ pub(crate) fn current_user_name(out: &mut [u8]) -> usize {
 }
 
 pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
+    if prompt_theme() == Theme::Powerline {
+        return build_prompt_powerline(buf);
+    }
     let mut n = 0usize;
     // POSIX 惯例:user@host:cwd$。身份取 euid(降权后所见),
     // 主机名取 gethostname(内核未设时退回 "formaos")。
@@ -27,6 +30,49 @@ pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
     } else {
         put_bytes(buf, &mut n, b"$ ");
     }
+    n
+}
+
+#[derive(PartialEq)]
+pub(crate) enum Theme { Plain, Powerline }
+
+/// 读 FORMA_PROMPT_THEME:plain(默认)|powerline。
+fn prompt_theme() -> Theme {
+    let mut block = [0u8; 32];
+    let rc = unsafe {
+        libsystem::api::getenv_raw(
+            b"FORMA_PROMPT_THEME\0".as_ptr() as *const libc::c_char,
+            block.as_mut_ptr() as *mut libc::c_char,
+            block.len(),
+        )
+    };
+    if rc > 0 && cstr(&block) == b"powerline" {
+        Theme::Powerline
+    } else {
+        Theme::Plain
+    }
+}
+
+/// Powerline 风格:两段实底色块 + 三角分隔符(U+E0B0)。
+/// 段1 身份(蓝底白字),段2 cwd(深灰底白字),结尾三角回默认底。
+fn build_prompt_powerline(buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    // 段1:蓝底(44)白字(97)。
+    put_bytes(buf, &mut n, b"\x1b[44;97m ");
+    put_user(buf, &mut n, unsafe { libc::geteuid() as i32 });
+    put_bytes(buf, &mut n, b"@");
+    put_hostname(buf, &mut n);
+    put_bytes(buf, &mut n, b" ");
+    // 分隔三角:前景=段1蓝(34),背景=段2深灰(48;5;238)。
+    put_bytes(buf, &mut n, b"\x1b[34;48;5;238m\xee\x82\xb0");
+    // 段2:白字 cwd。
+    put_bytes(buf, &mut n, b"\x1b[97m ");
+    let mut cwd = [0u8; CWD_MAX];
+    unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
+    put_bytes(buf, &mut n, cstr(&cwd));
+    put_bytes(buf, &mut n, b" ");
+    // 结尾三角:前景=段2深灰,背景默认(49),随后重置属性。
+    put_bytes(buf, &mut n, b"\x1b[38;5;238;49m\xee\x82\xb0\x1b[0m ");
     n
 }
 

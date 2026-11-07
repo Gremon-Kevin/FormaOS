@@ -44,6 +44,9 @@ static STACK_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 static mut STACK_FONT: Option<Face<'static>> = None;
 /// 字形懒读状态(fd 常开 + CharStrings INDEX;加载成功后有效)。
 static mut SPARSE: Option<crate::font_sparse::DiskFont> = None;
+/// 回退图标字体(Nerd Font):主字体缺字形时使用;文件缺失则为 None。
+static mut ICON_FONT: Option<Face<'static>> = None;
+static mut ICON_SPARSE: Option<crate::font_sparse::DiskFont> = None;
 
 extern "C" {
     // libsystem 自身导出的 POSIX 面(动态符号在本 crate 内)。
@@ -106,11 +109,8 @@ pub fn ensure_loaded() -> bool {
                 {
                     continue;
                 }
-                let result = load_font();
-                let loaded = result.is_some();
-                unsafe {
-                    STACK_FONT = result;
-                }
+                // load_font 内部已设置 STACK_FONT/SPARSE 及图标字体。
+                let loaded = load_font();
                 STACK_STATE.store(2, Ordering::Release);
                 return loaded;
             }
@@ -134,71 +134,79 @@ pub(crate) fn trace_num(n: usize) {
     trace(&buf[i..]);
 }
 
-fn load_font() -> Option<Face<'static>> {
-    const PATHS: &[&[u8]] = &[b"/System/fonts/NotoSansMonoCJKsc-Regular.otf"];
-    for path in PATHS {
-        let mut cpath: alloc::vec::Vec<u8> = path.iter().copied().collect();
-        cpath.push(0);
-        let fd = unsafe { sys_open(cpath.as_ptr() as *const c_char, O_RDONLY) };
-        if fd < 0 {
-            trace(b"[font] open failed\n");
-            continue;
-        }
-        let mut st: stat = unsafe { core::mem::zeroed() };
-        if unsafe { sys_fstat(fd, &mut st) } < 0 {
-            let _ = unsafe { sys_close(fd) };
-            continue;
-        }
-        let size = st.st_size as usize;
-        // 形制上限 32MB;NotoSansMonoCJKsc-Regular.otf 16MB。
-        if size == 0 || size > 32 * 1024 * 1024 {
-            trace(b"[font] bad font size\n");
-            let _ = unsafe { sys_close(fd) };
-            continue;
-        }
-        // 匿名 mmap 稀疏零页缓冲:只登记 VMA,未触碰页永不驻留
-        // (替代旧整读 16MB + resize memset 16MB 页风暴)。
-        let map = unsafe {
-            sys_mmap(
-                core::ptr::null_mut(),
-                size,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if map == MAP_FAILED {
-            trace(b"[font] mmap failed\n");
-            let _ = unsafe { sys_close(fd) };
-            continue;
-        }
-        let df = match crate::font_sparse::load(fd, map as *mut u8, size) {
-            Some(df) => df,
-            None => {
-                trace(b"[font] skeleton load failed\n");
-                let _ = unsafe { sys_close(fd) };
-                continue;
-            }
-        };
-        // mmap 生命期 = 进程(永不解除);fd 常开供字形 pread。
-        // 切片零拷贝给 Face——写入与只读切片并存,与文件私有映射
-        // 的缺页回填同语义(见 font_sparse.rs 头注)。
-        let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(map as *const u8, size) };
-        let face = match Face::parse(slice, 0) {
-            Ok(face) => face,
-            Err(_) => {
-                trace(b"[font] parse failed\n");
-                let _ = unsafe { sys_close(fd) };
-                continue;
-            }
-        };
-        unsafe {
-            SPARSE = Some(df);
-        }
-        return Some(face);
+fn load_font() -> bool {
+    // 主字体必须存在;图标字体为可选回退(缺失不阻断)。
+    let main = match load_one(b"/System/fonts/NotoSansMonoCJKsc-Regular.otf") {
+        Some(m) => m,
+        None => return false,
+    };
+    unsafe {
+        STACK_FONT = Some(main.0);
+        SPARSE = Some(main.1);
     }
-    None
+    if let Some(icon) = load_one(b"/System/fonts/SymbolsNerdFont-Regular.ttf") {
+        unsafe {
+            ICON_FONT = Some(icon.0);
+            ICON_SPARSE = Some(icon.1);
+        }
+    }
+    true
+}
+
+/// 加载单个字体文件:稀疏 mmap + 骨架解析,返回 (Face, DiskFont)。
+fn load_one(path: &[u8]) -> Option<(Face<'static>, crate::font_sparse::DiskFont)> {
+    let mut cpath: alloc::vec::Vec<u8> = path.iter().copied().collect();
+    cpath.push(0);
+    let fd = unsafe { sys_open(cpath.as_ptr() as *const c_char, O_RDONLY) };
+    if fd < 0 {
+        trace(b"[font] open failed\n");
+        return None;
+    }
+    let mut st: stat = unsafe { core::mem::zeroed() };
+    if unsafe { sys_fstat(fd, &mut st) } < 0 {
+        let _ = unsafe { sys_close(fd) };
+        return None;
+    }
+    let size = st.st_size as usize;
+    if size == 0 || size > 32 * 1024 * 1024 {
+        trace(b"[font] bad font size\n");
+        let _ = unsafe { sys_close(fd) };
+        return None;
+    }
+    let map = unsafe {
+        sys_mmap(
+            core::ptr::null_mut(),
+            size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if map == MAP_FAILED {
+        trace(b"[font] mmap failed\n");
+        let _ = unsafe { sys_close(fd) };
+        return None;
+    }
+    let df = match crate::font_sparse::load(fd, map as *mut u8, size) {
+        Some(df) => df,
+        None => {
+            trace(b"[font] skeleton load failed\n");
+            let _ = unsafe { sys_close(fd) };
+            return None;
+        }
+    };
+    // mmap 生命期 = 进程(永不解除);fd 常开供字形 pread。
+    let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(map as *const u8, size) };
+    let face = match Face::parse(slice, 0) {
+        Ok(face) => face,
+        Err(_) => {
+            trace(b"[font] parse failed\n");
+            let _ = unsafe { sys_close(fd) };
+            return None;
+        }
+    };
+    Some((face, df))
 }
 
 // ------------------------------------------------------------------
@@ -231,7 +239,7 @@ impl GlyphBitmap {
 
 const LRU_CAP: usize = 512; // 硬上限;超出丢最旧(touch 时热点已推尾部)
 
-static mut LRU: alloc::vec::Vec<(u32, GlyphBitmap)> = alloc::vec::Vec::new();
+static mut LRU: alloc::vec::Vec<(u8, u32, GlyphBitmap)> = alloc::vec::Vec::new();
 static mut LRU_PX: f32 = 16.0;
 
 /// 设置光栅化像素高(fbconsole 接管时按 fb_info 的 font_px 调用;
@@ -253,42 +261,63 @@ pub fn set_px(px: f32) {
 /// 命中即 touch(移到尾部);容量满丢最旧。
 pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
     unsafe {
-        if let Some(idx) = LRU.iter().position(|e| e.0 == cp) {
+        if let Some(idx) = LRU.iter().position(|e| e.1 == cp) {
             let entry = LRU.remove(idx);
             LRU.push(entry.clone());
-            return Some(entry.1);
+            return Some(entry.2);
         }
     }
-    let font = unsafe { STACK_FONT.as_ref()? };
     // 非 Unicode 标量(代理区等)按替身码点处理
     let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-    let entry = match font.glyph_index(ch) {
-        None => GlyphBitmap::empty(),
-        Some(gi) => {
-            // 按需补入该字形 charstring(4KB 窗口补页,~19 邻接字形/窗;
-            // 稀疏缓冲补页)。失败按缺字处理(负缓存)。
-            let ready = unsafe {
-                SPARSE.as_mut().map(|df| crate::font_sparse::ensure_glyph(df, gi.0 as u32)).unwrap_or(false)
-            };
-            if !ready {
-                GlyphBitmap::empty()
-            } else {
-                match rasterize_glyph(font, gi, unsafe { LRU_PX }) {
-                    Some(bmp) => bmp,
-                    // cmap 命中但轮廓为空(空格/零宽/组合符/纯 advance):
-                    // 这是有效字形,消费方必须留白而不是画占位框。
-                    None => GlyphBitmap::blank(),
+    // 先查主字体;缺字再回退图标字体。
+    let mut entry = None;
+    let mut font_id = 0;
+    unsafe {
+        if let Some(face) = STACK_FONT.as_ref() {
+            if face.glyph_index(ch).is_some() {
+                entry = rasterize_from(face, SPARSE.as_mut(), ch);
+            }
+        }
+        if entry.is_none() {
+            if let Some(face) = ICON_FONT.as_ref() {
+                if face.glyph_index(ch).is_some() {
+                    font_id = 1;
+                    entry = rasterize_from(face, ICON_SPARSE.as_mut(), ch);
                 }
             }
         }
-    };
+    }
+    let entry = entry.unwrap_or_else(GlyphBitmap::empty);
     unsafe {
         if LRU.len() >= LRU_CAP {
             LRU.remove(0);
         }
-        LRU.push((cp, entry.clone()));
+        LRU.push((font_id, cp, entry.clone()));
     }
     Some(entry)
+}
+
+/// 从指定字体光栅化一个字符:查 cmap → 稀疏补页 → 光栅化。
+/// None 表示该字体不承载或轮廓为空。
+fn rasterize_from(
+    face: &Face,
+    sparse: Option<&mut crate::font_sparse::DiskFont>,
+    ch: char,
+) -> Option<GlyphBitmap> {
+    let gi = face.glyph_index(ch)?;
+    let ready = unsafe {
+        sparse
+            .map(|df| crate::font_sparse::ensure_glyph(df, gi.0 as u32))
+            .unwrap_or(false)
+    };
+    if !ready {
+        return Some(GlyphBitmap::empty());
+    }
+    Some(match rasterize_glyph(face, gi, unsafe { LRU_PX }) {
+        Some(bmp) => bmp,
+        // cmap 命中但轮廓为空(空格/零宽/组合符):有效字形,留白。
+        None => GlyphBitmap::blank(),
+    })
 }
 
 // ------------------------------------------------------------------

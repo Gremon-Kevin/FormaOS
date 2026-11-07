@@ -90,12 +90,12 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
         io::puts(b" ");
         return;
     }
-    // 多匹配:公共前缀先补上,再列举。空格分隔(不逐行),超过
+    // 多匹配:公共前缀先补上,再以带边框菜单列举。超过
     // COMPLETION_SHOW_MAX 时截断并提供 y/n 全量显示选择。
     io::puts(b"\r\n");
     let total = names.len();
     let show = total.min(COMPLETION_SHOW_MAX);
-    print_space_separated(&names[..show]);
+    print_bordered_menu(&names[..show]);
     if total > COMPLETION_SHOW_MAX {
         io::puts(b"\r\n  ... and ");
         let mut nb = [0u8; 12];
@@ -109,7 +109,7 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
             io::puts(&ch);
             io::puts(b"\r\n");
             if ch[0] == b'y' || ch[0] == b'Y' {
-                print_space_separated(&names[show..]);
+                print_bordered_menu(&names[show..]);
             }
         }
     }
@@ -140,20 +140,28 @@ fn is_dirs_only_context(ed: &LineEditor, tok_start: usize) -> bool {
     first == b"cd" || first == b"rmdir"
 }
 
-/// 空格分隔打印命令列表(自动按 80 列换行,不逐行)。
-fn print_space_separated(names: &[Vec<u8>]) {
-    let mut col = 2usize;
-    io::puts(b"  ");
-    for name in names {
-        if col + name.len() + 2 > 80 {
-            io::puts(b"\r\n  ");
-            col = 2;
-        }
-        io::puts(name);
-        io::puts(b"  ");
-        col += name.len() + 2;
+/// 带边框补全菜单:box-drawing 单线边框,每行一项,内边距 1。
+/// 边框:┌ ┐ └ ┘ ─ │(U+250C/2510/2514/2518/2500/2502)。
+fn print_bordered_menu(names: &[Vec<u8>]) {
+    if names.is_empty() {
+        return;
     }
-    io::puts(b"\r\n");
+    let inner = names.iter().map(|n| n.len()).max().unwrap_or(0).min(76) + 2;
+    // 顶边:┌ + inner 个 ─ + ┐
+    io::puts(b"\xe2\x94\x8c");
+    for _ in 0..inner { io::puts(b"\xe2\x94\x80"); }
+    io::puts(b"\xe2\x94\x90\r\n");
+    for name in names {
+        io::puts(b"\xe2\x94\x82 ");
+        io::puts(name);
+        let pad = inner.saturating_sub(name.len() + 1);
+        for _ in 0..pad { io::puts(b" "); }
+        io::puts(b"\xe2\x94\x82\r\n");
+    }
+    // 底边:└ + inner 个 ─ + ┘
+    io::puts(b"\xe2\x94\x94");
+    for _ in 0..inner { io::puts(b"\xe2\x94\x80"); }
+    io::puts(b"\xe2\x94\x98\r\n");
 }
 
 /// $<Tab>:从全环境块里收集以 prefix 开头的变量名。

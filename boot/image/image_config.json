@@ -657,6 +657,10 @@
     {
       "host_path": "assets/fonts/NotoSansMonoCJKsc-Regular.otf",
       "target_path": "/System/fonts/NotoSansMonoCJKsc-Regular.otf"
+    },
+    {
+      "host_path": "assets/fonts/SymbolsNerdFont-Regular.ttf",
+      "target_path": "/System/fonts/SymbolsNerdFont-Regular.ttf"
     }
   ],
   "test_programs": {
