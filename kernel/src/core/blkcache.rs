@@ -1218,9 +1218,12 @@ pub fn invalidate_vol(vol: usize) {
     }
     drop(c);
     if dropped_dirty > 0 {
-        crate::idt::serial_hex_line(
-            "[blkcache] WARNING unsafe removal, dirty blocks dropped=",
-            dropped_dirty as u64,
+        crate::dmesg::log(
+            crate::dmesg::LOG_WARN,
+            &alloc::format!(
+                "[blkcache] unsafe removal, {} dirty blocks dropped",
+                dropped_dirty
+            ),
         );
     }
 }
