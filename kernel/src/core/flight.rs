@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 /// 事件槽数(每槽 3 字:seq, code, arg)。341→4096:输入链路取证需要
 /// 在同一窗口里容纳启动事件 + 数百条原始 scancode(code 30)。
-const SLOTS: usize = 4096;
+const SLOTS: usize = 16384;
 
 // 每字段原子：多核并发 trace 时不会写出撕裂/乱序记录。布局仍是
 // [seq, code, arg] 各 8 字节，宿主 pmemsave 解码器无需改动。
@@ -34,6 +34,48 @@ pub fn trace(code: u64, arg: u64) {
 /// ring 的物理地址(identity 映射,<1GiB)。
 pub fn ring_phys() -> u64 {
     core::ptr::addr_of!(FLIGHT_RING) as u64
+}
+
+/// 打包 buffer 前 8 字节为 u64（不足补 0，小端），用作块数据指纹。
+/// 用于 second-boot-corruption 取证：对比 PID 0 vs PID 1 sync 写出的块内容。
+pub fn first8(buf: &[u8]) -> u64 {
+    let mut v = 0u64;
+    let n = buf.len().min(8);
+    for i in 0..n {
+        v |= (buf[i] as u64) << (i * 8);
+    }
+    v
+}
+
+/// 读 buffer 偏移 off 起 8 字节为小端 u64（越界返 0）。
+pub fn read8(buf: &[u8], off: usize) -> u64 {
+    if off + 8 > buf.len() {
+        return 0;
+    }
+    let mut v = 0u64;
+    for i in 0..8 {
+        v |= (buf[off + i] as u64) << (i * 8);
+    }
+    v
+}
+
+/// redoxfs Header 魔数 "RedoxFS\0" 的小端 u64（signature 字段）。
+pub const HEADER_MAGIC: u64 = 0x0053_4678_6f64_6552;
+
+/// 整块 4096 字节的 64 位指纹（xor-fold + 旋转乘法混淆）。
+/// 用于对比 write 侧（首次启动准备的数据）vs read 侧（第二次启动盘上读到的）
+/// 同一块的 hash，定位 NVMe 写路径把哪个块的深层字节写坏了。
+pub fn hash64(buf: &[u8]) -> u64 {
+    let mut h = 0u64;
+    let n = buf.len() / 8;
+    for i in 0..n {
+        let mut w = 0u64;
+        for j in 0..8 {
+            w |= (buf[i * 8 + j] as u64) << (j * 8);
+        }
+        h ^= w.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(13);
+    }
+    h
 }
 
 /// 解码校验魔数。

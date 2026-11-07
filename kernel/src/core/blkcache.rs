@@ -306,19 +306,6 @@ fn diag_ring_push(block: u64, data: &[u8; BLOCK]) {
     ring[idx] = DiagEntry { block, head, valid: true };
 }
 
-/// 诊断:转储取证环(串口),供大文件首读断言的失败现场调用。
-pub fn diag_ring_dump() {
-    let ring = DIAG_RING.lock();
-    let count = DIAG_RING_IDX.load(Ordering::Relaxed) as usize;
-    let start = count.saturating_sub(64);
-    for i in start..count {
-        let e = &ring[i % 64];
-        if e.valid {
-            crate::idt::serial_hex_line("[BLKDIAG] blk=", e.block);
-            crate::idt::serial_hex_line("[BLKDIAG] head=", e.head);
-        }
-    }
-}
 
 /// 物理读(绕过缓存,分区相对块号)。vol = 存储注册表统一盘号。
 /// LBA 偏移:根卷 = 分区头;USB 盘 = MSC 分区基址(base_lba);
@@ -410,14 +397,16 @@ fn phys_write(vol: usize, block: u64, buf: &[u8]) -> bool {
     ok
 }
 
-/// 物理 I/O 失败诊断:仅前 8 次打串口,防刷屏。
-fn phys_fail_diag(write: bool, block: u64, sectors: u16) {
+/// 物理 I/O 失败诊断:仅前 8 次经 dmesg 上报(规约通道),防刷屏。
+/// 块级细节由 AHCI 命令路径自行记录,此处只发人读告警。
+fn phys_fail_diag(write: bool, _block: u64, _sectors: u16) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
     if n < 8 {
-        crate::idt::serial_line(if write { "[BLK] phys_write FAIL" } else { "[BLK] phys_read FAIL" });
-        crate::idt::serial_hex_line("[BLK] block=", block);
-        crate::idt::serial_hex_line("[BLK] sectors=", sectors as u64);
+        crate::dmesg::log(
+            crate::dmesg::LOG_ERR,
+            if write { "[BLK] phys_write FAIL" } else { "[BLK] phys_read FAIL" },
+        );
     }
 }
 

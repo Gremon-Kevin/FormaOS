@@ -294,6 +294,10 @@ impl Ctrl {
     unsafe fn submit(&mut self, admin: bool, sqe: &Sqe) -> Option<u32> {
         let regs = self.regs;
         let stride = 4usize << self.dstrd;
+        // second-boot-corruption 取证：校验完成项 cid 是否等于刚提交的 sqe.cid。
+        // submit 只查 phase+status==0，不查 cid——若 CQ 残留上一条命令的 CQE
+        //（phase 恰同、status==0），会误判本次完成、实际写还在飞行/没发。
+        let submitted_cid = ((sqe.dwords[0] >> 16) & 0xFFFF) as u16;
         let (sq, tail, cq, head, phase, qid) = if admin {
             (
                 self.asq,
@@ -336,6 +340,10 @@ impl Ctrl {
                 if status != 0 {
                     idt::serial_hex_line("[NVME] cmd status=", status as u64);
                     return None;
+                }
+                if cqe.cid != submitted_cid {
+                    idt::serial_hex_line("[NVME] cid mismatch exp=", submitted_cid as u64);
+                    idt::serial_hex_line("[NVME] cid mismatch got=", cqe.cid as u64);
                 }
                 return Some(cqe.result);
             }
@@ -514,6 +522,14 @@ impl Ctrl {
         let first = 4096 - off;
         let mut remain = bytes - first;
         va += first as u64;
+        // 只差一个页时 PRP2 必须是"第二页地址"本身,不能是 PRP List 指针。
+        // NVMe 规定:传输跨 **两个以上** 内存页(需要第三项及以后)时 PRP2
+        // 才解释为 List 指针;仅两个 PRP 项时 PRP2 直接指向末页。设备按此
+        // 实现(PRP 规约),把 List 指针当页地址会 DMA 到 list 页,使目标
+        // 块保留旧内容。对齐 8KiB 写正落在此分支(曾导致根目录树块损坏)。
+        if remain <= 4096 {
+            return Some((prp1, kernel_dma_phys(va)?));
+        }
         let list = vmm::phys_win_high(list_phys) as *mut u64;
         if list.is_null() {
             return None;

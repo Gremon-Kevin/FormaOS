@@ -591,14 +591,19 @@ pub extern "C" fn main() {
     // 历史上从无输出(测试的 closure 分支从未可能命中)。按互斥双分支恢复,
     // 不受 DYNLINKER_DEBUG 门控——这是测试契约标记,非调试遥测。
     if closure_used {
-        diagnostic::report(b"[dynlinker] launch closure: PASS\n");
+        diagnostic::report_marker(b"[dynlinker] launch closure: PASS\n");
     } else {
-        diagnostic::report(b"[dynlinker] launch closure: unavailable\n");
-        diagnostic::report(b"[dynlinker] namespace: UNTRUSTED\n");
+        diagnostic::report_marker(b"[dynlinker] launch closure: unavailable\n");
+        diagnostic::report_marker(b"[dynlinker] namespace: UNTRUSTED\n");
     }
     let mut manager = match manager_result {
         Ok(manager) => manager,
-        Err(error) => { diagnostic::report(b"dynlinker: dependency load failed: "); diagnostic::report(error.as_bytes()); diagnostic::fatal(b"\n"); }
+        Err(error) => {
+            let mut msg: Vec<u8> = b"dynlinker: dependency load failed: ".to_vec();
+            msg.extend_from_slice(error.as_bytes());
+            msg.push(b'\n');
+            diagnostic::fatal(&msg);
+        }
     };
     let loader_base = aux(7);
     if loader_base != 0 {

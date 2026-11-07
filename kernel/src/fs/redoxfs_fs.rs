@@ -475,6 +475,16 @@ pub fn read_at_by_node_id(
 
 /// Write directly by TreePtr id, bypassing path resolution entirely.
 /// Returns `None` if the id is 0 (uncached) so callers fall back to path lookup.
+/// second-boot-corruption 取证门：write_at_by_node_id 执行期间置 1，
+/// FormaDisk::write_at 据此捕获本事务 sync 写出的块（block# + 前 8 字节）。
+/// 解码飞行环对比 PID 0（boot.log，安全）vs PID 1（.bootready，破坏）的块内容，
+/// 判定破坏发生在 read 时（sync 准备出垃圾块）还是 write 时（DMA 写错）。
+pub(crate) static TRACE_WANID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// second-boot-corruption 取证：mount 期间置 1，FormaDisk::read_at 据此捕获
+/// mount 读到的块（header 副本 #、root 指针目标块前 8 字节），用来判定
+/// 第二次启动选了哪个 header 副本、root 指向的块是否被清零。
+pub(crate) static TRACE_MOUNT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 pub fn write_at_by_node_id(
     node_id: u64,
     offset: u64,
@@ -483,12 +493,18 @@ pub fn write_at_by_node_id(
     if node_id == 0 {
         return None;
     }
+    let pid = crate::sched::current_pid() as u64;
+    crate::flight::trace(50, (pid << 32) | node_id);
+    crate::flight::trace(51, data.len() as u64);
+    crate::flight::trace(52, crate::flight::first8(data));
+    TRACE_WANID.store(1, core::sync::atomic::Ordering::Relaxed);
     invalidate_file_cache_node(node_id);
     let ptr = TreePtr::<Node>::new(node_id as u32);
     let r = with_fs(|fs| {
         fs.tx(|tx| tx.write_node(ptr, offset, data, 0, 0))
             .map_err(fs_error)
     });
+    TRACE_WANID.store(0, core::sync::atomic::Ordering::Relaxed);
     Some(r)
 }
 
@@ -515,11 +531,6 @@ pub fn resolve_node_id(path: &str) -> u64 {
                 static RSLV_DIAG: AtomicU64 = AtomicU64::new(0);
                 if RSLV_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::flight::trace(39, node.id() as u64);
-                    crate::idt::serial_line("[FSDIAG] resolve unstable");
-                    crate::idt::serial_line(path);
-                    crate::idt::serial_hex_line("[FSDIAG] node1=", node.id() as u64);
-                    crate::idt::serial_hex_line("[FSDIAG] node2=", again.id() as u64);
-                    crate::blkcache::diag_ring_dump();
                 }
             }
             Ok(node.id() as u64)
@@ -604,7 +615,7 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            crate::idt::serial_line("[RedoxFS] page-cache fill failed");
+                            crate::dmesg::log(crate::dmesg::LOG_ERR, "[RedoxFS] page-cache fill failed");
                             return Err(e);
                         }
                     }
@@ -720,15 +731,17 @@ fn read_at_node_cached(node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, 
 
 pub fn mount() -> Result<(), FsError> {
     let disk = FormaDisk::new().map_err(fs_error)?;
-    crate::idt::serial_line("[MOUNT] blkcache inited");
+    TRACE_MOUNT.store(1, core::sync::atomic::Ordering::Relaxed);
     // header 扫描限定卷首(block_opt=Some(0)):卷格式化�?header ring 就写�?    // 卷块 0..32,无界扫描会越界读盘尾(每次�?5s AHCI 超时,探测未格式化�?    // 时近乎挂�?�?
     let fs = match RedoxFileSystem::open(disk, None, Some(0), true) {
         Ok(fs) => fs,
         Err(e) => {
             crate::dmesg::log(crate::dmesg::LOG_ERR, "[MOUNT] redoxfs open failed");
+            TRACE_MOUNT.store(0, core::sync::atomic::Ordering::Relaxed);
             return Err(fs_error(e));
         }
     };
+    TRACE_MOUNT.store(0, core::sync::atomic::Ordering::Relaxed);
     *REDOX.lock() = Some(fs);
     Ok(())
 }
@@ -1029,6 +1042,13 @@ impl VfsFileSystem for RedoxFs {
         offset: u64,
         data: &[u8],
     ) -> Result<(usize, u64), FsError> {
+        // second-boot-corruption 取证：标记 VFS 数据写入口（PID 1 的 .bootready
+        // / dump_boot_log 走这里；PID 0 boot.log 走 write_at_by_node_id）。
+        let pid = crate::sched::current_pid() as u64;
+        crate::flight::trace(50, (pid << 32) | 0xFFFF_FFFE);
+        crate::flight::trace(51, data.len() as u64);
+        crate::flight::trace(52, crate::flight::first8(data));
+        crate::flight::trace(53, crate::flight::first8(path.as_bytes()));
         // 世代递增挪到写落盘**之后**(见函数末尾):提前递增会让 inode
         // 缓存把旧 inode 存到新世代下(缓存命中陈旧元数据)。
         // FAT 数据卷分支
@@ -1039,7 +1059,8 @@ impl VfsFileSystem for RedoxFs {
             }
             return r.map(|n| (n, 0));
         }
-        let (written, node_id) = with_fs_at(path, |fs, rel| {
+        TRACE_WANID.store(1, core::sync::atomic::Ordering::Relaxed);
+        let r = with_fs_at(path, |fs, rel| {
             fs.tx(|tx| {
                 let node = resolve(tx, rel)?;
                 if node.data().is_dir() {
@@ -1051,7 +1072,9 @@ impl VfsFileSystem for RedoxFs {
                     .map(|n| (n, id))
             })
             .map_err(fs_error)
-        })?;
+        });
+        TRACE_WANID.store(0, core::sync::atomic::Ordering::Relaxed);
+        let (written, node_id) = r?;
         bump_fs_gen();
         // 与 `resolve_node_id` 保持一致:卷路由路径不提供 node id 快路径
         // (那边返回 0),否则 fd 会拿一个跨 FS 无意义的块号去读。

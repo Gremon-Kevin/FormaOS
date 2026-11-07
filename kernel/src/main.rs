@@ -240,7 +240,6 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     {
         // 引导关键 .kmod（ahci/virtio_blk）：forma-boot 从 ESP 读入、经
         // BootInfo v4 交接。装载 = ELF 段映射 + init（内部完成 devmgr 注册）。
-        print!("[WORKER] loading boot kmods... ");
         kmod::load_boot_modules(unsafe { &*BOOT_INFO_PTR.load(core::sync::atomic::Ordering::Acquire) });
         // AHCI 就绪后解析系统盘 GPT（mount 走 root_partition_lba）。
         if let Some(gpt) = kmod::ahci_ops().and_then(|o| o.parse_root_gpt) {
@@ -248,21 +247,18 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
         }
         // NVMe 根盘：同样在挂载前解析命名空间 0 的 GPT（真机首选后端）。
         crate::blkcache::k_nvme_parse_gpt(0);
-        println!("done");
     }
     // 根文件系统挂载：盘上 .kmod（xhci/virtio_net）的装载点在 mount 之后。
     match redoxfs_fs::mount() {
         Ok(()) => {
-            println!("[RedoxFS] Mounted OK");
             let log = vga::boot_log_take();
             let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
             if nid != 0 && !log.is_empty() {
                 redoxfs_fs::write_at_by_node_id(nid, 0, log);
             }
         }
-        Err(e) => {
-            println!("[RedoxFS] Mount warning: {:?}", e);
-            idt::serial_line("[RedoxFS] Mount failed");
+        Err(_e) => {
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[RedoxFS] mount failed");
         }
     }
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
@@ -270,20 +266,10 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     // P4:xHCI 主机控制器(硬件层 .kmod 从 /System/drivers/kernel/ 装载;
     // HID/MSC 类驱动在用户态 usbdrv 服务,经 DEV_LIST/HID_READ/MSC_XFER
     // 消费 kmod 的传输原语)。
-    print!("[WORKER] loading xhci kmod... ");
-    if kmod::load_disk_module(abi::kmod::KMOD_XHCI, "/System/drivers/kernel/xhci.kmod") {
-        println!("OK");
-    } else {
-        println!("failed");
-    }
+    kmod::load_disk_module(abi::kmod::KMOD_XHCI, "/System/drivers/kernel/xhci.kmod");
     // virtio-net（盘上 .kmod；无设备时 absent，不阻塞启动）。devmgr 注册
     // （net0/Network）在 kmod init 内部完成。
-    print!("[WORKER] virtio-net... ");
-    if kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_NET, "/System/drivers/kernel/virtio_net.kmod") {
-        println!("OK");
-    } else {
-        println!("absent");
-    }
+    kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_NET, "/System/drivers/kernel/virtio_net.kmod");
     sched::kernel_worker_return();
 }
 
@@ -292,27 +278,16 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
         info as *mut boot_info::BootInfo,
         core::sync::atomic::Ordering::Release,
     );
-    // 最早的诊断输出：直达VGA，证明 kernel_main 已被调用
-    unsafe {
-        let vga = 0xB8000 as *mut u16;
-        *vga.add(6) = 0x0700 | b'M' as u16; // col 6: 'M'
-        *vga.add(7) = 0x0700 | b'A' as u16; // col 7: 'A'
-        *vga.add(8) = 0x0700 | b'I' as u16; // col 8: 'I'
-        *vga.add(9) = 0x0700 | b'N' as u16; // col 9: 'N'
-    }
     vga::WRITER.get().clear();
     vga::WRITER
         .get()
         .set_colour(vga::Colour::LightGreen, vga::Colour::Black);
-    println!("  +-----------------------------------------+");
-    println!("  |  FormaOS  --  x86_64 bare-metal kernel  |");
-    println!("  +-----------------------------------------+");
+    println!("FormaOS booting...");
     vga::WRITER
         .get()
         .set_colour(vga::Colour::White, vga::Colour::Black);
     println!();
 
-    print!("[BOOT] GDT... ");
     gdt::init();
     percpu::init_bsp();
     enable_user_sse();
@@ -323,47 +298,29 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     vmm::enable_smep();
     vmm::enable_nxe();
     vmm::detect_smap();
-    println!("OK (ring 0/3 + TSS + per-CPU)");
 
-    print!("[BOOT] IDT... ");
     idt::init();
     idt::init_syscall();
-    println!("OK (int 0x80 + syscall/sysret)");
-    idt::serial_line("[BOOT] native handoff accepted");
 
     // ExitBootServices does not promise that the firmware page tables remain
     // suitable for kernel use. Install the kernel-owned bootstrap mappings
     // before touching BootInfo, the allocator, or any other relocated state.
     vmm::init();
     vmm::init_pat();
-    idt::serial_line("[BOOT] VMM initialized");
 
     heap::init();
-    idt::serial_line("[BOOT] heap initialized");
 
     time::init_pit();
     time::boot_start();
-    idt::serial_line("[BOOT] PIT initialized");
     // ── 驱动登记（统一设备表，devmgr 枚举数据源）─ ??
     driver::driver_set_state(driver::driver_register(b"time", driver::DeviceClass::Timer), driver::DriverState::Ready);
     driver::driver_set_state(driver::driver_register(b"console", driver::DeviceClass::Console), driver::DriverState::Ready);
     // 键盘设备不再内核静态登记:USB 全走用户态驱动 usbdrv(devmgr 服务),
     // 由它在枚举完成后向 devmgr 注册并心跳(devmgr 统一设备模型)。
-    let dt = time::DateTime::read();
-    dt.print();
+    let _dt = time::DateTime::read();
 
-    print!("[BOOT] PMM... ");
     if info.is_null() || !unsafe { (*info).is_valid() } {
-        if !info.is_null() {
-            let info = unsafe { &*info };
-            idt::serial_hex_line("[BOOT] BootInfo version=", info.version as u64);
-            idt::serial_hex_line("[BOOT] BootInfo size=", info.size as u64);
-            idt::serial_hex_line("[BOOT] BootInfo map=", info.memory_map as u64);
-            idt::serial_hex_line("[BOOT] BootInfo entries=", info.memory_map_len as u64);
-            idt::serial_hex_line("[BOOT] BootInfo kernel start=", info.kernel_phys_start);
-            idt::serial_hex_line("[BOOT] BootInfo kernel end=", info.kernel_phys_end);
-        }
-        println!("no usable boot info");
+        println!("[BOOT] no usable boot info");
         loop {
             unsafe { core::arch::asm!("hlt") }
         }
@@ -373,35 +330,30 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
         unsafe { (*info).kernel_phys_start },
         unsafe { (*info).kernel_phys_end },
     );
-    idt::serial_line("[BOOT] PMM initialized");
 
     let seed = unsafe { (*info).entropy_seed };
     let strong_entropy =
         unsafe { ((*info).loader_flags & boot_info::BOOT_INFO_ENTROPY_VALID) != 0 };
     entropy::init(seed, strong_entropy);
-    idt::serial_line("[BOOT] entropy initialized");
     pmm::enable_high_memory();
     // 全部 RAM 预映射进 sparse 高端窗口(内核 CR3 下;此后运行时任何
     // 上下文的 ensure 都是纯查询,页表页不再运行时分配——曾致内核
     // memcpy 写别名页 #PF)。必须在堆扩展/任何用户上下文映射之前。
     vmm::premap_high_map();
-    idt::serial_line("[BOOT] high map premapped");
     heap::enable_expansion();
     heap::selftest();
-    // 飞行环物理地址:内核是 PIE,符号值是镜像内偏移,物理落点每次
-    // 装载不同——打到这里供宿主测试直接 pmemsave 定位。
+    // 飞行环物理地址（identity 映射区）：供宿主 QMP pmemsave 抓取解码。
+    // second-boot-corruption 取证依赖此地址读出 write_at_by_node_id 的块写轨迹。
     idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
     driver::kbdout::init();
-    // 键盘共享帧：必须 ?PMM 就绪（含高内存）之后分配低地址帧 ?
+    // 键盘共享帧：必须在 PMM 就绪（含高内存）之后分配低地址帧。
     driver::hidmouse::init();
     driver::uartchan::init();
-    if vga::enable_framebuffer(unsafe { &*info }) {
-        idt::serial_line("[BOOT] GOP console enabled");
-    }
+    vga::enable_framebuffer(unsafe { &*info });
 
-    // ACPI 表访问在表地址高于 bootstrap identity 1 GiB 时（ ?-m 2048M??    // RSDP/DSDT 落在内存顶附近）需要经稀疏物理映射分配页表页，必须 ??
-    // PMM 就绪（含高内??region）之后再解析 ?
-print!("[BOOT] ACPI... ");
+    // ACPI 表访问在表地址高于 bootstrap identity 1 GiB 时（QEMU -m 2048M：
+    // RSDP/DSDT 落在内存顶附近）需要经稀疏物理映射分配页表页，必须在
+    // PMM 就绪（含高内存 region）之后再解析。
     let acpi_rsdp = if !info.is_null() && unsafe { (*info).is_valid() } {
         let boot_info = unsafe { &*info };
         if boot_info.loader_flags & boot_info::BOOT_INFO_ACPI_VALID != 0 {
@@ -413,20 +365,22 @@ print!("[BOOT] ACPI... ");
         None
     };
     acpi::init(acpi_rsdp);
-    idt::serial_line("[BOOT] ACPI initialized");
 
     time::calibrate_tsc();
-    // SMP: 启 ??BSP ??LAPIC，再 INIT-SIPI-SIPI 启动 ?park 所??AP 核 ??    // 必须在页表就??vmm::init)之后、进??/bin/init(下 ??enter_user 不返 ?之前 ?    // P6: ??PIT 递减计数校准 TSC（须 ?AP 启动前、单核下完成） ?
-    print!("[BOOT] SMP... ");
+    // SMP: 先启 BSP 的 LAPIC，再 INIT-SIPI-SIPI 启动 parked 所有 AP 核。
+    // 必须在页表就绪（vmm::init）之后、进入 /bin/init（下文 enter_user 不返回）
+    // 之前。P6: 用 PIT 递减计数校准 TSC（须在 AP 启动前、单核下完成）。
     apic::init_bsp();
     ioapic::init();
-    // P6-1c: IOAPIC 接 ??legacy 外设中断（键 ?串 ??直通备胎）??259 全屏蔽 ?    // 必须 ?IDT（向量已装） ?LAPIC（EOI 机制）就绪后调用??
+    // P6-1c: IOAPIC 接 legacy 外设中断（键盘/串口直通备胎）。259 全屏蔽。
+    // 必须在 IDT（向量已装）与 LAPIC（EOI 机制）就绪后调用。
     smp::start_aps();
     apic::init_bsp_timer();
     // 多核并发堆压力（BSP 侧）：AP 刚各自跑过一遍，这里再跑一遍与它们的
     // 尾部重叠，覆盖"多个核同时进货/退货"的窗口。失败即 panic。
     heap::slab_stress(3000, 0);
-    // P6: BSP 改由本 ??APIC one-shot 驱动调度（tickless）；IF 尚未打开??    // 第一 ?vector 40 会延迟到 enter_user 之后才触发 ?
+    // P6: BSP 改由本核 APIC one-shot 驱动调度（tickless）；IF 尚未打开，
+    // 第一个 vector 40 会延迟到 enter_user 之后才触发。
 
     // No scheduler state or user trap frame exists yet. Keep IRQ0 masked
     // while mounting the root filesystem.
@@ -435,58 +389,44 @@ print!("[BOOT] ACPI... ");
     }
     ipc::init();
     service_fs::init();
-    idt::serial_line("[BOOT] process init begin");
     process::init();
-    idt::serial_line("[BOOT] process init done");
     // 页表页审计：所有可达表页的 refcount 必须恰好为 1。某个表页被提前
     // 释放后又被当数据/栈用时，它仍挂在页表里——之后任何建映射的 PTE 写
     // 都会落到那块内存上（能同时解释栈被写坏与堆块被莫名写入）。
+    // 审计结果走 flight 环（规约通道），不再 serial 打印刷屏。
     {
         let (tables, bad) = vmm::audit_table_refs();
-        idt::serial_hex_line("[PTAUDIT] tables=", tables);
-        idt::serial_hex_line("[PTAUDIT] bad=", bad);
+        crate::flight::trace(44, ((bad as u64) << 32) | (tables as u64));
     }
 
     // Boot storage work runs on a real kernel-only context and stack.  It
     // cannot return through the user iret path; the trampoline switches back
     // to this bootstrap context after mounting the root filesystem.
-    idt::serial_line("[BOOT] AHCI worker begin");
     if sched::run_kernel_worker(ahci_boot_worker).is_err() {
-        idt::serial_line("[BOOT] AHCI worker failed");
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[BOOT] AHCI worker failed");
     }
-    idt::serial_line("[BOOT] AHCI worker done");
 
     // virtio-gpu 装载与初始化在根文件系统挂载之后：.kmod 从盘上读入，
     // 其 MMIO 映射与 DMA 缓冲不得打扰存储路径。
-    {
-        print!("[BOOT] virtio-gpu... ");
-        if kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_GPU, "/System/drivers/kernel/virtio_gpu.kmod") {
-            println!("OK");
-            idt::serial_line("[BOOT] virtio-gpu ready");
-        } else {
-            println!("not found");
-            idt::serial_line("[BOOT] virtio-gpu not found");
-        }
-    }
+    kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_GPU, "/System/drivers/kernel/virtio_gpu.kmod");
 
     // Keep IRQ delivery masked while PID 0 is still the active bootstrap
     // context.  `enter_user` installs IF in init's iret frame, so timer and
     // keyboard IRQs first arrive with a real process/kernel stack selected.
-    idt::serial_line("[BOOT] IRQs deferred until init iret");
 
     // P6: AHCI worker 期间 BSP one-shot 可能已耗尽（中断在 IF=0 下被丢），
     // init iret（IF=1）前重新 arm，确保首个 timer 中断落在用户态并持续重臂。
     crate::apic::arm_ap_timer(crate::apic::idle_count());
-    idt::serial_line("[BOOT] BSP timer re-armed");
 
     // Launch /System/bin/init as the first Ring-3 user process.
     // The kernel (PID 0 / idle) remains in Ring 0.
     // /System/bin/init is loaded via elf::load and jumped to via sched::enter_user.
     // All further process creation happens through fork()+exec() syscalls.
-    idt::serial_line("[BOOT] checking init");
-    if crate::fs_driver::FsBackend::for_path("/System/bin/init").exists("/System/bin/init") {
-        println!("[BOOT] Launching /System/bin/init (Ring 3)...");
-        idt::serial_line("[BOOT] loading init ELF");
+    // second-boot-corruption 取证：捕获 exists() 遍历树时的读（root 节点等）。
+    crate::redoxfs_fs::TRACE_MOUNT.store(1, core::sync::atomic::Ordering::Relaxed);
+    let init_exists = crate::fs_driver::FsBackend::for_path("/System/bin/init").exists("/System/bin/init");
+    crate::redoxfs_fs::TRACE_MOUNT.store(0, core::sync::atomic::Ordering::Relaxed);
+    if init_exists {
         match elf::load("/System/bin/init") {
             Ok(loaded) => {
                 // Match sys_exec: provide the System-V AT_RANDOM payload on
@@ -525,7 +465,6 @@ print!("[BOOT] ACPI... ");
                 // The bootstrap path must use the same System-V stack ABI as
                 // sys_exec. Dynamic programs enter dynlinker first, whose
                 // libos startup locates envp and then the auxiliary vector.
-                idt::serial_line("[BOOT] init ELF loaded");
                 const AT_NULL: u64 = 0;
                 const AT_PHDR: u64 = 3;
                 const AT_PHENT: u64 = 4;
@@ -568,16 +507,9 @@ print!("[BOOT] ACPI... ");
                 init_sp -= 8;
                 vmm::write_user(&loaded.pd, init_sp, &1u64.to_le_bytes());
 
-                // Enter Ring 3 — never returns
-                // PIT tick 靠 IRQ0 累加,而本函数之前整个内核期 IF=0
-                // ("IRQs deferred until init iret")——tick 恒为 0,曾打出
-                // "80ms from PIT init to enter_user" 假基线(init 侧
-                // CLOCK_MONOTONIC 实测 ~12s)。改用 TSC 单调域。
-                let boot_ms = time::ns_since_boot_start() / 1_000_000;
-                println!(
-                    "[BOOT] timing: {}ms (TSC monotonic) from boot start to enter_user",
-                    boot_ms,
-                );
+                // Enter Ring 3 — never returns.
+                // 启动耗时归因走 TSC 单调域（PIT tick 在 IF=0 期恒为 0，不可用），
+                // 不在此打印；需要时从 boot.log / kstat 读取。
                 sched::enter_user(loaded.entry, init_sp, kern_stack_top, &loaded.pd, pid, 0);
             }
             Err(e) => {

@@ -1294,7 +1294,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
             // Keep the established segment mapper until cached replacement can
             // safely split pre-existing huge PDEs.
             if let Err(error) = map_unmapped_range(&pd, page_start, page_end) {
-                crate::idt::serial_line("[ELF] program segment map failed");
+                crate::dmesg::log(crate::dmesg::LOG_ERR, "[ELF] program segment map failed");
                 vmm::free_user_pd(&pd);
                 return Err(error);
             }
@@ -1320,7 +1320,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
                         share_candidates.push(page);
                     }
                     if let Err(error) = map_unmapped_range(&pd, page, page + PAGE_SIZE as u64) {
-                        crate::idt::serial_line("[ELF] program segment map failed");
+                        crate::dmesg::log(crate::dmesg::LOG_ERR, "[ELF] program segment map failed");
                         vmm::free_user_pd(&pd);
                         return Err(error);
                     }

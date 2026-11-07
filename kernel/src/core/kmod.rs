@@ -575,8 +575,6 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
     if e_entry < slot_base || e_entry >= slot_base + KMOD_SLOT_SIZE {
         // 防呆：入口必须落在该族槽位区间内（构建产物与 slot 表漂移）。
         // 入口符号不必恰在槽位基址——链接器把 kmod_main 放在镜像头部之后。
-        crate::idt::serial_hex_line("[KMOD] entry outside slot, kind=", kind as u64);
-        crate::idt::serial_hex_line("[KMOD] entry=", e_entry);
         return Err("kmod entry outside slot");
     }
     if e_phnum == 0 || e_phnum > PHDR_MAX {
@@ -667,7 +665,6 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
         }
     }
     EXPORTS[kind as usize].store(exports_ptr as *mut KmodExports, Ordering::Release);
-    crate::idt::serial_hex_line("[KMOD] loaded kind=", kind as u64);
     Ok(exports)
 }
 
@@ -680,7 +677,6 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
 /// 块设备访问之前调用。
 pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
     if info.kmods.is_null() {
-        crate::idt::serial_line("[KMOD] no boot modules handed off");
         return;
     }
     for i in 0..info.kmods_len.min(KMOD_BOOT_MAX) {
@@ -693,7 +689,7 @@ pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
         // phys_win 只保证单页，越界页直接 #PF（实测 CR2=镜像第二页）。
         // 先 map_physical_range 全程铺页（vga.rs 帧缓冲同款），再取裸指针。
         if !crate::vmm::map_physical_range(region.phys, region.len as usize) {
-            crate::idt::serial_line("[KMOD] boot module phys range overflow");
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "[KMOD] boot module phys range overflow");
             continue;
         }
         let image = unsafe {
@@ -702,8 +698,10 @@ pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
         match load_elf(slot, image) {
             Ok(_) => {}
             Err(e) => {
-                crate::idt::serial_line("[KMOD] boot module load failed:");
-                crate::idt::serial_line(e);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_WARN,
+                    &alloc::format!("[KMOD] boot module load failed: {}", e),
+                );
             }
         }
     }
@@ -714,7 +712,8 @@ pub fn load_disk_module(kind: u32, path: &str) -> bool {
     let stat = match crate::fs_driver::FsBackend::for_path(path).stat(path) {
         Ok(s) => s,
         Err(_) => {
-            crate::idt::serial_line("[KMOD] module missing on disk");
+            // 缺盘上模块对可选驱动（virtio_net/virtio_gpu）是正常态；
+            // 是否致命由调用方按设备有无判断，此处不报。
             return false;
         }
     };
@@ -740,8 +739,10 @@ pub fn load_disk_module(kind: u32, path: &str) -> bool {
     match load_elf(kind, &buf) {
         Ok(_) => true,
         Err(e) => {
-            crate::idt::serial_line("[KMOD] disk module load failed:");
-            crate::idt::serial_line(e);
+            crate::dmesg::log(
+                crate::dmesg::LOG_WARN,
+                &alloc::format!("[KMOD] disk module load failed: {}", e),
+            );
             false
         }
     }

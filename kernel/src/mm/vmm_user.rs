@@ -104,21 +104,18 @@ unsafe fn ensure_table(table_phys: u64, index: usize, parent_level: u32) -> Opti
 
 pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> bool {
     if !pd.is_valid() {
-        crate::idt::serial_line("[VMM] user map invalid page directory");
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[VMM] user map invalid page directory");
         return false;
     }
     if num_pages == 0 {
-        crate::idt::serial_line("[VMM] user map zero pages");
         return false;
     }
     if virt_base % PAGE_SIZE as u64 != 0 {
-        crate::idt::serial_line("[VMM] user map unaligned base");
         return false;
     }
     let span = match (num_pages as u64).checked_mul(PAGE_SIZE as u64) {
         Some(v) => v,
         None => {
-            crate::idt::serial_line("[VMM] user map span overflow");
             return false;
         }
     };
@@ -314,7 +311,7 @@ pub fn lazy_alloc_user_page(
     } else {
         let fresh = match alloc_kind(FrameKind::Zeroed) {
             Some(f) => f,
-            None => { crate::idt::serial_line("[LA] fail anon"); return false; }
+            None => { crate::dmesg::log(crate::dmesg::LOG_ERR, "[VMM] lazy anon alloc failed"); return false; }
         };
         crate::pmm::inc_refcount(fresh);
         fresh

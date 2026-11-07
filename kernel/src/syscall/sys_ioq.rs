@@ -76,7 +76,6 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
         let base = ops_ptr + (i * IOQ_OP_SIZE) as u64;
         let mut raw = [0u8; IOQ_OP_SIZE];
         if copy_from_user(base, &mut raw).is_err() {
-            crate::idt::serial_hex_line("[S] ioq parse fail i=", i as u64);
             fail_mask |= 1 << i;
             continue;
         }
@@ -90,7 +89,6 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
         let port_id = match entry.object {
             CapObject::PortRecv(id) | CapObject::PortSend(id) => id,
             _ => {
-                crate::idt::serial_hex_line("[S] ioq cap fail i=", i as u64);
                 fail_mask |= 1 << i;
                 continue;
             }
@@ -145,7 +143,6 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
                 }
             }
             _ => {
-                crate::idt::serial_hex_line("[S] ioq unknown kind i=", i as u64);
                 false
             }
         };

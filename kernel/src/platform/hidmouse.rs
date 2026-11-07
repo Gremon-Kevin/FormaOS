@@ -72,7 +72,7 @@ pub fn latest() -> Option<(u16, u16, u8)> {
 /// boot 时创建 "usbmouse" 共享环并在 devmgr 设备表登记。
 pub fn init() {
     let Some(frame) = crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(0x4000_0000)) else {
-        crate::idt::serial_line("[usbmouse] no low frame");
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[usbmouse] no low frame");
         return;
     };
     crate::pmm::inc_refcount(frame);
@@ -95,5 +95,4 @@ pub fn init() {
     }
     MOS_FRAME.store(frame, Ordering::Release);
     crate::driver::driver_register(b"usbmouse", crate::driver::DeviceClass::Mouse);
-    crate::idt::serial_line("[usbmouse] kernel pointing device ready");
 }

@@ -188,12 +188,10 @@ pub fn mount(disk: usize) -> Result<(), crate::filesystem::FsError> {
         return Err(FsError::InvalidArg);
     }
     let mount = alloc::format!("/Volumes/{}", name);
-    crate::idt::serial_line("[mount] ensuring dirs");
     if ensure_root_dir(VOLUMES_MOUNT).is_err() || ensure_root_dir(&mount).is_err() {
         close_volume(kind, disk);
         return Err(FsError::Io);
     }
-    crate::idt::serial_line("[mount] dirs ensured");
     let mut volumes = VOLUMES.lock();
     if let Some(idx) = volumes.iter().position(|e| e.disk == disk) {
         if volumes[idx].kind == VolumeKind::Pending {

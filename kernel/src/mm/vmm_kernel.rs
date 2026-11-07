@@ -1,7 +1,6 @@
 //! Kernel-owned page-table construction and CR3 switching.
 
 use super::*;
-use crate::println;
 
 pub fn init() {
     unsafe {
@@ -97,7 +96,6 @@ pub(super) fn ensure_phys_mapping(phys: u64) {
     let _guard = PREMAP_LOCK.lock();
     unsafe {
         if PHYS_MAP_BASE.checked_add(phys).is_none() {
-            crate::idt::serial_hex_line("[VMM] ensure_phys_mapping overflow phys=", phys);
             panic!("physical map overflow phys={:#x}", phys);
         }
         let virt = PHYS_MAP_BASE + phys;
@@ -271,7 +269,6 @@ pub fn map_phys_pages(phys: u64, len: usize, flags: u64) -> *mut u8 {
         let mut page = start;
         while page < end {
             if PHYS_MAP_BASE.checked_add(page).is_none() {
-                crate::idt::serial_hex_line("[VMM] map_phys_pages overflow page=", page);
                 panic!("physical map overflow page={:#x}", page);
             }
             let virt = PHYS_MAP_BASE + page;

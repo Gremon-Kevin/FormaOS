@@ -200,7 +200,7 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
                             }
                         } else {
                             unsafe { SLOTS[slot as usize] = EMPTY_SLOT; }
-                                crate::idt::serial_line("[SW] alloc_kind FAILED");
+                                crate::dmesg::log(crate::dmesg::LOG_ERR, "[swap] swap-out alloc_kind failed");
                             // 释放换出槽。
                         }
                     }
@@ -274,7 +274,7 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
 /// 换出扫描入口。
     let slot = ((pte >> 12) & 0xFFFF_FFFF) as u32;
     if slot == 0 {
-        crate::idt::serial_line("[swap] swap-in: bad slot 0");
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "[swap] swap-in: bad slot 0");
         return false;
     }
     // 槽位在解压期间必须稳定(见 SWAP_LOCK 的注释)。
@@ -282,14 +282,14 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
     let frame = match pmm::alloc_kind(pmm::FrameKind::Any) {
         Some(f) => f,
         None => {
-            crate::idt::serial_line("[swap] swap-in: alloc failed");
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[swap] swap-in: alloc failed");
             return false;
         }
     };
     let ok = unsafe {
         let i = slot as usize;
         if i >= SLOT_COUNT || !SLOTS[i].in_use {
-            crate::idt::serial_line("[swap] swap-in: bad slot idx");
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "[swap] swap-in: bad slot idx");
             pmm::free_frame(frame);
             return false;
         }
@@ -309,7 +309,7 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
         }
     };
     if !ok {
-        crate::idt::serial_line("[swap] swap-in: decompress failed");
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[swap] swap-in: decompress failed");
         pmm::free_frame(frame);
         return false;
     }

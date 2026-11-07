@@ -174,7 +174,6 @@ pub fn init() {
     });
     // Set up stdin/stdout/stderr for kernel process slot 0
     crate::syscall::init_stdio(0).expect("initialize kernel stdio");
-    println!("[PROC] Process table initialised (dynamic slots)");
 }
 
 /// Spawn a new process entry.  Returns PID.

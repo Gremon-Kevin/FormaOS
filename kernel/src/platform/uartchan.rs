@@ -29,7 +29,7 @@ pub fn init() {
     let frame = match frame {
         Some(f) => f,
         None => {
-            crate::idt::serial_line("[uartchan] no low frame");
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[uartchan] no low frame");
             return;
         }
     };

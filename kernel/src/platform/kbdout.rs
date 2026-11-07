@@ -162,7 +162,7 @@ pub fn feed_utf8(data: &[u8]) {
 /// boot 时创建 "kbdout" 共享环(tty 按名 lookup+attach,与旧协议一致)。
 pub fn init() {
     let Some(frame) = crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(0x4000_0000)) else {
-        crate::idt::serial_line("[kbdout] no low frame");
+        crate::dmesg::log(crate::dmesg::LOG_ERR, "[kbdout] no low frame");
         return;
     };
     crate::pmm::inc_refcount(frame);
@@ -186,7 +186,6 @@ pub fn init() {
         *(ptr.add(8) as *mut u32) = KBD_BUF_SIZE as u32;
     }
     KBD_FRAME.store(frame, Ordering::Release);
-    crate::idt::serial_line("[kbdout] kernel keyboard device ready");
 }
 // PS/2 已删除:8042 tick 兜底轮询(tick_drain)随 IRQ1 路径一并移除,
 // usb-kbd(xHCI HID)经 feed() 是唯一键盘通路。

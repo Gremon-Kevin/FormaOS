@@ -32,11 +32,14 @@ fn main() {
     // 跨会话历史:/State/.sh_history
     history::hist_load();
 
-    io::puts(b"\n");
-    io::puts(b"  +------------------------------------------+\n");
-    io::puts(b"  |  FormaOS shell  v0.20                    |\n");
-    io::puts(b"  |  type 'help' for available commands       |\n");
-    io::puts(b"  +------------------------------------------+\n\n");
+    // 启动横幅：版本 + 当前登录用户 + help 提示（单行块，无框）。
+    let mut name = [0u8; 32];
+    let nlen = utils::current_user_name(&mut name);
+    let banner = format!(
+        "\nFormaOS shell v0.20\nLogged in as {}\nType 'help' for available commands.\n\n",
+        std::str::from_utf8(&name[..nlen]).unwrap_or("?"),
+    );
+    io::puts(banner.as_bytes());
 
     loop {
         // 非阻塞回收已完成/停止的后台作业
@@ -73,20 +76,6 @@ fn main() {
                 io::puts(b"[sh] stdin lost after: ");
                 io::puts(&expanded[..elen.min(60)]);
                 io::puts(b"\n");
-            }
-            // 取证：下一个空闲 fd 号（只前 8 次，避免污染串口）。
-            // 已用它排除"shell fd 泄漏"：管道命令连打时 nextfd 恒定。
-            static FD_N: AtomicU32 = AtomicU32::new(0);
-            if FD_N.fetch_add(1, Ordering::Relaxed) < 8 {
-                let nfd = unsafe {
-                    libc::open(b"/State/.fdprobe\0".as_ptr() as *const libc::c_char,
-                               libc::O_WRONLY | libc::O_CREAT, 0o644)
-                };
-                if nfd >= 0 {
-                    let txt = format!("[sh] nextfd={}\n", nfd);
-                    io::puts(txt.as_bytes());
-                    unsafe { libc::close(nfd) };
-                }
             }
         }
     }

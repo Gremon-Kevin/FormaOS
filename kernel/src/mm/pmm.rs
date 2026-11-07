@@ -9,7 +9,6 @@
 // before frames become available to the rest of the kernel.
 
 use crate::boot_info::{BootInfo, BootMemoryRegion, MEMORY_USABLE};
-use crate::println;
 use crate::sync::SpinLock;
 use alloc::alloc::alloc;
 use alloc::vec::Vec;
@@ -834,15 +833,8 @@ pub fn init(info: &BootInfo) {
         }
     }
     reserve_bootstrap_ranges(&mut state, info);
-    let total = state.stats.0 * PAGE_SIZE / 1024;
-    let free = state.stats.1 * PAGE_SIZE / 1024;
-    let frames = state.stats.1;
     drop(state);
     publish_lockfree_snapshot();
-    println!(
-        "[PMM] {} KiB early, {} KiB free ({} frames)",
-        total, free, frames
-    );
 }
 
 /// Add all usable memory above the bootstrap identity map after the sparse
@@ -871,12 +863,6 @@ pub fn enable_high_memory() {
         install_region(&mut state, active);
     }
     let state = PMM.lock();
-    println!(
-        "[PMM] {} KiB total, {} KiB free ({} regions)",
-        state.stats.0 * PAGE_SIZE / 1024,
-        state.stats.1 * PAGE_SIZE / 1024,
-        state.regions.len(),
-    );
     drop(state);
     publish_lockfree_snapshot();
 }

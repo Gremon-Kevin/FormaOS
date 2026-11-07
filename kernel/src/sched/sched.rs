@@ -569,108 +569,6 @@ static WATCHDOG_LAST_TICK: core::sync::atomic::AtomicU64 =
 static WATCHDOG_STRIKES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-/// 一次性诊断（2026-10-28）：启动后 5s 把调度器状态每个线程打一行。
-///
-/// 「卡在 sysmgr 启动」有两种完全不同的现场，日志里的表现形式一样：
-///   * 线程 Runnable 但没有核在跑它 —— 调度器丢线程（入队/认领 bug）；
-///   * 线程 Blocked 在等一个不会来的唤醒 —— 唤醒路径 bug。
-/// 记下 pid/tid/状态/last_cpu/kstack_rsp 与各核队列长度即可区分。
-/// 用 try_with_table：定时器 IRQ 里不阻塞等表锁。
-pub fn dump_sched_once(now: u64) {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STAGE: AtomicU8 = AtomicU8::new(0);
-    // 三次快照：1s / 3s / 6s。故障点约在 1.8–2.2s，3s 那次才看得到卡住后的状态。
-    const MARKS: [u64; 3] = [100, 300, 600];
-    let stage = STAGE.load(Ordering::Relaxed) as usize;
-    if stage >= MARKS.len() || now < MARKS[stage] {
-        return;
-    }
-    // 锁内只做**拷贝**：不打印、不取 runqueue 锁、不分配。
-    //
-    // 这段原来是在 `try_with_table(|procs| { … serial_hex_line … })` 里直接
-    // 打印整张表 —— 等于在 timer IRQ 里、握着最热的 PROCS、逐行写串口，
-    // 还要顺带取每核 runqueue 锁。现场（0005 §12.11.8/§12.11.10）`no-prompt`
-    // 失败恰好停在 `[SCHED] thr …` 这一行，之后再无输出、另一核卡在
-    // `PROCS::lock` —— 与"锁被 IRQ 里的慢 I/O 长期占住"完全吻合。
-    const MAXP: usize = 12;
-    const MAXT: usize = 4;
-    // 每进程：(pid | state<<32, [(thr_v1, thr_v2); MAXT])
-    let mut snap: [(u64, [(u64, u64); MAXT]); MAXP] = [(0, [(0, 0); MAXT]); MAXP];
-    let mut nthr = [0u8; MAXP];
-    let mut nproc = 0usize;
-    let dumped = process::try_with_table(|procs| {
-        for p in procs.iter() {
-            if matches!(p.state, ProcState::Free) || nproc >= MAXP {
-                continue;
-            }
-            snap[nproc].0 = (p.pid as u64) | ((p.state as u64) << 32);
-            let mut k = 0usize;
-            for t in p.threads.iter() {
-                if matches!(t.state, ThreadState::Free) || k >= MAXT {
-                    continue;
-                }
-                // tid | state<<32 | last_cpu<<40 | has_kstack<<48
-                let v1 = (t.tid as u64)
-                    | ((t.state as u64) << 32)
-                    | ((t.last_cpu as u64) << 40)
-                    | (((t.kstack_rsp != 0) as u64) << 48);
-                // pid | tid | kernel_stack_phys>>12 —— 两个线程同一 phys 即共栈。
-                let v2 = ((p.pid as u64) << 56)
-                    | ((t.tid as u64) << 48)
-                    | ((t.kernel_stack_phys >> 12) & 0xFFFF_FFFF);
-                snap[nproc].1[k] = (v1, v2);
-                k += 1;
-            }
-            nthr[nproc] = k as u8;
-            nproc += 1;
-        }
-        true
-    });
-    // 锁外打印：与"另一核等 PROCS"彻底解耦。
-    if dumped.is_some() {
-        crate::idt::serial_hex_line("[SCHED] snapshot ticks=", now);
-        // 登录链路诊断：pty 进/出的字节数与写失败次数。失败启动时看这两个数：
-        //   in==0            → 按键根本没进 pty（tty 服务/驱动侧）
-        //   in>0 且 out==0   → 进了但没人读（login 侧/唤醒丢失）
-        crate::idt::serial_hex_line(
-            "[PTY] bytes in|out=",
-            ((crate::pty::PTY_BYTES_IN.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF)
-                << 32)
-                | (crate::pty::PTY_BYTES_OUT.load(core::sync::atomic::Ordering::Relaxed)
-                    & 0xFFFF_FFFF),
-        );
-        crate::idt::serial_hex_line(
-            "[PTY] write_fails=",
-            crate::pty::PTY_WRITE_FAILS.load(core::sync::atomic::Ordering::Relaxed),
-        );
-        for cpu in 0..(RUNQ_CPUS as u32).min(8) {
-            // IRQ 上下文：拿不到 runqueue 锁就跳过，绝不自旋（见 try_with_rq）。
-            match try_with_rq(cpu, |q| q.count) {
-                Some(n) => crate::idt::serial_hex_line(
-                    "[SCHED] rq cpu|count=",
-                    ((cpu as u64) << 32) | n as u64,
-                ),
-                None => crate::idt::serial_hex_line(
-                    "[SCHED] rq busy cpu=",
-                    cpu as u64,
-                ),
-            }
-        }
-        for i in 0..nproc {
-            crate::idt::serial_hex_line("[SCHED] proc pid|state=", snap[i].0);
-            for k in 0..nthr[i] as usize {
-                crate::idt::serial_hex_line("[SCHED] thr tid|st|cpu|ksp=", snap[i].1[k].0);
-                crate::idt::serial_hex_line("[SCHED] thr pid|tid|kphys=", snap[i].1[k].1);
-            }
-        }
-        // 完成标记：串口停在这一行之前 = 卡在打印；之后 = 卡在 tick 的后续。
-        crate::idt::serial_hex_line("[SCHED] snapshot done stage=", stage as u64);
-    }
-    if dumped.is_some() {
-        STAGE.store((stage + 1) as u8, Ordering::Relaxed);
-    }
-}
-
 fn watchdog_tick(now: u64) {
     use core::sync::atomic::Ordering;
     let last = WATCHDOG_LAST_TICK.swap(now, Ordering::Relaxed);
@@ -757,49 +655,6 @@ fn tick_current_thread_bookkeeping(now: u64) {
     }
 }
 
-/// 每 3 s 打一行输入链路计数（按键在 ~13 s 后才发生，快照的 1/3/6 s 采样
-/// 看不到）。失败启动时看这几个数停在哪一段：内核扫描码/解出字节/
-/// INPUT_INJECT/pty 进/pty 出。
-fn diag_input_tick() {
-    use core::sync::atomic::Ordering;
-    static T: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let n = T.fetch_add(1, Ordering::Relaxed) + 1;
-    if n % 300 != 0 {
-        return;
-    }
-    crate::idt::serial_hex_line(
-        "[IN] scan|byte=",
-        ((crate::driver::kbdout::FEED_SCANCODES.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
-            | (crate::driver::kbdout::FEED_BYTES.load(Ordering::Relaxed) & 0xFFFF_FFFF),
-    );
-    crate::idt::serial_hex_line(
-        "[IN] inject=",
-        crate::syscall::sys_udrv::INJECT_COUNT.load(Ordering::Relaxed),
-    );
-    crate::idt::serial_hex_line(
-        "[IN] pty in|out=",
-        ((crate::pty::PTY_BYTES_IN.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
-            | (crate::pty::PTY_BYTES_OUT.load(Ordering::Relaxed) & 0xFFFF_FFFF),
-    );
-    crate::idt::serial_hex_line(
-        "[IN] enosys|last=",
-        ((crate::syscall::ENOSYS_COUNT.load(Ordering::Relaxed) & 0xFFFF_FFFF) << 32)
-            | (crate::syscall::ENOSYS_LAST.load(Ordering::Relaxed) & 0xFFFF_FFFF),
-    );
-    // 统一中枢：输入链路第 4 段（tty 是否消费）。环的所有者 kbdout 提供
-    // 只读游标快照，避免 tty 再开一条平行上报通道（AGENTS.md 单一职责）。
-    {
-        let (head, tail) = crate::driver::kbdout::positions();
-        crate::diag::record(
-            crate::diag::Domain::Input,
-            4,
-            head as u64,
-            tail as u64,
-            0,
-        );
-    }
-}
-
 /// Per-CPU heartbeat: tick counter at the last timer tick (detects a CPU that
 /// stopped taking timer interrupts entirely).
 pub static LAST_TICK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
@@ -825,7 +680,6 @@ pub fn tick() {
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
-    diag_input_tick();
     crate::prof::tick(); // 临时:syscall/PF top 榜
     crate::prof::tick_begin(); // 临时:tick 分段计时
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
@@ -841,7 +695,6 @@ pub fn tick() {
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
     tick_current_thread_bookkeeping(now);
     watchdog_tick(now);
-    dump_sched_once(now);
     // 兜底重调度：BSP 用 PIT 驱动，若某次跨核唤醒 IPI 未达/被吞，队列
     // 中已就绪线程也必须每 tick 可见（hlt 空闲核靠 pick_next 切入）。
     // S1: SCHED_FIFO hold: do not yield on tick unless a higher band is ready.
@@ -1388,13 +1241,9 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 static N: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                    crate::idt::serial_hex_line(
-                        "[SCHED] double-run refused pid|tid=",
-                        ((to_pid as u64) << 32) | to_tid as u64,
-                    );
-                    crate::idt::serial_hex_line(
-                        "[SCHED] owner|cpu=",
-                        ((owner as u64) << 32) | (me as u64 - 1),
+                    crate::dmesg::log(
+                        crate::dmesg::LOG_ERR,
+                        "[SCHED] double-run refused (thread already running on another cpu)",
                     );
                 }
                 t.state = ThreadState::Runnable;

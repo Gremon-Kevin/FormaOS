@@ -13,11 +13,25 @@ pub(crate) fn fatal(message: &[u8]) -> ! {
     os::exit(127)
 }
 
+/// 测试契约标记（closure.js / relro.js 的 VGA 断言依赖）。**不受
+/// DYNLINKER_DEBUG 门控**——这是契约输出，非调试遥测。
+pub(crate) fn report_marker(message: &[u8]) {
+    let _ = os::write(2, message);
+}
+
+/// 调试遥测：仅在 DYNLINKER_DEBUG=true 时输出。正常装载/解析路径零输出；
+/// 失败由返回值传递，致命错误走 fatal（无条件）。
 pub(crate) fn report(message: &[u8]) {
+    if !debug_enabled() {
+        return;
+    }
     let _ = os::write(2, message);
 }
 
 pub(crate) fn report_u64(label: &[u8], value: u64) {
+    if !debug_enabled() {
+        return;
+    }
     let _ = os::write(2, label);
     let mut digits = [0u8; 16];
     let mut number = value;
@@ -36,6 +50,9 @@ pub(crate) fn report_u64(label: &[u8], value: u64) {
 
 /// Report `[T ms]` monotonic-millis timestamp followed by a label.
 pub(crate) fn report_ts(label: &[u8]) {
+    if !debug_enabled() {
+        return;
+    }
     let mut ts = os::Timespec::default();
     let _ = os::clock_gettime(1, &mut ts); // CLOCK_MONOTONIC
     let ms = ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000;
@@ -60,6 +77,9 @@ pub(crate) fn report_ts(label: &[u8]) {
     let _ = os::write(2, b"\n");
 }
 pub(crate) fn report_hex(label: &[u8], value: u64) {
+    if !debug_enabled() {
+        return;
+    }
     let _ = os::write(2, label);
     let mut digits = [0u8; 16];
     let mut number = value;

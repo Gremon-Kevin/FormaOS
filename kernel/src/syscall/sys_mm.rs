@@ -77,7 +77,7 @@ pub(super) fn find_non_stack_range(proc: &process::Process, pages: usize) -> Opt
     let seed = match crate::entropy::next_u64() {
         Some(s) => s,
         None => {
-            crate::idt::serial_line("[MMAP] fail: entropy unavailable");
+            crate::dmesg::log(crate::dmesg::LOG_ERR, "[MMAP] fail: entropy unavailable");
             return None;
         }
     };
@@ -512,8 +512,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             match find_non_stack_range(proc, pages) {
                 Some(b) => b,
                 None => {
-                    crate::idt::serial_hex_line("[MMAP] fail: no-hole pages=", pages as u64);
-                    crate::idt::serial_hex_line("[MMAP] fail: vmas=", proc.vmas.len() as u64);
+                    crate::dmesg::log(crate::dmesg::LOG_WARN, "[MMAP] fail: no address-space hole (ENOMEM)");
                     return ENOMEM as i64;
                 }
             }
@@ -796,7 +795,7 @@ pub(super) fn sys_rtld_map_library_page(path_ptr: u64, target: u64, file_offset:
         map_log_record(b'r', target, 1, if executable { 5 } else { 1 });
         0
     } else {
-        crate::idt::serial_hex_line("[ELF] shared-page mapping fallback target=", target);
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "[ELF] shared-page mapping fallback failed");
         EINVAL
     }
 }
@@ -853,7 +852,7 @@ pub(super) fn sys_rtld_map_shared_image_page(
         map_log_record(b'r', target, 1, if executable { 5 } else { 1 });
         0
     } else {
-        crate::idt::serial_hex_line("[ELF] packed-page mapping fallback target=", target);
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "[ELF] packed-page mapping fallback failed");
         EINVAL
     }
 }

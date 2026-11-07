@@ -413,16 +413,12 @@ static ALLOCATOR: LockedHeap = LockedHeap(SpinLock::new(KernHeap::uninit()));
 /// Must be called once from kernel_main before any heap use.
 pub fn init() {
     ALLOCATOR.init();
-    crate::println!("[HEAP] Bootstrap heap ready (2 MiB @ {:p})", unsafe {
-        (*HEAP_MEM.0.get()).0.as_ptr()
-    });
 }
 
 /// PMM is now initialized, so allocations beyond the bootstrap BSS can use
 /// page-backed extents. This transition is one-way and happens before SMP.
 pub fn enable_expansion() {
     EXPANSION_ENABLED.store(true, Ordering::Release);
-    crate::println!("[HEAP] Page-backed expansion enabled");
 }
 
 /// 启动自检:覆盖空闲链复用、bump 与页后备扩展三条路径,以及
@@ -454,7 +450,6 @@ pub fn selftest() {
             }
         }
     }
-    crate::println!("[HEAP] selftest ok (align 8..4096, expansion free)");
 }
 
 unsafe impl GlobalAlloc for LockedHeap {
@@ -593,7 +588,7 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
         };
         let p = unsafe { alloc::alloc::alloc(layout) };
         if p.is_null() {
-            crate::idt::serial_line("[HEAP] stress: allocator returned null");
+            crate::dmesg::log(crate::dmesg::LOG_WARN, "[HEAP] stress: allocator returned null");
             return;
         }
         let tag = ((state >> 41) as u8) | 1;
@@ -623,26 +618,8 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
             alloc::alloc::dealloc(ptrs[i], l);
         }
     }
-    crate::idt::serial_hex_line(
-        "[HEAP] stress cpu|rounds=",
-        ((cpu as u64) << 32) | rounds as u64,
-    );
-    crate::idt::serial_hex_line("[HEAP] stress mismatches=", bad as u64);
-    // 命中率快照（每尺寸类一行；size 在高 32 位，计数在低 32 位）。
-    // 只由 BSP 打一次：统计本身是全核汇总。
-    if cpu == 0 {
-        let st = slab_stats();
-        for c in 0..SLAB_CLASSES {
-            crate::idt::serial_hex_line(
-                "[HEAP] slab hits size|hits=",
-                ((slab_class_size(c) as u64) << 32) | (st[c].0 & 0xFFFF_FFFF),
-            );
-            crate::idt::serial_hex_line(
-                "[HEAP] slab miss size|miss=",
-                ((slab_class_size(c) as u64) << 32) | (st[c].1 & 0xFFFF_FFFF),
-            );
-        }
-    }
+    // 启动自检：不匹配即 panic（宁可开机失败也不要带内存破坏继续跑）。
+    // 统计明细不再打串口；命中/未命中可经 slab_stats() 按需取。
     if bad != 0 {
         panic!("heap stress: {} corrupted bytes on cpu {}", bad, cpu);
     }

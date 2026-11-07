@@ -824,20 +824,10 @@ pub fn watchdog_check(my_cpu: u32) {
             continue;
         }
         W_REPORTED[c].store(start, core::sync::atomic::Ordering::Relaxed);
-        crate::idt::serial_line("[SYSCALL] stuck (no return for >3s)");
-        crate::idt::serial_hex_line(
-            "[SYSCALL] cpu|nr=",
-            ((c as u64) << 32) | (W_NR[c].load(core::sync::atomic::Ordering::Relaxed) - 1),
-        );
-        crate::idt::serial_hex_line(
-            "[SYSCALL] pid=",
-            W_PID[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        crate::idt::serial_hex_line(
-            "[SYSCALL] user_rip=",
-            W_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        crate::idt::serial_hex_line("[SYSCALL] ticks_ago=", now.saturating_sub(start));
+        // 真实取证（规约通道）：某核 syscall >3s 未返回。sched 的 soft-lockup
+        // 看门狗只捕获 tick 停滞（IF 被关），捕获不到 IF 仍开、syscall 自旋
+        // 的形态——后者只有本扫描能发现，故保留单行 dmesg 上报。
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "syscall: stuck (>3s no return)");
     }
     // CPU 静默检测：某核超过 3 s 没进定时器 → 打印它最后一条 trap。
     // 这正是登录/启动卡死的形态：BSP 的 tick 停了，AP 还活着。
@@ -858,32 +848,13 @@ pub fn watchdog_check(my_cpu: u32) {
             continue;
         }
         SILENT_REPORTED[c].store(lt, core::sync::atomic::Ordering::Relaxed);
+        // 静默核取证走结构化 diag（规约通道）；不再额外 serial_hex_line 重复。
         crate::diag::emit(
             crate::diag::Domain::Sched,
             0x0002,
             c as u64,
             crate::idt::LAST_TRAP_INT[c].load(core::sync::atomic::Ordering::Relaxed),
             crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        crate::idt::serial_hex_line("[TICK] cpu=", c as u64);
-        crate::idt::serial_hex_line("[TICK] ticks_ago=", now.saturating_sub(lt));
-        crate::idt::serial_hex_line(
-            "[TICK] last_int=",
-            crate::idt::LAST_TRAP_INT[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        crate::idt::serial_hex_line(
-            "[TICK] last_rip=",
-            crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        // 区分"空闲"与"卡死"：idle=1 说明它正常停在 hlt 里；
-        // epi_stage 非 0 说明它卡在 trap 收尾的某一步（1..6）。
-        crate::idt::serial_hex_line(
-            "[TICK] idle=",
-            crate::sched::IN_IDLE[c].load(core::sync::atomic::Ordering::Relaxed),
-        );
-        crate::idt::serial_hex_line(
-            "[TICK] epi_stage=",
-            crate::idt::EPI_STAGE[c].load(core::sync::atomic::Ordering::Relaxed),
         );
     }
 }

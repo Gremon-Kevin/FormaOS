@@ -136,11 +136,8 @@ pub fn calibrate_tsc() {
     let t1 = rdtsc();
     let d_pit = pit_elapsed_counts(p0, p1);
     let d_tsc = t1.wrapping_sub(t0);
-    // 取证行:校准原始量。TCG 下 rdtsc 与 PIT 的推进率可能解耦
-    // (rdtsc 疑似按指令吞吐推进),d_pit 是真实时窗(≈4.2ms),freq 偏高
-    // 即坐实。0 频率分支也打一行。
-    crate::idt::serial_hex_line("[CLK] calib d_pit=", d_pit);
-    crate::idt::serial_hex_line("[CLK] calib d_tsc=", d_tsc);
+    // TCG 下 rdtsc 与 PIT 推进率可能解耦（rdtsc 疑似按指令吞吐推进）；
+    // d_pit 是真实时窗（≈4.2ms），freq 偏高即坐实。零增量走 err::degrade。
     if d_pit == 0 || d_tsc == 0 {
         crate::err::degrade(
             crate::err::Code::ClkTscCalib,
@@ -315,18 +312,6 @@ impl DateTime {
             minute: m.min(59),
             second: s.min(59),
         }
-    }
-
-    pub fn print(&self) {
-        crate::println!(
-            "[RTC] {}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second
-        );
     }
 }
 

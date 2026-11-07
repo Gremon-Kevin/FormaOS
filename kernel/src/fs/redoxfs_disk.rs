@@ -67,6 +67,19 @@ impl redoxfs::Disk for FormaDisk {
             crate::dmesg::log(crate::dmesg::LOG_ERR, "[DISK] read cache fail");
             return Err(Error::new(EIO));
         }
+        if crate::redoxfs_fs::TRACE_MOUNT.load(core::sync::atomic::Ordering::Relaxed) == 1
+            && self.vol == 0
+        {
+            let pid = crate::sched::current_pid() as u64;
+            crate::flight::trace(70, (pid << 32) | block);
+            crate::flight::trace(71, crate::flight::first8(buffer));
+            crate::flight::trace(81, crate::flight::hash64(buffer));
+            // header 块额外记 generation(off 40) 与 tree 根指针(off 48)
+            if crate::flight::first8(buffer) == crate::flight::HEADER_MAGIC {
+                crate::flight::trace(72, crate::flight::read8(buffer, 40));
+                crate::flight::trace(73, crate::flight::read8(buffer, 48));
+            }
+        }
         Ok(buffer.len())
     }
 
@@ -74,6 +87,21 @@ impl redoxfs::Disk for FormaDisk {
         if buffer.is_empty() || buffer.len() % BLOCK_SIZE != 0 {
             crate::dmesg::log(crate::dmesg::LOG_WARN, "[DISK] write bad length");
             return Err(Error::new(EINVAL));
+        }
+        // second-boot-corruption 取证：捕获根卷**所有**写（不限 write_at_tracked
+        // 事务），这样每个块在首次启动里的最后一次写 hash 才是盘上应有内容，
+        // 能与第二次启动 read hash 公平对比（否则漏掉 sync_tree/allocator 等
+        // 内部写会让"write≠read"变成假象）。
+        if self.vol == 0
+        {
+            let pid = crate::sched::current_pid() as u64;
+            crate::flight::trace(60, (pid << 32) | block);
+            crate::flight::trace(61, crate::flight::first8(buffer));
+            crate::flight::trace(80, crate::flight::hash64(buffer));
+            if crate::flight::first8(buffer) == crate::flight::HEADER_MAGIC {
+                crate::flight::trace(72, crate::flight::read8(buffer, 40));
+                crate::flight::trace(73, crate::flight::read8(buffer, 48));
+            }
         }
         if crate::blkcache::write_at(self.vol, block, buffer).is_err() {
             crate::dmesg::log(crate::dmesg::LOG_ERR, "[DISK] write cache fail");

@@ -160,10 +160,10 @@ pub(super) fn sys_connect(fd: u64, addr: u64, len: u64) -> i32 {
             // 重放安全:req 只在首次推送;超时预算跨重放累计(200 × 50ms = 10s)。
             let tries = socket::tcp_bump_connect_tries(idx);
             if tries == 1 || tries % 50 == 0 {
-                crate::idt::serial_line(&alloc::format!(
-                    "[net] connect replay slot={} tries={}",
-                    idx, tries
-                ));
+                crate::dmesg::log(
+                    crate::dmesg::LOG_INFO,
+                    &alloc::format!("[net] connect replay slot={} tries={}", idx, tries),
+                );
             }
             if tries == 1 {
                 if let Err(e) = socket::tcp_connect_req(idx, a) {

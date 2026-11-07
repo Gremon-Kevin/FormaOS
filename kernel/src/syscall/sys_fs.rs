@@ -723,10 +723,6 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         if nonblock {
                             return EAGAIN;
                         }
-                        // 取证：写端引用迟迟不归零 → 打印到底谁还握着它。
-                        // 现场（连打 `echo x | wc -w` 约 17~28 次后）：shell
-                        // 永久阻塞在管道读，PST 显示 kind=2 wait_id=<pipe>。
-                        dump_pipe_holders(idx as u32);
                     }
                     Ok(r) => {
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
@@ -1008,44 +1004,6 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             }
         }
         _ => EBADF,
-    }
-}
-
-/// 管道写端引用持有者取证（连续空读时调用，最多打印 3 次）。
-///
-/// 现场：连打 `echo x | wc -w` 约十余次后，shell 永久阻塞在管道读
-/// （PST: kind=2 wait_id=<pipe>）。`port_stream_read` 只在 `send_refs==0`
-/// 时返回 EOF，所以一定有写端引用没人减。这里把**所有进程的 fd 表**里
-/// 仍指向该端口 id 的条目列出来，直接指认漏关者。
-fn dump_pipe_holders(id: u32) {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    if n >= 3 {
-        return;
-    }
-    let Some((send, recv, queued)) = crate::ipc_port::port_refs(id) else { return };
-    crate::idt::serial_hex_line("[PIPE] id=", id as u64);
-    crate::idt::serial_hex_line("[PIPE] send_refs=", send as u64);
-    crate::idt::serial_hex_line("[PIPE] recv_refs=", recv as u64);
-    crate::idt::serial_hex_line("[PIPE] queued=", queued as u64);
-    let procs = process::table_locked();
-    for p in procs.iter() {
-        for (fd, e) in p.caps.iter().enumerate() {
-            let hit = match e.object {
-                process::CapObject::PortSend(pid) => pid == id,
-                process::CapObject::PortRecv(pid) => pid == id,
-                _ => false,
-            };
-            if hit {
-                crate::idt::serial_hex_line("[PIPE] holder pid=", p.pid as u64);
-                crate::idt::serial_hex_line("[PIPE]  fd=", fd as u64);
-                crate::idt::serial_hex_line(
-                    "[PIPE]  send=",
-                    matches!(e.object, process::CapObject::PortSend(_)) as u64,
-                );
-            }
-        }
     }
 }
 

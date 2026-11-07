@@ -71,14 +71,6 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
                         38,
                         ((crate::sched::current_pid() as u64) << 32) | fdno as u64,
                     );
-                    crate::idt::serial_line("[FSDIAG] zero read below EOF");
-                    crate::idt::serial_hex_line(
-                        "[FSDIAG] pid=",
-                        crate::sched::current_pid() as u64,
-                    );
-                    crate::idt::serial_hex_line("[FSDIAG] node=", snap.node_id);
-                    crate::idt::serial_hex_line("[FSDIAG] off=", off);
-                    crate::idt::serial_hex_line("[FSDIAG] size=", st.size);
                 }
             }
         }

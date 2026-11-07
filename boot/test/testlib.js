@@ -379,7 +379,10 @@ class Vm {
       '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
       '-device', 'ich9-ahci,id=ahci',
       '-drive', `id=root,file=${this.disk},format=raw,if=none`,
-      '-device', 'ide-hd,drive=root,bus=ahci.0',
+      // FORMA_NVME=1：根盘挂 NVMe（复现 NVMe 启动路径的损坏）；默认仍 AHCI。
+      ...(process.env.FORMA_NVME === '1'
+        ? ['-device', 'nvme,id=nvme0,serial=formaroot', '-device', 'nvme-ns,drive=root,bus=nvme0']
+        : ['-device', 'ide-hd,drive=root,bus=ahci.0']),
       // P1 数据盘:/Volumes 自动挂载验收用(仅 volumes 用例显式要求时挂)。
       ...(this.dataDisks && fs.existsSync(path.join(__dirname, 'fixtures', 'data.img'))
           ? ['-drive', `id=data,file=${path.join(__dirname, 'fixtures', 'data.img').replace(/\\/g, '/')},format=raw,if=none`,

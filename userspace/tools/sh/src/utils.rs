@@ -2,6 +2,13 @@ use crate::config::CWD_MAX;
 use crate::io;
 use libc;
 
+/// 当前登录用户名（euid → name，写入 out），返回字节数。供 shell 横幅展示。
+pub(crate) fn current_user_name(out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    put_user(out, &mut n, unsafe { libc::geteuid() as i32 });
+    n
+}
+
 pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
     // POSIX 惯例:user@host:cwd$。身份取 euid(降权后所见),

@@ -981,7 +981,7 @@ impl ImageManager {
         // 旧位在 tighten 之前(收紧失败也会打印),现在打在
         // tighten_permissions_from(PT_GNU_RELRO 真正 mprotect 收紧、执行
         // 权限保留的落点)成功之后,标记可作测试契约。
-        diagnostic::report(b"[dynlinker] RELRO: PASS\n");
+        diagnostic::report_marker(b"[dynlinker] RELRO: PASS\n");
         self.nodes.resize(
             self.images.len(),
             LinkMapNode {

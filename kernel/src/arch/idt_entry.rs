@@ -286,24 +286,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         if c < crate::gdt::MAX_CPUS {
             let base = crate::sched::CUR_KSTACK[c].load(Ordering::Relaxed);
             if !crate::pmm::kstack_guard_ok(base) && N.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::idt::serial_line("[STACK] guard overwritten (kernel stack overflow)");
-                crate::idt::serial_hex_line("[STACK] base=", base);
-                crate::idt::serial_hex_line("[STACK] int=", f.int_no);
-                crate::idt::serial_hex_line("[STACK] rip=", f.rip);
-                crate::idt::serial_hex_line("[STACK] pid=", crate::sched::current_pid() as u64);
-            }
-        }
-        let rsp: u64;
-        unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)); }
-        let top = crate::gdt::kernel_stack();
-        let size = (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE as usize) as u64;
-        if top != 0 && rsp > top.saturating_sub(size) && rsp < top.saturating_sub(size - 8192) {
-            if N.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::idt::serial_hex_line("[STACK] low watermark rsp=", rsp);
-                crate::idt::serial_hex_line("[STACK] top=", top);
-                crate::idt::serial_hex_line("[STACK] used=", top.saturating_sub(rsp));
-                crate::idt::serial_hex_line("[STACK] pid=", crate::sched::current_pid() as u64);
-                crate::idt::serial_hex_line("[STACK] int=", f.int_no);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_ERR,
+                    "[STACK] guard overwritten (kernel stack overflow)",
+                );
             }
         }
     }

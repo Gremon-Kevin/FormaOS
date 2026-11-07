@@ -154,8 +154,7 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
             let resp_max = out.len().min(RSP_DATA_MAX) as u16;
             let msg = build_request(op, path, offset, resp_max, corr, reply);
             if crate::ipc_port::port_enqueue(svc, msg).is_err() {
-                // 服务端口已失效（服务退出）。
-                crate::idt::serial_line("[rpc] enqueue failed");
+                // 服务端口已失效（服务退出）→ ENOENT；服务死亡已由 sysmgr 上报。
                 return Err(Errno::ENOENT);
             }
             let mut p = [0u8; PATH_LEN];

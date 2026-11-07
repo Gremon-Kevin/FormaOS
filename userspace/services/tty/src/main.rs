@@ -102,7 +102,6 @@ fn kbd_log_once(step: u8) {
         1 => b"[tty] kbdout lookup FAILED\n",
         2 => b"[tty] kbdout attach FAILED\n",
         3 => b"[tty] kbdout cap INVALID\n",
-        4 => b"[tty] kbdout first byte\n",
         _ => return,
     };
     unsafe {
@@ -132,7 +131,6 @@ fn kbd_char() -> Option<u8> {
         }
         let b = core::ptr::read_volatile(ptr.add(16 + (head & (cap - 1)) as usize));
         core::ptr::write_volatile(ptr as *mut u32, (head + 1) & (cap - 1));
-        kbd_log_once(4);
         Some(b)
     }
 }
@@ -291,27 +289,6 @@ static IN_FLUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static IN_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static IN_PARTIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// 打一行 `prefix=0xHEX` 到 stdout（与 tty 其它诊断同路径）。
-fn tty_hex(prefix: &str, v: u64) {
-    let mut buf = [0u8; 64];
-    let p = prefix.as_bytes();
-    let mut n = p.len().min(48);
-    buf[..n].copy_from_slice(&p[..n]);
-    for i in (0..16).rev() {
-        let d = ((v >> (i * 4)) & 0xF) as u8;
-        buf[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-        n += 1;
-        if n >= buf.len() - 2 {
-            break;
-        }
-    }
-    buf[n] = b'\n';
-    n += 1;
-    // 必须走 out_serial_gpu：tty 的 fd 1 是 pty 主端，write(1) 不会出现在
-    // 串口日志里（上一版就是这样，一行都看不到）。
-    out_serial_gpu(&buf[..n]);
-}
-
 impl PendingInput {
     const fn new() -> Self {
         Self { buf: [0u8; 4096], len: 0 }
@@ -324,10 +301,6 @@ impl PendingInput {
         IN_PUSHED.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
         if n < data.len() {
             IN_DROPS.fetch_add((data.len() - n) as u64, core::sync::atomic::Ordering::Relaxed);
-            let msg = "[tty] input queue full, bytes dropped\n";
-            let _ = unsafe {
-                libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
-            };
         }
     }
     /// 尽力投递；返回 true 表示已全部写出。
@@ -359,39 +332,9 @@ impl PendingInput {
     }
 }
 
-/// 每 500 ms 打一次输入交付计数（仅当 kbdout 有新消费时）。
-fn tty_beat() {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static LAST_TAKEN: AtomicU64 = AtomicU64::new(0);
-    static LAST_MS: AtomicU64 = AtomicU64::new(0);
-    let taken = IN_TAKEN.load(Ordering::Relaxed);
-    if taken == LAST_TAKEN.load(Ordering::Relaxed) {
-        return;
-    }
-    let now = now_ms();
-    if now.saturating_sub(LAST_MS.load(Ordering::Relaxed)) < 500 {
-        return;
-    }
-    LAST_MS.store(now, Ordering::Relaxed);
-    LAST_TAKEN.store(taken, Ordering::Relaxed);
-    tty_hex("[tty] in taken=", taken);
-    tty_hex("[tty] in pushed=", IN_PUSHED.load(Ordering::Relaxed));
-    tty_hex("[tty] in flushed=", IN_FLUSHED.load(Ordering::Relaxed));
-    tty_hex("[tty] in drops=", IN_DROPS.load(Ordering::Relaxed));
-    tty_hex("[tty] in partial=", IN_PARTIAL.load(Ordering::Relaxed));
-}
-
 fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
-    // 启动归因遥测:main 进入时刻(墙内单调钟)。
-    {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        let ms = (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000;
-        let _ = out.write_all(format!("[tty] main t={ms}ms\n").as_bytes());
-        let _ = out.flush();
-    }
 
     // 1. 等待 kbdout（keybdmgr 可能晚于本服务就绪）
     let mut ready = false;
@@ -473,22 +416,15 @@ fn main() {
     let want_warm = std::env::var_os("FORMA_FONT_WARM").is_some()
         && std::env::var_os("FORMA_NO_FONT").is_none();
     if want_warm {
-        let _ = out.write_all(b"[tty] warming CJK font (one-time)...\n");
-        let _ = out.flush();
         if unsafe { libsystem::api::font_warm() } == 1 {
-            let _ = out.write_all(b"[tty] CJK font ready\n");
-            if unsafe { libsystem::api::console_activate() } == 1 {
-                let _ = out.write_all(b"[tty] unified console active (Latin+CJK single path)\n");
-            } else {
+            if unsafe { libsystem::api::console_activate() } != 1 {
                 let _ = out.write_all(b"[tty] console activate failed, Terminus fallback\n");
+                let _ = out.flush();
             }
         } else {
             let _ = out.write_all(b"[tty] CJK font unavailable, Terminus fallback\n");
+            let _ = out.flush();
         }
-        let _ = out.flush();
-    } else {
-        let _ = out.write_all(b"[tty] font warm deferred to first CJK output\n");
-        let _ = out.flush();
     }
     // 降回普通调度类(CFS):tty 主循环的 poll 可能立即返回(控制台 fd
     // 常报可读),常驻 FIFO 会独占 CPU 饿死 login/服务(实测提示符不再
@@ -540,7 +476,6 @@ fn main() {
             libc::pollfd { fd: mfd as i32, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
         ];
-        tty_beat();
         // 超时 10ms：poll 在数据到达时立即返回（输入延迟与超时无关），
         // 超时只决定空闲重查周期。曾用 1ms：单核下每秒 1000 次唤醒，
         // 每次系统调用/调度往返耗掉可观的唯一 CPU。
