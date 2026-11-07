@@ -161,7 +161,6 @@ pub fn audit_table_refs() -> (u64, u64) {
             tables += 1;
             if crate::pmm::get_refcount(e4 & ADDR_MASK) != 1 {
                 bad += 1;
-                crate::idt::serial_hex_line("[PTAUDIT] bad l4 idx|refs=", ((i4 as u64) << 32) | crate::pmm::get_refcount(e4 & ADDR_MASK) as u64);
             }
             for i3 in 0..512usize {
                 let e3 = core::ptr::read_volatile(t4.add(i3));
@@ -172,7 +171,6 @@ pub fn audit_table_refs() -> (u64, u64) {
                 tables += 1;
                 if crate::pmm::get_refcount(e3 & ADDR_MASK) != 1 {
                     bad += 1;
-                    crate::idt::serial_hex_line("[PTAUDIT] bad l3 va|refs=", (((i4 << 9) | i3) as u64) << 32 | crate::pmm::get_refcount(e3 & ADDR_MASK) as u64);
                 }
                 for i2 in 0..512usize {
                     let e2 = core::ptr::read_volatile(t3.add(i2));
@@ -182,12 +180,6 @@ pub fn audit_table_refs() -> (u64, u64) {
                     tables += 1;
                     if crate::pmm::get_refcount(e2 & ADDR_MASK) != 1 {
                         bad += 1;
-                        let idx = (((i4 << 9) | i3) << 9 | i2) as u64;
-                        crate::idt::serial_hex_line(
-                            "[PTAUDIT] bad l2 idx|refs=",
-                            (idx << 32)
-                                | crate::pmm::get_refcount(e2 & ADDR_MASK) as u64,
-                        );
                     }
                 }
             }

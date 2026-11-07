@@ -274,25 +274,6 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     }
     // 硬件写断点：盯 PID 1 最外层 trap 帧的 rip/cs 槽（见 arch/dbgwatch.rs）。
     crate::dbgwatch::enter(frame as u64, f.int_no, crate::sched::current_pid());
-    // 栈水位哨兵：内核栈 512 KiB（KSTACK_FRAMES=128，见 process_types），
-    // 深路径（read → VFS → redoxfs）实测可到 ~113 KiB 以上；一旦越过栈底
-    // 不会 #PF——栈下方物理帧在 phys_win 里照样可写——只会静默踩坏相邻
-    // 物理帧（另一线程的内核栈）。这里在入口处校验栈底哨兵：坏了就报，
-    // 并且只报前 4 次（避免刷屏）。
-    {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let c = crate::percpu::cpu_id() as usize;
-        if c < crate::gdt::MAX_CPUS {
-            let base = crate::sched::CUR_KSTACK[c].load(Ordering::Relaxed);
-            if !crate::pmm::kstack_guard_ok(base) && N.fetch_add(1, Ordering::Relaxed) < 4 {
-                crate::dmesg::log(
-                    crate::dmesg::LOG_ERR,
-                    "[STACK] guard overwritten (kernel stack overflow)",
-                );
-            }
-        }
-    }
     // 诊断（2026-10-28）：入口帧的 CS 只可能是 0x08（内核）或 0x23（用户）——
     // 这两个字节由 CPU 压栈。若入口就已经非法，说明压栈用的内核栈本身不对
     // （RSP0 / percpu.kernel_rsp 被踩），而不是后面的处理把帧写坏了。

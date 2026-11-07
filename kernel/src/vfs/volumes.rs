@@ -342,18 +342,12 @@ pub fn automount() {
     let count = crate::blkcache::k_ahci_disk_count();
     for disk in 1..count {
         match mount(disk) {
-            Ok(()) => {
-                let mut msg = alloc::format!(
-                    "[volumes] auto-mounted disk{} -> /Volumes/disk{}",
-                    disk, disk
-                );
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
-            }
+            Ok(()) => {}
             Err(_) => {
-                let mut msg = alloc::format!("[volumes] disk{} has no mountable FS", disk);
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_INFO,
+                    &alloc::format!("[volumes] disk{} has no mountable FS", disk),
+                );
             }
         }
     }
@@ -361,18 +355,15 @@ pub fn automount() {
     let (nv_base, nv_count) = crate::blkcache::nvme_data_vol_range();
     for vol in nv_base..nv_base + nv_count {
         match mount(vol) {
-            Ok(()) => {
-                let mut msg = alloc::format!(
-                    "[volumes] auto-mounted nvme{} -> /Volumes/disk{}",
-                    vol - nv_base + 1, vol
-                );
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
-            }
+            Ok(()) => {}
             Err(_) => {
-                let mut msg = alloc::format!("[volumes] nvme{} has no mountable FS", vol - nv_base + 1);
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
+                crate::dmesg::log(
+                    crate::dmesg::LOG_INFO,
+                    &alloc::format!(
+                        "[volumes] nvme{} has no mountable FS",
+                        vol - nv_base + 1
+                    ),
+                );
             }
         }
     }
@@ -413,14 +404,7 @@ fn cleanup_stale_dirs() {
         start += emitted;
     }
     for path in stale {
-        match backend.rmdir(&path) {
-            Ok(()) => {
-                let mut msg = alloc::format!("[volumes] removed stale dir {}", path);
-                msg.push('\n');
-                crate::idt::serial_line(&msg);
-            }
-            Err(_) => {} // 非空/非目录:保留
-        }
+        let _ = backend.rmdir(&path); // 非空/非目录:保留
     }
 }
 
@@ -450,14 +434,9 @@ pub fn register_pending(disk: usize) {
         mount,
         kind: VolumeKind::Pending,
     });
-    // 热插拔事件(Added):devmgr/用户态监听者经 sys_devmgr_events 可见
+    // 热插拔事件(Added):devmgr/用户态监听者经 sys_devmgr_events 可见，
+    // 连接提示由 devmgr 统一向控制台输出。
     crate::driver::driver_push_event(0, disk as u32);
-    let mut msg = alloc::format!(
-        "[volumes] usb disk{} attached (lazy mount; eject before removal)",
-        disk
-    );
-    msg.push('\n');
-    crate::idt::serial_line(&msg);
 }
 
 /// USB MSC 盘识别(devmgr 周期对账调用)。只登记 Pending,不真正挂载。
@@ -481,11 +460,8 @@ pub fn usb_detached(disk: usize) {
     if let Some(e) = entry {
         close_volume(e.kind, vol);
         let _ = crate::fs_driver::FsBackend::for_path(&e.mount).rmdir(&e.mount);
-        // 热插拔事件(Removed)
+        // 热插拔事件(Removed)：断开提示由 devmgr 统一向控制台输出。
         crate::driver::driver_push_event(1, vol as u32);
-        let mut msg = alloc::format!("[volumes] usb disk{} detached ({} removed)", vol, e.mount);
-        msg.push('\n');
-        crate::idt::serial_line(&msg);
     }
     crate::blkcache::invalidate_vol(vol);
 }

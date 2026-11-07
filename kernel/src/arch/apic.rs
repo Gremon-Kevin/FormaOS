@@ -129,11 +129,6 @@ pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
     );
     // 软启用 + 设置 spurious 向量。
     write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
-    crate::println!(
-        "[APIC] LAPIC @ {:#010x} enabled, BSP id={}",
-        LAPIC_BASE.load(Ordering::Relaxed),
-        lapic_id()
-    );
 }
 
 /// AP 的 LAPIC timer 初始化：校准 + 转 one-shot（tickless）。

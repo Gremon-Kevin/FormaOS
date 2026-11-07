@@ -557,21 +557,10 @@ pub fn kstack_guard_init(phys: u64) {
     }
 }
 
-pub fn kstack_guard_ok(phys: u64) -> bool {
-    if phys == 0 {
-        return true;
-    }
-    unsafe {
-        let p = crate::vmm::phys_win(phys) as *const u64;
-        core::ptr::read_volatile(p) == KSTACK_GUARD_MAGIC
-            && core::ptr::read_volatile(p.add(1)) == !KSTACK_GUARD_MAGIC
-    }
-}
-
 pub fn kstack_mark(phys: u64, frames: usize) {    // 同时摘掉这几页的恒等别名：如果残余崩溃的写者是经恒等映射写的，
     // 它会在这里 #PF，RIP 就是写者（见 vmm_kernel::IDENTITY_GUARD）。
-    // 栈底哨兵在同一入口初始化：所有内核栈都必须先经过 kstack_mark，
-    // 这样 trap 入口的"溢出检查"不会在未初始化的栈上报假阳性。
+    // 栈底哨兵在同一入口初始化：所有内核栈都带固定图案，崩溃后可经
+    // 飞行环/pmemsave 取证判断是否发生栈溢出。
     kstack_guard_init(phys);
     crate::vmm::identity_unmap(phys, frames as u64 * PAGE_SIZE as u64);
     for i in 0..frames {

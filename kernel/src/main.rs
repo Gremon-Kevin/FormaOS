@@ -342,9 +342,6 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     vmm::premap_high_map();
     heap::enable_expansion();
     heap::selftest();
-    // 飞行环物理地址（identity 映射区）：供宿主 QMP pmemsave 抓取解码。
-    // second-boot-corruption 取证依赖此地址读出 write_at_by_node_id 的块写轨迹。
-    idt::serial_hex_line("[FLIGHT] ring phys=", crate::flight::ring_phys());
     driver::kbdout::init();
     // 键盘共享帧：必须在 PMM 就绪（含高内存）之后分配低地址帧。
     driver::hidmouse::init();
