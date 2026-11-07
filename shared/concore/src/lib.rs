@@ -628,4 +628,73 @@ mod tests {
         assert_eq!(palette_rgb(255), (238, 238, 238));
         assert_eq!(palette_rgb(1), (0, 0, 170));
     }
+
+    #[test]
+    fn sgr_attribute_flags() {
+        let s = run_sgr(b"\x1b[2m");
+        assert!(s.dim);
+        let s = run_sgr(b"\x1b[3m");
+        assert!(s.italic);
+        let s = run_sgr(b"\x1b[4m");
+        assert!(s.underline);
+        let s = run_sgr(b"\x1b[5m");
+        assert!(s.blink);
+        let s = run_sgr(b"\x1b[6m");
+        assert!(s.blink); // 6 也映射 blink
+        let s = run_sgr(b"\x1b[7m");
+        assert!(s.reverse);
+    }
+
+    #[test]
+    fn sgr_attribute_clears() {
+        // 先置位再用对应关闭码清除
+        let s = run_sgr(b"\x1b[1;2;22m");
+        assert!(!s.bold);
+        assert!(!s.dim);
+        let s = run_sgr(b"\x1b[3;23m");
+        assert!(!s.italic);
+        let s = run_sgr(b"\x1b[4;24m");
+        assert!(!s.underline);
+        let s = run_sgr(b"\x1b[5;25m");
+        assert!(!s.blink);
+        let s = run_sgr(b"\x1b[7;27m");
+        assert!(!s.reverse);
+    }
+
+    #[test]
+    fn sgr_background_colors() {
+        let s = run_sgr(b"\x1b[42m");
+        assert_eq!(s.bg, ColorSlot::Palette(2));
+        let s = run_sgr(b"\x1b[104m");
+        assert_eq!(s.bg, ColorSlot::Palette(12));
+    }
+
+    #[test]
+    fn sgr_default_color_reset() {
+        let s = run_sgr(b"\x1b[31;39m");
+        assert_eq!(s.fg, ColorSlot::Default);
+        let s = run_sgr(b"\x1b[44;49m");
+        assert_eq!(s.bg, ColorSlot::Default);
+    }
+
+    #[test]
+    fn sgr_combined_attributes_and_color() {
+        let s = run_sgr(b"\x1b[1;4;31;44m");
+        assert!(s.bold);
+        assert!(s.underline);
+        assert_eq!(s.fg, ColorSlot::Palette(1));
+        assert_eq!(s.bg, ColorSlot::Palette(4));
+    }
+
+    #[test]
+    fn palette_cube_mid_values() {
+        // n=1 → b=1 → (0,0,STEP[1]=95)
+        assert_eq!(palette_rgb(17), (0, 0, 95));
+        // n=6 → g=1,b=0 → (0,95,0)
+        assert_eq!(palette_rgb(22), (0, 95, 0));
+        // n=36 → r=1 → (95,0,0)
+        assert_eq!(palette_rgb(52), (95, 0, 0));
+        // 灰阶中间:232→8, 240 → 8+8*10=88
+        assert_eq!(palette_rgb(240), (88, 88, 88));
+    }
 }

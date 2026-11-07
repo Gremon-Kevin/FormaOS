@@ -138,6 +138,9 @@
     "shfeat": [
       "sh"
     ],
+    "termfeat": [
+      "termfeat"
+    ],
     "bootprobe": [],
     "kbd2": [],
     "enosys": [

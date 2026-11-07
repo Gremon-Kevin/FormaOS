@@ -782,6 +782,7 @@
       "sigaltprobe",
       "jitterprobe",
       "cjkout",
+      "termfeat",
       "netstd",
       "nettcp",
       "fputest",
