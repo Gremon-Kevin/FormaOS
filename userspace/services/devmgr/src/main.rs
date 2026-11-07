@@ -120,31 +120,83 @@ fn enumerate(nodes: &mut [DeviceNode; MAX_DEVICES]) -> usize {
 }
 
 /// 轮询设备事件队列，维护 slot→pid 映射（added 事件记录注册进程 pid，
-/// 供僵死 kill 使用；removed 清零）。不打印：启动期事件刷屏会淹没
-/// login 提示符，误导为系统卡死。需要排障时临时恢复。
-fn drain_events(pids: &mut [u32; MAX_DEVICES]) {
+/// 供僵死 kill 使用；removed 清零）。`announce=false` 时静默吞掉启动期
+/// 积压（启动事件刷屏会淹没 login 提示符，误导为系统卡死）；运行期
+/// `announce=true`，热插拔事件向控制台输出一行连接/断开提示。
+fn drain_events(
+    pids: &mut [u32; MAX_DEVICES],
+    nodes: &mut [DeviceNode; MAX_DEVICES],
+    announce: bool,
+) {
     let mut buf = [0u8; MAX_DEVICES * EV_REC_SIZE];
+    // removed 事件后该槽位会被清空，先快照旧名供断开提示使用。
+    let mut old_names = [[0u8; DEV_NAME_LEN]; MAX_DEVICES];
+    if announce {
+        for s in 0..MAX_DEVICES {
+            old_names[s].copy_from_slice(&nodes[s].name);
+        }
+    }
+    let mut refreshed = false;
     loop {
         let got = devmgr_events(buf.as_mut_ptr() as u64, MAX_DEVICES as u32);
         if got <= 0 {
             break;
         }
         let n = got as usize;
+        if announce && !refreshed {
+            // 刷新设备表，added 事件才能拿到新设备名。
+            enumerate(nodes);
+            refreshed = true;
+        }
         for i in 0..n {
             let rec = &buf[i * EV_REC_SIZE..i * EV_REC_SIZE + EV_REC_SIZE];
             let kind = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
             let slot = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
             let pid = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
             if slot < MAX_DEVICES as u32 {
+                let s = slot as usize;
                 match kind {
-                    0 => pids[slot as usize] = pid, // added
-                    1 => pids[slot as usize] = 0,   // removed
+                    0 => {
+                        pids[s] = pid; // added
+                        if announce {
+                            announce_device(&nodes[s].name, slot, true);
+                        }
+                    }
+                    1 => {
+                        pids[s] = 0; // removed
+                        if announce {
+                            announce_device(&old_names[s], slot, false);
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         if n < MAX_DEVICES {
             break;
+        }
+    }
+}
+
+/// 设备连接/断开控制台提示：`Device '<name>' connected` / `disconnected`；
+/// 名字缺失时用槽位号兜底。
+fn announce_device(name: &[u8], slot: u32, connected: bool) {
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    if end > 0 {
+        put_str("Device '");
+        put_name(&name[..end]);
+        if connected {
+            put_str("' connected\n");
+        } else {
+            put_str("' disconnected\n");
+        }
+    } else {
+        put_str("Device slot=");
+        put_u64(slot as u64);
+        if connected {
+            put_str(" connected\n");
+        } else {
+            put_str(" disconnected\n");
         }
     }
 }
@@ -790,7 +842,8 @@ fn main() {
     let mut hb_stale = [0u32; MAX_DEVICES];
     let mut rounds: u64 = 0;
     loop {
-        drain_events(&mut pids);
+        // 前 25 轮（250ms）静默启动期积压，之后热插拔事件向控制台提示。
+        drain_events(&mut pids, &mut nodes, rounds >= 25);
         hb_scan(&mut nodes, &mut pids, &mut hb_stale);
         // USB 定位设备指针渲染:每轮取最新报表(渲染在内核、本调用仅为
         // 提供进程上下文——framebuffer 像素写 IRQ 禁入)。
