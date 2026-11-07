@@ -169,6 +169,29 @@ pub(crate) fn fmt_esc_n(n: usize, dir: u8, buf: &mut [u8]) -> usize {
     3 + ns
 }
 
+/// 前台子进程运行期间:保存 sh 的 raw termios,恢复 ISIG|ICANON|ECHO,
+/// 使 tty 服务的行规程把 ^C/^\/^Z 转为对前台进程组的信号(真实 shell 语义)。
+/// 返回保存的 raw termios,结束后用 termios_restore 还原。
+pub(crate) fn termios_cook_for_child() -> libc::termios {
+    let mut saved: libc::termios = unsafe { core::mem::zeroed() };
+    unsafe {
+        libc::ioctl(0, 0x5401 as _, &mut saved as *mut _ as *mut libc::c_void);
+    }
+    let mut t = saved;
+    t.c_lflag |= libc::ISIG | libc::ICANON | libc::ECHO;
+    unsafe {
+        libc::ioctl(0, 0x5402 as _, &t as *const _ as *mut libc::c_void);
+    }
+    saved
+}
+
+/// 还原 sh 的 raw termios(前台等待结束后)。
+pub(crate) fn termios_restore(saved: &libc::termios) {
+    unsafe {
+        libc::ioctl(0, 0x5402 as _, saved as *const _ as *mut libc::c_void);
+    }
+}
+
 pub(crate) fn skip_ws(s: &[u8]) -> &[u8] {
     let i = s.iter().position(|&c| c != b' ' && c != b'\t' && c != 0).unwrap_or(s.len());
     &s[i..]

@@ -194,6 +194,7 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
         let _ = unsafe { libc::setpgid(pid, pid) };
         let sh_pg = unsafe { libc::getpgrp() } as u32;
         let _ = unsafe { libc::tcsetpgrp(0, pid) };
+        let saved_tio = utils::termios_cook_for_child();
         let mut status = 0i32;
         loop {
             let mut st = 0i32;
@@ -218,6 +219,7 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
             }
             break;
         }
+        utils::termios_restore(&saved_tio);
         let _ = unsafe { libc::tcsetpgrp(0, sh_pg as i32) };
         status
     } else {
@@ -366,6 +368,7 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
     }
     let sh_pg = unsafe { libc::getpgrp() } as u32;
     let _ = unsafe { libc::tcsetpgrp(0, *pids.last().unwrap_or(&0)) };
+    let saved_tio = utils::termios_cook_for_child();
     let mut last_status = 0i32;
     for (i, pid) in pids.iter().enumerate() {
         let mut st = 0i32;
@@ -408,6 +411,7 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
             let _ = unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
         }
     }
+    utils::termios_restore(&saved_tio);
     let _ = unsafe { libc::tcsetpgrp(0, sh_pg as i32) };
     last_status
 }

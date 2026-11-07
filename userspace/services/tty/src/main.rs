@@ -24,6 +24,7 @@ const TCGETS: u64 = 0x5401;
 const TIOCGPGRP: u64 = 0x540F;
 const SIGINT: u32 = 2;
 const SIGQUIT: u32 = 3;
+const SIGKILL: u32 = 9;
 const SIGTSTP: u32 = 20;
 
 /// 与内核 pty.rs 布局一致（60B）：iflag(4) oflag(4) cflag(4) lflag(4) line(1) cc(32) ispeed(4) ospeed(4)
@@ -146,6 +147,40 @@ fn now_ms() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let _ = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+}
+
+/// ^C 三级升级状态:0=空闲,1=已发 SIGINT,2=已发 SIGQUIT。
+/// 500ms 窗口内连按逐级升级;超时或非 ^C 信号后回空闲。
+static INTR_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static INTR_TIME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 把信号字符映射为实际要发送的信号(含 ^C 升级)。
+fn map_signal_char(c: u8) -> Option<u32> {
+    use core::sync::atomic::Ordering;
+    if c != 0x03 {
+        // 其他信号字符不参与升级,并清空 ^C 状态。
+        INTR_STAGE.store(0, Ordering::Relaxed);
+        return match c {
+            0x1c => Some(SIGQUIT),
+            0x1a => Some(SIGTSTP),
+            _ => None,
+        };
+    }
+    let now = now_ms();
+    let prev = INTR_STAGE.load(Ordering::Relaxed);
+    let last = INTR_TIME.load(Ordering::Relaxed);
+    let stage = if prev == 0 || now.saturating_sub(last) > 500 {
+        1
+    } else {
+        (prev + 1).min(3)
+    };
+    INTR_STAGE.store(stage, Ordering::Relaxed);
+    INTR_TIME.store(now, Ordering::Relaxed);
+    Some(match stage {
+        1 => SIGINT,
+        2 => SIGQUIT,
+        _ => SIGKILL,
+    })
 }
 
 /// 阶段自报：`let v = staged!(3, { ... });`
@@ -539,12 +574,7 @@ fn main() {
                             out_serial_gpu(&e[..2]);
                             let b = *b"\r\n";
                             out_serial_gpu(&b);
-                            let sig = match c {
-                                0x03 => Some(SIGINT),
-                                0x1c => Some(SIGQUIT),
-                                0x1a => Some(SIGTSTP),
-                                _ => None,
-                            };
+                            let sig = map_signal_char(c);
                             if let Some(sig) = sig {
                                 let mut pgid: i32 = 0;
                                 let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };
@@ -603,12 +633,7 @@ fn main() {
                     let b = *b"\r\n";
                     out_serial_gpu(&b);
                     // 信号字符杀前台进程组（P2 ^C/^\；P3 加 ^Z→SIGTSTP 作业控制）
-                    let sig = match c {
-                        0x03 => Some(SIGINT),
-                        0x1c => Some(SIGQUIT),
-                        0x1a => Some(SIGTSTP),
-                        _ => None,
-                    };
+                    let sig = map_signal_char(c);
                     if let Some(sig) = sig {
                         let mut pgid: i32 = 0;
                         let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };

@@ -332,6 +332,16 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                 ed.cursor = 0;
                 break;
             }
+            // Ctrl-D:行首 → EOF 退出会话;非行首 → 删除光标处字符。
+            0x04 => {
+                if ed.len == 0 {
+                    return Err(());
+                }
+                if ed.cursor < ed.len {
+                    ed.delete_at_cursor();
+                    ed.redraw_line(prompt);
+                }
+            }
             0x01 => {
                 // Ctrl-A 行首
                 let n = ed.go_home();
