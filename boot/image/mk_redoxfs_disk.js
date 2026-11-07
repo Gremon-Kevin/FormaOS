@@ -373,6 +373,82 @@ function buildRoot(root, cli) {
     }
 }
 
+// ===== FPM 构建期 preinstalled 种子 =====
+// 把 /System/bin 下真实程序登记为 preinstalled bundle，烘焙 registry 种子，
+// 使开机 fpm list 即反映真实系统。对齐 fpm-core：Entry 字段同 registry.rs，
+// manifest_hash = canonical(key 排序紧凑 JSON) 的 sha256（同 archive.rs）。
+const FPM_PREINSTALL_VERSION = '0.1.0';
+
+function canonicalize(value) {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value).sort()) out[key] = canonicalize(value[key]);
+        return out;
+    }
+    return value;
+}
+function sha256Hex(data) {
+    return crypto.createHash('sha256').update(data).digest('hex');
+}
+function writeFpmSeed(root) {
+    const binDir = path.join(root, 'System', 'bin');
+    let names = [];
+    try {
+        names = fs.readdirSync(binDir, { withFileTypes: true })
+            .filter(e => e.isFile()).map(e => e.name).sort();
+    } catch { return; }
+    if (!names.length) return;
+
+    const registry = { next_id: 1, entries: [], active: {} };
+    for (const name of names) {
+        const id = `com.forma.${name}`;
+        const realPath = `/System/bin/${name}`;
+        const manifest = {
+            id,
+            name,
+            type: 'app',
+            system: true,
+            version: FPM_PREINSTALL_VERSION,
+            arch: 'x86_64',
+            min_kernel_abi: 1,
+            permission_schema: 1,
+            entry: realPath,
+            files: [],
+            checksums: {},
+            permissions: ['fs:read:/'],
+            source: { type: 'preinstalled', url: '' },
+        };
+        const mhash = sha256Hex(JSON.stringify(canonicalize(manifest)));
+        const mdir = path.join(root, 'Apps', 'system', name);
+        fs.mkdirSync(mdir, { recursive: true });
+        fs.writeFileSync(path.join(mdir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+        const assignedId = registry.next_id;
+        registry.entries.push({
+            id: assignedId,
+            bundle_type: 'app',
+            name,
+            bundle_id: id,
+            version: FPM_PREINSTALL_VERSION,
+            path: realPath,
+            flags: 1 | 8, // ENABLED | SYSTEM
+            dep_count: 0,
+            process_refcount: 0,
+            resolved_runtimes: [],
+            source_type: 'preinstalled',
+            manifest_hash: mhash,
+            system: true,
+        });
+        registry.active[id] = assignedId;
+        registry.next_id += 1;
+    }
+    const cfgDir = path.join(root, 'Config', 'fpm');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'registry.db'), JSON.stringify(registry, null, 2) + '\n');
+    console.log(`redoxfs-image: fpm preinstalled seed (${names.length} bundles) -> Config/fpm/registry.db`);
+}
+
 // FormaOS 权限清单:Windows 宿主文件系统无法表达执行位与属主,镜像
 // 内 DAC 元数据由 redoxfs-ar 按 FORMA_PERMFIX_MANIFEST 清单落盘。
 // 规则与 userspace/services/init 的 fixup_image_permissions 严格一致
@@ -447,6 +523,7 @@ function main() {
     const partition = path.join(TEMP, 'rootfs.redox');
     fs.mkdirSync(root, { recursive: true });
     buildRoot(root, cli);
+    writeFpmSeed(root);
     writeSystemCache(root);
     // 必须在 run(ar, ...) 之前设置:redoxfs-ar 启动时读取该环境变量。
     process.env.FORMA_PERMFIX_MANIFEST = writePermfixManifest(root);
