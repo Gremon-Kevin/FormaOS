@@ -388,6 +388,15 @@ pub struct Writer {
     /// ——打印 80 列就是 160 次 GPU 往返，QEMU TCG 下一行要几十毫秒。
     /// 改为累积脏矩形，每个字符串只刷一次。
     dirty: Option<(u32, u32, u32, u32)>,
+    /// DECSTBM 滚动区域(上/下边界,含);默认整屏。
+    margin_top: usize,
+    margin_bottom: usize,
+    /// Alt Screen 状态:备用网格 + 保存光标。
+    alt_active: bool,
+    alt_cells: [Cell; COLS * ROWS],
+    saved_cursor: (usize, usize),
+    /// DECSCUSR 光标样式。
+    cursor_style: u8,
 }
 
 // -----------------------------------------------------------------------
@@ -454,6 +463,12 @@ impl Writer {
             sw_dirty: false,
             cursor_move: None,
             dirty: None,
+            margin_top: 0,
+            margin_bottom: ROWS - 1,
+            alt_active: false,
+            alt_cells: [EMPTY_CELL; COLS * ROWS],
+            saved_cursor: (0, 0),
+            cursor_style: 0,
         }
     }
 
@@ -560,11 +575,10 @@ impl Writer {
     }
 
     fn scroll(&mut self) {
-        // 性能关键：原实现逐格调用 write_cell_attr（每格都要 draw_cell +
-        // 一次同步 GPU flush），然后整屏重绘 + 整屏 flush。一次滚屏 =
-        // 1920 次 GPU 往返。这里改为：只搬 cells 数组 + 一次整屏重绘 +
-        // 一次 flush。
-        for r in 1..ROWS {
+        // 区域滚动(DECSTBM):只搬 margin_top..=margin_bottom 内的行。
+        let top = self.margin_top;
+        let bottom = self.margin_bottom;
+        for r in (top + 1)..=bottom {
             for c in 0..COLS {
                 let cell = self.cells[r * COLS + c];
                 self.cells[(r - 1) * COLS + c] = cell;
@@ -572,11 +586,11 @@ impl Writer {
         }
         let blank = Cell { ch: b' ' as u32, style: self.style };
         for c in 0..COLS {
-            self.cells[(ROWS - 1) * COLS + c] = blank;
+            self.cells[bottom * COLS + c] = blank;
         }
         // B8000 文本内存一次性同步（旧路径经 write_cell_attr 顺带写过）。
         self.sync_text_memory();
-        self.row = ROWS - 1;
+        self.row = bottom;
         if takeover_active() {
             return;
         }
@@ -677,14 +691,112 @@ impl Writer {
             b'm' => {
                 self.ansi.apply_sgr(&mut self.style);
             }
+            // DECSTBM:ESC [ top ; bottom r
+            b'r' if !subparam => {
+                let top = self.ansi.get_param_opt(0).unwrap_or(0);
+                let bottom = self.ansi.get_param_opt(1).unwrap_or(ROWS - 1);
+                let top = top.min(ROWS - 1);
+                let bottom = bottom.min(ROWS - 1);
+                if top < bottom {
+                    self.margin_top = top;
+                    self.margin_bottom = bottom;
+                }
+            }
+            // DECSCUSR:ESC [ n q
+            b'q' if !subparam => {
+                if let Some(n) = self.ansi.get_param_opt(0) {
+                    self.cursor_style = (n as u8).min(6);
+                }
+            }
+            b'G' | b'`' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = n.saturating_sub(1).min(COLS - 1);
+            }
+            b'd' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.row = n.saturating_sub(1).min(ROWS - 1);
+            }
+            b's' if !subparam => self.saved_cursor = (self.row, self.col),
+            b'u' if !subparam => {
+                self.row = self.saved_cursor.0.min(ROWS - 1);
+                self.col = self.saved_cursor.1.min(COLS - 1);
+            }
+            b'E' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = 0;
+                self.row = (self.row + n).min(ROWS - 1);
+            }
+            b'F' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = 0;
+                self.row = self.row.saturating_sub(n);
+            }
+            b'S' => self.scroll(),
+            b'T' => {
+                let top = self.margin_top;
+                let bottom = self.margin_bottom;
+                for r in (top..bottom).rev() {
+                    for c in 0..COLS {
+                        self.cells[(r + 1) * COLS + c] = self.cells[r * COLS + c];
+                    }
+                }
+                let blank = Cell { ch: b' ' as u32, style: self.style };
+                for c in 0..COLS {
+                    self.cells[top * COLS + c] = blank;
+                }
+                self.sync_text_memory();
+                if !takeover_active() {
+                    self.redraw_framebuffer();
+                }
+            }
             // ESC [?25l/h — 光标隐藏/显示（硬件层操作）
-            b'l' if subparam => {
-                self.disable_hw_cursor();
-            }
-            b'h' if subparam => {
-                self.enable_hw_cursor();
-            }
+            b'l' if subparam => match self.ansi.get_param_opt(0) {
+                Some(25) => self.disable_hw_cursor(),
+                Some(47) | Some(1049) => self.alt_screen_exit(),
+                _ => {}
+            },
+            b'h' if subparam => match self.ansi.get_param_opt(0) {
+                Some(25) => self.enable_hw_cursor(),
+                Some(47) | Some(1049) => self.alt_screen_enter(),
+                _ => {}
+            },
             _ => {}
+        }
+    }
+
+    /// 进入备用屏:保存主 cells 与光标,清空当前网格。
+    fn alt_screen_enter(&mut self) {
+        if self.alt_active {
+            return;
+        }
+        self.alt_cells = self.cells;
+        self.saved_cursor = (self.row, self.col);
+        self.cells = [Cell { ch: b' ' as u32, style: self.style }; COLS * ROWS];
+        self.alt_active = true;
+        self.row = 0;
+        self.col = 0;
+        self.margin_top = 0;
+        self.margin_bottom = ROWS - 1;
+        self.sync_text_memory();
+        if !takeover_active() {
+            self.redraw_framebuffer();
+        }
+    }
+
+    /// 退出备用屏:还原主 cells 与光标。
+    fn alt_screen_exit(&mut self) {
+        if !self.alt_active {
+            return;
+        }
+        self.cells = self.alt_cells;
+        self.alt_active = false;
+        self.row = self.saved_cursor.0.min(ROWS - 1);
+        self.col = self.saved_cursor.1.min(COLS - 1);
+        self.margin_top = 0;
+        self.margin_bottom = ROWS - 1;
+        self.sync_text_memory();
+        if !takeover_active() {
+            self.redraw_framebuffer();
         }
     }
 
@@ -746,9 +858,14 @@ impl Writer {
         match byte {
             b'\n' => {
                 self.col = 0;
-                self.row += 1;
-                if self.row >= ROWS {
-                    self.scroll();
+                if self.row >= self.margin_bottom {
+                    if self.row >= self.margin_top {
+                        self.scroll();
+                    } else {
+                        self.row = self.margin_bottom;
+                    }
+                } else {
+                    self.row += 1;
                 }
                 return;
             }

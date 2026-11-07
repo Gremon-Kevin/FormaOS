@@ -106,6 +106,20 @@ struct Ucr {
     /// TCG 下 ~100ms/次),而是 flush 时按 cell 全量重合成后整屏一次
     /// blit(~50ms)。
     full_redraw: bool,
+    /// 备用屏(Alt Screen):true 时当前 cells 为备用网格。
+    alt_active: bool,
+    /// 主屏网格副本(进入 Alt Screen 时保存主 cells,退出时还原)。
+    main_cells: Vec<Cell>,
+    /// 进入 Alt Screen 前保存的光标位置(1049 语义)。
+    saved_cursor: (usize, usize),
+    /// DECSTBM 滚动区域(上/下边界,含);默认整屏 0..rows-1。
+    margin_top: usize,
+    margin_bottom: usize,
+    /// DECSCUSR 光标样式:0=默认块,1=闪烁块,2=稳态块,3=闪烁下划线,
+    /// 4=稳态下划线,5=闪烁竖线,6=稳态竖线。
+    cursor_style: u8,
+    /// OSC 0/2 设置的终端标题。
+    title: Vec<u8>,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -238,6 +252,13 @@ impl Ucr {
             band_w,
             baseline: 0, // font_ready 时定(接管先于字体加载)
             full_redraw: false,
+            alt_active: false,
+            main_cells: alloc::vec![],
+            saved_cursor: (0, 0),
+            margin_top: 0,
+            margin_bottom: rows - 1,
+            cursor_style: 0,
+            title: alloc::vec![],
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -497,7 +518,17 @@ impl Ucr {
         match self.ansi.feed(byte) {
             ParserStep::Raw(b) => self.write_raw(b),
             ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
-            ParserStep::Osc => {}
+            ParserStep::Osc => {
+                let osc = self.ansi.get_osc();
+                // OSC 0/2:标题。去掉 "0;" / "2;" 前缀后保存。
+                let payload = if osc.len() > 1 && (osc[0] == b'0' || osc[0] == b'2') && osc[1] == b';' {
+                    &osc[2..]
+                } else {
+                    osc
+                };
+                self.title.clear();
+                self.title.extend_from_slice(payload);
+            }
             ParserStep::Consumed => {}
         }
     }
@@ -507,9 +538,15 @@ impl Ucr {
         match byte {
             b'\n' => {
                 self.col = 0;
-                self.row += 1;
-                if self.row >= self.rows {
-                    self.scroll();
+                if self.row >= self.margin_bottom {
+                    // 已在滚动区域底行:区域内滚动,光标停在底行。
+                    if self.row >= self.margin_top {
+                        self.scroll();
+                    } else {
+                        self.row = self.margin_bottom;
+                    }
+                } else {
+                    self.row += 1;
                 }
                 return;
             }
@@ -585,18 +622,24 @@ impl Ucr {
     /// 内容网格上移一行,末行清空。影子带**不做** 8MB copy_within:
     /// 满屏滚动曾是最大单笔开销(TCG 下每次 ~100ms)。改为标脏 +
     /// full_redraw,flush 时按 cell 全量重合成 + 整屏一次 blit。
+    /// 滚动区域(DECSTBM)内上移一行,底行清空。区域外的行保持不动。
+    /// 影子带不做 copy_within:标脏 + full_redraw,flush 时整域重合成。
     fn scroll(&mut self) {
-        for r in 1..self.rows {
+        let top = self.margin_top;
+        let bottom = self.margin_bottom;
+        for r in (top + 1)..=bottom {
             for c in 0..self.cols {
                 self.cells[(r - 1) * self.cols + c] = self.cells[r * self.cols + c];
             }
         }
         for c in 0..self.cols {
-            self.cells[(self.rows - 1) * self.cols + c] = Cell::space(self.style);
+            self.cells[bottom * self.cols + c] = Cell::space(self.style);
         }
-        self.dirty[self.rows - 1] = true;
+        for r in top..=bottom {
+            self.dirty[r] = true;
+        }
         self.full_redraw = true;
-        self.row = self.rows - 1;
+        self.row = bottom;
     }
 
     /// CSI 命令分派(与内核维护 console 同构;光标隐藏/显示改为本
@@ -641,16 +684,114 @@ impl Ucr {
                 // 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
                 self.ansi.apply_sgr(&mut self.style);
             }
+            // DECSTBM:ESC [ top ; bottom r,设置滚动区域。
+            b'r' if !subparam => {
+                let top = self.ansi.get_param_opt(0).unwrap_or(0);
+                let bottom = self.ansi.get_param_opt(1).unwrap_or(self.rows - 1);
+                let top = top.min(self.rows - 1);
+                let bottom = bottom.min(self.rows - 1);
+                if top < bottom {
+                    self.margin_top = top;
+                    self.margin_bottom = bottom;
+                }
+            }
+            // DECSCUSR:ESC [ n q,光标样式。
+            b'q' if !subparam => {
+                if let Some(n) = self.ansi.get_param_opt(0) {
+                    self.cursor_style = (n as u8).min(6);
+                }
+            }
+            // 列定位:ESC [ n G
+            b'G' | b'`' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = n.saturating_sub(1).min(self.cols - 1);
+            }
+            // 行定位:ESC [ n d
+            b'd' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.row = n.saturating_sub(1).min(self.rows - 1);
+            }
+            // 光标保存/恢复:ESC s / ESC u
+            b's' if !subparam => self.saved_cursor = (self.row, self.col),
+            b'u' if !subparam => {
+                self.row = self.saved_cursor.0.min(self.rows - 1);
+                self.col = self.saved_cursor.1.min(self.cols - 1);
+            }
+            // 下/上移并回车:ESC E / ESC F
+            b'E' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = 0;
+                self.row = (self.row + n).min(self.rows - 1);
+            }
+            b'F' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1);
+                self.col = 0;
+                self.row = self.row.saturating_sub(n);
+            }
+            // 区域上滚(S)/下滚(T):复用 scroll 语义的最小实现。
+            b'S' => self.scroll(),
+            b'T' => {
+                let top = self.margin_top;
+                let bottom = self.margin_bottom;
+                for r in (top..bottom).rev() {
+                    for c in 0..self.cols {
+                        self.cells[(r + 1) * self.cols + c] = self.cells[r * self.cols + c];
+                    }
+                }
+                for c in 0..self.cols {
+                    self.cells[top * self.cols + c] = Cell::space(self.style);
+                }
+                for r in top..=bottom {
+                    self.dirty[r] = true;
+                }
+                self.full_redraw = true;
+            }
             b'l' if subparam => {
-                // ESC[?25l — 隐藏光标
-                self.cur_visible = false;
+                match self.ansi.get_param_opt(0) {
+                    Some(25) => self.cur_visible = false,
+                    Some(47) | Some(1049) => self.alt_screen_exit(),
+                    _ => {}
+                }
             }
             b'h' if subparam => {
-                // ESC[?25h — 显示光标
-                self.cur_visible = true;
+                match self.ansi.get_param_opt(0) {
+                    Some(25) => self.cur_visible = true,
+                    Some(47) | Some(1049) => self.alt_screen_enter(),
+                    _ => {}
+                }
             }
             _ => {}
         }
+    }
+
+    /// 进入备用屏:保存主 cells 与光标,切换到空白备用网格。
+    fn alt_screen_enter(&mut self) {
+        if self.alt_active {
+            return;
+        }
+        self.main_cells = self.cells.clone();
+        self.saved_cursor = (self.row, self.col);
+        self.cells = alloc::vec![Cell::space(self.style); self.cols * self.rows];
+        self.alt_active = true;
+        self.row = 0;
+        self.col = 0;
+        self.margin_top = 0;
+        self.margin_bottom = self.rows - 1;
+        self.full_redraw = true;
+    }
+
+    /// 退出备用屏:还原主 cells 与光标。
+    fn alt_screen_exit(&mut self) {
+        if !self.alt_active {
+            return;
+        }
+        self.cells = core::mem::take(&mut self.main_cells);
+        self.alt_active = false;
+        self.row = self.saved_cursor.0.min(self.rows - 1);
+        self.col = self.saved_cursor.1.min(self.cols - 1);
+        self.margin_top = 0;
+        self.margin_bottom = self.rows - 1;
+        self.full_redraw = true;
     }
 
     /// ESC[0J 光标到屏尾 / ESC[2J 全清(光标归位)。写空格 + 标脏。
