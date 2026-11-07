@@ -23,8 +23,24 @@ fn tty_cursor_hide()  { tty_write(b"\x1b[?25l"); }
 fn tty_cursor_show()  { tty_write(b"\x1b[?25h"); }
 fn tty_clear_line()   { tty_write(b"\x1b[2K"); }
 fn tty_bold()         { tty_write(b"\x1b[1m"); }
+fn tty_dim()          { tty_write(b"\x1b[2m"); }
 fn tty_reset_attr()   { tty_write(b"\x1b[0m"); }
-fn tty_invert()       { tty_write(b"\x1b[7m"); }
+fn tty_fg_green()     { tty_write(b"\x1b[32m"); }
+fn tty_fg_red()       { tty_write(b"\x1b[31m"); }
+
+// 进入/退出备用屏幕（保存/恢复 shell 主屏幕，退出后不残留编辑器画面）。
+fn tty_enter_alt()    { tty_write(b"\x1b[?1049h"); }
+fn tty_exit_alt()     { tty_write(b"\x1b[?1049l"); }
+
+// OSC 2：设置窗口标题为文件名。
+fn tty_set_title(name: &[u8]) {
+    tty_write(b"\x1b]2;");
+    tty_write(name);
+    tty_write(b"\x07");
+}
+
+// 真彩深蓝底 + 白字（现代状态栏）。
+fn tty_status_colors() { tty_write(b"\x1b[48;2;32;40;64;97m"); }
 
 fn tty_move(row: usize, col: usize) {
     let mut buf = [0u8; 24];
@@ -57,6 +73,9 @@ fn u32_to_dec(mut v: u32, buf: &mut [u8]) -> usize {
 const TERM_COLS: usize = 80;
 const TERM_ROWS: usize = 24;
 const EDIT_ROWS: usize = TERM_ROWS - 2;
+// 行号槽宽度（右对齐行号 + 一个空格），正文区从其后开始。
+const GUTTER_W: usize = 4;
+const TEXT_COLS: usize = TERM_COLS - GUTTER_W;
 
 // -----------------------------------------------------------------------
 // 编辑器状 ?// -----------------------------------------------------------------------
@@ -70,6 +89,8 @@ struct Editor {
     filename: Vec<u8>,
     msg:      [u8; 80],
     msg_len:  usize,
+    // 消息着色：0=普通，1=成功(绿)，2=错误(红)
+    msg_kind: u8,
 }
 
 impl Editor {
@@ -84,13 +105,23 @@ impl Editor {
             filename: Vec::new(),
             msg:      [0u8; 80],
             msg_len:  0,
+            msg_kind: 0,
         }
     }
 
     fn set_msg(&mut self, s: &[u8]) {
+        self.msg_kind = 0;
         let n = s.len().min(79);
         self.msg[..n].copy_from_slice(&s[..n]);
         self.msg_len = n;
+    }
+    fn set_msg_ok(&mut self, s: &[u8]) {
+        self.set_msg(s);
+        self.msg_kind = 1;
+    }
+    fn set_msg_err(&mut self, s: &[u8]) {
+        self.set_msg(s);
+        self.msg_kind = 2;
     }
 
     fn num_lines(&self) -> usize { self.lines.len().max(1) }
@@ -151,14 +182,14 @@ impl Editor {
         if self.filename.is_empty() { self.set_msg(b"No filename"); return; }
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
         let fd = unsafe { libc::open((&self.filename).as_ptr() as *const libc::c_char, flags as libc::c_int, 0) };
-        if fd < 0 { self.set_msg(b"Save failed"); return; }
+        if fd < 0 { self.set_msg_err(b"Save failed"); return; }
         for (i, line) in self.lines.iter().enumerate() {
             unsafe { libc::write(fd as u32 as i32, (line).as_ptr() as *const libc::c_void, (line).len() as usize) };
             if i + 1 < self.lines.len() { unsafe { libc::write(fd as u32 as i32, (b"\n").as_ptr() as *const libc::c_void, (b"\n").len() as usize) }; }
         }
         unsafe { libc::close(fd as u32 as i32) };
         self.dirty = false;
-        self.set_msg(b"Saved");
+        self.set_msg_ok(b"Saved");
     }
 
     // -----------------------------------------------------------------------
@@ -268,7 +299,7 @@ impl Editor {
         if self.cy < self.row_off { self.row_off = self.cy; }
         if self.cy >= self.row_off + EDIT_ROWS { self.row_off = self.cy - EDIT_ROWS + 1; }
         if self.cx < self.col_off { self.col_off = self.cx; }
-        if self.cx >= self.col_off + TERM_COLS { self.col_off = self.cx - TERM_COLS + 1; }
+        if self.cx >= self.col_off + TEXT_COLS { self.col_off = self.cx - TEXT_COLS + 1; }
     }
 
     fn render(&mut self) {
@@ -280,19 +311,34 @@ impl Editor {
             let file_row = screen_row + self.row_off;
             tty_move(screen_row + 1, 1);
             tty_clear_line();
+
+            // 行号槽：当前行 bold 高亮，其余 dim；右对齐，末格留空格分隔。
+            if file_row == self.cy { tty_bold(); } else { tty_dim(); }
+            let mut gbuf = [b' '; GUTTER_W];
+            let mut nb = [0u8; 10];
+            let nd = u32_to_dec((file_row + 1) as u32, &mut nb);
+            let base = GUTTER_W - 1 - nd;
+            for k in 0..nd { gbuf[base + k] = nb[k]; }
+            tty_write(&gbuf);
+            tty_reset_attr();
+
+            // 正文从行号槽之后开始。
+            tty_move(screen_row + 1, GUTTER_W + 1);
             if file_row < self.lines.len() {
                 let line = &self.lines[file_row];
                 let start = self.col_off.min(line.len());
-                let end   = (start + TERM_COLS).min(line.len());
+                let end   = (start + TEXT_COLS).min(line.len());
                 tty_write(&line[start..end]);
             } else {
+                tty_dim();
                 tty_write(b"~");
+                tty_reset_attr();
             }
         }
 
-        // 状态栏（第 EDIT_ROWS+1 行）
+        // 状态栏（第 EDIT_ROWS+1 行）：真彩深蓝底 + 白字
         tty_move(EDIT_ROWS + 1, 1);
-        tty_invert(); tty_bold();
+        tty_status_colors(); tty_bold();
         let fname: &[u8] = if self.filename.is_empty() {
             b"[No Name]"
         } else {
@@ -314,13 +360,18 @@ impl Editor {
         tty_write(&rbuf[..rn]);
         tty_reset_attr();
 
-        // 消息栏（ ?EDIT_ROWS+2 行）
+        // 消息栏（第 EDIT_ROWS+2 行）：按类型着色
         tty_move(EDIT_ROWS + 2, 1);
         tty_clear_line();
-        if self.msg_len > 0 { tty_write(&self.msg[..self.msg_len]); }
+        if self.msg_len > 0 {
+            if self.msg_kind == 1 { tty_fg_green(); }
+            else if self.msg_kind == 2 { tty_fg_red(); }
+            tty_write(&self.msg[..self.msg_len]);
+            tty_reset_attr();
+        }
 
-        // 移动光标到实际位 ?
-        let cur_col = self.cx.saturating_sub(self.col_off) + 1;
+        // 移动光标到实际位置（正文列需加行号槽偏移）
+        let cur_col = self.cx.saturating_sub(self.col_off) + 1 + GUTTER_W;
         let cur_row = self.cy.saturating_sub(self.row_off) + 1;
         tty_move(cur_row, cur_col);
         tty_cursor_show();
@@ -384,7 +435,11 @@ fn main() {
         ed.set_msg(b"Ctrl-S save  Ctrl-Q quit  Ctrl-K del-line");
     }
 
+    // 进入备用屏幕（保存 shell 画面）并设置窗口标题。
+    tty_enter_alt();
     tty_clear();
+    let title_n = ed.filename.iter().position(|&b| b == 0).unwrap_or(ed.filename.len());
+    if title_n > 0 { tty_set_title(&ed.filename[..title_n]); }
     ed.render();
 
     let mut want_quit = false;
@@ -400,9 +455,10 @@ fn main() {
                     ed.render();
                     continue;
                 }
-                tty_clear();
-                tty_cursor_home();
+                tty_reset_attr();
                 tty_cursor_show();
+                tty_set_title(b"FormaOS");
+                tty_exit_alt();
                 return;
             }
             Key::Ctrl(b's') => { ed.save(); }
