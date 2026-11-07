@@ -537,6 +537,7 @@ impl Writer {
         match self.ansi.feed(byte) {
             ParserStep::Raw(b) => self.write_raw(b),
             ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
+            ParserStep::Osc => {}
             ParserStep::Consumed => {}
         }
         // self.paint_sw_cursor(); // disabled: hangs at dynlinker_entry

@@ -95,10 +95,15 @@ pub fn decode_utf8_step(st: &mut Utf8State, byte: u8) -> Utf8Step {
 // ANSI/CSI 转义解析状态机
 // ---------------------------------------------------------------------------
 
-/// CSI 参数上限(ESC [ 后最多累积 4 个参数)。
-pub const MAX_PARAMS: usize = 4;
+/// CSI 参数上限(ESC [ 后最多累积 32 个参数)。
+///
+/// 2026-11-07 由 4 提升至 32:真彩色 SGR(`38;2;r;g;b`)需要 5 个
+/// 参数槽,语法高亮/未来图形序列需要更多;旧值 4 会截断真彩序列。
+pub const MAX_PARAMS: usize = 32;
 /// 单参数最大十进制位数。
 pub const MAX_PARAM_LEN: usize = 8;
+/// OSC 载荷缓冲上限(标题等;超出部分丢弃但仍消费,不回退到 Normal)。
+pub const OSC_MAX: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum AnsiState {
@@ -107,6 +112,8 @@ enum AnsiState {
     CsiBracket, // 收到 ESC [
     CsiO,       // 收到 ESC O(SS3,方向键 backup,忽略)
     Param,      // 正在累积 CSI 参数
+    Osc,        // 收到 ESC ],累积 OSC 载荷
+    OscEsc,     // OSC 内收到 ESC,等待 '\'(ST 终结)
 }
 
 /// feed() 产出的事件。
@@ -120,6 +127,8 @@ pub enum ParserStep {
     /// subparam 标记 ESC [ ? 私有模式前缀。终结后参数缓冲保持原样,
     /// 调用方随即用 get_param 取值,直至下一条 ESC [ 才被复位。
     Csi { cmd: u8, nparam: usize, subparam: bool },
+    /// OSC 序列终结(BEL 或 ST):载荷经 get_osc() 读取。
+    Osc,
     /// 被转义状态机消费的字节(不上屏、不分派)。
     Consumed,
 }
@@ -132,6 +141,8 @@ pub struct AnsiParser {
     plens: [usize; MAX_PARAMS],
     nparam: usize,
     subparam: bool,
+    osc_buf: [u8; OSC_MAX],
+    osc_len: usize,
 }
 
 impl AnsiParser {
@@ -143,6 +154,8 @@ impl AnsiParser {
             plens: [0usize; MAX_PARAMS],
             nparam: 0,
             subparam: false,
+            osc_buf: [0u8; OSC_MAX],
+            osc_len: 0,
         }
     }
 
@@ -173,6 +186,12 @@ impl AnsiParser {
                     self.state = AnsiState::CsiO;
                     ParserStep::Consumed
                 }
+                b']' => {
+                    // OSC 开始:清空载荷缓冲
+                    self.state = AnsiState::Osc;
+                    self.osc_len = 0;
+                    ParserStep::Consumed
+                }
                 _ => {
                     self.state = AnsiState::Normal;
                     ParserStep::Consumed
@@ -182,6 +201,36 @@ impl AnsiParser {
             AnsiState::CsiO => {
                 self.state = AnsiState::Normal;
                 ParserStep::Consumed
+            }
+            // -------- OSC 载荷累积 --------
+            AnsiState::Osc => match byte {
+                0x07 => {
+                    // BEL 终结
+                    self.state = AnsiState::Normal;
+                    ParserStep::Osc
+                }
+                0x1B => {
+                    // 可能是 ST(ESC \)
+                    self.state = AnsiState::OscEsc;
+                    ParserStep::Consumed
+                }
+                _ => {
+                    if self.osc_len < OSC_MAX {
+                        self.osc_buf[self.osc_len] = byte;
+                        self.osc_len += 1;
+                    }
+                    ParserStep::Consumed
+                }
+            },
+            // -------- OSC 内 ESC 后,等待 '\' --------
+            AnsiState::OscEsc => {
+                self.state = AnsiState::Normal;
+                if byte == b'\\' {
+                    ParserStep::Osc
+                } else {
+                    // 畸形 ST:丢弃 OSC,不回送上屏
+                    ParserStep::Consumed
+                }
             }
             // -------- ESC [ 已收到,等待参数和命令 --------
             AnsiState::CsiBracket => match byte {
@@ -257,10 +306,115 @@ impl AnsiParser {
             Some(v) => v,
         }
     }
+
+    /// 读取最近一条 OSC 载荷(终结后调用,下一条 OSC 开始时被清空)。
+    pub fn get_osc(&self) -> &[u8] {
+        &self.osc_buf[..self.osc_len]
+    }
 }
 
 impl Default for AnsiParser {
     fn default() -> Self {
         AnsiParser::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec;
+    use std::vec::Vec;
+
+    fn collect(seq: &[u8]) -> Vec<ParserStep> {
+        let mut p = AnsiParser::new();
+        seq.iter().map(|&b| p.feed(b)).collect()
+    }
+
+    #[test]
+    fn plain_bytes_are_raw() {
+        let steps = collect(b"abc");
+        assert_eq!(steps, vec![ParserStep::Raw(b'a'), ParserStep::Raw(b'b'), ParserStep::Raw(b'c')]);
+    }
+
+    #[test]
+    fn csi_supports_more_than_four_params() {
+        // 真彩 SGR: ESC [ 38 ; 2 ; r ; g ; b m
+        let mut p = AnsiParser::new();
+        let mut last = ParserStep::Consumed;
+        for &b in b"\x1b[38;2;10;20;30m" {
+            last = p.feed(b);
+        }
+        match last {
+            ParserStep::Csi { cmd, nparam, subparam } => {
+                assert_eq!(cmd, b'm');
+                assert_eq!(nparam, 5);
+                assert!(!subparam);
+                assert_eq!(p.get_param(0, 0), 38);
+                assert_eq!(p.get_param(1, 0), 2);
+                assert_eq!(p.get_param(2, 0), 10);
+                assert_eq!(p.get_param(3, 0), 20);
+                assert_eq!(p.get_param(4, 0), 30);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn private_mode_flag() {
+        let mut p = AnsiParser::new();
+        let mut last = ParserStep::Consumed;
+        for &b in b"\x1b[?25h" {
+            last = p.feed(b);
+        }
+        match last {
+            ParserStep::Csi { subparam, cmd, .. } => {
+                assert!(subparam);
+                assert_eq!(cmd, b'h');
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn osc_terminated_by_bel() {
+        let mut p = AnsiParser::new();
+        let mut last = ParserStep::Consumed;
+        for &b in b"\x1b]0;hello\x07" {
+            last = p.feed(b);
+        }
+        assert_eq!(last, ParserStep::Osc);
+        assert_eq!(p.get_osc(), b"0;hello");
+    }
+
+    #[test]
+    fn osc_terminated_by_st() {
+        let mut p = AnsiParser::new();
+        let mut last = ParserStep::Consumed;
+        for &b in b"\x1b]2;title\x1b\\" {
+            last = p.feed(b);
+        }
+        assert_eq!(last, ParserStep::Osc);
+        assert_eq!(p.get_osc(), b"2;title");
+    }
+
+    #[test]
+    fn escape_inner_bytes_never_raw() {
+        let steps = collect(b"\x1b[31mX");
+        // 只有最后的 X 是 Raw,序列内全部 Consumed/Csi
+        assert!(steps[..steps.len() - 1].iter().all(|s| matches!(s, ParserStep::Consumed | ParserStep::Csi { .. })));
+        assert_eq!(*steps.last().unwrap(), ParserStep::Raw(b'X'));
+    }
+
+    #[test]
+    fn utf8_multibyte_decodes_once() {
+        let mut st = Utf8State::default();
+        let mut got = None;
+        for &b in "中".as_bytes() {
+            if let Utf8Step::Char(c) = decode_utf8_step(&mut st, b) {
+                got = Some(c);
+            }
+        }
+        assert_eq!(got, Some(0x4E2D));
     }
 }
