@@ -75,7 +75,10 @@ impl Registry {
 
     /// active 名称解析：显式 active 映射优先，缺失时回退到版本最高者（fpm-versioning.md 问题 A）。
     pub fn resolve(&self, name: &str) -> Option<&Entry> {
-        let candidates = self.by_name(name);
+        let mut candidates = self.by_name(name);
+        // 短名未命中时回退到 bundle_id，使 `fpm remove/info/run org.forma.hello`
+        // 与 `fpm install org.forma.hello` 用同一标识（name 优先，保持既有行为）。
+        if candidates.is_empty() { candidates = self.by_bundle_id(name); }
         if candidates.is_empty() { return None; }
         for entry in &candidates { if self.active.get(&entry.bundle_id) == Some(&entry.id) { return Some(entry); } }
         candidates.into_iter().max_by_key(|entry| Version::parse(&entry.version).ok())
@@ -93,4 +96,40 @@ impl Registry {
     }
 
     pub fn set_active(&mut self, bundle_id: &str, id: u32) { self.active.insert(bundle_id.into(), id); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u32, name: &str, bundle_id: &str) -> Entry {
+        Entry {
+            id,
+            bundle_type: "app".into(),
+            name: name.into(),
+            bundle_id: bundle_id.into(),
+            version: "1.0.0".into(),
+            path: format!("/Apps/user/{bundle_id}/1.0.0"),
+            flags: flags::ENABLED,
+            dep_count: 0,
+            process_refcount: 0,
+            resolved_runtimes: Vec::new(),
+            source_type: "local".into(),
+            manifest_hash: "00".into(),
+            system: false,
+        }
+    }
+
+    #[test]
+    fn resolve_by_name_then_bundle_id() {
+        let mut registry = Registry::default();
+        let id = registry.insert(entry(1, "Forma Hello", "org.forma.hello"));
+        registry.set_active("org.forma.hello", id);
+        // 短名优先
+        assert_eq!(registry.resolve("Forma Hello").map(|e| e.id), Some(id));
+        // 短名未命中时回退 bundle_id
+        assert_eq!(registry.resolve("org.forma.hello").map(|e| e.id), Some(id));
+        // 两者都不命中
+        assert!(registry.resolve("org.nothing").is_none());
+    }
 }

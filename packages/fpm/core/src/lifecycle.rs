@@ -213,6 +213,62 @@ pub fn gc(root: &Path, dry_run: bool) -> io::Result<Vec<Entry>> {
     Ok(eligible)
 }
 
+/// `fpm doctor` 单项检查结果（只读，不写 registry）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DoctorCheck {
+    pub bundle_id: String,
+    pub name: String,
+    pub healthy: bool,
+    pub issues: Vec<String>,
+}
+
+/// `fpm doctor` 汇总报告。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DoctorReport {
+    pub total: usize,
+    pub healthy: usize,
+    pub checks: Vec<DoctorCheck>,
+}
+
+/// 只读健康检查：目录/manifest 是否存在、manifest_hash 是否一致、绝对入口文件是否存在。
+pub fn doctor(root: &Path) -> io::Result<DoctorReport> {
+    let registry = Registry::load(&registry_path(root))?;
+    let mut checks = Vec::new();
+    for entry in &registry.entries {
+        let mut issues = Vec::new();
+        let dir = PathBuf::from(&entry.path);
+        if !dir.is_dir() { issues.push("install directory missing".into()); }
+        let manifest_file = dir.join("manifest.json");
+        let mut manifest_entry: Option<String> = None;
+        match fs::read(&manifest_file) {
+            Ok(raw) => {
+                match archive::manifest_hash(&raw) {
+                    Ok(actual) if actual != entry.manifest_hash => issues.push("manifest hash mismatch".into()),
+                    Ok(_) => {}
+                    Err(error) => issues.push(format!("manifest unreadable: {error}")),
+                }
+                if let Ok(parsed) = parse_manifest(std::str::from_utf8(&raw).unwrap_or("")) {
+                    manifest_entry = parsed.entry.clone();
+                }
+            }
+            Err(_) => issues.push("manifest.json missing".into()),
+        }
+        if let Some(exec) = manifest_entry {
+            if exec.starts_with('/') && !Path::new(&exec).exists() {
+                issues.push(format!("entry executable missing: {exec}"));
+            }
+        }
+        checks.push(DoctorCheck {
+            bundle_id: entry.bundle_id.clone(),
+            name: entry.name.clone(),
+            healthy: issues.is_empty(),
+            issues,
+        });
+    }
+    let healthy = checks.iter().filter(|check| check.healthy).count();
+    Ok(DoctorReport { total: checks.len(), healthy, checks })
+}
+
 pub fn set_enabled(root: &Path, name: &str, enabled: bool) -> io::Result<Entry> {
     set_flag(root, name, flags::ENABLED, enabled)
 }

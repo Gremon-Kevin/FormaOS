@@ -188,6 +188,7 @@ fn dispatch(args: &Args) -> Result<()> {
         "search" => cmd_search(&rest),
         "update" => cmd_update(args, &rest),
         "gc" => cmd_gc(args),
+        "doctor" => cmd_doctor(args),
         "enable" => cmd_toggle(args, &rest, true),
         "disable" => cmd_toggle(args, &rest, false),
         "autostart" => cmd_autostart(args, &rest),
@@ -456,6 +457,24 @@ fn cmd_gc(args: &Args) -> Result<()> {
     }
     for entry in &eligible { println!("{} {} {} {}", if args.boolean("dry-run") { "would collect" } else { "collected" }, entry.id, entry.name, entry.version); }
     println!("{} orphaned runtime instance(s)", eligible.len());
+    Ok(())
+}
+
+fn cmd_doctor(args: &Args) -> Result<()> {
+    let report = lifecycle::doctor(&args.root()).map_err(CliError::from)?;
+    if args.json() {
+        println!("{}", serde_json::to_string_pretty(&report).map_err(|error| CliError::new(1, error.to_string()))?);
+        return Ok(());
+    }
+    for check in &report.checks {
+        if check.healthy {
+            println!("{} {}", green(args, "ok  "), check.name);
+        } else {
+            println!("{} {}", yellow(args, "bad "), check.name);
+            for issue in &check.issues { println!("      - {issue}"); }
+        }
+    }
+    println!("doctor: {}/{} healthy", report.healthy, report.total);
     Ok(())
 }
 

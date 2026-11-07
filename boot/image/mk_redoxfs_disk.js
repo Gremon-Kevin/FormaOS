@@ -420,9 +420,9 @@ function writeFpmSeed(root) {
             source: { type: 'preinstalled', url: '' },
         };
         const mhash = sha256Hex(JSON.stringify(canonicalize(manifest)));
-        const mdir = path.join(root, 'Apps', 'system', name);
-        fs.mkdirSync(mdir, { recursive: true });
-        fs.writeFileSync(path.join(mdir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+        const appDir = `/Apps/system/${name}`;
+        fs.mkdirSync(path.join(root, 'Apps', 'system', name), { recursive: true });
+        fs.writeFileSync(path.join(root, 'Apps', 'system', name, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
         const assignedId = registry.next_id;
         registry.entries.push({
@@ -431,7 +431,7 @@ function writeFpmSeed(root) {
             name,
             bundle_id: id,
             version: FPM_PREINSTALL_VERSION,
-            path: realPath,
+            path: appDir,
             flags: 1 | 8, // ENABLED | SYSTEM
             dep_count: 0,
             process_refcount: 0,
@@ -447,6 +447,83 @@ function writeFpmSeed(root) {
     fs.mkdirSync(cfgDir, { recursive: true });
     fs.writeFileSync(path.join(cfgDir, 'registry.db'), JSON.stringify(registry, null, 2) + '\n');
     console.log(`redoxfs-image: fpm preinstalled seed (${names.length} bundles) -> Config/fpm/registry.db`);
+}
+
+// ===== 离线本地源（/Packages）=====
+// 构建期生成一个合法 .fap（ustar tar）与 sources.conf，使设备内可离线
+// `fpm install org.forma.hello` 跑通本地源解析→verify→stage→commit 闭环。
+function ustarHeader(name, size, mode) {
+    const h = Buffer.alloc(512);
+    h.write(name.slice(0, 100), 0, 100, 'utf8');
+    h.write(('0000' + mode.toString(8)).slice(-7) + '\0', 100, 8);
+    h.write('0000000\0', 108, 8);
+    h.write('0000000\0', 116, 8);
+    h.write(size.toString(8).padStart(11, '0') + '\0', 124, 12);
+    h.write('00000000000\0', 136, 12);
+    for (let i = 148; i < 156; i++) h[i] = 0x20;
+    h[156] = 0x30; // typeflag '0' regular file
+    h.write('ustar\0', 257, 6);
+    h.write('00', 263, 2);
+    h.write('root', 265, 32);
+    h.write('root', 297, 32);
+    h.write('0000000\0', 329, 8);
+    h.write('0000000\0', 337, 8);
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += h[i];
+    h.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8);
+    return h;
+}
+function buildUstar(files) {
+    const parts = [];
+    for (const f of files) {
+        parts.push(ustarHeader(f.name, f.data.length, f.mode || 0o644));
+        parts.push(f.data);
+        const pad = (512 - (f.data.length % 512)) % 512;
+        if (pad) parts.push(Buffer.alloc(pad));
+    }
+    parts.push(Buffer.alloc(1024));
+    return Buffer.concat(parts);
+}
+function writeLocalSource(root) {
+    // payload 复用一个真实 ELF（vol），作为包内 bin/hello。
+    const payloadSrc = path.join(root, 'System', 'bin', 'vol');
+    if (!fs.existsSync(payloadSrc)) return;
+    const payload = fs.readFileSync(payloadSrc);
+    const manifest = {
+        id: 'org.forma.hello',
+        name: 'Forma Hello',
+        type: 'app',
+        system: false,
+        version: '1.0.0',
+        arch: 'x86_64',
+        min_kernel_abi: 1,
+        permission_schema: 1,
+        entry: 'bin/hello',
+        files: ['bin/hello'],
+        checksums: { 'bin/hello': 'sha256-' + sha256Hex(payload) },
+        permissions: ['fs:read:/'],
+        source: { type: 'local', url: '' },
+    };
+    const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+    const fap = buildUstar([
+        { name: 'manifest.json', data: manifestBytes, mode: 0o644 },
+        { name: 'bin/hello', data: payload, mode: 0o755 },
+    ]);
+    const pkgDir = path.join(root, 'Packages');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'hello.fap'), fap);
+
+    const conf =
+        '[source "local-packages"]\n' +
+        'type = local\n' +
+        'path = /Packages\n' +
+        'priority = 100\n' +
+        'channel = stable\n' +
+        'arch = x86_64\n' +
+        'enabled = true\n\n';
+    fs.mkdirSync(path.join(root, 'Config', 'fpm'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'Config', 'fpm', 'sources.conf'), conf);
+    console.log('redoxfs-image: fpm local source -> Packages/hello.fap + Config/fpm/sources.conf');
 }
 
 // FormaOS 权限清单:Windows 宿主文件系统无法表达执行位与属主,镜像
@@ -524,6 +601,7 @@ function main() {
     fs.mkdirSync(root, { recursive: true });
     buildRoot(root, cli);
     writeFpmSeed(root);
+    writeLocalSource(root);
     writeSystemCache(root);
     // 必须在 run(ar, ...) 之前设置:redoxfs-ar 启动时读取该环境变量。
     process.env.FORMA_PERMFIX_MANIFEST = writePermfixManifest(root);
