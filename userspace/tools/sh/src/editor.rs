@@ -154,7 +154,7 @@ impl LineEditor {
     pub fn redraw_line(&self, prompt: &[u8]) {
         io::puts(b"\r\x1b[K");
         io::puts(prompt);
-        io::puts(&self.buf[..self.len]);
+        crate::highlight::write_highlighted(&self.buf[..self.len]);
         if self.len > self.cursor {
             let mut mv = [0u8; 12];
             let n = utils::fmt_esc_n(self.len - self.cursor, b'D', &mut mv);

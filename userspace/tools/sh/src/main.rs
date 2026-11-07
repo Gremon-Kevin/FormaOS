@@ -7,6 +7,7 @@ mod config;
 mod editor;
 mod completion;
 mod execute;
+mod highlight;
 mod history;
 mod jobs;
 mod utils;
