@@ -95,3 +95,47 @@ pub fn uninstall(id: u32) -> Result<(), i32> {
 pub fn count() -> usize {
     BUNDLE_REGISTRY.read().count
 }
+
+/// 校验单条实例（读锁）：检查安装路径、manifest 与所绑 runtime 实例是否存在。
+/// 返回 ABI 字节：total_len u32 | id u32 | valid u8 | reason_len u32 | reason bytes。
+/// 注：规范化 manifest_hash 与逐文件 checksum 比对随 prepare 事务落地后在此扩展。
+pub fn verify_bundle(id: u32) -> Vec<u8> {
+    use crate::fs_driver::FsBackend;
+    let reg = BUNDLE_REGISTRY.read();
+    let reason = match reg.by_id(id) {
+        None => "no such bundle",
+        Some(entry) => {
+            let backend = FsBackend::for_path(entry.path.as_str());
+            if backend.stat(entry.path.as_str()).is_err() {
+                "missing install path"
+            } else {
+                let manifest = alloc::format!("{}/manifest.json", entry.path);
+                match backend.stat(manifest.as_str()) {
+                    Ok(st) if !st.is_dir => {
+                        // 检查每个绑定 runtime 实例仍存在。
+                        let missing_rt = entry
+                            .resolved_runtime_ids
+                            .iter()
+                            .any(|rid| reg.by_id(*rid).is_none());
+                        if missing_rt {
+                            "missing runtime"
+                        } else {
+                            "ok"
+                        }
+                    }
+                    _ => "missing manifest",
+                }
+            }
+        }
+    };
+    let valid = if reason == "ok" { 1u8 } else { 0u8 };
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u32.to_le_bytes()); // total_len 占位
+    out.extend_from_slice(&id.to_le_bytes());
+    out.push(valid);
+    out.extend_from_slice(&(reason.len() as u32).to_le_bytes());
+    out.extend_from_slice(reason.as_bytes());
+    let total = out.len() as u32;
+    out[0..4].copy_from_slice(&total.to_le_bytes());
+    out
+}

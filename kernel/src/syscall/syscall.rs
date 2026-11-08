@@ -1301,11 +1301,19 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 Err(e) => e,
             }
         }
-        // prepare/commit/install_system/verify：内核 Ed25519 验签原语在第二阶段落地。
+        // prepare/commit/install_system：完整事务与签名校验在 K2 后续落地。
         n if n == abi::SYS_BUNDLE_PREPARE as u64
             || n == abi::SYS_BUNDLE_COMMIT as u64
-            || n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64
-            || n == abi::SYS_BUNDLE_VERIFY as u64 => ENOSYS,
+            || n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64 => ENOSYS,
+        n if n == abi::SYS_BUNDLE_VERIFY as u64 => {
+            // a=实例 id；b=out 指针（接收 VerifyResult 字节）。
+            let bytes = crate::fpm::syscalls::verify_bundle(a as u32);
+            if check_user_ptr(b, bytes.len() as u64).is_err() || copy_to_user(b, &bytes).is_err() {
+                EFAULT
+            } else {
+                bytes.len() as i32
+            }
+        }
         _ => {
             // 诊断：未实现的号（调用方可能在死循环里重试它）。
             ENOSYS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

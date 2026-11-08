@@ -64,6 +64,18 @@ impl<T> RwLock<T> {
         self.state.load(Ordering::Acquire) & READER_MASK
     }
 
+    /// 是否正被写者持有（诊断用）。
+    #[inline]
+    pub fn is_write_locked(&self) -> bool {
+        self.state.load(Ordering::Acquire) & WRITE_BIT != 0
+    }
+
+    /// 是否有任何持有者（写者或至少一名读者，诊断用）。
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.state.load(Ordering::Acquire) != 0
+    }
+
     /// 当前持写锁 CPU（None = 无写者）。仅诊断用。
     #[inline]
     pub fn writer(&self) -> Option<u32> {
@@ -187,7 +199,7 @@ impl<T> RwLock<T> {
         let saved_flags = Self::disable_interrupts();
         let mut backoff = 1u32;
         let mut spins: u32 = 0;
-        // 阶段一：把写位从 0 置 1（若已有读者，保留读者计数）。
+        // 阶段一：把写位从 0 置 1（若已有读者，保留读者计数；若其他写者占着则自旋）。
         loop {
             let cur = self.state.load(Ordering::Acquire);
             if cur & WRITE_BIT == 0 {
@@ -203,8 +215,18 @@ impl<T> RwLock<T> {
                 core::hint::spin_loop();
             }
             backoff = backoff.saturating_mul(2).min(64);
+            if spins < SLOW_SPINS {
+                spins += 1;
+                if spins == SLOW_SPINS {
+                    let owner = self.writer_owner.load(Ordering::Relaxed);
+                    crate::idt::serial_raw_hex_line("[RWLOCK] slow write (waiting writer) addr=", self as *const Self as u64);
+                    crate::idt::serial_raw_hex_line("[RWLOCK] current writer=", owner.wrapping_sub(1) as u64);
+                }
+            }
         }
-        // 阶段二：写位已持有，等待在途读者全部退出。
+        // 阶段二：写位已持有，等待在途读者全部退出。退避重新从最小开始。
+        backoff = 1;
+        spins = 0;
         while self.state.load(Ordering::Acquire) & READER_MASK != 0 {
             for _ in 0..backoff {
                 core::hint::spin_loop();
@@ -253,6 +275,12 @@ impl<T> Drop for RwReadGuard<'_, T> {
 
 impl<T> Drop for RwWriteGuard<'_, T> {
     fn drop(&mut self) {
+        // 正常协议下写者退出时在途读者应已全部离开：state 恰好只剩写位。
+        debug_assert_eq!(
+            self.lock.state.load(Ordering::Acquire) & READER_MASK,
+            0,
+            "RwLock write released while readers still present",
+        );
         self.lock.writer_owner.store(0, Ordering::Relaxed);
         // 写者退出：清写位（此刻读者计数应为 0，state 回到 0）。
         self.lock.state.fetch_and(!WRITE_BIT, Ordering::Release);

@@ -6,6 +6,7 @@
 pub mod codec;
 pub mod entry;
 pub mod syscalls;
+pub mod trust;
 
 use crate::sync::{RwLock, SpinLock};
 use crate::fs_driver::FsBackend;
