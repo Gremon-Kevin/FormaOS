@@ -1798,6 +1798,26 @@ procs[slot].vmas.clear();
         procs[slot].exe.push_str(path);
     }
 
+    // K3：按可执行路径解析并整体注入 bundle 身份与不可变权限策略；
+    // 未匹配到注册表的传统程序回落到基线（非 bundle）策略，不继承父进程身份。
+    match crate::fpm::syscalls::resolve_by_exe(path) {
+        Some((bid, instance, policy)) => {
+            procs[slot].bundle_id = bid;
+            procs[slot].bundle_instance = instance;
+            procs[slot].bundle_policy = policy;
+        }
+        None => {
+            procs[slot].bundle_id.clear();
+            procs[slot].bundle_instance = 0;
+            procs[slot].bundle_policy = alloc::sync::Arc::new(
+                crate::fpm::entry::PermissionPolicy {
+                    capabilities: 0,
+                    raw_rules: alloc::vec::Vec::new(),
+                },
+            );
+        }
+    }
+
     procs[slot].sig_handlers = [process::SIG_DFL; process::NSIG];
     procs[slot].sig_restorer = 0;
     procs[slot].sig_pending = 0;

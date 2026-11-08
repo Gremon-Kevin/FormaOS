@@ -96,6 +96,24 @@ pub fn count() -> usize {
     BUNDLE_REGISTRY.read().count
 }
 
+/// exec 凭证解析：按可执行文件绝对路径定位所属 bundle（路径位于其安装目录下，
+/// 或匹配其 command 的 entry_path）。返回 (bundle_id, instance, policy)。
+pub fn resolve_by_exe(
+    exe: &str,
+) -> Option<(alloc::string::String, u32, alloc::sync::Arc<PermissionPolicy>)> {
+    let reg = BUNDLE_REGISTRY.read();
+    let entry = reg.iter().find(|e| {
+        if exe.starts_with(e.path.as_str()) {
+            // 须在目录边界内（前缀后紧跟 '/' 或恰为目录）。
+            let rest = &exe[e.path.len()..];
+            rest.is_empty() || rest.starts_with('/')
+        } else {
+            e.commands.iter().any(|c| c.entry_path == exe)
+        }
+    })?;
+    Some((entry.bundle_id.clone(), entry.id, entry.policy.clone()))
+}
+
 /// 校验单条实例（读锁）：检查安装路径、manifest 与所绑 runtime 实例是否存在。
 /// 返回 ABI 字节：total_len u32 | id u32 | valid u8 | reason_len u32 | reason bytes。
 /// 注：规范化 manifest_hash 与逐文件 checksum 比对随 prepare 事务落地后在此扩展。

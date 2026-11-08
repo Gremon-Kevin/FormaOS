@@ -172,7 +172,20 @@ fn build_entry(manifest: &Json, install_path: &str, system: bool) -> Result<Bund
         _ => SOURCE_PREINSTALLED,
     };
 
-    let policy = Arc::new(PermissionPolicy { capabilities: 0, raw_rules: Vec::new() });
+    // 收集 manifest 声明的权限规则，按 NUL 分隔编码进 raw_rules 字节帧
+    // （K4 授权时切分解析，$SELF 运行期替换）。
+    let mut raw_rules = Vec::new();
+    if let Some(Json::Array(list)) = manifest.get("permissions") {
+        for p in list {
+            if let Some(rule) = p.as_str() {
+                if !raw_rules.is_empty() {
+                    raw_rules.push(0u8);
+                }
+                raw_rules.extend_from_slice(rule.as_bytes());
+            }
+        }
+    }
+    let policy = Arc::new(PermissionPolicy { capabilities: 0, raw_rules });
     let mut flags = FLAG_ENABLED;
     if system {
         flags |= FLAG_SYSTEM;

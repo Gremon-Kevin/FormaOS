@@ -6,6 +6,7 @@
 pub mod codec;
 pub mod entry;
 pub mod json;
+pub mod policy;
 pub mod syscalls;
 pub mod transaction;
 pub mod trust;

@@ -590,6 +590,15 @@ pub struct Process {
     /// Monotonic epoch used by dynlinker deferred reclamation.
     pub rtld_epoch: u64,
     pub caps: Vec<CapEntry>,
+    // -------------------------------------------------------------------
+    // FPM bundle identity（K3）：exec 时从注册表解析注入；空 = 传统程序。
+    // -------------------------------------------------------------------
+    /// 所属 bundle 的反向域名 id（空字符串表示非 bundle 进程）。
+    pub bundle_id: alloc::string::String,
+    /// 所属 bundle 实例 id（0 = 无；fpm 注册表权威）。
+    pub bundle_instance: u32,
+    /// exec 时整体注入的不可变权限策略；传统程序为基线策略。
+    pub bundle_policy: alloc::sync::Arc<crate::fpm::entry::PermissionPolicy>,
 }
 
 impl Process {
@@ -643,6 +652,12 @@ impl Process {
             rtld_fini: 0,
             rtld_epoch: 1,
             caps: Vec::new(),
+            bundle_id: alloc::string::String::new(),
+            bundle_instance: 0,
+            bundle_policy: alloc::sync::Arc::new(crate::fpm::entry::PermissionPolicy {
+                capabilities: 0,
+                raw_rules: alloc::vec::Vec::new(),
+            }),
         }
     }
     pub fn is_alive(&self) -> bool {

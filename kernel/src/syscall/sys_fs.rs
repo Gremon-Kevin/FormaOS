@@ -1299,6 +1299,39 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     }
     let path = str_from_buf(&pbuf);
 
+    // K4：按 bundle 权限策略强制文件系统授权（同一次解析内完成，避免 TOCTOU）。
+    // K4：按 bundle 权限策略强制文件系统授权（同一次解析内完成，避免 TOCTOU）。
+    // 关中断的进程表锁内只复制栈数据、克隆 Arc（不做堆分配）；所有 String
+    // 构造与授权判断都在锁外、中断开启的上下文进行。
+    let (cwd_buf, cwd_len, bid_buf, bid_len, policy) = {
+        let Some(slot) = current_proc_slot() else { return ESRCH; };
+        let table = process::table_locked();
+        let cwd = table[slot].cwd.as_str().as_bytes();
+        let mut cbuf = [0u8; 512];
+        let cl = cwd.len().min(cbuf.len());
+        cbuf[..cl].copy_from_slice(&cwd[..cl]);
+        let bid = table[slot].bundle_id.as_bytes();
+        let mut bbuf = [0u8; 128];
+        let bl = bid.len().min(bbuf.len());
+        bbuf[..bl].copy_from_slice(&bid[..bl]);
+        (cbuf, cl, bbuf, bl, table[slot].bundle_policy.clone())
+    };
+    {
+        let cwd = core::str::from_utf8(&cwd_buf[..cwd_len]).unwrap_or("/");
+        let bid = core::str::from_utf8(&bid_buf[..bid_len]).unwrap_or("");
+        let abs = if path.starts_with('/') {
+            alloc::string::String::from(path)
+        } else if cwd == "/" {
+            alloc::format!("/{}", path)
+        } else {
+            alloc::format!("{}/{}", cwd, path)
+        };
+        let write = (flags & 0x0003) != 0 || (flags & 0x0040) != 0 || (flags & 0x0200) != 0;
+        if !policy.authorize_fs(write, &abs, bid) {
+            return EPERM;
+        }
+    }
+
     // Sandbox: /dev and /sys are device/control surfaces, not ordinary files.
     if crate::security::sandbox_denied(abi::security::SB_NO_DEV)
         && (path == "/dev"
