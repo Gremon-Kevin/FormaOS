@@ -1253,6 +1253,59 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_GETSOCKOPT as u64 => sys_socket::sys_getsockopt(a, b, c, d, e),
         n if n == abi::SYS_SETSOCKOPT as u64 => sys_socket::sys_setsockopt(a, b, c, d, e),
         n if n == abi::SYS_SHUTDOWN as u64 => sys_socket::sys_shutdown(a, b),
+        // ---- Bundle 包管理（内核 BundleRegistry） ----
+        n if n == abi::SYS_BUNDLE_QUERY as u64 => {
+            // a=key 指针（0 时按 d 中的实例 id 查询）；b=out 指针；c=out_len。
+            let mut bad_user_ptr = false;
+            let maybe: Option<alloc::vec::Vec<u8>> = if a == 0 {
+                crate::fpm::syscalls::query_by_id(d as u32)
+            } else {
+                let mut kbuf = [0u8; 256];
+                if copy_from_user(a, &mut kbuf).is_err() {
+                    bad_user_ptr = true;
+                    None
+                } else {
+                    let len = kbuf.iter().position(|&x| x == 0).unwrap_or(kbuf.len());
+                    crate::fpm::syscalls::query_by_key(&kbuf[..len])
+                }
+            };
+            if bad_user_ptr {
+                EFAULT
+            } else {
+                match maybe {
+                    Some(bytes) => {
+                        if check_user_ptr(b, bytes.len() as u64).is_err()
+                            || copy_to_user(b, &bytes).is_err()
+                        {
+                            EFAULT
+                        } else {
+                            bytes.len() as i32
+                        }
+                    }
+                    None => ENOENT,
+                }
+            }
+        }
+        n if n == abi::SYS_BUNDLE_LIST as u64 => {
+            // a=out 指针；b=out_len。
+            let bytes = crate::fpm::syscalls::list_all();
+            if check_user_ptr(a, bytes.len() as u64).is_err() || copy_to_user(a, &bytes).is_err() {
+                EFAULT
+            } else {
+                bytes.len() as i32
+            }
+        }
+        n if n == abi::SYS_BUNDLE_UNINSTALL as u64 => {
+            match crate::fpm::syscalls::uninstall(a as u32) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        // prepare/commit/install_system/verify：内核 Ed25519 验签原语在第二阶段落地。
+        n if n == abi::SYS_BUNDLE_PREPARE as u64
+            || n == abi::SYS_BUNDLE_COMMIT as u64
+            || n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64
+            || n == abi::SYS_BUNDLE_VERIFY as u64 => ENOSYS,
         _ => {
             // 诊断：未实现的号（调用方可能在死循环里重试它）。
             ENOSYS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

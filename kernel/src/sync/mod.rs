@@ -11,7 +11,9 @@
 pub mod condvar;
 pub mod gate;
 pub mod mutex;
+pub mod rwlock;
 pub mod spinlock;
 
 pub use gate::BlockGate;
+pub use rwlock::{RwLock, RwReadGuard, RwWriteGuard};
 pub use spinlock::{SpinLock, SpinLockGuard};

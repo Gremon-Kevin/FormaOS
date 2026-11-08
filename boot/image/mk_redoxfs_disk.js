@@ -404,6 +404,7 @@ function writeFpmSeed(root) {
     if (!names.length) return;
 
     const registry = { next_id: 1, entries: [], active: {} };
+    const kernelSeeds = [];
     for (const name of names) {
         const id = `com.forma.${name}`;
         const realPath = `/System/bin/${name}`;
@@ -444,12 +445,92 @@ function writeFpmSeed(root) {
             system: true,
         });
         registry.active[id] = assignedId;
+        kernelSeeds.push({
+            id: assignedId,
+            type: 0, // TYPE_APP
+            name,
+            bundle_id: id,
+            version: FPM_PREINSTALL_VERSION,
+            path: appDir,
+            flags: 1 | 8, // ENABLED | SYSTEM
+            source_type: 0, // SOURCE_PREINSTALLED
+            min_kernel_abi: 1,
+            manifest_hash: hexToBytes(mhash),
+        });
         registry.next_id += 1;
     }
     const cfgDir = path.join(root, 'Config', 'fpm');
     fs.mkdirSync(cfgDir, { recursive: true });
     fs.writeFileSync(path.join(cfgDir, 'registry.db'), JSON.stringify(registry, null, 2) + '\n');
     console.log(`redoxfs-image: fpm preinstalled seed (${names.length} bundles) -> Config/fpm/registry.db`);
+    fs.writeFileSync(path.join(cfgDir, 'registry.kernel'), buildFpmrFrame(kernelSeeds, registry.next_id));
+    console.log(`redoxfs-image: fpm kernel FPMR seed (${kernelSeeds.length} bundles) -> Config/fpm/registry.kernel`);
+}
+
+// ===== FPMR 二进制帧编码（严格对齐 kernel/src/fpm/codec.rs）=====
+function hexToBytes(hex) {
+    const out = Buffer.alloc(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+        out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    }
+    return out;
+}
+
+// 小端写入的累积缓冲。
+class Le {
+    constructor() { this.parts = []; }
+    u8(v) { const b = Buffer.alloc(1); b.writeUInt8(v >>> 0, 0); this.parts.push(b); }
+    u16(v) { const b = Buffer.alloc(2); b.writeUInt16LE(v >>> 0, 0); this.parts.push(b); }
+    u32(v) { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); this.parts.push(b); }
+    u64(v) { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); this.parts.push(b); }
+    raw(b) { this.parts.push(Buffer.from(b)); }
+    lenBytes(b) { this.u32(b.length); this.raw(b); }
+    buffer() { return Buffer.concat(this.parts); }
+}
+
+function encodeFpmrEntry(e) {
+    const w = new Le();
+    w.u32(e.id);
+    w.u8(e.type);
+    // name 固定 64 字节（NAME_LEN），截断后补零。
+    const nameBuf = Buffer.alloc(64);
+    nameBuf.write(e.name, 0, 64, 'utf8');
+    w.raw(nameBuf);
+    w.lenBytes(Buffer.from(e.bundle_id, 'utf8'));
+    const [maj, min, pat] = e.version.split('.').map(n => parseInt(n, 10) || 0);
+    w.u16(maj); w.u16(min); w.u16(pat);
+    w.lenBytes(Buffer.from(e.path, 'utf8'));
+    w.u32(e.flags);
+    w.u32(0); // dep_count
+    w.u8(e.source_type);
+    w.u16(e.min_kernel_abi);
+    // policy：capabilities u64 + 空 raw_rules。
+    w.u64(0);
+    w.u32(0);
+    w.raw(e.manifest_hash); // 32 字节 manifest_hash
+    w.u32(0); // files count
+    w.u32(0); // resolved runtime ids count
+    w.u32(0); // commands count
+    return w.buffer();
+}
+
+function buildFpmrFrame(entries, nextId) {
+    const payload = new Le();
+    payload.u32(nextId);
+    payload.u32(entries.length); // count
+    payload.u32(entries.length); // entry_count
+    for (const e of entries) payload.raw(encodeFpmrEntry(e));
+    const payloadBuf = payload.buffer();
+
+    const head = new Le();
+    head.raw(Buffer.from('FPMR', 'ascii'));
+    head.u16(1); // schema
+    head.u64(0); // sequence
+    head.u32(payloadBuf.length);
+    const headBuf = head.buffer();
+
+    const digest = crypto.createHash('sha256').update(Buffer.concat([headBuf, payloadBuf])).digest();
+    return Buffer.concat([headBuf, payloadBuf, digest]);
 }
 
 // ===== fpm 信任根种子（/Config/fpm/trust/trust.json）=====
@@ -734,11 +815,15 @@ function writeGpt(fd, diskSectors, rootLba, partitionSectors) {
     fs.writeSync(fd, ents, 0, ents.length, (diskSectors - 1 - entrySectors) * SECT);
 }
 
-try {
+if (require.main === module) {
+  try {
     main();
-} catch (error) {
+  } catch (error) {
     // 打完整堆栈:曾因只打 message 无法定位 BigInt 混算崩溃点
     console.error(error.stack || error.message);
     fs.rmSync(TEMP, { recursive: true, force: true });
     process.exitCode = 1;
+  }
 }
+
+module.exports = { buildFpmrFrame, hexToBytes, Le, encodeFpmrEntry };

@@ -29,5 +29,9 @@ concore = { path = "../shared/concore" }
 redoxfs = { path = "../third_party/redoxfs", default-features = false, features = ["log"] }
 redox_syscall = { version = "0.9.0", default-features = false }
 chacha20 = { version = "0.10.1", default-features = false, features = ["cipher"] }
+# Ed25519 包签名验证（内核态 prepare 原语；版本与 dynlinker 对齐）
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }
+# SHA-256：registry 帧完整性、manifest/文件 checksum
+sha2 = { version = "0.10.8", default-features = false }
 # FAT32 读写/格式化(no_std 自带 io 抽象;LFN+unicode 长文件名)
 fatfs = { git = "https://github.com/rafalh/rust-fatfs", default-features = false, features = ["alloc"] }

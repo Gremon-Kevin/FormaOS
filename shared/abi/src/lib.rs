@@ -422,9 +422,20 @@ pub const SYS_SNAP_DELETE: u32 = 730;
 pub const SYS_BLK_FLUSH: u32 = 731;
 pub const IOQ_MAX_BATCH: u32 = 16;
 
+// ---- Bundle 包管理（内核 BundleRegistry，924-930） ----
+// 注册表由内核 RwLock 保护；prepare/commit/uninstall 走写锁，query/list/verify 走读锁。
+pub const SYS_BUNDLE_PREPARE: u32 = 924;        // 暂存 manifest + 内核态 Ed25519 验签，分配实例 ID
+pub const SYS_BUNDLE_COMMIT: u32 = 925;         // 校验 payload 就位，写入注册表并持久化，增 dep_count
+pub const SYS_BUNDLE_INSTALL_SYSTEM: u32 = 926; // init/系统升级专用，构造 system=true 条目
+pub const SYS_BUNDLE_UNINSTALL: u32 = 927;      // 删除条目，runtime 校验 dep_count，app 减引用
+pub const SYS_BUNDLE_QUERY: u32 = 928;          // 按 id/bundle_id@version/名称/alias 查询
+pub const SYS_BUNDLE_LIST: u32 = 929;           // 枚举所有已注册 bundle
+pub const SYS_BUNDLE_VERIFY: u32 = 930;         // 校验 manifest/入口/依赖与文件 checksum
+
 // ---- 预留区（尚未实现，禁止占用） ----
 // 883-899  扩展预留
 // 900-907  媒体管线预留（共享帧 + devmgr 服务）
 // 908-915  IOQ 完成队列（908-910 已实现，911-915 预留）
 // 916-923  AI 加速器预留
+// 924-930  Bundle 包管理（已分配）
 

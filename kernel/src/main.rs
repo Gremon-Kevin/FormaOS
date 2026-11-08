@@ -197,6 +197,9 @@ mod time;
 mod driver;
 #[path = "core/kmod.rs"]
 mod kmod;
+// Bundle 包管理：内核态 BundleRegistry + 签名验证原语
+#[path = "fpm/mod.rs"]
+pub mod fpm;
 #[path = "debug/mod.rs"]
 mod debug;
 
@@ -261,6 +264,8 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
             crate::dmesg::log(crate::dmesg::LOG_ERR, "[RedoxFS] mount failed");
         }
     }
+    // 根 FS 已挂载：在进入用户态前一次性加载内核 BundleRegistry（缺失/损坏则空表降级）。
+    fpm::load_boot();
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
     // P4:xHCI 主机控制器(硬件层 .kmod 从 /System/drivers/kernel/ 装载;
