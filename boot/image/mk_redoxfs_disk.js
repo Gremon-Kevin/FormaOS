@@ -19,7 +19,10 @@ const ROOT_LBA = 1024;
 // 权限问题。留 50% 余量。
 const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 384 * 1024 * 1024;
 const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
-const TRUSTED_CACHE_PUBLIC_KEY = '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
+// 默认信任锚；可用 FORMAOS_CACHE_PUBLIC_KEY 覆盖（配合 FORMAOS_CACHE_PRIVATE_KEY
+// 做本地 trusted 启动链闭环验证）。
+const TRUSTED_CACHE_PUBLIC_KEY = process.env.FORMAOS_CACHE_PUBLIC_KEY
+    || '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
 // 私钥本地保存(gitignored);存在即自动用于签名 generation/closure。
 const CACHE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-cache-key.pem');
 
@@ -449,6 +452,29 @@ function writeFpmSeed(root) {
     console.log(`redoxfs-image: fpm preinstalled seed (${names.length} bundles) -> Config/fpm/registry.db`);
 }
 
+// ===== fpm 信任根种子（/Config/fpm/trust/trust.json）=====
+// dynlinker 启动时从这里读取 role=runtime 的公钥验签 generation/closure，
+// 不再内嵌硬编码信任根。公钥是公开信息，无论是否提供缓存私钥都写入，
+// 保证信任根在任何构建下可达；后续可经 `fpm system trust` 管理轮换/撤销。
+function writeFpmTrust(root) {
+    const trustDir = path.join(root, 'Config', 'fpm', 'trust');
+    fs.mkdirSync(trustDir, { recursive: true });
+    const store = {
+        root: null,
+        keys: [
+            {
+                key_id: 'forma-runtime',
+                public_key: TRUSTED_CACHE_PUBLIC_KEY,
+                epoch: 1,
+                role: 'runtime',
+            },
+        ],
+        revoked: [],
+    };
+    fs.writeFileSync(path.join(trustDir, 'trust.json'), JSON.stringify(store, null, 2) + '\n');
+    console.log('redoxfs-image: fpm trust seed (runtime key) -> Config/fpm/trust/trust.json');
+}
+
 // ===== 离线本地源（/Packages）=====
 // 构建期生成一个合法 .fap（ustar tar）与 sources.conf，使设备内可离线
 // `fpm install org.forma.hello` 跑通本地源解析→verify→stage→commit 闭环。
@@ -601,6 +627,7 @@ function main() {
     fs.mkdirSync(root, { recursive: true });
     buildRoot(root, cli);
     writeFpmSeed(root);
+    writeFpmTrust(root);
     writeLocalSource(root);
     writeSystemCache(root);
     // 必须在 run(ar, ...) 之前设置:redoxfs-ar 启动时读取该环境变量。
