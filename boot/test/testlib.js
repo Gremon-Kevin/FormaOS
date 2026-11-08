@@ -884,7 +884,7 @@ function ensureVolumeFixtures() {
 }
 
 module.exports = {
-  Vm, sleep, waitScreen, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
+  Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
   ensureVolumeFixtures, ROOT, QEMU,
 };
