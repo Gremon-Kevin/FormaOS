@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use crate::os;
+use crate::trustroot;
 
 const PATH: &[u8] = b"/State/cache/dynlinker.generation\0";
 const CLOSURE_PATH: &[u8] = b"/State/cache/dynlinker.closure\0";
@@ -9,11 +10,6 @@ const MAX_BYTES: usize = 256 * 1024;
 const TARGET: &[u8] = b"x86_64-forma";
 const ABI: u32 = 1;
 const PAGE_SIZE: u32 = 4096;
-
-// Release builds are accepted only when signed by this embedded public key.
-const TRUSTED_PUBLIC_KEY: [u8; 32] = [
-    0x91, 0x2f, 0xda, 0xbf, 0xc1, 0x02, 0xbf, 0x46, 0xe6, 0xea, 0x3f, 0x63, 0x1f, 0xe9, 0x77, 0xe5, 0x20, 0xef, 0xd1, 0x1f, 0xb6, 0xd7, 0x58, 0x95, 0xfb, 0x15, 0x2c, 0xf1, 0xc8, 0x39, 0x8d, 0xa1,
-];
 
 #[derive(Clone, Copy)]
 pub(crate) struct ImageIdentity {
@@ -48,7 +44,8 @@ impl Generation {
 
     pub(crate) fn load() -> Option<Self> {
         let bytes = read_file()?;
-        parse_and_verify(&bytes)
+        let key = load_verifying_key()?;
+        parse_and_verify(&bytes, &key)
     }
 
     /// Read only the generation ID line without ed25519 verification.
@@ -95,8 +92,15 @@ impl Generation {
 
     pub(crate) fn load_closure() -> Option<LaunchClosure> {
         let raw = read_path(CLOSURE_PATH)?;
-        parse_closure(&raw)
+        let key = load_verifying_key()?;
+        parse_closure(&raw, &key)
     }
+}
+
+/// Load the runtime signing key from the fpm trust store.
+fn load_verifying_key() -> Option<VerifyingKey> {
+    let bytes = trustroot::runtime_public_key()?;
+    VerifyingKey::from_bytes(&bytes).ok()
 }
 
 fn read_file() -> Option<Vec<u8>> {
@@ -133,7 +137,7 @@ fn read_path(path: &[u8]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn parse_and_verify(raw: &[u8]) -> Option<Generation> {
+fn parse_and_verify(raw: &[u8], trusted_key: &VerifyingKey) -> Option<Generation> {
     let body_end = raw.windows(4).position(|window| window == b"SIG=")?;
     let body = raw.get(..body_end)?;
     if !body.starts_with(MAGIC) {
@@ -169,8 +173,7 @@ fn parse_and_verify(raw: &[u8]) -> Option<Generation> {
     }
     let signature =
         decode_hex_fixed::<64>(raw.get(body_end + 4..)?.split(|b| *b == b'\n').next()?)?;
-    let key = VerifyingKey::from_bytes(&TRUSTED_PUBLIC_KEY).ok()?;
-    key.verify(body, &Signature::from_bytes(&signature)).ok()?;
+    trusted_key.verify(body, &Signature::from_bytes(&signature)).ok()?;
     Some(Generation {
         id: id?,
         images,
@@ -178,7 +181,7 @@ fn parse_and_verify(raw: &[u8]) -> Option<Generation> {
     })
 }
 
-fn parse_closure(raw: &[u8]) -> Option<LaunchClosure> {
+fn parse_closure(raw: &[u8], trusted_key: &VerifyingKey) -> Option<LaunchClosure> {
     const CLOSURE_MAGIC: &[u8] = b"FORMAOS-CLOSURE 1\n";
     let body_end = raw.windows(4).position(|window| window == b"SIG=")?;
     let body = raw.get(..body_end)?;
@@ -216,8 +219,7 @@ fn parse_closure(raw: &[u8]) -> Option<LaunchClosure> {
     }
     let signature =
         decode_hex_fixed::<64>(raw.get(body_end + 4..)?.split(|b| *b == b'\n').next()?)?;
-    let key = VerifyingKey::from_bytes(&TRUSTED_PUBLIC_KEY).ok()?;
-    key.verify(body, &Signature::from_bytes(&signature)).ok()?;
+    trusted_key.verify(body, &Signature::from_bytes(&signature)).ok()?;
     Some(LaunchClosure {
         generation: generation?,
         images,

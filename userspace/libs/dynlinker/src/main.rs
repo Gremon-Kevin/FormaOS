@@ -18,6 +18,7 @@ mod runtime;
 mod socache;
 mod symbol;
 mod tls;
+mod trustroot;
 mod types;
 
 use alloc::{boxed::Box, vec::Vec};
