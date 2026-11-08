@@ -892,6 +892,15 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     if nr == abi::SYS_LSEEK as u64 {
         return sys_lseek(a as u32, b as i64, c as u32) as u64;
     }
+    // 读取用户传入的 NUL 结尾路径（最多 4095 字节）。
+    let read_path = |ptr: u64| -> Result<alloc::string::String, i32> {
+        let mut pbuf = [0u8; 4096];
+        if copy_from_user(ptr, &mut pbuf).is_err() {
+            return Err(EFAULT);
+        }
+        let len = pbuf.iter().position(|&x| x == 0).unwrap_or(pbuf.len());
+        alloc::string::String::from_utf8(pbuf[..len].to_vec()).map_err(|_| EFAULT)
+    };
     let ret: i32 = match nr {
         n if n == abi::SYS_EXIT as u64 => sys_exit(a as i32),
         n if n == abi::SYS_FORK as u64 => {
@@ -1301,10 +1310,36 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 Err(e) => e,
             }
         }
-        // prepare/commit/install_system：完整事务与签名校验在 K2 后续落地。
-        n if n == abi::SYS_BUNDLE_PREPARE as u64
-            || n == abi::SYS_BUNDLE_COMMIT as u64
-            || n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64 => ENOSYS,
+        n if n == abi::SYS_BUNDLE_PREPARE as u64 => {
+            // a=manifest 路径；返回 token。
+            match read_path(a) {
+                Ok(p) => match crate::fpm::transaction::prepare(&p) {
+                    Ok(token) => token as i32,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            }
+        }
+        n if n == abi::SYS_BUNDLE_COMMIT as u64 => {
+            // a=token；b=final_path 指针；返回新实例 id。
+            match read_path(b) {
+                Ok(p) => match crate::fpm::transaction::commit(a, &p) {
+                    Ok(id) => id as i32,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            }
+        }
+        n if n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64 => {
+            // a=manifest 路径；返回实例 id。
+            match read_path(a) {
+                Ok(p) => match crate::fpm::transaction::install_system(&p) {
+                    Ok(id) => id as i32,
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            }
+        }
         n if n == abi::SYS_BUNDLE_VERIFY as u64 => {
             // a=实例 id；b=out 指针（接收 VerifyResult 字节）。
             let bytes = crate::fpm::syscalls::verify_bundle(a as u32);

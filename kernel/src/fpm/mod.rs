@@ -5,7 +5,9 @@
 // 由 REGISTRY_COMMIT 串行执行 tmp→write→rename（写锁内禁止 FS I/O）。
 pub mod codec;
 pub mod entry;
+pub mod json;
 pub mod syscalls;
+pub mod transaction;
 pub mod trust;
 
 use crate::sync::{RwLock, SpinLock};
