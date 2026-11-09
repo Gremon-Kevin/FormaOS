@@ -2329,11 +2329,13 @@ A/B：
 | `-accel tcg,thread=multi`（默认） | 5/5 失败，其中 2 次是 QEMU abort |
 | `-accel tcg,thread=single` | 4/4 失败（abort 依旧出现） |
 | `-cpu qemu64` | 2/2 abort |
-| **不带 xHCI（`FORMA_NO_XHCI=1`）** | **2/2 QEMU 存活**，guest 正常启动 |
+| **不带 xHCI（`FORMA_NO_XHCI=1`）** | 当时 2/2 QEMU 存活（74/92 s，guest 到 `after-user`）；稍后同一配置又 3/3 abort |
 
-结论：**宿主 abort 由 QEMU 的 xHCI/USB 模拟路径触发**，与内核无关
-（单线程 TCG、CPU 型号都不能规避；去掉控制器就消失）。本机 QEMU 是
-`11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主环境缺陷。
+结论：**宿主 abort 与 xHCI/USB、AHCI 等设备 I/O 路径相关，且随宿主状态
+漂移**（同一配置先稳定、后必现）。本机 QEMU 是
+`11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主环境缺陷；
+abort 点始终在 **init 首次大量磁盘 I/O（写 boot.log）** 附近。已排除：
+MTTCG、`-cpu max`、socket 串口、`tb-size`、WHPX。
 
 > 踩坑：`noxhci` 臂必须给 AHCI 上的 ESP 加 `bootindex=1`，否则 OVMF 会
 > 掉进 "EFI Internal Shell"（串口停在 `Shell>`），看起来"不 abort"，其实
@@ -2341,11 +2343,11 @@ A/B：
 
 处置建议：
 
-- 正式使用时优先换正式版 QEMU（11.0.x release / 10.x），本仓库不做规避；
-- 需要在本机继续调内核时，用 `FORMA_NO_XHCI=1`（串口登录）跑，
-  这样 QEMU 稳定、guest 的问题可以正常复现；
+- 正式使用时换正式版 QEMU（11.0.x release / 10.x）；本仓库不做规避；
 - `smpdaemon.js` 新增 `FORMA_DAEMON_RETRY_QEMU=<n>`：识别到宿主 abort 时
-  自动重试，不把环境失败计入内核失败。
+  自动重试，不把环境失败计入内核失败；
+- 探针现在会在 QEMU 一退出时立刻放弃（7 s 出结果），并记录
+  `(qemu exited code=3)` 与 stderr，避免把环境问题误判成 guest 停摆。
 
 ### 12.36.10 guest 侧仍存在的停摆：kmod/PREMAP 路径
 

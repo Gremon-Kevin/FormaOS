@@ -437,7 +437,7 @@ class Vm {
       // thread=single（vCPU 轮转），并加 -rtc clock=vm（否则重放时会等真实
       // 时间）。只在 FORMA_RR=record|replay 时生效，正常测试不受影响。
       ...(process.env.FORMA_RR
-        ? ['-accel', 'tcg,thread=single,tb-size=1024']
+        ? ['-accel', `tcg,thread=single,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]
         : process.env.FORMA_QEMU_ACCEL === 'whpx'
           ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=1024']
           // 宿主侧稳定性：QEMU 11.0.x 的 MTTCG 偶发
@@ -445,8 +445,8 @@ class Vm {
           // （表现：串口戛然而止、QEMU exit code=3、guest 毫无记录）。
           // 需要区分"guest 问题"与"QEMU 问题"时用单线程 TCG。
           : process.env.FORMA_QEMU_TCG_SINGLE === '1'
-            ? ['-accel', 'tcg,thread=single,tb-size=1024']
-            : ['-accel', 'tcg,tb-size=1024']),
+            ? ['-accel', `tcg,thread=single,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]
+            : ['-accel', `tcg,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]),
       ...(process.env.FORMA_RR
         ? [
             '-icount',
