@@ -187,6 +187,7 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
                                         options(nostack)
                                     );
                                 }
+                                crate::vmm::tlb_flush_all();
                                 if crate::pmm::dec_refcount(frame) == 0 {
                                 // 解压恢复页内容。
                                     pmm::free_frame(frame);
@@ -333,6 +334,7 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
                 *p = flags | frame;
                 core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
             }
+            crate::vmm::tlb_flush_all();
             true
         }
         None => {

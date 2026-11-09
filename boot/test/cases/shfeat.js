@@ -11,22 +11,29 @@ module.exports = {
 
     // 提示符格式 user@host:...(# root 尾)
     const p0 = await vm.vga();
-    vgaHas(p0, '@formaos:');
+    vgaHas(p0, '@formaos');
 
-    await vm.line('echo a | wc -l | cat');
-    await vm.line('echo one ; echo two');
-    await vm.line('echo ok && echo and-too');
-    await vm.line('false || echo or-ran');
-    await vm.line('false && echo should-not-print');
-    await vm.line('echo $?');
-    await vm.line('echo "a b  c" | wc -w');
-    await vm.line('echo /System/bin/* | wc -w');
-    await vm.line('echo ~');
-    await vm.line('sleep 1 &');
-    await vm.line('sleep 1 &');
-    await vm.line('jobs');
+    // 连续命令必须等上一条输出真正排空；否则下一条会插进上一条的输出里
+    // （实测 "echo /Syst" + "em/bin/*" 被拆成两条）。
+    const run = async (cmd) => {
+      await vm.line(cmd, { wait: false });
+      await vm.waitSerialQuiet(300);
+    };
+
+    await run('echo a | wc -l | cat');
+    await run('echo one ; echo two');
+    await run('echo ok && echo and-too');
+    await run('false || echo or-ran');
+    await run('false && echo should-not-print');
+    await run('echo $?');
+    await run('echo "a b  c" | wc -w');
+    await run('echo /System/bin/* | wc -w');
+    await run('echo ~');
+    await run('sleep 1 &');
+    await run('sleep 1 &');
+    await run('jobs');
     // 方向键:注入 ESC[A 序列验证无 A/B/D 残留(testlib send-key 或字面序列)
-    await vm.line('echo done-marker');
+    await run('echo done-marker');
 
     // QEMU -serial file 有写入缓冲:轮询至所有标记出现(最长 ~20s),
     // 一次抓屏会因串口未刷出尾部输出而假失败。

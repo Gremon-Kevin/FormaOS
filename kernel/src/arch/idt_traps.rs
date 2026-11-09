@@ -305,6 +305,35 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
                 serial_str("  stack_page_used=");
                 serial_dec(crate::pmm::frame_in_use(off) as u64);
                 serial_str("\r\n");
+                // 这块 RSP 页到底是不是内核栈？以及是否属于本核记录的
+                // 当前栈？SMP 双核共栈/栈被提前回收时会在这里露馅。
+                serial_str("  stack_page_kstack=");
+                serial_dec(crate::pmm::kstack_frame_marked_in(off) as u64);
+                let kc = cpu as usize;
+                if kc < crate::gdt::MAX_CPUS {
+                    let cur = crate::sched::CUR_KSTACK[kc]
+                        .load(core::sync::atomic::Ordering::Relaxed);
+                    let pages = (crate::process::KSTACK_TOTAL_FRAMES
+                        * crate::pmm::PAGE_SIZE) as u64;
+                    serial_str("  cur_kstack=");
+                    serial_hex(cur);
+                    serial_str("  rsp_in_cur=");
+                    serial_dec((cur != 0 && off >= cur && off < cur.saturating_add(pages)) as u64);
+                }
+                // 进程表里登记的栈物理基址（线程被切走/复用时对比用）。
+                let (pid0, tid0) = (pid, tid);
+                let rec = crate::process::try_with_table(|procs| {
+                    procs
+                        .iter()
+                        .find(|p| p.pid == pid0)
+                        .and_then(|p| p.threads.iter().find(|t| t.tid == tid0))
+                        .map(|t| t.kernel_stack_phys)
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+                serial_str("  rec_kstack=");
+                serial_hex(rec);
+                serial_str("\r\n");
             }
         }
         // Stack walk: print first 16 qwords at RSP (possible return addresses).
@@ -370,6 +399,12 @@ pub(super) extern "x86-interrupt" fn exc_db(f: InterruptFrame) {
     crash_dump(crate::err::Code::ExcDb, "#DB debug", f.rip, f.cs, f.rflags, None);
 }
 pub(super) extern "x86-interrupt" fn exc_nmi(_f: InterruptFrame) {
+    // panic 核通过 NMI 广播让 AP 停在这里；不要打印（其它核可能在持锁）。
+    if crate::PANIC_STOP.load(core::sync::atomic::Ordering::Acquire) {
+        loop {
+            unsafe { asm!("cli; hlt") }
+        }
+    }
     println!("[NMI] Non-maskable interrupt");
 }
 pub(super) extern "x86-interrupt" fn exc_bp(f: InterruptFrame) {
@@ -776,8 +811,11 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
                     for p in procs.iter() {
                         for t in p.threads.iter() {
                             if t.kernel_stack_phys != 0 && n < 8 {
-                                kstk_ranges[n] =
-                                    (t.kernel_stack_phys, t.kernel_stack_phys + pages);
+                                // 第一帧是 guard，不属于可用栈区间。
+                                kstk_ranges[n] = (
+                                    t.kernel_stack_phys + crate::pmm::PAGE_SIZE as u64,
+                                    t.kernel_stack_phys + crate::pmm::PAGE_SIZE as u64 + pages,
+                                );
                                 n += 1;
                             }
                         }

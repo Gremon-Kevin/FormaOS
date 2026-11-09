@@ -9,6 +9,7 @@
 //   信号字符 → Signal（P2 由 tty 杀前台 pid）
 //
 // 本库不发起任何 syscall；所有 IO 由调用者（tty 进程）执行。
+#![no_std]
 //
 // 2026-10-21 统一精简：本文件是行规程的**唯一实现源**。此前
 // system/tty/src/libtty.rs 内嵌了一份分叉副本（RawByte 增强、CR→LF

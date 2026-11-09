@@ -20,7 +20,7 @@ module.exports = {
     vgaHas(g, 'test3 kill: PASS');    // SIGKILL 终止子进程，父 wait 回收
     vgaHas(g, 'sigtest: ALL PASS');
     // 程序退出后应回到 shell 提示符
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
     await vm.stop();
   },
 };

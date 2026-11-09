@@ -5,11 +5,14 @@
 //   cd <Tab> 仅列目录
 use crate::editor::LineEditor;
 use crate::utils;
-use crate::{config::PATH_MAX, config::COMPLETION_SHOW_MAX};
+use crate::config::PATH_MAX;
 use crate::io;
 use libc;
 
 pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
+    // Tab 补全会直接改行内容；先压一个 undo 快照，否则 Ctrl+_ 会退回到
+    // 输入前缀之前（丢得比用户预期多）。
+    ed.snapshot();
     let tok_start = {
         let front = &ed.buf[..ed.cursor];
         front.iter().rposition(|&c| c == b' ' || c == b'\t').map(|i| i + 1).unwrap_or(0)
@@ -78,57 +81,23 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
     names.dedup();
 
     if names.len() == 1 {
-        // 单匹配:逐字打印补全内容(与正常输入一致),并补一个空格
+        // 单匹配:插入补全内容并补一个空格，回显合并成一次 write。
         let full = &names[0];
+        let mut echo = Vec::new();
         if full.len() > file_prefix.len() {
             for &c in &full[file_prefix.len()..] {
-                ed.insert(c);
-                io::puts(&[c]);
+                if !ed.insert(c) { break; }
+                echo.push(c);
             }
         }
-        ed.insert(b' ');
-        io::puts(b" ");
+        if ed.insert(b' ') { echo.push(b' '); }
+        io::puts(&echo);
         return;
     }
-    // 多匹配:公共前缀先补上,再以带边框菜单列举。超过
-    // COMPLETION_SHOW_MAX 时截断并提供 y/n 全量显示选择。
+    // 多匹配:bash 风格,以空格分隔的多列紧凑列表直接打印,不进入模态菜单,
+    // 然后重绘当前已输入行,用户可继续编辑。
     io::puts(b"\r\n");
-    let total = names.len();
-    let show = total.min(COMPLETION_SHOW_MAX);
-    print_columns_menu(&names[..show]);
-    if total > COMPLETION_SHOW_MAX {
-        io::puts(b"\r\n  ... and ");
-        let mut nb = [0u8; 12];
-        let n = utils::u32_to_dec((total - COMPLETION_SHOW_MAX) as u32, &mut nb);
-        io::puts(&nb[..n]);
-        io::puts(b" more -- show all? (y/n) ");
-        // 原始模式下单字节读取即可;回显所按的键。
-        let mut ch = [0u8; 1];
-        let n = unsafe { libc::read(0, ch.as_mut_ptr() as *mut libc::c_void, 1) };
-        if n == 1 {
-            io::puts(&ch);
-            io::puts(b"\r\n");
-            if ch[0] == b'y' || ch[0] == b'Y' {
-                print_columns_menu(&names[show..]);
-            }
-        }
-    }
-    io::puts(b"\r\n");
-    let mut lcp = names[0].len();
-    for name in names.iter().skip(1) {
-        let mut n = file_prefix.len();
-        while n < lcp && n < name.len() && names[0][n] == name[n] {
-            n += 1;
-        }
-        lcp = n;
-    }
-    if lcp > file_prefix.len() {
-        for &c in &names[0][file_prefix.len()..lcp] {
-            ed.insert(c);
-            io::puts(&[c]);
-        }
-    }
-    // 重绘当前行
+    print_columns_menu(&names);
     ed.redraw_line(prompt);
 }
 
@@ -142,26 +111,48 @@ fn is_dirs_only_context(ed: &LineEditor, tok_start: usize) -> bool {
 
 /// 多列补全列表（zsh 风格）：匹配项用空格横向排列成紧凑网格，
 /// 每项不独占一行；列宽统一为最长名 + 2，行满自动换行。
+/// 取终端列数(TIOCGWINSZ=0x5413),失败回退 80。
+fn term_cols() -> usize {
+    #[repr(C)]
+    struct WinSize {
+        row: u16,
+        col: u16,
+        xpixel: u16,
+        ypixel: u16,
+    }
+    let mut ws = WinSize { row: 0, col: 0, xpixel: 0, ypixel: 0 };
+    let r = unsafe { libc::ioctl(1, 0x5413 as _, &mut ws as *mut _ as *mut libc::c_void) };
+    if r == 0 && ws.col > 0 {
+        ws.col as usize
+    } else {
+        80
+    }
+}
+
 fn print_columns_menu(names: &[Vec<u8>]) {
     if names.is_empty() {
         return;
     }
-    let maxw = names.iter().map(|n| n.len()).max().unwrap_or(0).min(76);
+    let cols = term_cols();
+    let maxw = names.iter().map(|n| n.len()).max().unwrap_or(0).min(cols.saturating_sub(4).max(20));
     let colw = maxw + 2;
-    let per_row = (80usize / colw).max(1);
+    let per_row = (cols / colw).max(1);
+    // 一次 write 输出整张菜单：以前每个空格一次 io::puts，几十项时是
+    // 上千次系统调用。
+    let mut out = Vec::with_capacity(names.len() * (colw + 2));
     for (i, name) in names.iter().enumerate() {
-        io::puts(name);
+        out.extend_from_slice(name);
         if (i + 1) % per_row != 0 {
-            for _ in 0..colw.saturating_sub(name.len()) {
-                io::puts(b" ");
-            }
+            let pad = colw.saturating_sub(name.len());
+            out.extend(core::iter::repeat(b' ').take(pad));
         } else {
-            io::puts(b"\r\n");
+            out.extend_from_slice(b"\r\n");
         }
     }
     if names.len() % per_row != 0 {
-        io::puts(b"\r\n");
+        out.extend_from_slice(b"\r\n");
     }
+    io::puts(&out);
 }
 
 /// $<Tab>:从全环境块里收集以 prefix 开头的变量名。
@@ -193,18 +184,22 @@ fn complete_var(ed: &mut LineEditor, prompt: &[u8], prefix: &[u8]) {
         return;
     }
     if names.len() == 1 {
+        let mut echo = Vec::new();
         for &c in &names[0][prefix.len()..] {
-            ed.insert(c);
-            io::puts(&[c]);
+            if !ed.insert(c) { break; }
+            echo.push(c);
         }
+        io::puts(&echo);
         return;
     }
-    io::puts(b"\n");
+    let mut menu = Vec::new();
+    menu.push(b'\n');
     for name in &names {
-        io::puts(b"  $");
-        io::puts(name);
-        io::puts(b"\n");
+        menu.extend_from_slice(b"  $");
+        menu.extend_from_slice(name);
+        menu.push(b'\n');
     }
+    io::puts(&menu);
     // 公共前缀
     let mut lcp = names[0].len();
     for name in names.iter().skip(1) {
@@ -215,10 +210,12 @@ fn complete_var(ed: &mut LineEditor, prompt: &[u8], prefix: &[u8]) {
         lcp = k;
     }
     if lcp > prefix.len() {
+        let mut echo = Vec::new();
         for &c in &names[0][prefix.len()..lcp] {
-            ed.insert(c);
-            io::puts(&[c]);
+            if !ed.insert(c) { break; }
+            echo.push(c);
         }
+        io::puts(&echo);
     }
     ed.redraw_line(prompt);
 }
@@ -266,9 +263,6 @@ fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut
         }
         // 内核 sys_getdents 每次最多吐 ~1024 字节(内核栈缓冲上限),
         // 返回值几乎总是小于用户缓冲 → 短读不代表目录读完,只有 0 才是。
-        if nr <= 0 {
-            break;
-        }
     }
     unsafe { libc::close(fd) };
 }
@@ -314,19 +308,32 @@ fn ascii_lower(c: u8) -> u8 {
     }
 }
 
+/// 配置在会话内不变，缓存结果（每次 Tab 都 open/read 文件太浪费）。
+static CASE_INSENSITIVE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 fn completion_case_insensitive() -> bool {
-    let path = b"/Config/system/filesystem.conf\0";
-    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
-    if fd < 0 {
-        return true;
+    use core::sync::atomic::Ordering;
+    match CASE_INSENSITIVE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let path = b"/Config/system/filesystem.conf\0";
+            let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+            if fd < 0 {
+                return true;
+            }
+            let mut buf = [0u8; 128];
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            unsafe { libc::close(fd) };
+            let insensitive = if n <= 0 {
+                true
+            } else {
+                !buf[..n as usize]
+                    .windows(b"case_sensitive=true".len())
+                    .any(|w| w == b"case_sensitive=true")
+            };
+            CASE_INSENSITIVE.store(if insensitive { 1 } else { 2 }, Ordering::Relaxed);
+            insensitive
+        }
     }
-    let mut buf = [0u8; 128];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if n <= 0 {
-        return true;
-    }
-    !buf[..n as usize]
-        .windows(b"case_sensitive=true".len())
-        .any(|w| w == b"case_sensitive=true")
 }

@@ -20,8 +20,12 @@ const ROOT = path.resolve(__dirname, '..', '..');
 // Dynamic ELF loading and the first filesystem access are currently slow on
 // the emulated target. Keep one tunable multiplier so tests do not confuse
 // slow progress with a hung VM; set FORMA_TEST_TIMEOUT_SCALE=1 for profiling.
-const TEST_TIMEOUT_SCALE = Math.max(1, Number(process.env.FORMA_TEST_TIMEOUT_SCALE || 5));
+const TEST_TIMEOUT_SCALE = Math.max(1, Number(process.env.FORMA_TEST_TIMEOUT_SCALE ?? 2));
 const testTimeout = timeout => Math.ceil(timeout * TEST_TIMEOUT_SCALE);
+// 串口静默看门狗：默认 30s。停摆（不再有任何输出）是最常见的失败形态，
+// 与其等各用例自己的 60~300s 超时，不如在静默 30s 时立刻判失败并打印
+// 最后的 VGA/串口场景。FORMA_TEST_STALL=0 可关闭，或设为其它秒数。
+const STALL_SECONDS = Math.max(0, Number(process.env.FORMA_TEST_STALL ?? 30));
 const UEFI_DIR = path.join(ROOT, 'boot', 'loader');
 // 允许测试运行器给每个用例指定**独立的 ESP 副本**：QEMU 用 `fat:rw:` 直接写
 // 这个目录，VM 被强杀时可能留下半写状态，导致下一台机器卡在引导（实测
@@ -38,6 +42,53 @@ function timeoutError(label, vm) {
   return new Error(`timeout waiting for ${label}\n--- VGA ---\n${vm._lastVga?.text || '(unavailable)'}\n--- SERIAL ---\n${serial}`);
 }
 
+/// 串口静默超过阈值：打印最后场景（VGA + 串口尾部）并标记 isStall，
+/// 让 run_tests.js 不把它当成可重试的登录环境抖动。
+function stallError(vm) {
+  const tail = vm.serial()
+    .replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
+    .replace(/\r/g, '')
+    .split('\n')
+    .slice(-120)
+    .join('\n');
+  const regs = Array.isArray(vm.stallRegs)
+    ? vm.stallRegs.map((r, i) => `--- CPU ${i} ---\n${r}`).join('\n')
+    : '';
+  const e = new Error(
+    `串口静默超过 ${STALL_SECONDS}s（判定为停摆）` +
+    `\n--- VGA ---\n${vm._lastVga?.text || '(unavailable)'}` +
+    `\n--- REGISTERS ---\n${regs || '(unavailable)'}` +
+    `\n--- SERIAL TAIL ---\n${tail}`
+  );
+  e.isStall = true;
+  return e;
+}
+
+function checkStall(vm) {
+  if (vm && vm.stalled) throw stallError(vm);
+}
+
+/// QEMU 已经退出：不要继续等各用例自己的 60~750s 超时，立刻失败并
+/// 打印 QEMU stderr + 串口尾部（常见于启动失败/三重错误）。
+function checkAlive(vm) {
+  if (!vm || !vm.exited || !vm.exited()) return;
+  const tail = vm.serial()
+    .replace(/\r/g, '')
+    .split('\n')
+    .slice(-120)
+    .join('\n');
+  throw new Error(
+    `QEMU 已退出（code=${vm.proc?.exitCode} signal=${vm.proc?.signalCode}）` +
+    `\n--- QEMU STDERR ---\n${vm.stderr || '(empty)'}` +
+    `\n--- SERIAL TAIL ---\n${tail}`
+  );
+}
+
+function checkVm(vm) {
+  checkStall(vm);
+  checkAlive(vm);
+}
+
 function containsScreenText(screen, needle) {
   if (screen.text.includes(needle)) return true;
   const compact = text => text.replace(/\s+/g, ' ').trim();
@@ -47,6 +98,7 @@ function containsScreenText(screen, needle) {
 async function waitScreen(vm, needle, timeout = 12000) {
   const deadline = Date.now() + testTimeout(timeout);
   while (Date.now() < deadline) {
+    checkVm(vm);
     const screen = await vm.vga();
     vm._lastVga = screen;
     if (containsScreenText(screen, needle)) return screen;
@@ -65,6 +117,7 @@ async function waitScreenOrSerial(vm, needle, timeout = 12000) {
   const deadline = Date.now() + testTimeout(timeout);
   let lastVgaCheck = 0;
   while (Date.now() < deadline) {
+    checkVm(vm);
     if (vm.serial().includes(needle)) return vm._lastVga;
     if (Date.now() - lastVgaCheck >= 1000) {
       lastVgaCheck = Date.now();
@@ -127,6 +180,7 @@ async function echoSeen(vm, mark, str, ms) {
   if (!needle) return true;
   const end = Date.now() + ms;
   while (Date.now() < end) {
+    checkVm(vm);
     const s = stripConsoleNoise(vm.serial().slice(mark)).replace(/\[dynlinker\][^\n]*$/gm, '')
       .replace(/\s+/g, '');
     if (s.includes(needle)) return true;
@@ -143,9 +197,13 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
   // 提示符回来就继续（会话保住），回不来才失败——失败也是"快失败"。
   const intrAt = Date.now() + testTimeout(20000);
   let intrSent = false;
+  // `line(wait=true)` 不再每条命令都抓 VGA 基线（pmemsave 会暂停 vCPU），
+  // 此时 previous.rows 是 undefined。没有基线就不能用 VGA 兜底：串口缓冲里
+  // 早就有一个旧提示符，promptCount>0 会让命令刚发出就"判定完成"（实测
+  // hello 136ms 就返回，输出还没开始）。有基线才启用兜底。
   const previousPrompts = previous && typeof previous === 'object' && Array.isArray(previous.rows)
     ? promptCount(previous)
-    : 0;
+    : -1;
   const previousSerialPrompts = previous && typeof previous.serial === 'string'
     ? serialPromptCount(previous.serial)
     : -1;
@@ -159,18 +217,30 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
   const serialBase = previous && typeof previous.serial === 'string' ? previous.serial.length : -1;
   let lastVgaCheck = 0;
   while (Date.now() < deadline) {
+    checkVm(vm);
+    // 直接调用 waitPrompt(vm, timeout)（无 previous 基线，如 smp 用例）：
+    // 没有基线时上面的"增量"判据全部不可用，这里退化为"串口里已经出现
+    // 提示符"。否则会永远等到超时（实测 smp 用例 20s 假超时）。
+    if (previous == null && serialPromptCount(vm.serial()) > 0) {
+      const screen = vm.serialScreen();
+      vm._lastVga = screen;
+      return screen;
+    }
     if (serialBase >= 0 && serialPromptCount(vm.serial().slice(serialBase)) > 0) {
-      const screen = await vm.vga();
+      // 串口已确认提示符：不要再做 pmemsave。QEMU 11.0.3 的 TCG pmemsave
+      // 偶发触发 `bql_lock_impl` 断言（host abort），命令越多命中率越高。
+      const screen = vm.serialScreen();
       vm._lastVga = screen;
       return screen;
     }
     if (previousSerialPrompts >= 0 && serialPromptCount(vm.serial()) > previousSerialPrompts) {
-      const screen = await vm.vga();
+      const screen = vm.serialScreen();
       vm._lastVga = screen;
       return screen;
     }
     // VGA 兜底：每 500ms 才抓一次（给"提示符只在 B8000 上"的历史路径留活口）。
-    if (Date.now() - lastVgaCheck >= 500) {
+    // 只有拿到过基线时才比较，否则旧提示符会造成假完成。
+    if (previousPrompts >= 0 && Date.now() - lastVgaCheck >= 500) {
       lastVgaCheck = Date.now();
       const screen = await vm.vga();
       vm._lastVga = screen;
@@ -203,6 +273,7 @@ function lastLineIsPrompt(screen) {
 async function waitVgaChange(vm, previous, timeout = 12000) {
   const deadline = Date.now() + testTimeout(timeout);
   while (Date.now() < deadline) {
+    checkVm(vm);
     const screen = await vm.vga();
     vm._lastVga = screen;
     if (screen.text !== previous) return screen;
@@ -375,7 +446,9 @@ class Vm {
         : []),
       // fputest/XSAVE 验证需要 AVX(qemu64 默认模型没有);内核运行时
       // 探测,对不支持的特性自动回退,对其它回归无影响。
-      '-cpu', 'max',
+      // FORMA_QEMU_CPU 可覆盖：Windows TCG 上 -cpu max 的 AVX-512 实现
+      // 偶发让 QEMU 自身 0xC0000005 崩溃；shell/tty 用例用 qemu64 即可。
+      '-cpu', process.env.FORMA_QEMU_CPU || 'max',
       '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
       '-device', 'ich9-ahci,id=ahci',
       '-drive', `id=root,file=${this.disk},format=raw,if=none`,
@@ -434,6 +507,9 @@ class Vm {
     ];
     this.args = args;
     this.proc = spawn(QEMU, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    // 从 spawn 起算静默：如果 QEMU 根本没起来/一个串口字节都没有，
+    // 30s 看门狗也必须能触发（否则会等用例自己的 150s×5 登录超时）。
+    this.lastSerial = Date.now();
     this.stderr = '';
     // rr 模式读文件（见 -serial 参数），不用 socket 缓冲。
     this.serialBuf = process.env.FORMA_RR ? undefined : '';
@@ -462,6 +538,32 @@ class Vm {
         s.once('error', () => { try { s.destroy(); } catch {} resolve(); });
       });
       if (!this.serialSock) await sleep(100);
+    }
+    // 默认 30s 串口静默看门狗：一旦停摆就杀 QEMU，并让正在等待的
+    // waitScreen/waitPrompt/echoSeen 在下一次轮询（≤100ms）抛出
+    // stallError（带最后 VGA + 串口尾部）。
+    this.stalled = false;
+    if (STALL_SECONDS > 0) {
+      const stallMs = STALL_SECONDS * 1000;
+      this._stallWatch = setInterval(() => {
+        if (this.stalled || this.stallCapturing || !this.proc) return;
+        if (this.lastSerial && Date.now() - this.lastSerial > stallMs) {
+          // 先抓各核寄存器（诊断死锁在哪把锁上），再杀 QEMU。
+          // 不能直接 kill：stallError 里只有寄存器现场才能定位 SMP 死锁。
+          this.stallCapturing = true;
+          clearInterval(this._stallWatch);
+          this._stallWatch = null;
+          (async () => {
+            try {
+              this.stallRegs = await this.registers();
+            } catch (e) {
+              this.stallRegs = ['(register capture failed: ' + e.message + ')'];
+            }
+            this.stalled = true;
+            try { this.proc.kill('SIGKILL'); } catch {}
+          })();
+        }
+      }, 500);
     }
     // FORMA_FAST_STALL=<秒>：串口静默超过该秒数即判"停摆"并杀 QEMU。
     // 停摆是当前最常见的失败形态（91/222 s 空等），压到 25 s 才能做大样本 A/B。
@@ -499,6 +601,7 @@ class Vm {
       const waitTail = async (from, needle, ms) => {
         const end = Date.now() + ms;
         while (Date.now() < end) {
+          checkVm(this);
           if (this.serial().slice(from).includes(needle)) return true;
           // TTF/CJK 渲染器接管控制台后,shell 的行可能只落到 framebuffer
           // (B8000 文本面没有),串口也可能滞后 —— VGA 同样是权威来源。
@@ -519,6 +622,7 @@ class Vm {
       const waitSerialTail = async (from, needle, ms) => {
         const end = Date.now() + ms;
         while (Date.now() < end) {
+          checkVm(this);
           if (this.serial().slice(from).includes(needle)) return true;
           await sleep(50);
         }
@@ -596,6 +700,7 @@ class Vm {
   async waitForQmp(timeout) {
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
+      checkVm(this);
       if (this.spawnErr) throw new Error(`QEMU failed to start: ${this.spawnErr.message}`);
       if (this.exited()) throw new Error(`QEMU exited before QMP connection (code ${this.proc.exitCode})${this.stderr ? `\n${this.stderr}` : ''}`);
       try {
@@ -624,7 +729,13 @@ class Vm {
         }
       };
       sock.on('data', onData);
-      send(sock, { execute: cmd, arguments: args, id });
+      const req = { execute: cmd, id };
+      // 无参数命令（stop/cont）不要带 `arguments: {}`：部分 QMP 版本按
+      // schema 拒绝多余参数。
+      if (args !== undefined && args !== null && !(typeof args === 'object' && Object.keys(args).length === 0)) {
+        req.arguments = args;
+      }
+      send(sock, req);
       setTimeout(() => { try { sock.off('data', onData); } catch {} resolve(null); }, 8000);
     });
   }
@@ -677,6 +788,10 @@ class Vm {
     // 时序搅乱 —— 实测每条都抓时 bootprobe 4/4 卡死在 `sleep 1 > file &`。
     // 只有 `wait:false`（调用方要"屏幕变化"）才需要预先拍快照。
     const before = wait ? null : await this.vga();
+    // TTF/框架缓冲控制台接管后 B8000 文本面可能为空，waitVgaChange 永远
+    // 等不到变化。此时 `wait:false` 只需把命令发出去，调用方会看串口。
+    const waitScreenChange = () =>
+      before && before.text.trim() ? waitVgaChange(this, before.text) : Promise.resolve(null);
     const beforeSerial = this.serial();
     const prev = {
       text: before ? before.text : undefined,
@@ -711,7 +826,7 @@ class Vm {
         // 给命令一个启动窗口:回显本身会让屏幕"变化",若立刻判最后一行是不是
         // 提示符,可能在命令真正开始前就误判完成。
         await sleep(400);
-        if (!wait) return waitVgaChange(this, before.text);
+        if (!wait) return waitScreenChange();
         if (await echoSeen(this, mark, str, 2000)) {
           // 整行完整回显 = 命令已完整交给 shell：正常等提示符（慢命令允许长等）。
           try {
@@ -725,32 +840,59 @@ class Vm {
       // 一等输入源）。先 Ctrl-U 清掉可能的残行。
       this.inputMode = 'serial';
       this.serialSock.write('\x15' + str + '\n');
-      if (!wait) return waitVgaChange(this, before.text);
+      if (!wait) return waitScreenChange();
       return waitPrompt(this, 60000, prev);
     }
     if (!wait) {
       this.serialSock.write(str + '\n');
-      return waitVgaChange(this, before.text);
+      return waitScreenChange();
     }
     this.serialSock.write(str + '\n');
     return waitPrompt(this, 60000, prev);
+  }
+
+  /// 等到串口连续 `ms` 没有新字节：给 shell 输出留出排空时间。
+  /// 只用于测试节奏（shfeat 这类连续命令），不参与产品逻辑。
+  async waitSerialQuiet(ms = 250) {
+    let last = -1;
+    let quiet = 0;
+    while (quiet < ms) {
+      checkVm(this);
+      const n = this.serial().length;
+      if (n !== last) {
+        last = n;
+        quiet = 0;
+      } else {
+        quiet += 50;
+      }
+      await sleep(50);
+    }
   }
 
   // 抓一块物理内存
   async pmem(addr, size) {
     const tmp = path.join(__dirname, `_pm_${this.port}_${this.pmemN++}.bin`).replace(/\\/g, '/');
     try { fs.unlinkSync(tmp); } catch {}
-    send(this.sock, { execute: 'pmemsave', arguments: { val: addr, size, filename: tmp } });
-    // 大块 dump(8MB 级)在 TCG 下写入需要数秒,3.2s 固定等待会读到
-    // 半截文件——按 size 比例放宽(≥1MB 给到 ~24s)。
-    const maxWait = size > (1 << 20) ? 300 : 40;
-    for (let i = 0; i < maxWait; i++) {
-      await sleep(80);
-      if (fs.existsSync(tmp) && fs.statSync(tmp).size >= size) break;
+    // QEMU 11.x 的 TCG 下，运行态 QMP pmemsave 偶发触发
+    // `bql_lock_impl: assertion failed (!bql_locked())`（host 直接 abort）。
+    // 先 stop，dump 完再 cont，让 pmemsave 在暂停态执行。
+    // **必须等 QMP 的 stop 响应**：只 sleep 50ms 不保证 QEMU 已处理完
+    // stop，pmemsave 可能仍在运行态执行（实测仍会 abort）。
+    await this.qmp('stop', {});
+    try {
+      await this.qmp('pmemsave', { val: addr, size, filename: tmp });
+      // 大块 dump(8MB 级)在 TCG 下写入需要数秒,3.2s 固定等待会读到
+      // 半截文件——按 size 比例放宽(≥1MB 给到 ~24s)。
+      const maxWait = size > (1 << 20) ? 300 : 40;
+      for (let i = 0; i < maxWait; i++) {
+        if (fs.existsSync(tmp) && fs.statSync(tmp).size >= size) break;
+        await sleep(80);
+      }
+      return fs.existsSync(tmp) ? fs.readFileSync(tmp) : Buffer.alloc(size);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch {}
+      await this.qmp('cont', {});
     }
-    const b = fs.existsSync(tmp) ? fs.readFileSync(tmp) : Buffer.alloc(size);
-    try { fs.unlinkSync(tmp); } catch {}
-    return b;
   }
 
   // QMP screendump:抓当前屏幕成 PPM(含 framebuffer 渲染的像素字形成像)。
@@ -765,8 +907,30 @@ class Vm {
     return fs.existsSync(file) ? file : null;
   }
 
-  // 抓 VGA 文本（80x25），返回 { rows:[...], text:全文 }
-  async vga() {    const v = await this.pmem(0xB8000, 4000);
+  /// 仅用串口缓冲构造"屏幕"视图（不碰 QEMU pmemsave）。
+  /// 串口是权威文本源；提示符等待/普通断言用它即可，避免 pmemsave 的
+  /// `bql_lock_impl` host abort。需要真实 B8000 文本的用例仍显式调 vga()。
+  serialScreen() {
+    const rows = this.serial()
+      .replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
+      .replace(/\r/g, '')
+      .split('\n')
+      .slice(-200);
+    return { rows, text: rows.join('\n'), vgaText: '' };
+  }
+
+  // 抓"屏幕"文本。**默认不碰 pmemsave**：串口是权威文本源，而 QEMU
+  // 11.0.3 的 TCG 下 pmemsave 会偶发触发 host `bql_lock_impl` abort
+  // （整台 VM 被 host 杀死，测试表现为 QEMU code=3）。当前用例没有任何
+  // 一个依赖 B8000 原文（`vgaText` 无消费者），所以直接返回串口视图。
+  async vga() {
+    return this.serialScreen();
+  }
+
+  /// 真实 B8000 文本面（80x25，pmemsave）。仅供需要 legacy 文本的调试
+  /// 脚本使用；普通用例请用 `vga()`。
+  async vgaRaw() {
+    const v = await this.pmem(0xB8000, 4000);
     const vgaRows = [];
     for (let r = 0; r < 25; r++) {
       let s = '';
@@ -776,17 +940,12 @@ class Vm {
       }
       vgaRows.push(s.replace(/\s+$/, ''));
     }
-    // GOP firmware does not expose the legacy text buffer as the visible
-    // console. The kernel mirrors its console to COM1, so include a sanitized
-    // serial tail while retaining VGA rows for legacy-buffer-specific tests.
     const serialRows = this.serial()
       .replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
       .replace(/\r/g, '')
       .split('\n')
       .slice(-200);
     const rows = [...vgaRows, ...serialRows];
-    // vgaText = 仅 B8000 文本面(80x24,内核 console 同步写);登录等
-    // "当前屏幕"判定用它,避免串口文件缓冲/历史行造成陈旧匹配。
     return { rows, text: rows.join('\n'), vgaText: vgaRows.join('\n') };
   }
 
@@ -805,6 +964,11 @@ class Vm {
   }
 
   async forceStop() {
+    if (this._stallWatch) {
+      clearInterval(this._stallWatch);
+      this._stallWatch = null;
+    }
+    this.stalled = false;
     try { send(this.sock, { execute: 'quit' }); } catch {}
     // 优雅等待 QEMU 退出(清刷写缓存、落盘元数据):强杀会丢 guest 写,
     // redoxfs 无日志 → 元数据损坏 → 下一台 VM 的 FS 缺文件(电池内
@@ -883,8 +1047,22 @@ function ensureVolumeFixtures() {
   }
 }
 
+/// 给测试运行器做 5s 心跳：显示当前 VM 的串口长度/QEMU 状态/最后一行，
+/// 避免 runner stdout 长时间"看起来静默"而分不清是在跑还是卡死。
+function activeVmInfo() {
+  const vms = Array.from(ACTIVE_VMS);
+  if (vms.length === 0) return '(no VM)';
+  return vms.map(vm => {
+    const s = vm.serial();
+    const last = s.replace(/\r/g, '').split('\n').filter(x => x.trim()).slice(-1)[0] || '';
+    const state = vm.exited ? (vm.exited() ? 'EXITED' : 'alive') : '?';
+    return `serial=${s.length} qemu=${state} last=${JSON.stringify(last.slice(-120))}`;
+  }).join(' | ');
+}
+
 module.exports = {
   Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
+  activeVmInfo,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
   ensureVolumeFixtures, ROOT, QEMU,
 };

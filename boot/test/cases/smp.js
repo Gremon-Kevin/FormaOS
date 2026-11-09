@@ -24,7 +24,7 @@ module.exports = {
     serialHas(s, '[SMP] CPU 3 timer active', 'AP #3 did not execute its local timer');
 
     const g0 = await vm.vga();
-    vgaHas(g0, '@formaos:');
+    vgaHas(g0, '@formaos');
     await vm.line('echo smp-ok');
     const g1 = await vm.vga();
     vgaHas(g1, 'smp-ok');

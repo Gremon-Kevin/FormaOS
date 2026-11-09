@@ -582,15 +582,14 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
     } else {
         (alloc::vec::Vec::new(), fs_base)
     };
-    let kstack_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
+    let kstack_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_TOTAL_FRAMES)) {
         Some(stack) => stack,
         None => return ENOMEM,
     };
-    // 打标：这块栈只允许属主释放（见 pmm::kstack_mark）。
-    pmm::kstack_mark(kstack_phys, process::KSTACK_FRAMES);
-    pmm::kstack_guard_init(kstack_phys);
-    let kstack_top =
-        vmm::phys_win(kstack_phys) as u64 + process::KSTACK_FRAMES as u64 * pmm::PAGE_SIZE as u64;
+    // 第一帧是 guard（直接映射无别名）；kstack_mark 同时写栈底哨兵。
+    pmm::kstack_mark(kstack_phys, process::KSTACK_TOTAL_FRAMES);
+    let kstack_top = vmm::phys_win(kstack_phys + pmm::PAGE_SIZE as u64) as u64
+        + process::KSTACK_FRAMES as u64 * pmm::PAGE_SIZE as u64;
     let frame_size = core::mem::size_of::<TrapFrame>() as u64;
     // A directly entered System-V function observes RSP % 16 == 8, the
     // state it would have after a call instruction pushed its return address.
@@ -621,8 +620,8 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
     {
         Some(process) => process,
         None => {
-            pmm::kstack_unmark(kstack_phys, process::KSTACK_FRAMES);
-            pmm::free_frames(kstack_phys, process::KSTACK_FRAMES);
+            pmm::kstack_unmark(kstack_phys, process::KSTACK_TOTAL_FRAMES);
+            pmm::free_frames(kstack_phys, process::KSTACK_TOTAL_FRAMES);
             return ESRCH;
         }
     };
@@ -634,7 +633,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
         Some(slot) => slot,
         None => {
             if proc.threads.try_reserve(1).is_err() {
-                pmm::free_frames(kstack_phys, process::KSTACK_FRAMES);
+                pmm::free_frames(kstack_phys, process::KSTACK_TOTAL_FRAMES);
                 return ENOMEM;
             }
             proc.threads.push(process::Thread::empty());
@@ -1435,16 +1434,16 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].vmas = procs[parent_slot].vmas.clone();
     }
 
-    let kstk_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
+    let kstk_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_TOTAL_FRAMES)) {
         Some(p) => p,
         None => {
             let _ = process::discard(child_pid);
             return ENOMEM;
         }
     };
-    pmm::kstack_mark(kstk_phys, process::KSTACK_FRAMES);
-    pmm::kstack_guard_init(kstk_phys);
-    let kstk_top = vmm::phys_win(kstk_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;
+    pmm::kstack_mark(kstk_phys, process::KSTACK_TOTAL_FRAMES);
+    let kstk_top = vmm::phys_win(kstk_phys + pmm::PAGE_SIZE as u64) as u64
+        + (process::KSTACK_FRAMES as u64) * 4096;
 
     let frame_size = core::mem::size_of::<TrapFrame>() as u64;
     let child_rsp = kstk_top - frame_size;
@@ -2222,6 +2221,30 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
 // -----------------------------------------------------------------------
 // 890 — proc_env(pid, out, out_len)：单进程环境块拷贝（root-only）。
 // -----------------------------------------------------------------------
+/// sysconf(name)：补齐 libc 常用的静态配置项；未知项按 POSIX 返回 -1。
+pub(super) fn sys_sysconf(name: i32) -> i64 {
+    match name {
+        0 => 131072,  // _SC_ARG_MAX
+        1 => 64,      // _SC_CHILD_MAX
+        2 => 100,     // _SC_CLK_TCK
+        3 => 32,      // _SC_NGROUPS_MAX
+        4 => 4096,    // _SC_OPEN_MAX
+        30 => 4096,   // _SC_PAGESIZE
+        83 | 84 => crate::smp::online_cpus() as i64, // _SC_NPROCESSORS_CONF/ONLN
+        149 => 1,     // _SC_MONOTONIC_CLOCK
+        _ => -1,
+    }
+}
+
+/// set_tid_address(tidptr)：记录并返回当前 TID；libc 用它判断线程是否退出。
+pub(super) fn sys_set_tid_address(ptr: u64) -> i64 {
+    let tid = crate::sched::current_tid() as i32;
+    if ptr != 0 {
+        let _ = copy_to_user(ptr, &tid.to_le_bytes());
+    }
+    tid as i64
+}
+
 pub(super) fn sys_proc_env(pid: u32, out_ptr: u64, out_len: u32) -> i32 {
     if !crate::security::current().is_root() {
         return EPERM;

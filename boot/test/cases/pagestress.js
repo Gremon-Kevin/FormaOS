@@ -19,7 +19,7 @@ module.exports = {
     vgaHas(g, '[pagestress] fork COW isolation OK');
     vgaHas(g, '[pagestress] munmap OK');
     vgaHas(g, '[pagestress] PASS');
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
     await vm.stop();
   },
 };

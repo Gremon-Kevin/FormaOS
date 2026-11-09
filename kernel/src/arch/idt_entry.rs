@@ -250,9 +250,91 @@ fn epi(cpu: usize, stage: u64) {
     }
 }
 
+/// 内核栈溢出哨兵：栈底 guard 帧之上写有固定 magic。只在当前栈确实是
+/// 进程内核栈（PMM 有 kstack 标记）时检查，bootstrap/idle 栈跳过。
+fn check_kstack_guard() {
+    let top = crate::gdt::kernel_stack();
+    let Some(phys) = crate::vmm::win_to_phys(top) else {
+        return;
+    };
+    let base = phys.saturating_sub(
+        (crate::process::KSTACK_FRAMES * crate::pmm::PAGE_SIZE) as u64,
+    );
+    if !crate::pmm::kstack_frame_marked_in(base) {
+        return;
+    }
+    let magic = unsafe { core::ptr::read_volatile(crate::vmm::phys_win(base) as *const u64) };
+    if magic != crate::pmm::KSTACK_GUARD_MAGIC {
+        crate::idt::serial_line("[STACK] guard corrupted: kernel stack overflow");
+        loop {
+            unsafe { core::arch::asm!("cli; hlt") }
+        }
+    }
+}
+
+/// trap 帧是否落在本核**当前线程登记的内核栈**内？不在就说明 RSP/控制流
+/// 已经跑到别的栈（双核共栈、野跳、栈被回收复用）。只记录前 8 次，打印
+/// 帧附近的返回地址链（只认内核镜像内地址），用于定位"谁把 RSP 写飞"。
+fn check_kstack_consistency(frame: *mut TrapFrame, int_no: u64, rip: u64, cs: u64) {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu >= crate::gdt::MAX_CPUS {
+        return;
+    }
+    let cur = crate::sched::CUR_KSTACK[cpu].load(core::sync::atomic::Ordering::Relaxed);
+    if cur == 0 || !crate::pmm::kstack_frame_marked_in(cur) {
+        return; // bootstrap/idle/worker：没有登记栈，跳过
+    }
+    let total = (crate::process::KSTACK_TOTAL_FRAMES * crate::pmm::PAGE_SIZE) as u64;
+    // TSS.rsp0 必须与 CUR_KSTACK 描述的是同一块栈；不一致说明当前在
+    // idle/worker 栈上，跳过（避免误报）。
+    let Some(top_phys) = crate::vmm::win_to_phys(crate::gdt::kernel_stack()) else {
+        return;
+    };
+    if top_phys != cur.saturating_add(total) {
+        return;
+    }
+    let Some(phys) = crate::vmm::win_to_phys(frame as u64) else {
+        return;
+    };
+    if phys >= cur && phys < cur.saturating_add(total) {
+        return;
+    }
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    crate::idt::serial_line("[STACK] trap frame outside current kstack");
+    crate::idt::serial_hex_line("[STACK] cpu=", cpu as u64);
+    crate::idt::serial_hex_line("[STACK] frame_phys=", phys);
+    crate::idt::serial_hex_line("[STACK] cur_kstack=", cur);
+    crate::idt::serial_hex_line("[STACK] krsp=", crate::percpu::kernel_rsp());
+    crate::idt::serial_hex_line("[STACK] tss=", crate::gdt::kernel_stack());
+    crate::idt::serial_hex_line("[STACK] int=", int_no);
+    crate::idt::serial_hex_line("[STACK] rip=", rip);
+    crate::idt::serial_hex_line("[STACK] cs=", cs);
+    crate::idt::serial_hex_line(
+        "[STACK] pid|tid=",
+        ((crate::sched::current_pid() as u64) << 32)
+            | crate::sched::current_tid() as u64,
+    );
+    // 只读帧所在页内的返回地址，避免跨到未映射页再触发二次异常。
+    let off_in_page = (frame as u64) & 0xFFF;
+    let max_q = ((0x1000u64 - off_in_page) / 8).min(32u64);
+    crate::idt::serial_line("[STACK] chain (kernel-image returns):");
+    for i in 0..max_q {
+        let v = unsafe { core::ptr::read_volatile((frame as u64 + i * 8) as *const u64) };
+        if let Some(off) = crate::boot_info::kernel_image_offset(v) {
+            crate::idt::serial_hex_line("[STACK]  ret+", off);
+        }
+    }
+}
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
+    check_kstack_guard();
     let f = unsafe { &mut *frame };
+    check_kstack_consistency(frame, f.int_no, f.rip, f.cs);
     // 注：这里曾试过"KERNEL_GS_BASE 高 16 位不是 0xffff 就报错"的 swapgs
     // 失衡检测，实测**通过的启动里也报 32 次** —— per-CPU 基址在 identity
     // 映射的低地址区（0x0c5…）本来就合法，判据不成立，已移除。
@@ -482,6 +564,12 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     f.rflags,
                     None,
                 );
+                // 注意：这里**不能**调 process::exit（它会再取 PROCS）。野跳
+                // 可能正发生在持 PROCS 的 syscall 里，重入会自锁死。
+                // 但也不能让另一核永久自旋在 PROCS：本核即将 halt，强释放。
+                if crate::process::procs_held_here() {
+                    crate::process::force_unlock_procs();
+                }
                 loop {
                     unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
                 }
@@ -521,7 +609,20 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         epi(c, 5);
     }
     crate::dbgwatch::leave();
-    validate_outgoing_frame(next_rsp, frame as u64);
+    if validate_outgoing_frame(next_rsp, frame as u64) {
+        // 坏帧绝不能 iret：那等于把控制流交给被数据覆盖的 CS/RIP
+        // （现场 0x8000 trampoline / 0x8001 #BP，随后整机停摆）。
+        // 终止当前进程并切走，让坏帧只毁掉一个进程，不毁整机。
+        let pid = crate::sched::current_pid();
+        crate::idt::serial_line("[IRET] bad frame: kill current process, do not iret");
+        if pid != 0 {
+            let _ = crate::process::exit(pid, 128 + crate::process::SIGSEGV as i32);
+            crate::sched::zombie_reschedule_from_exception();
+        }
+        loop {
+            unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
+        }
+    }
     {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 6);
@@ -551,7 +652,7 @@ pub fn code_ptr_valid(rip: u64, cs: u64) -> bool {
     }
 }
 
-fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
+fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) -> bool {
     use core::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     unsafe {
@@ -572,10 +673,10 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         //     要么在高半区（phys 映射 0xffff8000_… / kmod 0xffff9608_…）。
         let rip_ok = code_ptr_valid(f.rip, f.cs);
         if cs_ok && ss_ok && rip_ok {
-            return;
+            return false;
         }
         if N.fetch_add(1, Ordering::Relaxed) >= 4 {
-            return;
+            return true;
         }
         if !rip_ok {
             crate::idt::serial_hex_line("[IRET] BAD rip=", f.rip);
@@ -607,6 +708,7 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
                 }
             }
         }
+        true
     }
 }
 

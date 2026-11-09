@@ -11,15 +11,12 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
 
-    // 发命令并返回它之后的串口增量（等到命令真正跑完：增量里出现新提示符）。
+    // 发命令并返回它之后的串口增量。用 `line` 的提示符等待（wait:true）：
+    // 手写轮询 'root@formaos' 会撞上**上一条**命令提示符的尾部字节，
+    // 在 ps 输出到达前就返回（联跑时实测假失败）。
     async function sh(cmd) {
       const mark = vm.serial().length;
-      await vm.line(cmd, { wait: false });
-      for (let i = 0; i < 40; i++) {
-        await sleep(400);
-        const s = vm.serial().slice(mark);
-        if (s.includes('root@formaos:')) return s;
-      }
+      await vm.line(cmd);
       return vm.serial().slice(mark);
     }
 

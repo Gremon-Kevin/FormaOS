@@ -1,13 +1,13 @@
-// boot/test/cases/edit.js — 编辑器写文件 + 持久化（回归 BUG: 保存后 ls 崩溃 / 不持久化）
+// boot/test/cases/editor.js — 编辑器写文件 + 持久化（回归 BUG: 保存后 ls 崩溃 / 不持久化）
 const { Vm, vgaHas, noCrash, waitVgaChange } = require('../testlib');
 
 module.exports = {
-  name: 'edit',
-  desc: 'edit 写 /t.txt → Ctrl-S 保存 → Ctrl-Q 退出 → cat 读回，无崩溃',
+  name: 'editor',
+  desc: 'editor 写 /t.txt → Ctrl-S 保存 → Ctrl-Q 退出 → cat 读回，无崩溃',
   async run() {
     const vm = new Vm();
     await vm.start();
-    await vm.line('edit /t.txt', { wait: false });
+    await vm.line('editor /t.txt', { wait: false });
     await vm.type('hello world');
     let before = (await vm.vga()).text;
     await vm.key('ctrl+s');

@@ -22,15 +22,74 @@ enum Conn {
 }
 
 pub(crate) fn parse_and_run(line: &[u8]) {
-    let line = utils::skip_ws(line);
-    if line.is_empty() {
-        return;
+    let code = run_line(line);
+    vars::set_last_status(code);
+}
+
+/// 命令替换:fork 子进程执行 inner,捕获其 stdout,去尾换行。
+pub(crate) fn capture_command(inner: &[u8]) -> Vec<u8> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Vec::new();
     }
-    if line == b"exit".as_slice() {
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::dup2(fds[1], 1);
+            libc::close(fds[1]);
+        }
+        let code = run_line(inner);
+        unsafe { libc::exit(code) };
+    } else if pid > 0 {
+        unsafe { libc::close(fds[1]) };
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::read(fds[0], chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n as usize]);
+        }
+        let mut st = 0i32;
+        let _ = unsafe { libc::waitpid(pid, &mut st, 0) };
+        unsafe { libc::close(fds[0]) };
+        while matches!(out.last(), Some(b'\n') | Some(b'\r')) {
+            out.pop();
+        }
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// 执行一行,返回退出码。exit/poweroff 内建直接终止进程。
+pub(crate) fn run_line(raw: &[u8]) -> i32 {
+    // 统一展开入口(引号感知/命令替换/算术/变量),避免交互与脚本路径不一致。
+    let expanded = vars::expand_line(raw);
+    let line = utils::skip_ws(&expanded);
+    if line.is_empty() {
+        return vars::last_status();
+    }
+    // exit [N]:可选退出码,默认 0
+    if line.starts_with(b"exit")
+        && (line.len() == 4 || line[4] == b' ' || line[4] == b'\t')
+    {
+        let rest = utils::skip_ws(&line[4..]);
+        let code = if rest.is_empty() {
+            0
+        } else {
+            utils::dec_to_u32(rest).unwrap_or(0) as i32
+        };
+        utils::restore_terminal();
+        crate::heredoc::cleanup_all();
         history::hist_flush();
-        unsafe { libc::exit(0) };
+        unsafe { libc::exit(code) };
     }
     if line == b"poweroff".as_slice() {
+        utils::restore_terminal();
+        crate::heredoc::cleanup_all();
         history::hist_flush();
         unsafe { libsystem::api::poweroff() };
     }
@@ -46,7 +105,7 @@ pub(crate) fn parse_and_run(line: &[u8]) {
         }
         status = run_segment(seg);
     }
-    vars::set_last_status(status);
+    status
 }
 
 /// 按 `;` `&&` `||` 切分(引号外),返回 (段, 该段前面的连接词)。
@@ -111,7 +170,7 @@ fn run_segment(line: &[u8]) -> i32 {
     if stages_raw.len() > 1 {
         let stages: Vec<Cmd> = stages_raw.iter().map(|s| parse_cmd(s)).collect();
         if stages.iter().any(|c| c.argv.is_empty()) {
-            io::puts(b"pipe: empty command\n");
+            io::eputs(b"pipe: empty command\n");
             return 2;
         }
         return execute::run_pipeline(&stages, background);
@@ -409,7 +468,7 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             utils::copy_cstr(&path, &mut buf);
             if unsafe { libc::chdir(buf.as_ptr() as *const libc::c_char) } < 0 {
                 let e = unsafe { *libc::__errno_location() };
-                io::puts(match e {
+                io::eputs(match e {
                     libc::EACCES => b"cd: permission denied\n",
                     libc::ENOTDIR => b"cd: not a directory\n",
                     _ => b"cd: no such directory\n",
@@ -431,13 +490,13 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
         b"system-write" => cmd_system_write(&cmd),
         b"mkdir" => {
             if cmd.argv.len() < 2 {
-                io::puts(b"usage: mkdir <dir>\n");
+                io::eputs(b"usage: mkdir <dir>\n");
                 return 2;
             }
             let mut buf = [0u8; PATH_MAX];
             utils::copy_cstr(&cmd.argv[1], &mut buf);
             if unsafe { libc::mkdir(buf.as_ptr() as *const libc::c_char, 0o755) } < 0 {
-                io::puts(b"mkdir: failed\n");
+                io::eputs(b"mkdir: failed\n");
                 return 1;
             }
             0
@@ -445,13 +504,13 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
         b"chmod" => cmd_chmod(&cmd),
         b"rmdir" => {
             if cmd.argv.len() < 2 {
-                io::puts(b"usage: rmdir <dir>\n");
+                io::eputs(b"usage: rmdir <dir>\n");
                 return 2;
             }
             let mut buf = [0u8; PATH_MAX];
             utils::copy_cstr(&cmd.argv[1], &mut buf);
             if unsafe { libc::rmdir(buf.as_ptr() as *const libc::c_char) } < 0 {
-                io::puts(b"rmdir: failed\n");
+                io::eputs(b"rmdir: failed\n");
                 return 1;
             }
             0
@@ -473,14 +532,14 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             match cmd.argv.get(1) {
                 Some(arg) => cmd_fg_bg(arg, is_bg),
                 None => {
-                    io::puts(b"usage: fg <job>\n");
+                    io::eputs(b"usage: fg <job>\n");
                     2
                 }
             }
         }
         b"kill" => {
             if cmd.argv.len() < 2 {
-                io::puts(b"usage: kill <pid> [sig]\n");
+                io::eputs(b"usage: kill <pid> [sig]\n");
                 return 2;
             }
             let pid = utils::dec_to_u32(&cmd.argv[1]).unwrap_or(u32::MAX);
@@ -490,7 +549,7 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
                 15
             };
             if unsafe { libc::kill(pid as i32, sig as i32) } < 0 {
-                io::puts(b"kill: failed\n");
+                io::eputs(b"kill: failed\n");
                 return 1;
             }
             0
@@ -500,7 +559,7 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             let mut bg = cmd.clone();
             bg.argv.remove(0);
             if bg.argv.is_empty() {
-                io::puts(b"usage: run <prog> [args]\n");
+                io::eputs(b"usage: run <prog> [args]\n");
                 return 2;
             }
             execute::exec_background(&bg);
@@ -523,12 +582,12 @@ fn cmd_system_write(cmd: &Cmd) -> i32 {
     } else if cmd.argv.get(1).map(|v| v == b"off").unwrap_or(false) {
         false
     } else {
-        io::puts(b"usage: system-write <on|off>
+        io::eputs(b"usage: system-write <on|off>
 ");
         return 2;
     };
     if unsafe { libsystem::api::system_write(enable as libc::c_int) } < 0 {
-        io::puts(b"system-write: root required
+        io::eputs(b"system-write: root required
 ");
         return 1;
     }
@@ -537,20 +596,20 @@ fn cmd_system_write(cmd: &Cmd) -> i32 {
 
 fn cmd_chmod(cmd: &Cmd) -> i32 {
     if cmd.argv.len() < 3 {
-        io::puts(b"usage: chmod <mode> <file>
+        io::eputs(b"usage: chmod <mode> <file>
 ");
         return 2;
     }
     let mode = parse_octal(&cmd.argv[1]);
     if mode > 0o7777 {
-        io::puts(b"chmod: invalid mode
+        io::eputs(b"chmod: invalid mode
 ");
         return 2;
     }
     let mut path = [0u8; PATH_MAX];
     utils::copy_cstr(&cmd.argv[2], &mut path);
     if unsafe { libc::chmod(path.as_ptr() as *const libc::c_char, mode as libc::mode_t) } < 0 {
-        io::puts(b"chmod: failed
+        io::eputs(b"chmod: failed
 ");
         return 1;
     }
@@ -562,21 +621,21 @@ fn cmd_fg_bg(arg: &[u8], is_bg: bool) -> i32 {
     let num = match utils::dec_to_u32(arg) {
         Some(n) => n as usize,
         None => {
-            io::puts(b"fg/bg: bad job number\n");
+            io::eputs(b"fg/bg: bad job number\n");
             return 2;
         }
     };
     let idx = match jobs::job_by_num(num) {
         Some(i) => i,
         None => {
-            io::puts(b"fg/bg: no such job\n");
+            io::eputs(b"fg/bg: no such job\n");
             return 1;
         }
     };
     let pid = jobs::job_pid(idx);
     let pgid = jobs::job_pgid(idx);
     if jobs::job_done(idx) {
-        io::puts(b"fg/bg: job already done\n");
+        io::eputs(b"fg/bg: job already done\n");
         return 1;
     }
     if is_bg {
@@ -656,7 +715,7 @@ fn cmd_export(cmd: &Cmd) -> i32 {
             utils::copy_cstr(&arg[..eq], &mut kbuf);
             utils::copy_cstr(&arg[eq + 1..], &mut vbuf);
             if unsafe { libc::setenv(kbuf.as_ptr() as *const libc::c_char, vbuf.as_ptr() as *const libc::c_char, 1) } < 0 {
-                io::puts(b"export: failed (env full)\n");
+                io::eputs(b"export: failed (env full)\n");
             }
         }
     }
@@ -665,7 +724,7 @@ fn cmd_export(cmd: &Cmd) -> i32 {
 
 fn cmd_unset(cmd: &Cmd) -> i32 {
     if cmd.argv.len() < 2 {
-        io::puts(b"usage: unset VAR...\n");
+        io::eputs(b"usage: unset VAR...\n");
         return 2;
     }
     for key in cmd.argv.iter().skip(1) {

@@ -1,4 +1,5 @@
 use crate::config::{HIST_LEN, HIST_MAX};
+use crate::io;
 use libc;
 
 static mut HIST_BUF: [[u8; HIST_LEN]; HIST_MAX] = [[0; HIST_LEN]; HIST_MAX];
@@ -37,23 +38,32 @@ pub(crate) fn hist_get(i: usize, dst: &mut [u8]) -> usize {
 pub(crate) fn hist_count() -> usize { unsafe { HIST_COUNT } }
 
 /// 启动时从 /State/.sh_history 装载(每行一条,最多 HIST_MAX 条)。
+///
+/// 必须循环读到 EOF：内核 sys_read 一次最多返回 ~1KB（栈缓冲上限），
+/// 单次 read 只能拿到文件开头；历史上限是 64×512=32KB，读 8KB 会静默
+/// 丢掉后面的条目。
 pub(crate) fn hist_load() {
     let fd = unsafe { libc::open(HIST_FILE.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
     if fd < 0 { return; }
-    let mut buf = [0u8; 8192];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if n <= 0 { return; }
-    let data = &buf[..n as usize];
-    let mut start = 0usize;
-    for i in 0..=data.len() {
-        if i != data.len() && data[i] != b'\n' { continue; }
-        let mut line = &data[start..i];
-        if line.last() == Some(&b'\r') { line = &line[..line.len() - 1]; }
-        // 装载阶段不回写文件(hist_push 会 append),直接进内存环。
-        if !line.is_empty() { hist_push_mem(line); }
-        start = i + 1;
+    let mut chunk = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+        if n <= 0 { break; }
+        for &b in &chunk[..n as usize] {
+            if b == b'\n' {
+                if line.last() == Some(&b'\r') { line.pop(); }
+                // 装载阶段不回写文件(hist_push 会 append),直接进内存环。
+                if !line.is_empty() { hist_push_mem(&line); }
+                line.clear();
+            } else if line.len() < HIST_LEN {
+                line.push(b);
+            }
+        }
     }
+    if line.last() == Some(&b'\r') { line.pop(); }
+    if !line.is_empty() { hist_push_mem(&line); }
+    unsafe { libc::close(fd) };
 }
 
 /// 退出时 fsync 历史文件(增量 append 已落一半,fsync 推进崩溃前沿)。
@@ -85,6 +95,6 @@ fn hist_append_file(line: &[u8]) {
     let n = line.len().min(HIST_LEN);
     tmp[..n].copy_from_slice(line);
     tmp[n] = b'\n';
-    unsafe { libc::write(fd, tmp.as_ptr() as *const libc::c_void, n + 1) };
+    io::write_all(fd, &tmp[..n + 1]);
     unsafe { libc::close(fd) };
 }

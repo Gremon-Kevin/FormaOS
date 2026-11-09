@@ -213,6 +213,11 @@ pub(super) fn sys_vol_mount(disk: u32) -> i32 {
     crate::volumes::mount(disk as usize).map_or_else(map_fs_error, |_| 0)
 }
 
+/// blk_flush(fd)：把块缓存脏页写回；fd 参数当前忽略（全局缓存）。
+pub(super) fn sys_blk_flush(_fd: u64) -> i32 {
+    crate::blkcache::flush().map(|_| 0).unwrap_or(EIO)
+}
+
 /// umount(name):按名卸载(/Volumes/<name>),先冲块缓存。
 pub(super) fn sys_vol_umount(name_ptr: u64) -> i32 {
     if let Some(e) = non_zero_or(vol_root_guard()) {
@@ -1176,9 +1181,17 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 match core::str::from_utf8(&kbuf[..n]) {
                     Ok(s) => {
-                        // Single lock acquisition for the whole line
-                        crate::print!("{}", s);
-                        // (was per-char print!, which interleaved across CPUs)
+                        // 单次取锁输出整段（避免逐字符交错）。但控制台锁是
+                        // **有界**获取：锁被内核日志/崩溃路径占住时会放弃这次
+                        // 输出。用户数据（tty 的 fd1 串口镜像）不能这样丢——
+                        // 实测 `ps` 输出整段消失（"0 0 1 i" 后直接跳下一行）。
+                        // 拿不到锁就绕过 VGA，直接写串口（串口有自己的锁，
+                        // 不会无限等，也不会丢）。
+                        if let Some(mut w) = crate::vga::WRITER.try_get_bounded() {
+                            let _ = core::fmt::write(&mut *w, format_args!("{}", s));
+                        } else {
+                            crate::idt::serial_write(s);
+                        }
                     }
                     Err(_) => {
                         let hex: alloc::string::String = kbuf[..n].iter().map(|b| alloc::format!("{:02x}", b)).collect();
@@ -1273,6 +1286,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             match crate::pty::pty_write_master(idx as usize, &kbuf[..n]) {
                 Ok(r) => r as i32,
                 Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(crate::pty::PtyError::WouldBlock) => EAGAIN,
                 Err(_) => EIO,
             }
         }
@@ -1285,6 +1299,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             match crate::pty::pty_write_slave(idx as usize, &kbuf[..n]) {
                 Ok(r) => r as i32,
                 Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(crate::pty::PtyError::WouldBlock) => EAGAIN,
                 Err(_) => EIO,
             }
         }

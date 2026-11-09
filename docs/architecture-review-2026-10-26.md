@@ -406,3 +406,41 @@ README BIOS→UEFI、tty 372→736、sysmgr `schedstat=349`→752、init/sysmgr 
 
 > 设计方向（2026-10-26 确认）：**POSIX 是原生模型，只做通用基础设施；媒体/AI 是受益
 > 场景，不新开专用通道。** 后续基础设施路线见 `docs/modules/posix-infrastructure.md`。
+
+## 附录 C：2026-11-09 修复状态（P0 批次）
+
+已落地：
+
+- **内核栈 guard（D1 / #12）**：`KSTACK_FRAMES=128` + 额外一帧 guard；
+  `KSTACK_TOTAL_FRAMES` 统一分配/释放/栈顶计算；guard 帧从高端直接映射
+  摘除（`vmm::direct_unmap`），栈向下越界触发硬件 #PF；同时保留栈底
+  哨兵（`KSTACK_GUARD_MAGIC`）在 trap 入口校验。
+- **panic 停核**：`PANIC_STOP` + `apic::send_nmi_all_but_self()`；AP 的
+  NMI handler 在 panic 后 `cli; hlt`，不再继续跑。
+- **SMP TLB shootdown（#2）**：`TLB_EPOCH`/`TLB_SEEN`；用户 PTE 变更后
+  本地 `invlpg` + 递增 epoch，限频（≤1 次/2ms）向在线 AP 发定时器 IPI；
+  对端 `on_apic_timer` 入口 `tlb_sync()` 发现 epoch 落后就整刷 CR3。
+  最佳努力，无严格 ack。
+- **幽灵 syscall（I1 高频项）**：`SYS_BRK`、`SYS_SYSCONF`、
+  `SYS_SET_TID_ADDRESS`、`SYS_SENDMSG`、`SYS_RECVMSG`、`SYS_IF_NAMETOINDEX`、
+  `SYS_BLK_FLUSH` 补实现；`SYS_SOCKETPAIR`/`SYS_GETIFADDRS` 在无本地
+  AF_UNIX/无 libc 消费者时明确返回 `ENOSYS`（不再落到默认分支）。
+- **服务文件读取截断修复**：`vfs_io::read` 对 service 后端改为“读成功
+  后再推进 fd 偏移”，避免 `svc_wait` ERESTART 重放时重复 `reserve`
+  导致偏移暴涨；`ps`/`cat /proc/process` 不再只输出前 80 字节。
+- **用户串口输出可靠性**：`sys_write` 的 Stdout/Stderr 路径在控制台锁
+  有界获取失败时直接写串口，避免用户数据被静默丢弃。
+- **B1 切片**：`copy_user_str` 不再跨整个字符串持有 `PROCS`，改为逐字节
+  `with_user_space`（每次只锁一次地址解析）。
+
+验证（SMP=1，稳定）：`hello`、`shell`、`shfeat`、`enosys`、`forktest`、
+`pagestress` 全部 PASS。
+
+仍未完成：
+
+- **B1 完整拆分**：全局 `PROCS`/`FDS` 表仍是单一 SpinLock；per-process
+  fd 表、每打开文件锁、per-CPU slab 尚未落地。
+- **SMP≥2 偶发停摆**：登录/shell 启动阶段偶发 AP 静默（`[EV] d=2 c=2`
+  的 watchdog 上报）后整机停摆；`smp` 用例（4 核）按设计仍是已知失败。
+  该形态在本次改动前已存在，需单独定位调度/IPI 唤醒路径。
+- PCID 回绕冲刷、SMAP/KPTI、VFS 身份/mount/page cache 等 P1 项。

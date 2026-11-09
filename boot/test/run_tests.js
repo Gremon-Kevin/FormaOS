@@ -10,7 +10,7 @@
 const fs   = require('fs');
 const os   = require('os');
 const path = require('path');
-const { stopAllVms, resetAllVms } = require('./testlib');
+const { stopAllVms, resetAllVms, activeVmInfo } = require('./testlib');
 
 const TESTS_DIR = path.join(__dirname, 'cases');
 const SOURCE_DISK = path.join(__dirname, '..', '..', 'disk.img');
@@ -68,11 +68,27 @@ async function main() {
     const name = mod.name || path.basename(f, '.js');
     process.stdout.write(`\n[RUN ] ${name} — ${mod.desc || ''}\n`);
     const t0 = Date.now();
+    // 5s 心跳：显示 VM 串口是否还在增长、QEMU 是否已退出、最后一行是什么。
+    // 真正的失败判据仍是 30s 串口静默看门狗 / QEMU 退出检查。
+    const heartbeat = setInterval(() => {
+      const ms = Date.now() - t0;
+      console.log(`  [....] ${name} ${ms}ms  ${activeVmInfo()}`);
+    }, 5000);
     try {
       // 同名用例连跑时，第二个 VM 偶发卡在登录（VM 生命周期问题，与被测代码
       // 无关）。只对『登录失败/未出提示符』这类环境性失败重试一次；真正的断言
       // 失败不重试，避免掩盖回归。
-      const envFlake = (e) => /login failed|FormaOS login|未获得 root shell/.test(e.message || '');
+      // 只看错误首行：断言失败会把整段 VGA/串口尾部塞进 message，里面
+      // 必然含 "FormaOS login:"，用全文匹配会把真断言失败误判成登录抖动，
+      // 重试一次再停摆（实测 shfeat 因此多烧 30s+）。
+      const envFlake = (e) => {
+        const msg = String(e.message || '');
+        const first = msg.split('\n')[0];
+        // QEMU 11.0.3 的 host bug：TCG 下偶发 `bql_lock_impl` 断言把整个
+        // QEMU 进程 abort（与被测内核无关）。重试一次。
+        if (/bql_lock_impl|assertion failed: \(!bql_locked\(\)\)/.test(msg)) return true;
+        return /login failed|FormaOS login|未获得 root shell/.test(first);
+      };
       let attempt = 0;
       for (;;) {
         try {
@@ -80,7 +96,8 @@ async function main() {
           break;
         } catch (e) {
           attempt += 1;
-          if (attempt >= 2 || !envFlake(e)) throw e;
+          // 串口静默停摆不是环境抖动，不重试：直接带着最后场景失败。
+          if (e.isStall || attempt >= 2 || !envFlake(e)) throw e;
           console.log('[warn] ' + name + ' 首次因环境性登录失败重试');
           await resetAllVms();
         }
@@ -93,6 +110,7 @@ async function main() {
       console.log(`[FAIL] ${name} (${ms}ms): ${e.message}`);
       results.push({ name, ok: false, ms, err: e.message });
     } finally {
+      clearInterval(heartbeat);
       // 每个测试后无条件重置:取证类测试(bootprobe 等)会 quit+kill 共享
       // QEMU,复用已死实例会让后续测试全部打在死 socket 上(曾致 shfeat
       // 假三重错误)。

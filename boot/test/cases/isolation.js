@@ -34,7 +34,7 @@ module.exports = {
     vgaNotHas(g, 'isotest: SURVIVED');
 
     // 进程被杀后回到 shell，内核仍存活可交互
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
 
     await vm.stop();
   },

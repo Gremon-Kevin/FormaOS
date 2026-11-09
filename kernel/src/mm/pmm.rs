@@ -545,13 +545,18 @@ static KSTACK_MAP: [core::sync::atomic::AtomicU64; KSTACK_MAP_WORDS] =
 /// 以下写。这里在 `base` 起始的 16 字节写一对固定图案，trap 出口回读校验
 /// —— 能直接抓到"栈溢出把 trap 帧/邻近结构写坏"这种形态。
 pub const KSTACK_GUARD_MAGIC: u64 = 0x4755_4152_444b_5354; // "GUARDKST"
+/// 是否把 guard 帧从高端直接映射里摘掉（硬件 guard page）。
+/// 调试开关：怀疑直接映射摘除导致随机崩溃时可临时置 false（哨兵仍生效）。
+const KSTACK_HW_GUARD: bool = true;
 
 pub fn kstack_guard_init(phys: u64) {
     if phys == 0 {
         return;
     }
+    // phys 指向 guard 帧；哨兵写在**第一块可用栈帧**（phys + PAGE_SIZE）。
+    // 绝不能 phys_win(phys)：guard 的直接映射别名是故意不建的。
     unsafe {
-        let p = crate::vmm::phys_win(phys) as *mut u64;
+        let p = crate::vmm::phys_win(phys + PAGE_SIZE as u64) as *mut u64;
         core::ptr::write_volatile(p, KSTACK_GUARD_MAGIC);
         core::ptr::write_volatile(p.add(1), !KSTACK_GUARD_MAGIC);
     }
@@ -563,6 +568,10 @@ pub fn kstack_mark(phys: u64, frames: usize) {    // 同时摘掉这几页的恒
     // 飞行环/pmemsave 取证判断是否发生栈溢出。
     kstack_guard_init(phys);
     crate::vmm::identity_unmap(phys, frames as u64 * PAGE_SIZE as u64);
+    // 第一帧是 guard：高端直接映射里也不建别名，栈越界写会硬件 #PF。
+    if KSTACK_HW_GUARD {
+        crate::vmm::direct_unmap(phys, PAGE_SIZE as u64);
+    }
     for i in 0..frames {
         let f = (phys / PAGE_SIZE as u64) as usize + i;
         if f < KSTACK_MAP_BITS {
@@ -580,7 +589,22 @@ pub fn kstack_unmark(phys: u64, frames: usize) {
             KSTACK_MAP[f / 64].fetch_and(!(1u64 << (f % 64)), core::sync::atomic::Ordering::Relaxed);
         }
     }
+    if KSTACK_HW_GUARD {
+        crate::vmm::direct_restore(phys, PAGE_SIZE as u64);
+    }
     crate::vmm::identity_restore(phys, frames as u64 * PAGE_SIZE as u64);
+}
+
+/// 钉住一段帧：任何 `free_frame`（含误入的 `dec_refcount`→0 路径）都不能
+/// 归还它。用于全局 fd 表这类内核关键结构——它们的帧一旦被当成用户页
+/// 复用，锁/指针会被 ELF/文件数据覆盖（现场 `[OWNER] bad`）。
+pub fn pin_frames(phys: u64, frames: usize) {
+    for i in 0..frames {
+        let f = (phys / PAGE_SIZE as u64) as usize + i;
+        if f < KSTACK_MAP_BITS {
+            KSTACK_MAP[f / 64].fetch_or(1u64 << (f % 64), core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 fn kstack_frame_marked(frame: usize) -> bool {

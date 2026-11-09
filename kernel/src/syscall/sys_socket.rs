@@ -5,7 +5,7 @@
 use super::{
     check_user_ptr, copy_from_user, copy_to_user, current_proc_slot,
     EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EISCONN, EMSGSIZE, ENOMEM, ENOTCONN, EOPNOTSUPP,
-    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH, EPERM,
+    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH, EPERM, ENOSYS, ENODEV,
 };
 use super::sys_ipc::{cap_entry, set_cap_entry};
 use crate::syscall::block_and_restart_syscall;
@@ -500,4 +500,93 @@ pub(super) fn sys_accept(fd: u64, addr: u64, _len: u64, _flags: u64) -> i32 {
         crate::syscall::sys_time::sleep_until_deadline(crate::time::now_ns() + 50_000_000, 0);
         return block_and_restart_syscall();
     }
+}
+
+// ---- sendmsg / recvmsg：iovec 包装在 send/recv 之上（不支持 ancillary data）----
+#[repr(C)]
+struct Msghdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct Iovec {
+    base: u64,
+    len: u64,
+}
+
+pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i32 {
+    let mut raw = [0u8; core::mem::size_of::<Msghdr>()];
+    if copy_from_user(msg, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let m = unsafe { &*(raw.as_ptr() as *const Msghdr) };
+    let iovlen = m.msg_iovlen.min(1024) as usize;
+    let mut total = 0i32;
+    for i in 0..iovlen {
+        let mut ib = [0u8; core::mem::size_of::<Iovec>()];
+        if copy_from_user(m.msg_iov + (i as u64) * 16, &mut ib).is_err() {
+            return if total > 0 { total } else { EFAULT };
+        }
+        let iv = unsafe { &*(ib.as_ptr() as *const Iovec) };
+        let r = sys_sendto(fd, iv.base, iv.len, flags, m.msg_name, m.msg_namelen as u64);
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+    }
+    total
+}
+
+pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i32 {
+    let mut raw = [0u8; core::mem::size_of::<Msghdr>()];
+    if copy_from_user(msg, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let m = unsafe { &*(raw.as_ptr() as *const Msghdr) };
+    let iovlen = m.msg_iovlen.min(1024) as usize;
+    let mut total = 0i32;
+    for i in 0..iovlen {
+        let mut ib = [0u8; core::mem::size_of::<Iovec>()];
+        if copy_from_user(m.msg_iov + (i as u64) * 16, &mut ib).is_err() {
+            return if total > 0 { total } else { EFAULT };
+        }
+        let iv = unsafe { &*(ib.as_ptr() as *const Iovec) };
+        let r = sys_recvfrom(fd, iv.base, iv.len, flags, 0, 0);
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+    }
+    // msg_flags 清零（无 MSG_TRUNC/CTRUNC 语义）。
+    let _ = copy_to_user(msg + 48, &0i32.to_le_bytes());
+    total
+}
+
+/// socketpair：当前内核没有本地 AF_UNIX 连接对象；明确返回 ENOSYS，
+/// 而不是让调用方拿到两个不能互相读写的假 fd。
+pub(super) fn sys_socketpair(_domain: u64, _type_: u64, _protocol: u64, _sv: u64) -> i32 {
+    ENOSYS
+}
+
+/// if_nametoindex("lo") -> 1；其它名字 ENODEV。
+pub(super) fn sys_if_nametoindex(name_ptr: u64) -> i32 {
+    let mut buf = [0u8; 16];
+    if copy_from_user(name_ptr, &mut buf).is_err() {
+        return EFAULT;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if &buf[..n] == b"lo" { 1 } else { ENODEV }
+}
+
+/// getifaddrs：没有 libc 消费者，明确 ENOSYS（避免返回半初始化的链）。
+pub(super) fn sys_getifaddrs(_out: u64) -> i32 {
+    ENOSYS
 }

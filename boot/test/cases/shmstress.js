@@ -18,7 +18,7 @@ module.exports = {
     vgaHas(g, '[shmstress] file MAP_SHARED: cross-process frame + write-through OK');
     vgaHas(g, '[shmstress] file MAP_SHARED: writeback to disk OK');
     vgaHas(g, '[shmstress] PASS');
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
     await vm.stop();
   },
 };

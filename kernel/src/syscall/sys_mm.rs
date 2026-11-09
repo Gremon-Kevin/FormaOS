@@ -4,6 +4,16 @@
 use super::*;
 use alloc::vec::Vec;
 
+/// brk(addr)：Forma 的堆扩展统一走 mmap；这里只回报当前 program break。
+/// addr==0 是“查询”语义；非零请求不移动 break，返回当前值让 libc 回退 mmap。
+pub(super) fn sys_brk(_addr: u64) -> i64 {
+    let Some(slot) = current_proc_slot() else {
+        return ESRCH as i64;
+    };
+    let procs = process::table_locked();
+    procs[slot].mmap_brk as i64
+}
+
 // ---- Diagnostic ring of user mapping operations (dumped on ring-3 PF) ----
 #[derive(Clone, Copy)]
 pub(crate) struct MapLog {

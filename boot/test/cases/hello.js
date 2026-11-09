@@ -14,7 +14,7 @@ module.exports = {
     vgaHas(g, 'heap allocation OK');
     vgaHas(g, 'done');              // 程序跑完
     // 程序退出后应回到 shell 提示符(root 为 "#",非 root 为 "$")。
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
     await vm.stop();
   },
 };

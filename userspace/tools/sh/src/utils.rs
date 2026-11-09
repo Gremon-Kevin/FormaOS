@@ -54,28 +54,35 @@ fn prompt_theme() -> Theme {
     }
 }
 
-/// Powerline 风格:两段实底色块 + 三角分隔符(U+E0B0)。
-/// 段1 身份(蓝底白字),段2 cwd(深灰底白字),结尾三角回默认底。
+/// 色块风格:两段实底色块直角相邻(无特殊字形依赖,仅 ASCII + ANSI)。
+/// 段1 身份(深蓝底白字),段2 cwd(深灰底白字),色块结束后接
+/// POSIX 惯例特权符号(普通用户 $,root #)。
 fn build_prompt_powerline(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
-    // 段1:蓝底(44)白字(97)。
-    put_bytes(buf, &mut n, b"\x1b[44;97m ");
+    // 段1:256 色 25(Powerline 蓝),白字(97),单空格内边距。
+    // 色板 BGR 映射已在 bootloader 修正,索引色可精确还原。
+    put_bytes(buf, &mut n, b"\x1b[48;5;25;97m ");
     put_user(buf, &mut n, unsafe { libc::geteuid() as i32 });
     put_bytes(buf, &mut n, b"@");
     put_hostname(buf, &mut n);
     put_bytes(buf, &mut n, b" ");
-    // 分隔三角:前景=段1蓝(34),背景=段2深灰(48;5;238)。
-    put_bytes(buf, &mut n, b"\x1b[34;48;5;238m\xee\x82\xb0");
-    // 段2:白字 cwd。
-    put_bytes(buf, &mut n, b"\x1b[97m ");
+    // 色块硬切换:不依赖任何特殊字形(无 Nerd Font 时三角会变豆腐块),
+    // 直接切到段2深灰(256色238),两色块直角相邻。
+    put_bytes(buf, &mut n, b"\x1b[48;5;238;97m ");
+    // 段2:白字 cwd,只留前导内边距,避免背景过宽。
     let mut cwd = [0u8; CWD_MAX];
     unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
     let mut disp = [0u8; CWD_MAX];
     let dlen = shorten_home(cstr(&cwd), &mut disp);
     put_bytes(buf, &mut n, &disp[..dlen]);
-    put_bytes(buf, &mut n, b" ");
-    // 结尾三角:前景=段2深灰,背景默认(49),随后重置属性。
-    put_bytes(buf, &mut n, b"\x1b[38;5;238;49m\xee\x82\xb0\x1b[0m ");
+    // 色块结束:背景回默认(49)并重置全部属性,无分隔字符。
+    put_bytes(buf, &mut n, b"\x1b[49m\x1b[0m ");
+    // 特权符号:POSIX 惯例(普通用户 $,root #),不套任何颜色。
+    if unsafe { libc::geteuid() } == 0 {
+        put_bytes(buf, &mut n, b"# ");
+    } else {
+        put_bytes(buf, &mut n, b"$ ");
+    }
     n
 }
 
@@ -160,9 +167,33 @@ fn put_bytes(dst: &mut [u8], at: &mut usize, src: &[u8]) {
     *at += n;
 }
 
-pub(crate) fn print_prompt(buf: &[u8]) {
-    if unsafe { libsystem::api::tty_col() } > 0 { io::puts(b"\n"); }
-    unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, buf.len()) };
+/// 交互 shell 的原始 termios（启动时保存，退出/重启前恢复）。
+///
+/// pty 的 termios 是内核槽位级状态，slave 关闭不会重置；sh 退出后 login
+/// 会复用同一个 pty。如果不恢复，下一次登录会继承 raw 模式：用户名输入
+/// 不回显、退格变成用户名字符、^C 也失效。
+static mut SAVED_TIO: Option<libc::termios> = None;
+
+/// 保存当前 termios 并切到 raw（ICANON/ECHO/ISIG 关闭）。
+pub(crate) fn enter_raw_mode() {
+    let mut tio: libc::termios = unsafe { core::mem::zeroed() };
+    if unsafe { libc::ioctl(0, 0x5401 as _, &mut tio as *mut _ as *mut libc::c_void) } < 0 {
+        return;
+    }
+    unsafe { SAVED_TIO = Some(tio) };
+    tio.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
+    unsafe { libc::ioctl(0, 0x5402 as _, &tio as *const _ as *mut libc::c_void) };
+}
+
+/// 恢复进入 raw 前的 termios，并关闭 bracketed paste。
+/// 所有退出路径（exit 内建 / set -e / EOF / 正常结束）都必须调用。
+pub(crate) fn restore_terminal() {
+    unsafe {
+        if let Some(t) = SAVED_TIO.take() {
+            io::puts(b"\x1b[?2004l");
+            libc::ioctl(0, 0x5402 as _, &t as *const _ as *mut libc::c_void);
+        }
+    }
 }
 
 pub(crate) fn fmt_esc_n(n: usize, dir: u8, buf: &mut [u8]) -> usize {

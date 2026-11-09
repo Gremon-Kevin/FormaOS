@@ -295,9 +295,9 @@
       },
       "ps",
       {
-        "name": "edit",
+        "name": "editor",
         "build_target": "dynamic",
-        "source_path": "userspace/target/x86_64-forma/release/edit"
+        "source_path": "userspace/target/x86_64-forma/release/editor"
       },
       {
         "name": "echo",

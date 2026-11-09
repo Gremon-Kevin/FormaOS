@@ -47,7 +47,7 @@ fn ensure_device(name: &[u8], class: u32) {
     if slot >= 0 {
         unsafe { kapi::driver_set_state(slot as u32, STATE_READY) };
         devices().push((slot as u32, z));
-        klog("[usbdrv] device registered\n");
+        dlog("[usbdrv] device registered\n");
     }
 }
 
@@ -141,8 +141,21 @@ static RPT_KBD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::n
 static RPT_MOUSE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static KBD_ZERO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// 统一调试开关:false 时本驱动所有串口日志(含 first HID report/beat/hex)静默。
+const DEBUG_LOG: bool = false;
+
+/// 带开关的日志出口:DEBUG_LOG=false 时不输出。
+fn dlog(s: &str) {
+    if DEBUG_LOG {
+        klog(s);
+    }
+}
+
 /// klog 一行 `prefix + 0xHEX`。
 fn klog_hex(prefix: &str, v: u64) {
+    if !DEBUG_LOG {
+        return;
+    }
     let mut buf = [0u8; 48];
     let p = prefix.as_bytes();
     let mut n = p.len().min(40);
@@ -221,7 +234,7 @@ fn hid_pump() -> u32 {
         }
         if first {
             first = false;
-            klog("[usbdrv] first HID report\n");
+            dlog("[usbdrv] first HID report\n");
         }
         let n_rep = REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
         if n_rep % 20 == 0 {
@@ -284,9 +297,9 @@ fn main() {
         line[i + 1] = b's';
         line[i + 2] = b'\n';
         i += 3;
-        klog(core::str::from_utf8(&line[..i]).unwrap_or("[usbdrv] main\n"));
+        dlog(core::str::from_utf8(&line[..i]).unwrap_or("[usbdrv] main\n"));
     }
-    klog("[usbdrv] starting (HID class; storage in kernel)\n");
+    dlog("[usbdrv] starting (HID class; storage in kernel)\n");
     // 心跳：每 3 s 打一次链路两段计数。失败启动时能直接看出停在
     // "一份报表都没收到"还是"收到了但没注入"。
     let mut last_beat = kapi::now_ns();
@@ -297,7 +310,9 @@ fn main() {
         hid_pump();
         heartbeat_all();
         let now = kapi::now_ns();
-        if now.saturating_sub(last_beat) > 3_000_000_000 {
+        // 心跳日志开关:用户要求关闭 beat 刷屏;置 false 静默,排查链路时改回 true。
+        const BEAT_LOG: bool = false;
+        if BEAT_LOG && now.saturating_sub(last_beat) > 3_000_000_000 {
             last_beat = now;
             klog_hex(
                 "[usbdrv] beat rep=",

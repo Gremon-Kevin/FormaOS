@@ -37,6 +37,10 @@ global_asm!(
     ".att_syntax prefix",
 );
 
+/// panic 后置位；AP 的 NMI handler 看到它就不再返回。
+pub static PANIC_STOP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 // ============================ Kernel Core
 // =======================================
 //  arch/
@@ -445,11 +449,12 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                 let random_addr = init_sp;
                 vmm::write_user(&loaded.pd, random_addr, &random);
 
-                let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES))
+                let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_TOTAL_FRAMES))
                     .expect("no memory for init kernel stack");
-                pmm::kstack_guard_init(kern_stack_phys);
-                let kern_stack_top =
-                    vmm::phys_win(kern_stack_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;
+                // 第一帧是 guard（直接映射不建别名），栈从第二帧开始。
+                pmm::kstack_mark(kern_stack_phys, process::KSTACK_TOTAL_FRAMES);
+                let kern_stack_top = vmm::phys_win(kern_stack_phys + pmm::PAGE_SIZE as u64) as u64
+                    + (process::KSTACK_FRAMES as u64) * 4096;
 
                 let pid = process::spawn("init", 0).expect("spawn init");
                 let slot = process::table_locked().iter().position(|p| p.pid == pid);
@@ -530,6 +535,10 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    use core::sync::atomic::Ordering;
+    PANIC_STOP.store(true, Ordering::Release);
+    // 先把其它核停住，再打印：否则 AP 可能继续跑并踩坏现场。
+    crate::apic::send_nmi_all_but_self();
     unsafe {
         core::arch::asm!("cli");
     }

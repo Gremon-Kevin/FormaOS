@@ -43,6 +43,19 @@ fn set_echo(on: bool) {
     let _ = ioctl(0, TCSETS, raw.as_mut_ptr() as u64);
 }
 
+/// 防御性恢复 cooked 模式：sh 退出时如果没恢复 termios（历史 bug），
+/// login 重启后仍会继承 raw。这里把 ICANON|ECHO|ISIG 一并置回。
+fn set_cooked() {
+    let mut raw = [0u8; 60];
+    if ioctl(0, TCGETS, raw.as_mut_ptr() as u64) < 0 {
+        return;
+    }
+    let mut lflag = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    lflag |= 0x0001 | 0x0002 | 0x0008; // ISIG | ICANON | ECHO
+    raw[12..16].copy_from_slice(&lflag.to_le_bytes());
+    let _ = ioctl(0, TCSETS, raw.as_mut_ptr() as u64);
+}
+
 fn field<'a>(line: &'a str, index: usize) -> &'a str { line.split(':').nth(index).unwrap_or("") }
 
 /// 认证命中的账号：uid/gid + passwd 行的 home/shell 字段（NUL 结尾 C 串）。
@@ -214,6 +227,8 @@ fn main() {
         }
     }
     let _ = close(sfd as u32);
+    // 会话起始状态必须是 cooked：上一条会话（sh）可能把 pty 留在 raw。
+    set_cooked();
 
     print!("FormaOS login: ");
     let _ = std::io::stdout().flush();
@@ -229,7 +244,12 @@ fn main() {
     if let Some(acct) = authenticate(&user, &pass, &passwd) {
         // 仍持 root：把登录 pts 划给该用户（DAC 下 shell 才能读写自己的
         // tty；属主表在内核 ServiceFs，chown 经 /dev 转发写入）。
-        let _ = chown(&pts_path, acct.uid, acct.gid);
+        // root 登录跳过：/dev/pts/0 本来就是 root 属主，而这次 chown 会走
+        // devmgr 的 service_fs 转发；devmgr 尚未就绪时可能阻塞，导致登录
+        // 停在 Password 之后（实测偶发）。非 root 才需要真正划属主。
+        if acct.uid != 0 {
+            let _ = chown(&pts_path, acct.uid, acct.gid);
+        }
         if setgid(acct.gid) < 0 || setuid(acct.uid) < 0 { println!("login: cannot switch identity"); exit(1); }
         let _ = unsafe { libc::chdir(acct.home.as_ptr() as *const libc::c_char) };
         setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/System/bin\0");

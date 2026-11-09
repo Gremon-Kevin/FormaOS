@@ -52,6 +52,61 @@ const ALIGN: usize = 8;
 /// physical memory forever.
 const EXPANSION_BIT: u32 = 1 << 1;
 
+// -----------------------------------------------------------------------
+// 页后备 extent 的延迟回收
+//
+// 现场（SMP 停摆）：全局 fd 表（`vfs_fd::Fd.meta`）的锁 owner 被代码字节
+// 覆盖，且所在帧 `frame_in_use=0` —— 一个页后备 extent 被 **二次 free**：
+// 第一次 free 已把帧还给 PMM，帧被复用（fd 表/数据缓冲），第二次 free
+// 读到的头早已不是原来的头，于是把正在用的帧又还给 PMM。
+//
+// 修法：extent 释放时先把 header flags 清 0，并**延迟 2s 再还 PMM**。
+// 2s 内同一 extent 再次 free 会命中 `flags & 1 == 0` 的 double-free 检查，
+// 不再误释放已复用的帧。
+// -----------------------------------------------------------------------
+const EXTENT_GRAVE_N: usize = 256;
+static EXTENT_GRAVE: SpinLock<[(u64, u32, u64); EXTENT_GRAVE_N]> =
+    SpinLock::new([(0, 0, 0); EXTENT_GRAVE_N]);
+static EXTENT_GRAVE_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn retire_extent(phys: u64, frames: usize) {
+    let now = crate::time::now_ns();
+    let i = EXTENT_GRAVE_NEXT.fetch_add(1, Ordering::Relaxed) % EXTENT_GRAVE_N;
+    let old = {
+        let mut g = EXTENT_GRAVE.lock();
+        let old = g[i];
+        g[i] = (phys, frames as u32, now.saturating_add(2_000_000_000));
+        old
+    };
+    if old.0 != 0 {
+        crate::pmm::free_frames(old.0, old.1 as usize);
+    }
+}
+
+/// 排空到期的页后备 extent（在调度点调用；IRQ 内不要调用）。
+pub fn drain_extents() {
+    let now = crate::time::now_ns();
+    let mut expired = [(0u64, 0u32); 32];
+    let mut n = 0usize;
+    {
+        let mut g = EXTENT_GRAVE.lock();
+        for i in 0..EXTENT_GRAVE_N {
+            if n >= expired.len() {
+                break;
+            }
+            let e = g[i];
+            if e.0 != 0 && e.2 <= now {
+                expired[n] = (e.0, e.1);
+                n += 1;
+                g[i] = (0, 0, 0);
+            }
+        }
+    }
+    for &(p, f) in expired.iter().take(n) {
+        crate::pmm::free_frames(p, f as usize);
+    }
+}
+
 fn round_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
 }

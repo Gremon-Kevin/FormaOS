@@ -366,6 +366,11 @@ pub fn switch_pd(pd: &UserPageDir) {
     }
 }
 
+/// 本核全量 TLB 刷新（写 CR3）。SMP shootdown 的本地半部分。
+pub fn flush_local_tlb() {
+    unsafe { reload_cr3() }
+}
+
 pub fn switch_kernel_pd() {
     unsafe {
         let flags = crate::irqsave::save_cli();
@@ -416,6 +421,10 @@ pub fn init_pat() {
 // 的栈使用。
 
 /// 调试开关：为内核栈帧摘掉恒等别名。
+///
+/// 打开后，任何经低 1 GiB 恒等映射写栈帧的代码会立刻 #PF，RIP 就是写入者。
+/// 这正是 trap frame 被覆盖（`[IRET] BAD cs=内核数据`）时需要的取证：
+/// 高端直接映射上的写断点抓不到另一个线性别名的写入。
 pub const IDENTITY_GUARD: bool = false;
 
 fn reload_cr3() {
@@ -478,6 +487,64 @@ pub fn identity_unmap(phys: u64, len: u64) -> bool {
         }
         reload_cr3();
         ok
+    }
+}
+
+/// 摘掉 [phys, phys+len) 在**高端直接映射**里的别名（4 KiB 粒度）。
+/// 内核栈 guard 帧用这个：栈越界写会在这里 #PF，而不是静默写坏邻帧。
+pub fn direct_unmap(phys: u64, len: u64) -> bool {
+    if phys == 0 || len == 0 {
+        return false;
+    }
+    unsafe {
+        let mut page = phys & !0xFFF;
+        let end = (phys + len + 0xFFF) & !0xFFF;
+        let mut ok = true;
+        while page < end {
+            let va = PHYS_MAP_BASE + page;
+            let Some(pt) = split_huge_for(va) else {
+                ok = false;
+                break;
+            };
+            let ptp = table_ptr(pt);
+            core::ptr::write_volatile(ptp.add(idx(va, 1)), 0u64);
+            // 直接映射叶项是 **GLOBAL**：写 CR3 不会刷掉它。必须对该 VA
+            // 显式 invlpg，否则 guard 仍留在 TLB 里，栈越界照写不误
+            // （现场：devmgr RSP 已越过 guard 到 guard 下方 7 KiB，仍未 #PF）。
+            core::arch::asm!("invlpg [{0}]", in(reg) va, options(nostack));
+            // 栈可能在另一核上使用：登记到全核 invlpg 队列。
+            crate::vmm::note_guard_va(va);
+            page += 0x1000;
+        }
+        reload_cr3();
+        ok
+    }
+}
+
+/// 恢复 [phys, phys+len) 的高端直接映射（guard 帧释放前调用）。
+pub fn direct_restore(phys: u64, len: u64) {
+    if phys == 0 || len == 0 {
+        return;
+    }
+    unsafe {
+        let mut page = phys & !0xFFF;
+        let end = (phys + len + 0xFFF) & !0xFFF;
+        while page < end {
+            let va = PHYS_MAP_BASE + page;
+            if let Some(pt) = split_huge_for(va) {
+                let ptp = table_ptr(pt);
+                core::ptr::write_volatile(
+                    ptp.add(idx(va, 1)),
+                    page | PTE_PRESENT | PTE_WRITABLE | PTE_GLOBAL,
+                );
+                // 新映射也要 invlpg：旧的非 present TLB 项（或不同 phys）
+                // 不清掉会让第一次访问用错翻译。
+                core::arch::asm!("invlpg [{0}]", in(reg) va, options(nostack));
+                crate::vmm::note_guard_va(va);
+            }
+            page += 0x1000;
+        }
+        reload_cr3();
     }
 }
 

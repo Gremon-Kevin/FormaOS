@@ -8,8 +8,9 @@ mod threads;
 mod types;
 
 pub use table::{
-    discard, drain_kstack_graveyard, exit, init, procs_held_here, reap, retire_kstack,
-    snapshot_for_audit, spawn, table_locked, try_with_table, with_table, AuditProc, TRACED_PROCS,
+    discard, drain_kstack_graveyard, exit, force_unlock_procs, init, procs_held_here, reap,
+    retire_kstack, snapshot_for_audit, spawn, table_locked, try_with_table, with_table, AuditProc,
+    TRACED_PROCS,
 };
 pub use threads::{alive, find, list};
 pub use types::*;

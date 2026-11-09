@@ -362,6 +362,9 @@ impl AnsiParser {
     /// 90-97、100-107;38;5;n、48;5;n;38;2;r;g;b、48;2;r;g;b;
     /// 39/49。空参数(裸 ESC[m)按 0 处理。
     pub fn apply_sgr(&self, style: &mut Style) {
+        // ANSI 语义序号(0黑1红2绿3黄4蓝5品红6青7白)→ CGA 硬件 IRGB
+        // 物理索引(0黑1蓝2绿3青4红5品6棕7白)。亮色为对应物理索引 +8。
+        const ANSI_TO_CGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
         // 缺省参数(裸 m 或参数槽为空)按 0 处理。
         if self.nparam == 0 {
             *style = Style::terminal_default();
@@ -396,10 +399,12 @@ impl AnsiParser {
                 24 => style.underline = false,
                 25 => style.blink = false,
                 27 => style.reverse = false,
-                30..=37 => style.fg = ColorSlot::Palette((p - 30) as u8),
-                40..=47 => style.bg = ColorSlot::Palette((p - 40) as u8),
-                90..=97 => style.fg = ColorSlot::Palette((p - 90 + 8) as u8),
-                100..=107 => style.bg = ColorSlot::Palette((p - 100 + 8) as u8),
+                // ANSI 语义顺序(黑红绿黄蓝品青白)与 CGA 硬件 IRGB 物理顺序
+                // (黑蓝绿青红品棕白)不同,经 ANSI_TO_CGA 映射,否则红蓝互换。
+                30..=37 => style.fg = ColorSlot::Palette(ANSI_TO_CGA[p - 30]),
+                40..=47 => style.bg = ColorSlot::Palette(ANSI_TO_CGA[p - 40]),
+                90..=97 => style.fg = ColorSlot::Palette(ANSI_TO_CGA[p - 90] + 8),
+                100..=107 => style.bg = ColorSlot::Palette(ANSI_TO_CGA[p - 100] + 8),
                 38 => {
                     if let Some((slot, adv)) = self.extended_color(i, val) {
                         style.fg = slot;
@@ -591,10 +596,11 @@ mod tests {
 
     #[test]
     fn sgr_basic_fg_color() {
+        // 31 红:语义1 → CGA 物理4;94 亮蓝:语义4 → 物理1+8=9。
         let s = run_sgr(b"\x1b[31m");
-        assert_eq!(s.fg, ColorSlot::Palette(1));
+        assert_eq!(s.fg, ColorSlot::Palette(4));
         let s = run_sgr(b"\x1b[94m");
-        assert_eq!(s.fg, ColorSlot::Palette(12));
+        assert_eq!(s.fg, ColorSlot::Palette(9));
     }
 
     #[test]
@@ -663,10 +669,11 @@ mod tests {
 
     #[test]
     fn sgr_background_colors() {
+        // 42 绿:语义2 → 物理2;104 亮蓝:语义4 → 物理1+8=9。
         let s = run_sgr(b"\x1b[42m");
         assert_eq!(s.bg, ColorSlot::Palette(2));
         let s = run_sgr(b"\x1b[104m");
-        assert_eq!(s.bg, ColorSlot::Palette(12));
+        assert_eq!(s.bg, ColorSlot::Palette(9));
     }
 
     #[test]
@@ -682,8 +689,9 @@ mod tests {
         let s = run_sgr(b"\x1b[1;4;31;44m");
         assert!(s.bold);
         assert!(s.underline);
-        assert_eq!(s.fg, ColorSlot::Palette(1));
-        assert_eq!(s.bg, ColorSlot::Palette(4));
+        // 31 红 → 物理4;44 蓝 语义4 → 物理1。
+        assert_eq!(s.fg, ColorSlot::Palette(4));
+        assert_eq!(s.bg, ColorSlot::Palette(1));
     }
 
     #[test]

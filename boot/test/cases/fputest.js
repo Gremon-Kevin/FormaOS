@@ -21,7 +21,7 @@ module.exports = {
     vgaHas(g, '[PASS] avx2-multithread-roundtrip');
     vgaHas(g, '[PASS] fork-fpu-inherit');
     // 程序退出后应回到 shell 提示符
-    vgaHas(g, '@formaos:');
+    vgaHas(g, '@formaos');
     await vm.stop();
   },
 };

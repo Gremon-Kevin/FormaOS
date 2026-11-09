@@ -112,7 +112,10 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             if crate::pty::pty_slave_refs(idx as usize) == 0 {
                 revents |= POLLHUP;
             }
-            if events & POLLOUT != 0 && crate::pty::pty_slave_refs(idx as usize) != 0 {
+            if events & POLLOUT != 0
+                && crate::pty::pty_slave_refs(idx as usize) != 0
+                && crate::pty::pty_master_space(idx as usize) != 0
+            {
                 revents |= POLLOUT;
             }
         }
@@ -126,7 +129,10 @@ pub(super) fn poll_one(fd: i32, events: u16) -> u16 {
             if crate::pty::pty_master_refs(idx as usize) == 0 {
                 revents |= POLLHUP;
             }
-            if events & POLLOUT != 0 && crate::pty::pty_master_refs(idx as usize) != 0 {
+            if events & POLLOUT != 0
+                && crate::pty::pty_master_refs(idx as usize) != 0
+                && crate::pty::pty_slave_space(idx as usize) != 0
+            {
                 revents |= POLLOUT;
             }
         }

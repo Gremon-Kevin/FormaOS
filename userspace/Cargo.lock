@@ -312,7 +312,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "edit"
+name = "editor"
 version = "0.1.0"
 dependencies = [
  "libc",

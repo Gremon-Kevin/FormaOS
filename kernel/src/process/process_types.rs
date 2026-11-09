@@ -84,7 +84,16 @@ pub const ENV_BYTES: usize = 4096;
 // 窗口缓存，实测栈用量已 ≥113 KiB，128 KiB 只剩 ~15 KiB 余量，一次深
 // 调用就溢出到相邻物理帧（另一线程的内核栈）。
 // 现在按注释本意落到 512 KiB（128 帧），并把守卫检查接到 trap 入口。
-pub const KSTACK_FRAMES: usize = 128;
+//
+// 2026-11-09：SMP 停摆现场显示 devmgr(pid 3) 的 RSP 已经越过 guard 到
+// guard 下方 ~7 KiB（`kstack=0x5cc2000`，`RSP=0x5cc02f0`），即 512 KiB
+// 仍不够深路径用。guard 修好后（GLOBAL 叶项需 invlpg）这类越界会变成
+// 干净 #PF，但为了不让正常服务启动就撞 guard，栈再放宽到 1 MiB（256 帧）。
+// 每线程多 512 KiB；十几线程 ≈ 8 MiB，512 MiB 机器可接受。
+pub const KSTACK_FRAMES: usize = 256;
+/// 额外一帧作栈底 guard：`kernel_stack_phys` 指向它，直接映射里不建别名，
+/// 栈向下越界会硬件 #PF（而不是静默写坏相邻物理帧）。
+pub const KSTACK_TOTAL_FRAMES: usize = KSTACK_FRAMES + 1;
 
 #[derive(Clone, Copy)]
 pub struct TlsModule {
