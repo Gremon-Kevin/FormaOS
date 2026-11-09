@@ -338,8 +338,8 @@ pub fn aperture_phys(va_base: usize, index: usize) -> Option<u64> {
 // 而 QEMU 11 会直接命中 `bql_lock_impl` 断言把宿主进程打掉（issue #2180
 // 同类），guest 一点记录都没有。这个检查把"是哪一个 PD 丢了页"钉在串口上。
 // -----------------------------------------------------------------------
-// 默认关闭：保留为排障开关（开启后每次 CR3 切换多几次页表遍历）。
-// 实测在本机所有失败样本里 IDT/GDT/rsp0 都是映射且可写的，故不作为常驻检查。
+// 默认关闭（排障开关）。注意：`tss_rsp0()` 的位域解析曾算错（base23:16 取
+// `lo>>40`），导致误报 `rsp0=0xffff...ffff`；已按 64-bit 描述符布局修正。
 const CHECK_IDT_MAPPED: bool = false;
 
 unsafe fn sidt_base() -> u64 {
@@ -402,8 +402,11 @@ unsafe fn tss_rsp0() -> u64 {
     let desc = (gdt + idx * 8) as *const u64;
     let lo = *desc;
     let hi = *desc.add(1);
+    // 64-bit 描述符位域：base15:0=lo[31:16]，base23:16=lo[39:32]，
+    // base31:24=lo[63:56]，base63:32=hi[31:0]。
     let base = ((lo >> 16) & 0xFFFF)
-        | (((lo >> 40) & 0xFF) << 16)
+        | (((lo >> 32) & 0xFF) << 16)
+        | (((lo >> 56) & 0xFF) << 24)
         | ((hi & 0xFFFF_FFFF) << 32);
     let rsp0 = *((base + 4) as *const u64);
     rsp0

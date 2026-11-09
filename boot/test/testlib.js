@@ -505,7 +505,7 @@ class Vm {
         '-device', 'ide-hd,drive=esp,bus=ahci.3,bootindex=1',
       ] : [
         '-device', 'qemu-xhci,id=xhci',
-        '-device', 'usb-storage,drive=esp,bus=xhci.0',
+        '-device', 'usb-storage,drive=esp,bus=xhci.0,bootindex=1',
         // FORMA_NO_KBD=1：不挂键盘设备，用于 A/B 取证（崩溃是否依赖键盘 IRQ 路径）。
         // FORMA_NO_HID=1：不挂任何 HID 设备（键盘+数位板），但保留 xHCI 与 usb-storage。
         // 用来区分"键盘"与"xHCI/HID 轮询路径"——之前只拔键盘时数位板还在跑。

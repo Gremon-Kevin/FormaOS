@@ -1588,6 +1588,16 @@ pub fn enter_user(
     // `rax` here could collide with a register the compiler chose for an input
     // operand, corrupting the pushed RIP and iret'ing to a garbage address).
     let rflags64: u64 = 0x202;
+    // 取证：首次进入用户态时把"本核 + 本核 TSS.rsp0"打出来。gdb 显示宿主
+    // abort 发生在 CPU1（AP），如果 AP 的 rsp0 没设好，第一次 ring3 中断
+    // 就会三重错误。
+    {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_hex_line("[USER] enter cpu=", crate::percpu::cpu_id() as u64);
+            crate::idt::serial_hex_line("[USER] tss_rsp0=", crate::gdt::kernel_stack());
+        }
+    }
     unsafe {
         core::arch::asm!(
             // In 64-bit mode DS/ES have no address-translation role and the
