@@ -465,7 +465,10 @@ class Vm {
       '-cpu', process.env.FORMA_QEMU_CPU || 'max',
       '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
       '-device', 'ich9-ahci,id=ahci',
-      '-drive', `id=root,file=${this.disk},format=raw,if=none`,
+      // FORMA_QEMU_CACHE：块层缓存模式。QEMU 11.0.x 的 `bql_lock_impl` 断言
+      // 与 I/O 完成路径相关，用 unsafe 可验证是否由 flush/writethrough 触发。
+      '-drive', `id=root,file=${this.disk},format=raw,if=none` +
+        (process.env.FORMA_QEMU_CACHE ? `,cache=${process.env.FORMA_QEMU_CACHE}` : ''),
       // FORMA_NVME=1：根盘挂 NVMe（复现 NVMe 启动路径的损坏）；默认仍 AHCI。
       ...(process.env.FORMA_NVME === '1'
         ? ['-device', 'nvme,id=nvme0,serial=formaroot', '-device', 'nvme-ns,drive=root,bus=nvme0']

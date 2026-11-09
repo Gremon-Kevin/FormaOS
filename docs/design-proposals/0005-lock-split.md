@@ -2330,12 +2330,19 @@ A/B：
 | `-accel tcg,thread=single` | 4/4 失败（abort 依旧出现） |
 | `-cpu qemu64` | 2/2 abort |
 | **不带 xHCI（`FORMA_NO_XHCI=1`）** | 当时 2/2 QEMU 存活（74/92 s，guest 到 `after-user`）；稍后同一配置又 3/3 abort |
+| **QEMU 11.0.3 正式版**（`D:\qemu-msys2\mingw64\bin`） | 4/4 abort（同一断言、同一位置） |
+| `-smp 1` | 2/2 abort |
+| `cache=unsafe` | 2/2 abort |
+| 关闭懒 FPU（不产生 #NM） | 4/4 abort |
 
-结论：**宿主 abort 与 xHCI/USB、AHCI 等设备 I/O 路径相关，且随宿主状态
-漂移**（同一配置先稳定、后必现）。本机 QEMU 是
-`11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主环境缺陷；
-abort 点始终在 **init 首次大量磁盘 I/O（写 boot.log）** 附近。已排除：
-MTTCG、`-cpu max`、socket 串口、`tb-size`、WHPX。
+`-d int,cpu_reset` 的日志显示 abort 前最后一条事件是 **ring-3 `#NM`（v=07）**
+投递；但把懒 FPU 关掉后仍 4/4 abort，故排除该路径。剩余最强解释仍是
+QEMU 设备/中断投递路径的宿主缺陷（issue #2180 同类：描述符页访问失败
+直接触发 `bql_lock` 断言）。
+
+结论：**这不是开发快照独有**，正式版 11.0.3 一样命中；与 guest 的
+SMP/缓存/xHCI/懒 FPU 组合都无法规避。abort 点固定在 **init 首次大量
+磁盘 I/O** 附近。属于宿主环境缺陷。
 
 > 踩坑：`noxhci` 臂必须给 AHCI 上的 ESP 加 `bootindex=1`，否则 OVMF 会
 > 掉进 "EFI Internal Shell"（串口停在 `Shell>`），看起来"不 abort"，其实

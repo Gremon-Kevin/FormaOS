@@ -2232,8 +2232,18 @@ pub unsafe fn fpu_restore(src: &FpuState) {
 }
 
 /// Set CR0.TS (task-switched) to trigger #NM on the next FPU instruction.
+///
+/// 2026-11-09 A/B：曾怀疑"懒 FPU 的 ring-3 #NM 投递"触发 QEMU 11 的
+/// `bql_lock_impl` 断言；实测把 `LAZY_FPU` 置 false（永不产生 #NM）后
+/// 宿主 abort 依旧 4/4，故**不是**该路径。保留原懒 FPU 设计。
+pub const LAZY_FPU: bool = true;
+
 #[inline]
 pub unsafe fn cr0_set_ts() {
+    if !LAZY_FPU {
+        cr0_clts();
+        return;
+    }
     core::arch::asm!(
         "mov {tmp}, cr0",
         "or {tmp}, 8",   // bit 3 = TS

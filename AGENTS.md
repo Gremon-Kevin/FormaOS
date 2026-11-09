@@ -63,7 +63,9 @@ cargo check "-Zbuild-std=core,alloc,compiler_builtins" "-Zbuild-std-features=com
 
 宿主 QEMU 自身 abort 时 guest 没有任何记录：串口戛然而止、
 `info registers` 为空、`_login_*.log` 出现 `(qemu exited code=3)` +
-`bql_lock_impl: assertion failed`。本机 QEMU 11.0.50（开发快照）必现，
-abort 点在 init 首次大量磁盘 I/O 附近；已排除 MTTCG、`-cpu`、串口后端、
-`tb-size`、WHPX。**先分清宿主/guest 再排查内核**：
+`bql_lock_impl: assertion failed`。本机 PATH 里是 11.0.50 开发快照；
+`D:\qemu-msys2\mingw64\bin\qemu-system-x86_64.exe` 是 **11.0.3 正式版**，
+可用 `QEMU=<该路径>` 指定，但**同样 4/4 abort**（同一断言、同一位置）。
+已排除：MTTCG、`-cpu`、串口后端、`tb-size`、WHPX、`-smp 1`、
+`cache=unsafe`、关闭懒 FPU(#NM)。**先分清宿主/guest 再排查内核**：
 `FORMA_DAEMON_RETRY_QEMU=<n>` 可自动重试宿主 abort。
