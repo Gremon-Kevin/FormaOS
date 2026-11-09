@@ -163,7 +163,7 @@ if (hardTimer.unref) hardTimer.unref();
                     }
                 }
             }
-            extra = '\n' + regs.map((r, i) => `--- cpu${i} ---\n${r}`).join('\n') + '\n' + stackNotes.join('\n');
+            extra += '\n' + regs.map((r, i) => `--- cpu${i} ---\n${r}`).join('\n') + '\n' + stackNotes.join('\n');
         } catch (e) {
             console.log(`  registers() failed: ${e.message}`);
         }

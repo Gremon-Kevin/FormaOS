@@ -1,0 +1,2 @@
+{"ts":"2026-11-09T12:24:25.363Z","arm":"hid","case":"login","smp":4,"secs":92,"disk":"disk.img","error":true,"pass":false,"stage":"no-prompt","fault":null,"exc":null,"xhci":"none","slots":0,"xto":0,"xerr":0,"revived":0,"ep0retry":0,"rep":0,"scan":0}
+{"ts":"2026-11-09T12:25:57.015Z","arm":"hid","case":"login","smp":4,"secs":92,"disk":"disk.img","error":true,"pass":false,"stage":"no-prompt","fault":null,"exc":null,"xhci":"none","slots":0,"xto":0,"xerr":0,"revived":0,"ep0retry":0,"rep":0,"scan":0}

@@ -118,6 +118,14 @@ function runStudy(arm, kase) {
     const both = `${text}\n${log}`;
     const fm = both.match(/\[FAULT\] (pf|ud) rip outside code=0x([0-9a-f]+)/);
     const em = both.match(/KERNEL EXCEPTION: ([^\r\n]*)/);
+    // 宿主 QEMU 自己 abort（如 `bql_lock_impl` 断言）会让 guest 毫无记录地
+    // 消失。必须与"guest 崩溃/停摆"区分，否则会把环境问题当内核 bug 修。
+    const qm = both.match(/\(qemu exited code=(-?\d+)/);
+    const qemuExit = qm ? Number(qm[1]) : 0;
+    if (qemuExit) {
+        // 让失败原因第一时间可见（daemon 的 pass=false 行会带 qemu-exit=）。
+        console.log(`  [harness] QEMU 宿主进程退出 code=${qemuExit}（不是 guest 崩溃，先换 QEMU 版本）`);
+    }
     const ev = xhciEvidence(both);
     // 失败现场保留：删掉就没法继续修了。
     const keep = !!(fm || em || stage !== 'shell');
@@ -129,6 +137,7 @@ function runStudy(arm, kase) {
         pass: stage === 'shell', stage,
         fault: fm ? `${fm[1]}@0x${fm[2]}` : null,
         exc: em ? em[1].trim() : null,
+        qemuExit,
         ...ev,
     };
 }
@@ -179,6 +188,7 @@ function main() {
             `fault=${rec.fault || '-'} exc=${rec.exc || '-'} ` +
             `xhci=${rec.xhci} slot=${rec.slots} xto=${rec.xto} xerr=${rec.xerr} ` +
             `ep0r=${rec.ep0retry} rep=${rec.rep} scan=${rec.scan}` +
+            (rec.qemuExit ? ` qemu-exit=${rec.qemuExit}` : '') +
             (error ? '  <== ERROR' : ''),
         );
         if (error) {

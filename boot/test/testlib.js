@@ -440,7 +440,13 @@ class Vm {
         ? ['-accel', 'tcg,thread=single,tb-size=1024']
         : process.env.FORMA_QEMU_ACCEL === 'whpx'
           ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=1024']
-          : ['-accel', 'tcg,tb-size=1024']),
+          // 宿主侧稳定性：QEMU 11.0.x 的 MTTCG 偶发
+          // `bql_lock_impl: assertion failed (!bql_locked())` 直接 abort
+          // （表现：串口戛然而止、QEMU exit code=3、guest 毫无记录）。
+          // 需要区分"guest 问题"与"QEMU 问题"时用单线程 TCG。
+          : process.env.FORMA_QEMU_TCG_SINGLE === '1'
+            ? ['-accel', 'tcg,thread=single,tb-size=1024']
+            : ['-accel', 'tcg,tb-size=1024']),
       ...(process.env.FORMA_RR
         ? [
             '-icount',

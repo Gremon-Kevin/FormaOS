@@ -2309,6 +2309,53 @@ A 形态已确认与 `KSTACK_FRAMES` 扩容强相关（扩容前 1/2 崩，扩�
   `FORMA_QEMU_DEBUG=int,cpu_reset` 的 QEMU 事件日志尾部；
 - `smpdaemon.js` 的 `spawnSync` 加超时兜底。
 
+### 12.36.9 宿主侧：QEMU 11.0.50 的 `bql_lock_impl` abort（不是 guest 问题）
+
+把"静默停摆"的样本按 QEMU 是否已退出来分类后，发现相当一部分是**宿主
+QEMU 自己 abort**：
+
+```
+(qemu exited code=3)
+stderr: ERROR:../../../system/cpus.c:577:bql_lock_impl: assertion failed: (!bql_locked())
+```
+
+特征：串口戛然而止、guest 无任何崩溃记录、`info registers` 全空、
+`_login_*.log` 里 `(qemu exited code=3)`。
+
+A/B：
+
+| 配置 | 结果 |
+|---|---|
+| `-accel tcg,thread=multi`（默认） | 5/5 失败，其中 2 次是 QEMU abort |
+| `-accel tcg,thread=single` | 4/4 失败（abort 依旧出现） |
+
+结论：**不是 MTTCG 竞态**，单线程 TCG 也会命中；与 guest 行为无关。
+本机 QEMU 是 `11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主
+环境缺陷。测试/使用建议：
+
+- 改用正式版 QEMU（11.0.x release 或 10.x），或在另一台机器上跑；
+- 本仓库新增 `FORMA_QEMU_TCG_SINGLE=1` 仅用于**区分**两类失败，不作为修复；
+- 交互式 `node build.js run` 同参数（`tcg,thread=multi`）也会命中，现象与
+  "有概率起不来"完全一致——排查内核前必须先看 `qemu exited code=3`。
+
+### 12.36.10 guest 侧仍存在的停摆：kmod/PREMAP 路径
+
+排除 QEMU abort 的样本里，一次卡死现场是：
+
+```
+cpu0 RIP=0xffff960000001c46  CPL=0 HLT=0     （kmod 内）
+cpu1 RIP=sched::idle_loop    HLT=1
+cpu2 EIP=0x88ca              （AP trampoline 实时模式地址）
+cpu3 RIP=0x0fb6b030          （低地址物理区）
+cpu0 stack: PREMAP_LOCK / kmod::b_phys_win+0x10
+```
+
+即 CPU0 停在内核模块里不再返回，其余核 idle。`ensure_phys_mapping()` 在
+`PREMAP_LOCK` 内做页表分配（`pmm::alloc_kind(Table)`），且在**用户 CR3**
+上下文也可能被 kmod 调用；这条路径仍需继续验证（是否持锁跨阻塞、是否
+在用户 CR3 下写内核页表）。当前已加的防线只保证"坏帧不毁整机"。
+
+
 
 
 
