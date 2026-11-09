@@ -509,7 +509,9 @@ class Vm {
         ...(process.env.FORMA_NO_KBD === '1' || process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-kbd,bus=xhci.0']),
         ...(process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-tablet,bus=xhci.0']),
       ]),
-      '-vga', 'std',  // QEMU11: virtio-gpu 不更新 legacy VGA buffer, 用 std 让 pmemsave 可读
+      // `-vga none`：无 GOP 帧缓冲，内核退回串口/VGA 文本输出。
+      // 用来验证"宿主 abort 是否由线性帧缓冲 MMIO 触发"。
+      '-vga', process.env.FORMA_QEMU_VGA || 'std',
       '-m', this.mem,
       '-smp', String(this.smp),
       '-display', 'none',
@@ -518,6 +520,10 @@ class Vm {
       // 小写入(登录提示/命令提示符)会滞留几十秒,登录/提示符判定假超时。
       // rr 模式下用**文件**做串口：重放时 guest 全速跑完，socket 客户端
       // 还没连上输出就结束了（实测 len=0）。文件不受连接时序影响。
+      // FORMA_QEMU_SERIAL_NULL=1：COM1 直接丢弃（-serial null），验证
+      // "宿主 abort 是否由串口 chardev 写入阻塞触发"。此时 COM1 无日志，
+      // 只看 QEMU 是否还 exit code=3。
+      ...(process.env.FORMA_QEMU_SERIAL_NULL === '1' ? ['-serial', 'null'] : []),
       ...(process.env.FORMA_RR
         ? ['-serial', `file:${this.serialF}`]
         // FORMA_SERIAL_FILE=1：改用文件串口。用于区分"QEMU 宿主 abort 是否

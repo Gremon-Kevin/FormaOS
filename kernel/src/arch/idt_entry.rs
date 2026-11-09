@@ -670,7 +670,11 @@ pub fn frame_iret_ok(rsp: u64) -> bool {
         let f = &*(rsp as *const TrapFrame);
         let cs_ok = f.cs == 0x08 || f.cs == 0x23;
         let ss_ok = f.cs != 0x23 || f.ss == 0x1B;
-        cs_ok && ss_ok && code_ptr_valid(f.rip, f.cs)
+        // 回用户态的帧：用户 RSP 必须落在用户区（≥ USER_BASE）。现场
+        // `#DF` 帧里用户 RSP=0xc567cc8（内核镜像地址）→ 进程第一次压栈
+        // 就 #PF，投递中再 fault 变 #DF。
+        let user_rsp_ok = f.cs != 0x23 || f.rsp >= crate::vmm::USER_BASE;
+        cs_ok && ss_ok && user_rsp_ok && code_ptr_valid(f.rip, f.cs)
     }
 }
 

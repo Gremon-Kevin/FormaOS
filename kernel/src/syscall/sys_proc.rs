@@ -1456,6 +1456,22 @@ pub(super) fn sys_fork() -> i32 {
             (*child_fr).rax = 0;
         });
     }
+    // 不变式：父线程交出来的帧必须能 iret（用户 RSP/RIP 合法）。坏帧会原样
+    // 继承给子进程——它第一次压栈就 #PF，投递中再 fault 变 #DF。在这里把
+    // **源头**钉住，而不是等崩溃后从地址反推。
+    if !parent_fr.is_null() && !crate::idt::frame_iret_ok(child_rsp) {
+        static NF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            let fr = unsafe { &*parent_fr };
+            crate::idt::serial_line("[FORK] parent trap frame is not iret-able");
+            crate::idt::serial_hex_line("[FORK]  parent rip=", fr.rip);
+            crate::idt::serial_hex_line("[FORK]  parent rsp=", fr.rsp);
+            crate::idt::serial_hex_line("[FORK]  parent cs=", fr.cs);
+            crate::idt::serial_hex_line("[FORK]  parent ss=", fr.ss);
+            crate::idt::serial_hex_line("[FORK]  parent int=", fr.int_no);
+            crate::idt::serial_hex_line("[FORK]  parent pid=", sched::current_pid() as u64);
+        }
+    }
     let mut procs = process::table_locked();
     // POSIX fork：子进程继承调用线程的 FPU 状态。惰性保存下若 CR0.TS=0
     // （调用线程自上次切换后用过 FPU），先把活寄存器固化进父线程槽位再复制，
