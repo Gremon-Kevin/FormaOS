@@ -2484,6 +2484,48 @@ SMP 数、串口后端、缓存模式、懒 FPU、页表不变式）都已排除
 2. 若别的 guest 也一样 abort，则问题在宿主环境（OVMF/TCG/Windows 组合），
    需要换机器或换 QEMU 构建。
 
+## 12.39 用 gdb 抓宿主 abort 栈：是 QEMU 在 vCPU 线程里重入 BQL
+
+`-d int` 里**没有** `Triple fault`、也没有 `CPU Reset`，说明 guest 没有触发
+三重错误。于是直接在 gdb 里跑 QEMU 11.0.3，抓 abort 现场：
+
+```
+Thread 9 "CPU 1/TCG" received signal SIGTRAP
+#0 KERNELBASE!DebugBreak
+#1..#3 libglib-2.0-0.dll          （g_assertion_message）
+#4 0x...8b2a2c43  ← bql_lock_impl
+#5 0x...8b0b9ff9  ← 调用者（vCPU 线程内）
+#6..#17 ...
+ERROR:../qemu-11.0.3/system/cpus.c:577:bql_lock_impl: assertion failed: (!bql_locked())
+```
+
+结论：
+
+- abort 发生在 **vCPU 线程**（`CPU 1/TCG`）里，是"已持 BQL 再取一次"；
+- guest 没有三重错误、没有复位请求；
+- 这条路径由 **vCPU 在中断处理里做设备寄存器 MMIO**（AHCI 的 `PX_IS`/
+  `HBA_IS` 清除、NVMe doorbell）触发；guest 侧已经把设备（AHCI/NVMe/xHCI）、
+  MSI/INTx、加速器、CPU 型号、SMP 数、串口后端全部换过，abort 仍在同一位置。
+
+QEMU 的 exe 被 strip（只有导入表），无法把 #5..#17 还原成函数名；要再往下
+定位需要带符号的 QEMU 构建或对应 PDB。
+
+### 12.39.1 顺带修掉的真 bug：`code_ptr_valid` 写死内核地址范围
+
+`-m 1G` 时引导器把内核放到 **0x3c3b2000（>1 GiB）**，而
+`code_ptr_valid()` 把内核代码范围写死成 `[0x0800_0000, 0x2000_0000)`，
+于是**合法的内核帧被判成坏帧**：
+
+```
+[IRET] BAD rip=0x000000003c3b5741 cs=0x0000000000000008
+[IRET] BAD rsp=0x3c693358 ... int=0x20 pid=0
+```
+
+随后 `loop { cli; hlt }`，整机停在第一个 PIT 上——这正是 `node build.js run`
+（`-m 1G`）会踩的形态。已改为按 `boot_info::kernel_image()` 的实际加载区间
+判定（保留旧的 `[128MB,512MB)` 作为兼容兜底）。
+
+
 
 
 

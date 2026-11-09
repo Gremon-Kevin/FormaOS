@@ -471,6 +471,9 @@ class Vm {
       '-device', 'ich9-ahci,id=ahci',
       // FORMA_QEMU_CACHE：块层缓存模式。QEMU 11.0.x 的 `bql_lock_impl` 断言
       // 与 I/O 完成路径相关，用 unsafe 可验证是否由 flush/writethrough 触发。
+      // FORMA_QEMU_SNAPSHOT=1：把磁盘改成临时 overlay（不改 disk.img）。
+      // 用于区分"宿主 abort 是否由镜像文件写回/flush 触发"。
+      ...(process.env.FORMA_QEMU_SNAPSHOT === '1' ? ['-snapshot'] : []),
       '-drive', `id=root,file=${this.disk},format=raw,if=none` +
         (process.env.FORMA_QEMU_CACHE ? `,cache=${process.env.FORMA_QEMU_CACHE}` : ''),
       // FORMA_NVME=1：根盘挂 NVMe（复现 NVMe 启动路径的损坏）；默认仍 AHCI。

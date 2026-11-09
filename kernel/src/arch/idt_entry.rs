@@ -694,8 +694,13 @@ pub fn code_ptr_valid(rip: u64, cs: u64) -> bool {
         // 用户态：低半区且不低于 64 KiB（0x800a 这种值会被判为非法）。
         rip >= 0x1_0000 && (rip >> 47) == 0
     } else {
-        // 内核态：identity 窗口，或 phys 映射 / kmod 的高半区。
-        (rip >= 0x0800_0000 && rip < 0x2000_0000) || rip >= 0xffff_8000_0000_0000
+        // 内核态：高半区（直映射 / kmod），或**本次启动实际加载的内核镜像**
+        // 范围。不能再用写死的 [128 MB, 512 MB)：`-m 1G` 时引导器会把内核
+        // 放到 ~1 GiB（实测 physical=0x3c3b2000），合法帧会被误判成坏帧
+        // （`[IRET] BAD rip=0x3c3b5741 cs=8`），随后 halt，整机起不来。
+        rip >= 0xffff_8000_0000_0000
+            || crate::boot_info::kernel_image_offset(rip).is_some()
+            || (rip >= 0x0800_0000 && rip < 0x2000_0000)
     }
 }
 

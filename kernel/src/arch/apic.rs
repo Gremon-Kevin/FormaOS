@@ -95,7 +95,16 @@ pub fn apic_id_of(cpu_id: u8) -> u32 {
 /// 向指定逻辑 CPU 发送「唤醒」IPI（fixed delivery，vector 40 = APIC timer
 /// handler）。目标核在 idle 的 sti;hlt 里被中断唤醒，其 handler 置
 /// need_resched，trap 返回路径即进调度器。
+/// 跨核唤醒 IPI 开关（排障用）。
+///
+/// 2026-11-10 A/B：置 false（唤醒只靠目标核 100 Hz 定时器）后宿主 abort 依旧，
+/// 说明触发点不在 ICR/APIC 注入路径。已恢复为 true。
+const ENABLE_IPI: bool = true;
+
 pub fn send_ipi(cpu_id: u8) {
+    if !ENABLE_IPI {
+        return;
+    }
     if (cpu_id as usize) >= CPU_APIC_IDS.len() {
         return;
     }
