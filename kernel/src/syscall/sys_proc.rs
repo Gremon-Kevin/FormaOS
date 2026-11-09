@@ -633,6 +633,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
         Some(slot) => slot,
         None => {
             if proc.threads.try_reserve(1).is_err() {
+                pmm::kstack_unmark(kstack_phys, process::KSTACK_TOTAL_FRAMES);
                 pmm::free_frames(kstack_phys, process::KSTACK_TOTAL_FRAMES);
                 return ENOMEM;
             }

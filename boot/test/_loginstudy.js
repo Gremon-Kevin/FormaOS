@@ -5,6 +5,28 @@ const path = require('path');
 const { Vm, sleep } = require('./testlib');
 const sym = require('./sym');
 
+// 硬看门狗：任何 await（QMP / 串口 socket / pmemsave）卡死时，daemon 的
+// spawnSync 会无限期挂住（实测一次挂 17 分钟、无任何输出）。到点必须留下
+// 现场并退出，让上层按"失败"处理、继续下一轮修复。
+// 用 unref：正常路径结束时不会拖住进程。
+let vmRef = null;
+const HARD_SEC = Number(process.env.FORMA_STUDY_DEADLINE_SEC || 300);
+const hardTimer = setTimeout(() => {
+    const idx0 = process.env.FORMA_RUN_IDX || '0';
+    let s = '';
+    try { s = vmRef ? vmRef.serial() : ''; } catch {}
+    try {
+        fs.writeFileSync(
+            path.join(__dirname, `_login_${idx0}.log`),
+            `stage=timeout shell=false secs=${HARD_SEC}\n${s}`,
+        );
+    } catch {}
+    console.log(`login${idx0} smp=${process.env.FORMA_QEMU_SMP || 2} stage=timeout shell=false t=${HARD_SEC}s len=${s.length}`);
+    try { if (vmRef && vmRef.proc) vmRef.proc.kill('SIGKILL'); } catch {}
+    process.exit(3);
+}, HARD_SEC * 1000);
+if (hardTimer.unref) hardTimer.unref();
+
 (async () => {
     const idx = process.env.FORMA_RUN_IDX || '0';
     const smp = Number(process.env.FORMA_QEMU_SMP || 2);
@@ -13,6 +35,7 @@ const sym = require('./sym');
     // "登录 → shell" 负载（否则 nohid 组永远停在提示符，A/B 不可比）。
     const input = process.env.FORMA_STUDY_INPUT === 'serial' ? 'serial' : 'hid';
     const vm = new Vm({ smp, authenticate: false });
+    vmRef = vm;
     await vm.start();
     const waitFor = async (needle, ms) => {
         const end = Date.now() + ms;
@@ -74,6 +97,24 @@ const sym = require('./sym');
     const s = vm.serial();
     let extra = '';
     if (stage !== 'shell') {
+        // QEMU 是否已退出：guest triple fault 会让串口**戛然而止**且不再有任何
+        // 输出，取证时必须区分"僵死"与"已死"。
+        extra += vm.exited()
+            ? `\n(qemu exited code=${vm.proc.exitCode} signal=${vm.proc.signalCode})\nstderr: ${(vm.stderr || '').slice(-1200)}`
+            : '\n(qemu alive at capture)';
+        // QEMU 事件日志尾部：triple fault 的最后一条异常在这里。
+        if (vm.debugLog) {
+            try {
+                const dbg = fs.readFileSync(vm.debugLog, 'utf8');
+                extra += '\n(qemu debug tail, ' + dbg.length + ' bytes)\n' + dbg.slice(-6000);
+            } catch {}
+        }
+        // 停摆看门狗在被杀之前抓过一次寄存器；那是**唯一**可信的现场
+        // （QEMU 已被 kill 时，下面这次 registers() 只会返回空串）。
+        if (vm.stallRegs && vm.stallRegs.length) {
+            extra += '\n(stall capture before kill)\n' +
+                vm.stallRegs.map((r, i) => `--- stall cpu${i} ---\n${r || '(empty)'}`).join('\n');
+        }
         // 冻结现场取证：从 QEMU 外部读每个 vCPU 的 RIP/CR3/HLT（内核里的 AP
         // 也常常睡在 idle，不能指望它当见证者）。
         try {

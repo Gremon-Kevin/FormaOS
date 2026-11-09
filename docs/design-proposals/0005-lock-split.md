@@ -2217,6 +2217,99 @@ A 形态已确认与 `KSTACK_FRAMES` 扩容强相关（扩容前 1/2 崩，扩�
 - 最大额外延迟 100 ms（与 HID 读一致），不是永久挂死；
 - 自醒守卫路径同时 `cancel_for`，避免重放累积活定时器。
 
+## 12.36 还原工作区后的再定位（2026-11-09）
+
+### 12.36.1 先修构建一致性：mtime 让"修复"根本没进镜像
+
+还原出来的源码保留了备份时的 mtime（比 `target/` 里的产物还旧），
+`cargo` 因此判定"未修改"而**跳过重编译**。实测：`tty` 二进制里连源码里
+`tty::main` 的新字符串都不存在，也就是镜像一直在跑旧二进制。
+
+处置：把 `kernel/drivers/shared/userspace/boot` 下所有源码文件的 mtime
+刷新到当前时间，强制全量重建；构建后用
+`boot/test/sym.js` + 二进制字符串校验（`font_warm` 符号、内核新增日志串）
+确认镜像确实包含工作区代码。
+
+> 教训：还原代码后必须刷新 mtime（或 `cargo clean`），否则"改了没效果"。
+
+### 12.36.2 基线：还原态自身 `hid @ smp=4` 5/5 失败
+
+把本轮所有内核改动 stash 掉后重跑，仍是 5/5 失败（`no-prompt` 静默停摆
+或 `#BP wild jump`）。**故障来自还原的工作区本身，不是本轮新增改动。**
+
+### 12.36.3 直接机理 A：野跳把整机停掉
+
+`idt_entry.rs` 在内核态 `#BP` 且 RIP 非法（0x8001/0x8002，落在
+`smp.rs` 的 `TRAMPOLINE_PA` `int3` 死页）时执行 `loop { cli; hlt }`：
+**一次坏帧 = 整机停机**。这就是"有概率起不来"的放大路径。
+
+改为：若本核没持 `PROCS`，杀掉当前进程并 `zombie_reschedule_from_exception()`
+（与 `[IRET] bad frame` 同一策略）；持 `PROCS` 时仍只能停机（无法安全重入）。
+
+### 12.36.4 直接机理 B：控制台锁被"死线程"永久占住
+
+日志实证（`_daemon_fail_902/903.log`）：
+
+```
+[LOCK] REENTRY addr=0x...c601450   → forma_os::vga::WRITER
+[LOCK] REENTRY rip=0x...           → sched::yield_current+0x27f
+[LOCK] stole_from_idle owner=0x1
+```
+
+线程在打印途中触发坏帧被强杀，`SpinLockGuard::drop` 不会执行，
+`WRITER.owner` 永远留在本核；之后任何打印都会同核重入 → `lock()` 自旋到死
+（IF=0，串口/屏幕全静）。
+
+三处修复：
+
+1. 致命路径（野跳 / `[IRET] bad frame`）杀线程前调用
+   `vga::force_release_console_locks()`（`WRITER` + `POINTER`）；
+2. 用户可见的显示 syscall（`fb_info`/`fb_snapshot`/`fb_blit`/`fb_takeover`/
+   `pointer_poll`）改用 `try_get_bounded()`：抢不到就返回 `EBUSY`/跳过本帧，
+   不再阻塞自旋；
+3. `activate_and_restore`（阻塞让出/唤醒恢复这条**不经过 trap 出口校验**的
+   路径）加 `frame_iret_ok()` 校验：坏帧拒绝激活、放回队列，绝不 `iretq`。
+
+### 12.36.5 直接机理 C：坏帧内容是"内核栈自己的元数据"
+
+崩溃现场里帧的 `rip` 槽等于**该核内核栈的物理基址**，旁边还有
+`Thread`/`Process` 字段形态的指针。最强解释：**内核栈被二次归还 PMM**，
+随后被堆复用（`Vec<Thread>` 扩容等），堆数据正好写回这块栈。
+
+处置（按"一件事一个入口"）：
+
+- `process::retire_kstack` 增加**幂等去重**（同一 phys 不重复入退休队列）；
+- 页后备 heap extent 的释放改为"清 flags + 延迟 2 s 归还 PMM"，并在
+  PMM 分配失败时**立即排空**退休队列再重试（否则 256 MiB 启动期会被扣空 → OOM）；
+- `sys_proc` 线程创建失败路径补 `kstack_unmark`（此前只 `free_frames`，
+  标记位残留会让同一段帧既不释放也不再复用）。
+
+### 12.36.6 同核重入的判据也要正确
+
+`check_reentry()` 目前只报告、不自愈；这次没有改成"自动放锁"，因为
+那一刻无法判断"被打断的持有者是否还会继续执行"。根治办法是
+**任何可能阻塞/被强杀的路径都不得持锁**（§12.36.4 的 1/2/3 就是在收口）。
+
+### 12.36.7 调度：切换途中不得被别的核认领
+
+`pick_next` 把出场线程置 `Runnable` 并入队时，它**仍在原核上执行**（还没
+换栈）。另一核若在此时认领，会双核共用同一内核栈（trap 帧互相覆盖）。
+新增 `Thread::in_transit`：切走前置位、由原核在**下一次调度点**（已在别的
+栈上）清位；`next_runnable`/`activate_and_restore`/`idle_wakeup_check` 均
+拒绝认领在途线程。
+
+> 注意：清位必须先确认拿到进程表锁再清 `SWITCHED_FROM`，否则 try 失败会
+> 让线程永久"在途"（第一次实现就踩了，表现为 init 启动后立刻整机静默）。
+
+### 12.36.8 诊断基础设施
+
+- `dbgwatch` 从"只盯 PID 1"放宽到所有用户进程（受害者已变成 pid 4/5）；
+- `_loginstudy.js` 增加：硬看门狗（防 harness 永久挂住）、停摆看门狗抓到的
+  寄存器、QEMU 是否已退出（`Triple fault` 与"僵死"要区分）、
+  `FORMA_QEMU_DEBUG=int,cpu_reset` 的 QEMU 事件日志尾部；
+- `smpdaemon.js` 的 `spawnSync` 加超时兜底。
+
+
 
 
 

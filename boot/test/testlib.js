@@ -374,6 +374,14 @@ class Vm {
     this.smp     = opts.smp || defaultSmp();
     this.mem     = opts.mem || process.env.FORMA_QEMU_MEM || '256M';
     this.extra   = opts.extra || [];
+    // 可选 QEMU 事件日志（`-d int,cpu_reset`）：guest 若 triple fault，
+    // 串口会戛然而止且看不到任何东西，只有 QEMU 日志能说明"最后一条异常"。
+    // 用法：FORMA_QEMU_DEBUG=int,cpu_reset
+    this.debugLog = null;
+    if (process.env.FORMA_QEMU_DEBUG) {
+      this.debugLog = path.join(__dirname, `_qemu_${process.pid}.log`).replace(/\\/g, '/');
+      this.extra = [...this.extra, '-d', process.env.FORMA_QEMU_DEBUG, '-D', this.debugLog];
+    }
     /// 是否挂数据盘 fixture（data.img / data2.img）。**只有 volumes 用例需要**：
     /// 这两个文件一旦存在，旧逻辑会让所有用例的 VM 都多挂两块盘，启动与块 IO
     /// 时序整体偏移（shfeat 等交互用例因此从稳定通过变成偶发 350s 超时）。

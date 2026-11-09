@@ -108,6 +108,9 @@ function runStudy(arm, kase) {
     try { fs.unlinkSync(logPath); } catch {}
     const r = spawnSync(process.execPath, [path.join(__dirname, '_loginstudy.js')], {
         cwd: root, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+        // 兜底：_loginstudy 自己也有硬看门狗（FORMA_STUDY_DEADLINE_SEC），
+        // 这里再包一层，保证 daemon 不会因为子进程卡死而永久不动。
+        timeout: Number(process.env.FORMA_DAEMON_TIMEOUT_MS || 420000),
     });
     const text = `${r.stdout || ''}\n${r.stderr || ''}`;
     const stage = (text.match(/stage=(\S+)/) || [])[1] || 'unknown';

@@ -276,6 +276,13 @@ fn check_kstack_guard() {
 /// 已经跑到别的栈（双核共栈、野跳、栈被回收复用）。只记录前 8 次，打印
 /// 帧附近的返回地址链（只认内核镜像内地址），用于定位"谁把 RSP 写飞"。
 fn check_kstack_consistency(frame: *mut TrapFrame, int_no: u64, rip: u64, cs: u64) {
+    // 只对"用户态 → 内核"的中断有意义：此时硬件必须用 TSS.rsp0 切栈，
+    // 帧一定落在本线程登记的内核栈上。内核态（cs=0x08）中断不切栈，帧
+    // 就在当前正在用的栈上——可能是 bootstrap/idle 栈，CUR_KSTACK 指向
+    // 线程栈并不矛盾（实测 CPU1 的 timer 中断就是这种，属误报）。
+    if cs != 0x23 {
+        return;
+    }
     let cpu = crate::percpu::cpu_id() as usize;
     if cpu >= crate::gdt::MAX_CPUS {
         return;
@@ -564,10 +571,26 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     f.rflags,
                     None,
                 );
-                // 注意：这里**不能**调 process::exit（它会再取 PROCS）。野跳
-                // 可能正发生在持 PROCS 的 syscall 里，重入会自锁死。
-                // 但也不能让另一核永久自旋在 PROCS：本核即将 halt，强释放。
-                if crate::process::procs_held_here() {
+                // 注意：这里**不能**无条件调 process::exit（它会再取 PROCS）。
+                // 野跳可能正发生在持 PROCS 的 syscall 里，重入会自锁死。
+                // 若本核没持 PROCS：杀掉当前进程并切走——一次坏帧只毁一个
+                // 进程，不毁整机（"启动有概率无法登录"的主要放大路径就是
+                // 这里原本的 cli;hlt：一个野跳让整机永久停机）。
+                if !crate::process::procs_held_here() {
+                    let pid = crate::sched::current_pid();
+                    if pid != 0 {
+                        // 线程可能正持有控制台锁（打印途中野跳）：强杀会绕过
+                        // SpinLockGuard::drop，锁永久留在本核 → 后续打印
+                        // `[LOCK] REENTRY` 自旋死。先把控制台锁放掉。
+                        crate::vga::force_release_console_locks();
+                        crate::idt::serial_line("[#BP] wild jump: kill current process");
+                        let _ = crate::process::exit(
+                            pid,
+                            128 + crate::process::SIGSEGV as i32,
+                        );
+                        crate::sched::zombie_reschedule_from_exception();
+                    }
+                } else {
                     crate::process::force_unlock_procs();
                 }
                 loop {
@@ -616,6 +639,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         let pid = crate::sched::current_pid();
         crate::idt::serial_line("[IRET] bad frame: kill current process, do not iret");
         if pid != 0 {
+            // 同野跳路径：线程可能正持控制台锁，强杀前必须放掉，否则整机
+            // 会卡在 `[LOCK] REENTRY ... WRITER` 的自旋里。
+            crate::vga::force_release_console_locks();
             let _ = crate::process::exit(pid, 128 + crate::process::SIGSEGV as i32);
             crate::sched::zombie_reschedule_from_exception();
         }
@@ -629,6 +655,23 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         epi(c, 0);
     }
     next_rsp
+}
+
+/// 纯判据（无打印、无计数）：`rsp` 指向的 trap 帧能否安全 `iretq`。
+///
+/// 供 `activate_and_restore`（阻塞让出 / 唤醒恢复 / 异常重调度）使用：
+/// 那条路径不经过 `trap_handler` 的出口校验，坏帧会被直接 iretq 出去
+/// （现场：`[IRET] BAD` 只在 trap 出口报，激活路径直接跳到 0x8001）。
+pub fn frame_iret_ok(rsp: u64) -> bool {
+    if rsp < 0x1_0000 || rsp & 0x7 != 0 {
+        return false;
+    }
+    unsafe {
+        let f = &*(rsp as *const TrapFrame);
+        let cs_ok = f.cs == 0x08 || f.cs == 0x23;
+        let ss_ok = f.cs != 0x23 || f.ss == 0x1B;
+        cs_ok && ss_ok && code_ptr_valid(f.rip, f.cs)
+    }
 }
 
 /// 诊断（2026-10-28）：启动期偶发 `iretq` 弹出非法 CS（`error_code=0x580`，

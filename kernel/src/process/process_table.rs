@@ -51,6 +51,11 @@ fn current_kstack_phys() -> u64 {
 }
 
 /// 退休一块内核栈：挂到延迟队列，2s 后由调度点排空。
+///
+/// **幂等**：同一 phys 重复退休（reap / discard / reap_exited_threads 交叉）
+/// 会在 2s 后把同一段帧归还两次；第二次归还时这些帧可能已经变成另一个
+/// 线程的内核栈被写满 trap 帧——正是"帧里出现 Thread 字段/栈基址"的现场。
+/// 这里在入队前做一次去重（队列 ≤256 项，代价可忽略）。
 pub fn retire_kstack(phys: u64) {
     if phys == 0 {
         return;
@@ -58,6 +63,9 @@ pub fn retire_kstack(phys: u64) {
     let now = crate::time::now_ns();
     {
         let mut g = KSTACK_GRAVE.lock();
+        if g.ent[..g.n].iter().any(|e| e.0 == phys) {
+            return; // 已在退休队列：不得重复登记
+        }
         if g.n < g.ent.len() {
             let n = g.n;
             g.ent[n] = (phys, now.saturating_add(KSTACK_GRAVE_GRACE_NS));

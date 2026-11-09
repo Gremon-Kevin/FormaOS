@@ -53,12 +53,16 @@ unsafe fn disarm() {
     asm!("mov dr6, {}", in(reg) 0u64, options(nostack));
 }
 
-/// trap 入口：最外层 trap 且是 PID 1 时布防。#DB 自身不布防（否则会丢掉
+/// trap 入口：最外层 trap 且是用户进程时布防。#DB 自身不布防（否则会丢掉
 /// 被监视的那一帧）。
+///
+/// 2026-11-09：原来只盯 PID 1（"启动期崩溃现场固定是 init 的帧"）。还原后
+/// 的现场已经变成 pid=4/5（usbdrv/tty），同一类坏帧，故放宽到所有用户进程
+/// （pid != 0）。只在**最外层**布防，嵌套帧仍由外层监视。
 pub fn enter(frame: u64, int_no: u64, pid: u32) {
     let Some(c) = cpu() else { return };
     let prev = NEST[c].fetch_add(1, Ordering::Relaxed);
-    if prev == 0 && int_no != 1 && pid == 1 {
+    if prev == 0 && int_no != 1 && pid != 0 {
         let slot = frame + core::mem::offset_of!(crate::idt::TrapFrame, rip) as u64;
         SLOT[c].store(slot, Ordering::Relaxed);
         unsafe { arm_at(slot) };

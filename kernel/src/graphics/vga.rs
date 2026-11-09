@@ -1070,6 +1070,17 @@ impl GlobalWriter {
     }
 }
 
+/// 强制释放控制台相关的自旋锁（仅限**致命路径**：即将杀掉当前线程/停机）。
+///
+/// 现场：线程在打印时触发了坏帧（`[IRET] bad frame: kill current process`），
+/// 强杀会绕过 `SpinLockGuard::drop`，`WRITER.owner` 永远留在本核；之后任何
+/// 打印都会命中 `[LOCK] REENTRY addr=...WRITER` 并自旋到死（IF=0，串口全静）。
+/// 这里在终结线程前把锁放掉，宁可让正在进行的这一次绘制不完整。
+pub fn force_release_console_locks() {
+    WRITER.0.force_unlock();
+    POINTER.force_unlock();
+}
+
 /// Enable GOP framebuffer mirroring after the kernel has installed its own
 /// page tables. A missing or unsupported framebuffer leaves the legacy VGA
 /// console untouched.
@@ -1118,7 +1129,9 @@ pub fn takeover_active() -> bool {
 /// SYS_FB_TAKEOVER:独占接管显示。返回 0(含属主的幂等重入);无
 /// framebuffer 返回 -1;已被其他进程接管返回 -16(EBUSY)。
 pub fn fb_takeover(pid: u32) -> i32 {
-    let w = WRITER.get();
+    // 有界获取：WRITER 若被"已死但没 drop 守卫"的线程占住，阻塞锁会
+    // 让调用核永久自旋（0005：恶魔锁）。抢不到就报 EBUSY 让用户态重试。
+    let Some(w) = WRITER.try_get_bounded() else { return -16 };
     let Some(_fb) = w.framebuffer else {
         return -1;
     };
@@ -1160,7 +1173,7 @@ pub fn fb_info(out: &mut [u8]) -> i32 {
     if out.len() < 48 {
         return -22;
     }
-    let w = WRITER.get();
+    let Some(w) = WRITER.try_get_bounded() else { return -16 };
     let Some(fb) = w.framebuffer else {
         return -1;
     };
@@ -1194,7 +1207,7 @@ pub fn fb_snapshot(out: &mut [u8]) -> i32 {
     if out.len() < COLS * ROWS * 8 {
         return -22;
     }
-    let w = WRITER.get();
+    let Some(w) = WRITER.try_get_bounded() else { return -16 };
     for i in 0..COLS * ROWS {
         let cell = w.cells[i];
         let o = i * 8;
@@ -1207,7 +1220,7 @@ pub fn fb_snapshot(out: &mut [u8]) -> i32 {
 /// SYS_FB_BLIT:把用户态合成好的 u32 像素块写入 framebuffer(virtio
 /// 双缓冲同写,收尾统一 flush_rect 一次)。越界 -22;数据不足 -14。
 pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: &[u32]) -> i32 {
-    let bw = WRITER.get();
+    let Some(bw) = WRITER.try_get_bounded() else { return -16 };
     let Some(fb) = bw.framebuffer else {
         return -1;
     };
@@ -1367,7 +1380,7 @@ pub fn pointer_poll(ax: u32, ay: u32) -> i32 {
     if takeover_active() {
         return 0;
     }
-    let mut w = WRITER.get();
+    let Some(mut w) = WRITER.try_get_bounded() else { return 0 };
     let Some(fb) = w.framebuffer else {
         return 0; // 无帧缓冲(纯文本 VGA)无指针
     };

@@ -83,6 +83,37 @@ fn retire_extent(phys: u64, frames: usize) {
     }
 }
 
+/// 立即回收**所有**退休 extent（不看 2s 宽限）。只在内存压力路径调用：
+/// 256 MiB 的启动期 fork/exec 会大量分配-释放 128 KiB 级缓冲，无条件扣住
+/// 2s 会直接把 PMM 抽干（实测 2.28s `kernel OOM: size=131072`）。压力下
+/// 宁可放弃"二次 free 保护"，也不能让启动失败。
+pub fn drain_extents_all() {
+    let mut expired = [(0u64, 0u32); 64];
+    loop {
+        let mut n = 0usize;
+        {
+            let mut g = EXTENT_GRAVE.lock();
+            for i in 0..EXTENT_GRAVE_N {
+                if n >= expired.len() {
+                    break;
+                }
+                let e = g[i];
+                if e.0 != 0 {
+                    expired[n] = (e.0, e.1);
+                    n += 1;
+                    g[i] = (0, 0, 0);
+                }
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        for &(p, f) in expired.iter().take(n) {
+            crate::pmm::free_frames(p, f as usize);
+        }
+    }
+}
+
 /// 排空到期的页后备 extent（在调度点调用；IRQ 内不要调用）。
 pub fn drain_extents() {
     let now = crate::time::now_ns();
@@ -209,7 +240,19 @@ impl KernHeap {
         // For over-aligned requests we allocate extra frames so we can align
         // the payload within the returned block.
         let frames = (8 + HEADER + align + need + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
-        let (block_addr, phys) = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames)) {
+        // 内存压力：extent 退休队列里的页先立即归还，再重试一次。
+        // 启动期（256 MiB）不能无条件扣住 2s 的已释放页。
+        let mut got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+        if got.is_none() {
+            // 这里在堆锁内，**不能**用 format!/任何分配（会重入死锁）。
+            crate::dmesg::log(
+                crate::dmesg::LOG_WARN,
+                "[HEAP] expansion alloc failed: force-drain retired extents, retry",
+            );
+            drain_extents_all();
+            got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+        }
+        let (block_addr, phys) = match got {
             Some(p) => (crate::vmm::phys_win(p) as usize, p),
             None => return ptr::null_mut(),
         };
@@ -252,7 +295,15 @@ impl KernHeap {
                 && phys % page == 0
                 && phys.checked_add(frames as u64 * page).is_some();
             if sane {
-                crate::pmm::free_frames(phys, frames);
+                // 先把 flags 清 0：同一 extent 被二次 free 时会命中上面的
+                // `flags & 1 == 0` 检查，不再把已复用的帧还回 PMM。
+                unsafe {
+                    *(header as *mut u32).add(1) = 0;
+                }
+                // 延迟 2s 再还 PMM（见 retire_extent 的现场说明）：页后备
+                // extent 的二次 free 会把"已经被 fd 表/数据缓冲复用"的帧
+                // 还给 PMM，随后锁 owner/指针被代码字节覆盖。
+                retire_extent(phys, frames);
             } else {
                 static REPORTED: AtomicBool = AtomicBool::new(false);
                 if !REPORTED.swap(true, Ordering::Relaxed) {
@@ -683,5 +734,16 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
 /// OOM handler — kernel panic
 #[alloc_error_handler]
 fn alloc_error(layout: Layout) -> ! {
+    // 取证：OOM 究竟是"真没内存"还是"扩展分配失败"。
+    // 这里已离开堆锁，可以安全调用串口/格式化。
+    crate::idt::serial_line("[HEAP] OOM");
+    crate::idt::serial_hex_line("[HEAP] free_kb=", crate::pmm::free_kb() as u64);
+    crate::idt::serial_hex_line("[HEAP] total_kb=", crate::pmm::total_kb() as u64);
+    crate::idt::serial_hex_line(
+        "[HEAP] expansion_allocs=",
+        EXPANSION_ALLOCS.load(Ordering::Relaxed) as u64,
+    );
+    crate::idt::serial_hex_line("[HEAP] want_bytes=", layout.size() as u64);
+    crate::idt::serial_hex_line("[HEAP] want_align=", layout.align() as u64);
     panic!("kernel OOM: {:?}", layout);
 }
