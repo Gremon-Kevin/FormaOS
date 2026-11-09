@@ -22,6 +22,7 @@ use super::traps::{
     exc_ss, exc_ts, exc_ud,
 };
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // -----------------------------------------------------------------------
 // IDT entry (16 bytes, long mode)
@@ -121,6 +122,59 @@ pub fn init() {
         // 不再安装 int 0x80 中断门（旁路已移除）。
         load_idt();
         asm!("sti");
+    }
+    snapshot_idt();
+}
+
+// -----------------------------------------------------------------------
+// IDT 完整性巡检（0005 §12.38）
+//
+// 现场：QEMU 在投递 AHCI MSI（vector 0x43）时命中 `bql_lock_impl` 断言，
+// 之后再没有任何 guest 基本块。QEMU issue #2180 的形态正是"中断描述符
+// 不可访问时 QEMU 死在 BQL 上"——也就是说 guest 的 IDT 很可能被写坏了。
+// 这里在 init 后保存一份影子副本，由 BSP 每秒比对一次：一旦变化就报出
+// 是哪个向量、旧值/新值，直接把"谁写坏 IDT"钉住。
+// -----------------------------------------------------------------------
+static mut IDT_SHADOW: [u64; 512] = [0; 512];
+static IDT_SNAPSHOT_VALID: AtomicBool = AtomicBool::new(false);
+
+fn snapshot_idt() {
+    unsafe {
+        let src = (&raw const IDT) as *const u64;
+        let dst = (&raw mut IDT_SHADOW) as *mut u64;
+        for i in 0..512 {
+            *dst.add(i) = *src.add(i);
+        }
+    }
+    IDT_SNAPSHOT_VALID.store(true, Ordering::Release);
+}
+
+/// 每秒调用一次：IDT 有任何变化就打印（限次）。
+pub fn check_integrity() {
+    if !IDT_SNAPSHOT_VALID.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        let cur = (&raw const IDT) as *const u64;
+        let sh = (&raw const IDT_SHADOW) as *const u64;
+        for v in 0..256usize {
+            let a = *cur.add(v * 2);
+            let b = *cur.add(v * 2 + 1);
+            let sa = *sh.add(v * 2);
+            let sb = *sh.add(v * 2 + 1);
+            if a != sa || b != sb {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                    crate::idt::serial_hex_line("[IDT] corrupted vector=", v as u64);
+                    crate::idt::serial_hex_line("[IDT]  was_lo=", sa);
+                    crate::idt::serial_hex_line("[IDT]  was_hi=", sb);
+                    crate::idt::serial_hex_line("[IDT]  now_lo=", a);
+                    crate::idt::serial_hex_line("[IDT]  now_hi=", b);
+                    crate::idt::serial_hex_line("[IDT]  cpu=", crate::percpu::cpu_id() as u64);
+                }
+                return;
+            }
+        }
     }
 }
 

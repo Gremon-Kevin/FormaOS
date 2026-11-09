@@ -637,6 +637,16 @@ unsafe fn range_is_free(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> b
 }
 
 pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
+    // 防御式边界：这是唯一会**清 PTE + 释放帧**的底层原语，绝不允许越界到
+    // 内核恒等映射（PML4[0]）。调用方（munmap/mmap 失败回滚）即使算错地址，
+    // 这里也必须拒绝——否则一次低地址 munmap 就会把 IDT/GDT/TSS 所在页
+    // 从用户 PD 里清掉：下一次中断投递读不到描述符 → triple fault
+    // （QEMU 侧表现为 `bql_lock_impl` 断言 abort，guest 无任何记录）。
+    if !pd.is_valid() || num_pages == 0 || virt_base < USER_BASE || virt_base >= USER_MAX {
+        return;
+    }
+    let max_pages = ((USER_MAX - virt_base) / PAGE_SIZE as u64) as usize;
+    let num_pages = num_pages.min(max_pages);
     unsafe {
         under_kern_pd(|| {
             for page in 0..num_pages {

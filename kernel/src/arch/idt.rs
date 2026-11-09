@@ -10,7 +10,7 @@ mod traps;
 pub use entry::code_ptr_valid;
 pub use entry::frame_iret_ok;
 pub use entry::{TrapFrame, EPI_STAGE, LAST_TRAP_INT, LAST_TRAP_RIP};
-pub use setup::{init, init_syscall, load_on_ap, InterruptFrame};
+pub use setup::{check_integrity, init, init_syscall, load_on_ap, InterruptFrame};
 pub use traps::serial_raw_hex_line;
 pub use traps::{serial_hex_line, serial_line, serial_smp_line, serial_smp_tick, serial_write};
 

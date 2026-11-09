@@ -1022,6 +1022,17 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
     if addr == 0 || len == 0 || (addr as u64) % pmm::PAGE_SIZE as u64 != 0 {
         return EINVAL;
     }
+    // 下界必须校验：只查上界时 addr=0x1000 这类值会穿透到
+    // unmap_user_pages，把内核恒等映射的页清掉（→ triple fault）。
+    if addr < vmm::USER_BASE {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_hex_line("[MM] munmap below USER_BASE addr=", addr);
+            crate::idt::serial_hex_line("[MM]  len=", len);
+            crate::idt::serial_hex_line("[MM]  pid=", sched::current_pid() as u64);
+        }
+        return EINVAL;
+    }
     let pages = match len.checked_add(pmm::PAGE_SIZE as u64 - 1) {
         Some(v) => (v / pmm::PAGE_SIZE as u64) as usize,
         None => return EINVAL,

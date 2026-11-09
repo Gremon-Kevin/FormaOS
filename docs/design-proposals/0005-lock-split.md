@@ -2427,6 +2427,64 @@ RSP=0x000000000c567cc8      ← 用户 RSP 却是内核镜像地址
   并在 `on_db` 里按"用户 RSP 必须 ≥ USER_BASE"判非法，用来抓把内核指针
   写进用户栈槽的 store。
 
+## 12.38 第三轮：把"中断在 MMIO 期间到达"这条线走到底（2026-11-09 夜）
+
+### 12.38.1 `-d int` 的最后现场
+
+```
+IN: 0x0c417d56: callq 0xc417d90          ← enter_user: switch_pd
+IN: 0x0c417d5b: movq %cr0,%rax; orq $8; movq %rax,%cr0   ← 置 CR0.TS
+IN: 0x0c417d65: ... push 0x1b/0x23/0x202; iretq
+Servicing hardware INT=0x20              ← PIT，正常投递
+IN: 0x50f146f5cff8: movq (%rsp),%rdi      ← 用户态第一条指令
+Servicing hardware INT=0x43              ← AHCI 中断
+（之后再没有任何 guest 基本块 → QEMU 死在投递里）
+```
+
+即：guest 刚进用户态，先吃 PIT（成功），再吃 AHCI 中断就死。形态是
+"**中断在 vCPU 访问设备（MMIO/PIO）期间被触发**"。
+
+### 12.38.2 这一轮排除掉的（都做了对照）
+
+| 变量 | 结果 |
+|---|---|
+| AHCI 改用 **INTx**（`enable_msi` 关掉，`[AHCI] msi=0x0 intx_line=0xb`） | 仍 8 s abort |
+| 根盘 NVMe | 仍 abort |
+| 串口 `-serial null`（丢弃写入） | 仍 abort |
+| `-vga none` | 无效对照（OVMF 无 GOP，内核没跑） |
+| IDT 完整性每秒巡检（新增） | 未报告任何向量被改 |
+| `switch_pd` 不变式（IDT/GDT 已映射、rsp0 页可写） | 全部通过 |
+| 内存释放到 1.77 GB 空闲 | 仍 abort |
+
+### 12.38.3 本轮真正修掉的另一个内核缺陷：`munmap` 缺下界
+
+`sys_munmap()` 只校验了 `addr != 0`、页对齐和 `end <= USER_MMAP_MAX`，
+**没有 `addr >= USER_BASE`**；`unmap_user_pages()` 本身也没有任何范围校验。
+一个低地址 `munmap`（如 `0x1000`）会把用户 PD 里内核恒等映射的 PTE 清掉
+并 `free_frame` —— 之后任何一次中断投递都读不到 IDT/TSS，真机是 triple
+fault，QEMU 侧就是这条 abort。已修：
+
+- `sys_munmap`：`addr < USER_BASE` → `EINVAL`，并打
+  `[MM] munmap below USER_BASE`（限次）；
+- `unmap_user_pages`：入口拒绝 `virt_base < USER_BASE`，并把 `num_pages`
+  夹到 `USER_MAX` 以内（这是唯一会清 PTE + 释放帧的底层原语，必须自卫）。
+
+> 注意：本轮所有失败样本都没有打印 `[MM] munmap below USER_BASE`，
+> 说明这条路径**当前没有被触发**，属于"堵住一个真实可达的洞"，不是本次
+> 根因。
+
+### 12.38.4 剩余问题需要的外部信息
+
+到这里，guest 侧所有可切换的变量（设备、MSI/INTx、加速器、CPU 型号、
+SMP 数、串口后端、缓存模式、懒 FPU、页表不变式）都已排除，abort 点始终是
+"进入用户态后的第一/第二个中断"。要继续，需要确认：
+
+1. 这台机器的 QEMU 11 上**别的 guest（如 Linux live ISO）能正常启动**吗？
+   若能，请给出那条可用的 QEMU 命令行，我按差异逐项对比；
+2. 若别的 guest 也一样 abort，则问题在宿主环境（OVMF/TCG/Windows 组合），
+   需要换机器或换 QEMU 构建。
+
+
 
 
 

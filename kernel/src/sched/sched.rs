@@ -737,6 +737,17 @@ fn idle_mark(v: u64) {
 }
 
 pub fn tick() {
+    // IDT 完整性巡检（每秒一次，BSP）：QEMU 在中断投递时 abort 的最强解释
+    // 是 IDT 被写坏，这里把"哪个向量、旧值/新值"直接钉在串口上。
+    {
+        static mut IDT_DIV: u32 = 0;
+        unsafe {
+            IDT_DIV = IDT_DIV.wrapping_add(1);
+            if IDT_DIV % 100 == 0 {
+                crate::idt::check_integrity();
+            }
+        }
+    }
     // SMP TLB shootdown：epoch 变了就刷本核 CR3（IPI 也走 vector 40，
     // 但这里是无条件检查，覆盖"IPI 未送达但定时器到了"的路径）。
     crate::vmm::tlb_sync();
