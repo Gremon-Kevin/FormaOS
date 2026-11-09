@@ -444,9 +444,13 @@ class Vm {
           // `bql_lock_impl: assertion failed (!bql_locked())` 直接 abort
           // （表现：串口戛然而止、QEMU exit code=3、guest 毫无记录）。
           // 需要区分"guest 问题"与"QEMU 问题"时用单线程 TCG。
+          // 注意：QEMU 11 在**单线程** TCG 下 vCPU 跑在主线程、已持 BQL，
+          // 任何 vCPU 路径再取 BQL（中断注入/设备完成）都会命中
+          // `bql_lock_impl: g_assert(!bql_locked())` 直接 abort。
+          // 必须显式 thread=multi，不能只写 `tcg,tb-size=…`（默认值不可依赖）。
           : process.env.FORMA_QEMU_TCG_SINGLE === '1'
             ? ['-accel', `tcg,thread=single,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]
-            : ['-accel', `tcg,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]),
+            : ['-accel', `tcg,thread=multi,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]),
       ...(process.env.FORMA_RR
         ? [
             '-icount',

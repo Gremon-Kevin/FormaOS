@@ -2373,6 +2373,61 @@ cpu0 stack: PREMAP_LOCK / kmod::b_phys_win+0x10
 上下文也可能被 kmod 调用；这条路径仍需继续验证（是否持锁跨阻塞、是否
 在用户 CR3 下写内核页表）。当前已加的防线只保证"坏帧不毁整机"。
 
+## 12.37 第二轮：把宿主 abort 压小后，guest 现场终于可见（2026-11-09 晚）
+
+### 12.37.1 `-accel tcg` 必须显式 `thread=multi`
+
+QEMU 11 的 `system/cpus.c:577` 就是 `bql_lock_impl` 的
+`g_assert(!bql_locked())`。**单线程 TCG 下 vCPU 跑在主线程、本就持有 BQL**，
+任何 vCPU 路径再取 BQL 都会命中；而 testlib 原来只写
+`-accel tcg,tb-size=…`，默认线程模式不可依赖。改为显式
+`tcg,thread=multi,tb-size=…` 后，样本从"全部宿主静默 abort"变成
+"有时能看到 guest `#DF`"。
+
+### 12.37.2 真实内核缺陷①：`time.rs` 除零 panic
+
+```
+*** KERNEL PANIC *** panicked at src\platform\time.rs:192:28:
+attempt to divide by zero   (PID=1, Uptime 1400ms)
+```
+
+`now_ns()` 的余项换算用了 `/(f/1000)`；只要 `TSC_FREQ < 1000`（校准异常/
+被写坏）除数为 0 直接 panic。已加退化分支（`f/1000==0` 时改用 `rem*1e9/f`，
+`rem<f<1000` 不会溢出）。
+
+### 12.37.3 真实内核缺陷②：fork 克隆把内核 supervisor 页标成 COW|USER
+
+`clone_subtree()` 在 level 1 对所有叶子无条件 `(entry & !WRITABLE) | COW | USER`，
+在非叶层无条件递归克隆。若父树里有 **非 huge 的 supervisor 表项**
+（内核恒等映射被 split 出来的 PT 页），子进程会得到一份"只读、用户可写"的
+内核页映射：中断投递写 TSS.rsp0 栈时 #PF → 投递中再 fault → `#DF` →
+（QEMU 侧就是 reset request → `bql` 断言 → 宿主 abort）。
+
+已按 `free_subtree()` 的同一规则修：**无 `PTE_USER` 的叶子和非叶表项原样
+共享**，绝不 COW、绝不加 U。
+
+### 12.37.4 `#DF` 现场（修前）
+
+```
+#DF PID=2 CPU=3 Uptime=970ms
+RIP=0x50f146f5e050 CS=0x23 RFLAGS=0x287 CR3=0x3140000
+RSP=0x000000000c567cc8      ← 用户 RSP 却是内核镜像地址
+```
+
+`0xc567cc8` 反解到内核镜像 +0x1bfcc8：用户栈槽里是内核指针——仍是"trap
+帧被内核数据覆盖"那一族。
+
+### 12.37.5 已加的不变式与取证
+
+- `switch_pd()` 增加（可关闭的）不变式：目标 PD 必须映射当前 IDT/GDT，
+  且 **rsp0-8 所在页必须可写**（只读/COW 会让中断投递失败）。实测所有
+  失败样本都通过检查，说明不是"页丢了"，而是"帧被写坏"；
+  默认关闭以免热路径开销（`CHECK_IDT_MAPPED`）。
+- `dbgwatch` 从只盯 `frame.rip` 扩展为同时盯 `frame.rsp`（`DR0`/`DR1`），
+  并在 `on_db` 里按"用户 RSP 必须 ≥ USER_BASE"判非法，用来抓把内核指针
+  写进用户栈槽的 store。
+
+
 
 
 

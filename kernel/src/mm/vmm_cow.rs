@@ -62,6 +62,15 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
             continue;
         }
         if level == 1 {
+            // 内核 supervisor 叶子（恒等映射/直映射残留）绝不能 COW，更不能
+            // 加 PTE_USER：否则子进程 CR3 下这些页变成"只读用户页"，中断
+            // 投递写 rsp0 栈 → #PF while delivering → #DF → triple fault
+            // （QEMU 直接把宿主 abort，guest 无记录）。原样共享即可，
+            // teardown 的 free_subtree 也会跳过无 PTE_USER 的表项。
+            if entry & PTE_USER == 0 {
+                *destination.add(index) = entry;
+                continue;
+            }
             let frame = entry & ADDR_MASK;
             if entry & PTE_SHM != 0 {
                 // POSIX-style shared memory stays shared across fork. It must
@@ -76,6 +85,13 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
             *destination.add(index) = cow;
             crate::pmm::inc_refcount(frame);
         } else {
+            // 非叶层的 supervisor 表项 = 内核嫁接/恒等映射的共享子表：
+            // 原样共享，不克隆（子进程 teardown 也会按同一条规则跳过）。
+            // 递归克隆会把内核 PT 变成"用户可写 COW 表"，见上面的内核叶子说明。
+            if entry & PTE_USER == 0 {
+                *destination.add(index) = entry;
+                continue;
+            }
             let child = match clone_subtree(entry & ADDR_MASK, level - 1) {
                 Some(child) => child,
                 None => {

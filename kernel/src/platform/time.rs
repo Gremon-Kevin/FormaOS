@@ -189,7 +189,15 @@ pub fn now_ns() -> u64 {
             // 舍入误差在纳秒级。
             let sec_part = (t / f).saturating_mul(1_000_000_000);
             let rem = t % f;
-            let rem_part = ((rem / 1000).saturating_mul(1_000_000_000)) / (f / 1000);
+            // `f/1000` 可能为 0（TSC_FREQ 被写成小值/异常值）：直接除会
+            // panic（现场 `platform/time.rs:192 divide by zero`，PID 1）。
+            // 退化分支里 rem < f < 1000，rem*1e9 < 1e12，不会溢出。
+            let fk = f / 1000;
+            let rem_part = if fk == 0 {
+                rem.saturating_mul(1_000_000_000) / f
+            } else {
+                ((rem / 1000).saturating_mul(1_000_000_000)) / fk
+            };
             sec_part.saturating_add(rem_part)
         }
     };

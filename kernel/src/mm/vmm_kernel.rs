@@ -330,7 +330,123 @@ pub fn aperture_phys(va_base: usize, index: usize) -> Option<u64> {
     }
 }
 
+// -----------------------------------------------------------------------
+// 调试不变式（0005 §12.36.11）：目标地址空间必须映射 IDT 所在页
+//
+// CPU 在 CPL3 收到中断时会用**当前 CR3** 读 IDT；TSS 也同理。若这页在某个
+// 用户页表里丢了（或从未建过），中断投递就会失败——真实硬件是 triple fault，
+// 而 QEMU 11 会直接命中 `bql_lock_impl` 断言把宿主进程打掉（issue #2180
+// 同类），guest 一点记录都没有。这个检查把"是哪一个 PD 丢了页"钉在串口上。
+// -----------------------------------------------------------------------
+// 默认关闭：保留为排障开关（开启后每次 CR3 切换多几次页表遍历）。
+// 实测在本机所有失败样本里 IDT/GDT/rsp0 都是映射且可写的，故不作为常驻检查。
+const CHECK_IDT_MAPPED: bool = false;
+
+unsafe fn sidt_base() -> u64 {
+    let mut buf = [0u8; 10];
+    core::arch::asm!("sidt [{}]", in(reg) buf.as_mut_ptr(), options(nostack));
+    u64::from_le_bytes([buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]])
+}
+
+unsafe fn sgdt_base() -> u64 {
+    let mut buf = [0u8; 10];
+    core::arch::asm!("sgdt [{}]", in(reg) buf.as_mut_ptr(), options(nostack));
+    u64::from_le_bytes([buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]])
+}
+
+/// `va` 在 `pml4_phys` 这个地址空间里的叶级 flags（None = 未映射）。
+unsafe fn va_leaf_flags(pml4_phys: u64, va: u64) -> Option<u64> {
+    let pml4 = phys_win(pml4_phys) as *const u64;
+    let e4 = *pml4.add(idx(va, 4));
+    if e4 & PTE_PRESENT == 0 {
+        return None;
+    }
+    let pdpt = phys_win(e4 & ADDR_MASK) as *const u64;
+    let e3 = *pdpt.add(idx(va, 3));
+    if e3 & PTE_PRESENT == 0 {
+        return None;
+    }
+    if e3 & PTE_HUGE != 0 {
+        return Some(e3);
+    }
+    let pd = phys_win(e3 & ADDR_MASK) as *const u64;
+    let e2 = *pd.add(idx(va, 2));
+    if e2 & PTE_PRESENT == 0 {
+        return None;
+    }
+    if e2 & PTE_HUGE != 0 {
+        return Some(e2);
+    }
+    let pt = phys_win(e2 & ADDR_MASK) as *const u64;
+    let e1 = *pt.add(idx(va, 1));
+    if e1 & PTE_PRESENT == 0 {
+        return None;
+    }
+    Some(e1)
+}
+
+/// `va` 在 `pml4_phys` 这个地址空间里是否可翻译（只看 PRESENT）。
+unsafe fn va_mapped_in(pml4_phys: u64, va: u64) -> bool {
+    va_leaf_flags(pml4_phys, va).is_some()
+}
+
+/// 读当前 TSS 的 rsp0（TSS64 布局：offset 4 起 8 字节）。
+unsafe fn tss_rsp0() -> u64 {
+    let sel: u16;
+    core::arch::asm!("str {0:x}", out(reg) sel, options(nomem, nostack));
+    if sel == 0 {
+        return 0;
+    }
+    let gdt = sgdt_base();
+    let idx = (sel >> 3) as u64;
+    let desc = (gdt + idx * 8) as *const u64;
+    let lo = *desc;
+    let hi = *desc.add(1);
+    let base = ((lo >> 16) & 0xFFFF)
+        | (((lo >> 40) & 0xFF) << 16)
+        | ((hi & 0xFFFF_FFFF) << 32);
+    let rsp0 = *((base + 4) as *const u64);
+    rsp0
+}
+
+fn check_kernel_tables_mapped(pd: &UserPageDir) {
+    unsafe {
+        let idt = sidt_base();
+        let gdt = sgdt_base();
+        let rsp0 = tss_rsp0();
+        let idt_ok = va_mapped_in(pd.phys, idt);
+        let gdt_ok = va_mapped_in(pd.phys, gdt);
+        // 中断投递要**写** rsp0-8 起的位置：只读/COW 会变成
+        // "#PF while delivering" → #DF → triple fault（QEMU 直接 abort）。
+        // 所以必须检查"可写"，不能只看 PRESENT。
+        let rsp_flags = if rsp0 > 8 {
+            va_leaf_flags(pd.phys, rsp0 - 8)
+        } else {
+            None
+        };
+        let rsp0_ok = rsp_flags.is_some_and(|f| f & PTE_WRITABLE != 0);
+        if idt_ok && gdt_ok && rsp0_ok {
+            return;
+        }
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_hex_line("[VMM] PD missing kernel page idt_ok=", idt_ok as u64);
+            crate::idt::serial_hex_line("[VMM]  gdt_ok=", gdt_ok as u64);
+            crate::idt::serial_hex_line("[VMM]  rsp0_ok=", rsp0_ok as u64);
+            crate::idt::serial_hex_line("[VMM]  rsp0_flags=", rsp_flags.unwrap_or(0));
+            crate::idt::serial_hex_line("[VMM]  idt=", idt);
+            crate::idt::serial_hex_line("[VMM]  gdt=", gdt);
+            crate::idt::serial_hex_line("[VMM]  rsp0=", rsp0);
+            crate::idt::serial_hex_line("[VMM]  pd=", pd.phys);
+            crate::idt::serial_hex_line("[VMM]  pid=", crate::sched::current_pid() as u64);
+        }
+    }
+}
+
 pub fn switch_pd(pd: &UserPageDir) {
+    if CHECK_IDT_MAPPED && pd.is_valid() {
+        check_kernel_tables_mapped(pd);
+    }
     unsafe {
         // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
         let flags = crate::irqsave::save_cli();
