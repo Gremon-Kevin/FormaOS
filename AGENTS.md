@@ -63,7 +63,8 @@ cargo check "-Zbuild-std=core,alloc,compiler_builtins" "-Zbuild-std-features=com
 
 宿主 QEMU 自身 abort 时 guest 没有任何记录：串口戛然而止、
 `info registers` 为空、`_login_*.log` 出现 `(qemu exited code=3)` +
-`bql_lock_impl: assertion failed`。本机 QEMU 11.0.50（开发快照）可稳定复现；
-**先换正式版 QEMU 再排查内核**，否则会把环境问题当内核 bug。
-`FORMA_QEMU_TCG_SINGLE=1` / `FORMA_QEMU_CPU=qemu64` 只用于区分，
-已验证都不能规避该宿主 abort。
+`bql_lock_impl: assertion failed`。本机 QEMU 11.0.50（开发快照）可稳定复现，
+**触发源是 xHCI/USB 模拟路径**：`FORMA_NO_XHCI=1`（ESP 走 AHCI，
+必须带 `bootindex=1`）时 QEMU 2/2 稳定，带 xHCI 时 15/15 abort。
+`FORMA_QEMU_TCG_SINGLE=1` / `FORMA_QEMU_CPU=qemu64` 都不能规避。
+**先分清宿主/guest 再排查内核**，调内核期间用 `FORMA_NO_XHCI=1`。

@@ -2328,15 +2328,24 @@ A/B：
 |---|---|
 | `-accel tcg,thread=multi`（默认） | 5/5 失败，其中 2 次是 QEMU abort |
 | `-accel tcg,thread=single` | 4/4 失败（abort 依旧出现） |
+| `-cpu qemu64` | 2/2 abort |
+| **不带 xHCI（`FORMA_NO_XHCI=1`）** | **2/2 QEMU 存活**，guest 正常启动 |
 
-结论：**不是 MTTCG 竞态**，单线程 TCG 也会命中；与 guest 行为无关。
-本机 QEMU 是 `11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主
-环境缺陷。测试/使用建议：
+结论：**宿主 abort 由 QEMU 的 xHCI/USB 模拟路径触发**，与内核无关
+（单线程 TCG、CPU 型号都不能规避；去掉控制器就消失）。本机 QEMU 是
+`11.0.50 (v11.0.0-12631-g54e84cdc7a)` 开发快照，属于宿主环境缺陷。
 
-- 改用正式版 QEMU（11.0.x release 或 10.x），或在另一台机器上跑；
-- 本仓库新增 `FORMA_QEMU_TCG_SINGLE=1` 仅用于**区分**两类失败，不作为修复；
-- 交互式 `node build.js run` 同参数（`tcg,thread=multi`）也会命中，现象与
-  "有概率起不来"完全一致——排查内核前必须先看 `qemu exited code=3`。
+> 踩坑：`noxhci` 臂必须给 AHCI 上的 ESP 加 `bootindex=1`，否则 OVMF 会
+> 掉进 "EFI Internal Shell"（串口停在 `Shell>`），看起来"不 abort"，其实
+> 根本没进内核。已修 `boot/test/testlib.js`。
+
+处置建议：
+
+- 正式使用时优先换正式版 QEMU（11.0.x release / 10.x），本仓库不做规避；
+- 需要在本机继续调内核时，用 `FORMA_NO_XHCI=1`（串口登录）跑，
+  这样 QEMU 稳定、guest 的问题可以正常复现；
+- `smpdaemon.js` 新增 `FORMA_DAEMON_RETRY_QEMU=<n>`：识别到宿主 abort 时
+  自动重试，不把环境失败计入内核失败。
 
 ### 12.36.10 guest 侧仍存在的停摆：kmod/PREMAP 路径
 

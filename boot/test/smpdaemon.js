@@ -94,7 +94,22 @@ function xhciEvidence(text) {
     };
 }
 
+/// 宿主 QEMU abort 属于环境问题（guest 无任何记录），重试即可继续验证内核。
+/// `FORMA_DAEMON_RETRY_QEMU=<次数>` 控制重试上限（默认 0 = 不重试）。
 function runStudy(arm, kase) {
+    const tries = 1 + Number(process.env.FORMA_DAEMON_RETRY_QEMU || '0');
+    let rec = null;
+    for (let t = 0; t < tries; t++) {
+        rec = runStudyOnce(arm, kase);
+        if (!rec.qemuExit) return rec;
+        if (t + 1 < tries) {
+            console.log(`  [harness] 宿主 QEMU abort (code=${rec.qemuExit}) -> 重试 ${t + 1}/${tries - 1}`);
+        }
+    }
+    return rec;
+}
+
+function runStudyOnce(arm, kase) {
     const idx = ++seq + 900; // 大序号，避免和手工 _login_N.log 撞车
     const env = {
         ...process.env, FORMA_QEMU_SMP: smp, FORMA_RUN_IDX: String(idx),

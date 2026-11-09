@@ -489,7 +489,10 @@ class Vm {
       // 从 ESP 引导，而内核侧完全没有 xHCI。**不要用 virtio-blk 挂 ESP**
       // （实测会让根盘编号错位：RedoxFS 挂到了 ESP 上，init 找不到）。
       ...(process.env.FORMA_NO_XHCI === '1' ? [
-        '-device', 'ide-hd,drive=esp,bus=ahci.3',
+        // AHCI 上的 ESP 是固定盘，OVMF 不会像 USB 那样自动加启动项；
+        // 不给 bootindex 时 BDS 会掉进 "EFI Internal Shell"（实测：
+        // 串口停在 Shell>，看起来像"没 abort"，其实根本没进内核）。
+        '-device', 'ide-hd,drive=esp,bus=ahci.3,bootindex=1',
       ] : [
         '-device', 'qemu-xhci,id=xhci',
         '-device', 'usb-storage,drive=esp,bus=xhci.0',
@@ -510,7 +513,12 @@ class Vm {
       // 还没连上输出就结束了（实测 len=0）。文件不受连接时序影响。
       ...(process.env.FORMA_RR
         ? ['-serial', `file:${this.serialF}`]
-        : [
+        // FORMA_SERIAL_FILE=1：改用文件串口。用于区分"QEMU 宿主 abort 是否
+        // 由 socket chardev 触发"（socket 后端从 vCPU 线程写，QEMU 11.0.x
+        // 有 bql 断言风险）。注意文件后端有小写入缓冲，提示符判定可能变慢。
+        : process.env.FORMA_SERIAL_FILE === '1'
+          ? ['-serial', `file:${this.serialF}`]
+          : [
             '-chardev',
             `socket,id=forma_ser,host=127.0.0.1,port=${this.serialPort},server=on,wait=off`,
             '-serial',
@@ -526,12 +534,12 @@ class Vm {
     this.lastSerial = Date.now();
     this.stderr = '';
     // rr 模式读文件（见 -serial 参数），不用 socket 缓冲。
-    this.serialBuf = process.env.FORMA_RR ? undefined : '';
+    this.serialBuf = (process.env.FORMA_RR || process.env.FORMA_SERIAL_FILE === '1') ? undefined : '';
     this.serialSock = null;
     this.proc.stderr.on('data', d => { this.stderr += d.toString(); });
     this.proc.on('error', e => { this.spawnErr = e; });
     // 串口 socket:立即连接并持续累积(实测 file: 后端会缓冲小写入)。
-    for (let i = 0; i < 100 && !this.serialSock && !process.env.FORMA_RR; i++) {
+    for (let i = 0; i < 100 && !this.serialSock && !process.env.FORMA_RR && process.env.FORMA_SERIAL_FILE !== '1'; i++) {
       await new Promise(resolve => {
         const s = net.connect(this.serialPort, '127.0.0.1', () => {
           this.serialSock = s;

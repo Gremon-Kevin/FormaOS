@@ -40,6 +40,9 @@ if (hardTimer.unref) hardTimer.unref();
     const waitFor = async (needle, ms) => {
         const end = Date.now() + ms;
         while (Date.now() < end) {
+            // QEMU 宿主进程已退出（如 bql 断言 abort）：立刻放弃，别空等
+            // 90s（否则一次环境故障要浪费一分半，重试策略也没法用）。
+            if (vm.exited()) return null;
             const s = vm.serial();
             if (s.includes(needle)) return 'serial';
             try {
@@ -117,7 +120,8 @@ if (hardTimer.unref) hardTimer.unref();
         }
         // 冻结现场取证：从 QEMU 外部读每个 vCPU 的 RIP/CR3/HLT（内核里的 AP
         // 也常常睡在 idle，不能指望它当见证者）。
-        try {
+        // QEMU 已退出时不要抓（每个 qmp 要等 8s 超时，纯浪费）。
+        if (!vm.exited()) try {
             const regs = await vm.registers();
             await sleep(1000);
             const regs2 = await vm.registers();
