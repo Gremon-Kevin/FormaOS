@@ -517,7 +517,7 @@ class Vm {
       '-vga', process.env.FORMA_QEMU_VGA || 'std',
       '-m', this.mem,
       '-smp', String(this.smp),
-      '-display', 'none',
+      '-display', process.env.FORMA_QEMU_DISPLAY || 'none',
       '-no-reboot', '-no-shutdown',
       // 串口走 TCP socket(不用 file):file 后端有 ~4KB 缓冲,日志量少时
       // 小写入(登录提示/命令提示符)会滞留几十秒,登录/提示符判定假超时。
