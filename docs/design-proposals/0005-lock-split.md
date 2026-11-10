@@ -2870,6 +2870,27 @@ hit#181 rip=0x3c6065d1 rsp=0xffff8000053a4f10 rdi=0xffff8000053a4f28 …
 一侧的栈帧发出去；万一还有遗漏，`probe_kstack_handout` 会直接打印
 `[PMM] handout of KSTACK frame`。
 
+### 12.50 续：栈打标之后同一地址仍被覆盖 ⇒ 换成"extent 永不归还"
+
+打标后复测 8 轮（3/8），失败样本的受害者**还是同一处**：
+`pf frame=0xffff8000053a42f8`、`kstack_phys=0x52a5000`（init 的栈）。
+栈侧已经不可能被 free（`free_frame` 有 kstack 守卫），所以方向反过来了：
+
+> **不是"栈被回收后再分配"，而是"堆 extent 的帧被还给了 PMM，然后
+> init 的栈被放进了这块仍在使用中的 extent 区间里"**。
+
+`retire_extent` 的 2 s 延迟只能把窗口推后 —— 只要 extent 被二次 free
+（或某条路径仍持有它），归还的帧迟早会再发出去。
+
+**处置**：页后备 heap extent **永不归还 PMM**（`retire_extent` 只记账不
+free；`drain_extents*` 变成空操作）。extent 只在堆增长时产生、数量有界
+（启动期十几块、几 MiB），**泄漏远好于复用正在使用的内存** —— 与
+`fd` 表改 PMM 帧永不释放同一条原则。
+
+至此两个方向都封死：
+* 栈帧：已打标 ⇒ `free_frame` 拒绝释放 ⇒ 永不重新分配；
+* 堆 extent 帧：永不 `free_frames` ⇒ 永不重新分配。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；

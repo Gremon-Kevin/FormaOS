@@ -65,79 +65,35 @@ const EXTENT_GRAVE_N: usize = 64;
 static EXTENT_GRAVE: SpinLock<[(u64, u32, u64); EXTENT_GRAVE_N]> =
     SpinLock::new([(0, 0, 0); EXTENT_GRAVE_N]);
 
-/// 退休一个页后备 extent：2 s 后才真正还 PMM。
+/// 退休一个页后备 extent：**永不归还 PMM**（0005 §12.50）。
+///
+/// 现场（T CG 写断点，RDI=0x5281010 / RDX=0x300000）：一块 3 MiB 的堆
+/// extent 一直"在用"，但它的帧被当空闲又发出去了一次——init 的内核栈
+/// （0x52a5000..0x53a5000）就被放进了这块 extent 的区间里，随后堆往
+/// extent 里 memcpy 3 MiB，**直接把 init 栈顶的 trap 帧整块盖掉**，
+/// 下一次 `ret`/`iretq` 就跳野地址。
+///
+/// 延迟 2 s 只能把窗口推后，不能消除：只要 extent 被二次 free
+/// （或某条路径仍持有它），归还的帧迟早会被重新发出去。extent 只在
+/// 堆增长时产生、数量有界（启动期十几块，几 MiB），**泄漏远好于
+/// 复用正在使用的内存**。
 fn retire_extent(phys: u64, frames: usize) {
     if phys == 0 || frames == 0 {
         return;
     }
-    let deadline = crate::time::now_ns().saturating_add(2_000_000_000);
-    {
-        let mut g = EXTENT_GRAVE.lock();
-        // 幂等：同一个 extent 重复入队会把同一段帧还两次。
-        if g.iter().any(|e| e.0 == phys) {
-            return;
-        }
-        for slot in g.iter_mut() {
-            if slot.0 == 0 {
-                *slot = (phys, frames as u32, deadline);
-                return;
-            }
-        }
-    }
-    // 队列满（极端）：宁可冒险立即归还，也不能泄漏帧。
-    crate::pmm::free_frames(phys, frames);
-}
-
-/// 排空到期的 extent（调度点调用；`free_frames` 在锁外做）。
-pub fn drain_extents() {
-    let now = crate::time::now_ns();
-    let mut out = [(0u64, 0u32); 32];
-    let mut n = 0usize;
-    {
-        let mut g = EXTENT_GRAVE.lock();
-        for slot in g.iter_mut() {
-            if n >= out.len() {
-                break;
-            }
-            if slot.0 != 0 && slot.2 <= now {
-                out[n] = (slot.0, slot.1);
-                n += 1;
-                *slot = (0, 0, 0);
-            }
-        }
-    }
-    for &(p, f) in out.iter().take(n) {
-        crate::pmm::free_frames(p, f as usize);
+    static LEAKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let n = LEAKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n % 16 == 0 {
+        crate::idt::serial_hex_line("[HEAP] extent retired (never reused) phys=", phys);
+        crate::idt::serial_hex_line("[HEAP] retired count=", n);
     }
 }
 
-/// 立即回收**所有**退休 extent（不看宽限）。只在分配失败路径调用：
-/// 启动期大量分配-释放 128 KiB 级缓冲时，无条件扣住 2 s 会把 PMM 抽干。
-pub fn drain_extents_all() {
-    loop {
-        let mut out = [(0u64, 0u32); 32];
-        let mut n = 0usize;
-        {
-            let mut g = EXTENT_GRAVE.lock();
-            for slot in g.iter_mut() {
-                if n >= out.len() {
-                    break;
-                }
-                if slot.0 != 0 {
-                    out[n] = (slot.0, slot.1);
-                    n += 1;
-                    *slot = (0, 0, 0);
-                }
-            }
-        }
-        if n == 0 {
-            return;
-        }
-        for &(p, f) in out.iter().take(n) {
-            crate::pmm::free_frames(p, f as usize);
-        }
-    }
-}
+/// 排空到期的 extent（调度点调用）。现在没有可归还的 extent（见上）。
+pub fn drain_extents() {}
+
+/// 立即回收**所有**退休 extent。现在没有可归还的 extent（见上）。
+pub fn drain_extents_all() {}
 
 fn round_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
