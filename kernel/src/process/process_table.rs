@@ -20,12 +20,24 @@ static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 // CS/RIP。硬件写断点抓不到写入者：堆是通过 `phys_win` 的另一个虚拟别名
 // 写的，而调试寄存器只匹配线性地址。
 //
-// 规则：只有「不是本核当前栈」的内核栈才允许立刻释放；是本核当前栈就挂到
-// 本核坟场，等下一次调度（此刻已切到别的栈）再放。每核一个槽足够：退休
-// 频繁时旧槽内容必然是更早一轮的，可以直接放。
+// 规则（2026-11-10 修正）：**不能**"不是本核当前栈就立刻释放"。
+// 父进程在 CPU0 上 wait()/reap 时，子进程可能还在 CPU1 上跑退出路径
+// （exit() 已置 Zombie，但尚未切走）。此时 CPU0 看到的"当前栈"是自己的，
+// 于是把子进程的栈立刻还给 PMM —— CPU1 的返回地址/局部变量随即被堆覆盖，
+// `ret` 弹出垃圾（现场 RIP=0x1a96b96bb 这类镜像外的取指 #PF）。
+// 因此内核栈统一**延迟 2 s** 再还 PMM；退休队列自身很小（256 项）。
 // -----------------------------------------------------------------------
-static KSTACK_GRAVEYARD: [AtomicU64; crate::gdt::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+const KSTACK_GRAVE_GRACE_NS: u64 = 2_000_000_000;
+
+struct KstackGrave {
+    ent: [(u64, u64); 256],
+    n: usize,
+}
+
+static KSTACK_GRAVE: SpinLock<KstackGrave> = SpinLock::new(KstackGrave {
+    ent: [(0, 0); 256],
+    n: 0,
+});
 
 /// 本核当前内核栈的物理基址（栈顶是高端直映射 VA）。
 fn current_kstack_phys() -> u64 {
@@ -36,44 +48,86 @@ fn current_kstack_phys() -> u64 {
     }
 }
 
-/// 退休一块内核栈：不是当前栈就立刻释放，否则推迟到下一次调度。
+/// 退休一块内核栈：挂到延迟队列，2 s 后由调度点排空。
+///
+/// **幂等**：同一 phys 重复退休（reap / discard 交叉）会在 2 s 后把同一段
+/// 帧归还两次；第二次归还时这些帧可能已经是别的线程的内核栈。
 pub fn retire_kstack(phys: u64) {
     if phys == 0 {
         return;
     }
-    if phys != current_kstack_phys() {
-        crate::pmm::kstack_unmark(phys, KSTACK_FRAMES);
-        crate::pmm::free_frames(phys, KSTACK_FRAMES);
+    // 诊断开关（2026-11-10）：true = 内核栈**永不归还** PMM。
+    //
+    // 用于区分"野跳来自栈被提前释放后复用"与"栈被别的写者原地写坏"：
+    // 只泄漏、不复用。若野跳消失，根因就是复用时机；若仍在，就是别的写者。
+    // 1 MiB/线程，启动期线程数有限（实测 <60），暂时可承受。
+    const KSTACK_NEVER_FREE: bool = false;
+    if KSTACK_NEVER_FREE {
+        static LEAKED: AtomicU32 = AtomicU32::new(0);
+        let n = LEAKED.fetch_add(1, Ordering::Relaxed);
+        if n % 16 == 0 {
+            crate::idt::serial_hex_line("[KSTK] leaked stacks=", (n + 1) as u64);
+        }
         return;
     }
-    let cpu = crate::percpu::cpu_id() as usize;
-    if cpu >= crate::gdt::MAX_CPUS {
-        return; // 泄漏一块栈也好过踩正在用的栈
-    }
-    let old = KSTACK_GRAVEYARD[cpu].swap(phys, Ordering::AcqRel);
-    if old != 0 && old != phys {
-        // 上一轮退休的栈：那时本核已经切走过，可以放。
-        crate::pmm::kstack_unmark(old, KSTACK_FRAMES);
-        crate::pmm::free_frames(old, KSTACK_FRAMES);
+    let now = crate::time::now_ns();
+    {
+        let mut g = KSTACK_GRAVE.lock();
+        if g.ent[..g.n].iter().any(|e| e.0 == phys) {
+            return; // 已在队列，不重复登记
+        }
+        if g.n < g.ent.len() {
+            let n = g.n;
+            g.ent[n] = (phys, now.saturating_add(KSTACK_GRAVE_GRACE_NS));
+            g.n = n + 1;
+        } else {
+            // 队列满（极端 fork 风暴）：保底立即释放，绝不泄漏。
+            drop(g);
+            if phys != current_kstack_phys() {
+                crate::pmm::kstack_unmark(phys, KSTACK_FRAMES);
+                crate::pmm::free_frames(phys, KSTACK_FRAMES);
+            }
+        }
     }
 }
 
-/// 在调度点调用：把本核坟场里「已经不是当前栈」的那块释放掉。
+/// 在调度点调用：释放已过 2 s 宽限期的内核栈。
 pub fn drain_kstack_graveyard() {
-    let cpu = crate::percpu::cpu_id() as usize;
-    if cpu >= crate::gdt::MAX_CPUS {
-        return;
-    }
-    let cur = current_kstack_phys();
-    let old = KSTACK_GRAVEYARD[cpu].load(Ordering::Acquire);
-    if old != 0
-        && old != cur
-        && KSTACK_GRAVEYARD[cpu]
-            .compare_exchange(old, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    let now = crate::time::now_ns();
+    let mut expired = [0u64; 32];
+    let mut ne = 0usize;
     {
-        crate::pmm::kstack_unmark(old, KSTACK_FRAMES);
-        crate::pmm::free_frames(old, KSTACK_FRAMES);
+        let mut g = KSTACK_GRAVE.lock();
+        let mut i = 0;
+        while i < g.n && ne < expired.len() {
+            if g.ent[i].1 <= now {
+                expired[ne] = g.ent[i].0;
+                ne += 1;
+                g.n -= 1;
+                g.ent[i] = g.ent[g.n];
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // free_frames 需要 PMM 锁，绝不能在上面的锁内做。
+    let cur = current_kstack_phys();
+    for p in expired.iter().take(ne) {
+        if *p == cur {
+            // 本核仍在这块栈上（长 syscall）：放回队列等下一轮。
+            let mut g = KSTACK_GRAVE.lock();
+            if g.n < g.ent.len() {
+                let n = g.n;
+                g.ent[n] = (*p, now.saturating_add(KSTACK_GRAVE_GRACE_NS));
+                g.n = n + 1;
+            }
+            continue;
+        }
+        if !crate::pmm::kstack_frame_marked_in(*p) {
+            continue; // 已被释放/从未是栈：绝不再归还（双 free 会踩活栈）
+        }
+        crate::pmm::kstack_unmark(*p, KSTACK_FRAMES);
+        crate::pmm::free_frames(*p, KSTACK_FRAMES);
     }
 }
 

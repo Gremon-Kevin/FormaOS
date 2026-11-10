@@ -6,7 +6,11 @@ SECTIONS {
     . = 0;
 
     .text ALIGN(4096) : {
+        /* 代码段边界：崩溃回溯只保留落在这里面的 qword，避免把
+           .rodata/.data 里的数据指针当成返回地址（诊断用，不改变布局）。 */
+        __text_start = .;
         *(.text .text.*)
+        __text_end = .;
     }
 
     .rodata ALIGN(4096) : {

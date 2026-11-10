@@ -518,6 +518,12 @@ class Vm {
       '-m', this.mem,
       '-smp', String(this.smp),
       '-display', process.env.FORMA_QEMU_DISPLAY || 'none',
+      // xHCI 追踪：`FORMA_QEMU_TRACE=1` 时把 usb_xhci_* 事件写成文件，
+      // 用于回答"问题在 guest 还是 QEMU 侧"：TRB 被抓取了吗、端点被 kick
+      // 了吗、设备是 NAK 还是根本不投包。
+      ...(process.env.FORMA_QEMU_TRACE
+        ? ['-trace', 'enable=usb_xhci_*', '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE || 'boot/test/_xhci_trace.log')]
+        : []),
       '-no-reboot', '-no-shutdown',
       // 串口走 TCP socket(不用 file):file 后端有 ~4KB 缓冲,日志量少时
       // 小写入(登录提示/命令提示符)会滞留几十秒,登录/提示符判定假超时。

@@ -27,7 +27,7 @@ function load() {
         const st = fs.statSync(ELF);
         if (fs.existsSync(CACHE)) {
             const c = JSON.parse(fs.readFileSync(CACHE, 'utf8'));
-            if (c.mtime === st.mtimeMs && c.nm === nmPath()) {
+            if (c.mtime === st.mtimeMs && c.nm === nmPath() && c.v === 2) {
                 syms = c.syms;
                 return syms;
             }
@@ -39,15 +39,35 @@ function load() {
         for (const line of out.split(/\r?\n/)) {
             const m = line.match(/^([0-9a-fA-F]{8,16})\s+([A-Za-z])\s+(.+)$/);
             if (!m) continue;
-            list.push([parseInt(m[1], 16), m[3].trim()]);
+            list.push([parseInt(m[1], 16), m[3].trim(), m[2]]);
         }
         list.sort((a, b) => a[0] - b[0]);
         syms = list;
-        fs.writeFileSync(CACHE, JSON.stringify({ mtime: st.mtimeMs, nm: nmPath(), syms: list }));
+        fs.writeFileSync(CACHE, JSON.stringify({ mtime: st.mtimeMs, nm: nmPath(), v: 2, syms: list }));
     } catch {
         syms = [];
     }
     return syms;
+}
+
+/// 链接地址 → `name+0xoff`；找不到返回 null。
+function resolveCode(link) {
+    const s = load();
+    let lo = 0, hi = s.length - 1, best = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (s[mid][0] <= link) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    // 往回找最近的一个 **函数** 符号（t/T = .text）。数据符号（d/b/r）不参与。
+    let i = best;
+    while (i >= 0 && s[i][2] !== 't' && s[i][2] !== 'T') i--;
+    if (i < 0) return null;
+    // 若函数与目标之间还夹着别的符号，说明 link 不在这个函数体内 —— 保守返回
+    // 最后一个函数名，但标注 (?) 让统计不把它当成确定的调用点。
+    const [addr, name] = s[i];
+    const off = link - addr;
+    const inBody = i === best;
+    return off === 0 ? name : `${name}+0x${off.toString(16)}${inBody ? '' : '(?)'}`;
 }
 
 /// 链接地址 → `name+0xoff`；找不到返回 null。
@@ -76,4 +96,4 @@ function resolveRuntime(rt, base) {
     return resolve(rt - base);
 }
 
-module.exports = { resolve, resolveRuntime, loadBase, load };
+module.exports = { resolve, resolveCode, resolveRuntime, loadBase, load };

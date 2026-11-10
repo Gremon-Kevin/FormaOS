@@ -318,7 +318,31 @@ struct XhciController {
     /// 退避，避免"失败→下一轮 500ms 又来→再 1.5s 超时"的抖动风暴。
     port_backoff_ns: [u64; 64],
     device_count: usize,
+    /// 命令完成事件的统一收割点（`evt_pump_one` 写，`cmd_wait_dl` 读）。
+    /// 任何等待循环都必须经由 pump 推进事件环，否则队头一旦不是自己
+    /// 关心的类型就会空转到超时、环还会继续积压（见 evt_pump_one）。
+    cmd_seq: u64,
+    cmd_cc: u32,
+    cmd_slot: usize,
+    /// 最近一条命令完成事件携带的 TRB 物理地址（等待方按它配对）。
+    cmd_done_trb: u64,
+    /// 传输完成事件的环形日志：pump 对**所有** TRANSFER 事件登记，
+    /// EP0 / bulk 的等待方按 (slot, epid) 匹配取走。
+    tf_total: u64,
+    tf_log: [TfDone; TF_LOG],
 }
+
+/// 一条传输完成记录（供等待方匹配，不含 HID 自服务路径）。
+#[derive(Clone, Copy)]
+struct TfDone {
+    slot: u32,
+    ep: u32,
+    cc: u32,
+    rem: u32,
+}
+
+/// 传输完成日志容量。等待方每消费一个事件就检查一次，8 条足够。
+const TF_LOG: usize = 8;
 
 unsafe impl Send for XhciController {}
 
@@ -354,7 +378,8 @@ unsafe fn write64(base: *mut u8, offset: usize, value: u64) {
 // -----------------------------------------------------------------------
 
 /// 写 TRB 到命令环 enqueue 指针,推进(跨 Link TRB 回绕),响门铃。
-unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<(), ()> {
+/// 返回该命令 TRB 的物理地址（完成事件用它配对）。
+unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<u64, ()> {
     // 帧按 `Below 4G` 分配，而恒等映射只覆盖低 1 GiB——QEMU 256M 下恰好
     // 总在范围内，真机大内存就会直接 #PF。环一律经 phys_win 访问。
     let base = vmm::phys_win(c.cmd_ring) as *mut Trb;
@@ -398,7 +423,12 @@ unsafe fn cmd_submit(c: &mut XhciController, trb: Trb) -> Result<(), ()> {
     // 必须是 0 —— 写入生产者索引会被 HC(QEMU)忽略,命令永不执行。
     let db = doorbell_base(c);
     write32(db, 0, 0);
-    Ok(())
+    // 返回这条命令 TRB 的**物理地址**：完成事件里带的就是它，等待方据此
+    // 与自己的命令配对。旧实现只看"有没有 CMD_COMPLETE"，超时重试后迟到
+    // 的完成事件会被当成下一条命令的结果 → 拿到错误的 slot/cc，后续
+    // DCBAA/设备上下文操作全落在错误的槽位上（QEMU 按 DCBAA[slot] 做 1 KiB
+    // DMA，写进任意物理页 = 随机踩坏内核内存）。
+    Ok(c.cmd_ring + (idx as u64) * TRB_SIZE as u64)
 }
 
 #[inline]
@@ -464,51 +494,84 @@ unsafe fn evt_consume(c: &mut XhciController) {
     write64(runtime_base(c).add(0x20), 0x18, erdp);
 }
 
+/// 弹出并分发事件环头部的一个事件；环空返回 false。
+///
+/// **所有事件类型都在这里消费并推进 ERDP**。早期各等待循环只认自己
+/// 关心的那一类（`cmd_wait` 只认 CMD_COMPLETE、控制传输只认 TRANSFER），
+/// 于是队头一旦是 Port Status Change 或另一类完成事件，等待方就一直
+/// 空转到超时；同时事件环继续累积，满 256 条后 QEMU 置 HSE/HCE，
+/// 之后**所有**事件（含键鼠报表）不再投递 —— 现场正是
+/// "登录提示符在、键盘永远没反应"（`usbsts=0x8001040`、`beat rep=0`）。
+unsafe fn evt_pump_one(c: &mut XhciController) -> bool {
+    let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
+    let evt = Trb([
+        read32(evt_ptr.cast::<u8>(), 0),
+        read32(evt_ptr.cast::<u8>(), 4),
+        read32(evt_ptr.cast::<u8>(), 8),
+        read32(evt_ptr.cast::<u8>(), 12),
+    ]);
+    if evt.cycle() != c.evt_cycle {
+        return false; // 无更多事件
+    }
+    match evt.trb_type() {
+        TRB_EVT_CMD_COMPLETE => {
+            c.cmd_seq = c.cmd_seq.wrapping_add(1);
+            c.cmd_cc = evt.0[2] >> 24;
+            c.cmd_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
+            c.cmd_done_trb = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
+        }
+        TRB_EVT_TRANSFER => {
+            let cc = evt.0[2] >> 24;
+            let epid = ((evt.0[3] >> 16) & 0x1F) as usize;
+            let eslot = ((evt.0[3] >> 24) & 0xFF) as usize;
+            let remaining = evt.0[2] & 0xFFFFFF;
+            let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
+            let i = (c.tf_total % TF_LOG as u64) as usize;
+            c.tf_log[i] = TfDone {
+                slot: eslot as u32,
+                ep: epid as u32,
+                cc,
+                rem: remaining,
+            };
+            c.tf_total = c.tf_total.wrapping_add(1);
+            // HID 中断 IN 报表:分发 + 重新装载(自服务)
+            hid_transfer_event(c, eslot, epid, cc, remaining, done);
+            // MSC bulk 传输完成:唤醒阻塞在 ep_wait 的命令线程
+            msc_transfer_event(eslot, epid, cc, remaining);
+        }
+        // Port Status Change 等:端口由 tick 轮询覆盖，这里仅应答。
+        _ => {}
+    }
+    evt_consume(c);
+    true
+}
+
+/// 从 `seen` 起查找 (slot,ep) 的传输完成；找到返回 (cc, remaining)。
+/// 无论是否命中都把 `seen` 推进到当前总数（事件不会被重复匹配）。
+unsafe fn scan_tf(
+    c: &XhciController,
+    seen: &mut u64,
+    slot: usize,
+    ep: usize,
+) -> Option<(u32, u32)> {
+    let total = c.tf_total;
+    while *seen < total {
+        let e = c.tf_log[(*seen % TF_LOG as u64) as usize];
+        *seen += 1;
+        if e.slot as usize == slot && e.ep as usize == ep {
+            *seen = total;
+            return Some((e.cc, e.rem));
+        }
+    }
+    None
+}
+
 /// 事件环 drain:处理全部待处理事件,ERDP 回写见 evt_consume。
-/// 返回处理的事件数。Transfer Event 的数据由各等待者经 request 表匹配。
+/// 返回处理的事件数。
 unsafe fn drain_events(c: &mut XhciController) -> usize {
     let mut count = 0usize;
-    loop {
-        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
-        let evt = Trb([
-            read32(evt_ptr.cast::<u8>(), 0),
-            read32(evt_ptr.cast::<u8>(), 4),
-            read32(evt_ptr.cast::<u8>(), 8),
-            read32(evt_ptr.cast::<u8>(), 12),
-        ]);
-        if evt.cycle() != c.evt_cycle {
-            break; // 无更多事件
-        }
+    while count < 256 && evt_pump_one(c) {
         count += 1;
-        match evt.trb_type() {
-            TRB_EVT_CMD_COMPLETE => {
-                let slot = (evt.0[2] >> 24) & 0xFF;
-                let cc = evt.0[2] >> 24; // 注:CC 在 dword2 高 8 位
-                let _ = (slot, cc);
-                // 槽位状态机在 wait_cmd 的匹配逻辑里推进;这里仅应答
-            }
-            TRB_EVT_TRANSFER => {
-                // HID 中断 IN 报表:分发 + 重新装载(EP0 事件由
-                // control_transfer 的等待循环自取,不会到这里排队)
-                let cc = evt.0[2] >> 24;
-                let epid = ((evt.0[3] >> 16) & 0x1F) as usize;
-                let eslot = ((evt.0[3] >> 24) & 0xFF) as usize;
-                let remaining = evt.0[2] & 0xFFFFFF;
-                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
-                hid_transfer_event(c, eslot, epid, cc, remaining, done);
-                // MSC bulk 传输完成:唤醒阻塞在 ep_wait 的命令线程
-                msc_transfer_event(eslot, epid, cc, remaining);
-            }
-            TRB_EVT_PORT_STATUS => {
-                // 端口事件由端口扫描轮询覆盖;仅应答
-            }
-            _ => {}
-        }
-        // 推进 + ERDP 前瞻回写(假满修复,见 evt_consume)
-        evt_consume(c);
-        if count >= 256 {
-            break;
-        }
     }
     count
 }
@@ -526,30 +589,28 @@ unsafe fn cmd_wait_dl(
     trb: Trb,
     timeout_ns: u64,
 ) -> Result<usize, ()> {
-    cmd_submit(c, trb)?;
+    let mut seen_seq = c.cmd_seq;
+    let cmd_trb = cmd_submit(c, trb)? & !0xF;
     let deadline = ksupport::time::now_ns() + timeout_ns;
     while ksupport::time::now_ns() < deadline {
-        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
-        let evt = Trb([
-            read32(evt_ptr.cast::<u8>(), 0),
-            read32(evt_ptr.cast::<u8>(), 4),
-            read32(evt_ptr.cast::<u8>(), 8),
-            read32(evt_ptr.cast::<u8>(), 12),
-        ]);
-        if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_CMD_COMPLETE {
-            // 消费该事件 + ERDP 回写——cmd_wait 此前消费后从不回写,
-            // dp 长期落后 cursor,QEMU 满环判定命中窗口被拉大
-            evt_consume(c);
-            let slot = ((evt.0[3] >> 24) & 0xFF) as usize;
-            let cc = evt.0[2] >> 24;
-            if cc != CC_SUCCESS {
-                // 取证:完成码 + 槽位 + 命令环 dequeue
-                ksupport::idt::serial_hex_line("[XHCI] cmd cc=", cc as u64);
-                ksupport::idt::serial_hex_line("[XHCI] cmd slot=", slot as u64);
-                ksupport::idt::serial_hex_line("[XHCI] cmd deq=", evt.0[0] as u64);
-                return Err(());
+        // 统一 pump：任何事件类型都消费，队头不会卡住（见 evt_pump_one）。
+        drain_events(c);
+        if c.cmd_seq != seen_seq {
+            seen_seq = c.cmd_seq;
+            // **必须按 TRB 地址配对**：超时重试后，上一条命令的迟到完成
+            // 事件同样会推进 seq；只看"有新完成"会把别人的结果当成自己的，
+            // 从而拿错 slot/cc（后续按错槽位做 DMA 会踩坏任意内核内存）。
+            if c.cmd_done_trb & !0xF == cmd_trb {
+                let slot = c.cmd_slot;
+                let cc = c.cmd_cc;
+                if cc != CC_SUCCESS {
+                    // 取证:完成码 + 槽位
+                    ksupport::idt::serial_hex_line("[XHCI] cmd cc=", cc as u64);
+                    ksupport::idt::serial_hex_line("[XHCI] cmd slot=", slot as u64);
+                    return Err(());
+                }
+                return Ok(slot);
             }
-            return Ok(slot);
         }
         core::hint::spin_loop();
     }
@@ -571,11 +632,11 @@ unsafe fn control_transfer_once(
     data: *mut u8,
     data_len: usize,
     dir_in: bool,
-) -> Result<usize, ()> {
+) -> Result<usize, u32> {
     // 端点 0 环:复用命令环之后的专用页?骨架阶段:每槽一个 EP0 环,
     // 存放于 DCBAA[0] 之外的自管表(简化:固定复用 input_ctx 页之后)。
     // 这里用独立分配的 EP0 环页(登记在 SLOT_EP0 表)。
-    let ep0_ring = ep_ring_for(c, slot, 1)?;
+    let ep0_ring = ep_ring_for(c, slot, 1).map_err(|_| u32::MAX)?;
     let mut idx = ep_tail_cycle(slot, 1).0;
     let mut cycle = ep_tail_cycle(slot, 1).1;
     let base = vmm::phys_win(ep0_ring) as *mut Trb;
@@ -624,7 +685,7 @@ unsafe fn control_transfer_once(
         // DMA 地址必须经 dma_phys 换算:内核线程栈自 phys_win 别名化后
         // 是高端 VA(0xffff8000...),裸 VA 当 DMA 地址 = 18TB 垃圾物理,
         // 设备把数据 DMA 到虚无 → 描述符全零(VID/PID=0 根因)。
-        let Some(dma) = dma_phys(data as u64) else { return Err(()) };
+        let Some(dma) = dma_phys(data as u64) else { return Err(u32::MAX) };
         let mut data_trb = Trb::zero();
         data_trb.0[0] = dma as u32;
         data_trb.0[1] = (dma >> 32) as u32;
@@ -652,41 +713,44 @@ unsafe fn control_transfer_once(
     // 可忽略）。TSC 未校准时 now_ns 回退 PIT ticks（内核期 IF=0 → 恒 0）
     // → 死线不可达 → 迭代上限兜底，双重判停先到者生效。
     let deadline = ksupport::time::now_ns().saturating_add(500_000_000);
-    for i in 0..20_000_000u32 {
+    let mut seen = c.tf_total;
+    let mut i = 0u32;
+    loop {
+        // 统一 pump：**所有**事件类型都要消费（见 evt_pump_one）。旧实现
+        // 只吃 TRANSFER 事件，队头是 Port Status Change 时整个循环空转到
+        // 超时，事件环随后积满 → HSE/HCE → 输入链整次启动静默。
+        while evt_pump_one(c) {}
+        if let Some((cc, bytes)) = scan_tf(c, &mut seen, slot, 1) {
+            if cc != CC_SUCCESS {
+                // cc=6 = STALL：设备按协议**明确拒绝**这个请求（例如
+                // usb-tablet 不支持 boot 协议的 SET_PROTOCOL）。这不是
+                // 暂时性错误，重试同一个请求只会再 STALL —— 早先的实现
+                // 还每轮做 Reset Endpoint + Set TR Dequeue，既污染命令环
+                // 又把启动拖长 1.5s。交由调用方决定是否忽略。
+                ksupport::idt::serial_hex_line("[XHCI] xfer cc=", cc as u64);
+                ksupport::idt::serial_hex_line(
+                    "[XHCI] setup0=",
+                    u32::from_ne_bytes([setup[0], setup[1], setup[2], setup[3]]) as u64,
+                );
+                ksupport::idt::serial_hex_line(
+                    "[XHCI] setup1=",
+                    u32::from_ne_bytes([setup[4], setup[5], setup[6], setup[7]]) as u64,
+                );
+                return Err(cc);
+            }
+            return Ok(if dir_in { data_len - bytes as usize } else { data_len });
+        }
+        i = i.wrapping_add(1);
         if (i & 0xFFFF) == 0 && ksupport::time::now_ns() >= deadline {
             break;
         }
-        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
-        let evt = Trb([
-            read32(evt_ptr.cast::<u8>(), 0),
-            read32(evt_ptr.cast::<u8>(), 4),
-            read32(evt_ptr.cast::<u8>(), 8),
-            read32(evt_ptr.cast::<u8>(), 12),
-        ]);
-        if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_TRANSFER {
-            let cc = evt.0[2] >> 24;
-            let bytes = evt.0[2] & 0xFFFFFF;
-            let ev_epid = ((evt.0[3] >> 16) & 0x1F) as usize;
-            let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
-            // 消费 + ERDP 前瞻回写(见 evt_consume)
-            evt_consume(c);
-            // 非本槽 EP0 的报表事件(如 HID 中断 IN)转交分发,继续等
-            if ev_slot != slot || ev_epid != 1 {
-                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
-                hid_transfer_event(c, ev_slot, ev_epid, cc, bytes, done);
-                continue;
-            }
-            if cc != CC_SUCCESS {
-                ksupport::idt::serial_hex_line("[XHCI] xfer cc=", cc as u64);
-                return Err(());
-            }
-            ep_set_pos(slot, 1, idx, cycle);
-            return Ok(if dir_in { data_len - bytes as usize } else { data_len });
+        if i >= 20_000_000 {
+            break;
         }
         core::hint::spin_loop();
     }
     ksupport::idt::serial_line("[XHCI] xfer timeout");
-    Err(())
+    Err(u32::MAX)
 }
 
 /// EP0 出错后的恢复：Reset Endpoint + Set TR Dequeue Pointer。
@@ -719,7 +783,12 @@ unsafe fn ep0_recover(c: &mut XhciController, slot: usize) {
     }
 }
 
-/// 控制传输：失败时复位端点并重试（最多 3 次）。
+/// 控制传输：仅对**超时/事务错误**复位端点并重试（最多 3 次）。
+///
+/// STALL（cc=6）是设备对请求的**协议性拒绝**（例如 usb-tablet 不支持 boot
+/// 协议的 SET_PROTOCOL）：重试同一个请求一定再 STALL，而每轮
+/// Reset Endpoint + Set TR Dequeue 既烧掉命令环条目，也把启动拖长 1.5 s。
+/// 这类错误直接返回，由调用方决定是否忽略。
 unsafe fn control_transfer(
     c: &mut XhciController,
     slot: usize,
@@ -732,7 +801,10 @@ unsafe fn control_transfer(
     loop {
         match control_transfer_once(c, slot, setup, data, data_len, dir_in) {
             Ok(n) => return Ok(n),
-            Err(()) => {
+            Err(cc) => {
+                if cc == 6 {
+                    return Err(()); // STALL：不重试
+                }
                 attempt += 1;
                 ksupport::idt::serial_hex_line("[XHCI] ep0 retry slot=", slot as u64);
                 ksupport::idt::serial_hex_line("[XHCI] ep0 retry attempt=", attempt as u64);
@@ -1184,7 +1256,7 @@ static mut HID_DIAG_N: u32 = 0;
 
 /// HID 现场 dump 开关（默认关闭，编译期消除）。排查"输入永久停"时置 true：
 /// 空闲 3s 后打事件环游标/cycle、游标处 TRB、各 HID 端点环 tail/cycle/TRB。
-const HID_DIAG: bool = false;
+const HID_DIAG: bool = true;
 
 /// 复活被退避的中断 IN 端点。
 ///
@@ -1434,34 +1506,19 @@ unsafe fn ep_xfer_spin(
     ep_submit(c, slot, epid, buf, len, dir_in)?;
     // 墙钟超时 10s(BOT 大命令/慢 U 盘在 TCG 下需放宽;原生毫秒级)。
     let deadline = ksupport::time::now_ns() + 10_000_000_000u64;
-    while ksupport::time::now_ns() < deadline {
-        let evt_ptr = (vmm::phys_win(c.evt_ring) as *mut Trb).add(c.evt_dequeue);
-        let evt = Trb([
-            read32(evt_ptr.cast::<u8>(), 0),
-            read32(evt_ptr.cast::<u8>(), 4),
-            read32(evt_ptr.cast::<u8>(), 8),
-            read32(evt_ptr.cast::<u8>(), 12),
-        ]);
-        if evt.cycle() == c.evt_cycle && evt.trb_type() == TRB_EVT_TRANSFER {
-            let cc = evt.0[2] >> 24;
-            let remaining = evt.0[2] & 0xFFFFFF;
-            let ev_epid = ((evt.0[3] >> 16) & 0x1F) as usize;
-            let ev_slot = ((evt.0[3] >> 24) & 0xFF) as usize;
-            // 消费 + ERDP 前瞻回写(见 evt_consume)
-            evt_consume(c);
-            if ev_slot != slot || ev_epid != epid {
-                let done = evt.0[0] as u64 | ((evt.0[1] as u64) << 32);
-                hid_transfer_event(c, ev_slot, ev_epid, cc, remaining, done);
-                // 枚举自旋消费掉的别盘事件也要唤醒阻塞的 MSC 等待者,
-                // 否则该完成事件被白白吃掉,等待者只能等 10s 超时
-                msc_transfer_event(ev_slot, ev_epid, cc, remaining);
-                continue;
-            }
+    let mut seen = c.tf_total;
+    loop {
+        // 统一 pump：任何事件类型都消费（见 evt_pump_one）。
+        while evt_pump_one(c) {}
+        if let Some((cc, remaining)) = scan_tf(c, &mut seen, slot, epid) {
             if cc == CC_SUCCESS || cc == 13 {
                 return Ok(len - remaining as usize);
             }
             ksupport::idt::serial_hex_line("[XHCI] msc xfer cc=", cc as u64);
             return Err(());
+        }
+        if ksupport::time::now_ns() >= deadline {
+            break;
         }
         core::hint::spin_loop();
     }
@@ -2086,13 +2143,26 @@ pub fn init() -> Result<(), ()> {
         for addr in [dcbaa, cmd_ring, evt_ring, erst, input_ctx] {
             core::ptr::write_bytes(vmm::phys_win(addr), 0, PAGE);
         }
+        // 取证：xHCI 的 DMA 页物理地址。若其中任何一页落进某个内核栈区间
+        // （kstack 是 1 MiB 连续帧），设备写 1 KiB 设备上下文就会直接踩坏
+        // 栈上的返回地址 —— 现场坏帧里出现"高端 dword 被写成小整数"正是
+        // 32 位设备上下文写入的指纹。
+        ksupport::idt::serial_hex_line("[XHCI] pg dcbaa=", dcbaa);
+        ksupport::idt::serial_hex_line("[XHCI] pg cmd=", cmd_ring);
+        ksupport::idt::serial_hex_line("[XHCI] pg evt=", evt_ring);
+        ksupport::idt::serial_hex_line("[XHCI] pg erst=", erst);
+        ksupport::idt::serial_hex_line("[XHCI] pg inctx=", input_ctx);
 
         // 命令环 Link TRB(指向环首,type 6,cycle=1)
         let link = (vmm::phys_win(cmd_ring) as *mut Trb).add(RING_TRBS - 1);
         let mut link_trb = Trb::zero();
         link_trb.0[0] = cmd_ring as u32;
         link_trb.0[1] = (cmd_ring >> 32) as u32;
-        link_trb.0[3] = (TRB_TYPE_LINK << 10) | 1;
+        // TC(bit1) 必须置位：控制器走到 Link 时才**翻转 cycle 并回卷**。
+        // 旧实现漏了 TC（0x1801）—— 环走到尾后控制器不再翻转，我们用翻转
+        // 后的新 cycle 写回环首，两边期待值不一致，命令环从此停摆/按陈旧
+        // TRB 执行（QEMU 侧执行到 slot 20..29 的旧 Disable Slot 就是实证）。
+        link_trb.0[3] = (TRB_TYPE_LINK << 10) | (1 << 1) | 1;
         write_trb(link, &link_trb);
 
         // 事件环 ERST(1 段:基址+大小)
@@ -2168,6 +2238,12 @@ pub fn init() -> Result<(), ()> {
             slot_port: [0; 64],
             port_backoff_ns: [0; 64],
             device_count: 0,
+            cmd_seq: 0,
+            cmd_cc: CC_SUCCESS,
+            cmd_slot: 0,
+            cmd_done_trb: 0,
+            tf_total: 0,
+            tf_log: [TfDone { slot: 0, ep: 0, cc: 0, rem: 0 }; TF_LOG],
         };
         *XHCI.lock() = Some(c);
         XHCI_READY.store(1, Ordering::Release);
@@ -2236,12 +2312,12 @@ pub fn recover_controller() -> bool {
             c.cmd_cycle = 1;
             c.evt_dequeue = 0;
             c.evt_cycle = 1;
-            // 4) 命令环 Link TRB（回到环首、cycle=1）
+            // 4) 命令环 Link TRB（回到环首、cycle=1、TC=1）
             let link = (vmm::phys_win(c.cmd_ring) as *mut Trb).add(RING_TRBS - 1);
             let mut lt = Trb::zero();
             lt.0[0] = c.cmd_ring as u32;
             lt.0[1] = (c.cmd_ring >> 32) as u32;
-            lt.0[3] = (TRB_TYPE_LINK << 10) | 1;
+            lt.0[3] = (TRB_TYPE_LINK << 10) | (1 << 1) | 1;
             write_trb(link, &lt);
             // 5) ERST
             let erst_ptr = vmm::phys_win(c.erst) as *mut u64;
@@ -2494,6 +2570,16 @@ pub fn reconcile_volumes() {
 
 /// 释放槽位(枚举失败路径/未来热拔):Enable Slot 的配对操作。
 unsafe fn disable_slot(c: &mut XhciController, slot: usize) {
+    if slot == 0 || slot >= 64 {
+        return;
+    }
+    // **只处理本驱动启用过的槽位**：错配/陈旧的完成事件会带来野 slot id
+    // （现场：QEMU 侧出现 slot 20..29 的 Disable Slot）。用野 id 发命令会
+    // 误关别的槽位，并把它 `dev_ctx` 的物理页还回 PMM —— 随后那页被当成
+    // 别人（内核栈/堆）的内存，QEMU 还会按 DCBAA[slot] 往里 DMA 1 KiB。
+    if c.slot_state[slot] == 0 {
+        return;
+    }
     let mut trb = Trb::zero();
     trb.set_type(TRB_TYPE_DISABLE_SLOT, 0);
     trb.0[3] |= ((slot as u32) & 0xFF) << 24; // Slot ID 在控制 dword[31:24]
@@ -2599,6 +2685,7 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
         };
         core::ptr::write_bytes(vmm::phys_win(ctx), 0, PAGE);
         c.dev_ctx[slot] = ctx;
+        ksupport::idt::serial_hex_line("[XHCI] pg devctx=", ctx);
     }
     let out = c.dev_ctx[slot];
     let dcbaa_p = vmm::phys_win(c.dcbaa) as *mut u8;
@@ -2722,6 +2809,8 @@ unsafe fn configure_hid(
     let buf = ksupport::pmm::alloc_kind(ksupport::pmm::FrameKindTag::Below, 1u64 << 32, 0).ok_or(())?;
     core::ptr::write_bytes(vmm::phys_win(buf), 0, PAGE);
     let ring = ep_ring_for(c, slot, epid)?;
+    ksupport::idt::serial_hex_line("[XHCI] pg hidbuf=", buf);
+    ksupport::idt::serial_hex_line("[XHCI] pg hidring=", ring);
     // 输入上下文:drop=0;add = A0(slot)|A(epid)(QEMU 校验 (add&3)==1)
     let csz: usize = if read32(c.base, RC_HCCPARAMS1) & (1 << 2) != 0 { 64 } else { 32 };
     let ic_u32 = csz / 4;
@@ -2746,6 +2835,12 @@ unsafe fn configure_hid(
     trb.0[1] = (ic >> 32) as u32;
     trb.0[3] = (TRB_TYPE_CONFIGURE_ENDPOINT << 10) | (((slot as u32) & 0xFF) << 24) | 1;
     cmd_wait(c, trb)?;
+    // 配置成功现场：哪个槽位/接口类/端点被使能。键盘若在这里缺席，登录就
+    // 一定拿不到输入（"有提示符、敲什么都没反应"）。
+    ksupport::idt::serial_hex_line("[XHCI] hid cfg slot=", slot as u64);
+    ksupport::idt::serial_hex_line("[XHCI] hid cfg kind=", kind as u64);
+    ksupport::idt::serial_hex_line("[XHCI] hid cfg epid=", epid as u64);
+    ksupport::idt::serial_hex_line("[XHCI] hid cfg mps=", mps as u64);
     // 注：不要试图从**输出设备上下文**读端点状态来区分"端点没使能"与
     // "使能了但不投报表"——实测（2026-11-02）QEMU 的 xHCI 只在 Address
     // Device 时填 Slot Context，Configure Endpoint 不写回 EP Context：

@@ -1265,6 +1265,19 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             let kstk = t.kernel_stack_top;
             if kstk != 0 {
                 gdt::set_kernel_stack(kstk);
+                // 用户态 trap 帧在本线程内核栈的**固定**位置（栈顶往下
+                // 一个 TrapFrame）。切线程时必须把 per-CPU 的
+                // `current_trapframe` 一起换掉：
+                //
+                // 旧实现只在 trap 入口写它，切到别的线程后仍指向"上一个
+                // 被中断的线程"的帧。被切走的线程在内核里恢复执行时（阻塞型
+                // syscall 重放）调用 `block_and_restart_syscall()`，会对**别人
+                // 的栈**做 `(*fr).rip -= 2` —— 直接改写别的线程栈上的返回地址，
+                // 随后 `ret` 弹出一个野地址（现场：RIP 落在镜像外几 GB，
+                // 值与纳秒时刻同量级，栈上成对出现相差 2 的地址）。
+                crate::syscall::set_current_trapframe(
+                    kstk - core::mem::size_of::<crate::idt::TrapFrame>() as u64,
+                );
             }
         }
         p.state = ProcState::Running;
@@ -2247,6 +2260,11 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
                 let kstk = t.kernel_stack_top;
                 if kstk != 0 {
                     gdt::set_kernel_stack(kstk);
+                    // 同 pick_next：per-CPU 的 current_trapframe 必须跟着
+                    // 线程走，否则阻塞型 syscall 重放会改写别的线程的栈。
+                    crate::syscall::set_current_trapframe(
+                        kstk - core::mem::size_of::<crate::idt::TrapFrame>() as u64,
+                    );
                 }
                 // 记录本核当前内核栈基址，供 trap 出口校验栈底哨兵
                 // （0005 §12.13.5）。

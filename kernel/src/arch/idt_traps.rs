@@ -326,6 +326,88 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
             }
         }
         serial_str("\r\n");
+        // 内核栈现场：栈基址/栈顶/已用量 + 栈底哨兵 + 返回地址扫描。
+        //
+        // 崩溃帧的 RSP 一定落在当前线程的内核栈上。把栈顶算出来就能判定
+        // "是栈溢出"还是"栈被原地写坏"；再从 RSP 往上扫到栈顶，把所有
+        // 落在内核镜像里的 qword 打出来 —— 一条不依赖 RBP 的调用链
+        // （用 boot/test/sym.js 符号化）。
+        let (mut sph, mut stop) = (0u64, 0u64);
+        crate::process::try_with_table(|procs| {
+            let pid = crate::sched::current_pid();
+            let tid = crate::sched::current_tid();
+            for p in procs.iter() {
+                if p.pid == pid {
+                    for t in p.threads.iter() {
+                        if t.tid == tid {
+                            sph = t.kernel_stack_phys;
+                            stop = t.kernel_stack_top;
+                        }
+                    }
+                }
+            }
+        });
+        serial_str("  kstack_phys=");
+        serial_hex(sph);
+        serial_str(" top=");
+        serial_hex(stop);
+        if stop > rsp {
+            serial_str(" used=");
+            serial_dec(stop - rsp);
+        }
+        serial_str("\r\n");
+        if sph != 0 {
+            let base = crate::vmm::phys_win(sph) as u64;
+            let g0 = core::ptr::read_volatile(base as *const u64);
+            let g1 = core::ptr::read_volatile((base + 8) as *const u64);
+            serial_str("  kstack_guard=");
+            serial_str(
+                if g0 == crate::pmm::KSTACK_GUARD_MAGIC
+                    && g1 == !crate::pmm::KSTACK_GUARD_MAGIC
+                {
+                    "ok"
+                } else {
+                    "BROKEN"
+                },
+            );
+            serial_str("\r\n");
+        }
+        {
+            let end = if stop > rsp && stop - rsp <= 0x4_0000 {
+                stop
+            } else {
+                rsp + 0x4000
+            };
+            // 代码段区间：只保留真正的返回地址（落在 .rodata/.data 的
+            // 数据指针一律丢弃 —— 它们会把调用链淹掉）。
+            extern "C" {
+                static __text_start: u8;
+                static __text_end: u8;
+            }
+            let (ts, te) = unsafe {
+                (
+                    &raw const __text_start as u64,
+                    &raw const __text_end as u64,
+                )
+            };
+            serial_str("  bt:");
+            let mut n = 0u32;
+            let mut a = rsp;
+            while a + 8 <= end && n < 64 {
+                let v = core::ptr::read_volatile(a as *const u64);
+                if v >= ts && v < te {
+                    if let Some(off) = crate::boot_info::kernel_image_offset(v) {
+                        serial_str(" ");
+                        serial_dec(a - rsp);
+                        serial_str(":");
+                        serial_hex(off);
+                        n += 1;
+                    }
+                }
+                a += 8;
+            }
+            serial_str("\r\n");
+        }
         serial_str("ms\r\n");
     }
 
@@ -497,6 +579,10 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
     // iretq 校验抓不到这种帧（0005 §12.19）。
     if !crate::idt::code_ptr_valid(f.rip, f.cs) {
         crate::idt::serial_hex_line("[FAULT] pf rip outside code=", f.rip);
+        // 故障帧地址 = CPU 压栈前的 RSP - 24（内核态异常只压 rip/cs/rflags）。
+        // fb+24 就是故障函数自己的返回地址 —— crash_dump 的 bt 用这个基准
+        // 才能把调用链对上（bt 的 delta 是相对它自己的 RSP）。
+        crate::idt::serial_hex_line("[FAULT] pf frame=", &f as *const _ as u64);
         crate::diag::emit(crate::diag::Domain::Irq, 0x0004, f.rip, f.cs, 0);
     }
 // 有 error code 的中断号清单。CPU 自动压入 (frame, error_code)。

@@ -314,11 +314,13 @@ pub(crate) fn set_replay_nr(nr: u32) {
 
 pub(crate) fn block_and_restart_syscall() -> i32 {
     let fr = current_trapframe();
-    let nr = if !fr.is_null() {
+    let nr = if !fr.is_null() && unsafe { (*fr).cs } == crate::gdt::USER_CODE_SEL as u64 {
+        // **只重写真正的 ring-3 帧**。current_trapframe 是 per-CPU 缓存，
+        // 即使调度器已把它换成当前线程的帧，内核态帧（cs=0x08）里的
+        // rip 也是内核返回地址——对它做 `rip -= 2` 就是把一个栈上的
+        // 返回地址改成野值（现场：ret 弹到镜像外几 GB 的纳秒量级地址）。
         unsafe {
             (*fr).rip = (*fr).rip.wrapping_sub(2);
-            
-            
             (*fr).rax as i32
         }
     } else {

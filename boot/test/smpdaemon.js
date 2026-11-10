@@ -142,8 +142,9 @@ function runStudyOnce(arm, kase) {
         console.log(`  [harness] QEMU 宿主进程退出 code=${qemuExit}（不是 guest 崩溃，先换 QEMU 版本）`);
     }
     const ev = xhciEvidence(both);
-    // 失败现场保留：删掉就没法继续修了。
-    const keep = !!(fm || em || stage !== 'shell');
+    // 失败现场保留：删掉就没法继续修了。FORMA_KEEP_ALL=1 连通过的也保留
+    // （对比"通过/失败"两次启动的差异时需要）。
+    const keep = !!(fm || em || stage !== 'shell' || process.env.FORMA_KEEP_ALL === '1');
     if (keep && fs.existsSync(logPath)) {
         try { fs.copyFileSync(logPath, path.join(__dirname, `_daemon_fail_${idx}.log`)); } catch {}
     }
