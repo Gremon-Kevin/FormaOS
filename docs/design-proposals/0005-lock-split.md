@@ -2795,6 +2795,24 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
 本段串口尾部，并在 `smpdaemon.js` 里透传到 daemon 输出，方便一眼区分
 "键没进 QEMU" / "进了但没投包" / "投了但 tty 没收到"。
 
+限频后 6 轮 **4/6**（32 s 进 shell），失败样本变成两种：
+
+1. `after-password 113s`（`rep=50`，键鼠完全正常）——串口现场：
+   ```
+   FormaOS login: Password: [usbdrv] first HID report
+   [sysmgr] login exited code=0 restart=yes      ← 密码过了却没起 shell
+   [sysmgr] started login pid=7
+   FormaOS login: Password: ... [usbdrv] beat rep=20
+   [sysmgr] login exited code=1 restart=yes
+   Login incorrect                                 ← 重试的输入与新提示符错位
+   [font] open failed
+   ```
+   即：**HID/tty 输入链路是通的（用户名+密码都进去了）**，卡在
+   `login` 认证后没 exec shell（exit 0），以及 harness 重试与 login 重启
+   交错导致的输入错位。
+2. `no-prompt 92s` + 一次野跳（#BP 停掉一个核）。
+
+
 
 
 
