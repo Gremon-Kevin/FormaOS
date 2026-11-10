@@ -65,8 +65,6 @@ fn sys_pty_query(buf: &mut [u8]) -> i32 {
 // ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
 
 static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
-/// init 时校验一次即可；kbd_char 每取一字节都重新读 cap 是多余的内存访问。
-static mut KBD_CAP: u32 = 0;
 
 fn kbdout_init() -> bool {
     unsafe {
@@ -90,7 +88,6 @@ fn kbdout_init() -> bool {
             return false;
         }
         KBD_PTR = va as *mut u8;
-        KBD_CAP = cap;
         true
     }
 }
@@ -129,8 +126,8 @@ fn kbd_char() -> Option<u8> {
         if head == tail {
             return None;
         }
-        let cap = KBD_CAP;
-        if cap == 0 || head >= cap || tail >= cap {
+        let cap = core::ptr::read_volatile((ptr as *const u32).add(2)) as u32;
+        if head >= cap || tail >= cap {
             return None;
         }
         let b = core::ptr::read_volatile(ptr.add(16 + (head & (cap - 1)) as usize));
@@ -186,14 +183,6 @@ fn map_signal_char(c: u8) -> Option<u32> {
     })
 }
 
-/// 阶段自报开关：默认关闭，`FORMA_TTY_TRACE=1` 时打开。
-///
-/// 之前每个 staged! 都无条件调两次 clock_gettime（系统调用），空闲时
-/// 每 10ms 至少 poll+sync 两处 = 每秒约 400 次计时系统调用。诊断信息
-/// 仍保留，只是默认不再为它付费。
-static TRACE_ON: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 /// 阶段自报：`let v = staged!(3, { ... });`
 ///
 /// 目的：控制台整块卡死时，串口里直接留下"卡在哪个 syscall"的字样。
@@ -201,20 +190,16 @@ static TRACE_ON: core::sync::atomic::AtomicBool =
 /// 藏起来或给出误导性结果"，只有被测进程自己报才可靠。
 macro_rules! staged {
     ($id:expr, $body:expr) => {{
-        if !TRACE_ON.load(core::sync::atomic::Ordering::Relaxed) {
-            $body
-        } else {
-            let __t0 = now_ms();
-            let __r = $body;
-            let __dt = now_ms().saturating_sub(__t0);
-            if __dt > 1500 {
-                let msg = format!("[tty] STALL phase={} ms={}\n", $id, __dt);
-                let _ = unsafe {
-                    libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
-                };
-            }
-            __r
+        let __t0 = now_ms();
+        let __r = $body;
+        let __dt = now_ms().saturating_sub(__t0);
+        if __dt > 1500 {
+            let msg = format!("[tty] STALL phase={} ms={}\n", $id, __dt);
+            let _ = unsafe {
+                libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
+            };
         }
+        __r
     }};
 }
 
@@ -232,44 +217,19 @@ fn exit(code: i64) -> ! {
 /// boot log 同时继续捕获全量输出。
 fn out_serial_gpu(data: &[u8]) {
     unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
-    // 串口镜像必须写满：内核 console 写可能短写/返回 EAGAIN，只写一次会
-    // 静默丢掉一段输出（实测 ps 表头/前几行消失，表现为"idle/init 不见了"）。
-    let mut off = 0usize;
-    let mut waits = 0u32;
-    while off < data.len() {
-        let n = unsafe {
-            libc::write(
-                1,
-                data[off..].as_ptr() as *const libc::c_void,
-                data.len() - off,
-            )
-        };
-        if n > 0 {
-            off += n as usize;
-            waits = 0;
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
-        let e = unsafe { *libc::__errno_location() };
-        if e == libc::EINTR {
-            continue;
-        }
-        if (e == libc::EAGAIN || e == libc::EIO) && waits < 500 {
-            waits += 1;
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: 1_000_000 };
-            unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
-            continue;
-        }
-        // 取证：fd1（串口镜像 / harness 的权威文本通道）写失败时必须留痕。
+    let n = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
+    // 取证：fd1（串口镜像 / harness 的权威文本通道）写失败时必须留痕。
+    // 现场形态是"屏幕（framebuffer 渲染）正常、串口整块静音"——如果这里
+    // 打印出来，就证明是 write(1) 失败（fd 被换掉/失效），而不是渲染问题。
+    // 诊断通过 console_write 走**屏幕**，因为串口此时已经不可用。
+    if n < 0 {
         use core::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 3 {
+            let e = unsafe { *libc::__errno_location() };
             let msg = format!("[tty] fd1 write failed n={} errno={}\n", n, e);
             unsafe { libsystem::api::console_write(msg.as_ptr(), msg.len()) };
         }
-        break;
     }
 }
 
@@ -295,6 +255,23 @@ fn out_transform_and_write(data: &[u8]) {
     }
     if o > 0 {
         out_serial_gpu(&out[..o]);
+    }
+}
+
+fn echo_write(op: libtty::EchoOp) {
+    match op {
+        libtty::EchoOp::Char(c) => {
+            let b = [c];
+            out_serial_gpu(&b);
+        }
+        libtty::EchoOp::Backspace => {
+            let b = *b"\x08 \x08";
+            out_serial_gpu(&b);
+        }
+        libtty::EchoOp::Newline => {
+            let b = *b"\r\n";
+            out_serial_gpu(&b);
+        }
     }
 }
 
@@ -390,100 +367,13 @@ impl PendingInput {
     }
 }
 
-// ===== 统一按键处理（stdin 与 kbdout 共用） =====
-//
-// 此前两条输入路径各自复制了一份 Line/Signal/RawByte 处理，改一边很容易
-// 漏另一边。这里收敛成唯一入口；回显先写进 ebuf，由调用方在批末一次上屏。
-
-fn push_echo(ebuf: &mut [u8], elen: &mut usize, op: libtty::EchoOp) {
-    // 最长回显是退格的 "\x08 \x08"（3 字节）。
-    if ebuf.len() - *elen < 3 {
-        out_serial_gpu(&ebuf[..*elen]);
-        *elen = 0;
-    }
-    *elen += echo_bytes(op, &mut ebuf[*elen..]);
-}
-
-fn flush_echo(ebuf: &[u8], elen: usize) {
-    if elen > 0 {
-        out_serial_gpu(&ebuf[..elen]);
-    }
-}
-
-/// 信号字符 → 前台进程组。tty 只负责回显 ^X 和投递信号。
-fn send_signal(mfd: u32, c: u8) {
-    let mut e = [0u8; 3];
-    e[0] = b'^';
-    e[1] = c ^ 0x40;
-    out_serial_gpu(&e[..2]);
-    out_serial_gpu(b"\r\n");
-    if let Some(sig) = map_signal_char(c) {
-        let mut pgid: i32 = 0;
-        let rc = unsafe {
-            libc::ioctl(
-                mfd as i32,
-                TIOCGPGRP as libc::c_ulong,
-                &mut pgid as *mut i32,
-            )
-        };
-        if rc >= 0 && pgid > 0 {
-            let _ = unsafe { libc::kill(-pgid, sig as i32) };
-        }
-    }
-}
-
-/// 处理一个输入字节。RawByte 也走 PendingInput，不再逐字节 write(master)
-/// （raw 模式下每个按键一次 write，且环满时会被静默丢弃）。
-fn process_key(
-    ch: u8,
-    mfd: u32,
-    st: &mut libtty::LineState,
-    pend: &mut PendingInput,
-    ebuf: &mut [u8],
-    elen: &mut usize,
-) {
-    match libtty::tty_line_edit(ch, st) {
-        libtty::LineEvent::Echo(op) => push_echo(ebuf, elen, op),
-        libtty::LineEvent::Line => {
-            // canonical 行结束:回显 CRLF + 交付整行(含 \n)
-            flush_echo(ebuf, *elen);
-            *elen = 0;
-            push_echo(ebuf, elen, libtty::EchoOp::Newline);
-            let mut line = [0u8; libtty::LINE_MAX + 1];
-            line[..st.len].copy_from_slice(&st.buf[..st.len]);
-            line[st.len] = b'\n';
-            pend.push(&line[..st.len + 1]);
-            pend.flush(mfd as i32);
-            st.clear();
-        }
-        libtty::LineEvent::Signal(c) => {
-            flush_echo(ebuf, *elen);
-            *elen = 0;
-            send_signal(mfd, c);
-        }
-        libtty::LineEvent::RawByte(b) => {
-            pend.push(&[b]);
-        }
-        libtty::LineEvent::Ignore => {}
-    }
-}
-
 fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
 
-    // 诊断计时默认关闭；需要时用 FORMA_TTY_TRACE=1 打开。
-    TRACE_ON.store(
-        std::env::var_os("FORMA_TTY_TRACE").is_some(),
-        core::sync::atomic::Ordering::Relaxed,
-    );
-
-    // 1. 短暂等待 kbdout（keybdmgr 可能晚于本服务就绪）。
-    //    这里只等 1s：控制台 pty 不该被键盘驱动拖着（否则 login 的
-    //    open(/dev/pts/0) 会空等 20s，串口 30s 静默看门狗直接判失败）。
-    //    kbd_char() 本身会按需重试 kbdout_init，晚到的键盘仍能接上。
+    // 1. 等待 kbdout（keybdmgr 可能晚于本服务就绪）
     let mut ready = false;
-    for _ in 0..50 {
+    for _ in 0..500 {
         if kbdout_init() {
             ready = true;
             break;
@@ -664,13 +554,42 @@ fn main() {
                 // EAGAIN（fd 已置 O_NONBLOCK）：本轮没数据，什么都不做。
                 // 绝不能把 EAGAIN 当成 EOF——那会把串口输入反复停用 500ms。
             } else {
-                let mut ebuf = [0u8; 512];
-                let mut elen = 0usize;
                 sync_line_state(mfd as u32, &mut st);
                 for &ch in &ibuf[..n as usize] {
-                    process_key(ch, mfd as u32, &mut st, &mut pend, &mut ebuf, &mut elen);
+                    match libtty::tty_line_edit(ch, &mut st) {
+                        libtty::LineEvent::Echo(op) => echo_write(op),
+                        libtty::LineEvent::Line => {
+                            echo_write(libtty::EchoOp::Newline);
+                            let mut line = [0u8; libtty::LINE_MAX + 1];
+                            line[..st.len].copy_from_slice(&st.buf[..st.len]);
+                            line[st.len] = b'\n';
+                            pend.push(&line[..st.len + 1]);
+                            pend.flush(mfd as i32);
+                            st.clear();
+                        }
+                        libtty::LineEvent::Signal(c) => {
+                            let mut e = [0u8; 3];
+                            e[0] = b'^';
+                            e[1] = c ^ 0x40;
+                            out_serial_gpu(&e[..2]);
+                            let b = *b"\r\n";
+                            out_serial_gpu(&b);
+                            let sig = map_signal_char(c);
+                            if let Some(sig) = sig {
+                                let mut pgid: i32 = 0;
+                                let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };
+                                if rc >= 0 && pgid > 0 {
+                                    let _ = unsafe { libc::kill(-(pgid as i32), sig as i32) };
+                                }
+                            }
+                        }
+                        libtty::LineEvent::RawByte(b) => {
+                            let bb = [b];
+                            let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                        }
+                        libtty::LineEvent::Ignore => {}
+                    }
                 }
-                flush_echo(&ebuf, elen);
             }
         }
 
@@ -678,28 +597,63 @@ fn main() {
         // 回显合并:此前每字符一次 out_serial_gpu = 一次 fb_blit 系统调用 +
         // 一次同步 virtio-gpu flush(TCG 下单字符几十毫秒,是"打字一顿一顿"
         // 的主要成分)。同一个唤醒周期里排队的字节合成一次上屏。
+        staged!(6, { sync_line_state(mfd as u32, &mut st) });
         let mut ebuf = [0u8; 512];
         let mut elen = 0usize;
-        let mut synced = false;
         while let Some(ch) = kbd_char() {
-            // 背压：待投递缓冲放不下一整行时停止消费，把字节留在 kbdout
-            // 环里，而不是"已经回显但投递时被丢掉"。下一轮 flush 排空后继续。
-            if pend.len + libtty::LINE_MAX + 1 > pend.buf.len() {
-                break;
-            }
-            // 设计约定是"每键处理前 TCGETS"，不是"每 10ms 一次"；没有
-            // 按键时不再白白做一次 ioctl。
-            if !synced {
-                staged!(6, { sync_line_state(mfd as u32, &mut st) });
-                synced = true;
-            }
             IN_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            process_key(ch, mfd as u32, &mut st, &mut pend, &mut ebuf, &mut elen);
+            if ebuf.len() - elen < 3 {
+                staged!(7, { out_serial_gpu(&ebuf[..elen]) });
+                elen = 0;
+            }
+            match libtty::tty_line_edit(ch, &mut st) {
+                libtty::LineEvent::Echo(op) => {
+                    elen += echo_bytes(op, &mut ebuf[elen..]);
+                }
+                libtty::LineEvent::Line => {
+                    // canonical 行结束:回显 CRLF + 交付整行(含 \n)
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
+                    echo_write(libtty::EchoOp::Newline);
+                    let mut line = [0u8; libtty::LINE_MAX + 1];
+                    line[..st.len].copy_from_slice(&st.buf[..st.len]);
+                    line[st.len] = b'\n';
+                    pend.push(&line[..st.len + 1]);
+                    pend.flush(mfd as i32);
+                    st.clear();
+                }
+                libtty::LineEvent::Signal(c) => {
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
+                    // 回显 ^X（ECHOCTL 语义的简化）
+                    let mut e = [0u8; 3];
+                    e[0] = b'^';
+                    e[1] = c ^ 0x40;
+                    out_serial_gpu(&e[..2]);
+                    let b = *b"\r\n";
+                    out_serial_gpu(&b);
+                    // 信号字符杀前台进程组（P2 ^C/^\；P3 加 ^Z→SIGTSTP 作业控制）
+                    let sig = map_signal_char(c);
+                    if let Some(sig) = sig {
+                        let mut pgid: i32 = 0;
+                        let rc = unsafe { libc::ioctl(mfd as i32, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32) };
+                        if rc >= 0 && pgid > 0 {
+                            // 组广播：内核 sys_kill 负 pid 语义
+                            let _ = unsafe { libc::kill(-(pgid as i32), sig as i32) };
+                        }
+                    }
+                }
+                libtty::LineEvent::RawByte(b) => {
+                    out_serial_gpu(&ebuf[..elen]);
+                    elen = 0;
+                    let bb = [b];
+                    let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                }
+                libtty::LineEvent::Ignore => {}
+            }
         }
-        flush_echo(&ebuf, elen);
-        // raw 模式的按键也走 pend；本批处理完立即 flush，避免等下一轮。
-        if pend.len != 0 {
-            staged!(52, { pend.flush(mfd as i32) });
+        if elen > 0 {
+            out_serial_gpu(&ebuf[..elen]);
         }
         // 无键盘输入：直接回循环顶，poll 负责定时睡眠。
     }

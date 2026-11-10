@@ -19,22 +19,6 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
-    // 服务后端(/proc /sys /dev)的 read 走 svc_wait，**可能 ERESTART 重放**：
-    // 重放会丢弃整个内核栈，提前 reserve 的偏移不会 unreserve；每次重放再
-    // reserve 一次，fd 偏移会暴涨到文件尾，下一次读直接 EOF。实测
-    // `cat /proc/process` / `ps` 只输出前 80 字节（RSP_DATA_MAX）就断。
-    // 服务后端改为"读完成功再推进偏移"，重放时偏移保持原值。
-    if snap.backend.is_service() {
-        let off = snap.offset;
-        let n = match snap.backend.read_at(name, off, buf) {
-            Ok(n) => n,
-            Err(e) => return Err(e),
-        };
-        if n > 0 {
-            let _ = fd::set_offset(fdno, off.saturating_add(n as u64));
-        }
-        return Ok(n);
-    }
     // 目录判定下沉到后端(2026-10-20):此前每笔 read 前都付一次
     // is_dir 全价路径查找(redoxfs 树走查事务,与读事务同价)——每笔
     // 读实际付 2 笔事务。后端各自自防:node_id 快路径非 0 必为普通

@@ -43,13 +43,11 @@ impl<T> SpinLock<T> {
     /// 一旦越界就把**当前 trap 的 int/rip 与 epi 阶段**打出来 —— 这比等到
     /// 事后崩溃干净得多，能直接指认"是在哪条路径上被写坏的"。
     #[inline]
-    #[track_caller]
     fn check_owner_sane(&self, me: u32) {
         let v = self.owner.load(Ordering::Relaxed);
         if v <= crate::gdt::MAX_CPUS as u32 + 1 {
             return;
         }
-        let loc = core::panic::Location::caller();
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) >= 8 {
             return;
@@ -57,44 +55,6 @@ impl<T> SpinLock<T> {
         crate::idt::serial_raw_hex_line("[OWNER] bad addr=", self as *const Self as u64);
         crate::idt::serial_raw_hex_line("[OWNER] bad val=", v as u64);
         crate::idt::serial_raw_hex_line("[OWNER] cpu=", me as u64);
-        crate::idt::serial_raw_hex_line("[OWNER] at_line=", loc.line() as u64);
-        crate::idt::serial_line(&alloc::format!("[OWNER] at_file={}", loc.file()));
-        // 帧归属：堆/栈/页表/静态，先钉死这块内存是谁的。
-        let addr = self as *const Self as u64;
-        if let Some(phys) = crate::vmm::win_to_phys(addr) {
-            crate::idt::serial_raw_hex_line("[OWNER] phys=", phys);
-            crate::idt::serial_raw_hex_line(
-                "[OWNER] in_use=",
-                crate::pmm::frame_in_use(phys) as u64,
-            );
-            crate::idt::serial_raw_hex_line(
-                "[OWNER] kstack=",
-                crate::pmm::kstack_frame_marked_in(phys) as u64,
-            );
-            crate::idt::serial_raw_hex_line(
-                "[OWNER] managed=",
-                crate::pmm::frame_is_managed_relaxed(phys) as u64,
-            );
-        }
-        // 锁前后 16 个 qword：包含结构体的相邻字段，可用来认领"这是谁的锁"。
-        // 只在同一页内读，避免跨到未映射页触发二次异常。
-        unsafe {
-            let page = addr & !0xFFF;
-            let mut base = (addr & !0x3F).saturating_sub(0x40);
-            if base < page {
-                base = page;
-            }
-            let end = (base + 16 * 8).min(page + 0x1000);
-            let mut p = base;
-            while p + 8 <= end {
-                crate::idt::serial_raw_hex_line("[OWNER] mem=", p);
-                crate::idt::serial_raw_hex_line(
-                    "[OWNER]  val=",
-                    core::ptr::read_volatile(p as *const u64),
-                );
-                p += 8;
-            }
-        }
         let c = me as usize;
         if c < crate::gdt::MAX_CPUS {
             crate::idt::serial_raw_hex_line(
@@ -110,13 +70,6 @@ impl<T> SpinLock<T> {
                 crate::idt::EPI_STAGE[c].load(Ordering::Relaxed),
             );
         }
-    }
-
-    /// 仅崩溃/停机路径：强行把锁标记为未持有，避免其它核永久自旋。
-    /// 调用者保证当前核之后不会再访问受保护数据（通常紧接着 halt）。
-    pub fn force_unlock(&self) {
-        self.owner.store(0, Ordering::Release);
-        self.locked.store(false, Ordering::Release);
     }
 
     /// 当前持有者 CPU（None = 无人持有）。仅诊断用。
@@ -161,7 +114,6 @@ impl<T> SpinLock<T> {
         }
     }
 
-    #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let me = crate::percpu::cpu_id();
         self.check_owner_sane(me);
@@ -197,7 +149,6 @@ impl<T> SpinLock<T> {
             None
         }
     }
-    #[track_caller]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let me = crate::percpu::cpu_id();
         self.check_owner_sane(me);

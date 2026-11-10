@@ -11,7 +11,7 @@
 // 自己的 LAPIC（硬件按执行核路由）。
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// LAPIC MMIO 默认基址（IA32_APIC_BASE 复位默认值）。
 pub const LAPIC_DEFAULT_BASE: u32 = 0xFEE0_0000;
@@ -49,15 +49,11 @@ static APIC_COUNT_PER_10MS: AtomicU32 = AtomicU32::new(62_500);
 // ICR delivery-mode / 控制位。
 const ICR_DM_INIT: u32 = 0b101 << 8; // Delivery Mode = INIT
 const ICR_DM_STARTUP: u32 = 0b110 << 8; // Delivery Mode = Start-Up (SIPI)
-const ICR_DM_NMI: u32 = 0b100 << 8; // Delivery Mode = NMI
-const ICR_DEST_ALL_BUT_SELF: u32 = 0b11 << 18;
 const ICR_LEVEL_ASSERT: u32 = 1 << 14; // Level = Assert
 const ICR_DELIV_PENDING: u32 = 1 << 12; // Delivery Status = Send Pending
 
 /// 当前使用的 LAPIC 基址（init_bsp 时从 MADT 读取，回退默认值）。
 static LAPIC_BASE: AtomicU32 = AtomicU32::new(LAPIC_DEFAULT_BASE);
-/// LAPIC 是否已完成软启用；panic 时未初始化不能碰 MMIO。
-static APIC_READY: AtomicBool = AtomicBool::new(false);
 static AP_TIMER_TICKS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
 #[inline(always)]
@@ -95,16 +91,7 @@ pub fn apic_id_of(cpu_id: u8) -> u32 {
 /// 向指定逻辑 CPU 发送「唤醒」IPI（fixed delivery，vector 40 = APIC timer
 /// handler）。目标核在 idle 的 sti;hlt 里被中断唤醒，其 handler 置
 /// need_resched，trap 返回路径即进调度器。
-/// 跨核唤醒 IPI 开关（排障用）。
-///
-/// 2026-11-10 A/B：置 false（唤醒只靠目标核 100 Hz 定时器）后宿主 abort 依旧，
-/// 说明触发点不在 ICR/APIC 注入路径。已恢复为 true。
-const ENABLE_IPI: bool = true;
-
 pub fn send_ipi(cpu_id: u8) {
-    if !ENABLE_IPI {
-        return;
-    }
     if (cpu_id as usize) >= CPU_APIC_IDS.len() {
         return;
     }
@@ -142,22 +129,6 @@ pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
     );
     // 软启用 + 设置 spurious 向量。
     write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
-    APIC_READY.store(true, Ordering::Release);
-}
-
-/// panic 时向其它所有 CPU 广播 NMI：AP 的 NMI handler 看到 PANIC_STOP 后
-/// 停在自己的 hlt 循环里，避免 panic 核已停、其它核继续跑。
-pub fn is_ready() -> bool {
-    APIC_READY.load(Ordering::Acquire)
-}
-
-pub fn send_nmi_all_but_self() {
-    if !APIC_READY.load(Ordering::Acquire) {
-        return;
-    }
-    icr_wait();
-    write(REG_ICR_HIGH, 0);
-    write(REG_ICR_LOW, ICR_DM_NMI | ICR_DEST_ALL_BUT_SELF);
 }
 
 /// AP 的 LAPIC timer 初始化：校准 + 转 one-shot（tickless）。

@@ -4,16 +4,6 @@
 use super::*;
 use alloc::vec::Vec;
 
-/// brk(addr)：Forma 的堆扩展统一走 mmap；这里只回报当前 program break。
-/// addr==0 是“查询”语义；非零请求不移动 break，返回当前值让 libc 回退 mmap。
-pub(super) fn sys_brk(_addr: u64) -> i64 {
-    let Some(slot) = current_proc_slot() else {
-        return ESRCH as i64;
-    };
-    let procs = process::table_locked();
-    procs[slot].mmap_brk as i64
-}
-
 // ---- Diagnostic ring of user mapping operations (dumped on ring-3 PF) ----
 #[derive(Clone, Copy)]
 pub(crate) struct MapLog {
@@ -1022,8 +1012,8 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
     if addr == 0 || len == 0 || (addr as u64) % pmm::PAGE_SIZE as u64 != 0 {
         return EINVAL;
     }
-    // 下界必须校验：只查上界时 addr=0x1000 这类值会穿透到
-    // unmap_user_pages，把内核恒等映射的页清掉（→ triple fault）。
+    // 下界必须校验：只查上界时 addr=0x1000 这类值会穿透到 unmap_user_pages，
+    // 把内核恒等映射（IDT/GDT/TSS/镜像）的 PTE 清掉并 free_frame。
     if addr < vmm::USER_BASE {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {

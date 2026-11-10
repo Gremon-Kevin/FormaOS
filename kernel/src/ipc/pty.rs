@@ -642,34 +642,3 @@ pub fn pty_slave_available(idx: usize) -> usize {
     }
     ipc_port::port_stream_available(pid)
 }
-
-/// master 写方向（写入 slave_rx）的剩余空间。POLLOUT 必须看这个，
-/// 不能只看 slave_refs：环满时仍然报可写，写端会直接拿到 EAGAIN/EIO。
-pub fn pty_master_space(idx: usize) -> usize {
-    let (used, pid) = {
-        let g = PTYS.lock();
-        match g.get(idx) {
-            Some(e) if e.used => (true, e.slave_rx),
-            _ => (false, 0),
-        }
-    };
-    if !used {
-        return 0;
-    }
-    ipc_port::port_stream_space(pid)
-}
-
-/// slave 写方向（写入 master_rx）的剩余空间。
-pub fn pty_slave_space(idx: usize) -> usize {
-    let (used, pid) = {
-        let g = PTYS.lock();
-        match g.get(idx) {
-            Some(e) if e.used => (true, e.master_rx),
-            _ => (false, 0),
-        }
-    };
-    if !used {
-        return 0;
-    }
-    ipc_port::port_stream_space(pid)
-}

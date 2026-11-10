@@ -4,7 +4,7 @@
 use crate::pmm::{PhysAddr, PAGE_SIZE};
 use crate::sync::SpinLock;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, Ordering};
 
 // Keep user images above the bootstrap physical mapping and kernel low region.
 // User page directories retain low identity mappings for kernel entry code.
@@ -16,93 +16,6 @@ pub const USER_MAX: u64 = USER_STACK;
 pub const USER_MMAP_MAX: u64 = USER_MAX;
 pub const KERNEL_BASE: u64 = 0xC000_0000;
 pub const PHYS_MAP_BASE: u64 = 0xFFFF_8000_0000_0000;
-
-/// SMP TLB shootdown（最佳努力）：PTE 修改后递增 epoch，并向其它核发
-/// 定时器 IPI；对端在 on_apic_timer 入口调 tlb_sync()，发现 epoch 变化
-/// 就刷本核 CR3。没有严格 ack，但能覆盖“改映射后另一核继续用旧翻译”的
-/// 常见窗口；真正需要等待确认的路径后续再加。
-static TLB_EPOCH: AtomicU64 = AtomicU64::new(1);
-static TLB_SEEN: [AtomicU64; crate::gdt::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
-/// 上次广播 shootdown IPI 的时间（ns），用于限频。
-static TLB_IPI_AT: AtomicU64 = AtomicU64::new(0);
-/// 调试开关：远程 shootdown IPI。怀疑 IPI 与登录停摆相关时可临时置 false。
-const TLB_SHOOTDOWN: bool = false;
-
-/// 待各核 `invlpg` 的 guard 直接映射 VA。直接映射叶项带 PTE_GLOBAL，
-/// 写 CR3 刷不掉；只在本核 invlpg 不足以覆盖"栈在 A 核分配、B 核使用"。
-/// 小环形覆盖式记录，`tlb_sync` 在每核定时器入口排空。
-const GUARD_VA_SLOTS: usize = 64;
-static GUARD_VAS: [AtomicU64; GUARD_VA_SLOTS] =
-    [const { AtomicU64::new(0) }; GUARD_VA_SLOTS];
-static GUARD_VA_NEXT: AtomicUsize = AtomicUsize::new(0);
-
-/// 登记一个需要全核 invlpg 的 guard VA（best-effort，环形覆盖）。
-pub fn note_guard_va(va: u64) {
-    if va == 0 {
-        return;
-    }
-    let i = GUARD_VA_NEXT.fetch_add(1, Ordering::Relaxed) % GUARD_VA_SLOTS;
-    GUARD_VAS[i].store(va, Ordering::Release);
-    // 让其它核的 epoch 检查也触发一次（即使没有普通 PTE 变更）。
-    TLB_EPOCH.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn tlb_sync() {
-    let cpu = crate::percpu::cpu_id() as usize;
-    if cpu >= TLB_SEEN.len() {
-        return;
-    }
-    // GLOBAL 叶项（直接映射/guard）写 CR3 刷不掉，必须逐 VA invlpg。
-    for i in 0..GUARD_VA_SLOTS {
-        let va = GUARD_VAS[i].swap(0, Ordering::AcqRel);
-        if va != 0 {
-            unsafe {
-                core::arch::asm!("invlpg [{0}]", in(reg) va, options(nostack));
-            }
-        }
-    }
-    let epoch = TLB_EPOCH.load(Ordering::Acquire);
-    if TLB_SEEN[cpu].load(Ordering::Relaxed) != epoch {
-        kernel::flush_local_tlb();
-        TLB_SEEN[cpu].store(epoch, Ordering::Relaxed);
-    }
-}
-
-pub fn tlb_flush_all() {
-    let epoch = TLB_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let cpu = crate::percpu::cpu_id() as usize;
-    if cpu < TLB_SEEN.len() {
-        TLB_SEEN[cpu].store(epoch, Ordering::Relaxed);
-    }
-    kernel::flush_local_tlb();
-    // 远程 shootdown 做**限频**：每次 PTE 变更都发 IPI 会在 fork/exec
-    // 映射几百页时形成 IPI 风暴（实测把 shell 启动打成偶发停摆）。
-    // epoch 每次都递增；对端在定时器入口发现 epoch 落后就整刷，最坏
-    // 延迟一个 tick。这里最多每 2ms 唤醒一次对端。
-    if !TLB_SHOOTDOWN || !crate::apic::is_ready() || crate::smp::online_cpus() <= 1 {
-        return;
-    }
-    let now = crate::time::now_ns();
-    let last = TLB_IPI_AT.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < 2_000_000 {
-        return;
-    }
-    if TLB_IPI_AT
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    for c in 0..crate::smp::online_cpus() as usize {
-        if c == cpu {
-            continue;
-        }
-        if crate::apic::apic_id_of(c as u8) != 0xFF {
-            crate::apic::send_ipi(c as u8);
-        }
-    }
-}
 /// The bootstrap page tables permanently identity-map the first GiB.  Keep
 /// metadata and early allocations on this path; higher physical memory uses
 /// the sparse high-half direct map below.
@@ -579,8 +492,7 @@ pub use access::{
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
     init, init_pat, map_kernel_aperture, map_phys_pages, map_physical_range, premap_high_map,
-    audit_table_refs, identity_restore, identity_unmap, direct_restore, direct_unmap,
-    switch_kernel_pd, switch_pd,
+    audit_table_refs, identity_restore, identity_unmap,    switch_kernel_pd, switch_pd,
 };
 pub use user::{
     create_user_pd, find_free_user_range, find_random_free_user_range, free_user_pd,

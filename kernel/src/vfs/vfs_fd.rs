@@ -116,23 +116,11 @@ fn ensure_chunk(c: usize) -> Option<*mut Fd> {
     if c >= FDS_MAX_CHUNKS {
         return None;
     }
-    // 直接从 PMM 拿连续帧，**永不释放**。
-    //
-    // 旧实现用 `Box<[Fd]>`（内核堆 extent）。现场（SMP 停摆）：
-    // `vfs_fd.rs:491` 的 `Fd.meta` 锁 owner 被写成代码字节，且该帧
-    // `frame_in_use=0` —— 说明堆 extent 被某次野 free 还给了 PMM，随后
-    // 被数据缓冲复用，把全局 fd 表里的锁踩坏。fd 表是全局关键结构，
-    // 不能受堆空闲链错误影响：改为 PMM 连续帧、地址稳定、绝不 free。
-    let bytes = FDS_CHUNK * core::mem::size_of::<Fd>();
-    let frames = (bytes + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
-    let phys = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames)) {
-        Some(p) => p,
-        None => return None,
-    };
-    let p = crate::vmm::phys_win(phys) as *mut Fd;
-    for i in 0..FDS_CHUNK {
-        unsafe { core::ptr::write(p.add(i), Fd::empty()) };
+    let mut v: alloc::vec::Vec<Fd> = alloc::vec::Vec::with_capacity(FDS_CHUNK);
+    for _ in 0..FDS_CHUNK {
+        v.push(Fd::empty());
     }
+    let p = alloc::boxed::Box::into_raw(v.into_boxed_slice()) as *mut Fd;
     match CHUNKS[c].0.compare_exchange(
         core::ptr::null_mut(),
         p,
@@ -144,8 +132,12 @@ fn ensure_chunk(c: usize) -> Option<*mut Fd> {
             Some(p)
         }
         Err(existing) => {
-            // 别的核先装上了同一块：回收自己这份（未使用，可安全还 PMM）。
-            crate::pmm::free_frames(phys, frames);
+            // 别的核先装上了同一块：回收自己这份，统一用已有的。
+            unsafe {
+                drop(alloc::boxed::Box::from_raw(core::slice::from_raw_parts_mut(
+                    p, FDS_CHUNK,
+                )));
+            }
             Some(existing)
         }
     }

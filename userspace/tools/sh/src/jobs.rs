@@ -3,6 +3,7 @@
 // 状态：1=Running 2=Stopped；done 表示已退出待回收。
 // 显示编号为 1-based（POSIX 作业号）。
 
+use crate::config::PATH_MAX;
 use crate::io;
 use libc;
 
@@ -136,47 +137,49 @@ pub(crate) fn job_done(i: usize) -> bool {
 }
 
 /// 主循环顶部：非阻塞回收 done 的后台/stopped 作业并报告。
-///
-/// 用一次 waitpid(-1) 循环代替"每个作业一次 waitpid"：空闲时最多 16 次
-/// 系统调用，而且能把不在作业表里的孤儿子进程也一并回收。
 pub(crate) fn job_poll() {
     unsafe {
-        loop {
-            let mut st = 0i32;
-            let r = libc::waitpid(-1, &mut st, 1 /* WNOHANG */);
-            if r <= 0 {
-                break;
-            }
-            let Some(i) = job_by_pid(r as u32) else { continue };
-            if JOBS[i].state == JS_FREE || JOBS[i].done || JOBS[i].state == JS_STOPPED {
+        for i in 0..MAX_JOBS {
+            if JOBS[i].state == JS_FREE || JOBS[i].done {
                 continue;
             }
-            if (st & 0xff) == 0x7f {
-                JOBS[i].state = JS_STOPPED;
-                let (cmd, n) = (JOBS[i].cmd, JOBS[i].cmd_len);
-                io::puts(b"\n[");
-                let mut t = [0u8; 4];
-                let tn = crate::utils::u32_to_dec((i + 1) as u32, &mut t);
-                io::puts(&t[..tn]);
-                io::puts(b"]+ Stopped ");
-                io::puts(&cmd[..n]);
-                io::puts(b"\n");
-            } else {
-                let (cmd, n) = (JOBS[i].cmd, JOBS[i].cmd_len);
-                if JOBS[i].is_bg {
-                    io::puts(b"\n[");
-                    let mut t = [0u8; 4];
-                    let tn = crate::utils::u32_to_dec((i + 1) as u32, &mut t);
-                    io::puts(&t[..tn]);
-                    io::puts(b"]+ Done ");
-                    io::puts(&cmd[..n]);
-                    io::puts(b"\n");
+            if JOBS[i].state != JS_STOPPED {
+                let mut st = 0i32;
+                let r = unsafe { libc::waitpid(JOBS[i].pid as i32, &mut st, 1) }; // WNOHANG
+                if r == JOBS[i].pid as i32 {
+                    let stopped = (st & 0xff) == 0x7f;
+                    if stopped {
+                        JOBS[i].state = JS_STOPPED;
+                        let (cmd, n) = (JOBS[i].cmd, JOBS[i].cmd_len);
+                        io::puts(b"\n[");
+                        let mut t = [0u8; 4];
+                        let tn = crate::utils::u32_to_dec((i + 1) as u32, &mut t);
+                        io::puts(&t[..tn]);
+                        io::puts(b"]+ Stopped ");
+                        io::puts(&cmd[..n]);
+                        io::puts(b"\n");
+                    } else {
+                        let (cmd, n) = (JOBS[i].cmd, JOBS[i].cmd_len);
+                        if JOBS[i].is_bg {
+                            io::puts(b"\n[");
+                            let mut t = [0u8; 4];
+                            let tn = crate::utils::u32_to_dec((i + 1) as u32, &mut t);
+                            io::puts(&t[..tn]);
+                            io::puts(b"]+ Done ");
+                            io::puts(&cmd[..n]);
+                            io::puts(b"\n");
+                        }
+                        // 报告后立即移除：Done 作业不再占用作业号（否则 fg/bg
+                        // 可能误操作已回收作业，waitpid 会因无此子进程而报错）。
+                        JOBS[i].state = JS_FREE;
+                        JOBS[i].done = false;
+                        JOBS[i].pid = 0;
+                    }
+                } else if r < 0 {
+                    // 子已消失（ECHILD 等）：移除
+                    JOBS[i].state = JS_FREE;
+                    JOBS[i].done = false;
                 }
-                // 报告后立即移除：Done 作业不再占用作业号（否则 fg/bg
-                // 可能误操作已回收作业，waitpid 会因无此子进程而报错）。
-                JOBS[i].state = JS_FREE;
-                JOBS[i].done = false;
-                JOBS[i].pid = 0;
             }
         }
     }

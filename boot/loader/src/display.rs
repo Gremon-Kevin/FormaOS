@@ -256,14 +256,9 @@ impl Display {
             (0u64, 0usize, None)
         };
         self.fb_size = fb_size;
-        // UEFI 的 Rgb/Bgr 命名描述内存字节顺序(R,G,B 字节序),而内核 bgr
-        // 标志描述小端 u32 的通道打包(B 在高位),两者语义相反,映射必须交换:
-        // GOP Rgb(字节 R,G,B = u32 0x00BBGGRR)→ bgr 打包;
-        // GOP Bgr(字节 B,G,R = u32 0x00RRGGBB)→ rgb 打包。
-        // 此前同名直映导致红蓝互换(蓝色显示成橙色)。
         self.fb_format = match fmt {
-            PixelFormat::Rgb => crate::bootinfo::PIXEL_FORMAT_BGR,
-            PixelFormat::Bgr => crate::bootinfo::PIXEL_FORMAT_RGB,
+            PixelFormat::Rgb => crate::bootinfo::PIXEL_FORMAT_RGB,
+            PixelFormat::Bgr => crate::bootinfo::PIXEL_FORMAT_BGR,
             PixelFormat::Bitmask | PixelFormat::BltOnly => 0,
         };
         self.fb_base = fb_base;

@@ -3,21 +3,6 @@
 use super::*;
 use crate::pmm::{alloc_kind, free_frame, FrameKind};
 
-/// 调试开关：每次用户页映射都做 epoch+IPI shootdown。怀疑它导致 SMP
-/// 停摆时置 false（本地 invlpg 仍在，单核语义不变）。
-const TLB_SHOOTDOWN_ON_MAP: bool = true;
-
-/// 本地 invlpg + 最佳努力 SMP shootdown（见 vmm::tlb_flush_all）。
-#[inline]
-fn flush_user_tlb(virt: u64) {
-    unsafe {
-        core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
-    }
-    if TLB_SHOOTDOWN_ON_MAP {
-        crate::vmm::tlb_flush_all();
-    }
-}
-
 pub fn create_user_pd() -> Option<UserPageDir> {
     let pml4_phys = alloc_kind(FrameKind::Table)?;
     let created = unsafe {
@@ -196,7 +181,7 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
         }
         mapped += 1;
         unsafe {
-            flush_user_tlb(virt);
+            core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
         }
     }
     true
@@ -387,7 +372,7 @@ flags |= PTE_SHM;
         return false;
     }
     unsafe {
-        flush_user_tlb(virt);
+        core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
     }
     true
 }
@@ -492,7 +477,7 @@ pub fn map_user_huge_frame(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
         for page in 0..512 { crate::pmm::inc_refcount(frame + page * PAGE_SIZE as u64); }
         true
     }) };
-    if installed { unsafe { flush_user_tlb(virt); } }
+    if installed { unsafe { core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack)); } }
     installed
 }
 
@@ -539,7 +524,7 @@ pub fn replace_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: b
         free_frame(previous);
     }
     unsafe {
-        flush_user_tlb(virt);
+        core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
     }
     true
 }
@@ -637,11 +622,8 @@ unsafe fn range_is_free(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> b
 }
 
 pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
-    // 防御式边界：这是唯一会**清 PTE + 释放帧**的底层原语，绝不允许越界到
-    // 内核恒等映射（PML4[0]）。调用方（munmap/mmap 失败回滚）即使算错地址，
-    // 这里也必须拒绝——否则一次低地址 munmap 就会把 IDT/GDT/TSS 所在页
-    // 从用户 PD 里清掉：下一次中断投递读不到描述符 → triple fault
-    // （QEMU 侧表现为 `bql_lock_impl` 断言 abort，guest 无任何记录）。
+    // 防御式边界：这是唯一会清 PTE + 释放帧的底层原语，绝不允许越界到
+    // 内核恒等映射（PML4[0]）。调用方算错地址时这里也必须拒绝。
     if !pd.is_valid() || num_pages == 0 || virt_base < USER_BASE || virt_base >= USER_MAX {
         return;
     }
@@ -691,7 +673,7 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
         });
         for page in 0..num_pages {
             let virt = virt_base + page as u64 * PAGE_SIZE as u64;
-            flush_user_tlb(virt);
+            core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
         }
     }
 }
@@ -810,7 +792,7 @@ pub fn protect_user_pages(
         for page in 0..num_pages {
             let virt = virt_base + page as u64 * PAGE_SIZE as u64;
             unsafe {
-                flush_user_tlb(virt);
+                core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
             }
         }
     })

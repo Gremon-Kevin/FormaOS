@@ -583,8 +583,12 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
         return Err(EFAULT);
     }
     let pid = sched::current_pid();
-    // B1：不要跨整个字符串持有 PROCS；逐字节只锁一次地址解析。
+    // 字符串有界（路径 ≤ MAX_PATH），持锁跨越它有界且极短，保持原语义最稳。
+    let procs = process::table_locked();
+    let proc = procs.iter().find(|p| p.pid == pid).ok_or(EFAULT)?;
+    // syscall 入口：保存用户 CR3，切内核页表，分发后恢复。
     let cur_cr3: u64;
+    // dispatch 返回后恢复 page_dir 对应的 CR3。
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_cr3); }
     let cr3_pd = vmm::UserPageDir { phys: (cur_cr3 & !0xFFF) as u64, pcid: 0 };
     for i in 0..out.len() {
@@ -595,11 +599,13 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
         if va < vmm::USER_BASE || va >= vmm::USER_MAX {
             return Err(EINVAL);
         }
-        let phys = match with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va)) {
-            Some(Some(p)) => p,
-            _ => return Err(EFAULT),
+        let phys = match resolve_user_phys(&cr3_pd, &proc.page_dir, &proc.vmas, va) {
+        // demand-paging 缺页由 VMA 决定权限；此处仅转发。
+            Some(p) => p,
+            None => return Err(EFAULT),
         };
         let ch = unsafe { vmm::under_kern_pd(|| *vmm::phys_win(phys)) };
+        // phys_win 的 identity 指针仅在内核 CR3 下可靠。
         out[i] = ch;
         if ch == 0 {
             return Ok(i);
@@ -850,8 +856,6 @@ pub fn watchdog_check(my_cpu: u32) {
             crate::idt::LAST_TRAP_INT[c].load(core::sync::atomic::Ordering::Relaxed),
             crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
         );
-        // 停摆现场：哪个核静默了，把所有线程状态/队列打出来。
-        crate::sched::dump_threads("[DUMP] silent-cpu thread state");
     }
 }
 
@@ -879,15 +883,6 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         }
     }
 
-    if nr == abi::SYS_BRK as u64 {
-        return sys_mm::sys_brk(a) as u64;
-    }
-    if nr == abi::SYS_SYSCONF as u64 {
-        return sys_proc::sys_sysconf(a as i32) as u64;
-    }
-    if nr == abi::SYS_SET_TID_ADDRESS as u64 {
-        return sys_proc::sys_set_tid_address(a) as u64;
-    }
     if nr == abi::SYS_MMAP as u64 {
         return sys_mmap(a, b, c as u32, d as u32, e, f) as u64;
     }
@@ -1252,7 +1247,6 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SNAP_DELETE as u64 => {
             crate::blkcache::snap_delete(a as u64).map_or(EINVAL, |_| 0)
         }
-        n if n == abi::SYS_BLK_FLUSH as u64 => sys_fs::sys_blk_flush(a),
         // ---- socket 族(BSD 号,spec 网络模块 M2/M4) ----
         n if n == abi::SYS_SOCKET as u64 => sys_socket::sys_socket(a, b, c),
         n if n == abi::SYS_BIND as u64 => sys_socket::sys_bind(a, b, c),
@@ -1263,11 +1257,6 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_SEND as u64 => sys_socket::sys_send(a, b, c, d),
         n if n == abi::SYS_RECVFROM as u64 => sys_socket::sys_recvfrom(a, b, c, d, e, f),
         n if n == abi::SYS_RECV as u64 => sys_socket::sys_recv(a, b, c, d),
-        n if n == abi::SYS_SENDMSG as u64 => sys_socket::sys_sendmsg(a, b, c),
-        n if n == abi::SYS_RECVMSG as u64 => sys_socket::sys_recvmsg(a, b, c),
-        n if n == abi::SYS_SOCKETPAIR as u64 => sys_socket::sys_socketpair(a, b, c, d),
-        n if n == abi::SYS_IF_NAMETOINDEX as u64 => sys_socket::sys_if_nametoindex(a),
-        n if n == abi::SYS_GETIFADDRS as u64 => sys_socket::sys_getifaddrs(a),
         n if n == abi::SYS_GETSOCKNAME as u64 => sys_socket::sys_getsockname(a, b, c),
         n if n == abi::SYS_GETPEERNAME as u64 => sys_socket::sys_getpeername(a, b, c),
         n if n == abi::SYS_GETSOCKOPT as u64 => sys_socket::sys_getsockopt(a, b, c, d, e),

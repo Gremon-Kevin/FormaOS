@@ -1,10 +1,10 @@
 [package]
-name    = "editor"
+name    = "edit"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "editor"
+name = "edit"
 path = "src/main.rs"
 
 [dependencies]

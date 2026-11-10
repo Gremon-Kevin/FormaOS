@@ -91,15 +91,6 @@ struct Editor {
     msg_len:  usize,
     // 消息着色：0=普通，1=成功(绿)，2=错误(红)
     msg_kind: u8,
-    // 命名模式:无文件名按 Ctrl-S 进入,在消息栏输入保存路径,Enter 确认。
-    ask_name: bool,
-    name_buf: Vec<u8>,
-    // 渲染缓存:只重绘发生变化的屏幕行/栏,避免每键全屏重画导致卡顿闪屏。
-    prev_row_off: usize,
-    prev_col_off: usize,
-    prev_rows: Vec<Vec<u8>>,
-    prev_status: Vec<u8>,
-    prev_msg: Vec<u8>,
 }
 
 impl Editor {
@@ -115,13 +106,6 @@ impl Editor {
             msg:      [0u8; 80],
             msg_len:  0,
             msg_kind: 0,
-            ask_name: false,
-            name_buf: Vec::new(),
-            prev_row_off: usize::MAX,
-            prev_col_off: usize::MAX,
-            prev_rows: Vec::new(),
-            prev_status: Vec::new(),
-            prev_msg: Vec::new(),
         }
     }
 
@@ -195,34 +179,7 @@ impl Editor {
     }
 
     fn save(&mut self) {
-        // 无文件名:进入命名模式,让用户在消息栏输入保存路径,而非直接报错。
-        if self.filename.is_empty() {
-            self.ask_name = true;
-            self.name_buf.clear();
-            self.set_msg(b"Save as: type path, Enter (Esc cancel)");
-            return;
-        }
-        self.write_file();
-    }
-
-    /// 命名模式 Enter:确定文件名后执行实际写盘。
-    fn confirm_name(&mut self) {
-        if self.name_buf.is_empty() {
-            self.ask_name = false;
-            self.set_msg(b"Save canceled");
-            return;
-        }
-        self.filename.clear();
-        for &b in &self.name_buf {
-            self.filename.push(b);
-        }
-        self.filename.push(0);
-        self.ask_name = false;
-        self.write_file();
-    }
-
-    /// 实际把全部行写入 filename 指向的文件。
-    fn write_file(&mut self) {
+        if self.filename.is_empty() { self.set_msg(b"No filename"); return; }
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
         let fd = unsafe { libc::open((&self.filename).as_ptr() as *const libc::c_char, flags as libc::c_int, 0) };
         if fd < 0 { self.set_msg_err(b"Save failed"); return; }
@@ -345,135 +302,75 @@ impl Editor {
         if self.cx >= self.col_off + TEXT_COLS { self.col_off = self.cx - TEXT_COLS + 1; }
     }
 
-    /// 构造某屏幕行的"内容签名"(含行号槽与可见正文),用于变化检测。
-    fn row_signature(&self, screen_row: usize) -> Vec<u8> {
-        let file_row = screen_row + self.row_off;
-        let mut sig = Vec::new();
-        // 当前行标记(影响 bold/dim 与行号样式)。
-        sig.push(if file_row == self.cy { 1 } else { 0 });
-        if file_row < self.lines.len() {
-            let line = &self.lines[file_row];
-            let start = self.col_off.min(line.len());
-            let end = (start + TEXT_COLS).min(line.len());
-            sig.extend_from_slice(&line[start..end]);
-        } else {
-            sig.push(b'~');
-        }
-        sig
-    }
-
-    /// 重绘某一屏幕行(仅在它变化时调用)。
-    fn draw_screen_row(&self, screen_row: usize) {
-        let file_row = screen_row + self.row_off;
-        tty_move(screen_row + 1, 1);
-        tty_clear_line();
-
-        // 行号槽:当前行 bold,其余 dim;右对齐。
-        if file_row == self.cy { tty_bold(); } else { tty_dim(); }
-        let mut gbuf = [b' '; GUTTER_W];
-        let mut nb = [0u8; 10];
-        let nd = u32_to_dec((file_row + 1) as u32, &mut nb);
-        let base = GUTTER_W - 1 - nd;
-        for k in 0..nd { gbuf[base + k] = nb[k]; }
-        tty_write(&gbuf);
-        tty_reset_attr();
-
-        // 正文从行号槽之后开始。
-        tty_move(screen_row + 1, GUTTER_W + 1);
-        if file_row < self.lines.len() {
-            let line = &self.lines[file_row];
-            let start = self.col_off.min(line.len());
-            let end = (start + TEXT_COLS).min(line.len());
-            tty_write(&line[start..end]);
-        } else {
-            tty_dim();
-            tty_write(b"~");
-            tty_reset_attr();
-        }
-    }
-
     fn render(&mut self) {
         self.scroll();
-        // 重绘期间隐藏硬件光标,避免它在 tty_move 写行时短暂跳到行首(乱飘/闪烁)。
         tty_cursor_hide();
-        // 滚动导致视野整体变化:作废全部行缓存,逐行重绘。
-        let view_changed = self.row_off != self.prev_row_off
-            || self.col_off != self.prev_col_off
-            || self.prev_rows.len() != EDIT_ROWS;
-        if view_changed {
-            self.prev_rows.clear();
-            for _ in 0..EDIT_ROWS {
-                self.prev_rows.push(Vec::new());
-            }
-        }
+        tty_cursor_home();
 
-        // 正文区:仅重绘签名变化的行。普通输入通常只影响当前行(1 行)。
         for screen_row in 0..EDIT_ROWS {
-            let sig = self.row_signature(screen_row);
-            if view_changed || self.prev_rows[screen_row] != sig {
-                self.draw_screen_row(screen_row);
-                self.prev_rows[screen_row] = sig;
+            let file_row = screen_row + self.row_off;
+            tty_move(screen_row + 1, 1);
+            tty_clear_line();
+
+            // 行号槽：当前行 bold 高亮，其余 dim；右对齐，末格留空格分隔。
+            if file_row == self.cy { tty_bold(); } else { tty_dim(); }
+            let mut gbuf = [b' '; GUTTER_W];
+            let mut nb = [0u8; 10];
+            let nd = u32_to_dec((file_row + 1) as u32, &mut nb);
+            let base = GUTTER_W - 1 - nd;
+            for k in 0..nd { gbuf[base + k] = nb[k]; }
+            tty_write(&gbuf);
+            tty_reset_attr();
+
+            // 正文从行号槽之后开始。
+            tty_move(screen_row + 1, GUTTER_W + 1);
+            if file_row < self.lines.len() {
+                let line = &self.lines[file_row];
+                let start = self.col_off.min(line.len());
+                let end   = (start + TEXT_COLS).min(line.len());
+                tty_write(&line[start..end]);
+            } else {
+                tty_dim();
+                tty_write(b"~");
+                tty_reset_attr();
             }
         }
-        self.prev_row_off = self.row_off;
-        self.prev_col_off = self.col_off;
 
-        // 状态栏:构造签名,变化才重绘。
-        let mut status = Vec::new();
+        // 状态栏（第 EDIT_ROWS+1 行）：真彩深蓝底 + 白字
+        tty_move(EDIT_ROWS + 1, 1);
+        tty_status_colors(); tty_bold();
         let fname: &[u8] = if self.filename.is_empty() {
             b"[No Name]"
         } else {
             let n = self.filename.iter().position(|&b| b == 0).unwrap_or(self.filename.len());
             &self.filename[..n]
         };
-        status.extend_from_slice(fname);
-        if self.dirty { status.extend_from_slice(b" [+]"); }
-        let left_len = status.len();
-        // 位置(右对齐段):前导空格 + 行:列。
-        let mut pbuf = [0u8; 24];
-        let mut pn = 0usize;
-        pbuf[pn] = b' '; pn += 1;
-        pn += u32_to_dec((self.cy + 1) as u32, &mut pbuf[pn..]);
-        pbuf[pn] = b':'; pn += 1;
-        pn += u32_to_dec((self.cx + 1) as u32, &mut pbuf[pn..]);
-        // 用空格把蓝底铺满整行,位置信息顶到最右 → 左右对齐。
-        let pad = TERM_COLS.saturating_sub(left_len + pn);
-        for _ in 0..pad { status.push(b' '); }
-        status.extend_from_slice(&pbuf[..pn]);
-        if self.prev_status != status {
-            tty_move(EDIT_ROWS + 1, 1);
-            tty_status_colors();
-            tty_bold();
-            tty_write(&status);
+        tty_write(fname);
+        if self.dirty { tty_write(b" [+]"); }
+
+        let mut rbuf = [0u8; 24];
+        let mut rn = 0usize;
+        rbuf[rn] = b' '; rn += 1;
+        rn += u32_to_dec((self.cy + 1) as u32, &mut rbuf[rn..]);
+        rbuf[rn] = b':'; rn += 1;
+        rn += u32_to_dec((self.cx + 1) as u32, &mut rbuf[rn..]);
+        let fname_len = fname.len() + if self.dirty { 4 } else { 0 };
+        let pad = TERM_COLS.saturating_sub(fname_len + rn);
+        for _ in 0..pad { tty_write(b" "); }
+        tty_write(&rbuf[..rn]);
+        tty_reset_attr();
+
+        // 消息栏（第 EDIT_ROWS+2 行）：按类型着色
+        tty_move(EDIT_ROWS + 2, 1);
+        tty_clear_line();
+        if self.msg_len > 0 {
+            if self.msg_kind == 1 { tty_fg_green(); }
+            else if self.msg_kind == 2 { tty_fg_red(); }
+            tty_write(&self.msg[..self.msg_len]);
             tty_reset_attr();
-            self.prev_status = status;
         }
 
-        // 消息栏:命名模式回显 name_buf,否则按类型着色;变化才重绘。
-        let mut msg = Vec::new();
-        if self.ask_name {
-            msg.extend_from_slice(&self.msg[..self.msg_len]);
-            msg.extend_from_slice(&self.name_buf);
-        } else if self.msg_len > 0 {
-            msg.push(self.msg_kind);
-            msg.extend_from_slice(&self.msg[..self.msg_len]);
-        }
-        if self.prev_msg != msg {
-            tty_move(EDIT_ROWS + 2, 1);
-            tty_clear_line();
-            if self.ask_name {
-                tty_write(&self.msg[..self.msg_len]);
-                tty_write(&self.name_buf);
-            } else if self.msg_len > 0 {
-                if self.msg_kind == 1 { tty_fg_green(); }
-                else if self.msg_kind == 2 { tty_fg_red(); }
-                tty_write(&self.msg[..self.msg_len]);
-                tty_reset_attr();
-            }
-            self.prev_msg = msg;
-        }
-
-        // 定位到实际光标位置后再显示硬件光标。
+        // 移动光标到实际位置（正文列需加行号槽偏移）
         let cur_col = self.cx.saturating_sub(self.col_off) + 1 + GUTTER_W;
         let cur_row = self.cy.saturating_sub(self.row_off) + 1;
         tty_move(cur_row, cur_col);
@@ -531,15 +428,6 @@ fn read_key() -> Key {
 fn main() {
     let mut ed = Editor::new();
 
-    // 进入 raw 行规程:关闭 canonical/echo/signal。否则 tty 会自行回显并按行
-    // 缓冲,方向键序列被破坏成字面字符,且与 render 全屏重画叠加。
-    // TCGETS=0x5401, TCSETS=0x5402。
-    let mut saved_tio: libc::termios = unsafe { core::mem::zeroed() };
-    unsafe { libc::ioctl(0, 0x5401 as _, &mut saved_tio as *mut _ as *mut libc::c_void) };
-    let mut raw_tio = saved_tio;
-    raw_tio.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-    unsafe { libc::ioctl(0, 0x5402 as _, &raw_tio as *const _ as *mut libc::c_void) };
-
     if let Some(arg) = std::env::args().nth(1) {
         ed.load(arg.as_bytes());
     } else {
@@ -559,28 +447,6 @@ fn main() {
     loop {
         let key = read_key();
 
-        // 命名模式:按键只作用于文件名输入,不进入正文编辑。
-        if ed.ask_name {
-            match key {
-                Key::Char(c) => {
-                    if ed.name_buf.len() < 255 {
-                        ed.name_buf.push(c);
-                    }
-                }
-                Key::Backspace => {
-                    ed.name_buf.pop();
-                }
-                Key::Enter => ed.confirm_name(),
-                Key::Ctrl(b'[') | Key::Ctrl(b'c') => {
-                    ed.ask_name = false;
-                    ed.set_msg(b"Save canceled");
-                }
-                _ => {}
-            }
-            ed.render();
-            continue;
-        }
-
         match key {
             Key::Ctrl(b'q') => {
                 if ed.dirty && !want_quit {
@@ -593,8 +459,6 @@ fn main() {
                 tty_cursor_show();
                 tty_set_title(b"FormaOS");
                 tty_exit_alt();
-                // 恢复原 termios 后再退出。
-                unsafe { libc::ioctl(0, 0x5402 as _, &saved_tio as *const _ as *mut libc::c_void) };
                 return;
             }
             Key::Ctrl(b's') => { ed.save(); }

@@ -161,13 +161,6 @@ impl RunQueue {
         self.count += 1;
     }
 
-    /// (pid,tid) 是否还在本队列里（丢调度自愈用）。
-    fn contains(&self, pid: u32, tid: u32) -> bool {
-        self.buckets
-            .iter()
-            .any(|b| b.iter().any(|x| x.pid == pid && x.tid == tid))
-    }
-
     /// Highest non-empty band (None when empty). S1 FIFO hold uses band
     /// granularity as a "higher priority ready?" approximation.
     fn highest_band(&self) -> Option<usize> {
@@ -389,61 +382,6 @@ pub(crate) fn rq_remove(pid: u32, tid: u32) -> bool {
     with_rq(crate::percpu::cpu_id(), |q| q.remove(pid, tid))
 }
 
-/// 停摆取证：打印所有非 Free 线程的状态（pid/tid/state/wait/last_cpu/owner）
-/// 与各核就绪队列。只由看门狗/诊断路径调用，IRQ 内用 try 锁，拿不到就跳过。
-pub fn dump_threads(tag: &str) {
-    // 提示符行没有尾随换行；先断开，避免把 dump 拼进提示符。
-    crate::idt::serial_write("\r\n");
-    crate::idt::serial_line(tag);
-    let _ = process::try_with_table(|procs| {
-        for p in procs.iter() {
-            if matches!(p.state, process::ProcState::Free) {
-                continue;
-            }
-            for t in p.threads.iter() {
-                if matches!(t.state, ThreadState::Free) {
-                    continue;
-                }
-                crate::idt::serial_hex_line(
-                    "[DUMP] pid|tid=",
-                    ((p.pid as u64) << 32) | t.tid as u64,
-                );
-                crate::idt::serial_hex_line(
-                    "[DUMP]  st|kind=",
-                    ((t.state as u64) << 32) | t.ipc_wait_kind as u64,
-                );
-                crate::idt::serial_hex_line(
-                    "[DUMP]  last|owner=",
-                    ((t.last_cpu as u64) << 32) | t.owner_cpu as u64,
-                );
-                crate::idt::serial_hex_line("[DUMP]  sleep=", t.sleep_until);
-                crate::idt::serial_hex_line("[DUMP]  wait_id=", t.ipc_wait_id as u64);
-                crate::idt::serial_hex_line("[DUMP]  kstack=", t.kernel_stack_phys);
-            }
-        }
-    });
-    rq_dump();
-}
-
-/// (pid,tid) 是否出现在任一在线核的就绪队列里（丢调度自愈用）。
-/// IRQ 上下文调用：拿不到某核的 rq 锁就按"在队列里"处理，宁可少补一次
-/// 也不制造重复入队。
-pub(crate) fn rq_contains_any(pid: u32, tid: u32) -> bool {
-    for c in 0..crate::smp::online_cpus() {
-        match try_with_rq(c, |q| q.contains(pid, tid)) {
-            Some(true) => return true,
-            Some(false) => {}
-            None => return true,
-        }
-    }
-    false
-}
-
-/// IRQ 安全入队：rq 锁被占用时返回 false（下一轮自愈再试）。
-pub(crate) fn try_rq_enqueue_on(cpu: u32, pid: u32, tid: u32, prio: u8, vruntime: u64) -> bool {
-    try_with_rq(cpu, |q| q.enqueue(pid, tid, prio, vruntime)).is_some()
-}
-
 /// Remove (pid, tid) from every online CPU's queue. Used by fork: spawn 宸?
 /// 把子进程入队。最核心（可能跨核），fork 需在子进程完全初始化前把
 /// 它从所有核摈除，避免另一核调度到半初始化子进程（带未复制/kstack 未设）。
@@ -523,10 +461,9 @@ pub extern "C" fn kernel_worker_return() -> ! {
 /// never receives a synthetic user iret frame; it returns through the saved
 /// kernel context and the caller resumes on its original bootstrap stack.
 pub fn run_kernel_worker(entry: extern "C" fn() -> ()) -> Result<(), ()> {
-    let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(process::KSTACK_TOTAL_FRAMES)).ok_or(())?;
-    crate::pmm::kstack_mark(phys, process::KSTACK_TOTAL_FRAMES);
-    let top = crate::vmm::phys_win(phys + crate::pmm::PAGE_SIZE as u64) as u64
-        + process::KSTACK_FRAMES as u64 * 4096;
+    let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(process::KSTACK_FRAMES)).ok_or(())?;
+    crate::pmm::kstack_mark(phys, process::KSTACK_FRAMES);
+    let top = crate::vmm::phys_win(phys) as u64 + process::KSTACK_FRAMES as u64 * 4096;
     unsafe {
         WORKER_STACK_PHYS = phys;
         WORKER_CONTEXT = KernelContext {
@@ -536,8 +473,8 @@ pub fn run_kernel_worker(entry: extern "C" fn() -> ()) -> Result<(), ()> {
         };
         *((top - 8) as *mut u64) = 0;
         sched_kernel_switch(&raw mut WORKER_BOOTSTRAP, &raw const WORKER_CONTEXT);
-        crate::pmm::kstack_unmark(WORKER_STACK_PHYS, process::KSTACK_TOTAL_FRAMES);
-        crate::pmm::free_frames(WORKER_STACK_PHYS, process::KSTACK_TOTAL_FRAMES);
+        crate::pmm::kstack_unmark(WORKER_STACK_PHYS, process::KSTACK_FRAMES);
+        crate::pmm::free_frames(WORKER_STACK_PHYS, process::KSTACK_FRAMES);
         WORKER_STACK_PHYS = 0;
     }
     Ok(())
@@ -737,20 +674,6 @@ fn idle_mark(v: u64) {
 }
 
 pub fn tick() {
-    // IDT 完整性巡检（每秒一次，BSP）：QEMU 在中断投递时 abort 的最强解释
-    // 是 IDT 被写坏，这里把"哪个向量、旧值/新值"直接钉在串口上。
-    {
-        static mut IDT_DIV: u32 = 0;
-        unsafe {
-            IDT_DIV = IDT_DIV.wrapping_add(1);
-            if IDT_DIV % 100 == 0 {
-                crate::idt::check_integrity();
-            }
-        }
-    }
-    // SMP TLB shootdown：epoch 变了就刷本核 CR3（IPI 也走 vector 40，
-    // 但这里是无条件检查，覆盖"IPI 未送达但定时器到了"的路径）。
-    crate::vmm::tlb_sync();
     time::tick(); // advance wall clock
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -868,74 +791,6 @@ pub fn tick() {
                 for (pid, tid) in victims.iter().take(n) {
                     // 表外唤醒:wake_thread 自带"只唤醒 Blocked+入队+IPI"。
                     crate::sched::wake_thread(*pid, *tid);
-                }
-            }
-        }
-    }
-    // 丢调度自愈（与上面"Blocked 过期"同类）：Runnable 线程若不在**任何核**
-    // 的就绪队列里，pick_next 永远看不到它 → 两核都 idle、整机静默停摆。
-    // 现场：登录/shell 启动期某条命令后串口不再输出，QEMU 逐核寄存器显示
-    // 两个 CPU 都 HLT=1。每 16 tick 扫一次表；补入队到 last_cpu 并补 IPI。
-    {
-        static mut LOST_DIV: u32 = 0;
-        unsafe {
-            LOST_DIV = LOST_DIV.wrapping_add(1);
-        }
-        // 40ms 一次（原 160ms 太长：tty 丢调度时输入环会溢出，命令丢字符）。
-        if unsafe { LOST_DIV } % 4 == 0 {
-            let me = crate::percpu::cpu_id();
-            let mut lost: [(u32, u32, u32, u8, u64); 8] = [(0, 0, 0, 0, 0); 8];
-            let mut ln = 0usize;
-            // 锁序：表 -> rq（与 fork/wake 一致）；rq 被占用时 try 失败按
-            // "不在队列"处理，重复入队由认领（claim）去重，不会双跑。
-            if process::try_with_table(|procs| {
-                for p in procs.iter_mut() {
-                    if matches!(p.state, process::ProcState::Free | process::ProcState::Zombie) {
-                        continue;
-                    }
-                    for t in p.threads.iter_mut() {
-                        if t.state == ThreadState::Runnable
-                            && t.kernel_stack_top != 0
-                            && t.kstack_rsp != 0
-                            && ln < lost.len()
-                            && !rq_contains_any(p.pid, t.tid)
-                        {
-                            // 补到**本核**（正在跑 tick 的核），不要补到
-                            // last_cpu：last_cpu 可能是已经卡住的 AP，补过去
-                            // 只是把线程从一个丢队列挪到另一个丢队列。
-                            lost[ln] = (
-                                p.pid,
-                                t.tid,
-                                me,
-                                t.priority.saturating_add(t.prio_boost),
-                                t.vruntime,
-                            );
-                            ln += 1;
-                        }
-                    }
-                }
-            })
-            .is_some()
-            {
-                for (pid, tid, target, prio, vr) in lost.iter().take(ln) {
-                    if !try_rq_enqueue_on(*target, *pid, *tid, *prio, *vr) {
-                        continue; // rq 被占：下一轮自愈再试
-                    }
-                    if *target != me {
-                        crate::apic::send_ipi(*target as u8);
-                    }
-                    static N: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                        // 先换行：shell 提示符没有尾随 \n，直接 hex_line 会把
-                        // 日志拼到提示符同一行，测试的提示符判定（行尾 #/$）
-                        // 就永远失败（实测 smp 用例假超时）。
-                        crate::idt::serial_write("\r\n");
-                        crate::idt::serial_hex_line(
-                            "[SCHED] lost-runnable requeued pid|tid=",
-                            ((*pid as u64) << 32) | *tid as u64,
-                        );
-                    }
                 }
             }
         }
@@ -1079,63 +934,6 @@ pub(crate) fn check_procs_held(site: u64) {
 pub static CUR_KSTACK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
-/// 本核最近一次切走的线程（`pid<<32|tid`）。切走时置线程 `in_transit`，
-/// 在本核**下一次进入调度点**（已不在它的栈上）清位并放回就绪队列。
-/// 见 `Thread::in_transit` 的说明。
-static SWITCHED_FROM: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
-
-/// 清掉本核上一次切换的"在途"标记，并把该线程放回就绪队列。
-///
-/// 必须在**新的**调度点调用（pick_next / activate_and_restore 入口）：
-/// 此时 CPU 已执行在别的线程的栈上，原线程确实离开了本核。
-/// 用 try 锁：调用点可能已持有进程表锁，拿不到就留给下一个调度点。
-fn clear_in_transit(me: u32) {
-    let i = me as usize;
-    if i >= crate::gdt::MAX_CPUS {
-        return;
-    }
-    let packed = SWITCHED_FROM[i].load(core::sync::atomic::Ordering::Acquire);
-    if packed == 0 {
-        return;
-    }
-    let pid = (packed >> 32) as u32;
-    let tid = packed as u32;
-    // 注意：**先**确认表锁拿到了再清 SWITCHED_FROM。若先 swap 再 try 失败，
-    // 线程的 in_transit 就永远没人清 → 永久不可认领 → 整机停摆
-    // （本函数刚落地时正是这个顺序，实测 init 启动后立刻挂死）。
-    let done = process::try_with_table(|procs| {
-        let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return };
-        let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) else { return };
-        if !t.in_transit {
-            return;
-        }
-        t.in_transit = false;
-        // 只有在它仍然是 Runnable 时才需要放回队列（Blocked/退出由唤醒方负责）。
-        if matches!(t.state, ThreadState::Runnable) && !rq_contains_any(pid, tid) {
-            let ep = t.priority.saturating_add(t.prio_boost);
-            rq_enqueue(pid, tid, ep, t.vruntime);
-        }
-    });
-    if done.is_some() {
-        // 本核是 SWITCHED_FROM[i] 的唯一写者，CAS 只是防止被并发覆盖。
-        let _ = SWITCHED_FROM[i].compare_exchange(
-            packed,
-            0,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        );
-    }
-}
-
-/// 标记一个线程为"切换途中"，禁止其它核认领。
-fn mark_in_transit(pid: u32, tid: u32, me: u32) {
-    let i = me as usize;
-    if i < crate::gdt::MAX_CPUS {
-        SWITCHED_FROM[i].store(((pid as u64) << 32) | tid as u64, core::sync::atomic::Ordering::Release);
-    }
-}
-
 pub fn schedule() {
     check_procs_held(1);
     crate::prof::sched_enter(); // 临时:调度次数
@@ -1180,34 +978,18 @@ fn next_runnable() -> Option<(u32, u32)> {
         // 同一 PID/TID 同时出现在两个 CPU，RSP 相差不到 0x100）。
         // 认领把这个 check-then-set 合成一个原子步骤。
         let info = process::with_table(|procs| {
-            let Some(t) = procs
+            let t = procs
                 .iter_mut()
                 .find(|p| p.pid == pid)
-                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-            else {
-                return Ok(None);
-            };
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))?;
             if !matches!(t.state, ThreadState::Runnable) {
-                return Ok(None);
-            }
-            // 切换途中（还压在原核栈上、尚未真正离开）：认领会双核共栈。
-            // 放回队列，等原核在下一次调度点清位后再试。
-            if t.in_transit {
-                let ep = t.priority.saturating_add(t.prio_boost);
-                rq_enqueue(pid, tid, ep, t.vruntime);
-                return Err(());
+                return None;
             }
             t.state = ThreadState::Running;
             // 与状态在同一次持表内落 owner：认领是原子的，owner 才不会落后。
             t.owner_cpu = (me as u8).saturating_add(1);
-            Ok(Some((t.affinity, t.priority, t.prio_boost, t.vruntime)))
+            Some((t.affinity, t.priority, t.prio_boost, t.vruntime))
         });
-        let info = match info {
-            Ok(v) => v,
-            // 队头线程在途：本轮不再找（避免 4096 次重入队 churn），
-            // 交给下一次调度点；它仍在队列里，不会丢。
-            Err(()) => return None,
-        };
         let Some((aff, prio, boost, vruntime)) = info else {
             if scanned >= 4096 {
                 return None;
@@ -1250,8 +1032,6 @@ pub fn mark_sig_armed(pid: u32) {
 
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     check_procs_held(2);
-    // 已经离开上一线程的栈：清它的"在途"标记并放回就绪队列。
-    clear_in_transit(crate::percpu::cpu_id());
     // 内核栈延迟释放：退休的栈要等本核确实离开它之后才还给 PMM
     // （见 process_table::retire_kstack —— 提前释放会让堆把栈覆盖成数据）。
     crate::process::drain_kstack_graveyard();
@@ -1259,9 +1039,6 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 的时间驱动排空口，否则最后一批退出的页表帧永远不还 PMM（forktest
     // 实测 30 次 fork/exit 稳定残留 960 KiB）。
     crate::pmm::drain_table_graveyard();
-    // 页后备 heap extent 同样延迟 2s 回收（见 heap::retire_extent）：
-    // 这里只排空到期的，真正的 free_frames 在锁外做。
-    crate::heap::drain_extents();
     let returns_to_user = frame_returns_to_user(cur_rsp);
     // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
     // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
@@ -1406,10 +1183,6 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 t.state = ThreadState::Runnable;
                 // 交出 CPU：清 owner（否则下一个核会误判"已在别处运行"）。
                 t.owner_cpu = 0;
-                // 本线程此刻仍在**本核**上跑（还没换栈）：置在途标记，
-                // 任何核都不得在本次切换完成前认领它（否则双核共栈）。
-                t.in_transit = true;
-                mark_in_transit(from_pid, from_tid, crate::percpu::cpu_id());
                 // P2：出场的可运行线程回到就绪队列，等下一轮轮转
                 // （dequeue 时移出并置 Running）。
                 // S1: FIFO 琚姠鍗犲悗鍥為槦棣栦繚鎸佹搴忥紱OTHER/RR 鍥為槦灏捐疆杞€?
@@ -1493,12 +1266,6 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             if kstk != 0 {
                 gdt::set_kernel_stack(kstk);
             }
-            // 与 activate_and_restore 对齐：正常 pick_next 路径也要更新
-            // CUR_KSTACK，否则 trap 入口的栈一致性校验/取证会看到陈旧值。
-            let c = crate::percpu::cpu_id() as usize;
-            if c < crate::gdt::MAX_CPUS {
-                CUR_KSTACK[c].store(t.kernel_stack_phys, core::sync::atomic::Ordering::Relaxed);
-            }
         }
         p.state = ProcState::Running;
         target_pd = p.page_dir;
@@ -1548,18 +1315,6 @@ pub fn enter_user(
 
     // Set TSS rsp0 = kernel stack (so interrupts from ring-3 land here)
     gdt::set_kernel_stack(kern_stack);
-    // 与 pick_next/activate_and_restore 对齐：首次进用户态也要登记本核
-    // 当前内核栈，否则 CUR_KSTACK 保留上一个线程的栈，trap 入口的栈一致性
-    // 校验会误报（现场：pid=1 init 的 frame 在 0x3345000，cur 却是别线程栈）。
-    let c = crate::percpu::cpu_id() as usize;
-    if c < crate::gdt::MAX_CPUS {
-        if let Some(top_phys) = crate::vmm::win_to_phys(kern_stack) {
-            let base = top_phys.saturating_sub(
-                (process::KSTACK_TOTAL_FRAMES * crate::pmm::PAGE_SIZE) as u64,
-            );
-            CUR_KSTACK[c].store(base, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
     let fs_base = process::table_locked()
         .iter()
         .find(|p| p.pid == pid)
@@ -1588,16 +1343,6 @@ pub fn enter_user(
     // `rax` here could collide with a register the compiler chose for an input
     // operand, corrupting the pushed RIP and iret'ing to a garbage address).
     let rflags64: u64 = 0x202;
-    // 取证：首次进入用户态时把"本核 + 本核 TSS.rsp0"打出来。gdb 显示宿主
-    // abort 发生在 CPU1（AP），如果 AP 的 rsp0 没设好，第一次 ring3 中断
-    // 就会三重错误。
-    {
-        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-            crate::idt::serial_hex_line("[USER] enter cpu=", crate::percpu::cpu_id() as u64);
-            crate::idt::serial_hex_line("[USER] tss_rsp0=", crate::gdt::kernel_stack());
-        }
-    }
     unsafe {
         core::arch::asm!(
             // In 64-bit mode DS/ES have no address-translation role and the
@@ -1811,8 +1556,6 @@ pub fn drain_due_timers() {
 }
 
 pub fn on_apic_timer() {
-    // TLB shootdown IPI 复用定时器向量：epoch 变了就刷本核 CR3。
-    crate::vmm::tlb_sync();
     // 只排空：**不在这里重臂**。重臂由 PIT 的 tick() 统一做（min(默认, 最早
     // 截止点)）。若 APIC 自己也不断重臂，一个"刚好差几十微秒"的截止点会
     // 形成 50µs 级的中断风暴，启动阶段直接把机器拖死（实测）。
@@ -2253,18 +1996,8 @@ pub unsafe fn fpu_restore(src: &FpuState) {
 }
 
 /// Set CR0.TS (task-switched) to trigger #NM on the next FPU instruction.
-///
-/// 2026-11-09 A/B：曾怀疑"懒 FPU 的 ring-3 #NM 投递"触发 QEMU 11 的
-/// `bql_lock_impl` 断言；实测把 `LAZY_FPU` 置 false（永不产生 #NM）后
-/// 宿主 abort 依旧 4/4，故**不是**该路径。保留原懒 FPU 设计。
-pub const LAZY_FPU: bool = true;
-
 #[inline]
 pub unsafe fn cr0_set_ts() {
-    if !LAZY_FPU {
-        cr0_clts();
-        return;
-    }
     core::arch::asm!(
         "mov {tmp}, cr0",
         "or {tmp}, 8",   // bit 3 = TS
@@ -2332,7 +2065,6 @@ use crate::irqsave::{restore as irq_restore, save_cli as irq_save_cli};
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
 /// （time::tick 只跑在 IRQ0/BSP。）
 pub fn tick_ap() {
-    crate::vmm::tlb_sync();
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
     // 系统调用看门狗（同 tick()）：由其他核报告挂住的 syscall。
@@ -2393,19 +2125,8 @@ pub fn idle_loop() -> ! {
             // 成功则不回来；失败回 hlt）。
             idle_wakeup_check();
         }
-        // 关键：`steal_work()` 在本核**已有**就绪线程时返回 false（不偷），
-        // 此时若直接 hlt，本核就会带着自己队列里的 Runnable 线程睡死——
-        // 典型现场：登录/shell 启动期某核不再 tick，另一核等它释放资源后
-        // 整机停摆。因此 hlt 前**无条件**再查一次本核队列：有活就立即激活
-        //（noreturn），没活才真正睡。
-        idle_wakeup_check();
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
         idle_mark(1);
-    // 进入 hlt 前**无条件**重装本核 LAPIC one-shot：`tick_ap` 正常会重装，
-    // 但任何一次漏装（或 ISR 未 EOI 后 timer 停走）都会让核永久睡死，
-    // 而它自己的就绪队列里可能已有线程（现场：CPU1 HLT、rq 里有 tty）。
-    // 重装是幂等的，代价一次 MMIO 写。
-    crate::apic::arm_ap_timer(crate::apic::idle_count());
     unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
     idle_mark(0);
         crate::percpu::set_in_idle(false);
@@ -2449,9 +2170,6 @@ pub fn idle_wakeup_check() {
     if !crate::percpu::in_idle() {
         return;
     }
-    // 本核此刻在 idle 栈上，已离开上一线程的栈：清它的在途标记并放回队列。
-    // （idle 队列为空时下面会直接 return，所以必须在这里清。）
-    clear_in_transit(crate::percpu::cpu_id());
     // ??next_runnable              ̶߳     Ŀ    ֹ       Exited  ߳ ??
     let (to_pid, to_tid) = loop {
         let Some((pid, tid, _band, _vr)) = rq_dequeue_highest_band() else {
@@ -2488,8 +2206,6 @@ pub fn idle_wakeup_check() {
     /// 帧无效返回 false，由调用方决定回退。
 fn activate_and_restore(pid: u32, tid: u32) -> bool {
     crate::flight::trace(6, pid as u64);
-    // 已离开上一线程的栈：清在途标记（与 pick_next 入口同一纪律）。
-    clear_in_transit(crate::percpu::cpu_id());
     let mut procs = process::table_locked();
     let mut to_rsp: u64 = 0;
     let mut to_fs_base: u64 = 0;
@@ -2502,10 +2218,6 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // （trap 帧互相覆盖 → iretq 弹垃圾 → #GP 0x580 / RIP=0x800a）。
             // 直接放弃本次切换，让调用方重试。
             if !matches!(t.state, ThreadState::Runnable) {
-                return false;
-            }
-            // 切换途中（仍压在原核栈上）：切过去就是双核共栈。
-            if t.in_transit {
                 return false;
             }
             // 双核共栈防线：状态仍是 Runnable 才走到这里，但它若已被别的核
@@ -2526,26 +2238,6 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // （现场：DOUBLE-CLAIM=3、[tty]/[login] 一行都没打）。
             // 该防线已移除；双核共栈要另找无歧义的判据。
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
-                // 激活路径（阻塞让出 / 唤醒恢复 / 异常重调度）不经过
-                // trap_handler 的出口校验：坏帧在这里必须挡住，否则直接
-                // iretq 到数据/野地址（现场 0x8001，整机随后停摆）。
-                if !crate::idt::frame_iret_ok(t.kstack_rsp) {
-                    static NBAD: core::sync::atomic::AtomicU32 =
-                        core::sync::atomic::AtomicU32::new(0);
-                    if NBAD.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                        crate::idt::serial_line(
-                            "[IRET] bad frame on activate: requeue, do not iret",
-                        );
-                        crate::idt::serial_hex_line(
-                            "[IRET] pid|tid=",
-                            ((pid as u64) << 32) | tid as u64,
-                        );
-                        crate::idt::serial_hex_line("[IRET] kstack_rsp=", t.kstack_rsp);
-                    }
-                    let ep = t.priority.saturating_add(t.prio_boost);
-                    rq_enqueue(pid, tid, ep, t.vruntime);
-                    return false;
-                }
                 t.state = ThreadState::Running;
                 t.owner_cpu = me;
                 t.last_switch_ticks = crate::time::ticks();

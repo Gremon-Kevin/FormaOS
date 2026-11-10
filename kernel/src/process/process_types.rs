@@ -84,16 +84,7 @@ pub const ENV_BYTES: usize = 4096;
 // 窗口缓存，实测栈用量已 ≥113 KiB，128 KiB 只剩 ~15 KiB 余量，一次深
 // 调用就溢出到相邻物理帧（另一线程的内核栈）。
 // 现在按注释本意落到 512 KiB（128 帧），并把守卫检查接到 trap 入口。
-//
-// 2026-11-09：SMP 停摆现场显示 devmgr(pid 3) 的 RSP 已经越过 guard 到
-// guard 下方 ~7 KiB（`kstack=0x5cc2000`，`RSP=0x5cc02f0`），即 512 KiB
-// 仍不够深路径用。guard 修好后（GLOBAL 叶项需 invlpg）这类越界会变成
-// 干净 #PF，但为了不让正常服务启动就撞 guard，栈再放宽到 1 MiB（256 帧）。
-// 每线程多 512 KiB；十几线程 ≈ 8 MiB，512 MiB 机器可接受。
 pub const KSTACK_FRAMES: usize = 256;
-/// 额外一帧作栈底 guard：`kernel_stack_phys` 指向它，直接映射里不建别名，
-/// 栈向下越界会硬件 #PF（而不是静默写坏相邻物理帧）。
-pub const KSTACK_TOTAL_FRAMES: usize = KSTACK_FRAMES + 1;
 
 #[derive(Clone, Copy)]
 pub struct TlsModule {
@@ -382,12 +373,6 @@ pub struct Thread {
     /// 漏清而把合法线程拒绝激活，服务线程长时间不被调度）。把 owner 和
     /// state 绑在一起看，陈旧 owner 在非 Running 状态下自然失效。
     pub owner_cpu: u8,
-    /// 切换途中（2026-11-09）：`pick_next` 把出场线程置 Runnable 并入队时，
-    /// 该线程**仍在原核上执行**（还没真正换栈）。若另一核此刻把它认领走，
-    /// 两核会共用同一个内核栈，trap 帧互相覆盖 → `iretq` 到数据/野地址
-    /// （现场：tty `RIP=0x8001`）。置位期间任何核都不得认领；由原核在
-    /// **下一次进入调度点**（此时已不在它的栈上）清位。
-    pub in_transit: bool,
     /// P6：CPU 亲和位码（bit i = 允许核 i），0 = 不限（默认）。
     /// 由 sys_sched_setaffinity 设置；唤醒/选核均按此过滤。
     pub affinity: u64,
@@ -454,7 +439,6 @@ impl Thread {
             pi_waiting_on: None,
             last_cpu: 0,
             owner_cpu: 0,
-            in_transit: false,
     affinity: 0,
             stdin_waiting: false,
             runtime_ticks: 0,
