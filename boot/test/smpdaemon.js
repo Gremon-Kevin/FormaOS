@@ -145,7 +145,12 @@ function runStudyOnce(arm, kase) {
     // harness 侧的定点取证（HID 键入 → 回显）直接透传到 daemon 输出，
     // 否则它只留在子进程 stderr 里、失败后无从对照。
     for (const ln of text.split(/\r?\n/)) {
-        if (ln.startsWith('[harness] hid probe') || ln.startsWith('[harness] line retry')) {
+        if (
+            ln.startsWith('[harness] hid probe')
+            || ln.startsWith('[harness] line retry')
+            || ln.startsWith('[harness] after-password')
+            || ln.startsWith('[harness] no fresh login')
+        ) {
             console.log('  ' + ln.trim());
         }
     }

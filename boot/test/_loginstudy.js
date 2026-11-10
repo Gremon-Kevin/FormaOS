@@ -64,6 +64,21 @@ if (hardTimer.unref) hardTimer.unref();
         }
     };
     const t0 = Date.now();
+    const countOcc = (s, needle) => s.split(needle).length - 1;
+    // 等到**新的一次** `FormaOS login:` 出现（login 被 sysmgr 重启后）。
+    // 现场（0005 §12.47）：重试只等 200ms 就再打一行，而 login 重启要几秒，
+    // 于是第二轮的 `root` 被当成新一轮的**用户名**、密码又落到用户名上，
+    // 结果必定 `Login incorrect` —— 纯属 harness 与 login 重启错位。
+    const waitFreshLogin = async (ms) => {
+        const base = countOcc(vm.serial(), 'FormaOS login:');
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+            if (vm.exited()) return false;
+            if (countOcc(vm.serial(), 'FormaOS login:') > base) return true;
+            await sleep(100);
+        }
+        return false;
+    };
     const prompt = await waitFor('FormaOS login:', 90000);
     let stage = prompt ? 'prompt' : 'no-prompt';
     let shell = null;
@@ -78,13 +93,17 @@ if (hardTimer.unref) hardTimer.unref();
         }
         // 登录：串口/TTY 的输入通路有启动窗口（tty 主循环尚未接通时写进去
         // 的整行会丢），单次发送会偶发"提示符在、输入没到"的假失败。
-        // 与 testlib 一致做重试（先 Ctrl-U 清残行），最多 4 次。
+        // 重试前**必须**等到新一轮提示符（见 waitFreshLogin 的现场说明）。
         let pw = null;
         for (let attempt = 0; attempt < 4 && !pw; attempt++) {
             if (attempt > 0) {
                 if (input === 'serial') vm.serialSock.write('\x15');
                 else await vm.key('ctrl+u');
                 await sleep(200);
+                if (input !== 'serial' && !(await waitFreshLogin(20000))) {
+                    process.stderr.write('[harness] no fresh login prompt after restart; stop retry\n');
+                    break;
+                }
             }
             // 定点取证（0005 §12.47）：记录"键入前"的串口长度与 HID 链路
             // 计数器，等不到 Password 时把两侧数字一起打出来 —— 才能区分
@@ -111,8 +130,25 @@ if (hardTimer.unref) hardTimer.unref();
         }
         if (pw) {
             for (let attempt = 0; attempt < 4 && !shell; attempt++) {
+                if (attempt > 0) {
+                    // 密码之后的 shell 提示符丢失时，login 可能已经重启：
+                    // 等新一轮提示符再打，否则把命令打进用户名。 
+                    if (!(await waitFreshLogin(20000))) break;
+                }
                 await submitLine('root');
                 shell = await waitFor('root@formaos', 20000);
+            }
+            if (!shell) {
+                // 定点取证：区分"认证失败(Login incorrect)"与"认证通过但
+                // shell 立即退出(login exited code=0 → sysmgr 重启 login)"。
+                const s = vm.serial();
+                const ex = s.match(/\[sysmgr\] login exited code=\s*(\d+)/g) || [];
+                const inc = (s.match(/Login incorrect/g) || []).length;
+                const font = (s.match(/\[font\] open failed/g) || []).length;
+                process.stderr.write(
+                    `[harness] after-password: login_exit=${ex.slice(-3).join('|') || '(none)'} ` +
+                    `incorrect=${inc} font_fail=${font}\n`,
+                );
             }
         }
         stage = shell ? 'shell' : (pw ? 'after-password' : 'after-user');
