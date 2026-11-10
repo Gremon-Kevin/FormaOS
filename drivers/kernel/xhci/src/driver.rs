@@ -215,6 +215,11 @@ const PCI_CAP_ID_MSI: u8 = 0x05;
 const PCI_CAP_ID_MSIX: u8 = 0x11;
 const STS_HCH: u32 = 1 << 0;
 const STS_CNR: u32 = 1 << 11;
+/// Host System Error / Host Controller Error：控制器级致命错误。
+/// HCE 置位后事件环不再推进 → HID 输入整次启动静默（现场
+/// `usbsts=0x8001040`，bit31+bit12）。
+const STS_HSE: u32 = 1 << 1;
+const STS_HCE: u32 = 1 << 12;
 
 // -----------------------------------------------------------------------
 // TRB 定义
@@ -1037,6 +1042,20 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                 }
                 if HID_LAST_OK_NS == 0 {
                     HID_LAST_OK_NS = now;
+                }
+                // HCE/HSE 自愈（0005 §12.42）：控制器致命错误后事件环永久停摆
+                // → 键盘整次启动静默（现场 usbsts=0x8001040）。这里做控制器
+                // 级复位，复位成功后由 tick 的端口扫描重新枚举设备。
+                // 限频 10s，避免坏状态反复复位。
+                {
+                    static LAST_RECOVER_NS: AtomicU64 = AtomicU64::new(0);
+                    let last = LAST_RECOVER_NS.load(AtomicOrdering::Relaxed);
+                    if now.saturating_sub(last) > 10_000_000_000
+                        && now.saturating_sub(HID_LAST_OK_NS) > 2_000_000_000
+                    {
+                        LAST_RECOVER_NS.store(now, AtomicOrdering::Relaxed);
+                        let _ = recover_controller();
+                    }
                 }
                 // 停滞 2 s 的定点取证：只拍"事件环此刻长什么样"这几行。
                 // 这是 §12.11.17 的最后一环——QEMU trace 已证明事件被入队而
@@ -2156,6 +2175,111 @@ pub fn init() -> Result<(), ()> {
         ksupport::idt::serial_line("[XHCI] init ok");
         Ok(())
     }
+}
+
+/// 控制器级自愈：HCE/HSE 后 HCRST + 重装寄存器 + 清设备状态。
+///
+/// 复位成功后由 `tick()` 的端口扫描重新枚举（HID 因此自愈；MSI 若失效
+/// 仍会走 `hid_report_pop` 的 100ms 轮询兜底）。
+///
+/// 只在**进程上下文**调用（usbdrv → hid_report_pop），内部有最多 2M 次
+/// 自旋等待复位完成，不要在 IRQ 里调用。
+pub fn recover_controller() -> bool {
+    let mut slots = 0usize;
+    let recovered = {
+        let mut g = XHCI.lock();
+        let Some(c) = g.as_mut() else { return false };
+        unsafe {
+            let sts = read32(c.oper, OP_USBSTS);
+            let cmd = read32(c.oper, OP_USBCMD);
+            let bad = (sts & (STS_HSE | STS_HCE)) != 0
+                || (sts & STS_HCH) != 0
+                || (cmd & CMD_RS) == 0;
+            if !bad {
+                return false;
+            }
+            ksupport::idt::serial_hex_line("[XHCI] recover usbsts=", sts as u64);
+            // 1) halt
+            write32(c.oper, OP_USBCMD, cmd & !CMD_RS);
+            for _ in 0..2_000_000u32 {
+                if read32(c.oper, OP_USBSTS) & STS_HCH != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            // 2) HCRST
+            write32(c.oper, OP_USBCMD, CMD_HCRST);
+            let mut ready = false;
+            for _ in 0..2_000_000u32 {
+                if read32(c.oper, OP_USBCMD) & CMD_HCRST == 0
+                    && read32(c.oper, OP_USBSTS) & STS_CNR == 0
+                {
+                    ready = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !ready {
+                ksupport::idt::serial_line("[XHCI] recover: HCRST timeout");
+                return false;
+            }
+            // 3) 清环 / 设备上下文 / 槽位状态
+            for addr in [c.dcbaa, c.cmd_ring, c.evt_ring, c.erst, c.input_ctx] {
+                core::ptr::write_bytes(vmm::phys_win(addr), 0, PAGE);
+            }
+            c.dev_ctx = [0; 64];
+            c.slot_state = [0; 64];
+            c.slot_port = [0; 64];
+            c.port_backoff_ns = [0; 64];
+            c.device_count = 0;
+            c.cmd_enqueue = 0;
+            c.cmd_cycle = 1;
+            c.evt_dequeue = 0;
+            c.evt_cycle = 1;
+            // 4) 命令环 Link TRB（回到环首、cycle=1）
+            let link = (vmm::phys_win(c.cmd_ring) as *mut Trb).add(RING_TRBS - 1);
+            let mut lt = Trb::zero();
+            lt.0[0] = c.cmd_ring as u32;
+            lt.0[1] = (c.cmd_ring >> 32) as u32;
+            lt.0[3] = (TRB_TYPE_LINK << 10) | 1;
+            write_trb(link, &lt);
+            // 5) ERST
+            let erst_ptr = vmm::phys_win(c.erst) as *mut u64;
+            write64(erst_ptr.cast::<u8>(), 0, c.evt_ring);
+            write32(erst_ptr.cast::<u8>(), 8, RING_TRBS as u32);
+            // 6) 寄存器装载（顺序与 init 一致）
+            write64(c.oper, OP_DCBAAP, c.dcbaa);
+            write64(c.oper, OP_CRCR, (c.cmd_ring & !0xF) | 1);
+            write32(c.oper, OP_CONFIG, (c.max_slots as u32) & 0x3FF);
+            let int0 = c.runtime.add(0x20);
+            write32(int0, 0x08, 1);
+            write64(int0, 0x10, c.erst);
+            write64(int0, 0x18, c.evt_ring + (ERDP_LEAD * TRB_SIZE) as u64 | (1 << 3));
+            // 7) run
+            write32(c.oper, OP_USBCMD, CMD_RS | CMD_INTE);
+            for _ in 0..5_000_000u32 {
+                if read32(c.oper, OP_USBSTS) & STS_HCH == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if MSI_ON.load(Ordering::Relaxed) != 0 {
+                write32(int0, 0x00, 1 << 1);
+            }
+            slots = c.max_slots;
+            true
+        }
+    };
+    if !recovered {
+        return false;
+    }
+    // 8) 清每槽位端点环登记与 HID 表；枚举由 tick 的端口扫描重做。
+    for slot in 1..=slots.min(64) {
+        ep_rings_remove(slot);
+    }
+    HID_DEVS.lock().clear();
+    ksupport::idt::serial_line("[XHCI] recover: reset done, will re-enumerate");
+    true
 }
 
 fn runtime_base_for(base: *mut u8, caplen: usize) -> *mut u8 {

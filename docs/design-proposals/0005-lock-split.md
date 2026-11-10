@@ -2565,6 +2565,32 @@ gdb 抓栈显示 abort 在 **vCPU 线程（`CPU n/TCG`）** 里"已持 BQL 再�
 - `smpdaemon` 的失败判定已改为"只看 `stage !== shell`"，不再被整段串口日志
   里的历史崩溃字样误伤。
 
+## 12.42 xHCI HCE 自愈（2026-11-10）
+
+失败样本（HID 登录永远等不到输入）的现场：
+
+```
+[XR] stall deq=0x25 cyc=1 erdp=0x79e05d8
+[XR] stall usbsts=0x8001040        ← bit31 + bit12(HCE) + bit6
+[usbdrv] beat rep=0 keys=0 kbd=0 mouse=0
+```
+
+`usbsts` 的 **HCE（Host Controller Error）** 置位后事件环永久停摆，
+usbdrv 拿不到任何键鼠事件；而系统本身是好的（同一镜像串口登录 9 s 进 shell）。
+这不是"启动失败"，但表现为"键盘没反应 / 无法登录"。
+
+修复（`drivers/kernel/xhci/src/driver.rs`）：
+
+1. 新增 `STS_HSE(1<<1)` / `STS_HCE(1<<12)`；
+2. `recover_controller()`：检测到 `HSE|HCE|HCH|!RUN` 时执行
+   **halt → HCRST → 清环/设备上下文/槽位状态 → 重装 DCBAAP/CRCR/CONFIG/
+   ERSTSZ/ERSTBA/ERDP(EHB) → CMD_RS|INTE**，并清掉每槽位端点环与 HID 表；
+3. 在 `hid_report_pop()`（usbdrv ~100ms 轮询）里**限频 10 s** 触发自愈；
+   复位成功后由 `tick()` 的端口扫描重新枚举，键盘自愈。
+
+> 只在进程上下文调用；HCRST 等待有上限（2M 次自旋），失败只打串口不阻塞。
+
+
 
 
 
