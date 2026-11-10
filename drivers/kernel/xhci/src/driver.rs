@@ -1044,8 +1044,11 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                 // 硬件写的 TRB 是什么样"，才能判定是 cycle 错位、ERDP/EHB
                 // 处理问题，还是硬件根本没写到我们看的位置。
                 {
+                    // stall 取证打印开关：默认关闭以免刷屏；排障时改回 true。
+                    const STALL_DUMP: bool = false;
                     static STALL_N: AtomicU32 = AtomicU32::new(0);
-                    if now.saturating_sub(HID_FIRST_NS) > 20_000_000_000
+                    if STALL_DUMP
+                        && now.saturating_sub(HID_FIRST_NS) > 20_000_000_000
                         && now.saturating_sub(HID_LAST_OK_NS) > 2_000_000_000
                         && STALL_N.load(AtomicOrdering::Relaxed) < 6
                     {

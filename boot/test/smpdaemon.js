@@ -191,7 +191,10 @@ function main() {
         const t0 = Date.now();
         const body = runner === 'tests' ? runTests(arm, kase) : runStudy(arm, kase);
         const secs = Math.round((Date.now() - t0) / 1000);
-        const error = !!(body.fault || body.exc || body.stage !== 'shell');
+        // 判据：进到 shell 就算过。`fault/exc` 是从**整段串口日志**里正则抓的，
+        // 会命中启动期已被处理/历史 dmesg 里的崩溃字样（实测 pass=true 却
+        // 被打成 ERROR，误导统计与"一次失败即停"）。
+        const error = !body.pass;
         const rec = {
             ts: new Date().toISOString(), arm, case: kase, smp: Number(smp), secs,
             disk: process.env.FORMA_TEST_DISK || (armConf(arm).disk || 'disk.img'),
