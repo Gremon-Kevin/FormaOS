@@ -63,9 +63,14 @@ cargo check "-Zbuild-std=core,alloc,compiler_builtins" "-Zbuild-std-features=com
 
 宿主 QEMU 自身 abort 时 guest 没有任何记录：串口戛然而止、
 `info registers` 为空、`_login_*.log` 出现 `(qemu exited code=3)` +
-`bql_lock_impl: assertion failed`。本机 PATH 里是 11.0.50 开发快照；
-`D:\qemu-msys2\mingw64\bin\qemu-system-x86_64.exe` 是 **11.0.3 正式版**，
-可用 `QEMU=<该路径>` 指定，但**同样 4/4 abort**（同一断言、同一位置）。
-已排除：MTTCG、`-cpu`、串口后端、`tb-size`、WHPX、`-smp 1`、
-`cache=unsafe`、关闭懒 FPU(#NM)。**先分清宿主/guest 再排查内核**：
-`FORMA_DAEMON_RETRY_QEMU=<n>` 可自动重试宿主 abort。
+`bql_lock_impl: assertion failed`。
+
+**已定位（2026-11-10）**：QEMU 11.0.3 / 11.0.50 本身没问题（只跑 OVMF
+100 s 稳定；仓库还原前的 HEAD 内核也能稳定跑）。该 abort 是**还原进来的
+那份 WIP kernel** 触发的 —— gdb 显示它发生在 vCPU 线程里"已持 BQL 再取
+一次"，guest 无三重错误。以 HEAD 为基座 + 最小修复后不再出现
+（`-m 1G -smp 4`：3/4 直接登录进 shell）。
+
+排障手段：`FORMA_DAEMON_RETRY_QEMU=<n>`（宿主 abort 自动重试）、
+`FORMA_QEMU_TCG_SINGLE`、`FORMA_QEMU_DISPLAY`、`FORMA_QEMU_DEBUG=int,in_asm`
+（QEMU 事件/翻译块日志）。
