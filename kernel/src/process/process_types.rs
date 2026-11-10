@@ -373,6 +373,13 @@ pub struct Thread {
     /// 漏清而把合法线程拒绝激活，服务线程长时间不被调度）。把 owner 和
     /// state 绑在一起看，陈旧 owner 在非 Running 状态下自然失效。
     pub owner_cpu: u8,
+    /// 切换途中（2026-11-10，移植自 0005 §12.36.7）：`pick_next` 把出场线程
+    /// 置 Runnable 并入队时，该线程**仍在原核上执行**（还没真正换栈）。若
+    /// 另一核此刻把它认领走，两核会共用同一个内核栈，trap 帧互相覆盖 →
+    /// `iretq` 到数据/野地址（现场：RIP=0x8001/0x8002、帧里 `rip` 槽等于
+    /// 本核内核栈物理基址）。置位期间任何核都不得认领；由原核在**下一次
+    /// 进入调度点**（此时已不在它的栈上）清位。
+    pub in_transit: bool,
     /// P6：CPU 亲和位码（bit i = 允许核 i），0 = 不限（默认）。
     /// 由 sys_sched_setaffinity 设置；唤醒/选核均按此过滤。
     pub affinity: u64,
@@ -439,6 +446,7 @@ impl Thread {
             pi_waiting_on: None,
             last_cpu: 0,
             owner_cpu: 0,
+            in_transit: false,
     affinity: 0,
             stdin_waiting: false,
             runtime_ticks: 0,

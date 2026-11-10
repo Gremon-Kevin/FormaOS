@@ -1070,6 +1070,17 @@ impl GlobalWriter {
     }
 }
 
+/// 强制释放控制台相关的自旋锁（仅限**致命路径**：即将强杀线程/停机）。
+///
+/// 现场：线程在打印时触发坏帧，强杀会绕过 `SpinLockGuard::drop`，
+/// `WRITER.owner` 永远留在本核；之后任何打印都会命中
+/// `[LOCK] REENTRY addr=...WRITER` 并自旋到死（IF=0，串口/屏幕全静）。
+/// 这里在终结线程前把锁放掉，宁可让正在进行的这一次绘制不完整。
+pub fn force_release_console_locks() {
+    WRITER.0.force_unlock();
+    POINTER.force_unlock();
+}
+
 /// Enable GOP framebuffer mirroring after the kernel has installed its own
 /// page tables. A missing or unsupported framebuffer leaves the legacy VGA
 /// console untouched.

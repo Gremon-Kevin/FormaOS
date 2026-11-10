@@ -83,6 +83,19 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// 无条件放锁。**仅限致命路径**（即将强杀线程/跳过一帧）：强杀会绕过
+    /// `SpinLockGuard::drop`，锁的 owner 会永远留在本核，之后任何一次
+    /// 加锁都是同核重入 → 自旋到死（现场：`[LOCK] REENTRY addr=vga::WRITER`，
+    /// IF=0，串口/屏幕全静）。
+    ///
+    /// 安全性：调用方必须保证"此刻已经没有别的核/中断在依赖这把锁"，且
+    /// 宁可让本次临界区不完整也不能让整机停摆。
+    #[inline]
+    pub fn force_unlock(&self) {
+        self.owner.store(0, Ordering::Release);
+        self.locked.store(false, Ordering::Release);
+    }
+
     /// 同核重入：本核已经持有这把锁。
     ///
     /// 重入必然自旋到死，所以必须在进入自旋**之前**报出来。判断只用

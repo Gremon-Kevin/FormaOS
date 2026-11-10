@@ -473,7 +473,6 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 // 控制流已经跑到非法地址（典型：被写坏的返回地址落进
                 // 0x8000 AP trampoline 死页，现场 RIP=0x8019/0x800a）。
                 // **绝不进 gdb stub**——那是未认证调试口，且会永久等客户端。
-                // 直接留完整现场并停机，供自动化 harness 抓取。
                 super::traps::crash_dump(
                     crate::err::Code::ExcBp,
                     "#BP rip outside code (wild jump)",
@@ -482,6 +481,13 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     f.rflags,
                     None,
                 );
+                // 一次坏帧**不再让整机失去控制台**（0005 §12.36.3/§12.36.4）：
+                // 旧行为是 `cli; hlt` 停掉本核，但**线程可能在打印/持锁途中
+                // 被停住**，WRITER 的 owner 永远留在本核，之后任何打印都会
+                // `[LOCK] REENTRY` 自旋到死（实测：野跳后紧跟
+                // `[LOCK] REENTRY addr=vga::WRITER`，串口/屏幕全静）。
+                // 先强制释放控制台锁，再停本核（其它核继续跑）。
+                crate::vga::force_release_console_locks();
                 loop {
                     unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
                 }
@@ -590,6 +596,9 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
         crate::idt::serial_line(&alloc::format!(
             "[IRET] BAD {}", describe_frame(next_rsp, cur_frame)
         ));
+        // 交付坏帧的线程可能正持控制台锁（打印到一半被写坏）：先释放，
+        // 否则后续任何打印都会同核重入自旋到死（0005 §12.36.4）。
+        crate::vga::force_release_console_locks();
         // 坏帧所在物理页是否还在 PMM 的"已占用"集合里？用裸 out 打两个
         // 单字节标记（串口环可能丢长行）：'U'=仍占用，'F'=已空闲。
         {

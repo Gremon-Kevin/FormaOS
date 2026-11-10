@@ -1178,6 +1178,8 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             crate::err::Code::ExcPf,
             "kernel-mode fault in user syscall -> SIGSEGV process (kernel stays alive)",
         );
+        // 被杀线程可能正持控制台锁：先释放，避免同核重入自旋到死。
+        crate::vga::force_release_console_locks();
         serial_line("[#PF] kernel-mode fault in user syscall -> kill process");
         serial_hex_line("[#PF] pid=", cur_pid as u64);
         serial_hex_line("[#PF] cr2=", cr2);

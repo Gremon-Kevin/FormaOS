@@ -52,6 +52,93 @@ const ALIGN: usize = 8;
 /// physical memory forever.
 const EXPANSION_BIT: u32 = 1 << 1;
 
+// -----------------------------------------------------------------------
+// 页后备 extent 的**延迟**回收（0005 §12.36.5）
+//
+// 立即 `free_frames` 的现场：同一 extent 被二次 free（或某条路径仍持有
+// 指向它的指针）时，那些帧会被 PMM 再次发出去，随后被别的数据结构复用；
+// 崩溃 dump 里"trap 帧的 rip 槽等于内核栈物理基址 / 帧里出现 Thread 字段"
+// 就是这个形态。这里改成退休 2 s 再还，并做幂等去重。
+// -----------------------------------------------------------------------
+const EXTENT_GRAVE_N: usize = 64;
+/// (phys, frames, deadline_ns)；deadline 为 0 表示空槽。
+static EXTENT_GRAVE: SpinLock<[(u64, u32, u64); EXTENT_GRAVE_N]> =
+    SpinLock::new([(0, 0, 0); EXTENT_GRAVE_N]);
+
+/// 退休一个页后备 extent：2 s 后才真正还 PMM。
+fn retire_extent(phys: u64, frames: usize) {
+    if phys == 0 || frames == 0 {
+        return;
+    }
+    let deadline = crate::time::now_ns().saturating_add(2_000_000_000);
+    {
+        let mut g = EXTENT_GRAVE.lock();
+        // 幂等：同一个 extent 重复入队会把同一段帧还两次。
+        if g.iter().any(|e| e.0 == phys) {
+            return;
+        }
+        for slot in g.iter_mut() {
+            if slot.0 == 0 {
+                *slot = (phys, frames as u32, deadline);
+                return;
+            }
+        }
+    }
+    // 队列满（极端）：宁可冒险立即归还，也不能泄漏帧。
+    crate::pmm::free_frames(phys, frames);
+}
+
+/// 排空到期的 extent（调度点调用；`free_frames` 在锁外做）。
+pub fn drain_extents() {
+    let now = crate::time::now_ns();
+    let mut out = [(0u64, 0u32); 32];
+    let mut n = 0usize;
+    {
+        let mut g = EXTENT_GRAVE.lock();
+        for slot in g.iter_mut() {
+            if n >= out.len() {
+                break;
+            }
+            if slot.0 != 0 && slot.2 <= now {
+                out[n] = (slot.0, slot.1);
+                n += 1;
+                *slot = (0, 0, 0);
+            }
+        }
+    }
+    for &(p, f) in out.iter().take(n) {
+        crate::pmm::free_frames(p, f as usize);
+    }
+}
+
+/// 立即回收**所有**退休 extent（不看宽限）。只在分配失败路径调用：
+/// 启动期大量分配-释放 128 KiB 级缓冲时，无条件扣住 2 s 会把 PMM 抽干。
+pub fn drain_extents_all() {
+    loop {
+        let mut out = [(0u64, 0u32); 32];
+        let mut n = 0usize;
+        {
+            let mut g = EXTENT_GRAVE.lock();
+            for slot in g.iter_mut() {
+                if n >= out.len() {
+                    break;
+                }
+                if slot.0 != 0 {
+                    out[n] = (slot.0, slot.1);
+                    n += 1;
+                    *slot = (0, 0, 0);
+                }
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        for &(p, f) in out.iter().take(n) {
+            crate::pmm::free_frames(p, f as usize);
+        }
+    }
+}
+
 fn round_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
 }
@@ -154,7 +241,19 @@ impl KernHeap {
         // For over-aligned requests we allocate extra frames so we can align
         // the payload within the returned block.
         let frames = (8 + HEADER + align + need + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
-        let (block_addr, phys) = match crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames)) {
+        // 内存压力：extent 退休队列里的页先立即归还再重试一次。启动期
+        // （1 GiB/256 MiB）不能无条件扣住 2 s 的已释放页，否则会 OOM。
+        // 这里在堆锁内，**不能**用 format!/任何分配（会重入死锁）。
+        let mut got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+        if got.is_none() {
+            crate::dmesg::log(
+                crate::dmesg::LOG_WARN,
+                "[HEAP] expansion alloc failed: force-drain retired extents, retry",
+            );
+            drain_extents_all();
+            got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+        }
+        let (block_addr, phys) = match got {
             Some(p) => (crate::vmm::phys_win(p) as usize, p),
             None => return ptr::null_mut(),
         };
@@ -197,7 +296,13 @@ impl KernHeap {
                 && phys % page == 0
                 && phys.checked_add(frames as u64 * page).is_some();
             if sane {
-                crate::pmm::free_frames(phys, frames);
+                // 先把 flags 清 0：同一 extent 被二次 free 时会命中上面的
+                // `flags & 1 == 0` 检查，不再把已复用的帧还回 PMM。
+                unsafe {
+                    *(header as *mut u32).add(1) = 0;
+                }
+                // 延迟 2 s 再还 PMM（见 retire_extent 的现场说明）。
+                retire_extent(phys, frames);
             } else {
                 static REPORTED: AtomicBool = AtomicBool::new(false);
                 if !REPORTED.swap(true, Ordering::Relaxed) {

@@ -2731,7 +2731,6 @@ ring-3 帧）上做回退。
 * 内核栈溢出：`used≈4.4 KiB`（1 MiB 栈），栈底哨兵完好。
 
 ### 12.45.5 下一步（按性价比排序）
-
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；
@@ -2740,6 +2739,38 @@ ring-3 帧）上做回退。
    （找出被写坏的槽位边界，从而确定步长与写入宽度）；
 3. 用 `FORMA_QEMU_TRACE=1` + `-d int` 抓一次"野跳到 0x8001"的 TB 序列，
    定位执行流是从哪条 `ret` 出去的（QEMU 的 `in_asm` 日志截取尾部）。
+
+## 12.46 把 §12.36 那组修复真正移植回 HEAD（2026-11-10）
+
+§12.36 是上一轮**验证过有效**的一套；本轮重新排查时它们其实**都没在
+HEAD 里**（HEAD 只有 `drain_table_graveyard`）。现在按原思路落地：
+
+1. **`Thread::in_transit`（§12.36.7，最关键）**：`pick_next` 把出场线程
+   置 Runnable 并入队时，它**仍在原核上执行**（还没换栈）。另一核若此刻
+   认领 → 双核共用同一个内核栈 → trap 帧互相覆盖 → `iretq` 到野地址。
+   现在切出时置位、由原核在下一个调度点（`pick_next` / `idle_wakeup_check`
+   / `activate_and_restore` 入口）清位；`next_runnable` /
+   `activate_and_restore` 拒绝认领在途线程。
+2. **页后备 heap extent 延迟回收（§12.36.5）**：`dealloc` 不再直接
+   `free_frames`，改成 `retire_extent`（2 s、幂等去重），`pick_next` 里
+   `heap::drain_extents()` 排空；分配失败时 `drain_extents_all()` 先归还
+   再重试，避免启动期 OOM。
+3. **激活路径的坏帧拦截（§12.36.4/7）**：`activate_and_restore` 这条
+   阻塞让出/唤醒恢复路径**不经过** trap 出口校验，坏帧在这里必须挡住、
+   放回队列，绝不 `iretq`。
+4. **控制台锁收口（§12.36.4）**：新增 `SpinLock::force_unlock()` 与
+   `vga::force_release_console_locks()`，在致命路径（野跳停机、`[IRET]
+   bad frame`、内核态 #PF 杀进程）释放 `WRITER`/`POINTER` —— 线程在打印
+   途中被杀时 `SpinLockGuard::drop` 不执行，owner 永远留在本核，之后任何
+   打印都会 `[LOCK] REENTRY` 自旋到死。实测正是这个形态：
+   `[LOCK] REENTRY addr=vga::WRITER rip=0x8001`。
+5. **`pmm::frame_in_use` 改 `try_lock`**：崩溃时若正持 PMM 锁，原来的
+   `lock()` 会让 crash dump 自己死锁（`[LOCK] REENTRY addr=pmm::PMM`）。
+
+> 硬件写断点（`dbgwatch` 双槽版）在本机 QEMU 上**4/4 直接把宿主打崩**
+> （`qemu exited code=3`），所以它只能当"上一轮为什么会出现宿主 abort"的
+> 解释，不能作为常驻诊断手段。
+
 
 
 
