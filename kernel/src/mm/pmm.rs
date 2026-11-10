@@ -270,6 +270,13 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
                     for f in start..start + n {
                         mark_used(&mut state, f);
                     }
+                    // 取证（0005 §12.53）：所有 ≥8 帧的连续分配（内核栈/堆
+                    // extent/大缓冲）都留一行，配合 region 打印即可判定
+                    // "extent 与栈是否真的重叠，以及 PMM 认为它们是否 free"。
+                    if n >= 8 {
+                        crate::idt::serial_hex_line("[PMM] contig phys=", (start * PAGE_SIZE) as u64);
+                        crate::idt::serial_hex_line("[PMM] contig frames=", n as u64);
+                    }
                     let refs = frame_refs(&state, start);
                     if refs != 0 {
                         probe_handout((start * PAGE_SIZE) as PhysAddr, refs, caller);
@@ -828,6 +835,15 @@ pub fn init(info: &BootInfo) {
         }
     }
     reserve_bootstrap_ranges(&mut state, info);
+    // 取证：区域划分（first_frame/frame_count）。alloc_contig 按 region
+    // 逐个扫描，如果存在重叠/断裂的区域，同一帧就可能在两个位图里。
+    for (i, r) in state.regions.iter().enumerate() {
+        if i >= 8 {
+            break;
+        }
+        crate::idt::serial_hex_line("[PMM] region first=", (r.first_frame * PAGE_SIZE) as u64);
+        crate::idt::serial_hex_line("[PMM] region frames=", r.frame_count as u64);
+    }
     drop(state);
     publish_lockfree_snapshot();
 }
