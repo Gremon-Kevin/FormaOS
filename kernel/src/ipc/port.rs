@@ -652,6 +652,7 @@ pub fn port_stream_read(id: u32, out: &mut [u8]) -> Result<usize, i32> {
             let front = p.queues[0].front().expect("queue non-empty checked");
             let avail = front.data.len() - p.front_consumed;
             copy = avail.min(out.len() - n);
+            crate::flight::trace_bulk(out.as_ptr() as u64, copy, 3);
             out[n..n + copy]
                 .copy_from_slice(&front.data[p.front_consumed..p.front_consumed + copy]);
             pop = p.front_consumed + copy == front.data.len();

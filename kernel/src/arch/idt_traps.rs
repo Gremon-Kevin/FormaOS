@@ -242,6 +242,10 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
         rflags,
     );
     crate::diag::dump_tail(16);
+    // 飞行环尾部：配合 `flight::trace_bulk` 可以看出崩溃前最后几笔批量写
+    // 落点（是否写进了内核栈帧、长度多少），用来锁定"栈上返回地址被写成
+    // 数据"的写入者（0005 §12.45.6）。
+    crate::flight::dump_tail_serial(48);
     let (cr2, cr3): (u64, u64);
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2);

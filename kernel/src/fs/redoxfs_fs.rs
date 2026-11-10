@@ -611,6 +611,7 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
                             }
                             let rel = (page - win_base) as usize * FILE_CACHE_PAGE;
                             cur_len = (n - rel).min(FILE_CACHE_PAGE);
+                            crate::flight::trace_bulk(cur_data.as_ptr() as u64, cur_len, 2);
                             cur_data[..cur_len].copy_from_slice(&win_buf[rel..rel + cur_len]);
                         }
                         Ok(_) => {}
@@ -628,6 +629,7 @@ fn read_at_system_cached(path: &str, offset: u64, buf: &mut [u8]) -> Result<usiz
             break;
         }
         let available = (len - in_page).min(take);
+        crate::flight::trace_bulk(buf.as_ptr() as u64, available, 1);
         buf[done..done + available].copy_from_slice(&data[in_page..in_page + available]);
         done += available;
         if available < take {
@@ -706,6 +708,7 @@ fn read_at_node_cached(node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, 
                             }
                             let rel = (page - win_base) as usize * FILE_CACHE_PAGE;
                             cur_len = (n - rel).min(FILE_CACHE_PAGE);
+                            crate::flight::trace_bulk(cur_data.as_ptr() as u64, cur_len, 2);
                             cur_data[..cur_len].copy_from_slice(&win_buf[rel..rel + cur_len]);
                         }
                         Ok(_) => {}
@@ -720,6 +723,7 @@ fn read_at_node_cached(node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, 
             break;
         }
         let available = (len - in_page).min(take);
+        crate::flight::trace_bulk(buf.as_ptr() as u64, available, 1);
         buf[done..done + available].copy_from_slice(&data[in_page..in_page + available]);
         done += available;
         if available < take {
