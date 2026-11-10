@@ -2685,6 +2685,63 @@ ring-3 帧）上做回退。
   （`-trace enable=usb_xhci_*`）——判断"问题在 guest 还是 QEMU 侧"的唯一
   可靠手段（TRB 是否被抓取、端点是否 kick、设备 NAK 还是根本不投包）。
 
+## 12.45 剩余野跳的取证现状（2026-11-10 收尾）
+
+`hid` 臂（`-m 1G`、`smp=4`、强制重打过镜像）8 轮：**4 轮进 shell（32 s）**。
+`nohid` 臂（串口登录，xHCI+USB 存储仍在）**4/4，9–10 s**。所以
+"系统能不能起来"与"键鼠输入链路"是两件事，后者才是剩余失败的主因。
+
+### 12.45.1 野跳发生在 AHCI/xHCI 引导 worker 上，不在进程里
+
+崩溃 dump 里的 `PID=1` 是**上一次 `set_current` 的残值**（worker 不在进程
+表内）：新加的 `kstack_phys=0 top=0` 与 `RSP=0xffff800007f38500`（worker
+栈区，与 xHCI 的 `devctx=0xedc0000`/`hidbuf=0xede0000` 相邻）证明现场
+其实是 `run_kernel_worker(ahci_boot_worker)` 的栈；栈上也能看到
+`ahci_boot_worker+0x5d3` / `kernel_worker_return+0x14`。
+
+### 12.45.2 损坏的形态：8 字节步长的 32 位写入
+
+多个样本的"野值"共享同一指纹——**高 32 位被写成小整数、低 32 位保持原样**：
+
+| 现场值 | 高 dword | 低 dword |
+|---|---|---|
+| `0x00000002_3c532ab5` | 2 | `0x3c532ab5`（镜像内，base+0xcab5）|
+| `0x00000004_3c530bc5` | 4 | `0x3c530bc5`（镜像内）|
+| `0x00000003_3c5369f5` | 3 | 镜像内 |
+| `RBP=0x00000001_00000000` | 1 | 0 |
+
+也就是说：有东西按 **8 字节步长往每个 u64 的高半段写 u32**。trap 帧里
+`r15..rax` 正好是 8 字节步长的寄存器槽位，`rip` 的槽位也在其中——
+这解释了"RIP = 小整数 << 32 | 合法内核地址"以及"RIP = 0x8001/0x8002
+（被 0xCC 填满的 AP trampoline 页）"两种形态。
+
+### 12.45.3 崩溃发生在 PMM 锁内
+
+崩溃路径打印 `[LOCK] REENTRY cpu=1 / addr=pmm::PMM / rip=crash_dump+…`：
+故障上下文**正持有 PMM 锁**，crash_dump 里的 `frame_in_use()` 又去拿同一
+把锁（同核重入必然自旋到死，dump 打不出来）。已把 `frame_in_use()` 改成
+`try_lock`（拿不到按"已占用"返回），崩溃路径不再自锁。
+
+### 12.45.4 已否证
+
+* xHCI 的 DMA 页与崩溃内核栈重叠：`pg` 取证显示 xHCI 全部页在
+  `0x79e0000..0xee80000`，崩溃栈在 `0x53a5000` 一带，不重叠；
+* 内核栈"提前释放后复用"：把 `retire_kstack` 改成**永不归还**（泄漏）
+  后仍然复现；
+* 内核栈溢出：`used≈4.4 KiB`（1 MiB 栈），栈底哨兵完好。
+
+### 12.45.5 下一步（按性价比排序）
+
+1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
+   `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
+   看崩溃前最后几条 PMM 操作；
+2. 把 AP trampoline 页的 `0xCC` 填充改回"填 0xCC 但保留一个可识别标记"，
+   或在 `exc_bp` 里对 `RIP∈[0x8000,0x9000)` 直接打印**故障帧前 64 字节**
+   （找出被写坏的槽位边界，从而确定步长与写入宽度）；
+3. 用 `FORMA_QEMU_TRACE=1` + `-d int` 抓一次"野跳到 0x8001"的 TB 序列，
+   定位执行流是从哪条 `ret` 出去的（QEMU 的 `in_asm` 日志截取尾部）。
+
+
 
 
 

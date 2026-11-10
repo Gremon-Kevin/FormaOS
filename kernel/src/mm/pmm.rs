@@ -596,9 +596,15 @@ pub fn kstack_frame_marked_in(phys: u64) -> bool {
 /// 诊断：某物理页当前是否仍被 PMM 视为「已占用」。///
 /// 用于确认"栈被提前还回去"：坏帧所在的页如果已经是 FREE，说明这块内存
 /// 已经被还给了 PMM（随后被堆/页缓存复用），而不是被谁原地写坏。
+///
+/// **崩溃路径专用**：用 `try_lock`——如果崩溃恰好发生在"本核正持 PMM 锁"
+/// 的代码里（实测 `[LOCK] REENTRY addr=pmm::PMM`），自旋就是死锁，连
+/// crash dump 都打不出来。拿不到锁时按"已占用"返回（保守、不改变判读）。
 pub fn frame_in_use(phys: u64) -> bool {
-    let state = PMM.lock();
-    is_used(&state, (phys / PAGE_SIZE as u64) as usize)
+    match PMM.try_lock() {
+        Some(state) => is_used(&state, (phys / PAGE_SIZE as u64) as usize),
+        None => true,
+    }
 }
 
 pub fn total_kb() -> usize {    let state = PMM.lock();
