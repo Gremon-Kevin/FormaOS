@@ -2593,6 +2593,99 @@ usbdrv 拿不到任何键鼠事件；而系统本身是好的（同一镜像串�
 实测（`-m 1G`、`smp=4`、`hid` 键鼠登录）：修复前 2/5（其余卡在 HCE，
 `rep=0`、无提示符）；修复后 **4/4 全部 32–33 s 登录进 shell**。
 
+> **更正（见 §12.44）**：`[XR] stall usbsts=` 这一行读的是 `c.base + 0x04`
+> —— 那是**能力寄存器区**的 HCSPARAMS1（ports=8/slots=64），不是 USBSTS。
+> 所以"bit31+bit12 = HCE"的判读是错的；真正的 USBSTS 要用 `c.oper + 0x04`。
+
+## 12.43 构建缓存陷阱：`[REUSE]` 把源码改动整批丢掉（2026-11-10）
+
+`build.js` 的 `canReuseImage()` 原先把源码最新 mtime 与 **`disk.img` 的
+mtime** 比较。而 guest 每跑一次都会写盘（RedoxFS 事务），`disk.img` 的
+mtime 因此总是"比所有源码都新"——于是**改完驱动源码后紧接着构建，仍然
+直接 `[REUSE] image inputs unchanged`**，镜像里跑的还是旧二进制。
+
+后果：`xhci` kmod 的一整批修复（事件环 pump、命令完成配对、STALL 不重试、
+Link TRB 的 TC 位……）在连续 4 轮测试里**根本没进镜像**，得出"改了没用"的
+错误结论。
+
+修复：基线改成上次构建落盘的 `stamp.builtAt`（写入 `.forma-build-stamp.json`）：
+
+```js
+const builtAt = typeof stamp.builtAt === 'number' ? stamp.builtAt : 0;
+if (builtAt <= 0) return false;
+return newest <= builtAt + 2000;
+```
+
+另外：`FORMA_FORCE_BUILD=1`（或 `--force`）可强制重打；改完驱动务必用它
+跑一轮，或确认日志里没有 `[REUSE]`。
+
+## 12.44 xHCI 事件环/命令环的正确性修复（2026-11-10）
+
+### 12.44.1 事件等待循环只消费自己关心的事件类型
+
+`cmd_wait_dl` 只消费 `CMD_COMPLETE`、`control_transfer_once`/`ep_xfer_spin`
+只消费 `TRANSFER`。队头一旦是 `Port Status Change` 或另一类完成事件，
+等待方就空转到超时；事件环同时继续积压，256 条后 QEMU 置 HSE/HCE，
+**之后所有事件（含键鼠报表）不再投递**——"提示符在、键盘没反应"。
+
+改为单一 `evt_pump_one()`：**任何**事件类型都消费并推进 ERDP；命令完成
+记进 `cmd_seq/cmd_cc/cmd_slot/cmd_done_trb`，传输完成记进 `tf_log[]`，
+各等待方按 `(slot, ep)` / TRB 物理地址匹配。`drain_events()` 变成
+"一直 pump 到环空"。
+
+### 12.44.2 命令完成必须按 TRB 地址配对
+
+旧实现"看到任意 CMD_COMPLETE 就当自己这条命令成功"。超时/重试后，
+上一条命令的迟到完成会被当成下一条的结果 → 拿到错的 slot/cc →
+后续 `DCBAA[slot]`、设备上下文、`disable_slot` 全落在错误槽位。
+QEMU trace 实证：`usb_xhci_slot_disable slotid 20/21/.../29` —— 这些槽位
+从未被 Enable 过（QEMU 的槽位号只增不回卷），正是错配的完成事件带来的
+野 slot id。现在 `cmd_submit` 返回命令 TRB 物理地址，完成事件按
+`dword0/1 == addr & !0xF` 配对，不匹配的事件只推进序列号、不采信。
+
+### 12.44.3 命令环 Link TRB 缺 TC 位
+
+`init()`/`recover_controller()` 写命令环 Link TRB 时用的是 `0x1801`
+（type=6, cycle=1，**TC=0**）。控制器走到环尾不会翻转 cycle 并回卷，
+而我们按"已回卷"用新 cycle 写环首 → 两边期待不一致，命令环停摆。
+改为 `0x1803`（TC=1），与端点环（`ep_ring_for` 一直是 `0x1803`）一致。
+
+### 12.44.4 STALL 不应重试
+
+`usb-tablet` 不支持 boot 协议的 `SET_PROTOCOL`（setup0=0x0b21），
+QEMU 回 `cc=6`(STALL)。旧实现把它当"暂时性错误"，重试 3 次、每次都做
+`Reset Endpoint` + `Set TR Dequeue Pointer` + 2M 次自旋：白烧命令环条目、
+把枚举拖长 ~1.5 s，还会和命令完成配对互相污染。现在 `control_transfer`
+对 `cc==6` 直接返回，由调用方（HID 类请求）忽略。
+
+### 12.44.5 槽位所有权防线
+
+`disable_slot()` 增加 `slot_state[slot] != 0` 守卫：野 slot id 既不发
+`Disable Slot`（会误关别人的槽位），也不把它 `dev_ctx` 的物理页还回 PMM
+（那一页随后可能变成内核栈/堆，而 QEMU 还会按 DCBAA 往里 DMA 1 KiB）。
+
+### 12.44.6 每线程 trap 帧
+
+`block_and_restart_syscall()` 用 per-CPU 的 `current_trapframe` 做
+`(*fr).rip -= 2`。切线程时该指针没跟着换 → 被切走的线程在内核里恢复执行
+（阻塞 syscall 重放）时会改写**别人栈上的返回地址**。现在调度器在
+`pick_next`/`activate_and_restore` 里按新线程的
+`kernel_stack_top - sizeof(TrapFrame)` 重设，并且只在 `cs==0x23`（真正的
+ring-3 帧）上做回退。
+
+### 12.44.7 诊断工具（本轮新增）
+
+* 崩溃 dump 的 `bt:` 只保留落在 **`.text`** 的 qword（`linker.ld` 新增
+  `__text_start/__text_end`），并按 `相对 RSP 的偏移:镜像内偏移` 打印，
+  可直接对 `boot/test/sym.js` 的 `resolveCode()` 符号化；
+* dump 追加 `kstack_phys/top/used`、栈底哨兵状态、`[FAULT] pf frame=`；
+* xHCI 打印自己的 DMA 页物理地址（`pg dcbaa/cmd/evt/erst/inctx/devctx/
+  hidbuf/hidring`），用于判定"设备 DMA 页是否与某个 1 MiB 内核栈重叠"；
+* `boot/test/testlib.js` 支持 `FORMA_QEMU_TRACE=1`
+  （`-trace enable=usb_xhci_*`）——判断"问题在 guest 还是 QEMU 侧"的唯一
+  可靠手段（TRB 是否被抓取、端点是否 kick、设备 NAK 还是根本不投包）。
+
+
 
 
 

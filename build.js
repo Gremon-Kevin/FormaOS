@@ -139,9 +139,14 @@ function canReuseImage(profile) {
     if (stamp.profile !== profile) return false;
     const includeTests = profile.startsWith('test:');
     const newest = newestImageInput(includeTests);
-    const diskMtime = fs.statSync(DISK).mtimeMs;
-    // 2s tolerance for filesystem timestamp granularity.
-    return newest <= diskMtime + 2000;
+    // 基线必须是**上次构建完成的时刻**，不能用 disk.img 的 mtime：
+    // guest 每次运行都会写盘（RedoxFS 事务），disk.img 的 mtime 会被推到
+    // "比所有源码都新"，于是下一次构建直接 `[REUSE]`，把源码改动全部
+    // 丢掉（实测：改完 xhci kmod 后连跑 4 轮，镜像里始终是旧 kmod）。
+    // 2s 容差只用于文件系统时间戳粒度。
+    const builtAt = typeof stamp.builtAt === 'number' ? stamp.builtAt : 0;
+    if (builtAt <= 0) return false;
+    return newest <= builtAt + 2000;
 }
 
 function markImageBuilt(profile) {
