@@ -2891,6 +2891,28 @@ free；`drain_extents*` 变成空操作）。extent 只在堆增长时产生、�
 * 栈帧：已打标 ⇒ `free_frame` 拒绝释放 ⇒ 永不重新分配；
 * 堆 extent 帧：永不 `free_frames` ⇒ 永不重新分配。
 
+实测（同一命令，8 轮 `hid @ smp=4`）：**6/8**（33–34 s 进 shell），
+其中第 5、6 轮虽然记录了 `#UD`/`#PF`，**仍然成功登录** —— 说明
+§12.36 的"坏帧只停本核 + 先放控制台锁"也在起作用。
+
+### 12.51 再收一层：内核栈彻底不归还
+
+仍有 1/8 的 `#BP` 野跳，且 `kstack_phys=0`（受害者是**不在进程表里的
+worker/idle 栈**）。即便已打标，退休队列与错误路径仍可能把栈帧还回去。
+`retire_kstack` 的 `KSTACK_NEVER_FREE` 置 **true**：内核栈**永不归还**
+PMM（1 MiB/线程、启动期 <30 线程 ≈ 30 MiB 泄漏），换取
+"栈绝不可能被复用"的硬保证。
+
+### 12.52 仍剩两类（各 ~1/8）
+
+| 形态 | 现场 | 下一步 |
+|---|---|---|
+| 野跳（`#BP rip outside code`，`kstack_phys=0`） | worker/idle 栈被覆盖 | 用 `gdbwatch.js` 盯该栈顶（地址可复现）抓写入者 |
+| 控制台静默（`typed_bytes=0`，`xh_diag/xr_diag` 在场） | 无崩溃，XHCI 与 HID 环都在轮询，但 tty 一行都不输出 | tty 侧定点取证（是否卡在 pty/port 读之外的地方） |
+
+工具已沉淀：`boot/test/gdbwatch.js`（GDB-RSP + `Z2` TCG 写断点）+
+`FORMA_QEMU_GDB=1`，受害者地址每次引导一致，单轮 3 分钟即可定位写入者。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；
