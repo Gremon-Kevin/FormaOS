@@ -2525,6 +2525,47 @@ QEMU 的 exe 被 strip（只有导入表），无法把 #5..#17 还原成函数�
 （`-m 1G`）会踩的形态。已改为按 `boot_info::kernel_image()` 的实际加载区间
 判定（保留旧的 `[128MB,512MB)` 作为兼容兜底）。
 
+## 12.40 结论与基线重建（2026-11-10）
+
+### 12.40.1 二分：回归来自还原的 WIP kernel
+
+用同一份 QEMU 11.0.3、同一套测试链对照：
+
+| kernel | userspace | 结果 |
+|---|---|---|
+| **HEAD `dab6b61`（还原前）** | HEAD | **不 abort**（92 s+，只有一个 guest #PF） |
+| 还原树 kernel | HEAD | **2/2 8 s 宿主 abort** |
+| 还原树 kernel | 还原树 | 8 s abort |
+
+gdb 抓栈显示 abort 在 **vCPU 线程（`CPU n/TCG`）** 里"已持 BQL 再取一次"，
+且 `-d int` 无 `Triple fault`/`CPU Reset` —— 是 guest 跑到某一步让 QEMU
+重入，不是 guest 三重错误。也否证了：AP 首次进用户态时 GDT/IDT/TR/rsp0
+不合法（`[UE]` 探针显示全部 mapped + rsp0 可写）。
+
+### 12.40.2 处理：以 HEAD 为基座，只移植"确定有价值"的最小修复
+
+1. `code_ptr_valid` 用实际内核镜像区间（`-m 1G` 必需）；
+2. `sys_munmap` + `unmap_user_pages` 补 `USER_BASE` 下界；
+3. `platform/time.rs` 除零保护；
+4. `clone_subtree` 不把内核 supervisor 表项标成 `COW|USER`；
+5. `KSTACK_FRAMES` 128 → **256（1 MiB）**；
+6. fd 表改为 **PMM 连续帧、永不释放**（原堆 extent 会被野 free 复用）。
+
+实测（`-m 1G`、`smp=4`、`hid` 臂）：**3/4、2/2 直接登录进 shell（33 s）**，
+**0 次宿主 abort**。剩余失败是 guest 侧：
+- xHCI `HCE`（Host Controller Error，`usbsts=0x8001040`）→ 事件环停摆 →
+  HID 输入断流 → 登录拿不到输入（这正是"无法登录"的原始形态，但与启动无关）；
+- 偶发取指 #PF（`CR2==RIP` 落在镜像外）→ 返回地址被写野。
+
+### 12.40.3 教训
+
+- 大改动（TLB shootdown/guard 页/in_transit/自愈）混在一起时，一旦触发
+  宿主 abort 就完全看不到 guest 现场；**先回到能跑的 HEAD，再逐个加回**，
+  每加一个都跑 `-m 1G -smp 4` 的 3~4 轮。
+- `smpdaemon` 的失败判定已改为"只看 `stage !== shell`"，不再被整段串口日志
+  里的历史崩溃字样误伤。
+
+
 
 
 
