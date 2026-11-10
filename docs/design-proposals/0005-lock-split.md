@@ -2768,6 +2768,41 @@ ring-3 帧）上做回退。
 2. 野跳时在 `crash_dump` 里 `flight::dump_tail(64)`（已有工具）；
 3. 只要看到"某次拷贝的 dst 落在该核内核栈区间"，写入者就锁定了。
 
+### 12.45.7 飞行环追踪批量写：溢出假说被否证（2026-11-10）
+
+`flight::trace_bulk(dst, len, site)` 只在"目的地落在内核栈帧"时记一条
+（code 90），并单独判定"这次写是否跨过本核栈顶"（code 91 + 92 = 栈顶）。
+插入点：redoxfs 页缓存→调用方缓冲（site 1）、窗口→`cur_data`（site 2）、
+port→`buf`（site 3）。崩溃 dump 里 `dump_tail_serial()` 打尾部 + 全环扫
+OVERRUN。
+
+实测（6 轮 `hid @ smp=4`，3 轮通过）：
+
+```
+OVERRUN(bulk crossing stack top): 0
+bulk tail: site=1 len=4096 dst=0x54e72d8  x38
+           site=2 len=4096 dst=0x54e4bd8
+           site=1 len=56   dst=0x54e7d00  x36
+           site=2 len=4096 dst=0x55e4958 ...
+```
+
+结论：**这批拷贝全部 ≤4096 且没有一次跨过栈顶** ——
+上一轮"内核栈被 4 KiB 读缓冲写穿"（§12.33.3 的 A 形态）在本树
+（`KSTACK_FRAMES=256`，1 MiB）**已经不再成立**，野跳另有写入者。
+
+> 踩过的坑：code 50/51/52 **已被 redoxfs 写路径占用**
+> （`trace(50,(pid<<32)|node)`、`51=len`、`52=first8`），第一版直接撞号，
+> 解出来是一堆 `site=pid / len=node / 0x20534f616d726f46("FormaOS ")`。
+> 现改用 90/91/92。
+
+### 12.45.8 还剩一个 CPU 侧看不见的写入者：设备 DMA
+
+`enumerate_port` 把**栈上**的 18 字节设备描述符 / 64 字节配置描述符
+直接当 DMA 缓冲交给 xHCI（`dma_phys(desc.as_mut_ptr())`）。设备若多写
+一个字节就直接写穿内核栈，而这类写**不经过 CPU**，飞行环追不到。
+已在这两块缓冲尾部加 16 字节 canary（`0xC7`），传输后回查并打印
+`[XHCI] DEVICE DMA overran desc/cfg buf slot=`。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；

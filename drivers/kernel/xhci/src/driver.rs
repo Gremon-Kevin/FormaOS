@@ -2715,15 +2715,30 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     c.slot_state[slot] = 2;
 
     // 4) GET_DESCRIPTOR(Device, 18B):确认设备可达
-    let mut desc = [0u8; 18];
+    //
+    // **canary**：这个 18 字节缓冲是**设备 DMA 的目的地**（control_transfer
+    // 把栈地址换算成物理地址交给 xHCI）。设备若多写一个字节，就直接写穿
+    // 内核栈——CPU 侧的 bulk 拷贝追踪看不到这种情况（写入者是设备）。
+    // 尾巴留 16 字节 canary，传输后回查。
+    let mut desc = [0u8; 18 + 16];
+    desc[18..].fill(0xC7);
     let setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
     match control_transfer(c, slot, setup, desc.as_mut_ptr(), 18, true) {
         Ok(_) => {}
-        Err(_) => fail!(()),
+        Err(_) => {
+            if desc[18..].iter().any(|&b| b != 0xC7) {
+                ksupport::idt::serial_hex_line("[XHCI] DEVICE DMA overran desc buf slot=", slot as u64);
+            }
+            fail!(())
+        }
     };
+    if desc[18..].iter().any(|&b| b != 0xC7) {
+        ksupport::idt::serial_hex_line("[XHCI] DEVICE DMA overran desc buf slot=", slot as u64);
+    }
 
     // 5) HID 探测:配置描述符头(9B)→ 总长 → 全量解析接口/端点
-    let mut cfg = [0u8; 64];
+    let mut cfg = [0u8; 64 + 16];
+    cfg[64..].fill(0xC7);
     let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x09, 0x00];
     if control_transfer(c, slot, setup, cfg.as_mut_ptr(), 9, true).is_err() {
         fail!(());
@@ -2732,6 +2747,9 @@ unsafe fn enumerate_port(c: &mut XhciController, port: usize, speed: u8) -> Resu
     if total > 1 && total <= 64 {
         let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total as u8, 0x00];
         let _ = control_transfer(c, slot, setup, cfg.as_mut_ptr(), total, true);
+    }
+    if cfg[64..].iter().any(|&b| b != 0xC7) {
+        ksupport::idt::serial_hex_line("[XHCI] DEVICE DMA overran cfg buf slot=", slot as u64);
     }
     // 解析:接口类 3(HID:protocol 1=键/其余=定位)与类 8(MSC,双 bulk)
     let mut hid_kind = 0u8;
