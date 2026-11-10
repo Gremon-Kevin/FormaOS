@@ -61,13 +61,10 @@ pub fn retire_kstack(phys: u64) {
     // 用于区分"野跳来自栈被提前释放后复用"与"栈被别的写者原地写坏"：
     // 只泄漏、不复用。若野跳消失，根因就是复用时机；若仍在，就是别的写者。
     // 1 MiB/线程，启动期线程数有限（实测 <60），暂时可承受。
-    // 内核栈**永不归还** PMM（0005 §12.51）。
-    //
-    // 即使已经打标 + `free_frame` 守卫，仍然存在"退休队列/错误路径把栈帧
-    // 还回去"的窗口；而任何一次复用都会让 trap 帧被数据覆盖 → 野跳。
-    // 1 MiB/线程、启动期线程数有限（实测 <30），泄漏 ~30 MiB，
-    // 换来的是"栈绝不可能被复用"这一硬保证。
-    const KSTACK_NEVER_FREE: bool = true;
+    // 内核栈延迟回收（2 s 宽限 + 幂等去重）。实测把它改成"永不归还"
+    // （true）反而变差（3/7 vs 6/8）——启动期泄漏 1 MiB/线程会加剧内存
+    // 压力、改变分配顺序，把别的窗口暴露出来。保持 false。
+    const KSTACK_NEVER_FREE: bool = false;
     if KSTACK_NEVER_FREE {
         static LEAKED: AtomicU32 = AtomicU32::new(0);
         let n = LEAKED.fetch_add(1, Ordering::Relaxed);
