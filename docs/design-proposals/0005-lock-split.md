@@ -2834,6 +2834,42 @@ API**：要么是空闲链被外部写坏（`next`/`size` 被别的写者改了�
 > 受害者地址是**每次引导都相同**的（`pf frame=0xffff8000053a4ef8`、
 > `[IRET] BAD rsp=0xffff8000053a4f28` 在多次引导里一致），可以直接指定。
 
+### 12.49 **野跳根因定位并修复**（2026-11-10）
+
+按上面的方案落地：`boot/test/gdbwatch.js`（极简 GDB-RSP 客户端，`Z2`
+= QEMU **TCG 写断点**，不碰 guest 的调试寄存器 → 不会触发宿主 BQL abort）
++ `testlib.js` 的 `FORMA_QEMU_GDB=1`（`-S -gdb tcp::1234`）。
+
+**抓到的现场**（`boot/test/_gdbbits.log`，184 次命中，只有 5 个不同 RIP）：
+
+```
+hit#1 rip=0x3c564298 rsp=0x3c7f3400 rdi=0xffff800005281010 rsi=0x5281103 rdx=0x300000 rcx=0x123e4d
+hit#2 … 同上（rcx 逐次变化）
+…
+hit#181 rip=0x3c6065d1 rsp=0xffff8000053a4f10 rdi=0xffff8000053a4f28 …
+（后者 = trap_handler+0x2001 的压栈，合法）
+```
+
+- 前者（`kernel_main_impl+…`，偏移受一次未重编影响略有偏差）**`rdi=0x5281010`、
+  `rdx=0x300000`（3 MiB）** —— 一次 3 MiB 的 `memcpy`；
+- 它的目标区间 `0x5281010..0x5581010` **完整覆盖了 init 的内核栈
+  `0x52a5000..0x53a5000`**（两者只差 147 KiB）。
+
+**根因**：`main.rs` 为 init 分配内核栈时只调了 `kstack_guard_init`，
+**漏了 `kstack_mark`** —— 于是这块 1 MiB 从没进 `KSTACK_MAP`，
+`kstack_frame_marked_in()` 恒为 false，PMM 把它当空闲再次发出去；
+堆扩一个 3 MiB 连续 extent 正好落在上面，**memcpy 把 init 栈顶的 trap 帧
+整块盖掉**，下一次 `ret`/`iretq` 就跳到野地址。
+
+同一个漏项还有一处：**`smp.rs` 的 AP 内核栈**（`AP_STACK_FRAMES`）也只
+分配没打标 —— AP 上同样跑用户线程，栈被复用就是同样的野跳。
+
+**修复**：两处都改成 `pmm::kstack_mark(phys, frames)`（它内部已包含
+`kstack_guard_init` + 摘恒等别名）。至此**五种内核栈分配点
+（init / AP / clone / fork / worker）全部打标**，PMM 再也不可能把任何
+一侧的栈帧发出去；万一还有遗漏，`probe_kstack_handout` 会直接打印
+`[PMM] handout of KSTACK frame`。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；

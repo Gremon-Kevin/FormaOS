@@ -243,6 +243,11 @@ pub fn start_aps() {
             }
         };
         let stack_top = crate::vmm::phys_win(stack_phys) as u64 + (AP_STACK_FRAMES as u64) * 4096;
+        // **必须打标**（0005 §12.49，野跳根因之二）：AP 的内核栈同样要进
+        // `KSTACK_MAP`，否则 PMM 会把这几页当空闲再发出去（先前只有
+        // fork/clone/worker/init 打标，**AP 栈漏了**）。AP 上跑用户线程，
+        // 栈被复用 = 同样的"trap 帧被数据覆盖 + 野跳"。
+        crate::pmm::kstack_mark(stack_phys, AP_STACK_FRAMES);
 
         unsafe {
             let bd = (TRAMPOLINE_PA + BOOTDATA_OFF) as *mut ApBootData;

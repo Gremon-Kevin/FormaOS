@@ -518,6 +518,11 @@ class Vm {
       '-m', this.mem,
       '-smp', String(this.smp),
       '-display', process.env.FORMA_QEMU_DISPLAY || 'none',
+      // GDB 写断点取证：`FORMA_QEMU_GDB=1` 时开 gdbstub 并**暂停在复位**，
+      // 由 boot/test/gdbwatch.js 设 TCG 写断点（Z2）后再放行。
+      ...(process.env.FORMA_QEMU_GDB
+        ? ['-S', '-gdb', 'tcp::' + (process.env.FORMA_QEMU_GDB_PORT || '1234')]
+        : []),
       // xHCI 追踪：`FORMA_QEMU_TRACE=1` 时把 usb_xhci_* 事件写成文件，
       // 用于回答"问题在 guest 还是 QEMU 侧"：TRB 被抓取了吗、端点被 kick
       // 了吗、设备是 NAK 还是根本不投包。默认文件名带 run idx，避免

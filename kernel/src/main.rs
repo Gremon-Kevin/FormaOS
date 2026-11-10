@@ -447,7 +447,16 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
 
                 let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES))
                     .expect("no memory for init kernel stack");
-                pmm::kstack_guard_init(kern_stack_phys);
+                // **必须打标**（0005 §12.49，野跳根因）：
+                // fork/clone/sys_proc/smp 的内核栈都走 `kstack_mark`，**只有
+                // init 的引导栈漏了**。没打标 → `kstack_frame_marked_in()`
+                // 恒为 false → PMM 把这块 1 MiB 当空闲再发出去；现场正是
+                // 一个 3 MiB 的堆 extent（0x5281010 起）盖住了 init 的栈
+                // （0x52a5000..0x53a5000），栈顶 trap 帧被数据填满 →
+                // `ret`/`iretq` 跳到野地址（RIP=0x8001/0x2_3c532ab5）。
+                // TCG 写断点（Z2）抓到的写入者就是这次 memcpy：
+                //   rdi=0xffff800005281010 rdx=0x300000（3 MiB）
+                pmm::kstack_mark(kern_stack_phys, process::KSTACK_FRAMES);
                 let kern_stack_top =
                     vmm::phys_win(kern_stack_phys) as u64 + (process::KSTACK_FRAMES as u64) * 4096;
 
