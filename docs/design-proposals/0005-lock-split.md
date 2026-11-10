@@ -2803,6 +2803,37 @@ bulk tail: site=1 len=4096 dst=0x54e72d8  x38
 已在这两块缓冲尾部加 16 字节 canary（`0xC7`），传输后回查并打印
 `[XHCI] DEVICE DMA overran desc/cfg buf slot=`。
 
+### 12.45.9 指纹对上代码：内核堆的块头就是"u32 + 8 字节步长"（2026-11-10）
+
+`mm/heap.rs` 的块头布局：
+
+```rust
+*h        = need as u32;   // 偏移 +0：大小
+*h.add(1) = 1;             // 偏移 +4：flags（1 = 在用）
+```
+
+所以只要这个头**落在某个 8 字节槽位的 +4 处**，槽位就变成
+`(size << 32) | 旧低半` —— 而 size 是 2/4 字节的小分配时，正好得到
+`0x00000002_3c532ab5` / `RBP=0x00000001_00000000` 这类现场值。
+也就是说：**野跳的写入者极可能就是堆分配器**（把块头/FreeNode 写进了栈）。
+
+据此加了三道**硬防线**（`2490895`）：
+
+1. `dealloc(ptr)`：`ptr` 落在内核栈帧 → 打印 `[HEAP] dealloc of KSTACK
+   pointer` + 周围 8 个 qword 原样，**直接返回**（绝不把栈地址当堆块）；
+2. `alloc` 命中空闲链节点时：节点地址落在内核栈 → 打印并拒绝分配；
+3. bump / expansion 路径：分配出来的块落在内核栈 → 打印并拒绝。
+
+实测 6 轮：**`[HEAP]` 一条都没触发**（3/6 通过）。所以写入者**没有走堆
+API**：要么是空闲链被外部写坏（`next`/`size` 被别的写者改了），要么根本
+不是堆。
+
+> 下一步只剩最后一条能定死写入者的路：QEMU **TCG 写断点**（`gdbstub` 的
+> `Z2`，不走 guest DR，因此不会像 `dr0` 那样把宿主打崩）。本机没有 gdb，
+> 需要一个极简的 GDB-RSP 客户端（`$Z2,addr,len` → `c` → 读命中时的 RIP）。
+> 受害者地址是**每次引导都相同**的（`pf frame=0xffff8000053a4ef8`、
+> `[IRET] BAD rsp=0xffff8000053a4f28` 在多次引导里一致），可以直接指定。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；
