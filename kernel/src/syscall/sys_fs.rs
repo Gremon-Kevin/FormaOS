@@ -684,9 +684,27 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             let mut total = 0usize;
             while total < want {
                 let chunk = (want - total).min(4096);
+                // 取证（0005 §12.33.6 的下一步）：这条是最深的读路径，A 形态的
+                // 现场是"栈上返回地址被写成文件/字体数据"。在**请求长度之后**
+                // 的整段填 0x5A，读完回查——只要 `vfs::read` 越过 `buf.len()`
+                // 写，就立刻现形（而不是等几百次调用后才野跳）。
+                kbuf[chunk..].fill(0x5A);
                 match vfs::read(vfd as usize, &mut kbuf[..chunk]) {
                     Ok(0) => break,
                     Ok(r) => {
+                        if kbuf[chunk..].iter().any(|&b| b != 0x5A) {
+                            static N: core::sync::atomic::AtomicU32 =
+                                core::sync::atomic::AtomicU32::new(0);
+                            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                                crate::idt::serial_line(
+                                    "[STACK] sys_read: vfs::read wrote past buf.len()",
+                                );
+                                crate::idt::serial_hex_line("[STACK] chunk=", chunk as u64);
+                                crate::idt::serial_hex_line("[STACK] ret=", r as u64);
+                                crate::idt::serial_hex_line("[STACK] want=", want as u64);
+                            }
+                            return EIO;
+                        }
                         if copy_to_user(buf_ptr + total as u64, &kbuf[..r]).is_err() {
                             return if total > 0 { total as i32 } else { EFAULT };
                         }
@@ -950,7 +968,30 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             let mut kbuf = [0u8; 4096];
             loop {
                 match crate::pty::pty_read_slave(idx as usize, &mut kbuf[..n]) {
-                    Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => return 0, // EOF
+                    Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => {
+                        // 取证：slave 读到 EOF 会让 login/shell **立刻退出**
+                        // （现场 `[sysmgr] login exited code=0 restart=yes`）。
+                        // 真正的 EOF 只应发生在 master 全关；把当时的引用计数
+                        // 打出来，才能区分"真关闭"与"refs 被算成 0"。
+                        static N: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::idt::serial_hex_line("[pty] slave EOF idx=", idx as u64);
+                            crate::idt::serial_hex_line(
+                                "[pty] master_refs=",
+                                crate::pty::pty_master_refs(idx as usize) as u64,
+                            );
+                            crate::idt::serial_hex_line(
+                                "[pty] slave_refs=",
+                                crate::pty::pty_slave_refs(idx as usize) as u64,
+                            );
+                            crate::idt::serial_hex_line(
+                                "[pty] pid=",
+                                crate::sched::current_pid() as u64,
+                            );
+                        }
+                        return 0;
+                    } // EOF
                     Ok(0) => {
                         if nonblock {
                             return EAGAIN;

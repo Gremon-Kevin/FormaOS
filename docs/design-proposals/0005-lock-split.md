@@ -2730,7 +2730,44 @@ ring-3 帧）上做回退。
   后仍然复现；
 * 内核栈溢出：`used≈4.4 KiB`（1 MiB 栈），栈底哨兵完好。
 
-### 12.45.5 下一步（按性价比排序）
+### 12.45.6 吸收 ses_e5b6c8… 的经验 + 两个否证（2026-11-10）
+
+上一轮验证有效的清单（来自 ses_e5b6c8f11ffe1srxtLgICSiTx6 的结论）：
+`KSTACK_FRAMES` 扩容 + 栈底守卫、trampoline `int3` 野跳捕获、pty 读 100 ms
+兜底、tty 字体预热移出登录关键路径、xHCI 每槽设备上下文/DMA/命令环 cycle。
+逐条核对：**这些在本树里都已就位**（栈是 1 MiB，比当时的 512 KiB 更大；
+串口输出已有 `MAX_SERIAL_CALL=8192` + 20 000 次轮询上限）。
+
+按该会话推荐的"下一步"补了两个**从未做过的判据**，本轮都拿到否证：
+
+1. **`sys_read` 最深读路径越界写**（`sys_read → vfs::read` 的 4 KiB 栈
+   `kbuf`）：读完回查"请求长度之后"是否被写过。
+   实测 `kbuf_overrun = 0`（6 轮全部）→ **`vfs::read` 没有越过 `buf.len()`**。
+2. **pty slave 伪 EOF**：slave 读到 0 且 `master_refs==0` 时会把
+   `[pty] slave EOF idx/master_refs/slave_refs/pid` 打出来（login/shell
+   拿到 EOF 会立刻退出，现场正是 `login exited code=0`）。
+   实测 `ptyEOF = 0` → **不是伪 EOF**。
+
+同时把两处诊断固化下来（`sys_read` 的 kbuf canary、`PtySlave` EOF 现场）。
+
+### 现在的定论
+
+6 轮 `hid @ smp=4`（本构建）：**2 轮通过，4 轮失败，且 4 个失败样本里
+100% 带野跳**（`#BP rip outside code` ×3、`#UD 0xca` ×1）。也就是说：
+
+> 剩下的所有失败都能追到同一次野跳；野跳一旦发生，本核按 §12.36.4
+> 的处置会停掉（先释放控制台锁），于是"提示符在、输入不回显"。
+
+### 下一步（唯一主线）
+
+用飞行环把野跳前的最后几条**写栈**操作留住，而不是再猜：
+
+1. `flight::trace` 已经在（41 个聚合 id）。给 `vfs/redoxfs` 的
+   `copy_from_slice`、`pty_*` 的 `kbuf` 拷贝、以及 `sys_read` 各分支
+   加一条 `trace(50, len<<32 | dst_phys_low)`；
+2. 野跳时在 `crash_dump` 里 `flight::dump_tail(64)`（已有工具）；
+3. 只要看到"某次拷贝的 dst 落在该核内核栈区间"，写入者就锁定了。
+
 1. 在 `pmm` 的 `alloc_one/alloc_contig/free_frame/free_frames` 入口记录
    `RIP`（用 `#[track_caller]` 已有 `caller`）到飞行环，野跳后用飞行环
    看崩溃前最后几条 PMM 操作；
