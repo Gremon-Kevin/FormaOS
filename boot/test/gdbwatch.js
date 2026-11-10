@@ -102,15 +102,39 @@ function parseRegs(hex) {
 
   let hits = 0;
   let prev = '';
+  const rd64 = async (addr) => {
+    // m<addr>,<len>：长度 0x20 = 4 个 qword。
+    const hex = await rsp.send(`m${addr.toString(16)},20`);
+    if (!/^[0-9a-f]{64}$/i.test(hex)) return null;
+    const out = [];
+    for (let i = 0; i < 4; i++) {
+      let v = 0n;
+      for (let b = 7; b >= 0; b--) v = (v << 8n) | BigInt(parseInt(hex.slice(i * 16 + b * 2, i * 16 + b * 2 + 2), 16));
+      out.push(v);
+    }
+    return out;
+  };
   for (;;) {
     const payload = await new Promise((res) => { rsp.waiter = res; });
     if (!payload.startsWith('T') && !payload.startsWith('S')) { note('stop: ' + payload); continue; }
+    // 关键：T 包里的 thread:<id> 才是**触发**这次 stop 的 vCPU。不选它，
+    // 'g' 拿到的是 QEMU 当前选中的 CPU（默认 cpu0）；SMP 下写者可能在其
+    // 它核上，rip/rdi 会张冠李戴。QEMU 11.0.3 实测这里不带 thread:（tid=?），
+    // 那就只能读到当前核——至少在带的时候按它选，并在行里留痕。
+    // 同时读回被监视窗口的内容：同一地址先后被两条路径写时，能把
+    // "写入值" 和 "写者 rip" 对上（本次现场：窗口里出现后来变成野跳
+    // RIP 的那个用户态地址）。
+    const tid = (payload.match(/thread:([0-9a-f]+)/i) || [])[1];
+    if (tid) await rsp.send('Hg' + tid);
     const g = await rsp.send('g');
     const r = parseRegs(g);
+    const mem = await rd64(base);
     hits++;
-    const line = `hit#${hits} rip=0x${r.rip.toString(16)} rsp=0x${r.rsp.toString(16)} ` +
+    const vals = mem ? mem.map((v) => '0x' + v.toString(16)).join('/') : '??';
+    const line = `hit#${hits} tid=${tid || '?'} rip=0x${r.rip.toString(16)} rsp=0x${r.rsp.toString(16)} ` +
       `rdi=0x${(r.rdi || 0n).toString(16)} rsi=0x${(r.rsi || 0n).toString(16)} ` +
-      `rdx=0x${(r.rdx || 0n).toString(16)} rcx=0x${(r.rcx || 0n).toString(16)}`;
+      `rdx=0x${(r.rdx || 0n).toString(16)} rcx=0x${(r.rcx || 0n).toString(16)} ` +
+      `mem=${vals}`;
     if (line !== prev) note(line);
     prev = line;
     rsp.sendRaw('$c#63');
