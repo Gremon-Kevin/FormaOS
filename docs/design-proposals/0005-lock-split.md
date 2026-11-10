@@ -2771,6 +2771,31 @@ HEAD 里**（HEAD 只有 `drain_table_graveyard`）。现在按原思路落地�
 > （`qemu exited code=3`），所以它只能当"上一轮为什么会出现宿主 abort"的
 > 解释，不能作为常驻诊断手段。
 
+## 12.47 QEMU trace 定位：HID 其实投递成功，卡点在下游（2026-11-10）
+
+`hid` 臂 6 轮（`FORMA_QEMU_TRACE=1`，每轮一份 trace）：
+
+| 轮次 | 结果 | slot2/epid3 `ep_kick` | `xfer_start` | `rep` |
+|---|---|---|---|---|
+| 1 | **失败**(timeout 150s) | 97 780 | **40** | **38** |
+| 3 | 通过 | 18 352 | 22 | 20 |
+| 5 | 通过 | 17 988 | 22 | 20 |
+
+**结论：失败轮次里 HID 报表是投递成功了的** —— 40 次传输启动、usbdrv 侧
+计数 `rep=38`。所以"登录不了"**不是** xHCI/键鼠硬件层的问题，卡点在
+`usbdrv → SYS_UDRV_INPUT_INJECT → tty → login` 这一段（或 login 自身）。
+
+顺带暴露一个明确的性能 bug：**tick 每拍给每个 HID 端点补一次门铃**
+（`driver.rs` 末尾），TCG 下每次门铃=一次 VM exit，单次启动 1.8 万~9.8 万
+次 `usb_xhci_ep_kick` / `xfer_retry`，把 vCPU 拖慢到无法及时消费事件。
+现改为**限频 100 ms**（挂起的 retry 只需偶尔重踢）。
+
+harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:` 时打印
+`echoed=<回显次数>` / 最后一次 `beat rep` / `[XH]`与`[XR]` 诊断是否在场 /
+本段串口尾部，并在 `smpdaemon.js` 里透传到 daemon 输出，方便一眼区分
+"键没进 QEMU" / "进了但没投包" / "投了但 tty 没收到"。
+
+
 
 
 

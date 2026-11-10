@@ -520,9 +520,14 @@ class Vm {
       '-display', process.env.FORMA_QEMU_DISPLAY || 'none',
       // xHCI 追踪：`FORMA_QEMU_TRACE=1` 时把 usb_xhci_* 事件写成文件，
       // 用于回答"问题在 guest 还是 QEMU 侧"：TRB 被抓取了吗、端点被 kick
-      // 了吗、设备是 NAK 还是根本不投包。
+      // 了吗、设备是 NAK 还是根本不投包。默认文件名带 run idx，避免
+      // 多轮互相覆盖（否则只能拿到最后一轮的 trace）。
       ...(process.env.FORMA_QEMU_TRACE
-        ? ['-trace', 'enable=usb_xhci_*', '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE || 'boot/test/_xhci_trace.log')]
+        ? [
+            '-trace', 'enable=usb_xhci_*',
+            '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE
+              || `boot/test/_xhci_trace_${process.env.FORMA_RUN_IDX || '0'}.log`),
+          ]
         : []),
       '-no-reboot', '-no-shutdown',
       // 串口走 TCP socket(不用 file):file 后端有 ~4KB 缓冲,日志量少时

@@ -142,11 +142,28 @@ function runStudyOnce(arm, kase) {
         console.log(`  [harness] QEMU 宿主进程退出 code=${qemuExit}（不是 guest 崩溃，先换 QEMU 版本）`);
     }
     const ev = xhciEvidence(both);
+    // harness 侧的定点取证（HID 键入 → 回显）直接透传到 daemon 输出，
+    // 否则它只留在子进程 stderr 里、失败后无从对照。
+    for (const ln of text.split(/\r?\n/)) {
+        if (ln.startsWith('[harness] hid probe') || ln.startsWith('[harness] line retry')) {
+            console.log('  ' + ln.trim());
+        }
+    }
     // 失败现场保留：删掉就没法继续修了。FORMA_KEEP_ALL=1 连通过的也保留
     // （对比"通过/失败"两次启动的差异时需要）。
     const keep = !!(fm || em || stage !== 'shell' || process.env.FORMA_KEEP_ALL === '1');
     if (keep && fs.existsSync(logPath)) {
         try { fs.copyFileSync(logPath, path.join(__dirname, `_daemon_fail_${idx}.log`)); } catch {}
+    }
+    // xHCI 追踪也按轮保留：失败现场必须能和 QEMU 侧的 TRB/kick 记录对上。
+    if (process.env.FORMA_QEMU_TRACE) {
+        const tr = path.join(__dirname, `_xhci_trace_${idx}.log`);
+        if (fs.existsSync(tr)) {
+            try {
+                if (keep) fs.copyFileSync(tr, path.join(__dirname, `_daemon_trace_${idx}.log`));
+                else fs.unlinkSync(tr);
+            } catch {}
+        }
     }
     try { fs.unlinkSync(logPath); } catch {}
     return {

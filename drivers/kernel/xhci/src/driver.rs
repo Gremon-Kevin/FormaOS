@@ -2509,13 +2509,23 @@ pub fn tick() {
         }
         drain_events(c);
         // HID 中断端点补门铃:QEMU xHCI 对无数据 NAK 的中断传输挂起 retry,
-        // 之后只有门铃能重踢;打字间隔期间无人 kick → 输入断流。每 tick 补
-        // 一脚踢活挂起的 retry(有按键即完成,无按键再 NAK 无害)。
-        let db = doorbell_base(c);
+        // 之后只有门铃能重踢;打字间隔期间无人 kick → 输入断流。
+        //
+        // **限频 100ms**：这里原先每个 tick 都踢一次（每核 100Hz × 2 个 HID
+        // 设备），TCG 下每次门铃是一次 VM exit —— 实测单次启动 1.8 万~9.8 万
+        // 次 `usb_xhci_ep_kick` / `xfer_retry`，把 vCPU 拖到无法及时处理
+        // 键鼠事件。挂起的 retry 只需要偶尔重踢一次。
         {
-            let regs = HID_DEVS.lock();
-            for d in regs.iter() {
-                write32(db, d.slot * 4, d.ep as u32);
+            static LAST_KICK_NS: AtomicU64 = AtomicU64::new(0);
+            let now = ksupport::time::now_ns();
+            let last = LAST_KICK_NS.load(AtomicOrdering::Relaxed);
+            if now.saturating_sub(last) >= 100_000_000 {
+                LAST_KICK_NS.store(now, AtomicOrdering::Relaxed);
+                let db = doorbell_base(c);
+                let regs = HID_DEVS.lock();
+                for d in regs.iter() {
+                    write32(db, d.slot * 4, d.ep as u32);
+                }
             }
         }
     }

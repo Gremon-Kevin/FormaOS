@@ -86,8 +86,28 @@ if (hardTimer.unref) hardTimer.unref();
                 else await vm.key('ctrl+u');
                 await sleep(200);
             }
+            // 定点取证（0005 §12.47）：记录"键入前"的串口长度与 HID 链路
+            // 计数器，等不到 Password 时把两侧数字一起打出来 —— 才能区分
+            // "harness 的键没进 QEMU" / "进了 QEMU 但设备没投包" /
+            // "投了但我们没消费"。
+            const before = vm.serial().length;
             await submitLine('root');
             pw = await waitFor('Password:', input === 'serial' ? 15000 : 40000);
+            if (!pw && input !== 'serial') {
+                const s = vm.serial();
+                const tail = s.slice(before);
+                const echoes = (tail.match(/root/g) || []).length;
+                const beats = tail.match(/\[usbdrv\] beat rep=(\d+)/g) || [];
+                const lastBeat = beats.length ? beats[beats.length - 1] : '(none)';
+                const hidDiag = /\[XH\] slotep=/.test(s) ? 'present' : 'absent';
+                const xrDiag = /\[XR\] deq=/.test(s) ? 'present' : 'absent';
+                process.stderr.write(
+                    `[harness] hid probe attempt=${attempt} echoed=${echoes} ${lastBeat} ` +
+                    `xh_diag=${hidDiag} xr_diag=${xrDiag} typed_bytes=${tail.length}\n`,
+                );
+                // 串口尾部（含内核侧各计数）随失败日志一起保存。
+                process.stderr.write('[harness] serial tail:\n' + tail.slice(-1200) + '\n');
+            }
         }
         if (pw) {
             for (let attempt = 0; attempt < 4 && !shell; attempt++) {
