@@ -143,6 +143,27 @@ fn round_up(n: usize, align: usize) -> usize {
     (n + align - 1) & !(align - 1)
 }
 
+/// 地址 → 物理地址（只做最省的换算，堆的每次 alloc/free 都要用）。
+#[inline]
+fn phys_of(v: usize) -> u64 {
+    let p = v as u64;
+    if p >= crate::vmm::PHYS_MAP_BASE {
+        p - crate::vmm::PHYS_MAP_BASE
+    } else {
+        p
+    }
+}
+
+/// 这个地址是否落在某个内核栈帧里。
+///
+/// 堆块**永远**不应该落在内核栈上：出现即说明空闲链/块头被写坏（或被
+/// 误 free），继续按堆块处理就会把块头 / FreeNode 写进栈里，直接改写
+/// 返回地址 —— 现场"高 32 位是小整数"的野跳正是这样来的。
+#[inline]
+fn in_kstack(v: usize) -> bool {
+    crate::pmm::kstack_frame_marked_in(phys_of(v))
+}
+
 // -----------------------------------------------------------------------
 // Allocator state: just a bump pointer with free-list recycling
 //
@@ -198,6 +219,19 @@ impl KernHeap {
                 visited += 1;
                 let node = unsafe { &mut *cur };
                 if node.size >= need {
+                    // 空闲链节点落在内核栈上 = 链被写坏：绝不把它当块发出去。
+                    if in_kstack(cur as usize) {
+                        static N: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::idt::serial_hex_line(
+                                "[HEAP] freelist node in KSTACK addr=",
+                                cur as u64,
+                            );
+                            crate::idt::serial_hex_line("[HEAP] need=", need as u64);
+                        }
+                        return ptr::null_mut();
+                    }
                     unsafe { *prev = node.next; }
                     let ptr = (cur as usize + HEADER) as *mut u8;
                     unsafe {
@@ -230,6 +264,12 @@ impl KernHeap {
                 *h = need as u32;
                 *h.add(1) = 1;
             }
+            if in_kstack(payload_addr) {
+                static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::idt::serial_hex_line("[HEAP] bump block in KSTACK addr=", payload_addr as u64);
+                }
+            }
             return payload_addr as *mut u8;
         }
 
@@ -257,6 +297,14 @@ impl KernHeap {
             Some(p) => (crate::vmm::phys_win(p) as usize, p),
             None => return ptr::null_mut(),
         };
+        if in_kstack(phys as usize) {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::idt::serial_hex_line("[HEAP] extent frame in KSTACK phys=", phys);
+            }
+            crate::pmm::free_frames(phys, frames);
+            return ptr::null_mut();
+        }
         EXPANSION_ALLOCS.fetch_add(1, Ordering::Relaxed);
         let payload_addr = round_up(block_addr + 8 + HEADER, align);
         let header_addr = payload_addr - HEADER;
@@ -275,11 +323,39 @@ impl KernHeap {
         payload_addr as *mut u8
     }
 
+    #[track_caller]
     fn dealloc(&mut self, ptr: *mut u8) {
         if ptr.is_null() {
             return;
         }
         let header = (ptr as usize - HEADER) as *const u32;
+        // **根因防线**（2026-11-10）：不在这里挡，就会把块头写进内核栈。
+        //
+        // 现场指纹（0005 §12.45.2）：崩溃帧里某些 u64 变成
+        // `0x00000002_3c532ab5` / `RBP=0x00000001_00000000` —— **高 32 位是
+        // 小整数、低 32 位保持原值**。这正是本文件的块头布局：
+        //   `*h = size as u32`（偏移 +0）、`*h.add(1) = 1`（偏移 +4）。
+        // 头落在 8 字节槽位的 +4 处时，槽位就变成 `(size << 32) | 旧低半`；
+        // size 是 2/4 字节的小分配时，正好得到 0x2_/0x4_ 这种值。
+        //
+        // 也就是说：**有人 free 了一个不是堆块的指针**（或空闲链里的 next
+        // 被写坏指进栈帧），`dealloc` 按栈上的数据当 size/flags，再把
+        // FreeNode 写回栈里 —— 直接改写返回地址。
+        if in_kstack(ptr as usize) {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::idt::serial_hex_line("[HEAP] dealloc of KSTACK pointer ptr=", ptr as u64);
+                // 不能在持堆锁时 format!/分配（重入死锁）：只打裸内存。
+                // 顺带把这附近的 8 个 qword 打出来：通常能看出这个"堆指针"
+                // 原本是什么对象（字符串/栈上局部/结构体）。
+                for k in 0..8u64 {
+                    let a = (ptr as u64).wrapping_sub(16).wrapping_add(k * 8);
+                    let v = unsafe { core::ptr::read_volatile(a as *const u64) };
+                    crate::idt::serial_hex_line("[HEAP] kfree mem=", v);
+                }
+            }
+            return; // 绝不把栈地址当堆块处理
+        }
         let flags = unsafe { *header.add(1) };
         if flags & EXPANSION_BIT != 0 {
             // Page-backed extent: return the frames to PMM.  The physical
