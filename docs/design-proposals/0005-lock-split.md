@@ -3170,6 +3170,15 @@ N 个事件），并让 MSI 向量（64–69）在 `irq_dispatch` **之前** EOI
 MSI 提前 EOI 是安全的，handler 再慢也不会把定时器永久挡住。改动在
 `drivers/kernel/xhci` + `idt_entry`，需要重编 kmod 与 disk.img。
 
+**进展**：MSG 提前 EOI 已实现（`a4fb87b`，64–69 先 EOI 再 dispatch；
+41–43 是电平 INTx，保持后 EOI）。10 轮 hid 臂：**8/10 进 shell**（此前
+4–5/8），且不再出现 `no-prompt` 类失败；剩余两次都是 `after-user`
+（串口兜底有输出但等不到 Password）。stall capture 仍偶见 cpu0 `ISR=68`
+（xHCI MSI handler 正在执行中）与 `IRR=40` 被 `PPR` 挡——说明 handler 本身
+仍可能跑很久。收口动作就是上一条：在 xhci kmod 里给 `drain_events` 加
+每次最多 N 个事件的**硬上限**（并按需延后剩余事件），使单次 MSI 处理时间
+与事件环长度无关。
+
 
 
 
