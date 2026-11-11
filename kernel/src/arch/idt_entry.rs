@@ -341,15 +341,29 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             // BSP/AP 共用 LAPIC one-shot（tickless）。P6 起 PIT 停用，
             // BSP 也走完整 sched::tick()（墙钟/时间片/timer 唤醒/重臂），
             // AP 走 tick_ap（不含 pop_due，其 timer 由本核 tick_ap 重臂）。
+            //
+            // **先 EOI 再做调度工作**：tick()/tick_ap() 里的负载均衡
+            // （periodic_balance → steal_work）会 activate_and_restore
+            // 直接切走（noreturn），旧顺序（tick 之后才 eoi）导致 EOI
+            // 永远走不到 → ISR=40 卡死、PPR 挡住后续中断、整机停 tick
+            // （256M/2 核现场：自愈反复命中 vec=0x28）。LAPIC timer 是
+            // 边沿 one-shot，handler 期间 IF=0，提前 EOI 不会同向量再入。
             crate::apic::timer_enter();
             crate::apic::timer_tick();
+            crate::apic::eoi();
+            crate::apic::timer_exit();
+            // **先装兜底重臂再做调度工作**：tick() 末尾的
+            // `arm_default_or_deadline` 可能永远走不到——`steal_work`
+            // 会在 tick 中途 activate_and_restore（noreturn）。这样该核
+            // 就再也没有下一次 one-shot，整机少一个 tick 源。
+            // 先按 10ms 兜底装一次；tick() 正常返回时会在末尾按真实
+            // deadline 覆盖它（更早的截止点优先）。
+            crate::apic::arm_ap_timer(crate::apic::idle_count());
             if crate::percpu::cpu_id() == 0 {
                 crate::sched::tick();
             } else {
                 crate::sched::tick_ap();
             }
-            crate::apic::eoi();
-            crate::apic::timer_exit();
             crate::sched::idle_wakeup_check();
         }
         41 | 42 | 43 => {
