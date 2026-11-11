@@ -3052,6 +3052,46 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
   这是 12.52 里那条 `usbdrv → SYS_UDRV_INPUT_INJECT → tty → login` 链的
   独立问题，与内核栈无关，另行处理。
 
+### 12.54 登录静默拆成两类：HID 注入在宿主侧，控制台静默另有其人（2026-11-11）
+
+12.53 修完野跳后，剩余失败全部是"登录不回显 / 提示符不出现"，且**没有
+任何 exception**。这一轮把它拆成了两类，并各拿到可判读的证据。
+
+**A. HID 注入根本没到 QEMU（宿主侧，不是内核）**
+
+* 失败样本：`stage=after-user`，`echoed=0`，串口里没有一条
+  `[usbdrv] first HID report`；通过样本有 20+ 条。
+* QEMU trace（`FORMA_QEMU_TRACE=1`，键盘端点 slot2/epid3）：
+
+  | | `xfer_start` | `xfer_success` | `xfer_nak` |
+  |---|---|---|---|
+  | 通过 | 22 | 285（含 20 次按键） | 22 |
+  | 失败 | **2** | 266（无按键） | **2** |
+
+  失败轮里 guest 武装过初始传输并 NAK，之后门铃踢了 113 次，QEMU 一次
+  按键完成事件都没投；同一时刻 QMP `send-key` 的回执全部正常
+  （harness 新增 `keyerr=0`）。
+* 结论：`qemu_input_event` 已接受按键，但没走到 usb-kbd 的中断端点。
+  这在 guest 里无法修复。harness 侧改为：
+  * `vm.key()` 走唯一的 `qmp()` 路径并**读回执**，失败计数 `keyerr`；
+  * 登录第一次 HID 失败后**直接切串口**重试（tty 的 stdin 与 kbdout 同权），
+    且不再要求"新的 login 提示符"（用户名根本没送进去，login 不会重启）。
+  * 实测：一次 HID 全哑的 boot 由 `after-user` 变成 74 s 进 shell。
+
+**B. 提示符已写进 pty，但没到串口（仍在查）**
+
+* 失败样本 `stage=no-prompt`：`[sysmgr] started tty/login` 都在，
+  login 在 10 s 时已经处于 `poll` 等待（`ipc kind=4`），说明**提示符已经
+  写进 pty**，卡在 `tty → 串口输出` 这一段。
+* tty 线程现场：`Blocked`、`sleep_until` 只剩几毫秒、`ipc_wait_kind=0`
+  —— **不是** poll 路径（poll 会置 kind=4），更像卡在输出/写串口。
+* 只出现在**带 xHCI 的完整镜像**：`min1`（无 xHCI）7/7、11–12 s 进 shell；
+  `nohid` 2/3；`hid` 2–6/8。失败时四个核最后都在 idle/`hlt`，无异常。
+* 下一步（已留探针）：把 `dbg_input_liveness` 的窗口从 24 s 延到 60 s
+  （按键发生在 ~23 s），并在失败时抓 tty 的 `ipc_wait_kind`/`sleep_until`
+  与 `SERIAL_LOCK` 持有者，判断是串口 TX 自旋还是 tty 输出环。
+
+
 
 
 

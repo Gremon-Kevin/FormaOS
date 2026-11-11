@@ -33,7 +33,10 @@ if (hardTimer.unref) hardTimer.unref();
     // 输入通路：hid（默认，QEMU send-key → xHCI → usbdrv）或 serial（tty 的
     // 串口 stdin）。没有 xHCI/HID 的对照组必须用 serial，才能跑同一套
     // "登录 → shell" 负载（否则 nohid 组永远停在提示符，A/B 不可比）。
-    const input = process.env.FORMA_STUDY_INPUT === 'serial' ? 'serial' : 'hid';
+    // `serialMode` 在 HID 交付失败后**会话级**切到串口：tty 把 stdin 当
+    // 一等输入源，两条路径语义等价（同一行规程）。
+    let serialMode = process.env.FORMA_STUDY_INPUT === 'serial';
+    const input = serialMode ? 'serial' : 'hid';
     const vm = new Vm({ smp, authenticate: false });
     vmRef = vm;
     await vm.start();
@@ -55,7 +58,7 @@ if (hardTimer.unref) hardTimer.unref();
     };
     // 登录一行：HID 走 send-key，串口直接写（tty 的行规程两条入口等价）。
     const submitLine = async (text) => {
-        if (input === 'serial') {
+        if (serialMode) {
             vm.serialSock.write(text + '\n');
             await sleep(300);
         } else {
@@ -93,14 +96,28 @@ if (hardTimer.unref) hardTimer.unref();
         }
         // 登录：串口/TTY 的输入通路有启动窗口（tty 主循环尚未接通时写进去
         // 的整行会丢），单次发送会偶发"提示符在、输入没到"的假失败。
-        // 重试前**必须**等到新一轮提示符（见 waitFreshLogin 的现场说明）。
+        //
+        // HID 注入另有一个**宿主侧**失败模式（0005 §12.54）：QMP send-key
+        // 回执正常、guest 端点也已武装，但 QEMU 整轮一次按键完成事件都不投
+        // （trace 里只有 2 次 xfer_start）。这个在 guest 里无解，而 tty 的
+        // stdin 本来就是同权输入源——所以第一次 HID 失败后直接切串口重试，
+        // 且**不需要**等新的 login 提示符（没人真的把用户名送进去，login
+        // 不会重启）。
         let pw = null;
         for (let attempt = 0; attempt < 4 && !pw; attempt++) {
             if (attempt > 0) {
-                if (input === 'serial') vm.serialSock.write('\x15');
-                else await vm.key('ctrl+u');
+                // 清行：两条源都发 Ctrl-U（同一行规程，幂等）。
+                if (serialMode) {
+                    vm.serialSock.write('\x15');
+                } else {
+                    vm.serialSock.write('\x15'); // HID 没投递时靠它清残行
+                    await vm.key('ctrl+u');
+                }
                 await sleep(200);
-                if (input !== 'serial' && !(await waitFreshLogin(20000))) {
+                if (!serialMode) {
+                    process.stderr.write('[harness] hid input silent; retry via serial\n');
+                    serialMode = true;
+                } else if (!(await waitFreshLogin(20000))) {
                     process.stderr.write('[harness] no fresh login prompt after restart; stop retry\n');
                     break;
                 }
@@ -111,8 +128,8 @@ if (hardTimer.unref) hardTimer.unref();
             // "投了但我们没消费"。
             const before = vm.serial().length;
             await submitLine('root');
-            pw = await waitFor('Password:', input === 'serial' ? 15000 : 40000);
-            if (!pw && input !== 'serial') {
+            pw = await waitFor('Password:', serialMode ? 15000 : 40000);
+            if (!pw && !serialMode) {
                 const s = vm.serial();
                 const tail = s.slice(before);
                 const echoes = (tail.match(/root/g) || []).length;
@@ -122,7 +139,8 @@ if (hardTimer.unref) hardTimer.unref();
                 const xrDiag = /\[XR\] deq=/.test(s) ? 'present' : 'absent';
                 process.stderr.write(
                     `[harness] hid probe attempt=${attempt} echoed=${echoes} ${lastBeat} ` +
-                    `xh_diag=${hidDiag} xr_diag=${xrDiag} typed_bytes=${tail.length}\n`,
+                    `xh_diag=${hidDiag} xr_diag=${xrDiag} typed_bytes=${tail.length} ` +
+                    `keyerr=${vm.keyErrors || 0}\n`,
                 );
                 // 串口尾部（含内核侧各计数）随失败日志一起保存。
                 process.stderr.write('[harness] serial tail:\n' + tail.slice(-1200) + '\n');

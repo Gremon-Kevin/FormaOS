@@ -529,7 +529,10 @@ class Vm {
       // 多轮互相覆盖（否则只能拿到最后一轮的 trace）。
       ...(process.env.FORMA_QEMU_TRACE
         ? [
+            // usb_kbd_* 用来回答"按键到底进没进 QEMU"：只有 xHCI 侧时
+            // 无法区分"host 没收到键"与"guest 没武装端点"。
             '-trace', 'enable=usb_xhci_*',
+            '-trace', 'enable=usb_kbd_*',
             '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE
               || `boot/test/_xhci_trace_${process.env.FORMA_RUN_IDX || '0'}.log`),
           ]
@@ -814,7 +817,16 @@ class Vm {
 
   async key(combo) {
     const keys = combo.split('+').map(k => ({ type: 'qcode', data: k }));
-    send(this.sock, { execute: 'send-key', arguments: { keys } });
+    // 必须读回 QMP 回执：单向 write 失败/被拒时 harness 会以为"键已发"，
+    // 实际 QEMU 一份报表都没收到（现场：同一 guest 镜像，有的 boot 里
+    // usb_xhci_xfer_start 只有 2 次、没有一次按键完成事件）。
+    const r = await this.qmp('send-key', { keys });
+    if (!r || (r.error && r.error.class)) {
+      this.keyErrors = (this.keyErrors || 0) + 1;
+      if (this.keyErrors <= 3) {
+        process.stderr.write(`[harness] send-key failed: ${JSON.stringify(r)}\n`);
+      }
+    }
     await sleep(55);
   }
   async type(str) {
