@@ -3145,6 +3145,32 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
    也仍会重新武装）。修后 8 轮 boot 里 `[#PF] ring-3 fault` **0 次**
    （此前失败轮基本都有）。
 
+### 12.55 tick 停摆的真凶：xHCI MSI 占用 ISR，把定时器挡在 IRR（2026-11-11 深夜）
+
+给每核加了 `TIMER_ENTER/EXIT/IN_HANDLER` 计数，并让 stall capture 抓**每个
+CPU** 的 `info lapic`。失败样本（tick 停摆、usbdrv 心跳仍在打）：
+
+```
+--- lapic cpu0 ---
+LVTT  vec40 one-shot 未屏蔽     Timer initial=624941 current=0
+ISR   68        ← xHCI MSI 仍在服务中
+IRR   40        ← 定时器挂起，被 PPR=0x40 挡住
+PPR   0x40
+--- lapic cpu2 ---
+ISR   40        ← 另一核的定时器 ISR 也卡过（被空闲自愈清过）
+```
+
+同时 `tmr en|ex`：CPU0 `en-ex = 3`（有 3 次 timer handler 没走到 exit），
+其余核 en==ex。结论：**阻断 tick 的不是定时器自己，而是 vector 68 的
+xHCI MSI handler**——LAPIC 的 ISR 位一置，PPR 就把 vector 40（及所有同级/
+更低）挡在 IRR；`timer_in_service()` 自愈只看 40，所以救不了这一种。
+
+下一步（定点）：把 xHCI 事件排空 `drain_events` 做成**有界循环**（每次最多
+N 个事件），并让 MSI 向量（64–69）在 `irq_dispatch` **之前** EOI——边沿
+MSI 提前 EOI 是安全的，handler 再慢也不会把定时器永久挡住。改动在
+`drivers/kernel/xhci` + `idt_entry`，需要重编 kmod 与 disk.img。
+
+
 
 
 

@@ -11,7 +11,7 @@
 // 自己的 LAPIC（硬件按执行核路由）。
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// LAPIC MMIO 默认基址（IA32_APIC_BASE 复位默认值）。
 pub const LAPIC_DEFAULT_BASE: u32 = 0xFEE0_0000;
@@ -212,6 +212,34 @@ pub fn arm_ap_timer(count: u32) {
 /// 当前 LAPIC timer 计数（诊断：单次读取，0 且 INITIAL>0 说明已到期/停摆）。
 pub fn timer_current() -> u32 {
     read(REG_TIMER_CURRENT)
+}
+
+/// 每 CPU 的 timer 中断 enter/exit 计数与"仍在 handler 内"标志。
+///
+/// 判据：`enter - exit > 0` 且 `in_handler=true` 说明该核卡在 vector 40
+/// 的 handler 里（tick 内部自旋/阻塞）——这正是 tick 停摆、而其它核与
+/// 设备 IRQ 仍工作的形态。`enter == exit` 却不 tick，则是投递层问题。
+pub static TIMER_ENTER: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+pub static TIMER_EXIT: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+pub static TIMER_IN_HANDLER: [AtomicBool; crate::gdt::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; crate::gdt::MAX_CPUS];
+
+pub fn timer_enter() {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < crate::gdt::MAX_CPUS {
+        TIMER_IN_HANDLER[c].store(true, Ordering::Relaxed);
+        TIMER_ENTER[c].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn timer_exit() {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < crate::gdt::MAX_CPUS {
+        TIMER_EXIT[c].fetch_add(1, Ordering::Relaxed);
+        TIMER_IN_HANDLER[c].store(false, Ordering::Relaxed);
+    }
 }
 
 /// idle 兜底周期（约 1s）对应的计数。

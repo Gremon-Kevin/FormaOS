@@ -609,6 +609,23 @@ fn dbg_input_liveness(call_n: u64) {
     crate::idt::serial_hex_line("[DBG] mono_ms=", mono_ms);
     crate::idt::serial_hex_line("[DBG] apic_cur=", cur);
     crate::idt::serial_hex_line("[DBG] uart p|p=", (pushed << 32) | (popped & 0xffff_ffff));
+    {
+        let mut inh = 0u64;
+        for c in 0..crate::gdt::MAX_CPUS {
+            if crate::apic::TIMER_IN_HANDLER[c].load(Ordering::Relaxed) {
+                inh |= 1 << c;
+            }
+        }
+        crate::idt::serial_hex_line("[DBG] tmr in_handler=", inh);
+        for c in 0..crate::gdt::MAX_CPUS.min(8) {
+            let en = crate::apic::TIMER_ENTER[c].load(Ordering::Relaxed);
+            let ex = crate::apic::TIMER_EXIT[c].load(Ordering::Relaxed);
+            crate::idt::serial_hex_line(
+                "[DBG] tmr en|ex=",
+                ((c as u64) << 48) | ((en & 0xffff) << 24) | ((ex & 0xffff) << 8),
+            );
+        }
+    }
     let _ = process::try_with_table(|procs| {
         for p in procs.iter() {
             if !p.is_alive() {

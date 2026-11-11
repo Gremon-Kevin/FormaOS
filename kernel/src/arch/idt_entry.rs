@@ -341,6 +341,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             // BSP/AP 共用 LAPIC one-shot（tickless）。P6 起 PIT 停用，
             // BSP 也走完整 sched::tick()（墙钟/时间片/timer 唤醒/重臂），
             // AP 走 tick_ap（不含 pop_due，其 timer 由本核 tick_ap 重臂）。
+            crate::apic::timer_enter();
             crate::apic::timer_tick();
             if crate::percpu::cpu_id() == 0 {
                 crate::sched::tick();
@@ -348,6 +349,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 crate::sched::tick_ap();
             }
             crate::apic::eoi();
+            crate::apic::timer_exit();
             crate::sched::idle_wakeup_check();
         }
         41 | 42 | 43 => {

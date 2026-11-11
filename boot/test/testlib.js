@@ -616,12 +616,15 @@ class Vm {
               // 定时器"停摆"的判据在 LAPIC 里：LVT TIMER 的 mask/mode、
               // TMICT/TSCDEADLINE、ISR/IRR。四核 idle 且串口静默时，这几项
               // 能直接区分"one-shot 没装" / "被 mask" / "ISR 没 EOI"。
-              try {
-                const lp = await this.qmp('human-monitor-command', {
-                  'command-line': 'info lapic', 'cpu-index': 0,
-                });
-                if (lp && lp.return) this.stallRegs.push('--- lapic cpu0 ---\n' + lp.return);
-              } catch {}
+              // 每个核都要抓：BSP 停摆、AP 还在跑是很常见的形态。
+              for (let i = 0; i < this.smp; i++) {
+                try {
+                  const lp = await this.qmp('human-monitor-command', {
+                    'command-line': 'info lapic', 'cpu-index': i,
+                  });
+                  if (lp && lp.return) this.stallRegs.push(`--- lapic cpu${i} ---\n` + lp.return);
+                } catch {}
+              }
             } catch (e) {
               this.stallRegs = ['(register capture failed: ' + e.message + ')'];
             }
