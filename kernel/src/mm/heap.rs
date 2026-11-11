@@ -65,6 +65,54 @@ const EXTENT_GRAVE_N: usize = 64;
 static EXTENT_GRAVE: SpinLock<[(u64, u32, u64); EXTENT_GRAVE_N]> =
     SpinLock::new([(0, 0, 0); EXTENT_GRAVE_N]);
 
+// -----------------------------------------------------------------------
+// 退休 extent 的**堆内**复用池（0005 §12.56）
+//
+// 旧策略（§12.50）是"永不归还 PMM"：安全（帧不会再发给内核栈/页表），
+// 但每次 free 一个页后备块就漏掉整块（典型 33 帧 = 132 KiB）。256 MiB
+// 下启动期 1200+ 次 free 就 OOM。
+//
+// 新策略：帧**永远不回到 PMM**（保住 §12.50 的安全性），只把 extent 留在
+// 本池里；后续堆扩展优先取"够大且已过检疫期"的块。检疫期用于让任何
+// use-after-free 的迟到写先结束；取回时清零，避免把旧指针当数据。
+// 池满则退回旧的"泄漏"行为，绝不阻塞、不回收。
+// -----------------------------------------------------------------------
+const EXTENT_POOL_N: usize = 256;
+const EXTENT_QUARANTINE_NS: u64 = 1_000_000_000;
+/// (phys, frames, ready_at_ns)；phys==0 表示空槽。
+static EXTENT_POOL: SpinLock<[(u64, u32, u64); EXTENT_POOL_N]> =
+    SpinLock::new([(0, 0, 0); EXTENT_POOL_N]);
+
+fn pool_insert(p: &mut [(u64, u32, u64); EXTENT_POOL_N], phys: u64, frames: u32, ready: u64) -> bool {
+    for i in 0..EXTENT_POOL_N {
+        if p[i].0 == 0 {
+            p[i] = (phys, frames, ready);
+            return true;
+        }
+    }
+    false
+}
+
+/// 取一块 ≥frames 的已过检疫期 extent；多余部分按新检疫期放回池里。
+fn extent_pool_take(frames: usize, now: u64) -> Option<(u64, u32)> {
+    let page = crate::pmm::PAGE_SIZE as u64;
+    let mut p = EXTENT_POOL.lock();
+    for i in 0..EXTENT_POOL_N {
+        let (phys, f, ready) = p[i];
+        if phys == 0 || now < ready || (f as usize) < frames {
+            continue;
+        }
+        p[i] = (0, 0, 0);
+        let want = frames as u32;
+        if f > want {
+            let rem = phys + want as u64 * page;
+            let _ = pool_insert(&mut p, rem, f - want, now + EXTENT_QUARANTINE_NS);
+        }
+        return Some((phys, want));
+    }
+    None
+}
+
 /// 退休一个页后备 extent：**永不归还 PMM**（0005 §12.50）。
 ///
 /// 现场（T CG 写断点，RDI=0x5281010 / RDX=0x300000）：一块 3 MiB 的堆
@@ -81,11 +129,19 @@ fn retire_extent(phys: u64, frames: usize) {
     if phys == 0 || frames == 0 {
         return;
     }
+    // 帧永不回 PMM；放进堆内复用池。池满时退回旧行为（泄漏，但安全）。
+    let now = crate::time::now_ns();
+    let pooled = {
+        let mut p = EXTENT_POOL.lock();
+        pool_insert(&mut p, phys, frames as u32, now + EXTENT_QUARANTINE_NS)
+    };
     static LEAKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let n = LEAKED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 8 || n % 16 == 0 {
-        crate::idt::serial_hex_line("[HEAP] extent retired (never reused) phys=", phys);
-        crate::idt::serial_hex_line("[HEAP] retired count=", n);
+    if !pooled {
+        let n = LEAKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n % 16 == 0 {
+            crate::idt::serial_hex_line("[HEAP] extent retired (pool full, leaked) phys=", phys);
+            crate::idt::serial_hex_line("[HEAP] retired count=", n);
+        }
     }
 }
 
@@ -236,22 +292,32 @@ impl KernHeap {
         // PMM pages are accessed through the permanent physical-memory window.
         // For over-aligned requests we allocate extra frames so we can align
         // the payload within the returned block.
-        let frames = (8 + HEADER + align + need + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
-        // 内存压力：extent 退休队列里的页先立即归还再重试一次。启动期
-        // （1 GiB/256 MiB）不能无条件扣住 2 s 的已释放页，否则会 OOM。
+        let mut frames = (8 + HEADER + align + need + crate::pmm::PAGE_SIZE - 1) / crate::pmm::PAGE_SIZE;
+        // 内存压力：extent 退休池里的页先尝试复用（帧永不回 PMM）。
         // 这里在堆锁内，**不能**用 format!/任何分配（会重入死锁）。
-        let mut got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
-        if got.is_none() {
-            crate::dmesg::log(
-                crate::dmesg::LOG_WARN,
-                "[HEAP] expansion alloc failed: force-drain retired extents, retry",
-            );
-            drain_extents_all();
-            got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
-        }
-        let (block_addr, phys) = match got {
-            Some(p) => (crate::vmm::phys_win(p) as usize, p),
-            None => return ptr::null_mut(),
+        let now = crate::time::now_ns();
+        let (block_addr, phys) = if let Some((p, f)) = extent_pool_take(frames, now) {
+            // 复用前清零：旧分配可能留下指针/长度，不能当新块的数据。
+            let va = crate::vmm::phys_win(p);
+            frames = f as usize;
+            unsafe {
+                core::ptr::write_bytes(va, 0, frames * crate::pmm::PAGE_SIZE);
+            }
+            (va as usize, p)
+        } else {
+            let mut got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+            if got.is_none() {
+                crate::dmesg::log(
+                    crate::dmesg::LOG_WARN,
+                    "[HEAP] expansion alloc failed: retry after pool check",
+                );
+                drain_extents_all();
+                got = crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames));
+            }
+            match got {
+                Some(p) => (crate::vmm::phys_win(p) as usize, p),
+                None => return ptr::null_mut(),
+            }
         };
         if in_kstack(phys as usize) {
             static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

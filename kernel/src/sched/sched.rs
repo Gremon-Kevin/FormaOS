@@ -638,7 +638,12 @@ fn dbg_input_liveness(call_n: u64) {
             }
             let n = (p.name_len as usize).min(p.name.len());
             let name = &p.name[..n];
-            if !(name == b"tty" || name == b"login") {
+            if !(name == b"tty"
+                || name == b"login"
+                || name == b"sh"
+                || name == b"sysmgr"
+                || name == b"init")
+            {
                 continue;
             }
             for t in p.threads.iter() {
@@ -647,10 +652,11 @@ fn dbg_input_liveness(call_n: u64) {
                 }
                 crate::idt::serial_hex_line("[DBG] pid|tid=", packed_tid(p.pid, t.tid));
                 crate::idt::serial_hex_line(
-                    "[DBG] st|own|kind=",
+                    "[DBG] st|own|kind|inw=",
                     (t.state as u8 as u64)
                         | ((t.owner_cpu as u64) << 8)
-                        | ((t.ipc_wait_kind as u64) << 16),
+                        | ((t.ipc_wait_kind as u64) << 16)
+                        | ((t.stdin_waiting as u64) << 24),
                 );
                 crate::idt::serial_hex_line(
                     "[DBG] sleep_left_ms=",
@@ -670,6 +676,13 @@ fn dbg_input_liveness(call_n: u64) {
                 crate::idt::serial_hex_line("[DBG] in_rq=", inrq);
             }
         }
+        // 控制台 pty（slot 0）两端水位：master 可读 = shell/login 的输出
+        // 没被 tty 取走；slave 可读 = tty 投给 shell 的输入没被读走。
+        crate::idt::serial_hex_line(
+            "[DBG] pty m|s=",
+            ((crate::pty::pty_master_available(0) as u64) << 32)
+                | (crate::pty::pty_slave_available(0) as u64 & 0xffff_ffff),
+        );
     });
 }
 
