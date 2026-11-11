@@ -362,22 +362,28 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             pic_eoi((f.int_no - 32) as u8);
         }
         64 | 65 | 66 => {
-            crate::kmod::irq_dispatch(f.int_no as u8);
+            // MSI/MSI-X 是**边沿**触发：先 EOI 再处理是安全的（不会有同向量
+            // 的再入——handler 期间 IF=0），而且能防止 handler 慢/卡住时
+            // LAPIC 的 ISR 位长期占用、把 vector 40（定时器）挡在 IRR
+            // （现场：stall 时 cpu0 ISR=68、IRR=40、PPR=0x40）。
             crate::apic::eoi();
+            crate::kmod::irq_dispatch(f.int_no as u8);
         }
         67 => {
-            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
+            crate::kmod::irq_dispatch(f.int_no as u8);
         }
         68 => {
             // xHCI MSI:控制器驱动(kmod),事件环排空 + HID 报表入环。
-            crate::kmod::irq_dispatch(f.int_no as u8);
+            // 先 EOI：事件环排空再慢，也只延迟本次返回后的定时器，不会
+            // 把定时器永久挡在 IRR 里。
             crate::apic::eoi();
+            crate::kmod::irq_dispatch(f.int_no as u8);
         }
         69 => {
             // virtio-net MSI-X(表项 0,rx/tx 共享):排空 used 环。
-            crate::kmod::irq_dispatch(f.int_no as u8);
             crate::apic::eoi();
+            crate::kmod::irq_dispatch(f.int_no as u8);
         }
         0x80 => {
             if crate::sched::current_pid() == 7 {
