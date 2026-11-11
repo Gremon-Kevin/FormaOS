@@ -3135,6 +3135,16 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
    写入即 SIGSEGV。下一条要查：非 `MAP_FIXED` 的 mmap 为什么允许覆盖已有
    VMA（内核 mm 语义），以及 dynlinker/login 为何把 RW 段映射到 RX 上。
 
+   **已收口（同日）**：真正的指令是 `[#PF] ripmem` 里的 `00 00` =
+   `add [rax],al`（`rax=3` → `CR2=3`、`error=0x5`），而 `RIP` 正好是
+   `syscall` 指令地址 **−2**。根因是 `block_and_restart_syscall()` 的
+   `rip -= 2` 在**同一次 syscall 派发**里被重复执行：read/poll 的有界等待
+   循环（`sys_fs` pty/stdin、`sleep_until_deadline_restart`）每次重放都减
+   一次，第二次就落到 `0f 05` 之前的 `00 00` 上。修法：`Thread::replay_rip`
+   记录本帧已减过的 RIP，`rip == replay_rip-2` 时不再减（每个新帧 RIP 相同
+   也仍会重新武装）。修后 8 轮 boot 里 `[#PF] ring-3 fault` **0 次**
+   （此前失败轮基本都有）。
+
 
 
 

@@ -386,6 +386,13 @@ pub struct Thread {
     ///    ߳  Ƿ       ??stdin   ȡ ϣ      IRQ ֻ         ̣߳ 
     /// 避免把无关 Blocked 线程假唤醒成"Runnable 但不在队列"。
     pub stdin_waiting: bool,
+    /// 上一次 `block_and_restart_syscall` 见过并已 `rip -= 2` 的帧 RIP。
+    ///
+    /// 同一次 syscall 派发里可能多次走重放（read/poll 的有界等待循环）；
+    /// 旧实现每次都减 2，第二次就落到 `syscall` 指令**中间**（现场：login
+    /// RIP=syscall-2，执行 `00 00` = `add [rax],al`，CR2=3 → SIGSEGV）。
+    /// 判据：`rip == replay_rip - 2` 表示这帧已经减过，不再减。
+    pub replay_rip: u64,
     /// CPU runtime in scheduler ticks (100 Hz). Consumed by SSM watchdog.
     pub runtime_ticks: u64,
     /// last time this thread was selected by the scheduler (time::ticks()).
@@ -449,6 +456,7 @@ impl Thread {
             in_transit: false,
     affinity: 0,
             stdin_waiting: false,
+            replay_rip: 0,
             runtime_ticks: 0,
             last_sched_tick: 0,
             vruntime: 0,

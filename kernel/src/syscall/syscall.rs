@@ -319,8 +319,32 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
         // 即使调度器已把它换成当前线程的帧，内核态帧（cs=0x08）里的
         // rip 也是内核返回地址——对它做 `rip -= 2` 就是把一个栈上的
         // 返回地址改成野值（现场：ret 弹到镜像外几 GB 的纳秒量级地址）。
+        //
+        // **幂等**：同一次派发里可能有多次重放（read/poll 有界等待循环）。
+        // 每次都减 2 会让第二、三次落到 `syscall` 指令中间——现场 login
+        // RIP=syscall-2 执行 `00 00`（add [rax],al，rax=3）→ CR2=3 →
+        // SIGSEGV。这里按帧记录：rip 已经是 `replay_rip-2` 就不再减。
+        let rip = unsafe { (*fr).rip };
+        let pid = sched::current_pid();
+        let tid = sched::current_tid();
+        let mut dec = true;
+        let _ = crate::process::try_with_table(|procs| {
+            if let Some(t) = procs
+                .iter_mut()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+            {
+                if rip == t.replay_rip.wrapping_sub(2) {
+                    dec = false;
+                } else {
+                    t.replay_rip = rip;
+                }
+            }
+        });
         unsafe {
-            (*fr).rip = (*fr).rip.wrapping_sub(2);
+            if dec {
+                (*fr).rip = rip.wrapping_sub(2);
+            }
             (*fr).rax as i32
         }
     } else {
