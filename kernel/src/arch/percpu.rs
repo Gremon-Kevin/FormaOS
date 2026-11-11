@@ -162,6 +162,27 @@ pub fn cpu_id() -> u32 {
     unsafe { (*current_ptr()).cpu_id }
 }
 
+/// 读取指定 CPU 的当前线程（不变量检查用；PERCPU 尚未发布时返回 (0,0)）。
+///
+/// “一个线程同一时刻只能在一个核上跑”一旦被破坏，两个核就会用同一条
+/// 内核栈，trap 帧互相覆盖 → iretq 弹出野 RIP。这里给 `set_current`
+/// 提供唯一的交叉核对入口。
+pub fn current_task_of(cpu: u32) -> (u32, u32) {
+    unsafe {
+        let state: &Option<Vec<PerCpu>> = &*PERCPU.0.get();
+        match state.as_ref() {
+            Some(slots) if (cpu as usize) < slots.len() => {
+                let p = &slots[cpu as usize];
+                (
+                    p.current_pid.load(Ordering::Relaxed),
+                    p.current_tid.load(Ordering::Relaxed),
+                )
+            }
+            _ => (0, 0),
+        }
+    }
+}
+
 #[inline]
 pub fn current_pid() -> u32 {
     unsafe { (*current_ptr()).current_pid.load(Ordering::Relaxed) }

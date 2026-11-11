@@ -550,6 +550,29 @@ pub fn current_tid() -> u32 {
 }
 
 fn set_current(pid: u32, tid: u32) {
+    // 不变量：同一个线程绝不能同时是两个核的 `current`。一旦成立，两个核
+    // 就共用同一条内核栈，trap 帧互相覆盖 → iretq 弹野 RIP（0x8001）。
+    // 这是唯一能把“双核共栈”在发生当场抓住的判据（崩溃 dump 只是事后）。
+    if pid != 0 {
+        let me = crate::percpu::cpu_id();
+        for c in 0..crate::gdt::MAX_CPUS {
+            if c as u32 == me {
+                continue;
+            }
+            if crate::percpu::current_task_of(c as u32) == (pid, tid) {
+                static N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::idt::serial_line("[SCHED] DOUBLE-CURRENT: same thread on two cpus");
+                    crate::idt::serial_hex_line("[SCHED] pid|tid=", packed_tid(pid, tid));
+                    crate::idt::serial_hex_line(
+                        "[SCHED] me|cpu=",
+                        ((me as u64) << 8) | c as u64,
+                    );
+                }
+            }
+        }
+    }
     crate::percpu::set_current_task(pid, tid);
 }
 
@@ -992,6 +1015,24 @@ fn next_runnable() -> Option<(u32, u32)> {
                 rq_enqueue(pid, tid, ep, t.vruntime);
                 return None;
             }
+            // 另一核正停在这条线程的内核栈上（pick_next/yield_current 的
+            // hlt）。只能送回那个核、由它原地恢复；在本核 iret 进它的
+            // trap 帧就是两核共用一条栈。
+            if let Some(c) = parked_elsewhere(packed_tid(pid, tid), me) {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue_on(c, pid, tid, ep, t.vruntime);
+                // 那个核可能正 hlt（tickless 下 one-shot 可能已撤）——必须
+                // 主动叫醒它，否则线程会一直躺在它的队列里没人跑。
+                crate::apic::send_ipi(c as u8);
+                static N: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::idt::serial_line("[SCHED] parked-stack handoff (not claiming)");
+                    crate::idt::serial_hex_line("[SCHED] pid|tid=", packed_tid(pid, tid));
+                    crate::idt::serial_hex_line("[SCHED] parked_cpu=", c as u64);
+                }
+                return None;
+            }
             t.state = ThreadState::Running;
             // 与状态在同一次持表内落 owner：认领是原子的，owner 才不会落后。
             t.owner_cpu = (me as u8).saturating_add(1);
@@ -1067,7 +1108,23 @@ fn clear_in_transit(me: u32) {
         if !t.in_transit {
             return;
         }
+        // `pick_next` 先把出场线程标成 Runnable+in_transit，若随后发现目标
+        // 不可用（kstack_rsp 未就绪 / owner 不符）就 `return cur_rsp` 回到
+        // 它——本核**其实没有离开这条栈**。这种情况下绝不能把它入队：
+        // 它还在本核上跑，入队后别的核会认领它，两核共用同一内核栈
+        // （现场：CPU3 的 PID=3/TID=0 又被 CPU0 set_current）。
+        let still_mine =
+            pid == crate::percpu::current_pid() && tid == crate::percpu::current_tid();
         t.in_transit = false;
+        if still_mine {
+            if matches!(t.state, ThreadState::Runnable) {
+                t.state = ThreadState::Running;
+                t.owner_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
+                t.last_cpu = crate::percpu::cpu_id() as u8;
+                t.last_sched_tick = crate::time::ticks();
+            }
+            return;
+        }
         // 只有它仍然是 Runnable 且不在队列里时才需要放回队列。
         if matches!(t.state, ThreadState::Runnable) {
             let ep = t.priority.saturating_add(t.prio_boost);
@@ -1094,6 +1151,88 @@ fn mark_in_transit(pid: u32, tid: u32, me: u32) {
     }
 }
 
+/// 本核此刻正停在**哪条线程的内核栈上**（`pid<<32|tid`，0 = 没停）。
+///
+/// `pick_next` / `yield_current` 在"本核没有可切目标"时会直接在当前线程的
+/// 内核栈上 `sti;hlt`（这样醒来可以原地继续）。问题在于：线程一旦变成
+/// Blocked 就可以被 `wake_thread` 唤醒并入队，另一核认领它以后会用它的
+/// trap 帧 iret 进用户态——于是**两个核同时占用同一条 1 MiB 内核栈**：
+/// 一个在用户态跑、另一个还压在内核栈深处；下一次 syscall 在栈顶压帧就
+/// 覆盖了另一核的现场（现场：同一 PID/TID 出现在 CPU1/CPU2，RSP 都在
+/// 0x8fe6000..0x90e6000，iretq 弹出 0x8001 / 用户态地址）。
+///
+/// 这个数组是"这条栈被占着"的唯一判据：认领方看到别的核停在该线程栈上，
+/// 就把它入队到那个核、由那个核自己恢复，绝不跨核复用。
+static PARKED_ON: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+#[inline]
+fn packed_tid(pid: u32, tid: u32) -> u64 {
+    ((pid as u64) << 32) | tid as u64
+}
+
+fn park_on_stack(pid: u32, tid: u32, me: u32) {
+    let i = me as usize;
+    if i < crate::gdt::MAX_CPUS {
+        PARKED_ON[i].store(packed_tid(pid, tid), Ordering::Release);
+    }
+}
+
+fn unpark(me: u32) {
+    let i = me as usize;
+    if i < crate::gdt::MAX_CPUS {
+        PARKED_ON[i].store(0, Ordering::Release);
+    }
+}
+
+/// 这条线程的内核栈是否正被**别的**核停着；是则返回那个核。
+fn parked_elsewhere(packed: u64, me: u32) -> Option<u32> {
+    if packed == 0 {
+        return None;
+    }
+    for c in 0..crate::gdt::MAX_CPUS {
+        if c as u32 != me && PARKED_ON[c].load(Ordering::Acquire) == packed {
+            return Some(c as u32);
+        }
+    }
+    None
+}
+
+/// 回到"当前线程"之前重新认领。
+///
+/// 停驻期间它可能已被 `wake_thread` 置为 Runnable 并入队。恢复执行前必须
+/// 走和 `next_runnable` 相同的原子认领（Runnable → Running + owner），
+/// 否则本核 iret 回去、另一个核又从队列里认领它 = 双核共栈。
+/// 返回 false 表示本核无权再回到它（已阻塞/已被别的核拿走），调用方必须
+/// 继续选别的目标。
+fn claim_current(pid: u32, tid: u32) -> bool {
+    let me = crate::percpu::cpu_id();
+    let owner = (me as u8).saturating_add(1);
+    process::with_table(|procs| {
+        let Some(t) = procs
+            .iter_mut()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        else {
+            return false;
+        };
+        if matches!(t.state, ThreadState::Running) {
+            return t.owner_cpu == owner;
+        }
+        if matches!(t.state, ThreadState::Runnable) && !t.in_transit {
+            t.state = ThreadState::Running;
+            t.owner_cpu = owner;
+            t.last_cpu = me as u8;
+            t.last_switch_ticks = crate::time::ticks();
+            // 唤醒方可能已把它入队（甚至入到别的核）；本核接管后必须撤掉，
+            // 否则它会以 Runnable 出现在队列里被第三个核再认领一次。
+            rq_remove_all(pid, tid);
+            return true;
+        }
+        false
+    })
+}
+
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     check_procs_held(2);
     // 已经离开上一线程的栈：清它的"在途"标记并放回就绪队列（§12.36.7）。
@@ -1109,6 +1248,11 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 这里只排空到期的，真正的 free_frames 在锁外做。
     crate::heap::drain_extents();
     let returns_to_user = frame_returns_to_user(cur_rsp);
+    if returns_to_user {
+        // 外层 trap（真实用户帧）：本核已经站在当前线程的栈上，上一段
+        // "停在某条线程栈上"到此结束。嵌套内核帧不能清——那正是停驻本身。
+        unpark(crate::percpu::cpu_id());
+    }
     // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
     // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
     // handler 不跑 = sudo-rs event loop 永久挂死）。handler 执行完后由
@@ -1181,29 +1325,22 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
         // 已阻塞退出且没有后继。执行 sti;hlt 睡到下一个中断（PIT 100Hz
         // 周期醒来），醒来重选：中断处理可能唤醒了睡眠线程、或 tick 报
         // 到期睡眠者放归队列。嵌套中断（在内核帧上进入）用
-        // frame_returns_to_user 按在 pick_next 入口之外，只会 iret 回 hlt
-        let cur_alive = {
-            let procs = process::table_locked();
-            let pid = current_pid();
-            let tid = current_tid();
-            procs
-                .iter()
-                .find(|p| p.pid == pid)
-                .is_some_and(|p| {
-                    p.threads
-                        .iter()
-                        .find(|t| t.tid == tid)
-                        .is_some_and(|t| {
-                            matches!(t.state, ThreadState::Runnable | ThreadState::Running)
-                        })
-                })
-        };
-        if cur_alive {
+        // frame_returns_to_user 按在 pick_next 入口之外，只会 iret 回 hlt。
+        //
+        // **这段 hlt 睡在当前线程自己的内核栈上**（为了能原地醒来继续）。
+        // 因此停驻期间必须让别的核无法认领这条线程：wake_thread 会把它从
+        // Blocked 置回 Runnable 并入队，另一个核若不看 PARKED_ON 就会用它
+        // 的 trap 帧 iret 进用户态——两个核共用一条 1 MiB 栈，下一次
+        // syscall 在栈顶压帧就盖掉本核的现场（野跳 RIP=0x8001）。
+        let (cur_pid, cur_tid) = (current_pid(), current_tid());
+        if claim_current(cur_pid, cur_tid) {
+            unpark(crate::percpu::cpu_id());
             if returns_to_user {
                 restore_current_address_space();
             }
             return cur_rsp;
         }
+        park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
         // P2 halt-on-idle  ʡ  ȴ   ģʽ??zombie_reschedule          
         // 若线程已被唤醒（IPI / timer 直接切走，idle_wakeup_check），
         // 鍚﹀垯鍥炲埌寰幆閲嶉€夈€?
@@ -1218,6 +1355,9 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 不打 flight::trace(7)：上下文切换频率会瞬间冲掉整个飞行环，
     // 使记录器对其他诊断失效（2026-09-29 fsmod 快照调试期间确认）。
     if from_pid == to_pid && from_tid == to_tid {
+        // next_runnable 已把当前线程重新认领为 Running/owner=本核；停驻
+        // 标记到此结束（本核仍站在它的栈上，但所有权已经落账）。
+        unpark(crate::percpu::cpu_id());
         if returns_to_user {
             restore_current_address_space();
         }
@@ -1302,6 +1442,13 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 // Runnable，否则这线程再也不会被调度（没有核会运行它）。
                 t.state = ThreadState::Runnable;
                 rq_enqueue(to_pid, to_tid, ep, t.vruntime);
+                static NK: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if NK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                    crate::idt::serial_line("[SCHED] no-switch: target kstack unset (keep current)");
+                    crate::idt::serial_hex_line("[SCHED] from pid|tid=", packed_tid(from_pid, from_tid));
+                    crate::idt::serial_hex_line("[SCHED] to   pid|tid=", packed_tid(to_pid, to_tid));
+                }
                 return cur_rsp;
             }
             // 双核共栈防线（最后一道）：若另一核仍标记它在跑（owner≠本核且
@@ -1318,6 +1465,9 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                         crate::dmesg::LOG_ERR,
                         "[SCHED] double-run refused (thread already running on another cpu)",
                     );
+                    crate::idt::serial_line("[SCHED] no-switch: target owned by another cpu");
+                    crate::idt::serial_hex_line("[SCHED] from pid|tid=", packed_tid(from_pid, from_tid));
+                    crate::idt::serial_hex_line("[SCHED] to   pid|tid=", packed_tid(to_pid, to_tid));
                 }
                 t.state = ThreadState::Runnable;
                 let ep2 = t.priority.saturating_add(t.prio_boost);
@@ -1390,14 +1540,27 @@ pub fn enter_user(
 ) -> ! {
     // Make syscalls issued by this process resolve to the right proc entry.
     set_current(pid, tid);
-    // CFS：更新 min_vruntime 为本核就绪队列最小值，供新线程起步。
+    // 从这里开始这条线程**确实在本核上跑**：必须落成 Running + owner。
+    // spawn() 只把它置 Runnable（不入队），若就让它这样跑，任何认领路径
+    // （next_runnable / activate_and_restore）都会把它当就绪线程再跑一遍
+    // ——两个核共用同一条内核栈（boot 期 init 的野跳就是这么来的）。
+    let me = crate::percpu::cpu_id();
     crate::process::with_table(|procs| {
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                t.last_switch_ticks = crate::time::ticks();
+                let now = crate::time::ticks();
+                t.state = ThreadState::Running;
+                t.owner_cpu = (me as u8).saturating_add(1);
+                t.last_cpu = me as u8;
+                // CFS：更新 last_switch 为本核就绪队列最小值，供新线程起步。
+                t.last_switch_ticks = now;
+                t.last_sched_tick = now;
             }
         }
     });
+    // 同一线程可能在别的核队列里留过条目：进入用户态前必须清掉，否则它
+    // 会以 Runnable 被第三个核认领。
+    rq_remove_all(pid, tid);
 
     // Set TSS rsp0 = kernel stack (so interrupts from ring-3 land here)
     gdt::set_kernel_stack(kern_stack);
@@ -1542,12 +1705,21 @@ pub fn yield_current() {
     }
     // 本核队列空：短暂 idle（sti;hlt）等中断唤醒（PIT/IPI 打断后返回
     //  ˴      ÷  ؼ         ˻  ѻ ??IPI+idle_wakeup_check    ߣ ??
+    // 这段 hlt 停在**当前线程自己的内核栈**上。停驻期间别的核绝不能认领
+    // 它（wake 会把它置 Runnable 入队）；PARKED_ON 挡住跨核认领，唤醒就
+    // 只会回到本核队列，由本核醒来继续。
+    let (cur_pid, cur_tid) = (current_pid(), current_tid());
+    park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
     crate::percpu::set_in_idle(true);
     crate::prof::idle_halt(); // 临时:idle-halt 计数
     idle_mark(1);
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
     idle_mark(0);
     crate::percpu::set_in_idle(false);
+    // 醒来：停驻期间可能已被唤醒并入队（Runnable）。先重新认领、撤掉
+    // 队列条目，再撤销停驻标记；若仍是 Blocked 则交回调用方处理。
+    let _ = claim_current(cur_pid, cur_tid);
+    unpark(crate::percpu::cpu_id());
     // 閲嶈瘯/閲嶆锛沚lock 璺緞锛坆lock_and_restart_syscall锛変細 rip-2 閲嶆斁銆?
 }
 
@@ -2315,6 +2487,13 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             if t.in_transit {
                 return false;
             }
+            // 另一核正停在这条线程的栈上：把它送回那个核，别在本核跑。
+            if let Some(c) = parked_elsewhere(packed_tid(pid, tid), crate::percpu::cpu_id()) {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue_on(c, pid, tid, ep, t.vruntime);
+                crate::apic::send_ipi(c as u8);
+                return false;
+            }
             // 双核共栈防线：状态仍是 Runnable 才走到这里，但它若已被别的核
             // 认领（owner≠本核且已 Running），绝不激活。此处用**赋值前**的
             // 状态判断，合法 Runnable 线程不会被误拒。
@@ -2388,7 +2567,10 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     if to_rsp == 0 {
         return false;
     }
-    
+    // 本核即将 iret 到另一条线程（离开当前栈）：停驻标记到这里失效。
+    // 放在所有校验之后、真正换栈之前，避免校验失败时把栈让出去。
+    unpark(crate::percpu::cpu_id());
+
     set_current(pid, tid);
     if target_pd.is_valid() {
         vmm::switch_pd(&target_pd);

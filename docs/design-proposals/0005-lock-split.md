@@ -2994,6 +2994,65 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
    交错导致的输入错位。
 2. `no-prompt 92s` + 一次野跳（#BP 停掉一个核）。
 
+### 12.53 野跳收口：`pick_next` 回退把"仍在跑"的线程入队（2026-11-11）
+
+**现场（1 GiB / 4 核，修复前 ~4/5 复现）**：2.3–3.0 s 出现
+`#PF/#BP rip outside code`，`PID=1` 或 `PID=3`、`kstack_phys` 有效、
+`used` 只有 1–4 KB、`kstack_guard=ok`；两个核的 dump 串口字符级交错，
+**同一个 PID/TID 出现在 CPU1/CPU3，RSP 落在同一条 1 MiB 内核栈**。
+
+两个此前踩过的坑（先排除）：
+
+* `testlib.js` 默认 `-m 256M`。样本都是 1 GiB 布局（kernel base
+  `0x3c5…`），256 MiB 下 base `0xc5…`、`0xa3e2000` 根本不是栈——固定
+  地址 watch 必然空手。复跑一律显式 `FORMA_QEMU_MEM=1G`。
+* 地址不能跨 boot 复用：`top-0x108` 只是"trap 帧在栈顶附近"的一个
+  快照，`used` 一深就变。要 watch 必须在同一 boot 里从分配点取。
+
+**根因**：`pick_next` 在保存出场线程时先把它标成
+`Runnable + in_transit`，然后再校验目标；校验失败（`target.kstack_rsp == 0`
+或 owner 不符）就 `return cur_rsp` **回到出场线程继续跑**。下一次调度点
+`clear_in_transit` 以为"本核已经离开它"，于是清位并**入队**——可它仍在
+本核上运行。另一个核从队列认领它 → 两核共用同一条内核栈 → 栈顶 trap 帧
+被覆盖 → iretq 弹野 RIP。
+
+这条回退不是罕见分支：init（PID 1）的 `kstack_rsp` 在第一次被切走之前
+恒为 0，而它阻塞唤醒后是合法目标。现场诊断正好抓到：
+
+```
+[SCHED] no-switch: target kstack unset (keep current)
+[SCHED] from pid|tid=0x5_00000000      # tty
+[SCHED] to   pid|tid=0x1_00000000      # init
+```
+
+**修复（`kernel/src/sched/sched.rs`）**
+
+1. `clear_in_transit`：若目标线程仍是本核的 `current_pid/tid`，说明本核
+   从未离开它的栈——恢复 `Running + owner=本核`，**绝不入队**。
+2. `enter_user`：进入用户态前落成 `Running + owner + rq_remove_all`。
+   `spawn` 只置 Runnable；启动线程若保持 Runnable，任何认领路径都能把
+   它在第二个核上"再跑一遍"。
+3. `PARKED_ON[cpu]`：`pick_next`/`yield_current` 的 `sti;hlt` 停在当前
+   线程栈上时打标。别的核认领先查它；命中就入队到那个核 + IPI，由后者
+   原地恢复，绝不跨核复用。
+4. `claim_current`：从 hlt 醒来恢复当前线程前，必须重新走
+   `Runnable → Running + 撤队列条目` 的原子认领。
+5. `set_current` 内的**不变量检查**：同一 `(pid,tid)` 不能同时是别的核的
+   `current`；命中即打印 `[SCHED] DOUBLE-CURRENT`（本次据此定位）。
+
+**验证（`FORMA_QEMU_MEM=1G`、`smp=4`）**
+
+* 修复前：4 次 boot 中 3 次在 2.3–3.0 s 野跳；`DOUBLE-CURRENT` 在崩溃
+  前先命中 `pid=3/tid=0 me=0 c=3`。
+* 修复后：`hid` 臂 13 次 boot、混合臂 20 次、`min1` 4 次——**野跳/异常 0**，
+  `DOUBLE-CURRENT` 0；`parked-stack handoff` 在一次 boot 中命中 4 次且
+  正常恢复（证明第 3 条路径真的被走且安全）；`min1` 4/4、11–12 s 进 shell。
+* 剩余的失败只有**登录/输入静默**（`after-user` / `no-prompt`，无任何
+  exception）：`FormaOS login:` 出现、tty/login 都在跑，但键入不回显。
+  这是 12.52 里那条 `usbdrv → SYS_UDRV_INPUT_INJECT → tty → login` 链的
+  独立问题，与内核栈无关，另行处理。
+
+
 
 
 
