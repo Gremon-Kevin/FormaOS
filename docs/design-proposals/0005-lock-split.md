@@ -3195,6 +3195,20 @@ vector 40，而卡住的是 68。把空闲点的自愈泛化为"LAPIC 的 ISR �
 自愈打印保留（稀有、带向量号）。至此本轮"野跳 / 双核共栈 / 定时器停摆 /
 HID 注入 / 登录 #PF"五类失败均已有对应修复与现场证据。
 
+**又一层（`22f1f24`）**：`tick()` 里的负载均衡（`periodic_balance →
+steal_work`）会 `activate_and_restore` **noreturn 切走**，于是 tick 末尾的
+`arm_default_or_deadline` 永远走不到——该核从此没有下一次 one-shot。现在
+vector 40 的 handler 在 `timer_tick()` 之后**立即 EOI**，并在调用 `tick()`
+**之前**先装一个 10 ms 兜底 one-shot（正常返回时 tick 末尾会按真实 deadline
+覆盖）。验证：1 GiB / 4 核 hid 臂 **8/8**；混合臂 **7/8**（一次 nokbd
+`no-prompt`，自愈在 vec=0x28 上仍连续命中 8 次，残余问题见下）。
+
+**残余**：偶发 boot 会在 `login` 启动后不再出提示符，`[APIC] stuck IRQ EOI`
+连续命中 `vec=0x28`（定时器自己），四核最后都在 idle `sti;hlt`。说明仍存在
+一条"timer handler 在 EOI 之前被切走/嵌套"的路径（或 LAPIC EOI 未真正
+清位）。下一步需要在 `timer_enter/exit` 里记录**上一次 handler 的返回点**
+（把 `timer_exit` 前的 RIP 存到 per-CPU），stall 时对比即可定位。
+
 
 
 
