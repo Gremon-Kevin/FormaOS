@@ -592,6 +592,11 @@ static WATCHDOG_LAST_TICK: core::sync::atomic::AtomicU64 =
 static WATCHDOG_STRIKES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+/// 输入/控制台活性取证的**总开关**（默认关：修好后不再每 5 s 刷串口）。
+/// 复现"登录静默/控制台停摆"时改成 true，即可拿到 ticks/mono/apic_cur/
+/// uart/线程状态/ISR 自愈计数的一整条时间线。
+const DIAG_INPUT_LIVENESS: bool = false;
+
 /// 输入/控制台活性取证（每 500 次 tick 一次；最多 24 次 ≈ 120 s）。
 ///
 /// B 类静默（提示符已进 pty、串口不出字）的判据就是四个时间量一起看：
@@ -794,12 +799,13 @@ pub fn tick() {
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
     // 输入/控制台静默取证：用**调用计数**采样（TICKS 可能被两个时钟源 +2 跳过）。
-    static DBG_CALLS: AtomicU64 = AtomicU64::new(0);
-    let dn = DBG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-    // 前 60 s（n≈16000）每 500 次采样一次；之后每 1000 次，覆盖到 ~160 s
-    // （串口兜底发生在 ~63 s，必须看到那一段的 uart push/pop）。
-    if (dn % 500 == 0 && dn <= 16_000) || (dn % 1000 == 0 && dn <= 40_000) {
-        dbg_input_liveness(dn);
+    // 默认关闭；复现静默时把 DIAG_INPUT_LIVENESS 改 true。
+    if DIAG_INPUT_LIVENESS {
+        static DBG_CALLS: AtomicU64 = AtomicU64::new(0);
+        let dn = DBG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if (dn % 500 == 0 && dn <= 16_000) || (dn % 1000 == 0 && dn <= 40_000) {
+            dbg_input_liveness(dn);
+        }
     }
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
