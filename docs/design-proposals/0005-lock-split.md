@@ -3100,6 +3100,42 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
   5 ms 节流/时钟域问题；如果三者都不动，才是 one-shot 没重臂。这是下一轮
   的第一条探针，也是 B 收口的判据。
 
+**B 的两个实证死因（2026-11-11 晚）**
+
+1. **定时器 EOI 丢失、ISR 位卡死**。stall 时 QEMU `info lapic`：
+
+   ```
+   LVTT  0x28  active-hi edge  one-shot  Fixed (vec 40)   # 未屏蔽
+   Timer initial_count=624928 current_count=0
+   ISR   40
+   IRR   40
+   ```
+
+   定时器中断被接受后 EOI 没落下 → `ISR` 位永久置位，后续 vector 40 全被
+   挡在 `IRR`，BSP 不再 tick、四核 idle、串口静默。修法：`pick_next` /
+   `yield_current` 进 `hlt` 前检查 `apic::timer_in_service()`，命中就补一次
+   EOI（`heal_stuck_timer_eoi`）。实测在通过轮也命中 1–4 次，是真实路径而
+   非理论补丁。stall 现场同时把 `info lapic` 落进日志（`testlib` stallRegs）。
+
+2. **login 自己 #PF 退出，sysmgr 没重启出提示符**。tick 全程正常的失败轮
+   （`n` 到 40000、`mono` 到 62 s）里，dump 只剩 tty（`kind=2` 等 pty
+   master），login 已不存在；串口里有：
+
+   ```
+   [#PF] pid=6 name=login exe=/System/bin/login
+   [#PF]  vma 0x67fc48643000-0x67fc48650000 prot=1 kind=M
+   [#PF]  vma 0x67fc48650000-0x67fc4868c000 prot=5 kind=M <==RIP
+   [#PF]  vma 0x67fc4868c000-0x67fc48697000 prot=3 kind=M
+   [#PF]  map op=a addr=0x67fc48643000 pages=84 prot=3
+   [#PF] ring-3 fault -> SIGSEGV terminate
+   ```
+
+   一次 `prot=3` 的 84 页 mmap（`0x…643000..0x…697000`）**与已有的 RX
+   映射（`0x…650000..0x…68c000`, prot=5）重叠**，RIP 正好落在 RX 段里，
+   写入即 SIGSEGV。下一条要查：非 `MAP_FIXED` 的 mmap 为什么允许覆盖已有
+   VMA（内核 mm 语义），以及 dynlinker/login 为何把 RW 段映射到 RX 上。
+
+
 
 
 

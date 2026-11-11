@@ -592,8 +592,82 @@ static WATCHDOG_LAST_TICK: core::sync::atomic::AtomicU64 =
 static WATCHDOG_STRIKES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
-fn watchdog_tick(now: u64) {
-    use core::sync::atomic::Ordering;
+/// 输入/控制台活性取证（每 500 次 tick 一次；最多 24 次 ≈ 120 s）。
+///
+/// B 类静默（提示符已进 pty、串口不出字）的判据就是四个时间量一起看：
+///   - `rdtsc`/`mono_ms` 涨、`ticks` 不涨 → `time::tick()` 的 5 ms 节流；
+///   - 三者都不涨 → one-shot 没重臂 / 该核停摆；
+///   - `ticks` 涨、tty 仍不醒 → 唤醒或输出路径。
+/// 另配 `uart push|pop`（字节到底进没进内核）与每线程 `in_rq`（是否丢出队列）。
+fn dbg_input_liveness(call_n: u64) {
+    let tks = time::ticks();
+    let mono_ms = time::now_ns() / 1_000_000;
+    let cur = crate::apic::timer_current() as u64;
+    let pushed = crate::driver::uartchan::UART_PUSHED.load(Ordering::Relaxed);
+    let popped = crate::driver::uartchan::UART_POPPED.load(Ordering::Relaxed);
+    crate::idt::serial_hex_line("[DBG] n|ticks=", (call_n << 32) | (tks & 0xffff_ffff));
+    crate::idt::serial_hex_line("[DBG] mono_ms=", mono_ms);
+    crate::idt::serial_hex_line("[DBG] apic_cur=", cur);
+    crate::idt::serial_hex_line("[DBG] uart p|p=", (pushed << 32) | (popped & 0xffff_ffff));
+    let _ = process::try_with_table(|procs| {
+        for p in procs.iter() {
+            if !p.is_alive() {
+                continue;
+            }
+            let n = (p.name_len as usize).min(p.name.len());
+            let name = &p.name[..n];
+            if !(name == b"tty" || name == b"login") {
+                continue;
+            }
+            for t in p.threads.iter() {
+                if !t.is_alive() {
+                    continue;
+                }
+                crate::idt::serial_hex_line("[DBG] pid|tid=", packed_tid(p.pid, t.tid));
+                crate::idt::serial_hex_line(
+                    "[DBG] st|own|kind=",
+                    (t.state as u8 as u64)
+                        | ((t.owner_cpu as u64) << 8)
+                        | ((t.ipc_wait_kind as u64) << 16),
+                );
+                crate::idt::serial_hex_line(
+                    "[DBG] sleep_left_ms=",
+                    t.sleep_until.saturating_sub(time::now_ns()) / 1_000_000,
+                );
+                let mut inrq = 0u64;
+                for c in 0..crate::gdt::MAX_CPUS {
+                    let hit = try_with_rq(c as u32, |q| {
+                        (0..RUNQ_BANDS).any(|b| {
+                            q.buckets[b].iter().any(|it| it.pid == p.pid && it.tid == t.tid)
+                        })
+                    });
+                    if hit == Some(true) {
+                        inrq |= 1 << c;
+                    }
+                }
+                crate::idt::serial_hex_line("[DBG] in_rq=", inrq);
+            }
+        }
+    });
+}
+
+/// 空闲前自愈：APIC timer 的 ISR 位若仍置位（EOI 丢失），补一次 EOI。
+///
+/// `info lapic` 现场：`LVTT` 未屏蔽、`current_count=0`、`ISR=0x40` 且
+/// `IRR=0x40` —— 定时器中断被接受后 EOI 没落下，vector 40 之后全被挡在
+/// IRR，BSP 不再 tick，四核全部 idle、串口静默。这里清掉卡住的 ISR 位，
+/// 挂起的那个会立即重新投递（幂等，正常路径下 ISR 位为 0，不写 EOI）。
+fn heal_stuck_timer_eoi() {
+    if crate::apic::timer_in_service() {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::idt::serial_line("[APIC] stuck timer EOI (self-heal)");
+        }
+        crate::apic::eoi();
+    }
+}
+
+fn watchdog_tick(now: u64) {    use core::sync::atomic::Ordering;
     let last = WATCHDOG_LAST_TICK.swap(now, Ordering::Relaxed);
     if last == 0 {
         return; // 首次调用，初始化基准。
@@ -700,6 +774,14 @@ pub fn tick() {
     time::tick(); // advance wall clock
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
+    // 输入/控制台静默取证：用**调用计数**采样（TICKS 可能被两个时钟源 +2 跳过）。
+    static DBG_CALLS: AtomicU64 = AtomicU64::new(0);
+    let dn = DBG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    // 前 60 s（n≈16000）每 500 次采样一次；之后每 1000 次，覆盖到 ~160 s
+    // （串口兜底发生在 ~63 s，必须看到那一段的 uart push/pop）。
+    if (dn % 500 == 0 && dn <= 16_000) || (dn % 1000 == 0 && dn <= 40_000) {
+        dbg_input_liveness(dn);
+    }
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
@@ -1341,6 +1423,8 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
             return cur_rsp;
         }
         park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
+        // 进 hlt 前自愈卡住的定时器 EOI（否则这一睡就再没人 tick）。
+        heal_stuck_timer_eoi();
         // P2 halt-on-idle  ʡ  ȴ   ģʽ??zombie_reschedule          
         // 若线程已被唤醒（IPI / timer 直接切走，idle_wakeup_check），
         // 鍚﹀垯鍥炲埌寰幆閲嶉€夈€?
@@ -1710,6 +1794,7 @@ pub fn yield_current() {
     // 只会回到本核队列，由本核醒来继续。
     let (cur_pid, cur_tid) = (current_pid(), current_tid());
     park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
+    heal_stuck_timer_eoi();
     crate::percpu::set_in_idle(true);
     crate::prof::idle_halt(); // 临时:idle-halt 计数
     idle_mark(1);

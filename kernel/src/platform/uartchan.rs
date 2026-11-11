@@ -18,6 +18,10 @@
 pub const UART_BUF_SIZE: usize = 2048; // 2 的幂，便于掩码取模。
 const HEADER: usize = 16;
 
+/// 串口输入链路累计计数（唯一口径）：IRQ4 push / sys_read pop 的字节数。
+pub static UART_PUSHED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static UART_POPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 static mut UART_FRAME: u64 = 0;
 /// 内核保留帧（boot 早期 ?uartchan::init 分配，物理地址固定） ?
 static mut UART_SHM: u64 = 0;
@@ -71,6 +75,7 @@ fn header(ptr: *const u8) -> *const u32 {
 
 pub fn push(b: u8) {
 /// IRQ4 handler：push 一个串口字节。满则丢弃（head 追赶 tail 前不覆盖） ??
+    UART_PUSHED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let frame = unsafe { UART_FRAME };
     if frame == 0 {
         return;
@@ -108,6 +113,7 @@ pub fn pop() -> Option<u8> {
     let buf = unsafe { (ptr as *const u8).add(HEADER) };
     let b = unsafe { core::ptr::read_volatile(buf.add((head & (UART_BUF_SIZE as u32 - 1)) as usize)) };
     unsafe { core::ptr::write_volatile(header(ptr) as *mut u32, (head + 1) & (UART_BUF_SIZE as u32 - 1)); }
+    UART_POPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
 

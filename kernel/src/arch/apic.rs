@@ -209,6 +209,11 @@ pub fn arm_ap_timer(count: u32) {
     write(REG_TIMER_INITIAL, count);
 }
 
+/// 当前 LAPIC timer 计数（诊断：单次读取，0 且 INITIAL>0 说明已到期/停摆）。
+pub fn timer_current() -> u32 {
+    read(REG_TIMER_CURRENT)
+}
+
 /// idle 兜底周期（约 1s）对应的计数。
 pub fn idle_count() -> u32 {
     // 输入延迟敏感:空闲重臂周期 = 10ms(与忙碌 tick 同频)。曾为省电
@@ -231,6 +236,19 @@ pub fn timer_tick() {
             crate::idt::serial_smp_tick(cpu_id as u32);
         }
     }
+}
+
+/// 本 CPU 的 APIC timer 向量是否仍在 ISR 中（= 上次 EOI 丢了）。
+///
+/// 现场（`info lapic`）：`LVTT` 未屏蔽、`current_count=0`，但
+/// `ISR=0x40` 且 `IRR=0x40` —— 定时器中断被接受后 EOI 没落下，ISR 位
+/// 永久卡住，之后 vector 40 全被挡在 IRR，整机不再 tick、控制台静默。
+/// 空闲路径在 hlt 前补发一次 EOI 即可让挂起的那个重新投递。
+pub fn timer_in_service() -> bool {
+    const REG_ISR_BASE: u32 = 0x100;
+    let idx = AP_TIMER_VECTOR as u32 / 32;
+    let bit = AP_TIMER_VECTOR as u32 % 32;
+    read(REG_ISR_BASE + idx * 0x10) & (1 << bit) != 0
 }
 
 /// 忙等 n 微秒的近似（用 io_wait ~1-4µs/次，不依赖中断/PIT）。
