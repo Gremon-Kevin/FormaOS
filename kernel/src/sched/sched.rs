@@ -668,17 +668,19 @@ fn dbg_input_liveness(call_n: u64) {
     });
 }
 
-/// 空闲前自愈：APIC timer 的 ISR 位若仍置位（EOI 丢失），补一次 EOI。
+/// 空闲前自愈：如果 LAPIC 的 ISR 里还有向量（某次中断没 EOI），补一次 EOI。
 ///
-/// `info lapic` 现场：`LVTT` 未屏蔽、`current_count=0`、`ISR=0x40` 且
-/// `IRR=0x40` —— 定时器中断被接受后 EOI 没落下，vector 40 之后全被挡在
-/// IRR，BSP 不再 tick，四核全部 idle、串口静默。这里清掉卡住的 ISR 位，
-/// 挂起的那个会立即重新投递（幂等，正常路径下 ISR 位为 0，不写 EOI）。
+/// 现场：`info lapic` 显示 cpu0 `ISR=68`（xHCI MSI）、`IRR=40`（定时器）
+/// 被 `PPR=0x40` 挡住 —— 只盯 vector 40 的自愈救不了它。空闲点（trap 出口，
+/// 已不在任何 handler 里）任何 ISR 位都是残留，EOI 一次清掉最高那位，
+/// 挂起的定时器/其它中断会立即重新投递。正常路径 ISR 为空，不写 EOI。
 fn heal_stuck_timer_eoi() {
-    if crate::apic::timer_in_service() {
+    let vec = crate::apic::any_in_service();
+    if vec != 0 {
         static N: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 4 {
-            crate::idt::serial_line("[APIC] stuck timer EOI (self-heal)");
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::idt::serial_line("[APIC] stuck IRQ EOI (self-heal)");
+            crate::idt::serial_hex_line("[APIC] vec=", vec as u64);
         }
         crate::apic::eoi();
     }

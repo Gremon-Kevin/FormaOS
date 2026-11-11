@@ -279,6 +279,23 @@ pub fn timer_in_service() -> bool {
     read(REG_ISR_BASE + idx * 0x10) & (1 << bit) != 0
 }
 
+/// LAPIC 的 ISR 里是否还有任何向量（= 某次中断没 EOI）。
+///
+/// 空闲点（trap 出口、已不在任何 handler 里）如果 ISR 非空，那位就是
+/// 漏掉的 EOI；它会把 PPR 抬高，把等于/更低优先级的向量（包括 40）永久
+/// 挡在 IRR。现场：`ISR=68`（xHCI MSI）、`IRR=40`、`PPR=0x40`。返回最高
+/// 在服务的向量号（0 = 无），供自愈打印。
+pub fn any_in_service() -> u8 {
+    const REG_ISR_BASE: u32 = 0x100;
+    for i in (0..8u32).rev() {
+        let word = read(REG_ISR_BASE + i * 0x10);
+        if word != 0 {
+            return ((i * 32) + (31 - word.leading_zeros())) as u8;
+        }
+    }
+    0
+}
+
 /// 忙等 n 微秒的近似（用 io_wait ~1-4µs/次，不依赖中断/PIT）。
 fn udelay(us: u32) {
     // io_wait 约 1-4µs，取保守下限按 1µs 计，多循环几次无妨。
