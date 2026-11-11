@@ -3091,6 +3091,15 @@ harness 侧同时加了定点取证（`_loginstudy.js`）：等不到 `Password:
   （按键发生在 ~23 s），并在失败时抓 tty 的 `ipc_wait_kind`/`sleep_until`
   与 `SERIAL_LOCK` 持有者，判断是串口 TX 自旋还是 tty 输出环。
 
+* 追加（同日，避免误判）：活性 dump 用 `TICKS % 500` 触发，但 PIT 与
+  LAPIC 两个时钟源都会调 `time::tick()`，并发时 `TICKS` 可能一次 +2，
+  采样点会被跳过——失败 boot 里 dump 次数少（0~3）**不能**当成"tick 停了"
+  的证据（通过 boot 也只到 8 次，cap 是 16）。要判定 guest 时间是否停滞，
+  必须在 dump 里同时打印 `now_ns()` / `rdtsc()` / `time::ticks()` 与 APIC
+  当前计数：如果 `rdtsc` 仍推进而 `ticks` 不推进，才是 `time::tick()` 的
+  5 ms 节流/时钟域问题；如果三者都不动，才是 one-shot 没重臂。这是下一轮
+  的第一条探针，也是 B 收口的判据。
+
 
 
 
