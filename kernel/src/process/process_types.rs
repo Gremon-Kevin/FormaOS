@@ -380,6 +380,14 @@ pub struct Thread {
     /// 本核内核栈物理基址）。置位期间任何核都不得认领；由原核在**下一次
     /// 进入调度点**（此时已不在它的栈上）清位。
     pub in_transit: bool,
+    /// 把 `in_transit` 置起来、并且**还没到达下一个调度点**的那个核
+    /// （`cpu_id + 1`；0 = 没有）。由该核在调度点按此字段清理。
+    ///
+    /// 为什么放在线程上而不是每核一个槽（0005 §12.68）：旧实现的
+    /// `SWITCHED_FROM[cpu]` 只有一格，后一次切出会**覆盖**前一条线程的记录，
+    /// 被覆盖的那条 `in_transit` 就再也没人清 → 谁都不敢认领它
+    /// （现场 `activate_and_restore` 命中原因 4 连续 6 次，pid 1/2/5 都中）。
+    pub transit_cpu: u8,
     /// P6：CPU 亲和位码（bit i = 允许核 i），0 = 不限（默认）。
     /// 由 sys_sched_setaffinity 设置；唤醒/选核均按此过滤。
     pub affinity: u64,
@@ -454,6 +462,7 @@ impl Thread {
             last_cpu: 0,
             owner_cpu: 0,
             in_transit: false,
+            transit_cpu: 0,
     affinity: 0,
             stdin_waiting: false,
             replay_rip: 0,

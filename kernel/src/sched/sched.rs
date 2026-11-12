@@ -1377,11 +1377,10 @@ pub fn mark_sig_armed(pid: u32) {
     SIG_ARMED.store(pid, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// 本核最近一次切走的线程（`pid<<32|tid`）。切走时置线程 `in_transit`，
-/// 在本核**下一次进入调度点**（已不在它的栈上）清位并放回就绪队列。
-/// 见 `Thread::in_transit` 的说明（0005 §12.36.7）。
-static SWITCHED_FROM: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+/// 前任"每核一个在途槽"已删除（0005 §12.68）：`SWITCHED_FROM[cpu]` 只有
+/// 一格，后一次切出会覆盖前一条线程的记录，被覆盖的那条 `in_transit`
+/// 永远没人清 → 谁都不敢认领它。现在标记直接落在 `Thread::transit_cpu`
+/// 上，由该核在调度点按标记**扫描**清理（见 `clear_in_transit`）。
 
 /// 不可激活条目的观测与上限（0005 §12.60）。
 ///
@@ -1451,61 +1450,46 @@ fn clear_in_transit(me: u32) {
     if i >= crate::gdt::MAX_CPUS {
         return;
     }
-    let packed = SWITCHED_FROM[i].load(core::sync::atomic::Ordering::Acquire);
-    if packed == 0 {
-        return;
-    }
-    let pid = (packed >> 32) as u32;
-    let tid = packed as u32;
-    // **先**确认表锁拿到了再清 SWITCHED_FROM：先 swap 再 try 失败，线程的
-    // in_transit 就永远没人清 → 永久不可认领 → 整机停摆（旧实现踩过）。
-    let done = process::try_with_table(|procs| {
-        let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else { return };
-        let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) else { return };
-        if !t.in_transit {
-            return;
-        }
-        // `pick_next` 先把出场线程标成 Runnable+in_transit，若随后发现目标
-        // 不可用（kstack_rsp 未就绪 / owner 不符）就 `return cur_rsp` 回到
-        // 它——本核**其实没有离开这条栈**。这种情况下绝不能把它入队：
-        // 它还在本核上跑，入队后别的核会认领它，两核共用同一内核栈
-        // （现场：CPU3 的 PID=3/TID=0 又被 CPU0 set_current）。
-        let still_mine =
-            pid == crate::percpu::current_pid() && tid == crate::percpu::current_tid();
-        t.in_transit = false;
-        if still_mine {
-            if matches!(t.state, ThreadState::Runnable) {
-                t.state = ThreadState::Running;
-                t.owner_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
-                t.last_cpu = crate::percpu::cpu_id() as u8;
-                t.last_sched_tick = crate::time::ticks();
+    let tag = (me as u8).saturating_add(1);
+    // **先**确认表锁拿到了再做任何清理：try 失败就整体留给下一个调度点
+    // （每一步都可重入，重复执行是幂等的）。按**线程上的核标记**扫描，
+    // 而不是每核一个槽——槽会被下一次切出覆盖，被覆盖的线程就永远没人清
+    // （§12.68：现场 activate 连续命中"in_transit 未清"）。
+    let _ = process::try_with_table(|procs| {
+        for p in procs.iter_mut() {
+            if !p.is_alive() {
+                continue;
             }
-            return;
-        }
-        // 只有它仍然是 Runnable 且不在队列里时才需要放回队列。
-        if matches!(t.state, ThreadState::Runnable) {
-            let ep = t.priority.saturating_add(t.prio_boost);
-            rq_enqueue(pid, tid, ep, t.vruntime);
+            for t in p.threads.iter_mut() {
+                if !t.in_transit || t.transit_cpu != tag {
+                    continue;
+                }
+                // `pick_next` 先把出场线程标成 Runnable+in_transit，若随后发现
+                // 目标不可用（kstack_rsp 未就绪 / owner 不符）就 `return cur_rsp`
+                // 回到它——本核**其实没有离开这条栈**。这种情况下绝不能把它
+                // 入队：它还在本核上跑，入队后别的核会认领它，两核共用同一
+                // 内核栈（现场：CPU3 的 PID=3/TID=0 又被 CPU0 set_current）。
+                let still_mine =
+                    p.pid == crate::percpu::current_pid() && t.tid == crate::percpu::current_tid();
+                t.in_transit = false;
+                t.transit_cpu = 0;
+                if still_mine {
+                    if matches!(t.state, ThreadState::Runnable) {
+                        t.state = ThreadState::Running;
+                        t.owner_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
+                        t.last_cpu = crate::percpu::cpu_id() as u8;
+                        t.last_sched_tick = crate::time::ticks();
+                    }
+                    continue;
+                }
+                // 只有它仍然是 Runnable 且不在队列里时才需要放回队列。
+                if matches!(t.state, ThreadState::Runnable) {
+                    let ep = t.priority.saturating_add(t.prio_boost);
+                    rq_enqueue(p.pid, t.tid, ep, t.vruntime);
+                }
+            }
         }
     });
-    if done.is_some() {
-        // 本核是 SWITCHED_FROM[i] 的唯一写者，CAS 只防并发覆盖。
-        let _ = SWITCHED_FROM[i].compare_exchange(
-            packed,
-            0,
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-        );
-    }
-}
-
-/// 标记一个线程为"切换途中"，禁止其它核认领。
-fn mark_in_transit(pid: u32, tid: u32, me: u32) {
-    let i = me as usize;
-    if i < crate::gdt::MAX_CPUS {
-        SWITCHED_FROM[i]
-            .store(((pid as u64) << 32) | tid as u64, core::sync::atomic::Ordering::Release);
-    }
 }
 
 /// 本核此刻正停在**哪条线程的内核栈上**（`pid<<32|tid`，0 = 没停）。
@@ -1753,8 +1737,10 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 t.owner_cpu = 0;
                 // 本线程此刻仍在**本核**上跑（还没换栈）：置在途标记，
                 // 任何核都不得在本次切换完成前认领它（否则双核共栈）。
+                // 标记放在线程上并记下"由本核负责清"（§12.68）——每核单槽
+                // 会被下一次切出覆盖，覆盖掉的线程就永远没人清。
                 t.in_transit = true;
-                mark_in_transit(from_pid, from_tid, crate::percpu::cpu_id());
+                t.transit_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
                 // P2：出场的可运行线程回到就绪队列，等下一轮轮转
                 // （dequeue 时移出并置 Running）。
                 // S1: FIFO 琚姠鍗犲悗鍥為槦棣栦繚鎸佹搴忥紱OTHER/RR 鍥為槦灏捐疆杞€?
@@ -2744,6 +2730,11 @@ fn periodic_balance() {
 
 pub fn idle_loop() -> ! {
     loop {
+        // 本核已不在上一条线程的栈上：清它的"在途"标记（与 pick_next 同一
+        // 纪律）。缺这一步时，如果某核在切出线程后直接进 idle_loop，该线程
+        // 的 in_transit 会一直为真（下一次 clear 要等它被唤醒才有机会），
+        // 于是谁都认领不了它——§12.66 的"Runnable 但不在队列"来源之一。
+        clear_in_transit(crate::percpu::cpu_id());
         let stole = steal_work();
         crate::percpu::set_in_idle(true);
         if stole {
