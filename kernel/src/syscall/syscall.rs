@@ -403,10 +403,12 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
     //     sysmgr 重启，测试表现为提示符永不出现）；
     //   * 返回 0 → syscall 0；返回 pid/长度 → 又跑一次不相干的 syscall。
     // `set_replay_nr` 原本就为此存在，但一直没有调用点（0005 §12.70）。
-    // §12.71 回滚：登记重放号会让"没有 PT_TLS 的镜像"（tty/login/sh）在
-    // `user_fs_base == 0` 状态下真正重放 syscall，实测登录链路静默停摆；
-    // 该修复必须与 loader 的无条件 TCB 安装一起上，暂不启用（行为保持
-    // 原状：`take_replay_nr()` 返回 0，trap 出口用 dispatch 返回值）。
+    // **不登记重放号**（§12.70/§12.71 的实测结论）：`REPLAY_NR` 是 per-CPU
+    // 的，而 service_fs 的 RPC 会在同一个 trap 里嵌套 `dispatch()`，内层
+    // 一旦设置/清零就会覆盖外层（用户态随后重放成**另一个** syscall）。
+    // 实测：打开后 `stdhello` 连续两次"登录后串口静默 30 s"。
+    // 真正需要重放的"内核里循环等结果"路径由 `cancel_syscall_replay()`
+    // 撤回（见 sys_read），其余 return-style 路径本来 `ret == nr`，无差别。
     sched::yield_current();
     if sys_signal::has_pending_unignored() {
     // 参数解码与权限检查在此统一进行。

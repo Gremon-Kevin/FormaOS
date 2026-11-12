@@ -1801,6 +1801,11 @@ procs[slot].vmas.clear();
     // CR0.TS 置位:新镜像首次 FPU 访问必须走 #NM → fresh 线程 init 态恢复。
     // 若不置位(TS=0),新镜像在下一次上下文切换前会直接看到旧镜像的活寄存器。
     unsafe { crate::sched::cr0_set_ts() };
+    // FS_BASE 同步清零（§12.71）：新镜像的地址空间里没有旧 TLS。loader 随后
+    // 会无条件装 TCB 并 `arch_prctl(ARCH_SET_FS)`（§12.71 配套改动）。
+    unsafe {
+        crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, 0);
+    }
     // The previous interpreter belongs to the discarded address space. A new
     // PT_INTERP loader will register its own one-shot exit callback.
     procs[slot].rtld_fini = 0;

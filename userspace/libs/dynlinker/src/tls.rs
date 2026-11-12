@@ -243,10 +243,14 @@ impl Manager {
             };
         }
         if tls_bytes == 0 {
-            // A process without PT_TLS must keep the kernel-provided FS base
-            // untouched. In particular, do not make dtv_ptr dereference
-            // address 16 from a null thread pointer.
-            return true;
+            // 没有 PT_TLS 的镜像（`tty`/`sh`/`login` 实测都没有 TLS program
+            // header）**也要装一个最小 TCB**（0005 §12.71）。
+            //
+            // 旧实现直接 return 并注释"保持 kernel-provided FS base 不动"：
+            // 内核在 exec 之后 `user_fs_base` 就是 0，进程整个生命周期
+            // FS_BASE=0，任何 `%fs` 相对访问都会打在 [0+偏移]（现场
+            // cr2=0x308 / 0x8，`[#PF] fs_base=0 tls_book=0`）。装了 TCB 后
+            // FS 指向已映射、已清零的内存，最坏只是读到 0，不会崩。
         }
 
         // Allocate space for a private growth window, TLS blocks, TCB, and DTV.
