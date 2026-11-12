@@ -1417,6 +1417,16 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
             // 存量修复:一切 pty 错误统一 EACCES——open("/dev/pts/99")
             // 不存在的槽位应返 ENOENT,与 sys_pty_open_slave 的区分一致。
             Err(e) => {
+                // 取证（0005 §12.62）：open("/dev/pts/N") 失败时的槽位实况。
+                // a=idx，b=used|locked<<8|master_refs<<16，c=slave_refs。
+                let (used, locked, mr, sr) = crate::pty::pty_state(idx);
+                crate::diag::emit(
+                    crate::diag::Domain::Tty,
+                    3,
+                    idx as u64,
+                    (used as u64) | ((locked as u64) << 8) | ((mr as u64) << 16),
+                    sr as u64,
+                );
                 return match e {
                     crate::pty::PtyError::Locked => EACCES,
                     crate::pty::PtyError::BadIndex => ENOENT,

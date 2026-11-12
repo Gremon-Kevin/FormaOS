@@ -308,6 +308,15 @@ pub fn pty_close_master(idx: usize, still_in_table: bool) {
             e.master_refs = holders;
             return;
         }
+        // 取证（0005 §12.62）：真正关端口的这一支。若某次启动出现"tty 还活着
+        // 但 master 被关"，这里就是唯一入口——记下关之前的两侧引用与 cap 数。
+        crate::diag::emit(
+            crate::diag::Domain::Tty,
+            1,
+            idx as u64,
+            ((e.master_refs as u64) << 32) | e.slave_refs as u64,
+            holders as u64,
+        );
         e.master_refs = e.master_refs.saturating_sub(1);
         ipc_port::port_close_send(e.slave_rx);
         ipc_port::port_close_recv(e.master_rx);
@@ -328,6 +337,15 @@ pub fn pty_close_slave(idx: usize, still_in_table: bool) {
             e.slave_refs = holders;
             return;
         }
+        // 取证（0005 §12.62）：真正关端口的这一支（会顺带关掉 master 的
+        // recv → tty 立刻看到 EOF/HUP）。同 pty_close_master 的理由。
+        crate::diag::emit(
+            crate::diag::Domain::Tty,
+            2,
+            idx as u64,
+            ((e.master_refs as u64) << 32) | e.slave_refs as u64,
+            holders as u64,
+        );
         e.slave_refs = e.slave_refs.saturating_sub(1);
         ipc_port::port_close_recv(e.slave_rx);
         ipc_port::port_close_send(e.master_rx);
@@ -342,6 +360,16 @@ pub fn pty_master_refs(idx: usize) -> u32 {
 }
 pub fn pty_slave_refs(idx: usize) -> u32 {
     PTYS.lock().get(idx).map(|e| e.slave_refs).unwrap_or(0)
+}
+
+/// 诊断快照：`(used, locked, master_refs, slave_refs)`。
+/// `/dev/pts/N` open 失败时用（0005 §12.62）——区分"槽位没分配 / 还锁着 /
+/// 被谁占着"，而不是只看一个 err=-1。
+pub fn pty_state(idx: usize) -> (bool, bool, u32, u32) {
+    PTYS.lock()
+        .get(idx)
+        .map(|e| (e.used, e.locked, e.master_refs, e.slave_refs))
+        .unwrap_or((false, false, 0, 0))
 }
 
 /// 诊断计数：按键经 pty 进/出的字节数，以及写失败次数。

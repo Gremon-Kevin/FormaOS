@@ -3442,6 +3442,16 @@ abort、1 次 pty/console 静默**。
 入口"的窗口，而不是继续在 EOI 侧找。真正的失败面已经转向 pty/console
 （`login` 拿到的 slave 读返回 0/EOF），那是下一步该查的地方。
 
+### 12.62 pty 关端口/开失败取证（2026-11-12）
+
+`pty_close_master` / `pty_close_slave` 只在**真正关端口**的那一支发
+`diag`（`Domain::Tty` code=1/2，a=槽位，b=master_refs|slave_refs，c=cap 数
+`holders`）——这一支会顺带 `port_close_send/recv`，是"tty 还活着但控制台
+EOF"的唯一入口；`open("/dev/pts/N")` 失败时发 code=3（槽位
+used/locked/master_refs + slave_refs），把 `err=-1` 变成可判读的现场
+（正常启动每轮 2–4 条，失败轮会多出异常的那条）。
+
+
 
 
 
