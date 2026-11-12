@@ -3351,6 +3351,59 @@ shell**。失败样本（`_login_271.log`，81 KB）的现场：
 * 从根上消歧义：线程**首次激活**时就把自己的栈顶写进 `kstack_rsp`
   （本来就知道），这样 `kstack_rsp == 0` 才真正只表示"从没跑过"。
 
+### 12.60 修：不可激活条目丢弃而不是无限重排（2026-11-12）
+
+§12.59 的现场里，`pick_next` 选中一条"`kstack_rsp` 永远是 0"的 init 条目，
+拒绝后**无条件再入队**，于是"出队 → 拒绝 → 入队"自我循环，把本核的空闲
+路径变成空转。改法（`sched.rs`，两处激活路径都覆盖）：
+
+1. **原因 1（没有保存帧）**：`kstack_rsp == 0 || kernel_stack_top == 0`
+   ⇒ **立即丢弃该队列条目**。`kstack_rsp` 只在线程被切走时写入，所以
+   "永远为 0"= 不可能被恢复；留在队列里只会把下一次拒绝排进日程。
+   线程若还活着，它自己的下一次切换/唤醒会重新入队（那时帧已经存在）。
+2. **原因 2（目标仍被别的核占着）**：瞬态，允许重排；同一 `(cpu,pid|tid)`
+   连续 8 次仍被占着就丢弃 —— 到那时已经不是竞态了。
+3. 证据走统一出口：`diag`（`Domain::Sched` code=1，a=pid|tid，b=连续次数，
+   c=原因 1/2），另有前 4 次 `[SCHED] no-switch ... (drop entry)` 人读日志。
+
+**关于"首次激活写 kstack_rsp"**：实测 `enter_user` 是直接 `iretq` 进用户态、
+线程当时**没有**保存帧；硬塞一个假帧会让第二个核把它当"可恢复线程"再跑
+一遍（双核共栈）。所以消歧义放在队列侧：没有帧的条目一律丢弃，而不是
+伪造一个帧。
+
+**验证**（同一镜像、`FORMA_QEMU_SMP=4`、串口输入）：
+
+* 第一批 14 连跑（8×256M + 6×1G）：**12 次 10 s 进 shell**，2 次宿主
+  QEMU `bql_lock_impl` abort（环境，guest 无记录），0 次 guest 静默；
+* 第二批 12×256M：**8 次 10 s 进 shell**，3 次宿主 abort，1 次 guest 静默
+  （`_login_x608.log`，51 s）。
+
+合计 26 次启动：20 次进 shell、5 次宿主 abort、1 次 guest 异常。**新增的
+丢弃路径在这 26 次里一次都没触发** —— §12.59 那种"`to=init` 且 kstack 永远
+没就绪"的条目没有再现。它不是靠"样本里没见过"来证明有效，而是把原来的
+**无界重排**换成了有界处理：坏条目再出现时最多让本核多跑一轮，然后被丢弃
+并留下 `[EV] d|code=0x0000000200000001`（a=pid|tid，b=连续次数，c=原因）。
+
+唯一那次 guest 静默是**另一类**，新加的现场打印正好把它和 §12.59 区分开：
+
+```
+[APIC] stuck IRQ EOI (self-heal)
+[APIC] vec=0x28
+[APIC] heal cpu|n=0x0|1
+[APIC] heal pid|tid=0x1_00000000      ← cpu0 当时在跑 init
+[APIC] heal tmr en=0xc2a  ex=0xc2a   ← enter == exit
+[APIC] heal inh=0                    ← 不在 handler 内
+```
+
+即 **vector 40 的 ISR 位被置上，但 handler 一次都没进**（en==ex、inh=0）：
+这是投递层/入口层的问题，不是"handler 中途被切走漏 EOI"。同一现场 login
+还在 `FormaOS login:` 之后反复 `exited code=0/1`（pty 读到 EOF、密码行错位），
+属于 pty/console 一类，和调度队列里的坏条目无关。下一步若继续，应给
+**每核记"最近一次交付/进入的向量"**（interrupt entry 计数 vs `timer_enter`），
+把"ISR 置位但没进 handler"定位到具体指令窗口。
+
+
+
 
 
 

@@ -1226,6 +1226,64 @@ pub fn mark_sig_armed(pid: u32) {
 static SWITCHED_FROM: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
+/// 不可激活条目的观测与上限（0005 §12.60）。
+///
+/// `pick_next` 选中的目标线程若无法恢复（没有保存帧 / 仍被别的核占着），
+/// 旧实现**无条件**把它再入队。当 `kstack_rsp` 永远补不上时（线程其实还
+/// 在别的核上跑，或这条队列条目本身就是坏的），就形成
+/// 「出队 → 拒绝 → 入队」的永久循环：本核的空闲路径变成空转，其它线程
+/// 永远拿不到 CPU（§12.59 的现场：一条 init 的坏条目占住核，login 连
+/// 提示符都打不出来，看上去像输入链路静默）。
+///
+/// 按 (cpu, pid|tid, 原因) 记连续次数：
+///   * 原因 1 = kstack 未就绪 —— **立即丢弃**：没有保存帧就不可能恢复，
+///     再入队只是把下一次拒绝排进日程；
+///   * 原因 2 = 仍被别的核占着 —— 瞬态，允许重排，但连续 8 次后同样丢弃
+///     （到那时已经不是竞态了）。
+static NOACT_LAST: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+static NOACT_HITS: [core::sync::atomic::AtomicU32; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::gdt::MAX_CPUS];
+const NOACT_LIMIT: u32 = 8;
+
+/// 记录一次"目标不可激活"，返回 `true` 表示应当**丢弃**该队列条目。
+fn noactivate_should_drop(packed: u64, reason: u64) -> bool {
+    let c = crate::percpu::cpu_id() as usize;
+    let key = packed ^ (reason << 56);
+    let hits = if c < crate::gdt::MAX_CPUS {
+        if NOACT_LAST[c].load(Ordering::Acquire) == key {
+            NOACT_HITS[c]
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1)
+        } else {
+            NOACT_LAST[c].store(key, Ordering::Release);
+            NOACT_HITS[c].store(1, Ordering::Relaxed);
+            1
+        }
+    } else {
+        1
+    };
+    let drop = reason == 1 || hits >= NOACT_LIMIT;
+    // 结构化事件（唯一出口）：Domain::Sched code=1，a=pid|tid，b=连续次数，
+    // c=原因（1=kstack 未就绪，2=仍被别的核占着）。2 的幂采样，不刷屏。
+    static REPORTED: AtomicU64 = AtomicU64::new(0);
+    let n = REPORTED.fetch_add(1, Ordering::Relaxed);
+    if drop || n < 8 || n.is_power_of_two() {
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            1,
+            packed,
+            hits as u64,
+            reason,
+        );
+    }
+    if drop && c < crate::gdt::MAX_CPUS {
+        NOACT_LAST[c].store(0, Ordering::Release);
+        NOACT_HITS[c].store(0, Ordering::Relaxed);
+    }
+    drop
+}
+
 /// 清掉本核上一次切换的"在途"标记，并把该线程放回就绪队列。
 ///
 /// 必须在**新的**调度点调用（pick_next / activate_and_restore / idle）：
@@ -1577,19 +1635,17 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
     if let Some(p) = procs.iter_mut().find(|p| p.pid == to_pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == to_tid) {
             if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
-                // Defense: a half-initialised thread should never be on the
-                // run queue (spawn does not enqueue; fork enqueues only after
-                // kstack + state are ready). If it still happens, put it back
-                // for the next round instead of silently losing it.
-                let ep = t.priority.saturating_add(t.prio_boost);
-                // 已被 next_runnable 认领为 Running；放回队列前必须退回
-                // Runnable，否则这线程再也不会被调度（没有核会运行它）。
+                // 没有保存帧 = **不可能恢复**（kstack_rsp 只在线程切走时
+                // 写入）。旧实现把它再入队，结果本核反复"出队→拒绝→入队"
+                // 空转，其它线程（login）永远拿不到 CPU（§12.59/§12.60）。
+                let _ = noactivate_should_drop(packed_tid(to_pid, to_tid), 1);
+                // 已被 next_runnable 认领为 Running；丢弃条目前退回 Runnable，
+                // 让该线程自己的切换/唤醒路径重新入队（如果它还活着）。
                 t.state = ThreadState::Runnable;
-                rq_enqueue(to_pid, to_tid, ep, t.vruntime);
                 static NK: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if NK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                    crate::idt::serial_line("[SCHED] no-switch: target kstack unset (keep current)");
+                    crate::idt::serial_line("[SCHED] no-switch: target kstack unset (drop entry)");
                     crate::idt::serial_hex_line("[SCHED] from pid|tid=", packed_tid(from_pid, from_tid));
                     crate::idt::serial_hex_line("[SCHED] to   pid|tid=", packed_tid(to_pid, to_tid));
                 }
@@ -1614,8 +1670,12 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                     crate::idt::serial_hex_line("[SCHED] to   pid|tid=", packed_tid(to_pid, to_tid));
                 }
                 t.state = ThreadState::Runnable;
-                let ep2 = t.priority.saturating_add(t.prio_boost);
-                rq_enqueue(to_pid, to_tid, ep2, t.vruntime);
+                // 瞬态（另一核可能马上放掉）→ 允许重排；但同一条目连续
+                // 8 次仍被占着就不是竞态了，丢弃免得本核空转（§12.60）。
+                if !noactivate_should_drop(packed_tid(to_pid, to_tid), 2) {
+                    let ep2 = t.priority.saturating_add(t.prio_boost);
+                    rq_enqueue(to_pid, to_tid, ep2, t.vruntime);
+                }
                 return cur_rsp;
             }
             t.state = ThreadState::Running;
@@ -2656,6 +2716,12 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // 命中，于是合法线程被反复拒绝激活 → 启动直接卡死
             // （现场：DOUBLE-CLAIM=3、[tty]/[login] 一行都没打）。
             // 该防线已移除；双核共栈要另找无歧义的判据。
+            if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
+                // 同 pick_next：没有保存帧就不可能恢复（§12.60）。条目已由
+                // 调用方出队，这里只留证据，不再重排。
+                let _ = noactivate_should_drop(packed_tid(pid, tid), 1);
+                return false;
+            }
             if t.kstack_rsp != 0 && t.kernel_stack_top != 0 {
                 // 激活路径（阻塞让出 / 唤醒恢复 / 异常重调度）**不经过**
                 // trap_handler 的出口校验：坏帧在这里必须挡住，否则直接
