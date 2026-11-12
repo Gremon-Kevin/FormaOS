@@ -683,6 +683,42 @@ fn dbg_input_liveness(call_n: u64) {
             ((crate::pty::pty_master_available(0) as u64) << 32)
                 | (crate::pty::pty_slave_available(0) as u64 & 0xffff_ffff),
         );
+        // 长阻塞线程（0005 §12.64）：上面的名字过滤只覆盖服务进程，测试程序/
+        // 新服务会被漏掉——而"等一个没有兜底超时的唤醒"正是偶发挂起的主角。
+        // 这里按**状态**再扫一遍：alive 且 Blocked、且距上次被调度 >2 s。
+        let now_t = time::ticks();
+        let mut shown = 0u32;
+        for p in procs.iter() {
+            if !p.is_alive() {
+                continue;
+            }
+            for t in p.threads.iter() {
+                if !t.is_alive() || t.state != ThreadState::Blocked {
+                    continue;
+                }
+                if now_t.saturating_sub(t.last_sched_tick) < 200 {
+                    continue;
+                }
+                if shown >= 8 {
+                    break;
+                }
+                shown += 1;
+                crate::idt::serial_hex_line("[DBG] stuck pid|tid=", packed_tid(p.pid, t.tid));
+                crate::idt::serial_hex_line(
+                    "[DBG] stuck st|own|kind|inw=",
+                    (t.state as u8 as u64)
+                        | ((t.owner_cpu as u64) << 8)
+                        | ((t.ipc_wait_kind as u64) << 16)
+                        | ((t.stdin_waiting as u64) << 24),
+                );
+                crate::idt::serial_hex_line(
+                    "[DBG] stuck sleep_left_ms=",
+                    t.sleep_until.saturating_sub(time::now_ns()) / 1_000_000,
+                );
+                crate::idt::serial_hex_line("[DBG] stuck futex=", t.futex_addr);
+                crate::idt::serial_hex_line("[DBG] stuck wait_id=", t.ipc_wait_id as u64);
+            }
+        }
     });
 }
 

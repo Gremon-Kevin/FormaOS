@@ -136,7 +136,11 @@ fn main() {
                 }
                 Err(_) => ok = false,
             }
+            // 定位用（0005 §12.64）：基线报告里偶发停在 `fs read len=10`
+            // 之后，需要区分是 unlink 本身、还是 runtime 收尾。
+            println!("asynctest: unlink start");
             let _ = std::fs::remove_file(path);
+            println!("asynctest: unlink done");
         } else {
             println!("asynctest: fs write failed");
             ok = false;

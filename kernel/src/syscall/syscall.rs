@@ -854,6 +854,16 @@ pub fn watchdog_check(my_cpu: u32) {
         // 看门狗只捕获 tick 停滞（IF 被关），捕获不到 IF 仍开、syscall 自旋
         // 的形态——后者只有本扫描能发现，故保留单行 dmesg 上报。
         crate::dmesg::log(crate::dmesg::LOG_WARN, "syscall: stuck (>3s no return)");
+        // dmesg 不直接上串口，卡死现场会彻底静默。这里同时发一条结构化事件
+        //（0005 §12.64）：a=cpu|pid、b=系统调用号（W_NR 存的是 nr+1）、
+        // c=进入 syscall 时的用户 RIP —— 偶发挂起时可直接看出卡在哪个调用。
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            3,
+            (((c as u64) << 32) | W_PID[c].load(core::sync::atomic::Ordering::Relaxed) & 0xffff_ffff),
+            W_NR[c].load(core::sync::atomic::Ordering::Relaxed).saturating_sub(1),
+            W_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
+        );
     }
     // CPU 静默检测：某核超过 3 s 没进定时器 → 打印它最后一条 trap。
     // 这正是登录/启动卡死的形态：BSP 的 tick 停了，AP 还活着。
@@ -1505,24 +1515,36 @@ fn sys_futex(addr: u64, op: i32, expected: i32, timeout_or_requeue: u64, addr2: 
                 thread.futex_bitset = FUTEX_BITSET_MATCH_ANY;
                 return ETIMEDOUT;
             }
-            // 只在「当前没有在途定时器」时装：首轮、或定时器已触发但重放
-            // 判定尚未到点（早到 1µs 即会永久睡死，直到 tick 自愈强唤醒）。
-            // 重复 cancel+add 会丢条目（见 sys_time 注释），故以 sleep_until 为准。
-            let arm = deadline != 0 && thread.sleep_until != deadline;
+            let arm_deadline = if deadline == 0 {
+                // 兜底（0005 §12.65）：用户字检查在表锁**外**（copy_from_user
+                // 不能持锁做，#PF 会死锁），所以"检查 → 置 Blocked/登记
+                // futex_addr"之间有一个窗口：唤醒方在这个窗口里改字并
+                // FUTEX_WAKE，扫描条件（Blocked && futex_addr == addr）不成立
+                // → 唤醒丢失。`deadline == 0`（park / Mutex / Condvar 的常态）
+                // 原来**不装任何定时器**，一旦丢失就永久 Blocked。
+                // 这里给无限等待也装 200ms 兜底：到期只是让 syscall 重放，
+                // 重放先重读用户字（变了→EAGAIN，没变→继续睡并重新装），
+                // 对用户可见语义不变（与 §12.35 端口读同策略）。
+                const FUTEX_FALLBACK_NS: u64 = 200_000_000;
+                crate::time::now_ns().saturating_add(FUTEX_FALLBACK_NS)
+            } else {
+                deadline
+            };
+            let arm = thread.sleep_until != arm_deadline;
             thread.futex_addr = addr;
             thread.futex_bitset = wait_bitset;
             thread.futex_deadline_ns = deadline;
             if arm {
                 // Blocked 与定时器注册在同一次持锁内完成（无丢失唤醒窗口）。
                 thread.state = process::ThreadState::Blocked;
-                thread.sleep_until = deadline;
+                thread.sleep_until = arm_deadline;
                 crate::timer::cancel_for(pid, tid);
-                crate::timer::add(deadline, pid, tid);
+                crate::timer::add(arm_deadline, pid, tid);
             }
             drop(procs);
             if arm {
                 // tickless：把本核 one-shot 重臂到最近死线。
-                crate::sched::arm_timer_deadline_ns(deadline);
+                crate::sched::arm_timer_deadline_ns(arm_deadline);
             }
             block_and_restart_syscall()
         }

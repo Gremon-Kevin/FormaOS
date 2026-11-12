@@ -330,11 +330,15 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
             unsafe { core::arch::asm!("hlt") }
         }
     }
-    unsafe { pmm::init(&*info) };
+    // 先登记内核装载区间，再初始化 PMM：`code_ptr_valid()` 用它接受
+    // "内核物理地址（-m 1G 时在 0x3c… 区间）"的 trap 帧。PMM 初始化期间
+    // 就可能进中断/切换，此时若区间还是 0，合法内核帧会被判成坏帧
+    // （实测 1G 启动早期 `[IRET] BAD rip=0x3c613aa0 cs=8 int=0x20`）。
     boot_info::set_kernel_image(
         unsafe { (*info).kernel_phys_start },
         unsafe { (*info).kernel_phys_end },
     );
+    unsafe { pmm::init(&*info) };
 
     let seed = unsafe { (*info).entropy_seed };
     let strong_entropy =

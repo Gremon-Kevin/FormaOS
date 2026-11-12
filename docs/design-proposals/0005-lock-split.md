@@ -3520,6 +3520,112 @@ OS can't spawn worker thread: Cannot allocate memory (os error 12)
 后续两条独立线：(a) 256M 的内核栈连续性（专用连续栈区 / 更小的栈）；
 (b) `current_thread` runtime 那一步的偶发挂起（timer/futex 唤醒类）。
 
+### 12.64 asynctest 在 1G 通过；偶发挂起点与 `[IRET] BAD` 的顺序错（2026-11-12）
+
+§12.63 的 harness 修复落地后，`node build.js test asynctest`（`-m 1G`）
+**PASS，11 s**（修复前同一用例 250 s 后判 FAIL）。
+
+仍有**偶发**（约 1/2）样本停在 `fs read len=10` 之后、30 s 后 guest 自己打印
+`asynctest: TIMEOUT`。这一段在用例里是：
+
+```
+println!("asynctest: fs read len={}", ...);   ← 最后一条输出
+let _ = std::fs::remove_file(path);            ← 疑似挂在这里
+...
+println!("asynctest: current_thread={}", ok);  ← 没等到
+```
+
+为定位加了两个探针：
+
+1. **guest**：`unlink start` / `unlink done` 两行（区分 unlink 本身与
+   runtime 收尾）；
+2. **kernel**：syscall 看门狗原来只写 dmesg，而 dmesg **不直接上串口**，
+   卡死现场完全静默。现在同一次判定还会发 `diag`
+   （`Domain::Sched` code=3，a=cpu|pid，b=系统调用号，c=进入 syscall 时的
+   用户 RIP），偶发挂起时能直接看出卡在哪个调用。
+
+**顺带修掉一个顺序错**（1G 启动早期）：
+
+```
+[IRET] BAD rip=0x000000003c613aa0 cs=0x8 int=0x20 pid=0 tid=0 cpu=0
+```
+
+`code_ptr_valid()` 接受"内核物理地址"的帧靠
+`boot_info::kernel_image_offset()`；而 `set_kernel_image()` 原来在
+`pmm::init()` **之后**才调用。PMM 初始化期间就可能进中断，此时装载区间
+还是 0，而 `-m 1G` 的内核在 0x3c…（不在恒等窗口 `0x0800_0000..
+0x2000_0000` 内）→ **合法内核帧被判成坏帧**。现在把登记挪到 `pmm::init()`
+之前。这条不只是日志噪声：`activate_and_restore` 用同一个判据决定是否
+恢复线程（拒绝=不入队），早期误判会造成"该切的线程切不过去"。
+
+### 12.65 futex 无限等待补兜底：建 worker 线程后永久挂住（2026-11-12）
+
+同一用例的另一半失败：1G 下约 1/4 样本打印到 `current_thread=true` 后停在
+
+```rust
+let mt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+```
+
+（`multi runtime ok` 没打出来），30 s 后 guest 自己 `TIMEOUT`。
+`syscall` 看门狗（§12.64 加了串口 diag）**没有**报"卡在 syscall" ⇒ 线程是
+**Blocked**，不是自旋。
+
+窗口在 `sys_futex` 的 `FUTEX_WAIT` 里，代码即可判定：
+
+1. 表锁**外** `copy_from_user` 读用户字并比较（不能持锁做，#PF 会死锁）；
+2. 之后才取表锁、置 `Blocked`、登记 `futex_addr`。
+
+两步之间若唤醒方"改字 + `FUTEX_WAKE`"，扫描条件
+（`Blocked && futex_addr == addr`）不成立 → **唤醒丢失**；而
+`deadline == 0`（`park` / `Mutex` / `Condvar` 的常态）原来**不装任何
+定时器**，丢了就永久睡死。
+
+修复：无限等待也装 200 ms 兜底（与 §12.35 端口读同策略）。到期只让
+syscall 重放：重放先重读用户字（变了→`EAGAIN`，没变→继续睡并重新装）；
+`futex_deadline_ns` 仍保存用户截止点（0 = 无限），所以兜底**不会**返回
+`ETIMEDOUT`，用户可见语义不变。
+
+**验证与残余**（1G，DIAG 版 + 修复版各 4–6 轮）：修复后没有再观察到
+"`current_thread=true` 之后停在 `Builder::new_multi_thread`"的样本，但用例
+仍偶发失败，而且**挂起点不止一个**（每次都是串口停在某一行后整段静默）：
+
+| 停在哪 | 含义 |
+|---|---|
+| `asynctest: main` 之后 | `thread::spawn`/TLS/`stdout` 锁的第一步 |
+| `cv-timeout start` 之后 | `Condvar::wait_timeout(30ms)`——**有**截止点的 futex 等待，>240 s 没醒 |
+| `current_thread=true` 之后 | 建 multi-thread runtime 的两个 worker（无限 futex 等待，已加兜底） |
+
+也就是说：**等待/唤醒机制整体还有丢失**，不只是 futex 那一处。最可疑的
+是第三条（有截止点的等待也丢）：定时器唤醒本身在某种条件下没到。
+另外正常样本里 `wait_timeout(30ms)` 返回 `timed_out=false`（std 认为"没
+到点"），而本机 APIC 定时器校准启动时就报 `implausible; keeping default`
+—— 内核单调时钟与真实时间的一致性也值得单独核对。
+
+### 12.66 又一次"Runnable 但不在队列"——这次是 login（2026-11-12）
+
+DIAG 版一次全局静默（串口 30 s 无输出）的最后一份快照：
+
+```
+[DBG] n|ticks=0x20a6  mono_ms=57057
+[DBG] pid|tid=0x6_00000000   (login)
+[DBG] st|own|kind|inw=0x1          ← Runnable，owner=0，kind=0
+[DBG] in_rq=0x0                    ← 不在任何就绪队列
+```
+
+同一时刻每核 `tmr en == ex`（定时器进出成对），pty 水位 0。这与 §12.59
+在 init 上看到的是**同一个签名**：某条线程被留在 `Runnable` 且没有任何
+核会认领它。§12.60 只把"被拒绝的队列条目"从"无限重排"改成"丢弃"，
+没有消除**产生**这种状态的路径；现在证据指向它才是 no-prompt/静默类的
+共同根因（而不是 APIC EOI、也不是内存）。
+
+下一步该做的是：给 `ThreadState` 的每次 `Runnable` 落地加"必须同时入队"
+的不变式检查（在 `set_state` 唯一入口里断言/自愈），并在 `pick_next`
+切出、`clear_in_transit`、`park_current_prepare` 三处逐一核对——特别是
+`clear_in_transit` 在 `state == Running` 时不清位、也不入队的那条分支。
+
+
+
+
 
 
 
