@@ -3691,6 +3691,24 @@ pid 2（sysmgr）、pid 1（init）、pid 5（tty），`b`=1..6（同一条目�
 
 代价：每个调度点多一次 O(进程 × 线程) 扫描（本机 ~10–20 条线程，可接受）。
 
+**验证**：1G asynctest **5/5 PASS，每次 ~11 s**（此前最好 4/5，且失败样本
+正是原因 4），五个样本里**没有一条**原因 4 事件。由于失败样本本身就是
+"login 600 s 不出提示符"，这条修复也直接针对 no-prompt 类（sysmgr/tty 卡在
+在途态 → 控制台没人服务）。
+
+追加复跑：asynctest 再 6 次（1G）**全 PASS**（合计 11/11，~11 s/次）；
+256M 串口登录 8 次 **7/8**（1 次 no-prompt），DIAG 版再 8 次 **7/8**
+（1 次是宿主 QEMU abort，guest 无记录）。
+
+剩下的 no-prompt 样本（`_login_v374.log`）里**没有任何 pty 事件**
+（`code=1/2/3` 都没出现）⇒ login 死在 open(`/dev/pts/0`) **之前**。结合
+旧现场里 login 的 `ipc_wait_kind=2`（port 读），最可能是
+`read_to_string("/Config/accounts/passwd")` 在等 service_fs/sysmgr 的回复
+而服务端没回——这条线还没收口，需要服务端视角的取证（谁的 wait_kind/谁的
+futex），或者把 "服务端不回复" 也纳入 §12.67 的自愈范围。
+
+
+
 
 
 
