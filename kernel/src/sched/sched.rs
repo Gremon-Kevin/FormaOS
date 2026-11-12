@@ -695,10 +695,32 @@ fn dbg_input_liveness(call_n: u64) {
 fn heal_stuck_timer_eoi() {
     let vec = crate::apic::any_in_service();
     if vec != 0 {
+        let c = crate::percpu::cpu_id() as usize;
         static N: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        // 取证（0005 §12.59）：**哪颗核、正在跑谁、该核 timer 计数是否成对**。
+        // 只看 vec 无法区分"handler 漏 EOI"（en≠ex/in_handler=1）与
+        // "投递层把位留下"（en==ex/不在 handler 内）；采样按 2 的幂，
+        // 既能看出频率又不刷屏。
+        if n < 8 || n.is_power_of_two() {
             crate::idt::serial_line("[APIC] stuck IRQ EOI (self-heal)");
             crate::idt::serial_hex_line("[APIC] vec=", vec as u64);
+            if c < crate::gdt::MAX_CPUS {
+                let en = crate::apic::TIMER_ENTER[c].load(Ordering::Relaxed);
+                let ex = crate::apic::TIMER_EXIT[c].load(Ordering::Relaxed);
+                let inh = crate::apic::TIMER_IN_HANDLER[c].load(Ordering::Relaxed) as u64;
+                crate::idt::serial_hex_line(
+                    "[APIC] heal cpu|n=",
+                    ((c as u64) << 32) | (n + 1),
+                );
+                crate::idt::serial_hex_line(
+                    "[APIC] heal pid|tid=",
+                    ((current_pid() as u64) << 32) | current_tid() as u64,
+                );
+                crate::idt::serial_hex_line("[APIC] heal tmr en=", en);
+                crate::idt::serial_hex_line("[APIC] heal tmr ex=", ex);
+                crate::idt::serial_hex_line("[APIC] heal inh=", inh);
+            }
         }
         crate::apic::eoi();
     }

@@ -3312,6 +3312,46 @@ OOM"变成能进 shell（113 s 样本 1/4）；1 GiB 行为不变（混合臂 6/
 > 泄漏（实测 928 块 ≈ 120 MiB）。`code 8` 保留计数，若将来出现可疑
 > 破坏，先看它。
 
+### 12.59 no-prompt 的等待点：一条"永远不可激活"的队列条目（2026-11-12）
+
+打开 `DIAG_INPUT_LIVENESS`（每 500 tick 一条快照：每核 timer enter/exit、
+tty/login/sysmgr/init 的 state/owner/wait-kind/sleep_left/in_rq、pty 水位），
+256 MiB / 4 核 / 串口 8 连跑：**1 次 no-prompt（91 s 静默），7 次 10 s 进
+shell**。失败样本（`_login_271.log`，81 KB）的现场：
+
+* `login`（pid 6）：`Blocked`、`ipc_wait_kind=2`（pty 读）、`sleep_left`
+  0→89 ms **反复出现** → 它的 100 ms 兜底定时器在正常工作，只是**没有数
+  据**（提示符一字节都没到 pty master，`pty m|s=0|0`）；
+* `tty`（pid 5）：`Blocked`/kind=0/`sleep_left=0`（主循环 10 ms `poll` 的
+  常态），不是"卡在某个 syscall"；
+* `sysmgr`（pid 2）：同样在 100 ms 级的端口等待里循环；
+* **`init`（pid 1）：从第 2 个快照起一直是 `Runnable`、`owner_cpu=0`、
+  `in_rq=0`**，而 QMP 抓到 cpu0 在 `sti;hlt`（栈上是 `IN_IDLE`）——
+  一条"就绪但没有任何核会跑它"的线程；
+* 失败前连续出现 `[SCHED] no-switch: target kstack unset`，
+  `from pid|tid=0x5_00000000 (tty) → to 0x1_00000000 (init)`；
+* 全程无 panic / `#PF` / `[LOCK] REENTRY` / OOM；每核 `timer enter == exit`。
+
+机理（已可验证的部分）：
+
+1. `kstack_rsp` **只在 `activate_and_restore` 切走时**赋值，所以"还没被切
+   走过"的线程（启动窗口里的 init）合法地是 0；
+2. `activate_and_restore` 的兜底把 `kstack_rsp == 0` 一律当"半初始化线程"，
+   于是 `Runnable → 再入队 → 下次又被选中 → 又被拒`，**这条路径没有次数
+   上限**；一旦该线程同时失去 owner（没有任何核在跑它），它就成了队列里
+   一条永远不可激活、又会不断抢走本核调度机会的条目——本核被它空转，
+   其它线程（login）拿不到 CPU，控制台就此静默；
+3. 这解释了"5 次误判输入链路"的形态：tty/login 的计数都不动，看上去像
+   输入静默，实际是**调度器在空转**。
+
+下一步（两条，按先易后难）：
+
+* 拒绝路径加**连续拒绝计数**（同一 `pid|tid` N 次就丢弃并记一条事件）：
+  把"永久空转"降级成"丢一条坏条目"，符合"坏帧不毁整机"的既有策略；
+* 从根上消歧义：线程**首次激活**时就把自己的栈顶写进 `kstack_rsp`
+  （本来就知道），这样 `kstack_rsp == 0` 才真正只表示"从没跑过"。
+
+
 
 
 
