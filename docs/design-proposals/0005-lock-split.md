@@ -3451,6 +3451,77 @@ EOF"的唯一入口；`open("/dev/pts/N")` 失败时发 code=3（槽位
 used/locked/master_refs + slave_refs），把 `err=-1` 变成可判读的现场
 （正常启动每轮 2–4 条，失败轮会多出异常的那条）。
 
+### 12.63 asynctest：guest 全绿，判负在 harness 的提示符判据（2026-11-12）
+
+先把两个前提钉住：
+
+1. **普通镜像不带测试程序**：`node build.js build` 的镜像里根本没有
+   `asynctest`（`sh: command not found: asynctest`）。要跑用例必须
+   `node build.js test <case>`（`doTestFast` 的 focused build 会把测试程序
+   打进镜像）。
+2. **测试 Vm 默认 256M**（`testlib`），而 256M 下 tokio 的 multi_thread
+   runtime 建 worker 线程会失败：
+
+```
+asynctest: ... current_thread=true
+thread 'main' panicked at tokio-1.54.1/.../multi_thread/worker.rs:515:
+OS can't spawn worker thread: Cannot allocate memory (os error 12)
+```
+
+同一时刻的 PMM 探针（§12.57）给出根因：
+
+| 事件 | 值 | 含义 |
+|---|---|---|
+| `Mm code 2` | a=0x100、b=0x6407、c=0xac | 请求 **256 帧 = 1 MiB 内核栈**；空闲 100 MiB；**最大连续段 172 帧** |
+| `Mm code 3` | 1004 / 1000 / 4 | 空闲被切成约 1000 块，≥33 帧的只有 4 块 |
+
+即 256M 下 PMM 已碎到最大 688 KiB，**分不出 1 MiB 连续内核栈**
+（`KSTACK_FRAMES = 256`）——之前记的"256M 下 OOM"就是这条，与 asynctest
+本身无关。1 GiB 同一镜像：guest 打出 `asynctest: ALL GREEN`
+（含 `multi runtime ok`），说明运行时/线程/定时器/同步/fs 全通。
+
+但用例**仍被判 FAIL**，问题在 harness：
+
+* `testlib.waitPrompt()` 只认行尾 `$` / `#`；
+* 而 `sh` 的默认提示符是 **Powerline**（`\x1b[44;97m user@host … \x1b[0m `），
+  **没有 `$` / `#`**（`userspace/tools/sh/src/utils.rs:prompt_theme`，默认
+  Powerline，只有显式 `FORMA_PROMPT_THEME=plain` 才关）。
+
+于是每条 `vm.line()` 都等不到提示符：20 s 后发 Ctrl-C、重发整行（命令被
+重复执行），最后 250 s 超时 —— guest 已经 ALL GREEN 却报
+`timeout waiting for shell prompt`。这就是"全量 test 卡在 asynctest"的
+直接原因（与 §12.59 的静默无关）。
+
+**修复（`boot/test/testlib.js`）**：新增 `isPromptLine()`，同时认
+
+* plain：行尾 `$` / `#`；
+* Powerline：整行以 ANSI 重置 `\x1b[0m` 收尾且含 `@`；
+
+`hasPrompt / promptCount / serialPromptCount / lastLineIsPrompt` 统一走它。
+"整行以 `\x1b[0m` 收尾"这一条同时把"提示符 + 已输入命令"的回显行排除掉
+（回显行在命令文本之后结束），不会在命令刚敲下去时误判成"已回提示符"。
+
+**修复后验证**（`FORMA_QEMU_MEM=1G node boot/test/run_tests.js asynctest`）：
+
+* 用例耗时 **250 s → 30 s**（不再有 Ctrl-C 重发/重跑）；
+* harness 不再误报，直接拿到 **guest 自己的判据**：这一次是
+  `asynctest: TIMEOUT`，而不再是 `timeout waiting for shell prompt`。
+
+同一条用例在 1G 下仍是**偶发**的：另一个样本 hello 全绿
+（`multi runtime ok` → `ALL GREEN`），这个样本停在
+`fs read len=10` 之后（下一步是 `current_thread` runtime 的用例）、
+30 s 后打印 `asynctest: TIMEOUT`。也就是说：
+
+| 配置 | 结果 |
+|---|---|
+| 256M | `OS can't spawn worker thread: Cannot allocate memory`（1 MiB 连续内核栈分不出） |
+| 1G | 有时 `ALL GREEN`，有时卡在 `current_thread` runtime 那一步后 TIMEOUT |
+
+后续两条独立线：(a) 256M 的内核栈连续性（专用连续栈区 / 更小的栈）；
+(b) `current_thread` runtime 那一步的偶发挂起（timer/futex 唤醒类）。
+
+
+
 
 
 

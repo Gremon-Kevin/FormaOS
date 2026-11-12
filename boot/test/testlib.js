@@ -144,25 +144,54 @@ function stripConsoleNoise(row) {
     .replace(/\s+$/, '');
 }
 
+/// 这一行是否是提示符行。
+///
+/// 两种形态都要认：
+///   * plain：行尾 `$` / `#`（旧 sh）；
+///   * Powerline（**当前默认**）：`user@host   <cwd> ` 两段色块，结尾是
+///     `\x1b[0m `，**没有 `$`/`#`**。
+///
+/// 旧实现只认 `$`/`#`，而 `sh` 默认已经是 Powerline，于是 `waitPrompt`
+/// 永远等不到提示符：`vm.line()` 每条命令都要靠 20s 后的 Ctrl-C + 重发，
+/// 单条命令就烧掉 250s（实测 `asynctest` 在 guest 已经打出 `ALL GREEN` 的
+/// 情况下仍被判 FAIL，见 0005 §12.63）。这里把 Powerline 形态补上，且要求
+/// **整行只有提示符本身**（提示符 + 已输入命令的那种行不算），避免命令
+/// 一敲下去就误判"已回到提示符"。
+function isPromptLine(row) {
+  const clean = stripConsoleNoise(row);
+  if (/[$#]\s*$/.test(clean)) return true;
+  // Powerline（当前默认）：`\x1b[44;97m user@host … \x1b[0m `。
+  // 提示符**没有换行**，下一条内核打印会接在同一行上（`…[0m [usbdrv] beat…`），
+  // 所以判据是"含 @ 、含 ANSI 重置，且重置之后只剩空白或已知的 `[TAG]` 噪声"。
+  // 这样既认得出被噪声接尾的提示符，又不会把"提示符 + 刚敲入的命令回显"
+  // 当成已回提示符（那里的尾巴是命令文本，不是 `[TAG]`）。
+  const idx = row.lastIndexOf('\x1b[0m');
+  if (idx < 0) return false;
+  if (row.slice(0, idx).indexOf('@') < 0) return false;
+  const rest = row.slice(idx + 4).trim();
+  return rest === '' || /^\[[A-Za-z][^\]]*\]/.test(rest);
+}
+
 function hasPrompt(screen) {
-  // 兼容 $ 与 # 结尾提示符(sh v0.20 起 root 用 #)
-  return screen.rows.some(row => /[$#]\s*$/.test(stripConsoleNoise(row)));
+  // 兼容 $ / # 结尾（plain）与 Powerline 两种提示符。
+  return screen.rows.some(row => isPromptLine(row));
 }
 
 function promptCount(screen) {
-  return screen.rows.reduce((count, row) => count + (/[$#]\s*$/.test(stripConsoleNoise(row)) ? 1 : 0), 0);
+  return screen.rows.reduce((count, row) => count + (isPromptLine(row) ? 1 : 0), 0);
 }
 
 function serialPromptCount(serial) {
-  // 提示符特征计数。兼容两种格式:
+  // 提示符特征计数。兼容三种格式:
   //   旧: user:group [cwd]$   → "]$"
   //   新: user@host:cwd$ / #  → " $ " / "# " 行尾(避开 [S] 打点行)
+  //   Powerline(默认): `\x1b[44;97m user@host \x1b[…m   cwd \x1b[0m `
   return serial
     .replace(/\r/g, '')
     .split('\n')
     .reduce((count, line) => {
       const clean = stripConsoleNoise(line);
-      if (clean.includes(']$') || /(#|\$)\s*$/.test(clean.trimEnd())) count += 1;
+      if (isPromptLine(line) || clean.includes(']$') || /(#|\$)\s*$/.test(clean.trimEnd())) count += 1;
       return count;
     }, 0);
 }
@@ -265,7 +294,7 @@ async function waitPrompt(vm, timeout = 12000, previous = null) {
 function lastLineIsPrompt(screen) {
   for (let i = screen.rows.length - 1; i >= 0; i--) {
     if (screen.rows[i].trim() === '') continue;
-    return /[$#]\s*$/.test(screen.rows[i]);
+    return isPromptLine(screen.rows[i]);
   }
   return false;
 }
