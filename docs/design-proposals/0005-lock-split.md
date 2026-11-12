@@ -3897,6 +3897,13 @@ userland 崩溃（同类现场还有 uutils `echo` 启动时 `mov [rsi-0x10],r15
 `PT_TLS`；没有就查它链接的 libsystem 里哪段代码无条件用 `%fs`（`errno`
 是最常见的一处），要么给它一个最小 TCB，要么让 loader 无条件装 TCB。
 
+实测补充：`tty`/`sh` 的 program header 里**都没有 PT_TLS**（已用最小 ELF
+解析确认：10 个 phdr，无 type=7），所以 `install_initial()` 走的就是
+`tls_bytes == 0` 的早退分支 —— 与 `tls_book=0` 完全吻合。
+"让 loader 无条件装最小 TCB"这个改法**试过但回滚了**：改完后登录阶段连续
+卡住（3 次都是 login 提示符不出现），不排除是 TCB 布局/`dtv_ptr` 假设被
+打破，需要单独一轮带串口快照的验证，不能和本轮的修复混在一起提交。
+
 
 
 
