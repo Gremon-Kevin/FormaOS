@@ -214,6 +214,26 @@ pub fn timer_current() -> u32 {
     read(REG_TIMER_CURRENT)
 }
 
+/// 诊断：本次 one-shot 的初始计数（0 = 没装）。
+pub fn timer_initial() -> u32 {
+    read(REG_TIMER_INITIAL)
+}
+
+/// 诊断：LAPIC 服务中寄存器原始字（0 = ISR[0..31]，7 = ISR[224..255]）。
+pub fn isr_word(i: u32) -> u32 {
+    read(0x100 + i * 0x10)
+}
+
+/// 诊断：LAPIC 挂起中断寄存器原始字。
+pub fn irr_word(i: u32) -> u32 {
+    read(0x200 + i * 0x10)
+}
+
+/// 诊断：处理器优先级（PPR）。被 ISR 抬高的值会把同级/更低向量挡在 IRR。
+pub fn ppr() -> u32 {
+    read(REG_TPR)
+}
+
 /// 每 CPU 的 timer 中断 enter/exit 计数与"仍在 handler 内"标志。
 ///
 /// 判据：`enter - exit > 0` 且 `in_handler=true` 说明该核卡在 vector 40

@@ -720,6 +720,38 @@ fn heal_stuck_timer_eoi() {
                 crate::idt::serial_hex_line("[APIC] heal tmr en=", en);
                 crate::idt::serial_hex_line("[APIC] heal tmr ex=", ex);
                 crate::idt::serial_hex_line("[APIC] heal inh=", inh);
+                // 原始 LAPIC 状态：ISR/IRR 只打非零字，PPR + timer 计数附后。
+                // 判据（§12.61）：
+                //   ISR=40 且 en==ex 且 inh=0 → 交付了但 handler 一次没进；
+                //   ISR=40 且 IRR=40            → 被 PPR 挡住（旧的 68 挡住 40 形态）；
+                //   ISR=0 但自愈打印过          → 读到的是瞬态（采样窗口）。
+                for i in 0..8u32 {
+                    let w = crate::apic::isr_word(i);
+                    if w != 0 {
+                        crate::idt::serial_hex_line(
+                            "[APIC] heal isr[i]|v=",
+                            ((i as u64) << 32) | w as u64,
+                        );
+                    }
+                }
+                crate::idt::serial_hex_line(
+                    "[APIC] heal irr1|2=",
+                    ((crate::apic::irr_word(1) as u64) << 32)
+                        | crate::apic::irr_word(2) as u64,
+                );
+                crate::idt::serial_hex_line("[APIC] heal ppr=", crate::apic::ppr() as u64);
+                crate::idt::serial_hex_line(
+                    "[APIC] heal tmict|tmcct=",
+                    ((crate::apic::timer_initial() as u64) << 32)
+                        | crate::apic::timer_current() as u64,
+                );
+                // 本核最近一次 trap（向量 + 被中断的 RIP），与 timer 计数对照：
+                // 若最近 trap 不是 40 而 ISR 里有 40，就是"交付未入口"。
+                crate::idt::serial_hex_line(
+                    "[APIC] heal lastvec|rip=",
+                    (crate::idt::LAST_TRAP_INT[c].load(Ordering::Relaxed) << 32)
+                        | (crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed) & 0xffff_ffff),
+                );
             }
         }
         crate::apic::eoi();

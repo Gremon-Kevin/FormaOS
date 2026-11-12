@@ -3402,6 +3402,47 @@ shell**。失败样本（`_login_271.log`，81 KB）的现场：
 **每核记"最近一次交付/进入的向量"**（interrupt entry 计数 vs `timer_enter`），
 把"ISR 置位但没进 handler"定位到具体指令窗口。
 
+### 12.61 “stuck IRQ EOI” 是噪声：原始 LAPIC 状态证明它不挡中断（2026-11-12）
+
+给自愈点补上原始寄存器后，14 次 256M/4 核串口启动（**14/14 都 10 s 进
+shell**）里自愈命中 1–9 次/次，典型现场：
+
+```
+[APIC] vec=0x28
+[APIC] heal cpu|n=0x2|6
+[APIC] heal pid|tid=0x1_00000000      ← 该核在跑 init
+[APIC] heal tmr en=0x868  ex=0x868    ← handler 进出成对
+[APIC] heal inh=0
+[APIC] heal isr[i]|v=0x1_00000100     ← ISR 字 1 = 0x100 → 只有 vector 40
+[APIC] heal irr1|2=0x0                ← 没有挂起中断
+[APIC] heal ppr=0x0                   ← 没有被优先级挡住
+[APIC] heal tmict|tmcct=0x98931|0x40bfe   ← one-shot 正在倒数（已过半）
+[APIC] heal lastvec|rip=0x00000081_492227a7   ← 最近一次 trap 是 int 0x81
+```
+
+判读：
+
+* `IRR=0`、`PPR=0` ⇒ **没有任何中断被挡住**，自愈的 EOI 不是在"救"一个
+  会被饿死的定时器；
+* `en == ex` ⇒ 本核 vector 40 的 handler 进出成对，没有"卡在 handler 里"；
+* one-shot 仍在倒数（`tmcct` 非 0）⇒ 该核的 tick 源是活的；
+* 这批 14 次启动**每一次**都有 1–9 条自愈，但都 10 s 进 shell。
+
+结论：`[APIC] stuck IRQ EOI`（vec=0x28）是**噪声，不能当失败判据**。§12.59
+把它当线索是误判；唯一那次 guest 静默（`_login_x608.log`）也只有 1 条自愈，
+现场是 pty/console 形态（`login` 在 `FormaOS login:` 后立刻 `exited code=0`，
+下一次 `Login incorrect`，再下一次提示符不再出现）。
+
+统计（修完 §12.60 之后共 40 次启动）：**34 次 10 s 进 shell、5 次宿主 QEMU
+abort、1 次 pty/console 静默**。
+
+遗留开放点（不主张已解释）：该样本里 `lastvec=0x81`（系统调用）却同时
+`ISR={40}`、`en==ex`，说明这个 ISR 位不是本核 handler 留下的；若要继续，
+应在 trap **入口**按向量累计计数，和 `LAST_TRAP_INT` 一起看"交付了但没
+入口"的窗口，而不是继续在 EOI 侧找。真正的失败面已经转向 pty/console
+（`login` 拿到的 slave 读返回 0/EOF），那是下一步该查的地方。
+
+
 
 
 
