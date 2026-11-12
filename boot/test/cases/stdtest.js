@@ -1,6 +1,6 @@
 // boot/test/cases/stdtest.js - real Rust std regression
 // Covers stdout, args/env, cwd, fs metadata, allocation, and time.
-const { Vm, vgaHas, noCrash, waitScreen } = require('../testlib');
+const { Vm, vgaHas, noCrash, waitScreen, promptOk } = require('../testlib');
 
 module.exports = {
   name: 'stdtest',
@@ -21,7 +21,8 @@ module.exports = {
     vgaHas(g, '[stdtest] time: PASS');
     vgaHas(g, '[stdtest] mmap-alloc: PASS');
     vgaHas(g, '[stdtest] done');
-    vgaHas(g, '#');
+    // 提示符认 Powerline（sh 默认，结尾没有 `#`），见 0005 §12.69。
+    promptOk(g);
     await vm.stop();
   },
 };

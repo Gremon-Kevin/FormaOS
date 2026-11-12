@@ -3744,7 +3744,19 @@ QEMU `bql_lock_impl` abort（guest 无任何记录）**，**0 次 guest 失败**
   的 `rows` 已经剥掉 ANSI，而 Powerline 判据要的就是结尾 `\x1b[0m`。现在
   `serialScreen()` 同时给出 `rawRows`（保留转义），`promptOk` 用 `rawRows`；
 * `editor`/`tools_completion` 在 focused 镜像里是 `sh: command not found:
-  editor`（该命令不在聚焦构建里），不能据此判断内核，需用全量镜像复核。
+  editor`（该命令不在聚焦构建里），不能据此判断内核，需用全量镜像复核；
+* `stdtest` 同样断言字面量 `#`，一并改成 `promptOk`（复跑 **PASS 9.7 s**）。
+* 同一轮"剩余 19 个失败用例"复跑（focused 构建，1G）：**8 PASS / 11 FAIL**，
+  上一轮这 19 个是 **0 PASS**。新转绿：`enosys forktest fpm large_image
+  lockstress smp sptest volumes`（`sptest` 的 `waitpid` 停摆没有复现，
+  `smp` 也不再 #GP）。
+* 仍失败的 11 个分三类：(a) focused 镜像缺工具——`editor`（`command not
+  found: editor`）、`shfeat`（`command not found: false`）；(b) 必须走 HID 按键
+  ——`editor`、`tools_completion`；(c) 真实停摆/断言——`bootprobe`(683 s)、
+  `isolation`(430 s)、`sudodbg`(429 s)、`slabstress`(129 s)、`shfeat`(1470 s)、
+  `shell`(宿主 abort)、`stress`（ps 缺 idle）、`daccheck`（dactest 无 ALL
+  GREEN）。后两类需要在**全量镜像**上复核，聚焦镜像会误判。
+
 
 
 
