@@ -3848,6 +3848,55 @@ userland 崩溃（同类现场还有 uutils `echo` 启动时 `mov [rsi-0x10],r15
 `rsi=0x18` → 写 0x8）。这两个都是"小整数被当成指针"的写故障，与 §12.45
 的野跳同族，待下一轮跟进。
 
+### 12.71 tty/echo 在小地址上写崩：FS_BASE 的跨地址空间泄漏（2026-11-13）
+
+§12.70 修掉重放号之后，`bootprobe` 类用例仍会偶发"提示符不回"。新取证链：
+
+```
+[#PF] cr2=0x0000000000000308  error=0x7(写)  rip=0x…a721f0
+[#PF] name=tty  exe=/System/bin/tty    ← mov [rcx-0x20],rdx，rcx=0x328
+[sysmgr] tty exited code=139 status=35584 restart=yes
+[EV] Tty 5 idx=0 (master_refs=0 slave_refs=3 pid=6)
+[sh] session end: read(0) returned 0 (EOF)      ← shell 按 POSIX 正确退出
+```
+
+`cr2=0x308`、`rcx=0x328` 这种"很整的小偏移"只有两种解释：`[fs:0x328]`
+型 TLS 访问且 FS=0，或者一个小整数被当成结构体指针。为此给 ring-3
+`#PF` dump 加了两行（**这一轮能定位的关键**）：
+
+```
+[#PF] fs_base  = 0x0      ← rdmsr(IA32_FS_BASE)
+[#PF] tls_book = 0x0      ← 线程表里的 user_fs_base
+```
+
+两者都是 0 → **该线程本来就没有 TLS**（不是 MSR 被写坏，也不是记账不一致），
+即 `[fs:0x328]` 在 FS=0 下算出 0x328，再 `mov [rcx-0x20]` 写 0x308。
+
+顺着这条线查到一个真实缺陷（已修）和一处设计隐患（已澄清）：
+
+1. **切换时不写 FS_BASE=0**（`pick_next` / `activate_and_restore`）：
+   ```rust
+   if to_fs_base != 0 { wrmsr(IA32_FS_BASE, to_fs_base) }
+   ```
+   注释理由是"用户态 `wrfsbase` 设置的内核未记录"——但**全仓库检索没有
+   任何用户态 `wrfsbase`/`rdfsbase`**。这条保护没有对象，代价是让
+   `user_fs_base == 0` 的线程（exec 之后、内核线程）**继承上一个进程的
+   FS 基址**；CR3 已换，那个地址要么未映射（#PF），要么落进别人的内存
+   （静默损坏）。这正是同一批"小地址写崩"里最脏的一类。
+   修复：切换点改成"与记录值不同就写"（含 0）；`execve` 也同步把 MSR 清零，
+   让新镜像按 ABI 从 FS=0 开始。
+2. **没有 PT_TLS 的镜像**：`dynlinker::tls::install_initial()` 在
+   `tls_bytes == 0` 时直接 `return true`，不装 TCB（注释写明"必须保持
+   kernel-provided FS base 不动"）。以前"kernel-provided"是**上一个进程
+   的残留值**，所以偶发地能跑；现在内核如实写 0，于是这种镜像里任何
+   `%fs` 相对访问都会稳定打在 0x8/0x308。
+   也就是说：**§12.71 的修复把"偶发错乱"变成了"确定性现场"**，剩下的
+   是 userland 侧要回答"谁在没有 TLS 的镜像里做 FS 相对访问"。
+
+下一步（有据可依）：在 `tty` / `coreutils/echo` 的 ELF 里确认有没有
+`PT_TLS`；没有就查它链接的 libsystem 里哪段代码无条件用 `%fs`（`errno`
+是最常见的一处），要么给它一个最小 TCB，要么让 loader 无条件装 TCB。
+
 
 
 

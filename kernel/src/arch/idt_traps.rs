@@ -818,6 +818,29 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         {
             serial_hex_line("[#PF] rsp=", f.rsp);
             serial_hex_line("[#PF] rflags=", f.rflags);
+            // 用户态 TLS 取证（0005 §12.71）：`mov [fs:0x…], …` 型 fault 的
+            // 根因只有两种——架构 FS_BASE 被写坏，或内核记账（user_fs_base）
+            // 与实际 MSR 不一致。两者都打出来即可一次分辨。
+            unsafe {
+                serial_hex_line(
+                    "[#PF] fs_base=",
+                    crate::percpu::rdmsr(crate::percpu::IA32_FS_BASE),
+                );
+            }
+            {
+                let pid = crate::sched::current_pid();
+                let tid = crate::sched::current_tid();
+                let tls = crate::process::try_with_table(|procs| {
+                    procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                        .map(|t| t.user_fs_base)
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+                serial_hex_line("[#PF] tls_book=", tls);
+            }
             let sp_page = f.rsp & !0xfffu64;
             let se = crate::vmm::user_page_entries(&pd, sp_page);
             if se[3] & 1 != 0 && (se[3] & 0x000f_ffff_ffff_f000u64) < 0x1_0000_0000u64 {
