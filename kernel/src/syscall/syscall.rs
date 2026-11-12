@@ -319,7 +319,6 @@ pub(crate) fn set_replay_nr(nr: u32) {
 /// `block_and_restart_syscall` 时 RIP 已被回退，若直接返回数据，用户态会
 /// 拿着**返回值**当 syscall 号再执行一次 `syscall`（§12.70 的根因）。
 pub(crate) fn cancel_syscall_replay() {
-    set_replay_nr(0);
     let fr = current_trapframe();
     if fr.is_null() {
         return;
@@ -332,7 +331,7 @@ pub(crate) fn cancel_syscall_replay() {
         let pid = sched::current_pid();
         let tid = sched::current_tid();
         let mut restore = 0u64;
-        let _ = crate::process::try_with_table(|procs| {
+        let handled = crate::process::try_with_table(|procs| {
             if let Some(t) = procs
                 .iter_mut()
                 .find(|p| p.pid == pid)
@@ -343,7 +342,13 @@ pub(crate) fn cancel_syscall_replay() {
                     t.replay_rip = 0;
                 }
             }
-        });
+        })
+        .is_some();
+        // 表锁拿不到就**不要**清重放号：宁可让用户态按原 syscall 重放
+        // （最多丢一次结果），也不能让它拿返回值当号码再 `syscall`。
+        if handled {
+            set_replay_nr(0);
+        }
         if restore != 0 {
             (*fr).rip = restore;
         }
