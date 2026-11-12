@@ -103,6 +103,85 @@ fn mark_used(state: &mut PmmState, frame: usize) {
     }
 }
 
+// -----------------------------------------------------------------------
+// OOM 探针：空闲帧数 vs 最大连续段（0005 §12.57）
+//
+// `note_alloc_failure` 只知道"失败了"。到底是**总量耗尽**（空闲帧本来就
+// 不够）还是**碎片化**（空闲帧够，但没有一段够长），决定的是两条完全
+// 不同的修法：前者要省内存/扩容量，后者要按连续段大小分级放池。
+//
+// 这里在**持 PMM 锁**的失败点顺手扫一遍位图（不再取锁、不分配）。扫描
+// 成本 O(帧数)：256 MiB = 64K 帧、1 GiB = 256K 帧，且只在需要详情的
+// 失败上做（策略在 `oom::note_alloc_failure`，不是每条失败都扫）。
+//
+// 阈值取本仓库真实需求：2（成对页表/扩展）、8（小 extent）、33（典型
+// 页后备 heap extent，132 KiB）、`KSTACK_FRAMES`=256（内核栈 1 MiB，
+// 最大连续需求——最大段是否 ≥256 由 `largest_run` 本身即可判定）。
+#[derive(Clone, Copy, Default)]
+pub struct FreeRunStats {
+    /// PMM 记账的空闲帧总数（`stats.1`，权威口径）。
+    pub free_frames: usize,
+    /// 逐帧扫描得到的空闲帧数；与 `free_frames` 不等 = 位图/记账脱节。
+    pub scanned_free: usize,
+    /// 最大空闲连续段（帧）。
+    pub largest_run: usize,
+    /// ≥2 / ≥8 / ≥33 帧的空闲连续段个数。
+    pub runs_ge_2: usize,
+    pub runs_ge_8: usize,
+    pub runs_ge_33: usize,
+}
+
+impl FreeRunStats {
+    fn account(&mut self, run: usize) {
+        if run > self.largest_run {
+            self.largest_run = run;
+        }
+        if run >= 2 {
+            self.runs_ge_2 += 1;
+        }
+        if run >= 8 {
+            self.runs_ge_8 += 1;
+        }
+        if run >= 33 {
+            self.runs_ge_33 += 1;
+        }
+    }
+}
+
+/// 持 PMM 锁时的空闲段统计。逐区扫位图，不分配、不加锁。
+fn free_run_stats_locked(state: &PmmState) -> FreeRunStats {
+    let mut s = FreeRunStats {
+        free_frames: state.stats.1,
+        ..FreeRunStats::default()
+    };
+    for region in state.regions.iter() {
+        let mut run = 0usize;
+        for offset in 0..region.frame_count {
+            let used = unsafe { *bitmap_word(region, offset / 32) } & (1u32 << (offset % 32)) != 0;
+            if used {
+                if run != 0 {
+                    s.account(run);
+                    run = 0;
+                }
+            } else {
+                s.scanned_free += 1;
+                run += 1;
+            }
+        }
+        if run != 0 {
+            s.account(run);
+        }
+    }
+    s
+}
+
+/// 失败登记的唯一入口：把"要多少帧 / 还剩多少 / 最大连续段"交给 OOM
+/// 中枢（`core/oom.rs`）。统计闭包**按需**执行——OOM 风暴里不是每条失败
+/// 都值得扫位图——且始终在本锁内完成，不会二次加锁。
+fn note_alloc_failure_locked(state: &PmmState, frames: usize) {
+    crate::oom::note_alloc_failure(frames, || free_run_stats_locked(state));
+}
+
 fn is_used(state: &PmmState, frame: usize) -> bool {
     let index = match region_index(state, frame) {
         Some(index) => index,
@@ -238,7 +317,7 @@ fn alloc_one(limit: PhysAddr) -> Option<PhysAddr> {
             }
         }
     }
-    crate::oom::note_alloc_failure(1);
+    note_alloc_failure_locked(&state, 1);
     None
 }
 
@@ -291,7 +370,7 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
             }
         }
     }
-    crate::oom::note_alloc_failure(n);
+    note_alloc_failure_locked(&state, n);
     None
 }
 
@@ -321,7 +400,7 @@ fn alloc_huge_units(n: usize, node: u8) -> Option<PhysAddr> {
             start = start.checked_add(HUGE_PAGE_FRAMES)?;
         }
     }
-    crate::oom::note_alloc_failure(frames);
+    note_alloc_failure_locked(&state, frames);
     None
 }
 

@@ -83,6 +83,12 @@ const EXTENT_QUARANTINE_NS: u64 = 1_000_000_000;
 static EXTENT_POOL: SpinLock<[(u64, u32, u64); EXTENT_POOL_N]> =
     SpinLock::new([(0, 0, 0); EXTENT_POOL_N]);
 
+/// 插入一块退休 extent。
+///
+/// 池满时**淘汰最小的条目**，而不是把新块直接漏掉：碎片化时大块才是
+/// 稀缺资源（33 帧 heap extent、256 帧内核栈），"先来后到占满 256 槽"
+/// 会让池子全被小残块占据，后来真正有用的大块反而在 `pool_insert`
+/// 失败时被永久丢弃（256 MiB 样本：累计漏了 928 块 ≈ 120 MiB）。
 fn pool_insert(p: &mut [(u64, u32, u64); EXTENT_POOL_N], phys: u64, frames: u32, ready: u64) -> bool {
     for i in 0..EXTENT_POOL_N {
         if p[i].0 == 0 {
@@ -90,18 +96,83 @@ fn pool_insert(p: &mut [(u64, u32, u64); EXTENT_POOL_N], phys: u64, frames: u32,
             return true;
         }
     }
-    false
+    let mut victim = 0usize;
+    for i in 1..EXTENT_POOL_N {
+        if (p[i].1, p[i].0) < (p[victim].1, p[victim].0) {
+            victim = i;
+        }
+    }
+    if (frames, phys) <= (p[victim].1, p[victim].0) {
+        return false;
+    }
+    // code 7: a = 被淘汰条目帧数, b = 新条目帧数（取证：淘汰是否在做好事）。
+    crate::diag::emit(
+        crate::diag::Domain::Mm,
+        7,
+        p[victim].1 as u64,
+        frames as u64,
+        EXTENT_POOL_N as u64,
+    );
+    p[victim] = (phys, frames, ready);
+    true
 }
 
-/// 取一块 ≥frames 的已过检疫期 extent；多余部分按新检疫期放回池里。
+/// 在池里挑一块 ≥`frames` 的条目（best-fit：最小够用，避免大块被切碎）。
+fn pool_pick(
+    p: &[(u64, u32, u64)],
+    frames: usize,
+    now: u64,
+    require_ready: bool,
+) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for i in 0..p.len() {
+        let (phys, f, ready) = p[i];
+        if phys == 0 || (f as usize) < frames {
+            continue;
+        }
+        if require_ready && now < ready {
+            continue;
+        }
+        best = match best {
+            Some(b) if (p[b].1, p[b].0) <= (f, phys) => Some(b),
+            _ => Some(i),
+        };
+    }
+    best
+}
+
+/// 取一块 ≥frames 的 extent；多余部分按检疫期放回池里。
+///
+/// 先按"已过检疫期"挑（best-fit）；**一块就绪的都没有时，退而在未过
+/// 检疫期的条目里挑同样的 best-fit**。原因（0005 §12.58 的实测）：
+/// 一个分配/释放风暴（加载一个 ELF、刷满页缓存就是上千次 128 KiB 块）
+/// 整体只持续几百毫秒，**比 1 s 检疫期还短**——风暴期间每次堆扩展都
+/// miss 池子、转而向 PMM 要新帧（1025 次 miss ≈ 138 MiB），把系统自己
+/// 推到 OOM/碎片化。而 §12.50 的安全性（帧永不回 PMM，不会被再发给
+/// 内核栈/页表）**不依赖检疫期**：取回时清零，帧始终留在堆的控制下。
 fn extent_pool_take(frames: usize, now: u64) -> Option<(u64, u32)> {
     let page = crate::pmm::PAGE_SIZE as u64;
     let mut p = EXTENT_POOL.lock();
-    for i in 0..EXTENT_POOL_N {
-        let (phys, f, ready) = p[i];
-        if phys == 0 || now < ready || (f as usize) < frames {
-            continue;
+    let (idx, unready) = match pool_pick(&p[..], frames, now, true) {
+        Some(i) => (Some(i), false),
+        None => (pool_pick(&p[..], frames, now, false), true),
+    };
+    if let Some(i) = idx {
+        if unready {
+            // code 8: a = 请求帧数, b = 实际取出的块帧数, c = 未就绪取用次数。
+            static UNREADY: AtomicU64 = AtomicU64::new(0);
+            let n = UNREADY.fetch_add(1, Ordering::Relaxed);
+            if n < 8 || n.is_power_of_two() {
+                crate::diag::emit(
+                    crate::diag::Domain::Mm,
+                    8,
+                    frames as u64,
+                    p[i].1 as u64,
+                    n + 1,
+                );
+            }
         }
+        let (phys, f, _) = p[i];
         p[i] = (0, 0, 0);
         let want = frames as u32;
         if f > want {
@@ -109,6 +180,37 @@ fn extent_pool_take(frames: usize, now: u64) -> Option<(u64, u32)> {
             let _ = pool_insert(&mut p, rem, f - want, now + EXTENT_QUARANTINE_NS);
         }
         return Some((phys, want));
+    }
+    // 探针（0005 §12.58）：池非空却取不到 = 唯一会继续"漏帧"的口子。
+    // 池满（256 槽）仍 miss 只有两种可能：条目都在检疫期（跨 CPU 时钟/
+    // 时间域差异），或者条目全部小于请求（请求被切大）。二者修法不同，
+    // 所以把"条目数 / 已就绪数 / 池内最大段 / 已就绪最大段"打出来。
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    let miss = MISSES.fetch_add(1, Ordering::Relaxed);
+    if miss < 8 || miss.is_power_of_two() {
+        let (mut entries, mut ready, mut max_f, mut max_ready_f) = (0u64, 0u64, 0u64, 0u64);
+        for i in 0..EXTENT_POOL_N {
+            let (phys, f, rd) = p[i];
+            if phys == 0 {
+                continue;
+            }
+            entries += 1;
+            if f as u64 > max_f {
+                max_f = f as u64;
+            }
+            if now >= rd {
+                ready += 1;
+                if f as u64 > max_ready_f {
+                    max_ready_f = f as u64;
+                }
+            }
+        }
+        if entries != 0 {
+            // code 5: a = 请求帧数, b = 池内条目, c = 已过检疫期条目。
+            crate::diag::emit(crate::diag::Domain::Mm, 5, frames as u64, entries, ready);
+            // code 6: a = 池内最大段, b = 已就绪最大段, c = miss 次数。
+            crate::diag::emit(crate::diag::Domain::Mm, 6, max_f, max_ready_f, miss + 1);
+        }
     }
     None
 }
