@@ -1893,16 +1893,10 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
 
     set_current(to_pid, to_tid);
     unsafe {
-        // **总是**让 FS_BASE 等于该线程记录的 `user_fs_base`（含 0）。
-        //
-        // 旧行为在 `user_fs_base == 0` 时"保留 CPU 当前值"，理由写的是
-        // "用户态 wrfsbase 设置的内核未记录"——但**全仓库没有任何用户态
-        // wrfsbase/rdfsbase**（已检索），这个理由不成立；而它带来的是真
-        // 危害：exec 后（`user_fs_base` 被清 0）或内核线程切进来时，CPU 还
-        // 带着**上一个进程**的 FS 基址，换了 CR3 之后那个地址要么未映射
-        // （#PF，现场 cr2=0x308/0x8 = fs_base 0 + TLS 偏移），要么撞进别人
-        // 的内存（静默损坏）。§12.71
-        if to_fs_base != crate::percpu::rdmsr(crate::percpu::IA32_FS_BASE) {
+        // FS_BASE==0 时保持 CPU 当前值（见 §12.71：强制写 0 会让没有
+        // PT_TLS 的镜像在第一条 `%fs` 访问上崩，实测登录链路直接起不来，
+        // 必须与 loader 的无条件 TCB 安装一起上，暂不单独改）。
+        if to_fs_base != 0 {
             crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, to_fs_base);
         }
         // Lazy FPU restore: set CR0.TS so the first FPU instruction in the
@@ -2980,8 +2974,9 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
         vmm::switch_pd(&target_pd);
     }
     unsafe {
-        // 同上：FS 基址必须等于线程记录值（含 0），理由见 pick_next。
-        if to_fs_base != crate::percpu::rdmsr(crate::percpu::IA32_FS_BASE) {
+        // 同上：FS_BASE==0 保持 CPU 当前值（§12.71：强制写 0 必须与 loader
+        // 的无条件 TCB 安装一起上，否则没有 PT_TLS 的镜像会崩）。
+        if to_fs_base != 0 {
             crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, to_fs_base);
         }
         // 存量修复(重要):与 pick_next:936 对齐,激活路径必须置 CR0.TS。

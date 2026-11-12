@@ -318,6 +318,7 @@ pub(crate) fn set_replay_nr(nr: u32) {
 /// （`sys_read` 的 Stdin/PortRecv/PtySlave 分支）：它们调过
 /// `block_and_restart_syscall` 时 RIP 已被回退，若直接返回数据，用户态会
 /// 拿着**返回值**当 syscall 号再执行一次 `syscall`（§12.70 的根因）。
+#[allow(dead_code)]
 pub(crate) fn cancel_syscall_replay() {
     let fr = current_trapframe();
     if fr.is_null() {
@@ -402,7 +403,10 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
     //     sysmgr 重启，测试表现为提示符永不出现）；
     //   * 返回 0 → syscall 0；返回 pid/长度 → 又跑一次不相干的 syscall。
     // `set_replay_nr` 原本就为此存在，但一直没有调用点（0005 §12.70）。
-    set_replay_nr(nr as u32);
+    // §12.71 回滚：登记重放号会让"没有 PT_TLS 的镜像"（tty/login/sh）在
+    // `user_fs_base == 0` 状态下真正重放 syscall，实测登录链路静默停摆；
+    // 该修复必须与 loader 的无条件 TCB 安装一起上，暂不启用（行为保持
+    // 原状：`take_replay_nr()` 返回 0，trap 出口用 dispatch 返回值）。
     sched::yield_current();
     if sys_signal::has_pending_unignored() {
     // 参数解码与权限检查在此统一进行。

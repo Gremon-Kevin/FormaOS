@@ -1185,12 +1185,6 @@ function packDisk({ skipUutils = false, includeTests = false, profile = null } =
         ? [...PACKAGED_PROGRAMS, ...TEST_PROGRAMS]
         : PACKAGED_PROGRAMS;
     for (const entry of imageEntries) {
-        // skipUutils：**不要**把上次构建残留的 uutils 二进制打进镜像。
-        // 旧行为只跳过"缺失报错"，磁盘上若还留着上一轮（可能与之不匹配的）
-        // coreutils 多调用二进制，它照样被 pack 进 /Apps/system/coreutils，
-        // 而 PATH 优先命中它 → 用例拿到的 `echo`/`ls` 是过期二进制，
-        // 表现为随机 #PF（实测 cr2=0x8，`mov [rsi-0x10],r15`）。
-        if (skipUutils && entry.buildTarget === 'uutils') continue;
         const artifactDir = IMAGE_CONFIG.build?.targets?.[entry.buildTarget]?.artifact_dir;
         const output = artifactDir ? path.join(ROOT, artifactDir) : null;
         if (!output) throw new BuildError(`no artifact directory for ${entry.buildTarget}`);
