@@ -28,6 +28,9 @@ pub(crate) fn parse_and_run(line: &[u8]) {
     }
     if line == b"exit".as_slice() {
         history::hist_flush();
+        // 取证（0005 §12.70）：`exit` 内建也是 exit(0)，必须能与"读 EOF 退出"区分。
+        let m = b"[sh] exit: builtin 'exit'\n";
+        unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
         unsafe { libc::exit(0) };
     }
     if line == b"poweroff".as_slice() {

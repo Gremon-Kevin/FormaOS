@@ -312,6 +312,44 @@ pub(crate) fn set_replay_nr(nr: u32) {
     REPLAY_NR[cpu].store(nr, Ordering::Relaxed);
 }
 
+/// 取消"让用户态重放"的意图：把已回退 2 字节的 RIP 还原、清掉本核重放号。
+///
+/// 用于"在内核里循环重试、最后拿到真实结果并直接返回"的阻塞读路径
+/// （`sys_read` 的 Stdin/PortRecv/PtySlave 分支）：它们调过
+/// `block_and_restart_syscall` 时 RIP 已被回退，若直接返回数据，用户态会
+/// 拿着**返回值**当 syscall 号再执行一次 `syscall`（§12.70 的根因）。
+pub(crate) fn cancel_syscall_replay() {
+    set_replay_nr(0);
+    let fr = current_trapframe();
+    if fr.is_null() {
+        return;
+    }
+    unsafe {
+        if (*fr).cs != crate::gdt::USER_CODE_SEL as u64 {
+            return;
+        }
+        let rip = (*fr).rip;
+        let pid = sched::current_pid();
+        let tid = sched::current_tid();
+        let mut restore = 0u64;
+        let _ = crate::process::try_with_table(|procs| {
+            if let Some(t) = procs
+                .iter_mut()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+            {
+                if rip == t.replay_rip.wrapping_sub(2) {
+                    restore = t.replay_rip;
+                    t.replay_rip = 0;
+                }
+            }
+        });
+        if restore != 0 {
+            (*fr).rip = restore;
+        }
+    }
+}
+
 pub(crate) fn block_and_restart_syscall() -> i32 {
     let fr = current_trapframe();
     let nr = if !fr.is_null() && unsafe { (*fr).cs } == crate::gdt::USER_CODE_SEL as u64 {
@@ -350,6 +388,16 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
     } else {
         0
     };
+    // **必须**登记重放号：`rip` 已经回退到 `syscall` 指令，trap 出口会用
+    // `take_replay_nr()` 覆写 rax（idt_entry `f.rax = if rp != 0 { rp } else { ret }`）。
+    // 少了这一步，rax 就是本次 syscall 的**返回值**，用户态把返回值当 syscall
+    // 号再执行一次 `syscall`：
+    //   * 阻塞 `read()` 拿到 1 字节 → rax=1 = **SYS_EXIT**，rdi=0（fd）→ 进程以
+    //     exit(0) 静默消失（现场：login/shell 打一半命令就"正常退出"，服务被
+    //     sysmgr 重启，测试表现为提示符永不出现）；
+    //   * 返回 0 → syscall 0；返回 pid/长度 → 又跑一次不相干的 syscall。
+    // `set_replay_nr` 原本就为此存在，但一直没有调用点（0005 §12.70）。
+    set_replay_nr(nr as u32);
     sched::yield_current();
     if sys_signal::has_pending_unignored() {
     // 参数解码与权限检查在此统一进行。

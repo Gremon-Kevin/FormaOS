@@ -42,6 +42,8 @@ fn main() {
     );
     io::puts(banner.as_bytes());
 
+    // 取证（0005 §12.70）：确认 **SYS_UDRV_DBG_PRINT** 这条取证通道可用，
+    // 并让"主循环结束 → exit(0)"与"读 EOF / ^D / exit 内建"可区分。
     loop {
         // 非阻塞回收已完成/停止的后台作业
         jobs::job_poll();
@@ -81,4 +83,10 @@ fn main() {
         }
     }
     history::hist_flush();
+    // 取证（0005 §12.70）：正常退出（read_line 返回 Err 后 break）也必须留一行，
+    // 否则"shell 静默消失"分不清是这条路径还是别处 exit(0)。
+    {
+        let m = b"[sh] exit: main loop ended\n";
+        unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+    }
 }

@@ -595,6 +595,28 @@ fn copy_meta(out_ptr: u64, stat: vfs::Stat) -> i32 {
     0
 }
 
+/// 读返回 0 的取证出口（0005 §12.70）。
+///
+/// `read()` 返回 0 会让 login/shell **静默结束会话**，但只有 pty slave 有
+/// 专门的 EOF 探针。这里给其余能返回 0 的 cap 统一打一条事件，用于指认
+/// "fdN 到底是哪种对象给出的 EOF"——现场（`sh` 打一半命令就退出、
+/// `login exited code=0`）必须先排除"fd0 不是 pty"。
+fn note_read_eof(fd: u32, kind: u64, id: u64) {
+    // 只关心标准 fd：`cat`/`read_to_string` 之类在第 0 字节读到 0 是**正常**
+    // EOF，每次都报 4 行会把串口刷满。真正要抓的是"fd0/1/2 被当成文件/端口
+    // 返回 EOF"——那会让会话静默结束。
+    if fd > 2 {
+        return;
+    }
+    crate::diag::emit(
+        crate::diag::Domain::Tty,
+        7,
+        ((kind & 0xffff_ffff) << 32) | fd as u64,
+        id,
+        0,
+    );
+}
+
 pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     if len == 0 {
         return 0;
@@ -718,6 +740,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     }
                 }
             }
+            if total == 0 {
+                note_read_eof(fd, 1, vfd as u64);
+            }
             total as i32
         }
         CapObject::PortRecv(idx) => {
@@ -736,13 +761,18 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 match crate::ipc_port::port_stream_read(idx as u32, &mut kbuf[..n]) {
                     // POSIX pipe EOF: once every writer is closed, an empty
                     // read completes with 0 rather than sleeping forever.
-                    Ok(0) if crate::ipc_port::port_send_refs(idx as u32) == 0 => return 0,
+                    Ok(0) if crate::ipc_port::port_send_refs(idx as u32) == 0 => {
+                        note_read_eof(fd, 2, idx as u64);
+                        crate::syscall::cancel_syscall_replay();
+                        return 0;
+                    }
                     Ok(0) => {
                         if nonblock {
                             return EAGAIN;
                         }
                     }
                     Ok(r) => {
+                        crate::syscall::cancel_syscall_replay();
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
@@ -811,6 +841,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 return EFAULT;
             }
             if crate::socket::socket_shutdown_flags(idx) & 1 != 0 {
+                note_read_eof(fd, 3, idx as u64);
                 return 0;
             }
             let Some(rx) = crate::socket::socket_rx_port(idx) else {
@@ -820,6 +851,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 let n = (data.len() as u32).min(len) as usize;
                 if n > 0 && copy_to_user(buf_ptr, &data[..n]).is_err() {
                     return EFAULT;
+                }
+                if n == 0 {
+                    note_read_eof(fd, 3, idx as u64);
                 }
                 return n as i32;
             }
@@ -871,7 +905,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         }
                         8
                     }
-                    Ok(_) => 0,
+                    Ok(_) => {
+                        note_read_eof(fd, 4, idx as u64);
+                        0
+                    }
                     Err(e) => e,
                 };
             }
@@ -883,6 +920,7 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
             }
             // ??armed（disarm / 初始状态）：EOF
+            note_read_eof(fd, 4, idx as u64);
             0
         }
         CapObject::PtyMaster(idx) => {
@@ -909,6 +947,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         }
                     }
                     Ok(r) => {
+                        // 在内核里等到数据：撤销重放意图（§12.70），否则用户态
+                        // 会拿字节数当 syscall 号再执行一次（1 → SYS_EXIT(0)）。
+                        crate::syscall::cancel_syscall_replay();
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }
@@ -969,6 +1010,8 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             loop {
                 match crate::pty::pty_read_slave(idx as usize, &mut kbuf[..n]) {
                     Ok(0) if crate::pty::pty_master_refs(idx as usize) == 0 => {
+                        // 已经拿到 EOF 结果：撤销重放意图（§12.70）。
+                        crate::syscall::cancel_syscall_replay();
                         // 取证：slave 读到 EOF 会让 login/shell **立刻退出**
                         // （现场 `[sysmgr] login exited code=0 restart=yes`）。
                         // 真正的 EOF 只应发生在 master 全关；把当时的引用计数
@@ -998,6 +1041,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         }
                     }
                     Ok(r) => {
+                        // 在内核里等到数据：撤销重放意图（§12.70），否则用户态
+                        // 会拿字节数当 syscall 号再执行一次（1 → SYS_EXIT(0)）。
+                        crate::syscall::cancel_syscall_replay();
                         if copy_to_user(buf_ptr, &kbuf[..r]).is_err() {
                             return EFAULT;
                         }

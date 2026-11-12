@@ -1112,15 +1112,23 @@ pub fn tick() {
             })
             .is_some()
             {
-                for (pid, tid) in healed.iter().take(hn) {
-                    // a=pid|tid；b/c 预留（后续可放"丢了多久"/最后调度 tick）。
-                    crate::diag::emit(
-                        crate::diag::Domain::Sched,
-                        4,
-                        ((*pid as u64) << 32) | *tid as u64,
-                        0,
-                        0,
-                    );
+                // 采样：同一个"Runnable 但不在队列"的线程会被反复补入队
+                // （每 160 ms 一次），每次都打 4 行会把串口刷满（§12.70 实测
+                // 40 s / 150 KiB）。只报前 8 次 + 2 的幂 + 1/64 采样。
+                static HEAL_N: core::sync::atomic::AtomicU64 =
+                    core::sync::atomic::AtomicU64::new(0);
+                let k = HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if k < 8 || k.is_power_of_two() || (k % 64) == 0 {
+                    for (pid, tid) in healed.iter().take(hn) {
+                        // a=pid|tid；b/c 预留（后续可放"丢了多久"/最后调度 tick）。
+                        crate::diag::emit(
+                            crate::diag::Domain::Sched,
+                            4,
+                            ((*pid as u64) << 32) | *tid as u64,
+                            0,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -1429,10 +1437,18 @@ fn noactivate_should_drop(packed: u64, reason: u64) -> bool {
     };
     let drop = reason == 1 || hits >= NOACT_LIMIT;
     // 结构化事件（唯一出口）：Domain::Sched code=1，a=pid|tid，b=连续次数，
-    // c=原因（1=kstack 未就绪，2=仍被别的核占着）。2 的幂采样，不刷屏。
+    // c=原因（1=kstack 未就绪，2=仍被别的核占着，3=非 Runnable，4=in_transit，
+    // 5=停在别的核栈上）。
+    //
+    // **采样**：绝不能"每次 drop 都打"。reason==1 的线程（Runnable 但没有
+    // 保存帧）会被就绪自愈反复入队、每次都被 drop——现场 4 核启动阶段实测
+    // 40 s 内刷出 **150 KiB** 串口，把诊断本身和整机都拖慢。这里改成：
+    //   * 同一核上**新出现的 key**（hits==1）立即报一次；
+    //   * 其余按 1/64 采样（每 256 次报 4 次），既有时间线又不刷屏。
     static REPORTED: AtomicU64 = AtomicU64::new(0);
     let n = REPORTED.fetch_add(1, Ordering::Relaxed);
-    if drop || n < 8 || n.is_power_of_two() {
+    let sampled = (n % 256) < 4;
+    if hits == 1 || n < 8 || n.is_power_of_two() || sampled {
         crate::diag::emit(
             crate::diag::Domain::Sched,
             1,

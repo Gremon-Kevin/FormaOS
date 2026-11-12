@@ -693,6 +693,16 @@ fn main() {
                     put_name(&svc.name);
                     put_str(" exited code=");
                     put_u64(code as u64);
+                    // 原始 wait 状态 + 信号号：`exit_code` 只看 status>>8，
+                    // 被信号杀死时它也读成 0（现场 "login exited code=0" 曾
+                    // 因此被误判成"shell 正常退出"，实际是信号/故障路径）。
+                    put_str(" status=");
+                    put_u64(status as u64);
+                    let sig = status & 0x7f;
+                    if sig != 0 && sig != 0x7f {
+                        put_str(" sig=");
+                        put_u64(sig as u64);
+                    }
                     put_str(" restart=");
                     put_str(if svc.restart { "yes" } else { "no" });
                     put_str("\n");

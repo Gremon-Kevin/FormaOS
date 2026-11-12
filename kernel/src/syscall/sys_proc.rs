@@ -899,6 +899,25 @@ pub(super) fn sys_exit(code: i32) -> i32 {
     }
     let pid = sched::current_pid();
     crate::driver::driver_cleanup_pid(pid);
+    // 退出取证（唯一出口）：进程为什么消失（正常 exit / fault 的 128+sig /
+    // 服务被杀）必须能从串口时间线上认出来。"shell 提示符不再出现"这类
+    // 现场里，进程究竟退出了还是卡住了，就靠这一条定位。c = 触发 syscall 的
+    // 用户 RIP（映射到程序符号即可指认"从哪一行 exit 的"）。
+    let user_rip = {
+        let c = crate::percpu::cpu_id() as usize;
+        if c < crate::gdt::MAX_CPUS {
+            crate::idt::LAST_TRAP_RIP[c].load(core::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        }
+    };
+    crate::diag::emit(
+        crate::diag::Domain::Sched,
+        6,
+        pid as u64,
+        code as u64,
+        user_rip,
+    );
     // 按 wpid 找目标子进程。
     let ppid = process::table_locked()[slot].ppid;
     let _ = process::exit(pid, code);

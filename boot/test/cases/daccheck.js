@@ -1,6 +1,6 @@
 // boot/test/cases/daccheck.js — 临时回归:root 会话跑 dactest,验证 open/DAC 改写。
 // 三盘启动下 QEMU 串口缓冲滞后明显,断言一律轮询(最长 120s)。
-const { Vm, noCrash, waitPrompt, sleep } = require('../testlib');
+const { Vm, noCrash, sleep } = require('../testlib');
 
 module.exports = {
   name: 'daccheck',
@@ -8,11 +8,9 @@ module.exports = {
   async run() {
     const vm = new Vm({ reuse: false });
     await vm.start();
-    const before = await vm.vga();
-    const beforeSerial = vm.serial();
-    await vm.type('dactest');
-    await vm.key('ret');
-    await waitPrompt(vm, 120000, { text: before.text, serial: beforeSerial });
+    // 命令注入走 `vm.line()`（默认串口）：HID send-key 有已知的丢键/停摆，
+    // 曾让本用例在 10s 内就失败（命令没被执行 → 看不到 ALL GREEN）。
+    await vm.line('dactest');
     // 轮询 ALL GREEN(串口缓冲分块刷出,单次抓屏会假阴性)
     let seen = false;
     let last = '';

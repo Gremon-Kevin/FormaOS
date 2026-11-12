@@ -434,6 +434,35 @@ pub fn pty_read_slave(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     let r = ipc_port::port_stream_read(pid, buf).map_err(read_error);
     if let Ok(n) = &r {
         PTY_BYTES_OUT.fetch_add(*n as u64, core::sync::atomic::Ordering::Relaxed);
+        if *n == 0 {
+            // EOF 取证（0005 §12.70）：slave 读到 0 会让 login/shell **立刻
+            // 退出**（现场 "login exited code=0 restart=yes"）。把两侧引用与
+            // 端口写端引用一起打出来，才能区分"master 真关"与"send_refs 被
+            // 减成 0"——后者是幽灵 close，端口还开着却永远返回 EOF。
+            let (mr, sr) = {
+                let g = PTYS.lock();
+                g.get(idx).map(|e| (e.master_refs, e.slave_refs)).unwrap_or((0, 0))
+            };
+            crate::diag::emit(
+                crate::diag::Domain::Tty,
+                5,
+                idx as u64,
+                ((mr as u64) << 32) | sr as u64,
+                ipc_port::port_send_refs(pid) as u64,
+            );
+        }
+    } else if let Err(e) = &r {
+        // 非 WouldBlock 的读错误（BadIndex 等）会被 sys_read 映射成 EIO，
+        // shell 侧读循环只会空转重试——必须留下脚印。
+        if *e != PtyError::WouldBlock {
+            let kind = match e {
+                PtyError::BadIndex => 1u64,
+                PtyError::BrokenPipe => 2,
+                PtyError::Locked => 3,
+                PtyError::WouldBlock => 0,
+            };
+            crate::diag::emit(crate::diag::Domain::Tty, 6, idx as u64, kind, pid as u64);
+        }
     }
     r
 }

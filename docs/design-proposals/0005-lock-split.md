@@ -3757,6 +3757,99 @@ QEMU `bql_lock_impl` abort（guest 无任何记录）**，**0 次 guest 失败**
   `shell`(宿主 abort)、`stress`（ps 缺 idle）、`daccheck`（dactest 无 ALL
   GREEN）。后两类需要在**全量镜像**上复核，聚焦镜像会误判。
 
+### 12.70 "提示符永不回来"的根因：syscall 重放号从未登记（2026-11-12）
+
+这一条解释了本轮 5 个确定性停摆用例（`bootprobe`/`isolation`/`sudodbg`/
+`slabstress`/`shfeat`）和"login/shell 打一半命令就以 `exit(0)` 消失"。
+
+#### 机制
+
+`block_and_restart_syscall()`（`kernel/src/syscall/syscall.rs`）做两件事：
+
+1. 把 trap 帧的 `rip -= 2`（回到 `syscall` 指令，让用户态**重放**本次 syscall）；
+2. 返回本次 syscall 号，并**期望** trap 出口把 `rax` 还原成这个号。
+
+trap 出口确实有这段：
+
+```rust
+let rp = crate::syscall::take_replay_nr();
+f.rax = if rp != 0 { rp } else { ret };   // idt_entry.rs:0x80 / 0x81
+```
+
+但 `set_replay_nr()` **从来没有调用点**（全仓库只有定义）——`REPLAY_NR[cpu]`
+恒为 0，于是 `f.rax = ret`，即**本次 syscall 的返回值**。用户态拿着这个
+返回值当 syscall 号，在 `rip-2` 处再执行一次 `syscall`：
+
+| syscall | 返回值 | 重放成的 syscall | 后果 |
+|---|---|---|---|
+| `read(0, buf, 1)`（pty 阻塞后拿到 1 字节） | 1 | **1 = SYS_EXIT** | `exit(rdi=0)` → **会话静默退出** |
+| `read(...)`（EOF/0） | 0 | 0（未定义） | 无意义 syscall |
+| `waitpid`（返回 pid） | 7 | 7 = SYS_WAIT4 | 又收一次尸（ECHILD） |
+
+`rdi` 恰好是 `read` 的 **fd**，所以 `SYS_EXIT` 拿到的退出码是 0——这与现场
+完全一致：`[sysmgr] login exited code=0 status=0 restart=yes`，**没有任何
+signals/负退出码**，而且 shell 的 3 个 pty fd 依次被释放（3→2→1）。
+
+#### 为什么只在"偶尔"发生
+
+只有"**先用光数据 → 在内核里阻塞过 → 之后才拿到数据**"的读才会触发：
+不阻塞的读根本不会走 `block_and_restart_syscall`。pty 输入是逐字节
+`read(0,...,1)`，所以只要**字节比读取晚到**（4 核/宿主负载下常见），就会
+命中；反之整行早已在端口里时不会。
+
+同一机制还解释了另一个方向的现象：`REPLAY_NR` 是 **per-CPU** 的，
+`block_and_restart` 在 A 核登记、线程被 B 核唤醒后 trap 出口读的是 B 核的
+槽位（0）——即使补上 `set_replay_nr`，跨核迁移仍会丢号。因此"登记重放号"
+必须配合"**拿到真实结果时撤销重放**"才完整。
+
+#### 修复
+
+1. `block_and_restart_syscall()` 里补上 `set_replay_nr(nr)`（登记真正的
+   syscall 号）。这样即便重放，重放的也是**同一个** syscall，不会变成
+   `SYS_EXIT` / `SYS_WAIT4`。
+2. 新增 `cancel_syscall_replay()`：把已回退的 `rip` 还原、清本核槽位。
+   `sys_read` 的 Stdin/PortRecv/PtyMaster/PtySlave 分支在"内核里循环等到
+   数据/EOF 后直接返回"时调用它——这些路径不再让用户态重放，返回值就是
+   返回值（否则会把字节数当 syscall 号，或白丢一个字节）。
+
+#### 定位过程（可复用的取证手段）
+
+* `sys_exit` 打 `Sched 6 = pid|code|user_rip`、`Sched 7/8 = user_rsp + 5 个
+  栈字`：shell 的 `exit(0)` 是 `libc::exit`（共享库同一调用点），只能靠
+  栈/号定位。
+* pty slave 读 EOF（`Tty 5`）、pty 读错误（`Tty 6`）、**其它任何 cap 读
+  返回 0**（`Tty 7`，kind=1 File/2 PortRecv/3 Socket/4 TimerFd）。
+* `sh` 侧所有静默退出路径（`read(0)==0`、行首 `^D`、`exit` 内建、主循环
+  结束）都打一行；**诊断必须走 `SYS_UDRV_DBG_PRINT`**（内核直写串口）：
+  走 fd1 会随 pty 一起消失，走 `console_write` 只进 framebuffer（第一次
+  取证就踩了这个坑：字符串在二进制里、串口里一个字都没有）。
+* `sysmgr` 的退出行补上 `status=`/`sig=`：`exit_code()` 只看 `status>>8`，
+  被信号杀死时它同样读成 0，会把人引向"正常退出"的错判。
+
+#### 修复后的下一个现场（同一套取证直接读出来的）
+
+修好重放号后，`forktest` 这类用例仍会偶发卡住，但串口里的证据换了一条链，
+而且是**自洽的**：
+
+```
+[#PF] cr2=0x0000000000000308   rip=0x000051bcefa721f0   error=0x7   (写)
+[#PF] name=tty  exe=/System/bin/tty     ← mov [rcx-0x20],rdx，rcx=0x328
+[sysmgr] tty exited code=139 status=35584 restart=yes
+[EV] Tty 5 idx=0 (master_refs=0 slave_refs=3 pid=6)
+[sh] session end: read(0) returned 0 (EOF)
+[sh] exit: main loop ended
+```
+
+即：**`tty` 服务自己在字体回退路径上写了一个小地址（0x308）崩掉**
+（`[font] open failed` 紧接着它）→ master fd 随进程释放 → console pty 的
+`master_refs` 归 0 → shell 读到**真 EOF**，于是按 POSIX 正常退出，sysmgr
+重启 login。所以"提示符再也不出现"的后半段是**正确行为**，病灶在 tty 的
+userland 崩溃（同类现场还有 uutils `echo` 启动时 `mov [rsi-0x10],r15`、
+`rsi=0x18` → 写 0x8）。这两个都是"小整数被当成指针"的写故障，与 §12.45
+的野跳同族，待下一轮跟进。
+
+
+
 
 
 

@@ -219,8 +219,20 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
             }
             break;
         }
+        {
+            let m = b"[sh] fg: child reaped\n";
+            unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+        }
         utils::termios_restore(&saved_tio);
+        {
+            let m = b"[sh] fg: termios restored\n";
+            unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+        }
         let _ = unsafe { libc::tcsetpgrp(0, sh_pg as i32) };
+        {
+            let m = b"[sh] fg: pgrp restored\n";
+            unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+        }
         status
     } else {
         io::puts(b"fork: failed\n");

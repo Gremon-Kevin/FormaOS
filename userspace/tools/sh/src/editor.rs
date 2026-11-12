@@ -14,6 +14,16 @@ pub const MAX_LEN: usize = 512;
 /// ESC 序列后续字节的截止窗口(毫秒):超时视为孤立 ESC 键。
 const ESC_DEADLINE_MS: u64 = 50;
 
+/// 会话结束取证（0005 §12.70）。
+///
+/// 走 **SYS_UDRV_DBG_PRINT**（内核直写串口）而不是 fd1/console：
+///   * fd1 可能已经坏了（pty 写端被关），走 pty 的诊断会**一起消失**；
+///   * `sys_console_write` 只落 framebuffer，不进串口（第一次取证就踩了）。
+/// 这条只在会话结束的异常路径上用，正常路径零开销。
+fn diag(msg: &[u8]) {
+    unsafe { libsystem::api::udrv_dbg_print(msg.as_ptr(), msg.len() as u32) };
+}
+
 /// 读一个字节。deadline=None 时无限等待;Some(t) 到期返回 None。
 /// n<0 = 暂无数据(pty 非阻塞),睡 2ms 重试;n==0 = EOF。
 fn read_byte(deadline: Option<u64>) -> Option<u8> {
@@ -24,6 +34,10 @@ fn read_byte(deadline: Option<u64>) -> Option<u8> {
             return Some(ch[0]);
         }
         if n == 0 {
+            // 现场（0005 §12.70）：登录后首条命令打一半，shell 收到 0 字节结束
+            // 会话（sysmgr 报 "login exited code=0"）。EOF 只应发生在 master
+            // 全关；这里必须能区分"真 EOF"与"读路径给了 0"。
+            diag(b"\r\n[sh] session end: read(0) returned 0 (EOF)\n");
             return None; // EOF(pty 关闭)
         }
         if let Some(d) = deadline {
@@ -387,6 +401,8 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
             // Ctrl-D:行首 → EOF 退出会话;非行首 → 删除光标处字符。
             0x04 => {
                 if ed.len == 0 {
+                    // 同 read(0)==0 的取证：^D 在行首也会**静默**结束会话。
+                    diag(b"\r\n[sh] session end: ^D at line start\n");
                     return Err(());
                 }
                 if ed.cursor < ed.len {
