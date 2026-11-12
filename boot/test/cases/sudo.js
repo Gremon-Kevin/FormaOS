@@ -1,5 +1,5 @@
 // boot/test/cases/sudo.js — sudo exec 链路回归(std spawn socketpair 握手 + setgroups/setuid pre_exec)
-const { Vm, vgaHas, vgaNotHas, noCrash, waitScreen } = require('../testlib');
+const { Vm, vgaHas, vgaNotHas, noCrash, waitScreen, promptOk } = require('../testlib');
 
 module.exports = {
   name: 'sudo',
@@ -19,7 +19,8 @@ module.exports = {
     vgaHas(g, 'root:x:0:0');
     vgaHas(g, 'user1:x:1000');
     vgaNotHas(g, 'cannot execute');
-    vgaHas(g, '#');
+    // 提示符认 Powerline（sh 默认，结尾没有 `#`），见 0005 §12.69。
+    promptOk(g);
     await vm.stop();
   },
 };

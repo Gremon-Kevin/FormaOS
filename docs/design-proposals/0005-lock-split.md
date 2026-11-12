@@ -3713,6 +3713,42 @@ QEMU `bql_lock_impl` abort（guest 无任何记录）**，**0 次 guest 失败**
 测量到的"失败"主要是宿主环境。为了能认人，`[DBG] stuck` 又补了进程名前
 8 字节（pid ≥ 7 的测试程序/新服务不在名字过滤里）。
 
+### 12.69 测具两处口径错误：串口窗口 200 行、提示符断言 `#`（2026-11-12）
+
+全量回归（1G）33/60，其中 10 个 `VGA missing …` 经对照基线后确认都是
+**测具口径**问题，不是内核回归：
+
+1. `vm.vga()` 早就不碰 B8000，返回的是 `serialScreen()`（串口尾部 **200 行**）。
+   `forktest`（先打 `A PASS`/`B PASS`，再做 30 次 fork 刷屏）、`smp`
+   （`smp-ok` 之后是崩溃 dump）这类用例，断言要的**早期输出被挤出窗口**，
+   表现成 `VGA missing "A PASS"`——串口里其实有。
+   修复：窗口从 200 行放到 **2000 行**（串口是线性缓冲，拼接成本 ~100–200 KiB
+   每次，可接受）。
+2. `stdhello` / `stdthread` / `sudo` 断言字面量 `'#'`（plain 提示符），而 `sh`
+   默认是 **Powerline**（`user@host … \x1b[0m`，没有 `#`）→ 稳定假失败。
+   修复：导出的 `isPromptLine()` + 新断言 `promptOk(screen)`（同时认 plain /
+   Powerline），三个用例改为 `promptOk(g)`。
+3. `vm.line()` 的命令注入**默认改走串口**（原来默认 HID send-key）。HID 有
+   已知的整体停摆/丢字符（§12.30/§12.35），会让任意用例随机假超时——上一轮
+   同一批用例里 `stdhello/stdthread` 直接"命令没被执行"、`forktest` 拖到
+   310 s 并三重错误，都是这条链。专门测 HID 的用例（`kbd2`/`cjk`）用
+   `vm.type/vm.key` 直接注入，不经过 `line()`，覆盖不受影响；
+   需要按 HID 跑 `line()` 时设 `FORMA_TEST_INPUT=hid`。
+
+**验证**（1G，`node build.js test <names>`，注意必须走 build.js，直接
+`run_tests.js` 会用上一次的镜像——普通 `build` 的镜像里没有测试程序，
+会得到假失败 `sh: command not found`）：
+
+* `fputest`、`platform` 由 FAIL 转 **PASS**（窗口 200 行的修复）；
+* `stdhello`/`stdthread`/`sudo` 的 `promptOk` 第一版仍失败：`serialScreen()`
+  的 `rows` 已经剥掉 ANSI，而 Powerline 判据要的就是结尾 `\x1b[0m`。现在
+  `serialScreen()` 同时给出 `rawRows`（保留转义），`promptOk` 用 `rawRows`；
+* `editor`/`tools_completion` 在 focused 镜像里是 `sh: command not found:
+  editor`（该命令不在聚焦构建里），不能据此判断内核，需用全量镜像复核。
+
+
+
+
 
 
 

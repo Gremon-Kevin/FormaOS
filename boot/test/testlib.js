@@ -429,7 +429,12 @@ class Vm {
     /// 默认必须是 HID：串口通道一旦被 tty 判成 EOF/HUP（`stdin_open=false`）
     /// 就会被永久忽略，用串口当默认会让整串命令静默丢失（实测 shfeat 745s
     /// 全超时）。键盘通路本身由 kbd2/cjk 用 vm.type/vm.key 直接覆盖。
-    this.inputMode = process.env.FORMA_TEST_INPUT === 'serial' ? 'serial' : 'hid';
+    // `line()` 的命令注入默认走**串口**（tty 的一等输入源）。HID
+    // (send-key→xHCI→usbdrv) 有已知的整体停摆/丢字符（0005 §12.30/§12.35），
+    // 会让任意用例随机假超时——全量回归里"VGA missing/串口超时"大部分是这条
+    // 链而不是被测功能。专门测 HID 的用例（kbd2/cjk）用 vm.type/vm.key 注入，
+    // 不经过这里；需要按 HID 跑 line() 时设 FORMA_TEST_INPUT=hid。
+    this.inputMode = process.env.FORMA_TEST_INPUT === 'hid' ? 'hid' : 'serial';
     this._lastVga = null;
     const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate });
     if (this.reuse && SESSION_VMS.has(sessionKey)) return SESSION_VMS.get(sessionKey);
@@ -1016,14 +1021,21 @@ class Vm {
 
   /// 仅用串口缓冲构造"屏幕"视图（不碰 QEMU pmemsave）。
   /// 串口是权威文本源；提示符等待/普通断言用它即可，避免 pmemsave 的
-  /// `bql_lock_impl` host abort。需要真实 B8000 文本的用例仍显式调 vga()。
+  /// `bql_lock_impl` host abort。需要真实 B8000 文本的用例仍显式调 vgaRaw()。
+  ///
+  /// 窗口取**最近 2000 行**（旧值 200）。200 行在 `forktest`/`smp` 这类
+  /// "先打 A PASS/B PASS、再做几十次 fork 刷屏"的用例里会把**断言要的早期
+  /// 输出挤出窗口**，表现成 `VGA missing "A PASS"`（实际串口里有）。串口是
+  /// 线性缓冲，取 2000 行的成本可以接受（每次 ~100–200 KiB 拼接）。
   serialScreen() {
-    const rows = this.serial()
-      .replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '')
-      .replace(/\r/g, '')
-      .split('\n')
-      .slice(-200);
-    return { rows, text: rows.join('\n'), vgaText: '' };
+    const raw = this.serial().replace(/\r/g, '').split('\n');
+    const rows = raw
+      .map(line => line.replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, ''))
+      .slice(-2000);
+    // `rawRows` 保留 ANSI：Powerline 提示符的判据（结尾 `\x1b[0m`）只能看原文，
+    // 剥掉转义后就认不出来了（§12.69 的第一版 promptOk 就踩了这个）。
+    const rawRows = raw.slice(-2000);
+    return { rows, rawRows, text: rows.join('\n'), vgaText: '' };
   }
 
   // 抓"屏幕"文本。**默认不碰 pmemsave**：串口是权威文本源，而 QEMU
@@ -1124,6 +1136,21 @@ function vgaNotHasNormalized(vm_vga, needle, msg) {
 function serialHas(txt, needle, msg) {
   assert(txt.includes(needle), msg || `串口未包含 "${needle}"\n--- SERIAL ---\n${txt}`);
 }
+
+/// 断言"最后出现了提示符"。同时认 plain（`$`/`#`）与 Powerline
+/// （`user@host … \x1b[0m`）两种形态——`sh` 默认是 Powerline，直接断言
+/// 字面量 `#` 会假失败（0005 §12.69）。
+function promptOk(screen, msg) {
+  const rows = Array.isArray(screen.rawRows) ? screen.rawRows : screen.rows || [];
+  const ok = rows.some(row => isPromptLine(row));
+  assert(
+    ok,
+    msg ||
+      `未出现提示符（Powerline 或 plain）\n--- 尾部 ---\n${rows
+        .slice(-8)
+        .join('\n')}`,
+  );
+}
 /// 只检查 `from` 之后的串口内容（默认从头）。
 ///
 /// 为什么需要：一个用例经常在同一个 VM 里连续跑多条命令，其中某条可能来自
@@ -1171,5 +1198,6 @@ module.exports = {
   Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
   activeVmInfo,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
+  isPromptLine, promptOk,
   ensureVolumeFixtures, ROOT, QEMU,
 };
