@@ -3623,6 +3623,41 @@ DIAG 版一次全局静默（串口 30 s 无输出）的最后一份快照：
 切出、`clear_in_transit`、`park_current_prepare` 三处逐一核对——特别是
 `clear_in_transit` 在 `state == Running` 时不清位、也不入队的那条分支。
 
+### 12.67 三道自愈网：任何一次丢唤醒都要在 ≤160 ms 内自愈（2026-11-12）
+
+按 §12.66 的判断落地：`tick()` 每 160 ms（16 tick）在表锁内扫一遍进程表，
+三道网按证据强弱兜底：
+
+| 网 | 条件 | 动作 | 事件 |
+|---|---|---|---|
+| 1 | `Runnable` + `owner_cpu == 0` + **不在任何核就绪队列** | 补入队 | `Sched code=4`（a=pid\|tid） |
+| 2 | `Blocked` 且 `sleep_until` 过期 >50 ms | 强制唤醒（重放 syscall 幂等） | `Sched code=5` why=1 |
+| 3 | `Blocked` 且 `sleep_until == 0`（**无截止点**：waitpid / 部分 IPC）、且 >2 s 没被调度 | 强制唤醒 | `Sched code=5` why=2 |
+
+网 1 的扫描在**表锁内**做，而 `next_runnable` 的"出队 → 认领"也在表锁内，
+所以不会把正常切换中的线程误判成丢失；任一核的队列读不到（try 失败）就跳过
+该线程，避免重复入队。另外 §12.60 那两处"拒绝后丢弃条目"现在会同时
+`owner_cpu = 0`，否则网 1 的条件（owner==0）接不住它们。
+
+**效果**（1G asynctest，只有网 1 的镜像）：**4/5 PASS**（此前同一配置
+~2/4）。剩下 1 次挂在 `unlink start` 之后（`remove_file` → RedoxFS 事务），
+且串口里**没有任何自愈事件**——说明这一类不是"丢在状态机里"，而是卡在
+锁/IO 完成上。
+
+三道网齐全后再跑（1G asynctest）：**4/6 + 2/3（第三次是宿主 QEMU abort，
+guest 无记录）**，即 guest 侧 6/8。失败样本里能看到两类：
+
+* `Sched code=4` 连续命中且 a 全是 `pid 1/tid 0`（init）——网在反复把
+  init 补回队列，说明它被反复丢出去。为定位丢出去的原因，又给
+  `activate_and_restore` 的三条拒绝分支加了原因（3=状态不符、4=`in_transit`
+  未清、5=停驻在别的核）；若命中 4，那就是 `SWITCHED_FROM` 覆盖/清理的
+  真 bug（切出标记被下一次切出覆盖，旧线程的 `in_transit` 永远为真），
+  修法是把"一条 in_transit 只由一次 clear 负责"改成**每线程 CAS 认领位**；
+* 一次整机黑屏（串口 30 s 无输出、无任何自愈事件）：疑似自旋锁/IO 完成，
+  证据不足，未收口。
+
+
+
 
 
 

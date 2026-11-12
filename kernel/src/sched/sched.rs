@@ -683,9 +683,10 @@ fn dbg_input_liveness(call_n: u64) {
             ((crate::pty::pty_master_available(0) as u64) << 32)
                 | (crate::pty::pty_slave_available(0) as u64 & 0xffff_ffff),
         );
-        // 长阻塞线程（0005 §12.64）：上面的名字过滤只覆盖服务进程，测试程序/
-        // 新服务会被漏掉——而"等一个没有兜底超时的唤醒"正是偶发挂起的主角。
-        // 这里按**状态**再扫一遍：alive 且 Blocked、且距上次被调度 >2 s。
+        // 长时间没被调度的线程（0005 §12.64）：上面的名字过滤只覆盖服务进程，
+        // 测试程序/新服务会被漏掉——而"等一个没有兜底超时的唤醒"正是偶发
+        // 挂起的主角。不再按状态过滤：`Runnable`（丢在队列外）和 `Running`
+        // （在别的核上自旋/卡住）同样是嫌疑，判据统一成"距上次被调度 >2 s"。
         let now_t = time::ticks();
         let mut shown = 0u32;
         for p in procs.iter() {
@@ -693,13 +694,13 @@ fn dbg_input_liveness(call_n: u64) {
                 continue;
             }
             for t in p.threads.iter() {
-                if !t.is_alive() || t.state != ThreadState::Blocked {
+                if !t.is_alive() {
                     continue;
                 }
                 if now_t.saturating_sub(t.last_sched_tick) < 200 {
                     continue;
                 }
-                if shown >= 8 {
+                if shown >= 12 {
                     break;
                 }
                 shown += 1;
@@ -997,7 +998,8 @@ pub fn tick() {
         }
         if unsafe { OVERDUE_DIV } % 16 == 0 {
             let now_ns = crate::time::now_ns();
-            let mut victims: [(u32, u32); 8] = [(0, 0); 8];
+            let now_t = crate::time::ticks();
+            let mut victims: [(u32, u32, u64); 8] = [(0, 0, 0); 8];
             let mut n = 0usize;
             // IRQ 内不阻塞:表锁被占就留给下一轮。
             if process::try_with_table(|procs| {
@@ -1006,13 +1008,16 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        if t.state == ThreadState::Blocked
-                            && t.sleep_until != 0
-                            && now_ns > t.sleep_until + 50_000_000
-                        {
+                        let overdue = t.sleep_until != 0 && now_ns > t.sleep_until + 50_000_000;
+                        // 无截止点的阻塞（sleep_until == 0）若已经 2 s 没被调度，
+                        // 说明唤醒彻底丢了：这类等待没有兜底定时器（waitpid、
+                        // 部分 IPC），不强制唤醒就永久睡死（§12.66）。
+                        let stale = t.sleep_until == 0
+                            && now_t.saturating_sub(t.last_sched_tick) > 200;
+                        if t.state == ThreadState::Blocked && (overdue || stale) {
                             crate::flight::trace(35, ((p.pid as u64) << 32) | t.tid as u64);
                             if n < victims.len() {
-                                victims[n] = (p.pid, t.tid);
+                                victims[n] = (p.pid, t.tid, if overdue { 1 } else { 2 });
                                 n += 1;
                             }
                         }
@@ -1021,9 +1026,93 @@ pub fn tick() {
             })
             .is_some()
             {
-                for (pid, tid) in victims.iter().take(n) {
+                for (pid, tid, why) in victims.iter().take(n) {
+                    // 取证（§12.66）：why=1 定时器到期没醒，why=2 无截止点且
+                    // 已 2 s 没被调度。最多前 8 条上串口，避免长睡线程刷屏。
+                    static REPORTED: core::sync::atomic::AtomicU64 =
+                        core::sync::atomic::AtomicU64::new(0);
+                    let k = REPORTED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if k < 8 {
+                        crate::diag::emit(
+                            crate::diag::Domain::Sched,
+                            5,
+                            ((*pid as u64) << 32) | *tid as u64,
+                            *why,
+                            0,
+                        );
+                    }
                     // 表外唤醒:wake_thread 自带"只唤醒 Blocked+入队+IPI"。
                     crate::sched::wake_thread(*pid, *tid);
+                }
+            }
+        }
+        // 就绪态丢失自愈（0005 §12.66）：`Runnable` + `owner_cpu == 0` +
+        // **不在任何核的就绪队列** 的线程，没有任何路径会再认领它——现场是
+        // tty/login/init 出现这个状态后整机静默（§12.59/§12.66）。扫描在表
+        // 锁内做，`next_runnable` 的"出队→认领"窗口也在表锁内，不会误判。
+        // 只在该线程确实不在任何队列时才补入队；任何一个核的队列读不到
+        //（try 失败）就跳过，避免重复入队。
+        static mut LOST_DIV: u32 = 0;
+        unsafe {
+            LOST_DIV = LOST_DIV.wrapping_add(1);
+        }
+        if unsafe { LOST_DIV } % 16 == 0 {
+            let mut healed: [(u32, u32); 8] = [(0, 0); 8];
+            let mut hn = 0usize;
+            if process::try_with_table(|procs| {
+                for p in procs.iter_mut() {
+                    if !p.is_alive() {
+                        continue;
+                    }
+                    for t in p.threads.iter_mut() {
+                        if t.state != ThreadState::Runnable || t.in_transit || t.owner_cpu != 0 {
+                            continue;
+                        }
+                        let mut queued = false;
+                        let mut known = true;
+                        for c in 0..crate::gdt::MAX_CPUS {
+                            match try_with_rq(c as u32, |q| {
+                                (0..RUNQ_BANDS).any(|b| {
+                                    q.buckets[b]
+                                        .iter()
+                                        .any(|it| it.pid == p.pid && it.tid == t.tid)
+                                })
+                            }) {
+                                Some(true) => {
+                                    queued = true;
+                                    break;
+                                }
+                                Some(false) => {}
+                                None => {
+                                    known = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if queued || !known {
+                            continue;
+                        }
+                        let tid = t.tid;
+                        let ep = t.priority.saturating_add(t.prio_boost);
+                        rq_enqueue(p.pid, tid, ep, t.vruntime);
+                        if hn < healed.len() {
+                            healed[hn] = (p.pid, tid);
+                            hn += 1;
+                        }
+                    }
+                }
+            })
+            .is_some()
+            {
+                for (pid, tid) in healed.iter().take(hn) {
+                    // a=pid|tid；b/c 预留（后续可放"丢了多久"/最后调度 tick）。
+                    crate::diag::emit(
+                        crate::diag::Domain::Sched,
+                        4,
+                        ((*pid as u64) << 32) | *tid as u64,
+                        0,
+                        0,
+                    );
                 }
             }
         }
@@ -1709,7 +1798,11 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 let _ = noactivate_should_drop(packed_tid(to_pid, to_tid), 1);
                 // 已被 next_runnable 认领为 Running；丢弃条目前退回 Runnable，
                 // 让该线程自己的切换/唤醒路径重新入队（如果它还活着）。
+                // **必须同时清 owner_cpu**：`next_runnable` 的认领把 owner 写成了
+                // 本核，但本核已经放弃它；留着会让"就绪态丢失自愈"（§12.66，
+                // 条件是 owner==0 且不在任何队列）接不住这条线程。
                 t.state = ThreadState::Runnable;
+                t.owner_cpu = 0;
                 static NK: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if NK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
@@ -1743,6 +1836,10 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 if !noactivate_should_drop(packed_tid(to_pid, to_tid), 2) {
                     let ep2 = t.priority.saturating_add(t.prio_boost);
                     rq_enqueue(to_pid, to_tid, ep2, t.vruntime);
+                } else {
+                    // 丢弃时同样要清 owner，交给"就绪态丢失自愈"（§12.66）
+                    // 兜底；否则 owner 还指着本核，自愈扫描不会被触发。
+                    t.owner_cpu = 0;
                 }
                 return cur_rsp;
             }
@@ -2754,10 +2851,14 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // （trap 帧互相覆盖 → iretq 弹垃圾 → #GP 0x580 / RIP=0x800a）。
             // 直接放弃本次切换，让调用方重试。
             if !matches!(t.state, ThreadState::Runnable) {
+                let _ = noactivate_should_drop(packed_tid(pid, tid), 3);
                 return false;
             }
             // 切换途中（仍压在原核栈上）：切过去就是双核共栈。
             if t.in_transit {
+                // 条目已由调用方出队，这里返回 false 就会把线程丢在
+                // "Runnable 但不在队列"——§12.66 的现场。留证：原因 4。
+                let _ = noactivate_should_drop(packed_tid(pid, tid), 4);
                 return false;
             }
             // 另一核正停在这条线程的栈上：把它送回那个核，别在本核跑。
@@ -2765,6 +2866,7 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
                 let ep = t.priority.saturating_add(t.prio_boost);
                 rq_enqueue_on(c, pid, tid, ep, t.vruntime);
                 crate::apic::send_ipi(c as u8);
+                let _ = noactivate_should_drop(packed_tid(pid, tid), 5);
                 return false;
             }
             // 双核共栈防线：状态仍是 Runnable 才走到这里，但它若已被别的核
