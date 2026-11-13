@@ -3848,6 +3848,40 @@ userland 崩溃（同类现场还有 uutils `echo` 启动时 `mov [rsi-0x10],r15
 `rsi=0x18` → 写 0x8）。这两个都是"小整数被当成指针"的写故障，与 §12.45
 的野跳同族，待下一轮跟进。
 
+### 12.76 `isolation` 剩余停摆：tty 不再排空 pty master（2026-11-13）
+
+把 `[DBG] stuck`（`block_nr`/`kind`/`in_rq`/`owner`）与 `[DBG] pty m|s`
+两组探针合起来看之后，剩最后一个停摆的落点被定死了：
+
+```
+[DBG] stuck pid|tid=0x0000000600000000      pid 6 = sh
+[DBG] stuck st|own|kind|inw=0x0000000000000102   Blocked, owner=cpu0
+[DBG] stuck sleep_left_ms=0x0
+[DBG] stuck block_nr=0x3                    ← 卡在 read()
+[DBG] in_rq=0x0
+...
+[DBG] pty m|s=0x00000026_00000000           ← master 恒定积压 0x26=38 字节
+（连续多次采样完全不变；没有 Tty 5/6/7 事件，也没有 tty exited）
+```
+
+含义很明确：
+
+1. 提示符（或命令回显）**已经写进 pty master**（m=38 就是它），
+2. tty 服务**不再读 master**，所以串口里永远看不到；
+3. sh 反过来在 `read()` 上等输入（`block_nr=3`），于是双方互等——
+   这就是"提示符再也不回"的最终形态。
+
+同时排除了两条此前的假设：sh 没有出现在 `Sched 1`（不可激活）事件里（908
+条中 pid=6 为零），也没有出现在 `stuck`（长期未调度）名单里——**sh 一直在
+被正常调度**，问题在 tty 侧的输出路径（`out_transform_and_write` →
+`write(1)` / `fb_blit`），它一旦阻塞就停止排空 master。
+
+下一步：在 tty 主循环的三处（poll 前、read master 后、write 串口前后）各加
+一个 `udrv_dbg_print` 标记，一次停摆即可判定它卡在 `poll`、`read` 还是
+`write/fb_blit`；若是 `fb_blit`，就把它改成非阻塞/有界（GPU flush 不该
+让控制台失去输出能力）。
+
+
 ### 12.71 tty/echo 在小地址上写崩：FS_BASE 的跨地址空间泄漏（2026-11-13）
 
 §12.70 修掉重放号之后，`bootprobe` 类用例仍会偶发"提示符不回"。新取证链：
