@@ -59,7 +59,57 @@ pub(super) fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> i32 {
     if total == 0 {
         return 0;
     }
-    sleep_until_deadline(crate::time::now_ns().saturating_add(total), rem_ptr)
+    // 重放安全的相对睡眠（0005 §12.81）：阻塞走「重放整条 syscall」，若每次
+    // 重放都用 `now + total` 重新计时，一次丢唤醒就会无限顺延（sh 的前台
+    // 等待每 5 ms 一次 nanosleep，实测会永久挂在轮询里）。把绝对截止点存在
+    // 线程上，重放沿用；到期后清掉并返回。
+    let pid = sched::current_pid();
+    let tid = sched::current_tid();
+    let stored = {
+        let procs = process::table_locked();
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+            .map(|t| t.nanosleep_deadline_ns)
+            .unwrap_or(0)
+    };
+    let dl = if stored != 0 {
+        stored
+    } else {
+        let d = crate::time::now_ns().saturating_add(total);
+        let mut procs = process::table_locked();
+        if let Some(t) = procs
+            .iter_mut()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        {
+            t.nanosleep_deadline_ns = d;
+        }
+        d
+    };
+    if crate::time::now_ns() >= dl {
+        let mut procs = process::table_locked();
+        if let Some(t) = procs
+            .iter_mut()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        {
+            t.nanosleep_deadline_ns = 0;
+        }
+        if rem_ptr != 0 {
+            if check_user_ptr(rem_ptr, 16).is_err() {
+                return EFAULT;
+            }
+            let zero = [0u8; 16];
+            if copy_to_user(rem_ptr, &zero).is_err() {
+                return EFAULT;
+            }
+        }
+        return 0;
+    }
+    let slice = dl.min(crate::time::now_ns().saturating_add(20_000_000));
+    sleep_until_deadline_restart(slice, true)
 }
 
 /// P6-1b: hrtimer 用户态接??— ??clock_nanosleep??/// a=clock_id(??CLOCK_MONOTONIC=1), b=flags(0 相 ??/ 1 TIMER_ABSTIME),

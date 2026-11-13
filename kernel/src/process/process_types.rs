@@ -319,6 +319,10 @@ pub struct Thread {
     /// 本次 poll 已重放次数（上限 2000）：任何重放活锁都在这里被掐断，
     /// 退化成"按当前扫描结果返回"，绝不把 tty 的 poll 拖成整机挂死。
     pub poll_replays: u16,
+    /// nanosleep 的相对超时在重放间必须保持不变（0005 §12.81）：sh 的前台
+    /// 等待每 5 ms 调一次 nanosleep，若重放重新计时，一次丢唤醒就能把 shell
+    /// 永久挂在轮询里。0 = 无在途 nanosleep。
+    pub nanosleep_deadline_ns: u64,
     /// Dynamic-loader read-side epoch; zero means quiescent.
     pub rtld_epoch: u64,
     pub exit_code: i32,
@@ -452,6 +456,7 @@ impl Thread {
             sleep_until: 0,
             poll_deadline_ns: 0,
             poll_replays: 0,
+            nanosleep_deadline_ns: 0,
             rtld_epoch: 0,
             exit_code: 0,
             fpu_state: FpuState::zero(),

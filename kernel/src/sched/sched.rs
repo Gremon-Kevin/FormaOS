@@ -1101,6 +1101,7 @@ pub fn tick() {
             LOST_DIV = LOST_DIV.wrapping_add(1);
         }
         if unsafe { LOST_DIV } % 16 == 0 {
+            let now_t = crate::time::ticks();
             let mut healed: [(u32, u32); 8] = [(0, 0); 8];
             let mut hn = 0usize;
             if process::try_with_table(|procs| {
@@ -1109,8 +1110,21 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        if t.state != ThreadState::Runnable || t.in_transit {
+                        let stale0 = now_t.saturating_sub(t.last_sched_tick) > 200;
+                        if t.state != ThreadState::Runnable {
                             continue;
+                        }
+                        if t.in_transit {
+                            // 在途标记只由"记下的那个核"在下一个调度点清。若那个
+                            // 核此后再没调度（停摆/idle-hlt），标记就永远留着，
+                            // 自愈和激活都跳过这条线程（Sched 1 reason=4）——
+                            // 现场：sh 在 nanosleep 之后 Runnable 100 s 不动。
+                            // >2 s 没跑过就不可能是"正在切换途中"，强制清掉。
+                            if !stale0 {
+                                continue;
+                            }
+                            t.in_transit = false;
+                            t.transit_cpu = 0;
                         }
                         let mut queued = false;
                         let mut known = true;
@@ -1134,7 +1148,16 @@ pub fn tick() {
                             }
                         }
                         if queued || !known {
-                            continue;
+                            // 已在某个核的队列里 —— 但如果它已经 >2 s 没被调度，
+                            // 那条队列所在的核多半已经停摆（0005 §12.81 现场：
+                            // sh `Runnable own=cpu1`，条目卡在一个不再取队列的
+                            // 核上，自愈看到"已入队"就永远跳过它）。此时强制
+                            // 迁到本核：先跨全部 CPU 出队去重，再本地入队。
+                            let stale = now_t.saturating_sub(t.last_sched_tick) > 200;
+                            if !queued || !stale || !known {
+                                continue;
+                            }
+                            crate::sched::rq_remove_all(p.pid, t.tid);
                         }
                         // 线程 Runnable 且**不在任何队列**：`owner_cpu` 只可能是
                         // 失效的认领残留（真在跑的线程是 Running）。旧实现把它
