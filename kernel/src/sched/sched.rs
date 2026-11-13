@@ -1214,7 +1214,13 @@ pub fn tick() {
         // OTHER/RR 保 ??QUANTUM 载 。band 粒度近似（  highest_band 注释） ?
         if !fifo_holds_cpu() {
             tick_stage_set(6);
-            schedule();
+            // **不要**在 IRQ 里直接换栈（0005 §12.72）：本文件的纪律是
+            // "切换只由 trap 出口的 pick_next 完成，Rust 代码只标记"。
+            // 在 timer handler 里 `schedule()` 会当场切走当前线程，TIMER_EXIT
+            // 记账丢失（现场 tmr en 比 ex 多 1），极端情况下该核再也回不到
+            // tick —— 之后所有"睡一会儿重试"的兜底全部失效（login 不打印）。
+            // 标记 NEED_RESCHED 即可，trap 出口会用同一份 trap 帧做切换。
+            set_resched(true);
         }
     }
     crate::prof::tick_end(); // 临时:tick 总耗时
