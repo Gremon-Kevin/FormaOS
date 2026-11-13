@@ -697,7 +697,7 @@ fn dbg_input_liveness(call_n: u64) {
                 if !t.is_alive() {
                     continue;
                 }
-                if now_t.saturating_sub(t.last_sched_tick) < 200 {
+                if now_t.saturating_sub(t.last_sched_tick) < 20 {
                     continue;
                 }
                 if shown >= 12 {
@@ -915,7 +915,7 @@ pub fn tick() {
     if DIAG_INPUT_LIVENESS {
         static DBG_CALLS: AtomicU64 = AtomicU64::new(0);
         let dn = DBG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if (dn % 500 == 0 && dn <= 16_000) || (dn % 1000 == 0 && dn <= 40_000) {
+        if (dn % 100 == 0 && dn <= 16_000) || (dn % 1000 == 0 && dn <= 40_000) {
             dbg_input_liveness(dn);
         }
     }
