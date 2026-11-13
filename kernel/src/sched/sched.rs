@@ -2408,7 +2408,17 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
                     }
                 }
                 let prio = t.priority.saturating_add(t.prio_boost);
-                let target_cpu = t.last_cpu as u32;
+                // 唤醒优先落在**执行唤醒的这个核**上（0005 §12.81）：此前
+                // 一律入队 `last_cpu` 再发 IPI，一旦那个核正处于停摆/丢
+                // IPI 状态，被唤醒者就永远躺在它的队列里——isolation 里
+                // "子进程被 #PF 杀死后 sh 再也不跑"就是这种形态。亲和允许
+                // 时放本核，把跨核依赖从唤醒路径上拿掉；亲和不允许才回退
+                // 到 last_cpu + IPI。
+                let target_cpu = if affinity_ok(t.affinity, me) {
+                    me
+                } else {
+                    t.last_cpu as u32
+                };
                 if t.deadline_active {
                     rq_enqueue_dl_on(target_cpu, pid, tid, prio, t.vruntime, t.deadline_ns);
                 } else {

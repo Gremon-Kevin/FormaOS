@@ -341,6 +341,8 @@ fn echo_bytes(op: libtty::EchoOp, out: &mut [u8]) -> usize {
 struct PendingInput {
     buf: [u8; 4096],
     len: usize,
+    /// 连续 flush 失败轮数（写不出去就丢弃，见 flush）。
+    stuck: u32,
 }
 
 /// 输入交付链路的五个计数（tty 内部）：
@@ -358,7 +360,7 @@ static IN_PARTIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 
 impl PendingInput {
     const fn new() -> Self {
-        Self { buf: [0u8; 4096], len: 0 }
+        Self { buf: [0u8; 4096], len: 0, stuck: 0 }
     }
     fn push(&mut self, data: &[u8]) {
         let space = self.buf.len() - self.len;
@@ -394,6 +396,18 @@ impl PendingInput {
         }
         if self.len != 0 {
             IN_PARTIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            // 有界：同一条待投递数据连续多轮写不出去（master 端被关/端口
+            // 失效）就丢弃，绝不让 `len` 永久占住缓冲——否则之后所有输入
+            // 都只堆积不投递，shell 再也收不到命令（0005 §12.81 现场：
+            // 第一条 isotest 被 #PF 杀死后，后续命令连 fork 都不再发生）。
+            self.stuck = self.stuck.saturating_add(1);
+            if self.stuck >= 50 {
+                IN_DROPS.fetch_add(self.len as u64, core::sync::atomic::Ordering::Relaxed);
+                self.len = 0;
+                self.stuck = 0;
+            }
+        } else {
+            self.stuck = 0;
         }
         self.len == 0
     }
