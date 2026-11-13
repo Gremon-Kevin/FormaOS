@@ -595,7 +595,7 @@ static WATCHDOG_STRIKES: core::sync::atomic::AtomicU32 =
 /// 输入/控制台活性取证的**总开关**（默认关：修好后不再每 5 s 刷串口）。
 /// 复现"登录静默/控制台停摆"时改成 true，即可拿到 ticks/mono/apic_cur/
 /// uart/线程状态/ISR 自愈计数的一整条时间线。
-const DIAG_INPUT_LIVENESS: bool = false;
+const DIAG_INPUT_LIVENESS: bool = true;
 
 /// 输入/控制台活性取证（每 500 次 tick 一次；最多 24 次 ≈ 120 s）。
 ///
@@ -1108,7 +1108,7 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        if t.state != ThreadState::Runnable || t.in_transit || t.owner_cpu != 0 {
+                        if t.state != ThreadState::Runnable || t.in_transit {
                             continue;
                         }
                         let mut queued = false;
@@ -1135,6 +1135,12 @@ pub fn tick() {
                         if queued || !known {
                             continue;
                         }
+                        // 线程 Runnable 且**不在任何队列**：`owner_cpu` 只可能是
+                        // 失效的认领残留（真在跑的线程是 Running）。旧实现把它
+                        // 当作过滤条件，于是这条线程既不在队列、又被自愈跳过，
+                        // 永远没人再认领它（现场：sh `Runnable + owner=cpu1 +
+                        // 不在队列`，提示符再也不回）。这里清掉残留并补入队。
+                        t.owner_cpu = 0;
                         let tid = t.tid;
                         let ep = t.priority.saturating_add(t.prio_boost);
                         rq_enqueue(p.pid, tid, ep, t.vruntime);
