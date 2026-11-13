@@ -118,6 +118,9 @@ pub fn reclaim_retired_kstacks() -> usize {
         }
     }
     for p in take.iter().take(n) {
+        // 必须先撤掉 kstack 标记：`free_frames`/分配器都把它当作"仍在使用"，
+        // 不撤标记就等于白回收（重试仍然失败）。drain 路径同样先 unmark。
+        crate::pmm::kstack_unmark(*p, KSTACK_FRAMES);
         crate::pmm::kstack_free(*p);
     }
     n
