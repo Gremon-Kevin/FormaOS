@@ -478,6 +478,20 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
         return Err(PtyError::BadIndex);
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
+    // 取证（0005 §12.82）：第二个子进程的 stdout 到不了控制台，先分清是
+    // "写进 pty 失败"（EPIPE/EBADF）还是"写进去了但没人排空"。
+    {
+        static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
+            crate::diag::emit(
+                crate::diag::Domain::Tty,
+                9,
+                idx as u64,
+                match &r { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                pid as u64,
+            );
+        }
+    }
     // 同理：tty 的 master 读端(id 也可能变)一并通配唤醒。
     ipc_port::wake_all_port_waiters();
     r
