@@ -399,9 +399,16 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         return 0;
     }
     if check_user_ptr(fds_ptr, (count * 8) as u64).is_err() {
+        // 以 EFAULT 结束、不会重放：跨重放截止点必须清（否则本线程下一次
+        // poll 会拿这个旧 deadline 立即返回 0）。
+        poll_state_set(0, 0);
         return EFAULT;
     }
-    let mut deadline = if timeout_ms > 0 {
+    // 进入本 syscall 时线程正在 Running：清掉上一轮可能残留的 poll 等待
+    // 原因（上一轮如果以 EFAULT 退出就不会走到完成分支）。真正阻塞前会
+    // 重新置 4；跨重放的截止点（poll_deadline_ns）**不能**在这里清。
+    mark_timeout_waiter(false);
+    let deadline = if timeout_ms > 0 {
     // P6: 瓒呮椂鏀逛负鍗曡皟绾崇(now_ns),ms 鐩存帴鎹㈢畻銆?
         // 跨重放保持绝对截止（见 Thread::poll_deadline_ns）。
         let (stored, _) = poll_state_get();
@@ -421,6 +428,7 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         for i in 0..count {
             
             if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
+                poll_state_set(0, 0);
                 return EFAULT;
             }
             let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
@@ -432,9 +440,14 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             }
         }
         if ready != 0 || timeout_ms == 0 || deadline.map_or(false, |d| crate::time::now_ns() >= d) {
-            // 本次 poll 结束：清掉跨重放保持的截止点与重放计数。
+            // 本次 poll 结束：清掉跨重放保持的截止点、重放计数和等待原因。
+            // kind 必须在这里清：它在整个 Blocked 窗口内为 4（见下方有界
+            // 超时分支），若留给下一次等待，端口生产者会把这个已经不在
+            // poll 里的线程当成 poll 等待者去唤醒（并把它的 sleep_until
+            // 清零、定时器撤销）。
             if timeout_ms > 0 {
                 poll_state_set(0, 0);
+                mark_timeout_waiter(false);
             }
             for i in 0..count {
                 
@@ -461,12 +474,26 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             drop(procs);
             return block_and_restart_syscall();
         }
-        // 有界超时：切片阻塞 + 整条 syscall 重放。
+        // 有界超时：切片阻塞 + 整条 syscall 重放（短超时也走这条）。
         //
-        // 为什么必须重放：sleep_until_deadline 在 syscall 内部不会切换
-        // （schedule() 只置 need_resched，切换在 trap 出口），"先算结果、
-        // 出口才睡"的实现永远看不见睡眠期间 handler 写入的数据
-        // （sigrepro：SIGCHLD handler 往 socketpair 写完，poll 仍返回 0）。
+        // 为什么必须重放：`sleep_until_deadline` 的"调用之后"那段代码在
+        // **真正切换之前**就执行完了（`schedule()` 只置 need_resched，切换在
+        // trap 出口）。所以它后面的 `mark_timeout_waiter(false)` 实际上是在
+        // **入睡前**把 kind=4 清掉：线程以「Blocked + kind=0 + 只剩定时器」
+        // 的状态挂起，端口生产者（pty master 有数据时调
+        // `wake_all_port_waiters`）再也认不出它；这次定时器条目一旦丢失，
+        // 就没有第二个唤醒源——永久停摆。现场正是 tty 停在
+        // `poll(master, stdin, 10ms)`、master 恒定积压 38 字节、sh 在 read()
+        // 上等输入（0005 §12.77）。
+        //
+        // 重放的另一个理由（§12.66 之前就有）：sleep_until_deadline 在
+        // syscall 内部不会切换，"先算结果、出口才睡"的实现永远看不见睡眠
+        // 期间 handler 写入的数据（sigrepro：SIGCHLD handler 往 socketpair
+        // 写完，poll 仍返回 0）。
+        //
+        // 走 restart 后，"调用之后"= 已被唤醒、trap 出口重新进入本 syscall，
+        // kind=4 在整个 Blocked 窗口内保持置位，端口/定时器两个唤醒源同时
+        // 有效；每次重放又会重扫一遍 fd 并重臂下一片。
         //
         // 为什么分片（每片 ≤20ms）：唤醒本身有丢唤醒窗口（信号在阻塞判定
         // 与标记 Blocked 之间到达时，唤醒方看到 Running、唤醒列表为空）。
@@ -474,37 +501,6 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
         // 用户态 handler，handler 写完重放就看见了——不依赖唤醒可靠。
         // 重放上限 2000 只是活锁兜底（5s 超时 ≈ 250 片，远低于上限）。
         if timeout_ms > 0 {
-            // 短超时（控制台 tty 的 poll(10ms) 每秒上百次）走**已验证的老路径**：
-            // 睡一次、重扫一次就返回。新机制只用于长超时（真正的"等事件"），
-            // 把重放的风险面收敛到 sigrepro/sudo-rs 这类长等场景。
-            if timeout_ms <= 50 {
-                mark_timeout_waiter(true);
-                let rc = super::sys_time::sleep_until_deadline(deadline.unwrap_or(0), 0);
-                mark_timeout_waiter(false);
-                if rc != 0 {
-                    return rc;
-                }
-                let mut ready2 = 0i32;
-                for i in 0..count {
-                    if copy_from_user(fds_ptr + (i * 8) as u64, &mut raw[i]).is_err() {
-                        return EFAULT;
-                    }
-                    let fd = i32::from_le_bytes([raw[i][0], raw[i][1], raw[i][2], raw[i][3]]);
-                    let events = u16::from_le_bytes([raw[i][4], raw[i][5]]);
-                    let revents = poll_one(fd, events);
-                    raw[i][6..8].copy_from_slice(&revents.to_le_bytes());
-                    if revents != 0 {
-                        ready2 += 1;
-                    }
-                }
-                poll_state_set(0, 0);
-                for i in 0..count {
-                    if copy_to_user(fds_ptr + (i * 8) as u64, &raw[i]).is_err() {
-                        return EFAULT;
-                    }
-                }
-                return ready2;
-            }
             let (stored, replays) = poll_state_get();
             if replays >= 2000 {
                 poll_state_set(0, 0);
@@ -515,19 +511,29 @@ pub(super) fn sys_poll(fds_ptr: u64, nfds: u32, timeout_ms: i32) -> i32 {
             poll_state_set(dl, replays + 1);
             // 入睡前复查（置状态后的第二次机会）。
             if super::sys_signal::has_pending_unignored() {
+                // 这里以 EINTR 结束、不会重放：跨重放的截止点必须清掉，
+                // 否则本线程下一次 poll 会拿一个过期 deadline 立即返回 0。
+                poll_state_set(0, 0);
                 mark_timeout_waiter(false);
                 return block_and_restart_syscall();
             }
+            // 先登记等待原因，再由 sleep_* 在同一临界区里切到 Blocked，
+            // 保证「Blocked 期间 kind 一直是 4」（顺序不能反）。
             mark_timeout_waiter(true);
             let now = crate::time::now_ns();
-            // 长超时切成 20ms 片：即使丢唤醒，下一片也会回到 trap 出口把
-            // 挂起信号投递给 handler。短超时（tty 的 10ms）本身就是一片，
-            // 首轮装好定时器后重放不再动定时器堆。
+            // 长超时切成 20ms 片；短超时（tty 的 10ms）本身就是一片。
             let slice = dl.min(now.saturating_add(20_000_000));
-            let need_arm = replays == 0 || slice < dl;
-            let block_dl = if need_arm { slice } else { dl };
-            let rc = super::sys_time::sleep_until_deadline_restart(block_dl, need_arm);
-            mark_timeout_waiter(false);
+            // 每次入睡都重臂：上一片无论被定时器消费还是被端口唤醒撤销，
+            // 旧条目都已不在堆里，不重臂就等于这次等待没有超时。
+            // 一次重放对应一次真实唤醒（不是自旋），重臂频率与进程自己
+            // 调 poll 的频率同阶，不会形成堆抖动。
+            let rc = super::sys_time::sleep_until_deadline_restart(slice, true);
+            // 正常路径返回 syscall 号（线程已 Blocked，trap 出口切走并重放），
+            // kind=4 必须留到唤醒。只有"根本没睡下去"（EINTR/ESRCH）才清。
+            if rc == EINTR || rc == ESRCH {
+                mark_timeout_waiter(false);
+                poll_state_set(0, 0);
+            }
             return rc;
         }
         unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
