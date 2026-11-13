@@ -27,7 +27,21 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     // 的 read_at 均自带目录检查。service 后端本就跳过(见下)。
     // 预留本笔读的区间：并发读同一 fd 的两个线程拿到互不重叠的偏移，
     // 短读再把没用到的部分归还（POSIX 的文件位置语义）。
-    let off = fd::reserve(fdno, buf.len() as u64)?;
+    //
+    // **服务后端不能 reserve**（0005 §12.78）：一次 service RPC 等待会让
+    // 整条 read syscall 重放（svc_wait → block_and_restart），重放会再次
+    // `reserve`（fetch_add），fd 位置被重复推进。数据本身来自第一笔请求
+    // （正确），但下一次读的起点已经跳过一段：`/proc/meminfo` 首读 32 B
+    // 探针后直接落到 EOF，"MemFree:" 只剩半行 → `parse::<u32>` 失败 →
+    // 进程读到 0（forktest B 的 `108240 -> 0`，20 次重试都一样）。
+    // 改成"先取快照，成功后按实际读到字节数 set"：重放 N 次都从同一
+    // off 出发，最终结果幂等。
+    let service = snap.backend.is_service();
+    let off = if service {
+        fd::offset(fdno)?
+    } else {
+        fd::reserve(fdno, buf.len() as u64)?
+    };
     let n = if snap.node_id != 0 {
         match snap.backend.read_at_node_id(snap.node_id, off, buf) {
             Ok(n) => n,
@@ -75,7 +89,10 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
             }
         }
     }
-    if (n as u64) < buf.len() as u64 {
+    if service {
+        // 幂等：每次重放都以同一个 off 重新提交，成功后一次性 set。
+        let _ = fd::set_offset(fdno, off + n as u64);
+    } else if (n as u64) < buf.len() as u64 {
         let _ = fd::unreserve(fdno, buf.len() as u64 - n as u64);
     }
     Ok(n)
@@ -94,7 +111,16 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     // O_APPEND 的目标由后端按 EOF 决定，不能预占偏移——走 append 分支时
     // 不预留，成功后再把偏移推进到末尾。
     let append = snap.flags & O_APPEND != 0;
-    let off = if append { snap.offset } else { fd::reserve(fdno, buf.len() as u64)? };
+    // 服务后端同 read：写 RPC 也会重放整条 syscall，reserve() 会重复推进
+    // fd 位置。改成"取快照 → 成功后 set"，重放幂等（0005 §12.78）。
+    let service = snap.backend.is_service() && !append;
+    let off = if append {
+        snap.offset
+    } else if service {
+        fd::offset(fdno)?
+    } else {
+        fd::reserve(fdno, buf.len() as u64)?
+    };
     // 写后缓冲：RedoxFS 普通文件的连续写先聚合，攒满 64 KiB 才下一次事务
     // （见 vfs_wbuf）。排除项：
     //   O_APPEND —— 追加要读文件大小，缓冲会让 size 滞后；
@@ -115,7 +141,7 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
             // 缓冲分配失败（内存紧张）：退回直接写，语义不变。
             Err(Errno::ENOSPC) => {}
             Err(e) => {
-                if !append {
+                if !append && !service {
                     let _ = fd::unreserve(fdno, buf.len() as u64);
                 }
                 return Err(e);
@@ -144,7 +170,9 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     } else {
         match snap.backend.write_at_tracked(name, off, buf) {
             Ok((n, node)) => {
-                if (n as u64) < buf.len() as u64 {
+                if service {
+                    let _ = fd::set_offset(fdno, off + n as u64);
+                } else if (n as u64) < buf.len() as u64 {
                     let _ = fd::unreserve(fdno, buf.len() as u64 - n as u64);
                 }
                 node

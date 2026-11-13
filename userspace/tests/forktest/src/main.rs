@@ -28,6 +28,12 @@ fn mem_free_kb() -> u32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // 诊断：连续 20 次都拿不到非零 MemFree。区分两种形态——
+    // 文件读回 0 字节（服务/kstat 失败）vs 数值大到 u32 解析失败（记账下溢）。
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(s) => println!("[forktest] meminfo still unusable: len={} text={:?}", s.len(), s),
+        Err(e) => println!("[forktest] meminfo read failed: {}", e),
+    }
     0
 }
 

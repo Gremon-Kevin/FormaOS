@@ -99,7 +99,25 @@ fn mark_used(state: &mut PmmState, frame: usize) {
     let (word, bit) = (offset / 32, offset % 32);
     if unsafe { *bitmap_word(region, word) } & (1u32 << bit) == 0 {
         unsafe { *bitmap_word(region, word) |= 1u32 << bit };
-        state.stats.1 -= 1;
+        if state.stats.1 == 0 {
+            // 记账下溢点（0005 §12.78）：位图还有空闲帧，但 `stats.1` 已经
+            // 是 0。减一之后会回绕成 usize::MAX，`/proc/meminfo` 的 MemFree
+            // 变成一个 u32 解析不了的巨值（forktest B 的 `108240 -> 0`）。
+            // 采样前 8 次，把第一次的帧/区域号留住。
+            static UNDERFLOW: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            let n = UNDERFLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::diag::emit(
+                    crate::diag::Domain::Mm,
+                    9,
+                    frame as u64,
+                    region.first_frame as u64,
+                    region.frame_count as u64,
+                );
+            }
+        }
+        state.stats.1 = state.stats.1.saturating_sub(1);
     }
 }
 
@@ -914,6 +932,19 @@ pub fn init(info: &BootInfo) {
         }
     }
     reserve_bootstrap_ranges(&mut state, info);
+    // 记账自检（0005 §12.78）：`stats.1` 必须等于位图里 0 位的个数。启动时
+    // 就已经不等 = 某个 reserve 落在了尚未 install 的区域（mark_used 早退）
+    // 或区域重叠，后续任一 alloc 都会把计数推向回绕。
+    {
+        let s = free_run_stats_locked(&state);
+        crate::diag::emit(
+            crate::diag::Domain::Mm,
+            10,
+            s.free_frames as u64,
+            s.scanned_free as u64,
+            s.largest_run as u64,
+        );
+    }
     // 取证：区域划分（first_frame/frame_count）。alloc_contig 按 region
     // 逐个扫描，如果存在重叠/断裂的区域，同一帧就可能在两个位图里。
     for (i, r) in state.regions.iter().enumerate() {

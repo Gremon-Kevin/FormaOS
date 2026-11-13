@@ -531,9 +531,27 @@ pub(super) fn reserve(fdno: usize, len: u64) -> Result<u64, Errno> {
 }
 
 /// 归还预留但没用掉的长度（短读/短写/失败）。
+///
+/// **不得下溢**（0005 §12.78）：偏移在 I/O 途中被别的路径（close/reopen、
+/// pread 的 lseek 恢复）改小时，`fetch_sub` 会把 u64 回绕成 2^64-len，
+/// 后续读到 `off=0xffff...ffe0` → 服务端按 `off >= len` 直接 EOF，进程
+/// 从此读不到该文件（forktest B 的 `/proc/meminfo` 复读 0 字节）。
+/// 用 fetch_update 做饱和减法，同时保留"偏移被动过"的取证。
 pub(super) fn unreserve(fdno: usize, len: u64) -> Result<(), Errno> {
     let e = get(fdno)?;
-    e.offset.fetch_sub(len, Ordering::AcqRel);
+    let mut before = 0u64;
+    e.offset
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            before = cur;
+            Some(cur.saturating_sub(len))
+        })
+        .ok();
+    if before < len {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            crate::diag::emit(crate::diag::Domain::Vfs, 14, fdno as u64, before, len);
+        }
+    }
     Ok(())
 }
 
