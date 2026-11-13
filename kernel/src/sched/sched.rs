@@ -1141,6 +1141,14 @@ pub fn tick() {
                         // 当作过滤条件，于是这条线程既不在队列、又被自愈跳过，
                         // 永远没人再认领它（现场：sh `Runnable + owner=cpu1 +
                         // 不在队列`，提示符再也不回）。这里清掉残留并补入队。
+                        //
+                        // 例外：还没有内核栈的线程是**正在构造**（见
+                        // process::spawn，0005 §12.78）。把它入队只会在
+                        // activate 时被丢弃（没有帧不可恢复），然后自愈再入队
+                        // —— 就是 boot 卡死时每秒几十条 Sched 1 的来源。
+                        if t.kernel_stack_top == 0 {
+                            continue;
+                        }
                         t.owner_cpu = 0;
                         let tid = t.tid;
                         let ep = t.priority.saturating_add(t.prio_boost);

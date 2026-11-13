@@ -275,7 +275,16 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         p.threads.push(Thread::empty());
         p.threads[0].tid = 0;
         p.threads[0].kind = ThreadKind::User;
-        p.threads[0].state = ThreadState::Runnable;
+        // **构造中：不要 Runnable**（0005 §12.78）。此刻线程还没有内核栈
+        // 和 trap 帧（caller 在 spawn 返回后才装：fork 在 1495-1506，
+        // init 在 enter_user）。置 Runnable 会让两条路径把它当就绪线程：
+        //   * 就绪态丢失自愈（Runnable + 不在队列）每 160 ms 入队一次；
+        //   * pick_next 认领后 activate_and_restore 发现 kernel_stack_top==0，
+        //     丢弃条目（Sched 1 reason=1）→ 自愈再入队 → 永久空转，串口被
+        //     [EV] 刷满、boot 卡死（现场：pid 3 的 a/b 都是 0）。
+        // 用 Blocked（kind=0）表示"还没准备好"：端口唤醒只认 kind 2/3/4，
+        // 不会误醒；caller 装好帧后再置 Runnable/Running 并入队。
+        p.threads[0].state = ThreadState::Blocked;
         p.env_seed_defaults();
         Ok((pid, slot))
     })?;
