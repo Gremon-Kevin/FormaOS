@@ -403,6 +403,20 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
     //     sysmgr 重启，测试表现为提示符永不出现）；
     //   * 返回 0 → syscall 0；返回 pid/长度 → 又跑一次不相干的 syscall。
     // `set_replay_nr` 原本就为此存在，但一直没有调用点（0005 §12.70）。
+    // 记录阻塞 syscall 号（stuck dump 用；§12.74）。
+    {
+        let pid = sched::current_pid();
+        let tid = sched::current_tid();
+        let _ = crate::process::try_with_table(|procs| {
+            if let Some(t) = procs
+                .iter_mut()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+            {
+                t.block_nr = nr as u64;
+            }
+        });
+    }
     // **不登记重放号**（§12.70/§12.71 的实测结论）：`REPLAY_NR` 是 per-CPU
     // 的，而 service_fs 的 RPC 会在同一个 trap 里嵌套 `dispatch()`，内层
     // 一旦设置/清零就会覆盖外层（用户态随后重放成**另一个** syscall）。

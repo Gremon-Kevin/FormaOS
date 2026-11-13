@@ -215,6 +215,16 @@ fn main() {
     }
     let _ = close(sfd as u32);
 
+    // fd 接管自检（0005 §12.75）：**必须**确认 0/1/2 已经是 console pty
+    // slave。历史现场：某次 dup2 没生效，sh 的 fd0 变成内核 `Stdin`，
+    // 于是它与 tty 抢 uartchan、pty 里的命令永远读不到——表现正是
+    // "提示符打出后再也不响应、stuck dump 里 `block_nr=3 (read)`
+    // `kind=0 inw=0` 永不返回"。这里显式报出来，别再静默退化。
+    if unsafe { libc::isatty(0) } == 0 {
+        println!("login: fd0 is not a tty after dup2 (session would be deaf)");
+        exit(1);
+    }
+
     print!("FormaOS login: ");
     let _ = std::io::stdout().flush();
     // 启动段结束:降回普通调度类,进入交互阻塞读取。

@@ -724,6 +724,7 @@ fn dbg_input_liveness(call_n: u64) {
                 );
                 crate::idt::serial_hex_line("[DBG] stuck futex=", t.futex_addr);
                 crate::idt::serial_hex_line("[DBG] stuck wait_id=", t.ipc_wait_id as u64);
+                crate::idt::serial_hex_line("[DBG] stuck block_nr=", t.block_nr);
                 // 名字前 8 字节：pid≥7 的线程（测试程序、新服务）不在上面的
                 // 名字过滤里，只靠 pid 认不出是谁。
                 let mut nm = 0u64;

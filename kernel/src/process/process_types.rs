@@ -326,6 +326,9 @@ pub struct Thread {
     pub fpu_valid: bool,
     pub ipc_wait_kind: u8,
     pub ipc_wait_id: u32,
+    /// 阻塞时的 syscall 号（0 = 未知）。`block_and_restart_syscall` 记录，
+    /// 供 stuck dump 指认"是哪个 syscall 把线程挂住的"（0005 §12.74）。
+    pub block_nr: u64,
     /// 阻塞时刻（time::ticks()），用于 IPC 唤醒时计算等待时长，
     /// 给短等待线程临时优先级提升（prio_boost）。0 = 未在 IPC 等待。
     pub ipc_block_tick: u64,
@@ -447,6 +450,7 @@ impl Thread {
             fpu_valid: false,
             ipc_wait_kind: 0,
             ipc_wait_id: 0,
+            block_nr: 0,
             ipc_block_tick: 0,
             priority: 128,
             sched_class: 0,
