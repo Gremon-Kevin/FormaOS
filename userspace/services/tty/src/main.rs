@@ -188,16 +188,48 @@ fn map_signal_char(c: u8) -> Option<u32> {
 /// 目的：控制台整块卡死时，串口里直接留下"卡在哪个 syscall"的字样。
 /// 这个 bug 已经反复证明"外部采样（vCPU 寄存器/周期性 dump）会把现象
 /// 藏起来或给出误导性结果"，只有被测进程自己报才可靠。
+/// tty 侧诊断输出（0005 §12.77）：**主走 fd1**（内核 print 镜像串口）。
+///
+/// 不能用 `SYS_UDRV_DBG_PRINT` 作为唯一通道：它 root-only，而 tty 启动后
+/// 已 drop privilege → EPERM 静默丢，前面几轮 `[tty] enter phase=` 一条
+/// 都没出现就是这个原因。udrv 仍带上作为兜底（有权限时更可靠）。
+fn diag(msg: &[u8]) {
+    let _ = unsafe { libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len()) };
+    unsafe { libsystem::api::udrv_dbg_print(msg.as_ptr(), msg.len() as u32) };
+}
+
 macro_rules! staged {
     ($id:expr, $body:expr) => {{
+        // 一旦某个阶段变慢（>300 ms），后续每轮**进入阶段前**就打一行
+        // （0005 §12.77）：旧实现只在阶段**返回后**才报 `STALL phase=`，
+        // 而"永久卡死"的那一次永远不返回 → 串口里什么都没有。
+        // 现在最后一条 `enter phase=N` 就指认卡在哪一步。
+        //
+        // 节流 250 ms：tty 主循环 ~100 Hz，无条件打会刷屏；节流后停摆时
+        // 最后一条就是卡点，正常运行时最多 4 行/秒、且只在慢于 300 ms 之后。
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static SLOW: AtomicU64 = AtomicU64::new(0);
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let now = now_ms();
+            let due = now.saturating_sub(LAST.load(Ordering::Relaxed)) >= 250;
+            if SLOW.load(Ordering::Relaxed) != 0 || due {
+                LAST.store(now, Ordering::Relaxed);
+                let msg = format!("[tty] enter phase={}\n", $id);
+                diag(msg.as_bytes());
+            }
+        }
         let __t0 = now_ms();
         let __r = $body;
         let __dt = now_ms().saturating_sub(__t0);
+        {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static SLOW: AtomicU64 = AtomicU64::new(0);
+            SLOW.store(if __dt > 300 { 1 } else { 0 }, Ordering::Relaxed);
+        }
         if __dt > 1500 {
             let msg = format!("[tty] STALL phase={} ms={}\n", $id, __dt);
-            let _ = unsafe {
-                libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len())
-            };
+            diag(msg.as_bytes());
         }
         __r
     }};
