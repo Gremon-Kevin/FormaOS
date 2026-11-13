@@ -629,6 +629,12 @@ fn dbg_input_liveness(call_n: u64) {
                 "[DBG] tmr en|ex=",
                 ((c as u64) << 48) | ((en & 0xffff) << 24) | ((ex & 0xffff) << 8),
             );
+            // 该核 tick() 停在哪个阶段（0=不在 tick）。en>ex 且 stage!=0 就是
+            // "进了 tick 没出来"，stage 直接指认卡点（§12.72）。
+            crate::idt::serial_hex_line(
+                "[DBG] tick_stage=",
+                ((c as u64) << 32) | TICK_STAGE[c].load(Ordering::Relaxed),
+            );
         }
     }
     let _ = process::try_with_table(|procs| {
@@ -906,7 +912,24 @@ fn idle_mark(v: u64) {
     }
 }
 
+/// tick() 分段阶段号（0005 §12.72）：`0` = 不在 tick；1..=6 见调用点。
+/// 只用于诊断（一次原子写，可忽略开销）。
+static TICK_STAGE: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+#[inline]
+fn tick_stage_set(stage: u64) {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < crate::gdt::MAX_CPUS {
+        TICK_STAGE[c].store(stage, Ordering::Relaxed);
+    }
+}
+
 pub fn tick() {
+    // 分段阶段号（0005 §12.72）：某核"进了 timer handler 再没出来"时，
+    // 由别的核/自愈路径把阶段号打出来，指认是 tick() 里哪一段吞了出口。
+    // 0=不在 tick，1..=9 见 tick_stage_set 的调用点。
+    tick_stage_set(1);
     time::tick(); // advance wall clock
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -923,6 +946,7 @@ pub fn tick() {
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
     crate::prof::tick(); // 临时:syscall/PF top 榜
+    tick_stage_set(2);
     crate::prof::tick_begin(); // 临时:tick 分段计时
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
     // 里撞上表锁被占用的唤醒都寄存在这里,tick 开头 try 冲掉。
@@ -931,12 +955,14 @@ pub fn tick() {
     // virtio-net:net0-tx 出站帧排空 + MSI 兜底 + demux 记录转交。
     // 两者均已迁出内核镜像,经 kmod exports 空判调用。
     crate::kmod::driver_tick();
+    tick_stage_set(3);
     crate::prof::tick_mark(0); // 临时:driver_tick 段
     let now = time::ticks();
     // SSM watchdog 数据源：当前运行线程的 CPU runtime 统计。
     //  ж      ģ      percpu pid/tid         ·  timer    ѹ   ͬһ  ??
     tick_current_thread_bookkeeping(now);
     watchdog_tick(now);
+    tick_stage_set(4);
     // 兜底重调度：BSP 用 PIT 驱动，若某次跨核唤醒 IPI 未达/被吞，队列
     // 中已就绪线程也必须每 tick 可见（hlt 空闲核靠 pick_next 切入）。
     // S1: SCHED_FIFO hold: do not yield on tick unless a higher band is ready.
@@ -1175,6 +1201,7 @@ pub fn tick() {
         periodic_balance();
     }
     crate::prof::tick_mark(1); // 临时:定时器堆+全表扫描段
+    tick_stage_set(5);
     // P6 tickless：BSP 的 LAPIC one-shot 到期后在此重装（有就绪线程走 slice；
     // 空闲→10ms,保输入 drain 延迟)。PIT 已停用（8259 屏蔽、IRQ0 不路由
     // IOAPIC），若不重装 BSP 只响一次，此后时间片/睡眠唤醒全部失效。
@@ -1186,10 +1213,12 @@ pub fn tick() {
         // S1: SCHED_FIFO 线程时间片到期也不 位——除非有更 ??band 就绪 ?
         // OTHER/RR 保 ??QUANTUM 载 。band 粒度近似（  highest_band 注释） ?
         if !fifo_holds_cpu() {
+            tick_stage_set(6);
             schedule();
         }
     }
     crate::prof::tick_end(); // 临时:tick 总耗时
+    tick_stage_set(0);
 }
 
 // -----------------------------------------------------------------------
