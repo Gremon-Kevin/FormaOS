@@ -2964,6 +2964,21 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
                 // 同 pick_next：没有保存帧就不可能恢复（§12.60）。条目已由
                 // 调用方出队，这里只留证据，不再重排。
+                {
+                    static ND: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if ND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                        crate::diag::emit(
+                            crate::diag::Domain::Sched,
+                            20,
+                            t.kstack_rsp,
+                            t.kernel_stack_top,
+                            (t.state as u8 as u64)
+                                | ((t.owner_cpu as u64) << 8)
+                                | ((t.in_transit as u64) << 16),
+                        );
+                    }
+                }
                 let _ = noactivate_should_drop(packed_tid(pid, tid), 1);
                 return false;
             }
