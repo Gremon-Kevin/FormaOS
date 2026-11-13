@@ -2041,6 +2041,11 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
 
     if let Some((child_pid, exit_code)) = zombie {
         let _ = process::reap(child_pid);
+        // 拿到真实结果：撤销"用户态重放"意图（§12.70/§12.71）。等待期间
+        // `block_and_restart_syscall` 已把 RIP 回退过；若不清，用户态会拿
+        // pid 当 syscall 号再执行一次 `syscall`（现场：isotest 被 #PF 杀掉
+        // 后 shell 永远不回提示符）。
+        crate::syscall::cancel_syscall_replay();
         if stat_ptr != 0 {
             let status = ((exit_code as u32) & 0xff) << 8;
             
@@ -2064,9 +2069,11 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     }
 
     if !found_child {
+        crate::syscall::cancel_syscall_replay();
         return ECHILD;
     }
     if wnohang {
+        crate::syscall::cancel_syscall_replay();
         return 0;
     }
     // parked=true 表示已在锁内置好 Blocked；即使它被 exit() 抢先唤醒
