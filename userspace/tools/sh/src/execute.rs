@@ -196,9 +196,17 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
         let _ = unsafe { libc::tcsetpgrp(0, pid) };
         let saved_tio = utils::termios_cook_for_child();
         let mut status = 0i32;
+        // 有界等待（与 run_pipeline 同一纪律，0005 §12.71）：阻塞式 waitpid
+        // 在"子进程被 #PF 杀掉、父进程唤醒丢失"时会把会话永久挂死（isotest
+        // 现场：`[sh] fg: wait` 有、`child reaped` 永远没有）。改成
+        // WNOHANG|WUNTRACED 轮询，正常命令几乎没有额外开销，异常时一定回到
+        // 提示符；600 s 上限只用于兜野进程（到点 SIGKILL 并报点）。
+        const FG_POLL_MS: u64 = 5;
+        const FG_LIMIT_MS: u64 = 600_000;
+        let fg_start = libsystem::util::now_ms();
         loop {
             let mut st = 0i32;
-            let r = unsafe { libc::waitpid(pid, &mut st, 2) };
+            let r = unsafe { libc::waitpid(pid, &mut st, 3 /* WNOHANG|WUNTRACED */) };
             if r == pid as i32 {
                 if (st & 0xff) == 0x7f {
                     // ^Z：作业停止 → 登记 + 报告
@@ -217,7 +225,17 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
                 status = exit_code(st);
                 break;
             }
-            break;
+            if r < 0 {
+                break; // ECHILD：已经没有这个子进程
+            }
+            if libsystem::util::now_ms().saturating_sub(fg_start) > FG_LIMIT_MS {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                io::puts(b"\nsh: foreground child did not exit; killed\n");
+                status = 124;
+                break;
+            }
+            let ts = libc::timespec { tv_sec: 0, tv_nsec: (FG_POLL_MS * 1_000_000) as i64 };
+            let _ = unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
         }
         {
             let m = b"[sh] fg: child reaped\n";
