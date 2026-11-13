@@ -582,7 +582,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
     } else {
         (alloc::vec::Vec::new(), fs_base)
     };
-    let kstack_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
+    let kstack_phys = match pmm::kstack_alloc() {
         Some(stack) => stack,
         None => return ENOMEM,
     };
@@ -622,7 +622,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
         Some(process) => process,
         None => {
             pmm::kstack_unmark(kstack_phys, process::KSTACK_FRAMES);
-            pmm::free_frames(kstack_phys, process::KSTACK_FRAMES);
+            pmm::kstack_free(kstack_phys);
             return ESRCH;
         }
     };
@@ -634,7 +634,7 @@ pub(super) fn sys_clone(entry: u64, user_stack: u64, fs_base: u64) -> i32 {
         Some(slot) => slot,
         None => {
             if proc.threads.try_reserve(1).is_err() {
-                pmm::free_frames(kstack_phys, process::KSTACK_FRAMES);
+                pmm::kstack_free(kstack_phys);
                 return ENOMEM;
             }
             proc.threads.push(process::Thread::empty());
@@ -1387,17 +1387,24 @@ pub(super) fn sys_fork() -> i32 {
             .filter(|p| p.is_alive() && p.creds.ruid == creds.ruid)
             .count();
         if count as u64 >= nproc {
+            crate::diag::emit(crate::diag::Domain::Sched, 22, 1, parent_pid as u64, count as u64);
             return EAGAIN;
         }
     }
 
     let child_pid = match process::spawn(name_str, parent_pid) {
         Ok(p) => p,
-        Err(_) => return ENOMEM,
+        Err(_) => {
+            crate::diag::emit(crate::diag::Domain::Sched, 22, 2, parent_pid as u64, 0);
+            return ENOMEM;
+        }
     };
     let child_slot = match proc_slot_for_pid(child_pid) {
         Some(s) => s,
-        None => return ENOMEM,
+        None => {
+            crate::diag::emit(crate::diag::Domain::Sched, 22, 3, parent_pid as u64, child_pid as u64);
+            return ENOMEM;
+        }
     };
     let mut child_vruntime = 0u64;
     {
@@ -1444,6 +1451,7 @@ pub(super) fn sys_fork() -> i32 {
         let child_pd = match vmm::with_user_page_tables(|| vmm::clone_user_pd(&parent_pd)) {
             Some(pd) => pd,
             None => {
+                crate::diag::emit(crate::diag::Domain::Sched, 22, 4, parent_pid as u64, child_pid as u64);
                 let _ = process::discard(child_pid);
                 return ENOMEM;
             }
@@ -1454,9 +1462,10 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].vmas = procs[parent_slot].vmas.clone();
     }
 
-    let kstk_phys = match pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES)) {
+    let kstk_phys = match pmm::kstack_alloc() {
         Some(p) => p,
         None => {
+            crate::diag::emit(crate::diag::Domain::Sched, 22, 5, parent_pid as u64, child_pid as u64);
             let _ = process::discard(child_pid);
             return ENOMEM;
         }

@@ -714,6 +714,38 @@ pub fn frame_in_use(phys: u64) -> bool {
 pub fn total_kb() -> usize {    let state = PMM.lock();
     state.stats.0 * PAGE_SIZE / 1024
 }
+
+// -----------------------------------------------------------------------
+// 内核栈分配（0005 §12.79）
+//
+// 现场：`sigrepro` 跑到第 6 轮 fork 失败，`Mm 2` 显示请求 256 帧（1 MiB）
+// 时**空闲 25661 帧（≈100 MiB）但最大连续段只有 165 帧**——碎片化，不是
+// 内存耗尽（§12.57）。内核栈是唯一硬要求大块连续的分配，于是它成为第一个
+// 被碎片打死的调用者，表现为"fork 随机返回 ENOMEM"。
+//
+// 处理方式（不缓存、不隐藏内存）：
+//   * 先正常 `alloc_kind(Contig)`；
+//   * 失败时把退休队列里**没有任何核停在上面**的栈提前收回 PMM（这些栈
+//     本来就是 512 KiB 连续块，回到 PMM 立刻就能满足下一次请求），重试；
+//   * 仍失败才返回 None（真正耗尽）。
+// 不在空闲时保留池：forktest B 断言"fork/exit 后帧归还"，长期占用会把它
+// 误判成泄漏（实测保留 12 条 = 5.5 MiB）。
+/// 取一条内核栈。见上方注释：碎片化时提前回收退休栈再试。
+pub fn kstack_alloc() -> Option<PhysAddr> {
+    if let Some(p) = alloc_kind(FrameKind::Contig(crate::process::KSTACK_FRAMES)) {
+        return Some(p);
+    }
+    if crate::process::reclaim_retired_kstacks() != 0 {
+        return alloc_kind(FrameKind::Contig(crate::process::KSTACK_FRAMES));
+    }
+    None
+}
+
+/// 退休一条内核栈：直接还给 PMM（复用由 `kstack_alloc` 的失败回退保证）。
+pub fn kstack_free(phys: PhysAddr) {
+    free_frames(phys, crate::process::KSTACK_FRAMES);
+}
+
 pub fn free_kb() -> usize {
     let state = PMM.lock();
     state.stats.1 * PAGE_SIZE / 1024

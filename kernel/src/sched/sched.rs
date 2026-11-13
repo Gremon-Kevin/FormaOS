@@ -1331,6 +1331,11 @@ pub(crate) fn check_procs_held(site: u64) {
 pub static CUR_KSTACK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
+/// 是否还有核把这个物理地址当"当前内核栈"（含停在该栈上 hlt 的核）。
+pub fn kstack_in_use_anywhere(phys: u64) -> bool {
+    (0..crate::gdt::MAX_CPUS).any(|c| CUR_KSTACK[c].load(Ordering::Relaxed) == phys)
+}
+
 pub fn schedule() {
     check_procs_held(1);
     crate::prof::sched_enter(); // 临时:调度次数

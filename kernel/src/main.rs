@@ -449,7 +449,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                 let random_addr = init_sp;
                 vmm::write_user(&loaded.pd, random_addr, &random);
 
-                let kern_stack_phys = pmm::alloc_kind(pmm::FrameKind::Contig(process::KSTACK_FRAMES))
+                let kern_stack_phys = pmm::kstack_alloc()
                     .expect("no memory for init kernel stack");
                 // **必须打标**（0005 §12.49，野跳根因）：
                 // fork/clone/sys_proc/smp 的内核栈都走 `kstack_mark`，**只有

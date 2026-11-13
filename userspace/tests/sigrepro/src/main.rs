@@ -42,6 +42,11 @@ fn main() {
     let mut ok = 0usize;
     for round in 0..50u32 {
         let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            println!("sigrepro: round {} fork failed errno={} sent={} FAIL", round, errno, SENT.load(Ordering::Relaxed));
+            return;
+        }
         if pid == 0 {
             unsafe { libc::_exit(0) };
         }

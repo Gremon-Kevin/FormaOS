@@ -88,10 +88,39 @@ pub fn retire_kstack(phys: u64) {
             drop(g);
             if phys != current_kstack_phys() {
                 crate::pmm::kstack_unmark(phys, KSTACK_FRAMES);
-                crate::pmm::free_frames(phys, KSTACK_FRAMES);
+                crate::pmm::kstack_free(phys);
             }
         }
     }
+}
+
+/// 碎片化兜底：把退休队列里**没有核停在上面**的栈提前收回内核栈池。
+///
+/// `CUR_KSTACK` 只在激活线程时更新、切走后仍保留旧值（§12.33.7 的误报来源），
+/// 所以"不在任何 CUR_KSTACK 里"等价于"没有任何核的当前栈是它"——包括
+/// 停在它栈上 hlt 的核（停驻时 CUR_KSTACK 仍指向它）。返回收回了多少条。
+pub fn reclaim_retired_kstacks() -> usize {
+    let mut take = [0u64; 32];
+    let mut n = 0usize;
+    {
+        let mut g = KSTACK_GRAVE.lock();
+        let mut i = 0;
+        while i < g.n && n < take.len() {
+            let phys = g.ent[i].0;
+            if crate::sched::kstack_in_use_anywhere(phys) {
+                i += 1;
+                continue;
+            }
+            take[n] = phys;
+            n += 1;
+            g.n -= 1;
+            g.ent[i] = g.ent[g.n];
+        }
+    }
+    for p in take.iter().take(n) {
+        crate::pmm::kstack_free(*p);
+    }
+    n
 }
 
 /// 在调度点调用：释放已过 2 s 宽限期的内核栈。
@@ -130,7 +159,7 @@ pub fn drain_kstack_graveyard() {
             continue; // 已被释放/从未是栈：绝不再归还（双 free 会踩活栈）
         }
         crate::pmm::kstack_unmark(*p, KSTACK_FRAMES);
-        crate::pmm::free_frames(*p, KSTACK_FRAMES);
+        crate::pmm::kstack_free(*p);
     }
 }
 

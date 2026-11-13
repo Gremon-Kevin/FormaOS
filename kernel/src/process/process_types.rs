@@ -84,7 +84,12 @@ pub const ENV_BYTES: usize = 4096;
 // 窗口缓存，实测栈用量已 ≥113 KiB，128 KiB 只剩 ~15 KiB 余量，一次深
 // 调用就溢出到相邻物理帧（另一线程的内核栈）。
 // 现在按注释本意落到 512 KiB（128 帧），并把守卫检查接到 trap 入口。
-pub const KSTACK_FRAMES: usize = 256;
+// 2026-11-13（0005 §12.79）：52 轮 fork 的栈需求不能靠 1 MiB 连续段。
+// `sigrepro` 第 6 轮 fork 失败时 `Mm 2` 现场是「空闲 100 MiB、最大连续段
+// 仅 165 帧（660 KiB）」——碎片化把 256 帧（1 MiB）的请求打死了。
+// 实测内核栈用量 113 KiB（见上），512 KiB 仍有 4.5× 余量；降到 128 帧后
+// 单条栈落在最大连续段以内，配合 pmm::kstack_alloc 的退休池复用即可。
+pub const KSTACK_FRAMES: usize = 128;
 
 #[derive(Clone, Copy)]
 pub struct TlsModule {
