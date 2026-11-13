@@ -1,5 +1,5 @@
 // boot/test/cases/forktest.js — COW fork 验收：独立性 + exec 不泄漏 + 反复 fork 回收帧
-const { Vm, vgaHas, vgaNotHas, noCrash, sleep } = require('../testlib');
+const { Vm, serialHas, noCrash, sleep } = require('../testlib');
 
 module.exports = {
   name: 'forktest',
@@ -13,15 +13,20 @@ module.exports = {
     // C 段 30 次 fork（每次复制 shell 的 COW 页表，TCG 下秒级）——
     // 终态等待给足 300s，避免固定窗口误判。
     for (let i = 0; i < 600 && !vm.serial().includes('forktest done'); i++) await sleep(500);
-    const g = await vm.vga();
+    // 断言用**串口**（权威文本源，保留整段历史）。VGA 只有 33 行，等
+    // "forktest done" 时 A/B 两行早已滚出屏幕——旧实现因此稳定误判
+    // `VGA missing "A PASS"`，而串口里 A/B/C 全都在（实测 2026-11-13）。
+    const s = vm.serial();
     noCrash(vm);
-    vgaHas(g, 'A PASS');            // 父子 COW 独立
-    vgaHas(g, 'B PASS');            // exec 无泄漏
-    vgaHas(g, 'forktest done');
+    serialHas(s, 'A PASS');          // 父子 COW 独立
+    serialHas(s, 'B PASS');          // exec 无泄漏
+    serialHas(s, 'forktest done');
     // C 项(反复 fork+exit 回收帧)受已知存量 4KiB/fork PMM 泄漏影响
     // 恒 FAIL(见会话记忆),在泄漏根治前只要求 A/B 不回退:
-    vgaNotHas(g, 'A FAIL');
-    vgaNotHas(g, 'B FAIL');
+    serialHas(s, '== forktest done ==');
+    if (s.includes('A FAIL') || s.includes('B FAIL')) {
+      throw new Error('forktest A/B FAIL\n' + s.split('\n').filter((l) => /[ABC] (PASS|FAIL)/.test(l)).join('\n'));
+    }
     await vm.stop();
   },
 };
