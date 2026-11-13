@@ -2394,6 +2394,19 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
                 // 留着旧 owner 会让认领/激活路径把它当成"另一核正在跑"，
                 // 现场就是 `Runnable + owner=cpu0 + in_rq=0` 的永久丢失。
                 t.owner_cpu = 0;
+                if t.ipc_wait_kind == 3 {
+                    static NWK: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if NWK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+                        crate::diag::emit(
+                            crate::diag::Domain::Sched,
+                            24,
+                            ((pid as u64) << 32) | tid as u64,
+                            me as u64,
+                            t.last_cpu as u64,
+                        );
+                    }
+                }
                 let prio = t.priority.saturating_add(t.prio_boost);
                 let target_cpu = t.last_cpu as u32;
                 if t.deadline_active {

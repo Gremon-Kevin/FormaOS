@@ -2038,19 +2038,25 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
             let cur_tid = sched::current_tid();
             if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
                 if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                    if matches!(t.state, process::ThreadState::Running) {
-                        t.state = process::ThreadState::Blocked;
-                        // **必须清 owner**（0005 §12.74）：锁内 park 后若 owner
-                        // 还指着本核，之后任何 `wake_thread` 入队都会被激活路径
-                        // 的"双认领防护"拒绝 → 该线程永远醒不来。现场：sh 在
-                        // 等待子进程时快照为 `st=Blocked own=cpu0
-                        // sleep_left=0 kind=0`，10 s 不变，提示符再也不回。
-                        t.owner_cpu = 0;
-                        // 标记等待类型，dump 里能直接认出来（3 = waitpid park）。
-                        t.ipc_wait_kind = 3;
-                        t.ipc_wait_id = 0;
-                        parked = true;
-                    }
+                    // **无条件** park（0005 §12.80）：此前只在 state==Running
+                    // 时 park，否则留给下面的 sleep_until_deadline_restart
+                    // 在**锁外**置 Blocked。那一小段窗口里 exit() 已经跑完
+                    // （它看到我们还是 Running，唤醒列表为空），我们就只能
+                    // 指望 20 ms 兜底——而 isolation 的现场正是这条兜底没把
+                    // sh 带回来（Sched 1 reason=3 的陈旧条目之后永久静默）。
+                    // 扫描与 park 在**同一次持表**内，exit() 不可能插进来；
+                    // 无条件置 Blocked 等于把窗口彻底关掉。
+                    t.state = process::ThreadState::Blocked;
+                    // **必须清 owner**（0005 §12.74）：锁内 park 后若 owner
+                    // 还指着本核，之后任何 `wake_thread` 入队都会被激活路径
+                    // 的"双认领防护"拒绝 → 该线程永远醒不来。现场：sh 在
+                    // 等待子进程时快照为 `st=Blocked own=cpu0
+                    // sleep_left=0 kind=0`，10 s 不变，提示符再也不回。
+                    t.owner_cpu = 0;
+                    // 标记等待类型，dump 里能直接认出来（3 = waitpid park）。
+                    t.ipc_wait_kind = 3;
+                    t.ipc_wait_id = 0;
+                    parked = true;
                 }
             }
         }
@@ -2097,6 +2103,20 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
     // parked=true 表示已在锁内置好 Blocked；即使它被 exit() 抢先唤醒
     // （变成 Runnable 并入队），yield_current 也会因为"不是 Running"而
     // 不重复降级，直接走一次调度 —— 自切换防护会把我们捞回来重试。
+    {
+        // 取证（§12.80）：waitpid 每次 park 都记一条，配合 Sched 24（唤醒）
+        // 就能分辨"根本没醒"与"醒了但扫描看不到僵尸"。
+        static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                23,
+                parked as u64,
+                found_child as u64,
+                cur_pid as u64,
+            );
+        }
+    }
     let _ = parked;
     // 兜底定时器（20ms）：唤醒若因任何竞态丢失，最多 20ms 后自己重放一次，
     // 绝不把 shell 永久挂在 waitpid 上（"子进程跑完、提示符再也不出"就是
