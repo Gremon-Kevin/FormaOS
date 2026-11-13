@@ -806,6 +806,15 @@ fn heal_stuck_timer_eoi() {
             }
         }
         crate::apic::eoi();
+        // **清位之后必须重新武装 one-shot**（0005 §12.74）。
+        //
+        // 本函数是"timer handler 没跑完/没来得及重臂"的最后兜底：LAPIC timer
+        // 是**一次性**的，只清 ISR 位而不重臂 = 该核永久收不到定时器中断
+        // （现场：`isr[1]=0x100`（vec 40 在服务中）、`irr` 里还挂着下一次、
+        // tick 计数停止、`en==ex`、shell 在那一核上永远醒不过来）。
+        // 重臂 10 ms 是 tickless 的默认空闲节拍，之后正常 tick 会按需改成
+        // slice 或更长的死线。
+        crate::sched::arm_timer_deadline_ns(crate::time::now_ns().saturating_add(10_000_000));
     }
 }
 

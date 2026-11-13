@@ -196,6 +196,10 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
         let _ = unsafe { libc::tcsetpgrp(0, pid) };
         let saved_tio = utils::termios_cook_for_child();
         let mut status = 0i32;
+        {
+            let m = b"[sh] fg: wait\n";
+            unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+        }
         // 有界等待（与 run_pipeline 同一纪律，0005 §12.71）：阻塞式 waitpid
         // 在"子进程被 #PF 杀掉、父进程唤醒丢失"时会把会话永久挂死（isotest
         // 现场：`[sh] fg: wait` 有、`child reaped` 永远没有）。改成

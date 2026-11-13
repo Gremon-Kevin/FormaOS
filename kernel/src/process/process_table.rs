@@ -295,6 +295,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     // Claim the live slot under the table lock before touching fd/resources.
     // A second concurrent exit must observe Zombie and cannot reuse the slot.
     let (slot, ppid) = with_table(|t| {
+        crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 1, 0);
         let slot = t
             .iter()
             .position(|p| p.pid == pid && p.is_alive())
@@ -315,6 +316,9 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
         Ok::<_, &'static str>((slot, ppid))
     })?;
     crate::syscall::free_fds(slot);
+    // §12.74 取证：free_fds 之后才置 Zombie，若这里卡住子进程就永远不是
+    // 僵尸，父进程的 waitpid(WNOHANG) 会一直返回 0。三段事件 1/2/3。
+    crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 2, 0);
     // 显示归属回收:接管渲染器(tty/cjkout 等)死亡时释放独占,
     // 内核维护 console 恢复 GPU 绘制,避免屏幕孤儿(内核零字体知识,
     // 只回收归属不碰字形;见 vga.rs release_takeover)。
@@ -325,6 +329,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     // the scheduler can resume it and re-check for zombie children.
     let wake_list = with_table(|t| {
         t[slot].state = ProcState::Zombie;
+        crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 3, 0);
         let mut list = alloc::vec::Vec::new();
         if let Some(parent) = t
             .iter_mut()
