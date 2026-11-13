@@ -2377,6 +2377,10 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
                     t.ipc_block_tick = 0;
                 }
                 t.state = process::ThreadState::Runnable;
+                // 唤醒后不归属于任何核（与 `park_current_prepare` 一致）：
+                // 留着旧 owner 会让认领/激活路径把它当成"另一核正在跑"，
+                // 现场就是 `Runnable + owner=cpu0 + in_rq=0` 的永久丢失。
+                t.owner_cpu = 0;
                 let prio = t.priority.saturating_add(t.prio_boost);
                 let target_cpu = t.last_cpu as u32;
                 if t.deadline_active {

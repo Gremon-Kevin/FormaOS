@@ -224,6 +224,15 @@ fn main() {
         println!("login: fd0 is not a tty after dup2 (session would be deaf)");
         exit(1);
     }
+    // 更严格的判定：`isatty` 对内核 `Stdin`（控制台）也返回真，区分不了
+    // "拿到的其实是 Stdin"。`TCGETS` 只有 pty slave 侧能成功。
+    {
+        let mut probe = [0u8; 60];
+        if ioctl(0, TCGETS, probe.as_mut_ptr() as u64) < 0 {
+            println!("login: fd0 is not the console pty (TCGETS failed)");
+            exit(1);
+        }
+    }
 
     print!("FormaOS login: ");
     let _ = std::io::stdout().flush();
