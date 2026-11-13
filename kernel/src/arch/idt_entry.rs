@@ -310,8 +310,15 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             // 清 ISR，否则同 vector 后续中断被抑制（8259 已 mask，pic_eoi 仅兜底）。
             // PIT 是**可靠**的 100Hz 系统 tick（LAPIC one-shot 即使丢失也不会
             // 让时间停摆，故保留它）；vector 40 只负责排空到期定时器 + 重臂。
-            crate::sched::tick();
+            //
+            // **EOI 必须在 tick 之前**（0005 §12.72）：`sched::tick()` 会做
+            // 定时器堆排空、丢唤醒自愈扫描、驱动 tick、watchdog……其中任何一步
+            // 出长尾或异常，EOI 就永远发不出去 —— ISR 位留在 0x28，这一核的
+            // 定时器从此不再投递，靠"睡一会儿再来"的所有兜底全部失效（现场：
+            // `[APIC] heal inh=0 / tmr en==ex / isr[1]=0x100`，login 永不打印）。
+            // MSI 分支（64/65/66/68/69）早就按这个顺序做，这里是对齐。
             crate::apic::eoi();
+            crate::sched::tick();
             pic_eoi(0);
         }
         33 => {
