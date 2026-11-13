@@ -3938,52 +3938,80 @@ userland 崩溃（同类现场还有 uutils `echo` 启动时 `mov [rsi-0x10],r15
 卡住（3 次都是 login 提示符不出现），不排除是 TCB 布局/`dtv_ptr` 假设被
 打破，需要单独一轮带串口快照的验证，不能和本轮的修复混在一起提交。
 
+### 12.77 控制台停摆的最后一环：`poll(10ms)` 的等待原因在入睡前就被清掉（2026-11-13）
 
+§12.76 把落点定在 tty 停在 `poll(master, stdin, 10ms)`（`[tty] enter phase=1`
+之后串口再无 tty 输出，master 恒定积压 38 字节，sh 在 `read()` 上等）。
+当时核对了这条路径的两个唤醒源，结论都是"实现正确"：
 
+* `sleep_until_deadline` 里 `timer::add(deadline, pid, tid)` + `arm_timer_deadline_ns`；
+* `mark_timeout_waiter(true)` 置 `ipc_wait_kind=4, ipc_wait_id=0`，
+  `wake_port_waiters_impl` 的 `poll_any` 明确覆盖 `kind==3/4 && id==0`。
 
+两个函数确实都对。缺陷在**调用顺序**：
 
+```rust
+mark_timeout_waiter(true);
+let rc = sleep_until_deadline(deadline, 0);   // ① 置 Blocked + arm
+mark_timeout_waiter(false);                    // ② 也被执行了
+// 重扫 fd、copy_to_user、return —— ③ 全都在切换之前跑完
+```
 
+`schedule()` 只置 `need_resched`，**切换发生在 trap 出口**。所以 ① 返回后
+②③ 是在同一个 trap 里继续执行的：线程真正被切走时，状态是
+「Blocked + kind=0 + 只有定时器堆条目」——第二条唤醒路径在入睡**之前**
+就被自己关掉了（这一点可以直接从执行顺序读出，不依赖采样）。定时器条目
+一旦丢失（§12.74 那一族），就再没有第二个唤醒源 —— 这正是"睡下去之后
+没人叫醒"。
 
+（本轮用 `[DBG] stuck` 采到的 tty 快照是 `Blocked own=cpu2 kind=4
+sleep_left=0 block_nr=0xd1(=SYS_POLL)`，那是**应用本条修复后**的形态：
+kind 已经在整个 Blocked 窗口保持。修复前的 `kind=0` 形态没有留下同批次
+快照，所以这条根因是由代码顺序 + "端口唤醒只认 Blocked+kind=2/3/4"
+推出来的。）
 
+#### 修复
 
+1. 短超时（≤50 ms，tty 的 10 ms 每秒上百次）不再走"睡一次就地重扫"的
+   老路径，和长超时合并到 `sleep_until_deadline_restart`：
+   调用返回意味着线程**已经被重新调度回来**，不再有"调用之后仍在入睡前"
+   的窗口。
+2. `kind=4` 在 Blocked 转换前置位，并保持到本次 poll 结束（完成分支
+   清；EINTR/ESRCH 这类"根本没睡下去"的返回也清）。这样端口生产者
+   （pty master 有数据 → `wake_all_port_waiters`）与定时器两个源同时有效。
+3. 每片 ≤20 ms，且**每次入睡都重臂**：上一片的条目要么被定时器消费，
+   要么被端口唤醒路径 `cancel_for` 撤销，指望"首轮装好的条目还在堆里"
+   在"被端口唤醒后重睡"的分支上不成立。
+4. 顺手补两个泄漏：`has_pending_unignored` 走 EINTR 时、以及 `EFAULT`
+   退出时，清掉 `poll_deadline_ns/poll_replays`。此前该线程的下一次
+   `poll` 会拿一个过期 deadline 立即返回 0（"poll 永远说超时"）。
 
+#### 验证
 
+* `stdhello`、`stdtest` PASS（本机 9.9 s / 18.3 s）。
+* `forktest`：A/C 功能 PASS；B 的断言因 `/proc/meminfo` 偶发读回 0
+  （`B MemFree 108240 -> 0`）判 FAIL —— 该缺陷与本次改动无关（§12.52 已记）。
+* `isolation`：**基线同样失败**（无本改动时 330 s，缺 `try high`），现在
+  与基线一样卡在"第二条命令"的 `waitpid`（`[sh] fg: wait` 之后无
+  `child reaped`）。本轮**没有**观测到改动前那种"`phase=1` 之后永久无
+  tty 输出、master 恒定积压"的形态（两次运行 tty 都在 `phase=1/6` 循环），
+  所以 tty 停摆本身是间歇复现，本条修复是**由代码顺序推出**而非由
+  "失败→通过"的 A/B 证明。可确认的是：改动后 tty 的 poll 等待在采样里
+  是 `Blocked kind=4 + block_nr=SYS_POLL`，端口/定时器两个唤醒源同时在线。
 
+#### 调试开关
 
+调查期间把 `kernel/src/sched/sched.rs:DIAG_INPUT_LIVENESS` 置成了 `true`。
+它每秒往串口**和 VGA 镜像**写约 40 行，会把 `isolation` 断言的 VGA 文本
+滚掉、并显著拖慢登录（在本轮实测里直接导致 `VGA missing ...` /
+`timeout waiting for shell prompt`）。现已恢复默认 `false`；复现停摆时
+再打开即可。
 
+#### 下一步
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+`isolation` 的第二条命令卡在 `sys_waitpid` 的 20 ms 兜底上（基线与本次
+改动都复现）：`[sh] fg: wait` 之后 300 s 无任何输出，且没有
+`[sh] fg: child reaped`。那条路径的 `kind=3` 是正确的（醒来后靠端口
+`poll_any` 也能捞），所以剩下的同样是"20 ms 那一次 arm 没送到"。
+用 `DIAG_INPUT_LIVENESS=true` + `[DBG] stuck block_nr/kind/sleep_left`
+抓一次现场，确认是 arm 被覆盖还是 drain 侧丢条目。
