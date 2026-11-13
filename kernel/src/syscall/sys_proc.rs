@@ -2031,6 +2031,15 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
                 if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                     if matches!(t.state, process::ThreadState::Running) {
                         t.state = process::ThreadState::Blocked;
+                        // **必须清 owner**（0005 §12.74）：锁内 park 后若 owner
+                        // 还指着本核，之后任何 `wake_thread` 入队都会被激活路径
+                        // 的"双认领防护"拒绝 → 该线程永远醒不来。现场：sh 在
+                        // 等待子进程时快照为 `st=Blocked own=cpu0
+                        // sleep_left=0 kind=0`，10 s 不变，提示符再也不回。
+                        t.owner_cpu = 0;
+                        // 标记等待类型，dump 里能直接认出来（3 = waitpid park）。
+                        t.ipc_wait_kind = 3;
+                        t.ipc_wait_id = 0;
                         parked = true;
                     }
                 }
