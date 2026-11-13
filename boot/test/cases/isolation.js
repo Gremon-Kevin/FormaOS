@@ -22,7 +22,16 @@ module.exports = {
     // ---- 变体 2：读高半区物理窗口 ----
     await vm.line('isotest high');
 
-    const g = await vm.vga();
+    // 两条命令都在 #PF 后立刻返回提示符；`vm.line` 的提示符计数可能在
+    // 第二条的输出到达**之前**就 +1（串口里能看到 `i` + prompt +
+    // `sotest high` 交错）。这里轮询等两个标记，别用单次抓屏。
+    let g = await vm.vga();
+    for (let i = 0; i < 40; i++) {
+      g = await vm.vga();
+      if (g.text.includes('isotest: try low @0x00100000') &&
+          g.text.includes('isotest: try high @0xffff800000100000')) break;
+      await sleep(500);
+    }
     noCrash(vm);                                   // 内核未三重错误复位
 
     // 两次尝试都应打印 try 行（证明程序确实执行到解引用点）
