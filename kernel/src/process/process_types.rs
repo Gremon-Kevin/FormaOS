@@ -329,6 +329,9 @@ pub struct Thread {
     /// 阻塞时的 syscall 号（0 = 未知）。`block_and_restart_syscall` 记录，
     /// 供 stuck dump 指认"是哪个 syscall 把线程挂住的"（0005 §12.74）。
     pub block_nr: u64,
+    /// 服务 RPC 等待的起始 tick（0 = 未在等）。**不能**复用 `ipc_block_tick`：
+    /// 后者在每次 `wake_one` 里都会被清零（用于优先级提升），记不住起点。
+    pub svc_wait_since: u64,
     /// 阻塞时刻（time::ticks()），用于 IPC 唤醒时计算等待时长，
     /// 给短等待线程临时优先级提升（prio_boost）。0 = 未在 IPC 等待。
     pub ipc_block_tick: u64,
@@ -451,6 +454,7 @@ impl Thread {
             ipc_wait_kind: 0,
             ipc_wait_id: 0,
             block_nr: 0,
+            svc_wait_since: 0,
             ipc_block_tick: 0,
             priority: 128,
             sched_class: 0,

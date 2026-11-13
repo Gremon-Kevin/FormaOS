@@ -237,16 +237,35 @@ fn parse_response(data: &[u8], out: &mut [u8], expect_corr: Option<u64>) -> Resu
 /// 等待回复端口出现消息：睡 1 tick + ERESTART 重放（与旧 svc_wait 同机制）。
 unsafe fn svc_wait_reply(reply: u32) -> Result<(), Errno> {
     if crate::ipc_port::port_has_message(reply) {
+        clear_svc_wait();
         return Ok(());
-    }
-    let pid = crate::sched::current_pid();
+    }    let pid = crate::sched::current_pid();
     let tid = crate::sched::current_tid();
     // tick→ns:定时器堆统一 ns 单位(pop_due(now_ns) 比较)
     let deadline = crate::time::deadline_ns_from_ticks(crate::time::ticks().saturating_add(1));
+    let now_t = crate::time::ticks();
     {
         let mut procs = crate::process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                // **有界重试**（0005 §12.76）：服务端不回时，旧实现每 1 tick
+                // 重试一次、永不放弃——`vfs::read` 的调用者（shell/loader）
+                // 就永久空转，整条 VFS 前端"卡住"，测试表现是"提示符再也不
+                // 回"且 stuck dump 为 `block_nr=3 (read) / kind=0 /
+                // sleep_left=0` 反复命中。这里用 `ipc_block_tick` 记首次等待
+                // 的 tick，超过 2 s 就放弃并返回 EIO（服务真死了就该报错，
+                // 不能让调用方无限等）。
+                const SVC_WAIT_MAX_TICKS: u64 = 200;
+                if t.svc_wait_since != 0
+                    && now_t.saturating_sub(t.svc_wait_since) > SVC_WAIT_MAX_TICKS
+                {
+                    t.svc_wait_since = 0;
+                    t.state = crate::process::ThreadState::Running;
+                    return Err(Errno::EIO);
+                }
+                if t.svc_wait_since == 0 {
+                    t.svc_wait_since = now_t;
+                }
                 t.sleep_until = deadline;
                 t.state = crate::process::ThreadState::Blocked;
                 // lock order 2->3: 进程表锁(2)内注册定时器(3)，无丢失唤醒窗口。
@@ -263,6 +282,7 @@ unsafe fn svc_wait_reply(reply: u32) -> Result<(), Errno> {
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
                 t.sleep_until = 0;
+                t.svc_wait_since = 0;
                 t.state = crate::process::ThreadState::Running;
             }
         }
@@ -277,8 +297,22 @@ unsafe fn svc_wait_reply(reply: u32) -> Result<(), Errno> {
     Err(Errno::EIO)
 }
 
-fn into_errno(e: i32) -> Errno {
-    match e {
+/// 清掉 RPC 等待起点（成功拿到回复时调用，避免下次等待被旧时间戳误判超时）。
+unsafe fn clear_svc_wait() {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let _ = crate::process::try_with_table(|procs| {
+        if let Some(t) = procs
+            .iter_mut()
+            .find(|p| p.pid == pid)
+            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+        {
+            t.svc_wait_since = 0;
+        }
+    });
+}
+
+fn into_errno(e: i32) -> Errno {    match e {
         1 => Errno::ENOENT,
         2 => Errno::EACCES,
         3 => Errno::EIO,
