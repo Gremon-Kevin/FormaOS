@@ -1444,6 +1444,13 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             match crate::pty::pty_write_master(idx as usize, &kbuf[..n]) {
                 Ok(r) => r as i32,
                 Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(crate::pty::PtyError::WouldBlock) => {
+                    // 对端队列满：阻塞写语义 = 睡一小段后重放整条 syscall。
+                    // 绝不能返回 EIO——用户态 `print!` 遇到写错误会 panic，
+                    // 进程静默消失（0005 §12.94）。
+                    let dl = crate::time::now_ns().saturating_add(10_000_000);
+                    super::sys_time::sleep_until_deadline_restart(dl, true)
+                }
                 Err(_) => EIO,
             }
         }
@@ -1481,6 +1488,11 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             match rc {
                 Ok(r) => r as i32,
                 Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
+                Err(crate::pty::PtyError::WouldBlock) => {
+                    // 同 PtyMaster：满时阻塞重放，不返回 EIO（0005 §12.94）。
+                    let dl = crate::time::now_ns().saturating_add(10_000_000);
+                    super::sys_time::sleep_until_deadline_restart(dl, true)
+                }
                 Err(_) => EIO,
             }
         }
