@@ -730,8 +730,70 @@ pub fn total_kb() -> usize {    let state = PMM.lock();
 //   * 仍失败才返回 None（真正耗尽）。
 // 不在空闲时保留池：forktest B 断言"fork/exit 后帧归还"，长期占用会把它
 // 误判成泄漏（实测保留 12 条 = 5.5 MiB）。
-/// 取一条内核栈。见上方注释：碎片化时提前回收退休栈再试。
+// -----------------------------------------------------------------------
+// 内核栈 arena（0005 §12.92）
+//
+// 现场：`schedstress`（48 线程）与 `stress` 报
+// `failed to spawn thread: Os { code: 12 }`。OOM 事件显示空闲 ~100 MiB，
+// 但最大连续段只有 165 帧（660 KiB）——碎片化让 512 KiB 的栈再也分配不到。
+//
+// 修法：**启动早期**（PMM 尚未被堆/页缓存切碎）一次性预留一段连续区，
+// 之后所有内核栈都从 arena 切，分配是 O(1)、永不失败；arena 用尽才回退
+// 到 `alloc_kind`。退役的栈回到 arena 复用（仍走退休队列的宽限期）。
+const KSTACK_ARENA_SLOTS: usize = 64;
+
+static KSTACK_ARENA_BASE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static KSTACK_ARENA_FREE: crate::sync::SpinLock<([u8; KSTACK_ARENA_SLOTS], usize)> =
+    crate::sync::SpinLock::new(([0; KSTACK_ARENA_SLOTS], 0));
+
+/// 启动早期调用一次（`main` 在 `pmm::enable_high_memory` 之后）。
+pub fn kstack_arena_init() {
+    let stride = crate::process::KSTACK_FRAMES;
+    let frames = match KSTACK_ARENA_SLOTS.checked_mul(stride) {
+        Some(v) => v,
+        None => return,
+    };
+    let Some(base) = alloc_kind(FrameKind::Contig(frames)) else {
+        crate::idt::serial_line("[PMM] kstack arena unavailable; per-stack alloc");
+        return;
+    };
+    let stride_bytes = (stride * PAGE_SIZE) as u64;
+    for i in 0..KSTACK_ARENA_SLOTS {
+        kstack_mark(base + i as u64 * stride_bytes, stride);
+    }
+    KSTACK_ARENA_BASE.store(base, core::sync::atomic::Ordering::Release);
+    let mut f = KSTACK_ARENA_FREE.lock();
+    for i in 0..KSTACK_ARENA_SLOTS {
+        f.0[i] = (KSTACK_ARENA_SLOTS - 1 - i) as u8;
+    }
+    f.1 = KSTACK_ARENA_SLOTS;
+}
+
+fn kstack_arena_slot(phys: PhysAddr) -> Option<usize> {
+    let base = KSTACK_ARENA_BASE.load(core::sync::atomic::Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    let stride = (crate::process::KSTACK_FRAMES * PAGE_SIZE) as u64;
+    let total = stride * KSTACK_ARENA_SLOTS as u64;
+    if phys < base || phys >= base + total || (phys - base) % stride != 0 {
+        return None;
+    }
+    Some(((phys - base) / stride) as usize)
+}
+
+/// 取一条内核栈：优先 arena，arena 空才走碎片化回退路径。
 pub fn kstack_alloc() -> Option<PhysAddr> {
+    if KSTACK_ARENA_BASE.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        let mut f = KSTACK_ARENA_FREE.lock();
+        if f.1 != 0 {
+            f.1 -= 1;
+            let slot = f.0[f.1] as u64;
+            let base = KSTACK_ARENA_BASE.load(core::sync::atomic::Ordering::Acquire);
+            return Some(base + slot * (crate::process::KSTACK_FRAMES * PAGE_SIZE) as u64);
+        }
+    }
     if let Some(p) = alloc_kind(FrameKind::Contig(crate::process::KSTACK_FRAMES)) {
         return Some(p);
     }
@@ -741,8 +803,22 @@ pub fn kstack_alloc() -> Option<PhysAddr> {
     None
 }
 
-/// 退休一条内核栈：直接还给 PMM（复用由 `kstack_alloc` 的失败回退保证）。
+/// 退休一条内核栈：arena 内的回槽复用，其余还给 PMM。
+///
+/// 调用方（退休队列 drain / 碎片化回收）会先 `kstack_unmark`，所以 arena
+/// 帧回槽前必须**重新打标**——否则 PMM 会把它当空闲帧发给别人，而它仍在
+/// arena 里等着复用（双份所有权）。
 pub fn kstack_free(phys: PhysAddr) {
+    if let Some(slot) = kstack_arena_slot(phys) {
+        kstack_mark(phys, crate::process::KSTACK_FRAMES);
+        let mut f = KSTACK_ARENA_FREE.lock();
+        if f.1 < KSTACK_ARENA_SLOTS {
+            let n = f.1;
+            f.0[n] = slot as u8;
+            f.1 = n + 1;
+        }
+        return;
+    }
     free_frames(phys, crate::process::KSTACK_FRAMES);
 }
 

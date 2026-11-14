@@ -345,6 +345,11 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
         unsafe { ((*info).loader_flags & boot_info::BOOT_INFO_ENTROPY_VALID) != 0 };
     entropy::init(seed, strong_entropy);
     pmm::enable_high_memory();
+    // 内核栈 arena（0005 §12.92）：必须在这里预留——此时 PMM 还没被堆/
+    // 页缓存切碎（启动后最大连续段会掉到几百 KiB，512 KiB 的栈再也拿不到，
+    // 表现为 `failed to spawn thread: OutOfMemory`，schedstress 的 48 线程
+    // 必挂）。一次性拿一段连续区，之后所有内核栈都从这里切。
+    pmm::kstack_arena_init();
     // 全部 RAM 预映射进 sparse 高端窗口(内核 CR3 下;此后运行时任何
     // 上下文的 ensure 都是纯查询,页表页不再运行时分配——曾致内核
     // memcpy 写别名页 #PF)。必须在堆扩展/任何用户上下文映射之前。
