@@ -94,12 +94,20 @@ pub fn retire_kstack(phys: u64) {
     }
 }
 
-/// 碎片化兜底：把退休队列里**没有核停在上面**的栈提前收回内核栈池。
+/// 碎片化兜底：把退休队列里**没有核停在上面**的栈提前收回 PMM。
 ///
-/// `CUR_KSTACK` 只在激活线程时更新、切走后仍保留旧值（§12.33.7 的误报来源），
-/// 所以"不在任何 CUR_KSTACK 里"等价于"没有任何核的当前栈是它"——包括
-/// 停在它栈上 hlt 的核（停驻时 CUR_KSTACK 仍指向它）。返回收回了多少条。
+/// 安全边界（0005 §12.85）：`CUR_KSTACK` 只在激活线程时更新、切走后仍保留
+/// 旧值（§12.33.7 的误报来源），单靠它不足以保证栈已经没人用。因此这里
+/// 额外要求：
+///   * 退休已满 `RECLAIM_MIN_AGE_NS`（500 ms）——正常 drain 的 2 s 是保守值，
+///     500 ms 足够覆盖一次调度点，又不至于让 50 轮快速 fork 卡在碎片上；
+///   * 帧仍带 kstack 标记（`kstack_frame_marked_in`）——避免对已释放的栈
+///     二次 unmark/free（那会把活栈还给 PMM，正是 §12.9 的破坏形态）；
+///   * 不是本核当前栈。
 pub fn reclaim_retired_kstacks() -> usize {
+    const RECLAIM_MIN_AGE_NS: u64 = 20_000_000;
+    let now = crate::time::now_ns();
+    let cur = current_kstack_phys();
     let mut take = [0u64; 32];
     let mut n = 0usize;
     {
@@ -107,7 +115,14 @@ pub fn reclaim_retired_kstacks() -> usize {
         let mut i = 0;
         while i < g.n && n < take.len() {
             let phys = g.ent[i].0;
-            if crate::sched::kstack_in_use_anywhere(phys) {
+            let deadline = g.ent[i].1;
+            let age_ok = deadline
+                <= now.saturating_add(KSTACK_GRAVE_GRACE_NS - RECLAIM_MIN_AGE_NS);
+            if !age_ok
+                || phys == cur
+                || crate::sched::kstack_in_use_anywhere(phys)
+                || !crate::pmm::kstack_frame_marked_in(phys)
+            {
                 i += 1;
                 continue;
             }

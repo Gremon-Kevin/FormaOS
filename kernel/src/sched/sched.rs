@@ -1110,21 +1110,8 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        let stale0 = now_t.saturating_sub(t.last_sched_tick) > 200;
-                        if t.state != ThreadState::Runnable {
+                        if t.state != ThreadState::Runnable || t.in_transit {
                             continue;
-                        }
-                        if t.in_transit {
-                            // 在途标记只由"记下的那个核"在下一个调度点清。若那个
-                            // 核此后再没调度（停摆/idle-hlt），标记就永远留着，
-                            // 自愈和激活都跳过这条线程（Sched 1 reason=4）——
-                            // 现场：sh 在 nanosleep 之后 Runnable 100 s 不动。
-                            // >2 s 没跑过就不可能是"正在切换途中"，强制清掉。
-                            if !stale0 {
-                                continue;
-                            }
-                            t.in_transit = false;
-                            t.transit_cpu = 0;
                         }
                         let mut queued = false;
                         let mut known = true;
@@ -1355,8 +1342,30 @@ pub static CUR_KSTACK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
 /// 是否还有核把这个物理地址当"当前内核栈"（含停在该栈上 hlt 的核）。
+///
+/// 用**当前线程的 kernel_stack_phys**（进程表权威记录）而不是 `CUR_KSTACK`
+/// 数组：后者在切走线程后仍保留旧值（§12.33.7），会把早已空闲的栈误判为
+/// 占用，导致退休栈永远回收不了（sigrepro 50 轮 fork 在第 15 轮 ENOMEM）。
 pub fn kstack_in_use_anywhere(phys: u64) -> bool {
-    (0..crate::gdt::MAX_CPUS).any(|c| CUR_KSTACK[c].load(Ordering::Relaxed) == phys)
+    for c in 0..crate::gdt::MAX_CPUS {
+        let (pid, tid) = crate::percpu::current_task_of(c as u32);
+        if pid == 0 {
+            continue;
+        }
+        let hit = crate::process::try_with_table(|procs| {
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                .map(|t| t.kernel_stack_phys == phys)
+                .unwrap_or(false)
+        })
+        .unwrap_or(true); // 拿不到表就保守认为在用
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn schedule() {
