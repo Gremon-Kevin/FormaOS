@@ -1091,17 +1091,66 @@ pub fn enable_framebuffer(info: &crate::boot_info::BootInfo) -> bool {
 /// Render user bytes into the kernel console (mirrors to GPU framebuffer).
 /// Used by SYS_console_write. 用户态 fbconsole 接管前为用户字节流的
 /// GPU 渲染入口;接管后退化为维护模式入口(串口/boot log,不写 GPU)。
+/// 控制台锁被占时暂存的待渲染字节（0005 §12.82）。
+///
+/// `try_get_bounded` 拿不到 WRITER 时旧实现**直接丢弃**这一帧；tty 在
+/// `console_write` 里曾持锁 2.8 s，正好把用户进程的 stdout 吃掉（isolation
+/// 第二个子进程的 `try high` 就是这样消失的）。这里改成：拿不到锁就暂存到
+/// 独立的无锁域（自己的 SpinLock，且**从不**在持 WRITER 时嵌套取它以外的
+/// 顺序），下一次成功持锁时先把暂存内容冲出去。
+/// 上限 8 KiB；满了才丢弃，并计入 `PEND_DROPPED`。
+const PEND_CAP: usize = 8192;
+static PEND_BUF: SpinLock<([u8; PEND_CAP], usize)> = SpinLock::new(([0; PEND_CAP], 0));
+static PEND_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn pend_push(data: &[u8]) {
+    let mut p = PEND_BUF.lock();
+    let len = p.1;
+    let space = PEND_CAP - len;
+    let n = data.len().min(space);
+    p.0[len..len + n].copy_from_slice(&data[..n]);
+    p.1 = len + n;
+    if n < data.len() {
+        PEND_DROPPED.fetch_add((data.len() - n) as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 取一段暂存字节；锁内只做拷贝，**不**在持 WRITER 时嵌套（调用方先取走
+/// 数据再写显存，避免与 pend_push 形成环）。
+fn pend_pop(out: &mut [u8]) -> usize {
+    let mut p = PEND_BUF.lock();
+    let len = p.1;
+    let n = len.min(out.len());
+    out[..n].copy_from_slice(&p.0[..n]);
+    p.0.copy_within(n..len, 0);
+    p.1 = len - n;
+    n
+}
+
 pub fn console_write(data: &[u8]) {
     // 逐字节喂增量解码器:非法/被截断的 UTF-8 序列渲染成 U+FFFD,
     // 而不是整块丢弃(旧实现用 str::from_utf8,任何非法字节让整批
     // 数据静默消失,分片到达的多字节序列也永远上不了屏)。
     // 收尾与 write_str_raw 一致(光标/刷屏),否则渲染结果不落显存。
     //
-    // 有界获取:tty 的每次输出都走这里。锁被卡住的持有者占着时宁可丢这
-    // 一帧,也不能让 tty 永久卡在 sys_console_write 里(控制台/输入全死)。
+    // 有界获取:tty 的每次输出都走这里。锁被卡住的持有者占着时先暂存，
+    // 由下一次拿到锁的输出顺带冲出——绝不静默丢用户输出，也绝不无限自旋。
     let Some(mut w) = WRITER.try_get_bounded() else {
+        pend_push(data);
         return;
     };
+    // 先冲刷之前被挡住的字节（FIFO）。
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = pend_pop(&mut tmp);
+        if n == 0 {
+            break;
+        }
+        boot_log_push(&tmp[..n]);
+        for &b in &tmp[..n] {
+            w.write_byte(b);
+        }
+    }
     boot_log_push(data);
     for &b in data {
         w.write_byte(b);

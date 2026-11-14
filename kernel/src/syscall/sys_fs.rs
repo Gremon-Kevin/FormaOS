@@ -1232,6 +1232,34 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, fd as usize);
+    // 取证（0005 §12.82）：isolation 第二个子进程的 stdout 消失。记录每个
+    // 非 shell 进程的 write 目标（cap 类型 + fd + 长度），一次就能分清
+    // "根本没调用 write" / "cap 类型不对" / "写到了别处"。
+    {
+        let pid = crate::sched::current_pid();
+        if pid > 7 {
+            static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                let kind = match entry.object {
+                    CapObject::Stdout => 1u64,
+                    CapObject::Stderr => 2,
+                    CapObject::Stdin => 3,
+                    CapObject::File(_) => 4,
+                    CapObject::PtyMaster(_) => 5,
+                    CapObject::PtySlave(_) => 6,
+                    CapObject::PortSend(_) => 7,
+                    _ => 9,
+                };
+                crate::diag::emit(
+                    crate::diag::Domain::Vfs,
+                    16,
+                    pid as u64,
+                    (fd as u64) << 8 | kind,
+                    len as u64,
+                );
+            }
+        }
+    }
     if entry.is_free() {
         return EBADF;
     }
@@ -1251,6 +1279,19 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             while total < want {
                 let chunk = (want - total).min(4096);
                 if copy_from_user(buf_ptr + total as u64, &mut kbuf[..chunk]).is_err() {
+                    {
+                        static NE: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        if NE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                            crate::diag::emit(
+                                crate::diag::Domain::Vfs,
+                                15,
+                                crate::sched::current_pid() as u64,
+                                buf_ptr + total as u64,
+                                chunk as u64,
+                            );
+                        }
+                    }
                     return if total > 0 { total as i32 } else { EFAULT };
                 }
                 // 末尾若是半个字符且后面还有数据,退到字符边界(剩余字节
