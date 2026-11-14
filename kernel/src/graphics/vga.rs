@@ -1128,6 +1128,17 @@ fn pend_pop(out: &mut [u8]) -> usize {
 }
 
 pub fn console_write(data: &[u8]) {
+    // 串口镜像（0005 §12.83）：`SYS_console_write` 是 tty 的渲染入口，
+    // 而串口是 harness 的权威文本通道。`Writer::write_str`（内核 print!）
+    // 会镜像，但这条用户入口此前只写 VGA/boot log——一旦显示被用户渲染器
+    // 接管（接管后 console_write 按设计不写 GPU），tty 的输出就只剩 fd1
+    // 一条路；fd1 的 cap 一旦失效，控制台文字整体消失。这里无条件镜像，
+    // 与锁无关、无分配。
+    if takeover_active() {
+        if let Ok(s) = core::str::from_utf8(data) {
+            crate::idt::serial_write(s);
+        }
+    }
     // 逐字节喂增量解码器:非法/被截断的 UTF-8 序列渲染成 U+FFFD,
     // 而不是整块丢弃(旧实现用 str::from_utf8,任何非法字节让整批
     // 数据静默消失,分片到达的多字节序列也永远上不了屏)。
