@@ -392,7 +392,22 @@ pub fn pty_read_master(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     if !used {
         return Err(PtyError::BadIndex);
     }
-    ipc_port::port_stream_read(pid, buf).map_err(read_error)
+    let r = ipc_port::port_stream_read(pid, buf).map_err(read_error);
+    // 取证（0005 §12.82）：与 Tty 9（slave 写）配对，判断"tty 有没有把
+    // 第二个子进程的字节从 master 读走"。
+    {
+        static NR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
+            crate::diag::emit(
+                crate::diag::Domain::Tty,
+                10,
+                idx as u64,
+                match &r { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                crate::sched::current_pid() as u64,
+            );
+        }
+    }
+    r
 }
 pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     let (used, pid) = {
@@ -475,6 +490,18 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
         }
     };
     if !used {
+        {
+            static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::diag::emit(
+                    crate::diag::Domain::Tty,
+                    11,
+                    idx as u64,
+                    crate::sched::current_pid() as u64,
+                    data.len() as u64,
+                );
+            }
+        }
         return Err(PtyError::BadIndex);
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
@@ -482,7 +509,7 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     // "写进 pty 失败"（EPIPE/EBADF）还是"写进去了但没人排空"。
     {
         static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24 {
+        if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
             crate::diag::emit(
                 crate::diag::Domain::Tty,
                 9,

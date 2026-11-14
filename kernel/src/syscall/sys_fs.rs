@@ -1264,6 +1264,18 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         return EBADF;
     }
     if !entry.has(write_right_mask(&entry.object)) {
+        {
+            static NA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NA.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::diag::emit(
+                    crate::diag::Domain::Vfs,
+                    17,
+                    crate::sched::current_pid() as u64,
+                    (fd as u64) << 32 | entry.rights as u64,
+                    write_right_mask(&entry.object) as u64,
+                );
+            }
+        }
         return EACCES;
     }
     match entry.object {
