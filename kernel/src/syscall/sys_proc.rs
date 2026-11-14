@@ -16,6 +16,10 @@ static TLS_OP_LOCK: SpinLock<()> = SpinLock::new(());
 /// band follows immediately; a Running thread picks the new priority up on
 /// its next save.
 pub(super) fn sys_sched_setparam(tid: u32, prio: u32) -> i32 {
+    // 优先级属于系统调度策略（0005 §12.93）：非 root 直接拒绝。
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
     if prio > 255 {
         return EINVAL;
     }
@@ -94,6 +98,12 @@ pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
 pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
     /// SCHED_OTHER 优先级 0..=255（enable 队列）；
     use crate::sched::{SCHED_DEADLINE, SCHED_FIFO, SCHED_RR, SCHED_SPORADIC};
+    // 调度策略是系统（内核）的职责（0005 §12.93）：用户态程序不得直接改
+    // 调度类/优先级。只有 root（系统服务、测试用例）可以，其余返回 EPERM，
+    // 而不是"悄悄生效"。
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
     if policy > 4 {
         return EINVAL;
     }
@@ -2190,6 +2200,10 @@ pub(super) fn sys_getprocs(buf_ptr: u64, max_count: u32) -> i32 {
 // （0005 §11.3.2）。记录 SLAB_CLASSES×24B：size u64 / hits u64 / misses u64。
 // -----------------------------------------------------------------------
 pub(super) fn sys_slabstat(out_ptr: u64) -> i32 {
+    // 内核堆内部统计属于系统内存管理（0005 §12.93）：非 root 直接拒绝。
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
     const CLASSES: usize = crate::heap::SLAB_CLASS_COUNT;
     const REC: usize = CLASSES * 24;
     if check_user_ptr(out_ptr, REC as u64).is_err() {

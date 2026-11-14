@@ -484,15 +484,9 @@ fn main() {
     //     "页已命中"的拷贝打 clock_gettime(装载期数万次,单 vCPU 下秒级)。
     //     激活失败(字体缺失/无 fb/归属被占)回退内核 Terminus console。
     //
-    // 预热/接管期间临时进入 SCHED_FIFO 实时带:单核下这里的骨架解析 +
-    // 全屏 TTF 合成要 5~10s,而同一时刻 login/devmgr/usbdrv 也在启动,
-    // 唯一 CPU 被摊薄(实测 tty 只有 ~50%)。FIFO 让这几秒吃满 CPU,
-    // 完成后立刻降回 SCHED_OTHER。选择 FIFO 而非 RR:内核的
-    // fifo_holds_cpu() 会在"没有更高带就绪"时不触发时间片抢占,FIFO
-    // 能真正独占;RR 每个 tick 都会让出一次(实测只有 ~50%)。这段
-    // 路径是纯计算+阻塞 I/O,无自旋,时长有界。
-    let rt_param = libc::sched_param { sched_priority: 230 };
-    let _ = unsafe { libc::sched_setscheduler(0, 1 /* SCHED_FIFO */, &rt_param) };
+    // 不再由本服务抬升调度策略：实时带/优先级是内核调度器的职责，用户态
+    // 服务不该自己改调度类（0005 §12.93）。内核侧已有 FIFO 2 s 占用上限与
+    // 唤醒优先级提升，启动延迟由调度器统一处理。
     // 诊断开关（0005 §12.33.6）：跳过 16 MiB 字体预热/接管，用来二分
     // "剩余崩溃是否只由这条最长路径触发"。由 /Config/system/environment.conf
     // 的 FORMA_NO_FONT=1 打开，默认关闭。
@@ -514,11 +508,8 @@ fn main() {
             let _ = out.flush();
         }
     }
-    // 降回普通调度类(CFS):tty 主循环的 poll 可能立即返回(控制台 fd
-    // 常报可读),常驻 FIFO 会独占 CPU 饿死 login/服务(实测提示符不再
-    // 出现)。交互唤醒延迟的优化留给 input 路径本身,不能靠长期 RT。
-    let normal = libc::sched_param { sched_priority: 128 };
-    let _ = unsafe { libc::sched_setscheduler(0, 0 /* SCHED_OTHER */, &normal) };
+    // 调度策略由内核统一管理（0005 §12.93）：本服务不再调用
+    // sched_setscheduler（内核也会拒绝非 root 的此类请求）。
 
     // 3.5 降权：tty 专用 uid（v1 单用户模型，见 docs tty-design §9 P3）。
     //     初始化（kbdout + console pty）已完成，后续仅用已打开 fd，

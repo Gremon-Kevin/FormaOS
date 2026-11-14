@@ -200,46 +200,35 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
             let m = b"[sh] fg: wait\n";
             unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
         }
-        // 有界等待（与 run_pipeline 同一纪律，0005 §12.71）：阻塞式 waitpid
-        // 在"子进程被 #PF 杀掉、父进程唤醒丢失"时会把会话永久挂死（isotest
-        // 现场：`[sh] fg: wait` 有、`child reaped` 永远没有）。改成
-        // WNOHANG|WUNTRACED 轮询，正常命令几乎没有额外开销，异常时一定回到
-        // 提示符；600 s 上限只用于兜野进程（到点 SIGKILL 并报点）。
-        const FG_POLL_MS: u64 = 5;
-        const FG_LIMIT_MS: u64 = 600_000;
-        let fg_start = libsystem::util::now_ms();
-        loop {
-            let mut st = 0i32;
-            let r = unsafe { libc::waitpid(pid, &mut st, 3 /* WNOHANG|WUNTRACED */) };
-            if r == pid as i32 {
-                if (st & 0xff) == 0x7f {
-                    // ^Z：作业停止 → 登记 + 报告
-                    let n = jobs::job_add(pid as u32, pid as u32, &cmd.argv[0], false);
-                    if let Some(idx) = jobs::job_by_num(n) {
-                        jobs::job_set_state(idx, jobs::JS_STOPPED);
-                    }
-                    io::puts(b"\n[");
-                    let mut t = [0u8; 4];
-                    let tn = utils::u32_to_dec(n as u32, &mut t);
-                    io::puts(&t[..tn]);
-                    io::puts(b"]+ Stopped ");
-                    io::puts(&cmd.argv[0]);
-                    io::puts(b"\n");
+        // 等待**交给内核**（阻塞 waitpid）：用户态不再用 5 ms 轮询去"模拟"
+        // 调度。此前的 WNOHANG+nanosleep 轮询是为了绕过内核丢唤醒（§12.71），
+        // 现在内核侧已修好（park 在锁内完成、20 ms 有界重放、故障路径重查
+        // 队列），POSIX 语义的阻塞等待就是正确做法；EINTR 才重试。
+        let mut st = 0i32;
+        let mut r = unsafe { libc::waitpid(pid, &mut st, 2 /* WUNTRACED */) };
+        while r < 0 {
+            let e = unsafe { *libc::__errno_location() };
+            if e != 4 /* EINTR */ {
+                break;
+            }
+            r = unsafe { libc::waitpid(pid, &mut st, 2) };
+        }
+        if r == pid as i32 {
+            if (st & 0xff) == 0x7f {
+                // ^Z：作业停止 → 登记 + 报告
+                let n = jobs::job_add(pid as u32, pid as u32, &cmd.argv[0], false);
+                if let Some(idx) = jobs::job_by_num(n) {
+                    jobs::job_set_state(idx, jobs::JS_STOPPED);
                 }
-                status = exit_code(st);
-                break;
+                io::puts(b"\n[");
+                let mut t = [0u8; 4];
+                let tn = utils::u32_to_dec(n as u32, &mut t);
+                io::puts(&t[..tn]);
+                io::puts(b"]+ Stopped ");
+                io::puts(&cmd.argv[0]);
+                io::puts(b"\n");
             }
-            if r < 0 {
-                break; // ECHILD：已经没有这个子进程
-            }
-            if libsystem::util::now_ms().saturating_sub(fg_start) > FG_LIMIT_MS {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                io::puts(b"\nsh: foreground child did not exit; killed\n");
-                status = 124;
-                break;
-            }
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: (FG_POLL_MS * 1_000_000) as i64 };
-            let _ = unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+            status = exit_code(st);
         }
         {
             let m = b"[sh] fg: child reaped\n";
@@ -406,43 +395,27 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
     let mut last_status = 0i32;
     for (i, pid) in pids.iter().enumerate() {
         let mut st = 0i32;
-        // **有界等待**（自愈）：管道阶段可能永远等不到 EOF / 不出结果，
-        // 阻塞式 waitpid 会把整个会话永久挂死——现象是"命令回显了、既没有
-        // 输出也没有提示符"（串口与屏幕内容完全一致，tty 本身没问题）。
-        // 这里用 WNOHANG 轮询；约 2s（100 × 20ms）仍不退出就报点并 SIGKILL
-        // 该阶段，保证 shell 一定回到提示符。
-        // 注：不能用 std::time::Instant —— 本环境单调时钟不走，基于时间的
-        // 超时永远不触发（已实测）；也不能用极小睡眼，调度粒度会把 2000 轮
-        // 拖成几分钟，所以取 100 轮 × 20ms。
-        let mut iters = 0u32;
-        loop {
-            let r = unsafe { libc::waitpid(*pid, &mut st, 1 /* WNOHANG */) };
-            if r == *pid || r < 0 {
-                if r == *pid {
-                    if (st & 0xff) == 0x7f && i + 1 == n {
-                        // 尾段被 ^Z 停止:登记作业
-                        let jn = jobs::job_add(*pid as u32, *pid as u32, &stages[i].argv[0], false);
-                        if let Some(idx) = jobs::job_by_num(jn) {
-                            jobs::job_set_state(idx, jobs::JS_STOPPED);
-                        }
-                    }
-                    last_status = exit_code(st);
+        // 阻塞等待，交给内核（0005 §12.93）：旧实现用 WNOHANG + nanosleep
+        // 轮询，是给内核丢唤醒打的补丁；内核侧修好后（park 锁内完成、有界
+        // 重放、故障路径重查队列）用户态不该再自己"模拟调度"。
+        // EINTR（被信号打断）重试，其余错误（ECHILD）直接结束本阶段。
+        let mut r = unsafe { libc::waitpid(*pid, &mut st, 0) };
+        while r < 0 {
+            let e = unsafe { *libc::__errno_location() };
+            if e != 4 /* EINTR */ {
+                break;
+            }
+            r = unsafe { libc::waitpid(*pid, &mut st, 0) };
+        }
+        if r == *pid {
+            if (st & 0xff) == 0x7f && i + 1 == n {
+                // 尾段被 ^Z 停止:登记作业
+                let jn = jobs::job_add(*pid as u32, *pid as u32, &stages[i].argv[0], false);
+                if let Some(idx) = jobs::job_by_num(jn) {
+                    jobs::job_set_state(idx, jobs::JS_STOPPED);
                 }
-                break;
             }
-            iters += 1;
-            if iters >= 100 {
-                eprintln!(
-                    "[sh] pipeline stage timeout: {}",
-                    core::str::from_utf8(&stages[i].argv[0]).unwrap_or("?")
-                );
-                unsafe { libc::kill(*pid, libc::SIGKILL) };
-                let _ = unsafe { libc::waitpid(*pid, &mut st, 0) };
-                last_status = 124;
-                break;
-            }
-            let ts = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
-            let _ = unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+            last_status = exit_code(st);
         }
     }
     utils::termios_restore(&saved_tio);

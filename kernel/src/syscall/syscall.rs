@@ -84,6 +84,10 @@ fn sys_last_sched(pid: i32) -> u64 {
 
 fn sys_sched_setaffinity(pid: i32, _len: u64, mask_ptr: u64) -> i32 {
 /// SYS_SCHED_SETAFFINITY(753)/GETAFFINITY(754): CPU 亲和位码读写。
+    // CPU 亲和属于系统调度策略（0005 §12.93）：非 root 直接拒绝。
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
     let mut buf = [0u8; 8];
     if copy_from_user(mask_ptr, &mut buf).is_err() {
         return EFAULT;
