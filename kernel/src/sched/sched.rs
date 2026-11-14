@@ -1193,6 +1193,14 @@ pub fn tick() {
             }
         }
     }
+    // 停摆核看门狗（0005 §12.86）：每 16 tick 一次。
+    {
+        static mut STALL_DIV: u32 = 0;
+        unsafe { STALL_DIV = STALL_DIV.wrapping_add(1); }
+        if unsafe { STALL_DIV } % 16 == 0 {
+            stall_watchdog(crate::time::ticks());
+        }
+    }
     // SCHED_DEADLINE period 到期检查：budget 耗尽阻塞的线程在 period 到期时
     // 重置 budget + deadline 并重新唤醒。这里做 O(N) 全表扫描，但 DEADLINE
     // 线程数量极少（实时媒体/AI 线程），实际成本可忽略。
@@ -1340,6 +1348,73 @@ pub(crate) fn check_procs_held(site: u64) {
 /// 本核当前内核栈基址（物理），供 trap 出口校验栈底哨兵（§12.13.5）。
 pub static CUR_KSTACK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+/// 每核最近一次**真正发生**线程切换的 tick（0005 §12.86）。
+///
+/// 就绪自愈原先用"线程的 last_sched_tick 旧"作判据，但那个字段由
+/// `tick_current_thread_bookkeeping` 每 tick 刷新——一个卡在内核里、
+/// 仍被当作 `current` 的线程会永远显得"刚被调度过"，自愈因此完全看不到它
+/// （isolation 现场：sh `Runnable own=cpu0` 静止 130 s，`Sched 4` 一次都没有）。
+/// 每核一个"最后一次切换"时间戳不会被这种伪更新污染。
+pub static LAST_SWITCH_TICK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+pub fn note_switch(cpu: u32) {
+    if (cpu as usize) < crate::gdt::MAX_CPUS {
+        LAST_SWITCH_TICK[cpu as usize].store(crate::time::ticks(), Ordering::Relaxed);
+    }
+}
+
+/// 停摆核看门狗：某核 >2 s 没有发生切换，且它的 `current` 是一条
+/// Runnable（不在运行、也不在途）线程 → 把该线程迁到本核队列并 IPI 过去。
+///
+/// 这是 `isolation`/启动期"整机静默但串口仍在出心跳"的兜底：那个核可能
+/// 卡在内核自旋里再也回不到调度点，但它名下的线程不能跟着一起饿死。
+fn stall_watchdog(now_t: u64) {
+    let me = crate::percpu::cpu_id();
+    let _ = me;
+    for c in 0..crate::gdt::MAX_CPUS as u32 {
+        // 不跳过本核：BSP 的 PIT tick 是唯一稳定的定时源，AP 可能 tickless
+        // hlt；若停摆发生在 BSP 自己身上，跳过 me 就永远没人发现它。
+        // 误报由 state==Runnable 挡住（本核正在执行的线程是 Running）。
+        let last = LAST_SWITCH_TICK[c as usize].load(Ordering::Relaxed);
+        if last == 0 || now_t.saturating_sub(last) < 200 {
+            continue;
+        }
+        let (pid, tid) = crate::percpu::current_task_of(c);
+        if pid == 0 {
+            continue;
+        }
+        let migrated = process::try_with_table(|procs| {
+            let Some(t) = procs
+                .iter_mut()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+            else {
+                return false;
+            };
+            if t.state != ThreadState::Runnable || t.in_transit {
+                return false;
+            }
+            rq_remove_all(pid, tid);
+            t.owner_cpu = 0;
+            let ep = t.priority.saturating_add(t.prio_boost);
+            rq_enqueue(pid, tid, ep, t.vruntime);
+            true
+        })
+        .unwrap_or(false);
+        if migrated {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                25,
+                packed_tid(pid, tid),
+                c as u64,
+                now_t.saturating_sub(last),
+            );
+            crate::apic::send_ipi(c as u8);
+        }
+    }
+}
 
 /// 是否还有核把这个物理地址当"当前内核栈"（含停在该栈上 hlt 的核）。
 ///
@@ -3111,6 +3186,7 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     unpark(crate::percpu::cpu_id());
 
     set_current(pid, tid);
+    note_switch(crate::percpu::cpu_id());
     if target_pd.is_valid() {
         vmm::switch_pd(&target_pd);
     }
