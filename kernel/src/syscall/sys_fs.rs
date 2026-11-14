@@ -1106,6 +1106,18 @@ pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
     if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
         return EFAULT;
     }
+    {
+        static NC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NC.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::diag::emit(
+                crate::diag::Domain::Vfs,
+                20,
+                crate::sched::current_pid() as u64,
+                n as u64,
+                crate::vga::takeover_active() as u64,
+            );
+        }
+    }
     crate::vga::console_write(&kbuf[..n]);
     n as i32
 }

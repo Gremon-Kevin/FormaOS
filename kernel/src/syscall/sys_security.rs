@@ -183,7 +183,6 @@ fn is_raw_io(nr: u32) -> bool {
             | abi::SYS_FB_RELEASE
             | abi::SYS_FB_SNAPSHOT
             | abi::SYS_POINTER_POLL
-            | abi::SYS_CONSOLE_WRITE
             | abi::SYS_UDRV_HID_READ
             | abi::SYS_UDRV_INPUT_INJECT
             | abi::SYS_UDRV_DBG_PRINT
