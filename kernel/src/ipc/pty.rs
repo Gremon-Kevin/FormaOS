@@ -421,6 +421,20 @@ pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
         return Err(PtyError::BadIndex);
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
+    // 取证（0005 §12.89）：tty 把输入写进 master 失败会让整行命令消失
+    // （isolation 第二条命令从不执行）。记录 idx/长度/结果。
+    {
+        static NM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NM.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+            crate::diag::emit(
+                crate::diag::Domain::Tty,
+                13,
+                idx as u64,
+                match &r { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                data.len() as u64,
+            );
+        }
+    }
     match &r {
         Ok(n) => {
             PTY_BYTES_IN.fetch_add(*n as u64, core::sync::atomic::Ordering::Relaxed);

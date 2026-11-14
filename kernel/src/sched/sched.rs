@@ -1399,6 +1399,30 @@ fn stall_watchdog(now_t: u64) {
         if pid == 0 {
             continue;
         }
+        // 取证（§12.87）：即使没能迁移（线程是 Running），也把"停摆核 +
+        // 它名下的线程状态"打出来，下一次现场就能区分"线程被搁置"与
+        // "线程卡在内核里"。
+        {
+            static NS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if NS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                let (st, bn) = process::try_with_table(|procs| {
+                    procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                        .map(|t| (t.state as u8 as u64, t.block_nr))
+                        .unwrap_or((0xff, 0))
+                })
+                .unwrap_or((0xfe, 0));
+                crate::diag::emit(
+                    crate::diag::Domain::Sched,
+                    26,
+                    packed_tid(pid, tid),
+                    c as u64 | (st << 8),
+                    bn,
+                );
+            }
+        }
         let migrated = process::try_with_table(|procs| {
             let Some(t) = procs
                 .iter_mut()
@@ -2442,19 +2466,21 @@ pub fn sched_yield_current() {
 /// and interrupts are still disabled (the x86-interrupt ABI guarantees this).
 pub fn zombie_reschedule_from_exception() -> ! {
     set_resched(false);
-    let target = next_runnable();
-    if let Some((to_pid, to_tid)) = target {
-        // 成功切走（noreturn）；失败回退到 sti;hlt 空转等下一轮。
-        if activate_and_restore(to_pid, to_tid) {
-            unreachable!()
-        }
-    }
-    // No runnable thread found; spin with interrupts enabled so the next timer
-    // tick can eventually wake a blocked thread.
+    // 循环重试：旧实现只在入口查一次 `next_runnable()`，查不到就 `sti;hlt`
+    // **永远空转**，醒来也不再查。现场（0005 §12.88）：isotest 被 #PF 杀死后
+    // 它仍是 cpu0 的 `current`，第一次查询恰好没有可运行线程 → 本核永久停
+    // 在 hlt 循环里；之后 sh 被唤醒、入队，也没有任何路径把本核拉回来，
+    // 于是"提示符再也不回"。每次 hlt 返回都必须重新选目标。
     loop {
+        if let Some((to_pid, to_tid)) = next_runnable() {
+            // 成功切走（noreturn）；失败（帧不可用等）继续等下一轮。
+            if activate_and_restore(to_pid, to_tid) {
+                unreachable!()
+            }
+        }
         idle_mark(1);
-    unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
-    idle_mark(0);
+        unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
+        idle_mark(0);
     }
 }
 /// Called from IRQ context (e.g. AHCI completion handler) to make the
