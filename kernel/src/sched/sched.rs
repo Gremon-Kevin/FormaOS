@@ -2477,6 +2477,24 @@ pub fn zombie_reschedule_from_exception() -> ! {
             if activate_and_restore(to_pid, to_tid) {
                 unreachable!()
             }
+            // 失败也要留痕并让出一点时间，避免"出队→拒绝→再出队"把本核
+            // 烧成忙循环、串口彻底静默（0005 §12.90）。
+            {
+                static NF: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if NF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::diag::emit(
+                        crate::diag::Domain::Sched,
+                        27,
+                        packed_tid(to_pid, to_tid),
+                        0,
+                        0,
+                    );
+                }
+            }
+            for _ in 0..10_000 {
+                core::hint::spin_loop();
+            }
         }
         idle_mark(1);
         unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
@@ -3103,12 +3121,21 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     let mut target_pd = vmm::UserPageDir::invalid();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-            // 认领（2026-10-28）：这里必须与 next_runnable 同一条规则——
-            // 只有 Runnable 才能被激活。若状态已是 Running，说明另一个核
-            // 已经认领/正在跑它；此时切过去就等于两个核共用同一内核栈
-            // （trap 帧互相覆盖 → iretq 弹垃圾 → #GP 0x580 / RIP=0x800a）。
-            // 直接放弃本次切换，让调用方重试。
-            if !matches!(t.state, ThreadState::Runnable) {
+            // 认领（2026-10-28）：只有 Runnable 才能被激活。若状态已是 Running，
+            // 说明另一个核已经认领/正在跑它；此时切过去就等于两个核共用同一
+            // 内核栈（trap 帧互相覆盖 → iretq 弹垃圾 → #GP 0x580 / RIP=0x800a）。
+            //
+            // **例外**（0005 §12.91）：本函数的两个调用者（idle 循环 /
+            // zombie_reschedule_from_exception）都先调 `next_runnable()`，
+            // 而它已经**把线程认领成 Running 并把 owner 写成本核**。旧检查
+            // 只认 Runnable，于是每一次激活都被自己判成"另一核在跑"并丢弃
+            // （`Sched 1 reason=3` 刷屏，实测 7942 条），故障/空闲路径永远
+            // 切不出去——这就是"某个核停摆、串口静默"的根因。这里放行
+            // "Running 且 owner 是本核"的合法认领。
+            let me_tag = (crate::percpu::cpu_id() as u8).saturating_add(1);
+            let claimed_by_me =
+                matches!(t.state, ThreadState::Running) && t.owner_cpu == me_tag;
+            if !matches!(t.state, ThreadState::Runnable) && !claimed_by_me {
                 let _ = noactivate_should_drop(packed_tid(pid, tid), 3);
                 return false;
             }
