@@ -1240,7 +1240,10 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         if pid > 7 {
             static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
             if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
-                let kind = match entry.object {
+                let kind = if entry.is_free() {
+                    8u64 // 空闲槽位（stale 对象仍在）：EBADF 的前兆
+                } else {
+                    match entry.object {
                     CapObject::Stdout => 1u64,
                     CapObject::Stderr => 2,
                     CapObject::Stdin => 3,
@@ -1249,6 +1252,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     CapObject::PtySlave(_) => 6,
                     CapObject::PortSend(_) => 7,
                     _ => 9,
+                    }
                 };
                 crate::diag::emit(
                     crate::diag::Domain::Vfs,
@@ -1422,7 +1426,32 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
-            match crate::pty::pty_write_slave(idx as usize, &kbuf[..n]) {
+            {
+                static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+                    crate::diag::emit(
+                        crate::diag::Domain::Vfs,
+                        18,
+                        crate::sched::current_pid() as u64,
+                        idx as u64,
+                        n as u64,
+                    );
+                }
+            }
+            let rc = crate::pty::pty_write_slave(idx as usize, &kbuf[..n]);
+            {
+                static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+                    crate::diag::emit(
+                        crate::diag::Domain::Vfs,
+                        19,
+                        crate::sched::current_pid() as u64,
+                        match &rc { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                        n as u64,
+                    );
+                }
+            }
+            match rc {
                 Ok(r) => r as i32,
                 Err(crate::pty::PtyError::BrokenPipe) => EPIPE,
                 Err(_) => EIO,
