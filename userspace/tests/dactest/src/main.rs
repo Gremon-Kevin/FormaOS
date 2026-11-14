@@ -340,11 +340,10 @@ fn main() {
     // T15c POSIX RLIMIT_NPROC is enforced at fork.
     {
         let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        // 已知问题（0005 §12.95）：动态链接下 libc 的 getrlimit/setrlimit
-        // （以及 prlimit64）都不会落内核——内核侧 sys_getrlimit /
-        // sys_prlimit64 一次都没被调用（Vfs 21/22/23 探针为 0），
-        // setrlimit 返回 0 但限制没生效。本用例因此在 rlimit-nproc 上失败，
-        // 需要在 dynlinker/libsystem 的符号解析侧修复后再启用。
+        // 已知问题（0005 §12.95）：动态链接下 libc 的 getrlimit/setrlimit/
+        // prlimit64 都不会落内核（内核侧 Vfs 21/22/23 探针全 0），
+        // setrlimit 返回 0 但限制没生效。属 dynlinker/libsystem 的符号
+        // 解析侧问题；本用例在修好前会在 rlimit-nproc 上失败。
         let got = unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut old) };
         let low = libc::rlimit { rlim_cur: 1, rlim_max: old.rlim_max };
         let set = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &low) };
