@@ -1135,6 +1135,17 @@ pub fn console_write(data: &[u8]) {
     // 一条路；fd1 的 cap 一旦失效，控制台文字整体消失。这里无条件镜像，
     // 与锁无关、无分配。
     if takeover_active() {
+        // 属主已死但标记没清（被强杀/异常退出没走到 release）→ 控制台永久
+        // 不写 GPU，屏幕停在最后一帧。每 256 次调用检查一次属主存活。
+        static CHK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if CHK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 256 == 0 {
+            let owner = TAKEOVER_OWNER.load(core::sync::atomic::Ordering::Acquire);
+            if owner != 0 && !crate::process::alive(owner) {
+                release_takeover(owner);
+            }
+        }
+    }
+    if takeover_active() {
         if let Ok(s) = core::str::from_utf8(data) {
             crate::idt::serial_write(s);
         }
