@@ -520,6 +520,18 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
         }
     }
     // 同理：tty 的 master 读端(id 也可能变)一并通配唤醒。
+    {
+        static NA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NA.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
+            crate::diag::emit(
+                crate::diag::Domain::Tty,
+                12,
+                idx as u64,
+                match &r { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                ipc_port::port_stream_available(pid) as u64,
+            );
+        }
+    }
     ipc_port::wake_all_port_waiters();
     r
 }

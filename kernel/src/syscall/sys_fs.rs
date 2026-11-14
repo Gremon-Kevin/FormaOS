@@ -1265,6 +1265,21 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         }
     }
     if entry.is_free() {
+        // stdio 槽位是空闲的（exec/降权路径没装回来）：不要静默 EBADF。
+        // 现场（0005 §12.82）：isolation 第二个子进程的 fd1 cap 槽位是
+        // free、但残留着 stale `PtySlave(0)` 对象，写被判 EBADF，程序确实
+        // 跑了却一个字都没有。fd 0/1/2 一律回退到控制台语义。
+        if fd <= 2 {
+            let mut kbuf = [0u8; 4096];
+            let n = (len as usize).min(4096);
+            if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
+                return EFAULT;
+            }
+            if let Ok(s) = core::str::from_utf8(&kbuf[..n]) {
+                crate::print!("{}", s);
+            }
+            return n as i32;
+        }
         return EBADF;
     }
     if !entry.has(write_right_mask(&entry.object)) {
