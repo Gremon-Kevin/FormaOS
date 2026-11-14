@@ -978,6 +978,20 @@ pub fn tick() {
     // S1: SCHED_FIFO hold: do not yield on tick unless a higher band is ready.
     if !fifo_holds_cpu() {
         set_resched(true);
+    } else {
+        // FIFO 长期独占兜底（0005 §12.87）：`fifo_holds_cpu` 的语义是
+        // "没有更高带就绪就不抢占"，于是一条 FIFO 线程只要不阻塞就能永久
+        // 占住本核，低优先级的 sh/tty 全部饿死（现场：sh `Runnable
+        // own=cpu0` 静止上百秒，而该核一直"在切换"——切换的只是 FIFO 线程
+        // 自己）。这里给 FIFO 一个 2 s 的强制让出上限：只影响交互延迟，
+        // 不会让 RT 线程失去实时性（2 s 远超其周期）。
+        let me = crate::percpu::cpu_id() as usize;
+        if me < crate::gdt::MAX_CPUS {
+            let last = LAST_SWITCH_TICK[me].load(Ordering::Relaxed);
+            if last != 0 && time::ticks().saturating_sub(last) > 200 {
+                set_resched(true);
+            }
+        }
     }
     // P3.5：定时器堆驱动睡眠唤醒（替代 O(N) 全进程表扫描）。
     // IRQ0 上下文:堆锁/表锁都可能被本核被打断的持有者占用——阻塞自旋
