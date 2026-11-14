@@ -1399,26 +1399,36 @@ fn stall_watchdog(now_t: u64) {
         if pid == 0 {
             continue;
         }
-        // 取证（§12.87）：即使没能迁移（线程是 Running），也把"停摆核 +
-        // 它名下的线程状态"打出来，下一次现场就能区分"线程被搁置"与
-        // "线程卡在内核里"。
+        // 取证（§12.87）：只有 Runnable 才算"被搁置"；Blocked 且停在
+        // 本核 hlt 上是**正常的空闲态**（等待中断把它唤醒），不是停摆。
         {
             static NS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-            if NS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                let (st, bn) = process::try_with_table(|procs| {
+            let st_now = process::try_with_table(|procs| {
+                procs
+                    .iter()
+                    .find(|p| p.pid == pid)
+                    .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                    .map(|t| t.state as u8)
+                    .unwrap_or(0xff)
+            })
+            .unwrap_or(0xfe);
+            if st_now == ThreadState::Runnable as u8
+                && NS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8
+            {
+                let bn = process::try_with_table(|procs| {
                     procs
                         .iter()
                         .find(|p| p.pid == pid)
                         .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-                        .map(|t| (t.state as u8 as u64, t.block_nr))
-                        .unwrap_or((0xff, 0))
+                        .map(|t| t.block_nr)
+                        .unwrap_or(0)
                 })
-                .unwrap_or((0xfe, 0));
+                .unwrap_or(0);
                 crate::diag::emit(
                     crate::diag::Domain::Sched,
                     26,
                     packed_tid(pid, tid),
-                    c as u64 | (st << 8),
+                    c as u64 | ((st_now as u64) << 8),
                     bn,
                 );
             }
