@@ -1170,7 +1170,11 @@ pub fn tick() {
                         // process::spawn，0005 §12.78）。把它入队只会在
                         // activate 时被丢弃（没有帧不可恢复），然后自愈再入队
                         // —— 就是 boot 卡死时每秒几十条 Sched 1 的来源。
-                        if t.kernel_stack_top == 0 {
+                        if t.kernel_stack_top == 0 || t.kstack_rsp == 0 {
+                            // 没有可恢复的帧：入队只会在激活时被丢弃（Sched 1
+                            // reason=1），然后自愈再入队——就是启动期 init 的
+                            // `Sched 1` 刷屏。构造中的线程由构造者负责置
+                            // Runnable；真正在跑的线程切出时会写入 kstack_rsp。
                             continue;
                         }
                         t.owner_cpu = 0;
