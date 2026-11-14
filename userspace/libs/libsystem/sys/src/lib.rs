@@ -58,6 +58,10 @@ pub mod api {
         pub fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
         pub fn pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
         pub fn console_write(buf: *const u8, len: usize) -> isize;
+        /// 内核维护 console 直写（SYS_console_write）：fbconsole 渲染器
+        /// 未激活（返回 0）且 fd1 镜像失败时的最后兜底。与 `console_write`
+        /// （用户态 fbconsole）不同，它只做内核 VGA/串口渲染。
+        pub fn console_write_kernel(buf: *const u8, len: usize) -> isize;
         pub fn console_activate() -> isize;
         pub fn fb_info(out: *mut u8, len: usize) -> c_int;
         pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: *const u32) -> c_int;

@@ -4755,6 +4755,14 @@ pub extern "C" fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -
 // 架构(用户拍板 2026-10-09)字体渲染/字形 LRU/宽字符判定全在用户态,
 // 本符号现为 fbconsole 的 UCR 渲染入口,不再透传内核维护 console。
 // 旧 SYS_GLYPH_PUT/SYS_GLYPH_CLEAR(内核字形仓库)已随架构删除。
+//
+// 但"内核维护 console"这条路仍需要一个直通入口：fbconsole 在未接管时
+// 返回 0（"请交给内核 console"），tty 需要据此兜底，否则显示只剩 fd1
+// 一条路（0005 §12.84）。这里直接发 SYS_console_write。
+#[no_mangle]
+pub extern "C" fn console_write_kernel(buf: *const u8, len: usize) -> isize {
+    unsafe { syscall2(SYS_console_write, buf as u64, len as u64) as isize }
+}
 
 /// FormaOS 显示服务:fb_info — 48B 显示几何报告(布局见 abi 注释)。
 #[no_mangle]

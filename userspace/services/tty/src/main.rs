@@ -248,8 +248,15 @@ fn exit(code: i64) -> ! {
 /// 串口面:fd1=Stdout 经内核 print! 镜像串口(接管后内核不再写 GPU),
 /// boot log 同时继续捕获全量输出。
 fn out_serial_gpu(data: &[u8]) {
-    unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
+    // fbconsole 渲染器：返回 1 = 已画到 framebuffer；返回 0 = 未接管，
+    // 按契约"调用方应把字节交给内核维护 console"（0005 §12.84）。
+    let rendered = unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
     let n = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
+    if rendered == 0 && n < 0 {
+        // 两条都不可用（无接管 + fd1 镜像失效）：直通内核 console，
+        // 保证文字仍能到 VGA/串口这条权威通道。
+        unsafe { libsystem::api::console_write_kernel(data.as_ptr(), data.len()) };
+    }
     // 取证：fd1（串口镜像 / harness 的权威文本通道）写失败时必须留痕。
     // 现场形态是"屏幕（framebuffer 渲染）正常、串口整块静音"——如果这里
     // 打印出来，就证明是 write(1) 失败（fd 被换掉/失效），而不是渲染问题。
