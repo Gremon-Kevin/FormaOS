@@ -440,6 +440,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 f.rax = (crate::syscall::EINTR as i64) as u64;
             } else {
                 // 看门狗登记：本核正在内核里执行哪个 syscall（见 syscall.rs）。
+                let nr_in = f.rax;
                 crate::syscall::watch_enter(f.rax, f.rip);
                 let ret = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
                 crate::syscall::watch_leave();
@@ -451,7 +452,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     // 说明某个阻塞路径回退了 RIP 却没还原，而本次调用已经
                     // 返回了真实结果。若放行，用户态会把返回值当系统调用号
                     // 再执行一次（read 返回 1 → SYS_EXIT(0)）。
-                    if crate::syscall::is_at_syscall_instruction(f.rip) {
+                    //
+                    // 只在 `ret != nr` 时动手：合法的"阻塞重放"返回的正是
+                    // syscall 号（rip 本来就该停在 syscall 指令上）。
+                    if ret as u64 != nr_in && crate::syscall::is_at_syscall_instruction(f.rip) {
                         {
                             static NS: core::sync::atomic::AtomicU32 =
                                 core::sync::atomic::AtomicU32::new(0);
