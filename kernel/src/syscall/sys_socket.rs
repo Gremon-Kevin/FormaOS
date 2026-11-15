@@ -378,6 +378,9 @@ pub(super) fn sys_recvfrom(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, 
                         t.state = crate::process::ThreadState::Running;
                     }
                 }
+                // 同 sys_fs 的 TCP 读：`copy_to_user` 会再次拿 PROCS，
+                // 必须先把这里的 guard 放掉（0005 §12.83）。
+                drop(procs);
                 let n = (data.len() as u64).min(len) as usize;
                 if n > 0 && copy_to_user(buf, &data[..n]).is_err() {
                     return EFAULT;

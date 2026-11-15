@@ -347,7 +347,7 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 let b = unsafe { crate::io::inb(0x3F8) };
                 crate::driver::uartchan::push(b);
             }
-            crate::syscall::wake_stdin_readers();
+            crate::syscall::wake_input_waiters();
             // 同 IRQ1:IOAPIC 路径经 LAPIC 交付,漏 EOI 会抑制后续同向量。
             crate::apic::eoi();
             pic_eoi(4);

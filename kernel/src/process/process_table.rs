@@ -189,7 +189,9 @@ pub fn drain_kstack_graveyard() {
 pub static TRACED_PROCS: AtomicU32 = AtomicU32::new(0);
 
 /// Locked process-table access for scheduler and syscall code.
+#[track_caller]
 pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
+    check_reentry_procs();
     PROCS.lock()
 }
 
@@ -236,8 +238,44 @@ pub fn snapshot_for_audit(out: &mut [AuditProc]) -> Option<usize> {
 }
 
 
+/// 同核重入 PROCS 的诊断：**在进入自旋之前**把获取点（file:line）打到串口。
+///
+/// 重入必然自旋到死（本核自己持着锁），所以这里必须给出可读的调用点，
+/// 否则现场只能看到 `SpinLock::lock` 的 `pause`（0005 §12.83）。
+#[inline]
+#[track_caller]
+fn check_reentry_procs() {
+    let me = crate::percpu::cpu_id();
+    if PROCS.holder() != Some(me) {
+        return;
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let loc = core::panic::Location::caller();
+    crate::idt::serial_text("[PROCS] REENTRY at ");
+    crate::idt::serial_text(loc.file());
+    // 无锁输出：此刻可能已经握着别的锁，绝不能再等串口锁。
+    crate::idt::serial_raw_hex_line(":", loc.line() as u64);
+    crate::idt::serial_raw_hex_line("[PROCS] cpu=", me as u64);
+    crate::idt::serial_raw_hex_line(
+        "[PROCS] trap rip=",
+        crate::idt::LAST_TRAP_RIP[me as usize].load(Ordering::Relaxed),
+    );
+    crate::diag::record(
+        crate::diag::Domain::Sync,
+        0x0003,
+        loc.line() as u64,
+        me as u64,
+        loc.file().len() as u64,
+    );
+}
+
 /// Execute a short process-table operation while holding the SMP lock.
+#[track_caller]
 pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
+    check_reentry_procs();
     let mut guard = PROCS.lock();
     f(&mut *guard)
 }
@@ -247,7 +285,9 @@ pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
 /// 必须用本函数，拿不到锁就跳过本轮（簿记/诊断类）或把条目放回
 /// （定时器唤醒类），绝不阻塞。进程上下文（中断开启）自旋安全，
 /// 仍应使用 with_table。
+#[track_caller]
 pub fn try_with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
+    check_reentry_procs();
     let mut guard = PROCS.try_lock()?;
     Some(f(&mut *guard))
 }

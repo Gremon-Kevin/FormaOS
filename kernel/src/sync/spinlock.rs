@@ -8,6 +8,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// 正常的锁持有是微秒级，能到这儿说明**对方卡住了或者自己死等**。
 const SLOW_SPINS: u32 = 1 << 17;
 
+/// 真正"从 idle 偷锁"的阈值：比 `report_slow` 再晚 64 倍（秒级）。
+///
+/// 原来的偷锁发生在 `SLOW_SPINS`（几十毫秒），但 `IN_IDLE=1` **并不等于
+/// "该核不在临界区"**：idle 核的 IRQ handler（`idle_wakeup_check` 等）会在
+/// `sti`→`hlt` 的窗口里合法地持锁。几十毫秒的误判足以让偷锁在两个核上
+/// 同时打开临界区，`Vec<Process>` 被并发改写，随后整机停摆（0005 §12.83）。
+/// 秒级阈值下，任何"handler 短暂持锁"都不可能被误判，而真正的
+/// "持锁者睡死在 hlt" 仍能被回收。
+const STEAL_SPINS: u32 = SLOW_SPINS * 64;
+
 pub struct SpinLock<T> {
     locked: AtomicBool,
     /// 诊断：持锁 CPU 的 id + 1（0 = 没人持有）。
@@ -187,10 +197,13 @@ impl<T> SpinLock<T> {
             }
             backoff = backoff.saturating_mul(2).min(64);
             // 只报一次：卡住之后每次循环都打印会把串口刷爆，也没新信息。
-            if spins < SLOW_SPINS {
+            if spins < STEAL_SPINS {
                 spins += 1;
                 if spins == SLOW_SPINS {
                     self.report_slow(me);
+                }
+                if spins == STEAL_SPINS {
+                    self.steal_from_idle();
                 }
             }
         }
@@ -203,12 +216,21 @@ impl<T> SpinLock<T> {
 
     /// 等锁超过阈值时的现场取证（无锁输出，绝不会再被串口锁兜住）。
     fn report_slow(&self, me: u32) {
+        let owner = self.owner.load(Ordering::Relaxed);
+        // 自愈**先于**打印限流：`locked=true` 但 `owner==0` 是无歧义的
+        // 残留（没人能推进临界区），必须无条件回收。旧实现把它放在
+        // `REPORTS >= 12` 之后——限流用完后连回收一起关掉，锁永远留在
+        // `locked=true`，整机停摆（0005 §12.83.D）。
+        if owner == 0 {
+            self.locked.store(false, Ordering::Release);
+            crate::idt::serial_raw_hex_line("[LOCK] freed_stale addr=", self as *const Self as u64);
+            return;
+        }
         static REPORTS: AtomicU32 = AtomicU32::new(0);
         // 全局限流：一次卡死通常有多把锁排队，前几条足够定位。
         if REPORTS.fetch_add(1, Ordering::Relaxed) >= 12 {
             return;
         }
-        let owner = self.owner.load(Ordering::Relaxed);
         let owner_cpu = owner.wrapping_sub(1);
         // 统一中枢（Sync 域）：慢获取/重入都进同一棵树，崩溃时能倒出时间线。
         crate::diag::record(
@@ -226,21 +248,48 @@ impl<T> SpinLock<T> {
             crate::idt::LAST_TRAP_RIP[me as usize].load(Ordering::Relaxed),
         );
         let oc = owner_cpu as usize;
-        if owner != 0 && oc < crate::gdt::MAX_CPUS {
-
-            // 自愈：持有者就睡在 idle 的 `sti; hlt` 里 —— 它不可能正在
-            // 临界区执行（持锁期间 IF=0，halt 后永远醒不来）。这种"锁被
-            // 闲置核永久占住"只能主动放掉，否则整机就此停摆。
-            if crate::sched::IN_IDLE[oc].load(Ordering::Relaxed) == 1 {
-                self.owner.store(0, Ordering::Relaxed);
-                self.locked.store(false, Ordering::Release);
-                crate::idt::serial_raw_hex_line("[LOCK] stole_from_idle owner=", oc as u64);
-            }
-        } else if owner == 0 {
-            // locked=true 却没有任何持有者：标志残留（守护者已消失）。
-            self.locked.store(false, Ordering::Release);
-            crate::idt::serial_raw_hex_line("[LOCK] freed_stale addr=", self as *const Self as u64);
+        if oc < crate::gdt::MAX_CPUS {
+            crate::idt::serial_raw_hex_line("[LOCK] slow owner_cpu=", oc as u64);
+            crate::idt::serial_raw_hex_line(
+                "[LOCK] slow owner_rip=",
+                crate::idt::LAST_TRAP_RIP[oc].load(Ordering::Relaxed),
+            );
         }
+    }
+
+    /// 秒级等待后仍拿不到、且持有者**确实**睡在 `hlt` 里：主动放锁。
+    ///
+    /// 必须等到 `STEAL_SPINS`（而不是 `report_slow` 的几十毫秒）：`IN_IDLE=1`
+    /// 期间 idle 核的 IRQ handler 可以合法持锁（`idle_wakeup_check` 就在
+    /// `sti`→`hlt` 窗口里跑），秒级阈值才能把这种短暂持有排除掉。
+    fn steal_from_idle(&self) {
+        let owner = self.owner.load(Ordering::Relaxed);
+        if owner == 0 || owner > crate::gdt::MAX_CPUS as u32 {
+            return;
+        }
+        let oc = (owner - 1) as usize;
+        if crate::sched::IN_IDLE[oc].load(Ordering::Relaxed) != 1 {
+            return;
+        }
+        // 二次确认：连续两次观测到"睡在 hlt"才动手。
+        core::hint::spin_loop();
+        if crate::sched::IN_IDLE[oc].load(Ordering::Relaxed) != 1 {
+            return;
+        }
+        crate::idt::serial_raw_hex_line("[LOCK] stole_from_idle owner=", oc as u64);
+        crate::idt::serial_raw_hex_line(
+            "[LOCK] stole holder rip=",
+            crate::idt::LAST_TRAP_RIP[oc].load(Ordering::Relaxed),
+        );
+        crate::diag::record(
+            crate::diag::Domain::Sync,
+            0x0004,
+            self as *const Self as u64,
+            oc as u64,
+            0,
+        );
+        self.owner.store(0, Ordering::Relaxed);
+        self.locked.store(false, Ordering::Release);
     }
 
     /// Initialize statically allocated state before interrupts or secondary

@@ -1,22 +1,52 @@
 // sys_io.rs — I/O & file-descriptor management:
-//   wake_stdin_readers / init_stdio / clone_fd_table / free_fds / pipe / dup / dup2
+//   wake_input_waiters / flush_input_wakes / init_stdio / clone_fd_table / free_fds / pipe / dup / dup2
 
 use super::*;
 use crate::ipc_port;
 
-/// Called from the keyboard input path (kbdout::feed): wake every thread that is Blocked
-/// waiting for stdin input so it can retry sys_read.
+/// 输入到达时置位：进程表锁被占用（IRQ 打断了持锁者），下个 tick 重扫。
 ///
-/// 修复：旧实现把「所有进程的所有 Blocked 线程」无条件置 Runnable 且不入
-/// 队——键盘中断随时触发，waitpid/睡眠中的无关线程被假唤醒成
-/// "Runnable 但不在 runqueue"的丢失态，导致永久挂死。现在只唤醒显式
-/// 标记 stdin_waiting 的线程，并经 sched::wake_thread 入队目标核 + 跨核
-/// IPI（唤醒必入队铁律）。
-pub fn wake_stdin_readers() {
-    use process::{ProcState, ThreadState};
-    let mut targets = alloc::vec::Vec::new();
+/// 为什么必须"只 try、不阻塞"（0005 §12.82）：串口 IRQ4 与键盘（xHCI）IRQ
+/// 都会走到这里。旧实现用阻塞的 `process::table_locked()`——只要 IRQ 打断了
+/// **本核**正在持锁的系统调用（0x81 路径极其频繁），处理器就会自旋等一个
+/// 只有等 IRQ 返回才可能释放的锁：整机两个核都停在
+/// `SpinLock<Vec<Process>>::lock` 的 `pause` 上（实测 dump：CPU0
+/// `lock+0x272`、CPU1 `exc_pf+0x1bc`，两核 IF=0 且都不 HLT）。
+static INPUT_WAKE_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 唤醒"等 stdin 的线程"与"有界 poll(kind=4)的线程"。**IRQ 上下文专用**：
+/// 进程表锁拿不到就推迟，绝不自旋等待；后续唤醒走 `wake_thread_irq_safe`
+/// （它自己也会把撞锁的目标寄存到延迟环，由 tick 冲刷）。
+///
+/// 这两类等待者此前分在两个函数里，但调用点永远成对出现（输入到达），
+/// 合并成一次扫描：一把锁、一次遍历。
+pub fn wake_input_waiters() {
+    if scan_input_waiters().is_none() {
+        INPUT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// tick 里重试被推迟的输入唤醒（IRQ 上下文）。
+pub fn flush_input_wakes() {
+    if INPUT_WAKE_PENDING.swap(false, core::sync::atomic::Ordering::Relaxed)
+        && scan_input_waiters().is_none()
     {
-        let mut procs = process::table_locked();
+        INPUT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 扫描 + 唤醒；拿不到进程表返回 `None`（调用方负责稍后重试）。
+///
+/// 目标收集**不用堆**：IRQ 上下文分配内存会去抢分配器锁，若被打断的正是
+/// `malloc` 内部，就换一把锁死锁。固定数组 + 溢出重试足够（控制台只有
+/// 一个 tty，16 个等待者远超实际）。
+fn scan_input_waiters() -> Option<()> {
+    use process::{ProcState, ThreadState};
+    let mut targets = [(0u32, 0u32); 16];
+    let mut overflow = false;
+    let n = process::try_with_table(|procs| {
+        let mut n = 0usize;
         for p in procs.iter_mut() {
             if matches!(
                 p.state,
@@ -26,61 +56,40 @@ pub fn wake_stdin_readers() {
             }
             let mut woke = false;
             for t in p.threads.iter_mut() {
-                if t.stdin_waiting && t.state == ThreadState::Blocked {
-                    t.stdin_waiting = false;
-                    targets.push((p.pid, t.tid));
-                    woke = true;
+                if t.state != ThreadState::Blocked {
+                    continue;
                 }
+                let stdin = t.stdin_waiting;
+                let poll = t.ipc_wait_kind == 4;
+                if !stdin && !poll {
+                    continue;
+                }
+                if n >= targets.len() {
+                    // 记不下就**不清标记**：下个 tick 重扫时还会看到它。
+                    overflow = true;
+                    continue;
+                }
+                t.stdin_waiting = false;
+                if poll {
+                    t.ipc_wait_kind = 0;
+                }
+                targets[n] = (p.pid, t.tid);
+                n += 1;
+                woke = true;
             }
             if woke && p.state == ProcState::Sleeping {
                 p.state = ProcState::Running;
             }
         }
-    }
-    for (pid, tid) in targets {
-        crate::sched::wake_thread(pid, tid);
-    }
-}
-
-/// 控制台输入到达时唤醒"有界超时 poll/select"等待者(kind=4)。
-///
-/// 背景:tty 用 `poll(master, stdin, 10ms)` 等输出,同时把 kbdout 共享环
-/// 当第三路输入源——共享环没有 poll 语义,键盘事件唤不醒等待者,只能等
-/// 超时到点才被消费。单核 TCG 下实测每字符固定多付一次超时睡眠,表现
-/// 为"打一个字顿一下"。这里在键盘 IRQ 路径把 kind=4 的等待者叫醒:
-/// poll 提前返回 → 调用方(rescan 后没就绪会**继续睡到原 deadline**)回
-/// 环顶抽一次 kbdout,输入延迟从 ~10ms 降到一次调度往返。
-///
-/// IRQ 安全:与 wake_stdin_readers 同一纪律——只拿进程表自旋锁、用栈上
-/// 固定数组收起目标、出了锁再 wake_thread。bounded 8 个足够(控制台只有
-/// 一个 tty),多出来的下一个 tick 兜底。
-pub fn wake_poll_waiters() {
-    use process::{ProcState, ThreadState};
-    let mut targets = [(0u32, 0u32); 8];
-    let mut n = 0usize;
-    {
-        let mut procs = process::table_locked();
-        for p in procs.iter_mut() {
-            if matches!(
-                p.state,
-                ProcState::Free | ProcState::Exiting | ProcState::Zombie
-            ) {
-                continue;
-            }
-            for t in p.threads.iter_mut() {
-                if t.ipc_wait_kind == 4 && t.state == ThreadState::Blocked {
-                    t.ipc_wait_kind = 0;
-                    if n < targets.len() {
-                        targets[n] = (p.pid, t.tid);
-                        n += 1;
-                    }
-                }
-            }
-        }
+        n
+    })?;
+    if overflow {
+        INPUT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     for (pid, tid) in targets.iter().take(n) {
-        crate::sched::wake_thread(*pid, *tid);
+        crate::sched::wake_thread_irq_safe(*pid, *tid);
     }
+    Some(())
 }
 
 /// pointer_poll():取 "usbmouse" 环最新绝对定位报表并渲染内核指针覆盖层。

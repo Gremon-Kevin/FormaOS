@@ -958,6 +958,9 @@ pub fn tick() {
     crate::prof::tick(); // 临时:syscall/PF top 榜
     tick_stage_set(2);
     crate::prof::tick_begin(); // 临时:tick 分段计时
+    // 输入 IRQ 撞上进程表锁时被推迟的 stdin/poll 唤醒（0005 §12.82）。
+    // 放在 irq_wake_flush 之前：本步新寄存的延迟唤醒能在同一个 tick 冲掉。
+    crate::syscall::flush_input_wakes();
     // IRQ 延迟唤醒冲刷(见 wake_thread_irq_safe):xhci/ahci 等设备 IRQ
     // 里撞上表锁被占用的唤醒都寄存在这里,tick 开头 try 冲掉。
     irq_wake_flush();
@@ -2991,6 +2994,8 @@ pub fn tick_ap() {
     // 存量修复:AP 本核当前线程簿记(优先级衰减/DEADLINE 预算),与 BSP
     // tick() 对齐——此前这些只在 BSP 跑,AP 线程绕过全部节流。
     tick_current_thread_bookkeeping(crate::time::ticks());
+    // 输入唤醒只在 BSP tick 冲刷会漏掉"BSP 恰好不在 tick"的窗口:AP 也补一次。
+    crate::syscall::flush_input_wakes();
     if crate::percpu::tick_slice(QUANTUM) && !fifo_holds_cpu() {
         set_resched(true);
     }

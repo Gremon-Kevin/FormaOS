@@ -880,6 +880,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                         t.state = crate::process::ThreadState::Running;
                     }
                 }
+                // **必须先放锁再拷用户内存**：`copy_to_user` 逐页走
+                // `with_user_space` → `table_locked()`，本核已持有 PROCS 时
+                // 就是同核重入 → 自旋到死（0005 §12.83 的现场）。
+                drop(procs);
                 let n = (data.len() as u32).min(len) as usize;
                 if n > 0 && copy_to_user(buf_ptr, &data[..n]).is_err() {
                     return EFAULT;

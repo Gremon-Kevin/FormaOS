@@ -4367,6 +4367,122 @@ framebuffer 是 u32 数组，按小端展开成 4 个字节：
 终端侧不需要额外处理：串口流一直是标准 ANSI，修好 framebuffer 的两处后
 两边颜色一致；`\x1b[0m` 仍由终端主题决定（与任何终端程序一致）。
 
+### 12.82 偶发整机停摆：输入 IRQ 用**阻塞**进程表锁（2026-11-16）
+
+现象：任意用例偶发"串口静默 30 s"（25%–75% 不等）。QEMU `info registers`：
+
+```
+CPU#0 RIP -> SpinLock<Vec<Process>>::lock+0x272   （pause 自旋，IF=0，HLT=0）
+CPU#1 RIP -> exc_pf+0x1bc                        （callq SpinLock::lock，IF=0）
+```
+
+两核都在等 `PROCS`，而**没有任何核持有它并继续推进**——典型的
+"本核自锁"。
+
+#### 根因
+
+`wake_stdin_readers()` / `wake_poll_waiters()` 用的是阻塞的
+`process::table_locked()`，而它们只在**中断上下文**被调用：
+
+* 串口 RX（IRQ4，`idt_entry.rs` 的 `36 =>` 分支，每个输入字节一次）；
+* 键盘/HID（`kbdout::feed` / `feed_utf8`，xHCI IRQ）。
+
+0x81 系统调用路径是 `PROCS` 最频繁的持有者。只要输入 IRQ 恰好打断**本核**
+正在持锁的系统调用，处理器就会自旋等一个"只有等 IRQ 返回才可能释放"的
+锁：本核自锁，另一个核的 #PF 也要 `PROCS`（`exc_pf` 的 COW/demand-paging
+路径）→ 两核一起停。输入越频繁命中率越高，正好解释"跑十几条命令后偶发"。
+
+`wake_poll_waiters` 的注释写着"IRQ 安全:只拿进程表自旋锁"——这正是误解：
+自旋锁对**别的核**安全，对"本核被打断的持有者"不安全。同文件里
+`tick_current_thread_bookkeeping` 早就按正确纪律写成 `try_with_table`。
+
+另外 `wake_stdin_readers` 还在 IRQ 里 `Vec::push`（堆分配）：若打断的正是
+分配器内部，会换一把锁死锁。
+
+#### 修复
+
+* 两个函数合并为 `wake_input_waiters()`（调用点永远成对出现）：进程表锁
+  只 `try`，拿不到就置 `INPUT_WAKE_PENDING`，由 `tick()` / `tick_ap()`
+  里的 `flush_input_wakes()` 重扫（≤10 ms，最坏丢一次即时性，不丢唤醒）。
+* 目标收集改用栈上固定数组（16），溢出时**不清标记**，下个 tick 继续。
+* 唤醒改走 `sched::wake_thread_irq_safe()`：它自己也是 try + 延迟环
+  （`IRQ_WAKES`），绝不阻塞。
+
+#### 验证
+
+`bootprobe` / `shfeat` / `editor` / `cjk` / `forktest` 连续浸泡，观察
+`Sched 3`（syscall 卡 3 s）与串口静默是否消失。
+
+### 12.83 同核重入 PROCS：持锁 `copy_to_user` + "从 idle 偷锁"的误判（2026-11-16）
+
+§12.82 之后仍偶发（8 次浸泡 1 次失败）。dump 换了签名：
+
+```
+CPU#0 RIP -> SpinLock<Vec<Process>>::lock+0x274   （pause 自旋）
+CPU#1 RIP -> SpinLock<Vec<Process>>::try_lock+0xfb（check_reentry 诊断中）
+串口最后一行：[LOCK] stole_from_idle owner=0x1
+```
+
+CPU1 的 `check_reentry` 判定 `owner == 本核 + 1`——**同核重入**，不是跨核争用。
+
+#### A. 持锁 `copy_to_user`：`copy_to_user` 自己也要 PROCS
+
+`copy_to_user` / `copy_from_user` 逐页走 `with_user_space` →
+`process::table_locked()`（0005 §12.71 的逐页语义）。而这两处把 guard 声明在
+外层块里，`copy_to_user` 时 guard 仍然活着：
+
+* `syscall/sys_fs.rs` 的 TCP/PortRecv 读（"双检"命中、直接把已到达的数据
+  交给用户的分支）；
+* `syscall/sys_socket.rs` 的 `recv` 同款分支。
+
+于是本核先持 PROCS，再调 `copy_to_user` → 再次 `table_locked()` → 自旋等
+自己 → 整机停。修法：拷用户内存之前显式 `drop(procs)`。
+
+为了不再靠人眼，加了一次静态审计（"持 PROCS 期间调用会再次获取 PROCS 的
+函数"）：除这两处外，`with_table` 闭包、`wake_thread`、`cancel_syscall_replay`、
+`yield_current`、`fd_entry`/`current_proc_slot` 均干净。
+
+#### B. `report_slow` 的"从 idle 偷锁"会误判
+
+`SpinLock::report_slow` 在自旋约几十毫秒后，若发现持有者 CPU 的
+`IN_IDLE == 1`，就强行清 `owner`/`locked` 把锁"偷"过来。前提是"睡在 idle
+的核不可能在临界区"——**不成立**：`idle_loop` 在 `sti; hlt` 之前就置了
+`IN_IDLE`，而 idle 核的 IRQ handler（`idle_wakeup_check`，它正是靠
+`in_idle()` 判断要不要切换）会在那个窗口里合法地拿 PROCS。
+
+偷锁的后果是灾难性的：两个核同时进临界区，`Vec<Process>` 被并发改写；
+更糟的是原持有者的 `Drop` 稍后会把 `locked` 清掉——而那时锁可能已经被
+第三个上下文持有。dump 里 CPU1 "自己持有又重入"的怪状态就是这类串扰。
+
+修法：把偷锁从 `report_slow`（几十毫秒）挪到 `STEAL_SPINS = SLOW_SPINS*64`
+（秒级），并在动手前连续两次确认 `IN_IDLE[owner]==1`。秒级阈值下，任何
+"handler 短暂持锁"都不可能被误判；真正的"持锁者睡死"仍能回收。
+
+#### C. 让下一次现场自己说话
+
+* `process::table_locked` / `with_table` / `try_with_table` 全部
+  `#[track_caller]`，进入自旋**之前**打印
+  `[PROCS] REENTRY at src/....rs:NNN`（无堆、无锁，直接串口）。
+* `report_slow` 追加 `[LOCK] slow owner_cpu=` / `owner_rip=`；
+  `steal_from_idle` 追加持有者最后一条 trap RIP。
+
+#### D. 残余（下一次现场）
+
+修完 A/B 后 10 次浸泡仍有 3 次失败，但**签名变了**，且都不是 PROCS 死锁：
+
+* `_soak_2`：CPU0 停在
+  `try_with_table::<(), clear_in_transit::closure>`，CPU1 `HLT=1`（idle），
+  串口停在**早期启动**（`[GPT] root partition` 之后）——像 trap 出口/调度
+  的活锁（反复 `pick_next → clear_in_transit` 不推进），不是等锁。
+* `_soak_4`：CPU0 在 `PROCS::lock` 的 `pause`，CPU1 RIP 正好在 `exc_pf`
+  **入口**（`+0x0`）——更像用户态缺页风暴/反复投递，而不是持锁不还。
+* `_soak_7`：等不到 shell 提示符（早期启动静默）。
+
+下一步取证入口已就位：`[PROCS] REENTRY at file:line`、`[LOCK] slow
+owner_cpu/owner_rip`、`[LOCK] stole holder rip`，以及 `Sched 1/2`
+（持锁调度）。注意 `report_slow` 的 12 条限流会连自愈一起关掉——若怀疑
+`freed_stale` 没生效，先把它改成"限流只作用于打印，不影响回收"。
+
 
 
 

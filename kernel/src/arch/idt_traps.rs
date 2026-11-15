@@ -113,6 +113,12 @@ unsafe fn serial_str(s: &str) {
     }
 }
 
+/// 公开的纯文本诊断输出（无堆分配、无锁）：给"同核重入"这类必须
+/// 在自旋之前给出可读调用点的路径使用。
+pub fn serial_text(s: &str) {
+    unsafe { serial_str(s) }
+}
+
 /// 整行互斥（见 SERIAL_LOCK）：跨核并发写 COM1 会按字节交错。
 fn with_serial_lock(f: impl FnOnce()) {
     unsafe {

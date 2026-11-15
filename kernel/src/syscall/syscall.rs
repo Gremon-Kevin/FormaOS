@@ -874,7 +874,7 @@ mod sys_socket;
 pub(crate) mod sys_time;
 pub(crate) mod sys_udrv;
 
-pub use sys_io::{free_fds, init_stdio, wake_poll_waiters, wake_stdin_readers};
+pub use sys_io::{flush_input_wakes, free_fds, init_stdio, wake_input_waiters};
 pub use sys_ptrace::{ptrace_stop_for_wait, ptrace_syscall_enter};
 pub use sys_signal::deliver_signals;
 

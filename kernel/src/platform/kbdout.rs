@@ -137,9 +137,9 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
         emit_bytes(frame, &out[..n]);
         // 控制台输入到了:kbdout 是共享环(无 poll 语义),必须显式叫醒
         // 正在做有界超时 poll 的消费者(tty),否则它要等满 poll 超时才
-        // 来消费——单核下单字符延迟就是这个超时。
-        crate::syscall::wake_poll_waiters();
-        crate::syscall::wake_stdin_readers();
+        // 来消费——单核下单字符延迟就是这个超时。stdin 读端同理。
+        // IRQ 上下文:只 try 表锁,拿不到就由 tick 重扫（0005 §12.82）。
+        crate::syscall::wake_input_waiters();
     }
 }
 
@@ -155,8 +155,7 @@ pub fn feed_utf8(data: &[u8]) {
         return;
     }
     emit_bytes(frame, data);
-    crate::syscall::wake_poll_waiters();
-    crate::syscall::wake_stdin_readers();
+    crate::syscall::wake_input_waiters();
 }
 
 /// boot 时创建 "kbdout" 共享环(tty 按名 lookup+attach,与旧协议一致)。
