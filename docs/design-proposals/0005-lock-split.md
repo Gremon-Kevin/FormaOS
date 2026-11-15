@@ -4147,6 +4147,16 @@ dynrt 随即以 0 退出。下一步应在 `editor`/`highlight`/`prompt` 的回�
 查越界写（`ed.buf`、`prompt_buf`、`expanded` 都在栈上），并用
 `-Zsanitizer`/canary 或 `mprotect` 守卫页抓第一次越界，而不是继续盯 exit。
 
+**2026-11-15 追加（双通道探针）**：把 `main` 结尾与 EOF 的取证各加一条
+**fd1** 输出（pty→串口）后复现：退出时 **fd1 与 udrv 两条都没有**，
+而同一时刻回显（同样走 fd1）一直正常。所以既不是 main 正常返回、也不是
+EOF——控制流是从别处跳进 `SYS_EXIT` 的（野返回地址）。这与此前
+`LAST_TRAP_RIP` 三次都是同一页内偏移（`0x…f53`）一致：不是随机值，
+而是某个固定代码点，最可能是 dynrt trampoline 里 `call main` 之后那条
+`sc::exit(0)`。下一步优先验证"子进程写自己的 COW 栈时把父进程（shell）
+的栈写坏"这条路径（`forktest` 只覆盖了数据页，没覆盖"父进程正在用的栈页"）。
+
+
 
 #### B. 启动期"服务起来了但登录提示永远不出现"
 

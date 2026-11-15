@@ -85,6 +85,9 @@ fn main() {
     history::hist_flush();
     // 取证（0005 §12.70）：正常退出（read_line 返回 Err 后 break）也必须留一行，
     // 否则"shell 静默消失"分不清是这条路径还是别处 exit(0)。
+    // 双通道：fd1（pty→串口）与 udrv 各一条。现场出现过"只有 udrv 可用/不可用"
+    // 的歧义，两条都打才能区分"main 没走到这里"与"udrv 那一刻失败"。
+    io::puts(b"[sh] exit: main loop ended (fd1)\n");
     {
         let m = b"[sh] exit: main loop ended\n";
         unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };

@@ -37,6 +37,7 @@ fn read_byte(deadline: Option<u64>) -> Option<u8> {
             // 现场（0005 §12.70）：登录后首条命令打一半，shell 收到 0 字节结束
             // 会话（sysmgr 报 "login exited code=0"）。EOF 只应发生在 master
             // 全关；这里必须能区分"真 EOF"与"读路径给了 0"。
+            crate::io::puts(b"\r\n[sh] session end: read(0)=0 (fd1)\n");
             diag(b"\r\n[sh] session end: read(0) returned 0 (EOF)\n");
             return None; // EOF(pty 关闭)
         }
