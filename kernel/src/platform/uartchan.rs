@@ -86,6 +86,11 @@ pub fn push(b: u8) {
     let tail = unsafe { core::ptr::read_volatile(header(ptr).add(1)) };
     let next = (tail + 1) & (UART_BUF_SIZE as u32 - 1);
     if next == head {
+        // 满，丢弃。这是输入链路唯一的丢字节点，必须留痕（少见，采样 8 条）。
+        static ND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if ND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::diag::emit(crate::diag::Domain::Input, 1, b as u64, 0, 0);
+        }
         return; // 满，丢弃
     }
     unsafe {

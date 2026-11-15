@@ -424,6 +424,8 @@ impl PendingInput {
             self.stuck = self.stuck.saturating_add(1);
             if self.stuck >= 50 {
                 IN_DROPS.fetch_add(self.len as u64, core::sync::atomic::Ordering::Relaxed);
+                let msg = format!("[tty] pending drop len={} stuck={}\n", self.len, self.stuck);
+                diag(msg.as_bytes());
                 self.len = 0;
                 self.stuck = 0;
             }
@@ -606,6 +608,7 @@ fn main() {
             });
             if n == 0 {
                 // EOF/HUP：只暂停 ~500ms（不能永久停用，见上方注释）。
+                diag(b"[tty] stdin EOF, pause 500ms\n");
                 stdin_open = false;
                 stdin_skip_iters = 50;
             } else if n < 0 {
@@ -643,7 +646,11 @@ fn main() {
                         }
                         libtty::LineEvent::RawByte(b) => {
                             let bb = [b];
-                            let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                            let r = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                            if r != 1 {
+                                let msg = format!("[tty] rawbyte drop b=0x{:02x} r={}\n", b, r);
+                                diag(msg.as_bytes());
+                            }
                         }
                         libtty::LineEvent::Ignore => {}
                     }
@@ -705,7 +712,11 @@ fn main() {
                     out_serial_gpu(&ebuf[..elen]);
                     elen = 0;
                     let bb = [b];
-                    let _ = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                    let r = unsafe { libc::write(mfd as i32, bb.as_ptr() as *const libc::c_void, 1) };
+                    if r != 1 {
+                        let msg = format!("[tty] rawbyte(kbd) drop b=0x{:02x} r={}\n", b, r);
+                        diag(msg.as_bytes());
+                    }
                 }
                 libtty::LineEvent::Ignore => {}
             }
