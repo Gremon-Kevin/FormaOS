@@ -311,6 +311,29 @@ pub(crate) fn take_replay_nr() -> u64 {
     REPLAY_NR[cpu].swap(0, Ordering::Relaxed) as u64
 }
 
+/// 本核最近一次 dispatch 里是否**回退过**用户 RIP（阻塞重放）。
+///
+/// 只有置位时才需要在 trap 出口做"RIP 是否还停在 `syscall` 指令"的检查；
+/// 常驻检查要在每个 syscall 上多读一次用户内存（还要拿进程表锁），代价太大。
+static REWOUND: [core::sync::atomic::AtomicBool; 64] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 64];
+
+pub(crate) fn note_rewound() {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu < REWOUND.len() {
+        REWOUND[cpu].store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_rewound() -> bool {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu < REWOUND.len() {
+        REWOUND[cpu].swap(false, Ordering::Relaxed)
+    } else {
+        false
+    }
+}
+
 /// 这个用户 RIP 是否停在一条 `syscall` 指令上？
 ///
 /// 用于 trap 出口的安全网（0005 §12.79.A4）：如果某个路径把 RIP 回退到
@@ -373,6 +396,8 @@ pub(crate) fn cancel_syscall_replay() {
         if restore != 0 {
             (*fr).rip = restore;
         }
+        // 回滚已完成：清掉"本核回退过"标记，trap 出口不必再做安全网检查。
+        take_rewound();
     }
 }
 
@@ -440,6 +465,9 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
         unsafe {
             if dec {
                 (*fr).rip = rip.wrapping_sub(2);
+                // 记下"本核这次 dispatch 回退过 RIP"，trap 出口据此决定是否
+                // 需要做安全网检查（见 idt_entry 的 0x81 分支）。
+                note_rewound();
             }
             (*fr).rax as i32
         }

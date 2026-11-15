@@ -445,17 +445,19 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 let ret = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
                 crate::syscall::watch_leave();
                 let rp = crate::syscall::take_replay_nr();
+                // 本核这次 dispatch 是否回退过用户 RIP（阻塞重放）。
+                let rewound = crate::syscall::take_rewound();
                 if rp != 0 {
                     f.rax = rp;
                 } else {
-                    // 安全网（0005 §12.79.A4）：RIP 仍停在 `syscall` 指令上，
-                    // 说明某个阻塞路径回退了 RIP 却没还原，而本次调用已经
-                    // 返回了真实结果。若放行，用户态会把返回值当系统调用号
-                    // 再执行一次（read 返回 1 → SYS_EXIT(0)）。
-                    //
-                    // 只在 `ret != nr` 时动手：合法的"阻塞重放"返回的正是
-                    // syscall 号（rip 本来就该停在 syscall 指令上）。
-                    if ret as u64 != nr_in && crate::syscall::is_at_syscall_instruction(f.rip) {
+                    // 安全网（0005 §12.79.A4）：回退过 RIP、但本次调用已经
+                    // 返回了真实结果（ret != nr），且 RIP 仍停在 `syscall`
+                    // 指令上——说明回退没被还原。若放行，用户态会把返回值
+                    // 当系统调用号再执行一次（read 返回 1 → SYS_EXIT(0)）。
+                    if rewound
+                        && ret as u64 != nr_in
+                        && crate::syscall::is_at_syscall_instruction(f.rip)
+                    {
                         {
                             static NS: core::sync::atomic::AtomicU32 =
                                 core::sync::atomic::AtomicU32::new(0);
