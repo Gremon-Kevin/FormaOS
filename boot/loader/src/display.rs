@@ -26,6 +26,22 @@ struct FrameDisplay {
     bytes_per_pixel: usize,
     width: usize,
     height: usize,
+    /// GOP 像素格式:Bgr 屏内存字节序 [B,G,R,X],Rgb 屏 [R,G,B,X]。
+    bgr: bool,
+}
+
+/// 按 GOP 像素格式打包 32 位像素。
+///
+/// 此前无条件按 BGR 写(`Rgb888::into_storage().to_le_bytes()`),在报告
+/// `PixelFormat::Rgb` 的实机上红蓝互换;QEMU/OVMF 报 Bgr,所以只在实机
+/// 暴露。内核与用户态 console 也用同一口径(见 kernel vga.rs /
+/// libsystem fbconsole.rs 的 resolve_color)。
+fn pack_pixel(color: Rgb888, bgr: bool) -> [u8; 4] {
+    if bgr {
+        [color.b(), color.g(), color.r(), 0]
+    } else {
+        [color.r(), color.g(), color.b(), 0]
+    }
 }
 
 impl FrameDisplay {
@@ -45,6 +61,7 @@ impl FrameDisplay {
         let bytes_per_pixel = 4usize;
         let mut buffer = Vec::new();
         buffer.resize(stride.saturating_mul(height).saturating_mul(4), 0);
+        let bgr = matches!(info.pixel_format(), PixelFormat::Bgr);
         Self {
             fb_ptr: fb.as_mut_ptr(),
             buffer,
@@ -52,6 +69,7 @@ impl FrameDisplay {
             bytes_per_pixel,
             width,
             height,
+            bgr,
         }
     }
 
@@ -97,15 +115,22 @@ impl FrameDisplay {
         }
         let offset = (y * self.stride + x) * self.bytes_per_pixel;
         if alpha == 255 {
-            self.buffer[offset..offset + 4].copy_from_slice(&color.into_storage().to_le_bytes());
+            let px = pack_pixel(color, self.bgr);
+            self.buffer[offset..offset + 4].copy_from_slice(&px);
             return;
         }
         let a = alpha as u32;
         let inv = 255 - a;
-        let b = (self.buffer[offset] as u32 * inv + color.b() as u32 * a) / 255;
-        let g = (self.buffer[offset + 1] as u32 * inv + color.g() as u32 * a) / 255;
-        let r = (self.buffer[offset + 2] as u32 * inv + color.r() as u32 * a) / 255;
-        self.buffer[offset..offset + 4].copy_from_slice(&[b as u8, g as u8, r as u8, 0xFF]);
+        let (or, og, ob) = if self.bgr {
+            (self.buffer[offset + 2], self.buffer[offset + 1], self.buffer[offset])
+        } else {
+            (self.buffer[offset], self.buffer[offset + 1], self.buffer[offset + 2])
+        };
+        let r = (or as u32 * inv + color.r() as u32 * a) / 255;
+        let g = (og as u32 * inv + color.g() as u32 * a) / 255;
+        let b = (ob as u32 * inv + color.b() as u32 * a) / 255;
+        let px = pack_pixel(Rgb888::new(r as u8, g as u8, b as u8), self.bgr);
+        self.buffer[offset..offset + 4].copy_from_slice(&px);
     }
 
     fn capture_region(&self, x: usize, y: usize, width: usize, height: usize) -> Vec<u8> {
@@ -158,7 +183,8 @@ impl DrawTarget for FrameDisplay {
                 continue;
             }
             let off = (y as usize * self.stride + x as usize) * self.bytes_per_pixel;
-            self.buffer[off..off + 4].copy_from_slice(&color.into_storage().to_le_bytes());
+            let px = pack_pixel(color, self.bgr);
+            self.buffer[off..off + 4].copy_from_slice(&px);
         }
         Ok(())
     }

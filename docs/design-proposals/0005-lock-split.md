@@ -4300,6 +4300,74 @@ IRR。于是：
 3. `zombie_reschedule_from_exception` 的 hlt 循环补上入睡前自愈（另两个
    hlt 点早就有）。
 
+### 12.81 彩色"反色"：BGR/RGB 分支写反 + ANSI 色号直接当 CGA 索引（2026-11-16）
+
+现象：实机/模拟器的 framebuffer 上颜色不对，和终端（PowerShell、`-serial stdio`）
+里看到的同一段输出"红蓝对调"。最硬的证据是编辑器状态行——它发的是真彩
+`48;2;32;40;64`（深藏青），QEMU `screendump` 的 PPM 里却是 `rgb(64,40,32)`
+（棕色）：
+
+```
+修前  rgb(64,40,32) x47955      ← 红蓝互换
+修后  rgb(32,40,64) x47955
+```
+
+两个独立的错误叠在一起。
+
+#### 12.81.1 `resolve_color` 的 BGR/RGB 分支反了
+
+framebuffer 是 u32 数组，按小端展开成 4 个字节：
+
+* `PixelFormat::Bgr`（GOP `PixelBlueGreenRedReserved8BitPerColor`，QEMU/OVMF
+  与 virtio-gpu 的 `B8G8R8X8` 都是它）要求内存 `[B,G,R,X]`，即
+  `(r<<16)|(g<<8)|b`；
+* `PixelFormat::Rgb` 要求内存 `[R,G,B,X]`，即 `(b<<16)|(g<<8)|r`。
+
+`kernel/src/graphics/vga.rs` 与 `userspace/libs/libsystem/src/fbconsole.rs` 的
+`resolve_color` 两处**都反着写**：`bgr=true` 时发 `(b<<16)|(g<<8)|r`。驱动侧的
+注释其实一直写的是正确口径（`virtio_gpu/src/driver.rs`："`color()` returns
+0x00RRGGBB when bgr=true"），是 `resolve_color` 与注释不符。
+
+引导器也有一份：`boot/loader/src/display.rs` 无条件
+`Rgb888::into_storage().to_le_bytes()`（= BGR 字节序），完全不看 GOP 报的
+`PixelFormat`。QEMU 报 Bgr 所以看不出来，实机若报 Rgb，**开机菜单就已经红蓝
+互换**。现在 `FrameDisplay` 记录 `bgr` 并按格式打包（`pack_pixel`），
+`blend_pixel` 的半透明路径也按同一口径读写。
+
+#### 12.81.2 ANSI 色号被直接当成 CGA 索引
+
+`concore` 的 SGR 解析原来是 `30..=37 => Palette(p - 30)`。但两套顺序不同：
+
+* ANSI：黑 红 绿 黄 蓝 紫 青 白（红=1、蓝=4）
+* CGA 硬件调色板：黑 蓝 绿 青 红 紫 棕 白（蓝=1、红=4）
+
+于是 ANSI 红(31) 渲染成蓝、ANSI 蓝(34) 渲染成红、ANSI 青(36) 渲染成蓝。
+亮色 `90..=97` / `100..=107` 同样错位。
+
+之所以只暴露了真彩/256 色，是因为**两个错误在 8 个基色上大体互相抵消**：
+`palette_rgb(n)` 的 R/B 被 `resolve_color` 再换一次，恰好回到 ANSI 期望值
+（提示符 `44` 蓝底看着一直是蓝的）。只有 R/B 不对称的颜色（真彩、256 色
+立方体、`38;5;117` 这类高亮）和 ANSI 3/6（黄/青）露馅。
+
+修复：`concore::ansi16_to_cga` 给出 ANSI→CGA 的映射表，`30..=37` /
+`40..=47` / `90..=97` / `100..=107` 全部经它换算；`38;5;n` / `48;5;n` 的
+`n < 16` 也换算（xterm 256 色表的前 16 项就是 ANSI 16 色），`n >= 16` 原样。
+`ColorSlot::Palette(n)` 从此**统一表示 CGA 索引**，`legacy_style` 的 attr
+半字节语义不变。
+
+#### 12.81.3 验证
+
+* `concore` 单测：`sgr_basic_fg_color` / `sgr_background_colors` /
+  `sgr_256_color` / `ansi16_to_cga_swaps_red_and_blue_only`（20 passed）。
+* `boot/test/cases/editor.js` 增加像素断言：编辑器运行期间截图，要求
+  `rgb(32,40,64)` 像素数 > `rgb(64,40,32)`，且前者不少于 1000。这样通道顺序
+  写反会直接让 `editor` 用例失败，而不是靠人眼。
+* 实机/模拟器回归：`bootprobe` + 16 用例全绿。
+
+终端侧不需要额外处理：串口流一直是标准 ANSI，修好 framebuffer 的两处后
+两边颜色一致；`\x1b[0m` 仍由终端主题决定（与任何终端程序一致）。
+
+
 
 
 

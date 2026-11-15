@@ -396,10 +396,11 @@ impl AnsiParser {
                 24 => style.underline = false,
                 25 => style.blink = false,
                 27 => style.reverse = false,
-                30..=37 => style.fg = ColorSlot::Palette((p - 30) as u8),
-                40..=47 => style.bg = ColorSlot::Palette((p - 40) as u8),
-                90..=97 => style.fg = ColorSlot::Palette((p - 90 + 8) as u8),
-                100..=107 => style.bg = ColorSlot::Palette((p - 100 + 8) as u8),
+                // ANSI 色号 → CGA 索引(红蓝顺序不同,见 ansi16_to_cga)。
+                30..=37 => style.fg = ColorSlot::Palette(ansi16_to_cga((p - 30) as u8)),
+                40..=47 => style.bg = ColorSlot::Palette(ansi16_to_cga((p - 40) as u8)),
+                90..=97 => style.fg = ColorSlot::Palette(ansi16_to_cga((p - 90 + 8) as u8)),
+                100..=107 => style.bg = ColorSlot::Palette(ansi16_to_cga((p - 100 + 8) as u8)),
                 38 => {
                     if let Some((slot, adv)) = self.extended_color(i, val) {
                         style.fg = slot;
@@ -431,7 +432,11 @@ impl AnsiParser {
         match mode {
             5 => {
                 let n = val(i + 2) as u8;
-                Some((ColorSlot::Palette(n), 2))
+                // xterm 256 色表的前 16 项就是 ANSI 16 色(红=1、蓝=4),
+                // 而 palette_rgb 的 0..16 是 CGA 硬件顺序,必须同 SGR
+                // 一样换算;17.. 是标准立方体/灰阶,原样使用。
+                let idx = if n < 16 { ansi16_to_cga(n) } else { n };
+                Some((ColorSlot::Palette(idx), 2))
             }
             2 => {
                 let r = val(i + 2) as u8;
@@ -447,6 +452,28 @@ impl AnsiParser {
 impl Default for AnsiParser {
     fn default() -> Self {
         AnsiParser::new()
+    }
+}
+
+/// ANSI SGR 颜色号(0..7)→ CGA 调色板索引。
+///
+/// 两套顺序**不同**:ANSI 是 黑红绿黄蓝紫青白(红=1、蓝=4),CGA 硬件
+/// 调色板是 黑蓝绿青红紫棕白(蓝=1、红=4)。`30..=37` 直接相减会把红蓝
+/// 对调——提示符 `44`(蓝底)变红底,`38;5;117` 的浅蓝高亮变橙。此前的
+/// BGR/RGB 分支也正好反着,两个错在 8 个基色上恰好互相抵消,所以 16 色
+/// 看着"对",只有 256 色/真彩(如 `48;2;32;40;64`)露馅(实机截图
+/// `rgb(64,40,32)`)。
+const ANSI_TO_CGA: [u8; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
+/// 亮色 90..97 / 100..107 同构,索引 +8。
+const ANSI_TO_CGA_BRIGHT: [u8; 8] = [8, 12, 10, 14, 9, 13, 11, 15];
+
+/// ANSI 16 色号(0..15,xterm 256 色表的前 16 项就是它)→ CGA 索引。
+#[inline]
+pub fn ansi16_to_cga(n: u8) -> u8 {
+    if n < 8 {
+        ANSI_TO_CGA[n as usize]
+    } else {
+        ANSI_TO_CGA_BRIGHT[(n & 7) as usize]
     }
 }
 
@@ -591,10 +618,15 @@ mod tests {
 
     #[test]
     fn sgr_basic_fg_color() {
+        // ANSI 31 = 红 → CGA 4;CGA 1 是蓝。这两套顺序不同,不能直接相减。
         let s = run_sgr(b"\x1b[31m");
-        assert_eq!(s.fg, ColorSlot::Palette(1));
+        assert_eq!(s.fg, ColorSlot::Palette(4));
         let s = run_sgr(b"\x1b[94m");
-        assert_eq!(s.fg, ColorSlot::Palette(12));
+        assert_eq!(s.fg, ColorSlot::Palette(9));
+        let s = run_sgr(b"\x1b[34m");
+        assert_eq!(s.fg, ColorSlot::Palette(1));
+        let s = run_sgr(b"\x1b[97m");
+        assert_eq!(s.fg, ColorSlot::Palette(15));
     }
 
     #[test]
@@ -603,6 +635,28 @@ mod tests {
         assert_eq!(s.fg, ColorSlot::Palette(200));
         let s = run_sgr(b"\x1b[48;5;17m");
         assert_eq!(s.bg, ColorSlot::Palette(17));
+        // 256 色表的前 16 项是 ANSI 16 色,同样要换算红蓝。
+        let s = run_sgr(b"\x1b[38;5;1m");
+        assert_eq!(s.fg, ColorSlot::Palette(4));
+        let s = run_sgr(b"\x1b[38;5;12m");
+        assert_eq!(s.fg, ColorSlot::Palette(9));
+        let s = run_sgr(b"\x1b[38;5;15m");
+        assert_eq!(s.fg, ColorSlot::Palette(15));
+    }
+
+    #[test]
+    fn ansi16_to_cga_swaps_red_and_blue_only() {
+        assert_eq!(ansi16_to_cga(0), 0); // 黑
+        assert_eq!(ansi16_to_cga(1), 4); // 红
+        assert_eq!(ansi16_to_cga(2), 2); // 绿
+        assert_eq!(ansi16_to_cga(3), 6); // 黄(棕)
+        assert_eq!(ansi16_to_cga(4), 1); // 蓝
+        assert_eq!(ansi16_to_cga(5), 5); // 紫
+        assert_eq!(ansi16_to_cga(6), 3); // 青
+        assert_eq!(ansi16_to_cga(7), 7); // 白
+        assert_eq!(ansi16_to_cga(9), 12); // 亮红
+        assert_eq!(ansi16_to_cga(12), 9); // 亮蓝
+        assert_eq!(ansi16_to_cga(15), 15); // 亮白
     }
 
     #[test]
@@ -666,7 +720,10 @@ mod tests {
         let s = run_sgr(b"\x1b[42m");
         assert_eq!(s.bg, ColorSlot::Palette(2));
         let s = run_sgr(b"\x1b[104m");
-        assert_eq!(s.bg, ColorSlot::Palette(12));
+        assert_eq!(s.bg, ColorSlot::Palette(9)); // 亮蓝底
+        // 提示符实际用的 44(蓝底)必须是 CGA 1,否则整条提示符变红底。
+        let s = run_sgr(b"\x1b[44m");
+        assert_eq!(s.bg, ColorSlot::Palette(1));
     }
 
     #[test]
@@ -682,8 +739,8 @@ mod tests {
         let s = run_sgr(b"\x1b[1;4;31;44m");
         assert!(s.bold);
         assert!(s.underline);
-        assert_eq!(s.fg, ColorSlot::Palette(1));
-        assert_eq!(s.bg, ColorSlot::Palette(4));
+        assert_eq!(s.fg, ColorSlot::Palette(4));
+        assert_eq!(s.bg, ColorSlot::Palette(1));
     }
 
     #[test]

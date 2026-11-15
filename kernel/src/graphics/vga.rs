@@ -117,10 +117,15 @@ impl FramebufferConsole {
             ColorSlot::Palette(n) => palette_rgb(n),
             ColorSlot::Rgb(r, g, b) => (r, g, b),
         };
+        // u32 写入 framebuffer 时按小端展开成 4 个字节:
+        //   BGR 屏(GOP PixelBlueGreenRed)要求内存 [B,G,R,X] → (r<<16)|(g<<8)|b
+        //   RGB 屏(GOP PixelRedGreenBlue)要求内存 [R,G,B,X] → (b<<16)|(g<<8)|r
+        // 此前两个分支反着写:16 色基色靠 ANSI 索引的反向错误抵消看不出,
+        // 256 色/真彩(如 48;2;32;40;64)会变成红蓝互换(实测 rgb(64,40,32))。
         if self.bgr {
-            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-        } else {
             ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        } else {
+            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
         }
     }
 

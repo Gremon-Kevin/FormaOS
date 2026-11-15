@@ -292,10 +292,14 @@ impl Ucr {
             ColorSlot::Palette(n) => palette_rgb(n),
             ColorSlot::Rgb(r, g, b) => (r, g, b),
         };
+        // u32 写入 framebuffer 时按小端展开成 4 个字节:
+        //   BGR 屏要求内存 [B,G,R,X] → (r<<16)|(g<<8)|b
+        //   RGB 屏要求内存 [R,G,B,X] → (b<<16)|(g<<8)|r
+        // 与内核 vga.rs 的 resolve_color 同一口径(此前两边都反着写)。
         if self.bgr {
-            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-        } else {
             ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+        } else {
+            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
         }
     }
 
