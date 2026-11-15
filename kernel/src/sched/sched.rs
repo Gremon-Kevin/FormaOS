@@ -3048,6 +3048,13 @@ pub fn idle_loop() -> ! {
         }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
         idle_mark(1);
+    // 入睡前清掉残留的 LAPIC ISR 位（0005 §12.79）：定时器一旦被"接受了但
+    // 没进 handler"地留在 ISR 里，后续 one-shot 全被挡在 IRR；本核接着
+    // `hlt` 就再也收不到定时器，只能等设备中断——启动期表现为某些 10ms
+    // 重试循环拖成数秒、登录提示 300s 才出现。空闲点已经不在任何 handler
+    // 内，这里 EOI 是安全的；heal 内部只在真有残留时才 EOI + 重臂 10ms，
+    // 不会覆盖调度器更近的截止点。
+    heal_stuck_timer_eoi();
     unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
     idle_mark(0);
         crate::percpu::set_in_idle(false);

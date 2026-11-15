@@ -4064,11 +4064,37 @@ harness 的 `type()` 先把字符过一遍 `keysFor()`（空格→`spc`、`>`→
 `shfeat` 也改用提示符同步：原来"发完猜 300 ms 安静"会在 shell 还在读
 输入时灌下一行，输入链路丢字节（`false && ...` 变成 `lse && ...`）。
 
-#### 12.78.5 `RLIMIT_NPROC`：限制设进去了，fork 却没被拒
+#### 12.78.5 `RLIMIT_NPROC`：内核拒绝了 fork，但 libc 把 `-EAGAIN` 当 pid 返回
 
 旧记录说"动态链接下 libc 的 `getrlimit/setrlimit/prlimit64` 不落内核"。
-裸 `syscall 144` 探针否定了这个结论：内核路径正常（读回 `cur=256`），
-`setrlimit(NPROC, 1)` 之后 `getrlimit` 读回确实是 `cur=1`。
-所以缺陷在 `sys_fork` 的 NPROC 检查本身，与动态链接无关。
-（取证：`sys_fork` 里 `Vfs 24` 打 `pid|ruid`、`nproc`、`count`。）
+探针否定了这个结论：`getrlimit` 确实执行 `syscall 144`，`setrlimit` 之后
+读回就是 `cur=1`；`sys_fork` 也确实读到了这个值并按 `count >= nproc`
+返回 `EAGAIN`。
+
+缺陷在 libsystem 的 `fork`：
+
+```rust
+pub extern "C" fn fork() -> pid_t { unsafe { syscall0(SYS_fork) as pid_t } }
+```
+
+内核直通返回的是**负 errno**，于是 `fork()` 在 NPROC 拒绝时返回 **-11**，
+既不等于 -1 也不置 `errno`——调用方的 `fork() == -1` 判错永远不成立
+（`dactest` 因此把"被拒"判成"成功"，`errno` 还是上一条系统调用的旧值）。
+`fork`/`vfork`/`setsid` 统一改为 `errno_wrap(...)`：失败返回 -1 并置 errno。
+
+#### 12.78.6 偶发慢启动：idle 入睡前不清残留 ISR
+
+慢启动现场（`shfeat` 一次 322 s、全量里多个用例 129 s 超时）里，串口
+停在 `[APIC] stuck IRQ EOI (self-heal)`：LAPIC 的 ISR 里留着 vector 40
+（`isr[1]=0x100`、`irr1=0x100`、`tmr en==ex`、`inh=0`），也就是定时器
+"被接受但没进 handler"。此时该核下一次 `sti; hlt` 就再也收不到定时器
+（one-shot 全被 ISR 挡住），只能等设备中断——启动期的 10 ms 重试循环
+因此拖成数秒。
+
+自愈函数只在 trap 出口调用；而"残留 ISR + 紧接着 hlt"这条路径恰好没有
+trap。现在 `idle_loop` 在 `sti; hlt` 之前也调用一次
+`heal_stuck_timer_eoi()`（只在真有残留时 EOI + 重臂 10 ms，不会覆盖调度器
+更近的截止点）。
+
+
 

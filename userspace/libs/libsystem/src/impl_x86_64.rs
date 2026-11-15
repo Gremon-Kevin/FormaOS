@@ -371,7 +371,11 @@ pub extern "C" fn close(fd: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fork() -> pid_t {
-    unsafe { syscall0(SYS_fork) as pid_t }
+    // POSIX: 失败返回 -1 并置 errno。内核直通返回的是**负 errno**
+    // （例如 RLIMIT_NPROC 拒绝 = -EAGAIN）；原实现直接 `as pid_t` 返回
+    // -11，调用方按 `fork() == -1` 判错会漏掉，`errno` 也一直是旧值
+    // （实测 dactest 的 rlimit-nproc 因此永远判不出"被拒"）。
+    errno_wrap(unsafe { syscall0(SYS_fork) }) as pid_t
 }
 
 #[no_mangle]
@@ -4874,7 +4878,8 @@ pub extern "C" fn svc_query(which: u64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn setsid() -> pid_t {
-    unsafe { syscall0(SYS_setsid) as pid_t }
+    // POSIX：失败返回 -1 并置 errno（内核直通是负 errno）。
+    errno_wrap(unsafe { syscall0(SYS_setsid) }) as pid_t
 }
 
 #[no_mangle]
