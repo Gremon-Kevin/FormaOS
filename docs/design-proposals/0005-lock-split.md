@@ -4096,5 +4096,50 @@ trap。现在 `idle_loop` 在 `sti; hlt` 之前也调用一次
 `heal_stuck_timer_eoi()`（只在真有残留时 EOI + 重臂 10 ms，不会覆盖调度器
 更近的截止点）。
 
+### 12.79 交互会话的两个残余形态（未闭环，2026-11-15）
+
+复跑此前失败的 10 个用例后，`aslr/daccheck/editor/fpm/lockstress/
+pselectprobe/semprobe/sigaltprobe` 均已通过；剩 `bootprobe`/`large_symbols`/
+`shfeat` 偶发失败，形态是**同一个**：登录完成、shell 起来了，但会话中途消失
+或整机停住。目前掌握的证据与已排除项：
+
+#### A. shell 在回显命令的途中 `exit(0)`
+
+串口时间线：
+
+```
+ root@formaos ... false > /State/p4x.txt || echo [EV] Sched 6 a=6 b=0
+ [EV] Sched 9 a=6 b=1..3        (进程退出三段)
+ [EV] Tty 2 ×3 (slave_refs 3→0) (退出时关 fd0/1/2)
+ [sysmgr] login exited code=0 status=0 restart=yes
+```
+
+即 pid 6（shell）**正常 exit(0)**，`status=0` 不是信号。已排除：
+
+* 不是 fork 把 0 返回给父进程——加了 `[sh] exec-child/pipe-child pid=N`
+  探针后，所有子进程 pid 都是 7/8/9/12/13，从没出现 6；
+* 不是 EOF/^D——`read_byte` 的两条 EOF 路径都会打
+  `[sh] session end: ...`，串口里没有；
+* 不是输入链路丢字节——tty 的 `pending drop`/`rawbyte drop`/`stdin EOF`
+  探针（§12.78 新增）在该现场**一次都没触发**；
+* 不是 `exit` 内建/`set -e`——两者都会先打自己的 diag。
+
+`Sched 6` 的 `c`（`LAST_TRAP_RIP`）三次都是 `0x…f53`（不同 ASLR 基址、
+相同页内偏移），说明是同一处代码；但它在 `libsystem`/`sh` 的符号表里都
+不对应任何 `exit` 调用点，`LAST_TRAP_RIP` 在 syscall 路径上可能是旧值，
+暂时不能用来定位。
+
+#### B. 启动期"服务起来了但登录提示永远不出现"
+
+串口持续有 `[usbdrv] beat`（内核活着），`[APIC] heal` 偶发，但 300 s 内
+没有 `FormaOS login:`。与 §12.78.6 的定时器卡死同族，但 idle 自愈加上之后
+仍能复现，说明还有第二个让某个服务（tty/login）长期不推进的原因。
+
+两个形态都只在**多用例连续跑**时出现（单独跑 8 次登录循环 7/8 成功，唯一
+失败是宿主 QEMU `code=3` abort），所以下一步优先在 `run_tests` 里做
+"同一镜像、连续 20 次登录+一条管道命令"的浸泡，配合 §12.78 的输入探针和
+`Sched 9` 时间线抓现场。
+
+
 
 
