@@ -36,6 +36,12 @@ const REG_ICR_HIGH: u32 = 0x310; // Interrupt Command Register [63:32]
 const SVR_ENABLE: u32 = 1 << 8;
 const SPURIOUS_VEC: u32 = 0xFF;
 pub const AP_TIMER_VECTOR: u8 = 40;
+/// 跨核唤醒 IPI 的独立向量（0005 §12.80）。
+///
+/// 曾与定时器共用 40：定时器 ISR 位一旦残留，PPR=40 会把同优先级的 IPI
+/// 一起挡在 IRR —— 被唤醒的核永远醒不过来，整机只剩它自己的 tick 在跑。
+/// 独立向量（0xF0，高于 40）保证"叫醒"这条路径永远不被定时器状态影响。
+pub const IPI_VECTOR: u8 = 0xF0;
 const ICR_DM_FIXED: u32 = 0x0000_0000;
 const TIMER_PERIODIC: u32 = 1 << 17;
 const TIMER_DIVIDE_BY_16: u32 = 0b0011;
@@ -101,7 +107,7 @@ pub fn send_ipi(cpu_id: u8) {
     }
     icr_wait();
     write(REG_ICR_HIGH, apic << 24);
-    write(REG_ICR_LOW, ICR_DM_FIXED | AP_TIMER_VECTOR as u32);
+    write(REG_ICR_LOW, ICR_DM_FIXED | IPI_VECTOR as u32);
 }
 
 pub fn lapic_id() -> u8 {

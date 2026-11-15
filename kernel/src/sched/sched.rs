@@ -2514,6 +2514,9 @@ pub fn zombie_reschedule_from_exception() -> ! {
             }
         }
         idle_mark(1);
+        // 与 idle_loop/pick_next 同一纪律：入睡前清掉残留 ISR，否则这一睡
+        // 可能再也收不到定时器/IPI（0005 §12.80）。
+        heal_stuck_timer_eoi();
         unsafe { core::arch::asm!("sti; hlt", options(att_syntax)) };
         idle_mark(0);
     }

@@ -27,6 +27,13 @@ core::arch::global_asm!(
     "irq33_quiet_stub:",
     "    push 33",
     "    jmp trap_common",
+    // 跨核唤醒 IPI（0xF0）：与定时器向量分离。共用向量 40 时，一旦 ISR
+    // 里残留 40，IPI 与定时器同优先级 → 一起被挡在 IRR，被唤醒的核永远
+    // 醒不过来（0005 §12.80）。独立向量保证唤醒永远可投递。
+    ".global irq_ipi_stub",
+    "irq_ipi_stub:",
+    "    push 240",
+    "    jmp trap_common",
     ".global irq4_stub",
     "irq4_stub:",
     "    push 36",
@@ -187,6 +194,7 @@ extern "C" {
     pub(super) fn exc_db_stub();
     pub(super) fn irq0_stub();
     pub(super) fn irq33_quiet_stub();
+    pub(super) fn irq_ipi_stub();
     pub(super) fn irq4_stub();
     pub(super) fn irq9_stub();
     pub(super) fn irq10_stub();
@@ -531,6 +539,13 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 }
             }
             } // dbgwatch 分支的 else
+        }
+        0xF0 => {
+            // 跨核唤醒 IPI：清 ISR 后立刻尝试激活本核队列里的线程。
+            // 只靠 hlt 返回重查是不够的：idle_loop 只做 steal_work（不碰本核
+            // 队列），队列里有活时它会直接再 hlt，线程永远等不到调度点。
+            crate::apic::eoi();
+            crate::sched::idle_wakeup_check();
         }
         _ => {}
     }

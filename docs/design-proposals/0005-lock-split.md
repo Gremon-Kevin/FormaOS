@@ -4140,6 +4140,42 @@ pselectprobe/semprobe/sigaltprobe` 均已通过；剩 `bootprobe`/`large_symbols
 "同一镜像、连续 20 次登录+一条管道命令"的浸泡，配合 §12.78 的输入探针和
 `Sched 9` 时间线抓现场。
 
+### 12.80 唤醒 IPI 与定时器共用向量 40：ISR 残留时整机只剩一颗核在跑
+
+§12.79 的慢启动现场给出了决定性的一组读数（同一时刻、同一颗核）：
+
+```
+[APIC] heal cpu|n=0x0000000100000401      cpu=1, 第 1025 次自愈
+[APIC] heal pid|tid=0x0000000100000000    pid=1(init) 停在这颗核上
+[APIC] heal tmr en=0x1ca38 ex=0x1ca38     115768 次 enter == exit
+[APIC] heal isr[i]|v=0x0000000100000100   ISR 里有 vector 40
+[APIC] heal irr1|2=0x0000010000000000     IRR 里也挂着 vector 40
+[APIC] heal ppr=0x0
+[SCHED] parked_cpu=0x0000000000000001     别的核想把活交给 cpu1
+```
+
+`en==ex` 说明 handler 一次都没进（不是 handler 卡住）；ISR 位却留在
+vector 40 上。而 **`send_ipi` 用的正是 `AP_TIMER_VECTOR`（40）**：LAPIC
+的投递条件是 `vector > PPR`，ISR=40 时 PPR=40，同优先级的 IPI 全部被挡在
+IRR。于是：
+
+* 定时器自己也被挡（同向量），这颗核不再 tick；
+* 别的核发现它队列里有活 → `send_ipi` 想叫醒它 → IPI 同样被挡；
+* 只有更高向量（xHCI MSI 68 之类）能把它唤醒一次，醒来 `heal` 清掉 ISR、
+  重臂，然后又睡——`init` 永远等不到调度点。
+
+修复三处：
+
+1. 唤醒 IPI 改用**独立向量 0xF0**（IDT 新增 `irq_ipi_stub` + `trap_handler`
+   的 `0xF0` 分支：EOI 后调 `idle_wakeup_check()`）。这样"叫醒"永远不被
+   定时器状态影响。
+2. `0xF0` 分支必须显式 `idle_wakeup_check()`：`idle_loop` 只做
+   `steal_work`（不看本核队列），队列里有活时它会直接再 `hlt`，光"醒来"
+   不足以让线程跑起来。
+3. `zombie_reschedule_from_exception` 的 hlt 循环补上入睡前自愈（另两个
+   hlt 点早就有）。
+
+
 
 
 
