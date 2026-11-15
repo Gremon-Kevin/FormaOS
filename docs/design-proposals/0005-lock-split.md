@@ -4156,6 +4156,28 @@ EOF——控制流是从别处跳进 `SYS_EXIT` 的（野返回地址）。这�
 `sc::exit(0)`。下一步优先验证"子进程写自己的 COW 栈时把父进程（shell）
 的栈写坏"这条路径（`forktest` 只覆盖了数据页，没覆盖"父进程正在用的栈页"）。
 
+#### A3. `0x…f53` 的归属：dynlinker 的 finalizer（2026-11-15）
+
+反汇编比对三个镜像后确定：`0x…f53` 是 **`dynlinker.so` 的
+`__dynlinker_fini`** 里那条 `syscall`（`0x58f4c: movl $1,%eax; 0x58f51:
+syscall`）。动态程序调用 `SYS_EXIT` 时，内核会先把返回帧改写成进入注册的
+finalizer（`__dynlinker_fini(code)`），它跑完进程 finalizer 再 `os::exit(code)`
+——所以 **`LAST_TRAP_RIP` 永远指向这第二次 exit**，不能用来定位第一次是谁
+调用的（这也解释了为什么它总是同一个页内偏移）。
+
+同时确认 `__forma_std_trampoline`（libsystem 0x351d0）是
+`call main` → `mov rax,rdi` → `syscall SYS_EXIT(code)`，即"`main` 返回 →
+退出码 = main 的返回值"。观测到的 code=0 与"main 返回 0"一致，但 main 末尾
+的两条取证都没打——两者仍然矛盾。
+
+已加的两个探针（临时）：`read_line`/命令执行后的**栈哨兵**，以及
+`read_byte` 对瞬时 EOF 的**1 秒容忍**（连续 100 次 read(0)==0 才算真关闭）。
+最近一次复现：哨兵未触发、也没有"瞬时 EOF"记录，shell 在回显**一个字符**后
+仍以 0 退出——说明不是栈越界、也不是 read 返回 0，而是 `read_line` 之后的
+控制流直接落到了退出路径。下一步：在 `read_line` 的每个 `match` 分支末尾加
+`[sh] key=N` 取证（只保留最近 16 条环形），确定是哪个按键分支把控制流带走。
+
+
 
 
 #### B. 启动期"服务起来了但登录提示永远不出现"

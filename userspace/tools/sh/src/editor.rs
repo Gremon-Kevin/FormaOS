@@ -27,19 +27,30 @@ fn diag(msg: &[u8]) {
 /// 读一个字节。deadline=None 时无限等待;Some(t) 到期返回 None。
 /// n<0 = 暂无数据(pty 非阻塞),睡 2ms 重试;n==0 = EOF。
 fn read_byte(deadline: Option<u64>) -> Option<u8> {
+    // 瞬时 EOF 计数（0005 §12.79.A3）：pty 的 master 侧引用计数偶发掉到 0
+    // 时，slave 的 read 会返回 0——这不是"终端真的关了"，但旧实现立刻结束
+    // 会话（现象：shell 在回显命令途中消失，连取证都来不及打）。
+    // 连续 1s（100 次 × 10ms）都拿到 0 才认为是真关闭。
+    static EOF_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     loop {
         let mut ch = [0u8; 1];
         let n = unsafe { libc::read(0, ch.as_mut_ptr() as *mut libc::c_void, 1) };
         if n == 1 {
+            EOF_HITS.store(0, core::sync::atomic::Ordering::Relaxed);
             return Some(ch[0]);
         }
         if n == 0 {
-            // 现场（0005 §12.70）：登录后首条命令打一半，shell 收到 0 字节结束
-            // 会话（sysmgr 报 "login exited code=0"）。EOF 只应发生在 master
-            // 全关；这里必须能区分"真 EOF"与"读路径给了 0"。
-            crate::io::puts(b"\r\n[sh] session end: read(0)=0 (fd1)\n");
-            diag(b"\r\n[sh] session end: read(0) returned 0 (EOF)\n");
-            return None; // EOF(pty 关闭)
+            let hits = EOF_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if hits == 1 {
+                crate::io::puts(b"\r\n[sh] transient EOF on stdin (fd1)\n");
+                diag(b"\r\n[sh] session end: read(0) returned 0 (EOF)\n");
+            }
+            if hits < 100 {
+                let ts = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+                unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+                continue;
+            }
+            return None; // 持续 1s 的真 EOF(pty 关闭)
         }
         if let Some(d) = deadline {
             if now_ms() >= d {
@@ -368,6 +379,18 @@ fn read_csi_rest(kind: u8) -> Option<CsiKey> {
 pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
     ed.len = 0;
     ed.cursor = 0;
+    // 栈哨兵（临时取证，0005 §12.79.A2）：回显路径上的越界写会先打穿这里。
+    // 用 black_box 保证它真的落在栈帧上（否则会被常量折叠掉）。
+    const CANARY: [u64; 4] = [
+        0x1122_3344_5566_7788,
+        0x99aa_bbcc_ddee_ff00,
+        0x0f0e_0d0c_0b0a_0908,
+        0xdead_beef_cafe_f00d,
+    ];
+    let canary: [u64; 4] = core::hint::black_box(CANARY);
+    let check = |c: &[u64; 4]| -> bool {
+        c[0] == CANARY[0] && c[1] == CANARY[1] && c[2] == CANARY[2] && c[3] == CANARY[3]
+    };
     ed.hist_idx = None;
     ed.saved_len = 0;
     io::puts(prompt);
@@ -375,6 +398,11 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
         let Some(c) = read_byte(None) else {
             return Err(());
         };
+        if !check(&canary) {
+            crate::io::puts(b"\r\n[sh] STACK SMASH in read_line (fd1)\r\n");
+            diag(b"\r\n[sh] STACK SMASH in read_line\r\n");
+            return Err(());
+        }
         match c {
             b'\n' | b'\r' => {
                 io::puts(b"\r\n");

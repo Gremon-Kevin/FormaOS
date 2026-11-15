@@ -64,8 +64,23 @@ fn main() {
         history::hist_push(cmd_bytes);
 
         let mut expanded = [0u8; LINE_MAX * 2];
+        // 栈哨兵（临时取证，0005 §12.79.A2）：expanded/parse 路径越界写会打穿
+        // 这一块；正常时四个字必须原样。
+        const MC: [u64; 4] = [
+            0xa1a2_a3a4_a5a6_a7a8,
+            0xb1b2_b3b4_b5b6_b7b8,
+            0xc1c2_c3c4_c5c6_c7c8,
+            0xd1d2_d3d4_d5d6_d7d8,
+        ];
+        let main_canary: [u64; 4] = core::hint::black_box(MC);
         let elen = vars::expand_vars(cmd_bytes, &mut expanded);
         command::parse_and_run(&expanded[..elen]);
+        if main_canary != MC {
+            crate::io::puts(b"[sh] STACK SMASH after command (fd1)\n");
+            let m = b"[sh] STACK SMASH after command\n";
+            unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+            break;
+        }
 
         // 自检（取证）：控制台孤儿化时，串口里 tty 会看到 slave_refs==0
         // 永远 POLLHUP 空转、而 shell 卡在读一个管道/端口。这里在每条命令
