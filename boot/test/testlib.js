@@ -363,6 +363,33 @@ function keysFor(ch) {
   return null;
 }
 
+// KEYMAP 的逆表：qcode 组合 → 要写进串口的字符。`type()` 先经 keysFor()
+// 把字符变成 qcode（如空格 → 'spc'），所以串口路径必须能反查回来，
+// 否则空格、标点、大写字母会退到 QMP send-key，和串口输入混用而丢键
+// （实测 editor 里 "hello world" 变成 "helloworld"）。
+const SERIAL_FROM_QCODE = {};
+for (const [ch, code] of Object.entries(KEYMAP)) SERIAL_FROM_QCODE[code] = ch;
+
+/// 把组合键/字符翻译成串口字节（tty 的 stdin 行规程接受同样的控制字符）。
+/// 返回 null = 无法用串口表达（调用方回退 QMP send-key）。
+function comboToBytes(combo) {
+  if (combo === 'ret' || combo === 'return' || combo === 'enter') return '\n';
+  if (combo === 'esc' || combo === 'escape') return '\x1b';
+  if (combo === 'tab') return '\t';
+  if (combo === 'backspace') return '\x7f';
+  if (combo === 'space') return ' ';
+  if (combo === 'del' || combo === 'delete') return '\x1b[3~';
+  const ctrl = combo.match(/^ctrl\+([a-z])$/i);
+  if (ctrl) {
+    return String.fromCharCode(ctrl[1].toUpperCase().charCodeAt(0) & 0x1f);
+  }
+  if (combo.length === 1) return combo;
+  if (SERIAL_FROM_QCODE[combo] !== undefined) return SERIAL_FROM_QCODE[combo];
+  const shift = combo.match(/^shift\+([a-z])$/);
+  if (shift) return shift[1].toUpperCase();
+  return null;
+}
+
 function connectRetry(port, maxTries = 40) {
   return new Promise((resolve, reject) => {
     let tries = 0;
@@ -862,6 +889,18 @@ class Vm {
   }
 
   async key(combo) {
+    // 串口是一等输入源（tty 从 stdin 读串口字节，走同一条行规程）。
+    // 默认 inputMode='serial' 时优先走它：HID send-key 有已知的丢键/枚举
+    // 抖动（§12.30/§12.35），交互类用例（editor/termfeat）会因此假失败。
+    // 只有显式 FORMA_TEST_INPUT=hid 的 HID 专项用例仍用 QMP send-key。
+    if (this.inputMode !== 'hid' && this.serialSock) {
+      const bytes = comboToBytes(combo);
+      if (bytes !== null) {
+        this.serialSock.write(bytes);
+        await sleep(30);
+        return;
+      }
+    }
     const keys = combo.split('+').map(k => ({ type: 'qcode', data: k }));
     // 必须读回 QMP 回执：单向 write 失败/被拒时 harness 会以为"键已发"，
     // 实际 QEMU 一份报表都没收到（现场：同一 guest 镜像，有的 boot 里

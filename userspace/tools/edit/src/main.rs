@@ -32,6 +32,29 @@ fn tty_fg_red()       { tty_write(b"\x1b[31m"); }
 fn tty_enter_alt()    { tty_write(b"\x1b[?1049h"); }
 fn tty_exit_alt()     { tty_write(b"\x1b[?1049l"); }
 
+// 全屏编辑器必须自己接管行规程：默认的 ICANON 会把按键攒到回车才交付，
+// Ctrl-S/Ctrl-Q/方向键全都到不了这里（现象：输入没反应、Ctrl-Q 退不出）。
+// 进入 raw 模式（cfmakeraw：关 ICANON/ECHO/ISIG，VMIN=1/VTIME=0），退出时
+// 原样还原，避免把 shell 的终端留在 raw 状态。
+fn tty_raw_mode() -> Option<libc::termios> {
+    let mut saved: libc::termios = unsafe { core::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+        return None;
+    }
+    let mut raw = saved;
+    unsafe { libc::cfmakeraw(&mut raw) };
+    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
+        return None;
+    }
+    Some(saved)
+}
+
+fn tty_restore_mode(saved: &Option<libc::termios>) {
+    if let Some(t) = saved {
+        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
+    }
+}
+
 // OSC 2：设置窗口标题为文件名。
 fn tty_set_title(name: &[u8]) {
     tty_write(b"\x1b]2;");
@@ -438,6 +461,7 @@ fn main() {
     // 进入备用屏幕（保存 shell 画面）并设置窗口标题。
     tty_enter_alt();
     tty_clear();
+    let saved_tio = tty_raw_mode();
     let title_n = ed.filename.iter().position(|&b| b == 0).unwrap_or(ed.filename.len());
     if title_n > 0 { tty_set_title(&ed.filename[..title_n]); }
     ed.render();
@@ -459,6 +483,7 @@ fn main() {
                 tty_cursor_show();
                 tty_set_title(b"FormaOS");
                 tty_exit_alt();
+                tty_restore_mode(&saved_tio);
                 return;
             }
             Key::Ctrl(b's') => { ed.save(); }

@@ -1,5 +1,5 @@
 // boot/test/cases/editor.js — 编辑器写文件 + 持久化（回归 BUG: 保存后 ls 崩溃 / 不持久化）
-const { Vm, vgaHas, noCrash, waitVgaChange } = require('../testlib');
+const { Vm, vgaHas, noCrash, waitVgaChange, waitScreenOrSerial } = require('../testlib');
 
 module.exports = {
   name: 'editor',
@@ -7,7 +7,11 @@ module.exports = {
   async run() {
     const vm = new Vm();
     await vm.start();
-    await vm.line('editor /t.txt', { wait: false });
+    await vm.line('edit /t.txt', { wait: false });
+    // 必须等编辑器真正接管终端再输入：sh 为子进程保留了 ICANON，编辑器
+    // 启动前的按键会被行规程攒到回车，永远交不到 read_key()（现象：
+    // 输入没反应、Ctrl-Q 退不出）。备用屏幕序列是"已接管"的可靠标志。
+    await waitScreenOrSerial(vm, '\x1b[?1049h', 20000);
     await vm.type('hello world');
     let before = (await vm.vga()).text;
     await vm.key('ctrl+s');

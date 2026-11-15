@@ -1216,6 +1216,19 @@ pub(super) fn sys_sig_wait_to(cap_fd: u32, deadline_ns: u64) -> i32 {
                     crate::timer::cancel_for(pid, tid);
                     crate::timer::add(deadline, pid, tid);
                 }
+                {
+                    static NA: core::sync::atomic::AtomicU32 =
+                        core::sync::atomic::AtomicU32::new(0);
+                    if NA.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                        crate::diag::emit(
+                            crate::diag::Domain::Ipc,
+                            3,
+                            sig_id as u64,
+                            ((pid as u64) << 32) | tid as u64,
+                            deadline,
+                        );
+                    }
+                }
             }
         }
     }

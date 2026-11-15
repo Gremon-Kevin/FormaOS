@@ -151,30 +151,86 @@ pub fn signal_count(id: u32) -> u32 {
 
 /// A semaphore post provides one token, so wake at most one waiter.  Waking
 /// every thread causes a thundering herd: all but one immediately re-block.
+///
+/// 选择顺序很重要：**先**找真正等这个信号量的线程（kind==1 且 id 匹配），
+/// 找不到才退化为唤醒一个通用 poll 等待者（kind==3，让 poll 信号量 fd 的
+/// 线程重新求值）。此前两者混在一个循环里"先到先得"：登录进程的 poll
+/// 等待者排在表前面时，一次 post 唤醒它后直接 return，真正等 token 的
+/// 线程永远收不到——semprobe 的 `sem_timedwait` 被 post 唤醒因此拖到
+/// 5 s 截止点才返回。
 fn wake_signal_waiters(id: u32) {
     use crate::process::{ProcState, ThreadState};
     let mut procs = crate::process::table_locked();
-    for p in procs.iter_mut() {
+    let mut chosen: Option<(usize, usize)> = None;
+    'signal: for (pi, p) in procs.iter().enumerate() {
         if matches!(p.state, ProcState::Free | ProcState::Exiting | ProcState::Zombie) {
             continue;
         }
-        for t in p.threads.iter_mut() {
-            if t.state != ThreadState::Blocked { continue; }
-            let wake = (t.ipc_wait_kind == 1 && t.ipc_wait_id == id)
-                || t.ipc_wait_kind == 3; // generic poll 鈥?re-evaluate fds
-            if wake {
-                t.ipc_wait_kind = 0;
-                t.ipc_wait_id = 0;
-                t.state = ThreadState::Runnable;
-                // 唤醒必须入队目标核 + 跨核 IPI（同 wake_port_waiters）。
-                let prio = t.priority.saturating_add(t.prio_boost);
-                let target_cpu = t.last_cpu as u32;
-                crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
-                if target_cpu != crate::percpu::cpu_id() {
-                    crate::apic::send_ipi(target_cpu as u8);
-                }
-                return;
+        for (ti, t) in p.threads.iter().enumerate() {
+            if t.state == ThreadState::Blocked
+                && t.ipc_wait_kind == 1
+                && t.ipc_wait_id == id
+            {
+                chosen = Some((pi, ti));
+                break 'signal;
             }
+        }
+    }
+    if chosen.is_none() {
+        'poll: for (pi, p) in procs.iter().enumerate() {
+            if matches!(p.state, ProcState::Free | ProcState::Exiting | ProcState::Zombie) {
+                continue;
+            }
+            for (ti, t) in p.threads.iter().enumerate() {
+                if t.state == ThreadState::Blocked && t.ipc_wait_kind == 3 {
+                    chosen = Some((pi, ti));
+                    break 'poll;
+                }
+            }
+        }
+    }
+    let Some((pi, ti)) = chosen else {
+        {
+            static NN: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if NN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+                crate::diag::emit(crate::diag::Domain::Ipc, 2, id as u64, 0, 0);
+            }
+        }
+        return;
+    };
+    let (pid, tid, prio, vruntime, target_cpu) = {
+        let p = &procs[pi];
+        let t = &p.threads[ti];
+        (
+            p.pid,
+            t.tid,
+            t.priority.saturating_add(t.prio_boost),
+            t.vruntime,
+            t.last_cpu as u32,
+        )
+    };
+    {
+        let t = &mut procs[pi].threads[ti];
+        t.ipc_wait_kind = 0;
+        t.ipc_wait_id = 0;
+        t.state = ThreadState::Runnable;
+    }
+    // 唤醒必须入队目标核 + 跨核 IPI（同 wake_port_waiters）。
+    crate::sched::rq_enqueue_on(target_cpu, pid, tid, prio, vruntime);
+    if target_cpu != crate::percpu::cpu_id() {
+        crate::apic::send_ipi(target_cpu as u8);
+    }
+    {
+        static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::diag::emit(
+                crate::diag::Domain::Ipc,
+                1,
+                id as u64,
+                pid as u64,
+                ((tid as u64) << 32) | target_cpu as u64,
+            );
         }
     }
 }

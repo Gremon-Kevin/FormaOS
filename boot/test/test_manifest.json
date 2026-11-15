@@ -6,7 +6,8 @@
   ],
   "aliases": {
     "dynprog": "dynamic",
-    "dynerror": "dynamic_error"
+    "dynerror": "dynamic_error",
+    "edit": "editor"
   },
   "dynamic_tests": [
     "relro",
@@ -34,7 +35,7 @@
     "fpm": [
       "fpm"
     ],
-    "edit": [
+    "editor": [
       "edit",
       "ls",
       "cat"
