@@ -1239,7 +1239,7 @@ function activeVmInfo() {
 
 module.exports = {
   Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
-  activeVmInfo,
+  activeVmInfo, checkAlive,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
   isPromptLine, promptOk,
   ensureVolumeFixtures, ROOT, QEMU,

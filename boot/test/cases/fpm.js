@@ -1,7 +1,7 @@
 // boot/test/cases/fpm.js — fpm 彻底接入 FormaOS 的端到端验证。
 // 覆盖：CLI 版本、doctor 只读健康检查、/Packages 离线本地源
 // install → list → remove 完整生命周期闭环。
-const { Vm, noCrash, sleep } = require('../testlib');
+const { Vm, noCrash, sleep, checkAlive } = require('../testlib');
 
 // 经串口发送命令并按增量文本匹配关键输出（规避后台 beat 刷屏对提示符的干扰）。
 // needle 既可是字符串（includes）也可是正则（test）。
@@ -11,6 +11,7 @@ async function send(vm, cmd, needle, ms = 30000) {
   const hit = (chunk) => (needle instanceof RegExp ? needle.test(chunk) : chunk.includes(needle));
   const end = Date.now() + ms;
   while (Date.now() < end) {
+    checkAlive(vm); // QEMU 退出时立刻带 stderr 失败，不要空等超时
     const chunk = vm.serial().slice(mark);
     if (hit(chunk)) return chunk;
     await sleep(100);

@@ -4015,3 +4015,60 @@ kind 已经在整个 Blocked 窗口保持。修复前的 `kind=0` 形态没有�
 `poll_any` 也能捞），所以剩下的同样是"20 ms 那一次 arm 没送到"。
 用 `DIAG_INPUT_LIVENESS=true` + `[DBG] stuck block_nr/kind/sleep_left`
 抓一次现场，确认是 arm 被覆盖还是 drain 侧丢条目。
+
+### 12.78 交互程序的三条输入/唤醒缺陷（2026-11-15）
+
+这一轮把"编辑器/信号量/串口文本"三处独立缺陷一起修掉，它们都以同一种
+方式伪装：测试超时，现场却看不到真正的调用点。
+
+#### 12.78.1 `edit` 从不切换行规程
+
+`sh` 在 fork 前把终端显式设成 `ICANON|ECHO|ISIG`（`termios_cook_for_child`）。
+全屏编辑器却从没调用 `tcsetattr`，于是 Ctrl-S/Ctrl-Q/方向键全部被行规程
+攒到回车才交付——现象就是"编辑器起来了、输入没反应、Ctrl-Q 退不出"。
+修复：进入备用屏幕后 `cfmakeraw`（关 ICANON/ECHO/ISIG，VMIN=1/VTIME=0），
+退出时把保存的 termios 原样写回，避免把 shell 留在 raw 模式。
+
+#### 12.78.2 串口输入路径只认"裸字符"
+
+harness 的 `type()` 先把字符过一遍 `keysFor()`（空格→`spc`、`>`→
+`shift+dot`、大写→`shift+x`），而 `key()` 的串口分支只认识单字符和
+`ctrl+x`，其余组合退回 QMP `send-key`。结果是**同一行里一半走串口、
+一半走 HID**：实测 "hello world" 到编辑器里变成 "helloworld"。
+修复：`comboToBytes` 反查 KEYMAP（qcode 组合 → 字符）并处理
+`shift+字母`；`editor` 用例改为先等备用屏幕序列再输入。
+
+#### 12.78.3 `sem_post` 唤醒了错误的等待者
+
+`wake_signal_waiters` 在一个循环里同时匹配两种条件：
+`kind==1 && id==本信号量` 和 `kind==3`（通用 poll 等待者），**先到先得**。
+登录进程的 poll 等待者排在进程表前面，于是 `sem_post` 唤醒它后直接
+`return`，真正在等 token 的线程永远收不到。`semprobe` 的
+`sem_timedwait(5s)` 被 post 唤醒后仍然睡满 5.02 s 就是这个形态。
+修复：先精确匹配信号等待者，找不到才退化为唤醒一个 poll 等待者
+（poll 信号量 fd 的线程需要重新求值）。
+
+#### 12.78.4 诊断输出吃掉了测试的文本通道
+
+串口是 harness 的权威文本源，但三处诊断在热路径上写串口：
+
+* tty 的 `[tty] enter phase=N`：`|| due` 分支让 250 ms 节流变成"无条件
+  每 250 ms 一条"。测试的"串口安静 300 ms"判据永远不成立，`shfeat`
+  一次跑了 **78 分钟**。
+* pty 每次读写的 Tty 9/10/12/13、调度器每次激活拒绝的 Sched 1：
+  它们是 per-I/O 事件，应当只入环。
+
+修复：tty 的入口标记改为 `FORMA_TTY_TRACE=1` 才输出（>1500 ms 的 STALL
+仍无条件）；上述 per-I/O 事件改用 `diag::record`（崩溃 dump 仍可见）；
+`waitSerialQuiet` 加 20 s 上限，避免任何周期性日志把它变成死循环。
+`shfeat` 也改用提示符同步：原来"发完猜 300 ms 安静"会在 shell 还在读
+输入时灌下一行，输入链路丢字节（`false && ...` 变成 `lse && ...`）。
+
+#### 12.78.5 `RLIMIT_NPROC`：限制设进去了，fork 却没被拒
+
+旧记录说"动态链接下 libc 的 `getrlimit/setrlimit/prlimit64` 不落内核"。
+裸 `syscall 144` 探针否定了这个结论：内核路径正常（读回 `cur=256`），
+`setrlimit(NPROC, 1)` 之后 `getrlimit` 读回确实是 `cur=1`。
+所以缺陷在 `sys_fork` 的 NPROC 检查本身，与动态链接无关。
+（取证：`sys_fork` 里 `Vfs 24` 打 `pid|ruid`、`nproc`、`count`。）
+

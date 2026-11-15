@@ -1,4 +1,4 @@
-const { Vm, assert, noCrash, waitPrompt } = require('../testlib');
+const { Vm, assert, noCrash, waitPrompt, checkAlive } = require('../testlib');
 
 const USER_BASE = 0x0000000100000000n;
 const USER_MAX = 0x00007fffffff0000n;
@@ -33,6 +33,9 @@ function parseLayout(screen) {
 async function waitForNextLayout(vm, previousCount, timeout = EXEC_TIMEOUT) {
   const deadline = Date.now() + scaled(timeout);
   while (Date.now() < deadline) {
+    // QEMU 退出（host abort / 三重错误）时不要空等到超时：直接带 stderr
+    // 和串口尾部失败，否则只能看到"等待探针结果超时"这种误导性信息。
+    checkAlive(vm);
     const screen = await vm.vga();
     if (layoutsIn(screen).length > previousCount) return screen;
     await new Promise(resolve => setTimeout(resolve, 100));
