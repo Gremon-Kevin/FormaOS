@@ -444,7 +444,31 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 let ret = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
                 crate::syscall::watch_leave();
                 let rp = crate::syscall::take_replay_nr();
-                f.rax = if rp != 0 { rp } else { ret };
+                if rp != 0 {
+                    f.rax = rp;
+                } else {
+                    // 安全网（0005 §12.79.A4）：RIP 仍停在 `syscall` 指令上，
+                    // 说明某个阻塞路径回退了 RIP 却没还原，而本次调用已经
+                    // 返回了真实结果。若放行，用户态会把返回值当系统调用号
+                    // 再执行一次（read 返回 1 → SYS_EXIT(0)）。
+                    if crate::syscall::is_at_syscall_instruction(f.rip) {
+                        {
+                            static NS: core::sync::atomic::AtomicU32 =
+                                core::sync::atomic::AtomicU32::new(0);
+                            if NS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                                crate::diag::emit(
+                                    crate::diag::Domain::Sched,
+                                    32,
+                                    crate::sched::current_pid() as u64,
+                                    f.rax,
+                                    f.rip,
+                                );
+                            }
+                        }
+                        f.rip = f.rip.wrapping_add(2);
+                    }
+                    f.rax = ret;
+                }
             }
         }
         3 | 1 => {

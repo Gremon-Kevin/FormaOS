@@ -311,6 +311,21 @@ pub(crate) fn take_replay_nr() -> u64 {
     REPLAY_NR[cpu].swap(0, Ordering::Relaxed) as u64
 }
 
+/// 这个用户 RIP 是否停在一条 `syscall` 指令上？
+///
+/// 用于 trap 出口的安全网（0005 §12.79.A4）：如果某个路径把 RIP 回退到
+/// `syscall` 却没有还原（例如记录重放状态时进程表锁被抢），用户态会拿
+/// 本次返回值当系统调用号再执行一次（`read` 返回 1 → `SYS_EXIT(0)`）。
+/// 出口处发现 RIP 仍在 `syscall` 指令上，就说明这次调用**已经返回了真实
+/// 结果**，把 RIP 前移 2 字节即可。
+pub(crate) fn is_at_syscall_instruction(rip: u64) -> bool {
+    let mut b = [0u8; 2];
+    if copy_from_user(rip, &mut b).is_err() {
+        return false;
+    }
+    b[0] == 0x0f && b[1] == 0x05
+}
+
 pub(crate) fn set_replay_nr(nr: u32) {
     let cpu = crate::percpu::cpu_id() as usize;
     REPLAY_NR[cpu].store(nr, Ordering::Relaxed);
@@ -336,7 +351,12 @@ pub(crate) fn cancel_syscall_replay() {
         let pid = sched::current_pid();
         let tid = sched::current_tid();
         let mut restore = 0u64;
-        let handled = crate::process::try_with_table(|procs| {
+        // **必须**拿到表锁：旧实现用 `try_with_table`，锁被别的核/IRQ 占着时
+        // 直接放弃回滚 → RIP 保持"已回退到 syscall 指令"、rax 却是本次返回值，
+        // 用户态把返回值当 syscall 号再执行一次：read 返回 1 → **SYS_EXIT(0)**，
+        // shell 在回显一个字符后静默消失（0005 §12.79.A4 的实测现场）。
+        // 本函数只在进程上下文调用，且所有调用点都不持表锁，自旋安全。
+        crate::process::with_table(|procs| {
             if let Some(t) = procs
                 .iter_mut()
                 .find(|p| p.pid == pid)
@@ -344,16 +364,12 @@ pub(crate) fn cancel_syscall_replay() {
             {
                 if rip == t.replay_rip.wrapping_sub(2) {
                     restore = t.replay_rip;
-                    t.replay_rip = 0;
                 }
+                // 本次 syscall 已经拿到结果：无论是否回退过，重放记录都作废。
+                t.replay_rip = 0;
             }
-        })
-        .is_some();
-        // 表锁拿不到就**不要**清重放号：宁可让用户态按原 syscall 重放
-        // （最多丢一次结果），也不能让它拿返回值当号码再 `syscall`。
-        if handled {
-            set_replay_nr(0);
-        }
+        });
+        set_replay_nr(0);
         if restore != 0 {
             (*fr).rip = restore;
         }
@@ -376,19 +392,51 @@ pub(crate) fn block_and_restart_syscall() -> i32 {
         let pid = sched::current_pid();
         let tid = sched::current_tid();
         let mut dec = true;
-        let _ = crate::process::try_with_table(|procs| {
-            if let Some(t) = procs
-                .iter_mut()
-                .find(|p| p.pid == pid)
-                .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-            {
-                if rip == t.replay_rip.wrapping_sub(2) {
-                    dec = false;
+        // **必须**记下"回退前的 rip"，否则 `cancel_syscall_replay()` 无法还原。
+        // 旧实现只试一次 `try_with_table`：唤醒方（tty 写 → wake_port_waiters）
+        // 正持着进程表锁时直接失败，于是 **rip 被回退但没人记录** —— 之后
+        // 拿到数据、cancel 找不到记录，用户态把返回值 1 当 syscall 号重放，
+        // 就是 `SYS_EXIT(0)`（0005 §12.79.A4 的实测现场）。
+        // 这里的临界区极短，有限自旋几乎必然成功；实在拿不到就**不回退**
+        // （宁可这一次返回一个可疑长度，也不能回退后无法还原）。
+        let mut recorded = false;
+        for _ in 0..200_000u32 {
+            let got = crate::process::try_with_table(|procs| {
+                if let Some(t) = procs
+                    .iter_mut()
+                    .find(|p| p.pid == pid)
+                    .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
+                {
+                    if rip == t.replay_rip.wrapping_sub(2) {
+                        dec = false;
+                    } else {
+                        t.replay_rip = rip;
+                    }
+                    true
                 } else {
-                    t.replay_rip = rip;
+                    false
+                }
+            });
+            match got {
+                Some(true) => {
+                    recorded = true;
+                    break;
+                }
+                // 线程不在表里：没有可记录的地方，绝不回退。
+                Some(false) => break,
+                None => core::hint::spin_loop(),
+            }
+        }
+        if !recorded {
+            dec = false;
+            {
+                static ND: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if ND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    crate::diag::emit(crate::diag::Domain::Sched, 31, pid as u64, tid as u64, 0);
                 }
             }
-        });
+        }
         unsafe {
             if dec {
                 (*fr).rip = rip.wrapping_sub(2);

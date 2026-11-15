@@ -894,6 +894,22 @@ pub(super) fn sys_exit(code: i32) -> i32 {
     if fini != 0 {
         let frame = current_trapframe();
         if !frame.is_null() {
+            // 取证（0005 §12.79.A3）：这是**第一次** exit（随后被改写成进入
+            // dynlinker finalizer，finalizer 的第二次 exit 才是 Sched 6 看到
+            // 的那条）。`c` 是调用者的返回地址——用它才能定位"谁先调的 exit"。
+            {
+                static NF: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if NF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+                    crate::diag::emit(
+                        crate::diag::Domain::Sched,
+                        30,
+                        crate::sched::current_pid() as u64,
+                        code as u64,
+                        unsafe { (*frame).rip },
+                    );
+                }
+            }
             unsafe {
                 (*frame).rip = fini;
                 (*frame).rdi = code as i64 as u64;

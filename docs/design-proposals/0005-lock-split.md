@@ -4177,6 +4177,58 @@ finalizer（`__dynlinker_fini(code)`），它跑完进程 finalizer 再 `os::exi
 控制流直接落到了退出路径。下一步：在 `read_line` 的每个 `match` 分支末尾加
 `[sh] key=N` 取证（只保留最近 16 条环形），确定是哪个按键分支把控制流带走。
 
+#### A4. 根因：`cancel_syscall_replay` 用 `try_with_table`，锁一被抢就放弃回滚
+
+在 `sys_exit` 里加了"**第一次** exit 的调用者 RIP"（`Sched 30`，finalizer
+改写返回帧之前），复现后拿到：
+
+```
+Sched 30  pid=6 code=0  rip=0x…e6ca     ← shell
+Sched 30  pid=9 code=0  rip=0x…bba      ← 子进程（正常 libc exit）
+```
+
+`0x…bba` 对应 libsystem 的 `exit`（0x13bb0，`syscall` 后是 0x13bba）；
+而 shell 的 `0x…6ca` 对应 **libsystem 的 `read`**：
+
+```
+1a6c0 <read>:
+1a6c3: movl $0x3,%eax     ; SYS_READ
+1a6c8: syscall
+1a6ca: testq %rax,%rax
+```
+
+也就是说：shell 执行的是 `read` 的 `syscall` 指令，但内核看到的系统调用号是
+**1（SYS_EXIT）**、参数 rdi=0 → `exit(0)`。rax=1 正是"上一次 read 读到了
+1 个字节"的返回值。
+
+链路：`sys_read`（PtySlave）在空读时调 `block_and_restart_syscall()`，它把
+用户 RIP 回退 2 字节到 `syscall` 指令并返回 nr；随后数据到达，内核在同一个
+dispatch 里循环到 `Ok(r)`，调用 `cancel_syscall_replay()` 把 RIP 还原。
+但旧实现用的是 **`try_with_table`**：唤醒方（tty 写 → `wake_port_waiters`）
+正持着进程表锁，`try_lock` 失败 → 函数**直接放弃回滚**，RIP 仍停在
+`syscall` 指令上，而 trap 出口把 rax 写成返回值 1 → 用户态再执行一次
+`syscall`，就是 `SYS_EXIT(0)`。
+
+这是系统性竞态（唤醒者与返回路径抢同一把锁），不是罕见抖动——pty 命令越多
+命中率越高，正好解释"跑十几条命令后 shell 静默消失"。
+
+修复：`cancel_syscall_replay` 改用**阻塞**的 `with_table`（本函数只在进程
+上下文、且所有调用点都不持表锁），并在拿到结果时无条件清掉 `replay_rip`。
+
+更进一步，**回退与记录必须是原子的**：`block_and_restart_syscall` 原来也只
+`try_with_table` 一次，拿不到锁时 `dec` 保持默认 `true` —— **RIP 被回退却
+没有记录**，之后 `cancel` 自然找不到可还原的值（这正是实测现场：改完
+cancel 仍然复现）。现在：
+
+1. 回退前用**有限自旋重试**记录 `replay_rip`（临界区极短，200k 次自旋内
+   几乎必然成功）；确实拿不到锁就**不回退**，并记 `Sched 31`。
+2. trap 出口加安全网：若本核刚返回的 syscall 的 RIP **仍停在一条 `syscall`
+   指令上**（`0F 05`），说明回退没被还原，而这次调用已经有真实结果——
+   直接把 RIP 前移 2 字节并记 `Sched 32`。这样任何遗漏路径都不会再把
+   "返回值 1" 当成 `SYS_EXIT(0)` 执行。
+
+
+
 
 
 
