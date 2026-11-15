@@ -490,9 +490,14 @@ pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
         let _ = crate::process::exit(pid, 128 + 4); // SIGILL
         crate::sched::zombie_reschedule_from_exception();
     }
+    // 内核态 #UD：崩溃现场必须能上串口。若被中断的代码正持着控制台/串口锁，
+    // `crash_dump` 会自旋在锁上（同核重入）——先强制释放，再打印。
+    // 现场（0005 §12.79.B）：BSP 停在 #UD 的 hlt 循环，串口却一个字都没有。
+    crate::vga::force_release_console_locks();
     crash_dump(crate::err::Code::ExcUd, "#UD invalid opcode", f.rip, f.cs, f.rflags, None);
     loop {
-        unsafe { asm!("hlt") }
+        // 中断门已清 IF；显式 cli 保证不会因为 NMI/其它路径再次进入。
+        unsafe { asm!("cli", "hlt") }
     }
 }
 pub(super) extern "x86-interrupt" fn exc_nm(f: InterruptFrame) {
