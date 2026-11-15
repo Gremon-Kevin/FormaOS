@@ -4129,6 +4129,25 @@ pselectprobe/semprobe/sigaltprobe` 均已通过；剩 `bootprobe`/`large_symbols
 不对应任何 `exit` 调用点，`LAST_TRAP_RIP` 在 syscall 路径上可能是旧值，
 暂时不能用来定位。
 
+#### A2. 临时探针给出的新证据（2026-11-15）
+
+给 libsystem 的 `exit()` 加"调用点返回地址"、给 std trampoline 加
+"main 返回"探针后复现两次，得到：
+
+* 同一串口里，**子进程**（`cat`/`wc`）的退出都有
+  `[exit] st=0 ra=0x…068`（经 libc 的 `exit`）；
+* **shell（pid 6）** 的 `Sched 6` 之前**没有** `[exit]` 行 —— 它直接走了
+  `SYS_EXIT`，也就是 `dynrt` 的 `__libos_trampoline` 里 `main()` 返回后的
+  `sc::exit(0)`（`dynrt/src/rt.rs:172`）；
+* 但 `fn main` 末尾的 `[sh] exit: main loop ended`（同样走 udrv，且同一
+  串口里有 305 条 `[sh] fg:` 证明 udrv 可用）**一次都没出现**。
+
+结论：shell 的 `fn main` 没走到结尾就"返回"了（控制流被破坏），
+dynrt 随即以 0 退出。下一步应在 `editor`/`highlight`/`prompt` 的回显路径上
+查越界写（`ed.buf`、`prompt_buf`、`expanded` 都在栈上），并用
+`-Zsanitizer`/canary 或 `mprotect` 守卫页抓第一次越界，而不是继续盯 exit。
+
+
 #### B. 启动期"服务起来了但登录提示永远不出现"
 
 串口持续有 `[usbdrv] beat`（内核活着），`[APIC] heal` 偶发，但 300 s 内
