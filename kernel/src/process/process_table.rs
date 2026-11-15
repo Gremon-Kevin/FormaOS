@@ -285,9 +285,10 @@ pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
 /// 必须用本函数，拿不到锁就跳过本轮（簿记/诊断类）或把条目放回
 /// （定时器唤醒类），绝不阻塞。进程上下文（中断开启）自旋安全，
 /// 仍应使用 with_table。
-#[track_caller]
 pub fn try_with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
-    check_reentry_procs();
+    // 注意：这里**不做**同核重入告警。IRQ 上下文里"本核被打断的持有者
+    // 正持锁"是常态（`tick` 的 current_class_and_prio_try 等），
+    // try_lock 失败返回 None 本来就是设计好的无阻塞路径。
     let mut guard = PROCS.try_lock()?;
     Some(f(&mut *guard))
 }

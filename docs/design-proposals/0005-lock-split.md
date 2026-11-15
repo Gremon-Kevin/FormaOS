@@ -4466,22 +4466,42 @@ CPU1 的 `check_reentry` 判定 `owner == 本核 + 1`——**同核重入**，�
 * `report_slow` 追加 `[LOCK] slow owner_cpu=` / `owner_rip=`；
   `steal_from_idle` 追加持有者最后一条 trap RIP。
 
-#### D. 残余（下一次现场）
+#### D. 残余：野跳 + 转储路径阻塞拿锁（已定位到具体行）
 
-修完 A/B 后 10 次浸泡仍有 3 次失败，但**签名变了**，且都不是 PROCS 死锁：
+修完 A/B 后 `lockstress` 仍失败一次，但新诊断直接指出了位置：
 
-* `_soak_2`：CPU0 停在
-  `try_with_table::<(), clear_in_transit::closure>`，CPU1 `HLT=1`（idle），
-  串口停在**早期启动**（`[GPT] root partition` 之后）——像 trap 出口/调度
-  的活锁（反复 `pick_next → clear_in_transit` 不推进），不是等锁。
-* `_soak_4`：CPU0 在 `PROCS::lock` 的 `pause`，CPU1 RIP 正好在 `exc_pf`
-  **入口**（`+0x0`）——更像用户态缺页风暴/反复投递，而不是持锁不还。
-* `_soak_7`：等不到 shell 提示符（早期启动静默）。
+```
+[PROCS] REENTRY at src\sched\sched.rs:2810        ← 误报（见下）
+[PROCS] REENTRY at src\arch\idt_entry.rs:488      ← 真凶
+[LOCK] REENTRY addr=0xc76ff00                     ← 解析后 = &PROCS
+[LOCK] slow owner_rip=0x0000000000008001
+[PROCS] cpu=0x0  trap rip=0x0000000000008001
+```
 
-下一步取证入口已就位：`[PROCS] REENTRY at file:line`、`[LOCK] slow
-owner_cpu/owner_rip`、`[LOCK] stole holder rip`，以及 `Sched 1/2`
-（持锁调度）。注意 `report_slow` 的 12 条限流会连自愈一起关掉——若怀疑
-`freed_stale` 没生效，先把它改成"限流只作用于打印，不影响回收"。
+* `sched.rs:2810` 是 `current_class_and_prio_try()` 里的 `try_with_table`：
+  IRQ 里"本核被打断的持有者正持锁"是**常态**，`try_lock` 失败返回 `None`
+  本来就是设计好的无阻塞路径。这一条是告警放错了位置——已从
+  `try_with_table` 移除（只保留给阻塞入口 `table_locked`/`with_table`）。
+* 真正的死锁在 `idt_entry.rs:488`：`#BP/#DB` 分支用**阻塞**的
+  `table_locked()` 查 `trace_mode`。而这次 trap 的 RIP 是 `0x8001`
+  ——AP trampoline 死页，典型"内核返回地址被写坏后跳飞"。跳飞时内核
+  正持着 PROCS，于是 trap handler 自旋等自己，永远到不了下面本应处理
+  "野跳"的 `crash_dump`。
+* `crash_dump` → `describe_frame` 也用 `table_locked()` 查内核栈诊断，
+  就算走到了也一样卡住。
+
+修法：**崩溃/转储路径一律不许阻塞拿 PROCS**。
+`idt_entry.rs` 的 `#BP/#DB` 分支与 `describe_frame` 都改成
+`try_with_table`（拿不到就跳过该诊断），野跳现在会正常打印 dump 并停在
+`crash_dump`，而不是串口静默 30 s。
+
+**仍未闭环**：`0x8001` 这个野跳是谁写坏的返回地址。代码里已有栈哨兵、
+IRET 帧校验、`[IRET] bad frame` 取证；下一步应在这条路径上打开
+`FORMA_QEMU_DEBUG=int` 抓最后一次成功 trap，并检查 `crash_dump` 打出的
+`f:` 帧字与 `stack_phys`/`[dup]` 字段。
+
+注意 `report_slow` 的 12 条限流此前会连 `freed_stale` 自愈一起关掉；
+已改成"限流只作用于打印，不影响回收"。
 
 
 

@@ -484,10 +484,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             } else {
             // 先检查是否是 ptrace 单步（trace_mode==3）
             let pid = crate::sched::current_pid();
-            let is_ptrace_ss = {
-                let procs = crate::process::table_locked();
+            let is_ptrace_ss = crate::process::try_with_table(|procs| {
                 procs.iter().find(|p| p.pid == pid).map(|p| p.trace_mode == 3).unwrap_or(false)
-            };
+            })
+            .unwrap_or(false);
             if is_ptrace_ss {
                 // ptrace 单步：保存寄存器，停在 tracer 前
                 let regs = [
@@ -708,9 +708,13 @@ unsafe fn describe_frame(next_rsp: u64, cur_frame: u64) -> alloc::string::String
         (next_rsp == cur_frame) as u8,
     );
     // 同一内核栈被多个线程使用 = 帧被另一线程踩掉的直接证据。
+    //
+    // **转储路径绝不能被 PROCS 卡住**：野跳/坏帧的现场往往正是"内核在持锁
+    // 途中跳飞"，此时阻塞拿锁 = 转储永远打不出来，串口只剩静默
+    // （0005 §12.83：`[PROCS] REENTRY at src\arch\idt_entry.rs:488` 后死等）。
+    // 拿不到锁就跳过栈诊断，其余现场照常打印。
     let (mut phys, mut dup) = (0u64, alloc::string::String::new());
-    {
-        let procs = crate::process::table_locked();
+    let _ = crate::process::try_with_table(|procs| {
         let pid = crate::sched::current_pid();
         let tid = crate::sched::current_tid();
         for p in procs.iter() {
@@ -731,7 +735,7 @@ unsafe fn describe_frame(next_rsp: u64, cur_frame: u64) -> alloc::string::String
                 }
             }
         }
-    }
+    });
     s.push_str(&alloc::format!(" stack_phys={:#x}", phys));
     s.push_str(&dup);
     s.push_str(" f:");
