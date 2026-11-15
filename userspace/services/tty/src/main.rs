@@ -205,15 +205,29 @@ macro_rules! staged {
         // 而"永久卡死"的那一次永远不返回 → 串口里什么都没有。
         // 现在最后一条 `enter phase=N` 就指认卡在哪一步。
         //
-        // 节流 250 ms：tty 主循环 ~100 Hz，无条件打会刷屏；节流后停摆时
-        // 最后一条就是卡点，正常运行时最多 4 行/秒、且只在慢于 300 ms 之后。
+        // 但**默认必须闭嘴**：这个标记每 250 ms 一条，而测试侧的"串口安静"
+        // 判据是 300 ms —— 常开会让 shfeat 的 waitSerialQuiet 永远等不到
+        // 安静（实测单用例跑了 78 分钟）。排障时用环境变量打开：
+        //   FORMA_TTY_TRACE=1
+        // 正常运行时只保留 >1500 ms 的 STALL 一条（那本身就可疑）。
         {
             use core::sync::atomic::{AtomicU64, Ordering};
             static SLOW: AtomicU64 = AtomicU64::new(0);
             static LAST: AtomicU64 = AtomicU64::new(0);
+            static TRACE: AtomicU64 = AtomicU64::new(u64::MAX);
+            let trace = {
+                let t = TRACE.load(Ordering::Relaxed);
+                if t == u64::MAX {
+                    let on = std::env::var_os("FORMA_TTY_TRACE").is_some() as u64;
+                    TRACE.store(on, Ordering::Relaxed);
+                    on
+                } else {
+                    t
+                }
+            };
             let now = now_ms();
             let due = now.saturating_sub(LAST.load(Ordering::Relaxed)) >= 250;
-            if SLOW.load(Ordering::Relaxed) != 0 || due {
+            if trace != 0 && (SLOW.load(Ordering::Relaxed) != 0 || due) {
                 LAST.store(now, Ordering::Relaxed);
                 let msg = format!("[tty] enter phase={}\n", $id);
                 diag(msg.as_bytes());

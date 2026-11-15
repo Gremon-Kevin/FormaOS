@@ -1004,11 +1004,15 @@ class Vm {
 
   /// 等到串口连续 `ms` 没有新字节：给 shell 输出留出排空时间。
   /// 只用于测试节奏（shfeat 这类连续命令），不参与产品逻辑。
+  /// 必须有上限：任何周期性日志（曾有过 250 ms 一条的 tty 诊断）都会让
+  /// "安静"永远不成立，旧实现因此把 shfeat 卡了 78 分钟。
   async waitSerialQuiet(ms = 250) {
     let last = -1;
     let quiet = 0;
+    const deadline = Date.now() + testTimeout(20000);
     while (quiet < ms) {
       checkVm(this);
+      if (Date.now() >= deadline) return;
       const n = this.serial().length;
       if (n !== last) {
         last = n;

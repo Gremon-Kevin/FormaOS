@@ -394,11 +394,13 @@ pub fn pty_read_master(idx: usize, buf: &mut [u8]) -> Result<usize, PtyError> {
     }
     let r = ipc_port::port_stream_read(pid, buf).map_err(read_error);
     // 取证（0005 §12.82）：与 Tty 9（slave 写）配对，判断"tty 有没有把
-    // 第二个子进程的字节从 master 读走"。
+    // 第二个子进程的字节从 master 读走"。这是**每次读**的热路径事件：
+    // 只入环、不打印——串口是测试的权威文本源，逐 I/O 打印会把命令行
+    // 输出冲出窗口（shfeat 实测）。
     {
         static NR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
-            crate::diag::emit(
+            crate::diag::record(
                 crate::diag::Domain::Tty,
                 10,
                 idx as u64,
@@ -422,11 +424,11 @@ pub fn pty_write_master(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
     // 取证（0005 §12.89）：tty 把输入写进 master 失败会让整行命令消失
-    // （isolation 第二条命令从不执行）。记录 idx/长度/结果。
+    // （isolation 第二条命令从不执行）。记录 idx/长度/结果。热路径：只入环。
     {
         static NM: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NM.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-            crate::diag::emit(
+            crate::diag::record(
                 crate::diag::Domain::Tty,
                 13,
                 idx as u64,
@@ -520,11 +522,11 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     }
     let r = ipc_port::port_stream_write(pid, data).map_err(write_error);
     // 取证（0005 §12.82）：第二个子进程的 stdout 到不了控制台，先分清是
-    // "写进 pty 失败"（EPIPE/EBADF）还是"写进去了但没人排空"。
+    // "写进 pty 失败"（EPIPE/EBADF）还是"写进去了但没人排空"。热路径：只入环。
     {
         static NW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NW.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
-            crate::diag::emit(
+            crate::diag::record(
                 crate::diag::Domain::Tty,
                 9,
                 idx as u64,
@@ -537,7 +539,7 @@ pub fn pty_write_slave(idx: usize, data: &[u8]) -> Result<usize, PtyError> {
     {
         static NA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if NA.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 256 {
-            crate::diag::emit(
+            crate::diag::record(
                 crate::diag::Domain::Tty,
                 12,
                 idx as u64,

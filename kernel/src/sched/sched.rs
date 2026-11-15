@@ -1671,8 +1671,11 @@ fn noactivate_should_drop(packed: u64, reason: u64) -> bool {
     static REPORTED: AtomicU64 = AtomicU64::new(0);
     let n = REPORTED.fetch_add(1, Ordering::Relaxed);
     let sampled = (n % 256) < 4;
+    // 只入环、不上串口：这是调度热路径事件，串口留给测试的文本断言
+    //（逐次打印会把命令行输出冲出窗口）。真正停摆由 Sched 25/26/27 上报，
+    // 崩溃时 `diag::dump_tail` 会把这里的事件一起倒出来。
     if hits == 1 || n < 8 || n.is_power_of_two() || sampled {
-        crate::diag::emit(
+        crate::diag::record(
             crate::diag::Domain::Sched,
             1,
             packed,

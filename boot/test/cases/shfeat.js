@@ -13,11 +13,13 @@ module.exports = {
     const p0 = await vm.vga();
     vgaHas(p0, '@formaos');
 
-    // 连续命令必须等上一条输出真正排空；否则下一条会插进上一条的输出里
-    // （实测 "echo /Syst" + "em/bin/*" 被拆成两条）。
+    // 连续命令必须等上一条真正跑完再发下一条。用**提示符**做同步点
+    // （`line()` 默认 wait:true）：旧实现发完就用"串口安静 300ms"猜节奏，
+    // 猜早了会在 shell 还在读输入时灌下一行——串口/pty 输入链路在压力下
+    // 会丢字节，现场表现为 `false && ...` 变成 `lse && ...`、两条命令
+    // 粘成一条（shfeat 曾因此失败）。
     const run = async (cmd) => {
-      await vm.line(cmd, { wait: false });
-      await vm.waitSerialQuiet(300);
+      await vm.line(cmd);
     };
 
     await run('echo a | wc -l | cat');
