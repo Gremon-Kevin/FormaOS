@@ -1018,6 +1018,32 @@ pub fn watchdog_check(my_cpu: u32) {
             W_RIP[c].load(core::sync::atomic::Ordering::Relaxed),
         );
     }
+    // 静默核自愈（0005 §12.88）：AP 的 LAPIC one-shot 一旦卡在 ISR 里，
+    // 该核就再也不进 tick，它名下的定时唤醒（sleep / poll / svc_wait 重放）
+    // 全部停摆——现场表现为 `/proc/meminfo` 读回 EIO（svc_wait 2 s 超时）、
+    // 命令回显后没有输出、forktest 的 `MemFree -> 0`。
+    // IPI 向量 0xF0 优先级高于 40，能穿透卡住的 ISR：每 500 ms 给静默核补
+    // 一发，handler 里 `ap_timer_heal()` 自愈 + 重臂。
+    {
+        static LAST_HEAL: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =
+            [const { core::sync::atomic::AtomicU64::new(0) }; WATCH_MAX_CPUS];
+        const SILENT_IPI_TICKS: u64 = 50;
+        for c in 0..WATCH_MAX_CPUS {
+            if c as u32 == my_cpu {
+                continue;
+            }
+            let lt = crate::sched::LAST_TICK[c].load(core::sync::atomic::Ordering::Relaxed);
+            if lt == 0 || now.saturating_sub(lt) < SILENT_IPI_TICKS {
+                continue;
+            }
+            let prev = LAST_HEAL[c].load(core::sync::atomic::Ordering::Relaxed);
+            if prev != 0 && now.saturating_sub(prev) < SILENT_IPI_TICKS {
+                continue;
+            }
+            LAST_HEAL[c].store(now, core::sync::atomic::Ordering::Relaxed);
+            crate::apic::send_ipi(c as u8);
+        }
+    }
     // CPU 静默检测：某核超过 3 s 没进定时器 → 打印它最后一条 trap。
     // 这正是登录/启动卡死的形态：BSP 的 tick 停了，AP 还活着。
     static SILENT_REPORTED: [core::sync::atomic::AtomicU64; WATCH_MAX_CPUS] =

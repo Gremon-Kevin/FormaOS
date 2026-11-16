@@ -578,6 +578,12 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             // 只靠 hlt 返回重查是不够的：idle_loop 只做 steal_work（不碰本核
             // 队列），队列里有活时它会直接再 hlt，线程永远等不到调度点。
             crate::apic::eoi();
+            // 顺带自愈卡住的定时器 ISR 并重臂（0005 §12.88）：AP 的 LAPIC
+            // one-shot 一旦卡在 ISR 里，该核就再也不进 tick，它名下的定时
+            // 唤醒（sleep/poll/svc_wait 重放）全部停摆——表现为 `/proc/meminfo`
+            // 读回 EIO（svc_wait 2 s 超时）、命令回显后无输出。0xF0 优先级
+            // 高于 40，能穿透卡住的 ISR。
+            crate::sched::ap_timer_heal();
             crate::sched::idle_wakeup_check();
         }
         _ => {}
