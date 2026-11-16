@@ -492,6 +492,7 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
         b"popd" => cmd_popd(&cmd),
         b"dirs" => cmd_dirs(),
         b"eval" => cmd_eval(&cmd),
+        b"source" | b"." => cmd_source(&cmd),
         b"exec" => cmd_exec(&cmd),
         b"env" => {
             cmd_env();
@@ -539,6 +540,17 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             cmd_fg_bg(cmd.argv.get(1).map(|v| v.as_slice()), is_bg)
         }
         b"kill" => {
+            if cmd.argv.get(1).map(|v| v.as_slice()) == Some(b"-l") {
+                for (sig, name) in crate::traps::SIGNALS.iter() {
+                    io::puts(name);
+                    io::puts(b" ");
+                    let mut nb = [0u8; 4];
+                    let l = utils::u32_to_dec(*sig as u32, &mut nb);
+                    io::puts(&nb[..l]);
+                    io::puts(b"\n");
+                }
+                return 0;
+            }
             // kill [-SIGNAL] <pid|%job> ... ; 兼容 kill <pid> <signum>
             let mut argi = 1usize;
             let mut sig = 15i32;
@@ -1027,6 +1039,7 @@ fn is_builtin_name(n: &[u8]) -> bool {
             | b"run" | b"exit" | b"poweroff" | b"reboot" | b"shutdown" | b"alias" | b"unalias" | b"set"
             | b"type" | b"command" | b"read" | b"wait" | b"umask" | b"pushd"
             | b"popd" | b"dirs" | b"eval" | b"exec" | b"trap" | b"local" | b"fontsize"
+            | b"source" | b"."
     )
 }
 
@@ -1347,6 +1360,22 @@ fn cmd_eval(cmd: &Cmd) -> i32 {
     0
 }
 
+fn cmd_source(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        io::puts(b"usage: source FILE [args...] (also `. FILE`)\n");
+        return 2;
+    }
+    let path = &cmd.argv[1];
+    let Some(data) = crate::script::read_script_file(path) else {
+        io::eputs(b"sh: cannot open script: ");
+        io::eputs(path);
+        io::eputs(b"\n");
+        return 1;
+    };
+    let args: Vec<Vec<u8>> = cmd.argv.iter().skip(2).cloned().collect();
+    crate::script::run_source_bytes(path, &data, &args)
+}
+
 fn cmd_exec(cmd: &Cmd) -> i32 {
     if cmd.argv.len() < 2 {
         io::puts(b"usage: exec CMD [args]\n");
@@ -1416,5 +1445,5 @@ fn cmd_history() {
 }
 
 fn cmd_help() {
-    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill <pid|%n>    Send signal to process or job (default 15)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
+    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill [-SIG|-l]   Send signal / list signals (target pid or %job)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  source FILE      Execute FILE in this shell (also `. FILE`)\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
 }

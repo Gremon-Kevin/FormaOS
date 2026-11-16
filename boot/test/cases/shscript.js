@@ -37,6 +37,20 @@ module.exports = {
     await run('chmod 755 /State/h.sh');
     await run('/State/h.sh');
 
+    // 4b) 非交互入口:`sh script.sh args` / `sh -c` / `sh < file`
+    await run("echo 'echo cli-$1-$#' > /State/cli.sh");
+    await run('chmod 755 /State/cli.sh');
+    await run('sh /State/cli.sh beta');
+    await run("sh -c 'echo dash-c-ok'");
+    await run("sh -c 'exit 7'");
+    await run('echo dash-status=$?');
+    await run("echo 'echo stdin-script-ok' > /State/stdin.sh");
+    await run('sh < /State/stdin.sh');
+    await run("echo 'echo sourced-$1' > /State/src.sh");
+    await run('source /State/src.sh fromsrc');
+    await run('. /State/src.sh dot');
+    await run('echo after-cli');
+
     const g1 = await vm.vga();
     noCrash(vm);
     vgaHas(g1, 'hi-ax');
@@ -48,6 +62,13 @@ module.exports = {
     vgaHas(g1, 'script-alpha-1');
     vgaHas(g1, 'after-script');
     vgaHas(g1, 'hello-heredoc');
+    vgaHas(g1, 'cli-beta-1');
+    vgaHas(g1, 'dash-c-ok');
+    vgaHas(g1, 'dash-status=7');
+    vgaHas(g1, 'stdin-script-ok');
+    vgaHas(g1, 'sourced-fromsrc');
+    vgaHas(g1, 'sourced-dot');
+    vgaHas(g1, 'after-cli');
 
     // `exit 0` 必须结束脚本:exit 之后的命令不应执行。
     // 用拼接写法(`AFTER''-EXIT-RAN`)保证断言字符串只可能来自脚本输出,

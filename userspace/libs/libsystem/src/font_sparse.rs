@@ -3,9 +3,9 @@
 // 65535 字形轮廓 + 1.1M cmap 码点 100% 全等)。
 //
 // 设计(macOS CoreText 式):字体文件**不再整读**。表目录 + cmap +
-// CFF 骨架(INDEX 头/偏移数组/charset/FDSelect/FDArray/Private DICT/
-// GSubr 数据)启动时读入稀疏缓冲(Noto CJK 实测 ~1.71MB → 现仅 ~0.9MB:
-// 各 FD 的 local subr **数据区**也延迟了);CharStrings 数据区(13.98MB)
+// hhea/hmtx(水平 advance:等宽网格落笔的唯一来源)+ CFF 骨架(INDEX 头/
+// 偏移数组/charset/FDSelect/FDArray/Private DICT/GSubr 数据)启动时读入
+// 稀疏缓冲(Noto CJK 实测 ~1.98MB);CharStrings 数据区(13.98MB)
 // 与 local subr 数据区按需 pread——用到哪个字形/哪个 FD 读哪。
 // ttf-parser 0.25 的 CFF 路径与此完全匹配(Table::parse 只碰骨架,
 // outline 只碰该字形 charstring,local subr 经 FDSelect→FDArray→
@@ -365,7 +365,7 @@ impl DiskFont {
     }
 }
 
-/// 布防稀疏缓冲:表目录 + head/maxp/cmap + CFF 骨架。
+/// 布防稀疏缓冲:表目录 + head/maxp/hhea/hmtx/cmap + CFF 骨架。
 /// buf 必须指向尺寸 == file_size 的可写稀疏(匿名 mmap)缓冲;
 /// 未读区域保持零页。成功后即可 Face::parse,配合 ensure_glyph
 /// 按字形补数据。
@@ -389,6 +389,8 @@ pub fn load(fd: c_int, buf: *mut u8, size: usize) -> Option<DiskFont> {
     let mut cmap = None;
     let mut head = None;
     let mut maxp = None;
+    let mut hhea = None;
+    let mut hmtx = None;
     for i in 0..n {
         let e = 12 + 16 * i;
         let tag = u32b(io.view(), e)?;
@@ -402,13 +404,21 @@ pub fn load(fd: c_int, buf: *mut u8, size: usize) -> Option<DiskFont> {
             b"cmap" => cmap = Some((off, len)),
             b"head" => head = Some((off, len)),
             b"maxp" => maxp = Some((off, len)),
+            b"hhea" => hhea = Some((off, len)),
+            b"hmtx" => hmtx = Some((off, len)),
             _ => {}
         }
     }
     let (cff_off, _cff_len) = cff?;
 
-    // 2. 小表 + cmap(整表急读:码点→字形的唯一索引)
+    // 2. 小表 + cmap(整表急读:码点→字形的唯一索引)。
     for (off, len) in [head?, maxp?, cmap?] {
+        io.copy(off, len)?;
+    }
+    // hmtx 是水平 advance 的唯一来源:不读会让 `glyph_hor_advance`
+    // 返回 0,消费方退回"按位图宽度居中",等宽网格的字距立刻乱掉。
+    // hhea/hmtx 缺失不阻断装载(极少数字体),只是退回旧行为。
+    for (off, len) in [hhea, hmtx].into_iter().flatten() {
         io.copy(off, len)?;
     }
 

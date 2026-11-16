@@ -3,13 +3,12 @@
 //
 // 架构(macOS CoreText 式,2026-10-10 用户拍板):字体文件**不再整读**。
 // 匿名 mmap 稀疏零页缓冲(内核 demand paging:未触碰页永不驻留)上,
-// 启动只读 CFF 骨架(表目录 + cmap + INDEX 头/偏移 + charset/FDSelect/
-// FDArray/Private DICT/subr,NotoSansMonoCJKsc 实测 1,714,330B = 10.46%),
-// Face::parse
-// 只解析骨架;字形 charstring(14.68MB 数据区)在**首次用到该码点**时
-// pread 补入缓冲(~213B/字形)并光栅化,产物为 alpha 位图进 LRU,轮廓
-// 即弃。CoreText 加载 20MB+ PingFang 即时可用正是同一原理(mmap 按需
-// 触页);宿主 fonttest 已验证稀疏 vs 全量 65535 字形轮廓 + 1.1M cmap
+// 启动只读 CFF 骨架(表目录 + cmap + hhea/hmtx + INDEX 头/偏移 + charset/
+// FDSelect/FDArray/Private DICT/subr,NotoSansMonoCJKsc 实测 1,976,500B =
+// 12.05%),Face::parse 只解析骨架;字形 charstring(14.68MB 数据区)在**首次
+// 用到该码点**时 pread 补入缓冲(~213B/字形)并光栅化,产物为 alpha 位图进
+// LRU,轮廓即弃。CoreText 加载 20MB+ PingFang 即时可用正是同一原理(mmap
+// 按需触页);宿主 fonttest 已验证稀疏 vs 全量 65535 字形轮廓 + 1.1M cmap
 // 码点 100% 全等(2026-10-10)。
 //
 // 弃用 fontdue 的原因(2026-10-09 实测):fontdue::Font::from_bytes 急切
@@ -138,6 +137,13 @@ fn load_font() -> bool {
         Some(m) => m,
         None => return false,
     };
+    // hmtx 自检:拉丁 advance==0 说明稀疏装载漏了 hmtx,fbconsole 会退回
+    // "按位图宽度居中",等宽网格字距立刻变得忽宽忽窄(字距回归的哨兵)。
+    if let Some(gi) = main.0.glyph_index('M') {
+        if main.0.glyph_hor_advance(gi).unwrap_or(0) == 0 {
+            trace(b"[font] hmtx missing: latin advance=0\n");
+        }
+    }
     unsafe {
         STACK_FONT = Some(main.0);
         SPARSE = Some(main.1);

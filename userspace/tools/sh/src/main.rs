@@ -102,7 +102,45 @@ fn run_user_startup() {
     run_startup(&path[..h.len() + suffix.len()]);
 }
 
+/// 非交互入口:`sh script.sh [args...]` / `sh -c 'cmd' [name [args...]]`。
+/// 返回值即进程退出码;脚本内的 `exit` 只结束脚本(SCRIPT_DEPTH)。
+fn run_cli(args: &[Vec<u8>]) -> i32 {
+    match args[0].as_slice() {
+        b"-c" => {
+            let Some(cmd) = args.get(1) else {
+                io::eputs(b"sh: -c requires an argument\n");
+                return 2;
+            };
+            let (name, rest): (&[u8], &[Vec<u8>]) = if args.len() > 2 {
+                (args[2].as_slice(), &args[3..])
+            } else {
+                (b"sh".as_slice(), &[])
+            };
+            script::run_command_string(name, cmd, rest)
+        }
+        b"-h" | b"--help" => {
+            io::puts(b"usage: sh [-c cmd [name [args...]]] [script [args...]]\n");
+            0
+        }
+        _ => script::run_script(&args[0], &args[1..]),
+    }
+}
+
 fn main() {
+    // 非交互模式优先:带脚本/-c 参数,或 stdin 不是 tty(管道/重定向)。
+    // 这些路径不设置 raw termios、不打印横幅,直接执行并返回退出码。
+    let argv: Vec<Vec<u8>> = std::env::args().map(|s| s.into_bytes()).collect();
+    if argv.len() > 1 {
+        let st = run_cli(&argv[1..]);
+        traps::run_exit();
+        std::process::exit(st);
+    }
+    if unsafe { libc::isatty(0) } == 0 {
+        let st = script::run_stdin();
+        traps::run_exit();
+        std::process::exit(st);
+    }
+
     // 作业控制：sh 自成进程组（组首 = sh pid），前台命令组切换的基础。
     let _ = unsafe { libc::setpgid(0, 0) };
 

@@ -88,7 +88,7 @@ async function run() {
   // vm.line 内置的 30s 提示符等待)——不用它判定,交给下方显式串口终态循环。
   await vm.line('cjkout', { wait: false });
   let done = false;
-  // 首跑窗口:骨架读盘(1.71MB 稀疏设计 2026-10-10)+ 字形 pread + 光栅化。
+  // 骨架读盘(1.98MB 稀疏设计,含 hmtx 水平 advance 表)+ 字形 pread + 光栅化。
   // 冷缓存旧实测 ~12min(TCG);2026-10-22 起文件读走 node 窗口缓存 + 共享
   // ELF 页缓存,冷启动降到秒级,300s 已留足余量(避免登录竞态时挂 15 分钟)。
   for (let i = 0; i < 300 && !done; i++) {
@@ -108,6 +108,9 @@ async function run() {
   noCrash(vm);
   crashCheck(vm, '终态:');
   const s = vm.serial();
+  if (s.includes('[font] hmtx missing')) {
+    throw new Error('字体 hmtx 未装载:拉丁 advance=0,字距会退化为按位图居中');
+  }
   fs.writeFileSync(__dirname + '/_dbg_cjk.serial.log', s);
   if (!done) throw new Error('cjkout 终态未出现(键入后无输出/楔死)');
   // FAIL 只扫驱动窗口(mark1 之后):启动期噪声不参与,窗口内缺一判一。

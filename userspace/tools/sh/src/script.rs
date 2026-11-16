@@ -14,15 +14,43 @@ pub(crate) fn run_script(path: &[u8], args: &[Vec<u8>]) -> i32 {
             return 127;
         }
     };
+    run_source_bytes(path, &data, args)
+}
+
+/// 在 shell 进程内执行一段脚本文本(source 语义)。
+/// name=$0,args 为 $1..;SCRIPT_DEPTH 让脚本里的 `exit` 只结束脚本。
+pub(crate) fn run_source_bytes(name: &[u8], data: &[u8], args: &[Vec<u8>]) -> i32 {
     let saved = vars::capture_args();
-    vars::set_script_args(path, args);
-    let logical = build_logical_lines(&data);
+    vars::set_script_args(name, args);
+    let logical = build_logical_lines(data);
     unsafe { SCRIPT_DEPTH += 1 };
     let st = flow::execute_stream(&logical);
     unsafe { SCRIPT_DEPTH -= 1 };
     heredoc::cleanup_all();
     vars::restore_args(saved);
     st
+}
+
+/// `sh -c 'cmd' [name [args...]]`:把命令行文本当作脚本执行。
+pub(crate) fn run_command_string(name: &[u8], cmd: &[u8], args: &[Vec<u8>]) -> i32 {
+    let mut data = Vec::with_capacity(cmd.len() + 1);
+    data.extend_from_slice(cmd);
+    data.push(b'\n');
+    run_source_bytes(name, &data, args)
+}
+
+/// 无参数且 stdin 不是 tty(`echo 'cmd' | sh`):整段读入并执行。
+pub(crate) fn run_stdin() -> i32 {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(0, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n as usize]);
+    }
+    run_source_bytes(b"sh", &data, &[])
 }
 
 static mut SCRIPT_DEPTH: usize = 0;
