@@ -114,6 +114,24 @@
       "stdtest",
       "stdthread"
     ],
+    "tools_completion_menu": [
+      "sh",
+      "stdhello",
+      "stdtest",
+      "stdthread"
+    ],
+    "image_pack": [
+      "sh",
+      "ls",
+      "wc"
+    ],
+    "shscript": [
+      "sh",
+      "cat"
+    ],
+    "reboot": [
+      "sh"
+    ],
     "lockstress": [
       "lockstress"
     ],

@@ -1,5 +1,4 @@
 use crate::config::CWD_MAX;
-use crate::io;
 use libc;
 
 /// 当前登录用户名（euid → name，写入 out），返回字节数。供 shell 横幅展示。
@@ -10,9 +9,67 @@ pub(crate) fn current_user_name(out: &mut [u8]) -> usize {
 }
 
 pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
-    if prompt_theme() == Theme::Powerline {
-        return build_prompt_powerline(buf);
+    let mut ps1 = [0u8; 256];
+    let rc = unsafe {
+        libsystem::api::getenv_raw(
+            b"PS1\0".as_ptr() as *const libc::c_char,
+            ps1.as_mut_ptr() as *mut libc::c_char,
+            ps1.len(),
+        )
+    };
+    if rc > 0 {
+        let p = cstr(&ps1);
+        if !p.is_empty() {
+            return build_ps1(p, buf);
+        }
     }
+    match prompt_theme() {
+        Theme::Plain => build_prompt_plain(buf),
+        Theme::Color => build_prompt_color(buf),
+    }
+}
+
+/// PS1 展开:`\u` 用户、`\h` 主机、`\w` cwd、`\$` #/$、`\e` ESC、
+/// `\[`/`\]` 非打印标记忽略、`\n` 按空格处理(编辑器只支持单行)。
+fn build_ps1(fmt: &[u8], buf: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let euid = unsafe { libc::geteuid() };
+    let root = euid == 0;
+    let mut i = 0usize;
+    while i < fmt.len() {
+        if fmt[i] == b'\\' && i + 1 < fmt.len() {
+            let c = fmt[i + 1];
+            i += 2;
+            match c {
+                b'u' => put_user(buf, &mut n, euid as i32),
+                b'h' => put_hostname(buf, &mut n),
+                b'w' => {
+                    let mut cwd = [0u8; CWD_MAX];
+                    unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
+                    let mut disp = [0u8; CWD_MAX];
+                    let dlen = shorten_home(cstr(&cwd), &mut disp);
+                    put_bytes(buf, &mut n, &disp[..dlen]);
+                }
+                b'$' => put_bytes(buf, &mut n, if root { b"#" } else { b"$" }),
+                b'e' => put_bytes(buf, &mut n, b"\x1b"),
+                b'n' => put_bytes(buf, &mut n, b" "),
+                b'\\' => put_bytes(buf, &mut n, b"\\"),
+                b'[' | b']' => {}
+                other => put_bytes(buf, &mut n, &[other]),
+            }
+        } else {
+            put_bytes(buf, &mut n, &[fmt[i]]);
+            i += 1;
+        }
+    }
+    if n == 0 || buf[n - 1] != b' ' {
+        put_bytes(buf, &mut n, b" ");
+    }
+    n
+}
+
+/// 无颜色提示符(POSIX 惯例:user@host:cwd$)。
+fn build_prompt_plain(buf: &mut [u8]) -> usize {
     let mut n = 0usize;
     // POSIX 惯例:user@host:cwd$。身份取 euid(降权后所见),
     // 主机名取 gethostname(内核未设时退回 "formaos")。
@@ -34,9 +91,9 @@ pub(crate) fn build_prompt(buf: &mut [u8]) -> usize {
 }
 
 #[derive(PartialEq)]
-pub(crate) enum Theme { Plain, Powerline }
+pub(crate) enum Theme { Plain, Color }
 
-/// 读 FORMA_PROMPT_THEME:plain(默认)|powerline。
+/// 读 FORMA_PROMPT_THEME:plain(无颜色)| color(默认)。
 fn prompt_theme() -> Theme {
     let mut block = [0u8; 32];
     let rc = unsafe {
@@ -46,36 +103,57 @@ fn prompt_theme() -> Theme {
             block.len(),
         )
     };
-    // 默认 Powerline（zsh 风格背景高亮）；仅显式 plain 才关闭。
     if rc > 0 && cstr(&block) == b"plain" {
         Theme::Plain
     } else {
-        Theme::Powerline
+        Theme::Color
     }
 }
 
-/// Powerline 风格:两段实底色块 + 三角分隔符(U+E0B0)。
-/// 段1 身份(蓝底白字),段2 cwd(深灰底白字),结尾三角回默认底。
-fn build_prompt_powerline(buf: &mut [u8]) -> usize {
+/// 无三角 Powerline:user@host(柔和蓝底) + cwd(炭灰底)两段背景,
+/// 命令提示符 #/$ 只着色、不加背景;段间只留一个空格。
+fn build_prompt_color(buf: &mut [u8]) -> usize {
+    use crate::theme;
     let mut n = 0usize;
-    // 段1:蓝底(44)白字(97)。
-    put_bytes(buf, &mut n, b"\x1b[44;97m ");
-    put_user(buf, &mut n, unsafe { libc::geteuid() as i32 });
+    let euid = unsafe { libc::geteuid() };
+    let root = euid == 0;
+    // 上一条命令失败:在提示符前加柔和的 !N(非红/绿)。
+    let st = crate::vars::last_status();
+    if st != 0 {
+        put_bytes(buf, &mut n, theme::PROMPT_STATUS);
+        put_bytes(buf, &mut n, b"!");
+        let mut nb = [0u8; 12];
+        let nl = i32_to_dec(st, &mut nb);
+        put_bytes(buf, &mut n, &nb[..nl]);
+        put_bytes(buf, &mut n, theme::RESET);
+        put_bytes(buf, &mut n, b" ");
+    }
+    // 段1:user@host(柔和蓝底,无前导空格)
+    // 注意:user 与 @host 之间不能插 SGR——登录/测试框架用连续字节
+    // `root@formaos` 判定登录成功。
+    put_bytes(buf, &mut n, theme::PROMPT_USER);
+    put_user(buf, &mut n, euid as i32);
     put_bytes(buf, &mut n, b"@");
     put_hostname(buf, &mut n);
     put_bytes(buf, &mut n, b" ");
-    // 分隔三角:前景=段1蓝(34),背景=段2深灰(48;5;238)。
-    put_bytes(buf, &mut n, b"\x1b[34;48;5;238m\xee\x82\xb0");
-    // 段2:白字 cwd。
-    put_bytes(buf, &mut n, b"\x1b[97m ");
+    // 段2:cwd(炭灰底,HOME 缩写为 ~)
+    put_bytes(buf, &mut n, theme::PROMPT_PATH);
     let mut cwd = [0u8; CWD_MAX];
     unsafe { libc::getcwd(cwd.as_mut_ptr() as *mut libc::c_char, cwd.len()) };
     let mut disp = [0u8; CWD_MAX];
     let dlen = shorten_home(cstr(&cwd), &mut disp);
     put_bytes(buf, &mut n, &disp[..dlen]);
     put_bytes(buf, &mut n, b" ");
-    // 结尾三角:前景=段2深灰,背景默认(49),随后重置属性。
-    put_bytes(buf, &mut n, b"\x1b[38;5;238;49m\xee\x82\xb0\x1b[0m ");
+    // 命令提示符:#/$ 仅前景色,无背景块
+    put_bytes(buf, &mut n, theme::RESET);
+    put_bytes(
+        buf,
+        &mut n,
+        if root { theme::PROMPT_ROOT } else { theme::PROMPT_USER_SIGIL },
+    );
+    put_bytes(buf, &mut n, if root { b"#" } else { b"$" });
+    put_bytes(buf, &mut n, theme::RESET);
+    put_bytes(buf, &mut n, b" ");
     n
 }
 
@@ -160,11 +238,6 @@ fn put_bytes(dst: &mut [u8], at: &mut usize, src: &[u8]) {
     *at += n;
 }
 
-pub(crate) fn print_prompt(buf: &[u8]) {
-    if unsafe { libsystem::api::tty_col() } > 0 { io::puts(b"\n"); }
-    unsafe { libc::write(1, buf.as_ptr() as *const libc::c_void, buf.len()) };
-}
-
 pub(crate) fn fmt_esc_n(n: usize, dir: u8, buf: &mut [u8]) -> usize {
     buf[0] = 0x1b; buf[1] = b'[';
     let ns = u32_to_dec(n as u32, &mut buf[2..]);
@@ -209,6 +282,107 @@ pub(crate) fn copy_cstr(src: &[u8], dst: &mut [u8]) {
 pub(crate) fn cstr(buf: &[u8]) -> &[u8] {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     &buf[..n]
+}
+
+/// UTF-8 首字节 → 字符字节数(非法/控制按 1)。
+pub(crate) fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b & 0xE0 == 0xC0 {
+        2
+    } else if b & 0xF0 == 0xE0 {
+        3
+    } else if b & 0xF8 == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+/// 光标前一个 UTF-8 字符的起点。
+pub(crate) fn prev_char(buf: &[u8], i: usize) -> usize {
+    if i == 0 {
+        return 0;
+    }
+    let mut j = i - 1;
+    while j > 0 && (buf[j] & 0xC0) == 0x80 {
+        j -= 1;
+    }
+    j
+}
+
+/// 光标后一个 UTF-8 字符的终点(不超过 len)。
+pub(crate) fn next_char(buf: &[u8], len: usize, i: usize) -> usize {
+    if i >= len {
+        return len;
+    }
+    (i + utf8_len(buf[i])).min(len)
+}
+
+fn decode_at(b: &[u8], i: usize) -> (u32, usize) {
+    let n = utf8_len(b[i]);
+    if i + n > b.len() {
+        return (0xFFFD, 1);
+    }
+    match core::str::from_utf8(&b[i..i + n]) {
+        Ok(s) => match s.chars().next() {
+            Some(ch) => (ch as u32, n),
+            None => (0xFFFD, 1),
+        },
+        Err(_) => (0xFFFD, 1),
+    }
+}
+
+/// 单码点终端列宽:控制字符 0,东亚宽字符 2,其余 1。
+pub(crate) fn cp_width(cp: u32) -> usize {
+    if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+        return 0;
+    }
+    unsafe { libsystem::api::forma_is_wide(cp) as usize }
+}
+
+/// 字节串的终端显示宽度(UTF-8 解码 + 跳过 ANSI SGR/CSI/OSC)。
+pub(crate) fn display_width(bytes: &[u8]) -> usize {
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        i += 1;
+                        if c == 0x07 {
+                            break;
+                        }
+                        if c == 0x1B && i < bytes.len() && bytes[i] == b'\\' {
+                            i += 1;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let (cp, n) = decode_at(bytes, i);
+        w += cp_width(cp);
+        i += n;
+    }
+    w
 }
 
 /// 把 cwd 中的 $HOME 前缀缩写为 `~`（zsh 风格），结果写入 out，返回长度。

@@ -136,7 +136,12 @@
     {
       "path": "/Config/system/environment.conf",
       "mode": "0644",
-      "content": "RUST_BACKTRACE=1\n"
+      "content": "RUST_BACKTRACE=1\nTERM=xterm-256color\nCOLORTERM=truecolor\nLS_COLORS=di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44\n"
+    },
+    {
+      "path": "/Config/system/shinit",
+      "mode": "0644",
+      "content": "# FormaOS shell startup (read by /Apps/system/sh)\nalias ls='ls --color=auto'\nalias ll='ls -l'\n"
     },
     {
       "path": "/Config/login.defs",

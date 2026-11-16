@@ -571,23 +571,65 @@ pub fn power_off() -> ! {
 
 // -----------------------------------------------------------------------
 
-/// QEMU ISA debug-exit shutdown (iobase=0x604, magic=0x2000).
-/// System reset (reboot). Uses the 8042 keyboard controller CPU reset line,
-/// which is universally supported by QEMU and real hardware. ACPI FADT
-/// reset register would be the preferred path, but 8042 is a reliable fallback.
+/// System reset (reboot). 顺序遵循 ACPI 规范:
+///   1. FADT Reset Register(FADT v2+,最常见是 I/O 端口 0xCF9)
+///   2. PCI Reset Control 0xCF9(先 SYS_RST 再 RST_CPU)
+///   3. 8042 键盘控制器 0xFE 脉冲
+///   4. 三重故障(空 IDT + int3)兜底
 pub fn reboot() -> ! {
     println!("System is rebooting...");
+
+    // 1) ACPI FADT Reset Register(I/O space 才在这里处理;MMIO 复位寄存器
+    //    在 QEMU/OVMF 上不存在,直接走后面的兜底)。
+    let reset = {
+        let guard = ACPI.lock();
+        guard.as_ref().map(|i| (i.reset_reg.space_id, i.reset_reg.address, i.reset_value))
+    };
+    if let Some((space, addr, value)) = reset {
+        if value != 0 && addr != 0 && space == 1 {
+            unsafe { crate::io::outb(addr as u16, value) };
+            for _ in 0..100 {
+                unsafe { crate::io::io_wait() };
+            }
+        }
+    }
+
+    // 2) PCI reset control: 0x02 = SYS_RST, 0x06 = SYS_RST|RST_CPU。
     unsafe {
-        // Wait for 8042 input buffer to drain, then pulse the reset line.
+        crate::io::outb(0xCF9, 0x02);
+        crate::io::io_wait();
+        crate::io::outb(0xCF9, 0x06);
+    }
+
+    // 3) 8042 键盘控制器 CPU reset line。
+    unsafe {
         for _ in 0..10000 {
-            if (crate::io::inb(0x64) & 0x02) == 0 { break; }
+            if (crate::io::inb(0x64) & 0x02) == 0 {
+                break;
+            }
             crate::io::io_wait();
         }
         crate::io::outb(0x64, 0xFE);
     }
-    loop { unsafe { core::arch::asm!("hlt"); } }
+
+    // 4) 三重故障兜底:清空 IDT 后触发中断,CPU 必然复位。
+    #[repr(C, packed)]
+    struct Idtr {
+        limit: u16,
+        base: u64,
+    }
+    let idtr = Idtr { limit: 0, base: 0 };
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+        core::arch::asm!("int3", options(nomem, nostack));
+    }
+    loop {
+        unsafe { core::arch::asm!("hlt") }
+    }
 }
 
+/// QEMU ISA debug-exit shutdown (iobase=0x604, magic=0x2000).
 fn qemu_shutdown() -> ! {
     unsafe {
         crate::io::outw(0x604, 0x2000);

@@ -9,6 +9,21 @@ pub fn eputs(s: &[u8]) {
     unsafe { libc::write(2, s.as_ptr() as *const libc::c_void, s.len()) };
 }
 
+/// 把整个缓冲区写进 fd,短写重试。heredoc 临时文件等需要它。
+pub fn write_all(fd: i32, mut buf: &[u8]) {
+    while !buf.is_empty() {
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        if n <= 0 {
+            let e = unsafe { *libc::__errno_location() };
+            if e == 4 {
+                continue; // EINTR
+            }
+            return;
+        }
+        buf = &buf[n as usize..];
+    }
+}
+
 pub fn print_u32(mut n: u32) {
     if n == 0 {
         puts(b"0");

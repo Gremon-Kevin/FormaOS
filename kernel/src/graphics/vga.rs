@@ -15,7 +15,8 @@ use abi::kmod::{Kfn_gpu_cb_cursor, Kfn_gpu_cb_flush, Kfn_gpu_cb_flush_rect};
 // 内核 vga.rs 与用户态 libsystem fbconsole.rs 共用 forma-concore,
 // 字节流端口语义(sys_console_write / console_write)零漂移。
 use concore::{
-    decode_utf8_step, palette_rgb, AnsiParser, ColorSlot, ParserStep, Style, Utf8State, Utf8Step,
+    control_action, decode_utf8_step, palette_rgb, AnsiParser, ColorSlot, ControlAction,
+    ParserStep, Style, Utf8State, Utf8Step,
 };
 
 const VGA_BASE: usize = 0xB8000;
@@ -187,6 +188,7 @@ impl FramebufferConsole {
         } else {
             (style.fg, style.bg)
         };
+        let fg_slot = if style.bold { brighten_slot(fg_slot) } else { fg_slot };
         let mut fg = self.resolve_color(fg_slot, true);
         let bg = self.resolve_color(bg_slot, false);
         // dim:前景向背景做 50% 混合(Terminus 二值点阵,无 alpha)。
@@ -207,6 +209,9 @@ impl FramebufferConsole {
         if ch == b' ' as u32 || is_blank_codepoint(ch) {
             if style.underline {
                 self.draw_ker_underline(x0, y0, cell_w, fg);
+            }
+            if style.strike {
+                self.draw_ker_strike(x0, y0, cell_w, fg);
             }
             return; // 空格/空白码点:背景已铺,无前景
         }
@@ -233,6 +238,9 @@ impl FramebufferConsole {
                 if style.underline {
                     self.draw_ker_underline(x0, y0, cell_w, fg);
                 }
+                if style.strike {
+                    self.draw_ker_strike(x0, y0, cell_w, fg);
+                }
                 return;
             }
         }
@@ -246,6 +254,19 @@ impl FramebufferConsole {
         let cell_h = (FONT_HEIGHT + 1) * self.scale;
         let y_base = y0 + cell_h - 2 * self.scale;
         for sy in 0..(2 * self.scale) {
+            for x in 0..cell_w {
+                self.put_pixel(x0 + x, y_base + sy, fg);
+                if self.pixels2 != 0 {
+                    self.put_pixel_at(self.pixels2, x0 + x, y_base + sy, fg);
+                }
+            }
+        }
+    }
+
+    /// 删除线:基线略上方的 1*scale 高前景线。
+    fn draw_ker_strike(&self, x0: usize, y0: usize, cell_w: usize, fg: u32) {
+        let y_base = y0 + (FONT_HEIGHT / 2) * self.scale;
+        for sy in 0..self.scale {
             for x in 0..cell_w {
                 self.put_pixel(x0 + x, y_base + sy, fg);
                 if self.pixels2 != 0 {
@@ -349,6 +370,14 @@ fn blend_u32(fg: u32, bg: u32, a: u32, _bgr: bool) -> u32 {
         out |= (((f * a) + (b * (255 - a))) / 255) << shift;
     }
     out
+}
+
+/// bold 的 ANSI 惯例:标准 8 色提亮为高亮 8 色;256 色/真彩保持原色。
+fn brighten_slot(slot: ColorSlot) -> ColorSlot {
+    match slot {
+        ColorSlot::Palette(n) if n < 8 => ColorSlot::Palette(n + 8),
+        other => other,
+    }
 }
 
 /// Style → legacy CGA u8(供 B8000 文本缓冲)。Palette 取索引低4位;
@@ -859,37 +888,39 @@ impl Writer {
     fn write_raw(&mut self, byte: u8) {
         // 控制字符直接处理(不打断 UTF-8 序列也无妨:序列中途出现控制
         // 字符本就不合法,让它走 Invalid 替身路径)。必须在 UTF-8 解码
-        // **之前**拦——此前漏拦导致换行/回车/退格全部失效(2026-10-09)。
-        match byte {
-            b'\n' => {
-                self.col = 0;
-                if self.row >= self.margin_bottom {
-                    if self.row >= self.margin_top {
-                        self.scroll();
+        // **之前**拦——此前漏拦导致换行/回车/退格全部失效(2026-10-09),
+        // 且 TAB 会被当成缺字画占位框。统一走 concore::control_action。
+        if let Some(action) = control_action(byte) {
+            match action {
+                ControlAction::Newline => {
+                    self.col = 0;
+                    if self.row >= self.margin_bottom {
+                        if self.row >= self.margin_top {
+                            self.scroll();
+                        } else {
+                            self.row = self.margin_bottom;
+                        }
                     } else {
-                        self.row = self.margin_bottom;
+                        self.row += 1;
                     }
-                } else {
-                    self.row += 1;
                 }
-                return;
-            }
-            0x08 => {
-                // BS:光标左移一格(维护模式单格;宽字符整字回退由用户
-                // 态渲染器的行规程/回显路径负责)。
-                if self.col > 0 {
-                    self.col -= 1;
-                } else if self.row > 0 {
-                    self.row -= 1;
-                    self.col = COLS - 1;
+                ControlAction::Backspace => {
+                    // BS:光标左移一格(维护模式单格;宽字符整字回退由用户
+                    // 态渲染器的行规程/回显路径负责)。
+                    if self.col > 0 {
+                        self.col -= 1;
+                    } else if self.row > 0 {
+                        self.row -= 1;
+                        self.col = COLS - 1;
+                    }
                 }
-                return;
+                ControlAction::CarriageReturn => {
+                    self.col = 0;
+                }
+                ControlAction::Tab => self.tab_forward(),
+                ControlAction::Ignore => {}
             }
-            0x0D => {
-                self.col = 0;
-                return;
-            }
-            _ => {}
+            return;
         }
         // UTF-8 增量解码:完整性检查(overlong/代理/越界)不发,非法字节
         // 立即出 U+FFFD 单格并复位。多字节序列收完后一次性上屏(推进
@@ -904,9 +935,22 @@ impl Writer {
         }
     }
 
+    /// TAB:前进到下一个 8 列制表位,途经格填空格。
+    fn tab_forward(&mut self) {
+        const TAB_SIZE: usize = 8;
+        let stop = (((self.col / TAB_SIZE) + 1) * TAB_SIZE).min(COLS - 1);
+        while self.col < stop {
+            self.write_cell(self.row, self.col, b' ' as u32);
+            self.col += 1;
+        }
+    }
+
     /// 单码点上屏。宽字符判定/双格放格在用户态 fbconsole;内核维护
     /// console 一律单格(Terminus/占位框)。
     fn put_codepoint(&mut self, ch: u32) {
+        if ch < 0x20 || (0x7F..=0x9F).contains(&ch) {
+            return;
+        }
         if self.col >= COLS {
             self.col = 0;
             self.row += 1;

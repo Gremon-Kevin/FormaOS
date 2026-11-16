@@ -81,6 +81,99 @@ fn probe_exists(path: &[u8]) -> bool {
     }
 }
 
+/// 文件是否 ELF 可执行(`\x7fELF`)。读失败按"非 ELF"处理。
+fn is_elf(path: &[u8]) -> bool {
+    let mut z = [0u8; PATH_MAX];
+    utils::copy_cstr(path, &mut z);
+    let fd = unsafe { libc::open(z.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+    if fd < 0 {
+        return false;
+    }
+    let mut hdr = [0u8; 4];
+    let n = unsafe { libc::read(fd, hdr.as_mut_ptr() as *mut libc::c_void, 4) };
+    unsafe { libc::close(fd) };
+    n == 4 && hdr == *b"\x7fELF"
+}
+
+/// command not found + 简单的 PATH 纠错建议(前缀/包含匹配首 2 字符)。
+fn report_not_found(name: &[u8]) {
+    io::puts(b"sh: command not found: ");
+    io::puts(name);
+    io::puts(b"\n");
+    if let Some(s) = suggest(name) {
+        io::puts(b"  did you mean: ");
+        io::puts(&s);
+        io::puts(b"?\n");
+    }
+}
+
+fn suggest(name: &[u8]) -> Option<Vec<u8>> {
+    if name.len() < 2 {
+        return None;
+    }
+    let mut path = [0u8; PATH_MAX];
+    let n = unsafe {
+        libsystem::api::getenv_raw(
+            b"PATH\0".as_ptr() as *const libc::c_char,
+            path.as_mut_ptr() as *mut libc::c_char,
+            path.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let path = &path[..(n as usize).min(path.len())];
+    for dir in path.split(|&c| c == b':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let mut d = [0u8; PATH_MAX];
+        utils::copy_cstr(dir, &mut d);
+        let fd = unsafe { libc::open(d.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+        if fd < 0 {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        loop {
+            let nr = unsafe {
+                libc::getdents64(fd, buf.as_mut_ptr() as *mut libc::dirent64, buf.len())
+            };
+            if nr <= 0 {
+                break;
+            }
+            let data = &buf[..(nr as usize).min(buf.len())];
+            let mut off = 0usize;
+            while off + 19 <= data.len() {
+                let reclen = u16::from_le_bytes([data[off + 16], data[off + 17]]) as usize;
+                if reclen < 20 || off + reclen > data.len() {
+                    break;
+                }
+                let name_start = off + 19;
+                let name_end = data[name_start..off + reclen]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map(|k| name_start + k)
+                    .unwrap_or(off + reclen);
+                let cand = &data[name_start..name_end];
+                if !cand.is_empty() && cand != b"." && cand != b".." {
+                    let prefix = name.len().min(cand.len()).min(2);
+                    if prefix >= 2
+                        && (cand.starts_with(name) || name.starts_with(cand))
+                        && cand[..prefix] == name[..prefix]
+                    {
+                        let out = cand.to_vec();
+                        unsafe { libc::close(fd) };
+                        return Some(out);
+                    }
+                }
+                off += reclen;
+            }
+        }
+        unsafe { libc::close(fd) };
+    }
+    None
+}
+
 /// 子进程公共路径:设进程组、接管已打开的重定向 fd、execve。
 /// 禁止任何文件系统操作:fork 出的子进程持有 COW 的文件系统状态
 /// 副本,子进程里 open/create 会以陈旧分配器视图写盘(块别名),
@@ -103,6 +196,27 @@ fn exec_child(path: &[u8], cmd: &Cmd, r_in: Option<i32>, r_out: Option<i32>, r_e
         io::puts(b"\n");
     }
     unsafe { libc::exit(127) };
+}
+
+/// `exec` 内建:用目标程序替换当前 shell(不 fork)。失败返回 127。
+pub(crate) fn exec_replace(cmd: &Cmd) -> i32 {
+    let (pathz, _store, argptrs) = build_args(cmd);
+    if unsafe {
+        libc::execve(
+            pathz.as_ptr() as *const libc::c_char,
+            argptrs.as_ptr() as *const *const libc::c_char,
+            core::ptr::null(),
+        )
+    } < 0
+    {
+        let e = unsafe { *libc::__errno_location() };
+        io::puts(b"exec: failed (");
+        io::print_i32(e);
+        io::puts(b"): ");
+        io::puts(&cmd.argv[0]);
+        io::puts(b"\n");
+    }
+    127
 }
 
 /// 父进程侧打开重定向文件,返回 (in_fd, out_fd, err_fd)。
@@ -149,7 +263,14 @@ fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
     if let Some(f) = &cmd.stdout {
         let mut buf = [0u8; PATH_MAX];
         utils::copy_cstr(f, &mut buf);
-        let flags = if cmd.append { O_WRONLY | O_CREAT | O_APPEND } else { O_WRONLY | O_CREAT | O_TRUNC };
+        let flags = if cmd.append {
+            O_WRONLY | O_CREAT | O_APPEND
+        } else if crate::opts::noclobber() {
+            // noclobber:`>` 不覆盖已存在文件;`>>` 不受影响。
+            O_WRONLY | O_CREAT | libc::O_EXCL
+        } else {
+            O_WRONLY | O_CREAT | O_TRUNC
+        };
         let fd = open_high(&buf, flags);
         if fd >= 0 {
             r_out = Some(fd);
@@ -160,7 +281,12 @@ fn open_redirects(cmd: &Cmd) -> (Option<i32>, Option<i32>, Option<i32>) {
     if let Some(f) = &cmd.stderr {
         let mut buf = [0u8; PATH_MAX];
         utils::copy_cstr(f, &mut buf);
-        let fd = open_high(&buf, O_WRONLY | O_CREAT | O_TRUNC);
+        let flags = if crate::opts::noclobber() {
+            O_WRONLY | O_CREAT | libc::O_EXCL
+        } else {
+            O_WRONLY | O_CREAT | O_TRUNC
+        };
+        let fd = open_high(&buf, flags);
         if fd >= 0 {
             r_err = Some(fd);
         } else {
@@ -180,10 +306,15 @@ fn close_redirects(r: &(Option<i32>, Option<i32>, Option<i32>)) {
 pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
     let (path, _, _) = build_args(cmd);
     if path.is_empty() || !probe_exists(&path) {
-        io::puts(b"sh: command not found: ");
-        io::puts(&cmd.argv[0]);
-        io::puts(b"\n");
+        report_not_found(&cmd.argv[0]);
         return 127;
+    }
+    // 非 ELF(脚本):在**本进程**按 source 语义执行。理由:子进程只允许
+    // 继承已打开的 fd,不允许 create(COW 文件系统视图会写坏盘),而脚本
+    // 引擎的 heredoc 要落临时文件。代价是脚本里的变量/cd 留在 shell 里。
+    if !is_elf(&path) {
+        let args: Vec<Vec<u8>> = cmd.argv.iter().skip(1).cloned().collect();
+        return crate::script::run_script(&path, &args);
     }
     let redir = open_redirects(cmd);
     let pid = unsafe { libc::fork() };
@@ -255,9 +386,7 @@ pub(crate) fn exec_foreground(cmd: &Cmd) -> i32 {
 pub(crate) fn exec_background(cmd: &Cmd) {
     let (path, _, _) = build_args(cmd);
     if path.is_empty() || !probe_exists(&path) {
-        io::puts(b"sh: command not found: ");
-        io::puts(&cmd.argv[0]);
-        io::puts(b"\n");
+        report_not_found(&cmd.argv[0]);
         return;
     }
     let redir = open_redirects(cmd);
@@ -393,6 +522,7 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
     let _ = unsafe { libc::tcsetpgrp(0, *pids.last().unwrap_or(&0)) };
     let saved_tio = utils::termios_cook_for_child();
     let mut last_status = 0i32;
+    let mut any_fail = 0i32;
     for (i, pid) in pids.iter().enumerate() {
         let mut st = 0i32;
         // 阻塞等待，交给内核（0005 §12.93）：旧实现用 WNOHANG + nanosleep
@@ -416,9 +546,16 @@ fn pipeline_inner(stages: &[Cmd]) -> i32 {
                 }
             }
             last_status = exit_code(st);
+            if last_status != 0 {
+                any_fail = last_status;
+            }
         }
     }
     utils::termios_restore(&saved_tio);
     let _ = unsafe { libc::tcsetpgrp(0, sh_pg as i32) };
-    last_status
+    if crate::opts::pipefail() && any_fail != 0 {
+        any_fail
+    } else {
+        last_status
+    }
 }

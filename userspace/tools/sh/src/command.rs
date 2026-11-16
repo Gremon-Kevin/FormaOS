@@ -9,6 +9,7 @@
 //   * ?                                  通配符(未加引号的参数位)
 //   $?                                   上一命令退出码
 use crate::{config::PATH_MAX, execute, history, jobs, utils, vars};
+use crate::vars::{get_env as env_get, set_env};
 use crate::io;
 use libc;
 
@@ -26,16 +27,32 @@ pub(crate) fn parse_and_run(line: &[u8]) {
     if line.is_empty() {
         return;
     }
-    if line == b"exit".as_slice() {
+    if line == b"exit".as_slice() || line.starts_with(b"exit ") {
+        // 脚本里的 exit 只结束脚本:交互 shell 不能被一个 .sh 文件带走。
+        let code = utils::dec_to_u32(utils::skip_ws(&line[4.min(line.len())..]))
+            .map(|n| n as i32)
+            .unwrap_or(0);
+        if crate::script::in_script() {
+            vars::set_last_status(code);
+            crate::flow::request_return(code);
+            return;
+        }
+        crate::traps::run_exit();
         history::hist_flush();
         // 取证（0005 §12.70）：`exit` 内建也是 exit(0)，必须能与"读 EOF 退出"区分。
         let m = b"[sh] exit: builtin 'exit'\n";
         unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
-        unsafe { libc::exit(0) };
+        unsafe { libc::exit(code) };
     }
-    if line == b"poweroff".as_slice() {
+    if line == b"poweroff".as_slice() || line == b"shutdown".as_slice() {
+        crate::traps::run_exit();
         history::hist_flush();
         unsafe { libsystem::api::poweroff() };
+    }
+    if line == b"reboot".as_slice() {
+        crate::traps::run_exit();
+        history::hist_flush();
+        unsafe { libsystem::api::system_reboot() };
     }
     let mut status = vars::last_status();
     for (seg, conn) in split_logical(line) {
@@ -50,6 +67,15 @@ pub(crate) fn parse_and_run(line: &[u8]) {
         status = run_segment(seg);
     }
     vars::set_last_status(status);
+}
+
+/// 单行执行入口(控制流引擎/脚本用):先做 $VAR/$1 展开,再执行,
+/// 返回最终退出码。交互主循环有自己的 bang/xtrace 流程,不走这里。
+pub(crate) fn run_line(line: &[u8]) -> i32 {
+    let mut buf = [0u8; crate::config::LINE_MAX * 2];
+    let n = vars::expand_vars(line, &mut buf);
+    parse_and_run(&buf[..n]);
+    vars::last_status()
 }
 
 /// 按 `;` `&&` `||` 切分(引号外),返回 (段, 该段前面的连接词)。
@@ -232,6 +258,7 @@ fn parse_cmd(line: &[u8]) -> Cmd {
         }
         i = ni;
     }
+    expand_alias(&mut cmd);
     cmd
 }
 
@@ -404,9 +431,21 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
     let a0: &[u8] = cmd.argv.first().map(|v| v.as_slice()).unwrap_or(b"");
     match a0 {
         b"cd" => {
-            let path = match cmd.argv.get(1) {
-                Some(p) => p.clone(),
-                None => home_dir(),
+            let old = get_cwd();
+            let back = cmd.argv.get(1).map(|p| p.as_slice()) == Some(b"-");
+            let path = if back {
+                match env_get(b"OLDPWD") {
+                    Some(v) => v,
+                    None => {
+                        io::puts(b"cd: OLDPWD not set\n");
+                        return 1;
+                    }
+                }
+            } else {
+                match cmd.argv.get(1) {
+                    Some(p) => p.clone(),
+                    None => home_dir(),
+                }
             };
             let mut buf = [0u8; PATH_MAX];
             utils::copy_cstr(&path, &mut buf);
@@ -419,14 +458,40 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
                 });
                 return 1;
             }
+            if !old.is_empty() {
+                set_env(b"OLDPWD", &old);
+            }
+            if back {
+                let now = get_cwd();
+                io::puts(&now);
+                io::puts(b"\n");
+            }
             0
         }
         b"pwd" => {
             cmd_pwd();
             0
         }
+        // POSIX 无副作用的真/假命令(脚本条件常用)
+        b"true" | b":" => 0,
+        b"false" => 1,
         b"export" => cmd_export(&cmd),
         b"unset" => cmd_unset(&cmd),
+        b"alias" => cmd_alias(&cmd),
+        b"unalias" => cmd_unalias(&cmd),
+        b"trap" => cmd_trap(&cmd),
+        b"local" => cmd_local(&cmd),
+        b"set" => cmd_set(&cmd),
+        b"type" => cmd_type(&cmd),
+        b"command" => cmd_command(&cmd),
+        b"read" => cmd_read(&cmd),
+        b"wait" => cmd_wait(&cmd),
+        b"umask" => cmd_umask(&cmd),
+        b"pushd" => cmd_pushd(&cmd),
+        b"popd" => cmd_popd(&cmd),
+        b"dirs" => cmd_dirs(),
+        b"eval" => cmd_eval(&cmd),
+        b"exec" => cmd_exec(&cmd),
         b"env" => {
             cmd_env();
             0
@@ -463,36 +528,41 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             cmd_help();
             0
         }
-        b"history" => {
-            cmd_history();
-            0
-        }
+        b"history" => cmd_history_args(&cmd),
         b"jobs" => {
             jobs::job_print();
             0
         }
         b"fg" | b"bg" => {
             let is_bg = cmd.argv[0] == b"bg";
-            match cmd.argv.get(1) {
-                Some(arg) => cmd_fg_bg(arg, is_bg),
-                None => {
-                    io::puts(b"usage: fg <job>\n");
-                    2
-                }
-            }
+            cmd_fg_bg(cmd.argv.get(1).map(|v| v.as_slice()), is_bg)
         }
         b"kill" => {
             if cmd.argv.len() < 2 {
-                io::puts(b"usage: kill <pid> [sig]\n");
+                io::puts(b"usage: kill <pid|%job> [sig]\n");
                 return 2;
             }
-            let pid = utils::dec_to_u32(&cmd.argv[1]).unwrap_or(u32::MAX);
             let sig = if cmd.argv.len() >= 3 {
-                utils::dec_to_u32(&cmd.argv[2]).unwrap_or(15)
+                utils::dec_to_u32(&cmd.argv[2]).unwrap_or(15) as i32
             } else {
                 15
             };
-            if unsafe { libc::kill(pid as i32, sig as i32) } < 0 {
+            let target = &cmd.argv[1];
+            if target.first() == Some(&b'%') {
+                let num = utils::dec_to_u32(&target[1..]).unwrap_or(0) as usize;
+                let Some(idx) = jobs::job_by_num(num) else {
+                    io::puts(b"kill: no such job\n");
+                    return 1;
+                };
+                let pgid = jobs::job_pgid(idx) as i32;
+                if unsafe { libc::kill(-pgid, sig) } < 0 {
+                    io::puts(b"kill: failed\n");
+                    return 1;
+                }
+                return 0;
+            }
+            let pid = utils::dec_to_u32(target).unwrap_or(u32::MAX);
+            if unsafe { libc::kill(pid as i32, sig) } < 0 {
                 io::puts(b"kill: failed\n");
                 return 1;
             }
@@ -561,13 +631,25 @@ fn cmd_chmod(cmd: &Cmd) -> i32 {
 }
 
 /// fg/bg 内建：按作业号恢复作业（SIGCONT），fg 还接管前台并阻塞等待。
-fn cmd_fg_bg(arg: &[u8], is_bg: bool) -> i32 {
-    let num = match utils::dec_to_u32(arg) {
-        Some(n) => n as usize,
-        None => {
-            io::puts(b"fg/bg: bad job number\n");
-            return 2;
+fn cmd_fg_bg(arg: Option<&[u8]>, is_bg: bool) -> i32 {
+    let num = match arg {
+        Some(a) => {
+            let s = if a.first() == Some(&b'%') { &a[1..] } else { a };
+            match utils::dec_to_u32(s) {
+                Some(n) => n as usize,
+                None => {
+                    io::puts(b"fg/bg: bad job number\n");
+                    return 2;
+                }
+            }
         }
+        None => match jobs::job_last() {
+            Some(n) => n,
+            None => {
+                io::puts(b"fg/bg: no current job\n");
+                return 1;
+            }
+        },
     };
     let idx = match jobs::job_by_num(num) {
         Some(i) => i,
@@ -679,6 +761,536 @@ fn cmd_unset(cmd: &Cmd) -> i32 {
     0
 }
 
+fn cmd_alias(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        crate::alias::list();
+        return 0;
+    }
+    let mut rc = 0;
+    for arg in cmd.argv.iter().skip(1) {
+        if let Some(eq) = arg.iter().position(|&b| b == b'=') {
+            if !crate::alias::set(&arg[..eq], &arg[eq + 1..]) {
+                io::puts(b"alias: invalid name or value\n");
+                rc = 1;
+            }
+        } else if !crate::alias::print_one(arg) {
+            io::puts(b"alias: not found: ");
+            io::puts(arg);
+            io::puts(b"\n");
+            rc = 1;
+        }
+    }
+    rc
+}
+
+fn cmd_unalias(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        io::puts(b"usage: unalias NAME... | unalias -a\n");
+        return 2;
+    }
+    if cmd.argv[1] == b"-a" {
+        crate::alias::clear();
+        return 0;
+    }
+    let mut rc = 0;
+    for name in cmd.argv.iter().skip(1) {
+        if !crate::alias::unset(name) {
+            rc = 1;
+        }
+    }
+    rc
+}
+
+/// `trap 'cmd' EXIT` / `trap - EXIT` / `trap`。
+/// 只支持 EXIT:其他信号没有真实动作,明确报错而不是假装成功。
+fn cmd_trap(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        crate::traps::print();
+        return 0;
+    }
+    let action = &cmd.argv[1];
+    let signal = match cmd.argv.get(2) {
+        Some(s) => s.as_slice(),
+        None => {
+            io::puts(b"trap: usage: trap 'cmd' EXIT | trap - EXIT\n");
+            return 2;
+        }
+    };
+    if signal != b"EXIT" && signal != b"0" {
+        io::puts(b"trap: only EXIT is supported\n");
+        return 2;
+    }
+    if action == b"-" || action.is_empty() {
+        crate::traps::clear();
+        return 0;
+    }
+    if crate::traps::set(action) {
+        0
+    } else {
+        io::puts(b"trap: action too long\n");
+        1
+    }
+}
+
+/// `local NAME[=VAL]`:函数内声明局部变量(函数返回时恢复旧值/删除)。
+fn cmd_local(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        return 0;
+    }
+    for arg in cmd.argv.iter().skip(1) {
+        let (k, v): (&[u8], &[u8]) = match arg.iter().position(|&b| b == b'=') {
+            Some(eq) => (&arg[..eq], &arg[eq + 1..]),
+            None => (arg.as_slice(), &[][..]),
+        };
+        if !vars::declare_local(k, v) {
+            io::puts(b"local: can only be used in a function\n");
+            return 1;
+        }
+    }
+    0
+}
+
+fn expand_alias(cmd: &mut Cmd) {
+    if cmd.argv.is_empty() {
+        return;
+    }
+    let mut name = cmd.argv[0].clone();
+    let mut last: Vec<u8> = Vec::new();
+    for _ in 0..8 {
+        if !last.is_empty() && name == last {
+            break;
+        }
+        let Some(val) = crate::alias::get(&name) else {
+            break;
+        };
+        last = name.clone();
+        let mut toks: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        for &b in val {
+            if b == b' ' || b == b'\t' {
+                if !cur.is_empty() {
+                    toks.push(core::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(b);
+            }
+        }
+        if !cur.is_empty() {
+            toks.push(cur);
+        }
+        if toks.is_empty() {
+            break;
+        }
+        toks.extend_from_slice(&cmd.argv[1..]);
+        cmd.argv = toks;
+        name = cmd.argv[0].clone();
+    }
+}
+
+fn get_cwd() -> Vec<u8> {
+    let mut buf = [0u8; PATH_MAX];
+    if unsafe { libc::getcwd(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }.is_null() {
+        return Vec::new();
+    }
+    utils::cstr(&buf).to_vec()
+}
+
+fn cmd_set(cmd: &Cmd) -> i32 {
+    let show = || {
+        io::puts(b"pipefail\t");
+        io::puts(if crate::opts::pipefail() { b"on\n" } else { b"off\n" });
+        io::puts(b"errexit\t\t");
+        io::puts(if crate::opts::errexit() { b"on\n" } else { b"off\n" });
+        io::puts(b"xtrace\t\t");
+        io::puts(if crate::opts::xtrace() { b"on\n" } else { b"off\n" });
+        io::puts(b"noclobber\t");
+        io::puts(if crate::opts::noclobber() { b"on\n" } else { b"off\n" });
+    };
+    if cmd.argv.len() < 2 {
+        show();
+        return 0;
+    }
+    let mut i = 1usize;
+    while i < cmd.argv.len() {
+        let a = &cmd.argv[i];
+        let (on, name): (bool, &[u8]) = if a == b"-e" {
+            (true, b"errexit")
+        } else if a == b"+e" {
+            (false, b"errexit")
+        } else if a == b"-x" {
+            (true, b"xtrace")
+        } else if a == b"+x" {
+            (false, b"xtrace")
+        } else if a == b"-C" {
+            (true, b"noclobber")
+        } else if a == b"+C" {
+            (false, b"noclobber")
+        } else if a == b"-o" || a == b"+o" {
+            if i + 1 >= cmd.argv.len() {
+                show();
+                return 0;
+            }
+            i += 1;
+            (a == b"-o", cmd.argv[i].as_slice())
+        } else {
+            io::puts(b"set: unsupported option\n");
+            return 2;
+        };
+        if name == b"pipefail" {
+            crate::opts::set_pipefail(on);
+        } else if name == b"errexit" {
+            crate::opts::set_errexit(on);
+        } else if name == b"xtrace" {
+            crate::opts::set_xtrace(on);
+        } else if name == b"noclobber" {
+            crate::opts::set_noclobber(on);
+        } else {
+            io::puts(b"set: unknown option\n");
+            return 2;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn is_builtin_name(n: &[u8]) -> bool {
+    matches!(
+        n,
+        b"cd" | b"pwd" | b"true" | b"false" | b":" | b"export" | b"unset" | b"env" | b"mkdir" | b"rmdir"
+            | b"chmod" | b"help" | b"history" | b"jobs" | b"fg" | b"bg" | b"kill"
+            | b"run" | b"exit" | b"poweroff" | b"reboot" | b"shutdown" | b"alias" | b"unalias" | b"set"
+            | b"type" | b"command" | b"read" | b"wait" | b"umask" | b"pushd"
+            | b"popd" | b"dirs" | b"eval" | b"exec" | b"trap" | b"local"
+    )
+}
+
+fn find_in_path(name: &[u8]) -> Option<Vec<u8>> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains(&b'/') {
+        let mut z = name.to_vec();
+        z.push(0);
+        return if unsafe { libc::access(z.as_ptr() as *const libc::c_char, libc::X_OK) } == 0 {
+            Some(name.to_vec())
+        } else {
+            None
+        };
+    }
+    let path = env_get(b"PATH")?;
+    for dir in path.split(|&c| c == b':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let mut full = dir.to_vec();
+        if full.last() != Some(&b'/') {
+            full.push(b'/');
+        }
+        full.extend_from_slice(name);
+        full.push(0);
+        if unsafe { libc::access(full.as_ptr() as *const libc::c_char, libc::X_OK) } == 0 {
+            full.pop();
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn cmd_type(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        io::puts(b"usage: type NAME...\n");
+        return 2;
+    }
+    let mut rc = 0;
+    for name in cmd.argv.iter().skip(1) {
+        if let Some(v) = crate::alias::get(name) {
+            io::puts(name);
+            io::puts(b" is aliased to '");
+            io::puts(v);
+            io::puts(b"'\n");
+        } else if is_builtin_name(name) {
+            io::puts(name);
+            io::puts(b" is a shell builtin\n");
+        } else if let Some(p) = find_in_path(name) {
+            io::puts(name);
+            io::puts(b" is ");
+            io::puts(&p);
+            io::puts(b"\n");
+        } else {
+            io::puts(b"type: ");
+            io::puts(name);
+            io::puts(b": not found\n");
+            rc = 1;
+        }
+    }
+    rc
+}
+
+fn cmd_command(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() != 3 || cmd.argv[1] != b"-v" {
+        io::puts(b"usage: command -v NAME\n");
+        return 2;
+    }
+    let name = &cmd.argv[2];
+    if let Some(v) = crate::alias::get(name) {
+        io::puts(v);
+        io::puts(b"\n");
+        return 0;
+    }
+    if is_builtin_name(name) {
+        io::puts(name);
+        io::puts(b"\n");
+        return 0;
+    }
+    if let Some(p) = find_in_path(name) {
+        io::puts(&p);
+        io::puts(b"\n");
+        return 0;
+    }
+    1
+}
+
+fn cmd_read(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        io::puts(b"usage: read VAR...\n");
+        return 2;
+    }
+    let mut line = [0u8; 512];
+    let mut n = 0usize;
+    loop {
+        let mut ch = [0u8; 1];
+        let r = unsafe { libc::read(0, ch.as_mut_ptr() as *mut libc::c_void, 1) };
+        if r <= 0 {
+            if n == 0 {
+                return 1;
+            }
+            break;
+        }
+        let c = ch[0];
+        if c == b'\n' || c == b'\r' {
+            break;
+        }
+        if c == 8 || c == 127 {
+            if n > 0 {
+                n = utils::prev_char(&line[..n], n);
+                if unsafe { libsystem::api::tty_col() } > 0 {
+                    io::puts(b"\x08 \x08");
+                }
+            }
+            continue;
+        }
+        if n < line.len() {
+            line[n] = c;
+            n += 1;
+            if unsafe { libsystem::api::tty_col() } > 0 {
+                io::puts(&[c]);
+            }
+        }
+    }
+    if unsafe { libsystem::api::tty_col() } > 0 {
+        io::puts(b"\r\n");
+    }
+    if cmd.argv.len() == 2 {
+        set_env(&cmd.argv[1], &line[..n]);
+    } else {
+        let mut start = 0usize;
+        let mut vi = 1usize;
+        while vi < cmd.argv.len() {
+            while start < n && (line[start] == b' ' || line[start] == b'\t') {
+                start += 1;
+            }
+            let mut end = start;
+            while end < n && line[end] != b' ' && line[end] != b'\t' {
+                end += 1;
+            }
+            set_env(&cmd.argv[vi], &line[start..end]);
+            vi += 1;
+            start = end;
+        }
+    }
+    0
+}
+
+fn cmd_wait(cmd: &Cmd) -> i32 {
+    let mut status = 0i32;
+    if cmd.argv.len() > 1 {
+        let pid = utils::dec_to_u32(&cmd.argv[1]).unwrap_or(0) as i32;
+        let mut st = 0i32;
+        if unsafe { libc::waitpid(pid, &mut st, 0) } == pid {
+            status = exit_code(st);
+        }
+        jobs::job_remove(pid as u32);
+    } else {
+        loop {
+            let mut st = 0i32;
+            let r = unsafe { libc::waitpid(-1, &mut st, 0) };
+            if r <= 0 {
+                break;
+            }
+            status = exit_code(st);
+            jobs::job_remove(r as u32);
+        }
+    }
+    status
+}
+
+fn cmd_umask(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        let old = unsafe { libc::umask(0) };
+        unsafe { libc::umask(old) };
+        print_octal(old);
+        return 0;
+    }
+    let mut v = 0u32;
+    for &c in &cmd.argv[1] {
+        if !(b'0'..=b'7').contains(&c) {
+            io::puts(b"umask: invalid octal\n");
+            return 2;
+        }
+        v = v * 8 + (c - b'0') as u32;
+    }
+    unsafe { libc::umask(v as libc::mode_t) };
+    0
+}
+
+fn print_octal(v: libc::mode_t) {
+    let mut buf = [b'0'; 4];
+    let mut x = v as u32 & 0o7777;
+    for i in (0..4).rev() {
+        buf[i] = b'0' + (x & 7) as u8;
+        x >>= 3;
+    }
+    io::puts(&buf);
+    io::puts(b"\n");
+}
+
+const DIRS_MAX: usize = 16;
+static mut DIR_STACK: [[u8; PATH_MAX]; DIRS_MAX] = [[0u8; PATH_MAX]; DIRS_MAX];
+static mut DIR_LENS: [usize; DIRS_MAX] = [0usize; DIRS_MAX];
+static mut DIR_DEPTH: usize = 0;
+
+fn push_dir(path: &[u8]) {
+    if unsafe { DIR_DEPTH } >= DIRS_MAX {
+        return;
+    }
+    unsafe {
+        let d = DIR_DEPTH;
+        let n = path.len().min(PATH_MAX - 1);
+        DIR_STACK[d][..n].copy_from_slice(&path[..n]);
+        DIR_LENS[d] = n;
+        DIR_DEPTH += 1;
+    }
+}
+
+fn chdir_to(path: &[u8]) -> bool {
+    let mut z = [0u8; PATH_MAX];
+    utils::copy_cstr(path, &mut z);
+    unsafe { libc::chdir(z.as_ptr() as *const libc::c_char) == 0 }
+}
+
+fn print_dirs() {
+    let cwd = get_cwd();
+    io::puts(&cwd);
+    unsafe {
+        let mut i = DIR_DEPTH;
+        while i > 0 {
+            i -= 1;
+            io::puts(b" ");
+            io::puts(&DIR_STACK[i][..DIR_LENS[i]]);
+        }
+    }
+    io::puts(b"\n");
+}
+
+fn cmd_pushd(cmd: &Cmd) -> i32 {
+    let cwd = get_cwd();
+    if cmd.argv.len() < 2 {
+        // 无参数:交换当前目录与栈顶
+        unsafe {
+            if DIR_DEPTH == 0 {
+                io::puts(b"pushd: no other directory\n");
+                return 1;
+            }
+            let i = DIR_DEPTH - 1;
+            let mut old = [0u8; PATH_MAX];
+            let n = DIR_LENS[i];
+            old[..n].copy_from_slice(&DIR_STACK[i][..n]);
+            if !chdir_to(&old[..n]) {
+                io::puts(b"pushd: cannot change directory\n");
+                return 1;
+            }
+            let m = cwd.len().min(PATH_MAX - 1);
+            DIR_STACK[i][..m].copy_from_slice(&cwd[..m]);
+            DIR_LENS[i] = m;
+        }
+    } else {
+        let target = &cmd.argv[1];
+        if !chdir_to(target) {
+            io::puts(b"pushd: cannot change directory\n");
+            return 1;
+        }
+        push_dir(&cwd);
+    }
+    print_dirs();
+    0
+}
+
+fn cmd_popd(_cmd: &Cmd) -> i32 {
+    unsafe {
+        if DIR_DEPTH == 0 {
+            io::puts(b"popd: directory stack empty\n");
+            return 1;
+        }
+        let i = DIR_DEPTH - 1;
+        let mut old = [0u8; PATH_MAX];
+        let n = DIR_LENS[i];
+        old[..n].copy_from_slice(&DIR_STACK[i][..n]);
+        if !chdir_to(&old[..n]) {
+            io::puts(b"popd: cannot change directory\n");
+            return 1;
+        }
+        DIR_DEPTH -= 1;
+    }
+    print_dirs();
+    0
+}
+
+fn cmd_dirs() -> i32 {
+    print_dirs();
+    0
+}
+
+fn cmd_eval(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        return 0;
+    }
+    let mut buf = [0u8; 1024];
+    let mut n = 0usize;
+    for arg in cmd.argv.iter().skip(1) {
+        if n > 0 && n < buf.len() {
+            buf[n] = b' ';
+            n += 1;
+        }
+        let c = arg.len().min(buf.len() - n);
+        buf[n..n + c].copy_from_slice(&arg[..c]);
+        n += c;
+    }
+    let mut exp = [0u8; 1024];
+    let el = vars::expand_vars(&buf[..n], &mut exp);
+    parse_and_run(&exp[..el]);
+    0
+}
+
+fn cmd_exec(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() < 2 {
+        io::puts(b"usage: exec CMD [args]\n");
+        return 2;
+    }
+    let mut c = cmd.clone();
+    c.argv.remove(0);
+    execute::exec_replace(&c)
+}
+
 fn cmd_env() {
     let mut block = [0u8; 256];
     let n = unsafe {
@@ -704,6 +1316,21 @@ fn cmd_env() {
     }
 }
 
+fn cmd_history_args(cmd: &Cmd) -> i32 {
+    if cmd.argv.len() > 1 {
+        if cmd.argv[1] == b"-c" {
+            history::hist_clear();
+            return 0;
+        }
+        if cmd.argv[1] == b"-w" || cmd.argv[1] == b"-a" {
+            history::hist_flush();
+            return 0;
+        }
+    }
+    cmd_history();
+    0
+}
+
 fn cmd_history() {
     let cnt = history::hist_count().min(crate::config::HIST_MAX);
     let show = cnt.min(20);
@@ -723,5 +1350,5 @@ fn cmd_history() {
 }
 
 fn cmd_help() {
-    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history          Show command history\n  jobs             List background jobs\n  fg <n> / bg <n>  Resume job in foreground / background\n  kill <pid> [sig] Send signal to process (default 15)\n  run <prog>       Run program in background (alias of prog &)\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+C           Cancel current line\n\n");
+    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill <pid|%n>    Send signal to process or job (default 15)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' EXIT  Run cmds before exiting (trap - EXIT clears)\n  local NAME=VALUE Declare function-local variable\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
 }

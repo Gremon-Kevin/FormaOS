@@ -62,6 +62,7 @@ pub(crate) fn materialize(body: &[u8]) -> Option<Vec<u8>> {
         libc::open(
             z.as_ptr() as *const libc::c_char,
             libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            0o644 as libc::c_int,
         )
     };
     if fd < 0 {

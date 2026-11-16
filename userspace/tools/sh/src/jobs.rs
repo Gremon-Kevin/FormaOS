@@ -3,7 +3,6 @@
 // 状态：1=Running 2=Stopped；done 表示已退出待回收。
 // 显示编号为 1-based（POSIX 作业号）。
 
-use crate::config::PATH_MAX;
 use crate::io;
 use libc;
 
@@ -69,6 +68,20 @@ pub(crate) fn job_by_pid(pid: u32) -> Option<usize> {
         for i in 0..MAX_JOBS {
             if JOBS[i].state != JS_FREE && JOBS[i].pid == pid {
                 return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// 最近一个仍存在的作业号(1-based);无作业返回 None。
+pub(crate) fn job_last() -> Option<usize> {
+    unsafe {
+        let mut i = MAX_JOBS;
+        while i > 0 {
+            i -= 1;
+            if JOBS[i].state != JS_FREE {
+                return Some(i + 1);
             }
         }
     }

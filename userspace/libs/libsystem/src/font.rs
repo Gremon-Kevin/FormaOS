@@ -22,12 +22,10 @@
 // 消费契约:字形键 = 码点(px 由 fbconsole 接管时按显示几何定死,
 // 进程生命期不变)。位图携带基线锚点 top(位图顶到基线的像素行数,
 // 墨迹全在基线下时为负,如 '_'/','),fbconsole 据此把字形钉在行基线
-// 上(2026-10-14:此前只给紧包 bbox、由渲染端顶对齐铺放,拉丁字形
-// 各高不一被钉到格顶,基线漂浮);advance 仍不消费(等宽格放格),故
-// 无需 hmtx(2026-10-14 换 NotoSansMonoCJKsc:拉丁/数字 0.5em 定宽
-// 真等宽,格放格即字距统一;旧 NotoSansCJKsc 拉丁比例宽,'m' 墨迹
-// 29px 截断、'i' 8px 左吊,字距忽宽忽窄)。w==0 为"字体无此字形"
-// 哨兵(负缓存)。
+// 上;同时携带 xbearing(左侧承距)与 advance,消费方按
+// `格内居中 advance + xbearing` 落笔——拉丁 0.5em、CJK 1em 都能保持
+// 字体设计者给的字距,不会因 tight bbox 贴左缘而忽宽忽窄。
+// w==0 为"字体无此字形"哨兵(负缓存)。
 // 字体加载失败:进程生命期只尝试一次,此后一切字节回退内核 Terminus
 // 维护 console(见 fbconsole),tty 高频路径零开销。
 #![allow(static_mut_refs)]
@@ -224,16 +222,38 @@ pub struct GlyphBitmap {
     pub w: u32,
     pub h: u32,
     pub top: i32,
+    /// 水平承距(像素,可为负):位图左缘相对落笔原点的偏移。
+    /// 消费方按 `cell 内居中 advance + xbearing` 落格,避免丢承距导致
+    /// 每字母墨迹宽度差变成视觉字距差。
+    pub xbearing: i16,
+    /// 字体水平 advance(像素);0 = 未取到,消费方回退用位图宽度。
+    pub advance: i16,
     pub alpha: alloc::vec::Vec<u8>,
     pub blank: bool,
 }
 
 impl GlyphBitmap {
     fn empty() -> Self {
-        GlyphBitmap { w: 0, h: 0, top: 0, alpha: alloc::vec::Vec::new(), blank: false }
+        GlyphBitmap {
+            w: 0,
+            h: 0,
+            top: 0,
+            xbearing: 0,
+            advance: 0,
+            alpha: alloc::vec::Vec::new(),
+            blank: false,
+        }
     }
     fn blank() -> Self {
-        GlyphBitmap { w: 0, h: 0, top: 0, alpha: alloc::vec::Vec::new(), blank: true }
+        GlyphBitmap {
+            w: 0,
+            h: 0,
+            top: 0,
+            xbearing: 0,
+            advance: 0,
+            alpha: alloc::vec::Vec::new(),
+            blank: true,
+        }
     }
 }
 
@@ -443,6 +463,15 @@ fn add_span(cov: &mut [f32], xa: f32, xb: f32, weight: f32) {
     }
 }
 
+/// 最近整数(0.5 远离零);toolchain core 的部分 f32 方法被裁掉,整数展开。
+fn round_px(v: f32) -> i16 {
+    if v >= 0.0 {
+        (v + 0.5) as i16
+    } else {
+        -(((-v) + 0.5) as i16)
+    }
+}
+
 /// 光栅化单个字形(懒路径核心):轮廓 → 平移 bbox 至原点 → 采样线
 /// nonzero 绕数填充 → alpha。None = 无轮廓/形制异常(调用方按缺字处理)。
 fn rasterize_glyph(face: &Face, gi: GlyphId, px: f32) -> Option<GlyphBitmap> {
@@ -464,6 +493,14 @@ fn rasterize_glyph(face: &Face, gi: GlyphId, px: f32) -> Option<GlyphBitmap> {
         ymin = ymin.min(s.y0).min(s.y1);
         ymax = ymax.max(s.y0).max(s.y1);
     }
+    // 左侧承距(像素):轮廓 bbox 左缘相对原点。位图仍紧凑存储,
+    // 但消费方必须靠这个值把字形放回正确水平位置。
+    let xbearing = round_px(xmin);
+    // 水平 advance:等宽字体通常 0.5em;取不到时回退位图宽度。
+    let advance = match face.glyph_hor_advance(gi) {
+        Some(adv) => round_px(adv as f32 * px / upem).max(0),
+        None => 0,
+    };
     // ceil 保护(x>=0):截断 +1 进位;NaN 走 max(1.0) 兜底为 1
     let wf = xmax - xmin;
     let hf = ymax - ymin;
@@ -534,7 +571,21 @@ fn rasterize_glyph(face: &Face, gi: GlyphId, px: f32) -> Option<GlyphBitmap> {
             alpha.push(a.clamp(0.0, 255.0) as u8);
         }
     }
-    Some(GlyphBitmap { w: w as u32, h: h as u32, top, alpha, blank: false })
+    Some(GlyphBitmap {
+        w: w as u32,
+        h: h as u32,
+        top,
+        xbearing,
+        advance,
+        alpha,
+        blank: false,
+    })
+}
+
+/// Unicode 私用区:Powerline/Nerd Font 图标都在这里。字体缺该码点时
+/// 按空白处理(不画占位框),避免图标字体缺失导致满屏"透明方块"。
+pub fn is_private_use(cp: u32) -> bool {
+    matches!(cp, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
 /// 空白/零宽码点:Unicode 各类空格、零宽与格式符。这些码点没有可见
@@ -623,4 +674,11 @@ pub fn is_wide(cp: u32) -> bool {
         i += 1;
     }
     false
+}
+
+/// 终端列宽查询(唯一权威表)。供 sh 等用户态程序通过动态符号调用,
+/// 避免各处手抄 C1 宽度表。返回 1 或 2。
+#[no_mangle]
+pub extern "C" fn forma_is_wide(cp: u32) -> i32 {
+    if is_wide(cp) { 2 } else { 1 }
 }

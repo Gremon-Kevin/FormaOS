@@ -1188,7 +1188,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_RTC_READ as u64 => sys_rtc_read(a, b as u32),
         n if n == abi::SYS_SYSLOG as u64 => sys_syslog(a as i32, b, c as usize),
         n if n == abi::SYS_REBOOT as u64 => {
-            crate::acpi::power_off();
+            // 兼容旧 ABI:无参数 = 关机;新语义 a=1 = 重启。
+            if a == 1 {
+                crate::acpi::reboot();
+            } else {
+                crate::acpi::power_off();
+            }
         }
         n if n == abi::SYS_STAT as u64 => sys_stat(a, b),
         n if n == abi::SYS_FSTAT as u64 => sys_fstat(a as u32, b),

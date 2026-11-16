@@ -3,7 +3,6 @@
 // 函数 name(){...}、source/.、return、set -e/-u。
 // 模型:持有整份逻辑行数组与游标,递归执行嵌套块。
 use crate::{command, io, vars};
-use alloc::vec::Vec;
 
 static mut FUNCS: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
 static mut ERR_EXIT: bool = false;
@@ -27,8 +26,19 @@ pub(crate) fn no_unset() -> bool {
     unsafe { NO_UNSET }
 }
 
+/// 脚本内 `exit [N]`:结束当前脚本(由 run_until 的 RETURN_CODE 通道冒泡),
+/// 不退出整个 shell。
+pub(crate) fn request_return(code: i32) {
+    unsafe { RETURN_CODE = Some(code) };
+}
+
 fn is_func(name: &[u8]) -> Option<usize> {
     unsafe { FUNCS.iter().position(|(n, _)| n == name) }
+}
+
+/// 交互侧:该名字是否已登记为函数(决定这一行走控制流执行器)。
+pub(crate) fn has_func(name: &[u8]) -> bool {
+    is_func(name).is_some()
 }
 
 /// 执行一整份逻辑行,返回最终退出码。
@@ -84,7 +94,7 @@ fn run_until(lines: &[Vec<u8>], idx: &mut usize, stop: &[&[u8]]) -> (i32, usize)
                 }
                 if ERR_EXIT && status != 0 {
                     io::eputs(b"sh: command failed, exiting\n");
-                    crate::utils::restore_terminal();
+                    crate::traps::run_exit();
                     crate::heredoc::cleanup_all();
                     libc::exit(status);
                 }
@@ -109,7 +119,7 @@ fn run_until(lines: &[Vec<u8>], idx: &mut usize, stop: &[&[u8]]) -> (i32, usize)
                 }
                 if ERR_EXIT && status != 0 {
                     io::eputs(b"sh: command failed, exiting\n");
-                    crate::utils::restore_terminal();
+                    crate::traps::run_exit();
                     crate::heredoc::cleanup_all();
                     libc::exit(status);
                 }
@@ -153,63 +163,115 @@ fn dispatch(c: &[u8], word: Vec<u8>, lines: &[Vec<u8>], idx: &mut usize) -> i32 
     }
 }
 
+/// 交互块:把一行内的 `;` 子句展开成独立逻辑行(引号内不切)。
+/// `if true; then echo; fi` 这类单行块因此能按行式语法执行。
+pub(crate) fn expand_clauses(line: &[u8]) -> Vec<Vec<u8>> {
+    split_semicolon(line)
+}
+
 fn do_if(c: &[u8], lines: &[Vec<u8>], idx: &mut usize) -> i32 {
-    // 条件:当前行 if 之后的部分(可能为空,条件在后续行直到 then)
     let mut cond = after_word(c).to_vec();
     loop {
-        let mut st = if crate::utils::skip_ws(&cond).is_empty() {
-            1
-        } else {
-            command::run_line(&cond)
-        };
-        // 收集直到 then 的条件续行
-        while crate::utils::skip_ws(&cond).is_empty() || !has_then(&cond) {
+        // 1) 收齐条件(可能跨行),把 `... then BODY` 的 BODY 暂存,
+        //    绝不把正文当条件执行(否则条件为假时正文也会跑)。
+        let mut inline: Vec<Vec<u8>> = Vec::new();
+        loop {
+            if has_then(&cond) {
+                let before = strip_at_then(&cond);
+                let b = strip_then(&cond);
+                let bs = crate::utils::skip_ws(&b);
+                if !bs.is_empty() {
+                    inline.push(bs.to_vec());
+                }
+                cond = before.to_vec();
+                break;
+            }
             if *idx >= lines.len() {
                 break;
             }
             let next = lines[*idx].clone();
             *idx += 1;
             if has_then(&next) {
-                cond = strip_then(&next);
-                if !crate::utils::skip_ws(&cond).is_empty() {
-                    st = command::run_line(&cond);
+                let before = strip_at_then(&next);
+                if !crate::utils::skip_ws(&before).is_empty() {
+                    if !crate::utils::skip_ws(&cond).is_empty() {
+                        cond.push(b' ');
+                    }
+                    cond.extend_from_slice(before);
+                }
+                let b = strip_then(&next);
+                let bs = crate::utils::skip_ws(&b);
+                if !bs.is_empty() {
+                    inline.push(bs.to_vec());
                 }
                 break;
             }
-            let s = command::run_line(&next);
-            vars::set_last_status(s);
-            st = s;
+            if !crate::utils::skip_ws(&cond).is_empty() {
+                cond.push(b' ');
+            }
+            cond.extend_from_slice(&next);
         }
-        let taken = st == 0;
-        if taken {
+        let st = if crate::utils::skip_ws(&cond).is_empty() {
+            1
+        } else {
+            command::run_line(&cond)
+        };
+        if st == 0 {
+            // 条件成立:执行同行 then 后的正文,再跑后续正文直到分支关键字
+            for l in &inline {
+                command::run_line(l);
+            }
             let (r, ni) = run_until(lines, idx, &[b"elif", b"else", b"fi"]);
             *idx = ni;
-            // 跳过未选中的剩余分支
             skip_branches(lines, idx);
             return r;
         }
-        // 未命中:跳到 elif/else/fi
-        let (_, ni) = run_until(lines, idx, &[b"elif", b"else", b"fi"]);
-        *idx = ni;
-        let kw = if *idx > 0 && *idx <= lines.len() {
-            branch_keyword(lines, idx)
-        } else {
-            b"fi".to_vec()
-        };
-        if kw == b"fi" {
-            return 0;
-        }
-        if kw == b"else" {
-            let (r, ni) = run_until(lines, idx, &[b"fi"]);
-            *idx = ni;
-            return r;
-        }
-        // elif:重组为新条件行
-        if *idx > 0 {
-            let line = lines[*idx - 1].clone();
-            cond = after_elif(&line);
+        // 条件不成立:不执行正文,跳到 elif/else/fi
+        let kw = skip_to_branch(lines, idx);
+        match kw.as_slice() {
+            b"fi" => return 0,
+            b"else" => {
+                let (r, ni) = run_until(lines, idx, &[b"fi"]);
+                *idx = ni;
+                return r;
+            }
+            b"elif" => {
+                cond = if *idx > 0 { after_elif(&lines[*idx - 1]) } else { Vec::new() };
+                continue;
+            }
+            _ => return 0,
         }
     }
+}
+
+/// 跳过未选中的正文(不执行),返回命中的分支关键字;消费该关键字行。
+fn skip_to_branch(lines: &[Vec<u8>], idx: &mut usize) -> Vec<u8> {
+    let mut depth = 0i32;
+    while *idx < lines.len() {
+        let w = first_word(&lines[*idx]);
+        match w.as_slice() {
+            b"if" | b"for" | b"while" | b"until" | b"case" => depth += 1,
+            b"fi" | b"done" | b"esac" => {
+                if depth == 0 {
+                    *idx += 1;
+                    return w;
+                }
+                depth -= 1;
+            }
+            b"elif" | b"else" if depth == 0 => {
+                *idx += 1;
+                return w;
+            }
+            _ => {}
+        }
+        *idx += 1;
+    }
+    b"fi".to_vec()
+}
+
+fn strip_at_then(line: &[u8]) -> &[u8] {
+    let p = line.windows(4).position(|w| w == b"then").unwrap_or(line.len());
+    &line[..p]
 }
 
 fn skip_branches(lines: &[Vec<u8>], idx: &mut usize) {
@@ -234,15 +296,6 @@ fn skip_branches(lines: &[Vec<u8>], idx: &mut usize) {
             _ => {}
         }
         *idx += 1;
-    }
-}
-
-fn branch_keyword(lines: &[Vec<u8>], idx: &mut usize) -> Vec<u8> {
-    // run_until 已消费关键字行,回看该行首词
-    if *idx > 0 {
-        first_word(&lines[*idx - 1].clone())
-    } else {
-        b"fi".to_vec()
     }
 }
 
@@ -445,7 +498,10 @@ fn call_func(fi: usize, call: &[u8]) {
     let saved = vars::capture_args();
     let name = unsafe { FUNCS[fi].0.clone() };
     vars::set_script_args(&name, &args);
+    // 函数作用域:local 在这里压栈,返回时恢复。
+    vars::enter_scope();
     let st = execute_stream(&body);
+    vars::leave_scope();
     vars::set_last_status(st);
     vars::restore_args(saved);
 }

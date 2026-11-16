@@ -37,7 +37,8 @@ use alloc::vec::Vec;
 // console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
 // 与内核 vga.rs 共用 forma-concore,接管前后字节流端口语义零漂移。
 use concore::{
-    decode_utf8_step, palette_rgb, AnsiParser, ColorSlot, ParserStep, Style, Utf8State, Utf8Step,
+    control_action, ControlAction, decode_utf8_step, palette_rgb, AnsiParser, ColorSlot,
+    ParserStep, Style, Utf8State, Utf8Step,
 };
 
 extern "C" {
@@ -135,6 +136,14 @@ fn alpha_blend(fg: u32, bg: u32, a: u32) -> u32 {
         out |= (((f * a) + (b * (255 - a))) / 255) << shift;
     }
     out
+}
+
+/// bold 的 ANSI 惯例:标准 8 色提亮为高亮 8 色;256 色/真彩保持原色。
+fn brighten_slot(slot: ColorSlot) -> ColorSlot {
+    match slot {
+        ColorSlot::Palette(n) if n < 8 => ColorSlot::Palette(n + 8),
+        other => other,
+    }
 }
 
 /// 旧 CGA u8 attr(低4位 fg、高4位 bg)映射到新 Style。
@@ -322,6 +331,8 @@ impl Ucr {
         } else {
             (cell.style.fg, cell.style.bg)
         };
+        // bold:ANSI 惯例 0-7 提亮到 8-15;合成加粗在下面字形循环里做。
+        let fg_slot = if cell.style.bold { brighten_slot(fg_slot) } else { fg_slot };
         let fg = self.resolve_color(fg_slot, true);
         let bg = self.resolve_color(bg_slot, false);
         // dim:字形覆盖率减半(前景向背景收敛)。
@@ -341,33 +352,56 @@ impl Ucr {
             if cell.style.underline {
                 self.draw_text_underline(base, x0, gw, bw, fg);
             }
+            if cell.style.strike {
+                self.draw_text_strike(base, x0, gw, bw, fg);
+            }
             return; // 空格:背景已铺,无前景
         }
 
         // 字形 alpha 合成(用户态字体栈 LRU;w==0 时按 blank 区分
         // "字形无轮廓"与"字体缺字形")。
         // 基线锚定:位图行 gy 落在格内像素行 baseline - top + gy。
+        // 水平锚定:按 advance 在格内居中 + xbearing(左侧承距)落笔——
+        // 直接贴格左缘会让 i/l 与 m/W 的视觉字距忽宽忽窄。
         let glyph = font::glyph(cell.ch);
         let mut drew = false;
         if let Some(g) = glyph.as_ref().filter(|g| g.w > 0) {
-            let sw = (g.w as usize).min(gw);
+            let bold = cell.style.bold;
+            let italic = cell.style.italic;
+            let gw_src = g.w as usize;
+            let sw = (gw_src + bold as usize).min(gw);
+            let adv = if g.advance > 0 { g.advance as usize } else { gw_src };
+            let pad = gw.saturating_sub(adv.min(gw)) / 2;
+            let pen = x0 as isize + pad as isize + g.xbearing as isize;
+            let cell_l = x0 as isize;
+            let cell_r = (x0 + gw) as isize;
             let y_off = self.baseline as isize - g.top as isize;
             for gy in 0..g.h as usize {
                 let cy = y_off + gy as isize;
                 if cy < 0 || cy >= ch as isize {
                     continue;
                 }
-                let src = gy * g.w as usize;
+                // 合成斜体:以基线为轴右倾(顶部右移、下降部左移)。
+                let shear = if italic { ((self.baseline as isize - cy) * 2) / 10 } else { 0 };
+                let src = gy * gw_src;
                 let line = base + cy as usize * bw;
                 for x in 0..sw {
-                    let mut a = g.alpha[src + x] as u32;
+                    let mut a = if x < gw_src { g.alpha[src + x] as u32 } else { 0 };
+                    // 合成粗体:把左邻像素的 3/4 覆盖叠到当前像素(向右增粗)。
+                    if bold && x > 0 && x - 1 < gw_src {
+                        a = a.max((g.alpha[src + x - 1] as u32) * 3 / 4);
+                    }
                     if a == 0 {
                         continue;
                     }
                     if dim_scale == 1 {
                         a /= 2;
                     }
-                    let px = x0 + x;
+                    let px = pen + x as isize + shear;
+                    if px < cell_l || px >= cell_r || px < 0 {
+                        continue;
+                    }
+                    let px = px as usize;
                     if px < bw {
                         self.band[line + px] = alpha_blend(fg, bg, a);
                     }
@@ -376,22 +410,48 @@ impl Ucr {
             drew = true;
         }
         // blank:cmap 有该码点但轮廓为空(Unicode 空格/零宽/组合符),
-        // 或该码点语义上就是空白/零宽(字体可能根本没承载,如 ZWSP)。
-        // 背景已铺好,直接留白——此前会被当成缺字画成空心方块。
-        let blank = matches!(glyph.as_ref(), Some(g) if g.blank) || font::is_blank(cell.ch);
+        // 或该码点语义上就是空白/零宽(字体可能根本没承载,如 ZWSP);
+        // 私用区图标缺字体时也按空白处理,避免满屏"透明方块"。
+        let blank = matches!(glyph.as_ref(), Some(g) if g.blank)
+            || font::is_blank(cell.ch)
+            || font::is_private_use(cell.ch);
         if !drew && !blank {
             // 占位框(细线,明确"字体未承载该字形")
             self.placeholder_into_band(row, x0, gw - 1, fg);
         }
-        // underline:格底一条前景线(独立于光标下划线)。
+        // underline/strike:格底/格中一条前景线(独立于光标下划线)。
         if cell.style.underline {
             self.draw_text_underline(base, x0, gw, bw, fg);
+        }
+        if cell.style.strike {
+            self.draw_text_strike(base, x0, gw, bw, fg);
         }
     }
 
     /// 文本下划线:贴格底 1*scale 高的前景线(wide 时画两格宽)。
     fn draw_text_underline(&mut self, base: usize, x0: usize, gw: usize, bw: usize, fg: u32) {
         let y = (self.cell_h - self.scale).min(self.cell_h - 1);
+        self.draw_text_line(base, x0, gw, bw, y, fg);
+    }
+
+    /// 删除线:基线略上方的 1px 前景线。
+    fn draw_text_strike(&mut self, base: usize, x0: usize, gw: usize, bw: usize, fg: u32) {
+        let y = self
+            .baseline
+            .saturating_sub(self.cell_h / 4)
+            .min(self.cell_h - 1);
+        self.draw_text_line(base, x0, gw, bw, y, fg);
+    }
+
+    fn draw_text_line(
+        &mut self,
+        base: usize,
+        x0: usize,
+        gw: usize,
+        bw: usize,
+        y: usize,
+        fg: u32,
+    ) {
         let line = base + y * bw;
         for x in 0..gw {
             let px = x0 + x;
@@ -435,17 +495,47 @@ impl Ucr {
             let bw = self.band_w;
             let base = row * self.cell_h * bw;
             let x0 = self.col * self.cell_w;
-            let cw = 8 * self.scale;
-            // 下划线贴格底:y_base 可能 < 2*scale(cell_h 很小的极端几何),
-            // 终点必须 clamp 到 cell_h,否则写到影子带下一行/带外。
-            let y_base = self.cell_h.saturating_sub(3 * self.scale);
-            let y_end = (y_base + 2 * self.scale).min(self.cell_h);
-            for y in y_base..y_end {
-                let line = base + y * bw;
-                for x in 0..cw {
-                    let px = x0 + x;
-                    if px < bw {
-                        self.band[line + px] = 0xFFFFFF;
+            match self.cursor_style {
+                // 1/2: 块光标——反转当前格重绘,字符仍然可读。
+                1 | 2 => {
+                    let idx = row * self.cols + self.col;
+                    if idx < self.cells.len() {
+                        let orig = self.cells[idx];
+                        let mut rev = orig;
+                        rev.style.reverse = !rev.style.reverse;
+                        self.cells[idx] = rev;
+                        self.render_cell_into_band(row, self.col);
+                        self.cells[idx] = orig;
+                    }
+                }
+                // 5/6: 竖向 beam 光标(2*scale 宽,整格高)。
+                5 | 6 => {
+                    let w = (2 * self.scale).min(self.cell_w);
+                    for y in 0..self.cell_h {
+                        let line = base + y * bw;
+                        for x in 0..w {
+                            let px = x0 + x;
+                            if px < bw {
+                                self.band[line + px] = 0xFFFFFF;
+                            }
+                        }
+                    }
+                }
+                // 0/3/4 以及未知值:下划线光标(默认,与内核维护 console 同构)。
+                _ => {
+                    let cw = 8 * self.scale;
+                    // 下划线贴格底:y_base 可能 < 2*scale(cell_h 很小的极端几何),
+                    // 终点必须 clamp 到 cell_h,否则写到影子带下一行/带外。
+                    let y_base = self.cell_h.saturating_sub(3 * self.scale);
+                    let y_end = (y_base + 2 * self.scale).min(self.cell_h);
+                    for y in y_base..y_end {
+                        let line = base + y * bw;
+                        for x in 0..cw {
+                            let px = x0 + x;
+                            if px < bw {
+                                self.band[line + px] = 0xFFFFFF;
+                            }
+                        }
                     }
                 }
             }
@@ -537,41 +627,44 @@ impl Ucr {
         }
     }
 
-    /// 写入原始字节(控制字符 + UTF-8 增量解码)。
+    /// 写入原始字节(控制字符 + UTF-8 增量解码)。C0/DEL 统一走
+    /// concore::control_action:尤其 TAB 必须展开成空格,否则 ulibc 的
+    /// ls/term_grid 与 procfs 的 `Pid:\t` 会把 0x09 当字形画成占位框。
     fn write_raw(&mut self, byte: u8) {
-        match byte {
-            b'\n' => {
-                self.col = 0;
-                if self.row >= self.margin_bottom {
-                    // 已在滚动区域底行:区域内滚动,光标停在底行。
-                    if self.row >= self.margin_top {
-                        self.scroll();
+        if let Some(action) = control_action(byte) {
+            match action {
+                ControlAction::Newline => {
+                    self.col = 0;
+                    if self.row >= self.margin_bottom {
+                        // 已在滚动区域底行:区域内滚动,光标停在底行。
+                        if self.row >= self.margin_top {
+                            self.scroll();
+                        } else {
+                            self.row = self.margin_bottom;
+                        }
                     } else {
-                        self.row = self.margin_bottom;
+                        self.row += 1;
                     }
-                } else {
-                    self.row += 1;
                 }
-                return;
-            }
-            0x08 => {
-                // BS:光标左移一格;当前格是宽字符 continuation 则整字回退
-                if self.col > 0 {
-                    self.col -= 1;
-                    if self.cells[self.row * self.cols + self.col].wide_next && self.col > 0 {
+                ControlAction::Backspace => {
+                    // BS:光标左移一格;当前格是宽字符 continuation 则整字回退
+                    if self.col > 0 {
                         self.col -= 1;
+                        if self.cells[self.row * self.cols + self.col].wide_next && self.col > 0 {
+                            self.col -= 1;
+                        }
+                    } else if self.row > 0 {
+                        self.row -= 1;
+                        self.col = self.cols - 1;
                     }
-                } else if self.row > 0 {
-                    self.row -= 1;
-                    self.col = self.cols - 1;
                 }
-                return;
+                ControlAction::CarriageReturn => {
+                    self.col = 0;
+                }
+                ControlAction::Tab => self.tab_forward(),
+                ControlAction::Ignore => {}
             }
-            0x0D => {
-                self.col = 0;
-                return;
-            }
-            _ => {}
+            return;
         }
         match decode_utf8_step(&mut self.utf8, byte) {
             Utf8Step::None => {}
@@ -583,10 +676,31 @@ impl Ucr {
         }
     }
 
+    /// TAB:前进到下一个 8 列制表位,途经格全部填成当前 style 的空格。
+    /// 行尾不做自动换行(标准终端行为),最多停在最后一格。
+    fn tab_forward(&mut self) {
+        const TAB_SIZE: usize = 8;
+        let stop = (((self.col / TAB_SIZE) + 1) * TAB_SIZE).min(self.cols.saturating_sub(1));
+        if stop <= self.col {
+            return;
+        }
+        let r = self.row;
+        let style = self.style;
+        while self.col < stop {
+            self.cells[r * self.cols + self.col] = Cell::space(style);
+            self.col += 1;
+        }
+        self.dirty[r] = true;
+    }
+
     /// 单码点上屏:宽字符(CJK 等)占两格——本体格 wide=true(跨格
     /// 画满),continuation 格 wide_next=true(记账不画)。行尾放不下
     /// 双宽字符:换行再放,不留半截。
     fn put_codepoint(&mut self, ch: u32) {
+        // 防御:控制字符/格式控制绝不进字形查找(否则缺字占位框)。
+        if ch < 0x20 || (0x7F..=0x9F).contains(&ch) {
+            return;
+        }
         let wide = font::is_wide(ch);
         if self.col >= self.cols {
             self.col = 0;
@@ -752,14 +866,24 @@ impl Ucr {
             }
             b'l' if subparam => {
                 match self.ansi.get_param_opt(0) {
-                    Some(25) => self.cur_visible = false,
+                    Some(25) => {
+                        // 光标可见性变化必须立刻重绘当前行,否则 blink 只有在
+                        // 下一次输出时才看得到。
+                        self.cur_visible = false;
+                        self.dirty[self.row] = true;
+                        self.flush();
+                    }
                     Some(47) | Some(1049) => self.alt_screen_exit(),
                     _ => {}
                 }
             }
             b'h' if subparam => {
                 match self.ansi.get_param_opt(0) {
-                    Some(25) => self.cur_visible = true,
+                    Some(25) => {
+                        self.cur_visible = true;
+                        self.dirty[self.row] = true;
+                        self.flush();
+                    }
                     Some(47) | Some(1049) => self.alt_screen_enter(),
                     _ => {}
                 }

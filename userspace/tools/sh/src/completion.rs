@@ -5,9 +5,19 @@
 //   cd <Tab> 仅列目录
 use crate::editor::LineEditor;
 use crate::utils;
-use crate::{config::PATH_MAX, config::COMPLETION_SHOW_MAX};
+use crate::{config::COMPLETION_MENU_MAX_ITEMS, config::COMPLETION_MENU_ROWS, config::PATH_MAX};
 use crate::io;
 use libc;
+
+#[derive(Clone)]
+struct Cand {
+    name: Vec<u8>,
+    kind: u8,
+}
+
+const KIND_FILE: u8 = 0;
+const KIND_DIR: u8 = 1;
+const KIND_EXEC: u8 = 2;
 
 pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
     let tok_start = {
@@ -35,7 +45,7 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
         tok.clone()
     };
 
-    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut names: Vec<Cand> = Vec::new();
     if is_cmd && !has_slash {
         // 命令:扫 PATH 全部目录(含 /Apps/*;此前额外递归扫 /Apps 树,
         // 但 getdents 对部分目录只返回首条导致结果残缺,且镜像里存在
@@ -54,7 +64,9 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
                 }
                 let dir = &path[start..i];
                 if !dir.is_empty() {
-                    collect_dir_matches(dir, &file_prefix, insensitive, &mut names, dirs_only);
+                    // PATH 里的非目录项按可执行处理:省掉每项一次 access,
+                    // 空前缀列全部命令时 TCG 下也不会卡。
+                    collect_dir_matches(dir, &file_prefix, insensitive, &mut names, dirs_only, true);
                 }
                 start = i + 1;
             }
@@ -68,38 +80,72 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
                 return;
             }
         }
-        collect_dir_matches(&dir_buf, &file_prefix, insensitive, &mut names, dirs_only);
+        collect_dir_matches(&dir_buf, &file_prefix, insensitive, &mut names, dirs_only, false);
     }
     if names.is_empty() {
         return;
     }
     // 去重(多目录同名命令)
-    names.sort();
-    names.dedup();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    names.dedup_by(|a, b| a.name == b.name);
 
     if names.len() == 1 {
-        // 单匹配:逐字打印补全内容(与正常输入一致),并补一个空格
-        let full = &names[0];
+        let full = &names[0].name;
         if full.len() > file_prefix.len() {
             for &c in &full[file_prefix.len()..] {
                 ed.insert(c);
                 io::puts(&[c]);
             }
         }
-        ed.insert(b' ');
-        io::puts(b" ");
+        if names[0].kind == KIND_DIR {
+            ed.insert(b'/');
+            io::puts(b"/");
+        } else {
+            ed.insert(b' ');
+            io::puts(b" ");
+        }
         return;
     }
-    // 多匹配:公共前缀先补上,再以带边框菜单列举。超过
-    // COMPLETION_SHOW_MAX 时截断并提供 y/n 全量显示选择。
-    io::puts(b"\r\n");
+
+    // 多匹配:第一次 Tab 只补公共前缀;已经到公共前缀才列菜单(zsh 风格)。
+    let mut lcp = names[0].name.len();
+    for c in names.iter().skip(1) {
+        let mut n = file_prefix.len();
+        while n < lcp && n < c.name.len() && names[0].name[n] == c.name[n] {
+            n += 1;
+        }
+        lcp = n;
+    }
+    if lcp > file_prefix.len() {
+        for &c in &names[0].name[file_prefix.len()..lcp] {
+            ed.insert(c);
+            io::puts(&[c]);
+        }
+        ed.redraw_line(prompt);
+        return;
+    }
+
+    // 已到公共前缀:交给统一菜单(分列 + 超页 y/n)。
+    show_menu(ed, prompt, &names);
+}
+
+/// 列出候选菜单:按终端宽度分列(单空格间隔),候选超过一页
+/// (COMPLETION_MENU_ROWS 行)时先显示首页,再询问 y/n 是否全部显示。
+fn show_menu(ed: &mut LineEditor, prompt: &[u8], names: &[Cand]) {
+    if names.is_empty() {
+        return;
+    }
+    let cols = term_cols();
+    let per_page = page_capacity(names, cols);
     let total = names.len();
-    let show = total.min(COMPLETION_SHOW_MAX);
-    print_columns_menu(&names[..show]);
-    if total > COMPLETION_SHOW_MAX {
+
+    io::puts(b"\r\n");
+    let first = total.min(per_page);
+    print_menu(&names[..first], cols);
+    if total > first {
         io::puts(b"\r\n  ... and ");
         let mut nb = [0u8; 12];
-        let n = utils::u32_to_dec((total - COMPLETION_SHOW_MAX) as u32, &mut nb);
+        let n = utils::u32_to_dec((total - first) as u32, &mut nb);
         io::puts(&nb[..n]);
         io::puts(b" more -- show all? (y/n) ");
         // 原始模式下单字节读取即可;回显所按的键。
@@ -109,26 +155,11 @@ pub(crate) fn tab_complete(ed: &mut LineEditor, prompt: &[u8]) {
             io::puts(&ch);
             io::puts(b"\r\n");
             if ch[0] == b'y' || ch[0] == b'Y' {
-                print_columns_menu(&names[show..]);
+                print_menu(&names[first..], cols);
             }
         }
     }
     io::puts(b"\r\n");
-    let mut lcp = names[0].len();
-    for name in names.iter().skip(1) {
-        let mut n = file_prefix.len();
-        while n < lcp && n < name.len() && names[0][n] == name[n] {
-            n += 1;
-        }
-        lcp = n;
-    }
-    if lcp > file_prefix.len() {
-        for &c in &names[0][file_prefix.len()..lcp] {
-            ed.insert(c);
-            io::puts(&[c]);
-        }
-    }
-    // 重绘当前行
     ed.redraw_line(prompt);
 }
 
@@ -140,28 +171,79 @@ fn is_dirs_only_context(ed: &LineEditor, tok_start: usize) -> bool {
     first == b"cd" || first == b"rmdir"
 }
 
-/// 多列补全列表（zsh 风格）：匹配项用空格横向排列成紧凑网格，
-/// 每项不独占一行；列宽统一为最长名 + 2，行满自动换行。
-fn print_columns_menu(names: &[Vec<u8>]) {
+/// 单个候选项的显示宽度(目录额外算 `/`)。
+fn item_w(c: &Cand) -> usize {
+    utils::display_width(&c.name) + if c.kind == KIND_DIR { 1 } else { 0 }
+}
+
+/// 终端列数;优先 pty winsize(TIOCGWINSZ),取不到时按 80 列。
+fn term_cols() -> usize {
+    let cols = unsafe { libsystem::api::tty_cols() };
+    if cols >= 20 {
+        cols as usize
+    } else {
+        80
+    }
+}
+
+/// 一页能放多少项:从第一项开始按"项 + 单空格"贪心填行,行满换行,
+/// 最多 COMPLETION_MENU_ROWS 行且不超过 COMPLETION_MENU_MAX_ITEMS 项。
+fn page_capacity(names: &[Cand], cols: usize) -> usize {
+    let mut rows = 1usize;
+    let mut used = 0usize;
+    let mut n = 0usize;
+    for item in names {
+        if n >= COMPLETION_MENU_MAX_ITEMS {
+            break;
+        }
+        let w = item_w(item);
+        if used == 0 {
+            used = w;
+        } else if used + 1 + w <= cols {
+            used += 1 + w;
+        } else {
+            rows += 1;
+            if rows > COMPLETION_MENU_ROWS {
+                break;
+            }
+            used = w;
+        }
+        n += 1;
+    }
+    n.max(1)
+}
+
+/// 打印一页候选:每项之间**只用空格**分隔,行放不下下一项时才换行。
+/// 目录柔蓝并加 `/`,可执行柔青,普通项默认色。
+fn print_menu(names: &[Cand], cols: usize) {
     if names.is_empty() {
         return;
     }
-    let maxw = names.iter().map(|n| n.len()).max().unwrap_or(0).min(76);
-    let colw = maxw + 2;
-    let per_row = (80usize / colw).max(1);
-    for (i, name) in names.iter().enumerate() {
-        io::puts(name);
-        if (i + 1) % per_row != 0 {
-            for _ in 0..colw.saturating_sub(name.len()) {
-                io::puts(b" ");
-            }
-        } else {
+    let mut used = 0usize;
+    for item in names {
+        let w = item_w(item);
+        if used > 0 && used + 1 + w > cols {
             io::puts(b"\r\n");
+            used = 0;
         }
+        if used > 0 {
+            io::puts(b" ");
+            used += 1;
+        }
+        let color = match item.kind {
+            KIND_DIR => crate::theme::COMP_DIR,
+            KIND_EXEC => crate::theme::COMP_EXEC,
+            _ => crate::theme::RESET,
+        };
+        io::puts(color);
+        io::puts(&item.name);
+        if item.kind == KIND_DIR {
+            io::puts(b"/");
+        }
+        io::puts(crate::theme::RESET);
+        used += w;
     }
-    if names.len() % per_row != 0 {
-        io::puts(b"\r\n");
-    }
+    io::puts(b"\r\n");
 }
 
 /// $<Tab>:从全环境块里收集以 prefix 开头的变量名。
@@ -199,12 +281,6 @@ fn complete_var(ed: &mut LineEditor, prompt: &[u8], prefix: &[u8]) {
         }
         return;
     }
-    io::puts(b"\n");
-    for name in &names {
-        io::puts(b"  $");
-        io::puts(name);
-        io::puts(b"\n");
-    }
     // 公共前缀
     let mut lcp = names[0].len();
     for name in names.iter().skip(1) {
@@ -220,10 +296,25 @@ fn complete_var(ed: &mut LineEditor, prompt: &[u8], prefix: &[u8]) {
             io::puts(&[c]);
         }
     }
-    ed.redraw_line(prompt);
+    // 多匹配:统一菜单(前缀 `$` 显示,分列 + 超页 y/n)。
+    let mut cands: Vec<Cand> = Vec::new();
+    for name in &names {
+        let mut v = Vec::with_capacity(name.len() + 1);
+        v.push(b'$');
+        v.extend_from_slice(name);
+        cands.push(Cand { name: v, kind: KIND_FILE });
+    }
+    show_menu(ed, prompt, &cands);
 }
 
-fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut Vec<Vec<u8>>, dirs_only: bool) {
+fn collect_dir_matches(
+    dir: &[u8],
+    prefix: &[u8],
+    insensitive: bool,
+    names: &mut Vec<Cand>,
+    dirs_only: bool,
+    trust_exec: bool,
+) {
     let mut dir_buf = [0u8; PATH_MAX];
     utils::copy_cstr(dir, &mut dir_buf);
     let fd = unsafe { libc::open(dir_buf.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
@@ -252,15 +343,25 @@ fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut
                 .unwrap_or(off + reclen);
             let name = &data[name_start..name_end];
             if !name.is_empty() && name != b"." && name != b".." {
-                if dirs_only {
-                    // 只补目录:目录项 dtype 可靠(4=DIR);DT_UNKNOWN 才探测
-                    let is_dir = dtype == 4 || (dtype == 0 && probe_is_dir(dir, name));
-                    if !is_dir {
-                        off += reclen;
-                        continue;
-                    }
+                // 先按前缀过滤,再 stat/access:否则 /Apps 大目录会对每个
+                // 不相关条目做一次路径探测,TCG 下补全可能几秒都出不来。
+                if !starts_with(name, prefix, insensitive) {
+                    off += reclen;
+                    continue;
                 }
-                add_match(name, prefix, insensitive, names);
+                let is_dir = dtype == 4 || (dtype == 0 && probe_is_dir(dir, name));
+                if dirs_only && !is_dir {
+                    off += reclen;
+                    continue;
+                }
+                let kind = if is_dir {
+                    KIND_DIR
+                } else if trust_exec || is_executable(dir, name) {
+                    KIND_EXEC
+                } else {
+                    KIND_FILE
+                };
+                names.push(Cand { name: name.to_vec(), kind });
             }
             off += reclen;
         }
@@ -271,6 +372,17 @@ fn collect_dir_matches(dir: &[u8], prefix: &[u8], insensitive: bool, names: &mut
         }
     }
     unsafe { libc::close(fd) };
+}
+
+/// 完整路径是否可执行(用于补全菜单着色)。
+fn is_executable(parent: &[u8], name: &[u8]) -> bool {
+    let mut full = parent.to_vec();
+    if full.last() != Some(&b'/') {
+        full.push(b'/');
+    }
+    full.extend_from_slice(name);
+    full.push(0);
+    unsafe { libc::access(full.as_ptr() as *const libc::c_char, libc::X_OK) == 0 }
 }
 
 /// 探测文件是否为目录（用于 dtype==0 的 DT_UNKNOWN 场景）
@@ -289,13 +401,6 @@ fn probe_is_dir(parent: &[u8], name: &[u8]) -> bool {
     let r = unsafe { libc::getdents64(fd, probe.as_mut_ptr() as *mut libc::dirent64, probe.len()) };
     unsafe { libc::close(fd) };
     r > 0
-}
-
-fn add_match(name: &[u8], prefix: &[u8], insensitive: bool, names: &mut Vec<Vec<u8>>) {
-    if name.is_empty() || !starts_with(name, prefix, insensitive) {
-        return;
-    }
-    names.push(name.to_vec());
 }
 
 fn starts_with(s: &[u8], prefix: &[u8], insensitive: bool) -> bool {

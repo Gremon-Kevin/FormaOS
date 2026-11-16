@@ -49,9 +49,15 @@ pub mod api {
 
     extern "C" {
         pub fn getenv_raw(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t;
+        /// 终端列宽:1=半角,2=宽字符(唯一权威表在 libsystem::font::is_wide)。
+        pub fn forma_is_wide(cp: u32) -> c_int;
         pub fn system_write(enable: c_int) -> c_int;
         pub fn tty_col() -> c_int;
+        /// 终端列数(TIOCGWINSZ);取不到返回 0。补全菜单布局用。
+        pub fn tty_cols() -> c_int;
         pub fn poweroff() -> !;
+        /// 系统复位(ACPI reset);与 POSIX reboot(4 参数)分开命名。
+        pub fn system_reboot() -> !;
         pub fn devmgr_lookup(name: *const c_char) -> c_long;
         pub fn devmgr_attach(shm: u64) -> c_long;
         pub fn redoxfs_resize(new_size: u64) -> c_long;

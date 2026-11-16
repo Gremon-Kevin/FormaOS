@@ -1,30 +1,46 @@
 // sh 输入行语法高亮。轻量 tokenizer,按命令行词法分类着色:
-//   命令名 / 选项 / 引号串 / $变量 / 管道逻辑操作符 / 重定向 / 数字 / 普通
-// 只在重绘路径(redraw_line)使用;逐字符 echo 快路径不经过,零额外开销。
-// FORMA_NO_HIGHLIGHT 置位(任意非空)即关闭。
+//   命令名 / 变量赋值 / 选项 / 引号串 / $变量 / 管道逻辑操作符 / 重定向 /
+//   数字 / 注释 / 普通。
+// **默认关闭**:普通输入走裸回显快路径,完全不着色;显式设置
+// FORMA_LIVE_HIGHLIGHT=1 才启用"逐字符整行重绘 + 实时着色"。
+// FORMA_NO_HIGHLIGHT 仍可强制关闭(兼容旧配置)。
 use crate::io;
 use libc;
 
-const RESET: &[u8] = b"\x1b[0m";
-const CMD: &[u8] = b"\x1b[38;5;117m";
-const OPTION: &[u8] = b"\x1b[33m";
-const QUOTE: &[u8] = b"\x1b[32m";
-const VAR: &[u8] = b"\x1b[35m";
-const OPERATOR: &[u8] = b"\x1b[36m";
-const REDIRECT: &[u8] = b"\x1b[31m";
-const NUMBER: &[u8] = b"\x1b[34m";
+use crate::theme::{CMD, COMMENT, NUMBER, OPERATOR, OPTION, QUOTE, REDIRECT, RESET, VAR};
 
-/// 高亮是否启用:FORMA_NO_HIGHLIGHT 非空则关闭。
-pub(crate) fn enabled() -> bool {
+/// 0=未探测,1=开,2=关。环境变量在会话内视为不变,避免每键一次 getenv。
+static HIGHLIGHT_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// 读取布尔环境变量:存在且不是空/0/false/no 时为 true。
+fn env_on(name: &[u8]) -> bool {
     let mut block = [0u8; 16];
     let rc = unsafe {
         libsystem::api::getenv_raw(
-            b"FORMA_NO_HIGHLIGHT\0".as_ptr() as *const libc::c_char,
+            name.as_ptr() as *const libc::c_char,
             block.as_mut_ptr() as *mut libc::c_char,
             block.len(),
         )
     };
-    rc <= 0
+    if rc <= 0 {
+        return false;
+    }
+    let v = &block[..(rc as usize).min(block.len() - 1)];
+    !v.is_empty() && v != b"0" && v != b"false" && v != b"no"
+}
+
+/// 实时语法高亮是否启用。默认关闭;显式 FORMA_LIVE_HIGHLIGHT=1 才开。
+pub(crate) fn enabled() -> bool {
+    use core::sync::atomic::Ordering;
+    match HIGHLIGHT_STATE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = env_on(b"FORMA_LIVE_HIGHLIGHT\0") && !env_on(b"FORMA_NO_HIGHLIGHT\0");
+            HIGHLIGHT_STATE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 /// 切换当前 SGR 段(仅在变化时输出)。
@@ -52,6 +68,12 @@ pub(crate) fn write_highlighted(line: &[u8]) {
             io::puts(&[c]);
             i += 1;
             continue;
+        }
+        // 注释:行首或空白后的 #,整段灰色到行尾。
+        if c == b'#' && (i == 0 || line[i - 1] == b' ' || line[i - 1] == b'\t') {
+            switch(&mut active, COMMENT);
+            io::puts(&line[i..]);
+            break;
         }
         // 引号串(含引号,整段同色)
         if c == b'\'' || c == b'"' {
@@ -107,7 +129,10 @@ pub(crate) fn write_highlighted(line: &[u8]) {
             i += 1;
         }
         let word = &line[start..i];
-        if expect_command {
+        let assignment = expect_command && is_assignment(word);
+        if assignment {
+            switch(&mut active, VAR);
+        } else if expect_command {
             switch(&mut active, CMD);
         } else if word.first() == Some(&b'-') {
             switch(&mut active, OPTION);
@@ -117,9 +142,23 @@ pub(crate) fn write_highlighted(line: &[u8]) {
             switch(&mut active, RESET);
         }
         io::puts(word);
-        expect_command = false;
+        // `FOO=bar cmd`:赋值之后的下一个词仍是命令位。
+        expect_command = assignment;
     }
     switch(&mut active, RESET);
+}
+
+/// NAME=value / NAME+=value 形式的环境变量赋值。
+fn is_assignment(word: &[u8]) -> bool {
+    let Some(eq) = word.iter().position(|&c| c == b'=') else {
+        return false;
+    };
+    let name = &word[..eq];
+    let name = name.strip_suffix(b"+").unwrap_or(name);
+    if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_') {
+        return false;
+    }
+    name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 fn is_word_byte(c: u8) -> bool {

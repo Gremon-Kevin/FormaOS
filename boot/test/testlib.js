@@ -139,6 +139,10 @@ async function waitScreenOrSerial(vm, needle, timeout = 12000) {
 // 判提示符前先剥掉这类已知噪声,内容断言(closure.js 等)仍然看原文。
 function stripConsoleNoise(row) {
   return row
+    // 实时语法高亮/提示符会产生 SGR/CSI 序列;回显比对与提示符判定都只看
+    // 可见文本,先把 ANSI 转义剥掉(否则 echoSeen 会被颜色码打断)。
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\[dynlinker\] launch closure: (PASS|unavailable)/g, '')
     .replace(/\[dynlinker\] namespace: UNTRUSTED/g, '')
     .replace(/\s+$/, '');
@@ -158,18 +162,13 @@ function stripConsoleNoise(row) {
 /// **整行只有提示符本身**（提示符 + 已输入命令的那种行不算），避免命令
 /// 一敲下去就误判"已回到提示符"。
 function isPromptLine(row) {
-  const clean = stripConsoleNoise(row);
-  if (/[$#]\s*$/.test(clean)) return true;
-  // Powerline（当前默认）：`\x1b[44;97m user@host … \x1b[0m `。
-  // 提示符**没有换行**，下一条内核打印会接在同一行上（`…[0m [usbdrv] beat…`），
-  // 所以判据是"含 @ 、含 ANSI 重置，且重置之后只剩空白或已知的 `[TAG]` 噪声"。
-  // 这样既认得出被噪声接尾的提示符，又不会把"提示符 + 刚敲入的命令回显"
-  // 当成已回提示符（那里的尾巴是命令文本，不是 `[TAG]`）。
-  const idx = row.lastIndexOf('\x1b[0m');
-  if (idx < 0) return false;
-  if (row.slice(0, idx).indexOf('@') < 0) return false;
-  const rest = row.slice(idx + 4).trim();
-  return rest === '' || /^\[[A-Za-z][^\]]*\]/.test(rest);
+  // sh 现在所有提示符都以 # / $ 结尾(plain 或彩色分段),先剥 ANSI,
+  // 再剥掉偶尔粘在提示符尾部的 `[usbdrv] beat…` 一类标签噪声。
+  // 注意:输入行实时高亮后,命令行回显末尾会带 \x1b[0m,不能再把
+  // "含 @ 且末尾有 reset" 当提示符判据——那会把正在输入/刚执行的行
+  // 误判成已回到提示符。
+  const clean = stripConsoleNoise(row).replace(/\s*\[[A-Za-z][^\]]*\].*$/, '');
+  return /[$#]\s*$/.test(clean);
 }
 
 function hasPrompt(screen) {

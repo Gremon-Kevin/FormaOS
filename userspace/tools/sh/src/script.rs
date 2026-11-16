@@ -1,7 +1,6 @@
 // 非交互脚本执行:读文件 → 逻辑行 → 块执行器。
 // 支持:shebang/注释、反斜杠续行、here-doc、函数定义登记。
 use crate::{flow, heredoc, io, vars};
-use alloc::vec::Vec;
 use libc;
 
 /// 读取并执行脚本。path=$0,args 为 $1..;返回进程退出码。
@@ -15,11 +14,22 @@ pub(crate) fn run_script(path: &[u8], args: &[Vec<u8>]) -> i32 {
             return 127;
         }
     };
+    let saved = vars::capture_args();
     vars::set_script_args(path, args);
     let logical = build_logical_lines(&data);
+    unsafe { SCRIPT_DEPTH += 1 };
     let st = flow::execute_stream(&logical);
+    unsafe { SCRIPT_DEPTH -= 1 };
     heredoc::cleanup_all();
+    vars::restore_args(saved);
     st
+}
+
+static mut SCRIPT_DEPTH: usize = 0;
+
+/// 当前是否在脚本(而非交互输入)里执行——`exit` 要结束脚本而不是 shell。
+pub(crate) fn in_script() -> bool {
+    unsafe { SCRIPT_DEPTH > 0 }
 }
 
 /// 供 source 复用:读取脚本文件原始字节。
@@ -100,7 +110,25 @@ pub(crate) fn build_logical_lines(data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn is_func_start(line: &[u8]) -> bool {
-    line.contains(&b'(') && line.contains(&b')') && line.contains(&b'{')
+    is_func_def_line(line)
+}
+
+/// 严格判定 `name() {` 形式的函数定义起始行。
+/// 不能只看 "包含 ( ) {"——`echo 'f() {'` 这类普通命令会被误判,
+/// 导致整行被当成定义吞掉(现场:脚本根本没有被写出来)。
+pub(crate) fn is_func_def_line(line: &[u8]) -> bool {
+    let t = crate::utils::skip_ws(line);
+    let Some(p) = t.iter().position(|&b| b == b'(') else {
+        return false;
+    };
+    if p == 0 || !t[..p].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return false;
+    }
+    let rest = &t[p..];
+    if !rest.starts_with(b"()") {
+        return false;
+    }
+    crate::utils::skip_ws(&rest[2..]).first() == Some(&b'{')
 }
 
 fn func_name(line: &[u8]) -> Vec<u8> {

@@ -120,7 +120,7 @@ pub enum ColorSlot {
     Rgb(u8, u8, u8),
 }
 
-/// 单格完整样式:前景/背景 + 六个属性位。
+/// 单格完整样式:前景/背景 + 七个属性位。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Style {
     pub fg: ColorSlot,
@@ -131,6 +131,7 @@ pub struct Style {
     pub underline: bool,
     pub blink: bool,
     pub reverse: bool,
+    pub strike: bool,
 }
 
 impl Style {
@@ -145,7 +146,32 @@ impl Style {
             underline: false,
             blink: false,
             reverse: false,
+            strike: false,
         }
+    }
+}
+
+/// C0 控制字符动作。内核 vga 与用户态 fbconsole 共用这一张表:
+/// 任何 C0/DEL 都**不得**进入 UTF-8 字形路径(否则会被当成缺字画占位框)。
+/// ESC(0x1B)由 ANSI 状态机消费,不会作为 Raw 到达这里。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ControlAction {
+    Tab,
+    Newline,
+    Backspace,
+    CarriageReturn,
+    Ignore,
+}
+
+/// 控制字节 → 动作;None 表示普通可打印字节/UTF-8 续字节。
+pub fn control_action(byte: u8) -> Option<ControlAction> {
+    match byte {
+        0x08 => Some(ControlAction::Backspace),
+        0x09 => Some(ControlAction::Tab),
+        0x0A | 0x0B | 0x0C => Some(ControlAction::Newline),
+        0x0D => Some(ControlAction::CarriageReturn),
+        0x00 | 0x07 | 0x0E..=0x1A | 0x1C..=0x1F | 0x7F => Some(ControlAction::Ignore),
+        _ => None,
     }
 }
 
@@ -316,6 +342,9 @@ impl AnsiParser {
                     }
                     ParserStep::Consumed
                 }
+                // 中间字节(DECSCUSR 的 `CSI Ps SP q`):忽略但继续等终结符,
+                // 不能把空格当终结命令,否则后面的 q 会作为普通字符上屏。
+                b' ' => ParserStep::Consumed,
                 // 终止符,执行 CSI 命令
                 _ => {
                     self.state = AnsiState::Normal;
@@ -358,9 +387,10 @@ impl AnsiParser {
 
     /// CSI m(SGR):按 ECMA-48 顺序把当前序列参数应用到 `style`。
     ///
-    /// 支持:0/1/2/3/4/5/6/7/9/22/23/24/25/27;30-37、40-47;
+    /// 支持:0/1/2/3/4/5/6/7/9/22/23/24/25/27/29;30-37、40-47;
     /// 90-97、100-107;38;5;n、48;5;n;38;2;r;g;b、48;2;r;g;b;
-    /// 39/49。空参数(裸 ESC[m)按 0 处理。
+    /// 39/49。空参数(裸 ESC[m)按 0 处理。21(双下划线)按单下划线
+    /// 处理——点阵终端没有第二根线可画。
     pub fn apply_sgr(&self, style: &mut Style) {
         // 缺省参数(裸 m 或参数槽为空)按 0 处理。
         if self.nparam == 0 {
@@ -388,6 +418,8 @@ impl AnsiParser {
                 4 => style.underline = true,
                 5 | 6 => style.blink = true,
                 7 => style.reverse = true,
+                9 => style.strike = true,
+                21 => style.underline = true,
                 22 => {
                     style.bold = false;
                     style.dim = false;
@@ -396,6 +428,7 @@ impl AnsiParser {
                 24 => style.underline = false,
                 25 => style.blink = false,
                 27 => style.reverse = false,
+                29 => style.strike = false,
                 // ANSI 色号 → CGA 索引(红蓝顺序不同,见 ansi16_to_cga)。
                 30..=37 => style.fg = ColorSlot::Palette(ansi16_to_cga((p - 30) as u8)),
                 40..=47 => style.bg = ColorSlot::Palette(ansi16_to_cga((p - 40) as u8)),
@@ -697,6 +730,10 @@ mod tests {
         assert!(s.blink); // 6 也映射 blink
         let s = run_sgr(b"\x1b[7m");
         assert!(s.reverse);
+        let s = run_sgr(b"\x1b[9m");
+        assert!(s.strike);
+        let s = run_sgr(b"\x1b[21m");
+        assert!(s.underline); // 21 = 双下划线,点阵终端降级为单下划线
     }
 
     #[test]
@@ -713,6 +750,38 @@ mod tests {
         assert!(!s.blink);
         let s = run_sgr(b"\x1b[7;27m");
         assert!(!s.reverse);
+        let s = run_sgr(b"\x1b[9;29m");
+        assert!(!s.strike);
+    }
+
+    #[test]
+    fn csi_space_intermediate_reaches_final() {
+        // DECSCUSR: ESC [ 5 SP q。空格是中间字节,不能当终结符,
+        // 否则 q 会作为普通字符上屏。
+        let mut p = AnsiParser::new();
+        let mut last = None;
+        for &b in b"\x1b[5 q" {
+            if let ParserStep::Csi { cmd, nparam, subparam } = p.feed(b) {
+                last = Some((cmd, nparam, subparam));
+            }
+        }
+        assert_eq!(last, Some((b'q', 1, false)));
+        assert_eq!(p.get_param(0, 0), 5);
+    }
+
+    #[test]
+    fn control_actions_cover_c0() {
+        assert_eq!(control_action(0x09), Some(ControlAction::Tab));
+        assert_eq!(control_action(0x0A), Some(ControlAction::Newline));
+        assert_eq!(control_action(0x0D), Some(ControlAction::CarriageReturn));
+        assert_eq!(control_action(0x08), Some(ControlAction::Backspace));
+        for b in [0x00u8, 0x07, 0x0E, 0x1A, 0x1C, 0x1F, 0x7F] {
+            assert_eq!(control_action(b), Some(ControlAction::Ignore));
+        }
+        // 0x1B 由 ANSI 状态机消费;可打印字节与 UTF-8 续字节不受影响。
+        assert_eq!(control_action(0x1B), None);
+        assert_eq!(control_action(b'a'), None);
+        assert_eq!(control_action(0x80), None);
     }
 
     #[test]

@@ -2005,7 +2005,20 @@ pub extern "C" fn getdents64(fd: c_int, dirp: *mut dirent64, count: size_t) -> s
 
 #[no_mangle]
 pub extern "C" fn reboot(magic: c_int, magic1: c_int, cmd: c_int, _: *mut c_void) -> c_int {
-    unsafe { syscall0(SYS_reboot) };
+    // Linux 兼容语义:按 cmd 区分重启 / 关机 / 无操作。
+    let _ = (magic, magic1);
+    match cmd as u32 {
+        0x0000_0000 | 0x89AB_CDEF => return 0, // CAD_OFF / CAD_ON:无副作用
+        0x4321_FEDC | 0xCDEF_0123 => {
+            // POWER_OFF / HALT
+            unsafe { syscall0(SYS_reboot) };
+        }
+        0x0123_4567 | 0xA1B2_C3D4 => {
+            // RESTART / RESTART2
+            unsafe { syscall1(SYS_reboot, 1) };
+        }
+        _ => return -22, // EINVAL
+    }
     loop { unsafe { core::hint::unreachable_unchecked() } }
 }
 
@@ -5195,10 +5208,37 @@ pub extern "C" fn tty_col() -> c_int {
     unsafe { syscall0(SYS_tty_col) as c_int }
 }
 
+/// tty_cols — 终端列数(TIOCGWINSZ;pty 默认 80)。取不到返回 0。
+/// 注意与 tty_col(光标列)不是一回事:补全菜单必须用这个。
+#[no_mangle]
+pub extern "C" fn tty_cols() -> c_int {
+    let mut ws = winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    let r = unsafe {
+        ioctl(
+            1,
+            TIOCGWINSZ,
+            &mut ws as *mut winsize as *mut core::ffi::c_void,
+        )
+    };
+    if r == 0 && ws.ws_col > 0 {
+        ws.ws_col as c_int
+    } else {
+        0
+    }
+}
+
 /// poweroff — 关机。
 #[no_mangle]
 pub extern "C" fn poweroff() -> ! {
     unsafe { syscall0(SYS_reboot) };
+    loop { core::hint::spin_loop() }
+}
+
+/// system_reboot — 系统复位(ACPI FADT reset → PCI 0xCF9 → 8042 → 三重故障)。
+/// 与 POSIX `reboot(magic,magic1,cmd,...)` 分开命名,避免同一 no_mangle 符号冲突。
+#[no_mangle]
+pub extern "C" fn system_reboot() -> ! {
+    unsafe { syscall1(SYS_reboot, 1) };
     loop { core::hint::spin_loop() }
 }
 
