@@ -4607,6 +4607,50 @@ replace_user_leaf     : let pte_ref = (pt as *mut u64).add(..)
 
 这样 `DOUBLE-CURRENT` 从"事后发现"变成"事前拒绝"，且不会引入新的饿死路径。
 
+### 12.87 `kstack_in_use_anywhere` 把"已死线程"当成永久占用（2026-11-16）
+
+§12.84 让 `drain_kstack_graveyard` 也查 `kstack_in_use_anywhere` 之后，
+`forktest` 开始偶发 `B FAIL: repeated fork/exit reclaimed frames`。
+
+实际读数不是"泄漏"而是**测量失败**：`B MemFree 84136 -> 0`，第二次读
+`/proc/meminfo` 直接 `Input/output error`（EIO）。但 `kstack_in_use_anywhere`
+本身也有一个真问题：它拿每个核的 `current_task_of(c)` 去比
+`kernel_stack_phys`。线程退出后，跑过它的那个核**不会**改 `current`
+（idle 循环不改），于是"已死线程"被当成永久占用，退休栈永远回收不了。
+
+修法：只有"线程在这条栈上 **Running**"或"该核正**停**在这条栈上
+（`PARKED_ON`）"才算占用；`current` 指向已退出线程不再阻止回收。
+
+（EIO 那一半见 §12.88。）
+
+### 12.88 忙核永远不自愈卡住的定时器 ISR：所有"唤醒没来"的总根（2026-11-16）
+
+§12.87 里 `/proc/meminfo` 的 EIO 来自 `svc_wait_reply` 的 2 s 超时
+（`SVC_WAIT_MAX_TICKS=200`）：`/proc/meminfo` 由 sysmgr 经 `svc:sys` 提供，
+服务 2 s 没回就报 EIO。启动期停摆也是同一形态——命令回显后只剩
+`[usbdrv] beat` 和一串 `[APIC] heal`（一次 boot 里 462 条）。
+
+共同点：**睡着线程的"1 tick 后唤醒"没来**。AP 上唯一的 tick 源是 LAPIC
+one-shot（向量 40）；一旦这次中断的 ISR 位卡住没 EOI，该核就**再也不进
+tick**，它名下所有定时唤醒（`sleep` / `poll` 分片 / `svc_wait` 重放）
+全部停摆。而现有的自愈 `heal_stuck_timer_eoi()` 只在**空闲点**调用
+（`idle_loop` / `pick_next` 的 hlt 分支）——**忙核永远走不到**，于是卡住
+就一直卡住。
+
+修复：
+
+* BSP 的 `watchdog_check` 每 tick 检查各核 `LAST_TICK`，超过 500 ms 没进
+  tick 就给该核补一发唤醒 IPI（每核 500 ms 限流一次）。
+* IPI 走**向量 0xF0**，优先级高于 40，能穿透卡在 ISR 里的定时器；
+  handler 里先 `sched::ap_timer_heal()`（自愈 ISR + 重臂 one-shot），
+  再 `idle_wakeup_check()`。
+
+这样"某核悄悄停止 tick"变成"IPI 到达 → 定时器重臂 → 唤醒恢复"。
+
+`Sched 41` 同时增强：记录定时器**打断时**的 RIP（`TICK_RIP`，由向量 40
+handler 写入）并打印进程名，用来定位"命令回显后静默"到底是哪个程序在
+用户态自旋、卡在哪条指令。
+
 
 
 
