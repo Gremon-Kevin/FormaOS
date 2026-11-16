@@ -4567,6 +4567,46 @@ replace_user_leaf     : let pte_ref = (pt as *mut u64).add(..)
 `bootprobe`/`lockstress`/`daccheck`/`forktest` 40 次浸泡 39 通过（唯一失败
 仍是野跳，但已带 dump）。
 
+### 12.86 `DOUBLE-CURRENT` 的真正窗口：`set_current` 到 `park` 之间（2026-11-16）
+
+§12.85 之后仍偶发（48 次 1 次）。这一次 dump 直接给出了根因链：
+
+```
+*** KERNEL EXCEPTION: #GP general protection ***
+  RIP=0x000000000c54825e  CS=0x8  ...
+[SCHED] DOUBLE-CURRENT: same thread on two cpus
+[SCHED] pid|tid=0x0000000300000000        # pid=3 tid=0
+[SCHED] me|cpu=0x0000000000000001         # me=CPU0, 另一个是 CPU1
+```
+
+`Sched 25`（停摆看门狗迁移）计数为 **0**，所以不是它搬的线程。
+
+窗口在 `set_current` 与 `park_on_stack` 之间：`pick_next`/`activate_and_restore`
+先 `set_current(pid,tid)`（此后该核的 `current_task_of` 就是这条线程），
+**之后**才 `park_on_stack` 打 `PARKED_ON`。这中间那段里：
+
+* 线程已经是某个核的 `current`（那个核已经在它的内核栈上了）；
+* 但 `PARKED_ON` 还没置位，`parked_elsewhere` 看不见。
+
+于是另一个核的 `next_runnable` / `activate_and_restore` 认为它"可认领"，
+把同一个线程放到第二个核上跑 → 两核共用同一条 1 MiB 内核栈 → 栈顶 trap
+帧互相覆盖 → `iretq`/`ret` 弹出垃圾（`0x8001` 就是这么来的）。
+
+修复：新增 `current_elsewhere(packed, me)`——直接扫各核的
+`current_task_of`，命中就当作"栈被占用"。两个认领/激活入口都加上：
+
+* `next_runnable`（认领前）；
+* `activate_and_restore`（直接激活路径，`yield_current`/`idle_wakeup_check`
+  不经过 `next_runnable`）。
+
+命中时的处理与 `parked_elsewhere` **不同**：`parked_elsewhere` 的那个核确实
+停在 hlt 上、能立刻被 IPI 叫醒，所以送回它；而 `current_elsewhere` 的那个核
+可能正卡在内核自旋里，把线程丢过去就是**饿死**。因此这里只把线程放回**本核**
+队列、下一轮再试（连续 8 次仍被占着就丢弃，交给就绪自愈 §12.66 重新入队），
+绝不把工作丢给一个可能已经停摆的核。
+
+这样 `DOUBLE-CURRENT` 从"事后发现"变成"事前拒绝"，且不会引入新的饿死路径。
+
 
 
 

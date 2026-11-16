@@ -1619,6 +1619,17 @@ fn next_runnable() -> Option<(u32, u32)> {
                 }
                 return None;
             }
+            // 仍是别的核的 current（还没 park 的窗口）：此刻认领会两核共栈。
+            // **不要**把线程丢给那个核——它可能正卡在内核里，丢过去就是饿死。
+            // 放回本核队列下一轮再试；连续 8 次仍被占着就丢弃，交给就绪
+            // 自愈（§12.66）重新入队。
+            if current_elsewhere(packed_tid(pid, tid), me).is_some() {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                if !noactivate_should_drop(packed_tid(pid, tid), 6) {
+                    rq_enqueue(pid, tid, ep, t.vruntime);
+                }
+                return None;
+            }
             t.state = ThreadState::Running;
             // 与状态在同一次持表内落 owner：认领是原子的，owner 才不会落后。
             t.owner_cpu = (me as u8).saturating_add(1);
@@ -1822,6 +1833,27 @@ fn unpark(me: u32) {
     if i < crate::gdt::MAX_CPUS {
         PARKED_ON[i].store(0, Ordering::Release);
     }
+}
+
+/// 这条线程是否已经是**别的核的 `current`**（两核共栈的前兆）。
+///
+/// `parked_elsewhere` 只覆盖"已经停在 `hlt`"的窗口；从 `set_current` 到
+/// 真正停驻之间还有一段（正在切换、或刚切到它的栈上还没 park）。这段时间
+/// `PARKED_ON` 还没打标，但那个核**已经在这条线程的栈上**了。此时本核若
+/// 认领/激活它，就是两核共用同一条 1 MiB 内核栈 → 栈顶 trap 帧被覆盖 →
+/// iretq 弹野 RIP（现场 `[SCHED] DOUBLE-CURRENT pid=3 tid=0 me=0 c=1`
+/// 紧接内核 #GP）。
+fn current_elsewhere(packed: u64, me: u32) -> Option<u32> {
+    if packed == 0 {
+        return None;
+    }
+    let want = ((packed >> 32) as u32, packed as u32);
+    for c in 0..crate::gdt::MAX_CPUS as u32 {
+        if c != me && crate::percpu::current_task_of(c) == want {
+            return Some(c);
+        }
+    }
+    None
 }
 
 /// 这条线程的内核栈是否正被**别的**核停着；是则返回那个核。
@@ -3236,6 +3268,16 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // 状态判断，合法 Runnable 线程不会被误拒。
             let me = (crate::percpu::cpu_id() as u8).saturating_add(1);
             let owner = t.owner_cpu;
+            // 仍是别的核的 `current`（还没 park 的窗口）：它的栈正被那个核
+            // 使用，在本核激活就是两核共栈（§12.86）。放回本核队列重试，
+            // 不丢给那个核（它可能正卡住）。
+            if current_elsewhere(packed_tid(pid, tid), crate::percpu::cpu_id()).is_some() {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                if !noactivate_should_drop(packed_tid(pid, tid), 6) {
+                    rq_enqueue(pid, tid, ep, t.vruntime);
+                }
+                return false;
+            }
             if t.state == ThreadState::Running && owner != 0 && owner != me {
                 let ep = t.priority.saturating_add(t.prio_boost);
                 rq_enqueue(pid, tid, ep, t.vruntime);
