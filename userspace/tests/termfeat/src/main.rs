@@ -18,8 +18,37 @@ fn main() {
     let mut fails = 0usize;
 
     // 命名序列：写成功并 flush，失败即计数。
+    // 每个序列用 CSI s/u 包一层:光标定位类测试(d/G/E/F/滚动区)不会把
+    // 后面的 [PASS] 写到别人头上——串口是干净的,屏幕也必须干净。
     let mut emit = |name: &str, seq: &[u8], fails: &mut usize| {
-        let ok = lock.write_all(seq).is_ok() && lock.flush().is_ok();
+        // 字号切换会重排网格,不能把旧坐标的光标硬套到新网格上(会覆盖
+        // 内容)。光标定位/屏幕状态类序列用 save/restore 隔离;SGR 与
+        // 字符图序列本身要留下 B/D/I/U/F/R 等测试字形,不能覆盖。
+        let guard = matches!(
+            name,
+            "csi G"
+                | "csi d"
+                | "csi s/u"
+                | "csi E/F"
+                | "csi S/T"
+                | "decstbm"
+                | "decscusr"
+                | "alt screen 47"
+                | "alt screen 1049"
+        );
+        let ok = {
+            let mut good = true;
+            if guard && lock.write_all(b"\x1b[s").is_err() {
+                good = false;
+            }
+            if good && lock.write_all(seq).is_err() {
+                good = false;
+            }
+            if good && guard && lock.write_all(b"\x1b[u").is_err() {
+                good = false;
+            }
+            good && lock.flush().is_ok()
+        };
         if ok {
             // 文本标记走串口镜像，便于判读；自身不影响渲染验证。
             let _ = writeln!(lock, "[PASS] {}", name);
