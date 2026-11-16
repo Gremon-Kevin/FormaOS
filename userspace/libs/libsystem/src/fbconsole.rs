@@ -331,6 +331,15 @@ impl Ucr {
             (old_row.saturating_sub(rows - 1), rows)
         };
         let st = self.style;
+        // 行数变少时,被滚出顶部的**可见行**也要进回滚历史,否则字号
+        // 切换会永久吞掉这些行(串口有、屏幕/回滚没有)。alt screen
+        // 里的缩放不污染主屏历史。
+        if !self.alt_active && copy_start > 0 {
+            for r in 0..copy_start {
+                self.history
+                    .push_back(old_cells[r * old_cols..(r + 1) * old_cols].to_vec());
+            }
+        }
         // 历史行按新列宽截断/补空,回看时不至于几何错位。
         for row in self.history.iter_mut() {
             row.resize(cols, Cell::space(st));
@@ -338,9 +347,29 @@ impl Ucr {
                 row.truncate(cols);
             }
         }
+        while self.history.len().saturating_mul(cols) > HISTORY_MAX_CELLS {
+            self.history.pop_front();
+        }
         if self.view_offset > self.history.len() {
             self.view_offset = self.history.len();
         }
+        // alt screen 中缩放:主屏备份也要按新几何重排(底部对齐),
+        // 退出 alt 时才能恢复出正确尺寸的主屏。
+        let alt_main = if self.alt_active {
+            let old_main = core::mem::take(&mut self.main_cells);
+            let old_mrows = if old_cols == 0 { 0 } else { old_main.len() / old_cols };
+            let mut main = alloc::vec![Cell::space(st); cols * rows];
+            let n2 = old_cols.min(cols);
+            let src_start = old_mrows.saturating_sub(rows);
+            for r in 0..rows.min(old_mrows) {
+                let src = (src_start + r) * old_cols;
+                let dst = r * cols;
+                main[dst..dst + n2].copy_from_slice(&old_main[src..src + n2]);
+            }
+            main
+        } else {
+            alloc::vec![]
+        };
         let mut cells = alloc::vec![Cell::space(st); cols * rows];
         let n = old_cols.min(cols);
         for r in 0..copy_rows {
@@ -375,8 +404,9 @@ impl Ucr {
         self.margin_top = 0;
         self.margin_bottom = rows - 1;
         self.flushed_row = self.row;
-        self.alt_active = false;
-        self.main_cells.clear();
+        // alt screen 状态保持:缩放不改变"当前在备用屏"这一事实,
+        // 主屏备份已按新几何重排,退出 alt 时仍能正确恢复。
+        self.main_cells = alt_main;
         self.baseline = font::baseline_px(cell_h);
         self.full_redraw = true;
         true
