@@ -921,6 +921,20 @@ static HOG_PID: [core::sync::atomic::AtomicU32; crate::gdt::MAX_CPUS] =
 static HOG_STREAK: [core::sync::atomic::AtomicU32; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU32::new(0) }; crate::gdt::MAX_CPUS];
 
+/// 本核最近一次定时器中断**打断时**的 RIP（用户态就是正在执行的指令）。
+/// `Sched 41` 用它给出"死循环卡在哪条指令"，比 `LAST_TRAP_RIP`（最后一次
+/// syscall 的地址）精确得多。
+pub static TICK_RIP: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+#[inline]
+pub fn note_tick_rip(rip: u64) {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < crate::gdt::MAX_CPUS {
+        TICK_RIP[c].store(rip, Ordering::Relaxed);
+    }
+}
+
 #[inline]
 fn idle_mark(v: u64) {
     let c = crate::percpu::cpu_id() as usize;
@@ -990,13 +1004,31 @@ pub fn tick() {
                 0
             };
             if streak == 5 {
+                // 取进程名（拿不到表就跳过），并给出**精确**的用户 RIP。
+                let mut name = [0u8; 24];
+                let mut nlen = 0usize;
+                let _ = crate::process::try_with_table(|procs| {
+                    if let Some(p) = procs.iter().find(|p| p.pid == pid) {
+                        let n = (p.name_len as usize).min(name.len());
+                        name[..n].copy_from_slice(&p.name[..n]);
+                        nlen = n;
+                    }
+                });
+                let exact = TICK_RIP[ci].load(Ordering::Relaxed);
                 crate::diag::emit(
                     crate::diag::Domain::Sched,
                     41,
                     ((c as u64) << 32) | (packed_tid(pid, tid) & 0xffff_ffff),
-                    rip,
-                    tid as u64,
+                    if exact != 0 { exact } else { rip },
+                    pid as u64,
                 );
+                crate::idt::serial_text("[HOG] exe=");
+                if let Ok(nm) = core::str::from_utf8(&name[..nlen]) {
+                    crate::idt::serial_text(nm);
+                }
+                crate::idt::serial_text(" rip=");
+                crate::idt::serial_hex_value(if exact != 0 { exact } else { rip });
+                crate::idt::serial_text("\r\n");
             }
         }
     }
@@ -1527,12 +1559,25 @@ pub fn kstack_in_use_anywhere(phys: u64) -> bool {
         if pid == 0 {
             continue;
         }
+        let packed = packed_tid(pid, tid);
+        // 停在 hlt 的核一定在用它自己那条栈（PARKED_ON 是唯一精确判据）。
+        let parked = PARKED_ON[c].load(Ordering::Acquire) == packed;
         let hit = crate::process::try_with_table(|procs| {
             procs
                 .iter()
                 .find(|p| p.pid == pid)
                 .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-                .map(|t| t.kernel_stack_phys == phys)
+                .map(|t| {
+                    // 只有"正在这条栈上跑"或"停在这条栈上"才算占用。
+                    //
+                    // 不能只看 `current_task_of(c)`：线程退出后，它跑过的那个
+                    // 核会一直把 `current` 留成它（idle 循环不改 current），
+                    // 于是"已死线程"会被当成永久占用——退休栈永远回收不了，
+                    // forktest 的 `B FAIL: repeated fork/exit reclaimed frames`
+                    // 就是这么来的（0005 §12.87）。
+                    t.kernel_stack_phys == phys
+                        && (parked || matches!(t.state, ThreadState::Running))
+                })
                 .unwrap_or(false)
         })
         .unwrap_or(true); // 拿不到表就保守认为在用

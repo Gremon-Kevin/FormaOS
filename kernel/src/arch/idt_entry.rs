@@ -367,6 +367,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::apic::timer_tick();
             crate::apic::eoi();
             crate::apic::timer_exit();
+            // 记下"这次定时器打断时的 RIP"：`Sched 41` 用它给出用户态
+            // 死循环卡在哪条指令（0005 §12.87）。
+            crate::sched::note_tick_rip(f.rip);
             // **先装兜底重臂再做调度工作**：tick() 末尾的
             // `arm_default_or_deadline` 可能永远走不到——`steal_work`
             // 会在 tick 中途 activate_and_restore（noreturn）。这样该核

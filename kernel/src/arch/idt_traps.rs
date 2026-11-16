@@ -119,6 +119,11 @@ pub fn serial_text(s: &str) {
     unsafe { serial_str(s) }
 }
 
+/// 公开的裸十六进制输出（无标签、无换行），配合 `serial_text` 拼一行。
+pub fn serial_hex_value(v: u64) {
+    unsafe { serial_hex(v) }
+}
+
 /// 整行互斥（见 SERIAL_LOCK）：跨核并发写 COM1 会按字节交错。
 fn with_serial_lock(f: impl FnOnce()) {
     unsafe {
