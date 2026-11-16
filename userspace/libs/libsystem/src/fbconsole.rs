@@ -276,8 +276,11 @@ impl Ucr {
         })
     }
 
-    /// 运行时字号缩放(OSC 50;scale=N):网格按比例重排,清屏重绘。
+    /// 运行时字号缩放(OSC 50;scale=N):网格按比例重排。
     /// 字号变大 → 列/行变少,屏幕占用面积基本不变(band 尺寸近似恒定)。
+    /// **不丢内容**:旧网格按行搬进新网格(变宽:左侧保留、右侧留白;
+    /// 变窄:右侧截断;行数变少:滚掉顶部、保住光标行),重排后整屏重绘。
+    /// 早先实现直接清屏,`fontsize`/`OSC 50` 会把用户正在看的输出抹掉。
     fn set_scale(&mut self, requested: usize) -> bool {
         let new_scale = if requested == 0 { self.boot_scale } else { requested };
         if new_scale == 0 || new_scale > 4 {
@@ -300,14 +303,40 @@ impl Ucr {
         if font_px > 8 * cell_h {
             return false;
         }
+
+        // 先按旧几何把内容搬到新网格(变窄时保住光标行附近的尾部)。
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let old_row = self.row;
+        let old_col = self.col;
+        let old_cells = core::mem::take(&mut self.cells);
+        let (copy_start, copy_rows) = if rows >= old_rows {
+            (0, old_rows)
+        } else {
+            (old_row.saturating_sub(rows - 1), rows)
+        };
+        let st = self.style;
+        let mut cells = alloc::vec![Cell::space(st); cols * rows];
+        let n = old_cols.min(cols);
+        for r in 0..copy_rows {
+            let src = (copy_start + r) * old_cols;
+            let dst = r * cols;
+            cells[dst..dst + n].copy_from_slice(&old_cells[src..src + n]);
+            // 行宽截断恰好切在宽字符中间:丢掉这个半边,避免续格悬空。
+            if n == cols && cells[dst + cols - 1].wide {
+                cells[dst + cols - 1] = Cell::space(st);
+            }
+        }
+        let new_row = old_row.saturating_sub(copy_start).min(rows - 1);
+        let new_col = old_col.min(cols - 1);
+
         crate::font::set_px(font_px as f32);
         let band_w = cols * cell_w;
         let n = band_w * cell_h * rows;
         let mut band: Vec<u32> = Vec::with_capacity(n);
         // SAFETY: 渲染路径会在读取前写满 [0, n)(同 takeover_init)。
         unsafe { band.set_len(n) };
-        let st = self.style;
-        self.cells = alloc::vec![Cell::space(st); cols * rows];
+        self.cells = cells;
         self.dirty = alloc::vec![true; rows];
         self.cols = cols;
         self.rows = rows;
@@ -316,8 +345,8 @@ impl Ucr {
         self.scale = new_scale;
         self.band_w = band_w;
         self.band = band;
-        self.row = self.row.min(rows - 1);
-        self.col = self.col.min(cols - 1);
+        self.row = new_row;
+        self.col = new_col;
         self.margin_top = 0;
         self.margin_bottom = rows - 1;
         self.flushed_row = self.row;
@@ -325,9 +354,6 @@ impl Ucr {
         self.main_cells.clear();
         self.baseline = font::baseline_px(cell_h);
         self.full_redraw = true;
-        for r in 0..rows {
-            self.dirty[r] = true;
-        }
         true
     }
 

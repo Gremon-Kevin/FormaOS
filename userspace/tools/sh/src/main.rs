@@ -13,6 +13,7 @@ mod highlight;
 mod history;
 mod jobs;
 mod alias;
+mod arith;
 mod opts;
 mod script;
 mod theme;
@@ -250,8 +251,7 @@ fn main() {
         };
         history::hist_push(src);
 
-        let mut expanded = [0u8; LINE_MAX * 2];
-        // 栈哨兵（临时取证，0005 §12.79.A2）：expanded/parse 路径越界写会打穿
+        // 栈哨兵（临时取证，0005 §12.79.A2）：parse 路径越界写会打穿
         // 这一块；正常时四个字必须原样。
         const MC: [u64; 4] = [
             0xa1a2_a3a4_a5a6_a7a8,
@@ -260,13 +260,10 @@ fn main() {
             0xd1d2_d3d4_d5d6_d7d8,
         ];
         let main_canary: [u64; 4] = core::hint::black_box(MC);
-        let elen = vars::expand_vars(src, &mut expanded);
-        if opts::xtrace() {
-            io::puts(b"+ ");
-            io::puts(&expanded[..elen]);
-            io::puts(b"\n");
-        }
-        command::parse_and_run(&expanded[..elen]);
+        // 展开移到 command::parse_and_run 的每个逻辑段执行前:
+        // `cmd; echo $?` 与 `x=1; echo $x` 才能看到前一段的效果;
+        // xtrace 也在那里按展开后的段打印。
+        command::parse_and_run(src);
         if opts::errexit() && vars::last_status() != 0 {
             traps::run_exit();
             std::process::exit(vars::last_status());
@@ -288,7 +285,7 @@ fn main() {
             if LOST.load(Ordering::Relaxed) < 3 && unsafe { libc::isatty(0) } == 0 {
                 LOST.fetch_add(1, Ordering::Relaxed);
                 io::puts(b"[sh] stdin lost after: ");
-                io::puts(&expanded[..elen.min(60)]);
+                io::puts(&src[..src.len().min(60)]);
                 io::puts(b"\n");
             }
         }

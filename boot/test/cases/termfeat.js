@@ -23,6 +23,39 @@ function ppmDiffBytes(a, b) {
   return d;
 }
 
+// 统计 PPM 里"有文字的行带"数量:字号切换/清屏类回归会把整屏刷空,
+// 只剩最后一行 + 提示符(约 2 条带)。正常保留内容时应有十余条。
+function countTextBands(file) {
+  const b = fs.readFileSync(file);
+  let i = 0;
+  const tok = () => {
+    while (i < b.length && /\s/.test(String.fromCharCode(b[i]))) i++;
+    let s = '';
+    while (i < b.length && !/\s/.test(String.fromCharCode(b[i]))) s += String.fromCharCode(b[i++]);
+    return s;
+  };
+  if (tok() !== 'P6') throw new Error('不是 P6 PPM: ' + file);
+  const w = parseInt(tok(), 10);
+  const h = parseInt(tok(), 10);
+  parseInt(tok(), 10);
+  i++; // maxval 后的单个空白
+  let bands = 0;
+  let inBand = false;
+  for (let y = 0; y < h; y++) {
+    let ink = 0;
+    for (let x = 0; x < w; x++) {
+      const p = i + (y * w + x) * 3;
+      if (b[p] + b[p + 1] + b[p + 2] > 120) ink++;
+    }
+    if (ink > 3) {
+      if (!inBand) { bands++; inBand = true; }
+    } else {
+      inBand = false;
+    }
+  }
+  return bands;
+}
+
 module.exports = {
   name: 'termfeat',
   desc: '终端新特性:完整 SGR/颜色、OSC、Alt Screen、滚动区、扩展 CSI、字符图',
@@ -46,6 +79,11 @@ module.exports = {
     const after = await shot(vm, '_dbg_termfeat1.ppm');
     const painted = ppmDiffBytes(baseShot, after);
     if (painted < 10000) throw new Error('帧缓冲无实质渲染(diff=' + painted + 'B)');
+    // 字号阶段(OSC 50)不得把此前输出全部抹掉:终屏应保留多条文本行。
+    const bands = countTextBands(after);
+    if (bands < 5) {
+      throw new Error('字号切换后屏幕内容丢失:只剩 ' + bands + ' 条文本行');
+    }
 
     const driven = vm.serial().slice(mark);
     if (driven.includes('termfeat: FAIL') || driven.includes('[FAIL]')) {

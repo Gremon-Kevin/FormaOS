@@ -27,33 +27,6 @@ pub(crate) fn parse_and_run(line: &[u8]) {
     if line.is_empty() {
         return;
     }
-    if line == b"exit".as_slice() || line.starts_with(b"exit ") {
-        // 脚本里的 exit 只结束脚本:交互 shell 不能被一个 .sh 文件带走。
-        let code = utils::dec_to_u32(utils::skip_ws(&line[4.min(line.len())..]))
-            .map(|n| n as i32)
-            .unwrap_or(0);
-        if crate::script::in_script() {
-            vars::set_last_status(code);
-            crate::flow::request_return(code);
-            return;
-        }
-        crate::traps::run_exit();
-        history::hist_flush();
-        // 取证（0005 §12.70）：`exit` 内建也是 exit(0)，必须能与"读 EOF 退出"区分。
-        let m = b"[sh] exit: builtin 'exit'\n";
-        unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
-        unsafe { libc::exit(code) };
-    }
-    if line == b"poweroff".as_slice() || line == b"shutdown".as_slice() {
-        crate::traps::run_exit();
-        history::hist_flush();
-        unsafe { libsystem::api::poweroff() };
-    }
-    if line == b"reboot".as_slice() {
-        crate::traps::run_exit();
-        history::hist_flush();
-        unsafe { libsystem::api::system_reboot() };
-    }
     let mut status = vars::last_status();
     for (seg, conn) in split_logical(line) {
         let run = match conn {
@@ -64,27 +37,75 @@ pub(crate) fn parse_and_run(line: &[u8]) {
         if !run {
             continue;
         }
-        status = run_segment(seg);
+        // 展开必须发生在**每个逻辑段执行前**:同一行里的
+        // `x=1; echo $x` / `cmd; echo $?` 才能看到前一段的效果。
+        let mut buf = [0u8; crate::config::LINE_MAX * 2];
+        let n = vars::expand_vars(seg, &mut buf);
+        if crate::opts::xtrace() {
+            io::puts(b"+ ");
+            io::puts(&buf[..n]);
+            io::puts(b"\n");
+        }
+        if try_special(&buf[..n]) {
+            status = vars::last_status();
+            vars::set_last_status(status);
+            return;
+        }
+        status = run_segment(&buf[..n]);
+        vars::set_last_status(status);
     }
     vars::set_last_status(status);
 }
 
-/// 单行执行入口(控制流引擎/脚本用):先做 $VAR/$1 展开,再执行,
+/// `exit` / `poweroff` / `reboot` 需要看到**展开后**的参数(exit $code),
+/// 因此放在逻辑段展开之后判定。
+fn try_special(line: &[u8]) -> bool {
+    let line = utils::skip_ws(line);
+    if line == b"exit" || line.starts_with(b"exit ") {
+        let code = utils::dec_to_u32(utils::skip_ws(&line[4.min(line.len())..]))
+            .map(|n| n as i32)
+            .unwrap_or(0);
+        if crate::script::in_script() {
+            vars::set_last_status(code);
+            crate::flow::request_return(code);
+            return true;
+        }
+        crate::traps::run_exit();
+        history::hist_flush();
+        let m = b"[sh] exit: builtin 'exit'\n";
+        unsafe { libsystem::api::udrv_dbg_print(m.as_ptr(), m.len() as u32) };
+        unsafe { libc::exit(code) };
+    }
+    if line == b"poweroff" || line == b"shutdown" {
+        crate::traps::run_exit();
+        history::hist_flush();
+        unsafe { libsystem::api::poweroff() };
+    }
+    if line == b"reboot" {
+        crate::traps::run_exit();
+        history::hist_flush();
+        unsafe { libsystem::api::system_reboot() };
+    }
+    false
+}
+
+/// 单行执行入口(控制流引擎/脚本用):交给 parse_and_run 按逻辑段展开,
 /// 返回最终退出码。交互主循环有自己的 bang/xtrace 流程,不走这里。
 pub(crate) fn run_line(line: &[u8]) -> i32 {
-    let mut buf = [0u8; crate::config::LINE_MAX * 2];
-    let n = vars::expand_vars(line, &mut buf);
-    parse_and_run(&buf[..n]);
+    parse_and_run(line);
     vars::last_status()
 }
 
 /// 按 `;` `&&` `||` 切分(引号外),返回 (段, 该段前面的连接词)。
+/// `$(...)` / 反引号里的分隔符属于命令替换内部,不切。
 fn split_logical(line: &[u8]) -> Vec<(&[u8], Conn)> {
     let mut out: Vec<(&[u8], Conn)> = Vec::new();
     let mut start = 0usize;
     let mut conn = Conn::First;
     let mut i = 0usize;
     let mut quote = 0u8;
+    let mut depth = 0i32;
+    let mut backtick = false;
     while i < line.len() {
         let c = line[i];
         if quote != 0 {
@@ -94,20 +115,31 @@ fn split_logical(line: &[u8]) -> Vec<(&[u8], Conn)> {
             i += 1;
             continue;
         }
+        if c == b'`' {
+            backtick = !backtick;
+            i += 1;
+            continue;
+        }
+        if backtick {
+            i += 1;
+            continue;
+        }
         match c {
             b'\'' | b'"' => quote = c,
-            b';' => {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b';' if depth == 0 => {
                 out.push((&line[start..i], conn));
                 conn = Conn::Always;
                 start = i + 1;
             }
-            b'&' if i + 1 < line.len() && line[i + 1] == b'&' => {
+            b'&' if depth == 0 && i + 1 < line.len() && line[i + 1] == b'&' => {
                 out.push((&line[start..i], conn));
                 conn = Conn::And;
                 i += 1;
                 start = i + 1;
             }
-            b'|' if i + 1 < line.len() && line[i + 1] == b'|' => {
+            b'|' if depth == 0 && i + 1 < line.len() && line[i + 1] == b'|' => {
                 out.push((&line[start..i], conn));
                 conn = Conn::Or;
                 i += 1;
@@ -138,25 +170,58 @@ fn run_segment(line: &[u8]) -> i32 {
     // 多级管道切分(引号外)
     let stages_raw = split_pipe(line);
     if stages_raw.len() > 1 {
-        let stages: Vec<Cmd> = stages_raw.iter().map(|s| parse_cmd(s)).collect();
+        let mut stages: Vec<Cmd> = stages_raw.iter().map(|s| parse_cmd(s)).collect();
+        for st in stages.iter_mut() {
+            consume_assignments(st);
+        }
         if stages.iter().any(|c| c.argv.is_empty()) {
             io::puts(b"pipe: empty command\n");
             return 2;
         }
         return execute::run_pipeline(&stages, background);
     }
-    let cmd = parse_cmd(line);
+    let mut cmd = parse_cmd(line);
+    if cmd.argv.is_empty() {
+        return 0;
+    }
+    consume_assignments(&mut cmd);
     if cmd.argv.is_empty() {
         return 0;
     }
     run_single(cmd, background)
 }
 
-/// 引号外的管道符切分。
+/// `NAME=VALUE [cmd ...]`:取出前导赋值并写入环境。只赋值时返回空 argv。
+/// 说明:前缀形式对环境是持久的(不是"只给本条命令"),与 `export` 等价;
+/// 当前 shell 的 exec 不做逐命令环境隔离。
+fn consume_assignments(cmd: &mut Cmd) {
+    loop {
+        let Some(tok) = cmd.argv.first() else {
+            return;
+        };
+        let Some(eq) = tok.iter().position(|&b| b == b'=') else {
+            return;
+        };
+        let name = &tok[..eq];
+        if name.is_empty()
+            || !(name[0].is_ascii_alphabetic() || name[0] == b'_')
+            || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return;
+        }
+        let val = tok[eq + 1..].to_vec();
+        vars::set_env(name, &val);
+        cmd.argv.remove(0);
+    }
+}
+
+/// 引号外的管道符切分。`$(...)` / 反引号里的 `|` 不切。
 fn split_pipe(line: &[u8]) -> Vec<&[u8]> {
     let mut out: Vec<&[u8]> = Vec::new();
     let mut start = 0usize;
     let mut quote = 0u8;
+    let mut depth = 0i32;
+    let mut backtick = false;
     let mut i = 0usize;
     while i < line.len() {
         let c = line[i];
@@ -164,9 +229,19 @@ fn split_pipe(line: &[u8]) -> Vec<&[u8]> {
             if c == quote {
                 quote = 0;
             }
+        } else if c == b'`' {
+            backtick = !backtick;
+        } else if backtick {
+            // 反引号内部不切
         } else if c == b'\'' || c == b'"' {
             quote = c;
-        } else if c == b'|' && (i + 1 >= line.len() || line[i + 1] != b'|') {
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            if depth > 0 {
+                depth -= 1;
+            }
+        } else if c == b'|' && depth == 0 && (i + 1 >= line.len() || line[i + 1] != b'|') {
             out.push(&line[start..i]);
             start = i + 1;
         }
@@ -1354,9 +1429,9 @@ fn cmd_eval(cmd: &Cmd) -> i32 {
         buf[n..n + c].copy_from_slice(&arg[..c]);
         n += c;
     }
-    let mut exp = [0u8; 1024];
-    let el = vars::expand_vars(&buf[..n], &mut exp);
-    parse_and_run(&exp[..el]);
+    // eval 的参数已在命令行展开中处理过一轮;parse_and_run 会再展开一轮,
+    // 与 POSIX 的"eval 执行前重新展开"语义一致(不要在这里再展开一次)。
+    parse_and_run(&buf[..n]);
     0
 }
 

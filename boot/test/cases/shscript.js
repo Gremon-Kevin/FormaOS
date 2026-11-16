@@ -37,6 +37,27 @@ module.exports = {
     await run('chmod 755 /State/h.sh');
     await run('/State/h.sh');
 
+    // 早期输出先抓一份:后面新增的用例会产生大量串口 [EV] 行,
+    // 2000 行窗口可能把 hi-ax 这类早期断言挤出去。
+    const g0 = await vm.vga();
+    noCrash(vm);
+    vgaHas(g0, 'hi-ax');
+    vgaHas(g0, 'who=');
+    vgaHas(g0, 'f1');
+    vgaHas(g0, 'f2');
+    vgaHas(g0, 'if-ok');
+    vgaHas(g0, 'in-f-Z');
+    vgaHas(g0, 'script-alpha-1');
+    vgaHas(g0, 'after-script');
+    vgaHas(g0, 'hello-heredoc');
+
+    // `exit 0` 必须结束脚本:exit 之后的命令不应执行。
+    // 用拼接写法(`AFTER''-EXIT-RAN`)保证断言字符串只可能来自脚本输出,
+    // 不会在"输入回显"里出现。
+    if (g0.text.includes('AFTER-EXIT-RAN')) {
+      throw new Error('脚本内 exit 未生效(exit 之后的命令被执行了)');
+    }
+
     // 4b) 非交互入口:`sh script.sh args` / `sh -c` / `sh < file`
     await run("echo 'echo cli-$1-$#' > /State/cli.sh");
     await run('chmod 755 /State/cli.sh');
@@ -49,33 +70,39 @@ module.exports = {
     await run("echo 'echo sourced-$1' > /State/src.sh");
     await run('source /State/src.sh fromsrc');
     await run('. /State/src.sh dot');
+
+    // 4c) 展开时机 / 命令替换 / 算术 / 参数展开
+    await run('x=1; echo X=$x');
+    await run('echo SUB-$(echo one)-END');
+    await run("echo SUB2-$(sh -c 'echo one; echo two')-END");
+    await run('echo N$(echo e$(echo s)t)-X');
+    await run('echo TICK-`echo ok`-END');
+    await run('echo AR=$((1+2*3))');
+    await run('unset pv; echo P=${pv:-def}');
+    await run('pv=abc; echo L=${#pv}');
+    await run('echo Q2=${pv:+yes}');
+    await run("eval 'echo EV=$((2+2))'");
     await run('echo after-cli');
 
     const g1 = await vm.vga();
     noCrash(vm);
-    vgaHas(g1, 'hi-ax');
-    vgaHas(g1, 'who=');
-    vgaHas(g1, 'f1');
-    vgaHas(g1, 'f2');
-    vgaHas(g1, 'if-ok');
-    vgaHas(g1, 'in-f-Z');
-    vgaHas(g1, 'script-alpha-1');
-    vgaHas(g1, 'after-script');
-    vgaHas(g1, 'hello-heredoc');
     vgaHas(g1, 'cli-beta-1');
     vgaHas(g1, 'dash-c-ok');
     vgaHas(g1, 'dash-status=7');
     vgaHas(g1, 'stdin-script-ok');
     vgaHas(g1, 'sourced-fromsrc');
     vgaHas(g1, 'sourced-dot');
+    vgaHas(g1, 'X=1');
+    vgaHas(g1, 'SUB-one-END');
+    vgaHas(g1, 'SUB2-one two-END');
+    vgaHas(g1, 'Nest-X');
+    vgaHas(g1, 'TICK-ok-END');
+    vgaHas(g1, 'AR=7');
+    vgaHas(g1, 'P=def');
+    vgaHas(g1, 'L=3');
+    vgaHas(g1, 'Q2=yes');
+    vgaHas(g1, 'EV=4');
     vgaHas(g1, 'after-cli');
-
-    // `exit 0` 必须结束脚本:exit 之后的命令不应执行。
-    // 用拼接写法(`AFTER''-EXIT-RAN`)保证断言字符串只可能来自脚本输出,
-    // 不会在"输入回显"里出现。
-    if (g1.text.includes('AFTER-EXIT-RAN')) {
-      throw new Error('脚本内 exit 未生效(exit 之后的命令被执行了)');
-    }
 
     // 5) 历史修饰符:`^old^new` 与 `!!:s/old/new/`
     await run('echo abc-def');

@@ -213,8 +213,9 @@ pub(crate) fn declare_local(name: &[u8], val: &[u8]) -> bool {
     true
 }
 
-/// 变量展开:$VAR / ${VAR} / $?(上一命令退出码)。
-/// 在引号处理之前整行执行(与既有行为一致)。
+/// 变量/参数/命令替换展开:$VAR / ${VAR...} / $? / $1.. / $((...)) /
+/// $(...) / `...`。在引号处理之前按**逻辑段**执行(见 command::parse_and_run),
+/// 因此 `cmd; echo $?` / `x=1; echo $x` 能看到前一段的效果。
 pub(crate) fn expand_vars(src: &[u8], dst: &mut [u8]) -> usize {
     let mut o = 0usize;
     let mut i = 0usize;
@@ -225,89 +226,89 @@ pub(crate) fn expand_vars(src: &[u8], dst: &mut [u8]) -> usize {
         if c == b'\'' {
             single = !single;
         }
+        // 反引号命令替换(单引号内不执行)。
+        if c == b'`' && !single {
+            if let Some(end) = find_backtick(src, i + 1) {
+                let out = clean_subst(capture_subst(&src[i + 1..end]));
+                put(dst, &mut o, &out);
+                i = end + 1;
+                continue;
+            }
+        }
         if c == b'$' && !single && i + 1 < src.len() {
             // $?
             if src[i + 1] == b'?' {
                 let st = unsafe { LAST_STATUS };
-                let mut nb = [0u8; 12];
-                let n = crate::utils::i32_to_dec(st, &mut nb);
-                let cp = n.min(dst.len().saturating_sub(o));
-                dst[o..o + cp].copy_from_slice(&nb[..cp]);
-                o += cp;
+                put_i32(dst, &mut o, st);
                 i += 2;
                 continue;
             }
             // $$
             if src[i + 1] == b'$' {
                 let pid = unsafe { libc::getpid() };
-                let mut nb = [0u8; 12];
-                let n = crate::utils::i32_to_dec(pid, &mut nb);
-                let cp = n.min(dst.len().saturating_sub(o));
-                dst[o..o + cp].copy_from_slice(&nb[..cp]);
-                o += cp;
+                put_i32(dst, &mut o, pid);
                 i += 2;
                 continue;
             }
-            let braced = src[i + 1] == b'{';
+            // $(( ... )) 算术展开
+            if src[i + 1] == b'(' && i + 2 < src.len() && src[i + 2] == b'(' {
+                if let Some(end) = find_arith_end(src, i + 3) {
+                    let v = crate::arith::eval(&src[i + 3..end]);
+                    put_i32(dst, &mut o, v);
+                    i = end + 2;
+                    continue;
+                }
+            }
+            // $( ... ) 命令替换
+            if src[i + 1] == b'(' {
+                if let Some(end) = find_cmd_subst_end(src, i + 2) {
+                    let out = clean_subst(capture_subst(&src[i + 2..end]));
+                    put(dst, &mut o, &out);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            // ${ ... } 参数展开
+            if src[i + 1] == b'{' {
+                if let Some(next) = expand_braced(src, i, dst, &mut o) {
+                    i = next;
+                    continue;
+                }
+            }
             // 位置参数:$0 $1..$9 $# $@ $*(脚本/函数共用同一份状态)
             let pc = src[i + 1];
             if pc.is_ascii_digit() {
                 let d = (pc - b'0') as usize;
                 let text: &[u8] = if d == 0 { script_name() } else { arg_at(d - 1) };
-                let cp = text.len().min(dst.len().saturating_sub(o));
-                dst[o..o + cp].copy_from_slice(&text[..cp]);
-                o += cp;
+                put(dst, &mut o, text);
                 i += 2;
                 continue;
             }
             if pc == b'#' {
-                let mut nb = [0u8; 12];
-                let n = crate::utils::u32_to_dec(arg_count() as u32, &mut nb);
-                let cp = n.min(dst.len().saturating_sub(o));
-                dst[o..o + cp].copy_from_slice(&nb[..cp]);
-                o += cp;
+                put_u32(dst, &mut o, arg_count() as u32);
                 i += 2;
                 continue;
             }
             if pc == b'@' || pc == b'*' {
                 for k in 0..arg_count() {
-                    if k > 0 && o < dst.len() {
-                        dst[o] = b' ';
-                        o += 1;
+                    if k > 0 {
+                        put(dst, &mut o, b" ");
                     }
-                    let a = arg_at(k);
-                    let cp = a.len().min(dst.len().saturating_sub(o));
-                    dst[o..o + cp].copy_from_slice(&a[..cp]);
-                    o += cp;
+                    put(dst, &mut o, arg_at(k));
                 }
                 i += 2;
                 continue;
             }
-            let mut j = i + 1 + if braced { 1 } else { 0 };
+            let mut j = i + 1;
             let name_start = j;
-            while j < src.len() {
-                let b = src[j];
-                if !(b.is_ascii_alphanumeric() || b == b'_') {
-                    break;
-                }
+            while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
                 j += 1;
             }
             let name = &src[name_start..j];
-            if braced && j < src.len() && src[j] == b'}' {
-                j += 1;
-            }
             if !name.is_empty() {
-                let mut key = [0u8; 64];
-                let kn = name.len().min(63);
-                key[..kn].copy_from_slice(&name[..kn]);
-                key[kn] = 0;
-                let mut val = [0u8; 256];
-                let vn = unsafe { libsystem::api::getenv_raw(key.as_ptr() as *const libc::c_char, val.as_mut_ptr() as *mut libc::c_char, val.len()) };
-                if vn > 0 {
-                    let vn = (vn as usize).min(val.len());
-                    let cp = vn.min(dst.len().saturating_sub(o));
-                    dst[o..o + cp].copy_from_slice(&val[..cp]);
-                    o += cp;
+                let mut val = [0u8; 512];
+                if let Some(n) = lookup(name, &mut val) {
+                    put(dst, &mut o, &val[..n]);
                 }
                 i = j;
                 continue;
@@ -320,4 +321,277 @@ pub(crate) fn expand_vars(src: &[u8], dst: &mut [u8]) -> usize {
         i += 1;
     }
     o
+}
+
+fn put(dst: &mut [u8], o: &mut usize, data: &[u8]) {
+    let n = data.len().min(dst.len().saturating_sub(*o));
+    dst[*o..*o + n].copy_from_slice(&data[..n]);
+    *o += n;
+}
+
+fn put_u32(dst: &mut [u8], o: &mut usize, v: u32) {
+    let mut nb = [0u8; 12];
+    let n = crate::utils::u32_to_dec(v, &mut nb);
+    put(dst, o, &nb[..n]);
+}
+
+fn put_i32(dst: &mut [u8], o: &mut usize, v: i32) {
+    let mut nb = [0u8; 12];
+    let n = crate::utils::i32_to_dec(v, &mut nb);
+    put(dst, o, &nb[..n]);
+}
+
+/// 查环境变量或位置参数。返回 Some(len):len==0 表示"已设置但为空";
+/// None 表示未设置(用于区分 `:-` 与 `-`)。
+fn lookup(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.iter().all(|b| b.is_ascii_digit()) {
+        let mut idx = 0usize;
+        for &b in name {
+            idx = idx.saturating_mul(10).saturating_add((b - b'0') as usize);
+            if idx > 65535 { break; }
+        }
+        let text: &[u8] = if idx == 0 {
+            script_name()
+        } else if idx <= arg_count() {
+            arg_at(idx - 1)
+        } else {
+            return None;
+        };
+        let n = text.len().min(out.len());
+        out[..n].copy_from_slice(&text[..n]);
+        return Some(n);
+    }
+    let mut key = [0u8; 64];
+    crate::utils::copy_cstr(name, &mut key);
+    let n = unsafe {
+        libsystem::api::getenv_raw(
+            key.as_ptr() as *const libc::c_char,
+            out.as_mut_ptr() as *mut libc::c_char,
+            out.len(),
+        )
+    };
+    if n < 0 {
+        None
+    } else {
+        Some((n as usize).min(out.len()))
+    }
+}
+
+/// `${...}`:支持 `${V}` `${#V}` `${V:-w}` `${V-w}` `${V:+w}` `${V+w}`
+/// `${V:=w}` `${V=w}`(默认值/替换值里的变量会递归展开)。
+/// 返回 None 表示不是合法形式,调用方按字面量继续。
+fn expand_braced(src: &[u8], start: usize, dst: &mut [u8], o: &mut usize) -> Option<usize> {
+    let mut j = start + 2;
+    let hash = j < src.len() && src[j] == b'#';
+    if hash {
+        j += 1;
+    }
+    let name_start = j;
+    while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
+        j += 1;
+    }
+    let name = &src[name_start..j];
+    if j < src.len() && src[j] == b'}' {
+        let mut val = [0u8; 512];
+        let set = lookup(name, &mut val);
+        if hash {
+            if name == b"@" || name == b"*" {
+                put_u32(dst, o, arg_count() as u32);
+            } else {
+                put_u32(dst, o, set.unwrap_or(0) as u32);
+            }
+        } else if let Some(n) = set {
+            put(dst, o, &val[..n]);
+        }
+        return Some(j + 1);
+    }
+    // 操作符形式:${name[:][-+=?]word}
+    let colon = j < src.len() && src[j] == b':';
+    let opj = j + colon as usize;
+    if opj < src.len() && matches!(src[opj], b'-' | b'+' | b'=') {
+        let word_start = opj + 1;
+        let close = find_brace_close(src, word_start)?;
+        let word = &src[word_start..close];
+        let mut val = [0u8; 512];
+        let set = lookup(name, &mut val);
+        let nonempty = matches!(set, Some(n) if n > 0);
+        let test = if colon { nonempty } else { set.is_some() };
+        let op = src[opj];
+        let need_word = match op {
+            b'-' => !test,
+            b'+' => test,
+            b'=' => !test,
+            _ => false,
+        };
+        if need_word {
+            let mut expanded = [0u8; 512];
+            let en = expand_vars(word, &mut expanded);
+            put(dst, o, &expanded[..en]);
+            if op == b'=' && !name.is_empty() && !name.iter().all(|b| b.is_ascii_digit()) {
+                set_env(name, &expanded[..en]);
+            }
+        } else if let Some(n) = set {
+            put(dst, o, &val[..n]);
+        }
+        return Some(close + 1);
+    }
+    None
+}
+
+/// 找 `${...}` 的收尾 `}`:跳过引号与嵌套 `${`。
+fn find_brace_close(src: &[u8], mut k: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    while k < src.len() {
+        let c = src[k];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+            k += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = c,
+            b'$' if k + 1 < src.len() && src[k + 1] == b'{' => {
+                depth += 1;
+                k += 2;
+                continue;
+            }
+            b'}' => {
+                if depth == 0 {
+                    return Some(k);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 找 `$(( ... ))` 的收尾(返回第二个 `)` 的下标)。
+fn find_arith_end(src: &[u8], mut k: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    while k + 1 < src.len() {
+        match src[k] {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 && src[k + 1] == b')' {
+                    return Some(k);
+                }
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 找 `$( ... )` 的收尾 `)`:跳过引号、反引号与嵌套括号。
+fn find_cmd_subst_end(src: &[u8], mut k: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    while k < src.len() {
+        let c = src[k];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+            k += 1;
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = c,
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(k);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 找反引号收尾(支持 `\`` 转义)。
+fn find_backtick(src: &[u8], mut k: usize) -> Option<usize> {
+    while k < src.len() {
+        if src[k] == b'\\' && k + 1 < src.len() {
+            k += 2;
+            continue;
+        }
+        if src[k] == b'`' {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// 执行命令替换并读回 stdout(在子进程里跑,父进程不改变状态)。
+fn capture_subst(inner: &[u8]) -> Vec<u8> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Vec::new();
+    }
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::dup2(fds[1], 1);
+            libc::close(fds[1]);
+        }
+        crate::command::parse_and_run(inner);
+        let st = last_status();
+        unsafe { libc::_exit(st) };
+    }
+    if pid < 0 {
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Vec::new();
+    }
+    unsafe { libc::close(fds[1]) };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > 128 * 1024 {
+            break;
+        }
+    }
+    unsafe { libc::close(fds[0]) };
+    let mut status = 0i32;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    out
+}
+
+/// 去掉命令替换输出的结尾换行;中间换行按 POSIX 字段分隔转成空格
+/// (控制台命令替换几乎都用于单行文本)。
+fn clean_subst(mut v: Vec<u8>) -> Vec<u8> {
+    while matches!(v.last(), Some(b'\n') | Some(b'\r')) {
+        v.pop();
+    }
+    for b in v.iter_mut() {
+        if *b == b'\n' || *b == b'\r' {
+            *b = b' ';
+        }
+    }
+    v
 }
