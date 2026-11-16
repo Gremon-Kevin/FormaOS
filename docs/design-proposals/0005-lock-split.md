@@ -4682,6 +4682,21 @@ CPU 接受（ISR 置位）却**从未进入 handler**。查下去是 `arch/dbgwa
 修复：加 `const ENABLED: bool = false`，`enter`/`leave`/`on_db` 全部短路。
 需要再取证时临时改 true。
 
+### 12.90 `svc_wait` 的 2 s 超时把"活着但忙"的服务判死（2026-11-16）
+
+§12.89 修掉 #DB 风暴后 `[APIC] heal` 归零、机器速度恢复正常，但 `forktest`
+的 B 段仍偶发 `B FAIL`。读数依旧是 `B MemFree 84136 -> 0`，且串口有
+`[forktest] meminfo read failed: Input/output error`。
+
+`/proc/meminfo` 由 sysmgr 经 `svc:sys` 提供；`svc_wait_reply` 在
+`SVC_WAIT_MAX_TICKS = 200`（2 s）后返回 EIO。增强后的 `Sched 41` 现场显示
+sysmgr 那几秒**一直在用户态全速执行**（不是卡死、不是睡死）——高负载下
+（daccheck/forktest 连跑 + 大量 stat/open RPC）它确实可能连续几秒忙于
+服务，2 s 的上限会把"活着但忙"误判成"死了"。
+
+修复：上限放宽到 1000 tick（10 s）。10 s 仍能界定"服务真的死了"，同时不会
+在正常负载尖峰上给出假 EIO。
+
 
 
 

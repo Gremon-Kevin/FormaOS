@@ -253,9 +253,15 @@ unsafe fn svc_wait_reply(reply: u32) -> Result<(), Errno> {
                 // 就永久空转，整条 VFS 前端"卡住"，测试表现是"提示符再也不
                 // 回"且 stuck dump 为 `block_nr=3 (read) / kind=0 /
                 // sleep_left=0` 反复命中。这里用 `ipc_block_tick` 记首次等待
-                // 的 tick，超过 2 s 就放弃并返回 EIO（服务真死了就该报错，
+                // 的 tick，超过上限就放弃并返回 EIO（服务真死了就该报错，
                 // 不能让调用方无限等）。
-                const SVC_WAIT_MAX_TICKS: u64 = 200;
+                //
+                // 上限从 2 s 放宽到 10 s（0005 §12.90）：sysmgr 在高负载下
+                // （daccheck/forktest 连跑、大量 stat/open RPC）确实会连续几秒
+                // 全速跑用户代码，2 s 会把"活着但忙"误判成"死了"——现场
+                // `forktest B: MemFree 84136 -> 0`，第二次读 `/proc/meminfo`
+                // 直接 EIO。10 s 仍能界定真死服务。
+                const SVC_WAIT_MAX_TICKS: u64 = 1000;
                 if t.svc_wait_since != 0
                     && now_t.saturating_sub(t.svc_wait_since) > SVC_WAIT_MAX_TICKS
                 {
