@@ -990,22 +990,25 @@ pub fn tick() {
     // 多半是用户态死循环（poll 立即返回 0 / read 反复 EAGAIN）——现象正是
     // "命令已回显、提示符不回、串口静默"，而 dump 里那核 CPL=3。每秒采样
     // 一次，只报"同一条线程连续 5 次"的情况，避免给正常计算型用例刷屏。
-    // `Sched 41`：a = cpu<<32 | pid<<16 | tid，b = 最后一条 trap 的用户 RIP
-    // （即进入死循环前那次 syscall 的位置），c = tid。
+    //
+    // 判据必须用 `TICK_RIP`（定时器**打断时**的 RIP），不能用
+    // `LAST_TRAP_RIP`：线程 park 在 `hlt` 时后者仍是它上一次 syscall 的用户
+    // RIP，会把"空闲核"误报成霸占（实测 devmgr/sysmgr/usbdrv 全被误报）。
+    // `Sched 41`：a = cpu<<32 | tid，b = 被打断的用户 RIP，c = pid。
     if time::ticks() % 100 == 0 {
         for c in 0..crate::smp::online_cpus() {
             if c == crate::percpu::cpu_id() {
                 continue;
             }
+            let ci = c as usize;
+            let exact = TICK_RIP[ci].load(Ordering::Relaxed);
+            if exact < crate::vmm::USER_BASE {
+                continue; // 内核态（含 parked 在 hlt）：不是用户态霸占
+            }
             let (pid, tid) = crate::percpu::current_task_of(c);
             if pid <= 1 {
                 continue;
             }
-            let rip = crate::idt::LAST_TRAP_RIP[c as usize].load(Ordering::Relaxed);
-            if rip < crate::vmm::USER_BASE {
-                continue;
-            }
-            let ci = c as usize;
             let prev = HOG_PID[ci].swap(pid, Ordering::Relaxed);
             let streak = if prev == pid {
                 HOG_STREAK[ci].fetch_add(1, Ordering::Relaxed) + 1
@@ -1024,12 +1027,11 @@ pub fn tick() {
                         nlen = n;
                     }
                 });
-                let exact = TICK_RIP[ci].load(Ordering::Relaxed);
                 crate::diag::emit(
                     crate::diag::Domain::Sched,
                     41,
                     ((c as u64) << 32) | (packed_tid(pid, tid) & 0xffff_ffff),
-                    if exact != 0 { exact } else { rip },
+                    exact,
                     pid as u64,
                 );
                 crate::idt::serial_text("[HOG] exe=");
@@ -1037,7 +1039,7 @@ pub fn tick() {
                     crate::idt::serial_text(nm);
                 }
                 crate::idt::serial_text(" rip=");
-                crate::idt::serial_hex_value(if exact != 0 { exact } else { rip });
+                crate::idt::serial_hex_value(exact);
                 crate::idt::serial_text("\r\n");
             }
         }
