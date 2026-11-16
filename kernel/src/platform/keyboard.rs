@@ -190,3 +190,9 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
     }
     Some(KeyEvent::Char(&SCHARS[ch as usize]))
 }
+
+/// Shift 当前是否按下(kbdout 用它把 Shift+方向键/PgUp/PgDn 编码成
+/// 带修饰的 CSI,供 shell 的 console 回滚使用)。
+pub fn shift_down() -> bool {
+    SHIFT.load(Ordering::Relaxed)
+}

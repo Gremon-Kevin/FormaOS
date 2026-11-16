@@ -350,6 +350,12 @@ enum CsiKey {
     Delete,
     PgUp,
     PgDn,
+    /// Shift+Up/Down:控制台回滚一行。
+    ViewUp,
+    ViewDown,
+    /// Shift+PgUp/PgDn:控制台回滚一页。
+    ViewPageUp,
+    ViewPageDown,
     /// CSI 200~ 括号粘贴开始。
     PasteStart,
     /// CSI 201~ 括号粘贴结束(内容由 PasteStart 分支整段消费,正常不会单独到达)。
@@ -389,9 +395,10 @@ fn read_csi_rest(kind: u8) -> Option<CsiKey> {
         }
         if (0x40..=0x7E).contains(&b) {
             // 终止字节
+            let shift = nparams >= 1 && matches!(params[1], 2 | 4 | 6);
             return match b {
-                b'A' => Some(CsiKey::Up),
-                b'B' => Some(CsiKey::Down),
+                b'A' => Some(if shift { CsiKey::ViewUp } else { CsiKey::Up }),
+                b'B' => Some(if shift { CsiKey::ViewDown } else { CsiKey::Down }),
                 b'C' => Some(CsiKey::Right),
                 b'D' => Some(CsiKey::Left),
                 b'H' => Some(CsiKey::Home),
@@ -400,8 +407,8 @@ fn read_csi_rest(kind: u8) -> Option<CsiKey> {
                     1 | 7 => Some(CsiKey::Home),
                     3 => Some(CsiKey::Delete),
                     4 | 8 => Some(CsiKey::End),
-                    5 => Some(CsiKey::PgUp),
-                    6 => Some(CsiKey::PgDn),
+                    5 => Some(if shift { CsiKey::ViewPageUp } else { CsiKey::PgUp }),
+                    6 => Some(if shift { CsiKey::ViewPageDown } else { CsiKey::PgDn }),
                     200 => Some(CsiKey::PasteStart),
                     201 => Some(CsiKey::PasteEnd),
                     _ => None,
@@ -792,6 +799,20 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                     }
                     Some(EscKey::Csi(CsiKey::PgUp)) => ed.history_page(prompt, false),
                     Some(EscKey::Csi(CsiKey::PgDn)) => ed.history_page(prompt, true),
+                    // 控制台回滚:shell 只负责把请求发给 tty 的 fbconsole
+                    // (OSC 51);下一次按键/输出会把视图拉回实时。
+                    Some(EscKey::Csi(CsiKey::ViewUp)) => {
+                        io::puts(b"\x1b]51;lineup=1\x07");
+                    }
+                    Some(EscKey::Csi(CsiKey::ViewDown)) => {
+                        io::puts(b"\x1b]51;linedown=1\x07");
+                    }
+                    Some(EscKey::Csi(CsiKey::ViewPageUp)) => {
+                        io::puts(b"\x1b]51;up=1\x07");
+                    }
+                    Some(EscKey::Csi(CsiKey::ViewPageDown)) => {
+                        io::puts(b"\x1b]51;down=1\x07");
+                    }
                     // 括号粘贴:整段内容按字面插入,不触发 Enter/Ctrl 语义。
                     Some(EscKey::Csi(CsiKey::PasteStart)) => paste_into(ed, prompt),
                     Some(EscKey::Csi(CsiKey::PasteEnd)) => {}

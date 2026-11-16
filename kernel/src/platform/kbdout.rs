@@ -91,12 +91,22 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
             n = 1;
         }
         KeyEvent::ArrowUp => {
-            out[..3].copy_from_slice(b"\x1b[A");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2A");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[A");
+                n = 3;
+            }
         }
         KeyEvent::ArrowDown => {
-            out[..3].copy_from_slice(b"\x1b[B");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2B");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[B");
+                n = 3;
+            }
         }
         KeyEvent::ArrowRight => {
             out[..3].copy_from_slice(b"\x1b[C");
@@ -119,12 +129,22 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
             n = 4;
         }
         KeyEvent::PageUp => {
-            out[..4].copy_from_slice(b"\x1b[5~");
-            n = 4;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[5;2~");
+                n = 6;
+            } else {
+                out[..4].copy_from_slice(b"\x1b[5~");
+                n = 4;
+            }
         }
         KeyEvent::PageDown => {
-            out[..4].copy_from_slice(b"\x1b[6~");
-            n = 4;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[6;2~");
+                n = 6;
+            } else {
+                out[..4].copy_from_slice(b"\x1b[6~");
+                n = 4;
+            }
         }
         KeyEvent::CtrlChar(c) => {
             out[0] = c - b'a' + 1;

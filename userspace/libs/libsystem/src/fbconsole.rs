@@ -33,6 +33,7 @@
 #![allow(static_mut_refs)]
 
 use crate::font;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 // console 协议层(UTF-8 增量解码 + ANSI/CSI 状态机)唯一实现源:
 // 与内核 vga.rs 共用 forma-concore,接管前后字节流端口语义零漂移。
@@ -80,6 +81,9 @@ impl Cell {
 /// 用户态 console 渲染器全部状态。几何字段在接管时从 SYS_FB_INFO
 /// 取得,与内核维护 console 的格子网格严格一致(同 cols/rows/cell/
 /// margin),接管续显不跳格。
+/// 回滚历史容量上限(格数;按列宽换算行数,约 2MB 的 Cell)。
+const HISTORY_MAX_CELLS: usize = 1 << 18;
+
 struct Ucr {
     cols: usize,
     rows: usize,
@@ -123,6 +127,10 @@ struct Ucr {
     cursor_style: u8,
     /// OSC 0/2 设置的终端标题。
     title: Vec<u8>,
+    /// 滚出主屏顶部的行(仅全屏、非 alt screen 时记录)。
+    history: VecDeque<Vec<Cell>>,
+    /// 视图回滚行数:0=实时,>0=正在看 history 尾部。
+    view_offset: usize,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -271,6 +279,8 @@ impl Ucr {
             margin_bottom: rows - 1,
             cursor_style: 0,
             title: alloc::vec![],
+            history: VecDeque::new(),
+            view_offset: 0,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -316,6 +326,16 @@ impl Ucr {
             (old_row.saturating_sub(rows - 1), rows)
         };
         let st = self.style;
+        // 历史行按新列宽截断/补空,回看时不至于几何错位。
+        for row in self.history.iter_mut() {
+            row.resize(cols, Cell::space(st));
+            if row.len() > cols {
+                row.truncate(cols);
+            }
+        }
+        if self.view_offset > self.history.len() {
+            self.view_offset = self.history.len();
+        }
         let mut cells = alloc::vec![Cell::space(st); cols * rows];
         let n = old_cols.min(cols);
         for r in 0..copy_rows {
@@ -399,8 +419,7 @@ impl Ucr {
     /// 单格合成进行带缓冲(影子带,row*cell_h 行基址)。宽字符本体跨
     /// 两格画满;continuation 格不独立渲染(本体已覆盖)。字形按基线
     /// 锚点放格(见文件头),越格上下缘自动截断。
-    fn render_cell_into_band(&mut self, row: usize, col: usize) {
-        let cell = self.cells[row * self.cols + col];
+    fn render_cell_into_band(&mut self, row: usize, col: usize, cell: Cell) {
         if cell.wide_next {
             return;
         }
@@ -573,9 +592,10 @@ impl Ucr {
     /// 贴格底,与内核维护 console 的 draw_underline 同构)。
     fn render_row_to_band(&mut self, row: usize, with_cursor: bool) {
         for col in 0..self.cols {
-            self.render_cell_into_band(row, col);
+            let cell = self.view_cell(row, col);
+            self.render_cell_into_band(row, col, cell);
         }
-        if with_cursor && self.cur_visible && row == self.row {
+        if with_cursor && self.cur_visible && self.view_offset == 0 && row == self.row {
             let bw = self.band_w;
             let base = row * self.cell_h * bw;
             let x0 = self.col * self.cell_w;
@@ -588,7 +608,7 @@ impl Ucr {
                         let mut rev = orig;
                         rev.style.reverse = !rev.style.reverse;
                         self.cells[idx] = rev;
-                        self.render_cell_into_band(row, self.col);
+                        self.render_cell_into_band(row, self.col, rev);
                         self.cells[idx] = orig;
                     }
                 }
@@ -694,8 +714,14 @@ impl Ucr {
         // 控制字符/UTF-8 上屏路径,Csi 终结分派渲染侧命令,转义序列内部
         // 字节吞掉不上屏。
         match self.ansi.feed(byte) {
-            ParserStep::Raw(b) => self.write_raw(b),
-            ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
+            ParserStep::Raw(b) => {
+                self.snap_view();
+                self.write_raw(b)
+            }
+            ParserStep::Csi { cmd, subparam, .. } => {
+                self.snap_view();
+                self.dispatch_csi(cmd, subparam)
+            }
             ParserStep::Osc => {
                 // 先把载荷拷到局部缓冲区:下面可能调用 &mut self 的方法
                 // (字号切换),不能同时持有 self.ansi 的借用。
@@ -711,6 +737,27 @@ impl Ucr {
                 if let Some(rest) = osc.strip_prefix(b"50;scale=") {
                     if let Ok(s) = core::str::from_utf8(rest).unwrap_or("").trim().parse::<usize>() {
                         let _ = self.set_scale(s);
+                    }
+                    return;
+                }
+                // FormaOS 扩展:OSC 51;up=N / down=N / lineup=N / linedown=N
+                // —— 视图回滚(Shift+PgUp/PgDn / Shift+Up/Down)。up 表示历史。
+                if let Some(rest) = osc.strip_prefix(b"51;") {
+                    let num = |p: &[u8]| -> i32 {
+                        core::str::from_utf8(p)
+                            .unwrap_or("")
+                            .trim()
+                            .parse::<i32>()
+                            .unwrap_or(1)
+                    };
+                    if let Some(r) = rest.strip_prefix(b"up=") {
+                        self.scroll_view(num(r).max(0), 0, true);
+                    } else if let Some(r) = rest.strip_prefix(b"down=") {
+                        self.scroll_view(-num(r).max(0), 0, true);
+                    } else if let Some(r) = rest.strip_prefix(b"lineup=") {
+                        self.scroll_view(0, num(r).max(0), false);
+                    } else if let Some(r) = rest.strip_prefix(b"linedown=") {
+                        self.scroll_view(0, -num(r).max(0), false);
                     }
                     return;
                 }
@@ -845,6 +892,16 @@ impl Ucr {
     fn scroll(&mut self) {
         let top = self.margin_top;
         let bottom = self.margin_bottom;
+        // 全屏主屏滚动才进回滚历史(DECSTBM 区域滚动/alt screen 不记录)。
+        if !self.alt_active && top == 0 && bottom + 1 >= self.rows {
+            self.history.push_back(self.cells[0..self.cols].to_vec());
+            while self.history.len().saturating_mul(self.cols) > HISTORY_MAX_CELLS {
+                self.history.pop_front();
+            }
+            if self.view_offset > self.history.len() {
+                self.view_offset = self.history.len();
+            }
+        }
         for r in (top + 1)..=bottom {
             for c in 0..self.cols {
                 self.cells[(r - 1) * self.cols + c] = self.cells[r * self.cols + c];
@@ -858,6 +915,59 @@ impl Ucr {
         }
         self.full_redraw = true;
         self.row = bottom;
+    }
+
+    /// 有新的可见输出:视图从回滚态回到实时(标准终端行为)。
+    fn snap_view(&mut self) {
+        if self.view_offset != 0 {
+            self.view_offset = 0;
+            self.full_redraw = true;
+            for r in 0..self.rows {
+                self.dirty[r] = true;
+            }
+        }
+    }
+
+    /// 取当前视图某行的单元格:view_offset>0 时顶部行来自 history。
+    fn view_cell(&self, row: usize, col: usize) -> Cell {
+        if row < self.view_offset {
+            let hi = self.history.len() - self.view_offset + row;
+            self.history
+                .get(hi)
+                .and_then(|r| r.get(col))
+                .copied()
+                .unwrap_or_else(|| Cell::space(self.style))
+        } else {
+            self.cells[(row - self.view_offset) * self.cols + col]
+        }
+    }
+
+    /// 视图回滚:delta>0 往历史尾部方向(更早),单位=页或行。
+    fn scroll_view(&mut self, delta_pages: i32, delta_lines: i32, page: bool) -> bool {
+        if self.alt_active || self.history.is_empty() {
+            return false;
+        }
+        let unit = if page {
+            self.rows.saturating_sub(2).max(1)
+        } else {
+            1
+        } as i32;
+        let delta = delta_pages.saturating_mul(unit).saturating_add(delta_lines);
+        if delta == 0 {
+            return false;
+        }
+        let max = self.history.len() as i32;
+        let next = (self.view_offset as i32 + delta).clamp(0, max);
+        if next as usize == self.view_offset {
+            return false;
+        }
+        self.view_offset = next as usize;
+        self.full_redraw = true;
+        for r in 0..self.rows {
+            self.dirty[r] = true;
+        }
+        self.flush();
+        true
     }
 
     /// CSI 命令分派(与内核维护 console 同构;光标隐藏/显示改为本

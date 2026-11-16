@@ -85,6 +85,33 @@ module.exports = {
       throw new Error('字号切换后屏幕内容丢失:只剩 ' + bands + ' 条文本行');
     }
 
+    // 回滚:Shift+PgUp 应把视图切到历史(像素变化),Shift+PgDn 回到实时。
+    await vm.line('echo scroll-base');
+    const live = await shot(vm, '_dbg_termfeat_live.ppm');
+    vm.serialSock.write('\x1b[5;2~');
+    await sleep(600);
+    const up = await shot(vm, '_dbg_termfeat_scroll.ppm');
+    const scrolled = ppmDiffBytes(live, up);
+    if (scrolled < 10000) {
+      throw new Error('Shift+PgUp 后屏幕无变化(diff=' + scrolled + 'B):回滚未生效');
+    }
+    vm.serialSock.write('\x1b[6;2~');
+    await sleep(600);
+    const back = await shot(vm, '_dbg_termfeat_scrollback.ppm');
+    const restored = ppmDiffBytes(live, back);
+    if (restored >= scrolled) {
+      throw new Error('Shift+PgDn 未回到实时视图(diff=' + restored + ' >= ' + scrolled + ')');
+    }
+    // 单行滚动也走同一条链路。
+    vm.serialSock.write('\x1b[1;2A');
+    await sleep(400);
+    const oneLine = await shot(vm, '_dbg_termfeat_line.ppm');
+    if (ppmDiffBytes(back, oneLine) < 2000) {
+      throw new Error('Shift+Up 单行回滚无变化');
+    }
+    vm.serialSock.write('\x1b[1;2B');
+    await sleep(400);
+
     const driven = vm.serial().slice(mark);
     if (driven.includes('termfeat: FAIL') || driven.includes('[FAIL]')) {
       throw new Error('termfeat 存在 FAIL\n' +
