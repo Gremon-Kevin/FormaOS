@@ -84,9 +84,18 @@ pub fn retire_kstack(phys: u64) {
             g.ent[n] = (phys, now.saturating_add(KSTACK_GRAVE_GRACE_NS));
             g.n = n + 1;
         } else {
-            // 队列满（极端 fork 风暴）：保底立即释放，绝不泄漏。
+            // 队列满（极端 fork 风暴）：**不能**盲目立即释放——退休的栈可能
+            // 仍被某个核停驻使用（0005 §12.84）。这里用锁-free 的
+            // `CUR_KSTACK`（偏保守：切走后仍保留旧值）确认没有核碰过它；
+            // 不确定就放弃本次回收（宁可泄漏 512 KiB，也不把活栈还给 PMM）。
             drop(g);
-            if phys != current_kstack_phys() {
+            let mut busy = phys == current_kstack_phys();
+            for c in 0..crate::gdt::MAX_CPUS {
+                if crate::sched::CUR_KSTACK[c].load(Ordering::Relaxed) == phys {
+                    busy = true;
+                }
+            }
+            if !busy {
                 crate::pmm::kstack_unmark(phys, KSTACK_FRAMES);
                 crate::pmm::kstack_free(phys);
             }
@@ -163,8 +172,13 @@ pub fn drain_kstack_graveyard() {
     // free_frames 需要 PMM 锁，绝不能在上面的锁内做。
     let cur = current_kstack_phys();
     for p in expired.iter().take(ne) {
-        if *p == cur {
-            // 本核仍在这块栈上（长 syscall）：放回队列等下一轮。
+        // **必须查"任何核"**，不能只查本核：退休的栈可能正被另一个核使用——
+        // 线程停在该栈上 `hlt`（pick_next/yield_current 的停驻）、或刚被
+        // 激活还没切完。只查本核会把它核正在用的栈还给 PMM，帧随即被页表/
+        // 堆复用，`iretq` 从被改写的 trap 帧弹出垃圾地址（0005 §12.84：
+        // 野跳 RIP=0x8001 —— 那个值正是一个 PTE）。
+        if *p == cur || crate::sched::kstack_in_use_anywhere(*p) {
+            // 仍在用：放回队列等下一轮（2 s 宽限重新计时）。
             let mut g = KSTACK_GRAVE.lock();
             if g.n < g.ent.len() {
                 let n = g.n;

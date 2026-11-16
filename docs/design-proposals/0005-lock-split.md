@@ -4503,6 +4503,37 @@ IRET 帧校验、`[IRET] bad frame` 取证；下一步应在这条路径上打�
 注意 `report_slow` 的 12 条限流此前会连 `freed_stale` 自愈一起关掉；
 已改成"限流只作用于打印，不影响回收"。
 
+### 12.84 内核栈退休队列只查"本核"：把他核正在用的栈还给了 PMM（2026-11-16）
+
+§12.83 的野跳（RIP=`0x8001`）一直指向"返回地址被写成数据"。`0x8001`
+正是一个 **PTE**（phys `0x8000` | present）——只有"这块内存被当成页表用了"
+才会出现这种值。内核栈的回收路径有两条：
+
+* `reclaim_retired_kstacks`：检查 `phys == cur`、`kstack_in_use_anywhere`、
+  kstack 标记；
+* `drain_kstack_graveyard`（调度点每轮都跑）：**只检查 `phys == cur`**
+  （本核当前栈）和标记。
+
+于是：线程 T 的进程被 reap/discard 时，T 可能正停在**另一个核**的
+`pick_next`/`yield_current` 的 `sti; hlt` 上（`park_on_stack` 的停驻态），
+或者刚被激活还没切完。2 s 宽限一过，另一核的 drain 只看自己的栈，就把
+T 的栈 `unmark + free_frames` 了。帧随后被页表/堆复用，T 醒来时 `iretq`
+从被改写的 trap 帧弹出垃圾地址——`0x8001` 就是这么来的。
+
+修复：
+
+* `drain_kstack_graveyard` 与 `reclaim_retired_kstacks` 用同一判据：
+  `phys == cur || kstack_in_use_anywhere(phys)` 就放回队列（重新计时 2 s）。
+  `kstack_in_use_anywhere` 用"各核当前线程的 `kernel_stack_phys`"（进程表
+  权威记录），拿不到表时保守返回 true。
+* 队列满时的"立即释放"兜底也不再盲目放行：额外用锁-free 的 `CUR_KSTACK`
+  确认没有核碰过它；不确定就放弃本次回收（宁可泄漏 512 KiB，也不把活栈
+  还给 PMM）。
+
+另一类残余（`echo … | wc -w` 回显后静默）现场是 **CPU0 在用户态 CPL=3
+自旋、CPU1 在内核里正常调度**——即某个用户进程死循环，不是内核锁死。
+下一步应看是哪个程序（`wc`/`echo`）以及它在等什么 syscall 返回值。
+
 
 
 
