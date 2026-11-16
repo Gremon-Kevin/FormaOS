@@ -963,6 +963,25 @@ impl Ucr {
         self.row = bottom;
     }
 
+    /// 区域下滚一行(DECSTBM 区域内;底行内容滚出,顶行清空)。
+    /// 与上滚不同,滚出的内容不进入回滚历史(方向相反)。
+    fn scroll_down(&mut self) {
+        let top = self.margin_top;
+        let bottom = self.margin_bottom;
+        for r in (top..bottom).rev() {
+            for c in 0..self.cols {
+                self.cells[(r + 1) * self.cols + c] = self.cells[r * self.cols + c];
+            }
+        }
+        for c in 0..self.cols {
+            self.cells[top * self.cols + c] = Cell::space(self.style);
+        }
+        for r in top..=bottom {
+            self.dirty[r] = true;
+        }
+        self.full_redraw = true;
+    }
+
     /// 有新的可见输出:视图从回滚态回到实时(标准终端行为)。
     fn snap_view(&mut self) {
         if self.view_offset != 0 {
@@ -1078,12 +1097,22 @@ impl Ucr {
                 // 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
                 self.ansi.apply_sgr(&mut self.style);
             }
-            // DECSTBM:ESC [ top ; bottom r,设置滚动区域。
+            // DECSTBM:ESC [ top ; bottom r,设置滚动区域(参数 1-based)。
             b'r' if !subparam => {
-                let top = self.ansi.get_param_opt(0).unwrap_or(0);
-                let bottom = self.ansi.get_param_opt(1).unwrap_or(self.rows - 1);
-                let top = top.min(self.rows - 1);
-                let bottom = bottom.min(self.rows - 1);
+                let top = self
+                    .ansi
+                    .get_param_opt(0)
+                    .unwrap_or(1)
+                    .max(1)
+                    .saturating_sub(1)
+                    .min(self.rows - 1);
+                let bottom = self
+                    .ansi
+                    .get_param_opt(1)
+                    .unwrap_or(self.rows)
+                    .max(1)
+                    .saturating_sub(1)
+                    .min(self.rows - 1);
                 if top < bottom {
                     self.margin_top = top;
                     self.margin_bottom = bottom;
@@ -1122,23 +1151,18 @@ impl Ucr {
                 self.col = 0;
                 self.row = self.row.saturating_sub(n);
             }
-            // 区域上滚(S)/下滚(T):复用 scroll 语义的最小实现。
-            b'S' => self.scroll(),
+            // 区域上滚(S)/下滚(T):参数 N = 行数(默认 1)。
+            b'S' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1) as usize;
+                for _ in 0..n {
+                    self.scroll();
+                }
+            }
             b'T' => {
-                let top = self.margin_top;
-                let bottom = self.margin_bottom;
-                for r in (top..bottom).rev() {
-                    for c in 0..self.cols {
-                        self.cells[(r + 1) * self.cols + c] = self.cells[r * self.cols + c];
-                    }
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1) as usize;
+                for _ in 0..n {
+                    self.scroll_down();
                 }
-                for c in 0..self.cols {
-                    self.cells[top * self.cols + c] = Cell::space(self.style);
-                }
-                for r in top..=bottom {
-                    self.dirty[r] = true;
-                }
-                self.full_redraw = true;
             }
             b'l' if subparam => {
                 match self.ansi.get_param_opt(0) {

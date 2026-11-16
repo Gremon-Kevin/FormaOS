@@ -790,6 +790,7 @@
       "cjkout",
       "termfeat",
       "termstyle",
+      "termcsi",
       "netstd",
       "nettcp",
       "fputest",

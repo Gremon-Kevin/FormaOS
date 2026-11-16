@@ -90,7 +90,7 @@ fn main() {
     emit("csi d", b"\x1b[3d", &mut fails);
     emit("csi s/u", b"\x1b[s\x1b[u", &mut fails);
     emit("csi E/F", b"\x1b[2E\x1b[2F", &mut fails);
-    emit("csi S/T", b"\x1b[2S\x1b[2T", &mut fails);
+    emit("csi S/T", b"\x1b[?47h\x1b[2S\x1b[2T\x1b[?47l", &mut fails);
 
     // ---------- ⑤ zsh 字符图 ----------
     emit("box drawing", "box: ┌─┐│└┘\n".as_bytes(), &mut fails);

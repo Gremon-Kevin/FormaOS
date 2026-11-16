@@ -904,6 +904,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "termcsi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "termfeat"
 version = "0.1.0"
 dependencies = [

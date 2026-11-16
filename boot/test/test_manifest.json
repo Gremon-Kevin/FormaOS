@@ -165,6 +165,9 @@
     "termstyle": [
       "termstyle"
     ],
+    "termcsi": [
+      "termcsi"
+    ],
     "bootprobe": [],
     "kbd2": [],
     "enosys": [

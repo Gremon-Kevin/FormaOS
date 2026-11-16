@@ -60,6 +60,7 @@ members = [
     "tests/cjkout",
     "tests/termfeat",
     "tests/termstyle",
+    "tests/termcsi",
     "tests/dynlinker-symtest",
     "tests/nettest",
     "tests/netstd",
