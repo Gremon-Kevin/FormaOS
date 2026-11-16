@@ -59,6 +59,7 @@ members = [
     "tests/jitterprobe",
     "tests/cjkout",
     "tests/termfeat",
+    "tests/termstyle",
     "tests/dynlinker-symtest",
     "tests/nettest",
     "tests/netstd",

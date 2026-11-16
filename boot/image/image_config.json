@@ -789,6 +789,7 @@
       "jitterprobe",
       "cjkout",
       "termfeat",
+      "termstyle",
       "netstd",
       "nettcp",
       "fputest",

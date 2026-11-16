@@ -312,6 +312,14 @@ pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
                 }
             }
         }
+        if entry.is_none() {
+            // 盲文点位:Noto CJK 没有 U+2800 段,终端又不该画占位框。
+            // 用 2×4 点阵按码点位合成(半角 advance,与单元格同宽)。
+            entry = synth_braille(cp, LRU_PX);
+            if entry.is_some() {
+                font_id = 2;
+            }
+        }
     }
     let entry = entry.unwrap_or_else(GlyphBitmap::empty);
     unsafe {
@@ -476,6 +484,70 @@ fn round_px(v: f32) -> i16 {
     } else {
         -(((-v) + 0.5) as i16)
     }
+}
+
+/// 盲文点位 fallback:U+2800..U+28FF 用 2×4 点阵合成(主字体/图标字体
+/// 都没有该段)。位映射按 Unicode:1,2,3,7 左列;4,5,6,8 右列。
+fn synth_braille(cp: u32, px: f32) -> Option<GlyphBitmap> {
+    if !(0x2800..=0x28FF).contains(&cp) {
+        return None;
+    }
+    let bits = cp - 0x2800;
+    if bits == 0 {
+        return Some(GlyphBitmap::blank());
+    }
+    let px = if px > 0.0 { px } else { 16.0 };
+    let w = ((px * 0.5) as usize).max(4);
+    let h = ((px * 0.85) as usize).max(8);
+    let mut alpha = alloc::vec![0u8; w * h];
+    let r = (px / 10.0).max(1.0);
+    let r2 = r * r;
+    let halo = (r + 1.0) * (r + 1.0);
+    let cols = [w as f32 * 0.3, w as f32 * 0.7];
+    let rows = [
+        h as f32 * 0.14,
+        h as f32 * 0.38,
+        h as f32 * 0.62,
+        h as f32 * 0.86,
+    ];
+    // 位 0..7 对应 dot1..dot8;左列 dot1/2/3/7,右列 dot4/5/6/8。
+    const LEFT: [u32; 4] = [0, 1, 2, 6];
+    const RIGHT: [u32; 4] = [3, 4, 5, 7];
+    for (ri, cy) in rows.iter().enumerate() {
+        for (ci, cx) in cols.iter().enumerate() {
+            let bit = if ci == 0 { 1u32 << LEFT[ri] } else { 1u32 << RIGHT[ri] };
+            if bits & bit == 0 {
+                continue;
+            }
+            let xs = (*cx - r).max(0.0) as usize;
+            let xe = ((*cx + r) as usize + 1).min(w);
+            let ys = (*cy - r).max(0.0) as usize;
+            let ye = ((*cy + r) as usize + 1).min(h);
+            for y in ys..ye {
+                for x in xs..xe {
+                    let dx = x as f32 + 0.5 - *cx;
+                    let dy = y as f32 + 0.5 - *cy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= r2 {
+                        alpha[y * w + x] = 255;
+                    } else if d2 <= halo && alpha[y * w + x] == 0 {
+                        alpha[y * w + x] = 96;
+                    }
+                }
+            }
+        }
+    }
+    // 位图底边略高于基线,让点阵落在 x-height 区域。
+    let top = (h as i32 - (px * 0.12) as i32).max(1);
+    Some(GlyphBitmap {
+        w: w as u32,
+        h: h as u32,
+        top,
+        xbearing: 0,
+        advance: (px * 0.5) as i16,
+        alpha,
+        blank: false,
+    })
 }
 
 /// 光栅化单个字形(懒路径核心):轮廓 → 平移 bbox 至原点 → 采样线

@@ -162,6 +162,9 @@
     "termfeat": [
       "termfeat"
     ],
+    "termstyle": [
+      "termstyle"
+    ],
     "bootprobe": [],
     "kbd2": [],
     "enosys": [

@@ -460,6 +460,7 @@ cap_restrict
 cap_revoke
 cap_transfer
 console_activate
+console_blink
 console_write
 console_write_kernel
 devlist

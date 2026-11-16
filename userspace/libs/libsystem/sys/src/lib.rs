@@ -64,6 +64,8 @@ pub mod api {
         pub fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
         pub fn pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
         pub fn console_write(buf: *const u8, len: usize) -> isize;
+        /// SGR blink 心跳:500ms 翻转可见相位;返回 1=重绘过。
+        pub fn console_blink() -> isize;
         /// 内核维护 console 直写（SYS_console_write）：fbconsole 渲染器
         /// 未激活（返回 0）且 fd1 镜像失败时的最后兜底。与 `console_write`
         /// （用户态 fbconsole）不同，它只做内核 VGA/串口渲染。

@@ -561,6 +561,8 @@ fn main() {
     // 就绪导致的空转，又能在对端恢复后重新启用。
     let mut stdin_skip_iters: u32 = 0;
     loop {
+        // SGR blink 心跳(fbconsole 内部 500ms 节流;无 blink 格时只扫一遍网格)。
+        let _ = unsafe { libsystem::api::console_blink() };
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
         // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 1ms。

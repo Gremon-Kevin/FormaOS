@@ -131,6 +131,9 @@ struct Ucr {
     history: VecDeque<Vec<Cell>>,
     /// 视图回滚行数:0=实时,>0=正在看 history 尾部。
     view_offset: usize,
+    /// SGR blink 相位:true=可见。每 500ms 由 console_blink() 翻转。
+    blink_on: bool,
+    blink_ms: u64,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -281,6 +284,8 @@ impl Ucr {
             title: alloc::vec![],
             history: VecDeque::new(),
             view_offset: 0,
+            blink_on: true,
+            blink_ms: 0,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -428,16 +433,23 @@ impl Ucr {
         let x0 = col * self.cell_w;
         let gw = if cell.wide { self.cell_w * 2 } else { self.cell_w };
         let ch = self.cell_h;
-        // reverse:交换前景/背景槽;默认色仍按各自方向解析。
-        let (fg_slot, bg_slot) = if cell.style.reverse {
-            (cell.style.bg, cell.style.fg)
+        // reverse:交换前景/背景的**渲染角色**。Default 槽的前景/背景是
+        // 同一个枚举值靠 is_fg 区分,只交换槽位会把默认色反转变回原样
+        // (R 仍是白字黑底)——角色也要一起交换。
+        // bold:ANSI 惯例 0-7 提亮到 8-15;作用在逻辑前景属性上(反显时
+        // 它变成背景色),合成加粗在下面字形循环里做。
+        let fg_attr = if cell.style.bold { brighten_slot(cell.style.fg) } else { cell.style.fg };
+        let (fg, bg) = if cell.style.reverse {
+            (
+                self.resolve_color(cell.style.bg, false),
+                self.resolve_color(fg_attr, true),
+            )
         } else {
-            (cell.style.fg, cell.style.bg)
+            (
+                self.resolve_color(fg_attr, true),
+                self.resolve_color(cell.style.bg, false),
+            )
         };
-        // bold:ANSI 惯例 0-7 提亮到 8-15;合成加粗在下面字形循环里做。
-        let fg_slot = if cell.style.bold { brighten_slot(fg_slot) } else { fg_slot };
-        let fg = self.resolve_color(fg_slot, true);
-        let bg = self.resolve_color(bg_slot, false);
         // dim:字形覆盖率减半(前景向背景收敛)。
         let dim_scale = if cell.style.dim { 1 } else { 0 };
 
@@ -460,6 +472,10 @@ impl Ucr {
             }
             return; // 空格:背景已铺,无前景
         }
+        // SGR blink 的隐藏相位:保留背景,前景(含下划线/删除线)整格不画。
+        if cell.style.blink && !self.blink_on {
+            return;
+        }
 
         // 字形 alpha 合成(用户态字体栈 LRU;w==0 时按 blank 区分
         // "字形无轮廓"与"字体缺字形")。
@@ -479,38 +495,68 @@ impl Ucr {
             let cell_l = x0 as isize;
             let cell_r = (x0 + gw) as isize;
             let y_off = self.baseline as isize - g.top as isize;
-            for gy in 0..g.h as usize {
-                let cy = y_off + gy as isize;
-                if cy < 0 || cy >= ch as isize {
-                    continue;
-                }
-                // 合成斜体:以基线为轴右倾(顶部右移、下降部左移)。
-                let shear = if italic { ((self.baseline as isize - cy) * 2) / 10 } else { 0 };
-                let src = gy * gw_src;
-                let line = base + cy as usize * bw;
-                for x in 0..sw {
-                    let mut a = if x < gw_src { g.alpha[src + x] as u32 } else { 0 };
-                    // 合成粗体:把左邻像素的 3/4 覆盖叠到当前像素(向右增粗)。
-                    if bold && x > 0 && x - 1 < gw_src {
-                        a = a.max((g.alpha[src + x - 1] as u32) * 3 / 4);
-                    }
-                    if a == 0 {
+            // 字体把某些"窄字符"(box/block/箭头等 EAW=N/A,advance 却是
+            // 1em)画成整字宽;直接裁到一格会把右半截切掉(┌ 只剩左边一竖)。
+            // 这类字形横向压缩到格宽,保持行/列连线连续。
+            let squeeze = !cell.wide && adv > gw && gw_src > 0;
+            if squeeze {
+                for gy in 0..g.h as usize {
+                    let cy = y_off + gy as isize;
+                    if cy < 0 || cy >= ch as isize {
                         continue;
                     }
-                    if dim_scale == 1 {
-                        a /= 2;
-                    }
-                    let px = pen + x as isize + shear;
-                    if px < cell_l || px >= cell_r || px < 0 {
-                        continue;
-                    }
-                    let px = px as usize;
-                    if px < bw {
-                        self.band[line + px] = alpha_blend(fg, bg, a);
+                    let src_row = gy * gw_src;
+                    let line = base + cy as usize * bw;
+                    for dx in 0..gw {
+                        let sx = dx.saturating_mul(gw_src) / gw;
+                        let mut a = if sx < gw_src { g.alpha[src_row + sx] as u32 } else { 0 };
+                        if a == 0 {
+                            continue;
+                        }
+                        if dim_scale == 1 {
+                            a /= 2;
+                        }
+                        let px = x0 + dx;
+                        if px < bw {
+                            self.band[line + px] = alpha_blend(fg, bg, a);
+                        }
                     }
                 }
+                drew = true;
+            } else {
+                for gy in 0..g.h as usize {
+                    let cy = y_off + gy as isize;
+                    if cy < 0 || cy >= ch as isize {
+                        continue;
+                    }
+                    // 合成斜体:以基线为轴右倾(顶部右移、下降部左移)。
+                    let shear = if italic { ((self.baseline as isize - cy) * 2) / 10 } else { 0 };
+                    let src = gy * gw_src;
+                    let line = base + cy as usize * bw;
+                    for x in 0..sw {
+                        let mut a = if x < gw_src { g.alpha[src + x] as u32 } else { 0 };
+                        // 合成粗体:把左邻像素的 3/4 覆盖叠到当前像素(向右增粗)。
+                        if bold && x > 0 && x - 1 < gw_src {
+                            a = a.max((g.alpha[src + x - 1] as u32) * 3 / 4);
+                        }
+                        if a == 0 {
+                            continue;
+                        }
+                        if dim_scale == 1 {
+                            a /= 2;
+                        }
+                        let px = pen + x as isize + shear;
+                        if px < cell_l || px >= cell_r || px < 0 {
+                            continue;
+                        }
+                        let px = px as usize;
+                        if px < bw {
+                            self.band[line + px] = alpha_blend(fg, bg, a);
+                        }
+                    }
+                }
+                drew = true;
             }
-            drew = true;
         }
         // blank:cmap 有该码点但轮廓为空(Unicode 空格/零宽/组合符),
         // 或该码点语义上就是空白/零宽(字体可能根本没承载,如 ZWSP);
@@ -942,6 +988,26 @@ impl Ucr {
         }
     }
 
+    /// SGR blink 周期(500ms):只有屏上存在 blink 格时才翻转并重绘,
+    /// 避免空闲时无意义地 2Hz 全屏 blit。
+    fn tick_blink(&mut self) -> bool {
+        let now = font::now_ms();
+        if now.saturating_sub(self.blink_ms) < 500 {
+            return false;
+        }
+        self.blink_ms = now;
+        if !self.cells.iter().any(|c| c.style.blink) {
+            return false;
+        }
+        self.blink_on = !self.blink_on;
+        self.full_redraw = true;
+        for r in 0..self.rows {
+            self.dirty[r] = true;
+        }
+        self.flush();
+        true
+    }
+
     /// 视图回滚:delta>0 往历史尾部方向(更早),单位=页或行。
     fn scroll_view(&mut self, delta_pages: i32, delta_lines: i32, page: bool) -> bool {
         if self.alt_active || self.history.is_empty() {
@@ -1202,6 +1268,20 @@ pub extern "C" fn console_write(bytes: *const u8, len: usize) -> isize {
     }
     let data = unsafe { core::slice::from_raw_parts(bytes, len) };
     unsafe { console_render(data) }
+}
+
+/// SGR blink 心跳(tty 主循环每轮调用):500ms 翻转一次可见相位。
+/// 返回 1=本次翻转并重绘,0=无事可做。无 blink 格时零开销(只查 2k 格)。
+#[no_mangle]
+pub extern "C" fn console_blink() -> isize {
+    unsafe {
+        if let Some(ucr) = UCR.as_mut() {
+            if ucr.tick_blink() {
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 /// 显式激活用户态渲染器(tty 启动期调用):单入口单出口收敛——拉丁
