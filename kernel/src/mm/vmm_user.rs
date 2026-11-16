@@ -165,7 +165,10 @@ pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> boo
                     Some(table) => table,
                     None => return false,
                 };
-                *(pt as *mut u64).add(idx(virt, 1)) = frame | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
+                // `ensure_table` 返回的是**物理地址**，必须经 phys_win 高端
+                // 别名访问；直接当指针用只有在"恰好还被恒等映射"时才不炸，
+                // 而内核栈帧的恒等别名已被 `kstack_mark` 摘掉（0005 §12.85）。
+                *(phys_win(pt) as *mut u64).add(idx(virt, 1)) = frame | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
                 true
             })
         };
@@ -331,7 +334,7 @@ pub fn lazy_alloc_user_page(
                 Some(t) => t,
                 None => return false,
             };
-            let pte = (pt as *mut u64).add(idx(virt, 1));
+            let pte = (phys_win(pt) as *mut u64).add(idx(virt, 1));
             if *pte & super::PTE_SWAPPED != 0 {
                 // PTE 带 SWAPPED 位：fallthrough 到 swap_in 路径，从换出槽恢复页。
                 let e = *pte;
@@ -412,7 +415,7 @@ pub fn map_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool)
             if !executable {
                 flags |= PTE_NX;
             }
-            *(pt as *mut u64).add(idx(virt, 1)) = frame | flags;
+            *(phys_win(pt) as *mut u64).add(idx(virt, 1)) = frame | flags;
             crate::pmm::inc_refcount(frame);
             true
         })
@@ -453,7 +456,7 @@ pub fn map_user_frame_uc(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
                 None => return false,
             };
             let flags = PTE_USER | PTE_PRESENT | PTE_WRITABLE | PTE_PCD | PTE_NX;
-            *(pt as *mut u64).add(idx(virt, 1)) = frame | flags;
+            *(phys_win(pt) as *mut u64).add(idx(virt, 1)) = frame | flags;
             true
         })
     }
@@ -471,7 +474,7 @@ pub fn map_user_huge_frame(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
         if !range_is_free(pd, virt, 512) { return false; }
         let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) { Some(table) => table, None => return false };
         let pdt = match ensure_table(pdpt, idx(virt, 3), 3) { Some(table) => table, None => return false };
-        let pde = (pdt as *mut u64).add(idx(virt, 2));
+        let pde = (phys_win(pdt) as *mut u64).add(idx(virt, 2));
         if *pde & PTE_PRESENT != 0 { return false; }
         *pde = frame | PTE_USER | PTE_WRITABLE | PTE_SHM | PTE_HUGE | PTE_PRESENT | PTE_NX;
         for page in 0..512 { crate::pmm::inc_refcount(frame + page * PAGE_SIZE as u64); }
@@ -503,7 +506,7 @@ pub fn replace_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: b
             let pdpt = ensure_table(pd.phys, idx(virt, 4), 4)?;
             let pdt = ensure_table(pdpt, idx(virt, 3), 3)?;
             let pt = ensure_table(pdt, idx(virt, 2), 2)?;
-            let pte_ref = (pt as *mut u64).add(idx(virt, 1));
+            let pte_ref = (phys_win(pt) as *mut u64).add(idx(virt, 1));
             let previous = *pte_ref;
             if previous & PTE_PRESENT == 0 || previous & PTE_KSHARED != 0 {
                 return None;

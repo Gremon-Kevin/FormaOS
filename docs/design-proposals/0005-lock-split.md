@@ -4534,6 +4534,39 @@ T 的栈 `unmark + free_frames` 了。帧随后被页表/堆复用，T 醒来时
 自旋、CPU1 在内核里正常调度**——即某个用户进程死循环，不是内核锁死。
 下一步应看是哪个程序（`wc`/`echo`）以及它在等什么 syscall 返回值。
 
+### 12.85 页表叶子写入把物理地址当指针（只靠恒等映射"碰巧"能用）（2026-11-16）
+
+`vmm_user.rs` 里 `ensure_table` 返回的是**物理地址**，但六处叶子写入直接
+`*(pt as *mut u64).add(idx) = ...`，没有经 `phys_win()`：
+
+```
+map_user_pages        : *(pt as *mut u64).add(..) = frame | ...
+lazy_alloc_user_page  : let pte = (pt as *mut u64).add(..)
+map_user_frame        : *(pt as *mut u64).add(..) = frame | flags
+map_user_frame_uc     : 同上
+map_user_huge_frame   : let pde = (pdt as *mut u64).add(..)
+replace_user_leaf     : let pte_ref = (pt as *mut u64).add(..)
+```
+
+同文件第 499 行的注释写得很清楚："页表访问全走 phys_win 高端别名
+(PML4[256] 共享)，任意 CR3 下有效"——`ensure_table` 写父表项也是这么做的
+（`*(phys_win(table_phys) ...)`），只有叶子写入漏了。
+
+后果取决于该帧是否还有恒等别名：
+
+* 恒等别名被摘掉（`kstack_mark` 对内核栈帧做 `identity_unmap`）→ 内核态
+  #PF。这条 #PF 发生在用户 syscall 里时按"杀进程"处理，若帧没被改写就会
+  反复重入 → 静默停摆。
+* 恒等别名仍在 → 写入"碰巧"正确。可一旦这块帧同时被当成**活内核栈**
+  （§12.84 的提前回收），这一写就把 PTE 值（`frame | PRESENT`，现场正是
+  `0x8001`）写进栈上的返回地址槽，`ret` 直接跳到 `0x8001`。
+
+修复：六处全部改成 `phys_win(pt)`，与父表项写入、与其它所有页表访问同口径。
+
+验证：崩溃 dump 现在能打出完整现场（`kstack_guard=ok`、栈扫描、`bt`），
+`bootprobe`/`lockstress`/`daccheck`/`forktest` 40 次浸泡 39 通过（唯一失败
+仍是野跳，但已带 dump）。
+
 
 
 
