@@ -914,6 +914,13 @@ pub static LAST_TICK: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
 pub static IN_IDLE: [core::sync::atomic::AtomicU64; crate::gdt::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
 
+/// CPU 霸占取证（0005 §12.84）：每秒采样一次各核当前线程，用于识别
+/// "某核连续在用户态跑同一条线程"（用户态死循环 → 命令回显后静默）。
+static HOG_PID: [core::sync::atomic::AtomicU32; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::gdt::MAX_CPUS];
+static HOG_STREAK: [core::sync::atomic::AtomicU32; crate::gdt::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::gdt::MAX_CPUS];
+
 #[inline]
 fn idle_mark(v: u64) {
     let c = crate::percpu::cpu_id() as usize;
@@ -955,6 +962,44 @@ pub fn tick() {
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
+    // CPU 霸占取证（0005 §12.84）：某核连续 5 秒在**用户态**跑同一条线程，
+    // 多半是用户态死循环（poll 立即返回 0 / read 反复 EAGAIN）——现象正是
+    // "命令已回显、提示符不回、串口静默"，而 dump 里那核 CPL=3。每秒采样
+    // 一次，只报"同一条线程连续 5 次"的情况，避免给正常计算型用例刷屏。
+    // `Sched 41`：a = cpu<<32 | pid<<16 | tid，b = 最后一条 trap 的用户 RIP
+    // （即进入死循环前那次 syscall 的位置），c = tid。
+    if time::ticks() % 100 == 0 {
+        for c in 0..crate::smp::online_cpus() {
+            if c == crate::percpu::cpu_id() {
+                continue;
+            }
+            let (pid, tid) = crate::percpu::current_task_of(c);
+            if pid <= 1 {
+                continue;
+            }
+            let rip = crate::idt::LAST_TRAP_RIP[c as usize].load(Ordering::Relaxed);
+            if rip < crate::vmm::USER_BASE {
+                continue;
+            }
+            let ci = c as usize;
+            let prev = HOG_PID[ci].swap(pid, Ordering::Relaxed);
+            let streak = if prev == pid {
+                HOG_STREAK[ci].fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                HOG_STREAK[ci].store(0, Ordering::Relaxed);
+                0
+            };
+            if streak == 5 {
+                crate::diag::emit(
+                    crate::diag::Domain::Sched,
+                    41,
+                    ((c as u64) << 32) | (packed_tid(pid, tid) & 0xffff_ffff),
+                    rip,
+                    tid as u64,
+                );
+            }
+        }
+    }
     crate::prof::tick(); // 临时:syscall/PF top 榜
     tick_stage_set(2);
     crate::prof::tick_begin(); // 临时:tick 分段计时
