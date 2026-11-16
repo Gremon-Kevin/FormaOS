@@ -4651,6 +4651,29 @@ tick**，它名下所有定时唤醒（`sleep` / `poll` 分片 / `svc_wait` 重�
 handler 写入）并打印进程名，用来定位"命令回显后静默"到底是哪个程序在
 用户态自旋、卡在哪条指令。
 
+### 12.89 调试用的硬件写断点默认开启 → #DB 风暴（2026-11-16）
+
+§12.88 的 `[APIC] heal` 报告里有一条关键信息：卡在 ISR 里的向量是
+**0xF0**，而且 `lastvec=1`（最近一次 trap 是 #DB）——说明 0xF0 已经被
+CPU 接受（ISR 置位）却**从未进入 handler**。查下去是 `arch/dbgwatch.rs`：
+
+它是"抓谁写坏 PID 1 trap 帧"的取证工具，做法是在 PID 1 的**最外层 trap
+帧**上布一个硬件**写**断点（DR0 = `&frame.rip`，DR7 = L0|RW=写|LEN=8）。
+问题有两层：
+
+1. trap 出口有 noreturn 路径（`activate_and_restore` 直接 iret 到别的
+   线程），`leave()` 走不到 → `NEST` 永远非 0、断点**永久布防**；
+2. 那块槽就在 PID 1 内核栈顶的 trap 帧里，**中断入口的压栈也会写它**
+   → 每次中断都触发 #DB；#DB handler 自己压栈又触发 → **IF=0 的 #DB
+   风暴**。pending 的 0xF0/40 永远进不来，ISR 位残留、PPR 被抬高，
+   该核所有定时唤醒停摆 → `/proc/meminfo` EIO、命令回显后静默。
+
+崩溃 dump 里 `DR0=0xffff8000017fffd8`、`DR7=0xd0401` 就是它一直布防的
+证据（0xffff8000017fffd8 = 内核栈顶 - 0x28 = `frame.rip` 槽）。
+
+修复：加 `const ENABLED: bool = false`，`enter`/`leave`/`on_db` 全部短路。
+需要再取证时临时改 true。
+
 
 
 

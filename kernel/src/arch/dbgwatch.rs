@@ -53,9 +53,27 @@ unsafe fn disarm() {
     asm!("mov dr6, {}", in(reg) 0u64, options(nostack));
 }
 
+/// 调试开关：**默认关闭**。
+///
+/// 开启后会在 PID 1 的最外层 trap 帧上布一个硬件**写**断点（DR0/DR7），任何
+/// 写该槽的指令都会触发 #DB。它只是取证工具，不能默认开启（0005 §12.89）：
+///
+/// * trap 出口存在 noreturn 路径（`activate_and_restore` 直接 iret 到别的
+///   线程），`leave()` 走不到 → `NEST` 永远非 0、断点永远布防；
+/// * 那块槽就在 PID 1 内核栈顶的 trap 帧里，**中断入口的压栈也会写它**
+///   → 每次中断都触发 #DB；#DB handler 自己还要压栈 → 再触发 → IF=0 的
+///   #DB 风暴。pending 的中断永远进不来，LAPIC ISR 位残留（实测
+///   `[APIC] heal vec=0xF0`、`lastvec=1`），整机停摆。
+///
+/// 排查"谁写坏 trap 帧"时临时改成 true，用完改回。
+const ENABLED: bool = false;
+
 /// trap 入口：最外层 trap 且是 PID 1 时布防。#DB 自身不布防（否则会丢掉
 /// 被监视的那一帧）。
 pub fn enter(frame: u64, int_no: u64, pid: u32) {
+    if !ENABLED {
+        return;
+    }
     let Some(c) = cpu() else { return };
     let prev = NEST[c].fetch_add(1, Ordering::Relaxed);
     if prev == 0 && int_no != 1 && pid == 1 {
@@ -67,6 +85,9 @@ pub fn enter(frame: u64, int_no: u64, pid: u32) {
 
 /// trap 出口：退到最外层时撤销。
 pub fn leave() {
+    if !ENABLED {
+        return;
+    }
     let Some(c) = cpu() else { return };
     if NEST[c].fetch_sub(1, Ordering::Relaxed) == 1 {
         SLOT[c].store(0, Ordering::Relaxed);
@@ -79,6 +100,9 @@ pub fn leave() {
 /// `writer_pc` 是 #DB 帧里的 RIP —— 数据断点是 trap 语义，指向上一条
 /// （真正执行写入的）指令之后的位置。
 pub fn on_db(writer_pc: u64) -> bool {
+    if !ENABLED {
+        return false;
+    }
     let Some(c) = cpu() else { return false };
     let slot = SLOT[c].load(Ordering::Relaxed);
     if slot == 0 {
