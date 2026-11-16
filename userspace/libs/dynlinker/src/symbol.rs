@@ -356,8 +356,8 @@ fn exported(symbol: &Sym) -> bool {
 /// Global lookup follows the initial link-map order. Strong definitions win;
 /// a weak definition is retained only when no strong definition exists.
 /// 全局扁平查找——仅限 loader 内部魔术符号使用
-/// (`__forma_entry`/`__forma_register_frame_range`/`__register_frame`/
-/// `__deregister_frame`/`__forma_finalize_image`)。用户导入的重定位
+/// (`__entry`/`__register_frame_range`/`__register_frame`/
+/// `__deregister_frame`/`__finalize_image`)。用户导入的重定位
 /// 一律走两级命名查找(lookup_version_in_namespace_scratch),不再提供
 /// 扁平回退(用户约束 2026-10-08)。
 pub(crate) fn lookup(images: &[Image], name: &[u8]) -> Option<u64> {
@@ -657,7 +657,7 @@ fn lookup_object_version(
             return Some(result);
         }
         // Forma's build pipeline may rename a small, explicit ABI export in
-        // the final ELF string table (for example forma_umodti3 -> __umodti3).
+        // the final ELF string table (for example umodti3 -> __umodti3).
         // The loader's GNU hash is intentionally immutable at runtime, so a
         // renamed entry can miss the hash chain even though its dynsym entry
         // is valid.  Keep the normal hash path fast and only scan on misses.

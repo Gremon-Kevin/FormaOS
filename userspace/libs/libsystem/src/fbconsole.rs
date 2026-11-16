@@ -87,6 +87,8 @@ struct Ucr {
     cell_h: usize,
     margin: usize,
     scale: usize,
+    /// 接管时的原始缩放;OSC 50;scale=0 恢复到这里。
+    boot_scale: usize,
     bgr: bool,
     /// 内容网格(权威来源;擦除/滚动/重绘全由它还原)
     cells: Vec<Cell>,
@@ -249,6 +251,7 @@ impl Ucr {
             cell_h,
             margin,
             scale,
+            boot_scale: scale,
             bgr,
             cells,
             col,
@@ -271,6 +274,61 @@ impl Ucr {
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
+    }
+
+    /// 运行时字号缩放(OSC 50;scale=N):网格按比例重排,清屏重绘。
+    /// 字号变大 → 列/行变少,屏幕占用面积基本不变(band 尺寸近似恒定)。
+    fn set_scale(&mut self, requested: usize) -> bool {
+        let new_scale = if requested == 0 { self.boot_scale } else { requested };
+        if new_scale == 0 || new_scale > 4 {
+            return false;
+        }
+        if new_scale == self.scale {
+            return true;
+        }
+        let unit_w = self.cell_w / self.scale;
+        let unit_h = self.cell_h / self.scale;
+        if unit_w == 0 || unit_h == 0 {
+            return false;
+        }
+        let cols = ((self.cols * self.scale) / new_scale).max(20);
+        let rows = ((self.rows * self.scale) / new_scale).max(6);
+        let cell_w = unit_w * new_scale;
+        let cell_h = unit_h * new_scale;
+        let font_px = 16 * new_scale;
+        // 与 takeover_init 同一约束:字形高必须放得进一格。
+        if font_px > 8 * cell_h {
+            return false;
+        }
+        crate::font::set_px(font_px as f32);
+        let band_w = cols * cell_w;
+        let n = band_w * cell_h * rows;
+        let mut band: Vec<u32> = Vec::with_capacity(n);
+        // SAFETY: 渲染路径会在读取前写满 [0, n)(同 takeover_init)。
+        unsafe { band.set_len(n) };
+        let st = self.style;
+        self.cells = alloc::vec![Cell::space(st); cols * rows];
+        self.dirty = alloc::vec![true; rows];
+        self.cols = cols;
+        self.rows = rows;
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.scale = new_scale;
+        self.band_w = band_w;
+        self.band = band;
+        self.row = self.row.min(rows - 1);
+        self.col = self.col.min(cols - 1);
+        self.margin_top = 0;
+        self.margin_bottom = rows - 1;
+        self.flushed_row = self.row;
+        self.alt_active = false;
+        self.main_cells.clear();
+        self.baseline = font::baseline_px(cell_h);
+        self.full_redraw = true;
+        for r in 0..rows {
+            self.dirty[r] = true;
+        }
+        true
     }
 
     /// 字体就绪收尾(console_activate 在 ensure_loaded 成功后调用):
@@ -613,7 +671,23 @@ impl Ucr {
             ParserStep::Raw(b) => self.write_raw(b),
             ParserStep::Csi { cmd, subparam, .. } => self.dispatch_csi(cmd, subparam),
             ParserStep::Osc => {
-                let osc = self.ansi.get_osc();
+                // 先把载荷拷到局部缓冲区:下面可能调用 &mut self 的方法
+                // (字号切换),不能同时持有 self.ansi 的借用。
+                let mut obuf = [0u8; 96];
+                let n = {
+                    let o = self.ansi.get_osc();
+                    let n = o.len().min(obuf.len());
+                    obuf[..n].copy_from_slice(&o[..n]);
+                    n
+                };
+                let osc = &obuf[..n];
+                // FormaOS 扩展:OSC 50;scale=N —— 运行时字号(1..=4)。
+                if let Some(rest) = osc.strip_prefix(b"50;scale=") {
+                    if let Ok(s) = core::str::from_utf8(rest).unwrap_or("").trim().parse::<usize>() {
+                        let _ = self.set_scale(s);
+                    }
+                    return;
+                }
                 // OSC 0/2:标题。去掉 "0;" / "2;" 前缀后保存。
                 let payload = if osc.len() > 1 && (osc[0] == b'0' || osc[0] == b'2') && osc[1] == b';' {
                     &osc[2..]
@@ -701,7 +775,7 @@ impl Ucr {
         if ch < 0x20 || (0x7F..=0x9F).contains(&ch) {
             return;
         }
-        let wide = font::is_wide(ch);
+        let wide = font::char_is_wide(ch);
         if self.col >= self.cols {
             self.col = 0;
             self.row += 1;

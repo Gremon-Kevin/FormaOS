@@ -521,57 +521,58 @@
       {
         "cwd": "userspace/libs/libsystem",
         "env": {
-          "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=forma_memcpy -C link-arg=--export-dynamic-symbol=forma_memmove -C link-arg=--export-dynamic-symbol=forma_memset -C link-arg=--export-dynamic-symbol=forma_udivti3 -C link-arg=--export-dynamic-symbol=forma_umodti3 -C link-arg=--export-dynamic-symbol=forma_floatuntidf -C link-arg=--export-dynamic-symbol=forma_powidf2 -C link-arg=--export-dynamic-symbol=forma_floor_export -C link-arg=--export-dynamic-symbol=forma_ceil_export -C link-arg=--export-dynamic-symbol=forma_trunc_export -C link-arg=--export-dynamic-symbol=forma_round_export -C link-arg=--export-dynamic-symbol=forma_truncf_export -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
+          "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=libsystem_memcpy -C link-arg=--export-dynamic-symbol=libsystem_memmove -C link-arg=--export-dynamic-symbol=libsystem_memset -C link-arg=--export-dynamic-symbol=libsystem_udivti3 -C link-arg=--export-dynamic-symbol=libsystem_umodti3 -C link-arg=--export-dynamic-symbol=libsystem_floatuntidf -C link-arg=--export-dynamic-symbol=libsystem_powidf2 -C link-arg=--export-dynamic-symbol=libsystem_floor -C link-arg=--export-dynamic-symbol=libsystem_ceil -C link-arg=--export-dynamic-symbol=libsystem_trunc -C link-arg=--export-dynamic-symbol=libsystem_round -C link-arg=--export-dynamic-symbol=libsystem_truncf -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
         },
         "post_build": {
           "artifact": "userspace/libs/libsystem/target/x86_64-forma/release/libsystem.so",
+          "symbol_manifest": "userspace/libs/libsystem/libsystem.symbols",
           "export_symbols": [
             {
-              "from": "forma_memcpy",
+              "from": "libsystem_memcpy",
               "to": "memcpy"
             },
             {
-              "from": "forma_memmove",
+              "from": "libsystem_memmove",
               "to": "memmove"
             },
             {
-              "from": "forma_memset",
+              "from": "libsystem_memset",
               "to": "memset"
             },
             {
-              "from": "forma_udivti3",
+              "from": "libsystem_udivti3",
               "to": "__udivti3"
             },
             {
-              "from": "forma_umodti3",
+              "from": "libsystem_umodti3",
               "to": "__umodti3"
             },
             {
-              "from": "forma_floatuntidf",
+              "from": "libsystem_floatuntidf",
               "to": "__floatuntidf"
             },
             {
-              "from": "forma_powidf2",
+              "from": "libsystem_powidf2",
               "to": "__powidf2"
             },
             {
-              "from": "forma_floor_export",
+              "from": "libsystem_floor",
               "to": "floor"
             },
             {
-              "from": "forma_ceil_export",
+              "from": "libsystem_ceil",
               "to": "ceil"
             },
             {
-              "from": "forma_trunc_export",
+              "from": "libsystem_trunc",
               "to": "trunc"
             },
             {
-              "from": "forma_round_export",
+              "from": "libsystem_round",
               "to": "round"
             },
             {
-              "from": "forma_truncf_export",
+              "from": "libsystem_truncf",
               "to": "truncf"
             },
             {

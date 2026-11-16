@@ -9,9 +9,9 @@ core::arch::global_asm!(
         .att_syntax prefix
         .section .text
         .p2align 4
-        .global __forma_x86_64_lazy_plt
-        .type __forma_x86_64_lazy_plt,@function
-__forma_x86_64_lazy_plt:
+        .global __x86_64_lazy_plt
+        .type __x86_64_lazy_plt,@function
+__x86_64_lazy_plt:
         # Preserve the original integer arguments and the variadic AL value.
         pushq %rax
         pushq %rcx
@@ -83,19 +83,19 @@ __forma_x86_64_lazy_plt:
     .Lforma_lazy_failure:
         call __dynlinker_lazy_failure
         ud2
-        .size __forma_x86_64_lazy_plt, .-__forma_x86_64_lazy_plt
+        .size __x86_64_lazy_plt, .-__x86_64_lazy_plt
         .intel_syntax noprefix
     "#
 );
 
 #[cfg(target_arch = "x86_64")]
 extern "C" {
-    fn __forma_x86_64_lazy_plt();
+    fn __x86_64_lazy_plt();
 }
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn lazy_resolver_address() -> u64 {
-    __forma_x86_64_lazy_plt as usize as u64
+    __x86_64_lazy_plt as usize as u64
 }
 
 #[cfg(not(target_arch = "x86_64"))]

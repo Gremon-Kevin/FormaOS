@@ -30,6 +30,21 @@
 | 安全 | DAC、fd 能力位、sandbox、审计、SMEP |
 | 资源限制 | `getrlimit/setrlimit/prlimit64`；`RLIMIT_NOFILE`/`NPROC` 已强制 |
 
+### 2.1 libsystem 导出符号清单
+
+`userspace/libs/libsystem/libsystem.symbols` 是 `libsystem.so` 已定义动态符号的
+唯一权威清单：分 `# POSIX semantics` 与 `# FORMA semantics` 两块，各自按
+ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀。
+
+- 生成/更新：`node tools/libsystem_symbols.js --write`
+- 校验：`node tools/libsystem_symbols.js`（`build.js` 在 `export_symbols`
+  改名之后自动执行；清单与 `.dynsym` 漂移即构建失败）。
+- POSIX 块 = libc 声明层里的名字（外加少量标准 C/POSIX 但未声明的名字）；
+  FormaOS 私有扩展、编译器运行时 ABI（`__udivti3` 等）归 FORMA 块。
+- 编译器 libcall 名（`memcpy`、`floor`、`__udivti3` …）会被 LTO 内部化，
+  因此源码里用 `libsystem_*` 薄包装导出，再由 `post_build.export_symbols`
+  在 `.dynsym` 中就地改名为 ABI 名；crate 内调用仍走原名，不存在双实现。
+
 ## 3. 缺口与优先级
 
 ### P0：POSIX 语义正确性

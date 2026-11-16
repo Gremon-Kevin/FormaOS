@@ -237,6 +237,17 @@ pub(crate) fn expand_vars(src: &[u8], dst: &mut [u8]) -> usize {
                 i += 2;
                 continue;
             }
+            // $$
+            if src[i + 1] == b'$' {
+                let pid = unsafe { libc::getpid() };
+                let mut nb = [0u8; 12];
+                let n = crate::utils::i32_to_dec(pid, &mut nb);
+                let cp = n.min(dst.len().saturating_sub(o));
+                dst[o..o + cp].copy_from_slice(&nb[..cp]);
+                o += cp;
+                i += 2;
+                continue;
+            }
             let braced = src[i + 1] == b'{';
             // 位置参数:$0 $1..$9 $# $@ $*(脚本/函数共用同一份状态)
             let pc = src[i + 1];

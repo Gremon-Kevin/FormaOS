@@ -62,10 +62,27 @@ module.exports = {
     await run('echo mark-123');
     await run('!!:s/123/456/');
 
+    // 6) 信号 trap:$$ 展开 + kill -SIG 自投递,动作在读键检查点执行
+    await run("trap 'echo GOT-USR1' USR1");
+    await run('kill -USR1 $$');
+    await run("trap 'echo GOT-TERM' TERM");
+    await run('kill -TERM $$');
+    await run('echo still-alive');
+    await run('trap - TERM');
+
+    // 7) 运行时字号(OSC 50 由 tty/fbconsole 处理)
+    await run('fontsize 1');
+    await run('fontsize 0');
+    await run('echo font-ok');
+
     const g2 = await vm.vga();
     noCrash(vm);
     vgaHas(g2, 'xyz-def');
     vgaHas(g2, 'mark-456');
+    vgaHas(g2, 'GOT-USR1');
+    vgaHas(g2, 'GOT-TERM');
+    vgaHas(g2, 'still-alive');
+    vgaHas(g2, 'font-ok');
 
     // 6) trap EXIT:注册后退出,串口必须出现 trap 输出(拼接保证不靠回显)
     await run("trap 'echo TRAP-''RAN' EXIT");

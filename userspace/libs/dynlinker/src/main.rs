@@ -646,7 +646,7 @@ pub extern "C" fn main() {
     for image in manager.images_mut() {
         image.set_state(LifecycleState::Relocated);
     }
-    // register_eh_frames 会执行 libsystem 的 __forma_register_frame_range，
+    // register_eh_frames 会执行 libsystem 的 __register_frame_range，
     // 而共享库是 mmap(RW) 加载的（默认 NX），必须先收紧权限到 RX 才能取指。
     // 此前 tighten 在 run_initializers 之后，导致此处取指 #PF(NX) 死循环。
     if lifecycle::tighten_permissions(manager.images()).is_err() {
@@ -665,9 +665,9 @@ pub extern "C" fn main() {
         image.set_state(LifecycleState::Active);
     }
 
-    // 主程序入口：优先解析 libsystem 提供的 __forma_entry（macOS dyld 语义），
+    // 主程序入口：优先解析 libsystem 提供的 __entry（macOS dyld 语义），
     // 回退到内核 AT_ENTRY（静态/无依赖程序）。
-    let entry = symbol::lookup(manager.images(), b"__forma_entry").unwrap_or(entry);
+    let entry = symbol::lookup(manager.images(), b"__entry").unwrap_or(entry);
 
     {
         let guard = MANAGER_STORE.lock();

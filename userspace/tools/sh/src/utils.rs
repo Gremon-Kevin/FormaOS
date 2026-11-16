@@ -338,7 +338,7 @@ pub(crate) fn cp_width(cp: u32) -> usize {
     if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
         return 0;
     }
-    unsafe { libsystem::api::forma_is_wide(cp) as usize }
+    unsafe { libsystem::api::is_wide(cp) as usize }
 }
 
 /// 字节串的终端显示宽度(UTF-8 解码 + 跳过 ANSI SGR/CSI/OSC)。

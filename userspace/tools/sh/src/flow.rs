@@ -87,6 +87,7 @@ fn run_until(lines: &[Vec<u8>], idx: &mut usize, stop: &[&[u8]]) -> (i32, usize)
                 return (status, *idx);
             }
             status = dispatch(&raw, lead, lines, idx);
+            crate::traps::dispatch_pending();
             unsafe {
                 if let Some(rc) = RETURN_CODE {
                     RETURN_CODE = None;
@@ -112,6 +113,7 @@ fn run_until(lines: &[Vec<u8>], idx: &mut usize, stop: &[&[u8]]) -> (i32, usize)
                 return (status, *idx);
             }
             status = dispatch(c, word, lines, idx);
+            crate::traps::dispatch_pending();
             unsafe {
                 if let Some(rc) = RETURN_CODE {
                     RETURN_CODE = None;

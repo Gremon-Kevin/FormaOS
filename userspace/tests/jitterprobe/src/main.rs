@@ -24,13 +24,14 @@ fn now_mono_ns() -> u64 {
 }
 
 extern "C" {
-    fn forma_time_diag(out: *mut u64) -> libc::c_int;
+    #[link_name = "time_diag"]
+    fn time_diag_raw(out: *mut u64) -> libc::c_int;
 }
 
 /// [armed_at, deadline, woke_at, tick_count, tick_at]
 fn time_diag() -> Option<(u64, u64, u64, u64, u64)> {
     let mut raw = [0u64; 5];
-    let r = unsafe { forma_time_diag(raw.as_mut_ptr()) };
+    let r = unsafe { time_diag_raw(raw.as_mut_ptr()) };
     if r != 0 {
         return None;
     }

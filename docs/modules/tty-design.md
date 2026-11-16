@@ -350,3 +350,17 @@ services.conf 追加：
 * 终端流控、作业控制完整语义（v1 最小集，P2 增强）
 
 * 网络 pty（SSH 会话）—— 依赖 pty 池接口，未来 Terminal 应用接入
+
+## 13. 运行时字号（OSC 50）
+
+用户态 console（`libsystem::fbconsole`）支持 FormaOS 扩展序列：
+
+```
+ESC ] 50 ; scale=N BEL
+```
+
+`N=1..4` 时按比例重排字符网格（列/行、cell 尺寸、字体像素同步缩放，
+重排后清屏重绘）；`N=0` 恢复 boot 时的初始缩放。该序列由 tty 输出流
+解析，任何程序都能用；shell 内建 `fontsize 0|1..4` 只是它的便捷入口。
+字号不属于内核职责：内核仍只负责原始字节通道与帧缓冲，网格/字形全部
+在用户态 console 内完成。

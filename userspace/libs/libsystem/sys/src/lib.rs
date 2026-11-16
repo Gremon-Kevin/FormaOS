@@ -16,7 +16,7 @@
 // lld 只把非共享输入里的符号当作入口候选：即使 libsystem.so 导出了
 // global _start，可执行文件仍会报 "cannot find entry symbol _start"。
 // 因此入口 stub 定义在本 rlib（静态链接进每个程序），立即跳转到
-// libsystem.so 的 __forma_std_trampoline（System-V 参数三元组）。
+// libsystem.so 的 __std_trampoline（System-V 参数三元组）。
 //
 // `#[used]` 的 FORCE_START 确保链接器在无人引用的情况下仍拉入 `_start`
 // （入口符号本身不被任何代码引用，默认会被 rlib 裁剪掉）。
@@ -34,7 +34,7 @@ pub unsafe extern "C" fn _start() -> () {
         "add rdx, rax",          // rdx = &envp[0]
         "xor rbp, rbp",
         "and rsp, -16",
-        "call __forma_std_trampoline",
+        "call __std_trampoline",
         "ud2",
     );
 }
@@ -49,8 +49,8 @@ pub mod api {
 
     extern "C" {
         pub fn getenv_raw(name: *const c_char, out: *mut c_char, out_len: size_t) -> ssize_t;
-        /// 终端列宽:1=半角,2=宽字符(唯一权威表在 libsystem::font::is_wide)。
-        pub fn forma_is_wide(cp: u32) -> c_int;
+        /// 终端列宽:1=半角,2=宽字符(唯一权威表在 libsystem::font::char_is_wide)。
+        pub fn is_wide(cp: u32) -> c_int;
         pub fn system_write(enable: c_int) -> c_int;
         pub fn tty_col() -> c_int;
         /// 终端列数(TIOCGWINSZ);取不到返回 0。补全菜单布局用。

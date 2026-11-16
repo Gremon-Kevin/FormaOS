@@ -26,7 +26,7 @@ fn protect_range(start: u64, end: u64, prot: u32) -> LinkResult<()> {
 }
 
 pub(crate) fn register_eh_frames(images: &[Image]) -> LinkResult<()> {
-    let register_range_addr = symbol::lookup(images, b"__forma_register_frame_range");
+    let register_range_addr = symbol::lookup(images, b"__register_frame_range");
     let register_range = register_range_addr
         .map(|address| unsafe { mem::transmute::<u64, FrameRangeFn>(address) });
     let register = match symbol::lookup(images, b"__register_frame") {
@@ -65,7 +65,7 @@ pub(crate) fn deregister_eh_frame(image: &Image, images: &[Image]) -> LinkResult
 }
 
 pub(crate) fn finalize_image_callbacks(image: &Image, images: &[Image]) -> LinkResult<()> {
-    let address = symbol::lookup(images, b"__forma_finalize_image")
+    let address = symbol::lookup(images, b"__finalize_image")
         .ok_or_else(|| LinkError::new(b"image callback safety point unavailable"))?;
     let finalize: ImageFinalizeFn = unsafe { mem::transmute(address) };
     if finalize(image.start as usize, image.end as usize) < 0 {

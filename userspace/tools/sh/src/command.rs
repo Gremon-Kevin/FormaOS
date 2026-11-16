@@ -482,6 +482,7 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
         b"trap" => cmd_trap(&cmd),
         b"local" => cmd_local(&cmd),
         b"set" => cmd_set(&cmd),
+        b"fontsize" => cmd_fontsize(&cmd),
         b"type" => cmd_type(&cmd),
         b"command" => cmd_command(&cmd),
         b"read" => cmd_read(&cmd),
@@ -538,35 +539,60 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
             cmd_fg_bg(cmd.argv.get(1).map(|v| v.as_slice()), is_bg)
         }
         b"kill" => {
-            if cmd.argv.len() < 2 {
-                io::puts(b"usage: kill <pid|%job> [sig]\n");
+            // kill [-SIGNAL] <pid|%job> ... ; 兼容 kill <pid> <signum>
+            let mut argi = 1usize;
+            let mut sig = 15i32;
+            if let Some(a) = cmd.argv.get(argi) {
+                if a.first() == Some(&b'-') && a.len() > 1 {
+                    if let Some(s) = crate::traps::parse_signal(&a[1..]) {
+                        sig = s;
+                        argi += 1;
+                    } else if let Some(n) = utils::dec_to_u32(&a[1..]) {
+                        sig = n as i32;
+                        argi += 1;
+                    }
+                }
+            }
+            if argi >= cmd.argv.len() {
+                io::puts(b"usage: kill [-SIGNAL | -N] <pid|%job>...\n");
                 return 2;
             }
-            let sig = if cmd.argv.len() >= 3 {
-                utils::dec_to_u32(&cmd.argv[2]).unwrap_or(15) as i32
-            } else {
-                15
-            };
-            let target = &cmd.argv[1];
-            if target.first() == Some(&b'%') {
-                let num = utils::dec_to_u32(&target[1..]).unwrap_or(0) as usize;
-                let Some(idx) = jobs::job_by_num(num) else {
-                    io::puts(b"kill: no such job\n");
-                    return 1;
-                };
-                let pgid = jobs::job_pgid(idx) as i32;
-                if unsafe { libc::kill(-pgid, sig) } < 0 {
-                    io::puts(b"kill: failed\n");
-                    return 1;
+            // 旧语法 kill <pid> <signum>
+            let mut end = cmd.argv.len();
+            if argi == 1 && cmd.argv.len() >= 3 {
+                if let Some(n) = utils::dec_to_u32(&cmd.argv[2]) {
+                    sig = n as i32;
+                    end = 2;
                 }
-                return 0;
             }
-            let pid = utils::dec_to_u32(target).unwrap_or(u32::MAX);
-            if unsafe { libc::kill(pid as i32, sig) } < 0 {
-                io::puts(b"kill: failed\n");
-                return 1;
+            let mut rc = 0;
+            for target in cmd.argv[argi..end].iter() {
+                if let Some(n) = utils::dec_to_u32(target) {
+                    // 纯数字:已被当作 pid;若后面还跟数字信号,按旧语法处理
+                    if unsafe { libc::kill(n as i32, sig) } < 0 {
+                        io::puts(b"kill: failed\n");
+                        rc = 1;
+                    }
+                    continue;
+                }
+                if target.first() == Some(&b'%') {
+                    let num = utils::dec_to_u32(&target[1..]).unwrap_or(0) as usize;
+                    let Some(idx) = jobs::job_by_num(num) else {
+                        io::puts(b"kill: no such job\n");
+                        rc = 1;
+                        continue;
+                    };
+                    let pgid = jobs::job_pgid(idx) as i32;
+                    if unsafe { libc::kill(-pgid, sig) } < 0 {
+                        io::puts(b"kill: failed\n");
+                        rc = 1;
+                    }
+                    continue;
+                }
+                io::puts(b"kill: bad pid\n");
+                rc = 2;
             }
-            0
+            rc
         }
         b"run" => {
             // 兼容别名:run prog == prog &
@@ -801,38 +827,78 @@ fn cmd_unalias(cmd: &Cmd) -> i32 {
     rc
 }
 
-/// `trap 'cmd' EXIT` / `trap - EXIT` / `trap`。
-/// 只支持 EXIT:其他信号没有真实动作,明确报错而不是假装成功。
+/// `trap [action] SIGNAL...`:
+///   trap                    列出当前 trap
+///   trap 'cmd' INT TERM     设置多个信号的 trap(EXIT 也可)
+///   trap '' INT             忽略该信号
+///   trap - INT              恢复默认处置
 fn cmd_trap(cmd: &Cmd) -> i32 {
     if cmd.argv.len() < 2 {
         crate::traps::print();
         return 0;
     }
-    let action = &cmd.argv[1];
-    let signal = match cmd.argv.get(2) {
-        Some(s) => s.as_slice(),
-        None => {
-            io::puts(b"trap: usage: trap 'cmd' EXIT | trap - EXIT\n");
-            return 2;
+    // `trap -` / `trap - SIG`:重置。
+    if cmd.argv.len() == 2 && cmd.argv[1] == b"-" {
+        for (sig, _) in crate::traps::SIGNALS {
+            crate::traps::reset_signal(sig);
         }
-    };
-    if signal != b"EXIT" && signal != b"0" {
-        io::puts(b"trap: only EXIT is supported\n");
-        return 2;
-    }
-    if action == b"-" || action.is_empty() {
-        crate::traps::clear();
+        crate::traps::clear_exit();
         return 0;
     }
-    if crate::traps::set(action) {
-        0
-    } else {
-        io::puts(b"trap: action too long\n");
-        1
+    if cmd.argv.len() < 3 {
+        io::puts(b"trap: usage: trap 'cmd' SIG... | trap - SIG...\n");
+        return 2;
     }
+    let action = &cmd.argv[1];
+    let mut rc = 0;
+    for name in cmd.argv.iter().skip(2) {
+        if name.eq_ignore_ascii_case(b"EXIT") || name == b"0" {
+            if action == b"-" || action.is_empty() {
+                crate::traps::clear_exit();
+            } else if !crate::traps::set_exit(action) {
+                io::puts(b"trap: action too long\n");
+                rc = 1;
+            }
+            continue;
+        }
+        let Some(sig) = crate::traps::parse_signal(name) else {
+            io::puts(b"trap: unknown signal: ");
+            io::puts(name);
+            io::puts(b"\n");
+            rc = 2;
+            continue;
+        };
+        if !crate::traps::set_signal(sig, action) {
+            io::puts(b"trap: failed to set signal\n");
+            rc = 1;
+        }
+    }
+    rc
 }
 
 /// `local NAME[=VAL]`:函数内声明局部变量(函数返回时恢复旧值/删除)。
+/// `fontsize [0|1..4]`:通过 OSC 50 切换控制台字号(0 = 恢复启动字号)。
+fn cmd_fontsize(cmd: &Cmd) -> i32 {
+    let Some(arg) = cmd.argv.get(1) else {
+        io::puts(b"usage: fontsize 0|1..4\n");
+        return 2;
+    };
+    let Some(n) = utils::dec_to_u32(arg) else {
+        io::puts(b"usage: fontsize 0|1..4\n");
+        return 2;
+    };
+    if n > 4 {
+        io::puts(b"fontsize: 0..4\n");
+        return 2;
+    }
+    io::puts(b"\x1b]50;scale=");
+    let mut nb = [0u8; 4];
+    let l = utils::u32_to_dec(n, &mut nb);
+    io::puts(&nb[..l]);
+    io::puts(b"\x07");
+    0
+}
+
 fn cmd_local(cmd: &Cmd) -> i32 {
     if cmd.argv.len() < 2 {
         return 0;
@@ -960,7 +1026,7 @@ fn is_builtin_name(n: &[u8]) -> bool {
             | b"chmod" | b"help" | b"history" | b"jobs" | b"fg" | b"bg" | b"kill"
             | b"run" | b"exit" | b"poweroff" | b"reboot" | b"shutdown" | b"alias" | b"unalias" | b"set"
             | b"type" | b"command" | b"read" | b"wait" | b"umask" | b"pushd"
-            | b"popd" | b"dirs" | b"eval" | b"exec" | b"trap" | b"local"
+            | b"popd" | b"dirs" | b"eval" | b"exec" | b"trap" | b"local" | b"fontsize"
     )
 }
 
@@ -1350,5 +1416,5 @@ fn cmd_history() {
 }
 
 fn cmd_help() {
-    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill <pid|%n>    Send signal to process or job (default 15)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' EXIT  Run cmds before exiting (trap - EXIT clears)\n  local NAME=VALUE Declare function-local variable\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
+    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill <pid|%n>    Send signal to process or job (default 15)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
 }

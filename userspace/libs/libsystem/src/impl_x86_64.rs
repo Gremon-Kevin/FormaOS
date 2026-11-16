@@ -16,18 +16,18 @@ use core::iter::Iterator;
 use core::result::Result::{Err, Ok};
 
 core::arch::global_asm!(r#"
-    .global __forma_pthread_start
-__forma_pthread_start:
+    .global __pthread_start
+__pthread_start:
     mov rdi, [rsp]
     and rsp, -16
-    call __forma_pthread_start_inner
+    call __pthread_start_inner
 1:
     pause
     jmp 1b
 "#);
 
 unsafe extern "C" {
-    fn __forma_pthread_start();
+    fn __pthread_start();
 }
 
 // The Unix std PAL expects these process-wide C symbols. Forma keeps the
@@ -39,7 +39,7 @@ pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 // uutils pulls these C math entry points through num-bigint/bigdecimal. Keep
 // the small target-side implementation self-contained instead of linking a
 // host math library.
-fn forma_log2(x: f64) -> f64 {
+fn log2_impl(x: f64) -> f64 {
     if x <= 0.0 { return f64::NAN; }
     let bits = x.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
@@ -50,7 +50,7 @@ fn forma_log2(x: f64) -> f64 {
     exponent as f64 + ln_m / core::f64::consts::LN_2
 }
 
-fn forma_exp2(x: f64) -> f64 {
+fn exp2_impl(x: f64) -> f64 {
     if x.is_nan() { return x; }
     let n = x as i32;
     let frac = x - n as f64;
@@ -61,33 +61,33 @@ fn forma_exp2(x: f64) -> f64 {
     sum * f64::from_bits(((n + 1023) as u64) << 52)
 }
 
-fn forma_exp(x: f64) -> f64 {
+fn exp_impl(x: f64) -> f64 {
     // exp(x) = 2^(x / ln(2)); keep the implementation self-contained so
     // Forma binaries do not acquire a host libm dependency.
-    forma_exp2(x / core::f64::consts::LN_2)
+    exp2_impl(x / core::f64::consts::LN_2)
 }
 
-fn forma_log(x: f64) -> f64 {
-    forma_log2(x) * core::f64::consts::LN_2
+fn log_impl(x: f64) -> f64 {
+    log2_impl(x) * core::f64::consts::LN_2
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn exp(x: c_double) -> c_double { forma_exp(x) }
+pub extern "C" fn exp(x: c_double) -> c_double { exp_impl(x) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn log(x: c_double) -> c_double { forma_log(x) }
+pub extern "C" fn log(x: c_double) -> c_double { log_impl(x) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn log2(x: c_double) -> c_double { forma_log2(x) }
+pub extern "C" fn log2(x: c_double) -> c_double { log2_impl(x) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn log10(x: c_double) -> c_double { forma_log2(x) * core::f64::consts::LOG10_2 }
+pub extern "C" fn log10(x: c_double) -> c_double { log2_impl(x) * core::f64::consts::LOG10_2 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn exp2(x: c_double) -> c_double { forma_exp2(x) }
+pub extern "C" fn exp2(x: c_double) -> c_double { exp2_impl(x) }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pow(x: c_double, y: c_double) -> c_double { forma_exp2(y * forma_log2(x)) }
+pub extern "C" fn pow(x: c_double, y: c_double) -> c_double { exp2_impl(y * log2_impl(x)) }
 
 // ---------------------------------------------------------------------------
 // Raw syscall wrappers
@@ -552,7 +552,7 @@ pub extern "C" fn setgroups(size: size_t, list: *const gid_t) -> c_int {
 // SYS_SIGRETURN;syscall 若异常返回则 ud2 兜底。
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
-pub unsafe extern "C" fn __forma_libc_sigreturn() -> ! {
+pub unsafe extern "C" fn __sigreturn() -> ! {
     core::arch::naked_asm!(
         "mov rax, {nr}",
         "syscall",
@@ -572,7 +572,7 @@ fn ensure_sigrestorer() -> c_int {
         return 0;
     }
     let ret = unsafe {
-        syscall1(SYS_sigrestorer, __forma_libc_sigreturn as *const () as u64)
+        syscall1(SYS_sigrestorer, __sigreturn as *const () as u64)
     } as c_int;
     if ret >= 0 {
         SIGRESTORER_INSTALLED.store(true, Ordering::Release);
@@ -1232,11 +1232,11 @@ pub extern "C" fn umask(mask: mode_t) -> mode_t {
 // mtime:u64, uid:u32, gid:u32, mode:u32].
 // We map this to the full stat struct that std expects.
 
-fn forma_le_u32(buf: &[u8], offset: usize) -> u32 {
+fn le_u32(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
 }
 
-fn forma_le_u64(buf: &[u8], offset: usize) -> u64 {
+fn le_u64(buf: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes([
         buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3],
         buf[offset + 4], buf[offset + 5], buf[offset + 6], buf[offset + 7],
@@ -1270,13 +1270,13 @@ fn path_ino(p: *const c_char) -> u64 {
 }
 
 fn decode_forma_meta(buf: &[u8; 40], out: &mut stat) {
-    let size = forma_le_u64(buf, 0);
-    let is_dir = forma_le_u32(buf, 8);
-    let ctime = forma_le_u64(buf, 12);
-    let mtime = forma_le_u64(buf, 20);
-    let uid = forma_le_u32(buf, 28);
-    let gid = forma_le_u32(buf, 32);
-    let mode = forma_le_u32(buf, 36);
+    let size = le_u64(buf, 0);
+    let is_dir = le_u32(buf, 8);
+    let ctime = le_u64(buf, 12);
+    let mtime = le_u64(buf, 20);
+    let uid = le_u32(buf, 28);
+    let gid = le_u32(buf, 32);
+    let mode = le_u32(buf, 36);
 
     out.st_dev = 0;
     out.st_ino = 0;
@@ -1330,13 +1330,13 @@ pub extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut stat, fla
     if ret < 0 {
         return posix_error((-ret) as c_int);
     }
-    let size = forma_le_u64(&raw, 0);
-    let is_dir = forma_le_u32(&raw, 8);
-    let ctime = forma_le_u64(&raw, 12);
-    let mtime = forma_le_u64(&raw, 20);
-    let uid = forma_le_u32(&raw, 28);
-    let gid = forma_le_u32(&raw, 32);
-    let mode = forma_le_u32(&raw, 36);
+    let size = le_u64(&raw, 0);
+    let is_dir = le_u32(&raw, 8);
+    let ctime = le_u64(&raw, 12);
+    let mtime = le_u64(&raw, 20);
+    let uid = le_u32(&raw, 28);
+    let gid = le_u32(&raw, 32);
+    let mode = le_u32(&raw, 36);
 
     unsafe {
         (*buf).st_dev = 0;
@@ -2182,7 +2182,7 @@ pub unsafe extern "C" fn __errno_location() -> *mut c_int {
 // uutils coreutils(bin/coreutils,不随 build 重建)的 .rela.plt 里有指向
 // 裸名的 JUMP_SLOT 重定位,且 .text 内有 70 处 E8/E9 直达其 PLT 桩。
 // 惰性绑定下首次调用才解析,删名即运行时解析失败 → coreutils 崩溃。
-// 二进制兼容优先于"同义唯一"规则,故保留该 ABI 别名(同 forma_memcpy
+// 二进制兼容优先于"同义唯一"规则,故保留该 ABI 别名(同 memcpy
 // →memcpy 一类预编译契约);声明层(libc crate)不收编裸名,防止新增
 // 一方调用点。
 #[no_mangle]
@@ -2451,7 +2451,7 @@ pub extern "C" fn pthread_cond_destroy(cond: *mut pthread_cond_t) -> c_int {
 // 现契约:
 //   1. worker 先做完所有**会用到工作栈**的收尾(结果写回、TLS 清槽);
 //   2. 终态发布 + 退出合并成一段**无栈裸汇编**
-//      (__forma_pthread_finish):发布终态之后该线程只剩寄存器与
+//      (__pthread_finish):发布终态之后该线程只剩寄存器与
 //      syscall,不再读写记录与工作栈 —— join 方据此才可安全回收;
 //   3. join 方以"自旋让出 + 1ms 有界睡眠"轮询终态(见 pthread_join:
 //      本内核 FUTEX_WAIT 的"比较→入队"非原子,唯一一次唤醒可能丢失,
@@ -2521,7 +2521,7 @@ static PTHREAD_EXIT_SEQ: AtomicI32 = AtomicI32::new(0);
 /// 唯一依据。join 侧不依赖该唤醒(见其轮询说明)。
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
-unsafe extern "C" fn __forma_pthread_finish(_state: *mut c_int, _seq: *mut c_int) -> ! {
+unsafe extern "C" fn __pthread_finish(_state: *mut c_int, _seq: *mut c_int) -> ! {
     core::arch::naked_asm!(
         // eax = DETACHED_FINISHED;若原状态不是 DETACHED 则取 FINISHED。
         "mov eax, 4",
@@ -2554,7 +2554,7 @@ unsafe extern "C" fn __forma_pthread_finish(_state: *mut c_int, _seq: *mut c_int
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __forma_pthread_start_inner(slot: *const PthreadSlot) -> ! {
+extern "C" fn __pthread_start_inner(slot: *const PthreadSlot) -> ! {
     if slot.is_null() {
         // 无记录即无法登记/回收:直接退出线程,不执行用户函数。
         unsafe { syscall1(SYS_thread_exit, 0) };
@@ -2576,7 +2576,7 @@ extern "C" fn __forma_pthread_start_inner(slot: *const PthreadSlot) -> ! {
     slot.result.store(result as usize, Ordering::Release);
     clear_thread_specific();
     unsafe {
-        __forma_pthread_finish(
+        __pthread_finish(
             core::ptr::addr_of!(slot.state) as *mut c_int,
             core::ptr::addr_of!(PTHREAD_EXIT_SEQ) as *mut c_int,
         )
@@ -2787,7 +2787,7 @@ pub extern "C" fn pthread_create(thread: *mut pthread_t, attr: *const c_void,
     unsafe {
         let child_stack = (stack_top - core::mem::size_of::<usize>()) as *mut usize;
         *child_stack = slot_addr;
-        let tid = syscall3(SYS_clone, __forma_pthread_start as usize as u64, child_stack as u64, 0);
+        let tid = syscall3(SYS_clone, __pthread_start as usize as u64, child_stack as u64, 0);
         if tid < 0 {
             let _ = munmap(stack, map_len);
             slot.stack.store(0, Ordering::Release);
@@ -3716,7 +3716,7 @@ pub extern "C" fn mq_getattr(mqdes: mqd_t, attr: *mut mq_attr) -> c_int {
 
 /// 诊断：读回 `[armed_at, deadline, woke_at]`（纳秒），用于定位唤醒延迟。
 #[no_mangle]
-pub extern "C" fn forma_time_diag(out: *mut u64) -> c_int {
+pub extern "C" fn time_diag(out: *mut u64) -> c_int {
     if out.is_null() {
         return posix_error(EINVAL);
     }

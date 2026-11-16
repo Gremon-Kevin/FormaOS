@@ -21,6 +21,7 @@ const fs   = require('fs');
 const crypto = require('crypto');
 const path = require('path');
 const prepareToolchain = require('./tools/build/prepare_toolchain.js');
+const { check: checkLibsystemSymbols } = require('./tools/libsystem_symbols.js');
 
 // 构建 std：用本仓库 fork 的 libc 0.2.189 配合 build-std，nightly 不必需。
 // 不 fork libc 时，build-std 会拉 crates.io 上游 libc（[patch] 未生效）。
@@ -1034,6 +1035,14 @@ function buildDynamicTests(projectFilter) {
             exportElfDynamicSymbols(
                 path.join(ROOT, project.post_build.artifact),
                 project.post_build.export_symbols,
+            );
+        }
+        if (project.post_build?.symbol_manifest) {
+            // 导入/导出改名完成后校验清单：两块各自排序、无重复、
+            // 与 .dynsym 已定义符号集合一致、无 forma_/__forma_ 前缀。
+            checkLibsystemSymbols(
+                path.join(ROOT, project.post_build.artifact),
+                path.join(ROOT, project.post_build.symbol_manifest),
             );
         }
     }

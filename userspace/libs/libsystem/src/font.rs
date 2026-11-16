@@ -636,7 +636,7 @@ pub fn baseline_px(cell_h: usize) -> usize {
 
 /// 东亚宽字符区间(East Asian Width W/F 类)。返回 true 表示终端上占
 /// 两列。终端侧(fbconsole)据此放格——内核不再持有任何宽字符表。
-pub fn is_wide(cp: u32) -> bool {
+pub fn char_is_wide(cp: u32) -> bool {
     #[rustfmt::skip]
     const WIDE_RANGES: [(u32, u32); 24] = [
         (0x1100, 0x115F),   // Hangul Jamo 初声
@@ -679,6 +679,6 @@ pub fn is_wide(cp: u32) -> bool {
 /// 终端列宽查询(唯一权威表)。供 sh 等用户态程序通过动态符号调用,
 /// 避免各处手抄 C1 宽度表。返回 1 或 2。
 #[no_mangle]
-pub extern "C" fn forma_is_wide(cp: u32) -> i32 {
-    if is_wide(cp) { 2 } else { 1 }
+pub extern "C" fn is_wide(cp: u32) -> i32 {
+    if char_is_wide(cp) { 2 } else { 1 }
 }

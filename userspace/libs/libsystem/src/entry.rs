@@ -5,9 +5,9 @@
 // ABI 由 libsystem.so 提供——std 程序经 -lsystem 链接，lld 以 _start 为
 // 默认 entry 自动提取，应用零认知。
 //
-//   _start (System-V x86_64) → __forma_std_trampoline
+//   _start (System-V x86_64) → __std_trampoline
 //     ├─ read_volatile(FORMA_UNWINDER) 保活 unwind ABI 实例
-//     ├─ __forma_std_init_args（std patch 提供，让 std::env::args() work）
+//     ├─ __std_init_args（std patch 提供，让 std::env::args() work）
 //     └─ main()（rustc 生成的 std shim → lang_start → 标准 fn main）
 
 // Keep the complete Itanium _Unwind ABI in every Rust std executable. The
@@ -44,7 +44,7 @@ pub unsafe extern "C" fn _start() -> () {
         "add rdx, rax",
         "xor rbp, rbp",
         "and rsp, -16",
-        "call __forma_std_trampoline",
+        "call __std_trampoline",
         "ud2",
     );
 }
@@ -56,17 +56,17 @@ pub unsafe extern "C" fn _start() -> () {
 /// Naked: compiler emits NO prologue, so [rsp] stays argc for `_start`.
 #[no_mangle]
 #[unsafe(naked)]
-pub unsafe extern "C" fn __forma_entry() -> ! {
+pub unsafe extern "C" fn __entry() -> ! {
     core::arch::naked_asm!("jmp _start");
 }
 
 /// Trampoline called from `_start` with the full System-V argument triple.
 ///
-/// 1. Calls `__forma_std_init_args` (provided by the Rust std patch) so that
+/// 1. Calls `__std_init_args` (provided by the Rust std patch) so that
 ///    `std::env::args()` works correctly.
 /// 2. Calls `main()` (the Rust program's entry point).
 
-// __forma_std_init_args — FormaOS 运行时参数初始化。
+// __std_init_args — FormaOS 运行时参数初始化。
 // 官方 std 的 unix sys 分支在 forma 上读取 /proc/self/cmdline 可能不可用，
 // 由本库（libsystem，对标 macOS libSystem）保存 argc/argv 供 std::env::args()
 // 及未来 forma std sys 实现读取。符号由本库导出，动态加载器可正常解析。
@@ -76,12 +76,12 @@ pub static mut __FORMA_ARGC: usize = 0;
 pub static mut __FORMA_ARGV: *const *const u8 = core::ptr::null();
 
 #[no_mangle]
-pub unsafe extern "C" fn __forma_std_init_args(argc: isize, argv: *const *const u8) {
+pub unsafe extern "C" fn __std_init_args(argc: isize, argv: *const *const u8) {
     __FORMA_ARGC = argc as usize;
     __FORMA_ARGV = argv;
 }
 #[no_mangle]
-pub unsafe extern "C" fn __forma_std_trampoline(
+pub unsafe extern "C" fn __std_trampoline(
     argc: usize,
     argv: *const *const u8,
     envp: *const *const u8,
@@ -97,7 +97,7 @@ pub unsafe extern "C" fn __forma_std_trampoline(
     let _ = envp;
 
     unsafe extern "C" {
-        fn __forma_std_init_args(argc: isize, argv: *const *const u8);
+        fn __std_init_args(argc: isize, argv: *const *const u8);
         // The compiler-generated `main` shim.  With "main-needs-argc-argv"
         // set on the forma target spec it has the System-V signature and
         // feeds argc/argv into std::rt::lang_start → args::init, which is
@@ -105,7 +105,7 @@ pub unsafe extern "C" fn __forma_std_trampoline(
         fn main(argc: isize, argv: *const *const u8) -> isize;
     }
     let code = unsafe {
-        __forma_std_init_args(argc as isize, argv);
+        __std_init_args(argc as isize, argv);
         main(argc as isize, argv)
     };
 

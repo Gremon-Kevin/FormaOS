@@ -126,7 +126,7 @@ const MAP_ANON: u64 = MAP_ANONYMOUS as u64;
 // relocations depend on non-exported compiler-builtins symbols.
 #[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn forma_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     for index in 0..len {
         core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
     }
@@ -134,9 +134,9 @@ pub unsafe extern "C" fn forma_memcpy(dst: *mut u8, src: *const u8, len: usize) 
 }
 #[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn forma_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize).saturating_add(len) {
-        return forma_memcpy(dst, src, len);
+        return memcpy(dst, src, len);
     }
     for index in (0..len).rev() {
         core::ptr::write_volatile(dst.add(index), core::ptr::read_volatile(src.add(index)));
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn forma_memmove(dst: *mut u8, src: *const u8, len: usize)
 }
 #[inline(never)]
 #[no_mangle]
-pub unsafe extern "C" fn forma_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
     for index in 0..len {
         core::ptr::write_volatile(dst.add(index), value as u8);
     }
@@ -731,13 +731,13 @@ unsafe fn dbg(msg: &[u8]) {
 // performs the DWARF parsing and implements the complete `_Unwind_*` ABI.
 #[no_mangle]
 pub unsafe extern "C" fn __register_frame(begin: *const u8) {
-    __forma_register_frame_range(begin, 0, usize::MAX);
+    __register_frame_range(begin, 0, usize::MAX);
 }
 /// FormaOS extension used by dynlinker. It preserves the standard
 /// `__register_frame` ABI while allowing the DWARF finder to reject headers
 /// belonging to another shared object before parsing them.
 #[no_mangle]
-pub unsafe extern "C" fn __forma_register_frame_range(
+pub unsafe extern "C" fn __register_frame_range(
     begin: *const u8,
     text_start: usize,
     text_end: usize,
@@ -834,7 +834,7 @@ pub extern "C" fn __cxa_finalize(dso: *mut u8) {
     }
 }
 #[no_mangle]
-pub extern "C" fn __forma_finalize_image(start: usize, end: usize) -> i32 {
+pub extern "C" fn __finalize_image(start: usize, end: usize) -> i32 {
     loop {
         let entry = ATEXIT_ENTRIES.with_write(|entries| {
             entries
@@ -913,8 +913,7 @@ pub use posix::sendfile;
 // optimized uutils builds. These implementations are self-contained so LTO
 // does not pull in a Linux or host libgcc/libm.
 #[inline(never)]
-#[no_mangle]
-pub extern "C" fn forma_udivti3(n: u128, d: u128) -> u128 {
+pub extern "C" fn udivti3(n: u128, d: u128) -> u128 {
     if d == 0 { return 0; }
     let mut q = 0u128;
     let mut r = 0u128;
@@ -925,8 +924,7 @@ pub extern "C" fn forma_udivti3(n: u128, d: u128) -> u128 {
     q
 }
 #[inline(never)]
-#[no_mangle]
-pub extern "C" fn forma_umodti3(n: u128, d: u128) -> u128 {
+pub extern "C" fn umodti3(n: u128, d: u128) -> u128 {
     if d == 0 { return 0; }
     let mut r = 0u128;
     for bit in (0..128).rev() {
@@ -936,16 +934,14 @@ pub extern "C" fn forma_umodti3(n: u128, d: u128) -> u128 {
     r
 }
 #[inline(never)]
-#[no_mangle]
-pub extern "C" fn forma_floatuntidf(value: u128) -> f64 {
+pub extern "C" fn floatuntidf(value: u128) -> f64 {
     let hi = (value >> 64) as u64;
     let lo = value as u64;
     (hi as f64) * 18446744073709551616.0 + lo as f64
 }
 #[inline(never)]
-#[no_mangle]
-pub extern "C" fn forma_powidf2(mut base: f64, mut exp: i32) -> f64 {
-    if exp < 0 { return 1.0 / forma_powidf2(base, -exp); }
+pub extern "C" fn powidf2(mut base: f64, mut exp: i32) -> f64 {
+    if exp < 0 { return 1.0 / powidf2(base, -exp); }
     let mut result = 1.0;
     while exp != 0 {
         if exp & 1 != 0 { result *= base; }
@@ -955,7 +951,7 @@ pub extern "C" fn forma_powidf2(mut base: f64, mut exp: i32) -> f64 {
     result
 }
 #[inline]
-fn forma_floor(x: f64) -> f64 {
+fn floor_impl(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 { return x; }
     let i = x as i64;
     let y = i as f64;
@@ -963,36 +959,69 @@ fn forma_floor(x: f64) -> f64 {
 }
 #[inline(never)]
 #[no_mangle]
-pub extern "C" fn forma_floor_export(x: f64) -> f64 { forma_floor(x) }
+pub extern "C" fn floor(x: f64) -> f64 { floor_impl(x) }
 #[inline(never)]
 #[no_mangle]
-pub extern "C" fn forma_ceil_export(x: f64) -> f64 { -forma_floor(-x) }
+pub extern "C" fn ceil(x: f64) -> f64 { -floor_impl(-x) }
 #[inline(never)]
 #[no_mangle]
-pub extern "C" fn forma_trunc_export(x: f64) -> f64 {
-    if !x.is_finite() { x } else if x >= 0.0 { forma_floor(x) } else { -forma_floor(-x) }
+pub extern "C" fn trunc(x: f64) -> f64 {
+    if !x.is_finite() { x } else if x >= 0.0 { floor_impl(x) } else { -floor_impl(-x) }
 }
 #[inline(never)]
 #[no_mangle]
-pub extern "C" fn forma_round_export(x: f64) -> f64 {
-    if !x.is_finite() { x } else if x >= 0.0 { forma_floor(x + 0.5) } else { -forma_floor(-x + 0.5) }
+pub extern "C" fn round(x: f64) -> f64 {
+    if !x.is_finite() { x } else if x >= 0.0 { floor_impl(x + 0.5) } else { -floor_impl(-x + 0.5) }
 }
 #[inline(never)]
 #[no_mangle]
-pub extern "C" fn forma_truncf_export(x: f32) -> f32 { forma_trunc_export(x as f64) as f32 }
+pub extern "C" fn truncf(x: f32) -> f32 { trunc(x as f64) as f32 }
 
 // Keep the compiler-runtime ABI visible from the shared object. These entry
 // points are called by separately linked LTO objects, so no local reference
 // exists that would otherwise prevent section garbage collection.
-#[used] static FORMA_KEEP_MEMCPY: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = forma_memcpy;
-#[used] static FORMA_KEEP_MEMMOVE: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = forma_memmove;
-#[used] static FORMA_KEEP_MEMSET: unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 = forma_memset;
-#[used] static FORMA_KEEP_UDIV: extern "C" fn(u128, u128) -> u128 = forma_udivti3;
-#[used] static FORMA_KEEP_UMOD: extern "C" fn(u128, u128) -> u128 = forma_umodti3;
-#[used] static FORMA_KEEP_FLOAT: extern "C" fn(u128) -> f64 = forma_floatuntidf;
-#[used] static FORMA_KEEP_POW: extern "C" fn(f64, i32) -> f64 = forma_powidf2;
-#[used] static FORMA_KEEP_FLOOR: extern "C" fn(f64) -> f64 = forma_floor_export;
-#[used] static FORMA_KEEP_CEIL: extern "C" fn(f64) -> f64 = forma_ceil_export;
-#[used] static FORMA_KEEP_TRUNC: extern "C" fn(f64) -> f64 = forma_trunc_export;
-#[used] static FORMA_KEEP_ROUND: extern "C" fn(f64) -> f64 = forma_round_export;
-#[used] static FORMA_KEEP_TRUNCF: extern "C" fn(f32) -> f32 = forma_truncf_export;
+#[used] static FORMA_KEEP_MEMCPY: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = memcpy;
+#[used] static FORMA_KEEP_MEMMOVE: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = memmove;
+#[used] static FORMA_KEEP_MEMSET: unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 = memset;
+#[used] static FORMA_KEEP_UDIV: extern "C" fn(u128, u128) -> u128 = udivti3;
+#[used] static FORMA_KEEP_UMOD: extern "C" fn(u128, u128) -> u128 = umodti3;
+#[used] static FORMA_KEEP_FLOAT: extern "C" fn(u128) -> f64 = floatuntidf;
+#[used] static FORMA_KEEP_POW: extern "C" fn(f64, i32) -> f64 = powidf2;
+#[used] static FORMA_KEEP_FLOOR: extern "C" fn(f64) -> f64 = floor;
+#[used] static FORMA_KEEP_CEIL: extern "C" fn(f64) -> f64 = ceil;
+#[used] static FORMA_KEEP_TRUNC: extern "C" fn(f64) -> f64 = trunc;
+#[used] static FORMA_KEEP_ROUND: extern "C" fn(f64) -> f64 = round;
+#[used] static FORMA_KEEP_TRUNCF: extern "C" fn(f32) -> f32 = truncf;
+
+// 导出别名(唯一目的:绕过 rustc/LTO 对已知 libcall 名的内部化)。
+// `memcpy`/`floor`/`__udivti3` 这类名字若直接作为 cdylib 导出符号,
+// LTO 会把定义收成 LOCAL/HIDDEN,连 --export-dynamic-symbol 也救不回。
+// 这里用 libsystem_ 前缀(非 libcall 名)定义薄包装,build.js 的
+// post_build.export_symbols 再把 .dynsym 里的名字改成 ABI 名。
+// 别名不进入 C 语义层(crate 内调用仍走原名),因此不存在双实现。
+macro_rules! export_shim {
+    ($shim:ident, $target:ident, ($($arg:ident: $ty:ty),*), $ret:ty, $body:expr) => {
+        #[inline(never)]
+        #[no_mangle]
+        pub unsafe extern "C" fn $shim($($arg: $ty),*) -> $ret { $body }
+    };
+}
+export_shim!(libsystem_memcpy, memcpy,
+    (dst: *mut u8, src: *const u8, len: usize), *mut u8, memcpy(dst, src, len));
+export_shim!(libsystem_memmove, memmove,
+    (dst: *mut u8, src: *const u8, len: usize), *mut u8, memmove(dst, src, len));
+export_shim!(libsystem_memset, memset,
+    (dst: *mut u8, value: i32, len: usize), *mut u8, memset(dst, value, len));
+export_shim!(libsystem_udivti3, udivti3,
+    (n: u128, d: u128), u128, udivti3(n, d));
+export_shim!(libsystem_umodti3, umodti3,
+    (n: u128, d: u128), u128, umodti3(n, d));
+export_shim!(libsystem_floatuntidf, floatuntidf,
+    (value: u128), f64, floatuntidf(value));
+export_shim!(libsystem_powidf2, powidf2,
+    (base: f64, exp: i32), f64, powidf2(base, exp));
+export_shim!(libsystem_floor, floor, (x: f64), f64, floor(x));
+export_shim!(libsystem_ceil, ceil, (x: f64), f64, ceil(x));
+export_shim!(libsystem_trunc, trunc, (x: f64), f64, trunc(x));
+export_shim!(libsystem_round, round, (x: f64), f64, round(x));
+export_shim!(libsystem_truncf, truncf, (x: f32), f32, truncf(x));

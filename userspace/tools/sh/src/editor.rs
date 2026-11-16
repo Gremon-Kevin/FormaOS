@@ -73,6 +73,10 @@ fn read_byte(deadline: Option<u64>) -> Option<u8> {
                 return None;
             }
         }
+        // 信号 trap:用 0xFF 作为"检查点"哨兵,由调用方执行动作。
+        if crate::traps::has_pending() {
+            return Some(0xFF);
+        }
         blink_tick();
         let ts = libc::timespec { tv_sec: 0, tv_nsec: 2_000_000 };
         unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
@@ -363,6 +367,10 @@ fn read_esc() -> Option<EscKey> {
     let deadline = now_ms() + ESC_DEADLINE_MS;
     // 第二个字节:'['(CSI)或 'O'(SS3)，否则为 Alt+普通字节
     let kind = read_byte(Some(deadline))?;
+    if kind == 0xFF {
+        crate::traps::dispatch_pending();
+        return None;
+    }
     if kind != b'[' && kind != b'O' {
         return Some(EscKey::Alt(kind));
     }
@@ -375,6 +383,10 @@ fn read_csi_rest(kind: u8) -> Option<CsiKey> {
     let mut nparams = 0usize;
     loop {
         let b = read_byte(Some(deadline))?;
+        if b == 0xFF {
+            crate::traps::dispatch_pending();
+            return None;
+        }
         if (0x40..=0x7E).contains(&b) {
             // 终止字节
             return match b {
@@ -425,6 +437,10 @@ fn paste_into(ed: &mut LineEditor, prompt: &[u8]) {
         let Some(c) = read_byte(Some(now_ms() + 2000)) else {
             break;
         };
+        if c == 0xFF {
+            crate::traps::dispatch_pending();
+            continue;
+        }
         match state {
             0 => {
                 if c == 0x1b {
@@ -797,6 +813,13 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                     ed.redraw_line(prompt);
                 } else {
                     io::puts(&[c]);
+                }
+            }
+            // 信号 trap 检查点(见 read_byte 的 0xFF 哨兵)。
+            0xFF => {
+                if crate::traps::dispatch_pending() {
+                    io::puts(b"\r\n");
+                    ed.redraw_line(prompt);
                 }
             }
             _ => {}

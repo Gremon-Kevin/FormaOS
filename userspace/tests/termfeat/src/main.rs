@@ -68,8 +68,13 @@ fn main() {
     emit("block elements", "block: ▀▄█■\n".as_bytes(), &mut fails);
     emit("braille", "braille: ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\n".as_bytes(), &mut fails);
 
+    // ---------- ⑥ 运行时字号(OSC 50;scale=N) ----------
+    emit("font scale small", b"\x1b]50;scale=1\x07", &mut fails);
+    emit("font scale large", b"\x1b]50;scale=3\x07", &mut fails);
+    emit("font scale default", b"\x1b]50;scale=0\x07", &mut fails);
+
     // 统一复位：回主屏、默认样式、解除滚动区、默认光标。
-    let _ = lock.write_all(b"\x1b[?1049l\x1b[0m\x1b[r\x1b[0 q");
+    let _ = lock.write_all(b"\x1b[?1049l\x1b[0m\x1b[r\x1b[0 q\x1b]50;scale=0\x07");
     let _ = lock.flush();
 
     if fails == 0 {
