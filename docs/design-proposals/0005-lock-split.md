@@ -4642,8 +4642,16 @@ tick**，它名下所有定时唤醒（`sleep` / `poll` 分片 / `svc_wait` 重�
 * BSP 的 `watchdog_check` 每 tick 检查各核 `LAST_TICK`，超过 500 ms 没进
   tick 就给该核补一发唤醒 IPI（每核 500 ms 限流一次）。
 * IPI 走**向量 0xF0**，优先级高于 40，能穿透卡在 ISR 里的定时器；
-  handler 里先 `sched::ap_timer_heal()`（自愈 ISR + 重臂 one-shot），
-  再 `idle_wakeup_check()`。
+  handler 里先 `sched::ap_timer_heal()`（自愈残留 ISR 位），再
+  `idle_wakeup_check()`。
+
+  注意**不能**在 handler 里无条件重臂 one-shot：IPI 是每次跨核唤醒都发的，
+  无条件改到 10 ms 会把 tickless 空闲节拍从 ~1 s 拉到 100 Hz，整机明显变慢
+  （实测 bootprobe 31 s → 120 s）。只在真的清掉残留 ISR 位时才重臂。
+
+补充（同一天）：`arch/dbgwatch.rs` 的调试写断点默认开启才是"ISR 位残留 +
+`lastvec=1`"的直接来源，见 §12.89。修掉它之后 `[APIC] heal` 从每轮 400+
+条降到 **0**。
 
 这样"某核悄悄停止 tick"变成"IPI 到达 → 定时器重臂 → 唤醒恢复"。
 

@@ -738,14 +738,14 @@ fn dbg_input_liveness(call_n: u64) {
     });
 }
 
-/// 从 IPI 上下文调用：自愈卡住的定时器 ISR 并重臂 one-shot。
+/// 从 IPI 上下文调用：自愈卡住的定时器 ISR。
 ///
-/// 只清 ISR 不重臂 = 该核永久收不到定时器中断（one-shot 语义）。这里复用
-/// `heal_stuck_timer_eoi`（它内部已经 EOI + 重臂 10 ms），另外再显式重臂一次，
-/// 覆盖"ISR 本来就干净、但 one-shot 早已到期且没重臂"的情况。
+/// **不要**在这里无条件重臂 one-shot：IPI 是每次跨核唤醒都发的，无条件把
+/// 定时器改到 10 ms 会把 tickless 的空闲节拍从 ~1 s 拉到 100 Hz，整机明显
+/// 变慢（实测 bootprobe 31 s → 120 s）。`heal_stuck_timer_eoi` 在**真的**
+/// 清掉残留 ISR 位时才重臂，这就够了。
 pub fn ap_timer_heal() {
     heal_stuck_timer_eoi();
-    arm_timer_deadline_ns(crate::time::now_ns().saturating_add(10_000_000));
 }
 
 /// 空闲前自愈：如果 LAPIC 的 ISR 里还有向量（某次中断没 EOI），补一次 EOI。
