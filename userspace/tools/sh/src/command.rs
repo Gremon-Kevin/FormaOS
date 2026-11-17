@@ -987,65 +987,122 @@ fn cmd_fontsize(cmd: &Cmd) -> i32 {
     0
 }
 
-/// `clipboard [clear|set TEXT]`:查看/清空/设置内部剪贴板。
+/// `clipboard [set TEXT|clear|list|get N|history on|off|clear]`
+/// 内部剪贴板的当前值/历史查询;历史默认开启。
 fn cmd_clipboard(cmd: &Cmd) -> i32 {
-    let path = b"/State/clipboard\0";
     let sub = cmd.argv.get(1).map(|v| v.as_slice());
-    if sub == Some(b"clear") {
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr() as *const libc::c_char,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                0o644,
-            )
-        };
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
-        return 0;
-    }
-    if sub == Some(b"set") {
-        let mut text = Vec::new();
-        for (i, a) in cmd.argv.iter().skip(2).enumerate() {
-            if i > 0 {
-                text.push(b' ');
+    let mut buf = vec![0u8; 16384];
+    match sub {
+        None => {
+            let n = unsafe { libsystem::api::clipboard_get(buf.as_mut_ptr(), buf.len()) };
+            if n > 0 {
+                io::puts(&buf[..n as usize]);
+                if buf[n as usize - 1] != b'\n' {
+                    io::puts(b"\n");
+                }
             }
-            text.extend_from_slice(a);
+            0
         }
-        text.push(b'\n');
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr() as *const libc::c_char,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                0o644,
-            )
-        };
-        if fd < 0 {
-            return 1;
+        Some(b"set") => {
+            let mut text = Vec::new();
+            for (i, a) in cmd.argv.iter().skip(2).enumerate() {
+                if i > 0 {
+                    text.push(b' ');
+                }
+                text.extend_from_slice(a);
+            }
+            if unsafe { libsystem::api::clipboard_set(text.as_ptr(), text.len()) } != 0 {
+                io::puts(b"clipboard: write failed\n");
+                return 1;
+            }
+            0
         }
-        unsafe {
-            libc::write(fd, text.as_ptr() as *const libc::c_void, text.len());
-            libc::close(fd);
+        Some(b"clear") => {
+            unsafe { libsystem::api::clipboard_clear() };
+            0
         }
-        return 0;
+        Some(b"get") => {
+            let Some(idx) = cmd.argv.get(2).and_then(|v| utils::dec_to_u32(v)) else {
+                io::puts(b"usage: clipboard get N\n");
+                return 2;
+            };
+            let n = unsafe {
+                libsystem::api::clipboard_history_get(idx as usize, buf.as_mut_ptr(), buf.len())
+            };
+            if n < 0 {
+                io::puts(b"clipboard: no such entry\n");
+                return 1;
+            }
+            if n > 0 {
+                io::puts(&buf[..n as usize]);
+                if buf[n as usize - 1] != b'\n' {
+                    io::puts(b"\n");
+                }
+            }
+            0
+        }
+        Some(b"list") => {
+            let count = unsafe { libsystem::api::clipboard_history_count() };
+            let enabled = unsafe { libsystem::api::clipboard_history_enabled() };
+            io::puts(if enabled != 0 {
+                b"clipboard history: on\n"
+            } else {
+                b"clipboard history: off\n"
+            });
+            for i in 0..count.max(0) as usize {
+                let n = unsafe {
+                    libsystem::api::clipboard_history_get(i, buf.as_mut_ptr(), buf.len())
+                };
+                if n < 0 {
+                    break;
+                }
+                io::puts(b"  ");
+                let mut nb = [0u8; 12];
+                let l = utils::u32_to_dec(i as u32, &mut nb);
+                io::puts(&nb[..l]);
+                io::puts(b": ");
+                let text = &buf[..n as usize];
+                let end = text
+                    .iter()
+                    .position(|&b| b == b'\n' || b == b'\r')
+                    .unwrap_or(text.len())
+                    .min(60);
+                io::puts(&text[..end]);
+                if text.len() > end {
+                    io::puts(b"...");
+                }
+                io::puts(b"\n");
+            }
+            0
+        }
+        Some(b"history") => match cmd.argv.get(2).map(|v| v.as_slice()) {
+            Some(b"on") => {
+                unsafe { libsystem::api::clipboard_history_set(1) };
+                0
+            }
+            Some(b"off") => {
+                unsafe { libsystem::api::clipboard_history_set(0) };
+                0
+            }
+            Some(b"clear") => {
+                unsafe { libsystem::api::clipboard_history_clear() };
+                0
+            }
+            _ => {
+                let on = unsafe { libsystem::api::clipboard_history_enabled() };
+                io::puts(if on != 0 {
+                    b"clipboard history: on\n"
+                } else {
+                    b"clipboard history: off\n"
+                });
+                0
+            }
+        },
+        _ => {
+            io::puts(b"usage: clipboard [set TEXT|clear|list|get N|history on|off|clear]\n");
+            2
+        }
     }
-    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
-    if fd < 0 {
-        io::puts(b"clipboard: empty\n");
-        return 0;
-    }
-    let mut buf = [0u8; 4096];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if n <= 0 {
-        return 0;
-    }
-    let n = n as usize;
-    io::puts(&buf[..n]);
-    if buf[n - 1] != b'\n' {
-        io::puts(b"\n");
-    }
-    0
 }
 
 fn cmd_local(cmd: &Cmd) -> i32 {
@@ -1583,5 +1640,5 @@ fn cmd_history() {
 }
 
 fn cmd_help() {
-    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill [-SIG|-l]   Send signal / list signals (target pid or %job)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  clipboard [clear|set TEXT]  Show/clear/set internal clipboard\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  source FILE      Execute FILE in this shell (also `. FILE`)\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Shift+Up/Down    Scroll console view by one line\n  Shift+PgUp/PgDn  Scroll console view by one page\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
+    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill [-SIG|-l]   Send signal / list signals (target pid or %job)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  clipboard [set TEXT|clear|list|get N|history on|off|clear]  Internal clipboard/history\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  source FILE      Execute FILE in this shell (also `. FILE`)\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Shift+Up/Down    Scroll console view by one line\n  Shift+PgUp/PgDn  Scroll console view by one page\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
 }

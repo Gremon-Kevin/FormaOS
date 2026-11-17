@@ -113,66 +113,19 @@ fn mouse_next() -> Option<(u16, u16, u8, i8)> {
     }
 }
 
-/// 内部剪贴板:/State/clipboard(UTF-8 文本)。
-const CLIP_PATH: &[u8] = b"/State/clipboard\0";
-
-fn clipboard_save(data: &[u8]) {
-    unsafe {
-        let fd = libc::open(
-            CLIP_PATH.as_ptr() as *const libc::c_char,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-            0o644 as libc::c_uint,
-        );
-        if fd < 0 {
-            return;
-        }
-        let mut off = 0usize;
-        while off < data.len() {
-            let n = libc::write(
-                fd,
-                data[off..].as_ptr() as *const libc::c_void,
-                data.len() - off,
-            );
-            if n <= 0 {
-                break;
-            }
-            off += n as usize;
-        }
-        libc::close(fd);
-    }
-}
-
-fn clipboard_load(buf: &mut [u8]) -> usize {
-    unsafe {
-        let fd = libc::open(CLIP_PATH.as_ptr() as *const libc::c_char, libc::O_RDONLY);
-        if fd < 0 {
-            return 0;
-        }
-        let mut n = 0usize;
-        while n < buf.len() {
-            let r = libc::read(fd, buf[n..].as_mut_ptr() as *mut libc::c_void, buf.len() - n);
-            if r <= 0 {
-                break;
-            }
-            n += r as usize;
-        }
-        libc::close(fd);
-        n
-    }
-}
-
+/// 内部剪贴板(存储/历史唯一实现在 libsystem::clipboard)。
 fn copy_selection_to_clipboard() {
     let mut buf = vec![0u8; 16384];
     let n = unsafe { libsystem::api::console_selection_copy(buf.as_mut_ptr(), buf.len()) };
     if n > 0 {
-        clipboard_save(&buf[..n as usize]);
+        unsafe { libsystem::api::clipboard_set(buf.as_ptr(), n as usize) };
     }
 }
 
 fn paste_clipboard(mfd: i32) {
     let mut buf = vec![0u8; 16384];
-    let n = clipboard_load(&mut buf);
-    if n == 0 {
+    let n = unsafe { libsystem::api::clipboard_get(buf.as_mut_ptr(), buf.len()) };
+    if n <= 0 {
         return;
     }
     // bracketed paste:让 shell/编辑器把多行内容当字面粘贴,不立即执行。
@@ -180,7 +133,7 @@ fn paste_clipboard(mfd: i32) {
     let end = b"\x1b[201~";
     unsafe {
         libc::write(mfd, begin.as_ptr() as *const libc::c_void, begin.len());
-        libc::write(mfd, buf.as_ptr() as *const libc::c_void, n);
+        libc::write(mfd, buf.as_ptr() as *const libc::c_void, n as usize);
         libc::write(mfd, end.as_ptr() as *const libc::c_void, end.len());
     }
 }

@@ -78,6 +78,15 @@ pub mod api {
         pub fn console_selection_copy(out: *mut u8, len: usize) -> isize;
         /// 剪切:清空选区格。
         pub fn console_selection_delete() -> isize;
+        /// 内部剪贴板(当前 + 历史)。
+        pub fn clipboard_set(data: *const u8, len: usize) -> c_int;
+        pub fn clipboard_get(out: *mut u8, len: usize) -> ssize_t;
+        pub fn clipboard_clear() -> c_int;
+        pub fn clipboard_history_count() -> c_int;
+        pub fn clipboard_history_get(idx: usize, out: *mut u8, len: usize) -> ssize_t;
+        pub fn clipboard_history_clear() -> c_int;
+        pub fn clipboard_history_enabled() -> c_int;
+        pub fn clipboard_history_set(enable: c_int) -> c_int;
         /// 内核维护 console 直写（SYS_console_write）：fbconsole 渲染器
         /// 未激活（返回 0）且 fd1 镜像失败时的最后兜底。与 `console_write`
         /// （用户态 fbconsole）不同，它只做内核 VGA/串口渲染。

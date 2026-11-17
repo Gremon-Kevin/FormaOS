@@ -132,6 +132,18 @@ module.exports = {
     await sleep(600);
     await run('echo after-paste');
 
+    // 9) 剪贴板历史(默认开启;可关闭)
+    await run('clipboard set HIST-ONE');
+    await run('clipboard set HIST-TWO');
+    await run('echo H0=$(clipboard get 0)');
+    await run('echo H1=$(clipboard get 1)');
+    await run('clipboard history off');
+    await run('clipboard history');
+    await run('clipboard set HIST-OFF');
+    await run('clipboard history on');
+    await run('echo HOFF=$(clipboard get 0)');
+    await run('clipboard list');
+
     const g2 = await vm.vga();
     noCrash(vm);
     vgaHas(g2, 'xyz-def');
@@ -142,6 +154,13 @@ module.exports = {
     vgaHas(g2, 'font-ok');
     vgaHas(g2, 'PASTE-OK');
     vgaHas(g2, 'after-paste');
+    vgaHas(g2, 'HIST-TWO');
+    vgaHas(g2, 'HIST-ONE');
+    vgaHas(g2, 'H0=HIST-TWO');
+    vgaHas(g2, 'H1=HIST-ONE');
+    vgaHas(g2, 'HOFF=HIST-TWO');
+    vgaHas(g2, 'clipboard history: off');
+    vgaHas(g2, 'clipboard history: on');
 
     // 6) trap EXIT:注册后退出,串口必须出现 trap 输出(拼接保证不靠回显)
     await run("trap 'echo TRAP-''RAN' EXIT");

@@ -103,7 +103,7 @@ const FORMA_PREFIXES = [
   'shm_map', 'shm_resize', 'shm_unmap', 'shm_attrs_ex',
   'sig_create', 'sig_post', 'sig_trywait', 'sig_wait_to', 'sig_value',
   'snap_', 'svc_', 'swapout', 'system_', 'time_diag', 'tty_', 'udrv_',
-  'vol_', 'udivti3', 'umodti3', 'floatuntidf', 'powidf2',
+  'vol_', 'udivti3', 'umodti3', 'floatuntidf', 'powidf2', 'clipboard_',
   '__entry', '__std_', '__pthread_', '__sigreturn', '__register_frame_range',
   '__finalize_image', '__x86_64_lazy_plt', '__udivti3', '__umodti3',
   '__floatuntidf', '__powidf2', 'libsystem_',

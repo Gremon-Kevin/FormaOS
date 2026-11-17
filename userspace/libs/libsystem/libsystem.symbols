@@ -459,6 +459,14 @@ cap_query
 cap_restrict
 cap_revoke
 cap_transfer
+clipboard_clear
+clipboard_get
+clipboard_history_clear
+clipboard_history_count
+clipboard_history_enabled
+clipboard_history_get
+clipboard_history_set
+clipboard_set
 console_activate
 console_blink
 console_mouse
