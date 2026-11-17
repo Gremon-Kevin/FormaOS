@@ -35,6 +35,7 @@ pub mod transaction;
 pub mod desc;
 pub mod container;
 pub mod registry;
+pub mod kernel;
 pub mod lifecycle;
 pub mod delta;
 pub mod plan;

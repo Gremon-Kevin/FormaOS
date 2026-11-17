@@ -1544,7 +1544,12 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
         }
     }
 
-    // Sandbox: /dev and /sys are device/control surfaces, not ordinary files.
+    // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新文件/目录。
+    if flags & 0x0040 != 0 && crate::fpm::syscalls::current_instance_pending() {
+        return EPERM;
+    }
+
+    // Sandbox: /dev and /sys are control/device surfaces, not ordinary files.
     if crate::security::sandbox_denied(abi::security::SB_NO_DEV)
         && (path == "/dev"
             || path.starts_with("/dev/")
@@ -1702,6 +1707,10 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
             || path == "/sys"
             || path.starts_with("/sys/"))
     {
+        return EPERM;
+    }
+    // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新文件/目录。
+    if flags & 0x40 != 0 && crate::fpm::syscalls::current_instance_pending() {
         return EPERM;
     }
     let mut vfs_flags = 0u8;
@@ -2274,6 +2283,9 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
+    if crate::fpm::syscalls::current_instance_pending() {
+        return EPERM;
+    }
     match vfs::mkdir(path) {
         Ok(_) => {
             let actual = (mode as u16 & 0o7777) & !crate::security::current().umask;

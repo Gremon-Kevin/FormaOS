@@ -253,33 +253,48 @@ fn load_all_at_mode<const UNTRUSTED: bool>(
     Ok(())
 }
 
+/// 在 untrusted namespace 中解析 DT_NEEDED：
+///   1) 优先使用未信任索引（bundle 私有库）；
+///   2) 系统库（仅 `/System/lib/`）回退到**已验签的 trusted 索引**。
+/// 第 2 步是有意把系统库视为可信边界：bundle 自身仍只能从受控索引加载，
+/// 不允许任意路径。
+fn untrusted_entry(name: &[u8], cache: &mut SearchCache) -> Option<(Vec<u8>, [u8; 32])> {
+    let lookup = |system: &socache::SystemCache, restrict_system: bool| {
+        let entry = if name.first() == Some(&b'/') {
+            let path_name = name.rsplit(|byte| *byte == b'/').next()?;
+            let entry = system.lookup_ref(path_name)?;
+            if entry.path != name {
+                return None;
+            }
+            entry
+        } else {
+            system.lookup_ref(name)?
+        };
+        if restrict_system && !entry.path.starts_with(b"/System/lib/") {
+            return None;
+        }
+        Some((entry.path.clone(), entry.digest))
+    };
+    if let Some(found) = {
+        let system = cache.untrusted_system_cache();
+        system.and_then(|system| lookup(system, false))
+    } {
+        return Some(found);
+    }
+    let system = cache.system_cache();
+    system.and_then(|system| lookup(system, true))
+}
+
 fn already_loaded_untrusted(
     name: &[u8],
     cache: &mut SearchCache,
     images: &[Image],
 ) -> bool {
-    let Some(system) = cache.untrusted_system_cache() else {
+    let Some((path, digest)) = untrusted_entry(name, cache) else {
         return false;
     };
-    let entry = if name.first() == Some(&b'/') {
-        let Some(path_name) = name.rsplit(|byte| *byte == b'/').next() else {
-            return false;
-        };
-        let Some(entry) = system.lookup_ref(path_name) else {
-            return false;
-        };
-        if entry.path != name {
-            return false;
-        }
-        entry
-    } else {
-        let Some(entry) = system.lookup_ref(name) else {
-            return false;
-        };
-        entry
-    };
     images.iter().any(|image| {
-        (entry.digest != [0; 32] && image.digest == entry.digest) || image.name == entry.path
+        (digest != [0; 32] && image.digest == digest) || image.name == path
     })
 }
 
@@ -288,32 +303,23 @@ fn load_name_untrusted(
     name: &[u8],
     cache: &mut SearchCache,
 ) -> Option<Box<Image>> {
-    let (mut path, digest, expected_name) = {
-        let Some(system) = cache.untrusted_system_cache() else {
-            return None;
-        };
-        let entry = if name.first() == Some(&b'/') {
-            let path_name = name.rsplit(|byte| *byte == b'/').next()?;
-            let Some(entry) = system.lookup_ref(path_name) else {
-                return None;
-            };
-            if entry.path != name {
-                return None;
-            }
-            entry
-        } else {
-            let Some(entry) = system.lookup_ref(name) else {
-                return None;
-            };
-            entry
-        };
-        (entry.path.clone(), entry.digest, entry.path.clone())
-    };
+    if let Some((mut path, digest)) = untrusted_entry(name, cache) {
+        path.push(0);
+        if let Ok(image) = image::load_verified_untrusted(&path, digest) {
+            return Some(image).filter(|image| {
+                name.first() != Some(&b'/') || image.name == name
+            });
+        }
+    }
+    // 系统库可信目录回退：仅允许 basename 落在 /System/lib/ 下。
+    // bundle 自身仍受内核路径校验与 namespace 限制。
+    if name.first() == Some(&b'/') || name.contains(&b'/') {
+        return None;
+    }
+    let mut path = b"/System/lib/".to_vec();
+    path.extend_from_slice(name);
     path.push(0);
-    let loaded = image::load_verified_untrusted(&path, digest);
-    loaded.ok().filter(|image| {
-        name.first() != Some(&b'/') || image.name == name || image.name == expected_name
-    })
+    image::load(&path).ok()
 }
 
 fn already_loaded(images: &[Image], name: &[u8]) -> bool {
@@ -377,6 +383,37 @@ fn load_name(owner: &Image, name: &[u8], cache: &mut SearchCache) -> Option<Box<
                 cache.store(&owner.name, name, &image.name);
                 return Some(image);
             }
+        }
+    }
+    // 系统库优先走已验签的系统索引（与 closure 相同的 digest 校验）；
+    // 缺失时才回退到逐库 open。这样 bundle 的 trusted 启动不依赖
+    // image::load 的共享页/缓存路径。
+    let mut system_entry = {
+        let system = cache.system_cache();
+        system.and_then(|system| {
+            let entry = system.lookup_ref(name)?;
+            if !entry.path.starts_with(b"/System/lib/") {
+                return None;
+            }
+            Some((entry.path.clone(), entry.digest))
+        })
+    };
+    if system_entry.is_none() {
+        let system = cache.untrusted_system_cache();
+        system_entry = system.and_then(|system| {
+            let entry = system.lookup_ref(name)?;
+            if !entry.path.starts_with(b"/System/lib/") {
+                return None;
+            }
+            Some((entry.path.clone(), entry.digest))
+        });
+    }
+    if let Some((path, digest)) = system_entry {
+        let mut terminated = path;
+        terminated.push(0);
+        if let Ok(image) = image::load_verified_untrusted(&terminated, digest) {
+            cache.store(&owner.name, name, &image.name);
+            return Some(image);
         }
     }
     let mut path = Vec::new();

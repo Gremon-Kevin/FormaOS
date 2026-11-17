@@ -25,6 +25,32 @@ const TRUSTED_CACHE_PUBLIC_KEY = process.env.FORMAOS_CACHE_PUBLIC_KEY
     || '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
 // 私钥本地保存(gitignored);存在即自动用于签名 generation/closure。
 const CACHE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-cache-key.pem');
+// fpm package dev key：构建期生成并注入 role=package 的信任条目，并用于
+// 签名测试包（/Config/fpm/pkgcache/hello.fap）。私钥 gitignored。
+const PACKAGE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-package-key.pem');
+const PACKAGE_KEY_ID = 'forma-package-dev';
+let PACKAGE_KEY_CACHE = null;
+
+function packageKey() {
+    if (PACKAGE_KEY_CACHE) return PACKAGE_KEY_CACHE;
+    let privateKey;
+    if (fs.existsSync(PACKAGE_PRIVATE_KEY_FILE)) {
+        privateKey = crypto.createPrivateKey(fs.readFileSync(PACKAGE_PRIVATE_KEY_FILE));
+    } else {
+        privateKey = crypto.generateKeyPairSync('ed25519').privateKey;
+        fs.writeFileSync(
+            PACKAGE_PRIVATE_KEY_FILE,
+            privateKey.export({ format: 'pem', type: 'pkcs8' }),
+        );
+        console.log('redoxfs-image: generated fpm package dev key (.formaos-package-key.pem)');
+    }
+    const publicDer = crypto.createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
+    PACKAGE_KEY_CACHE = {
+        privateKey,
+        publicKeyHex: publicDer.subarray(-32).toString('hex'),
+    };
+    return PACKAGE_KEY_CACHE;
+}
 
 function fail(message) { throw new Error(`redoxfs-image: ${message}`); }
 function run(command, args, cwd = ROOT) {
@@ -358,7 +384,20 @@ function buildRoot(root, cli) {
                 console.warn(`redoxfs-image: skipping missing ${name}`);
                 continue;
             }
-            const destination = path.posix.join(section.target_dir, name);
+            // tools 按来源拆分目录：uutils→coreutils，shadow→shadow，其余→tools。
+            let targetDir = section.target_dir;
+            if (sectionName === 'tools') {
+                const buildTarget = (typeof entry === 'object' && entry.build_target)
+                    || section.build_target;
+                targetDir = name === 'devlist'
+                    ? '/Apps/system/devmgr'
+                    : buildTarget === 'uutils'
+                        ? '/Apps/system/coreutils'
+                        : buildTarget === 'shadow'
+                            ? '/Apps/system/shadow'
+                            : '/Apps/system/tools';
+            }
+            const destination = path.posix.join(targetDir, name);
             // Keep every uutils command as a regular file in the image. The
             // multicall binary dispatches from argv[0], so no filesystem alias
             // or host-side symlink support is required.
@@ -381,6 +420,36 @@ function buildRoot(root, cli) {
 // 使开机 fpm list 即反映真实系统。对齐 fpm-core：Entry 字段同 registry.rs，
 // manifest_hash = canonical(key 排序紧凑 JSON) 的 sha256（同 archive.rs）。
 const FPM_PREINSTALL_VERSION = '0.1.0';
+// diskutils 改为独立 system bundle（com.forma.diskutils），不再逐个种子。
+const DISKUTILS_NAMES = new Set(
+    (CONFIG.programs?.list || [])
+        .filter(entry => (entry.build_target || CONFIG.programs.build_target) === 'diskutils')
+        .map(entryName),
+);
+
+// 全镜像的 system bundle 签名 manifest 收集器：最终写成单文件索引
+// /Config/manifests/system.jsonl（每行一个 manifest）。每个 manifest 仍
+// 独立签名、独立 epoch/撤销；索引只是传输容器。
+const SYSTEM_MANIFEST_LINES = [];
+
+/// 写 payload 内的 manifest.json（完整性校验材料），并把同一份 manifest
+/// 追加到索引收集器。
+function stageSystemManifest(payloadDir, manifest) {
+    const text = JSON.stringify(manifest, null, 2) + '\n';
+    if (payloadDir) {
+        fs.mkdirSync(payloadDir, { recursive: true });
+        fs.writeFileSync(path.join(payloadDir, 'manifest.json'), text);
+    }
+    SYSTEM_MANIFEST_LINES.push(JSON.stringify(manifest));
+}
+
+function flushSystemManifests(root) {
+    const dir = path.join(root, 'Config', 'manifests');
+    fs.mkdirSync(dir, { recursive: true });
+    const body = SYSTEM_MANIFEST_LINES.join('\n') + '\n';
+    fs.writeFileSync(path.join(dir, 'system.jsonl'), body);
+    console.log(`redoxfs-image: fpm system manifest index -> Config/manifests/system.jsonl (${SYSTEM_MANIFEST_LINES.length} bundle(s))`);
+}
 
 function canonicalize(value) {
     if (Array.isArray(value)) return value.map(canonicalize);
@@ -401,13 +470,28 @@ function writeFpmSeed(root) {
         names = fs.readdirSync(binDir, { withFileTypes: true })
             .filter(e => e.isFile()).map(e => e.name).sort();
     } catch { return; }
-    if (!names.length) return;
+    const cfgDir = path.join(root, 'Config', 'fpm');
+    fs.mkdirSync(cfgDir, { recursive: true });
 
-    const registry = { next_id: 1, entries: [], active: {} };
-    const kernelSeeds = [];
+    let written = 0;
     for (const name of names) {
+        // init 不是 bundle；diskutils/sudo/su/devmgr/netstack 由独立 bundle 覆盖。
+        if (name === 'init'
+            || DISKUTILS_NAMES.has(name)
+            || name === 'sudo'
+            || name === 'su'
+            || name === 'devmgr'
+            || name === 'netstack') {
+            continue;
+        }
         const id = `com.forma.${name}`;
         const realPath = `/System/bin/${name}`;
+        let hash;
+        try {
+            hash = sha256Hex(fs.readFileSync(path.join(binDir, name)));
+        } catch {
+            continue;
+        }
         const manifest = {
             id,
             name,
@@ -417,54 +501,206 @@ function writeFpmSeed(root) {
             arch: 'x86_64',
             min_kernel_abi: 1,
             permission_schema: 1,
-            entry: realPath,
-            files: [],
-            checksums: {},
-            permissions: ['fs:read:/'],
+            commands: { [name]: { entry: realPath } },
+            files: [realPath],
+            checksums: { [realPath]: `sha256-${hash}` },
+            permissions: ['fs:read:/', 'fs:write:/'],
             source: { type: 'preinstalled', url: '' },
         };
-        const mhash = sha256Hex(JSON.stringify(canonicalize(manifest)));
-        const appDir = `/Apps/system/${name}`;
-        fs.mkdirSync(path.join(root, 'Apps', 'system', name), { recursive: true });
-        fs.writeFileSync(path.join(root, 'Apps', 'system', name, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-
-        const assignedId = registry.next_id;
-        registry.entries.push({
-            id: assignedId,
-            bundle_type: 'app',
-            name,
-            bundle_id: id,
-            version: FPM_PREINSTALL_VERSION,
-            path: appDir,
-            flags: 1 | 8, // ENABLED | SYSTEM
-            dep_count: 0,
-            process_refcount: 0,
-            resolved_runtimes: [],
-            source_type: 'preinstalled',
-            manifest_hash: mhash,
-            system: true,
-        });
-        registry.active[id] = assignedId;
-        kernelSeeds.push({
-            id: assignedId,
-            type: 0, // TYPE_APP
-            name,
-            bundle_id: id,
-            version: FPM_PREINSTALL_VERSION,
-            path: appDir,
-            flags: 1 | 8, // ENABLED | SYSTEM
-            source_type: 0, // SOURCE_PREINSTALLED
-            min_kernel_abi: 1,
-            manifest_hash: hexToBytes(mhash),
-        });
-        registry.next_id += 1;
+        bundleSign(manifest, [{ path: realPath, hash }]);
+        stageSystemManifest(path.join(root, 'Apps', 'system', name), manifest);
+        written += 1;
     }
-    const cfgDir = path.join(root, 'Config', 'fpm');
-    fs.mkdirSync(cfgDir, { recursive: true });
-    fs.writeFileSync(path.join(cfgDir, 'registry.db'), JSON.stringify(registry, null, 2) + '\n');
-    console.log(`redoxfs-image: fpm preinstalled seed (${names.length} bundles) -> Config/fpm/registry.db`);
-    fs.writeFileSync(path.join(cfgDir, 'registry.kernel'), buildFpmrFrame(kernelSeeds, registry.next_id));
-    console.log(`redoxfs-image: fpm kernel FPMR seed (${kernelSeeds.length} bundles) -> Config/fpm/registry.kernel`);
+    // registry 由 init 在启动时从 system.jsonl 幂等安装；这里只放空帧。
+    fs.writeFileSync(path.join(cfgDir, 'registry.db'), buildFpmrFrame([], 1));
+    console.log(`redoxfs-image: fpm /System/bin bundles staged (${written})`);
+}
+
+// ===== system bundle：testutils / diskutils / coreutils =====
+// 构建期生成签名 manifest（写入 /Config/manifests/system.jsonl 与 payload 内
+// manifest.json），由 init 在启动时调用 sys_bundle_install_system_index 幂等登记。
+function bundleSign(manifest, entries) {
+    const manifestHash = sha256Hex(JSON.stringify(canonicalize(manifest)));
+    const parts = [Buffer.from(manifestHash, 'utf8')];
+    const sorted = [...entries].sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+    for (const entry of sorted) {
+        parts.push(Buffer.from(entry.path, 'utf8'));
+        parts.push(Buffer.from([0]));
+        parts.push(Buffer.from(entry.hash, 'hex'));
+    }
+    const signature = crypto.sign(
+        null,
+        Buffer.concat(parts),
+        packageKey().privateKey,
+    ).toString('hex');
+    manifest.integrity = { manifest_hash: manifestHash, files: manifest.files.slice() };
+    manifest.signature = { key_id: PACKAGE_KEY_ID, epoch: 1, sig: signature };
+}
+
+function writeSystemBundle(root, { id, name, installRoot, entries }) {
+    if (entries.length === 0) return;
+    const files = entries.map(entry => entry.path).sort();
+    const checksums = {};
+    const commands = {};
+    for (const entry of entries) {
+        checksums[entry.path] = `sha256-${entry.hash}`;
+        commands[entry.commandName] = { entry: entry.commandEntry };
+    }
+    const manifest = {
+        id,
+        name,
+        type: 'app',
+        system: true,
+        version: FPM_PREINSTALL_VERSION,
+        arch: 'x86_64',
+        min_kernel_abi: 1,
+        permission_schema: 1,
+        install_root: installRoot,
+        commands,
+        files,
+        checksums,
+        permissions: ['fs:read:/', 'fs:write:/'],
+        source: { type: 'preinstalled', url: '' },
+    };
+    bundleSign(manifest, entries);
+    stageSystemManifest(path.join(root, 'Apps', 'system', installRoot), manifest);
+    console.log(`redoxfs-image: fpm system bundle ${id} -> ${entries.length} file(s)`);
+}
+
+function directoryBundleEntries(root, relativeDir, commandBase) {
+    const absolute = path.join(root, ...relativeDir.split('/').filter(Boolean));
+    if (!fs.existsSync(absolute)) return [];
+    return fs.readdirSync(absolute, { withFileTypes: true })
+        .filter(entry => entry.isFile())
+        .map(entry => entry.name)
+        .sort()
+        .map(name => ({
+            path: name,
+            hash: sha256Hex(fs.readFileSync(path.join(absolute, name))),
+            commandName: name,
+            commandEntry: `${commandBase}/${name}`,
+        }));
+}
+
+function writeSystemBundles(root) {
+    // coreutils：/Apps/system/coreutils 下的全部工具。
+    writeSystemBundle(root, {
+        id: 'com.forma.coreutils',
+        name: 'coreutils',
+        installRoot: 'coreutils',
+        entries: directoryBundleEntries(root, 'Apps/system/coreutils', '/Apps/system/coreutils'),
+    });
+    // shadow-utils：crates.io 项目名 shadow，独立包。
+    writeSystemBundle(root, {
+        id: 'com.forma.shadow',
+        name: 'shadow',
+        installRoot: 'shadow',
+        entries: directoryBundleEntries(root, 'Apps/system/shadow', '/Apps/system/shadow'),
+    });
+    // devmgr 与其组件 devlist 属于同一个包。
+    {
+        const devmgrHost = path.join(root, 'System', 'bin', 'devmgr');
+        const devlistHost = path.join(root, 'Apps', 'system', 'devmgr', 'devlist');
+        const entries = [];
+        if (fs.existsSync(devmgrHost)) {
+            entries.push({
+                path: '/System/bin/devmgr',
+                hash: sha256Hex(fs.readFileSync(devmgrHost)),
+                commandName: 'devmgr',
+                commandEntry: '/System/bin/devmgr',
+            });
+        }
+        if (fs.existsSync(devlistHost)) {
+            entries.push({
+                path: 'devlist',
+                hash: sha256Hex(fs.readFileSync(devlistHost)),
+                commandName: 'devlist',
+                commandEntry: '/Apps/system/devmgr/devlist',
+            });
+        }
+        writeSystemBundle(root, {
+            id: 'com.forma.devmgr',
+            name: 'devmgr',
+            installRoot: 'devmgr',
+            entries,
+        });
+    }
+    // 网络工具/服务统一 netutils 包。
+    {
+        const netstackHost = path.join(root, 'System', 'bin', 'netstack');
+        if (fs.existsSync(netstackHost)) {
+            writeSystemBundle(root, {
+                id: 'com.forma.netutils',
+                name: 'netutils',
+                installRoot: 'netutils',
+                entries: [{
+                    path: '/System/bin/netstack',
+                    hash: sha256Hex(fs.readFileSync(netstackHost)),
+                    commandName: 'netstack',
+                    commandEntry: '/System/bin/netstack',
+                }],
+            });
+        }
+    }
+    // ps / edit 各自成包（二进制仍在 /Apps/system/tools，绝对登记）。
+    for (const name of ['ps', 'edit']) {
+        const host = path.join(root, 'Apps', 'system', 'tools', name);
+        if (!fs.existsSync(host)) continue;
+        writeSystemBundle(root, {
+            id: `com.forma.${name}`,
+            name,
+            installRoot: name,
+            entries: [{
+                path: `/Apps/system/tools/${name}`,
+                hash: sha256Hex(fs.readFileSync(host)),
+                commandName: name,
+                commandEntry: `/Apps/system/tools/${name}`,
+            }],
+        });
+    }
+    // testutils：仅测试镜像存在。
+    writeSystemBundle(root, {
+        id: 'com.forma.testutils',
+        name: 'testutils',
+        installRoot: 'tests',
+        entries: directoryBundleEntries(root, 'Apps/system/tests', '/Apps/system/tests'),
+    });
+    // diskutils：二进制仍在 /System/bin，bundle 以绝对 command 登记。
+    const diskutils = [...DISKUTILS_NAMES].sort()
+        .map(name => {
+            const host = path.join(root, 'System', 'bin', name);
+            if (!fs.existsSync(host)) return null;
+            return {
+                path: `/System/bin/${name}`,
+                hash: sha256Hex(fs.readFileSync(host)),
+                commandName: name,
+                commandEntry: `/System/bin/${name}`,
+            };
+        })
+        .filter(Boolean);
+    writeSystemBundle(root, {
+        id: 'com.forma.diskutils',
+        name: 'diskutils',
+        installRoot: 'diskutils',
+        entries: diskutils,
+    });
+    // sudo / su：sudo-rs 提供的两个独立命令，按 crates.io 名称各自成包。
+    for (const name of ['sudo', 'su']) {
+        const host = path.join(root, 'System', 'bin', name);
+        if (!fs.existsSync(host)) continue;
+        writeSystemBundle(root, {
+            id: `com.forma.${name}`,
+            name,
+            installRoot: name,
+            entries: [{
+                path: `/System/bin/${name}`,
+                hash: sha256Hex(fs.readFileSync(host)),
+                commandName: name,
+                commandEntry: `/System/bin/${name}`,
+            }],
+        });
+    }
 }
 
 // ===== FPMR 二进制帧编码（严格对齐 kernel/src/fpm/codec.rs）=====
@@ -502,13 +738,19 @@ function encodeFpmrEntry(e) {
     w.lenBytes(Buffer.from(e.path, 'utf8'));
     w.u32(e.flags);
     w.u32(0); // dep_count
+    w.u32(0); // process_refcount
     w.u8(e.source_type);
     w.u16(e.min_kernel_abi);
-    // policy：capabilities u64 + 空 raw_rules。
+    // policy：capabilities u64 + 空 raw_rules + default_deny。
     w.u64(0);
     w.u32(0);
+    w.u8(0);
     w.raw(e.manifest_hash); // 32 字节 manifest_hash
-    w.u32(0); // files count
+    w.u32(e.files ? e.files.length : 0); // files count
+    for (const [path, hash] of e.files || []) {
+        w.lenBytes(Buffer.from(path, 'utf8'));
+        w.raw(hash);
+    }
     w.u32(0); // resolved runtime ids count
     w.u32(0); // commands count
     return w.buffer();
@@ -520,11 +762,20 @@ function buildFpmrFrame(entries, nextId) {
     payload.u32(entries.length); // count
     payload.u32(entries.length); // entry_count
     for (const e of entries) payload.raw(encodeFpmrEntry(e));
+    // active 映射（仅 app）：bundle_id → 实例 id。
+    const active = entries.filter(e => e.type === 0);
+    payload.u32(active.length);
+    for (const e of active) {
+        payload.lenBytes(Buffer.from(e.bundle_id, 'utf8'));
+        payload.u32(e.id);
+    }
+    // key epoch 水位（种子为空）。
+    payload.u32(0);
     const payloadBuf = payload.buffer();
 
     const head = new Le();
     head.raw(Buffer.from('FPMR', 'ascii'));
-    head.u16(1); // schema
+    head.u16(2); // schema v2
     head.u64(0); // sequence
     head.u32(payloadBuf.length);
     const headBuf = head.buffer();
@@ -540,25 +791,44 @@ function buildFpmrFrame(entries, nextId) {
 function writeFpmTrust(root) {
     const trustDir = path.join(root, 'Config', 'fpm', 'trust');
     fs.mkdirSync(trustDir, { recursive: true });
-    const store = {
-        root: null,
-        keys: [
-            {
-                key_id: 'forma-runtime',
-                public_key: TRUSTED_CACHE_PUBLIC_KEY,
-                epoch: 1,
-                role: 'runtime',
-            },
-        ],
-        revoked: [],
-    };
+    const keys = [
+        {
+            key_id: 'forma-runtime',
+            public_key: TRUSTED_CACHE_PUBLIC_KEY,
+            epoch: 1,
+            role: 'runtime',
+        },
+    ];
+    const pkg = packageKey();
+    keys.push({
+        key_id: PACKAGE_KEY_ID,
+        public_key: pkg.publicKeyHex,
+        epoch: 1,
+        role: 'package',
+    });
+    const store = { root: null, keys, revoked: [] };
     fs.writeFileSync(path.join(trustDir, 'trust.json'), JSON.stringify(store, null, 2) + '\n');
-    console.log('redoxfs-image: fpm trust seed (runtime key) -> Config/fpm/trust/trust.json');
+    // 初始撤销快照（离线设备不知道远程最新撤销；由 fpm refresh 更新）。
+    const revocations = {
+        repository_id: 'local',
+        generation: 0,
+        expires_at: '9999-12-31T23:59:59Z',
+        keys: [],
+        packages: [],
+    };
+    fs.writeFileSync(
+        path.join(trustDir, '..', 'revocation.snapshot'),
+        JSON.stringify(revocations, null, 2) + '\n',
+    );
+    console.log(
+        'redoxfs-image: fpm trust seed (runtime + package keys + revocation.snapshot) -> Config/fpm/trust/trust.json',
+    );
 }
 
-// ===== 离线本地源（/Packages）=====
-// 构建期生成一个合法 .fap（ustar tar）与 sources.conf，使设备内可离线
-// `fpm install org.forma.hello` 跑通本地源解析→verify→stage→commit 闭环。
+// ===== 离线本地源（/Config/fpm/pkgcache）=====
+// 构建期生成一个合法且已签名的 .fap（ustar tar）与 sources.conf，使设备内可
+// 离线 `fpm install org.forma.hello` 跑通本地源解析→内核验签→stage→commit。
+// 正式 rootfs 不创建 /Packages。
 function ustarHeader(name, size, mode) {
     const h = Buffer.alloc(512);
     h.write(name.slice(0, 100), 0, 100, 'utf8');
@@ -611,26 +881,105 @@ function writeLocalSource(root) {
         permissions: ['fs:read:/'],
         source: { type: 'local', url: '' },
     };
+    // 签名载荷：manifest_hash(hex 文本) || path || 0 || sha256(file bytes)。
+    const manifestHash = sha256Hex(JSON.stringify(canonicalize(manifest)));
+    const signaturePayload = Buffer.concat([
+        Buffer.from(manifestHash, 'utf8'),
+        Buffer.from('bin/hello', 'utf8'),
+        Buffer.from([0]),
+        Buffer.from(sha256Hex(payload), 'hex'),
+    ]);
+    const signingKey = packageKey();
+    const signature = crypto.sign(null, signaturePayload, signingKey.privateKey).toString('hex');
+    // fpm-core 的 integrity.manifest_hash 使用裸 hex（archive::manifest_hash）。
+    manifest.integrity = { manifest_hash: manifestHash, files: ['bin/hello'] };
+    manifest.signature = { key_id: PACKAGE_KEY_ID, epoch: 1, sig: signature };
+
     const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
     const fap = buildUstar([
         { name: 'manifest.json', data: manifestBytes, mode: 0o644 },
         { name: 'bin/hello', data: payload, mode: 0o755 },
     ]);
-    const pkgDir = path.join(root, 'Packages');
+    const pkgDir = path.join(root, 'Config', 'fpm', 'pkgcache');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'hello.fap'), fap);
+
+    // 未签名包：仅用于验证内核 prepare 拒绝未签名安装（不进入正常源索引选择）。
+    const unsigned = JSON.parse(JSON.stringify(manifest));
+    delete unsigned.integrity;
+    delete unsigned.signature;
+    unsigned.id = 'org.forma.unsigned';
+    unsigned.name = 'Forma Unsigned';
+    fs.writeFileSync(
+        path.join(pkgDir, 'unsigned.fap'),
+        buildUstar([
+            { name: 'manifest.json', data: Buffer.from(JSON.stringify(unsigned, null, 2) + '\n'), mode: 0o644 },
+            { name: 'bin/hello', data: payload, mode: 0o755 },
+        ]),
+    );
 
     const conf =
         '[source "local-packages"]\n' +
         'type = local\n' +
-        'path = /Packages\n' +
+        'path = /Config/fpm/pkgcache\n' +
         'priority = 100\n' +
         'channel = stable\n' +
         'arch = x86_64\n' +
         'enabled = true\n\n';
     fs.mkdirSync(path.join(root, 'Config', 'fpm'), { recursive: true });
     fs.writeFileSync(path.join(root, 'Config', 'fpm', 'sources.conf'), conf);
-    console.log('redoxfs-image: fpm local source -> Packages/hello.fap + Config/fpm/sources.conf');
+    console.log(
+        'redoxfs-image: fpm local source -> Config/fpm/pkgcache/hello.fap + sources.conf',
+    );
+}
+
+// 测试用常驻 bundle：payload 复用 fpm-ki4（`w` 模式常驻，供 PendingUninstall 用例）。
+function writeTestBundle(root) {
+    const payloadSrc = [
+        path.join(root, 'Apps', 'system', 'tests', 'fpm-ki4'),
+        path.join(root, 'System', 'bin', 'fpm-ki4'),
+    ].find((candidate) => fs.existsSync(candidate));
+    if (!payloadSrc) return;
+    const payload = fs.readFileSync(payloadSrc);
+    const manifest = {
+        id: 'a.k',
+        name: 'K',
+        type: 'app',
+        system: false,
+        version: '1.0.0',
+        arch: 'x86_64',
+        min_kernel_abi: 1,
+        permission_schema: 1,
+        entry: 'bin/k',
+        files: ['bin/k'],
+        checksums: { 'bin/k': 'sha256-' + sha256Hex(payload) },
+        permissions: ['fs:read:/'],
+        source: { type: 'local', url: '' },
+    };
+    const manifestHash = sha256Hex(JSON.stringify(canonicalize(manifest)));
+    const signaturePayload = Buffer.concat([
+        Buffer.from(manifestHash, 'utf8'),
+        Buffer.from('bin/k', 'utf8'),
+        Buffer.from([0]),
+        Buffer.from(sha256Hex(payload), 'hex'),
+    ]);
+    const signingKey = packageKey();
+    manifest.integrity = { manifest_hash: manifestHash, files: ['bin/k'] };
+    manifest.signature = {
+        key_id: PACKAGE_KEY_ID,
+        epoch: 1,
+        sig: crypto.sign(null, signaturePayload, signingKey.privateKey).toString('hex'),
+    };
+    const pkgDir = path.join(root, 'Config', 'fpm', 'pkgcache');
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+        path.join(pkgDir, 'ki4.fap'),
+        buildUstar([
+            { name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2) + '\n'), mode: 0o644 },
+            { name: 'bin/k', data: payload, mode: 0o755 },
+        ]),
+    );
+    console.log('redoxfs-image: fpm pending-uninstall test package -> Config/fpm/pkgcache/ki4.fap');
 }
 
 // FormaOS 权限清单:Windows 宿主文件系统无法表达执行位与属主,镜像
@@ -657,6 +1006,8 @@ function writePermfixManifest(root) {
     walkFiles('/System/drivers/user', 0o755);
     walkFiles('/System/drivers/kernel', 0o644);
     walkFiles('/Apps/system/coreutils', 0o755, setuid);
+    walkFiles('/Apps/system/shadow', 0o755, setuid);
+    walkFiles('/Apps/system/tools', 0o755, setuid);
     walkFiles('/Apps/system/tests', 0o755);
     walkFiles('/System/lib', 0o644);
     walkFiles('/Config/system', 0o644);
@@ -709,7 +1060,10 @@ function main() {
     buildRoot(root, cli);
     writeFpmSeed(root);
     writeFpmTrust(root);
+    writeSystemBundles(root);
+    flushSystemManifests(root);
     writeLocalSource(root);
+    writeTestBundle(root);
     writeSystemCache(root);
     // 必须在 run(ar, ...) 之前设置:redoxfs-ar 启动时读取该环境变量。
     process.env.FORMA_PERMFIX_MANIFEST = writePermfixManifest(root);

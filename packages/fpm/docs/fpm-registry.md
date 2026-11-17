@@ -20,6 +20,7 @@ pub struct BundleEntry {
     pub flags: u32,                 // 启用/禁用、autostart、PendingUninstall 等
     pub resolved_runtime_ids: Vec<u32>, // receipt：本实例实际绑定的 runtime 实例 ID
     pub dep_count: u32,              // 依赖此 runtime 实例的 bundle 数（u32 上限 ~4.2 亿）
+    pub process_refcount: u32,       // 当前绑定此实例的进程数（fork/exec/exit 维护）
     pub source_type: u8,            // 0=preinstalled, 1=local, 2=remote
     pub min_kernel_abi: u16,        // 需要的内核 ABI 版本
     pub integrity: BundleIntegrity, // 安装时冻结的完整性 receipt（manifest_hash + files 哈希表）
@@ -90,22 +91,27 @@ static BUNDLE_REGISTRY: Lazy<RwLock<BundleRegistry>> = Lazy::new(|| RwLock::new(
 
 | 调用 | 功能 | 锁 |
 |------|------|-----|
-| `sys_bundle_install_prepare(path)` | 读取暂存 manifest，**在内核态执行 Ed25519 package 签名验证**（查询 `/Config/fpm/trust/` 中的信任根、校验 key epoch、查询 `/Config/fpm/revocation.snapshot` 撤销快照），再验证字段/完整性/依赖，分配实例 ID，并把每项 runtime 约束解析为精确实例 ID；不写可见注册表、不改变引用计数 | 写锁 |
-| `sys_bundle_install_commit(token, final_path)` | 校验 payload 已原子移动到 final_path 且与 prepare 结果一致，写入注册表并持久化；**在同一写锁临界区**递增所绑定 runtime 实例的 `dep_count` | 写锁 |
-| `sys_bundle_install_system(manifest_path)` | 仅供 init 与已验证系统升级事务调用；走与 prepare/commit 相同的完整性、权限和持久化校验，但从 `/Config/manifests/` 与 `/Apps/system/<install_root>/` 构造 `system: true` app entry | 写锁 |
+| `sys_bundle_install_prepare(path)` | 读取暂存 manifest，**在内核态执行 Ed25519 package 签名验证**（查询 `/Config/fpm/trust/` 中的信任根、校验 key epoch、查询撤销快照），再验证字段/文件树/依赖，把每项 runtime 约束解析为精确实例 ID；不写可见注册表、不改变引用计数、**不分配实例 ID** | 写锁 |
+| `sys_bundle_install_commit(token, final_path)` | 校验 payload 已原子移动到 final_path 且与 prepare 结果一致，**在同一写锁临界区分配实例 ID**、写 active 映射并递增所绑定 runtime 实例的 `dep_count`，随后持久化 | 写锁 |
+| `sys_bundle_install_system(manifest_path)` | 仅供 init 与已验证系统升级事务调用；走与 prepare/commit 相同的完整性、权限和持久化校验，但从 `/Config/manifests/` 下的单个 manifest 与 `/Apps/system/<install_root>/` 构造 `system: true` app entry | 写锁 |
+| `sys_bundle_install_system_index(index_path)` | init 启动专用：读取 `/Config/manifests/system.jsonl`，逐行验签并执行与 `install_system` 相同的校验/幂等登记，返回登记条数 | 写锁 |
 | `sys_bundle_uninstall(id)` | 从注册表删除。runtime 检查 `dep_count==0`；app 在**同一写锁临界区内**对其依赖的每个 runtime 做 `dep_count -= 1`，并收集返回值为 0 的 runtime 列表返回给调用方（供用户态提示孤儿清理）。`SYSTEM` 标志位条目拒绝卸载。不删文件 | 写锁 |
 | `sys_runtime_incr_ref(runtime_id)` | 对指定 runtime **实例**引用计数 +1，返回最新值。内核内部 helper，仅在 `sys_bundle_install_commit` 写锁内调用，不作为公开 syscall 暴露 | 写锁 |
 | `sys_runtime_decr_ref(runtime_id)` | 对指定 runtime 引用计数 -1，返回最新值。**内核内部 helper**，仅在 `sys_bundle_uninstall` 写锁内调用，避免用户态两次 syscall 之间的 TOCTOU 窗口 | 写锁 |
 | `sys_bundle_query(selector)` | 按实例 ID、`bundle_id@version`、active 名称或 command alias 查询；alias 返回所属 bundle 与精确 command entry | 读锁 |
 | `sys_bundle_list(buf, size)` | 列出所有已注册 bundle | 读锁 |
 | `sys_bundle_verify(id)` | 检查 manifest/入口/依赖是否存在，验证文件 checksum | 读锁 |
+| `sys_bundle_set_flags(id, mask, value)` | 修改 ENABLED/AUTOSTART 等标志位；仅 root | 写锁 |
+| `sys_bundle_set_active(id)` | 显式切换 app 的 active 实例（rollback）；仅 root | 写锁 |
+| `sys_bundle_set_runtime_binding(id, ids[])` | 重绑 app 的 runtime 实例并在同一临界区维护 `dep_count`/ORPHANED；仅 root | 写锁 |
+| `sys_bundle_system_lease(op, pid, update_id)` | 仅 PID 1 授予/撤销系统升级租约（`install_system` 授权） | 内存 |
 
 ### 签名验证位置：内核态原语
 
 Ed25519 package 签名验证**在内核态** `sys_bundle_install_prepare` 的写锁临界区内执行，**不在用户态 `libfpm_core` 中**。这是有意的信任边界决策：
 
 - 用户态 `fpm` 进程（即使被攻陷）**无法跳过签名验证**——prepare 是注册表写入的必经入口，绕过 prepare 即绕过 commit。
-- 内核读取 `/Config/fpm/trust/` 中的信任根公钥、`/Config/fpm/revocation.snapshot` 撤销快照，并在同一临界区完成：规范化 manifest 哈希、文件树哈希、签名 key epoch 单调性、撤销列表查询、Ed25519 签名验证。任一失败立即拒绝并返回错误码，不分配实例 ID。
+- 内核读取 `/Config/fpm/trust/` 中的信任根公钥、`/Config/fpm/revocation.snapshot` 撤销快照，并在同一临界区完成：规范化 manifest 哈希、文件树哈希、签名 key epoch 单调性、撤销列表查询、Ed25519 签名验证。任一失败立即拒绝并返回错误码，不分配实例 ID。信任快照在 boot 阶段预热（`trust::prime`），并按其 `mtime/size` 自动重载；失败路径统一走 `diag::Domain::Security` 域码，不输出密钥材料。
 - **信任根树派生两把签名 key**（详见 [fpm-security.md](fpm-security.md) "dynlinker 系统库验证与信任根合并"）：**package signing key**（签发 `.fap`/`.frp`，由本处 `sys_bundle_install_prepare` 验签）与 **runtime signing key**（签发 `dynlinker.generation`/`dynlinker.closure`，由 dynlinker 启动时验签）。两把 key 均派生自同一 root、受同一撤销列表与 epoch 单调性约束，但 key ID 与 epoch 独立，可分别轮换。内核 prepare 只消费 package signing key；runtime signing key 的消费方是用户态 dynlinker，不经过内核 prepare。
 - 内核只负责"验签"这一**原语**；签名 key epoch 推进、撤销列表刷新、信任根轮换等**策略层**仍由用户态受控接口（`fpm add-source`、`fpm trust` 等）管理，但策略层的最终执行结果（写入 `trust/` 与 `revocation.snapshot`）必须落盘后内核才能在下次 prepare 中读取到新状态。
 - 之所以不用独立 `fpm-trustd` 守护进程（方案 B）：trustd 仍在用户态运行，与 `fpm` 同 uid 同故障域；攻击者攻陷该 uid 即可伪造 trustd 的验签回答，内核无法验证回答真伪。内核态验签消除了这一窗口。Ed25519 已稳定成熟，内核实现体积约 10KB，与 Linux `crypto_ed25519`、Redox 等同源；算法升级风险极低，且签名 key epoch 与撤销策略层仍可独立更新。

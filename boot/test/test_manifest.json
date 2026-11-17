@@ -35,6 +35,12 @@
     "fpm": [
       "fpm"
     ],
+    "fpm_pending": [
+      "fpm"
+    ],
+    "fpm_selftest": [
+      "fpm"
+    ],
     "editor": [
       "edit",
       "ls",

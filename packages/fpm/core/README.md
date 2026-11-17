@@ -27,10 +27,11 @@
 - `trust`：撤销/信任原语 + 本地 `/Config/fpm/trust/trust.json`（`TrustStore`：add/revoke/rotate）。
 - `source`：`sources.conf` 解析与序列化；`transaction`：安装 journal。
 
-设备端没有内核 bundle syscall，因此 `registry`/`lifecycle` 是**等价实现**：目录布局与真机一致
-（`/Apps/user`、`/Runtimes`、`/Config/fpm/registry.db`、`/Apps/.staged`），真机落地时换成
-内核 `sys_bundle_*`，用户态接口不变。签名校验在设备端仍执行（`--key/--key-id`）；不提供 key 时
-为开发者模式的本地未签名安装。
+设备端注册表由内核独占（`/Config/fpm/registry.db`，FPMR 帧）。`registry` 仍是宿主测试
+使用的本地 JSON 实现；`kernel` 模块在 `target_os = "forma"` 下通过 `sys_bundle_*`
+（924-932）完成 prepare/commit/query/list/verify/uninstall/set_flags，`lifecycle` 按
+`cfg(target_os = "forma")` 分支切换。签名验证在设备端由内核 prepare 执行，用户态不再持有
+package 验签信任；宿主 `cargo test` 仍用本地 `--key` 路径。
 
 **FormaOS 适配注意**：目录创建一律走 `crate::ensure_dir`（逐级 `create_dir`），不使用
 `std::fs::create_dir_all`——后者在 FormaOS 上对多级嵌套路径返回 ENOENT。原因与最小复现见

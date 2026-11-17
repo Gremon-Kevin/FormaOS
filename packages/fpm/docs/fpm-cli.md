@@ -167,7 +167,7 @@ init（PID 1）是唯一裸机程序，在注册表加载前启动。启动后�
    - `Committed` 事务仅清理已完成的 journal；不得在未判定状态前递归删除暂存目录
    - 恢复完成后才加载注册表，确保不会删除已注册但尚待清理的 payload
 1. 加载 `registry.db` → 恢复注册表到内存
-2. 扫描 `/Config/manifests/` 目录，注册所有 system bundle
+2. 读取 `/Config/manifests/system.jsonl`，批量注册所有 system bundle
    - 遍历目录中的 manifest.json 文件
    - 检查 `type == "app" && system == true` 标志位（`system: true` 是 app 上的标志位，不是独立类型；遗留的 `type: "system"` 已废弃）
    - 验证 entry 文件存在
@@ -201,7 +201,7 @@ sysmgr 的完整架构、服务类型、状态机、崩溃恢复与 init 职责�
 ```conf
 [source "local-packages"]
 type = local
-path = /Packages
+path = /Config/fpm/pkgcache
 priority = 10
 enabled = true
 

@@ -12,7 +12,11 @@ impl Default for Revocations {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RevokedKey { pub key_id: String, pub revoked_epoch: u64 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RevokedPackage { pub sha256: String }
+pub struct RevokedPackage {
+    #[serde(default)] pub sha256: String,
+    #[serde(default)] pub tree_hash: String,
+    #[serde(default)] pub manifest_hash: String,
+}
 #[derive(Debug, Clone)]
 pub struct TrustedKey { pub key_id: String, pub public_key: [u8; 32], pub epoch: u64 }
 #[derive(Debug, Deserialize)]
@@ -119,5 +123,33 @@ mod store_tests {
         assert_eq!(loaded.revoked[0].revoked_epoch, 3);
         assert!(loaded.key("forma-release").is_some());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enforces_epoch_floor_and_revocations() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signing = SigningKey::from_bytes(&[9; 32]);
+        let key = TrustedKey {
+            key_id: "forma-release".into(),
+            public_key: signing.verifying_key().to_bytes(),
+            epoch: 2,
+        };
+        let payload = b"manifest payload";
+        let signature = signing.sign(payload).to_bytes();
+
+        let mut revocations = Revocations::default();
+        assert!(verify_signed_payload(&key, payload, &signature, 2, &revocations, "forma-release", None));
+        // 低于 key epoch：拒绝。
+        assert!(!verify_signed_payload(&key, payload, &signature, 1, &revocations, "forma-release", None));
+
+        // key 撤销（revoked_epoch=2）：epoch<=2 的签名拒绝。
+        revocations.keys.push(RevokedKey { key_id: "forma-release".into(), revoked_epoch: 2 });
+        assert!(!verify_signed_payload(&key, payload, &signature, 2, &revocations, "forma-release", None));
+
+        // 包撤销：命中 sha256 即拒绝，即便 key 未被撤销。
+        let mut package_revoked = Revocations::default();
+        package_revoked.packages.push(RevokedPackage { sha256: "ab".repeat(32), tree_hash: String::new(), manifest_hash: String::new() });
+        assert!(!verify_signed_payload(&key, payload, &signature, 2, &package_revoked, "forma-release", Some(&"ab".repeat(32))));
+        assert!(verify_signed_payload(&key, payload, &signature, 2, &package_revoked, "forma-release", Some(&"cd".repeat(32))));
     }
 }

@@ -63,7 +63,53 @@ fn app(key: &SigningKey, version: &str, content: &[u8]) -> io::Result<Vec<u8>> {
 fn dep_app(key: &SigningKey, version: &str, runtime_id: &str, range: &str) -> io::Result<Vec<u8>> { build_package(key, "org.forma.gui", "Gui", version, false, "bin/gui", b"gui\n", &[(runtime_id, range)]) }
 fn runtime_pkg(key: &SigningKey, version: &str) -> io::Result<Vec<u8>> { build_package(key, "org.forma.runtime", "Runtime", version, true, "bin/runtime", b"rt\n", &[]) }
 
-/// 在 `root` 下跑完整自检。
+/// 设备端自检：只触碰内核 registry 与 pkgcache，不依赖宿主本地后端。
+#[cfg(target_os = "forma")]
+fn run_device() -> SelfCheck {
+    let mut check = SelfCheck { passed: Vec::new(), failed: Vec::new() };
+    let entries = match crate::kernel::list() {
+        Ok(entries) => entries,
+        Err(error) => { check.failed.push(format!("registry/list: {error}")); return check; }
+    };
+    check.ok("registry/list", if entries.is_empty() { Err(invalid("empty registry")) } else { Ok(()) });
+    for entry in &entries {
+        check.ok(&format!("registry/verify/{}", entry.bundle_id), crate::kernel::verify(entry.id).and_then(|(valid, reason)| {
+            if valid { Ok(()) } else { Err(invalid(reason)) }
+        }));
+    }
+
+    // install_system 对非 init/无租约进程必须拒绝。
+    check.ok(
+        "security/install_system-denied",
+        match crate::kernel::install_system(Path::new("/Config/manifests/__selftest_probe__.json")) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(invalid("install_system unexpectedly authorized")),
+        },
+    );
+
+    // 若 pkgcache 提供了 hello 且当前未安装，完整跑一遍 install/verify/remove。
+    let already = entries.iter().any(|entry| entry.bundle_id == "org.forma.hello");
+    if !already {
+        let options = lifecycle::InstallOptions::default();
+        let installed = lifecycle::install_by_name(Path::new("/"), "org.forma.hello", &options, false);
+        check.ok("pkgcache/install-hello", installed.map(|_| ()));
+        check.ok("pkgcache/verify-hello", lifecycle::verify_installed_status(Path::new("/"), "org.forma.hello").and_then(|(valid, reason, _)| {
+            if valid { Ok(()) } else { Err(invalid(reason)) }
+        }));
+        check.ok("pkgcache/remove-hello", lifecycle::remove(Path::new("/"), "org.forma.hello", true).map(|_| ()));
+    }
+    check
+}
+
+/// 统一入口：设备端走内核 registry，自检不依赖宿主本地后端。
+#[cfg(target_os = "forma")]
+pub fn run(_root: &Path) -> SelfCheck {
+    run_device()
+}
+
+/// 在 `root` 下跑完整自检（宿主）。
+#[cfg(not(target_os = "forma"))]
 pub fn run(root: &Path) -> SelfCheck {
     let key = signing_key();
     let opts = options(&key);
@@ -319,7 +365,11 @@ pub fn run(root: &Path) -> SelfCheck {
     // 18. 撤销快照管理
     check.ok("trust/revocation-snapshot", (|| {
         let mut revocations = crate::trust::load_revocations(root)?;
-        revocations.packages.push(crate::trust::RevokedPackage { sha256: "ab".repeat(32) });
+        revocations.packages.push(crate::trust::RevokedPackage {
+            sha256: "ab".repeat(32),
+            tree_hash: String::new(),
+            manifest_hash: String::new(),
+        });
         revocations.generation += 1;
         crate::trust::save_revocations(root, &revocations)?;
         let loaded = crate::trust::load_revocations(root)?;

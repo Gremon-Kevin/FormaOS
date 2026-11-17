@@ -182,7 +182,7 @@
 
 `system: true` app 使用 `commands`（多命令映射）时，`entry` 与 `commands` 互斥；`commands.<name>.permissions` 为可选的更窄权限，省略时继承 bundle 整体 `permissions`。`install_root` 指定 `/Apps/system/` 下受校验目录名。
 
-`system: true` 应用 bundle 的每个 `commands.<name>.entry` 为绝对路径，`system: true` 标记整个 bundle 不可移除，manifest 放在 `/Config/manifests/`。`install_root` 是 `/Apps/system/` 下的受校验目录名（仅 ASCII 字母、数字、`.`、`_`、`-`，无路径分隔符），因此 uutils 可合法安装到 `/Apps/system/coreutils/`；省略时等于 `name`。单入口 `system: true` app（如 `sh`）仍可使用 `entry`，但 `commands` 与 `entry` 互斥。
+`system: true` 应用 bundle 的每个 `commands.<name>.entry` 为绝对路径，`system: true` 标记整个 bundle 不可移除，manifest 放在 `/Config/manifests/system.jsonl`（每行一个独立签名的 manifest）。`install_root` 是 `/Apps/system/` 下的受校验目录名（仅 ASCII 字母、数字、`.`、`_`、`-`，无路径分隔符），因此 uutils 可合法安装到 `/Apps/system/coreutils/`；省略时等于 `name`。单入口 `system: true` app（如 `sh`）仍可使用 `entry`，但 `commands` 与 `entry` 互斥。
 
 ### 系统升级描述文件（`system-update.desc`）
 
@@ -300,7 +300,7 @@ delta 采用规范化 tar 容器：根部 `delta.json` 定义按 UTF-8 字典序
 | `signature` | object | 生产安装必填 | Ed25519 签名，覆盖规范化 manifest_hash 与按路径排序的文件哈希表；含 `key_id`、`epoch`、`sig` 字段；不计入 `manifest_hash` |
 | `source` | object | 否 | 来源信息 `{"type": "local"|"remote"|"preinstalled", "url": ""}` |
 
-**完整性封装规则**：`manifest.json` 不得在自己的 `checksums` 中出现。安装器对移除 `integrity` 与 `signature` 字段后的规范化 JSON（UTF-8、键按字典序排列、无额外空白）计算 `manifest_hash`；`integrity.manifest_hash` 保存该值。`checksums` 的键集合必须与 `files` 完全相等：常规文件哈希其字节，声明的符号链接哈希其规范 target 字符串。安装目录中除 `manifest.json` 外不得存在未列入 `files` 的常规文件、符号链接或目录。生产安装必须同时验证该哈希、所有文件哈希和 Ed25519 签名；签名覆盖规范化 manifest 哈希和按路径排序的文件哈希表。
+**完整性封装规则**：`manifest.json` 不得在自己的 `checksums` 中出现。安装器对移除 `integrity` 与 `signature` 字段后的规范化 JSON（UTF-8、键按字典序排列、无额外空白）计算 `manifest_hash`；`integrity.manifest_hash` 保存该值。`checksums` 的键集合必须与 `files` 完全相等：常规文件哈希其字节，声明的符号链接哈希其规范 target 字符串。安装目录中除 `manifest.json` 外不得存在未列入 `files` 的常规文件、符号链接或目录。生产安装必须同时验证该哈希、所有文件哈希和 Ed25519 签名；签名覆盖规范化 manifest 哈希和按路径排序的文件哈希表。`system: true` app 的 `files[]` 允许出现绝对路径，但该路径必须恰好等于 `entry` 或某个 `commands.*.entry`；相对路径仍按安装目录遍历校验，绝对路径逐文件直接校验。
 
 runtime 的 `exports` schema 固定为 `{ "host": "bin/runtime", "host_libs": "lib/", "abi": { ... } }`：`host` 必填且必须是 bundle 内可执行常规文件；`host_libs` 可选且必须是 bundle 内目录；二者都不得为绝对路径、含 `..` 或指向外部符号链接。`abi` 可声明导出的语言/runtime ABI，消费者必须同时满足其 ABI 范围和 manifest 的 `min_kernel_abi`/`system_libs` 约束；未声明的导出路径不参与依赖解析。
 

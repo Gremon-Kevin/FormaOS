@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 // DEFAULT_PATH 源自 build.rs 从 boot/image/image_config.json 的 variables.PATH 生成
 // 并写入 OUT_DIR/image_defaults.rs。build-script 在本沙箱无法以非主身份执行，
 // 因 OUT_DIR hash 不稳定，改为直接常量，取值与 image_config.json 保持一致。
-pub const DEFAULT_PATH: &[u8] = b"/Apps/system/coreutils:/System/bin";
+pub const DEFAULT_PATH: &[u8] =
+    b"/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/System/bin";
 
 // -----------------------------------------------------------------------
 // Limits
@@ -632,6 +633,8 @@ pub struct Process {
     pub rtld_fini: u64,
     /// Monotonic epoch used by dynlinker deferred reclamation.
     pub rtld_epoch: u64,
+    /// 进程出生序号（PID 复用防护；系统升级租约绑定 (pid, spawn_serial)）。
+    pub spawn_serial: u64,
     pub caps: Vec<CapEntry>,
     // -------------------------------------------------------------------
     // FPM bundle identity（K3）：exec 时从注册表解析注入；空 = 传统程序。
@@ -694,12 +697,14 @@ impl Process {
             tls_modules: Vec::new(),
             rtld_fini: 0,
             rtld_epoch: 1,
+            spawn_serial: 0,
             caps: Vec::new(),
             bundle_id: alloc::string::String::new(),
             bundle_instance: 0,
             bundle_policy: alloc::sync::Arc::new(crate::fpm::entry::PermissionPolicy {
                 capabilities: 0,
                 raw_rules: alloc::vec::Vec::new(),
+                default_deny: false,
             }),
         }
     }

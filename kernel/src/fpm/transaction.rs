@@ -1,28 +1,39 @@
 // kernel/src/fpm/transaction.rs — prepare/commit/install_system 事务
 //
-// prepare：读 manifest → 解析 → 计算规范化 manifest_hash（排除 signature/integrity）
-//   → 内核 Ed25519 验签 → 解析 runtime 实例 → 构造待提交条目，存入 pending 表，
-//   返回 token；不写可见注册表、不改引用计数。
-// commit：凭 token 取 pending，校验 final_path 就位，写注册表并持久化，同一写锁
-//   内递增所绑 runtime 的 dep_count。
-// install_system：仅系统路径调用，复用同一校验，构造 system=true 条目。
+// prepare：读 manifest → 字段校验 → 规范化 manifest_hash → 内核 Ed25519 验签
+//   → 全树哈希校验 → 解析 runtime 实例 → 冻结 pending，返回 token。
+//   不写可见注册表、不改引用计数、不分配实例 ID。
+// commit：凭 token 取 pending，校验 final_path 与 prepare 冻结结果完全一致，
+//   在写锁内分配实例 ID、写 active 映射、递增 runtime dep_count，锁外持久化。
+// install_system：仅 /Config/manifests + /Apps/system/<install_root>，构造
+//   system=true 条目；调用方授权由 syscall 层校验。
+// install_system_index：从 /Config/manifests/system.jsonl（每行一个签名 manifest）
+//   批量执行同一套校验与登记，供 init 启动时一次性装入预置系统 bundle。
 use crate::fpm::entry::*;
+use crate::fpm::integrity;
 use crate::fpm::json::Json;
+use crate::fpm::manifest::{self, Manifest};
+use crate::fpm::trust;
 use crate::fpm::{persist_current, BUNDLE_REGISTRY};
 use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
 
 const MAX_MANIFEST_BYTES: usize = 1 << 20;
 const MAX_PENDING: usize = 32;
+const STAGED_ROOT: &str = "/Apps/.staged/";
+const SYSTEM_MANIFEST_ROOT: &str = "/Config/manifests/";
+const SYSTEM_PAYLOAD_ROOT: &str = "/Apps/system/";
 
 struct Pending {
     token: u64,
+    manifest: Manifest,
+    manifest_hash: [u8; 32],
     entry: BundleEntry,
-    manifest_path: String,
+    key_id: String,
+    epoch: u64,
 }
 
 static PENDING: SpinLock<Vec<Pending>> = SpinLock::new(Vec::new());
@@ -49,40 +60,6 @@ fn read_file(path: &str) -> Result<Vec<u8>, i32> {
     Ok(buf)
 }
 
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    let b = value.as_bytes();
-    if b.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let hi = hex_digit(b[i])?;
-        let lo = hex_digit(b[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn hex_digit(v: u8) -> Option<u8> {
-    match v {
-        b'0'..=b'9' => Some(v - b'0'),
-        b'a'..=b'f' => Some(v - b'a' + 10),
-        b'A'..=b'F' => Some(v - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let d = h.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&d);
-    out
-}
-
 /// 去掉 signature 与 integrity 字段后做规范化序列化。
 fn canonical_without_signature(value: &Json) -> Vec<u8> {
     let mut v = value.clone();
@@ -90,18 +67,6 @@ fn canonical_without_signature(value: &Json) -> Vec<u8> {
         entries.retain(|(k, _)| k != "signature" && k != "integrity");
     }
     v.to_canonical()
-}
-
-fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
-    let parts: Vec<&str> = v.split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    Some((
-        parts[0].parse().ok()?,
-        parts[1].parse().ok()?,
-        parts[2].parse().ok()?,
-    ))
 }
 
 fn fixed_name(name: &str) -> [u8; NAME_LEN] {
@@ -112,80 +77,57 @@ fn fixed_name(name: &str) -> [u8; NAME_LEN] {
     n
 }
 
-/// 从 manifest 构造待提交条目（id 暂填 0，commit 时由 registry.insert 分配）。
-fn build_entry(manifest: &Json, install_path: &str, system: bool) -> Result<BundleEntry, i32> {
-    let name = manifest.get("name").and_then(Json::as_str).ok_or(crate::syscall::EIO)?;
-    let id = manifest.get("id").and_then(Json::as_str).ok_or(crate::syscall::EIO)?;
-    let version = manifest.get("version").and_then(Json::as_str).ok_or(crate::syscall::EIO)?;
-    let (maj, min, pat) = parse_version(version).ok_or(crate::syscall::EIO)?;
-    let type_str = manifest.get("type").and_then(Json::as_str).unwrap_or("app");
-    let type_ = if type_str == "runtime" { TYPE_RUNTIME } else { TYPE_APP };
-    let min_abi = manifest
-        .get("min_kernel_abi")
-        .and_then(|v| match v {
-            Json::Number(n) => n.parse().ok(),
-            _ => None,
-        })
-        .unwrap_or(0);
-
-    // files/checksums → integrity.files。
-    let mut files = Vec::new();
-    if let Some(Json::Array(list)) = manifest.get("files") {
-        for f in list {
-            if let Some(path) = f.as_str() {
-                let hash = manifest
-                    .get("checksums")
-                    .and_then(|c| c.get(path))
-                    .and_then(Json::as_str)
-                    .and_then(|h| decode_hex(h))
-                    .filter(|h| h.len() == 32);
-                if let Some(h) = hash {
-                    let mut a = [0u8; 32];
-                    a.copy_from_slice(&h);
-                    files.push((String::from(path), a));
-                }
-            }
-        }
-    }
-
-    // runtime 依赖解析为实例 id。
-    let mut resolved = Vec::new();
-    if let Some(Json::Object(deps)) = manifest.get("dependencies") {
-        if let Some(Json::Array(rts)) = deps.iter().find(|(k, _)| k == "runtimes").map(|(_, v)| v) {
-            let reg = BUNDLE_REGISTRY.read();
-            for rt in rts {
-                if let Some(rid) = rt.get("id").and_then(Json::as_str) {
-                    let inst = reg.resolve(rid).ok_or(crate::syscall::ENOENT)?;
-                    resolved.push(inst.id);
-                }
-            }
-        }
-    }
-
-    let source = manifest
-        .get("source")
-        .and_then(|s| s.get("type"))
-        .and_then(Json::as_str);
-    let source_type = match source {
-        Some("remote") => SOURCE_REMOTE,
-        Some("local") => SOURCE_LOCAL,
-        _ => SOURCE_PREINSTALLED,
-    };
-
-    // 收集 manifest 声明的权限规则，按 NUL 分隔编码进 raw_rules 字节帧
-    // （K4 授权时切分解析，$SELF 运行期替换）。
+fn policy_from_rules(rules: &[String]) -> Arc<PermissionPolicy> {
     let mut raw_rules = Vec::new();
-    if let Some(Json::Array(list)) = manifest.get("permissions") {
-        for p in list {
-            if let Some(rule) = p.as_str() {
-                if !raw_rules.is_empty() {
-                    raw_rules.push(0u8);
-                }
-                raw_rules.extend_from_slice(rule.as_bytes());
-            }
+    for rule in rules {
+        if !raw_rules.is_empty() {
+            raw_rules.push(0u8);
         }
+        raw_rules.extend_from_slice(rule.as_bytes());
     }
-    let policy = Arc::new(PermissionPolicy { capabilities: 0, raw_rules });
+    Arc::new(PermissionPolicy {
+        capabilities: 0,
+        raw_rules,
+        default_deny: true,
+    })
+}
+
+fn join_entry_path(install_path: &str, entry: &str) -> String {
+    if entry.starts_with('/') {
+        String::from(entry)
+    } else if install_path.ends_with('/') {
+        alloc::format!("{}{}", install_path, entry)
+    } else {
+        alloc::format!("{}/{}", install_path, entry)
+    }
+}
+
+/// 从 manifest 构造待提交条目（id 暂填 0，commit 时由 registry.insert 分配）。
+fn build_entry(
+    manifest: &Manifest,
+    install_path: &str,
+    system: bool,
+) -> Result<BundleEntry, i32> {
+    let mut commands = Vec::new();
+    for spec in &manifest.commands {
+        let command_policy = if spec.permissions.is_empty() {
+            None
+        } else {
+            Some(policy_from_rules(&spec.permissions))
+        };
+        let entry_path = join_entry_path(install_path, &spec.entry);
+        if entry_path.len() > manifest::MAX_PATH {
+            return Err(crate::syscall::ENAMETOOLONG);
+        }
+        commands.push(BundleCommand {
+            name: fixed_name(&spec.name),
+            entry_path,
+            entry_object_id: None,
+            entry_parent: None,
+            policy: command_policy,
+        });
+    }
+
     let mut flags = FLAG_ENABLED;
     if system {
         flags |= FLAG_SYSTEM;
@@ -193,51 +135,158 @@ fn build_entry(manifest: &Json, install_path: &str, system: bool) -> Result<Bund
 
     Ok(BundleEntry {
         id: 0,
-        type_,
-        name: fixed_name(name),
-        bundle_id: String::from(id),
-        version_major: maj,
-        version_minor: min,
-        version_patch: pat,
+        type_: manifest.type_,
+        name: fixed_name(&manifest.name),
+        bundle_id: manifest.bundle_id.clone(),
+        version_major: manifest.version.0,
+        version_minor: manifest.version.1,
+        version_patch: manifest.version.2,
         path: String::from(install_path),
-        commands: Vec::new(),
-        policy,
+        commands,
+        policy: policy_from_rules(&manifest.permissions),
         flags,
-        resolved_runtime_ids: resolved,
+        resolved_runtime_ids: Vec::new(),
         dep_count: 0,
-        source_type,
-        min_kernel_abi: min_abi,
-        integrity: BundleIntegrity { manifest_hash: [0u8; 32], files },
+        process_refcount: 0,
+        source_type: manifest.source_type,
+        min_kernel_abi: manifest.min_kernel_abi,
+        integrity: BundleIntegrity {
+            manifest_hash: [0u8; 32],
+            files: manifest.checksums.clone(),
+        },
     })
+}
+
+/// 把 runtime 约束解析为精确实例 ID（读锁内完成，无 I/O）。
+fn resolve_runtimes(manifest: &Manifest) -> Result<Vec<u32>, i32> {
+    if manifest.runtimes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reg = BUNDLE_REGISTRY.read();
+    let mut resolved: Vec<u32> = Vec::new();
+    for requirement in &manifest.runtimes {
+        let candidate = reg
+            .iter()
+            .filter(|entry| entry.type_ == TYPE_RUNTIME && entry.bundle_id == requirement.id)
+            .filter(|entry| BundleRegistry::abi_compatible(entry))
+            .filter(|entry| {
+                requirement
+                    .version
+                    .as_deref()
+                    .is_none_or(|constraint| {
+                        manifest::version_matches(entry.version_tuple(), constraint)
+                    })
+            })
+            .min_by_key(|entry| (core::cmp::Reverse(entry.version_tuple()), entry.id));
+        let Some(entry) = candidate else {
+            return Err(crate::syscall::ENOENT);
+        };
+        if resolved.contains(&entry.id) {
+            return Err(crate::syscall::EINVAL);
+        }
+        resolved.push(entry.id);
+    }
+    Ok(resolved)
+}
+
+struct SignedManifest {
+    manifest: Manifest,
+    manifest_hash: [u8; 32],
+    key_id: String,
+    epoch: u64,
+}
+
+fn parse_signed_manifest(raw: &[u8], system_install: bool) -> Result<SignedManifest, i32> {
+    let json = Json::parse(raw).map_err(|_| crate::syscall::EINVAL)?;
+    let canonical = canonical_without_signature(&json);
+    let manifest_hash = manifest::sha256(&canonical);
+    let hash_hex = manifest::hex_encode(&manifest_hash);
+
+    // manifest.integrity.manifest_hash 若存在必须与重算值一致。
+    if let Some(declared) = json
+        .get("integrity")
+        .and_then(|integrity| integrity.get("manifest_hash"))
+        .and_then(Json::as_str)
+    {
+        if manifest::decode_checksum(declared) != Some(manifest_hash) {
+            return Err(crate::syscall::EINVAL);
+        }
+    }
+
+    let manifest = manifest::parse(&json, system_install).map_err(|_| crate::syscall::EINVAL)?;
+
+    let signature = json
+        .get("signature")
+        .and_then(Json::as_object)
+        .ok_or(crate::syscall::EPERM)?;
+    let field = |name: &str| {
+        signature
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    };
+    let key_id = String::from(
+        field("key_id")
+            .and_then(Json::as_str)
+            .ok_or(crate::syscall::EPERM)?,
+    );
+    let epoch = field("epoch")
+        .and_then(Json::as_u64)
+        .ok_or(crate::syscall::EPERM)?;
+    let sig_text = field("sig")
+        .and_then(Json::as_str)
+        .ok_or(crate::syscall::EPERM)?;
+    let sig = manifest::decode_hex(sig_text).ok_or(crate::syscall::EPERM)?;
+    let message = manifest.signature_payload(&hash_hex);
+    let accepted = BUNDLE_REGISTRY.read().accepted_epoch(&key_id);
+    trust::verify_package_signature(&message, &sig, &key_id, epoch, accepted)
+        .map_err(|_| crate::syscall::EPERM)?;
+
+    // 包级撤销：manifest_hash 或规范化文件树哈希命中即拒绝。
+    let tree_hash = manifest::tree_hash(&manifest.checksums);
+    if trust::package_revoked(&hash_hex, &tree_hash) {
+        crate::diag::emit(crate::diag::Domain::Security, 106, 0, epoch, 0);
+        return Err(crate::syscall::EPERM);
+    }
+
+    Ok(SignedManifest {
+        manifest,
+        manifest_hash,
+        key_id,
+        epoch,
+    })
+}
+
+fn load_signed_manifest(path: &str, system_install: bool) -> Result<SignedManifest, i32> {
+    let raw = read_file(path)?;
+    parse_signed_manifest(&raw, system_install)
 }
 
 /// prepare：校验并暂存，返回 token。
 pub fn prepare(manifest_path: &str) -> Result<u64, i32> {
-    let raw = read_file(manifest_path)?;
-    let manifest = Json::parse(&raw).map_err(|_| crate::syscall::EIO)?;
-
-    // 规范化（排除 signature/integrity）→ manifest_hash。
-    let canonical = canonical_without_signature(&manifest);
-    let manifest_hash = sha256(&canonical);
-
-    // 内核 Ed25519 验签。
-    let sig_hex = manifest
-        .get("signature")
-        .and_then(|s| s.get("sig"))
-        .and_then(Json::as_str)
-        .ok_or(crate::syscall::EPERM)?;
-    let sig = decode_hex(sig_hex).ok_or(crate::syscall::EPERM)?;
-    crate::fpm::trust::verify_package_signature(&canonical, &sig)
-        .map_err(|_| crate::syscall::EPERM)?;
-
-    // 安装目录 = manifest 所在目录。
+    if !manifest_path.starts_with(STAGED_ROOT) || manifest_path.ends_with('/') {
+        return Err(crate::syscall::EPERM);
+    }
+    let signed = load_signed_manifest(manifest_path, false)?;
+    if signed.manifest.system {
+        return Err(crate::syscall::EPERM);
+    }
     let install_path = match manifest_path.rfind('/') {
         Some(at) => &manifest_path[..at],
-        None => return Err(crate::syscall::EIO),
+        None => return Err(crate::syscall::EINVAL),
     };
-    let system = manifest.get("system").and_then(Json::as_bool).unwrap_or(false);
-    let mut entry = build_entry(&manifest, install_path, system)?;
-    entry.integrity.manifest_hash = manifest_hash;
+    integrity::verify_tree(install_path, &signed.manifest, false)
+        .map_err(|_| crate::syscall::EIO)?;
+    let runtime_ids = resolve_runtimes(&signed.manifest)?;
+
+    // 注册表条目记录最终安装路径（命令 entry 也按最终路径展开）。
+    let final_path = expected_final_path(&signed.manifest);
+    if final_path.len() > manifest::MAX_PATH {
+        return Err(crate::syscall::ENAMETOOLONG);
+    }
+    let mut entry = build_entry(&signed.manifest, &final_path, false)?;
+    entry.integrity.manifest_hash = signed.manifest_hash;
+    entry.resolved_runtime_ids = runtime_ids;
 
     let mut pending = PENDING.lock();
     if pending.len() >= MAX_PENDING {
@@ -249,73 +298,208 @@ pub fn prepare(manifest_path: &str) -> Result<u64, i32> {
         *t = t.wrapping_add(1);
         v
     };
-    pending.push(Pending { token, entry, manifest_path: String::from(manifest_path) });
+    pending.push(Pending {
+        token,
+        manifest: signed.manifest,
+        manifest_hash: signed.manifest_hash,
+        entry,
+        key_id: signed.key_id,
+        epoch: signed.epoch,
+    });
     Ok(token)
 }
 
-/// commit：校验 final_path 就位，写注册表并持久化。
+fn expected_final_path(manifest: &Manifest) -> String {
+    let version = manifest.version_text();
+    match manifest.type_ {
+        TYPE_RUNTIME => alloc::format!(
+            "/Runtimes/{}/{}",
+            manifest.bundle_id,
+            version
+        ),
+        _ => alloc::format!(
+            "/Apps/user/{}/{}",
+            manifest.bundle_id,
+            version
+        ),
+    }
+}
+
+/// commit：校验 final_path 与 prepare 冻结结果一致，写注册表并持久化。
 pub fn commit(token: u64, final_path: &str) -> Result<u32, i32> {
-    let pending_entry = {
-        let mut pending = PENDING.lock();
-        let at = pending.iter().position(|p| p.token == token).ok_or(crate::syscall::ENOENT)?;
-        pending.remove(at)
+    let pending = {
+        let mut table = PENDING.lock();
+        let at = table
+            .iter()
+            .position(|p| p.token == token)
+            .ok_or(crate::syscall::ENOENT)?;
+        table.remove(at)
     };
-    // 校验 final manifest 存在且与 prepare 一致（同 manifest_hash）。
-    let final_manifest = alloc::format!("{}/manifest.json", final_path);
-    let raw = read_file(&final_manifest)?;
-    let manifest = Json::parse(&raw).map_err(|_| crate::syscall::EIO)?;
-    let final_hash = sha256(&canonical_without_signature(&manifest));
-    if final_hash != pending_entry.entry.integrity.manifest_hash {
+
+    if final_path != expected_final_path(&pending.manifest) {
+        return Err(crate::syscall::EINVAL);
+    }
+    // 最终安装目录必须是真实目录，不允许指向别处的符号链接。
+    {
+        let backend = FsBackend::for_path(final_path);
+        let mut probe = [0u8; 8];
+        if backend.readlink(final_path, &mut probe).is_ok() {
+            return Err(crate::syscall::EPERM);
+        }
+        match backend.stat(final_path) {
+            Ok(stat) if stat.is_dir => {}
+            _ => return Err(crate::syscall::ENOENT),
+        }
+    }
+    let final_manifest_path = alloc::format!("{}/manifest.json", final_path);
+    let raw = read_file(&final_manifest_path)?;
+    let json = Json::parse(&raw).map_err(|_| crate::syscall::EINVAL)?;
+    let final_hash = manifest::sha256(&canonical_without_signature(&json));
+    if final_hash != pending.manifest_hash {
         return Err(crate::syscall::EBUSY);
     }
+    let final_manifest =
+        manifest::parse(&json, false).map_err(|_| crate::syscall::EINVAL)?;
+    integrity::verify_tree(final_path, &final_manifest, false)
+        .map_err(|_| crate::syscall::EIO)?;
 
     let new_id = {
         let mut reg = BUNDLE_REGISTRY.write();
-        // 同一写锁内递增所绑 runtime 的 dep_count。
-        let rts = pending_entry.entry.resolved_runtime_ids.clone();
-        for rid in rts {
-            if let Some(rt) = reg.by_id_mut(rid) {
-                rt.dep_count = rt.dep_count.saturating_add(1);
+        if let Some(accepted) = reg.accepted_epoch(&pending.key_id) {
+            if pending.epoch < accepted {
+                return Err(crate::syscall::EPERM);
             }
         }
-        reg.insert(pending_entry.entry)
+        for rid in &pending.entry.resolved_runtime_ids {
+            let Some(runtime) = reg.by_id_mut(*rid) else {
+                return Err(crate::syscall::EBUSY);
+            };
+            runtime.dep_count = runtime.dep_count.saturating_add(1);
+            runtime.flags &= !FLAG_ORPHANED;
+        }
+        reg.note_epoch(&pending.key_id, pending.epoch);
+        reg.insert(pending.entry)
     };
     persist_current()?;
     Ok(new_id)
 }
 
-/// install_system：系统路径专用，校验后直接落 system 条目，返回实例 id。
+/// install_system：仅系统路径，构造 system=true 条目并直接提交。
 pub fn install_system(manifest_path: &str) -> Result<u32, i32> {
-    let raw = read_file(manifest_path)?;
-    let manifest = Json::parse(&raw).map_err(|_| crate::syscall::EIO)?;
-    let canonical = canonical_without_signature(&manifest);
-    let manifest_hash = sha256(&canonical);
-    let sig_hex = manifest
-        .get("signature")
-        .and_then(|s| s.get("sig"))
-        .and_then(Json::as_str)
-        .ok_or(crate::syscall::EPERM)?;
-    let sig = decode_hex(sig_hex).ok_or(crate::syscall::EPERM)?;
-    crate::fpm::trust::verify_package_signature(&canonical, &sig)
-        .map_err(|_| crate::syscall::EPERM)?;
+    if !manifest_path.starts_with(SYSTEM_MANIFEST_ROOT) || manifest_path.ends_with('/') {
+        return Err(crate::syscall::EPERM);
+    }
+    let signed = load_signed_manifest(manifest_path, true)?;
+    install_signed_system(signed)
+}
 
-    let install_path = match manifest_path.rfind('/') {
-        Some(at) => &manifest_path[..at],
-        None => return Err(crate::syscall::EIO),
-    };
-    let mut entry = build_entry(&manifest, install_path, true)?;
-    entry.integrity.manifest_hash = manifest_hash;
+/// install_system_index：单文件索引（JSON Lines，每行一个已签名 manifest）。
+/// 由 init 启动时一次性装入全部镜像预置 system bundle。
+pub fn install_system_index(index_path: &str) -> Result<usize, i32> {
+    if !index_path.starts_with(SYSTEM_MANIFEST_ROOT) || index_path.ends_with('/') {
+        return Err(crate::syscall::EPERM);
+    }
+    let raw = read_file(index_path)?;
+    let text = core::str::from_utf8(&raw).map_err(|_| crate::syscall::EINVAL)?;
+    let mut installed = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() > MAX_MANIFEST_BYTES {
+            return Err(crate::syscall::EINVAL);
+        }
+        let signed = parse_signed_manifest(line.as_bytes(), true)?;
+        install_signed_system(signed)?;
+        installed += 1;
+    }
+    Ok(installed)
+}
+
+fn install_signed_system(signed: SignedManifest) -> Result<u32, i32> {
+    let install_root = signed
+        .manifest
+        .install_root
+        .clone()
+        .unwrap_or_else(|| signed.manifest.name.clone());
+    let install_path = alloc::format!("{}{}", SYSTEM_PAYLOAD_ROOT, install_root);
+    integrity::verify_tree(&install_path, &signed.manifest, true)
+        .map_err(|_| crate::syscall::EIO)?;
+    let runtime_ids = resolve_runtimes(&signed.manifest)?;
+
+    let mut entry = build_entry(&signed.manifest, &install_path, true)?;
+    entry.integrity.manifest_hash = signed.manifest_hash;
+    entry.resolved_runtime_ids = runtime_ids;
+    let target_bundle_id = entry.bundle_id.clone();
 
     let new_id = {
         let mut reg = BUNDLE_REGISTRY.write();
-        let rts = entry.resolved_runtime_ids.clone();
-        for rid in rts {
-            if let Some(rt) = reg.by_id_mut(rid) {
-                rt.dep_count = rt.dep_count.saturating_add(1);
+        if let Some(accepted) = reg.accepted_epoch(&signed.key_id) {
+            if signed.epoch < accepted {
+                return Err(crate::syscall::EPERM);
             }
         }
-        reg.insert(entry)
+        for rid in &entry.resolved_runtime_ids {
+            let Some(runtime) = reg.by_id_mut(*rid) else {
+                return Err(crate::syscall::EBUSY);
+            };
+            runtime.dep_count = runtime.dep_count.saturating_add(1);
+            runtime.flags &= !FLAG_ORPHANED;
+        }
+        reg.note_epoch(&signed.key_id, signed.epoch);
+        // init 每次启动都会从 /Config/manifests/system.jsonl 重放；同 bundle_id 原地替换，
+        // 保持实例 ID 稳定，避免重复注册。
+        let existing = reg
+            .iter()
+            .find(|entry| entry.is_system() && entry.bundle_id == target_bundle_id)
+            .map(|entry| entry.id);
+        match existing {
+            Some(id) => {
+                entry.id = id;
+                let bundle_id = entry.bundle_id.clone();
+                reg.entries[id as usize - 1] = Some(entry);
+                reg.set_active(&bundle_id, id);
+                id
+            }
+            None => reg.insert(entry),
+        }
     };
     persist_current()?;
     Ok(new_id)
+}
+
+/// 读取已安装实例的 manifest 并做完整校验（供 verify_bundle 使用）。
+pub fn verify_installed(
+    entry: &BundleEntry,
+) -> Result<(), (&'static str, String)> {
+    let manifest_path = alloc::format!("{}/manifest.json", entry.path);
+    let raw = read_file(&manifest_path).map_err(|_| ("missing manifest", manifest_path.clone()))?;
+    let json = Json::parse(&raw).map_err(|_| ("manifest parse failed", manifest_path.clone()))?;
+    let hash = manifest::sha256(&canonical_without_signature(&json));
+    if hash != entry.integrity.manifest_hash {
+        return Err(("manifest hash mismatch", manifest_path));
+    }
+    let parsed = manifest::parse(&json, entry.is_system())
+        .map_err(|reason| ("manifest invalid", String::from(reason)))?;
+    if parsed.checksums.len() != entry.integrity.files.len()
+        || parsed
+            .checksums
+            .iter()
+            .any(|(path, _)| !entry.integrity.files.iter().any(|(frozen, _)| frozen == path))
+    {
+        return Err(("file list mismatch", manifest_path));
+    }
+    {
+        let reg = BUNDLE_REGISTRY.read();
+        if let Some(runtime) = entry
+            .resolved_runtime_ids
+            .iter()
+            .find(|id| reg.by_id(**id).is_none())
+        {
+            return Err(("missing runtime", alloc::format!("runtime {}", runtime)));
+        }
+    }
+    integrity::verify_tree(&entry.path, &parsed, entry.is_system())
+        .map_err(|error| (error.reason, error.path))
 }

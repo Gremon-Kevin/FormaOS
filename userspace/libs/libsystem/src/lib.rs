@@ -877,6 +877,7 @@ static FINI_CXA: extern "C" fn() = cxa_finalize_all;
 // ---------------------------------------------------------------------------
 mod api;
 pub use api::*;
+mod fpm;
 mod entry;
 pub mod fbconsole;
 pub mod font;

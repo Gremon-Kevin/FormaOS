@@ -63,7 +63,7 @@
 4. 用户态在同一文件系统中创建事务 journal（`Prepared`），预留最终路径，并调用 `sys_bundle_install_prepare("/Apps/.staged/<txn-id>/payload/")`；`system: true` app 仍仅由 init 调用 `sys_bundle_install_system(manifest_path)`
 5. 内核 prepare（获取**写锁**）：
    - 读取 manifest.json，验证 type/name/entry 必填字段
-   - **`system: true` 分支**：`type == "app"` 且 `system == true` 时 manifest 路径来自 `/Config/manifests/<name>.json`，`entry` 或每个 `commands.<name>.entry` 为 `/Apps/system/` 下的绝对路径，跳过 bundle 目录解析；设置 `SYSTEM` 标志，跳过依赖检查与 `dep_count` 逻辑（`system: true` app 不参与引用计数）。**关键约束**：`system: true` app 的 manifest 不得声明 `dependencies.runtimes`——它只能依赖 `dependencies.system_libs`（槽位作用域的 `/System/lib/*.so`，随 A/B 槽位切换回滚，不经 registry/`dep_count` 管理）。因此"跳过 dep_count"是安全的：system app 根本不持有 `/Runtimes/` 实例绑定，没有需要计数的引用。若 manifest 同时声明 `system: true` 与 `dependencies.runtimes`，prepare 阶段直接拒绝。权限来自 manifest 声明（不自动授全权限）
+   - **`system: true` 分支**：`type == "app"` 且 `system == true` 时 manifest 来自 `/Config/manifests/system.jsonl` 中的一行（每行独立签名），`entry` 或每个 `commands.<name>.entry` 为 `/Apps/system/` 下的绝对路径，跳过 bundle 目录解析；设置 `SYSTEM` 标志，跳过依赖检查与 `dep_count` 逻辑（`system: true` app 不参与引用计数）。**关键约束**：`system: true` app 的 manifest 不得声明 `dependencies.runtimes`——它只能依赖 `dependencies.system_libs`（槽位作用域的 `/System/lib/*.so`，随 A/B 槽位切换回滚，不经 registry/`dep_count` 管理）。因此"跳过 dep_count"是安全的：system app 根本不持有 `/Runtimes/` 实例绑定，没有需要计数的引用。若 manifest 同时声明 `system: true` 与 `dependencies.runtimes`，prepare 阶段直接拒绝。权限来自 manifest 声明（不自动授全权限）
    - **循环依赖检测**：构建依赖图，运行 DFS 拓扑排序（`system: true` app 不入图）
      - 若检测到环 → 拒绝安装，返回错误消息列出环中所有节点
    - 检查依赖是否满足（runtime 已注册？版本范围匹配？）
@@ -220,7 +220,7 @@ gc_eligible(instance) =
 
 | 阶段 | 触发 | 说明 |
 |------|------|------|
-| **预装** | 镜像构建工具构建镜像 | 注入 `/Apps/system/` + `/Config/manifests/`，init 启动时批量注册 |
+| **预装** | 镜像构建工具构建镜像 | 注入 `/Apps/system/` + `/Config/manifests/system.jsonl`，init 启动时批量注册 |
 | **随系统升级更新** | `system-update.desc` | 按描述文件将 `uutils.fap` 部署到 `target: "apps/system/coreutils"`，并更新受限配置，不单独暴露系统命令组件卸载路径 |
 
 **关键规则**：

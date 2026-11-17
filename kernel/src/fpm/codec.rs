@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 pub const MAGIC: &[u8; 4] = b"FPMR";
-pub const SCHEMA_VERSION: u16 = 1;
+/// v2：条目增加 process_refcount；payload 尾部增加 active 映射与 key epoch 水位。
+pub const SCHEMA_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
@@ -101,14 +102,17 @@ impl<'a> Reader<'a> {
 fn encode_policy(w: &mut Writer, p: &PermissionPolicy) {
     w.u64(p.capabilities);
     w.bytes(&p.raw_rules);
+    w.u8(if p.default_deny { 1 } else { 0 });
 }
 
 fn decode_policy(r: &mut Reader) -> Result<PermissionPolicy, CodecError> {
     let capabilities = r.u64()?;
     let raw_rules = r.bytes()?.to_vec();
+    let default_deny = r.u8()? != 0;
     Ok(PermissionPolicy {
         capabilities,
         raw_rules,
+        default_deny,
     })
 }
 
@@ -177,6 +181,7 @@ fn encode_entry(w: &mut Writer, e: &BundleEntry) {
     w.bytes(e.path.as_bytes());
     w.u32(e.flags);
     w.u32(e.dep_count);
+    w.u32(e.process_refcount);
     w.u8(e.source_type);
     w.u16(e.min_kernel_abi);
     encode_policy(w, &e.policy);
@@ -208,6 +213,7 @@ fn decode_entry(r: &mut Reader) -> Result<BundleEntry, CodecError> {
     let path = String::from_utf8(r.bytes()?.to_vec()).map_err(|_| CodecError::BadValue)?;
     let flags = r.u32()?;
     let dep_count = r.u32()?;
+    let process_refcount = r.u32()?;
     let source_type = r.u8()?;
     let min_kernel_abi = r.u16()?;
     let policy = Arc::new(decode_policy(r)?);
@@ -246,6 +252,7 @@ fn decode_entry(r: &mut Reader) -> Result<BundleEntry, CodecError> {
         flags,
         resolved_runtime_ids,
         dep_count,
+        process_refcount,
         source_type,
         min_kernel_abi,
         integrity: BundleIntegrity {
@@ -270,6 +277,16 @@ pub fn encode_registry(reg: &BundleRegistry) -> Vec<u8> {
         if let Some(e) = slot {
             encode_entry(&mut p, e);
         }
+    }
+    p.u32(reg.active.len() as u32);
+    for (bundle_id, id) in &reg.active {
+        p.bytes(bundle_id.as_bytes());
+        p.u32(*id);
+    }
+    p.u32(reg.accepted_epochs.len() as u32);
+    for (key_id, epoch) in &reg.accepted_epochs {
+        p.bytes(key_id.as_bytes());
+        p.u64(*epoch);
     }
     w.u32(p.buf.len() as u32);
     let header_and_payload_len = w.buf.len() + p.buf.len();
@@ -325,6 +342,22 @@ pub fn decode_registry(src: &[u8]) -> Result<BundleRegistry, CodecError> {
         max_id = max_id.max(eid);
         reg.ensure_slot(eid);
         reg.entries[eid as usize - 1] = Some(e);
+    }
+    let active_count = pr.u32()?;
+    for _ in 0..active_count {
+        let bundle_id =
+            String::from_utf8(pr.bytes()?.to_vec()).map_err(|_| CodecError::BadValue)?;
+        let id = pr.u32()?;
+        if reg.by_id(id).is_none() {
+            return Err(CodecError::BadValue);
+        }
+        reg.active.push((bundle_id, id));
+    }
+    let epoch_count = pr.u32()?;
+    for _ in 0..epoch_count {
+        let key_id = String::from_utf8(pr.bytes()?.to_vec()).map_err(|_| CodecError::BadValue)?;
+        let epoch = pr.u64()?;
+        reg.accepted_epochs.push((key_id, epoch));
     }
     if pr.pos != payload_len {
         return Err(CodecError::LengthMismatch);

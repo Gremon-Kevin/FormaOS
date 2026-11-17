@@ -4,7 +4,7 @@
 > 目标：为 FormaOS 设计一套基于 bundle 的应用管理框架（**Forma Package Manager**，简称 **FPM**，CLI 命令 `fpm`），将操作系统从"能跑 shell 的裸机"转变为"能安装/移除应用的平台"。
 
 
-> **现状说明**：本文档描述 **目标设计（target design）**，不是当前实现。当前 FormaOS 尚无 BundleRegistry、bundle syscall、`bundle_id`/`PermissionPolicy`、`/Runtimes`、`/Config/fpm`、`/Config/manifests`、A/B 槽位或内核态验签；现有实现是 POSIX DAC + `init → /System/bin/sysmgr`（读声明式服务表）→ `login → sh`。文中"init 加载 registry.db""sysmgr 不读 services.conf""内核态 Ed25519"等均指目标态；落地进度见 [fpm-implementation.md](fpm-implementation.md)。
+> **现状说明（2026-11-17）**：本文档描述 **目标设计（target design）**。第一阶段内核设施已落地：内核 `BundleRegistry`（`/Config/fpm/registry.db`，FPMR 帧）、`sys_bundle_*`（924-932）、内核态 Ed25519 验签、文件树完整性校验、exec bundle 凭证注入与 fs 规则强制、PendingUninstall/reaper。仍为目标态的部分：完整权限模型（network/ipc/device/process/capabilities）、A/B 槽位、系统升级事务、remote 源与索引同步、sysmgr 的 manifest 服务定义。落地进度见 [fpm-implementation.md](fpm-implementation.md)。
 
 ## 文档索引
 
@@ -94,7 +94,7 @@ CLI 的规范名称是 `fpm`。文档中历史遗留的 `bundle ...` 命令均�
 │                                                          │
 │  init (PID 1, 裸机)                                      │
 │    ├── 加载 registry.db → 恢复注册表                      │
-│    ├── 扫描 /Config/manifests/ → 注册 system: true app │
+│    ├── 读取 /Config/manifests/system.jsonl → 注册 system: true app │
 │    ├── 启动 autostart 项                                  │
 │    └── 进入 wait() 主循环                                 │
 │                                                          │
@@ -132,7 +132,7 @@ CLI 的规范名称是 `fpm`。文档中历史遗留的 `bundle ...` 命令均�
 | 第二层：系统应用 bundle | sh, uutils 等（`type: "app", system: true`） | 镜像构建工具注入，init 启动时批量注册，**不可移除** |
 | 第三层：用户 bundle | 应用（`app`）+ 运行库（`runtime`） | `fpm install/remove`，可安装/移除 |
 
-**例外**：init（PID 1）是唯一裸机程序，必须在注册表加载前启动。启动后负责加载 `registry.db`、扫描 `/Config/manifests/` 注册系统应用 bundle、启动 autostart 项。
+**例外**：init（PID 1）是唯一裸机程序，必须在注册表加载前启动。启动后负责加载 `registry.db`、从 `/Config/manifests/system.jsonl` 批量注册系统应用 bundle、启动 autostart 项。
 
 ### Bundle 类型
 

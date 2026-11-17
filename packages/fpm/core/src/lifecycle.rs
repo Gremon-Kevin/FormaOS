@@ -5,6 +5,7 @@
 //! 本模块的目录布局与 registry 结构保持不变。
 
 use crate::{archive, container, parse_manifest, registry::{flags, Entry, Registry}, transaction, trust::{Revocations, TrustedKey}};
+#[cfg(not(target_os = "forma"))]
 use semver::Version;
 use std::{fs, io, path::{Path, PathBuf}};
 
@@ -32,7 +33,7 @@ impl Default for InstallOptions {
 pub struct InstallOutcome { pub id: u32, pub name: String, pub bundle_id: String, pub version: String, pub bundle_type: String, pub path: PathBuf, pub resolved_runtimes: Vec<u32> }
 
 #[derive(Debug)]
-pub struct RemoveOutcome { pub name: String, pub orphans: Vec<String> }
+pub struct RemoveOutcome { pub name: String, pub orphans: Vec<String>, pub pending: bool }
 
 fn verification_error(message: impl Into<String>) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message.into()) }
 
@@ -75,6 +76,7 @@ pub fn install_bytes(root: &Path, package_name: &str, bytes: &[u8], options: &In
 }
 
 fn commit_staged(root: &Path, staged: &Path, payload: &Path, manifest_hash: String, options: &InstallOptions) -> io::Result<InstallOutcome> {
+    let _ = &manifest_hash;
     let manifest_text = fs::read_to_string(payload.join("manifest.json"))?;
     let manifest = parse_manifest(&manifest_text).map_err(|errors| verification_error(errors.join("; ")))?;
     if manifest.arch != options.arch { return Err(verification_error(format!("architecture mismatch: bundle is {}, system is {}", manifest.arch, options.arch))); }
@@ -92,6 +94,79 @@ fn commit_staged(root: &Path, staged: &Path, payload: &Path, manifest_hash: Stri
     if target.exists() { return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("target already exists: {}", target.display()))); }
     if let Some(parent) = target.parent() { crate::ensure_dir(parent)?; }
 
+    #[cfg(target_os = "forma")]
+    {
+        if root != Path::new("/") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kernel registry only supports the system root '/'",
+            ));
+        }
+        if manifest.system {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system bundles must be installed by init/system upgrade",
+            ));
+        }
+        let journal = staged.join("journal.json");
+        let prepared = transaction::prepare(payload, &target, &journal)?;
+        let token = match crate::kernel::prepare(&payload.join("manifest.json")) {
+            Ok(token) => token,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("kernel prepare failed: {error}"),
+                ));
+            }
+        };
+        if let Err(error) = transaction::commit(prepared, &journal) {
+            // 放弃 pending token（commit 会先取走 token 再校验路径）。
+            let _ = crate::kernel::commit(token, Path::new("/nonexistent"));
+            return Err(error);
+        }
+        // FormaOS 的归档解包不保证保留 tar 执行位：entry 显式补 0755。
+        if let Some(entry) = &manifest.entry {
+            use std::os::unix::fs::PermissionsExt;
+            let path = target.join(entry);
+            if let Ok(metadata) = fs::metadata(&path) {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(0o755);
+                let _ = fs::set_permissions(&path, permissions);
+            }
+        }
+        let id = match crate::kernel::commit(token, &target) {
+            Ok(id) => id,
+            Err(error) => {
+                // 内核拒绝 commit：回滚最终目录，避免未登记 payload 残留。
+                let _ = fs::remove_dir_all(&target);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("kernel commit failed: {error}"),
+                ));
+            }
+        };
+        let installed = crate::kernel::query(&manifest.id).ok();
+        let _ = crate::audit::append(root, "install", &manifest.id, "ok");
+        let _ = crate::audit::anchor(root);
+        let bundle_type = match manifest.bundle_type {
+            crate::BundleType::App => "app".to_string(),
+            crate::BundleType::Runtime => "runtime".to_string(),
+        };
+        return Ok(InstallOutcome {
+            id,
+            name: manifest.name.clone(),
+            bundle_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            bundle_type,
+            path: target,
+            resolved_runtimes: installed
+                .map(|entry| entry.resolved_runtimes)
+                .unwrap_or_default(),
+        });
+    }
+
+    #[cfg(not(target_os = "forma"))]
+    {
     let journal = staged.join("journal.json");
     let prepared = transaction::prepare(payload, &target, &journal)?;
     transaction::commit(prepared, &journal)?;
@@ -123,8 +198,10 @@ fn commit_staged(root: &Path, staged: &Path, payload: &Path, manifest_hash: Stri
     let _ = crate::audit::anchor(root);
     let bundle_type = match manifest.bundle_type { crate::BundleType::App => "app".to_string(), crate::BundleType::Runtime => "runtime".to_string() };
     Ok(InstallOutcome { id, name: manifest.name.clone(), bundle_id: manifest.id.clone(), version: manifest.version.clone(), bundle_type, path: target, resolved_runtimes: resolved })
+    }
 }
 
+#[cfg(not(target_os = "forma"))]
 fn resolve_runtimes(registry: &Registry, manifest: &crate::Manifest) -> io::Result<Vec<u32>> {
     let mut resolved = Vec::new();
     for dependency in &manifest.dependencies.runtimes {
@@ -141,8 +218,22 @@ fn resolve_runtimes(registry: &Registry, manifest: &crate::Manifest) -> io::Resu
     Ok(resolved)
 }
 
+#[cfg(target_os = "forma")]
+pub fn list(_root: &Path) -> io::Result<Vec<Entry>> { crate::kernel::list() }
+
+#[cfg(not(target_os = "forma"))]
 pub fn list(root: &Path) -> io::Result<Vec<Entry>> { Ok(Registry::load(&registry_path(root))?.entries) }
 
+#[cfg(target_os = "forma")]
+pub fn info(_root: &Path, name: &str) -> io::Result<(Entry, crate::Manifest)> {
+    let entry = crate::kernel::query(name)
+        .map_err(|error| io::Error::new(error.kind(), format!("bundle not found: {name}: {error}")))?;
+    let manifest_text = fs::read_to_string(Path::new(&entry.path).join("manifest.json"))?;
+    let manifest = parse_manifest(&manifest_text).map_err(|errors| verification_error(errors.join("; ")))?;
+    Ok((entry, manifest))
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn info(root: &Path, name: &str) -> io::Result<(Entry, crate::Manifest)> {
     let registry = Registry::load(&registry_path(root))?;
     let entry = registry.resolve(name).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")))?;
@@ -151,6 +242,41 @@ pub fn info(root: &Path, name: &str) -> io::Result<(Entry, crate::Manifest)> {
     Ok((entry, manifest))
 }
 
+#[cfg(target_os = "forma")]
+pub fn remove(root: &Path, name: &str, _purge: bool) -> io::Result<RemoveOutcome> {
+    let entry = crate::kernel::query(name)?;
+    if entry.system {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "system bundles cannot be removed"));
+    }
+    // 0 = 已移除；1 = 仍有进程，已置 PendingUninstall 并发送 SIGTERM。
+    let (status, orphan_ids) = crate::kernel::uninstall(entry.id)?;
+    let orphans = if orphan_ids.is_empty() {
+        Vec::new()
+    } else {
+        let entries = crate::kernel::list().unwrap_or_default();
+        orphan_ids
+            .iter()
+            .filter_map(|id| {
+                entries
+                    .iter()
+                    .find(|entry| entry.id == *id)
+                    .map(|entry| entry.name.clone())
+            })
+            .collect()
+    };
+    let _ = crate::audit::append(root, "remove", &entry.bundle_id, "ok");
+    let _ = crate::audit::anchor(root);
+    if status == 0 {
+        if let Err(error) = fs::remove_dir_all(PathBuf::from(&entry.path)) {
+            if error.kind() != io::ErrorKind::NotFound {
+                // 条目已从注册表注销；残留目录由 gc 清理，不把删除失败当成卸载失败。
+            }
+        }
+    }
+    Ok(RemoveOutcome { name: entry.name, orphans, pending: status == 1 })
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn remove(root: &Path, name: &str, purge: bool) -> io::Result<RemoveOutcome> {
     let mut registry = Registry::load(&registry_path(root))?;
     let entry = registry.resolve(name).cloned().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")))?;
@@ -172,10 +298,17 @@ pub fn remove(root: &Path, name: &str, purge: bool) -> io::Result<RemoveOutcome>
     let _ = crate::audit::anchor(root);
     let directory = PathBuf::from(&entry.path);
     if purge || !entry.system { let _ = fs::remove_dir_all(&directory); }
-    Ok(RemoveOutcome { name: entry.name, orphans })
+    Ok(RemoveOutcome { name: entry.name, orphans, pending: false })
 }
 
-/// 设置某实例的进程引用计数（`fpm run` 在 exec 前后维护；近似内核 `process_refcount`）。
+/// 设备端 process_refcount 由内核在 fork/exec/exit 维护，这里只解析入口。
+#[cfg(target_os = "forma")]
+pub fn set_process_refcount(_root: &Path, name: &str, _count: u32) -> io::Result<u32> {
+    Ok(crate::kernel::query(name)?.id)
+}
+
+/// 设置某实例的进程引用计数（宿主测试用；设备端由内核维护）。
+#[cfg(not(target_os = "forma"))]
 pub fn set_process_refcount(root: &Path, name: &str, count: u32) -> io::Result<u32> {
     let mut registry = Registry::load(&registry_path(root))?;
     let id = registry.resolve(name).map(|entry| entry.id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")))?;
@@ -184,6 +317,27 @@ pub fn set_process_refcount(root: &Path, name: &str, count: u32) -> io::Result<u
     Ok(id)
 }
 
+#[cfg(target_os = "forma")]
+pub fn gc(_root: &Path, dry_run: bool) -> io::Result<Vec<Entry>> {
+    let eligible: Vec<Entry> = crate::kernel::list()?
+        .into_iter()
+        .filter(|entry| {
+            entry.bundle_type == "runtime"
+                && entry.flags & flags::ORPHANED != 0
+                && entry.dep_count == 0
+                && entry.process_refcount == 0
+        })
+        .collect();
+    if !dry_run {
+        for entry in &eligible {
+            let _ = crate::kernel::uninstall(entry.id);
+            let _ = fs::remove_dir_all(PathBuf::from(&entry.path));
+        }
+    }
+    Ok(eligible)
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn gc(root: &Path, dry_run: bool) -> io::Result<Vec<Entry>> {
     let mut registry = Registry::load(&registry_path(root))?;
     // 回退保留：每个 app bundle_id 保留版本最高的一代非 active 实例（rollback_retention_satisfied）。
@@ -230,7 +384,27 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// 只读健康检查：设备端直接调用内核 verify（manifest/文件树/依赖全量校验）。
+#[cfg(target_os = "forma")]
+pub fn doctor(_root: &Path) -> io::Result<DoctorReport> {
+    let entries = crate::kernel::list()?;
+    let mut checks = Vec::new();
+    for entry in &entries {
+        let (valid, reason) = crate::kernel::verify(entry.id)?;
+        let issues = if valid { Vec::new() } else { vec![reason] };
+        checks.push(DoctorCheck {
+            bundle_id: entry.bundle_id.clone(),
+            name: entry.name.clone(),
+            healthy: valid,
+            issues,
+        });
+    }
+    let healthy = checks.iter().filter(|check| check.healthy).count();
+    Ok(DoctorReport { total: checks.len(), healthy, checks })
+}
+
 /// 只读健康检查：目录/manifest 是否存在、manifest_hash 是否一致、绝对入口文件是否存在。
+#[cfg(not(target_os = "forma"))]
 pub fn doctor(root: &Path) -> io::Result<DoctorReport> {
     let registry = Registry::load(&registry_path(root))?;
     let mut checks = Vec::new();
@@ -277,6 +451,15 @@ pub fn set_autostart(root: &Path, name: &str, on: bool) -> io::Result<Entry> {
     set_flag(root, name, flags::AUTOSTART, on)
 }
 
+#[cfg(target_os = "forma")]
+fn set_flag(_root: &Path, name: &str, flag: u32, on: bool) -> io::Result<Entry> {
+    let entry = crate::kernel::query(name)?;
+    let value = if on { flag } else { 0 };
+    crate::kernel::set_flags(entry.id, flag, value)?;
+    crate::kernel::query(name)
+}
+
+#[cfg(not(target_os = "forma"))]
 fn set_flag(root: &Path, name: &str, flag: u32, on: bool) -> io::Result<Entry> {
     let mut registry = Registry::load(&registry_path(root))?;
     let id = registry.resolve(name).map(|entry| entry.id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")))?;
@@ -287,7 +470,90 @@ fn set_flag(root: &Path, name: &str, flag: u32, on: bool) -> io::Result<Entry> {
     Ok(snapshot)
 }
 
+/// 通过 init 的文件协议申请系统升级租约（设备端）。
+#[cfg(target_os = "forma")]
+pub fn request_system_lease(update_id: &str) -> io::Result<()> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGUSR1: i32 = 10;
+    let notify_init = || unsafe {
+        // 文件协议没有唤醒机制：显式打断 init 的轮询睡眠，避免 tickless
+        // 睡眠偶发漏唤醒导致 lease 迟迟不被处理。
+        let _ = kill(1, SIGUSR1);
+    };
+    let dir = Path::new("/State/fpm");
+    crate::ensure_dir(dir)?;
+    let pid = std::process::id();
+    let request = dir.join("lease.request");
+    let granted = dir.join("lease.granted");
+    let _ = fs::remove_file(&granted);
+    let temporary = dir.join("lease.request.tmp");
+    fs::write(&temporary, format!("{pid}\n{update_id}\n"))?;
+    fs::rename(&temporary, &request)?;
+    notify_init();
+    // 25s 窗口；每 2s 重写一次 request，避免 init 在文件刚出现时偶发漏看
+    // （文件协议没有可靠的唤醒，重写是幂等的自愈手段）。
+    for attempt in 0..500u32 {
+        if let Ok(text) = fs::read_to_string(&granted) {
+            let mut lines = text.lines();
+            let granted_pid = lines.next().and_then(|value| value.trim().parse::<u32>().ok());
+            let granted_update = lines.next().map(str::trim);
+            if granted_pid == Some(pid) && granted_update == Some(update_id) {
+                let _ = fs::remove_file(&granted);
+                return Ok(());
+            }
+        }
+        if attempt > 0 && attempt % 40 == 0 {
+            let _ = fs::write(&temporary, format!("{pid}\n{update_id}\n"));
+            let _ = fs::rename(&temporary, &request);
+            notify_init();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = fs::remove_file(&request);
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "upgrade lease request timed out",
+    ))
+}
+
+#[cfg(not(target_os = "forma"))]
+pub fn request_system_lease(_update_id: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "upgrade lease is only available on device",
+    ))
+}
+
+#[cfg(target_os = "forma")]
+pub fn rollback(root: &Path, name: &str) -> io::Result<Entry> {
+    let entries = crate::kernel::list()?;
+    let active = active_map(root)?;
+    let mut candidates: Vec<Entry> = entries
+        .into_iter()
+        .filter(|entry| entry.bundle_type == "app" && (entry.name == name || entry.bundle_id == name))
+        .collect();
+    if candidates.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")));
+    }
+    candidates.sort_by(|left, right| {
+        semver::Version::parse(&right.version)
+            .ok()
+            .cmp(&semver::Version::parse(&left.version).ok())
+    });
+    let active_id = active.get(&candidates[0].bundle_id).copied();
+    let target = candidates
+        .into_iter()
+        .filter(|entry| Some(entry.id) != active_id)
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no previous instance to roll back to"))?;
+    crate::kernel::set_active(target.id)?;
+    Ok(target)
+}
+
 /// 回退普通 bundle 一代：active 切到次高版本实例（fpm update --rollback）。
+#[cfg(not(target_os = "forma"))]
 pub fn rollback(root: &Path, name: &str) -> io::Result<Entry> {
     let mut registry = Registry::load(&registry_path(root))?;
     let mut candidates: Vec<Entry> = registry.by_name(name).into_iter().cloned().collect();
@@ -310,6 +576,13 @@ pub fn resolve_run(root: &Path, name: &str) -> io::Result<(PathBuf, Entry, crate
     Ok((executable, entry, manifest))
 }
 
+#[cfg(target_os = "forma")]
+pub fn export(_root: &Path, name: &str, output: &Path) -> io::Result<()> {
+    let entry = crate::kernel::query(name)?;
+    archive::pack_instance(Path::new(&entry.path), output)
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn export(root: &Path, name: &str, output: &Path) -> io::Result<()> {
     let registry = Registry::load(&registry_path(root))?;
     let entry = registry.resolve(name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("bundle not found: {name}")))?;
@@ -320,6 +593,20 @@ pub fn export(root: &Path, name: &str, output: &Path) -> io::Result<()> {
 pub fn verify_installed(root: &Path, name: &str) -> io::Result<archive::ArchiveReport> {
     let (entry, _) = info(root, name)?;
     archive::verify_instance(Path::new(&entry.path))
+}
+
+/// `fpm verify <name>` 的统一入口：设备端走内核全量校验。
+#[cfg(target_os = "forma")]
+pub fn verify_installed_status(_root: &Path, name: &str) -> io::Result<(bool, String, String)> {
+    let entry = crate::kernel::query(name)?;
+    let (valid, reason) = crate::kernel::verify(entry.id)?;
+    Ok((valid, reason, entry.manifest_hash))
+}
+
+#[cfg(not(target_os = "forma"))]
+pub fn verify_installed_status(root: &Path, name: &str) -> io::Result<(bool, String, String)> {
+    let report = verify_installed(root, name)?;
+    Ok((true, "ok".into(), report.manifest_hash))
 }
 
 /// 安装 `.set` 容器：先 runtime 后 app，整体失败即回滚已安装项。
@@ -350,6 +637,26 @@ pub fn container_summary(path: &Path) -> io::Result<container::ContainerReport> 
 }
 
 pub fn registry(root: &Path) -> io::Result<Registry> { Registry::load(&registry_path(root)) }
+
+/// 当前 active 映射（bundle_id → 实例 id）。设备端逐 bundle 查询内核解析结果。
+#[cfg(target_os = "forma")]
+pub fn active_map(_root: &Path) -> io::Result<std::collections::BTreeMap<String, u32>> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in crate::kernel::list()? {
+        if entry.bundle_type != "app" || map.contains_key(&entry.bundle_id) {
+            continue;
+        }
+        if let Ok(active) = crate::kernel::query(&entry.bundle_id) {
+            map.insert(entry.bundle_id.clone(), active.id);
+        }
+    }
+    Ok(map)
+}
+
+#[cfg(not(target_os = "forma"))]
+pub fn active_map(root: &Path) -> io::Result<std::collections::BTreeMap<String, u32>> {
+    Ok(Registry::load(&registry_path(root))?.active)
+}
 
 pub fn update_from_path(root: &Path, package: &Path, options: &InstallOptions) -> io::Result<InstallOutcome> { install(root, package, options) }
 
@@ -422,6 +729,65 @@ pub fn apply_offline_update(root: &Path, fup_path: &Path, options: &InstallOptio
 pub struct MigrateChange { pub app: String, pub bundle_id: String, pub runtime: String, pub from: Option<u32>, pub to: u32 }
 
 /// `fpm migrate-runtimes`：把 app 的 receipt 重绑到满足约束的最高版本 runtime 实例。
+#[cfg(target_os = "forma")]
+pub fn migrate_runtimes(_root: &Path, target: Option<&str>) -> io::Result<Vec<MigrateChange>> {
+    let entries = crate::kernel::list()?;
+    let apps: Vec<Entry> = entries
+        .iter()
+        .filter(|entry| entry.bundle_type == "app" && !entry.system)
+        .filter(|entry| target.is_none_or(|name| entry.name == name))
+        .cloned()
+        .collect();
+    let mut changes = Vec::new();
+    for app in apps {
+        let text = fs::read_to_string(Path::new(&app.path).join("manifest.json"))?;
+        let manifest = parse_manifest(&text).map_err(|errors| verification_error(errors.join("; ")))?;
+        let mut resolved = Vec::new();
+        for (index, dependency) in manifest.dependencies.runtimes.iter().enumerate() {
+            let current = app.resolved_runtimes.get(index).copied();
+            let best = entries
+                .iter()
+                .filter(|entry| entry.bundle_type == "runtime" && entry.bundle_id == dependency.id)
+                .filter(|entry| crate::version_satisfies(&entry.version, &dependency.version).unwrap_or(false))
+                .max_by(|left, right| {
+                    semver::Version::parse(&left.version)
+                        .ok()
+                        .cmp(&semver::Version::parse(&right.version).ok())
+                });
+            match best {
+                Some(runtime) => {
+                    if current != Some(runtime.id) {
+                        changes.push(MigrateChange {
+                            app: app.name.clone(),
+                            bundle_id: app.bundle_id.clone(),
+                            runtime: dependency.id.clone(),
+                            from: current,
+                            to: runtime.id,
+                        });
+                    }
+                    resolved.push(runtime.id);
+                }
+                None if dependency.optional => {
+                    if let Some(id) = current {
+                        resolved.push(id);
+                    }
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("missing runtime dependency {} {}", dependency.id, dependency.version),
+                    ))
+                }
+            }
+        }
+        if resolved != app.resolved_runtimes {
+            crate::kernel::set_runtime_binding(app.id, &resolved)?;
+        }
+    }
+    Ok(changes)
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn migrate_runtimes(root: &Path, target: Option<&str>) -> io::Result<Vec<MigrateChange>> {
     let mut registry = Registry::load(&registry_path(root))?;
     let app_ids: Vec<u32> = registry.entries.iter()
@@ -454,7 +820,33 @@ pub fn migrate_runtimes(root: &Path, target: Option<&str>) -> io::Result<Vec<Mig
 #[derive(Debug, Default)]
 pub struct UpdateReport { pub updated: Vec<String>, pub skipped: Vec<String>, pub failed: Vec<String> }
 
+#[cfg(target_os = "forma")]
+pub fn update_all(root: &Path, index: &crate::SourceIndex, from_dir: &Path, arch: &str, channel: Option<&str>, pin: Option<&str>, dry_run: bool, options: &InstallOptions) -> io::Result<UpdateReport> {
+    let mut report = UpdateReport::default();
+    let active = active_map(root)?;
+    for entry in crate::kernel::list()? {
+        if entry.system || entry.bundle_type != "app" { continue; }
+        if active.get(&entry.bundle_id) != Some(&entry.id) { continue; }
+        let candidate = index.packages.iter()
+            .filter(|package| package.bundle_id == entry.bundle_id && package.arch == arch)
+            .filter(|package| channel.is_none_or(|value| package.channel.as_deref() == Some(value)))
+            .filter(|package| pin.is_none_or(|value| package.version == value))
+            .max_by(|left, right| semver::Version::parse(&left.version).ok().cmp(&semver::Version::parse(&right.version).ok()));
+        let Some(package) = candidate else { report.skipped.push(format!("{} (no candidate)", entry.name)); continue; };
+        let newer = semver::Version::parse(&package.version).ok() > semver::Version::parse(&entry.version).ok();
+        if !newer && pin.is_none() { report.skipped.push(format!("{} (up to date)", entry.name)); continue; }
+        if dry_run { report.updated.push(format!("{} {} -> {}", entry.name, entry.version, package.version)); continue; }
+        let Some(file) = find_package_file(from_dir, &package.bundle_id, &package.version) else { report.failed.push(format!("{} {} (file missing)", entry.name, package.version)); continue; };
+        match install(root, &file, options) {
+            Ok(_) => report.updated.push(format!("{} {} -> {}", entry.name, entry.version, package.version)),
+            Err(error) => report.failed.push(format!("{}: {error}", entry.name)),
+        }
+    }
+    Ok(report)
+}
+
 /// `fpm update`（无路径）：按已验证索引选择普通包并逐个独立更新。
+#[cfg(not(target_os = "forma"))]
 pub fn update_all(root: &Path, index: &crate::SourceIndex, from_dir: &Path, arch: &str, channel: Option<&str>, pin: Option<&str>, dry_run: bool, options: &InstallOptions) -> io::Result<UpdateReport> {
     let mut report = UpdateReport::default();
     let registry = Registry::load(&registry_path(root))?;
@@ -587,6 +979,33 @@ pub fn install_by_name(root: &Path, name: &str, options: &InstallOptions, securi
 }
 
 /// `fpm update`（无参数）：对每个 active 普通 bundle 从本地源解析并按需更新。
+#[cfg(target_os = "forma")]
+pub fn update_all_from_sources(root: &Path, channel: Option<&str>, pin: Option<&str>, security_updates: bool, dry_run: bool, options: &InstallOptions) -> io::Result<UpdateReport> {
+    let mut report = UpdateReport::default();
+    let sources = load_source_indexes(root)?;
+    if sources.is_empty() { return Err(io::Error::new(io::ErrorKind::NotFound, "no enabled local sources configured")); }
+    let refs: Vec<(u32, &crate::SourceIndex)> = sources.iter().map(|entry| (entry.priority, &entry.index)).collect();
+    let active = active_map(root)?;
+    for entry in crate::kernel::list()? {
+        if entry.system || entry.bundle_type != "app" { continue; }
+        if active.get(&entry.bundle_id) != Some(&entry.id) { continue; }
+        let Some(selected) = crate::resolver::select_source_package(&refs, &entry.bundle_id, &options.arch, "*", security_updates) else { report.skipped.push(format!("{} (no candidate)", entry.name)); continue; };
+        if channel.is_some() && selected.package.channel.as_deref() != channel { report.skipped.push(format!("{} (channel)", entry.name)); continue; }
+        if let Some(pin) = pin { if selected.package.version != pin { report.skipped.push(format!("{} (pinned elsewhere)", entry.name)); continue; } }
+        let newer = semver::Version::parse(&selected.package.version).ok() > semver::Version::parse(&entry.version).ok();
+        if !newer && pin.is_none() { report.skipped.push(format!("{} (up to date)", entry.name)); continue; }
+        if dry_run { report.updated.push(format!("{} {} -> {}", entry.name, entry.version, selected.package.version)); continue; }
+        let source = &sources[selected.source];
+        let Some(file) = find_package_file(&source.location, &selected.package.bundle_id, &selected.package.version) else { report.failed.push(format!("{} {} (file missing)", entry.name, selected.package.version)); continue; };
+        match install(root, &file, options) {
+            Ok(_) => { if selected.security { let _ = crate::audit::append(root, "security-update", &selected.package.bundle_id, "ok"); } report.updated.push(format!("{} {} -> {}", entry.name, entry.version, selected.package.version)); }
+            Err(error) => report.failed.push(format!("{}: {error}", entry.name)),
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(not(target_os = "forma"))]
 pub fn update_all_from_sources(root: &Path, channel: Option<&str>, pin: Option<&str>, security_updates: bool, dry_run: bool, options: &InstallOptions) -> io::Result<UpdateReport> {
     let mut report = UpdateReport::default();
     let sources = load_source_indexes(root)?;

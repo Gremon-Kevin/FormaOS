@@ -1378,6 +1378,9 @@ pub(super) fn sys_fork() -> i32 {
         stack_guard,
         stack_base,
         parent_priority,
+        parent_bundle_id,
+        parent_bundle_instance,
+        parent_bundle_policy,
     ) = {
         let procs = process::table_locked();
         let p = &procs[parent_slot];
@@ -1395,8 +1398,17 @@ pub(super) fn sys_fork() -> i32 {
             p.user_stack_guard,
             p.user_stack_base,
             p.threads[0].priority,
+            p.bundle_id.clone(),
+            p.bundle_instance,
+            p.bundle_policy.clone(),
         )
     };
+    // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新进程。
+    if parent_bundle_instance != 0
+        && crate::fpm::syscalls::instance_pending(parent_bundle_instance)
+    {
+        return EPERM;
+    }
     let nlen = name
         .iter()
         .position(|&b| b == 0)
@@ -1472,6 +1484,10 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].user_stack_guard = stack_guard;
         procs[child_slot].user_stack_base = stack_base;
         procs[child_slot].user_stack_top = stack_top;
+        // fork 继承 bundle 身份与不可变策略（exec 才整体覆盖）。
+        procs[child_slot].bundle_id = parent_bundle_id;
+        procs[child_slot].bundle_instance = parent_bundle_instance;
+        procs[child_slot].bundle_policy = parent_bundle_policy;
     }
     if parent_pd.is_valid() {
         let child_pd = match vmm::with_user_page_tables(|| vmm::clone_user_pd(&parent_pd)) {
@@ -1540,6 +1556,7 @@ pub(super) fn sys_fork() -> i32 {
     procs[child_slot].threads[0].state = process::ThreadState::Runnable;
     crate::sched::rq_enqueue(child_pid, 0, parent_priority, child_vruntime);
     drop(procs);
+    crate::fpm::syscalls::attach_instance(parent_bundle_instance);
     child_pid as i32
 }
 
@@ -1550,6 +1567,10 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
+    // PendingUninstall / ABI 门：目标 bundle 不允许再 exec。
+    if crate::fpm::syscalls::exec_blocked(path) {
+        return EPERM;
+    }
 
     let mut argv_store = alloc::vec::Vec::new();
     let mut argv_len = alloc::vec::Vec::new();
@@ -1754,6 +1775,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
 
     let pid = sched::current_pid();
     let mut procs = process::table_locked();
+    let mut deferred_reap: Option<u32> = None;
     let slot = match procs.iter().position(|p| p.pid == pid) {
         Some(s) => s,
         None => {
@@ -1859,11 +1881,13 @@ procs[slot].vmas.clear();
 
     // K3：按可执行路径解析并整体注入 bundle 身份与不可变权限策略；
     // 未匹配到注册表的传统程序回落到基线（非 bundle）策略，不继承父进程身份。
-    match crate::fpm::syscalls::resolve_by_exe(path) {
+    let previous_instance = procs[slot].bundle_instance;
+    let new_instance = match crate::fpm::syscalls::resolve_by_exe(path) {
         Some((bid, instance, policy)) => {
             procs[slot].bundle_id = bid;
             procs[slot].bundle_instance = instance;
             procs[slot].bundle_policy = policy;
+            instance
         }
         None => {
             procs[slot].bundle_id.clear();
@@ -1872,9 +1896,19 @@ procs[slot].vmas.clear();
                 crate::fpm::entry::PermissionPolicy {
                     capabilities: 0,
                     raw_rules: alloc::vec::Vec::new(),
+                    default_deny: false,
                 },
             );
+            0
         }
+    };
+    if previous_instance != new_instance {
+        if previous_instance != 0
+            && crate::fpm::syscalls::detach_instance(previous_instance)
+        {
+            deferred_reap = Some(previous_instance);
+        }
+        crate::fpm::syscalls::attach_instance(new_instance);
     }
 
     procs[slot].sig_handlers = [process::SIG_DFL; process::NSIG];
@@ -1989,6 +2023,9 @@ procs[slot].vmas.clear();
         }
     }
     drop(procs);
+    if let Some(instance) = deferred_reap {
+        crate::fpm::reaper::run(instance);
+    }
     for fd in cloexec_fds {
         let _ = super::sys_fs::sys_close(fd);
     }
@@ -2299,7 +2336,7 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
         rec[52..56].copy_from_slice(&(p.thread_count() as u32).to_le_bytes());
         // 存量修复:此前用 t.tid == p.pid 找线程——Thread::tid 是线程**槽位号**
         // (与 pid 无关),永远匹配不上,prio 恒为 0。改取主线程槽(0)的优先级。
-        let prio = p.threads.first().map(|t| t.priority).unwrap_or(0);
+        let prio = p.threads.first().map(|t| t.priority as u32).unwrap_or(0);
         rec[56..60].copy_from_slice(&prio.to_le_bytes());
         let cwd = p.cwd.as_str();
         // 存量修复:cwd 字段只有 rec[60..184) = 124 字节——此前按 127 截断,

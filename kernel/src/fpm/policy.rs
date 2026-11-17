@@ -12,6 +12,10 @@ fn within(allowed: &str, target: &str) -> bool {
     if allowed == target {
         return true;
     }
+    // 根路径前缀：`/` 之后没有额外分隔符，单独处理。
+    if allowed == "/" {
+        return target.starts_with('/');
+    }
     if let Some(rest) = target.strip_prefix(allowed) {
         rest.is_empty() || rest.starts_with('/')
     } else {
@@ -35,9 +39,9 @@ impl PermissionPolicy {
     /// `write`=true 表示打开后可写（O_WRONLY/O_RDWR/O_CREAT/O_TRUNC）；
     /// false 为只读。
     pub fn authorize_fs(&self, write: bool, path: &str, bundle_id: &str) -> bool {
-        // 基线/传统程序：无规则即放行。
+        // 传统程序基线：无规则即放行；bundle 策略：无规则即默认拒绝。
         if self.raw_rules.is_empty() {
-            return true;
+            return !self.default_deny;
         }
         if !path_safe(path) {
             return false;

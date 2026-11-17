@@ -169,6 +169,13 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(args: &Args) -> Result<()> {
+    // 设备端注册表是系统级内核状态，不支持指向别处的 --root。
+    #[cfg(target_os = "forma")]
+    if args.flag("root").is_some() && args.root() != std::path::Path::new("/") {
+        return Err(CliError::usage(
+            "--root is host-test only; the device registry is system-wide",
+        ));
+    }
     let mut command = args.positionals.iter();
     let Some(name) = command.next() else { usage(); return Err(CliError::usage("missing command")); };
     let rest: Vec<String> = command.cloned().collect();
@@ -197,6 +204,7 @@ fn dispatch(args: &Args) -> Result<()> {
         "remove-source" => cmd_remove_source(args, &rest),
         "source" => cmd_source(args, &rest),
         "migrate-runtimes" => cmd_migrate_runtimes(args, &rest),
+        "lease-probe" => cmd_lease_probe(&rest),
         "service" => cmd_service(args, &rest),
         "refresh" => cmd_refresh(args, &rest),
         "delta" => cmd_delta(args, &rest),
@@ -305,13 +313,25 @@ fn cmd_remove(args: &Args, values: &[String]) -> Result<()> {
     confirm_transaction(args, &[format!("移除 {}", values[0])])?;
     let outcome = lifecycle::remove(&args.root(), &values[0], args.boolean("purge")).map_err(CliError::from)?;
     println!("{}", green(args, &format!("removed {}", outcome.name)));
+    if outcome.pending {
+        println!(
+            "{}",
+            yellow(
+                args,
+                &format!(
+                    "pending: {} still has running processes; reaper will finish on exit",
+                    outcome.name
+                )
+            )
+        );
+    }
     for orphan in outcome.orphans { println!("{}", yellow(args, &format!("runtime '{orphan}' is no longer used; run 'fpm gc' to reclaim"))); }
     Ok(())
 }
 
 fn cmd_list(args: &Args) -> Result<()> {
     let entries = lifecycle::list(&args.root()).map_err(CliError::from)?;
-    let active = lifecycle::registry(&args.root()).map_err(CliError::from)?.active;
+    let active = lifecycle::active_map(&args.root()).map_err(CliError::from)?;
     if args.json() {
         println!("{}", serde_json::to_string_pretty(&entries).map_err(|error| CliError::new(1, error.to_string()))?);
         return Ok(());
@@ -361,8 +381,18 @@ fn cmd_verify(args: &Args, values: &[String]) -> Result<()> {
         println!("manifest_hash={} tree_hash={} package_hash={}", report.manifest_hash, report.tree_hash, report.package_hash);
         return Ok(());
     }
-    let report = lifecycle::verify_installed(&args.root(), &values[0]).map_err(CliError::from)?;
-    println!("installed bundle {} ok: manifest_hash={} tree_hash={}", values[0], report.manifest_hash, report.tree_hash);
+    let (valid, reason, manifest_hash) =
+        lifecycle::verify_installed_status(&args.root(), &values[0]).map_err(CliError::from)?;
+    if !valid {
+        return Err(CliError::new(
+            1,
+            format!("installed bundle {} invalid: {}", values[0], reason),
+        ));
+    }
+    println!(
+        "installed bundle {} ok: manifest_hash={}",
+        values[0], manifest_hash
+    );
     Ok(())
 }
 
@@ -553,6 +583,26 @@ fn cmd_source(args: &Args, values: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 诊断：验证 init 租约协议与 install_system 授权边界。
+fn cmd_lease_probe(values: &[String]) -> Result<()> {
+    need(values, 1, "usage: fpm lease-probe <update-id>")?;
+    let probe = Path::new("/Config/manifests/__lease_probe__.json");
+    let before = fpm_core::kernel::install_system(probe);
+    if !matches!(&before, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        // 已有租约（或宿主构建）时直接报告授权是否生效。
+    }
+    lifecycle::request_system_lease(&values[0]).map_err(CliError::from)?;
+    match fpm_core::kernel::install_system(probe) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            Err(CliError::new(1, "lease: failed (kernel still denies install_system)"))
+        }
+        _ => {
+            println!("lease: granted");
+            Ok(())
+        }
+    }
+}
+
 fn cmd_service(args: &Args, values: &[String]) -> Result<()> {
     let Some(action) = values.first() else { return Err(CliError::usage("usage: fpm service <list|start|stop|restart|status|reset|enable|disable> [name]")); };
     let root = args.root();
@@ -622,7 +672,7 @@ fn cmd_system_trust(args: &Args, values: &[String]) -> Result<()> {
             need(values, 3, "usage: fpm system trust revoke-package <sha256>")?;
             let mut revocations = fpm_core::trust::load_revocations(&root).map_err(CliError::from)?;
             let hash = values[2].trim_start_matches("sha256-").to_lowercase();
-            if !revocations.packages.iter().any(|package| package.sha256.trim_start_matches("sha256-").eq_ignore_ascii_case(&hash)) { revocations.packages.push(fpm_core::trust::RevokedPackage { sha256: hash }); }
+            if !revocations.packages.iter().any(|package| package.sha256.trim_start_matches("sha256-").eq_ignore_ascii_case(&hash)) { revocations.packages.push(fpm_core::trust::RevokedPackage { sha256: hash, tree_hash: String::new(), manifest_hash: String::new() }); }
             revocations.generation += 1;
             fpm_core::trust::save_revocations(&root, &revocations).map_err(CliError::from)?;
             println!("revoked package {} (generation {})", values[2], revocations.generation);

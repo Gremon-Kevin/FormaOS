@@ -96,7 +96,7 @@ init（PID 1）的完整启动序列在引入 sysmgr 后调整为：
 ```
 0. 恢复 .staged/ journal 与 registry.db（见 fpm-cli.md "init 集成"）
 1. 加载 registry.db → 恢复 BundleRegistry 到内存
-2. 从 /Config/manifests/ 批量注册 system: true app
+2. 从 /Config/manifests/system.jsonl 批量注册 system: true app
 3. 【新增】fork+exec sysmgr（system: true, privileged: true）
    → sysmgr 读取 registry，构建服务依赖图
    → 按拓扑序启动 critical_service: true 的服务
@@ -222,7 +222,7 @@ service start com.forma.ttyd
 | 职责 | 归属 | 说明 |
 |------|------|------|
 | 加载 registry | init | PID 1 在 sysmgr 启动前完成 |
-| 注册 system bundle | init | 从 /Config/manifests/ 批量加载 |
+| 注册 system bundle | init | 从 /Config/manifests/system.jsonl 批量加载 |
 | 启动 sysmgr | init | fork+exec，单次（崩溃后看门狗重启） |
 | 等待 critical ready | init | 门控 boot 提交 |
 | 监控 sysmgr PID | init | 看门狗，respawn |

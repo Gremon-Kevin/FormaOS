@@ -95,6 +95,7 @@ const FORMA_HEADER = '# FORMA semantics (sorted)';
 // 这些名字一律归 FORMA 块。
 const FORMA_PREFIXES = [
   'audit_', 'boot_log_dump', 'blk_flush', 'cap_', 'console_', 'devlist',
+  'fpm_',
   'devmgr_', 'driver_', 'events', 'fb_', 'font_', 'getenv_raw', 'getprocs',
   'hb_age', 'ioq_', 'ipc_shm_', 'last_sched', 'mkfs', 'ns_', 'pointer_poll',
   'port_', 'poweroff', 'pty_', 'redoxfs_', 'schedstat',

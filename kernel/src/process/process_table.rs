@@ -10,6 +10,8 @@ use crate::sync::{SpinLock, SpinLockGuard};
 
 static PROCS: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
+/// 进程出生序号（永不复用）；租约/PID 复用防护使用。
+static NEXT_SPAWN_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 // -----------------------------------------------------------------------
 // 内核栈延迟释放
@@ -342,7 +344,7 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
     if nb.len() > PROC_NAME_LEN {
         return Err("name too long");
     }
-    let (pid, slot) = with_table(|t| {
+    let (pid, slot, spawn_serial) = with_table(|t| {
         let slot = match t.iter().position(|p| p.state == ProcState::Free) {
             Some(slot) => slot,
             None => {
@@ -362,6 +364,8 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         let p = &mut t[slot];
         p.pid = pid;
         p.ppid = ppid;
+        let spawn_serial = NEXT_SPAWN_SERIAL.fetch_add(1, Ordering::Relaxed);
+        p.spawn_serial = spawn_serial;
         p.pgid = if pg != 0 { pg } else { pid };
         p.sid = if sd != 0 { sd } else { pid };
         p.tty = tt;
@@ -388,8 +392,10 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         // 不会误醒；caller 装好帧后再置 Runnable/Running 并入队。
         p.threads[0].state = ThreadState::Blocked;
         p.env_seed_defaults();
-        Ok((pid, slot))
+        Ok((pid, slot, spawn_serial))
     })?;
+    // PID 1 的 pending 升级租约在这里绑定到刚创建的子进程。
+    crate::fpm::lease::on_spawn(pid, ppid, spawn_serial);
     // Inherit stdio from parent (syscall layer will clone if needed)
     if crate::syscall::init_stdio(slot).is_err() {
         let mut table = table_locked();
@@ -405,7 +411,7 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
 pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     // Claim the live slot under the table lock before touching fd/resources.
     // A second concurrent exit must observe Zombie and cannot reuse the slot.
-    let (slot, ppid) = with_table(|t| {
+    let (slot, ppid, bundle_instance) = with_table(|t| {
         crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 1, 0);
         let slot = t
             .iter()
@@ -413,6 +419,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
             .ok_or("process not found")?;
         let p = &mut t[slot];
         let ppid = p.ppid;
+        let bundle_instance = p.bundle_instance;
         p.state = ProcState::Exiting;
         p.exit_code = code;
         for thread in p.threads.iter_mut() {
@@ -424,7 +431,7 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
                 crate::sched::rq_remove_all(pid, thread.tid);
             }
         }
-        Ok::<_, &'static str>((slot, ppid))
+        Ok::<_, &'static str>((slot, ppid, bundle_instance))
     })?;
     crate::syscall::free_fds(slot);
     // §12.74 取证：free_fds 之后才置 Zombie，若这里卡住子进程就永远不是
@@ -457,6 +464,10 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     });
     for (wpid, wtid) in wake_list {
         crate::sched::wake_thread(wpid, wtid);
+    }
+    crate::fpm::lease::forget(pid);
+    if bundle_instance != 0 && crate::fpm::syscalls::detach_instance(bundle_instance) {
+        crate::fpm::reaper::run(bundle_instance);
     }
     crate::flight::trace(8, slot as u64);
     Ok(())

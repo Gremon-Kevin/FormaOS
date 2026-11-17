@@ -568,6 +568,23 @@ pub extern "C" fn main() {
     main.name = b"<main>".to_vec();
     main.id = ImageId(0);
 
+    // fpm 安装的 bundle 已由内核完成签名/文件树校验；走 trusted 依赖解析，
+    // 允许其从 /System/lib 加载系统库，同时仍受内核路径与权限约束。
+    let bundle_trusted = {
+        let ptr = aux(31);
+        if ptr == 0 {
+            false
+        } else {
+            let mut length = 0usize;
+            let base = ptr as *const u8;
+            while length < 4096 && unsafe { core::ptr::read(base.add(length)) } != 0 {
+                length += 1;
+            }
+            let path = unsafe { core::slice::from_raw_parts(base, length) };
+            path.starts_with(b"/Apps/user/") || path.starts_with(b"/Runtimes/")
+        }
+    };
+
     let launch_closure = generation::Generation::load_id().and_then(|generation_id| {
         let closure = generation::Generation::load_closure()?;
         if closure.generation == generation_id {
@@ -579,19 +596,25 @@ pub extern "C" fn main() {
     let closure_images = launch_closure
         .as_ref()
         .map(|closure| closure.images.as_slice());
-    let (manager_result, closure_used) = match closure_images {
-        Some(images) => match runtime::ImageManager::startup_with_closure(main.clone(), images) {
-            Ok(manager) => (Ok(manager), true),
-            Err(_) => (startup_untrusted(main), false),
-        },
-        None => (startup_untrusted(main), false),
+    let (manager_result, closure_used) = if bundle_trusted {
+        (runtime::ImageManager::startup(main), false)
+    } else {
+        match closure_images {
+            Some(images) => match runtime::ImageManager::startup_with_closure(main.clone(), images) {
+                Ok(manager) => (Ok(manager), true),
+                Err(_) => (startup_untrusted(main), false),
+            },
+            None => (startup_untrusted(main), false),
+        }
     };
     // 2026-10-21:启动路径必须显式可辨(closure.js 契约:trusted 闭包 PASS,
     // 或显式 untrusted 回退)。旧 unavailable/namespace: UNTRUSTED 标记在
     // 严格两级查找重做与 af00cc2 调试清理中被删,断言悬空;且 trusted 分支
     // 历史上从无输出(测试的 closure 分支从未可能命中)。按互斥双分支恢复,
     // 不受 DYNLINKER_DEBUG 门控——这是测试契约标记,非调试遥测。
-    if closure_used {
+    if bundle_trusted {
+        diagnostic::report_marker(b"[dynlinker] launch closure: TRUSTED-BUNDLE\n");
+    } else if closure_used {
         diagnostic::report_marker(b"[dynlinker] launch closure: PASS\n");
     } else {
         diagnostic::report_marker(b"[dynlinker] launch closure: unavailable\n");

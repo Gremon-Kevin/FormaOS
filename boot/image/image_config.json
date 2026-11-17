@@ -4,7 +4,7 @@
     "ROOT_UID": "0",
     "USER_UID": "1000",
     "SHELL": "/System/bin/sh",
-    "PATH": "/Apps/system/tests:/Apps/system/coreutils:/System/bin",
+    "PATH": "/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/System/bin",
     "ROOT_HOME": "/Home/root",
     "USER_HOME": "/Home/user1"
   },

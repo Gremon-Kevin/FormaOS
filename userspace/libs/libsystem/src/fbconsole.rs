@@ -136,6 +136,10 @@ struct Ucr {
     blink_ms: u64,
     /// DSR/DA 查询的回复字节(tty 负责写回 pty 输入侧)。
     reply: Vec<u8>,
+    /// OSC 4/10/11 调色板覆盖(已按 bgr 打包成 framebuffer u32)。
+    palette: [u32; 256],
+    default_fg: u32,
+    default_bg: u32,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -169,6 +173,74 @@ fn legacy_style(attr: u8) -> Style {
         bg: ColorSlot::Palette(attr >> 4),
         ..Style::terminal_default()
     }
+}
+
+/// 逻辑 RGB → framebuffer u32(BGR 屏与 RGB 屏两种字节序)。
+fn pack_rgb(r: u8, g: u8, b: u8, bgr: bool) -> u32 {
+    if bgr {
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    } else {
+        ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn hex_byte(a: u8, b: u8) -> Option<u8> {
+    Some(((hex_nibble(a)? << 4) | hex_nibble(b)?) as u8)
+}
+
+/// 解析 OSC 颜色规格:`#rgb` / `#rrggbb` / `rgb:r/g/b`(每段 1..4 位 hex)。
+fn parse_color(spec: &[u8], bgr: bool) -> Option<u32> {
+    let mut a = 0usize;
+    let mut b = spec.len();
+    while a < b && (spec[a] == b' ' || spec[a] == b'\t') {
+        a += 1;
+    }
+    while b > a && (spec[b - 1] == b' ' || spec[b - 1] == b'\t') {
+        b -= 1;
+    }
+    let spec = &spec[a..b];
+    if let Some(h) = spec.strip_prefix(b"#") {
+        if h.len() == 3 {
+            let r = hex_nibble(h[0])? as u8 * 17;
+            let g = hex_nibble(h[1])? as u8 * 17;
+            let b = hex_nibble(h[2])? as u8 * 17;
+            return Some(pack_rgb(r, g, b, bgr));
+        }
+        if h.len() == 6 {
+            return Some(pack_rgb(
+                hex_byte(h[0], h[1])?,
+                hex_byte(h[2], h[3])?,
+                hex_byte(h[4], h[5])?,
+                bgr,
+            ));
+        }
+        return None;
+    }
+    let rest = spec.strip_prefix(b"rgb:")?;
+    let mut parts = rest.split(|&b| b == b'/');
+    let mut vals = [0u8; 3];
+    for v in vals.iter_mut() {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 4 {
+            return None;
+        }
+        let mut n = 0u32;
+        for &d in p {
+            n = (n << 4) | hex_nibble(d)?;
+        }
+        let max = (1u32 << (4 * p.len() as u32)) - 1;
+        *v = ((n * 255 + max / 2) / max) as u8;
+    }
+    Some(pack_rgb(vals[0], vals[1], vals[2], bgr))
 }
 
 impl Ucr {
@@ -245,6 +317,14 @@ impl Ucr {
                 }
             }
         }
+        // OSC 4/10/11 调色板初值:标准 256 色 + 默认白/黑。
+        let mut palette = [0u32; 256];
+        for (i, slot) in palette.iter_mut().enumerate() {
+            let (r, g, b) = palette_rgb(i as u8);
+            *slot = pack_rgb(r, g, b, bgr);
+        }
+        let default_fg = palette[15];
+        let default_bg = palette[0];
         // 影子带:每个像素都会在首次 blit 前被 render_cell_into_band 写满
         // (每格先整块铺背景色,宽字符连第二格一起铺),无需先零初始化。
         // 4MB 的 memset/首次触碰在 TCG 单核下是数秒级开销(实测 band
@@ -289,6 +369,9 @@ impl Ucr {
             blink_on: true,
             blink_ms: 0,
             reply: alloc::vec![],
+            palette,
+            default_fg,
+            default_bg,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -432,25 +515,16 @@ impl Ucr {
     /// ColorSlot → framebuffer u32。Default 色:前景白(15)、背景黑(0);
     /// Palette 经共享 palette_rgb;Rgb 直接取。bgr 由 fb_info 传递。
     fn resolve_color(&self, slot: ColorSlot, is_fg: bool) -> u32 {
-        let (r, g, b) = match slot {
+        match slot {
             ColorSlot::Default => {
                 if is_fg {
-                    palette_rgb(15)
+                    self.default_fg
                 } else {
-                    palette_rgb(0)
+                    self.default_bg
                 }
             }
-            ColorSlot::Palette(n) => palette_rgb(n),
-            ColorSlot::Rgb(r, g, b) => (r, g, b),
-        };
-        // u32 写入 framebuffer 时按小端展开成 4 个字节:
-        //   BGR 屏要求内存 [B,G,R,X] → (r<<16)|(g<<8)|b
-        //   RGB 屏要求内存 [R,G,B,X] → (b<<16)|(g<<8)|r
-        // 与内核 vga.rs 的 resolve_color 同一口径(此前两边都反着写)。
-        if self.bgr {
-            ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-        } else {
-            ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+            ColorSlot::Palette(n) => self.palette[n as usize],
+            ColorSlot::Rgb(r, g, b) => pack_rgb(r, g, b, self.bgr),
         }
     }
 
@@ -812,6 +886,32 @@ impl Ucr {
                     n
                 };
                 let osc = &obuf[..n];
+                // OSC 4/10/11:调色板 / 默认前景 / 默认背景。
+                if let Some(rest) = osc.strip_prefix(b"4;") {
+                    let mut it = rest.split(|&b| b == b';');
+                    while let (Some(idx), Some(spec)) = (it.next(), it.next()) {
+                        if let Ok(i) = core::str::from_utf8(idx).unwrap_or("").trim().parse::<usize>() {
+                            if i < 256 {
+                                if let Some(c) = parse_color(spec, self.bgr) {
+                                    self.palette[i] = c;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(rest) = osc.strip_prefix(b"10;") {
+                    if let Some(c) = parse_color(rest, self.bgr) {
+                        self.default_fg = c;
+                    }
+                    return;
+                }
+                if let Some(rest) = osc.strip_prefix(b"11;") {
+                    if let Some(c) = parse_color(rest, self.bgr) {
+                        self.default_bg = c;
+                    }
+                    return;
+                }
                 // FormaOS 扩展:OSC 50;scale=N —— 运行时字号(1..=4)。
                 if let Some(rest) = osc.strip_prefix(b"50;scale=") {
                     if let Ok(s) = core::str::from_utf8(rest).unwrap_or("").trim().parse::<usize>() {

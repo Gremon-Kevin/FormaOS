@@ -22,7 +22,16 @@ module.exports = {
 
     const lsOut = await sh('ls /System');
     const echoOut = await sh('echo hi_there');
-    const psOut = await sh('ps');
+    // ps 是动态程序：dynlinker 启动在 TCG 下可能晚于提示符返回，
+    // 显式轮询表头，避免按键入时序误判"缺表头"。
+    const psMark = vm.serial().length;
+    await vm.line('ps');
+    let psOut = '';
+    for (let i = 0; i < 100; i++) {
+      psOut = vm.serial().slice(psMark);
+      if (psOut.includes('NAME')) break;
+      await sleep(200);
+    }
 
     noCrash(vm);
     assert(lsOut.includes('bin'), `ls /System 未列出 bin:\n${lsOut}`);

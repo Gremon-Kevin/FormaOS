@@ -1110,10 +1110,8 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     // 读取用户传入的 NUL 结尾路径（最多 4095 字节）。
     let read_path = |ptr: u64| -> Result<alloc::string::String, i32> {
         let mut pbuf = [0u8; 4096];
-        if copy_from_user(ptr, &mut pbuf).is_err() {
-            return Err(EFAULT);
-        }
-        let len = pbuf.iter().position(|&x| x == 0).unwrap_or(pbuf.len());
+        // 按字节读到 NUL：调用方可以传精确长度的 CString，不要求 4 KiB 连续可读。
+        let len = copy_user_str(ptr, &mut pbuf)?;
         alloc::string::String::from_utf8(pbuf[..len].to_vec()).map_err(|_| EFAULT)
     };
     let ret: i32 = match nr {
@@ -1490,12 +1488,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 crate::fpm::syscalls::query_by_id(d as u32)
             } else {
                 let mut kbuf = [0u8; 256];
-                if copy_from_user(a, &mut kbuf).is_err() {
-                    bad_user_ptr = true;
-                    None
-                } else {
-                    let len = kbuf.iter().position(|&x| x == 0).unwrap_or(kbuf.len());
-                    crate::fpm::syscalls::query_by_key(&kbuf[..len])
+                match copy_user_str(a, &mut kbuf) {
+                    Ok(len) => crate::fpm::syscalls::query_by_key(&kbuf[..len]),
+                    Err(_) => {
+                        bad_user_ptr = true;
+                        None
+                    }
                 }
             };
             if bad_user_ptr {
@@ -1525,9 +1523,97 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
             }
         }
         n if n == abi::SYS_BUNDLE_UNINSTALL as u64 => {
+            // a=id；b=孤儿 runtime 数组 out；c=out 长度（字节，可为 0）。
             match crate::fpm::syscalls::uninstall(a as u32) {
-                Ok(()) => 0,
+                Ok((status, orphans)) => {
+                    if status == 1 {
+                        crate::fpm::syscalls::signal_instance(a as u32, 15); // SIGTERM
+                    }
+                    if b != 0 {
+                        // 输出帧：count u32 | id u32 * count（无孤儿时 count=0）。
+                        let mut bytes = alloc::vec::Vec::with_capacity(4 + orphans.len() * 4);
+                        bytes.extend_from_slice(&(orphans.len() as u32).to_le_bytes());
+                        for id in &orphans {
+                            bytes.extend_from_slice(&id.to_le_bytes());
+                        }
+                        if check_user_ptr(b, bytes.len() as u64).is_err()
+                            || (c as usize) < bytes.len()
+                            || copy_to_user(b, &bytes).is_err()
+                        {
+                            return EFAULT as u64;
+                        }
+                    }
+                    status
+                }
                 Err(e) => e,
+            }
+        }
+        n if n == abi::SYS_BUNDLE_SYSTEM_LEASE as u64 => {
+            // a=1 grant / 0 revoke；b=目标 pid；c=update_id 指针（grant 时）。
+            // 仅 PID 1 可调用。
+            if sched::current_pid() != 1 {
+                EPERM
+            } else if a == 0 {
+                crate::fpm::lease::revoke(b as u32);
+                0
+            } else {
+                match read_path(c) {
+                    Ok(update_id) => match crate::fpm::lease::grant(b as u32, &update_id) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    },
+                    Err(e) => e,
+                }
+            }
+        }
+        n if n == abi::SYS_BUNDLE_SET_ACTIVE as u64 => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                match crate::fpm::syscalls::set_active(a as u32) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+        }
+        n if n == abi::SYS_BUNDLE_SET_RUNTIME_BINDING as u64 => {
+            // a=app id；b=u32 数组；c=count。
+            if !crate::security::current().is_root() {
+                EPERM
+            } else if c > 32 {
+                EINVAL
+            } else {
+                let mut raw = [0u8; 32 * 4];
+                let bytes = c as usize * 4;
+                if bytes > 0 && copy_from_user(b, &mut raw[..bytes]).is_err() {
+                    EFAULT
+                } else {
+                    let mut ids = alloc::vec::Vec::with_capacity(c as usize);
+                    for index in 0..c as usize {
+                        let at = index * 4;
+                        ids.push(u32::from_le_bytes([
+                            raw[at],
+                            raw[at + 1],
+                            raw[at + 2],
+                            raw[at + 3],
+                        ]));
+                    }
+                    match crate::fpm::syscalls::set_runtime_binding(a as u32, &ids) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    }
+                }
+            }
+        }
+        n if n == abi::SYS_BUNDLE_SET_FLAGS as u64 => {
+            // a=实例 id；b=mask；c=value。仅 root 可改全局 bundle 标志位。
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                match crate::fpm::syscalls::set_flags(a as u32, b as u32, c as u32) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
             }
         }
         n if n == abi::SYS_BUNDLE_PREPARE as u64 => {
@@ -1551,13 +1637,36 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
             }
         }
         n if n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64 => {
-            // a=manifest 路径；返回实例 id。
-            match read_path(a) {
-                Ok(p) => match crate::fpm::transaction::install_system(&p) {
-                    Ok(id) => id as i32,
+            // a=manifest 路径；返回实例 id。仅 init（PID 1）或持有升级租约的进程。
+            if crate::sched::current_pid() != 1
+                && !crate::fpm::lease::caller_holds_lease()
+            {
+                EPERM
+            } else {
+                match read_path(a) {
+                    Ok(p) => match crate::fpm::transaction::install_system(&p) {
+                        Ok(id) => id as i32,
+                        Err(e) => e,
+                    },
                     Err(e) => e,
-                },
-                Err(e) => e,
+                }
+            }
+        }
+        n if n == abi::SYS_BUNDLE_INSTALL_SYSTEM_INDEX as u64 => {
+            // a=索引路径（/Config/manifests/system.jsonl）；返回登记条数。
+            // 仅 init（PID 1）或持有升级租约的进程。
+            if crate::sched::current_pid() != 1
+                && !crate::fpm::lease::caller_holds_lease()
+            {
+                EPERM
+            } else {
+                match read_path(a) {
+                    Ok(p) => match crate::fpm::transaction::install_system_index(&p) {
+                        Ok(count) => count as i32,
+                        Err(e) => e,
+                    },
+                    Err(e) => e,
+                }
             }
         }
         n if n == abi::SYS_BUNDLE_VERIFY as u64 => {

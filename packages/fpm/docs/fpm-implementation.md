@@ -1,9 +1,18 @@
 # FPM 实现路径
 
-> **当前落地状态（2026-10-26）**：`fpm` / `fpm-selftest` / `fpm-ki4` 已接入镜像构建
-> （`node build.js build` 自动构建，`node build.js fpm` 单独构建），随镜像进入
-> `/System/bin`；`/Config/fpm`、`/Apps/user`、`/Apps/.staged`、`/Runtimes` 由镜像预置。
-> 内核 BundleRegistry、权限策略、A/B 槽位、内核态验签等仍为下方目标态，尚未实现。
+> **当前落地状态（2026-11-17）**：第一阶段内核注册表已落地——`/Config/fpm/registry.db`
+> 为内核独占的 FPMR 帧；7 个公开 syscall（924-930）加上 931/932 已接通；
+> prepare 在用户态 staging 上完成字段校验、manifest hash、Ed25519 验签、
+> 全树文件哈希与 runtime 解析；commit 重读 `final_path` 复核；verify 锁外全量校验；
+> 卸载支持 PendingUninstall + reaper；exec 注入 bundle 凭证并执行 ABI 门。
+> 用户态 `fpm` 已切换到内核注册表（`packages/fpm/core/src/kernel.rs`）。
+> `fpm run` 的用户 bundle 由 dynlinker 通过 AT_EXECFN 识别为内核已验证实例，走 trusted
+> 依赖解析（系统库从 `/System/lib` 加载，bundle 私有库仍受 RUNPATH/策略约束）。
+> 系统工具已改为真正的 system bundle：`/Config/manifests/system.jsonl` 中生成签名 manifest（每行一个），
+> init 启动时调用 `sys_bundle_install_system` 幂等登记；分组为 coreutils、shadow、
+> tools、diskutils、sudo、su、testutils，其余 `/System/bin` 程序各自成包。
+> 仍为目标的：完整权限模型（network/ipc/device/process）、A/B 槽位、系统升级事务、
+> 远程源与索引同步。
 
 ## 十、实现路径
 

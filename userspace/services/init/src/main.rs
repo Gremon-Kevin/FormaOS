@@ -18,6 +18,11 @@ use libsystem::util::{put_str, put_u64};
 
 // ===== 系统调用（保持 ABI 一致） =====
 
+extern "C" {
+    fn fpm_bundle_system_lease(op: u32, pid: u32, update_id: *const u8) -> i64;
+    fn fpm_bundle_install_system_index(path: *const u8) -> i64;
+}
+
 fn fork() -> i64 { unsafe { libc::fork() as i64 } }
 
 fn waitpid_flags(pid: i64, status: &mut i32, flags: i32) -> i64 {
@@ -418,8 +423,69 @@ fn write_bootready() {
     }
 }
 
+/// 升级租约请求（文件协议）：fpm 写 pid/update_id，init 授予后写 granted。
+/// 租约只给 install_system 授权；系统包的内容仍必须通过内核验签与路径校验。
+fn service_lease_requests() {
+    const REQUEST: &str = "/State/fpm/lease.request";
+    const GRANTED: &str = "/State/fpm/lease.granted";
+    let text = match std::fs::read_to_string(REQUEST) {
+        Ok(text) => text,
+        Err(error) => {
+            let code = error.raw_os_error().unwrap_or(0);
+            // 只打印非 ENOENT（轮询常态），避免刷屏。
+            if code != 2 {
+                put_str("[init] lease read err=");
+                put_u64(code as u64);
+                put_str("\n");
+            }
+            return;
+        }
+    };
+    let mut lines = text.lines();
+    let pid: u32 = lines.next().and_then(|value| value.trim().parse().ok()).unwrap_or(0);
+    let update_id = lines.next().unwrap_or("").trim();
+    if pid == 0 || update_id.is_empty() {
+        // 可能是 fpm 正在写 request：不要删除，下一轮再读。
+        return;
+    }
+    let Ok(update) = std::ffi::CString::new(update_id) else {
+        let _ = std::fs::remove_file(REQUEST);
+        return;
+    };
+    let result = unsafe { fpm_bundle_system_lease(1, pid, update.as_ptr() as *const u8) };
+    if result == 0 {
+        let _ = std::fs::write(GRANTED, format!("{pid}\n{update_id}\n"));
+    }
+    let _ = std::fs::remove_file(REQUEST);
+}
+
+/// 从单文件索引 /Config/manifests/system.jsonl 注册 system bundle。
+/// 内核 install_system_index 逐行验签、校验文件树并幂等登记；每行是
+/// 一个独立的签名 manifest，因此单次装载不会削弱包级签名/撤销语义。
+fn register_system_bundles() {
+    const INDEX: &str = "/Config/manifests/system.jsonl";
+    let Ok(term) = std::ffi::CString::new(INDEX) else { return };
+    let result = unsafe { fpm_bundle_install_system_index(term.as_ptr() as *const u8) };
+    put_str("[init] system bundle index ");
+    put_str(INDEX);
+    if result >= 0 {
+        put_str(" ok (");
+        put_u64(result as u64);
+        put_str(" bundle(s))\n");
+    } else {
+        put_str(" failed\n");
+    }
+}
+
+/// SIGUSR1 唤醒处理：fpm 写完租约请求后打断 init 的轮询睡眠。
+extern "C" fn lease_wake(_signum: i32) {}
+
 fn main() {
     put_str("FormaOS init started\n");
+    // 空处理函数只为让内核对睡眠中的 init 产生 EINTR 唤醒（租约请求通知）。
+    unsafe {
+        libc::signal(libc::SIGUSR1, lease_wake as libc::sig_t);
+    }    let _ = std::fs::create_dir("/State/fpm");
     load_environment();
     let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
     let _ = (st1_stats, st1_chmods);
@@ -428,6 +494,7 @@ fn main() {
     migrate_password_to_shadow();
     dump_boot_log();
     write_bootready();
+    register_system_bundles();
 
     // 写窗口已关闭,拉起 sysmgr;login 的 after 门退化为防御性检查。
     let mut ssm_pid = fork();
@@ -442,6 +509,7 @@ fn main() {
     put_str("\n");
 
     loop {
+        service_lease_requests();
         // 回收退出的子进程；sysmgr 退出则重启（sysmgr 自身崩溃由 init 兜底）。
         let mut status = 0i32;
         let pid = waitpid_nohang(-1, &mut status);

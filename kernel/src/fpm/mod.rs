@@ -5,8 +5,12 @@
 // 由 REGISTRY_COMMIT 串行执行 tmp→write→rename（写锁内禁止 FS I/O）。
 pub mod codec;
 pub mod entry;
+pub mod integrity;
 pub mod json;
+pub mod lease;
+pub mod manifest;
 pub mod policy;
+pub mod reaper;
 pub mod syscalls;
 pub mod transaction;
 pub mod trust;
@@ -15,9 +19,14 @@ use crate::sync::{RwLock, SpinLock};
 use crate::fs_driver::FsBackend;
 use alloc::vec::Vec;
 
+/// FPM 内核 ABI 契约（manifest 校验与 exec 门共用）。
+pub use abi::{
+    KERNEL_ABI_MIN_COMPAT, KERNEL_ABI_VERSION, KERNEL_PERMISSION_SCHEMA, TARGET_ARCH,
+};
+
 /// 注册表权威文件与临时文件路径。
-pub const REGISTRY_PATH: &str = "/Config/fpm/registry.kernel";
-pub const REGISTRY_TMP: &str = "/Config/fpm/registry.kernel.tmp";
+pub const REGISTRY_PATH: &str = "/Config/fpm/registry.db";
+pub const REGISTRY_TMP: &str = "/Config/fpm/registry.db.tmp";
 
 /// 全局权威注册表。RwLock::new 为 const fn，可直接静态初始化。
 pub static BUNDLE_REGISTRY: RwLock<entry::BundleRegistry> =
@@ -29,6 +38,12 @@ static REGISTRY_COMMIT: SpinLock<()> = SpinLock::new(());
 /// 启动加载：根 FS 挂载后调用。文件缺失 → 空表；解码失败 → 记日志并保留空表。
 /// 任何情况都不阻塞启动（与用户态 load 缺失返回 default 的降级语义一致）。
 pub fn load_boot() {
+    // 信任链快照在 boot 阶段预热：prepare 只读内存，不依赖锁内 FS I/O。
+    let package_keys = trust::prime();
+    crate::idt::serial_line(&alloc::format!(
+        "[fpm] trust snapshot package_keys={}",
+        package_keys
+    ));
     let backend = FsBackend::for_path(REGISTRY_PATH);
     let size = match backend.stat(REGISTRY_PATH) {
         Ok(st) if !st.is_dir && st.size > 0 => st.size as usize,
@@ -58,13 +73,23 @@ pub fn load_boot() {
         }
     }
     match codec::decode_registry(&buf[..off]) {
-        Ok(reg) => {
+        Ok(mut reg) => {
+            // boot 对账：启动时尚无进程，PendingUninstall 条目直接完成卸载。
+            let reconciled = reaper::reconcile_boot(&mut reg);
             let n = reg.count;
             *BUNDLE_REGISTRY.write() = reg;
             crate::idt::serial_line(
                 &alloc::format!("[fpm] registry loaded count={}", n),
             );
             crate::flight::trace(60, n as u64);
+            if reconciled > 0 {
+                crate::idt::serial_line(
+                    &alloc::format!("[fpm] pending uninstall reconciled={}", reconciled),
+                );
+                if persist_current().is_err() {
+                    crate::idt::serial_line("[fpm] reconcile persist failed");
+                }
+            }
         }
         Err(codec::CodecError::BadChecksum) => {
             crate::idt::serial_line("[fpm] registry checksum bad");
