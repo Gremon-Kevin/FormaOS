@@ -462,6 +462,7 @@ cap_transfer
 console_activate
 console_blink
 console_reply
+console_scroll
 console_size
 console_write
 console_write_kernel

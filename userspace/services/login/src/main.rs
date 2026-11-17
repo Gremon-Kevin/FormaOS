@@ -246,6 +246,8 @@ fn main() {
         if setgid(acct.gid) < 0 || setuid(acct.uid) < 0 { println!("login: cannot switch identity"); exit(1); }
         let _ = unsafe { libc::chdir(acct.home.as_ptr() as *const libc::c_char) };
         setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/System/bin\0");
+        setenv(b"TERM\0", b"xterm-256color\0");
+        setenv(b"TERMINFO\0", b"/System/share/terminfo\0");
         setenv(b"HOME\0", &acct.home);
         let user_bytes = {
             let mut v = user.as_bytes().to_vec();

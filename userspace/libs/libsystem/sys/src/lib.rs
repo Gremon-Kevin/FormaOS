@@ -70,6 +70,8 @@ pub mod api {
         pub fn console_size(cols: *mut u16, rows: *mut u16) -> isize;
         /// 取走 DSR/DA 回复字节;tty 写回 pty master。
         pub fn console_reply(out: *mut u8, len: usize) -> isize;
+        /// 回滚当前屏视图(pages/lines 正数=更早)。
+        pub fn console_scroll(pages: i32, lines: i32) -> isize;
         /// 内核维护 console 直写（SYS_console_write）：fbconsole 渲染器
         /// 未激活（返回 0）且 fd1 镜像失败时的最后兜底。与 `console_write`
         /// （用户态 fbconsole）不同，它只做内核 VGA/串口渲染。

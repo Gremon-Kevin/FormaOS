@@ -127,8 +127,10 @@ struct Ucr {
     cursor_style: u8,
     /// OSC 0/2 设置的终端标题。
     title: Vec<u8>,
-    /// 滚出主屏顶部的行(仅全屏、非 alt screen 时记录)。
+    /// 滚出主屏顶部的行(全屏滚动时记录)。
     history: VecDeque<Vec<Cell>>,
+    /// Alt Screen 自己的回滚历史(全屏程序里也能 Shift+PgUp)。
+    alt_history: VecDeque<Vec<Cell>>,
     /// 视图回滚行数:0=实时,>0=正在看 history 尾部。
     view_offset: usize,
     /// SGR blink 相位:true=可见。每 500ms 由 console_blink() 翻转。
@@ -365,6 +367,7 @@ impl Ucr {
             cursor_style: 0,
             title: alloc::vec![],
             history: VecDeque::new(),
+            alt_history: VecDeque::new(),
             view_offset: 0,
             blink_on: true,
             blink_ms: 0,
@@ -418,26 +421,37 @@ impl Ucr {
         };
         let st = self.style;
         // 行数变少时,被滚出顶部的**可见行**也要进回滚历史,否则字号
-        // 切换会永久吞掉这些行(串口有、屏幕/回滚没有)。alt screen
-        // 里的缩放不污染主屏历史。
-        if !self.alt_active && copy_start > 0 {
+        // 切换会永久吞掉这些行(串口有、屏幕/回滚没有)。Alt Screen 用
+        // 自己的历史。
+        if copy_start > 0 {
+            let hist = if self.alt_active {
+                &mut self.alt_history
+            } else {
+                &mut self.history
+            };
             for r in 0..copy_start {
-                self.history
-                    .push_back(old_cells[r * old_cols..(r + 1) * old_cols].to_vec());
+                hist.push_back(old_cells[r * old_cols..(r + 1) * old_cols].to_vec());
             }
         }
         // 历史行按新列宽截断/补空,回看时不至于几何错位。
-        for row in self.history.iter_mut() {
-            row.resize(cols, Cell::space(st));
-            if row.len() > cols {
-                row.truncate(cols);
+        for hist in [&mut self.history, &mut self.alt_history] {
+            for row in hist.iter_mut() {
+                row.resize(cols, Cell::space(st));
+                if row.len() > cols {
+                    row.truncate(cols);
+                }
+            }
+            while hist.len().saturating_mul(cols) > HISTORY_MAX_CELLS {
+                hist.pop_front();
             }
         }
-        while self.history.len().saturating_mul(cols) > HISTORY_MAX_CELLS {
-            self.history.pop_front();
-        }
-        if self.view_offset > self.history.len() {
-            self.view_offset = self.history.len();
+        let hist_len = if self.alt_active {
+            self.alt_history.len()
+        } else {
+            self.history.len()
+        };
+        if self.view_offset > hist_len {
+            self.view_offset = hist_len;
         }
         // alt screen 中缩放:主屏备份也要按新几何重排(底部对齐),
         // 退出 alt 时才能恢复出正确尺寸的主屏。
@@ -1071,14 +1085,20 @@ impl Ucr {
     fn scroll(&mut self) {
         let top = self.margin_top;
         let bottom = self.margin_bottom;
-        // 全屏主屏滚动才进回滚历史(DECSTBM 区域滚动/alt screen 不记录)。
-        if !self.alt_active && top == 0 && bottom + 1 >= self.rows {
-            self.history.push_back(self.cells[0..self.cols].to_vec());
-            while self.history.len().saturating_mul(self.cols) > HISTORY_MAX_CELLS {
-                self.history.pop_front();
+        // 全屏滚动才进回滚历史(DECSTBM 区域滚动不记录)。Alt Screen 有
+        // 自己的历史,全屏程序里也能回滚。
+        if top == 0 && bottom + 1 >= self.rows {
+            let hist = if self.alt_active {
+                &mut self.alt_history
+            } else {
+                &mut self.history
+            };
+            hist.push_back(self.cells[0..self.cols].to_vec());
+            while hist.len().saturating_mul(self.cols) > HISTORY_MAX_CELLS {
+                hist.pop_front();
             }
-            if self.view_offset > self.history.len() {
-                self.view_offset = self.history.len();
+            if self.view_offset > hist.len() {
+                self.view_offset = hist.len();
             }
         }
         for r in (top + 1)..=bottom {
@@ -1262,9 +1282,13 @@ impl Ucr {
     /// 取当前视图某行的单元格:view_offset>0 时顶部行来自 history。
     fn view_cell(&self, row: usize, col: usize) -> Cell {
         if row < self.view_offset {
-            let hi = self.history.len() - self.view_offset + row;
-            self.history
-                .get(hi)
+            let hist = if self.alt_active {
+                &self.alt_history
+            } else {
+                &self.history
+            };
+            let hi = hist.len() - self.view_offset + row;
+            hist.get(hi)
                 .and_then(|r| r.get(col))
                 .copied()
                 .unwrap_or_else(|| Cell::space(self.style))
@@ -1295,7 +1319,12 @@ impl Ucr {
 
     /// 视图回滚:delta>0 往历史尾部方向(更早),单位=页或行。
     fn scroll_view(&mut self, delta_pages: i32, delta_lines: i32, page: bool) -> bool {
-        if self.alt_active || self.history.is_empty() {
+        let hist_len = if self.alt_active {
+            self.alt_history.len()
+        } else {
+            self.history.len()
+        };
+        if hist_len == 0 {
             return false;
         }
         let unit = if page {
@@ -1307,7 +1336,7 @@ impl Ucr {
         if delta == 0 {
             return false;
         }
-        let max = self.history.len() as i32;
+        let max = hist_len as i32;
         let next = (self.view_offset as i32 + delta).clamp(0, max);
         if next as usize == self.view_offset {
             return false;
@@ -1505,6 +1534,8 @@ impl Ucr {
         self.saved_cursor = (self.row, self.col);
         self.cells = alloc::vec![Cell::space(self.style); self.cols * self.rows];
         self.alt_active = true;
+        self.alt_history.clear();
+        self.view_offset = 0;
         self.row = 0;
         self.col = 0;
         self.margin_top = 0;
@@ -1519,6 +1550,7 @@ impl Ucr {
         }
         self.cells = core::mem::take(&mut self.main_cells);
         self.alt_active = false;
+        self.view_offset = 0;
         self.row = self.saved_cursor.0.min(self.rows - 1);
         self.col = self.saved_cursor.1.min(self.cols - 1);
         self.margin_top = 0;
@@ -1647,6 +1679,23 @@ pub extern "C" fn console_reply(out: *mut u8, len: usize) -> isize {
         core::ptr::copy_nonoverlapping(ucr.reply.as_ptr(), out, n);
         ucr.reply.drain(..n);
         n as isize
+    }
+}
+
+/// 回滚当前屏(主屏或 Alt Screen)的视图。tty 在输入层拦截
+/// Shift+PgUp/PgDn/Up/Down 后直接调用;pages/lines 正数=更早。
+#[no_mangle]
+pub extern "C" fn console_scroll(pages: i32, lines: i32) -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        let mut did = false;
+        if pages != 0 {
+            did |= ucr.scroll_view(pages, 0, true);
+        }
+        if lines != 0 {
+            did |= ucr.scroll_view(0, lines, false);
+        }
+        if did { 1 } else { 0 }
     }
 }
 

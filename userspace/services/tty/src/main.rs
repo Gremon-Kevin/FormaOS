@@ -285,9 +285,44 @@ fn sync_winsize(mfd: libc::c_int, last: &mut (u16, u16)) {
     }
 }
 
+/// 识别 Shift+PgUp/PgDn / Shift+Up/Down 的完整编码。
+fn match_scroll(b: &[u8]) -> Option<(i32, i32, usize)> {
+    const PATS: [(&[u8], i32, i32); 4] = [
+        (b"\x1b[5;2~", 1, 0),
+        (b"\x1b[6;2~", -1, 0),
+        (b"\x1b[1;2A", 0, 1),
+        (b"\x1b[1;2B", 0, -1),
+    ];
+    for (pat, pages, lines) in PATS {
+        if b.starts_with(pat) {
+            return Some((pages, lines, pat.len()));
+        }
+    }
+    None
+}
+
+/// 从一批键盘字节里摘掉滚动键并直接滚动 UCR(前台程序运行中也可用)。
+/// 内核一次键事件会把整条 6 字节序列写进 kbdout,所以这里只做贪心匹配。
+fn filter_scroll(inp: &[u8], out: &mut [u8]) -> usize {
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i < inp.len() {
+        if let Some((pages, lines, used)) = match_scroll(&inp[i..]) {
+            let _ = unsafe { libsystem::api::console_scroll(pages, lines) };
+            i += used;
+        } else {
+            if o < out.len() {
+                out[o] = inp[i];
+                o += 1;
+            }
+            i += 1;
+        }
+    }
+    o
+}
+
 /// DSR/DA 回复写回 pty master(应用从 stdin 读)。
-fn drain_console_replies(mfd: libc::c_int) {
-    let mut buf = [0u8; 128];
+fn drain_console_replies(mfd: libc::c_int) {    let mut buf = [0u8; 128];
     loop {
         let n = unsafe { libsystem::api::console_reply(buf.as_mut_ptr(), buf.len()) };
         if n <= 0 {
@@ -715,8 +750,17 @@ fn main() {
         staged!(6, { sync_line_state(mfd as u32, &mut st) });
         let mut ebuf = [0u8; 512];
         let mut elen = 0usize;
-        while let Some(ch) = kbd_char() {
+        let mut kraw = [0u8; 256];
+        let mut krawlen = 0usize;
+        while krawlen < kraw.len() {
+            let Some(ch) = kbd_char() else { break };
             IN_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            kraw[krawlen] = ch;
+            krawlen += 1;
+        }
+        let mut kfilt = [0u8; 256];
+        let kfn = filter_scroll(&kraw[..krawlen], &mut kfilt);
+        for &ch in &kfilt[..kfn] {
             if ebuf.len() - elen < 3 {
                 staged!(7, { out_serial_gpu(&ebuf[..elen]) });
                 elen = 0;

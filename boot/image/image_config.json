@@ -667,6 +667,10 @@
     {
       "host_path": "assets/fonts/SymbolsNerdFont-Regular.ttf",
       "target_path": "/System/fonts/SymbolsNerdFont-Regular.ttf"
+    },
+    {
+      "host_path": "boot/image/terminfo/xterm-256color",
+      "target_path": "/System/share/terminfo/78/xterm-256color"
     }
   ],
   "test_programs": {
