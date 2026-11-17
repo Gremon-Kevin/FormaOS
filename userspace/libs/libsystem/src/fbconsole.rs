@@ -134,6 +134,8 @@ struct Ucr {
     /// SGR blink 相位:true=可见。每 500ms 由 console_blink() 翻转。
     blink_on: bool,
     blink_ms: u64,
+    /// DSR/DA 查询的回复字节(tty 负责写回 pty 输入侧)。
+    reply: Vec<u8>,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -286,6 +288,7 @@ impl Ucr {
             view_offset: 0,
             blink_on: true,
             blink_ms: 0,
+            reply: alloc::vec![],
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -1012,6 +1015,139 @@ impl Ucr {
         self.full_redraw = true;
     }
 
+    /// 行内宽字符配对清理:移位/删除/插入把宽字对切断时,把残缺格变空格。
+    fn sanitize_row(&mut self, row: usize) {
+        let base = row * self.cols;
+        for c in 0..self.cols {
+            let cell = self.cells[base + c];
+            if cell.wide_next {
+                let ok = c > 0 && self.cells[base + c - 1].wide;
+                if !ok {
+                    self.cells[base + c] = Cell::space(self.style);
+                }
+            }
+            if cell.wide {
+                let ok = c + 1 < self.cols && self.cells[base + c + 1].wide_next;
+                if !ok {
+                    self.cells[base + c] = Cell::space(self.style);
+                }
+            }
+        }
+    }
+
+    fn insert_lines(&mut self, n: usize) {
+        let top = self.margin_top.max(self.row.min(self.margin_bottom));
+        let bottom = self.margin_bottom;
+        if top > bottom || n == 0 {
+            return;
+        }
+        let n = n.min(bottom - top + 1);
+        for r in (top..=bottom).rev() {
+            for c in 0..self.cols {
+                let src = r.saturating_sub(n);
+                self.cells[r * self.cols + c] = if r >= top + n {
+                    self.cells[src * self.cols + c]
+                } else {
+                    Cell::space(self.style)
+                };
+            }
+        }
+        for r in top..=bottom {
+            self.sanitize_row(r);
+            self.dirty[r] = true;
+        }
+        self.full_redraw = true;
+    }
+
+    fn delete_lines(&mut self, n: usize) {
+        let top = self.margin_top.max(self.row.min(self.margin_bottom));
+        let bottom = self.margin_bottom;
+        if top > bottom || n == 0 {
+            return;
+        }
+        let n = n.min(bottom - top + 1);
+        for r in top..=bottom {
+            for c in 0..self.cols {
+                self.cells[r * self.cols + c] =
+                    if r + n <= bottom { self.cells[(r + n) * self.cols + c] } else { Cell::space(self.style) };
+            }
+        }
+        for r in top..=bottom {
+            self.sanitize_row(r);
+            self.dirty[r] = true;
+        }
+        self.full_redraw = true;
+    }
+
+    fn insert_chars(&mut self, n: usize) {
+        if n == 0 || self.col >= self.cols {
+            return;
+        }
+        let row = self.row;
+        let base = row * self.cols;
+        let n = n.min(self.cols - self.col);
+        for c in (self.col..self.cols).rev() {
+            self.cells[base + c] = if c >= self.col + n {
+                self.cells[base + c - n]
+            } else {
+                Cell::space(self.style)
+            };
+        }
+        self.sanitize_row(row);
+        self.dirty[row] = true;
+        self.full_redraw = true;
+    }
+
+    fn delete_chars(&mut self, n: usize) {
+        if n == 0 || self.col >= self.cols {
+            return;
+        }
+        let row = self.row;
+        let base = row * self.cols;
+        let n = n.min(self.cols - self.col);
+        for c in self.col..self.cols {
+            self.cells[base + c] = if c + n < self.cols {
+                self.cells[base + c + n]
+            } else {
+                Cell::space(self.style)
+            };
+        }
+        self.sanitize_row(row);
+        self.dirty[row] = true;
+        self.full_redraw = true;
+    }
+
+    fn erase_chars(&mut self, n: usize) {
+        let row = self.row;
+        let base = row * self.cols;
+        let end = (self.col + n).min(self.cols);
+        for c in self.col..end {
+            self.cells[base + c] = Cell::space(self.style);
+        }
+        self.sanitize_row(row);
+        self.dirty[row] = true;
+        self.full_redraw = true;
+    }
+
+    fn push_num(&mut self, mut v: usize) {
+        let mut buf = [0u8; 12];
+        let mut n = 0usize;
+        if v == 0 {
+            buf[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 && n < buf.len() {
+                buf[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            self.reply.push(buf[n]);
+        }
+    }
+
     /// 有新的可见输出:视图从回滚态回到实时(标准终端行为)。
     fn snap_view(&mut self) {
         if self.view_offset != 0 {
@@ -1126,6 +1262,44 @@ impl Ucr {
             b'm' => {
                 // 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
                 self.ansi.apply_sgr(&mut self.style);
+            }
+            // IL/DL/ICH/DCH/ECH(TUI 编辑器/刷新常用的行/字符编辑)。
+            b'L' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1);
+                self.insert_lines(n);
+            }
+            b'M' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1);
+                self.delete_lines(n);
+            }
+            b'@' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1);
+                self.insert_chars(n);
+            }
+            b'P' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1);
+                self.delete_chars(n);
+            }
+            b'X' => {
+                let n = self.ansi.get_param_opt(0).unwrap_or(1).max(1);
+                self.erase_chars(n);
+            }
+            // DSR:CSI 5n -> 状态,CSI 6n -> 光标位置报告。
+            b'n' => match self.ansi.get_param_opt(0).unwrap_or(0) {
+                5 => self.reply.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    self.reply.extend_from_slice(b"\x1b[");
+                    self.push_num(self.row + 1);
+                    self.reply.push(b';');
+                    self.push_num(self.col + 1);
+                    self.reply.push(b'R');
+                }
+                _ => {}
+            },
+            // DA:主设备属性(VT100 + 颜色/ANSI)。
+            b'c' => {
+                self.reply
+                    .extend_from_slice(b"\x1b[?62;1;2;6;9;15;22c");
             }
             // DECSTBM:ESC [ top ; bottom r,设置滚动区域(参数 1-based)。
             b'r' if !subparam => {
@@ -1336,6 +1510,44 @@ pub extern "C" fn console_blink() -> isize {
         }
     }
     0
+}
+
+/// 当前 UCR 网格尺寸(OSC 50 改字号后会变);tty 用它同步 pty winsize。
+/// 返回 1=成功,0=未接管。
+#[no_mangle]
+pub extern "C" fn console_size(cols: *mut u16, rows: *mut u16) -> isize {
+    unsafe {
+        if let Some(ucr) = UCR.as_ref() {
+            if !cols.is_null() {
+                *cols = ucr.cols as u16;
+            }
+            if !rows.is_null() {
+                *rows = ucr.rows as u16;
+            }
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// 取走 DSR/DA 的回复字节(tty 写回 pty master,应用从 stdin 读到)。
+/// 返回写入 out 的字节数;0=无回复。out 不足时保留剩余,下次继续。
+#[no_mangle]
+pub extern "C" fn console_reply(out: *mut u8, len: usize) -> isize {
+    if out.is_null() || len == 0 {
+        return 0;
+    }
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        let n = ucr.reply.len().min(len);
+        if n == 0 {
+            return 0;
+        }
+        core::ptr::copy_nonoverlapping(ucr.reply.as_ptr(), out, n);
+        ucr.reply.drain(..n);
+        n as isize
+    }
 }
 
 /// 显式激活用户态渲染器(tty 启动期调用):单入口单出口收敛——拉丁

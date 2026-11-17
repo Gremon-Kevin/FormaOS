@@ -50,6 +50,8 @@ const SC_E0: u8 = 0xE0; // extended prefix
 static SHIFT: AtomicBool = AtomicBool::new(false);
 static CAPSLOCK: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicBool = AtomicBool::new(false);
+/// Alt(左 Alt 0x38;右 Alt 走 E0 0x38)。Alt+字符编码为 ESC 前缀。
+static ALT: AtomicBool = AtomicBool::new(false);
 /// 上一字节是 0xE0 前缀
 static E0: AtomicBool = AtomicBool::new(false);
 
@@ -70,6 +72,12 @@ pub enum KeyEvent {
     End,
     PageUp,
     PageDown,
+    /// F1..F12。
+    Func(u8),
+    /// Insert。
+    Insert,
+    /// Shift+Tab。
+    BackTab,
     CtrlChar(u8), // Ctrl+<letter>, letter = lowercase ascii
     Unknown,
 }
@@ -83,14 +91,21 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
 
     // Handle extended (E0-prefixed) scancodes
     if E0.swap(false, Ordering::Relaxed) {
-        // 右 Ctrl 释放码 E0 0x9D(存量修复:此前被 0x80 break 分支提前吞掉,
-        // 下方 0x9D 清除臂不可达——按一次右 Ctrl 后 ctrl 永久卡住)。
+        // 右 Ctrl / 右 Alt 的 make/break。
         if sc == 0x9D {
             CTRL.store(false, Ordering::Relaxed);
             return None;
         }
+        if sc == 0xB8 {
+            ALT.store(false, Ordering::Relaxed);
+            return None;
+        }
         if sc == 0x1D {
             CTRL.store(true, Ordering::Relaxed);
+            return None;
+        }
+        if sc == 0x38 {
+            ALT.store(true, Ordering::Relaxed);
             return None;
         }
         // Break codes for extended keys (sc | 0x80)
@@ -105,6 +120,7 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
             0x47 => KeyEvent::Home,
             0x4F => KeyEvent::End,
             0x53 => KeyEvent::Delete,
+            0x52 => KeyEvent::Insert,
             0x49 => KeyEvent::PageUp,
             0x51 => KeyEvent::PageDown,
             _ => KeyEvent::Unknown,
@@ -118,6 +134,10 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
     }
     if sc == SC_LCTRL_BREAK {
         CTRL.store(false, Ordering::Relaxed);
+        return None;
+    }
+    if sc == 0xB8 {
+        ALT.store(false, Ordering::Relaxed);
         return None;
     }
     if sc & 0x80 != 0 {
@@ -138,7 +158,17 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
             CTRL.store(true, Ordering::Relaxed);
             return None;
         }
+        0x38 => {
+            ALT.store(true, Ordering::Relaxed);
+            return None;
+        }
         0x01 => return Some(KeyEvent::Escape),
+        // F1..F10(0x3B..0x44)、F11/F12(0x57/0x58)。
+        0x3B..=0x44 => return Some(KeyEvent::Func(sc - 0x3B + 1)),
+        0x57 => return Some(KeyEvent::Func(11)),
+        0x58 => return Some(KeyEvent::Func(12)),
+        // Shift+Tab = backtab。
+        0x0F if SHIFT.load(Ordering::Relaxed) => return Some(KeyEvent::BackTab),
         _ => {}
     }
 
@@ -195,4 +225,9 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
 /// 带修饰的 CSI,供 shell 的 console 回滚使用)。
 pub fn shift_down() -> bool {
     SHIFT.load(Ordering::Relaxed)
+}
+
+/// Alt 当前是否按下(Alt+字符编码为 ESC 前缀)。
+pub fn alt_down() -> bool {
+    ALT.load(Ordering::Relaxed)
 }

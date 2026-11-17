@@ -25,9 +25,33 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+/// 发查询序列并读回 pty 输入侧的回复(DSR/DA 验收)。
+fn query(lock: &mut std::io::StdoutLock<'_>, seq: &[u8], want: &[u8]) -> bool {
+    let _ = lock.write_all(seq);
+    let _ = lock.flush();
+    let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut pfd, 1, 1000) } <= 0 {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    n > 0 && buf[..n as usize].starts_with(want)
+}
+
 fn main() {
     let out = std::io::stdout();
     let mut lock = out.lock();
+
+    // DSR / DA 查询:回复必须从 stdin 读回来(tty 写回 pty master)。
+    let dsr = query(&mut lock, b"\x1b[6n", b"\x1b[");
+    let da = query(&mut lock, b"\x1b[c", b"\x1b[?");
+    if dsr {
+        let _ = lock.write_all(b"TERMCSI: DSR-OK\r\n");
+    }
+    if da {
+        let _ = lock.write_all(b"TERMCSI: DA-OK\r\n");
+    }
+    let _ = lock.flush();
 
     // Alt Screen + 清屏。
     w(&mut lock, b"\x1b[?1049h\x1b[2J\x1b[H\x1b[0m");
@@ -73,6 +97,21 @@ fn main() {
     w(&mut lock, b"\x1b[?1049l");
     marker(&mut lock, b"TERMCSI: MAIN");
     pause(1200);
+
+    // ---- IL/DL/ICH/DCH/ECH 最终状态验收 ----
+    w(&mut lock, b"\x1b[?1049h\x1b[2J\x1b[H");
+    // row0: ABCDE -> ICH(2)@1 -> DCH(1)@1 -> ECH(1)@0 => "  BCDE"
+    w(&mut lock, b"ABCDE");
+    w(&mut lock, b"\x1b[1;2H\x1b[2@");
+    w(&mut lock, b"\x1b[1;2H\x1b[1P");
+    w(&mut lock, b"\x1b[1;1H\x1b[1X");
+    // row4: XYZ -> IL(1) 下移 -> DL(1) 复原
+    w(&mut lock, b"\x1b[10;1HXYZ");
+    w(&mut lock, b"\x1b[10;1H\x1b[1L");
+    w(&mut lock, b"\x1b[10;1H\x1b[1M");
+    marker(&mut lock, b"TERMCSI: EDIT");
+    pause(1500);
+    w(&mut lock, b"\x1b[?1049l");
 
     // ---- 字号:每次清屏后左上角画整块 █,JS 用其像素尺寸校验网格 ----
     w(&mut lock, b"\x1b[?1049h");

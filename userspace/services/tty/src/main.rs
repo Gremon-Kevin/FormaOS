@@ -255,6 +255,50 @@ fn exit(code: i64) -> ! {
 
 // ===== 输出：ONLCR 变换后写串口 =====
 
+/// TIOCSWINSZ(与 libc 的 TIOCGWINSZ 配对);SIGWINCH=28。
+const TIOCSWINSZ: libc::c_ulong = 0x5414;
+const SIGWINCH: libc::c_int = 28;
+
+/// OSC 50 改字号后 UCR 网格会变;同步 pty winsize 并通知前台进程组。
+fn sync_winsize(mfd: libc::c_int, last: &mut (u16, u16)) {
+    let (mut cols, mut rows) = (0u16, 0u16);
+    if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } != 1
+        || cols == 0
+        || rows == 0
+    {
+        return;
+    }
+    if (cols, rows) == *last {
+        return;
+    }
+    *last = (cols, rows);
+    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::ioctl(mfd, TIOCSWINSZ, &ws as *const libc::winsize) } == 0 {
+        let mut pgid: i32 = 0;
+        if unsafe {
+            libc::ioctl(mfd, TIOCGPGRP as libc::c_ulong, &mut pgid as *mut i32)
+        } >= 0
+            && pgid > 0
+        {
+            let _ = unsafe { libc::kill(-pgid, SIGWINCH) };
+        }
+    }
+}
+
+/// DSR/DA 回复写回 pty master(应用从 stdin 读)。
+fn drain_console_replies(mfd: libc::c_int) {
+    let mut buf = [0u8; 128];
+    loop {
+        let n = unsafe { libsystem::api::console_reply(buf.as_mut_ptr(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        let _ = unsafe {
+            libc::write(mfd, buf.as_ptr() as *const libc::c_void, n as usize)
+        };
+    }
+}
+
 /// 串口 + GPU 双写。
 /// GPU 面:字体渲染/字形 LRU/宽字符判定全在用户态(libsystem fbconsole
 /// UCR,懒接管;返回 0 = 渲染器未就绪,此时由内核 Terminus 维护
@@ -560,9 +604,12 @@ fn main() {
     // 这里改成"暂停 ~500ms（50 轮 × 10ms poll）再试"：既能避免 poll 永久
     // 就绪导致的空转，又能在对端恢复后重新启用。
     let mut stdin_skip_iters: u32 = 0;
+    let mut last_ws = (0u16, 0u16);
     loop {
         // SGR blink 心跳(fbconsole 内部 500ms 节流;无 blink 格时只扫一遍网格)。
         let _ = unsafe { libsystem::api::console_blink() };
+        // 字号/网格变化 → 同步 pty winsize 并给前台进程组 SIGWINCH。
+        sync_winsize(mfd as i32, &mut last_ws);
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
         // 内核超时 poll 定时睡眠（不 spin）：无事件时线程进入 Blocked，
         // init 看门狗按"全阻塞"重置计数，不会误杀；键盘延迟 <= 1ms。
@@ -600,6 +647,7 @@ fn main() {
             });
             if n > 0 {
                 staged!(3, { out_transform_and_write(&buf[..n as usize]) });
+                drain_console_replies(mfd as i32);
             }
         }
         if stdin_open && pr > 0 && pfds[1].revents & (libc::POLLIN | 0x0010) != 0 {

@@ -95,6 +95,10 @@ module.exports = {
     const mark = vm.serial().length;
     await vm.line('termcsi', { wait: false });
 
+    // DSR / DA 回复链路。
+    await waitMarker(vm, mark, 'TERMCSI: DSR-OK');
+    await waitMarker(vm, mark, 'TERMCSI: DA-OK');
+
     // --- S(2) 区域上滚:S(20;1) -> (18;1),区域外 O 不动 ---
     await waitMarker(vm, mark, 'TERMCSI: S');
     await sleep(300);
@@ -137,6 +141,15 @@ module.exports = {
       if (n > 3) { if (!inBand) { bands++; inBand = true; } } else inBand = false;
     }
     assert(bands >= 3, `主屏恢复后内容过少(条带=${bands})`);
+
+    // --- IL/DL/ICH/DCH/ECH 最终状态 ---
+    await waitMarker(vm, mark, 'TERMCSI: EDIT');
+    await sleep(300);
+    ppm = readPPM(await shot(vm, '_dbg_termcsi_edit.ppm'));
+    assert(countCell(ppm, 2, 0, 0) === 0, 'ECH/DCH: 第 0 列应为空');
+    for (const [r, c, name] of [[0, 2, 'B'], [0, 3, 'C'], [0, 4, 'D'], [0, 5, 'E'], [9, 0, 'X'], [9, 1, 'Y'], [9, 2, 'Z']]) {
+      assert(countCell(ppm, 2, r, c) > 5, `编辑后 ${name} 不在 (${r},${c})`);
+    }
 
     // --- 字号:SCALE1 / SCALE3 / SCALE0 下 █ 的像素尺寸 ---
     const sizes = [];

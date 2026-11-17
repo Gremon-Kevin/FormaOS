@@ -82,9 +82,14 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
     use crate::keyboard::KeyEvent;
     match ev {
         KeyEvent::Char(seq) => {
-            let len = seq.len().min(out.len());
-            out[..len].copy_from_slice(&seq[..len]);
-            n = len;
+            let mut off = 0usize;
+            if crate::keyboard::alt_down() {
+                out[0] = 0x1b;
+                off = 1;
+            }
+            let len = seq.len().min(out.len() - off);
+            out[off..off + len].copy_from_slice(&seq[..len]);
+            n = off + len;
         }
         KeyEvent::Escape => {
             out[0] = 0x1b;
@@ -145,6 +150,34 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
                 out[..4].copy_from_slice(b"\x1b[6~");
                 n = 4;
             }
+        }
+        KeyEvent::Func(k) => {
+            let seq: &[u8] = match k {
+                1 => b"\x1bOP",
+                2 => b"\x1bOQ",
+                3 => b"\x1bOR",
+                4 => b"\x1bOS",
+                5 => b"\x1b[15~",
+                6 => b"\x1b[17~",
+                7 => b"\x1b[18~",
+                8 => b"\x1b[19~",
+                9 => b"\x1b[20~",
+                10 => b"\x1b[21~",
+                11 => b"\x1b[23~",
+                12 => b"\x1b[24~",
+                _ => b"",
+            };
+            let len = seq.len().min(out.len());
+            out[..len].copy_from_slice(&seq[..len]);
+            n = len;
+        }
+        KeyEvent::Insert => {
+            out[..4].copy_from_slice(b"\x1b[2~");
+            n = 4;
+        }
+        KeyEvent::BackTab => {
+            out[..3].copy_from_slice(b"\x1b[Z");
+            n = 3;
         }
         KeyEvent::CtrlChar(c) => {
             out[0] = c - b'a' + 1;
