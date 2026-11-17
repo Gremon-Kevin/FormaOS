@@ -123,6 +123,15 @@ module.exports = {
     await run('fontsize 0');
     await run('echo font-ok');
 
+    // 8) 内部剪贴板:设置/查看 + Ctrl+Shift+V 粘贴(bracketed paste)
+    await run('clipboard set echo PASTE-OK');
+    await run('clipboard');
+    vm.serialSock.write('\x1b[118;6u');
+    await sleep(400);
+    vm.serialSock.write('\r');
+    await sleep(600);
+    await run('echo after-paste');
+
     const g2 = await vm.vga();
     noCrash(vm);
     vgaHas(g2, 'xyz-def');
@@ -131,6 +140,8 @@ module.exports = {
     vgaHas(g2, 'GOT-TERM');
     vgaHas(g2, 'still-alive');
     vgaHas(g2, 'font-ok');
+    vgaHas(g2, 'PASTE-OK');
+    vgaHas(g2, 'after-paste');
 
     // 6) trap EXIT:注册后退出,串口必须出现 trap 输出(拼接保证不靠回显)
     await run("trap 'echo TRAP-''RAN' EXIT");

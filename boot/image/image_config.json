@@ -795,6 +795,7 @@
       "termfeat",
       "termstyle",
       "termcsi",
+      "clipdemo",
       "netstd",
       "nettcp",
       "fputest",

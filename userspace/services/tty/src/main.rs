@@ -65,6 +65,125 @@ fn sys_pty_query(buf: &mut [u8]) -> i32 {
 // ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
 
 static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
+static mut MOUSE_PTR: *mut u8 = core::ptr::null_mut();
+
+fn mouse_init() -> bool {
+    unsafe {
+        if !MOUSE_PTR.is_null() {
+            return true;
+        }
+        let shm = devmgr_lookup(b"usbmouse\0");
+        if shm <= 0 {
+            return false;
+        }
+        let va = devmgr_attach(shm as u64);
+        if va <= 0 {
+            return false;
+        }
+        let cap = core::ptr::read_volatile((va as *const u32).add(2)) as u32;
+        if cap < 16 || cap > (1 << 20) || !cap.is_power_of_two() {
+            return false;
+        }
+        MOUSE_PTR = va as *mut u8;
+        true
+    }
+}
+
+/// 取一条 usbmouse 报表:(x, y, btn, dz);无数据返回 None。
+fn mouse_next() -> Option<(u16, u16, u8, i8)> {
+    unsafe {
+        let p = MOUSE_PTR;
+        if p.is_null() {
+            return None;
+        }
+        let head = core::ptr::read_volatile(p as *const u32);
+        let tail = core::ptr::read_volatile((p as *const u32).add(1));
+        if head == tail {
+            return None;
+        }
+        let cap = core::ptr::read_volatile((p as *const u32).add(2)) as u32;
+        let rd = |i: u32| core::ptr::read_volatile(p.add(16 + ((head + i) & (cap - 1)) as usize));
+        let btn = rd(0);
+        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
+        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
+        let dz = rd(5) as i8;
+        let next = (head + 8) & (cap - 1);
+        core::ptr::write_volatile(p as *mut u32, next);
+        Some((x, y, btn, dz))
+    }
+}
+
+/// 内部剪贴板:/State/clipboard(UTF-8 文本)。
+const CLIP_PATH: &[u8] = b"/State/clipboard\0";
+
+fn clipboard_save(data: &[u8]) {
+    unsafe {
+        let fd = libc::open(
+            CLIP_PATH.as_ptr() as *const libc::c_char,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            0o644 as libc::c_uint,
+        );
+        if fd < 0 {
+            return;
+        }
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = libc::write(
+                fd,
+                data[off..].as_ptr() as *const libc::c_void,
+                data.len() - off,
+            );
+            if n <= 0 {
+                break;
+            }
+            off += n as usize;
+        }
+        libc::close(fd);
+    }
+}
+
+fn clipboard_load(buf: &mut [u8]) -> usize {
+    unsafe {
+        let fd = libc::open(CLIP_PATH.as_ptr() as *const libc::c_char, libc::O_RDONLY);
+        if fd < 0 {
+            return 0;
+        }
+        let mut n = 0usize;
+        while n < buf.len() {
+            let r = libc::read(fd, buf[n..].as_mut_ptr() as *mut libc::c_void, buf.len() - n);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        libc::close(fd);
+        n
+    }
+}
+
+fn copy_selection_to_clipboard() {
+    let mut buf = vec![0u8; 16384];
+    let n = unsafe { libsystem::api::console_selection_copy(buf.as_mut_ptr(), buf.len()) };
+    if n > 0 {
+        clipboard_save(&buf[..n as usize]);
+    }
+}
+
+fn paste_clipboard(mfd: i32) {
+    let mut buf = vec![0u8; 16384];
+    let n = clipboard_load(&mut buf);
+    if n == 0 {
+        return;
+    }
+    // bracketed paste:让 shell/编辑器把多行内容当字面粘贴,不立即执行。
+    let begin = b"\x1b[200~";
+    let end = b"\x1b[201~";
+    unsafe {
+        libc::write(mfd, begin.as_ptr() as *const libc::c_void, begin.len());
+        libc::write(mfd, buf.as_ptr() as *const libc::c_void, n);
+        libc::write(mfd, end.as_ptr() as *const libc::c_void, end.len());
+    }
+}
 
 fn kbdout_init() -> bool {
     unsafe {
@@ -285,30 +404,55 @@ fn sync_winsize(mfd: libc::c_int, last: &mut (u16, u16)) {
     }
 }
 
-/// 识别 Shift+PgUp/PgDn / Shift+Up/Down 的完整编码。
-fn match_scroll(b: &[u8]) -> Option<(i32, i32, usize)> {
-    const PATS: [(&[u8], i32, i32); 4] = [
+enum KeyAction {
+    Scroll(i32, i32),
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// 识别 Shift+滚动键与 Ctrl+Shift+C/X/V。
+fn match_key(b: &[u8]) -> Option<(KeyAction, usize)> {
+    const SCROLL: [(&[u8], i32, i32); 4] = [
         (b"\x1b[5;2~", 1, 0),
         (b"\x1b[6;2~", -1, 0),
         (b"\x1b[1;2A", 0, 1),
         (b"\x1b[1;2B", 0, -1),
     ];
-    for (pat, pages, lines) in PATS {
+    for (pat, pages, lines) in SCROLL {
         if b.starts_with(pat) {
-            return Some((pages, lines, pat.len()));
+            return Some((KeyAction::Scroll(pages, lines), pat.len()));
         }
+    }
+    if b.starts_with(b"\x1b[99;6u") {
+        return Some((KeyAction::Copy, 8));
+    }
+    if b.starts_with(b"\x1b[120;6u") {
+        return Some((KeyAction::Cut, 9));
+    }
+    if b.starts_with(b"\x1b[118;6u") {
+        return Some((KeyAction::Paste, 9));
     }
     None
 }
 
-/// 从一批键盘字节里摘掉滚动键并直接滚动 UCR(前台程序运行中也可用)。
-/// 内核一次键事件会把整条 6 字节序列写进 kbdout,所以这里只做贪心匹配。
-fn filter_scroll(inp: &[u8], out: &mut [u8]) -> usize {
+/// 从一批键盘字节里摘掉滚动/剪贴板快捷键;其余字节原样返回。
+fn filter_keys(inp: &[u8], out: &mut [u8], mfd: i32) -> usize {
     let mut i = 0usize;
     let mut o = 0usize;
     while i < inp.len() {
-        if let Some((pages, lines, used)) = match_scroll(&inp[i..]) {
-            let _ = unsafe { libsystem::api::console_scroll(pages, lines) };
+        if let Some((act, used)) = match_key(&inp[i..]) {
+            match act {
+                KeyAction::Scroll(pages, lines) => {
+                    let _ = unsafe { libsystem::api::console_scroll(pages, lines) };
+                }
+                KeyAction::Copy => copy_selection_to_clipboard(),
+                KeyAction::Cut => {
+                    copy_selection_to_clipboard();
+                    let _ = unsafe { libsystem::api::console_selection_delete() };
+                }
+                KeyAction::Paste => paste_clipboard(mfd),
+            }
             i += used;
         } else {
             if o < out.len() {
@@ -533,6 +677,8 @@ fn main() {
         let _ = out.write_all(b"[tty] kbdout not ready\n");
         let _ = out.flush();
     }
+    // 鼠标是可选输入源(usb-tablet);缺失不阻断终端。
+    let _ = mouse_init();
 
     // 2. 分配控制台 pty（槽位 0，内核保证唯一）
     //    崩溃恢复：旧 tty 遗留时槽位 0 可能仍被旧 login 的 slave 占用
@@ -701,7 +847,9 @@ fn main() {
                 // 绝不能把 EAGAIN 当成 EOF——那会把串口输入反复停用 500ms。
             } else {
                 sync_line_state(mfd as u32, &mut st);
-                for &ch in &ibuf[..n as usize] {
+                let mut sfilt = [0u8; 128];
+                let sn = filter_keys(&ibuf[..n as usize], &mut sfilt, mfd as i32);
+                for &ch in &sfilt[..sn] {
                     match libtty::tty_line_edit(ch, &mut st) {
                         libtty::LineEvent::Echo(op) => echo_write(op),
                         libtty::LineEvent::Line => {
@@ -759,7 +907,7 @@ fn main() {
             krawlen += 1;
         }
         let mut kfilt = [0u8; 256];
-        let kfn = filter_scroll(&kraw[..krawlen], &mut kfilt);
+        let kfn = filter_keys(&kraw[..krawlen], &mut kfilt, mfd as i32);
         for &ch in &kfilt[..kfn] {
             if ebuf.len() - elen < 3 {
                 staged!(7, { out_serial_gpu(&ebuf[..elen]) });
@@ -817,6 +965,19 @@ fn main() {
         }
         if elen > 0 {
             out_serial_gpu(&ebuf[..elen]);
+        }
+        // 鼠标:消费 usbmouse 环;选区完成返回 2 时自动复制。
+        let mut mn = 0;
+        while mn < 64 {
+            let Some((x, y, btn, dz)) = mouse_next() else { break };
+            let r = unsafe { libsystem::api::console_mouse(x, y, btn, dz) };
+            if r == 2 {
+                copy_selection_to_clipboard();
+            }
+            mn += 1;
+        }
+        if mn > 0 {
+            drain_console_replies(mfd as i32);
         }
         // 无键盘输入：直接回循环顶，poll 负责定时睡眠。
     }

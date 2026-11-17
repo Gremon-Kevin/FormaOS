@@ -179,6 +179,19 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
             out[..3].copy_from_slice(b"\x1b[Z");
             n = 3;
         }
+        KeyEvent::CtrlShiftChar(c) => {
+            // CSI <codepoint> ; 6 u(6 = Ctrl+Shift);tty 用作剪贴板快捷键。
+            out[0] = 0x1b;
+            out[1] = b'[';
+            let v = c as u32;
+            out[2] = b'0' + ((v / 100) % 10) as u8;
+            out[3] = b'0' + ((v / 10) % 10) as u8;
+            out[4] = b'0' + (v % 10) as u8;
+            out[5] = b';';
+            out[6] = b'6';
+            out[7] = b'u';
+            n = 8;
+        }
         KeyEvent::CtrlChar(c) => {
             out[0] = c - b'a' + 1;
             n = 1;

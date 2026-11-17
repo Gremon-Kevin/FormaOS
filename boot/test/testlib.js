@@ -887,8 +887,25 @@ class Vm {
     return out;
   }
 
-  async key(combo) {
-    // 串口是一等输入源（tty 从 stdin 读串口字节，走同一条行规程）。
+  /// USB tablet 绝对坐标(0..32767)。用于鼠标/选区测试。
+  async mouseMove(x, y) {
+    const ax = Math.max(0, Math.min(32767, Math.round(x)));
+    const ay = Math.max(0, Math.min(32767, Math.round(y)));
+    await this.qmp('input-send-event', {
+      events: [
+        { type: 'abs', data: { axis: 'x', value: ax } },
+        { type: 'abs', data: { axis: 'y', value: ay } },
+      ],
+    });
+  }
+
+  async mouseButton(down, button = 'left') {
+    await this.qmp('input-send-event', {
+      events: [{ type: 'btn', data: { down, button } }],
+    });
+  }
+
+  async key(combo) {    // 串口是一等输入源（tty 从 stdin 读串口字节，走同一条行规程）。
     // 默认 inputMode='serial' 时优先走它：HID send-key 有已知的丢键/枚举
     // 抖动（§12.30/§12.35），交互类用例（editor/termfeat）会因此假失败。
     // 只有显式 FORMA_TEST_INPUT=hid 的 HID 专项用例仍用 QMP send-key。

@@ -96,6 +96,14 @@ fn scan_input_waiters() -> Option<()> {
 /// devmgr 每 10ms 进程上下文调用——渲染含 framebuffer 像素写,IRQ 禁入
 /// (与卷对账同款纪律)。无新报表/无帧缓冲时零成本返回。
 pub(super) fn sys_pointer_poll() -> i32 {
+    // UCR 接管后 tty 负责消费 usbmouse 环;这里只 peek 并画内核指针,
+    // 不推进 head,避免把鼠标报表抢走。
+    if crate::vga::takeover_active() {
+        if let Some((ax, ay, _btn)) = crate::driver::hidmouse::peek_latest() {
+            crate::vga::pointer_poll(ax as u32, ay as u32);
+        }
+        return 0;
+    }
     if let Some((ax, ay, _btn)) = crate::driver::hidmouse::latest() {
         crate::vga::pointer_poll(ax as u32, ay as u32);
     }

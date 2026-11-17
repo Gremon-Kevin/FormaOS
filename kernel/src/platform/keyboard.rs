@@ -78,6 +78,8 @@ pub enum KeyEvent {
     Insert,
     /// Shift+Tab。
     BackTab,
+    /// Ctrl+Shift+<letter> (小写 ASCII):供 tty 剪贴板快捷键使用。
+    CtrlShiftChar(u8),
     CtrlChar(u8), // Ctrl+<letter>, letter = lowercase ascii
     Unknown,
 }
@@ -188,7 +190,10 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
         return Some(KeyEvent::Unknown);
     }
 
-    // Ctrl+key → CtrlChar
+    // Ctrl+Shift+letter → 剪贴板快捷键(tty 消费),否则 CtrlChar。
+    if CTRL.load(Ordering::Relaxed) && SHIFT.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {
+        return Some(KeyEvent::CtrlShiftChar(ch.to_ascii_lowercase()));
+    }
     if CTRL.load(Ordering::Relaxed) && ch.is_ascii_alphabetic() {
         return Some(KeyEvent::CtrlChar(ch.to_ascii_lowercase()));
     }

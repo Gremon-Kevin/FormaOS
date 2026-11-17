@@ -84,6 +84,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "clipdemo"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

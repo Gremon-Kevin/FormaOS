@@ -72,6 +72,12 @@ pub mod api {
         pub fn console_reply(out: *mut u8, len: usize) -> isize;
         /// 回滚当前屏视图(pages/lines 正数=更早)。
         pub fn console_scroll(pages: i32, lines: i32) -> isize;
+        /// 鼠标事件;返回 1=上报序列已排队,2=选区完成需复制。
+        pub fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize;
+        /// 取选区文本。
+        pub fn console_selection_copy(out: *mut u8, len: usize) -> isize;
+        /// 剪切:清空选区格。
+        pub fn console_selection_delete() -> isize;
         /// 内核维护 console 直写（SYS_console_write）：fbconsole 渲染器
         /// 未激活（返回 0）且 fd1 镜像失败时的最后兜底。与 `console_write`
         /// （用户态 fbconsole）不同，它只做内核 VGA/串口渲染。

@@ -61,6 +61,7 @@ members = [
     "tests/termfeat",
     "tests/termstyle",
     "tests/termcsi",
+    "tests/clipdemo",
     "tests/dynlinker-symtest",
     "tests/nettest",
     "tests/netstd",

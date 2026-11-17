@@ -69,6 +69,31 @@ pub fn latest() -> Option<(u16, u16, u8)> {
     }
 }
 
+/// 取环上最新一条报表但不推进 head(接管后 devmgr 只画指针,
+/// 由 tty 负责消费;数据在覆盖前仍有效)。
+pub fn peek_latest() -> Option<(u16, u16, u8)> {
+    let frame = MOS_FRAME.load(Ordering::Acquire);
+    if frame == 0 {
+        return None;
+    }
+    let ptr = frame as *mut u8;
+    unsafe {
+        let head = core::ptr::read_volatile(ptr as *const u32);
+        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
+        if tail == head {
+            return None;
+        }
+        let last = (tail + MOS_BUF_SIZE as u32 - 8) & (MOS_BUF_SIZE as u32 - 1);
+        let rd = |i: usize| {
+            core::ptr::read_volatile(ptr.add(HEADER + ((last as usize + i) & (MOS_BUF_SIZE - 1))))
+        };
+        let btn = rd(0);
+        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
+        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
+        Some((x, y, btn))
+    }
+}
+
 /// boot 时创建 "usbmouse" 共享环并在 devmgr 设备表登记。
 pub fn init() {
     let Some(frame) = crate::pmm::alloc_kind(crate::pmm::FrameKind::Below(0x4000_0000)) else {

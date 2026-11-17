@@ -461,8 +461,11 @@ cap_revoke
 cap_transfer
 console_activate
 console_blink
+console_mouse
 console_reply
 console_scroll
+console_selection_copy
+console_selection_delete
 console_size
 console_write
 console_write_kernel

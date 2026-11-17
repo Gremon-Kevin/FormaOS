@@ -66,11 +66,21 @@ struct Cell {
     /// continuation 格(不独立渲染,本体已覆盖)。
     wide: bool,
     wide_next: bool,
+    /// 组合符(零宽重音等),最多 4 个;渲染时叠加在本体上。
+    comb: [u32; 4],
+    ncomb: u8,
 }
 
 impl Cell {
     fn space(style: Style) -> Cell {
-        Cell { ch: b' ' as u32, style, wide: false, wide_next: false }
+        Cell {
+            ch: b' ' as u32,
+            style,
+            wide: false,
+            wide_next: false,
+            comb: [0; 4],
+            ncomb: 0,
+        }
     }
 }
 
@@ -142,6 +152,21 @@ struct Ucr {
     palette: [u32; 256],
     default_fg: u32,
     default_bg: u32,
+    /// framebuffer 像素尺寸(鼠标绝对坐标 0..0x7FFF 映射用)。
+    fb_w: usize,
+    fb_h: usize,
+    /// 鼠标上报模式:0=关,1=?1000,2=?1002,3=?1003;mouse_sgr=?1006。
+    mouse_mode: u8,
+    mouse_sgr: bool,
+    mouse_btn: u8,
+    mouse_cell: (usize, usize),
+    /// 选区(屏幕坐标;含端点)。
+    sel_has: bool,
+    sel_active: bool,
+    sel_start: (usize, usize),
+    sel_end: (usize, usize),
+    /// 刚读到 ZWJ:下一个 emoji 基字并入前一格(不做形状合成,至少不爆格)。
+    zwj: bool,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -184,6 +209,28 @@ fn pack_rgb(r: u8, g: u8, b: u8, bgr: bool) -> u32 {
     } else {
         ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
     }
+}
+
+/// 组合符(Unicode Mn/Mc/Me 的常用区段);零宽,叠加到前一格。
+fn is_combining(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 fn hex_nibble(b: u8) -> Option<u32> {
@@ -268,6 +315,8 @@ impl Ucr {
         };
         let cols = g32(20) as usize;
         let rows = g32(24) as usize;
+        let fb_w = g32(0) as usize;
+        let fb_h = g32(4) as usize;
         let cell_w = g32(12) as usize;
         let cell_h = g32(16) as usize;
         let margin = g32(28) as usize;
@@ -315,7 +364,7 @@ impl Ucr {
                         snap[i * 8 + 3],
                     ]);
                     let attr = snap[i * 8 + 4];
-                    cells[i] = Cell { ch, style: legacy_style(attr), wide: false, wide_next: false };
+                    cells[i] = Cell { ch, style: legacy_style(attr), wide: false, wide_next: false, comb: [0; 4], ncomb: 0 };
                 }
             }
         }
@@ -375,6 +424,17 @@ impl Ucr {
             palette,
             default_fg,
             default_bg,
+            fb_w,
+            fb_h,
+            mouse_mode: 0,
+            mouse_sgr: false,
+            mouse_btn: 0,
+            mouse_cell: (0, 0),
+            sel_has: false,
+            sel_active: false,
+            sel_start: (0, 0),
+            sel_end: (0, 0),
+            zwj: false,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -678,6 +738,39 @@ impl Ucr {
                 }
                 drew = true;
             }
+            // 组合符:零宽,叠加在基字原点,不占新格。
+            for &cc in &cell.comb[..cell.ncomb as usize] {
+                let Some(cg) = font::glyph(cc) else { continue };
+                if cg.w == 0 {
+                    continue;
+                }
+                let cpen = x0 as isize + pad as isize + cg.xbearing as isize;
+                let cy_off = self.baseline as isize - cg.top as isize;
+                for gy in 0..cg.h as usize {
+                    let cy = cy_off + gy as isize;
+                    if cy < 0 || cy >= ch as isize {
+                        continue;
+                    }
+                    let line = base + cy as usize * bw;
+                    for x in 0..cg.w as usize {
+                        let mut a = cg.alpha[gy * cg.w as usize + x] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        if dim_scale == 1 {
+                            a /= 2;
+                        }
+                        let px = cpen + x as isize;
+                        if px < cell_l || px >= cell_r || px < 0 {
+                            continue;
+                        }
+                        let px = px as usize;
+                        if px < bw {
+                            self.band[line + px] = alpha_blend(fg, bg, a);
+                        }
+                    }
+                }
+            }
         }
         // blank:cmap 有该码点但轮廓为空(Unicode 空格/零宽/组合符),
         // 或该码点语义上就是空白/零宽(字体可能根本没承载,如 ZWSP);
@@ -759,7 +852,10 @@ impl Ucr {
     /// 贴格底,与内核维护 console 的 draw_underline 同构)。
     fn render_row_to_band(&mut self, row: usize, with_cursor: bool) {
         for col in 0..self.cols {
-            let cell = self.view_cell(row, col);
+            let mut cell = self.view_cell(row, col);
+            if self.is_selected(row, col) {
+                cell.style.reverse = !cell.style.reverse;
+            }
             self.render_cell_into_band(row, col, cell);
         }
         if with_cursor && self.cur_visible && self.view_offset == 0 && row == self.row {
@@ -1041,6 +1137,53 @@ impl Ucr {
         if ch < 0x20 || (0x7F..=0x9F).contains(&ch) {
             return;
         }
+        // 组合符/ZWJ/变体选择符:零宽,叠加到前一格而不是新开格。
+        if ch == 0x200D {
+            self.zwj = true;
+            return;
+        }
+        if ch == 0xFE0E || ch == 0xFE0F {
+            return;
+        }
+        if is_combining(ch) {
+            let (r, mut c) = (self.row, self.col);
+            if c == 0 {
+                if r == 0 {
+                    return;
+                }
+                c = self.cols - 1;
+                let rr = r - 1;
+                let mut idx = rr * self.cols + c;
+                if self.cells[idx].wide_next && idx > 0 {
+                    idx -= 1;
+                }
+                let cell = &mut self.cells[idx];
+                if (cell.ncomb as usize) < cell.comb.len() {
+                    cell.comb[cell.ncomb as usize] = ch;
+                    cell.ncomb += 1;
+                    self.dirty[rr] = true;
+                }
+                return;
+            }
+            let mut idx = r * self.cols + c - 1;
+            if self.cells[idx].wide_next && idx > 0 {
+                idx -= 1;
+            }
+            let cell = &mut self.cells[idx];
+            if (cell.ncomb as usize) < cell.comb.len() {
+                cell.comb[cell.ncomb as usize] = ch;
+                cell.ncomb += 1;
+                self.dirty[r] = true;
+            }
+            return;
+        }
+        if self.zwj {
+            self.zwj = false;
+            if font::char_is_wide(ch) {
+                // 简化:ZWJ emoji 只保留首个基字,后续基字不单独占格。
+                return;
+            }
+        }
         let wide = font::char_is_wide(ch);
         if self.col >= self.cols {
             self.col = 0;
@@ -1060,18 +1203,18 @@ impl Ucr {
         if wide {
             let r = self.row;
             let c = self.col;
-            self.cells[r * self.cols + c] = Cell { ch, style, wide: true, wide_next: false };
+            self.cells[r * self.cols + c] = Cell { ch, style, wide: true, wide_next: false, comb: [0; 4], ncomb: 0 };
             self.col += 1;
             if self.col < self.cols {
                 self.cells[r * self.cols + self.col] =
-                    Cell { ch, style, wide: false, wide_next: true };
+                    Cell { ch, style, wide: false, wide_next: true, comb: [0; 4], ncomb: 0 };
             }
             self.col += 1;
             self.dirty[r] = true;
         } else {
             let r = self.row;
             let c = self.col;
-            self.cells[r * self.cols + c] = Cell { ch, style, wide: false, wide_next: false };
+            self.cells[r * self.cols + c] = Cell { ch, style, wide: false, wide_next: false, comb: [0; 4], ncomb: 0 };
             self.col += 1;
             self.dirty[r] = true;
         }
@@ -1266,6 +1409,218 @@ impl Ucr {
             n -= 1;
             self.reply.push(buf[n]);
         }
+    }
+
+    fn redraw_all(&mut self) {
+        self.full_redraw = true;
+        for r in 0..self.rows {
+            self.dirty[r] = true;
+        }
+        self.flush();
+    }
+
+    fn selection_norm(&self) -> Option<((usize, usize), (usize, usize))> {
+        if !self.sel_has {
+            return None;
+        }
+        let a = self.sel_start;
+        let b = self.sel_end;
+        if a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1) {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    fn is_selected(&self, row: usize, col: usize) -> bool {
+        let Some(((r0, c0), (r1, c1))) = self.selection_norm() else {
+            return false;
+        };
+        if row < r0 || row > r1 {
+            return false;
+        }
+        if r0 == r1 {
+            col >= c0 && col <= c1
+        } else if row == r0 {
+            col >= c0
+        } else if row == r1 {
+            col <= c1
+        } else {
+            true
+        }
+    }
+
+    /// 选区文本(按屏幕坐标;view_offset 时从历史取)。宽字符只取本体。
+    fn selection_text(&self) -> Vec<u8> {
+        let Some(((r0, c0), (r1, c1))) = self.selection_norm() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in r0..=r1 {
+            let (a, b) = if r0 == r1 {
+                (c0, c1)
+            } else if r == r0 {
+                (c0, self.cols.saturating_sub(1))
+            } else if r == r1 {
+                (0, c1)
+            } else {
+                (0, self.cols.saturating_sub(1))
+            };
+            let mut row_bytes = Vec::new();
+            for c in a..=b.min(self.cols.saturating_sub(1)) {
+                let cell = self.view_cell(r, c);
+                if cell.wide_next {
+                    continue;
+                }
+                if let Some(ch) = char::from_u32(cell.ch) {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    row_bytes.extend_from_slice(s.as_bytes());
+                }
+                for &cc in &cell.comb[..cell.ncomb as usize] {
+                    if let Some(ch) = char::from_u32(cc) {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        row_bytes.extend_from_slice(s.as_bytes());
+                    }
+                }
+            }
+            while row_bytes.last() == Some(&b' ') {
+                row_bytes.pop();
+            }
+            out.extend_from_slice(&row_bytes);
+            if r != r1 {
+                out.push(b'\n');
+            }
+            if out.len() > 64 * 1024 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn selection_blank(&mut self) {
+        let Some(((r0, c0), (r1, c1))) = self.selection_norm() else {
+            return;
+        };
+        for r in r0..=r1 {
+            for c in 0..self.cols {
+                if self.is_selected(r, c) {
+                    self.cells[r * self.cols + c] = Cell::space(self.style);
+                }
+            }
+        }
+        let _ = (c0, c1); // 已由 is_selected 判定
+        self.sel_has = false;
+        self.redraw_all();
+    }
+
+    fn mouse_report(&mut self, btn: u8, release: bool, row: usize, col: usize) {
+        if self.mouse_sgr {
+            self.reply.extend_from_slice(b"\x1b[<");
+            self.push_num(btn as usize);
+            self.reply.push(b';');
+            self.push_num(col + 1);
+            self.reply.push(b';');
+            self.push_num(row + 1);
+            self.reply.push(if release { b'm' } else { b'M' });
+        } else {
+            self.reply.extend_from_slice(b"\x1b[M");
+            self.reply.push(32u8.saturating_add(btn).min(255));
+            self.reply
+                .push(32u8.saturating_add((col + 1).min(223) as u8));
+            self.reply
+                .push(32u8.saturating_add((row + 1).min(223) as u8));
+        }
+    }
+
+    fn mouse_dispatch(&mut self, x: u16, y: u16, btn: u8, dz: i8) -> i32 {
+        let fb_w = self.fb_w.max(1);
+        let fb_h = self.fb_h.max(1);
+        let px = (x as usize * fb_w / 0x7FFF) as isize;
+        let py = (y as usize * fb_h / 0x7FFF) as isize;
+        let col = ((px - self.margin as isize).max(0) as usize / self.cell_w).min(self.cols - 1);
+        let row = ((py - self.margin as isize).max(0) as usize / self.cell_h).min(self.rows - 1);
+
+        let prev = self.mouse_btn;
+        let (pr, pc) = self.mouse_cell;
+        let changed = (row, col) != (pr, pc);
+
+        if self.mouse_mode != 0 {
+            if self.view_offset != 0 {
+                self.snap_view();
+            }
+            let mut ev: Option<(u8, bool)> = None; // (button code, release)
+            if dz != 0 {
+                ev = Some((64 + if dz > 0 { 0 } else { 1 }, false));
+            }
+            for (bit, code) in [(1u8, 0u8), (2, 1), (4, 2)] {
+                let now = btn & bit != 0;
+                let before = prev & bit != 0;
+                if now && !before {
+                    ev = Some((code, false));
+                } else if !now && before && ev.is_none() {
+                    ev = Some((code, true));
+                }
+            }
+            if ev.is_none() && changed && self.mouse_mode >= 2 && (btn != 0 || self.mouse_mode == 3) {
+                let base = if btn & 1 != 0 {
+                    0
+                } else if btn & 2 != 0 {
+                    1
+                } else if btn & 4 != 0 {
+                    2
+                } else {
+                    3
+                };
+                ev = Some((base + 32, false));
+            }
+            self.mouse_btn = btn;
+            self.mouse_cell = (row, col);
+            if let Some((b, release)) = ev {
+                self.mouse_report(b, release, row, col);
+                return 1;
+            }
+            return 0;
+        }
+
+        // 选择:左键按下/拖动/松开;右键取消。
+        let left = btn & 1 != 0;
+        let was_left = prev & 1 != 0;
+        if left && !was_left {
+            self.sel_has = true;
+            self.sel_active = true;
+            self.sel_start = (row, col);
+            self.sel_end = (row, col);
+            self.mouse_btn = btn;
+            self.mouse_cell = (row, col);
+            self.redraw_all();
+            return 0;
+        }
+        if left && self.sel_active {
+            self.mouse_btn = btn;
+            self.mouse_cell = (row, col);
+            if (row, col) != self.sel_end {
+                self.sel_end = (row, col);
+                self.redraw_all();
+            }
+            return 0;
+        }
+        if !left && was_left && self.sel_active {
+            self.sel_active = false;
+            self.sel_end = (row, col);
+            self.mouse_btn = btn;
+            self.mouse_cell = (row, col);
+            self.redraw_all();
+            return 2; // tty: 复制到剪贴板
+        }
+        if btn & 4 != 0 && prev & 4 == 0 {
+            self.sel_has = false;
+            self.redraw_all();
+        }
+        self.mouse_btn = btn;
+        self.mouse_cell = (row, col);
+        0
     }
 
     /// 有新的可见输出:视图从回滚态回到实时(标准终端行为)。
@@ -1507,6 +1862,8 @@ impl Ucr {
                         self.flush();
                     }
                     Some(47) | Some(1049) => self.alt_screen_exit(),
+                    Some(1000) | Some(1002) | Some(1003) => self.mouse_mode = 0,
+                    Some(1006) => self.mouse_sgr = false,
                     _ => {}
                 }
             }
@@ -1518,6 +1875,10 @@ impl Ucr {
                         self.flush();
                     }
                     Some(47) | Some(1049) => self.alt_screen_enter(),
+                    Some(1000) => self.mouse_mode = 1,
+                    Some(1002) => self.mouse_mode = 2,
+                    Some(1003) => self.mouse_mode = 3,
+                    Some(1006) => self.mouse_sgr = true,
                     _ => {}
                 }
             }
@@ -1696,6 +2057,41 @@ pub extern "C" fn console_scroll(pages: i32, lines: i32) -> isize {
             did |= ucr.scroll_view(0, lines, false);
         }
         if did { 1 } else { 0 }
+    }
+}
+
+/// 鼠标事件(x/y 为 0..0x7FFF 绝对坐标;btn bit0 左/1 中/2 右;dz 滚轮)。
+/// 返回 1=已产生上报序列(在 console_reply 里),2=选区完成需要复制,0=无。
+#[no_mangle]
+pub extern "C" fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        ucr.mouse_dispatch(x, y, btn, dz) as isize
+    }
+}
+
+/// 取当前选区文本;返回写入字节数(宽字符一次,行间 \n,行尾空格去掉)。
+#[no_mangle]
+pub extern "C" fn console_selection_copy(out: *mut u8, len: usize) -> isize {
+    if out.is_null() || len == 0 {
+        return 0;
+    }
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        let text = ucr.selection_text();
+        let n = text.len().min(len);
+        core::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+        n as isize
+    }
+}
+
+/// 剪切:清空选区对应的屏幕格(复制由调用方先做)。
+#[no_mangle]
+pub extern "C" fn console_selection_delete() -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        ucr.selection_blank();
+        1
     }
 }
 
