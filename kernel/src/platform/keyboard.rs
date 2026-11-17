@@ -78,6 +78,8 @@ pub enum KeyEvent {
     Insert,
     /// Shift+Tab。
     BackTab,
+    /// Shift+Esc:取消终端选区(tty 消费)。
+    ShiftEscape,
     /// Ctrl+Shift+<letter> (小写 ASCII):供 tty 剪贴板快捷键使用。
     CtrlShiftChar(u8),
     CtrlChar(u8), // Ctrl+<letter>, letter = lowercase ascii
@@ -164,7 +166,13 @@ pub fn decode(sc: u8) -> Option<KeyEvent> {
             ALT.store(true, Ordering::Relaxed);
             return None;
         }
-        0x01 => return Some(KeyEvent::Escape),
+        0x01 => {
+            // Shift+Esc:终端选区取消(与普通 Esc 区分)。
+            if SHIFT.load(Ordering::Relaxed) {
+                return Some(KeyEvent::ShiftEscape);
+            }
+            return Some(KeyEvent::Escape);
+        }
         // F1..F10(0x3B..0x44)、F11/F12(0x57/0x58)。
         0x3B..=0x44 => return Some(KeyEvent::Func(sc - 0x3B + 1)),
         0x57 => return Some(KeyEvent::Func(11)),

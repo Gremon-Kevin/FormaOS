@@ -65,55 +65,130 @@ fn sys_pty_query(buf: &mut [u8]) -> i32 {
 // ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
 
 static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
-static mut MOUSE_PTR: *mut u8 = core::ptr::null_mut();
 
-fn mouse_init() -> bool {
-    unsafe {
-        if !MOUSE_PTR.is_null() {
+// ===== console 服务链接（外部 console;缺失时回退本进程 UCR） =====
+//
+// 鼠标/选区/指针/剪贴板 UI 全部属于 console 服务；tty 只做 pty/行规程。
+// 三只共享环由 libconsole 统一定义：
+//   consout  tty → console  输出字节
+//   consin   console → tty  鼠标上报/粘贴/DSR-DA 回复
+//   consctl  tty → console  滚动/复制/剪切/粘贴/键盘选区
+#[allow(static_mut_refs)]
+static mut EXT_OUT: Option<libconsole::Ring> = None;
+#[allow(static_mut_refs)]
+static mut EXT_IN: Option<libconsole::Ring> = None;
+#[allow(static_mut_refs)]
+static mut EXT_CTL: Option<libconsole::Ring> = None;
+#[allow(static_mut_refs)]
+static mut OUT_Q: Option<Vec<u8>> = None;
+
+fn ext_active() -> bool {
+    unsafe { EXT_OUT.is_some() }
+}
+
+/// 等待 console 服务建立共享环。超时返回 false → 回退本进程 UCR。
+fn ext_init() -> bool {
+    const NAMES: [&[u8]; 3] = [b"consout\0", b"consin\0", b"consctl\0"];
+    for _ in 0..200 {
+        let o = libconsole::Ring::attach(NAMES[0]);
+        let i = libconsole::Ring::attach(NAMES[1]);
+        let c = libconsole::Ring::attach(NAMES[2]);
+        if let (Some(o), Some(i), Some(c)) = (o, i, c) {
+            unsafe {
+                EXT_OUT = Some(o);
+                EXT_IN = Some(i);
+                EXT_CTL = Some(c);
+            }
             return true;
         }
-        let shm = devmgr_lookup(b"usbmouse\0");
-        if shm <= 0 {
-            return false;
-        }
-        let va = devmgr_attach(shm as u64);
-        if va <= 0 {
-            return false;
-        }
-        let cap = core::ptr::read_volatile((va as *const u32).add(2)) as u32;
-        if cap < 16 || cap > (1 << 20) || !cap.is_power_of_two() {
-            return false;
-        }
-        MOUSE_PTR = va as *mut u8;
-        true
+        nsleep(20);
     }
+    false
 }
 
-/// 取一条 usbmouse 报表:(x, y, btn, dz);无数据返回 None。
-fn mouse_next() -> Option<(u16, u16, u8, i8)> {
+/// 输出入环(非阻塞)。环满时留在队列里下一轮继续,绝不阻塞 pty 读。
+fn ext_queue_output(data: &[u8]) {
     unsafe {
-        let p = MOUSE_PTR;
-        if p.is_null() {
-            return None;
+        let q = OUT_Q.get_or_insert_with(Vec::new);
+        // 1 MiB 上限:console 长期不消费时丢弃新输出,保住 tty 主循环。
+        if q.len() + data.len() <= 1 << 20 {
+            q.extend_from_slice(data);
         }
-        let head = core::ptr::read_volatile(p as *const u32);
-        let tail = core::ptr::read_volatile((p as *const u32).add(1));
-        if head == tail {
-            return None;
-        }
-        let cap = core::ptr::read_volatile((p as *const u32).add(2)) as u32;
-        let rd = |i: u32| core::ptr::read_volatile(p.add(16 + ((head + i) & (cap - 1)) as usize));
-        let btn = rd(0);
-        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
-        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
-        let dz = rd(5) as i8;
-        let next = (head + 8) & (cap - 1);
-        core::ptr::write_volatile(p as *mut u32, next);
-        Some((x, y, btn, dz))
+        ext_flush_output();
     }
 }
 
-/// 内部剪贴板(存储/历史唯一实现在 libsystem::clipboard)。
+fn ext_flush_output() {
+    let Some(out) = (unsafe { EXT_OUT.as_ref() }) else { return };
+    unsafe {
+        let q = OUT_Q.get_or_insert_with(Vec::new);
+        let mut off = 0usize;
+        while off < q.len() {
+            let w = out.write(&q[off..]);
+            if w == 0 {
+                break;
+            }
+            off += w;
+        }
+        if off > 0 {
+            q.drain(..off);
+        }
+    }
+}
+
+/// 从 consin 取 console 产生的输入(鼠标上报/粘贴/回复)交给 pty。
+fn ext_drain_input(mfd: i32, pend: &mut PendingInput) {
+    let Some(inp) = (unsafe { EXT_IN.as_ref() }) else { return };
+    let mut buf = [0u8; 2048];
+    loop {
+        let n = inp.read(&mut buf);
+        if n == 0 {
+            break;
+        }
+        pend.push(&buf[..n]);
+        pend.flush(mfd);
+        if n < buf.len() {
+            break;
+        }
+    }
+}
+
+/// 一条控制动作:外部 console 走 consctl;回退模式直接调本进程 UCR。
+fn console_op(op: u8, a: i32, b: i32) {
+    if ext_active() {
+        if let Some(ctl) = unsafe { EXT_CTL.as_ref() } {
+            let rec = libconsole::encode_ctl(op, a, b);
+            let mut off = 0usize;
+            while off < rec.len() {
+                let w = ctl.write(&rec[off..]);
+                if w == 0 {
+                    break;
+                }
+                off += w;
+            }
+        }
+        return;
+    }
+    match op {
+        libconsole::CTL_SCROLL => {
+            let _ = unsafe { libsystem::api::console_scroll(a, b) };
+        }
+        libconsole::CTL_COPY => copy_selection_to_clipboard(),
+        libconsole::CTL_CUT => {
+            copy_selection_to_clipboard();
+            let _ = unsafe { libsystem::api::console_selection_delete() };
+        }
+        libconsole::CTL_SEL_LEFT => { let _ = unsafe { libsystem::api::console_selection_key(0) }; }
+        libconsole::CTL_SEL_RIGHT => { let _ = unsafe { libsystem::api::console_selection_key(1) }; }
+        libconsole::CTL_SEL_HOME => { let _ = unsafe { libsystem::api::console_selection_key(2) }; }
+        libconsole::CTL_SEL_END => { let _ = unsafe { libsystem::api::console_selection_key(3) }; }
+        libconsole::CTL_SEL_CANCEL => { let _ = unsafe { libsystem::api::console_selection_key(4) }; }
+        libconsole::CTL_SEL_ALL => { let _ = unsafe { libsystem::api::console_selection_key(5) }; }
+        _ => {}
+    }
+}
+
+/// 回退模式(无 console 服务)下的选区复制;正常路径 console 服务自己做。
 fn copy_selection_to_clipboard() {
     let mut buf = vec![0u8; 16384];
     let n = unsafe { libsystem::api::console_selection_copy(buf.as_mut_ptr(), buf.len()) };
@@ -122,13 +197,13 @@ fn copy_selection_to_clipboard() {
     }
 }
 
+/// 回退模式下的粘贴(bracketed paste 包裹,多行不立即执行)。
 fn paste_clipboard(mfd: i32) {
     let mut buf = vec![0u8; 16384];
     let n = unsafe { libsystem::api::clipboard_get(buf.as_mut_ptr(), buf.len()) };
     if n <= 0 {
         return;
     }
-    // bracketed paste:让 shell/编辑器把多行内容当字面粘贴,不立即执行。
     let begin = b"\x1b[200~";
     let end = b"\x1b[201~";
     unsafe {
@@ -142,8 +217,7 @@ fn kbdout_init() -> bool {
     unsafe {
         if !KBD_PTR.is_null() {
             return true;
-        }
-        let shm = devmgr_lookup(b"kbdout\0");
+        }        let shm = devmgr_lookup(b"kbdout\0");
         if shm <= 0 {
             kbd_log_once(1);
             return false;
@@ -334,10 +408,16 @@ const SIGWINCH: libc::c_int = 28;
 /// OSC 50 改字号后 UCR 网格会变;同步 pty winsize 并通知前台进程组。
 fn sync_winsize(mfd: libc::c_int, last: &mut (u16, u16)) {
     let (mut cols, mut rows) = (0u16, 0u16);
-    if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } != 1
-        || cols == 0
-        || rows == 0
-    {
+    if ext_active() {
+        if let Some(out) = unsafe { EXT_OUT.as_ref() } {
+            let (c, r) = out.size();
+            cols = c;
+            rows = r;
+        }
+    } else if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } != 1 {
+        return;
+    }
+    if cols == 0 || rows == 0 {
         return;
     }
     if (cols, rows) == *last {
@@ -362,9 +442,15 @@ enum KeyAction {
     Copy,
     Cut,
     Paste,
+    SelLeft,
+    SelRight,
+    SelHome,
+    SelEnd,
+    SelCancel,
+    SelAll,
 }
 
-/// 识别 Shift+滚动键与 Ctrl+Shift+C/X/V。
+/// 识别滚动、剪贴板、键盘选区快捷键(完整编码;一次键事件一条)。
 fn match_key(b: &[u8]) -> Option<(KeyAction, usize)> {
     const SCROLL: [(&[u8], i32, i32); 4] = [
         (b"\x1b[5;2~", 1, 0),
@@ -377,49 +463,136 @@ fn match_key(b: &[u8]) -> Option<(KeyAction, usize)> {
             return Some((KeyAction::Scroll(pages, lines), pat.len()));
         }
     }
-    if b.starts_with(b"\x1b[99;6u") {
-        return Some((KeyAction::Copy, 8));
+    const SIMPLE: [(&[u8], KeyAction); 8] = [
+        (b"\x1b[99;6u", KeyAction::Copy),
+        (b"\x1b[120;6u", KeyAction::Cut),
+        (b"\x1b[118;6u", KeyAction::Paste),
+        (b"\x1b[1;2D", KeyAction::SelLeft),
+        (b"\x1b[1;2C", KeyAction::SelRight),
+        (b"\x1b[1;2H", KeyAction::SelHome),
+        (b"\x1b[1;2F", KeyAction::SelEnd),
+        (b"\x1b[97;6u", KeyAction::SelAll),
+    ];
+    for (pat, act) in SIMPLE {
+        if b.starts_with(pat) {
+            return Some((act, pat.len()));
+        }
     }
-    if b.starts_with(b"\x1b[120;6u") {
-        return Some((KeyAction::Cut, 9));
-    }
-    if b.starts_with(b"\x1b[118;6u") {
-        return Some((KeyAction::Paste, 9));
+    // Shift+Esc(DECSCUSR 之外的自定义 CSI-u 编码)。
+    if b.starts_with(b"\x1b[27;2u") {
+        return Some((KeyAction::SelCancel, 7));
     }
     None
 }
 
-/// 从一批键盘字节里摘掉滚动/剪贴板快捷键;其余字节原样返回。
+/// 所有由 tty 消费的完整控制序列(判断"当前后缀是否只是某个序列的前缀")。
+fn key_patterns() -> [&'static [u8]; 13] {
+    [
+        b"\x1b[5;2~",
+        b"\x1b[6;2~",
+        b"\x1b[1;2A",
+        b"\x1b[1;2B",
+        b"\x1b[99;6u",
+        b"\x1b[120;6u",
+        b"\x1b[118;6u",
+        b"\x1b[1;2D",
+        b"\x1b[1;2C",
+        b"\x1b[1;2H",
+        b"\x1b[1;2F",
+        b"\x1b[97;6u",
+        b"\x1b[27;2u",
+    ]
+}
+
+fn is_partial_key(s: &[u8]) -> bool {
+    !s.is_empty() && key_patterns().iter().any(|p| p.len() > s.len() && p.starts_with(s))
+}
+
+/// 跨 read() 的控制序列残留:串口可能把一条序列拆成多次到达,
+/// 上一轮的半截必须与下一轮拼接后再匹配,否则会漏进行规程被回显。
+static mut KEY_CARRY: [u8; 16] = [0; 16];
+static mut KEY_CARRY_LEN: usize = 0;
+static mut KEY_CARRY_MS: u64 = 0;
+
+/// 从一批键盘字节里摘掉控制快捷键;其余字节原样返回。
 fn filter_keys(inp: &[u8], out: &mut [u8], mfd: i32) -> usize {
-    let mut i = 0usize;
+    let now = now_ms();
     let mut o = 0usize;
-    while i < inp.len() {
-        if let Some((act, used)) = match_key(&inp[i..]) {
+    // 孤立 ESC 超时(~50ms 无后续字节):按普通 Esc 交付。
+    unsafe {
+        if KEY_CARRY_LEN == 1
+            && KEY_CARRY[0] == 0x1b
+            && now.saturating_sub(KEY_CARRY_MS) > 50
+        {
+            if o < out.len() {
+                out[o] = 0x1b;
+                o += 1;
+            }
+            KEY_CARRY_LEN = 0;
+        }
+    }
+    let mut buf = [0u8; 320];
+    let mut blen = unsafe { KEY_CARRY_LEN };
+    unsafe { buf[..blen].copy_from_slice(&KEY_CARRY[..blen]) };
+    let n = inp.len().min(buf.len() - blen);
+    buf[blen..blen + n].copy_from_slice(&inp[..n]);
+    blen += n;
+
+    let mut i = 0usize;
+    while i < blen {
+        if let Some((act, used)) = match_key(&buf[i..blen]) {
             match act {
                 KeyAction::Scroll(pages, lines) => {
-                    let _ = unsafe { libsystem::api::console_scroll(pages, lines) };
+                    console_op(libconsole::CTL_SCROLL, pages, lines);
                 }
-                KeyAction::Copy => copy_selection_to_clipboard(),
-                KeyAction::Cut => {
-                    copy_selection_to_clipboard();
-                    let _ = unsafe { libsystem::api::console_selection_delete() };
+                KeyAction::Copy => console_op(libconsole::CTL_COPY, 0, 0),
+                KeyAction::Cut => console_op(libconsole::CTL_CUT, 0, 0),
+                KeyAction::Paste => {
+                    if ext_active() {
+                        console_op(libconsole::CTL_PASTE, 0, 0);
+                    } else {
+                        paste_clipboard(mfd);
+                    }
                 }
-                KeyAction::Paste => paste_clipboard(mfd),
+                KeyAction::SelLeft => console_op(libconsole::CTL_SEL_LEFT, 0, 0),
+                KeyAction::SelRight => console_op(libconsole::CTL_SEL_RIGHT, 0, 0),
+                KeyAction::SelHome => console_op(libconsole::CTL_SEL_HOME, 0, 0),
+                KeyAction::SelEnd => console_op(libconsole::CTL_SEL_END, 0, 0),
+                KeyAction::SelCancel => console_op(libconsole::CTL_SEL_CANCEL, 0, 0),
+                KeyAction::SelAll => console_op(libconsole::CTL_SEL_ALL, 0, 0),
             }
             i += used;
+        } else if is_partial_key(&buf[i..blen]) {
+            // 半截序列:留到下一次 read 拼完整。
+            break;
         } else {
             if o < out.len() {
-                out[o] = inp[i];
+                out[o] = buf[i];
                 o += 1;
             }
             i += 1;
+        }
+    }
+    let rem = blen - i;
+    unsafe {
+        if rem > 0 && rem <= KEY_CARRY.len() {
+            KEY_CARRY[..rem].copy_from_slice(&buf[i..blen]);
+            KEY_CARRY_LEN = rem;
+            KEY_CARRY_MS = now;
+        } else {
+            KEY_CARRY_LEN = 0;
         }
     }
     o
 }
 
 /// DSR/DA 回复写回 pty master(应用从 stdin 读)。
-fn drain_console_replies(mfd: libc::c_int) {    let mut buf = [0u8; 128];
+/// 外部 console 模式下回复经 consin 环,由主循环统一排空。
+fn drain_console_replies(mfd: libc::c_int) {
+    if ext_active() {
+        return;
+    }
+    let mut buf = [0u8; 128];
     loop {
         let n = unsafe { libsystem::api::console_reply(buf.as_mut_ptr(), buf.len()) };
         if n <= 0 {
@@ -438,8 +611,14 @@ fn drain_console_replies(mfd: libc::c_int) {    let mut buf = [0u8; 128];
 /// 串口面:fd1=Stdout 经内核 print! 镜像串口(接管后内核不再写 GPU),
 /// boot log 同时继续捕获全量输出。
 fn out_serial_gpu(data: &[u8]) {
-    // fbconsole 渲染器：返回 1 = 已画到 framebuffer；返回 0 = 未接管，
-    // 按契约"调用方应把字节交给内核维护 console"（0005 §12.84）。
+    // 外部 console:输出经 consout 环交给 console 服务;串口镜像也由
+    // console 负责(fd1→内核 console),这里绝不能再写 fd1,否则同一段
+    // 文本会被渲染两次。
+    if ext_active() {
+        ext_queue_output(data);
+        return;
+    }
+    // 回退路径(无 console 服务):本进程用户态渲染器 + fd1 串口镜像。
     let rendered = unsafe { libsystem::api::console_write(data.as_ptr(), data.len()) };
     let n = unsafe { libc::write(1, data.as_ptr() as *const libc::c_void, data.len()) };
     if rendered == 0 && n < 0 {
@@ -630,8 +809,14 @@ fn main() {
         let _ = out.write_all(b"[tty] kbdout not ready\n");
         let _ = out.flush();
     }
-    // 鼠标是可选输入源(usb-tablet);缺失不阻断终端。
-    let _ = mouse_init();
+
+    // 1.5 接入独立 console 服务(渲染/鼠标/选区/指针都在那里)。
+    //     环未就绪则回退本进程 UCR,保证终端仍可用。
+    let external = ext_init();
+    if !external {
+        let _ = out.write_all(b"[tty] console service absent, in-process UCR fallback\n");
+        let _ = out.flush();
+    }
 
     // 2. 分配控制台 pty（槽位 0，内核保证唯一）
     //    崩溃恢复：旧 tty 遗留时槽位 0 可能仍被旧 login 的 slave 占用
@@ -689,7 +874,10 @@ fn main() {
     // （console_render 的懒接管路径），只有显式 FORMA_FONT_WARM=1 才在
     // 启动窗口里做。原因：16 MiB OTF 的读盘是启动期最深/最长的内核路径，
     // 而"启动有概率无法登录"不应被一个纯显示优化拖着一起失败。
-    let want_warm = std::env::var_os("FORMA_FONT_WARM").is_some()
+    //     外部 console 模式下渲染所有权归 console 服务,tty 绝不接管
+    //     framebuffer(否则两边抢归属、鼠标指针失效)。
+    let want_warm = !external
+        && std::env::var_os("FORMA_FONT_WARM").is_some()
         && std::env::var_os("FORMA_NO_FONT").is_none();
     if want_warm {
         if unsafe { libsystem::api::font_warm() } == 1 {
@@ -740,8 +928,15 @@ fn main() {
     let mut stdin_skip_iters: u32 = 0;
     let mut last_ws = (0u16, 0u16);
     loop {
-        // SGR blink 心跳(fbconsole 内部 500ms 节流;无 blink 格时只扫一遍网格)。
-        let _ = unsafe { libsystem::api::console_blink() };
+        if external {
+            // 上一轮没进环的输出继续排;console 产生的输入(鼠标上报/
+            // 粘贴/DSR 回复)交给 pty。
+            staged!(52, { ext_flush_output() });
+            staged!(53, { ext_drain_input(mfd as i32, &mut pend) });
+        } else {
+            // 回退模式:SGR/光标闪烁心跳由本进程 UCR 处理。
+            let _ = unsafe { libsystem::api::console_blink() };
+        }
         // 字号/网格变化 → 同步 pty winsize 并给前台进程组 SIGWINCH。
         sync_winsize(mfd as i32, &mut last_ws);
         // ---- 输出面：master 有数据就读（poll 阻塞，1ms 超时）----
@@ -919,19 +1114,7 @@ fn main() {
         if elen > 0 {
             out_serial_gpu(&ebuf[..elen]);
         }
-        // 鼠标:消费 usbmouse 环;选区完成返回 2 时自动复制。
-        let mut mn = 0;
-        while mn < 64 {
-            let Some((x, y, btn, dz)) = mouse_next() else { break };
-            let r = unsafe { libsystem::api::console_mouse(x, y, btn, dz) };
-            if r == 2 {
-                copy_selection_to_clipboard();
-            }
-            mn += 1;
-        }
-        if mn > 0 {
-            drain_console_replies(mfd as i32);
-        }
+        // 鼠标/选区/指针全部由 console 服务处理;tty 不接触 usbmouse。
         // 无键盘输入：直接回循环顶，poll 负责定时睡眠。
     }
 }

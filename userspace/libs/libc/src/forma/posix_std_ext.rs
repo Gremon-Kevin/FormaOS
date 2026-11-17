@@ -220,6 +220,12 @@ extern "C" {
     pub fn usleep(usecs: u32) -> c_int;
     pub fn memalign(alignment: size_t, size: size_t) -> *mut c_void;
     pub fn mktime(tm: *mut tm) -> time_t;
+    pub fn timegm(tm: *mut tm) -> time_t;
+    pub fn localtime(timep: *const time_t) -> *mut tm;
+    pub fn localtime_r(timep: *const time_t, result: *mut tm) -> *mut tm;
+    pub fn gmtime(timep: *const time_t) -> *mut tm;
+    pub fn gmtime_r(timep: *const time_t, result: *mut tm) -> *mut tm;
+    pub fn tzset();
     pub fn getauxval(type_: c_ulong) -> c_ulong;
     pub fn getentropy(buf: *mut c_void, buflen: size_t) -> c_int;
     pub fn splice(fd_in: c_int, off_in: *mut off_t, fd_out: c_int, off_out: *mut off_t, len: size_t, flags: c_uint) -> ssize_t;

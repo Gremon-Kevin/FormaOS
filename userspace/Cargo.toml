@@ -5,6 +5,7 @@ members = [
     "services/sysmgr",
     "services/devmgr",
     "services/tty",
+    "services/console",
     "services/login",
     "tools/sh",
     "tools/ps",
@@ -16,6 +17,7 @@ members = [
     # ---- libs/:运行库与链接基础设施 ----
     "libs/libdevmgr",
     "libs/libioq",
+    "libs/libconsole",
     "libs/dynlinker",
     "libs/dynlib",
     "tests/fsmod",
@@ -62,6 +64,7 @@ members = [
     "tests/termstyle",
     "tests/termcsi",
     "tests/clipdemo",
+    "tests/tzprobe",
     "tests/dynlinker-symtest",
     "tests/nettest",
     "tests/netstd",

@@ -177,6 +177,10 @@
     "clipboard": [
       "clipdemo"
     ],
+    "mouseopt": [],
+    "sysinfo": [
+      "tzprobe"
+    ],
     "bootprobe": [],
     "kbd2": [],
     "enosys": [

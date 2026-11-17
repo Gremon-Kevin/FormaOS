@@ -559,9 +559,15 @@ pub extern "C" fn waitid(_: c_int, _: c_uint, _: *mut siginfo_t, _: c_int) -> c_
     posix_error(ECHILD)
 }
 #[no_mangle]
-pub extern "C" fn sethostname(_: *const c_char, _: size_t) -> c_int {
-    // 存量修复:假成功 → 诚实 EPERM(内核未实现主机名设置)。
-    posix_error(EPERM)
+pub extern "C" fn sethostname(name: *const c_char, len: size_t) -> c_int {
+    if name.is_null() {
+        return posix_error(EINVAL);
+    }
+    let s = unsafe { core::slice::from_raw_parts(name as *const u8, len) };
+    match crate::system::set_hostname(s) {
+        0 => 0,
+        e => posix_error(-e),
+    }
 }
 #[no_mangle]
 pub extern "C" fn setdomainname(_: *const c_char, _: size_t) -> c_int {

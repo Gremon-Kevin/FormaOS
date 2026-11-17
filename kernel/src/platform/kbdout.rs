@@ -114,20 +114,40 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
             }
         }
         KeyEvent::ArrowRight => {
-            out[..3].copy_from_slice(b"\x1b[C");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2C");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[C");
+                n = 3;
+            }
         }
         KeyEvent::ArrowLeft => {
-            out[..3].copy_from_slice(b"\x1b[D");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2D");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[D");
+                n = 3;
+            }
         }
         KeyEvent::Home => {
-            out[..3].copy_from_slice(b"\x1b[H");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2H");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[H");
+                n = 3;
+            }
         }
         KeyEvent::End => {
-            out[..3].copy_from_slice(b"\x1b[F");
-            n = 3;
+            if crate::keyboard::shift_down() {
+                out[..6].copy_from_slice(b"\x1b[1;2F");
+                n = 6;
+            } else {
+                out[..3].copy_from_slice(b"\x1b[F");
+                n = 3;
+            }
         }
         KeyEvent::Delete => {
             out[..4].copy_from_slice(b"\x1b[3~");
@@ -178,6 +198,10 @@ pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
         KeyEvent::BackTab => {
             out[..3].copy_from_slice(b"\x1b[Z");
             n = 3;
+        }
+        KeyEvent::ShiftEscape => {
+            out[..7].copy_from_slice(b"\x1b[27;2u");
+            n = 7;
         }
         KeyEvent::CtrlShiftChar(c) => {
             // CSI <codepoint> ; 6 u(6 = Ctrl+Shift);tty 用作剪贴板快捷键。

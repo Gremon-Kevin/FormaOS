@@ -167,6 +167,14 @@ struct Ucr {
     sel_end: (usize, usize),
     /// 刚读到 ZWJ:下一个 emoji 基字并入前一格(不做形状合成,至少不爆格)。
     zwj: bool,
+    /// 鼠标指针当前位置(屏幕像素,箭头尖端);None = 尚未收到定位报表。
+    ptr_pos: Option<(usize, usize)>,
+    /// 上一帧真正画到屏幕上的指针位置(用于擦除旧位置)。
+    ptr_drawn: Option<(usize, usize)>,
+    /// 指针是否允许显示(鼠标开关)。
+    ptr_on: bool,
+    /// 键盘光标闪烁相位(仅对 DECSCUSR 的"闪烁"样式生效)。
+    cursor_phase: bool,
     /// ANSI/CSI 协议状态机(forma-concore,与内核 vga.rs 同源)
     ansi: AnsiParser,
     utf8: Utf8State,
@@ -211,9 +219,34 @@ fn pack_rgb(r: u8, g: u8, b: u8, bgr: bool) -> u32 {
     }
 }
 
+/// 鼠标箭头位图(12x18):0=透明,1=白色填充,2=黑色描边。
+/// 指针按字号缩放(scale 1..2),保证高 DPI 下仍清晰。
+static PTR_MASK: [[u8; 12]; 18] = [
+    *b"2...........",
+    *b"22..........",
+    *b"212.........",
+    *b"2112........",
+    *b"21112.......",
+    *b"211112......",
+    *b"2111112.....",
+    *b"21111112....",
+    *b"211111112...",
+    *b"2111111112..",
+    *b"21111111112.",
+    *b"21111222222.",
+    *b"21112.......",
+    *b"2112........",
+    *b"212.........",
+    *b"22..........",
+    *b"2...........",
+    *b"............",
+];
+
+const PTR_W: usize = 12;
+const PTR_H: usize = 18;
+
 /// 组合符(Unicode Mn/Mc/Me 的常用区段);零宽,叠加到前一格。
-fn is_combining(cp: u32) -> bool {
-    matches!(
+fn is_combining(cp: u32) -> bool {    matches!(
         cp,
         0x0300..=0x036F
             | 0x0483..=0x0489
@@ -435,6 +468,10 @@ impl Ucr {
             sel_start: (0, 0),
             sel_end: (0, 0),
             zwj: false,
+            ptr_pos: None,
+            ptr_drawn: None,
+            ptr_on: true,
+            cursor_phase: true,
             ansi: AnsiParser::new(),
             utf8: Utf8State::default(),
         })
@@ -858,7 +895,7 @@ impl Ucr {
             }
             self.render_cell_into_band(row, col, cell);
         }
-        if with_cursor && self.cur_visible && self.view_offset == 0 && row == self.row {
+        if with_cursor && self.cursor_visible_now() && self.view_offset == 0 && row == self.row {
             let bw = self.band_w;
             let base = row * self.cell_h * bw;
             let x0 = self.col * self.cell_w;
@@ -926,10 +963,179 @@ impl Ucr {
         }
     }
 
+    /// Keyboard cursor blink state (DECSCUSR blinking styles only).
+    fn cursor_blinks(&self) -> bool {
+        matches!(self.cursor_style, 0 | 1 | 3 | 5)
+    }
+
+    /// 当前是否应显示键盘光标(可见性 + 闪烁相位)。
+    fn cursor_visible_now(&self) -> bool {
+        self.cur_visible && (!self.cursor_blinks() || self.cursor_phase)
+    }
+
+    fn pointer_size(&self) -> (usize, usize) {
+        let ps = self.scale.clamp(1, 2);
+        (PTR_W * ps, PTR_H * ps)
+    }
+
+    /// 记录指针位置(箭头尖端),并夹到屏幕内。
+    fn set_pointer_px(&mut self, px: usize, py: usize) {
+        let (w, h) = self.pointer_size();
+        let x = px.min(self.fb_w.saturating_sub(w));
+        let y = py.min(self.fb_h.saturating_sub(h));
+        self.ptr_pos = Some((x, y));
+    }
+
+    /// 屏幕像素 (x,y) 是否落在键盘光标格内(指针不得覆盖光标)。
+    fn in_cursor_cell(&self, x: usize, y: usize) -> bool {
+        if !self.cursor_visible_now() || self.view_offset != 0 {
+            return false;
+        }
+        let cx = self.margin + self.col * self.cell_w;
+        let cy = self.margin + self.row * self.cell_h;
+        x >= cx && x < cx + self.cell_w && y >= cy && y < cy + self.cell_h
+    }
+
+    /// 影子带像素:带只覆盖文本区,带外按默认背景(黑)。
+    fn band_pixel(&self, x: usize, y: usize) -> u32 {
+        if x >= self.margin && y >= self.margin {
+            let bx = x - self.margin;
+            let by = y - self.margin;
+            if bx < self.band_w && by < self.rows * self.cell_h {
+                return self.band[by * self.band_w + bx];
+            }
+        }
+        self.default_bg
+    }
+
+    /// 指针合成到屏幕:draw=true 叠加箭头,false 还原带内容。
+    /// 影子带永远不含指针(合成顺序:内容 → 选区 → 指针 → 光标),
+    /// 因此对同一位置反复调用是幂等的:base 始终是干净的内容像素。
+    fn overlay_pointer(&mut self, pos: (usize, usize), draw: bool) {
+        let (w, h) = self.pointer_size();
+        let (px, py) = pos;
+        if px + w > self.fb_w || py + h > self.fb_h {
+            return;
+        }
+        let ps = self.scale.clamp(1, 2);
+        let mut pix = alloc::vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let sx = px + x;
+                let sy = py + y;
+                let base = self.band_pixel(sx, sy);
+                let mut c = base;
+                if draw {
+                    // 掩码是 ASCII 字符 '1'/'2'(字号缩放后逐块放大)。
+                    let m = PTR_MASK[(y / ps).min(PTR_H - 1)][(x / ps).min(PTR_W - 1)];
+                    match m {
+                        b'1' => c = 0xFFFFFF,
+                        b'2' => c = 0x000000,
+                        _ => {}
+                    }
+                    // 键盘光标最后画:指针像素让位给光标格。
+                    if self.in_cursor_cell(sx, sy) {
+                        c = base;
+                    }
+                }
+                pix[y * w + x] = c;
+            }
+        }
+        unsafe {
+            let _ = fb_blit(px as u32, py as u32, w as u32, h as u32, pix.as_ptr());
+        }
+    }
+
+    /// 指针状态同步:擦旧位置、画新位置(或按开关隐藏)。
+    fn sync_pointer(&mut self) {
+        if !self.ptr_on {
+            if let Some(old) = self.ptr_drawn.take() {
+                self.overlay_pointer(old, false);
+            }
+            return;
+        }
+        let Some(new) = self.ptr_pos else {
+            if let Some(old) = self.ptr_drawn.take() {
+                self.overlay_pointer(old, false);
+            }
+            return;
+        };
+        if let Some(old) = self.ptr_drawn {
+            if old != new {
+                self.overlay_pointer(old, false);
+            }
+        }
+        self.overlay_pointer(new, true);
+        self.ptr_drawn = Some(new);
+    }
+
+    fn sel_ensure(&mut self) {
+        if !self.sel_has {
+            self.sel_has = true;
+            self.sel_active = false;
+            self.sel_start = (self.row, self.col);
+            self.sel_end = (self.row, self.col);
+        }
+    }
+
+    /// 键盘选区(op:0 左 / 1 右 / 2 行首 / 3 行尾 / 4 取消 / 5 全选)。
+    fn selection_key(&mut self, op: u8) {
+        match op {
+            0 => {
+                self.sel_ensure();
+                let (mut r, mut c) = self.sel_end;
+                if c > 0 {
+                    c -= 1;
+                } else if r > 0 {
+                    r -= 1;
+                    c = self.cols.saturating_sub(1);
+                }
+                self.sel_end = (r, c);
+                self.redraw_all();
+            }
+            1 => {
+                self.sel_ensure();
+                let (mut r, mut c) = self.sel_end;
+                if c + 1 < self.cols {
+                    c += 1;
+                } else if r + 1 < self.rows {
+                    r += 1;
+                    c = 0;
+                }
+                self.sel_end = (r, c);
+                self.redraw_all();
+            }
+            2 => {
+                self.sel_ensure();
+                self.sel_end.1 = 0;
+                self.redraw_all();
+            }
+            3 => {
+                self.sel_ensure();
+                self.sel_end.1 = self.cols.saturating_sub(1);
+                self.redraw_all();
+            }
+            4 => {
+                if self.sel_has {
+                    self.sel_has = false;
+                    self.sel_active = false;
+                    self.redraw_all();
+                }
+            }
+            5 => {
+                self.sel_has = true;
+                self.sel_active = false;
+                self.sel_start = (0, 0);
+                self.sel_end = (self.rows.saturating_sub(1), self.cols.saturating_sub(1));
+                self.redraw_all();
+            }
+            _ => {}
+        }
+    }
+
     /// 把脏行合成 + 光标相关行上屏。连续脏行合并为单次 blit;发生过
     /// 滚动(full_redraw)则按 cell 全量重合成后整屏一次 blit。
-    fn flush(&mut self) {
-        // 光标行(上一帧与本帧)无条件重绘:下划线随光标移动;这也维持
+    fn flush(&mut self) {        // 光标行(上一帧与本帧)无条件重绘:下划线随光标移动;这也维持
         // "带内唯一烘焙下划线必在光标行"不变式(滚动旧下划线随末行
         // 重合成消去)。
         let prev = self.flushed_row;
@@ -963,6 +1169,9 @@ impl Ucr {
             }
         }
         self.flushed_row = self.row;
+        // 指针是最后叠加的一层(但键盘光标仍优先,见 in_cursor_cell)。
+        // flush 可能用内容覆盖掉指针所占的脏行,这里统一重画。
+        self.sync_pointer();
     }
 
     /// 字节流入口(ANSI 解析 → UTF-8 解码 → 放格)。
@@ -1652,21 +1861,29 @@ impl Ucr {
         }
     }
 
-    /// SGR blink 周期(500ms):只有屏上存在 blink 格时才翻转并重绘,
-    /// 避免空闲时无意义地 2Hz 全屏 blit。
+    /// SGR blink + 键盘光标闪烁心跳(500ms):只有屏上存在 blink 格或
+    /// 光标样式要求闪烁时才翻转并重绘,空闲零开销。
     fn tick_blink(&mut self) -> bool {
         let now = font::now_ms();
         if now.saturating_sub(self.blink_ms) < 500 {
             return false;
         }
         self.blink_ms = now;
-        if !self.cells.iter().any(|c| c.style.blink) {
+        let has_sgr = self.cells.iter().any(|c| c.style.blink);
+        let cursor = self.cur_visible && self.cursor_blinks();
+        if !has_sgr && !cursor {
             return false;
         }
-        self.blink_on = !self.blink_on;
-        self.full_redraw = true;
-        for r in 0..self.rows {
-            self.dirty[r] = true;
+        if has_sgr {
+            self.blink_on = !self.blink_on;
+            self.full_redraw = true;
+            for r in 0..self.rows {
+                self.dirty[r] = true;
+            }
+        }
+        if cursor {
+            self.cursor_phase = !self.cursor_phase;
+            self.dirty[self.row] = true;
         }
         self.flush();
         true
@@ -2066,7 +2283,34 @@ pub extern "C" fn console_scroll(pages: i32, lines: i32) -> isize {
 pub extern "C" fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize {
     unsafe {
         let Some(ucr) = UCR.as_mut() else { return 0 };
-        ucr.mouse_dispatch(x, y, btn, dz) as isize
+        let px = x as usize * ucr.fb_w.max(1) / 0x7FFF;
+        let py = y as usize * ucr.fb_h.max(1) / 0x7FFF;
+        ucr.set_pointer_px(px, py);
+        let r = ucr.mouse_dispatch(x, y, btn, dz) as isize;
+        // 事件处理(可能整屏重绘)之后再叠指针,保证指针不被内容擦掉。
+        ucr.sync_pointer();
+        r
+    }
+}
+
+/// 显示/隐藏鼠标指针(用户关闭鼠标时调用)。返回 1=生效,0=未接管。
+#[no_mangle]
+pub extern "C" fn console_pointer_visible(on: i32) -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        ucr.ptr_on = on != 0;
+        ucr.sync_pointer();
+        1
+    }
+}
+
+/// 键盘选区操作(0 左 / 1 右 / 2 行首 / 3 行尾 / 4 取消 / 5 全选)。
+#[no_mangle]
+pub extern "C" fn console_selection_key(op: u8) -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
+        ucr.selection_key(op);
+        1
     }
 }
 

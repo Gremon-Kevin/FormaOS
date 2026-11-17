@@ -1177,12 +1177,13 @@ fn pend_pop(out: &mut [u8]) -> usize {
 }
 
 pub fn console_write(data: &[u8]) {
-    // 串口镜像（0005 §12.83）：`SYS_console_write` 是 tty 的渲染入口，
-    // 而串口是 harness 的权威文本通道。`Writer::write_str`（内核 print!）
-    // 会镜像，但这条用户入口此前只写 VGA/boot log——一旦显示被用户渲染器
-    // 接管（接管后 console_write 按设计不写 GPU），tty 的输出就只剩 fd1
-    // 一条路；fd1 的 cap 一旦失效，控制台文字整体消失。这里无条件镜像，
-    // 与锁无关、无分配。
+    // 串口镜像（0005 §12.83）：`SYS_console_write` 是终端输出入口，
+    // 而串口是 harness 的权威文本通道。无论显示是否被用户渲染器接管，
+    // 都必须镜像：接管前 GPU 由内核写、接管后 GPU 由用户态写，串口始终
+    // 由这里补齐。镜像在取 WRITER 之前完成，控制台锁竞争不会拖累串口。
+    if let Ok(s) = core::str::from_utf8(data) {
+        crate::idt::serial_write(s);
+    }
     if takeover_active() {
         // 属主已死但标记没清（被强杀/异常退出没走到 release）→ 控制台永久
         // 不写 GPU，屏幕停在最后一帧。每 256 次调用检查一次属主存活。
@@ -1192,11 +1193,6 @@ pub fn console_write(data: &[u8]) {
             if owner != 0 && !crate::process::alive(owner) {
                 release_takeover(owner);
             }
-        }
-    }
-    if takeover_active() {
-        if let Ok(s) = core::str::from_utf8(data) {
-            crate::idt::serial_write(s);
         }
     }
     // 逐字节喂增量解码器:非法/被截断的 UTF-8 序列渲染成 U+FFFD,

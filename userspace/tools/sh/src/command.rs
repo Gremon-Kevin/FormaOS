@@ -558,6 +558,9 @@ fn run_single(cmd: Cmd, background: bool) -> i32 {
         b"local" => cmd_local(&cmd),
         b"set" => cmd_set(&cmd),
         b"fontsize" => cmd_fontsize(&cmd),
+        b"hostname" => cmd_hostname(&cmd),
+        b"timezone" => cmd_timezone(&cmd),
+        b"mouse" => cmd_mouse(&cmd),
         b"clipboard" => cmd_clipboard(&cmd),
         b"type" => cmd_type(&cmd),
         b"command" => cmd_command(&cmd),
@@ -964,6 +967,121 @@ fn cmd_trap(cmd: &Cmd) -> i32 {
     rc
 }
 
+/// `hostname [NAME]`:查看/设置主机名(设置需 root,持久化到
+/// /Config/system/hostname)。
+fn cmd_hostname(cmd: &Cmd) -> i32 {
+    if let Some(arg) = cmd.argv.get(1) {
+        let rc = unsafe {
+            libc::sethostname(arg.as_ptr() as *const libc::c_char, arg.len())
+        };
+        if rc != 0 {
+            io::puts(b"hostname: permission denied or invalid name\n");
+            return 1;
+        }
+        return 0;
+    }
+    let mut buf = [0u8; 64];
+    let rc = unsafe {
+        libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1)
+    };
+    if rc != 0 {
+        io::puts(b"hostname: unavailable\n");
+        return 1;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    io::puts(&buf[..n]);
+    io::puts(b"\n");
+    0
+}
+
+/// `timezone [SPEC]`:查看/设置系统时区(/Config/system/timezone)。
+/// SPEC 支持 UTC、UTC+8、+08:00、Asia/Shanghai 等(见 libsystem::system)。
+fn cmd_timezone(cmd: &Cmd) -> i32 {
+    let path = b"/Config/system/timezone\0";
+    if let Some(arg) = cmd.argv.get(1) {
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr() as *const libc::c_char,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                0o644,
+            )
+        };
+        if fd < 0 {
+            io::puts(b"timezone: cannot write /Config/system/timezone\n");
+            return 1;
+        }
+        unsafe {
+            libc::write(fd, arg.as_ptr() as *const libc::c_void, arg.len());
+            let nl = *b"\n";
+            libc::write(fd, &nl as *const u8 as *const libc::c_void, 1);
+            libc::close(fd);
+            libc::tzset();
+        }
+        return 0;
+    }
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+    if fd < 0 {
+        io::puts(b"timezone: UTC\n");
+        return 0;
+    }
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe { libc::close(fd) };
+    if n <= 0 {
+        io::puts(b"timezone: UTC\n");
+        return 0;
+    }
+    let n = n as usize;
+    let mut end = n;
+    while end > 0 && (buf[end - 1] == b'\n' || buf[end - 1] == b'\r' || buf[end - 1] == b' ') {
+        end -= 1;
+    }
+    if end == 0 {
+        io::puts(b"timezone: UTC\n");
+    } else {
+        io::puts(&buf[..end]);
+        io::puts(b"\n");
+    }
+    0
+}
+
+/// `mouse [on|off]`:终端鼠标开关(默认开启;关闭写 /State/mouse.disabled)。
+fn cmd_mouse(cmd: &Cmd) -> i32 {
+    let path = b"/State/mouse.disabled\0";
+    match cmd.argv.get(1).map(|v| v.as_slice()) {
+        Some(b"on") => {
+            unsafe {
+                libc::unlink(path.as_ptr() as *const libc::c_char);
+            }
+            0
+        }
+        Some(b"off") => {
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr() as *const libc::c_char,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                    0o644,
+                )
+            };
+            if fd < 0 {
+                io::puts(b"mouse: cannot disable\n");
+                return 1;
+            }
+            unsafe { libc::close(fd) };
+            0
+        }
+        _ => {
+            let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY) };
+            let on = fd < 0;
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            io::puts(if on { b"mouse: on\n" } else { b"mouse: off\n" });
+            0
+        }
+    }
+}
+
 /// `local NAME[=VAL]`:函数内声明局部变量(函数返回时恢复旧值/删除)。
 /// `fontsize [0|1..4]`:通过 OSC 50 切换控制台字号(0 = 恢复启动字号)。
 fn cmd_fontsize(cmd: &Cmd) -> i32 {
@@ -1233,6 +1351,8 @@ fn is_builtin_name(n: &[u8]) -> bool {
             | b"run" | b"exit" | b"poweroff" | b"reboot" | b"shutdown" | b"alias" | b"unalias" | b"set"
             | b"type" | b"command" | b"read" | b"wait" | b"umask" | b"pushd"
             | b"popd" | b"dirs" | b"eval" | b"exec" | b"trap" | b"local" | b"fontsize"
+            | b"hostname" | b"timezone"
+            | b"mouse"
             | b"clipboard"
             | b"source" | b"."
     )
@@ -1640,5 +1760,5 @@ fn cmd_history() {
 }
 
 fn cmd_help() {
-    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill [-SIG|-l]   Send signal / list signals (target pid or %job)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  clipboard [set TEXT|clear|list|get N|history on|off|clear]  Internal clipboard/history\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  source FILE      Execute FILE in this shell (also `. FILE`)\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Shift+Up/Down    Scroll console view by one line\n  Shift+PgUp/PgDn  Scroll console view by one page\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
+    io::puts(b"\n  FormaOS Shell v0.20\n  ==========================================\n\n  BUILTIN COMMANDS\n  ------------------------------------------\n  cd [dir]         Change directory (default: HOME)\n  pwd              Print working directory\n  true / false     No-op success / failure (also `:`)\n  export KEY=VAL   Set environment variable\n  unset KEY        Unset environment variable\n  env              List all environment variables\n  mkdir <dir>      Create directory\n  rmdir <dir>      Remove empty directory\n  chmod <m> <f>    Change file permission bits\n  history [-c|-w]  Show history (-c clear, -w flush to HISTFILE)\n  jobs             List background jobs\n  fg [n] / bg [n]  Resume job (default: last job)\n  kill [-SIG|-l]   Send signal / list signals (target pid or %job)\n  run <prog>       Run program in background (alias of prog &)\n  alias [n=v]      Define/list aliases\n  unalias n|-a     Remove alias(es)\n  trap 'cmd' SIG   Run cmds on signal traps (EXIT INT TERM HUP USR1 USR2 ...)\n  local NAME=VALUE Declare function-local variable\n  fontsize [0-4]   Console font scale (0 = boot default)\n  hostname [NAME]  Show/set hostname (persisted)\n  timezone [SPEC]  Show/set timezone (UTC, UTC+8, Asia/Shanghai)\n  mouse [on|off]   Terminal mouse/pointer (default on)\n  clipboard [set TEXT|clear|list|get N|history on|off|clear]  Internal clipboard/history\n  set [-o opt]     Show/set options (pipefail errexit xtrace noclobber)\n  type NAME        Show how NAME would be resolved\n  command -v NAME  Print resolution of NAME\n  read VAR...      Read a line into shell variables\n  wait [pid]       Wait for background job(s)\n  umask [octal]    Show/set file creation mask\n  pushd/popd/dirs  Directory stack\n  eval STR         Re-parse and run STR\n  source FILE      Execute FILE in this shell (also `. FILE`)\n  exec CMD [args]  Replace shell with CMD\n  help             Show this help\n  exit             Exit shell\n  poweroff         Shut down system (ACPI S5)\n  reboot           Reset the system (ACPI/PCI/8042 fallbacks)\n\n  SYNTAX\n  ------------------------------------------\n  cmd > f / >> f   Redirect stdout (truncate / append)\n  cmd < f          Redirect stdin\n  a | b | c        Pipeline\n  a ; b            Sequential\n  a && b / a || b  Conditional (by exit status)\n  cmd &            Run in background\n  'str' / \"str\"    Quoted argument (spaces kept)\n  ~  ~/path        HOME expansion\n  * ?              Glob expansion\n  $?               Exit status of previous command\n\n  LINE EDITING\n  ------------------------------------------\n  Left/Right       Move cursor\n  Up/Down          Browse history (PgUp/PgDn: jump 5)\n  Shift+Up/Down    Scroll console view by one line\n  Shift+PgUp/PgDn  Scroll console view by one page\n  Home/End         Jump to line start/end\n  Delete           Delete char at cursor\n  Tab              Auto-complete command or path\n  Ctrl+A/E         Line start / end\n  Ctrl+K/U         Kill to end / clear line\n  Ctrl+W           Delete previous word\n  Ctrl+L           Clear screen\n  Ctrl+R           Reverse history search\n  Ctrl+C           Cancel current line\n  Paste            Bracketed paste inserts text literally\n\n  HISTORY\n  ------------------------------------------\n  !!               Repeat last command\n  !n / !prefix     Re-run history entry n / most recent matching prefix\n  !$  !:n  !:*     Last word / word n / all args of last command\n  ^old^new         Replace old with new in the last command\n  !!:s/old/new/    Substitute (first match) in last command\n\n  ENVIRONMENT\n  ------------------------------------------\n  FORMA_LIVE_HIGHLIGHT=1  Enable live syntax highlighting (default off)\n\n");
 }

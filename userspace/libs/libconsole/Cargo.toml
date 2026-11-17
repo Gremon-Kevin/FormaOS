@@ -1,0 +1,12 @@
+[package]
+name = "libconsole"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "libconsole"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+libsystem-sys = { path = "../libsystem/sys" }

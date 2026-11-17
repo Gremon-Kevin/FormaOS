@@ -2080,10 +2080,12 @@ pub extern "C" fn uname(uts: *mut utsname) -> c_int {
         for i in 0..name.len() { sys[i] = name[i] as c_char; }
         for i in name.len()..65 { sys[i] = 0; }
 
-        let nodename = b"formaos\0";
+        let mut nodename = [0u8; 64];
+        let nlen = crate::system::hostname_into(&mut nodename);
+        nodename[nlen] = 0;
         let nod = &mut (*uts).nodename;
-        for i in 0..nodename.len() { nod[i] = nodename[i] as c_char; }
-        for i in nodename.len()..65 { nod[i] = 0; }
+        for i in 0..=nlen { nod[i] = nodename[i] as c_char; }
+        for i in nlen + 1..65 { nod[i] = 0; }
 
         let r = &mut (*uts).release;
         for i in 0..rel_len { r[i] = rel[i] as c_char; }
@@ -4484,10 +4486,14 @@ pub extern "C" fn getenv(name: *const c_char) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn gethostname(name: *mut c_char, len: size_t) -> c_int {
-    let host = b"formaos\0";
-    let copy_len = if (host.len() - 1) < len as usize { host.len() - 1 } else { len as usize };
+    if name.is_null() {
+        return posix_error(EINVAL);
+    }
+    let mut buf = [0u8; 64];
+    let n = crate::system::hostname_into(&mut buf);
+    let copy_len = n.min(len.saturating_sub(1));
     unsafe {
-        core::ptr::copy_nonoverlapping(host.as_ptr() as *const c_char, name, copy_len);
+        core::ptr::copy_nonoverlapping(buf.as_ptr() as *const c_char, name, copy_len);
         *name.add(copy_len) = 0 as c_char;
     }
     0

@@ -92,6 +92,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "console"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libconsole",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -471,6 +480,13 @@ dependencies = [
 [[package]]
 name = "libc"
 version = "0.2.189"
+
+[[package]]
+name = "libconsole"
+version = "0.1.0"
+dependencies = [
+ "libsystem-sys",
+]
 
 [[package]]
 name = "libdevmgr"
@@ -996,6 +1012,7 @@ name = "tty"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libconsole",
  "libsystem-sys",
  "libtty",
 ]
@@ -1012,6 +1029,13 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "tzprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "unicode-ident"

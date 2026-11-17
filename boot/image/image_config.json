@@ -139,6 +139,16 @@
       "content": "RUST_BACKTRACE=1\nTERM=xterm-256color\nCOLORTERM=truecolor\nLS_COLORS=di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44\n"
     },
     {
+      "path": "/Config/system/hostname",
+      "mode": "0644",
+      "content": "formaos\n"
+    },
+    {
+      "path": "/Config/system/timezone",
+      "mode": "0644",
+      "content": "UTC\n"
+    },
+    {
       "path": "/Config/system/shinit",
       "mode": "0644",
       "content": "# FormaOS shell startup (read by /Apps/system/sh)\nalias ls='ls --color=auto'\nalias ll='ls -l'\n"
@@ -176,7 +186,7 @@
     {
       "path": "/Config/system/service.conf",
       "mode": "0644",
-      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#                     Services not reading /Config or /Home don't need it.\ndevmgr    /System/bin/devmgr     true\nusbdrv    /System/drivers/user/usbdrv     true\nnetstack  /System/bin/netstack   true    -    network\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0    after /State/.bootready\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
+      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#                     Services not reading /Config or /Home don't need it.\ndevmgr    /System/bin/devmgr     true\nusbdrv    /System/drivers/user/usbdrv     true\nnetstack  /System/bin/netstack   true    -    network\nconsole   /System/bin/console    true\ntty       /System/bin/tty        true\nlogin     /System/bin/login      true    -    -    /dev/pts/0    after /State/.bootready\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
     }
   ],
   "programs": {
@@ -230,6 +240,12 @@
         "required": true,
         "build_target": "dynamic",
         "source_path": "userspace/target/x86_64-forma/release/tty"
+      },
+      {
+        "name": "console",
+        "required": true,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/console"
       },
       {
         "name": "sudo",
@@ -796,6 +812,7 @@
       "termstyle",
       "termcsi",
       "clipdemo",
+      "tzprobe",
       "netstd",
       "nettcp",
       "fputest",

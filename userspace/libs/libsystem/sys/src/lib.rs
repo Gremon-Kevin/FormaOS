@@ -74,6 +74,10 @@ pub mod api {
         pub fn console_scroll(pages: i32, lines: i32) -> isize;
         /// 鼠标事件;返回 1=上报序列已排队,2=选区完成需复制。
         pub fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize;
+        /// 显示/隐藏鼠标指针(鼠标开关)。
+        pub fn console_pointer_visible(on: i32) -> isize;
+        /// 键盘选区(0 左 / 1 右 / 2 行首 / 3 行尾 / 4 取消 / 5 全选)。
+        pub fn console_selection_key(op: u8) -> isize;
         /// 取选区文本。
         pub fn console_selection_copy(out: *mut u8, len: usize) -> isize;
         /// 剪切:清空选区格。

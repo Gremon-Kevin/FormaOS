@@ -30,6 +30,9 @@ mod x86_64;
 mod posix_constants;
 pub use posix_constants::*;
 pub mod posix_std_ext;
+pub use posix_std_ext::{
+    gmtime, gmtime_r, localtime, localtime_r, mktime, timegm, tm, tzset,
+};
 
 // c_size_t is unstable in core::ffi under no_core; define it manually.
 pub type c_size_t = usize;

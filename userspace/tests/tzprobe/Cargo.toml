@@ -1,0 +1,16 @@
+[package]
+name = "tzprobe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+
+[[bin]]
+name = "tzprobe"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

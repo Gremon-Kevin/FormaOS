@@ -131,6 +131,8 @@ getsockopt
 gettid
 getuid
 getutxent
+gmtime
+gmtime_r
 grantpt
 initgroups
 ioctl
@@ -141,6 +143,8 @@ lchown
 link
 linkat
 listen
+localtime
+localtime_r
 log
 log10
 log2
@@ -161,6 +165,7 @@ mkfifoat
 mknod
 mknodat
 mkstemp
+mktime
 mlock
 mlockall
 mmap
@@ -375,6 +380,7 @@ tcsendbreak
 tcsetattr
 tcsetpgrp
 telldir
+timegm
 timer_create
 timer_delete
 timer_getoverrun
@@ -387,6 +393,7 @@ trunc
 truncate
 truncf
 ttyname_r
+tzset
 umask
 uname
 unlink
@@ -470,10 +477,12 @@ clipboard_set
 console_activate
 console_blink
 console_mouse
+console_pointer_visible
 console_reply
 console_scroll
 console_selection_copy
 console_selection_delete
+console_selection_key
 console_size
 console_write
 console_write_kernel
