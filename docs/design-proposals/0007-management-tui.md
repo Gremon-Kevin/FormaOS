@@ -4,8 +4,8 @@
 > 实现前先改本文，再改代码。
 >
 > UI 基线：与 `userspace/tools/config` 相同的 `libtui` 帧、页栈、底栏、鼠标
-> 与模态确认；区别仅在于所有动作改成“选中后用 Space/Enter 切换/执行”的
-> 操作项，不使用字母动作快捷键。
+> 与模态确认；区别仅在于所有动作改成“Space/Enter 进入操作项，再用 ←/→
+> 切换值或 Enter 执行”的两段式操作列表，不使用字母动作快捷键。
 
 ## 0. 一句话
 
@@ -267,8 +267,9 @@ start/stop/restart 和设备绑定。
 
 - `libtui::Tui::enter` + `Tui::frame(lines, highlight, italic, menu, status)`：
   内容行、当前行反显、未保存行斜体、唯一底栏（左键位/右上下文）。
-- 页栈（`Vec<Page>`）+ `Esc`/`←`/`Backspace` 返回；`q`/`Ctrl-C` 用
-  `confirm_dialog` 做模态退出确认（Yes/No，默认 No）。
+- 页栈（`Vec<Page>`）+ `Esc`/`←`/`Backspace` 返回上一级；**Esc 在主页面
+  不退出程序**。程序只能通过主页面上的 `退出程序` action 项退出，执行前用
+  `confirm_dialog` 做模态确认（Yes/No，默认 No）。
 - 列表页：顶部标题行（左标题、右上下文），固定列宽，右侧状态列；
   鼠标点行选中、双击进入详情。
 - 详情页：字段区 + 操作项区；未保存/暂存项用 `*` + 斜体，状态栏显示
@@ -287,16 +288,29 @@ start/stop/restart 和设备绑定。
 |---|---|
 | `↑/↓` `j/k` | 移动 |
 | `PgUp/PgDn` `Home/End` | 翻页/首尾 |
-| `Enter` / `→` | 列表：进入详情；操作项：执行/切换；选择项：打开选择器 |
-| `Space` | 切换当前选中的开关/操作项（等同在该项上按 Enter） |
-| `Esc` / `←` / `0` | 返回上一级；主页面退出需确认 |
+| `Space` / `Enter` | 选中/进入当前操作项（不是直接切换） |
+| `←/→` | 在当前操作项内切换开关值 / 循环选择；action 项无值可切 |
+| `Enter`（action 项内） | 执行当前 action |
+| `Esc` | 退出当前操作项 → 返回上一级；**在主页面不退出程序** |
 | `Tab` / `1..3` | 切换页面/分组 |
 | `?` | 帮助 |
-| `q` / `Ctrl-C` | 退出（危险/未保存状态确认） |
+
+**没有任何退出快捷键**：`q`、`Ctrl-C`、`Esc` 都不退出程序。退出只能通过
+主页面操作项 `退出程序 [执行]`（选中 → Enter → 模态确认）。`q` 在 TUI 内
+按普通字符忽略。
+
+**Esc 只退出菜单层级**：操作项内按 Esc 回到行导航，子页面按 Esc 回到上一级，
+主页面按 Esc 无操作。模态确认框里 Esc 只表示取消。
+
+**操作项采用两段式交互**：
+
+1. `↑/↓` 选中行；
+2. `Space`/`Enter` 进入该行；
+3. `←/→` 切换开关/选择值（鼠标可直接点开关）；
+4. `Esc` 退回行导航。
 
 **不再使用动作字母快捷键**：`s/x/r/e/o/l/b/u/R` 这类按键全部取消。
-所有会改变状态的操作都放进详情页的**操作项列表**，用方向键选中后按
-`Space`/`Enter` 切换或执行。
+所有会改变状态的操作都放进详情页的**操作项列表**。
 
 ### 6.2.1 操作项（开关 / 动作 / 选择）
 
@@ -305,39 +319,47 @@ start/stop/restart 和设备绑定。
 
 ```text
   操作
-> 运行状态   [running]        Space 启动/停止
-  重启       [执行]           Enter
-  开机启动   [on]             Space 切换（root）
-  启动顺序   [30]             Enter 编辑（root）
-  日志       [查看]           Enter
+> 运行状态   [running]        Space/Enter 进入  ←/→ 启动/停止
+  重启       [执行]           Space/Enter 进入  Enter 执行
+  开机启动   [on]             Space/Enter 进入  ←/→ 切换（root）
+  启动顺序   [30]             Space/Enter 进入  ←/→ 调整（root）
+  日志       [查看]           Space/Enter 进入  Enter 打开
 ```
 
 三种类型：
 
 | 类型 | 显示 | 交互 |
 |---|---|---|
-| 开关 toggle | `[on]` / `[off]` / `[已绑定]` / `[未绑定]` | `Space`/`Enter` 切换 |
-| 动作 action | `[执行]` | `Enter` 执行；危险动作先弹确认 |
-| 选择 choice | `[usbdrv >]` | `Enter` 打开选择列表，选中后回填 |
+| 开关 toggle | `[on]` / `[off]` / `[已绑定]` / `[未绑定]` | 进入后 `←/→` 切换 |
+| 动作 action | `[执行]` | 进入后 `Enter` 执行；危险动作先弹确认 |
+| 选择 choice | `[usbdrv >]` | 进入后 `←/→` 循环候选值 |
+
+主页面固定最后一项：
+
+```text
+> 退出程序   [执行]   Space/Enter 进入，Enter 确认退出
+```
 
 规则：
 
-- 只读/无权限的项显示 `[—]` 并跳过，不响应 `Space`/`Enter`。
+- 行导航时 `Space`/`Enter` 只负责**进入**当前项，不直接改值。
+- 进入后用 `←/→` 切换；`Esc` 退回行导航。
+- 只读/无权限的项显示 `[—]` 并跳过，不响应进入。
 - 开关切换后必须回读状态；失败则恢复原值并显示 errno。
-- 绑定/解绑是同一个开关的两个状态：已绑定 → `Space` 解绑；未绑定 →
-  `Space` 打开驱动选择器并绑定。
-- 重置、停用关键服务等不可逆动作放在 action 行，必须走 `config` 同款
-  Yes/No 模态确认。
+- 绑定/解绑是同一个 choice 的两个值：`[未绑定] ↔ [usbdrv]`；`←/→`
+  在候选驱动之间循环，选到 `[未绑定]` 即解绑。
+- 重置、停用关键服务等不可逆动作放在 action 行，进入后 `Enter` 触发，
+  并走 `config` 同款 Yes/No 模态确认。
 - 暂存改动（如启动顺序）在行尾加 `*`、整行斜体；状态栏显示
-  `N 项未保存`，保存/撤销作为操作项，不使用 `s/u` 字母键。
+  `N 项未保存`，保存/撤销作为 action 项，不使用 `s/u` 字母键。
 - 鼠标：单击行选中，单击开关区域切换，单击 action 执行，双击列表行进详情。
 
 鼠标：
 
-- 单击列表行 = 选中；再次单击/双击 = 进入详情。
-- 操作项点击同 `Space`/`Enter`。
-- 危险动作点击后弹模态确认（Yes/No，默认 No）。
-- 鼠标滚动 = 列表滚动/日志滚动。
+- 单击列表行 = 选中/进入；双击 = 进入详情。
+- 单击操作项的开关/choice 值 = 直接 `←/→` 切换。
+- 单击 action 项 = 进入并触发（危险动作弹确认）。
+- 滚动 = 列表/日志滚动。
 
 ### 6.3 状态与错误
 
@@ -364,7 +386,7 @@ start/stop/restart 和设备绑定。
      tty          root   yes      running   6    20      yes
      login        root   yes      running   7    30      yes
   ────────────────────────────────────────────────────────────────
-  ↑↓ 移动  Enter 详情  Tab 分组  Esc 返回  q 退出
+  ↑↓ 移动  Enter 详情  Tab 分组
 ```
 
 字段：
@@ -392,13 +414,13 @@ start/stop/restart 和设备绑定。
   最近退出  0（signal 0），重启 0 次
   ────────────────────────────────────────────────────────────────
   操作
-> 运行状态   [running]      Space 启动/停止
-  重启       [执行]         Enter
-  开机启动   [on]           Space 切换（root）
-  启动顺序   [30]           Enter 编辑（root）
-  日志       [查看]         Enter
+> 运行状态   [running]      Space/Enter 进入  ←/→ 启动/停止
+  重启       [执行]         Space/Enter 进入  Enter 执行
+  开机启动   [on]           Space/Enter 进入  ←/→ 切换（root）
+  启动顺序   [30]           Space/Enter 进入  ←/→ 调整（root）
+  日志       [查看]         Space/Enter 进入  Enter 打开
   ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  Space/Enter 切换  Esc/← 返回  q 退出
+  ↑↓ 选择  Space/Enter 进入  ←/→ 切换  Esc/← 返回
 ```
 
 只读/owner 模式：
@@ -443,10 +465,10 @@ start/stop/restart 和设备绑定。
   2026-11-18 11:20:11 exited code=0 signal=0
   ────────────────────────────────────────────────────────────────
   操作
-> 跟随        [on]      Space 切换
-  清空        [执行]    Enter（root）
+> 跟随        [on]      Space/Enter 进入  ←/→ 切换
+  清空        [执行]    Space/Enter 进入  Enter 执行（root）
   ────────────────────────────────────────────────────────────────
-  ↑↓/PgUp/PgDn 滚动  Space/Enter 操作  Esc 返回
+  ↑↓/PgUp/PgDn 滚动  Space/Enter 进入  ←/→ 切换  Esc 返回
 ```
 
 日志按 offset 拉取，UI 不直接读 daemon 内存；ring 大小 64 KiB。
@@ -465,7 +487,7 @@ start/stop/restart 和设备绑定。
   usbmouse     keyboard   ready     user    1
   ahci         block      ready     kernel  2
   ────────────────────────────────────────────────────────────────
-  ↑↓ 移动  Enter 详情  Tab 分组  Esc 返回  q 退出
+  ↑↓ 移动  Enter 详情  Tab 分组
 ```
 
 - `kind`: kernel / user。
@@ -505,13 +527,13 @@ start/stop/restart 和设备绑定。
   设备      usb0, usbmouse
   ────────────────────────────────────────────────────────────────
   操作
-> 运行状态   [running]        Space 启动/停止
-  重启       [执行]           Enter
-  绑定状态   [已绑定: usbdrv]  Space 解绑 / 选择驱动
-  重置设备   [执行]           Enter
-  版本       [0.1.0]          Enter 只读详情
+> 运行状态   [running]        Space/Enter 进入  ←/→ 启动/停止
+  重启       [执行]           Space/Enter 进入  Enter 执行
+  绑定状态   [已绑定: usbdrv]  Space/Enter 进入  ←/→ 选择/解绑
+  重置设备   [执行]           Space/Enter 进入  Enter 执行
+  版本       [0.1.0]          Space/Enter 进入  Enter 只读详情
   ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  Space/Enter 操作  Esc 返回
+  ↑↓ 选择  Space/Enter 进入  ←/→ 切换  Esc 返回
   驱动包增删/升级/回滚：fpm system upgrade / rollback
 ```
 
@@ -575,10 +597,10 @@ start/stop/restart 和设备绑定。
   namespace dev/usbmouse
   ────────────────────────────────────────────────────────────────
   操作
-> 绑定状态   [已绑定: usbdrv]  Space 解绑 / 选择驱动
-  重置设备   [执行]           Enter
+> 绑定状态   [已绑定: usbdrv]  Space/Enter 进入  ←/→ 选择/解绑
+  重置设备   [执行]           Space/Enter 进入  Enter 执行
   ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  Space/Enter 操作  Esc 返回
+  ↑↓ 选择  Space/Enter 进入  ←/→ 切换  Esc 返回
 ```
 
 危险动作：
@@ -655,7 +677,9 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 通过
 - owner：user1 只能操作 owner=user1 的服务；不能 enable/order；伪造 token 被拒绝。
 - 关键服务停用：模态确认；拒绝时状态不变。
 - 失败路径：sysmgr 不可达、外部修改 service.conf、日志为空。
-- 动作项全部通过选中后 Space/Enter 触发，不依赖 s/x/r/e/o/l 字母键。
+- 动作项全部通过 Space/Enter 进入、←/→ 切换/Enter 执行，不依赖字母键。
+- Esc 只退出当前菜单层级：操作项 → 详情 → 列表；主页面 Esc 无操作。
+  程序只能通过主页面 `退出程序` 操作项退出；q/Ctrl-C 不退出。
 
 ### 11.2 devmgr
 
@@ -665,7 +689,7 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 通过
 - root bind/unbind/reset 通过设备详情的操作项切换/执行，危险动作模态确认。
 - root `driver start/stop/restart`：用户态驱动立即生效；kmod 活跃设备返回
   `EBUSY`，空闲模块可 load/unload。
-- 非 root 只读，操作项显示 `[—]`；鼠标点击操作项等同 Space/Enter。
+- 非 root 只读，操作项显示 `[—]`；鼠标点击操作项等同于进入/切换。
 - 设备热插拔后刷新。
 
 ### 11.3 kmod 装载
