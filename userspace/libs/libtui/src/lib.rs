@@ -77,6 +77,14 @@ impl Tui {
         self.rows
     }
 
+    /// 用控制台真实网格覆盖 ioctl 回退值（QEMU/串口终端常报 80x24）。
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        if cols >= 20 && rows >= 6 {
+            self.cols = cols;
+            self.rows = rows;
+        }
+    }
+
     pub fn leave(&mut self) {
         if !self.active {
             return;

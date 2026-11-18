@@ -632,9 +632,27 @@ fn buf_string(buf: &[u8]) -> String {
 }
 
 fn tui_top(left: &str, right: &str, cols: usize) -> String {
-    let used = left.chars().count() + right.chars().count();
+    let used = libtui::width(left) + libtui::width(right);
     let pad = cols.saturating_sub(used + 2).max(1);
     format!("  {}{}{}", left, " ".repeat(pad), right)
+}
+
+/// 按显示宽度补齐（中文占 2 列，不能用 format! 的字符宽度）。
+fn tui_pad(text: &str, width: usize) -> String {
+    let mut out = libtui::truncate(text, width);
+    let used = libtui::width(&out);
+    if used < width {
+        out.push_str(&" ".repeat(width - used));
+    }
+    out
+}
+
+fn tui_columns(fields: &[(&str, usize)]) -> String {
+    let mut out = String::from("  ");
+    for (text, width) in fields {
+        out.push_str(&tui_pad(text, *width));
+    }
+    out
 }
 
 fn service_pid_tui(name: &str) -> u32 {
@@ -720,10 +738,15 @@ fn build_list(
     ));
     lines.push(format!("  boot  {boot}"));
     lines.push(String::new());
-    lines.push(format!(
-        "  {:<12} {:<9} {:<8} {:<9} {:<6} {:<6} {}",
-        "名称", "enabled", "state", "pid", "order", "restart", "path"
-    ));
+    lines.push(tui_columns(&[
+        ("名称", 14),
+        ("enabled", 9),
+        ("state", 9),
+        ("pid", 6),
+        ("order", 7),
+        ("restart", 8),
+        ("path", 1),
+    ]));
     for svc in views {
         let state = if !svc.enabled {
             "disabled"
@@ -733,21 +756,23 @@ fn build_list(
             "stopped"
         };
         selectable.push(lines.len());
-        lines.push(format!(
-            "  {:<12} {:<9} {:<8} {:<9} {:<6} {:<6} {}",
-            svc.name,
-            if svc.enabled { "yes" } else { "no" },
-            state,
-            svc.pid,
-            svc.order.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-            if svc.restart { "yes" } else { "no" },
-            svc.path
-        ));
+        lines.push(tui_columns(&[
+            (&svc.name, 14),
+            (if svc.enabled { "yes" } else { "no" }, 9),
+            (state, 9),
+            (&svc.pid.to_string(), 6),
+            (
+                &svc.order.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                7,
+            ),
+            (if svc.restart { "yes" } else { "no" }, 8),
+            (&svc.path, 1),
+        ]));
     }
     lines.push(String::new());
     lines.push("  操作".to_string());
     selectable.push(lines.len());
-    lines.push("  退出程序   [执行]".to_string());
+    lines.push(tui_columns(&[("退出程序", 14), ("[执行]", 1)]));
     (
         lines,
         selectable,
@@ -768,24 +793,33 @@ fn build_detail(
         cols,
     ));
     lines.push(String::new());
-    lines.push(format!("  名称      {}", view.name));
-    lines.push(format!("  路径      {}", view.path));
-    lines.push(format!("  owner     root"));
-    lines.push(format!("  运行身份  {} / {}", view.uid, view.gid));
+    lines.push(format!("  {}{}", tui_pad("名称", 10), view.name));
+    lines.push(format!("  {}{}", tui_pad("路径", 10), view.path));
+    lines.push(format!("  {}root", tui_pad("owner", 10)));
     lines.push(format!(
-        "  enabled   {}",
+        "  {}{} / {}",
+        tui_pad("运行身份", 10),
+        view.uid,
+        view.gid
+    ));
+    lines.push(format!(
+        "  {}{}",
+        tui_pad("enabled", 10),
         if view.enabled { "yes" } else { "no" }
     ));
     lines.push(format!(
-        "  order     {}",
+        "  {}{}",
+        tui_pad("order", 10),
         view.order.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
     ));
     lines.push(format!(
-        "  依赖      {}",
+        "  {}{}",
+        tui_pad("依赖", 10),
         if view.after.is_empty() { "-" } else { &view.after }
     ));
     lines.push(format!(
-        "  state     {}",
+        "  {}{}",
+        tui_pad("state", 10),
         if !view.enabled {
             "disabled"
         } else if view.pid != 0 {
@@ -794,7 +828,7 @@ fn build_detail(
             "stopped"
         }
     ));
-    lines.push(format!("  pid       {}", view.pid));
+    lines.push(format!("  {}{}", tui_pad("pid", 10), view.pid));
     lines.push(String::new());
     lines.push("  操作".to_string());
     let root = tui_is_root();
@@ -823,9 +857,9 @@ fn build_detail(
     for (label, value, enabled) in ops {
         selectable.push(lines.len());
         lines.push(format!(
-            "  {:<10} {:<14} {}",
-            label,
-            if enabled { value } else { "[—]".to_string() },
+            "  {}{}{}",
+            tui_pad(label, 12),
+            tui_pad(if enabled { value.as_str() } else { "[—]" }, 16),
             if enabled { "" } else { "只读" }
         ));
     }
@@ -1144,7 +1178,12 @@ fn main() {
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("sysmgr") {
         // 守护进程与管理界面一体：shell 直接运行进入全屏服务 TUI。
         // 无 TTY 时回退到文本服务表，保持脚本/串口可用。
-        if let Some(tui) = Tui::enter() {
+        if let Some(mut tui) = Tui::enter() {
+            // 串口/QEMU 的 TIOCGWINSZ 常回退 80x24；用 tty 的真实 UCR 网格覆盖。
+            let (mut cols, mut rows) = (0u16, 0u16);
+            if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } == 1 {
+                tui.resize(cols as usize, rows as usize);
+            }
             let _ = tui_main(tui);
             return;
         }

@@ -17,6 +17,7 @@
     "stdhello"
   ],
   "packages": {
+    "sysmgr_tui": [],
     "boot": [],
     "dynamic": [],
     "dynamic_error": [],
