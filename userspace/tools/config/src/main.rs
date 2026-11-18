@@ -60,7 +60,6 @@ fn run() -> i32 {
     let mut force = false;
     let mut dry_run = false;
     let mut reset = false;
-    let mut yes = false;
     let mut positional: Vec<String> = Vec::new();
 
     for arg in std::env::args().skip(1) {
@@ -75,7 +74,6 @@ fn run() -> i32 {
             "--force" => force = true,
             "--dry-run" | "--no-apply" => dry_run = true,
             "--reset" => reset = true,
-            "-y" | "--yes" => yes = true,
             "-h" | "--help" => positional.push("help".to_string()),
             other if other.starts_with('-') => {
                 eprintln!("config: 未知选项 '{}'", other);
@@ -119,7 +117,7 @@ fn run() -> i32 {
         }
         other => {
             let snapshot = Snapshot::load();
-            let flags = WriteFlags { system, user, force, dry_run, reset, yes };
+            let flags = WriteFlags { system, user, force, dry_run, reset };
             cmd_key(&ui, &snapshot, other, positional.get(1).map(String::as_str), json, session, flags)
         }
     }
@@ -134,42 +132,92 @@ fn print_version() {
 
 fn print_help() {
     println!(
-        "用法\n\
-         \x20 config                          进入菜单（需要 TTY）\n\
-         \x20 config <键>                     查看；键前缀可查看一组\n\
-         \x20 config <键> <值>                写入（用户变量默认当前用户）\n\
+        "FormaOS config {VERSION} — 系统配置助手（schema {SCHEMA}）\n\
+         \n\
+         用法\n\
+         \x20 config                          进入全屏 TUI（需要 TTY）\n\
+         \x20 config menu                     显式进入 TUI\n\
+         \x20 config <键>                     查看一个键；键前缀查看一组\n\
+         \x20 config <键> <值>                写入（root 默认系统变量）\n\
+         \x20 config --user <键> <值>         写当前用户的用户变量\n\
+         \x20 config --system <键> <值>       写系统变量（需要 root）\n\
          \x20 config --reset <键>             删除覆盖/恢复默认\n\
-         \x20 config env.PATH --session       查看当前进程环境（只读）\n\
+         \x20 config --dry-run <键> <值>      只显示计划，不写文件\n\
+         \x20 config --force <键> <值>        覆盖外部修改；关键服务停用\n\
+         \n\
+         查询与视图\n\
          \x20 config list [前缀] [--json]     列出已知项、未识别项、外部文件\n\
-         \x20 config check [--json]           校验已知键；未识别项只提示\n\
+         \x20 config check [--json]           校验已知键；未知文件只提示\n\
          \x20 config diff [--json]            与默认值比较\n\
-         \x20 config components [--json]      按组件查看服务声明\n\
-         \x20 config external [--json]        外部只读视图（fpm/账号/升级）\n\
-         \x20 config menu                     显式进入菜单\n\
-         \x20 config --version                版本与 schema\n\
-         \x20 config help                     本帮助\n\
-         \n\
-         菜单内: e 暂存（斜体=未保存）  s 保存  u 撤销\n\
-         \n\
-         常用键\n\
-         \x20 env.PATH  env.TERM  env.EDITOR  env.PAGER\n\
-         \x20 fs.case_sensitive\n\
-         \x20 net.mode  net.address  net.gateway（下次启动生效）\n\
-         \x20 net.dns（仅声明；当前构建没有 DNS 解析器）\n\
-         \x20 svc.<名>.path  svc.<名>.restart  svc.<名>.args\n\
+         \x20 config components [--json]      按服务查看声明\n\
+         \x20 config external [--json]        fpm/账号/升级只读摘要\n\
+         \x20 config <键> --session           查看当前进程环境（只读）\n\
+         \x20 config --version | -V           版本与 schema\n\
+         \x20 config help | -h | --help       本帮助\n\
+         \x20 config apply                    说明生效时机（不重载服务）\n\
          \n\
          选项\n\
-         \x20 --system     写系统变量/文件系统（需要 root）\n\
-         \x20 --user       写当前身份的用户变量\n\
-         \x20 --reset      删除目标键（用户变量回落到系统/默认）\n\
-         \x20 --dry-run    只显示计划，不写文件\n\
-         \x20 --force      覆盖读取后发生的外部修改\n\
-         \x20 --json       机器可读输出\n\
-         \x20 --session    只读查看当前进程环境\n\
-         \x20 --no-color   关闭颜色（等价 NO_COLOR=1）\n\
-         \x20 --ascii      使用 ASCII 符号\n\
+         \x20 --json          机器可读输出（查询与写入）\n\
+         \x20 --session       env.* 的当前进程值（只读）\n\
+         \x20 --system        强制写系统变量/系统文件（需要 root）\n\
+         \x20 --user          强制写当前用户的用户变量\n\
+         \x20 --reset         删除该键（回落到系统/默认）\n\
+         \x20 --dry-run       只打印将写入的内容（--no-apply 等价）\n\
+         \x20 --force         覆盖外部修改；允许停用关键服务\n\
+         \x20 --no-color      关闭颜色（等价 NO_COLOR=1）\n\
+         \x20 --ascii         使用 ASCII 符号\n\
+         \x20 -h, --help      本帮助\n\
          \n\
-         退出码: 0 成功 1 通用错误 2 用法/未知键/未接线 3 校验或权限"
+         键\n\
+         \x20 env.<NAME>      系统/用户环境变量；用户文件覆盖系统文件\n\
+         \x20 net.mode        static|off（dhcp 尚未实现）\n\
+         \x20 net.address     IPv4/前缀，例如 10.0.2.15/24\n\
+         \x20 net.gateway     必须与 address 同子网；空 = 无默认路由\n\
+         \x20 net.dns         只读；当前构建没有 DNS 解析器\n\
+         \x20 fs.case_sensitive  true|false（影响 shell 补全）\n\
+         \x20 svc.<名>.<字段> path/restart/pipefrom/bindclass/args/\n\
+         \x20                 uid/gid/after/enabled/order\n\
+         \x20 未识别键、未识别服务字段和外部文件只读保留，config 不改写。\n\
+         \n\
+         配置文件\n\
+         \x20 /Config/system/environment.conf       系统环境变量\n\
+         \x20 /Home/<用户>/.config/environment.conf 用户环境变量（0600）\n\
+         \x20 /Config/system/network.conf           网络声明（netstack 启动读取）\n\
+         \x20 /Config/system/service.conf           服务声明（sysmgr 启动读取）\n\
+         \x20 /Config/system/filesystem.conf        文件系统\n\
+         \x20 /Config/fpm/*、/Config/accounts/*     只读外部视图\n\
+         \n\
+         生效时机\n\
+         \x20 env.*                新登录生效（当前 shell 不受影响）\n\
+         \x20 fs.case_sensitive    下次路径补全生效\n\
+         \x20 net.* / svc.*        下次启动（netstack/sysmgr）生效\n\
+         \n\
+         TUI 键位\n\
+         \x20 ↑/↓ 或 j/k     移动\n\
+         \x20 Enter 或 →     进入详情\n\
+         \x20 e               暂存当前项（不立即写盘）\n\
+         \x20 s               保存全部暂存项\n\
+         \x20 u               撤销全部暂存项\n\
+         \x20 Esc / ← / 0     返回上一级；主菜单退出\n\
+         \x20 q / Ctrl-C      退出（有暂存时二次确认）\n\
+         \x20 数字 1-7        直选分类；0 退出\n\
+         \x20 未保存项整行斜体并在项名后加 *；所属分类同样斜体、加 *，\n\
+         \x20 状态列显示“N 项未保存”。列表与详情页都支持 e 编辑。\n\
+         \n\
+         退出码\n\
+         \x20 0 成功\n\
+         \x20 1 通用错误（IO/写入失败）\n\
+         \x20 2 用法错误、未知键、未接线键\n\
+         \x20 3 校验失败或权限不足\n\
+         \n\
+         示例\n\
+         \x20 config env.EDITOR /System/bin/edit\n\
+         \x20 config --user env.PAGER /System/bin/more\n\
+         \x20 sudo config --system env.PATH /Apps/system:/System/bin\n\
+         \x20 config net.address 10.0.2.16/24\n\
+         \x20 config svc.usbdrv.enabled false\n\
+         \x20 config --reset fs.case_sensitive\n\
+         \x20 config external --json"
     );
 }
 
@@ -180,7 +228,6 @@ struct WriteFlags {
     force: bool,
     dry_run: bool,
     reset: bool,
-    yes: bool,
 }
 
 fn cmd_key(
@@ -229,7 +276,6 @@ fn write_key(
     json: bool,
     flags: WriteFlags,
 ) -> i32 {
-    let _ = flags.yes;
     let is_root = unsafe { libc::geteuid() } == 0;
     if flags.system && flags.user {
         eprintln!("错误  --system 与 --user 不能同时使用。");

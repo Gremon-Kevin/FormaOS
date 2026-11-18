@@ -51,6 +51,11 @@ module.exports = {
         throw new Error('config --version 输出不符合预期\n' + ver);
       }
 
+      const help = await send(vm, 'config --help', /config external --json/, 30000);
+      if (!/net\.address/.test(help) || !/svc\.</.test(help) || !/config external/.test(help) || !/TUI/.test(help)) {
+        throw new Error('config --help 未包含完整用法\n' + help);
+      }
+
 
       const list = await send(vm, 'config list', /net\.gateway/);
       if (!/env\.PATH/.test(list) || !/net\.gateway/.test(list)) {
