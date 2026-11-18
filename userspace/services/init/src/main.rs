@@ -473,7 +473,9 @@ fn register_system_bundles() {
         put_u64(result as u64);
         put_str(" bundle(s))\n");
     } else {
-        put_str(" failed\n");
+        put_str(" failed err=");
+        put_u64((-result) as u64);
+        put_str("\n");
     }
 }
 

@@ -6,7 +6,22 @@
 // 支持用户/系统变量、文件系统、网络与服务声明的查询与写入；
 // 不依赖 init/sysmgr，不改变系统启动行为。
 
+mod i18n;
 mod tui;
+
+/// 人读输出：英文模式下翻译中文片段；JSON（以 `{`/`[` 开头）保持原样。
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        println!("{}", i18n::tr_output(&text));
+    }};
+}
+macro_rules! fail {
+    ($($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        eprintln!("{}", i18n::tr_output(&text));
+    }};
+}
 
 use libconfig::{
     Edit, KeyView, Level, Scope, Snapshot, FILESYSTEM_CONF, NETWORK_CONF, SERVICE_CONF,
@@ -49,11 +64,54 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run() -> i32 {
-    let mut json = false;
-    let mut session = false;
+fn trs(text: String) -> String {
+    i18n::tr(&text).into_owned()
+}
+
+fn apply_ui_prefs(snapshot: &Snapshot) -> (bool, bool) {
     let mut no_color = false;
     let mut ascii = false;
+    if let Ok(view) = snapshot.lookup("ui.language") {
+        match view.value.as_str() {
+            "en" => i18n::set_english(true),
+            "zh" => i18n::set_english(false),
+            _ => {}
+        }
+    }
+    if let Ok(view) = snapshot.lookup("ui.color") {
+        if view.value == "false" {
+            no_color = true;
+        }
+    }
+    if let Ok(view) = snapshot.lookup("ui.ascii") {
+        if view.value == "true" {
+            ascii = true;
+        }
+    }
+    (no_color, ascii)
+}
+
+fn current_home() -> Option<String> {
+    unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if pw.is_null() {
+            return None;
+        }
+        let dir = (*pw).pw_dir;
+        if dir.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(dir).to_str().ok().map(str::to_string)
+    }
+}
+
+fn run() -> i32 {
+    i18n::init_from_env();
+    libconfig::set_home_override(current_home());
+    let settings = Snapshot::load();
+    let (mut no_color, mut ascii) = apply_ui_prefs(&settings);
+    let mut json = false;
+    let mut session = false;
     let mut version = false;
     let mut system = false;
     let mut user = false;
@@ -76,8 +134,8 @@ fn run() -> i32 {
             "--reset" => reset = true,
             "-h" | "--help" => positional.push("help".to_string()),
             other if other.starts_with('-') => {
-                eprintln!("config: 未知选项 '{}'", other);
-                eprintln!("运行 config help 查看用法。");
+                fail!("config: 未知选项 '{}'", other);
+                fail!("运行 config help 查看用法。");
                 return 2;
             }
             other => positional.push(other.to_string()),
@@ -92,8 +150,8 @@ fn run() -> i32 {
 
     if positional.is_empty() {
         if unsafe { libc::isatty(0) } == 0 {
-            eprintln!("config: 未检测到交互终端，菜单需要 TTY。");
-            eprintln!("改用批处理：config <键> [值]，或 config list / config check。");
+            fail!("config: 未检测到交互终端，菜单需要 TTY。");
+            fail!("改用批处理：config <键> [值]，或 config list / config check。");
             return 2;
         }
         return tui_main(&ui);
@@ -111,8 +169,7 @@ fn run() -> i32 {
         "external" | "status" => cmd_external(&ui, json),
         "menu" => tui_main(&ui),
         "apply" => {
-            println!("config 不维护待应用的变更；写入即落盘。");
-            println!("用户/系统变量在下次登录生效，网络与服务声明在下次启动生效。");
+            cmd_apply(json);
             0
         }
         other => {
@@ -124,14 +181,25 @@ fn run() -> i32 {
 }
 
 fn print_version() {
-    println!("config {VERSION}（Phase 5：变量、文件系统、网络、服务声明可写 + 外部只读视图）");
-    println!("  schema   {SCHEMA}");
-    println!("  bundle   com.forma.config（由 fpm 管理）");
-    println!("  状态     配置助手；不参与启动、安装、升级门禁");
+    if i18n::english() {
+        println!("config {VERSION} (Phase 5: writable env/fs/network/service + read-only external view)");
+        println!("  schema   {SCHEMA}");
+        println!("  bundle   com.forma.config (managed by fpm)");
+        println!("  role     config helper; not part of boot/install/upgrade gates");
+        return;
+    }
+    say!("config {VERSION}（Phase 5：变量、文件系统、网络、服务声明可写 + 外部只读视图）");
+    say!("  schema   {SCHEMA}");
+    say!("  bundle   com.forma.config（由 fpm 管理）");
+    say!("  状态     配置助手；不参与启动、安装、升级门禁");
 }
 
 fn print_help() {
-    println!(
+    if i18n::english() {
+        print_help_en();
+        return;
+    }
+    say!(
         "FormaOS config {VERSION} — 系统配置助手（schema {SCHEMA}）\n\
          \n\
          用法\n\
@@ -177,6 +245,8 @@ fn print_help() {
          \x20 fs.case_sensitive  true|false（影响 shell 补全）\n\
          \x20 svc.<名>.<字段> path/restart/pipefrom/bindclass/args/\n\
          \x20                 uid/gid/after/enabled/order\n\
+         \x20 feature.<名>  svc.<服务>.enabled 的只读派生视图\n\
+         \x20 ui.language/ui.color/ui.ascii  用户 UI 偏好\n\
          \x20 未识别键、未识别服务字段和外部文件只读保留，config 不改写。\n\
          \n\
          配置文件\n\
@@ -185,6 +255,7 @@ fn print_help() {
          \x20 /Config/system/network.conf           网络声明（netstack 启动读取）\n\
          \x20 /Config/system/service.conf           服务声明（sysmgr 启动读取）\n\
          \x20 /Config/system/filesystem.conf        文件系统\n\
+         \x20 /Home/<用户>/.config/config/settings.conf  UI 偏好\n\
          \x20 /Config/fpm/*、/Config/accounts/*     只读外部视图\n\
          \n\
          生效时机\n\
@@ -211,6 +282,101 @@ fn print_help() {
          \x20 3 校验失败或权限不足\n\
          \n\
          示例\n\
+         \x20 config env.EDITOR /System/bin/edit\n\
+         \x20 config --user env.PAGER /System/bin/more\n\
+         \x20 sudo config --system env.PATH /Apps/system:/System/bin\n\
+         \x20 config net.address 10.0.2.16/24\n\
+         \x20 config svc.usbdrv.enabled false\n\
+         \x20 config --reset fs.case_sensitive\n\
+         \x20 config external --json"
+    );
+}
+
+fn print_help_en() {
+    println!(
+        "FormaOS config {VERSION} — system configuration helper (schema {SCHEMA})\n\
+         \n\
+         Usage\n\
+         \x20 config                          full-screen TUI (requires a TTY)\n\
+         \x20 config menu                     enter the TUI explicitly\n\
+         \x20 config <key>                    show one key; a prefix shows a group\n\
+         \x20 config <key> <value>            write (root defaults to system env)\n\
+         \x20 config --user <key> <value>     write the current user's env file\n\
+         \x20 config --system <key> <value>   write system env (requires root)\n\
+         \x20 config --reset <key>            remove an override / restore default\n\
+         \x20 config --dry-run <key> <value>  show the plan without writing\n\
+         \x20 config --force <key> <value>    override external edits; disable critical services\n\
+         \n\
+         Query / view\n\
+         \x20 config list [prefix] [--json]   known keys, unknown keys, external files\n\
+         \x20 config check [--json]           validate known keys; unknown files are informational\n\
+         \x20 config diff [--json]            compare with defaults\n\
+         \x20 config components [--json]      service declarations\n\
+         \x20 config external [--json]        read-only fpm/accounts/upgrade summary\n\
+         \x20 config <key> --session          current process environment (read-only)\n\
+         \x20 config --version | -V           version and schema\n\
+         \x20 config help | -h | --help       this help\n\
+         \x20 config apply                    explain when writes take effect\n\
+         \n\
+         Options\n\
+         \x20 --json          machine-readable output (queries and writes)\n\
+         \x20 --session       current env.* value (read-only)\n\
+         \x20 --system        force system env/files (requires root)\n\
+         \x20 --user          force the current user's env file\n\
+         \x20 --reset         delete the key (fall back to system/default)\n\
+         \x20 --dry-run       print the plan only (alias: --no-apply)\n\
+         \x20 --force         override external edits; allow critical service disable\n\
+         \x20 --no-color      disable color (same as NO_COLOR=1)\n\
+         \x20 --ascii         use ASCII glyphs\n\
+         \x20 -h, --help      this help\n\
+         \n\
+         Keys\n\
+         \x20 env.<NAME>              system/user environment; user file wins\n\
+         \x20 net.mode                static|off (dhcp is not implemented)\n\
+         \x20 net.address             IPv4/prefix, e.g. 10.0.2.15/24\n\
+         \x20 net.gateway             must share the address subnet; empty = no default route\n\
+         \x20 net.dns                 read-only; this build has no DNS resolver\n\
+         \x20 fs.case_sensitive       true|false (affects shell completion)\n\
+         \x20 svc.<name>.<field>      path/restart/pipefrom/bindclass/args/\n\
+         \x20                         uid/gid/after/enabled/order\n\
+         \x20 feature.<name>          read-only view of svc.<service>.enabled\n\
+         \x20 ui.language/ui.color/ui.ascii  user UI preferences\n\
+         \x20 Unknown keys, fields and external files are preserved read-only.\n\
+         \n\
+         Config files\n\
+         \x20 /Config/system/environment.conf       system environment\n\
+         \x20 /Home/<user>/.config/environment.conf user environment (0600)\n\
+         \x20 /Config/system/network.conf           network (read by netstack at boot)\n\
+         \x20 /Config/system/service.conf           services (read by sysmgr at boot)\n\
+         \x20 /Config/system/filesystem.conf        filesystem\n\
+         \x20 /Home/<user>/.config/config/settings.conf  UI preferences\n\
+         \x20 /Config/fpm/*, /Config/accounts/*     read-only external view\n\
+         \n\
+         When changes take effect\n\
+         \x20 env.*                next login (the current shell is unchanged)\n\
+         \x20 fs.case_sensitive    next shell completion\n\
+         \x20 net.* / svc.*        next boot (netstack/sysmgr)\n\
+         \n\
+         TUI keys\n\
+         \x20 Up/Down or j/k   move\n\
+         \x20 Enter or Right   open details\n\
+         \x20 e                stage the current item (does not write yet)\n\
+         \x20 s                save all staged items\n\
+         \x20 u                undo all staged items\n\
+         \x20 Esc / Left / 0   go back; exit from the main menu\n\
+         \x20 q / Ctrl-C       exit (confirms when items are staged)\n\
+         \x20 1-7              jump to a category; 0 exits\n\
+         \x20 Staged rows are italic with `*` after the item name; a modified\n\
+         \x20 category is italic with `*` and shows \"N unsaved\" in the status column.\n\
+         \x20 Both list and detail pages support e.\n\
+         \n\
+         Exit codes\n\
+         \x20 0 success\n\
+         \x20 1 generic error (IO/write failure)\n\
+         \x20 2 usage error, unknown key, unwired key\n\
+         \x20 3 validation failure or permission denied\n\
+         \n\
+         Examples\n\
          \x20 config env.EDITOR /System/bin/edit\n\
          \x20 config --user env.PAGER /System/bin/more\n\
          \x20 sudo config --system env.PATH /Apps/system:/System/bin\n\
@@ -256,13 +422,13 @@ fn cmd_key(
                 print_list(ui, &group, json);
                 return 0;
             }
-            eprintln!("错误  未知配置项 '{key}'");
-            eprintln!("原因  {error}");
+            fail!("错误  未知配置项 '{key}'");
+            fail!("原因  {error}");
             let suggestions = libconfig::suggest(key);
             if !suggestions.is_empty() {
-                eprintln!("提示  最接近的项：{}", suggestions.join(", "));
+                fail!("提示  最接近的项：{}", suggestions.join(", "));
             }
-            eprintln!("处理  config list 查看全部配置项。");
+            fail!("处理  config list 查看全部配置项。");
             2
         }
     }
@@ -278,26 +444,26 @@ fn write_key(
 ) -> i32 {
     let is_root = unsafe { libc::geteuid() } == 0;
     if flags.system && flags.user {
-        eprintln!("错误  --system 与 --user 不能同时使用。");
+        fail!("错误  --system 与 --user 不能同时使用。");
         return 2;
     }
 
     if let Some(name) = key.strip_prefix("env.") {
         if !valid_env_name(name) {
-            eprintln!("错误  变量名 '{name}' 不合法。");
-            eprintln!("原因  允许字母、数字、下划线，且不能以数字开头。");
+            fail!("错误  变量名 '{name}' 不合法。");
+            fail!("原因  允许字母、数字、下划线，且不能以数字开头。");
             return 3;
         }
         if let Some(value) = value {
             if value.as_bytes().contains(&0) || value.contains('\n') {
-                eprintln!("错误  值不能包含 NUL 或换行。");
+                fail!("错误  值不能包含 NUL 或换行。");
                 return 3;
             }
         }
         let system_target = flags.system || (is_root && !flags.user);
         if system_target && !is_root {
-            eprintln!("错误  修改系统变量需要 root。");
-            eprintln!("处理  sudo config --system env.{name} <值>");
+            fail!("错误  修改系统变量需要 root。");
+            fail!("处理  sudo config --system env.{name} <值>");
             return 3;
         }
         let path = if system_target {
@@ -311,63 +477,63 @@ fn write_key(
         };
         if flags.dry_run {
             if json {
-                println!(
+                say!(
                     "{{\"key\":\"{}\",\"file\":\"{}\",\"action\":\"{}\",\"dry_run\":true}}",
                     escape(key),
                     escape(&path),
                     if value.is_some() { "set" } else { "reset" }
                 );
             } else {
-                println!("将写入 {path}:");
-                println!("  {} = {}", key, value.unwrap_or("（删除，回落到默认/继承）"));
+                say!("将写入 {path}:");
+                say!("  {} = {}", key, value.unwrap_or("（删除，回落到默认/继承）"));
             }
             return 0;
         }
         match libconfig::write_env(&path, &[edit], if system_target { 0o644 } else { 0o600 }, flags.force) {
             Ok(()) => {
                 if json {
-                    println!(
+                    say!(
                         "{{\"key\":\"{}\",\"file\":\"{}\",\"action\":\"{}\",\"ok\":true}}",
                         escape(key),
                         escape(&path),
                         if value.is_some() { "set" } else { "reset" }
                     );
                 } else if let Some(value) = value {
-                    println!("已写入 {path}: {key} = {value}");
+                    say!("已写入 {path}: {key} = {value}");
                     if !system_target {
-                        println!("提示：对新的登录会话生效；当前 shell 不受影响。");
+                        say!("提示：对新的登录会话生效；当前 shell 不受影响。");
                     }
                 } else {
-                    println!("已从 {path} 删除 {key}");
+                    say!("已从 {path} 删除 {key}");
                 }
                 0
             }
             Err(error) => {
-                eprintln!("错误  写入失败");
-                eprintln!("原因  {error}");
-                eprintln!("处理  未修改文件；重新执行或检查权限。");
+                fail!("错误  写入失败");
+                fail!("原因  {error}");
+                fail!("处理  未修改文件；重新执行或检查权限。");
                 1
             }
         }
     } else if let Some(field) = key.strip_prefix("net.") {
         if !libconfig::net_keys().contains(&field) {
-            eprintln!("错误  未知网络键 'net.{field}'。");
-            eprintln!("可用键  net.mode  net.address  net.gateway  net.dns");
+            fail!("错误  未知网络键 'net.{field}'。");
+            fail!("可用键  net.mode  net.address  net.gateway  net.dns");
             return 2;
         }
         if field == "dns" {
-            eprintln!("错误  net.dns 当前不可写。");
-            eprintln!("原因  当前构建没有 DNS 解析器；该键只保留声明。");
+            fail!("错误  net.dns 当前不可写。");
+            fail!("原因  当前构建没有 DNS 解析器；该键只保留声明。");
             return 2;
         }
         if !is_root {
-            eprintln!("错误  修改网络配置需要 root。");
-            eprintln!("处理  sudo config net.{field} <值>");
+            fail!("错误  修改网络配置需要 root。");
+            fail!("处理  sudo config net.{field} <值>");
             return 3;
         }
         if let Some(value) = value {
             if let Err(error) = libconfig::validate_net_value(field, value) {
-                eprintln!("错误  {error}");
+                fail!("错误  {error}");
                 return 3;
             }
             let address = if field == "address" {
@@ -381,7 +547,7 @@ fn write_key(
                 snapshot.net_value("gateway").0
             };
             if !libconfig::gateway_matches(&address, &gateway) {
-                eprintln!("错误  网关 {gateway} 不在 {address} 的子网内。");
+                fail!("错误  网关 {gateway} 不在 {address} 的子网内。");
                 return 3;
             }
         }
@@ -390,7 +556,7 @@ fn write_key(
             value: value.map(|value| value.to_string()),
         };
         if flags.dry_run {
-            println!(
+            say!(
                 "将写入 {NETWORK_CONF}: net.{field} = {}",
                 value.unwrap_or("（删除，回落到默认值）")
             );
@@ -399,34 +565,34 @@ fn write_key(
         match libconfig::write_fs(NETWORK_CONF, &[edit], 0o644, flags.force) {
             Ok(()) => {
                 if json {
-                    println!(
+                    say!(
                         "{{\"key\":\"{}\",\"file\":\"{}\",\"ok\":true}}",
                         escape(key),
                         escape(NETWORK_CONF)
                     );
                 } else {
-                    println!(
+                    say!(
                         "已写入 {NETWORK_CONF}: net.{field} = {}",
                         value.unwrap_or("（默认值）")
                     );
-                    println!("提示：netstack 下次启动时读取。");
+                    say!("提示：netstack 下次启动时读取。");
                 }
                 0
             }
             Err(error) => {
-                eprintln!("错误  写入失败");
-                eprintln!("原因  {error}");
+                fail!("错误  写入失败");
+                fail!("原因  {error}");
                 1
             }
         }
     } else if let Some(rest) = key.strip_prefix("svc.") {
         let Some((name, field)) = rest.split_once('.') else {
-            eprintln!("错误  服务键格式应为 svc.<name>.<field>。");
+            fail!("错误  服务键格式应为 svc.<name>.<field>。");
             return 2;
         };
         if snapshot.service(name).is_none() {
-            eprintln!("错误  服务 '{name}' 不存在。");
-            eprintln!("处理  config list svc. 查看服务声明。");
+            fail!("错误  服务 '{name}' 不存在。");
+            fail!("处理  config list svc. 查看服务声明。");
             return 2;
         }
         if !matches!(
@@ -434,39 +600,39 @@ fn write_key(
             "path" | "restart" | "pipefrom" | "bindclass" | "args" | "uid" | "gid"
                 | "after" | "enabled" | "order"
         ) {
-            eprintln!("错误  服务 '{name}' 没有可写字段 '{field}'。");
+            fail!("错误  服务 '{name}' 没有可写字段 '{field}'。");
             return 2;
         }
         if !is_root {
-            eprintln!("错误  修改服务声明需要 root。");
-            eprintln!("处理  sudo config svc.{name}.{field} <值>");
+            fail!("错误  修改服务声明需要 root。");
+            fail!("处理  sudo config svc.{name}.{field} <值>");
             return 3;
         }
         if let Some(value) = value {
             if let Err(error) = libconfig::validate_service_value(field, value) {
-                eprintln!("错误  {error}");
+                fail!("错误  {error}");
                 return 3;
             }
             if field == "enabled" && value == "false" {
                 if libconfig::is_critical_service(name) && !flags.force {
-                    eprintln!("错误  {name} 是关键服务，停用后可能无法登录或管理设备。");
-                    eprintln!("处理  确认影响后加 --force。");
+                    fail!("错误  {name} 是关键服务，停用后可能无法登录或管理设备。");
+                    fail!("处理  确认影响后加 --force。");
                     return 3;
                 }
                 if !flags.force
                     && snapshot.services.entries.iter().any(|s| s.pipefrom == name)
                 {
-                    eprintln!("错误  仍有服务把 {name} 当作 stdin 生产者。");
-                    eprintln!("处理  先调整 pipefrom，或加 --force。");
+                    fail!("错误  仍有服务把 {name} 当作 stdin 生产者。");
+                    fail!("处理  先调整 pipefrom，或加 --force。");
                     return 3;
                 }
             }
         } else if field == "path" {
-            eprintln!("错误  path 不能删除。");
+            fail!("错误  path 不能删除。");
             return 3;
         }
         if flags.dry_run {
-            println!(
+            say!(
                 "将写入 {SERVICE_CONF}: svc.{name}.{field} = {}",
                 value.unwrap_or("（删除声明，回落默认）")
             );
@@ -475,35 +641,80 @@ fn write_key(
         match libconfig::write_service(SERVICE_CONF, name, field, value, flags.force) {
             Ok(()) => {
                 if json {
-                    println!(
+                    say!(
                         "{{\"key\":\"{}\",\"file\":\"{}\",\"ok\":true}}",
                         escape(key),
                         escape(SERVICE_CONF)
                     );
                 } else {
-                    println!(
+                    say!(
                         "已写入 {SERVICE_CONF}: svc.{name}.{field} = {}",
                         value.unwrap_or("（默认）")
                     );
-                    println!("提示：sysmgr 下次启动时读取。");
+                    say!("提示：sysmgr 下次启动时读取。");
                 }
                 0
             }
             Err(error) => {
-                eprintln!("错误  写入失败");
-                eprintln!("原因  {error}");
+                fail!("错误  写入失败");
+                fail!("原因  {error}");
                 1
             }
         }
+    } else if let Some(field) = key.strip_prefix("ui.") {
+        if let Some(value) = value {
+            if let Err(error) = libconfig::validate_ui_value(field, value) {
+                fail!("错误  {error}");
+                return 3;
+            }
+        }
+        let edit = Edit {
+            key: field.to_string(),
+            value: value.map(|value| value.to_string()),
+        };
+        let path = libconfig::ui_settings_path();
+        if flags.dry_run {
+            say!(
+                "将写入 {path}: ui.{field} = {}",
+                value.unwrap_or("（删除，回落到默认）")
+            );
+            return 0;
+        }
+        match libconfig::write_fs(&path, &[edit], 0o600, flags.force) {
+            Ok(()) => {
+                if json {
+                    say!(
+                        "{{\"key\":\"{}\",\"file\":\"{}\",\"ok\":true}}",
+                        escape(key),
+                        escape(&path)
+                    );
+                } else {
+                    say!(
+                        "已写入 {path}: ui.{field} = {}（下次运行 config 生效）",
+                        value.unwrap_or("（默认）")
+                    );
+                }
+                0
+            }
+            Err(error) => {
+                fail!("错误  写入失败");
+                fail!("原因  {error}");
+                1
+            }
+        }
+    } else if key.starts_with("feature.") {
+        fail!("错误  {key} 是派生视图，只读。");
+        fail!("处理  修改对应的 svc.<服务>.enabled。");
+        return 2;
     } else if key == "fs.case_sensitive" {
         if !is_root {
-            eprintln!("错误  修改文件系统配置需要 root。");
-            eprintln!("处理  sudo config fs.case_sensitive <true|false>");
+            fail!("错误  修改文件系统配置需要 root。");
+            fail!("处理  sudo config fs.case_sensitive <true|false>");
             return 3;
         }
         if let Some(value) = value {
             if !matches!(value, "true" | "false") {
-                eprintln!("错误  fs.case_sensitive 只能是 true 或 false。");
+                fail!("错误  fs.case_sensitive 只能是 true 或 false。");
                 return 3;
             }
         }
@@ -512,43 +723,43 @@ fn write_key(
             value: value.map(|value| value.to_string()),
         };
         if flags.dry_run {
-            println!("将写入 {FILESYSTEM_CONF}: case_sensitive = {}", value.unwrap_or("（删除，回落 false）"));
+            say!("将写入 {FILESYSTEM_CONF}: case_sensitive = {}", value.unwrap_or("（删除，回落 false）"));
             return 0;
         }
         match libconfig::write_fs(FILESYSTEM_CONF, &[edit], 0o644, flags.force) {
             Ok(()) => {
-                println!(
+                say!(
                     "已写入 {FILESYSTEM_CONF}: fs.case_sensitive = {}",
                     value.unwrap_or("false（默认）")
                 );
                 0
             }
             Err(error) => {
-                eprintln!("错误  写入失败");
-                eprintln!("原因  {error}");
+                fail!("错误  写入失败");
+                fail!("原因  {error}");
                 1
             }
         }
     } else {
         match snapshot.lookup(key) {
             Ok(view) if !view.wired => {
-                eprintln!("错误  {key} 当前不可写。");
-                eprintln!("原因  当前构建的消费者尚未读取该键。");
+                fail!("错误  {key} 当前不可写。");
+                fail!("原因  当前构建的消费者尚未读取该键。");
                 if let Some(note) = &view.note {
-                    eprintln!("说明  {note}");
+                    fail!("说明  {note}");
                 }
                 2
             }
             Ok(_) => {
-                eprintln!("错误  {key} 当前不可写。");
-                eprintln!("原因  该键尚未接入写入路径。");
+                fail!("错误  {key} 当前不可写。");
+                fail!("原因  该键尚未接入写入路径。");
                 2
             }
             Err(_) => {
-                eprintln!("错误  未知配置项 '{key}'。");
+                fail!("错误  未知配置项 '{key}'。");
                 let suggestions = libconfig::suggest(key);
                 if !suggestions.is_empty() {
-                    eprintln!("最接近的项：{}", suggestions.join(", "));
+                    fail!("最接近的项：{}", suggestions.join(", "));
                 }
                 2
             }
@@ -567,11 +778,11 @@ fn valid_env_name(name: &str) -> bool {
 
 fn print_key(ui: &Ui, view: &KeyView, json: bool, session: bool) {
     if json {
-        println!("{}", key_json(view));
+        say!("{}", key_json(view));
         return;
     }
     for line in key_detail_lines(ui, view, session) {
-        println!("{line}");
+        say!("{line}");
     }
 }
 
@@ -627,19 +838,19 @@ fn cmd_list(ui: &Ui, prefix: &str, json: bool) -> i32 {
     let snapshot = Snapshot::load();
     let views = snapshot.list(prefix);
     if json {
-        println!("[{}]", views.iter().map(key_json).collect::<Vec<_>>().join(","));
+        say!("[{}]", views.iter().map(key_json).collect::<Vec<_>>().join(","));
         return 0;
     }
     if views.is_empty() {
-        println!("没有匹配 '{}' 的配置项。", prefix);
+        say!("没有匹配 '{}' 的配置项。", prefix);
     } else {
         print_list(ui, &views, false);
     }
     if !snapshot.external.is_empty() {
         println!();
-        println!("{}", ui.dim("外部配置（只读，不由 config 管理）"));
+        say!("{}", ui.dim("外部配置（只读，不由 config 管理）"));
         for file in &snapshot.external {
-            println!("  {:<40} {}", file.path, human_size(file.size));
+            say!("  {:<40} {}", file.path, human_size(file.size));
         }
     }
     0
@@ -647,7 +858,7 @@ fn cmd_list(ui: &Ui, prefix: &str, json: bool) -> i32 {
 
 fn print_list(ui: &Ui, views: &[KeyView], json: bool) {
     if json {
-        println!("[{}]", views.iter().map(key_json).collect::<Vec<_>>().join(","));
+        say!("[{}]", views.iter().map(key_json).collect::<Vec<_>>().join(","));
         return;
     }
     let mut last_scope = None;
@@ -656,7 +867,7 @@ fn print_list(ui: &Ui, views: &[KeyView], json: bool) {
             if last_scope.is_some() {
                 println!();
             }
-            println!(
+            say!(
                 "{}",
                 ui.dim(match view.scope { Scope::System => "系统", Scope::User => "用户" })
             );
@@ -664,12 +875,12 @@ fn print_list(ui: &Ui, views: &[KeyView], json: bool) {
         }
         let status = if !view.known {
             ui.dim(&ui.unknown())
-        } else if !view.wired {
+        } else if !view.wired || !view.writable {
             ui.yellow("只读")
         } else {
             String::new()
         };
-        println!(
+        say!(
             "  {} {} {} {}",
             pad(&view.key, 26),
             pad(&preview(&view.value), 30),
@@ -687,7 +898,7 @@ fn cmd_check(ui: &Ui, json: bool) -> i32 {
     let infos: Vec<_> = issues.iter().filter(|i| i.level == Level::Info).collect();
 
     if json {
-        println!(
+        say!(
             "{{\"errors\":{},\"warnings\":{},\"infos\":{}}}",
             issues_json(&errors),
             issues_json(&warnings),
@@ -696,26 +907,26 @@ fn cmd_check(ui: &Ui, json: bool) -> i32 {
         return if errors.is_empty() { 0 } else { 3 };
     }
 
-    println!("检查 4 个已知文件...");
+    say!("检查 4 个已知文件...");
     let state = |exists: bool| if exists { "OK" } else { "不存在" };
-    println!("  {:<22} {}", snapshot.system_env.path, state(snapshot.system_env.exists));
-    println!("  {:<22} {}", snapshot.services.path, state(snapshot.services.exists));
-    println!("  {:<22} {}", snapshot.net.path, state(snapshot.net.exists));
-    println!("  {:<22} {}", snapshot.fs.path, state(snapshot.fs.exists));
+    say!("  {:<22} {}", snapshot.system_env.path, state(snapshot.system_env.exists));
+    say!("  {:<22} {}", snapshot.services.path, state(snapshot.services.exists));
+    say!("  {:<22} {}", snapshot.net.path, state(snapshot.net.exists));
+    say!("  {:<22} {}", snapshot.fs.path, state(snapshot.fs.exists));
     if !snapshot.user_env.path.is_empty() {
-        println!("  {:<22} {}", snapshot.user_env.path, if snapshot.user_env.exists { "OK" } else { "未设置（继承系统）" });
+        say!("  {:<22} {}", snapshot.user_env.path, if snapshot.user_env.exists { "OK" } else { "未设置（继承系统）" });
     }
     if !snapshot.external.is_empty() {
-        println!("外部文件（未校验，不影响）");
+        say!("外部文件（未校验，不影响）");
         for file in &snapshot.external {
-            println!("  {:<40} {}", file.path, human_size(file.size));
+            say!("  {:<40} {}", file.path, human_size(file.size));
         }
     }
     print_issues(ui, "错误", &errors, Level::Error);
     print_issues(ui, "警告", &warnings, Level::Warn);
     print_issues(ui, "提示", &infos, Level::Info);
     println!();
-    println!(
+    say!(
         "结果：{} 错误，{} 警告，{} 提示。",
         errors.len(), warnings.len(), infos.len()
     );
@@ -727,15 +938,15 @@ fn print_issues(ui: &Ui, label: &str, issues: &[&libconfig::Issue], _level: Leve
         return;
     }
     println!();
-    println!("{}", ui.bold(label));
+    say!("{}", ui.bold(label));
     for issue in issues {
         let location = match issue.line {
             Some(line) => format!("{}:{}", issue.file, line),
             None => issue.file.clone(),
         };
-        println!("  {}  {}", location, issue.message);
+        say!("  {}  {}", location, issue.message);
         if let Some(key) = &issue.key {
-            println!("      {}", ui.dim(key));
+            say!("      {}", ui.dim(key));
         }
     }
 }
@@ -744,16 +955,16 @@ fn cmd_diff(ui: &Ui, json: bool) -> i32 {
     let snapshot = Snapshot::load();
     let diff = snapshot.diff_defaults();
     if json {
-        println!("[{}]", diff.iter().map(key_json).collect::<Vec<_>>().join(","));
+        say!("[{}]", diff.iter().map(key_json).collect::<Vec<_>>().join(","));
         return 0;
     }
     if diff.is_empty() {
-        println!("没有与默认值不同的已知键。");
+        say!("没有与默认值不同的已知键。");
         return 0;
     }
-    println!("{}", ui.bold("与默认值不同"));
+    say!("{}", ui.bold("与默认值不同"));
     for view in &diff {
-        println!(
+        say!(
             "  {} {} {}",
             pad(&view.key, 26),
             pad(&preview(&view.value), 30),
@@ -761,7 +972,7 @@ fn cmd_diff(ui: &Ui, json: bool) -> i32 {
         );
     }
     println!();
-    println!("{}", ui.dim("只比较默认值；不判断“是否已应用”。"));
+    say!("{}", ui.dim("只比较默认值；不判断“是否已应用”。"));
     0
 }
 
@@ -782,13 +993,13 @@ fn cmd_components(ui: &Ui, json: bool) -> i32 {
                 )
             })
             .collect();
-        println!("{{\"services\":[{}],\"external\":{}}}", services.join(","), snapshot.external.len());
+        say!("{{\"services\":[{}],\"external\":{}}}", services.join(","), snapshot.external.len());
         return 0;
     }
-    println!("{}", ui.bold("组件 / 服务声明（只读）"));
-    println!("  {:<16} {:<40} {:<18} {}", "服务", "路径", "配置文件", "开机启用");
+    say!("{}", ui.bold("组件 / 服务声明（只读）"));
+    say!("  {:<16} {:<40} {:<18} {}", "服务", "路径", "配置文件", "开机启用");
     for service in &snapshot.services.entries {
-        println!(
+        say!(
             "  {:<16} {:<40} {:<18} {}",
             service.name,
             preview_path(&service.path),
@@ -798,7 +1009,7 @@ fn cmd_components(ui: &Ui, json: bool) -> i32 {
     }
     if !snapshot.external.is_empty() {
         println!();
-        println!("外部文件：{} 个（未校验，原样保留）", snapshot.external.len());
+        say!("外部文件：{} 个（未校验，原样保留）", snapshot.external.len());
     }
     0
 }
@@ -828,7 +1039,7 @@ fn cmd_external(ui: &Ui, json: bool) -> i32 {
             .iter()
             .map(|(name, uid)| format!("{{\"name\":\"{}\",\"uid\":{}}}", escape(name), uid))
             .collect();
-        println!(
+        say!(
             "{{\"sources\":[{}],\"active_slot\":\"{}\",\"pending_slot\":{},\"trust_keys\":{},\"revocations\":{},\"accounts\":[{}],\"history\":{},\"external_files\":{}}}",
             sources.join(","),
             escape(&view.active_slot),
@@ -846,10 +1057,10 @@ fn cmd_external(ui: &Ui, json: bool) -> i32 {
         );
         return 0;
     }
-    println!("{}", ui.bold("外部配置（只读，不由 config 管理）"));
-    println!("  fpm 源       {} 个", view.sources.len());
+    say!("{}", ui.bold("外部配置（只读，不由 config 管理）"));
+    say!("  fpm 源       {} 个", view.sources.len());
     for source in &view.sources {
-        println!(
+        say!(
             "    {:<20} {:<8} {:<36} {}",
             source.name,
             source.kind,
@@ -857,8 +1068,8 @@ fn cmd_external(ui: &Ui, json: bool) -> i32 {
             if source.enabled { ui.on() } else { ui.off() }
         );
     }
-    println!("  系统槽位     {}（pending: {}）", view.active_slot, if view.pending_slot.is_empty() { "-" } else { view.pending_slot.as_str() });
-    println!(
+    say!("  系统槽位     {}（pending: {}）", view.active_slot, if view.pending_slot.is_empty() { "-" } else { view.pending_slot.as_str() });
+    say!(
         "  信任根       {} 个 key · revocation {}",
         view.trust_keys,
         view.revocations
@@ -871,14 +1082,31 @@ fn cmd_external(ui: &Ui, json: bool) -> i32 {
         .map(|(name, uid)| format!("{name}({uid})"))
         .collect::<Vec<_>>()
         .join(", ");
-    println!("  账号         {} 个用户：{}", view.accounts.len(), accounts);
-    println!("  升级历史     {} 条", view.history.len());
+    say!("  账号         {} 个用户：{}", view.accounts.len(), accounts);
+    say!("  升级历史     {} 条", view.history.len());
     for file in &view.files {
-        println!("  外部文件     {}  {}", file.path, human_size(file.size));
+        say!("  外部文件     {}  {}", file.path, human_size(file.size));
     }
     println!();
-    println!("{}", ui.dim("以上文件只读展示；fpm/账号/升级请使用对应工具修改。"));
+    say!("{}", ui.dim("以上文件只读展示；fpm/账号/升级请使用对应工具修改。"));
     0
+}
+
+fn cmd_apply(json: bool) {
+    if json {
+        say!(
+            "{{\"writes\":false,\"reload\":{{\"env\":\"next-login\",\"fs\":\"next-completion\",\"net\":\"next-boot\",\"svc\":\"next-boot\",\"ui\":\"next-run\"}}}}"
+        );
+        return;
+    }
+    say!("config 不维护待应用的变更；每次写入都已立即落盘。");
+    say!("生效时机：");
+    say!("  env.*             新登录（当前 shell 不变）");
+    say!("  fs.case_sensitive 下次路径补全");
+    say!("  net.*             下次启动（netstack 读取 network.conf）");
+    say!("  svc.*             下次启动（sysmgr 读取 service.conf）");
+    say!("  ui.*              下次运行 config");
+    say!("config 不会发送信号或重启服务。");
 }
 
 struct Item {
@@ -914,8 +1142,8 @@ enum Page {
 
 fn tui_main(ui: &Ui) -> i32 {
     let Some(mut tui) = Tui::enter() else {
-        eprintln!("config: 无法进入全屏 TUI（需要终端）。");
-        eprintln!("改用批处理：config <键> [值]，或 config list / config check。");
+        fail!("config: 无法进入全屏 TUI（需要终端）。");
+        fail!("改用批处理：config <键> [值]，或 config list / config check。");
         return 2;
     };
     let mut stack = vec![Page::Main];
@@ -965,13 +1193,20 @@ fn tui_main(ui: &Ui) -> i32 {
             selected = screen.selectable.len().saturating_sub(1);
         }
         let highlight = screen.selectable.get(selected).copied();
-        tui.frame(&screen.lines, highlight, &screen.italic, &screen.menu, &screen.status);
+        let lines: Vec<String> = screen
+            .lines
+            .iter()
+            .map(|line| i18n::tr(line).into_owned())
+            .collect();
+        let menu = i18n::tr(&screen.menu).into_owned();
+        let status = i18n::tr(&screen.status).into_owned();
+        tui.frame(&lines, highlight, &screen.italic, &menu, &status);
         let kind_is_main = matches!(stack.last(), Some(Page::Main));
         let kind_is_detail = matches!(stack.last(), Some(Page::Detail { .. }));
         match tui.read_key() {
             Key::CtrlC | Key::Char('q') => {
                 if pending.is_empty()
-                    || tui.confirm(&format!("有 {} 项未保存，放弃并退出？", pending.len()))
+                    || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
                 {
                     break;
                 }
@@ -1024,7 +1259,7 @@ fn tui_main(ui: &Ui) -> i32 {
                     stack.pop();
                     selected = 0;
                 } else if pending.is_empty()
-                    || tui.confirm(&format!("有 {} 项未保存，放弃并退出？", pending.len()))
+                    || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
                 {
                     break;
                 }
@@ -1045,7 +1280,7 @@ fn tui_main(ui: &Ui) -> i32 {
                 } else if kind_is_main {
                     if selected == 7 {
                         if pending.is_empty()
-                            || tui.confirm(&format!("有 {} 项未保存，放弃并退出？", pending.len()))
+                            || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
                         {
                             break;
                         }
@@ -1090,17 +1325,17 @@ fn tui_main(ui: &Ui) -> i32 {
                     .or_else(|| snapshot.lookup(&key).ok().map(|view| view.value))
                     .unwrap_or_default();
                 if let Some(value) = tui.prompt(&key, &initial) {
-                    if !tui.confirm(&format!("暂存 {} = {} ?", key, value)) {
+                    if !tui.confirm(&trs(format!("暂存 {} = {} ?", key, value))) {
                         continue;
                     }
                     let mut force = false;
                     if key.ends_with(".enabled") && value == "false" {
                         let name = key.trim_start_matches("svc.").trim_end_matches(".enabled");
                         if libconfig::is_critical_service(name) {
-                            force = tui.confirm(&format!(
+                            force = tui.confirm(&trs(format!(
                                 "{} 是关键服务，停用后可能无法登录。仍然停用？",
                                 name
-                            ));
+                            )));
                             if !force {
                                 continue;
                             }
@@ -1125,7 +1360,7 @@ fn tui_main(ui: &Ui) -> i32 {
                     } else if kind_is_main {
                         if digit == 0 {
                             if pending.is_empty()
-                                || tui.confirm(&format!("有 {} 项未保存，放弃并退出？", pending.len()))
+                                || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
                             {
                                 break;
                             }
@@ -1164,6 +1399,7 @@ fn selected_key(screen: &Screen, selected: usize) -> Option<String> {
     if key.starts_with("env.")
         || key.starts_with("net.")
         || key.starts_with("svc.")
+        || key.starts_with("feature.")
         || key == "fs.case_sensitive"
     {
         Some(key.to_string())
@@ -1227,6 +1463,8 @@ fn check_edit(key: &str, value: &str, scope: Scope, force: bool) -> Result<(), S
             }
         }
         Ok(())
+    } else if key.starts_with("feature.") {
+        Err("feature.* 是 svc.*.enabled 的派生视图；请编辑对应服务".to_string())
     } else {
         Err("该键当前不可编辑".to_string())
     }
@@ -1498,6 +1736,11 @@ fn network_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
 
 fn services_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
     let mut items = Vec::new();
+    for view in snapshot.list("feature.") {
+        items.push(Item {
+            text: row3(ui, &view.key, &view.value, source_tag(&view.source), "派生", cols),
+        });
+    }
     for view in snapshot.list("svc.") {
         let status = if !view.wired {
             "只读"

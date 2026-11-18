@@ -3,11 +3,18 @@
 // 外部文件只读展示、未知键提示。不修改系统配置。
 const { Vm, noCrash, sleep, checkAlive } = require('../testlib');
 
+// 内核 [EV] 事件日志会按字节插入串口流，拆断被测程序的 UTF-8/ASCII 行。
+// 去掉这些行后，剩余字节就是程序原始输出。
+function stripEv(text) {
+  const noise = /\[(EV|XR|XH|SCHED|usbdrv|dynlinker|font|AHCI|sh)\][^\n]*\n/g;
+  return text.replace(noise, '').replace(/\[(EV|XR|XH|SCHED)\][^\n]*$/gm, '');
+}
+
 async function waitSerial(vm, needle, ms = 10000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     checkAlive(vm);
-    if (vm.serial().includes(needle)) return true;
+    if (stripEv(vm.serial()).includes(needle)) return true;
     await sleep(100);
   }
   return false;
@@ -17,7 +24,7 @@ async function waitTail(vm, mark, needle, ms) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     checkAlive(vm);
-    if (vm.serial().slice(mark).includes(needle)) return true;
+    if (stripEv(vm.serial().slice(mark)).includes(needle)) return true;
     await sleep(100);
   }
   return false;
@@ -30,11 +37,11 @@ async function send(vm, cmd, needle, ms = 20000) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     checkAlive(vm);
-    const chunk = vm.serial().slice(mark);
+    const chunk = stripEv(vm.serial().slice(mark));
     if (hit(chunk)) return chunk;
     await sleep(100);
   }
-  return vm.serial().slice(mark);
+  return stripEv(vm.serial().slice(mark));
 }
 
 module.exports = {
@@ -47,14 +54,42 @@ module.exports = {
     await sleep(3000);
     try {
       const ver = await send(vm, 'config --version', /Phase 5/);
+      const verDone = vm.serial().length;
+      await waitTail(vm, verDone, 'root@formaos', 15000);
+      await sleep(300);
       if (!/config 0\.1\.0/.test(ver) || !/Phase 5/.test(ver)) {
         throw new Error('config --version 输出不符合预期\n' + ver);
       }
 
       const help = await send(vm, 'config --help', /config external --json/, 30000);
+      const helpDone = vm.serial().length;
+      await waitTail(vm, helpDone, 'root@formaos', 15000);
+      await sleep(300);
       if (!/net\.address/.test(help) || !/svc\.</.test(help) || !/config external/.test(help) || !/TUI/.test(help)) {
         throw new Error('config --help 未包含完整用法\n' + help);
       }
+
+      // LC_ALL=C 自动英文。
+      const enVer = await send(vm, 'LC_ALL=C config --version', /Phase 5/);
+      const enVerDone = vm.serial().length;
+      await waitTail(vm, enVerDone, 'root@formaos', 15000);
+      await sleep(300);
+      if (!/config 0\.1\.0 \(Phase 5/.test(enVer)) {
+        throw new Error('LC_ALL=C 未切换英文版本输出\n' + enVer);
+      }
+      const enHelp = await send(vm, 'LC_ALL=C config --help', /config external --json/, 30000);
+      const enHelpDone = vm.serial().length;
+      await waitTail(vm, enHelpDone, 'root@formaos', 15000);
+      await sleep(300);
+      if (!/Usage/.test(enHelp) || !/Keys/.test(enHelp)) {
+        throw new Error('LC_ALL=C 未切换英文帮助\n' + enHelp);
+      }
+      const enErr = await send(vm, 'LC_ALL=C config net.gatway; echo exit:$?', /exit:2/);
+      if (!/unknown|error/i.test(enErr)) {
+        throw new Error('LC_ALL=C 未切换英文错误信息\n' + enErr);
+      }
+      // shell 的 `VAR=x cmd` 会把这个变量留在环境里；恢复中文断言前清掉。
+      await send(vm, 'unset LC_ALL; echo locale-reset', /locale-reset/);
 
 
       const list = await send(vm, 'config list', /net\.gateway/);
@@ -86,6 +121,34 @@ module.exports = {
       const extView = await send(vm, 'config external --json', /"external_files":/);
       if (!/"local-packages"/.test(extView) || !/"trust_keys":2/.test(extView) || !/"accounts":\[/.test(extView)) {
         throw new Error('config external --json 缺少 fpm/信任根/账号摘要\n' + extView);
+      }
+
+      // feature.* 是 svc.*.enabled 的只读派生视图。
+      const feat = await send(vm, 'config feature.login --json', /"key":"feature\.login"/);
+      if (!/"value":"true"/.test(feat) || !/"writable":false/.test(feat)) {
+        throw new Error('feature.login 派生值不符合预期\n' + feat);
+      }
+      const featWrite = await send(vm, 'config feature.login false; echo exit:$?', /exit:2/);
+      if (!/feature\.login/.test(featWrite)) {
+        throw new Error('feature.* 写入未被拒绝\n' + featWrite);
+      }
+
+      // apply 只说明生效时机，不发送信号。
+      const apply = await send(vm, 'config apply --json', /"writes":false/);
+      if (!/"reload"/.test(apply)) {
+        throw new Error('config apply --json 输出不符合预期\n' + apply);
+      }
+
+      // UI 偏好：写入后下次运行生效（写英文，随后立即 reset）。
+      await send(vm, 'config ui.language en --json', /"ok":true/);
+      const uiEn = await send(vm, 'config ui.language', /= en/);
+      if (!/= en/.test(uiEn) || !/line|Config file/.test(uiEn)) {
+        throw new Error('ui.language 写入后未读回/未切英文\n' + uiEn);
+      }
+      await send(vm, 'config --reset ui.language', /ui\.language/);
+      const uiAfter = await send(vm, 'config ui.language', /= auto/);
+      if (!/= auto/.test(uiAfter)) {
+        throw new Error('ui.language 未恢复默认\n' + uiAfter);
       }
 
       // Phase 1/2：用户/系统变量与文件系统写入。
@@ -203,7 +266,7 @@ module.exports = {
         throw new Error('TUI 暂存项缺少 * 标记');
       }
       vm.serialSock.write('u');
-      await sleep(500);
+      await sleep(1500);
       // 进入详情页，详情页也必须能编辑。
       const detailMark = vm.serial().length;
       vm.serialSock.write('\r');
@@ -256,21 +319,52 @@ module.exports = {
       }
       await send(vm, 'config --reset --user env.FORMA_CFG_TEST', /environment\.conf/);
 
+      // 跨用户写入：sudo -u user1 只能写 user1 自己的用户变量。
+      const sudoSet = await send(
+        vm,
+        'sudo -u user1 /Apps/system/config/config --user env.FORMA_USER_TEST hello --json',
+        /"ok":true/,
+        40000,
+      );
+      if (!/"ok":true/.test(sudoSet)) {
+        throw new Error('sudo -u user1 写入失败\n' + sudoSet);
+      }
+      const sudoGet = await send(
+        vm,
+        'sudo -u user1 /Apps/system/config/config --user env.FORMA_USER_TEST',
+        /hello/,
+        40000,
+      );
+      if (!/hello/.test(sudoGet)) {
+        throw new Error('sudo -u user1 未读回用户变量\n' + sudoGet);
+      }
+      await send(
+        vm,
+        'sudo -u user1 /Apps/system/config/config --reset --user env.FORMA_USER_TEST',
+        /environment\.conf/,
+        40000,
+      );
+
       // Phase 3/4 运行时验收：写入后重启，netstack 读取新地址，sysmgr 跳过
       // 停用服务并按 order 启动。为下一次启动准备配置。
       await send(vm, 'config net.address 10.0.2.99/24 --json', /"ok":true/);
       await send(vm, 'config svc.usbdrv.enabled false --json', /"ok":true/);
-      const orderCmd = [
-        'config svc.devmgr.order 10',
-        'config svc.usbdrv.order 20',
-        'config svc.tty.order 30',
-        'config svc.console.order 40',
-        'config svc.login.order 50',
-      ].join(' && ');
-      // 等 shell 提示符，避免命中命令回显里的 "orders-ok"（会在链执行完前返回）。
-      const orderOut = await send(vm, `${orderCmd} && echo orders-ok`, /root@formaos/, 60000);
-      if (!/orders-ok/.test(orderOut)) {
-        throw new Error('写入服务启动顺序失败\n' + orderOut);
+      for (const [service, order] of [
+        ['devmgr', 10],
+        ['usbdrv', 20],
+        ['tty', 30],
+        ['console', 40],
+        ['login', 50],
+      ]) {
+        const out = await send(
+          vm,
+          `config svc.${service}.order ${order} --json`,
+          /"ok":true/,
+          30000,
+        );
+        if (!/"ok":true/.test(out)) {
+          throw new Error(`写入 svc.${service}.order 失败\n` + out);
+        }
       }
       noCrash(vm);
       await vm.stop();

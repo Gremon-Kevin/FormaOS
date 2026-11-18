@@ -24,6 +24,33 @@ pub const FPM_BOOT: &str = "/Config/fpm/boot.state";
 pub const FPM_HISTORY: &str = "/Config/fpm/history.log";
 pub const ACCOUNTS_PASSWD: &str = "/Config/accounts/passwd";
 
+/// config 自身的 UI 偏好键（用户域，不写系统配置）。
+pub const UI_KEYS: &[&str] = &["language", "color", "ascii"];
+
+pub fn ui_settings_path() -> String {
+    let home = home_dir().unwrap_or_else(|| "/Home/user1".to_string());
+    format!("{}/.config/config/settings.conf", home.trim_end_matches('/'))
+}
+
+/// config 启动时用 `getpwuid(geteuid())` 覆盖 `$HOME`（sudo -u 时 HOME
+/// 可能仍是调用者的目录）。
+pub fn set_home_override(home: Option<String>) {
+    if let Ok(mut slot) = HOME_OVERRIDE.write() {
+        *slot = home;
+    }
+}
+
+fn home_dir() -> Option<String> {
+    if let Ok(slot) = HOME_OVERRIDE.read() {
+        if let Some(home) = slot.as_ref() {
+            return Some(home.clone());
+        }
+    }
+    std::env::var("HOME").ok()
+}
+
+static HOME_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Info,
@@ -252,6 +279,7 @@ pub struct Snapshot {
     pub services: Doc<ServiceEntry>,
     pub net: Doc<KvEntry>,
     pub fs: Doc<KvEntry>,
+    pub ui: Doc<KvEntry>,
     pub issues: Vec<Issue>,
     pub external: Vec<ExternalFile>,
     pub user_path: String,
@@ -297,6 +325,14 @@ pub fn net_keys() -> &'static [&'static str] {
     &["mode", "address", "gateway", "dns"]
 }
 
+/// 虚拟功能视图：feature.<名> 由对应服务的 enabled 声明派生。
+pub const FEATURES: &[(&str, &str)] = &[
+    ("network", "netstack"),
+    ("usb", "usbdrv"),
+    ("login", "login"),
+    ("tty", "tty"),
+];
+
 /// 消费者（netstack）使用的有效网络声明：文件缺失或键缺失时回落默认值。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkConfig {
@@ -326,7 +362,7 @@ fn network_from(entries: &[KvEntry]) -> NetworkConfig {
 }
 
 pub fn user_env_path() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Home/user1".to_string());
+    let home = home_dir().unwrap_or_else(|| "/Home/user1".to_string());
     format!("{}/.config/environment.conf", home.trim_end_matches('/'))
 }
 
@@ -337,8 +373,16 @@ pub fn load() -> Snapshot {
     let services = load_services(SERVICE_CONF);
     let net = load_kv(NETWORK_CONF, false);
     let fs = load_kv(FILESYSTEM_CONF, true);
+    let ui = load_kv(&ui_settings_path(), false);
     let mut issues = Vec::new();
-    for doc in [&system_env.issues, &user_env.issues, &services.issues, &net.issues, &fs.issues] {
+    for doc in [
+        &system_env.issues,
+        &user_env.issues,
+        &services.issues,
+        &net.issues,
+        &fs.issues,
+        &ui.issues,
+    ] {
         issues.extend(doc.iter().cloned());
     }
     if !system_env.exists {
@@ -366,6 +410,7 @@ pub fn load() -> Snapshot {
         services,
         net,
         fs,
+        ui,
         issues,
         external,
         user_path,
@@ -734,6 +779,77 @@ impl Snapshot {
                 user_value: None,
             });
         }
+        for (feature, service_name) in FEATURES {
+            let full = format!("feature.{feature}");
+            if !matches_prefix(&full, prefix) {
+                continue;
+            }
+            let (value, source, line, note) = match self.service(service_name) {
+                Some(service) => (
+                    bool_text(service.enabled),
+                    format!("{}:{}", self.services.path, service.line),
+                    Some(service.line),
+                    format!("由 svc.{service_name}.enabled 派生；只读"),
+                ),
+                None => (
+                    "false".to_string(),
+                    "default".to_string(),
+                    None,
+                    format!("对应服务 {service_name} 未声明"),
+                ),
+            };
+            out.push(KeyView {
+                key: full,
+                value,
+                default: Some("true".to_string()),
+                source,
+                line,
+                writable: false,
+                wired: true,
+                known: true,
+                scope: Scope::System,
+                note: Some(note),
+                system_value: None,
+                user_value: None,
+            });
+        }
+        for key in UI_KEYS {
+            let full = format!("ui.{key}");
+            if !matches_prefix(&full, prefix) {
+                continue;
+            }
+            let (value, line) = match last_kv(&self.ui.entries, key) {
+                Some(entry) => (entry.value.clone(), Some(entry.line)),
+                None => (
+                    match *key {
+                        "ascii" => "false",
+                        _ => "auto",
+                    }
+                    .to_string(),
+                    None,
+                ),
+            };
+            out.push(KeyView {
+                key: full,
+                value,
+                default: Some(
+                    match *key { "ascii" => "false", _ => "auto" }.to_string(),
+                ),
+                source: if self.ui.exists {
+                    format!("{}:{}", self.ui.path, line.unwrap_or(0))
+                } else {
+                    "default".to_string()
+                },
+                line,
+                writable: true,
+                wired: true,
+                known: true,
+                scope: Scope::User,
+                note: Some("用户 UI 偏好；不进系统域".to_string()),
+                system_value: None,
+                user_value: None,
+            });
+        }
         if matches_prefix("fs.case_sensitive", prefix) {
             let (value, line) = self.fs_value();
             out.push(KeyView {
@@ -825,7 +941,11 @@ impl Snapshot {
                 return Ok(view);
             }
         }
-        if key.starts_with("net.") || key == "fs.case_sensitive" {
+        if key.starts_with("net.")
+            || key == "fs.case_sensitive"
+            || key.starts_with("feature.")
+            || key.starts_with("ui.")
+        {
             if let Some(view) = self.list(key).into_iter().find(|v| v.key == key) {
                 return Ok(view);
             }
@@ -908,6 +1028,26 @@ impl Snapshot {
         let (fs, line) = self.fs_value();
         if !matches!(fs.as_str(), "true" | "false") {
             issues.push(issue(Level::Error, &self.fs.path, line, Some("fs.case_sensitive".to_string()), "值必须是 true/false"));
+        }
+        // ui（用户偏好；坏值只警告，不阻塞系统）
+        if self.ui.exists {
+            for (key, allowed) in [
+                ("language", &["auto", "zh", "en"][..]),
+                ("color", &["auto", "true", "false"][..]),
+                ("ascii", &["true", "false"][..]),
+            ] {
+                if let Some(entry) = last_kv(&self.ui.entries, key) {
+                    if !allowed.contains(&entry.value.as_str()) {
+                        issues.push(issue(
+                            Level::Warn,
+                            &self.ui.path,
+                            Some(entry.line),
+                            Some(format!("ui.{key}")),
+                            &format!("值必须是 {}", allowed.join("/")),
+                        ));
+                    }
+                }
+            }
         }
         // 未识别项/外部文件只提示
         for key in unknown_keys(self) {
@@ -1029,6 +1169,25 @@ fn unknown_keys(snapshot: &Snapshot) -> Vec<KeyView> {
             });
         }
     }
+    let known_ui: BTreeSet<&str> = UI_KEYS.iter().copied().collect();
+    for entry in &snapshot.ui.entries {
+        if !known_ui.contains(entry.key.as_str()) {
+            out.push(KeyView {
+                key: format!("ui.{}", entry.key),
+                value: entry.value.clone(),
+                default: None,
+                source: format!("{}:{}", snapshot.ui.path, entry.line),
+                line: Some(entry.line),
+                writable: false,
+                wired: false,
+                known: false,
+                scope: Scope::User,
+                note: Some("未识别项；只读保留".to_string()),
+                system_value: None,
+                user_value: None,
+            });
+        }
+    }
     for entry in &snapshot.fs.entries {
         if entry.key != "case_sensitive" {
             out.push(KeyView {
@@ -1117,6 +1276,18 @@ pub fn validate_net_value(key: &str, value: &str) -> Result<(), String> {
             Ok(())
         }
         _ => Err(format!("未知网络键 '{key}'")),
+    }
+}
+
+pub fn validate_ui_value(key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "language" if matches!(value, "auto" | "zh" | "en") => Ok(()),
+        "color" if matches!(value, "auto" | "true" | "false") => Ok(()),
+        "ascii" if matches!(value, "true" | "false") => Ok(()),
+        "language" => Err("language 只能是 auto/zh/en".to_string()),
+        "color" => Err("color 只能是 auto/true/false".to_string()),
+        "ascii" => Err("ascii 只能是 true/false".to_string()),
+        _ => Err(format!("未知 UI 偏好 '{key}'")),
     }
 }
 
@@ -1632,6 +1803,15 @@ mod tests {
         assert_eq!(json_text("", "active"), None);
         assert_eq!(json_number("{\"generation\": 12}", "generation"), Some(12));
         assert_eq!(json_number("{}", "generation"), None);
+    }
+
+    #[test]
+    fn ui_values_validate() {
+        assert!(validate_ui_value("language", "en").is_ok());
+        assert!(validate_ui_value("language", "fr").is_err());
+        assert!(validate_ui_value("color", "auto").is_ok());
+        assert!(validate_ui_value("color", "yes").is_err());
+        assert!(validate_ui_value("ascii", "true").is_ok());
     }
 
     #[test]

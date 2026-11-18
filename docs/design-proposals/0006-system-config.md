@@ -314,7 +314,8 @@ $ config check
 | `net.dns` | 系统 | network.conf | — | **未接线**（只读；仅保留声明） |
 | `svc.<name>.path/restart/pipefrom/bindclass/args/uid/gid/after` | 系统 | service.conf | sysmgr/devmgr | 可写 |
 | `svc.<name>.enabled` / `.order` | 系统 | service.conf | sysmgr | 可写（下次启动生效） |
-| `feature.network/usb/login/tty` | 系统 | 虚拟视图 | — | 依赖 `svc.*.enabled`，当前只读 |
+| `feature.network/usb/login/tty` | 系统 | 虚拟视图（`svc.*.enabled` 派生） | — | 只读 |
+| `ui.language/color/ascii` | 用户 | `~/.config/config/settings.conf` | config 自身 | 可写 |
 
 键注册表是 `config` 的内部知识，不是系统契约；fpm/升级可以随时写新键，`config` 不认识就只读展示。
 
@@ -1178,6 +1179,24 @@ $ config restore --backup service.conf
 | `svc.enabled/order` | sysmgr 启动时跳过/排序 | 提示"下次启动生效" | 已生效 |
 | `net.mode/address/gateway` | netstack 启动时读取 | 提示"下次启动生效" | 已生效 |
 | `net.dns` | 无消费者 | 只读 | 未接线 |
+| `ui.*` | config 下次运行 | 提示"下次运行 config 生效" | 已生效 |
+
+`config apply` 不写文件、不发信号；只打印上表的生效时机。sysmgr/netstack
+没有重载协议，重启服务由管理员显式执行。
+
+UI 偏好写在 `/Home/<user>/.config/config/settings.conf`：
+
+```text
+language = auto|zh|en    # auto 跟随 LC_ALL/LANG
+color    = auto|true|false
+ascii    = true|false
+```
+
+`LC_ALL=C` / `LANG=C` 自动切英文；`ui.language` 显式设置优先。英文词条
+集中在 `userspace/tools/config/src/i18n.rs`。
+
+`feature.network/usb/login/tty` 是 `svc.<name>.enabled` 的只读派生视图，
+写入会被拒绝并提示编辑对应的 `svc.*.enabled`。
 
 原则：
 
@@ -1265,6 +1284,14 @@ fpm enable com.forma.config  → config 恢复
 
 menu 用伪 TTY 跑：进入 → 改用户变量 → 退出确认 → 新登录验证；再跑未接线键的只读分支。
 
+补充验收（已自动化）：
+
+- `LC_ALL=C config --version/--help/未知键` → 英文。
+- `config ui.language en` → 下一次运行英文；`--reset` 恢复 `auto`。
+- `config feature.login` → 派生值 `true`，写入被拒绝并提示改 `svc.login.enabled`。
+- `sudo -u user1 config --user env.X ...` → 写 user1 自己的 `environment.conf`。
+- `config apply --json` → 只返回生效时机，不发信号。
+
 ### 12.3 回归
 
 - `node build.js test`
@@ -1321,6 +1348,7 @@ menu 用伪 TTY 跑：进入 → 改用户变量 → 退出确认 → 新登录�
 
 | 版本 | 日期 | 内容 |
 |------|------|------|
+| v7 | 2026-11-18 | 完成收尾：`LC_ALL=C` 英文、`settings.conf` UI 偏好、`feature.*` 派生视图、`config apply` 生效说明；补跨用户写入与英文回归 |
 | v6 | 2026-11-18 | Phase 5 外部只读视图；列表/详情都支持 `e` 编辑；每项标注配置文件；暂存项整行斜体并在项名/分类名后加 `*`，分类显示未保存项数 |
 | v5 | 2026-11-18 | TUI 恢复暂存模型：`e` 只暂存，未保存行斜体 + `未保存 *`，`s` 统一保存、`u` 撤销；补 Phase 3/4 重启验收（netstack 读取新地址、sysmgr 跳过停用并按 order 启动） |
 | v4 | 2026-11-18 | 实现 Phase 1–4：用户/系统变量、文件系统、网络（mode/address/gateway）、服务 enabled/order；net.dns 因无解析器保持只读；补 TUI 编辑与登录读取用户变量回归 |
