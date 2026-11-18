@@ -116,11 +116,15 @@ struct Service {
     /// 依赖声明在 service.conf（`after <路径>`），本服务不知道
     /// 路径的含义（例：init 写 /State/.bootready 表示 fixup 完成）。
     after: [u8; 64],
+    /// 声明式开关：false = 开机不启动（`enabled false`）。
+    enabled: bool,
+    /// 开机启动顺序（`order <n>`）；未声明按配置文件顺序。
+    order: Option<u32>,
 }
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64] }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64], enabled: true, order: None }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -216,6 +220,14 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
                 // (start_service 内实现,60s 超时 fail-open)。
                 if let Some(v) = fields.next() {
                     svc.after[..v.len().min(63)].copy_from_slice(&v[..v.len().min(63)]);
+                }
+            } else if tok == b"enabled" {
+                if let Some(v) = fields.next() {
+                    svc.enabled = v == b"true" || v == b"yes" || v == b"1";
+                }
+            } else if tok == b"order" {
+                if let Some(v) = fields.next() {
+                    svc.order = parse_num(v);
                 }
             }
         }
@@ -634,12 +646,30 @@ fn main() {
     };
 
     let mut pids = [0i64; MAX_SERVICES];
+    // 开机启动集合：跳过按需服务与 `enabled false`，再按 `order` 稳定排序。
+    let mut boot = [0usize; MAX_SERVICES];
+    let mut boot_n = 0usize;
     for i in 0..n {
-        // 按需服务（bindclass 非空）不预启动：等 drivermgr 请求。
         if services[i].is_ondemand() {
             continue;
         }
-        start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+        if !services[i].enabled {
+            put_str("[sysmgr] disabled ");
+            put_name(&services[i].name);
+            put_str("\n");
+            continue;
+        }
+        let key = |idx: usize| (services[idx].order.unwrap_or(u32::MAX), idx);
+        let mut at = boot_n;
+        while at > 0 && key(boot[at - 1]) > key(i) {
+            boot[at] = boot[at - 1];
+            at -= 1;
+        }
+        boot[at] = i;
+        boot_n += 1;
+    }
+    for slot in 0..boot_n {
+        start_service(boot[slot], &services[..n], &mut pids, &pipe_r, &pipe_w);
     }
 
     // 崩溃退避状态：crash_loop[i] = 上次崩溃时的主循环轮数（每轮 ~10ms）。
@@ -665,7 +695,7 @@ fn main() {
                             for i in 0..n {
                                 if name_eq(&services[i].name, sname) {
                                     found = true;
-                                    if pids[i] == 0 && services[i].is_ondemand() {
+                                    if pids[i] == 0 && services[i].is_ondemand() && services[i].enabled {
                                         start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
                                     }
                                     break;

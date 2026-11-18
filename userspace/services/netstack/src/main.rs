@@ -207,20 +207,72 @@ fn main() {
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     ));
 
+    // 与 config(1) 共用 libconfig 的解析与默认值，避免两套 CIDR/默认值。
+    let net = libconfig::read_network_config();
+    let mode = match net.mode.as_str() {
+        "off" => "off",
+        "dhcp" => {
+            // 当前构建没有 DHCP 客户端；保持可预期的静态回落。
+            klog("[netstack] WARN mode=dhcp unsupported, using static config\n");
+            "static"
+        }
+        _ => "static",
+    };
+    let (address, prefix) = match libconfig::parse_cidr(&net.address) {
+        Some(parsed) => parsed,
+        None => {
+            klog(&format!("[netstack] WARN bad address={}, using default\n", net.address));
+            (GUEST_IP, 24)
+        }
+    };
+    let gateway = if net.gateway.is_empty() {
+        None
+    } else {
+        match libconfig::parse_ipv4(&net.gateway) {
+            Some(ip) => Some(ip),
+            None => {
+                klog(&format!("[netstack] WARN bad gateway={}, using default\n", net.gateway));
+                Some(GW_IP)
+            }
+        }
+    };
+
     let mut device = NetDevice { rx, tx };
     let mut iface = Interface::new(
         Config::new(HardwareAddress::Ethernet(EthernetAddress(mac).into())),
         &mut device,
         SmolInstant::from_millis(now_ms() as i64),
     );
-    iface.update_ip_addrs(|addrs| {
-        let ip = Ipv4Address::new(GUEST_IP[0], GUEST_IP[1], GUEST_IP[2], GUEST_IP[3]);
-        addrs.push(IpCidr::new(ip.into(), 24)).unwrap();
-    });
-    iface
-        .routes_mut()
-        .add_default_ipv4_route(Ipv4Address::new(GW_IP[0], GW_IP[1], GW_IP[2], GW_IP[3]))
-        .unwrap();
+    match gateway {
+        Some(gateway) => klog(&format!(
+            "[netstack] iface mode={} address={}.{}.{}.{}/{} gateway={}.{}.{}.{}\n",
+            mode,
+            address[0], address[1], address[2], address[3], prefix,
+            gateway[0], gateway[1], gateway[2], gateway[3],
+        )),
+        None => klog(&format!(
+            "[netstack] iface mode={} address={}.{}.{}.{}/{} gateway=-\n",
+            mode,
+            address[0], address[1], address[2], address[3], prefix,
+        )),
+    }
+    if mode != "off" {
+        iface.update_ip_addrs(|addrs| {
+            let ip = Ipv4Address::new(address[0], address[1], address[2], address[3]);
+            addrs.push(IpCidr::new(ip.into(), prefix)).unwrap();
+        });
+        if let Some(gateway) = gateway {
+            iface
+                .routes_mut()
+                .add_default_ipv4_route(Ipv4Address::new(
+                    gateway[0],
+                    gateway[1],
+                    gateway[2],
+                    gateway[3],
+                ))
+                .unwrap();
+        }
+    }
 
     let mut sockets = SocketSet::new(vec![]);
     let mut udp_by_port: Vec<(u16, smoltcp::iface::SocketHandle)> = Vec::new();

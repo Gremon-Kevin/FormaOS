@@ -13,6 +13,74 @@ fn chown(path: &[u8], uid: u32, gid: u32) -> i64 {
 }
 fn chdir(path: &str) -> i64 { unsafe { libc::chdir(path.as_ptr() as *const libc::c_char) as i64 } }
 fn setenv(key: &[u8], val: &[u8]) -> i64 { unsafe { libc::setenv(key.as_ptr() as *const libc::c_char, val.as_ptr() as *const libc::c_char, 1) as i64 } }
+
+fn load_env_file(path: &[u8]) {
+    let path = std::str::from_utf8(&path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())]).ok();
+    let Some(path) = path else { return; };
+    let Ok(text) = std::fs::read_to_string(path) else { return; };
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue; };
+        let key = line[..eq].trim();
+        let value = &line[eq + 1..];
+        if !valid_env_name(key) {
+            continue;
+        }
+        let mut k = key.as_bytes().to_vec();
+        k.push(0);
+        let mut v = value.as_bytes().to_vec();
+        v.push(0);
+        let _ = setenv(&k, &v);
+    }
+}
+
+/// 读取 `/Home/<user>/.config/environment.conf`，仅接受属主正确、不可被
+/// group/other 写的普通文件；身份类变量不允许被用户文件覆盖。
+fn load_user_environment(home: &[u8], uid: u32) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let end = home.iter().position(|&b| b == 0).unwrap_or(home.len());
+    let Ok(home) = std::str::from_utf8(&home[..end]) else { return; };
+    let path = format!("{}/.config/environment.conf", home.trim_end_matches('/'));
+    let Ok(meta) = std::fs::symlink_metadata(&path) else { return; };
+    if !meta.file_type().is_file()
+        || meta.uid() != uid
+        || meta.permissions().mode() & 0o022 != 0
+    {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else { return; };
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(eq) = line.find('=') else { continue; };
+        let key = line[..eq].trim();
+        let value = &line[eq + 1..];
+        if !valid_env_name(key) || matches!(key, "HOME" | "USER" | "LOGNAME" | "SHELL" | "UID" | "EUID" | "GID") {
+            continue;
+        }
+        let mut k = key.as_bytes().to_vec();
+        k.push(0);
+        let mut v = value.as_bytes().to_vec();
+        v.push(0);
+        let _ = setenv(&k, &v);
+    }
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
 fn exit(code: i64) -> ! { unsafe { libc::exit(code as i32) } }
 fn nsleep(ms: u64) { let req = libc::timespec { tv_sec: 0, tv_nsec: (ms * 1_000_000) as i64 }; let _ = unsafe { libc::nanosleep(&req, core::ptr::null_mut()) }; }
 fn open(path: &[u8], flags: u32) -> i32 { unsafe { libc::open(path.as_ptr() as *const libc::c_char, flags as i32) } }
@@ -245,9 +313,18 @@ fn main() {
         let _ = chown(&pts_path, acct.uid, acct.gid);
         if setgid(acct.gid) < 0 || setuid(acct.uid) < 0 { println!("login: cannot switch identity"); exit(1); }
         let _ = unsafe { libc::chdir(acct.home.as_ptr() as *const libc::c_char) };
-        setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/System/bin\0");
-        setenv(b"TERM\0", b"xterm-256color\0");
-        setenv(b"TERMINFO\0", b"/System/share/terminfo\0");
+        // sysmgr 以空 envp exec login，不能指望继承 init 的环境；直接读系统
+        // environment.conf，让系统变量修改对新登录生效。
+        load_env_file(b"/Config/system/environment.conf\0");
+        if std::env::var_os("PATH").is_none() {
+            setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/System/bin\0");
+        }
+        if std::env::var_os("TERM").is_none() {
+            setenv(b"TERM\0", b"xterm-256color\0");
+        }
+        if std::env::var_os("TERMINFO").is_none() {
+            setenv(b"TERMINFO\0", b"/System/share/terminfo\0");
+        }
         setenv(b"HOME\0", &acct.home);
         let user_bytes = {
             let mut v = user.as_bytes().to_vec();
@@ -257,6 +334,7 @@ fn main() {
         setenv(b"USER\0", &user_bytes);
         setenv(b"LOGNAME\0", &user_bytes);
         setenv(b"SHELL\0", &acct.shell);
+        load_user_environment(&acct.home, acct.uid);
         println!("Welcome to FormaOS — logged in as {}", user);
         println!();
         let argv: [*const libc::c_char; 2] = [

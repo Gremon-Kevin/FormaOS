@@ -92,6 +92,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "config"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libconfig",
+]
+
+[[package]]
 name = "console"
 version = "0.1.0"
 dependencies = [
@@ -482,6 +490,10 @@ name = "libc"
 version = "0.2.189"
 
 [[package]]
+name = "libconfig"
+version = "0.1.0"
+
+[[package]]
 name = "libconsole"
 version = "0.1.0"
 dependencies = [
@@ -550,6 +562,7 @@ name = "netstack"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libconfig",
  "libsystem-sys",
  "smoltcp",
 ]

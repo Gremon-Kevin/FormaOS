@@ -22,6 +22,7 @@
 | devmgr, service managers, TTY | `docs/modules/devmgr-design.md`, `docs/modules/service-architecture.md`, `docs/modules/tty-design.md` |
 | GDB stub debugging | `docs/modules/gdb-stub-design.md` |
 | User programs, libc/libsystem | source: `userspace/`, `drivers/` |
+| 系统配置工具 `config`（TUI/批处理、用户变量） | `docs/design-proposals/0006-system-config.md`, source: `userspace/tools/config/`, `userspace/libs/libconfig/` |
 
 ## Invariants
 

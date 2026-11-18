@@ -1297,11 +1297,18 @@ pub fn fb_info(out: &mut [u8]) -> i32 {
     put(0, fb.width as u32);
     put(4, fb.height as u32);
     put(8, fb.stride as u32);
-    put(12, ((FONT_WIDTH + 1) * fb.scale) as u32);
-    put(16, ((FONT_HEIGHT + 1) * fb.scale) as u32);
-    put(20, COLS as u32);
-    put(24, ROWS as u32);
-    put(28, 16); // margin:格子原点 = (16,16)
+    let cell_w = (FONT_WIDTH + 1) * fb.scale;
+    let cell_h = (FONT_HEIGHT + 1) * fb.scale;
+    // 用户态 UCR 网格跟随 framebuffer 实际尺寸，而不是内核 legacy 文本面
+    // 的 80x24。否则 1920x1080 窗口里文本只能蜷缩在左上角一块。
+    let margin = 16usize;
+    let cols = fb.width.saturating_sub(margin * 2) / cell_w.max(1);
+    let rows = fb.height.saturating_sub(margin * 2) / cell_h.max(1);
+    put(12, cell_w as u32);
+    put(16, cell_h as u32);
+    put(20, cols.max(20) as u32);
+    put(24, rows.max(6) as u32);
+    put(28, margin as u32);
     put(32, (FONT_HEIGHT * fb.scale) as u32); // 用户态光栅化像素高
     let mut flags = 0u32;
     if fb.bgr {

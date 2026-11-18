@@ -290,7 +290,7 @@ function declaredEntries(section) {
         sourcePath: typeof entry === 'object' ? entry.source_path : null,
     }));
 }
-const PACKAGED_PROGRAMS = ['programs', 'tools', 'user_drivers'].flatMap(declaredEntries);
+const PACKAGED_PROGRAMS = ['programs', 'tools', 'system_apps', 'user_drivers'].flatMap(declaredEntries);
 // 测试程序只在 test profile 进镜像，release 镜像不包含。
 const TEST_PROGRAMS = declaredEntries('test_programs');
 const FORMA_STD_PACKAGES = PACKAGED_PROGRAMS

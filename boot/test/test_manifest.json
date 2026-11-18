@@ -46,6 +46,9 @@
       "ls",
       "cat"
     ],
+    "config": [
+      "config"
+    ],
     "forktest": [
       "forktest"
     ],

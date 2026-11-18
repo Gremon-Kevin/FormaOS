@@ -138,7 +138,7 @@ fn fixup_image_permissions() {
 
     // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
     // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
-    for dir in ["/System/bin", "/Apps/system/coreutils"] {
+    for dir in ["/System/bin", "/Apps/system/coreutils", "/Apps/system/config"] {
         chmod(dir, 0o755);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {

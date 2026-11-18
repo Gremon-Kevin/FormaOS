@@ -370,7 +370,7 @@ function buildRoot(root, cli) {
         }
         fs.chmodSync(output, mode(entry.mode, 0o644));
     }
-    const sections = ['programs', 'tools', 'libraries', 'kmods', 'user_drivers'];
+    const sections = ['programs', 'tools', 'system_apps', 'libraries', 'kmods', 'user_drivers'];
     if (cli['include-tests']) sections.push('test_programs');
     for (const sectionName of sections) {
         const section = CONFIG[sectionName];
@@ -385,7 +385,8 @@ function buildRoot(root, cli) {
                 continue;
             }
             // tools 按来源拆分目录：uutils→coreutils，shadow→shadow，其余→tools。
-            let targetDir = section.target_dir;
+            // system_apps 允许每个条目自带 target_dir（独立 app bundle 目录）。
+            let targetDir = (typeof entry === 'object' && entry.target_dir) || section.target_dir;
             if (sectionName === 'tools') {
                 const buildTarget = (typeof entry === 'object' && entry.build_target)
                     || section.build_target;
@@ -538,7 +539,7 @@ function bundleSign(manifest, entries) {
     manifest.signature = { key_id: PACKAGE_KEY_ID, epoch: 1, sig: signature };
 }
 
-function writeSystemBundle(root, { id, name, installRoot, entries }) {
+function writeSystemBundle(root, { id, name, installRoot, entries, permissions, privileged }) {
     if (entries.length === 0) return;
     const files = entries.map(entry => entry.path).sort();
     const checksums = {};
@@ -560,7 +561,8 @@ function writeSystemBundle(root, { id, name, installRoot, entries }) {
         commands,
         files,
         checksums,
-        permissions: ['fs:read:/', 'fs:write:/'],
+        permissions: permissions || ['fs:read:/', 'fs:write:/'],
+        ...(privileged ? { privileged: true } : {}),
         source: { type: 'preinstalled', url: '' },
     };
     bundleSign(manifest, entries);
@@ -584,6 +586,30 @@ function directoryBundleEntries(root, relativeDir, commandBase) {
 }
 
 function writeSystemBundles(root) {
+    // config：独立的 system bundle，命令直接暴露为 `config`（无 /System/bin shim）。
+    {
+        const host = path.join(root, 'Apps', 'system', 'config', 'config');
+        if (fs.existsSync(host)) {
+            writeSystemBundle(root, {
+                id: 'com.forma.config',
+                name: 'config',
+                installRoot: 'config',
+                entries: [{
+                    path: '/Apps/system/config/config',
+                    hash: sha256Hex(fs.readFileSync(host)),
+                    commandName: 'config',
+                    commandEntry: '/Apps/system/config/config',
+                }],
+                permissions: [
+                    'fs:read:/Config',
+                    'fs:write:/Config/system',
+                    'fs:read:/Home/$SELF/.config',
+                    'fs:write:/Home/$SELF/.config',
+                ],
+                privileged: true,
+            });
+        }
+    }
     // coreutils：/Apps/system/coreutils 下的全部工具。
     writeSystemBundle(root, {
         id: 'com.forma.coreutils',
@@ -1008,6 +1034,7 @@ function writePermfixManifest(root) {
     walkFiles('/Apps/system/coreutils', 0o755, setuid);
     walkFiles('/Apps/system/shadow', 0o755, setuid);
     walkFiles('/Apps/system/tools', 0o755, setuid);
+    walkFiles('/Apps/system/config', 0o755);
     walkFiles('/Apps/system/tests', 0o755);
     walkFiles('/System/lib', 0o644);
     walkFiles('/Config/system', 0o644);

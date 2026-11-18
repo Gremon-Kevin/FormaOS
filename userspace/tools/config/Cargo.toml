@@ -1,0 +1,17 @@
+[package]
+name = "config"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "config"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libconfig = { path = "../../libs/libconfig" }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

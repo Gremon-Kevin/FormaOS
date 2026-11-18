@@ -10,6 +10,7 @@ members = [
     "tools/sh",
     "tools/ps",
     "tools/edit",
+    "tools/config",
     "tools/sleep",
     "tools/diskutils",
     "tools/redoxfs-resize",
@@ -17,6 +18,7 @@ members = [
     # ---- libs/:运行库与链接基础设施 ----
     "libs/libdevmgr",
     "libs/libioq",
+    "libs/libconfig",
     "libs/libconsole",
     "libs/dynlinker",
     "libs/dynlib",
