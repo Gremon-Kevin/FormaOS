@@ -21,7 +21,7 @@ module.exports = {
       let tail = '';
       for (let i = 0; i < 100 && !rendered; i++) {
         tail = vm.serial().slice(mark);
-        rendered = tail.includes('Space/Enter');
+        rendered = tail.includes('Ctrl-C');
         if (!rendered) await sleep(100);
       }
       assert(rendered, 'TUI 缺少底栏:\n' + tail.slice(-1200));

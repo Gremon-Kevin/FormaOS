@@ -268,8 +268,7 @@ start/stop/restart 和设备绑定。
 - `libtui::Tui::enter` + `Tui::frame(lines, highlight, italic, menu, status)`：
   内容行、当前行反显、未保存行斜体、唯一底栏（左键位/右上下文）。
 - 页栈（`Vec<Page>`）+ `Esc`/`←`/`Backspace` 返回上一级；**Esc 在主页面
-  不退出程序**。程序只能通过主页面上的 `退出程序` action 项退出，执行前用
-  `confirm_dialog` 做模态确认（Yes/No，默认 No）。
+  不退出程序**。退出程序用 `Ctrl-C`（有未保存修改时模态确认）。`q` 不退出。
 - 列表页：顶部标题行（左标题、右上下文），固定列宽，右侧状态列；
   鼠标点行选中、双击进入详情。
 - 详情页：字段区 + 操作项区；未保存/暂存项用 `*` + 斜体，状态栏显示
@@ -293,14 +292,13 @@ start/stop/restart 和设备绑定。
 | `Enter`（action 项内） | 执行当前 action |
 | `Esc` | 退出当前操作项 → 返回上一级；**在主页面不退出程序** |
 | `Tab` / `1..3` | 切换页面/分组 |
-| `?` | 帮助 |
-
-**没有任何退出快捷键**：`q`、`Ctrl-C`、`Esc` 都不退出程序。退出只能通过
-主页面操作项 `退出程序 [执行]`（选中 → Enter → 模态确认）。`q` 在 TUI 内
-按普通字符忽略。
+| `/` | 查找/过滤服务 |
+| `?` | 帮助/说明 |
+| `Ctrl-C` | 退出程序（有未保存修改时确认） |
 
 **Esc 只退出菜单层级**：操作项内按 Esc 回到行导航，子页面按 Esc 回到上一级，
-主页面按 Esc 无操作。模态确认框里 Esc 只表示取消。
+主页面按 Esc 无操作。`q` 不退出；退出程序只走 `Ctrl-C`，底栏始终显示
+`Ctrl-C 退出`。模态确认框里 Esc 只表示取消。
 
 **操作项采用两段式交互**：
 
@@ -334,11 +332,14 @@ start/stop/restart 和设备绑定。
 | 动作 action | `[执行]` | 进入后 `Enter` 执行；危险动作先弹确认 |
 | 选择 choice | `[usbdrv >]` | 进入后 `←/→` 循环候选值 |
 
-主页面固定最后一项：
+**未保存不应用**：`enabled` 等配置修改先进入暂存区，行尾加 `*`、整行斜体，
+状态栏显示 `N 项未保存`；详情页出现 `保存` / `撤销` 两个 action 项，只有执行
+`保存` 才写 `service.conf` 并通知 sysmgr。`start/stop/restart` 是运行态动作，
+仍立即通过 `svc:ctl` 执行，不进入暂存。
 
-```text
-> 退出程序   [执行]   Space/Enter 进入，Enter 确认退出
-```
+**查找与帮助**：`/` 打开底栏查找，按名称/路径过滤列表；`?` 打开帮助页，
+说明键位、暂存/保存语义和启动顺序。主页面没有“退出程序”项，退出统一用
+`Ctrl-C`，底栏固定显示。
 
 规则：
 
@@ -378,23 +379,21 @@ start/stop/restart 和设备绑定。
   ────────────────────────────────────────────────────────────────
   boot  devmgr → usbdrv → console → tty → login
   ────────────────────────────────────────────────────────────────
-     名称         owner  enabled  state     pid   order  restart
-  >  devmgr       root   yes      running   3     -      yes
-     usbdrv       root   yes      running   4     -      yes
-     netstack     root   yes      stopped   0     -      yes
-     console      root   yes      running   5     -      yes
-     tty          root   yes      running   6    20      yes
-     login        root   yes      running   7    30      yes
+     名称         mode       state     pid   restart path
+  >  devmgr       boot       running   3     yes     /System/bin/devmgr
+     usbdrv       boot       running   4     yes     /State/services/usbdrv
+     netstack     ondemand   stopped   0     yes     /State/services/netstack
+     console      boot       running   5     yes     /State/services/console
+     tty          boot       running   6     yes     /State/services/tty
+     login        boot       running   7     yes     /State/services/login
   ────────────────────────────────────────────────────────────────
-  ↑↓ 移动  Enter 详情  Tab 分组
+  说明：修改在“保存”前不写入；开机顺序按本表顺序显示。
+  ↑/↓ 移动  Enter 详情  / 查找  ? 帮助  Ctrl-C 退出
 ```
 
-字段：
-
-- `state` 来自管理协议，不靠 pid 猜。
-- `owner` 显示用户名或 uid。
-- `order` 空显示 `-`，数值右对齐。
-- 故障服务用红色/`!`；owner 可操作但非 root 时顶部显示“owner 模式”。
+- 表格行序就是 boot 顺序：enabled 服务按 `order` 计算后展示，按需服务排在
+  后面并标 `ondemand`，停用服务标 `disabled`。
+- 不再单独显示 `boot ...` 摘要行，也没有独立的 order 列/编辑器。
 
 ### 7.2 服务详情
 
@@ -416,11 +415,17 @@ start/stop/restart 和设备绑定。
   操作
 > 运行状态   [running]      Space/Enter 进入  ←/→ 启动/停止
   重启       [执行]         Space/Enter 进入  Enter 执行
-  开机启动   [on]           Space/Enter 进入  ←/→ 切换（root）
-  启动顺序   [30]           Space/Enter 进入  ←/→ 调整（root）
+  开机启动   [on]           Space/Enter 进入  ←/→ 切换（暂存）
   日志       [查看]         Space/Enter 进入  Enter 打开
+  保存       [执行]         Space/Enter 进入  Enter 写入（有暂存时）
+  撤销       [执行]         Space/Enter 进入  Enter 丢弃（有暂存时）
   ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  Space/Enter 进入  ←/→ 切换  Esc/← 返回
+  ↑↓ 选择  Space/Enter 进入  ←/→ 切换  Esc/← 返回  Ctrl-C 退出
+```
+
+- `enabled` 修改只进入暂存，行尾 `*` + 整行斜体；`保存` 才写
+  `service.conf` 并 `svc:ctl enable/disable`。
+- 非 root 时所有配置项显示 `[—]`；日志仍可查看。
 ```
 
 只读/owner 模式：
@@ -429,31 +434,16 @@ start/stop/restart 和设备绑定。
   显示 `[—]`。
 - 其他用户所有操作项都显示 `[—]`，只保留只读字段和日志摘要。
 
-### 7.3 启动顺序编辑
+### 7.3 启动顺序
 
-```text
-  sysmgr › 启动顺序
-  ────────────────────────────────────────────────────────────────
-  最终顺序：devmgr → usbdrv → console → tty → login
-  ────────────────────────────────────────────────────────────────
-    服务        order   当前位置
-  > devmgr      10      1
-    usbdrv      20      2
-    console     40      3
-    tty         30      4
-    login       50      5
-  ────────────────────────────────────────────────────────────────
-  操作
-> 保存        [执行]    Enter 写入 service.conf
-  预览        [执行]    Enter 重新计算最终顺序
-  重新载入    [执行]    Enter 丢弃改动
-  ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  Enter 编辑 order/执行  Esc 取消
-```
+不再有独立的“启动顺序”页面或 order 列。服务列表的**行序就是 boot 顺序**：
 
-- 只在内存预览，选中 `保存` 并执行才写 `service.conf`；冲突/外部修改拒绝并提示。
-- 关键服务（devmgr/console/tty/login）顺序改动保存前弹确认。
-- 保存后通过管理协议通知 sysmgr；重启后生效的提示必须显示。
+- enabled 服务按 `order` 计算后排序；
+- 按需服务排在其后，`mode=ondemand`；
+- 停用服务排最后，`mode=disabled`。
+
+修改 enabled 仍走详情页的暂存 + 保存；暂存期间列表按 effective enabled
+显示 `*`，保存后重新排序。
 
 ### 7.4 日志 / 最近退出
 
@@ -468,7 +458,7 @@ start/stop/restart 和设备绑定。
 > 跟随        [on]      Space/Enter 进入  ←/→ 切换
   清空        [执行]    Space/Enter 进入  Enter 执行（root）
   ────────────────────────────────────────────────────────────────
-  ↑↓/PgUp/PgDn 滚动  Space/Enter 进入  ←/→ 切换  Esc 返回
+  ↑↓/PgUp/PgDn 滚动  Space/Enter 进入  ←/→ 切换  Esc 返回  Ctrl-C 退出
 ```
 
 日志按 offset 拉取，UI 不直接读 daemon 内存；ring 大小 64 KiB。
@@ -679,7 +669,7 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 通过
 - 失败路径：sysmgr 不可达、外部修改 service.conf、日志为空。
 - 动作项全部通过 Space/Enter 进入、←/→ 切换/Enter 执行，不依赖字母键。
 - Esc 只退出当前菜单层级：操作项 → 详情 → 列表；主页面 Esc 无操作。
-  程序只能通过主页面 `退出程序` 操作项退出；q/Ctrl-C 不退出。
+  程序退出统一用 Ctrl-C（底栏固定显示），q 不退出。
 
 ### 11.2 devmgr
 
