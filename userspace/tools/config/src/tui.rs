@@ -45,7 +45,7 @@ impl Tui {
             return None;
         }
         let (cols, rows) = terminal_size();
-        let mut tui = Tui { saved, active: true, cols, rows };
+        let tui = Tui { saved, active: true, cols, rows };
         tui.raw("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
         Some(tui)
     }
@@ -76,7 +76,15 @@ impl Tui {
     }
 
     /// 画一整帧：内容区 + 底部常驻菜单栏 + 底部状态栏。
-    pub fn frame(&self, lines: &[String], selected: Option<usize>, menu: &str, status: &str) {
+    /// `italic` 中的行号对应“已修改但未保存”的项，渲染为斜体。
+    pub fn frame(
+        &self,
+        lines: &[String],
+        selected: Option<usize>,
+        italic: &[usize],
+        menu: &str,
+        status: &str,
+    ) {
         let mut out = String::with_capacity(4096);
         // 关自动换行；不铺全局背景色，保持终端默认底色。
         out.push_str("\x1b[?7l\x1b[2J\x1b[H");
@@ -85,12 +93,16 @@ impl Tui {
         let content_rows = rows.saturating_sub(1);
         for (index, line) in lines.iter().enumerate().take(content_rows) {
             let focused = Some(index) == selected;
+            let staged = italic.binary_search(&index).is_ok();
             if focused {
                 out.push_str("\x1b[7m");
             }
+            if staged {
+                out.push_str("\x1b[3m");
+            }
             let rendered = if focused { mark_selected(line) } else { line.clone() };
             out.push_str(&crate::truncate(&rendered, cols));
-            if focused {
+            if focused || staged {
                 out.push_str("\x1b[0m");
             }
             out.push_str("\r\n");

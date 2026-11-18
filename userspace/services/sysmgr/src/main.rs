@@ -358,6 +358,36 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
     }
 }
 
+/// 计算开机启动序列：跳过按需服务与 `enabled false`，按 `order` 稳定排序。
+/// 返回 (启动数, 停用数)；`disabled` 收集被跳过的服务下标。
+fn boot_order(
+    services: &[Service],
+    boot: &mut [usize; MAX_SERVICES],
+    disabled: &mut [usize; MAX_SERVICES],
+) -> (usize, usize) {
+    let mut boot_n = 0usize;
+    let mut disabled_n = 0usize;
+    for i in 0..services.len() {
+        if services[i].is_ondemand() {
+            continue;
+        }
+        if !services[i].enabled {
+            disabled[disabled_n] = i;
+            disabled_n += 1;
+            continue;
+        }
+        let key = |idx: usize| (services[idx].order.unwrap_or(u32::MAX), idx);
+        let mut at = boot_n;
+        while at > 0 && key(boot[at - 1]) > key(i) {
+            boot[at] = boot[at - 1];
+            at -= 1;
+        }
+        boot[at] = i;
+        boot_n += 1;
+    }
+    (boot_n, disabled_n)
+}
+
 fn exit_code(status: i32) -> i32 {
     (status >> 8) & 0xff
 }
@@ -646,30 +676,16 @@ fn main() {
     };
 
     let mut pids = [0i64; MAX_SERVICES];
-    // 开机启动集合：跳过按需服务与 `enabled false`，再按 `order` 稳定排序。
     let mut boot = [0usize; MAX_SERVICES];
-    let mut boot_n = 0usize;
-    for i in 0..n {
-        if services[i].is_ondemand() {
-            continue;
-        }
-        if !services[i].enabled {
-            put_str("[sysmgr] disabled ");
-            put_name(&services[i].name);
-            put_str("\n");
-            continue;
-        }
-        let key = |idx: usize| (services[idx].order.unwrap_or(u32::MAX), idx);
-        let mut at = boot_n;
-        while at > 0 && key(boot[at - 1]) > key(i) {
-            boot[at] = boot[at - 1];
-            at -= 1;
-        }
-        boot[at] = i;
-        boot_n += 1;
+    let mut disabled = [0usize; MAX_SERVICES];
+    let (boot_n, disabled_n) = boot_order(&services[..n], &mut boot, &mut disabled);
+    for &i in &disabled[..disabled_n] {
+        put_str("[sysmgr] disabled ");
+        put_name(&services[i].name);
+        put_str("\n");
     }
-    for slot in 0..boot_n {
-        start_service(boot[slot], &services[..n], &mut pids, &pipe_r, &pipe_w);
+    for &i in &boot[..boot_n] {
+        start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
     }
 
     // 崩溃退避状态：crash_loop[i] = 上次崩溃时的主循环轮数（每轮 ~10ms）。
@@ -836,6 +852,38 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
                 cli_nul(&e[12..28]); cli_out(b"\n");
             }
         }
+        "services" => {
+            let mut services = [Service::empty(); MAX_SERVICES];
+            let n = load_services(&mut services);
+            let mut boot = [0usize; MAX_SERVICES];
+            let mut disabled = [0usize; MAX_SERVICES];
+            let (boot_n, disabled_n) = boot_order(&services[..n], &mut boot, &mut disabled);
+            cli_out(b"boot=");
+            for (k, &i) in boot[..boot_n].iter().enumerate() {
+                if k > 0 { cli_out(b","); }
+                cli_nul(&services[i].name);
+            }
+            cli_out(b"\n");
+            if disabled_n > 0 {
+                cli_out(b"disabled=");
+                for (k, &i) in disabled[..disabled_n].iter().enumerate() {
+                    if k > 0 { cli_out(b","); }
+                    cli_nul(&services[i].name);
+                }
+                cli_out(b"\n");
+            }
+            for svc in &services[..n] {
+                cli_nul(&svc.name);
+                cli_out(b" enabled=");
+                cli_out(if svc.enabled { b"true" } else { b"false" });
+                cli_out(b" order=");
+                match svc.order {
+                    Some(order) => cli_num(order as u64),
+                    None => cli_out(b"-"),
+                }
+                cli_out(b"\n");
+            }
+        }
         "status" | "cwd" | "env" => {
             let Some(a) = arg else { cli_out(b"usage: sysmgr <cmd> <pid>\n"); return; };
             let mut pid: u32 = 0;
@@ -861,7 +909,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             cli_out(b"Threads: "); cli_num(u32::from_le_bytes(rec[52..56].try_into().unwrap()) as u64); cli_out(b"\n");
             cli_out(b"Cwd: "); cli_nul(&rec[60..184]); cli_out(b"\n");
         }
-        _ => cli_out(b"usage: sysmgr <meminfo|stat|uptime|rtc|version|roster|ps|status|cwd|env> [pid]\n"),
+        _ => cli_out(b"usage: sysmgr <meminfo|stat|uptime|rtc|version|roster|ps|services|status|cwd|env> [pid]\n"),
     }
 }
 

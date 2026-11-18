@@ -1129,6 +1129,11 @@ fn edit_service_line(line: &str, field: &str, value: Option<&str>) -> Result<Str
         }
         if !found {
             if let Some(v) = value {
+                // 关键字字段从第 7 列开始；短行必须先用 `-` 补齐
+                // pipefrom/bindclass/args，否则 sysmgr 会把关键字当成位置字段。
+                while tokens.len() < 6 {
+                    tokens.push("-".to_string());
+                }
                 tokens.push(field.to_string());
                 tokens.push(v.to_string());
             }
@@ -1412,6 +1417,22 @@ mod tests {
         assert_eq!(out, "tty /System/bin/tty true console\n");
         let out = edit_service_text(&out, "tty", "pipefrom", None).unwrap();
         assert_eq!(out, "tty /System/bin/tty true -\n");
+    }
+
+    #[test]
+    fn service_edit_pads_short_line_before_keyword() {
+        let out = edit_service_text(
+            "usbdrv /System/drivers/user/usbdrv true\n",
+            "usbdrv",
+            "enabled",
+            Some("false"),
+        )
+        .unwrap();
+        assert_eq!(out, "usbdrv /System/drivers/user/usbdrv true - - - enabled false\n");
+        let (entries, issues) = parse_services("service.conf", &out);
+        assert!(issues.is_empty());
+        assert!(!entries[0].enabled);
+        assert!(entries[0].bindclass.is_empty());
     }
 
     #[test]

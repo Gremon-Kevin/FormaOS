@@ -156,7 +156,7 @@ module.exports = {
         throw new Error('未知键未给出建议或退出码不对\n' + unknown);
       }
 
-      // 默认进入全屏 TUI：方向键到文件系统页，e 编辑 → 确认 → 写入 → q 退出。
+      // 默认进入全屏 TUI：方向键到文件系统页，e 暂存（斜体）→ s 保存 → q 退出。
       vm.serialSock.write('config\n');
       if (!(await waitSerial(vm, '\x1b[?1049h', 15000))) {
         throw new Error('config 未进入全屏 TUI（缺少 alternate screen 序列）');
@@ -177,11 +177,17 @@ module.exports = {
         throw new Error('TUI 编辑未出现确认提示');
       }
       vm.serialSock.write('y');
+      // 暂存项必须斜体（未保存）；此时还没有写文件。
+      const stagedMark = vm.serial().length;
+      if (!(await waitTail(vm, stagedMark, '\x1b[3m', 8000))) {
+        throw new Error('TUI 暂存项未以斜体显示');
+      }
+      vm.serialSock.write('s');
       // 串口上中文与内核事件日志可能按字节交错；用落盘结果做权威断言。
-      await sleep(1500);
+      await sleep(2000);
       vm.serialSock.write('q');
       if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
-        throw new Error('config 退出后未恢复主屏幕');
+        throw new Error('config 保存后退出未恢复主屏幕');
       }
       const tuiFs = await send(vm, 'config fs.case_sensitive', /= true/);
       if (!/= true/.test(tuiFs)) {
@@ -212,7 +218,68 @@ module.exports = {
       }
       await send(vm, 'config --reset --user env.FORMA_CFG_TEST', /environment\.conf/);
 
+      // Phase 3/4 运行时验收：写入后重启，netstack 读取新地址，sysmgr 跳过
+      // 停用服务并按 order 启动。为下一次启动准备配置。
+      await send(vm, 'config net.address 10.0.2.99/24 --json', /"ok":true/);
+      await send(vm, 'config svc.usbdrv.enabled false --json', /"ok":true/);
+      const orderCmd = [
+        'config svc.devmgr.order 10',
+        'config svc.usbdrv.order 20',
+        'config svc.tty.order 30',
+        'config svc.console.order 40',
+        'config svc.login.order 50',
+      ].join(' && ');
+      // 等 shell 提示符，避免命中命令回显里的 "orders-ok"（会在链执行完前返回）。
+      const orderOut = await send(vm, `${orderCmd} && echo orders-ok`, /root@formaos/, 60000);
+      if (!/orders-ok/.test(orderOut)) {
+        throw new Error('写入服务启动顺序失败\n' + orderOut);
+      }
       noCrash(vm);
+      await vm.stop();
+
+      const vm2 = new Vm({
+        reuse: false,
+        extra: ['-device', 'virtio-net-pci,netdev=n0,disable-legacy=on', '-netdev', 'user,id=n0'],
+      });
+      try {
+        await vm2.start();
+        if (!(await waitSerial(vm2, '[sysmgr] disabled usbdrv', 120000))) {
+          throw new Error('重启后 sysmgr 未跳过停用的 usbdrv');
+        }
+        if (!(await waitSerial(vm2, '[netstack] iface mode=static address=10.0.2.99/24', 120000))) {
+          throw new Error('重启后 netstack 未读取新的 network.conf');
+        }
+        // 串口日志会与内核 [EV] 事件按字节交错；用 /sys 的 pid 证明实际启动顺序。
+        const ttyOut = await send(vm2, 'cat /sys/tty', /pid=\d+/);
+        const consoleOut = await send(vm2, 'cat /sys/console', /pid=\d+/);
+        const ttyPid = Number((ttyOut.match(/pid=(\d+)/) || [])[1]);
+        const consolePid = Number((consoleOut.match(/pid=(\d+)/) || [])[1]);
+        if (!(ttyPid > 0 && consolePid > 0 && ttyPid < consolePid)) {
+          throw new Error(
+            `sysmgr 未按 order 启动（tty pid=${ttyPid}, console pid=${consolePid}）\n` +
+              ttyOut + consoleOut,
+          );
+        }
+
+        const restore = [
+          'config net.address --reset',
+          'config --reset svc.usbdrv.enabled',
+          'config --reset svc.devmgr.order',
+          'config --reset svc.usbdrv.order',
+          'config --reset svc.tty.order',
+          'config --reset svc.console.order',
+          'config --reset svc.login.order',
+          'echo restored',
+        ].join(' && ');
+        // 等 shell 提示符，而不是等命令回显里的 "restored"。
+        const restored = await send(vm2, restore, /root@formaos/, 90000);
+        if (!/root@formaos/.test(restored)) {
+          throw new Error('恢复测试前的网络/服务配置失败\n' + restored);
+        }
+        noCrash(vm2);
+      } finally {
+        await vm2.stop();
+      }
     } finally {
       await vm.stop();
     }
