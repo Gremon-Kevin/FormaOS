@@ -17,6 +17,12 @@ pub const SYSTEM_ENV: &str = "/Config/system/environment.conf";
 pub const SERVICE_CONF: &str = "/Config/system/service.conf";
 pub const NETWORK_CONF: &str = "/Config/system/network.conf";
 pub const FILESYSTEM_CONF: &str = "/Config/system/filesystem.conf";
+pub const FPM_SOURCES: &str = "/Config/fpm/sources.conf";
+pub const FPM_TRUST: &str = "/Config/fpm/trust/trust.json";
+pub const FPM_REVOCATION: &str = "/Config/fpm/revocation.snapshot";
+pub const FPM_BOOT: &str = "/Config/fpm/boot.state";
+pub const FPM_HISTORY: &str = "/Config/fpm/history.log";
+pub const ACCOUNTS_PASSWD: &str = "/Config/accounts/passwd";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -77,6 +83,138 @@ pub struct KvEntry {
 pub struct ExternalFile {
     pub path: String,
     pub size: u64,
+}
+
+/// fpm 源声明（来源：`sources.conf`）。
+#[derive(Clone, Debug, Default)]
+pub struct FpmSource {
+    pub name: String,
+    pub kind: String,
+    pub location: String,
+    pub enabled: bool,
+    pub priority: Option<u32>,
+}
+
+/// fpm / 账号 / 升级状态只读摘要；config 不写这些文件。
+#[derive(Clone, Debug, Default)]
+pub struct ExternalView {
+    pub sources: Vec<FpmSource>,
+    pub active_slot: String,
+    pub pending_slot: String,
+    pub trust_keys: usize,
+    pub trust_has_root: bool,
+    pub revocations: Option<u32>,
+    pub accounts: Vec<(String, u32)>,
+    pub history: Vec<String>,
+    pub files: Vec<ExternalFile>,
+}
+
+pub fn external_view() -> ExternalView {
+    ExternalView {
+        sources: load_fpm_sources(),
+        active_slot: json_text(&read_text(FPM_BOOT), "active").unwrap_or_else(|| "A".to_string()),
+        pending_slot: json_text(&read_text(FPM_BOOT), "pending").unwrap_or_default(),
+        trust_keys: read_text(FPM_TRUST).matches("\"key_id\"").count(),
+        trust_has_root: {
+            let text = read_text(FPM_TRUST);
+            !text.is_empty() && !text.contains("\"root\": null")
+        },
+        revocations: json_number(&read_text(FPM_REVOCATION), "generation"),
+        accounts: load_accounts(),
+        history: read_text(FPM_HISTORY)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string())
+            .collect(),
+        files: scan_external(),
+    }
+}
+
+fn read_text(path: &str) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn load_fpm_sources() -> Vec<FpmSource> {
+    parse_fpm_sources(&read_text(FPM_SOURCES))
+}
+
+fn parse_fpm_sources(text: &str) -> Vec<FpmSource> {
+    let mut sources = Vec::new();
+    let mut current: Option<FpmSource> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            if let Some(source) = current.take() {
+                sources.push(source);
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(source) = current.take() {
+                sources.push(source);
+            }
+            let name = line
+                .split('"')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            current = Some(FpmSource { name, enabled: true, ..FpmSource::default() });
+            continue;
+        }
+        if let Some(source) = current.as_mut() {
+            let Some((key, value)) = line.split_once('=') else { continue; };
+            let value = value.trim();
+            match key.trim() {
+                "type" => source.kind = value.to_string(),
+                "path" | "url" => source.location = value.to_string(),
+                "enabled" => source.enabled = value == "true",
+                "priority" => source.priority = value.parse().ok(),
+                _ => {}
+            }
+        }
+    }
+    if let Some(source) = current {
+        sources.push(source);
+    }
+    sources
+}
+
+fn load_accounts() -> Vec<(String, u32)> {
+    let mut accounts = Vec::new();
+    for line in read_text(ACCOUNTS_PASSWD).lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue; };
+        let _password = fields.next();
+        let uid = fields.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        if !name.is_empty() {
+            accounts.push((name.to_string(), uid));
+        }
+    }
+    accounts
+}
+
+fn json_text(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let rest = &text[text.find(&needle)? + needle.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    if rest.starts_with("null") {
+        return None;
+    }
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn json_number(text: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\"");
+    let rest = &text[text.find(&needle)? + needle.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 #[derive(Clone, Debug)]
@@ -1213,8 +1351,8 @@ fn edit_lines(text: &str, edits: &[Edit], separator: &str) -> String {
             continue;
         }
         let Some(value) = &edit.value else { continue; };
-        if lines.last().map(|line| !line.ends_with('\n')).unwrap_or(false) {
-            if let Some(last) = lines.last_mut() {
+        if let Some(last) = lines.last_mut() {
+            if !last.is_empty() && !last.ends_with('\n') {
                 last.push('\n');
             }
         }
@@ -1367,6 +1505,16 @@ mod tests {
     }
 
     #[test]
+    fn line_edit_appends_to_empty_file_without_blank_line() {
+        let out = edit_lines(
+            "",
+            &[Edit { key: "A".into(), value: Some("1".into()) }],
+            "=",
+        );
+        assert_eq!(out, "A=1\n");
+    }
+
+    #[test]
     fn line_edit_appends_and_deletes() {
         let out = edit_lines(
             "A=1\n",
@@ -1463,6 +1611,27 @@ mod tests {
         assert_eq!(config.mode, "static");
         assert_eq!(config.address, "10.0.2.15/24");
         assert_eq!(config.gateway, "10.0.2.2");
+    }
+
+    #[test]
+    fn fpm_sources_parser_reads_stanzas() {
+        let text = "[source \"local-packages\"]\ntype = local\npath = /Config/fpm/pkgcache\npriority = 100\nenabled = true\n\n[source \"remote\"]\ntype = https\nurl = https://example.invalid/index\nenabled = false\n";
+        let sources = parse_fpm_sources(text);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].name, "local-packages");
+        assert_eq!(sources[0].location, "/Config/fpm/pkgcache");
+        assert!(sources[0].enabled);
+        assert_eq!(sources[1].name, "remote");
+        assert!(!sources[1].enabled);
+    }
+
+    #[test]
+    fn json_helpers_tolerate_missing_keys() {
+        assert_eq!(json_text("{\"active\": \"A\", \"pending\": null}", "active"), Some("A".to_string()));
+        assert_eq!(json_text("{\"pending\": null}", "pending"), None);
+        assert_eq!(json_text("", "active"), None);
+        assert_eq!(json_number("{\"generation\": 12}", "generation"), Some(12));
+        assert_eq!(json_number("{}", "generation"), None);
     }
 
     #[test]

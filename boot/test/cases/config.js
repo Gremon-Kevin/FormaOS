@@ -39,15 +39,15 @@ async function send(vm, cmd, needle, ms = 20000) {
 
 module.exports = {
   name: 'config',
-  desc: 'config(1) Phase 1-4：变量/文件系统/网络/服务声明写入、TUI 编辑、登录读取用户变量',
+  desc: 'config(1) Phase 1-5：写入/TUI 暂存/登录变量/网络与服务运行时/外部只读视图',
   async run() {
     await require('../testlib').stopAllVms();
     const vm = new Vm({ reuse: false });
     await vm.start();
     await sleep(3000);
     try {
-      const ver = await send(vm, 'config --version', /Phase 4/);
-      if (!/config 0\.1\.0/.test(ver) || !/Phase 4/.test(ver)) {
+      const ver = await send(vm, 'config --version', /Phase 5/);
+      if (!/config 0\.1\.0/.test(ver) || !/Phase 5/.test(ver)) {
         throw new Error('config --version 输出不符合预期\n' + ver);
       }
 
@@ -75,6 +75,12 @@ module.exports = {
       const check = await send(vm, 'config check --json', /"errors":\[\]/);
       if (!/"errors":\[\]/.test(check)) {
         throw new Error('config check --json 在干净镜像上出现错误\n' + check);
+      }
+
+      // Phase 5：外部只读视图（fpm 源/信任根/账号/升级历史）。
+      const extView = await send(vm, 'config external --json', /"external_files":/);
+      if (!/"local-packages"/.test(extView) || !/"trust_keys":2/.test(extView) || !/"accounts":\[/.test(extView)) {
+        throw new Error('config external --json 缺少 fpm/信任根/账号摘要\n' + extView);
       }
 
       // Phase 1/2：用户/系统变量与文件系统写入。
@@ -156,7 +162,9 @@ module.exports = {
         throw new Error('未知键未给出建议或退出码不对\n' + unknown);
       }
 
-      // 默认进入全屏 TUI：方向键到文件系统页，e 暂存（斜体）→ s 保存 → q 退出。
+      // 默认进入全屏 TUI：列表暂存（斜体 + `*`）→ 撤销 → 详情页再暂存 → s 保存。
+      // 先写回一行，确保详情页有明确的配置文件/行号可断言。
+      await send(vm, 'config fs.case_sensitive false', /case_sensitive = false/);
       vm.serialSock.write('config\n');
       if (!(await waitSerial(vm, '\x1b[?1049h', 15000))) {
         throw new Error('config 未进入全屏 TUI（缺少 alternate screen 序列）');
@@ -167,20 +175,45 @@ module.exports = {
       }
       vm.serialSock.write('\r');
       await sleep(300);
-      vm.serialSock.write('e');
-      await sleep(300);
-      vm.serialSock.write('\x7f'.repeat(5));
-      vm.serialSock.write('true');
-      await sleep(200);
-      vm.serialSock.write('\r');
-      if (!(await waitSerial(vm, '[y/N]', 8000))) {
-        throw new Error('TUI 编辑未出现确认提示');
-      }
-      vm.serialSock.write('y');
-      // 暂存项必须斜体（未保存）；此时还没有写文件。
+      const editFs = async () => {
+        const mark = vm.serial().length;
+        vm.serialSock.write('e');
+        await sleep(300);
+        vm.serialSock.write('\x7f'.repeat(5));
+        vm.serialSock.write('true');
+        await sleep(200);
+        vm.serialSock.write('\r');
+        if (!(await waitTail(vm, mark, '[y/N]', 8000))) {
+          throw new Error('TUI 编辑未出现确认提示');
+        }
+        vm.serialSock.write('y');
+      };
+      await editFs();
+      // 暂存项必须斜体且带 `*`；此时还没有写文件。
       const stagedMark = vm.serial().length;
       if (!(await waitTail(vm, stagedMark, '\x1b[3m', 8000))) {
         throw new Error('TUI 暂存项未以斜体显示');
+      }
+      if (!(await waitTail(vm, stagedMark, 'fs.case_sensitive *', 8000))) {
+        throw new Error('TUI 暂存项缺少 * 标记');
+      }
+      vm.serialSock.write('u');
+      await sleep(500);
+      // 进入详情页，详情页也必须能编辑。
+      const detailMark = vm.serial().length;
+      vm.serialSock.write('\r');
+      await sleep(400);
+      await editFs();
+      // 详情页不改变选项，方向键只触发重绘：多刷几帧，避开 [EV] 字节交错。
+      for (let i = 0; i < 4; i++) {
+        vm.serialSock.write('\x1b[B');
+        await sleep(200);
+      }
+      if (!(await waitTail(vm, detailMark, 'filesystem.conf:1', 8000))) {
+        throw new Error('详情页未标明配置文件/行号');
+      }
+      if (!(await waitTail(vm, detailMark, '\x1b[3m', 8000))) {
+        throw new Error('详情页暂存项未以斜体显示');
       }
       vm.serialSock.write('s');
       // 串口上中文与内核事件日志可能按字节交错；用落盘结果做权威断言。
@@ -191,7 +224,7 @@ module.exports = {
       }
       const tuiFs = await send(vm, 'config fs.case_sensitive', /= true/);
       if (!/= true/.test(tuiFs)) {
-        throw new Error('TUI 编辑未持久化 fs.case_sensitive\n' + tuiFs);
+        throw new Error('TUI 详情页编辑未持久化 fs.case_sensitive\n' + tuiFs);
       }
       await send(vm, 'config --reset fs.case_sensitive', /case_sensitive = false/);
 
