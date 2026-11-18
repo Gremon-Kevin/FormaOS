@@ -669,7 +669,7 @@ fn cli_nul(s: &[u8]) {
     cli_out(&s[..end]);
 }
 
-fn cli_devlist() {
+fn cli_devices() {
     const REC: usize = 44; // name[24] + class/state/kernel/active/slot
     const MAX: usize = 16;
     let mut hdr = [0u8; 4];
@@ -726,8 +726,8 @@ fn cli_devlist() {
 
 fn cli_main(cmd: &str, arg: Option<&str>) {
     match cmd {
-        "devlist" => {
-            cli_devlist();
+        "devices" | "list" => {
+            cli_devices();
         }
         "ls" => {
             // 原生 roster：NS_LIST_EX 过滤 dev/ 前缀条目
@@ -844,7 +844,7 @@ fn main() {
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("devmgr") {
         // 与 sysmgr 一样是“守护进程 + 管理界面”一体：shell 直接运行
         // 只展示设备视图，不常驻。
-        cli_main("devlist", None);
+        cli_main("devices", None);
         cli_out(b"devmgr: daemon mode is managed by `service enable devmgr`\n");
         return;
     }

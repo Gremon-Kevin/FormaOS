@@ -4,6 +4,14 @@
 > 高性能 / 稳定 / 安全 / 可移植 / 开发便利 五项要求。改动本方案前先读基线。
 >
 > 内核 syscall 常量统一为 `SYS_DEVMGR_*`；编号 800–811 保持不变。
+>
+> devmgr 前台管理 TUI/CLI（设备表、驱动、/dev 命名空间、bind/unbind/reset）见
+> [`docs/design-proposals/0007-management-tui.md`](../design-proposals/0007-management-tui.md)。
+> 不再提供 `devlist` 命令；设备表入口是 `devmgr` 或 `devmgr devices`。
+>
+> 驱动的增删、启停、版本激活/回滚也归 devmgr；fpm 只负责签名包安装到
+> `/State/drivers/<name>/<version>/`，devmgr 负责选择 current/active 版本并
+> 执行绑定/重置。内核 kmod 运行时替换需要额外加载器支持，未完成前只读。
 
 ## 0. 设计目标映射
 
@@ -195,7 +203,7 @@ devmgr_device_watch(DeviceClass) -> EventStream               // 订阅上线/�
 ### 管理/调试侧（开发便利）
 
 ```rust
-devmgr devlist / devmgr（shell） -> 设备表   // 原独立 devlist 已并入 devmgr
+devmgr devices / devmgr（shell） -> 设备表   // 不再使用 devlist 名称
 devmgr_status(&DeviceId) -> DeviceStatus // 单设备详情（通道、驱动、错误）
 devmgr_reset(&DeviceId)                  // 手动复位
 devmgr_bind(&DeviceId, &DriverName)      // 手动绑定（调试）

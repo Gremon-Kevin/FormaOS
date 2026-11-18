@@ -2,6 +2,9 @@
 
 > 设计定稿：2026-09-11。本文是用户态服务模型、设备驱动模型与 tty 子系统的
 > 唯一权威基线。改动服务管理、驱动架构、tty/pty 前先读本文。
+>
+> 前台管理 TUI/CLI（sysmgr、devmgr、service 入口）见
+> [`docs/design-proposals/0007-management-tui.md`](../design-proposals/0007-management-tui.md)。
 
 ## 1. 决策基线
 
