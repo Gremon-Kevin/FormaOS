@@ -7,6 +7,9 @@
 
 use std::io::Write;
 
+pub mod table;
+pub use table::{Align, ColWidth, Column, Row, Table, TableRender};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MouseEvent {
     /// 0 基单元格列/行。

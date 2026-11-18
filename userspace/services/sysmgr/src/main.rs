@@ -641,23 +641,6 @@ fn tui_top(left: &str, right: &str, cols: usize) -> String {
     format!("  {}{}{}", left, " ".repeat(pad), right)
 }
 
-fn tui_pad(text: &str, width: usize) -> String {
-    let mut out = libtui::truncate(text, width);
-    let used = libtui::width(&out);
-    if used < width {
-        out.push_str(&" ".repeat(width - used));
-    }
-    out
-}
-
-fn tui_columns(fields: &[(&str, usize)]) -> String {
-    let mut out = String::from("  ");
-    for (text, width) in fields {
-        out.push_str(&tui_pad(text, *width));
-    }
-    out
-}
-
 fn tui_rule(cols: usize) -> String {
     format!("  {}", "─".repeat(cols.saturating_sub(4)))
 }
@@ -768,8 +751,6 @@ fn build_list(
 ) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
     let visible = visible_views(views, filter);
     let mut lines = Vec::new();
-    let mut selectable = Vec::new();
-    let mut italic = Vec::new();
     lines.push(tui_top(
         "sysmgr 服务",
         if tui_is_root() { "root" } else { "只读" },
@@ -781,16 +762,16 @@ fn build_list(
     } else {
         format!("  查找: {filter}")
     });
-    let fixed = 14 + 10 + 9 + 6 + 8;
-    let path_w = cols.saturating_sub(2 + fixed).max(8);
-    lines.push(tui_columns(&[
-        ("名称", 14),
-        ("mode", 10),
-        ("state", 9),
-        ("pid", 6),
-        ("restart", 8),
-        ("path", path_w),
-    ]));
+
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::fixed("名称", 14),
+        libtui::Column::fixed("mode", 10),
+        libtui::Column::fixed("state", 9),
+        libtui::Column::right("pid", 6),
+        libtui::Column::fixed("restart", 8),
+        libtui::Column::flex("path", 1),
+    ])
+    .empty("（没有匹配的服务）");
     for view in &visible {
         let enabled = effective_enabled(view, pending);
         let pending_mark = if pending.contains_key(&view.name) { " *" } else { "" };
@@ -808,22 +789,25 @@ fn build_list(
         } else {
             "stopped"
         };
-        selectable.push(lines.len());
-        if !pending_mark.is_empty() {
-            italic.push(lines.len());
-        }
-        lines.push(tui_columns(&[
-            (&format!("{}{}", view.name, pending_mark), 14),
-            (mode, 10),
-            (state, 9),
-            (&view.pid.to_string(), 6),
-            (if view.restart { "yes" } else { "no" }, 8),
-            (&view.path, path_w),
-        ]));
+        let row = libtui::Row::new(vec![
+            format!("{}{}", view.name, pending_mark),
+            mode.to_string(),
+            state.to_string(),
+            view.pid.to_string(),
+            if view.restart { "yes" } else { "no" }.to_string(),
+            view.path.clone(),
+        ]);
+        table = table.row(if pending_mark.is_empty() {
+            row
+        } else {
+            row.italic()
+        });
     }
-    if visible.is_empty() {
-        lines.push("  （没有匹配的服务）".to_string());
-    }
+    let render = table.render(cols);
+    let offset = lines.len();
+    lines.extend(render.lines);
+    let selectable = render.selectable.iter().map(|i| i + offset).collect();
+    let italic = render.italic.iter().map(|i| i + offset).collect();
     lines.push(String::new());
     lines.push("  说明：修改在“保存”前不写入；开机顺序按本表顺序显示。".to_string());
     (
@@ -843,8 +827,6 @@ fn build_detail(
     let enabled = effective_enabled(view, pending);
     let mark = if pending.contains_key(&view.name) { " *" } else { "" };
     let mut lines = Vec::new();
-    let mut selectable = Vec::new();
-    let mut italic = Vec::new();
     lines.push(tui_top(
         &format!("sysmgr › 服务 › {}{}", view.name, mark),
         if tui_is_root() { "root" } else { "只读" },
@@ -852,40 +834,66 @@ fn build_detail(
     ));
     lines.push(tui_rule(cols));
     lines.push(String::new());
-    lines.push(format!("  {}{}", tui_pad("名称", 10), view.name));
-    lines.push(format!("  {}{}", tui_pad("路径", 10), view.path));
-    lines.push(format!("  {}root", tui_pad("owner", 10)));
-    lines.push(format!(
-        "  {}{} / {}",
-        tui_pad("运行身份", 10),
-        view.uid,
-        view.gid
-    ));
-    lines.push(format!(
-        "  {}{}{}",
-        tui_pad("enabled", 10),
-        if enabled { "yes" } else { "no" },
-        mark
-    ));
-    lines.push(format!(
-        "  {}{}",
-        tui_pad("依赖", 10),
-        if view.after.is_empty() { "-" } else { &view.after }
-    ));
-    lines.push(format!(
-        "  {}{}",
-        tui_pad("state", 10),
-        if !enabled {
-            "disabled"
-        } else if view.pid != 0 {
-            "running"
-        } else {
-            "stopped"
-        }
-    ));
-    lines.push(format!("  {}{}", tui_pad("pid", 10), view.pid));
+
+    let mut fields = libtui::Table::new(vec![
+        libtui::Column::fixed("项目", 12),
+        libtui::Column::flex("值", 3),
+        libtui::Column::flex("说明", 2),
+    ])
+    .header(false)
+    .rule(false);
+    fields = fields
+        .row(libtui::Row::plain(vec![
+            "名称".into(),
+            view.name.clone(),
+            String::new(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "路径".into(),
+            view.path.clone(),
+            String::new(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "owner".into(),
+            "root".into(),
+            "启停授权（owner/token 未启用）".into(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "运行身份".into(),
+            format!("{} / {}", view.uid, view.gid),
+            "uid / gid".into(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "enabled".into(),
+            format!("{}{}", if enabled { "yes" } else { "no" }, mark),
+            "保存后写 service.conf".into(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "依赖".into(),
+            if view.after.is_empty() { "-".into() } else { view.after.clone() },
+            "启动门控".into(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "state".into(),
+            if !enabled {
+                "disabled".into()
+            } else if view.pid != 0 {
+                "running".into()
+            } else {
+                "stopped".into()
+            },
+            "来自 /sys + pid".into(),
+        ]))
+        .row(libtui::Row::plain(vec![
+            "pid".into(),
+            view.pid.to_string(),
+            String::new(),
+        ]));
+    let field_render = fields.render(cols);
+    lines.extend(field_render.lines);
     lines.push(String::new());
     lines.push("  操作".to_string());
+
     let root = tui_is_root();
     let mut ops: Vec<(&str, String, bool)> = vec![
         (
@@ -905,18 +913,39 @@ fn build_detail(
         ops.push(("保存", "[执行]".to_string(), root));
         ops.push(("撤销", "[执行]".to_string(), root));
     }
+    let mut op_table = libtui::Table::new(vec![
+        libtui::Column::fixed("操作", 12),
+        libtui::Column::fixed("值", 18),
+        libtui::Column::flex("说明", 1),
+    ])
+    .header(false)
+    .rule(false);
     for (label, value, allowed) in ops {
-        selectable.push(lines.len());
-        if !pending.is_empty() && label == "保存" {
-            italic.push(lines.len());
-        }
-        lines.push(format!(
-            "  {}{}{}",
-            tui_pad(label, 12),
-            tui_pad(if allowed { value.as_str() } else { "[—]" }, 16),
-            if allowed { "" } else { "只读" }
-        ));
+        let note = if !allowed {
+            "只读"
+        } else if label == "保存" {
+            "写入 service.conf 并通知 sysmgr"
+        } else if label == "撤销" {
+            "丢弃暂存修改"
+        } else {
+            ""
+        };
+        let row = libtui::Row::new(vec![
+            label.to_string(),
+            if allowed { value } else { "[—]".to_string() },
+            note.to_string(),
+        ]);
+        op_table = op_table.row(if !pending.is_empty() && label == "保存" {
+            row.italic()
+        } else {
+            row
+        });
     }
+    let offset = lines.len();
+    let op_render = op_table.render(cols);
+    lines.extend(op_render.lines);
+    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
+    let italic = op_render.italic.iter().map(|i| i + offset).collect();
     (
         lines,
         selectable,
