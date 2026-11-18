@@ -949,8 +949,10 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "libc",
+ "libconfig",
  "libservice",
  "libsystem-sys",
+ "libtui",
 ]
 
 [[package]]

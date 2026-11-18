@@ -179,9 +179,9 @@ module.exports = {
       if (!/exit:1|err=1/.test(nonRoot)) {
         throw new Error('普通用户被允许 kmod-load\n' + nonRoot);
       }
-      const sysUi = await send(vm, 'sysmgr', /boot=/, 20000);
+      const sysUi = await send(vm, 'sysmgr services', /boot=/, 20000);
       if (!/boot=/.test(sysUi)) {
-        throw new Error('sysmgr 前台界面未显示服务表\n' + sysUi);
+        throw new Error('sysmgr 服务表未显示 boot 顺序\n' + sysUi);
       }
       await send(vm, 'service disable netstack', /enabled=false/, 30000);
       await sleep(1500);

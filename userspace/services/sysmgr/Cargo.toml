@@ -7,6 +7,8 @@ edition = "2021"
 libc = { path = "../../libs/libc" }
 libservice = { path = "../../libs/libservice" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
+libtui = { path = "../../libs/libtui" }
+libconfig = { path = "../../libs/libconfig" }
 abi = { path = "../../../shared/abi" }
 [[bin]]
 name = "sysmgr"
