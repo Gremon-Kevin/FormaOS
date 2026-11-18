@@ -140,7 +140,7 @@ module.exports = {
       if (!/exit:1/.test(direct)) {
         throw new Error('直接运行 console 未被环境守卫拒绝\n' + direct);
       }
-      const devUi = await send(vm, 'devmgr', /device/, 20000);
+      const devUi = await send(vm, 'devmgr devices', /device/, 20000);
       if (!/device/.test(devUi)) {
         throw new Error('devmgr 前台界面未显示设备表\n' + devUi);
       }

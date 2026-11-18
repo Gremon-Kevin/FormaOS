@@ -232,6 +232,7 @@ dependencies = [
  "abi",
  "libc",
  "libsystem-sys",
+ "libtui",
 ]
 
 [[package]]

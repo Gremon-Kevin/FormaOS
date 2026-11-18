@@ -14,6 +14,7 @@
 // 用户态驱动（M4 迁移）以 kernel=0 标记，由 SysMgr 拉启/重启、本服务心跳监测。
 use libc;
 use libsystem::util::{put_str, put_u64};
+use libtui::{Key, Tui};
 
 // ===== 系统调用（统一经 libsystem-sys / libc 封装，无裸 syscall） =====
 fn devmgr_devlist(buf: u64, max: u32) -> i64 {
@@ -885,6 +886,590 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
     }
 }
 
+// devmgr 前台管理 TUI（read-only Phase 3）：设备/驱动/kmod/命名空间。
+
+#[derive(Clone)]
+struct DevView {
+    name: String,
+    class: u32,
+    state: u32,
+    kernel: bool,
+    active: bool,
+    slot: u32,
+}
+
+#[derive(Clone)]
+struct KmodView {
+    name: String,
+    slot: u32,
+    state: String,
+    version: String,
+    path: String,
+    error: String,
+}
+
+#[derive(Clone)]
+struct NsView {
+    name: String,
+    kind: u32,
+    port: u32,
+}
+
+#[derive(Clone)]
+enum DevPage {
+    Devices,
+    Kmods,
+    Namespace,
+    Device(String),
+    Kmod(String),
+    Help,
+}
+
+fn dstr(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+fn dev_class_name(class: u32) -> &'static str {
+    match class {
+        0 => "console",
+        1 => "keyboard",
+        2 => "block",
+        3 => "display",
+        4 => "timer",
+        5 => "network",
+        6 => "audio",
+        7 => "terminal",
+        8 => "mouse",
+        _ => "unknown",
+    }
+}
+
+fn dev_state_name(state: u32) -> &'static str {
+    match state {
+        0 => "present",
+        1 => "bound",
+        2 => "ready",
+        3 => "faulted",
+        _ => "unknown",
+    }
+}
+
+fn load_devices_tui() -> Vec<DevView> {
+    let mut hdr = [0u8; 4];
+    let n = unsafe { libsystem::api::devlist(hdr.as_mut_ptr(), 0) };
+    if n < 0 {
+        return Vec::new();
+    }
+    let total = u32::from_le_bytes(hdr) as usize;
+    let max = total.min(32).max(1);
+    let mut buf = vec![0u8; 4 + max * 44];
+    let got = unsafe { libsystem::api::devlist(buf.as_mut_ptr(), max) };
+    if got < 0 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let count = count.min(max);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let rec = &buf[4 + i * 44..4 + (i + 1) * 44];
+        out.push(DevView {
+            name: dstr(&rec[..24]),
+            class: u32::from_le_bytes(rec[24..28].try_into().unwrap()),
+            state: u32::from_le_bytes(rec[28..32].try_into().unwrap()),
+            kernel: u32::from_le_bytes(rec[32..36].try_into().unwrap()) != 0,
+            active: u32::from_le_bytes(rec[36..40].try_into().unwrap()) != 0,
+            slot: u32::from_le_bytes(rec[40..44].try_into().unwrap()),
+        });
+    }
+    out
+}
+
+fn load_kmods_tui() -> Vec<KmodView> {
+    let need = unsafe { libsystem::api::kmod_status(core::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; need as usize];
+    let n = unsafe { libsystem::api::kmod_status(buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf[..(n as usize).min(buf.len())]);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut rec = KmodView {
+            name: String::new(),
+            slot: 0,
+            state: String::new(),
+            version: String::new(),
+            path: String::new(),
+            error: String::new(),
+        };
+        for field in line.split_whitespace() {
+            let Some((key, value)) = field.split_once('=') else { continue };
+            match key {
+                "name" => rec.name = value.to_string(),
+                "slot" => rec.slot = value.parse().unwrap_or(0),
+                "state" => rec.state = value.to_string(),
+                "version" => rec.version = value.to_string(),
+                "path" => rec.path = value.to_string(),
+                "error" => rec.error = value.to_string(),
+                _ => {}
+            }
+        }
+        if !rec.name.is_empty() {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+fn load_namespace_tui() -> Vec<NsView> {
+    let mut entries = [[0u8; 128]; 32];
+    let flat = unsafe {
+        core::mem::transmute::<&mut [[u8; 128]; 32], &mut [u8; 32 * 128]>(&mut entries)
+    };
+    let n = unsafe { libsystem::api::ns_list_ex(flat.as_mut_ptr(), 32 * 128) };
+    let count = (n as usize).min(32);
+    let mut out = Vec::new();
+    for entry in entries.iter().take(count) {
+        let name = dstr(&entry[abi::ipc::NS_LEX_NAME..abi::ipc::NS_LEX_NAME + 64]);
+        if !name.starts_with("dev/") {
+            continue;
+        }
+        out.push(NsView {
+            name,
+            kind: u32::from_le_bytes(entry[64..68].try_into().unwrap()),
+            port: u32::from_le_bytes(entry[68..72].try_into().unwrap()),
+        });
+    }
+    out
+}
+
+fn dt_top(left: &str, right: &str, cols: usize) -> String {
+    let used = libtui::width(left) + libtui::width(right);
+    format!("  {}{}{}", left, " ".repeat(cols.saturating_sub(used + 2).max(1)), right)
+}
+
+fn dt_rule(cols: usize) -> String {
+    format!("  {}", "─".repeat(cols.saturating_sub(4)))
+}
+
+fn dt_page_table(
+    devices: &[DevView],
+    filter: &str,
+    cols: usize,
+) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let needle = filter.to_lowercase();
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::fixed("名称", 16),
+        libtui::Column::fixed("class", 10),
+        libtui::Column::fixed("state", 9),
+        libtui::Column::fixed("kind", 8),
+        libtui::Column::right("slot", 6),
+    ])
+    .empty("（没有匹配的设备）");
+    for dev in devices {
+        if !needle.is_empty()
+            && !dev.name.to_lowercase().contains(&needle)
+            && !dev_class_name(dev.class).contains(&needle)
+        {
+            continue;
+        }
+        table = table.row(libtui::Row::new(vec![
+            dev.name.clone(),
+            dev_class_name(dev.class).into(),
+            dev_state_name(dev.state).into(),
+            (if dev.kernel { "kernel" } else { "user" }).into(),
+            dev.slot.to_string(),
+        ]));
+    }
+    let r = table.render(cols);
+    (r.lines, r.selectable, r.italic)
+}
+
+fn dt_kmod_table(
+    kmods: &[KmodView],
+    filter: &str,
+    cols: usize,
+) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let needle = filter.to_lowercase();
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::fixed("名称", 14),
+        libtui::Column::right("slot", 6),
+        libtui::Column::fixed("state", 9),
+        libtui::Column::fixed("version", 10),
+        libtui::Column::flex("path", 1),
+    ])
+    .empty("（没有 kmod 状态）");
+    for kmod in kmods {
+        if !needle.is_empty() && !kmod.name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        table = table.row(libtui::Row::new(vec![
+            kmod.name.clone(),
+            kmod.slot.to_string(),
+            kmod.state.clone(),
+            kmod.version.clone(),
+            kmod.path.clone(),
+        ]));
+    }
+    let r = table.render(cols);
+    (r.lines, r.selectable, r.italic)
+}
+
+fn dt_ns_table(ns: &[NsView], cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::flex("name", 2),
+        libtui::Column::fixed("kind", 8),
+        libtui::Column::right("port", 8),
+    ])
+    .empty("（没有 dev/ 命名空间条目）");
+    for entry in ns {
+        table = table.row(libtui::Row::new(vec![
+            entry.name.clone(),
+            entry.kind.to_string(),
+            entry.port.to_string(),
+        ]));
+    }
+    let r = table.render(cols);
+    (r.lines, r.selectable, r.italic)
+}
+
+fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let mut lines = vec![
+        dt_top(&format!("devmgr › 设备 › {}", dev.name), "只读", cols),
+        dt_rule(cols),
+        String::new(),
+    ];
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::fixed("项目", 12),
+        libtui::Column::flex("值", 3),
+        libtui::Column::flex("说明", 2),
+    ])
+    .header(false)
+    .rule(false);
+    table = table
+        .row(libtui::Row::plain(vec!["名称".into(), dev.name.clone(), String::new()]))
+        .row(libtui::Row::plain(vec!["class".into(), dev_class_name(dev.class).into(), "设备类别".into()]))
+        .row(libtui::Row::plain(vec!["state".into(), dev_state_name(dev.state).into(), "驱动/绑定状态".into()]))
+        .row(libtui::Row::plain(vec![
+            "kind".into(),
+            (if dev.kernel { "kernel" } else { "user" }).into(),
+            "驱动类型".into(),
+        ]))
+        .row(libtui::Row::plain(vec!["slot".into(), dev.slot.to_string(), "设备表槽位".into()]))
+        .row(libtui::Row::plain(vec![
+            "active".into(),
+            (if dev.active { "yes" } else { "no" }).into(),
+            String::new(),
+        ]));
+    let r = table.render(cols);
+    lines.extend(r.lines);
+    lines.push(String::new());
+    lines.push("  操作：bind/unbind/reset 后端尚未接入（Phase 4）".into());
+    (lines, Vec::new(), Vec::new())
+}
+
+fn dt_kmod_detail(kmod: &KmodView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let mut lines = vec![
+        dt_top(&format!("devmgr › 驱动 › {}", kmod.name), "只读", cols),
+        dt_rule(cols),
+        String::new(),
+    ];
+    let mut table = libtui::Table::new(vec![
+        libtui::Column::fixed("项目", 12),
+        libtui::Column::flex("值", 3),
+        libtui::Column::flex("说明", 2),
+    ])
+    .header(false)
+    .rule(false);
+    table = table
+        .row(libtui::Row::plain(vec!["名称".into(), kmod.name.clone(), String::new()]))
+        .row(libtui::Row::plain(vec!["slot".into(), kmod.slot.to_string(), "kmod 槽位".into()]))
+        .row(libtui::Row::plain(vec!["state".into(), kmod.state.clone(), "装载状态".into()]))
+        .row(libtui::Row::plain(vec!["version".into(), kmod.version.clone(), String::new()]))
+        .row(libtui::Row::plain(vec!["path".into(), kmod.path.clone(), String::new()]))
+        .row(libtui::Row::plain(vec![
+            "error".into(),
+            if kmod.error.is_empty() { "-".into() } else { kmod.error.clone() },
+            String::new(),
+        ]));
+    let r = table.render(cols);
+    lines.extend(r.lines);
+    lines.push(String::new());
+    lines.push("  操作".to_string());
+    let root = unsafe { libc::geteuid() == 0 };
+    let mut ops = libtui::Table::new(vec![
+        libtui::Column::fixed("操作", 12),
+        libtui::Column::fixed("值", 18),
+        libtui::Column::flex("说明", 1),
+    ])
+    .header(false)
+    .rule(false);
+    ops = ops
+        .row(libtui::Row::new(vec!["装载".into(), if root { "[执行]" } else { "[—]" }.into(), "kmod-load".into()]))
+        .row(libtui::Row::new(vec!["卸载".into(), if root { "[执行]" } else { "[—]" }.into(), "kmod-unload".into()]));
+    let offset = lines.len();
+    let op_render = ops.render(cols);
+    lines.extend(op_render.lines);
+    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
+    (lines, selectable, op_render.italic)
+}
+
+fn apply_kmod_op(name: &str, op: usize, message: &mut String) {
+    if unsafe { libc::geteuid() } != 0 {
+        *message = "只读：该操作需要 root".to_string();
+        return;
+    }
+    let mut raw = [0u8; 32];
+    let n = name.len().min(31);
+    raw[..n].copy_from_slice(&name.as_bytes()[..n]);
+    let rc = unsafe {
+        if op == 0 {
+            libsystem::api::kmod_load(raw.as_ptr() as *const libc::c_char)
+        } else {
+            libsystem::api::kmod_unload(raw.as_ptr() as *const libc::c_char)
+        }
+    };
+    if rc < 0 {
+        *message = format!("{} failed err={}", if op == 0 { "kmod-load" } else { "kmod-unload" }, -rc);
+    } else {
+        *message = format!("{} ok", if op == 0 { "kmod-load" } else { "kmod-unload" });
+    }
+}
+
+fn dt_help(cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+    let lines = vec![
+        dt_top("devmgr › 帮助", "只读", cols),
+        dt_rule(cols),
+        String::new(),
+        "  Tab        切换 设备 / 驱动 / /dev 命名空间".into(),
+        "  ↑/↓        移动".into(),
+        "  Enter      进入详情".into(),
+        "  /          查找设备".into(),
+        "  Esc        返回上一级；主页面不退出".into(),
+        "  Ctrl-C     退出程序".to_string(),
+        String::new(),
+        "  Phase 3 为只读；bind/unbind/reset 在 Phase 4 接入后端。".into(),
+    ];
+    (lines, Vec::new(), Vec::new())
+}
+
+fn dev_tui(mut tui: Tui) -> i32 {
+    let mut page = DevPage::Devices;
+    let mut selected = 0usize;
+    let mut filter = String::new();
+    let mut focus = false;
+    let mut message: Option<String> = None;
+    loop {
+        let devices = load_devices_tui();
+        let kmods = load_kmods_tui();
+        let ns = load_namespace_tui();
+        let (lines, selectable, italic, menu, status_default) = match &page {
+            DevPage::Devices => {
+                let mut lines = vec![
+                    dt_top("devmgr 设备", "root / 只读", tui.cols()),
+                    dt_rule(tui.cols()),
+                    if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
+                ];
+                let (body, sel, it) = dt_page_table(&devices, &filter, tui.cols());
+                let offset = lines.len();
+                lines.extend(body);
+                let sel = sel.iter().map(|i| i + offset).collect();
+                let it = it.iter().map(|i| i + offset).collect();
+                lines.push(String::new());
+                lines.push("  Tab 切换视图  Enter 详情  / 查找  ? 帮助  Ctrl-C 退出".to_string());
+                (lines, sel, it, "  ↑/↓ 移动  Enter 详情  Tab 切换  / 查找  ? 帮助  Ctrl-C 退出".to_string(), String::new())
+            }
+            DevPage::Kmods => {
+                let mut lines = vec![
+                    dt_top("devmgr › 驱动 / kmod", "root / 只读", tui.cols()),
+                    dt_rule(tui.cols()),
+                    if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
+                ];
+                let (body, sel, it) = dt_kmod_table(&kmods, &filter, tui.cols());
+                let offset = lines.len();
+                lines.extend(body);
+                let sel = sel.iter().map(|i| i + offset).collect();
+                let it = it.iter().map(|i| i + offset).collect();
+                lines.push(String::new());
+                lines.push("  Tab 切换视图  Enter 详情  / 查找  ? 帮助  Ctrl-C 退出".to_string());
+                (lines, sel, it, "  ↑/↓ 移动  Enter 详情  Tab 切换  / 查找  ? 帮助  Ctrl-C 退出".to_string(), String::new())
+            }
+            DevPage::Namespace => {
+                let mut lines = vec![
+                    dt_top("devmgr › /dev 命名空间", "只读", tui.cols()),
+                    dt_rule(tui.cols()),
+                    String::new(),
+                ];
+                let (body, _, _) = dt_ns_table(&ns, tui.cols());
+                lines.extend(body);
+                lines.push(String::new());
+                lines.push("  Tab 切换视图  Esc 返回  Ctrl-C 退出".to_string());
+                (lines, Vec::new(), Vec::new(), "  ↑/↓ 滚动  Tab 切换  Esc 返回  Ctrl-C 退出".to_string(), String::new())
+            }
+            DevPage::Device(name) => match devices.iter().find(|d| &d.name == name) {
+                Some(dev) => {
+                    let (lines, sel, it) = dt_device_detail(dev, tui.cols());
+                    (lines, sel, it, "  Esc 返回  Ctrl-C 退出".to_string(), String::new())
+                }
+                None => {
+                    page = DevPage::Devices;
+                    continue;
+                }
+            },
+            DevPage::Kmod(name) => match kmods.iter().find(|k| &k.name == name) {
+                Some(kmod) => {
+                    let (lines, sel, it) = dt_kmod_detail(kmod, tui.cols());
+                    (
+                        lines,
+                        sel,
+                        it,
+                        "  ↑/↓ 选择  Space/Enter 进入  Enter 执行  Esc 返回  Ctrl-C 退出".to_string(),
+                        String::new(),
+                    )
+                }
+                None => {
+                    page = DevPage::Kmods;
+                    continue;
+                }
+            },
+            DevPage::Help => {
+                let (lines, _, _) = dt_help(tui.cols());
+                (lines, Vec::new(), Vec::new(), "  Esc 返回  Ctrl-C 退出".to_string(), String::new())
+            }
+        };
+        if selected >= selectable.len() {
+            selected = selectable.len().saturating_sub(1);
+        }
+        let status = message.take().unwrap_or_else(|| {
+            if !filter.is_empty() { format!("查找: {filter}") } else { status_default }
+        });
+        let highlight = selectable.get(selected).copied();
+        tui.frame(&lines, highlight, &italic, &menu, &status);
+        let key = tui.read_key();
+        match key {
+            Key::CtrlC => {
+                tui.leave();
+                return 0;
+            }
+            Key::Char('q') => {}
+            Key::Up | Key::Char('k') => {
+                if selected > 0 { selected -= 1; }
+                focus = false;
+            }
+            Key::Down | Key::Char('j') => {
+                if selected + 1 < selectable.len() { selected += 1; }
+                focus = false;
+            }
+            Key::Home => selected = 0,
+            Key::End => selected = selectable.len().saturating_sub(1),
+            Key::Esc => {
+                if focus {
+                    focus = false;
+                } else if !matches!(page, DevPage::Devices | DevPage::Kmods) {
+                    page = DevPage::Devices;
+                    selected = 0;
+                }
+            }
+            Key::Ctrl(b'i') => {
+                page = match page {
+                    DevPage::Devices => DevPage::Kmods,
+                    DevPage::Kmods => DevPage::Namespace,
+                    DevPage::Namespace => DevPage::Devices,
+                    _ => DevPage::Devices,
+                };
+                selected = 0;
+                filter.clear();
+            }
+            Key::Char('/') => {
+                if let Some(text) = tui.prompt("查找", &filter) {
+                    filter = text;
+                    selected = 0;
+                }
+            }
+            Key::Char('?') => {
+                page = DevPage::Help;
+                selected = 0;
+            }
+            Key::Enter | Key::Char(' ') => match &page {
+                DevPage::Devices => {
+                    if selected < selectable.len() {
+                        let visible: Vec<&DevView> = devices.iter().filter(|d| {
+                            filter.is_empty()
+                                || d.name.to_lowercase().contains(&filter.to_lowercase())
+                                || dev_class_name(d.class).contains(&filter.to_lowercase())
+                        }).collect();
+                        if let Some(dev) = visible.get(selected) {
+                            page = DevPage::Device(dev.name.clone());
+                            selected = 0;
+                        }
+                    }
+                }
+                DevPage::Kmods => {
+                    if selected < selectable.len() {
+                        let visible: Vec<&KmodView> = kmods.iter().filter(|k| {
+                            filter.is_empty() || k.name.to_lowercase().contains(&filter.to_lowercase())
+                        }).collect();
+                        if let Some(kmod) = visible.get(selected) {
+                            page = DevPage::Kmod(kmod.name.clone());
+                            selected = 0;
+                        }
+                    }
+                }
+                DevPage::Kmod(name) => {
+                    if !focus {
+                        focus = true;
+                    } else {
+                        let mut msg = String::new();
+                        apply_kmod_op(name, selected.min(1), &mut msg);
+                        message = Some(msg);
+                        focus = false;
+                    }
+                }
+                _ => {}
+            },
+            Key::Mouse(event) if event.wheel != 0 => {
+                if event.wheel < 0 {
+                    if selected + 1 < selectable.len() { selected += 1; }
+                } else if selected > 0 {
+                    selected -= 1;
+                }
+            }
+            Key::Mouse(event) if !event.release => {
+                if let Some(position) = selectable.iter().position(|line| *line == event.y) {
+                    if position == selected {
+                        if let DevPage::Devices = page {
+                            let visible: Vec<&DevView> = devices.iter().filter(|d| {
+                                filter.is_empty()
+                                    || d.name.to_lowercase().contains(&filter.to_lowercase())
+                                    || dev_class_name(d.class).contains(&filter.to_lowercase())
+                            }).collect();
+                            if let Some(dev) = visible.get(position) {
+                                page = DevPage::Device(dev.name.clone());
+                                selected = 0;
+                            }
+                        } else if let DevPage::Kmods = page {
+                            let visible: Vec<&KmodView> = kmods.iter().filter(|k| {
+                                filter.is_empty() || k.name.to_lowercase().contains(&filter.to_lowercase())
+                            }).collect();
+                            if let Some(kmod) = visible.get(position) {
+                                page = DevPage::Kmod(kmod.name.clone());
+                                selected = 0;
+                            }
+                        }
+                    } else {
+                        selected = position;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn main() {
     // multicall（Phase Q）：带子命令 = 原生 CLI，直达 svc:dev 记录协议。
     // 无参数 = 守护模式（boot 由 sysmgr 拉起）。
@@ -895,8 +1480,11 @@ fn main() {
         return;
     }
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("devmgr") {
-        // 与 sysmgr 一样是“守护进程 + 管理界面”一体：shell 直接运行
-        // 只展示设备视图，不常驻。
+        // 与 sysmgr 一样是“守护进程 + 管理界面”一体：shell 直接运行进入 TUI。
+        if let Some(tui) = Tui::enter() {
+            let _ = dev_tui(tui);
+            return;
+        }
         cli_main("devices", None);
         cli_out(b"devmgr: daemon mode is managed by `service enable devmgr`\n");
         return;
