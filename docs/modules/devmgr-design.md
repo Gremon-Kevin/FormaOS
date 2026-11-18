@@ -9,11 +9,11 @@
 > [`docs/design-proposals/0007-management-tui.md`](../design-proposals/0007-management-tui.md)。
 > 不再提供 `devlist` 命令；设备表入口是 `devmgr` 或 `devmgr devices`。
 >
-> 驱动包生命周期（安装/移除/升级/验签、版本选择/回滚）归 fpm；devmgr 只负责
-> 运行态 start/stop/restart 与设备侧 bind/unbind/reset。内核 kmod 的清单由
-> `image_config.json` 生成：ahci/virtio_blk/nvme 只能从 ESP 引导，其他模块
-> 可从 `/State/drivers/kernel/<name>/current` 选版本并在挂载后装载；
-> `start/stop` 返回 `reboot required`，不假装运行期生效。
+> 驱动包是普通 fpm 系统包（内容为 kmod），安装/升级/验签/回滚复用系统包与
+> 系统 A/B 更新，落在 `/System/drivers/kernel/`；devmgr 只负责运行态
+> start/stop/restart 与设备侧 bind/unbind/reset。内核 kmod 的清单由
+> `image_config.json` 生成：ahci/virtio_blk/nvme 从 ESP 引导，其他模块在挂载后
+> 从 `/System` 装载；`start/stop` 返回 `reboot required`，不假装运行期生效。
 
 ## 0. 设计目标映射
 

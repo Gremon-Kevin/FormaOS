@@ -239,34 +239,23 @@ bundle `AUTOSTART` 语义。`fpm enable/disable` 仍只控制 bundle 是否可�
 
 ---
 
-## 驱动包生命周期（fpm driver）
+## kmod 驱动包
 
-驱动的**包**生命周期归 fpm；运行态 start/stop/restart 与设备绑定归 devmgr。
-fpm 只写版本目录和指针，不启停驱动、不碰内核 slot。
-
-```text
-/State/drivers/kernel/<name>/current        # 文本：下次启动使用的版本
-/State/drivers/kernel/<name>/previous       # 文本：rollback 目标
-/State/drivers/kernel/<name>/<version>/<name>.kmod
-/State/drivers/kernel/<name>/<version>/meta # version=...\nsha256=...
-```
+kmod 驱动没有单独的包类型或 CLI：它是**普通 fpm 系统包**，包内容落在
+`/System/drivers/kernel/`。安装/升级/移除/验签/回滚全部复用系统包与系统
+A/B 更新，不再有 `fpm driver ...` 子命令。
 
 ```text
-fpm driver install <file.kmod|*_kmod> <version>
-fpm driver list [name]
-fpm driver remove <name> [version]
-fpm driver activate <name> <version>
-fpm driver deactivate <name>
-fpm driver rollback <name>
-fpm driver verify <name> [version]
+/System/drivers/kernel/<name>.kmod
+/System/drivers/kernel/kmods.manifest  # name slot boot phase version sha256
 ```
 
 规则：
 
-- `install` 只接受 ELF64 / x86-64 / ET_EXEC；写 `meta` 的 sha256 后设 current。
-- `activate` 把旧 current 写入 `previous`；`rollback` 交换两者。
-- `remove` 不允许删除 current 版本，除非 `--force`；删除整个驱动要求无 current。
-- 内核在装载 `/State` 版本前校验 `meta.sha256`；不匹配拒绝装载并记录
-  `devmgr kmods` 的 `state=failed error=hash mismatch`。
-- 引导关键 kmod（ahci/virtio_blk/nvme）只能从 ESP 装载，版本随系统镜像；
-  `/State` 版本覆盖只对挂载后装载的模块（xhci/virtio_net/virtio_gpu）生效。
+- `kmods.manifest` 与 kmod 文件必须由同一个系统包/系统更新一起替换，内核才能
+  通过 sha256 校验；旧清单配新文件会被拒绝装载。
+- 引导关键 kmod（ahci/virtio_blk/nvme）只能从 ESP 装载，随系统镜像更新；
+  挂载后装载的模块（xhci/virtio_net/virtio_gpu）从 `/System` 读取。
+- devmgr 只读展示 `devmgr kmods` 的版本/装载状态/错误；运行态 start/stop 在
+  内核支持运行时 load/unload 前返回 `reboot required`。
+- 驱动包签名沿用 fpm 系统包信任链，devmgr 不重复实现验签。

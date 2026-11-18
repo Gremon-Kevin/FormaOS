@@ -5,8 +5,8 @@
 //!     经 BootInfo v4 交接，本模块在挂盘 worker 里装载；
 //!   - 其余模块（xhci/virtio_gpu/virtio_net）在根文件系统挂载后由
 //!     [`load_manifest_modules`] 按 `/System/drivers/kernel/kmods.manifest`
-//!     装载；若 `/State/drivers/kernel/<name>/current` 指定了版本，则优先
-//!     使用该版本目录（引导关键模块仍只能从 ESP 进入）。
+//!     装载；kmod 驱动包是普通 fpm 系统包内容，统一位于
+//!     `/System/drivers/kernel/`，版本随系统镜像/系统更新走。
 //!
 //! 本模块职责：
 //!   1. 构造 [`KmodApi`]（内核 → kmod 服务函数表，全部 sysv64 桥接）；
@@ -22,7 +22,7 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use abi::kmod::*;
 
@@ -1048,27 +1048,12 @@ pub fn annotate_boot_modules() {
     }
 }
 
-fn valid_version(version: &str) -> bool {
-    !version.is_empty()
-        && version.len() < 24
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
-}
-
-fn trim_ascii(raw: &[u8]) -> &str {
-    core::str::from_utf8(raw).unwrap_or("").trim()
-}
-
-fn read_meta_hash(name: &str, version: &str) -> Option<[u8; 32]> {
-    let path = alloc::format!("/State/drivers/kernel/{}/{}/meta", name, version);
-    let raw = read_file(&path, 4096)?;
-    for line in trim_ascii(&raw).lines() {
-        if let Some(value) = line.trim().strip_prefix("sha256=") {
-            return parse_hash(value.trim());
-        }
-    }
-    None
+/// 解析盘上模块：kmod 驱动包是普通 fpm 系统包的内容，统一位于
+/// `/System/drivers/kernel/<name>.kmod`，版本随系统镜像/系统更新走。
+fn resolve_disk_module(entry: &ManifestEntry) -> Option<(String, Vec<u8>, Option<[u8; 32]>)> {
+    let path = alloc::format!("/System/drivers/kernel/{}.kmod", entry.name());
+    let image = read_file(&path, 4 * 1024 * 1024)?;
+    Some((path, image, entry.hash_valid.then_some(entry.hash)))
 }
 
 fn sha256(image: &[u8]) -> [u8; 32] {
@@ -1078,41 +1063,6 @@ fn sha256(image: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// 解析盘上模块的实际文件：优先 `/State/drivers/kernel/<name>/current`
-/// 指向的版本目录，缺失时回退 `/System/drivers/kernel/<name>.kmod`。
-/// 返回 (路径, 镜像, 期望 hash, 实际版本)。
-fn resolve_disk_module(
-    entry: &ManifestEntry,
-) -> Option<(String, Vec<u8>, Option<[u8; 32]>, String)> {
-    let name = entry.name();
-    let current = alloc::format!("/State/drivers/kernel/{}/current", name);
-    if let Some(raw) = read_file(&current, 512) {
-        let version = trim_ascii(&raw);
-        if valid_version(version) {
-            let path = alloc::format!(
-                "/State/drivers/kernel/{}/{}/{}.kmod",
-                name, version, name
-            );
-            if let Some(image) = read_file(&path, 4 * 1024 * 1024) {
-                return Some((
-                    path,
-                    image,
-                    read_meta_hash(name, version),
-                    version.to_string(),
-                ));
-            }
-        }
-    }
-    let path = alloc::format!("/System/drivers/kernel/{}.kmod", name);
-    let image = read_file(&path, 4 * 1024 * 1024)?;
-    Some((
-        path,
-        image,
-        entry.hash_valid.then_some(entry.hash),
-        entry.version().to_string(),
-    ))
-}
-
 /// 按 /System 清单装载某一阶段的盘上模块（phase 1: xhci/virtio_net，
 /// phase 2: virtio_gpu）。失败只记录状态，不阻塞启动。
 pub fn load_manifest_modules(phase: u8) {
@@ -1120,7 +1070,7 @@ pub fn load_manifest_modules(phase: u8) {
         if entry.boot || entry.phase != phase {
             continue;
         }
-        let Some((path, image, expected, version)) = resolve_disk_module(&entry) else {
+        let Some((path, image, expected)) = resolve_disk_module(&entry) else {
             status_record(
                 entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
                 entry.version(), None, &alloc::format!(
@@ -1138,7 +1088,7 @@ pub fn load_manifest_modules(phase: u8) {
                 );
                 status_record(
                     entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
-                    &version, Some(&expected), &path, "hash mismatch",
+                    entry.version(), Some(&expected), &path, "hash mismatch",
                 );
                 continue;
             }
@@ -1146,7 +1096,7 @@ pub fn load_manifest_modules(phase: u8) {
         match load_elf(entry.slot as u32, &image) {
             Ok(_) => status_record(
                 entry.name(), entry.slot as u32, KMOD_STATE_LOADED,
-                &version, expected.as_ref(), &path, "",
+                entry.version(), expected.as_ref(), &path, "",
             ),
             Err(e) => {
                 crate::dmesg::log(
@@ -1155,7 +1105,7 @@ pub fn load_manifest_modules(phase: u8) {
                 );
                 status_record(
                     entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
-                    &version, expected.as_ref(), &path, e,
+                    entry.version(), expected.as_ref(), &path, e,
                 );
             }
         }
