@@ -19,6 +19,7 @@ members = [
     "libs/libdevmgr",
     "libs/libioq",
     "libs/libconfig",
+    "libs/libtui",
     "libs/libconsole",
     "libs/dynlinker",
     "libs/dynlib",

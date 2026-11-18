@@ -7,7 +7,6 @@
 // 不依赖 init/sysmgr，不改变系统启动行为。
 
 mod i18n;
-mod tui;
 
 /// 人读输出：英文模式下翻译中文片段；JSON（以 `{`/`[` 开头）保持原样。
 macro_rules! say {
@@ -28,7 +27,7 @@ use libconfig::{
     SYSTEM_ENV, user_env_path,
 };
 use std::collections::BTreeMap;
-use tui::{Key, Tui};
+use libtui::{char_width, truncate, width, Key, Tui};
 
 const VERSION: &str = "0.1.0";
 const SCHEMA: u32 = 1;
@@ -1203,7 +1202,48 @@ fn tui_main(ui: &Ui) -> i32 {
         tui.frame(&lines, highlight, &screen.italic, &menu, &status);
         let kind_is_main = matches!(stack.last(), Some(Page::Main));
         let kind_is_detail = matches!(stack.last(), Some(Page::Detail { .. }));
-        match tui.read_key() {
+        let key = match tui.read_key() {
+            Key::Mouse(event) => {
+                if event.release || event.wheel != 0 {
+                    continue;
+                }
+                if event.y + 1 == tui.rows() {
+                    let specs: &[(&str, Key)] = &[
+                        ("e 编辑", Key::Char('e')),
+                        ("s 保存", Key::Char('s')),
+                        ("u 撤销", Key::Char('u')),
+                        ("Enter 详情", Key::Enter),
+                        ("Enter 进入", Key::Enter),
+                        ("Esc/←/0 返回", Key::Esc),
+                        ("Esc 返回", Key::Esc),
+                        ("q/^C 退出", Key::Char('q')),
+                        ("q 退出", Key::Char('q')),
+                    ];
+                    let labels: Vec<(String, Key)> = specs
+                        .iter()
+                        .map(|(label, action)| (i18n::tr(label).into_owned(), *action))
+                        .collect();
+                    let refs: Vec<(&str, Key)> =
+                        labels.iter().map(|(label, action)| (label.as_str(), *action)).collect();
+                    let buttons = libtui::buttons(&menu, &refs);
+                    match libtui::hit(&buttons, event.x) {
+                        Some(action) => action,
+                        None => continue,
+                    }
+                } else if let Some(position) = screen
+                    .selectable
+                    .iter()
+                    .position(|line| *line == event.y)
+                {
+                    selected = position;
+                    Key::Enter
+                } else {
+                    continue;
+                }
+            }
+            key => key,
+        };
+        match key {
             Key::CtrlC | Key::Char('q') => {
                 if pending.is_empty()
                     || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
@@ -1385,7 +1425,14 @@ fn tui_main(ui: &Ui) -> i32 {
                     }
                 }
             }
-            Key::Other => {}
+            Key::Other
+            | Key::Home
+            | Key::End
+            | Key::Delete
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Ctrl(_)
+            | Key::Mouse(_) => {}
         }
     }
     tui.leave();
@@ -2031,35 +2078,6 @@ fn pad(text: &str, target: usize) -> String {
     out
 }
 
-/// ANSI 感知的截断：转义序列原样保留、不占宽度。
-pub(crate) fn truncate(text: &str, target: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            out.push(ch);
-            if chars.peek() == Some(&'[') {
-                out.push(chars.next().unwrap());
-                while let Some(next) = chars.next() {
-                    out.push(next);
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        let w = char_width(ch);
-        if used + w > target {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out
-}
-
 fn take_width(text: &str, target: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
@@ -2074,30 +2092,4 @@ fn take_width(text: &str, target: usize) -> String {
     out
 }
 
-fn width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
-}
 
-fn char_width(ch: char) -> usize {
-    let c = ch as u32;
-    if c == 0 {
-        return 0;
-    }
-    if (0x0300..=0x036f).contains(&c) {
-        return 0;
-    }
-    if (0x1100..=0x115f).contains(&c)
-        || (0x2e80..=0xa4cf).contains(&c)
-        || (0xac00..=0xd7a3).contains(&c)
-        || (0xf900..=0xfaff).contains(&c)
-        || (0xfe30..=0xfe4f).contains(&c)
-        || (0xff00..=0xff60).contains(&c)
-        || (0xffe0..=0xffe6).contains(&c)
-        || (0x1f300..=0x1f64f).contains(&c)
-        || (0x1f900..=0x1f9ff).contains(&c)
-    {
-        2
-    } else {
-        1
-    }
-}

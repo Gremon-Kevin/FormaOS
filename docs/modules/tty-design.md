@@ -367,3 +367,16 @@ ESC ] 50 ; scale=N BEL
 尺寸计算（不再固定 legacy 文本面的 80×24），保证全屏 TUI 能铺满窗口；
 UCR 接管后按该网格排版。字号不属于内核职责：内核仍只负责原始字节通道
 与帧缓冲，网格/字形全部在用户态 console 内完成。
+
+## 14. 全屏 TUI 鼠标
+
+鼠标上报属于 TUI 基础设施，不在每个程序里重复实现：
+
+- 共用 `userspace/libs/libtui`：进入 alternate screen 时发送
+  `?1002h` + `?1006h`，退出时发送 `?1002l` + `?1006l`。
+- console 在鼠标上报模式下把点击/拖动编码为 SGR
+  `ESC [ < b ; x ; y M|m` 写回 pty 输入侧；`libtui` 统一解析为
+  `Key::Mouse`（0 基单元格坐标）。
+- `libtui::buttons`/`hit` 给底栏按钮提供命中区域；列表行点击由各
+  TUI 映射为 Enter/选择。
+- 未开启上报时，鼠标仍归 console 的选区/复制使用。

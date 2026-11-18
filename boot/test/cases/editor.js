@@ -5,6 +5,9 @@ const fs = require('fs');
 const path = require('path');
 const { Vm, vgaHas, noCrash, waitVgaChange, waitScreenOrSerial, sleep } = require('../testlib');
 
+const absX = (px) => Math.max(0, Math.min(32767, Math.round(px * 32767 / 1920)));
+const absY = (py) => Math.max(0, Math.min(32767, Math.round(py * 32767 / 1080)));
+
 /// 抓一张 PPM 截图（QEMU screendump；P6 原始 RGB）。
 async function shot(vm, name) {
   const file = path.join(__dirname, '..', name);
@@ -73,8 +76,13 @@ module.exports = {
     if (navy < 1000) {
       throw new Error('编辑器状态行未按 48;2;32;40;64 渲染（rgb(32,40,64) 像素仅 ' + navy + '）');
     }
+    // 鼠标点击底栏 [Save Ctrl-S] 按钮（第 24 行，0 基 23；cell 18x34, margin 16）。
     let before = (await vm.vga()).text;
-    await vm.key('ctrl+s');
+    await vm.mouseMove(absX(16 + 2 * 18 + 9), absY(16 + 23 * 34 + 17));
+    await sleep(150);
+    await vm.mouseButton(true);
+    await sleep(100);
+    await vm.mouseButton(false);
     await waitVgaChange(vm, before);
     before = (await vm.vga()).text;
     await vm.key('ctrl+q');

@@ -11,6 +11,9 @@
 
 use std::vec::Vec;
 use libc;
+use libtui::{Key, Tui};
+
+const BUTTON_BAR: &str = "[Save Ctrl-S]  [Quit Ctrl-Q]  [Del-line Ctrl-K]";
 
 // -----------------------------------------------------------------------
 // VT100 / ANSI 终端控制序列
@@ -27,33 +30,6 @@ fn tty_dim()          { tty_write(b"\x1b[2m"); }
 fn tty_reset_attr()   { tty_write(b"\x1b[0m"); }
 fn tty_fg_green()     { tty_write(b"\x1b[32m"); }
 fn tty_fg_red()       { tty_write(b"\x1b[31m"); }
-
-// 进入/退出备用屏幕（保存/恢复 shell 主屏幕，退出后不残留编辑器画面）。
-fn tty_enter_alt()    { tty_write(b"\x1b[?1049h"); }
-fn tty_exit_alt()     { tty_write(b"\x1b[?1049l"); }
-
-// 全屏编辑器必须自己接管行规程：默认的 ICANON 会把按键攒到回车才交付，
-// Ctrl-S/Ctrl-Q/方向键全都到不了这里（现象：输入没反应、Ctrl-Q 退不出）。
-// 进入 raw 模式（cfmakeraw：关 ICANON/ECHO/ISIG，VMIN=1/VTIME=0），退出时
-// 原样还原，避免把 shell 的终端留在 raw 状态。
-fn tty_raw_mode() -> Option<libc::termios> {
-    let mut saved: libc::termios = unsafe { core::mem::zeroed() };
-    if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
-        return None;
-    }
-    let mut raw = saved;
-    unsafe { libc::cfmakeraw(&mut raw) };
-    if unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) } != 0 {
-        return None;
-    }
-    Some(saved)
-}
-
-fn tty_restore_mode(saved: &Option<libc::termios>) {
-    if let Some(t) = saved {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
-    }
-}
 
 // OSC 2：设置窗口标题为文件名。
 fn tty_set_title(name: &[u8]) {
@@ -198,7 +174,7 @@ impl Editor {
         if !line.is_empty() || self.lines.is_empty() {
             self.lines.push(line);
         }
-        self.set_msg(b"Ctrl-S save  Ctrl-Q quit  Ctrl-K del-line");
+        self.set_msg(b"");
     }
 
     fn save(&mut self) {
@@ -383,10 +359,15 @@ impl Editor {
         tty_write(&rbuf[..rn]);
         tty_reset_attr();
 
-        // 消息栏（第 EDIT_ROWS+2 行）：按类型着色
+        // 底栏（第 EDIT_ROWS+2 行）：固定按钮 + 消息。按钮位置与
+        // libtui::buttons(BUTTON_BAR, ...) 的命中区域一致。
         tty_move(EDIT_ROWS + 2, 1);
         tty_clear_line();
+        tty_bold();
+        tty_write(BUTTON_BAR.as_bytes());
+        tty_reset_attr();
         if self.msg_len > 0 {
+            tty_write(b"  ");
             if self.msg_kind == 1 { tty_fg_green(); }
             else if self.msg_kind == 2 { tty_fg_red(); }
             tty_write(&self.msg[..self.msg_len]);
@@ -401,49 +382,7 @@ impl Editor {
     }
 }
 
-// -----------------------------------------------------------------------
-// 按键类型
-// -----------------------------------------------------------------------
-enum Key {
-    Char(u8),
-    Ctrl(u8),
-    ArrowUp, ArrowDown, ArrowLeft, ArrowRight,
-    Home, End, Delete, PageUp, PageDown,
-    Enter, Backspace,
-}
-
-fn read_key() -> Key {
-    loop {
-        let mut buf = [0u8; 1];
-        if unsafe { libc::read(0 as i32, (&mut buf).as_mut_ptr() as *mut libc::c_void, (&mut buf).len() as usize) } <= 0 { continue; }
-        let c = buf[0];
-        match c {
-            b'\x1b' => {
-                let mut b1 = [0u8; 1];
-                let mut b2 = [0u8; 1];
-                if unsafe { libc::read(0 as i32, (&mut b1).as_mut_ptr() as *mut libc::c_void, (&mut b1).len() as usize) } <= 0 { return Key::Ctrl(b'['); }
-                if b1[0] != b'[' && b1[0] != b'O' { return Key::Ctrl(b'['); }
-                if unsafe { libc::read(0 as i32, (&mut b2).as_mut_ptr() as *mut libc::c_void, (&mut b2).len() as usize) } <= 0 { return Key::Ctrl(b'['); }
-                match b2[0] {
-                    b'A' => return Key::ArrowUp,
-                    b'B' => return Key::ArrowDown,
-                    b'C' => return Key::ArrowRight,
-                    b'D' => return Key::ArrowLeft,
-                    b'H' => return Key::Home,
-                    b'F' => return Key::End,
-                    b'3' => { let mut x=[0u8;1]; let _=unsafe { libc::read(0 as i32, (&mut x).as_mut_ptr() as *mut libc::c_void, (&mut x).len() as usize) }; return Key::Delete; }
-                    b'5' => { let mut x=[0u8;1]; let _=unsafe { libc::read(0 as i32, (&mut x).as_mut_ptr() as *mut libc::c_void, (&mut x).len() as usize) }; return Key::PageUp; }
-                    b'6' => { let mut x=[0u8;1]; let _=unsafe { libc::read(0 as i32, (&mut x).as_mut_ptr() as *mut libc::c_void, (&mut x).len() as usize) }; return Key::PageDown; }
-                    _    => return Key::Ctrl(b'['),
-                }
-            }
-            b'\r' | b'\n' => return Key::Enter,
-            8 | 127       => return Key::Backspace,
-            1..=26        => return Key::Ctrl(c - 1 + b'a'),
-            _             => return Key::Char(c),
-        }
-    }
-}
+// 按键由 libtui 统一解析（含 SGR 鼠标）。
 
 // -----------------------------------------------------------------------
 // main
@@ -455,13 +394,13 @@ fn main() {
         ed.load(arg.as_bytes());
     } else {
         ed.lines.push(Vec::new());
-        ed.set_msg(b"Ctrl-S save  Ctrl-Q quit  Ctrl-K del-line");
+        ed.set_msg(b"");
     }
 
-    // 进入备用屏幕（保存 shell 画面）并设置窗口标题。
-    tty_enter_alt();
-    tty_clear();
-    let saved_tio = tty_raw_mode();
+    let Some(mut tui) = Tui::enter() else {
+        eprintln!("edit: cannot enter the full-screen TUI");
+        return;
+    };
     let title_n = ed.filename.iter().position(|&b| b == 0).unwrap_or(ed.filename.len());
     if title_n > 0 { tty_set_title(&ed.filename[..title_n]); }
     ed.render();
@@ -469,7 +408,37 @@ fn main() {
     let mut want_quit = false;
 
     loop {
-        let key = read_key();
+        let mut key = tui.read_key();
+        if let Key::Mouse(event) = key {
+            if event.release || event.wheel != 0 {
+                continue;
+            }
+            if event.y == EDIT_ROWS + 1 {
+                let buttons = libtui::buttons(
+                    BUTTON_BAR,
+                    &[
+                        ("[Save Ctrl-S]", Key::Ctrl(b's')),
+                        ("[Quit Ctrl-Q]", Key::Ctrl(b'q')),
+                        ("[Del-line Ctrl-K]", Key::Ctrl(b'k')),
+                    ],
+                );
+                key = libtui::hit(&buttons, event.x).unwrap_or(Key::Other);
+                if matches!(key, Key::Other) {
+                    continue;
+                }
+            } else if event.y < EDIT_ROWS {
+                let row = ed.row_off + event.y;
+                if row < ed.lines.len() {
+                    ed.cy = row;
+                    let len = ed.lines[row].len();
+                    ed.cx = (ed.col_off + event.x.saturating_sub(GUTTER_W)).min(len);
+                    ed.render();
+                }
+                continue;
+            } else {
+                continue;
+            }
+        }
 
         match key {
             Key::Ctrl(b'q') => {
@@ -479,18 +448,15 @@ fn main() {
                     ed.render();
                     continue;
                 }
-                tty_reset_attr();
-                tty_cursor_show();
                 tty_set_title(b"FormaOS");
-                tty_exit_alt();
-                tty_restore_mode(&saved_tio);
+                tui.leave();
                 return;
             }
             Key::Ctrl(b's') => { ed.save(); }
-            Key::ArrowUp    => { ed.move_up(); }
-            Key::ArrowDown  => { ed.move_down(); }
-            Key::ArrowLeft  => { ed.move_left(); }
-            Key::ArrowRight => { ed.move_right(); }
+            Key::Up         => { ed.move_up(); }
+            Key::Down       => { ed.move_down(); }
+            Key::Left       => { ed.move_left(); }
+            Key::Right      => { ed.move_right(); }
             Key::Home       => { ed.move_home(); }
             Key::End        => { ed.move_end(); }
             Key::PageUp     => { ed.page_up(); }
@@ -500,7 +466,7 @@ fn main() {
             Key::Delete     => { ed.delete_char(); }
             Key::Ctrl(b'k') => { ed.delete_line(); }
             Key::Char(c)    => {
-                if (0x20..=0x7E).contains(&c) { ed.insert_char(c); }
+                if c.is_ascii_graphic() || c == ' ' { ed.insert_char(c as u8); }
             }
             _ => {}
         }

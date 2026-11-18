@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
+libtui = { path = "../../libs/libtui" }
 [profile.release]
 opt-level = 3
 lto       = true

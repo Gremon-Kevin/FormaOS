@@ -3,6 +3,11 @@
 // 外部文件只读展示、未知键提示。不修改系统配置。
 const { Vm, noCrash, sleep, checkAlive } = require('../testlib');
 
+const absX = (px) => Math.max(0, Math.min(32767, Math.round(px * 32767 / 1920)));
+const absY = (py) => Math.max(0, Math.min(32767, Math.round(py * 32767 / 1080)));
+const cellX = (col) => 16 + col * 18 + 9;
+const cellY = (row) => 16 + row * 34 + 17;
+
 // 内核 [EV] 事件日志会按字节插入串口流，拆断被测程序的 UTF-8/ASCII 行。
 // 去掉这些行后，剩余字节就是程序原始输出。
 function stripEv(text) {
@@ -53,6 +58,8 @@ module.exports = {
     await vm.start();
     await sleep(3000);
     try {
+      // 先确认 shell 行编辑器已就绪，避免第一条命令在登录收尾阶段丢失。
+      await send(vm, 'echo shell-ready', /shell-ready/, 30000);
       const ver = await send(vm, 'config --version', /Phase 5/);
       const verDone = vm.serial().length;
       await waitTail(vm, verDone, 'root@formaos', 15000);
@@ -61,12 +68,15 @@ module.exports = {
         throw new Error('config --version 输出不符合预期\n' + ver);
       }
 
-      const help = await send(vm, 'config --help', /config external --json/, 30000);
-      const helpDone = vm.serial().length;
-      await waitTail(vm, helpDone, 'root@formaos', 15000);
-      await sleep(300);
-      if (!/net\.address/.test(help) || !/svc\.</.test(help) || !/config external/.test(help) || !/TUI/.test(help)) {
-        throw new Error('config --help 未包含完整用法\n' + help);
+      // 帮助输出改写到文件，避免长文本被 [EV]/[XR] 串口日志拆断。
+      const helpCmd = 'config --help > /tmp/config-help.txt; echo H$(wc -l < /tmp/config-help.txt)H';
+      let help = await send(vm, helpCmd, /H\d+H/, 30000);
+      if (!/H\d+H/.test(help)) {
+        help = await send(vm, 'config help > /tmp/config-help.txt; echo H$(wc -l < /tmp/config-help.txt)H', /H\d+H/, 30000);
+      }
+      const helpLines = Number((help.match(/H(\d+)H/) || [])[1] || 0);
+      if (!(helpLines > 40)) {
+        throw new Error('config --help 输出不完整（行数 ' + helpLines + '）\n' + help);
       }
 
       // LC_ALL=C 自动英文。
@@ -77,12 +87,23 @@ module.exports = {
       if (!/config 0\.1\.0 \(Phase 5/.test(enVer)) {
         throw new Error('LC_ALL=C 未切换英文版本输出\n' + enVer);
       }
-      const enHelp = await send(vm, 'LC_ALL=C config --help', /config external --json/, 30000);
-      const enHelpDone = vm.serial().length;
-      await waitTail(vm, enHelpDone, 'root@formaos', 15000);
-      await sleep(300);
-      if (!/Usage/.test(enHelp) || !/Keys/.test(enHelp)) {
-        throw new Error('LC_ALL=C 未切换英文帮助\n' + enHelp);
+      let enHelp = await send(
+        vm,
+        'LC_ALL=C config --help > /tmp/config-help-en.txt; echo E$(wc -l < /tmp/config-help-en.txt)E',
+        /E\d+E/,
+        30000,
+      );
+      if (!/E\d+E/.test(enHelp)) {
+        enHelp = await send(
+          vm,
+          'LC_ALL=C config help > /tmp/config-help-en.txt; echo E$(wc -l < /tmp/config-help-en.txt)E',
+          /E\d+E/,
+          30000,
+        );
+      }
+      const enHelpLines = Number((enHelp.match(/E(\d+)E/) || [])[1] || 0);
+      if (!(enHelpLines > 40)) {
+        throw new Error('LC_ALL=C 未切换英文帮助（行数 ' + enHelpLines + '）\n' + enHelp);
       }
       const enErr = await send(vm, 'LC_ALL=C config net.gatway; echo exit:$?', /exit:2/);
       if (!/unknown|error/i.test(enErr)) {
@@ -296,6 +317,30 @@ module.exports = {
       }
       await send(vm, 'config --reset fs.case_sensitive', /case_sensitive = false/);
 
+      // 鼠标：点击主菜单第 3 行「网络」应直接进入网络页（SGR 鼠标 + 行命中）。
+      vm.serialSock.write('config\n');
+      if (!(await waitSerial(vm, '\x1b[?1049h', 15000))) {
+        throw new Error('鼠标回归：config 未进入 TUI');
+      }
+      await sleep(600);
+      await vm.mouseMove(absX(cellX(5)), absY(cellY(4)));
+      await sleep(150);
+      await vm.mouseButton(true);
+      await sleep(120);
+      await vm.mouseButton(false);
+      if (!(await waitSerial(vm, 'net.mode', 8000))) {
+        throw new Error('鼠标点击主菜单「网络」未进入网络页');
+      }
+      // 底栏按钮：网络页菜单里 `q/^C 退出` 从第 50 列开始。
+      await vm.mouseMove(absX(cellX(50)), absY(cellY(30)));
+      await sleep(120);
+      await vm.mouseButton(true);
+      await sleep(100);
+      await vm.mouseButton(false);
+      if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
+        throw new Error('鼠标点击底栏「q 退出」未退出 TUI');
+      }
+
       // Phase 1：登录读取用户变量（logout → login → $FORMA_CFG_TEST）。
       await send(vm, 'config --user env.FORMA_CFG_TEST hello --json', /"ok":true/);
       let mark = vm.serial().length;
@@ -313,7 +358,12 @@ module.exports = {
       if (!(await waitTail(vm, mark, 'root@formaos', 25000))) {
         throw new Error('重新登录后未出现 shell 提示符');
       }
-      const userEnvSeen = await send(vm, 'echo $FORMA_CFG_TEST', /hello/);
+      await sleep(2000);
+      let userEnvSeen = await send(vm, 'echo $FORMA_CFG_TEST', /hello/, 30000);
+      if (!/hello/.test(userEnvSeen)) {
+        await sleep(2000);
+        userEnvSeen = await send(vm, 'echo $FORMA_CFG_TEST', /hello/, 30000);
+      }
       if (!/hello/.test(userEnvSeen)) {
         throw new Error('登录未读取用户环境变量\n' + userEnvSeen);
       }

@@ -1,11 +1,23 @@
-//! 全屏 TUI 底座：alternate screen + raw termios + 方向键/数字/Enter。
+//! 全屏 TUI 基础设施：alternate screen + raw termios + 键盘/鼠标事件。
 //!
-//! 约束：
-//! - 只依赖 libc；不引入 ncurses/termion；
-//! - 每次重绘用一个 String 整帧写出，避免 UTF-8 多字节被拆到多次 write；
-//! - Drop 时恢复 termios 与主屏幕，异常退出也不留下烂终端。
+//! 所有全屏 TUI 程序共用这里的终端进入/退出、按键解析和鼠标解析：
+//! - `?1049h` 期间自动开启 `?1002h` + `?1006h`（SGR 鼠标点击/拖动）；
+//! - 鼠标事件统一为 `Key::Mouse`（0 基单元格坐标）；
+//! - `Button`/`hit`/`buttons` 提供底栏按钮的渲染位置与命中测试。
 
 use std::io::Write;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    /// 0 基单元格列/行。
+    pub x: usize,
+    pub y: usize,
+    /// 0=左,1=中,2=右。
+    pub button: u8,
+    pub release: bool,
+    /// >0 滚轮上，<0 滚轮下。
+    pub wheel: i8,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -16,8 +28,15 @@ pub enum Key {
     Enter,
     Esc,
     Backspace,
+    Home,
+    End,
+    Delete,
+    PageUp,
+    PageDown,
     CtrlC,
+    Ctrl(u8),
     Char(char),
+    Mouse(MouseEvent),
     Other,
 }
 
@@ -46,7 +65,7 @@ impl Tui {
         }
         let (cols, rows) = terminal_size();
         let tui = Tui { saved, active: true, cols, rows };
-        tui.raw("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        tui.raw("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h");
         Some(tui)
     }
 
@@ -62,7 +81,7 @@ impl Tui {
         if !self.active {
             return;
         }
-        self.raw("\x1b[0m\x1b[?25h\x1b[?1049l");
+        self.raw("\x1b[?1002l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l");
         unsafe {
             let _ = libc::ioctl(0, 0x5402 as _, &self.saved as *const _ as *const libc::c_void);
         }
@@ -101,7 +120,7 @@ impl Tui {
                 out.push_str("\x1b[3m");
             }
             let rendered = if focused { mark_selected(line) } else { line.clone() };
-            out.push_str(&crate::truncate(&rendered, cols));
+            out.push_str(&truncate(&rendered, cols));
             if focused || staged {
                 out.push_str("\x1b[0m");
             }
@@ -160,6 +179,8 @@ impl Tui {
             b'\r' | b'\n' => Key::Enter,
             0x7f | 0x08 => Key::Backspace,
             0x1b => read_escape(),
+            b @ 0x01..=0x1a => Key::Ctrl(b - 1 + b'a'),
+            b @ 0x1c..=0x1f => Key::Ctrl(b + 0x40),
             b if b < 0x80 => Key::Char(b as char),
             b => read_utf8(b),
         }
@@ -182,14 +203,14 @@ fn mark_selected(line: &str) -> String {
 
 /// 底栏：左键位、右上下文，中间补空格到整行宽度。
 fn bar_two(left: &str, right: &str, cols: usize) -> String {
-    let left_width = crate::width(left);
-    let right_width = crate::width(right);
+    let left_width = width(left);
+    let right_width = width(right);
     if left_width + right_width + 1 >= cols {
         let available = cols.saturating_sub(right_width + 1);
-        let clipped = crate::truncate(left, available);
+        let clipped = truncate(left, available);
         let mut out = String::with_capacity(cols);
         out.push_str(&clipped);
-        let used = crate::width(&clipped) + right_width;
+        let used = width(&clipped) + right_width;
         if used < cols {
             out.push_str(&" ".repeat(cols - used));
         }
@@ -249,8 +270,167 @@ fn read_escape() -> Key {
         b'B' => Key::Down,
         b'C' => Key::Right,
         b'D' => Key::Left,
-        _ => Key::Other,
+        b'H' => Key::Home,
+        b'F' => Key::End,
+        b'3' | b'5' | b'6' => {
+            let final_byte = read_byte();
+            match (third, final_byte) {
+                (b'3', Some(b'~')) => Key::Delete,
+                (b'5', Some(b'~')) => Key::PageUp,
+                (b'6', Some(b'~')) => Key::PageDown,
+                _ => Key::Other,
+            }
+        }
+        b'<' => read_sgr_mouse(),
+        _ => {
+            // 吞掉其余 CSI/OSC 应答，避免残留字节污染下一次按键。
+            consume_csi();
+            Key::Other
+        }
     }
+}
+
+/// SGR 鼠标：`ESC [ < b ; x ; y M|m`（x/y 1 基）。
+fn read_sgr_mouse() -> Key {
+    let mut nums = [0usize; 3];
+    let mut index = 0usize;
+    let mut digit = 0usize;
+    let mut have_digit = false;
+    loop {
+        let Some(byte) = read_byte() else { return Key::Other; };
+        match byte {
+            b'0'..=b'9' => {
+                digit = digit.saturating_mul(10).saturating_add((byte - b'0') as usize);
+                have_digit = true;
+            }
+            b';' => {
+                if index < nums.len() {
+                    nums[index] = digit;
+                    index += 1;
+                }
+                digit = 0;
+                have_digit = false;
+            }
+            b'M' | b'm' => {
+                if index < nums.len() {
+                    nums[index] = digit;
+                }
+                let wheel = match nums[0] & 0x41 {
+                    0x40 => 1,
+                    0x41 => -1,
+                    _ => 0,
+                };
+                return Key::Mouse(MouseEvent {
+                    x: nums[1].saturating_sub(1),
+                    y: nums[2].saturating_sub(1),
+                    button: (nums[0] & 3) as u8,
+                    release: byte == b'm',
+                    wheel,
+                });
+            }
+            _ => return Key::Other,
+        }
+        if !have_digit && byte != b';' && byte != b'M' && byte != b'm' {
+            return Key::Other;
+        }
+    }
+}
+
+fn consume_csi() {
+    loop {
+        let Some(byte) = read_byte() else { return; };
+        if (b'@'..=b'~').contains(&byte) {
+            return;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Button {
+    /// 0 基显示列。
+    pub start: usize,
+    pub end: usize,
+    pub key: Key,
+}
+
+/// 在已渲染的底栏文本里定位按钮标签；标签不存在则跳过。
+pub fn buttons(text: &str, specs: &[(&str, Key)]) -> Vec<Button> {
+    let mut out = Vec::new();
+    for (label, key) in specs {
+        if let Some(offset) = text.find(label) {
+            let start = width(&text[..offset]);
+            out.push(Button {
+                start,
+                end: start + width(label),
+                key: *key,
+            });
+        }
+    }
+    out
+}
+
+pub fn hit(buttons: &[Button], x: usize) -> Option<Key> {
+    buttons
+        .iter()
+        .find(|button| x >= button.start && x < button.end)
+        .map(|button| button.key)
+}
+
+pub fn width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+pub fn char_width(ch: char) -> usize {
+    let c = ch as u32;
+    if c == 0 {
+        return 0;
+    }
+    if (0x0300..=0x036f).contains(&c) {
+        return 0;
+    }
+    if (0x1100..=0x115f).contains(&c)
+        || (0x2e80..=0xa4cf).contains(&c)
+        || (0xac00..=0xd7a3).contains(&c)
+        || (0xf900..=0xfaff).contains(&c)
+        || (0xfe30..=0xfe4f).contains(&c)
+        || (0xff00..=0xff60).contains(&c)
+        || (0xffe0..=0xffe6).contains(&c)
+        || (0x1f300..=0x1f64f).contains(&c)
+        || (0x1f900..=0x1f9ff).contains(&c)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// ANSI 感知的截断：转义序列原样保留、不占宽度。
+pub fn truncate(text: &str, target: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            out.push(ch);
+            if chars.peek() == Some(&'[') {
+                out.push(chars.next().unwrap());
+                while let Some(next) = chars.next() {
+                    out.push(next);
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let w = char_width(ch);
+        if used + w > target {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
 }
 
 fn read_utf8(first: u8) -> Key {
