@@ -20,7 +20,7 @@
 //! 上下文构造一次（函数指针全是内核 .text 静址）。
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -719,6 +719,91 @@ fn status_record(
     }
     entry.path_len = copy_str(&mut entry.path, path);
     entry.error_len = copy_str(&mut entry.error, error);
+}
+
+/// 运行时装载错误（syscall 层映射为 errno）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmodLoadError {
+    Missing,
+    Exists,
+    BootOnly,
+    Invalid,
+    Io,
+}
+
+static KMOD_LOADING: [AtomicBool; KMOD_SLOT_COUNT as usize] =
+    [const { AtomicBool::new(false) }; KMOD_SLOT_COUNT as usize];
+
+fn load_runtime_inner(entry: &ManifestEntry) -> Result<(), KmodLoadError> {
+    let Some((path, image, expected)) = resolve_disk_module(entry) else {
+        status_record(
+            entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+            entry.version(), None, &alloc::format!(
+                "/System/drivers/kernel/{}.kmod", entry.name()
+            ), "missing",
+        );
+        return Err(KmodLoadError::Missing);
+    };
+    if let Some(expected) = expected {
+        if sha256(&image) != expected {
+            status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                entry.version(), Some(&expected), &path, "hash mismatch",
+            );
+            return Err(KmodLoadError::Io);
+        }
+    }
+    match load_elf(entry.slot as u32, &image) {
+        Ok(_) => {
+            status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_LOADED,
+                entry.version(), expected.as_ref(), &path, "",
+            );
+            Ok(())
+        }
+        Err(e) => {
+            crate::dmesg::log(
+                crate::dmesg::LOG_WARN,
+                &alloc::format!("[KMOD] runtime load failed: {}", e),
+            );
+            status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                entry.version(), expected.as_ref(), &path, e,
+            );
+            Err(KmodLoadError::Invalid)
+        }
+    }
+}
+
+/// 运行时装载一个清单里的非引导模块。只允许装载**尚未占用**的 slot；
+/// 已加载的模块不会重新映射（避免覆盖正在使用的 exports）。
+/// 卸载仍未支持：需要 quiesce/DMA/refcount，见 0007 Phase B。
+pub fn load_runtime(name: &str) -> Result<(), KmodLoadError> {
+    if name.is_empty()
+        || name.len() >= 16
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(KmodLoadError::Invalid);
+    }
+    let manifest = read_manifest();
+    let Some(entry) = manifest.iter().find(|entry| entry.name() == name) else {
+        return Err(KmodLoadError::Missing);
+    };
+    if entry.boot {
+        return Err(KmodLoadError::BootOnly);
+    }
+    let slot = entry.slot as usize;
+    if slot >= KMOD_SLOT_COUNT as usize
+        || !EXPORTS[slot].load(Ordering::Acquire).is_null()
+    {
+        return Err(KmodLoadError::Exists);
+    }
+    if KMOD_LOADING[slot].swap(true, Ordering::AcqRel) {
+        return Err(KmodLoadError::Exists);
+    }
+    let result = load_runtime_inner(entry);
+    KMOD_LOADING[slot].store(false, Ordering::Release);
+    result
 }
 
 /// 文本状态（`/sys/kmod`、`devmgr kmods`）：每行一个模块。

@@ -526,6 +526,7 @@ ipc_shm_get_attrs
 ipc_shm_map
 ipc_shm_unmap
 is_wide
+kmod_load
 kmod_status
 kstat
 last_sched

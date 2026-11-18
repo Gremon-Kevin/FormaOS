@@ -102,6 +102,7 @@ pub(super) fn maybe_sensitive(nr: u64) -> bool {
             | abi::SYS_DEVMGR_LOOKUP
             | abi::SYS_DEVMGR_SVC_REGISTER
             | abi::SYS_DEVMGR_SVC_QUERY
+            | abi::SYS_KMOD_LOAD
             | abi::SYS_CAP_GRANT
             | abi::SYS_CAP_TRANSFER
             | abi::SYS_PTRACE
@@ -222,6 +223,7 @@ fn is_privilege_raising(nr: u32) -> bool {
             | abi::SYS_SETGROUPS
             | abi::SYS_CAP_GRANT
             | abi::SYS_CAP_TRANSFER
+            | abi::SYS_KMOD_LOAD
             | abi::SYS_SYSTEM_WRITE
             | abi::SYS_REBOOT
             | abi::SYS_REBOOT_HARD

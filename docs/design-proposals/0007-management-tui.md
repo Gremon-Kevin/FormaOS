@@ -146,17 +146,25 @@ boot/image/image_config.json   kmods.list（slot/boot_critical/phase/source）
   立即返回 `reboot required`，**不假装运行期生效**；
 - 状态显示：`loaded` / `failed` / `disabled` / `pending-reboot`；
   内核状态文本经 `SYS_KMOD_STATUS` 暴露（`devmgr kmods`）。
-- 阶段 B 的运行时 load/unload 由 devmgr 调用，fpm 不直接碰内核 slot。
+- 阶段 B1 的运行时 load 由 devmgr 调用；unload/替换属于 B2，fpm 不直接碰内核 slot。
 
-**阶段 B：运行时装/卸（后续，内核工作）**
+**阶段 B1：运行时装载（已实现，仅 load）**
 
-需要新增内核能力：
+- `SYS_KMOD_LOAD(813)` / `devmgr kmod-load <name>`：root only。
+- 只允许清单里的**非引导**模块，且目标 slot 尚未加载；已加载返回 `EEXIST`。
+- 装载前校验清单 sha256；失败记录到 `devmgr kmods`。
+- 卸载仍未支持：kmod 没有 `shutdown`/DMA quiesce/refcount 契约，贸然 unmap
+  会把 use-after-unmap 引回内核。当前 `stop` 仍返回 `reboot required`。
 
-- 运行时 `kmod_load(path, slot)` / `kmod_unload(slot)`；
-- 卸载前 quiesce IRQ、等待 DMA/引用归零、解绑设备、释放 slot VA；
-- 有设备绑定/IRQ 注册/引用时拒绝 unload；
-- 新版本先 load 到空闲 slot，设备重新绑定后再 unload 旧 slot；
-- 失败自动回滚旧 slot，保留旧 slot 镜像直到新驱动稳定。
+**阶段 B2：运行时卸载/替换（后续，内核 + 驱动 ABI 工作）**
+
+需要新增：
+
+- `KmodExports.shutdown` / quiesce 回调，驱动自行停止 DMA、IRQ；
+- 设备解绑 + 引用归零；
+- IRQ hook 按 slot 注销；
+- `kmod_unload(slot)`：清 exports、unmap、释放帧、TLB shootdown；
+- 新版本先 load 到空闲 slot，设备重新绑定后再 unload 旧 slot；失败回滚旧 slot。
 
 在此之前：
 
@@ -533,6 +541,7 @@ devmgr reset <device>             # root
 devmgr driver start|stop|restart <name>  # root，运行态
 devmgr driver versions <name>            # 只读
 devmgr kmods                             # 内核 kmod 装载状态（SYS_KMOD_STATUS）
+devmgr kmod-load <name>                  # root；运行时装载非引导模块（free slot）
 ```
 
 驱动包没有单独命令：它们是普通 fpm 系统包，安装/升级/回滚走：
@@ -599,6 +608,8 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 - `fpm service` 兼容转发提示。
 - `service` 硬链接 argv0 派发。
 - `devmgr kmods` 在正常启动/缺失模块/清单 hash 不匹配三种情况下的状态。
+- `devmgr kmod-load <name>`：root 可调用；引导模块/已加载 slot/不存在模块分别
+  返回 `EINVAL`/`EEXIST`/`ENOENT`；普通用户返回 `EPERM`。
 
 ## 12. 分阶段
 
@@ -610,7 +621,8 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 | 3 | devmgr 只读 TUI + `devmgr devices`/`kmods` | 设备/驱动/命名空间/kmod 可看 |
 | 4 | devmgr bind/unbind/reset + 驱动运行态 start/stop/restart | 用户态驱动走 sysmgr；内核 kmod 先重启生效 |
 | 4b | fpm 系统包中的 kmod 交付 | 复用系统包 manifest/签名/升级/回滚 |
-| 4c | 内核 kmod 运行时装载/卸载 | devmgr 调用内核加载器；未完成前 kmod 启停=重启 |
+| 4c | 内核 kmod 运行时装载（load-only） | `SYS_KMOD_LOAD`、`devmgr kmod-load`、错误语义 |
+| 4d | 内核 kmod 运行时卸载/替换 | 需 shutdown/quiesce/refcount；未完成前 stop=重启 |
 | 5 | 测试、文档、性能/窄终端 | 全量回归 |
 
 ## 13. 风险与待确认

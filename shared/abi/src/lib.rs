@@ -301,6 +301,8 @@ pub const SYS_DEVMGR_SVC_REGISTER: u32 = 810;
 pub const SYS_DEVMGR_SVC_QUERY: u32 = 811;
 /// kmod 装载状态（文本行；只读）。`buf` 可为 0 查询所需长度。
 pub const SYS_KMOD_STATUS: u32 = 812;
+/// 运行时装载一个尚未占用的 kmod slot（root；unload 尚未支持）。
+pub const SYS_KMOD_LOAD: u32 = 813;
 
 // ---- 动态装载 ----
 pub const SYS_RTLD_ENTER: u32 = 832;

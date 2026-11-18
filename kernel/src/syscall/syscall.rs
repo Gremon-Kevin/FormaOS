@@ -229,6 +229,29 @@ fn sys_kmod_status(buf: u64, cap: u32) -> i32 {
     len as i32
 }
 
+fn sys_kmod_load(name_ptr: u64) -> i32 {
+    if crate::security::current().euid != crate::security::ROOT_UID {
+        return EPERM;
+    }
+    let mut buf = [0u8; 32];
+    let len = match copy_user_str(name_ptr, &mut buf) {
+        Ok(len) => len,
+        Err(err) => return err,
+    };
+    let name = match core::str::from_utf8(&buf[..len]) {
+        Ok(name) => name,
+        Err(_) => return EINVAL,
+    };
+    match crate::kmod::load_runtime(name) {
+        Ok(()) => 0,
+        Err(crate::kmod::KmodLoadError::Missing) => ENOENT,
+        Err(crate::kmod::KmodLoadError::Exists) => EEXIST,
+        Err(crate::kmod::KmodLoadError::BootOnly) => EINVAL,
+        Err(crate::kmod::KmodLoadError::Invalid) => EINVAL,
+        Err(crate::kmod::KmodLoadError::Io) => EIO,
+    }
+}
+
 fn sys_devmgr_driver_register(name_ptr: u64, class: u32) -> i32 {/// SYS_DEVMGR_DRIVER_REGISTER(801): 注册用户态 devmgr 驱动，返回 driver id。
     if name_ptr == 0 || check_user_ptr(name_ptr, 24).is_err() {
         return EFAULT;
@@ -1401,6 +1424,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_DEVMGR_SVC_REGISTER as u64 => return sys_svc_register(a, b) as i64 as u64,
         n if n == abi::SYS_DEVMGR_SVC_QUERY as u64 => return sys_svc_query(a) as i64 as u64,
         n if n == abi::SYS_KMOD_STATUS as u64 => return sys_kmod_status(a, b as u32) as i64 as u64,
+        n if n == abi::SYS_KMOD_LOAD as u64 => return sys_kmod_load(a) as i64 as u64,
         n if n == abi::SYS_PTY_ALLOC as u64 => return sys_pty_alloc(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_PTY_QUERY as u64 => return sys_pty_query(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_PTY_OPEN_SLAVE as u64 => return sys_pty_open_slave(a as u32, b as u32) as i64 as u64,

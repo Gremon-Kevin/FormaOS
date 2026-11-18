@@ -148,6 +148,24 @@ module.exports = {
       if (!/name=ahci/.test(kmods) || !/name=xhci/.test(kmods) || !/state=loaded/.test(kmods)) {
         throw new Error('devmgr kmods 未显示已装载模块\n' + kmods);
       }
+      // 运行时装载只允许非引导模块 + 空闲 slot；引导模块/不存在模块直接拒绝。
+      const bootOnly = await send(vm, 'devmgr kmod-load ahci', /failed err=22/, 20000);
+      if (!/failed err=22/.test(bootOnly)) {
+        throw new Error('kmod-load 未拒绝引导模块\n' + bootOnly);
+      }
+      const missing = await send(vm, 'devmgr kmod-load nope', /failed err=2/, 20000);
+      if (!/failed err=2/.test(missing)) {
+        throw new Error('kmod-load 未拒绝不存在模块\n' + missing);
+      }
+      const nonRoot = await send(
+        vm,
+        'sudo -u user1 devmgr kmod-load ahci; echo exit:$?',
+        /exit:1|err=1/,
+        30000,
+      );
+      if (!/exit:1|err=1/.test(nonRoot)) {
+        throw new Error('普通用户被允许 kmod-load\n' + nonRoot);
+      }
       const sysUi = await send(vm, 'sysmgr', /boot=/, 20000);
       if (!/boot=/.test(sysUi)) {
         throw new Error('sysmgr 前台界面未显示服务表\n' + sysUi);
