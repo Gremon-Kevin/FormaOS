@@ -20,7 +20,7 @@
 //! 上下文构造一次（函数指针全是内核 .text 静址）。
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -347,11 +347,19 @@ unsafe extern "sysv64" fn b_fb_enable_virtio(
     ) as u8
 }
 
-/// IRQ hook 表：kmod init 经 api.register_irq 登记，装载完成后永不变
-/// （无卸载语义），idt_entry 的 41..43/64..69 分支查此表调用。
+/// IRQ hook 表：kmod init 经 api.register_irq 登记，条目记录所属 kmod
+/// slot，供运行时卸载时注销。
 const IRQ_HOOK_MAX: usize = 16;
-static IRQ_HOOKS: SpinLock<(usize, [(u8, unsafe extern "sysv64" fn()); IRQ_HOOK_MAX])> =
-    SpinLock::new((0, [(0, b_irq_nop); IRQ_HOOK_MAX]));
+static IRQ_HOOKS: SpinLock<(usize, [(u8, unsafe extern "sysv64" fn(), u8); IRQ_HOOK_MAX])> =
+    SpinLock::new((0, [(0, b_irq_nop, 0xFF); IRQ_HOOK_MAX]));
+
+/// 正在执行 entry/init 的 kmod slot（0xFF = 无）。`driver_register` 与
+/// `register_irq` 用它记录归属，卸载时据此判断占用。
+static CURRENT_LOAD_SLOT: AtomicU8 = AtomicU8::new(0xFF);
+
+pub fn current_loading_slot() -> u8 {
+    CURRENT_LOAD_SLOT.load(Ordering::Acquire)
+}
 
 unsafe extern "sysv64" fn b_irq_nop() {}
 
@@ -365,7 +373,7 @@ pub fn irq_dispatch(vector: u8) {
     {
         let hooks = IRQ_HOOKS.lock();
         for i in 0..hooks.0 {
-            let (v, f) = hooks.1[i];
+            let (v, f, _) = hooks.1[i];
             if v == vector && n < IRQ_HOOK_MAX {
                 handlers[n] = Some(f);
                 n += 1;
@@ -383,9 +391,22 @@ unsafe extern "sysv64" fn b_register_irq(vector: u8, handler: unsafe extern "sys
         return 0;
     }
     let idx = hooks.0;
-    hooks.1[idx] = (vector, handler);
+    hooks.1[idx] = (vector, handler, current_loading_slot());
     hooks.0 += 1;
     1
+}
+
+/// 注销某个 kmod slot 登记的全部 IRQ hook。卸载前调用。
+fn remove_irq_hooks(slot: u8) {
+    let mut hooks = IRQ_HOOKS.lock();
+    let mut write = 0usize;
+    for read in 0..hooks.0 {
+        if hooks.1[read].2 != slot {
+            hooks.1[write] = hooks.1[read];
+            write += 1;
+        }
+    }
+    hooks.0 = write;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +670,7 @@ fn read_manifest() -> Vec<ManifestEntry> {
 /// 内核侧最近一次装载结果。`state`: 0=loaded 1=failed 2=pending 3=disabled。
 const KMOD_STATE_LOADED: u8 = 0;
 const KMOD_STATE_FAILED: u8 = 1;
+const KMOD_STATE_DISABLED: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct KmodStatus {
@@ -806,6 +828,59 @@ pub fn load_runtime(name: &str) -> Result<(), KmodLoadError> {
     result
 }
 
+/// 运行时卸载错误（syscall 层映射为 errno）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KmodUnloadError {
+    Missing,
+    Busy,
+    Unsupported,
+    Io,
+}
+
+/// 运行时卸载：先调用驱动的 shutdown（停 DMA/IRQ/复位设备），确认没有
+/// 活跃驱动登记后清 exports。**不 unmap**：旧代码页保留（软卸载），
+/// 避免任何残留函数指针触发 use-after-unmap；重新装载会覆盖同一 VA。
+pub fn unload_runtime(name: &str) -> Result<(), KmodUnloadError> {
+    let manifest = read_manifest();
+    let Some(entry) = manifest.iter().find(|entry| entry.name() == name) else {
+        return Err(KmodUnloadError::Missing);
+    };
+    let slot = entry.slot as usize;
+    if slot >= KMOD_SLOT_COUNT as usize {
+        return Err(KmodUnloadError::Missing);
+    }
+    let exports_ptr = EXPORTS[slot].load(Ordering::Acquire);
+    if exports_ptr.is_null() {
+        return Err(KmodUnloadError::Missing);
+    }
+    if crate::driver::driver_kmod_active(entry.slot) {
+        return Err(KmodUnloadError::Busy);
+    }
+    let exports = unsafe { &*exports_ptr };
+    let Some(shutdown) = exports.shutdown else {
+        return Err(KmodUnloadError::Unsupported);
+    };
+    match unsafe { shutdown() } {
+        0 => {}
+        1 => return Err(KmodUnloadError::Busy),
+        _ => {
+            status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                entry.version(), None, "unload", "shutdown failed",
+            );
+            return Err(KmodUnloadError::Io);
+        }
+    }
+    remove_irq_hooks(entry.slot);
+    crate::driver::driver_clear_kmod(entry.slot);
+    EXPORTS[slot].store(core::ptr::null_mut(), Ordering::Release);
+    status_record(
+        entry.name(), entry.slot as u32, KMOD_STATE_DISABLED,
+        entry.version(), None, entry.name(), "",
+    );
+    Ok(())
+}
+
 /// 文本状态（`/sys/kmod`、`devmgr kmods`）：每行一个模块。
 pub fn status_text() -> String {
     let mut out = String::new();
@@ -821,6 +896,7 @@ pub fn status_text() -> String {
         let error = core::str::from_utf8(&entry.error[..entry.error_len]).unwrap_or("");
         let state = match entry.state {
             KMOD_STATE_LOADED => "loaded",
+            KMOD_STATE_DISABLED => "disabled",
             _ => "failed",
         };
         let hash = if entry.hash_valid {
@@ -1058,7 +1134,10 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
         return Err("kmod kind mismatch");
     }
     if let Some(init) = exports.init {
-        if unsafe { init() } != 0 {
+        let previous = CURRENT_LOAD_SLOT.swap(kind as u8, Ordering::AcqRel);
+        let rc = unsafe { init() };
+        CURRENT_LOAD_SLOT.store(previous, Ordering::Release);
+        if rc != 0 {
             return Err("kmod init failed");
         }
     }

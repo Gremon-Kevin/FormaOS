@@ -824,3 +824,14 @@ pub fn tick() {
     // demux:netstack 解好的载荷 → 绑定 socket
     ksupport::socket::net_res_tick(res_ring_pop);
 }
+
+/// 卸载前 quiesce：设备仍在用则返回 1（busy）；否则停 tick 并释放句柄。
+pub fn shutdown() -> u64 {
+    NET_READY.store(0, core::sync::atomic::Ordering::Release);
+    let mut g = NET.lock();
+    if g.is_some() {
+        return 1;
+    }
+    *g = None;
+    0
+}

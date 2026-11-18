@@ -30,6 +30,7 @@ pub extern "sysv64" fn kmod_main(api: *const KmodApi) -> *const KmodExports {
     ksupport::set_api(api);
     unsafe {
         EXPORTS.init = Some(kmod_init);
+        EXPORTS.shutdown = Some(kmod_shutdown);
         EXPORTS.ahci = AhciOps {
             read_sectors: Some(x_read),
             write_sectors: Some(x_write),
@@ -41,6 +42,10 @@ pub extern "sysv64" fn kmod_main(api: *const KmodApi) -> *const KmodExports {
         };
         &raw const EXPORTS
     }
+}
+
+unsafe extern "sysv64" fn kmod_shutdown() -> u64 {
+    driver::shutdown()
 }
 
 static mut EXPORTS: KmodExports = KmodExports::empty(KMOD_AHCI);

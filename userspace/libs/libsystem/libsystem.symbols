@@ -528,6 +528,7 @@ ipc_shm_unmap
 is_wide
 kmod_load
 kmod_status
+kmod_unload
 kstat
 last_sched
 libc_version_patch

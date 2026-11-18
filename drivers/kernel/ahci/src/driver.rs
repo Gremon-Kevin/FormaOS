@@ -1285,3 +1285,19 @@ pub fn msi_enabled() -> bool {
 pub fn intx_line() -> u8 {
     INTX_LINE.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// 卸载前 quiesce：还有磁盘则返回 1（busy）；否则关 HBA 中断并释放。
+pub fn shutdown() -> u64 {
+    let mut g = AHCI.lock();
+    if let Some(c) = g.as_ref() {
+        if c.disk_count != 0 {
+            return 1;
+        }
+        unsafe {
+            let ghc = read32(c.hba, HBA_GHC);
+            write32(c.hba, HBA_GHC, ghc & !(GHC_IE | GHC_AE));
+        }
+    }
+    *g = None;
+    0
+}

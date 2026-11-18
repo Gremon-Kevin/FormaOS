@@ -148,23 +148,22 @@ boot/image/image_config.json   kmods.list（slot/boot_critical/phase/source）
   内核状态文本经 `SYS_KMOD_STATUS` 暴露（`devmgr kmods`）。
 - 阶段 B1 的运行时 load 由 devmgr 调用；unload/替换属于 B2，fpm 不直接碰内核 slot。
 
-**阶段 B1：运行时装载（已实现，仅 load）**
+**阶段 B1：运行时装载（已实现）**
 
 - `SYS_KMOD_LOAD(813)` / `devmgr kmod-load <name>`：root only。
 - 只允许清单里的**非引导**模块，且目标 slot 尚未加载；已加载返回 `EEXIST`。
 - 装载前校验清单 sha256；失败记录到 `devmgr kmods`。
-- 卸载仍未支持：kmod 没有 `shutdown`/DMA quiesce/refcount 契约，贸然 unmap
-  会把 use-after-unmap 引回内核。当前 `stop` 仍返回 `reboot required`。
 
-**阶段 B2：运行时卸载/替换（后续，内核 + 驱动 ABI 工作）**
+**阶段 B2：运行时卸载（已实现，带安全前置）**
 
-需要新增：
-
-- `KmodExports.shutdown` / quiesce 回调，驱动自行停止 DMA、IRQ；
-- 设备解绑 + 引用归零；
-- IRQ hook 按 slot 注销；
-- `kmod_unload(slot)`：清 exports、unmap、释放帧、TLB shootdown；
-- 新版本先 load 到空闲 slot，设备重新绑定后再 unload 旧 slot；失败回滚旧 slot。
+- `SYS_KMOD_UNLOAD(814)` / `devmgr kmod-unload <name>`：root only。
+- 驱动必须提供 `KmodExports.shutdown`；否则返回 `EOPNOTSUPP`。
+- 卸载前要求该 kmod 没有活跃驱动登记；否则返回 `EBUSY`。
+- `shutdown` 负责停 DMA/IRQ/复位设备；内核随后注销该 slot 的 IRQ hook、
+  清 exports、标记 `disabled`。
+- 采用**软卸载**：旧代码页不 unmap，避免残留函数指针触发
+  use-after-unmap；重新装载会覆盖同一 VA。旧帧暂不回收（已知泄漏）。
+- `devmgr kmods` 状态：`loaded` / `failed` / `disabled`。
 
 在此之前：
 
@@ -542,6 +541,7 @@ devmgr driver start|stop|restart <name>  # root，运行态
 devmgr driver versions <name>            # 只读
 devmgr kmods                             # 内核 kmod 装载状态（SYS_KMOD_STATUS）
 devmgr kmod-load <name>                  # root；运行时装载非引导模块（free slot）
+devmgr kmod-unload <name>                # root；空闲 kmod 软卸载（需 shutdown）
 ```
 
 驱动包没有单独命令：它们是普通 fpm 系统包，安装/升级/回滚走：
@@ -585,6 +585,7 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 
 - 设备表/驱动/命名空间渲染；`devmgr devices` 与 TUI 同数据。
 - `devmgr kmods` 显示清单版本、装载状态、hash、错误原因。
+- `devmgr kmod-unload`：空闲模块成功并显示 `disabled`；活跃设备返回 `EBUSY`。
 - root bind/unbind/reset 成功/失败；危险确认。
 - root `driver start/stop/restart`：用户态驱动立即生效；kmod 返回
   `reboot required` 且状态标为 `pending-reboot`。
@@ -610,6 +611,8 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 - `devmgr kmods` 在正常启动/缺失模块/清单 hash 不匹配三种情况下的状态。
 - `devmgr kmod-load <name>`：root 可调用；引导模块/已加载 slot/不存在模块分别
   返回 `EINVAL`/`EEXIST`/`ENOENT`；普通用户返回 `EPERM`。
+- `devmgr kmod-unload <name>`：空闲驱动成功并显示 `disabled`；有活跃驱动返回
+  `EBUSY`；无 shutdown 返回 `EOPNOTSUPP`。
 
 ## 12. 分阶段
 
@@ -622,7 +625,7 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 | 4 | devmgr bind/unbind/reset + 驱动运行态 start/stop/restart | 用户态驱动走 sysmgr；内核 kmod 先重启生效 |
 | 4b | fpm 系统包中的 kmod 交付 | 复用系统包 manifest/签名/升级/回滚 |
 | 4c | 内核 kmod 运行时装载（load-only） | `SYS_KMOD_LOAD`、`devmgr kmod-load`、错误语义 |
-| 4d | 内核 kmod 运行时卸载/替换 | 需 shutdown/quiesce/refcount；未完成前 stop=重启 |
+| 4d | 内核 kmod 运行时卸载（软卸载） | `KmodExports.shutdown`、IRQ 注销、`kmod-unload`、`disabled` |
 | 5 | 测试、文档、性能/窄终端 | 全量回归 |
 
 ## 13. 风险与待确认
@@ -633,9 +636,9 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 4. **owner 与运行 uid 分离**：owner 可启停但不改运行身份；避免普通用户借服务提权。
 5. **`service` 硬链接到 sysmgr**：sysmgr 体积/启动时间增加；可接受，但需测 argv0 派发。
 6. **日志容量**：64 KiB/服务，超出环覆盖；是否需要持久化到 `/State` 由后续决定。
-7. **内核驱动运行时装载/卸载**：当前 kmod 是 boot 时固定装载；在内核加载器支持
-   运行时 load/unload 前，devmgr 对 kmod 的 start/stop 只能标记“下次 boot 生效”
-   并返回 `reboot required`。用户态驱动的 start/stop/restart 不受此限制。
+7. **内核驱动运行时装载/卸载**：B1/B2 已提供 load/unload；unload 只对无活跃
+   驱动且实现 `shutdown` 的模块生效，采用软卸载（不 unmap，旧帧暂不回收）。
+   活跃驱动仍需先解绑设备。用户态驱动的 start/stop/restart 不受此限制。
 8. **系统包与清单原子性**：`kmods.manifest` 必须与 `/System/drivers/kernel`
    的 kmod 文件由同一个系统包/系统更新替换；否则内核按 sha256 拒绝装载。
 9. **驱动验签**：签名/哈希校验复用 fpm 系统包信任链，devmgr 不重复实现，

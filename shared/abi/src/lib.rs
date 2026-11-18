@@ -303,6 +303,8 @@ pub const SYS_DEVMGR_SVC_QUERY: u32 = 811;
 pub const SYS_KMOD_STATUS: u32 = 812;
 /// 运行时装载一个尚未占用的 kmod slot（root；unload 尚未支持）。
 pub const SYS_KMOD_LOAD: u32 = 813;
+/// 运行时卸载一个空闲 kmod（root；需要驱动 shutdown 回调）。
+pub const SYS_KMOD_UNLOAD: u32 = 814;
 
 // ---- 动态装载 ----
 pub const SYS_RTLD_ENTER: u32 = 832;

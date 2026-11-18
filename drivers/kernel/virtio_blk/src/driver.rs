@@ -629,3 +629,13 @@ pub fn write_sectors(lba: u64, count: u32, buffer: &[u8]) -> Result<(), ()> {
     }
     Ok(())
 }
+
+/// 卸载前 quiesce：设备仍在用则返回 1（busy）；否则复位并释放句柄。
+pub fn shutdown() -> u64 {
+    let mut g = BLK.lock();
+    if g.is_some() {
+        return 1;
+    }
+    *g = None;
+    0
+}

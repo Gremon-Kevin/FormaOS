@@ -748,6 +748,23 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
         "kmods" => {
             cli_kmods();
         }
+        "kmod-unload" => {
+            let Some(name) = arg else {
+                cli_out(b"usage: devmgr kmod-unload <name>\n");
+                return;
+            };
+            let mut raw = [0u8; 32];
+            let n = name.len().min(31);
+            raw[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let r = unsafe { libsystem::api::kmod_unload(raw.as_ptr() as *const libc::c_char) };
+            if r < 0 {
+                cli_out(b"kmod-unload failed err=");
+                cli_num((-r) as u64);
+                cli_out(b"\n");
+            } else {
+                cli_out(b"kmod-unload ok\n");
+            }
+        }
         "kmod-load" => {
             let Some(name) = arg else {
                 cli_out(b"usage: devmgr kmod-load <name>\n");
@@ -864,7 +881,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             unsafe { libsystem::api::cap_close(reply_fd) };
             unsafe { libsystem::api::cap_close(cap as i64) };
         }
-        _ => cli_out(b"usage: devmgr <devices|kmods|kmod-load <name>|ls|dial <device>>\n"),
+        _ => cli_out(b"usage: devmgr <devices|kmods|kmod-load <name>|kmod-unload <name>|ls|dial <device>>\n"),
     }
 }
 

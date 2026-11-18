@@ -4876,6 +4876,12 @@ pub extern "C" fn kmod_load(name: *const c_char) -> c_int {
     unsafe { syscall1(SYS_kmod_load, name as u64) as c_int }
 }
 
+/// 运行时卸载一个空闲 kmod（syscall 814，root）。
+#[no_mangle]
+pub extern "C" fn kmod_unload(name: *const c_char) -> c_int {
+    unsafe { syscall1(SYS_kmod_unload, name as u64) as c_int }
+}
+
 /// FormaOS 设备层：读取设备事件队列（syscall 354）。
 #[no_mangle]
 pub extern "C" fn events(buf: *mut u8, max: usize) -> i64 {

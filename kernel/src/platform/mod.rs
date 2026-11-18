@@ -102,11 +102,13 @@ struct Slot {
     pub pid: u32,
     /// 注册进程 pid（用户态驱动；内核态为 0） ??
     pub hb_tick: u64,
+    /// 该槽位由哪个 kmod slot 注册（0xFF = 用户态驱动）。
+    pub owner_kmod: u8,
 }
 
 impl Slot {
     const fn empty() -> Self {
-        Slot { entry: DriverEntry::empty(), active: false, pid: 0, hb_tick: 0 }
+        Slot { entry: DriverEntry::empty(), active: false, pid: 0, hb_tick: 0, owner_kmod: 0xFF }
     }
 }
 
@@ -172,6 +174,7 @@ pub fn driver_register(name: &[u8], class: DeviceClass) -> usize {
     s.entry.slot = slot as u32;
     s.active = true;
     s.pid = 0;
+    s.owner_kmod = crate::kmod::current_loading_slot();
     s.hb_tick = boot_ticks();
     t.count += 1;
     enqueue_locked(&mut t, 0, slot as u32, 0);
@@ -211,6 +214,7 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
     s.entry.slot = slot as u32;
     s.active = true;
     s.pid = pid;
+    s.owner_kmod = 0xFF;
     s.hb_tick = boot_ticks();
     t.count += 1;
     enqueue_locked(&mut t, 0, slot as u32, pid);
@@ -334,6 +338,25 @@ pub fn driver_snapshot_all() -> Vec<DriverEntry> {
         out.push(e);
     }
     out
+}
+
+/// 某个 kmod slot 是否仍拥有活跃驱动登记（卸载前置条件）。
+pub fn driver_kmod_active(owner: u8) -> bool {
+    let t = TABLE.lock();
+    t.slots
+        .iter()
+        .any(|s| s.active && s.owner_kmod == owner)
+}
+
+/// 卸载后清除某个 kmod slot 遗留的驱动登记（仅 Faulted 空壳）。
+pub fn driver_clear_kmod(owner: u8) {
+    let mut t = TABLE.lock();
+    for s in t.slots.iter_mut() {
+        if s.active && s.owner_kmod == owner {
+            s.active = false;
+            s.entry.active = false;
+        }
+    }
 }
 
 pub fn driver_events(out: &mut [DevEvent]) -> usize {

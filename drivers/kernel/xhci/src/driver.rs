@@ -2903,3 +2903,20 @@ static MSI_ON: AtomicU64 = AtomicU64::new(0);
 pub fn msi_enabled() -> bool {
     MSI_ON.load(Ordering::Acquire) != 0
 }
+
+/// 卸载前 quiesce：还有 USB 设备则返回 1（busy）；否则停控制器并释放。
+pub fn shutdown() -> u64 {
+    let mut g = XHCI.lock();
+    if let Some(c) = g.as_ref() {
+        if c.device_count != 0 {
+            return 1;
+        }
+        unsafe {
+            let cmd = read32(c.oper, OP_USBCMD);
+            write32(c.oper, OP_USBCMD, cmd & !1);
+        }
+    }
+    XHCI_READY.store(0, Ordering::Release);
+    *g = None;
+    0
+}

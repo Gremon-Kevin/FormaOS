@@ -107,6 +107,7 @@ pub mod api {
         pub fn devlist(buf: *mut u8, max: usize) -> i64;
         pub fn kmod_status(buf: *mut u8, cap: usize) -> i64;
         pub fn kmod_load(name: *const c_char) -> c_int;
+        pub fn kmod_unload(name: *const c_char) -> c_int;
         pub fn events(buf: *mut u8, max: usize) -> i64;
         pub fn hb_age(slot: c_uint) -> i64;
         pub fn shm_create(name: *const c_char, pages: u64) -> i64;

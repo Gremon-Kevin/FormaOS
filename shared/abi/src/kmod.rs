@@ -48,7 +48,7 @@
 // ---------------------------------------------------------------------------
 
 /// ABI 版本；内核与 kmod 双侧编译时断言一致。
-pub const KMOD_ABI_VERSION: u32 = 3;
+pub const KMOD_ABI_VERSION: u32 = 4;
 
 /// kmod 槽位 VA 基址（PML4[300]）。装载器用它 + slot 序号算链接基址。
 pub const KMOD_AREA_BASE: u64 = 0xFFFF_9600_0000_0000;
@@ -383,6 +383,9 @@ pub struct KmodExports {
     pub hid: HidOps,
     pub net: NetOps,
     pub nvme: NvmeOps,
+    /// 卸载前的 quiesce 回调：停 DMA、禁 IRQ、复位设备。返回 0 成功。
+    /// None = 该驱动不支持运行时卸载。
+    pub shutdown: Option<unsafe extern "sysv64" fn() -> u64>,
 }
 
 impl KmodExports {
@@ -431,6 +434,7 @@ impl KmodExports {
                 root_partition_lba: None,
                 parse_root_gpt: None,
             },
+            shutdown: None,
         }
     }
 }

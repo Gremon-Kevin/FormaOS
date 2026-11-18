@@ -31,12 +31,17 @@ pub extern "sysv64" fn kmod_main(api: *const KmodApi) -> *const KmodExports {
     ksupport::set_api(api);
     unsafe {
         EXPORTS.init = Some(kmod_init);
+        EXPORTS.shutdown = Some(kmod_shutdown);
         EXPORTS.net = NetOps {
             tick: Some(x_tick),
             req_ring_push: Some(x_req_ring_push),
         };
         &raw const EXPORTS
     }
+}
+
+unsafe extern "sysv64" fn kmod_shutdown() -> u64 {
+    driver::shutdown()
 }
 
 static mut EXPORTS: KmodExports = KmodExports::empty(KMOD_VIRTIO_NET);

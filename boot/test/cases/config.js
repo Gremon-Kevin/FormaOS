@@ -157,6 +157,19 @@ module.exports = {
       if (!/failed err=2/.test(missing)) {
         throw new Error('kmod-load 未拒绝不存在模块\n' + missing);
       }
+      // QEMU 测试机没有 virtio-blk：该模块已装载但无活跃驱动，可安全卸载。
+      const unload = await send(vm, 'devmgr kmod-unload virtio_blk', /kmod-unload (ok|failed err=)/, 30000);
+      if (!/kmod-unload ok/.test(unload)) {
+        throw new Error('kmod-unload 未能卸载空闲 virtio_blk\n' + unload);
+      }
+      const afterUnload = await send(vm, 'devmgr kmods', /virtio_blk/, 20000);
+      if (!/name=virtio_blk .*state=disabled|state=disabled .*name=virtio_blk/.test(afterUnload)) {
+        throw new Error('kmods 未显示 virtio_blk disabled\n' + afterUnload);
+      }
+      const busy = await send(vm, 'devmgr kmod-unload xhci', /failed err=16/, 20000);
+      if (!/failed err=16/.test(busy)) {
+        throw new Error('kmod-unload 未拒绝活跃驱动\n' + busy);
+      }
       const nonRoot = await send(
         vm,
         'sudo -u user1 devmgr kmod-load ahci; echo exit:$?',

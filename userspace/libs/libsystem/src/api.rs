@@ -216,6 +216,7 @@ pub const SYS_fb_snapshot: c_ulong = crate::abi::SYS_FB_SNAPSHOT as c_ulong;
 pub const SYS_devlist: c_ulong = crate::abi::SYS_DEVMGR_DEVLIST as c_ulong;
 pub const SYS_kmod_status: c_ulong = crate::abi::SYS_KMOD_STATUS as c_ulong;
 pub const SYS_kmod_load: c_ulong = crate::abi::SYS_KMOD_LOAD as c_ulong;
+pub const SYS_kmod_unload: c_ulong = crate::abi::SYS_KMOD_UNLOAD as c_ulong;
 pub const SYS_events: c_ulong = crate::abi::SYS_DEVMGR_EVENTS as c_ulong;
 pub const SYS_hb_age: c_ulong = crate::abi::SYS_DEVMGR_HB_AGE as c_ulong;
 pub const SYS_swapout: c_ulong = crate::abi::SYS_SWAPOUT as c_ulong;

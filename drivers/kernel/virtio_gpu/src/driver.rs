@@ -2699,3 +2699,13 @@ pub fn msix_active() -> bool {
 pub fn intx_line() -> u8 {
     INTX_LINE.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// 卸载前 quiesce：scanout 仍在用则返回 1（busy）；否则 detach 并释放句柄。
+pub fn shutdown() -> u64 {
+    if VIRTIO_GPU.lock().is_some() {
+        return 1;
+    }
+    detach();
+    *VIRTIO_GPU.lock() = None;
+    0
+}

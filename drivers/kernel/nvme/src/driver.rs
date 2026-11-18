@@ -1038,3 +1038,14 @@ pub fn parse_root_gpt(ns: usize) {
         }
     }
 }
+
+/// 卸载前 quiesce：控制器仍在线则返回 1（busy）；否则关闭并释放。
+pub fn shutdown() -> u64 {
+    if PRESENT.load(Ordering::Acquire) {
+        return 1;
+    }
+    let mut g = DEV.lock();
+    *g = None;
+    NS_COUNT.store(0, Ordering::Release);
+    0
+}
