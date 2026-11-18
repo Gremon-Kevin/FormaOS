@@ -697,24 +697,10 @@ fn tui_is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn load_service_views() -> (Vec<ServiceView>, String, String) {
+fn load_service_views() -> Vec<ServiceView> {
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
-    let mut boot = [0usize; MAX_SERVICES];
-    let mut disabled = [0usize; MAX_SERVICES];
-    let (boot_n, _) = boot_order(&services[..n], &mut boot, &mut disabled);
-    let boot_names = boot[..boot_n]
-        .iter()
-        .map(|&i| buf_string(&services[i].name))
-        .collect::<Vec<_>>()
-        .join(" → ");
-    let ondemand_names = services[..n]
-        .iter()
-        .filter(|svc| svc.is_ondemand())
-        .map(|svc| buf_string(&svc.name))
-        .collect::<Vec<_>>()
-        .join("、");
-    let views = services[..n]
+    services[..n]
         .iter()
         .map(|svc| {
             let name = buf_string(&svc.name);
@@ -730,16 +716,10 @@ fn load_service_views() -> (Vec<ServiceView>, String, String) {
                 after: buf_string(&svc.after),
             }
         })
-        .collect();
-    (views, boot_names, ondemand_names)
+        .collect()
 }
 
-fn build_list(
-    views: &[ServiceView],
-    boot: &str,
-    ondemand: &str,
-    cols: usize,
-) -> (Vec<String>, Vec<usize>, String, String) {
+fn build_list(views: &[ServiceView], cols: usize) -> (Vec<String>, Vec<usize>, String, String) {
     let mut lines = Vec::new();
     let mut selectable = Vec::new();
     lines.push(tui_top(
@@ -748,11 +728,10 @@ fn build_list(
         cols,
     ));
     lines.push(tui_rule(cols));
-    lines.push(format!("  {}", tui_pad("开机顺序", 10)) + boot);
-    if !ondemand.is_empty() {
-        lines.push(format!("  {}", tui_pad("按需启动", 10)) + ondemand);
-    }
     lines.push(String::new());
+    // 固定列之外的宽度全部给 path，保证表格横向铺满终端。
+    let fixed = 14 + 9 + 9 + 6 + 7 + 8;
+    let path_w = cols.saturating_sub(2 + fixed).max(8);
     lines.push(tui_columns(&[
         ("名称", 14),
         ("enabled", 9),
@@ -760,7 +739,7 @@ fn build_list(
         ("pid", 6),
         ("order", 7),
         ("restart", 8),
-        ("path", 1),
+        ("path", path_w),
     ]));
     for svc in views {
         let state = if !svc.enabled {
@@ -781,7 +760,7 @@ fn build_list(
                 7,
             ),
             (if svc.restart { "yes" } else { "no" }, 8),
-            (&svc.path, 1),
+            (&svc.path, path_w),
         ]));
     }
     lines.push(String::new());
@@ -1019,9 +998,9 @@ fn tui_main(mut tui: Tui) -> i32 {
     let mut message: Option<String> = None;
 
     loop {
-        let (views, boot, ondemand) = load_service_views();
+        let views = load_service_views();
         let (lines, selectable, menu, default_status) = match &page {
-            TuiPage::List => build_list(&views, &boot, &ondemand, tui.cols()),
+            TuiPage::List => build_list(&views, tui.cols()),
             TuiPage::Detail(name) => match views.iter().find(|view| &view.name == name) {
                 Some(view) => build_detail(view, tui.cols()),
                 None => {
@@ -1158,6 +1137,67 @@ fn tui_main(mut tui: Tui) -> i32 {
                                 continue;
                             };
                             if position == selected && focus {
+                                let mut msg = String::new();
+                                let next = apply_detail_op(&tui, view, selected, 0, &mut msg);
+                                if !msg.is_empty() {
+                                    message = Some(msg);
+                                }
+                                if let Some(next) = next {
+                                    page = next;
+                                    selected = 0;
+                                    focus = false;
+                                }
+                            } else {
+                                selected = position;
+                                focus = true;
+                            }
+                        }
+                        TuiPage::Logs(_) => {}
+                    }
+                }
+            }
+            Key::Mouse(event) if event.wheel != 0 => {
+                if event.wheel < 0 {
+                    if selected + 1 < selectable.len() {
+                        selected += 1;
+                    }
+                } else if selected > 0 {
+                    selected -= 1;
+                }
+                focus = false;
+            }
+            Key::Mouse(event) if !event.release => {
+                if let Some(position) = selectable.iter().position(|line| *line == event.y) {
+                    match &page {
+                        TuiPage::List => {
+                            if position < views.len() {
+                                if selected == position {
+                                    page = TuiPage::Detail(views[position].name.clone());
+                                    selected = 0;
+                                    focus = false;
+                                } else {
+                                    selected = position;
+                                    focus = false;
+                                }
+                            } else {
+                                selected = position;
+                                if focus {
+                                    if tui.confirm_dialog("退出 sysmgr", "退出管理界面？") {
+                                        tui.leave();
+                                        return 0;
+                                    }
+                                    focus = false;
+                                } else {
+                                    focus = true;
+                                }
+                            }
+                        }
+                        TuiPage::Detail(name) => {
+                            let Some(view) = views.iter().find(|view| &view.name == name) else {
+                                page = TuiPage::List;
+                                continue;
+                            };
+                            if selected == position && focus {
                                 let mut msg = String::new();
                                 let next = apply_detail_op(&tui, view, selected, 0, &mut msg);
                                 if !msg.is_empty() {
