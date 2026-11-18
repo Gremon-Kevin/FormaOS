@@ -9,9 +9,9 @@
 > [`docs/design-proposals/0007-management-tui.md`](../design-proposals/0007-management-tui.md)。
 > 不再提供 `devlist` 命令；设备表入口是 `devmgr` 或 `devmgr devices`。
 >
-> 驱动的增删、启停、版本激活/回滚也归 devmgr；fpm 只负责签名包安装到
-> `/State/drivers/<name>/<version>/`，devmgr 负责选择 current/active 版本并
-> 执行绑定/重置。内核 kmod 运行时替换需要额外加载器支持，未完成前只读。
+> 驱动包生命周期（安装/移除/升级/验签、版本选择/回滚）归 fpm；devmgr 只负责
+> 运行态 start/stop/restart 与设备侧 bind/unbind/reset。内核 kmod 当前只在
+> boot 装载，devmgr 的启停返回 `reboot required`，不假装运行期生效。
 
 ## 0. 设计目标映射
 

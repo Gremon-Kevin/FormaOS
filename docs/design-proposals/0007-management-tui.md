@@ -14,7 +14,8 @@ shell 前台运行时提供全屏管理 TUI，由 init/sysmgr 以 `FORMA_SERVICE
 | 组件 | 后端职责 | 前台职责 |
 |---|---|---|
 | `sysmgr` | `/sys` 转发、服务生命周期、依赖/顺序、故障恢复 | 服务列表、状态、启停、enable/order、依赖、日志 |
-| `devmgr` | `/dev` 转发、设备枚举、驱动绑定/生命周期、设备重置 | 设备表、驱动视图、`/dev` 命名空间、bind/unbind/reset、驱动增删/启停/版本/回滚 |
+| `devmgr` | `/dev` 转发、设备枚举、设备与驱动的绑定关系、设备重置 | 设备表、驱动运行态视图、`/dev` 命名空间、**驱动 start/stop/restart**、bind/unbind/reset |
+| `fpm` | 驱动包安装/移除/升级/验签、版本文件与回滚 | 驱动**包**增删/版本/验签的唯一入口；不直接启停运行实例 |
 
 明确不做：
 
@@ -106,12 +107,54 @@ installed --> current --> active
                 +-- rollback+-- stopped
 ```
 
-- `installed`：文件已写入 `/State/drivers`，未选中。
+- `installed`：文件已由 **fpm** 写入 `/State/drivers`，未选中。
 - `current`：下次启动/重载使用的版本（`<name>/current`）。
-- `active`：当前进程实际运行版本（`<name>/active`）。
-- 内核 kmod 与用户态驱动共用同一版本目录规则；内核 kmod 的运行时替换需要
-  内核装载器支持，未支持前只显示版本、不允许激活。
-- 驱动包必须带版本、class、ABI 范围和签名；devmgr 校验后写版本目录。
+- `active`：当前实际运行版本（`<name>/active`）。
+- **包生命周期归 fpm**：安装、移除、升级、验签、版本文件、activate/rollback
+  由 fpm 负责；devmgr 不提供 `driver add/remove/activate/rollback`。
+- **运行态启停归 devmgr**：`driver start/stop/restart` 明确由 devmgr 控制；
+  启停不改变包版本，只改变当前运行实例状态。
+- devmgr 同时负责**设备侧**动作：bind/unbind/reset。
+- 版本切换后，devmgr 负责在新版本上执行 start/rebind；fpm 只把版本文件放到
+  `/State/drivers` 并更新 `current`。
+
+### 3.5 kmod 内核态驱动
+
+kmod 与用户态驱动不同：当前内核从 `/System/drivers/kernel/` **在 boot 时
+一次装载**，固定 slot VA，没有运行时 unload/reload。分两步处理：
+
+**阶段 A：boot 选择 + 重启生效（先做）**
+
+```text
+/State/drivers/kernel/<name>/<version>/<name>.kmod
+/State/drivers/kernel/<name>/current -> <version>
+/State/drivers/kernel/<name>/meta      # version/ABI/class/package id
+```
+
+- fpm `driver install/update/activate/rollback` 写版本目录与 `current`；
+- 内核 kmod 装载器在 boot 读取 `current`（或回退 `/System/...` 内置版本）；
+- devmgr 的 `driver start/stop` 对 kmod 在阶段 A 只改变“下次 boot 是否装载”，
+  立即返回 `reboot required`，**不假装运行期生效**；
+- 状态显示：`loaded` / `disabled` / `pending-reboot` / `faulted`。
+- 阶段 B 的运行时 load/unload 由 devmgr 调用，fpm 不直接碰内核 slot。
+
+**阶段 B：运行时装/卸（后续，内核工作）**
+
+需要新增内核能力：
+
+- 运行时 `kmod_load(path, slot)` / `kmod_unload(slot)`；
+- 卸载前 quiesce IRQ、等待 DMA/引用归零、解绑设备、释放 slot VA；
+- 有设备绑定/IRQ 注册/引用时拒绝 unload；
+- 新版本先 load 到空闲 slot，设备重新绑定后再 unload 旧 slot；
+- 失败自动回滚旧 slot，保留旧版本目录。
+
+在此之前：
+
+- devmgr 对 kmod 的 start/stop 仍可调用，但只记录“下次 boot 是否装载”并返回
+  `reboot required`；不调用不存在的内核能力；
+- devmgr 的 bind/unbind/reset 对 kmod 设备仍按现有内核接口执行；
+- fpm 对 kmod 只负责版本文件；activate/rollback 后同样提示重启生效；
+- 不允许 `rm` 正在 loaded 的 kmod 文件。
 
 ## 4. 管理协议
 
@@ -146,12 +189,13 @@ devmgr 新增同构的 `svc:devmgr`：
 ```text
 list-devices | get-device <name> | list-namespace |
 list-drivers | get-driver <name> |
-driver-add <path|package> | driver-remove <name> [version] |
 driver-start|driver-stop|driver-restart <name> |
-driver-versions <name> | driver-activate <name> <version> |
-driver-rollback <name> |
+driver-versions <name> |                 # 只读：fpm 负责选择/回滚
 bind <device> <driver> | unbind <device> | reset <device>
 ```
+
+驱动的安装/移除/升级/版本选择不在本协议内，归 fpm；devmgr 只执行运行态
+start/stop/restart 和设备绑定。
 
 所有写动词都携带 token（与 sysmgr 相同的 `/State/services/ctl/<uid>.token`，
 或把 token 目录改为 `/State/ctl/<uid>.token` 并保持单一实现）。
@@ -186,7 +230,8 @@ bind <device> <driver> | unbind <device> | reset <device>
 | 改 order / 依赖 | ✓ | ✗ | ✗ |
 | 关键服务停用 | ✓（二次确认） | ✗ | ✗ |
 | devmgr bind/unbind/reset | ✓ | — | ✗ |
-| devmgr driver add/remove/start/stop/version/rollback | ✓ | — | ✗ |
+| devmgr driver start/stop/restart | ✓ | — | ✗ |
+| fpm driver add/remove/version/rollback | ✓ | — | ✗ |
 | devmgr 设备/驱动/版本/命名空间查看 | ✓ | — | ✓ |
 
 `owner` 的比较使用 token 映射出的 uid，不使用服务运行 `uid`。
@@ -312,7 +357,7 @@ bind <device> <driver> | unbind <device> | reset <device>
 ### 7.4 日志 / 最近退出
 
 ```text
-  sysmgr › 服务 › logind › 日志
+  sysmgr › 服务 › login › 日志
   ────────────────────────────────────────────────────────────────
   2026-11-18 11:02:01 started pid=7
   2026-11-18 11:02:03 /dev/pts/0 open
@@ -347,8 +392,9 @@ bind <device> <driver> | unbind <device> | reset <device>
 
 ### 8.2 驱动 / 服务视图与生命周期
 
-驱动清单、增删、启停、版本切换全部由 **devmgr** 承担；fpm 只负责把签名过的
-驱动包放到版本库，不直接启用/绑定。
+驱动包**安装/移除/升级/验签/版本激活/回滚由 fpm 负责**；devmgr 负责运行态：
+start/stop/restart、bind/unbind/reset，以及版本信息的只读展示。devmgr 不写
+`current`，只写 `active`。
 
 ```text
   devmgr › 驱动                                        root
@@ -358,8 +404,9 @@ bind <device> <driver> | unbind <device> | reset <device>
   netstack     network    0.1.0    1     ready    1     yes
   ahci         block      0.1.0    1     kernel   -     -
   ────────────────────────────────────────────────────────────────
-  Enter 详情  s 启动  x 停止  r 重启  a 添加  d 删除
-  v 版本  R 回滚  b 绑定  u 解绑  Tab 分组  Esc 返回
+  Enter 详情  s 启动  x 停止  r 重启  v 版本（只读）
+  b 绑定  u 解绑  R 重置  Tab 分组  Esc 返回
+  # 驱动增删/版本选择/回滚由 fpm 负责
 ```
 
 驱动详情：
@@ -378,8 +425,9 @@ bind <device> <driver> | unbind <device> | reset <device>
   路径      /State/drivers/user/usbdrv/0.1.0/usbdrv
   设备      usbmouse, usb-kbd
   ────────────────────────────────────────────────────────────────
-  s 启动  x 停止  r 重启  v 版本  R 回滚  b 绑定  u 解绑
-  d 删除（非 active）  Esc 返回
+  s 启动  x 停止  r 重启  v 版本（只读）  b 绑定  u 解绑
+  R 重置设备  Esc 返回
+  驱动增删/版本激活/回滚：fpm
 ```
 
 驱动数据模型：
@@ -393,28 +441,28 @@ bind <device> <driver> | unbind <device> | reset <device>
   <name>/meta                        # semver、ABI 范围、class、package id
 ```
 
-版本规则：
+版本规则与分工：
 
-- `add`：只接受已签名、ABI 兼容的驱动包；先写版本目录，再更新 `current`。
-- `remove`：只能删除非 active 且无 refs 的版本；删除 `current` 需先切版本。
-- `activate <version>`：把它设为 `current`；重启驱动后变为 `active`。
-- `rollback`：切回上一个已验证版本，保留两个版本目录。
-- `start/stop/restart`：控制驱动进程/服务实例；用户态驱动走 sysmgr 服务生命周期，
-  内核 kmod 需要运行时装载/卸载接口。
-- bind/unbind/reset 仍由 devmgr 执行；解绑/重置前检查 refs 和设备状态。
-- 任何会影响已绑定设备的删除/回滚都必须二次确认。
+- **fpm 负责包**：`add`（验签 + ABI 兼容检查 + 写版本目录）、`remove`
+  （只能删非 active、无 refs 的版本）、`activate <version>`（写 `current`）、
+  `rollback`（切回上一个已验证版本）。这些操作 devmgr 不实现，也不接受绕过 fpm
+  的文件。
+- **devmgr 负责运行态**：`start` / `stop` / `restart` 控制驱动进程/服务实例；
+  用户态驱动走 sysmgr 服务生命周期，内核 kmod 在内核支持运行时装载前只返回
+  `reboot required`。
+- **devmgr 负责设备侧**：`bind` / `unbind` / `reset`；执行前检查 refs 和设备状态，
+  解绑正在使用的设备或重置驱动需要二次确认。
+- **版本切换后的动作**：fpm 更新 `current` 后，devmgr 负责 `restart` 或重新
+  `bind`；`active` 由 devmgr 在驱动实例真正启动后回写。
+- 两者通过 `/State/drivers` 的版本目录和安装通知协作；`current` 只有 fpm 写，
+  `active` 只有 devmgr 写，避免两个写者竞争同一指针。
 
 权限：
 
-- root：add/remove/start/stop/restart/version/rollback/bind/unbind/reset。
+- root：devmgr 的 start/stop/restart/bind/unbind/reset；fpm 的
+  add/remove/activate/rollback。
 - 普通用户：只读设备、驱动、版本和命名空间。
-- 驱动包来源必须经过签名/哈希校验；devmgr 不信任未签名文件。
-
-与 fpm 的分工：
-
-- fpm：下载、验签、解包、安装驱动文件到 `/State/drivers/...`、记录包版本；
-- devmgr：选择 active/current 版本、启停、绑定、回滚、失败恢复；
-- 两者通过 `/State/drivers` 的版本目录和 fpm 的安装通知协作，不互相复制状态。
+- 驱动包来源必须经过 fpm 的签名/哈希校验；devmgr 只消费 fpm 安装结果。
 
 数据来自 `svc:devmgr`；心跳超时用 `!` 标注。
 
@@ -478,12 +526,18 @@ devmgr status <device>
 devmgr bind <device> <driver>     # root
 devmgr unbind <device>            # root
 devmgr reset <device>             # root
-devmgr driver add <package|path>  # root，验签后写入 /State/drivers
-devmgr driver remove <name> [ver] # root，active/refs 保护
-devmgr driver start|stop|restart <name>  # root
-devmgr driver versions <name>
-devmgr driver activate <name> <ver>      # root
-devmgr driver rollback <name>            # root
+devmgr driver start|stop|restart <name>  # root，运行态
+devmgr driver versions <name>            # 只读
+```
+
+驱动包增删/版本选择/回滚走 fpm（示例，具体 CLI 由 fpm 设计定）：
+
+```text
+fpm driver install <package|path>
+fpm driver remove <name> [version]
+fpm driver versions <name>
+fpm driver activate <name> <version>
+fpm driver rollback <name>
 ```
 
 `--json` 输出必须与 TUI 使用同一字段名；不输出 token。
@@ -499,6 +553,10 @@ devmgr driver rollback <name>            # root
   - 方案：fpm 写 `/State/services/requests/` 记录，sysmgr 轮询；
   - 服务声明仍由 `service.conf`/镜像决定，fpm 不直接改 sysmgr 内存。
 
+驱动包同样由 fpm 管理：fpm 负责安装/移除/升级/验签和版本文件；
+devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时启停在
+内核支持前由 devmgr 明确返回 `reboot required`，不能假装已生效。
+
 ## 11. 测试计划
 
 ### 11.1 sysmgr
@@ -513,6 +571,8 @@ devmgr driver rollback <name>            # root
 
 - 设备表/驱动/命名空间渲染；`devmgr devices` 与 TUI 同数据。
 - root bind/unbind/reset 成功/失败；危险确认。
+- root `driver start/stop/restart`：用户态驱动立即生效；kmod 返回
+  `reboot required` 且状态标为 `pending-reboot`。
 - 非 root 只读；鼠标点击按钮。
 - 设备热插拔后刷新。
 
@@ -530,9 +590,9 @@ devmgr driver rollback <name>            # root
 | 1 | sysmgr 只读 TUI + CLI | 列表/详情/顺序/日志可看 |
 | 2 | sysmgr 动作 + 权限 + fpm 迁移 | start/stop/enable/order 可用 |
 | 3 | devmgr 只读 TUI + `devmgr devices` | 设备/驱动/命名空间可看 |
-| 4 | devmgr bind/unbind/reset + 驱动启停 | 用户态驱动走 sysmgr；内核 kmod 需运行时接口 |
-| 4b | 驱动增删/版本/回滚 | `/State/drivers` 版本库、验签、激活/回滚 |
-| 4c | 内核 kmod 运行时卸载/替换 | 需要内核加载器扩展；未完成前内核驱动只读 |
+| 4 | devmgr bind/unbind/reset + 驱动运行态 start/stop/restart | 用户态驱动走 sysmgr；内核 kmod 先重启生效 |
+| 4b | fpm 驱动包增删/版本/回滚 | `/State/drivers` 版本库、验签、fpm 入口 |
+| 4c | 内核 kmod 运行时装载/卸载 | devmgr 调用内核加载器；未完成前 kmod 启停=重启 |
 | 5 | 测试、文档、性能/窄终端 | 全量回归 |
 
 ## 13. 风险与待确认
@@ -543,8 +603,11 @@ devmgr driver rollback <name>            # root
 4. **owner 与运行 uid 分离**：owner 可启停但不改运行身份；避免普通用户借服务提权。
 5. **`service` 硬链接到 sysmgr**：sysmgr 体积/启动时间增加；可接受，但需测 argv0 派发。
 6. **日志容量**：64 KiB/服务，超出环覆盖；是否需要持久化到 `/State` 由后续决定。
-7. **内核驱动运行时装载/卸载**：当前 kmod 是 boot 时固定装载；实现驱动版本切换前，
-   devmgr 对内核驱动只能只读，用户态驱动可先做启停/版本。
-8. **驱动版本目录**：`/State/drivers` 由 fpm 写入、devmgr 激活，必须统一锁/原子切换，
-   禁止两个路径同时写 `current`。
-9. **驱动验签**：devmgr 的 add 必须复用 fpm 的签名/哈希校验，不能只信任文件名。
+7. **内核驱动运行时装载/卸载**：当前 kmod 是 boot 时固定装载；在内核加载器支持
+   运行时 load/unload 前，devmgr 对 kmod 的 start/stop 只能标记“下次 boot 生效”
+   并返回 `reboot required`。用户态驱动的 start/stop/restart 不受此限制。
+8. **驱动版本目录写入权**：`/State/drivers` 的 `current` 只由 fpm 写入，devmgr
+   只读；避免两个路径同时写版本指针。devmgr 需要重启驱动时，读 `current` 后
+   执行运行态操作。
+9. **驱动验签**：签名/哈希校验统一由 fpm 实现，devmgr 不重复实现，也不接受
+   未经 fpm 安装的驱动路径。
