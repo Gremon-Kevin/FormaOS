@@ -214,6 +214,9 @@ fn read_line() -> String {
 }
 
 fn main() {
+    if !libservice::require("login") {
+        std::process::exit(1);
+    }
     // 作业控制：登录会话 = 新会话（会话首）。sh 继承本 sid，
     // tcsetpgrp 的"同会话"校验（fg/bg 前台切换）基于它。
     let _ = setsid();
@@ -317,7 +320,7 @@ fn main() {
         // environment.conf，让系统变量修改对新登录生效。
         load_env_file(b"/Config/system/environment.conf\0");
         if std::env::var_os("PATH").is_none() {
-            setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/System/bin\0");
+            setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin\0");
         }
         if std::env::var_os("TERM").is_none() {
             setenv(b"TERM\0", b"xterm-256color\0");

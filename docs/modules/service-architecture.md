@@ -18,6 +18,23 @@
 | 虚拟内存 | **引入动态虚拟内存**（运行时 VMA 管理）；物理回收采用**内核压缩池**（不活跃页压缩驻留内存，无磁盘 swap，回收/换入全在内存内完成） |
 | GUI | **暂缓**：GUI 合成服务、登录管理器/桌面、GPU 驱动不在当前范围。GUI 是未来主入口，tty 是其崩溃后的应急后备通道 |
 
+## 1.1 常驻服务命名与入口（2026-11-18）
+
+- **纯 daemon**：Unix `d` 后缀，放在 `/State/services/`
+  （`consoled`、`ttyd`、`logind`、`netstackd`、`usbdrvd`）。
+  它们不在 `PATH`，直接运行会被 `libservice::require(name)` 拒绝。
+- **守护进程 + 管理界面一体**：`sysmgr`、`devmgr` 保留在 `/System/bin`。
+  sysmgr 由 init 以 `FORMA_SERVICE=sysmgr` 拉起时进入守护模式；shell
+  直接输入只展示管理视图（服务表 / 设备表），不常驻。
+- **声明式表**：仍为 `/Config/system/service.conf`；`enabled` 由
+  `service enable/disable` 维护。
+- **运行入口**：`service` 是 `fpm service` 的多调用别名
+  （`/Apps/system/service` 硬链接到 fpm，argv[0] 派发）。
+  `service enable <name>` 写 `enabled=true` 并立即通过 sysmgr 控制端口启动；
+  `disable` 写 false 并停止。
+- **运行期状态**：`/State/services/` 放 daemon 可执行文件；pid/状态通过
+  `/sys/<name>` 查询，不写 `/System`。
+
 ## 2. 组件定义
 
 ### SSM（系统服务管理器）

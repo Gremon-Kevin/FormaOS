@@ -4,5 +4,6 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+libservice = { path = "../../libs/libservice" }
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }

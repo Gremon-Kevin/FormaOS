@@ -67,6 +67,17 @@ fn trs(text: String) -> String {
     i18n::tr(&text).into_owned()
 }
 
+fn confirm_exit(tui: &Tui, pending: usize) -> bool {
+    if pending == 0 {
+        return true;
+    }
+    let title = i18n::tr("未保存的更改");
+    tui.confirm_dialog(
+        title.as_ref(),
+        &trs(format!("有 {pending} 项未保存，退出将丢失这些修改。")),
+    )
+}
+
 fn apply_ui_prefs(snapshot: &Snapshot) -> (bool, bool) {
     let mut no_color = false;
     let mut ascii = false;
@@ -1245,9 +1256,7 @@ fn tui_main(ui: &Ui) -> i32 {
         };
         match key {
             Key::CtrlC | Key::Char('q') => {
-                if pending.is_empty()
-                    || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
-                {
+                if confirm_exit(&tui, pending.len()) {
                     break;
                 }
             }
@@ -1298,9 +1307,7 @@ fn tui_main(ui: &Ui) -> i32 {
                 if stack.len() > 1 {
                     stack.pop();
                     selected = 0;
-                } else if pending.is_empty()
-                    || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
-                {
+                } else if confirm_exit(&tui, pending.len()) {
                     break;
                 }
             }
@@ -1319,9 +1326,7 @@ fn tui_main(ui: &Ui) -> i32 {
                     }
                 } else if kind_is_main {
                     if selected == 7 {
-                        if pending.is_empty()
-                            || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
-                        {
+                        if confirm_exit(&tui, pending.len()) {
                             break;
                         }
                         continue;
@@ -1399,9 +1404,7 @@ fn tui_main(ui: &Ui) -> i32 {
                         }
                     } else if kind_is_main {
                         if digit == 0 {
-                            if pending.is_empty()
-                                || tui.confirm(&trs(format!("有 {} 项未保存，放弃并退出？", pending.len())))
-                            {
+                            if confirm_exit(&tui, pending.len()) {
                                 break;
                             }
                             continue;

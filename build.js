@@ -283,7 +283,7 @@ function findDiskutilsBinary() {
 }
 function declaredEntries(section) {
     return (IMAGE_CONFIG[section]?.list || []).map(entry => ({
-        name: entryName(entry),
+        name: (typeof entry === 'object' && entry.build_name) || entryName(entry),
         buildTarget: typeof entry === 'object' && entry.build_target
             ? entry.build_target
             : IMAGE_CONFIG[section]?.build_target,
@@ -316,7 +316,7 @@ const FPM_COMMANDS = [...PACKAGED_PROGRAMS, ...TEST_PROGRAMS]
     .map(entry => entry.name);
 const USER_DRIVER_DIR = path.join(ROOT, 'drivers', 'user');
 const USER_DRIVER_COMMANDS = PACKAGED_PROGRAMS
-    .filter(entry => entry.buildTarget === 'dynamic' && IMAGE_CONFIG.user_drivers?.list?.some(e => entryName(e) === entry.name))
+    .filter(entry => entry.buildTarget === 'dynamic' && IMAGE_CONFIG.user_drivers?.list?.some(e => entryName(e) === entry.name || (e.build_name && e.build_name === entry.name)))
     .map(entry => entry.name);
 const DYNAMIC_PACKAGES = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'dynamic' && !USER_DRIVER_COMMANDS.includes(entry.name))

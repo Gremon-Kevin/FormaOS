@@ -17,6 +17,7 @@ name = "fpm-ki4"
 path = "src/bin/fpm_ki4.rs"
 
 [dependencies]
+libconfig = { path = "../../../userspace/libs/libconfig" }
 fpm-core = { path = "../core" }
 serde_json = "1"
 ed25519-dalek = "2"

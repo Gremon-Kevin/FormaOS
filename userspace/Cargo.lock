@@ -106,6 +106,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libconsole",
+ "libservice",
  "libsystem-sys",
 ]
 
@@ -222,14 +223,6 @@ name = "devfstest"
 version = "0.1.0"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "devlist"
-version = "0.1.0"
-dependencies = [
- "libc",
- "libsystem-sys",
 ]
 
 [[package]]
@@ -445,6 +438,7 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libservice",
  "libsystem-sys",
 ]
 
@@ -514,6 +508,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libservice"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libsystem-sys"
 version = "0.1.0"
 dependencies = [
@@ -543,6 +544,7 @@ name = "login"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "libservice",
  "libsystem-sys",
 ]
 
@@ -572,6 +574,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libconfig",
+ "libservice",
  "libsystem-sys",
  "smoltcp",
 ]
@@ -946,6 +949,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "libc",
+ "libservice",
  "libsystem-sys",
 ]
 
@@ -1035,6 +1039,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libconsole",
+ "libservice",
  "libsystem-sys",
  "libtty",
 ]

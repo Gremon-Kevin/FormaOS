@@ -792,6 +792,9 @@ impl PendingInput {
 }
 
 fn main() {
+    if !libservice::require("tty") {
+        std::process::exit(1);
+    }
     let mut out = std::io::stdout();
     use std::io::Write as _;
 

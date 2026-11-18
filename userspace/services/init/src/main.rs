@@ -138,7 +138,12 @@ fn fixup_image_permissions() {
 
     // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
     // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
-    for dir in ["/System/bin", "/Apps/system/coreutils", "/Apps/system/config"] {
+    for dir in [
+        "/System/bin",
+        "/State/services",
+        "/Apps/system/coreutils",
+        "/Apps/system/config",
+    ] {
         chmod(dir, 0o755);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -501,6 +506,7 @@ fn main() {
     // 写窗口已关闭,拉起 sysmgr;login 的 after 门退化为防御性检查。
     let mut ssm_pid = fork();
     if ssm_pid == 0 {
+        libservice::mark(b"sysmgr");
         if exec(b"/System/bin/sysmgr\0") < 0 {
             exit(127);
         }
@@ -519,6 +525,7 @@ fn main() {
             put_str("[init] sysmgr exited, restarting\n");
             ssm_pid = fork();
             if ssm_pid == 0 {
+                libservice::mark(b"sysmgr");
                 if exec(b"/System/bin/sysmgr\0") < 0 {
                     exit(127);
                 }

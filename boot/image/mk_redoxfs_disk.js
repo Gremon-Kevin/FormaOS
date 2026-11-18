@@ -390,13 +390,11 @@ function buildRoot(root, cli) {
             if (sectionName === 'tools') {
                 const buildTarget = (typeof entry === 'object' && entry.build_target)
                     || section.build_target;
-                targetDir = name === 'devlist'
-                    ? '/Apps/system/devmgr'
-                    : buildTarget === 'uutils'
-                        ? '/Apps/system/coreutils'
-                        : buildTarget === 'shadow'
-                            ? '/Apps/system/shadow'
-                            : '/Apps/system/tools';
+                targetDir = buildTarget === 'uutils'
+                    ? '/Apps/system/coreutils'
+                    : buildTarget === 'shadow'
+                        ? '/Apps/system/shadow'
+                        : '/Apps/system/tools';
             }
             const destination = path.posix.join(targetDir, name);
             // Keep every uutils command as a regular file in the image. The
@@ -514,6 +512,22 @@ function writeFpmSeed(root) {
     }
     // registry 由 init 在启动时从 system.jsonl 幂等安装；这里只放空帧。
     fs.writeFileSync(path.join(cfgDir, 'registry.db'), buildFpmrFrame([], 1));
+    // `service` 是 fpm 的多调用别名（argv[0] 派发到 service namespace）。
+    const fpmHost = path.join(root, 'System', 'bin', 'fpm');
+    if (fs.existsSync(fpmHost)) {
+        for (const serviceAlias of [
+            path.join(root, 'Apps', 'system', 'service'),
+            path.join(root, 'Apps', 'system', 'tools', 'service'),
+        ]) {
+            fs.mkdirSync(path.dirname(serviceAlias), { recursive: true });
+            try {
+                fs.linkSync(fpmHost, serviceAlias);
+            } catch (_) {
+                fs.copyFileSync(fpmHost, serviceAlias);
+            }
+            fs.chmodSync(serviceAlias, 0o755);
+        }
+    }
     console.log(`redoxfs-image: fpm /System/bin bundles staged (${written})`);
 }
 
@@ -624,10 +638,9 @@ function writeSystemBundles(root) {
         installRoot: 'shadow',
         entries: directoryBundleEntries(root, 'Apps/system/shadow', '/Apps/system/shadow'),
     });
-    // devmgr 与其组件 devlist 属于同一个包。
+    // devmgr（设备表/管理界面已内置，独立 devlist 已移除）。
     {
         const devmgrHost = path.join(root, 'System', 'bin', 'devmgr');
-        const devlistHost = path.join(root, 'Apps', 'system', 'devmgr', 'devlist');
         const entries = [];
         if (fs.existsSync(devmgrHost)) {
             entries.push({
@@ -635,14 +648,6 @@ function writeSystemBundles(root) {
                 hash: sha256Hex(fs.readFileSync(devmgrHost)),
                 commandName: 'devmgr',
                 commandEntry: '/System/bin/devmgr',
-            });
-        }
-        if (fs.existsSync(devlistHost)) {
-            entries.push({
-                path: 'devlist',
-                hash: sha256Hex(fs.readFileSync(devlistHost)),
-                commandName: 'devlist',
-                commandEntry: '/Apps/system/devmgr/devlist',
             });
         }
         writeSystemBundle(root, {
@@ -654,17 +659,17 @@ function writeSystemBundles(root) {
     }
     // 网络工具/服务统一 netutils 包。
     {
-        const netstackHost = path.join(root, 'System', 'bin', 'netstack');
+        const netstackHost = path.join(root, 'State', 'services', 'netstackd');
         if (fs.existsSync(netstackHost)) {
             writeSystemBundle(root, {
                 id: 'com.forma.netutils',
                 name: 'netutils',
                 installRoot: 'netutils',
                 entries: [{
-                    path: '/System/bin/netstack',
+                    path: '/State/services/netstackd',
                     hash: sha256Hex(fs.readFileSync(netstackHost)),
                     commandName: 'netstack',
-                    commandEntry: '/System/bin/netstack',
+                    commandEntry: '/State/services/netstackd',
                 }],
             });
         }
@@ -1027,6 +1032,7 @@ function writePermfixManifest(root) {
     };
     const setuid = { sudo: 0o4755, su: 0o4755 };
     walkFiles('/System/bin', 0o755, setuid);
+    walkFiles('/State/services', 0o755);
     // 用户态驱动可执行（usbdrv 等经 service.conf 以绝对路径启动）；
     // .kmod 是数据文件（装载器读页映射），恒 0644。
     walkFiles('/System/drivers/user', 0o755);
@@ -1035,6 +1041,7 @@ function writePermfixManifest(root) {
     walkFiles('/Apps/system/shadow', 0o755, setuid);
     walkFiles('/Apps/system/tools', 0o755, setuid);
     walkFiles('/Apps/system/config', 0o755);
+    add('/Apps/system/service', 0o755);
     walkFiles('/Apps/system/tests', 0o755);
     walkFiles('/System/lib', 0o644);
     walkFiles('/Config/system', 0o644);

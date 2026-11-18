@@ -195,6 +195,9 @@ fn handle_ctl(ctl: &Ring, inp: &Ring) {
 }
 
 fn main() {
+    if !libservice::require("console") {
+        std::process::exit(1);
+    }
     // 1. 建立与 tty 的共享环(tty 按名 lookup + attach)。
     let Some(out) = Ring::create_or_attach(CONS_OUT, OUT_CAP) else {
         let _ = std::io::stdout().write_all(b"[console] consout ring create failed\n");

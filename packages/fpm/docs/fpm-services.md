@@ -196,26 +196,29 @@ sysmgr 崩溃后被 init 看门狗重启。sysmgr 重启流程：
 ### CLI
 
 ```
-fpm service list                       # 列出所有已注册服务及其状态
+fpm service list                        # 系统服务表（/Config/system/service.conf）
 fpm service start <name>                # 启动服务
-fpm service stop <name>                 # 停止服务（SIGTERM → SIGKILL）
-fpm service restart <name>             # 重启服务（stop + start）
+fpm service stop <name>                 # 停止服务（SIGTERM）
+fpm service restart <name>              # 重启服务（stop + start）
 fpm service status <name>               # 查看单个服务详细状态
-fpm service reset <name>                # 清零 restart_count，从 Dead 恢复
-fpm service enable <name>               # 设置 AUTOSTART（boot 时自动启动）
-fpm service disable <name>              # 清除 AUTOSTART
+fpm service reset <name>                # 重启（保留为兼容动词）
+fpm service enable <name>               # 写 enabled=true 并立即启动
+fpm service disable <name>              # 写 enabled=false 并停止
 ```
 
-**namespace 别名**：`fpm service <verb>` 与 `service <verb>` 等价。`/Apps/system/service` 是指向 `/Apps/system/fpm` 的硬链接，二进制启动时按 `argv[0] == "service"` 派发到 service namespace，前缀可省略。详见 [fpm-cli.md](fpm-cli.md) "命令结构与多调用二进制"。因此以下两种写法等价：
+**namespace 别名**：`fpm service <verb>` 与 `service <verb>` 等价。
+`/Apps/system/service` 是指向 `/System/bin/fpm` 的硬链接，二进制启动时按
+`argv[0] == "service"` 派发到 service namespace，前缀可省略。shell 的
+`/Config/system/shinit` 同时提供 `alias service='fpm service'`。
 
-```
-fpm service start com.forma.ttyd
-service start com.forma.ttyd
-```
+系统服务以 `/Config/system/service.conf` 为准；纯 daemon 可执行文件位于
+`/State/services/<name>d`（`consoled`、`ttyd`、`logind`、`netstackd`、
+`usbdrvd`），不在 `PATH`。`sysmgr`/`devmgr` 是守护进程 + 管理界面一体，
+直接在 shell 运行只显示管理视图。
 
-`fpm service` 子命令通过 IPC 与 sysmgr 通信；sysmgr 不可达时返回明确错误，不阻塞 fpm 主流程（除 `fpm remove` 的 drain 协调外，见上文回退路径）。
-
-`fpm service enable`/`disable` 写入 registry 的 `AUTOSTART` 标志位（见 [fpm-lifecycle.md](fpm-lifecycle.md) Bundle 标志位），与既有 `fpm enable`/`fpm disable` 共用标志位但语义不同：`fpm enable` 控制 bundle 是否可执行，`fpm service enable` 控制 sysmgr 是否在 boot 时启动该服务。为避免歧义，声明 `service` 块的 bundle 的 boot 启停统一走 `fpm service enable/disable`；`fpm enable/disable` 对带 service 的 bundle 仍控制其交互式执行权限，但不影响 sysmgr 的 boot 启动决策。
+`fpm service` 通过 `svc:ctl` 与 sysmgr 通信；`enable/disable` 同时更新
+service.conf 的 `enabled` 字段。没有 service.conf 的宿主/旧镜像才回退到
+bundle `AUTOSTART` 语义。`fpm enable/disable` 仍只控制 bundle 是否可执行。
 
 ### 与 init 的职责边界
 

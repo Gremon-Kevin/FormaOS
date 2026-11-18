@@ -307,6 +307,8 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
     wait_after_gate(svc);
     let pid = fork();
     if pid == 0 {
+        // 服务启动守卫：只有 sysmgr 拉起的实例才带这个身份。
+        libservice::mark(&svc.name);
         // child：服务身份降权（DAC）。先 gid 后 uid；0 = 保持 root。
         // 内核 setuid(root) 会整体替换三元组，故 exec 前一次性完成。
         // 存量修复(安全):此前 `let _ =` 吞返回值——降权失败静默以 root
@@ -606,6 +608,12 @@ fn main() {
         cli_main(&cmd, ai.next().as_deref());
         return;
     }
+    if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("sysmgr") {
+        // 守护进程与管理界面一体：shell 直接运行只显示服务视图。
+        cli_main("services", None);
+        cli_out(b"sysmgr: daemon mode is managed by init\n");
+        return;
+    }
 
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
@@ -676,6 +684,7 @@ fn main() {
     };
 
     let mut pids = [0i64; MAX_SERVICES];
+    let mut stopped = [false; MAX_SERVICES];
     let mut boot = [0usize; MAX_SERVICES];
     let mut disabled = [0usize; MAX_SERVICES];
     let (boot_n, disabled_n) = boot_order(&services[..n], &mut boot, &mut disabled);
@@ -705,14 +714,43 @@ fn main() {
                 let req = &msg[..end];
                 let mut tok = req.split(|&b| b == b' ');
                 if let Some(cmd) = tok.next() {
-                    if cmd == b"start" {
+                    if cmd == b"start"
+                        || cmd == b"stop"
+                        || cmd == b"enable"
+                        || cmd == b"disable"
+                    {
                         if let Some(sname) = tok.next() {
                             let mut found = false;
                             for i in 0..n {
                                 if name_eq(&services[i].name, sname) {
                                     found = true;
-                                    if pids[i] == 0 && services[i].is_ondemand() && services[i].enabled {
-                                        start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+                                    match cmd {
+                                        b"enable" => {
+                                            services[i].enabled = true;
+                                            stopped[i] = false;
+                                            if pids[i] == 0 {
+                                                start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+                                            }
+                                        }
+                                        b"disable" => {
+                                            services[i].enabled = false;
+                                            stopped[i] = true;
+                                            if pids[i] != 0 {
+                                                let _ = unsafe { libc::kill(pids[i] as i32, 15) };
+                                            }
+                                        }
+                                        b"start" => {
+                                            stopped[i] = false;
+                                            if pids[i] == 0 && services[i].enabled {
+                                                start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+                                            }
+                                        }
+                                        _ => {
+                                            stopped[i] = true;
+                                            if pids[i] != 0 {
+                                                let _ = unsafe { libc::kill(pids[i] as i32, 15) };
+                                            }
+                                        }
                                     }
                                     break;
                                 }
@@ -752,7 +790,9 @@ fn main() {
                     put_str(" restart=");
                     put_str(if svc.restart { "yes" } else { "no" });
                     put_str("\n");
-                    if svc.restart {
+                    if stopped[i] {
+                        pids[i] = 0;
+                    } else if svc.restart {
                         // 崩溃退避：5s（500 轮）内非零退出连续 3 次则停止
                         // 自动重启，防 tty/驱动类“启动即崩”的重启风暴刷屏。
                         // 正常退出（code==0，如 login 注销）不计数。

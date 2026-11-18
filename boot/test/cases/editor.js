@@ -76,6 +76,14 @@ module.exports = {
     if (navy < 1000) {
       throw new Error('编辑器状态行未按 48;2;32;40;64 渲染（rgb(32,40,64) 像素仅 ' + navy + '）');
     }
+    // 未保存退出必须先弹模态确认框；选 No 留在编辑器。
+    await vm.key('ctrl+q');
+    if (!(await waitScreenOrSerial(vm, '[ Yes ]', 8000))) {
+      throw new Error('编辑器退出未弹出 Yes/No 对话框');
+    }
+    await vm.type('n');
+    await sleep(300);
+
     // 鼠标点击底栏 [Save Ctrl-S] 按钮（第 24 行，0 基 23；cell 18x34, margin 16）。
     let before = (await vm.vga()).text;
     await vm.mouseMove(absX(16 + 2 * 18 + 9), absY(16 + 23 * 34 + 17));

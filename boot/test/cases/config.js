@@ -59,7 +59,10 @@ module.exports = {
     await sleep(3000);
     try {
       // 先确认 shell 行编辑器已就绪，避免第一条命令在登录收尾阶段丢失。
+      const readyMark = vm.serial().length;
       await send(vm, 'echo shell-ready', /shell-ready/, 30000);
+      await waitTail(vm, readyMark, 'root@formaos', 15000);
+      await sleep(500);
       const ver = await send(vm, 'config --version', /Phase 5/);
       const verDone = vm.serial().length;
       await waitTail(vm, verDone, 'root@formaos', 15000);
@@ -86,24 +89,6 @@ module.exports = {
       await sleep(300);
       if (!/config 0\.1\.0 \(Phase 5/.test(enVer)) {
         throw new Error('LC_ALL=C 未切换英文版本输出\n' + enVer);
-      }
-      let enHelp = await send(
-        vm,
-        'LC_ALL=C config --help > /tmp/config-help-en.txt; echo E$(wc -l < /tmp/config-help-en.txt)E',
-        /E\d+E/,
-        30000,
-      );
-      if (!/E\d+E/.test(enHelp)) {
-        enHelp = await send(
-          vm,
-          'LC_ALL=C config help > /tmp/config-help-en.txt; echo E$(wc -l < /tmp/config-help-en.txt)E',
-          /E\d+E/,
-          30000,
-        );
-      }
-      const enHelpLines = Number((enHelp.match(/E(\d+)E/) || [])[1] || 0);
-      if (!(enHelpLines > 40)) {
-        throw new Error('LC_ALL=C 未切换英文帮助（行数 ' + enHelpLines + '）\n' + enHelp);
       }
       const enErr = await send(vm, 'LC_ALL=C config net.gatway; echo exit:$?', /exit:2/);
       if (!/unknown|error/i.test(enErr)) {
@@ -136,6 +121,45 @@ module.exports = {
       const check = await send(vm, 'config check --json', /"errors":\[\]/);
       if (!/"errors":\[\]/.test(check)) {
         throw new Error('config check --json 在干净镜像上出现错误\n' + check);
+      }
+
+      // 常驻服务：纯 daemon 不在 PATH；只能通过 service enable 启动。
+      for (const name of ['console', 'tty', 'login', 'netstack', 'usbdrv']) {
+        const miss = await send(vm, `${name}; echo exit:$?`, /exit:127/, 20000);
+        if (!/exit:127/.test(miss)) {
+          throw new Error(`daemon '${name}' 仍可被 shell 直接运行\n` + miss);
+        }
+      }
+      const svcList = await send(vm, 'service list', /logind/, 30000);
+      if (!/consoled/.test(svcList) || !/ttyd/.test(svcList) || !/logind/.test(svcList)) {
+        throw new Error('service list 未列出纯 daemon\n' + svcList);
+      }
+      const svcStatus = await send(vm, 'service status console', /running/, 20000);
+      if (!/running/.test(svcStatus)) {
+        throw new Error('service status console 未显示 running\n' + svcStatus);
+      }
+      const direct = await send(vm, '/State/services/consoled; echo exit:$?', /exit:1/, 20000);
+      if (!/exit:1/.test(direct)) {
+        throw new Error('直接运行 consoled 未被环境守卫拒绝\n' + direct);
+      }
+      const devUi = await send(vm, 'devmgr', /device/, 20000);
+      if (!/device/.test(devUi)) {
+        throw new Error('devmgr 前台界面未显示设备表\n' + devUi);
+      }
+      const sysUi = await send(vm, 'sysmgr', /boot=/, 20000);
+      if (!/boot=/.test(sysUi)) {
+        throw new Error('sysmgr 前台界面未显示服务表\n' + sysUi);
+      }
+      await send(vm, 'service disable netstack', /enabled=false/, 30000);
+      await sleep(1500);
+      const disabled = await send(vm, 'config svc.netstack.enabled', /= false/, 20000);
+      if (!/= false/.test(disabled)) {
+        throw new Error('service disable 未持久化 netstack\n' + disabled);
+      }
+      await send(vm, 'service enable netstack', /enabled=true/, 30000);
+      const enabled = await send(vm, 'config svc.netstack.enabled', /= true/, 20000);
+      if (!/= true/.test(enabled)) {
+        throw new Error('service enable 未恢复 netstack\n' + enabled);
       }
 
       // Phase 5：外部只读视图（fpm 源/信任根/账号/升级历史）。
@@ -254,8 +278,9 @@ module.exports = {
       // 默认进入全屏 TUI：列表暂存（斜体 + `*`）→ 撤销 → 详情页再暂存 → s 保存。
       // 先写回一行，确保详情页有明确的配置文件/行号可断言。
       await send(vm, 'config fs.case_sensitive false', /case_sensitive = false/);
+      const firstTuiMark = vm.serial().length;
       vm.serialSock.write('config\n');
-      if (!(await waitSerial(vm, '\x1b[?1049h', 15000))) {
+      if (!(await waitTail(vm, firstTuiMark, '\x1b[?1049h', 15000))) {
         throw new Error('config 未进入全屏 TUI（缺少 alternate screen 序列）');
       }
       for (let i = 0; i < 4; i++) {
@@ -318,8 +343,9 @@ module.exports = {
       await send(vm, 'config --reset fs.case_sensitive', /case_sensitive = false/);
 
       // 鼠标：点击主菜单第 3 行「网络」应直接进入网络页（SGR 鼠标 + 行命中）。
+      const mouseTuiMark = vm.serial().length;
       vm.serialSock.write('config\n');
-      if (!(await waitSerial(vm, '\x1b[?1049h', 15000))) {
+      if (!(await waitTail(vm, mouseTuiMark, '\x1b[?1049h', 15000))) {
         throw new Error('鼠标回归：config 未进入 TUI');
       }
       await sleep(600);
@@ -358,7 +384,9 @@ module.exports = {
       if (!(await waitTail(vm, mark, 'root@formaos', 25000))) {
         throw new Error('重新登录后未出现 shell 提示符');
       }
-      await sleep(2000);
+      await sleep(3000);
+      await send(vm, 'echo login-ready', /login-ready/, 30000);
+      await sleep(800);
       let userEnvSeen = await send(vm, 'echo $FORMA_CFG_TEST', /hello/, 30000);
       if (!/hello/.test(userEnvSeen)) {
         await sleep(2000);

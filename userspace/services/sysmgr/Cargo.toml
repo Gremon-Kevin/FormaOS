@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 libc = { path = "../../libs/libc" }
+libservice = { path = "../../libs/libservice" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
 abi = { path = "../../../shared/abi" }
 [[bin]]

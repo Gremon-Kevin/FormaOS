@@ -8,6 +8,7 @@ name = "usbdrv"
 path = "src/main.rs"
 
 [dependencies]
+libservice = { path = "../../../userspace/libs/libservice" }
 libc = { path = "../../../userspace/libs/libc" }
 libsystem-sys = { path = "../../../userspace/libs/libsystem/sys" }
 abi = { path = "../../../shared/abi" }

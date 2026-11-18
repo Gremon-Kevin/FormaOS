@@ -11,6 +11,13 @@ name = "libc"
 version = "0.2.189"
 
 [[package]]
+name = "libservice"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libsystem-sys"
 version = "0.1.0"
 dependencies = [
@@ -23,6 +30,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "libc",
+ "libservice",
  "libsystem-sys",
 ]
 

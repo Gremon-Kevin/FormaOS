@@ -254,6 +254,9 @@ fn hid_pump() -> u32 {
 }
 
 fn main() {
+    if !libservice::require("usbdrv") {
+        std::process::exit(1);
+    }
     // 启动归因遥测:main 进入时刻(墙内单调钟;dbg 串口)。
     {
         let ms = kapi::now_ns() / 1_000_000;

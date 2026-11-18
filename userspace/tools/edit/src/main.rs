@@ -405,8 +405,6 @@ fn main() {
     if title_n > 0 { tty_set_title(&ed.filename[..title_n]); }
     ed.render();
 
-    let mut want_quit = false;
-
     loop {
         let mut key = tui.read_key();
         if let Key::Mouse(event) = key {
@@ -442,9 +440,12 @@ fn main() {
 
         match key {
             Key::Ctrl(b'q') => {
-                if ed.dirty && !want_quit {
-                    want_quit = true;
-                    ed.set_msg(b"Unsaved changes! Ctrl-Q again to quit.");
+                if ed.dirty
+                    && !tui.confirm_dialog(
+                        "Unsaved changes",
+                        "Discard unsaved changes and quit?",
+                    )
+                {
                     ed.render();
                     continue;
                 }
@@ -471,7 +472,6 @@ fn main() {
             _ => {}
         }
 
-        want_quit = false;
         ed.render();
     }
 }

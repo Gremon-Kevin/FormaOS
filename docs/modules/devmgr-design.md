@@ -195,7 +195,7 @@ devmgr_device_watch(DeviceClass) -> EventStream               // 订阅上线/�
 ### 管理/调试侧（开发便利）
 
 ```rust
-devlist() -> Vec<DeviceStatus>       // 全量设备与状态
+devmgr devlist / devmgr（shell） -> 设备表   // 原独立 devlist 已并入 devmgr
 devmgr_status(&DeviceId) -> DeviceStatus // 单设备详情（通道、驱动、错误）
 devmgr_reset(&DeviceId)                  // 手动复位
 devmgr_bind(&DeviceId, &DriverName)      // 手动绑定（调试）

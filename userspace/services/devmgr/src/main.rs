@@ -669,8 +669,66 @@ fn cli_nul(s: &[u8]) {
     cli_out(&s[..end]);
 }
 
+fn cli_devlist() {
+    const REC: usize = 44; // name[24] + class/state/kernel/active/slot
+    const MAX: usize = 16;
+    let mut hdr = [0u8; 4];
+    let n = unsafe { libsystem::api::devlist(hdr.as_mut_ptr(), 0) };
+    if n < 0 {
+        cli_out(b"[devmgr] devlist failed\n");
+        return;
+    }
+    let count = u32::from_le_bytes(hdr) as usize;
+    if count == 0 {
+        cli_out(b"no devices\n");
+        return;
+    }
+    let mut buf = [0u8; 4 + MAX * REC];
+    let got = unsafe { libsystem::api::devlist(buf.as_mut_ptr(), MAX) };
+    if got < 0 {
+        cli_out(b"[devmgr] devlist read failed\n");
+        return;
+    }
+    cli_out(b"device          class     state     kind\n");
+    for i in 0..count.min(MAX) {
+        let rec = &buf[4 + i * REC..4 + i * REC + REC];
+        let name = &rec[..24];
+        let class = u32::from_le_bytes(rec[24..28].try_into().unwrap());
+        let state = u32::from_le_bytes(rec[28..32].try_into().unwrap());
+        let kernel = u32::from_le_bytes(rec[32..36].try_into().unwrap());
+        cli_nul(name);
+        for _ in name.iter().position(|&b| b == 0).unwrap_or(24)..16 {
+            cli_out(b" ");
+        }
+        cli_out(match class {
+            0 => b"console ",
+            1 => b"keyboard",
+            2 => b"block   ",
+            3 => b"display ",
+            4 => b"timer   ",
+            5 => b"network ",
+            6 => b"audio   ",
+            _ => b"unknown ",
+        });
+        cli_out(b" ");
+        cli_out(match state {
+            0 => b"present",
+            1 => b"bound  ",
+            2 => b"ready  ",
+            3 => b"faulted",
+            _ => b"unknown",
+        });
+        cli_out(b" ");
+        cli_out(if kernel != 0 { b"kernel" } else { b"user  " });
+        cli_out(b"\n");
+    }
+}
+
 fn cli_main(cmd: &str, arg: Option<&str>) {
     match cmd {
+        "devlist" => {
+            cli_devlist();
+        }
         "ls" => {
             // 原生 roster：NS_LIST_EX 过滤 dev/ 前缀条目
             let mut entries = [[0u8; 128]; 32];
@@ -781,6 +839,13 @@ fn main() {
     let _ = ai.next();
     if let Some(cmd) = ai.next() {
         cli_main(&cmd, ai.next().as_deref());
+        return;
+    }
+    if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("devmgr") {
+        // 与 sysmgr 一样是“守护进程 + 管理界面”一体：shell 直接运行
+        // 只展示设备视图，不常驻。
+        cli_main("devlist", None);
+        cli_out(b"devmgr: daemon mode is managed by `service enable devmgr`\n");
         return;
     }
     let mut nodes = [DeviceNode { name: [0; DEV_NAME_LEN], class: 0, state: 0, kernel: 0, active: 0, slot: 0 }; MAX_DEVICES];

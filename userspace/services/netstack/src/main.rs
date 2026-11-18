@@ -178,6 +178,9 @@ impl<'a> TxToken for NetTxToken<'a> {
 }
 
 fn main() {
+    if !libservice::require("netstack") {
+        std::process::exit(1);
+    }
     klog("[netstack] service started\n");
 
     // devmgr 登记

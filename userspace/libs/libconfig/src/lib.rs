@@ -291,7 +291,7 @@ const DEFAULT_ENV: &[(&str, &str)] = &[
         "LS_COLORS",
         "di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44",
     ),
-    ("PATH", "/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/System/bin"),
+    ("PATH", "/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin"),
     ("RUST_BACKTRACE", "1"),
     ("TERM", "xterm-256color"),
     ("TERMINFO", "/System/share/terminfo"),

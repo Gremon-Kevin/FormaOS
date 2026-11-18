@@ -4,12 +4,12 @@
 
 ### 命令结构与多调用二进制
 
-FPM 是 Forma Package Manager 的统一入口，单个二进制位于 `/Apps/system/fpm`，通过 **BusyBox/uutils 多调用模式**对外暴露三个 namespace：`fpm`、`system`、`service`。`/Apps/system/system` 与 `/Apps/system/service` 是指向同一 inode 的硬链接，二进制启动时按 `argv[0]` 派发到对应 namespace：
+FPM 是 Forma Package Manager 的统一入口，单个二进制位于 `/System/bin/fpm`，通过 **BusyBox/uutils 多调用模式**对外暴露三个 namespace：`fpm`、`system`、`service`。`/Apps/system/service` 与 `/Apps/system/tools/service` 是指向同一 inode 的硬链接，二进制启动时按 `argv[0]` 派发到对应 namespace：
 
 ```
-/Apps/system/fpm      ← 单一二进制（链接 libfpm_core）
-/Apps/system/system ← 硬链接到 /Apps/system/fpm，argv[0]=="system" 时进入 system namespace
-/Apps/system/service ← 硬链接到 /Apps/system/fpm，argv[0]=="service" 时进入 service namespace
+/System/bin/fpm           ← 单一二进制（链接 libfpm_core）
+/Apps/system/service      ← 硬链接，argv[0]=="service" 时进入 service namespace
+/Apps/system/tools/service ← 同上（tools 在 PATH 中，脚本也可用）
 ```
 
 因此以下两种写法等价：

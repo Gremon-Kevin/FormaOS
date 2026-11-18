@@ -159,6 +159,83 @@ impl Tui {
         matches!(self.read_key(), Key::Char('y') | Key::Char('Y'))
     }
 
+    /// 模态确认框：Yes/No 按钮，方向键/鼠标选择，Enter 确认，Esc 取消。
+    /// 默认选中 No；`title`/`message` 由调用者本地化。
+    pub fn confirm_dialog(&self, title: &str, message: &str) -> bool {
+        let cols = self.cols.max(24);
+        let rows = self.rows.max(8);
+        let text_w = width(title).max(width(message)).clamp(12, cols.saturating_sub(10));
+        let box_w = text_w + 6;
+        let box_h = 6usize;
+        let x = (cols - box_w) / 2;
+        let y = (rows - box_h) / 2;
+        let yes = "[ Yes ]";
+        let no = "[ No ]";
+        let gap = 2usize;
+        let buttons_w = width(yes) + gap + width(no);
+        let bx = x + (box_w.saturating_sub(buttons_w)) / 2;
+        let by = y + box_h - 2;
+        let mut selected = 1usize; // 默认 No
+        loop {
+            let mut out = String::new();
+            let line = |row: usize, text: &str| {
+                format!("\x1b[{};{}H{}\x1b[0m", row + 1, x + 1, text)
+            };
+            out.push_str(&format!("\x1b[{};{}H┌", y + 1, x + 1));
+            out.push_str(&"─".repeat(box_w.saturating_sub(2)));
+            out.push_str("┐");
+            out.push_str(&format!("\x1b[{};{}H│", y + 2, x + 1));
+            out.push_str(&" ".repeat(box_w.saturating_sub(2)));
+            out.push_str("│");
+            out.push_str(&line(y + 1, &format!("│ {}", pad_to(&truncate(title, text_w), text_w))));
+            out.push_str(&line(y + 2, &format!("│ {}", pad_to(&truncate(message, text_w), text_w))));
+            // 空行 + 分隔
+            out.push_str(&line(y + 3, &format!("│ {}", " ".repeat(text_w))));
+            out.push_str(&line(y + 4, &format!("│ {}", " ".repeat(text_w))));
+            // 按钮行（整行反显选中项）
+            let yes_text = if selected == 0 {
+                format!("\x1b[7m{yes}\x1b[27m")
+            } else {
+                yes.to_string()
+            };
+            let no_text = if selected == 1 {
+                format!("\x1b[7m{no}\x1b[27m")
+            } else {
+                no.to_string()
+            };
+            let pad = box_w
+                .saturating_sub(4)
+                .saturating_sub(width(yes) + gap + width(no));
+            let buttons = format!("{}{}{}{}", yes_text, " ".repeat(gap), no_text, " ".repeat(pad));
+            out.push_str(&line(by, &format!("│ {} │", buttons)));
+            out.push_str(&format!("\x1b[{};{}H└", y + box_h - 1, x + 1));
+            out.push_str(&"─".repeat(box_w.saturating_sub(2)));
+            out.push('┘');
+            out.push_str("\x1b[0m");
+            self.raw(&out);
+            match self.read_key() {
+                Key::Left | Key::Right | Key::Char('\t') => selected ^= 1,
+                Key::Enter => return selected == 0,
+                Key::Esc | Key::CtrlC => return false,
+                Key::Char('y') | Key::Char('Y') => return true,
+                Key::Char('n') | Key::Char('N') => return false,
+                Key::Mouse(event) if !event.release && event.wheel == 0 => {
+                    if event.y == by {
+                        if event.x >= bx && event.x < bx + width(yes) {
+                            return true;
+                        }
+                        if event.x >= bx + width(yes) + gap
+                            && event.x < bx + width(yes) + gap + width(no)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn draw_bar(&self, text: &str) {
         let rows = self.rows.max(6);
         let cols = self.cols.max(20);
@@ -378,6 +455,11 @@ pub fn hit(buttons: &[Button], x: usize) -> Option<Key> {
 
 pub fn width(text: &str) -> usize {
     text.chars().map(char_width).sum()
+}
+
+fn pad_to(text: &str, target: usize) -> String {
+    let used = width(text);
+    format!("{}{}", text, " ".repeat(target.saturating_sub(used)))
 }
 
 pub fn char_width(ch: char) -> usize {

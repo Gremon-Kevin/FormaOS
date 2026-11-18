@@ -154,7 +154,19 @@ fn usage() {
 }
 
 fn main() -> ExitCode {
-    let raw = env::args().skip(1).collect::<Vec<_>>();
+    let all = env::args().collect::<Vec<_>>();
+    let invoked = all
+        .first()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("fpm")
+        .to_string();
+    let mut raw = all.into_iter().skip(1).collect::<Vec<_>>();
+    // BusyBox 式多调用：/Apps/system/service 是 fpm 的硬链接，
+    // argv[0]=="service" 时前缀默认就是 service 子命令。
+    if invoked == "service" || invoked == "system" {
+        raw.insert(0, invoked.clone());
+    }
     if raw.first().map(String::as_str) == Some("--help") || raw.first().map(String::as_str) == Some("-h") { usage(); return ExitCode::SUCCESS; }
     if raw.first().map(String::as_str) == Some("--version") || raw.first().map(String::as_str) == Some("-V") { println!("fpm {}", env!("CARGO_PKG_VERSION")); return ExitCode::SUCCESS; }
     let args = match Args::parse(raw) { Ok(args) => args, Err(error) => { eprintln!("fpm: {}", error.message); return ExitCode::from(error.code); } };
@@ -603,26 +615,230 @@ fn cmd_lease_probe(values: &[String]) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "forma")]
+fn sysmgr_ctl(action: &str, name: &str) -> std::result::Result<(), String> {
+    extern "C" {
+        fn ns_lookup(name: *const u8, cap: *mut u32) -> i64;
+        fn port_send(cap: i64, ptr: *const u8, len: u32, caps: *const u32, count: u32) -> i64;
+    }
+    let mut cap: u32 = 0;
+    let rc = unsafe { ns_lookup(b"svc:ctl\0".as_ptr(), &mut cap) };
+    if rc < 0 {
+        return Err("sysmgr control port unavailable".to_string());
+    }
+    let payload = format!("{action} {name}");
+    let rc = unsafe {
+        port_send(
+            cap as i64,
+            payload.as_ptr(),
+            payload.len() as u32,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(format!("sysmgr rejected '{payload}' ({rc})"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "forma"))]
+fn sysmgr_ctl(_action: &str, _name: &str) -> std::result::Result<(), String> {
+    Err("sysmgr control is only available on FormaOS".to_string())
+}
+
+fn service_pid(name: &str) -> u32 {
+    let Ok(text) = std::fs::read_to_string(format!("/sys/{name}")) else {
+        return 0;
+    };
+    let Some(rest) = text.trim().strip_prefix("pid=") else {
+        return 0;
+    };
+    rest.chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0)
+}
+
+fn system_service<'a>(
+    snapshot: &'a libconfig::Snapshot,
+    name: &str,
+) -> Option<&'a libconfig::ServiceEntry> {
+    snapshot.service(name)
+}
+
 fn cmd_service(args: &Args, values: &[String]) -> Result<()> {
-    let Some(action) = values.first() else { return Err(CliError::usage("usage: fpm service <list|start|stop|restart|status|reset|enable|disable> [name]")); };
+    let Some(action) = values.first() else {
+        return Err(CliError::usage(
+            "usage: fpm service <list|start|stop|restart|status|reset|enable|disable> [name]",
+        ));
+    };
     let root = args.root();
-    match action.as_str() {
-        "list" => {
-            let entries = lifecycle::list(&root).map_err(CliError::from)?;
-            if args.json() {
-                let mut services = Vec::new();
-                for entry in &entries { if let Ok((_, manifest)) = lifecycle::info(&root, &entry.name) { if manifest.service.is_some() { services.push(serde_json::json!({ "name": entry.name, "bundle_id": entry.bundle_id, "state": "unknown" })); } } }
-                println!("{}", serde_json::to_string_pretty(&services).map_err(|error| CliError::new(1, error.to_string()))?);
-            } else {
-                println!("{:<20} {:<10} {}", "NAME", "STATE", "BUNDLE");
-                for entry in &entries { if let Ok((_, manifest)) = lifecycle::info(&root, &entry.name) { if manifest.service.is_some() { println!("{:<20} {:<10} {}", entry.name, "unknown", entry.bundle_id); } } }
+    let snapshot = libconfig::Snapshot::load();
+    let has_system = snapshot.services.exists && !snapshot.services.entries.is_empty();
+
+    if has_system && action == "list" {
+        if args.json() {
+            let services: Vec<_> = snapshot
+                .services
+                .entries
+                .iter()
+                .map(|service| {
+                    serde_json::json!({
+                        "name": service.name,
+                        "enabled": service.enabled,
+                        "pid": service_pid(&service.name),
+                        "path": service.path,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&services)
+                    .map_err(|error| CliError::new(1, error.to_string()))?
+            );
+        } else {
+            println!("{:<12} {:<8} {:<8} {}", "NAME", "ENABLED", "PID", "PATH");
+            for service in &snapshot.services.entries {
+                println!(
+                    "{:<12} {:<8} {:<8} {}",
+                    service.name,
+                    if service.enabled { "yes" } else { "no" },
+                    service_pid(&service.name),
+                    service.path
+                );
             }
-            Ok(())
         }
-        "enable" => { need(values, 2, "usage: fpm service enable <name>")?; let entry = lifecycle::set_autostart(&root, &values[1], true).map_err(CliError::from)?; println!("service {} autostart on", entry.name); Ok(()) }
-        "disable" => { need(values, 2, "usage: fpm service disable <name>")?; let entry = lifecycle::set_autostart(&root, &values[1], false).map_err(CliError::from)?; println!("service {} autostart off", entry.name); Ok(()) }
-        "start" | "stop" | "restart" | "status" | "reset" => Err(CliError::new(8, "sysmgr unreachable: service lifecycle is owned by sysmgr")),
-        other => Err(CliError::usage(format!("unknown service action: {other}"))),
+        return Ok(());
+    }
+
+    if has_system {
+        let Some(name) = values.get(1) else {
+            return Err(CliError::usage(format!(
+                "usage: fpm service {action} <name>"
+            )));
+        };
+        if system_service(&snapshot, name).is_none() {
+            return Err(CliError::new(
+                1,
+                format!("service '{name}' is not declared in /Config/system/service.conf"),
+            ));
+        }
+        match action.as_str() {
+            "enable" | "disable" => {
+                let enabled = action == "enable";
+                libconfig::write_service(
+                    libconfig::SERVICE_CONF,
+                    name,
+                    "enabled",
+                    Some(if enabled { "true" } else { "false" }),
+                    false,
+                )
+                .map_err(|error| CliError::new(1, error))?;
+                sysmgr_ctl(if enabled { "enable" } else { "disable" }, name)
+                    .map_err(|error| CliError::new(1, error))?;
+                if args.json() {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "name": name, "enabled": enabled, "ok": true })
+                    );
+                } else {
+                    println!("service {name}: enabled={enabled}");
+                }
+                Ok(())
+            }
+            "status" => {
+                let service = system_service(&snapshot, name).unwrap();
+                let pid = service_pid(name);
+                if args.json() {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "name": service.name,
+                            "enabled": service.enabled,
+                            "pid": pid,
+                            "running": pid != 0,
+                            "path": service.path,
+                        })
+                    );
+                } else {
+                    println!("name    {}", service.name);
+                    println!("path    {}", service.path);
+                    println!("enabled {}", if service.enabled { "yes" } else { "no" });
+                    println!("state   {}", if pid != 0 { "running" } else { "stopped" });
+                    println!("pid     {pid}");
+                }
+                Ok(())
+            }
+            "start" | "stop" | "restart" | "reset" => {
+                if action == "reset" {
+                    sysmgr_ctl("stop", name).map_err(|error| CliError::new(1, error))?;
+                    sysmgr_ctl("start", name).map_err(|error| CliError::new(1, error))?;
+                } else {
+                    sysmgr_ctl(&action, name).map_err(|error| CliError::new(1, error))?;
+                }
+                println!("service {name}: {action}");
+                Ok(())
+            }
+            other => Err(CliError::usage(format!("unknown service action: {other}"))),
+        }
+    } else {
+        // 宿主/无 service.conf 时保留旧的 bundle autostart 视图。
+        match action.as_str() {
+            "list" => {
+                let entries = lifecycle::list(&root).map_err(CliError::from)?;
+                if args.json() {
+                    let mut services = Vec::new();
+                    for entry in &entries {
+                        if let Ok((_, manifest)) = lifecycle::info(&root, &entry.name) {
+                            if manifest.service.is_some() {
+                                services.push(serde_json::json!({
+                                    "name": entry.name,
+                                    "bundle_id": entry.bundle_id,
+                                    "state": "unknown",
+                                }));
+                            }
+                        }
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&services)
+                            .map_err(|error| CliError::new(1, error.to_string()))?
+                    );
+                } else {
+                    println!("{:<20} {:<10} {}", "NAME", "STATE", "BUNDLE");
+                    for entry in &entries {
+                        if let Ok((_, manifest)) = lifecycle::info(&root, &entry.name) {
+                            if manifest.service.is_some() {
+                                println!("{:<20} {:<10} {}", entry.name, "unknown", entry.bundle_id);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "enable" => {
+                need(values, 2, "usage: fpm service enable <name>")?;
+                let entry =
+                    lifecycle::set_autostart(&root, &values[1], true).map_err(CliError::from)?;
+                println!("service {} autostart on", entry.name);
+                Ok(())
+            }
+            "disable" => {
+                need(values, 2, "usage: fpm service disable <name>")?;
+                let entry =
+                    lifecycle::set_autostart(&root, &values[1], false).map_err(CliError::from)?;
+                println!("service {} autostart off", entry.name);
+                Ok(())
+            }
+            "start" | "stop" | "restart" | "status" | "reset" => Err(CliError::new(
+                8,
+                "sysmgr unreachable: service lifecycle is owned by sysmgr",
+            )),
+            other => Err(CliError::usage(format!("unknown service action: {other}"))),
+        }
     }
 }
 
