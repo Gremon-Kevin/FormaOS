@@ -1,7 +1,11 @@
 # 0007 devmgr / sysmgr 管理界面（前台程序）
 
-> 状态：设计稿，2026-11-18。本文是 devmgr / sysmgr 前台管理程序的唯一 UI/交互基线；
+> 状态：设计稿，2026-11-19。本文是 devmgr / sysmgr 前台管理程序的唯一 UI/交互基线；
 > 实现前先改本文，再改代码。
+>
+> UI 基线：与 `userspace/tools/config` 相同的 `libtui` 帧、页栈、底栏、鼠标
+> 与模态确认；区别仅在于所有动作改成“选中后用 Space/Enter 切换/执行”的
+> 操作项，不使用字母动作快捷键。
 
 ## 0. 一句话
 
@@ -259,10 +263,23 @@ start/stop/restart 和设备绑定。
 
 ### 6.1 框架
 
-- 共用 `libtui`：alternate screen、raw termios、SGR 鼠标、按钮命中、模态确认。
-- 全屏铺满；顶栏面包屑 + 右侧上下文；底栏唯一状态/操作栏。
-- 配色沿用 A：底栏 `#202840`；不铺全局背景色。
+**直接复用 `config` 程序的 TUI 结构**，不另造一套：
+
+- `libtui::Tui::enter` + `Tui::frame(lines, highlight, italic, menu, status)`：
+  内容行、当前行反显、未保存行斜体、唯一底栏（左键位/右上下文）。
+- 页栈（`Vec<Page>`）+ `Esc`/`←`/`Backspace` 返回；`q`/`Ctrl-C` 用
+  `confirm_dialog` 做模态退出确认（Yes/No，默认 No）。
+- 列表页：顶部标题行（左标题、右上下文），固定列宽，右侧状态列；
+  鼠标点行选中、双击进入详情。
+- 详情页：字段区 + 操作项区；未保存/暂存项用 `*` + 斜体，状态栏显示
+  `N 项未保存`。
+- 危险动作（停用关键服务、重置设备、解绑在用设备、回滚）统一走
+  `confirm_dialog`，不使用底栏 `[y/N]`。
+- 配色沿用 `config`：底栏 `#202840`；不铺全局背景色。
 - 支持 `--ascii`、`NO_COLOR=1`、窄终端折行/截断。
+
+与 `config` 的唯一刻意差异：`config` 的编辑动作使用 `e/s/u` 字母键；
+本管理界面**不使用动作字母键**，所有动作放在详情页操作项列表中（见 6.2.1）。
 
 ### 6.2 键位
 
@@ -270,23 +287,55 @@ start/stop/restart 和设备绑定。
 |---|---|
 | `↑/↓` `j/k` | 移动 |
 | `PgUp/PgDn` `Home/End` | 翻页/首尾 |
-| `Enter` / `→` | 进入详情/执行当前按钮 |
+| `Enter` / `→` | 列表：进入详情；操作项：执行/切换；选择项：打开选择器 |
+| `Space` | 切换当前选中的开关/操作项（等同在该项上按 Enter） |
 | `Esc` / `←` / `0` | 返回上一级；主页面退出需确认 |
 | `Tab` / `1..3` | 切换页面/分组 |
-| `s` | start（启动） |
-| `x` | stop（停止） |
-| `r` | restart（重启） |
-| `e` | enable/disable（仅 sysmgr，root） |
-| `o` | 编辑 order（仅 sysmgr，root） |
-| `l` | 日志/最近退出（sysmgr） |
-| `b` / `u` / `R` | bind / unbind / reset（devmgr，root） |
 | `?` | 帮助 |
 | `q` / `Ctrl-C` | 退出（危险/未保存状态确认） |
+
+**不再使用动作字母快捷键**：`s/x/r/e/o/l/b/u/R` 这类按键全部取消。
+所有会改变状态的操作都放进详情页的**操作项列表**，用方向键选中后按
+`Space`/`Enter` 切换或执行。
+
+### 6.2.1 操作项（开关 / 动作 / 选择）
+
+详情页底部固定一块“操作”区域，渲染方式与 `config` 的列表/详情一致：
+固定列宽、当前行反显、右侧状态列；每行是一个可选项：
+
+```text
+  操作
+> 运行状态   [running]        Space 启动/停止
+  重启       [执行]           Enter
+  开机启动   [on]             Space 切换（root）
+  启动顺序   [30]             Enter 编辑（root）
+  日志       [查看]           Enter
+```
+
+三种类型：
+
+| 类型 | 显示 | 交互 |
+|---|---|---|
+| 开关 toggle | `[on]` / `[off]` / `[已绑定]` / `[未绑定]` | `Space`/`Enter` 切换 |
+| 动作 action | `[执行]` | `Enter` 执行；危险动作先弹确认 |
+| 选择 choice | `[usbdrv >]` | `Enter` 打开选择列表，选中后回填 |
+
+规则：
+
+- 只读/无权限的项显示 `[—]` 并跳过，不响应 `Space`/`Enter`。
+- 开关切换后必须回读状态；失败则恢复原值并显示 errno。
+- 绑定/解绑是同一个开关的两个状态：已绑定 → `Space` 解绑；未绑定 →
+  `Space` 打开驱动选择器并绑定。
+- 重置、停用关键服务等不可逆动作放在 action 行，必须走 `config` 同款
+  Yes/No 模态确认。
+- 暂存改动（如启动顺序）在行尾加 `*`、整行斜体；状态栏显示
+  `N 项未保存`，保存/撤销作为操作项，不使用 `s/u` 字母键。
+- 鼠标：单击行选中，单击开关区域切换，单击 action 执行，双击列表行进详情。
 
 鼠标：
 
 - 单击列表行 = 选中；再次单击/双击 = 进入详情。
-- 底栏按钮单击 = 对应动作。
+- 操作项点击同 `Space`/`Enter`。
 - 危险动作点击后弹模态确认（Yes/No，默认 No）。
 - 鼠标滚动 = 列表滚动/日志滚动。
 
@@ -315,8 +364,7 @@ start/stop/restart 和设备绑定。
      tty          root   yes      running   6    20      yes
      login        root   yes      running   7    30      yes
   ────────────────────────────────────────────────────────────────
-  ↑↓ 移动  Enter 详情  s 启动  x 停止  r 重启  e 启停  o 顺序
-  l 日志  Tab 分组  Esc 返回  q 退出
+  ↑↓ 移动  Enter 详情  Tab 分组  Esc 返回  q 退出
 ```
 
 字段：
@@ -343,14 +391,21 @@ start/stop/restart 和设备绑定。
   pid       7
   最近退出  0（signal 0），重启 0 次
   ────────────────────────────────────────────────────────────────
-  s 启动  x 停止  r 重启  e 启停  o 顺序  l 日志
-  Esc/← 返回  q 退出
+  操作
+> 运行状态   [running]      Space 启动/停止
+  重启       [执行]         Enter
+  开机启动   [on]           Space 切换（root）
+  启动顺序   [30]           Enter 编辑（root）
+  日志       [查看]         Enter
+  ────────────────────────────────────────────────────────────────
+  ↑↓ 选择  Space/Enter 切换  Esc/← 返回  q 退出
 ```
 
 只读/owner 模式：
 
-- 普通 owner 只显示 `s/x/r/l`；`e/o` 隐藏或置灰。
-- 其他用户只显示只读字段和日志摘要。
+- 普通 owner 只启用 `运行状态`、`重启`、`日志`；`开机启动`/`启动顺序`
+  显示 `[—]`。
+- 其他用户所有操作项都显示 `[—]`，只保留只读字段和日志摘要。
 
 ### 7.3 启动顺序编辑
 
@@ -366,11 +421,16 @@ start/stop/restart 和设备绑定。
     tty         30      4
     login       50      5
   ────────────────────────────────────────────────────────────────
-  ↑↓ 选择  +/- 调整  Enter 输入 order  r 预览  s 保存  Esc 取消
+  操作
+> 保存        [执行]    Enter 写入 service.conf
+  预览        [执行]    Enter 重新计算最终顺序
+  重新载入    [执行]    Enter 丢弃改动
+  ────────────────────────────────────────────────────────────────
+  ↑↓ 选择  Enter 编辑 order/执行  Esc 取消
 ```
 
-- 只在内存预览，`s` 才写 `service.conf`；冲突/外部修改拒绝并提示。
-- 关键服务（devmgr/console/tty/login）顺序改动需要二次确认。
+- 只在内存预览，选中 `保存` 并执行才写 `service.conf`；冲突/外部修改拒绝并提示。
+- 关键服务（devmgr/console/tty/login）顺序改动保存前弹确认。
 - 保存后通过管理协议通知 sysmgr；重启后生效的提示必须显示。
 
 ### 7.4 日志 / 最近退出
@@ -382,7 +442,11 @@ start/stop/restart 和设备绑定。
   2026-11-18 11:02:03 /dev/pts/0 open
   2026-11-18 11:20:11 exited code=0 signal=0
   ────────────────────────────────────────────────────────────────
-  ↑↓/PgUp/PgDn 滚动  f 跟随  c 清空（root）  Esc 返回
+  操作
+> 跟随        [on]      Space 切换
+  清空        [执行]    Enter（root）
+  ────────────────────────────────────────────────────────────────
+  ↑↓/PgUp/PgDn 滚动  Space/Enter 操作  Esc 返回
 ```
 
 日志按 offset 拉取，UI 不直接读 daemon 内存；ring 大小 64 KiB。
@@ -401,13 +465,12 @@ start/stop/restart 和设备绑定。
   usbmouse     keyboard   ready     user    1
   ahci         block      ready     kernel  2
   ────────────────────────────────────────────────────────────────
-  ↑↓ 移动  Enter 详情  b 绑定  u 解绑  R 重置  Tab 分组
-  Esc 返回  q 退出
+  ↑↓ 移动  Enter 详情  Tab 分组  Esc 返回  q 退出
 ```
 
 - `kind`: kernel / user。
 - 状态颜色：present/bound/ready/faulted。
-- 设备刷新：`F5` 或 `r`（与重启区分，devmgr 用 `F5`）。
+- 设备刷新：`F5`；刷新是导航/查看动作，不占用字母操作键。
 
 ### 8.2 驱动 / 服务视图与生命周期
 
@@ -423,8 +486,7 @@ start/stop/restart 和设备绑定。
   netstack     network    0.1.0    ready    1     user
   ahci         block      0.1.0    kernel   -     kernel
   ────────────────────────────────────────────────────────────────
-  Enter 详情  s 启动  x 停止  r 重启  v 版本（只读）
-  b 绑定  u 解绑  R 重置  Tab 分组  Esc 返回
+  Enter 详情  Tab 分组  Esc 返回
   # 驱动包的增删/升级/回滚由 fpm 系统包负责
 ```
 
@@ -442,8 +504,14 @@ start/stop/restart 和设备绑定。
   路径      /System/drivers/kernel/xhci.kmod
   设备      usb0, usbmouse
   ────────────────────────────────────────────────────────────────
-  s 启动  x 停止  r 重启  v 版本（只读）  b 绑定  u 解绑
-  R 重置设备  Esc 返回
+  操作
+> 运行状态   [running]        Space 启动/停止
+  重启       [执行]           Enter
+  绑定状态   [已绑定: usbdrv]  Space 解绑 / 选择驱动
+  重置设备   [执行]           Enter
+  版本       [0.1.0]          Enter 只读详情
+  ────────────────────────────────────────────────────────────────
+  ↑↓ 选择  Space/Enter 操作  Esc 返回
   驱动包增删/升级/回滚：fpm system upgrade / rollback
 ```
 
@@ -463,8 +531,8 @@ start/stop/restart 和设备绑定。
 - **清单原子性**：`kmods.manifest` 必须和 kmod 文件由同一个系统包/系统更新
   一起替换；否则内核按 sha256 拒绝装载。
 - **devmgr 负责运行态**：`start` / `stop` / `restart` 控制驱动进程/服务实例；
-  用户态驱动走 sysmgr 服务生命周期，内核 kmod 在内核支持运行时装载前只返回
-  `reboot required`。
+  用户态驱动走 sysmgr 服务生命周期；内核 kmod 通过 `SYS_KMOD_LOAD` /
+  `SYS_KMOD_UNLOAD` 控制，活跃设备返回 `EBUSY`。
 - **devmgr 负责设备侧**：`bind` / `unbind` / `reset`；执行前检查 refs 和设备状态，
   解绑正在使用的设备或重置驱动需要二次确认。
 - devmgr 不写任何驱动包/版本文件；状态来自驱动注册表和
@@ -506,13 +574,17 @@ start/stop/restart 和设备绑定。
   slot      1
   namespace dev/usbmouse
   ────────────────────────────────────────────────────────────────
-  b 绑定  u 解绑  R 重置  Esc 返回
+  操作
+> 绑定状态   [已绑定: usbdrv]  Space 解绑 / 选择驱动
+  重置设备   [执行]           Enter
+  ────────────────────────────────────────────────────────────────
+  ↑↓ 选择  Space/Enter 操作  Esc 返回
 ```
 
 危险动作：
 
-- 解绑正在使用的设备、重置驱动：模态确认，默认 No。
-- 非 root：动作隐藏，顶部“只读”。
+- 解绑正在使用的设备、重置设备：走 `config` 同款 Yes/No 模态确认，默认 No。
+- 非 root：操作项显示 `[—]`，顶部“只读”。
 - 失败显示 errno，不改变列表状态。
 
 ## 9. 子命令 / JSON
@@ -570,28 +642,30 @@ devmgr 只读设备/驱动/kmod 状态；不写驱动包或版本文件。
   - 服务声明仍由 `service.conf`/镜像决定，fpm 不直接改 sysmgr 内存。
 
 驱动包同样由 fpm 管理：它是普通系统包，安装/升级/回滚复用系统包事务；
-devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时启停在
-内核支持前由 devmgr 明确返回 `reboot required`，不能假装已生效。
+devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 通过
+`SYS_KMOD_LOAD`/`SYS_KMOD_UNLOAD` 控制，活跃设备返回 `EBUSY`。
 
 ## 11. 测试计划
 
 ### 11.1 sysmgr
 
-- TUI：列表/详情/日志/顺序页渲染；方向键、Tab、鼠标点行、点底栏按钮。
-- root：start/stop/restart/enable/disable/order 生效；service.conf 行级保留注释。
+- TUI：列表/详情/日志/顺序页渲染；方向键、Tab、鼠标点行、操作项切换。
+- root：在详情页用 Space/Enter 操作 start/stop/restart/enable/order；
+  service.conf 行级保留注释。
 - owner：user1 只能操作 owner=user1 的服务；不能 enable/order；伪造 token 被拒绝。
-- 关键服务停用：二次确认；拒绝时状态不变。
+- 关键服务停用：模态确认；拒绝时状态不变。
 - 失败路径：sysmgr 不可达、外部修改 service.conf、日志为空。
+- 动作项全部通过选中后 Space/Enter 触发，不依赖 s/x/r/e/o/l 字母键。
 
 ### 11.2 devmgr
 
 - 设备表/驱动/命名空间渲染；`devmgr devices` 与 TUI 同数据。
 - `devmgr kmods` 显示清单版本、装载状态、hash、错误原因。
 - `devmgr kmod-unload`：空闲模块成功并显示 `disabled`；活跃设备返回 `EBUSY`。
-- root bind/unbind/reset 成功/失败；危险确认。
-- root `driver start/stop/restart`：用户态驱动立即生效；kmod 返回
-  `reboot required` 且状态标为 `pending-reboot`。
-- 非 root 只读；鼠标点击按钮。
+- root bind/unbind/reset 通过设备详情的操作项切换/执行，危险动作模态确认。
+- root `driver start/stop/restart`：用户态驱动立即生效；kmod 活跃设备返回
+  `EBUSY`，空闲模块可 load/unload。
+- 非 root 只读，操作项显示 `[—]`；鼠标点击操作项等同 Space/Enter。
 - 设备热插拔后刷新。
 
 ### 11.3 kmod 装载
