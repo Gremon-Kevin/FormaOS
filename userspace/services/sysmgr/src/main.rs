@@ -697,7 +697,7 @@ fn tui_is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn load_service_views() -> (Vec<ServiceView>, String) {
+fn load_service_views() -> (Vec<ServiceView>, String, String) {
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
     let mut boot = [0usize; MAX_SERVICES];
@@ -708,6 +708,12 @@ fn load_service_views() -> (Vec<ServiceView>, String) {
         .map(|&i| buf_string(&services[i].name))
         .collect::<Vec<_>>()
         .join(" → ");
+    let ondemand_names = services[..n]
+        .iter()
+        .filter(|svc| svc.is_ondemand())
+        .map(|svc| buf_string(&svc.name))
+        .collect::<Vec<_>>()
+        .join("、");
     let views = services[..n]
         .iter()
         .map(|svc| {
@@ -725,12 +731,13 @@ fn load_service_views() -> (Vec<ServiceView>, String) {
             }
         })
         .collect();
-    (views, boot_names)
+    (views, boot_names, ondemand_names)
 }
 
 fn build_list(
     views: &[ServiceView],
     boot: &str,
+    ondemand: &str,
     cols: usize,
 ) -> (Vec<String>, Vec<usize>, String, String) {
     let mut lines = Vec::new();
@@ -741,7 +748,10 @@ fn build_list(
         cols,
     ));
     lines.push(tui_rule(cols));
-    lines.push(format!("  boot  {boot}"));
+    lines.push(format!("  {}", tui_pad("开机顺序", 10)) + boot);
+    if !ondemand.is_empty() {
+        lines.push(format!("  {}", tui_pad("按需启动", 10)) + ondemand);
+    }
     lines.push(String::new());
     lines.push(tui_columns(&[
         ("名称", 14),
@@ -1009,9 +1019,9 @@ fn tui_main(mut tui: Tui) -> i32 {
     let mut message: Option<String> = None;
 
     loop {
-        let (views, boot) = load_service_views();
+        let (views, boot, ondemand) = load_service_views();
         let (lines, selectable, menu, default_status) = match &page {
-            TuiPage::List => build_list(&views, &boot, tui.cols()),
+            TuiPage::List => build_list(&views, &boot, &ondemand, tui.cols()),
             TuiPage::Detail(name) => match views.iter().find(|view| &view.name == name) {
                 Some(view) => build_detail(view, tui.cols()),
                 None => {
