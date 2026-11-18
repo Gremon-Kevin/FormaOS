@@ -1315,7 +1315,13 @@ fn main() {
     let mut ai = std::env::args();
     let _ = ai.next();
     if let Some(cmd) = ai.next() {
-        cli_main(&cmd, ai.next().as_deref());
+        let rest: Vec<String> = ai.collect();
+        let arg = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.join(" "))
+        };
+        cli_main(&cmd, arg.as_deref());
         return;
     }
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("sysmgr") {
@@ -1564,7 +1570,169 @@ fn cli_nul(s: &[u8]) {
     cli_out(&s[..end]);
 }
 
+fn service_index(name: &str) -> Option<usize> {
+    let mut services = [Service::empty(); MAX_SERVICES];
+    let n = load_services(&mut services);
+    (0..n).find(|&i| buf_string(&services[i].name) == name)
+}
+
+fn cli_service_line(name: &str) {
+    let mut services = [Service::empty(); MAX_SERVICES];
+    let n = load_services(&mut services);
+    let Some(i) = (0..n).find(|&i| buf_string(&services[i].name) == name) else {
+        cli_out(b"unknown service\n");
+        return;
+    };
+    let svc = &services[i];
+    cli_out(b"name="); cli_nul(&svc.name);
+    cli_out(b" enabled="); cli_out(if svc.enabled { b"true" } else { b"false" });
+    cli_out(b" pid="); cli_num(service_pid_tui(name) as u64);
+    cli_out(b" order=");
+    match svc.order { Some(v) => cli_num(v as u64), None => cli_out(b"-") }
+    cli_out(b" path="); cli_nul(&svc.path);
+    cli_out(b"\n");
+    if let Ok(status) = std::fs::read_to_string(format!("/sys/{name}")) {
+        cli_out(b"/sys/"); cli_out(name.as_bytes()); cli_out(b": ");
+        cli_out(status.trim().as_bytes());
+        cli_out(b"\n");
+    }
+}
+
+fn cli_service_toggle(name: &str, enable: bool) -> bool {
+    if unsafe { libc::geteuid() } != 0 {
+        cli_out(b"permission denied (root required)\n");
+        return false;
+    }
+    if service_index(name).is_none() {
+        cli_out(b"unknown service\n");
+        return false;
+    }
+    if let Err(e) = libconfig::write_service(
+        libconfig::SERVICE_CONF,
+        name,
+        "enabled",
+        Some(if enable { "true" } else { "false" }),
+        false,
+    ) {
+        cli_out(e.as_bytes());
+        cli_out(b"\n");
+        return false;
+    }
+    match tui_ctl(if enable { "enable" } else { "disable" }, name) {
+        Ok(()) => true,
+        Err(e) => {
+            cli_out(e.as_bytes());
+            cli_out(b"\n");
+            false
+        }
+    }
+}
+
+fn cli_service_ctl(action: &str, name: &str) -> bool {
+    if unsafe { libc::geteuid() } != 0 {
+        cli_out(b"permission denied (root required)\n");
+        return false;
+    }
+    if service_index(name).is_none() {
+        cli_out(b"unknown service\n");
+        return false;
+    }
+    match tui_ctl(action, name) {
+        Ok(()) => true,
+        Err(e) => {
+            cli_out(e.as_bytes());
+            cli_out(b"\n");
+            false
+        }
+    }
+}
+
+fn cli_service_logs(name: &str) {
+    match std::fs::read_to_string(format!("/State/services/log/{name}")) {
+        Ok(text) => cli_out(text.as_bytes()),
+        Err(_) => cli_out(b"(no log collected yet)\n"),
+    }
+}
+
+fn cli_service_order(name: &str, value: &str) {
+    if unsafe { libc::geteuid() } != 0 {
+        cli_out(b"permission denied (root required)\n");
+        return;
+    }
+    if service_index(name).is_none() {
+        cli_out(b"unknown service\n");
+        return;
+    }
+    if value.parse::<u32>().is_err() {
+        cli_out(b"order must be an integer\n");
+        return;
+    }
+    match libconfig::write_service(
+        libconfig::SERVICE_CONF,
+        name,
+        "order",
+        Some(value),
+        false,
+    ) {
+        Ok(()) => {
+            cli_out(b"order "); cli_out(name.as_bytes());
+            cli_out(b" = "); cli_out(value.as_bytes()); cli_out(b"\n");
+        }
+        Err(e) => { cli_out(e.as_bytes()); cli_out(b"\n"); }
+    }
+}
+
+fn cli_service_cmd(cmd: &str, arg: Option<&str>) {
+    let Some(arg) = arg else {
+        cli_out(b"usage: sysmgr <start|stop|restart|enable|disable|status|logs|order> <name> [n]\n");
+        return;
+    };
+    if cmd == "order" {
+        let Some((name, value)) = arg.split_once(' ') else {
+            cli_out(b"usage: sysmgr order <name> <n>\n");
+            return;
+        };
+        cli_service_order(name, value.trim());
+        return;
+    }
+    let name = arg.trim();
+    if name.contains(' ') {
+        cli_out(b"usage: sysmgr <cmd> <name>\n");
+        return;
+    }
+    match cmd {
+        "status" => cli_service_line(name),
+        "start" => { if cli_service_ctl("start", name) { cli_out(b"started\n"); } }
+        "stop" => { if cli_service_ctl("stop", name) { cli_out(b"stopped\n"); } }
+        "restart" => {
+            if cli_service_ctl("stop", name) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if cli_service_ctl("start", name) { cli_out(b"restarted\n"); }
+            }
+        }
+        "enable" => { if cli_service_toggle(name, true) { cli_out(b"enabled\n"); } }
+        "disable" => { if cli_service_toggle(name, false) { cli_out(b"disabled\n"); } }
+        "logs" => cli_service_logs(name),
+        _ => cli_out(b"unknown service command\n"),
+    }
+}
+
 fn cli_main(cmd: &str, arg: Option<&str>) {
+    if matches!(
+        cmd,
+        "start" | "stop" | "restart" | "enable" | "disable" | "logs" | "order"
+    ) {
+        cli_service_cmd(cmd, arg);
+        return;
+    }
+    if cmd == "status" {
+        if let Some(a) = arg {
+            if a.trim().parse::<u32>().is_err() {
+                cli_service_cmd("status", Some(a));
+                return;
+            }
+        }
+    }
     match cmd {
         "meminfo" => {
             if let Some(k) = kstat() {
