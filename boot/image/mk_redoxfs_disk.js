@@ -659,17 +659,17 @@ function writeSystemBundles(root) {
     }
     // 网络工具/服务统一 netutils 包。
     {
-        const netstackHost = path.join(root, 'State', 'services', 'netstackd');
+        const netstackHost = path.join(root, 'State', 'services', 'netstack');
         if (fs.existsSync(netstackHost)) {
             writeSystemBundle(root, {
                 id: 'com.forma.netutils',
                 name: 'netutils',
                 installRoot: 'netutils',
                 entries: [{
-                    path: '/State/services/netstackd',
+                    path: '/State/services/netstack',
                     hash: sha256Hex(fs.readFileSync(netstackHost)),
                     commandName: 'netstack',
-                    commandEntry: '/State/services/netstackd',
+                    commandEntry: '/State/services/netstack',
                 }],
             });
         }

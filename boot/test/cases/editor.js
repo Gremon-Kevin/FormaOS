@@ -76,10 +76,10 @@ module.exports = {
     if (navy < 1000) {
       throw new Error('编辑器状态行未按 48;2;32;40;64 渲染（rgb(32,40,64) 像素仅 ' + navy + '）');
     }
-    // 未保存退出必须先弹模态确认框；选 No 留在编辑器。
+    // 未保存退出沿用底栏确认；选 No 留在编辑器。
     await vm.key('ctrl+q');
-    if (!(await waitScreenOrSerial(vm, '[ Yes ]', 8000))) {
-      throw new Error('编辑器退出未弹出 Yes/No 对话框');
+    if (!(await waitScreenOrSerial(vm, '[y/N]', 8000))) {
+      throw new Error('编辑器退出未在底栏请求确认');
     }
     await vm.type('n');
     await sleep(300);

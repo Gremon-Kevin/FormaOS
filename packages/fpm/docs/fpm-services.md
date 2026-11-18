@@ -212,8 +212,8 @@ fpm service disable <name>              # 写 enabled=false 并停止
 `/Config/system/shinit` 同时提供 `alias service='fpm service'`。
 
 系统服务以 `/Config/system/service.conf` 为准；纯 daemon 可执行文件位于
-`/State/services/<name>d`（`consoled`、`ttyd`、`logind`、`netstackd`、
-`usbdrvd`），不在 `PATH`。`sysmgr`/`devmgr` 是守护进程 + 管理界面一体，
+`/State/services/`（`console`、`tty`、`login`、`netstack`、`usbdrv`），
+不在 `PATH`；不强行加 `d` 后缀。`sysmgr`/`devmgr` 是守护进程 + 管理界面一体，
 直接在 shell 运行只显示管理视图。
 
 `fpm service` 通过 `svc:ctl` 与 sysmgr 通信；`enable/disable` 同时更新

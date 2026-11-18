@@ -191,7 +191,7 @@
     {
       "path": "/Config/system/service.conf",
       "mode": "0644",
-      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>] [enabled <bool>] [order <n>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#   enabled <bool>  : false = do not start at boot (default true).\n#   order <n>       : boot start order; omitted = config file order.\n#                     Services not reading /Config or /Home don't need it.\ndevmgr    /System/bin/devmgr     true\nusbdrv    /State/services/usbdrvd     true\nnetstack  /State/services/netstackd   true    -    network\nconsole   /State/services/consoled    true\ntty       /State/services/ttyd        true\nlogin     /State/services/logind      true    -    -    /dev/pts/0    after /State/.bootready\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
+      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>] [enabled <bool>] [order <n>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#   enabled <bool>  : false = do not start at boot (default true).\n#   order <n>       : boot start order; omitted = config file order.\n#                     Services not reading /Config or /Home don't need it.\ndevmgr    /System/bin/devmgr     true\nusbdrv    /State/services/usbdrv     true\nnetstack  /State/services/netstack   true    -    network\nconsole   /State/services/console    true\ntty       /State/services/tty        true\nlogin     /State/services/login      true    -    -    /dev/pts/0    after /State/.bootready\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
     }
   ],
   "programs": {
@@ -205,8 +205,7 @@
         "source_path": "userspace/target/x86_64-forma/release/devmgr"
       },
       {
-        "name": "netstackd",
-        "build_name": "netstack",
+        "name": "netstack",
         "required": false,
         "build_target": "dynamic",
         "target_dir": "/State/services",
@@ -219,8 +218,7 @@
         "source_path": "userspace/target/x86_64-forma/release/init"
       },
       {
-        "name": "logind",
-        "build_name": "login",
+        "name": "login",
         "required": true,
         "build_target": "dynamic",
         "target_dir": "/State/services",
@@ -245,16 +243,14 @@
         "source_path": "packages/fpm/target/forma/x86_64-forma/release/fpm"
       },
       {
-        "name": "ttyd",
-        "build_name": "tty",
+        "name": "tty",
         "required": true,
         "build_target": "dynamic",
         "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/tty"
       },
       {
-        "name": "consoled",
-        "build_name": "console",
+        "name": "console",
         "required": true,
         "build_target": "dynamic",
         "target_dir": "/State/services",
@@ -316,8 +312,7 @@
     "build_target": "dynamic",
     "list": [
       {
-        "name": "usbdrvd",
-        "build_name": "usbdrv",
+        "name": "usbdrv",
         "required": true,
         "build_target": "dynamic",
         "target_dir": "/State/services",

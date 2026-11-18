@@ -441,10 +441,7 @@ fn main() {
         match key {
             Key::Ctrl(b'q') => {
                 if ed.dirty
-                    && !tui.confirm_dialog(
-                        "Unsaved changes",
-                        "Discard unsaved changes and quit?",
-                    )
+                    && !tui.confirm("Discard unsaved changes and quit?")
                 {
                     ed.render();
                     continue;

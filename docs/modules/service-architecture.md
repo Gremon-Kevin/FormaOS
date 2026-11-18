@@ -20,8 +20,10 @@
 
 ## 1.1 常驻服务命名与入口（2026-11-18）
 
-- **纯 daemon**：Unix `d` 后缀，放在 `/State/services/`
-  （`consoled`、`ttyd`、`logind`、`netstackd`、`usbdrvd`）。
+- **纯 daemon**：保留既有名称，放在 `/State/services/`
+  （`console`、`tty`、`login`、`netstack`、`usbdrv`）。
+  `d` 后缀不是 Unix 硬规则（`login`/`getty`/`cron`/`portmap` 都没有），
+  这里用目录 + 不可 PATH 直达来区分，而不是强行改名。
   它们不在 `PATH`，直接运行会被 `libservice::require(name)` 拒绝。
 - **守护进程 + 管理界面一体**：`sysmgr`、`devmgr` 保留在 `/System/bin`。
   sysmgr 由 init 以 `FORMA_SERVICE=sysmgr` 拉起时进入守护模式；shell
