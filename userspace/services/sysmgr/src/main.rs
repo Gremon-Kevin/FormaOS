@@ -655,6 +655,10 @@ fn tui_columns(fields: &[(&str, usize)]) -> String {
     out
 }
 
+fn tui_rule(cols: usize) -> String {
+    format!("  {}", "─".repeat(cols.saturating_sub(4)))
+}
+
 fn service_pid_tui(name: &str) -> u32 {
     let Ok(text) = std::fs::read_to_string(format!("/sys/{name}")) else {
         return 0;
@@ -736,6 +740,7 @@ fn build_list(
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
+    lines.push(tui_rule(cols));
     lines.push(format!("  boot  {boot}"));
     lines.push(String::new());
     lines.push(tui_columns(&[
@@ -792,6 +797,7 @@ fn build_detail(
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
+    lines.push(tui_rule(cols));
     lines.push(String::new());
     lines.push(format!("  {}{}", tui_pad("名称", 10), view.name));
     lines.push(format!("  {}{}", tui_pad("路径", 10), view.path));
@@ -874,6 +880,7 @@ fn build_detail(
 fn build_logs(name: &str, cols: usize) -> (Vec<String>, Vec<usize>, String, String) {
     let mut lines = Vec::new();
     lines.push(tui_top(&format!("sysmgr › 服务 › {name} › 日志"), "只读", cols));
+    lines.push(tui_rule(cols));
     lines.push(String::new());
     let path = format!("/State/services/log/{name}");
     match std::fs::read_to_string(&path) {
