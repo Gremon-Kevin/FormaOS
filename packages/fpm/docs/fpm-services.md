@@ -238,3 +238,35 @@ bundle `AUTOSTART` 语义。`fpm enable/disable` 仍只控制 bundle 是否可�
 **关键不变量**：sysmgr 永不写 `registry.db`、`boot.state`、`trust/`、`upgrade.state`。它只读 registry 快照并写自己的 `sysmgr.state`。这保证 service 域的崩溃不会损坏 pkg/system 域的持久化状态，反之亦然——这是 FPM Core 三域架构的信任边界基石。
 
 ---
+
+## 驱动包生命周期（fpm driver）
+
+驱动的**包**生命周期归 fpm；运行态 start/stop/restart 与设备绑定归 devmgr。
+fpm 只写版本目录和指针，不启停驱动、不碰内核 slot。
+
+```text
+/State/drivers/kernel/<name>/current        # 文本：下次启动使用的版本
+/State/drivers/kernel/<name>/previous       # 文本：rollback 目标
+/State/drivers/kernel/<name>/<version>/<name>.kmod
+/State/drivers/kernel/<name>/<version>/meta # version=...\nsha256=...
+```
+
+```text
+fpm driver install <file.kmod|*_kmod> <version>
+fpm driver list [name]
+fpm driver remove <name> [version]
+fpm driver activate <name> <version>
+fpm driver deactivate <name>
+fpm driver rollback <name>
+fpm driver verify <name> [version]
+```
+
+规则：
+
+- `install` 只接受 ELF64 / x86-64 / ET_EXEC；写 `meta` 的 sha256 后设 current。
+- `activate` 把旧 current 写入 `previous`；`rollback` 交换两者。
+- `remove` 不允许删除 current 版本，除非 `--force`；删除整个驱动要求无 current。
+- 内核在装载 `/State` 版本前校验 `meta.sha256`；不匹配拒绝装载并记录
+  `devmgr kmods` 的 `state=failed error=hash mismatch`。
+- 引导关键 kmod（ahci/virtio_blk/nvme）只能从 ESP 装载，版本随系统镜像；
+  `/State` 版本覆盖只对挂载后装载的模块（xhci/virtio_net/virtio_gpu）生效。

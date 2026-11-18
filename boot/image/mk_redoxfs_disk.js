@@ -11,6 +11,7 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..', '..');
 const BOOT = __dirname;
 const CONFIG = JSON.parse(fs.readFileSync(path.join(BOOT, 'image_config.json'), 'utf8'));
+const KMOD_MANIFEST = require('./kmod_manifest');
 const SECTOR = 512;
 const ROOT_LBA = 1024;
 // 根文件系统容量。RedoxFS 从镜像尾部推算可用空间（256 MiB 盘 ≈ 200 MB FS），
@@ -406,6 +407,11 @@ function buildRoot(root, cli) {
             putFile(root, destination, input, mode(section.mode, defaultMode));
         }
     }
+    // kmod 清单：内核在挂载后按它选择盘上模块；与 ESP 上的清单同源。
+    const kmodManifest = path.join(root, 'System', 'drivers', 'kernel', 'kmods.manifest');
+    fs.mkdirSync(path.dirname(kmodManifest), { recursive: true });
+    fs.writeFileSync(kmodManifest, KMOD_MANIFEST.text(ROOT, CONFIG));
+    fs.chmodSync(kmodManifest, 0o644);
     for (const copy of CONFIG.directory_copies || []) {
         const input = path.resolve(ROOT, copy.host_path);
         if (!fs.existsSync(input)) continue;

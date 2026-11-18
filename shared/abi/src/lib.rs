@@ -299,6 +299,8 @@ pub const SYS_DEVMGR_ATTACH: u32 = 808;
 pub const SYS_DEVMGR_LOOKUP: u32 = 809;
 pub const SYS_DEVMGR_SVC_REGISTER: u32 = 810;
 pub const SYS_DEVMGR_SVC_QUERY: u32 = 811;
+/// kmod 装载状态（文本行；只读）。`buf` 可为 0 查询所需长度。
+pub const SYS_KMOD_STATUS: u32 = 812;
 
 // ---- 动态装载 ----
 pub const SYS_RTLD_ENTER: u32 = 832;

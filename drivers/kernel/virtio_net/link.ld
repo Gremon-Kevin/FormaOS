@@ -13,17 +13,17 @@ SECTIONS
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(16) {
+    .rodata : ALIGN(0x1000) {
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
     }
 
-    .data : ALIGN(16) {
+    .data : ALIGN(0x1000) {
         *(.data .data.*)
         *(.sdata .sdata.*)
     }
 
-    .bss : ALIGN(16) {
+    .bss : ALIGN(0x1000) {
         __bss_start = .;
         *(.sbss .sbss.*)
         *(.bss .bss.*)

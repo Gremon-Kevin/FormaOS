@@ -144,6 +144,10 @@ module.exports = {
       if (!/device/.test(devUi)) {
         throw new Error('devmgr 前台界面未显示设备表\n' + devUi);
       }
+      const kmods = await send(vm, 'devmgr kmods', /name=ahci/, 30000);
+      if (!/name=ahci/.test(kmods) || !/name=xhci/.test(kmods) || !/state=loaded/.test(kmods)) {
+        throw new Error('devmgr kmods 未显示已装载模块\n' + kmods);
+      }
       const sysUi = await send(vm, 'sysmgr', /boot=/, 20000);
       if (!/boot=/.test(sysUi)) {
         throw new Error('sysmgr 前台界面未显示服务表\n' + sysUi);

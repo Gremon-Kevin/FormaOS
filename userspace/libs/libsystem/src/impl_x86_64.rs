@@ -4864,6 +4864,12 @@ pub extern "C" fn devlist(buf: *mut u8, max: usize) -> i64 {
     unsafe { syscall2(SYS_devlist, buf as u64, max as u64) as i64 }
 }
 
+/// kmod 装载状态文本（syscall 812）。返回完整长度；`buf==0` 只查询长度。
+#[no_mangle]
+pub extern "C" fn kmod_status(buf: *mut u8, cap: usize) -> i64 {
+    unsafe { syscall2(SYS_kmod_status, buf as u64, cap as u64) as i64 }
+}
+
 /// FormaOS 设备层：读取设备事件队列（syscall 354）。
 #[no_mangle]
 pub extern "C" fn events(buf: *mut u8, max: usize) -> i64 {

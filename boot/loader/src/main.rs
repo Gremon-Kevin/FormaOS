@@ -141,36 +141,60 @@ fn boot_kernel(
         kernel.phys_end
     );
 
-    // 引导关键 .kmod（BootInfo v4 交接；ahci/virtio_blk）。缺件不阻塞：
-    // 根盘驱动缺席时内核侧走 Faulted/空转路径（与硬件缺席同语义）。
-    // 槽位号 = abi::kmod 常量（KMOD_AHCI=0、KMOD_VIRTIO_BLK=1）；
-    // 装载器与 abi crate 无依赖，故字面量化并在 build.js 侧对账。
+    // 引导关键 .kmod（BootInfo v4 交接）。模块清单来自 ESP 的
+    // kmods.manifest（build.js 由 image_config.json 生成）；loader 不再
+    // 硬编码模块名，避免与内核/镜像配置漂移。
     let mut kmod_regions = [bootinfo::KmodRegion {
         slot: 0,
         reserved: 0,
         phys: 0,
         len: 0,
-    }; 3];
+    }; 6];
     let mut kmod_count = 0usize;
-    for (slot, name) in [
-        (0u32, "ahci.kmod"),
-        (1u32, "virtio_blk.kmod"),
-        (5u32, "nvme.kmod"),
-    ] {
-        match loader::load_kmod(name.as_bytes()) {
-            Ok((phys, len)) => {
-                log::info!("kmod {} at {:#x} ({} bytes)", name, phys, len);
-                kmod_regions[kmod_count] = bootinfo::KmodRegion {
-                    slot,
-                    reserved: 0,
-                    phys,
-                    len,
-                };
-                kmod_count += 1;
+    match loader::read_esp_file(b"kmods.manifest") {
+        Ok(raw) => {
+            let text = core::str::from_utf8(&raw).unwrap_or("");
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let mut fields = line.split_whitespace();
+                let Some(name) = fields.next() else { continue };
+                let Some(slot) = fields.next().and_then(|v| v.parse::<u32>().ok()) else { continue };
+                let Some(boot) = fields.next() else { continue };
+                if boot != "1" || slot >= 6 || kmod_count >= kmod_regions.len() {
+                    continue;
+                }
+                let file = alloc::format!("{name}.kmod");
+                match loader::load_kmod(file.as_bytes()) {
+                    Ok((phys, len)) => {
+                        log::info!("kmod {} at {:#x} ({} bytes)", file, phys, len);
+                        kmod_regions[kmod_count] = bootinfo::KmodRegion {
+                            slot,
+                            reserved: 0,
+                            phys,
+                            len,
+                        };
+                        kmod_count += 1;
+                    }
+                    Err(e) => {
+                        log::warn!("kmod {} missing: {}", file, e);
+                        // 保留槽位占位（phys/len=0），内核据此记录 failed，
+                        // devmgr 才能看到缺失的引导模块。
+                        kmod_regions[kmod_count] = bootinfo::KmodRegion {
+                            slot,
+                            reserved: 0,
+                            phys: 0,
+                            len: 0,
+                        };
+                        kmod_count += 1;
+                    }
+                }
             }
-            Err(e) => {
-                log::warn!("kmod {} missing: {}", name, e);
-            }
+        }
+        Err(e) => {
+            log::warn!("kmods.manifest missing: {}", e);
         }
     }
 

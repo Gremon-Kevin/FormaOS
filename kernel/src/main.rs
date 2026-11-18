@@ -268,13 +268,10 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     fpm::load_boot();
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
-    // P4:xHCI 主机控制器(硬件层 .kmod 从 /System/drivers/kernel/ 装载;
-    // HID/MSC 类驱动在用户态 usbdrv 服务,经 DEV_LIST/HID_READ/MSC_XFER
-    // 消费 kmod 的传输原语)。
-    kmod::load_disk_module(abi::kmod::KMOD_XHCI, "/System/drivers/kernel/xhci.kmod");
-    // virtio-net（盘上 .kmod；无设备时 absent，不阻塞启动）。devmgr 注册
-    // （net0/Network）在 kmod init 内部完成。
-    kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_NET, "/System/drivers/kernel/virtio_net.kmod");
+    // 引导模块的名称/版本从 /System 清单补全；随后按清单装载 phase 1
+    // 盘上模块（xHCI、virtio-net）。模块名不再硬编码在 main.rs。
+    kmod::annotate_boot_modules();
+    kmod::load_manifest_modules(1);
     sched::kernel_worker_return();
 }
 
@@ -418,8 +415,8 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     }
 
     // virtio-gpu 装载与初始化在根文件系统挂载之后：.kmod 从盘上读入，
-    // 其 MMIO 映射与 DMA 缓冲不得打扰存储路径。
-    kmod::load_disk_module(abi::kmod::KMOD_VIRTIO_GPU, "/System/drivers/kernel/virtio_gpu.kmod");
+    // 其 MMIO 映射与 DMA 缓冲不得打扰存储路径。清单 phase 2。
+    kmod::load_manifest_modules(2);
 
     // Keep IRQ delivery masked while PID 0 is still the active bootstrap
     // context.  `enter_user` installs IF in init's iret frame, so timer and

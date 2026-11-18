@@ -10,8 +10,10 @@
 > 不再提供 `devlist` 命令；设备表入口是 `devmgr` 或 `devmgr devices`。
 >
 > 驱动包生命周期（安装/移除/升级/验签、版本选择/回滚）归 fpm；devmgr 只负责
-> 运行态 start/stop/restart 与设备侧 bind/unbind/reset。内核 kmod 当前只在
-> boot 装载，devmgr 的启停返回 `reboot required`，不假装运行期生效。
+> 运行态 start/stop/restart 与设备侧 bind/unbind/reset。内核 kmod 的清单由
+> `image_config.json` 生成：ahci/virtio_blk/nvme 只能从 ESP 引导，其他模块
+> 可从 `/State/drivers/kernel/<name>/current` 选版本并在挂载后装载；
+> `start/stop` 返回 `reboot required`，不假装运行期生效。
 
 ## 0. 设计目标映射
 

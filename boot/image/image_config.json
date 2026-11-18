@@ -491,33 +491,57 @@
     "list": [
       {
         "name": "ahci.kmod",
+        "slot": 0,
+        "boot_critical": true,
+        "phase": 0,
         "required": true,
         "build_target": "kmod",
         "source_path": "drivers/kernel/target/x86_64-unknown-none/release/ahci_kmod"
       },
       {
         "name": "virtio_blk.kmod",
+        "slot": 1,
+        "boot_critical": true,
+        "phase": 0,
         "required": true,
         "build_target": "kmod",
         "source_path": "drivers/kernel/target/x86_64-unknown-none/release/virtio_blk_kmod"
       },
       {
+        "name": "nvme.kmod",
+        "slot": 5,
+        "boot_critical": true,
+        "phase": 0,
+        "required": true,
+        "build_target": "kmod",
+        "source_path": "drivers/kernel/target/x86_64-unknown-none/release/nvme_kmod"
+      },
+      {
         "name": "xhci.kmod",
+        "slot": 2,
+        "boot_critical": false,
+        "phase": 1,
         "required": true,
         "build_target": "kmod",
         "source_path": "drivers/kernel/target/x86_64-unknown-none/release/xhci_kmod"
       },
       {
-        "name": "virtio_gpu.kmod",
-        "required": true,
-        "build_target": "kmod",
-        "source_path": "drivers/kernel/target/x86_64-unknown-none/release/virtio_gpu_kmod"
-      },
-      {
         "name": "virtio_net.kmod",
+        "slot": 4,
+        "boot_critical": false,
+        "phase": 1,
         "required": true,
         "build_target": "kmod",
         "source_path": "drivers/kernel/target/x86_64-unknown-none/release/virtio_net_kmod"
+      },
+      {
+        "name": "virtio_gpu.kmod",
+        "slot": 3,
+        "boot_critical": false,
+        "phase": 2,
+        "required": true,
+        "build_target": "kmod",
+        "source_path": "drivers/kernel/target/x86_64-unknown-none/release/virtio_gpu_kmod"
       }
     ]
   },

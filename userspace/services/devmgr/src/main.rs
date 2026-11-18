@@ -724,10 +724,29 @@ fn cli_devices() {
     }
 }
 
+fn cli_kmods() {
+    let need = unsafe { libsystem::api::kmod_status(core::ptr::null_mut(), 0) };
+    if need < 0 {
+        cli_out(b"[devmgr] kmod_status failed\n");
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    let n = unsafe { libsystem::api::kmod_status(buf.as_mut_ptr(), buf.len()) };
+    if n < 0 {
+        cli_out(b"[devmgr] kmod_status read failed\n");
+        return;
+    }
+    let len = (n as usize).min(buf.len());
+    cli_out(&buf[..len]);
+}
+
 fn cli_main(cmd: &str, arg: Option<&str>) {
     match cmd {
         "devices" | "list" => {
             cli_devices();
+        }
+        "kmods" => {
+            cli_kmods();
         }
         "ls" => {
             // 原生 roster：NS_LIST_EX 过滤 dev/ 前缀条目
@@ -828,7 +847,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             unsafe { libsystem::api::cap_close(reply_fd) };
             unsafe { libsystem::api::cap_close(cap as i64) };
         }
-        _ => cli_out(b"usage: devmgr <ls|dial <device>>\n"),
+        _ => cli_out(b"usage: devmgr <devices|kmods|ls|dial <device>>\n"),
     }
 }
 

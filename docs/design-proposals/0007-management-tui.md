@@ -120,22 +120,40 @@ installed --> current --> active
 
 ### 3.5 kmod 内核态驱动
 
-kmod 与用户态驱动不同：当前内核从 `/System/drivers/kernel/` **在 boot 时
-一次装载**，固定 slot VA，没有运行时 unload/reload。分两步处理：
+kmod 与用户态驱动不同：当前内核**在 boot 时一次装载**，固定 slot VA，没有
+运行时 unload/reload。模块清单是唯一来源：
+
+```text
+boot/image/image_config.json   kmods.list（slot/boot_critical/phase/source）
+        │  build.js + kmod_manifest.js
+        ├─ ESP: /EFI/FormaOS/kmods.manifest       （forma-boot 读）
+        └─ /System/drivers/kernel/kmods.manifest （内核挂载后读）
+```
+
+清单每行：`name slot boot phase version sha256`。loader 只装载 `boot=1` 的
+条目；内核按 `phase` 装载其余模块，不再在 `main.rs` 硬编码路径。
 
 **阶段 A：boot 选择 + 重启生效（先做）**
 
+- **引导关键**（ahci/virtio_blk/nvme）只能由 forma-boot 从 **ESP** 读入：
+  此时 RedoxFS 还未挂载，内核读不到 `/State`。它们的版本跟随系统镜像
+  （A/B 更新），不能单独选版本。
+- **盘上可选模块**（xhci/virtio_net/virtio_gpu）在挂载后装载，支持版本覆盖：
+
 ```text
+/State/drivers/kernel/<name>/current        # 文本，内容是版本号
 /State/drivers/kernel/<name>/<version>/<name>.kmod
-/State/drivers/kernel/<name>/current -> <version>
-/State/drivers/kernel/<name>/meta      # version/ABI/class/package id
+/State/drivers/kernel/<name>/<version>/meta # version=... sha256=...
 ```
 
-- fpm `driver install/update/activate/rollback` 写版本目录与 `current`；
-- 内核 kmod 装载器在 boot 读取 `current`（或回退 `/System/...` 内置版本）；
-- devmgr 的 `driver start/stop` 对 kmod 在阶段 A 只改变“下次 boot 是否装载”，
+  `current` 缺失时回退 `/System/drivers/kernel/<name>.kmod`。`meta` 里的
+  sha256 由内核在装载前校验；不匹配拒绝装载。
+- fpm `driver install/activate/rollback` 是版本目录的唯一写入者；
+  devmgr 只读展示。
+- devmgr 的 `driver start/stop` 对 kmod 只改变“下次 boot 是否装载”，
   立即返回 `reboot required`，**不假装运行期生效**；
-- 状态显示：`loaded` / `disabled` / `pending-reboot` / `faulted`。
+- 状态显示：`loaded` / `failed` / `disabled` / `pending-reboot`；
+  内核状态文本经 `SYS_KMOD_STATUS` 暴露（`devmgr kmods`）。
 - 阶段 B 的运行时 load/unload 由 devmgr 调用，fpm 不直接碰内核 slot。
 
 **阶段 B：运行时装/卸（后续，内核工作）**
@@ -435,10 +453,11 @@ start/stop/restart、bind/unbind/reset，以及版本信息的只读展示。dev
 ```text
 /State/drivers/
   kernel/<name>/<version>/<name>.kmod
+  kernel/<name>/<version>/meta        # version、sha256（内核装载前校验）
   user/<name>/<version>/<name>
-  <name>/current -> <version>        # 下次启动/重载使用
-  <name>/active -> <version>         # 当前进程实际运行版本
-  <name>/meta                        # semver、ABI 范围、class、package id
+  <name>/current                    # 文本文件：下次启动/重载使用
+  <name>/previous                   # 文本文件：回滚目标
+  <name>/active                     # devmgr 回写：当前运行实例版本
 ```
 
 版本规则与分工：
@@ -528,17 +547,23 @@ devmgr unbind <device>            # root
 devmgr reset <device>             # root
 devmgr driver start|stop|restart <name>  # root，运行态
 devmgr driver versions <name>            # 只读
+devmgr kmods                             # 内核 kmod 装载状态（SYS_KMOD_STATUS）
 ```
 
-驱动包增删/版本选择/回滚走 fpm（示例，具体 CLI 由 fpm 设计定）：
+驱动包增删/版本选择/回滚走 fpm：
 
 ```text
-fpm driver install <package|path>
-fpm driver remove <name> [version]
-fpm driver versions <name>
-fpm driver activate <name> <version>
-fpm driver rollback <name>
+fpm driver list [name]                    # 已安装版本 + current
+fpm driver install <file.kmod|*_kmod> <version>  # 校验 ELF，写版本目录/meta，设 current
+fpm driver remove <name> [version]        # current 需先切换或 --force
+fpm driver activate <name> <version>      # 写 current，旧版本记入 previous
+fpm driver deactivate <name>              # 删除 current，回退系统镜像版本
+fpm driver rollback <name>                # 切回 previous
+fpm driver verify <name> [version]        # 校验 meta sha256
 ```
+
+fpm 只写版本目录和 `current`/`previous`/`meta`；devmgr 只读这些文件并在
+驱动实例启动后写 `active`。
 
 `--json` 输出必须与 TUI 使用同一字段名；不输出 token。
 
@@ -570,28 +595,42 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 ### 11.2 devmgr
 
 - 设备表/驱动/命名空间渲染；`devmgr devices` 与 TUI 同数据。
+- `devmgr kmods` 显示清单版本、装载状态、hash、错误原因。
 - root bind/unbind/reset 成功/失败；危险确认。
 - root `driver start/stop/restart`：用户态驱动立即生效；kmod 返回
   `reboot required` 且状态标为 `pending-reboot`。
 - 非 root 只读；鼠标点击按钮。
 - 设备热插拔后刷新。
 
-### 11.3 回归
+### 11.3 kmod 装载
+
+- 清单：ESP 与 `/System` 内容是同一份 `image_config.json` 派生结果；
+  loader 只装载 `boot=1`，内核按 phase 装载其余模块。
+- `/State/drivers/kernel/<name>/current` 指向有效版本时优先生效；
+  `meta.sha256` 不匹配拒绝装载；缺失时回退 `/System`。
+- W^X：text 页 RX、data 页 RW+NX；含 W+X 页的 ELF 被拒绝。
+- 畸形 ELF（`filesz > memsz`、越界 offset、非页对齐冲突、入口不在段内）
+  被拒绝且不破坏内核。
+- 可选设备缺席时模块失败不阻塞启动。
+
+### 11.4 回归
 
 - `node build.js test`；`sysmgr`/`devmgr` 相关启动测试。
 - `fpm service` 兼容转发提示。
+- `fpm driver install/activate/rollback/verify` 在 `--root` 临时目录下的
+  版本目录、`current`、`previous`、`meta` 行为。
 - `service` 硬链接 argv0 派发。
 
 ## 12. 分阶段
 
 | Phase | 内容 | 交付 |
 |---|---|---|
-| 0 | owner/last-exit/log 数据模型；`svc:mgmt`/token；`/sys` 扩展 | 协议与状态可查 |
+| 0 | 清单/manifest、`SYS_KMOD_STATUS`、ELF 校验、W^X、owner/last-exit/log 数据模型；`svc:mgmt`/token；`/sys` 扩展 | 协议与状态可查 |
 | 1 | sysmgr 只读 TUI + CLI | 列表/详情/顺序/日志可看 |
 | 2 | sysmgr 动作 + 权限 + fpm 迁移 | start/stop/enable/order 可用 |
-| 3 | devmgr 只读 TUI + `devmgr devices` | 设备/驱动/命名空间可看 |
+| 3 | devmgr 只读 TUI + `devmgr devices`/`kmods` | 设备/驱动/命名空间/kmod 可看 |
 | 4 | devmgr bind/unbind/reset + 驱动运行态 start/stop/restart | 用户态驱动走 sysmgr；内核 kmod 先重启生效 |
-| 4b | fpm 驱动包增删/版本/回滚 | `/State/drivers` 版本库、验签、fpm 入口 |
+| 4b | fpm 驱动包增删/版本/回滚 | `/State/drivers` 版本库、meta 校验、fpm 入口 |
 | 4c | 内核 kmod 运行时装载/卸载 | devmgr 调用内核加载器；未完成前 kmod 启停=重启 |
 | 5 | 测试、文档、性能/窄终端 | 全量回归 |
 
@@ -611,3 +650,6 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
    执行运行态操作。
 9. **驱动验签**：签名/哈希校验统一由 fpm 实现，devmgr 不重复实现，也不接受
    未经 fpm 安装的驱动路径。
+10. **fpm driver 当前只做 ELF 头校验 + sha256 记录**：还没有把驱动包绑定到
+   现有 Ed25519 信任链。`/State/drivers` 依赖 root 权限保护；在有签名驱动包
+   格式之前，不能把 `fpm driver install` 暴露给普通用户。

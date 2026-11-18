@@ -212,8 +212,24 @@ fn sys_devmgr_devlist(buf: u64, max: u32) -> i32 {
     n as i32
 }
 
-fn sys_devmgr_driver_register(name_ptr: u64, class: u32) -> i32 {
-/// SYS_DEVMGR_DRIVER_REGISTER(801): 注册用户态 devmgr 驱动，返回 driver id。
+/// SYS_KMOD_STATUS(812)：返回内核 kmod 装载状态文本。
+/// 返回完整文本长度；实际拷贝 min(cap, len)。`buf==0` 时只查询长度。
+fn sys_kmod_status(buf: u64, cap: u32) -> i32 {
+    let text = crate::kmod::status_text();
+    let len = text.len();
+    let copy = len.min(cap as usize);
+    if copy != 0 {
+        if buf == 0 || check_user_ptr(buf, copy as u64).is_err() {
+            return EFAULT;
+        }
+        if copy_to_user(buf, &text.as_bytes()[..copy]).is_err() {
+            return EFAULT;
+        }
+    }
+    len as i32
+}
+
+fn sys_devmgr_driver_register(name_ptr: u64, class: u32) -> i32 {/// SYS_DEVMGR_DRIVER_REGISTER(801): 注册用户态 devmgr 驱动，返回 driver id。
     if name_ptr == 0 || check_user_ptr(name_ptr, 24).is_err() {
         return EFAULT;
     }
@@ -1384,6 +1400,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         n if n == abi::SYS_DEVMGR_LOOKUP as u64 => return sys_devmgr_shm_lookup(a) as i64 as u64,
         n if n == abi::SYS_DEVMGR_SVC_REGISTER as u64 => return sys_svc_register(a, b) as i64 as u64,
         n if n == abi::SYS_DEVMGR_SVC_QUERY as u64 => return sys_svc_query(a) as i64 as u64,
+        n if n == abi::SYS_KMOD_STATUS as u64 => return sys_kmod_status(a, b as u32) as i64 as u64,
         n if n == abi::SYS_PTY_ALLOC as u64 => return sys_pty_alloc(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_PTY_QUERY as u64 => return sys_pty_query(a, b as u32, c as u32) as i64 as u64,
         n if n == abi::SYS_PTY_OPEN_SLAVE as u64 => return sys_pty_open_slave(a as u32, b as u32) as i64 as u64,

@@ -316,7 +316,7 @@ fn align_up(value: u64) -> Result<u64, &'static str> {
 /// 内核经 phys_win 消费镜像；内存图把这些页标为非可用，装载后不回收。
 /// 返回 (物理基址, 文件字节数)。
 pub fn load_kmod(name: &[u8]) -> Result<(u64, u64), &'static str> {
-    let data = read_kmod_file(name)?;
+    let data = read_esp_file(name)?;
     if data.is_empty() {
         return Err("kmod file is empty");
     }
@@ -334,9 +334,8 @@ pub fn load_kmod(name: &[u8]) -> Result<(u64, u64), &'static str> {
     Ok((base, data.len() as u64))
 }
 
-/// 与内核同源的目录回退链：\EFI\FormaOS\ → \EFI\BOOT\ → \。
-/// .kmod 与 kernel.elf 同目录布局由 build.js 保证。
-fn read_kmod_file(name: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// 读取 ESP 上的一个文件（kmod 或清单），按 loader 目录回退链查找。
+pub fn read_esp_file(name: &[u8]) -> Result<Vec<u8>, &'static str> {
     let fs_handle = uefi::boot::get_image_file_system(uefi::boot::image_handle())
         .map_err(|_| "cannot open ESP")?;
     let name = core::str::from_utf8(name).map_err(|_| "kmod name is not UTF-8")?;

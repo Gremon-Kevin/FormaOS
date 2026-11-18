@@ -205,7 +205,7 @@ pub fn vma_remove_range(vmas: &mut Vec<Vma>, base: u64, end: u64) {
 // User shared-memory leaf: fork retains this mapping writable and shared,
 // unlike ordinary anonymous/private COW pages.
 pub(super) const PTE_SHM: u64 = 1 << 11;
-pub(super) const PTE_NX: u64 = 1 << 63;
+pub const PTE_NX: u64 = 1 << 63;
 pub(super) const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 #[repr(align(4096))]

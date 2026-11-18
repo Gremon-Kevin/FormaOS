@@ -54,9 +54,6 @@ const USER_DIR   = path.join(ROOT, 'userspace');
 // build-std 缓存——RUSTFLAGS 必须五个 crate 完全一致）。
 const KMODS_DIR    = path.join(ROOT, 'drivers', 'kernel');
 const KMOD_TGT_DIR = path.join(KMODS_DIR, 'target', 'x86_64-unknown-none', 'release');
-const KMOD_NAMES   = ['ahci', 'virtio_blk', 'nvme', 'xhci', 'virtio_gpu', 'virtio_net'];
-// forma-boot 从 ESP 读取的引导关键模块（BootInfo v4 交接）。
-const KMOD_BOOT_CRITICAL = ['ahci', 'virtio_blk', 'nvme'];
 function readJson(file) {
     try {
         return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -66,6 +63,16 @@ function readJson(file) {
 }
 const IMAGE_CONFIG = readJson(path.join(ROOT, 'boot', 'image', 'image_config.json'));
 const TEST_MANIFEST = readJson(path.join(ROOT, 'boot', 'test', 'test_manifest.json'));
+const KMOD_MANIFEST = require('./boot/image/kmod_manifest');
+// 单一来源：image_config.json 的 kmods.list 决定构建哪些模块、
+// 哪些是 boot-critical、以及 manifest 内容。
+const KMOD_NAMES = (IMAGE_CONFIG.kmods?.list || [])
+    .map(entry => String(entry.name || '').replace(/\.kmod$/, ''))
+    .filter(Boolean);
+const KMOD_BOOT_CRITICAL = (IMAGE_CONFIG.kmods?.list || [])
+    .filter(entry => entry.boot_critical)
+    .map(entry => String(entry.name || '').replace(/\.kmod$/, ''))
+    .filter(Boolean);
 
 // ---------------------------------------------------------------------------
 // Incremental image cache
@@ -395,7 +402,7 @@ function buildKernel() {
 // 同 toolchain 的 rustc；CARGO_TARGET_DIR/RUSTFLAGS 全 crate 一致以共享
 // build-std 缓存。
 function buildKmods() {
-    console.log('==> 构建内核模块 kmods (5 个, 零重定位固定基址)...');
+    console.log(`==> 构建内核模块 kmods (${KMOD_NAMES.length} 个, 零重定位固定基址)...`);
     const kmodEnv = {
         ...process.env,
         CARGO_TARGET_DIR: path.join(KMODS_DIR, 'target'),
@@ -443,6 +450,11 @@ function buildBootloader() {
         const destination = path.join(ESP_DIR, 'EFI', 'FormaOS', `${name}.kmod`);
         fs.copyFileSync(source, destination);
     }
+    // 清单与模块同目录：loader 只按清单装载，不再硬编码模块名。
+    fs.writeFileSync(
+        path.join(ESP_DIR, 'EFI', 'FormaOS', 'kmods.manifest'),
+        KMOD_MANIFEST.text(ROOT, IMAGE_CONFIG),
+    );
 }
 
 function doCheck() {

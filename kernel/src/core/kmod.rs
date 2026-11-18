@@ -4,7 +4,9 @@
 //!   - 引导关键模块（ahci/virtio_blk）由 forma-boot 从 ESP 读进内存、
 //!     经 BootInfo v4 交接，本模块在挂盘 worker 里装载；
 //!   - 其余模块（xhci/virtio_gpu/virtio_net）在根文件系统挂载后由
-//!     [`load_disk_module`] 从 /System/drivers/kernel/ 读盘装载。
+//!     [`load_manifest_modules`] 按 `/System/drivers/kernel/kmods.manifest`
+//!     装载；若 `/State/drivers/kernel/<name>/current` 指定了版本，则优先
+//!     使用该版本目录（引导关键模块仍只能从 ESP 进入）。
 //!
 //! 本模块职责：
 //!   1. 构造 [`KmodApi`]（内核 → kmod 服务函数表，全部 sysv64 桥接）；
@@ -17,8 +19,10 @@
 //! 布局纪律：桥接函数只做 ABI 转换，不夹业务逻辑；KmodApi 在 const
 //! 上下文构造一次（函数指针全是内核 .text 静址）。
 
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use abi::kmod::*;
 
@@ -519,6 +523,239 @@ const EM_X86_64: u16 = 62;
 const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PHDR_MAX: usize = 16;
+const ELF64_PHDR_SIZE: usize = 56;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+
+// ---------------------------------------------------------------------------
+// Kmod manifest / 装载状态
+// ---------------------------------------------------------------------------
+
+const MANIFEST_PATH: &str = "/System/drivers/kernel/kmods.manifest";
+const MANIFEST_MAX: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ManifestEntry {
+    name: [u8; 16],
+    name_len: usize,
+    slot: u8,
+    boot: bool,
+    phase: u8,
+    version: [u8; 24],
+    version_len: usize,
+    hash: [u8; 32],
+    hash_valid: bool,
+}
+
+impl ManifestEntry {
+    const fn empty() -> Self {
+        Self {
+            name: [0; 16], name_len: 0, slot: 0, boot: false, phase: 0,
+            version: [0; 24], version_len: 0, hash: [0; 32], hash_valid: false,
+        }
+    }
+    fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("?")
+    }
+    fn version(&self) -> &str {
+        core::str::from_utf8(&self.version[..self.version_len]).unwrap_or("?")
+    }
+}
+
+fn copy_str(dst: &mut [u8], value: &str) -> usize {
+    let n = value.len().min(dst.len());
+    dst[..n].copy_from_slice(&value.as_bytes()[..n]);
+    n
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hash(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(text.as_bytes()[i * 2])?;
+        let lo = hex_nibble(text.as_bytes()[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn read_file(path: &str, max: usize) -> Option<Vec<u8>> {
+    let stat = crate::fs_driver::FsBackend::for_path(path).stat(path).ok()?;
+    if stat.size == 0 || stat.size as usize > max {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.resize(stat.size as usize, 0u8);
+    let backend = crate::fs_driver::FsBackend::for_path(path);
+    let mut done = 0usize;
+    while done < buf.len() {
+        match backend.read_at(path, done as u64, &mut buf[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(done);
+    Some(buf)
+}
+
+fn read_manifest() -> Vec<ManifestEntry> {
+    let mut entries = Vec::new();
+    let Some(raw) = read_file(MANIFEST_PATH, 64 * 1024) else {
+        return entries;
+    };
+    let Ok(text) = core::str::from_utf8(&raw) else {
+        return entries;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(slot) = fields.next().and_then(|v| v.parse::<u8>().ok()) else { continue };
+        let Some(boot) = fields.next() else { continue };
+        let Some(phase) = fields.next().and_then(|v| v.parse::<u8>().ok()) else { continue };
+        let Some(version) = fields.next() else { continue };
+        let Some(hash) = fields.next().and_then(parse_hash) else { continue };
+        if slot as u32 >= KMOD_SLOT_COUNT || entries.len() >= MANIFEST_MAX {
+            continue;
+        }
+        let mut entry = ManifestEntry::empty();
+        entry.name_len = copy_str(&mut entry.name, name);
+        entry.slot = slot;
+        entry.boot = boot == "1";
+        entry.phase = phase;
+        entry.version_len = copy_str(&mut entry.version, version);
+        entry.hash = hash;
+        entry.hash_valid = true;
+        entries.push(entry);
+    }
+    entries
+}
+
+/// 内核侧最近一次装载结果。`state`: 0=loaded 1=failed 2=pending 3=disabled。
+const KMOD_STATE_LOADED: u8 = 0;
+const KMOD_STATE_FAILED: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct KmodStatus {
+    name: [u8; 16],
+    name_len: usize,
+    slot: u8,
+    state: u8,
+    version: [u8; 24],
+    version_len: usize,
+    hash: [u8; 32],
+    hash_valid: bool,
+    path: [u8; 72],
+    path_len: usize,
+    error: [u8; 48],
+    error_len: usize,
+}
+
+impl KmodStatus {
+    const fn empty() -> Self {
+        Self {
+            name: [0; 16], name_len: 0, slot: 0, state: KMOD_STATE_FAILED,
+            version: [0; 24], version_len: 0, hash: [0; 32], hash_valid: false,
+            path: [0; 72], path_len: 0, error: [0; 48], error_len: 0,
+        }
+    }
+}
+
+static KMOD_STATUS: SpinLock<(usize, [KmodStatus; MANIFEST_MAX])> =
+    SpinLock::new((0, [KmodStatus::empty(); MANIFEST_MAX]));
+
+fn status_record(
+    name: &str,
+    slot: u32,
+    state: u8,
+    version: &str,
+    hash: Option<&[u8; 32]>,
+    path: &str,
+    error: &str,
+) {
+    let mut table = KMOD_STATUS.lock();
+    let mut index = None;
+    for i in 0..table.0 {
+        if table.1[i].slot as u32 == slot {
+            index = Some(i);
+            break;
+        }
+    }
+    let i = match index {
+        Some(i) => i,
+        None => {
+            if table.0 >= MANIFEST_MAX {
+                return;
+            }
+            let i = table.0;
+            table.0 += 1;
+            i
+        }
+    };
+    let entry = &mut table.1[i];
+    *entry = KmodStatus::empty();
+    entry.name_len = copy_str(&mut entry.name, name);
+    entry.slot = slot as u8;
+    entry.state = state;
+    entry.version_len = copy_str(&mut entry.version, version);
+    if let Some(hash) = hash {
+        entry.hash = *hash;
+        entry.hash_valid = true;
+    }
+    entry.path_len = copy_str(&mut entry.path, path);
+    entry.error_len = copy_str(&mut entry.error, error);
+}
+
+/// 文本状态（`/sys/kmod`、`devmgr kmods`）：每行一个模块。
+pub fn status_text() -> String {
+    let mut out = String::new();
+    let (count, table) = {
+        let locked = KMOD_STATUS.lock();
+        (locked.0, locked.1)
+    };
+    for i in 0..count {
+        let entry = &table[i];
+        let name = core::str::from_utf8(&entry.name[..entry.name_len]).unwrap_or("?");
+        let version = core::str::from_utf8(&entry.version[..entry.version_len]).unwrap_or("-");
+        let path = core::str::from_utf8(&entry.path[..entry.path_len]).unwrap_or("-");
+        let error = core::str::from_utf8(&entry.error[..entry.error_len]).unwrap_or("");
+        let state = match entry.state {
+            KMOD_STATE_LOADED => "loaded",
+            _ => "failed",
+        };
+        let hash = if entry.hash_valid {
+            let mut text = String::new();
+            for byte in entry.hash.iter() {
+                let _ = write!(&mut text, "{:02x}", byte);
+            }
+            text
+        } else {
+            String::from("-")
+        };
+        let _ = writeln!(
+            &mut out,
+            "name={} slot={} state={} version={} hash={} path={} error={}",
+            name, entry.slot, state, version, hash, path, error
+        );
+    }
+    out
+}
+
 
 #[repr(C, packed)]
 struct Elf64PhdrView {
@@ -533,8 +770,14 @@ struct Elf64PhdrView {
 }
 
 fn phdr_at(image: &[u8], index: usize) -> Option<Elf64PhdrView> {
+    if image.len() < 64 {
+        return None;
+    }
     let phoff = u64::from_le_bytes(image[32..40].try_into().ok()?) as usize;
     let phentsize = u16::from_le_bytes(image[54..56].try_into().ok()?) as usize;
+    if phentsize != ELF64_PHDR_SIZE {
+        return None;
+    }
     let off = phoff.checked_add(index.checked_mul(phentsize)?)?;
     let end = off.checked_add(core::mem::size_of::<Elf64PhdrView>())?;
     if end > image.len() {
@@ -546,14 +789,16 @@ fn phdr_at(image: &[u8], index: usize) -> Option<Elf64PhdrView> {
 
 /// 装载一个 .kmod 镜像到它的专属槽位并调入口。
 ///
-/// 步骤：ELF64 头校验 → 逐 PT_LOAD 段独立取帧/映射/拷贝 → 调
+/// 步骤：ELF64 头校验 → 逐 PT_LOAD 段独立取帧 → 先以 RW 映射并拷贝 →
+/// 再按段权限重映射（text RX / rodata R / data RW，均带 NX 除 text）→ 调
 /// `kmod_main(&KMOD_API)` 拿 exports → 校验 ABI/kind → 调 `exports.init`。
 /// 装载是单向的（无卸载）：失败只打串口，映射与帧不回收（一次性
 /// boot 路径；运行期模块装载失败则该族保持 absent）。
 ///
-/// PTE 权限说明：所有段统一 PRESENT|WRITABLE、不带 NX——text 可执行
-/// 由「无 NX 位」获得；text 同时可写是接受项（kmod 无越权场景，与
-/// 内核镜像自身段权限模型一致）。
+/// PTE 权限：text 页 RX、rodata 页 R+NX、data/bss 页 RW+NX。链接脚本
+/// 至少保证可写段不与可执行段共用页；若镜像出现同一页既 W 又 X，直接
+/// 拒绝装载。先 RW 映射完成拷贝，再重映射为最终权限，避免在 RX 页上
+/// 写入触发 #PF。
 pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'static str> {
     if kind >= KMOD_SLOT_COUNT {
         return Err("kmod kind out of range");
@@ -581,68 +826,136 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
         return Err("kmod phnum out of range");
     }
     let slot_end = slot_base + KMOD_SLOT_SIZE;
-    let flags: u64 = crate::vmm::PTE_PRESENT | crate::vmm::PTE_WRITABLE;
 
-    // 相邻 PT_LOAD 常共享边界页（ahci：text 止于 0x353F，rodata 起于
-    // 0x3540，RW 起于 0x3c00——三段同住 0x3000 页）。逐段独立 alloc+map
-    // 会重映射共享页，后段的帧顶掉前段已拷入的内容（实测 text 里的
-    // memcpy 首指令被替换成垃圾 → #UD）。改为两遍：先按页粒度归并
-    // 全部段的页集合（每页恰好一帧），按连续 run 建映射，再统一拷段。
-    let mut seg_pages: Vec<(usize, u64)> = Vec::new(); // (VA 页基址, 物理帧)
+    struct Segment {
+        vaddr: u64,
+        memsz: u64,
+        filesz: u64,
+        offset: u64,
+        flags: u32,
+    }
+    let mut segments: Vec<Segment> = Vec::new();
     for i in 0..e_phnum {
         let ph = phdr_at(image, i).ok_or("kmod phdr out of range")?;
         if ph.p_type != PT_LOAD {
             continue;
         }
-        if ph.p_vaddr < slot_base || ph.p_vaddr + ph.p_memsz > slot_end {
+        if ph.p_filesz > ph.p_memsz {
+            return Err("kmod filesz exceeds memsz");
+        }
+        if ph.p_align != 0 && !ph.p_align.is_power_of_two() {
+            return Err("kmod bad segment alignment");
+        }
+        let vaddr_end = ph.p_vaddr.checked_add(ph.p_memsz).ok_or("kmod vaddr overflow")?;
+        if ph.p_vaddr < slot_base || vaddr_end > slot_end {
             return Err("kmod segment outside slot");
         }
-        let start = (ph.p_vaddr as usize) & !(crate::pmm::PAGE_SIZE - 1);
-        let end = ((ph.p_vaddr + ph.p_memsz) as usize + crate::pmm::PAGE_SIZE - 1)
+        let file_end = ph.p_offset.checked_add(ph.p_filesz).ok_or("kmod offset overflow")?;
+        if file_end > image.len() as u64 {
+            return Err("kmod filesz exceeds image");
+        }
+        if ph.p_memsz == 0 {
+            continue;
+        }
+        segments.push(Segment {
+            vaddr: ph.p_vaddr,
+            memsz: ph.p_memsz,
+            filesz: ph.p_filesz,
+            offset: ph.p_offset,
+            flags: ph.p_flags,
+        });
+    }
+    if segments.is_empty() {
+        return Err("kmod has no loadable segments");
+    }
+    if !segments
+        .iter()
+        .any(|s| e_entry >= s.vaddr && e_entry < s.vaddr + s.memsz)
+    {
+        return Err("kmod entry outside segments");
+    }
+
+    // 每页权限：bit0=可写，bit1=可执行。链接脚本已按页对齐，正常不会
+    // 出现同一页既 W 又 X；出现即视为恶意/错误镜像。
+    let mut pages: Vec<(usize, u64, u8)> = Vec::new(); // (VA 页, 物理帧, rights)
+    for segment in &segments {
+        if segment.flags & PF_W != 0 && segment.flags & PF_X != 0 {
+            return Err("kmod W+X segment");
+        }
+        let start = (segment.vaddr as usize) & !(crate::pmm::PAGE_SIZE - 1);
+        let end = ((segment.vaddr + segment.memsz) as usize + crate::pmm::PAGE_SIZE - 1)
             & !(crate::pmm::PAGE_SIZE - 1);
         let mut page = start;
         while page < end {
-            if !seg_pages.iter().any(|(va, _)| *va == page) {
-                let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Any).ok_or("kmod no frames")?;
-                seg_pages.push((page, phys));
+            let mut rights = 0u8;
+            if segment.flags & PF_W != 0 { rights |= 1; }
+            if segment.flags & PF_X != 0 { rights |= 2; }
+            if let Some(entry) = pages.iter_mut().find(|(va, _, _)| *va == page) {
+                if (entry.2 & 1 != 0 && rights & 2 != 0)
+                    || (entry.2 & 2 != 0 && rights & 1 != 0)
+                {
+                    return Err("kmod W+X page");
+                }
+                entry.2 |= rights;
+            } else {
+                let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Any)
+                    .ok_or("kmod no frames")?;
+                pages.push((page, phys, rights));
             }
             page += crate::pmm::PAGE_SIZE;
         }
     }
-    seg_pages.sort_by_key(|(va, _)| *va);
+    pages.sort_by_key(|(va, _, _)| *va);
+
+    // 拷贝阶段统一 RW（+NX）：text 的最终 RX 权限在拷贝后重映射。
+    let nx = crate::vmm::cpu_has_nx();
+    let copy_flags = crate::vmm::PTE_PRESENT
+        | crate::vmm::PTE_WRITABLE
+        | if nx { crate::vmm::PTE_NX } else { 0 };
+    for &(va, phys, _) in pages.iter() {
+        if !crate::vmm::map_kernel_aperture(va, &[phys], copy_flags) {
+            return Err("kmod aperture map failed");
+        }
+    }
+
+    // 段内容拷贝（filesz）+ BSS 清零（memsz 尾差）。
+    for segment in &segments {
+        let dst = segment.vaddr as *mut u8;
+        let filesz = segment.filesz as usize;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                image.as_ptr().add(segment.offset as usize),
+                dst,
+                filesz,
+            );
+            if segment.memsz > segment.filesz {
+                core::ptr::write_bytes(dst.add(filesz), 0, (segment.memsz - segment.filesz) as usize);
+            }
+        }
+    }
+
+    // 最终权限：连续且权限相同的页合并成一次映射。
     let mut run = 0;
-    while run < seg_pages.len() {
+    while run < pages.len() {
         let mut end = run;
-        while end + 1 < seg_pages.len()
-            && seg_pages[end + 1].0 == seg_pages[end].0 + crate::pmm::PAGE_SIZE
+        while end + 1 < pages.len()
+            && pages[end + 1].0 == pages[end].0 + crate::pmm::PAGE_SIZE
+            && pages[end + 1].2 == pages[run].2
         {
             end += 1;
         }
-        let frames: Vec<u64> = seg_pages[run..=end].iter().map(|(_, phys)| *phys).collect();
-        if !crate::vmm::map_kernel_aperture(seg_pages[run].0, &frames, flags) {
-            return Err("kmod aperture map failed");
+        let mut flags = crate::vmm::PTE_PRESENT;
+        if pages[run].2 & 1 != 0 {
+            flags |= crate::vmm::PTE_WRITABLE;
+        }
+        if pages[run].2 & 2 == 0 && nx {
+            flags |= crate::vmm::PTE_NX;
+        }
+        let frames: Vec<u64> = pages[run..=end].iter().map(|(_, phys, _)| *phys).collect();
+        if !crate::vmm::map_kernel_aperture(pages[run].0, &frames, flags) {
+            return Err("kmod aperture protect failed");
         }
         run = end + 1;
-    }
-
-    // 段内容拷贝（filesz）+ BSS 清零（memsz 尾差）。映射已稳定，共享
-    // 边界页两侧的写入落在同一物理帧，互不覆盖。
-    for i in 0..e_phnum {
-        let ph = phdr_at(image, i).ok_or("kmod phdr out of range")?;
-        if ph.p_type != PT_LOAD {
-            continue;
-        }
-        let dst = ph.p_vaddr as *mut u8;
-        let filesz = ph.p_filesz as usize;
-        if ph.p_offset as usize + filesz > image.len() {
-            return Err("kmod filesz exceeds image");
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(image.as_ptr().add(ph.p_offset as usize), dst, filesz);
-            if ph.p_memsz > ph.p_filesz {
-                core::ptr::write_bytes(dst.add(filesz), 0, (ph.p_memsz - ph.p_filesz) as usize);
-            }
-        }
     }
 
     // 调入口拿 exports。
@@ -672,9 +985,10 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
 // 装载入口：引导（BootInfo v4）与盘上（根文件系统已挂载）
 // ---------------------------------------------------------------------------
 
-/// 装载 BootInfo v4 交接的引导模块（ahci/virtio_blk：forma-boot 从
-/// ESP 读入、AllocatePages 固定的物理区）。在挂盘 worker 里、任何
-/// 块设备访问之前调用。
+/// 装载 BootInfo v4 交接的引导模块（ahci/virtio_blk/nvme：forma-boot
+/// 从 ESP 读入、AllocatePages 固定的物理区）。在挂盘 worker 里、任何
+/// 块设备访问之前调用。模块名/版本在挂载后由 [`annotate_boot_modules`]
+/// 从 /System 清单补全（ESP 清单此刻还读不到）。
 pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
     if info.kmods.is_null() {
         return;
@@ -682,6 +996,7 @@ pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
     for i in 0..info.kmods_len.min(KMOD_BOOT_MAX) {
         let region = unsafe { &*info.kmods.add(i) };
         if region.phys == 0 || region.len == 0 {
+            status_record("?", region.slot, KMOD_STATE_FAILED, "-", None, "esp", "missing");
             continue;
         }
         let slot = region.slot;
@@ -690,60 +1005,159 @@ pub fn load_boot_modules(info: &crate::boot_info::BootInfo) {
         // 先 map_physical_range 全程铺页（vga.rs 帧缓冲同款），再取裸指针。
         if !crate::vmm::map_physical_range(region.phys, region.len as usize) {
             crate::dmesg::log(crate::dmesg::LOG_WARN, "[KMOD] boot module phys range overflow");
+            status_record("?", slot, KMOD_STATE_FAILED, "-", None, "esp", "phys range overflow");
             continue;
         }
         let image = unsafe {
             core::slice::from_raw_parts(crate::vmm::phys_win(region.phys), region.len as usize)
         };
+        let label = alloc::format!("slot-{}", slot);
         match load_elf(slot, image) {
-            Ok(_) => {}
+            Ok(_) => status_record(&label, slot, KMOD_STATE_LOADED, "-", None, "esp", ""),
             Err(e) => {
                 crate::dmesg::log(
                     crate::dmesg::LOG_WARN,
                     &alloc::format!("[KMOD] boot module load failed: {}", e),
                 );
+                status_record(&label, slot, KMOD_STATE_FAILED, "-", None, "esp", e);
             }
         }
     }
 }
 
-/// 从根文件系统装载一个盘上模块（挂载完成后：xhci/virtio_gpu/virtio_net）。
-pub fn load_disk_module(kind: u32, path: &str) -> bool {
-    let stat = match crate::fs_driver::FsBackend::for_path(path).stat(path) {
-        Ok(s) => s,
-        Err(_) => {
-            // 缺盘上模块对可选驱动（virtio_net/virtio_gpu）是正常态；
-            // 是否致命由调用方按设备有无判断，此处不报。
-            return false;
-        }
-    };
-    // .kmod 是 KB 级小镜像；上限 4MB 防御坏文件。
-    if stat.size == 0 || stat.size > 4 * 1024 * 1024 {
-        return false;
-    }
-    // 必须按 stat.size 精确初始化:Vec::with_capacity 可能分配多于
-    // size 的容量,set_len(capacity) 会把未初始化内存当作已初始化
-    // 交给 ELF 解析器(UB + 非确定行为)。
-    let mut buf = Vec::new();
-    buf.resize(stat.size as usize, 0u8);
-    let backend = crate::fs_driver::FsBackend::for_path(path);
-    let mut done = 0usize;
-    while done < buf.len() {
-        match backend.read_at(path, done as u64, &mut buf[done..]) {
-            Ok(0) => break,
-            Ok(n) => done += n,
-            Err(_) => return false,
+/// 挂载后补全引导模块的名称/版本/hash（清单在 /System）。
+/// 不重新校验 hash：镜像已在 ESP 侧进入内存，事后校验无法阻止执行，
+/// 引导链完整性由系统镜像/A-B 更新负责。
+pub fn annotate_boot_modules() {
+    let manifest = read_manifest();
+    for entry in manifest.iter().filter(|entry| entry.boot) {
+        let mut table = KMOD_STATUS.lock();
+        for i in 0..table.0 {
+            if table.1[i].slot == entry.slot {
+                let status = &mut table.1[i];
+                status.name_len = copy_str(&mut status.name, entry.name());
+                status.version_len = copy_str(&mut status.version, entry.version());
+                if entry.hash_valid {
+                    status.hash = entry.hash;
+                    status.hash_valid = true;
+                }
+                status.path_len = copy_str(&mut status.path, "esp");
+                break;
+            }
         }
     }
-    buf.truncate(done);
-    match load_elf(kind, &buf) {
-        Ok(_) => true,
-        Err(e) => {
-            crate::dmesg::log(
-                crate::dmesg::LOG_WARN,
-                &alloc::format!("[KMOD] disk module load failed: {}", e),
+}
+
+fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() < 24
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
+fn trim_ascii(raw: &[u8]) -> &str {
+    core::str::from_utf8(raw).unwrap_or("").trim()
+}
+
+fn read_meta_hash(name: &str, version: &str) -> Option<[u8; 32]> {
+    let path = alloc::format!("/State/drivers/kernel/{}/{}/meta", name, version);
+    let raw = read_file(&path, 4096)?;
+    for line in trim_ascii(&raw).lines() {
+        if let Some(value) = line.trim().strip_prefix("sha256=") {
+            return parse_hash(value.trim());
+        }
+    }
+    None
+}
+
+fn sha256(image: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(image);
+    hasher.finalize().into()
+}
+
+/// 解析盘上模块的实际文件：优先 `/State/drivers/kernel/<name>/current`
+/// 指向的版本目录，缺失时回退 `/System/drivers/kernel/<name>.kmod`。
+/// 返回 (路径, 镜像, 期望 hash, 实际版本)。
+fn resolve_disk_module(
+    entry: &ManifestEntry,
+) -> Option<(String, Vec<u8>, Option<[u8; 32]>, String)> {
+    let name = entry.name();
+    let current = alloc::format!("/State/drivers/kernel/{}/current", name);
+    if let Some(raw) = read_file(&current, 512) {
+        let version = trim_ascii(&raw);
+        if valid_version(version) {
+            let path = alloc::format!(
+                "/State/drivers/kernel/{}/{}/{}.kmod",
+                name, version, name
             );
-            false
+            if let Some(image) = read_file(&path, 4 * 1024 * 1024) {
+                return Some((
+                    path,
+                    image,
+                    read_meta_hash(name, version),
+                    version.to_string(),
+                ));
+            }
+        }
+    }
+    let path = alloc::format!("/System/drivers/kernel/{}.kmod", name);
+    let image = read_file(&path, 4 * 1024 * 1024)?;
+    Some((
+        path,
+        image,
+        entry.hash_valid.then_some(entry.hash),
+        entry.version().to_string(),
+    ))
+}
+
+/// 按 /System 清单装载某一阶段的盘上模块（phase 1: xhci/virtio_net，
+/// phase 2: virtio_gpu）。失败只记录状态，不阻塞启动。
+pub fn load_manifest_modules(phase: u8) {
+    for entry in read_manifest() {
+        if entry.boot || entry.phase != phase {
+            continue;
+        }
+        let Some((path, image, expected, version)) = resolve_disk_module(&entry) else {
+            status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                entry.version(), None, &alloc::format!(
+                    "/System/drivers/kernel/{}.kmod", entry.name()
+                ), "missing",
+            );
+            continue;
+        };
+        if let Some(expected) = expected {
+            let actual = sha256(&image);
+            if actual != expected {
+                crate::dmesg::log(
+                    crate::dmesg::LOG_WARN,
+                    &alloc::format!("[KMOD] {} hash mismatch", entry.name()),
+                );
+                status_record(
+                    entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                    &version, Some(&expected), &path, "hash mismatch",
+                );
+                continue;
+            }
+        }
+        match load_elf(entry.slot as u32, &image) {
+            Ok(_) => status_record(
+                entry.name(), entry.slot as u32, KMOD_STATE_LOADED,
+                &version, expected.as_ref(), &path, "",
+            ),
+            Err(e) => {
+                crate::dmesg::log(
+                    crate::dmesg::LOG_WARN,
+                    &alloc::format!("[KMOD] disk module load failed: {}", e),
+                );
+                status_record(
+                    entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
+                    &version, expected.as_ref(), &path, e,
+                );
+            }
         }
     }
 }
