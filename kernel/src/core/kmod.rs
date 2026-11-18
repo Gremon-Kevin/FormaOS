@@ -756,6 +756,84 @@ pub enum KmodLoadError {
 static KMOD_LOADING: [AtomicBool; KMOD_SLOT_COUNT as usize] =
     [const { AtomicBool::new(false) }; KMOD_SLOT_COUNT as usize];
 
+/// 每个成功装载的 kmod 占用的镜像页 (slot, VA, phys)，卸载时回收。
+static KMOD_IMAGE_PAGES: SpinLock<Vec<(u8, usize, u64)>> = SpinLock::new(Vec::new());
+
+fn release_page_list(pages: &[(usize, u64)]) {
+    let mut i = 0usize;
+    while i < pages.len() {
+        let mut end = i;
+        while end + 1 < pages.len()
+            && pages[end + 1].0 == pages[end].0 + crate::pmm::PAGE_SIZE
+        {
+            end += 1;
+        }
+        let _ = crate::vmm::unmap_kernel_aperture(pages[i].0, end - i + 1);
+        for &(_, phys) in &pages[i..=end] {
+            crate::pmm::free_frame(phys);
+        }
+        i = end + 1;
+    }
+}
+
+fn release_pages3(pages: &[(usize, u64, u8)]) {
+    let mut i = 0usize;
+    while i < pages.len() {
+        let mut end = i;
+        while end + 1 < pages.len()
+            && pages[end + 1].0 == pages[end].0 + crate::pmm::PAGE_SIZE
+        {
+            end += 1;
+        }
+        let _ = crate::vmm::unmap_kernel_aperture(pages[i].0, end - i + 1);
+        for &(_, phys, _) in &pages[i..=end] {
+            crate::pmm::free_frame(phys);
+        }
+        i = end + 1;
+    }
+}
+
+fn release_slot_pages(slot: u8) {
+    let mut pages = {
+        let mut tracked = KMOD_IMAGE_PAGES.lock();
+        let mut pages = Vec::new();
+        let mut i = 0usize;
+        while i < tracked.len() {
+            if tracked[i].0 == slot {
+                let (_, va, phys) = tracked.remove(i);
+                pages.push((va, phys));
+            } else {
+                i += 1;
+            }
+        }
+        pages
+    };
+    pages.sort_by_key(|(va, _)| *va);
+    release_page_list(&pages);
+}
+
+fn track_slot_pages(slot: u8, pages: &[(usize, u64, u8)]) {
+    let mut tracked = KMOD_IMAGE_PAGES.lock();
+    tracked.retain(|(owner, _, _)| *owner != slot);
+    for &(va, phys, _) in pages {
+        tracked.push((slot, va, phys));
+    }
+}
+
+struct PageGuard<'a> {
+    pages: &'a [(usize, u64, u8)],
+    armed: bool,
+}
+
+impl Drop for PageGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_pages3(self.pages);
+        }
+    }
+}
+
+
 fn load_runtime_inner(entry: &ManifestEntry) -> Result<(), KmodLoadError> {
     let Some((path, image, expected)) = resolve_disk_module(entry) else {
         status_record(
@@ -838,8 +916,7 @@ pub enum KmodUnloadError {
 }
 
 /// 运行时卸载：先调用驱动的 shutdown（停 DMA/IRQ/复位设备），确认没有
-/// 活跃驱动登记后清 exports。**不 unmap**：旧代码页保留（软卸载），
-/// 避免任何残留函数指针触发 use-after-unmap；重新装载会覆盖同一 VA。
+/// 活跃驱动登记后清 exports，再 unmap 并释放该 slot 的镜像页。
 pub fn unload_runtime(name: &str) -> Result<(), KmodUnloadError> {
     let manifest = read_manifest();
     let Some(entry) = manifest.iter().find(|entry| entry.name() == name) else {
@@ -874,6 +951,7 @@ pub fn unload_runtime(name: &str) -> Result<(), KmodUnloadError> {
     remove_irq_hooks(entry.slot);
     crate::driver::driver_clear_kmod(entry.slot);
     EXPORTS[slot].store(core::ptr::null_mut(), Ordering::Release);
+    release_slot_pages(entry.slot);
     status_record(
         entry.name(), entry.slot as u32, KMOD_STATE_DISABLED,
         entry.version(), None, entry.name(), "",
@@ -953,8 +1031,8 @@ fn phdr_at(image: &[u8], index: usize) -> Option<Elf64PhdrView> {
 /// 步骤：ELF64 头校验 → 逐 PT_LOAD 段独立取帧 → 先以 RW 映射并拷贝 →
 /// 再按段权限重映射（text RX / rodata R / data RW，均带 NX 除 text）→ 调
 /// `kmod_main(&KMOD_API)` 拿 exports → 校验 ABI/kind → 调 `exports.init`。
-/// 装载是单向的（无卸载）：失败只打串口，映射与帧不回收（一次性
-/// boot 路径；运行期模块装载失败则该族保持 absent）。
+/// 失败路径通过 PageGuard 回滚已映射的页并释放帧；装载成功后页表项登记
+/// 在 KMOD_IMAGE_PAGES，供运行时卸载回收。
 ///
 /// PTE 权限：text 页 RX、rodata 页 R+NX、data/bss 页 RW+NX。链接脚本
 /// 至少保证可写段不与可执行段共用页；若镜像出现同一页既 W 又 X，直接
@@ -1055,18 +1133,22 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
                 if (entry.2 & 1 != 0 && rights & 2 != 0)
                     || (entry.2 & 2 != 0 && rights & 1 != 0)
                 {
+                    release_pages3(&pages);
                     return Err("kmod W+X page");
                 }
                 entry.2 |= rights;
             } else {
-                let phys = crate::pmm::alloc_kind(crate::pmm::FrameKind::Any)
-                    .ok_or("kmod no frames")?;
+                let Some(phys) = crate::pmm::alloc_kind(crate::pmm::FrameKind::Any) else {
+                    release_pages3(&pages);
+                    return Err("kmod no frames");
+                };
                 pages.push((page, phys, rights));
             }
             page += crate::pmm::PAGE_SIZE;
         }
     }
     pages.sort_by_key(|(va, _, _)| *va);
+    let mut page_guard = PageGuard { pages: &pages, armed: true };
 
     // 拷贝阶段统一 RW（+NX）：text 的最终 RX 权限在拷贝后重映射。
     let nx = crate::vmm::cpu_has_nx();
@@ -1142,6 +1224,8 @@ pub fn load_elf(kind: u32, image: &[u8]) -> Result<&'static KmodExports, &'stati
         }
     }
     EXPORTS[kind as usize].store(exports_ptr as *mut KmodExports, Ordering::Release);
+    track_slot_pages(kind as u8, &pages);
+    page_guard.armed = false;
     Ok(exports)
 }
 

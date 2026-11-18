@@ -287,8 +287,7 @@ pub fn map_kernel_aperture(va_base: usize, pages: &[u64], flags: u64) -> bool {
         return false;
     }
     static LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
-    let _guard = LOCK.lock();
-    unsafe {
+    let _guard = LOCK.lock();    unsafe {
         let mut virt = va_base as u64;
         for &phys in pages {
             let page = phys & !(PAGE_SIZE as u64 - 1);
@@ -310,6 +309,47 @@ pub fn map_kernel_aperture(va_base: usize, pages: &[u64], flags: u64) -> bool {
         }
     }
     true
+}
+
+/// 清除 kmod aperture 连续 `count` 页的 PTE 并 invlpg。返回清除的页数。
+/// 只走已存在的页表，不创建；用于运行时卸载回收 kmod 镜像页。
+pub fn unmap_kernel_aperture(va_base: usize, count: usize) -> usize {
+    if va_base == 0 || count == 0 {
+        return 0;
+    }
+    static LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+    let _guard = LOCK.lock();
+    let mut removed = 0usize;
+    unsafe {
+        for i in 0..count {
+            let virt = match (va_base as u64).checked_add((i as u64) * PAGE_SIZE as u64) {
+                Some(virt) => virt,
+                None => break,
+            };
+            let pml4e = *(&raw const KERN_PML4 as *const u64).add(idx(virt, 4));
+            if pml4e & PTE_PRESENT == 0 {
+                continue;
+            }
+            let pdpt = (pml4e & ADDR_MASK) as *const u64;
+            let pdpte = *pdpt.add(idx(virt, 3));
+            if pdpte & PTE_PRESENT == 0 {
+                continue;
+            }
+            let pd = (pdpte & ADDR_MASK) as *const u64;
+            let pde = *pd.add(idx(virt, 2));
+            if pde & PTE_PRESENT == 0 {
+                continue;
+            }
+            let pt = (pde & ADDR_MASK) as *mut u64;
+            let leaf = pt.add(idx(virt, 1));
+            if *leaf & PTE_PRESENT != 0 {
+                *leaf = 0;
+                core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub fn aperture_phys(va_base: usize, index: usize) -> Option<u64> {

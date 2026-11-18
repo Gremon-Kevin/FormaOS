@@ -161,8 +161,10 @@ boot/image/image_config.json   kmods.list（slot/boot_critical/phase/source）
 - 卸载前要求该 kmod 没有活跃驱动登记；否则返回 `EBUSY`。
 - `shutdown` 负责停 DMA/IRQ/复位设备；内核随后注销该 slot 的 IRQ hook、
   清 exports、标记 `disabled`。
-- 采用**软卸载**：旧代码页不 unmap，避免残留函数指针触发
-  use-after-unmap；重新装载会覆盖同一 VA。旧帧暂不回收（已知泄漏）。
+- 采用**完整卸载**：shutdown 成功后注销 IRQ hook、清 exports、解除该 slot
+  的镜像页映射并释放物理帧；其他 CPU 的陈旧 TLB 项依赖“无活跃驱动”前置条件
+  不会再次执行该代码。
+- 装载失败也会回滚已映射的页并释放帧（不再泄漏失败镜像）。
 - `devmgr kmods` 状态：`loaded` / `failed` / `disabled`。
 
 在此之前：
@@ -541,7 +543,7 @@ devmgr driver start|stop|restart <name>  # root，运行态
 devmgr driver versions <name>            # 只读
 devmgr kmods                             # 内核 kmod 装载状态（SYS_KMOD_STATUS）
 devmgr kmod-load <name>                  # root；运行时装载非引导模块（free slot）
-devmgr kmod-unload <name>                # root；空闲 kmod 软卸载（需 shutdown）
+devmgr kmod-unload <name>                # root；空闲 kmod 卸载（需 shutdown）
 ```
 
 驱动包没有单独命令：它们是普通 fpm 系统包，安装/升级/回滚走：
@@ -625,7 +627,7 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 | 4 | devmgr bind/unbind/reset + 驱动运行态 start/stop/restart | 用户态驱动走 sysmgr；内核 kmod 先重启生效 |
 | 4b | fpm 系统包中的 kmod 交付 | 复用系统包 manifest/签名/升级/回滚 |
 | 4c | 内核 kmod 运行时装载（load-only） | `SYS_KMOD_LOAD`、`devmgr kmod-load`、错误语义 |
-| 4d | 内核 kmod 运行时卸载（软卸载） | `KmodExports.shutdown`、IRQ 注销、`kmod-unload`、`disabled` |
+| 4d | 内核 kmod 运行时卸载 | `KmodExports.shutdown`、IRQ 注销、unmap/释放帧、`kmod-unload`、`disabled` |
 | 5 | 测试、文档、性能/窄终端 | 全量回归 |
 
 ## 13. 风险与待确认
@@ -637,8 +639,8 @@ devmgr 只负责运行态 start/stop/restart 与设备绑定。kmod 的运行时
 5. **`service` 硬链接到 sysmgr**：sysmgr 体积/启动时间增加；可接受，但需测 argv0 派发。
 6. **日志容量**：64 KiB/服务，超出环覆盖；是否需要持久化到 `/State` 由后续决定。
 7. **内核驱动运行时装载/卸载**：B1/B2 已提供 load/unload；unload 只对无活跃
-   驱动且实现 `shutdown` 的模块生效，采用软卸载（不 unmap，旧帧暂不回收）。
-   活跃驱动仍需先解绑设备。用户态驱动的 start/stop/restart 不受此限制。
+   驱动且实现 `shutdown` 的模块生效，会 unmap 并释放镜像帧。活跃驱动仍需先
+   解绑设备。用户态驱动的 start/stop/restart 不受此限制。
 8. **系统包与清单原子性**：`kmods.manifest` 必须与 `/System/drivers/kernel`
    的 kmod 文件由同一个系统包/系统更新替换；否则内核按 sha256 拒绝装载。
 9. **驱动验签**：签名/哈希校验复用 fpm 系统包信任链，devmgr 不重复实现，
