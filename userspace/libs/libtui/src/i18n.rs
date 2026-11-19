@@ -18,7 +18,40 @@ pub fn init_from_env() {
         .or_else(|| std::env::var("LANG").ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    set_english(locale == "c" || locale == "posix" || locale.starts_with("c."));
+    // 系统语言优先：zh* 中文，其余（含 C / POSIX / 空）英文。
+    set_english(!locale.starts_with("zh"));
+}
+
+/// 按 config 的 `ui.language` 偏好 + 系统 locale 初始化。
+/// `zh` = 中文，`en` = 英文，`auto`/缺失 = 跟随 LC_ALL/LANG。
+pub fn init_from_system() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| {
+        if unsafe { libc::geteuid() } == 0 {
+            "/Home/root".to_string()
+        } else {
+            "/Home/user1".to_string()
+        }
+    });
+    let path = format!("{}/.config/config/settings.conf", home.trim_end_matches('/'));
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("language=") {
+                match value.trim() {
+                    "en" => {
+                        set_english(true);
+                        return;
+                    }
+                    "zh" => {
+                        set_english(false);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    init_from_env();
 }
 
 pub fn tr(zh: &str, en: &str) -> String {

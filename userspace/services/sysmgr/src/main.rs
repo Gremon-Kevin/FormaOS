@@ -1364,7 +1364,7 @@ fn tui_main(mut tui: Tui) -> i32 {
 }
 
 fn main() {
-    libtui::i18n::init_from_env();
+    libtui::i18n::init_from_system();
     // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
     //（KSTAT/PROC_INFO/NS_LIST_EX），完全不经 /proc //dev 路径。
     // 无参数 = 守护模式（boot 由 init 拉起）。

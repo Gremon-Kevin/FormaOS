@@ -1757,7 +1757,7 @@ Files:
 }
 
 fn main() {
-    libtui::i18n::init_from_env();
+    libtui::i18n::init_from_system();
     // multicall（Phase Q）：带子命令 = 原生 CLI，直达 svc:dev 记录协议。
     // 无参数 = 守护模式（boot 由 sysmgr 拉起）。
     let mut ai = std::env::args();
