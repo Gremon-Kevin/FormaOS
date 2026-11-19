@@ -89,7 +89,7 @@ impl Table {
             columns,
             rows: Vec::new(),
             header: true,
-            rule: true,
+            rule: false,
             indent: 2,
             empty: None,
         }

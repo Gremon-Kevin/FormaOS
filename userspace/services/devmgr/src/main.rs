@@ -766,6 +766,26 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
                 cli_out(b"kmod-unload ok\n");
             }
         }
+        "bind" | "unbind" | "reset" => {
+            let Some(name) = arg else {
+                cli_out(b"usage: devmgr <bind|unbind|reset> <device>\n");
+                return;
+            };
+            let devices = load_devices_tui();
+            let Some(dev) = devices.iter().find(|dev| dev.name == name) else {
+                cli_out(b"unknown device\n");
+                return;
+            };
+            let op = match cmd {
+                "bind" => 0,
+                "unbind" => 1,
+                _ => 2,
+            };
+            let mut msg = String::new();
+            apply_device_op(dev, op, &mut msg);
+            cli_out(msg.as_bytes());
+            cli_out(b"\n");
+        }
         "kmod-load" => {
             let Some(name) = arg else {
                 cli_out(b"usage: devmgr kmod-load <name>\n");
@@ -882,7 +902,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
             unsafe { libsystem::api::cap_close(reply_fd) };
             unsafe { libsystem::api::cap_close(cap as i64) };
         }
-        _ => cli_out(b"usage: devmgr <devices|kmods|kmod-load <name>|kmod-unload <name>|ls|dial <device>>\n"),
+        _ => cli_out(b"usage: devmgr <devices|kmods|kmod-load <name>|kmod-unload <name>|bind|unbind|reset <device>|ls|dial <device>>\n"),
     }
 }
 
@@ -928,6 +948,66 @@ enum DevPage {
 fn dstr(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+fn ondemand_for_class(class: u32) -> Option<String> {
+    let mut od = [EMPTY_OD; MAX_OND];
+    let n = load_ondemand(&mut od);
+    od[..n]
+        .iter()
+        .find(|entry| entry.class == class)
+        .map(|entry| dstr(&entry.name))
+}
+
+fn dev_service_ctl(action: &str, name: &str) -> Result<(), String> {
+    let mut cap = 0u32;
+    let rc = unsafe { libsystem::api::ns_lookup(abi::ipc::SVC_NS_CTL.as_ptr(), &mut cap) };
+    if rc < 0 {
+        return Err("sysmgr 控制端口不可用".to_string());
+    }
+    let payload = format!("{action} {name}");
+    let rc = unsafe {
+        libsystem::api::port_send(
+            cap as i64,
+            payload.as_ptr(),
+            payload.len(),
+            core::ptr::null(),
+            0,
+        )
+    };
+    if rc < 0 { Err(format!("控制请求失败 ({rc})")) } else { Ok(()) }
+}
+
+fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
+    if unsafe { libc::geteuid() } != 0 {
+        *message = "只读：该操作需要 root".to_string();
+        return;
+    }
+    if dev.kernel {
+        *message = "内核驱动不支持 bind/unbind/reset".to_string();
+        return;
+    }
+    let Some(service) = ondemand_for_class(dev.class) else {
+        *message = format!("没有 bindclass={} 的驱动服务", dev_class_name(dev.class));
+        return;
+    };
+    let result = match op {
+        0 => dev_service_ctl("start", &service),
+        1 => dev_service_ctl("stop", &service),
+        2 => {
+            if let Err(e) = dev_service_ctl("stop", &service) {
+                Err(e)
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                dev_service_ctl("start", &service)
+            }
+        }
+        _ => Ok(()),
+    };
+    match result {
+        Ok(()) => *message = format!("{} {}", ["bind", "unbind", "reset"][op], service),
+        Err(e) => *message = e,
+    }
 }
 
 fn dev_class_name(class: u32) -> &'static str {
@@ -1068,6 +1148,7 @@ fn dt_page_table(
         libtui::Column::fixed("state", 9),
         libtui::Column::fixed("kind", 8),
         libtui::Column::right("slot", 6),
+        libtui::Column::flex("说明", 1),
     ])
     .empty("（没有匹配的设备）");
     for dev in devices {
@@ -1083,6 +1164,11 @@ fn dt_page_table(
             dev_state_name(dev.state).into(),
             (if dev.kernel { "kernel" } else { "user" }).into(),
             dev.slot.to_string(),
+            if dev.kernel {
+                "内核驱动".into()
+            } else {
+                "用户态驱动".into()
+            },
         ]));
     }
     let r = table.render(cols);
@@ -1168,8 +1254,40 @@ fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec
     let r = table.render(cols);
     lines.extend(r.lines);
     lines.push(String::new());
-    lines.push("  操作：bind/unbind/reset 后端尚未接入（Phase 4）".into());
-    (lines, Vec::new(), Vec::new())
+    lines.push("  操作".to_string());
+    let root = unsafe { libc::geteuid() } == 0;
+    let allowed = root && !dev.kernel && ondemand_for_class(dev.class).is_some();
+    let mut ops = libtui::Table::new(vec![
+        libtui::Column::fixed("操作", 12),
+        libtui::Column::fixed("值", 18),
+        libtui::Column::flex("说明", 1),
+    ])
+    .header(false)
+    .rule(false);
+    for (label, note) in [
+        ("绑定驱动", "启动 bindclass 对应的用户态驱动服务"),
+        ("解绑驱动", "停止该用户态驱动服务"),
+        ("重置设备", "stop + start 驱动服务"),
+    ] {
+        ops = ops.row(libtui::Row::new(vec![
+            label.to_string(),
+            if allowed { "[执行]".into() } else { "[—]".into() },
+            if dev.kernel {
+                "内核驱动不支持".to_string()
+            } else if !root {
+                "需要 root".to_string()
+            } else if !allowed {
+                "没有 bindclass 驱动".to_string()
+            } else {
+                note.to_string()
+            },
+        ]));
+    }
+    let offset = lines.len();
+    let op_render = ops.render(cols);
+    lines.extend(op_render.lines);
+    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
+    (lines, selectable, op_render.italic)
 }
 
 fn dt_kmod_detail(kmod: &KmodView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
@@ -1279,8 +1397,6 @@ fn dev_tui(mut tui: Tui) -> i32 {
                 lines.extend(body);
                 let sel = sel.iter().map(|i| i + offset).collect();
                 let it = it.iter().map(|i| i + offset).collect();
-                lines.push(String::new());
-                lines.push("  Tab 切换视图  Enter 详情  / 查找  ? 帮助  Ctrl-C 退出".to_string());
                 (lines, sel, it, "  ↑/↓ 移动  Enter 详情  Tab 切换  / 查找  ? 帮助  Ctrl-C 退出".to_string(), String::new())
             }
             DevPage::Kmods => {
@@ -1294,8 +1410,6 @@ fn dev_tui(mut tui: Tui) -> i32 {
                 lines.extend(body);
                 let sel = sel.iter().map(|i| i + offset).collect();
                 let it = it.iter().map(|i| i + offset).collect();
-                lines.push(String::new());
-                lines.push("  Tab 切换视图  Enter 详情  / 查找  ? 帮助  Ctrl-C 退出".to_string());
                 (lines, sel, it, "  ↑/↓ 移动  Enter 详情  Tab 切换  / 查找  ? 帮助  Ctrl-C 退出".to_string(), String::new())
             }
             DevPage::Namespace => {
@@ -1306,14 +1420,18 @@ fn dev_tui(mut tui: Tui) -> i32 {
                 ];
                 let (body, _, _) = dt_ns_table(&ns, tui.cols());
                 lines.extend(body);
-                lines.push(String::new());
-                lines.push("  Tab 切换视图  Esc 返回  Ctrl-C 退出".to_string());
                 (lines, Vec::new(), Vec::new(), "  ↑/↓ 滚动  Tab 切换  Esc 返回  Ctrl-C 退出".to_string(), String::new())
             }
             DevPage::Device(name) => match devices.iter().find(|d| &d.name == name) {
                 Some(dev) => {
                     let (lines, sel, it) = dt_device_detail(dev, tui.cols());
-                    (lines, sel, it, "  Esc 返回  Ctrl-C 退出".to_string(), String::new())
+                    (
+                        lines,
+                        sel,
+                        it,
+                        "  ↑/↓ 选择  Space/Enter 进入  Enter 执行  Esc 返回  Ctrl-C 退出".to_string(),
+                        String::new(),
+                    )
                 }
                 None => {
                     page = DevPage::Devices;
@@ -1425,6 +1543,20 @@ fn dev_tui(mut tui: Tui) -> i32 {
                     } else {
                         let mut msg = String::new();
                         apply_kmod_op(name, selected.min(1), &mut msg);
+                        message = Some(msg);
+                        focus = false;
+                    }
+                }
+                DevPage::Device(name) => {
+                    let Some(dev) = devices.iter().find(|d| &d.name == name) else {
+                        page = DevPage::Devices;
+                        continue;
+                    };
+                    if !focus {
+                        focus = true;
+                    } else {
+                        let mut msg = String::new();
+                        apply_device_op(dev, selected.min(2), &mut msg);
                         message = Some(msg);
                         focus = false;
                     }
