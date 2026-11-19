@@ -141,7 +141,7 @@ impl Table {
             .sum();
         let flex_space = available.saturating_sub(fixed);
         let mut widths = Vec::with_capacity(self.columns.len());
-        let mut used = 0usize;
+        let mut used_flex = 0usize;
         for (i, column) in self.columns.iter().enumerate() {
             let w = match column.width {
                 ColWidth::Fixed(w) => w,
@@ -151,15 +151,18 @@ impl Table {
                     } else {
                         (flex_space as u32 * weight.max(1) as u32 / flex_weight) as usize
                     };
-                    // 最后一列吃掉取整余数。
+                    // 最后一个弹性列吃掉取整余数（只减已分配的弹性宽度，
+                    // 不能减固定列总宽——否则会二次扣除，表格右半边留空）。
                     if i + 1 == self.columns.len() {
-                        flex_space.saturating_sub(used)
+                        flex_space.saturating_sub(used_flex)
                     } else {
                         w.max(4)
                     }
                 }
             };
-            used += w;
+            if matches!(column.width, ColWidth::Flex(_)) {
+                used_flex += w;
+            }
             widths.push(w);
         }
         widths
