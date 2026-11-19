@@ -1148,7 +1148,8 @@ fn dt_page_table(
         libtui::Column::fixed("state", 9),
         libtui::Column::right("slot", 6),
         libtui::Column::fixed("kind", 8),
-        libtui::Column::right("备注", 10),
+        libtui::Column::flex("说明", 1),
+        libtui::Column::right("active", 8),
     ])
     .empty("（没有匹配的设备）");
     for dev in devices {
@@ -1164,7 +1165,8 @@ fn dt_page_table(
             dev_state_name(dev.state).into(),
             dev.slot.to_string(),
             (if dev.kernel { "kernel" } else { "user" }).into(),
-            (if dev.kernel { "内核驱动" } else { "用户态" }).into(),
+            (if dev.kernel { "内核驱动" } else { "用户态驱动" }).into(),
+            (if dev.active { "yes" } else { "no" }).into(),
         ]));
     }
     let r = table.render(cols);
