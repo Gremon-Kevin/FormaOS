@@ -348,6 +348,23 @@ pub fn driver_kmod_active(owner: u8) -> bool {
         .any(|s| s.active && s.owner_kmod == owner)
 }
 
+/// 按设备名查它所属的 kmod slot（无固定映射表；以驱动登记时的 owner 为准）。
+pub fn driver_kmod_slot_for_name(name: &str) -> Option<u8> {
+    let t = TABLE.lock();
+    t.slots.iter().find_map(|s| {
+        if !s.active || s.owner_kmod == 0xFF {
+            return None;
+        }
+        let entry = &s.entry;
+        let end = entry.name.iter().position(|&b| b == 0).unwrap_or(entry.name.len());
+        if core::str::from_utf8(&entry.name[..end]).ok() == Some(name) {
+            Some(s.owner_kmod)
+        } else {
+            None
+        }
+    })
+}
+
 /// 卸载后清除某个 kmod slot 遗留的驱动登记（仅 Faulted 空壳）。
 pub fn driver_clear_kmod(owner: u8) {
     let mut t = TABLE.lock();

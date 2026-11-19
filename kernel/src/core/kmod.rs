@@ -22,7 +22,7 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use abi::kmod::*;
 
@@ -916,16 +916,18 @@ pub enum KmodUnloadError {
     Io,
 }
 
-fn kmod_name_for_device(device: &str) -> Option<&'static str> {
-    match device {
-        "ahci" => Some("ahci"),
-        "nvme" => Some("nvme"),
-        "virtio_blk" => Some("virtio_blk"),
-        "net0" | "virtio_net" => Some("virtio_net"),
-        "usb0" | "xhci" => Some("xhci"),
-        "virtio_gpu" => Some("virtio_gpu"),
-        _ => None,
+fn kmod_name_for_device(device: &str) -> Option<String> {
+    let manifest = read_manifest();
+    if let Some(slot) = crate::driver::driver_kmod_slot_for_name(device) {
+        if let Some(entry) = manifest.iter().find(|entry| entry.slot == slot) {
+            return Some(entry.name().to_string());
+        }
     }
+    // 没有驱动登记（例如未注册的控制器）时，允许设备名本身就是 kmod 名。
+    manifest
+        .iter()
+        .find(|entry| entry.name() == device)
+        .map(|entry| entry.name().to_string())
 }
 
 fn manifest_entry(name: &str) -> Option<ManifestEntry> {
@@ -937,14 +939,14 @@ pub fn bind_device(device: &str) -> Result<(), KmodLoadError> {
     let Some(name) = kmod_name_for_device(device) else {
         return Err(KmodLoadError::Missing);
     };
-    let Some(entry) = manifest_entry(name) else {
+    let Some(entry) = manifest_entry(&name) else {
         return Err(KmodLoadError::Missing);
     };
     let slot = entry.slot as usize;
     if slot < KMOD_SLOT_COUNT as usize && !EXPORTS[slot].load(Ordering::Acquire).is_null() {
         return Ok(());
     }
-    load_runtime(name)
+    load_runtime(&name)
 }
 
 /// 内核设备解绑：只允许非 boot-critical 且无活跃设备的模块。
@@ -952,25 +954,25 @@ pub fn unbind_device(device: &str) -> Result<(), KmodUnloadError> {
     let Some(name) = kmod_name_for_device(device) else {
         return Err(KmodUnloadError::Missing);
     };
-    let Some(entry) = manifest_entry(name) else {
+    let Some(entry) = manifest_entry(&name) else {
         return Err(KmodUnloadError::Missing);
     };
     if entry.boot {
         return Err(KmodUnloadError::BootOnly);
     }
-    unload_runtime(name)
+    unload_runtime(&name)
 }
 
 pub fn reset_device(device: &str) -> Result<(), KmodUnloadError> {
     let Some(name) = kmod_name_for_device(device) else {
         return Err(KmodUnloadError::Missing);
     };
-    if let Some(entry) = manifest_entry(name) {
+    if let Some(entry) = manifest_entry(&name) {
         if entry.boot {
             return Err(KmodUnloadError::BootOnly);
         }
     }
-    match unload_runtime(name) {
+    match unload_runtime(&name) {
         Ok(()) | Err(KmodUnloadError::Missing) => {}
         Err(e) => return Err(e),
     }
