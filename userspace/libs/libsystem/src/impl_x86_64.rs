@@ -4882,6 +4882,21 @@ pub extern "C" fn kmod_unload(name: *const c_char) -> c_int {
     unsafe { syscall1(SYS_kmod_unload, name as u64) as c_int }
 }
 
+#[no_mangle]
+pub extern "C" fn kmod_bind(device: *const c_char) -> c_int {
+    unsafe { syscall1(SYS_kmod_bind, device as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn kmod_unbind(device: *const c_char) -> c_int {
+    unsafe { syscall1(SYS_kmod_unbind, device as u64) as c_int }
+}
+
+#[no_mangle]
+pub extern "C" fn kmod_reset(device: *const c_char) -> c_int {
+    unsafe { syscall1(SYS_kmod_reset, device as u64) as c_int }
+}
+
 /// FormaOS 设备层：读取设备事件队列（syscall 354）。
 #[no_mangle]
 pub extern "C" fn events(buf: *mut u8, max: usize) -> i64 {

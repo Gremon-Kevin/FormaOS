@@ -8,6 +8,12 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
     try {
+      let m = vm.serial().length;
+      await vm.line('devmgr bind ahci');
+      assert(vm.serial().slice(m).includes('bind ahci ok'), 'kmod bind(ahci) 失败');
+      m = vm.serial().length;
+      await vm.line('devmgr unbind ahci');
+      assert(vm.serial().slice(m).includes('err=95'), 'boot-critical ahci 应拒绝 unbind');
       const mark = vm.serial().length;
       vm.serialSock.write('devmgr\n');
       let seen = false;

@@ -305,6 +305,10 @@ pub const SYS_KMOD_STATUS: u32 = 812;
 pub const SYS_KMOD_LOAD: u32 = 813;
 /// 运行时卸载一个空闲 kmod（root；需要驱动 shutdown 回调）。
 pub const SYS_KMOD_UNLOAD: u32 = 814;
+/// 内核 kmod 设备绑定/解绑/重置（按设备名映射到 kmod）。
+pub const SYS_KMOD_BIND: u32 = 815;
+pub const SYS_KMOD_UNBIND: u32 = 816;
+pub const SYS_KMOD_RESET: u32 = 817;
 
 // ---- 动态装载 ----
 pub const SYS_RTLD_ENTER: u32 = 832;

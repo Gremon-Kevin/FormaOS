@@ -1040,7 +1040,26 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
         return;
     }
     if dev.kernel {
-        *message = "内核驱动不支持 bind/unbind/reset".to_string();
+        let mut raw = [0u8; 32];
+        let n = dev.name.len().min(31);
+        raw[..n].copy_from_slice(&dev.name.as_bytes()[..n]);
+        let rc = unsafe {
+            match op {
+                0 => libsystem::api::kmod_bind(raw.as_ptr() as *const libc::c_char),
+                1 => libsystem::api::kmod_unbind(raw.as_ptr() as *const libc::c_char),
+                _ => libsystem::api::kmod_reset(raw.as_ptr() as *const libc::c_char),
+            }
+        };
+        if rc < 0 {
+            *message = format!(
+                "{} {} failed err={}",
+                ["bind", "unbind", "reset"][op],
+                dev.name,
+                -rc
+            );
+        } else {
+            *message = format!("{} {} ok", ["bind", "unbind", "reset"][op], dev.name);
+        }
         return;
     }
     let bound = binding_for(&dev.name);
