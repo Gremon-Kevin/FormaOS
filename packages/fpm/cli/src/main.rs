@@ -626,7 +626,11 @@ fn sysmgr_ctl(action: &str, name: &str) -> std::result::Result<(), String> {
     if rc < 0 {
         return Err("sysmgr control port unavailable".to_string());
     }
-    let payload = format!("{action} {name}");
+    let token = std::fs::read_to_string("/State/services/ctl/0.token")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let payload = format!("{action} {name} {token}");
     let rc = unsafe {
         port_send(
             cap as i64,

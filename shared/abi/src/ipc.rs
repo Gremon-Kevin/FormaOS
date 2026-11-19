@@ -104,6 +104,8 @@ pub const NS_EV_META_LEN: usize = 76; // u32
 pub const SVC_NS_DEV: &[u8] = b"svc:dev\0";
 pub const SVC_NS_SYS: &[u8] = b"svc:sys\0";
 pub const SVC_NS_CTL: &[u8] = b"svc:ctl\0";
+/// sysmgr 结构化管理协议（request/reply 文本记录）。
+pub const SVC_NS_MGMT: &[u8] = b"svc:mgmt\0";
 
 /// 请求体（跟在 RecordHeader 后；what = OP_*，correlation 原样回带）。
 #[repr(C)]

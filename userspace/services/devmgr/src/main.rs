@@ -327,18 +327,27 @@ fn ctl_send(ctl_cap: &mut i64, cmd: &[u8], arg: &[u8]) {
             return;
         }
     }
-    let mut msg = [0u8; 128];
+    let mut msg = [0u8; 192];
     let mut n = 0usize;
     for &c in cmd {
-        if n < 127 {
+        if n < 190 {
             msg[n] = c;
             n += 1;
         }
     }
     for &c in arg {
-        if n < 127 {
+        if n < 190 {
             msg[n] = c;
             n += 1;
+        }
+    }
+    if let Ok(token) = std::fs::read_to_string("/State/services/ctl/0.token") {
+        let token = token.trim();
+        if n + 1 + token.len() < msg.len() {
+            msg[n] = b' ';
+            n += 1;
+            msg[n..n + token.len()].copy_from_slice(token.as_bytes());
+            n += token.len();
         }
     }
     let r = unsafe { libsystem::api::port_send(*ctl_cap, msg.as_ptr(), n, core::ptr::null(), 0) };

@@ -113,6 +113,8 @@ struct Service {
     /// 服务身份（DAC）：0 = 保持 root。child 在 exec 前降权。
     uid: u32,
     gid: u16,
+    /// 允许启停该服务的用户（owner）；0 = root。运行身份仍是 uid/gid。
+    owner: u32,
     /// 启动门（解耦机制）：非空 = fork 前轮询等待该路径出现。
     /// 依赖声明在 service.conf（`after <路径>`），本服务不知道
     /// 路径的含义（例：init 写 /State/.bootready 表示 fixup 完成）。
@@ -129,7 +131,7 @@ struct Service {
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64], enabled: true, order: None, last_exit: 0, last_signal: 0, restarts: 0 }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, owner: 0, after: [0; 64], enabled: true, order: None, last_exit: 0, last_signal: 0, restarts: 0 }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -219,6 +221,14 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
                         Some(n) if n <= u16::MAX as u32 => svc.gid = n as u16,
                         _ => { invalid_cred = true; break; }
                     }
+                }
+            } else if tok == b"owner" {
+                if let Some(v) = fields.next() {
+                    svc.owner = match v {
+                        b"root" => 0,
+                        b"user1" => 1000,
+                        _ => parse_num(v).unwrap_or(0),
+                    };
                 }
             } else if tok == b"after" {
                 // 启动门:`after <路径>` — fork 前轮询等待该路径出现
@@ -639,6 +649,7 @@ struct ServiceView {
     restart: bool,
     uid: u32,
     gid: u32,
+    owner: u32,
     after: String,
     pid: u32,
     ondemand: bool,
@@ -685,7 +696,8 @@ fn tui_ctl(action: &str, name: &str) -> Result<(), String> {
     if rc < 0 {
         return Err("sysmgr 控制端口不可用".to_string());
     }
-    let payload = format!("{action} {name}");
+    let token = current_token().unwrap_or_default();
+    let payload = format!("{action} {name} {token}");
     let rc = unsafe {
         libsystem::api::port_send(
             cap as i64,
@@ -702,8 +714,75 @@ fn tui_ctl(action: &str, name: &str) -> Result<(), String> {
     }
 }
 
+fn token_path(uid: u32) -> String {
+    format!("/State/services/ctl/{uid}.token")
+}
+
+fn current_token() -> Option<String> {
+    std::fs::read_to_string(token_path(unsafe { libc::geteuid() }))
+        .ok()
+        .map(|text| text.trim().to_string())
+}
+
+fn make_token(uid: u32) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut x = now ^ ((std::process::id() as u64) << 32) ^ uid as u64;
+    let mut out = String::new();
+    for _ in 0..4 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push_str(&format!("{x:016x}"));
+    }
+    out
+}
+
+fn ensure_tokens() -> Vec<(u32, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::create_dir_all("/State/services/ctl");
+    let mut out = Vec::new();
+    for uid in [0u32, 1000u32] {
+        let path = token_path(uid);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let token = text.trim().to_string();
+            if token.len() == 64 {
+                out.push((uid, token));
+                continue;
+            }
+        }
+        let token = make_token(uid);
+        if std::fs::write(&path, &token).is_ok() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            unsafe {
+                let _ = libc::chown(path.as_ptr() as *const libc::c_char, uid, 0);
+            }
+            out.push((uid, token));
+        }
+    }
+    out
+}
+
+fn auth_token(tokens: &[(u32, String)], token: &str) -> Option<u32> {
+    tokens
+        .iter()
+        .find(|(_, value)| value == token)
+        .map(|(uid, _)| *uid)
+}
+
 fn tui_is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
+}
+
+fn tui_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn tui_can_control(view: &ServiceView) -> bool {
+    let uid = tui_uid();
+    uid == 0 || uid == view.owner
 }
 
 fn load_service_views() -> Vec<ServiceView> {
@@ -737,6 +816,7 @@ fn load_service_views() -> Vec<ServiceView> {
                 restart: svc.restart,
                 uid: svc.uid,
                 gid: svc.gid as u32,
+                owner: svc.owner,
                 after: buf_string(&svc.after),
                 ondemand: svc.is_ondemand(),
                 rank: rank[i],
@@ -878,8 +958,14 @@ fn build_detail(
         ]))
         .row(libtui::Row::plain(vec![
             "owner".into(),
-            "root".into(),
-            "启停授权（owner/token 未启用）".into(),
+            if view.owner == 0 {
+                "root".into()
+            } else if view.owner == 1000 {
+                "user1".into()
+            } else {
+                view.owner.to_string()
+            },
+            "启停授权（owner）".into(),
         ]))
         .row(libtui::Row::plain(vec![
             "运行身份".into(),
@@ -918,13 +1004,14 @@ fn build_detail(
     lines.push("  操作".to_string());
 
     let root = tui_is_root();
+    let control = tui_can_control(view);
     let mut ops: Vec<(&str, String, bool)> = vec![
         (
             "运行状态",
             format!("[{}]", if view.pid != 0 { "running" } else { "stopped" }),
-            root,
+            control,
         ),
-        ("重启", "[执行]".to_string(), root),
+        ("重启", "[执行]".to_string(), control),
         (
             "开机启动",
             format!("[{}]", if enabled { "on" } else { "off" }),
@@ -1073,8 +1160,8 @@ fn apply_detail_op(
     let pending_save = !pending.is_empty();
     match op {
         0 => {
-            if !tui_is_root() {
-                *message = "只读：该操作需要 root".to_string();
+            if !tui_can_control(view) {
+                *message = "只读：不是该服务 owner".to_string();
                 return None;
             }
             let action = if view.pid != 0 { "stop" } else { "start" };
@@ -1085,8 +1172,8 @@ fn apply_detail_op(
             None
         }
         1 => {
-            if !tui_is_root() {
-                *message = "只读：该操作需要 root".to_string();
+            if !tui_can_control(view) {
+                *message = "只读：不是该服务 owner".to_string();
                 return None;
             }
             if delta != 0 {
@@ -1363,6 +1450,120 @@ fn tui_main(mut tui: Tui) -> i32 {
     }
 }
 
+fn mgmt_serve_port(
+    fd: i32,
+    services: &[Service],
+    pids: &[i64; MAX_SERVICES],
+    tokens: &[(u32, String)],
+) {
+    let mut buf = [0u8; 512];
+    let mut rcaps = [0u32; 4];
+    let n = unsafe {
+        libsystem::api::port_recv_timeout(
+            fd as i64,
+            buf.as_mut_ptr(),
+            buf.len(),
+            rcaps.as_mut_ptr(),
+            4,
+            0,
+        )
+    };
+    if n <= 0 {
+        return;
+    }
+    let req = &buf[..n as usize];
+    let mut fields = req.split(|&b| b == b' ' || b == b'\n');
+    let verb = fields.next().unwrap_or(b"");
+    let name = fields.next().unwrap_or(b"");
+    let token = fields.next().unwrap_or(b"");
+    let token = core::str::from_utf8(token).unwrap_or("");
+    let mut out = String::new();
+    if auth_token(tokens, token).is_none() {
+        out.push_str("status=denied\nerror=bad token\n");
+    } else {
+        out.push_str("status=ok\n");
+        match verb {
+            b"list" => {
+                for i in 0..services.len() {
+                    let svc = &services[i];
+                    out.push_str(&format!(
+                        "name={} enabled={} pid={} owner={} state={} last_exit={} last_signal={} restarts={}\n",
+                        buf_string(&svc.name),
+                        svc.enabled,
+                        pids[i],
+                        svc.owner,
+                        if !svc.enabled {
+                            "disabled"
+                        } else if pids[i] != 0 {
+                            "running"
+                        } else {
+                            "stopped"
+                        },
+                        svc.last_exit,
+                        svc.last_signal,
+                        svc.restarts
+                    ));
+                }
+            }
+            b"get" => {
+                let wanted = core::str::from_utf8(name).unwrap_or("");
+                let mut found = false;
+                for i in 0..services.len() {
+                    if buf_string(&services[i].name) == wanted {
+                        let svc = &services[i];
+                        out.push_str(&format!(
+                            "name={} path={} enabled={} order={} owner={} uid={} gid={} pid={} state={} last_exit={} last_signal={} restarts={}\n",
+                            wanted,
+                            buf_string(&svc.path),
+                            svc.enabled,
+                            svc.order.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                            svc.owner,
+                            svc.uid,
+                            svc.gid,
+                            pids[i],
+                            if !svc.enabled {
+                                "disabled"
+                            } else if pids[i] != 0 {
+                                "running"
+                            } else {
+                                "stopped"
+                            },
+                            svc.last_exit,
+                            svc.last_signal,
+                            svc.restarts
+                        ));
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    out.push_str("error=not found\n");
+                }
+            }
+            b"logs" => {
+                let wanted = core::str::from_utf8(name).unwrap_or("");
+                match std::fs::read_to_string(format!("/State/services/log/{wanted}")) {
+                    Ok(text) => out.push_str(&text),
+                    Err(_) => out.push_str("(no log collected yet)\n"),
+                }
+            }
+            _ => out.push_str("error=unknown verb\n"),
+        }
+    }
+    if rcaps[0] != 0 {
+        unsafe {
+            libsystem::api::port_send(
+                rcaps[0] as i64,
+                out.as_ptr(),
+                out.len(),
+                core::ptr::null(),
+                0,
+            );
+            libsystem::api::cap_close(rcaps[0] as i64);
+        }
+    }
+}
+
 fn main() {
     libtui::i18n::init_from_system();
     // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
@@ -1469,9 +1670,27 @@ fn main() {
         }
     };
 
+    // 管理协议端口：svc:mgmt（request/reply，只读 list/get/logs）。
+    let mgmt_fd: i32 = {
+        let fd = unsafe { libsystem::api::port_create(0) };
+        if fd < 0 {
+            -1
+        } else {
+            let ns = unsafe { libsystem::api::ns_create(abi::ipc::SVC_NS_MGMT.as_ptr()) };
+            if ns < 0 {
+                -1
+            } else if unsafe { libsystem::api::ns_register(ns, fd) } < 0 {
+                -1
+            } else {
+                fd as i32
+            }
+        }
+    };
+
     let mut pids = [0i64; MAX_SERVICES];
     let _ = std::fs::create_dir_all("/State/services/log");
     let mut stopped = [false; MAX_SERVICES];
+    let tokens = ensure_tokens();
     let mut boot = [0usize; MAX_SERVICES];
     let mut disabled = [0usize; MAX_SERVICES];
     let (boot_n, disabled_n) = boot_order(&services[..n], &mut boot, &mut disabled);
@@ -1495,59 +1714,76 @@ fn main() {
         if io_fd >= 0 {
             io_serve_port(io_fd, &services[..n], &pids);
         }
+        if mgmt_fd >= 0 {
+            mgmt_serve_port(mgmt_fd, &services[..n], &pids, &tokens);
+        }
         // 消费控制端口请求：devmgr 请求按需启动驱动服务。
         if ctl_fd >= 0 {
-            if let Some(msg) = ctl_poll(ctl_fd) {                let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
+            if let Some(msg) = ctl_poll(ctl_fd) {
+                let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
                 let req = &msg[..end];
                 let mut tok = req.split(|&b| b == b' ');
-                if let Some(cmd) = tok.next() {
-                    if cmd == b"start"
-                        || cmd == b"stop"
-                        || cmd == b"enable"
-                        || cmd == b"disable"
-                    {
-                        if let Some(sname) = tok.next() {
-                            let mut found = false;
-                            for i in 0..n {
-                                if name_eq(&services[i].name, sname) {
-                                    found = true;
-                                    match cmd {
-                                        b"enable" => {
-                                            services[i].enabled = true;
-                                            stopped[i] = false;
-                                            if pids[i] == 0 {
-                                                start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
-                                            }
-                                        }
-                                        b"disable" => {
-                                            services[i].enabled = false;
-                                            stopped[i] = true;
-                                            if pids[i] != 0 {
-                                                let _ = unsafe { libc::kill(pids[i] as i32, 15) };
-                                            }
-                                        }
-                                        b"start" => {
-                                            stopped[i] = false;
-                                            if pids[i] == 0 && services[i].enabled {
-                                                start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
-                                            }
-                                        }
-                                        _ => {
-                                            stopped[i] = true;
-                                            if pids[i] != 0 {
-                                                let _ = unsafe { libc::kill(pids[i] as i32, 15) };
-                                            }
-                                        }
+                let Some(cmd) = tok.next() else { continue };
+                let Some(sname) = tok.next() else { continue };
+                let token = tok.next().unwrap_or(b"");
+                let token = core::str::from_utf8(token).unwrap_or("");
+                let Some(uid) = auth_token(&tokens, token) else {
+                    put_str("[sysmgr] ctl denied: bad token\n");
+                    continue;
+                };
+                if cmd == b"enable"
+                    || cmd == b"disable"
+                    || cmd == b"start"
+                    || cmd == b"stop"
+                {
+                    let mut found = false;
+                    for i in 0..n {
+                        if name_eq(&services[i].name, sname) {
+                            found = true;
+                            let root_only = cmd == b"enable" || cmd == b"disable";
+                            if root_only && uid != 0 {
+                                put_str("[sysmgr] ctl denied: root required\n");
+                                break;
+                            }
+                            if !root_only && uid != 0 && uid != services[i].owner {
+                                put_str("[sysmgr] ctl denied: not service owner\n");
+                                break;
+                            }
+                            match cmd {
+                                b"enable" => {
+                                    services[i].enabled = true;
+                                    stopped[i] = false;
+                                    if pids[i] == 0 {
+                                        start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
                                     }
-                                    break;
+                                }
+                                b"disable" => {
+                                    services[i].enabled = false;
+                                    stopped[i] = true;
+                                    if pids[i] != 0 {
+                                        let _ = unsafe { libc::kill(pids[i] as i32, 15) };
+                                    }
+                                }
+                                b"start" => {
+                                    stopped[i] = false;
+                                    if pids[i] == 0 && services[i].enabled {
+                                        start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+                                    }
+                                }
+                                _ => {
+                                    stopped[i] = true;
+                                    if pids[i] != 0 {
+                                        let _ = unsafe { libc::kill(pids[i] as i32, 15) };
+                                    }
                                 }
                             }
-                            if !found {
-                                put_str("[sysmgr] unknown service requested: ");
-                                put_name(sname);
-                                put_str("\n");
-                            }
+                            break;
                         }
+                    }
+                    if !found {
+                        put_str("[sysmgr] unknown service requested: ");
+                        put_name(sname);
+                        put_str("\n");
                     }
                 }
             }
@@ -1709,12 +1945,15 @@ fn cli_service_toggle(name: &str, enable: bool) -> bool {
 }
 
 fn cli_service_ctl(action: &str, name: &str) -> bool {
-    if unsafe { libc::geteuid() } != 0 {
-        cli_out(b"permission denied (root required)\n");
-        return false;
-    }
-    if service_index(name).is_none() {
+    let mut services = [Service::empty(); MAX_SERVICES];
+    let n = load_services(&mut services);
+    let Some(i) = (0..n).find(|&i| buf_string(&services[i].name) == name) else {
         cli_out(b"unknown service\n");
+        return false;
+    };
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 && uid != services[i].owner {
+        cli_out(b"permission denied (not service owner)\n");
         return false;
     }
     match tui_ctl(action, name) {
