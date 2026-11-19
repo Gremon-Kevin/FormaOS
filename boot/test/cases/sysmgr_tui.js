@@ -33,7 +33,7 @@ module.exports = {
         if (!rendered) await sleep(100);
       }
       assert(rendered, 'TUI 缺少底栏:\n' + tail.slice(-1200));
-      assert(tail.includes('System Manager'), 'TUI 缺少标题');
+      assert(tail.includes('系统管理器') || tail.includes('System Manager'), 'TUI 缺少标题');
 
       const qMark = vm.serial().length;
       vm.serialSock.write('q');

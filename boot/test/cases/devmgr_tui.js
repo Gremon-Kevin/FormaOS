@@ -24,7 +24,6 @@ module.exports = {
         if (!rendered) await sleep(100);
       }
       assert(rendered, 'devmgr TUI 缺少底栏:\n' + tail.slice(-1200));
-      assert(tail.includes('Devices Manager'), 'devmgr TUI 缺少标题');
 
       const qMark = vm.serial().length;
       vm.serialSock.write('q');

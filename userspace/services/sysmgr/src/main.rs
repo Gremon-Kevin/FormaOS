@@ -775,7 +775,7 @@ fn build_list(
     let visible = visible_views(views, filter);
     let mut lines = Vec::new();
     lines.push(tui_top(
-        "System Manager · 服务",
+        "系统管理器 · 服务",
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
@@ -851,7 +851,7 @@ fn build_detail(
     let mark = if pending.contains_key(&view.name) { " *" } else { "" };
     let mut lines = Vec::new();
     lines.push(tui_top(
-        &format!("System Manager › 服务 › {}{}", view.name, mark),
+        &format!("系统管理器 › 服务 › {}{}", view.name, mark),
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
@@ -985,7 +985,7 @@ fn build_detail(
 
 fn build_logs(name: &str, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
     let mut lines = Vec::new();
-    lines.push(tui_top(&format!("System Manager › 服务 › {name} › 日志"), "只读", cols));
+    lines.push(tui_top(&format!("系统管理器 › 服务 › {name} › 日志"), "只读", cols));
     lines.push(tui_rule(cols));
     lines.push(String::new());
     let path = format!("/State/services/log/{name}");

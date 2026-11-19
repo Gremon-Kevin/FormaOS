@@ -1,7 +1,7 @@
 #![feature(restricted_std)]
 
 
-// ===== devmgr：设备管理器（devfs 的服务化） =====
+// ===== devmgr：设备管理器器（devfs 的服务化） =====
 //
 // 职责：管理设备与驱动的生命周期。本程序是 SysMgr 管辖下的用户态服务：
 //   - 启动时经 sys_devmgr_devlist(351) 枚举内核设备表，建立本地设备节点
@@ -959,6 +959,53 @@ fn ondemand_for_class(class: u32) -> Option<String> {
         .map(|entry| dstr(&entry.name))
 }
 
+const BIND_PATH: &str = "/State/devmgr/bindings";
+
+fn binding_for(device: &str) -> Option<String> {
+    let text = std::fs::read_to_string(BIND_PATH).ok()?;
+    for line in text.lines() {
+        if let Some((dev, svc)) = line.trim().split_once('=') {
+            if dev == device && !svc.is_empty() {
+                return Some(svc.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn set_binding(device: &str, service: &str) -> Result<(), String> {
+    let _ = std::fs::create_dir_all("/State/devmgr");
+    let mut lines: Vec<String> = std::fs::read_to_string(BIND_PATH)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(&format!("{device}=")))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("{device}={service}"));
+    std::fs::write(BIND_PATH, lines.join("\n") + "\n").map_err(|e| e.to_string())
+}
+
+fn clear_binding(device: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(BIND_PATH).unwrap_or_default();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(&format!("{device}=")))
+        .collect();
+    std::fs::write(BIND_PATH, lines.join("\n") + if lines.is_empty() { "" } else { "\n" })
+        .map_err(|e| e.to_string())
+}
+
+fn binding_in_use(service: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(BIND_PATH) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.split_once('=')
+            .map(|(_, svc)| svc == service)
+            .unwrap_or(false)
+    })
+}
+
 fn dev_service_ctl(action: &str, name: &str) -> Result<(), String> {
     let mut cap = 0u32;
     let rc = unsafe { libsystem::api::ns_lookup(abi::ipc::SVC_NS_CTL.as_ptr(), &mut cap) };
@@ -987,13 +1034,34 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
         *message = "内核驱动不支持 bind/unbind/reset".to_string();
         return;
     }
-    let Some(service) = ondemand_for_class(dev.class) else {
+    let bound = binding_for(&dev.name);
+    let service = bound
+        .clone()
+        .or_else(|| ondemand_for_class(dev.class));
+    let Some(service) = service else {
         *message = format!("没有 bindclass={} 的驱动服务", dev_class_name(dev.class));
         return;
     };
     let result = match op {
-        0 => dev_service_ctl("start", &service),
-        1 => dev_service_ctl("stop", &service),
+        0 => {
+            if bound.is_some() {
+                Ok(())
+            } else {
+                dev_service_ctl("start", &service)
+            }
+        }
+        1 => {
+            let stop = !binding_in_use(&service) || bound.as_deref() == Some(service.as_str());
+            let result = if stop {
+                dev_service_ctl("stop", &service)
+            } else {
+                Ok(())
+            };
+            if result.is_ok() {
+                let _ = clear_binding(&dev.name);
+            }
+            result
+        }
         2 => {
             if let Err(e) = dev_service_ctl("stop", &service) {
                 Err(e)
@@ -1004,6 +1072,12 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
         }
         _ => Ok(()),
     };
+    if result.is_ok() && op == 0 {
+        if let Err(e) = set_binding(&dev.name, &service) {
+            *message = e;
+            return;
+        }
+    }
     match result {
         Ok(()) => *message = format!("{} {}", ["bind", "unbind", "reset"][op], service),
         Err(e) => *message = e,
@@ -1223,7 +1297,7 @@ fn dt_ns_table(ns: &[NsView], cols: usize) -> (Vec<String>, Vec<usize>, Vec<usiz
 
 fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let mut lines = vec![
-        dt_top(&format!("Devices Manager › 设备 › {}", dev.name), "只读", cols),
+        dt_top(&format!("设备管理器 › 设备 › {}", dev.name), "只读", cols),
         dt_rule(cols),
         String::new(),
     ];
@@ -1290,7 +1364,7 @@ fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec
 
 fn dt_kmod_detail(kmod: &KmodView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let mut lines = vec![
-        dt_top(&format!("Devices Manager › 驱动 › {}", kmod.name), "只读", cols),
+        dt_top(&format!("设备管理器 › 驱动 › {}", kmod.name), "只读", cols),
         dt_rule(cols),
         String::new(),
     ];
@@ -1358,7 +1432,7 @@ fn apply_kmod_op(name: &str, op: usize, message: &mut String) {
 
 fn dt_help(cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let lines = vec![
-        dt_top("Devices Manager › 帮助", "只读", cols),
+        dt_top("设备管理器 › 帮助", "只读", cols),
         dt_rule(cols),
         String::new(),
         "  Tab        切换 设备 / 驱动 / /dev 命名空间".into(),
@@ -1386,7 +1460,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
         let (lines, selectable, italic, menu, status_default) = match &page {
             DevPage::Devices => {
                 let mut lines = vec![
-                    dt_top("Devices Manager · 设备", "root / 只读", tui.cols()),
+                    dt_top("设备管理器 · 设备", "root / 只读", tui.cols()),
                     dt_rule(tui.cols()),
                     if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
                 ];
@@ -1399,7 +1473,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
             }
             DevPage::Kmods => {
                 let mut lines = vec![
-                    dt_top("Devices Manager › 驱动 / kmod", "root / 只读", tui.cols()),
+                    dt_top("设备管理器 › 驱动 / kmod", "root / 只读", tui.cols()),
                     dt_rule(tui.cols()),
                     if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
                 ];
@@ -1412,7 +1486,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
             }
             DevPage::Namespace => {
                 let mut lines = vec![
-                    dt_top("Devices Manager › /dev 命名空间", "只读", tui.cols()),
+                    dt_top("设备管理器 › /dev 命名空间", "只读", tui.cols()),
                     dt_rule(tui.cols()),
                     String::new(),
                 ];
