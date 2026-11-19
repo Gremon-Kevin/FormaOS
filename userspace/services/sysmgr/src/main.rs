@@ -121,11 +121,15 @@ struct Service {
     enabled: bool,
     /// 开机启动顺序（`order <n>`）；未声明按配置文件顺序。
     order: Option<u32>,
+    /// 最近一次退出码 / 信号 / 自动重启次数（运行态，不写配置）。
+    last_exit: i32,
+    last_signal: i32,
+    restarts: u32,
 }
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64], enabled: true, order: None }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, after: [0; 64], enabled: true, order: None, last_exit: 0, last_signal: 0, restarts: 0 }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -354,6 +358,7 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
         put_str(" pid=");
         put_u64(pid as u64);
         put_str("\n");
+        append_log(&svc.name, &format!("started pid={pid}"));
     } else {
         put_str("[sysmgr] fork failed for ");
         put_name(&svc.name);
@@ -445,8 +450,18 @@ fn io_rsp_frame(corr: u64, what: u32, err: i32, size: u64, is_dir: bool, data: &
     (frame, abi::ipc::REC_HDR_SIZE + core::mem::size_of::<abi::ipc::SvcRspBody>())
 }
 
-/// 服务条目内容：`pid=N restart=Y\n`（未启动 pid=0）。
-fn service_line(svc: &Service, pid: i64, out: &mut [u8; 80]) -> usize {
+/// 服务条目内容：pid/restart/last_exit/last_signal/restarts/enabled。
+fn append_log(name: &[u8], text: &str) {
+    use std::io::Write as _;
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let name = String::from_utf8_lossy(&name[..end]);
+    let path = format!("/State/services/log/{name}");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{text}");
+    }
+}
+
+fn service_line(svc: &Service, pid: i64, out: &mut [u8; 160]) -> usize {
     fn put(dst: &mut [u8], at: usize, s: &[u8]) -> usize {
         let n = s.len().min(dst.len().saturating_sub(at));
         dst[at..at + n].copy_from_slice(&s[..n]);
@@ -471,6 +486,14 @@ fn service_line(svc: &Service, pid: i64, out: &mut [u8; 80]) -> usize {
     at = put_i(out, at, pid);
     at = put(out, at, b" restart=");
     at = put(out, at, if svc.restart { b"yes" } else { b"no" });
+    at = put(out, at, b" enabled=");
+    at = put(out, at, if svc.enabled { b"true" } else { b"false" });
+    at = put(out, at, b" last_exit=");
+    at = put_i(out, at, svc.last_exit as i64);
+    at = put(out, at, b" last_signal=");
+    at = put_i(out, at, svc.last_signal as i64);
+    at = put(out, at, b" restarts=");
+    at = put_i(out, at, svc.restarts as i64);
     at = put(out, at, b"\n");
     at
 }
@@ -544,7 +567,7 @@ fn io_serve_port(req_fd: i32, services: &[Service], pids: &[i64; MAX_SERVICES]) 
                     io_rsp_frame(corr, what, 0, 0, true, b"")
                 }
             } else if idx < services.len() {
-                let mut line = [0u8; 80];
+                let mut line = [0u8; 160];
                 let ln = service_line(&services[idx], pids[idx], &mut line);
                 // 信息节点一次性内容：offset >= len 即 EOF（同 devmgr）。
                 if op == 3 && off >= ln as u64 {
@@ -752,7 +775,7 @@ fn build_list(
     let visible = visible_views(views, filter);
     let mut lines = Vec::new();
     lines.push(tui_top(
-        "sysmgr 服务",
+        "System Manager · 服务",
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
@@ -828,7 +851,7 @@ fn build_detail(
     let mark = if pending.contains_key(&view.name) { " *" } else { "" };
     let mut lines = Vec::new();
     lines.push(tui_top(
-        &format!("sysmgr › 服务 › {}{}", view.name, mark),
+        &format!("System Manager › 服务 › {}{}", view.name, mark),
         if tui_is_root() { "root" } else { "只读" },
         cols,
     ));
@@ -962,7 +985,7 @@ fn build_detail(
 
 fn build_logs(name: &str, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
     let mut lines = Vec::new();
-    lines.push(tui_top(&format!("sysmgr › 服务 › {name} › 日志"), "只读", cols));
+    lines.push(tui_top(&format!("System Manager › 服务 › {name} › 日志"), "只读", cols));
     lines.push(tui_rule(cols));
     lines.push(String::new());
     let path = format!("/State/services/log/{name}");
@@ -995,7 +1018,7 @@ fn build_logs(name: &str, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, 
 
 fn build_help(cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
     let lines = vec![
-        tui_top("sysmgr › 帮助", "只读", cols),
+        tui_top("System Manager › 帮助", "只读", cols),
         tui_rule(cols),
         String::new(),
         "  键位".to_string(),
@@ -1159,6 +1182,9 @@ fn tui_main(mut tui: Tui) -> i32 {
             }
         });
         let highlight = selectable.get(selected).copied();
+        let lines: Vec<String> = lines.iter().map(|line| libtui::i18n::tr_text(line)).collect();
+        let menu = libtui::i18n::tr_text(&menu);
+        let status = libtui::i18n::tr_text(&status);
         tui.frame(&lines, highlight, &italic, &menu, &status);
 
         let key = tui.read_key();
@@ -1338,12 +1364,17 @@ fn tui_main(mut tui: Tui) -> i32 {
 }
 
 fn main() {
+    libtui::i18n::init_from_env();
     // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
     //（KSTAT/PROC_INFO/NS_LIST_EX），完全不经 /proc //dev 路径。
     // 无参数 = 守护模式（boot 由 init 拉起）。
     let mut ai = std::env::args();
     let _ = ai.next();
     if let Some(cmd) = ai.next() {
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_help();
+            return;
+        }
         let rest: Vec<String> = ai.collect();
         let arg = if rest.is_empty() {
             None
@@ -1439,6 +1470,7 @@ fn main() {
     };
 
     let mut pids = [0i64; MAX_SERVICES];
+    let _ = std::fs::create_dir_all("/State/services/log");
     let mut stopped = [false; MAX_SERVICES];
     let mut boot = [0usize; MAX_SERVICES];
     let mut disabled = [0usize; MAX_SERVICES];
@@ -1526,10 +1558,15 @@ fn main() {
         if pid > 0 {
             for i in 0..n {
                 if pids[i] == pid {
-                    let svc = &services[i];
+                    let name = services[i].name;
                     let code = exit_code(status);
+                    let sig = status & 0x7f;
+                    services[i].last_exit = code;
+                    services[i].last_signal = sig;
+                    append_log(&name, &format!("exited code={code} signal={sig}"));
+                    let restart = services[i].restart;
                     put_str("[sysmgr] ");
-                    put_name(&svc.name);
+                    put_name(&name);
                     put_str(" exited code=");
                     put_u64(code as u64);
                     // 原始 wait 状态 + 信号号：`exit_code` 只看 status>>8，
@@ -1537,17 +1574,16 @@ fn main() {
                     // 因此被误判成"shell 正常退出"，实际是信号/故障路径）。
                     put_str(" status=");
                     put_u64(status as u64);
-                    let sig = status & 0x7f;
                     if sig != 0 && sig != 0x7f {
                         put_str(" sig=");
                         put_u64(sig as u64);
                     }
                     put_str(" restart=");
-                    put_str(if svc.restart { "yes" } else { "no" });
+                    put_str(if restart { "yes" } else { "no" });
                     put_str("\n");
                     if stopped[i] {
                         pids[i] = 0;
-                    } else if svc.restart {
+                    } else if restart {
                         // 崩溃退避：5s（500 轮）内非零退出连续 3 次则停止
                         // 自动重启，防 tty/驱动类“启动即崩”的重启风暴刷屏。
                         // 正常退出（code==0，如 login 注销）不计数。
@@ -1560,11 +1596,12 @@ fn main() {
                         }
                         if crash_count[i] >= 3 {
                             put_str("[sysmgr] ");
-                            put_name(&svc.name);
+                            put_name(&name);
                             put_str(" restart disabled (crash loop)\n");
                             pids[i] = 0;
                         } else {
                             start_service(i, &services[..n], &mut pids, &pipe_r, &pipe_w);
+                            services[i].restarts = services[i].restarts.saturating_add(1);
                         }
                     } else {
                         pids[i] = 0;
@@ -1615,7 +1652,16 @@ fn cli_service_line(name: &str) {
     let svc = &services[i];
     cli_out(b"name="); cli_nul(&svc.name);
     cli_out(b" enabled="); cli_out(if svc.enabled { b"true" } else { b"false" });
-    cli_out(b" pid="); cli_num(service_pid_tui(name) as u64);
+    let pid = service_pid_tui(name);
+    cli_out(b" state=");
+    cli_out(if !svc.enabled {
+        b"disabled"
+    } else if pid != 0 {
+        b"running"
+    } else {
+        b"stopped"
+    });
+    cli_out(b" pid="); cli_num(pid as u64);
     cli_out(b" order=");
     match svc.order { Some(v) => cli_num(v as u64), None => cli_out(b"-") }
     cli_out(b" path="); cli_nul(&svc.path);
@@ -1648,7 +1694,12 @@ fn cli_service_toggle(name: &str, enable: bool) -> bool {
         return false;
     }
     match tui_ctl(if enable { "enable" } else { "disable" }, name) {
-        Ok(()) => true,
+        Ok(()) => {
+            cli_out(b"enabled=");
+            cli_out(if enable { b"true" } else { b"false" });
+            cli_out(b"\n");
+            true
+        }
         Err(e) => {
             cli_out(e.as_bytes());
             cli_out(b"\n");
@@ -1746,6 +1797,85 @@ fn cli_service_cmd(cmd: &str, arg: Option<&str>) {
     }
 }
 
+fn print_help() {
+    if libtui::i18n::english() {
+        println!(
+            "FormaOS System Manager — service manager and /sys backend
+\n\
+Usage:
+  sysmgr                         open the service TUI
+  sysmgr services                list services (enabled/order/state/pid)
+  sysmgr status <name>           service state + raw /sys/<name> line
+  sysmgr start|stop|restart <name>
+  sysmgr enable|disable <name>   write service.conf + notify sysmgr (root)
+  sysmgr order <name> <n>        set boot order (root)
+  sysmgr logs <name>             read /State/services/log/<name>
+\n\
+TUI keys:
+  Up/Down        move
+  Space/Enter    enter the selected operation item
+  Left/Right     switch a toggle/choice value
+  Enter          execute an action item
+  Esc            leave the item/page; does NOT exit on the main page
+  /              search services
+  ?              help
+  Ctrl-C         exit (asks before discarding unsaved changes)
+  q              ignored
+\n\
+Semantics:
+  - enabled/order changes are staged. Only the detail-page Save item writes
+    service.conf and notifies sysmgr.
+  - start/stop/restart are runtime actions and apply immediately via svc:ctl.
+  - service table order is boot order; on-demand rows show ondemand.
+  - /sys is served by this daemon: /sys readdir lists services and
+    /sys/<name> returns pid/last-exit/restart state.
+\n\
+Files:
+  /Config/system/service.conf
+  /State/services/log/<name>
+  /sys/<name>"
+        );
+        return;
+    }
+    println!(
+        "FormaOS sysmgr — system service manager (/sys backend)
+\n\
+Usage:
+  sysmgr                         open the service TUI (interactive)
+  sysmgr services [--json]       list services, enabled/order/state/pid
+  sysmgr status <name>           service state + raw /sys/<name> line
+  sysmgr start|stop|restart <name>
+  sysmgr enable|disable <name>   write service.conf + notify sysmgr (root)
+  sysmgr order <name> <n>        set boot order (root)
+  sysmgr logs <name>             read /State/services/log/<name>
+\n\
+TUI keys:
+  Up/Down            move
+  Space/Enter        enter the selected operation item
+  Left/Right         switch a toggle/choice value
+  Enter              execute an action item
+  Esc                leave the item/page; does NOT exit on the main page
+  /                  search services
+  ?                  help
+  Ctrl-C             exit (asks before discarding unsaved changes)
+  q                  ignored
+\n\
+Semantics:
+  - enabled/order changes are staged; only the detail-page 保存 item writes
+    service.conf and notifies sysmgr.
+  - start/stop/restart are runtime actions and apply immediately via svc:ctl.
+  - service table order is the boot order; on-demand services are marked
+    ondemand and stopped services are marked disabled.
+  - /sys is served by this same daemon: /sys readdir lists service names,
+    /sys/<name> returns pid/last-exit/restart state.
+\n\
+Files:
+  /Config/system/service.conf
+  /State/services/log/<name>
+  /sys/<name>"
+    );
+}
+
 fn cli_main(cmd: &str, arg: Option<&str>) {
     if matches!(
         cmd,
@@ -1809,7 +1939,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
                 cli_nul(&e[12..28]); cli_out(b"\n");
             }
         }
-        "services" => {
+        "services" | "list" => {
             let mut services = [Service::empty(); MAX_SERVICES];
             let n = load_services(&mut services);
             let mut boot = [0usize; MAX_SERVICES];
@@ -1838,6 +1968,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
                     Some(order) => cli_num(order as u64),
                     None => cli_out(b"-"),
                 }
+                cli_out(b" path="); cli_nul(&svc.path);
                 cli_out(b"\n");
             }
         }

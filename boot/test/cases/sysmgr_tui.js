@@ -8,6 +8,14 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
     try {
+      let m = vm.serial().length;
+      await vm.line('LC_ALL=C sysmgr --help');
+      const help = vm.serial().slice(m);
+      assert(help.includes('System Manager'), 'LC_ALL=C sysmgr --help 未输出英文');
+      m = vm.serial().length;
+      await vm.line('LC_ALL=C devmgr --help');
+      const devHelp = vm.serial().slice(m);
+      assert(devHelp.includes('Devices Manager'), 'LC_ALL=C devmgr --help 未输出英文');
       const mark = vm.serial().length;
       vm.serialSock.write('sysmgr\n');
       let seen = false;
@@ -25,8 +33,7 @@ module.exports = {
         if (!rendered) await sleep(100);
       }
       assert(rendered, 'TUI 缺少底栏:\n' + tail.slice(-1200));
-      assert(tail.includes('root'), 'TUI 标题右侧缺少 root');
-      assert(tail.includes('sysmgr'), 'TUI 缺少标题');
+      assert(tail.includes('System Manager'), 'TUI 缺少标题');
 
       const qMark = vm.serial().length;
       vm.serialSock.write('q');

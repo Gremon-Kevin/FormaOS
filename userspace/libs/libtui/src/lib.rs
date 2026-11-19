@@ -7,6 +7,7 @@
 
 use std::io::Write;
 
+pub mod i18n;
 pub mod table;
 pub use table::{Align, ColWidth, Column, Row, Table, TableRender};
 

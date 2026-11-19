@@ -1223,7 +1223,7 @@ fn dt_ns_table(ns: &[NsView], cols: usize) -> (Vec<String>, Vec<usize>, Vec<usiz
 
 fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let mut lines = vec![
-        dt_top(&format!("devmgr › 设备 › {}", dev.name), "只读", cols),
+        dt_top(&format!("Devices Manager › 设备 › {}", dev.name), "只读", cols),
         dt_rule(cols),
         String::new(),
     ];
@@ -1290,7 +1290,7 @@ fn dt_device_detail(dev: &DevView, cols: usize) -> (Vec<String>, Vec<usize>, Vec
 
 fn dt_kmod_detail(kmod: &KmodView, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let mut lines = vec![
-        dt_top(&format!("devmgr › 驱动 › {}", kmod.name), "只读", cols),
+        dt_top(&format!("Devices Manager › 驱动 › {}", kmod.name), "只读", cols),
         dt_rule(cols),
         String::new(),
     ];
@@ -1358,7 +1358,7 @@ fn apply_kmod_op(name: &str, op: usize, message: &mut String) {
 
 fn dt_help(cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>) {
     let lines = vec![
-        dt_top("devmgr › 帮助", "只读", cols),
+        dt_top("Devices Manager › 帮助", "只读", cols),
         dt_rule(cols),
         String::new(),
         "  Tab        切换 设备 / 驱动 / /dev 命名空间".into(),
@@ -1386,7 +1386,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
         let (lines, selectable, italic, menu, status_default) = match &page {
             DevPage::Devices => {
                 let mut lines = vec![
-                    dt_top("devmgr 设备", "root / 只读", tui.cols()),
+                    dt_top("Devices Manager · 设备", "root / 只读", tui.cols()),
                     dt_rule(tui.cols()),
                     if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
                 ];
@@ -1399,7 +1399,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
             }
             DevPage::Kmods => {
                 let mut lines = vec![
-                    dt_top("devmgr › 驱动 / kmod", "root / 只读", tui.cols()),
+                    dt_top("Devices Manager › 驱动 / kmod", "root / 只读", tui.cols()),
                     dt_rule(tui.cols()),
                     if filter.is_empty() { String::new() } else { format!("  查找: {filter}") },
                 ];
@@ -1412,7 +1412,7 @@ fn dev_tui(mut tui: Tui) -> i32 {
             }
             DevPage::Namespace => {
                 let mut lines = vec![
-                    dt_top("devmgr › /dev 命名空间", "只读", tui.cols()),
+                    dt_top("Devices Manager › /dev 命名空间", "只读", tui.cols()),
                     dt_rule(tui.cols()),
                     String::new(),
                 ];
@@ -1464,6 +1464,9 @@ fn dev_tui(mut tui: Tui) -> i32 {
             if !filter.is_empty() { format!("查找: {filter}") } else { status_default }
         });
         let highlight = selectable.get(selected).copied();
+        let lines: Vec<String> = lines.iter().map(|line| libtui::i18n::tr_text(line)).collect();
+        let menu = libtui::i18n::tr_text(&menu);
+        let status = libtui::i18n::tr_text(&status);
         tui.frame(&lines, highlight, &italic, &menu, &status);
         let key = tui.read_key();
         match key {
@@ -1600,13 +1603,99 @@ fn dev_tui(mut tui: Tui) -> i32 {
     }
 }
 
+fn print_help() {
+    if libtui::i18n::english() {
+        println!(
+            "FormaOS Devices Manager — device manager and /dev backend
+\n\
+Usage:
+  devmgr                         open the device TUI
+  devmgr devices                 device table
+  devmgr kmods                   kernel module load status
+  devmgr namespace               /dev namespace entries
+  devmgr bind|unbind|reset <device>   control the bindclass driver service
+  devmgr kmod-load|kmod-unload <name> kernel module runtime control
+\n\
+TUI keys:
+  Up/Down        move
+  Space/Enter    enter the selected operation item
+  Enter          execute an action item
+  Tab            switch Devices / Kmods / /dev namespace
+  Esc            leave the item/page; does NOT exit on the main page
+  /              search devices
+  ?              help
+  Ctrl-C         exit
+  q              ignored
+\n\
+Semantics:
+  - bind/unbind map the device class to a service.conf bindclass service.
+  - kernel devices do not support runtime bind/unbind/reset.
+  - kmod-load/unload require a free slot and an idle driver; busy devices
+    return EBUSY.
+  - /dev is served by this daemon.
+\n\
+Files:
+  /Config/system/service.conf
+  /System/drivers/kernel/kmods.manifest
+  /sys/<name>"
+        );
+        return;
+    }
+    println!(
+        "FormaOS devmgr — device manager (/dev backend)
+\n\
+Usage:
+  devmgr                         open the device TUI (interactive)
+  devmgr devices                 device table (CLI)
+  devmgr kmods                   kernel module load status
+  devmgr drivers                 device/driver rows (TUI/CLI view)
+  devmgr namespace               /dev namespace entries
+  devmgr status <device>         device detail
+  devmgr bind <device>           start the bindclass driver service (root)
+  devmgr unbind <device>         stop the bindclass driver service (root)
+  devmgr reset <device>          stop + start the driver service (root)
+  devmgr kmod-load <name>        load a non-boot kmod (root)
+  devmgr kmod-unload <name>      unload an idle kmod (root)
+\n\
+TUI keys:
+  Up/Down            move
+  Space/Enter        enter the selected operation item
+  Enter              execute an action item
+  Tab                switch Devices / Kmods / /dev namespace
+  Esc                leave the item/page; does NOT exit on the main page
+  /                  search devices
+  ?                  help
+  Ctrl-C             exit
+  q                  ignored
+\n\
+Semantics:
+  - bind/unbind map the device class to a service.conf bindclass service.
+    Kernel devices do not support runtime bind/unbind/reset.
+  - kmod-load/unload require a free slot and an idle driver; active devices
+    return EBUSY.
+  - /dev is served by this daemon; drivers/user services consume it.
+\n\
+Files:
+  /Config/system/service.conf
+  /System/drivers/kernel/kmods.manifest
+  /sys/<name>"
+    );
+}
+
 fn main() {
+    libtui::i18n::init_from_env();
     // multicall（Phase Q）：带子命令 = 原生 CLI，直达 svc:dev 记录协议。
     // 无参数 = 守护模式（boot 由 sysmgr 拉起）。
     let mut ai = std::env::args();
     let _ = ai.next();
     if let Some(cmd) = ai.next() {
-        cli_main(&cmd, ai.next().as_deref());
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_help();
+            return;
+        }
+        let rest: Vec<String> = ai.collect();
+        let arg = if rest.is_empty() { None } else { Some(rest.join(" ")) };
+        cli_main(&cmd, arg.as_deref());
         return;
     }
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("devmgr") {
