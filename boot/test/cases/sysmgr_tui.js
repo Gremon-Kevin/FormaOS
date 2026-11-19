@@ -16,6 +16,10 @@ module.exports = {
       await vm.line('LC_ALL=C devmgr --help');
       const devHelp = vm.serial().slice(m);
       assert(devHelp.includes('Devices Manager'), 'LC_ALL=C devmgr --help 未输出英文');
+      m = vm.serial().length;
+      await vm.line('service status console');
+      const aliasOut = vm.serial().slice(m);
+      assert(aliasOut.includes('state=running'), 'service 别名未指向 sysmgr 服务控制');
       const mark = vm.serial().length;
       vm.serialSock.write('sysmgr\n');
       let seen = false;

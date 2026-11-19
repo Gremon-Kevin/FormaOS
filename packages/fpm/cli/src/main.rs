@@ -674,6 +674,20 @@ fn system_service<'a>(
 }
 
 fn cmd_service(args: &Args, values: &[String]) -> Result<()> {
+    // 服务管理已迁移到 sysmgr；fpm 只保留兼容转发。
+    if let Some(status) = std::process::Command::new("/System/bin/sysmgr")
+        .args(values)
+        .status()
+        .ok()
+    {
+        if status.success() {
+            return Ok(());
+        }
+        return Err(CliError::new(
+            status.code().unwrap_or(1) as u8,
+            "sysmgr service command failed",
+        ));
+    }
     let Some(action) = values.first() else {
         return Err(CliError::usage(
             "usage: fpm service <list|start|stop|restart|status|reset|enable|disable> [name]",

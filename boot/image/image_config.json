@@ -151,7 +151,7 @@
     {
       "path": "/Config/system/shinit",
       "mode": "0644",
-      "content": "# FormaOS shell startup (read by /Apps/system/sh)\nalias ls='ls --color=auto'\nalias ll='ls -l'\n# service 是 sysmgr 的多调用别名\nalias service='sysmgr'\n"
+      "content": "# FormaOS shell startup (read by /Apps/system/sh)\nalias ls='ls --color=auto'\nalias ll='ls -l'\n# service 是 fpm service 的 namespace 别名\nalias service='fpm service'\n"
     },
     {
       "path": "/Config/login.defs",

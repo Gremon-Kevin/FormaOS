@@ -518,18 +518,18 @@ function writeFpmSeed(root) {
     }
     // registry 由 init 在启动时从 system.jsonl 幂等安装；这里只放空帧。
     fs.writeFileSync(path.join(cfgDir, 'registry.db'), buildFpmrFrame([], 1));
-    // `service` 是 sysmgr 的多调用别名（argv[0] 派发）。
-    const sysmgrHost = path.join(root, 'System', 'bin', 'sysmgr');
-    if (fs.existsSync(sysmgrHost)) {
+    // `service` 是 fpm 的多调用别名（argv[0] 派发到 service namespace）。
+    const fpmHost = path.join(root, 'System', 'bin', 'fpm');
+    if (fs.existsSync(fpmHost)) {
         for (const serviceAlias of [
             path.join(root, 'Apps', 'system', 'service'),
             path.join(root, 'Apps', 'system', 'tools', 'service'),
         ]) {
             fs.mkdirSync(path.dirname(serviceAlias), { recursive: true });
             try {
-                fs.linkSync(sysmgrHost, serviceAlias);
+                fs.linkSync(fpmHost, serviceAlias);
             } catch (_) {
-                fs.copyFileSync(sysmgrHost, serviceAlias);
+                fs.copyFileSync(fpmHost, serviceAlias);
             }
             fs.chmodSync(serviceAlias, 0o755);
         }
