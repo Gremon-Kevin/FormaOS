@@ -768,8 +768,8 @@ fn build_list(
         libtui::Column::fixed("mode", 10),
         libtui::Column::fixed("state", 9),
         libtui::Column::right("pid", 6),
-        libtui::Column::fixed("restart", 8),
         libtui::Column::flex("path", 1),
+        libtui::Column::right("restart", 8),
     ])
     .empty("（没有匹配的服务）");
     for view in &visible {
@@ -794,8 +794,8 @@ fn build_list(
             mode.to_string(),
             state.to_string(),
             view.pid.to_string(),
-            if view.restart { "yes" } else { "no" }.to_string(),
             view.path.clone(),
+            if view.restart { "yes" } else { "no" }.to_string(),
         ]);
         table = table.row(if pending_mark.is_empty() {
             row

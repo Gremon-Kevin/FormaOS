@@ -1146,9 +1146,9 @@ fn dt_page_table(
         libtui::Column::fixed("名称", 16),
         libtui::Column::fixed("class", 10),
         libtui::Column::fixed("state", 9),
-        libtui::Column::fixed("kind", 8),
         libtui::Column::right("slot", 6),
-        libtui::Column::flex("说明", 1),
+        libtui::Column::fixed("kind", 8),
+        libtui::Column::right("备注", 10),
     ])
     .empty("（没有匹配的设备）");
     for dev in devices {
@@ -1162,13 +1162,9 @@ fn dt_page_table(
             dev.name.clone(),
             dev_class_name(dev.class).into(),
             dev_state_name(dev.state).into(),
-            (if dev.kernel { "kernel" } else { "user" }).into(),
             dev.slot.to_string(),
-            if dev.kernel {
-                "内核驱动".into()
-            } else {
-                "用户态驱动".into()
-            },
+            (if dev.kernel { "kernel" } else { "user" }).into(),
+            (if dev.kernel { "内核驱动" } else { "用户态" }).into(),
         ]));
     }
     let r = table.render(cols);
@@ -1184,9 +1180,9 @@ fn dt_kmod_table(
     let mut table = libtui::Table::new(vec![
         libtui::Column::fixed("名称", 14),
         libtui::Column::right("slot", 6),
-        libtui::Column::fixed("state", 9),
         libtui::Column::fixed("version", 10),
         libtui::Column::flex("path", 1),
+        libtui::Column::right("state", 10),
     ])
     .empty("（没有 kmod 状态）");
     for kmod in kmods {
@@ -1196,9 +1192,9 @@ fn dt_kmod_table(
         table = table.row(libtui::Row::new(vec![
             kmod.name.clone(),
             kmod.slot.to_string(),
-            kmod.state.clone(),
             kmod.version.clone(),
             kmod.path.clone(),
+            kmod.state.clone(),
         ]));
     }
     let r = table.render(cols);
