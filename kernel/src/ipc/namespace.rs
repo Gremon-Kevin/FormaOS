@@ -199,6 +199,103 @@ pub fn ns_lookup_in(ns_id: u32, name: &[u8]) -> Option<u32> {
         .map(|s| s.port_id)
 }
 
+// ---------------------------------------------------------------------------
+// 内核对象命名（V2 单一命名树）
+//
+// 端口与共享内存共用同一张命名表：名字是树内路径，`shm/<name>` 属于
+// 非文件对象子树。VFS 只是这些名字的只读视图，不再是第二套注册表。
+// 已知端口（port_id != 0）与内核对象（port_id == 0 + kind）互不干扰：
+// ns_lookup/ns_list 只返回端口，端口消费者看不到内核对象。
+// ---------------------------------------------------------------------------
+
+/// 内核对象类别：共享内存。payload = shm id（u64 LE）。
+pub const KIND_SHM: u32 = 0x5348_4d00; // "SHM\0"
+
+/// 内核对象子树的根命名空间 id（懒创建）。
+static KERNEL_NS: SpinLock<u32> = SpinLock::new(0);
+
+fn kernel_ns() -> Option<u32> {
+    let mut slot = KERNEL_NS.lock();
+    if *slot != 0 {
+        return Some(*slot);
+    }
+    // "/kernel" 是树根下的保留名；用户命名空间不得占用它。
+    let id = ns_create(b"/kernel")?;
+    *slot = id;
+    Some(id)
+}
+
+/// 在命名空间内登记一个非端口对象（port_id 保持 0，因此对端口查找不可见）。
+pub fn ns_register_object(ns_id: u32, name: &[u8], kind: u32, payload: &[u8]) -> bool {
+    if name.is_empty() || name.len() > NS_NAME_LEN || payload.len() > NS_META_LEN {
+        return false;
+    }
+    let mut meta = [0u8; NS_META_LEN];
+    meta[..payload.len()].copy_from_slice(payload);
+    let event = {
+        let mut g = ns_table(ns_id).lock();
+        let Some(ns) = g.iter_mut().find(|e| e.used && e.id == ns_id) else { return false; };
+        if let Some(s) = ns.services.iter_mut()
+            .find(|s| s.name_len == name.len() && s.name[..s.name_len] == *name)
+        {
+            s.port_id = 0;
+            s.kind = kind;
+            s.meta = meta;
+            s.meta_len = payload.len();
+            Some((ns.id, kind, s.name, name.len(), payload.len()))
+        } else {
+            let Some(copied) = copy_name(name) else { return false; };
+            if ns.services.try_reserve(1).is_err() { return false; }
+            ns.services.push(NsService {
+                name: copied, name_len: name.len(), port_id: 0,
+                kind, meta, meta_len: payload.len(),
+            });
+            Some((ns.id, kind, copied, name.len(), payload.len()))
+        }
+    };
+    if let Some((nsid, k, nm, nl, ml)) = event {
+        notify(abi_ipc::NS_EV_REGISTER, nsid, k, &nm[..nl], ml);
+    }
+    true
+}
+
+/// 按类别与名字查非端口对象，返回 payload 副本与长度。
+pub fn ns_lookup_object(ns_id: u32, name: &[u8], kind: u32) -> Option<([u8; NS_META_LEN], usize)> {
+    let g = ns_table(ns_id).lock();
+    let s = g.iter().find(|e| e.used && e.id == ns_id)?.services.iter()
+        .find(|s| s.kind == kind && s.name_len == name.len() && s.name[..s.name_len] == *name)?;
+    Some((s.meta, s.meta_len))
+}
+
+fn shm_path(name: &[u8]) -> Option<[u8; NS_NAME_LEN]> {
+    const PREFIX: &[u8] = b"shm/";
+    if name.is_empty() || name.len() + PREFIX.len() > NS_NAME_LEN {
+        return None;
+    }
+    let mut p = [0u8; NS_NAME_LEN];
+    p[..PREFIX.len()].copy_from_slice(PREFIX);
+    p[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name);
+    Some(p)
+}
+
+/// 登记共享内存对象名字（唯一入口；vmm 不再维护第二张表）。
+pub fn shm_register(name: &[u8], shm: u64) -> bool {
+    let Some(path) = shm_path(name) else { return false; };
+    let Some(ns) = kernel_ns() else { return false; };
+    ns_register_object(ns, &path[..4 + name.len()], KIND_SHM, &shm.to_le_bytes())
+}
+
+pub fn shm_lookup(name: &[u8]) -> Option<u64> {
+    let path = shm_path(name)?;
+    let ns = kernel_ns()?;
+    let (meta, len) = ns_lookup_object(ns, &path[..4 + name.len()], KIND_SHM)?;
+    if len != 8 { return None; }
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&meta[..8]);
+    Some(u64::from_le_bytes(raw))
+}
+
+
 fn copy_name(name: &[u8]) -> Option<[u8; NS_NAME_LEN]> {
     if name.is_empty() || name.len() > NS_NAME_LEN { return None; }
     let mut out = [0u8; NS_NAME_LEN]; out[..name.len()].copy_from_slice(name); Some(out)

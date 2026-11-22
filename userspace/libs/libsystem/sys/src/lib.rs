@@ -177,6 +177,25 @@ pub mod api {
         pub fn cap_clone_rights(cap: i64, rights: c_uint) -> i64;
         pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64;
         pub fn sigrestorer(addr: u64) -> c_int;
+        // 用户态 PCI/IOMMU 驱动原语（root only）
+        pub fn udrv_pci_info(vendor: u32, device: u32, index: u32, out: *mut u8) -> i64;
+        pub fn udrv_domain_create(bdf: u32) -> i64;
+        /// 设备所有权：devmgr 写策略（root），驱动 claim，owner/root release。
+        pub fn udrv_device_grant(bdf: u32, driver: *const core::ffi::c_char) -> i64;
+        pub fn udrv_device_claim(bdf: u32) -> i64;
+        pub fn udrv_device_release(bdf: u32) -> i64;
+        /// 热插拔授权：按 PCI 基类给该类所有设备写策略（devmgr bind 用）。
+        pub fn udrv_device_grant_class(pci_class: u32, driver: *const core::ffi::c_char) -> i64;
+        /// DMA 生命周期：free 撤用户映射 + 域映射 + 还帧；sync 在 x86 上为空操作。
+        pub fn udrv_dma_free(va: u64, pages: u64) -> i64;
+        pub fn udrv_dma_sync(va: u64, pages: u64) -> i64;
+        pub fn udrv_mmio_map(bdf: u32, bar: u32, len: u64) -> i64;
+        pub fn udrv_dma_alloc(pages: u64, bdf: u32, va: *mut u64, iova: *mut u64) -> i64;
+        pub fn udrv_irq_subscribe(bdf: u32, port_fd: i64) -> i64;
+        pub fn udrv_irq_wait(timeout_ms: u64) -> i64;
+        pub fn udrv_pci_cfg_read(bdf: u32, off: u32, width: u32) -> i64;
+        pub fn udrv_pci_cfg_write(bdf: u32, off: u32, width: u32, value: u32) -> i64;
+        pub fn net_res_deliver(ptr: *const u8, len: usize) -> i64;
         pub fn sched_setscheduler(pid: c_int, policy: c_int, param: *const c_int) -> c_int;
         pub fn sched_getscheduler(pid: c_int) -> c_int;
         pub fn sched_getparam(pid: c_int, param: *mut c_int) -> c_int;

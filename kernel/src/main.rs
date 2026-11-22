@@ -53,6 +53,8 @@ global_asm!(
 #[path = "arch/acpi.rs"]
 // ----------------------------------------------------------------
 mod acpi;
+#[path = "arch/iommu.rs"]
+mod iommu;
 #[path = "arch/apic.rs"]
 mod apic;
 #[path = "boot/boot_info.rs"]
@@ -93,6 +95,10 @@ mod dmesg;
 mod err;
 #[path = "core/diag.rs"]
 pub mod diag;
+#[path = "core/completion.rs"]
+pub mod completion;
+#[path = "core/device_owner.rs"]
+pub mod device_owner;
 #[path = "core/irqsave.rs"]
 mod irqsave;
 #[path = "core/klog.rs"]
@@ -107,6 +113,8 @@ mod timer;
 mod vga;
 #[path = "mm/vmm.rs"]
 mod vmm;
+#[path = "mm/tlb.rs"]
+pub mod tlb;
 
 // ----------------------------------------------------------------
 // ----------------------------------------------------------------
@@ -197,9 +205,9 @@ mod time;
 mod driver;
 #[path = "core/kmod.rs"]
 mod kmod;
-// Bundle 包管理：内核态 BundleRegistry + 签名验证原语
-#[path = "fpm/mod.rs"]
-pub mod fpm;
+// Bundle 只读快照 + exec 门（写引擎/C3 后属于 fpmd）
+#[path = "bundle/mod.rs"]
+pub mod bundle;
 #[path = "debug/mod.rs"]
 mod debug;
 
@@ -265,7 +273,7 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
         }
     }
     // 根 FS 已挂载：在进入用户态前一次性加载内核 BundleRegistry（缺失/损坏则空表降级）。
-    fpm::load_boot();
+    bundle::load_boot();
     // P1:根卷就绪后自动挂载数据盘到 /Volumes(spec:storage-usb §2.1)。
     crate::volumes::automount();
     // 引导模块的名称/版本从 /System 清单补全；随后按清单装载 phase 1
@@ -353,6 +361,10 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     vmm::premap_high_map();
     heap::enable_expansion();
     heap::selftest();
+    // IPC 表必须在任何 IPC 对象/名字登记之前重置：kbdout/uartchan/hidmouse
+    // 在下面注册共享内存名字（ipc_namespace）。此前 ipc::init() 晚于驱动初始化，
+    // 会把刚登记的 "shm/kbdout" 清掉，表现为 tty "kbdout lookup FAILED"。
+    ipc::init();
     driver::kbdout::init();
     // 键盘共享帧：必须在 PMM 就绪（含高内存）之后分配低地址帧。
     driver::hidmouse::init();
@@ -373,6 +385,8 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
         None
     };
     acpi::init(acpi_rsdp);
+    // VT-d：identity SLPT（0–4 GiB）启用翻译，验证现有设备 DMA。
+    iommu::init();
 
     time::calibrate_tsc();
     // SMP: 先启 BSP 的 LAPIC，再 INIT-SIPI-SIPI 启动 parked 所有 AP 核。
@@ -395,7 +409,8 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     unsafe {
         core::arch::asm!("cli");
     }
-    ipc::init();
+    // IPC 初始化已在驱动注册之前完成（见上）。
+    crate::vfs::mount::init();
     service_fs::init();
     process::init();
     // 页表页审计：所有可达表页的 refcount 必须恰好为 1。某个表页被提前
@@ -477,6 +492,31 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                     procs[slot].user_stack_guard = loaded.stack_guard;
                     procs[slot].user_stack_base = loaded.stack_base;
                     procs[slot].user_stack_top = loaded.stack_top;
+                    // 引导路径不经过 sys_exec，必须自己建立栈映射/VMA：
+                    // 现在普通 exec 的 8 MiB 栈是按需映射的，而 bootstrap
+                    // 用 write_user 直接写 init 栈（不会触发缺页分配），
+                    // 所以这里为 init 预映射整段栈并登记 VMA，保证后续
+                    // 缺页/COW 仍能识别该区间。
+                    if loaded.stack_guard != 0 && loaded.stack_base < loaded.stack_top {
+                        let pre = 128usize.min(vmm::USER_STACK_PAGES);
+                        let pre_base = loaded
+                            .stack_top
+                            .saturating_sub(pre as u64 * pmm::PAGE_SIZE as u64);
+                        if vmm::map_user_pages(&loaded.pd, pre_base, pre) {
+                            vmm::vma_insert(
+                                &mut procs[slot].vmas,
+                                vmm::Vma {
+                                    base: loaded.stack_guard + 0x1000,
+                                    end: loaded.stack_top,
+                                    prot: vmm::VMA_READ | vmm::VMA_WRITE,
+                                    kind: vmm::VmaKind::Stack,
+                                    shared: false,
+                                    shm: 0,
+                                    file: vmm::NO_FILE,
+                                },
+                            );
+                        }
+                    }
                 }
 
                 // The bootstrap path must use the same System-V stack ABI as

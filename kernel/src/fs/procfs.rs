@@ -49,8 +49,12 @@ pub fn is_service_proc(abs: &str) -> bool {
 }
 
 /// procfs 路径是否为目录（只有挂载点本身是目录）。
-/// procfs 路径是否为目录（挂载点本身，或任一存活进程的 pid 子目录）。
 pub fn is_dir(abs: &str) -> bool {
+    if let Some(n) = crate::vfs::mount::match_len(abs, crate::fs_driver::FsBackend::Proc) {
+        if n == abs.len() {
+            return true;
+        }
+    }
     abs == MOUNT || abs == LEGACY_MOUNT || abs == SEC_MOUNT || pid_dir(abs).is_some()
 }
 
@@ -72,21 +76,18 @@ pub fn exists(abs: &str) -> bool {
     }
 }
 
-/// 取 "/State/proc/xxx"（或 "/proc/xxx"）的 "xxx" 部分（无子目录）。
+/// 取 "/State/proc/xxx"（或任意 Proc 挂载前缀下的 "xxx"，无子目录）。
 fn proc_name(abs: &str) -> Option<&str> {
-    let rest = abs
-        .strip_prefix("/State/proc/")
-        .or_else(|| abs.strip_prefix("/proc/"))?;
+    let rest = proc_rest(abs)?;
     if rest.is_empty() || rest.contains('/') {
         return None;
     }
     Some(rest)
 }
-/// 挂载点（含别名）之后的剩余路径；挂载点本身返回 None。
+/// 挂载点（含动态 mount(2) 前缀）之后的剩余路径；挂载点本身返回 None。
 fn proc_rest<'a>(abs: &'a str) -> Option<&'a str> {
-    let rest = abs
-        .strip_prefix(MOUNT)
-        .or_else(|| abs.strip_prefix(LEGACY_MOUNT))?;
+    let n = crate::vfs::mount::match_len(abs, crate::fs_driver::FsBackend::Proc)?;
+    let rest = &abs[n..];
     if rest.is_empty() {
         return None;
     }
@@ -267,7 +268,7 @@ fn gen_process(b: &mut Buf) {
 
 /// /State/proc/<pid>/status — 进程状态摘要（快照自进程控制块）。
 fn gen_status(pid: u32, b: &mut Buf) {
-    if let Some(p) = process::find(pid) {
+    let _ = process::with_process(pid, |p| {
         b.put(b"Name:\t");
         b.put(&p.name[..p.name_len as usize]);
         b.put(b"\n");
@@ -296,7 +297,7 @@ fn gen_status(pid: u32, b: &mut Buf) {
         let prio = p.threads.iter().find(|t| t.tid == p.pid).map(|t| t.priority).unwrap_or(0);
         b.put_u32(prio as u32);
         b.put(b"\n");
-    }
+    });
 }
 
 fn gen_uptime(b: &mut Buf) {
@@ -341,18 +342,18 @@ fn gen_stat(b: &mut Buf) {
 }
 
 fn gen_environ(pid: u32, b: &mut Buf) {
-    if let Some(p) = process::find(pid) {
+    let _ = process::with_process(pid, |p| {
         let n = (p.env_len as usize).min(p.env.len());
         b.put(&p.env[..n]);
-    }
+    });
 }
 
 fn gen_cwd(pid: u32, b: &mut Buf) {
-    if let Some(p) = process::find(pid) {
+    let _ = process::with_process(pid, |p| {
         b.put_str(p.cwd.as_str());
         b.put(b"
 ");
-    }
+    });
 }
 
 /// /State/security/dac — DAC 审计环导出（最旧→最新）。

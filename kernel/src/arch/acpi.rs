@@ -14,6 +14,14 @@ use crate::sync::SpinLock;
 use crate::vmm::{map_physical_range, BOOTSTRAP_IDENTITY_LIMIT};
 use alloc::vec::Vec;
 use core::ptr;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// DMAR DRHD 单元数（QEMU intel-iommu）。0 = 无 IOMMU/未探测到。
+static DMAR_UNITS: AtomicUsize = AtomicUsize::new(0);
+/// 第一个 DRHD 的寄存器基址（0 = 未探测到）。
+static DRHD_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// VT-d CAP 寄存器快照。
+static IOMMU_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Map the physical region holding an ACPI table so it can be dereferenced.
 /// Tables below the bootstrap identity aperture (1 GiB) are reachable
@@ -359,6 +367,63 @@ pub fn init(rsdp_address: Option<u64>) {
 
     // SMP: discover CPUs / LAPIC base from the MADT (independent of FADT).
     parse_madt(rsdp);
+    // IOMMU: DMAR 探测（N1a；真正启用 DMA 翻译在后续阶段）。
+    parse_dmar(rsdp);
+}
+
+/// DMAR 单元数；0 = 无 IOMMU。
+pub fn iommu_units() -> usize {
+    DMAR_UNITS.load(Ordering::Relaxed)
+}
+
+/// 第一个 DRHD 寄存器基址；0 = 未探测到。
+pub fn iommu_drhd_base() -> u64 {
+    DRHD_BASE.load(Ordering::Relaxed)
+}
+
+/// VT-d CAP 快照；0 = 未探测到。
+pub fn iommu_cap() -> u64 {
+    IOMMU_CAP.load(Ordering::Relaxed)
+}
+
+/// 探测 ACPI DMAR（VT-d）。只统计 DRHD 单元，不启用翻译。
+fn parse_dmar(rsdp: *const Rsdp) {
+    let dmar = find_table(rsdp, b"DMAR");
+    if dmar.is_null() {
+        println!("[IOMMU] DMAR absent");
+        return;
+    }
+    let total = unsafe { ptr::read_volatile(core::ptr::addr_of!((*dmar).length)) } as usize;
+    let base = dmar as *const u8;
+    // SdtHeader(36) + host_address_width(1) + flags(1) + reserved(10)
+    let mut off = 36 + 12;
+    let mut units = 0usize;
+    while off + 4 <= total {
+        let ty = unsafe { ptr::read_unaligned(base.add(off) as *const u16) };
+        let len = unsafe { ptr::read_unaligned(base.add(off + 2) as *const u16) } as usize;
+        if len < 4 || off + len > total {
+            break;
+        }
+        if ty == 0 {
+            units += 1; // DRHD
+            if units == 1 && off + 16 <= total {
+                // DRHD: type u16 | len u16 | flags u8 | size u8 | segment u16 |
+                //       register_base u64 | device_scope...
+                let gpa = unsafe { ptr::read_unaligned(base.add(off + 8) as *const u64) };
+                DRHD_BASE.store(gpa, Ordering::Relaxed);
+                if gpa != 0 {
+                    let regs = map_table_region(gpa as usize);
+                    let cap = unsafe { ptr::read_unaligned(regs.add(0x08) as *const u64) };
+                    IOMMU_CAP.store(cap, Ordering::Relaxed);
+                    let mgaw = (cap >> 16) & 0x3f;
+                    println!("[IOMMU] drhd base={} cap={} mgaw={}", gpa, cap, mgaw);
+                }
+            }
+        }
+        off += len;
+    }
+    DMAR_UNITS.store(units, Ordering::Relaxed);
+    println!("[IOMMU] DMAR present units={}", units);
 }
 
 /// Walk the RSDT to find a table by its 4-byte signature.

@@ -1,7 +1,7 @@
 // 函数 / 脚本 / here-doc / local / trap EXIT 回归。
 // 说明:脚本在 shell 进程内按 source 语义执行(子进程禁止 create,
 // heredoc 要落临时文件),所以脚本里的 exit 只结束脚本、不退出 shell。
-const { Vm, vgaHas, noCrash, sleep, assert } = require('../testlib');
+const { Vm, serialHas, noCrash, sleep, assert } = require('../testlib');
 
 module.exports = {
   name: 'shscript',
@@ -37,24 +37,23 @@ module.exports = {
     await run('chmod 755 /State/h.sh');
     await run('/State/h.sh');
 
-    // 早期输出先抓一份:后面新增的用例会产生大量串口 [EV] 行,
-    // 2000 行窗口可能把 hi-ax 这类早期断言挤出去。
-    const g0 = await vm.vga();
+    // 串口是权威文本源（VGA 在 tty 接管后不再镜像内核控制台输出）。
+    const s0 = vm.serial();
     noCrash(vm);
-    vgaHas(g0, 'hi-ax');
-    vgaHas(g0, 'who=');
-    vgaHas(g0, 'f1');
-    vgaHas(g0, 'f2');
-    vgaHas(g0, 'if-ok');
-    vgaHas(g0, 'in-f-Z');
-    vgaHas(g0, 'script-alpha-1');
-    vgaHas(g0, 'after-script');
-    vgaHas(g0, 'hello-heredoc');
+    serialHas(s0, 'hi-ax');
+    serialHas(s0, 'who=');
+    serialHas(s0, 'f1');
+    serialHas(s0, 'f2');
+    serialHas(s0, 'if-ok');
+    serialHas(s0, 'in-f-Z');
+    serialHas(s0, 'script-alpha-1');
+    serialHas(s0, 'after-script');
+    serialHas(s0, 'hello-heredoc');
 
     // `exit 0` 必须结束脚本:exit 之后的命令不应执行。
     // 用拼接写法(`AFTER''-EXIT-RAN`)保证断言字符串只可能来自脚本输出,
     // 不会在"输入回显"里出现。
-    if (g0.text.includes('AFTER-EXIT-RAN')) {
+    if (s0.includes('AFTER-EXIT-RAN')) {
       throw new Error('脚本内 exit 未生效(exit 之后的命令被执行了)');
     }
 
@@ -84,25 +83,25 @@ module.exports = {
     await run("eval 'echo EV=$((2+2))'");
     await run('echo after-cli');
 
-    const g1 = await vm.vga();
+    const s1 = vm.serial();
     noCrash(vm);
-    vgaHas(g1, 'cli-beta-1');
-    vgaHas(g1, 'dash-c-ok');
-    vgaHas(g1, 'dash-status=7');
-    vgaHas(g1, 'stdin-script-ok');
-    vgaHas(g1, 'sourced-fromsrc');
-    vgaHas(g1, 'sourced-dot');
-    vgaHas(g1, 'X=1');
-    vgaHas(g1, 'SUB-one-END');
-    vgaHas(g1, 'SUB2-one two-END');
-    vgaHas(g1, 'Nest-X');
-    vgaHas(g1, 'TICK-ok-END');
-    vgaHas(g1, 'AR=7');
-    vgaHas(g1, 'P=def');
-    vgaHas(g1, 'L=3');
-    vgaHas(g1, 'Q2=yes');
-    vgaHas(g1, 'EV=4');
-    vgaHas(g1, 'after-cli');
+    serialHas(s1, 'cli-beta-1');
+    serialHas(s1, 'dash-c-ok');
+    serialHas(s1, 'dash-status=7');
+    serialHas(s1, 'stdin-script-ok');
+    serialHas(s1, 'sourced-fromsrc');
+    serialHas(s1, 'sourced-dot');
+    serialHas(s1, 'X=1');
+    serialHas(s1, 'SUB-one-END');
+    serialHas(s1, 'SUB2-one two-END');
+    serialHas(s1, 'Nest-X');
+    serialHas(s1, 'TICK-ok-END');
+    serialHas(s1, 'AR=7');
+    serialHas(s1, 'P=def');
+    serialHas(s1, 'L=3');
+    serialHas(s1, 'Q2=yes');
+    serialHas(s1, 'EV=4');
+    serialHas(s1, 'after-cli');
 
     // 5) 历史修饰符:`^old^new` 与 `!!:s/old/new/`
     await run('echo abc-def');
@@ -126,10 +125,37 @@ module.exports = {
     // 8) 内部剪贴板:设置/查看 + Ctrl+Shift+V 粘贴(bracketed paste)
     await run('clipboard set echo PASTE-OK');
     await run('clipboard');
-    vm.serialSock.write('\x1b[118;6u');
-    await sleep(400);
-    vm.serialSock.write('\r');
-    await sleep(600);
+    // 粘贴是异步入队：不能"固定 400/600ms"就发回车和下一行。TCG 忙时
+    // tty 可能晚几百 ms 处理 Ctrl+Shift+V，固定 sleep 会让粘贴文本与后面的
+    // `echo after-paste` 交错成一行（现场：`echo afPASTE-OK`，after-paste
+    // 永远不出现）。这里按串口增量等待"粘贴真的回显了"。
+    {
+      const mark = vm.serial().length;
+      vm.serialSock.write('\x1b[118;6u');
+      const t0 = Date.now();
+      while (Date.now() - t0 < 8000 && !vm.serial().slice(mark).includes('echo PASTE-OK')) {
+        await sleep(50);
+      }
+    }
+    {
+      const mark = vm.serial().length;
+      vm.serialSock.write('\r');
+      let ok = false;
+      for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+        if (attempt > 0) vm.serialSock.write('\r'); // 粘贴模式下首回车可能被吞
+        const t0 = Date.now();
+        while (Date.now() - t0 < 4000 && !ok) {
+          if (vm.serial().slice(mark).includes('PASTE-OK')) ok = true;
+          else await sleep(50);
+        }
+      }
+      if (!ok) {
+        // 清掉可能残留的输入行，避免后面的 `echo after-paste` 被拼到同一行。
+        vm.serialSock.write('\x03');
+        await sleep(200);
+      }
+    }
+    await sleep(200);
     await run('echo after-paste');
 
     // 9) 剪贴板历史(默认开启;可关闭)
@@ -144,23 +170,23 @@ module.exports = {
     await run('echo HOFF=$(clipboard get 0)');
     await run('clipboard list');
 
-    const g2 = await vm.vga();
+    const s2 = vm.serial();
     noCrash(vm);
-    vgaHas(g2, 'xyz-def');
-    vgaHas(g2, 'mark-456');
-    vgaHas(g2, 'GOT-USR1');
-    vgaHas(g2, 'GOT-TERM');
-    vgaHas(g2, 'still-alive');
-    vgaHas(g2, 'font-ok');
-    vgaHas(g2, 'PASTE-OK');
-    vgaHas(g2, 'after-paste');
-    vgaHas(g2, 'HIST-TWO');
-    vgaHas(g2, 'HIST-ONE');
-    vgaHas(g2, 'H0=HIST-TWO');
-    vgaHas(g2, 'H1=HIST-ONE');
-    vgaHas(g2, 'HOFF=HIST-TWO');
-    vgaHas(g2, 'clipboard history: off');
-    vgaHas(g2, 'clipboard history: on');
+    serialHas(s2, 'xyz-def');
+    serialHas(s2, 'mark-456');
+    serialHas(s2, 'GOT-USR1');
+    serialHas(s2, 'GOT-TERM');
+    serialHas(s2, 'still-alive');
+    serialHas(s2, 'font-ok');
+    serialHas(s2, 'PASTE-OK');
+    serialHas(s2, 'after-paste');
+    serialHas(s2, 'HIST-TWO');
+    serialHas(s2, 'HIST-ONE');
+    serialHas(s2, 'H0=HIST-TWO');
+    serialHas(s2, 'H1=HIST-ONE');
+    serialHas(s2, 'HOFF=HIST-TWO');
+    serialHas(s2, 'clipboard history: off');
+    serialHas(s2, 'clipboard history: on');
 
     // 6) trap EXIT:注册后退出,串口必须出现 trap 输出(拼接保证不靠回显)
     await run("trap 'echo TRAP-''RAN' EXIT");

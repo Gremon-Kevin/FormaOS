@@ -40,6 +40,8 @@ pub(super) struct FdMeta {
     pub(super) pathlen: u16,
     /// Cached RedoxFS node id (TreePtr block id)。0 = 未缓存/不适用。
     pub(super) node_id: u64,
+    /// 路径已被 unlink：fd 只能经 node id 访问（POSIX open-file 身份）。
+    pub(super) unlinked: bool,
     /// 写后缓冲（见 vfs_wbuf）：与 vfd 同生命周期，dup/fork 共享。
     pub(super) wbuf: Option<Box<super::wbuf::Wbuf>>,
 }
@@ -51,6 +53,7 @@ impl FdMeta {
             path: [0u8; MAX_PATH],
             pathlen: 0,
             node_id: 0,
+            unlinked: false,
             wbuf: None,
         }
     }
@@ -285,14 +288,7 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
         Ok(i) => Some(i),
         Err(_) => None,
     };
-    let creds = {
-        let pid = crate::sched::current_pid();
-        crate::process::table_locked()
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| p.creds)
-            .unwrap_or(crate::security::Credentials::root())
-    };
+    let creds = crate::security::current();
     // 与 check_access 同语义的 DAC 判定（含拒绝审计），但复用已解析 inode。
     let check = |ino: &crate::inode::Inode, acc: crate::security::Access| -> Result<(), Errno> {
         if crate::security::allows(creds, ino.uid, ino.gid, ino.mode, acc) {
@@ -381,6 +377,9 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
             m.node_id = node_id;
         }
     }
+    // POSIX open-file 身份：让后端在该节点最后一个 close 之前不回收它
+    // （unlink 后已打开 fd 仍可读）。
+    backend.open_node(node_id);
     Ok(fd)
 }
 
@@ -421,16 +420,22 @@ pub fn close(fd: usize) -> Result<(), Errno> {
         e.refcnt.fetch_sub(1, Ordering::AcqRel);
         return Ok(());
     }
-    // 最后一个引用：先清元数据、再让出槽位。
+    // 最后一个引用：先取后端/节点身份，清元数据、再让出槽位。
     //
     // 顺序很重要：若先 `used=false`，另一个线程可能立刻 alloc_fd 抢到该槽并
     // 写入新路径，随后这里 `*meta = empty()` 会把**新 fd** 的路径抹掉。
     // 先清、后放行则 alloc 只能在元数据干净之后才看得到这个槽。
+    let (backend, node_id) = {
+        let m = e.meta.lock();
+        (m.backend, m.node_id)
+    };
     *e.meta.lock() = FdMeta::empty();
     e.refcnt.store(0, Ordering::Relaxed);
     e.flags.store(0, Ordering::Relaxed);
     e.offset.store(0, Ordering::Relaxed);
     e.used.store(false, Ordering::Release);
+    // POSIX open-file 身份收尾：最后一个引用关闭才允许后端回收节点。
+    backend.close_node(node_id);
     Ok(())
 }
 
@@ -483,6 +488,7 @@ pub(super) struct FdSnap {
     pub offset: u64,
     pub node_id: u64,
     pub flags: u8,
+    pub unlinked: bool,
 }
 
 impl FdSnap {
@@ -506,6 +512,7 @@ pub(super) fn snapshot_fd(fdno: usize) -> Result<FdSnap, Errno> {
         offset,
         node_id: m.node_id,
         flags,
+        unlinked: m.unlinked,
     })
 }
 
@@ -615,6 +622,17 @@ pub fn set_nodes_for_path(path: &str, node_id: u64) {
             && m.path_bytes() == bytes
         {
             m.node_id = node_id;
+        }
+    });
+}
+
+/// 标记同路径的已打开 fd 进入 node-id-only 模式（unlink 后仍可读写）。
+/// 路径消失后不能再按路径解析，但 POSIX 要求 open-file 保持有效。
+pub fn mark_unlinked_for_path(path: &str) {
+    let bytes = path.as_bytes();
+    for_each_meta(|m| {
+        if m.pathlen as usize == bytes.len() && m.path_bytes() == bytes {
+            m.unlinked = true;
         }
     });
 }

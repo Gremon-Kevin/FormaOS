@@ -112,7 +112,7 @@ pub fn init() {
             existing
         }
     };
-    crate::vmm::anon_shm_name_register(shm, b"usbmouse");
+    crate::ipc_namespace::shm_register(b"usbmouse", shm);
     let ptr = frame as *mut u8;
     unsafe {
         core::ptr::write_bytes(ptr, 0, crate::pmm::PAGE_SIZE);

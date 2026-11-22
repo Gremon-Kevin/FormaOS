@@ -24,7 +24,7 @@ module.exports = {
   desc: 'fpm 系统接入：doctor + 内核 install/verify/tamper/lease/list/remove 闭环',
   async run() {
     await require('../testlib').stopAllVms();
-    const vm = new Vm({ reuse: false });
+    const vm = new Vm({ reuse: false, mem: '512M' });
     await vm.start();
     await sleep(3000);
     try {
@@ -90,7 +90,12 @@ module.exports = {
       await sleep(2000);
 
       // init 租约协议 + install_system 授权边界。
-      const lease = await send(vm, 'fpm lease-probe test-update', 'lease: granted');
+      // 串口逐字符输入在负载下会丢/延迟字符（KI-3），命令越短越稳；失败
+      // 重试一次（命令是幂等的：init 只按 pid+update_id 授权）。
+      let lease = await send(vm, 'fpm lease-probe t', 'lease: granted', 40000);
+      if (!lease.includes('lease: granted')) {
+        lease = await send(vm, 'fpm lease-probe t', 'lease: granted', 40000);
+      }
       if (!lease.includes('lease: granted')) {
         throw new Error('init 未授予升级租约\n' + lease);
       }

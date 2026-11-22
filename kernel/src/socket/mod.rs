@@ -6,9 +6,8 @@
 //!     阻塞 recv 复用 ipc_wait(port 唤醒机制),poll 复用 port_has_message。
 //!   · fd(CapObject::Socket)只是端口 + 元数据的另一张写法——
 //!     fd = port right 的 POSIX 外观(macOS fileport 同构)。
-//!   · loopback(v4 127/8、v6 ::1)数据面在内核直达:send 按目标查 UDP
-//!     绑定表,记录直接入目标 socket 的 rx 端口;其余目标经 netstack
-//!     (net0-req 环)。
+//!   · 内核不跑协议栈：所有 UDP/TCP 出站（含 loopback）都经 netstack；
+//!     loopback 由 netstack 反射成 res 记录，内核只按 dst 端口查绑定表。
 //!
 //! 地址抽象(v4/v6 双栈):
 //!   NetAddr { family, port(主机序), addr[16] }——v4 存 family=AF_INET、
@@ -346,12 +345,14 @@ pub fn udp_bind(slot: u32, a: NetAddr) -> Result<(), i32> {
     };
     bind_set_local(slot, a);
     if let Some(rec) = announce {
-        crate::kmod::net_req_ring_push(&rec);
+        net_req_push(&rec);
     }
     Ok(())
 }
 
-/// UDP 发送路由:loopback 目标走内核直达;其余目标经 netstack(req 环)。
+/// UDP 发送路由:所有目标（含 127/8、::1）统一经 netstack(req 环)；
+/// loopback 的反射由 netstack 决定（唯一协议栈 owner），内核只按 dst 端口
+/// 把 res 记录交给绑定 socket。
 pub fn udp_send(src_slot: u32, dst: NetAddr, payload: &[u8]) -> Result<(), i32> {
     if payload.len() + 28 > ipc_port::PORT_MSG_MAX {
         return Err(crate::syscall::EMSGSIZE);
@@ -374,35 +375,7 @@ pub fn udp_send(src_slot: u32, dst: NetAddr, payload: &[u8]) -> Result<(), i32> 
             }
         }
     };
-    // loopback(v4 127/8、v6 ::1)直达
-    let loopback = (dst.family == AF_INET && dst.addr[12] == 127)
-        || (dst.family == AF_INET6 && dst.addr[..15].iter().all(|&b| b == 0) && dst.addr[15] == 1);
-    if loopback {
-        let target = {
-            let binds = UDP_BINDS.lock();
-            binds
-                .iter()
-                .find(|(a, _)| a.port == dst.port && (*a == dst || a.addr == [0u8; 16]))
-                .map(|(_, slot)| *slot)
-        };
-        let Some(tslot) = target else {
-            return Err(crate::syscall::ECONNREFUSED);
-        };
-        let Some(rx) = socket_rx_port(tslot) else {
-            return Err(crate::syscall::ECONNREFUSED);
-        };
-        let mut rec = Vec::with_capacity(28 + payload.len());
-        rec.extend_from_slice(&addr_internal(&src));
-        rec.extend_from_slice(payload);
-        return ipc_port::port_enqueue(rx, ipc_port::PortMessage {
-            msg_type: ipc_port::msg_type::DATA,
-            data: rec,
-            caps: Vec::new(),
-            band: 0,
-        })
-        .map_err(|e| e);
-    }
-    // 非回环:egress 请求记录 [4B type=0][28B dst][28B src][payload] → netstack
+    // egress 请求记录 [4B type=0][28B dst][28B src][payload] → netstack
     if payload.len() + 60 > 4096 - 4 {
         return Err(crate::syscall::EMSGSIZE);
     }
@@ -411,7 +384,7 @@ pub fn udp_send(src_slot: u32, dst: NetAddr, payload: &[u8]) -> Result<(), i32> 
     rec.extend_from_slice(&addr_internal(&dst));
     rec.extend_from_slice(&addr_internal(&src));
     rec.extend_from_slice(payload);
-    if crate::kmod::net_req_ring_push(&rec) {
+    if net_req_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -438,7 +411,7 @@ pub fn tcp_connect_req(slot: u32, dst: NetAddr) -> Result<(), i32> {
     rec.extend_from_slice(&3u32.to_le_bytes());
     rec.extend_from_slice(&slot.to_le_bytes());
     rec.extend_from_slice(&addr_internal(&dst));
-    if crate::kmod::net_req_ring_push(&rec) {
+    if net_req_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -455,7 +428,7 @@ pub fn tcp_send_req(slot: u32, payload: &[u8]) -> Result<(), i32> {
         rec.extend_from_slice(&4u32.to_le_bytes());
         rec.extend_from_slice(&conn.to_le_bytes());
         rec.extend_from_slice(chunk);
-        if !crate::kmod::net_req_ring_push(&rec) {
+        if !net_req_push(&rec) {
             return Err(crate::syscall::EAGAIN); // req 环满:netstack 未跟上
         }
     }
@@ -469,7 +442,7 @@ pub fn tcp_listen_req(slot: u32, port: u16, backlog: u16) -> Result<(), i32> {
     rec.extend_from_slice(&slot.to_le_bytes());
     rec.extend_from_slice(&port.to_le_bytes());
     rec.extend_from_slice(&backlog.to_le_bytes());
-    if crate::kmod::net_req_ring_push(&rec) {
+    if net_req_push(&rec) {
         Ok(())
     } else {
         Err(crate::syscall::ENETUNREACH)
@@ -481,11 +454,16 @@ pub fn tcp_close_req(slot: u32) {
     let mut rec = Vec::with_capacity(8);
     rec.extend_from_slice(&9u32.to_le_bytes());
     rec.extend_from_slice(&socket_conn_id(slot).to_le_bytes());
-    crate::kmod::net_req_ring_push(&rec);
+    net_req_push(&rec);
 }
 
 pub fn socket_conn_id(slot: u32) -> u32 {
-    SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.conn_id).unwrap_or(slot)
+    SOCKETS
+        .lock()
+        .get(slot as usize)
+        .and_then(|s| s.as_ref())
+        .map(|s| if s.conn_id == 0 { slot } else { s.conn_id })
+        .unwrap_or(slot)
 }
 
 /// connect 重放计数(syscall 每次重放自增;首放返回 1)。
@@ -612,55 +590,119 @@ pub fn udp_has_record(slot: u32) -> bool {
     }
 }
 
-/// netstack→内核 demux 记录的周期排空(virtio_net::tick 调用)。
+// ---------------------------------------------------------------------------
+// net0-req 写侧（内核 → 用户态 netstack）
+//
+// 环由 netdrv 服务通过 SYS_DEVMGR_SHM_CREATE 建名；内核不再持有 kmod 回调。
+// 每次调用按名字查共享对象（netdrv 重启后自动指向新环），逐页经 phys_win
+// 读写。单写者由 REQ_LOCK 串行化。
+// ---------------------------------------------------------------------------
+
+const REQ_RING_NAME: &[u8] = b"net0-req";
+const RING_HDR: u64 = 64;
+static REQ_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+
+fn ring_read_u32(shm: u64, off: u64) -> Option<u32> {
+    let phys = crate::vmm::anon_shm_frame_lookup(shm, off / 4096)?;
+    let p = crate::vmm::phys_win(phys) as *const u8;
+    Some(unsafe { core::ptr::read_volatile(p.add((off % 4096) as usize) as *const u32) })
+}
+
+fn ring_write(shm: u64, off: u64, data: &[u8]) -> bool {
+    let mut done = 0usize;
+    while done < data.len() {
+        let at = off + done as u64;
+        let Some(phys) = crate::vmm::anon_shm_frame_lookup(shm, at / 4096) else {
+            return false;
+        };
+        let po = (at % 4096) as usize;
+        let n = (4096 - po).min(data.len() - done);
+        let p = crate::vmm::phys_win(phys) as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(data[done..].as_ptr(), p.add(po), n);
+        }
+        done += n;
+    }
+    true
+}
+
+/// socket 出站路径：把一条请求记录写进 net0-req。
+pub fn net_req_push(data: &[u8]) -> bool {
+    let _g = REQ_LOCK.lock();
+    let Some(shm) = crate::ipc_namespace::shm_lookup(REQ_RING_NAME) else {
+        return false;
+    };
+    let (Some(head), Some(tail), Some(cap), Some(slot)) = (
+        ring_read_u32(shm, 0),
+        ring_read_u32(shm, 4),
+        ring_read_u32(shm, 8),
+        ring_read_u32(shm, 12),
+    ) else {
+        return false;
+    };
+    if cap == 0 || slot == 0 || data.len() + 4 > slot as usize {
+        return false;
+    }
+    if head.wrapping_sub(tail) >= cap {
+        return false;
+    }
+    let off = RING_HDR + (head % cap) as u64 * slot as u64;
+    if !ring_write(shm, off, &(data.len() as u32).to_le_bytes()) {
+        return false;
+    }
+    if !ring_write(shm, off + 4, data) {
+        return false;
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    ring_write(shm, 0, &head.wrapping_add(1).to_le_bytes())
+}
+
+/// netstack→内核 demux 记录的单条入口(netdrv 经 SYS_NET_RES_DELIVER 调用)。
 /// 统一记录 = [4B type][...]:
 ///   2 UDP demux:[28B dst][28B src][payload] → 绑定 socket 记录端口
 ///   3 流数据:   [u32 slot][payload]        → socket 记录端口(裸字节)
 ///   6 入连接:   [u32 listener][u32 conn][28B local][28B remote]
 ///   8 已连接:   [u32 slot][28B local][28B remote]
-pub fn net_res_tick(pop: fn(&mut [u8]) -> Option<usize>) {
-    let mut buf = [0u8; 4096];
-    loop {
-        let Some(n) = pop(&mut buf) else { return };
-        if n < 4 {
-            continue;
+pub fn net_res_record(buf: &[u8]) {
+    let n = buf.len();
+    if n < 4 {
+        return;
+    }
+    let ty = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    match ty {
+        2 => self::udp_demux(&buf[4..n]),
+        3 => {
+            if n >= 8 {
+                tcp_deliver(
+                    u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                    &buf[8..n],
+                );
+            }
         }
-        let ty = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        match ty {
-            2 => self::udp_demux(&buf[4..n]),
-            3 => {
-                if n >= 8 {
-                    tcp_deliver(
-                        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-                        &buf[8..n],
-                    );
+        6 => {
+            if n >= 4 + 4 + 4 + 56 {
+                let listener = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                let conn = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+                if let (Some(local), Some(remote)) = (
+                    addr_from_internal(&buf[12..40]),
+                    addr_from_internal(&buf[40..68]),
+                ) {
+                    tcp_incoming(listener, conn, local, remote);
                 }
             }
-            6 => {
-                if n >= 4 + 4 + 4 + 56 {
-                    let listener = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                    let conn = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-                    if let (Some(local), Some(remote)) = (
-                        addr_from_internal(&buf[12..40]),
-                        addr_from_internal(&buf[40..68]),
-                    ) {
-                        tcp_incoming(listener, conn, local, remote);
-                    }
-                }
-            }
-            8 => {
-                if n >= 4 + 4 + 56 {
-                    let slot = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                    if let (Some(local), Some(remote)) = (
-                        addr_from_internal(&buf[8..36]),
-                        addr_from_internal(&buf[36..64]),
-                    ) {
-                        tcp_connected(slot, local, remote);
-                    }
-                }
-            }
-            _ => {}
         }
+        8 => {
+            if n >= 4 + 4 + 56 {
+                let slot = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                if let (Some(local), Some(remote)) = (
+                    addr_from_internal(&buf[8..36]),
+                    addr_from_internal(&buf[36..64]),
+                ) {
+                    tcp_connected(slot, local, remote);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

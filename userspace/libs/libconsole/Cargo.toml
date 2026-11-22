@@ -10,3 +10,4 @@ crate-type = ["rlib"]
 
 [dependencies]
 libsystem-sys = { path = "../libsystem/sys" }
+ioq = { path = "../../../shared/ioq" }

@@ -62,9 +62,9 @@ fn sys_pty_query(buf: &mut [u8]) -> i32 {
     unsafe { libsystem::api::pty_query(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
 }
 
-// ===== kbdout 消费（与旧 login 布局一致：head@0 tail@4 cap@8 data@16） =====
+// ===== kbdout 消费（V1：布局/读写唯一实现在 ioq::byte_ring） =====
 
-static mut KBD_PTR: *mut u8 = core::ptr::null_mut();
+static mut KBD_RING: Option<ioq::byte_ring::ByteRing> = None;
 
 // ===== console 服务链接（外部 console;缺失时回退本进程 UCR） =====
 //
@@ -215,9 +215,10 @@ fn paste_clipboard(mfd: i32) {
 
 fn kbdout_init() -> bool {
     unsafe {
-        if !KBD_PTR.is_null() {
+        if KBD_RING.is_some() {
             return true;
-        }        let shm = devmgr_lookup(b"kbdout\0");
+        }
+        let shm = devmgr_lookup(b"kbdout\0");
         if shm <= 0 {
             kbd_log_once(1);
             return false;
@@ -227,13 +228,11 @@ fn kbdout_init() -> bool {
             kbd_log_once(2);
             return false;
         }
-        // 脏环防护：magic 检查（P1 最小：cap 必须为 2 的幂且在合理范围）
-        let cap = core::ptr::read_volatile((va as *const u32).add(2)) as u32;
-        if cap < 16 || cap > (1 << 20) || !cap.is_power_of_two() {
+        let Some(ring) = ioq::byte_ring::ByteRing::attach(va as *mut u8) else {
             kbd_log_once(3);
             return false;
-        }
-        KBD_PTR = va as *mut u8;
+        };
+        KBD_RING = Some(ring);
         true
     }
 }
@@ -265,21 +264,7 @@ fn kbd_char() -> Option<u8> {
     if !kbdout_init() {
         return None;
     }
-    unsafe {
-        let ptr = KBD_PTR;
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
-        if head == tail {
-            return None;
-        }
-        let cap = core::ptr::read_volatile((ptr as *const u32).add(2)) as u32;
-        if head >= cap || tail >= cap {
-            return None;
-        }
-        let b = core::ptr::read_volatile(ptr.add(16 + (head & (cap - 1)) as usize));
-        core::ptr::write_volatile(ptr as *mut u32, (head + 1) & (cap - 1));
-        Some(b)
-    }
+    unsafe { KBD_RING.as_ref()?.pop() }
 }
 
 fn nsleep(ms: u64) {

@@ -408,10 +408,15 @@ function buildRoot(root, cli) {
         }
     }
     // kmod 清单：内核在挂载后按它选择盘上模块；与 ESP 上的清单同源。
+    // 同时写 detached Ed25519 签名；内核只接受签名匹配的清单。
     const kmodManifest = path.join(root, 'System', 'drivers', 'kernel', 'kmods.manifest');
     fs.mkdirSync(path.dirname(kmodManifest), { recursive: true });
-    fs.writeFileSync(kmodManifest, KMOD_MANIFEST.text(ROOT, CONFIG));
+    const kmodText = KMOD_MANIFEST.text(ROOT, CONFIG);
+    fs.writeFileSync(kmodManifest, kmodText);
     fs.chmodSync(kmodManifest, 0o644);
+    const kmodSig = kmodManifest + '.sig';
+    fs.writeFileSync(kmodSig, KMOD_MANIFEST.sign(kmodText, packageKey().privateKey));
+    fs.chmodSync(kmodSig, 0o644);
     for (const copy of CONFIG.directory_copies || []) {
         const input = path.resolve(ROOT, copy.host_path);
         if (!fs.existsSync(input)) continue;
@@ -436,6 +441,8 @@ const DISKUTILS_NAMES = new Set(
 // /Config/manifests/system.jsonl（每行一个 manifest）。每个 manifest 仍
 // 独立签名、独立 epoch/撤销；索引只是传输容器。
 const SYSTEM_MANIFEST_LINES = [];
+/// 已 stage 的 bundle：{ payloadDir, manifest }。供构建期烘焙 registry.db。
+const SYSTEM_MANIFESTS = [];
 
 /// 写 payload 内的 manifest.json（完整性校验材料），并把同一份 manifest
 /// 追加到索引收集器。
@@ -446,6 +453,7 @@ function stageSystemManifest(payloadDir, manifest) {
         fs.writeFileSync(path.join(payloadDir, 'manifest.json'), text);
     }
     SYSTEM_MANIFEST_LINES.push(JSON.stringify(manifest));
+    SYSTEM_MANIFESTS.push({ payloadDir, manifest });
 }
 
 function flushSystemManifests(root) {
@@ -454,6 +462,62 @@ function flushSystemManifests(root) {
     const body = SYSTEM_MANIFEST_LINES.join('\n') + '\n';
     fs.writeFileSync(path.join(dir, 'system.jsonl'), body);
     console.log(`redoxfs-image: fpm system manifest index -> Config/manifests/system.jsonl (${SYSTEM_MANIFEST_LINES.length} bundle(s))`);
+}
+
+// 构建期烘焙 registry.db：启动不再依赖内核 install_system_index。
+// Entry 编码与 shared/bundle codec 一致（v2）。
+const FPM_FLAG_ENABLED = 1;
+const FPM_FLAG_SYSTEM = 1 << 3;
+
+function flushRegistry(root) {
+    const entries = [];
+    let nextId = 1;
+    for (const { payloadDir, manifest } of SYSTEM_MANIFESTS) {
+        if (!payloadDir || !manifest || manifest.type !== 'app') continue;
+        const rel = path.relative(root, payloadDir).split(path.sep).join('/');
+        const installPath = rel ? `/${rel}` : '/';
+        const checksums = manifest.checksums || {};
+        const files = [];
+        for (const p of (manifest.files || [])) {
+            const hex = String(checksums[p] || '').replace(/^sha256-/, '');
+            if (hex.length !== 64) continue;
+            const full = p.startsWith('/') ? path.join(root, ...p.split('/').filter(Boolean))
+                : path.join(root, ...installPath.split('/').filter(Boolean), p);
+            if (fs.existsSync(full)) {
+                const actual = sha256Hex(fs.readFileSync(full));
+                if (actual !== hex) {
+                    console.warn(`redoxfs-image: WARN bundle ${manifest.id} file ${p} image hash != manifest`);
+                }
+            }
+            files.push([p, Buffer.from(hex, 'hex')]);
+        }
+        const commands = [];
+        for (const [name, cmd] of Object.entries(manifest.commands || {})) {
+            if (!name || name === 'undefined' || !cmd || !cmd.entry) continue;
+            commands.push({ name, entry_path: cmd.entry });
+        }
+        const hashHex = String((manifest.integrity && manifest.integrity.manifest_hash) || '')
+            .replace(/^sha256-/, '');
+        entries.push({
+            id: nextId++,
+            type: 0,
+            name: manifest.name || manifest.id,
+            bundle_id: manifest.id,
+            version: manifest.version || '0.1.0',
+            path: installPath,
+            flags: FPM_FLAG_ENABLED | FPM_FLAG_SYSTEM,
+            source_type: 0,
+            min_kernel_abi: manifest.min_kernel_abi || 1,
+            manifest_hash: Buffer.from(
+                hashHex.length === 64 ? hashHex : '0'.repeat(64), 'hex'),
+            files,
+            commands,
+        });
+    }
+    const cfgDir = path.join(root, 'Config', 'fpm');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'registry.db'), buildFpmrFrame(entries, nextId));
+    console.log(`redoxfs-image: fpm pre-baked registry -> Config/fpm/registry.db (${entries.length} entries)`);
 }
 
 function canonicalize(value) {
@@ -516,8 +580,7 @@ function writeFpmSeed(root) {
         stageSystemManifest(path.join(root, 'Apps', 'system', name), manifest);
         written += 1;
     }
-    // registry 由 init 在启动时从 system.jsonl 幂等安装；这里只放空帧。
-    fs.writeFileSync(path.join(cfgDir, 'registry.db'), buildFpmrFrame([], 1));
+    // registry.db 由 flushRegistry 在全部 bundle stage 完成后烘焙。
     // `service` 是 sysmgr 的多调用别名（argv[0] 派发）。
     const sysmgrHost = path.join(root, 'System', 'bin', 'sysmgr');
     if (fs.existsSync(sysmgrHost)) {
@@ -615,7 +678,7 @@ function writeSystemBundles(root) {
                 name: 'config',
                 installRoot: 'config',
                 entries: [{
-                    path: '/Apps/system/config/config',
+                    path: 'config',
                     hash: sha256Hex(fs.readFileSync(host)),
                     commandName: 'config',
                     commandEntry: '/Apps/system/config/config',
@@ -789,7 +852,16 @@ function encodeFpmrEntry(e) {
         w.raw(hash);
     }
     w.u32(0); // resolved runtime ids count
-    w.u32(0); // commands count
+    w.u32(e.commands ? e.commands.length : 0);
+    for (const c of e.commands || []) {
+        const cmdName = Buffer.alloc(64);
+        cmdName.write(c.name, 0, 64, 'utf8');
+        w.raw(cmdName);
+        w.lenBytes(Buffer.from(c.entry_path, 'utf8'));
+        w.u8(0); // entry_object_id: None
+        w.u8(0); // entry_parent: None
+        w.u8(0); // policy: None（继承 bundle policy）
+    }
     return w.buffer();
 }
 
@@ -940,6 +1012,9 @@ function writeLocalSource(root) {
     const pkgDir = path.join(root, 'Config', 'fpm', 'pkgcache');
     fs.mkdirSync(pkgDir, { recursive: true });
     fs.writeFileSync(path.join(pkgDir, 'hello.fap'), fap);
+    console.log(
+        `redoxfs-image: hello.fap ${fap.length} bytes (bin/hello ${payload.length}, sha256-${sha256Hex(payload)})`,
+    );
 
     // 未签名包：仅用于验证内核 prepare 拒绝未签名安装（不进入正常源索引选择）。
     const unsigned = JSON.parse(JSON.stringify(manifest));
@@ -1102,6 +1177,7 @@ function main() {
     writeFpmTrust(root);
     writeSystemBundles(root);
     flushSystemManifests(root);
+    flushRegistry(root);
     writeLocalSource(root);
     writeTestBundle(root);
     writeSystemCache(root);

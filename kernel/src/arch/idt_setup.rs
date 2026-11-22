@@ -12,7 +12,7 @@
 
 use super::entry::{
     irq0_stub, irq33_quiet_stub, irq10_stub, irq11_stub, irq9_stub, irq4_stub,
-    irq_apic_timer_stub, irq_ipi_stub,
+    irq_apic_timer_stub, irq_ipi_stub, irq_tlb_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
     irq_ahci_msi_stub, irq_xhci_msi_stub, irq_virtio_net_msi_stub,
     exc_bp_stub, exc_db_stub,
@@ -119,6 +119,8 @@ pub fn init() {
         set_handler(69, irq_virtio_net_msi_stub as u64, GATE_INT);
         // 跨核唤醒 IPI：独立于定时器向量（40），见 idt_entry 的 irq_ipi_stub。
         set_handler(0xF0, irq_ipi_stub as u64, GATE_INT);
+        // 跨核 TLB shootdown（0xF1）：与唤醒 IPI 分离，避免被 ISR 挡住。
+        set_handler(0xF1, irq_tlb_stub as u64, GATE_INT);
         // 统一 syscall 入口：仅保留 syscall/sysret 快速路径（LSTAR→syscall_entry），
         // 不再安装 int 0x80 中断门（旁路已移除）。
         load_idt();

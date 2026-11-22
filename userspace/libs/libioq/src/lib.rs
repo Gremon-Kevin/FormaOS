@@ -6,6 +6,9 @@
 //! 声明层(2026-10-21 起不手抄 extern)。
 #![no_std]
 
+// V1：环布局唯一实现在 shared/ioq（内核与用户态共用）。
+pub use ioq::{byte_ring, ring};
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// IoqOpV2(40 字节,与内核 sys_ioq.rs 布局一致)。

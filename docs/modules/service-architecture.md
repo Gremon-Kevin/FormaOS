@@ -24,7 +24,7 @@
 ## 1.1 常驻服务命名与入口（2026-11-18）
 
 - **纯 daemon**：保留既有名称，放在 `/State/services/`
-  （`console`、`tty`、`login`、`netstack`、`usbdrv`）。
+  （`console`、`tty`、`login`、`netstack`、`usbdrv`、`fpmd`）。
   `d` 后缀不是 Unix 硬规则（`login`/`getty`/`cron`/`portmap` 都没有），
   这里用目录 + 不可 PATH 直达来区分，而不是强行改名。
   它们不在 `PATH`，直接运行会被 `libservice::require(name)` 拒绝。

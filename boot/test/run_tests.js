@@ -116,7 +116,12 @@ async function main() {
       // 假三重错误)。
       await resetAllVms();
       delete process.env.FORMA_TEST_DISK;
-      try { fs.rmSync(tempDisk, { force: true }); } catch {}
+      const last = results[results.length - 1];
+      if (!(process.env.FORMA_KEEP_DISK === '1' && last && !last.ok)) {
+        try { fs.rmSync(tempDisk, { force: true }); } catch {}
+      } else {
+        console.log(`  [keep] ${tempDisk}`);
+      }
     }
   }
 

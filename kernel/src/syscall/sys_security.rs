@@ -684,6 +684,8 @@ pub(super) fn sys_privilege_drop(flags: u32) -> i32 {
     p.creds.egid = target_gid;
     p.creds.sgid = target_gid;
     p.creds.system_write = false;
+    p.creds.sync_caps();
+    crate::percpu::refresh_creds_for(p.pid, p.creds);
     if flags & sb::PRIV_DROP_GROUPS != 0 {
         p.creds.groups = [0; security::NGROUPS_MAX];
     }

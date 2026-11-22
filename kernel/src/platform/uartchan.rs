@@ -54,7 +54,7 @@ pub fn init() {
             existing
         }
     };
-    crate::vmm::anon_shm_name_register(shm, b"uartchan");
+    crate::ipc_namespace::shm_register(b"uartchan", shm);
     unsafe {
         UART_SHM = shm;
     }
@@ -81,24 +81,15 @@ pub fn push(b: u8) {
         return;
     }
     let ptr = frame as *const u8;
-    // 恒等映射区直接按物理地址访问（低 1GiB 已映射）??
-    let head = unsafe { core::ptr::read_volatile(header(ptr)) };
-    let tail = unsafe { core::ptr::read_volatile(header(ptr).add(1)) };
-    let next = (tail + 1) & (UART_BUF_SIZE as u32 - 1);
-    if next == head {
+    let Some(ring) = (unsafe { ioq::byte_ring::ByteRing::attach(ptr as *mut u8) }) else {
+        return;
+    };
+    if !ring.push(b) {
         // 满，丢弃。这是输入链路唯一的丢字节点，必须留痕（少见，采样 8 条）。
         static ND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if ND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
             crate::diag::emit(crate::diag::Domain::Input, 1, b as u64, 0, 0);
         }
-        return; // 满，丢弃
-    }
-    unsafe {
-        // buf[tail & (cap-1)] = b
-        let buf = (ptr as *mut u8).add(HEADER);
-        core::ptr::write_volatile(buf.add((tail & (UART_BUF_SIZE as u32 - 1)) as usize), b);
-        core::ptr::write_volatile(header(ptr).add(1) as *mut u32, next);
-        // ??tail 必须在数据之后可见（Release 语义 ?x86 TSO 保证 ?
     }
 }
 
@@ -109,15 +100,8 @@ pub fn pop() -> Option<u8> {
     if frame == 0 {
         return None;
     }
-    let ptr = frame as *const u8;
-    let head = unsafe { core::ptr::read_volatile(header(ptr)) };
-    let tail = unsafe { core::ptr::read_volatile(header(ptr).add(1)) };
-    if head == tail {
-        return None;
-    }
-    let buf = unsafe { (ptr as *const u8).add(HEADER) };
-    let b = unsafe { core::ptr::read_volatile(buf.add((head & (UART_BUF_SIZE as u32 - 1)) as usize)) };
-    unsafe { core::ptr::write_volatile(header(ptr) as *mut u32, (head + 1) & (UART_BUF_SIZE as u32 - 1)); }
+    let ring = unsafe { ioq::byte_ring::ByteRing::attach(frame as *mut u8) }?;
+    let b = ring.pop()?;
     UART_POPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some(b)
 }
@@ -127,8 +111,7 @@ pub fn pending() -> usize {
     if frame == 0 {
         return 0;
     }
-    let ptr = frame as *const u8;
-    let head = unsafe { core::ptr::read_volatile(header(ptr)) };
-    let tail = unsafe { core::ptr::read_volatile(header(ptr).add(1)) };
-    (tail.wrapping_sub(head)) as usize & (UART_BUF_SIZE - 1)
+    unsafe { ioq::byte_ring::ByteRing::attach(frame as *mut u8) }
+        .map(|ring| ring.used())
+        .unwrap_or(0)
 }

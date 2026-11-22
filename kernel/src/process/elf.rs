@@ -1448,11 +1448,9 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
     let stack_base = stack_guard
         .checked_add(USER_STACK_GUARD_PAGES as u64 * PAGE_SIZE as u64)
         .ok_or(ElfError::MapFailed)?;
-    if !vmm::map_user_pages(&pd, stack_base, USER_STACK_PAGES) {
-        crate::dmesg::log(crate::dmesg::LOG_ERR, "[ELF] user stack map failed");
-        vmm::free_user_pd(&pd);
-        return Err(ElfError::MapFailed);
-    }
+    // V12/V10：8 MiB 栈只保留 VMA 地址空间，页在首次访问时按需分配。
+    // 旧实现每次 exec 预映射整段栈，256 MB 测试机 + 多进程会直接吃满；
+    // argv/env 的写入发生在 VMA 插入之后，走 lazy_alloc_user_page。
     let stack_top = stack_base
         .checked_add(USER_STACK_PAGES as u64 * PAGE_SIZE as u64)
         .ok_or(ElfError::MapFailed)?;

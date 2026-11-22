@@ -27,6 +27,8 @@
 # Logs / debug output
 *.log
 *.txt
+# 架构基线清单受版本控制（tools/arch_check.js 读取）
+!/docs/architecture/*.txt
 
 # Archives
 *.zip
@@ -62,6 +64,8 @@ disk.img.bak
 /_linktest/
 boot/image/.formaos-cache-key.pem
 boot/image/.formaos-package-key.pem
+# 由 build.js 从 dev 签名密钥生成的 kmod 信任根（每次构建前刷新）
+kernel/src/core/kmod_pubkey.rs
 # 测试/诊断临时产物
 boot/test/_*.out
 boot/test/_*.log

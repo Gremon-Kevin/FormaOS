@@ -46,7 +46,7 @@ pub(crate) fn set_env(name: &[u8], val: &[u8]) {
 
 /// 位置参数状态($0 / $1.. / $# / $@)。函数调用与脚本执行共用一份,
 /// 进入前 capture、退出后 restore。
-const MAX_ARGS: usize = 16;
+const MAX_ARGS: usize = 128;
 const ARG_LEN: usize = 128;
 const ARG_NAME_MAX: usize = 64;
 

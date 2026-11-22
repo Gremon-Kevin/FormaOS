@@ -25,6 +25,10 @@ fn proc_group(p: &process::Process) -> u32 {
 fn in_group(p: &process::Process, gid: u32) -> bool {
     proc_group(p) == gid
 }
+fn eff_sid(p: &process::Process) -> u32 {
+    if p.sid == 0 { p.pid } else { p.sid }
+}
+
 // -----------------------------------------------------------------------
 // sys_setpgid(pid, pgid)
 //   pid == 0 取调用者自身；pgid == 0 新建以 pid 为组长的进程组。
@@ -32,24 +36,21 @@ fn in_group(p: &process::Process, gid: u32) -> bool {
 pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
     let me = sched::current_pid();
     let target_pid = if pid == 0 { me } else { pid };
-    let (target_exists, target_sid, is_session_leader, my_sid, target_ppid) = {
-    // 可读阶段：收集校验所需属性（避免表上可变/不可变借用冲突）。
-        let procs = process::table_locked();
-        let target = match procs.iter().find(|p| p.pid == target_pid && p.is_alive()) {
-            Some(p) => p,
-            None => return ESRCH,
-        };
-        let sid = if target.sid == 0 { target.pid } else { target.sid };
-        let my_sid = if target_pid != me {
-            procs
-                .iter()
-                .find(|p| p.pid == me)
-                .map(|p| if p.sid == 0 { p.pid } else { p.sid })
-                .unwrap_or(0)
-        } else {
-            sid
-        };
-        (true, sid, target.pid == sid, my_sid, target.ppid)
+    let Some((target_sid, target_ppid)) = process::with_process(target_pid, |p| {
+        if !p.is_alive() {
+            return None;
+        }
+        Some((eff_sid(p), p.ppid))
+    })
+    .flatten()
+    else {
+        return ESRCH;
+    };
+    let is_session_leader = target_pid == target_sid;
+    let my_sid = if target_pid != me {
+        process::with_process(me, |p| eff_sid(p)).unwrap_or(0)
+    } else {
+        target_sid
     };
     if is_session_leader {
     // 会话首进程保留组长身份（POSIX：会话首进程不可成为新组成员）。
@@ -68,74 +69,74 @@ pub(super) fn sys_setpgid(pid: u32, pgid: u32) -> i32 {
     let new_group = if pgid == 0 { target_pid } else { pgid };
     if new_group != target_pid {
     // 新组必须已存在于本会话，或目标自身成组。
-        let exists_in_session = {
-            let procs = process::table_locked();
-            procs
-                .iter()
-                .any(|p| p.is_alive() && in_group(p, new_group) && {
-                    let ps = if p.sid == 0 { p.pid } else { p.sid };
-                    ps == target_sid
-                })
-        };
+        let mut exists_in_session = false;
+        process::for_each_process(|p| {
+            if p.is_alive() && in_group(p, new_group) && eff_sid(p) == target_sid {
+                exists_in_session = true;
+            }
+        });
         if !exists_in_session {
             return EPERM;
         }
     }
-    let mut procs = process::table_locked();
-    if let Some(target) = procs.iter_mut().find(|p| p.pid == target_pid && p.is_alive()) {
+    let _ = process::with_process(target_pid, |target| {
         target.pgid = new_group;
-    } else if !target_exists {
-        return ESRCH;
-    }
+    });
     0
 }
 pub(super) fn sys_getpgrp() -> i32 {
 /// sys_getpgrp() ??璋冪敤鑰呮墍鍦ㄨ繘绋嬬粍 ?
     let me = sched::current_pid();
-    process::table_locked()
-        .iter()
-        .find(|p| p.pid == me)
-        .map(|p| proc_group(p) as i32)
-        .unwrap_or(me as i32)
+    process::with_process(me, |p| proc_group(p) as i32).unwrap_or(me as i32)
 }
 pub(super) fn sys_getpgid(pid: u32) -> i32 {
 /// sys_getpgid(pid) ??pid 鎵€鍦ㄨ繘绋嬬粍锛坧id == 0 ??鑷韩锛夈 ??
     let me = sched::current_pid();
     let target = if pid == 0 { me } else { pid };
-    match process::table_locked()
-        .iter()
-        .find(|p| p.pid == target && p.is_alive())
+    match process::with_process(target, |p| {
+        if p.is_alive() {
+            Some(proc_group(p) as i32)
+        } else {
+            None
+        }
+    })
+    .flatten()
     {
-        Some(p) => proc_group(p) as i32,
+        Some(v) => v,
         None => ESRCH,
     }
 }
 pub(super) fn sys_setsid() -> i32 {
 /// sys_setsid()：成为新会话首进程（sid = pgid = pid，脱离控制终端）。
     let me = sched::current_pid();
-    let mut procs = process::table_locked();
-    let p = match procs.iter_mut().find(|p| p.pid == me) {
-        Some(p) => p,
-        None => return ESRCH,
-    };
-    if proc_group(p) == me {
+    match process::with_process(me, |p| {
+        if proc_group(p) == me {
     // 杩涚▼缁勭粍闀夸笉??setsid锛圥OSIX 绾︽潫锛夈 ??
-        return EPERM;
+            return EPERM;
+        }
+        p.sid = me;
+        p.pgid = me;
+        p.tty = 0;
+        me as i32
+    }) {
+        Some(v) => v,
+        None => ESRCH,
     }
-    p.sid = me;
-    p.pgid = me;
-    p.tty = 0;
-    me as i32
 }
 pub(super) fn sys_getsid(pid: u32) -> i32 {
 /// sys_getsid(pid)：pid 所在会话（pid == 0 取自身）。
     let me = sched::current_pid();
     let target = if pid == 0 { me } else { pid };
-    match process::table_locked()
-        .iter()
-        .find(|p| p.pid == target && p.is_alive())
+    match process::with_process(target, |p| {
+        if p.is_alive() {
+            Some(eff_sid(p) as i32)
+        } else {
+            None
+        }
+    })
+    .flatten()
     {
-        Some(p) => (if p.sid == 0 { p.pid } else { p.sid }) as i32,
+        Some(v) => v,
         None => ESRCH,
     }
 }
@@ -155,20 +156,13 @@ pub(super) fn sys_tcsetpgrp(fd: u32, pgrp: u32) -> i32 {
         return EINVAL;
     }
     let me = sched::current_pid();
-    let ok = {
-        let procs = process::table_locked();
-        let my_sid = procs
-            .iter()
-            .find(|p| p.pid == me)
-            .map(|p| if p.sid == 0 { p.pid } else { p.sid })
-            .unwrap_or(0);
-        procs
-            .iter()
-            .any(|p| p.is_alive() && in_group(p, pgrp) && {
-                let ps = if p.sid == 0 { p.pid } else { p.sid };
-                ps == my_sid
-            })
-    };
+    let my_sid = process::with_process(me, |p| eff_sid(p)).unwrap_or(0);
+    let mut ok = false;
+    process::for_each_process(|p| {
+        if p.is_alive() && in_group(p, pgrp) && eff_sid(p) == my_sid {
+            ok = true;
+        }
+    });
     if !ok {
         return EPERM;
     }

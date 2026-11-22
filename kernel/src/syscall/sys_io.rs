@@ -111,24 +111,27 @@ pub(super) fn sys_pointer_poll() -> i32 {
 }
 
 pub fn init_stdio(proc_slot: usize) -> Result<(), &'static str> {
-    let mut procs = process::table_locked();
-    if procs[proc_slot].caps.try_reserve(3).is_err() {
-        return Err("out of memory");
-    }
-    procs[proc_slot].caps.resize_with(3, CapEntry::free);
-    procs[proc_slot].caps[0] = CapEntry {
-        object: CapObject::Stdin,
-        rights: process::CAP_READ | process::CAP_DUP,
-    };
-    procs[proc_slot].caps[1] = CapEntry {
-        object: CapObject::Stdout,
-        rights: process::CAP_WRITE | process::CAP_DUP,
-    };
-    procs[proc_slot].caps[2] = CapEntry {
-        object: CapObject::Stderr,
-        rights: process::CAP_WRITE | process::CAP_DUP,
-    };
-    Ok(())
+    let ok = process::with_slot(proc_slot, |p| {
+        if p.caps.try_reserve(3).is_err() {
+            return false;
+        }
+        p.caps.resize_with(3, CapEntry::free);
+        p.caps[0] = CapEntry {
+            object: CapObject::Stdin,
+            rights: process::CAP_READ | process::CAP_DUP,
+        };
+        p.caps[1] = CapEntry {
+            object: CapObject::Stdout,
+            rights: process::CAP_WRITE | process::CAP_DUP,
+        };
+        p.caps[2] = CapEntry {
+            object: CapObject::Stderr,
+            rights: process::CAP_WRITE | process::CAP_DUP,
+        };
+        true
+    })
+    .unwrap_or(false);
+    if ok { Ok(()) } else { Err("out of memory") }
 }
 
 /// fd 条目被复制到另一个 fd/fork 时对引用计数对象 addref。
@@ -184,11 +187,8 @@ pub(super) fn cap_close(obj: &CapObject) {
 }
 
 pub fn clone_fd_table(parent_slot: usize, child_slot: usize) {
-    let parent_caps = process::table_locked()[parent_slot].caps.clone();
-    {
-        let mut procs = process::table_locked();
-        procs[child_slot].caps = parent_caps.clone();
-    }
+    let parent_caps = process::with_slot(parent_slot, |p| p.caps.clone()).unwrap_or_default();
+    let _ = process::with_slot(child_slot, |p| p.caps = parent_caps.clone());
     for e in &parent_caps {
         cap_dup(&e.object);
     }
@@ -196,15 +196,11 @@ pub fn clone_fd_table(parent_slot: usize, child_slot: usize) {
 
 pub fn free_fds(proc_slot: usize) {
     // POSIX 记录锁：进程退出释放其全部锁（与 fd 清理同一清理点）。
-    let pid = process::table_locked()[proc_slot].pid;
+    let pid = process::with_slot(proc_slot, |p| p.pid).unwrap_or(0);
     crate::vfs::release_pid_locks(pid);
     // flock(2)：进程退出释放其全部锁（存量修复，见 flock_release_pid）。
     super::sys_fs::flock_release_pid(pid);
-    let caps = process::table_locked()[proc_slot].caps.clone();
-    {
-        let mut procs = process::table_locked();
-        procs[proc_slot].caps.clear();
-    }
+    let caps = process::with_slot(proc_slot, |p| core::mem::take(&mut p.caps)).unwrap_or_default();
     for e in &caps {
         cap_close(&e.object);
     }

@@ -94,7 +94,7 @@ pub extern "C" fn pow(x: c_double, y: c_double) -> c_double { exp2_impl(y * log2
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn syscall0(nr: c_ulong) -> i64 {
+pub(crate) unsafe fn syscall0(nr: c_ulong) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -106,7 +106,7 @@ unsafe fn syscall0(nr: c_ulong) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn syscall1(nr: c_ulong, a: u64) -> i64 {
+pub(crate) unsafe fn syscall1(nr: c_ulong, a: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -161,7 +161,7 @@ pub(crate) unsafe fn syscall4(nr: c_ulong, a: u64, b: u64, c: u64, d: u64) -> i6
 }
 
 #[inline(always)]
-unsafe fn syscall5(nr: c_ulong, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
+pub(crate) unsafe fn syscall5(nr: c_ulong, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -174,7 +174,7 @@ unsafe fn syscall5(nr: c_ulong, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn syscall6(nr: c_ulong, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+pub(crate) unsafe fn syscall6(nr: c_ulong, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
     let ret: u64;
     core::arch::asm!(
         "syscall",
@@ -2467,7 +2467,7 @@ pub extern "C" fn pthread_cond_destroy(cond: *mut pthread_cond_t) -> c_int {
 // 再 join 属 POSIX UB(与 glibc 相同),这里只保证不越界、不二次释放。
 // ---------------------------------------------------------------------------
 
-const PTHREAD_STACK_SIZE: usize = 256 * 1024; // = std 的 DEFAULT_MIN_STACK_SIZE
+const PTHREAD_STACK_SIZE: usize = 2 * 1024 * 1024; // V10：与 _SC_ARG_MAX/主栈 8 MiB 匹配
 const PTHREAD_STACK_MIN: usize = 16 * 1024;
 const PTHREAD_STACK_MAX: usize = 8 * 1024 * 1024;
 const PTHREAD_FREE: c_int = 0;
@@ -3815,7 +3815,7 @@ pub extern "C" fn accept(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) ->
 // 按 cap 类型分流,此处回落仅为 AF_UNIX 既有行为兜底。
 #[no_mangle]
 pub extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t {
-    let ret = unsafe { syscall4(SYS_SENDTO_NR, fd as u64, buf as u64, len as u64, flags as u64) };
+    let ret = unsafe { syscall6(SYS_SENDTO_NR, fd as u64, buf as u64, len as u64, flags as u64, 0, 0) };
     if ret < 0 {
         if (-ret) as c_int == libc::EBADF { return unsafe { write(fd, buf, len) }; }
         return posix_error_ssize((-ret) as c_int);
@@ -3824,7 +3824,7 @@ pub extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int)
 }
 #[no_mangle]
 pub extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
-    let ret = unsafe { syscall4(SYS_RECVFROM_NR, fd as u64, buf as u64, len as u64, flags as u64) };
+    let ret = unsafe { syscall6(SYS_RECVFROM_NR, fd as u64, buf as u64, len as u64, flags as u64, 0, 0) };
     if ret < 0 {
         if (-ret) as c_int == libc::EBADF { return unsafe { read(fd, buf, len) }; }
         return posix_error_ssize((-ret) as c_int);
@@ -4471,17 +4471,29 @@ pub extern "C" fn unsetenv(name: *const c_char) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn getenv(name: *const c_char) -> *mut c_char {
-    let mut buf = [0u8; 256];
-    let ret = unsafe { syscall3(SYS_getenv, name as u64, buf.as_mut_ptr() as u64, 256) };
-    if ret < 0 { return core::ptr::null_mut(); }
-    let len = ret as usize;
-    let ptr = malloc(len + 1) as *mut c_char;
-    if ptr.is_null() { return core::ptr::null_mut(); }
-    unsafe {
-        core::ptr::copy_nonoverlapping(buf.as_ptr() as *const c_char, ptr, len);
-        *ptr.add(len) = 0 as c_char;
+    // 环境值最大 128 KiB；旧实现固定 256 字节，长值会被静默截断。
+    // 先用 4 KiB，返回长度顶到缓冲上限就倍增重试。
+    let mut cap = 4096usize;
+    loop {
+        let ptr = malloc(cap) as *mut c_char;
+        if ptr.is_null() {
+            return core::ptr::null_mut();
+        }
+        let ret = unsafe { syscall3(SYS_getenv, name as u64, ptr as u64, cap as u64) };
+        if ret < 0 {
+            unsafe { free(ptr as *mut u8) };
+            return core::ptr::null_mut();
+        }
+        let len = ret as usize;
+        if len + 1 < cap {
+            return ptr;
+        }
+        unsafe { free(ptr as *mut u8) };
+        if cap >= 128 * 1024 {
+            return core::ptr::null_mut();
+        }
+        cap *= 2;
     }
-    ptr
 }
 
 #[no_mangle]
@@ -5289,6 +5301,134 @@ pub extern "C" fn swapout() -> i32 {
 // ===== forma IPC 原语封装（320-348）、ptrace(101)、sigrestorer(150)、sched(143-145) =====
 
 /// port_create — 创建 IPC 端口（rt_class 实时类）。
+#[no_mangle]
+pub extern "C" fn udrv_pci_info(vendor: u32, device: u32, index: u32, out: *mut u8) -> i64 {
+    unsafe {
+        syscall4(
+            abi::SYS_UDRV_PCI_INFO as c_ulong,
+            vendor as u64,
+            device as u64,
+            index as u64,
+            out as u64,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_domain_create(bdf: u32) -> i64 {
+    unsafe { syscall1(abi::SYS_UDRV_DOMAIN_CREATE as c_ulong, bdf as u64) }
+}
+
+/// 设备所有权：devmgr 写策略（root），驱动 claim，owner/root release。
+#[no_mangle]
+pub extern "C" fn udrv_device_grant(bdf: u32, driver: *const c_char) -> i64 {
+    unsafe { syscall2(abi::SYS_UDRV_DEVICE_GRANT as c_ulong, bdf as u64, driver as u64) }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_device_claim(bdf: u32) -> i64 {
+    unsafe { syscall1(abi::SYS_UDRV_DEVICE_CLAIM as c_ulong, bdf as u64) }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_device_release(bdf: u32) -> i64 {
+    unsafe { syscall1(abi::SYS_UDRV_DEVICE_RELEASE as c_ulong, bdf as u64) }
+}
+
+/// 热插拔授权：按 PCI 基类给该类所有设备写策略（devmgr bind 用）。
+#[no_mangle]
+pub extern "C" fn udrv_device_grant_class(pci_class: u32, driver: *const c_char) -> i64 {
+    unsafe {
+        syscall2(
+            abi::SYS_UDRV_DEVICE_GRANT_CLASS as c_ulong,
+            pci_class as u64,
+            driver as u64,
+        )
+    }
+}
+
+/// DMA 生命周期：free 撤用户映射 + 域映射 + 还帧；sync 在 x86 上为空操作。
+#[no_mangle]
+pub extern "C" fn udrv_dma_free(va: u64, pages: u64) -> i64 {
+    unsafe { syscall2(abi::SYS_UDRV_DMA_FREE as c_ulong, va, pages) }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_dma_sync(va: u64, pages: u64) -> i64 {
+    unsafe { syscall2(abi::SYS_UDRV_DMA_SYNC as c_ulong, va, pages) }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_mmio_map(bdf: u32, bar: u32, len: u64) -> i64 {
+    unsafe {
+        syscall3(
+            abi::SYS_UDRV_MMIO_MAP as c_ulong,
+            bdf as u64,
+            bar as u64,
+            len,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_dma_alloc(pages: u64, bdf: u32, va: *mut u64, iova: *mut u64) -> i64 {
+    unsafe {
+        syscall4(
+            abi::SYS_UDRV_DMA_ALLOC as c_ulong,
+            pages,
+            bdf as u64,
+            va as u64,
+            iova as u64,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_irq_subscribe(bdf: u32, port_fd: i64) -> i64 {
+    unsafe {
+        syscall2(
+            abi::SYS_UDRV_IRQ_SUBSCRIBE as c_ulong,
+            bdf as u64,
+            port_fd as u64,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_irq_wait(timeout_ms: u64) -> i64 {
+    unsafe { syscall1(abi::SYS_UDRV_IRQ_WAIT as c_ulong, timeout_ms) }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_pci_cfg_read(bdf: u32, off: u32, width: u32) -> i64 {
+    unsafe {
+        syscall3(
+            abi::SYS_UDRV_PCI_CFG_READ as c_ulong,
+            bdf as u64,
+            off as u64,
+            width as u64,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn udrv_pci_cfg_write(bdf: u32, off: u32, width: u32, value: u32) -> i64 {
+    unsafe {
+        syscall4(
+            abi::SYS_UDRV_PCI_CFG_WRITE as c_ulong,
+            bdf as u64,
+            off as u64,
+            width as u64,
+            value as u64,
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_res_deliver(ptr: *const u8, len: usize) -> i64 {
+    unsafe { syscall2(abi::SYS_NET_RES_DELIVER as c_ulong, ptr as u64, len as u64) }
+}
+
 #[no_mangle]
 pub extern "C" fn port_create(rt_class: u32) -> i64 {
     unsafe { syscall1(SYS_port_create, rt_class as u64) }

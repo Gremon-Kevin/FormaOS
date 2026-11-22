@@ -58,6 +58,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-core"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ed25519-dalek",
+ "sha2",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -375,6 +384,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fpmd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "bundle-core",
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "fpstress"
 version = "0.1.0"
 dependencies = [
@@ -444,6 +463,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ioq"
+version = "0.1.0"
+
+[[package]]
 name = "ioqtest"
 version = "0.1.0"
 dependencies = [
@@ -494,6 +517,7 @@ version = "0.1.0"
 name = "libconsole"
 version = "0.1.0"
 dependencies = [
+ "ioq",
  "libsystem-sys",
 ]
 
@@ -505,6 +529,7 @@ version = "0.1.0"
 name = "libioq"
 version = "0.1.0"
 dependencies = [
+ "ioq",
  "libsystem-sys",
 ]
 
@@ -570,11 +595,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "netdrv"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "libc",
+ "libioq",
+ "libservice",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "netstack"
 version = "0.1.0"
 dependencies = [
  "libc",
  "libconfig",
+ "libioq",
  "libservice",
  "libsystem-sys",
  "smoltcp",
@@ -804,6 +841,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigintrprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -957,6 +1001,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcploop"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "termcsi"
 version = "0.1.0"
 dependencies = [
@@ -1040,6 +1091,7 @@ dependencies = [
 name = "tty"
 version = "0.1.0"
 dependencies = [
+ "ioq",
  "libc",
  "libconsole",
  "libservice",
@@ -1068,10 +1120,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "udrvprobe"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "libc",
+ "libsystem-sys",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "v10probe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "version_check"

@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "log": {
+    "kernel/src/arch/dbgwatch.rs": 6,
+    "kernel/src/arch/idt.rs": 2,
+    "kernel/src/arch/idt_entry.rs": 5,
+    "kernel/src/arch/idt_traps.rs": 67,
+    "kernel/src/core/diag.rs": 3,
+    "kernel/src/core/dmesg.rs": 2,
+    "kernel/src/core/err.rs": 1,
+    "kernel/src/core/flight.rs": 9,
+    "kernel/src/core/klog.rs": 2,
+    "kernel/src/core/kmod.rs": 8,
+    "kernel/src/core/prof.rs": 40,
+    "kernel/src/mm/heap.rs": 8,
+    "kernel/src/mm/pmm.rs": 21,
+    "kernel/src/mm/vmm_audit.rs": 12,
+    "kernel/src/mm/vmm_kernel.rs": 2,
+    "kernel/src/mm/vmm_user.rs": 7,
+    "kernel/src/platform/time.rs": 1,
+    "kernel/src/process/process_table.rs": 1,
+    "kernel/src/sched/sched.rs": 53,
+    "kernel/src/syscall/syscall.rs": 1,
+    "kernel/src/syscall/sys_fs.rs": 8,
+    "kernel/src/syscall/sys_mm.rs": 4,
+    "drivers/kernel/ahci/src/driver.rs": 25,
+    "drivers/kernel/nvme/src/driver.rs": 30,
+    "drivers/kernel/support/src/lib.rs": 8,
+    "drivers/kernel/virtio_blk/src/driver.rs": 1,
+    "drivers/kernel/virtio_gpu/src/driver.rs": 38,
+    "drivers/kernel/xhci/src/driver.rs": 77
+  },
+  "autostart": {
+    "packages/fpm/cli/src/main.rs": 12,
+    "packages/fpm/core/src/lib.rs": 1,
+    "packages/fpm/core/src/lifecycle.rs": 2,
+    "packages/fpm/core/src/registry.rs": 1
+  }
+}

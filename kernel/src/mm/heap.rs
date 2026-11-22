@@ -346,11 +346,29 @@ impl KernHeap {
                         }
                         return ptr::null_mut();
                     }
-                    unsafe { *prev = node.next; }
+                    // **切分**（P1 大对象尺寸类的前提）：旧实现整块发出，
+                    // 块头 size 记录的是整块，4 KiB 请求可能拿到 64 KiB 块，
+                    // 于是"按尺寸类缓存"永远对不上（dealloc 只认精确大小）。
+                    // 剩余部分 ≥ 8 字节载荷即可独立成链（FreeNode 占
+                    // header 8 + 载荷 8）。
+                    let next = node.next;
+                    let rest_size = node.size - need - HEADER;
+                    let rest = if node.size >= need + HEADER + ALIGN {
+                        Some((cur as usize + HEADER + need) as *mut FreeNode)
+                    } else {
+                        None
+                    };
+                    unsafe { *prev = match rest { Some(r) => r, None => next }; }
+                    if let Some(r) = rest {
+                        unsafe {
+                            (*r).size = rest_size;
+                            (*r).next = next;
+                        }
+                    }
                     let ptr = (cur as usize + HEADER) as *mut u8;
                     unsafe {
                         let h = cur as *mut u32;
-                        *h = node.size as u32;
+                        *h = if rest.is_some() { need as u32 } else { node.size as u32 };
                         *h.add(1) = 1;
                     }
                     return ptr;
@@ -564,10 +582,25 @@ impl KernHeap {
 // 内存破坏。**默认关闭**：先保证正确性，等专门的压力验证（多核并发
 // alloc/free + 内存校验）通过后再打开。
 const SLAB_ENABLED: bool = true;
-const SLAB_MAX: usize = 256;
-const SLAB_CLASSES: usize = 6; // 8,16,32,64,128,256
+const SLAB_MAX: usize = 8192;
+const SLAB_CLASSES: usize = 11; // 8,16,32,64,128,256,512,1024,2048,4096,8192
+/// 小对象（≤256 B）一次批量进货 16 块、每核最多留 64 块。
 const SLAB_BATCH: usize = 16;
 const SLAB_MAG_CAP: usize = 64;
+/// 大对象（512 B..8 KiB）每核只留很少几块：尺寸类缓存不能把物理内存
+/// 长期扣在各核手里（4 块 × 5 类 ≈ 63 KiB/核）。
+const LARGE_BATCH: usize = 2;
+const LARGE_MAG_CAP: usize = 4;
+
+#[inline]
+fn slab_batch(blk: usize) -> usize {
+    if blk <= 256 { SLAB_BATCH } else { LARGE_BATCH }
+}
+
+#[inline]
+fn slab_cap(blk: usize) -> usize {
+    if blk <= 256 { SLAB_MAG_CAP } else { LARGE_MAG_CAP }
+}
 
 /// 杂志命中率统计（§11.3.2）。全部是 Relaxed 的 per-CPU 计数，热路径上
 /// 只是本核缓存行上的一次加，不跨核抢同一行。
@@ -652,8 +685,8 @@ impl SlabMag {
         Some(p)
     }
     #[inline]
-    unsafe fn push(&mut self, p: *mut u8) -> bool {
-        if self.len >= SLAB_MAG_CAP {
+    unsafe fn push(&mut self, p: *mut u8, cap: usize) -> bool {
+        if self.len >= cap {
             return false;
         }
         *(p as *mut *mut u8) = self.head;
@@ -773,12 +806,13 @@ unsafe impl GlobalAlloc for LockedHeap {
                     }
                     SLAB_MISSES[cpu][class].fetch_add(1, Ordering::Relaxed);
                     // 批量进货：一次拿 BATCH 个，只付一次全局锁。
+                    let batch = slab_batch(blk);
                     let l = Layout::from_size_align_unchecked(blk, ALIGN);
                     let mut first: *mut u8 = core::ptr::null_mut();
                     let mut got = 0usize;
                     {
                         let mut heap = self.0.lock();
-                        for _ in 0..SLAB_BATCH {
+                        for _ in 0..batch {
                             let p = heap.alloc(l);
                             if p.is_null() {
                                 break;
@@ -786,7 +820,7 @@ unsafe impl GlobalAlloc for LockedHeap {
                             if got == 0 {
                                 first = p;
                             } else {
-                                mag.push(p);
+                                mag.push(p, slab_cap(blk));
                             }
                             got += 1;
                         }
@@ -813,13 +847,12 @@ unsafe impl GlobalAlloc for LockedHeap {
                         if cpu < crate::gdt::MAX_CPUS {
                             let _irq = IrqOff::new();
                             let mags = &mut *SLABS[cpu].mags.get();
-                            // 杂志满：把本批退回全局堆（批量，最多 BATCH 个），
-                            // 保证不无限占住物理内存。
-                            if mags[class].push(ptr) {
+                            // 杂志满：小对象按批退货（最多 BATCH 个）；大对象
+                            // 只把当前这一块还回全局堆，避免一次锁里搬 2 块
+                            // 以上的大块、也避免把内存长期扣在本核。
+                            if mags[class].push(ptr, slab_cap(blk)) {
                                 SLAB_RETURNS[cpu][class].fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                // 杂志满：把本批退回全局堆（批量，最多 BATCH 个），
-                                // 保证不无限占住物理内存。
+                            } else if slab_cap(blk) == SLAB_MAG_CAP {
                                 let mut heap = self.0.lock();
                                 heap.dealloc(ptr);
                                 let mut back = 0u64;
@@ -833,6 +866,8 @@ unsafe impl GlobalAlloc for LockedHeap {
                                     }
                                 }
                                 SLAB_RETURNS[cpu][class].fetch_add(back, Ordering::Relaxed);
+                            } else {
+                                self.0.lock().dealloc(ptr);
                             }
                             return;
                         }
@@ -885,8 +920,17 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
             }
             ptrs[pick] = core::ptr::null_mut();
         }
-        let size = 8 + ((state >> 17) as usize % 249); // 8..=256
-        let align = [8usize, 8, 8, 16, 32, 64][((state >> 11) as usize) % 6];
+        // 一半轮次覆盖小对象（含超额对齐，走全局堆作对照），一半覆盖
+        // 大对象尺寸类（512 B..8 KiB，验证新的 per-CPU 大对象杂志）。
+        let (size, align) = if ((state >> 7) & 1) == 0 {
+            (
+                8 + ((state >> 17) as usize % 249),
+                [8usize, 8, 8, 16, 32, 64][((state >> 11) as usize) % 6],
+            )
+        } else {
+            const LARGE: [usize; 8] = [300, 512, 700, 1024, 2048, 4096, 5000, 8192];
+            (LARGE[((state >> 17) as usize) % LARGE.len()], 8)
+        };
         let layout = match Layout::from_size_align(size, align) {
             Ok(l) => l,
             Err(_) => continue,
@@ -927,6 +971,31 @@ pub fn slab_stress(rounds: usize, cpu: u32) {
     // 统计明细不再打串口；命中/未命中可经 slab_stats() 按需取。
     if bad != 0 {
         panic!("heap stress: {} corrupted bytes on cpu {}", bad, cpu);
+    }
+    // 大对象杂志自检（每核一条，只入环）：压力测试显式分配了 512 B..8 KiB
+    // 且 align=8，若一次都没命中，说明尺寸类/切分/退还有一处断了——直接
+    // 开机失败，别等到运行期悄悄退回全局锁。
+    if cpu == 0 {
+        let st = slab_stats();
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for c in 6..SLAB_CLASSES {
+            hits += st[c].0;
+            misses += st[c].1;
+        }
+        crate::diag::record(
+            crate::diag::Domain::Mm,
+            11,
+            hits,
+            misses,
+            SLAB_CLASSES as u64,
+        );
+        if hits == 0 {
+            panic!(
+                "heap stress: large-object magazine never hit (misses={})",
+                misses
+            );
+        }
     }
 }
 

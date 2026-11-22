@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 // User page directories retain low identity mappings for kernel entry code.
 pub const USER_BASE: u64 = 0x0000_0001_0000_0000;
 pub const USER_STACK: u64 = 0x0000_7FFF_FFFF_0000;
-pub const USER_STACK_PAGES: usize = 64;
+pub const USER_STACK_PAGES: usize = 2048; // 8 MiB 用户栈（地址空间保留；按需映射）
 pub const USER_STACK_GUARD_PAGES: usize = 1;
 pub const USER_MAX: u64 = USER_STACK;
 pub const USER_MMAP_MAX: u64 = USER_MAX;
@@ -118,7 +118,25 @@ pub struct Vma {
     /// 分配时经 anon 共享帧登记表解析到同一物理帧（跨 fork 共享，语义
     /// 等价 POSIX shmem）。文件映射与私有映射为 0。
     pub shm: u64,
+    /// 文件映射后端（V7）：`node == 0` 表示匿名映射。
+    pub file: FileBacking,
 }
+
+/// 文件映射的按页回填凭据。`node` 是后端 node id，`off` 是映射起点在
+/// 文件内的字节偏移；缺页时按 `off + (virt-base)` 读取。
+#[derive(Clone, Copy, Debug)]
+pub struct FileBacking {
+    pub backend: crate::fs_driver::FsBackend,
+    pub node: u64,
+    pub off: u64,
+}
+
+/// 匿名 VMA 的 file 字段（node==0）。
+pub const NO_FILE: FileBacking = FileBacking {
+    backend: crate::fs_driver::FsBackend::Redox,
+    node: 0,
+    off: 0,
+};
 
 impl Vma {
     pub fn contains(&self, addr: u64) -> bool {
@@ -144,13 +162,16 @@ pub fn vma_insert(vmas: &mut Vec<Vma>, vma: Vma) {
         .unwrap_or(vmas.len());
     let mut merged = vma;
     let mut idx = pos;
-    // 向后合并（与同 kind+prot+shared+shm 的相邻区间）。
-    while idx < vmas.len()
+    // 向后合并（与同 kind+prot+shared+shm 的相邻区间）。文件映射不合并：
+    // 每段有自己的 file.off，合并会破坏缺页的偏移计算。
+    while merged.file.node == 0
+        && idx < vmas.len()
         && vmas[idx].base == merged.end
         && vmas[idx].kind == merged.kind
         && vmas[idx].prot == merged.prot
         && vmas[idx].shared == merged.shared
         && vmas[idx].shm == merged.shm
+        && vmas[idx].file.node == 0
     {
         merged.end = vmas[idx].end;
         idx += 1;
@@ -159,7 +180,9 @@ pub fn vma_insert(vmas: &mut Vec<Vma>, vma: Vma) {
     if pos > 0 {
     // 向前合并（新区间与上一个区间相邻且同质）。
         let prev = &mut vmas[pos - 1];
-        if prev.kind == merged.kind
+        if merged.file.node == 0
+            && prev.file.node == 0
+            && prev.kind == merged.kind
             && prev.prot == merged.prot
             && prev.shared == merged.shared
             && prev.shm == merged.shm
@@ -194,10 +217,16 @@ pub fn vma_remove_range(vmas: &mut Vec<Vma>, base: u64, end: u64) {
             continue;
         }
         if v.base < base {
-            kept.push(Vma { base: v.base, end: base, prot: v.prot, kind: v.kind, shared: v.shared, shm: v.shm });
+            kept.push(Vma { base: v.base, end: base, prot: v.prot, kind: v.kind, shared: v.shared, shm: v.shm, file: v.file });
         }
         if v.end > end {
-            kept.push(Vma { base: end, end: v.end, prot: v.prot, kind: v.kind, shared: v.shared, shm: v.shm });
+            // 文件映射尾部：file.off 必须跟着裁剪掉的前缀前移。
+            let file = if v.file.node != 0 {
+                FileBacking { backend: v.file.backend, node: v.file.node, off: v.file.off + (end - v.base) }
+            } else {
+                v.file
+            };
+            kept.push(Vma { base: end, end: v.end, prot: v.prot, kind: v.kind, shared: v.shared, shm: v.shm, file });
         }
     }
     *vmas = kept;
@@ -228,9 +257,13 @@ pub(super) fn alloc_pcid() -> u16 {
     loop {
         let v = PCID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let v = v & 0x0FFF; // keep within 12-bit range
-        if v != 0 && v != 0xFFF {
-            return v;
+        if v == 0 || v == 0xFFF {
+            // 回绕：PCID 将被复用。发布全局 TLB epoch，所有核在下次
+            // switch_pd/trap 出口先整表冲刷，避免命中旧进程同 PCID 的项。
+            crate::tlb::bump();
+            continue;
         }
+        return v;
     }
 }
 
@@ -369,9 +402,13 @@ pub fn enable_nxe() {
     crate::dmesg::log(crate::dmesg::LOG_INFO, "nx: EFER.NXE enabled");
 }
 
-/// SMAP 能力检测与决策（P-4）。
+/// SMAP 能力检测与启用（P-4 / V9）。
+///
+/// 所有用户内存访问都经 `copy_from_user/copy_to_user` 的 `phys_win` 别名
+/// （内核超级页映射），不直接解引用用户虚拟地址；因此可以开启 CR4.SMAP
+/// 阻止任何遗漏的 supervisor 访问用户页。AP 在 `ap_main` 里各自启用
+/// （CR4 是 per-CPU）。
 pub fn detect_smap() {
-/// 不直接启用：内核仍存在直接解引用用户指针（未全量审计），贸然开启会在内核态访问用户内存时 #PF。设计走 stac/clac 封装路径后再打开 CR4.SMAP。
     if !cpu_has_smap() {
         crate::err::degrade(
             crate::err::Code::SecSmapUnavail,
@@ -379,10 +416,23 @@ pub fn detect_smap() {
         );
         return;
     }
-    crate::dmesg::log(
-        crate::dmesg::LOG_INFO,
-        "smap: CPU supports SMAP; deferred until copy paths are audited",
-    );
+    enable_smap_this_cpu();
+    crate::dmesg::log(crate::dmesg::LOG_INFO, "smap: CR4.SMAP enabled");
+}
+
+/// 在**当前 CPU** 上置 CR4.SMAP（bit 21）。幂等；无 SMAP 的 CPU 直接返回。
+pub fn enable_smap_this_cpu() {
+    if !cpu_has_smap() {
+        return;
+    }
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
+        if cr4 & (1 << 21) == 0 {
+            cr4 |= 1 << 21;
+            core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, nomem, preserves_flags));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -683,55 +733,11 @@ pub fn anon_shm_alloc_id() -> u64 {
     ANON_SHM_NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
-// ---- devmgr 命名查询 API（按名字查 id / attach）----
-const ANON_SHM_NAME_CAP: usize = 32;
-// 内核驱动（如 kbdchan）在 boot 时创建共享对象并注册名字，用户态驱动服务
-#[derive(Clone, Copy)]
-struct AnonShmName {
-    shm: u64,
-    name: [u8; 24],
-    in_use: bool,
-}
-const EMPTY_ANON_SHM_NAME: AnonShmName = AnonShmName { shm: 0, name: [0; 24], in_use: false };
-static ANON_SHM_NAMES: SpinLock<[AnonShmName; ANON_SHM_NAME_CAP]> =
-    SpinLock::new([EMPTY_ANON_SHM_NAME; ANON_SHM_NAME_CAP]);
-
-pub fn anon_shm_name_register(shm: u64, name: &[u8]) -> bool {
-/// 为共享对象注册名字（内核驱动初始化时调用）。重名覆盖。
-    if shm == 0 || name.is_empty() {
-        return false;
-    }
-    let mut t = ANON_SHM_NAMES.lock();
-    let n = name.len().min(23);
-    if let Some(slot) = t.iter_mut().find(|e| e.in_use && &e.name[..n] == &name[..n]) {
-        slot.shm = shm;
-        return true;
-    }
-    if let Some(slot) = t.iter_mut().find(|e| !e.in_use) {
-        slot.name[..n].copy_from_slice(&name[..n]);
-        slot.shm = shm;
-        slot.in_use = true;
-        let used = t.iter().filter(|e| e.in_use).count();
-        if used >= ANON_SHM_NAME_CAP - 8 {
-            crate::dmesg::log(crate::dmesg::LOG_WARN, "[SHM] name table near full");
-        }
-        return true;
-    }
-    crate::dmesg::log(crate::dmesg::LOG_ERR, "[SHM] name table FULL");
-    false
-}
-
-pub fn anon_shm_lookup(name: &[u8]) -> Option<u64> {
-/// 鎸夊悕瀛楁煡鎵惧叡浜 ??id锛涙湭娉ㄥ唽杩斿 ?None??
-    let t = ANON_SHM_NAMES.lock();
-    let n = name.len().min(23);
-    t.iter()
-        .find(|e| e.in_use && &e.name[..n] == &name[..n])
-        .map(|e| e.shm)
-}
+// ---- 命名查询已迁到 ipc_namespace（V2 单一命名树）----
+// vmm 只负责帧与映射；共享对象的名字由 ipc_namespace::shm_register/shm_lookup
+// 统一维护，不再有第二张全局表。
 
 pub fn anon_shm_pages(shm: u64) -> u64 {
-/// 为共享对象注册名字（内核驱动初始化时调用）。重名覆盖。
     let cache = ANON_SHM_CACHE.lock();
     cache
         .iter()

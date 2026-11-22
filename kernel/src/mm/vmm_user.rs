@@ -278,8 +278,15 @@ pub fn lazy_alloc_user_page(
     if want_write && !vma.writable() {
         return false;
     }
-    // MAP_SHARED 匿名页：先查 anon shm 缓存，命中则共享同一物理帧（fork 后跨进程共享）。
-    let frame = if vma.shared && vma.shm != 0 {
+    // 文件映射（V7）：按 (node, file page) 回填。MAP_SHARED 走全局共享帧
+    // 缓存（写入在 munmap/最后引用释放时回写），MAP_PRIVATE 每进程私有帧。
+    // 页缓存命中/填充由后端 read_at_node_id 负责（与 vfs::read 同一缓存）。
+    let frame = if vma.file.node != 0 {
+        match file_frame_for(vma, virt) {
+            Some(f) => f,
+            None => return false,
+        }
+    } else if vma.shared && vma.shm != 0 {
     // 未命中：分配新帧，清零，插入 anon shm 缓存（按 shm id 索引）。
         let page_idx = (virt - vma.base) / PAGE_SIZE as u64;
         match super::anon_shm_frame_lookup(vma.shm, page_idx) {
@@ -380,15 +387,82 @@ flags |= PTE_SHM;
     true
 }
 
+/// 为一个文件映射页准备物理帧（V7 缺页回填）。
+///
+/// 返回时该帧已带**映射引用**（调用方按 `lazy_alloc_user_page` 的约定在
+/// 失败路径 `dec_refcount`）。MAP_SHARED 另由共享帧缓存持一个引用。
+fn file_frame_for(vma: &Vma, virt: u64) -> Option<u64> {
+    // 缺页地址是精确地址（cr2），页回填必须按页对齐取文件页。
+    let virt = virt & !(PAGE_SIZE as u64 - 1);
+    let file_off = vma.file.off + (virt - vma.base);
+    let page = file_off / PAGE_SIZE as u64;
+    if vma.shared {
+        let frame = match super::shared_file_frame_lookup(vma.file.node, page) {
+            Some(f) => f,
+            None => {
+                let fresh = alloc_kind(FrameKind::Zeroed)?;
+                let ok = {
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(phys_win(fresh) as *mut u8, PAGE_SIZE)
+                    };
+                    vma.file
+                        .backend
+                        .read_at_node_id(vma.file.node, file_off, dst)
+                        .is_ok()
+                };
+                if !ok {
+                    free_frame(fresh);
+                    return None;
+                }
+                // insert 成功时缓存持有引用；失败（缓存满）丢弃本帧。
+                if !super::shared_file_frame_insert(
+                    vma.file.node,
+                    page,
+                    fresh,
+                    vma.file.backend,
+                ) {
+                    free_frame(fresh);
+                    return None;
+                }
+                fresh
+            }
+        };
+        // 映射引用（缓存引用之外）。
+        crate::pmm::inc_refcount(frame);
+        Some(frame)
+    } else {
+        let fresh = alloc_kind(FrameKind::Zeroed)?;
+        let ok = {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(phys_win(fresh) as *mut u8, PAGE_SIZE)
+            };
+            vma.file
+                .backend
+                .read_at_node_id(vma.file.node, file_off, dst)
+                .is_ok()
+        };
+        if !ok {
+            free_frame(fresh);
+            return None;
+        }
+        crate::pmm::inc_refcount(fresh);
+        Some(fresh)
+    }
+}
+
 /// Map an existing physical frame into a previously unmapped user page.
 /// The caller owns one reference to `frame`; this mapping takes an additional
 /// reference which is released by `unmap_user_pages` or address-space teardown.
 pub fn map_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool) -> bool {
+    // 物理帧号必须落在 CPU 的物理地址位宽内（x86_64 上限 52 位）：高位为 1
+    // 的"帧"写进 PTE 会变成保留位，访问时触发不可解析的 #PF。
+    const MAX_PHYS: u64 = 0x0010_0000_0000_0000;
     if !pd.is_valid()
         || virt % PAGE_SIZE as u64 != 0
         || virt < USER_BASE
         || virt >= USER_MAX
         || frame & (PAGE_SIZE as u64 - 1) != 0
+        || frame >= MAX_PHYS
     {
         return false;
     }
@@ -430,11 +504,13 @@ pub fn map_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool)
 /// 映射设备 MMIO 帧到用户空间:同 map_user_frame,但置 PCD(uncached)。
 /// 帧不经 PMM 引用计数(设备内存不参与回收);PTE_SHM 防共享页被 COW 复制。
 pub fn map_user_frame_uc(pd: &UserPageDir, virt: u64, frame: u64) -> bool {
+    const MAX_PHYS: u64 = 0x0010_0000_0000_0000;
     if !pd.is_valid()
         || virt % PAGE_SIZE as u64 != 0
         || virt < USER_BASE
         || virt >= USER_MAX
         || frame & (PAGE_SIZE as u64 - 1) != 0
+        || frame >= MAX_PHYS
     {
         return false;
     }
@@ -632,6 +708,7 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
     }
     let max_pages = ((USER_MAX - virt_base) / PAGE_SIZE as u64) as usize;
     let num_pages = num_pages.min(max_pages);
+    let mut changed = false;
     unsafe {
         under_kern_pd(|| {
             for page in 0..num_pages {
@@ -655,10 +732,13 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
                     // Huge mappings are only removed as whole 2-MiB ranges.
                     if virt & (2 * 1024 * 1024 - 1) != 0 { continue; }
                     * (phys_win(e3 & ADDR_MASK) as *mut u64).add(idx(virt, 2)) = 0;
+                    changed = true;
                     let frame = e2 & ADDR_MASK;
                     for part in 0..512 {
                         let phys = frame + part * PAGE_SIZE as u64;
-                        if crate::pmm::dec_refcount(phys) == 0 { free_frame(phys); }
+                        if crate::pmm::dec_refcount(phys) == 0 {
+                            crate::tlb::retire_frame(phys);
+                        }
                     }
                     continue;
                 }
@@ -668,12 +748,17 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
                     continue;
                 }
                 *pte_ref = 0;
+                changed = true;
                 let frame = pte & ADDR_MASK;
                 if crate::pmm::dec_refcount(frame) == 0 {
-                    free_frame(frame);
+                    crate::tlb::retire_frame(frame);
                 }
             }
         });
+        if changed {
+            // 逐页 invlpg 已做；其它核在下次 trap 出口冲刷。帧保留 2 s。
+            crate::tlb::bump_lazy();
+        }
         for page in 0..num_pages {
             let virt = virt_base + page as u64 * PAGE_SIZE as u64;
             core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
@@ -792,6 +877,9 @@ pub fn protect_user_pages(
         })
     }
     .then(|| {
+        // 权限变了：发布 TLB epoch，其它核在下次 trap/switch 时整表冲刷；
+        // 本核由 bump 立即冲刷。
+        crate::tlb::bump();
         for page in 0..num_pages {
             let virt = virt_base + page as u64 * PAGE_SIZE as u64;
             unsafe {
@@ -848,7 +936,9 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
                 }
                 for page in 0..512 {
                     let frame = base + page * PAGE_SIZE as u64;
-                    if crate::pmm::dec_refcount(frame) == 0 { free_frame(frame); }
+                    if crate::pmm::dec_refcount(frame) == 0 {
+                        crate::tlb::retire_frame(frame);
+                    }
                 }
             }
             continue;
@@ -856,7 +946,8 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
         let child = entry & ADDR_MASK;
         if level == 1 {
             if crate::pmm::dec_refcount(child) == 0 {
-                free_frame(child);
+                // 用户页帧延迟到所有核 TLB 冲刷后再还 PMM。
+                crate::tlb::retire_frame(child);
             }
         } else {
             // panic 放大器防线:PRESENT 中间表项指向未对齐/非管理帧 =
@@ -881,6 +972,9 @@ pub fn free_user_pd(pd: &UserPageDir) {
     if !pd.is_valid() {
         return;
     }
+    // 该地址空间可能刚在别的核上跑过：发布失效事件；叶子帧由
+    // free_subtree 挂延迟回收，所有核冲刷后由 pick_next 统一归还。
+    crate::tlb::bump();
     unsafe {
         under_kern_pd(|| free_subtree(pd.phys, 4));
     }

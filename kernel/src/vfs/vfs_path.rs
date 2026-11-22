@@ -21,11 +21,8 @@ static CWD: SpinLock<CwdData> = SpinLock::new({
 pub fn getcwd() -> crate::process::ProcCwd {
     let pid = crate::sched::current_pid();
     if pid != 0 {
-        let mut procs = crate::process::table_locked();
-        for p in procs.iter() {
-            if p.pid == pid {
-                return p.cwd;
-            }
+        if let Some(cwd) = crate::process::with_process(pid, |p| p.cwd) {
+            return cwd;
         }
     }
     let cwd = *CWD.lock();
@@ -52,13 +49,12 @@ pub fn chdir(path: &str) -> Result<(), Errno> {
 
     let pid = crate::sched::current_pid();
     if pid != 0 {
-        let mut procs = crate::process::table_locked();
-        for p in procs.iter_mut() {
-            if p.pid == pid {
-                p.cwd.set(&abs_buf[..len]);
-                p.cwd.set_inode(cwd_ino);
-                return Ok(());
-            }
+        let set = crate::process::with_process(pid, |p| {
+            p.cwd.set(&abs_buf[..len]);
+            p.cwd.set_inode(cwd_ino);
+        });
+        if set.is_some() {
+            return Ok(());
         }
     }
     let mut cwd = CWD.lock();

@@ -1,0 +1,88 @@
+# 内核顶层模块白名单（kernel/src/main.rs 的 mod 列表）
+#
+# 规则：main.rs 里的每个 mod 必须在此出现；此文件的每一行也必须出现在 main.rs。
+# 新增模块 = 先改这里，并在 commit message 说明归属（owner）与为什么不能放到用户态。
+# 只减不增：迁出内核的模块从本文件删除，不得保留"以后再说"。
+#
+# 分组对应 docs/architecture/MODULE-TREE.md 的目标树。
+
+# --- L0 微内核骨架：不可卸载 ---
+acpi
+apic
+iommu
+boot_info
+entropy
+gdt
+ioapic
+idt
+io
+mem
+percpu
+pmm
+smp
+tlb
+vmm
+fpu
+elf
+process
+sched
+syscall
+security
+audit
+sync
+completion
+device_owner
+timer
+irqsave
+heap
+oom
+debug
+dbgwatch
+
+# --- L0 观测与诊断：唯一事件出口 ---
+diag
+dmesg
+err
+flight
+klog
+prof
+
+# --- L1 内核加速器：VFS 对象层 + 页缓存（D1）---
+blkcache
+filesystem
+fs_driver
+inode
+vfs
+volumes
+service_fs
+procfs
+
+# --- L1 平台原语：中断 / 设备访问 ---
+driver
+kmod
+keyboard
+time
+vga
+
+# --- L0 IPC：唯一传输与命名原语 ---
+ipc
+ipc_namespace
+ipc_port
+ipc_fifo
+ipc_shm
+ipc_signal
+ipc_mq
+pty
+timerfd
+# socket：fd 表/阻塞/记录转发；协议栈与 loopback 已下沉 netstack（NETWORK.md N2）
+socket
+
+# --- 迁出中：按 MODULE-TREE.md 阶段 3/5 移出内核 ---
+# FS 实现（保留 vfs 加速器，实现改用户态 fs 服务）
+redoxfs_disk
+redoxfs_fs
+fat32_fs
+exfat_fs
+datafs
+# 包管理器（D3/C3 完成：写引擎/验签/事务均在 fpmd；内核只留只读快照与 exec 门）
+bundle

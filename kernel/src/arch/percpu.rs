@@ -14,6 +14,8 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::security::Credentials;
+
 /// per-CPU 块。字段偏移被 idt.rs 的 syscall_entry 汇编硬编码引用，改动需同步。
 ///   offset 0x00: kernel_rsp    —— 该 CPU 当前线程的内核栈顶（syscall 进入时切到此）
 ///   offset 0x08: user_rsp_save —— syscall 进入时暂存用户 RSP
@@ -38,6 +40,12 @@ pub struct PerCpu {
     pub in_idle: AtomicBool,          // 0x38：本核是否正在 idle 睡眠（idle_loop / pick_next idle）
     pub current_slot_pid: AtomicU32, // 0x40：懒缓存的"当前进程槽位"pid（pid 单调递增，匹配即有效）
     pub current_slot: AtomicU32,     // 0x44
+    /// V8：本核当前进程凭据的 seqlock 缓存（避免每次 DAC 检查都取 PROCS）。
+    /// 0x48.. 为新增字段；前面被汇编硬编码的偏移不变。
+    pub creds_seq: AtomicU64,
+    pub creds_pid: AtomicU32,
+    pub _creds_pad: u32,
+    pub creds: UnsafeCell<crate::security::Credentials>,
 }
 
 impl PerCpu {
@@ -56,6 +64,10 @@ impl PerCpu {
             in_idle: AtomicBool::new(false),
             current_slot_pid: AtomicU32::new(0),
             current_slot: AtomicU32::new(0),
+            creds_seq: AtomicU64::new(0),
+            creds_pid: AtomicU32::new(0),
+            _creds_pad: 0,
+            creds: UnsafeCell::new(crate::security::Credentials::root()),
         }
     }
 }
@@ -273,6 +285,61 @@ pub fn set_cached_proc_slot(pid: u32, slot: usize) {
 }
 
 #[inline(always)]
+/// V8：读取本核当前进程凭据缓存。缓存 pid 与 current_pid 不匹配、或正在
+/// 写入（seq 为奇数）时返回 None，调用方回退到进程表（冷路径）。
+pub fn current_creds() -> Option<Credentials> {
+    unsafe {
+        let c = &*current_ptr();
+        let pid = c.current_pid.load(Ordering::Relaxed);
+        if pid == 0 {
+            return None;
+        }
+        loop {
+            let s1 = c.creds_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if c.creds_pid.load(Ordering::Relaxed) != pid {
+                return None;
+            }
+            let creds = core::ptr::read_volatile(c.creds.get());
+            if c.creds_seq.load(Ordering::Acquire) == s1 {
+                return Some(creds);
+            }
+        }
+    }
+}
+
+/// 发布本核当前进程的凭据（上下文切换时调用）。
+pub fn publish_creds(pid: u32, creds: Credentials) {
+    unsafe { write_creds(current_ptr(), pid, creds) }
+}
+
+/// 进程凭据变更后刷新所有正在运行该进程的 CPU 缓存（setuid/exec/登录迁移）。
+/// 不在调用方持锁时反取 PROCS：本函数只碰 per-CPU 槽。
+pub fn refresh_creds_for(pid: u32, creds: Credentials) {
+    if pid == 0 {
+        return;
+    }
+    let state: &Option<Vec<PerCpu>> = unsafe { &*PERCPU.0.get() };
+    if let Some(slots) = state.as_ref() {
+        for slot in slots {
+            if slot.current_pid.load(Ordering::Relaxed) == pid {
+                unsafe { write_creds(slot as *const PerCpu as *mut PerCpu, pid, creds) };
+            }
+        }
+    }
+}
+
+unsafe fn write_creds(c: *mut PerCpu, pid: u32, creds: Credentials) {
+    let c = &*c;
+    c.creds_seq.fetch_add(1, Ordering::AcqRel);
+    c.creds_pid.store(pid, Ordering::Relaxed);
+    core::ptr::write_volatile(c.creds.get(), creds);
+    c.creds_seq.fetch_add(1, Ordering::Release);
+}
+
 unsafe fn current_ptr() -> *mut PerCpu {
     // Interrupt/syscall handlers may run with the user GS value restored.
     // KERNEL_GS_BASE is stable across swapgs and is the authoritative slot.

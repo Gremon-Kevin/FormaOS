@@ -26,6 +26,7 @@ pub enum FsError {
     ReadOnly,              // EROFS
     OperationNotPermitted, // EPERM
     PermDenied,            // EACCES
+    NoDevice,              // ENODEV（后端未注册/已摘除；只报错，不回退）
 }
 
 impl From<Errno> for FsError {
@@ -43,6 +44,7 @@ impl From<Errno> for FsError {
             Errno::EROFS => FsError::ReadOnly,
             Errno::EPERM => FsError::OperationNotPermitted,
             Errno::EACCES => FsError::PermDenied,
+            Errno::ENODEV => FsError::NoDevice,
             _ => FsError::Io,
         }
     }
@@ -63,6 +65,7 @@ impl From<FsError> for Errno {
             FsError::ReadOnly => Errno::EROFS,
             FsError::OperationNotPermitted => Errno::EPERM,
             FsError::PermDenied => Errno::EACCES,
+            FsError::NoDevice => Errno::ENODEV,
         }
     }
 }
@@ -135,6 +138,14 @@ pub trait FileSystem {
     fn resolve_node_id(&self, _path: &str) -> u64 {
         0
     }
+
+    /// Open-file 生命周期（POSIX）：同一次 open 到最后一次 close 之间，
+    /// 即使路径被 unlink，按 node id 的读写仍必须有效。
+    ///
+    /// 后端可选择实现（RedoxFS 用 node_usages + release list 延迟回收）；
+    /// 默认无操作 = 该后端不提供“已删除仍打开”身份。
+    fn open_node(&self, _node: u64) {}
+    fn close_node(&self, _node: u64) {}
 
     fn set_times(&self, _path: &str, _atime: (u64, u32), _mtime: (u64, u32)) -> Result<(), FsError> {
         Err(FsError::InvalidArg)

@@ -26,20 +26,10 @@ const KBD_BUF_SIZE: usize = 2048;
 fn emit_bytes(frame: u64, data: &[u8]) {
     let ptr = frame as *mut u8;
     unsafe {
-        let mut tail = core::ptr::read_volatile((ptr as *const u32).add(1));
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        for &b in data {
-            let next = (tail + 1) & (KBD_BUF_SIZE as u32 - 1);
-            if next == head {
-                return; // 满,丢弃(tty 消费慢时避免覆盖)
-            }
-            core::ptr::write_volatile(
-                ptr.add(HEADER + (tail & (KBD_BUF_SIZE as u32 - 1)) as usize),
-                b,
-            );
-            tail = next;
-        }
-        core::ptr::write_volatile((ptr as *mut u32).add(1), tail);
+        let Some(ring) = ioq::byte_ring::ByteRing::attach(ptr) else {
+            return;
+        };
+        ring.write(data);
     }
 }
 
@@ -59,13 +49,8 @@ pub fn positions() -> (u32, u32) {
     if frame == 0 {
         return (0, 0);
     }
-    unsafe {
-        let p = frame as *const u32;
-        (
-            core::ptr::read_volatile(p),
-            core::ptr::read_volatile(p.add(1)),
-        )
-    }
+    let ring = unsafe { ioq::byte_ring::ByteRing::attach(frame as *mut u8) };
+    ring.map(|r| (r.write_pos(), r.read_pos())).unwrap_or((0, 0))
 }
 
 pub fn feed(sc: u8) {    FEED_SCANCODES.fetch_add(1, Ordering::Relaxed);
@@ -266,7 +251,7 @@ pub fn init() {
             existing
         }
     };
-    crate::vmm::anon_shm_name_register(shm, b"kbdout");
+    crate::ipc_namespace::shm_register(b"kbdout", shm);
     *KBD_SHM.lock() = shm;
     let ptr = frame as *mut u8;
     // 低 1GiB 恒等映射:IRQ 上下文直访物理地址,不经 phys_win。

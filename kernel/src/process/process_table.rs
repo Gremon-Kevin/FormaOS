@@ -2,13 +2,223 @@
 use super::*;
 use crate::println;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::sync::SpinLock;
 
-// Global process table (purely in RAM)
 // -----------------------------------------------------------------------
-use crate::sync::{SpinLock, SpinLockGuard};
+// 进程槽数组 + 全局 pid 索引（V8 PROCS 拆表）
+//
+// 数据是**连续**的 `[Process; MAX_PROC_SLOTS]`，槽位号稳定；pid→槽位由
+// `PID_INDEX` 维护。锁模型：
+//   * `table_locked()/with_table/try_with_table`：写门（独占整表）——
+//     用于跨进程遍历/fork/exit 等，语义与旧全局锁一致；
+//   * `with_slot/with_process/with_thread`：读门 + 单槽锁——同一时刻多个
+//     不同槽位可以并发，互不阻塞；
+//   * 规则：持有单槽访问时**不得**再调用整表或另一个槽位的访问（会与
+//     写门形成等待环）。整表遍历天然不嵌套单槽访问。
+// -----------------------------------------------------------------------
+pub const MAX_PROC_SLOTS: usize = 64;
 
-static PROCS: SpinLock<Vec<Process>> = SpinLock::new(Vec::new());
+#[repr(transparent)]
+struct SlotCell(UnsafeCell<MaybeUninit<Process>>);
+unsafe impl Sync for SlotCell {}
+
+static SLOT_DATA: [SlotCell; MAX_PROC_SLOTS] =
+    [const { SlotCell(UnsafeCell::new(MaybeUninit::uninit())) }; MAX_PROC_SLOTS];
+static SLOT_LOCKS: [SpinLock<()>; MAX_PROC_SLOTS] =
+    [const { SpinLock::new(()) }; MAX_PROC_SLOTS];
+static SLOT_READY: AtomicBool = AtomicBool::new(false);
+static SLOT_INIT: SpinLock<()> = SpinLock::new(());
+
+/// pid → 槽位（只在写门内修改；读门内只读）。
+static PID_INDEX: SpinLock<Vec<(u32, usize)>> = SpinLock::new(Vec::new());
+
+fn irq_save_disable() -> u64 {
+    let flags: u64;
+    unsafe {
+        core::arch::asm!("pushfq", "pop {f}", "cli", f = out(reg) flags);
+    }
+    flags
+}
+
+fn irq_restore(flags: u64) {
+    unsafe {
+        core::arch::asm!("push {f}", "popfq", f = in(reg) flags);
+    }
+}
+
+fn slot_ptr(i: usize) -> *mut Process {
+    SLOT_DATA[i].0.get().cast::<Process>()
+}
+
+fn ensure_slots() {
+    if SLOT_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _g = SLOT_INIT.lock();
+    if SLOT_READY.load(Ordering::Acquire) {
+        return;
+    }
+    for i in 0..MAX_PROC_SLOTS {
+        unsafe {
+            core::ptr::write(slot_ptr(i), Process::empty());
+        }
+    }
+    SLOT_READY.store(true, Ordering::Release);
+}
+
+/// 本核持有的进程表/槽位访问深度（仅诊断：判断"调度时是否握着 PROCS"）。
+static HOLD_DEPTH: [AtomicU32; crate::gdt::MAX_CPUS] =
+    [const { AtomicU32::new(0) }; crate::gdt::MAX_CPUS];
+
+struct ProcGate {
+    readers: AtomicU32,
+    writer: AtomicBool,
+    writers_waiting: AtomicU32,
+}
+
+impl ProcGate {
+    fn read(&self) -> ProcReadGuard {
+        let flags = irq_save_disable();
+        let me = crate::percpu::cpu_id() as usize;
+        let deadline = 1u64 << 26;
+        let mut spins = 0u64;
+        while self.writers_waiting.load(Ordering::Acquire) != 0 || self.writer.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins >= deadline {
+                break;
+            }
+        }
+        loop {
+            self.readers.fetch_add(1, Ordering::Acquire);
+            if self.writer.load(Ordering::Acquire) == false
+                && self.writers_waiting.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+            self.readers.fetch_sub(1, Ordering::Release);
+            while self.writer.load(Ordering::Acquire) || self.writers_waiting.load(Ordering::Acquire) != 0
+            {
+                core::hint::spin_loop();
+            }
+        }
+        HOLD_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        ProcReadGuard { flags }
+    }
+
+    fn try_read(&self) -> Option<ProcReadGuard> {
+        let flags = irq_save_disable();
+        if self.writer.load(Ordering::Acquire) || self.writers_waiting.load(Ordering::Acquire) != 0 {
+            irq_restore(flags);
+            return None;
+        }
+        self.readers.fetch_add(1, Ordering::Acquire);
+        if self.writer.load(Ordering::Acquire) {
+            self.readers.fetch_sub(1, Ordering::Release);
+            irq_restore(flags);
+            return None;
+        }
+        let me = crate::percpu::cpu_id() as usize;
+        HOLD_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        Some(ProcReadGuard { flags })
+    }
+
+    fn write(&self) -> ProcWriteGuard {
+        let flags = irq_save_disable();
+        let me = crate::percpu::cpu_id() as usize;
+        check_reentry_at(me);
+        self.writers_waiting.fetch_add(1, Ordering::AcqRel);
+        while self
+            .writer
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        self.writers_waiting.fetch_sub(1, Ordering::AcqRel);
+        while self.readers.load(Ordering::Acquire) != 0 {
+            core::hint::spin_loop();
+        }
+        HOLD_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        ProcWriteGuard { flags }
+    }
+
+    fn try_write(&self) -> Option<ProcWriteGuard> {
+        let flags = irq_save_disable();
+        if self.readers.load(Ordering::Acquire) != 0
+            || self.writers_waiting.load(Ordering::Acquire) != 0
+        {
+            irq_restore(flags);
+            return None;
+        }
+        if self
+            .writer
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            irq_restore(flags);
+            return None;
+        }
+        let me = crate::percpu::cpu_id() as usize;
+        HOLD_DEPTH[me].fetch_add(1, Ordering::Relaxed);
+        Some(ProcWriteGuard { flags })
+    }
+}
+
+static GATE: ProcGate = ProcGate {
+    readers: AtomicU32::new(0),
+    writer: AtomicBool::new(false),
+    writers_waiting: AtomicU32::new(0),
+};
+
+struct ProcReadGuard {
+    flags: u64,
+}
+
+impl Drop for ProcReadGuard {
+    fn drop(&mut self) {
+        let me = crate::percpu::cpu_id() as usize;
+        HOLD_DEPTH[me].fetch_sub(1, Ordering::Relaxed);
+        GATE.readers.fetch_sub(1, Ordering::Release);
+        irq_restore(self.flags);
+    }
+}
+
+struct ProcWriteGuard {
+    flags: u64,
+}
+
+impl Drop for ProcWriteGuard {
+    fn drop(&mut self) {
+        let me = crate::percpu::cpu_id() as usize;
+        HOLD_DEPTH[me].fetch_sub(1, Ordering::Relaxed);
+        GATE.writer.store(false, Ordering::Release);
+        irq_restore(self.flags);
+    }
+}
+
+/// 整表独占守卫（旧 `SpinLockGuard<Vec<Process>>` 的替代）。
+pub struct ProcTableGuard {
+    _g: ProcWriteGuard,
+}
+
+impl Deref for ProcTableGuard {
+    type Target = [Process];
+    fn deref(&self) -> &[Process] {
+        unsafe { core::slice::from_raw_parts(slot_ptr(0), MAX_PROC_SLOTS) }
+    }
+}
+
+impl DerefMut for ProcTableGuard {
+    fn deref_mut(&mut self) -> &mut [Process] {
+        unsafe { core::slice::from_raw_parts_mut(slot_ptr(0), MAX_PROC_SLOTS) }
+    }
+}
+
 static NEXT_PID: AtomicU32 = AtomicU32::new(1);
 /// 进程出生序号（永不复用）；租约/PID 复用防护使用。
 static NEXT_SPAWN_SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -204,23 +414,21 @@ pub fn drain_kstack_graveyard() {
 /// 一一对应（TRACEME/ATTACH 增、DETACH/reap/discard 减）。
 pub static TRACED_PROCS: AtomicU32 = AtomicU32::new(0);
 
-/// Locked process-table access for scheduler and syscall code.
+/// 整表独占访问（原全局 PROCS::lock）。
 #[track_caller]
-pub fn table_locked() -> SpinLockGuard<'static, Vec<Process>> {
+pub fn table_locked() -> ProcTableGuard {
+    ensure_slots();
     check_reentry_procs();
-    PROCS.lock()
+    ProcTableGuard { _g: GATE.write() }
 }
 
-/// 本核当前是否持有进程表锁。
+/// 本核当前是否持有进程表/槽位访问。
 ///
 /// 用于致命模式断言：**持有 PROCS 时进入调度/IPC 等待**会把整机锁死
-/// （另一个核要 PROCS → 自旋；本核在等别人 → 双向等待）。现场
-/// （0005 §12.11.8）正是 fork 完服务后两个核都停在 `PROCS::lock` 的
-/// `pause` 上，所以这里要能直接回答"调度时有没有握着 PROCS"。
-///
-/// 实现只用锁自带的 owner 字段（一次 Relaxed load），无额外记账开销。
+/// （另一个核要写门 → 自旋；本核在等别人 → 双向等待）。
 pub fn procs_held_here() -> bool {
-    PROCS.holder() == Some(crate::percpu::cpu_id())
+    let me = crate::percpu::cpu_id() as usize;
+    me < crate::gdt::MAX_CPUS && HOLD_DEPTH[me].load(Ordering::Relaxed) != 0
 }
 
 /// 取证快照条目:活进程的 (pid, name, 用户页目录物理地址)。
@@ -231,13 +439,13 @@ pub struct AuditProc {
     pub pd_phys: u64,
 }
 
-/// IRQ 上下文取证快照:try_lock 进程表,把活进程的控制字段拷进调用方
-/// 栈缓冲后立即放锁——绝不持锁返回、绝不触碰树本体。锁被(被打断的)
-/// 持有者占用时返回 None,调用方跳过本轮。
+/// IRQ 上下文取证快照:try 写门,把活进程的控制字段拷进调用方
+/// 栈缓冲后立即放锁——绝不持锁返回、绝不触碰树本体。
 pub fn snapshot_for_audit(out: &mut [AuditProc]) -> Option<usize> {
-    let procs = PROCS.try_lock()?;
+    let procs = GATE.try_write()?;
     let mut n = 0usize;
-    for p in procs.iter() {
+    for i in 0..MAX_PROC_SLOTS {
+        let p = unsafe { &*slot_ptr(i) };
         if n >= out.len() {
             break;
         }
@@ -253,16 +461,17 @@ pub fn snapshot_for_audit(out: &mut [AuditProc]) -> Option<usize> {
     Some(n)
 }
 
-
 /// 同核重入 PROCS 的诊断：**在进入自旋之前**把获取点（file:line）打到串口。
-///
-/// 重入必然自旋到死（本核自己持着锁），所以这里必须给出可读的调用点，
-/// 否则现场只能看到 `SpinLock::lock` 的 `pause`（0005 §12.83）。
 #[inline]
 #[track_caller]
 fn check_reentry_procs() {
-    let me = crate::percpu::cpu_id();
-    if PROCS.holder() != Some(me) {
+    check_reentry_at(crate::percpu::cpu_id() as usize);
+}
+
+#[inline]
+#[track_caller]
+fn check_reentry_at(me: usize) {
+    if me >= crate::gdt::MAX_CPUS || HOLD_DEPTH[me].load(Ordering::Relaxed) == 0 {
         return;
     }
     static N: AtomicU32 = AtomicU32::new(0);
@@ -277,7 +486,7 @@ fn check_reentry_procs() {
     crate::idt::serial_raw_hex_line("[PROCS] cpu=", me as u64);
     crate::idt::serial_raw_hex_line(
         "[PROCS] trap rip=",
-        crate::idt::LAST_TRAP_RIP[me as usize].load(Ordering::Relaxed),
+        crate::idt::LAST_TRAP_RIP[me].load(Ordering::Relaxed),
     );
     crate::diag::record(
         crate::diag::Domain::Sync,
@@ -288,25 +497,151 @@ fn check_reentry_procs() {
     );
 }
 
-/// Execute a short process-table operation while holding the SMP lock.
+/// Execute a short process-table operation while holding the write gate.
 #[track_caller]
-pub fn with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> R {
+pub fn with_table<R>(f: impl FnOnce(&mut [Process]) -> R) -> R {
+    ensure_slots();
     check_reentry_procs();
-    let mut guard = PROCS.lock();
+    let mut guard = ProcTableGuard { _g: GATE.write() };
     f(&mut *guard)
 }
 
-/// with_table 的 IRQ 上下文安全版。锁被「本核被打断的持有者」占用时
-/// 自旋等待 = 整机死锁（持有者要等 IRQ 返回才可能放锁）；IRQ 调用方
-/// 必须用本函数，拿不到锁就跳过本轮（簿记/诊断类）或把条目放回
-/// （定时器唤醒类），绝不阻塞。进程上下文（中断开启）自旋安全，
-/// 仍应使用 with_table。
-pub fn try_with_table<R>(f: impl FnOnce(&mut Vec<Process>) -> R) -> Option<R> {
-    // 注意：这里**不做**同核重入告警。IRQ 上下文里"本核被打断的持有者
-    // 正持锁"是常态（`tick` 的 current_class_and_prio_try 等），
-    // try_lock 失败返回 None 本来就是设计好的无阻塞路径。
-    let mut guard = PROCS.try_lock()?;
+/// with_table 的 IRQ 上下文安全版。读门被占用时 IRQ 必须失败返回，
+/// 绝不阻塞（持有者要等 IRQ 返回才可能放锁）。
+pub fn try_with_table<R>(f: impl FnOnce(&mut [Process]) -> R) -> Option<R> {
+    ensure_slots();
+    let mut guard = ProcTableGuard { _g: GATE.try_write()? };
     Some(f(&mut *guard))
+}
+
+// -----------------------------------------------------------------------
+// 单槽 / 单进程 API（读门 + 单槽锁）
+// -----------------------------------------------------------------------
+
+fn index_slot(pid: u32) -> Option<usize> {
+    let map = PID_INDEX.lock();
+    map.iter()
+        .find(|(p, _)| *p == pid)
+        .map(|(_, slot)| *slot)
+        .filter(|slot| *slot < MAX_PROC_SLOTS)
+}
+
+/// 已持写门时使用（调用方保证独占）。
+fn index_insert_locked(pid: u32, slot: usize) {
+    let mut map = PID_INDEX.lock();
+    if let Some(entry) = map.iter_mut().find(|(p, _)| *p == pid) {
+        entry.1 = slot;
+    } else {
+        map.push((pid, slot));
+    }
+}
+
+fn index_remove_locked(pid: u32) {
+    let mut map = PID_INDEX.lock();
+    if let Some(pos) = map.iter().position(|(p, _)| *p == pid) {
+        map.swap_remove(pos);
+    }
+}
+
+/// 在指定槽位上执行一次短操作（读门 + 槽锁）。
+pub fn with_slot<R>(slot: usize, f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    if slot >= MAX_PROC_SLOTS {
+        return None;
+    }
+    ensure_slots();
+    let _g = GATE.read();
+    let _l = SLOT_LOCKS[slot].lock();
+    Some(f(unsafe { &mut *slot_ptr(slot) }))
+}
+
+/// IRQ 上下文版本：任一锁被占用就返回 None，不阻塞。
+pub fn try_with_slot<R>(slot: usize, f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    if slot >= MAX_PROC_SLOTS {
+        return None;
+    }
+    ensure_slots();
+    let _g = GATE.try_read()?;
+    let _l = SLOT_LOCKS[slot].try_lock()?;
+    Some(f(unsafe { &mut *slot_ptr(slot) }))
+}
+
+/// 按 pid 执行一次短操作。
+pub fn with_process<R>(pid: u32, f: impl FnOnce(&mut Process) -> R) -> Option<R> {
+    ensure_slots();
+    let _g = GATE.read();
+    let slot = index_slot(pid)?;
+    let _l = SLOT_LOCKS[slot].lock();
+    Some(f(unsafe { &mut *slot_ptr(slot) }))
+}
+
+/// IRQ 上下文版本：返回 None = 门/索引/槽位忙（下轮重试）；
+/// 回调参数 None = 进程不存在（调用方据此淘汰陈旧条目）。
+pub fn try_with_process<R>(
+    pid: u32,
+    f: impl FnOnce(Option<&mut Process>) -> R,
+) -> Option<R> {
+    ensure_slots();
+    let _g = GATE.try_read()?;
+    let mut map = PID_INDEX.try_lock()?;
+    let slot = map
+        .iter()
+        .find(|(p, _)| *p == pid)
+        .map(|(_, slot)| *slot)
+        .filter(|slot| *slot < MAX_PROC_SLOTS);
+    drop(map);
+    match slot {
+        Some(i) => {
+            let _l = SLOT_LOCKS[i].try_lock()?;
+            Some(f(Some(unsafe { &mut *slot_ptr(i) })))
+        }
+        None => Some(f(None)),
+    }
+}
+
+/// 按 (pid, tid) 执行一次短操作。
+pub fn with_thread<R>(pid: u32, tid: u32, f: impl FnOnce(&mut Thread) -> R) -> Option<R> {
+    with_process(pid, |p| p.threads.iter_mut().find(|t| t.tid == tid).map(f))?
+}
+
+/// IRQ 上下文版本（同 try_with_process 的 Option 语义）。
+pub fn try_with_thread<R>(
+    pid: u32,
+    tid: u32,
+    f: impl FnOnce(Option<&mut Thread>) -> R,
+) -> Option<R> {
+    try_with_process(pid, |p| f(p.and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))))
+}
+
+pub fn slot_of(pid: u32) -> Option<usize> {
+    ensure_slots();
+    let _g = GATE.read();
+    index_slot(pid)
+}
+
+/// 逐槽访问整表（读门 + 每槽单独加锁；不阻塞其他槽的访问）。
+/// 回调内不得再调用进程表 API。
+pub fn for_each_process(mut f: impl FnMut(&mut Process)) {
+    ensure_slots();
+    let _g = GATE.read();
+    for i in 0..MAX_PROC_SLOTS {
+        let _l = SLOT_LOCKS[i].lock();
+        f(unsafe { &mut *slot_ptr(i) });
+    }
+}
+
+/// IRQ 上下文版本：写门被占用时返回 false；繁忙的槽位本轮跳过。
+pub fn try_for_each_process(mut f: impl FnMut(&mut Process)) -> bool {
+    ensure_slots();
+    let _g = match GATE.try_read() {
+        Some(g) => g,
+        None => return false,
+    };
+    for i in 0..MAX_PROC_SLOTS {
+        if let Some(_l) = SLOT_LOCKS[i].try_lock() {
+            f(unsafe { &mut *slot_ptr(i) });
+        }
+    }
+    true
 }
 
 fn alloc_pid() -> u32 {
@@ -319,9 +654,13 @@ fn alloc_pid() -> u32 {
 
 /// Initialise: create the idle/kernel process (PID 0).
 pub fn init() {
+    ensure_slots();
     with_table(|t| {
-        t.clear();
-        t.push(Process::empty());
+        for i in 0..MAX_PROC_SLOTS {
+            t[i] = Process::empty();
+        }
+        PID_INDEX.lock().clear();
+        index_insert_locked(0, 0);
         t[0].threads.push(Thread::empty());
         t[0].pid = 0;
         t[0].ppid = 0;
@@ -344,15 +683,13 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
     if nb.len() > PROC_NAME_LEN {
         return Err("name too long");
     }
-    let (pid, slot, spawn_serial) = with_table(|t| {
-        let slot = match t.iter().position(|p| p.state == ProcState::Free) {
-            Some(slot) => slot,
-            None => {
-                t.try_reserve(1).map_err(|_| "out of memory")?;
-                t.push(Process::empty());
-                t.len() - 1
-            }
-        };
+    let (pid, slot, _spawn_serial) = with_table(|t| {
+        let slot = t
+            .iter()
+            .position(|p| p.state == ProcState::Free)
+            .ok_or("out of process slots")?;
+        // 槽位复用必须整体复位：旧镜像的 vmas/threads/env/锁字段不能继承。
+        t[slot] = Process::empty();
         let pid = alloc_pid();
         // 作业控制继承：子进程进入父进程的进程组与会话；父进程尚未
         // 成 ??成会话时，各自以自 ??pid 成 ??成会话（POSIX 语义） ?        // （先只读收集父进程属性，避免对表的同时可 ?不可变借用。 ??
@@ -364,6 +701,7 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         let p = &mut t[slot];
         p.pid = pid;
         p.ppid = ppid;
+        index_insert_locked(pid, slot);
         let spawn_serial = NEXT_SPAWN_SERIAL.fetch_add(1, Ordering::Relaxed);
         p.spawn_serial = spawn_serial;
         p.pgid = if pg != 0 { pg } else { pid };
@@ -394,11 +732,11 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
         p.env_seed_defaults();
         Ok((pid, slot, spawn_serial))
     })?;
-    // PID 1 的 pending 升级租约在这里绑定到刚创建的子进程。
-    crate::fpm::lease::on_spawn(pid, ppid, spawn_serial);
+    // 升级租约由 fpmd 维护（C3），进程创建不再在内核绑定租约。
     // Inherit stdio from parent (syscall layer will clone if needed)
     if crate::syscall::init_stdio(slot).is_err() {
         let mut table = table_locked();
+        index_remove_locked(pid);
         table[slot] = Process::empty();
         return Err("out of memory");
     }
@@ -411,7 +749,7 @@ pub fn spawn(name: &str, ppid: u32) -> Result<u32, &'static str> {
 pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     // Claim the live slot under the table lock before touching fd/resources.
     // A second concurrent exit must observe Zombie and cannot reuse the slot.
-    let (slot, ppid, bundle_instance) = with_table(|t| {
+    let (slot, ppid, bundle_instance, pending_tokens) = with_table(|t| {
         crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 1, 0);
         let slot = t
             .iter()
@@ -422,8 +760,16 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
         let bundle_instance = p.bundle_instance;
         p.state = ProcState::Exiting;
         p.exit_code = code;
+        let mut pending_tokens = alloc::vec::Vec::new();
         for thread in p.threads.iter_mut() {
             if thread.state != ThreadState::Free {
+                // 完成槽必须归还：线程带着 token 退出会让槽位永久 used，
+                // 反复 kill 阻塞线程会把槽池撑大。free 按 generation 幂等。
+                if thread.pending_completion != 0 {
+                    pending_tokens.push(thread.pending_completion);
+                    thread.pending_completion = 0;
+                }
+                thread.sleep_until = 0;
                 thread.state = ThreadState::Exited;
                 // 文档状态机铁律:block/exit 必须出队。残留条目会抬高
                 // RunQueue::count(负载均衡指标),并可能被"复活"——线程槽
@@ -431,9 +777,18 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
                 crate::sched::rq_remove_all(pid, thread.tid);
             }
         }
-        Ok::<_, &'static str>((slot, ppid, bundle_instance))
+        Ok::<_, &'static str>((slot, ppid, bundle_instance, pending_tokens))
     })?;
+    for token in pending_tokens {
+        crate::completion::free(token);
+    }
     crate::syscall::free_fds(slot);
+    // 设备所有权 fail-closed：进程退出后先撤 IOMMU context（P=0），再清设备
+    // owner（策略保留给下次 bind）。顺序不能反：owner 清掉后别人可能立刻
+    // claim 并建新域，而旧域还没撤销。
+    crate::iommu::release_process(pid);
+    crate::device_owner::revoke_process(pid);
+    crate::syscall::sys_udrv::release_dma_process(pid);
     // §12.74 取证：free_fds 之后才置 Zombie，若这里卡住子进程就永远不是
     // 僵尸，父进程的 waitpid(WNOHANG) 会一直返回 0。三段事件 1/2/3。
     crate::diag::emit(crate::diag::Domain::Sched, 9, pid as u64, 2, 0);
@@ -465,9 +820,9 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
     for (wpid, wtid) in wake_list {
         crate::sched::wake_thread(wpid, wtid);
     }
-    crate::fpm::lease::forget(pid);
-    if bundle_instance != 0 && crate::fpm::syscalls::detach_instance(bundle_instance) {
-        crate::fpm::reaper::run(bundle_instance);
+    // refcount 归零且待卸载的条目由下次 FPM syscall 交给 fpmd 收尾。
+    if bundle_instance != 0 {
+        crate::bundle::syscalls::detach_instance(bundle_instance);
     }
     crate::flight::trace(8, slot as u64);
     Ok(())
@@ -512,6 +867,7 @@ pub fn reap(pid: u32) -> Result<i32, &'static str> {
         // 防 ptrace_syscall_enter 的零计数快路径漏停。
         TRACED_PROCS.fetch_sub(1, Ordering::Relaxed);
     }
+    index_remove_locked(pid);
     *p = Process::empty();
     // 兜底清理：SIGKILL 等信号终止不经过 exit 系统调用路径，注册 ??
     crate::driver::driver_cleanup_pid(pid);
@@ -539,6 +895,7 @@ pub fn discard(pid: u32) -> Result<(), &'static str> {
     if p.tracer != 0 {
         TRACED_PROCS.fetch_sub(1, Ordering::Relaxed);
     }
+    index_remove_locked(pid);
     *p = Process::empty();
     Ok(())
 }

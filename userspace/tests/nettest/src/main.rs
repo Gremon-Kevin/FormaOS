@@ -87,7 +87,8 @@ fn main() {
     let fd2 = unsafe { s_socket() };
     let sa2 = sockaddr_in(7777, [127, 0, 0, 1]);
     let r = unsafe { s_bind(fd2, &sa2) };
-    check("bind 冲突 → EADDRINUSE(-98)", r == -98);
+    let e = unsafe { *libc::__errno_location() };
+    check(&format!("bind 冲突 → EADDRINUSE(-98), got errno {}", e), r == -1 && e == 98);
 
     // T8:TCP connect(loopback 无监听)→ 失败。M3b 后连接走 netstack:
     // 无 netstack(无 NIC)→ ENETUNREACH(-101);有 netstack 但 smoltcp
@@ -95,9 +96,10 @@ fn main() {
     let fd3 = unsafe { libc::socket(2, 1 /* STREAM */, 0) as i64 };
     let sa3 = sockaddr_in(9999, [127, 0, 0, 1]);
     let r = unsafe { s_connect(fd3, &sa3) };
+    let e = unsafe { *libc::__errno_location() };
     check(
-        "TCP connect(loopback 无监听)→ 拒绝(-101/-110)",
-        r == -101 || r == -110,
+        &format!("TCP connect(loopback 无监听)→ 拒绝(-101/-110), got errno {}", e),
+        r == -1 && (e == 101 || e == 110),
     );
 
     if FAILED.load(Ordering::SeqCst) {

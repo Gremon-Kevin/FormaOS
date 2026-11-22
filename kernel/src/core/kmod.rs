@@ -28,6 +28,9 @@ use abi::kmod::*;
 
 use crate::sync::SpinLock;
 
+// 编译期信任根：由 build.js 从 boot/image/.formaos-package-key.pem 生成。
+include!("kmod_pubkey.rs");
+
 // ---------------------------------------------------------------------------
 // sysv64 桥接：console / port I/O
 // ---------------------------------------------------------------------------
@@ -185,7 +188,7 @@ unsafe extern "sysv64" fn b_shm_name(shm: u64, name: *const u8, len: usize) -> u
         return 0;
     }
     let name = unsafe { core::slice::from_raw_parts(name, len) };
-    crate::vmm::anon_shm_name_register(shm, name) as u8
+    crate::ipc_namespace::shm_register(name, shm) as u8
 }
 
 // ---------------------------------------------------------------------------
@@ -298,30 +301,8 @@ unsafe extern "sysv64" fn b_vol_usb_detached(disk: usize) {
 }
 
 // ---------------------------------------------------------------------------
-// sysv64 桥接：网络解复用 / framebuffer 接管 / IRQ 注册
+// sysv64 桥接：framebuffer 接管 / IRQ 注册
 // ---------------------------------------------------------------------------
-
-// socket::net_res_tick 的回调参数是 Rust fn 指针，无法携带 pop 指针。
-// 暂存到全局（net_res_tick 是同步调用，pop 仅在其栈期内被 shim 回读；
-// 该路径只从 BSP sched tick 进入，无并发）。
-use core::sync::atomic::AtomicU64;
-static NET_POP_SLOT: AtomicU64 = AtomicU64::new(0);
-
-unsafe extern "sysv64" fn b_net_res_tick(pop: Kfn_net_pop) {
-    NET_POP_SLOT.store(pop as u64, Ordering::Release);
-    crate::socket::net_res_tick(net_pop_shim);
-    NET_POP_SLOT.store(0, Ordering::Release);
-}
-
-fn net_pop_shim(buf: &mut [u8]) -> Option<usize> {
-    let raw = NET_POP_SLOT.load(Ordering::Acquire);
-    if raw == 0 {
-        return None;
-    }
-    let pop: Kfn_net_pop = unsafe { core::mem::transmute(raw) };
-    let n = unsafe { pop(buf.as_mut_ptr(), buf.len()) };
-    if n == 0 { None } else { Some(n as usize) }
-}
 
 unsafe extern "sysv64" fn b_fb_enable_virtio(
     pixels: usize,
@@ -450,7 +431,6 @@ pub static KMOD_API: KmodApi = KmodApi {
     store_detach: b_store_detach,
     vol_register_pending: b_vol_register_pending,
     vol_usb_detached: b_vol_usb_detached,
-    net_res_tick: b_net_res_tick,
     fb_enable_virtio: b_fb_enable_virtio,
     register_irq: b_register_irq,
 
@@ -494,16 +474,10 @@ pub fn usb_ops() -> Option<&'static UsbOps> {
 pub fn hid_ops() -> Option<&'static HidOps> {
     exports(KMOD_XHCI).map(|e| &e.hid)
 }
-pub fn net_ops() -> Option<&'static NetOps> {
-    exports(KMOD_VIRTIO_NET).map(|e| &e.net)
-}
-/// sched::tick 的驱动 tick 通道（xhci 与 virtio_net 各自空判；原
-/// crate::xhci::tick / crate::virtio_net::tick 直调点统一改走这里）。
+/// sched::tick 的驱动 tick 通道（xhci；原
+/// crate::xhci::tick 直调点统一改走这里）。
 pub fn driver_tick() {
     if let Some(t) = usb_ops().and_then(|o| o.tick) {
-        unsafe { t() };
-    }
-    if let Some(t) = net_ops().and_then(|o| o.tick) {
         unsafe { t() };
     }
 }
@@ -526,13 +500,6 @@ pub fn usb_reconcile_volumes() {
         unsafe { f() };
     }
 }
-/// socket 发送路径:virtio-net 请求环压入;false = 环满/驱动缺席。
-pub fn net_req_ring_push(buf: &[u8]) -> bool {
-    match net_ops().and_then(|o| o.req_ring_push) {
-        Some(f) => unsafe { f(buf.as_ptr(), buf.len()) != 0 },
-        None => false,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // ELF64 装载核心
@@ -553,6 +520,7 @@ const PF_W: u32 = 2;
 // ---------------------------------------------------------------------------
 
 const MANIFEST_PATH: &str = "/System/drivers/kernel/kmods.manifest";
+const MANIFEST_SIG_PATH: &str = "/System/drivers/kernel/kmods.manifest.sig";
 const MANIFEST_MAX: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -631,12 +599,53 @@ fn read_file(path: &str, max: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn parse_sig(raw: &[u8]) -> Option<[u8; 64]> {
+    let text = core::str::from_utf8(raw).ok()?.trim();
+    if text.len() != 128 {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        let hi = hex_nibble(text.as_bytes()[i * 2])?;
+        let lo = hex_nibble(text.as_bytes()[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// 读取并**验签** kmod 清单。签名缺失/不匹配时返回空表（不装载任何模块），
+/// 绝不回退到未签名清单。
 fn read_manifest() -> Vec<ManifestEntry> {
-    let mut entries = Vec::new();
     let Some(raw) = read_file(MANIFEST_PATH, 64 * 1024) else {
-        return entries;
+        return Vec::new();
     };
-    let Ok(text) = core::str::from_utf8(&raw) else {
+    let Some(sig_raw) = read_file(MANIFEST_SIG_PATH, 512) else {
+        crate::dmesg::log(
+            crate::dmesg::LOG_ERR,
+            "[KMOD] kmods.manifest.sig missing; refusing all modules",
+        );
+        return Vec::new();
+    };
+    let Some(sig) = parse_sig(&sig_raw) else {
+        crate::dmesg::log(
+            crate::dmesg::LOG_ERR,
+            "[KMOD] kmods.manifest.sig malformed; refusing all modules",
+        );
+        return Vec::new();
+    };
+    if bundle_core::trust::verify_with_key(&KMOD_PUBKEY, &raw, &sig).is_err() {
+        crate::dmesg::log(
+            crate::dmesg::LOG_ERR,
+            "[KMOD] kmods.manifest signature invalid; refusing all modules",
+        );
+        return Vec::new();
+    }
+    parse_manifest(&raw)
+}
+
+fn parse_manifest(raw: &[u8]) -> Vec<ManifestEntry> {
+    let mut entries = Vec::new();
+    let Ok(text) = core::str::from_utf8(raw) else {
         return entries;
     };
     for line in text.lines() {

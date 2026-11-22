@@ -12,30 +12,16 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     let flushed = {
         let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
             .map_err(|_| Errno::EINVAL)?;
-        super::wbuf::flush_path(name)?
+        match super::wbuf::flush_path(name) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
     };
     if flushed {
         snap = fd::snapshot_fd(fdno)?;
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
-    // 目录判定下沉到后端(2026-10-20):此前每笔 read 前都付一次
-    // is_dir 全价路径查找(redoxfs 树走查事务,与读事务同价)——每笔
-    // 读实际付 2 笔事务。后端各自自防:node_id 快路径非 0 必为普通
-    // 文件(resolve_node_id 对目录返回 0);redoxfs 路径读的缓存填充
-    // 走 read_at_uncached_with_node(自带 IsDir);FAT/exFAT/procfs
-    // 的 read_at 均自带目录检查。service 后端本就跳过(见下)。
-    // 预留本笔读的区间：并发读同一 fd 的两个线程拿到互不重叠的偏移，
-    // 短读再把没用到的部分归还（POSIX 的文件位置语义）。
-    //
-    // **服务后端不能 reserve**（0005 §12.78）：一次 service RPC 等待会让
-    // 整条 read syscall 重放（svc_wait → block_and_restart），重放会再次
-    // `reserve`（fetch_add），fd 位置被重复推进。数据本身来自第一笔请求
-    // （正确），但下一次读的起点已经跳过一段：`/proc/meminfo` 首读 32 B
-    // 探针后直接落到 EOF，"MemFree:" 只剩半行 → `parse::<u32>` 失败 →
-    // 进程读到 0（forktest B 的 `108240 -> 0`，20 次重试都一样）。
-    // 改成"先取快照，成功后按实际读到字节数 set"：重放 N 次都从同一
-    // off 出发，最终结果幂等。
     let service = snap.backend.is_service();
     let off = if service {
         fd::offset(fdno)?
@@ -111,6 +97,27 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     // O_APPEND 的目标由后端按 EOF 决定，不能预占偏移——走 append 分支时
     // 不预留，成功后再把偏移推进到末尾。
     let append = snap.flags & O_APPEND != 0;
+    // POSIX open-file 身份：路径已 unlink 的 fd 只能经 node id 写。
+    // 不再走路径写后缓冲（其下盘目标已不存在）。
+    if snap.unlinked
+        && !append
+        && snap.node_id != 0
+        && snap.backend == crate::fs_driver::FsBackend::Redox
+    {
+        let off = fd::reserve(fdno, buf.len() as u64)?;
+        return match snap.backend.write_at_node_id(snap.node_id, off, buf) {
+            Ok(n) => {
+                if (n as u64) < buf.len() as u64 {
+                    let _ = fd::unreserve(fdno, buf.len() as u64 - n as u64);
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                let _ = fd::unreserve(fdno, buf.len() as u64);
+                Err(e)
+            }
+        };
+    }
     // 服务后端同 read：写 RPC 也会重放整条 syscall，reserve() 会重复推进
     // fd 位置。改成"取快照 → 成功后 set"，重放幂等（0005 §12.78）。
     let service = snap.backend.is_service() && !append;

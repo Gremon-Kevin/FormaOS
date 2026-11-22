@@ -55,48 +55,26 @@ pub(super) fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> i32 {
     }
 
     let total = (sec as u64).saturating_mul(NSEC_PER_SEC) + nsec as u64;
-    // P3.5: 睡眠改为「定时器??+ 让 ??CPU」，不再忙 ??spin_loop 烧核??    // P6: deadline 为单调纳??TSC),??tick_ap() ??pop_due(now_ns) 对齐 ?
     if total == 0 {
         return 0;
     }
-    // 重放安全的相对睡眠（0005 §12.81）：阻塞走「重放整条 syscall」，若每次
-    // 重放都用 `now + total` 重新计时，一次丢唤醒就会无限顺延（sh 的前台
-    // 等待每 5 ms 一次 nanosleep，实测会永久挂在轮询里）。把绝对截止点存在
-    // 线程上，重放沿用；到期后清掉并返回。
+    // 相对睡眠仍走重放：login/tty 依赖这条路径的既有唤醒语义。
     let pid = sched::current_pid();
     let tid = sched::current_tid();
-    let stored = {
-        let procs = process::table_locked();
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| t.nanosleep_deadline_ns)
-            .unwrap_or(0)
-    };
+    let stored = process::with_thread(pid, tid, |t| t.nanosleep_deadline_ns).unwrap_or(0);
     let dl = if stored != 0 {
         stored
     } else {
         let d = crate::time::now_ns().saturating_add(total);
-        let mut procs = process::table_locked();
-        if let Some(t) = procs
-            .iter_mut()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-        {
+        let _ = process::with_thread(pid, tid, |t| {
             t.nanosleep_deadline_ns = d;
-        }
+        });
         d
     };
     if crate::time::now_ns() >= dl {
-        let mut procs = process::table_locked();
-        if let Some(t) = procs
-            .iter_mut()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-        {
+        let _ = process::with_thread(pid, tid, |t| {
             t.nanosleep_deadline_ns = 0;
-        }
+        });
         if rem_ptr != 0 {
             if check_user_ptr(rem_ptr, 16).is_err() {
                 return EFAULT;
@@ -112,9 +90,17 @@ pub(super) fn sys_nanosleep(req_ptr: u64, rem_ptr: u64) -> i32 {
     sleep_until_deadline_restart(slice, true)
 }
 
+fn clear_nanosleep_deadline(pid: u32, tid: u32) {
+    let _ = process::with_thread(pid, tid, |t| {
+        t.nanosleep_deadline_ns = 0;
+        t.sleep_until = 0;
+    });
+}
+
 /// P6-1b: hrtimer 用户态接??— ??clock_nanosleep??/// a=clock_id(??CLOCK_MONOTONIC=1), b=flags(0 相 ??/ 1 TIMER_ABSTIME),
 /// c=req timespec, d=rem timespec??/// 绝对模式：deadline 直接 ?req 的单调纳秒值（ ?clock_gettime(MONOTONIC) 同 ??TSC） ??
 pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_ptr: u64) -> i32 {
+    let _ = rem_ptr;
 /// 音 ??实时线程可用「now + 周期」计算下一次绝??deadline，避免漂移累积 ?
     if clock_id != 1 {
         return EINVAL;
@@ -149,7 +135,61 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
     if total == 0 && flags == 0 {
         return 0;
     }
-    sleep_until_deadline(deadline, rem_ptr)
+    if crate::time::now_ns() >= deadline {
+        return 0;
+    }
+    if crate::syscall::sys_signal::has_pending_unignored() {
+        return EINTR;
+    }
+    sleep_wait(deadline)
+}
+
+/// V8：clock_nanosleep 的独立完成槽等待（不重放、不恢复内核 C 栈）。
+fn sleep_wait(deadline: u64) -> i32 {
+    let pid = sched::current_pid();
+    let tid = sched::current_tid();
+    let Some(token) =
+        crate::completion::alloc(crate::completion::KIND_CLOCK_SLEEP, pid, tid)
+    else {
+        return ENOMEM;
+    };
+    {
+        let Some(found) = process::with_thread(pid, tid, |t| {
+            t.sleep_until = deadline;
+            t.nanosleep_deadline_ns = deadline;
+            t.state = process::ThreadState::Blocked;
+            t.pending_completion = token;
+            crate::timer::cancel_for(pid, tid);
+            crate::timer::add(deadline, pid, tid);
+            true
+        }) else {
+            crate::completion::free(token);
+            return ESRCH;
+        };
+        let _ = found;
+    }
+    crate::sched::arm_timer_deadline_ns(deadline);
+    loop {
+        crate::sched::yield_current();
+        if crate::completion::try_take(token).is_none() && crate::time::now_ns() >= deadline {
+            crate::completion::complete(token, 0);
+        }
+        if let Some(result) = crate::completion::try_take(token) {
+            let fr = crate::percpu::current_trapframe();
+            if fr != 0 {
+                unsafe { (*(fr as *mut crate::idt::TrapFrame)).rax = result as u64 };
+            }
+            let _ = process::with_thread(pid, tid, |t| {
+                if t.pending_completion == token {
+                    t.pending_completion = 0;
+                }
+                t.nanosleep_deadline_ns = 0;
+                t.sleep_until = 0;
+            });
+            crate::completion::free(token);
+            return result as i32;
+        }
+    }
 }
 
 /// 定时睡眠 + 重放整条 syscall（poll 有界超时专用）。
@@ -159,34 +199,30 @@ pub(super) fn sys_clock_nanosleep(clock_id: u32, flags: u32, req_ptr: u64, rem_p
 /// peek_due_try 抢堆时可能丢条目 → 等待线程永远不醒（实测 tty 在
 /// "unified console active" 之后偶发不出 login 提示符）。
 pub(crate) fn sleep_until_deadline_restart(deadline: u64, arm_timer: bool) -> i32 {
-    let Some(slot) = current_proc_slot() else { return ESRCH };
     let tid = sched::current_tid();
     let pid = sched::current_pid();
     {
-        let mut procs = process::table_locked();
-        let Some(thread) = procs[slot].threads.iter_mut().find(|t| t.tid == tid) else {
+        let Some(()) = process::with_thread(pid, tid, |thread| {
+            thread.sleep_until = deadline;
+            thread.state = process::ThreadState::Blocked;
+            if arm_timer {
+                // 先清同线程残留条目再重臂，保证 ≤1 条活条目（与上同款）。
+                crate::timer::cancel_for(pid, tid);
+                crate::timer::add(deadline, pid, tid);
+            }
+        }) else {
             return ESRCH;
         };
-        thread.sleep_until = deadline;
-        thread.state = process::ThreadState::Blocked;
-        if arm_timer {
-            // 先清同线程残留条目再重臂，保证 ≤1 条活条目（与上同款）。
-            crate::timer::cancel_for(pid, tid);
-            crate::timer::add(deadline, pid, tid);
-        }
     }
     // 丢失唤醒防线（置状态后复查）：唤醒方只认 Blocked。若信号在"上一次
     // 检查"与"标成 Blocked"之间到达，唤醒方看到 Running、唤醒列表为空。
     if crate::syscall::sys_signal::has_pending_unignored() {
-        {
-            let mut procs = process::table_locked();
-            if let Some(t) = procs[slot].threads.iter_mut().find(|t| t.tid == tid) {
-                if t.state == process::ThreadState::Blocked {
-                    t.state = process::ThreadState::Running;
-                }
-                t.sleep_until = 0;
+        let _ = process::with_thread(pid, tid, |t| {
+            if t.state == process::ThreadState::Blocked {
+                t.state = process::ThreadState::Running;
             }
-        }
+            t.sleep_until = 0;
+        });
         crate::timer::cancel_for(pid, tid);
         return crate::syscall::block_and_restart_syscall();
     }
@@ -229,43 +265,32 @@ pub(super) fn sys_time_diag(out_ptr: u64) -> i32 {
 
 pub(crate) fn sleep_until_deadline(deadline: u64, rem_ptr: u64) -> i32 {
 /// 定时器堆睡眠公共路径： ??sleep_until + Blocked，注册定时器堆，让 ??CPU??/// 到期 ?tick_ap() 从堆弹出唤醒；无信号中断，rem 恒 ??0??
-    let Some(slot) = current_proc_slot() else { return ESRCH; };
     let tid = sched::current_tid();
     let pid = sched::current_pid();
     {
-        let mut procs = process::table_locked();
-        let Some(thread) = procs[slot].threads.iter_mut().find(|t| t.tid == tid) else {
+        let Some(()) = process::with_thread(pid, tid, |thread| {
+            thread.sleep_until = deadline;
+            thread.state = process::ThreadState::Blocked;
+            // 先撤销同线程全部残留条目再重臂:IRQ 路径的 cancel_for_try 拿不到
+            // 锁时会延迟到 sched 冲刷环,期间线程被虚假唤醒/重睡会双份入堆
+            // (1ms 轮询线程 = 每秒上千条陈旧条目,虚假唤醒 + 堆无界增长)。
+            // cancel_for 用完整锁(进程上下文,锁序 2->3 合法),保证 ≤1 条活条目。
+            crate::timer::cancel_for(pid, tid);
+            crate::timer::add(deadline, pid, tid);
+        }) else {
             return ESRCH;
         };
-        thread.sleep_until = deadline;
-        thread.state = process::ThreadState::Blocked;
-        // 先撤销同线程全部残留条目再重臂:IRQ 路径的 cancel_for_try 拿不到
-        // 锁时会延迟到 sched 冲刷环,期间线程被虚假唤醒/重睡会双份入堆
-        // (1ms 轮询线程 = 每秒上千条陈旧条目,虚假唤醒 + 堆无界增长)。
-        // cancel_for 用完整锁(进程上下文,锁序 2->3 合法),保证 ≤1 条活条目。
-        crate::timer::cancel_for(pid, tid);
-        crate::timer::add(deadline, pid, tid);
-        // 定时器堆（level 3）在进程表锁（level 2）内注册：锁 ?2?? 合法 ?        // 同锁内完成可避免「sleep_until 已置但堆无条目」的丢失唤醒窗口 ?
     }
     // Tickless: arm the local one-shot timer before blocking.  Without this
     // a 1ms nanosleep on an idle AP can sleep forever (no periodic tick).
     // 诊断：记录本线程的注册时刻（按 tid 归属，避免被其它进程的睡眠污染）。
     {
-        use crate::process::Thread;
-        let _ = core::mem::size_of::<Thread>();
-        let pid = crate::sched::current_pid();
-        let tid = crate::sched::current_tid();
         let now = crate::time::now_ns();
-        let mut procs = crate::process::table_locked();
-        if let Some(t) = procs
-            .iter_mut()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))
-        {
+        let _ = crate::process::with_thread(pid, tid, |t| {
             t.diag_arm = now;
             t.diag_dl = deadline;
             t.diag_woke = 0;
-        }
+        });
     }
     crate::sched::arm_timer_deadline_ns(deadline);
     // 请求重调度：返回路径（trap stub）把本线程切走；到期 ?tick_ap()

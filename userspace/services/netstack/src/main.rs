@@ -6,8 +6,8 @@
 //   net0-req app→栈:请求记录(u32 type | type0=egress [16B dst][16B src][payload]
 //                              | type1=bind announce [16B local])
 //   net0-res 栈→app:demux 记录 [16B dst(local)][16B src(remote)][payload]
-//   环布局(与内核 virtio_net::ShmRing 一致):64B 头(head/tail/cap/slot_size
-//   各 u32)+ 槽区,每槽 [u32 len][payload];SPSC,序号单调,槽 = seq % cap。
+//   环布局（V1）：唯一实现在 libioq::ring（64B 头 head/tail/cap/slot_size）。
+//   槽区每槽 [u32 len][payload]；SPSC，序号单调，槽 = seq % cap。
 //
 // 协议:smoltcp(以太网 medium)。UDP 对外:bind announce → 建 smoltcp
 // UDP socket;egress → 按 src 端口找 socket 发送;收包 → net0-res 交内核
@@ -20,7 +20,7 @@ use libsystem::api::{
 };
 use libsystem::util::{now_ms, sleep_ms};
 use smoltcp::iface::{Config, Interface, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Device, DeviceCapabilities, Loopback, Medium, RxToken, TxToken};
 // note: HardwareAddress / wire types re-exported from smoltcp::wire
 use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
@@ -31,18 +31,12 @@ const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 const GW_IP: [u8; 4] = [10, 0, 2, 2];
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 
-const RING_HDR: usize = 64;
+// ---- SHM 环（V1：布局/读写唯一实现在 libioq::ring） ----
 
-// ---- SHM 环(用户侧;布局与内核 ShmRing 一致) ----
-
+// V1：环布局/读写唯一实现在 libioq::ring。
 struct Ring {
-    base: usize,
-    cap: u32,
-    slot_size: u32,
-}
-
-struct RingTx<'a> {
-    base: &'a Ring,
+    inner: libioq::ring::Ring,
+    id: i64,
 }
 
 impl Ring {
@@ -55,70 +49,22 @@ impl Ring {
         if base <= 0 {
             return None;
         }
-        let base = base as usize;
-        unsafe {
-            let p = base as *const u32;
-            let cap = p.add(2).read_volatile();
-            let slot_size = p.add(3).read_volatile();
-            if cap == 0 || slot_size == 0 {
-                return None;
-            }
-            Some(Ring { base, cap, slot_size })
-        }
+        let inner = unsafe { libioq::ring::Ring::attach(base as usize) }?;
+        Some(Ring { inner, id })
     }
-    fn head(&self) -> u32 {
-        unsafe { (self.base as *const u32).add(0).read_volatile() }
-    }
-    fn tail(&self) -> u32 {
-        unsafe { (self.base as *const u32).add(1).read_volatile() }
-    }
-    fn set_tail(&self, v: u32) {
-        unsafe { (self.base as *mut u32).add(1).write_volatile(v) }
-    }
-    fn set_head(&self, v: u32) {
-        unsafe { (self.base as *mut u32).add(0).write_volatile(v) }
-    }
-    fn slot_ptr(&self, seq: u32) -> *mut u8 {
-        (self.base + RING_HDR + (seq % self.cap) as usize * self.slot_size as usize) as *mut u8
-    }
-    /// 读一条记录(读侧:net0-rx / net0-req)。
-    fn pop(&self, buf: &mut [u8]) -> Option<usize> {
-        let (head, tail) = (self.head(), self.tail());
-        if head == tail {
-            return None;
-        }
-        let slot = self.slot_ptr(tail);
-        let len = unsafe { (slot as *const u32).read_volatile() } as usize;
-        let n = len.min(buf.len());
-        unsafe {
-            core::ptr::copy_nonoverlapping(slot.add(4), buf.as_mut_ptr(), n);
-        }
-        self.set_tail(tail.wrapping_add(1));
-        Some(n)
-    }
-    /// 写一条记录(写侧:net0-tx / net0-res)。满返回 false(丢弃)。
-    fn push(&self, data: &[u8]) -> bool {
-        if data.len() + 4 > self.slot_size as usize {
-            return false;
-        }
-        let (head, tail) = (self.head(), self.tail());
-        if head.wrapping_sub(tail) >= self.cap {
-            return false;
-        }
-        let slot = self.slot_ptr(head);
-        unsafe {
-            (slot as *mut u32).write_volatile(data.len() as u32);
-            core::ptr::copy_nonoverlapping(data.as_ptr(), slot.add(4), data.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        }
-        self.set_head(head.wrapping_add(1));
-        true
-    }
-    // MAC:net0-rx 头 +16 起 6 字节(驱动创建时写入)
+    fn head(&self) -> u32 { self.inner.head() }
+    fn tail(&self) -> u32 { self.inner.tail() }
+    fn set_head(&self, v: u32) { self.inner.set_head(v) }
+    fn set_tail(&self, v: u32) { self.inner.set_tail(v) }
+    fn slot_ptr(&self, seq: u32) -> *mut u8 { self.inner.slot_ptr(seq) }
+    fn cap(&self) -> u32 { self.inner.cap() }
+    fn push(&self, data: &[u8]) -> bool { self.inner.push(data) }
+    fn pop(&self, buf: &mut [u8]) -> Option<usize> { self.inner.pop(buf) }
+    // MAC: net0-rx 头 +16 起 6 字节（驱动创建时写入）
     fn mac(&self) -> [u8; 6] {
         let mut m = [0u8; 6];
         unsafe {
-            core::ptr::copy_nonoverlapping((self.base + 16) as *const u8, m.as_mut_ptr(), 6);
+            core::ptr::copy_nonoverlapping((self.inner.base() + 16) as *const u8, m.as_mut_ptr(), 6);
         }
         m
     }
@@ -160,7 +106,7 @@ impl<'a> TxToken for NetTxToken<'a> {
     {
         let head = self.ring.head();
         let tail = self.ring.tail();
-        if head.wrapping_sub(tail) >= self.ring.cap {
+        if head.wrapping_sub(tail) >= self.ring.cap() {
             // 环满:f 仍需调用(smoltcp 语义),帧落丢弃缓冲
             let mut scratch = vec![0u8; len];
             return f(&mut scratch);
@@ -240,6 +186,7 @@ fn main() {
         }
     };
 
+    let ring_id = rx.id;
     let mut device = NetDevice { rx, tx };
     let mut iface = Interface::new(
         Config::new(HardwareAddress::Ethernet(EthernetAddress(mac).into())),
@@ -278,6 +225,20 @@ fn main() {
     }
 
     let mut sockets = SocketSet::new(vec![]);
+    // loopback interface（medium-ip）：TCP 自连/监听在同一 smoltcp 栈内完成，
+    // 使用独立 SocketSet，避免与网卡接口互相抢发同一 socket。
+    let mut lo_device = Loopback::new(Medium::Ip);
+    let mut lo_iface = Interface::new(
+        Config::new(HardwareAddress::Ip),
+        &mut lo_device,
+        SmolInstant::from_millis(now_ms() as i64),
+    );
+    lo_iface.update_ip_addrs(|addrs| {
+        addrs
+            .push(IpCidr::new(Ipv4Address::new(127, 0, 0, 1).into(), 8))
+            .unwrap();
+    });
+    let mut lo_sockets = SocketSet::new(vec![]);
     let mut udp_by_port: Vec<(u16, smoltcp::iface::SocketHandle)> = Vec::new();
 
     // TCP 连接表(M3b):id = 内核 socket 槽位(出站)/ netstack 分配(入站)。
@@ -288,10 +249,11 @@ fn main() {
         kind: u8,
         port: u16,
         reported: bool,
+        lo: bool,
         egress: Vec<Vec<u8>>,
     }
     let mut conns: Vec<TcpConn> = Vec::new();
-    let mut closing: Vec<smoltcp::iface::SocketHandle> = Vec::new();
+    let mut closing: Vec<(smoltcp::iface::SocketHandle, bool)> = Vec::new();
     // 入站 conn_id 基址:避开内核 socket 槽位号(出站 id = 内核槽位,号小)
     let mut next_conn: u32 = 0x4000;
     // 出站 TCP 临时端口(smoltcp connect 要求本地端口非 0,不像 BSD 自动分配)
@@ -332,6 +294,13 @@ fn main() {
         sa[2..4].copy_from_slice(&ep.port.to_le_bytes());
         sa
     }
+    /// 端点是否 loopback（TCP 走 lo_iface/lo_sockets）。
+    fn is_loop_ep(ep: &smoltcp::wire::IpEndpoint) -> bool {
+        match ep.addr {
+            IpAddress::Ipv4(a) => a.octets()[0] == 127,
+            _ => false,
+        }
+    }
     fn res_push(res: &Ring, parts: &[&[u8]]) {
         let mut rec = Vec::with_capacity(72);
         for p in parts {
@@ -342,9 +311,24 @@ fn main() {
 
     // 主循环
     let mut req_buf = [0u8; 4096];
+    let mut ring_check_ms = now_ms();
     loop {
         let now_ms = now_ms();
         let now = SmolInstant::from_millis(now_ms as i64);
+
+        // 驱动热重启：netdrv 重建同名环后 shm id 会变化。旧环已无人消费，
+        // 退出让 sysmgr 重启本服务（干净地重新 attach 新环）。
+        if now_ms.wrapping_sub(ring_check_ms) >= 1000 {
+            ring_check_ms = now_ms;
+            let cur = unsafe { devmgr_lookup(b"net0-rx\0".as_ptr() as *const libc::c_char) };
+            if cur > 0 && cur != ring_id {
+                klog(&format!(
+                    "[netstack] net0 ring changed ({} -> {}), restarting\n",
+                    ring_id, cur
+                ));
+                std::process::exit(0);
+            }
+        }
 
         // req 记录处理
         loop {
@@ -367,6 +351,22 @@ fn main() {
                     let dst_port = u16::from_le_bytes([req_buf[6], req_buf[7]]);
                     let dst_ip = [req_buf[20], req_buf[21], req_buf[22], req_buf[23]];
                     let payload = &req_buf[60..n];
+                    // loopback 由协议栈 owner 反射（N2）：内核不再直达。
+                    // 反射记录与网卡收包同格式（type=2），由内核按端口 demux。
+                    let family = u16::from_le_bytes([req_buf[4], req_buf[5]]);
+                    let is_loop = (family == 2 && dst_ip[0] == 127)
+                        || (family == 10
+                            && req_buf[8..23].iter().all(|&b| b == 0)
+                            && req_buf[23] == 1);
+                    if is_loop {
+                        let mut rec = Vec::with_capacity(4 + 56 + payload.len());
+                        rec.extend_from_slice(&2u32.to_le_bytes());
+                        rec.extend_from_slice(&req_buf[4..32]);
+                        rec.extend_from_slice(&req_buf[32..60]);
+                        rec.extend_from_slice(payload);
+                        res.push(&rec);
+                        continue;
+                    }
                     // 按 src 端口找 smoltcp UDP socket
                     let handle = match udp_by_port.iter().find(|(p, _)| *p == src_port) {
                         Some((_, h)) => *h,
@@ -415,28 +415,42 @@ fn main() {
                     let slot = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
                     let Some(remote) = endpoint_from_internal(&req_buf[8..36]) else { continue };
                     // 去重:内核 syscall 重放会重发同槽位 connect
-                    if conns.iter().any(|c| c.id == slot) {
+                    if conns.iter().any(|c| c.id == slot && c.kind == 0) {
                         continue;
                     }
-                    let s = tcp_socket_new();
-                    let h = sockets.add(s);
-                    let r = sockets.get_mut::<tcp::Socket>(h).connect(
-                        iface.context(),
-                        remote,
-                        smoltcp::wire::IpListenEndpoint {
-                            addr: None,
-                            port: {
-                                next_eph = 49152 + (next_eph - 49152 + 1) % 16384;
-                                next_eph as u16
-                            },
-                        },
-                    );
-                    if r.is_err() {
-                        klog("[netstack] tcp connect failed\n");
-                        sockets.remove(h);
-                        continue;
+                    let is_loop = is_loop_ep(&remote);
+                    next_eph = 49152 + (next_eph - 49152 + 1) % 16384;
+                    let local = smoltcp::wire::IpListenEndpoint {
+                        addr: None,
+                        port: next_eph as u16,
+                    };
+                    if is_loop {
+                        let h = lo_sockets.add(tcp_socket_new());
+                        let r = lo_sockets
+                            .get_mut::<tcp::Socket>(h)
+                            .connect(lo_iface.context(), remote, local);
+                        if r.is_err() {
+                            klog("[netstack] tcp loopback connect failed\n");
+                            lo_sockets.remove(h);
+                            continue;
+                        }
+                        conns.push(TcpConn {
+                            id: slot, h, kind: 0, port: 0, reported: false, lo: true, egress: vec![],
+                        });
+                    } else {
+                        let h = sockets.add(tcp_socket_new());
+                        let r = sockets
+                            .get_mut::<tcp::Socket>(h)
+                            .connect(iface.context(), remote, local);
+                        if r.is_err() {
+                            klog("[netstack] tcp connect failed\n");
+                            sockets.remove(h);
+                            continue;
+                        }
+                        conns.push(TcpConn {
+                            id: slot, h, kind: 0, port: 0, reported: false, lo: false, egress: vec![],
+                        });
                     }
-                    conns.push(TcpConn { id: slot, h, kind: 0, port: 0, reported: false, egress: vec![] });
                 }
                 4 => {
                     // TCP send:[4B][u32 slot][payload] → 入 conn 的 egress 队列
@@ -444,7 +458,7 @@ fn main() {
                         continue;
                     }
                     let id = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
-                    if let Some(c) = conns.iter_mut().find(|c| c.id == id) {
+                    if let Some(c) = conns.iter_mut().find(|c| c.id == id && c.kind == 0) {
                         c.egress.push(req_buf[8..n].to_vec());
                     }
                 }
@@ -457,12 +471,21 @@ fn main() {
                     let port = u16::from_le_bytes([req_buf[8], req_buf[9]]);
                     let mut s = tcp_socket_new();
                     if s.listen(port).is_err() {
-                        klog("[netstack] tcp listen failed
-");
+                        klog("[netstack] tcp listen failed\n");
                         continue;
                     }
                     let h = sockets.add(s);
-                    conns.push(TcpConn { id: slot, h, kind: 1, port, reported: false, egress: vec![] });
+                    conns.push(TcpConn {
+                        id: slot, h, kind: 1, port, reported: false, lo: false, egress: vec![],
+                    });
+                    // 同端口也在 loopback 接口上监听（唯一实现，双接口各一条）。
+                    let mut l = tcp_socket_new();
+                    if l.listen(port).is_ok() {
+                        let lh = lo_sockets.add(l);
+                        conns.push(TcpConn {
+                            id: slot, h: lh, kind: 1, port, reported: false, lo: true, egress: vec![],
+                        });
+                    }
                 }
                 9 => {
                     // TCP close:[4B][u32 slot]——优雅关闭:close() 让 smoltcp
@@ -472,21 +495,23 @@ fn main() {
                         continue;
                     }
                     let id = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
-                    if let Some(pos) = conns.iter().position(|c| c.id == id) {
+                    while let Some(pos) = conns.iter().position(|c| c.id == id) {
                         let mut c = conns.remove(pos);
+                        let set = if c.lo { &mut lo_sockets } else { &mut sockets };
                         if let Some(data) = if c.egress.is_empty() { None } else { Some(c.egress.remove(0)) } {
-                            let _ = sockets.get_mut::<tcp::Socket>(c.h).send_slice(&data);
+                            let _ = set.get_mut::<tcp::Socket>(c.h).send_slice(&data);
                         }
-                        sockets.get_mut::<tcp::Socket>(c.h).close();
-                        closing.push(c.h);
+                        set.get_mut::<tcp::Socket>(c.h).close();
+                        closing.push((c.h, c.lo));
                     }
                 }
                 _ => {}
             }
         }
 
-        // 协议处理
+        // 协议处理（两个接口；loopback 走 medium-ip 的 Loopback 设备）
         iface.poll(now, &mut device, &mut sockets);
+        lo_iface.poll(now, &mut lo_device, &mut lo_sockets);
 
         // 收到的 UDP → net0-res
         let mut rbuf = [0u8; 4096];
@@ -516,8 +541,14 @@ fn main() {
         // TCP 泵:①状态迁移上报(出站就绪 / listener 收到入连接)
         let mut i = 0;
         while i < conns.len() {
-            let st = sockets.get_mut::<tcp::Socket>(conns[i].h).state();
-            let (kind, reported) = (conns[i].kind, conns[i].reported);
+            let lo = conns[i].lo;
+            let st = if lo {
+                lo_sockets.get_mut::<tcp::Socket>(conns[i].h).state()
+            } else {
+                sockets.get_mut::<tcp::Socket>(conns[i].h).state()
+            };
+            let reported = conns[i].reported;
+            let kind = conns[i].kind;
             if st != tcp::State::Established {
                 i += 1;
                 continue;
@@ -525,7 +556,11 @@ fn main() {
             if kind == 0 && !reported {
                 // 出站连接就绪 → res type=8 [slot][local][remote]
                 let (local, remote) = {
-                    let s = sockets.get_mut::<tcp::Socket>(conns[i].h);
+                    let s = if lo {
+                        lo_sockets.get_mut::<tcp::Socket>(conns[i].h)
+                    } else {
+                        sockets.get_mut::<tcp::Socket>(conns[i].h)
+                    };
                     (
                         s.local_endpoint().map(|e| sockaddr_ep(&e)),
                         s.remote_endpoint().map(|e| sockaddr_ep(&e)),
@@ -539,7 +574,11 @@ fn main() {
                 // listener 收到入连接:上报 + 把已建立的 socket 迁移到新 conn,
                 // 并为 listener 重建监听 socket(继续收后续连接)
                 let (local, remote, lport) = {
-                    let s = sockets.get_mut::<tcp::Socket>(conns[i].h);
+                    let s = if lo {
+                        lo_sockets.get_mut::<tcp::Socket>(conns[i].h)
+                    } else {
+                        sockets.get_mut::<tcp::Socket>(conns[i].h)
+                    };
                     (
                         s.local_endpoint().map(|e| sockaddr_ep(&e)),
                         s.remote_endpoint().map(|e| sockaddr_ep(&e)),
@@ -556,22 +595,43 @@ fn main() {
                         &local,
                         &remote,
                     ]);
-                    let est = sockets.remove(conns[i].h);
-                    let nh = sockets.add(est);
-                    conns.push(TcpConn { id: conn_id, h: nh, kind: 0, port: 0, reported: true, egress: vec![] });
-                    let mut l = tcp_socket_new();
-                    let _ = l.listen(lport);
-                    conns[i].h = sockets.add(l);
+                    if lo {
+                        let est = lo_sockets.remove(conns[i].h);
+                        let nh = lo_sockets.add(est);
+                        conns.push(TcpConn {
+                            id: conn_id, h: nh, kind: 0, port: 0, reported: true, lo: true, egress: vec![],
+                        });
+                        let mut l = tcp_socket_new();
+                        let _ = l.listen(lport);
+                        conns[i].h = lo_sockets.add(l);
+                    } else {
+                        let est = sockets.remove(conns[i].h);
+                        let nh = sockets.add(est);
+                        conns.push(TcpConn {
+                            id: conn_id, h: nh, kind: 0, port: 0, reported: true, lo: false, egress: vec![],
+                        });
+                        let mut l = tcp_socket_new();
+                        let _ = l.listen(lport);
+                        conns[i].h = sockets.add(l);
+                    }
                 }
             }
             i += 1;
         }
 
         // 关闭换手:FIN 交换完成回到 Closed 后摘除 socket
-        closing.retain(|h| {
-            let st = sockets.get_mut::<tcp::Socket>(*h).state();
+        closing.retain(|(h, lo)| {
+            let st = if *lo {
+                lo_sockets.get_mut::<tcp::Socket>(*h).state()
+            } else {
+                sockets.get_mut::<tcp::Socket>(*h).state()
+            };
             if matches!(st, tcp::State::Closed) {
-                sockets.remove(*h);
+                if *lo {
+                    lo_sockets.remove(*h);
+                } else {
+                    sockets.remove(*h);
+                }
                 false
             } else {
                 true
@@ -581,7 +641,11 @@ fn main() {
         // TCP 泵:②egress 暂存重试 + 入站数据 → res type=3
         let mut rbuf_tcp = [0u8; 4096];
         conns.retain_mut(|c| {
-            let s = sockets.get_mut::<tcp::Socket>(c.h);
+            let s = if c.lo {
+                lo_sockets.get_mut::<tcp::Socket>(c.h)
+            } else {
+                sockets.get_mut::<tcp::Socket>(c.h)
+            };
             while !c.egress.is_empty() && s.state() == tcp::State::Established {
                 match s.send_slice(&c.egress[0]) {
                     Ok(0) => break, // tx 满,等下轮
@@ -606,12 +670,16 @@ fn main() {
             true
         });
 
-        // 下次 poll 时间
-        let delay = iface
+        // 下次 poll 时间（两个接口取最早）
+        let d1 = iface
             .poll_delay(now, &mut sockets)
             .map(|d| d.total_millis())
-            .unwrap_or(1)
-            .clamp(1, 20);
+            .unwrap_or(1);
+        let d2 = lo_iface
+            .poll_delay(now, &mut lo_sockets)
+            .map(|d| d.total_millis())
+            .unwrap_or(1);
+        let delay = d1.min(d2).clamp(1, 20);
         sleep_ms(delay);
         unsafe { driver_heartbeat(slot as u32) };
     }
@@ -644,8 +712,8 @@ impl Device for NetDevice {
         if head == tail {
             return None;
         }
-        let slot_off = RING_HDR + (tail % self.rx.cap) as usize * self.rx.slot_size as usize;
-        let len = unsafe { ((self.rx.base + slot_off) as *const u32).read_volatile() } as usize;
+        let slot = self.rx.slot_ptr(tail);
+        let len = unsafe { (slot as *const u32).read_volatile() } as usize;
         Some((
             NetRxToken { ring: &self.rx, tail, len },
             NetTxToken { ring: &self.tx },

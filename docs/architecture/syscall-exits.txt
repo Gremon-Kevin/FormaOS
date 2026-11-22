@@ -1,0 +1,10 @@
+# 允许包含 syscall 指令的路径前缀（唯一出口 + 引导例外）
+#
+# 规则：服务/应用/驱动/普通库不得直接执行 syscall，只能调用 libc/libsystem API。
+# 唯一实现：userspace/libs/libsystem/src/impl_x86_64.rs
+# 引导例外：动态链接器在 libsystem 加载前运行；测试 DSO 无法链接 libc。
+# 新增例外必须先写 ADR，并在此登记；CI 规则 R10 会扫描。
+
+userspace/libs/libsystem/
+userspace/libs/dynlinker/dynrt/
+userspace/libs/dynlib/

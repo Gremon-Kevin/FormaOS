@@ -13,7 +13,7 @@ pub const DEFAULT_PATH: &[u8] =
 // -----------------------------------------------------------------------
 // Limits
 // -----------------------------------------------------------------------
-pub const PROC_NAME_LEN: usize = 16;
+pub const PROC_NAME_LEN: usize = 64;
 /// Number of signals (1..=NSIG-1 valid; index 0 unused, POSIX-style).
 pub const NSIG: usize = 32;
 
@@ -64,7 +64,7 @@ impl SigInfo {
 /// Per-process environment block size (bytes).  Holds nul-terminated
 /// `KEY=VALUE` entries packed back-to-back (envp style).  Inherited on
 /// fork and preserved across exec (Unix semantics).
-pub const ENV_BYTES: usize = 4096;
+pub const ENV_BYTES: usize = 128 * 1024;
 /// Per-process kernel-stack size in 4-KiB frames.
 /// Must comfortably hold a trap frame and nested filesystem transaction
 /// buffers used while servicing syscalls.
@@ -317,13 +317,13 @@ pub struct Thread {
     /// poll(2) 有界超时的绝对截止（单调 ns，0 = 无在途 poll）。阻塞点会重放
     /// 整条 syscall，重放必须沿用同一个截止点，否则超时窗口被无限推后。
     pub poll_deadline_ns: u64,
-    /// 本次 poll 已重放次数（上限 2000）：任何重放活锁都在这里被掐断，
-    /// 退化成"按当前扫描结果返回"，绝不把 tty 的 poll 拖成整机挂死。
-    pub poll_replays: u16,
     /// nanosleep 的相对超时在重放间必须保持不变（0005 §12.81）：sh 的前台
     /// 等待每 5 ms 调一次 nanosleep，若重放重新计时，一次丢唤醒就能把 shell
     /// 永久挂在轮询里。0 = 无在途 nanosleep。
     pub nanosleep_deadline_ns: u64,
+    /// V8：clock_nanosleep 的独立完成槽 token（0 = 无）。结果状态在
+    /// `core::completion` 的槽池里，线程只持 token。
+    pub pending_completion: u64,
     /// Dynamic-loader read-side epoch; zero means quiescent.
     pub rtld_epoch: u64,
     pub exit_code: i32,
@@ -456,8 +456,8 @@ impl Thread {
             pselect_armed: false,
             sleep_until: 0,
             poll_deadline_ns: 0,
-            poll_replays: 0,
             nanosleep_deadline_ns: 0,
+            pending_completion: 0,
             rtld_epoch: 0,
             exit_code: 0,
             fpu_state: FpuState::zero(),
@@ -573,8 +573,8 @@ pub struct Process {
     pub threads: Vec<Thread>,
     pub page_dir: UserPageDir, // user page directory (CR3); invalid for kernel
     /// Environment block: packed nul-terminated `KEY=VALUE` entries.
-    pub env: [u8; ENV_BYTES],
-    pub env_len: u16,
+    pub env: Vec<u8>,
+    pub env_len: u32,
     // -------------------------------------------------------------------
     // POSIX signal state
     // -------------------------------------------------------------------
@@ -644,7 +644,7 @@ pub struct Process {
     /// 所属 bundle 实例 id（0 = 无；fpm 注册表权威）。
     pub bundle_instance: u32,
     /// exec 时整体注入的不可变权限策略；传统程序为基线策略。
-    pub bundle_policy: alloc::sync::Arc<crate::fpm::entry::PermissionPolicy>,
+    pub bundle_policy: alloc::sync::Arc<crate::bundle::entry::PermissionPolicy>,
 }
 
 impl Process {
@@ -672,7 +672,7 @@ impl Process {
             audit_cursor: 0,
             threads: Vec::new(),
             page_dir: UserPageDir::invalid(),
-            env: [0u8; ENV_BYTES],
+            env: Vec::new(),
             env_len: 0,
             sig_pending: 0,
             sig_blocked: 0,
@@ -701,7 +701,7 @@ impl Process {
             caps: Vec::new(),
             bundle_id: alloc::string::String::new(),
             bundle_instance: 0,
-            bundle_policy: alloc::sync::Arc::new(crate::fpm::entry::PermissionPolicy {
+            bundle_policy: alloc::sync::Arc::new(crate::bundle::entry::PermissionPolicy {
                 capabilities: 0,
                 raw_rules: alloc::vec::Vec::new(),
                 default_deny: false,
@@ -736,7 +736,7 @@ impl Process {
     /// (bytes after `=`) of the first matching `KEY=VALUE` entry.
     pub fn env_get(&self, key: &[u8]) -> Option<&[u8]> {
         let mut i = 0usize;
-        let len = self.env_len as usize;
+        let len = (self.env_len as usize).min(self.env.len());
         while i < len {
             // find end of this entry (nul)
             let start = i;
@@ -765,6 +765,15 @@ impl Process {
         if len + need > ENV_BYTES {
             return false;
         }
+        let target = len + need;
+        // env_remove 只缩小 env_len，不缩小 Vec；这里必须用 saturating_sub，
+        // 否则 "先 remove 再 set" 会 usize 下溢，try_reserve(巨大) 失败，
+        // 后续所有 setenv 都静默失败（服务身份 FORMA_SERVICE 丢失）。
+        let extra = target.saturating_sub(self.env.len());
+        if extra != 0 && self.env.try_reserve(extra).is_err() {
+            return false;
+        }
+        self.env.resize(target, 0);
         let mut p = len;
         self.env[p..p + key.len()].copy_from_slice(key);
         p += key.len();
@@ -774,7 +783,7 @@ impl Process {
         p += val.len();
         self.env[p] = 0;
         p += 1;
-        self.env_len = p as u16;
+        self.env_len = p as u32;
         true
     }
 
@@ -786,8 +795,7 @@ impl Process {
     /// Remove the entry (if any) matching `key`, compacting the block.
     fn env_remove(&mut self, key: &[u8]) {
         let mut i = 0usize;
-        let len = self.env_len as usize;
-        while i < len {
+        let len = self.env_len as usize;        while i < len {
             let start = i;
             while i < len && self.env[i] != 0 {
                 i += 1;
@@ -806,7 +814,7 @@ impl Process {
                 for k in 0..tail {
                     self.env[start + k] = self.env[next + k];
                 }
-                self.env_len = (start + tail) as u16;
+                self.env_len = (start + tail) as u32;
                 return;
             }
             i = next;

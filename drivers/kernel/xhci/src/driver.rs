@@ -1115,18 +1115,33 @@ pub fn hid_report_pop(kind_out: &mut u32, buf: &mut [u8; 8]) -> bool {
                 if HID_LAST_OK_NS == 0 {
                     HID_LAST_OK_NS = now;
                 }
-                // HCE/HSE 自愈（0005 §12.42）：控制器致命错误后事件环永久停摆
-                // → 键盘整次启动静默（现场 usbsts=0x8001040）。这里做控制器
-                // 级复位，复位成功后由 tick 的端口扫描重新枚举设备。
-                // 限频 10s，避免坏状态反复复位。
+                // HCE/HSE 自愈（0005 §12.42）：**只有控制器真的报了致命错误**
+                // （USBSTS.HCE/HSE）才复位。旧实现只看"2s 没有 HID 报表"——
+                // 而测试/无输入时 HID 本来就没有报表，于是每 10s 复位一次
+                // xHCI；本机的根文件系统正挂在这条 USB 控制器上（QEMU USB
+                // HARDDRIVE），周期复位会打断/丢失正在进行的块 I/O，表现为
+                // 偶发 EIO、输入停摆、命令回显到一半卡住。
                 {
                     static LAST_RECOVER_NS: AtomicU64 = AtomicU64::new(0);
                     let last = LAST_RECOVER_NS.load(AtomicOrdering::Relaxed);
                     if now.saturating_sub(last) > 10_000_000_000
                         && now.saturating_sub(HID_LAST_OK_NS) > 2_000_000_000
                     {
-                        LAST_RECOVER_NS.store(now, AtomicOrdering::Relaxed);
-                        let _ = recover_controller();
+                        let faulted = if let Some(g) = XHCI.try_lock() {
+                            g.as_ref()
+                                .map(|c| {
+                                    let usbsts = read32(c.base, 0x04);
+                                    // bit12=HCE（控制器错误），bit3=HSE（事件环满）
+                                    usbsts & ((1 << 12) | (1 << 3)) != 0
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if faulted {
+                            LAST_RECOVER_NS.store(now, AtomicOrdering::Relaxed);
+                            let _ = recover_controller();
+                        }
                     }
                 }
                 // 停滞 2 s 的定点取证：只拍"事件环此刻长什么样"这几行。
@@ -1256,7 +1271,7 @@ static mut HID_DIAG_N: u32 = 0;
 
 /// HID 现场 dump 开关（默认关闭，编译期消除）。排查"输入永久停"时置 true：
 /// 空闲 3s 后打事件环游标/cycle、游标处 TRB、各 HID 端点环 tail/cycle/TRB。
-const HID_DIAG: bool = true;
+const HID_DIAG: bool = false;
 
 /// 复活被退避的中断 IN 端点。
 ///

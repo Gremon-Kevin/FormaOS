@@ -42,18 +42,14 @@ fn sys_schedstat(pid: i32) -> u64 {
         return 0;
     }
     let pid = pid as u32;
-    process::with_table(|procs| {
-        for p in procs.iter() {
-            if p.pid == pid {
-                let mut sum = 0u64;
-                for t in p.threads.iter() {
-                    sum = sum.wrapping_add(t.runtime_ticks);
-                }
-                return sum;
-            }
+    process::with_process(pid, |p| {
+        let mut sum = 0u64;
+        for t in p.threads.iter() {
+            sum = sum.wrapping_add(t.runtime_ticks);
         }
-        0
+        sum
     })
+    .unwrap_or(0)
 }
 
 fn sys_last_sched(pid: i32) -> u64 {
@@ -65,21 +61,17 @@ fn sys_last_sched(pid: i32) -> u64 {
         return 0;
     }
     let pid = pid as u32;
-    process::with_table(|procs| {
-        for p in procs.iter() {
-            if p.pid == pid {
-                let mut last = 0u64;
-                for t in p.threads.iter() {
-                    if t.state == process::ThreadState::Free { continue; }
-                    if t.last_sched_tick > last {
-                        last = t.last_sched_tick;
-                    }
-                }
-                return last;
+    process::with_process(pid, |p| {
+        let mut last = 0u64;
+        for t in p.threads.iter() {
+            if t.state == process::ThreadState::Free { continue; }
+            if t.last_sched_tick > last {
+                last = t.last_sched_tick;
             }
         }
-        0
+        last
     })
+    .unwrap_or(0)
 }
 
 fn sys_sched_setaffinity(pid: i32, _len: u64, mask_ptr: u64) -> i32 {
@@ -105,15 +97,16 @@ fn sys_sched_setaffinity(pid: i32, _len: u64, mask_ptr: u64) -> i32 {
         return EINVAL;
     }
     let target = if pid <= 0 { crate::sched::current_pid() } else { pid as u32 };
-    let ok = process::with_table(|procs| {
-        let Some(p) = procs.iter_mut().find(|p| p.pid == target && p.is_alive()) else {
+    let ok = process::with_process(target, |p| {
+        if !p.is_alive() {
             return false;
-        };
+        }
         for t in p.threads.iter_mut() {
             t.affinity = mask;
         }
         true
-    });
+    })
+    .unwrap_or(false);
     if !ok {
         return ESRCH;
     }
@@ -125,14 +118,11 @@ fn sys_sched_getaffinity(pid: i32, _len: u64, mask_ptr: u64) -> i32 {
         return EFAULT;
     }
     let target = if pid <= 0 { crate::sched::current_pid() } else { pid as u32 };
-    let mask = process::with_table(|procs| {
-        procs
-            .iter()
-            .find(|p| p.pid == target && p.is_alive())
-            .and_then(|p| p.threads.first())
-            .map(|t| t.affinity)
-            .unwrap_or(u64::MAX)
-    });
+    let mask = process::with_process(target, |p| {
+        p.threads.first().map(|t| t.affinity)
+    })
+    .flatten()
+    .unwrap_or(u64::MAX);
     if mask == u64::MAX {
         return ESRCH;
     }
@@ -514,6 +504,22 @@ pub(crate) fn cancel_syscall_replay() {
     }
 }
 
+/// 有界等待被信号打断（`block_and_restart_syscall` 返回 EINTR）时，撤掉
+/// "重放整条 syscall"的 RIP 回退，把 EINTR 交回用户态。
+///
+/// 读路径在核内用"睡 100ms → 重试"实现阻塞；若把 EINTR 当普通失败直接
+/// `continue`，read 会被无限重启：用户态永远拿不到 EINTR，也就永远没机会
+/// 执行信号 trap 动作（现场：`kill -USR1 $$` 的 `GOT-USR1` 要等到下一次
+/// 按键才出现，`shscript` 偶发缺失）。
+pub(crate) fn interrupted_restart(r: i32) -> Option<i32> {
+    if r == EINTR {
+        cancel_syscall_replay();
+        Some(EINTR)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn block_and_restart_syscall() -> i32 {
     let fr = current_trapframe();
     let nr = if !fr.is_null() && unsafe { (*fr).cs } == crate::gdt::USER_CODE_SEL as u64 {
@@ -678,9 +684,7 @@ pub const ETIMEDOUT: i32 = -110;
 use process::{CapEntry, CapObject};
 
 fn proc_slot_for_pid(pid: u32) -> Option<usize> {
-    process::table_locked()
-        .iter()
-        .position(|p| p.pid == pid && p.state != ProcState::Free)
+    process::slot_of(pid)
 }
 
 /// 当前进程在进程表中的槽位。
@@ -709,87 +713,88 @@ pub(crate) fn current_proc_slot() -> Option<usize> {
 pub const FD_LIMIT: usize = 4096;
 
 pub(crate) fn alloc_fd(slot: usize) -> Option<usize> {
-    let mut procs = process::table_locked();
-    let max = procs[slot].sandbox.max_fds;
-    if max != 0 {
-        // max_fds counts additional descriptors, excluding stdio (0/1/2).
-        let used = procs[slot]
-            .caps
+    process::with_slot(slot, |p| {
+        let max = p.sandbox.max_fds;
+        if max != 0 {
+            // max_fds counts additional descriptors, excluding stdio (0/1/2).
+            let used = p.caps.iter().skip(3).filter(|e| !e.is_free()).count();
+            if used >= max as usize {
+                return None;
+            }
+        }
+        let nofile = {
+            let limit = p.rlimits[abi::resource::RLIMIT_NOFILE as usize].cur;
+            if limit == abi::resource::RLIM_INFINITY {
+                FD_LIMIT
+            } else {
+                (limit as usize).min(FD_LIMIT)
+            }
+        };
+        let scan = p.caps.len().min(nofile);
+        if let Some(i) = p.caps[3.min(scan)..scan]
             .iter()
-            .skip(3)
-            .filter(|e| !e.is_free())
-            .count();
-        if used >= max as usize {
+            .position(|e| e.is_free())
+            .map(|i| i + 3.min(scan))
+        {
+            return Some(i);
+        }
+        if p.caps.len() >= nofile {
             return None;
         }
-    }
-    let nofile = {
-        let limit = procs[slot].rlimits[abi::resource::RLIMIT_NOFILE as usize].cur;
-        if limit == abi::resource::RLIM_INFINITY {
-            FD_LIMIT
-        } else {
-            (limit as usize).min(FD_LIMIT)
-        }
-    };
-    let scan = procs[slot].caps.len().min(nofile);
-    if let Some(i) = procs[slot].caps[3.min(scan)..scan]
-        .iter()
-        .position(|e| e.is_free())
-        .map(|i| i + 3.min(scan))
-    {
-        return Some(i);
-    }
-    if procs[slot].caps.len() >= nofile {
-        return None;
-    }
-    procs[slot].caps.try_reserve(1).ok()?;
-    procs[slot].caps.push(CapEntry::free());
-    Some(procs[slot].caps.len() - 1)
+        p.caps.try_reserve(1).ok()?;
+        p.caps.push(CapEntry::free());
+        Some(p.caps.len() - 1)
+    })?
 }
 
 fn fd_entry(slot: usize, fd: usize) -> CapEntry {
-    process::table_locked()[slot]
-        .caps
-        .get(fd)
-        .cloned()
-        .unwrap_or_else(CapEntry::free)
+    process::with_slot(slot, |p| {
+        p.caps
+            .get(fd)
+            .cloned()
+            .unwrap_or_else(CapEntry::free)
+    })
+    .unwrap_or_else(CapEntry::free)
 }
 
 /// fd 级 exec-关闭位（CAP_CLOEXEC）。对任意 cap 类型统一生效。
 fn fd_set_cloexec_bit(slot: usize, fd: usize, on: bool) {
-    let mut procs = process::table_locked();
-    if let Some(e) = procs[slot].caps.get_mut(fd) {
-        e.set_cloexec(on);
-    }
+    let _ = process::with_slot(slot, |p| {
+        if let Some(e) = p.caps.get_mut(fd) {
+            e.set_cloexec(on);
+        }
+    });
 }
 
 /// fd 表项安装。返回 false = 扩容失败(条目**未**安装)——调用方必须据此
 /// 报错,不能返回一个从未安装的 fd(存量修复:此前扩容失败时静默跳过,
 /// dup2/F_DUPFD 仍返回 newfd,调用方拿到幽灵描述符)。
 fn set_fd_entry(slot: usize, fd: usize, entry: CapEntry) -> bool {
-    let mut procs = process::table_locked();
-    let len = procs[slot].caps.len();
-    if fd >= len {
-        if procs[slot].caps.try_reserve(fd + 1 - len).is_err() {
-            return false;
+    process::with_slot(slot, |p| {
+        let len = p.caps.len();
+        if fd >= len {
+            if p.caps.try_reserve(fd + 1 - len).is_err() {
+                return false;
+            }
+            p.caps.resize_with(fd + 1, CapEntry::free);
         }
-        procs[slot].caps.resize_with(fd + 1, CapEntry::free);
-    }
-    match procs[slot].caps.get_mut(fd) {
-        Some(dst) => {
-            *dst = entry;
-            true
+        match p.caps.get_mut(fd) {
+            Some(dst) => {
+                *dst = entry;
+                true
+            }
+            None => false,
         }
-        None => false,
-    }
+    })
+    .unwrap_or(false)
 }
 
 fn pop_escape_byte(slot: usize) -> Option<u8> {
-    process::table_locked()[slot].esc.pop()
+    process::with_slot(slot, |p| p.esc.pop())?
 }
 
 fn set_escape_bytes(slot: usize, bytes: &[u8]) {
-    process::table_locked()[slot].esc.fill(bytes);
+    let _ = process::with_slot(slot, |p| p.esc.fill(bytes));
 }
 
 // -----------------------------------------------------------------------
@@ -865,9 +870,7 @@ fn try_swap_in(pd: &vmm::UserPageDir, vmas: &[vmm::Vma], virt: u64) -> Option<cr
 /// VMA，进而在已解除映射的地址上重新分配页（复活映射 + 泄漏帧）。逐页重新
 /// 取锁保证每一页看到的 VMA 表都是当前的。
 fn with_user_space<R>(pid: u32, f: impl FnOnce(&vmm::UserPageDir, &[vmm::Vma]) -> R) -> Option<R> {
-    let procs = process::table_locked();
-    let proc = procs.iter().find(|p| p.pid == pid)?;
-    Some(f(&proc.page_dir, &proc.vmas))
+    process::with_process(pid, |proc| f(&proc.page_dir, &proc.vmas))
 }
 
 fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
@@ -875,33 +878,37 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
         return Err(EFAULT);
     }
     let pid = sched::current_pid();
-    // 字符串有界（路径 ≤ MAX_PATH），持锁跨越它有界且极短，保持原语义最稳。
-    let procs = process::table_locked();
-    let proc = procs.iter().find(|p| p.pid == pid).ok_or(EFAULT)?;
-    // syscall 入口：保存用户 CR3，切内核页表，分发后恢复。
+    // V8：不再持进程表锁跨用户拷贝。逐页解析（锁内只做页表走查），
+    // 页内整块拷贝在锁外完成。
     let cur_cr3: u64;
-    // dispatch 返回后恢复 page_dir 对应的 CR3。
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_cr3); }
     let cr3_pd = vmm::UserPageDir { phys: (cur_cr3 & !0xFFF) as u64, pcid: 0 };
-    for i in 0..out.len() {
-        let va = match virt.checked_add(i as u64) {
+    let mut done = 0usize;
+    while done < out.len() {
+        let va = match virt.checked_add(done as u64) {
             Some(v) => v,
             None => return Err(EFAULT),
         };
         if va < vmm::USER_BASE || va >= vmm::USER_MAX {
             return Err(EINVAL);
         }
-        let phys = match resolve_user_phys(&cr3_pd, &proc.page_dir, &proc.vmas, va) {
-        // demand-paging 缺页由 VMA 决定权限；此处仅转发。
-            Some(p) => p,
-            None => return Err(EFAULT),
+        let phys = match with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va)) {
+            Some(Some(p)) => p,
+            _ => return Err(EFAULT),
         };
-        let ch = unsafe { vmm::under_kern_pd(|| *vmm::phys_win(phys)) };
-        // phys_win 的 identity 指针仅在内核 CR3 下可靠。
-        out[i] = ch;
-        if ch == 0 {
-            return Ok(i);
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (out.len() - done).min(0x1000 - page_off);
+        unsafe {
+            let src = vmm::phys_win(phys) as *const u8;
+            for k in 0..chunk {
+                let ch = *src.add(k);
+                out[done + k] = ch;
+                if ch == 0 {
+                    return Ok(done + k);
+                }
+            }
         }
+        done += chunk;
     }
     Err(EINVAL)
 }
@@ -996,6 +1003,7 @@ use sys_fs::{
     sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
     sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
     sys_fs_mkfs, sys_vol_mount, sys_vol_name, sys_vol_scan, sys_vol_umount,
+    sys_mount, sys_umount,
 };
 use sys_fs::{
     sys_chdir, sys_close, sys_close_range, sys_creat, sys_fchdir, sys_fstat, sys_getcwd, sys_getdents, sys_mkdir,
@@ -1195,10 +1203,17 @@ pub fn dispatch(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 
 }
 
 fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    // Keep the dispatcher number in the ABI's native register width. The
-    // canonical table remains u32, and comparisons below widen those values.
+    // 号空间是 u32（见 shared/abi）。寄存器里的高位若是脏值，绝不能截断后
+    // 命中一个合法号：先判越界，再进入表分发。
+    if nr > u32::MAX as u64 {
+        return (ENOSYS as i64) as u64;
+    }
     crate::prof::syscall_hit(nr);
     crate::prof::syscall_ring(nr, a);
+    // FPM 收尾：进程退出后 refcount 归零的 PendingUninstall 条目由 fpmd 删除。
+    if (abi::SYS_BUNDLE_PREPARE..=abi::SYS_BUNDLE_INSTALL_SYSTEM_INDEX).contains(&(nr as u32)) {
+        crate::bundle::syscalls::reap_flush();
+    }
 
     // Sandbox enforcement is checked only for security-sensitive calls so the
     // ordinary read/write path does not take the process-table lock twice.
@@ -1227,68 +1242,68 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         let len = copy_user_str(ptr, &mut pbuf)?;
         alloc::string::String::from_utf8(pbuf[..len].to_vec()).map_err(|_| EFAULT)
     };
-    let ret: i32 = match nr {
-        n if n == abi::SYS_EXIT as u64 => sys_exit(a as i32),
-        n if n == abi::SYS_FORK as u64 => {
+    let ret: i32 = match nr as u32 {
+        abi::SYS_EXIT => sys_exit(a as i32),
+        abi::SYS_FORK => {
             let t0 = crate::time::now_ns();
             let r = sys_fork();
             // 启动遥测:fork 耗时(µs)。
             crate::flight::trace(23, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
         }
-        n if n == abi::SYS_EXECVE as u64 => {
+        abi::SYS_EXECVE => {
             let t0 = crate::time::now_ns();
             let r = sys_exec(a, b, c);
             // 成功的 exec 不返回(enter_user);此 trace 只覆盖失败路径。
             crate::flight::trace(24, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
         }
-        n if n == abi::SYS_READ as u64 => sys_read(a as u32, b, c as u32),
-        n if n == abi::SYS_WRITE as u64 => sys_write(a as u32, b, c as u32),
-        n if n == abi::SYS_OPEN as u64 => {
+        abi::SYS_READ => sys_read(a as u32, b, c as u32),
+        abi::SYS_WRITE => sys_write(a as u32, b, c as u32),
+        abi::SYS_OPEN => {
             let t0 = crate::time::now_ns();
             let r = sys_open(a, b as u32, c as u32);
             // 启动遥测:open(含路径解析)耗时(µs)。
             crate::flight::trace(25, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
         }
-        n if n == abi::SYS_OPENAT as u64 => sys_openat(a as i32, b, c as u32, d as u32),
-        n if n == abi::SYS_MKDIRAT as u64 => sys_mkdirat(a as i32, b, c as u32),
-        n if n == abi::SYS_CLOSE as u64 => sys_close(a as u32),
-        n if n == abi::SYS_CLOSE_RANGE as u64 => sys_close_range(a as u32, b as u32, c as u32),
-        n if n == abi::SYS_WAIT as u64 => sys_wait(a),
-        n if n == abi::SYS_CREAT as u64 => sys_creat(a),
-        n if n == abi::SYS_UNLINK as u64 => sys_unlink(a),
-        n if n == abi::SYS_CHDIR as u64 => sys_chdir(a),
-        n if n == abi::SYS_MKNOD as u64 => sys_mknod(a as i32, b, c as u32),
-        n if n == abi::SYS_GETPID as u64 => sched::current_pid() as i32,
-        n if n == abi::SYS_GETUID as u64 => crate::security::current().ruid as i32,
-        n if n == abi::SYS_ACCESS as u64 => sys_access(a, b as u32),
-        n if n == abi::SYS_GETGID as u64 => crate::security::current().rgid as i32,
-        n if n == abi::SYS_UMASK as u64 => sys_umask(a as u32),
-        n if n == abi::SYS_KILL as u64 => sys_kill(a as i32, b as u32),
-        n if n == abi::SYS_SIGQUEUE as u64 => sys_sigqueue(a as i32, b as u32, c),
-        n if n == abi::SYS_SIGEVENT as u64 => sys_sigevent(a as i32, b as u32, c, d as i32),
-        n if n == abi::SYS_RENAME as u64 => sys_rename(a, b),
-        n if n == abi::SYS_MKDIR as u64 => sys_mkdir(a, b as u32),
-        n if n == abi::SYS_RMDIR as u64 => sys_rmdir(a),
-        n if n == abi::SYS_DUP as u64 => sys_dup(a as u32),
-        n if n == abi::SYS_PIPE as u64 => sys_pipe(a),
-        n if n == abi::SYS_TTY_COL as u64 => crate::vga::WRITER.get().cursor().1 as i32,
-        n if n == abi::SYS_GETENV as u64 => sys_getenv(a, b, c as u32),
-        n if n == abi::SYS_SETENV as u64 => sys_setenv(a, b),
-        n if n == abi::SYS_UNSETENV as u64 => sys_unsetenv(a),
-        n if n == abi::SYS_SIGACTION as u64 => sys_sigaction(a as u32, b),
-        n if n == abi::SYS_IOCTL as u64 => sys_ioctl(a as u32, b, c),
-        n if n == abi::SYS_SETPGID as u64 => sys_setpgid(a as u32, b as u32),
-        n if n == abi::SYS_GETPGRP as u64 => sys_getpgrp(),
-        n if n == abi::SYS_SETSID as u64 => sys_setsid(),
-        n if n == abi::SYS_GETPGID as u64 => sys_getpgid(a as u32),
-        n if n == abi::SYS_GETSID as u64 => sys_getsid(a as u32),
-        n if n == abi::SYS_TCGETPGRP as u64 => sys_tcgetpgrp(a as u32),
-        n if n == abi::SYS_TCSETPGRP as u64 => sys_tcsetpgrp(a as u32, b as u32),
-        n if n == abi::SYS_DUP2 as u64 => sys_dup2(a as u32, b as u32),
-        n if n == abi::SYS_GETPPID as u64 => {
+        abi::SYS_OPENAT => sys_openat(a as i32, b, c as u32, d as u32),
+        abi::SYS_MKDIRAT => sys_mkdirat(a as i32, b, c as u32),
+        abi::SYS_CLOSE => sys_close(a as u32),
+        abi::SYS_CLOSE_RANGE => sys_close_range(a as u32, b as u32, c as u32),
+        abi::SYS_WAIT => sys_wait(a),
+        abi::SYS_CREAT => sys_creat(a),
+        abi::SYS_UNLINK => sys_unlink(a),
+        abi::SYS_CHDIR => sys_chdir(a),
+        abi::SYS_MKNOD => sys_mknod(a as i32, b, c as u32),
+        abi::SYS_GETPID => sched::current_pid() as i32,
+        abi::SYS_GETUID => crate::security::current().ruid as i32,
+        abi::SYS_ACCESS => sys_access(a, b as u32),
+        abi::SYS_GETGID => crate::security::current().rgid as i32,
+        abi::SYS_UMASK => sys_umask(a as u32),
+        abi::SYS_KILL => sys_kill(a as i32, b as u32),
+        abi::SYS_SIGQUEUE => sys_sigqueue(a as i32, b as u32, c),
+        abi::SYS_SIGEVENT => sys_sigevent(a as i32, b as u32, c, d as i32),
+        abi::SYS_RENAME => sys_rename(a, b),
+        abi::SYS_MKDIR => sys_mkdir(a, b as u32),
+        abi::SYS_RMDIR => sys_rmdir(a),
+        abi::SYS_DUP => sys_dup(a as u32),
+        abi::SYS_PIPE => sys_pipe(a),
+        abi::SYS_TTY_COL => crate::vga::WRITER.get().cursor().1 as i32,
+        abi::SYS_GETENV => sys_getenv(a, b, c as u32),
+        abi::SYS_SETENV => sys_setenv(a, b),
+        abi::SYS_UNSETENV => sys_unsetenv(a),
+        abi::SYS_SIGACTION => sys_sigaction(a as u32, b),
+        abi::SYS_IOCTL => sys_ioctl(a as u32, b, c),
+        abi::SYS_SETPGID => sys_setpgid(a as u32, b as u32),
+        abi::SYS_GETPGRP => sys_getpgrp(),
+        abi::SYS_SETSID => sys_setsid(),
+        abi::SYS_GETPGID => sys_getpgid(a as u32),
+        abi::SYS_GETSID => sys_getsid(a as u32),
+        abi::SYS_TCGETPGRP => sys_tcgetpgrp(a as u32),
+        abi::SYS_TCSETPGRP => sys_tcsetpgrp(a as u32, b as u32),
+        abi::SYS_DUP2 => sys_dup2(a as u32, b as u32),
+        abi::SYS_GETPPID => {
             let pid = sched::current_pid();
             process::table_locked()
                 .iter()
@@ -1296,9 +1311,9 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 .map(|p| p.ppid as i32)
                 .unwrap_or(0)
         }
-        n if n == abi::SYS_RTC_READ as u64 => sys_rtc_read(a, b as u32),
-        n if n == abi::SYS_SYSLOG as u64 => sys_syslog(a as i32, b, c as usize),
-        n if n == abi::SYS_REBOOT as u64 => {
+        abi::SYS_RTC_READ => sys_rtc_read(a, b as u32),
+        abi::SYS_SYSLOG => sys_syslog(a as i32, b, c as usize),
+        abi::SYS_REBOOT => {
             // 兼容旧 ABI:无参数 = 关机;新语义 a=1 = 重启。
             if a == 1 {
                 crate::acpi::reboot();
@@ -1306,251 +1321,298 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 crate::acpi::power_off();
             }
         }
-        n if n == abi::SYS_STAT as u64 => sys_stat(a, b),
-        n if n == abi::SYS_FSTAT as u64 => sys_fstat(a as u32, b),
-        n if n == abi::SYS_CHMOD as u64 => sys_chmod(a, b as u32),
-        n if n == abi::SYS_STAT_META as u64 => sys_stat_meta(a, b),
-        n if n == abi::SYS_FSTAT_META as u64 => sys_fstat_meta(a as u32, b),
-        n if n == abi::SYS_FSTATAT as u64 => sys_fstatat(a as i32, b, c, d as u32),
-        n if n == abi::SYS_UNLINKAT as u64 => sys_unlinkat(a as i32, b, c as u32),
-        n if n == abi::SYS_FACCESSAT as u64 => sys_faccessat(a as i32, b, c as u32, d as u32),
-        n if n == abi::SYS_FCHMODAT as u64 => sys_fchmodat(a as i32, b, c as u32, d as u32),
-        n if n == abi::SYS_FCHOWNAT as u64 => sys_fchownat(a as i32, b, c as u32, d as u32, e as u32),
-        n if n == abi::SYS_RENAMEAT as u64 => sys_renameat(a as i32, b, c as i32, d),
-        n if n == abi::SYS_FCHDIR as u64 => sys_fchdir(a as u32),
-        n if n == abi::SYS_SYMLINK as u64 => sys_symlink(a, b as i32, c),
-        n if n == abi::SYS_LINK as u64 => sys_link(a as i32, b, c as i32, d),
-        n if n == abi::SYS_FCNTL as u64 => sys_fs::sys_fcntl(a as u32, b as u32, c),
-        n if n == abi::SYS_READLINK as u64 => sys_readlink(a as i32, b, c, d as u32),
-        n if n == abi::SYS_UTIMENSAT as u64 => sys_fs::sys_utimensat(a as i32, b, c, d as u32),
-        n if n == abi::SYS_FUTIMENS as u64 => sys_fs::sys_futimens(a as u32, b),
-        n if n == abi::SYS_SETUID as u64 => sys_setuid(a as u32),
-        n if n == abi::SYS_SETGID as u64 => sys_setgid(a as u32),
-        n if n == abi::SYS_SYSTEM_WRITE as u64 => sys_system_write(a as u32),
-        n if n == abi::SYS_GETEUID as u64 => crate::security::current().euid as i32,
-        n if n == abi::SYS_GETEGID as u64 => crate::security::current().egid as i32,
-        n if n == abi::SYS_GETRLIMIT as u64 => sys_getrlimit(a as u32, b),
-        n if n == abi::SYS_PRLIMIT64 as u64 => sys_prlimit64(a as i32, b as u32, c, d),
-        n if n == abi::SYS_GETGROUPS as u64 => sys_getgroups(a as u32, b),
-        n if n == abi::SYS_SETGROUPS as u64 => sys_setgroups(a as u32, b),
-        n if n == abi::SYS_SETEUID as u64 => sys_seteuid(a as u32),
-        n if n == abi::SYS_SETEGID as u64 => sys_setegid(a as u32),
-        n if n == abi::SYS_SETREUID as u64 => sys_setreuid(a as u32, b as u32),
-        n if n == abi::SYS_SETREGID as u64 => sys_setregid(a as u32, b as u32),
-        n if n == abi::SYS_SETRESUID as u64 => sys_setresuid(a as u32, b as u32, c as u32),
-        n if n == abi::SYS_SETRESGID as u64 => sys_setresgid(a as u32, b as u32, c as u32),
-        n if n == abi::SYS_GETRESUID as u64 => sys_getresuid(a, b, c),
-        n if n == abi::SYS_GETRESGID as u64 => sys_getresgid(a, b, c),
-        n if n == abi::SYS_MUNMAP as u64 => sys_munmap(a, b),
-        n if n == abi::SYS_FTRUNCATE as u64 => sys_ftruncate(a as u32, b),
-        n if n == abi::SYS_WAIT4 as u64 => sys_waitpid(a as i32, b, c as u32),
-        n if n == abi::SYS_SIGRETURN as u64 => sys_sigreturn(),
-        n if n == abi::SYS_CLONE as u64 => sys_clone(a, b, c),
-        n if n == abi::SYS_MPROTECT as u64 => sys_mprotect(a, b, c as u32),
-        n if n == abi::SYS_SIGPROCMASK as u64 => sys_sigprocmask(a as u32, b as u32),
-        n if n == abi::SYS_SIGRESTORER as u64 => sys_sigrestorer(a),
-        n if n == abi::SYS_ARCH_PRCTL as u64 => sys_arch_prctl(a, b),
-        n if n == abi::SYS_RTLD_REGISTER_FINI as u64 => sys_rtld_register_fini(a),
-        n if n == abi::SYS_RTLD_REGISTER_TLS as u64 => sys_rtld_register_tls(a, b, c, d, e, f),
-        n if n == abi::SYS_RTLD_UNREGISTER_TLS as u64 => sys_rtld_unregister_tls(a),
-        n if n == abi::SYS_RTLD_ROLLBACK_TLS as u64 => sys_rtld_rollback_tls(a),
-        n if n == abi::SYS_RTLD_ENTER as u64 => sys_rtld_enter(a, b),
-        n if n == abi::SYS_RTLD_MAP_LIBRARY_PAGE as u64 => sys_rtld_map_library_page(a, b, c),
-        n if n == abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE as u64 => sys_rtld_map_shared_image_page(a, b, c, d),
-        n if n == abi::SYS_RTLD_MAP_LIBRARY_PAGES as u64 => return sys_rtld_map_library_pages(a, b, c, d) as i64 as u64,
-        n if n == abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES as u64 => {
+        abi::SYS_STAT => sys_stat(a, b),
+        abi::SYS_FSTAT => sys_fstat(a as u32, b),
+        abi::SYS_CHMOD => sys_chmod(a, b as u32),
+        abi::SYS_STAT_META => sys_stat_meta(a, b),
+        abi::SYS_FSTAT_META => sys_fstat_meta(a as u32, b),
+        abi::SYS_FSTATAT => sys_fstatat(a as i32, b, c, d as u32),
+        abi::SYS_UNLINKAT => sys_unlinkat(a as i32, b, c as u32),
+        abi::SYS_FACCESSAT => sys_faccessat(a as i32, b, c as u32, d as u32),
+        abi::SYS_FCHMODAT => sys_fchmodat(a as i32, b, c as u32, d as u32),
+        abi::SYS_FCHOWNAT => sys_fchownat(a as i32, b, c as u32, d as u32, e as u32),
+        abi::SYS_RENAMEAT => sys_renameat(a as i32, b, c as i32, d),
+        abi::SYS_FCHDIR => sys_fchdir(a as u32),
+        abi::SYS_SYMLINK => sys_symlink(a, b as i32, c),
+        abi::SYS_LINK => sys_link(a as i32, b, c as i32, d),
+        abi::SYS_FCNTL => sys_fs::sys_fcntl(a as u32, b as u32, c),
+        abi::SYS_READLINK => sys_readlink(a as i32, b, c, d as u32),
+        abi::SYS_UTIMENSAT => sys_fs::sys_utimensat(a as i32, b, c, d as u32),
+        abi::SYS_FUTIMENS => sys_fs::sys_futimens(a as u32, b),
+        abi::SYS_SETUID => sys_setuid(a as u32),
+        abi::SYS_SETGID => sys_setgid(a as u32),
+        abi::SYS_SYSTEM_WRITE => sys_system_write(a as u32),
+        abi::SYS_GETEUID => crate::security::current().euid as i32,
+        abi::SYS_GETEGID => crate::security::current().egid as i32,
+        abi::SYS_GETRLIMIT => sys_getrlimit(a as u32, b),
+        abi::SYS_PRLIMIT64 => sys_prlimit64(a as i32, b as u32, c, d),
+        abi::SYS_GETGROUPS => sys_getgroups(a as u32, b),
+        abi::SYS_SETGROUPS => sys_setgroups(a as u32, b),
+        abi::SYS_SETEUID => sys_seteuid(a as u32),
+        abi::SYS_SETEGID => sys_setegid(a as u32),
+        abi::SYS_SETREUID => sys_setreuid(a as u32, b as u32),
+        abi::SYS_SETREGID => sys_setregid(a as u32, b as u32),
+        abi::SYS_SETRESUID => sys_setresuid(a as u32, b as u32, c as u32),
+        abi::SYS_SETRESGID => sys_setresgid(a as u32, b as u32, c as u32),
+        abi::SYS_GETRESUID => sys_getresuid(a, b, c),
+        abi::SYS_GETRESGID => sys_getresgid(a, b, c),
+        abi::SYS_MUNMAP => sys_munmap(a, b),
+        abi::SYS_FTRUNCATE => sys_ftruncate(a as u32, b),
+        abi::SYS_WAIT4 => sys_waitpid(a as i32, b, c as u32),
+        abi::SYS_SIGRETURN => sys_sigreturn(),
+        abi::SYS_CLONE => sys_clone(a, b, c),
+        abi::SYS_MPROTECT => sys_mprotect(a, b, c as u32),
+        abi::SYS_SIGPROCMASK => sys_sigprocmask(a as u32, b as u32),
+        abi::SYS_SIGRESTORER => sys_sigrestorer(a),
+        abi::SYS_ARCH_PRCTL => sys_arch_prctl(a, b),
+        abi::SYS_RTLD_REGISTER_FINI => sys_rtld_register_fini(a),
+        abi::SYS_RTLD_REGISTER_TLS => sys_rtld_register_tls(a, b, c, d, e, f),
+        abi::SYS_RTLD_UNREGISTER_TLS => sys_rtld_unregister_tls(a),
+        abi::SYS_RTLD_ROLLBACK_TLS => sys_rtld_rollback_tls(a),
+        abi::SYS_RTLD_ENTER => sys_rtld_enter(a, b),
+        abi::SYS_RTLD_MAP_LIBRARY_PAGE => sys_rtld_map_library_page(a, b, c),
+        abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGE => sys_rtld_map_shared_image_page(a, b, c, d),
+        abi::SYS_RTLD_MAP_LIBRARY_PAGES => return sys_rtld_map_library_pages(a, b, c, d) as i64 as u64,
+        abi::SYS_RTLD_MAP_SHARED_IMAGE_PAGES => {
             return sys_rtld_map_shared_image_pages(a, b, c, d, e) as i64 as u64
         }
-        n if n == abi::SYS_RTLD_TLS_MODULE_OFFSET as u64 => return sys_rtld_tls_module_offset(a),
-        n if n == abi::SYS_RTLD_EPOCH as u64 => return sys_rtld_epoch(a, b),
-        n if n == abi::SYS_VOL_MOUNT as u64 => return sys_vol_mount(a as u32) as i64 as u64,
-        n if n == abi::SYS_VOL_UMOUNT as u64 => return sys_vol_umount(a) as i64 as u64,
-        n if n == abi::SYS_VOL_NAME as u64 => {
+        abi::SYS_RTLD_TLS_MODULE_OFFSET => return sys_rtld_tls_module_offset(a),
+        abi::SYS_RTLD_EPOCH => return sys_rtld_epoch(a, b),
+        abi::SYS_VOL_MOUNT => return sys_vol_mount(a as u32) as i64 as u64,
+        abi::SYS_VOL_UMOUNT => return sys_vol_umount(a) as i64 as u64,
+        abi::SYS_VOL_NAME => {
             return sys_vol_name(a as u32, b, c as u32) as i64 as u64
         }
-        n if n == abi::SYS_VOL_SCAN as u64 => return sys_vol_scan() as i64 as u64,
-        n if n == abi::SYS_POINTER_POLL as u64 => return sys_pointer_poll() as i64 as u64,
-        n if n == abi::SYS_FS_MKFS as u64 => return sys_fs_mkfs(a as u32, b) as i64 as u64,
+        abi::SYS_VOL_SCAN => return sys_vol_scan() as i64 as u64,
+        abi::SYS_MOUNT => return sys_mount(a, b) as i64 as u64,
+        abi::SYS_UMOUNT => return sys_umount(a) as i64 as u64,
+        abi::SYS_POINTER_POLL => return sys_pointer_poll() as i64 as u64,
+        abi::SYS_FS_MKFS => return sys_fs_mkfs(a as u32, b) as i64 as u64,
         // ---- 用户态 USB 外设类驱动(usbdrv 服务专用,root) ----
-        n if n == abi::SYS_UDRV_HID_READ as u64 => {
+        abi::SYS_UDRV_HID_READ => {
             return sys_udrv::sys_udrv_hid_read(a, b) as i64 as u64
         }
-        n if n == abi::SYS_UDRV_INPUT_INJECT as u64 => {
+        abi::SYS_UDRV_INPUT_INJECT => {
             return sys_udrv::sys_udrv_input_inject(a, b, c) as i64 as u64
         }
-        n if n == abi::SYS_UDRV_DBG_PRINT as u64 => {
+        abi::SYS_UDRV_DBG_PRINT => {
             return sys_udrv::sys_udrv_dbg_print(a, b as u32) as i64 as u64
         }
-        n if n == abi::SYS_SCHED_GETPARAM as u64 => sys_sched_getparam(a as u32, b),
-        n if n == abi::SYS_SCHED_SETSCHEDULER as u64 => sys_sched_setscheduler(a as u32, b as u32, c),
-        n if n == abi::SYS_SCHED_GETSCHEDULER as u64 => sys_sched_getscheduler(a as u32),
-        n if n == abi::SYS_SCHED_YIELD as u64 => {
+        abi::SYS_UDRV_PCI_INFO => {
+            return sys_udrv::sys_udrv_pci_info(a, b, c, d) as i64 as u64
+        }
+        abi::SYS_UDRV_DOMAIN_CREATE => {
+            return sys_udrv::sys_udrv_domain_create(a) as i64 as u64
+        }
+        abi::SYS_UDRV_DEVICE_GRANT => {
+            return sys_udrv::sys_udrv_device_grant(a, b) as i64 as u64
+        }
+        abi::SYS_UDRV_DEVICE_CLAIM => {
+            return sys_udrv::sys_udrv_device_claim(a) as i64 as u64
+        }
+        abi::SYS_UDRV_DEVICE_RELEASE => {
+            return sys_udrv::sys_udrv_device_release(a) as i64 as u64
+        }
+        abi::SYS_UDRV_DEVICE_GRANT_CLASS => {
+            return sys_udrv::sys_udrv_device_grant_class(a, b) as i64 as u64
+        }
+        abi::SYS_UDRV_MMIO_MAP => {
+            return sys_udrv::sys_udrv_mmio_map(a, b, c) as u64
+        }
+        abi::SYS_UDRV_DMA_ALLOC => {
+            return sys_udrv::sys_udrv_dma_alloc(a, b, c, d) as i64 as u64
+        }
+        abi::SYS_UDRV_DMA_FREE => {
+            return sys_udrv::sys_udrv_dma_free(a, b) as i64 as u64
+        }
+        abi::SYS_UDRV_DMA_SYNC => {
+            return sys_udrv::sys_udrv_dma_sync(a, b) as i64 as u64
+        }
+        abi::SYS_UDRV_IRQ_SUBSCRIBE => {
+            return sys_udrv::sys_udrv_irq_subscribe(a, b) as i64 as u64
+        }
+        abi::SYS_UDRV_IRQ_WAIT => {
+            return sys_udrv::sys_udrv_irq_wait(a) as i64 as u64
+        }
+        abi::SYS_UDRV_PCI_CFG_READ => {
+            return sys_udrv::sys_udrv_pci_cfg_read(a, b, c) as u64
+        }
+        abi::SYS_UDRV_PCI_CFG_WRITE => {
+            return sys_udrv::sys_udrv_pci_cfg_write(a, b, c, d) as i64 as u64
+        }
+        abi::SYS_NET_RES_DELIVER => {
+            return sys_udrv::sys_net_res_deliver(a, b) as i64 as u64
+        }
+        abi::SYS_SCHED_GETPARAM => sys_sched_getparam(a as u32, b),
+        abi::SYS_SCHED_SETSCHEDULER => sys_sched_setscheduler(a as u32, b as u32, c),
+        abi::SYS_SCHED_GETSCHEDULER => sys_sched_getscheduler(a as u32),
+        abi::SYS_SCHED_YIELD => {
             sched::sched_yield_current();
             0
         }
-        n if n == abi::SYS_GETCWD as u64 => sys_getcwd(a, b as u32),
-        n if n == abi::SYS_SCHED_SETPARAM as u64 => sys_sched_setparam(a as u32, b as u32),
-        n if n == abi::SYS_FUTEX as u64 => sys_futex(a, b as i32, c as i32, d, e, f),
-        n if n == abi::SYS_GETDENTS64 as u64 => sys_getdents(a as u32, b, c as u32),
-        n if n == abi::SYS_GETPROCS as u64 => sys_getprocs(a, b as u32),
-        n if n == abi::SYS_KSTAT as u64 => sys_kstat(a),
-        n if n == abi::SYS_SLABSTAT as u64 => sys_slabstat(a),
-        n if n == abi::SYS_PROC_INFO as u64 => sys_proc_info(a as u32, b),
-        n if n == abi::SYS_PROC_ENV as u64 => sys_proc_env(a as u32, b, c as u32),
-        n if n == abi::SYS_CLOCK_GETTIME as u64 => sys_clock_gettime(a as u32, b),
-        n if n == abi::SYS_NANOSLEEP as u64 => sys_nanosleep(a, b),
-        n if n == abi::SYS_CLOCK_NANOSLEEP as u64 => return sys_clock_nanosleep(a as u32, b as u32, c, d) as i64 as u64,
-        n if n == abi::SYS_POLL as u64 => sys_poll(a, b as u32, c as i32),
-        n if n == abi::SYS_SELECT as u64 => sys_select(a as u32, b, c, d, e),
-        n if n == abi::SYS_EXIT_GROUP as u64 => sys_exit(a as i32),
-        n if n == abi::SYS_GETTID as u64 => sched::current_tid() as i32,
-        n if n == abi::SYS_THREAD_EXIT as u64 => sys_thread_exit(a as i32),
-        n if n == abi::SYS_PORT_CREATE as u64 => sys_port_create(a as u32),
-        n if n == abi::SYS_PORT_SEND as u64 => sys_port_send(a as u32, b, c as u32, d, e as u32),
-        n if n == abi::SYS_PORT_RECV as u64 => sys_port_recv(a as u32, b, c as u32, d, e as u32),
-        n if n == abi::SYS_PORT_TRYRECV as u64 => sys_port_tryrecv(a as u32, b, c as u32),
-        n if n == abi::SYS_PORT_RECV_TIMEOUT as u64 => sys_port_recv_timeout(a as u32, b, c as u32, d, e as u32, f as u32),
-        n if n == abi::SYS_PORT_CREATE_EX as u64 => sys_port_create_ex(a as u32, b as u32),
-        n if n == abi::SYS_PORT_SEND_EX as u64 => sys_port_send_ex(a as u32, b, c as u32, d, e as u32, f as u32),
-        n if n == abi::SYS_SIGNAL_CREATE as u64 => sys_sig_create(a as u32),
-        n if n == abi::SYS_SIGNAL_POST as u64 => sys_sig_post(a as u32),
-        n if n == abi::SYS_SIGNAL_WAIT as u64 => sys_sig_wait(a as u32),
-        n if n == abi::SYS_SIGNAL_TRYWAIT as u64 => sys_sig_trywait(a as u32),
-        n if n == abi::SYS_SHM_CREATE as u64 => sys_shm_create(a),
-        n if n == abi::SYS_SHM_MAP as u64 => return sys_shm_map(a as u32),
-        n if n == abi::SYS_SHM_OPEN as u64 => sys_shm_open(a, b as u32, c as u32),
-        n if n == abi::SYS_SHM_UNLINK as u64 => sys_shm_unlink(a),
-        n if n == abi::SYS_MLOCK as u64 => sys_mlock(a, b),
-        n if n == abi::SYS_MUNLOCK as u64 => sys_munlock(a, b),
-        n if n == abi::SYS_MLOCKALL as u64 => sys_mlockall(a as u32),
-        n if n == abi::SYS_MUNLOCKALL as u64 => sys_munlockall(),
-        n if n == abi::SYS_SIGNAL_WAIT_TO as u64 => sys_sig_wait_to(a as u32, b),
-        n if n == abi::SYS_SIGNAL_VALUE as u64 => sys_sig_value(a as u32),
-        n if n == abi::SYS_SEM_OPEN as u64 => sys_sem_open(a, b as u32, c as u32, d as u32),
-        n if n == abi::SYS_SEM_UNLINK as u64 => sys_sem_unlink(a),
-        n if n == abi::SYS_MQ_OPEN as u64 => sys_mq_open(a, b as u32, c as u32, d as u32, e as u32),
-        n if n == abi::SYS_MQ_SEND as u64 => sys_mq_send(a as u32, b, c as u32, d as u32),
-        n if n == abi::SYS_MQ_RECV as u64 => sys_mq_recv(a as u32, b, c as u32, d, e),
-        n if n == abi::SYS_MQ_NOTIFY as u64 => sys_mq_notify(a as u32, b as u32, c, d as u32),
-        n if n == abi::SYS_MQ_TIMEDSEND as u64 => sys_mq_timedsend(a as u32, b, c as u32, d as u32, e),
-        n if n == abi::SYS_MQ_UNLINK as u64 => sys_mq_unlink(a),
-        n if n == abi::SYS_MQ_GETATTR as u64 => sys_mq_getattr(a as u32, b),
-        n if n == abi::SYS_SIGACTION_EX as u64 => sys_sigaction_ex(a as u32, b, c as u32),
-        n if n == abi::SYS_SIGALTSTACK as u64 => sys_sigaltstack(a, b),
-        n if n == abi::SYS_TIME_DIAG as u64 => sys_time_diag(a),
-        n if n == abi::SYS_PSELECT as u64 => {
+        abi::SYS_GETCWD => sys_getcwd(a, b as u32),
+        abi::SYS_SCHED_SETPARAM => sys_sched_setparam(a as u32, b as u32),
+        abi::SYS_FUTEX => sys_futex(a, b as i32, c as i32, d, e, f),
+        abi::SYS_GETDENTS64 => sys_getdents(a as u32, b, c as u32),
+        abi::SYS_GETPROCS => sys_getprocs(a, b as u32),
+        abi::SYS_KSTAT => sys_kstat(a),
+        abi::SYS_SLABSTAT => sys_slabstat(a),
+        abi::SYS_PROC_INFO => sys_proc_info(a as u32, b),
+        abi::SYS_PROC_ENV => sys_proc_env(a as u32, b, c as u32),
+        abi::SYS_CLOCK_GETTIME => sys_clock_gettime(a as u32, b),
+        abi::SYS_NANOSLEEP => sys_nanosleep(a, b),
+        abi::SYS_CLOCK_NANOSLEEP => return sys_clock_nanosleep(a as u32, b as u32, c, d) as i64 as u64,
+        abi::SYS_POLL => sys_poll(a, b as u32, c as i32),
+        abi::SYS_SELECT => sys_select(a as u32, b, c, d, e),
+        abi::SYS_EXIT_GROUP => sys_exit(a as i32),
+        abi::SYS_GETTID => sched::current_tid() as i32,
+        abi::SYS_THREAD_EXIT => sys_thread_exit(a as i32),
+        abi::SYS_PORT_CREATE => sys_port_create(a as u32),
+        abi::SYS_PORT_SEND => sys_port_send(a as u32, b, c as u32, d, e as u32),
+        abi::SYS_PORT_RECV => sys_port_recv(a as u32, b, c as u32, d, e as u32),
+        abi::SYS_PORT_TRYRECV => sys_port_tryrecv(a as u32, b, c as u32),
+        abi::SYS_PORT_RECV_TIMEOUT => sys_port_recv_timeout(a as u32, b, c as u32, d, e as u32, f as u32),
+        abi::SYS_PORT_CREATE_EX => sys_port_create_ex(a as u32, b as u32),
+        abi::SYS_PORT_SEND_EX => sys_port_send_ex(a as u32, b, c as u32, d, e as u32, f as u32),
+        abi::SYS_SIGNAL_CREATE => sys_sig_create(a as u32),
+        abi::SYS_SIGNAL_POST => sys_sig_post(a as u32),
+        abi::SYS_SIGNAL_WAIT => sys_sig_wait(a as u32),
+        abi::SYS_SIGNAL_TRYWAIT => sys_sig_trywait(a as u32),
+        abi::SYS_SHM_CREATE => sys_shm_create(a),
+        abi::SYS_SHM_MAP => return sys_shm_map(a as u32),
+        abi::SYS_SHM_OPEN => sys_shm_open(a, b as u32, c as u32),
+        abi::SYS_SHM_UNLINK => sys_shm_unlink(a),
+        abi::SYS_MLOCK => sys_mlock(a, b),
+        abi::SYS_MUNLOCK => sys_munlock(a, b),
+        abi::SYS_MLOCKALL => sys_mlockall(a as u32),
+        abi::SYS_MUNLOCKALL => sys_munlockall(),
+        abi::SYS_SIGNAL_WAIT_TO => sys_sig_wait_to(a as u32, b),
+        abi::SYS_SIGNAL_VALUE => sys_sig_value(a as u32),
+        abi::SYS_SEM_OPEN => sys_sem_open(a, b as u32, c as u32, d as u32),
+        abi::SYS_SEM_UNLINK => sys_sem_unlink(a),
+        abi::SYS_MQ_OPEN => sys_mq_open(a, b as u32, c as u32, d as u32, e as u32),
+        abi::SYS_MQ_SEND => sys_mq_send(a as u32, b, c as u32, d as u32),
+        abi::SYS_MQ_RECV => sys_mq_recv(a as u32, b, c as u32, d, e),
+        abi::SYS_MQ_NOTIFY => sys_mq_notify(a as u32, b as u32, c, d as u32),
+        abi::SYS_MQ_TIMEDSEND => sys_mq_timedsend(a as u32, b, c as u32, d as u32, e),
+        abi::SYS_MQ_UNLINK => sys_mq_unlink(a),
+        abi::SYS_MQ_GETATTR => sys_mq_getattr(a as u32, b),
+        abi::SYS_SIGACTION_EX => sys_sigaction_ex(a as u32, b, c as u32),
+        abi::SYS_SIGALTSTACK => sys_sigaltstack(a, b),
+        abi::SYS_TIME_DIAG => sys_time_diag(a),
+        abi::SYS_PSELECT => {
             sys_pselect(a as u32, b, c, d, e, f)
         }
-        n if n == abi::SYS_SHM_UNMAP as u64 => sys_shm_unmap(a as u32),
-        n if n == abi::SYS_SHM_GET_ATTRS as u64 => sys_shm_get_attrs(a as u32, b),
-        n if n == abi::SYS_SHM_RESIZE as u64 => sys_shm_resize(a as u32, b),
-        n if n == abi::SYS_NS_CREATE as u64 => sys_ns_create(a),
-        n if n == abi::SYS_NS_REGISTER as u64 => sys_ns_register(a as u32, b as u32),
-        n if n == abi::SYS_NS_LOOKUP as u64 => sys_ns_lookup(a, b),
-        n if n == abi::SYS_NS_LIST as u64 => sys_ns_list(a, b as u32),
-        n if n == abi::SYS_NS_WATCH as u64 => sys_ns_watch(a as u32, b as u32),
-        n if n == abi::SYS_NS_SET_INFO as u64 => sys_ns_set_info(a as u32, b, c as u32, d, e as u32),
-        n if n == abi::SYS_NS_LIST_EX as u64 => sys_ns_list_ex(a, b as u32),
-        n if n == abi::SYS_NS_UNREGISTER as u64 => sys_ns_unregister(a as u32),
-        n if n == abi::SYS_CAP_CLOSE as u64 => sys_cap_close(a as u32),
-        n if n == abi::SYS_CAP_CLONE as u64 => sys_cap_clone(a as u32),
-        n if n == abi::SYS_CAP_GET_TYPE as u64 => sys_cap_get_type(a as u32),
-        n if n == abi::SYS_PORT_SETOPT as u64 => sys_port_setopt(a as u32, b as u32),
-        n if n == abi::SYS_PORT_ACCEPT as u64 => sys_port_accept(a as u32, b),
-        n if n == abi::SYS_PORT_POLL as u64 => sys_port_poll(a as u32),
-        n if n == abi::SYS_SHM_CREATE_EX as u64 => sys_shm_create_ex(a, b as u32),
-        n if n == abi::SYS_SHM_GET_ATTRS_EX as u64 => sys_shm_get_attrs_ex(a as u32, b),
-        n if n == abi::SYS_CAP_CLONE_RIGHTS as u64 => sys_cap_clone_rights(a as u32, b as u32),
-        n if n == abi::SYS_CAP_QUERY as u64 => sys_cap_query(a as u32, b),
-        n if n == abi::SYS_CAP_RESTRICT as u64 => sys_cap_restrict(a as u32, b as u32),
-        n if n == abi::SYS_CAP_GRANT as u64 || n == abi::SYS_CAP_TRANSFER as u64 => {
+        abi::SYS_SHM_UNMAP => sys_shm_unmap(a as u32),
+        abi::SYS_SHM_GET_ATTRS => sys_shm_get_attrs(a as u32, b),
+        abi::SYS_SHM_RESIZE => sys_shm_resize(a as u32, b),
+        abi::SYS_NS_CREATE => sys_ns_create(a),
+        abi::SYS_NS_REGISTER => sys_ns_register(a as u32, b as u32),
+        abi::SYS_NS_LOOKUP => sys_ns_lookup(a, b),
+        abi::SYS_NS_LIST => sys_ns_list(a, b as u32),
+        abi::SYS_NS_WATCH => sys_ns_watch(a as u32, b as u32),
+        abi::SYS_NS_SET_INFO => sys_ns_set_info(a as u32, b, c as u32, d, e as u32),
+        abi::SYS_NS_LIST_EX => sys_ns_list_ex(a, b as u32),
+        abi::SYS_NS_UNREGISTER => sys_ns_unregister(a as u32),
+        abi::SYS_CAP_CLOSE => sys_cap_close(a as u32),
+        abi::SYS_CAP_CLONE => sys_cap_clone(a as u32),
+        abi::SYS_CAP_GET_TYPE => sys_cap_get_type(a as u32),
+        abi::SYS_PORT_SETOPT => sys_port_setopt(a as u32, b as u32),
+        abi::SYS_PORT_ACCEPT => sys_port_accept(a as u32, b),
+        abi::SYS_PORT_POLL => sys_port_poll(a as u32),
+        abi::SYS_SHM_CREATE_EX => sys_shm_create_ex(a, b as u32),
+        abi::SYS_SHM_GET_ATTRS_EX => sys_shm_get_attrs_ex(a as u32, b),
+        abi::SYS_CAP_CLONE_RIGHTS => sys_cap_clone_rights(a as u32, b as u32),
+        abi::SYS_CAP_QUERY => sys_cap_query(a as u32, b),
+        abi::SYS_CAP_RESTRICT => sys_cap_restrict(a as u32, b as u32),
+        abi::SYS_CAP_GRANT | abi::SYS_CAP_TRANSFER => {
             sys_cap_grant(a as u32, b as i32, c)
         }
-        n if n == abi::SYS_CAP_REVOKE as u64 => sys_cap_revoke(a as u32),
-        n if n == abi::SYS_SANDBOX_CREATE as u64 => {
+        abi::SYS_CAP_REVOKE => sys_cap_revoke(a as u32),
+        abi::SYS_SANDBOX_CREATE => {
             sys_sandbox_create(a as u32, b as u32)
         }
-        n if n == abi::SYS_SANDBOX_ENTER as u64 => sys_sandbox_enter(a as u32),
-        n if n == abi::SYS_SANDBOX_SET_POLICY as u64 => {
+        abi::SYS_SANDBOX_ENTER => sys_sandbox_enter(a as u32),
+        abi::SYS_SANDBOX_SET_POLICY => {
             sys_sandbox_set_policy(a as u32, b as u32, c as u32)
         }
-        n if n == abi::SYS_SANDBOX_QUERY_POLICY as u64 => sys_sandbox_query(a as u32, b),
-        n if n == abi::SYS_AUDIT_OPEN as u64 => sys_audit_open(a as u32),
-        n if n == abi::SYS_AUDIT_READ as u64 => sys_audit_read(a, b as u32),
-        n if n == abi::SYS_AUDIT_SET_FILTER as u64 => sys_audit_set_filter(a as u32),
-        n if n == abi::SYS_PRIVILEGE_DROP as u64 => sys_privilege_drop(a as u32),
-        n if n == abi::SYS_CRED_GET as u64 => sys_cred_get(a),
-        n if n == abi::SYS_GETRANDOM as u64 => sys_getrandom(a, b as u32, c as u32),
-        n if n == abi::SYS_NS_REGISTER_NAMED as u64 => sys_ns_register_named(a as u32, b, c as u32),
-        n if n == abi::SYS_NS_LOOKUP_IN as u64 => sys_ns_lookup_in(a as u32, b, c),
-        n if n == abi::SYS_SCHEDSTAT as u64 => return sys_schedstat(a as i32),
-        n if n == abi::SYS_SWAPOUT as u64 => return sys_swapout() as u64,
-        n if n == abi::SYS_DEVMGR_DEVLIST as u64 => return sys_devmgr_devlist(a, b as u32) as u64,
-        n if n == abi::SYS_DEVMGR_DRIVER_REGISTER as u64 => return sys_devmgr_driver_register(a, b as u32) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_DRIVER_HEARTBEAT as u64 => return sys_devmgr_heartbeat(a as usize) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_EVENTS as u64 => return sys_devmgr_events(a, b as u32) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_HB_AGE as u64 => return sys_devmgr_hb_age(a as usize) as u64,
-        n if n == abi::SYS_DEVMGR_DRIVER_UNREGISTER as u64 => return sys_devmgr_driver_unregister(a as usize) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_SET_STATE as u64 => return sys_devmgr_set_state(a as usize, b as u32) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_SHM_CREATE as u64 => return sys_devmgr_shm_create(a, b) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_ATTACH as u64 => return sys_devmgr_shm_attach(a) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_LOOKUP as u64 => return sys_devmgr_shm_lookup(a) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_SVC_REGISTER as u64 => return sys_svc_register(a, b) as i64 as u64,
-        n if n == abi::SYS_DEVMGR_SVC_QUERY as u64 => return sys_svc_query(a) as i64 as u64,
-        n if n == abi::SYS_KMOD_STATUS as u64 => return sys_kmod_status(a, b as u32) as i64 as u64,
-        n if n == abi::SYS_KMOD_LOAD as u64 => return sys_kmod_load(a) as i64 as u64,
-        n if n == abi::SYS_KMOD_UNLOAD as u64 => return sys_kmod_unload(a) as i64 as u64,
-        n if n == abi::SYS_KMOD_BIND as u64 => return sys_kmod_bind(a) as i64 as u64,
-        n if n == abi::SYS_KMOD_UNBIND as u64 => return sys_kmod_unbind(a) as i64 as u64,
-        n if n == abi::SYS_KMOD_RESET as u64 => return sys_kmod_reset(a) as i64 as u64,
-        n if n == abi::SYS_PTY_ALLOC as u64 => return sys_pty_alloc(a, b as u32, c as u32) as i64 as u64,
-        n if n == abi::SYS_PTY_QUERY as u64 => return sys_pty_query(a, b as u32, c as u32) as i64 as u64,
-        n if n == abi::SYS_PTY_OPEN_SLAVE as u64 => return sys_pty_open_slave(a as u32, b as u32) as i64 as u64,
-        n if n == abi::SYS_CONSOLE_WRITE as u64 => return sys_console_write(a, b as u32) as i64 as u64,
-        n if n == abi::SYS_FB_INFO as u64 => return sys_fb_info(a, b as u32) as i64 as u64,
-        n if n == abi::SYS_FB_BLIT as u64 => {
+        abi::SYS_SANDBOX_QUERY_POLICY => sys_sandbox_query(a as u32, b),
+        abi::SYS_AUDIT_OPEN => sys_audit_open(a as u32),
+        abi::SYS_AUDIT_READ => sys_audit_read(a, b as u32),
+        abi::SYS_AUDIT_SET_FILTER => sys_audit_set_filter(a as u32),
+        abi::SYS_PRIVILEGE_DROP => sys_privilege_drop(a as u32),
+        abi::SYS_CRED_GET => sys_cred_get(a),
+        abi::SYS_GETRANDOM => sys_getrandom(a, b as u32, c as u32),
+        abi::SYS_NS_REGISTER_NAMED => sys_ns_register_named(a as u32, b, c as u32),
+        abi::SYS_NS_LOOKUP_IN => sys_ns_lookup_in(a as u32, b, c),
+        abi::SYS_SCHEDSTAT => return sys_schedstat(a as i32),
+        abi::SYS_SWAPOUT => return sys_swapout() as u64,
+        abi::SYS_DEVMGR_DEVLIST => return sys_devmgr_devlist(a, b as u32) as u64,
+        abi::SYS_DEVMGR_DRIVER_REGISTER => return sys_devmgr_driver_register(a, b as u32) as i64 as u64,
+        abi::SYS_DEVMGR_DRIVER_HEARTBEAT => return sys_devmgr_heartbeat(a as usize) as i64 as u64,
+        abi::SYS_DEVMGR_EVENTS => return sys_devmgr_events(a, b as u32) as i64 as u64,
+        abi::SYS_DEVMGR_HB_AGE => return sys_devmgr_hb_age(a as usize) as u64,
+        abi::SYS_DEVMGR_DRIVER_UNREGISTER => return sys_devmgr_driver_unregister(a as usize) as i64 as u64,
+        abi::SYS_DEVMGR_SET_STATE => return sys_devmgr_set_state(a as usize, b as u32) as i64 as u64,
+        abi::SYS_DEVMGR_SHM_CREATE => return sys_devmgr_shm_create(a, b) as i64 as u64,
+        abi::SYS_DEVMGR_ATTACH => return sys_devmgr_shm_attach(a) as i64 as u64,
+        abi::SYS_DEVMGR_LOOKUP => return sys_devmgr_shm_lookup(a) as i64 as u64,
+        abi::SYS_DEVMGR_SVC_REGISTER => return sys_svc_register(a, b) as i64 as u64,
+        abi::SYS_DEVMGR_SVC_QUERY => return sys_svc_query(a) as i64 as u64,
+        abi::SYS_KMOD_STATUS => return sys_kmod_status(a, b as u32) as i64 as u64,
+        abi::SYS_KMOD_LOAD => return sys_kmod_load(a) as i64 as u64,
+        abi::SYS_KMOD_UNLOAD => return sys_kmod_unload(a) as i64 as u64,
+        abi::SYS_KMOD_BIND => return sys_kmod_bind(a) as i64 as u64,
+        abi::SYS_KMOD_UNBIND => return sys_kmod_unbind(a) as i64 as u64,
+        abi::SYS_KMOD_RESET => return sys_kmod_reset(a) as i64 as u64,
+        abi::SYS_PTY_ALLOC => return sys_pty_alloc(a, b as u32, c as u32) as i64 as u64,
+        abi::SYS_PTY_QUERY => return sys_pty_query(a, b as u32, c as u32) as i64 as u64,
+        abi::SYS_PTY_OPEN_SLAVE => return sys_pty_open_slave(a as u32, b as u32) as i64 as u64,
+        abi::SYS_CONSOLE_WRITE => return sys_console_write(a, b as u32) as i64 as u64,
+        abi::SYS_FB_INFO => return sys_fb_info(a, b as u32) as i64 as u64,
+        abi::SYS_FB_BLIT => {
             let r = sys_fs::sys_fb_blit(a, b, c);
             // 统一符号扩展 64 位 errno(此前 & 0xFFFFFFFF 零扩展:原始 syscall
             // 消费者按 rax<0 判错会把 0xFFFFFFEA 当成功)。
             return (r as i64) as u64;
         },
-        n if n == abi::SYS_FB_TAKEOVER as u64 => {
+        abi::SYS_FB_TAKEOVER => {
             let r = sys_fs::sys_fb_takeover();
             return (r as i64) as u64;
         },
-        n if n == abi::SYS_FB_RELEASE as u64 => {
+        abi::SYS_FB_RELEASE => {
             let r = sys_fs::sys_fb_release();
             return (r as i64) as u64;
         },
-        n if n == abi::SYS_FB_SNAPSHOT as u64 => {
+        abi::SYS_FB_SNAPSHOT => {
             return sys_fs::sys_fb_snapshot(a, b as u32) as i64 as u64;
         },
-    n if n == abi::SYS_SCHED_SETAFFINITY as u64 => return sys_sched_setaffinity(a as i32, b, c) as i64 as u64,
-    n if n == abi::SYS_SCHED_GETAFFINITY as u64 => return sys_sched_getaffinity(a as i32, b, c) as i64 as u64,
-    n if n == abi::SYS_LAST_SCHED as u64 => return sys_last_sched(a as i32) as i64 as u64,
-    n if n == abi::SYS_TIMERFD_CREATE as u64 => return sys_timerfd_create(a as u32, b as u32) as i64 as u64,
-    n if n == abi::SYS_TIMERFD_SETTIME as u64 => return sys_timerfd_settime(a as u32, b as u32, c, d) as i64 as u64,
-    n if n == abi::SYS_TIMERFD_GETTIME as u64 => return sys_timerfd_gettime(a as u32, b) as i64 as u64,
-    n if n == abi::SYS_BOOT_LOG_DUMP as u64 => return sys_fs::sys_boot_log_dump(a as u64, b as u32) as i64 as u64,
-    n if n == abi::SYS_CHOWN as u64 => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
-    n if n == abi::SYS_LCHOWN as u64 => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
-    n if n == abi::SYS_FSYNC as u64 => return sys_fs::sys_fsync(a as u32) as i64 as u64,
-    n if n == abi::SYS_REBOOT_HARD as u64 => { crate::acpi::reboot(); }
-    n if n == abi::SYS_FLOCK as u64 => return sys_fs::sys_flock(a as u32, b as u32) as i64 as u64,
-    n if n == abi::SYS_FCHMOD as u64 => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
-    n if n == abi::SYS_FCHOWN as u64 => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
-    n if n == abi::SYS_RESIZE as u64 => return sys_fs::sys_resize(a) as i64 as u64,
-    n if n == abi::SYS_IOQ_SUBMIT as u64 => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
-        n if n == abi::SYS_MSYNC as u64 => {
+    abi::SYS_SCHED_SETAFFINITY => return sys_sched_setaffinity(a as i32, b, c) as i64 as u64,
+    abi::SYS_SCHED_GETAFFINITY => return sys_sched_getaffinity(a as i32, b, c) as i64 as u64,
+    abi::SYS_LAST_SCHED => return sys_last_sched(a as i32) as i64 as u64,
+    abi::SYS_TIMERFD_CREATE => return sys_timerfd_create(a as u32, b as u32) as i64 as u64,
+    abi::SYS_TIMERFD_SETTIME => return sys_timerfd_settime(a as u32, b as u32, c, d) as i64 as u64,
+    abi::SYS_TIMERFD_GETTIME => return sys_timerfd_gettime(a as u32, b) as i64 as u64,
+    abi::SYS_BOOT_LOG_DUMP => return sys_fs::sys_boot_log_dump(a as u64, b as u32) as i64 as u64,
+    abi::SYS_CHOWN => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
+    abi::SYS_LCHOWN => return sys_fs::sys_chown(a, b as u32, c as u32) as i64 as u64,
+    abi::SYS_FSYNC => return sys_fs::sys_fsync(a as u32) as i64 as u64,
+    abi::SYS_REBOOT_HARD => { crate::acpi::reboot(); }
+    abi::SYS_FLOCK => return sys_fs::sys_flock(a as u32, b as u32) as i64 as u64,
+    abi::SYS_FCHMOD => return sys_fs::sys_fchmod(a as u32, b as u32) as i64 as u64,
+    abi::SYS_FCHOWN => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
+    abi::SYS_RESIZE => return sys_fs::sys_resize(a) as i64 as u64,
+    abi::SYS_IOQ_SUBMIT => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
+        abi::SYS_MSYNC => {
             // msync:块层 flush(地址范围从宽处理为全量,块层无文件语义)。
             // 写后缓冲也要一并落下,否则 msync 之后数据还可能停在内存里。
             crate::vfs::flush_all();
             return crate::blkcache::flush().map_or(EIO, |_| 0) as i64 as u64;
         }
-        n if n == abi::SYS_SNAP_CREATE as u64 => {
+        abi::SYS_SNAP_CREATE => {
             crate::blkcache::snap_create().map_or(ENOSPC, |id| id as i32)
         }
-        n if n == abi::SYS_SNAP_LIST as u64 => {
+        abi::SYS_SNAP_LIST => {
             // 列表写入用户缓冲:a=buf b=max_count,返回快照数。
             let ids = crate::blkcache::snap_list();
             let n = (ids.len() as u32).min(b as u32);
@@ -1568,7 +1630,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 n as i32
             }
         }
-        n if n == abi::SYS_SNAP_RESTORE as u64 => {
+        abi::SYS_SNAP_RESTORE => {
             let r = crate::blkcache::snap_restore(a as u64);
             if r.is_err() {
                 EINVAL
@@ -1581,72 +1643,75 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 }
             }
         }
-        n if n == abi::SYS_SNAP_DELETE as u64 => {
+        abi::SYS_SNAP_DELETE => {
             crate::blkcache::snap_delete(a as u64).map_or(EINVAL, |_| 0)
         }
         // ---- socket 族(BSD 号,spec 网络模块 M2/M4) ----
-        n if n == abi::SYS_SOCKET as u64 => sys_socket::sys_socket(a, b, c),
-        n if n == abi::SYS_BIND as u64 => sys_socket::sys_bind(a, b, c),
-        n if n == abi::SYS_LISTEN as u64 => sys_socket::sys_listen(a, b),
-        n if n == abi::SYS_CONNECT as u64 => sys_socket::sys_connect(a, b, c),
-        n if n == abi::SYS_ACCEPT as u64 => sys_socket::sys_accept(a, b, c, d),
-        n if n == abi::SYS_SENDTO as u64 => sys_socket::sys_sendto(a, b, c, d, e, f),
-        n if n == abi::SYS_SEND as u64 => sys_socket::sys_send(a, b, c, d),
-        n if n == abi::SYS_RECVFROM as u64 => sys_socket::sys_recvfrom(a, b, c, d, e, f),
-        n if n == abi::SYS_RECV as u64 => sys_socket::sys_recv(a, b, c, d),
-        n if n == abi::SYS_GETSOCKNAME as u64 => sys_socket::sys_getsockname(a, b, c),
-        n if n == abi::SYS_GETPEERNAME as u64 => sys_socket::sys_getpeername(a, b, c),
-        n if n == abi::SYS_GETSOCKOPT as u64 => sys_socket::sys_getsockopt(a, b, c, d, e),
-        n if n == abi::SYS_SETSOCKOPT as u64 => sys_socket::sys_setsockopt(a, b, c, d, e),
-        n if n == abi::SYS_SHUTDOWN as u64 => sys_socket::sys_shutdown(a, b),
-        // ---- Bundle 包管理（内核 BundleRegistry） ----
-        n if n == abi::SYS_BUNDLE_QUERY as u64 => {
-            // a=key 指针（0 时按 d 中的实例 id 查询）；b=out 指针；c=out_len。
-            let mut bad_user_ptr = false;
-            let maybe: Option<alloc::vec::Vec<u8>> = if a == 0 {
-                crate::fpm::syscalls::query_by_id(d as u32)
+        abi::SYS_SOCKET => sys_socket::sys_socket(a, b, c),
+        abi::SYS_BIND => sys_socket::sys_bind(a, b, c),
+        abi::SYS_LISTEN => sys_socket::sys_listen(a, b),
+        abi::SYS_CONNECT => sys_socket::sys_connect(a, b, c),
+        abi::SYS_ACCEPT => sys_socket::sys_accept(a, b, c, d),
+        abi::SYS_SENDTO => sys_socket::sys_sendto(a, b, c, d, e, f),
+        abi::SYS_SEND => sys_socket::sys_send(a, b, c, d),
+        abi::SYS_RECVFROM => sys_socket::sys_recvfrom(a, b, c, d, e, f),
+        abi::SYS_RECV => sys_socket::sys_recv(a, b, c, d),
+        abi::SYS_GETSOCKNAME => sys_socket::sys_getsockname(a, b, c),
+        abi::SYS_GETPEERNAME => sys_socket::sys_getpeername(a, b, c),
+        abi::SYS_GETSOCKOPT => sys_socket::sys_getsockopt(a, b, c, d, e),
+        abi::SYS_SETSOCKOPT => sys_socket::sys_setsockopt(a, b, c, d, e),
+        abi::SYS_SHUTDOWN => sys_socket::sys_shutdown(a, b),
+        // ---- Bundle 包管理（fpmd 优先，内核注册表回退） ----
+        abi::SYS_BUNDLE_QUERY => {
+            // a=key 指针（0 时按 d 中的实例 id 查询）；b=out；c=out_len；d=id。
+            let out_len = if c == 0 { 64 * 1024 } else { (c as usize).min(64 * 1024) };
+            let mut buf = alloc::vec![0u8; out_len];
+            let mut kbuf = [0u8; 256];
+            let key_len = if a == 0 {
+                0
             } else {
-                let mut kbuf = [0u8; 256];
                 match copy_user_str(a, &mut kbuf) {
-                    Ok(len) => crate::fpm::syscalls::query_by_key(&kbuf[..len]),
-                    Err(_) => {
-                        bad_user_ptr = true;
-                        None
-                    }
+                    Ok(len) => len,
+                    Err(_) => return EFAULT as i32 as u64,
                 }
             };
-            if bad_user_ptr {
+            let r = crate::bundle::syscalls::query_into(&kbuf[..key_len], d as u32, &mut buf);
+            if r < 0 {
+                r
+            } else if check_user_ptr(b, r as u64).is_err()
+                || copy_to_user(b, &buf[..r as usize]).is_err()
+            {
                 EFAULT
             } else {
-                match maybe {
-                    Some(bytes) => {
-                        if check_user_ptr(b, bytes.len() as u64).is_err()
-                            || copy_to_user(b, &bytes).is_err()
-                        {
-                            EFAULT
-                        } else {
-                            bytes.len() as i32
-                        }
-                    }
-                    None => ENOENT,
-                }
+                r
             }
         }
-        n if n == abi::SYS_BUNDLE_LIST as u64 => {
-            // a=out 指针；b=out_len。
-            let bytes = crate::fpm::syscalls::list_all();
-            if check_user_ptr(a, bytes.len() as u64).is_err() || copy_to_user(a, &bytes).is_err() {
+        abi::SYS_BUNDLE_LIST => {
+            // a=out；b=out_len。
+            let out_len = if b == 0 { 64 * 1024 } else { (b as usize).min(64 * 1024) };
+            let mut buf = alloc::vec![0u8; out_len];
+            let r = crate::bundle::syscalls::list_into(&mut buf);
+            if r < 0 {
+                r
+            } else if check_user_ptr(a, r as u64).is_err()
+                || copy_to_user(a, &buf[..r as usize]).is_err()
+            {
                 EFAULT
             } else {
-                bytes.len() as i32
+                r
             }
         }
-        n if n == abi::SYS_BUNDLE_UNINSTALL as u64 => {
+        abi::SYS_BUNDLE_UNINSTALL => {
             // a=id；b=孤儿 runtime 数组 out；c=out 长度（字节，可为 0）。
-            match crate::fpm::syscalls::uninstall(a as u32) {
+            let refcount = crate::bundle::BUNDLE_REGISTRY
+                .read()
+                .by_id(a as u32)
+                .map(|entry| entry.process_refcount)
+                .unwrap_or(0);
+            match crate::bundle::syscalls::uninstall(a as u32, refcount) {
                 Ok((status, orphans)) => {
                     if status == 1 {
-                        crate::fpm::syscalls::signal_instance(a as u32, 15); // SIGTERM
+                        crate::bundle::syscalls::signal_instance(a as u32, 15); // SIGTERM
                     }
                     if b != 0 {
                         // 输出帧：count u32 | id u32 * count（无孤儿时 count=0）。
@@ -1667,35 +1732,39 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                 Err(e) => e,
             }
         }
-        n if n == abi::SYS_BUNDLE_SYSTEM_LEASE as u64 => {
+        abi::SYS_BUNDLE_SYSTEM_LEASE => {
             // a=1 grant / 0 revoke；b=目标 pid；c=update_id 指针（grant 时）。
-            // 仅 PID 1 可调用。
+            // 仅 PID 1 可调用；租约状态由 fpmd 持有并用于 install_system 授权。
             if sched::current_pid() != 1 {
                 EPERM
             } else if a == 0 {
-                crate::fpm::lease::revoke(b as u32);
-                0
+                match crate::bundle::syscalls::lease(0, b as u32, &[]) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
             } else {
                 match read_path(c) {
-                    Ok(update_id) => match crate::fpm::lease::grant(b as u32, &update_id) {
-                        Ok(()) => 0,
-                        Err(e) => e,
-                    },
+                    Ok(update_id) => {
+                        match crate::bundle::syscalls::lease(1, b as u32, update_id.as_bytes()) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        }
+                    }
                     Err(e) => e,
                 }
             }
         }
-        n if n == abi::SYS_BUNDLE_SET_ACTIVE as u64 => {
+        abi::SYS_BUNDLE_SET_ACTIVE => {
             if !crate::security::current().is_root() {
                 EPERM
             } else {
-                match crate::fpm::syscalls::set_active(a as u32) {
+                match crate::bundle::syscalls::set_active(a as u32) {
                     Ok(()) => 0,
                     Err(e) => e,
                 }
             }
         }
-        n if n == abi::SYS_BUNDLE_SET_RUNTIME_BINDING as u64 => {
+        abi::SYS_BUNDLE_SET_RUNTIME_BINDING => {
             // a=app id；b=u32 数组；c=count。
             if !crate::security::current().is_root() {
                 EPERM
@@ -1717,80 +1786,74 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
                             raw[at + 3],
                         ]));
                     }
-                    match crate::fpm::syscalls::set_runtime_binding(a as u32, &ids) {
+                    match crate::bundle::syscalls::set_runtime_binding(a as u32, &ids) {
                         Ok(()) => 0,
                         Err(e) => e,
                     }
                 }
             }
         }
-        n if n == abi::SYS_BUNDLE_SET_FLAGS as u64 => {
+        abi::SYS_BUNDLE_SET_FLAGS => {
             // a=实例 id；b=mask；c=value。仅 root 可改全局 bundle 标志位。
             if !crate::security::current().is_root() {
                 EPERM
             } else {
-                match crate::fpm::syscalls::set_flags(a as u32, b as u32, c as u32) {
+                match crate::bundle::syscalls::set_flags(a as u32, b as u32, c as u32) {
                     Ok(()) => 0,
                     Err(e) => e,
                 }
             }
         }
-        n if n == abi::SYS_BUNDLE_PREPARE as u64 => {
-            // a=manifest 路径；返回 token。
+        abi::SYS_BUNDLE_PREPARE => {
+            // a=manifest 路径；返回 token。fpmd 优先，服务不在时回退内核引擎。
             match read_path(a) {
-                Ok(p) => match crate::fpm::transaction::prepare(&p) {
+                Ok(p) => match crate::bundle::syscalls::prepare_via_service(p.as_bytes()) {
                     Ok(token) => token as i32,
                     Err(e) => e,
                 },
                 Err(e) => e,
             }
         }
-        n if n == abi::SYS_BUNDLE_COMMIT as u64 => {
+        abi::SYS_BUNDLE_COMMIT => {
             // a=token；b=final_path 指针；返回新实例 id。
             match read_path(b) {
-                Ok(p) => match crate::fpm::transaction::commit(a, &p) {
+                Ok(p) => match crate::bundle::syscalls::commit_via_service(a, p.as_bytes()) {
                     Ok(id) => id as i32,
                     Err(e) => e,
                 },
                 Err(e) => e,
             }
         }
-        n if n == abi::SYS_BUNDLE_INSTALL_SYSTEM as u64 => {
-            // a=manifest 路径；返回实例 id。仅 init（PID 1）或持有升级租约的进程。
-            if crate::sched::current_pid() != 1
-                && !crate::fpm::lease::caller_holds_lease()
-            {
-                EPERM
-            } else {
-                match read_path(a) {
-                    Ok(p) => match crate::fpm::transaction::install_system(&p) {
-                        Ok(id) => id as i32,
-                        Err(e) => e,
-                    },
+        abi::SYS_BUNDLE_INSTALL_SYSTEM => {
+            // a=manifest 路径；返回实例 id。授权（PID 1 或升级租约）由 fpmd 判定，
+            // 内核只透传调用者 pid（不可由用户伪造）。
+            match read_path(a) {
+                Ok(p) => match crate::bundle::syscalls::install_system(
+                    p.as_bytes(),
+                    sched::current_pid(),
+                ) {
+                    Ok(id) => id as i32,
                     Err(e) => e,
-                }
+                },
+                Err(e) => e,
             }
         }
-        n if n == abi::SYS_BUNDLE_INSTALL_SYSTEM_INDEX as u64 => {
+        abi::SYS_BUNDLE_INSTALL_SYSTEM_INDEX => {
             // a=索引路径（/Config/manifests/system.jsonl）；返回登记条数。
-            // 仅 init（PID 1）或持有升级租约的进程。
-            if crate::sched::current_pid() != 1
-                && !crate::fpm::lease::caller_holds_lease()
-            {
-                EPERM
-            } else {
-                match read_path(a) {
-                    Ok(p) => match crate::fpm::transaction::install_system_index(&p) {
-                        Ok(count) => count as i32,
-                        Err(e) => e,
-                    },
+            match read_path(a) {
+                Ok(p) => match crate::bundle::syscalls::install_system_index(
+                    p.as_bytes(),
+                    sched::current_pid(),
+                ) {
+                    Ok(count) => count as i32,
                     Err(e) => e,
-                }
+                },
+                Err(e) => e,
             }
         }
-        n if n == abi::SYS_BUNDLE_VERIFY as u64 => {
+        abi::SYS_BUNDLE_VERIFY => {
             // a=实例 id；b=out 指针（接收 VerifyResult 字节）。
-            let bytes = crate::fpm::syscalls::verify_bundle(a as u32);
+            let bytes = crate::bundle::syscalls::verify_bundle(a as u32);
             if check_user_ptr(b, bytes.len() as u64).is_err() || copy_to_user(b, &bytes).is_err() {
                 EFAULT
             } else {

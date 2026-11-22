@@ -460,6 +460,13 @@ fn service_lease_requests() {
     let result = unsafe { fpm_bundle_system_lease(1, pid, update.as_ptr() as *const u8) };
     if result == 0 {
         let _ = std::fs::write(GRANTED, format!("{pid}\n{update_id}\n"));
+    } else {
+        // 授权失败不能静默：fpm 侧只会看到 25s 超时，根因在这里。
+        put_str("[init] lease grant failed err=");
+        put_u64((-result) as u64);
+        put_str(" pid=");
+        put_u64(pid as u64);
+        put_str("\n");
     }
     let _ = std::fs::remove_file(REQUEST);
 }
@@ -468,6 +475,15 @@ fn service_lease_requests() {
 /// 内核 install_system_index 逐行验签、校验文件树并幂等登记；每行是
 /// 一个独立的签名 manifest，因此单次装载不会削弱包级签名/撤销语义。
 fn register_system_bundles() {
+    const REGISTRY: &str = "/Config/fpm/registry.db";
+    // C3：镜像构建期已烘焙 registry.db，boot 不再依赖内核 install_system_index。
+    // 只有空/缺失注册表的镜像（升级/最小镜像）才走旧的引导安装路径。
+    if let Ok(meta) = std::fs::metadata(REGISTRY) {
+        if meta.len() > 128 {
+            put_str("[init] system registry preinstalled\n");
+            return;
+        }
+    }
     const INDEX: &str = "/Config/manifests/system.jsonl";
     let Ok(term) = std::ffi::CString::new(INDEX) else { return };
     let result = unsafe { fpm_bundle_install_system_index(term.as_ptr() as *const u8) };
@@ -484,15 +500,9 @@ fn register_system_bundles() {
     }
 }
 
-/// SIGUSR1 唤醒处理：fpm 写完租约请求后打断 init 的轮询睡眠。
-extern "C" fn lease_wake(_signum: i32) {}
-
 fn main() {
     put_str("FormaOS init started\n");
-    // 空处理函数只为让内核对睡眠中的 init 产生 EINTR 唤醒（租约请求通知）。
-    unsafe {
-        libc::signal(libc::SIGUSR1, lease_wake as libc::sig_t);
-    }    let _ = std::fs::create_dir("/State/fpm");
+    let _ = std::fs::create_dir("/State/fpm");
     load_environment();
     let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
     let _ = (st1_stats, st1_chmods);

@@ -42,6 +42,8 @@ pub const AP_TIMER_VECTOR: u8 = 40;
 /// 一起挡在 IRR —— 被唤醒的核永远醒不过来，整机只剩它自己的 tick 在跑。
 /// 独立向量（0xF0，高于 40）保证"叫醒"这条路径永远不被定时器状态影响。
 pub const IPI_VECTOR: u8 = 0xF0;
+/// 跨核 TLB shootdown（0xF1）：目标核整 TLB 冲刷后记账。
+pub const TLB_VECTOR: u8 = 0xF1;
 const ICR_DM_FIXED: u32 = 0x0000_0000;
 const TIMER_PERIODIC: u32 = 1 << 17;
 const TIMER_DIVIDE_BY_16: u32 = 0b0011;
@@ -98,6 +100,15 @@ pub fn apic_id_of(cpu_id: u8) -> u32 {
 /// handler）。目标核在 idle 的 sti;hlt 里被中断唤醒，其 handler 置
 /// need_resched，trap 返回路径即进调度器。
 pub fn send_ipi(cpu_id: u8) {
+    send_ipi_vector(cpu_id, IPI_VECTOR);
+}
+
+/// 向指定核发 TLB shootdown IPI（0xF1）。
+pub fn send_tlb_ipi(cpu_id: u8) {
+    send_ipi_vector(cpu_id, TLB_VECTOR);
+}
+
+fn send_ipi_vector(cpu_id: u8, vector: u8) {
     if (cpu_id as usize) >= CPU_APIC_IDS.len() {
         return;
     }
@@ -107,7 +118,7 @@ pub fn send_ipi(cpu_id: u8) {
     }
     icr_wait();
     write(REG_ICR_HIGH, apic << 24);
-    write(REG_ICR_LOW, ICR_DM_FIXED | IPI_VECTOR as u32);
+    write(REG_ICR_LOW, ICR_DM_FIXED | vector as u32);
 }
 
 pub fn lapic_id() -> u8 {

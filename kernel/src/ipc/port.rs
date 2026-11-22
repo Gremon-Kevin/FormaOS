@@ -794,6 +794,36 @@ pub fn wake_all_port_waiters() {
     wake_port_waiters_impl(None);
 }
 
+/// 完成一个 READ 槽：从端口读取并写入目标进程页表。
+pub fn try_complete_read_token(token: u64) -> bool {
+    let Some((pd_phys, user_ptr, len, obj)) = crate::completion::read_args(token) else {
+        return false;
+    };
+    let n = (len as usize).min(4096);
+    let mut buf = [0u8; 4096];
+    match port_stream_read(obj, &mut buf[..n]) {
+        Ok(0) => {
+            if port_send_refs(obj) == 0 {
+                crate::completion::complete(token, 0);
+                true
+            } else {
+                false
+            }
+        }
+        Ok(r) => {
+            let pd = crate::vmm::UserPageDir { phys: pd_phys, pcid: 0 };
+            crate::vmm::write_user(&pd, user_ptr, &buf[..r]);
+            crate::completion::complete(token, r as i64);
+            true
+        }
+        Err(e) if e == EAGAIN => false,
+        Err(_) => {
+            crate::completion::complete(token, crate::syscall::EIO as i64);
+            true
+        }
+    }
+}
+
 fn wake_port_waiters_impl(id: Option<u32>) {
     use crate::process::{ProcState, ThreadState};
     let now = crate::time::ticks();
@@ -802,12 +832,28 @@ fn wake_port_waiters_impl(id: Option<u32>) {
     }
     let me = crate::percpu::cpu_id();
     let mut local_wake = false;
-    let mut procs = crate::process::table_locked();
-    for p in procs.iter_mut() {
+    let mut read_waiters: Vec<u64> = Vec::new();
+    // V8 拆表：读门 + 每槽单锁，正常 syscall 的单槽访问不会阻塞本扫描。
+    crate::process::for_each_process(|p| {
         if matches!(p.state, ProcState::Free | ProcState::Exiting | ProcState::Zombie) {
-            continue;
+            return;
         }
         for t in p.threads.iter_mut() {
+            if t.state == ThreadState::Blocked && t.pending_completion != 0
+                && crate::completion::kind(t.pending_completion)
+                    == crate::completion::KIND_PORT_READ
+            {
+                let id_match = match id {
+                    Some(x) => crate::completion::read_args(t.pending_completion)
+                        .map(|(_, _, _, obj)| obj == x)
+                        .unwrap_or(false),
+                    None => true,
+                };
+                if id_match {
+                    read_waiters.push(t.pending_completion);
+                    continue;
+                }
+            }
             // kind=3 且 wait_id==0 的线程是 poll(-1) 阻塞者：它可能在轮询
             // 本端口（poll 自带复检，假唤醒无害），必须一并唤醒——否则
             // 端口数据到达后 poll 永远睡眠（sudo-rs event loop 挂死根因）。
@@ -815,14 +861,15 @@ fn wake_port_waiters_impl(id: Option<u32>) {
             // 本端口（tty 用 poll(master,10ms) 排空 shell 输出），提前唤醒
             // 后没就绪会继续睡到原 deadline，语义不变。
             let poll_any = (t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4) && t.ipc_wait_id == 0;
+            // kind=7 是内核服务 RPC 等待者（svc_wait_reply）：只按回复端口
+            // 精确唤醒；pty 通配重放（id=None）不应打扰它。
+            let kind_ok = matches!(t.ipc_wait_kind, 2 | 3 | 4)
+                || (t.ipc_wait_kind == 7 && id.is_some());
             let id_match = match id {
                 Some(x) => t.ipc_wait_id == x,
                 None => true, // pty 通配：槽位重开后 id 不可信
             };
-            if t.state == ThreadState::Blocked
-                && (t.ipc_wait_kind == 2 || t.ipc_wait_kind == 3 || t.ipc_wait_kind == 4)
-                && (id_match || poll_any)
-            {
+            if t.state == ThreadState::Blocked && kind_ok && (id_match || poll_any) {
                 // IPC 优先级提升：短等待给更高 boost。
                 // dt < 1 tick (<10ms): boost=16; 1-4 tick (10-50ms): boost=8; >50ms: 0。
                 let dt = now.saturating_sub(t.ipc_block_tick);
@@ -849,22 +896,20 @@ fn wake_port_waiters_impl(id: Option<u32>) {
                 t.ipc_wait_id = 0;
                 t.ipc_block_tick = 0;
                 t.state = ThreadState::Runnable;
-                let prio = t.priority.saturating_add(t.prio_boost);
-                let target_cpu = t.last_cpu as u32;
-                if t.deadline_active {
-                    crate::sched::rq_enqueue_dl_on(target_cpu, p.pid, t.tid, prio, t.vruntime, t.deadline_ns);
-                } else {
-                    crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
-                }
-                if target_cpu == me {
+                // 与 wake_one_thread 共用同一份唤醒尾（本核优先 / 亲和回退）。
+                if crate::sched::enqueue_woken(t, p.pid, me) {
                     local_wake = true;
-                } else {
-                    crate::apic::send_ipi(target_cpu as u8);
                 }
             }
         }
+    });
+    for token in read_waiters {
+        if try_complete_read_token(token) {
+            if let Some((pid, tid)) = crate::completion::owner(token) {
+                crate::sched::wake_thread(pid, tid);
+            }
+        }
     }
-    drop(procs);
     // 仅本地唤醒才 schedule()；跨核由 IPI 在目标核触发。
     if local_wake {
         crate::sched::schedule();

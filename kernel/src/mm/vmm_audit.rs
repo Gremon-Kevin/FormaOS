@@ -217,7 +217,7 @@ pub fn timer_tick_audit() {
     }
     let mut procs = [crate::process::AuditProc {
         pid: 0,
-        name: [0; 16],
+        name: [0; crate::process::PROC_NAME_LEN],
         pd_phys: 0,
     }; MAX_PROCS];
     let count = match crate::process::snapshot_for_audit(&mut procs) {

@@ -26,7 +26,7 @@ pub const TAIL: usize = 4;
 pub const CAP: usize = 8;
 pub const SIZE_COLS: usize = 12;
 pub const SIZE_ROWS: usize = 14;
-pub const DATA_OFF: usize = 16;
+pub const DATA_OFF: usize = ioq::byte_ring::HEADER;
 
 /// 控制记录固定 16 字节:op(1) + pad(3) + a(i32 LE) + b(i32 LE) + pad(4)。
 pub const CTL_REC: usize = 16;
@@ -50,7 +50,7 @@ pub fn pages_for(cap: usize) -> u64 {
 
 pub struct Ring {
     ptr: *mut u8,
-    cap: usize,
+    inner: ioq::byte_ring::ByteRing,
 }
 
 // 单生产者/单消费者跨进程共享;裸指针由内核映射固定,生命周期 = 进程。
@@ -82,14 +82,8 @@ impl Ring {
             return None;
         }
         let ptr = va as *mut u8;
-        unsafe {
-            core::ptr::write_volatile(ptr as *mut u32, 0);
-            core::ptr::write_volatile((ptr as *mut u32).add(1), 0);
-            core::ptr::write_volatile((ptr as *mut u32).add(2), cap as u32);
-            core::ptr::write_volatile((ptr as *mut u16).add(6), 0);
-            core::ptr::write_volatile((ptr as *mut u16).add(7), 0);
-        }
-        Some(Ring { ptr, cap })
+        let inner = unsafe { ioq::byte_ring::ByteRing::init(ptr, cap) }?;
+        Some(Ring { ptr, inner })
     }
 
     /// 按名查找并映射(不存在返回 None)。
@@ -103,68 +97,26 @@ impl Ring {
             return None;
         }
         let ptr = va as *mut u8;
-        let cap = unsafe { core::ptr::read_volatile((ptr as *const u32).add(2)) } as usize;
-        if cap < 64 || cap > (1 << 20) || !cap.is_power_of_two() {
-            return None;
-        }
-        Some(Ring { ptr, cap })
+        let inner = unsafe { ioq::byte_ring::ByteRing::attach(ptr) }?;
+        Some(Ring { ptr, inner })
     }
 
     pub fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    fn head(&self) -> usize {
-        unsafe { core::ptr::read_volatile(self.ptr as *const u32) as usize }
-    }
-
-    fn tail(&self) -> usize {
-        unsafe { core::ptr::read_volatile((self.ptr as *const u32).add(1)) as usize }
-    }
-
-    fn slot(&self, pos: usize) -> usize {
-        DATA_OFF + (pos & (self.cap - 1))
+        self.inner.capacity()
     }
 
     /// 写入字节,返回实际写入数(< len 表示环满)。
     pub fn write(&self, data: &[u8]) -> usize {
-        let cap = self.cap;
-        let head = self.head();
-        let tail = self.tail();
-        let used = (head + cap - tail) % cap;
-        let free = cap - 1 - used;
-        let n = data.len().min(free);
-        for (i, &b) in data[..n].iter().enumerate() {
-            unsafe { core::ptr::write_volatile(self.ptr.add(self.slot(head + i)), b) };
-        }
-        fence(Ordering::Release);
-        unsafe {
-            core::ptr::write_volatile(
-                self.ptr as *mut u32,
-                ((head + n) & (cap - 1)) as u32,
-            )
-        };
-        n
+        self.inner.write(data)
     }
 
     /// 读取字节,返回实际读取数(0 = 空)。
     pub fn read(&self, out: &mut [u8]) -> usize {
-        let cap = self.cap;
-        let head = self.head();
-        let mut tail = self.tail();
-        let used = (head + cap - tail) % cap;
-        let n = used.min(out.len());
-        for i in 0..n {
-            out[i] = unsafe { core::ptr::read_volatile(self.ptr.add(self.slot(tail + i))) };
-        }
-        fence(Ordering::Acquire);
-        tail = (tail + n) & (cap - 1);
-        unsafe { core::ptr::write_volatile((self.ptr as *mut u32).add(1), tail as u32) };
-        n
+        self.inner.read(out)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.head() == self.tail()
+        self.inner.is_empty()
     }
 
     /// console 发布当前网格尺寸(tty 同步 pty winsize)。

@@ -4,6 +4,7 @@ members = [
     "services/init",
     "services/sysmgr",
     "services/devmgr",
+    "services/fpmd",
     "services/tty",
     "services/console",
     "services/login",
@@ -53,6 +54,8 @@ members = [
     "tests/dactest",
     "tests/enosys",
     "tests/timedwaitprobe",
+    "tests/v10probe",
+    "tests/sigintrprobe",
     "tests/sigqueueprobe",
     "tests/shmopenprobe",
     "tests/mlockprobe",
@@ -73,6 +76,7 @@ members = [
     "tests/nettest",
     "tests/netstd",
     "services/netstack",
+    "services/netdrv",
     "tests/nettcp",
     "tests/fputest",
     "tests/sptest",
@@ -89,6 +93,8 @@ members = [
     "tests/dynerror",
     "tests/dynlarge",
     "tests/dynprog",
+    "tests/udrvprobe",
+    "tests/tcploop",
 ]
 
 resolver = "2"

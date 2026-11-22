@@ -524,30 +524,6 @@ pub mod volumes {
 // socket：netstack 解复用回投（同步调用期暂存 pop 指针）
 // ---------------------------------------------------------------------------
 
-pub mod socket {
-    use core::sync::atomic::{AtomicPtr, Ordering};
-
-    static POP: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-
-    pub fn net_res_tick(pop: fn(&mut [u8]) -> Option<usize>) {
-        POP.store(pop as usize as *mut (), Ordering::Release);
-        unsafe { (super::api().net_res_tick)(trampoline) };
-        POP.store(core::ptr::null_mut(), Ordering::Release);
-    }
-
-    unsafe extern "sysv64" fn trampoline(buf: *mut u8, len: usize) -> u64 {
-        let raw = POP.load(Ordering::Acquire);
-        if raw.is_null() || buf.is_null() {
-            return 0;
-        }
-        let pop: fn(&mut [u8]) -> Option<usize> = unsafe { core::mem::transmute(raw) };
-        match pop(unsafe { core::slice::from_raw_parts_mut(buf, len) }) {
-            Some(n) => n as u64,
-            None => 0,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // vga：framebuffer 接管（回调类型 = abi 的 Kfn_gpu_cb_*，双向同型）
 // ---------------------------------------------------------------------------

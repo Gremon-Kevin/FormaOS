@@ -34,6 +34,23 @@
     "hello": [
       "hello"
     ],
+    "udrvprobe": [
+      "udrvprobe"
+    ],
+    "netdrv": [
+      "netstack"
+    ],
+    "nettest": [
+      "netstack"
+    ],
+    "tcploop": [
+      "netstack"
+    ],
+    "netdrv_kill": [
+      "netstack"
+    ],
+    "netstack_kill": [],
+    "fpmd_kill": [],
     "fpm": [
       "fpm"
     ],
@@ -194,6 +211,13 @@
     "timedwaitprobe": [
       "timedwaitprobe"
     ],
+    "v10probe": [
+      "v10probe"
+    ],
+    "sigintrprobe": [
+      "sigintrprobe"
+    ],
+    "iommu": [],
     "sigqueueprobe": [
       "sigqueueprobe"
     ],

@@ -34,6 +34,10 @@ core::arch::global_asm!(
     "irq_ipi_stub:",
     "    push 240",
     "    jmp trap_common",
+    ".global irq_tlb_stub",
+    "irq_tlb_stub:",
+    "    push 241",
+    "    jmp trap_common",
     ".global irq4_stub",
     "irq4_stub:",
     "    push 36",
@@ -143,6 +147,12 @@ core::arch::global_asm!(
     //   syscall_entry 再次读到正确的 rdi/rsi/rdx，参数不丢失。
     "    jmp trap_common", // 汇入通用后半段（压 GPR / dispatch / iretq）
     "trap_common:",
+    // SMAP: user may set RFLAGS.AC before taking an interrupt; clear it in the
+    // **current** flags so supervisor accesses to user pages stay blocked.
+    // pushfq/btr/popfq works on CPUs without SMAP too (AC is still a valid bit).
+    "    pushfq",
+    "    btr qword ptr [rsp], 18",
+    "    popfq",
     // Save all 15 GPRs in a fixed order (r15 first / highest addr, rax last
     // at RSP).  This matches the TrapFrame layout below.
     "    push rax",
@@ -195,6 +205,7 @@ extern "C" {
     pub(super) fn irq0_stub();
     pub(super) fn irq33_quiet_stub();
     pub(super) fn irq_ipi_stub();
+    pub(super) fn irq_tlb_stub();
     pub(super) fn irq4_stub();
     pub(super) fn irq9_stub();
     pub(super) fn irq10_stub();
@@ -413,9 +424,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::kmod::irq_dispatch(f.int_no as u8);
         }
         69 => {
-            // virtio-net MSI-X(表项 0,rx/tx 共享):排空 used 环。
+            // 用户态驱动 IRQ（netdrv MSI-X 表项 0）：只做唤醒，不碰设备。
             crate::apic::eoi();
-            crate::kmod::irq_dispatch(f.int_no as u8);
+            crate::driver::user_irq_dispatch();
         }
         0x80 => {
             if crate::sched::current_pid() == 7 {
@@ -425,7 +436,17 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 f.rax = (crate::syscall::EINTR as i64) as u64;
             } else {
                 crate::syscall::watch_enter(f.rax, f.rip);
+                // V8 IF 模型：分发期间开中断，让 timer/设备 IRQ 不被长
+                // syscall（FS 事务/大块拷贝/RPC 等待）阻塞。内核帧上的
+                // 中断在 pick_next 里被显式延后（不切 CR3/栈），只在
+                // 外层用户 trap 出口切换，因此安全。
+                unsafe {
+                    core::arch::asm!("sti", options(nomem, nostack));
+                }
                 let ret = crate::syscall::dispatch(f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp);
+                unsafe {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                }
                 crate::syscall::watch_leave();
                 // rpc replay: svc_wait rewound rip-2 and yielded;
                 // write back the original syscall number so the
@@ -445,7 +466,14 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 // 看门狗登记：本核正在内核里执行哪个 syscall（见 syscall.rs）。
                 let nr_in = f.rax;
                 crate::syscall::watch_enter(f.rax, f.rip);
+                // V8 IF 模型：同 0x80，分发期间开中断。
+                unsafe {
+                    core::arch::asm!("sti", options(nomem, nostack));
+                }
                 let ret = crate::syscall::dispatch(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+                unsafe {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                }
                 crate::syscall::watch_leave();
                 let rp = crate::syscall::take_replay_nr();
                 // 本核这次 dispatch 是否回退过用户 RIP（阻塞重放）。
@@ -586,20 +614,34 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             crate::sched::ap_timer_heal();
             crate::sched::idle_wakeup_check();
         }
+        0xF1 => {
+            // 跨核 TLB shootdown：先 EOI，再做整 TLB 冲刷并记录 epoch。
+            crate::apic::eoi();
+            crate::tlb::on_ipi();
+        }
         _ => {}
     }
     {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 2);
     }
-    crate::syscall::set_current_trapframe(frame as u64);
+    // 内核态嵌套中断（V8 IF=1 后可能出现）不得改写 per-CPU 的当前用户帧：
+    // 否则回到被中断的 syscall 后，block_and_restart_syscall/完成槽结算
+    // 拿到的是内核帧（cs=0x08），既不会回退 RIP，也会写错返回位置。
+    let user_frame = f.cs & 3 == 3;
+    if user_frame {
+        crate::syscall::set_current_trapframe(frame as u64);
+    }
     crate::syscall::deliver_signals(frame);
     {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 3);
     }
     // 交 CPU 之前清登记：阻塞型 syscall（block_and_restart 重放）不算挂住。
-    crate::syscall::watch_leave();
+    // 只对用户帧清：内核帧是嵌套进 syscall 的中断，外层 syscall 仍在执行。
+    if user_frame {
+        crate::syscall::watch_leave();
+    }
     {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 4);
@@ -608,6 +650,13 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 5);
+    }
+    // 切到另一条线程时，上面的 deliver_signals 只覆盖"被中断的那条"。
+    // 目标线程若有待投递信号（典型：端口读被信号打断后返回 EINTR），
+    // 必须在 iret 之前装好 handler 帧，否则用户态拿到 EINTR 却看不到
+    // handler（trap 动作被拖到下一次按键）。current 已是目标线程。
+    if next_rsp != frame as u64 {
+        crate::syscall::deliver_signals(next_rsp as *mut TrapFrame);
     }
     crate::dbgwatch::leave();
     validate_outgoing_frame(next_rsp, frame as u64);

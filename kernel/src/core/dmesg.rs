@@ -91,12 +91,18 @@ static RING: SyncCell<LogRing> = SyncCell::new(LogRing::new());
 
 /// 写一条内核日志：进环形缓冲（调用方自行负责是否镜像到串口）。
 /// 可在任何上下文调用（中断、持锁、启动早期），无堆分配。
-pub fn log(level: u8, msg: &str) {
+/// 文本 sink：真正写入 dmesg 环。唯一入口是 `diag::text`。
+pub fn sink(level: u8, msg: &str) {
     let flags = save_cli();
     unsafe {
         (*RING.get()).push(level, msg);
     }
     restore(flags);
+}
+
+/// 兼容入口：所有文本日志统一经 `diag::text`，dmesg 只做存储 sink。
+pub fn log(level: u8, msg: &str) {
+    crate::diag::text(level, msg);
 }
 
 fn push_dec(buf: &mut [u8], start: usize, mut v: u64) -> usize {

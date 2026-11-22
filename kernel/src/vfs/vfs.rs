@@ -13,7 +13,7 @@ pub const SEEK_SET: u8 = 0;
 pub const SEEK_CUR: u8 = 1;
 pub const SEEK_END: u8 = 2;
 
-pub const MAX_PATH: usize = 512;
+pub const MAX_PATH: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Errno {
@@ -35,6 +35,8 @@ pub enum Errno {
     EAGAIN,
     EXDEV,
     EMFILE,
+    /// 后端不存在/已摘除（注册表中无实现）。V3：绝不回退到别家实现。
+    ENODEV,
 }
 
 impl Errno {
@@ -58,6 +60,7 @@ impl Errno {
             Errno::EAGAIN => "resource temporarily unavailable",
             Errno::EXDEV => "invalid cross-device link",
             Errno::EMFILE => "too many open files",
+            Errno::ENODEV => "no such device",
         }
     }
 }
@@ -86,6 +89,8 @@ mod lock;
 mod wbuf;
 #[path = "vfs_path.rs"]
 mod path;
+#[path = "vfs_mount.rs"]
+pub mod mount;
 
 pub use self::dir::{
     fd_is_dir, hardlink, mkdir, readdir_fd_typed, readlink, rename, rewind_readdir_fd, rmdir, symlink, unlink,
@@ -130,12 +135,8 @@ pub fn check_access_as(
         ensure_mutable_path(abs)?;
     }
     let stat = crate::fs_driver::FsBackend::for_path(abs).stat(abs)?;
-    let pid = crate::sched::current_pid();
-    let mut creds = crate::process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.creds)
-        .unwrap_or(crate::security::Credentials::root());
+    // V8：凭据走 per-CPU 缓存，避免每笔 open/access 再取全局 PROCS。
+    let mut creds = crate::security::current();
     if real {
         creds = creds.as_real();
     }

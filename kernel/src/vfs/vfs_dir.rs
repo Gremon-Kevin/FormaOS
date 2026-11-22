@@ -14,11 +14,12 @@ pub fn unlink(path: &str) -> Result<(), Errno> {
     // 写后缓冲：名字消失之前先落地，别让 unlink 之后缓冲再去写旧路径。
     super::wbuf::flush_path(abs)?;
     crate::fs_driver::FsBackend::for_path(abs).unlink(abs)?;
-    // 撕裂读防线：unlink 后旧节点块随时可被分配器复用——同路径 fd 的
-    // 缓存 node id 与 ELF 共享页缓存都必须失效（此前仅 write/truncate
-    // 挂钩，unlink/rename 漏掉 → 陈旧共享页继续被新 exec 命中）。
+    // 撕裂读防线：unlink 后旧节点块随时可被分配器复用——ELF 共享页缓存
+    // 必须失效。**不要**刷新同路径 fd 的 node id：POSIX open-file 身份下
+    // 该节点已被 open_node 登记、unlink 只是延迟回收，fd 必须继续可用；
+    // 节点真正回收时 NODE_GEN 会推进，页缓存不会命中新节点。
     crate::elf::invalidate_shared_pages(abs);
-    fd::refresh_nodes_for_path(abs);
+    fd::mark_unlinked_for_path(abs);
     Ok(())
 }
 

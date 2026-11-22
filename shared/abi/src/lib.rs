@@ -390,6 +390,42 @@ pub const SYS_PROC_ENV: u32 = 890;
 pub const SYS_UDRV_HID_READ: u32 = 892;        // hid_read(kind*, buf*) → 原始 HID 报表弹出
 pub const SYS_UDRV_INPUT_INJECT: u32 = 894;    // input_inject(kind, ptr, len) → 内核输入路径
 pub const SYS_UDRV_DBG_PRINT: u32 = 899;       // dbg_print(ptr,len) 驱动调试串口(临时;root only)
+// 用户态 PCI/DMA 驱动原语（root only；见 docs/architecture/NETWORK.md）
+pub const SYS_UDRV_PCI_INFO: u32 = 901;        // pci_info(vendor, device, index, out*) → bdf/负错误
+pub const SYS_UDRV_DOMAIN_CREATE: u32 = 902;   // domain_create(bdf) → 0/负错误
+pub const SYS_UDRV_MMIO_MAP: u32 = 903;        // mmio_map(bdf, bar, len) → user VA/负错误
+pub const SYS_UDRV_DMA_ALLOC: u32 = 904;       // dma_alloc(pages, bdf, va*, iova*) → 0/负错误
+pub const SYS_UDRV_IRQ_SUBSCRIBE: u32 = 905;   // irq_subscribe(bdf, port_fd=0) → vector/负错误（thread-wake）
+pub const SYS_UDRV_IRQ_WAIT: u32 = 937;        // irq_wait(timeout_ms) → 1=IRQ / 0=超时
+pub const SYS_UDRV_PCI_CFG_READ: u32 = 906;    // pci_cfg_read(bdf, off, width=1|2|4) → value/负错误
+pub const SYS_UDRV_PCI_CFG_WRITE: u32 = 907;   // pci_cfg_write(bdf, off, width, value) → 0/负错误
+// 设备所有权（macOS IOKit 风格：devmgr 授权，驱动 claim，一个 BDF 一个 owner）
+pub const SYS_UDRV_DEVICE_GRANT: u32 = 909;    // device_grant(bdf, driver_name_ptr) → 0/负错误（root）
+pub const SYS_UDRV_DEVICE_CLAIM: u32 = 910;    // device_claim(bdf) → 0/负错误（进程名须与策略一致）
+pub const SYS_UDRV_DEVICE_RELEASE: u32 = 911;  // device_release(bdf) → 0/负错误（owner 或 root）
+pub const SYS_UDRV_DMA_FREE: u32 = 912;        // dma_free(va, pages) → 0/负错误（撤用户映射+域映射+还帧）
+pub const SYS_UDRV_DMA_SYNC: u32 = 913;        // dma_sync(va, pages) → 0/负错误（x86 一致，空操作）
+// 热插拔授权：devmgr bind 时按 PCI 基类给该类所有设备写策略。
+pub const SYS_UDRV_DEVICE_GRANT_CLASS: u32 = 914; // device_grant_class(pci_class, name_ptr) → 命中数/负错误
+pub const SYS_NET_RES_DELIVER: u32 = 936;      // net_res_deliver(ptr, len) → 0/负错误（root）
+pub const SYS_MOUNT: u32 = 940;                // mount(path, kind) → 0/负错误（root；kind 0..3）
+pub const SYS_UMOUNT: u32 = 941;               // umount(path) → 0/负错误（root）
+
+pub mod udrv {
+    /// PCI 设备信息（SYS_UDRV_PCI_INFO 输出）。
+    #[repr(C)]
+    pub struct PciInfo {
+        pub bdf: u16,
+        pub vendor: u16,
+        pub device: u16,
+        pub irq: u8,
+        pub _pad: u8,
+        /// 每个 BAR 的物理基址（mem BAR；I/O BAR 为 0）。
+        pub bar: [u64; 6],
+        /// 每个 BAR 的长度（字节）。
+        pub bar_len: [u32; 6],
+    }
+}
 
 // ---- 网络（预留，实现时启用） ----
 pub const SYS_RECVMSG: u32 = 27;

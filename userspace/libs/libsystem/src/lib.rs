@@ -82,41 +82,30 @@ pub struct DlInfo {
 fn panic(_info: &PanicInfo) -> ! {
     loop {}
 }
+// 唯一 syscall 指令在 impl_x86_64；这里只是类型适配，禁止再写第二份 asm。
 #[inline(always)]
 unsafe fn syscall0(nr: u64) -> i32 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret as i32
+    crate::impl_x86_64::syscall0(nr as _) as i32
 }
 #[inline(always)]
 unsafe fn syscall1(nr: u64, a: u64) -> i32 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret as i32
+    crate::impl_x86_64::syscall1(nr as _, a) as i32
 }
 #[inline(always)]
 unsafe fn syscall2(nr: u64, a: u64, b: u64) -> i32 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret as i32
+    crate::impl_x86_64::syscall2(nr as _, a, b) as i32
 }
 #[inline(always)]
 unsafe fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i32 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, in("rdx") c, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret as i32
+    crate::impl_x86_64::syscall3(nr as _, a, b, c) as i32
 }
 #[inline(always)]
 unsafe fn syscall2_raw(nr: u64, a: u64, b: u64) -> u64 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret
+    crate::impl_x86_64::syscall2(nr as _, a, b) as u64
 }
 #[inline(always)]
 unsafe fn syscall6_raw(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    let ret: u64;
-    asm!("syscall", inlateout("rax") nr => ret, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d, in("r8") e, in("r9") f, lateout("rcx") _, lateout("r11") _, options(nostack));
-    ret
+    crate::impl_x86_64::syscall6(nr as _, a, b, c, d, e, f) as u64
 }
 // 与内核 sys_mm.rs 判定一致的匿名映射位:唯一来源是 api.rs 的
 // MAP_ANONYMOUS(0x20)。曾有第二份 MAP_ANONYMOUS_SYS 常量且值不同。

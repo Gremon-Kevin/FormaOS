@@ -1101,6 +1101,9 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
         _ => Ok(()),
     };
     if result.is_ok() && op == 0 {
+        // 热插拔授权：服务起来后，把该类 PCI 设备的所有权交给它（驱动再
+        // claim）。与内置 personality 同一套策略接口，只是粒度是类。
+        grant_class_for(dev.class, &service);
         if let Err(e) = set_binding(&dev.name, &service) {
             *message = e;
             return;
@@ -1784,6 +1787,68 @@ Files:
     );
 }
 
+/// 内置 dext 的设备匹配表：PCI vendor/device → 驱动进程名。
+/// 这是 macOS `IOKit personality` 的最小形态；热插拔/bindclass 走
+/// `apply_device_op` 的绑定表。
+fn grant_builtin_drivers() {
+    const MATCH: &[(u32, u32, &[u8])] = &[
+        (0x1af4, 0x1000, b"netdrv\0"), // virtio-net（transitional）
+        (0x1af4, 0x1041, b"netdrv\0"), // virtio-net（modern）
+    ];
+    for &(vendor, device, name) in MATCH {
+        let mut raw = [0u8; core::mem::size_of::<abi::udrv::PciInfo>()];
+        let r = unsafe {
+            libsystem::api::udrv_pci_info(vendor, device, 0, raw.as_mut_ptr())
+        };
+        if r < 0 {
+            continue;
+        }
+        let info = unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const abi::udrv::PciInfo) };
+        let rc = unsafe {
+            libsystem::api::udrv_device_grant(
+                info.bdf as u32,
+                name.as_ptr() as *const libc::c_char,
+            )
+        };
+        if rc < 0 {
+            put_str("[devmgr] device grant failed err=");
+            put_u64((-rc) as u64);
+            put_str("\n");
+        }
+    }
+}
+
+/// devmgr 设备类 → PCI 基类。只有能对应到 PCI 功能设备的类才授权；
+/// USB 设备（xHCI 之下）不在此列——主机控制器由 kmod 拥有，类驱动经内核
+/// family 拿报告，不拿 PCI 设备（与 macOS 的 kext/dext 分层一致）。
+fn pci_base_class(class: u32) -> Option<u8> {
+    match class {
+        2 => Some(0x01), // block
+        5 => Some(0x02), // network
+        3 => Some(0x03), // display
+        6 => Some(0x04), // audio
+        _ => None,
+    }
+}
+
+fn grant_class_for(class: u32, service: &str) {
+    let Some(pci) = pci_base_class(class) else {
+        return;
+    };
+    let mut name = [0u8; 32];
+    let n = service.len().min(31);
+    name[..n].copy_from_slice(&service.as_bytes()[..n]);
+    name[n] = 0;
+    let rc = unsafe {
+        libsystem::api::udrv_device_grant_class(pci as u32, name.as_ptr() as *const libc::c_char)
+    };
+    if rc < 0 {
+        put_str("[devmgr] class grant failed err=");
+        put_u64((-rc) as u64);
+        put_str("\n");
+    }
+}
+
 fn main() {
     libtui::i18n::init_from_system();
     // multicall（Phase Q）：带子命令 = 原生 CLI，直达 svc:dev 记录协议。
@@ -1810,6 +1875,9 @@ fn main() {
         cli_out(b"devmgr: daemon mode is managed by `service enable devmgr`\n");
         return;
     }
+    // 内置 dext 匹配（IOKit personality 的最小形态）：virtio-net → netdrv。
+    // 必须早于服务启动：netdrv 起来后会立刻 claim，拿不到授权就拒绝绑定。
+    grant_builtin_drivers();
     let mut nodes = [DeviceNode { name: [0; DEV_NAME_LEN], class: 0, state: 0, kernel: 0, active: 0, slot: 0 }; MAX_DEVICES];
     let mut count = enumerate(&mut nodes);
     let _ = &nodes[..count];

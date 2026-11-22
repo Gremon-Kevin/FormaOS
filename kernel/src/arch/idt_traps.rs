@@ -616,6 +616,36 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         core::arch::asm!("mov {}, cr2", out(reg) cr2);
     }
 
+    // 伪缺页（V11）：另一个核刚刚为本进程安装了/恢复了该页（COW、swap-in、
+    // mprotect），本核的 TLB 里仍是旧项。PTE 现在已满足本次访问就直接
+    // 冲刷本核并重试，避免重复分配/重复换入或误报 SIGSEGV。
+    //
+    // **必须排除保留位故障**（error_code bit3=RSVD）：那种 PTE 虽然置了
+    // Present/User，但物理帧号里带保留位（例如把 0xFFFF_FFFF_0000_0000
+    // 这样的坏 BAR 写进 PTE）。此时 invlpg + 重试只会**无限重复同一条
+    // 指令**——现场就是 udrvprobe 在 MMIO 读上原地缺页，进程既不前进也不
+    // 被杀。RSVD 必须交给下面的真实解析路径（能修就修，不能修就 SIGSEGV）。
+    if is_user && error_code & 0x8 == 0 {
+        let cr3: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3) };
+        let pd = crate::vmm::UserPageDir {
+            phys: cr3 & !0xFFFu64,
+            pcid: (cr3 & 0xFFF) as u16,
+        };
+        let e = crate::vmm::user_page_entries(&pd, cr2)[3];
+        // bits 62..52 必须是 0（位 63 是 NX，允许）。
+        let reserved_bits = e & 0x7FF0_0000_0000_0000u64 != 0;
+        if !reserved_bits && e & crate::vmm::PTE_PRESENT != 0 && e & crate::vmm::PTE_USER != 0 {
+            let writable_now = !is_write || e & crate::vmm::PTE_WRITABLE != 0;
+            if writable_now {
+                unsafe {
+                    core::arch::asm!("invlpg [{0}]", in(reg) cr2, options(nostack));
+                }
+                return;
+            }
+        }
+    }
+
     // Attempt COW resolution for user-mode write faults.
     if is_write && is_user {
         let pid = crate::sched::current_pid();
@@ -690,6 +720,24 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             }
         }
 
+        // 文件映射缺页（V7）：先在进程表锁内快照 pd/VMA，释放锁后再做
+        // 磁盘 IO —— 持 PROCS 取 REDOX 会与写回路径形成锁序死锁。
+        let file_vma = procs.iter().find(|p| p.pid == pid).and_then(|p| {
+            crate::vmm::vma_find(&p.vmas, cr2)
+                .filter(|v| v.file.node != 0)
+                .map(|v| (p.page_dir, *v))
+        });
+        if let Some((pd, vma)) = file_vma {
+            drop(procs);
+            let one = [vma];
+            if crate::vmm::with_user_page_tables(|| {
+                crate::vmm::lazy_alloc_user_page(&pd, &one, cr2, is_write)
+            }) {
+                return;
+            }
+            procs = crate::process::table_locked();
+        }
+
         // Only demand-paging / swap-retry can fix a fault on an address that
         // has a VMA.  If the address has no VMA at all (wild pointer, or a
         // deliberate ring-3 touch of kernel/low memory as in isotest), swapping
@@ -697,7 +745,10 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         let has_vma = procs
             .iter()
             .find(|p| p.pid == pid)
-            .map(|proc| crate::vmm::vma_find(&proc.vmas, cr2).is_some())
+            .map(|proc| {
+                crate::vmm::vma_find(&proc.vmas, cr2)
+                    .map_or(false, |v| v.file.node == 0)
+            })
             .unwrap_or(false);
         if has_vma {
             let ok = procs

@@ -493,13 +493,13 @@ pub(super) fn sys_port_recv_timeout(
         match deadline {
             Some(dl) => {
                 // 睡到 deadline 或消息到达唤醒，然后**重放整条 syscall**
-                // （与 socket/timerfd 的阻塞点同款）。
+                //（与 socket/timerfd 的阻塞点同款）。
                 //
                 // 绝不能在此 `loop` 里反复 sleep：本内核的 schedule() 只置
                 // need_resched，真正的线程切换发生在 trap 出口，在 syscall
                 // 内部循环调用 sleep_until_deadline **根本睡不下去**——实测
                 // 退化成约 100 万次/秒的 schedule 风暴，把单核吃满
-                // （devmgr 的 recv_timeout(10) 是唯一热点，表现为"单核每打
+                //（devmgr 的 recv_timeout(10) 是唯一热点，表现为"单核每打
                 // 一个字都要等一会、越用越慢"）。
                 super::sys_time::sleep_until_deadline(dl, 0);
                 return block_and_restart_syscall();
@@ -511,7 +511,6 @@ pub(super) fn sys_port_recv_timeout(
         }
     }
 }
-
 // -----------------------------------------------------------------------
 // 791 — ns_watch(watch_port_cap, ns_filter)：注册 watch 端口。
 // -----------------------------------------------------------------------
@@ -1155,7 +1154,12 @@ fn wake_mq_waiters(mq_id: u32, kind: u8) {
                     t.ipc_wait_id = 0;
                     t.state = process::ThreadState::Runnable;
                     let prio = t.priority.saturating_add(t.prio_boost);
-                    crate::sched::rq_enqueue_on(t.last_cpu as u32, p.pid, t.tid, prio, t.vruntime);
+                    let target_cpu = t.last_cpu as u32;
+                    crate::sched::rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
+                    // 跨核必须发 IPI：目标核可能正 hlt，不能只等它的定时器。
+                    if target_cpu != me {
+                        crate::apic::send_ipi(target_cpu as u8);
+                    }
                     wake.push((p.pid, t.tid));
                 }
             }

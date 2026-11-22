@@ -97,7 +97,27 @@ impl RunQueue {
     /// vruntime 归一化：新线程取当前 min_vruntime，避免饿死老线程。
     /// SCHED_OTHER 用 vruntime；FIFO/RR 不更新 vruntime（保持 0）。
     /// 唤醒的线程经 prio_boost 临时提优先级，衰减后归基线。
+    /// 同一线程在一条就绪队列里最多一份。
+    ///
+    /// 重复条目会让两个核先后认领同一条线程（第二个只能丢弃），也会让
+    /// 「出队 → 拒绝 → 入队」的空转被放大——现场就是 Sched 1/4/5 反复
+    /// 自愈。入队是"提示"，去重后仍然以 `Thread.state` 为准。
+    fn contains(&self, pid: u32, tid: u32) -> bool {
+        (0..RUNQ_BANDS)
+            .any(|b| self.buckets[b].iter().any(|it| it.pid == pid && it.tid == tid))
+    }
+
     fn enqueue(&mut self, pid: u32, tid: u32, prio: u8, vruntime: u64) {
+        if self.contains(pid, tid) {
+            crate::diag::record(
+                crate::diag::Domain::Sched,
+                30,
+                ((pid as u64) << 32) | tid as u64,
+                prio as u64,
+                vruntime,
+            );
+            return;
+        }
         let b = Self::band(prio);
         let v = &mut self.buckets[b];
         // CFS：vruntime==0 时取 min_vruntime 作起点。
@@ -144,6 +164,9 @@ impl RunQueue {
 
     /// P4.5 steal 实现（见上）。
     fn enqueue_band(&mut self, pid: u32, tid: u32, band: usize, vruntime: u64) {
+        if self.contains(pid, tid) {
+            return;
+        }
         let v = &mut self.buckets[band];
         let vr = if vruntime == 0 { current_min_vruntime() } else { vruntime };
         let pos = v.partition_point(|x| x.vruntime <= vr);
@@ -155,6 +178,9 @@ impl RunQueue {
     /// S1 (SCHED_FIFO): same-priority FIFO preempted by a higher band returns
     /// to the head of its band (POSIX: FIFO threads keep their order).
     fn enqueue_front(&mut self, pid: u32, tid: u32, prio: u8, vruntime: u64) {
+        if self.contains(pid, tid) {
+            return;
+        }
         let b = Self::band(prio);
         self.buckets[b].insert(0, RqItem { pid, tid, vruntime: 0, deadline: 0 });
         self.mask |= 1u64 << b;
@@ -549,8 +575,127 @@ pub fn current_tid() -> u32 {
     crate::percpu::current_tid()
 }
 
-fn set_current(pid: u32, tid: u32) {
-    // 不变量：同一个线程绝不能同时是两个核的 `current`。一旦成立，两个核
+/// 有界等待完成槽：clock_nanosleep 与有界 poll 都由 timer/signal 结算。
+fn is_timed_pending(t: &process::Thread) -> bool {
+    if t.pending_completion == 0 {
+        return false;
+    }
+    matches!(
+        crate::completion::kind(t.pending_completion),
+        crate::completion::KIND_CLOCK_SLEEP | crate::completion::KIND_POLL
+    )
+}
+
+fn complete_pending(t: &mut process::Thread, result: i64) {
+    if is_timed_pending(t) {
+        crate::completion::complete(t.pending_completion, result);
+    }
+}
+
+/// V8：调度出口结算 clock_nanosleep 完成槽。
+/// 返回 false 表示“未完成且未到点”：线程必须继续 Blocked，等 timer/信号。
+///
+/// `deliverable` 是进程上"未被屏蔽的待投递信号"位图。端口读等待（READ
+/// 完成槽）被信号唤醒时必须**结束本次读**（返回 EINTR）而不是塞回
+/// Blocked：否则信号处理要一直拖到端口下一次有数据，用户态的 trap 动作
+/// 永远不执行（现场：`kill -USR1 $$` 的 `GOT-USR1` 永不出现，直到下一次
+/// 按键）。
+fn settle_pending(t: &mut process::Thread, deliverable: u64) -> bool {
+    if t.pending_completion == 0 {
+        return true;
+    }
+    let token = t.pending_completion;
+    let kind = crate::completion::kind(token);
+    if kind == crate::completion::KIND_PORT_READ {
+        if let Some(result) = crate::completion::try_take(token) {
+            if t.kstack_rsp != 0 {
+                unsafe {
+                    (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax = result as u64;
+                }
+            }
+            t.pending_completion = 0;
+            t.sleep_until = 0;
+            t.nanosleep_deadline_ns = 0;
+            t.ipc_wait_kind = 0;
+            t.ipc_wait_id = 0;
+            crate::completion::free(token);
+            return true;
+        }
+        if deliverable != 0 {
+            if t.kstack_rsp != 0 {
+                unsafe {
+                    (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax =
+                        crate::syscall::EINTR as u64;
+                }
+            }
+            t.pending_completion = 0;
+            t.sleep_until = 0;
+            t.nanosleep_deadline_ns = 0;
+            t.ipc_wait_kind = 0;
+            t.ipc_wait_id = 0;
+            crate::completion::free(token);
+            return true;
+        }
+        t.state = ThreadState::Blocked;
+        t.owner_cpu = 0;
+        return false;
+    }
+    if kind == crate::completion::KIND_POLL {
+        if let Some(result) = crate::completion::try_take(token) {
+            // 超时/信号：直接以结果返回用户态（不重放）。
+            if t.kstack_rsp != 0 {
+                unsafe {
+                    (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax = result as u64;
+                }
+            }
+            t.poll_deadline_ns = 0;
+        } else if t.kstack_rsp != 0 {
+            // 就绪唤醒：把用户 RIP 退回 syscall 指令，重放整条 poll 重新
+            // 扫描 pollfd（readiness 不是单值结果，必须重扫）。
+            unsafe {
+                let fr = t.kstack_rsp as *mut crate::idt::TrapFrame;
+                if (*fr).cs == crate::gdt::USER_CODE_SEL as u64 {
+                    (*fr).rip = (*fr).rip.wrapping_sub(2);
+                }
+            }
+        }
+        t.pending_completion = 0;
+        t.sleep_until = 0;
+        t.nanosleep_deadline_ns = 0;
+        t.ipc_wait_kind = 0;
+        t.ipc_wait_id = 0;
+        crate::completion::free(token);
+        return true;
+    }
+    if kind != crate::completion::KIND_CLOCK_SLEEP {
+        t.pending_completion = 0;
+        crate::completion::free(token);
+        return true;
+    }
+    if crate::completion::try_take(token).is_none() {
+        if crate::time::now_ns() < t.sleep_until {
+            t.state = ThreadState::Blocked;
+            t.owner_cpu = 0;
+            return false;
+        }
+        // 定时器落账丢失的兜底：到点直接补 0。
+        crate::completion::complete(token, 0);
+    }
+    if let Some(result) = crate::completion::try_take(token) {
+        if t.kstack_rsp != 0 {
+            unsafe {
+                (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax = result as u64;
+            }
+        }
+    }
+    t.pending_completion = 0;
+    t.sleep_until = 0;
+    t.nanosleep_deadline_ns = 0;
+    crate::completion::free(token);
+    true
+}
+
+fn set_current(pid: u32, tid: u32) {    // 不变量：同一个线程绝不能同时是两个核的 `current`。一旦成立，两个核
     // 就共用同一条内核栈，trap 帧互相覆盖 → iretq 弹野 RIP（0x8001）。
     // 这是唯一能把“双核共栈”在发生当场抓住的判据（崩溃 dump 只是事后）。
     if pid != 0 {
@@ -574,6 +719,14 @@ fn set_current(pid: u32, tid: u32) {
         }
     }
     crate::percpu::set_current_task(pid, tid);
+    // V8：把目标进程凭据发布到本核缓存（PROCS 忙时跳过；reader 会回退）。
+    if pid != 0 {
+        if let Some(Some(creds)) = crate::process::try_with_table(|procs| {
+            procs.iter().find(|p| p.pid == pid).map(|p| p.creds)
+        }) {
+            crate::percpu::publish_creds(pid, creds);
+        }
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -1094,45 +1247,41 @@ pub fn tick() {
         let Some(due) = crate::timer::peek_due_try(crate::time::now_ns()) else {
             break;
         };
-        match process::try_with_table(|procs| {
-            let mut matched = false;
-            for p in procs.iter_mut() {
-                if p.pid != due.pid {
-                    continue;
-                }
-                for t in p.threads.iter_mut() {
-                    // 世代校验:线程当前睡眠死线与堆条目一致才唤醒——
-                    // 过期条目(线程已被端口唤醒重挂/重睡)不得清掉新死线,
-                    // 也不得把 Runnable 线程二次入队(存量 stale-timer 修复)。
-                    if t.tid == due.tid && t.sleep_until == due.deadline {
-                        matched = true;
-                        t.sleep_until = 0;
-                        if t.state == ThreadState::Blocked {
-                            t.state = ThreadState::Runnable;
-                            // P4.5：唤醒亲和——入队线程上次运行的核，
-                            // 跨核补 IPI 让该核（若 idle）立即取走。
-                            let prio = t.priority.saturating_add(t.prio_boost);
-                            let target_cpu = t.last_cpu as u32;
-                            rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
-                            if target_cpu != crate::percpu::cpu_id() {
-                                crate::apic::send_ipi(target_cpu as u8);
-                            }
-                        }
+        // V8 拆表：只锁到期线程所在的槽位；其他槽位的 syscall 并发不受影响。
+        match process::try_with_thread(due.pid, due.tid, |t| match t {
+            Some(t) if t.sleep_until == due.deadline => {
+                // 世代校验:线程当前睡眠死线与堆条目一致才唤醒——
+                // 过期条目(线程已被端口唤醒重挂/重睡)不得清掉新死线,
+                // 也不得把 Runnable 线程二次入队(存量 stale-timer 修复)。
+                t.sleep_until = 0;
+                complete_pending(t, 0);
+                if t.state == ThreadState::Blocked {
+                    t.state = ThreadState::Runnable;
+                    // P4.5：唤醒亲和——入队线程上次运行的核，
+                    // 跨核补 IPI 让该核（若 idle）立即取走。
+                    let prio = t.priority.saturating_add(t.prio_boost);
+                    let target_cpu = t.last_cpu as u32;
+                    rq_enqueue_on(target_cpu, due.pid, t.tid, prio, t.vruntime);
+                    if target_cpu != crate::percpu::cpu_id() {
+                        crate::apic::send_ipi(target_cpu as u8);
                     }
                 }
+                true
             }
-            matched
+            _ => false,
         }) {
             // 唤醒/淘汰完成:确认消费堆条目。堆锁被(本核被打断的)持有者
             // 占用或堆顶已被并发插入的更早条目顶替时不移除——条目留在堆
             // 里,下个 tick 重窥(世代校验把已唤醒的当 stale 淘汰,幂等),
             // 绝不在 IRQ0 里阻塞等堆锁。
+            //
+            // None = 门/槽位忙（本核被打断的持有者）：条目留在堆里重试；
+            // 线程已不存在则回调收到 None，按 false 淘汰条目。
             Some(_matched) => {
                 if !crate::timer::remove_top_if(due) {
                     break;
                 }
             }
-            // 表锁被(本核被打断的)持有者占用:条目留在堆里,下个 tick 重试。
             None => break,
         }
     }
@@ -1147,6 +1296,7 @@ pub fn tick() {
             OVERDUE_DIV = OVERDUE_DIV.wrapping_add(1);
         }
         if unsafe { OVERDUE_DIV } % 16 == 0 {
+            check_parked_stuck();
             let now_ns = crate::time::now_ns();
             let now_t = crate::time::ticks();
             let mut victims: [(u32, u32, u64); 8] = [(0, 0, 0); 8];
@@ -1191,8 +1341,9 @@ pub fn tick() {
                             0,
                         );
                     }
-                    // 表外唤醒:wake_thread 自带"只唤醒 Blocked+入队+IPI"。
-                    crate::sched::wake_thread(*pid, *tid);
+                    // 表外唤醒：tick 是 IRQ 上下文，必须用非阻塞版本；
+                    // 目标门/槽位忙时进入延迟环，由下个 tick 冲刷。
+                    crate::sched::wake_thread_irq_safe(*pid, *tid);
                 }
             }
         }
@@ -1208,7 +1359,9 @@ pub fn tick() {
         }
         if unsafe { LOST_DIV } % 16 == 0 {
             let now_t = crate::time::ticks();
-            let mut healed: [(u32, u32); 8] = [(0, 0); 8];
+            // (pid, tid, owner_cpu, last_cpu, in_transit, last_sched_tick)
+            let mut healed: [(u32, u32, u8, u8, bool, u64); 8] =
+                [(0, 0, 0, 0, false, 0); 8];
             let mut hn = 0usize;
             if process::try_with_table(|procs| {
                 for p in procs.iter_mut() {
@@ -1269,12 +1422,13 @@ pub fn tick() {
                             // Runnable；真正在跑的线程切出时会写入 kstack_rsp。
                             continue;
                         }
-                        t.owner_cpu = 0;
                         let tid = t.tid;
                         let ep = t.priority.saturating_add(t.prio_boost);
+                        let snap = (p.pid, tid, t.owner_cpu, t.last_cpu, t.in_transit, t.last_sched_tick);
+                        t.owner_cpu = 0;
                         rq_enqueue(p.pid, tid, ep, t.vruntime);
                         if hn < healed.len() {
-                            healed[hn] = (p.pid, tid);
+                            healed[hn] = snap;
                             hn += 1;
                         }
                     }
@@ -1289,14 +1443,16 @@ pub fn tick() {
                     core::sync::atomic::AtomicU64::new(0);
                 let k = HEAL_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 if k < 8 || k.is_power_of_two() || (k % 64) == 0 {
-                    for (pid, tid) in healed.iter().take(hn) {
-                        // a=pid|tid；b/c 预留（后续可放"丢了多久"/最后调度 tick）。
+                    for (pid, tid, owner, last_cpu, transit, last_tick) in healed.iter().take(hn) {
+                        // a=pid|tid
+                        // b=(owner<<8)|last_cpu  c=(in_transit<<63)|(now-last_sched_tick)
                         crate::diag::emit(
                             crate::diag::Domain::Sched,
                             4,
                             ((*pid as u64) << 32) | *tid as u64,
-                            0,
-                            0,
+                            ((*owner as u64) << 8) | *last_cpu as u64,
+                            (if *transit { 1u64 << 63 } else { 0 })
+                                | now_t.saturating_sub(*last_tick).min(0x7fff_ffff),
                         );
                     }
                 }
@@ -1416,11 +1572,7 @@ fn frame_returns_to_user(cur_rsp: u64) -> bool {
 /// table before iretq, including a scheduler pass with no alternate task.
 fn restore_current_address_space() {
     let pid = current_pid();
-    let pd = process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.page_dir)
-        .unwrap_or(vmm::UserPageDir::invalid());
+    let pd = process::with_process(pid, |p| p.page_dir).unwrap_or(vmm::UserPageDir::invalid());
     if pd.is_valid() {
         vmm::switch_pd(&pd);
     }
@@ -1800,6 +1952,15 @@ fn noactivate_should_drop(packed: u64, reason: u64) -> bool {
         );
     }
     if drop && c < crate::gdt::MAX_CPUS {
+        // 丢弃一条 Runnable 条目是"线程可能永久不跑"的起点；把原因打出来。
+        // 只在这一刻（连续第 8 次失败）报一次，不会刷屏。
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            0x79,
+            packed,
+            reason,
+            (c as u64) << 32 | hits as u64,
+        );
         NOACT_LAST[c].store(0, Ordering::Release);
         NOACT_HITS[c].store(0, Ordering::Relaxed);
     }
@@ -1926,6 +2087,103 @@ fn parked_elsewhere(packed: u64, me: u32) -> Option<u32> {
     None
 }
 
+// -----------------------------------------------------------------------
+// 停摆取证（V12 诊断）：PARKED_ON 指向某条线程，但该核已经不在 idle。
+//
+// 正常窗口只有“unpark 前后到真正切走”的几条指令；持续 >50 tick 说明
+// 那个核卡在 IF=0 的自旋/锁里，或 IPI/定时器再也进不来。打印每核的
+// LAST_TRAP_RIP / EPI 阶段 / 当前线程 / CUR_KSTACK，直接定位停在哪一步。
+// -----------------------------------------------------------------------
+static PARK_STUCK_SINCE: [AtomicU64; crate::gdt::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+fn check_parked_stuck() {
+    let now = crate::time::ticks();
+    let mut hits: [(u32, u64); crate::gdt::MAX_CPUS] = [(0, 0); crate::gdt::MAX_CPUS];
+    let mut n = 0usize;
+    for c in 0..crate::gdt::MAX_CPUS {
+        let packed = PARKED_ON[c].load(Ordering::Acquire);
+        let idle = IN_IDLE[c].load(Ordering::Relaxed) != 0;
+        if packed == 0 || idle {
+            PARK_STUCK_SINCE[c].store(0, Ordering::Relaxed);
+            continue;
+        }
+        let since = PARK_STUCK_SINCE[c].load(Ordering::Relaxed);
+        if since == 0 {
+            PARK_STUCK_SINCE[c].store(now, Ordering::Relaxed);
+        } else if now.saturating_sub(since) > 50 && n < hits.len() {
+            hits[n] = (c as u32, packed);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    static REPORTED: AtomicU64 = AtomicU64::new(0);
+    if REPORTED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    for (c, packed) in hits.iter().take(n) {
+        let c = *c as usize;
+        let pid = (*packed >> 32) as u32;
+        let tid = *packed as u32;
+        let (cur_pid, cur_tid) = crate::percpu::current_task_of(c as u32);
+        // 结构化事件（唯一诊断出口）：
+        //   40: a=pid|tid, b=(cpu<<32)|epi, c=trap_rip
+        //   41: a=pid|tid, b=(state<<8)|owner, c=(last_cpu<<32)|(ipc_kind<<8)|in_transit
+        //   42: a=pid|tid, b=kstack_top, c=kstack_rsp
+        //   43: a=cpu, b=current pid|tid
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            40,
+            *packed,
+            ((c as u64) << 32)
+                | crate::idt::EPI_STAGE[c].load(Ordering::Relaxed),
+            crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed),
+        );
+        crate::diag::emit(
+            crate::diag::Domain::Sched,
+            43,
+            c as u64,
+            packed_tid(cur_pid, cur_tid),
+            0,
+        );
+        let snap = process::try_with_table(|procs| {
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
+                .map(|t| {
+                    (
+                        t.state as u8 as u64,
+                        t.owner_cpu as u64,
+                        t.last_cpu as u64,
+                        t.kernel_stack_top,
+                        t.kstack_rsp,
+                        t.ipc_wait_kind as u64,
+                        t.in_transit as u64,
+                    )
+                })
+        });
+        if let Some(Some(s)) = snap {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                41,
+                *packed,
+                (s.0 << 8) | s.1,
+                (s.2 << 32) | (s.5 << 8) | s.6,
+            );
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                42,
+                *packed,
+                s.3,
+                s.4,
+            );
+        }
+    }
+}
+
 /// 回到"当前线程"之前重新认领。
 ///
 /// 停驻期间它可能已被 `wake_thread` 置为 Runnable 并入队。恢复执行前必须
@@ -1961,6 +2219,23 @@ fn claim_current(pid: u32, tid: u32) -> bool {
     })
 }
 
+/// 记录"正在本核用户态运行"的线程的恢复帧（trap frame 指针）。
+/// 只在 `pick_next` 因自唤醒/重新认领而**直接 iret 回本线程**时调用：
+/// 该路径没有走切出保存，若不补记，线程首次阻塞后 `kstack_rsp` 会一直是 0，
+/// 之后被任何核选中都只能按 "target kstack unset" 丢弃（自愈也跳过它，
+/// 因为它看起来像"构造中的线程"）——init 永久停摆就是这么来的。
+fn save_kstack_rsp(pid: u32, tid: u32, rsp: u64) {
+    let _ = process::try_with_table(|procs| {
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                if t.kstack_rsp != rsp {
+                    t.kstack_rsp = rsp;
+                }
+            }
+        }
+    });
+}
+
 pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     check_procs_held(2);
     // 已经离开上一线程的栈：清它的"在途"标记并放回就绪队列（§12.36.7）。
@@ -1975,26 +2250,32 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 页后备 heap extent 同样延迟 2 s 回收（见 heap::retire_extent）：
     // 这里只排空到期的，真正的 free_frames 在锁外做。
     crate::heap::drain_extents();
+    // V11：先让本核跟上 TLB epoch，再回收过了宽限期的退休帧。
+    crate::tlb::sync_epoch();
+    crate::tlb::drain();
     let returns_to_user = frame_returns_to_user(cur_rsp);
     if returns_to_user {
         // 外层 trap（真实用户帧）：本核已经站在当前线程的栈上，上一段
         // "停在某条线程栈上"到此结束。嵌套内核帧不能清——那正是停驻本身。
         unpark(crate::percpu::cpu_id());
     }
-    // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
-    // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
-    // handler 不跑 = sudo-rs event loop 永久挂死）。handler 执行完后由
-    // sigreturn 恢复原上下文，被推迟的切换由后续 tick 完成。
-    let armed = SIG_ARMED.swap(0, core::sync::atomic::Ordering::Relaxed);
-    if armed != 0 && armed == current_pid() && returns_to_user {
-        restore_current_address_space();
-        return cur_rsp;
-    }
     // A timer/AHCI IRQ can nest inside a syscall or other kernel code.  The
     // user scheduler cannot switch CR3 while that ring-0 frame is live: the
     // interrupted kernel path may immediately access MMIO or kernel data.
     // Defer the pending reschedule until the outer user-originated trap.
     if !returns_to_user {
+        return cur_rsp;
+    }
+    // 信号 handler 帧刚装填：立即继续本线程执行 handler，不允许切走。
+    // 否则装填帧会被挂起的 resched 竞态推迟到不知何时（SIGCHLD 已消费，
+    // handler 不跑 = sudo-rs event loop 永久挂死）。handler 执行完后由
+    // sigreturn 恢复原上下文，被推迟的切换由后续 tick 完成。
+    //
+    // 必须放在内核帧早退之后：IF=1 后嵌套中断也会进本函数，内核帧上
+    // swap 掉 SIG_ARMED 会把"刚装填的用户 handler"标记提前吞掉。
+    let armed = SIG_ARMED.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if armed != 0 && armed == current_pid() {
+        restore_current_address_space();
         return cur_rsp;
     }
     if !need_resched() {
@@ -2064,17 +2345,37 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
         if claim_current(cur_pid, cur_tid) {
             unpark(crate::percpu::cpu_id());
             if returns_to_user {
+                // 重新认领的是**本核正在跑的线程**：它可能刚被定时器唤醒
+                // （首次阻塞后 kstack_rsp 还是 0），但本核直接 iret 回它，
+                // 没有走下面的切出保存。必须把当前 trap 帧记成恢复点，
+                // 否则别的核以后选中它时只能按 "kstack unset" 丢弃。
+                save_kstack_rsp(cur_pid, cur_tid, cur_rsp);
                 restore_current_address_space();
             }
             return cur_rsp;
         }
         park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
+        // 与 `idle_loop` 同一纪律：本核已经不在**上一条**线程的栈上，必须把
+        // 该核负责清的 `in_transit` 标记清掉。缺这一步时，一条"切出后直接
+        // 阻塞、本核又无后继"的线程会永远带着 in_transit：任何核认领它都
+        // 只会把它重新入队（`next_runnable` 的 in_transit 分支），于是
+        // `next_runnable` 反复"出队→入队"，本核 IF=0 空转、整机停摆
+        // （现场：RIP 落在 `next_runnable+0x9ec` 的入队路径，串口静默）。
+        // 当前停驻线程若是 Blocked，这里只清标记不动状态；PARKED_ON 仍
+        // 阻止别的核在它的栈上跑（认领方会把它送回本核恢复）。
+        clear_in_transit(crate::percpu::cpu_id());
         // 进 hlt 前自愈卡住的定时器 EOI（否则这一睡就再没人 tick）。
         heal_stuck_timer_eoi();
         // P2 halt-on-idle  ʡ  ȴ   ģʽ??zombie_reschedule          
         // 若线程已被唤醒（IPI / timer 直接切走，idle_wakeup_check），
         // 鍚﹀垯鍥炲埌寰幆閲嶉€夈€?
         crate::percpu::set_in_idle(true);
+        // 入 hlt 前复查本核队列：IPI 若在 set_in_idle 之前到达，
+        // idle_wakeup_check 会直接返回；这里看到活就撤销停机重选。
+        if with_rq(crate::percpu::cpu_id(), |q| q.count) > 0 {
+            crate::percpu::set_in_idle(false);
+            continue;
+        }
         idle_mark(1);
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)); }
         idle_mark(0);
@@ -2089,6 +2390,8 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
         // 标记到此结束（本核仍站在它的栈上，但所有权已经落账）。
         unpark(crate::percpu::cpu_id());
         if returns_to_user {
+            // 同 claim_current：自唤醒直接 iret 回本线程，必须补记恢复帧。
+            save_kstack_rsp(from_pid, from_tid, cur_rsp);
             restore_current_address_space();
         }
         return cur_rsp;
@@ -2163,6 +2466,9 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
     let mut to_fs_base = 0u64;
     let mut target_pd = vmm::UserPageDir::invalid();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == to_pid) {
+        // 信号唤醒判定：端口读等待被信号打断时必须结束本次读（见
+        // settle_pending），否则 trap 动作会一直拖到端口下次有数据。
+        let deliverable = p.sig_pending & !p.sig_blocked;
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == to_tid) {
             if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
                 // 没有保存帧 = **不可能恢复**（kstack_rsp 只在线程切走时
@@ -2217,7 +2523,12 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 return cur_rsp;
             }
             t.state = ThreadState::Running;
+            // owner 统一编码为 cpu+1（0 = 无属主）；本函数开头已把 me 定义成
+            // 该标签（与下面的双认领检查同一含义）。这里不能再 +1。
             t.owner_cpu = me;
+            if !settle_pending(t, deliverable) {
+                return cur_rsp;
+            }
             t.last_switch_ticks = crate::time::ticks();
             // 活性信号：每次被调度器选中运行都刷新。轻负载服务每次运行
             // 不足一个 10ms tick，runtime_ticks 不推进，但 last_sched_tick
@@ -2311,12 +2622,7 @@ pub fn enter_user(
 
     // Set TSS rsp0 = kernel stack (so interrupts from ring-3 land here)
     gdt::set_kernel_stack(kern_stack);
-    let fs_base = process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-        .map(|t| t.user_fs_base)
-        .unwrap_or(0);
+    let fs_base = process::with_thread(pid, tid, |t| t.user_fs_base).unwrap_or(0);
     unsafe {
         crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, fs_base);
     }
@@ -2375,23 +2681,22 @@ pub fn enter_user(
 /// 若窗口内已经发生过一次唤醒（`wake_pending`），本函数放弃阻塞并
 /// 返回 `false`，调用方应当直接重试而不是让出。
 pub fn park_current_prepare() -> bool {
-    let mut procs = process::table_locked();
     let cur_pid = current_pid();
     let cur_tid = current_tid();
-    let mut park = false;
-    if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
-        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-            if matches!(t.state, ThreadState::Running) {
-                // 只有 Running（正在本核运行、主动让出）才降级为 Blocked。
-                // 已 Blocked/Exited 的不得覆盖：覆盖会让 rq_remove_all 清掉
-                // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
-                t.state = ThreadState::Blocked;
-                // 主动让出：清 owner，唤醒方才能重新调度它。
-                t.owner_cpu = 0;
-                park = true;
-            }
+    let park = process::with_thread(cur_pid, cur_tid, |t| {
+        if matches!(t.state, ThreadState::Running) {
+            // 只有 Running（正在本核运行、主动让出）才降级为 Blocked。
+            // 已 Blocked/Exited 的不得覆盖：覆盖会让 rq_remove_all 清掉
+            // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
+            t.state = ThreadState::Blocked;
+            // 主动让出：清 owner，唤醒方才能重新调度它。
+            t.owner_cpu = 0;
+            true
+        } else {
+            false
         }
-    }
+    })
+    .unwrap_or(false);
     // 阻塞线程必须离开就绪队列（防饿死；yield 时线程通常本就不在队列）。
     if park {
         rq_remove_all(cur_pid, cur_tid);
@@ -2400,7 +2705,30 @@ pub fn park_current_prepare() -> bool {
 }
 
 pub fn yield_current() {
-    park_current_prepare();
+    let _ = park_current_prepare();
+    // 直接切走（noreturn）前必须把**当前**用户 trap 帧记成恢复点：本路径
+    // 绕过了 pick_next 里 `t.kstack_rsp = cur_rsp` 的那一步。缺这一步时，
+    // 首次运行就 blocking（enter_user 之后第一个 syscall 走 poll/锁等待）
+    // 的线程 kstack_rsp 仍是 0，之后被选中时只能被 "target kstack unset"
+    // 丢弃 → 出队/丢弃循环，init/fpmd 停摆。
+    //
+    // 这里**无条件**写（不再要求 park_current_prepare 返回 true）：线程可能
+    // 已经在锁内被标记 Blocked（poll/mutex 的 in-lock park），随后才调用本
+    // 函数；那条路径同样会从这里切走、同样需要恢复帧。内核工作线程没有用户
+    // 帧，靠 cs 检查排除。
+    {
+        let fr = crate::percpu::current_trapframe();
+        if fr != 0 {
+            let user_frame = unsafe { (*(fr as *const crate::idt::TrapFrame)).cs & 3 == 3 };
+            if user_frame {
+                let pid = current_pid();
+                let tid = current_tid();
+                let _ = process::with_thread(pid, tid, |t| {
+                    t.kstack_rsp = fr;
+                });
+            }
+        }
+    }
     // P6：内核态显式让出。pick_next 只在 trap 返回用户态时切换。
     // 若阻塞点位于内核循环（如 ptrace syscall-stop 自旋、同步等待等），
     // 仅置 resched 标志会永远不被消费，同步就绪线程饿死。这里直接从
@@ -2450,25 +2778,39 @@ pub fn yield_current() {
         }
         activate_and_restore(pid, tid); // noreturn
     }
-    // 本核队列空：短暂 idle（sti;hlt）等中断唤醒（PIT/IPI 打断后返回
-    //  ˴      ÷  ؼ         ˻  ѻ ??IPI+idle_wakeup_check    ߣ ??
-    // 这段 hlt 停在**当前线程自己的内核栈**上。停驻期间别的核绝不能认领
-    // 它（wake 会把它置 Runnable 入队）；PARKED_ON 挡住跨核认领，唤醒就
-    // 只会回到本核队列，由本核醒来继续。
+    // 本核队列空：短暂 idle（sti;hlt）等中断唤醒（PIT/IPI 打断后返回）。
+    // 这里必须循环处理：唤醒可能发生在“扫描之后、置 in_idle 之前”，
+    // 只 hlt 一次就返回会让已入队的线程等到本线程下一次 trap。
     let (cur_pid, cur_tid) = (current_pid(), current_tid());
-    park_on_stack(cur_pid, cur_tid, crate::percpu::cpu_id());
-    heal_stuck_timer_eoi();
-    crate::percpu::set_in_idle(true);
-    crate::prof::idle_halt(); // 临时:idle-halt 计数
-    idle_mark(1);
-    unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
-    idle_mark(0);
-    crate::percpu::set_in_idle(false);
-    // 醒来：停驻期间可能已被唤醒并入队（Runnable）。先重新认领、撤掉
-    // 队列条目，再撤销停驻标记；若仍是 Blocked 则交回调用方处理。
-    let _ = claim_current(cur_pid, cur_tid);
-    unpark(crate::percpu::cpu_id());
-    // 閲嶈瘯/閲嶆锛沚lock 璺緞锛坆lock_and_restart_syscall锛変細 rip-2 閲嶆斁銆?
+    let cpu = crate::percpu::cpu_id();
+    loop {
+        // 先认领本核队列里的目标（可能是上一轮扫描之后才入队的）。
+        if let Some((pid, tid)) = next_runnable() {
+            if pid != cur_pid || tid != cur_tid {
+                activate_and_restore(pid, tid);
+            }
+        }
+        if claim_current(cur_pid, cur_tid) {
+            unpark(cpu);
+            return;
+        }
+        park_on_stack(cur_pid, cur_tid, cpu);
+        crate::percpu::set_in_idle(true);
+        // 入 hlt 前复查：IPI 在 set_in_idle 之前到达时 handler 会直接返回，
+        // 队列里可能已经有活；看到就撤销停机并重新调度。
+        if with_rq(cpu, |q| q.count) > 0 {
+            crate::percpu::set_in_idle(false);
+            unpark(cpu);
+            continue;
+        }
+        heal_stuck_timer_eoi();
+        crate::prof::idle_halt();
+        idle_mark(1);
+        unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
+        idle_mark(0);
+        crate::percpu::set_in_idle(false);
+        unpark(cpu);
+    }
 }
 
 /// 阻塞当前线程到 dl ticks(带兜底定时器唤醒)。供"内核态等待事件"的
@@ -2482,16 +2824,13 @@ pub fn block_current_ticks(dl: u64) {
     let cur_pid = current_pid();
     let cur_tid = current_tid();
     {
-        let mut procs = process::table_locked();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                t.sleep_until = deadline_ns;
-                t.state = ThreadState::Blocked;
-                t.owner_cpu = 0;
-                // 锁序 2->3:进程表锁内注册定时器,无丢失唤醒窗口
-                crate::timer::add(deadline_ns, cur_pid, cur_tid);
-            }
-        }
+        let _ = process::with_thread(cur_pid, cur_tid, |t| {
+            t.sleep_until = deadline_ns;
+            t.state = ThreadState::Blocked;
+            t.owner_cpu = 0;
+            // 锁序 2->3:槽锁内注册定时器,无丢失唤醒窗口
+            crate::timer::add(deadline_ns, cur_pid, cur_tid);
+        });
     }
     // 阻塞线程必须离开就绪队列(同 yield_current,防饿死/空转)
     rq_remove_all(cur_pid, cur_tid);
@@ -2527,29 +2866,22 @@ pub fn drain_due_timers() {
         let Some(due) = crate::timer::peek_due_try(crate::time::now_ns()) else {
             break;
         };
-        match process::try_with_table(|procs| {
-            let mut matched = false;
-            for p in procs.iter_mut() {
-                if p.pid != due.pid {
-                    continue;
-                }
-                for t in p.threads.iter_mut() {
-                    if t.tid == due.tid && t.sleep_until == due.deadline {
-                        matched = true;
-                        t.sleep_until = 0;
-                        if t.state == ThreadState::Blocked {
-                            t.state = ThreadState::Runnable;
-                            let prio = t.priority.saturating_add(t.prio_boost);
-                            let target_cpu = t.last_cpu as u32;
-                            rq_enqueue_on(target_cpu, p.pid, t.tid, prio, t.vruntime);
-                            if target_cpu != crate::percpu::cpu_id() {
-                                crate::apic::send_ipi(target_cpu as u8);
-                            }
-                        }
+        match process::try_with_thread(due.pid, due.tid, |t| match t {
+            Some(t) if t.sleep_until == due.deadline => {
+                t.sleep_until = 0;
+                complete_pending(t, 0);
+                if t.state == ThreadState::Blocked {
+                    t.state = ThreadState::Runnable;
+                    let prio = t.priority.saturating_add(t.prio_boost);
+                    let target_cpu = t.last_cpu as u32;
+                    rq_enqueue_on(target_cpu, due.pid, t.tid, prio, t.vruntime);
+                    if target_cpu != crate::percpu::cpu_id() {
+                        crate::apic::send_ipi(target_cpu as u8);
                     }
                 }
+                true
             }
-            matched
+            _ => false,
         }) {
             Some(_matched) => {
                 if !crate::timer::remove_top_if(due) {
@@ -2562,6 +2894,9 @@ pub fn drain_due_timers() {
 }
 
 pub fn on_apic_timer() {
+    if crate::time::ticks() % 512 == 0 {
+        crate::iommu::poll_faults();
+    }
     // 只排空：**不在这里重臂**。重臂由 PIT 的 tick() 统一做（min(默认, 最早
     // 截止点)）。若 APIC 自己也不断重臂，一个"刚好差几十微秒"的截止点会
     // 形成 50µs 级的中断风暴，启动阶段直接把机器拖死（实测）。
@@ -2668,33 +3003,60 @@ pub fn zombie_reschedule_from_exception() -> ! {
 /// 中断上下文(设备 IRQ/xhci tick)必须改用 wake_thread_irq_safe。
 pub fn wake_thread(pid: u32, tid: u32) {
     let now = crate::time::ticks();
-    if let Some(local_wake) = process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+    // V8 拆表：只锁目标线程的槽位，不再拿整表。
+    if let Some(local_wake) = process::try_with_thread(pid, tid, |t| {
+        t.map(|t| wake_one_thread(t, now, pid)).unwrap_or(false)
+    }) {
         if local_wake {
             schedule();
         }
         return;
     }
-    // 表锁被占用:进程上下文(可中断)阻塞等待是安全的——若是本核
-    // 持有者被我们打断,这里不会走到(try 已失败且我们持中断关闭?
-    // 不:int0x80/0x81 系统调用路径 IF 是开的,不会被本核 IRQ 打断
-    // 后又互相等待;跨核持有者持续推进,自旋有限)。
-    let local_wake = process::with_table(|procs| wake_one(procs, now, pid, tid));
+    // 槽位/读门被占用：进程上下文阻塞等待是安全的（持锁者持续推进）。
+    let local_wake = process::with_thread(pid, tid, |t| wake_one_thread(t, now, pid)).unwrap_or(false);
     if local_wake {
         schedule();
     }
 }
 
-/// wake_thread 的锁内主体:置 Runnable/入队/跨核 IPI,返回是否本核唤醒。
-/// 必须在 with_table/try_with_table 闭包内调用(持 PROCS)。
-fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> bool {
+/// 唤醒公共尾（唯一实现）：线程已置 `Runnable` 后统一入队。
+///
+/// 目标核**不能**一律取 `last_cpu`：那个核可能正处于停摆/丢 IPI 状态，
+/// 被唤醒者就永远躺在它的队列里（isolation 现场：子进程被 #PF 杀死后
+/// sh 再也不跑）。亲和允许时落在执行唤醒的本核，把跨核依赖从唤醒路径上
+/// 拿掉；只有亲和不允许时才回退到 `last_cpu` + IPI。
+///
+/// `wake_one_thread` 与 `wake_port_waiters` 必须共用这一份实现——同一个
+/// "唤醒"两个实现（旧版 port 唤醒仍用 last_cpu）正是 flake 的来源。
+pub(crate) fn enqueue_woken(t: &mut process::Thread, pid: u32, me: u32) -> bool {
+    // 唤醒后不归属任何核：留着旧 owner 会让认领/激活路径把它当成
+    // "另一核正在跑"，现场就是 `Runnable + owner=cpuN + 不在队列` 的丢失。
+    t.owner_cpu = 0;
+    let prio = t.priority.saturating_add(t.prio_boost);
+    let target_cpu = if affinity_ok(t.affinity, me) {
+        me
+    } else {
+        t.last_cpu as u32
+    };
+    if t.deadline_active {
+        rq_enqueue_dl_on(target_cpu, pid, t.tid, prio, t.vruntime, t.deadline_ns);
+    } else {
+        rq_enqueue_on(target_cpu, pid, t.tid, prio, t.vruntime);
+    }
+    if target_cpu == me {
+        true
+    } else {
+        crate::apic::send_ipi(target_cpu as u8);
+        false
+    }
+}
+
+/// wake_thread 的槽内主体:置 Runnable/入队/跨核 IPI,返回是否本核唤醒。
+fn wake_one_thread(t: &mut process::Thread, now: u64, pid: u32) -> bool {
     let mut local_wake = false;
     let me = crate::percpu::cpu_id();
-    for p in procs.iter_mut() {
-        if p.pid != pid {
-            continue;
-        }
-        for t in p.threads.iter_mut() {
-            if t.tid == tid && t.state == process::ThreadState::Blocked {
+    let tid = t.tid;
+    if t.state == process::ThreadState::Blocked {
                 // IPC 优先级提升：若线程在 IPC 等待中阻塞（ipc_block_tick>0），
                 // 按等待时长给临时 prio_boost。
                 if t.ipc_block_tick > 0 {
@@ -2711,11 +3073,15 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
                     }
                     t.ipc_block_tick = 0;
                 }
+                if is_timed_pending(t) {
+                    let result = if crate::time::now_ns() >= t.sleep_until {
+                        0
+                    } else {
+                        crate::syscall::EINTR as i64
+                    };
+                    complete_pending(t, result);
+                }
                 t.state = process::ThreadState::Runnable;
-                // 唤醒后不归属于任何核（与 `park_current_prepare` 一致）：
-                // 留着旧 owner 会让认领/激活路径把它当成"另一核正在跑"，
-                // 现场就是 `Runnable + owner=cpu0 + in_rq=0` 的永久丢失。
-                t.owner_cpu = 0;
                 if t.ipc_wait_kind == 3 {
                     static NWK: core::sync::atomic::AtomicU32 =
                         core::sync::atomic::AtomicU32::new(0);
@@ -2729,30 +3095,7 @@ fn wake_one(procs: &mut [process::Process], now: u64, pid: u32, tid: u32) -> boo
                         );
                     }
                 }
-                let prio = t.priority.saturating_add(t.prio_boost);
-                // 唤醒优先落在**执行唤醒的这个核**上（0005 §12.81）：此前
-                // 一律入队 `last_cpu` 再发 IPI，一旦那个核正处于停摆/丢
-                // IPI 状态，被唤醒者就永远躺在它的队列里——isolation 里
-                // "子进程被 #PF 杀死后 sh 再也不跑"就是这种形态。亲和允许
-                // 时放本核，把跨核依赖从唤醒路径上拿掉；亲和不允许才回退
-                // 到 last_cpu + IPI。
-                let target_cpu = if affinity_ok(t.affinity, me) {
-                    me
-                } else {
-                    t.last_cpu as u32
-                };
-                if t.deadline_active {
-                    rq_enqueue_dl_on(target_cpu, pid, tid, prio, t.vruntime, t.deadline_ns);
-                } else {
-                    rq_enqueue_on(target_cpu, pid, tid, prio, t.vruntime);
-                }
-                if target_cpu == me {
-                    local_wake = true;
-                } else {
-                    crate::apic::send_ipi(target_cpu as u8);
-                }
-            }
-        }
+                local_wake = enqueue_woken(t, pid, me);
     }
     local_wake
 }
@@ -2808,7 +3151,9 @@ fn wake_thread_irq_full(pid: u32, tid: u32, cancel_timer: bool) {
         return;
     }
     let now = crate::time::ticks();
-    match process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+    match process::try_with_thread(pid, tid, |t| {
+        t.map(|t| wake_one_thread(t, now, pid)).unwrap_or(false)
+    }) {
         Some(local_wake) => {
             // IRQ 里不直接 schedule(依赖 tick 尾部/下个 tick 的统一切换;
             // 跨核目标核已补 IPI,idle 核经 idle_wakeup_check 立即取走)。
@@ -2835,7 +3180,9 @@ fn irq_wake_flush() {
             return; // 堆锁仍被占用:下个 tick 再冲
         }
         let now = crate::time::ticks();
-        match process::try_with_table(|procs| wake_one(procs, now, pid, tid)) {
+        match process::try_with_thread(pid, tid, |t| {
+            t.map(|t| wake_one_thread(t, now, pid)).unwrap_or(false)
+        }) {
             Some(local_wake) => {
                 if local_wake {
                     set_resched(true);
@@ -2862,14 +3209,7 @@ fn irq_wake_flush() {
 /// Effective scheduling priority of a thread (`priority + prio_boost`,
 /// saturating). Returns the base priority if the thread is not found.
 pub fn effective_priority_of(pid: u32, tid: u32) -> u8 {
-    let procs = process::table_locked();
-    let mut eff = 128u8;
-    if let Some(p) = procs.iter().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.iter().find(|t| t.tid == tid) {
-            eff = t.priority.saturating_add(t.prio_boost);
-        }
-    }
-    eff
+    process::with_thread(pid, tid, |t| t.priority.saturating_add(t.prio_boost)).unwrap_or(128)
 }
 
 /// Effective priority of the currently executing thread.
@@ -2880,25 +3220,19 @@ pub fn current_effective_priority() -> u8 {
 /// Raise `owner`'s effective priority to at least `min_prio` (PI). Only
 /// ever raises; never lowers below the thread's base priority.
 pub fn boost_owner(pid: u32, tid: u32, min_prio: u8) {
-    let mut procs = process::table_locked();
-    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-            let eff = t.priority.saturating_add(t.prio_boost);
-            if eff < min_prio {
-                t.prio_boost = min_prio - t.priority;
-            }
+    let _ = process::with_thread(pid, tid, |t| {
+        let eff = t.priority.saturating_add(t.prio_boost);
+        if eff < min_prio {
+            t.prio_boost = min_prio - t.priority;
         }
-    }
+    });
 }
 
 /// Clear any PI boost on `owner` (called on unlock).
 pub fn clear_boost(pid: u32, tid: u32) {
-    let mut procs = process::table_locked();
-    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-            t.prio_boost = 0;
-        }
-    }
+    let _ = process::with_thread(pid, tid, |t| {
+        t.prio_boost = 0;
+    });
 }
 
 /// Set a thread's base priority. Returns false if (pid, tid) is unknown.
@@ -2912,26 +3246,15 @@ pub fn current_sched_class() -> u8 {
 
 pub fn sched_class_of(pid: u32, tid: u32) -> Option<u8> {
     /// 唤醒必入队目标核 + 跨核 IPI（与 wake_thread 同语义）。
-    process::with_table(|procs| {
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| t.sched_class)
-    })
+    process::with_thread(pid, tid, |t| t.sched_class)
 }
 
 pub fn set_sched_class(pid: u32, tid: u32, class: u8) -> bool {
     /// 唤醒多个线程（广播），每个走 wake_thread 路径。
-    let mut procs = process::table_locked();
-    let Some(p) = procs.iter_mut().find(|p| p.pid == pid) else {
-        return false;
-    };
-    let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) else {
-        return false;
-    };
-    t.sched_class = class;
-    true
+    process::with_thread(pid, tid, |t| {
+        t.sched_class = class;
+    })
+    .is_some()
 }
 
 /// IRQ 上下文专用的非阻塞取值:一次拿到 (sched_class, effective_priority)。
@@ -2941,12 +3264,8 @@ pub fn set_sched_class(pid: u32, tid: u32, class: u8) -> bool {
 fn current_class_and_prio_try() -> Option<(u8, u8)> {
     let pid = current_pid();
     let tid = current_tid();
-    process::try_with_table(|procs| {
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| (t.sched_class, t.priority.saturating_add(t.prio_boost)))
+    process::try_with_thread(pid, tid, |t| {
+        t.map(|t| (t.sched_class, t.priority.saturating_add(t.prio_boost)))
     })
     .flatten()
 }
@@ -2967,37 +3286,25 @@ fn fifo_holds_cpu() -> bool {
 }
 
 pub fn set_thread_priority(pid: u32, tid: u32, prio: u8) -> bool {
-    let mut procs = process::table_locked();
-    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-            t.priority = prio;
-            t.prio_boost = 0;
-            return true;
-        }
-    }
-    false
+    process::with_thread(pid, tid, |t| {
+        t.priority = prio;
+        t.prio_boost = 0;
+    })
+    .is_some()
 }
 
 /// Which mutex (address) is (pid, tid) currently parked on?  Chain-PI
 /// bookkeeping: None when the thread is not waiting on a Mutex.
 pub fn pi_waiting_on_of(pid: u32, tid: u32) -> Option<u64> {
-    let procs = process::table_locked();
-    procs
-        .iter()
-        .find(|p| p.pid == pid)
-        .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-        .and_then(|t| t.pi_waiting_on)
+    process::with_thread(pid, tid, |t| t.pi_waiting_on).flatten()
 }
 
 /// Record that (pid, tid) is parked on the Mutex at `lock` (or None when it
 /// acquired the lock / stopped waiting).  Chain-PI bookkeeping.
 pub fn set_pi_waiting_on(pid: u32, tid: u32, lock: Option<u64>) {
-    let mut procs = process::table_locked();
-    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-            t.pi_waiting_on = lock;
-        }
-    }
+    let _ = process::with_thread(pid, tid, |t| {
+        t.pi_waiting_on = lock;
+    });
 }
 
 // -----------------------------------------------------------------------
@@ -3069,9 +3376,24 @@ pub unsafe fn cr0_clts() {
     core::arch::asm!("clts", options(nostack, preserves_flags));
 }
 
-/// Zeroed FPU state: XRSTOR with XSTATE_BV=0 resets all components to
-/// their hardware init defaults. Used for fresh (never-FPU) threads.
-static FRESH_FPU_STATE: FpuState = FpuState::zero();
+/// 零化保存区在 XSAVE 下**不是**硬件初始态：XRSTOR 对 legacy 区(x87+SSE)
+/// 是逐字节恢复的，全零会把 MXCSR 置 0（保留位非法）并把 XMM 清 0。fresh
+/// 线程必须恢复真正的上电初始映像：FCW=0x037F、MXCSR=0x1F80、掩码=0xFFFF。
+const fn fresh_fpu_state() -> FpuState {
+    let mut bytes = [0u8; crate::fpu::FPU_STATE_MAX];
+    // x87 control word at offset 0, MXCSR at 24, MXCSR_MASK at 28.
+    bytes[0] = 0x7F;
+    bytes[1] = 0x03;
+    // abridged tag word: all registers empty
+    bytes[4] = 0xFF;
+    bytes[5] = 0xFF;
+    bytes[24] = 0x80;
+    bytes[25] = 0x1F;
+    bytes[28] = 0xFF;
+    bytes[29] = 0xFF;
+    FpuState { bytes }
+}
+static FRESH_FPU_STATE: FpuState = fresh_fpu_state();
 
 /// #NM handler body: restore FPU state for the current thread, clear CR0.TS.
 /// Called from idt_traps::exc_nm.
@@ -3094,7 +3416,7 @@ pub fn nm_restore_fpu() {
                 fpu_restore(&t.fpu_state);
             }
             Some(_) if crate::fpu::xsave_enabled() => {
-                // fresh thread:显式恢复硬件 init 默认态(XSTATE_BV=0),
+                // fresh thread:恢复真正的硬件初始态(MXCSR=0x1F80 等),
                 // 不再继承上一个线程遗留的活寄存器。
                 fpu_restore(&FRESH_FPU_STATE);
             }
@@ -3180,12 +3502,15 @@ pub fn idle_loop() -> ! {
         // 于是谁都认领不了它——§12.66 的"Runnable 但不在队列"来源之一。
         clear_in_transit(crate::percpu::cpu_id());
         let stole = steal_work();
+        let me = crate::percpu::cpu_id();
+        let has_local = with_rq(me, |q| q.count) > 0;
+        // 先置 in_idle，再检查队列：唤醒方在“检查之后、hlt 之前”发 IPI 时，
+        // idle_wakeup_check 能看到 in_idle 并立即激活；在“置位之前”到达的
+        // 唤醒则已经入队，被下面的 has_local 接住。顺序反过来就是丢唤醒。
         crate::percpu::set_in_idle(true);
-        if stole {
+        if stole || has_local {
             // P-fix (watchdog 误杀)：拿到活后不能直接 hlt。tickless 下 idle 核
-            //  ޶ ʱ жϣ          Runnable  ̻߳   Զ˯ ڶ      -> ͣ  
-            // -> init watchdog 误杀。立即走 idle_wakeup_check 激活（noreturn
-            // 成功则不回来；失败回 hlt）。
+            // 可能长时间没有定时中断；立即走 idle_wakeup_check 激活。
             idle_wakeup_check();
         }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
@@ -3282,10 +3607,32 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     // 已离开上一线程的栈：清在途标记（与 pick_next 入口同一纪律）。
     clear_in_transit(crate::percpu::cpu_id());
     let mut procs = process::table_locked();
+    // 保存**切出线程**的 FPU 状态。本路径（wake/idle/阻塞唤醒）此前完全没有
+    // 这一步：只有 pick_next 会 xsave，于是任何经 activate_and_restore 切走
+    // 的线程，其 XMM/x87 都不会落到自己的槽位，唤醒后 #NM 惰性恢复拿到的是
+    // 旧值或 fresh 初始态 —— 长 SSE 计算（SHA-NI、memcpy）被随机截断。
+    // TS==1 表示自上次恢复后没用过 FPU，槽位里的状态仍是最新的，无需重存。
+    {
+        let (out_pid, out_tid) = (current_pid(), current_tid());
+        if out_pid != pid || out_tid != tid {
+            let cr0: u64;
+            unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack, nomem)); }
+            if cr0 & 8 == 0 {
+                if let Some(p) = procs.iter_mut().find(|p| p.pid == out_pid) {
+                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == out_tid) {
+                        unsafe { fpu_save(&mut t.fpu_state); }
+                        t.fpu_valid = true;
+                    }
+                }
+            }
+        }
+    }
     let mut to_rsp: u64 = 0;
     let mut to_fs_base: u64 = 0;
     let mut target_pd = vmm::UserPageDir::invalid();
     if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        // 同 pick_next：信号可打断端口读等待。
+        let deliverable = p.sig_pending & !p.sig_blocked;
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
             // 认领（2026-10-28）：只有 Runnable 才能被激活。若状态已是 Running，
             // 说明另一个核已经认领/正在跑它；此时切过去就等于两个核共用同一
@@ -3347,6 +3694,9 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // 命中，于是合法线程被反复拒绝激活 → 启动直接卡死
             // （现场：DOUBLE-CLAIM=3、[tty]/[login] 一行都没打）。
             // 该防线已移除；双核共栈要另找无歧义的判据。
+            if !settle_pending(t, deliverable) {
+                return false;
+            }
             if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
                 // 同 pick_next：没有保存帧就不可能恢复（§12.60）。条目已由
                 // 调用方出队，这里只留证据，不再重排。
@@ -3395,7 +3745,8 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
                     }
                 }
                 t.state = ThreadState::Running;
-                t.owner_cpu = me;
+                // 同 pick_next：owner 一律 cpu+1（0=无属主）。
+                t.owner_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
                 t.last_switch_ticks = crate::time::ticks();
                 t.last_cpu = crate::percpu::cpu_id() as u8;
                 to_rsp = t.kstack_rsp;
@@ -3424,11 +3775,22 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     if to_rsp == 0 {
         return false;
     }
+    // V8 IF=1 后本函数可能在内核态（yield_current）被调用，进入时 IF 可能
+    // 是开的。切换临界区（in_transit 清理、CR3/GS/栈更换）必须原子：这里
+    // 关中断，直到 iretq 用目标帧的 RFLAGS 恢复用户态中断。
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+    }
     // 本核即将 iret 到另一条线程（离开当前栈）：停驻标记到这里失效。
     // 放在所有校验之后、真正换栈之前，避免校验失败时把栈让出去。
     unpark(crate::percpu::cpu_id());
 
     set_current(pid, tid);
+    // 信号必须在**回到用户态之前**装好 handler 帧。trap 出口只对"被中断的
+    // 那条线程"调 deliver_signals；调度器直接激活另一条线程时没人替它投递，
+    // 于是 EINTR 返回后用户态看不到 handler（现场：`kill -USR1 $$` 的
+    // `has_pending()` 仍是 false，trap 要等下一次按键）。这里补上。
+    crate::syscall::deliver_signals(to_rsp as *mut crate::idt::TrapFrame);
     note_switch(crate::percpu::cpu_id());
     if target_pd.is_valid() {
         vmm::switch_pd(&target_pd);

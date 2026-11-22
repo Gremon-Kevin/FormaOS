@@ -66,7 +66,6 @@ pub const KMOD_AHCI: u32 = 0;
 pub const KMOD_VIRTIO_BLK: u32 = 1;
 pub const KMOD_XHCI: u32 = 2;
 pub const KMOD_VIRTIO_GPU: u32 = 3;
-pub const KMOD_VIRTIO_NET: u32 = 4;
 pub const KMOD_NVME: u32 = 5;
 
 pub const fn kmod_slot_base(slot: u32) -> u64 {
@@ -157,9 +156,6 @@ pub type Kfn_store_register = unsafe extern "sysv64" fn(kind: u32, backend: usiz
 pub type Kfn_store_detach = unsafe extern "sysv64" fn(store: i32);
 pub type Kfn_vol_pending = unsafe extern "sysv64" fn(disk: usize);
 pub type Kfn_vol_detach = unsafe extern "sysv64" fn(disk: usize);
-/// netstack 解复用记录消费回调：(buf, len) -> n（0 = 队列空）。
-pub type Kfn_net_pop = unsafe extern "sysv64" fn(buf: *mut u8, len: usize) -> u64;
-pub type Kfn_net_res_tick = unsafe extern "sysv64" fn(pop: Kfn_net_pop);
 pub type Kfn_gpu_cb_flush = unsafe extern "sysv64" fn();
 pub type Kfn_gpu_cb_flush_rect = unsafe extern "sysv64" fn(x: u32, y: u32, w: u32, h: u32);
 pub type Kfn_gpu_cb_cursor = unsafe extern "sysv64" fn(x: u32, y: u32, visible: u8);
@@ -258,9 +254,6 @@ pub struct KmodApi {
     pub vol_register_pending: Kfn_vol_pending,
     pub vol_usb_detached: Kfn_vol_detach,
 
-    // -- 网络（virtio_net tick 时的解复用回投）--
-    pub net_res_tick: Kfn_net_res_tick,
-
     // -- framebuffer 接管（virtio_gpu init 注入回调）--
     pub fb_enable_virtio: Kfn_fb_enable,
 
@@ -358,15 +351,6 @@ pub struct HidOps {
     pub waiter_register: Option<unsafe extern "sysv64" fn(pid: u32, tid: u32)>,
 }
 
-/// virtio-net 面向 socket 层/调度器的出口。
-#[repr(C)]
-pub struct NetOps {
-    /// sched::tick 每轮调用（tx 环排空 + 链路保活）。
-    pub tick: Option<unsafe extern "sysv64" fn()>,
-    /// netstack 写入的出站帧 → 0=入环失败。
-    pub req_ring_push: Option<unsafe extern "sysv64" fn(buf: *const u8, len: usize) -> u8>,
-}
-
 /// kmod 交给内核的全部出口。未启用的族字段置 None（0）。
 /// devmgr 设备表注册 + blkcache store 注册都在 `init` 内完成。
 #[repr(C)]
@@ -381,7 +365,6 @@ pub struct KmodExports {
     pub vblk: VirtioBlkOps,
     pub usb: UsbOps,
     pub hid: HidOps,
-    pub net: NetOps,
     pub nvme: NvmeOps,
     /// 卸载前的 quiesce 回调：停 DMA、禁 IRQ、复位设备。返回 0 成功。
     /// None = 该驱动不支持运行时卸载。
@@ -423,7 +406,6 @@ impl KmodExports {
                 tick: None,
             },
             hid: HidOps { report_pop: None, waiter_register: None },
-            net: NetOps { tick: None, req_ring_push: None },
             nvme: NvmeOps {
                 read_sectors: None,
                 write_sectors: None,

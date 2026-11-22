@@ -487,6 +487,10 @@ class Vm {
     // 因此从稳定通过变成 200 秒超时）。
     const args = [
       '-machine', 'q35',
+      // IOMMU：用户态 NIC 驱动的 DMA 域前置条件（N1a）。未启用翻译时
+      // 设备保持直通，不影响现有启动；内核负责后续 DMAR/域初始化。
+      '-device', 'intel-iommu,intremap=off,eim=off',
+      '-global', 'intel-iommu.caching-mode=on',
       // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
       // 虚拟机监控程序平台特性并重启);未启用或未设置时回退 TCG。
       // 多个 -accel 按序尝试,前面失败自动落到下一个。
@@ -593,6 +597,8 @@ class Vm {
             // 无法区分"host 没收到键"与"guest 没武装端点"。
             '-trace', 'enable=usb_xhci_*',
             '-trace', 'enable=usb_kbd_*',
+            // IOMMU：回答"设备 DMA 是否真的经过翻译 / 是否 fault"。
+            '-trace', 'enable=intel_iommu_*',
             '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE
               || `boot/test/_xhci_trace_${process.env.FORMA_RUN_IDX || '0'}.log`),
           ]
@@ -1142,6 +1148,13 @@ class Vm {
   }
 
   async forceStop() {
+    // FORMA_KEEP_SERIAL=1：把本台 VM 的完整串口留到 boot/test/_serial_keep_<port>.log。
+    // 失败现场默认只带 30 行，排"某条命令后不再出提示符"时不够用。
+    if (process.env.FORMA_KEEP_SERIAL === '1') {
+      try {
+        fs.writeFileSync(path.join(__dirname, `_serial_keep_${this.port}.log`), this.serial());
+      } catch {}
+    }
     if (this._stallWatch) {
       clearInterval(this._stallWatch);
       this._stallWatch = null;

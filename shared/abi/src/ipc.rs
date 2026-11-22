@@ -3,11 +3,12 @@
 //! 唯一定义：内核 service_fs.rs 与用户态服务（devmgr/sysmgr 等）共享此模块。
 //! 修改任何偏移/大小必须同步两端并通过 devfstest 回归。
 
-/// 通道槽位：0=devmgr, 1=sysmgr, 2=ctl。
+/// 通道槽位：0=devmgr, 1=sysmgr, 2=ctl, 3=fpm。
 pub const SVC_DEV: usize = 0;
 pub const SVC_SYS: usize = 1;
 pub const SVC_CTL: usize = 2;
-pub const SVC_CHANNELS: usize = 3;
+pub const SVC_FPM: usize = 3;
+pub const SVC_CHANNELS: usize = 4;
 
 /// VFS 服务操作码。
 pub const OP_EXISTS: u8 = 1;
@@ -104,6 +105,8 @@ pub const NS_EV_META_LEN: usize = 76; // u32
 pub const SVC_NS_DEV: &[u8] = b"svc:dev\0";
 pub const SVC_NS_SYS: &[u8] = b"svc:sys\0";
 pub const SVC_NS_CTL: &[u8] = b"svc:ctl\0";
+/// fpmd 包管理控制面（QUERY/LIST）。
+pub const SVC_NS_FPM: &[u8] = b"svc:fpm\0";
 /// sysmgr 结构化管理协议（request/reply 文本记录）。
 pub const SVC_NS_MGMT: &[u8] = b"svc:mgmt\0";
 
@@ -145,6 +148,52 @@ pub const SVC_RSP_FRAME: usize = REC_HDR_SIZE + 120;
 //   caps 携带其 PortSend 能力（err=0，dlen=0），否则信息应答（body=data）。
 //   devmgr 无会话状态；RELEASE 不存在（无会话可释放）。
 pub const SVC_OP_DIAL: u32 = 16;
+
+/// FPM 原生动词（what >= 32，避开 VFS 兼容族与 DIAL）。
+pub const SVC_OP_BUNDLE_PING: u32 = 32;
+pub const SVC_OP_BUNDLE_QUERY: u32 = 33;
+pub const SVC_OP_BUNDLE_LIST: u32 = 34;
+pub const SVC_OP_BUNDLE_PREPARE: u32 = 35;
+pub const SVC_OP_BUNDLE_COMMIT: u32 = 36;
+pub const SVC_OP_BUNDLE_UNINSTALL: u32 = 37;
+pub const SVC_OP_BUNDLE_SET_FLAGS: u32 = 38;
+pub const SVC_OP_BUNDLE_SET_ACTIVE: u32 = 39;
+pub const SVC_OP_BUNDLE_SET_RUNTIME: u32 = 40;
+pub const SVC_OP_BUNDLE_VERIFY: u32 = 41;
+pub const SVC_OP_BUNDLE_INSTALL_SYSTEM: u32 = 42;
+pub const SVC_OP_BUNDLE_INSTALL_INDEX: u32 = 43;
+pub const SVC_OP_BUNDLE_LEASE: u32 = 44;
+/// 内核 → fpmd 的单向收尾通知（arg0 = 实例 id）：refcount 已归零的
+/// PendingUninstall 立即删除，不等下一次 FPM syscall。无回复。
+pub const SVC_OP_BUNDLE_REAP: u32 = 45;
+
+/// FPM 写请求体（path 可到 512 字节，避免 SvcNativeReq.name 的 64 字节上限）。
+#[repr(C)]
+pub struct SvcFpmReq {
+    pub path_len: u32,
+    pub _pad: u32,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub path: [u8; SVC_FPM_PATH_MAX],
+}
+
+pub const SVC_FPM_PATH_MAX: usize = 512;
+pub const SVC_FPM_REQ_FRAME: usize = REC_HDR_SIZE + 16 + SVC_FPM_PATH_MAX;
+
+/// FPM 分块响应体（跟在 RecordHeader 后）。
+/// 请求：QUERY 用 name=key、arg0=id、arg1=offset；LIST 用 arg0=offset。
+/// 响应：total = 完整字节数，offset = 本块起点，后跟 dlen 字节数据。
+#[repr(C)]
+pub struct SvcBulkRsp {
+    pub err: i32,
+    pub total: u32,
+    pub offset: u32,
+    pub _pad: u32,
+}
+
+/// 单条消息的数据上限（端口单消息 4096，留出头部余量）。
+pub const SVC_BULK_DATA_MAX: usize = 3000;
+pub const SVC_BULK_FRAME: usize = REC_HDR_SIZE + 16 + SVC_BULK_DATA_MAX;
 
 /// NS_LIST_EX 条目布局（128B）。
 pub const NS_LIST_EX_SIZE: usize = 128;

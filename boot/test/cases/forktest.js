@@ -1,5 +1,5 @@
 // boot/test/cases/forktest.js — COW fork 验收：独立性 + exec 不泄漏 + 反复 fork 回收帧
-const { Vm, serialHas, noCrash, sleep } = require('../testlib');
+const { Vm, serialHas, noCrash, sleep, waitScreenOrSerial } = require('../testlib');
 
 module.exports = {
   name: 'forktest',
@@ -7,9 +7,10 @@ module.exports = {
   async run() {
     const vm = new Vm();
     await vm.start();
-    // 不阻塞等提示符:程序结束前提示符不会回来。以串口终态为准
-    // (TCG 下动态链接启动可能数秒,固定 3s 采样会误判)。
-    await vm.line('forktest', { wait: false });
+    // 先等登录后的 shell 横幅/提示符，再注入命令；启动早期串口注入会被
+    // boot 控制台吞掉（`wait:false` 的已知竞态）。
+    await waitScreenOrSerial(vm, '@formaos', 60000);
+    vm.serialSock.write('forktest\n');
     // C 段 30 次 fork（每次复制 shell 的 COW 页表，TCG 下秒级）——
     // 终态等待给足 300s，避免固定窗口误判。
     for (let i = 0; i < 600 && !vm.serial().includes('forktest done'); i++) await sleep(500);

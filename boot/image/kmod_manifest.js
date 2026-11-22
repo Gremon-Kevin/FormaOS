@@ -80,4 +80,9 @@ function text(root, config) {
     return lines.join('\n') + '\n';
 }
 
-module.exports = { entries, text };
+/// Detached Ed25519 signature over the exact manifest bytes (hex + newline).
+function sign(text, privateKey) {
+    return crypto.sign(null, Buffer.from(text, 'utf8'), privateKey).toString('hex') + '\n';
+}
+
+module.exports = { entries, text, sign };

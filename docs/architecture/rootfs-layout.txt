@@ -1,0 +1,26 @@
+# 根目录布局（冻结，非 FHS）
+#
+# R2 规则：boot/image/image_config.json 里出现的每个路径，其顶层目录必须在此清单内。
+# 禁止 /usr /etc /var /bin /sbin /lib /opt /home /root /mnt /media /srv /boot /tmp。
+# 新增顶层目录必须同步改本文件，并在 docs/architecture/ 下写 ADR。
+#
+# /dev /sys /proc 是 VFS 虚拟视图，不落盘，但允许作为顶层命名空间存在。
+
+# --- 系统与只读内容 ---
+System
+# --- 运行期状态（持久）---
+State
+# --- 配置 ---
+Config
+# --- 应用（bundle 安装位置）---
+Apps
+# --- 用户主目录 ---
+Home
+# --- 运行时（解释器/工具链）---
+Runtimes
+# --- 数据卷挂载点 ---
+Volumes
+# --- 虚拟视图（不占磁盘）---
+dev
+sys
+proc

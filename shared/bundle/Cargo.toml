@@ -1,0 +1,11 @@
+[package]
+name = "bundle-core"
+version = "0.1.0"
+edition = "2021"
+
+# 纯逻辑：类型、JSON、manifest、记录编解码、策略。
+# 不依赖内核 FS/进程，因此内核与用户态 fpmd 共用同一份实现（单一 owner）。
+[dependencies]
+abi = { path = "../abi" }
+sha2 = { version = "0.10.8", default-features = false, features = ["force-soft"] }
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc"] }

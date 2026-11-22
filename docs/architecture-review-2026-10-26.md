@@ -109,8 +109,8 @@ QNX（约 37%）。文档自称的“微内核”在实现上并不成立。**
 | # | 级别 | 缺陷 | 关键证据 |
 |---|---|---|---|
 | 1 | P0 | **“微内核”叙事与单体实现冲突**：VFS/FS/socket/PTY/console/驱动全在内核 | `main.rs:53-194`，`kernel/src/fs/*`，`socket/mod.rs`，`drivers/kernel/*` |
-| 2 | P0 | **SMP 无 TLB shootdown；PCID 回绕不冲刷** | `mm/vmm.rs:187-201`；全仓库仅本地 `invlpg` |
-| 3 | P0 | **全局进程表锁贯穿用户拷贝，且拷贝期间 IF=0** | `process_table.rs:11`，`syscall.rs:569-619`，`idt_setup.rs:171` |
+| 2 | P0 | **SMP TLB shootdown / PCID 回绕**（2026-11-21 已修：`mm/tlb.rs` epoch + 0xF1 IPI；PCID 模式清 PCIDE 全冲刷；回绕前 `switch_pd` 同步；页帧 50 ms 宽限） | `mm/tlb.rs`，`mm/vmm.rs:alloc_pcid`，`mm/vmm_kernel.rs:switch_pd` |
+| 3 | P0 | **全局进程表锁贯穿用户拷贝**（2026-11-21：拷贝已逐页短临界区；`PROCS` 拆表仍待做） | `process_table.rs:11`，`syscall.rs:569-619`，`idt_setup.rs:171` |
 | 4 | P0 | **SMEP/SMAP/KPTI 缺失；用户拷贝无异常表保护** | `vmm.rs:254-271,314-335`，`idt_entry.rs:236-249`，`syscall.rs:592-598` |
 | 5 | P0 | **能力权限不执行；只有 Unix DAC；sandbox/audit 是空壳** | `sys_fs.rs:1316-1319,560`，`security.rs:291-294`，ABI 中 `SYS_SANDBOX_*`/`SYS_AUDIT_*` 无 dispatch |
 | 6 | P0 | **`getrandom()` 退化为 LCG** | `libsystem/src/impl_x86_64.rs:1756-1789` |
@@ -190,16 +190,19 @@ SMAP/KPTI 仍未启用（见附录 B）。
 `LockedHeap(SpinLock<KernHeap>)`（`heap.rs:239-254`），`SpinLock::lock` 先 `cli`。
 每次分配关中断并串行化；first-fit + bump，带 double-free/corrupt-header 防御。未修。
 
-**C4. 系统调用全程不可抢占。**  
-`syscall` 入口 `FMASK=0x40700`（`idt_setup.rs:171`）清 IF，`trap_handler` 不重新 `sti`。
-长 FS 事务、8 MB blit、同步 RPC 都会把中断延迟到返回用户态。未修。
+**C4. 系统调用全程不可抢占。**（2026-11-21 已修）  
+旧：`syscall` 入口 `FMASK=0x40700` 清 IF，`trap_handler` 不重新 `sti`。
+现：`0x80/0x81` 分发期间 `sti`，长 FS 事务/RPC 等待不再屏蔽中断；内核态
+中断帧由 `pick_next` 延后切换、且不改写 per-CPU 当前用户帧。
+`FMASK` 仍清 IF，保证入口汇编与栈切换原子。未修：`PROCS` 全局锁。
 
 **C5. 219 路线性 dispatch。**  
 `syscall.rs:719-1032` 是 `n if n == abi::SYS_*` 链，不是表驱动。未修。
 
-**C6. 阻塞 = 重放整个 syscall。**  
-`block_and_restart_syscall` 把 RIP 减 2（`syscall.rs:315-333`）；`poll` 最多重放 2000 次。
-未修。
+**C6. 阻塞 = 重放整个 syscall。**（2026-11-21 大部分已修）  
+`clock_nanosleep`/READ/有界 poll 改为完成槽：事件源只 `complete`，调度出口
+把结果写回用户帧；RPC 等待改为回复端口事件驱动，结果解析仍重放一次。
+`nanosleep` 仍保留 rip-2 重放（login/tty 语义）。
 
 ### 3.5 D. 内存管理
 
@@ -440,7 +443,33 @@ README BIOS→UEFI、tty 372→736、sysmgr `schedstat=349`→752、init/sysmgr 
 
 - **B1 完整拆分**：全局 `PROCS`/`FDS` 表仍是单一 SpinLock；per-process
   fd 表、每打开文件锁、per-CPU slab 尚未落地。
-- **SMP≥2 偶发停摆**：登录/shell 启动阶段偶发 AP 静默（`[EV] d=2 c=2`
-  的 watchdog 上报）后整机停摆；`smp` 用例（4 核）按设计仍是已知失败。
-  该形态在本次改动前已存在，需单独定位调度/IPI 唤醒路径。
-- PCID 回绕冲刷、SMAP/KPTI、VFS 身份/mount/page cache 等 P1 项。
+- **SMP≥2 偶发停摆（2026-11-21 已修）**：`idle_loop` 先置 `IN_IDLE` 再检查
+  本地队列，唤醒 IPI 不再落入“检查之后、置位之前”的丢唤醒窗口；停摆现场
+  可用 `diag::Domain::Sched` code 40–43 取证。曾尝试每核 idle 栈，未稳定已回退。
+- PCID 回绕冲刷、SMAP/KPTI、VFS 身份/mount/page cache 等 P1 项（PCID 已修）。
+
+## 附录 D：2026-11-20 修复状态（P0/P1 批次）
+
+已落地：
+
+- **V1 传输**：`shared/ioq` 是记录环/字节环唯一实现；Port 是唯一消息传输，
+  pipe/FIFO 是 stream 视图，SHM 是大对象映射。
+- **V3 VFS 依赖倒置**：`/dev` `/sys` 由服务向下注册进 `vfs_mount`；VFS 只
+  查表，缺席返回 ENODEV，不再直接引用 devmgr/sysmgr。
+- **V4 自启动**：`service.conf` 唯一管理服务；bundle 标志只管 app。
+- **V5 诊断**：`diag::emit/record` + `diag::text` 双入口；其余为 sink。
+- **V7 文件/内存**：读写与 mmap 共用页缓存；文件 mmap demand 回填；
+  unlink 后 fd 仍可读写；`mount(2)`/`umount(2)` 动态挂载表。
+- **V9 部分**：能力位优先于 root（CAP_DAC_*）；BSP/AP 启用 CR4.SMAP；
+  kmod 清单 Ed25519 签名（公钥编译期嵌入，构建期用 dev 密钥签名）。
+
+仍未完成：
+
+- **V8 部分（2026-11-21）**：`clock_nanosleep`/READ/有界 poll 已用完成槽
+  去掉重放；服务 RPC 改为回复端口事件驱动（超时仍由定时器兜底）；syscall
+  分发期间 IF=1（内核态嵌套帧延后切换）；exec 清空跨镜像等待残留；
+  `PROCS` 已拆为固定进程槽数组 + pid 索引（热路径单槽锁，跨进程遍历走
+  写门）；PendingUninstall 归零时向 fpmd 发单向收尾事件。
+  仍未完成：VFS RPC 结果解析仍重放一次；`nanosleep` 保留重放（login/tty
+  语义）。
+- **V9 剩余**：内核 kmod 仍 ring-0；无 KPTI。

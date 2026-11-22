@@ -1,0 +1,754 @@
+# FormaOS 模块树与功能归属（架构基线）
+
+状态：2026-11-19 定稿。本文是**模块边界与功能归属的唯一权威基线**。
+与 `docs/modules/service-architecture.md` 冲突时以本文为准；后者描述组件行为，
+本文描述"谁拥有什么、谁只能通过谁访问"。
+
+## 0. 已定决策
+
+| # | 决策 | 结论 |
+|---|---|---|
+| D1 | 内核形态 | **微内核骨架 + 内核内 VFS 加速器**。调度/VM/IPC/能力/中断留在内核；VFS 对象层与页缓存留在内核（作为加速器）；FS 实现、网络栈、TTY、驱动、包管理在用户态。 |
+| D2 | "分布式"的含义 | **单机内的树状解耦**，不是多机集群。每个功能只由其顶层 owner 模块对外开放；多机留作未来，且只能通过 owner 已有的公开端口扩展，不新增 ABI。 |
+| D3 | 包管理器 | **移出内核（C3 完成）**。内核只保留只读快照 + exec 门；注册表/事务/租约/reaper 归用户态 `fpmd`。 |
+| D4 | POSIX 目标 | **POSIX.1-2017 + 少量显式标注的 Forma 扩展**。内核 syscall 即原生 ABI；`libc` 只做声明与薄垫片。 |
+
+### 0.1 硬约束：rootfs 布局冻结（非 FHS）
+
+**不得改动根目录布局，不得引入任何 FHS 目录。** 顶层只有：
+
+```
+/System  /State  /Config  /Apps  /Home  /Runtimes  /Volumes
+```
+
+`/dev` `/sys` `/proc` 是 VFS 虚拟视图，不落盘。
+禁止 `/usr` `/etc` `/var` `/bin` `/sbin` `/lib` `/opt` `/root` `/mnt` `/media` `/srv` `/boot` `/tmp`。
+新增顶层目录必须改 `docs/architecture/rootfs-layout.txt` 并附 ADR；CI（R2）会拦截。
+"统一命名树"只使用上述命名空间，不通过移动文件或新建目录来实现。
+
+
+## 1. 核心原则：功能归属树
+
+一句话：**一个功能只有一个 owner 模块，只有 owner 能对外提供这个功能；其他模块不得自带一份实现。**
+
+四条规则：
+
+1. **单一归属（single owner）**
+   每个功能在本文的归属表里恰好出现一次。新增功能必须先登记 owner，再写代码。
+2. **单一出口（single door）**
+   功能的公开入口（syscall / port 名 / 设备节点 / 共享环 / 库函数）只能由 owner 定义。
+   其他模块只能调用 owner 的入口，不能复制它的布局、常量或协议。
+3. **实现可下沉，接口不下沉**
+   owner 可以把实现委托给子模块（例如 VFS 委托给 RedoxFS 实现），
+   但子模块的实现细节不是公共 API；外部只能看到 owner 的接口。
+4. **禁止"各司其职"式并行实现**
+   同一件事出现第二份实现即视为架构缺陷，必须在下一次改动中删除旧路径，
+   不允许"先留着以后再说"。
+5. **可摘除性（独立增删）**
+   每个 owner 必须能被单独移除/加入，而不影响其他 owner 的启动与核心用例；
+   缺失语义（降级 / ENOSYS）与子树摘除规则见
+   [`REMOVABILITY.md`](REMOVABILITY.md)，CI 规则 R9 强制登记。
+   注意：`devmgr`、`tty`、`init`、`sysmgr`、内核是**核心必需**组件，
+   不适用 disabled 用例；它们只要求最小、单一实现、无隐式耦合。
+   依赖方向：**子依赖父的契约，父不得依赖具体子实现**。
+6. **syscall 指令只有一个出口**
+   只有 `userspace/libs/libsystem/src/impl_x86_64.rs` 允许出现 `syscall` 指令；
+   服务/应用/驱动/库只能调用 `libc`/`libsystem` 的公开 API。
+   引导期例外（`dynlinker/dynrt`、测试 DSO `dynlib`）必须登记在
+   [`syscall-exits.txt`](syscall-exits.txt)，CI 规则 R10 强制。
+
+判定一个改动是否合规，只问三个问题：
+
+- 这个功能在归属表里的 owner 是谁？
+- 我调用的是不是 owner 的公开入口？
+- 我是否引入了第二份布局/常量/协议？如果是，删掉它。
+
+## 2. 现行归属表（唯一真相源）
+
+### 2.1 内核（ring 0）
+
+| 功能 | Owner | 公开入口 | 备注 |
+|---|---|---|---|
+| CPU 时间与线程调度 | `sched` | `SCHED_*` / futex | 进程表不是 owner，只是容器 |
+| 地址空间 / 物理页 / VMA | `mm` | `mmap/brk/mprotect` | |
+| 消息、端口、能力传递 | `ipc` | `port_*` / `SYS_IPC_*` | 唯一 IPC 原语 |
+| 凭据、能力判定、审计 | `security` | `allows()` / `SYS_CAP_*` / `SYS_AUDIT_*` | |
+| 路径解析、挂载、打开文件 | `vfs` | `open/stat/read/write` | VFS 加速器（D1） |
+| 页缓存 | `vfs`（page cache） | 无独立入口 | 不允许各 FS 自带缓存 |
+| 中断与设备访问原语 | `platform` | IRQ 注册 / DMA 授权 | kmod 是过渡态 |
+| 事件输出 | `core::diag` | `diag::log(domain, code, a,b,c)` | **唯一**诊断出口 |
+| 时间源 | `platform::time` | `clock_gettime` | RTC 只做初始化 |
+| 引导与 panic | `boot` / `arch` | — | |
+
+### 2.2 服务（用户态）
+
+| 功能 | Owner | 公开入口 |
+|---|---|---|
+| 进程树根 / 服务生命周期 | `init`（只监督 sysmgr） | 无（PID 1 语义） |
+| 服务注册表与编排 | `sysmgr` | `service.conf` + 控制端口 |
+| 设备枚举与生命周期 | `devmgr` | `/dev` `/sys` |
+| 命名共享内存对象 | `devmgr` | `devmgr_lookup/attach` |
+| 终端对象（pty/行规程） | `tty` | `/dev/pts/N` |
+| 字符渲染与控制台 | `console` | `consout/consin/consctl` 环 |
+| 网络协议栈 | `netstack`（含 127.0.0.1/::1 loopback） | socket fd |
+| NIC 硬件（virtio-net/e1000…） | `netdrv`（用户态服务，IOMMU 域内） | `net0-rx` / `net0-tx` / `net0-req` / `net0-res` 共享环 |
+| 包查询/写入/事务/验签（唯一 owner） | `fpmd` | `svc:fpm`（内核转发；服务不在时变更入口 `ENOSYS`） |
+| exec 门 / 只读快照 | 内核 `bundle` | 内核只读 registry 快照 + ABI/pending 判定 |
+| 认证与会话 | `login` | `/Config/accounts` |
+
+### 2.3 库
+
+| 功能 | Owner | 说明 |
+|---|---|---|
+| POSIX 表面 | `libc`（仅声明） | 不实现 |
+| POSIX 实现 | `libsystem` | 唯一实现 |
+| 共享环 / 通道布局 | `shared/ioq`（`libioq` re-export） | **唯一**允许定义环布局的地方 |
+
+## 3. 违规清单（按严重度）
+
+### V1 传输与环布局（P0）——已完成
+
+- **消息传输**唯一 owner：`Port`。`pipe(2)` / FIFO 都是 `PORT_OPT_STREAM`
+  的 Port 视图（`sys_pipe` / `ipc/fifo.rs` 只铸造能力，不再另建队列）。
+- **环布局**唯一 owner：`shared/ioq`（`libioq` re-export）：
+  - `ring`：`net0-rx/tx/req/res`；
+  - `byte_ring`：`kbdout`、`uartchan`、`libconsole` 的 `consout/consin/consctl`。
+- 内核 `kbdout/uartchan` 与 tty 的 kbdout 消费端、netstack/netdrv 全部改为
+  `ioq` 的消费者/生产者，不再手写 head/tail/cap/slot。
+- `SYS_SHM_*` 是**大对象映射**（命名 + mmap），不是消息传输，也不定义环布局；
+  名字仍统一走 `ipc_namespace`。因此不再算“第六套传输实现”。
+
+验收：`hello`、`nettest`、`netdrv`、`termfeat` 全绿；`RING_HDR/head@0` 等布局
+只出现在 `shared/ioq`。
+
+### V2 命名系统有三套，互相不可达（P0）——部分已修
+
+现状（2026-11-19 前）：
+- VFS 路径（`/System`、`/Volumes/...`），`FsBackend::for_path()` 前缀硬编码；
+- 内核 IPC namespace（`ipc/namespace.rs`）；
+- devmgr 的命名 SHM（`devmgr_lookup`），`libconsole` 依赖它。
+
+2026-11-19 已做：删除 `mm/vmm.rs` 的第二张共享内存名字表；SHM 名字统一到
+`ipc_namespace::shm_register/shm_lookup`（路径 `shm/<name>`，与端口共用同一命名表）。
+`SYS_DEVMGR_LOOKUP` 变成兼容入口，不再拥有独立注册表；CI R6 阻止第二张表复活。
+
+仍缺：VFS 路径与 nameserver 仍是两棵树（文件 vs 非文件对象）。下一步是
+**挂载表**（`mount(2)` + 挂载点），让 `/dev` `/sys` `/proc` 成为 VFS 树内的真实节点，
+nameserver 只保留非文件对象子树。实现时不得新增顶层目录（见 0.1）。
+
+2026-11-19 又进一步：新增 `kernel/src/vfs/vfs_mount.rs` 作为路径→后端的**唯一 owner**，
+`FsBackend::for_path()` 只调用 `mount::resolve()`，不再有前缀 if/else 链。
+挂载表当前是只读常量（根 / `/State/security` / `/State/proc` / `/proc` / `/dev` / `/sys`），
+后续 `mount(2)` 直接在该表上追加条目即可，调用方不变。
+
+
+
+### V3 VFS 反向依赖用户态服务（P0）——已完成
+
+`/dev` `/sys` 改为 VFS 的**注册式后端**：
+
+- `vfs_mount` 是后端注册表唯一 owner（`register/backend_fs/service_backend`）；
+- 内核内置后端（RedoxFS/ProcFS）在 `vfs::mount::init()` 注册；
+- `service_fs::init()` 由服务侧向下注册 `/dev` `/sys`；
+- `fs_driver` 只按 `FsBackend` 查表，删除对 `service_fs`/`ServiceFs` 的直接
+  引用；服务被摘除或未注册时返回显式 `ENODEV`，不回退到别家实现；
+- `ServiceFs` 实现（含节点属主表、`OP_OPEN` 合并）整体迁入 `service_fs.rs`。
+
+依赖方向固定为 实现 → VFS，VFS 不再主动发起跨地址空间调用。
+
+### V4 服务生命周期有三个 owner（P0）——已收敛
+
+2026-11-20 收敛后：
+
+- `service.conf` 是**系统服务**启动/重启/依赖的唯一 owner（sysmgr 读取）；
+- `init` 只保留“拉起并监督 sysmgr”这一件事；
+- bundle 的 `ENABLED/AUTOSTART` 只描述 **app/bundle**，不再参与系统服务启动。
+
+因此不再存在两个写入口；C3 后 fpm 注册表也不再包含服务编排字段。
+
+
+### V5 诊断有多条通道（P1）——已收敛为分层 sink
+
+- `diag::emit/record`：唯一**结构化事件**入口（域/码/三参数 + 飞行环）；
+- `diag::text(level,msg)`：唯一**人读文本**入口；
+- `dmesg::sink`：文本存储 sink（`dmesg::log` 只转发 `diag::text`）；
+- `klog`：异步串口 sink（高频日志批量输出）；
+- `err`：带错误码的文本封装，最终仍走 `diag::text`；
+- `flight`：零扰动记录器，供崩溃后 pmemsave 解码。
+
+规则：新代码只允许调用 `diag::emit/record` 或 `diag::text`；`serial_line`
+仅作为 diag/dmesg 内部 sink，R3 继续只减不增。
+
+### V6 包管理住在内核（P1，D3 已决策迁出；C3 已完成）
+
+现状（2026-11-20 C3）：内核 `kernel/src/bundle/` 只剩**只读 registry 快照** +
+exec 门 + 只读 verify；写引擎（JSON/manifest/事务/验签/租约/reaper）已全部
+删除，唯一实现是 `fpmd` + `shared/bundle`。12 个 `SYS_BUNDLE_*`（924–935）
+保留为转发垫片。
+
+`/Config/fpm/registry.db` 由镜像构建期烘焙，boot 不再依赖内核安装器。
+
+### V7 文件与内存语义（P1）——已完成
+
+- **统一页缓存**：所有 RedoxFS 的 `read/mmap` 都经同一页缓存
+  （`fs/redoxfs_fs.rs` 的 `FILE_CACHE`，按 `(node,page)`）；MAP_SHARED 在
+  其上加一层全局共享帧缓存（写直达、最后引用释放时回写）。
+- **demand mmap**：文件 MAP_PRIVATE/MAP_SHARED 在 `mmap` 时只登记 VMA +
+  页表目录层，缺页时按页回填；#PF 路径先把 VMA/页表快照移出进程表锁
+  再做磁盘 IO，避免 `PROCS → REDOX` 锁序死锁。
+- **inode/open-file 身份**：`open_node/close_node` 挂钩 RedoxFS 的
+  `node_usages` + release list；unlink 只摘目录项并延迟回收，已打开 fd
+  在最后一个 close 前仍可读写（含 `write_at_node_id`）。
+- **mount(2)/umount(2)**：`vfs_mount` 增加运行期挂载表（内置基线只读，
+  动态项最长前缀优先）；`SYS_MOUNT(940)/SYS_UMOUNT(941)` 仅 root 可用，
+  限定 rootfs 既有顶层目录，卸载时检查活动 fd → `EBUSY`。
+
+验收：`pagestress` 覆盖匿名/文件 demand mmap、MAP_SHARED 写回、
+unlink 后 fd 读写、mount/umount 表操作。
+
+### V8 并发与实时模型（P1）——进行中
+
+已完成（2026-11-20）：
+
+- **凭据检查脱离全局锁**：`Credentials` 增加 per-CPU seqlock 缓存；
+  上下文切换发布，setuid/setgid/exec/登录迁移即时刷新所有运行该进程的
+  CPU 槽；`security::current()` / `check_access` / `open` 不再每笔取
+  `PROCS`。
+- **用户拷贝不再持全局进程表锁**：`copy_user_str` 改为逐页取锁解析、
+  页内整块拷贝在锁外完成；`copy_from_user/copy_to_user` 原本就是
+  每页短临界区。
+- **文件缺页不做持锁 IO**：#PF 的 demand 文件映射先把 `pd/VMA` 快照
+  移出进程表锁，再做磁盘读取并映射，消除 `PROCS → REDOX` 锁序死锁。
+- 文件映射的 `#PF` 路径与 `vfs::read` 共用同一页缓存，不再有第二套
+  回填逻辑。
+- **去重放第一刀（clock_nanosleep）**：新增 `core::completion` 动态槽池
+  （token = generation<<32 | index，按需增长/尾部回收）；`clock_nanosleep`
+  不再重放 syscall：timer 完成 0、信号完成 EINTR，调度出口把结果写回
+  trap frame。`nanosleep` 仍保留重放（login/tty 的既有唤醒语义）。
+
+仍未完成（需要单独批次）：
+
+- VFS RPC 的结果解析仍靠一次 syscall 重放：Forma 明确不用内核栈
+  continuation，事件源只负责“数据已到”的唤醒。
+- 部分跨进程操作（fork/exec、信号广播、ptrace、/proc 枚举）仍走整表
+  写门；它们本来就需要全表一致视图。
+
+> 2026-11-20 的完成对象已改为**动态槽池 + 单一所有权**（`core::completion`）：
+> 线程只持 token，事件源只置 ready，不释放；`clock_nanosleep` 已去掉重放。
+>
+> 2026-11-21 续：
+> - **PortRecv 去重放**：读请求登记 READ 槽（目标页表/用户缓冲/端口），
+>   `wake_port_waiters` 两阶段完成（释放 PROCS 后读端口 + 写目标页），
+>   调度出口 `settle_pending` 交付结果；`pick_next` 的激活路径也统一结算。
+> - **有界 poll 去重放**：超时/信号由 timer/信号路径 `complete`（0/EINTR），
+>   就绪唤醒只重放 syscall 重扫 `pollfd`（readiness 不是单值结果）；
+>   `poll_replays`/20ms 分片/2000 次上限全部删除。
+> - **服务 RPC 事件驱动**：`svc_wait_reply` 以 `kind=7` 等待回复端口，
+>   回复到达即唤醒；定时器只作为整段 RPC 的总超时（不再每 tick 轮询重放）。
+>   结果解析仍需要重放一次（Forma 不用内核栈 continuation）。
+> - **syscall 入口 IF=1**：`0x80/0x81` 分发期间开中断；内核态嵌套帧在
+>   `pick_next` 显式延后切换，且不改写 per-CPU 当前用户帧，保证
+>   `block_and_restart_syscall`/完成槽结算仍指向外层用户帧。`SIG_ARMED`
+>   的消费移到内核帧早退之后（否则嵌套中断会把刚装填的用户 handler 标记
+>   吞掉）；线程切换临界区清 in_transit/换 CR3 前显式 `cli`。
+> - **exec 清等待残留**：新镜像不继承 `sleep_until/poll/futex/nanosleep/
+>   svc_wait/pending_completion`，避免旧截止点让新程序首次等待立刻超时。
+>
+> 2026-11-21（PROCS 拆表，按用户确认的“进程槽数组 + 全局 pid 索引”）：
+> - `PROCS` 从 `SpinLock<Vec<Process>>` 改为**固定槽数组**
+>   `[Process; MAX_PROC_SLOTS=128]` + `PID_INDEX`（pid→槽位）。
+> - 锁模型：整表访问（fork/exec、信号广播、ptrace、/proc 枚举）走**写门**
+>   （独占整表，语义与旧全局锁一致）；单进程/单线程热路径走**读门 +
+>   单槽锁**，不同槽位可并发。
+> - 已改为单槽访问的热路径：fd 表（alloc/get/set/cloexec）、调度唤醒
+>   （`wake_thread`/IPI/定时器到期）、Port 唤醒、凭据/DAC、rlimit、
+>   作业控制、nanosleep/sleep 状态、cwd、open 的 bundle 策略快照、
+>   init/readlink 等。
+> - `table_locked()` 仍返回整表视图（`&mut [Process]`），跨进程遍历无需
+>   改动；单槽 API 为 `with_slot/with_process/with_thread` 与
+>   `try_*`（IRQ 非阻塞）、`for_each_process`（逐槽加锁）。
+> - 进程退出回收完成槽 token；exec 清等待残留。
+>
+> 验收（2026-11-21）：`shell/shscript/timedwaitprobe/pselectprobe/hello/
+> forktest/isolation/nettest` 8 项完整批量通过 3 轮；`fpm` 通过 3 次；
+> `node build.js check` R1–R11 OK。批量里仍偶发既有的 SMP parked-stack
+> handoff 停摆（`[SCHED] parked-stack handoff` / `parked_cpu`，与本次拆表
+> 无关，单测重跑即过）；交互用例的 VGA 断言已改为以串口为权威文本源。
+>
+> 2026-11-21（FPM 收尾事件）：
+> - 内核在 PendingUninstall 的 refcount 归零时向 fpmd 发单向事件
+>   `SVC_OP_BUNDLE_REAP`（不等待回复）；fpmd 在 prepare→commit 事务期间
+>   只入队、事务关闭后统一 finalize/persist。通知失败才回落到
+>   `REAP_QUEUE` + 下一次 FPM syscall 的 `reap_flush`。
+>
+> `nanosleep` 仍保留重放（改同一路径会让 login/tty 明显变慢/登录失败）；
+> `read/poll/RPC` 已完成上述去重放。PROCS 拆表仍需单独批次。
+
+### V9 安全边界与"微内核"矛盾（P1）——能力优先 + SMAP 已完成
+
+- **能力优先**：`Credentials` 增加 `caps`（CAP_DAC_OVERRIDE /
+  CAP_DAC_READ_SEARCH / CAP_SYS_ADMIN），`allows()` 先判能力再判 DAC；
+  root 默认 `CAP_ALL`，降权（setuid/setgid/exec/登录迁移）同步清零。
+- **SMAP 已启用**：BSP `detect_smap()` 与每个 AP `ap_main` 各自置
+  `CR4.SMAP`；用户内存访问全部经 `phys_win` 超级页别名/`copy_*_user`，
+  不直接解引用用户 VA。CPU 不支持时显式 `SEC_SMAP_UNAVAIL`。
+- **驱动隔离**：用户态驱动已在 VT-d 域内运行（netdrv 等）；
+  `SYS_UDRV_*` 只暴露受限 BDF 域、DMA 与 IRQ 能力。
+
+仍未完成：
+
+- kmod 目前是 **Ed25519 签名清单**（`kmods.manifest.sig`，公钥编译期嵌入）
+  + `/System` 只读；内核 kmod 仍是 ring-0。
+- 无 KPTI；smep/smap 之外的侧信道缓解不在本阶段。
+
+### V11 跨核 TLB 失效与 PCID 回绕（P0，2026-11-21 完成）
+
+- 新增 `kernel/src/mm/tlb.rs`：
+  - `bump()`：本核整表冲刷（PCID 模式下临时清 PCIDE，覆盖所有 PCID/global）
+    + 向其它核发 **0xF1** TLB IPI；
+  - 其它核在 IPI 或下一次 trap 出口 `sync_epoch()` 整表冲刷；
+  - `bump_lazy()`：munmap/swap-out 已逐页 `invlpg`，只递增 epoch；
+  - 被解除映射/换出的页帧进入定长退休队列，保留 **50 ms**（≥5 个 timer
+    tick，覆盖所有在线核的 epoch 同步）后由 `pick_next` 的 `drain()` 归还
+    PMM；队列满时泄漏一页，绝不提前复用（避免在 256 MB 测试机上因 2 s
+    宽限抬高峰值）；
+  - `switch_pd` 先 `sync_epoch`，保证 PCID 回绕后新进程不会命中旧进程同
+    PCID 的陈旧翻译；`alloc_pcid` 回绕时 `bump()`。
+- 已接入：`munmap`/`free_user_pd`/`swap-out`（帧延迟回收）、`mprotect`/
+  `swap-in`（立即发布）、`pick_next`（同步 + 回收）。
+- 伪缺页：`#PF` 入口先查当前 CR3 的 PTE，若已被别的核安装/恢复且满足本次
+  访问，则 `invlpg` 后重试（避免 COW/swap-in 竞态下的重复分配/误 SIGSEGV）。
+
+验收：`shell/shscript/timedwaitprobe/pselectprobe/hello/forktest/
+isolation/nettest` 批量通过；`pagestress`/`forktest`/`volumes` 通过；
+`fpm` 通过；`node build.js check` R1–R11 OK。
+
+### V12 SMP idle 丢唤醒停摆（P0，2026-11-21 完成）
+
+- 根因：`idle_loop` 先检查本地队列、再置 `IN_IDLE=1`，最后 `hlt`。唤醒 IPI
+  若落在“检查之后、置位之前”，handler 看到 `in_idle=false` 直接返回；
+  线程已入队但本核继续睡，AP 永久停摆（现场 `parked_cpu` / 串口静默）。
+- 修复：**先置 `in_idle(true)`，再检查队列**；`stole || has_local` 都调用
+  `idle_wakeup_check()`。任何窗口到达的唤醒要么已入队被检查到，要么让
+  IPI handler 看到 idle 并立即激活。
+- 取证：`PARKED_ON` 指向线程但该核不在 idle 超过 50 tick 时，通过
+  `diag::Domain::Sched` code 40–43 输出（trap RIP/EPI/当前线程/kstack/状态）。
+- 曾尝试“每核 idle 栈”彻底移除 `PARKED_ON`，但未稳定，已回退。
+
+验收：`shscript` 连续 17 次单独运行全绿（此前批量必现停摆）；核心 8 项
+批量 3 轮中 2 轮全绿，另 1 轮仅 harness 输出断言失败（重跑即过）；
+`fpm`、`smp`（4 核）通过；check R1–R11 OK。
+
+### V13 系统调用表分发与调度唤醒/队列收敛（P1，2026-11-21 完成）
+
+**分发**：`dispatch_inner` 的 288 条 `n if n == abi::SYS_X as u64` 守卫链改为
+`match nr as u32` 常量模式（编译器生成跳转表，重复号在编译期即不可达）。
+`nr > u32::MAX` 先行判 `ENOSYS`，绝不截断后命中合法号。
+
+**调度取证（这次 flake 的根因链）**：
+
+- 现象：`shscript` 约 30% 概率停摆；停摆现场 QMP `info registers` 显示一个核
+  `RFL=0x6 (IF=0)`、`RIP=next_runnable+0x9ec`（入队路径），另一个核在
+  `yield_current` 的 `sti;hlt` 后。
+- 关键相关性：失败运行必然出现 `diag Sched 4`（"Runnable 但不在任何队列"自愈）
+  与 `Sched 5`（无截止点阻塞超过 2 s 被强制唤醒）；通过的运行一条都没有。
+  heal 事件里的 `b/c` 现在带 `owner/last_cpu/in_transit/丢失 tick 数`。
+- 根因：`yield_current` 的"无后继 → 在当前线程内核栈上 `sti;hlt`"循环
+  **没有清本核的 `in_transit` 标记**（`idle_loop` 有，这个空闲点漏了）。
+  一条"切出后立刻阻塞、本核又没有后继"的线程因此永远带 `in_transit`：
+  任何核认领它都只会把它重新入队，`next_runnable` 反复"出队→入队"，
+  本核 IF=0 空转 → 整机停摆。
+- 修复：`park_on_stack` 之后、`hlt` 之前调用 `clear_in_transit(本核)`
+  （与 `idle_loop` 同一纪律；停驻的当前线程若是 Blocked 只清标记不动状态，
+  `PARKED_ON` 仍阻止别的核在它的栈上跑）。
+
+**同一批收敛（单一实现）**：
+
+- `enqueue_woken()` 成为唤醒的唯一尾部：置 Runnable 后"本核优先、亲和回退"
+  入队 + 跨核 IPI。`wake_one_thread` 与 `wake_port_waiters` 共用它——旧版
+  port 唤醒仍按 `last_cpu` 投递，与 `wake_one_thread` 分叉。
+- `RunQueue::enqueue/enqueue_band/enqueue_front` 去重：同一线程在一条就绪
+  队列里最多一份（重复条目会让两个核先后认领同一条线程）。抑制次数记入
+  `diag Sched 30`（只入环）。
+
+验收：`shscript` 6 次从 3 失败降到 1 失败（剩余失败是信号 trap 输出
+`GOT-USR1` 未出现，属另一条链路——见 V15）；核心 12 项批量 12/12 通过。
+
+### V15 信号必须能打断阻塞读（P0，2026-11-21 完成）
+
+`shscript` 的 `kill -USR1 $$` 偶发不产生 `GOT-USR1`。根因是**三处**都把
+"信号唤醒"吞掉了：
+
+1. `settle_pending`（端口 READ 完成槽）：信号唤醒后 token 还没数据，就把
+   线程重新塞回 `Blocked`，信号要等到端口下一次有数据。
+   → 改为：`deliverable = sig_pending & !sig_blocked` 非零时按 `EINTR`
+   结束本次读（写回 trap 帧 rax、释放 token）。
+2. pty/stdin 的"睡 100ms → 重试"循环：`block_and_restart_syscall` 已经
+   返回 `EINTR`，但循环 `let _ = ...; continue;` 把错误丢掉，`read` 在核内
+   被无限重启。→ 新增 `syscall::interrupted_restart(r)`：EINTR 时
+   `cancel_syscall_replay()` 撤掉 RIP 回退并返回 EINTR（Stdin / PtyMaster /
+   PtySlave 三处）。
+3. 调度器直接激活另一条线程时（`activate_and_restore` / `pick_next` 的
+   目标帧）没人调 `deliver_signals`——trap 出口只覆盖"被中断的那条"。
+   于是用户态拿到 EINTR 时 handler 还没装，`traps::has_pending()` 仍是
+   false。→ 在这两条激活路径的 iret 之前补 `deliver_signals(目标帧)`
+   （只在确实换线程时补，避免重复投递）。
+
+新增回归 `userspace/tests/sigintrprobe`：父进程阻塞读管道（子进程持有写端
+保证不 EOF），子进程 150 ms 后发 SIGUSR1；断言 `read` 返回
+`-1/EINTR`、handler 已执行、程序正常结束。
+
+验收：`sigintrprobe` 通过；`shscript` 连续 **6/6** 通过（修复前 6 次里
+1 次缺 `GOT-USR1`、更早的调度停摆版本 3 次失败）；核心 13 项批量
+（含 `sigintrprobe`）13/13；`fpm/smp/pagestress/sudo/permissions/
+daccheck/termfeat/netdrv` 8/8。
+
+### V17 IOMMU 受限域生命周期（P0，2026-11-21 完成）
+
+VT-d 之前只有"全设备 identity + 一个能建域的空壳"：`create_domain` 能建
+独立 SLPT，但**没有 owner、没有释放、映射失败会漏表页**，`destroy` 还会把
+设备放回 identity（fail-open）。这一批把它收敛成可用的安全原语：
+
+- **单 owner**：`register_domain(bdf, pid)`；同一 BDF 别人再申请返回
+  `EADDRINUSE(-98)`，同一进程重复申请幂等。`SYS_UDRV_DOMAIN_CREATE`
+  传当前 pid。
+- **fail-closed 释放**：`release_process(pid)`（`process::exit` 调用）把
+  context 写成 **P=0**，设备后续 DMA 被 IOMMU 拒绝，不会回落到 identity；
+  同时回收该域建过的 SLPT 表页。**被映射的数据帧不在这里释放**——它们由
+  进程地址空间（`free_user_pd`）回收，避免双重释放。
+- **DID 位图**：bit1 永久归 identity，受限域从 10 起，释放时回收；不再
+  单调自增到 16 位回绕后撞上 identity。
+- **2 MiB 大页**：地址同时 2 MiB 对齐且 ≥512 页时用大页（降低 IOTLB
+  压力），其余 4 KiB；PD 项已占用时自动退回 4 KiB。
+- **表页记账**：`map_page` 之前只 `alloc_kind` 不 `count_table_page`，
+  释放时 `-1` 会让计数器单调变负；现在 +1/-1 成对。
+- **AW 修正**：context entry 的 AW(18:16) 旧值是 1（4-level），但建的是
+  3-level（PDPT→PD→PT）表。identity 域靠"PML4[0] 恰好是 1 GiB 页、且
+  物理地址都 < 1 GiB"的巧合工作；稀疏域一旦把地址放到 4 GiB 以上就走到
+  空表项。现在 AW=0（3-level/39-bit），与 `docs` 和 `IOVA_MAX` 一致。
+- **失效命令修正**（关键）：旧 `invalidate()` 写的是 `ICC | (1<<62)`，
+  按 VT-d 4.1 §10.4.7 那是 **domain-selective + DID=0**，既不是全局、
+  也不是我们的 DID —— context cache 从未被清过。现在：
+  - context 变更（`set_context`/`clear_context`）→ **全局** CCMD
+    `ICC | CIRG=01`（`1<<63|1<<61`）+ 全局 IOTLB `IVT | IIRG=01`
+    （`1<<63|1<<60`，寄存器偏移 `ECAP.IRO*16+8`）；
+  - 映射变更（DMA 分配/释放）→ **域选择性** `ICC|CIRG=10|DID` +
+    `IVT|IIRG=10|DID<<32`；
+  - 表项写与 MMIO 失效之间加 `fence(SeqCst)`（WB→UC 顺序）。
+- **解除映射**：`free_dma` 先清 SLPT 项并做域失效，再回收地址；自检断言
+  "解除后必须没有翻译"（否则设备能 DMA 到已释放帧）。
+- **fault record**：偏移改为 `CAP.FRO*16`（低 64 位 SID/reason，高 64 位
+  fault 地址），条数 `CAP.NFR+1`；旧实现读 0x60 是错的。事件 `Mm 12`。
+- **启动自检（失败即 panic）**：建域→映射一页→验证可翻译、**邻页不可
+  翻译**、解除后无翻译、2 MiB 项确实是 PS 大页、identity 域对照、释放后
+  context 必须 P=0。安全不变量不允许"悄悄没隔离"。
+- 新增 `iommu` 启动用例：断言自检真的跑过（`VT-d enabled` + `selftest ok`），
+  防止 IOMMU 未启用时静默跳过。
+- `udrvprobe` 扩展生命周期回归：子进程持有假 BDF `0xFF10` 的域时，第二次
+  `DOMAIN_CREATE` 必须是 `EADDRINUSE`；子进程退出后同一 BDF 可重新申请并
+  `DMA_ALLOC` 成功（证明 fail-closed 释放生效）。
+
+验收：`iommu / udrvprobe / netdrv / nettest` 通过；核心 14 项批量 14/14；
+`fpm / smp / pagestress / sudo / permissions / daccheck / termfeat /
+volumes` 9/9。
+
+已知遗留（下一批）：
+
+- **独立 IOVA 空间暂缓**：已实现过域内 IOVA 分配器（4 GiB 起、bump +
+  空闲合并），但设备侧 DMA 在非 identity IOVA 下**一个包都不发、也不报
+  fault**（host echo 收不到任何 UDP）。已排除的假设：
+  - 软件页表错误（`sw_translate(iova)==phys` 断言通过）；
+  - IOMMU 未启用（把 identity PDPT[0] 清掉会让启动停摆，说明设备 DMA
+    确实经过翻译）；
+  - 4 GiB 地址宽度（把 IOVA 基址降到 256 MiB 仍无包）；
+  - 失效命令未生效（已按 VT-d 规范修正 CCMD/IOTLB 位并加 fence）。
+  当前仍返回 `phys` 作为设备地址（物理布局可见），映射与隔离照常走域
+  SLPT。下一步需要 QEMU 侧 `intel_iommu_*` trace（本机 QEMU 未编译该
+  trace 组）或硬件环境复现，再决定是 IOVA 语义还是设备侧限制。
+- `invalidate()` 的**全局** context 失效只在域创建/释放时发生，频率低；
+  映射走域选择性失效。若将来出现每 I/O 分配 DMA 缓冲的驱动，需要把
+  IOVA 分配与失效进一步批量化。
+- 故障只报 `Mm 12`（SID/reason/地址），未解析 AT/PR 位与更多记录。
+
+### V18 设备所有权（macOS IOKit 风格，P0，2026-11-21 完成）
+
+V17 之后，任何 root 进程仍可对任意 BDF 建域/映射 MMIO/分配 DMA——**没有
+matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS 的分层
+（kext 拥有主机控制器，DriverKit dext 只拿被授予的设备）补上中介：
+
+- **策略**：devmgr 是唯一匹配者（`bindclass` + `/State/devmgr/bindings`），
+  用 `SYS_UDRV_DEVICE_GRANT(bdf, driver_name)` 写入（root only）。
+- **认领**：驱动 `SYS_UDRV_DEVICE_CLAIM(bdf)`；内核核对**进程名**与策略
+  一致，同一 BDF 只能有一个 owner（别人再 claim = `EBUSY(-16)`）。
+- **强制**：`DOMAIN_CREATE / MMIO_MAP / DMA_ALLOC / IRQ_SUBSCRIBE` 一律要求
+  `owner == current_pid`；没认领就拿不到任何设备资源。
+- **撤销**：`process::exit` → 先 `iommu::release_process`（context P=0）再
+  `device_owner::revoke_process`（fail-closed；策略保留给下次 bind）。
+  `SYS_UDRV_DEVICE_RELEASE`：owner 释放自己，root 撤销策略。
+- **匹配表**：devmgr 启动早期按 PCI vendor/device 授权内置 dext
+  （virtio-net `1af4:1000/1041` → `netdrv`），这是 IOKit personality 的
+  最小形态；netdrv 启动时 claim（短暂重试，容忍 devmgr 稍晚）。
+- **回归**：`udrvprobe` 子进程 claim 后，父进程再 claim 必须 `EBUSY`；
+  子进程退出后 claim 成功并可重新建域（证明撤销生效）。
+- **DMA 生命周期**（`IODMACommand` 的另一半）：`DMA_ALLOC` 现在登记
+  `(pid,bdf,va,iova,phys,pages)`；新增 `SYS_UDRV_DMA_FREE(va,pages)`：
+  先走 `sys_munmap` 的唯一实现撤用户映射（VMA+PTE，dec_refcount）→ 撤
+  IOMMU 域映射（清 SLPT + 域失效）→ 还属主帧给 PMM，顺序不能反。
+  `SYS_UDRV_DMA_SYNC` 在 x86 上是一致内存，只校验参数并返回 0（不假装）。
+  进程退出时登记表直接丢弃（帧由 `free_user_pd` 回收，绝不二次释放）。
+- **热插拔授权**：`SYS_UDRV_DEVICE_GRANT_CLASS(pci_class, name)` 按 PCI
+  基类给该类所有在位设备写策略；devmgr 在 `bind` 启动 bindclass 服务后
+  调用（block/network/display/audio → 0x01/0x02/0x03/0x04）。USB 设备
+  不走这条路：xHCI 主机控制器由 kmod 拥有，类驱动经内核 family 拿报告
+  （与 macOS 的 kext/dext 分层一致）。
+- **中断→端口（未完成，已回退）**：`IRQ_SUBSCRIBE(port_fd)` 的端口事件
+  模式实现过（中断里 `port_enqueue_irq` + `wake_thread_irq_safe`），但
+  `port_recv_timeout` 的“重放整条 syscall”阻塞点与设备 IRQ 唤醒组合会
+  **活锁**（驱动在核内反复重放、拿不到 5ms 超时，整机变慢）。正确做法是
+  让端口等待像 V8 的 READ/POLL 一样用完成槽而不是重放；在那之前显式
+  `ENOSYS`，不假装成功。netdrv 保持 thread-wake（`IRQ_WAIT`）。
+
+驱动分层按 macOS 定案：**AHCI / NVMe / virtio-blk / xHCI 主机控制器留在
+ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbdrv`）。
+
+验收：核心 14 项批量 14/14；`hello/netdrv/udrvprobe/iommu` 4/4；
+`daccheck/netdrv/pagestress/permissions/smp/sudo/termfeat/volumes` 通过；
+`fpm` 命中既有 stage-drift flake，重跑通过；`node build.js check` R1–R11 OK。
+
+已知遗留：
+
+- **中断→端口**：见上，需要完成槽化的端口等待（下一步）。
+- 独立 IOVA 空间：见 V17 遗留（设备侧非 identity IOVA 无包，需 QEMU
+  `intel_iommu_*` trace 或真机复现）。
+- 热插拔只覆盖 PCI 功能设备；USB 类驱动走内核 family（HID 已如此）。
+
+### V19 调度器 FPU 保存缺口（P0，2026-11-22 完成）
+
+现象：设备内 SHA-256 结果随机不一致——`fpm install` 偶发
+`manifest hash does not match integrity.manifest_hash`、
+`staged payload hash changed`，`fpm verify` 对篡改文件偶发不报；宿主同代码稳定。
+
+根因：`activate_and_restore`（唤醒 / idle / 阻塞返回的切换路径）**没有保存切出
+线程的 FPU 状态**，只有 `pick_next` 在 `CR0.TS==0` 时 xsave。任何经该路径切走
+的线程，其 XMM/x87 都没写回自己的 `fpu_state`；再次运行时 `#NM` 惰性恢复拿到
+旧值或 fresh 初始态。长 SSE 计算（SHA-NI、向量化拷贝）被截断，表现为随机哈希
+不匹配。裸探针（naked 函数内真实 syscall，`pxor` 触发 `#NM`，XMM15 存标记）
+修复前 **500/500 丢失**，修复后 **0/500**。
+
+修复：
+
+- `activate_and_restore` 在持进程表锁、真正换栈之前，对切出线程执行与
+  `pick_next` 相同的 `cr0.TS==0 → fpu_save + fpu_valid=true`（一处实现，
+  不复制第二套）。
+- `FRESH_FPU_STATE` 不能是全零：XRSTOR 对 legacy 区是**逐字节恢复**，全零会把
+  MXCSR 置 0（保留位非法）并把 XMM 清空。现在预置硬件初始映像
+  （FCW=0x037F、FTW=0xFFFF、MXCSR=0x1F80、MXCSR_MASK=0xFFFF）。
+- `yield_current` 直接切走（绕过 `pick_next`）前，把**当前用户 trap 帧**写回
+  `kstack_rsp`。缺这一步时，首次运行就 blocking 的线程 `kstack_rsp` 仍是 0，
+  被选中时只能按 "target kstack unset" 丢弃 → `fork` 子进程/init 停摆。
+  内核工作线程没有用户帧（`cs&3==0`），不写。
+- 包校验/签名相关 SHA-256 启用 `sha2/force-soft`（`packages/fpm`、`shared/bundle`）：
+  本机 QEMU（`-cpu max`，SHA-NI 开启）上实测**同一份 812 字节 manifest** 的
+  `manifest_hash` 偶发返回不同摘要（`stored=…` 与下一次重算都一致，只有失败那次
+  不同）；关闭 SHA-NI 或改用软件实现后不再出现。这是仿真器/指令实现层面的
+  不确定性，校验路径不能用它做安全判定。
+- `svc_wait_reply` 的等待从"回复端口事件 + 10 s 总超时"改为 **10 ms 有界轮询**：
+  回复端口唤醒丢失时最多 10 ms 后重放，不再让一个 RPC 挂满 10 s（doctor 逐个
+  verify 时会放大成 30 s+ 无输出，init 的租约 RPC 也会被拖死）。
+- `fpm` 回归用 512M 内存（多 MB 包 + 解包 + 校验在 256M 下会长期贴着内存压力）。
+
+### V19 后续：残留"偶发停摆"的四个根因（2026-11-22）
+
+上面几条修完后仍有低频停摆（`udrvprobe 终态未出现`、`fpm doctor` EIO、
+`timedwaitprobe` 实时 30 ms 提前超时）。逐一定位到**四个互不相关的真实缺陷**，
+都已修复并经重复回归：
+
+1. **xHCI 每 10 s 复位一次控制器（影响面最大）**。`hid_report_pop` 里有一条
+   "2 s 没有 HID 报表 → `recover_controller()`"的自愈；测试全程用串口输入，
+   HID 本来就没有报表，于是每个启动周期都会复位 xHCI。而**根文件系统正挂在
+   同一条 USB 控制器上**（QEMU `USB HARDDRIVE`），周期复位会打断/丢失正在
+   进行的块 I/O，表现为偶发 EIO、`[tty] STALL`、命令回显到一半停住。
+   现在只在 `USBSTS.HCE/HSE`（控制器错误/事件环满）真的置位时才复位；
+   `HID_DIAG` 取证默认关闭（它本应在排障时临时打开）。
+   `stdthread` 同批 441 s → 13 s，fpm 16/16、再来 16/16 全绿。
+2. **PCI 配置空间无锁 + netdrv 5 ms 全总线重扫**。传统 CF8/CFC 是"写地址 +
+   读数据"两拍，两个 CPU 并发时读到别人的寄存器；netdrv 在无网卡时每 5 ms
+   重扫整条总线，与 `udrvprobe` 的 BAR 探测相撞，把 64 位 BAR4 高 32 位读成
+   `0xFFFFFFFF`（sizing 探测图案）。MMIO 于是映射一个带保留位的帧；用户首访
+   触发 RSVD `#PF`，而 #PF 的"伪缺页"快路径（PTE present+user 就 invlpg 重试）
+   把它当成 stale TLB，同一指令无限缺页（进程既不前进也不被杀）。
+   修复：`PCI_CFG_LOCK` 串行化每次访问、`pci_bar` 整段探测持锁并正确配对
+   64 位 BAR 的两个槽位；`PCI_INFO` 跳过 64 位 BAR 的高位槽；MMIO/用户映射
+   拒绝 ≥2^52 的帧；#PF 快路径**排除 RSVD**；netdrv 热插拔探测降到 1 s。
+   `udrvprobe` 修复前约 20–30% 挂死，修复后 20/20。
+3. **`CLOCK_REALTIME` 在 RTC 换秒时回跳近 1 秒**。`realtime_now` 每次看到
+   CMOS 秒变化就返回 `(rtc, 0)`，丢掉已经走过的亚秒；用户先读 `x.999` 再加
+   30 ms 得到的 **绝对** futex 截止，到内核换算时被当成"过期 0.97 s" →
+   立即 `ETIMEDOUT`（`timedwaitprobe` 的 realtime 子项）。现在秒数/亚秒一律由
+   单调钟从锚点插值，CMOS 仅在偏离 >2 s（真被设置/校正）时重锚。
+   `timedwaitprobe` 24/24。
+4. **有界 poll 的内层等待没有截止检查**。`timeout_ms>0` 的 poll 在完成槽上
+   `yield_current` 循环里只等 `completion::try_take`；完成/唤醒一旦丢失就
+   永远不出来（现场：tty 10 ms poll 卡 8 s+，输入停摆）。现在每轮都重查
+   `deadline`，到点直接返回 0 并撤销槽位/定时器。
+   同批修正 `service_fs`：快路径成功/超时没有清 `svc_wait_since`（下一条 RPC
+   继承旧时间戳立即 EIO）、以及"无在途请求时端口里的迟到响应被当成当前请求
+   返回"（数据错配）；统一走 `finish_rpc`，迟到响应一律丢弃。RPC 超时/服务端
+   errno/短应答改用 `Vfs 0x50..0x54` 结构化事件上报。
+   还删掉了 pty/console 每次写都上报的 Vfs 18/19/20 事件（登录/回显期实测
+   20 KB/5 s 串口流量，慢速串口反过来拖慢整机）。
+5. **`owner_cpu` 两套编码**。绝大多数路径把属主记成 `cpu+1`（0=无主），但
+   `pick_next` 与 `activate_and_restore` 的主切换路径写的是原始 `cpu`：CPU0
+   的属主于是看起来"无主"，CPU1 看起来"属于 CPU0"，`claim_current` /
+   双认领检查 / 就绪自愈据此误判。统一为 `cpu+1`。
+   同一批给"丢弃 Runnable 条目"加了 `Sched 0x79` 一次性上报（高竞争下
+   通过运行里也会出现，属正常的出队→重排噪声，不是停摆判据）。
+
+回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
+`timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。
+
+仍有低频残余（如实记录）：紧循环下 `shscript` 约 1/12 出现"输入停止"
+（串口心跳继续、无 `[tty] STALL`/stuck syscall/#PF），以及极低频
+`kill -TERM $$` 的 trap 未执行。两者都没有内核侧诊断，归入后续
+tty 输入链路 / 信号投递批次，不再用时间型兜底掩盖。
+
+遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
+独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
+
+### V16 下一步：KPTI + kmod 隔离（未开始，独立批次）
+
+现状（见 `docs/modules/security-model.md`）：用户 CR3 仍包含内核高半区
+（`create_user_pd` 复制 `KERN_PML4[256..512]` 与低半区 `KERN_PD`，只清
+`PTE_USER`），靠 U/S 位隔离，不做 CR3 切换；`kmod` 驱动仍是 ring-0。
+
+这不是一次能安全收尾的改动，原因（按依赖顺序）：
+
+1. **入口 trampoline**：`syscall_entry` / IDT stub 的第一条指令起就必须
+   能在"用户 CR3"下取指；需要把入口代码页、per-CPU 区（GS 基址指向的
+   结构）和**入口栈**映射进每个用户 PD。
+2. **栈**：从 ring 3 进中断时 CPU 用 TSS.RSP0 切栈——那条内核栈也必须在
+   用户 PD 里可见（或先切到每核入口栈，再切 CR3、再换线程栈）。
+3. **CR3/PCID**：入口立刻切到内核 PD；返回用户态前切回并保留 PCID
+   （现有 `mm/tlb.rs` 的 epoch/0xF1 与 PCID 回绕逻辑要跟着改）。
+4. **嵌套/IRQ**：IF=1 之后内核态可被中断，切换必须幂等（已是内核 CR3
+   就不再切）。
+5. **kmod**：把 ahci/xhci 等从 ring-0 挪到用户态驱动框架
+   （`SYS_UDRV_*` + `drvdemo`/`udrvprobe` 已有雏形），需要 DMA/MMIO/IRQ
+   的完整能力封装与故障回收。
+
+建议按 1→3 先做"仅 syscall 入口"的最小闭环并用 `hello/stdtest/shscript`
+回归，再扩到中断入口，最后再动驱动下沉；每一步都必须能单独回退。
+
+### V14 内核堆大对象尺寸类（P2，2026-11-21 完成）
+
+- 现状：≤256 B 走 per-CPU 杂志；>256 B 每次都进全局堆锁。
+- 前置修复（必须）：`KernHeap::alloc` 的空闲链是 **first-fit 且不切分**，
+  块头记录的是整块大小——4 KiB 请求可能拿到 64 KiB 块，按尺寸类缓存会
+  永远对不上（`dealloc` 只认精确大小）。现在空闲块按 `need` **切分**，
+  余块（≥8 B 载荷）独立成链。
+- 尺寸类从 6 个（8..256）扩到 **11 个（8..8192）**，仍是同一套
+  `SlabMag`：小对象每核上限 64 块、批量进货 16；大对象每核上限 **4 块**、
+  批量进货 2（5 个大类合计 ≈63 KiB/核，不会把物理内存长期扣在各核）。
+- `slab_stats()` / `sys_slabstat` 自动覆盖 11 个类（用户态无固定长度消费者）。
+- 自检：`slab_stress` 一半轮次改为 512 B..8 KiB；启动时若大对象杂志
+  一次都没命中直接 panic（`record Mm 9` 留环），避免"悄悄退回全局锁"。
+
+验收：`hello / pagestress / forktest / v10probe / shscript` 与核心 12 项
+批量全绿；启动自检（含 3 MiB / align 4096 路径）通过。
+
+### V10 POSIX 上限与目标场景冲突（P2，2026-11-21 完成）
+
+- `ENV_BYTES` 4 KiB → **128 KiB**；环境块从 `Process` 内联数组改为 `Vec<u8>`
+  （避免 64 槽 ×128 KiB 的 BSS 与内核栈上的 128 KiB 临时变量），
+  `env_len` 扩为 `u32`；fork/exec/getenv/setenv 全部改为堆上复制/查询。
+- `PROC_NAME_LEN` 16 → **64**。
+- `vfs::MAX_PATH` 512 → **4096**；sys_fs 里 256 字节路径缓冲全部改为
+  `vfs::MAX_PATH`。
+- 用户主栈 64 页 → **2048 页（8 MiB）**，只保留 VMA 地址空间并按需映射；
+  栈顶 512 KiB 预映射用于初始 argv/env/auxv。
+- pthread 默认栈 256 KiB → **2 MiB**（libsystem；libc 兼容常量同步）。
+- shell `MAX_ARGS` 16 → **128**，`PATH_MAX` 280 → **4096**。
+- 新增 `v10probe` 回归：100 KB 环境变量往返、1.6 MiB 主栈递归、1 MiB
+  子线程栈递归、300+ 字节路径返回 ENOENT（不再被 256 字节缓冲截断）。
+
+## 4. 目标树
+
+```text
+init (PID 1)
+└── sysmgr                        服务注册表与编排（唯一）
+    ├── devmgr                    设备枚举 / 命名 SHM / /dev /sys
+    │   └── <driver services>     纯寄存器/DMA；IOMMU 域内
+    ├── netdrv                    virtio-net（用户态；IOMMU 域 + DMA）
+    ├── netstack                  网络协议栈
+    ├── tty                       终端对象（pty/行规程）
+    │   └── console               渲染与控制台
+    ├── fpmd                      包注册表/验签/事务/租约（唯一 owner）
+    └── login                     认证与会话
+        └── shell / apps
+
+kernel
+├── sched  mm  ipc  security      微内核骨架
+├── vfs                           加速器：inode/dentry/open-file/page-cache
+│   └── fs/{redoxfs,fat32,exfat,procfs}   实现，只向 vfs 注册
+├── platform                      中断 / DMA 授权 / 时间
+│   └── kmod                      过渡态（untrusted 标记）
+└── diag                          唯一事件出口
+```
+
+调用规则：任何模块都可以调用 owner 的公开入口（不要求层级方向一致），
+但**不得实现非自己 owner 的功能**。owner 可以把实现下沉给子模块，
+子模块不得被外部直接依赖。
+
+## 5. 迁移顺序与验收
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| 0 边界冻结 | 本文落盘；CI 检查 `kernel/src/main.rs` 的 mod 白名单；新增公开入口必须登记 owner | CI 能挡住"再加一条输入路径" |
+| 1 传输与命名 | `libioq` 统一环；唯一命名树；VFS 注册式后端 | 魔数布局只在 `libioq`；命名入口只剩路径 |
+| 2 文件与内存 | 页缓存 / demand mmap / inode 身份 / 挂载表 | V7 三条验收 |
+| 3 包管理迁出 | fpm 服务化；内核只留 exec 验签钩子 | 内核 mod 清单只减不增 |
+| 4 并发与实时 | 拆 PROCS、waitqueue、可抢占 syscall | SMP=4 稳定 + p99 |
+| 5 驱动迁出 | IOMMU + 用户态驱动框架；netstack 已在用户态 | 单驱动崩溃不影响 shell |
+
+不进当前范围：多机分布式、GPU 合成、Linux 二进制兼容。
+
+## 6. 实施进度（2026-11-19）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 阶段 0 边界冻结 | **完成** | `tools/arch_check.js`（R1–R7）、`docs/architecture/kernel-modules.txt`、`rootfs-layout.txt`；`node build.js arch/check/test` 自动执行 |
+| rootfs 冻结 | **完成** | R2 拦截 FHS 与新增顶层目录；未改动任何镜像/布局 |
+| V2 命名（SHM 与端口共表） | **完成** | 删除 `vmm` 的 `ANON_SHM_NAMES`；`ipc_namespace::shm_register/shm_lookup`；R6 |
+| V2 挂载表（路径→后端） | **完成第一刀** | `kernel/src/vfs/vfs_mount.rs` 是唯一 owner；`for_path()` 只调用 `resolve()`；尚无 `mount(2)` |
+| V1 传输/环布局 | **完成** | `shared/ioq` 唯一环实现；pipe/FIFO 是 Port 的 stream 视图；SHM 是大对象映射 |
+| V5 诊断 | **完成** | `diag::emit/record` + `diag::text` 双入口；dmesg/klog/err/flight 为 sink |
+| V4 自启动单 owner | **完成** | `service.conf` 只负责系统服务；bundle 标志只管 app；`init` 只监督 sysmgr |
+| D3 FPM 迁出 | **C3 完成** | `fpmd` 是唯一写者；内核 `bundle` 只读快照 + exec 门；registry 构建期预烘焙 |
+| 传输统一（libioq） | 未做 | V1 |
+| 挂载表 / 后端注册 | **V2+V3 完成** | `vfs_mount` 单一 owner；内置/服务后端均注册；缺席 = ENODEV |
+| 页缓存 / demand mmap / inode 身份 / `mount(2)` | **完成** | 页缓存共用；文件 mmap 缺页回填；unlink 后 fd 可读写；`SYS_MOUNT/UMOUNT` 动态挂载表 |
+| V8 并发（锁/中断/重放） | **基本完成** | 进程槽数组 + pid 索引，热路径单槽锁；`clock_nanosleep`/READ/有界 poll 完成槽；RPC 回复端口事件驱动；分发期间 IF=1；FPM 收尾事件 |
+| V9 安全（能力/SMAP/kmod） | **部分** | 能力优先 + SMAP 已启用；kmod 仍为 SHA-256 清单固定（无 ed25519/ring-0） |
+| V11 TLB/PCID | **完成** | `mm/tlb.rs`：epoch + 0xF1 IPI + 惰性失效；PCID 回绕前整表冲刷；帧 50ms 宽限回收；伪缺页重试 |
+| V12 SMP 停摆 | **完成** | `idle_loop` 先置 in_idle 再查队列，消除唤醒 IPI 丢唤醒窗口；stuck 取证事件 Sched 40–43 |
+| V10 POSIX 上限 | **完成** | env 128K(Vec)/进程名 64/PATH 4096/主栈 8M 按需/pthread 2M/shell args 128；`v10probe` |
+| V13 表分发 + 唤醒收敛 | **完成** | `match nr as u32` 跳转表 + 越界 ENOSYS；`enqueue_woken` 唯一唤醒尾；就绪队列入队去重；`yield_current` 停驻前 `clear_in_transit` |
+| V14 大对象堆 | **完成** | 空闲链切分 + 尺寸类扩到 8192；大对象 per-CPU 杂志（4 块/类，批量 2）；启动自检强制命中 |
+| V15 信号打断阻塞读 | **完成** | `settle_pending` 按 EINTR 结束端口读；`interrupted_restart` 让 pty/stdin 读把 EINTR 交回用户态；激活路径补 `deliver_signals`；`sigintrprobe` |
+| V16 KPTI + kmod 隔离 | **未开始** | 入口 trampoline/入口栈/CR3+PCID 切换/驱动下沉；设计要点见 V16 节 |
+| V17 IOMMU 受限域 | **完成** | 单 owner + fail-closed 释放（P=0）+ SLPT 表页回收；DID 位图；AW=0；规范的全局/域选择性失效 + fence；解除映射；2 MiB 大页；`CAP.FRO` fault record；启动隔离自检；`udrvprobe` 生命周期回归。独立 IOVA 空间因设备侧无包暂缓（见 V17 遗留） |
+| V18 设备所有权 | **完成** | IOKit 风格 grant/claim/release：devmgr 写策略、驱动按进程名 claim、一个 BDF 一个 owner；四个硬件 syscall 强制 owner；退出自动撤销；内置 virtio-net→netdrv personality；DMA free/sync；bind 时按 PCI 基类授权。中断→端口因重放活锁回退为 ENOSYS（见 V18 遗留） |
+| V19 调度器 FPU 保存 | **完成** | `activate_and_restore` 补上切出线程的 `fpu_save`（此前只有 `pick_next`）；`FRESH_FPU_STATE` 改为真实硬件初始映像；`yield_current`/自唤醒路径补写 `kstack_rsp`；`svc_wait_reply` 改 10ms 有界轮询并清等待起点。包校验用 `sha2` 的 `force-soft`（本机 QEMU SHA-NI 结果不稳定）；fpm 回归改用 512M。后续同日修掉四个残留停摆根因：xHCI 仅在 HCE/HSE 时复位（此前无 HID 报表就每 10s 复位，根盘在同一条 USB 控制器上）、PCI CF8/CFC 加锁 + 64 位 BAR 配对 + RSVD #PF 不再当 stale TLB、`CLOCK_REALTIME` 换秒不再回跳（单调锚点插值）、有界 poll 内层循环补截止检查。回归：udrvprobe 20/20、fpm 32/32、timedwaitprobe 24/24、核心 19/19 |
+| FPM C2/C3 | **完成** | `fpm` 端到端 PASS（doctor/install/run/verify/disable/tamper/list/remove/lease） |
+
+验证：`node build.js check` 通过（内核 + UEFI 编译）；`node build.js test hello fpm` 通过（PASS 2/2）。
+顺带修复启动顺序缺陷：`ipc::init()` 原先晚于 kbdout/uartchan/hidmouse 注册，会清掉
+`shm/kbdout` 等名字（表现为 `[tty] kbdout lookup FAILED`）；现已移到驱动初始化之前。
+
+## 7. 与既有文档的冲突（需同步修订）
+
+- `docs/modules/service-architecture.md:110` 把 VFS/tty 原语列在内核层，但同文又说
+  SSM = init；实际 SSM 是 sysmgr，init 只监督 sysmgr。按本文 D1/D2 重写该节。
+- 同文"看门狗内嵌于 init"与 `init/src/main.rs:11`（已删除看门狗）矛盾。
+- 同文"内核保持自定义 ABI、libc 翻译 POSIX"与 D4 矛盾：内核 syscall 即原生 ABI。
+- `docs/modules/posix-infrastructure.md` 的 P1/P2 与本文 V7/V10 合并，避免两处各自维护优先级。

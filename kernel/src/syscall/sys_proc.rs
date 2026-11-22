@@ -24,25 +24,15 @@ pub(super) fn sys_sched_setparam(tid: u32, prio: u32) -> i32 {
         return EINVAL;
     }
     let pid = sched::current_pid();
-    let (found, was_runnable, vruntime) = {
-        let mut procs = process::table_locked();
-        let mut found = false;
-        let mut was_runnable = false;
-        let mut vruntime = 0u64;
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                t.priority = prio as u8;
-                t.prio_boost = 0;
-                was_runnable = t.state == process::ThreadState::Runnable;
-                vruntime = t.vruntime;
-                found = true;
-            }
-        }
-        (found, was_runnable, vruntime)
-    };
-    if !found {
+    let mut vruntime = 0u64;
+    let Some(was_runnable) = process::with_thread(pid, tid, |t| {
+        t.priority = prio as u8;
+        t.prio_boost = 0;
+        vruntime = t.vruntime;
+        t.state == process::ThreadState::Runnable
+    }) else {
         return ESRCH;
-    }
+    };
     if was_runnable {
         // 必须跨全部 CPU 出队:线程通常挂在 last_cpu 上,只清本核队列会
         // 让同一个 (pid,tid) 同时存在于两个 runqueue → 双核跑同一内核栈。
@@ -57,14 +47,7 @@ pub(super) fn sys_sched_getscheduler(tid: u32) -> i32 {
     /// 返回 0=SCHED_OTHER 1=SCHED_FIFO 2=SCHED_RR
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
-    let class = {
-        let procs = process::table_locked();
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| t.sched_class as i32)
-    };
+    let class = process::with_thread(pid, tid, |t| t.sched_class as i32);
     class.unwrap_or(ESRCH)
 }
 
@@ -72,14 +55,7 @@ pub(super) fn sys_sched_getparam(tid: u32, param: u64) -> i32 {
     /// S1: SYS_SCHED_GETPARAM (328) — POSIX sched_getparam
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
-    let prio = {
-        let procs = process::table_locked();
-        procs
-            .iter()
-            .find(|p| p.pid == pid)
-            .and_then(|p| p.threads.iter().find(|t| t.tid == tid))
-            .map(|t| t.priority as i32)
-    };
+    let prio = process::with_thread(pid, tid, |t| t.priority as i32);
     let Some(prio) = prio else { return ESRCH };
     if param == 0 {
         return EINVAL;
@@ -151,13 +127,8 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
         };
     let pid = sched::current_pid();
     let tid = if tid == 0 { sched::current_tid() } else { tid };
-    let (found, was_runnable, vruntime) = {
-        let mut procs = process::table_locked();
-        let mut found = false;
-        let mut was_runnable = false;
-        let mut vruntime = 0u64;
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+    let mut vruntime = 0u64;
+    let Some(was_runnable) = process::with_thread(pid, tid, |t| {
                 t.sched_class = policy as u8;
                 t.priority = prio as u8;
                 t.prio_boost = 0;
@@ -179,16 +150,11 @@ pub(super) fn sys_sched_setscheduler(tid: u32, policy: u32, param: u64) -> i32 {
                     t.sporadic_low = 0;
                     t.sporadic_prio = 0;
                 }
-                was_runnable = t.state == process::ThreadState::Runnable;
                 vruntime = t.vruntime;
-                found = true;
-            }
-        }
-        (found, was_runnable, vruntime)
-    };
-    if !found {
+                t.state == process::ThreadState::Runnable
+    }) else {
         return ESRCH;
-    }
+    };
     if was_runnable {
         crate::sched::rq_remove_all(pid, tid);
         let ep = if policy == SCHED_DEADLINE as u32 { 240 } else { prio as u8 };
@@ -202,7 +168,7 @@ pub(super) fn sys_rtld_register_fini(entry: u64) -> i32 {
         return EINVAL;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    process::table_locked()[slot].rtld_fini = entry;
+    let _ = process::with_slot(slot, |p| p.rtld_fini = entry);
     0
 }
 
@@ -1026,7 +992,7 @@ pub(super) fn sys_setuid(uid: u32) -> i32 {
     if creds.euid != crate::security::ROOT_UID {
         creds.system_write = false;
     }
-    process::table_locked()[slot].creds = creds;
+    store_creds(creds);
     audit_cred("setuid", creds.euid);
     0
 }
@@ -1046,6 +1012,10 @@ pub(super) fn sys_system_write(enable: u32) -> i32 {
         return EPERM;
     }
     procs[slot].creds.system_write = enable != 0;
+    let pid = procs[slot].pid;
+    let creds = procs[slot].creds;
+    drop(procs);
+    crate::percpu::refresh_creds_for(pid, creds);
     0
 }
 
@@ -1062,7 +1032,7 @@ pub(super) fn sys_setgid(gid: u32) -> i32 {
     if !creds.setgid(gid as u16) {
         return EPERM;
     }
-    process::table_locked()[slot].creds = creds;
+    store_creds(creds);
     audit_cred("setgid", creds.egid as u32);
     0
 }
@@ -1101,6 +1071,7 @@ fn current_creds() -> crate::security::Credentials {
             sgid: u16::MAX,
             groups: [0; crate::security::NGROUPS_MAX],
             umask: 0o022,
+            caps: 0,
             system_write: false,
         };
     };
@@ -1110,7 +1081,13 @@ fn current_creds() -> crate::security::Credentials {
 fn store_creds(creds: crate::security::Credentials) {
     // 进程不在表内(理论上不可达):无处可存,直接丢弃。
     let Some(slot) = current_proc_slot() else { return; };
-    process::table_locked()[slot].creds = creds;
+    let pid = {
+        let mut procs = process::table_locked();
+        procs[slot].creds = creds;
+        procs[slot].pid
+    };
+    // V8：立即刷新所有正在跑该进程的 CPU 凭据缓存。
+    crate::percpu::refresh_creds_for(pid, creds);
 }
 
 /// 凭据切换审计：obj = "<tag>=<id>"（栈上格式化，无堆分配）。
@@ -1366,8 +1343,6 @@ pub(super) fn sys_fork() -> i32 {
     let Some(parent_slot) = current_proc_slot() else { return ESRCH; };
     let (
         name,
-        env,
-        env_len,
         cwd,
         creds,
         handlers,
@@ -1386,8 +1361,6 @@ pub(super) fn sys_fork() -> i32 {
         let p = &procs[parent_slot];
         (
             p.name,
-            p.env,
-            p.env_len,
             p.cwd,
             p.creds,
             p.sig_handlers,
@@ -1405,7 +1378,7 @@ pub(super) fn sys_fork() -> i32 {
     };
     // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新进程。
     if parent_bundle_instance != 0
-        && crate::fpm::syscalls::instance_pending(parent_bundle_instance)
+        && crate::bundle::syscalls::instance_pending(parent_bundle_instance)
     {
         return EPERM;
     }
@@ -1473,8 +1446,6 @@ pub(super) fn sys_fork() -> i32 {
     }
     {
         let mut procs = process::table_locked();
-        procs[child_slot].env = env;
-        procs[child_slot].env_len = env_len;
         procs[child_slot].cwd = cwd;
         procs[child_slot].creds = creds;
         procs[child_slot].sig_handlers = handlers;
@@ -1488,6 +1459,17 @@ pub(super) fn sys_fork() -> i32 {
         procs[child_slot].bundle_id = parent_bundle_id;
         procs[child_slot].bundle_instance = parent_bundle_instance;
         procs[child_slot].bundle_policy = parent_bundle_policy;
+        // 128 KiB 环境块不能按值拷到调用栈：在同一张表内用 split_at_mut
+        // 取父子两个槽的视图，直接复制。
+        let (src, dst) = if parent_slot < child_slot {
+            let (a, b) = procs.split_at_mut(child_slot);
+            (&a[parent_slot], &mut b[0])
+        } else {
+            let (a, b) = procs.split_at_mut(parent_slot);
+            (&b[0], &mut a[child_slot])
+        };
+        dst.env = src.env.clone();
+        dst.env_len = src.env_len;
     }
     if parent_pd.is_valid() {
         let child_pd = match vmm::with_user_page_tables(|| vmm::clone_user_pd(&parent_pd)) {
@@ -1556,7 +1538,7 @@ pub(super) fn sys_fork() -> i32 {
     procs[child_slot].threads[0].state = process::ThreadState::Runnable;
     crate::sched::rq_enqueue(child_pid, 0, parent_priority, child_vruntime);
     drop(procs);
-    crate::fpm::syscalls::attach_instance(parent_bundle_instance);
+    crate::bundle::syscalls::attach_instance(parent_bundle_instance);
     child_pid as i32
 }
 
@@ -1568,7 +1550,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
     }
     let path = str_from_buf(&pbuf);
     // PendingUninstall / ABI 门：目标 bundle 不允许再 exec。
-    if crate::fpm::syscalls::exec_blocked(path) {
+    if crate::bundle::syscalls::exec_blocked(path) {
         return EPERM;
     }
 
@@ -1775,7 +1757,6 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
 
     let pid = sched::current_pid();
     let mut procs = process::table_locked();
-    let mut deferred_reap: Option<u32> = None;
     let slot = match procs.iter().position(|p| p.pid == pid) {
         Some(s) => s,
         None => {
@@ -1802,11 +1783,10 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
     // Commit the environment that was placed on the new stack.  This is the
     // environment inherited by a later fork/exec and exposed via /proc.
     {
-        let mut block = [0u8; process::ENV_BYTES];
         let n = env_store.len().min(process::ENV_BYTES);
-        block[..n].copy_from_slice(&env_store[..n]);
-        procs[slot].env = block;
-        procs[slot].env_len = n as u16;
+        procs[slot].env.resize(n, 0);
+        procs[slot].env[..n].copy_from_slice(&env_store[..n]);
+        procs[slot].env_len = n as u32;
     }
     // Apply setuid/setgid-exec: effective and saved ids adopt the image
     // owner; real ids are untouched (POSIX behaviour).
@@ -1816,6 +1796,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
         if suid && !suppress_setid {
             creds.euid = img_uid;
             creds.suid = img_uid;
+            creds.sync_caps();
         }
         if sgid && !suppress_setid {
             creds.egid = img_gid;
@@ -1824,6 +1805,9 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
         if creds.euid != crate::security::ROOT_UID {
             creds.system_write = false;
         }
+        let pid = procs[slot].pid;
+        let creds = procs[slot].creds;
+        crate::percpu::refresh_creds_for(pid, creds);
     }
     procs[slot].threads[0].stack_top = loaded.stack_top;
     procs[slot].user_stack_guard = loaded.stack_guard;
@@ -1841,8 +1825,16 @@ procs[slot].vmas.clear();
                 kind: vmm::VmaKind::Stack,
                 shared: false,
                 shm: 0,
+                file: vmm::NO_FILE,
             },
         );
+        // 初始 argv/env/auxv 用 write_user 直接写页表（不会触发缺页），
+        // 因此先把栈顶 512 KiB 预映射；其余 8 MiB 仍然按需分配。
+        let pre = 128usize.min(vmm::USER_STACK_PAGES);
+        let pre_base = loaded
+            .stack_top
+            .saturating_sub(pre as u64 * crate::pmm::PAGE_SIZE as u64);
+        vmm::map_user_pages(&loaded.pd, pre_base, pre);
     }
     // TLS registrations and DTV entries describe the discarded image.  A
     // fresh interpreter restarts module numbering at zero, so retaining this
@@ -1854,6 +1846,20 @@ procs[slot].vmas.clear();
         thread.tls_dtv.clear();
         thread.rtld_epoch = 0;
         thread.fpu_valid = false; // new image; old FPU state is stale
+        // 新镜像不得继承旧镜像的“跨重放/跨等待”状态：否则新程序第一次
+        // futex/poll/nanosleep 会拿旧截止点立刻超时（timedwaitprobe 实测：
+        // 30ms 的实时钟等待 1.8ms 就返回 ETIMEDOUT）。
+        thread.sleep_until = 0;
+        thread.poll_deadline_ns = 0;
+        thread.nanosleep_deadline_ns = 0;
+        thread.futex_deadline_ns = 0;
+        thread.futex_addr = 0;
+        thread.futex_bitset = u32::MAX;
+        thread.ipc_wait_kind = 0;
+        thread.ipc_wait_id = 0;
+        thread.ipc_wait_deadline_ns = 0;
+        thread.svc_wait_since = 0;
+        thread.pending_completion = 0;
     }
     // CR0.TS 置位:新镜像首次 FPU 访问必须走 #NM → fresh 线程 init 态恢复。
     // 若不置位(TS=0),新镜像在下一次上下文切换前会直接看到旧镜像的活寄存器。
@@ -1882,7 +1888,7 @@ procs[slot].vmas.clear();
     // K3：按可执行路径解析并整体注入 bundle 身份与不可变权限策略；
     // 未匹配到注册表的传统程序回落到基线（非 bundle）策略，不继承父进程身份。
     let previous_instance = procs[slot].bundle_instance;
-    let new_instance = match crate::fpm::syscalls::resolve_by_exe(path) {
+    let new_instance = match crate::bundle::syscalls::resolve_by_exe(path) {
         Some((bid, instance, policy)) => {
             procs[slot].bundle_id = bid;
             procs[slot].bundle_instance = instance;
@@ -1893,7 +1899,7 @@ procs[slot].vmas.clear();
             procs[slot].bundle_id.clear();
             procs[slot].bundle_instance = 0;
             procs[slot].bundle_policy = alloc::sync::Arc::new(
-                crate::fpm::entry::PermissionPolicy {
+                crate::bundle::entry::PermissionPolicy {
                     capabilities: 0,
                     raw_rules: alloc::vec::Vec::new(),
                     default_deny: false,
@@ -1903,12 +1909,11 @@ procs[slot].vmas.clear();
         }
     };
     if previous_instance != new_instance {
-        if previous_instance != 0
-            && crate::fpm::syscalls::detach_instance(previous_instance)
-        {
-            deferred_reap = Some(previous_instance);
+        if previous_instance != 0 {
+            // refcount 归零且待卸载时，detach 会把实例登记到收尾队列。
+            crate::bundle::syscalls::detach_instance(previous_instance);
         }
-        crate::fpm::syscalls::attach_instance(new_instance);
+        crate::bundle::syscalls::attach_instance(new_instance);
     }
 
     procs[slot].sig_handlers = [process::SIG_DFL; process::NSIG];
@@ -2023,9 +2028,6 @@ procs[slot].vmas.clear();
         }
     }
     drop(procs);
-    if let Some(instance) = deferred_reap {
-        crate::fpm::reaper::run(instance);
-    }
     for fd in cloexec_fds {
         let _ = super::sys_fs::sys_close(fd);
     }

@@ -226,6 +226,71 @@ pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
     slot as i32
 }
 
+// ---------------------------------------------------------------------------
+// 用户态驱动 IRQ（向量 69；thread-wake 模式）
+// ---------------------------------------------------------------------------
+
+/// 内核只保留"机制"：把设备 IRQ 变成对驱动线程的唤醒。协议/寄存器语义
+/// 属于 netdrv。单一向量避免与 AHCI/xHCI MSI 竞争 IDT 槽位。
+static UIRQ_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static UIRQ_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static UIRQ_PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static UIRQ_WPID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static UIRQ_WTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 认领向量。旧持有者进程已退出时自动回收（驱动被 kill 后重启仍能拿回 IRQ）。
+pub fn user_irq_arm(pid: u32) -> bool {
+    if UIRQ_ARMED.load(core::sync::atomic::Ordering::Acquire) {
+        let owner = UIRQ_OWNER.load(core::sync::atomic::Ordering::Acquire);
+        let alive = crate::process::table_locked().iter().any(|p| p.pid == owner);
+        if owner != pid && !alive {
+            user_irq_disarm();
+        }
+    }
+    if UIRQ_ARMED
+        .compare_exchange(false, true, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire)
+        .is_err()
+    {
+        return UIRQ_OWNER.load(core::sync::atomic::Ordering::Acquire) == pid;
+    }
+    UIRQ_OWNER.store(pid, core::sync::atomic::Ordering::Release);
+    UIRQ_PENDING.store(0, core::sync::atomic::Ordering::Release);
+    true
+}
+
+pub fn user_irq_disarm() {
+    UIRQ_ARMED.store(false, core::sync::atomic::Ordering::Release);
+    UIRQ_OWNER.store(0, core::sync::atomic::Ordering::Release);
+    UIRQ_WPID.store(0, core::sync::atomic::Ordering::Release);
+    UIRQ_WTID.store(0, core::sync::atomic::Ordering::Release);
+}
+
+/// IRQ 上下文：只做原子记账 + irq-safe 唤醒，不取任何锁。
+pub fn user_irq_dispatch() {
+    UIRQ_PENDING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let pid = UIRQ_WPID.load(core::sync::atomic::Ordering::Acquire);
+    if pid != 0 {
+        let tid = UIRQ_WTID.load(core::sync::atomic::Ordering::Acquire);
+        if tid != 0 {
+            crate::sched::wake_thread_irq_safe(pid, tid);
+        }
+    }
+}
+
+pub fn user_irq_take() -> bool {
+    UIRQ_PENDING.swap(0, core::sync::atomic::Ordering::AcqRel) != 0
+}
+
+pub fn user_irq_set_waiter(pid: u32, tid: u32) {
+    UIRQ_WPID.store(pid, core::sync::atomic::Ordering::Release);
+    UIRQ_WTID.store(tid, core::sync::atomic::Ordering::Release);
+}
+
+pub fn user_irq_clear_waiter() {
+    UIRQ_WTID.store(0, core::sync::atomic::Ordering::Release);
+    UIRQ_WPID.store(0, core::sync::atomic::Ordering::Release);
+}
+
 pub fn driver_unregister(slot: usize) -> i32 {
 /// 用户态驱动注销（syscall 356）。仅允许注册者自身注销 ?/// 置空槽位但不压缩数组——压缩会使其余驱动持有 ??slot 号漂移 ?
     let pid = crate::sched::current_pid();

@@ -119,6 +119,13 @@ pub fn record(domain: Domain, code: u16, a: u64, b: u64, c: u64) {
     s.c.store(c, Ordering::Relaxed);
 }
 
+/// 文本日志的唯一入口（V5）：结构化事件走 `emit/record`，人读文本走这里。
+/// dmesg 是存储 sink；klog 是异步串口 sink；`err` 是带错误码的封装。
+#[inline]
+pub fn text(level: u8, msg: &str) {
+    crate::dmesg::sink(level, msg);
+}
+
 /// 把最近 `n` 条事件倒到串口（崩溃/panic 路径调用）。
 pub fn dump_tail(n: usize) {
     let total = HEAD.load(Ordering::Relaxed);

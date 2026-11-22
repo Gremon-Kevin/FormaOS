@@ -67,6 +67,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bundle-core"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "ed25519-dalek",
+ "sha2",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -255,10 +264,12 @@ name = "forma-os"
 version = "0.21.0"
 dependencies = [
  "abi",
+ "bundle-core",
  "chacha20",
  "concore",
  "ed25519-dalek",
  "fatfs",
+ "ioq",
  "redox_syscall",
  "redoxfs",
  "sha2",
@@ -300,6 +311,10 @@ checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "ioq"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

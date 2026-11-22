@@ -5,64 +5,7 @@
 #![allow(dead_code)]
 
 use crate::abi;
-
-#[inline(always)]
-unsafe fn syscall1(nr: u64, a: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr => ret,
-        in("rdi") a,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
-
-#[inline(always)]
-unsafe fn syscall2(nr: u64, a: u64, b: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr => ret,
-        in("rdi") a,
-        in("rsi") b,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
-
-#[inline(always)]
-unsafe fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr => ret,
-        in("rdi") a,
-        in("rsi") b,
-        in("rdx") c,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
-
-#[inline(always)]
-unsafe fn syscall4(nr: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    let ret: u64;
-    core::arch::asm!(
-        "syscall",
-        inlateout("rax") nr => ret,
-        in("rdi") a,
-        in("rsi") b,
-        in("rdx") c,
-        in("r10") d,
-        lateout("rcx") _, lateout("r11") _,
-        options(nostack)
-    );
-    ret as i64
-}
+use crate::impl_x86_64::{syscall1, syscall2, syscall3, syscall4};
 
 #[no_mangle]
 pub unsafe extern "C" fn fpm_bundle_prepare(path: *const u8) -> i64 {

@@ -1,0 +1,11 @@
+[package]
+name = "v10probe"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "v10probe"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }

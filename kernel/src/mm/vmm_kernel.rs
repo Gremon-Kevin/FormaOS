@@ -374,6 +374,9 @@ pub fn switch_pd(pd: &UserPageDir) {
     unsafe {
         // 关中断原语统一来自 crate::irqsave（2026-10-21 去重）。
         let flags = crate::irqsave::save_cli();
+        // PCID 回绕后必须在**本核**先作废旧 PCID 的翻译，再加载新 CR3；
+        // 否则新进程可能命中上一个进程同 PCID 的陈旧 TLB 项。
+        crate::tlb::sync_epoch();
         let cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
         let pcide = cr4 & (1 << 17) != 0;

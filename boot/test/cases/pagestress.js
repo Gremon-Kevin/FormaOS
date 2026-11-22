@@ -18,6 +18,10 @@ module.exports = {
     vgaHas(g, '[pagestress] mprotect round-trip OK');
     vgaHas(g, '[pagestress] fork COW isolation OK');
     vgaHas(g, '[pagestress] munmap OK');
+    vgaHas(g, '[pagestress] unlink-keeps-open-fd OK');
+    vgaHas(g, '[pagestress] file mmap demand + shared writeback OK');
+    vgaHas(g, '[pagestress] mount/umount runtime table OK');
+    vgaHas(g, '[pagestress] kmod manifest signature OK');
     vgaHas(g, '[pagestress] PASS');
     vgaHas(g, '@formaos');
     await vm.stop();

@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 # ioq_submit 走 libsystem-sys 声明层(2026-10-21 起不手抄 extern)。
 libsystem-sys = { path = "../libsystem/sys" }
+ioq = { path = "../../../shared/ioq" }

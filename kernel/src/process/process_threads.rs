@@ -30,15 +30,6 @@ pub fn spawn_thread(pid: u32) -> Result<u32, &'static str> {
 }
 
 
-/// Find a process by PID.
-pub fn find(pid: u32) -> Option<Process> {
-    with_table(|t| {
-        t.iter()
-            .find(|p| p.pid == pid && p.state != ProcState::Free)
-            .cloned()
-    })
-}
-
 /// Lightweight liveness check by PID (no clone; for hot paths such as
 /// procfs path resolution).
 pub fn alive(pid: u32) -> bool {

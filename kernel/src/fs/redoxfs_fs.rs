@@ -1541,4 +1541,27 @@ impl VfsFileSystem for RedoxFs {
     fn resolve_node_id(&self, path: &str) -> u64 {
         resolve_node_id(path)
     }
+
+    /// POSIX open-file 身份：登记节点使用中。unlink 时 redoxfs 的
+    /// `release_node` 会把它放进 release list 而不是立刻回收；最后一个
+    /// close 才真正删除。这样 unlink 后已打开的 fd 仍能按 node id 读写。
+    fn open_node(&self, node: u64) {
+        if node == 0 {
+            return;
+        }
+        let _ = with_fs(|fs| {
+            fs.tx(|tx| tx.on_open_node(TreePtr::<Node>::new(node as u32)))
+                .map_err(fs_error)
+        });
+    }
+
+    fn close_node(&self, node: u64) {
+        if node == 0 {
+            return;
+        }
+        let _ = with_fs(|fs| {
+            fs.tx(|tx| tx.on_close_node(TreePtr::<Node>::new(node as u32)))
+                .map_err(fs_error)
+        });
+    }
 }

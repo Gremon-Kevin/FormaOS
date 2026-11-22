@@ -43,7 +43,8 @@ pub(super) fn sys_getrlimit(resource: u32, out_ptr: u64) -> i32 {
         return EINVAL;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    let limit = process::table_locked()[slot].rlimits[resource as usize];
+    let limit = process::with_slot(slot, |p| p.rlimits[resource as usize])
+        .unwrap_or(Rlimit { cur: 0, max: 0 });
     write_limit(out_ptr, limit)
 }
 
@@ -60,7 +61,8 @@ pub(super) fn sys_prlimit64(pid: i32, resource: u32, new_ptr: u64, old_ptr: u64)
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
 
-    let old = process::table_locked()[slot].rlimits[resource as usize];
+    let old = process::with_slot(slot, |p| p.rlimits[resource as usize])
+        .unwrap_or(Rlimit { cur: 0, max: 0 });
     if old_ptr != 0 {
         let e = write_limit(old_ptr, old);
         if e != 0 {
@@ -87,13 +89,14 @@ pub(super) fn sys_prlimit64(pid: i32, resource: u32, new_ptr: u64, old_ptr: u64)
             return EPERM;
         }
     }
-    process::table_locked()[slot].rlimits[resource as usize] = new;
+    let _ = process::with_slot(slot, |p| p.rlimits[resource as usize] = new);
     0
 }
 
 /// Enforced by alloc_fd/alloc_cap and dup paths.
 pub fn nofile_limit(slot: usize) -> usize {
-    let limit = process::table_locked()[slot].rlimits[rl::RLIMIT_NOFILE as usize].cur;
+    let limit = process::with_slot(slot, |p| p.rlimits[rl::RLIMIT_NOFILE as usize].cur)
+        .unwrap_or(rl::RLIM_INFINITY);
     if limit == rl::RLIM_INFINITY {
         crate::syscall::FD_LIMIT
     } else {
@@ -102,5 +105,6 @@ pub fn nofile_limit(slot: usize) -> usize {
 }
 
 pub fn nproc_limit(slot: usize) -> u64 {
-    process::table_locked()[slot].rlimits[rl::RLIMIT_NPROC as usize].cur
+    process::with_slot(slot, |p| p.rlimits[rl::RLIMIT_NPROC as usize].cur)
+        .unwrap_or(rl::RLIM_INFINITY)
 }

@@ -72,6 +72,7 @@ fn map_vfs_errno(err: vfs::Errno) -> i32 {
         vfs::Errno::EAGAIN => EAGAIN,
         vfs::Errno::EXDEV => EXDEV,
         vfs::Errno::EMFILE => EMFILE,
+        vfs::Errno::ENODEV => ENODEV,
         _ => EIO,
     }
 }
@@ -276,6 +277,48 @@ pub(super) fn sys_fs_mkfs(disk: u32, kind: u64) -> i32 {
     }
 }
 
+/// mount(path, kind)：V7 运行期挂载点（kind: 0=Redox 1=Proc 2=Dev 3=Sys）。
+/// 只允许 root，且挂载点必须在 rootfs 既有顶层目录内。
+pub(super) fn sys_mount(path_ptr: u64, kind: u64) -> i32 {
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
+    let mut raw = [0u8; vfs::MAX_PATH];
+    let n = match copy_user_str(path_ptr, &mut raw) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = str_from_buf(&raw[..n]);
+    let backend = match kind {
+        0 => crate::fs_driver::FsBackend::Redox,
+        1 => crate::fs_driver::FsBackend::Proc,
+        2 => crate::fs_driver::FsBackend::Dev,
+        3 => crate::fs_driver::FsBackend::Sys,
+        _ => return EINVAL,
+    };
+    match crate::vfs::mount::mount(path, backend) {
+        Ok(()) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+/// umount(path)：删除动态挂载点；内置基线不可卸载。
+pub(super) fn sys_umount(path_ptr: u64) -> i32 {
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
+    let mut raw = [0u8; vfs::MAX_PATH];
+    let n = match copy_user_str(path_ptr, &mut raw) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = str_from_buf(&raw[..n]);
+    match crate::vfs::mount::umount(path) {
+        Ok(()) => 0,
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
 fn map_fs_error(e: crate::filesystem::FsError) -> i32 {
     use crate::filesystem::FsError;
     match e {
@@ -291,6 +334,7 @@ fn map_fs_error(e: crate::filesystem::FsError) -> i32 {
         FsError::ReadOnly => EROFS,
         FsError::OperationNotPermitted => EPERM,
         FsError::PermDenied => EACCES,
+        FsError::NoDevice => ENODEV,
     }
 }
 
@@ -319,10 +363,12 @@ pub(super) fn sys_umask(mask: u32) -> i32 {
         return EINVAL;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    let mut procs = process::table_locked();
-    let old = procs[slot].creds.umask;
-    procs[slot].creds.umask = mask as u16;
-    old as i32
+    process::with_slot(slot, |p| {
+        let old = p.creds.umask;
+        p.creds.umask = mask as u16;
+        old as i32
+    })
+    .unwrap_or(ESRCH)
 }
 
 pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, out_ptr: u64, flags: u32) -> i32 {
@@ -513,12 +559,14 @@ fn resolve_proc_exe(rest: &[u8]) -> Option<alloc::string::String> {
     } else {
         core::str::from_utf8(id).ok()?.parse().ok()?
     };
-    let procs = crate::process::table_locked();
-    let p = procs.iter().find(|p| p.pid == pid)?;
-    if p.exe.is_empty() {
-        return None;
-    }
-    Some(p.exe.clone())
+    let exe = crate::process::with_process(pid, |p| {
+        if p.exe.is_empty() {
+            None
+        } else {
+            Some(p.exe.clone())
+        }
+    })?;
+    exe
 }
 
 /// Resolve a kernel-generated procfs exe symlink target. Accepts both the
@@ -543,7 +591,7 @@ pub(super) fn sys_readlink(dirfd: i32, path_ptr: u64, buf_ptr: u64, buf_len: u32
 
     // Synthetic procfs exe links are kernel-generated; readlink returns the
     // target string directly and must never follow the link.
-    let mut raw = [0u8; 256];
+    let mut raw = [0u8; vfs::MAX_PATH];
     if copy_from_user(path_ptr, &mut raw).is_ok() {
         let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         if let Some(target) = proc_exe_target(&raw[..nul]) {
@@ -638,12 +686,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             // 若下方确实无数据而阻塞，再置位，供键 ?IRQ 精确唤醒??
                 let cur_pid = crate::sched::current_pid();
                 let cur_tid = crate::sched::current_tid();
-                let mut procs = process::table_locked();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
-                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                        t.stdin_waiting = false;
-                    }
-                }
+                let _ = crate::process::with_thread(cur_pid, cur_tid, |t| {
+                    t.stdin_waiting = false;
+                });
             }
             // First drain any pending VT100 escape sequence bytes.
             if let Some(b) = pop_escape_byte(slot) {
@@ -666,12 +711,9 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 let cur_pid = crate::sched::current_pid();
                 // 无数据可读：标记正在 ?stdin 后阻塞，键 ??IRQ 精确唤醒??
                 let cur_tid = crate::sched::current_tid();
-                let mut procs = process::table_locked();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == cur_pid) {
-                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
-                        t.stdin_waiting = true;
-                    }
-                }
+                let _ = crate::process::with_thread(cur_pid, cur_tid, |t| {
+                    t.stdin_waiting = true;
+                });
             }
             // 有界阻塞(100ms)：串口 stdin 与**所有**以 Stdin 为 fd0 的进程
             // 共享同一个 uart 环。poll 报 POLLIN 之后、read 真正取字节之前，
@@ -680,7 +722,13 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             // shell 侧 pty 读每 100ms 空转、提示符永不出现）。
             // 带超时阻塞 = 最坏 100ms 后自己重跑一次 read，字节真到了立刻返回。
             let dl = crate::time::now_ns().saturating_add(100_000_000);
-            return super::sys_time::sleep_until_deadline_restart(dl, true);
+            let r = super::sys_time::sleep_until_deadline_restart(dl, true);
+            // 信号打断：把"重放整条 syscall"的回退撤掉，EINTR 交回用户态，
+            // 否则 read 会被核内无限重启、trap 动作永远等不到（V13）。
+            if let Some(e) = crate::syscall::interrupted_restart(r) {
+                return e;
+            }
+            return r;
         }
         CapObject::Stdout | CapObject::Stderr => EBADF,
         CapObject::File(vfd) => {
@@ -790,46 +838,78 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 }
                 let pid = crate::sched::current_pid();
                 let tid = crate::sched::current_tid();
-                // 兜底定时器（0005 §12.35）：阻塞读没有超时会放大"标记 Blocked
-                // → 检查空 → 让出"这个窗口里的丢唤醒。实测现场：tty 已把
-                // 20 字节 flush 进 pty master（`[tty] in flushed=20`），login
-                // 却永远没读到一行（`[login] line` 不出现），整机两核 idle。
-                // 与 sys_udrv_hid_read 同策略：进程表锁内登记 100ms 兜底，
-                // 丢了唤醒就靠它重启 syscall 重查（数据在则立刻读走）。
-                let dl_ns = crate::time::deadline_ns_from_ticks(
-                    crate::time::ticks().saturating_add(10),
-                );
-                {
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                            t.ipc_wait_kind = 2;
-                            t.ipc_wait_id = idx as u32;
-                            t.state = crate::process::ThreadState::Blocked;
-                            t.sleep_until = dl_ns;
-                            // 先 cancel 再 add：重放时不会累积多条活定时器。
-                            crate::timer::cancel_for(pid, tid);
-                            crate::timer::add(dl_ns, pid, tid);
+                let pd_phys = {
+                    let Some(pd) = crate::process::with_process(pid, |p| {
+                        let pages = ((buf_ptr & 0xFFF) as usize + n + 4095) / 4096;
+                        for i in 0..pages {
+                            let va = (buf_ptr & !0xFFF) + (i as u64) * 4096;
+                            if !crate::vmm::ensure_user_writable(&p.page_dir, &p.vmas, va) {
+                                return None;
+                            }
                         }
-                    }
-                }
-                crate::sched::arm_timer_deadline_ns(dl_ns);
-                if crate::ipc_port::port_stream_available(idx as u32) > 0 {
-                    // 自醒守卫：摘除双检窗口内 wake 可能挂上的队列项
-                    //（线程在就绪队列里继续执行 = 两核同跑一栈）。
-                    crate::timer::cancel_for(pid, tid);
+                        Some(p.page_dir.phys)
+                    }) else {
+                        return ESRCH;
+                    };
+                    let Some(pd) = pd else {
+                        return EFAULT;
+                    };
+                    pd
+                };
+                let Some(token) = crate::completion::alloc_read(
+                    crate::completion::KIND_PORT_READ,
+                    pid,
+                    tid,
+                    pd_phys,
+                    buf_ptr,
+                    n as u32,
+                    idx as u32,
+                ) else {
+                    return ENOMEM;
+                };
+                let _ = crate::process::with_thread(pid, tid, |t| {
+                    t.ipc_wait_kind = 2;
+                    t.ipc_wait_id = idx as u32;
+                    t.state = crate::process::ThreadState::Blocked;
+                    t.pending_completion = token;
+                    t.sleep_until = 0;
+                });
+                if crate::ipc_port::port_stream_available(idx as u32) > 0
+                    && crate::ipc_port::try_complete_read_token(token)
+                {
                     crate::sched::rq_remove_all(pid, tid);
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+                    let _ = crate::process::with_thread(pid, tid, |t| {
+                        if t.pending_completion == token {
+                            t.pending_completion = 0;
+                        }
+                        t.ipc_wait_kind = 0;
+                        t.ipc_wait_id = 0;
+                        t.state = crate::process::ThreadState::Running;
+                    });
+                    let r = crate::completion::try_take(token).unwrap_or(0);
+                    crate::completion::free(token);
+                    return r as i32;
+                }
+                loop {
+                    crate::sched::yield_current();
+                    if let Some(r) = crate::completion::try_take(token) {
+                        let fr = crate::percpu::current_trapframe();
+                        if fr != 0 {
+                            unsafe {
+                                (*(fr as *mut crate::idt::TrapFrame)).rax = r as u64;
+                            }
+                        }
+                        let _ = crate::process::with_thread(pid, tid, |t| {
+                            if t.pending_completion == token {
+                                t.pending_completion = 0;
+                            }
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Running;
-                        }
+                        });
+                        crate::completion::free(token);
+                        return r as i32;
                     }
-                    continue;
                 }
-                block_and_restart_syscall();
             }
         }
 
@@ -858,32 +938,23 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 return n as i32;
             }
             let pid = crate::sched::current_pid();
+            let tid = crate::sched::current_tid();
             {
-                let mut procs = crate::process::table_locked();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                        t.ipc_wait_kind = 2;
-                        t.ipc_wait_id = rx;
-                        t.state = crate::process::ThreadState::Blocked;
-                    }
-                }
+                let _ = crate::process::with_thread(pid, tid, |t| {
+                    t.ipc_wait_kind = 2;
+                    t.ipc_wait_id = rx;
+                    t.state = crate::process::ThreadState::Blocked;
+                });
             }
             // 双检:记录已在「置 Blocked 前」入队、唤醒已跑过——直接交付
             if let Some(data) = crate::socket::tcp_recv_record(idx) {
                 // 自醒守卫:摘除双检窗口内 wake 可能挂上的队列项
-                crate::sched::rq_remove_all(pid, crate::sched::current_tid());
-                let mut procs = crate::process::table_locked();
-                if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                    if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                        t.ipc_wait_kind = 0;
-                        t.ipc_wait_id = 0;
-                        t.state = crate::process::ThreadState::Running;
-                    }
-                }
-                // **必须先放锁再拷用户内存**：`copy_to_user` 逐页走
-                // `with_user_space` → `table_locked()`，本核已持有 PROCS 时
-                // 就是同核重入 → 自旋到死（0005 §12.83 的现场）。
-                drop(procs);
+                crate::sched::rq_remove_all(pid, tid);
+                let _ = crate::process::with_thread(pid, tid, |t| {
+                    t.ipc_wait_kind = 0;
+                    t.ipc_wait_id = 0;
+                    t.state = crate::process::ThreadState::Running;
+                });
                 let n = (data.len() as u32).min(len) as usize;
                 if n > 0 && copy_to_user(buf_ptr, &data[..n]).is_err() {
                     return EFAULT;
@@ -967,35 +1038,33 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
+                let tid = crate::sched::current_tid();
                 // 空且 ?EOF：注 ?port waiter（kind=2）后阻塞；写 ?                // port_stream_write ??wake_port_waiters 精确唤醒本线程 ?
                 let port_id = crate::pty::pty_master_rx_port(idx as usize);
                 {
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                            t.ipc_wait_kind = 2;
-                            t.ipc_wait_id = port_id;
-                            t.state = crate::process::ThreadState::Blocked;
-                        }
-                    }
+                    let _ = crate::process::with_thread(pid, tid, |t| {
+                        t.ipc_wait_kind = 2;
+                        t.ipc_wait_id = port_id;
+                        t.state = crate::process::ThreadState::Blocked;
+                    });
                 }
                 if crate::pty::pty_master_available(idx as usize) > 0 {
                 // 双检：注册与阻塞之间数据可能已到达（写端已跑 ?wake??
                 // 自醒守卫：同 PortRecv 读路径（rq_remove_all + Running）。
-                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                            t.ipc_wait_kind = 0;
-                            t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Running;
-                        }
-                    }
+                    crate::sched::rq_remove_all(pid, tid);
+                    let _ = crate::process::with_thread(pid, tid, |t| {
+                        t.ipc_wait_kind = 0;
+                        t.ipc_wait_id = 0;
+                        t.state = crate::process::ThreadState::Running;
+                    });
                     continue;
                 }
                 // 兜底定时器(100ms):理由同 PtySlave 分支(丢唤醒自愈)。
                 let dl = crate::time::now_ns().saturating_add(100_000_000);
-                let _ = super::sys_time::sleep_until_deadline_restart(dl, true);
+                let r = super::sys_time::sleep_until_deadline_restart(dl, true);
+                if let Some(e) = crate::syscall::interrupted_restart(r) {
+                    return e;
+                }
                 continue;
             }
         }
@@ -1061,28 +1130,23 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                     Err(_) => return EIO,
                 }
                 let pid = crate::sched::current_pid();
+                let tid = crate::sched::current_tid();
                 let port_id = crate::pty::pty_slave_rx_port(idx as usize);
                 {
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                            t.ipc_wait_kind = 2;
-                            t.ipc_wait_id = port_id;
-                            t.state = crate::process::ThreadState::Blocked;
-                        }
-                    }
+                    let _ = crate::process::with_thread(pid, tid, |t| {
+                        t.ipc_wait_kind = 2;
+                        t.ipc_wait_id = port_id;
+                        t.state = crate::process::ThreadState::Blocked;
+                    });
                 }
                 if crate::pty::pty_slave_available(idx as usize) > 0 {
                     // 自醒守卫：同 PortRecv 读路径（rq_remove_all + Running）。
-                    crate::sched::rq_remove_all(pid, crate::sched::current_tid());
-                    let mut procs = crate::process::table_locked();
-                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == crate::sched::current_tid()) {
-                            t.ipc_wait_kind = 0;
-                            t.ipc_wait_id = 0;
-                            t.state = crate::process::ThreadState::Running;
-                        }
-                    }
+                    crate::sched::rq_remove_all(pid, tid);
+                    let _ = crate::process::with_thread(pid, tid, |t| {
+                        t.ipc_wait_kind = 0;
+                        t.ipc_wait_id = 0;
+                        t.state = crate::process::ThreadState::Running;
+                    });
                     continue;
                 }
                 // 兜底定时器(100ms):pty 读是控制台链上最后一个"无超时阻塞点",
@@ -1090,7 +1154,10 @@ pub(super) fn sys_read(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 // 但永不执行、提示符不回;单核也复现)。带超时阻塞 = 丢唤醒最多
                 // 100ms 后自己重放一次 read,数据到了立刻返回。
                 let dl = crate::time::now_ns().saturating_add(100_000_000);
-                let _ = super::sys_time::sleep_until_deadline_restart(dl, true);
+                let r = super::sys_time::sleep_until_deadline_restart(dl, true);
+                if let Some(e) = crate::syscall::interrupted_restart(r) {
+                    return e;
+                }
                 continue;
             }
         }
@@ -1110,18 +1177,8 @@ pub(super) fn sys_console_write(buf_ptr: u64, len: u32) -> i32 {
     if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
         return EFAULT;
     }
-    {
-        static NC: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        if NC.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-            crate::diag::emit(
-                crate::diag::Domain::Vfs,
-                20,
-                crate::sched::current_pid() as u64,
-                n as u64,
-                crate::vga::takeover_active() as u64,
-            );
-        }
-    }
+    // 每次 console 镜像写都打事件会把串口刷满（登录/回显期间实测
+    // 20KB/5s）；慢速串口反过来拖慢整机。这里不再逐写上报。
     crate::vga::console_write(&kbuf[..n]);
     n as i32
 }
@@ -1464,27 +1521,16 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
                 return EFAULT;
             }
-            {
-                static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
-                    crate::diag::emit(
-                        crate::diag::Domain::Vfs,
-                        18,
-                        crate::sched::current_pid() as u64,
-                        idx as u64,
-                        n as u64,
-                    );
-                }
-            }
             let rc = crate::pty::pty_write_slave(idx as usize, &kbuf[..n]);
-            {
-                static NB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-                if NB.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+            // 成功写是每个字符都会走的热路径，逐次上报会把串口刷满；
+            // 只在上报真正失败（非 WouldBlock）时留一条事件。
+            if let Err(e) = &rc {
+                if !matches!(e, crate::pty::PtyError::WouldBlock) {
                     crate::diag::emit(
                         crate::diag::Domain::Vfs,
                         19,
                         crate::sched::current_pid() as u64,
-                        match &rc { Ok(n) => *n as u64, Err(_) => u64::MAX },
+                        idx as u64,
                         n as u64,
                     );
                 }
@@ -1505,7 +1551,7 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
 }
 
 pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -1517,16 +1563,20 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     // 构造与授权判断都在锁外、中断开启的上下文进行。
     let (cwd_buf, cwd_len, bid_buf, bid_len, policy) = {
         let Some(slot) = current_proc_slot() else { return ESRCH; };
-        let table = process::table_locked();
-        let cwd = table[slot].cwd.as_str().as_bytes();
-        let mut cbuf = [0u8; 512];
-        let cl = cwd.len().min(cbuf.len());
-        cbuf[..cl].copy_from_slice(&cwd[..cl]);
-        let bid = table[slot].bundle_id.as_bytes();
-        let mut bbuf = [0u8; 128];
-        let bl = bid.len().min(bbuf.len());
-        bbuf[..bl].copy_from_slice(&bid[..bl]);
-        (cbuf, cl, bbuf, bl, table[slot].bundle_policy.clone())
+        let Some(data) = process::with_slot(slot, |p| {
+            let cwd = p.cwd.as_str().as_bytes();
+            let mut cbuf = [0u8; 512];
+            let cl = cwd.len().min(cbuf.len());
+            cbuf[..cl].copy_from_slice(&cwd[..cl]);
+            let bid = p.bundle_id.as_bytes();
+            let mut bbuf = [0u8; 128];
+            let bl = bid.len().min(bbuf.len());
+            bbuf[..bl].copy_from_slice(&bid[..bl]);
+            (cbuf, cl, bbuf, bl, p.bundle_policy.clone())
+        }) else {
+            return ESRCH;
+        };
+        data
     };
     {
         let cwd = core::str::from_utf8(&cwd_buf[..cwd_len]).unwrap_or("/");
@@ -1545,7 +1595,7 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     }
 
     // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新文件/目录。
-    if flags & 0x0040 != 0 && crate::fpm::syscalls::current_instance_pending() {
+    if flags & 0x0040 != 0 && crate::bundle::syscalls::current_instance_pending() {
         return EPERM;
     }
 
@@ -1696,7 +1746,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
             }
         }
     }
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -1710,7 +1760,7 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
         return EPERM;
     }
     // PendingUninstall 阻塞规则：待卸载 bundle 不允许创建新文件/目录。
-    if flags & 0x40 != 0 && crate::fpm::syscalls::current_instance_pending() {
+    if flags & 0x40 != 0 && crate::bundle::syscalls::current_instance_pending() {
         return EPERM;
     }
     let mut vfs_flags = 0u8;
@@ -2116,7 +2166,7 @@ pub(super) fn sys_creat(path_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2134,7 +2184,7 @@ pub(super) fn sys_unlink(path_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_chdir(path_ptr: u64) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2260,8 +2310,8 @@ fn fifo_unlink_mark(path: &str) -> Option<u64> {
 }
 
 pub(super) fn sys_rename(old_ptr: u64, new_ptr: u64) -> i32 {
-    let mut ob = [0u8; 256];
-    let mut nb = [0u8; 256];
+    let mut ob = [0u8; vfs::MAX_PATH];
+    let mut nb = [0u8; vfs::MAX_PATH];
     if copy_user_str(old_ptr, &mut ob).is_err() {
         return EFAULT;
     }
@@ -2278,12 +2328,12 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
     if mode & !0o7777 != 0 {
         return EINVAL;
     }
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
-    if crate::fpm::syscalls::current_instance_pending() {
+    if crate::bundle::syscalls::current_instance_pending() {
         return EPERM;
     }
     match vfs::mkdir(path) {
@@ -2299,7 +2349,7 @@ pub(super) fn sys_mkdir(path_ptr: u64, mode: u32) -> i32 {
 }
 
 pub(super) fn sys_rmdir(path_ptr: u64) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2397,7 +2447,7 @@ fn copy_stat(out_ptr: u64, stat: vfs::Stat) -> i32 {
 }
 
 pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2410,7 +2460,7 @@ pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
 }
 
 pub(super) fn sys_stat_meta(path_ptr: u64, out_ptr: u64) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2602,7 +2652,7 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
     if mode > 0o7777 {
         return EINVAL;
     }
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }
@@ -2614,7 +2664,7 @@ pub(super) fn sys_chmod(path_ptr: u64, mode: u32) -> i32 {
 }
 
 pub(super) fn sys_chown(path_ptr: u64, uid: u32, gid: u32) -> i32 {
-    let mut pbuf = [0u8; 256];
+    let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
         return EFAULT;
     }

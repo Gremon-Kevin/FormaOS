@@ -47,9 +47,18 @@ pub struct Credentials {
     /// supplementary entry: euid==0 already grants everything).
     pub groups: [u16; NGROUPS_MAX],
     pub umask: u16,
+    /// 显式维护能力（V9 能力优先）：DAC 覆盖等判定先看这里，而不是
+    /// 直接看 euid==0。root 默认持有全部能力；降权时同步清零。
+    pub caps: u32,
     /// Explicit maintenance capability required to modify `/System`.
     pub system_write: bool,
 }
+
+/// 能力位（V9）。当前只覆盖 DAC 覆盖/只读搜索；保留高位给后续扩展。
+pub const CAP_DAC_OVERRIDE: u32 = 1 << 0;
+pub const CAP_DAC_READ_SEARCH: u32 = 1 << 1;
+pub const CAP_SYS_ADMIN: u32 = 1 << 2;
+pub const CAP_ALL: u32 = CAP_DAC_OVERRIDE | CAP_DAC_READ_SEARCH | CAP_SYS_ADMIN;
 
 impl Credentials {
     pub const fn root() -> Self {
@@ -62,6 +71,7 @@ impl Credentials {
             sgid: ROOT_GID,
             groups: [0; NGROUPS_MAX],
             umask: 0o022,
+            caps: CAP_ALL,
             system_write: false,
         }
     }
@@ -75,8 +85,17 @@ impl Credentials {
             sgid: USER_GID,
             groups: [0; NGROUPS_MAX],
             umask: 0o022,
+            caps: 0,
             system_write: false,
         }
+    }
+    /// 能力判定（V9）：先于 uid 的 DAC 覆盖依据。
+    pub const fn has_cap(self, cap: u32) -> bool {
+        self.caps & cap == cap
+    }
+    /// 降权/提权后同步能力集：root 持有全部，非 root 清零。
+    pub fn sync_caps(&mut self) {
+        self.caps = if self.euid == ROOT_UID { CAP_ALL } else { 0 };
     }
     /// Privilege question is always answered by the effective UID.
     pub const fn is_root(self) -> bool {
@@ -115,6 +134,7 @@ impl Credentials {
         self.egid = gid;
         self.sgid = gid;
         self.groups = [0; NGROUPS_MAX];
+        self.sync_caps();
     }
 
     // ------------------------------------------------------------------
@@ -131,9 +151,11 @@ impl Credentials {
             self.ruid = uid;
             self.euid = uid;
             self.suid = uid;
+            self.sync_caps();
             true
         } else if uid == self.ruid || uid == self.suid {
             self.euid = uid;
+            self.sync_caps();
             true
         } else {
             false
@@ -161,9 +183,11 @@ impl Credentials {
     pub fn seteuid(&mut self, uid: u32) -> bool {
         if self.is_root() {
             self.euid = uid;
+            self.sync_caps();
             true
         } else if uid == self.ruid || uid == self.suid {
             self.euid = uid;
+            self.sync_caps();
             true
         } else {
             false
@@ -207,6 +231,7 @@ impl Credentials {
                 self.suid = new_e;
             }
         }
+        self.sync_caps();
         true
     }
 
@@ -260,6 +285,7 @@ impl Credentials {
         if let Some(v) = suid {
             self.suid = v;
         }
+        self.sync_caps();
         true
     }
 
@@ -302,12 +328,15 @@ pub enum Access {
 /// Discretionary check: owner by euid, group by egid or supplementary
 /// membership, then the other bits.  Root bypasses file DAC entirely.
 pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Access) -> bool {
-    if creds.is_root() {
-        // POSIX: root may execute a file only when at least one execute bit is
-        // set.  Read/write remain unrestricted for root.
+    // V9：能力判定优先于 euid==0。root 默认持 CAP_ALL，行为与旧实现一致；
+    // 显式降权（caps=0）后即使 euid 被改回 0 也不获得 DAC 覆盖。
+    if creds.has_cap(CAP_DAC_OVERRIDE) {
         if matches!(access, Access::Execute) {
             return mode & (S_IXUSR | S_IXGRP | S_IXOTH) != 0;
         }
+        return true;
+    }
+    if creds.has_cap(CAP_DAC_READ_SEARCH) && matches!(access, Access::Read) {
         return true;
     }
     let (owner_bit, group_bit, other_bit) = match access {
@@ -326,12 +355,13 @@ pub fn allows(creds: Credentials, owner: u32, group: u16, mode: u16, access: Acc
 }
 
 pub fn current() -> Credentials {
+    // V8：快路径走 per-CPU 凭据缓存；仅缓存未命中（pid 0 / 切换窗口）时取
+    // 单进程槽。DAC 检查是 open/read/write 的最热路径。
+    if let Some(creds) = crate::percpu::current_creds() {
+        return creds;
+    }
     let pid = crate::sched::current_pid();
-    crate::process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.creds)
-        .unwrap_or(Credentials::root())
+    crate::process::with_process(pid, |p| p.creds).unwrap_or_else(Credentials::root)
 }
 
 // ---------------------------------------------------------------------------
@@ -342,11 +372,11 @@ pub fn current() -> Credentials {
 /// treated as fully restricted (fail closed) for security decisions.
 pub fn current_sandbox() -> SandboxPolicy {
     let pid = crate::sched::current_pid();
-    crate::process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.sandbox)
-        .unwrap_or(SandboxPolicy { flags: sb::SB_ALL, max_fds: 1, applied: true })
+    crate::process::with_process(pid, |p| p.sandbox).unwrap_or(SandboxPolicy {
+        flags: sb::SB_ALL,
+        max_fds: 1,
+        applied: true,
+    })
 }
 
 pub fn sandbox_flags() -> u32 {
@@ -359,23 +389,18 @@ pub fn sandbox_denied(flag: u32) -> bool {
 
 pub fn privilege_locked() -> bool {
     let pid = crate::sched::current_pid();
-    crate::process::table_locked()
-        .iter()
-        .find(|p| p.pid == pid)
-        .map(|p| p.privilege_locked)
-        .unwrap_or(true)
+    crate::process::with_process(pid, |p| p.privilege_locked).unwrap_or(true)
 }
 
 /// Apply a token policy to the calling process.  Only tightening is possible.
 pub fn apply_sandbox(policy: SandboxPolicy) -> bool {
     let pid = crate::sched::current_pid();
-    let mut procs = crate::process::table_locked();
-    let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) else {
-        return false;
-    };
-    proc.sandbox.tighten(&policy);
-    if policy.has(sb::SB_PRIVILEGE_LOCKED) {
-        proc.privilege_locked = true;
-    }
-    true
+    crate::process::with_process(pid, |proc| {
+        proc.sandbox.tighten(&policy);
+        if policy.has(sb::SB_PRIVILEGE_LOCKED) {
+            proc.privilege_locked = true;
+        }
+        true
+    })
+    .unwrap_or(false)
 }

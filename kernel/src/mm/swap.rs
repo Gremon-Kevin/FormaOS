@@ -108,6 +108,7 @@ pub fn swap_out_pass(procs: &mut [Process]) -> usize {
 /// 释放换出槽：回收压缩块占用的物理帧。
     pool_ready();
     let mut freed = 0usize;
+    let mut retired = false;
     'outer: for proc in procs.iter() {
         if proc.state != ProcState::Running && proc.state != ProcState::Sleeping {
             continue;
@@ -189,7 +190,8 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
                                 }
                                 if crate::pmm::dec_refcount(frame) == 0 {
                                 // 解压恢复页内容。
-                                    pmm::free_frame(frame);
+                                    crate::tlb::retire_frame(frame);
+                                    retired = true;
                                 }
                                 unsafe { POOL_FRAMES += 1; }
                                 freed += 1;
@@ -208,6 +210,10 @@ let clen = { let comp = unsafe { core::slice::from_raw_parts_mut(COMP_BUF.as_mut
                 page += PAGE_SIZE as u64;
             }
         }
+    }
+    if retired {
+        // PTE 已全部改成 SWAPPED：发布失效事件；帧已在 50 ms 宽限队列里。
+        crate::tlb::bump_lazy();
     }
     freed
 }
@@ -333,6 +339,9 @@ pub fn swap_in(pd: &UserPageDir, virt: u64, pte: u64, writable: bool, exec: bool
                 *p = flags | frame;
                 core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
             }
+            // 其它核可能缓存了该页的 SWAPPED/not-present 项：发布 epoch，
+            // 让它们在下次 trap 出口整表冲刷，避免重复换入/误判缺页。
+            crate::tlb::bump();
             true
         }
         None => {

@@ -161,9 +161,18 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i32 {
             let s = v.base.max(addr);
             let e = v.end.min(end);
             if s < e {
+                let file = if v.file.node != 0 {
+                    vmm::FileBacking {
+                        backend: v.file.backend,
+                        node: v.file.node,
+                        off: v.file.off + (s - v.base),
+                    }
+                } else {
+                    v.file
+                };
                 vmm::vma_insert(
                     &mut proc.vmas,
-                    vmm::Vma { base: s, end: e, prot: vma_prot | (v.prot & vmm::VMA_PINNED), kind: v.kind, shared: v.shared, shm: v.shm },
+                    vmm::Vma { base: s, end: e, prot: vma_prot | (v.prot & vmm::VMA_PINNED), kind: v.kind, shared: v.shared, shm: v.shm, file },
                 );
             }
         }
@@ -222,6 +231,7 @@ pub(super) fn sys_devmgr_shm_attach(shm: u64) -> i64 {
                 kind: vmm::VmaKind::Mmap,
                 shared: true,
                 shm,
+                file: vmm::NO_FILE,
             },
         );
         return base as i64;
@@ -266,7 +276,7 @@ pub(super) fn sys_devmgr_shm_create(name_ptr: u64, pages: u64) -> i64 {
             return ENOSPC as i64;
         }
     }
-    vmm::anon_shm_name_register(shm, &name[..n]);
+    crate::ipc_namespace::shm_register(&name[..n], shm);
     shm as i64
 }
 
@@ -277,7 +287,7 @@ pub(super) fn sys_devmgr_shm_lookup(name_ptr: u64) -> i64 {
         Ok(n) => n,
         Err(_) => return EFAULT as i64,
     };
-    match vmm::anon_shm_lookup(&name[..n]) {
+    match crate::ipc_namespace::shm_lookup(&name[..n]) {
         Some(shm) => shm as i64,
         None => ENOENT as i64,
     }
@@ -565,6 +575,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
                         kind: vmm::VmaKind::Mmap,
                         shared: map_shared,
                         shm: shm_id,
+                        file: vmm::NO_FILE,
                     },
                 );
                 map_log_record(b'a', base, pages as u64, vma_prot);
@@ -592,141 +603,25 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
         return EINVAL as i64;
     }
 
-    if map_shared {
-        // MAP_SHARED：逐页复用/建立全局共享帧。失败需回滚已建映射。
-        let mut installed = 0usize;
-        let mut ok = true;
-        for i in 0..map_pages {
-            let file_off = offset + i as u64 * pmm::PAGE_SIZE as u64;
-            let page_key = file_off / pmm::PAGE_SIZE as u64;
-            let virt = base + i as u64 * pmm::PAGE_SIZE as u64;
-            let frame = match vmm::shared_file_frame_lookup(node, page_key) {
-                Some(f) => f,
-                None => {
-                    let f = match pmm::alloc_kind(pmm::FrameKind::Any) {
-                        Some(f) => f,
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    };
-                    let want = ((map_bytes - i as u64 * pmm::PAGE_SIZE as u64).min(
-                        pmm::PAGE_SIZE as u64,
-                    )) as usize;
-                    let mut page_buf = [0u8; pmm::PAGE_SIZE as usize];
-                    page_buf[..want].fill(0);
-                    match backend.read_at_node_id(node, file_off, &mut page_buf[..want]) {
-                        Ok(_) => {}
-                        Err(_) => {
-                            pmm::free_frame(f);
-                            ok = false;
-                            break;
-                        }
-                    }
-                    let dst = vmm::phys_win(f) as *mut u8;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(page_buf.as_ptr(), dst, want);
-                    }
-                    if !vmm::shared_file_frame_insert(node, page_key, f, backend) {
-                        // 缓存满：释放帧，映射失败（不做淘汰，见 vmm.rs）。
-                        pmm::free_frame(f);
-                        ok = false;
-                        break;
-                    }
-                    f
-                }
-            };
-            // 短持锁：仅映射页时取 page_dir，避免持锁做盘 IO。
-            let mapped = {
-                let procs = process::table_locked();
-                match procs.iter().find(|p| p.pid == pid && p.is_alive()) {
-                    Some(proc) => vmm::with_user_page_tables(|| {
-                        vmm::map_user_frame(&proc.page_dir, virt, frame, false)
-                    }),
-                    None => false,
-                }
-            };
-            if !mapped {
-                ok = false;
-                break;
-            }
-            installed += 1;
-        }
-        if !ok {
-            if installed > 0 {
-                let mut procs = process::table_locked();
-                if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-                    vmm::with_user_page_tables(|| {
-                        vmm::unmap_user_pages(&proc.page_dir, base, installed)
-                    });
-                    vmm::vma_remove_range(&mut proc.vmas, base, map_end);
-                }
-            }
-            return ENOMEM as i64;
-        }
-    } else {
-        // MAP_PRIVATE：每进程私有帧逐页预读（写私有、不回写文件）。
-        let mut installed = 0usize;
-        let mut ok = true;
-        let mut fail_errno = ENOMEM;
-        for i in 0..map_pages {
-            let file_off = offset + i as u64 * pmm::PAGE_SIZE as u64;
-            let virt = base + i as u64 * pmm::PAGE_SIZE as u64;
-            let want = ((map_bytes - i as u64 * pmm::PAGE_SIZE as u64).min(
-                pmm::PAGE_SIZE as u64,
-            )) as usize;
-            let frame = match pmm::alloc_kind(pmm::FrameKind::Any) {
-                Some(f) => f,
-                None => {
-                    ok = false;
-                    break;
-                }
-            };
-            let mut page_buf = [0u8; pmm::PAGE_SIZE as usize];
-            page_buf[..want].fill(0);
-            match backend.read_at_node_id(node, file_off, &mut page_buf[..want]) {
-                Ok(_) => {}
-                Err(_) => {
-                    pmm::free_frame(frame);
-                    fail_errno = EIO;
-                    ok = false;
-                    break;
-                }
-            }
-            let dst = vmm::phys_win(frame) as *mut u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(page_buf.as_ptr(), dst, want);
-            }
-            // 短持锁：仅映射页时取 page_dir。
-            let mapped = {
-                let procs = process::table_locked();
-                match procs.iter().find(|p| p.pid == pid && p.is_alive()) {
-                    Some(proc) => vmm::with_user_page_tables(|| {
-                        vmm::map_user_frame(&proc.page_dir, virt, frame, false)
-                    }),
-                    None => false,
-                }
-            };
-            if !mapped {
-                pmm::free_frame(frame);
-                ok = false;
-                break;
-            }
-            installed += 1;
-        }
-        if !ok {
-            if installed > 0 {
-                let mut procs = process::table_locked();
-                if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
-                    vmm::with_user_page_tables(|| {
-                        vmm::unmap_user_pages(&proc.page_dir, base, installed)
-                    });
-                    vmm::vma_remove_range(&mut proc.vmas, base, map_end);
-                }
-            }
-            return fail_errno as i64;
-        }
+    // 文件映射（V7）：只登记 VMA + 页表目录层，物理帧与文件内容在缺页时
+    // 回填（demand mmap）。页缓存由后端 read_at_node_id 统一提供；MAP_SHARED
+    // 的写入经共享帧缓存，在最后解除映射时回写。
+    let reserved = {
+        let procs = process::table_locked();
+        procs
+            .iter()
+            .find(|p| p.pid == pid && p.is_alive())
+            .map(|proc| {
+                vmm::with_user_page_tables(|| {
+                    vmm::map_user_range_reserve(&proc.page_dir, base, map_pages)
+                })
+            })
+            .unwrap_or(false)
+    };
+    if !reserved {
+        return ENOMEM as i64;
     }
+
     // 登记 VMA（锁内短持）。
     let mut procs = process::table_locked();
     if let Some(proc) = procs.iter_mut().find(|p| p.pid == pid) {
@@ -739,6 +634,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
                 kind: vmm::VmaKind::Mmap,
                 shared: map_shared,
                 shm: 0,
+                file: vmm::FileBacking { backend, node, off: offset },
             },
         );
         map_log_record(b'f', base, map_pages as u64, vma_prot);
@@ -1120,11 +1016,17 @@ pub(super) fn sys_getenv(key_ptr: u64, out_ptr: u64, out_len: u32) -> i32 {
         return EFAULT;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
-    let mut tmp = [0u8; process::ENV_BYTES];
+    // 环境块最多 128 KiB，绝不能放内核栈（旧实现是 [0u8; ENV_BYTES]）。
+    let cap = (out_len as usize).min(process::ENV_BYTES);
+    let mut tmp: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if tmp.try_reserve(cap).is_err() {
+        return ENOMEM;
+    }
+    tmp.resize(cap, 0);
     let n = {
         let procs = process::table_locked();
         if klen == 0 {
-            let n = (procs[slot].env_len as usize).min(out_len as usize);
+            let n = (procs[slot].env_len as usize).min(out_len as usize).min(tmp.len());
             tmp[..n].copy_from_slice(&procs[slot].env[..n]);
             n
         } else {
@@ -1135,7 +1037,7 @@ pub(super) fn sys_getenv(key_ptr: u64, out_ptr: u64, out_len: u32) -> i32 {
             let n = val
                 .len()
                 .min((out_len as usize).saturating_sub(1))
-                .min(tmp.len() - 1);
+                .min(tmp.len().saturating_sub(1));
             tmp[..n].copy_from_slice(&val[..n]);
             tmp[n] = 0;
             n
@@ -1161,7 +1063,7 @@ pub(super) fn sys_setenv(key_ptr: u64, val_ptr: u64) -> i32 {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let mut vbuf = [0u8; crate::vfs::MAX_PATH];
+    let mut vbuf = alloc::vec![0u8; process::ENV_BYTES];
     let vlen = match copy_user_str(val_ptr, &mut vbuf) {
         Ok(n) => n,
         Err(e) => return e,

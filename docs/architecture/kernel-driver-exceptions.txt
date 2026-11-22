@@ -1,0 +1,7 @@
+# 内核驱动的临时例外（迁移债）
+#
+# 目标：NIC/网络类驱动不在内核态（见 NETWORK.md）。
+# 新增网络类 kmod 会触发 CI R11；只允许这里登记的历史债。
+# 迁移完成后删除对应行。
+
+# 当前无例外：virtio-net 已迁到 userspace/services/netdrv（2026-11-19）。

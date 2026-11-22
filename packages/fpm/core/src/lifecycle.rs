@@ -244,12 +244,14 @@ pub fn info(root: &Path, name: &str) -> io::Result<(Entry, crate::Manifest)> {
 
 #[cfg(target_os = "forma")]
 pub fn remove(root: &Path, name: &str, _purge: bool) -> io::Result<RemoveOutcome> {
-    let entry = crate::kernel::query(name)?;
+    let entry = crate::kernel::query(name)
+        .map_err(|e| io::Error::new(e.kind(), format!("query {name}: {e}")))?;
     if entry.system {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "system bundles cannot be removed"));
     }
     // 0 = 已移除；1 = 仍有进程，已置 PendingUninstall 并发送 SIGTERM。
-    let (status, orphan_ids) = crate::kernel::uninstall(entry.id)?;
+    let (status, orphan_ids) = crate::kernel::uninstall(entry.id)
+        .map_err(|e| io::Error::new(e.kind(), format!("uninstall {} (id {}): {e}", entry.bundle_id, entry.id)))?;
     let orphans = if orphan_ids.is_empty() {
         Vec::new()
     } else {
@@ -387,10 +389,12 @@ pub struct DoctorReport {
 /// 只读健康检查：设备端直接调用内核 verify（manifest/文件树/依赖全量校验）。
 #[cfg(target_os = "forma")]
 pub fn doctor(_root: &Path) -> io::Result<DoctorReport> {
-    let entries = crate::kernel::list()?;
+    let entries = crate::kernel::list()
+        .map_err(|e| io::Error::new(e.kind(), format!("list bundles: {e}")))?;
     let mut checks = Vec::new();
     for entry in &entries {
-        let (valid, reason) = crate::kernel::verify(entry.id)?;
+        let (valid, reason) = crate::kernel::verify(entry.id)
+            .map_err(|e| io::Error::new(e.kind(), format!("verify {}: {e}", entry.bundle_id)))?;
         let issues = if valid { Vec::new() } else { vec![reason] };
         checks.push(DoctorCheck {
             bundle_id: entry.bundle_id.clone(),
@@ -471,17 +475,12 @@ fn set_flag(root: &Path, name: &str, flag: u32, on: bool) -> io::Result<Entry> {
 }
 
 /// 通过 init 的文件协议申请系统升级租约（设备端）。
+///
+/// 单一唤醒机制：init 每 100ms 轮询 `/State/fpm/lease.request`（nanosleep 本来
+/// 就被内核切成 20ms 片），因此不再额外发 SIGUSR1——那条旁路既重复又会在
+/// 信号处置被重置时把 init 直接杀掉（现场：init 变 Zombie、租约 25s 超时）。
 #[cfg(target_os = "forma")]
 pub fn request_system_lease(update_id: &str) -> io::Result<()> {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGUSR1: i32 = 10;
-    let notify_init = || unsafe {
-        // 文件协议没有唤醒机制：显式打断 init 的轮询睡眠，避免 tickless
-        // 睡眠偶发漏唤醒导致 lease 迟迟不被处理。
-        let _ = kill(1, SIGUSR1);
-    };
     let dir = Path::new("/State/fpm");
     crate::ensure_dir(dir)?;
     let pid = std::process::id();
@@ -489,11 +488,24 @@ pub fn request_system_lease(update_id: &str) -> io::Result<()> {
     let granted = dir.join("lease.granted");
     let _ = fs::remove_file(&granted);
     let temporary = dir.join("lease.request.tmp");
-    fs::write(&temporary, format!("{pid}\n{update_id}\n"))?;
-    fs::rename(&temporary, &request)?;
-    notify_init();
-    // 25s 窗口；每 2s 重写一次 request，避免 init 在文件刚出现时偶发漏看
-    // （文件协议没有可靠的唤醒，重写是幂等的自愈手段）。
+    let payload = format!("{pid}\n{update_id}\n");
+    // 文件协议依赖跨进程可见性：写完 + rename 后由本进程回读一次。读回
+    // 不一致说明写回/重命名在这台机器上没有立刻对其它进程生效，重试几次；
+    // 仍失败则明确留痕（否则只表现为 init 侧 25s 超时）。
+    let mut visible = false;
+    for _ in 0..3 {
+        fs::write(&temporary, &payload)?;
+        fs::rename(&temporary, &request)?;
+        if fs::read_to_string(&request).map(|text| text == payload).unwrap_or(false) {
+            visible = true;
+            break;
+        }
+    }
+    if !visible {
+        eprintln!("fpm[lease] request not visible after 3 attempts");
+    }
+    // 25s 窗口；init 每 100ms 轮询该文件，每 2s 重写一次只是防止极端情况下
+    // 第一次写入恰好在 rename 窗口被读到（幂等，不依赖任何信号/唤醒）。
     for attempt in 0..500u32 {
         if let Ok(text) = fs::read_to_string(&granted) {
             let mut lines = text.lines();
@@ -505,9 +517,8 @@ pub fn request_system_lease(update_id: &str) -> io::Result<()> {
             }
         }
         if attempt > 0 && attempt % 40 == 0 {
-            let _ = fs::write(&temporary, format!("{pid}\n{update_id}\n"));
+            let _ = fs::write(&temporary, &payload);
             let _ = fs::rename(&temporary, &request);
-            notify_init();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -934,16 +945,42 @@ fn candidate_dirs(location: &Path) -> Vec<PathBuf> {
 }
 
 /// 扫描本地源目录，构造 `SourceIndex`（供未提供 `index.json` 的本地源）。
+///
+/// 读取/校验失败必须**上抛**（带路径），不能 `continue`：静默跳过会让一个
+/// 瞬时 I/O 失败变成"源里没有这个包"，`fpm install` 的报错指向错误方向
+/// （实测就是这样把一次目录读取失败误诊了很久）。可选的 `packages/`
+/// 子目录不存在是正常情况，只有主目录读不出来才算配置错误。
 pub fn scan_source(location: &Path) -> io::Result<crate::SourceIndex> {
     let mut packages = Vec::new();
     for dir in candidate_dirs(location) {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if dir != location && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io::Error::new(error.kind(), format!("{}: {error}", dir.display()))),
+        };
+        for entry in entries {
+            let entry = entry?;
             let path = entry.path();
             if !package_candidate(&path) { continue; }
-            let Ok(report) = archive::verify_package(&path) else { continue };
-            let Ok(text) = manifest_text(&path) else { continue };
-            let Ok(manifest) = parse_manifest(&text) else { continue };
+            let (report, text) = if path.is_dir() {
+                let report = archive::verify_package(&path)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+                (report, manifest_text(&path)?)
+            } else {
+                let name = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: path is not UTF-8", path.display())))?;
+                let bytes = fs::read(&path)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+                let report = archive::verify_package_bytes(name, &bytes)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+                // 用**同一份已验证字节**解析 manifest，避免第二次读盘拿到
+                // 不同内容（否则索引里的 id/校验值可能与验证过的包不符）。
+                let (manifest_bytes, _) = archive::split_archive(&bytes)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+                (report, String::from_utf8_lossy(&manifest_bytes).into_owned())
+            };
+            let manifest = parse_manifest(&text).map_err(|errors| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("{}: {}", path.display(), errors.join("; ")))
+            })?;
             packages.push(crate::PackageRecord { bundle_id: manifest.id.clone(), bundle_type: manifest.bundle_type.clone(), version: manifest.version.clone(), arch: manifest.arch.clone(), sha256: report.package_hash.clone(), manifest_hash: Some(report.manifest_hash.clone()), channel: None });
         }
     }
@@ -967,9 +1004,20 @@ fn find_package_file(location: &Path, bundle_id: &str, version: &str) -> Option<
 pub fn install_by_name(root: &Path, name: &str, options: &InstallOptions, security_updates: bool) -> io::Result<InstallOutcome> {
     let sources = load_source_indexes(root)?;
     if sources.is_empty() { return Err(io::Error::new(io::ErrorKind::NotFound, "no enabled local sources configured")); }
+    // 报错带上"源里实际看到了什么"，避免把"索引为空"（读目录失败/包没扫到）
+    // 误报成"包不存在"。
+    let available: Vec<String> = sources
+        .iter()
+        .flat_map(|entry| entry.index.packages.iter().map(|package| format!("{}@{}", package.bundle_id, package.version)))
+        .collect();
     let refs: Vec<(u32, &crate::SourceIndex)> = sources.iter().map(|entry| (entry.priority, &entry.index)).collect();
     let selected = crate::resolver::select_source_package(&refs, name, &options.arch, "*", security_updates)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no package '{name}' found in configured sources")))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!(
+            "no package '{name}' found in configured sources (arch {}; {} candidate(s): {})",
+            options.arch,
+            available.len(),
+            if available.is_empty() { "<none>".to_string() } else { available.join(", ") },
+        )))?;
     let source = &sources[selected.source];
     let file = find_package_file(&source.location, &selected.package.bundle_id, &selected.package.version)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("package {} {} not found under {}", selected.package.bundle_id, selected.package.version, source.location.display())))?;

@@ -1,33 +1,25 @@
-// kernel/src/vfs/fs_driver.rs — 文件系统后端路由层
+// kernel/src/vfs/fs_driver.rs — 文件系统后端路由层（V3：只查表）
 //
-// 唯一的文件系统契约是 filesystem.rs 的 FileSystem trait；本模块提供：
-//   1. FsBackend：静态多路复用器（no_std）。调用方通过其固有方法
-//      （Errno 签名，POSIX 边界）访问；内部经 with_fs 路由到具体 FS。
-//   2. ServiceFs：/dev 与 /sys 后端的一等 FileSystem 实现
-//      （devmgr 共享内存 RPC 传输，协议见 service_fs.rs）。
+// 唯一的文件系统契约是 filesystem.rs 的 FileSystem trait；本模块只提供
+// FsBackend：按后端身份**查 vfs_mount 的注册表**并分派，不再直接引用
+// 任何具体实现，更不引用用户态服务（devmgr/sysmgr）。
 //
-// 分层关系：
+// 依赖方向固定为实现 → VFS：
+//   * `vfs::mount::init()` 注册内核内置后端（RedoxFS/ProcFS）；
+//   * `service_fs::init()` 注册 /dev、/sys（服务向下注册）。
 //
 //   syscall.rs
 //       ↓
 //   vfs.rs  (POSIX 语义：fd 表、路径解析、权限检查)
 //       ↓
-//   fs_driver.rs  ← 本模块：FsBackend 路由 + ServiceFs
+//   fs_driver.rs  ← 本模块：FsBackend 查表分派
 //      ├─ RedoxFs   → persistent RedoxFS root
 //      ├─ ProcFs    → synthetic /proc
-//      └─ ServiceFs → /dev (devmgr) / /sys (sysmgr)
-//
-// 换文件系统只需修改 with_fs 的分支（见 docs/modules/filesystem.md §3）。
+//      └─ ServiceFs → /dev (devmgr) / /sys (sysmgr)，由服务注册
 
 use crate::filesystem::{FileSystem, FsError};
-use crate::inode::{Inode, InodeKind};
-use crate::procfs::{is_service_proc, ProcFs};
-use crate::service_fs as svc;
-#[cfg(feature = "redoxfs")]
-use crate::redoxfs_fs;
-use crate::sync::SpinLock;
+use crate::inode::Inode;
 use crate::vfs::{Errno, Stat};
-use alloc::collections::BTreeMap;
 
 // -----------------------------------------------------------------------
 // FsBackend — 静态多路复用器（no_std，无堆分配）
@@ -47,21 +39,10 @@ pub enum FsBackend {
 }
 
 impl FsBackend {
-    /// 根据已 resolve 的绝对路径自动选择后端。
+    /// 根据已 resolve 的绝对路径选择后端。
+    /// 唯一 owner 是 `vfs::mount`（挂载表）；本函数不再包含前缀 if/else 链。
     pub fn for_path(abs: &str) -> Self {
-        if abs == "/State/security" || abs.starts_with("/State/security/") {
-            // 安全审计（DAC 环）内核侧合成，不外迁。
-            FsBackend::Proc
-        } else if is_service_proc(abs) {
-            // Phase P：/proc 与 /State/proc 数据面由 sysmgr 服务（svc:sys）。
-            FsBackend::Sys
-        } else if abs == "/dev" || abs.starts_with("/dev/") {
-            FsBackend::Dev
-        } else if abs == "/sys" || abs.starts_with("/sys/") {
-            FsBackend::Sys
-        } else {
-            FsBackend::Redox
-        }
+        crate::vfs::mount::resolve(abs).unwrap_or(FsBackend::Redox)
     }
 
     /// 是否为只读后端。
@@ -75,291 +56,67 @@ impl FsBackend {
     }
 
     /// 服务后端 open 检查：单次 OP_OPEN rpc 合并 exists+is_dir。
-    /// 服务端 err=0 可打开 / err=1 不存在；is_dir 语义在响应位。
+    /// 能力由服务注册时一并提供；未注册（服务被摘除）→ ENODEV。
     pub fn svc_open_check(&self, abs: &str) -> Result<Stat, Errno> {
-        match svc::rpc(self.svc_which(), svc::OP_OPEN, abs.as_bytes(), 0, &mut []) {
-            Ok((st, _)) => {
-                let mut uid = 0u32;
-                let mut gid = 0u16;
-                let mut mode = st.mode;
-                apply_owner(self.svc_which(), abs, &mut uid, &mut gid, &mut mode);
-                Ok(Stat {
-                    ino: 0,
-                    size: st.size,
-                    is_dir: st.is_dir,
-                    ctime: st.ctime,
-                    mtime: st.mtime,
-                    uid,
-                    gid,
-                    mode,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        let svc = crate::vfs::mount::service_backend(*self).ok_or(Errno::ENODEV)?;
+        svc.open_check(abs)
     }
 
-    /// 调用 FileSystem trait 方法，分派到对应后端。
+    /// 调用 FileSystem trait 方法：唯一分派点是 vfs_mount 的注册表。
+    /// 后端未注册（内核模块未装载 / 服务被摘除）→ 显式 ENODEV，不回退。
     pub fn with_fs<R, F: FnOnce(&dyn FileSystem) -> R>(&self, f: F) -> R {
-        match self {
-            FsBackend::Proc => f(&ProcFs),
-            #[cfg(feature = "redoxfs")]
-            FsBackend::Redox => f(&redoxfs_fs::RedoxFs),
-            #[cfg(not(feature = "redoxfs"))]
-            FsBackend::Redox => f(&ProcFs),
-            FsBackend::Dev => f(&ServiceFs::DEV),
-            FsBackend::Sys => f(&ServiceFs::SYS),
-        }
-    }
-
-    /// Dev/Sys 的固定通道槽位（0=devmgr，1=sysmgr）。
-    fn svc_which(&self) -> usize {
-        match self {
-            FsBackend::Dev => svc::SVC_DEV,
-            FsBackend::Sys => svc::SVC_SYS,
-            _ => usize::MAX,
+        match crate::vfs::mount::backend_fs(*self) {
+            Some(fs) => f(fs),
+            None => f(&AbsentBackend),
         }
     }
 }
 
-// -----------------------------------------------------------------------
-// ServiceFs 节点属主表：/dev /sys 节点的 uid/gid/mode 覆盖属性。
-// stat（lookup / svc_open_check）时应用；chmod/chown 写此表（服务
-// 端无持久属性存储）。默认 0:0 + 服务端返回 mode；表内 mode_set
-// 才覆盖 mode。设备组位授权（0660 root:<group>）留待下一期——
-// 数据结构本期就位。
-// -----------------------------------------------------------------------
-static SERVICE_OWNERS: SpinLock<BTreeMap<(usize, [u8; 48]), NodeOwner>> =
-    SpinLock::new(BTreeMap::new());
+/// 后端缺席时的显式占位：所有操作返回 `ENODEV`。
+///
+/// 这不是"第二份实现/回退"——它只表达"该后端不存在"，与 syscall 层返回
+/// ENOSYS 同级；任何真实操作都不会被它代替。
+struct AbsentBackend;
 
-#[derive(Clone, Copy)]
-struct NodeOwner {
-    uid: u32,
-    gid: u16,
-    mode: u16,
-    mode_set: bool,
-}
-
-fn owner_slot(which: usize, path: &str) -> Option<(usize, [u8; 48])> {
-    let b = path.as_bytes();
-    if b.len() > 48 {
-        return None;
+impl FileSystem for AbsentBackend {
+    fn exists(&self, _path: &str) -> bool {
+        false
     }
-    let mut key = [0u8; 48];
-    key[..b.len()].copy_from_slice(b);
-    Some((which, key))
-}
-
-/// 将属主表覆盖应用到一次 stat 结果（uid/gid 总是覆盖，mode 仅在
-/// 表内显式设置过时覆盖）。
-fn apply_owner(which: usize, path: &str, uid: &mut u32, gid: &mut u16, mode: &mut u16) {
-    let Some(key) = owner_slot(which, path) else {
-        return;
-    };
-    if let Some(o) = SERVICE_OWNERS.lock().get(&key) {
-        *uid = o.uid;
-        *gid = o.gid;
-        if o.mode_set {
-            *mode = o.mode;
-        }
+    fn lookup(&self, _path: &str) -> Result<Inode, FsError> {
+        Err(FsError::NoDevice)
     }
-}
-
-// -----------------------------------------------------------------------
-// ServiceFs — /dev 与 /sys 后端（一等 FileSystem 实现）
-//
-// 通过 devmgr 共享内存通道把请求转发给 devmgr（SVC_DEV）或 sysmgr（SVC_SYS）。
-// 只读：所有可变操作返回 ReadOnly（EROFS）；symlink/readlink/mkfifo/
-// hardlink 保持 FileSystem trait 默认（InvalidArg → EINVAL），与既有
-// 行为一致。readdir 与 readdir_typed 都输出 [dtype=8][name]\n 前缀格式
-// （服务条目为设备文件 DT_REG，历史行为，两入口同体）。
-// -----------------------------------------------------------------------
-pub struct ServiceFs {
-    which: usize,
-}
-
-impl ServiceFs {
-    /// devmgr 通道（/dev）。
-    pub const DEV: ServiceFs = ServiceFs { which: svc::SVC_DEV };
-    /// sysmgr 通道（/sys）。
-    pub const SYS: ServiceFs = ServiceFs { which: svc::SVC_SYS };
-}
-
-impl FileSystem for ServiceFs {
-    fn readonly(&self) -> bool {
-        true
+    fn read_at(&self, _path: &str, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::NoDevice)
     }
-
-    fn exists(&self, path: &str) -> bool {
-        svc::rpc(self.which, svc::OP_EXISTS, path.as_bytes(), 0, &mut []).is_ok()
+    fn write_at(&self, _path: &str, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::NoDevice)
     }
-
-    fn lookup(&self, path: &str) -> Result<Inode, FsError> {
-        match svc::rpc(self.which, svc::OP_STAT, path.as_bytes(), 0, &mut []) {
-            Ok((st, _)) => {
-                let mut uid = 0u32;
-                let mut gid = 0u16;
-                let mut mode = st.mode;
-                apply_owner(self.which, path, &mut uid, &mut gid, &mut mode);
-                Ok(Inode {
-                    ino: 0,
-                    kind: if st.is_dir {
-                        InodeKind::Directory
-                    } else {
-                        InodeKind::File
-                    },
-                    size: st.size,
-                    nlink: 1,
-                    uid,
-                    gid,
-                    mode,
-                    ctime: st.ctime,
-                    mtime: st.mtime,
-                })
-            }
-            Err(e) => Err(FsError::from(e)),
-        }
+    fn append(&self, _path: &str, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::NoDevice)
     }
-
-    fn is_dir(&self, path: &str) -> bool {
-        svc::rpc(self.which, svc::OP_IS_DIR, path.as_bytes(), 0, &mut [])
-            .map(|(st, _)| st.is_dir)
-            .unwrap_or(false)
+    fn truncate(&self, _path: &str, _len: u64) -> Result<(), FsError> {
+        Err(FsError::NoDevice)
     }
-
-    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        match svc::rpc(self.which, svc::OP_READ, path.as_bytes(), offset, buf) {
-            Ok((_, n)) => Ok(n),
-            Err(e) => Err(FsError::from(e)),
-        }
-    }
-
-    fn write_at(&self, path: &str, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        // OP_WRITE:语义由服务端决定(/dev/null 丢弃、信息节点拒绝)。
-        // 写数据不经通道,offset 字段携带逻辑长度供服务端确认。
-        match svc::rpc(self.which, svc::OP_WRITE, path.as_bytes(), data.len() as u64, &mut []) {
-            Ok(_) => Ok(data.len()),
-            Err(e) => Err(FsError::from(e)),
-        }
-    }
-
-    fn append(&self, path: &str, data: &[u8]) -> Result<usize, FsError> {
-        self.write_at(path, 0, data)
-    }
-
-    fn truncate(&self, path: &str, _len: u64) -> Result<(), FsError> {
-        // 设备/服务节点:O_TRUNC 为无操作(POSIX 设备语义)。
-        match svc::rpc(self.which, svc::OP_WRITE, path.as_bytes(), 0, &mut []) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(FsError::from(e)),
-        }
-    }
-
     fn create(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+        Err(FsError::NoDevice)
     }
-
     fn unlink(&self, _path: &str) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+        Err(FsError::NoDevice)
     }
-
     fn mkdir(&self, _path: &str) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+        Err(FsError::NoDevice)
     }
-
     fn rmdir(&self, _path: &str) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+        Err(FsError::NoDevice)
     }
-
     fn rename(&self, _old: &str, _new: &str) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
+        Err(FsError::NoDevice)
     }
-
-    fn chmod(&self, path: &str, mode: u16) -> Result<(), FsError> {
-        match owner_slot(self.which, path) {
-            Some(key) => {
-                let mut map = SERVICE_OWNERS.lock();
-                let entry = map
-                    .entry(key)
-                    .or_insert(NodeOwner { uid: 0, gid: 0, mode: 0, mode_set: false });
-                entry.mode = mode & 0o7777;
-                entry.mode_set = true;
-                Ok(())
-            }
-            None => Err(FsError::InvalidArg),
-        }
+    fn chmod(&self, _path: &str, _mode: u16) -> Result<(), FsError> {
+        Err(FsError::NoDevice)
     }
-
-    fn set_times(&self, _path: &str, _atime: (u64, u32), _mtime: (u64, u32)) -> Result<(), FsError> {
-        Err(FsError::ReadOnly)
-    }
-
-    fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
-        match owner_slot(self.which, path) {
-            Some(key) => {
-                let mut map = SERVICE_OWNERS.lock();
-                let entry = map
-                    .entry(key)
-                    .or_insert(NodeOwner { uid: 0, gid: 0, mode: 0, mode_set: false });
-                if uid != u32::MAX {
-                    entry.uid = uid;
-                }
-                if gid != u32::MAX {
-                    entry.gid = gid as u16;
-                }
-                Ok(())
-            }
-            None => Err(FsError::InvalidArg),
-        }
-    }
-
-    fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        svc_readdir(self.which, path, start, out)
-    }
-
-    fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        svc_readdir(self.which, path, start, out)
-    }
-}
-
-/// 枚举服务目录：发 OP_READDIR rpc，把 "name\n" 列表转成
-/// [dtype(1B)][name]\n 格式（dtype=8，DT_REG），跳过前 start 项。
-fn svc_readdir(which: usize, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-    let mut all = [0u8; svc::RSP_DATA_MAX];
-    match svc::rpc(which, svc::OP_READDIR, path.as_bytes(), 0, &mut all) {
-        Ok((_, n)) => {
-            let mut written = 0usize;
-            let mut count = 0usize;
-            let mut skipped = 0usize;
-            let mut i = 0usize;
-            while i < n {
-                let e_start = i;
-                while i < n && all[i] != b'\n' {
-                    i += 1;
-                }
-                let e_len = i - e_start;
-                if e_len > 0 {
-                    if skipped < start {
-                        skipped += 1;
-                    } else {
-                        if written + e_len + 2 > out.len() {
-                            break;
-                        }
-                        out[written] = 8; // DT_REG
-                        written += 1;
-                        out[written..written + e_len].copy_from_slice(&all[e_start..i]);
-                        written += e_len;
-                        out[written] = b'\n';
-                        written += 1;
-                        count += 1;
-                    }
-                }
-                if i < n {
-                    i += 1;
-                }
-            }
-            (written, count)
-        }
-        Err(_) => (0, 0),
+    fn readdir(&self, _path: &str, _start: usize, _out: &mut [u8]) -> (usize, usize) {
+        (0, 0)
     }
 }
 
@@ -480,6 +237,14 @@ impl FileSystem for FsBackend {
 
     fn resolve_node_id(&self, path: &str) -> u64 {
         self.with_fs(|fs| fs.resolve_node_id(path))
+    }
+
+    fn open_node(&self, node: u64) {
+        self.with_fs(|fs| fs.open_node(node))
+    }
+
+    fn close_node(&self, node: u64) {
+        self.with_fs(|fs| fs.close_node(node))
     }
 }
 
@@ -631,5 +396,13 @@ impl FsBackend {
 
     pub fn resolve_node_id(&self, abs: &str) -> u64 {
         FileSystem::resolve_node_id(self, abs)
+    }
+
+    /// Open-file 身份登记/释放（见 `FileSystem::open_node`）。
+    pub fn open_node(&self, node: u64) {
+        FileSystem::open_node(self, node)
+    }
+    pub fn close_node(&self, node: u64) {
+        FileSystem::close_node(self, node)
     }
 }

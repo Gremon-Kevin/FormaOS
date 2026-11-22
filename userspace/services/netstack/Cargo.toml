@@ -8,8 +8,10 @@ libservice = { path = "../../libs/libservice" }
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
 libconfig = { path = "../../libs/libconfig" }
+libioq = { path = "../../libs/libioq" }
 smoltcp = { version = "0.14", default-features = false, features = [
     "medium-ethernet",
+    "medium-ip",
     "proto-ipv4",
     "socket-udp",
     "socket-icmp",

@@ -175,6 +175,7 @@ extern "C" fn ap_main(stack_top: u64) -> ! {
     // XCR0 是 per-CPU 寄存器:本核独立启用 CR4.OSXSAVE + 写 XCR0(掩码由
     // BSP 首次调用时算好)。缺失时本核上用户态 AVX 指令 #UD。
     crate::fpu::init_fpu_xsave();
+    crate::vmm::enable_smap_this_cpu();
     crate::idt::load_on_ap();
     // AP 必须独立启用 EFER.SCE 并配置 STAR/LSTAR/FMASK：
     // 这些 MSR 是 per-CPU 的，BSP 的 init_syscall 不会传播到 AP。

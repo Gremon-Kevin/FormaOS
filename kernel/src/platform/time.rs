@@ -372,20 +372,32 @@ static RTC_ANCHOR_MONO: AtomicU64 = AtomicU64::new(0);
 /// 墙钟(UTC Unix 秒 + 当秒内纳秒),CLOCK_REALTIME 用。
 pub fn realtime_now() -> (u64, u64) {
     let now = now_ns();
-    let rtc = realtime_secs();
     let anchor_sec = RTC_ANCHOR_SEC.load(Ordering::Relaxed);
     let anchor_mono = RTC_ANCHOR_MONO.load(Ordering::Relaxed);
-    if anchor_mono == 0 || rtc != anchor_sec {
+    if anchor_mono == 0 {
+        let rtc = realtime_secs();
         RTC_ANCHOR_SEC.store(rtc, Ordering::Relaxed);
         RTC_ANCHOR_MONO.store(now, Ordering::Relaxed);
-        (rtc, 0)
-    } else {
-        let elapsed = now.saturating_sub(anchor_mono);
-        (
-            anchor_sec.saturating_add(elapsed / 1_000_000_000),
-            elapsed % 1_000_000_000,
-        )
+        return (rtc, 0);
     }
+    // 秒数与亚秒一律由**单调钟**从锚点插值：这样两次调用之间时间连续、
+    // 不会在 RTC 秒跳变时把已走过的 0.x 秒丢掉（旧实现在 RTC 换秒时直接
+    // 返回 `(rtc, 0)`，CLOCK_REALTIME 会回跳近 1 秒——用户先读到 x.999
+    // 再加 30ms 得到的绝对截止，到内核换算时已经"过期 0.97s"，futex
+    // FUTEX_CLOCK_REALTIME 于是立刻 ETIMEDOUT）。
+    let elapsed = now.saturating_sub(anchor_mono);
+    let secs = elapsed / 1_000_000_000;
+    let sub = elapsed % 1_000_000_000;
+    let interp = anchor_sec.saturating_add(secs);
+    // CMOS 只在**明显偏离**（时钟被设置/校正）时重锚；正常的秒内读取
+    // 落后/超前几毫秒不参与运算。
+    let rtc = realtime_secs();
+    if rtc.abs_diff(interp) > 2 {
+        RTC_ANCHOR_SEC.store(rtc, Ordering::Relaxed);
+        RTC_ANCHOR_MONO.store(now, Ordering::Relaxed);
+        return (rtc, 0);
+    }
+    (interp, sub)
 }
 
 // -----------------------------------------------------------------------
