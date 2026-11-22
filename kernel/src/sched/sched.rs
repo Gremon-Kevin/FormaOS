@@ -1139,6 +1139,41 @@ pub fn tick() {
     // 系统调用看门狗：检查**别的核**上是否有 syscall 挂住超时（本核若卡在
     // syscall 里 IF=0，自己的定时器也进不来，所以必须由其他核报告）。
     crate::syscall::watchdog_check(crate::percpu::cpu_id());
+    // 输入链路停滞取证（唯一的四段计数）：串口环里有字节没人 pop、
+    // 或 pty 里有输入没人读，连续 3s 才报一条 `Input 0x10/0x11`。
+    if time::ticks() % 100 == 0 {
+        crate::driver::uartchan::watchdog(time::ticks());
+    }
+    // 状态不变量：**Running 必须有属主**（owner_cpu = cpu+1，0 = 无主）。
+    // `Running + owner=0` 的线程不会进就绪自愈（它只看 Runnable），也不会被
+    // 任何核认领，等于永久失联。现场：tty 服务就是这个状态，卡 170 s 不再
+    // 读串口输入（`Input 0x10` 一直报 pending 但 popped 不动）。
+    // 只报一次每 (pid,tid)，正常路径不应出现（pid0 的内核 idle 线程除外）。
+    if time::ticks() % 100 == 0 {
+        let _ = process::try_with_table(|procs| {
+            for p in procs.iter() {
+                if p.pid == 0 || !p.is_alive() {
+                    continue;
+                }
+                for t in p.threads.iter() {
+                    if t.state == ThreadState::Running && t.owner_cpu == 0 {
+                        static G: core::sync::atomic::AtomicU32 =
+                            core::sync::atomic::AtomicU32::new(0);
+                        let n = G.fetch_add(1, Ordering::Relaxed);
+                        if n < 16 {
+                            crate::diag::emit(
+                                crate::diag::Domain::Sched,
+                                0x7b,
+                                ((p.pid as u64) << 32) | t.tid as u64,
+                                t.last_cpu as u64,
+                                t.last_sched_tick,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
     // CPU 霸占取证（0005 §12.84）：某核连续 5 秒在**用户态**跑同一条线程，
     // 多半是用户态死循环（poll 立即返回 0 / read 反复 EAGAIN）——现象正是
     // "命令已回显、提示符不回、串口静默"，而 dump 里那核 CPL=3。每秒采样
@@ -1369,7 +1404,30 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        if t.state != ThreadState::Runnable || t.in_transit {
+                        // **无主 Running 是幽灵状态**：owner_cpu==0 表示没有任何
+                        // 核在跑它（所有合法 Running 都在同一把表锁内与
+                        // owner=cpu+1 一起写入）。它不进 Runnable 自愈、也不会
+                        // 被认领，等于永久失联——现场 tty 服务就这样卡了 170s，
+                        // 不再读串口（Input 0x10 的 popped 一直不动）。
+                        // 连续 2s 无主就按"丢失就绪"恢复。
+                        let ghost = p.pid != 0
+                            && t.state == ThreadState::Running
+                            && t.owner_cpu == 0
+                            && now_t.saturating_sub(t.last_sched_tick) > 200;
+                        if t.state != ThreadState::Runnable && !ghost {
+                            continue;
+                        }
+                        if ghost {
+                            crate::diag::emit(
+                                crate::diag::Domain::Sched,
+                                0x7c,
+                                ((p.pid as u64) << 32) | t.tid as u64,
+                                t.last_cpu as u64,
+                                now_t.saturating_sub(t.last_sched_tick),
+                            );
+                            t.state = ThreadState::Runnable;
+                        }
+                        if t.in_transit {
                             continue;
                         }
                         let mut queued = false;
@@ -3029,6 +3087,23 @@ pub fn wake_thread(pid: u32, tid: u32) {
 /// `wake_one_thread` 与 `wake_port_waiters` 必须共用这一份实现——同一个
 /// "唤醒"两个实现（旧版 port 唤醒仍用 last_cpu）正是 flake 的来源。
 pub(crate) fn enqueue_woken(t: &mut process::Thread, pid: u32, me: u32) -> bool {
+    // 被唤醒 = 进就绪队列，状态必须是 Runnable。这里强制落账：曾经有调用方
+    // 在状态仍是 Running 时进本函数，owner 被清成 0 而状态没变，线程就成了
+    // "Running + 无主"——不进就绪自愈、也不被任何核认领，永久失联
+    // （现场：tty 服务卡 170s 不读串口）。
+    if t.state == ThreadState::Running {
+        static NF: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if NF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x7d,
+                ((pid as u64) << 32) | t.tid as u64,
+                t.owner_cpu as u64,
+                t.last_sched_tick,
+            );
+        }
+    }
+    t.state = ThreadState::Runnable;
     // 唤醒后不归属任何核：留着旧 owner 会让认领/激活路径把它当成
     // "另一核正在跑"，现场就是 `Runnable + owner=cpuN + 不在队列` 的丢失。
     t.owner_cpu = 0;

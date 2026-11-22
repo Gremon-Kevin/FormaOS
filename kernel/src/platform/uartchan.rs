@@ -115,3 +115,124 @@ pub fn pending() -> usize {
         .map(|ring| ring.used())
         .unwrap_or(0)
 }
+
+// -----------------------------------------------------------------------
+// 输入链路停滞取证（唯一判据：已有的四段计数）
+//
+// 输入只有一条链路，计数也只有这一组：
+//   uartchan::push  → UART_PUSHED      （IRQ4 收到字节）
+//   uartchan::pop   → UART_POPPED      （tty 的 read(stdin) 取走）
+//   pty_write_master→ PTY_BYTES_IN     （tty 把整行写进 pty）
+//   pty_read_slave  → PTY_BYTES_OUT    （shell/login 从 pty 读走）
+//
+// 现场（shscript 偶发"下一行命令没回显"）：串口心跳还在、tty 的 staged
+// 也没有 STALL，但输入停在某一环。这里只在**该动的计数 3 秒没动**时发一条
+// 结构化事件，既是定位也是回归判据；正常打字（canonical 模式下行未提交时
+// PTY_BYTES_IN 不动）不会误报。
+// -----------------------------------------------------------------------
+static WATCH_LAST_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WATCH_POPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WATCH_PTY_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WATCH_PTY_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// 串口环停滞时，把输入链路两端（tty 服务与 shell/login）的线程现场打出来。
+/// 只打第一线程（这些服务都是单线程）；最多每 3s 一次，由调用方限频。
+fn dump_input_peers(now: u64) {
+    let _ = crate::process::try_with_table(|procs| {
+        for p in procs.iter() {
+            if !p.is_alive() {
+                continue;
+            }
+            let n = (p.name_len as usize).min(p.name.len());
+            let name = &p.name[..n];
+            if name != b"tty" && name != b"sh" && name != b"login" && name != b"fpm" {
+                continue;
+            }
+            for t in p.threads.iter().take(1) {
+                let packed = ((p.pid as u64) << 32) | t.tid as u64;
+                // a=pid|tid  b=state|owner<<8|kind<<16  c=wait_id
+                crate::diag::emit(
+                    crate::diag::Domain::Input,
+                    0x12,
+                    packed,
+                    (t.state as u8 as u64)
+                        | ((t.owner_cpu as u64) << 8)
+                        | ((t.ipc_wait_kind as u64) << 16),
+                    t.ipc_wait_id as u64,
+                );
+                // a=pid|tid  b=block_nr  c=age | (kstack_rsp!=0)<<63
+                crate::diag::emit(
+                    crate::diag::Domain::Input,
+                    0x13,
+                    packed,
+                    t.block_nr,
+                    now.saturating_sub(t.last_sched_tick).min(0x7fff_ffff)
+                        | ((t.kstack_rsp != 0) as u64) << 63,
+                );
+            }
+        }
+    });
+}
+
+/// 每 100 tick（1s）调用一次。输出：
+///   Input 0x10：串口环里有字节，但 tty 连续 3s 没 pop（tty 卡在别处）
+///   Input 0x11：tty 已把输入写进 pty，但 shell 连续 3s 没读（接收端卡住）
+pub fn watchdog(now: u64) {
+    use core::sync::atomic::Ordering;
+    let popped = UART_POPPED.load(Ordering::Relaxed);
+    let pty_in = crate::pty::PTY_BYTES_IN.load(Ordering::Relaxed);
+    let pty_out = crate::pty::PTY_BYTES_OUT.load(Ordering::Relaxed);
+    let pending = pending();
+
+    // 段 A：内核环里有字节，tty 应尽快 pop。
+    if pending > 0 {
+        if popped == WATCH_POPPED.load(Ordering::Relaxed) {
+            let last = WATCH_LAST_TICK.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) >= 300 {
+                crate::diag::emit(
+                    crate::diag::Domain::Input,
+                    0x10,
+                    pending as u64,
+                    popped,
+                    now.saturating_sub(last),
+                );
+                dump_input_peers(now);
+                WATCH_LAST_TICK.store(now, Ordering::Relaxed);
+            } else if last == 0 {
+                WATCH_LAST_TICK.store(now, Ordering::Relaxed);
+            }
+        } else {
+            WATCH_POPPED.store(popped, Ordering::Relaxed);
+            WATCH_LAST_TICK.store(now, Ordering::Relaxed);
+        }
+    } else {
+        WATCH_POPPED.store(popped, Ordering::Relaxed);
+        WATCH_LAST_TICK.store(now, Ordering::Relaxed);
+    }
+
+    // 段 B：pty 里还有没被 shell 读走的输入。
+    if pty_in > pty_out {
+        if pty_out == WATCH_PTY_OUT.load(Ordering::Relaxed) {
+            let last = WATCH_PTY_TICK.load(Ordering::Relaxed);
+            if last != 0 && now.saturating_sub(last) >= 300 {
+                crate::diag::emit(
+                    crate::diag::Domain::Input,
+                    0x11,
+                    pty_in,
+                    pty_out,
+                    now.saturating_sub(last),
+                );
+                WATCH_PTY_TICK.store(now, Ordering::Relaxed);
+            } else if last == 0 {
+                WATCH_PTY_TICK.store(now, Ordering::Relaxed);
+            }
+        } else {
+            WATCH_PTY_OUT.store(pty_out, Ordering::Relaxed);
+            WATCH_PTY_TICK.store(now, Ordering::Relaxed);
+        }
+    } else {
+        WATCH_PTY_OUT.store(pty_out, Ordering::Relaxed);
+        WATCH_PTY_TICK.store(now, Ordering::Relaxed);
+    }
+}
+

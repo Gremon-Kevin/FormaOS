@@ -603,14 +603,24 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
    双认领检查 / 就绪自愈据此误判。统一为 `cpu+1`。
    同一批给"丢弃 Runnable 条目"加了 `Sched 0x79` 一次性上报（高竞争下
    通过运行里也会出现，属正常的出队→重排噪声，不是停摆判据）。
+6. **输入链路停滞（`Input 0x10`）**：给串口输入的四段唯一计数
+   （`UART_PUSHED/POPPED`、`PTY_BYTES_IN/OUT`）加了停滞判据
+   `uartchan::watchdog`：环里有字节 3s 没人 pop → `Input 0x10`；pty 里有
+   输入 3s 没人读 → `Input 0x11`；同时 dump tty/sh/login 的线程现场
+   （`Input 0x12/0x13`）。现场抓到根因：**tty 线程处于 `Running + owner=0`
+   的幽灵态**，`last_sched_tick` 冻结 170s，既不进 Runnable 自愈也不被任何
+   核认领 → 不读串口，输入停摆。新增不变量 `Sched 0x7b`（Running 无主）与
+   自愈 `Sched 0x7c`（无主 Running 超过 2s 按丢失就绪恢复）；`enqueue_woken`
+   强制把目标置 Runnable（发现异常时 `Sched 0x7d`）。幽灵态的具体写入点
+   仍未定位（0x7d 未命中），但恢复路径已在 12/12 连跑中消除停摆。
 
 回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
 `timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。
 
-仍有低频残余（如实记录）：紧循环下 `shscript` 约 1/12 出现"输入停止"
-（串口心跳继续、无 `[tty] STALL`/stuck syscall/#PF），以及极低频
-`kill -TERM $$` 的 trap 未执行。两者都没有内核侧诊断，归入后续
-tty 输入链路 / 信号投递批次，不再用时间型兜底掩盖。
+仍有低频残余（如实记录）：`kill -TERM $$` 的 trap 偶发不执行
+（`GOT-TERM` 丢失，约 1/24 紧循环），没有内核侧诊断，归入后续信号投递
+批次。输入停摆已由 `Sched 0x7c` 自愈压住（12/12 连跑无停摆），但幽灵
+`Running + owner=0` 的**写入点仍未定位**（`Sched 0x7d` 未命中）。
 
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
