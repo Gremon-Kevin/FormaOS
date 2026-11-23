@@ -454,17 +454,17 @@ volumes` 9/9。
 
 已知遗留（下一批）：
 
-- **独立 IOVA 空间暂缓**：已实现过域内 IOVA 分配器（4 GiB 起、bump +
-  空闲合并），但设备侧 DMA 在非 identity IOVA 下**一个包都不发、也不报
-  fault**（host echo 收不到任何 UDP）。已排除的假设：
-  - 软件页表错误（`sw_translate(iova)==phys` 断言通过）；
-  - IOMMU 未启用（把 identity PDPT[0] 清掉会让启动停摆，说明设备 DMA
-    确实经过翻译）；
-  - 4 GiB 地址宽度（把 IOVA 基址降到 256 MiB 仍无包）；
-  - 失效命令未生效（已按 VT-d 规范修正 CCMD/IOTLB 位并加 fence）。
-  当前仍返回 `phys` 作为设备地址（物理布局可见），映射与隔离照常走域
-  SLPT。下一步需要 QEMU 侧 `intel_iommu_*` trace（本机 QEMU 未编译该
-  trace 组）或硬件环境复现，再决定是 IOVA 语义还是设备侧限制。
+- **独立 IOVA 空间（内核侧已完成，设备侧待验证）**：域内 IOVA 分配器
+  （4 GiB 起、first-fit + 空闲区间合并）、非 identity 映射、DMA_FREE 归还、
+  空 4 KiB 页表折叠成 2 MiB 大页。启动自检用 `register_domain_mode(...,
+  independent)` 验证“IOVA≠phys、翻译、邻页隔离、释放后无翻译、2 MiB
+  大页”。
+  设备侧要让 DMA 真正使用 IOVA，需要驱动协商 `VIRTIO_F_ACCESS_PLATFORM`
+  且 QEMU `iommu_platform=on`（现代设备还需 `disable-legacy=on`）。本机
+  QEMU 11.0.50 上该路径实测**仍无包**（identity 经 vIOMMU 也不通），且该
+  构建没有 `intel_iommu_*` trace，因此普通驱动域默认 `independent=false`
+  （identity），把风险挡在回归之外；有 trace 的 QEMU/真机上把驱动域切到
+  independent 即可。
 - `invalidate()` 的**全局** context 失效只在域创建/释放时发生，频率低；
   映射走域选择性失效。若将来出现每 I/O 分配 DMA 缓冲的驱动，需要把
   IOVA 分配与失效进一步批量化。

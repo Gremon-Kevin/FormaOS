@@ -257,7 +257,22 @@ struct Domain {
     did: u16,
     pdpt: u64,
     owner: u32,
+    /// true = 独立 IOVA（驱动/DMA 只见 iova_free 里分配的地址）；
+    /// false = identity（旧行为，设备按物理地址 DMA）。
+    ///
+    /// 独立 IOVA 需要设备协商 `VIRTIO_F_ACCESS_PLATFORM` 且 QEMU
+    /// `iommu_platform=on`。本机 QEMU 11.0.50 的该路径实测“无包且无
+    /// trace”，因此普通驱动域暂时保持 identity；自检域强制 independent，
+    /// 用来验证分配/翻译/回收本身。真机或带 `intel_iommu_*` trace 的
+    /// QEMU 上可把驱动域切到独立模式。
+    independent: bool,
+    /// 本域可用的 IOVA 区间（已排序、已合并）。
+    iova_free: alloc::vec::Vec<(u64, u64)>,
 }
+
+/// 独立 IOVA 空间：4 GiB 起、512 GiB 止（AW=0/3-level，39 位）。
+const IOVA_BASE: u64 = 0x1_0000_0000;
+const IOVA_LIMIT: u64 = 0x80_0000_0000;
 
 static IDENTITY_PDPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DOMAINS: SpinLock<alloc::vec::Vec<Domain>> = SpinLock::new(alloc::vec::Vec::new());
@@ -398,6 +413,11 @@ fn flush_did(did: u16) {
 }
 
 pub fn register_domain(bdf: u16, owner: u32) -> Result<(), i32> {
+    register_domain_mode(bdf, owner, false)
+}
+
+/// 建域。`independent` 决定 DMA 地址策略（见 `Domain::independent`）。
+fn register_domain_mode(bdf: u16, owner: u32, independent: bool) -> Result<(), i32> {
     if let Some(d) = lookup_domain(bdf) {
         return if d.owner == owner { Ok(()) } else { Err(EADDRINUSE) };
     }
@@ -429,11 +449,18 @@ pub fn register_domain(bdf: u16, owner: u32) -> Result<(), i32> {
         free_did(did);
         return Err(ENOMEM);
     }
+    // MSI/MSI-X 是设备发起的 DMA 写。QEMU `intremap=off` 时 MSI 写不经过
+    // 域 SLPT（实测：网卡中断在空 SLPT 下照常到达，也没有 fault record），
+    // 所以这里**不**预映射 0xFEE0_0000——多映射一页只会让隔离面变大。
+    // 若将来开启中断重映射后出现 MSI fault，应当在这个位置补映射，而不是
+    // 在每个驱动里各写一份。
     g.push(Domain {
         bdf,
         did,
         pdpt,
         owner,
+        independent,
+        iova_free: alloc::vec![(IOVA_BASE, IOVA_LIMIT)],
     });
     Ok(())
 }
@@ -446,34 +473,84 @@ pub fn lookup_domain(bdf: u16) -> Option<DomainInfo> {
         .map(|d| DomainInfo { bdf: d.bdf, did: d.did, pdpt: d.pdpt, owner: d.owner })
 }
 
-/// 给域分配一段 IOVA 并映射到 phys，返回 IOVA。
+/// 从域的空闲区间里切一段 IOVA（页对齐）。first-fit，区间数很小。
+fn iova_alloc(d: &mut Domain, pages: usize) -> Option<u64> {
+    let need = (pages as u64) * PAGE as u64;
+    for i in 0..d.iova_free.len() {
+        let (s, e) = d.iova_free[i];
+        if e.saturating_sub(s) >= need {
+            if e - s == need {
+                d.iova_free.remove(i);
+            } else {
+                d.iova_free[i].0 = s + need;
+            }
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 归还 IOVA 并合并相邻区间（避免每次 open/close 泄漏地址空间）。
+fn iova_release(d: &mut Domain, start: u64, pages: usize) {
+    let end = start + (pages as u64) * PAGE as u64;
+    d.iova_free.push((start, end));
+    d.iova_free.sort_by_key(|r| r.0);
+    let mut merged: alloc::vec::Vec<(u64, u64)> =
+        alloc::vec::Vec::with_capacity(d.iova_free.len());
+    for &(s, e) in d.iova_free.iter() {
+        if let Some(last) = merged.last_mut() {
+            if last.1 == s {
+                last.1 = e;
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    d.iova_free = merged;
+}
+
+/// 给域分配一段 IOVA 并映射到 phys，返回**独立 IOVA**（不是物理地址）。
 pub fn alloc_dma(bdf: u16, phys: u64, pages: usize) -> Option<u64> {
     if pages == 0 || pages > 4096 {
         return None;
     }
     let mut g = DOMAINS.lock();
     let d = g.iter_mut().find(|d| d.bdf == bdf)?;
-    // 受限域内的 DMA 地址暂时仍取物理地址：设备/IOMMU 对非 identity IOVA
-    // 的行为尚未在目标环境验证（见 MODULE-TREE V17 的遗留项）。映射本身
-    // 仍然走域自己的 SLPT，隔离（未映射 IOVA 无翻译）不受影响。
-    if !map_range(d.pdpt, phys, phys, pages) {
+    let iova = if d.independent {
+        iova_alloc(d, pages)?
+    } else {
+        phys
+    };
+    if !map_range(d.pdpt, iova, phys, pages) {
+        // map_range 可能已经写了前几页：失败必须回滚，避免留下半映射。
+        unmap_range(d.pdpt, iova, pages);
+        if d.independent {
+            iova_release(d, iova, pages);
+        }
         return None;
     }
     // 不变量：映射完必须能走通（否则调用方拿到的地址是死地址）。
-    if sw_translate(d.pdpt, phys) != Some(phys) {
-        crate::diag::emit(crate::diag::Domain::Mm, 14, phys, phys, d.did as u64);
+    if sw_translate(d.pdpt, iova) != Some(phys) {
+        crate::diag::emit(crate::diag::Domain::Mm, 14, iova, phys, d.did as u64);
+        unmap_range(d.pdpt, iova, pages);
+        if d.independent {
+            iova_release(d, iova, pages);
+        }
         return None;
     }
     flush_did(d.did);
-    Some(phys)
+    Some(iova)
 }
 
-/// 释放一段 IOVA：先清 SLPT 项（防止设备 DMA 到已释放帧），再回收 IOVA。
+/// 释放一段 IOVA：先清 SLPT 项（防止设备 DMA 到已释放帧），再归还 IOVA。
 /// `DMA_FREE` 的唯一实现；域释放时整棵子树由 `release_domain` 回收。
 pub(crate) fn free_dma(bdf: u16, iova: u64, pages: usize) {
     if let Some(d) = DOMAINS.lock().iter_mut().find(|d| d.bdf == bdf) {
         unmap_range(d.pdpt, iova, pages);
         flush_did(d.did);
+        if d.independent {
+            iova_release(d, iova, pages);
+        }
     }
 }
 
@@ -548,8 +625,25 @@ fn map_2m(pdpt_phys: u64, iova: u64, phys: u64) -> bool {
     let pd_ptr = vmm::phys_win(pd & !0xFFF) as *mut u64;
     let old = unsafe { core::ptr::read_volatile(pd_ptr.add(pdi)) };
     if old & 1 != 0 {
-        // 已有映射（4 KiB 表或大页）：不覆盖，退回 4 KiB 路径。
-        return false;
+        if old & SLPT_PS_2M != 0 {
+            return false; // 已是 2 MiB 大页：不重复覆盖
+        }
+        // 已有 4 KiB 页表：只有整张表都空了才能折叠成 2 MiB 大页，
+        // 否则退回 4 KiB 路径（避免覆盖仍有效的映射）。
+        let pt = vmm::phys_win(old & !0xFFF) as *const u64;
+        let mut empty = true;
+        for i in 0..512 {
+            if unsafe { core::ptr::read_volatile(pt.add(i)) } & 1 != 0 {
+                empty = false;
+                break;
+            }
+        }
+        if !empty {
+            return false;
+        }
+        // 空页表回收：不回收会随每次 IOVA 复用泄漏一张表页。
+        pmm::free_table_frame(old & !0xFFF);
+        pmm::count_table_page(-1);
     }
     unsafe {
         core::ptr::write_volatile(pd_ptr.add(pdi), (phys & !0x1F_FFFF) | SLPT_RW | SLPT_PS_2M);
@@ -692,7 +786,7 @@ fn selftest() {
         .expect("[IOMMU] domain selftest: frame alloc failed");
     zero_page(frame);
     let bdf = 0xFF00u16;
-    if let Err(e) = register_domain(bdf, 0) {
+    if let Err(e) = register_domain_mode(bdf, 0, true) {
         panic!("[IOMMU] domain selftest: create failed err={}", e);
     }
     let pdpt = lookup_domain(bdf)
@@ -701,6 +795,9 @@ fn selftest() {
 
     // ---- 4 KiB 映射 + 隔离 ----
     let iova = alloc_dma(bdf, frame, 1).expect("[IOMMU] domain selftest: map failed");
+    if iova < IOVA_BASE || iova == frame {
+        panic!("[IOMMU] domain selftest: IOVA is not independent (iova={:#x})", iova);
+    }
     if sw_translate(pdpt, iova) != Some(frame) {
         panic!("[IOMMU] domain selftest: translate mismatch");
     }

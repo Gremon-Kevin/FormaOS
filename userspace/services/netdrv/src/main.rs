@@ -61,6 +61,10 @@ const ST_FAILED: u8 = 128;
 
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+/// 设备 DMA 必须经过 IOMMU 用 IOVA（QEMU 只有协商该 feature 才会用
+/// iommu_platform 地址空间；不协商时设备按物理地址 DMA，独立 IOVA 会
+/// "无包但无故障"——这正是 V17 遗留项的现场）。
+const VIRTIO_F_ACCESS_PLATFORM: u64 = 1 << 33;
 
 const QUEUE_SIZE: usize = 64;
 const RX_BUFFERS: usize = 48;
@@ -440,7 +444,11 @@ fn init() -> Option<Dev> {
     ccfg_write(&d, MOD_DRIVER_FEATURE_SEL, 0);
     ccfg_write(&d, MOD_DRIVER_FEATURE, feat0 & (VIRTIO_NET_F_MAC as u32));
     ccfg_write(&d, MOD_DRIVER_FEATURE_SEL, 1);
-    ccfg_write(&d, MOD_DRIVER_FEATURE, feat1 & ((VIRTIO_F_VERSION_1 >> 32) as u32));
+    ccfg_write(
+        &d,
+        MOD_DRIVER_FEATURE,
+        feat1 & (((VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM) >> 32) as u32),
+    );
 
     set_status(&d, ST_FEATURES_OK);
     let st = unsafe {
