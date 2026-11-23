@@ -725,6 +725,26 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
    若 `netdrv` 失败，先查 DMA 缓冲是否仍走 `phys_win`（内核态访问）而驱动侧
    拿到的是用户 VA。
 
+#### 已尝试一次，未合入（分支 `kti-wip`，2026-11-24）
+
+按上面的"入口页白名单"方案实现了**完整** CR3 切换（入口先切 CR3、中断帧搬到
+线程栈、出口复制到入口栈再切 ucr3；用户 PD 去掉内核高半区/低恒等/MMIO；
+`switch_pd` 只记 ucr3），引导与 SMP 正常，**用户态全部服务能启动**
+（dynlinker/usbdrv/netdrv/netstack…），但随后某个线程**在 `iretq` 上反复
+重入**：`CR2` 是一个用户地址，说明 #PF 在 `proc.page_dir` 里被解析了，可是
+CPU 实际加载的 `ucr3` 看起来是**过期的那份**，于是同一条指令一直重复缺页、
+既不前进也不报错（没有任何 `#PF` 日志）。
+
+下一步排查顺序（现场已固定在 `kti_return_frame` 的 `iretq`，`kti-wip` 分支
+可直接续做）：
+
+1. 给 `kti_return_frame` 加一次性探针（`iretq` 前把 `ucr3`、帧内 `cs/rip`
+   打到串口），确认 `ucr3` 与"当前线程所属进程的 `page_dir`"是否一致；
+2. 重点查 `pick_next` 的自唤醒/`resume_current` 路径：它们可能**不经过**
+   `switch_pd`，而 `ucr3` 仍是上一个线程的 PD；
+3. 若确认，把 `ucr3` 的更新收进 `set_current()`（唯一入口），而不是靠各
+   调度分支各自调用 `switch_pd`——这也符合"同一件事只有一个实现"。
+
 
 ### V14 内核堆大对象尺寸类（P2，2026-11-21 完成）
 
