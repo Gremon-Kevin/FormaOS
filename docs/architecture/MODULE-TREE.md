@@ -698,22 +698,32 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 
 **待做（下一步，仍按 1→3）**
 
-1. 每核入口区（一个 2 MiB 槽，如 `0x5000_0000`）：入口代码页、入口栈、
-   GDT/TSS/IST 别名、per-CPU 块别名、IDT 别名；`KERN_PML4` 与每个用户
-   PD 共享该槽（PDPT[1] 标记 `PTE_KSHARED`）。
-2. `TSS.RSP0` 改指每核入口栈；入口 stub 先切 CR3，再把 6 qword 入口帧
-   搬到线程内核栈（`percpu.kernel_rsp`），然后 `jmp trap_common`（链接
-   地址，此时已是内核 CR3）。
-3. 出口：`trap_common` 尾部与 `activate_and_restore` 改为在**别名页**里
-   执行"复制 21 qword 帧到入口栈 → 按帧内 CS 决定是否 `mov cr3, ucr3`
-   → 弹寄存器 → iretq"。
-4. `switch_pd` 不再立即写 CR3，只记录每核 `ucr3`（phys|pcid）；
-   `sync_epoch()` 保持在其内部（切换前失效）。
-5. `create_user_pd` 不再复制 `KERN_PML4[256..]` 与低半区 `KERN_PD`，只保留
-   用户子树 + 入口槽。
-6. 回归（定向）：`hello / shell / udrvprobe / netdrv / smp`；KPTI 开启后
-   若 `netdrv` 失败，先查 DMA 缓冲是否仍走 `phys_win`（内核态访问）而
-   驱动侧拿到的是用户 VA。
+> 2026-11-24 复核后把方案收窄：**不需要**搬移入口代码/别名槽，也不需要重绑
+> IDT 门；改为"入口页白名单"——把入口所需的内核页**按链接地址**以 supervisor
+> 身份映射进每个用户 PD 的低半区。理由：入口 stub / `trap_common` / 出口代码
+> 都在内核 text 里，只要这些页在用户 CR3 下可执行，`RIP` 就不必换地址；用户
+> PD 只需多一棵"仅含白名单页"的 PDPT[0] 子树，不与用户映射（≥4 GiB）冲突。
+
+1. `kti::init()` 建一棵**共享**的入口子树（`PTE_KSHARED`，一次分配，所有 PD
+   共用）：2 个代码页（stub + `trap_common` + 出口）、IDT 页、在线 CPU 的
+   入口栈页、GDT/TSS/IST 页、per-CPU 块页；其余 2 MiB 槽一律 0（不映射）。
+   页表粒度上的 `KSHARED` 保证 COW 克隆/释放跳过整张 PT（不会给内核页加
+   `PTE_USER`）。
+2. `TSS.RSP0` 改指每核入口栈（`gdt::set_kernel_stack` 只写 `percpu.kernel_rsp`）。
+   入口 stub 先切 CR3，再把 22 qword 的 `TrapFrame` 从入口栈搬到线程内核栈，
+   然后 `jmp trap_common`（内核 CR3 下链接地址可执行）。
+3. 出口统一为一个汇编 `kti_return_frame(rsp)`：若帧 CS 是 ring3，先把 22
+   qword 复制到入口栈、`mov cr3, ucr3`、再弹寄存器 + iretq；内核帧不切 CR3。
+   `trap_common` 尾部、`activate_and_restore`、`enter_user` 三处都走它。
+4. `switch_pd` 在内核态不再立即写 CR3，只记录每核 `ucr3`（phys|pcid）；
+   `sync_epoch()` 仍在其内部（切换前失效）。
+5. `create_user_pd`：`PDPT[0] = 入口子树|KSHARED`，不再复制 `KERN_PML4[256..]`
+   与低半区 `KERN_PD`，`PDPT[3]`（MMIO）也去掉（内核态有 MMIO，用户不碰）。
+6. `percpu` 增加 `kcr3/ucr3/entry_top/scratch_rax` 四个固定偏移字段；入口汇编
+   只依赖这 4 个偏移 + 既有 `kernel_rsp/user_rsp_save`。
+7. 回归（定向）：`hello / shell / udrvprobe / netdrv / isolation`；KPTI 开启后
+   若 `netdrv` 失败，先查 DMA 缓冲是否仍走 `phys_win`（内核态访问）而驱动侧
+   拿到的是用户 VA。
 
 
 ### V14 内核堆大对象尺寸类（P2，2026-11-21 完成）
