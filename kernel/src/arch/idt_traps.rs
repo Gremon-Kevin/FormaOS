@@ -643,12 +643,15 @@ pub(super) fn exc_pf(f: &mut TrapFrame) {
     // 指令**——现场就是 udrvprobe 在 MMIO 读上原地缺页，进程既不前进也不
     // 被杀。RSVD 必须交给下面的真实解析路径（能修就修，不能修就 SIGSEGV）。
     if is_user && f.err & 0x8 == 0 {
-        let cr3: u64;
-        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3) };
-        let pd = crate::vmm::UserPageDir {
-            phys: cr3 & !0xFFFu64,
-            pcid: (cr3 & 0xFFF) as u16,
-        };
+        // KPTI：trap 期间 CR3 是内核 PD，当前进程的 PD 只能从进程表取。
+        let pd = crate::process::try_with_table(|procs| {
+            procs
+                .iter()
+                .find(|p| p.pid == crate::sched::current_pid())
+                .map(|p| p.page_dir)
+        })
+        .flatten()
+        .unwrap_or(crate::vmm::UserPageDir::invalid());
         let e = crate::vmm::user_page_entries(&pd, cr2)[3];
         // bits 62..52 必须是 0（位 63 是 NX，允许）。
         let reserved_bits = e & 0x7FF0_0000_0000_0000u64 != 0;

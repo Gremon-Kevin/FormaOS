@@ -279,13 +279,29 @@ pub fn init() {
     load_tss();
 }
 
+/// 记录"当前线程的内核栈顶"。
+///
+/// KPTI 下 TSS.RSP0 固定指每核入口栈（CPU 从 ring3 进 ring0 先压在那里），
+/// 线程内核栈由入口 stub 从 `percpu.kernel_rsp` 取；所以这里**不再**写
+/// TSS.rsp0，避免同一件事有两个来源。
 pub fn set_kernel_stack(rsp0: u64) {
-    cpu_gdt().tss.rsp0 = rsp0;
     crate::percpu::set_kernel_rsp(rsp0);
 }
 
 pub fn kernel_stack() -> u64 {
-    cpu_gdt().tss.rsp0
+    crate::percpu::kernel_rsp()
+}
+
+/// 第 `cpu` 个 GDT+TSS+IST 块的地址/大小（KPTI 白名单用）。
+pub fn slot_range(cpu: usize) -> (u64, usize) {
+    let p = GDTS[cpu.min(MAX_CPUS - 1)].get();
+    (p as u64, core::mem::size_of::<CpuGdt>())
+}
+
+/// KPTI：TSS.RSP0 指向该核入口栈。可写非本核槽（AP 上线前）。
+pub fn set_tss_rsp0(cpu: usize, top: u64) {
+    let gdt = unsafe { &mut *GDTS[cpu.min(MAX_CPUS - 1)].get() };
+    gdt.tss.rsp0 = top;
 }
 
 /// AP（应用处理器）在长模式下加载**同一份全局 GDT** + 重载段寄存器。

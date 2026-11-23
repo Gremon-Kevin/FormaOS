@@ -85,6 +85,8 @@ mod smp;
 mod fpu;
 #[path = "arch/dbgwatch.rs"]
 mod dbgwatch;
+#[path = "arch/kti.rs"]
+mod kti;
 #[path = "core/blkcache.rs"]
 mod blkcache;
 #[path = "core/flight.rs"]
@@ -359,6 +361,9 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     // 上下文的 ensure 都是纯查询,页表页不再运行时分配——曾致内核
     // memcpy 写别名页 #PF)。必须在堆扩展/任何用户上下文映射之前。
     vmm::premap_high_map();
+    // KPTI：建共享"入口页白名单"子树并给本核填入口字段。必须在任何用户
+    // 进程（enter_user）与 AP 上线之前完成。
+    kti::init();
     heap::enable_expansion();
     heap::selftest();
     // IPC 表必须在任何 IPC 对象/名字登记之前重置：kbdout/uartchan/hidmouse

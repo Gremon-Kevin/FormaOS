@@ -73,6 +73,11 @@ struct Idtr {
 
 static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 
+/// IDT 的地址与长度（KPTI 白名单：CPU 在任何 CR3 下都要能读它）。
+pub fn idt_range() -> (u64, usize) {
+    ((&raw const IDT) as u64, core::mem::size_of::<[IdtEntry; 256]>())
+}
+
 pub fn init() {
     remap_pic();
     unsafe {
