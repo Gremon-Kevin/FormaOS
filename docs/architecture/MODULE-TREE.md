@@ -647,8 +647,9 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
 udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 
 首个完整 soak：**48/50**（core 9/10、fpm 19/20、udrvprobe 20/20），两个失败
-已由第 8 项修复；修复后 `fpm` 17/17、`shscript` 17/17、核心 19/19。复跑完整
-soak 作为最终门禁。下一步是独立的架构批次：KPTI + kmod 隔离、独立 IOVA 空间。
+已由第 8 项修复；修复后 fpm 17/17、shscript 17/17、核心 19/19。随后完整 soak
+复跑 **50/50**（core 10/10、fpm 20/20、udrvprobe 20/20）。下一步是独立的架构
+批次：KPTI + kmod 隔离、独立 IOVA 空间。
 
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
