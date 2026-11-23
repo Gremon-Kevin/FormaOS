@@ -630,6 +630,8 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
 
 回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
 `timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。
+低频问题改用概率门禁：`node tools/soak.js`（核心 19×10 + fpm×20 +
+udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 
 仍有低频残余（如实记录）：无。原先的 `kill -TERM $$` trap 丢失已由第 7 项
 修复（shscript 24/24 两轮），幽灵态已由第 6 项根因修复（0x7b/0x7c 不再

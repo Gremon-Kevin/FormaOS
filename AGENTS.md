@@ -55,6 +55,17 @@ cargo check "-Zbuild-std=core,alloc,compiler_builtins" "-Zbuild-std-features=com
 `node build.js test`
 `node boot/test/run_tests.js <name>`
 
+概率型回归（低频问题只有重复跑才看得到）：
+
+```
+node tools/soak.js                 # 核心 19×10 + fpm×20 + udrvprobe×20
+node tools/soak.js --core 2 --fpm 5
+```
+
+失败现场归档在 `target/soak-<时间>/`（完整串口 + 运行日志；失败 rootfs 由
+`FORMA_KEEP_DISK=1` 保留）。**单次通过不算过**：改调度/驱动/输入链路后至少跑
+一轮 soak。
+
 ### 还原/拷贝代码后必须强制重编译
 
 从备份还原的文件会保留**旧 mtime**，`cargo` 会判定"未修改"而跳过重编译，
