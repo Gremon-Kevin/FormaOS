@@ -1404,30 +1404,70 @@ pub fn tick() {
                         continue;
                     }
                     for t in p.threads.iter_mut() {
-                        // **无主 Running 是幽灵状态**：owner_cpu==0 表示没有任何
-                        // 核在跑它（所有合法 Running 都在同一把表锁内与
-                        // owner=cpu+1 一起写入）。它不进 Runnable 自愈、也不会
-                        // 被认领，等于永久失联——现场 tty 服务就这样卡了 170s，
-                        // 不再读串口（Input 0x10 的 popped 一直不动）。
-                        // 连续 2s 无主就按"丢失就绪"恢复。
-                        let ghost = p.pid != 0
-                            && t.state == ThreadState::Running
-                            && t.owner_cpu == 0
-                            && now_t.saturating_sub(t.last_sched_tick) > 200;
-                        if t.state != ThreadState::Runnable && !ghost {
-                            continue;
-                        }
-                        if ghost {
+                        // **幽灵 Running**：状态是 Running，但没有任何核真正在跑它。
+                        //   * 某个核的 PARKED_ON 指着它 → 它的栈停在那核上，只能
+                        //     送回那核恢复（跨核跑会双核共栈）；
+                        //   * owner 指向的核不是它的 current（或那核在 idle，
+                        //     current 是陈旧值）且已超过 2s → 认领残留；
+                        //   * owner==0 → 同上。
+                        // 不处理时：条目在 next_runnable 里因"非 Runnable"被丢弃，
+                        // 自愈又只扫 Runnable，最终永久失联（现场：console
+                        // `Running+owner=CPU1` 被 handoff 反复送回，sysmgr 拿不到
+                        // CPU 重启 netdrv）。
+                        if p.pid != 0 && t.state == ThreadState::Running && !t.in_transit {
+                            let packed = packed_tid(p.pid, t.tid);
+                            let age = now_t.saturating_sub(t.last_sched_tick);
+                            let mut parked: Option<u32> = None;
+                            for c in 0..crate::gdt::MAX_CPUS {
+                                if PARKED_ON[c].load(Ordering::Acquire) == packed {
+                                    parked = Some(c as u32);
+                                    break;
+                                }
+                            }
+                            if let Some(c) = parked {
+                                // 栈停在 c 上：置 Runnable 并**只**入 c 的队列，
+                                // 由 c 在原地恢复；IPI 叫醒它的 hlt。
+                                t.state = ThreadState::Runnable;
+                                t.owner_cpu = 0;
+                                let tid = t.tid;
+                                let ep = t.priority.saturating_add(t.prio_boost);
+                                rq_remove_all(p.pid, tid);
+                                rq_enqueue_on(c, p.pid, tid, ep, t.vruntime);
+                                crate::apic::send_ipi(c as u8);
+                                crate::diag::emit(
+                                    crate::diag::Domain::Sched,
+                                    0x7c,
+                                    packed,
+                                    ((c as u64) << 8) | 1,
+                                    age,
+                                );
+                                continue;
+                            }
+                            let mut is_current = false;
+                            for c in 0..crate::smp::online_cpus() {
+                                let ci = c as usize;
+                                if ci < crate::gdt::MAX_CPUS
+                                    && IN_IDLE[ci].load(Ordering::Relaxed) == 0
+                                    && crate::percpu::current_task_of(c) == (p.pid, t.tid)
+                                {
+                                    is_current = true;
+                                    break;
+                                }
+                            }
+                            if is_current || age <= 200 {
+                                continue;
+                            }
                             crate::diag::emit(
                                 crate::diag::Domain::Sched,
                                 0x7c,
-                                ((p.pid as u64) << 32) | t.tid as u64,
-                                t.last_cpu as u64,
-                                now_t.saturating_sub(t.last_sched_tick),
+                                packed,
+                                2,
+                                age,
                             );
                             t.state = ThreadState::Runnable;
+                            t.owner_cpu = 0;
                         }
-                        if t.in_transit {
+                        if t.state != ThreadState::Runnable || t.in_transit {
                             continue;
                         }
                         let mut queued = false;
@@ -1859,7 +1899,35 @@ fn next_runnable() -> Option<(u32, u32)> {
                 .find(|p| p.pid == pid)
                 .and_then(|p| p.threads.iter_mut().find(|t| t.tid == tid))?;
             if !matches!(t.state, ThreadState::Runnable) {
-                return None;
+                // 幽灵 Running（owner 指向的核并不是它的 current，且已超时）：
+                // 条目已经被出队，直接丢弃会让它永久失联（见自愈处注释）。
+                // 本核若正停在它的栈上，留给 idle/pick_next 的 claim_current。
+                if t.state == ThreadState::Running && !t.in_transit {
+                    let packed = packed_tid(pid, tid);
+                    if PARKED_ON[me as usize].load(Ordering::Acquire) != packed {
+                        let oc = (t.owner_cpu as u32).wrapping_sub(1);
+                        let owner_here = t.owner_cpu != 0
+                            && (oc as usize) < crate::gdt::MAX_CPUS
+                            && IN_IDLE[oc as usize].load(Ordering::Relaxed) == 0
+                            && crate::percpu::current_task_of(oc) == (pid, tid);
+                        let now = crate::time::ticks();
+                        let age = now.saturating_sub(t.last_sched_tick);
+                        if !owner_here && age > 200 {
+                            t.state = ThreadState::Runnable;
+                            t.owner_cpu = 0;
+                            crate::diag::emit(
+                                crate::diag::Domain::Sched,
+                                0x7c,
+                                packed,
+                                3,
+                                age,
+                            );
+                        }
+                    }
+                }
+                if !matches!(t.state, ThreadState::Runnable) {
+                    return None;
+                }
             }
             // 切换途中（还压在原核栈上、尚未真正离开）：认领会双核共栈。
             // 放回队列，等原核在下一次调度点清位后再试。
