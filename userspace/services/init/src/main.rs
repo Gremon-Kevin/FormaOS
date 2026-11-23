@@ -522,9 +522,7 @@ fn main() {
         }
         exit(127);
     }
-    put_str("[init] started sysmgr pid=");
-    put_u64(ssm_pid as u64);
-    put_str("\n");
+    put_str(&format!("[init] started sysmgr pid={ssm_pid}\n"));
 
     loop {
         service_lease_requests();
@@ -541,9 +539,7 @@ fn main() {
                 }
                 exit(127);
             }
-            put_str("[init] restarted sysmgr pid=");
-            put_u64(ssm_pid as u64);
-            put_str("\n");
+            put_str(&format!("[init] restarted sysmgr pid={ssm_pid}\n"));
         }
 
         let req = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };

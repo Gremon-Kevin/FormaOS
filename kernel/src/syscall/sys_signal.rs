@@ -708,6 +708,21 @@ fn deliver_to_handler(slot: usize, sig: u32, handler: u64, f: &mut TrapFrame) {
         (restorer, saved_blocked, pid, info)
     };
 
+    // 取证：只记录 shell trap 常用的 USR1/TERM 是否真的投递到了用户 handler。
+    // 现场 `kill -TERM $$` 偶发不出 GOT-TERM：这条事件能区分"内核没投递"
+    // 与"handler 跑了但用户侧没执行动作"。
+    if sig == 10 || sig == 15 {
+        static ND: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if ND.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+            crate::diag::emit(
+                crate::diag::Domain::Security,
+                0x80,
+                ((pid as u64) << 32) | sig as u64,
+                f.rip,
+                saved_blocked,
+            );
+        }
+    }
     // FPU 保存(存量修复,见 SigFrame 注释):TS=0 时 xsave 活寄存器;
     // TS=1 时活态==线程保存态,直接复制;线程从未用过 FPU 则不携带。
     let cur_tid = crate::sched::current_tid();

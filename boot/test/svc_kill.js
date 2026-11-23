@@ -11,6 +11,15 @@ function startMatches(serial, service) {
   return out;
 }
 
+/// 串口同时承载内核结构化事件（`[EV] d/a/b/c` 四行）与用户输出。事件可能
+/// 落在用户一行的中间（`pid=` 与数字之间），解析前先去整块事件。
+function stripEvents(serial) {
+  return serial.replace(
+    /\[EV\] d\|code=0x[0-9a-f]+\r?\n\[EV\] a=0x[0-9a-f]+\r?\n\[EV\] b=0x[0-9a-f]+\r?\n\[EV\] c=0x[0-9a-f]+\r?\n/gi,
+    ''
+  );
+}
+
 async function waitFor(fn, tries = 120, step = 500) {
   for (let i = 0; i < tries; i++) {
     const v = fn();
@@ -26,7 +35,7 @@ async function runKillCase({ service, extra = [], beforeKill = null, afterRestar
   try {
     await vm.start();
     const first = await waitFor(() => {
-      const pids = startMatches(vm.serial(), service);
+      const pids = startMatches(stripEvents(vm.serial()), service);
       return pids.length ? pids[pids.length - 1] : null;
     });
     if (!first) {
@@ -45,7 +54,7 @@ async function runKillCase({ service, extra = [], beforeKill = null, afterRestar
     await vm.line(`kill -TERM ${first}`);
 
     const restarted = await waitFor(() => {
-      const pids = startMatches(vm.serial(), service);
+      const pids = startMatches(stripEvents(vm.serial()), service);
       return pids.length >= 2 && pids.some(p => p !== first) ? pids[pids.length - 1] : null;
     }, 120, 500);
     if (!restarted) {

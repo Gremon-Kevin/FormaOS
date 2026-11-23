@@ -89,6 +89,9 @@ pub(crate) fn set_signal(sig: core::ffi::c_int, action: &[u8]) -> bool {
     if sig <= 0 || sig as usize >= NSIG {
         return false;
     }
+    // 改处置前先把已经到达的 trap 动作跑掉：否则 `trap - TERM` 会把刚
+    // kill 过来、还没到检查点的 GOT-TERM 一起清掉（现场偶发丢动作）。
+    dispatch_pending();
     if action == b"-" {
         reset_signal(sig);
         return true;
@@ -108,7 +111,11 @@ pub(crate) fn set_signal(sig: core::ffi::c_int, action: &[u8]) -> bool {
         }
         ACTION_LEN[idx] = action.len();
         ACTIONS[idx][..action.len()].copy_from_slice(action);
-        PENDING.fetch_and(!(1u32 << idx), Ordering::Relaxed);
+        // 忽略（SIG_IGN）才丢弃 pending；安装新动作时必须保留，
+        // 否则安装窗口内到达的信号会被静默吞掉。
+        if action.is_empty() {
+            PENDING.fetch_and(!(1u32 << idx), Ordering::Relaxed);
+        }
     }
     true
 }
@@ -117,6 +124,8 @@ pub(crate) fn reset_signal(sig: core::ffi::c_int) {
     if sig <= 0 || sig as usize >= NSIG {
         return;
     }
+    // 同 set_signal：先把仍待处理的动作执行掉，再恢复默认处置。
+    dispatch_pending();
     let idx = sig as usize;
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
@@ -151,14 +160,23 @@ pub(crate) fn has_pending() -> bool {
 }
 
 /// 取出一个待处理信号(交互态 sentinel 用)。
+///
+/// 必须用 CAS 只清自己取到的那一位：旧实现 load 之后无条件 fetch_and，
+/// 若同一时刻 handler 又置了新的位（例如连续两次 kill），新位会被一起清掉
+/// —— 现场就是偶发丢掉 `kill -TERM $$` 的 trap 动作。
 pub(crate) fn take_pending() -> Option<core::ffi::c_int> {
-    let bits = PENDING.load(Ordering::Relaxed);
-    if bits == 0 {
-        return None;
+    loop {
+        let bits = PENDING.load(Ordering::Acquire);
+        if bits == 0 {
+            return None;
+        }
+        let idx = bits.trailing_zeros() as usize;
+        let next = bits & !(1u32 << idx);
+        match PENDING.compare_exchange(bits, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(idx as core::ffi::c_int),
+            Err(_) => continue,
+        }
     }
-    let idx = bits.trailing_zeros() as usize;
-    PENDING.fetch_and(!(1u32 << idx), Ordering::Relaxed);
-    Some(idx as core::ffi::c_int)
 }
 
 /// 执行所有待处理信号的 trap 动作,返回是否有动作被执行。

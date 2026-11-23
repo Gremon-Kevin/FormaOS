@@ -618,14 +618,22 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
    （Running 无主检测）与 `0x7c`（无主 Running 超过 2s 按丢失就绪恢复）
    作为兜底。修复后 shscript 12/12，且 **0x7b/0x7c 不再出现**（幽灵态不再
    产生）。
+7. **`kill -TERM/ USR1 $$` 的 trap 动作偶发丢失**。两处用户态竞态：
+   `take_pending` 先 load 再无条件 `fetch_and`，会把 handler 在窗口内新置的
+   位一起清掉（改 CAS 只清自己取到的一位）；`trap - SIG`/`trap ... SIG`
+   在改处置时直接清 pending，把"信号已到达、还没到检查点"的动作吞掉
+   （改：改处置前先 `dispatch_pending`；安装新动作时不再清 pending）。
+   内核侧新增 `Security 0x80`（USR1/TERM 投递，pid/sig/rip/saved mask），
+   确认投递本身正常。sysmgr/init 的 `started ... pid=N` 改为一次 write，
+   测试解析器同时去掉 `[EV]` 四行块再匹配（`fpmd_kill` 曾因事件插进
+   `pid=` 与数字之间误判"未启动"）。
 
 回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
 `timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。
 
-仍有低频残余（如实记录）：`kill -TERM $$` 的 trap 偶发不执行
-（`GOT-TERM` 丢失，约 1/24 紧循环），没有内核侧诊断，归入后续信号投递
-批次。输入停摆已由 `Sched 0x7c` 自愈压住（12/12 连跑无停摆），但幽灵
-`Running + owner=0` 的**写入点仍未定位**（`Sched 0x7d` 未命中）。
+仍有低频残余（如实记录）：无。原先的 `kill -TERM $$` trap 丢失已由第 7 项
+修复（shscript 24/24 两轮），幽灵态已由第 6 项根因修复（0x7b/0x7c 不再
+出现）。下一步是独立的架构批次：KPTI + kmod 隔离、独立 IOVA 空间。
 
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。

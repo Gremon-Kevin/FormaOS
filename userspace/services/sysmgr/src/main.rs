@@ -363,11 +363,12 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
         exit(127);
     } else if pid > 0 {
         pids[index] = pid;
-        put_str("[sysmgr] started ");
-        put_name(&svc.name);
-        put_str(" pid=");
-        put_u64(pid as u64);
-        put_str("\n");
+        // 整行一次 write：串口同时是测试的权威文本源，内核诊断又是独立写者。
+        // 分成 name/pid 多次写会让 `[EV]` 事件插进 `pid=` 与数字之间，
+        // 解析 `started fpmd pid=N` 的用例偶发失败（fpmd_kill 现场）。
+        let end = svc.name.iter().position(|&b| b == 0).unwrap_or(svc.name.len());
+        let name = core::str::from_utf8(&svc.name[..end]).unwrap_or("?");
+        put_str(&format!("[sysmgr] started {name} pid={pid}\n"));
         append_log(&svc.name, &format!("started pid={pid}"));
     } else {
         put_str("[sysmgr] fork failed for ");
