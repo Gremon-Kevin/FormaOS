@@ -1,5 +1,5 @@
 // -----------------------------------------------------------------------
-use super::setup::InterruptFrame;
+use super::entry::TrapFrame;
 use crate::println;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -292,7 +292,7 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
             serial_str("\r\n");
         }
         if let Some(e) = err {
-            serial_str("  error_code=");
+            serial_str("  f.err=");
             serial_hex(e);
             serial_str("\r\n");
         }
@@ -445,7 +445,7 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
         rip, cs, rflags
     );
     if let Some(e) = err {
-        println!("  error_code={:#010x}", e);
+        println!("  f.err={:#010x}", e);
     }
     println!("  CR2={:#018x}  CR3={:#018x}", cr2, cr3);
     println!("  PID={}  TID={}", pid, tid);
@@ -457,36 +457,53 @@ pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, 
 // -----------------------------------------------------------------------
 // Exception handlers
 // -----------------------------------------------------------------------
-pub(super) extern "x86-interrupt" fn exc_de(f: InterruptFrame) {
+/// CPU 异常的唯一分发表：整条异常路径与 IRQ/syscall 共用 `trap_common`
+/// 的 TrapFrame 与出口（deliver_signals → pick_next → iretq）。这样异常
+/// 返回用户态时也有**唯一**的出口（KPTI 在这里切回用户 CR3）；此前各
+/// `x86-interrupt` 处理器自带 iretq，无法插入 CR3 切换。
+///
+/// #BP(3)/#DB(1) 不在这里：它们有 dbgwatch/ptrace 专用分支，直接写在
+/// `trap_handler` 的 match 里。
+pub(super) fn exception(f: &mut TrapFrame) {
+    match f.int_no {
+        0 => exc_de(f),
+        2 => exc_nmi(f),
+        4 => exc_of(f),
+        5 => exc_br(f),
+        6 => exc_ud(f),
+        7 => exc_nm(f),
+        8 => exc_df(f),
+        10 => exc_ts(f),
+        11 => exc_np(f),
+        12 => exc_ss(f),
+        13 => exc_gp(f),
+        14 => exc_pf(f),
+        _ => {}
+    }
+}
+
+pub(super) fn exc_de(f: &mut TrapFrame) {
     crash_dump(crate::err::Code::ExcDe, "#DE divide-by-zero", f.rip, f.cs, f.rflags, None);
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_db(f: InterruptFrame) {
-    crash_dump(crate::err::Code::ExcDb, "#DB debug", f.rip, f.cs, f.rflags, None);
-}
-pub(super) extern "x86-interrupt" fn exc_nmi(_f: InterruptFrame) {
+pub(super) fn exc_nmi(_f: &mut TrapFrame) {
     println!("[NMI] Non-maskable interrupt");
 }
-pub(super) extern "x86-interrupt" fn exc_bp(f: InterruptFrame) {
-    // #BP 鐜板湪璧?trap_common锛坋xc_bp_stub -> trap_handler锛夛紝杩欓噷涓嶅啀浣跨敤銆?
-    // 保留作兜底：若被直接引用，只做 crash dump。
-    crash_dump(crate::err::Code::ExcBp, "#BP breakpoint", f.rip, f.cs, f.rflags, None);
-}
-pub(super) extern "x86-interrupt" fn exc_of(f: InterruptFrame) {
+pub(super) fn exc_of(f: &mut TrapFrame) {
     crash_dump(crate::err::Code::ExcOf, "#OF overflow", f.rip, f.cs, f.rflags, None);
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_br(f: InterruptFrame) {
+pub(super) fn exc_br(f: &mut TrapFrame) {
     crash_dump(crate::err::Code::ExcBr, "#BR bound-range exceeded", f.rip, f.cs, f.rflags, None);
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
+pub(super) fn exc_ud(f: &mut TrapFrame) {
     // 同 exc_pf：先判断"是不是已经在执行非法代码"（§12.19）。
     if !crate::idt::code_ptr_valid(f.rip, f.cs) {
         crate::idt::serial_hex_line("[FAULT] ud rip outside code=", f.rip);
@@ -511,7 +528,7 @@ pub(super) extern "x86-interrupt" fn exc_ud(f: InterruptFrame) {
         unsafe { asm!("cli", "hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_nm(f: InterruptFrame) {
+pub(super) fn exc_nm(f: &mut TrapFrame) {
     // Lazy FPU restore: clear CR0.TS and restore the current thread's
     // saved FPU state so the FPU instruction can be retried.
     //
@@ -530,45 +547,45 @@ pub(super) extern "x86-interrupt" fn exc_nm(f: InterruptFrame) {
     }
     crate::sched::nm_restore_fpu();
 }
-pub(super) extern "x86-interrupt" fn exc_df(f: InterruptFrame, error_code: u64) {
-    crash_dump(crate::err::Code::ExcDf, "#DF double fault", f.rip, f.cs, f.rflags, Some(error_code));
+pub(super) fn exc_df(f: &mut TrapFrame) {
+    crash_dump(crate::err::Code::ExcDf, "#DF double fault", f.rip, f.cs, f.rflags, Some(f.err));
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_ts(f: InterruptFrame, error_code: u64) {
-    crash_dump(crate::err::Code::ExcTs, "#TS invalid TSS", f.rip, f.cs, f.rflags, Some(error_code));
+pub(super) fn exc_ts(f: &mut TrapFrame) {
+    crash_dump(crate::err::Code::ExcTs, "#TS invalid TSS", f.rip, f.cs, f.rflags, Some(f.err));
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_np(f: InterruptFrame, error_code: u64) {
+pub(super) fn exc_np(f: &mut TrapFrame) {
     crash_dump(
         crate::err::Code::ExcNp,
         "#NP segment not present",
         f.rip,
         f.cs,
         f.rflags,
-        Some(error_code),
+        Some(f.err),
     );
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_ss(f: InterruptFrame, error_code: u64) {
+pub(super) fn exc_ss(f: &mut TrapFrame) {
     crash_dump(
         crate::err::Code::ExcSs,
         "#SS stack-segment fault",
         f.rip,
         f.cs,
         f.rflags,
-        Some(error_code),
+        Some(f.err),
     );
     loop {
         unsafe { asm!("hlt") }
     }
 }
-pub(super) extern "x86-interrupt" fn exc_gp(f: InterruptFrame, error_code: u64) {
+pub(super) fn exc_gp(f: &mut TrapFrame) {
     if f.cs & 3 != 0 {
         let pid = crate::sched::current_pid();
         crate::err::warn(
@@ -577,7 +594,7 @@ pub(super) extern "x86-interrupt" fn exc_gp(f: InterruptFrame, error_code: u64) 
         );
         serial_line("[#GP] ring-3 fault -> SIGSEGV terminate");
         serial_hex_line("[#GP] rip=", f.rip);
-        serial_hex_line("[#GP] error=", error_code);
+        serial_hex_line("[#GP] error=", f.err);
         let _ = crate::process::exit(pid, 128 + crate::process::SIGSEGV as i32);
         crate::sched::zombie_reschedule_from_exception();
     }
@@ -587,28 +604,28 @@ pub(super) extern "x86-interrupt" fn exc_gp(f: InterruptFrame, error_code: u64) 
         f.rip,
         f.cs,
         f.rflags,
-        Some(error_code),
+        Some(f.err),
     );
     loop {
         unsafe { asm!("hlt") }
     }
 }
 // 无 error code 的中断号清单。x86-interrupt ABI 会自动补 error code。
-pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) {
-    // 已在执行非法代码？`x86-interrupt` 处理器绕过 trap_common，
-    // iretq 校验抓不到这种帧（0005 §12.19）。
+pub(super) fn exc_pf(f: &mut TrapFrame) {
+    // 已在执行非法代码？（异常也走 trap_common，出口校验会看到这种帧；
+    // 这里仍先留一条更早的现场，0005 §12.19。）
     if !crate::idt::code_ptr_valid(f.rip, f.cs) {
         crate::idt::serial_hex_line("[FAULT] pf rip outside code=", f.rip);
         // 故障帧地址 = CPU 压栈前的 RSP - 24（内核态异常只压 rip/cs/rflags）。
         // fb+24 就是故障函数自己的返回地址 —— crash_dump 的 bt 用这个基准
         // 才能把调用链对上（bt 的 delta 是相对它自己的 RSP）。
-        crate::idt::serial_hex_line("[FAULT] pf frame=", &f as *const _ as u64);
+        crate::idt::serial_hex_line("[FAULT] pf frame=", f as *const TrapFrame as u64);
         crate::diag::emit(crate::diag::Domain::Irq, 0x0004, f.rip, f.cs, 0);
     }
-// 有 error code 的中断号清单。CPU 自动压入 (frame, error_code)。
-    // error_code bit 1 = write fault, bit 2 = user-mode fault
-    let is_write = error_code & 0x2 != 0;
-    let is_user = error_code & 0x4 != 0;
+// 有 error code 的中断号清单。CPU 自动压入 (frame, f.err)。
+    // f.err bit 1 = write fault, bit 2 = user-mode fault
+    let is_write = f.err & 0x2 != 0;
+    let is_user = f.err & 0x4 != 0;
     crate::prof::page_fault();
 
     let cr2: u64;
@@ -620,12 +637,12 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
     // mprotect），本核的 TLB 里仍是旧项。PTE 现在已满足本次访问就直接
     // 冲刷本核并重试，避免重复分配/重复换入或误报 SIGSEGV。
     //
-    // **必须排除保留位故障**（error_code bit3=RSVD）：那种 PTE 虽然置了
+    // **必须排除保留位故障**（f.err bit3=RSVD）：那种 PTE 虽然置了
     // Present/User，但物理帧号里带保留位（例如把 0xFFFF_FFFF_0000_0000
     // 这样的坏 BAR 写进 PTE）。此时 invlpg + 重试只会**无限重复同一条
     // 指令**——现场就是 udrvprobe 在 MMIO 读上原地缺页，进程既不前进也不
     // 被杀。RSVD 必须交给下面的真实解析路径（能修就修，不能修就 SIGSEGV）。
-    if is_user && error_code & 0x8 == 0 {
+    if is_user && f.err & 0x8 == 0 {
         let cr3: u64;
         unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3) };
         let pd = crate::vmm::UserPageDir {
@@ -815,7 +832,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             .unwrap_or(crate::vmm::UserPageDir::invalid());
         serial_hex_line("[#PF] cr2=", cr2);
         serial_hex_line("[#PF] rip=", f.rip);
-        serial_hex_line("[#PF] error=", error_code);
+        serial_hex_line("[#PF] error=", f.err);
         serial_hex_line("[#PF] active cr3=", active_cr3);
         serial_hex_line("[#PF] process pd=", pd.phys as u64);
         let entries = crate::vmm::user_page_entries(&pd, cr2);
@@ -880,8 +897,8 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         }
         // 取证(2026-10-10 第二版):用户栈回溯。崩溃点 0x2160a 是文件指令
         // 中间 → 控制流如何进入 outline_impl 只能靠栈上的返回地址链回答。
-        // (InterruptFrame 无 GPR;rustc x86-interrupt 序言压寄存器顺序不保
-        // 证,不做帧下探,只读用户栈。)栈页可能不可映射——逐项防护。
+        // 只读用户栈（不做帧下探：异常帧的 GPR 由 trap_common 统一保存）。
+        // 栈页可能不可映射——逐项防护。
         {
             serial_hex_line("[#PF] rsp=", f.rsp);
             serial_hex_line("[#PF] rflags=", f.rflags);
@@ -1253,7 +1270,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         serial_line("[#PF] FATAL: kernel fault while holding PROCS -> halt");
         serial_hex_line("[#PF] pid=", cur_pid as u64);
         serial_hex_line("[#PF] cr2=", cr2);
-        serial_hex_line("[#PF] err=", error_code);
+        serial_hex_line("[#PF] err=", f.err);
         serial_hex_line("[#PF] rip=", f.rip);
         crash_dump(
             crate::err::Code::ExcPf,
@@ -1261,7 +1278,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
             f.rip,
             f.cs,
             f.rflags,
-            Some(error_code),
+            Some(f.err),
         );
         loop {
             unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) }
@@ -1277,7 +1294,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         serial_line("[#PF] kernel-mode fault in user syscall -> kill process");
         serial_hex_line("[#PF] pid=", cur_pid as u64);
         serial_hex_line("[#PF] cr2=", cr2);
-        serial_hex_line("[#PF] err=", error_code);
+        serial_hex_line("[#PF] err=", f.err);
         serial_hex_line("[#PF] rip=", f.rip);
         serial_hex_line("[#PF] cs=", f.cs);
         let _ = crate::process::exit(cur_pid, 128 + crate::process::SIGSEGV as i32);
@@ -1307,7 +1324,7 @@ pub(super) extern "x86-interrupt" fn exc_pf(f: InterruptFrame, error_code: u64) 
         crate::sched::zombie_reschedule_from_exception();
     }
 
-    crash_dump(crate::err::Code::ExcPf, "#PF page fault", f.rip, f.cs, f.rflags, Some(error_code));
+    crash_dump(crate::err::Code::ExcPf, "#PF page fault", f.rip, f.cs, f.rflags, Some(f.err));
     loop {
         unsafe { asm!("hlt") }
     }

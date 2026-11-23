@@ -15,11 +15,9 @@ use super::entry::{
     irq_apic_timer_stub, irq_ipi_stub, irq_tlb_stub,
     irq_msix_stub, irq_msix_stub2, irq_msix_stub3, syscall_entry,
     irq_ahci_msi_stub, irq_xhci_msi_stub, irq_virtio_net_msi_stub,
-    exc_bp_stub, exc_db_stub,
-};
-use super::traps::{
-    exc_bp, exc_br, exc_db, exc_de, exc_df, exc_gp, exc_nm, exc_nmi, exc_np, exc_of, exc_pf,
-    exc_ss, exc_ts, exc_ud,
+    exc_de_stub, exc_db_stub, exc_nmi_stub, exc_bp_stub, exc_of_stub, exc_br_stub,
+    exc_ud_stub, exc_nm_stub, exc_df_stub, exc_ts_stub, exc_np_stub, exc_ss_stub,
+    exc_gp_stub, exc_pf_stub,
 };
 use core::arch::asm;
 
@@ -78,28 +76,31 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 pub fn init() {
     remap_pic();
     unsafe {
-        // Exceptions
-        set_handler(0, exc_de as u64, GATE_TRAP);
+        // Exceptions: 统一走 trap_common（与 IRQ/syscall 同一个 TrapFrame）。
+        // KPTI 前提：IDT 门目标必须能在一个用户 CR3 也可见的入口页里取指，
+        // 且必须由我们自己的出口 iretq（x86-interrupt ABI 自带 iretq，无法
+        // 在它之前切 CR3）。error code 由 CPU 压栈，trap_common 直接读 frame.err。
+        set_handler(0, exc_de_stub as u64, GATE_TRAP);
         set_handler(1, exc_db_stub as u64, GATE_INT);
-        set_handler(2, exc_nmi as u64, GATE_INT);
+        set_handler(2, exc_nmi_stub as u64, GATE_INT);
         set_handler(3, exc_bp_stub as u64, GATE_INT);
-        set_handler(4, exc_of as u64, GATE_TRAP);
-        set_handler(5, exc_br as u64, GATE_TRAP);
+        set_handler(4, exc_of_stub as u64, GATE_TRAP);
+        set_handler(5, exc_br_stub as u64, GATE_TRAP);
         // #UD/#GP 的处理程序可调用 process::exit → zombie_reschedule 并切换
         // 内核栈；栈切换期间绝不能被中断（与 #PF 同理），故必须是中断门。
-        set_handler(6, exc_ud as u64, GATE_INT);
-        set_handler(7, exc_nm as u64, GATE_TRAP);
+        set_handler(6, exc_ud_stub as u64, GATE_INT);
+        set_handler(7, exc_nm_stub as u64, GATE_TRAP);
         // #DF 走 IST1（独立栈）：坏内核栈上的双故障仍能执行 crash_dump。
-        set_handler_ist(8, exc_df as u64, GATE_INT, 1);
-        set_handler(10, exc_ts as u64, GATE_TRAP);
-        set_handler(11, exc_np as u64, GATE_TRAP);
-        set_handler(12, exc_ss as u64, GATE_TRAP);
-        set_handler(13, exc_gp as u64, GATE_INT);
+        set_handler_ist(8, exc_df_stub as u64, GATE_INT, 1);
+        set_handler(10, exc_ts_stub as u64, GATE_TRAP);
+        set_handler(11, exc_np_stub as u64, GATE_TRAP);
+        set_handler(12, exc_ss_stub as u64, GATE_TRAP);
+        set_handler(13, exc_gp_stub as u64, GATE_INT);
         // 页错误处理程序必须用 **中断门**（IF 自动清零）。COW 解析过程中会读写
         // 当前进程的页表（用物理地址直接寻址），若用陷阱门（IF=1）则处理期间
         // 可能被 IRQ0 定时器打断 → sched::pick_next 切换 CR3 → 物理指针失效 →
         // 级联 #PF 直至三重错误。中断门保证 COW 处理是原子的。
-        set_handler(14, exc_pf as u64, GATE_INT);
+        set_handler(14, exc_pf_stub as u64, GATE_INT);
         // IRQs
         set_handler(32, irq0_stub as u64, GATE_INT);
         set_handler(33, irq33_quiet_stub as u64, GATE_INT);
@@ -222,13 +223,7 @@ pub fn pic_eoi(irq: u8) {
 }
 
 // -----------------------------------------------------------------------
-// Interrupt frame structs (x86_64: CPU always pushes rsp/ss)
+// 异常/中断帧统一为 `idt::TrapFrame`（trap_common 建立，含 GPR 与 err）；
+// 旧的 `InterruptFrame`（x86-interrupt ABI 的 CPU 帧视图）已随"所有异常
+// 走 trap_common"移除——同一件事只保留一个帧类型。
 // -----------------------------------------------------------------------
-#[repr(C)]
-pub struct InterruptFrame {
-    pub rip: u64,
-    pub cs: u64,
-    pub rflags: u64,
-    pub rsp: u64,
-    pub ss: u64,
-}

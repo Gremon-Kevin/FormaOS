@@ -21,10 +21,12 @@ core::arch::global_asm!(
     ".section .text",
     ".global irq0_stub",
     "irq0_stub:",
+    "    push 0",
     "    push 32",
     "    jmp trap_common",
     ".global irq33_quiet_stub",
     "irq33_quiet_stub:",
+    "    push 0",
     "    push 33",
     "    jmp trap_common",
     // 跨核唤醒 IPI（0xF0）：与定时器向量分离。共用向量 40 时，一旦 ISR
@@ -32,50 +34,62 @@ core::arch::global_asm!(
     // 醒不过来（0005 §12.80）。独立向量保证唤醒永远可投递。
     ".global irq_ipi_stub",
     "irq_ipi_stub:",
+    "    push 0",
     "    push 240",
     "    jmp trap_common",
     ".global irq_tlb_stub",
     "irq_tlb_stub:",
+    "    push 0",
     "    push 241",
     "    jmp trap_common",
     ".global irq4_stub",
     "irq4_stub:",
+    "    push 0",
     "    push 36",
     "    jmp trap_common",
     ".global irq9_stub",
     "irq9_stub:",
+    "    push 0",
     "    push 41",
     "    jmp trap_common",
     ".global irq10_stub",
     "irq10_stub:",
+    "    push 0",
     "    push 42",
     "    jmp trap_common",
     ".global irq11_stub",
     "irq11_stub:",
+    "    push 0",
     "    push 43",
     "    jmp trap_common",
     ".global irq_msix_stub",
     "irq_msix_stub:",
+    "    push 0",
     "    push 64",
     "    jmp trap_common",
     ".global irq_msix_stub2",
     "irq_msix_stub2:",
+    "    push 0",
     "    push 65",
     "    jmp trap_common",
     ".global irq_msix_stub3",
     "irq_msix_stub3:",
+    "    push 0",
     "    push 66",
     "    jmp trap_common",
     ".global irq_ahci_msi_stub",
     "irq_ahci_msi_stub:",
+    "    push 0",
     "    push 67",
     "    jmp trap_common",
     ".global irq_xhci_msi_stub",
     "irq_xhci_msi_stub:",
+    "    push 0",
     "    push 68",
     "    jmp trap_common",
     ".global irq_virtio_net_msi_stub",
     "irq_virtio_net_msi_stub:",
+    "    push 0",
     "    push 69",
     "    jmp trap_common",
     ".global irq_apic_timer_stub",
@@ -83,6 +97,7 @@ core::arch::global_asm!(
     // AP 的 LAPIC timer / 跨核唤醒 IPI（vector 40）统一走 trap_common：
     // 与 PIT 相同的完整 TrapFrame 布局，让 ring-3 抢占走 pick_next，
     // 也让 idle 唤醒能在 trap_handler 里直接切到新入队线程。
+    "    push 0",
     "    push 40",
     "    jmp trap_common",
     // -------------------------------------------------------------------
@@ -107,25 +122,70 @@ core::arch::global_asm!(
     // -------------------------------------------------------------------
     ".global exc_pf_stub",
     "exc_pf_stub:",
-    // save error_code to global G_PF_ERROR (Rust symbol), then discard
-    "    mov rax, [rsp]",
-    "    mov qword ptr [rip + G_PF_ERROR], rax",
-    "    add rsp, 8",
+    // 有 error code 的异常：CPU 已把 error code 压在 rip 之下，stub 只需
+    // 再压 int_no（内存顺序 int_no, err, rip, cs, rflags, rsp, ss）。
+    // 旧实现先写全局 G_PF_ERROR 再丢弃 error code，既多一条写路径，又把
+    // 用户 rax 踩掉（#PF COW 重试会带着坏 rax 重试指令）。
     "    push 14",
     "    jmp trap_common",
     ".global exc_gp_stub",
     "exc_gp_stub:",
-    "    mov rax, [rsp]",
-    "    mov qword ptr [rip + G_PF_ERROR], rax",
-    "    add rsp, 8",
     "    push 13",
     "    jmp trap_common",
     ".global exc_bp_stub",
     "exc_bp_stub:",
+    "    push 0",
     "    push 3",
+    "    jmp trap_common",
+    ".global exc_de_stub",
+    "exc_de_stub:",
+    "    push 0",
+    "    push 0",
+    "    jmp trap_common",
+    ".global exc_nmi_stub",
+    "exc_nmi_stub:",
+    "    push 0",
+    "    push 2",
+    "    jmp trap_common",
+    ".global exc_of_stub",
+    "exc_of_stub:",
+    "    push 0",
+    "    push 4",
+    "    jmp trap_common",
+    ".global exc_br_stub",
+    "exc_br_stub:",
+    "    push 0",
+    "    push 5",
+    "    jmp trap_common",
+    ".global exc_ud_stub",
+    "exc_ud_stub:",
+    "    push 0",
+    "    push 6",
+    "    jmp trap_common",
+    ".global exc_nm_stub",
+    "exc_nm_stub:",
+    "    push 0",
+    "    push 7",
+    "    jmp trap_common",
+    ".global exc_df_stub",
+    "exc_df_stub:",
+    "    push 8",
+    "    jmp trap_common",
+    ".global exc_ts_stub",
+    "exc_ts_stub:",
+    "    push 10",
+    "    jmp trap_common",
+    ".global exc_np_stub",
+    "exc_np_stub:",
+    "    push 11",
+    "    jmp trap_common",
+    ".global exc_ss_stub",
+    "exc_ss_stub:",
+    "    push 12",
     "    jmp trap_common",
     ".global exc_db_stub",
     "exc_db_stub:",
+    "    push 0",
     "    push 1",
     "    jmp trap_common",
     ".global syscall_entry",
@@ -140,6 +200,7 @@ core::arch::global_asm!(
     "    push r11",       // RFLAGS = 用户 r11
     "    push 0x23",      // CS = USER_CODE_SEL (0x20|3)
     "    push rcx",       // RIP = 用户 rcx
+    "    push 0",          // err（syscall 无 error code）
     "    push 0x81",      // int_no = 0x81 —— syscall/sysret 专用标记
     // 关键：不再破坏用户参数寄存器。所有 15 GPR 原样入帧，trap_handler 依据
     //   int_no==0x81 按 System-V 约定 (rdi/rsi/rdx/r10/r8/r9) 取参。这样
@@ -170,13 +231,12 @@ core::arch::global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    // The saved frame contains 21 qwords. SysV requires RSP % 16 == 0 at the
-    // call site (the call itself pushes 8, so the callee enters at %16 == 8).
-    // After 5 CPU-pushed qwords + int_no + 15 GPRs RSP is %16 == 8 here, so
-    // reserve one alignment slot. Frame pointer (rdi) stays the original RSP;
-    // the return value in rax is still the frame base restored by `mov rsp,rax`.
+    // The saved frame contains 22 qwords (15 GPR + int_no + err + 5 CPU).
+    // 帧大小是 16 的倍数，但**嵌套内核中断**的入口 RSP 可能已经是 8 mod 16；
+    // 这里显式对齐到 16 再 call（只可能向下多用 8 字节栈），保证 callee 看到
+    // SysV 要求的 %16 == 8。
     "    mov rdi, rsp",      // rdi = &TrapFrame (System-V arg1)
-    "    sub rsp, 8",        // alignment slot: RSP % 16 == 0 before call
+    "    and rsp, -16",      // 对齐调用点（rdi 已保存帧地址）
     "    call trap_handler", // returns RSP to restore in rax
     "    mov rsp, rax",      // switch to (possibly different) kernel stack
     "    pop r15",
@@ -194,14 +254,26 @@ core::arch::global_asm!(
     "    pop rcx",
     "    pop rbx",
     "    pop rax",
-    "    add rsp, 8", // discard int_no
+    "    add rsp, 16", // discard int_no + err
     "    iretq",
     ".att_syntax prefix",
 );
 
 extern "C" {
-    pub(super) fn exc_bp_stub();
+    pub(super) fn exc_de_stub();
     pub(super) fn exc_db_stub();
+    pub(super) fn exc_nmi_stub();
+    pub(super) fn exc_bp_stub();
+    pub(super) fn exc_of_stub();
+    pub(super) fn exc_br_stub();
+    pub(super) fn exc_ud_stub();
+    pub(super) fn exc_nm_stub();
+    pub(super) fn exc_df_stub();
+    pub(super) fn exc_ts_stub();
+    pub(super) fn exc_np_stub();
+    pub(super) fn exc_ss_stub();
+    pub(super) fn exc_gp_stub();
+    pub(super) fn exc_pf_stub();
     pub(super) fn irq0_stub();
     pub(super) fn irq33_quiet_stub();
     pub(super) fn irq_ipi_stub();
@@ -241,6 +313,9 @@ pub struct TrapFrame {
     pub rax: u64,
     // pushed by stub
     pub int_no: u64,
+    /// CPU 压入的 error code（无 error code 的向量由 stub 压 0）。
+    /// 布局不变式：int_no 在低地址、err 在其上、rip 再往上。
+    pub err: u64,
     // pushed by CPU (always, in long mode)
     pub rip: u64,
     pub cs: u64,
@@ -307,6 +382,12 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                 ));
             }
         }
+    }
+    // CPU 异常（0..31）：与 IRQ/syscall 共用同一个 TrapFrame 与唯一出口。
+    // #BP/#DB 在下面的 match 里有 dbgwatch/ptrace 专用分支，这里的分发表
+    // 不含它们。
+    if f.int_no < 32 {
+        super::traps::exception(f);
     }
     // 运行速度关键：这里**不再**切到内核页目录。
     //

@@ -1662,7 +1662,12 @@ fn frame_returns_to_user(cur_rsp: u64) -> bool {
     if cur_rsp == 0 {
         return false;
     }
-    unsafe { *((cur_rsp as *const u64).add(17)) & 3 == 3 }
+    // 帧布局的唯一事实来源是 `TrapFrame`：这里曾硬编码 `add(17)`（旧 21
+    // qword 布局里的 cs）。TrapFrame 增加 err 槽后它变成 rip，内核帧的
+    // RIP 低两位可能恰好是 3 → 内核帧被当成用户帧 → pick_next 走调度 →
+    // 引导上下文(pid 0，无线程条目)被换出 → 整机停在 idle。
+    let cs_off = core::mem::offset_of!(crate::idt::TrapFrame, cs) as usize / 8;
+    unsafe { *((cur_rsp as *const u64).add(cs_off)) & 3 == 3 }
 }
 
 /// Trap entry switches user-originated work to the kernel page table. Every
@@ -4012,7 +4017,7 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             "pop rcx",
             "pop rbx",
             "pop rax",
-            "add rsp, 8",
+            "add rsp, 16", // discard int_no + err (TrapFrame 的固定两槽)
             "iretq",
             ".att_syntax prefix",
             rsp = in(reg) to_rsp,
