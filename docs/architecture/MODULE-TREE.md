@@ -654,7 +654,7 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
 
-### V16 下一步：KPTI + kmod 隔离（未开始，独立批次）
+### V16 下一步：KPTI + kmod 隔离（进行中：异常入口已统一，CR3 trampoline 未做）
 
 现状（见 `docs/modules/security-model.md`）：用户 CR3 仍包含内核高半区
 （`create_user_pd` 复制 `KERN_PML4[256..512]` 与低半区 `KERN_PD`，只清
@@ -677,6 +677,44 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 
 建议按 1→3 先做"仅 syscall 入口"的最小闭环并用 `hello/stdtest/shscript`
 回归，再扩到中断入口，最后再动驱动下沉；每一步都必须能单独回退。
+
+#### 进度（2026-11-24）
+
+**已完成：异常入口统一（第 0 步，独立可回退）**
+
+- 全部 CPU 异常（#DE/#NMI/#OF/#BR/#UD/#NM/#DF/#TS/#NP/#SS/#GP/#PF，以及
+  #DB/#BP）现在都走 `trap_common`：同一个 `TrapFrame`、唯一的出口
+  （`deliver_signals → pick_next → iretq`）。`x86-interrupt` 处理器
+  自带 iretq 的旁路已删除——KPTI 要在 iretq 前切 CR3，就不能有第二条
+  出口。
+- `TrapFrame` 增加 `err`（CPU 压入的 error code；无 error code 的向量由
+  stub 压 0）。`G_PF_ERROR` 全局槽与写它的 stub 一并删除（旧实现还会
+  在 `#PF` 重试路径踩坏用户 rax）。
+- 帧布局的唯一定义点化：`frame_returns_to_user()` 与
+  `activate_and_restore` 的出口不再硬编码 `add(17)` / `add rsp, 8`
+  （那次硬编码正是"内核帧被误判成用户帧 → 引导上下文被换出 → 整机
+  停在 idle"的根因）。
+- 回归：`hello / shell / udrvprobe / isolation` 通过。
+
+**待做（下一步，仍按 1→3）**
+
+1. 每核入口区（一个 2 MiB 槽，如 `0x5000_0000`）：入口代码页、入口栈、
+   GDT/TSS/IST 别名、per-CPU 块别名、IDT 别名；`KERN_PML4` 与每个用户
+   PD 共享该槽（PDPT[1] 标记 `PTE_KSHARED`）。
+2. `TSS.RSP0` 改指每核入口栈；入口 stub 先切 CR3，再把 6 qword 入口帧
+   搬到线程内核栈（`percpu.kernel_rsp`），然后 `jmp trap_common`（链接
+   地址，此时已是内核 CR3）。
+3. 出口：`trap_common` 尾部与 `activate_and_restore` 改为在**别名页**里
+   执行"复制 21 qword 帧到入口栈 → 按帧内 CS 决定是否 `mov cr3, ucr3`
+   → 弹寄存器 → iretq"。
+4. `switch_pd` 不再立即写 CR3，只记录每核 `ucr3`（phys|pcid）；
+   `sync_epoch()` 保持在其内部（切换前失效）。
+5. `create_user_pd` 不再复制 `KERN_PML4[256..]` 与低半区 `KERN_PD`，只保留
+   用户子树 + 入口槽。
+6. 回归（定向）：`hello / shell / udrvprobe / netdrv / smp`；KPTI 开启后
+   若 `netdrv` 失败，先查 DMA 缓冲是否仍走 `phys_win`（内核态访问）而
+   驱动侧拿到的是用户 VA。
+
 
 ### V14 内核堆大对象尺寸类（P2，2026-11-21 完成）
 
