@@ -219,7 +219,7 @@ pub(crate) fn sleep_until_deadline_restart(deadline: u64, arm_timer: bool) -> i3
     if crate::syscall::sys_signal::has_pending_unignored() {
         let _ = process::with_thread(pid, tid, |t| {
             if t.state == process::ThreadState::Blocked {
-                t.state = process::ThreadState::Running;
+                crate::sched::resume_current(t, pid, 16);
             }
             t.sleep_until = 0;
         });

@@ -222,7 +222,8 @@ fn unblock_port_recv_waiter(pid: u32) {
             crate::sched::rq_remove_all(pid, cur_tid);
             t.ipc_wait_kind = 0;
             t.ipc_wait_id = 0;
-            t.state = process::ThreadState::Running;
+            // 自唤醒回到 Running：必须同时落本核属主（幽灵态根因）。
+            crate::sched::resume_current(t, pid, 13);
         }
     }
 }
@@ -485,7 +486,7 @@ pub(super) fn sys_port_recv_timeout(
                 if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                     t.ipc_wait_kind = 0;
                     t.ipc_wait_id = 0;
-                    t.state = process::ThreadState::Running;
+                    crate::sched::resume_current(t, pid, 14);
                 }
             }
             continue;
@@ -645,7 +646,7 @@ pub(super) fn sys_sig_wait(cap_fd: u32) -> i32 {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
-                t.state = process::ThreadState::Running;
+                crate::sched::resume_current(t, pid, 15);
             }
         }
         drop(procs);

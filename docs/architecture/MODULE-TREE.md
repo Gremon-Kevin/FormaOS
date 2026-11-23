@@ -609,10 +609,15 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
    输入 3s 没人读 → `Input 0x11`；同时 dump tty/sh/login 的线程现场
    （`Input 0x12/0x13`）。现场抓到根因：**tty 线程处于 `Running + owner=0`
    的幽灵态**，`last_sched_tick` 冻结 170s，既不进 Runnable 自愈也不被任何
-   核认领 → 不读串口，输入停摆。新增不变量 `Sched 0x7b`（Running 无主）与
-   自愈 `Sched 0x7c`（无主 Running 超过 2s 按丢失就绪恢复）；`enqueue_woken`
-   强制把目标置 Runnable（发现异常时 `Sched 0x7d`）。幽灵态的具体写入点
-   仍未定位（0x7d 未命中），但恢复路径已在 12/12 连跑中消除停摆。
+   核认领 → 不读串口，输入停摆。真因是 **poll/port/signal 的"自唤醒/丢失
+   唤醒防线"只把当前线程置回 `Running`，没有恢复 `owner_cpu`**（`sys_poll`
+   的完成槽清理、`sys_ipc` 的三处自醒守卫、`sys_time` 的信号复查）。
+   修复：唯一入口 `sched::resume_current`（置 Running + 本核属主 +
+   `last_sched_tick`，非当前线程则上报 `Sched 0x7f`）；`clear_owner` 成为
+   清属主的唯一入口（Running 时上报 `Sched 0x7e`）；另保留 `Sched 0x7b`
+   （Running 无主检测）与 `0x7c`（无主 Running 超过 2s 按丢失就绪恢复）
+   作为兜底。修复后 shscript 12/12，且 **0x7b/0x7c 不再出现**（幽灵态不再
+   产生）。
 
 回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
 `timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。

@@ -418,7 +418,8 @@ fn poll_wait_clear(pid: u32, tid: u32, token: u64) {
                     t.state,
                     process::ThreadState::Blocked | process::ThreadState::Runnable
                 ) {
-                    t.state = process::ThreadState::Running;
+                    // 自唤醒回到 Running 必须带本核属主（否则幽灵态）。
+                    crate::sched::resume_current(t, pid, 12);
                 }
             }
         }

@@ -2117,7 +2117,7 @@ pub(super) fn sys_waitpid(wpid: i32, stat_ptr: u64, options: u32) -> i32 {
                     // 的"双认领防护"拒绝 → 该线程永远醒不来。现场：sh 在
                     // 等待子进程时快照为 `st=Blocked own=cpu0
                     // sleep_left=0 kind=0`，10 s 不变，提示符再也不回。
-                    t.owner_cpu = 0;
+                    crate::sched::clear_owner(t, cur_pid, 11);
                     // 标记等待类型，dump 里能直接认出来（3 = waitpid park）。
                     t.ipc_wait_kind = 3;
                     t.ipc_wait_id = 0;

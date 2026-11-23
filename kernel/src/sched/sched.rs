@@ -600,7 +600,7 @@ fn complete_pending(t: &mut process::Thread, result: i64) {
 /// Blocked：否则信号处理要一直拖到端口下一次有数据，用户态的 trap 动作
 /// 永远不执行（现场：`kill -USR1 $$` 的 `GOT-USR1` 永不出现，直到下一次
 /// 按键）。
-fn settle_pending(t: &mut process::Thread, deliverable: u64) -> bool {
+fn settle_pending(t: &mut process::Thread, pid: u32, deliverable: u64) -> bool {
     if t.pending_completion == 0 {
         return true;
     }
@@ -637,7 +637,7 @@ fn settle_pending(t: &mut process::Thread, deliverable: u64) -> bool {
             return true;
         }
         t.state = ThreadState::Blocked;
-        t.owner_cpu = 0;
+        clear_owner(t, pid, 1);
         return false;
     }
     if kind == crate::completion::KIND_POLL {
@@ -675,7 +675,7 @@ fn settle_pending(t: &mut process::Thread, deliverable: u64) -> bool {
     if crate::completion::try_take(token).is_none() {
         if crate::time::now_ns() < t.sleep_until {
             t.state = ThreadState::Blocked;
-            t.owner_cpu = 0;
+            clear_owner(t, pid, 2);
             return false;
         }
         // 定时器落账丢失的兜底：到点直接补 0。
@@ -1483,7 +1483,7 @@ pub fn tick() {
                         let tid = t.tid;
                         let ep = t.priority.saturating_add(t.prio_boost);
                         let snap = (p.pid, tid, t.owner_cpu, t.last_cpu, t.in_transit, t.last_sched_tick);
-                        t.owner_cpu = 0;
+                        clear_owner(t, p.pid, 3);
                         rq_enqueue(p.pid, tid, ep, t.vruntime);
                         if hn < healed.len() {
                             healed[hn] = snap;
@@ -1751,7 +1751,7 @@ fn stall_watchdog(now_t: u64) {
                 return false;
             }
             rq_remove_all(pid, tid);
-            t.owner_cpu = 0;
+            clear_owner(t, pid, 4);
             let ep = t.priority.saturating_add(t.prio_boost);
             rq_enqueue(pid, tid, ep, t.vruntime);
             true
@@ -2091,6 +2091,49 @@ fn clear_in_transit(me: u32) {
 /// 就把它入队到那个核、由那个核自己恢复，绝不跨核复用。
 static PARKED_ON: [AtomicU64; crate::gdt::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::gdt::MAX_CPUS];
+
+/// 清属主（唯一入口）。Running 线程不允许无属主：那会让它既不进
+/// Runnable 自愈、也不会被任何核认领（幽灵态）。违规时上报写入点，
+/// `Sched 0x7e`：a=pid|tid，b=site，c=last_sched_tick。
+pub(crate) fn clear_owner(t: &mut process::Thread, pid: u32, site: u16) {
+    if t.state == ThreadState::Running {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x7e,
+                ((pid as u64) << 32) | t.tid as u64,
+                site as u64,
+                t.last_sched_tick,
+            );
+        }
+    }
+    t.owner_cpu = 0;
+}
+
+/// 把**当前线程**从 Blocked/Runnable 拉回 Running 的唯一入口（自唤醒/
+/// 丢失唤醒防线用）。Running 必须带本核属主：只置 state 不置 owner 会留下
+/// `Running + owner=0` 的幽灵线程（tty 170s 不读串口就是这么来的）。
+/// 调用点必须确实是当前线程；否则会制造双核共栈，这里留证 `Sched 0x7f`。
+pub(crate) fn resume_current(t: &mut process::Thread, pid: u32, site: u16) {
+    let cpu = crate::percpu::cpu_id();
+    if crate::percpu::current_pid() != pid || crate::percpu::current_tid() != t.tid {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x7f,
+                ((pid as u64) << 32) | t.tid as u64,
+                site as u64,
+                cpu as u64,
+            );
+        }
+    }
+    t.state = ThreadState::Running;
+    t.owner_cpu = (cpu as u8).saturating_add(1);
+    t.last_cpu = cpu as u8;
+    t.last_sched_tick = crate::time::ticks();
+}
 
 #[inline]
 fn packed_tid(pid: u32, tid: u32) -> u64 {
@@ -2482,7 +2525,7 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             if matches!(t.state, ThreadState::Running | ThreadState::Runnable) {
                 t.state = ThreadState::Runnable;
                 // 交出 CPU：清 owner（否则下一个核会误判"已在别处运行"）。
-                t.owner_cpu = 0;
+                clear_owner(t, from_pid, 7);
                 // 本线程此刻仍在**本核**上跑（还没换栈）：置在途标记，
                 // 任何核都不得在本次切换完成前认领它（否则双核共栈）。
                 // 标记放在线程上并记下"由本核负责清"（§12.68）——每核单槽
@@ -2539,7 +2582,7 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 // 本核，但本核已经放弃它；留着会让"就绪态丢失自愈"（§12.66，
                 // 条件是 owner==0 且不在任何队列）接不住这条线程。
                 t.state = ThreadState::Runnable;
-                t.owner_cpu = 0;
+                clear_owner(t, to_pid, 5);
                 static NK: core::sync::atomic::AtomicU32 =
                     core::sync::atomic::AtomicU32::new(0);
                 if NK.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
@@ -2576,7 +2619,7 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 } else {
                     // 丢弃时同样要清 owner，交给"就绪态丢失自愈"（§12.66）
                     // 兜底；否则 owner 还指着本核，自愈扫描不会被触发。
-                    t.owner_cpu = 0;
+                    clear_owner(t, to_pid, 6);
                 }
                 return cur_rsp;
             }
@@ -2584,7 +2627,7 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             // owner 统一编码为 cpu+1（0 = 无属主）；本函数开头已把 me 定义成
             // 该标签（与下面的双认领检查同一含义）。这里不能再 +1。
             t.owner_cpu = me;
-            if !settle_pending(t, deliverable) {
+            if !settle_pending(t, to_pid, deliverable) {
                 return cur_rsp;
             }
             t.last_switch_ticks = crate::time::ticks();
@@ -2748,7 +2791,7 @@ pub fn park_current_prepare() -> bool {
             // 刚入队的条目 -> 唤醒丢失 -> 服务线程停滞 -> watchdog 误杀。
             t.state = ThreadState::Blocked;
             // 主动让出：清 owner，唤醒方才能重新调度它。
-            t.owner_cpu = 0;
+            clear_owner(t, cur_pid, 8);
             true
         } else {
             false
@@ -2885,7 +2928,7 @@ pub fn block_current_ticks(dl: u64) {
         let _ = process::with_thread(cur_pid, cur_tid, |t| {
             t.sleep_until = deadline_ns;
             t.state = ThreadState::Blocked;
-            t.owner_cpu = 0;
+            clear_owner(t, cur_pid, 9);
             // 锁序 2->3:槽锁内注册定时器,无丢失唤醒窗口
             crate::timer::add(deadline_ns, cur_pid, cur_tid);
         });
@@ -3106,7 +3149,7 @@ pub(crate) fn enqueue_woken(t: &mut process::Thread, pid: u32, me: u32) -> bool 
     t.state = ThreadState::Runnable;
     // 唤醒后不归属任何核：留着旧 owner 会让认领/激活路径把它当成
     // "另一核正在跑"，现场就是 `Runnable + owner=cpuN + 不在队列` 的丢失。
-    t.owner_cpu = 0;
+    clear_owner(t, pid, 10);
     let prio = t.priority.saturating_add(t.prio_boost);
     let target_cpu = if affinity_ok(t.affinity, me) {
         me
@@ -3769,7 +3812,7 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
             // 命中，于是合法线程被反复拒绝激活 → 启动直接卡死
             // （现场：DOUBLE-CLAIM=3、[tty]/[login] 一行都没打）。
             // 该防线已移除；双核共栈要另找无歧义的判据。
-            if !settle_pending(t, deliverable) {
+            if !settle_pending(t, pid, deliverable) {
                 return false;
             }
             if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
