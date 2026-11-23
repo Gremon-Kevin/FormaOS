@@ -568,12 +568,25 @@ fn capture_subst(inner: &[u8]) -> Vec<u8> {
     let mut buf = [0u8; 1024];
     loop {
         let n = unsafe { libc::read(fds[0], buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
+        if n == 0 {
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
-        if out.len() > 128 * 1024 {
+        if n < 0 {
+            // 被信号（SIGCHLD/WINCH 等）打断时继续读；旧实现把 EINTR 当成
+            // EOF，命令替换偶发只剩前一段输出（现场：`SUB2-one two-END`
+            // 变成只有 `SUB2-one`）。
+            let e = unsafe { *libc::__errno_location() };
+            if e == 4 {
+                continue;
+            }
             break;
+        }
+        // 超过上限仍继续读（丢弃多余数据），否则子进程写满管道会阻塞，
+        // 父进程的 waitpid 永远等不到它。
+        if out.len() < 128 * 1024 {
+            let room = 128 * 1024 - out.len();
+            let take = (n as usize).min(room);
+            out.extend_from_slice(&buf[..take]);
         }
     }
     unsafe { libc::close(fds[0]) };

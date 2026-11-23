@@ -627,15 +627,28 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
    确认投递本身正常。sysmgr/init 的 `started ... pid=N` 改为一次 write，
    测试解析器同时去掉 `[EV]` 四行块再匹配（`fpmd_kill` 曾因事件插进
    `pid=` 与数字之间误判"未启动"）。
+8. **首个完整 soak 的 2 个失败（48/50）**：
+   * `fpm install` 偶发 `kernel commit failed: EIO`：fpmd 用
+     write(tmp)+rename 持久化，RPC 回复后内核立刻重读注册表，RedoxFS 的
+     stat 大小/可见性有一个极短窗口，偶发读到旧/短文件 → `reload()` EIO。
+     修复：fpmd 写完 `sync_all` 再 rename；内核 `reload()` 做 3 次有界重试
+     （2ms spin），全失败才 EIO 并上报失败阶段 `Vfs 0x55`
+     （1=stat 2=read 3=decode 4=短读）。
+   * `shscript` 偶发缺 `SUB2-one two-END`：命令替换的读循环把 `read()`
+     返回 `EINTR` 当成 EOF，截断子进程输出。修复：EINTR 重试；超过 128KiB
+     仍继续排空（只丢弃多余数据），避免子进程写满管道后 waitpid 死等。
+   * `stdtest` 偶发 `VGA missing cwd=`：串口里该行完整存在且全部 PASS，
+     VGA 文本面在 framebuffer/tty 接管后不保证镜像。测试改为断言串口
+     （权威文本源），不再依赖 VGA。
 
 回归（本机 TCG，`-m 512M` 用例）：`udrvprobe` 20/20、`fpm` 连续 32/32、
 `timedwaitprobe` 24/24、核心 19 用例整批 19/19；`node build.js check` 通过。
 低频问题改用概率门禁：`node tools/soak.js`（核心 19×10 + fpm×20 +
 udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 
-仍有低频残余（如实记录）：无。原先的 `kill -TERM $$` trap 丢失已由第 7 项
-修复（shscript 24/24 两轮），幽灵态已由第 6 项根因修复（0x7b/0x7c 不再
-出现）。下一步是独立的架构批次：KPTI + kmod 隔离、独立 IOVA 空间。
+首个完整 soak：**48/50**（core 9/10、fpm 19/20、udrvprobe 20/20），两个失败
+已由第 8 项修复；修复后 `fpm` 17/17、`shscript` 17/17、核心 19/19。复跑完整
+soak 作为最终门禁。下一步是独立的架构批次：KPTI + kmod 隔离、独立 IOVA 空间。
 
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。

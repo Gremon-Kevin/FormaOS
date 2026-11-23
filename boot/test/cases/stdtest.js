@@ -1,6 +1,8 @@
 // boot/test/cases/stdtest.js - real Rust std regression
 // Covers stdout, args/env, cwd, fs metadata, allocation, and time.
-const { Vm, vgaHas, noCrash, waitScreen, promptOk } = require('../testlib');
+// 串口是权威文本源：VGA 文本面在 framebuffer/tty 接管后偶发不镜像，
+// 曾把一次完整 PASS 的运行误判成 `cwd=` 缺失。
+const { Vm, serialHas, noCrash, waitScreenOrSerial } = require('../testlib');
 
 module.exports = {
   name: 'stdtest',
@@ -9,20 +11,19 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
     await vm.line('stdtest');
-    const g = await waitScreen(vm, '[stdtest] done', 20000);
+    await waitScreenOrSerial(vm, '[stdtest] done', 20000);
     noCrash(vm);
-    vgaHas(g, '[stdtest] starting');
-    vgaHas(g, '[stdtest] args: PASS');
-    vgaHas(g, '[stdtest] env: PASS');
-    vgaHas(g, '[stdtest] cwd=');
-    vgaHas(g, '[stdtest] fs: PASS');
-    vgaHas(g, '[stdtest] stat: PASS');
-    vgaHas(g, '[stdtest] alloc: PASS');
-    vgaHas(g, '[stdtest] time: PASS');
-    vgaHas(g, '[stdtest] mmap-alloc: PASS');
-    vgaHas(g, '[stdtest] done');
-    // 提示符认 Powerline（sh 默认，结尾没有 `#`），见 0005 §12.69。
-    promptOk(g);
+    const s = vm.serial();
+    serialHas(s, '[stdtest] starting');
+    serialHas(s, '[stdtest] args: PASS');
+    serialHas(s, '[stdtest] env: PASS');
+    serialHas(s, '[stdtest] cwd=');
+    serialHas(s, '[stdtest] fs: PASS');
+    serialHas(s, '[stdtest] stat: PASS');
+    serialHas(s, '[stdtest] alloc: PASS');
+    serialHas(s, '[stdtest] time: PASS');
+    serialHas(s, '[stdtest] mmap-alloc: PASS');
+    serialHas(s, '[stdtest] done');
     await vm.stop();
   },
 };

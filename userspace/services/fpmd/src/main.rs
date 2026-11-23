@@ -12,6 +12,7 @@
 //! 记录编码由 `bundle-core::record` 提供（与内核同一实现）。
 
 use core::mem::size_of;
+use std::io::Write;
 use std::sync::Mutex;
 
 use abi::ipc;
@@ -143,7 +144,14 @@ fn persist(reg: &mut BundleRegistry) -> Result<(), i32> {
     reg.sequence = reg.sequence.saturating_add(1);
     let bytes = bundle_core::codec::encode_registry(reg);
     let tmp = "/Config/fpm/registry.db.tmp";
-    std::fs::write(tmp, &bytes).map_err(|_| bundle_core::errno::EIO)?;
+    {
+        // 写完先 fsync 再 rename：内核在 commit RPC 回复后立刻重读注册表，
+        // 只写进用户侧缓冲/未落盘时会让它读到旧的或短的文件（现场：
+        // `fpm install` 偶发 `kernel commit failed: EIO`）。
+        let mut f = std::fs::File::create(tmp).map_err(|_| bundle_core::errno::EIO)?;
+        f.write_all(&bytes).map_err(|_| bundle_core::errno::EIO)?;
+        f.sync_all().map_err(|_| bundle_core::errno::EIO)?;
+    }
     std::fs::rename(tmp, REGISTRY_PATH).map_err(|_| bundle_core::errno::EIO)
 }
 
