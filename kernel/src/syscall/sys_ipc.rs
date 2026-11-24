@@ -421,18 +421,18 @@ pub(super) fn sys_port_recv_timeout(
     // 本函数返回（成功/超时/错误）时清零。
     let pid0 = sched::current_pid();
     let tid0 = crate::sched::current_tid();
+    // 截止点沿用历史语义：`deadline_ns_from_ticks()` 是"剩余 tick→剩余 ns"
+    // 的相对换算，频繁唤醒下每次重放都会把它刷新成 now+timeout（限时等待
+    // 不真正到期）。honor 绝对 deadline 需要先修消费方对 EAGAIN 的处理：
+    // 实测会让 `volumes` 的 USB 卷写入失败（见 MODULE-TREE V18 遗留）。
+    // 端口事件模式不依赖超时（有事件就返回），所以仍可用。
     let start_tick = process::with_thread(pid0, tid0, |t| t.ipc_block_tick).unwrap_or(0);
     if timeout_ms == 0 {
         process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
     }
     let deadline = if timeout_ms > 0 {
-        // 注意：`deadline_ns_from_ticks` 是"剩余 tick → 剩余 ns"的**相对**
-        // 换算（内部会再 `now_ns()` + ...），不能用来把历史 tick 变成绝对
-        // 截止点——那样每次重放都会得到 now+timeout，截止点永远推后。
-        // 这里直接按 tick 的 10ms 粒度换算成与 `now_ns()` 同尺度的绝对 ns。
         let dl = if start_tick != 0 {
-            start_tick
-                .saturating_mul(10_000_000)
+            crate::time::deadline_ns_from_ticks(start_tick)
                 .saturating_add(timeout_ms as u64 * 1_000_000)
         } else {
             crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000)

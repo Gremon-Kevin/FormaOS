@@ -394,14 +394,12 @@ fn init() -> Option<Dev> {
         return None;
     };
     let isr = isr_base + caps.isr.offset as usize;
-    // 端口事件模式：内核把该设备 IRQ 变成本端口上的 1 字节消息，
-    // 驱动用 port_recv_timeout 做**有界**等待（截止点跨重放保持）。
-    let irq_port = unsafe { port_create(0) };
-    let irq = if irq_port >= 0 {
-        unsafe { udrv_irq_subscribe(bdf as u32, irq_port) }
-    } else {
-        -1
-    };
+    // thread-wake 模式：内核配置 MSI-X 后唤醒 `SYS_UDRV_IRQ_WAIT`。
+    // 端口事件模式（`port_fd != 0`）内核侧已实现，但 honor 绝对 deadline 会
+    // 让 USB 卷路径的 EAGAIN 处理出错（见 MODULE-TREE V18 遗留），驱动侧
+    // 暂不启用。
+    let irq_port: i64 = 0;
+    let irq = unsafe { udrv_irq_subscribe(bdf as u32, 0) };
     let device = match caps.device {
         Some(c) => {
             let Some(base) = bars.get(&info, c.bar) else {
@@ -760,20 +758,9 @@ fn main() {
                     }
                 }
                 if d.irq >= 0 {
-                    let mut ev = [0u8; 1];
-                    let n = unsafe {
-                        libsystem::api::port_recv_timeout(
-                            d.irq_port,
-                            ev.as_mut_ptr(),
-                            1,
-                            core::ptr::null_mut(),
-                            0,
-                            5,
-                        )
-                    };
-                    if n >= 1 && !irq_seen {
+                    if unsafe { libsystem::api::udrv_irq_wait(5) } == 1 && !irq_seen {
                         irq_seen = true;
-                        klog("[netdrv] irq port event path active\n");
+                        klog("[netdrv] irq wake path active\n");
                     }
                 } else {
                     sleep_ms(5);
