@@ -14,7 +14,7 @@
                 Process.privilege_locked: bool
 审计            audit.rs 环形缓冲（按 AUDIT_* 过滤）
 随机            security/entropy.rs ChaCha20（SYS_GETRANDOM）
-硬件加固        CR4.SMEP（已启用）；SMAP/KPTI 暂未启用
+硬件加固        CR4.SMEP + KPTI（已启用）；SMAP 暂未启用
 ```
 
 安全决策的单一口径：
@@ -127,12 +127,15 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
 
 ## 8. 硬件/内核加固现状
 
-- **SMEP 已启用**（`vmm::enable_smep`，CR4 bit 20）。`create_user_pd`/COW
-  克隆保持内核低恒等区与高半区 supervisor，故不再需要 4K 拆分。
+- **SMEP 已启用**（`vmm::enable_smep`，CR4 bit 20）。
 - **SMAP 未启用**：`vmm::detect_smap` 仍只报告。用户拷贝当前经 `phys_win`
   高端别名完成（不是直接解引用用户 VA），但尚未完成全量异常表/stac-clac
   审计，故不贸然开启。
-- **KPTI 未启用**：用户 CR3 仍包含内核高半区，换取 syscall 不切 CR3 的速度。
+- **KPTI 已启用**（2026-11-24）：用户 CR3 只含用户子树 + 一棵共享的
+  supervisor 入口白名单子树（入口代码/IDT/每核入口栈/GDT+TSS+IST/PerCpu
+  块）；内核高半区直映射、低 1 GiB 恒等映射、MMIO 窗口都不在用户 CR3 里。
+  入口先切内核 CR3，出口把 iret 帧复制到每核入口栈后切回 `ucr3` 再 iretq。
+  代价是每次进入/离开内核各一次 CR3 写（PCID 保留用户 TLB）。
 - `.kmod` 仍为 ring-0、无签名；本版本安全模型不覆盖模块供应链。
 - 无 MAC/LSM/seccomp；沙箱是进程级自愿限制，不是内核强制隔离。
 
@@ -144,6 +147,6 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
 4. `SB_NO_EXEC` 不是 JIT 沙箱：已映射的可执行页仍可执行；它阻止新的
    exec/RTLD/PROT_EXEC 映射。
 5. 沙箱路径规则只覆盖 `/dev`、`/sys` 与 FS 写操作，没有 per-path allowlist。
-6. SMAP/KPTI、模块签名、MAC 是下一阶段工作。
+6. SMAP、模块签名、MAC 是下一阶段工作。
 7. PCID 回绕不冲刷、跨核 TLB shootdown 缺失仍属内存安全待修项，不因本层
    的 cap/sandbox 改进而消失。
