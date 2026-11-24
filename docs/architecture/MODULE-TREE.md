@@ -725,7 +725,29 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
    若 `netdrv` 失败，先查 DMA 缓冲是否仍走 `phys_win`（内核态访问）而驱动侧
    拿到的是用户 VA。
 
-#### 已尝试一次，未合入（分支 `kti-wip`，2026-11-24）
+#### 已完成并合入（2026-11-24，`41be7cf`）：KPTI 全量接入
+
+- 用户 PD 只保留用户子树 + 一棵**共享入口白名单子树**（入口代码页 / IDT /
+  每核入口栈 / 每核 GDT+TSS+IST / 每核 PerCpu 块，全部 supervisor 且
+  `PTE_KSHARED`）；不再复制内核高半区、低 1 GiB 恒等映射、MMIO 窗口。
+- 入口：syscall 先切 CR3 再碰内核栈；中断先切 CR3 再把硬件帧搬到线程内核栈；
+  ring0 帧做**幂等**切换（出口窗口里被 NMI/中断打断时安全）。
+- 出口唯一：`kti_return_frame` —— ring3 帧复制 22 qword 到每核入口栈，再
+  `mov cr3, ucr3`，在入口栈上弹寄存器 + `iretq`。
+- `TSS.RSP0` = 每核入口栈；`set_kernel_stack()` 只记 `percpu.kernel_rsp`；
+  `switch_pd` 内核态只记 `ucr3`，不写 CR3。
+- **关键根因**（早期所有"随机静默死亡"都来自这里）：`kcr3` 还没配置时
+  （`kti::init` 之前，或 AP 尚未 `init_cpu`）也会执行 `mov cr3, kcr3` →
+  CR3=0 → 下一条指令三重故障。现在所有入口分支都先 `test kcr3` 再切。
+- 附带加固：`pmm::reserve_kernel_image()` 把镜像 + bss 从 PMM 剔除
+  （加载器只保留文件映像）。
+- 回归：`hello shell udrvprobe isolation netdrv netdrv_kill forktest shscript
+  fpm fputest pagestress ptracestress schedstress lockstress shmstress` 全绿；
+  `sigrepro` 在 master 上同样失败（历史 VGA 抓屏断言，与本改无关）。
+
+以下为合并前的排查记录（历史，保留以说明为什么最初会失败）。
+
+#### 第一次尝试（未合入时的记录，2026-11-24）
 
 按上面的"入口页白名单"方案实现了**完整** CR3 切换（入口先切 CR3、中断帧搬到
 线程栈、出口复制到入口栈再切 ucr3；用户 PD 去掉内核高半区/低恒等/MMIO；
