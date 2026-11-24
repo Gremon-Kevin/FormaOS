@@ -908,16 +908,16 @@ kernel
 | 挂载表 / 后端注册 | **V2+V3 完成** | `vfs_mount` 单一 owner；内置/服务后端均注册；缺席 = ENODEV |
 | 页缓存 / demand mmap / inode 身份 / `mount(2)` | **完成** | 页缓存共用；文件 mmap 缺页回填；unlink 后 fd 可读写；`SYS_MOUNT/UMOUNT` 动态挂载表 |
 | V8 并发（锁/中断/重放） | **基本完成** | 进程槽数组 + pid 索引，热路径单槽锁；`clock_nanosleep`/READ/有界 poll 完成槽；RPC 回复端口事件驱动；分发期间 IF=1；FPM 收尾事件 |
-| V9 安全（能力/SMAP/kmod） | **部分** | 能力优先 + SMAP 已启用；kmod 仍为 SHA-256 清单固定（无 ed25519/ring-0） |
+| V9 安全（能力/SMAP/kmod） | **部分** | 能力模型已落地；**SMAP 未启用**（`detect_smap` 只报告，见 security-model §8）；kmod 走 Ed25519 签名清单（公钥编译期嵌入）+ `/System` 只读，仍是 ring-0 |
 | V11 TLB/PCID | **完成** | `mm/tlb.rs`：epoch + 0xF1 IPI + 惰性失效；PCID 回绕前整表冲刷；帧 50ms 宽限回收；伪缺页重试 |
 | V12 SMP 停摆 | **完成** | `idle_loop` 先置 in_idle 再查队列，消除唤醒 IPI 丢唤醒窗口；stuck 取证事件 Sched 40–43 |
 | V10 POSIX 上限 | **完成** | env 128K(Vec)/进程名 64/PATH 4096/主栈 8M 按需/pthread 2M/shell args 128；`v10probe` |
 | V13 表分发 + 唤醒收敛 | **完成** | `match nr as u32` 跳转表 + 越界 ENOSYS；`enqueue_woken` 唯一唤醒尾；就绪队列入队去重；`yield_current` 停驻前 `clear_in_transit` |
 | V14 大对象堆 | **完成** | 空闲链切分 + 尺寸类扩到 8192；大对象 per-CPU 杂志（4 块/类，批量 2）；启动自检强制命中 |
 | V15 信号打断阻塞读 | **完成** | `settle_pending` 按 EINTR 结束端口读；`interrupted_restart` 让 pty/stdin 读把 EINTR 交回用户态；激活路径补 `deliver_signals`；`sigintrprobe` |
-| V16 KPTI + kmod 隔离 | **未开始** | 入口 trampoline/入口栈/CR3+PCID 切换/驱动下沉；设计要点见 V16 节 |
-| V17 IOMMU 受限域 | **完成** | 单 owner + fail-closed 释放（P=0）+ SLPT 表页回收；DID 位图；AW=0；规范的全局/域选择性失效 + fence；解除映射；2 MiB 大页；`CAP.FRO` fault record；启动隔离自检；`udrvprobe` 生命周期回归。独立 IOVA 空间因设备侧无包暂缓（见 V17 遗留） |
-| V18 设备所有权 | **完成** | IOKit 风格 grant/claim/release：devmgr 写策略、驱动按进程名 claim、一个 BDF 一个 owner；四个硬件 syscall 强制 owner；退出自动撤销；内置 virtio-net→netdrv personality；DMA free/sync；bind 时按 PCI 基类授权。中断→端口因重放活锁回退为 ENOSYS（见 V18 遗留） |
+| V16 KPTI + kmod 隔离 | **完成** | 用户 CR3 只留用户子树 + 共享 supervisor 入口白名单子树（入口代码/IDT/每核入口栈/GDT+TSS+IST/PerCpu，`PTE_KSHARED`）；入口切 CR3、出口复制帧到入口栈再载 `ucr3`；出口窗口 `cli`；根因 `kcr3=0` 守卫见 V16 节。kmod 分层按 macOS 定案（主机控制器 ring-0，类驱动用户态） |
+| V17 IOMMU 受限域 | **完成** | 单 owner + fail-closed 释放（P=0）+ SLPT 表页回收；DID 位图；AW=0；规范的全局/域选择性失效 + fence；解除映射；2 MiB 大页；`CAP.FRO` fault record；启动隔离自检；`udrvprobe` 生命周期回归。独立 IOVA（内核侧）完成：域内分配器/非 identity 映射/DMA_FREE 归还/2 MiB 折叠；驱动域默认 identity，设备侧切换见 V17 遗留 |
+| V18 设备所有权 | **完成** | IOKit 风格 grant/claim/release：devmgr 写策略、驱动按进程名 claim、一个 BDF 一个 owner；四个硬件 syscall 强制 owner；退出自动撤销；内置 virtio-net→netdrv personality；DMA free/sync；bind 时按 PCI 基类授权；**中断→端口已完成**（IRQ 只做原子计数，端口等待合成 1 字节事件，截止点跨重放保持），netdrv 已切端口模式端到端验证 |
 | V19 调度器 FPU 保存 | **完成** | `activate_and_restore` 补上切出线程的 `fpu_save`（此前只有 `pick_next`）；`FRESH_FPU_STATE` 改为真实硬件初始映像；`yield_current`/自唤醒路径补写 `kstack_rsp`；`svc_wait_reply` 改 10ms 有界轮询并清等待起点。包校验用 `sha2` 的 `force-soft`（本机 QEMU SHA-NI 结果不稳定）；fpm 回归改用 512M。后续同日修掉四个残留停摆根因：xHCI 仅在 HCE/HSE 时复位（此前无 HID 报表就每 10s 复位，根盘在同一条 USB 控制器上）、PCI CF8/CFC 加锁 + 64 位 BAR 配对 + RSVD #PF 不再当 stale TLB、`CLOCK_REALTIME` 换秒不再回跳（单调锚点插值）、有界 poll 内层循环补截止检查。回归：udrvprobe 20/20、fpm 32/32、timedwaitprobe 24/24、核心 19/19 |
 | FPM C2/C3 | **完成** | `fpm` 端到端 PASS（doctor/install/run/verify/disable/tamper/list/remove/lease） |
 

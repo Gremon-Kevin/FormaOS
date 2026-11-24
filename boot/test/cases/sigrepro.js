@@ -1,5 +1,6 @@
 // boot/test/cases/sigrepro.js — SIGCHLD→SignalStream 最小复现(50 轮)
-const { Vm, vgaHas, noCrash, waitPrompt } = require('../testlib');
+// 同 stdtest：VGA 文本面偶发不镜像，串口才是权威文本源。
+const { Vm, serialHas, noCrash, waitPrompt } = require('../testlib');
 
 module.exports = {
   name: 'sigrepro',
@@ -12,10 +13,10 @@ module.exports = {
     await vm.type('sigrepro');
     await vm.key('ret');
     await waitPrompt(vm, 120000, { text: before.text, serial: beforeSerial });
-    const g = await vm.vga();
     noCrash(vm);
-    vgaHas(g, 'sigrepro: 50 rounds ok');
-    vgaHas(g, 'sigrepro done');
+    const s = vm.serial().slice(beforeSerial.length);
+    serialHas(s, 'sigrepro: 50 rounds ok');
+    serialHas(s, 'sigrepro done');
     await vm.stop();
   },
 };

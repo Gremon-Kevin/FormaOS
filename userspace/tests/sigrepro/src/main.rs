@@ -52,7 +52,19 @@ fn main() {
         }
         let mut fds = [libc::pollfd { fd: rx, events: libc::POLLIN, revents: 0 }];
         let t0 = std::time::Instant::now();
-        let pr = unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) };
+        // 信号在 poll 期间到达时 poll 返回 EINTR 是**正确**语义（handler 已经
+        // 把 siginfo 写进 socketpair）——真实调用方（sudo-rs）同样在这里重试。
+        // 旧断言把 EINTR 当失败，属测试自身过严。
+        let pr = loop {
+            let p = unsafe { libc::poll(fds.as_mut_ptr(), 1, 5000) };
+            if p < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if errno == 4 && t0.elapsed().as_millis() < 5000 {
+                    continue;
+                }
+            }
+            break p;
+        };
         let dt = t0.elapsed().as_millis();
         if pr <= 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
