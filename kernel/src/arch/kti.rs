@@ -1,0 +1,249 @@
+// kernel/src/arch/kti.rs — KPTI 入口页白名单。
+//
+// 目标：用户 CR3 不再包含内核映射（PML4[256..] 直映射、低 1 GiB 恒等映射、
+// MMIO 窗口）。系统调用/中断进入内核的第一段代码、以及返回用户态的最后
+// 一段代码，必须在"用户 CR3"下也能取指/读写，所以只把这些页按**链接地址**
+// 以 supervisor 身份映射进每个用户 PD 的低半区：
+//
+//   * `.text.kti`（stub / syscall 入口 / trap_common 尾部 / kti_return_frame）
+//   * IDT 页
+//   * 每核入口栈（TSS.RSP0 指向它，CPU 压入口帧用）
+//   * 每核 GDT+TSS+IST 页（CPU 读描述符/TSS）
+//   * 每核 PerCpu 块页（GS 基址指向它，入口读 kernel_rsp / kcr3 / ucr3）
+//
+// 这些页在 2 MiB 槽里其余 PTE 全为 0（不映射）。整棵子树 `PTE_KSHARED`，
+// 一次分配、所有用户 PD 共用；COW 克隆/释放看到 KSHARED 整级跳过，因此
+// 不会给内核页加 `PTE_USER`，也不会回收共享表页。
+//
+// 线程内核栈、内核堆、直映射**不**在白名单里：它们只在系统 CR3 下可见。
+// 入口把硬件帧搬到线程内核栈后立刻 `mov cr3, ucr3`；出口反过来先把帧复制
+// 到入口栈再切 CR3。
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::gdt::MAX_CPUS;
+
+/// 每核入口栈（一页足够：入口只压 7 qword + 5 个临时寄存器）。
+const ENTRY_STACK_BYTES: usize = 4096;
+
+#[repr(C, align(4096))]
+struct EntryStackMem([u8; ENTRY_STACK_BYTES]);
+
+static ENTRY_STACKS: [EntryStackMem; MAX_CPUS] =
+    [const { EntryStackMem([0; ENTRY_STACK_BYTES]) }; MAX_CPUS];
+
+/// 共享入口子树：PML4[0] → PDPT[0] 指向这张 PD（覆盖 0..1 GiB）。
+#[repr(C, align(4096))]
+struct PageTable([u64; 512]);
+
+static mut ENTRY_PD: PageTable = PageTable([0; 512]);
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static KCR3: AtomicU64 = AtomicU64::new(0);
+
+/// 白名单已覆盖的核数（= 在线核数，上限 MAX_CPUS）。
+static COVERED_CPUS: AtomicU64 = AtomicU64::new(0);
+
+const PAGE: u64 = 4096;
+const PTE_PRESENT: u64 = 1 << 0;
+const PTE_WRITABLE: u64 = 1 << 1;
+const PTE_GLOBAL: u64 = 1 << 8;
+const PTE_KSHARED: u64 = 1 << 10;
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+extern "C" {
+    static __kti_text_start: u8;
+    static __kti_text_end: u8;
+    fn kti_return_frame();
+}
+
+/// 统一出口：`rsp` 指向一个 TrapFrame；由汇编决定是否切回用户 CR3。
+pub unsafe fn return_to_frame(rsp: u64) -> ! {
+    core::arch::asm!(
+        "mov rsp, {rsp}",
+        "jmp {f}",
+        rsp = in(reg) rsp,
+        f = sym kti_return_frame,
+        options(noreturn),
+    )
+}
+
+/// `rip` 是否落在入口/出口代码（`.text.kti`）里。
+pub fn in_entry_text(rip: u64) -> bool {
+    let start = (&raw const __kti_text_start) as u64;
+    let end = (&raw const __kti_text_end) as u64;
+    rip >= start && rip < end
+}
+
+/// 诊断：用户态缺页时，确认"被解析的 PD"就是"出口将要装进 CR3 的 PD"。
+/// 两者不一致 = ucr3 记账漏了某条调度路径（会在 iretq 上反复重入）。
+pub fn probe_pf(cr2: u64) {
+    if !enabled() {
+        return;
+    }
+    let have = crate::percpu::ucr3() & !0xFFF;
+    let pid = crate::sched::current_pid();
+    let want = crate::process::try_with_table(|procs| {
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.page_dir.phys)
+    })
+    .flatten();
+    if let Some(want) = want {
+        if want != 0 && have != want {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::diag::emit(
+                    crate::diag::Domain::Mm,
+                    0x0C,
+                    pid as u64,
+                    have,
+                    want,
+                );
+                crate::diag::emit(crate::diag::Domain::Mm, 0x0D, cr2, 0, 0);
+            }
+        }
+    }
+}
+
+/// 首次进入用户态：构造初始帧后走同一个出口（会切 ucr3 再 iretq）。
+pub fn enter_user(entry: u64, user_stack: u64) -> ! {
+    let mut f: crate::idt::TrapFrame = unsafe { core::mem::zeroed() };
+    f.rip = entry;
+    f.cs = crate::gdt::USER_CODE_SEL as u64;
+    f.rflags = 0x202;
+    f.rsp = user_stack;
+    f.ss = crate::gdt::USER_DATA_SEL as u64;
+    unsafe { return_to_frame(&mut f as *mut crate::idt::TrapFrame as u64) }
+}
+
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
+pub fn pd_phys() -> u64 {
+    (&raw const ENTRY_PD) as u64
+}
+
+/// 白名单覆盖到的核数（调试/说明用）。
+pub fn covered_cpus() -> u64 {
+    COVERED_CPUS.load(Ordering::Relaxed)
+}
+
+/// 首次初始化（BSP，PMM/页表已就绪、尚未进入用户态）。
+///
+/// 只建**共享入口子树**；每核字段在 `init_cpu` 里填（prepare/AP 上线时）。
+pub fn init() {
+    if enabled() {
+        return;
+    }
+    let kern = crate::vmm::kern_pml4_phys();
+    KCR3.store(kern, Ordering::Relaxed);
+
+    // 1. 入口代码页（`.text.kti` 整段）。
+    let start = (&raw const __kti_text_start) as u64;
+    let end = (&raw const __kti_text_end) as u64;
+    map_range(start, end, false);
+    // 2. IDT。
+    let (idt, idt_len) = crate::idt::idt_range();
+    map_range(idt, idt + idt_len as u64, false);
+    // 3. 入口栈。
+    let stacks = ENTRY_STACKS.as_ptr() as u64;
+    map_range(
+        stacks,
+        stacks + (MAX_CPUS * ENTRY_STACK_BYTES) as u64,
+        true,
+    );
+    ENABLED.store(true, Ordering::Release);
+    crate::diag::emit(
+        crate::diag::Domain::Boot,
+        0x0B,
+        start,
+        end,
+        crate::vmm::kern_pml4_phys(),
+    );
+}
+
+/// 为某个 CPU 把 per-CPU 白名单页（GDT/TSS/IST + PerCpu 块）映射进共享子树，
+/// 并填该核的 `kcr3 / entry_top` 与 TSS.RSP0。
+///
+/// 必须在 prepare()/AP 上线后调用；可重复调用（幂等）。
+pub fn init_cpu(cpu: u32) {
+    if !enabled() {
+        return;
+    }
+    let id = cpu as usize;
+    if id >= MAX_CPUS {
+        return;
+    }
+    let (g, glen) = crate::gdt::slot_range(id);
+    map_range(g, g + glen as u64, true);
+    let (p, plen) = crate::percpu::slot_range(id);
+    map_range(p, p + plen as u64, true);
+
+    let top = entry_stack_top(cpu);
+    crate::percpu::set_cpu_kti(id, KCR3.load(Ordering::Relaxed), top);
+    crate::gdt::set_tss_rsp0(id, top);
+
+    let n = (id + 1) as u64;
+    let mut cur = COVERED_CPUS.load(Ordering::Relaxed);
+    while cur < n {
+        match COVERED_CPUS.compare_exchange_weak(
+            cur,
+            n,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(c) => cur = c,
+        }
+    }
+}
+
+pub fn entry_stack_top(cpu: u32) -> u64 {
+    let base = ENTRY_STACKS.as_ptr() as u64;
+    base + ((cpu as usize + 1) * ENTRY_STACK_BYTES) as u64 - 16
+}
+
+/// 把 [start, end) 逐页映射进共享入口子树（supervisor）。
+///
+/// 内核镜像/静态数据在低 1 GiB 恒等区，虚拟地址即物理地址。
+fn map_range(start: u64, end: u64, writable: bool) {
+    let mut page = start & !(PAGE - 1);
+    let stop = (end + PAGE - 1) & !(PAGE - 1);
+    while page < stop {
+        map_page(page, page, writable);
+        page += PAGE;
+    }
+}
+
+fn map_page(va: u64, phys: u64, writable: bool) {
+    assert!(va < 0x4000_0000 && phys < 0x4000_0000, "[KTI] page outside identity window");
+    let pd = &raw mut ENTRY_PD;
+    let pd = unsafe { &mut *pd };
+    let i2 = ((va >> 21) & 0x1FF) as usize;
+    let i1 = ((va >> 12) & 0x1FF) as usize;
+    if pd.0[i2] & PTE_PRESENT == 0 {
+        let pt = crate::pmm::alloc_kind(crate::pmm::FrameKind::Table)
+            .expect("[KTI] no frame for entry page table");
+        crate::pmm::count_table_page(1);
+        unsafe {
+            core::ptr::write_bytes(crate::vmm::phys_win(pt) as *mut u64, 0, 512);
+        }
+        // 共享子树：KSHARED 让 COW 克隆/释放整级跳过。
+        pd.0[i2] = pt | PTE_PRESENT | PTE_WRITABLE | PTE_KSHARED;
+    }
+    assert!(
+        pd.0[i2] & (1 << 7) == 0,
+        "[KTI] entry range collides with a huge page"
+    );
+    let pt_phys = pd.0[i2] & ADDR_MASK;
+    let pt = unsafe { &mut *(crate::vmm::phys_win(pt_phys) as *mut [u64; 512]) };
+    let mut flags = PTE_PRESENT | PTE_GLOBAL;
+    if writable {
+        flags |= PTE_WRITABLE;
+    }
+    pt[i1] = (phys & ADDR_MASK) | flags;
+}

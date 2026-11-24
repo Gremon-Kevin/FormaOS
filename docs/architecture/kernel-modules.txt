@@ -38,6 +38,7 @@ heap
 oom
 debug
 dbgwatch
+kti
 
 # --- L0 观测与诊断：唯一事件出口 ---
 diag

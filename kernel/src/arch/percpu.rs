@@ -9,7 +9,6 @@
 // syscall_entry(汇编) 会读 gs:[PERCPU_KRSP] 拿到内核栈顶、把用户 RSP 暂存到
 // gs:[PERCPU_USER_RSP]，故这两个字段的偏移必须与汇编常量一致。
 
-use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -29,6 +28,12 @@ pub struct PerCpu {
     pub user_rsp_save: u64, // 0x08
     pub cpu_id: u32,        // 0x10
     pub _pad: u32,
+    // KPTI 入口只依赖下面 4 个固定偏移（见 kti.rs 顶部说明）。顺序改动
+    // 必须同步 idt_entry.rs 的汇编常量。
+    pub kcr3: u64,          // 0x18 内核 PML4 物理地址（入口切 CR3 用）
+    pub ucr3: u64,          // 0x20 当前线程用户 PD | PCID（出口切回用）
+    pub entry_top: u64,     // 0x28 本核入口栈顶（出口复制 iret 帧用）
+    pub scratch_rax: u64,   // 0x30 syscall 入口保存用户 rax
     // Scheduler/syscall hot state. These slots are intentionally isolated
     // from global locks: GS-base selects the owning CPU's instance.
     pub current_pid: AtomicU32,       // 0x18
@@ -55,6 +60,10 @@ impl PerCpu {
             user_rsp_save: 0,
             cpu_id,
             _pad: 0,
+            kcr3: 0,
+            ucr3: 0,
+            entry_top: 0,
+            scratch_rax: 0,
             current_pid: AtomicU32::new(0),
             current_tid: AtomicU32::new(0),
             slice_tick: AtomicU64::new(0),
@@ -76,13 +85,16 @@ impl PerCpu {
 pub const PERCPU_KRSP: usize = 0x00;
 pub const PERCPU_USER_RSP: usize = 0x08;
 
-// 每核一份 PerCpu（阶段4 SMP）。索引即 cpu_id：[0]=BSP，[1..]=AP。
-// 单核时只用 [0]。AP 在 ap_main 里 wrmsr 把自己的 GS-base 指向 PERCPU[cpu_id]。
+// 每核一份 PerCpu。索引即 cpu_id：[0]=BSP，[1..]=AP。
+//
+// **静态数组**（不是堆 Vec）：KPTI 的入口白名单要把这些页按链接地址映射进
+// 每个用户 PD，静态块的虚拟地址就是物理地址，没有"堆页在哪"的问题。
 struct StaticCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for StaticCell<T> {}
 
-static EARLY_BSP: StaticCell<PerCpu> = StaticCell(UnsafeCell::new(PerCpu::new(0)));
-static PERCPU: StaticCell<Option<Vec<PerCpu>>> = StaticCell(UnsafeCell::new(None));
+static PERCPU: [StaticCell<PerCpu>; crate::gdt::MAX_CPUS] =
+    [const { StaticCell(UnsafeCell::new(PerCpu::new(0))) }; crate::gdt::MAX_CPUS];
+static PERCPU_COUNT: AtomicU32 = AtomicU32::new(1);
 
 // ---- MSR 辅助 ----------------------------------------------------------
 pub const IA32_EFER: u32 = 0xC000_0080;
@@ -113,29 +125,57 @@ pub unsafe fn wrmsr(msr: u32, val: u64) {
 /// KERNEL_GS_BASE 也指向同一块，这样即便 swapgs 状态不确定也不会取到野指针。
 pub fn init_bsp() {
     unsafe {
-        let ptr = EARLY_BSP.0.get() as u64;
+        (*PERCPU[0].0.get()).cpu_id = 0;
+        let ptr = PERCPU[0].0.get() as u64;
         wrmsr(IA32_GS_BASE, ptr);
         wrmsr(IA32_KERNEL_GS_BASE, ptr);
     }
+}
+
+/// 已发布的 per-CPU 槽位数量（≥1）。
+pub fn count() -> usize {
+    PERCPU_COUNT.load(Ordering::Acquire) as usize
+}
+
+/// 第 `cpu` 个槽的地址与大小（KPTI 白名单用）。
+pub fn slot_range(cpu: usize) -> (u64, usize) {
+    let p = PERCPU[cpu.min(crate::gdt::MAX_CPUS - 1)].0.get();
+    (p as u64, core::mem::size_of::<PerCpu>())
+}
+
+/// KPTI 初始化时写某个核的入口字段（不依赖 GS，可在别的核上写）。
+pub fn set_cpu_kti(cpu: usize, kcr3: u64, entry_top: u64) {
+    if cpu >= crate::gdt::MAX_CPUS {
+        return;
+    }
+    unsafe {
+        (*PERCPU[cpu].0.get()).kcr3 = kcr3;
+        (*PERCPU[cpu].0.get()).entry_top = entry_top;
+        (*PERCPU[cpu].0.get()).ucr3 = 0;
+    }
+}
+
+/// 当前线程用户 PD | PCID（KPTI 出口用）。
+pub fn set_ucr3(v: u64) {
+    unsafe { (*current_ptr()).ucr3 = v }
+}
+
+pub fn ucr3() -> u64 {
+    unsafe { (*current_ptr()).ucr3 }
 }
 
 /// Allocate and freeze per-CPU slots before any AP can observe their address.
 /// The vector is never resized after publication because every CPU stores a
 /// direct GS-base pointer into its corresponding element.
 pub fn prepare(cpu_count: usize) {
-    let count = cpu_count.max(1);
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(count)
-        .expect("per-CPU allocation failed");
+    let count = cpu_count.max(1).min(crate::gdt::MAX_CPUS);
     for cpu_id in 0..count {
-        slots.push(PerCpu::new(cpu_id as u32));
+        unsafe { (*PERCPU[cpu_id].0.get()).cpu_id = cpu_id as u32 };
+        crate::kti::init_cpu(cpu_id as u32);
     }
+    PERCPU_COUNT.store(count as u32, Ordering::Release);
     unsafe {
-        let state = &mut *PERCPU.0.get();
-        assert!(state.is_none(), "per-CPU slots already prepared");
-        *state = Some(slots);
-        let ptr = state.as_mut().unwrap().as_mut_ptr() as u64;
+        let ptr = PERCPU[0].0.get() as u64;
         wrmsr(IA32_GS_BASE, ptr);
         wrmsr(IA32_KERNEL_GS_BASE, ptr);
     }
@@ -145,16 +185,15 @@ pub fn prepare(cpu_count: usize) {
 /// 本阶段 AP 仅 park 在 idle、不进用户态，故不设 kernel_rsp（syscall 路径不触发）；
 /// 设置 GS-base 是为了 park 期间若有中断能拿到自身 per-CPU 指针而非野指针。
 pub fn init_ap(cpu_id: u32) {
+    let id = cpu_id as usize;
+    assert!(id < crate::gdt::MAX_CPUS, "AP cpu_id {} >= MAX_CPUS", id);
     unsafe {
-        // 共享借用 + as_ptr：不要在这里造出与 BSP 的 &mut 别名。
-        let state: &Option<Vec<PerCpu>> = &*PERCPU.0.get();
-        let slots = state.as_ref().expect("per-CPU slots not prepared");
-        let id = cpu_id as usize;
-        assert!(id < slots.len(), "AP cpu_id {} out of range (slots {})", id, slots.len());
-        let ptr = slots.as_ptr().add(id) as *const PerCpu as *mut PerCpu as u64;
+        (*PERCPU[id].0.get()).cpu_id = cpu_id;
+        let ptr = PERCPU[id].0.get() as u64;
         wrmsr(IA32_GS_BASE, ptr);
         wrmsr(IA32_KERNEL_GS_BASE, ptr);
     }
+    crate::kti::init_cpu(cpu_id);
 }
 
 /// 记录当前 CPU（本阶段即 BSP）线程的内核栈顶，供 syscall 进入时切栈。
@@ -180,18 +219,16 @@ pub fn cpu_id() -> u32 {
 /// 内核栈，trap 帧互相覆盖 → iretq 弹出野 RIP。这里给 `set_current`
 /// 提供唯一的交叉核对入口。
 pub fn current_task_of(cpu: u32) -> (u32, u32) {
+    let id = cpu as usize;
+    if id >= count() {
+        return (0, 0);
+    }
     unsafe {
-        let state: &Option<Vec<PerCpu>> = &*PERCPU.0.get();
-        match state.as_ref() {
-            Some(slots) if (cpu as usize) < slots.len() => {
-                let p = &slots[cpu as usize];
-                (
-                    p.current_pid.load(Ordering::Relaxed),
-                    p.current_tid.load(Ordering::Relaxed),
-                )
-            }
-            _ => (0, 0),
-        }
+        let p = &*PERCPU[id].0.get();
+        (
+            p.current_pid.load(Ordering::Relaxed),
+            p.current_tid.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -322,11 +359,11 @@ pub fn refresh_creds_for(pid: u32, creds: Credentials) {
     if pid == 0 {
         return;
     }
-    let state: &Option<Vec<PerCpu>> = unsafe { &*PERCPU.0.get() };
-    if let Some(slots) = state.as_ref() {
-        for slot in slots {
+    for i in 0..count() {
+        unsafe {
+            let slot = &*PERCPU[i].0.get();
             if slot.current_pid.load(Ordering::Relaxed) == pid {
-                unsafe { write_creds(slot as *const PerCpu as *mut PerCpu, pid, creds) };
+                write_creds(slot as *const PerCpu as *mut PerCpu, pid, creds);
             }
         }
     }
@@ -345,7 +382,7 @@ unsafe fn current_ptr() -> *mut PerCpu {
     // KERNEL_GS_BASE is stable across swapgs and is the authoritative slot.
     let base = rdmsr(IA32_KERNEL_GS_BASE);
     if base == 0 {
-        EARLY_BSP.0.get()
+        PERCPU[0].0.get()
     } else {
         base as *mut PerCpu
     }

@@ -385,6 +385,13 @@ pub fn switch_pd(pd: &UserPageDir) {
         } else {
             pd.phys
         };
+        if crate::kti::enabled() {
+            // KPTI：内核态永远跑在内核 PD 上，切换地址空间只是"记录目标
+            // ucr3"；真正写 CR3 在 iretq 前的统一出口（按帧 CS 决定）。
+            crate::percpu::set_ucr3(cr3);
+            crate::irqsave::restore(flags);
+            return;
+        }
         // 运行速度关键：这是**每次系统调用返回**的热路径。
         //
         // 若目标就是当前地址空间，直接返回——不写 CR3。写 CR3 即使带

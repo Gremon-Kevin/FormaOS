@@ -1063,12 +1063,62 @@ pub fn init(info: &BootInfo) {
         crate::idt::serial_hex_line("[PMM] region frames=", r.frame_count as u64);
     }
     drop(state);
+    // 镜像/bss 必须在任何分配之前从**已安装的**区域里剔除（见
+    // reserve_kernel_image 的说明）。enable_high_memory 里再兜一次。
+    reserve_kernel_image();
     publish_lockfree_snapshot();
 }
 
 /// Add all usable memory above the bootstrap identity map after the sparse
 /// physical mapper is live. Each region carries its own metadata in that
 /// region, so no allocation scales with the highest physical address.
+extern "C" {
+    static __kti_text_start: u8;
+    static _bss_end: u8;
+}
+
+/// 把 `[phys, phys+len)` 从 PMM 的空闲位图里剔除（已占用的帧不受影响）。
+pub fn reserve_phys_range(phys: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let page = PAGE_SIZE as u64;
+    let first = (phys / page) as usize;
+    let last = ((phys + len + page - 1) / page) as usize;
+    // 不分配（这里可能早于堆扩容完成）：直接按下标遍历区域，边遍历边记账。
+    let mut state = PMM.lock();
+    for i in 0..state.regions.len() {
+        let (first_frame, frame_count) = {
+            let r = &state.regions[i];
+            (r.first_frame, r.frame_count)
+        };
+        let lo = first_frame.max(first);
+        let hi = (first_frame + frame_count).min(last);
+        for f in lo..hi {
+            mark_used(&mut state, f);
+        }
+    }
+}
+
+/// 内核镜像 + bss 必须从 PMM 排除。
+///
+/// 加载器只登记**文件映像**（kernel_phys_end），而 .bss 尾巴（GDT/TSS/IST、
+/// 入口栈、per-CPU 块、KPTI 共享入口页表……）落在后面，可能仍被标记为
+/// "可用"。PMM 把这些帧发给页表/数据 → 内核静态数据被随机覆盖，表现为
+/// 随机 RIP 的 #PF/#DF。KPTI 新增静态数组后 bss 越过保留边界，问题暴露。
+pub fn reserve_kernel_image() {
+    let (boot_start, boot_end) = crate::boot_info::kernel_image();
+    let text = (&raw const __kti_text_start) as u64;
+    let bss_end = (&raw const _bss_end) as u64;
+    let start = if boot_start != 0 { boot_start.min(text) } else { text };
+    let end = boot_end.max(bss_end);
+    if end <= start {
+        return;
+    }
+    reserve_phys_range(start, end - start);
+    crate::diag::emit(crate::diag::Domain::Mm, 0x21, start, end, bss_end);
+}
+
 pub fn enable_high_memory() {
     let pending = {
             let mut state = PMM.lock();
@@ -1091,6 +1141,7 @@ pub fn enable_high_memory() {
             let mut state = PMM.lock();
         install_region(&mut state, active);
     }
+    reserve_kernel_image();
     let state = PMM.lock();
     drop(state);
     publish_lockfree_snapshot();

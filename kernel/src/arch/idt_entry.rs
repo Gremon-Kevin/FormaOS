@@ -18,204 +18,247 @@ use super::setup::pic_eoi;
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
-    ".section .text",
+    // KPTI：入口/出口代码整段放进 .text.kti。只有这一段的页会被按链接
+    // 地址、以 supervisor 身份映射进每个用户 PD（见 arch/kti.rs），因此入口
+    // 的第一条指令到出口的最后一条 iretq 都能在用户 CR3 下执行。
+    ".section .text.kti, \"ax\"",
+    ".p2align 12",
+    ".global __kti_text_start",
+    "__kti_text_start:",
+    // ---- 中断/异常 stub：压 err + int_no 后统一进 kti_trap_int ----
     ".global irq0_stub",
     "irq0_stub:",
     "    push 0",
     "    push 32",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq33_quiet_stub",
     "irq33_quiet_stub:",
     "    push 0",
     "    push 33",
-    "    jmp trap_common",
-    // 跨核唤醒 IPI（0xF0）：与定时器向量分离。共用向量 40 时，一旦 ISR
-    // 里残留 40，IPI 与定时器同优先级 → 一起被挡在 IRR，被唤醒的核永远
-    // 醒不过来（0005 §12.80）。独立向量保证唤醒永远可投递。
+    "    jmp kti_trap_int",
     ".global irq_ipi_stub",
     "irq_ipi_stub:",
     "    push 0",
     "    push 240",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_tlb_stub",
     "irq_tlb_stub:",
     "    push 0",
     "    push 241",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq4_stub",
     "irq4_stub:",
     "    push 0",
     "    push 36",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq9_stub",
     "irq9_stub:",
     "    push 0",
     "    push 41",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq10_stub",
     "irq10_stub:",
     "    push 0",
     "    push 42",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq11_stub",
     "irq11_stub:",
     "    push 0",
     "    push 43",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_msix_stub",
     "irq_msix_stub:",
     "    push 0",
     "    push 64",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_msix_stub2",
     "irq_msix_stub2:",
     "    push 0",
     "    push 65",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_msix_stub3",
     "irq_msix_stub3:",
     "    push 0",
     "    push 66",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_ahci_msi_stub",
     "irq_ahci_msi_stub:",
     "    push 0",
     "    push 67",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_xhci_msi_stub",
     "irq_xhci_msi_stub:",
     "    push 0",
     "    push 68",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_virtio_net_msi_stub",
     "irq_virtio_net_msi_stub:",
     "    push 0",
     "    push 69",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global irq_apic_timer_stub",
     "irq_apic_timer_stub:",
-    // AP 的 LAPIC timer / 跨核唤醒 IPI（vector 40）统一走 trap_common：
-    // 与 PIT 相同的完整 TrapFrame 布局，让 ring-3 抢占走 pick_next，
-    // 也让 idle 唤醒能在 trap_handler 里直接切到新入队线程。
     "    push 0",
     "    push 40",
-    "    jmp trap_common",
-    // -------------------------------------------------------------------
-    // syscall/sysret 快速路径入口（由 IA32_LSTAR 指向）
-    //
-    // 进入时（CPU 自动）: RCX=用户RIP, R11=用户RFLAGS, RSP=用户栈(未切),
-    //   IF 已按 FMASK 清零, GS=用户GS。
-    //
-    // 策略：构造一个与 int 0x80 完全一致的 TrapFrame，然后 `jmp trap_common`
-    //   汇入唯一的通用后半段（压 15 GPR → trap_handler → pop → iretq）。
-    //   关键：只在“获取内核栈”这一瞬使用 swapgs，取到栈后立即 swapgs 换回，
-    //   使本路径与中断路径共享同一个不含 swapgs 的 iretq 出口。否则 pick_next
-    //   在“有 swapgs 的 syscall 出口”与“无 swapgs 的中断出口”之间切换线程时，
-    //   swapgs 无法配对，会导致用户/内核 GS 错乱累积。
-    //
-    // 用户 ABI（System-V 风格）: rax=nr, 参数 rdi,rsi,rdx,r10,r8,r9。
-    //   rcx/r11 被 syscall 指令占用，第4参数用 r10（与 Linux 一致）。
-    //   本路径用 int_no=0x81 标记；trap_handler 据此按 System-V 寄存器取参，
-    //   **不修改**任何用户参数寄存器。这一点对 block_and_restart 重放 syscall
-    //   至关重要：重放时 iretq 会从帧里恢复用户寄存器，若建帧前搬动 rsi/rcx，
-    //   则恢复出的 rsi/rcx 已被污染，再次执行 syscall 会读到错误参数。
-    // -------------------------------------------------------------------
-    ".global exc_pf_stub",
-    "exc_pf_stub:",
-    // 有 error code 的异常：CPU 已把 error code 压在 rip 之下，stub 只需
-    // 再压 int_no（内存顺序 int_no, err, rip, cs, rflags, rsp, ss）。
-    // 旧实现先写全局 G_PF_ERROR 再丢弃 error code，既多一条写路径，又把
-    // 用户 rax 踩掉（#PF COW 重试会带着坏 rax 重试指令）。
-    "    push 14",
-    "    jmp trap_common",
-    ".global exc_gp_stub",
-    "exc_gp_stub:",
-    "    push 13",
-    "    jmp trap_common",
-    ".global exc_bp_stub",
-    "exc_bp_stub:",
-    "    push 0",
-    "    push 3",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_de_stub",
     "exc_de_stub:",
     "    push 0",
     "    push 0",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_nmi_stub",
     "exc_nmi_stub:",
     "    push 0",
     "    push 2",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_of_stub",
     "exc_of_stub:",
     "    push 0",
     "    push 4",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_br_stub",
     "exc_br_stub:",
     "    push 0",
     "    push 5",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_ud_stub",
     "exc_ud_stub:",
     "    push 0",
     "    push 6",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_nm_stub",
     "exc_nm_stub:",
     "    push 0",
     "    push 7",
-    "    jmp trap_common",
-    ".global exc_df_stub",
-    "exc_df_stub:",
-    "    push 8",
-    "    jmp trap_common",
-    ".global exc_ts_stub",
-    "exc_ts_stub:",
-    "    push 10",
-    "    jmp trap_common",
-    ".global exc_np_stub",
-    "exc_np_stub:",
-    "    push 11",
-    "    jmp trap_common",
-    ".global exc_ss_stub",
-    "exc_ss_stub:",
-    "    push 12",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
     ".global exc_db_stub",
     "exc_db_stub:",
     "    push 0",
     "    push 1",
-    "    jmp trap_common",
+    "    jmp kti_trap_int",
+    ".global exc_bp_stub",
+    "exc_bp_stub:",
+    "    push 0",
+    "    push 3",
+    "    jmp kti_trap_int",
+    ".global exc_df_stub",
+    "exc_df_stub:",
+    "    push 8",
+    // #DF 已经说明栈不可信：不要再往线程栈搬帧，直接切内核 CR3 后在
+    // IST 栈上跑 crash_dump（IST 页也在入口白名单里，用户 CR3 下同样可用）。
+    "    jmp kti_trap_int_ist",
+    ".global exc_ts_stub",
+    "exc_ts_stub:",
+    "    push 10",
+    "    jmp kti_trap_int",
+    ".global exc_np_stub",
+    "exc_np_stub:",
+    "    push 11",
+    "    jmp kti_trap_int",
+    ".global exc_ss_stub",
+    "exc_ss_stub:",
+    "    push 12",
+    "    jmp kti_trap_int",
+    ".global exc_gp_stub",
+    "exc_gp_stub:",
+    "    push 13",
+    "    jmp kti_trap_int",
+    ".global exc_pf_stub",
+    "exc_pf_stub:",
+    "    push 14",
+    "    jmp kti_trap_int",
+    // ---- syscall 入口（IA32_LSTAR）----
+    // 进入：RCX=用户 RIP, R11=用户 RFLAGS, RSP=用户栈, IF=0, GS=用户 GS。
+    // KPTI：先用 per-CPU 的 kcr3 切到内核 PD（此时只碰 GS 与代码页），
+    // 再换到线程内核栈、建帧。用户 rax 经 scratch 槽临时保存。
     ".global syscall_entry",
     "syscall_entry:",
-    "    swapgs",             // GS 暂切内核 per-CPU
-    "    mov gs:[0x08], rsp", // 暂存用户 RSP -> percpu.user_rsp_save
-    "    mov rsp, gs:[0x00]", // 切到内核栈顶 (percpu.kernel_rsp)
-    // 构造 CPU 帧部分（iretq 需要的 5 个字段, 从高到低压）: SS, RSP, RFLAGS, CS, RIP
-    "    push 0x1B",      // SS = USER_DATA_SEL (0x18|3)
-    "    push gs:[0x08]", // RSP = 保存的用户栈
-    "    swapgs",         // 立即换回用户 GS —— 出口不再需要 swapgs
-    "    push r11",       // RFLAGS = 用户 r11
-    "    push 0x23",      // CS = USER_CODE_SEL (0x20|3)
-    "    push rcx",       // RIP = 用户 rcx
-    "    push 0",          // err（syscall 无 error code）
-    "    push 0x81",      // int_no = 0x81 —— syscall/sysret 专用标记
-    // 关键：不再破坏用户参数寄存器。所有 15 GPR 原样入帧，trap_handler 依据
-    //   int_no==0x81 按 System-V 约定 (rdi/rsi/rdx/r10/r8/r9) 取参。这样
-    //   block_and_restart 重放 syscall 时，iretq 恢复的是**原始**用户寄存器，
-    //   syscall_entry 再次读到正确的 rdi/rsi/rdx，参数不丢失。
-    "    jmp trap_common", // 汇入通用后半段（压 GPR / dispatch / iretq）
+    "    swapgs",
+    "    mov gs:[0x08], rsp",
+    "    mov gs:[0x30], rax",
+    "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 4f",
+    "    mov cr3, rax",
+    "4:",
+    "    mov rax, gs:[0x30]",
+    "    mov rsp, gs:[0x00]",
+    "    push 0x1B",
+    "    push gs:[0x08]",
+    "    swapgs",
+    "    push r11",
+    "    push 0x23",
+    "    push rcx",
+    "    push 0",
+    "    push 0x81",
+    "    jmp trap_common",
+    // ---- 中断/异常公共入口 ----
+    // 入口帧（低→高）：int_no, err, rip, cs, rflags, rsp, ss。
+    // 来自 ring3：切内核 CR3，把整帧搬到线程内核栈（percpu.kernel_rsp），
+    // 然后 jmp trap_common。来自 ring0：CR3/栈都不动。
+    "kti_trap_int:",
+    "    push rax",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    mov rdx, [rsp + 64]",
+    "    test dl, 3",
+    "    jnz 7f",
+    // ring0：幂等确保内核 CR3（出口窗口里被 NMI/中断打断时可能还是用户 PD）。
+    // kcr3==0 表示 KPTI 尚未初始化（引导早期/未配置的 AP）：保持旧行为，
+    // 绝不写 CR3=0 —— 那会在下一条指令就三重故障。
+    "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 9f",
+    "    mov rdx, cr3",
+    "    btr rdx, 63",
+    "    and rdx, -4096",
+    "    cmp rax, rdx",
+    "    je 9f",
+    "    mov cr3, rax",
+    "    jmp 9f",
+    "7:",
+    "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 6f",
+    "    mov cr3, rax",
+    "6:",
+    "    mov rsi, rsp",
+    "    mov rdi, gs:[0x00]",
+    "    sub rdi, 96",
+    "    mov rcx, 12",
+    "    cld",
+    "    rep movsq",
+    "    lea rsp, [rdi - 56]",
+    "    mov rax, [rsp - 8]",
+    "    mov rcx, [rsp - 16]",
+    "    mov rdx, [rsp - 24]",
+    "    mov rsi, [rsp - 32]",
+    "    mov rdi, [rsp - 40]",
+    "    jmp trap_common",
+"9:",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rax",
+    "    jmp trap_common",
+    "kti_trap_int_ist:",
+    "    push rax",
+    "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 5f",
+    "    mov cr3, rax",
+    "5:",
+    "    pop rax",
+    "    jmp trap_common",
+    // ---- 通用后半段 ----
+    // SMAP：用户可在中断前置 RFLAGS.AC，supervisor 访问用户页必须被挡住。
     "trap_common:",
-    // SMAP: user may set RFLAGS.AC before taking an interrupt; clear it in the
-    // **current** flags so supervisor accesses to user pages stay blocked.
-    // pushfq/btr/popfq works on CPUs without SMAP too (AC is still a valid bit).
     "    pushfq",
     "    btr qword ptr [rsp], 18",
     "    popfq",
-    // Save all 15 GPRs in a fixed order (r15 first / highest addr, rax last
-    // at RSP).  This matches the TrapFrame layout below.
     "    push rax",
     "    push rbx",
     "    push rcx",
@@ -231,14 +274,29 @@ core::arch::global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    // The saved frame contains 22 qwords (15 GPR + int_no + err + 5 CPU).
-    // 帧大小是 16 的倍数，但**嵌套内核中断**的入口 RSP 可能已经是 8 mod 16；
-    // 这里显式对齐到 16 再 call（只可能向下多用 8 字节栈），保证 callee 看到
-    // SysV 要求的 %16 == 8。
-    "    mov rdi, rsp",      // rdi = &TrapFrame (System-V arg1)
-    "    and rsp, -16",      // 对齐调用点（rdi 已保存帧地址）
-    "    call trap_handler", // returns RSP to restore in rax
-    "    mov rsp, rax",      // switch to (possibly different) kernel stack
+    "    mov rdi, rsp",
+    "    and rsp, -16",
+    "    call trap_handler",
+    "    mov rsp, rax",
+    "    jmp kti_return_frame",
+    // ---- 唯一出口 ----
+    // rsp = TrapFrame。ring3 帧：先复制 22 qword 到本核入口栈，再切回用户
+    // CR3，然后在入口栈上弹寄存器 + iretq（内核栈不在用户 CR3 里）。
+    ".global kti_return_frame",
+    "kti_return_frame:",
+    "    mov rdx, [rsp + 144]",
+    "    test dl, 3",
+    "    jz 8f",
+    "    cld",
+    "    mov rsi, rsp",
+    "    mov rdi, gs:[0x28]",
+    "    sub rdi, 176",
+    "    mov rcx, 22",
+    "    rep movsq",
+    "    mov rax, gs:[0x20]",
+    "    lea rsp, [rdi - 176]",
+    "    mov cr3, rax",
+    "8:",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -254,8 +312,10 @@ core::arch::global_asm!(
     "    pop rcx",
     "    pop rbx",
     "    pop rax",
-    "    add rsp, 16", // discard int_no + err
+    "    add rsp, 16",
     "    iretq",
+    ".global __kti_text_end",
+    "__kti_text_end:",
     ".att_syntax prefix",
 );
 
@@ -780,6 +840,20 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
     static N: AtomicU32 = AtomicU32::new(0);
     unsafe {
         let f = &*(next_rsp as *const TrapFrame);
+        // KPTI 诊断：内核帧的 RIP 落在入口/出口代码段 = iretq 会跳回这段代码，
+        // 是"退出自持循环"的直接证据（限 16 次）。
+        if f.cs == 0x08 && crate::kti::in_entry_text(f.rip) {
+            static M: AtomicU32 = AtomicU32::new(0);
+            if M.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::diag::emit(
+                    crate::diag::Domain::Irq,
+                    0x0E,
+                    f.rip,
+                    f.rsp,
+                    f.int_no,
+                );
+            }
+        }
         let cs_ok = f.cs == 0x08 || f.cs == 0x23;
         // 内核态帧的 SS 在长模式下不参与寻址（内核/AP 上可能是 0，实测 AP 上
         // 定时器嵌套帧就是 ss=0），只有回 ring 3 的帧才必须带 user SS。

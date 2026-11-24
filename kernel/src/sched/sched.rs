@@ -2811,34 +2811,9 @@ pub fn enter_user(
     // 默认态,不继承引导/前一进程的遗留寄存器。
     unsafe { cr0_set_ts() };
 
-    let entry64 = entry;
-    let usp64 = user_stack;
-    // Initial RFLAGS for the user process: reserved bit 1 set, IF (bit 9) set
-    // so interrupts stay enabled in ring 3.  Pushing a precomputed value as an
-    // operand avoids clobbering an undeclared scratch register (a hard-coded
-    // `rax` here could collide with a register the compiler chose for an input
-    // operand, corrupting the pushed RIP and iret'ing to a garbage address).
-    let rflags64: u64 = 0x202;
-    unsafe {
-        core::arch::asm!(
-            // In 64-bit mode DS/ES have no address-translation role and the
-            // iret frame supplies SS.  Do not write FS/GS here: their bases
-            // are MSR-backed and the kernel uses GS for per-CPU state.
-            // Push iretq frame (8 bytes each): SS, RSP, RFLAGS, CS, RIP.
-            "push {uds}",
-            "push {usp}",
-            "push {rflags}",
-            "push {ucs}",
-            "push {entry}",
-            "iretq",
-            uds    = in(reg) crate::gdt::USER_DATA_SEL as u64,
-            ucs    = in(reg) crate::gdt::USER_CODE_SEL as u64,
-            usp    = in(reg) usp64,
-            rflags = in(reg) rflags64,
-            entry  = in(reg) entry64,
-            options(noreturn),
-        );
-    }
+    // 初始 TrapFrame + 统一出口（KPTI：出口会把帧复制到入口栈、切到该进程
+    // 的用户 CR3 再 iretq；用户 CR3 里只有入口页白名单，没有内核映射）。
+    crate::kti::enter_user(entry, user_stack)
 }
 
 // -----------------------------------------------------------------------
@@ -3997,31 +3972,7 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
         // xsave 进自己的槽位(FPU 状态跨线程污染;fputest T2 抓到)。
         cr0_set_ts();
     }
-    // Restore the target thread's trap_common frame and iretq into it.
-    unsafe {
-        core::arch::asm!(
-            ".intel_syntax noprefix",
-            "mov rsp, {rsp}",
-            "pop r15",
-            "pop r14",
-            "pop r13",
-            "pop r12",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rbp",
-            "pop rdi",
-            "pop rsi",
-            "pop rdx",
-            "pop rcx",
-            "pop rbx",
-            "pop rax",
-            "add rsp, 16", // discard int_no + err (TrapFrame 的固定两槽)
-            "iretq",
-            ".att_syntax prefix",
-            rsp = in(reg) to_rsp,
-            options(noreturn, nostack),
-        );
-    }
+    // Restore the target thread's trap_common frame and iretq into it via the
+    // single exit (KPTI 出口会按帧 CS 决定是否切回用户 CR3).
+    unsafe { crate::kti::return_to_frame(to_rsp) }
 }

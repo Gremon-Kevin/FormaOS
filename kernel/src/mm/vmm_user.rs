@@ -1,7 +1,7 @@
 //! User page-directory lifecycle and anonymous mappings.
 
 use super::*;
-use crate::pmm::{alloc_kind, free_frame, FrameKind};
+use crate::pmm::{self, alloc_kind, free_frame, FrameKind};
 
 pub fn create_user_pd() -> Option<UserPageDir> {
     let pml4_phys = alloc_kind(FrameKind::Table)?;
@@ -26,6 +26,14 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             for i in 0..512 {
                 *pdpt.add(i) = 0;
             }
+            let kti = crate::kti::enabled();
+            if kti {
+                // KPTI：低 1 GiB 只放共享的“入口页白名单”子树（supervisor）；
+                // 用户 PD 不再包含内核恒等映射 / 高半区直映射 / MMIO 窗口。
+                pmm::free_table_frame(pd_phys);
+                *pdpt.add(0) =
+                    crate::kti::pd_phys() | PTE_KSHARED | PTE_WRITABLE | PTE_PRESENT;
+            } else {
             let pd = phys_win(pd_phys) as *mut u64;
             let kpd = (&raw const KERN_PD) as *const u64;
             for i in 0..512 {
@@ -40,10 +48,13 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             // 期 libsystem 代码页损坏、近 NULL 读 SIGSEGV、teardown 再沿
             // 垃圾条目 RSVD #PF 整机 panic（2026-10-10 确定性崩溃取证）。
             *pdpt.add(3) = (&raw const MMIO_PD) as u64 | PTE_KSHARED | PTE_WRITABLE | PTE_PRESENT;
+            }
             *pml4.add(0) = pdpt_phys as u64 | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
+            if !crate::kti::enabled() {
             let kern_pml4 = (&raw const KERN_PML4.0) as *const u64;
             for hi in 256..512 {
                 *pml4.add(hi) = *kern_pml4.add(hi) & !PTE_USER;
+            }
             }
             Some((pdpt_phys, pd_phys))
         })
@@ -51,9 +62,9 @@ pub fn create_user_pd() -> Option<UserPageDir> {
     match created {
         Some(_) => {
             // 与 free_user_pd/free_subtree 的 -1/表 记账对称:这里建了
-            // PML4/PDPT/PD 三张表,必须 +3,否则计数器单调变负,页表
-            // 泄漏探测器彻底失真。
-            crate::pmm::count_table_page(3);
+            // PML4/PDPT（KPTI 下 PD 已还给 PMM，只算两张），必须 +N，
+            // 否则计数器单调变负，页表泄漏探测器彻底失真。
+            crate::pmm::count_table_page(if crate::kti::enabled() { 2 } else { 3 });
             Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() })
         }
         None => {
