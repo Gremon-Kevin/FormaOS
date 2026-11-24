@@ -144,7 +144,9 @@ core::arch::global_asm!(
     ".global exc_df_stub",
     "exc_df_stub:",
     "    push 8",
-    "    jmp kti_trap_int",
+    // #DF 已经说明栈不可信：不要再往线程栈搬帧，直接切内核 CR3 后在
+    // IST 栈上跑 crash_dump（IST 页也在入口白名单里，用户 CR3 下同样可用）。
+    "    jmp kti_trap_int_ist",
     ".global exc_ts_stub",
     "exc_ts_stub:",
     "    push 10",
@@ -199,7 +201,19 @@ core::arch::global_asm!(
     "    push rdi",
     "    mov rdx, [rsp + 64]",
     "    test dl, 3",
-    "    jz 9f",
+    "    jnz 7f",
+    // ring0：幂等确保内核 CR3。出口窗口（已 mov cr3, ucr3 但还没 iretq）里
+    // 被可屏蔽中断/NMI 打断时，如果"内核帧就不管 CR3"，处理程序会跑在用户
+    // PD 上，碰任何内核数据即 #PF → #DF。比较后再写，避免热路径白冲刷 TLB。
+    "    mov rax, gs:[0x18]",
+    "    mov rdx, cr3",
+    "    btr rdx, 63",
+    "    and rdx, -4096",
+    "    cmp rax, rdx",
+    "    je 9f",
+    "    mov cr3, rax",
+    "    jmp 9f",
+    "7:",
     "    mov rax, gs:[0x18]",
     "    mov cr3, rax",
     "    mov rsi, rsp",
@@ -220,6 +234,12 @@ core::arch::global_asm!(
     "    pop rsi",
     "    pop rdx",
     "    pop rcx",
+    "    pop rax",
+    "    jmp trap_common",
+    "kti_trap_int_ist:",
+    "    push rax",
+    "    mov rax, gs:[0x18]",
+    "    mov cr3, rax",
     "    pop rax",
     "    jmp trap_common",
     // ---- 通用后半段 ----
@@ -409,6 +429,25 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     "[TRAP] ENTRY-BAD {}",
                     describe_frame(frame as u64, frame as u64)
                 ));
+            }
+        }
+    }
+    // 诊断：用户帧必须落在本线程内核栈顶减一个 TrapFrame 的位置。KPTI 的
+    // 入口搬运如果算错，这里会立刻暴露（限次）。
+    if f.cs & 3 == 3 {
+        let want = crate::percpu::kernel_rsp()
+            .wrapping_sub(core::mem::size_of::<TrapFrame>() as u64);
+        if want != frame as u64 {
+            static N: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::diag::emit(
+                    crate::diag::Domain::Irq,
+                    0x20,
+                    frame as u64,
+                    want,
+                    crate::percpu::kernel_rsp(),
+                );
             }
         }
     }
@@ -809,6 +848,20 @@ fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
     static N: AtomicU32 = AtomicU32::new(0);
     unsafe {
         let f = &*(next_rsp as *const TrapFrame);
+        // KPTI 诊断：内核帧的 RIP 落在入口/出口代码段 = iretq 会跳回这段代码，
+        // 是"退出自持循环"的直接证据（限 16 次）。
+        if f.cs == 0x08 && crate::kti::in_entry_text(f.rip) {
+            static M: AtomicU32 = AtomicU32::new(0);
+            if M.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::diag::emit(
+                    crate::diag::Domain::Irq,
+                    0x0E,
+                    f.rip,
+                    f.rsp,
+                    f.int_no,
+                );
+            }
+        }
         let cs_ok = f.cs == 0x08 || f.cs == 0x23;
         // 内核态帧的 SS 在长模式下不参与寻址（内核/AP 上可能是 0，实测 AP 上
         // 定时器嵌套帧就是 ss=0），只有回 ring 3 的帧才必须带 user SS。

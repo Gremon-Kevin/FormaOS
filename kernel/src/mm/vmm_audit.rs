@@ -228,6 +228,17 @@ pub fn timer_tick_audit() {
     if n == AUDIT_PERIOD {
         crate::idt::serial_hex_line("[AUDIT] armed procs=", count as u64);
     }
+    {
+        let c = crate::percpu::cpu_id() as usize;
+        crate::diag::emit(
+            crate::diag::Domain::Boot,
+            0xD1,
+            ((crate::sched::current_pid() as u64) << 32) | crate::sched::current_tid() as u64,
+            crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed),
+            (crate::idt::LAST_TRAP_INT[c].load(Ordering::Relaxed) & 0xFFFF)
+                | (crate::idt::EPI_STAGE[c].load(Ordering::Relaxed) << 32),
+        );
+    }
     // 每轮共享一份预算;任一进程的树把它耗尽即截断本轮走查。
     let mut budget = AUDIT_BUDGET_VISITS;
     let mut exhausted = false;

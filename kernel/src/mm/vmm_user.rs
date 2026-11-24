@@ -26,7 +26,7 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             for i in 0..512 {
                 *pdpt.add(i) = 0;
             }
-            let kti = crate::kti::enabled();
+            let kti = crate::kti::user_pd_isolated();
             if kti {
                 // KPTI：低 1 GiB 只放共享的“入口页白名单”子树（supervisor）；
                 // 用户 PD 不再包含内核恒等映射 / 高半区直映射 / MMIO 窗口。
@@ -50,7 +50,7 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             *pdpt.add(3) = (&raw const MMIO_PD) as u64 | PTE_KSHARED | PTE_WRITABLE | PTE_PRESENT;
             }
             *pml4.add(0) = pdpt_phys as u64 | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
-            if !crate::kti::enabled() {
+            if !crate::kti::user_pd_isolated() {
             let kern_pml4 = (&raw const KERN_PML4.0) as *const u64;
             for hi in 256..512 {
                 *pml4.add(hi) = *kern_pml4.add(hi) & !PTE_USER;
@@ -64,7 +64,7 @@ pub fn create_user_pd() -> Option<UserPageDir> {
             // 与 free_user_pd/free_subtree 的 -1/表 记账对称:这里建了
             // PML4/PDPT（KPTI 下 PD 已还给 PMM，只算两张），必须 +N，
             // 否则计数器单调变负，页表泄漏探测器彻底失真。
-            crate::pmm::count_table_page(if crate::kti::enabled() { 2 } else { 3 });
+            crate::pmm::count_table_page(if crate::kti::user_pd_isolated() { 2 } else { 3 });
             Some(UserPageDir { phys: pml4_phys, pcid: super::alloc_pcid() })
         }
         None => {

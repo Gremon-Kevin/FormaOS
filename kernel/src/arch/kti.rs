@@ -68,6 +68,13 @@ pub unsafe fn return_to_frame(rsp: u64) -> ! {
     )
 }
 
+/// `rip` 是否落在入口/出口代码（`.text.kti`）里。
+pub fn in_entry_text(rip: u64) -> bool {
+    let start = (&raw const __kti_text_start) as u64;
+    let end = (&raw const __kti_text_end) as u64;
+    rip >= start && rip < end
+}
+
 /// 诊断：用户态缺页时，确认"被解析的 PD"就是"出口将要装进 CR3 的 PD"。
 /// 两者不一致 = ucr3 记账漏了某条调度路径（会在 iretq 上反复重入）。
 pub fn probe_pf(cr2: u64) {
@@ -109,6 +116,11 @@ pub fn enter_user(entry: u64, user_stack: u64) -> ! {
     f.rsp = user_stack;
     f.ss = crate::gdt::USER_DATA_SEL as u64;
     unsafe { return_to_frame(&mut f as *mut crate::idt::TrapFrame as u64) }
+}
+
+/// 用户 PD 是否只保留入口白名单（KPTI 全量）。A/B 调试时曾临时返回 false。
+pub fn user_pd_isolated() -> bool {
+    enabled()
 }
 
 pub fn enabled() -> bool {
@@ -163,6 +175,7 @@ pub fn init() {
 ///
 /// 必须在 prepare()/AP 上线后调用；可重复调用（幂等）。
 pub fn init_cpu(cpu: u32) {
+    crate::diag::emit(crate::diag::Domain::Boot, 0x0F, cpu as u64, enabled() as u64, KCR3.load(Ordering::Relaxed));
     if !enabled() {
         return;
     }
