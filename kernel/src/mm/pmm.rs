@@ -1107,19 +1107,16 @@ pub fn reserve_phys_range(phys: u64, len: u64) {
 /// "可用"。PMM 把这些帧发给页表/数据 → 内核静态数据被随机覆盖，表现为
 /// 随机 RIP 的 #PF/#DF。KPTI 新增静态数组后 bss 越过保留边界，问题暴露。
 pub fn reserve_kernel_image() {
-    crate::diag::emit(crate::diag::Domain::Mm, 0x23, 0, 0, 0);
     let (boot_start, boot_end) = crate::boot_info::kernel_image();
     let text = (&raw const __kti_text_start) as u64;
     let bss_end = (&raw const _bss_end) as u64;
     let start = if boot_start != 0 { boot_start.min(text) } else { text };
     let end = boot_end.max(bss_end);
-    crate::diag::emit(crate::diag::Domain::Mm, 0x22, start, end, bss_end);
-    let _ = text;
     if end <= start {
         return;
     }
-    crate::diag::emit(crate::diag::Domain::Mm, 0x21, start, end, bss_end);
     reserve_phys_range(start, end - start);
+    crate::diag::emit(crate::diag::Domain::Mm, 0x21, start, end, bss_end);
 }
 
 pub fn enable_high_memory() {

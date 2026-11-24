@@ -118,10 +118,6 @@ pub fn enter_user(entry: u64, user_stack: u64) -> ! {
     unsafe { return_to_frame(&mut f as *mut crate::idt::TrapFrame as u64) }
 }
 
-/// 用户 PD 是否只保留入口白名单（KPTI 全量）。A/B 调试时曾临时返回 false。
-pub fn user_pd_isolated() -> bool {
-    enabled()
-}
 
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
@@ -175,7 +171,6 @@ pub fn init() {
 ///
 /// 必须在 prepare()/AP 上线后调用；可重复调用（幂等）。
 pub fn init_cpu(cpu: u32) {
-    crate::diag::emit(crate::diag::Domain::Boot, 0x0F, cpu as u64, enabled() as u64, KCR3.load(Ordering::Relaxed));
     if !enabled() {
         return;
     }

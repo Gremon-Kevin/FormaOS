@@ -177,7 +177,10 @@ core::arch::global_asm!(
     "    mov gs:[0x08], rsp",
     "    mov gs:[0x30], rax",
     "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 4f",
     "    mov cr3, rax",
+    "4:",
     "    mov rax, gs:[0x30]",
     "    mov rsp, gs:[0x00]",
     "    push 0x1B",
@@ -202,10 +205,12 @@ core::arch::global_asm!(
     "    mov rdx, [rsp + 64]",
     "    test dl, 3",
     "    jnz 7f",
-    // ring0：幂等确保内核 CR3。出口窗口（已 mov cr3, ucr3 但还没 iretq）里
-    // 被可屏蔽中断/NMI 打断时，如果"内核帧就不管 CR3"，处理程序会跑在用户
-    // PD 上，碰任何内核数据即 #PF → #DF。比较后再写，避免热路径白冲刷 TLB。
+    // ring0：幂等确保内核 CR3（出口窗口里被 NMI/中断打断时可能还是用户 PD）。
+    // kcr3==0 表示 KPTI 尚未初始化（引导早期/未配置的 AP）：保持旧行为，
+    // 绝不写 CR3=0 —— 那会在下一条指令就三重故障。
     "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 9f",
     "    mov rdx, cr3",
     "    btr rdx, 63",
     "    and rdx, -4096",
@@ -215,7 +220,10 @@ core::arch::global_asm!(
     "    jmp 9f",
     "7:",
     "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 6f",
     "    mov cr3, rax",
+    "6:",
     "    mov rsi, rsp",
     "    mov rdi, gs:[0x00]",
     "    sub rdi, 96",
@@ -229,7 +237,7 @@ core::arch::global_asm!(
     "    mov rsi, [rsp - 32]",
     "    mov rdi, [rsp - 40]",
     "    jmp trap_common",
-    "9:",
+"9:",
     "    pop rdi",
     "    pop rsi",
     "    pop rdx",
@@ -239,7 +247,10 @@ core::arch::global_asm!(
     "kti_trap_int_ist:",
     "    push rax",
     "    mov rax, gs:[0x18]",
+    "    test rax, rax",
+    "    jz 5f",
     "    mov cr3, rax",
+    "5:",
     "    pop rax",
     "    jmp trap_common",
     // ---- 通用后半段 ----
@@ -429,25 +440,6 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
                     "[TRAP] ENTRY-BAD {}",
                     describe_frame(frame as u64, frame as u64)
                 ));
-            }
-        }
-    }
-    // 诊断：用户帧必须落在本线程内核栈顶减一个 TrapFrame 的位置。KPTI 的
-    // 入口搬运如果算错，这里会立刻暴露（限次）。
-    if f.cs & 3 == 3 {
-        let want = crate::percpu::kernel_rsp()
-            .wrapping_sub(core::mem::size_of::<TrapFrame>() as u64);
-        if want != frame as u64 {
-            static N: core::sync::atomic::AtomicU32 =
-                core::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                crate::diag::emit(
-                    crate::diag::Domain::Irq,
-                    0x20,
-                    frame as u64,
-                    want,
-                    crate::percpu::kernel_rsp(),
-                );
             }
         }
     }
