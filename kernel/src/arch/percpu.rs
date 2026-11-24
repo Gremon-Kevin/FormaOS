@@ -160,6 +160,10 @@ pub fn set_ucr3(v: u64) {
     unsafe { (*current_ptr()).ucr3 = v }
 }
 
+pub fn ucr3() -> u64 {
+    unsafe { (*current_ptr()).ucr3 }
+}
+
 /// Allocate and freeze per-CPU slots before any AP can observe their address.
 /// The vector is never resized after publication because every CPU stores a
 /// direct GS-base pointer into its corresponding element.

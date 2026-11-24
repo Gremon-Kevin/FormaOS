@@ -68,6 +68,38 @@ pub unsafe fn return_to_frame(rsp: u64) -> ! {
     )
 }
 
+/// 诊断：用户态缺页时，确认"被解析的 PD"就是"出口将要装进 CR3 的 PD"。
+/// 两者不一致 = ucr3 记账漏了某条调度路径（会在 iretq 上反复重入）。
+pub fn probe_pf(cr2: u64) {
+    if !enabled() {
+        return;
+    }
+    let have = crate::percpu::ucr3() & !0xFFF;
+    let pid = crate::sched::current_pid();
+    let want = crate::process::try_with_table(|procs| {
+        procs
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.page_dir.phys)
+    })
+    .flatten();
+    if let Some(want) = want {
+        if want != 0 && have != want {
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::diag::emit(
+                    crate::diag::Domain::Mm,
+                    0x0C,
+                    pid as u64,
+                    have,
+                    want,
+                );
+                crate::diag::emit(crate::diag::Domain::Mm, 0x0D, cr2, 0, 0);
+            }
+        }
+    }
+}
+
 /// 首次进入用户态：构造初始帧后走同一个出口（会切 ucr3 再 iretq）。
 pub fn enter_user(entry: u64, user_stack: u64) -> ! {
     let mut f: crate::idt::TrapFrame = unsafe { core::mem::zeroed() };

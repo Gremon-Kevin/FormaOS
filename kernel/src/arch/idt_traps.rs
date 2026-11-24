@@ -632,6 +632,9 @@ pub(super) fn exc_pf(f: &mut TrapFrame) {
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2);
     }
+    if is_user {
+        crate::kti::probe_pf(cr2);
+    }
 
     // 伪缺页（V11）：另一个核刚刚为本进程安装了/恢复了该页（COW、swap-in、
     // mprotect），本核的 TLB 里仍是旧项。PTE 现在已满足本次访问就直接
