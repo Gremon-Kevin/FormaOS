@@ -237,6 +237,8 @@ static UIRQ_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32
 static UIRQ_PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static UIRQ_WPID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static UIRQ_WTID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 端口事件模式：本向量的事件投递到该端口（0 = 只做 thread-wake）。
+static UIRQ_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// 认领向量。旧持有者进程已退出时自动回收（驱动被 kill 后重启仍能拿回 IRQ）。
 pub fn user_irq_arm(pid: u32) -> bool {
@@ -258,8 +260,28 @@ pub fn user_irq_arm(pid: u32) -> bool {
     true
 }
 
+/// 端口事件模式开关。`port_id == 0` 表示回到 thread-wake。
+pub fn user_irq_set_port(port_id: u32) {
+    UIRQ_PORT.store(port_id, core::sync::atomic::Ordering::Release);
+}
+
+/// 当前认领者（0 = 无）。调用方用它判断自己是否拥有本向量。
+pub fn user_irq_owner() -> u32 {
+    UIRQ_OWNER.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// 取走该端口的设备事件计数（0 = 无事件）。
+/// 只在 `port_id` 匹配时消费，避免别的端口的读等待把事件吞掉。
+pub fn user_irq_port_take(port_id: u32) -> u32 {
+    if UIRQ_PORT.load(core::sync::atomic::Ordering::Acquire) != port_id {
+        return 0;
+    }
+    UIRQ_PENDING.swap(0, core::sync::atomic::Ordering::AcqRel)
+}
+
 pub fn user_irq_disarm() {
     UIRQ_ARMED.store(false, core::sync::atomic::Ordering::Release);
+    UIRQ_PORT.store(0, core::sync::atomic::Ordering::Release);
     UIRQ_OWNER.store(0, core::sync::atomic::Ordering::Release);
     UIRQ_WPID.store(0, core::sync::atomic::Ordering::Release);
     UIRQ_WTID.store(0, core::sync::atomic::Ordering::Release);

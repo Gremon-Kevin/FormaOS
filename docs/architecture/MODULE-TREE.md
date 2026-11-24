@@ -501,20 +501,23 @@ matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS �
   调用（block/network/display/audio → 0x01/0x02/0x03/0x04）。USB 设备
   不走这条路：xHCI 主机控制器由 kmod 拥有，类驱动经内核 family 拿报告
   （与 macOS 的 kext/dext 分层一致）。
-- **中断→端口（未完成；截止点已修，投递侧待定）**：
-  * 已修：`port_recv_timeout` 曾每次重放都用 `now+timeout` 重算截止点，任何
-    timeout 内的唤醒都会把期限推后 → 限时等待永不超时（活锁）。现在以
-    首次阻塞的 `ipc_block_tick` 为起点，唤醒方不清它，成功/超时/错误返回
-    时清零（`aecbdc5`）。
-  * 试过一版投递：`user_irq_set_port` + `user_irq_port_take`（IRQ 只做原子
-    计数，端口读到事件时合成 1 字节消息并唤醒等待者）。内核侧可用、thread
-    wake 模式回归全绿，但把 `netdrv` 切到端口模式后**第一次
-    `port_recv_timeout` 永不返回**（既无事件也无超时），说明"IRQ 唤醒 +
-    重放 + 定时器"三者还有一条竞态（疑似唤醒撤了定时器、随后又按 Blocked
-    睡下去）。因此维持 `ENOSYS`，netdrv 保持 thread-wake（`IRQ_WAIT`）。
-  * 下一轮：先在 `udrvprobe` 里做最小复现（建端口 → 订阅 → 单次
-    `port_recv_timeout(50ms)` 必须返回 EAGAIN），再决定用完成槽还是
-    pending 标志。
+- **中断→端口（完成）**：
+  * 截止点：`port_recv_timeout` 曾每次重放都用 `now+timeout` 重算，任何
+    timeout 内的唤醒都会把期限推后 → 限时等待永不超时。现在以首次阻塞的
+    `ipc_block_tick` 为起点、唤醒方不清它，成功/超时/错误返回时清零
+    （`aecbdc5`）。
+  * 投递：`user_irq_set_port(port_id)` + `user_irq_port_take(port_id)`。
+    中断里只做原子计数（不取端口锁）；驱动在端口上 `port_recv_timeout` 时
+    把计数合成一条 1 字节消息（值 = 合并次数），并登记为该 IRQ 的唤醒对象。
+    `IRQ_SUBSCRIBE(bdf, port_fd != 0)` 接受驱动自建的接收端口。
+  * 踩过的坑：`deadline_ns_from_ticks()` 是"剩余 tick → 剩余 ns"的**相对**
+    换算（内部再 `now_ns()+…`），用它把历史 tick 变绝对截止点会得到
+    `now+timeout` → 每次重放都刷新截止点 → netdrv 卡在第一次
+    `port_recv_timeout`。改为按 10ms 粒度直接换算绝对 ns 后正常。
+  * 现状：`netdrv` 已切换到端口模式，端到端验证通过（`netstd: all green`，
+    串口出现 `irq port event path active`）。`IRQ_WAIT`（thread-wake）仍保留；
+    两种模式共用同一 pending 计数，同一进程不要混用。
+
 
 驱动分层按 macOS 定案：**AHCI / NVMe / virtio-blk / xHCI 主机控制器留在
 ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbdrv`）。

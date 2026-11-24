@@ -620,22 +620,29 @@ pub fn release_dma_process(pid: u32) {
     DMA_ALLOCS.lock().retain(|r| r.pid != pid);
 }
 
-/// SYS_UDRV_IRQ_SUBSCRIBE(bdf, 0) → vector / -errno。
+/// SYS_UDRV_IRQ_SUBSCRIBE(bdf, port_fd) → vector / -errno。
 ///
-/// 只支持 thread-wake 模式（port_fd=0）：内核配置 MSI-X 表项 0 指向向量 69，
-/// 中断到来时唤醒正在 `SYS_UDRV_IRQ_WAIT` 的驱动线程。
-///
-/// 端口事件模式（port_fd != 0）试过两种接法都会回归：中断里唤醒会打断
-/// `port_recv_timeout` 重放中的截止点（永不超时，netstd 挂死）；不唤醒则
-/// 事件要等驱动的轮询周期（netdrv 仍可用，但 RPC 超时语义被改坏）。
-/// 正确做法是像 V8 的 READ/POLL 那样把端口等待完成槽化，在那之前显式
-/// ENOSYS，不假装成功。
+/// 两种等待模式，一条向量只能选一种：
+///   * `port_fd == 0`：thread-wake。中断到来时唤醒正在
+///     `SYS_UDRV_IRQ_WAIT` 的驱动线程。
+///   * `port_fd != 0`：`port_fd` 是驱动自建的**接收端口**。中断里只做原子
+///     计数（不取端口锁），驱动在该端口上 `port_recv_timeout` 时把计数
+///     合成一条 1 字节消息（值 = 合并次数）并返回；上界等待以首次阻塞的
+///     tick 为起点，跨重放不刷新（见 sys_ipc.rs）。两者共用同一个 pending
+///     计数，同一进程不要混用。
 pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
     if root_guard() != 0 {
         return EPERM;
     }
+    // 端口事件模式：`port_fd` 是驱动自己创建的接收端口，事件以 1 字节消息
+    // 投递（值 = 合并计数），配合 `port_recv_timeout` 当有界等待。
+    let mut irq_port = 0u32;
     if port_fd != 0 {
-        return ENOSYS;
+        let Some(slot) = super::current_proc_slot() else { return ESRCH };
+        irq_port = match super::sys_ipc::cap_recv_port(slot, port_fd as u32) {
+            Some(id) => id,
+            None => return EBADF,
+        };
     }
     let bdf = bdf as u16;
     let pid = crate::sched::current_pid();
@@ -676,6 +683,7 @@ pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
     if !crate::driver::user_irq_arm(pid) {
         return EBUSY;
     }
+    crate::driver::user_irq_set_port(irq_port);
     69
 }
 

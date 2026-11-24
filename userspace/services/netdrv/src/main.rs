@@ -16,7 +16,8 @@
 use abi::udrv::PciInfo;
 use libsystem::api::{
     devmgr_attach, driver_heartbeat, driver_register, driver_set_state, net_res_deliver,
-    shm_create, udrv_dma_alloc, udrv_device_claim, udrv_domain_create, udrv_irq_subscribe, udrv_mmio_map,
+    port_create, shm_create, udrv_dma_alloc, udrv_device_claim, udrv_domain_create, udrv_irq_subscribe,
+    udrv_mmio_map,
     udrv_pci_cfg_read, udrv_pci_cfg_write, udrv_pci_info,
 };
 use libsystem::util::{now_ms, sleep_ms};
@@ -266,6 +267,7 @@ struct Dev {
     notify_mul: u32,
     isr: usize,
     irq: i32,
+    irq_port: i64,
     mac: [u8; 6],
     qs: [Queue; 2],
     rx_buf: [Option<Dma>; RX_BUFFERS],
@@ -397,7 +399,14 @@ fn init() -> Option<Dev> {
         return None;
     };
     let isr = isr_base + caps.isr.offset as usize;
-    let irq = unsafe { udrv_irq_subscribe(bdf as u32, 0) };
+    // 端口事件模式：内核把该设备 IRQ 变成本端口上的 1 字节消息，
+    // 驱动用 port_recv_timeout 做**有界**等待（截止点跨重放保持）。
+    let irq_port = unsafe { port_create(0) };
+    let irq = if irq_port >= 0 {
+        unsafe { udrv_irq_subscribe(bdf as u32, irq_port) }
+    } else {
+        -1
+    };
     let device = match caps.device {
         Some(c) => {
             let Some(base) = bars.get(&info, c.bar) else {
@@ -423,6 +432,7 @@ fn init() -> Option<Dev> {
         notify_mul: caps.notify_mul,
         isr,
         irq: irq as i32,
+        irq_port,
         mac: [0; 6],
         qs: [queue_zero(), queue_zero()],
         rx_buf: [None; RX_BUFFERS],
@@ -745,9 +755,20 @@ fn main() {
                     }
                 }
                 if d.irq >= 0 {
-                    if unsafe { libsystem::api::udrv_irq_wait(5) } == 1 && !irq_seen {
+                    let mut ev = [0u8; 1];
+                    let n = unsafe {
+                        libsystem::api::port_recv_timeout(
+                            d.irq_port,
+                            ev.as_mut_ptr(),
+                            1,
+                            core::ptr::null_mut(),
+                            0,
+                            5,
+                        )
+                    };
+                    if n >= 1 && !irq_seen {
                         irq_seen = true;
-                        klog("[netdrv] irq wake path active\n");
+                        klog("[netdrv] irq port event path active\n");
                     }
                 } else {
                     sleep_ms(5);

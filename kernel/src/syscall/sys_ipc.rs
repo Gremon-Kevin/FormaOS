@@ -91,6 +91,14 @@ pub(super) fn alloc_cap(slot: usize) -> Option<usize> {
     Some(procs[slot].caps.len() - 1)
 }
 
+/// `cap_fd` 若是接收端口，返回其 port id（唯一入口，供 sys_udrv 端口模式用）。
+pub(super) fn cap_recv_port(slot: usize, cap_fd: u32) -> Option<u32> {
+    match cap_entry(slot, cap_fd as usize).object {
+        CapObject::PortRecv(id) => Some(id),
+        _ => None,
+    }
+}
+
 pub(super) fn cap_entry(slot: usize, cap: usize) -> CapEntry {
     process::table_locked()[slot]
         .caps
@@ -418,8 +426,13 @@ pub(super) fn sys_port_recv_timeout(
         process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
     }
     let deadline = if timeout_ms > 0 {
+        // 注意：`deadline_ns_from_ticks` 是"剩余 tick → 剩余 ns"的**相对**
+        // 换算（内部会再 `now_ns()` + ...），不能用来把历史 tick 变成绝对
+        // 截止点——那样每次重放都会得到 now+timeout，截止点永远推后。
+        // 这里直接按 tick 的 10ms 粒度换算成与 `now_ns()` 同尺度的绝对 ns。
         let dl = if start_tick != 0 {
-            crate::time::deadline_ns_from_ticks(start_tick)
+            start_tick
+                .saturating_mul(10_000_000)
                 .saturating_add(timeout_ms as u64 * 1_000_000)
         } else {
             crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000)
@@ -460,6 +473,7 @@ pub(super) fn sys_port_recv_timeout(
                 }
                 if count > 0 { let _ = copy_to_user(caps_ptr, &output[..count * 4]); }
                 process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+                crate::driver::user_irq_clear_waiter();
                 return n as i32;
             }
             // front_cap_count 曾报有 caps 但已被别的线程取走：回落空路径。
@@ -472,12 +486,29 @@ pub(super) fn sys_port_recv_timeout(
                 return EFAULT;
             }
             process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+            crate::driver::user_irq_clear_waiter();
             return n as i32;
+        }
+        // 端口事件模式：设备 IRQ 以 1 字节消息投递（值 = 合并计数）。
+        let ev = crate::driver::user_irq_port_take(port_id);
+        if ev != 0 {
+            if msg_len < 1 {
+                return EINVAL;
+            }
+            let b = [ev.min(255) as u8];
+            if copy_to_user(msg_ptr, &b).is_err() {
+                process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+                return EFAULT;
+            }
+            process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+            crate::driver::user_irq_clear_waiter();
+            return 1;
         }
         // 队列空：超时判定 → 阻塞等消息或到期。
         if let Some(dl) = deadline {
             if crate::time::now_ns() >= dl {
                 process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+                crate::driver::user_irq_clear_waiter();
                 return EAGAIN;
             }
         } else if timeout_ms == 0 {
@@ -500,6 +531,9 @@ pub(super) fn sys_port_recv_timeout(
                     t.state = process::ThreadState::Blocked;
                 }
             }
+        }
+        if crate::driver::user_irq_owner() == pid {
+            crate::driver::user_irq_set_waiter(pid, cur_tid);
         }
         // 双检：Blocked 设置与消息入队竞态——有消息立即复查。
         // 自醒守卫：摘除双检窗口内 wake 可能挂上的队列项（见
