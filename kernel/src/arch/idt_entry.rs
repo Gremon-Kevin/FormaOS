@@ -256,6 +256,11 @@ core::arch::global_asm!(
     // ---- 通用后半段 ----
     // SMAP：用户可在中断前置 RFLAGS.AC，supervisor 访问用户页必须被挡住。
     "trap_common:",
+    // 统一 IF=0：trap gate（#DE/#OF/#BR/#NM/#TS/#NP/#SS）进来时 IF 仍为用户值，
+    // 若在"出口复制帧"期间被可屏蔽中断打断，CPU 会把新帧压在同一栈上，
+    // 覆盖尚未 iretq 的帧 → 用户态带着内核 CR3 恢复（rip==cr2 的取指故障）。
+    // syscall 分发需要嵌套中断的地方自己 `sti`（syscall.rs 已显式开）。
+    "    cli",
     "    pushfq",
     "    btr qword ptr [rsp], 18",
     "    popfq",
@@ -284,6 +289,7 @@ core::arch::global_asm!(
     // CR3，然后在入口栈上弹寄存器 + iretq（内核栈不在用户 CR3 里）。
     ".global kti_return_frame",
     "kti_return_frame:",
+    "    cli",
     "    mov rdx, [rsp + 144]",
     "    test dl, 3",
     "    jz 8f",
