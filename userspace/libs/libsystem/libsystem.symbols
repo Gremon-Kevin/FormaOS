@@ -598,6 +598,7 @@ udrv_dma_alloc
 udrv_dma_free
 udrv_dma_sync
 udrv_domain_create
+udrv_domain_create_ex
 udrv_hid_read
 udrv_input_inject
 udrv_irq_subscribe

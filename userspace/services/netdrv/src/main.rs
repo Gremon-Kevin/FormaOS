@@ -16,7 +16,8 @@
 use abi::udrv::PciInfo;
 use libsystem::api::{
     devmgr_attach, driver_heartbeat, driver_register, driver_set_state, net_res_deliver,
-    port_create, shm_create, udrv_dma_alloc, udrv_device_claim, udrv_domain_create, udrv_irq_subscribe,
+    port_create, shm_create, udrv_dma_alloc, udrv_device_claim, udrv_domain_create_ex,
+    udrv_irq_subscribe,
     udrv_mmio_map,
     udrv_pci_cfg_read, udrv_pci_cfg_write, udrv_pci_info,
 };
@@ -371,12 +372,6 @@ fn init() -> Option<Dev> {
         return None;
     }
 
-    // 受限 IOMMU 域：后续 DMA_ALLOC 都映射进该域；建域失败即放弃绑定。
-    if unsafe { udrv_domain_create(bdf as u32) } < 0 {
-        flog!("[netdrv] IOMMU domain unavailable, refusing to bind\n");
-        return None;
-    }
-
     let Some(caps) = find_caps(bdf) else {
         flog!("[netdrv] modern virtio capabilities missing\n");
         return None;
@@ -459,6 +454,16 @@ fn init() -> Option<Dev> {
         MOD_DRIVER_FEATURE,
         feat1 & (((VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM) >> 32) as u32),
     );
+
+    // 受限 IOMMU 域必须在任何 DMA 之前建立；模式取决于设备特性：
+    // 设备提供 VIRTIO_F_ACCESS_PLATFORM 时必须用独立 IOVA（设备会按 IOVA
+    // DMA），否则用 identity（旧行为）。在 DRIVER_OK 之前建域都算早。
+    let access_platform = feat1 & ((VIRTIO_F_ACCESS_PLATFORM >> 32) as u32) != 0;
+    if unsafe { udrv_domain_create_ex(bdf as u32, if access_platform { 1 } else { 0 }) } < 0 {
+        flog!("[netdrv] IOMMU domain unavailable, refusing to bind\n");
+        return None;
+    }
+    klog(&format!("[netdrv] iommu domain mode={}\n", if access_platform { "iova" } else { "identity" }));
 
     set_status(&d, ST_FEATURES_OK);
     let st = unsafe {

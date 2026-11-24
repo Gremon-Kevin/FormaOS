@@ -460,11 +460,24 @@ volumes` 9/9。
   independent)` 验证“IOVA≠phys、翻译、邻页隔离、释放后无翻译、2 MiB
   大页”。
   设备侧要让 DMA 真正使用 IOVA，需要驱动协商 `VIRTIO_F_ACCESS_PLATFORM`
-  且 QEMU `iommu_platform=on`（现代设备还需 `disable-legacy=on`）。本机
-  QEMU 11.0.50 上该路径实测**仍无包**（identity 经 vIOMMU 也不通），且该
-  构建没有 `intel_iommu_*` trace，因此普通驱动域默认 `independent=false`
-  （identity），把风险挡在回归之外；有 trace 的 QEMU/真机上把驱动域切到
-  independent 即可。
+  且 QEMU `iommu_platform=on`（现代设备还需 `disable-legacy=on`）。
+  `SYS_UDRV_DOMAIN_CREATE(bdf, flags)` 的 bit0 现在可以选择独立 IOVA，
+  `netdrv` 按设备是否提供 `VIRTIO_F_ACCESS_PLATFORM` 自动选择（`libsystem`
+  里 `udrv_domain_create_ex`）。
+
+  **本机 QEMU 11.0.50 上的实测（2026-11-24，证据更新）**：设备确实协商成功
+  （串口 `iommu domain mode=iova`），域的 context entry 读回 `P=1`、DID/AW
+  正确，映射的软件翻译自检通过；但 `iommu_platform=on` 下**一个包都不发**
+  ——把同一路径改成 identity（flags=0，设备用物理地址、域内 1:1 映射）同样
+  不发。也就是说：只要把该设备的 context 从"全局 identity 域"换成"自有
+  域"，DMA 就断，与地址模式无关；而全局 identity 域本身是好的（启动期
+  清掉它的 PDPT[0] 会立刻停摆）。嫌疑集中在 QEMU 侧该设备地址空间的
+  重挂接/失效处理（本构建无 `intel_iommu_*` trace 可看），或我们对该设备
+  SID 的 context 位置与其不一致。
+
+  因此：普通驱动域默认 `independent=false`（identity），`netdrv` 的测试用例
+  不带 `iommu_platform`，回归保持绿色；有 trace 的 QEMU/真机上把该 flag 打开
+  即可复现并继续定位。
 - `invalidate()` 的**全局** context 失效只在域创建/释放时发生，频率低；
   映射走域选择性失效。若将来出现每 I/O 分配 DMA 缓冲的驱动，需要把
   IOVA 分配与失效进一步批量化。

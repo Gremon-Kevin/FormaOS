@@ -141,6 +141,10 @@ struct CpuGdt {
     /// #DF 专用 IST 栈（每个 CPU 一份）。双故障常因内核栈损坏而触发，
     /// 复用坏栈会直接三重故障重启，故必须切到独立栈。
     ist: IstStack,
+    /// #NMI 专用 IST 栈（ist2）。KPTI 的出口窗口（已把 iret 帧复制到入口栈、
+    /// 还没 iretq）里来 NMI 时，若用当前栈会把未消费的帧压坏；独立栈后
+    /// NMI 只在自己的栈上跑，返回后外层 iretq 原样继续。
+    nmi_ist: IstStack,
 }
 
 /// IST1 栈：2 页足够 crash_dump（浅调用链）。
@@ -169,6 +173,7 @@ impl CpuGdt {
             ],
             tss: Tss::zero(),
             ist: IstStack::new(),
+            nmi_ist: IstStack::new(),
         }
     }
 }
@@ -212,10 +217,12 @@ fn setup_tss_descriptor(gdt: &mut CpuGdt) {
     }
 }
 
-/// 把 TSS.ist1 指向本核专用 IST 栈顶（栈向下生长）。
+/// 把 TSS.ist1/ist2 指向本核专用 IST 栈顶（栈向下生长）。
 fn setup_ist(gdt: &mut CpuGdt) {
     let base = gdt.ist.0.as_ptr() as u64;
     gdt.tss.ist1 = base + IST_BYTES as u64;
+    let nmi = gdt.nmi_ist.0.as_ptr() as u64;
+    gdt.tss.ist2 = nmi + IST_BYTES as u64;
 }
 
 /// lgdt + 重载数据段 + 远跳重载 CS。

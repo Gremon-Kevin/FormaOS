@@ -1402,7 +1402,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
             return sys_udrv::sys_udrv_pci_info(a, b, c, d) as i64 as u64
         }
         abi::SYS_UDRV_DOMAIN_CREATE => {
-            return sys_udrv::sys_udrv_domain_create(a) as i64 as u64
+            return sys_udrv::sys_udrv_domain_create(a, b) as i64 as u64
         }
         abi::SYS_UDRV_DEVICE_GRANT => {
             return sys_udrv::sys_udrv_device_grant(a, b) as i64 as u64

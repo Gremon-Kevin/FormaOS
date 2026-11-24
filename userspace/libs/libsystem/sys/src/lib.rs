@@ -10,7 +10,8 @@
 //! (build.js/x86_64-forma) 下 libsystem-sys 与 std 同图编译。
 #![no_std]
 
-// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
 // _start — 可执行程序入口（静态纳入每个 std 可执行文件）。
 //
 // lld 只把非共享输入里的符号当作入口候选：即使 libsystem.so 导出了
@@ -180,6 +181,7 @@ pub mod api {
         // 用户态 PCI/IOMMU 驱动原语（root only）
         pub fn udrv_pci_info(vendor: u32, device: u32, index: u32, out: *mut u8) -> i64;
         pub fn udrv_domain_create(bdf: u32) -> i64;
+        pub fn udrv_domain_create_ex(bdf: u32, flags: u32) -> i64;
         /// 设备所有权：devmgr 写策略（root），驱动 claim，owner/root release。
         pub fn udrv_device_grant(bdf: u32, driver: *const core::ffi::c_char) -> i64;
         pub fn udrv_device_claim(bdf: u32) -> i64;

@@ -87,7 +87,9 @@ pub fn init() {
         // 在它之前切 CR3）。error code 由 CPU 压栈，trap_common 直接读 frame.err。
         set_handler(0, exc_de_stub as u64, GATE_TRAP);
         set_handler(1, exc_db_stub as u64, GATE_INT);
-        set_handler(2, exc_nmi_stub as u64, GATE_INT);
+        // NMI 走独立 IST2：KPTI 出口窗口（帧已复制到入口栈、未 iretq）里
+        // 若来 NMI，用当前栈会覆盖那帧。
+        set_handler_ist(2, exc_nmi_stub as u64, GATE_INT, 2);
         set_handler(3, exc_bp_stub as u64, GATE_INT);
         set_handler(4, exc_of_stub as u64, GATE_TRAP);
         set_handler(5, exc_br_stub as u64, GATE_TRAP);

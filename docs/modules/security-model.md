@@ -128,9 +128,10 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
 ## 8. 硬件/内核加固现状
 
 - **SMEP 已启用**（`vmm::enable_smep`，CR4 bit 20）。
-- **SMAP 未启用**：`vmm::detect_smap` 仍只报告。用户拷贝当前经 `phys_win`
-  高端别名完成（不是直接解引用用户 VA），但尚未完成全量异常表/stac-clac
-  审计，故不贸然开启。
+- **SMAP 已启用**：`vmm::detect_smap` 在 BSP 上置 CR4.SMAP，AP 在 `ap_main`
+  里各自调用 `enable_smap_this_cpu`。用户内存访问全部经 `phys_win` 高端别名
+  （不直接解引用用户 VA），所以 supervisor 访问用户页会被硬件挡住——回归
+  `hello/shell/netdrv/udrvprobe/fpm/pagestress` 通过。
 - **KPTI 已启用**（2026-11-24）：用户 CR3 只含用户子树 + 一棵共享的
   supervisor 入口白名单子树（入口代码/IDT/每核入口栈/GDT+TSS+IST/PerCpu
   块）；内核高半区直映射、低 1 GiB 恒等映射、MMIO 窗口都不在用户 CR3 里。

@@ -5316,7 +5316,13 @@ pub extern "C" fn udrv_pci_info(vendor: u32, device: u32, index: u32, out: *mut 
 
 #[no_mangle]
 pub extern "C" fn udrv_domain_create(bdf: u32) -> i64 {
-    unsafe { syscall1(abi::SYS_UDRV_DOMAIN_CREATE as c_ulong, bdf as u64) }
+    udrv_domain_create_ex(bdf, 0)
+}
+
+/// `flags & 1` = 独立 IOVA（需同时协商 VIRTIO_F_ACCESS_PLATFORM）。
+#[no_mangle]
+pub extern "C" fn udrv_domain_create_ex(bdf: u32, flags: u32) -> i64 {
+    unsafe { syscall2(abi::SYS_UDRV_DOMAIN_CREATE as c_ulong, bdf as u64, flags as u64) }
 }
 
 /// 设备所有权：devmgr 写策略（root），驱动 claim，owner/root release。

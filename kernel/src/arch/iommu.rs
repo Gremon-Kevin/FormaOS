@@ -417,7 +417,7 @@ pub fn register_domain(bdf: u16, owner: u32) -> Result<(), i32> {
 }
 
 /// 建域。`independent` 决定 DMA 地址策略（见 `Domain::independent`）。
-fn register_domain_mode(bdf: u16, owner: u32, independent: bool) -> Result<(), i32> {
+pub(crate) fn register_domain_mode(bdf: u16, owner: u32, independent: bool) -> Result<(), i32> {
     if let Some(d) = lookup_domain(bdf) {
         return if d.owner == owner { Ok(()) } else { Err(EADDRINUSE) };
     }

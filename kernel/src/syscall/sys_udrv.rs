@@ -449,11 +449,15 @@ pub(super) fn sys_udrv_device_grant_class(pci_class: u64, name_ptr: u64) -> i32 
     hits
 }
 
-/// SYS_UDRV_DOMAIN_CREATE(bdf) → 0 / -errno
+/// SYS_UDRV_DOMAIN_CREATE(bdf, flags) → 0 / -errno
 ///
 /// 单 owner：同一 BDF 只能由一个进程建立受限域；别人再申请返回 EADDRINUSE。
 /// 域在进程退出时由 `iommu::release_process` 撤销（context P=0，fail-closed）。
-pub(super) fn sys_udrv_domain_create(bdf: u64) -> i32 {
+///
+/// `flags & 1`：独立 IOVA（设备只见域内分配的地址）。驱动必须同时协商
+/// `VIRTIO_F_ACCESS_PLATFORM`（否则设备按物理地址 DMA，独立 IOVA 会被
+/// 翻译成不存在的地址）。未置位 = identity（旧行为）。
+pub(super) fn sys_udrv_domain_create(bdf: u64, flags: u64) -> i32 {
     if root_guard() != 0 {
         return EPERM;
     }
@@ -462,7 +466,8 @@ pub(super) fn sys_udrv_domain_create(bdf: u64) -> i32 {
     if let Err(e) = crate::device_owner::check(bdf, pid) {
         return e;
     }
-    match crate::iommu::register_domain(bdf, pid) {
+    let independent = flags & 1 != 0;
+    match crate::iommu::register_domain_mode(bdf, pid, independent) {
         Ok(()) => 0,
         Err(e) => e,
     }
