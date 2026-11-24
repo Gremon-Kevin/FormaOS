@@ -894,7 +894,9 @@ fn wake_port_waiters_impl(id: Option<u32>) {
                 }
                 t.ipc_wait_kind = 0;
                 t.ipc_wait_id = 0;
-                t.ipc_block_tick = 0;
+                // 保留 ipc_block_tick：`port_recv_timeout` 的截止点以它为起点，
+                // 唤醒后重放必须沿用同一个起点（否则限时等待永不超时）。
+                // 成功/超时/错误返回时由 syscall 清零。
                 t.state = ThreadState::Runnable;
                 // 与 wake_one_thread 共用同一份唤醒尾（本核优先 / 亲和回退）。
                 if crate::sched::enqueue_woken(t, p.pid, me) {

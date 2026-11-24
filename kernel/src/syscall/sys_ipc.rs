@@ -406,13 +406,31 @@ pub(super) fn sys_port_recv_timeout(
         }
         _ => return EBADF,
     };
+    // 截止点必须**跨 syscall 重放**保持。旧实现每次重放都按 `now` 重算，
+    // 于是任何"在 timeout 内到达的唤醒"（端口消息、设备 IRQ 唤醒的驱动
+    // 等待）都会把截止点往后推，限时等待永不超时（V18 遗留的端口活锁）。
+    // 起点记在 `ipc_block_tick`：首次阻塞时写，唤醒方只清 wait_kind/id；
+    // 本函数返回（成功/超时/错误）时清零。
+    let pid0 = sched::current_pid();
+    let tid0 = crate::sched::current_tid();
+    let start_tick = process::with_thread(pid0, tid0, |t| t.ipc_block_tick).unwrap_or(0);
+    if timeout_ms == 0 {
+        process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
+    }
     let deadline = if timeout_ms > 0 {
-        Some(crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000))
+        let dl = if start_tick != 0 {
+            crate::time::deadline_ns_from_ticks(start_tick)
+                .saturating_add(timeout_ms as u64 * 1_000_000)
+        } else {
+            crate::time::now_ns().saturating_add(timeout_ms as u64 * 1_000_000)
+        };
+        Some(dl)
     } else {
         None
     };
     // 出队前先校验用户缓冲(否则坏指针会让消息被静默吞掉,对端永远等不到)。
     if msg_len != 0 && check_user_ptr(msg_ptr, msg_len as u64).is_err() {
+        process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
         return EFAULT;
     }
     loop {
@@ -441,6 +459,7 @@ pub(super) fn sys_port_recv_timeout(
                     bytes.copy_from_slice(&(new_cap as u32).to_le_bytes());
                 }
                 if count > 0 { let _ = copy_to_user(caps_ptr, &output[..count * 4]); }
+                process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
                 return n as i32;
             }
             // front_cap_count 曾报有 caps 但已被别的线程取走：回落空路径。
@@ -449,13 +468,16 @@ pub(super) fn sys_port_recv_timeout(
             if n > 0 && copy_to_user(msg_ptr, &msg.data[..n]).is_err() {
                 // 拷贝失败:消息放回队首(不丢)。
                 ipc_port::port_requeue_front(port_id, msg);
+                process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
                 return EFAULT;
             }
+            process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
             return n as i32;
         }
         // 队列空：超时判定 → 阻塞等消息或到期。
         if let Some(dl) = deadline {
             if crate::time::now_ns() >= dl {
+                process::with_thread(pid0, tid0, |t| t.ipc_block_tick = 0);
                 return EAGAIN;
             }
         } else if timeout_ms == 0 {
@@ -471,7 +493,10 @@ pub(super) fn sys_port_recv_timeout(
                 if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
                     t.ipc_wait_kind = 2;
                     t.ipc_wait_id = port_id;
-                    t.ipc_block_tick = crate::time::ticks();
+                    // 首次阻塞才写起点：重放不能刷新它（否则截止点永远推后）。
+                    if t.ipc_block_tick == 0 {
+                        t.ipc_block_tick = crate::time::ticks();
+                    }
                     t.state = process::ThreadState::Blocked;
                 }
             }
