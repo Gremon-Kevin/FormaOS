@@ -552,15 +552,16 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
 
 已知遗留：
 
-- **中断→端口**：见上，需要完成槽化的端口等待（下一步）。
+- ~~中断→端口~~：已由 V8 完成槽（`KIND_PORT_WAIT`）落地，`netdrv` 端口模式
+  端到端通过；不再是遗留。
 - 独立 IOVA 空间：见 V17 遗留（设备侧非 identity IOVA 无包，需 QEMU
   `intel_iommu_*` trace 或真机复现）。
 - 热插拔只覆盖 PCI 功能设备；USB 类驱动走内核 family（HID 已如此）。
-- **KPTI 出口窗口必须关中断**（`c83da7d`）：出口先把 22 qword 帧复制到每核
+- **（已修）KPTI 出口窗口**（`c83da7d`）：出口先把 22 qword 帧复制到每核
   入口栈再 iretq；trap gate（#NM/#DB 等）进来时 IF 仍为用户值，可屏蔽中断
   会压在同一入口栈上覆盖未消费的帧 → `rip==cr2` 的取指故障 + CR3 仍是内核
-  PML4。`trap_common` 首条 `cli`、`kti_return_frame` 再兜一次（syscall 分发
-  自己 `sti`）。
+  PML4。现在 `trap_common` 首条 `cli`、`kti_return_frame` 再兜一次（syscall
+  分发自己 `sti`），`#NMI` 另有 IST2。
 
 ### V19 调度器 FPU 保存缺口（P0，2026-11-22 完成）
 

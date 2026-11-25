@@ -14,7 +14,7 @@
                 Process.privilege_locked: bool
 审计            audit.rs 环形缓冲（按 AUDIT_* 过滤）
 随机            security/entropy.rs ChaCha20（SYS_GETRANDOM）
-硬件加固        CR4.SMEP + KPTI（已启用）；SMAP 暂未启用
+硬件加固        CR4.SMEP + SMAP + KPTI（均已启用）
 ```
 
 安全决策的单一口径：
