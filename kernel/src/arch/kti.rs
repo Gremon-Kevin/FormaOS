@@ -148,7 +148,10 @@ pub fn init() {
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
         cr4 & (1 << 17) != 0
     };
-    let kern_load = if pcide { kern | (1u64 << 63) } else { kern };
+    let kern_load = {
+        let _ = pcide;
+        kern
+    };
     KCR3.store(kern_load, Ordering::Relaxed);
 
     // 1. 入口代码页（`.text.kti` 整段）。
