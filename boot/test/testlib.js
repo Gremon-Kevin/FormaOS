@@ -1093,14 +1093,20 @@ class Vm {
   /// 输出挤出窗口**，表现成 `VGA missing "A PASS"`（实际串口里有）。串口是
   /// 线性缓冲，取 2000 行的成本可以接受（每次 ~100–200 KiB 拼接）。
   serialScreen() {
-    const raw = this.serial().replace(/\r/g, '').split('\n');
-    const rows = raw
-      .map(line => line.replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, ''))
-      .slice(-2000);
+    const serial = this.serial().replace(/\r/g, '');
+    const lines = serial.split('\n');
+    const strip = (line) => line.replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '');
+    const rows = lines.map(strip).slice(-2000);
     // `rawRows` 保留 ANSI：Powerline 提示符的判据（结尾 `\x1b[0m`）只能看原文，
     // 剥掉转义后就认不出来了（§12.69 的第一版 promptOk 就踩了这个）。
-    const rawRows = raw.slice(-2000);
-    return { rows, rawRows, text: rows.join('\n'), vgaText: '' };
+    const rawRows = lines.slice(-2000);
+    // `text` 用**全量**串口（剥 ANSI），不做 2000 行窗口：窗口曾把
+    // `forktest`/`smp` 早期输出挤出去，表现成 `VGA missing "A PASS"`（串口里
+    // 明明有）。用例里的 `vgaHas(g, ...)` / `screen.text.includes(...)` 因此
+    // 等价于"全文串口断言"；`rows`/`rawRows` 仍是窗口视图（屏幕类判断用）。
+    const text = lines.length ? lines.map(strip).join('\n') : '';
+    const windowText = rows.join('\n');
+    return { rows, rawRows, text, allText: text, windowText, vgaText: '' };
   }
 
   // 抓"屏幕"文本。**默认不碰 pmemsave**：串口是权威文本源，而 QEMU
@@ -1194,16 +1200,25 @@ async function resetAllVms() {
 class AssertionError extends Error {}
 function assert(cond, msg) { if (!cond) throw new AssertionError(msg); }
 function vgaHas(vm_vga, needle, msg) {
-  assert(vm_vga.text.includes(needle), msg || `VGA 未包含 "${needle}"\n--- VGA ---\n${vm_vga.text}`);
+  assert(
+    containsScreenText(vm_vga, needle),
+    msg || `串口/屏幕未包含 "${needle}"\n--- TEXT ---\n${(vm_vga.text || '').slice(-4000)}`,
+  );
 }
+/// "当前窗口里不应出现"（`rows` 窗口，不是全量串口）：`stress` 这类
+/// "每轮不得出现 FAIL" 的判据必须只看本轮可见范围，全量历史里上一轮的
+/// FAIL 会让它永远失败。
 function vgaNotHas(vm_vga, needle, msg) {
-  assert(!vm_vga.text.includes(needle), msg || `VGA 不应包含 "${needle}"`);
+  const view = vm_vga.windowText !== undefined ? vm_vga.windowText : vm_vga.text;
+  assert(!view.includes(needle), msg || `当前窗口不应包含 "${needle}"`);
 }
 function vgaHasNormalized(vm_vga, needle, msg) {
   assert(containsScreenText(vm_vga, needle), msg || `VGA missing ${JSON.stringify(needle)}\n--- VGA ---\n${vm_vga.text}`);
 }
 function vgaNotHasNormalized(vm_vga, needle, msg) {
-  assert(!containsScreenText(vm_vga, needle), msg || `VGA unexpectedly contains ${JSON.stringify(needle)}`);
+  const view = vm_vga.windowText !== undefined ? vm_vga.windowText : vm_vga.text;
+  const compact = (t) => t.replace(/\s+/g, ' ').trim();
+  assert(!compact(view).includes(compact(needle)), msg || `当前窗口不应包含 ${JSON.stringify(needle)}`);
 }
 function serialHas(txt, needle, msg) {
   assert(txt.includes(needle), msg || `串口未包含 "${needle}"\n--- SERIAL ---\n${txt}`);
