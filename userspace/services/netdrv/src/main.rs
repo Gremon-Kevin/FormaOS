@@ -460,12 +460,37 @@ fn init() -> Option<Dev> {
     // 设备提供 VIRTIO_F_ACCESS_PLATFORM 时必须用独立 IOVA（设备会按 IOVA
     // DMA），否则用 identity（旧行为）。在 DRIVER_OK 之前建域都算早。
     let access_platform = feat1 & ((VIRTIO_F_ACCESS_PLATFORM >> 32) as u32) != 0;
-    if unsafe { udrv_domain_create_ex(bdf as u32, if access_platform { 1 } else { 0 }) } < 0 {
+    // 策略来自 /Config/system/network.conf 的 `iommu`（auto/identity/iova）：
+    //   auto     = 设备提供 ACCESS_PLATFORM 就用独立 IOVA；
+    //   identity = 永远物理地址（旧行为）；
+    //   iova     = 强制独立 IOVA；设备不支持则**拒绝绑定**（不静默回落）。
+    let iova_pref = libconfig::load()
+        .net
+        .entries
+        .iter()
+        .find(|e| e.key == "iommu")
+        .map(|e| e.value.clone())
+        .unwrap_or_else(|| "auto".to_string());
+    let independent = match iova_pref.as_str() {
+        "iova" => {
+            if !access_platform {
+                flog!("[netdrv] iommu=iova but device lacks VIRTIO_F_ACCESS_PLATFORM\n");
+                return None;
+            }
+            true
+        }
+        "identity" => false,
+        _ => access_platform,
+    };
+    klog(&format!(
+        "[netdrv] iommu config={} mode={}\n",
+        iova_pref,
+        if independent { "iova" } else { "identity" }
+    ));
+    if unsafe { udrv_domain_create_ex(bdf as u32, if independent { 1 } else { 0 }) } < 0 {
         flog!("[netdrv] IOMMU domain unavailable, refusing to bind\n");
         return None;
     }
-    klog(&format!("[netdrv] iommu domain mode={}\n", if access_platform { "iova" } else { "identity" }));
-
     set_status(&d, ST_FEATURES_OK);
     let st = unsafe {
         core::ptr::read_volatile((d.common + MOD_DEVICE_STATUS as usize) as *const u8)

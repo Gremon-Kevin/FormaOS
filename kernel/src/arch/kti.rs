@@ -140,7 +140,16 @@ pub fn init() {
         return;
     }
     let kern = crate::vmm::kern_pml4_phys();
-    KCR3.store(kern, Ordering::Relaxed);
+    // PCID 0 + NOFLUSH(bit63)：内核页表映射在运行期不变（恒等/高端窗口的
+    // 地址与权限固定），入口切 CR3 没必要清掉内核 TLB —— 否则每次 syscall/
+    // 中断都要重走内核栈、堆、页表的页表项（TCG 下是主要开销）。
+    let pcide = unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nostack, nomem, preserves_flags));
+        cr4 & (1 << 17) != 0
+    };
+    let kern_load = if pcide { kern | (1u64 << 63) } else { kern };
+    KCR3.store(kern_load, Ordering::Relaxed);
 
     // 1. 入口代码页（`.text.kti` 整段）。
     let start = (&raw const __kti_text_start) as u64;

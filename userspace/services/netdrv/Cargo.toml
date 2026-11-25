@@ -9,6 +9,7 @@ libsystem-sys = { path = "../../libs/libsystem/sys" }
 libservice = { path = "../../libs/libservice" }
 libioq = { path = "../../libs/libioq" }
 abi = { path = "../../../shared/abi" }
+libconfig = { path = "../../libs/libconfig" }
 
 [[bin]]
 name = "netdrv"

@@ -515,6 +515,14 @@ matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS �
   不走这条路：xHCI 主机控制器由 kmod 拥有，类驱动经内核 family 拿报告
   （与 macOS 的 kext/dext 分层一致）。
 - **中断→端口（完成）**：
+- **kmod 隔离现状（审计）**：镜像按 ELF 段权限映射（`PF_X` → 可执行、
+  `PF_W` → 可写，非可执行段带 `PTE_NX`，同一运行内权限一致），`unload_runtime`
+  fail-closed（驱动仍活跃 → `Busy`；`shutdown` 非 0 → 不卸载；随后移除 IRQ
+  hook、清 driver slot、unmap 并回收镜像页）。剩余只有"类驱动下沉"这一项，
+  按 macOS 定案主机控制器留 ring-0。
+- **设备 DMA 策略可配**：`network.conf` 的 `iommu = auto|identity|iova`
+  （默认 `auto`）。`iova` 在设备未提供 `VIRTIO_F_ACCESS_PLATFORM` 时让
+  `netdrv` 拒绝绑定而不是悄悄回落 identity。
   * 投递：`user_irq_set_port(port_id)` + `user_irq_port_take(port_id)`；中断里
     只做原子计数（不取端口锁），`port_recv_timeout` 在该端口上把计数合成
     1 字节消息（值 = 合并次数）返回，并在阻塞时登记为该 IRQ 的唤醒对象。
@@ -766,6 +774,10 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
   ring0 帧做**幂等**切换（出口窗口里被 NMI/中断打断时安全）。
 - 出口唯一：`kti_return_frame` —— ring3 帧复制 22 qword 到每核入口栈，再
   `mov cr3, ucr3`，在入口栈上弹寄存器 + `iretq`。
+- 入口的 `mov cr3, kcr3` 在 PCIDE 下带 **NOFLUSH(bit63)**：内核恒等/高端
+  窗口映射运行期不变，没必要每次 syscall/中断都清掉内核 TLB（清掉后内核栈、
+  堆、页表页都要重走页表项，TCG 下是主要开销）。出口仍按用户 PCID 载入
+  （用户 PTE 可能被本次 syscall 改过，必须让该 PCID 的翻译失效）。
 - `TSS.RSP0` = 每核入口栈；`set_kernel_stack()` 只记 `percpu.kernel_rsp`；
   `switch_pd` 内核态只记 `ucr3`，不写 CR3。
 - **关键根因**（早期所有"随机静默死亡"都来自这里）：`kcr3` 还没配置时

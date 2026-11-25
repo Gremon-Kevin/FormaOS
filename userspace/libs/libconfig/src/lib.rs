@@ -302,6 +302,10 @@ const DEFAULT_NET: &[(&str, &str)] = &[
     ("address", "10.0.2.15/24"),
     ("gateway", "10.0.2.2"),
     ("dns", ""),
+    // 设备 DMA 地址策略：auto = 跟随设备是否提供 VIRTIO_F_ACCESS_PLATFORM；
+    // identity = 永远按物理地址 DMA（旧行为）；iova = 强制独立 IOVA（设备
+    // 未提供 ACCESS_PLATFORM 时驱动拒绝绑定，绝不静默回落）。
+    ("iommu", "auto"),
 ];
 
 const SERVICE_FIELDS: &[&str] = &[
@@ -1259,6 +1263,10 @@ pub fn validate_net_value(key: &str, value: &str) -> Result<(), String> {
         "address" => match parse_cidr(value) {
             Some(_) => Ok(()),
             None => Err("address 必须是 IPv4/前缀（例如 10.0.2.15/24）".to_string()),
+        },
+        "iommu" => match value {
+            "auto" | "identity" | "iova" => Ok(()),
+            _ => Err("iommu 只能是 auto/identity/iova".to_string()),
         },
         "gateway" => {
             if value.is_empty() || parse_ipv4(value).is_some() {

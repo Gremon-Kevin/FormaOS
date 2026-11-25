@@ -1233,6 +1233,10 @@ ascii    = true|false
 ### Phase 3：网络接入（已完成）
 
 - netstack 通过共享 `libconfig::read_network_config()` 读取 `network.conf`。
+- `network.conf` 另有一个设备侧键 `iommu`（`auto|identity|iova`，默认
+  `auto`）：`auto` 跟随设备是否提供 `VIRTIO_F_ACCESS_PLATFORM`，`identity`
+  强制物理地址 DMA，`iova` 强制独立 IOVA（设备不支持时驱动**拒绝绑定**，
+  不静默回落）。由 `netdrv` 读取，`libconfig::validate_net_value` 校验。
 - `net.mode/address/gateway` 可写；`net.dns` 因没有解析器保持只读。
 - 验收：静态地址/网关改动在 netstack 下次启动生效；缺文件/坏值回落旧默认。
 
