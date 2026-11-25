@@ -33,7 +33,7 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
 - `netstack` 是用户态唯一协议栈，消费 `net0-rx` / `net0-tx` 共享环。
 - 内核 `socket` 仍包含 loopback 与 UDP/TCP 记录转发（N2 待下沉协议策略）。
 - 中断已路由到 `netdrv`（V18）：IRQ 只做原子计数，`netdrv` 在自建端口上等消息；
-  5ms 轮询已删除。`IRQ_WAIT` 仅保留 ABI 兼容。
+  5ms 轮询已删除。中断等待只有端口事件一种模式（旧 `IRQ_WAIT` 已删除）。
 
 ## 3. 迁移步骤
 
@@ -76,8 +76,8 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
   `SYS_NET_RES_DELIVER` 交给 `kernel::socket::net_res_record`（单一实现）；
 - 中断：`SYS_UDRV_IRQ_SUBSCRIBE(bdf,port_fd)` 配置 MSI-X 表项 0 → 向量 69；
   IRQ 只做原子计数，`port_recv_timeout` 在驱动自建端口上合成 1 字节事件
-  （`KIND_PORT_WAIT` 完成槽：到期 `EAGAIN`、不重放）。不再有 5ms 轮询；
-  `IRQ_WAIT` 保留为 ABI 兼容。IRQ 归属随进程退出自动回收。
+  （`KIND_PORT_WAIT` 完成槽：到期 `EAGAIN`、不重放）；旧 thread-wake
+  `IRQ_WAIT` 连同 syscall 号已删除。IRQ 归属随进程退出自动回收。
 - 身份：netdrv 以 `uid 21` 运行（`service.conf`）；它先 `DEVICE_CLAIM`，
   之后 `PCI_CFG_*` / MMIO / DMA / IRQ 才被内核放行（不再要求 root）。
 - 已删除 `virtio_net.kmod`、image kmod 条目与 `drivers/kernel/virtio_net` 源码；

@@ -182,6 +182,16 @@ pub fn driver_register(name: &[u8], class: DeviceClass) -> usize {
 }
 
 pub fn driver_register_user(name: &[u8], class: u32) -> i32 {
+    // 名称被设备策略占用时，只有该服务本体（进程名 + exe basename）可以
+    // 登记，防止别处同名进程冒充；其余槽位只影响 devmgr 展示/心跳，
+    // 不授予任何硬件能力（硬件走 DEVICE_CLAIM）。
+    let pid = crate::sched::current_pid();
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    if crate::device_owner::granted_to(&name[..end])
+        && !crate::device_owner::identity_granted(pid)
+    {
+        return crate::syscall::EPERM;
+    }
 /// 用户态驱动注册（syscall 352）。`name` 截断 ?23 字节，`class` 直接透传??/// 返回槽位（i32，失败返回 ??errno）。槽??= 第一个空闲槽，稳定不复用漂移??
     let class = match class {
         0 => DeviceClass::Console,
@@ -260,14 +270,16 @@ pub fn user_irq_arm(pid: u32) -> bool {
     true
 }
 
-/// 端口事件模式开关。`port_id == 0` 表示回到 thread-wake。
+/// 端口事件模式开关（唯一模式）。`port_id` 是驱动自建的接收端口。
 pub fn user_irq_set_port(port_id: u32) {
     UIRQ_PORT.store(port_id, core::sync::atomic::Ordering::Release);
 }
 
-/// 当前认领者（0 = 无）。调用方用它判断自己是否拥有本向量。
-pub fn user_irq_owner() -> u32 {
-    UIRQ_OWNER.load(core::sync::atomic::Ordering::Acquire)
+/// 当前认领者（0 = 无）与端口事件模式下的端口匹配；只在 `port_id` 匹配时
+/// 唤醒端口等待者，避免别的端口的读等待被设备中断虚假唤醒。
+pub fn user_irq_waits_on(port_id: u32, pid: u32) -> bool {
+    UIRQ_OWNER.load(core::sync::atomic::Ordering::Acquire) == pid
+        && UIRQ_PORT.load(core::sync::atomic::Ordering::Acquire) == port_id
 }
 
 /// 取走该端口的设备事件计数（0 = 无事件）。
@@ -297,10 +309,6 @@ pub fn user_irq_dispatch() {
             crate::sched::wake_thread_irq_safe(pid, tid);
         }
     }
-}
-
-pub fn user_irq_take() -> bool {
-    UIRQ_PENDING.swap(0, core::sync::atomic::Ordering::AcqRel) != 0
 }
 
 pub fn user_irq_set_waiter(pid: u32, tid: u32) {
@@ -333,6 +341,15 @@ pub fn driver_unregister(slot: usize) -> i32 {
     let (name, class) = gone;
     crate::ipc_namespace::ns_notify_driver(abi::ipc::NS_EV_UNREGISTER, class, &name);
     0
+}
+
+/// 该槽位是否属于 `pid`（用户态驱动只能改自己的槽位）。
+pub fn driver_owned_by(slot: usize, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let t = TABLE.lock();
+    slot < t.slots.len() && t.slots[slot].active && t.slots[slot].pid == pid
 }
 
 pub fn driver_set_state(slot: usize, state: DriverState) {

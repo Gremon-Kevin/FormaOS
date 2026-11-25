@@ -68,23 +68,10 @@ fn dbg_guard() -> i32 {
         return 0;
     }
     let pid = crate::sched::current_pid();
-    if service_identity_granted(pid) {
+    if crate::device_owner::identity_granted(pid) {
         0
     } else {
         EPERM
-    }
-}
-
-fn service_identity_granted(pid: u32) -> bool {
-    let mut name = [0u8; crate::device_owner::NAME_MAX];
-    match crate::process::with_process(pid, |p| {
-        let n = (p.name_len as usize).min(name.len());
-        name[..n].copy_from_slice(&p.name[..n]);
-        let base = p.exe.rsplit('/').next().unwrap_or("");
-        (n, base.as_bytes() == &name[..n])
-    }) {
-        Some((n, true)) => crate::device_owner::granted_to(&name[..n]),
-        _ => false,
     }
 }
 
@@ -716,17 +703,17 @@ pub fn release_dma_process(pid: u32) {
 
 /// SYS_UDRV_IRQ_SUBSCRIBE(bdf, port_fd) → vector / -errno。
 ///
-/// 两种等待模式，一条向量只能选一种：
-///   * `port_fd == 0`：thread-wake。中断到来时唤醒正在
-///     `SYS_UDRV_IRQ_WAIT` 的驱动线程。
-///   * `port_fd != 0`：`port_fd` 是驱动自建的**接收端口**。中断里只做原子
-///     计数（不取端口锁），驱动在该端口上 `port_recv_timeout` 时把计数
-///     合成一条 1 字节消息（值 = 合并次数）并返回；上界等待以首次阻塞的
-///     tick 为起点，跨重放不刷新（见 sys_ipc.rs）。两者共用同一个 pending
-///     计数，同一进程不要混用。
+/// 唯一模式是**端口事件**：`port_fd` 是驱动自建的接收端口。中断里只做原子
+/// 计数（不取端口锁），驱动在该端口上 `port_recv_timeout` 时把计数合成一条
+/// 1 字节消息（值 = 合并次数）并返回；上界等待以首次阻塞的 tick 为起点，
+/// 跨重放不刷新（见 sys_ipc.rs）。旧的 thread-wake 模式（`port_fd == 0` +
+/// `SYS_UDRV_IRQ_WAIT`）连同 syscall 号一起删除，不保留旧 ABI。
 pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
     let bdf = bdf as u16;
     if crate::device_owner::is_authority(bdf) {
+        return EINVAL;
+    }
+    if port_fd == 0 {
         return EINVAL;
     }
     let pid = crate::sched::current_pid();
@@ -735,14 +722,11 @@ pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
     }
     // 端口事件模式：`port_fd` 是驱动自己创建的接收端口，事件以 1 字节消息
     // 投递（值 = 合并计数），配合 `port_recv_timeout` 当有界等待。
-    let mut irq_port = 0u32;
-    if port_fd != 0 {
-        let Some(slot) = super::current_proc_slot() else { return ESRCH };
-        irq_port = match super::sys_ipc::cap_recv_port(slot, port_fd as u32) {
-            Some(id) => id,
-            None => return EBADF,
-        };
-    }
+    let Some(slot) = super::current_proc_slot() else { return ESRCH };
+    let irq_port = match super::sys_ipc::cap_recv_port(slot, port_fd as u32) {
+        Some(id) => id,
+        None => return EBADF,
+    };
     let bus = ((bdf >> 8) & 0xFF) as u8;
     let dev = ((bdf >> 3) & 0x1F) as u8;
     let func = (bdf & 0x7) as u8;
@@ -779,44 +763,6 @@ pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
     }
     crate::driver::user_irq_set_port(irq_port);
     69
-}
-
-/// SYS_UDRV_IRQ_WAIT(timeout_ms) → 1=有中断 / 0=超时。
-pub(super) fn sys_udrv_irq_wait(timeout_ms: u64) -> i32 {
-    if any_claim_guard() != 0 {
-        return EPERM;
-    }
-    if crate::driver::user_irq_take() {
-        return 1;
-    }
-    let pid = crate::sched::current_pid();
-    let tid = crate::sched::current_tid();
-    crate::driver::user_irq_set_waiter(pid, tid);
-    if crate::driver::user_irq_take() {
-        crate::driver::user_irq_clear_waiter();
-        return 1;
-    }
-    let ticks = (timeout_ms / 10).max(1);
-    let dl_ns = crate::time::deadline_ns_from_ticks(crate::time::ticks().saturating_add(ticks));
-    {
-        let mut procs = crate::process::table_locked();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                t.sleep_until = dl_ns;
-                t.state = crate::process::ThreadState::Blocked;
-                crate::timer::cancel_for(pid, tid);
-                crate::timer::add(dl_ns, pid, tid);
-            }
-        }
-    }
-    crate::sched::arm_timer_deadline_ns(dl_ns);
-    crate::sched::schedule();
-    crate::driver::user_irq_clear_waiter();
-    if crate::driver::user_irq_take() {
-        1
-    } else {
-        0
-    }
 }
 
 fn find_msix(bus: u8, dev: u8, func: u8) -> Option<(u8, u8, u32)> {

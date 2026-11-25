@@ -396,7 +396,8 @@ pub const SYS_UDRV_DOMAIN_CREATE: u32 = 902;   // domain_create(bdf) → 0/负�
 pub const SYS_UDRV_MMIO_MAP: u32 = 903;        // mmio_map(bdf, bar, len) → user VA/负错误
 pub const SYS_UDRV_DMA_ALLOC: u32 = 904;       // dma_alloc(pages, bdf, va*, iova*) → 0/负错误
 pub const SYS_UDRV_IRQ_SUBSCRIBE: u32 = 905;   // irq_subscribe(bdf, port_fd=0) → vector/负错误（thread-wake）
-pub const SYS_UDRV_IRQ_WAIT: u32 = 937;        // irq_wait(timeout_ms) → 1=IRQ / 0=超时
+// 937 已退役：曾为 SYS_UDRV_IRQ_WAIT（thread-wake 等待），端口事件是唯一
+// 中断等待模式；不再保留该 ABI。
 pub const SYS_UDRV_PCI_CFG_READ: u32 = 906;    // pci_cfg_read(bdf, off, width=1|2|4) → value/负错误
 pub const SYS_UDRV_PCI_CFG_WRITE: u32 = 907;   // pci_cfg_write(bdf, off, width, value) → 0/负错误
 // 设备所有权（macOS IOKit 风格：devmgr 授权，驱动 claim，一个 BDF 一个 owner）

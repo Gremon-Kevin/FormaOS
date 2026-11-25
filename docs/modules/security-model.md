@@ -146,6 +146,9 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
   exe basename 校验）→ 硬件原语只认 claim owner。HID 类能力（`0xFE0C`）单独
   授权；能力命名空间不是真实设备，域/MMIO/DMA/IRQ/配置空间一律拒绝。root
   保留调试/管理例外。
+- **驱动登记表**（`SYS_DEVMGR_DRIVER_REGISTER/SET_STATE/HEARTBEAT`）只承载
+  devmgr 展示与心跳，不授予硬件；槽位只能由注册者改状态/心跳/注销；名字与
+  设备策略冲突时只有服务本体（name + exe）能登记。
 - `.kmod` 为 **Ed25519 签名清单**（`/System/drivers/kernel/kmods.manifest.sig`，公钥
   编译期嵌入）：清单缺失/无效时拒绝装载所有模块；镜像按 ELF 段权限映射（W^X），
   卸载 fail-closed。主机控制器仍是 ring-0（按 macOS 定案，见 MODULE-TREE §2.4）。

@@ -194,7 +194,6 @@ pub mod api {
         pub fn udrv_mmio_map(bdf: u32, bar: u32, len: u64) -> i64;
         pub fn udrv_dma_alloc(pages: u64, bdf: u32, va: *mut u64, iova: *mut u64) -> i64;
         pub fn udrv_irq_subscribe(bdf: u32, port_fd: i64) -> i64;
-        pub fn udrv_irq_wait(timeout_ms: u64) -> i64;
         pub fn udrv_pci_cfg_read(bdf: u32, off: u32, width: u32) -> i64;
         pub fn udrv_pci_cfg_write(bdf: u32, off: u32, width: u32, value: u32) -> i64;
         pub fn net_res_deliver(ptr: *const u8, len: usize) -> i64;

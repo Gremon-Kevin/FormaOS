@@ -5401,11 +5401,6 @@ pub extern "C" fn udrv_irq_subscribe(bdf: u32, port_fd: i64) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn udrv_irq_wait(timeout_ms: u64) -> i64 {
-    unsafe { syscall1(abi::SYS_UDRV_IRQ_WAIT as c_ulong, timeout_ms) }
-}
-
-#[no_mangle]
 pub extern "C" fn udrv_pci_cfg_read(bdf: u32, off: u32, width: u32) -> i64 {
     unsafe {
         syscall3(

@@ -142,6 +142,24 @@ pub fn granted_to(name: &[u8]) -> bool {
         .any(|x| x.used && &x.name[..x.name_len as usize] == name)
 }
 
+/// 该进程是否是某个已授权服务本体（进程名 + exe basename 都等于策略名）。
+/// 用于驱动登记/调试打印这类"认领前"的身份判定。
+pub fn identity_granted(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut name = [0u8; NAME_MAX];
+    match crate::process::with_process(pid, |p| {
+        let n = (p.name_len as usize).min(name.len());
+        name[..n].copy_from_slice(&p.name[..n]);
+        let base = p.exe.rsplit('/').next().unwrap_or("");
+        (n, base.as_bytes() == &name[..n])
+    }) {
+        Some((n, true)) => granted_to(&name[..n]),
+        _ => false,
+    }
+}
+
 /// 是否有任何已认领的设备/类能力（调试打印等管理面的最小门槛）。
 pub fn any_claim(pid: u32) -> bool {
     if pid == 0 {

@@ -571,9 +571,10 @@ matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS �
     从不真正到期、等价于"阻塞到有请求"。现改为 **2000ms**（有请求时消息
     立即唤醒，只有空闲时才按 2s 做维护），`volumes` 恢复全绿；热插拔/驱动
     补拉由 `devmgr` 的 1s 墙钟周期块负责。
-  * 现状：`netdrv` 已切端口模式，端到端验证 `netstd: all green` + 串口
-    `irq port event path active`。`IRQ_WAIT`（thread-wake）保留；同一向量
-    两种模式共用同一 pending 计数，同一进程不要混用。
+  * 现状：`netdrv` 走端口模式，端到端验证 `netstd: all green` + 串口
+    `irq port event path active`。**端口事件是唯一中断等待模式**：旧的
+    thread-wake（`IRQ_SUBSCRIBE(bdf,0)` + `SYS_UDRV_IRQ_WAIT=937`）及其
+    syscall 号已删除，不保留旧 ABI。
 
 
 驱动分层按 macOS 定案：**AHCI / NVMe / virtio-blk / xHCI 主机控制器留在

@@ -380,6 +380,9 @@ fn sys_devmgr_set_state(slot: usize, state: u32) -> i32 {
         3 => crate::driver::DriverState::Faulted,
         _ => return EINVAL,
     };
+    if !crate::driver::driver_owned_by(slot, crate::sched::current_pid()) {
+        return EPERM;
+    }
     crate::driver::driver_set_state(slot, state);
     0
 }
@@ -1430,9 +1433,6 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         }
         abi::SYS_UDRV_IRQ_SUBSCRIBE => {
             return sys_udrv::sys_udrv_irq_subscribe(a, b) as i64 as u64
-        }
-        abi::SYS_UDRV_IRQ_WAIT => {
-            return sys_udrv::sys_udrv_irq_wait(a) as i64 as u64
         }
         abi::SYS_UDRV_PCI_CFG_READ => {
             return sys_udrv::sys_udrv_pci_cfg_read(a, b, c) as u64

@@ -532,7 +532,7 @@ pub(super) fn sys_port_recv_timeout(
                 }
             }
         }
-        if crate::driver::user_irq_owner() == pid {
+        if crate::driver::user_irq_waits_on(port_id, pid) {
             crate::driver::user_irq_set_waiter(pid, cur_tid);
         }
         // 双检：Blocked 设置与消息入队竞态——有消息立即复查。

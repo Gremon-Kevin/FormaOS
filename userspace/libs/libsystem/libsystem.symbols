@@ -602,7 +602,6 @@ udrv_domain_create_ex
 udrv_hid_read
 udrv_input_inject
 udrv_irq_subscribe
-udrv_irq_wait
 udrv_mmio_map
 udrv_pci_cfg_read
 udrv_pci_cfg_write
