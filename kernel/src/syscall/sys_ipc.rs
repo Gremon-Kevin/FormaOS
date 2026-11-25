@@ -552,38 +552,92 @@ pub(super) fn sys_port_recv_timeout(
         }
         match deadline {
             Some(dl) => {
-                // 限时等待走**完成槽**（V8 模式）：定时器到期由调度出口把
-                // EAGAIN 直接写回帧（不重放），消息到达则退回 RIP 重放一次
-                // 去取消息。旧实现"睡到 deadline 再重放整条 syscall"在频繁
-                // 唤醒下永远拿不到超时（每次重放刷新截止点），并且每到点就
-                // 重放一次，和 USB 卷 I/O 互相干扰（volumes 复现）。
+                // 限时等待走**完成槽**（与 poll 同一套 V8 机制）：定时器到期
+                // 由调度出口把 EAGAIN 直接写回帧（不重放），消息到达则退回
+                // RIP 重放一次去取消息。旧实现"睡到 deadline 再重放整条
+                // syscall"在频繁唤醒下永远拿不到超时（每次重放刷新截止点），
+                // 并且每到点重放一次，和 USB 卷 I/O 互相干扰。
                 let Some(token) =
                     crate::completion::alloc(crate::completion::KIND_PORT_WAIT, pid, cur_tid)
                 else {
                     return ENOMEM;
                 };
-                let armed = process::with_thread(pid, cur_tid, |t| {
-                    t.ipc_wait_kind = 2;
-                    t.ipc_wait_id = port_id;
-                    if t.ipc_block_tick == 0 {
-                        t.ipc_block_tick = crate::time::ticks();
+                {
+                    let mut procs = process::table_locked();
+                    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+                        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == cur_tid) {
+                            t.ipc_wait_kind = 2;
+                            t.ipc_wait_id = port_id;
+                            if t.ipc_block_tick == 0 {
+                                t.ipc_block_tick = crate::time::ticks();
+                            }
+                            t.state = crate::process::ThreadState::Blocked;
+                            t.sleep_until = dl;
+                            t.pending_completion = token;
+                            crate::timer::cancel_for(pid, cur_tid);
+                            crate::timer::add(dl, pid, cur_tid);
+                        } else {
+                            drop(procs);
+                            crate::completion::free(token);
+                            return ESRCH;
+                        }
+                    } else {
+                        drop(procs);
+                        crate::completion::free(token);
+                        return ESRCH;
                     }
-                    t.pending_completion = token;
-                    t.sleep_until = dl;
-                    t.state = crate::process::ThreadState::Blocked;
-                })
-                .is_some();
-                if !armed {
-                    crate::completion::free(token);
-                    return ESRCH;
                 }
-                // 定时器在锁外重臂（timer 有独立锁，避免与进程表锁互锁）。
-                crate::timer::cancel_for(pid, cur_tid);
-                crate::timer::add(dl, pid, cur_tid);
-                // 直接切走：到期/消息/信号都在调度出口结算（settle_pending）。
-                crate::sched::yield_current();
-                // 没有可切换线程时才会走到这里：按超时处理，调用方重试。
-                return EAGAIN;
+                crate::sched::arm_timer_deadline_ns(dl);
+                // 双检：置 Blocked 与消息入队竞态。有消息就撤销等待、回外层
+                // 重新出队（否则会睡到超时，白丢一条消息）。
+                if ipc_port::port_has_message(port_id) {
+                    crate::sched::rq_remove_all(pid, cur_tid);
+                    let _ = process::with_thread(pid, cur_tid, |t| {
+                        if t.pending_completion == token {
+                            t.pending_completion = 0;
+                        }
+                        t.ipc_wait_kind = 0;
+                        t.ipc_wait_id = 0;
+                        t.sleep_until = 0;
+                        t.state = crate::process::ThreadState::Running;
+                    });
+                    crate::completion::free(token);
+                    continue;
+                }
+                loop {
+                    crate::sched::yield_current();
+                    if let Some(r) = crate::completion::try_take(token) {
+                        crate::sched::rq_remove_all(pid, cur_tid);
+                        let _ = process::with_thread(pid, cur_tid, |t| {
+                            if t.pending_completion == token {
+                                t.pending_completion = 0;
+                            }
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.sleep_until = 0;
+                            t.state = crate::process::ThreadState::Running;
+                        });
+                        crate::completion::free(token);
+                        let v = if r == 0 { EAGAIN as i64 } else { r };
+                        return v as i32;
+                    }
+                    // 完成槽依赖定时器 complete；唤醒偶发丢失时这个内层循环
+                    // 没有出口（poll 的同类注释），到点自己超时返回。
+                    if crate::time::now_ns() >= dl {
+                        crate::sched::rq_remove_all(pid, cur_tid);
+                        let _ = process::with_thread(pid, cur_tid, |t| {
+                            if t.pending_completion == token {
+                                t.pending_completion = 0;
+                            }
+                            t.ipc_wait_kind = 0;
+                            t.ipc_wait_id = 0;
+                            t.sleep_until = 0;
+                            t.state = crate::process::ThreadState::Running;
+                        });
+                        crate::completion::free(token);
+                        return EAGAIN;
+                    }
+                }
             }
             None => {
                 // timeout_ms 无穷大情形不在本调用语义内（0=tryrecv，>0=限时）。
