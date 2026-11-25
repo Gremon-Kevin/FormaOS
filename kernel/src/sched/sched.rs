@@ -582,7 +582,9 @@ fn is_timed_pending(t: &process::Thread) -> bool {
     }
     matches!(
         crate::completion::kind(t.pending_completion),
-        crate::completion::KIND_CLOCK_SLEEP | crate::completion::KIND_POLL
+        crate::completion::KIND_CLOCK_SLEEP
+            | crate::completion::KIND_POLL
+            | crate::completion::KIND_PORT_WAIT
     )
 }
 
@@ -639,6 +641,39 @@ fn settle_pending(t: &mut process::Thread, pid: u32, deliverable: u64) -> bool {
         t.state = ThreadState::Blocked;
         clear_owner(t, pid, 1);
         return false;
+    }
+    // 限时端口等待：定时器到期（结果 0）直接返回 EAGAIN，**不重放**；消息
+    // 到达（无结果）退回 RIP 让 syscall 重放一次去取消息；信号给 EINTR。
+    if kind == crate::completion::KIND_PORT_WAIT {
+        if let Some(result) = crate::completion::try_take(token) {
+            if t.kstack_rsp != 0 {
+                unsafe {
+                    (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax =
+                        if result == 0 { crate::syscall::EAGAIN as u64 } else { result as u64 };
+                }
+            }
+        } else if deliverable != 0 {
+            if t.kstack_rsp != 0 {
+                unsafe {
+                    (*(t.kstack_rsp as *mut crate::idt::TrapFrame)).rax =
+                        crate::syscall::EINTR as u64;
+                }
+            }
+        } else if t.kstack_rsp != 0 {
+            unsafe {
+                let fr = t.kstack_rsp as *mut crate::idt::TrapFrame;
+                if (*fr).cs == crate::gdt::USER_CODE_SEL as u64 {
+                    (*fr).rip = (*fr).rip.wrapping_sub(2);
+                }
+            }
+        }
+        t.pending_completion = 0;
+        t.sleep_until = 0;
+        t.nanosleep_deadline_ns = 0;
+        t.ipc_wait_kind = 0;
+        t.ipc_wait_id = 0;
+        crate::completion::free(token);
+        return true;
     }
     if kind == crate::completion::KIND_POLL {
         if let Some(result) = crate::completion::try_take(token) {

@@ -500,7 +500,7 @@ fn io_serve_port(req_fd: i32, nodes: &mut [DeviceNode; MAX_DEVICES]) {
     let mut rcaps = [0u32; 4];
     let n = unsafe {
         libsystem::api::port_recv_timeout(
-            req_fd as i64, buf.as_mut_ptr(), buf.len(), rcaps.as_mut_ptr(), 4, 10,
+            req_fd as i64, buf.as_mut_ptr(), buf.len(), rcaps.as_mut_ptr(), 4, 2000,
         )
     };
     if n < abi::ipc::SVC_NATIVE_FRAME as i64 {

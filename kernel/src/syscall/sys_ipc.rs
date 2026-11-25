@@ -552,17 +552,38 @@ pub(super) fn sys_port_recv_timeout(
         }
         match deadline {
             Some(dl) => {
-                // 睡到 deadline 或消息到达唤醒，然后**重放整条 syscall**
-                //（与 socket/timerfd 的阻塞点同款）。
-                //
-                // 绝不能在此 `loop` 里反复 sleep：本内核的 schedule() 只置
-                // need_resched，真正的线程切换发生在 trap 出口，在 syscall
-                // 内部循环调用 sleep_until_deadline **根本睡不下去**——实测
-                // 退化成约 100 万次/秒的 schedule 风暴，把单核吃满
-                //（devmgr 的 recv_timeout(10) 是唯一热点，表现为"单核每打
-                // 一个字都要等一会、越用越慢"）。
-                super::sys_time::sleep_until_deadline(dl, 0);
-                return block_and_restart_syscall();
+                // 限时等待走**完成槽**（V8 模式）：定时器到期由调度出口把
+                // EAGAIN 直接写回帧（不重放），消息到达则退回 RIP 重放一次
+                // 去取消息。旧实现"睡到 deadline 再重放整条 syscall"在频繁
+                // 唤醒下永远拿不到超时（每次重放刷新截止点），并且每到点就
+                // 重放一次，和 USB 卷 I/O 互相干扰（volumes 复现）。
+                let Some(token) =
+                    crate::completion::alloc(crate::completion::KIND_PORT_WAIT, pid, cur_tid)
+                else {
+                    return ENOMEM;
+                };
+                let armed = process::with_thread(pid, cur_tid, |t| {
+                    t.ipc_wait_kind = 2;
+                    t.ipc_wait_id = port_id;
+                    if t.ipc_block_tick == 0 {
+                        t.ipc_block_tick = crate::time::ticks();
+                    }
+                    t.pending_completion = token;
+                    t.sleep_until = dl;
+                    t.state = crate::process::ThreadState::Blocked;
+                })
+                .is_some();
+                if !armed {
+                    crate::completion::free(token);
+                    return ESRCH;
+                }
+                // 定时器在锁外重臂（timer 有独立锁，避免与进程表锁互锁）。
+                crate::timer::cancel_for(pid, cur_tid);
+                crate::timer::add(dl, pid, cur_tid);
+                // 直接切走：到期/消息/信号都在调度出口结算（settle_pending）。
+                crate::sched::yield_current();
+                // 没有可切换线程时才会走到这里：按超时处理，调用方重试。
+                return EAGAIN;
             }
             None => {
                 // timeout_ms 无穷大情形不在本调用语义内（0=tryrecv，>0=限时）。

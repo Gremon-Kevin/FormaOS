@@ -18,6 +18,9 @@ pub const KIND_NONE: u8 = 0;
 pub const KIND_CLOCK_SLEEP: u8 = 1;
 pub const KIND_PORT_READ: u8 = 2;
 pub const KIND_POLL: u8 = 3;
+/// 限时端口等待：定时器到期由调度出口直接结算为 EAGAIN（**不重放**），
+/// 消息到达则退回 RIP 重放一次去取消息。
+pub const KIND_PORT_WAIT: u8 = 4;
 
 const GROW: usize = 32;
 const MIN_SLOTS: usize = 32;

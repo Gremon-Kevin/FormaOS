@@ -515,20 +515,23 @@ matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS �
   不走这条路：xHCI 主机控制器由 kmod 拥有，类驱动经内核 family 拿报告
   （与 macOS 的 kext/dext 分层一致）。
 - **中断→端口（完成）**：
-  * 截止点：`port_recv_timeout` 曾每次重放都用 `now+timeout` 重算，任何
-    timeout 内的唤醒都会把期限推后 → 限时等待永不超时。现在以首次阻塞的
-    `ipc_block_tick` 为起点、唤醒方不清它，成功/超时/错误返回时清零
-    （`aecbdc5`）。
-  * 投递：`user_irq_set_port(port_id)` + `user_irq_port_take(port_id)`。
-    中断里只做原子计数（不取端口锁）；驱动在端口上 `port_recv_timeout` 时
-    把计数合成一条 1 字节消息（值 = 合并次数），并登记为该 IRQ 的唤醒对象。
+  * 投递：`user_irq_set_port(port_id)` + `user_irq_port_take(port_id)`；中断里
+    只做原子计数（不取端口锁），`port_recv_timeout` 在该端口上把计数合成
+    1 字节消息（值 = 合并次数）返回，并在阻塞时登记为该 IRQ 的唤醒对象。
     `IRQ_SUBSCRIBE(bdf, port_fd != 0)` 接受驱动自建的接收端口。
-  * 踩过的坑：`deadline_ns_from_ticks()` 是"剩余 tick → 剩余 ns"的**相对**
-    换算（内部再 `now_ns()+…`），用它把历史 tick 变绝对截止点会得到
-    `now+timeout` → 每次重放都刷新截止点 → netdrv 卡在第一次
-    `port_recv_timeout`。改为按 10ms 粒度直接换算绝对 ns 后正常。
-  * 现状：`netdrv` 已切换到端口模式，端到端验证通过（`netstd: all green`，
-    串口出现 `irq port event path active`）。`IRQ_WAIT`（thread-wake）仍保留；
+  * **限时等待改成 V8 完成槽**（`KIND_PORT_WAIT`）：定时器到期由调度出口
+    把 `EAGAIN` 直接写回帧（**不重放**）；消息到达则退回 RIP 重放一次去取
+    消息；信号给 `EINTR`。这样"限时"是真正的到期（此前
+    `deadline_ns_from_ticks` 是相对换算 + 每次重放刷新，永不超时），也不会
+    再有"每到点重放一次"的风暴。
+  * 实测坑：`devmgr` 的 `recv_timeout(10ms)` 一旦**真的**每 10ms 返回，就变成
+    每秒数百次 syscall（KPTI 下每次两次 CR3 写 + 搬帧），把 USB BOT 传输的
+    时序挤坏 → `volumes` 写后读失败（`[XHCI] msc status=1`）。历史上该超时
+    从不真正到期、等价于"阻塞到有请求"。现改为 **2000ms**（有请求时消息
+    立即唤醒，只有空闲时才按 2s 做维护），`volumes` 恢复全绿；热插拔/驱动
+    补拉由 `devmgr` 的 1s 墙钟周期块负责。
+  * 现状：`netdrv` 已切端口模式，端到端验证 `netstd: all green` + 串口
+    `irq port event path active`。`IRQ_WAIT`（thread-wake）保留；同一向量
     两种模式共用同一 pending 计数，同一进程不要混用。
 
 
