@@ -111,7 +111,7 @@ level 5  IPC 表（port/namespace shard）
 | IPC | port/namespace 已分片 ✅ | SPSC 无锁数据通道 + 所有权移动消息 | P4 |
 | 时钟 | AtomicU64 ✅ | SeqLock 无必要（单值原子读不撕裂），不做 | 关闭 |
 | QoS | `SYS_SCHED_SETPARAM`(201) + fork/clone 优先级继承 ✅ | 用户态调度策略接口（sched_setscheduler 类） | P4 |
-| SMP | per-CPU runqueue 就绪（阶段 4 前置）✅ | AP 唤醒 + 跨核唤醒 IPI + 负载均衡/affinity | 阶段 4 |
+| SMP | per-CPU runqueue + AP 唤醒 + 跨核唤醒/TLB IPI（0xF0/0xF1）✅ | 负载均衡/affinity 调优 | 已落地 |
 
 **P3 阶段明确的推迟决策（不是遗漏，是工程取舍）**：
 - **堆 per-CPU arena**：单核下收益为零，且 `LockedHeap` 是启动期最核心路径，

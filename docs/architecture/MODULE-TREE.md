@@ -8,7 +8,7 @@
 
 | # | 决策 | 结论 |
 |---|---|---|
-| D1 | 内核形态 | **微内核骨架 + 内核内 VFS 加速器**。调度/VM/IPC/能力/中断留在内核；VFS 对象层与页缓存留在内核（作为加速器）；FS 实现、网络栈、TTY、驱动、包管理在用户态。 |
+| D1 | 内核形态 | **微内核骨架 + 内核内 VFS/页缓存加速器（混合内核；FS 与驱动按 macOS/Windows 的切分习惯分层）**。调度/VM/IPC/能力/中断留在内核；VFS 对象层、页缓存与**根盘/卷 FS 实现**留在内核；**FS 与驱动不是一刀切**——按 boot 依赖 / MMU-DMA 耦合 / 中断频率 / 崩溃代价切分：网络栈、TTY、类驱动、包管理在用户态，AHCI/NVMe/virtio-blk/xHCI/virtio-gpu 主机控制器与 RedoxFS/FAT32/exFAT 留内核。判据见 §2.4。 |
 | D2 | "分布式"的含义 | **单机内的树状解耦**，不是多机集群。每个功能只由其顶层 owner 模块对外开放；多机留作未来，且只能通过 owner 已有的公开端口扩展，不新增 ABI。 |
 | D3 | 包管理器 | **移出内核（C3 完成）**。内核只保留只读快照 + exec 门；注册表/事务/租约/reaper 归用户态 `fpmd`。 |
 | D4 | POSIX 目标 | **POSIX.1-2017 + 少量显式标注的 Forma 扩展**。内核 syscall 即原生 ABI；`libc` 只做声明与薄垫片。 |
@@ -103,6 +103,30 @@
 | POSIX 表面 | `libc`（仅声明） | 不实现 |
 | POSIX 实现 | `libsystem` | 唯一实现 |
 | 共享环 / 通道布局 | `shared/ioq`（`libioq` re-export） | **唯一**允许定义环布局的地方 |
+
+### 2.4 内核/用户态切分（FS 与驱动：对齐 macOS/Windows 的混合模型）
+
+原则：**按“是否必须在内核地址空间里完成”切，不按“是不是驱动/文件系统”一刀切。**
+macOS 的 kext（AHCI/NVMe/APFS/HFS+）与 Windows 的 miniport、fastfat/NTFS 都在内核，
+DriverKit/UMDF 只接类驱动；FormaOS 采用同一刀法。
+
+| 放在内核（ring 0 / kmod / 内核 FS 实现） | 放在用户态（服务 / 类驱动） |
+|---|---|
+| boot/根盘依赖：AHCI、NVMe、virtio-blk、RedoxFS | 无 boot 依赖、可重启：netdrv、usbdrv/HID、未来的音频类驱动 |
+| 与 MMU/物理内存/页表、页缓存直接耦合（VFS 加速器、demand mmap、inode 身份） | 只碰已授予的 BAR/DMA/IRQ（`SYS_UDRV_*`，IOMMU 域内） |
+| 高频小包/低延迟且用户态转发不划算 | 大块低频、协议复杂、崩溃代价低 |
+| panic/应急路径（串口、framebuffer 兜底）、boot 早期 | 策略/编排/业务（devmgr 匹配、sysmgr 生命周期） |
+
+硬约束：
+
+- **同一个功能只有一个 owner**。内核 FS 实现只向 `vfs_mount` 注册；用户态 FS
+  走 `ServiceFs` 同一条注册路径（V3），不新增第二套 open/read/write。驱动同理：
+  内核 kmod 走 `driver`/`kmod` 框架，用户态驱动走 `SYS_UDRV_*` + `device_owner`
+  强制；同一个 BDF 同时只能被一种驱动拥有。
+- **下沉不是目标本身**：只有当“能单独重启且不影响 boot/根盘”时才下沉；否则留在
+  内核并补隔离（kmod Ed25519 签名清单 + 按段 W^X + fail-closed 卸载）。
+- 当前映射：AHCI/NVMe/virtio-blk/xHCI/virtio-gpu → ring-0 kmod；RedoxFS/FAT32/
+  exFAT/ProcFS → 内核 FS 实现；netdrv/usbdrv/netstack/tty/console/fpmd → 用户态服务。
 
 ## 3. 违规清单（按严重度）
 
@@ -299,7 +323,7 @@ unlink 后 fd 读写、mount/umount 表操作。
 
 - kmod 目前是 **Ed25519 签名清单**（`kmods.manifest.sig`，公钥编译期嵌入）
   + `/System` 只读；内核 kmod 仍是 ring-0。
-- 无 KPTI；smep/smap 之外的侧信道缓解不在本阶段。
+- KPTI 已启用（`41be7cf`，见 V16）；smep/smap 之外的侧信道缓解不在本阶段。
 
 ### V11 跨核 TLB 失效与 PCID 回绕（P0，2026-11-21 完成）
 
@@ -695,11 +719,12 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
 独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
 
-### V16 下一步：KPTI + kmod 隔离（进行中：异常入口已统一，CR3 trampoline 未做）
+### V16 KPTI + kmod 隔离（历史方案与落地记录；已由 `41be7cf` 完成）
 
-现状（见 `docs/modules/security-model.md`）：用户 CR3 仍包含内核高半区
+历史现状（已被下方 `41be7cf` 取代，保留以说明当时的起点；当前状态见
+`docs/modules/security-model.md` §8）：用户 CR3 曾包含内核高半区
 （`create_user_pd` 复制 `KERN_PML4[256..512]` 与低半区 `KERN_PD`，只清
-`PTE_USER`），靠 U/S 位隔离，不做 CR3 切换；`kmod` 驱动仍是 ring-0。
+`PTE_USER`），靠 U/S 位隔离，不做 CR3 切换。
 
 这不是一次能安全收尾的改动，原因（按依赖顺序）：
 
@@ -712,9 +737,9 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
    （现有 `mm/tlb.rs` 的 epoch/0xF1 与 PCID 回绕逻辑要跟着改）。
 4. **嵌套/IRQ**：IF=1 之后内核态可被中断，切换必须幂等（已是内核 CR3
    就不再切）。
-5. **kmod**：把 ahci/xhci 等从 ring-0 挪到用户态驱动框架
-   （`SYS_UDRV_*` + `drvdemo`/`udrvprobe` 已有雏形），需要 DMA/MMIO/IRQ
-   的完整能力封装与故障回收。
+5. **kmod**：最终定案是“类驱动下沉、主机控制器留 ring-0”（对齐 macOS
+   kext/DriverKit 与 Windows miniport/UMDF，见 §2.4）：ahci/nvme/virtio_blk/
+   xhci 不搬；类驱动（HID、网络）走 `SYS_UDRV_*` + IOMMU。
 
 建议按 1→3 先做"仅 syscall 入口"的最小闭环并用 `hello/stdtest/shscript`
 回归，再扩到中断入口，最后再动驱动下沉；每一步都必须能单独回退。
@@ -898,9 +923,12 @@ init (PID 1)
 kernel
 ├── sched  mm  ipc  security      微内核骨架
 ├── vfs                           加速器：inode/dentry/open-file/page-cache
-│   └── fs/{redoxfs,fat32,exfat,procfs}   实现，只向 vfs 注册
+│   └── fs/{redoxfs,fat32,exfat,procfs}   根盘/卷 FS 实现，只向 vfs 注册
+│                                   （同 macOS kext / Windows fastfat：与页缓存、
+│                                    demand mmap、inode 身份强耦合，留内核）
 ├── platform                      中断 / DMA 授权 / 时间
-│   └── kmod                      过渡态（untrusted 标记）
+│   └── kmod                      签名清单 + 按段 W^X（主机控制器：ahci/nvme/
+│                                   virtio_blk/xhci/virtio_gpu；类驱动在用户态）
 └── diag                          唯一事件出口
 ```
 
@@ -916,8 +944,8 @@ kernel
 | 1 传输与命名 | `libioq` 统一环；唯一命名树；VFS 注册式后端 | 魔数布局只在 `libioq`；命名入口只剩路径 |
 | 2 文件与内存 | 页缓存 / demand mmap / inode 身份 / 挂载表 | V7 三条验收 |
 | 3 包管理迁出 | fpm 服务化；内核只留 exec 验签钩子 | 内核 mod 清单只减不增 |
-| 4 并发与实时 | 拆 PROCS、waitqueue、可抢占 syscall | SMP=4 稳定 + p99 |
-| 5 驱动迁出 | IOMMU + 用户态驱动框架；netstack 已在用户态 | 单驱动崩溃不影响 shell |
+| 4 并发与实时 | 拆 PROCS、完成槽/事件驱动、可抢占 syscall | SMP=4 稳定 + p99 |
+| 5 驱动/FS 分层 | 主机控制器与根盘 FS 留内核（kmod/内核 FS），类驱动下沉用户态（IOMMU + `SYS_UDRV_*`）；netstack/tty 已是用户态 | 类驱动崩溃不影响 shell；根盘仍由内核保底 |
 
 不进当前范围：多机分布式、GPU 合成、Linux 二进制兼容。
 
@@ -928,16 +956,16 @@ kernel
 | 阶段 0 边界冻结 | **完成** | `tools/arch_check.js`（R1–R7）、`docs/architecture/kernel-modules.txt`、`rootfs-layout.txt`；`node build.js arch/check/test` 自动执行 |
 | rootfs 冻结 | **完成** | R2 拦截 FHS 与新增顶层目录；未改动任何镜像/布局 |
 | V2 命名（SHM 与端口共表） | **完成** | 删除 `vmm` 的 `ANON_SHM_NAMES`；`ipc_namespace::shm_register/shm_lookup`；R6 |
-| V2 挂载表（路径→后端） | **完成第一刀** | `kernel/src/vfs/vfs_mount.rs` 是唯一 owner；`for_path()` 只调用 `resolve()`；尚无 `mount(2)` |
+| V2 挂载表（路径→后端） | **完成** | `kernel/src/vfs/vfs_mount.rs` 是唯一 owner；`for_path()` 只调用 `resolve()`；`SYS_MOUNT/UMOUNT` 追加动态项（V7） |
 | V1 传输/环布局 | **完成** | `shared/ioq` 唯一环实现；pipe/FIFO 是 Port 的 stream 视图；SHM 是大对象映射 |
 | V5 诊断 | **完成** | `diag::emit/record` + `diag::text` 双入口；dmesg/klog/err/flight 为 sink |
 | V4 自启动单 owner | **完成** | `service.conf` 只负责系统服务；bundle 标志只管 app；`init` 只监督 sysmgr |
 | D3 FPM 迁出 | **C3 完成** | `fpmd` 是唯一写者；内核 `bundle` 只读快照 + exec 门；registry 构建期预烘焙 |
-| 传输统一（libioq） | 未做 | V1 |
+| 传输统一（libioq） | **完成** | V1：环布局只在 `shared/ioq`；pipe/FIFO 是 Port 流视图 |
 | 挂载表 / 后端注册 | **V2+V3 完成** | `vfs_mount` 单一 owner；内置/服务后端均注册；缺席 = ENODEV |
 | 页缓存 / demand mmap / inode 身份 / `mount(2)` | **完成** | 页缓存共用；文件 mmap 缺页回填；unlink 后 fd 可读写；`SYS_MOUNT/UMOUNT` 动态挂载表 |
 | V8 并发（锁/中断/重放） | **基本完成** | 进程槽数组 + pid 索引，热路径单槽锁；`clock_nanosleep`/READ/有界 poll 完成槽；RPC 回复端口事件驱动；分发期间 IF=1；FPM 收尾事件 |
-| V9 安全（能力/SMAP/kmod） | **部分** | 能力模型已落地；**SMAP 未启用**（`detect_smap` 只报告，见 security-model §8）；kmod 走 Ed25519 签名清单（公钥编译期嵌入）+ `/System` 只读，仍是 ring-0 |
+| V9 安全（能力/SMAP/KPTI/kmod） | **完成** | 能力模型 + CR4.SMEP/SMAP（BSP 与每个 AP）+ KPTI 均已启用；kmod 走 Ed25519 签名清单（公钥编译期嵌入）+ `/System` 只读，主机控制器按定案留 ring-0 |
 | V11 TLB/PCID | **完成** | `mm/tlb.rs`：epoch + 0xF1 IPI + 惰性失效；PCID 回绕前整表冲刷；帧 50ms 宽限回收；伪缺页重试 |
 | V12 SMP 停摆 | **完成** | `idle_loop` 先置 in_idle 再查队列，消除唤醒 IPI 丢唤醒窗口；stuck 取证事件 Sched 40–43 |
 | V10 POSIX 上限 | **完成** | env 128K(Vec)/进程名 64/PATH 4096/主栈 8M 按需/pthread 2M/shell args 128；`v10probe` |
@@ -954,10 +982,14 @@ kernel
 顺带修复启动顺序缺陷：`ipc::init()` 原先晚于 kbdout/uartchan/hidmouse 注册，会清掉
 `shm/kbdout` 等名字（表现为 `[tty] kbdout lookup FAILED`）；现已移到驱动初始化之前。
 
-## 7. 与既有文档的冲突（需同步修订）
+## 7. 与既有文档的对齐（2026-11-25 已同步）
 
-- `docs/modules/service-architecture.md:110` 把 VFS/tty 原语列在内核层，但同文又说
-  SSM = init；实际 SSM 是 sysmgr，init 只监督 sysmgr。按本文 D1/D2 重写该节。
-- 同文"看门狗内嵌于 init"与 `init/src/main.rs:11`（已删除看门狗）矛盾。
-- 同文"内核保持自定义 ABI、libc 翻译 POSIX"与 D4 矛盾：内核 syscall 即原生 ABI。
-- `docs/modules/posix-infrastructure.md` 的 P1/P2 与本文 V7/V10 合并，避免两处各自维护优先级。
+- `docs/modules/service-architecture.md` 已按本文修订：SSM = **sysmgr**（init 只监督
+  sysmgr）、init 看门狗删除（改 sysmgr 退避 + 内核 soft-lockup watchdog）、
+  “内核自定义 ABI + libc 翻译”改为 D4（内核 syscall 即原生 POSIX ABI）。
+- 同文的驱动迁移口径改为 §2.4 的分层（主机控制器/根盘 FS 留内核，类驱动下沉）。
+- `docs/modules/posix-infrastructure.md` 的 P1 项已全部落地（`shmopenprobe`/
+  `mlockprobe`/`aioprobe`/`pselectprobe`/`spawntest`），该文已加复核说明。
+- 剩余待办：`REMOVABILITY.md` 里 `usbdrv`/`netstack`/`login` 的 disabled 变体与
+  `console`/`devmgr`/`tty` 的 kill 用例仍是“待补”；诊断通道的 `serial_line`
+  直调（#PF/PMM 故意）需在 V5 登记为显式例外。

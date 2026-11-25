@@ -43,14 +43,15 @@
 
 - 启动时 `enable_smep()`：CPUID 检测支持后置 CR4.SMEP（bit20）。
   内核执行用户页 → page fault，关闭用户态 ROP/JOP 跳内核执行面。
-- **SMAP 暂缓**：copy 路径已走 `phys_win`（天然豁免），但存在未全量审计的
-  直接解引用用户指针散点；开启前需审计 + stac/clac。见 §推迟项。
+- **SMAP 已启用**（V9/P-4）：`vmm::detect_smap` 在 BSP 置 CR4.SMAP，AP 在
+  `ap_main` 各自 `enable_smap_this_cpu`；用户内存访问统一经 `phys_win` 高端别名，
+  supervisor 直接解引用用户 VA 会被硬件挡住（CPU 不支持时显式 `SEC_SMAP_UNAVAIL`）。
 
 ## 推迟项（不是遗漏，是工程取舍）
 
 | 项 | 为什么推迟 | 前置 |
 |---|---|---|
-| SMAP（CR4.SMAP） | 需先审计全部直接解引用用户指针的路径并加 stac/clac | 拷贝路径加固 |
+| ~~SMAP（CR4.SMAP）~~ | 已完成（V9）；用户访问统一走 `phys_win`，无需 stac/clac | — |
 | 纳秒级 hrtimer | PIT 100Hz 只到 10ms；需要 TSC 校准 + 可编程时钟 | 阶段 4（tickless） |
 | swap / 匿名页 LRU 回收 | 无后备存储则回收即丢数据 | 块设备/文件映射子系统 |
 | 主动 OOM killer | 不能在锁内/中断上下文杀进程 | 退出路径专用 pass |

@@ -17,6 +17,17 @@
 > 装入空闲 slot，空闲模块可用 `SYS_KMOD_UNLOAD`/`devmgr kmod-unload` 卸载
 > （要求驱动 shutdown 且无活跃设备；卸载会释放镜像帧）。活跃驱动的 stop 仍
 > 返回 `reboot required`。
+>
+> **2026-11-25 现状（以 `MODULE-TREE.md` D1/§2.4/V18 为准）**：设备匹配/策略由
+> devmgr 唯一拥有（`bindclass` + `/State/devmgr/bindings`），但控制面不是本文 §5 的
+> `devmgr_driver_register`，而是内核强制的 `SYS_UDRV_DEVICE_GRANT/CLAIM` + 受限域
+> （grant/claim、一个 BDF 一个 owner）；`libdevmgr` 只承载 RingHeader/FramePool（M1）。
+> §3.2 的 `/System/etc/devices.toml` 未采用，设备发现走内核枚举。§7 的“驱动以专用
+> 非 root uid 运行”尚未实现（`service.conf` 未给驱动配 uid，`SYS_UDRV_*` 目前
+> `root_guard()`），属独立后续批次，不是已落地能力。
+>
+> 驱动分层按 macOS/Windows：AHCI/NVMe/virtio-blk/xHCI/virtio-gpu 主机控制器留
+> ring-0 kmod；类驱动（netdrv、usbdrv/HID）在用户态。
 
 ## 0. 设计目标映射
 
@@ -233,11 +244,11 @@ devmgr_chan_dump(&ChanId)                // 通道水位/序号/损坏标志（�
 |---|---|
 | 通道访问 | `ChanId` 经 devmgr 颁发的能力句柄（Caps）换取 fd；内核 mmap 校验 fd 与设备绑定，业务无法越权 attach 别的设备通道 |
 | 帧池隔离 | 每设备独立共享帧池；句柄生命周期由 devmgr 管理，设备下线即吊销 |
-| 控制面 | 驱动服务**不开放** IPC 服务端口——只响应 devmgr 的命令（单向控制链），业务不能直接驱动硬件 |
+| 控制面 | 驱动不向业务开放控制端口（业务不能直接驱动硬件）；驱动与内核之间走能力调用（`SYS_UDRV_*`），devmgr 只写匹配策略（现行 V18 模型；“控制命令一律经 devmgr 中转”是原设计，未采用） |
 | 数据面 | 共享内存只承载数据，不含控制命令；命令一律走 devmgr |
-| MMIO | `devmgr_mmio_map` 内核侧校验调用者 = 该设备已绑定驱动，且映射区间 ⊆ 设备 regions（防越界访问） |
-| DMA（v1） | 物理页锁定 + 地址范围校验；预留 IOMMU 接口（可移植性：HAL 暴露 `dma_map/dma_unmap`，后续接 IOMMU 无需改驱动） |
-| 标识 | 驱动服务以专用 uid 运行，非 root；devmgr 只授予该 uid 对应设备的能力 |
+| MMIO | `SYS_UDRV_MMIO_MAP` 由内核校验调用者 = 该 BDF 的 claim owner，且映射区间 ⊆ 设备 regions（防越界访问） |
+| DMA | 已接 VT-d 受限域：`DMA_ALLOC` 登记 (pid,bdf,va,iova,phys,pages)，`DMA_FREE` 先撤用户映射再撤域映射；退出时 context `P=0`（fail-closed）；独立 IOVA 设备侧待验证（V17） |
+| 标识 | **目标**：驱动服务以专用 uid 运行，非 root；**现状**：驱动仍由 `service.conf` 以 root 启动，`SYS_UDRV_*` 是 `root_guard()`；需要把授权改成能力门后才能落地 |
 
 ## 8. 可移植性（HAL）
 

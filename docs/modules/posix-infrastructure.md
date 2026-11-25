@@ -1,6 +1,6 @@
 # POSIX 基础设施路线（非媒体专用）
 
-状态：2026-10-26。  
+状态：2026-10-26；2026-11-25 复核：§3 的 P1 项已全部落地（见该节说明）。  
 原则：**POSIX 是原生模型**；媒体创作、AI 编程是受益场景，不新开专用通道、专用设备栈或
 专用 IPC。先把通用基础设施做对，应用层自然能用。
 
@@ -27,7 +27,7 @@
 | I/O 多路复用 | `poll/select` |
 | 时间 | `clock_gettime/nanosleep`、timerfd（Forma 扩展） |
 | 调度 | `sched_setscheduler/getparam`，SCHED_OTHER/FIFO/RR |
-| 安全 | DAC、fd 能力位、sandbox、审计、SMEP |
+| 安全 | DAC、fd 能力位、sandbox、审计、SMEP/SMAP/KPTI |
 | 资源限制 | `getrlimit/setrlimit/prlimit64`；`RLIMIT_NOFILE`/`NPROC` 已强制 |
 
 ### 2.1 libsystem 导出符号清单
@@ -58,6 +58,10 @@ ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀
 - 仍需：`chmod/chown` 的 setuid/setgid 清除细节、sticky 目录细节复核。
 
 ### P1：POSIX 通用对象
+
+> 2026-11-25 复核：下列 1–5 均已实现并有回归用例（`shmopenprobe`、
+> `mlockprobe`、`aioprobe`、`pselectprobe`、`spawntest`），本节保留为设计记录，
+> 不再算缺口。
 
 1. **`shm_open/shm_unlink`**
    - 现在是 `SYS_SHM_*` 私有接口；补 POSIX 名字空间。

@@ -78,8 +78,7 @@ timerfd
 # socket：fd 表/阻塞/记录转发；协议栈与 loopback 已下沉 netstack（NETWORK.md N2）
 socket
 
-# --- 迁出中：按 MODULE-TREE.md 阶段 3/5 移出内核 ---
-# FS 实现（保留 vfs 加速器，实现改用户态 fs 服务）
+# --- 内核加速器内的 FS 实现（D1/§2.4：根盘/卷 FS 留内核，同 macOS kext / Windows fastfat）---
 redoxfs_disk
 redoxfs_fs
 fat32_fs

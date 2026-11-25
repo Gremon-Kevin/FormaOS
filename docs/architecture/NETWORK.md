@@ -32,7 +32,8 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
 - 内核态网络驱动已删除：`virtio-net` 由用户态 `netdrv`（services/netdrv）接管。
 - `netstack` 是用户态唯一协议栈，消费 `net0-rx` / `net0-tx` 共享环。
 - 内核 `socket` 仍包含 loopback 与 UDP/TCP 记录转发（N2 待下沉协议策略）。
-- 中断尚未路由到 `netdrv`：当前以 5ms 轮询 used 环（语义与中断一致）。
+- 中断已路由到 `netdrv`（V18）：IRQ 只做原子计数，`netdrv` 在自建端口上等消息；
+  5ms 轮询已删除。`IRQ_WAIT` 仅保留 ABI 兼容。
 
 ## 3. 迁移步骤
 
@@ -43,20 +44,20 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
 - QEMU 启动参数：`-device intel-iommu,intremap=off,eim=off` +
   `-global intel-iommu.caching-mode=on`（`build.js` 与 `boot/test/testlib.js` 一致）；
 - 内核 ACPI 解析 DMAR，记录 DRHD 单元数/基址/CAP（`acpi::iommu_*`）；
-- **VT-d 翻译已启用**：root/context + identity SLPT（AW=1/39-bit、1 GiB 页、
+- **VT-d 翻译已启用**：root/context + identity SLPT（AW=0/39-bit、1 GiB 页、
   0–64 GiB），全部 BDF 使用同一 identity 域；
 - `hello`、`fpm` 回归通过（AHCI/USB DMA 在翻译下正常）。
 
 ### N1a.2 已完成（2026-11-19）
 
-- 单 BDF 受限域：`iommu::create_domain/map/destroy`（AW=1/3-level、4 KiB 页、
+- 单 BDF 受限域：`iommu::create_domain/map/destroy`（AW=0/3-level、4 KiB 页、
   context 切换 + CCMD 全局失效），bus 255 自检；
 - 内核原语（root only）：
   - `SYS_UDRV_PCI_INFO`（vendor/device/index → BDF/BAR/IRQ）
   - `SYS_UDRV_DOMAIN_CREATE`（BDF → 受限域）
   - `SYS_UDRV_MMIO_MAP`（BAR → 用户 UC 映射）
   - `SYS_UDRV_DMA_ALLOC`（连续低端帧 → 用户映射 + 域内 IOVA=PA）
-  - `SYS_UDRV_IRQ_SUBSCRIBE`：**声明 ENOSYS**，netdrv 先轮询；中断路由下一阶段
+  - `SYS_UDRV_IRQ_SUBSCRIBE`：已实现（MSI-X 表项 + IRQ→端口事件，见 N1b/V18）
 - `DMA_ALLOC` 对未建域的 BDF 直接 `EPERM`（fail-closed）。
 - `hello` 回归通过。
 
@@ -73,10 +74,10 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
 - 内核写 `net0-req` 改为按名字查共享对象（不再依赖 kmod 回调）；
 - netstack→内核 demux 由 netdrv 从 `net0-res` 取出后经
   `SYS_NET_RES_DELIVER` 交给 `kernel::socket::net_res_record`（单一实现）；
-- 中断：`SYS_UDRV_IRQ_SUBSCRIBE(bdf,0)` 配置 MSI-X 表项 0 → 向量 69；
-  `SYS_UDRV_IRQ_WAIT(timeout_ms)` 阻塞驱动线程，IRQ 到达即唤醒（内核只做
-  irq-safe wake，不碰设备）。netdrv 以 5ms 超时保留 tx 轮询兜底；
-  IRQ 归属随进程退出自动回收（kill 后重启仍能拿回向量）。
+- 中断：`SYS_UDRV_IRQ_SUBSCRIBE(bdf,port_fd)` 配置 MSI-X 表项 0 → 向量 69；
+  IRQ 只做原子计数，`port_recv_timeout` 在驱动自建端口上合成 1 字节事件
+  （`KIND_PORT_WAIT` 完成槽：到期 `EAGAIN`、不重放）。不再有 5ms 轮询；
+  `IRQ_WAIT` 保留为 ABI 兼容。IRQ 归属随进程退出自动回收。
 - 已删除 `virtio_net.kmod`、image kmod 条目与 `drivers/kernel/virtio_net` 源码；
 - 验收：`node build.js test netdrv`（QEMU user NIC + 宿主 UDP 回显，
   netstd 全绿；`[netdrv] irq wake path active` 证明走的是中断路径）。

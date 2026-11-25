@@ -137,7 +137,9 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
   块）；内核高半区直映射、低 1 GiB 恒等映射、MMIO 窗口都不在用户 CR3 里。
   入口先切内核 CR3，出口把 iret 帧复制到每核入口栈后切回 `ucr3` 再 iretq。
   代价是每次进入/离开内核各一次 CR3 写（PCID 保留用户 TLB）。
-- `.kmod` 仍为 ring-0、无签名；本版本安全模型不覆盖模块供应链。
+- `.kmod` 为 **Ed25519 签名清单**（`/System/drivers/kernel/kmods.manifest.sig`，公钥
+  编译期嵌入）：清单缺失/无效时拒绝装载所有模块；镜像按 ELF 段权限映射（W^X），
+  卸载 fail-closed。主机控制器仍是 ring-0（按 macOS 定案，见 MODULE-TREE §2.4）。
 - 无 MAC/LSM/seccomp；沙箱是进程级自愿限制，不是内核强制隔离。
 
 ## 9. 已知边界（v1 明确不做）
@@ -148,6 +150,7 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
 4. `SB_NO_EXEC` 不是 JIT 沙箱：已映射的可执行页仍可执行；它阻止新的
    exec/RTLD/PROT_EXEC 映射。
 5. 沙箱路径规则只覆盖 `/dev`、`/sys` 与 FS 写操作，没有 per-path allowlist。
-6. SMAP、模块签名、MAC 是下一阶段工作。
-7. PCID 回绕不冲刷、跨核 TLB shootdown 缺失仍属内存安全待修项，不因本层
-   的 cap/sandbox 改进而消失。
+6. MAC/LSM 是下一阶段工作；SMAP、KPTI、模块签名已启用。
+7. 跨核 TLB shootdown 与 PCID 回绕冲刷已由 V11 补齐（`mm/tlb.rs`：0xF1 IPI +
+   epoch + 回绕前整表冲刷）；剩余内存安全项是运行期内核页表写入的 `invlpg`
+   审计（NOFLUSH 优化的前置，见 MODULE-TREE V16）。

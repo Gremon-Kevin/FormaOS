@@ -33,7 +33,10 @@ kernel/src/fs/*         ← 具体实现（redoxfs_fs / procfs / …）
 - `ServiceFs`（同文件）：`/dev`、`/sys` 的一等 FileSystem 实现，RPC 转发到
   devmgr/sysmgr（`service_fs.rs`，OP_OPEN/EXISTS/STAT/READ/READDIR/IS_DIR）。
   只读（可变操作 → EROFS），readdir/readdir_typed 均输出 dtype=8 前缀格式。
-- `FsBackend::for_path()` 前缀路由：`/State/proc`→Proc，`/dev`→Dev，`/sys`→Sys，其余→Redox。
+- `FsBackend::for_path()` 只调用 `vfs::mount::resolve()`：挂载表是唯一 owner
+  （内置基线 + 运行期 `mount(2)` 动态项，最长前缀优先），不再有前缀 if/else 链。
+  内核 FS 实现（RedoxFS/FAT32/exFAT/ProcFS）与用户态 `ServiceFs`（`/dev` `/sys`）
+  走同一条注册路径；按 D1/§2.4，根盘/卷 FS 留内核（同 macOS kext / Windows fastfat）。
 
 ## 2. 与 RedoxFS 的全部耦合点（7 处）
 
