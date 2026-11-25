@@ -1,4 +1,4 @@
-// kernel/src/syscall/sys_udrv.rs — 用户态 USB 外设类驱动 syscall 面(root)
+// kernel/src/syscall/sys_udrv.rs — 用户态驱动 syscall 面（设备能力门）
 //
 // 分层契约:xHCI 控制器驱动 + MSC 大容量存储类驱动在内核(与 AHCI 同层,
 // 块层直连);本文件只服务用户态 USB 外设类驱动(usbdrv 服务,devmgr):
@@ -33,12 +33,102 @@ fn root_guard() -> i32 {
     }
 }
 
+/// HID 类消费面（usbdrv）：devmgr 通过 `DEVICE_GRANT(0xFE0C, "usbdrv")`
+/// 授权，驱动 `DEVICE_CLAIM(0xFE0C)` 后才可读报表/注入输入。
+fn hid_class_guard() -> i32 {
+    if root_guard() == 0 {
+        return 0;
+    }
+    match crate::device_owner::check(
+        crate::device_owner::AUTHORITY_HID,
+        crate::sched::current_pid(),
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// 任意已认领设备/类能力：调试打印等管理面的最小门槛。
+fn any_claim_guard() -> i32 {
+    if root_guard() == 0 {
+        return 0;
+    }
+    if crate::device_owner::any_claim(crate::sched::current_pid()) {
+        0
+    } else {
+        EPERM
+    }
+}
+
+/// 调试打印：root / 已认领 / **认领前的合法驱动**（进程名与 exe basename
+/// 都等于 devmgr 已写策略的服务名）。最后一条保证"授权失败"本身能打日志，
+/// 而不是在 claim 之前静默。
+fn dbg_guard() -> i32 {
+    if any_claim_guard() == 0 {
+        return 0;
+    }
+    let pid = crate::sched::current_pid();
+    if service_identity_granted(pid) {
+        0
+    } else {
+        EPERM
+    }
+}
+
+fn service_identity_granted(pid: u32) -> bool {
+    let mut name = [0u8; crate::device_owner::NAME_MAX];
+    match crate::process::with_process(pid, |p| {
+        let n = (p.name_len as usize).min(name.len());
+        name[..n].copy_from_slice(&p.name[..n]);
+        let base = p.exe.rsplit('/').next().unwrap_or("");
+        (n, base.as_bytes() == &name[..n])
+    }) {
+        Some((n, true)) => crate::device_owner::granted_to(&name[..n]),
+        _ => false,
+    }
+}
+
+/// PCI 配置空间：root 直接可用（调试/管理）；非 root 必须是该 BDF 的
+/// claim owner。能力命名空间不是真实设备。
+fn cfg_guard(bdf: u16) -> i32 {
+    if crate::device_owner::is_authority(bdf) {
+        return EINVAL;
+    }
+    if root_guard() == 0 {
+        return 0;
+    }
+    match crate::device_owner::check(bdf, crate::sched::current_pid()) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `NET_RES_DELIVER`：调用者必须拥有一个 PCI 基类为 0x02（网络）的设备。
+/// 只有 netdrv 能往内核 socket 层投递 demux 记录。
+fn net_owner_guard() -> i32 {
+    if root_guard() == 0 {
+        return 0;
+    }
+    let mut bdfs = [0u16; 8];
+    let n = crate::device_owner::claimed_bdfs(crate::sched::current_pid(), &mut bdfs);
+    for &bdf in &bdfs[..n] {
+        let bus = ((bdf >> 8) & 0xFF) as u8;
+        let dev = ((bdf >> 3) & 0x1F) as u8;
+        let func = (bdf & 0x7) as u8;
+        let class = unsafe { pci_read32(bus, dev, func, 0x08) } >> 24;
+        if class as u8 == 0x02 {
+            return 0;
+        }
+    }
+    EPERM
+}
+
 // -----------------------------------------------------------------------
 // SYS_UDRV_HID_READ(kind_ptr, buf_ptr) -> i32(1=取到 0=无报表)
 // -----------------------------------------------------------------------
 
 pub(super) fn sys_udrv_hid_read(kind_ptr: u64, buf_ptr: u64) -> i32 {
-    if root_guard() != 0 {
+    if hid_class_guard() != 0 {
         return EPERM;
     }
     let mut kind = 0u32;
@@ -92,7 +182,7 @@ pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
     INJECT_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // 统一中枢：输入链路第 2 段（类驱动注入）。
     crate::diag::record(crate::diag::Domain::Input, 2, kind, len, 0);
-    if root_guard() != 0 {
+    if hid_class_guard() != 0 {
         return EPERM;
     }
     // kind 1/2(键盘 scancode/鼠标 8B 报表)≤8;kind 3(UTF-8 注入)≤64。
@@ -310,10 +400,10 @@ fn map_user_range(phys: u64, pages: usize, uc: bool) -> Option<u64> {
 }
 
 /// SYS_UDRV_PCI_INFO(vendor, device, index, out) → bdf / -errno
+///
+/// 只读匹配原语，**不要求 root**（对齐 IOKit matching：非特权进程可以
+/// 枚举 PCI 以找到自己要驱动的设备；能否真正使用由 grant/claim 决定）。
 pub(super) fn sys_udrv_pci_info(vendor: u64, device: u64, index: u64, out: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     if out == 0 || super::check_user_ptr(out, core::mem::size_of::<PciInfo>() as u64).is_err() {
         return EFAULT;
     }
@@ -366,22 +456,27 @@ pub(super) fn sys_udrv_device_grant(bdf: u64, name_ptr: u64) -> i32 {
 
 /// SYS_UDRV_DEVICE_CLAIM(bdf) → 0 / -errno
 ///
-/// 驱动进程认领：进程名必须与 devmgr 写的策略一致；同一 BDF 只能有一个
-/// owner（别人再 claim = EBUSY）。
+/// 驱动进程认领：进程名与可执行文件 basename 都必须与 devmgr 写的策略一致；
+/// 同一 BDF/能力只能有一个 owner（别人再 claim = EBUSY）。
+/// **不要求 root**：认领本身就是能力获取，策略由 devmgr（root）唯一写入。
 pub(super) fn sys_udrv_device_claim(bdf: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     let pid = crate::sched::current_pid();
     let mut name = [0u8; crate::device_owner::NAME_MAX];
-    let n = match crate::process::with_process(pid, |p| {
+    let (n, exe_ok) = match crate::process::with_process(pid, |p| {
         let n = (p.name_len as usize).min(name.len());
         name[..n].copy_from_slice(&p.name[..n]);
-        n
+        // 身份校验：可执行文件 basename 必须等于策略名，防止 /Home 下
+        // 一个同名二进制冒充驱动 claim 别人的设备（macOS 用签名身份，
+        // 这里用 `/State/services/<name>` / `/System/bin/<name>` 的路径身份）。
+        let base = p.exe.rsplit('/').next().unwrap_or("");
+        (n, base.as_bytes() == &name[..n])
     }) {
-        Some(n) => n,
+        Some(v) => v,
         None => return ESRCH,
     };
+    if !exe_ok {
+        return EPERM;
+    }
     match crate::device_owner::claim(bdf as u16, pid, &name[..n]) {
         Ok(()) => 0,
         Err(e) => e,
@@ -458,10 +553,10 @@ pub(super) fn sys_udrv_device_grant_class(pci_class: u64, name_ptr: u64) -> i32 
 /// `VIRTIO_F_ACCESS_PLATFORM`（否则设备按物理地址 DMA，独立 IOVA 会被
 /// 翻译成不存在的地址）。未置位 = identity（旧行为）。
 pub(super) fn sys_udrv_domain_create(bdf: u64, flags: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     let bdf = bdf as u16;
+    if crate::device_owner::is_authority(bdf) {
+        return EINVAL;
+    }
     let pid = crate::sched::current_pid();
     if let Err(e) = crate::device_owner::check(bdf, pid) {
         return e;
@@ -475,13 +570,13 @@ pub(super) fn sys_udrv_domain_create(bdf: u64, flags: u64) -> i32 {
 
 /// SYS_UDRV_MMIO_MAP(bdf, bar, len) → VA / -errno
 pub(super) fn sys_udrv_mmio_map(bdf: u64, bar: u64, len: u64) -> i64 {
-    if root_guard() != 0 {
-        return EPERM as i64;
+    let bdf = bdf as u16;
+    if crate::device_owner::is_authority(bdf) {
+        return EINVAL as i64;
     }
     if bar >= 6 || len == 0 {
         return EINVAL as i64;
     }
-    let bdf = bdf as u16;
     if let Err(e) = crate::device_owner::check(bdf, crate::sched::current_pid()) {
         return e as i64;
     }
@@ -510,13 +605,13 @@ pub(super) fn sys_udrv_mmio_map(bdf: u64, bar: u64, len: u64) -> i64 {
 
 /// SYS_UDRV_DMA_ALLOC(pages, bdf, va_out, iova_out) → 0 / -errno
 pub(super) fn sys_udrv_dma_alloc(pages: u64, bdf: u64, va_out: u64, iova_out: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     if pages == 0 || pages > 4096 || va_out == 0 || iova_out == 0 {
         return EINVAL;
     }
     let bdf = bdf as u16;
+    if crate::device_owner::is_authority(bdf) {
+        return EINVAL;
+    }
     let pid = crate::sched::current_pid();
     if let Err(e) = crate::device_owner::check(bdf, pid) {
         return e;
@@ -571,9 +666,6 @@ pub(super) fn sys_udrv_dma_alloc(pages: u64, bdf: u64, va_out: u64, iova_out: u6
 /// 撤销用户映射（VMA + PTE，走 `sys_munmap` 的唯一实现）→ 撤 IOMMU 域映射
 /// （域失效）→ 还帧给 PMM。三步顺序不能变。
 pub(super) fn sys_udrv_dma_free(va: u64, pages: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     if pages == 0 || pages > 4096 {
         return EINVAL;
     }
@@ -601,9 +693,6 @@ pub(super) fn sys_udrv_dma_free(va: u64, pages: u64) -> i32 {
 /// 这里只校验参数并返回 0，不假装做了别的事。将来若支持非一致平台
 /// （或需要 drain write buffer），实现落在这里。
 pub(super) fn sys_udrv_dma_sync(va: u64, pages: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
-    }
     if pages == 0 || pages > 4096 {
         return EINVAL;
     }
@@ -636,8 +725,13 @@ pub fn release_dma_process(pid: u32) {
 ///     tick 为起点，跨重放不刷新（见 sys_ipc.rs）。两者共用同一个 pending
 ///     计数，同一进程不要混用。
 pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
+    let bdf = bdf as u16;
+    if crate::device_owner::is_authority(bdf) {
+        return EINVAL;
+    }
+    let pid = crate::sched::current_pid();
+    if let Err(e) = crate::device_owner::check(bdf, pid) {
+        return e;
     }
     // 端口事件模式：`port_fd` 是驱动自己创建的接收端口，事件以 1 字节消息
     // 投递（值 = 合并计数），配合 `port_recv_timeout` 当有界等待。
@@ -648,11 +742,6 @@ pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
             Some(id) => id,
             None => return EBADF,
         };
-    }
-    let bdf = bdf as u16;
-    let pid = crate::sched::current_pid();
-    if let Err(e) = crate::device_owner::check(bdf, pid) {
-        return e;
     }
     let bus = ((bdf >> 8) & 0xFF) as u8;
     let dev = ((bdf >> 3) & 0x1F) as u8;
@@ -694,7 +783,7 @@ pub(super) fn sys_udrv_irq_subscribe(bdf: u64, port_fd: u64) -> i32 {
 
 /// SYS_UDRV_IRQ_WAIT(timeout_ms) → 1=有中断 / 0=超时。
 pub(super) fn sys_udrv_irq_wait(timeout_ms: u64) -> i32 {
-    if root_guard() != 0 {
+    if any_claim_guard() != 0 {
         return EPERM;
     }
     if crate::driver::user_irq_take() {
@@ -763,8 +852,9 @@ fn width_mask(width: u64) -> Option<u32> {
 /// SYS_UDRV_PCI_CFG_READ(bdf, off, width) → value。
 /// 只暴露 legacy CF8/CFC 窗口（bus/seg 0），与内核既有驱动同一口径。
 pub(super) fn sys_udrv_pci_cfg_read(bdf: u64, off: u64, width: u64) -> i64 {
-    if root_guard() != 0 {
-        return EPERM as i64;
+    let g = cfg_guard(bdf as u16);
+    if g != 0 {
+        return g as i64;
     }
     let Some(mask) = width_mask(width) else {
         return EINVAL as i64;
@@ -783,8 +873,9 @@ pub(super) fn sys_udrv_pci_cfg_read(bdf: u64, off: u64, width: u64) -> i64 {
 
 /// SYS_UDRV_PCI_CFG_WRITE(bdf, off, width, value) → 0。
 pub(super) fn sys_udrv_pci_cfg_write(bdf: u64, off: u64, width: u64, value: u64) -> i32 {
-    if root_guard() != 0 {
-        return EPERM;
+    let g = cfg_guard(bdf as u16);
+    if g != 0 {
+        return g;
     }
     let Some(mask) = width_mask(width) else {
         return EINVAL;
@@ -808,7 +899,7 @@ pub(super) fn sys_udrv_pci_cfg_write(bdf: u64, off: u64, width: u64, value: u64)
 /// SYS_NET_RES_DELIVER(ptr, len)：netdrv 把 net0-res 记录交给内核 demux。
 /// 与 netstack→内核的批量路径共用 `socket::net_res_record`（单一实现）。
 pub(super) fn sys_net_res_deliver(ptr: u64, len: u64) -> i32 {
-    if root_guard() != 0 {
+    if net_owner_guard() != 0 {
         return EPERM;
     }
     if len < 4 || len > 4096 {
@@ -823,7 +914,7 @@ pub(super) fn sys_net_res_deliver(ptr: u64, len: u64) -> i32 {
 }
 
 pub(super) fn sys_udrv_dbg_print(ptr: u64, len: u32) -> i32 {
-    if root_guard() != 0 {
+    if dbg_guard() != 0 {
         return EPERM;
     }
     if len == 0 || len > 512 {

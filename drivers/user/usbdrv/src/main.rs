@@ -257,6 +257,24 @@ fn main() {
     if !libservice::require("usbdrv") {
         std::process::exit(1);
     }
+    // 类能力（macOS DriverKit 风格）：devmgr 启动时授予 HID 消费面，本进程
+    // claim 之后才能读报表/注入输入。devmgr 可能稍晚，短暂重试。
+    let mut claimed = false;
+    for _ in 0..200 {
+        if unsafe { kapi::device_claim(abi::udrv::AUTHORITY_HID) } == 0 {
+            claimed = true;
+            break;
+        }
+        kapi::sleep_ms(10);
+    }
+    if !claimed {
+        klog("[usbdrv] HID capability not granted, refusing to start\n");
+        std::process::exit(1);
+    }
+    klog(&alloc::format!(
+        "[usbdrv] service uid={}\n",
+        unsafe { libc::geteuid() }
+    ));
     // 启动归因遥测:main 进入时刻(墙内单调钟;dbg 串口)。
     {
         let ms = kapi::now_ns() / 1_000_000;

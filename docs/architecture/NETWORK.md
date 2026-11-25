@@ -78,6 +78,8 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
   IRQ 只做原子计数，`port_recv_timeout` 在驱动自建端口上合成 1 字节事件
   （`KIND_PORT_WAIT` 完成槽：到期 `EAGAIN`、不重放）。不再有 5ms 轮询；
   `IRQ_WAIT` 保留为 ABI 兼容。IRQ 归属随进程退出自动回收。
+- 身份：netdrv 以 `uid 21` 运行（`service.conf`）；它先 `DEVICE_CLAIM`，
+  之后 `PCI_CFG_*` / MMIO / DMA / IRQ 才被内核放行（不再要求 root）。
 - 已删除 `virtio_net.kmod`、image kmod 条目与 `drivers/kernel/virtio_net` 源码；
 - 验收：`node build.js test netdrv`（QEMU user NIC + 宿主 UDP 回显，
   netstd 全绿；`[netdrv] irq wake path active` 证明走的是中断路径）。

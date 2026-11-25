@@ -125,6 +125,10 @@ DriverKit/UMDF 只接类驱动；FormaOS 采用同一刀法。
   强制；同一个 BDF 同时只能被一种驱动拥有。
 - **下沉不是目标本身**：只有当“能单独重启且不影响 boot/根盘”时才下沉；否则留在
   内核并补隔离（kmod Ed25519 签名清单 + 按段 W^X + fail-closed 卸载）。
+- **身份与能力**：`service.conf` 给驱动配专用 uid/gid（netdrv 21、usbdrv 22）；
+  `SYS_UDRV_*` 不要求 root，而是 `DEVICE_GRANT`（devmgr 写策略）→ `DEVICE_CLAIM`
+  （驱动，进程名 + exe basename 校验）→ 硬件原语只认 claim owner。类能力
+  （HID `0xFE0C`）单独授权；硬件原语拒绝能力命名空间。root 仍是调试/管理例外。
 - 当前映射：AHCI/NVMe/virtio-blk/xHCI/virtio-gpu → ring-0 kmod；RedoxFS/FAT32/
   exFAT/ProcFS → 内核 FS 实现；netdrv/usbdrv/netstack/tty/console/fpmd → 用户态服务。
 
@@ -547,6 +551,11 @@ matching/所有权**，用户态驱动只是"root 裸访问硬件"。按 macOS �
 - **设备 DMA 策略可配**：`network.conf` 的 `iommu = auto|identity|iova`
   （默认 `auto`）。`iova` 在设备未提供 `VIRTIO_F_ACCESS_PLATFORM` 时让
   `netdrv` 拒绝绑定而不是悄悄回落 identity。
+- **驱动身份（2026-11-25）**：`service.conf` 给 netdrv 配 `uid 21` / usbdrv
+  `uid 22`；`SYS_UDRV_*` 不再 `root_guard()`：`DEVICE_GRANT`（devmgr，root）
+  → `DEVICE_CLAIM`（进程名 + exe basename）→ 硬件原语只认 claim owner。
+  `PCI_INFO` 是公开的只读匹配原语；`NET_RES_DELIVER` 要求拥有网络类设备；
+  HID 报表/注入走类能力 `0xFE0C`（能力命名空间不是设备，硬件原语 EINVAL）。
   * 投递：`user_irq_set_port(port_id)` + `user_irq_port_take(port_id)`；中断里
     只做原子计数（不取端口锁），`port_recv_timeout` 在该端口上把计数合成
     1 字节消息（值 = 合并次数）返回，并在阻塞时登记为该 IRQ 的唤醒对象。

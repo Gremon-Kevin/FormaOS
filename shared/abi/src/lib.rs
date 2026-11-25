@@ -407,11 +407,22 @@ pub const SYS_UDRV_DMA_FREE: u32 = 912;        // dma_free(va, pages) → 0/负�
 pub const SYS_UDRV_DMA_SYNC: u32 = 913;        // dma_sync(va, pages) → 0/负错误（x86 一致，空操作）
 // 热插拔授权：devmgr bind 时按 PCI 基类给该类所有设备写策略。
 pub const SYS_UDRV_DEVICE_GRANT_CLASS: u32 = 914; // device_grant_class(pci_class, name_ptr) → 命中数/负错误
-pub const SYS_NET_RES_DELIVER: u32 = 936;      // net_res_deliver(ptr, len) → 0/负错误（root）
+pub const SYS_NET_RES_DELIVER: u32 = 936;      // net_res_deliver(ptr, len) → 0/负错误（网络设备 claim owner）
 pub const SYS_MOUNT: u32 = 940;                // mount(path, kind) → 0/负错误（root；kind 0..3）
 pub const SYS_UMOUNT: u32 = 941;               // umount(path) → 0/负错误（root）
 
 pub mod udrv {
+    /// 服务能力命名空间：`bus 0xFE` 不对应真实 PCI 设备，`0xFE00 | id`
+    /// 表示"类能力"（例如 HID 消费面）。`DEVICE_GRANT/CLAIM` 可以授权它，
+    /// 硬件原语（域/MMIO/DMA/IRQ/配置空间）一律拒绝这个命名空间。
+    pub const AUTHORITY_BASE: u16 = 0xFE00;
+    /// HID 类消费面（usbdrv）：读内核 HID 报表 + 注入输入事件。
+    pub const AUTHORITY_HID: u16 = AUTHORITY_BASE | 0x0C;
+
+    pub fn is_authority(bdf: u16) -> bool {
+        (AUTHORITY_BASE..AUTHORITY_BASE + 0x100).contains(&bdf)
+    }
+
     /// PCI 设备信息（SYS_UDRV_PCI_INFO 输出）。
     #[repr(C)]
     pub struct PciInfo {

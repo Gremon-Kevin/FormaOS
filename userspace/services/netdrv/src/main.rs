@@ -371,6 +371,11 @@ fn init() -> Option<Dev> {
         flog!("[netdrv] device not granted by devmgr, refusing to bind\n");
         return None;
     }
+    klog(&format!(
+        "[netdrv] claimed bdf=0x{:x} uid={}\n",
+        bdf,
+        unsafe { libc::geteuid() }
+    ));
 
     let Some(caps) = find_caps(bdf) else {
         flog!("[netdrv] modern virtio capabilities missing\n");
@@ -716,7 +721,8 @@ fn main() {
     if !libservice::require("netdrv") {
         std::process::exit(1);
     }
-    klog("[netdrv] service started\n");
+    let klog_msg = format!("[netdrv] service started uid={}\n", unsafe { libc::geteuid() });
+    klog(&klog_msg);
 
     let mut slot = -1i64;
     let mut rings: Option<Rings> = None;

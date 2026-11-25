@@ -160,6 +160,67 @@ fn main() {
         return;
     }
     println!("udrvprobe: lifecycle ok (EADDRINUSE while alive, released on exit)");
+
+    // ---- 非 root 能力门（能力优先，不再靠 uid==0）----
+    let npid = unsafe { libc::fork() };
+    if npid == 0 {
+        // 丢掉 root：之后只能靠 devmgr 的策略 + claim 拿资源。
+        unsafe {
+            libc::setgid(1000);
+            libc::setuid(1000);
+        }
+        let mut raw2 = [0u8; core::mem::size_of::<PciInfo>()];
+        let info_ok = unsafe {
+            libsystem::api::udrv_pci_info(0x1af4, 0x1005, 0, raw2.as_mut_ptr())
+        } >= 0;
+        // 未授权 BDF：写策略/认领/建域全部 EPERM。
+        let ungranted = 0xFF20u32;
+        let g = unsafe {
+            libsystem::api::udrv_device_grant(ungranted, drv.as_ptr() as *const libc::c_char)
+        };
+        let c = unsafe { libsystem::api::udrv_device_claim(ungranted) };
+        let d = unsafe { libsystem::api::udrv_domain_create(ungranted) };
+        // 能力命名空间不是设备：硬件原语必须 EINVAL。
+        let hid = unsafe {
+            libsystem::api::udrv_domain_create(abi::udrv::AUTHORITY_HID as u32)
+        };
+        // 未认领但身份已授权（devmgr 已写策略）的服务仍可打日志：
+        // 否则"授权/认领失败"本身无法上报。
+        let dbg = unsafe { libsystem::api::udrv_dbg_print(b"x".as_ptr(), 1) };
+        let net = unsafe { libsystem::api::net_res_deliver(core::ptr::null(), 0) };
+        if !info_ok || g != -1 || c != -1 || d != -1 || hid != -22 || dbg != 0 || net != -1 {
+            println!(
+                "udrvprobe: FAIL non-root gate info={} grant={} claim={} domain={} hid={} dbg={} net={}",
+                info_ok, g, c, d, hid, dbg, net
+            );
+            unsafe { libc::_exit(1) };
+        }
+        println!("udrvprobe: non-root capability gate ok");
+        unsafe { libc::_exit(0) };
+    }
+    if npid < 0 {
+        println!("udrvprobe: FAIL non-root fork");
+        return;
+    }
+    let mut nst = 0i32;
+    let mut nreaped = false;
+    for _ in 0..400 {
+        let w = unsafe { libc::waitpid(npid, &mut nst, 1 /* WNOHANG */) };
+        if w == npid {
+            nreaped = true;
+            break;
+        }
+        let ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 5_000_000,
+        };
+        unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+    }
+    if !nreaped || nst != 0 {
+        println!("udrvprobe: FAIL non-root gate child status={}", nst);
+        return;
+    }
+
     println!(
         "udrvprobe: PASS bdf=0x{:x} iova=0x{:x} mmio=0x{:x} magic=0x{:x}",
         info.bdf, iova, mmio, magic

@@ -44,6 +44,12 @@ pub unsafe fn hid_read(kind: *mut u32, buf: *mut u8) -> i32 {
     api::udrv_hid_read(kind, buf)
 }
 
+/// 认领 HID 类能力（devmgr 启动时授予）。非 root 服务只有 claim 之后
+/// 才能读报表/注入输入。
+pub unsafe fn device_claim(bdf: u16) -> i32 {
+    api::udrv_device_claim(bdf as u32) as i32
+}
+
 pub unsafe fn input_inject(kind: u32, data: &[u8]) -> i32 {
     api::udrv_input_inject(kind, data.as_ptr(), data.len())
 }

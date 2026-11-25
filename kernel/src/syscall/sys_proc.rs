@@ -1470,6 +1470,9 @@ pub(super) fn sys_fork() -> i32 {
         };
         dst.env = src.env.clone();
         dst.env_len = src.env_len;
+        // fork 子进程在 exec 前仍运行父进程的映像：/proc/<pid>/exe 与设备
+        // 身份（claim 的 exe basename 校验）都必须继承，不能是空串。
+        dst.exe = src.exe.clone();
     }
     if parent_pd.is_valid() {
         let child_pd = match vmm::with_user_page_tables(|| vmm::clone_user_pd(&parent_pd)) {

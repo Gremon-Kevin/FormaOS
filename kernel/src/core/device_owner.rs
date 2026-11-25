@@ -17,6 +17,9 @@ use crate::sync::SpinLock;
 pub const NAME_MAX: usize = 32;
 const MAX_GRANTS: usize = 64;
 
+// 能力命名空间与 HID 能力 ID 定义在 `shared/abi`（用户态与内核同源）。
+pub use abi::udrv::{is_authority, AUTHORITY_BASE, AUTHORITY_HID};
+
 pub const EPERM: i32 = -1;
 pub const ENOMEM: i32 = -12;
 pub const EBUSY: i32 = -16;
@@ -127,6 +130,45 @@ pub fn release(bdf: u16, pid: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// 该名字是否已被 devmgr 写策略（设备或类能力）——认领前的服务身份判定。
+pub fn granted_to(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let g = GRANTS.lock();
+    g.iter()
+        .any(|x| x.used && &x.name[..x.name_len as usize] == name)
+}
+
+/// 是否有任何已认领的设备/类能力（调试打印等管理面的最小门槛）。
+pub fn any_claim(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let g = GRANTS.lock();
+    g.iter().any(|x| x.used && x.owner == pid)
+}
+
+/// 该进程已认领的 BDF 列表（只返回真实设备，能力命名空间 `0xFE00..`
+/// 由 `is_authority` 区分）。用于按设备类做能力判定（例如网络 demux）。
+pub fn claimed_bdfs(pid: u32, out: &mut [u16]) -> usize {
+    if pid == 0 {
+        return 0;
+    }
+    let g = GRANTS.lock();
+    let mut n = 0;
+    for x in g.iter() {
+        if n == out.len() {
+            break;
+        }
+        if x.used && x.owner == pid && !is_authority(x.bdf) {
+            out[n] = x.bdf;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// 进程退出：撤销它名下所有设备（fail-closed）。

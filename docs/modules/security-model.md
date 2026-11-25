@@ -63,6 +63,10 @@
 | `timerfd_settime` | `CAP_WRITE` |
 | `dup`/`dup2`/`F_DUPFD` | `CAP_DUP` |
 | `ftruncate` | `CAP_WRITE` |
+| `SYS_UDRV_*` 硬件原语（域/MMIO/DMA/IRQ/配置空间） | 该 BDF 的 claim owner（root 是调试例外） |
+| `DEVICE_GRANT` / `DEVICE_GRANT_CLASS`（设备策略） | root（devmgr 是唯一匹配者） |
+| HID 报表 / 输入注入 | HID 类能力 `0xFE0C` 的 claim owner |
+| `NET_RES_DELIVER` | 拥有 PCI 基类 0x02（网络）设备的 claim owner |
 
 缺失权限时，文件/管道/socket 返回 `EACCES`，IPC 对象返回 `EPERM`。
 
@@ -137,6 +141,11 @@ libsystem `getrandom()` 直接走该 syscall；旧 userspace LCG 已删除。
   块）；内核高半区直映射、低 1 GiB 恒等映射、MMIO 窗口都不在用户 CR3 里。
   入口先切内核 CR3，出口把 iret 帧复制到每核入口栈后切回 `ucr3` 再 iretq。
   代价是每次进入/离开内核各一次 CR3 写（PCID 保留用户 TLB）。
+- **驱动身份与设备能力**：netdrv/usbdrv 以专用 uid（21/22）运行；`SYS_UDRV_*`
+  不再按 `uid==0` 授权，而是 devmgr 写策略 → 驱动 `DEVICE_CLAIM`（进程名 +
+  exe basename 校验）→ 硬件原语只认 claim owner。HID 类能力（`0xFE0C`）单独
+  授权；能力命名空间不是真实设备，域/MMIO/DMA/IRQ/配置空间一律拒绝。root
+  保留调试/管理例外。
 - `.kmod` 为 **Ed25519 签名清单**（`/System/drivers/kernel/kmods.manifest.sig`，公钥
   编译期嵌入）：清单缺失/无效时拒绝装载所有模块；镜像按 ELF 段权限映射（W^X），
   卸载 fail-closed。主机控制器仍是 ring-0（按 macOS 定案，见 MODULE-TREE §2.4）。

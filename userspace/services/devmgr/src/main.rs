@@ -1816,6 +1816,20 @@ fn grant_builtin_drivers() {
             put_str("\n");
         }
     }
+    // HID 类消费面（usbdrv）：xHCI 主机控制器由 ring-0 kmod 拥有，usbdrv 只拿
+    // "读 HID 报表 / 注入输入"的类能力。bus 0xFE 是能力命名空间，不是真实
+    // PCI 设备，硬件原语（域/MMIO/DMA/IRQ）会拒绝它。
+    let rc = unsafe {
+        libsystem::api::udrv_device_grant(
+            abi::udrv::AUTHORITY_HID as u32,
+            b"usbdrv\0".as_ptr() as *const libc::c_char,
+        )
+    };
+    if rc < 0 {
+        put_str("[devmgr] HID authority grant failed err=");
+        put_u64((-rc) as u64);
+        put_str("\n");
+    }
 }
 
 /// devmgr 设备类 → PCI 基类。只有能对应到 PCI 功能设备的类才授权；

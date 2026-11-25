@@ -23,8 +23,9 @@
 > `devmgr_driver_register`，而是内核强制的 `SYS_UDRV_DEVICE_GRANT/CLAIM` + 受限域
 > （grant/claim、一个 BDF 一个 owner）；`libdevmgr` 只承载 RingHeader/FramePool（M1）。
 > §3.2 的 `/System/etc/devices.toml` 未采用，设备发现走内核枚举。§7 的“驱动以专用
-> 非 root uid 运行”尚未实现（`service.conf` 未给驱动配 uid，`SYS_UDRV_*` 目前
-> `root_guard()`），属独立后续批次，不是已落地能力。
+> 非 root uid 运行”已落地：`service.conf` 给 netdrv 配 uid 21 / usbdrv uid 22，
+> `SYS_UDRV_*` 改为能力门（`DEVICE_GRANT` → `DEVICE_CLAIM`，硬件原语只认
+> claim owner；HID 类能力走 `0xFE0C`）。
 >
 > 驱动分层按 macOS/Windows：AHCI/NVMe/virtio-blk/xHCI/virtio-gpu 主机控制器留
 > ring-0 kmod；类驱动（netdrv、usbdrv/HID）在用户态。
@@ -248,7 +249,7 @@ devmgr_chan_dump(&ChanId)                // 通道水位/序号/损坏标志（�
 | 数据面 | 共享内存只承载数据，不含控制命令；命令一律走 devmgr |
 | MMIO | `SYS_UDRV_MMIO_MAP` 由内核校验调用者 = 该 BDF 的 claim owner，且映射区间 ⊆ 设备 regions（防越界访问） |
 | DMA | 已接 VT-d 受限域：`DMA_ALLOC` 登记 (pid,bdf,va,iova,phys,pages)，`DMA_FREE` 先撤用户映射再撤域映射；退出时 context `P=0`（fail-closed）；独立 IOVA 设备侧待验证（V17） |
-| 标识 | **目标**：驱动服务以专用 uid 运行，非 root；**现状**：驱动仍由 `service.conf` 以 root 启动，`SYS_UDRV_*` 是 `root_guard()`；需要把授权改成能力门后才能落地 |
+| 标识 | 已落地：netdrv `uid 21`、usbdrv `uid 22`（`service.conf`，sysmgr 在 exec 前降权）；设备能力由 devmgr 写策略、驱动 claim（name + exe basename 校验），硬件原语只认 owner |
 
 ## 8. 可移植性（HAL）
 
