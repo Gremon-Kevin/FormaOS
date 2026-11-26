@@ -1,9 +1,5 @@
-//! 极小的中英词条层：默认中文；`LC_ALL=C` / `LANG=C` 或
-//! `~/.config/config/settings.conf` 的 `language=en` 切英文。
-//!
-//! 大部分字符串是“标签 + 动态值”的形式，所以这里用**最长片段优先**的
-//! 替换表：先匹配完整静态行，再替换已知的中文片段。动态值（路径、变量值）
-//! 不会被改写。
+//! 唯一的中英词条层：默认中文；`ui.language=en` 或 `LC_ALL=C`/`LANG=C`
+//! 切英文。JSON（以 `{`/`[` 开头）不翻译。
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
@@ -25,6 +21,36 @@ pub fn init_from_env() {
         .unwrap_or_default()
         .to_ascii_lowercase();
     set_english(locale == "c" || locale == "posix" || locale.starts_with("c."));
+}
+
+pub fn init_from_system() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| {
+        if unsafe { libc::geteuid() } == 0 {
+            "/Home/root".to_string()
+        } else {
+            "/Home/user1".to_string()
+        }
+    });
+    let path = format!("{}/.config/config/settings.conf", home.trim_end_matches('/'));
+    if let Ok(text) = std::fs::read_to_string(path) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("language=") {
+                match value.trim() {
+                    "en" => {
+                        set_english(true);
+                        return;
+                    }
+                    "zh" => {
+                        set_english(false);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    init_from_env();
 }
 
 pub fn tr(text: &str) -> Cow<'_, str> {
@@ -49,11 +75,14 @@ pub fn tr(text: &str) -> Cow<'_, str> {
     }
 }
 
+pub fn tr_text(text: &str) -> String {
+    tr(text).into_owned()
+}
+
 pub fn tr_owned(text: &str) -> String {
     tr(text).into_owned()
 }
 
-/// 输出层翻译：JSON/JSONL（以 `{` 或 `[` 开头）绝不翻译。
 pub fn tr_output(text: &str) -> String {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -75,7 +104,6 @@ fn fragments() -> &'static [(&'static str, &'static str)] {
     })
 }
 
-/// 完整静态行（会先于片段匹配）。
 const EXACT: &[(&str, &str)] = &[
     ("只读", "read-only"),
     ("可写", "writable"),
@@ -118,7 +146,7 @@ const EXACT: &[(&str, &str)] = &[
     ("已从 {path} 删除 {key}", "removed {key} from {path}"),
     ("已保存 {saved} 项", "saved {saved} item(s)"),
     ("已撤销 {count} 项修改", "undid {count} change(s)"),
-    ("已暂存 {key}（s 保存，u 撤销）", "staged {key} (s save, u undo)"),
+    ("已暂存 {key}（Ctrl-S 保存，Ctrl-Z 撤销）", "staged {key} (Ctrl-S save, Ctrl-Z undo)"),
     ("值不能包含 NUL 或换行", "value must not contain NUL or newline"),
     ("变量名不合法", "invalid variable name"),
     ("只允许 true 或 false", "only true or false is allowed"),
@@ -164,8 +192,17 @@ const EXACT: &[(&str, &str)] = &[
     ("config list svc. 查看服务声明。", "use config list svc. to inspect service declarations."),
 ];
 
-/// 动态行里可替换的标签/短语（按长度降序使用）。
 const FRAGMENTS: &[(&str, &str)] = &[
+    ("系统管理器 · 服务", "System Manager · Services"),
+    ("设备管理器 · 设备", "Devices Manager · Devices"),
+    ("系统管理器 › 服务 ›", "System Manager › Service ›"),
+    ("设备管理器 › 设备 ›", "Devices Manager › Device ›"),
+    ("系统管理器 › 服务", "System Manager › Services"),
+    ("设备管理器 › 设备", "Devices Manager › Devices"),
+    ("设备管理器 › 驱动 / kmod", "Devices Manager › Drivers / kmod"),
+    ("设备管理器 › 驱动", "Devices Manager › Drivers"),
+    ("设备管理器 › /dev 命名空间", "Devices Manager › /dev namespace"),
+    ("系统管理器 › /sys", "System Manager › /sys"),
     ("系统变量", "system variables"),
     ("用户变量", "user variables"),
     ("环境变量", "environment variables"),
@@ -189,7 +226,6 @@ const FRAGMENTS: &[(&str, &str)] = &[
     ("说明", "note"),
     ("原因", "reason"),
     ("处理", "action"),
-    ("提示", "note"),
     ("状态", "status"),
     ("来源", "source"),
     ("结果", "result"),
@@ -205,12 +241,33 @@ const FRAGMENTS: &[(&str, &str)] = &[
     ("服务键格式应为", "service key must be"),
     ("服务不存在", "service does not exist"),
     ("服务名", "service name"),
+    ("开机顺序", "Boot order"),
+    ("按需启动", "On demand"),
+    ("退出程序", "Exit"),
+    ("运行状态", "Run state"),
+    ("开机启动", "Enabled at boot"),
+    ("启动顺序", "Boot order"),
+    ("绑定驱动", "Bind driver"),
+    ("解绑驱动", "Unbind driver"),
+    ("重置设备", "Reset device"),
+    ("绑定状态", "Binding"),
+    ("运行身份", "Identity"),
+    ("内核驱动", "kernel driver"),
+    ("用户态驱动", "user driver"),
+    ("已进入操作项", "item focused"),
+    ("需要 root", "root required"),
+    ("后端尚未接入", "backend not wired"),
     ("服务", "service"),
     ("网络", "network"),
     ("网关", "gateway"),
     ("子网", "subnet"),
     ("地址", "address"),
-    ("路径", "path"),
+    ("名称", "Name"),
+    ("操作", "Action"),
+    ("路径", "Path"),
+    ("依赖", "Deps"),
+    ("项目", "Field"),
+    ("值", "Value"),
     ("文件", "file"),
     ("目录", "directory"),
     ("账号", "accounts"),
@@ -223,7 +280,6 @@ const FRAGMENTS: &[(&str, &str)] = &[
     ("默认", "default"),
     ("启用", "enabled"),
     ("停用", "disabled"),
-    ("未保存", "unsaved"),
     ("项未保存", "unsaved"),
     ("项", "item(s)"),
     ("条", "record(s)"),

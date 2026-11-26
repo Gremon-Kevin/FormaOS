@@ -31,15 +31,15 @@ const SLPT_PS_1G: u64 = 0x80;
 const SLPT_PS_2M: u64 = 0x80;
 /// Context entry：P=1, T=00b（legacy 二级翻译）。
 const CTX_LOW: u64 = 0x1;
-/// Context entry 高 64 位：DID 在 bits 15:0，AW 在 bits 18:16。
+/// Context entry 高 64 位：DID 在 bits 23:8，AW 在 bits 2:0。
 ///
-/// **AW 必须与页表层级一致**：000 = 3-level（39-bit），001 = 4-level，
-/// 010 = 5-level。本文件建的是 3-level（PDPT→PD→PT），旧值 1（4-level）
-/// 是错的：identity 域靠"PML4[0] 恰好是 1 GiB 页、且物理地址都 < 1 GiB"
-/// 的巧合工作；稀疏受限域把 IOVA 放到 4 GiB 以上就会走到空表项，设备 DMA
-/// 直接失败（netdrv 的 egress 回包因此永远收不到）。
-const CTX_AW_3LVL: u64 = 0;
-const CTX_HIGH: u64 = 1; // DID=1（identity 域），AW=000
+/// **AW 必须与页表层级一致**（VT-d / QEMU `VTD_CE_AW_*`）：
+/// 1 = 39-bit/3-level（PDPT→PD→PT），2 = 48-bit/4-level，3 = 57-bit/5-level。
+/// 本文件建的是 3-level；旧实现把 AW 写成 bits 18:16 且值为 0，QEMU 按
+/// "2-level" 走表，所有受限域的 DMA 都在第一级表项处 fault（netdrv
+/// `iommu_platform=on` 下 ready 但一个包都发不出去）。
+const CTX_AW_3LVL: u64 = 1; // bits 2:0，39-bit/3-level
+const CTX_HIGH: u64 = (1 << 8) | CTX_AW_3LVL; // DID=1（identity 域）
 
 /// 已映射的 VT-d 寄存器窗口（poll_faults 复用，避免重复 map）。
 static IOMMU_REGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -311,7 +311,10 @@ fn set_context(bdf: u16, pdpt: u64, did: u16) -> bool {
     let p = vmm::phys_win(ctx) as *mut u64;
     unsafe {
         core::ptr::write_volatile(p.add(devfn * 2), (pdpt & !0xFFF) | CTX_LOW);
-        core::ptr::write_volatile(p.add(devfn * 2 + 1), did as u64 | CTX_AW_3LVL);
+        core::ptr::write_volatile(
+            p.add(devfn * 2 + 1),
+            ((did as u64) << 8) | CTX_AW_3LVL,
+        );
     }
     // 设备可能缓存了旧 context（identity）的翻译：context 变更必须全局失效。
     flush_global();
@@ -529,14 +532,23 @@ pub fn alloc_dma(bdf: u16, phys: u64, pages: usize) -> Option<u64> {
         }
         return None;
     }
-    // 不变量：映射完必须能走通（否则调用方拿到的地址是死地址）。
-    if sw_translate(d.pdpt, iova) != Some(phys) {
-        crate::diag::emit(crate::diag::Domain::Mm, 14, iova, phys, d.did as u64);
-        unmap_range(d.pdpt, iova, pages);
-        if d.independent {
-            iova_release(d, iova, pages);
+    // 不变量：映射完每一页都必须能走通（否则调用方拿到的是死地址）。
+    for p in 0..pages {
+        let want = phys + (p as u64) * PAGE as u64;
+        if sw_translate(d.pdpt, iova + (p as u64) * PAGE as u64) != Some(want) {
+            crate::diag::emit(
+                crate::diag::Domain::Mm,
+                14,
+                iova + (p as u64) * PAGE as u64,
+                want,
+                d.did as u64,
+            );
+            unmap_range(d.pdpt, iova, pages);
+            if d.independent {
+                iova_release(d, iova, pages);
+            }
+            return None;
         }
-        return None;
     }
     flush_did(d.did);
     Some(iova)

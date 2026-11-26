@@ -41,7 +41,8 @@
       "netstack"
     ],
     "nettest": [
-      "netstack"
+      "netstack",
+      "netdrv"
     ],
     "tcploop": [
       "netstack"
@@ -111,6 +112,15 @@
     ],
     "fputest": [
       "fputest"
+    ],
+    "statprobe": [
+      "statprobe"
+    ],
+    "rlimprobe": [
+      "rlimprobe"
+    ],
+    "sysfuzz": [
+      "sysfuzz"
     ],
     "sptest": [
       "sptest",

@@ -17,7 +17,8 @@
 // 所以 ABI、fd 编号语义、磁盘布局都不变。
 
 use super::{
-    resolve_into, Errno, MAX_PATH, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    resolve_into, Errno, MAX_PATH, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY,
 };
 use crate::fs_driver::FsBackend;
 use crate::sync::SpinLock;
@@ -267,6 +268,9 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     // 互相踩 LAST_HEAD 导致无限提交；单次 rpc 则重跑幂等收敛。
     if backend.is_service() {
         let st = backend.svc_open_check(abs)?; // Err(ENOENT)
+        if flags & O_DIRECTORY != 0 && !st.is_dir {
+            return Err(Errno::ENOTDIR);
+        }
         if st.is_dir && (access == O_WRONLY || access == O_RDWR) {
             return Err(Errno::EISDIR);
         }
@@ -288,6 +292,19 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
         Ok(i) => Some(i),
         Err(_) => None,
     };
+    // O_NOFOLLOW：末段是符号链接 → ELOOP（不跟随）。Forma 的 FS 后端
+    // 默认会在边界跟随链接，所以这里必须在 lookup 之前用 no-follow 版本判断。
+    if flags & O_NOFOLLOW != 0 {
+        if let Ok(i) = backend.lookup_no_follow(abs) {
+            if matches!(i.kind, crate::inode::InodeKind::Symlink) {
+                return Err(Errno::ELOOP);
+            }
+        }
+    }
+    // O_DIRECTORY：不是目录 → ENOTDIR（O_CREAT 新建的文件也同理）。
+    if flags & O_DIRECTORY != 0 && !ino.as_ref().map(|i| i.is_dir()).unwrap_or(false) {
+        return Err(Errno::ENOTDIR);
+    }
     let creds = crate::security::current();
     // 与 check_access 同语义的 DAC 判定（含拒绝审计），但复用已解析 inode。
     let check = |ino: &crate::inode::Inode, acc: crate::security::Access| -> Result<(), Errno> {

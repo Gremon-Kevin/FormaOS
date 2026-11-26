@@ -24,6 +24,8 @@ pub struct NsService {
     pub kind: u32,
     pub meta: [u8; NS_META_LEN],
     pub meta_len: usize,
+    /// 发布者的 pid（锁序/等待环诊断用；服务重启后更新）。
+    pub owner_pid: u32,
 }
 
 pub struct NsEntry {
@@ -106,7 +108,7 @@ pub fn ns_create(name: &[u8]) -> Option<u32> {
         let e = &mut g[idx];
         e.id = id;
         e.services.clear();
-        e.services.push(NsService { name: copy_name(name)?, name_len: name.len(), port_id: 0, kind: 0, meta: [0; NS_META_LEN], meta_len: 0 });
+        e.services.push(NsService { name: copy_name(name)?, name_len: name.len(), port_id: 0, kind: 0, meta: [0; NS_META_LEN], meta_len: 0, owner_pid: 0 });
         e.refs.store(1, Ordering::Relaxed);
         e.used = true;
         return Some(id);
@@ -114,7 +116,7 @@ pub fn ns_create(name: &[u8]) -> Option<u32> {
     g.try_reserve(1).ok()?;
     let mut e = NsEntry::empty();
     e.id = id;
-    e.services.push(NsService { name: copy_name(name)?, name_len: name.len(), port_id: 0, kind: 0, meta: [0; NS_META_LEN], meta_len: 0 });
+    e.services.push(NsService { name: copy_name(name)?, name_len: name.len(), port_id: 0, kind: 0, meta: [0; NS_META_LEN], meta_len: 0, owner_pid: 0 });
     e.refs.store(1, Ordering::Relaxed);
     e.used = true;
     g.push(e);
@@ -132,6 +134,19 @@ pub fn ns_lookup(name: &[u8]) -> Option<u32> {
     None
 }
 
+/// 服务发布者 pid（等待环诊断；未注册/旧条目返回 None）。
+pub fn ns_lookup_owner(name: &[u8]) -> Option<u32> {
+    for table in &NS_TABLES {
+        let g = table.lock();
+        if let Some(pid) = g.iter().filter(|e| e.used).flat_map(|e| e.services.iter())
+            .find(|s| s.port_id != 0 && s.name_len == name.len() && s.name[..s.name_len] == *name)
+            .map(|s| s.owner_pid) {
+            if pid != 0 { return Some(pid); }
+        }
+    }
+    None
+}
+
 /// Register a port_id under namespace id.
 pub fn ns_register(ns_id: u32, port_id: u32) -> bool {
     // 只能发布真实存在的端口，避免 ns_lookup 返回悬空 id。
@@ -142,6 +157,7 @@ pub fn ns_register(ns_id: u32, port_id: u32) -> bool {
             if let Some(service) = e.services.first_mut() {
                 let old = service.port_id;
                 service.port_id = port_id;
+                service.owner_pid = crate::sched::current_pid();
                 Some((e.id, service.kind, service.name, service.name_len, service.meta_len, old))
             } else { return false; }
         } else {
@@ -178,7 +194,7 @@ pub fn ns_register_named(ns_id: u32, name: &[u8], port_id: u32) -> bool {
         } else {
             let Some(copied) = copy_name(name) else { return false; };
             if ns.services.try_reserve(1).is_err() { return false; }
-            ns.services.push(NsService { name: copied, name_len: name.len(), port_id, kind: 0, meta: [0; NS_META_LEN], meta_len: 0 });
+            ns.services.push(NsService { name: copied, name_len: name.len(), port_id, kind: 0, meta: [0; NS_META_LEN], meta_len: 0, owner_pid: crate::sched::current_pid() });
             Some((ns.id, 0u32, copied, name.len(), 0usize, 0u32))
         }
     };
@@ -242,6 +258,7 @@ pub fn ns_register_object(ns_id: u32, name: &[u8], kind: u32, payload: &[u8]) ->
             s.kind = kind;
             s.meta = meta;
             s.meta_len = payload.len();
+            s.owner_pid = crate::sched::current_pid();
             Some((ns.id, kind, s.name, name.len(), payload.len()))
         } else {
             let Some(copied) = copy_name(name) else { return false; };
@@ -249,6 +266,7 @@ pub fn ns_register_object(ns_id: u32, name: &[u8], kind: u32, payload: &[u8]) ->
             ns.services.push(NsService {
                 name: copied, name_len: name.len(), port_id: 0,
                 kind, meta, meta_len: payload.len(),
+                owner_pid: crate::sched::current_pid(),
             });
             Some((ns.id, kind, copied, name.len(), payload.len()))
         }

@@ -4,6 +4,16 @@
 use super::*;
 use alloc::vec::Vec;
 
+/// brk(addr)：Forma 的堆扩展统一走 mmap；这里只回报当前 program break。
+/// addr==0 是“查询”语义；非零请求不移动 break，返回当前值让 libc 回退 mmap。
+/// 这样 SYS_BRK 有了确定的语义，而不是 ABI 里声明了却永远 ENOSYS。
+pub(super) fn sys_brk(_addr: u64) -> i64 {
+    let Some(slot) = current_proc_slot() else {
+        return ESRCH as i64;
+    };
+    process::with_slot(slot, |p| p.mmap_brk as i64).unwrap_or(ESRCH as i64)
+}
+
 // ---- Diagnostic ring of user mapping operations (dumped on ring-3 PF) ----
 #[derive(Clone, Copy)]
 pub(crate) struct MapLog {
@@ -377,6 +387,24 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
             if used.saturating_add(span) > limit {
                 return ENOMEM as i64;
             }
+        }
+    }
+
+    // RLIMIT_DATA：匿名私有映射（堆/数据段）总量上限。
+    if map_anon && !map_shared {
+        let (limit, used) = process::with_process(pid, |p| {
+            let limit = p.rlimits[abi::resource::RLIMIT_DATA as usize].cur;
+            let used = p
+                .vmas
+                .iter()
+                .filter(|v| v.file.node == 0 && !v.shared)
+                .map(|v| v.end.saturating_sub(v.base))
+                .sum::<u64>();
+            (limit, used)
+        })
+        .unwrap_or((abi::resource::RLIM_INFINITY, 0));
+        if limit != abi::resource::RLIM_INFINITY && used.saturating_add(span) > limit {
+            return ENOMEM as i64;
         }
     }
 
@@ -975,6 +1003,83 @@ pub(super) fn sys_munmap(addr: u64, len: u64) -> i32 {
     // 进行；进程退出路径（sys_proc.rs exit）也调用同一扫描。
     if had_file_shared {
         shared_file_cache_writeback_scan();
+    }
+    0
+}
+
+/// msync(addr,len)：只写回区间覆盖的文件 MAP_SHARED 页。
+///
+/// 与退出扫描不同，这里即使页仍被映射也要写回（POSIX msync 的语义）；
+/// 写回后只在 refcount<=1（只剩缓存引用）时释放缓存条目。
+pub(crate) fn shared_file_cache_writeback_node_range(
+    node: u64,
+    page_start: u64,
+    page_end: u64,
+) {
+    for (n, page, frame, backend) in vmm::shared_file_frame_snapshot() {
+        if n != node || page < page_start || page >= page_end {
+            continue;
+        }
+        let virt = vmm::phys_win(frame) as *const u8;
+        let mut page_buf = [0u8; pmm::PAGE_SIZE as usize];
+        unsafe {
+            core::ptr::copy_nonoverlapping(virt, page_buf.as_mut_ptr(), pmm::PAGE_SIZE as usize);
+        }
+        if backend
+            .write_at_node_id(node, page * pmm::PAGE_SIZE as u64, &page_buf)
+            .is_ok()
+            && pmm::get_refcount(frame) <= 1
+        {
+            vmm::shared_file_frame_release(node, page);
+        }
+    }
+}
+
+/// msync(addr,len,flags)：按范围写回文件 MAP_SHARED 页。
+pub(crate) fn sys_msync(addr: u64, len: u64, flags: u32) -> i32 {
+    const MS_ASYNC: u32 = 1;
+    const MS_INVALIDATE: u32 = 2;
+    const MS_SYNC: u32 = 4;
+    if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 {
+        return EINVAL;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let Some(raw_end) = addr.checked_add(len) else { return EINVAL };
+    let start = addr & !0xFFF;
+    let end = (raw_end + 0xFFF) & !0xFFF;
+    if start < vmm::USER_BASE || end > vmm::USER_MAX || end <= start {
+        return EINVAL;
+    }
+    let pid = sched::current_pid();
+    let mut found = false;
+    let mut targets: Vec<(u64, u64, u64)> = Vec::new(); // (node, page_start, page_end)
+    let _ = process::with_process(pid, |p| {
+        for v in p.vmas.iter() {
+            if !v.overlaps(start, end) {
+                continue;
+            }
+            found = true;
+            if v.file.node == 0 || !v.shared {
+                continue;
+            }
+            let s = v.base.max(start);
+            let e = v.end.min(end);
+            let off_start = v.file.off + (s - v.base);
+            let off_end = v.file.off + (e - v.base);
+            targets.push((v.file.node, off_start / 0x1000, (off_end + 0xFFF) / 0x1000));
+        }
+    });
+    if !found {
+        return ENOMEM;
+    }
+    for (node, page_start, page_end) in targets {
+        shared_file_cache_writeback_node_range(node, page_start, page_end);
+    }
+    if flags & MS_SYNC != 0 {
+        crate::vfs::flush_all();
+        return crate::blkcache::flush().map_or(EIO, |_| 0);
     }
     0
 }

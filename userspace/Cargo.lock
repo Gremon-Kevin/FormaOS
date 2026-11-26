@@ -106,7 +106,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libconfig",
- "libtui",
+ "textkit",
 ]
 
 [[package]]
@@ -241,7 +241,7 @@ dependencies = [
  "abi",
  "libc",
  "libsystem-sys",
- "libtui",
+ "textkit",
 ]
 
 [[package]]
@@ -345,7 +345,7 @@ name = "edit"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libtui",
+ "textkit",
 ]
 
 [[package]]
@@ -552,13 +552,6 @@ name = "libtty"
 version = "0.1.0"
 
 [[package]]
-name = "libtui"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "lockstress"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +719,13 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libdevmgr",
+]
+
+[[package]]
+name = "rlimprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -928,6 +928,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "statprobe"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "stdhello"
 version = "0.1.0"
 dependencies = [
@@ -990,6 +997,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sysfuzz"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "sysmgr"
 version = "0.1.0"
 dependencies = [
@@ -998,7 +1012,7 @@ dependencies = [
  "libconfig",
  "libservice",
  "libsystem-sys",
- "libtui",
+ "textkit",
 ]
 
 [[package]]
@@ -1030,6 +1044,13 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libsystem-sys",
+]
+
+[[package]]
+name = "textkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

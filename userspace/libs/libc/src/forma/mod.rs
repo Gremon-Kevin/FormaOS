@@ -283,6 +283,17 @@ pub const SYS_getenv: c_long = abi::SYS_GETENV as c_long;
 pub const SYS_setenv: c_long = abi::SYS_SETENV as c_long;
 pub const SYS_unsetenv: c_long = abi::SYS_UNSETENV as c_long;
 pub const SYS_brk: c_long = abi::SYS_BRK as c_long;
+pub const SYS_if_nametoindex: c_long = abi::SYS_IF_NAMETOINDEX as c_long;
+pub const SYS_boot_update_begin: c_long = abi::SYS_BOOT_UPDATE_BEGIN as c_long;
+pub const SYS_boot_update_commit: c_long = abi::SYS_BOOT_UPDATE_COMMIT as c_long;
+pub const SYS_boot_confirm: c_long = abi::SYS_BOOT_CONFIRM as c_long;
+pub const SYS_boot_status: c_long = abi::SYS_BOOT_STATUS as c_long;
+pub const SYS_snap_view_open: c_long = abi::SYS_SNAP_VIEW_OPEN as c_long;
+pub const SYS_snap_view_close: c_long = abi::SYS_SNAP_VIEW_CLOSE as c_long;
+pub const SYS_snap_view_read: c_long = abi::SYS_SNAP_VIEW_READ as c_long;
+pub const SYS_aio_submit: c_long = abi::SYS_AIO_SUBMIT as c_long;
+pub const SYS_aio_cancel: c_long = abi::SYS_AIO_CANCEL as c_long;
+pub const SYS_aio_poll: c_long = abi::SYS_AIO_POLL as c_long;
 pub const SYS_msync: c_long = abi::SYS_MSYNC as c_long;
 pub const SYS_utimensat: c_long = abi::SYS_UTIMENSAT as c_long;
 pub const SYS_futimens: c_long = abi::SYS_FUTIMENS as c_long;
@@ -1041,7 +1052,8 @@ pub const SIGVTALRM: c_int = 26;
 pub const SIGWINCH: c_int = 28;
 pub const SIGXCPU: c_int = 24;
 pub const SIGXFSZ: c_int = 25;
-
+pub const SIGRTMIN: c_int = 32;
+pub const SIGRTMAX: c_int = 63;
 // -- Standard file descriptors --
 
 // -- open(2) masks --

@@ -99,23 +99,67 @@ level 5  IPC 表（port/namespace shard）
   次即打印 owner (pid/tid) 并 panic —— 死锁当场暴露。
 - 每个 Mutex 记录 owner；`effective_priority_of`/`pi_waiting_on_of`
   可随时查询。
-- 后续增加 lockdep（线程本地已持锁栈 + 全局锁序号表，检测环/反序）。
+- **lockdep-lite**（`sync/lockdep.rs`，已落地）：
+  - 每核定长持锁栈（lock 地址 + 获取点 file:line + proc/IRQ 上下文）；
+  - 同核递归：`[LOCK] REENTRY` 附带整条持锁栈；
+  - IRQ 规则：IRQ 在“本核仍持有进程上下文锁”时进入、IRQ 返回时
+    held 计数未回到入口快照、真正切换线程时仍持锁，均报
+    `Sync 0x0005/0x0006/0x0007` 并打印现场；
+  - 可睡眠原语（`Mutex::lock`/`lock_or_park`/`BlockGate::acquire`）
+    在 IRQ 上下文被调用时先报 `Sync 0x0008`；Mutex 退化为 `lock_spin`，
+    绝不把中断处理程序 park 走。
+- **锁序图**（lockdep-lite 的第二层）：
+  - 节点 = `SpinLock` 地址（256 槽），边 = “持有 A 时获取 B”；
+    边只取**直接嵌套**（held 栈最后一把锁 → 新锁），传递序由图路径表达；
+  - 加边前先查 `B → … → A`，能到达即报告 `[LOCK] ORDER CYCLE` +
+    `Sync 0x000A`（附新边、已有路径、本核持锁栈）；
+  - 每核 64 槽直接映射的已确认边缓存（O(1) 命中），命中不碰全局图；新边用独立 raw
+    test-and-set（不经过 lockdep 自身），锁内只做定长位图运算，打印在
+    放锁之后；图满（`Sync 0x000B`）、抢锁超时（`0x000C`）只放弃记录，
+    绝不阻塞；
+  - `Sync 0x000D` 是“锁序图首次工作”的探针（a = 已登记节点数），
+    `0x000E` 是节点数 64/128/192 的里程碑；
+  - 局限：静态锁按地址识别节点；堆上动态锁按“类型 + 获取点”建类，避免
+    地址回收留下旧边。Mutex park 与 service RPC 回复等待已纳入等待环检测
+    （`Sync 0x20`）：namespace 记录服务 owner pid，RPC waiter→service 建边；
+    纯 timer/port completion 没有稳定生产者身份，仍未建边。
+  - **启动引导窗口不建图**：`pmm::init`/`enable_high_memory`/
+    `for_each_frame_range` 在单线程、无中断的窗口里会持 PMM 锁分配堆
+    内存（PMM→heap），而运行时堆扩展是 heap→PMM；两者都真实但启动期
+    没有并发等待。`main` 在 `premap_high_map` 之后调用
+    `lockdep::arm_order_graph()`，此后运行时的 PMM→heap 仍会闭合环并
+    报告。
+- **KASAN-lite**（不依赖编译器插桩）：
+  - 堆：每个分配块尾部 16 B redzone；free 后先 poison 并进入每核
+    quarantine 环（32 KiB/核），到期/淘汰时校验 poison，抓越界写与
+    UAF 写（`Mm 0x20/0x21/0x22`）；
+  - PMM：`free_frame` 先进入 256 帧退休环（200 ms，tick 驱动），到期
+    才真正 `mark_free`；环满/分配失败强制排空，检疫期不会造成 OOM
+    （`Mm 0x30/0x31`）。
+- **编译器 KASAN 暂不启用**：nightly 1.101 接受
+  `-Zsanitizer=kernel-address` 并生成 `__asan_*` 调用，但
+  `x86_64-unknown-none` 没有随工具链提供的 kernel-address 运行时
+  （无 shadow 映射、无 `__asan_load/store/report` 实现），`-Zbuild-std`
+  还必须用同一 sanitizer 重建 `core`。自己补运行时属于另建一套
+  KASAN，不是“编译器 KASAN”；在补齐前不做，避免伪 KASAN。
+- 锁序图后续可加：动态锁按“类型 + 获取点”建类（现在按地址），以及
+  跨 CPU 的“等待环”建模（需要把 Mutex park 也纳入）。
 ## 9. 各子系统锁 map（P3 状态 + 路线图）
 | 子系统 | 现状 | 目标/后续 | 阶段 |
 |---|---|---|---|
 | 调度器 | per-CPU runqueue + turnstile + 链式 PI + halt idle ✅ | APIC one-shot tickless（deadline 驱动） | P3 推迟 |
 | PMM | 去双锁，单 `PMM` 锁 ✅ | NUMA/SMP 后按 node 分片 | P3 完成 |
 | VMM | 页表锁 64 分片（按 pid）✅ | 内核映射 `KMAP_LOCK` 独立分片 | P3 部分 |
-| 堆 | 全局 `LockedHeap` | per-CPU arena + remote-free（SMP 后做，单核无收益） | P3 推迟 |
+| 堆 | per-CPU magazine（小对象/大对象尺寸类）+ 全局后备 ✅ | NUMA node 分片 | P3 完成 |
 | FS | sb 锁（`REDOX`）+ 页缓存 16 分片 ✅ | per-inode 并行受制 redoxfs 0.9 `&mut` 事务模型（第三方），换自带 FS 后落地 | P4 部分 |
 | IPC | port/namespace 已分片 ✅ | SPSC 无锁数据通道 + 所有权移动消息 | P4 |
 | 时钟 | AtomicU64 ✅ | SeqLock 无必要（单值原子读不撕裂），不做 | 关闭 |
 | QoS | `SYS_SCHED_SETPARAM`(201) + fork/clone 优先级继承 ✅ | 用户态调度策略接口（sched_setscheduler 类） | P4 |
-| SMP | per-CPU runqueue + AP 唤醒 + 跨核唤醒/TLB IPI（0xF0/0xF1）✅ | 负载均衡/affinity 调优 | 已落地 |
+| SMP | per-CPU runqueue + AP 唤醒 + 跨核唤醒/TLB IPI（0xF0/0xF1）+ `steal_work` 空闲窃取 ✅ | 更细的 NUMA/affinity 调优 | 已落地 |
 
 **P3 阶段明确的推迟决策（不是遗漏，是工程取舍）**：
-- **堆 per-CPU arena**：单核下收益为零，且 `LockedHeap` 是启动期最核心路径，
-  改动风险与 SMP 强耦合——SMP 阶段 4 一起做。
+- **堆 per-CPU arena**：小对象/大对象 per-CPU magazine 已落地；NUMA node
+  细粒度分片仍推迟到多节点硬件。
 - **APIC one-shot tickless**：与 per-CPU 定时器/SMP 紧密耦合，单核做 APIC
   one-shot 会在 SMP 时重写；halt-idle 已拿到主要省电收益，deadline 驱动
   留阶段 4。

@@ -1092,6 +1092,24 @@ fn tick_current_thread_bookkeeping(now: u64) {
                         }
                     }
                 }
+                // RLIMIT_CPU：runtime_ticks 是 10ms tick；soft 到点发
+                // SIGXCPU，hard 到点发 SIGKILL（投递在 trap 出口）。
+                // 每秒检查一次即可，别在每个 10ms tick 里遍历全部线程。
+                if now % 100 == 0 {
+                    let cpu_ticks: u64 = p.threads.iter().map(|t| t.runtime_ticks).sum();
+                    let soft = p.rlimits[abi::resource::RLIMIT_CPU as usize].cur;
+                    if soft != abi::resource::RLIM_INFINITY
+                        && cpu_ticks >= soft.saturating_mul(100)
+                    {
+                        p.sig_pending |= 1u64 << crate::process::SIGXCPU;
+                    }
+                    let hard = p.rlimits[abi::resource::RLIMIT_CPU as usize].max;
+                    if hard != abi::resource::RLIM_INFINITY
+                        && cpu_ticks >= hard.saturating_mul(100)
+                    {
+                        p.sig_pending |= 1u64 << crate::process::SIGKILL;
+                    }
+                }
                 break;
             }
         }
@@ -1159,6 +1177,8 @@ pub fn tick() {
     // 由别的核/自愈路径把阶段号打出来，指认是 tick() 里哪一段吞了出口。
     // 0=不在 tick，1..=9 见 tick_stage_set 的调用点。
     tick_stage_set(1);
+    // 帧 quarantine 到期排空（独立时间驱动口；见 pmm::drain_frame_quarantine）。
+    crate::pmm::drain_frame_quarantine();
     time::tick(); // advance wall clock
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(time::ticks(), core::sync::atomic::Ordering::Relaxed);
@@ -2456,6 +2476,8 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     // 的时间驱动排空口，否则最后一批退出的页表帧永远不还 PMM（forktest
     // 实测 30 次 fork/exit 稳定残留 960 KiB）。
     crate::pmm::drain_table_graveyard();
+    // 帧 quarantine 的到期排空放在 tick（100Hz），不能放 pick_next：后者
+    // 每个 syscall/trap 都要跑，给它加一次 PMM 锁会把最热的路径串行化。
     // 页后备 heap extent 同样延迟 2 s 回收（见 heap::retire_extent）：
     // 这里只排空到期的，真正的 free_frames 在锁外做。
     crate::heap::drain_extents();
@@ -2790,6 +2812,12 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
         cr0_set_ts();
     }
 
+    // 切到另一条线程前复位本核 lockdep 状态：新线程不能继承上一个
+    // 线程的持锁栈/IRQ 深度；若上一个线程确实带着锁切换（违反
+    // CONCURRENCY.md 铁律 2），on_context_switch 会先报现场。
+    if to_rsp != cur_rsp {
+        crate::sync::lockdep::on_context_switch();
+    }
     to_rsp
 }
 
@@ -3518,7 +3546,7 @@ pub fn set_pi_waiting_on(pid: u32, tid: u32, lock: Option<u64>) {
 /// is 64-byte aligned (guaranteed by FpuState's repr).
 #[inline]
 pub unsafe fn fpu_save(dst: &mut FpuState) {
-    if crate::fpu::xsave_enabled() {
+    if crate::fpu::xsave_enabled() && crate::fpu::osxsave_on() {
         let mask = crate::fpu::xsave_mask();
         core::arch::asm!(
             "xsave64 [{0}]",
@@ -3536,16 +3564,27 @@ pub unsafe fn fpu_save(dst: &mut FpuState) {
     }
 }
 
-/// Restore FPU state from `src`. When XSAVE is enabled, a buffer whose
-/// XSTATE_BV (bytes 512..) is zero resets every component to hardware
-/// init state — used for fresh threads.
+/// Restore FPU state from `src`.
+///
+/// The XSAVE path validates the image before `XRSTOR`: the instruction raises
+/// #GP (which on this kernel is a machine-wide panic) when the operand is not
+/// 64-byte aligned, when the standard-format header (XCOMP_BV / reserved bytes)
+/// is non-zero, or when XSTATE_BV has a component bit outside XCR0.  Real save
+/// images produced by `xsave` always pass; a corrupted slot or a malformed
+/// signal frame does not, and is reset to the architectural init state instead
+/// of taking the kernel down.
 #[inline]
 pub unsafe fn fpu_restore(src: &FpuState) {
-    if crate::fpu::xsave_enabled() {
+    if crate::fpu::xsave_enabled() && crate::fpu::osxsave_on() {
+        let ptr = src.bytes.as_ptr();
+        if !xsave_image_ok(ptr) {
+            fpu_reset_fresh();
+            return;
+        }
         let mask = crate::fpu::xsave_mask();
         core::arch::asm!(
             "xrstor64 [{0}]",
-            in(reg) src.bytes.as_ptr(),
+            in(reg) ptr,
             in("eax") mask as u32,
             in("edx") (mask >> 32) as u32,
             options(nostack, preserves_flags),
@@ -3555,6 +3594,70 @@ pub unsafe fn fpu_restore(src: &FpuState) {
             "fxrstor64 [{0}]",
             in(reg) src.bytes.as_ptr(),
             options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// Validate an XSAVE-area image against the exact conditions under which
+/// `XRSTOR` raises #GP (see `fpu_restore`).
+#[inline]
+unsafe fn xsave_image_ok(ptr: *const u8) -> bool {
+    if (ptr as u64) & 63 != 0 {
+        return false;
+    }
+    let load = |off: usize| core::ptr::read_unaligned(ptr.add(off) as *const u64);
+    let xstate_bv = load(512);
+    let xcomp_bv = load(520);
+    let reserved = load(528);
+    if xcomp_bv != 0 || reserved != 0 {
+        return false;
+    }
+    // Compare against the CPU's live XCR0, not the cached mask: a per-CPU
+    // mismatch is exactly one of the ways XRSTOR can fault.
+    xstate_bv & !crate::fpu::read_xcr0() == 0
+}
+
+/// Reset the current CPU's FPU/SSE(/AVX) registers to the architectural
+/// power-on initial state.
+///
+/// Used for threads that have never saved an FPU context.  This deliberately
+/// avoids fabricating an XSAVE image and `XRSTOR`ing it: the architectural
+/// init instructions are the same state without any header/alignment/XCR0
+/// preconditions, so this path cannot #GP.
+pub unsafe fn fpu_reset_fresh() {
+    // x87: FCW=0x037F, FSW=0, empty tag word, FOP/IP/DP cleared.
+    core::arch::asm!("fninit", options(nostack));
+    // SSE: MXCSR = 0x1F80 (all exceptions masked, round-to-nearest).
+    let mxcsr: u32 = 0x1F80;
+    core::arch::asm!(
+        "ldmxcsr [{0}]",
+        in(reg) &mxcsr as *const u32,
+        options(nostack, readonly),
+    );
+    // Clear the vector registers.  AVX is part of the enabled mask on CPUs
+    // that support it, so the upper YMM halves must not leak either; zero
+    // only XMM/SSE-width state on the plain-SSE fallback.
+    if crate::fpu::avx_enabled() {
+        core::arch::asm!("vzeroall", options(nostack));
+    } else {
+        core::arch::asm!(
+            "xorps xmm0, xmm0",
+            "xorps xmm1, xmm1",
+            "xorps xmm2, xmm2",
+            "xorps xmm3, xmm3",
+            "xorps xmm4, xmm4",
+            "xorps xmm5, xmm5",
+            "xorps xmm6, xmm6",
+            "xorps xmm7, xmm7",
+            "xorps xmm8, xmm8",
+            "xorps xmm9, xmm9",
+            "xorps xmm10, xmm10",
+            "xorps xmm11, xmm11",
+            "xorps xmm12, xmm12",
+            "xorps xmm13, xmm13",
+            "xorps xmm14, xmm14",
+            "xorps xmm15, xmm15",
+            options(nostack),
         );
     }
 }
@@ -3577,31 +3680,13 @@ pub unsafe fn cr0_clts() {
     core::arch::asm!("clts", options(nostack, preserves_flags));
 }
 
-/// 零化保存区在 XSAVE 下**不是**硬件初始态：XRSTOR 对 legacy 区(x87+SSE)
-/// 是逐字节恢复的，全零会把 MXCSR 置 0（保留位非法）并把 XMM 清 0。fresh
-/// 线程必须恢复真正的上电初始映像：FCW=0x037F、MXCSR=0x1F80、掩码=0xFFFF。
-const fn fresh_fpu_state() -> FpuState {
-    let mut bytes = [0u8; crate::fpu::FPU_STATE_MAX];
-    // x87 control word at offset 0, MXCSR at 24, MXCSR_MASK at 28.
-    bytes[0] = 0x7F;
-    bytes[1] = 0x03;
-    // abridged tag word: all registers empty
-    bytes[4] = 0xFF;
-    bytes[5] = 0xFF;
-    bytes[24] = 0x80;
-    bytes[25] = 0x1F;
-    bytes[28] = 0xFF;
-    bytes[29] = 0xFF;
-    FpuState { bytes }
-}
-static FRESH_FPU_STATE: FpuState = fresh_fpu_state();
-
 /// #NM handler body: restore FPU state for the current thread, clear CR0.TS.
 /// Called from idt_traps::exc_nm.
 ///
 /// 进程表锁覆盖整个恢复过程:fpu_state 指针不再脱离锁使用(修复旧实现的
-/// drop 后裸指针在 SMP 下被 reap/clone 复用槽位的竞态)。xrstor/xrstor 零值
-/// 缓冲不会触发异常,持锁安全。
+/// drop 后裸指针在 SMP 下被 reap/clone 复用槽位的竞态)。FPU 指令(含
+/// xrstor/fxrstor)都在锁内执行,但 `fpu_restore` 会先校验 XSAVE 映像,
+/// 非法映像退化为架构初始态重置,不会把 #GP 变成整机 panic。
 pub fn nm_restore_fpu() {
     let pid = current_pid();
     let tid = current_tid();
@@ -3616,12 +3701,10 @@ pub fn nm_restore_fpu() {
             Some(t) if t.fpu_valid => {
                 fpu_restore(&t.fpu_state);
             }
-            Some(_) if crate::fpu::xsave_enabled() => {
-                // fresh thread:恢复真正的硬件初始态(MXCSR=0x1F80 等),
-                // 不再继承上一个线程遗留的活寄存器。
-                fpu_restore(&FRESH_FPU_STATE);
-            }
-            // fresh thread on the FXSAVE fallback path: CLTS is enough —
+            // Fresh thread (any FPU backend): start from the architectural
+            // init state instead of inheriting the previous thread's live
+            // registers.
+            Some(_) => fpu_reset_fresh(),
             _ => {}
         }
     }
@@ -3644,6 +3727,7 @@ use crate::irqsave::{restore as irq_restore, save_cli as irq_save_cli};
     /// one-shot timer（tickless）。全局单调时钟仍由 BSP 的 PIT 推进。
 /// （time::tick 只跑在 IRQ0/BSP。）
 pub fn tick_ap() {
+    crate::pmm::drain_frame_quarantine();
     LAST_TICK[crate::percpu::cpu_id() as usize]
         .store(crate::time::ticks(), core::sync::atomic::Ordering::Relaxed);
     // 系统调用看门狗（同 tick()）：由其他核报告挂住的 syscall。
@@ -3716,6 +3800,14 @@ pub fn idle_loop() -> ! {
         }
         IDLE_TICKS.fetch_add(1, Ordering::Relaxed);
         idle_mark(1);
+    // 空闲回收：只有队列为空时（stole/has_local 均假）才对换出池做一轮
+    // 水线驱动的后台换出。它自己会做速率限制与单 pass 互斥。
+    if !stole && !has_local {
+        crate::vmm::reclaim_if_low();
+        // 协作式异步文件 I/O：空闲 CPU 执行一条待处理请求，完成后经
+        // completion port 唤醒提交者。POSIX read/write 不受影响。
+        crate::aio::run_one();
+    }
     // 入睡前清掉残留的 LAPIC ISR 位（0005 §12.79）：定时器一旦被"接受了但
     // 没进 handler"地留在 ISR 里，后续 one-shot 全被挡在 IRR；本核接着
     // `hlt` 就再也收不到定时器，只能等设备中断——启动期表现为某些 10ms
@@ -4009,5 +4101,10 @@ fn activate_and_restore(pid: u32, tid: u32) -> bool {
     }
     // Restore the target thread's trap_common frame and iretq into it via the
     // single exit (KPTI 出口会按帧 CS 决定是否切回用户 CR3).
+    //
+    // 这条路径是 noreturn：IRQ/tick 里直接切到新线程时，当前 IRQ 的
+    // `irq_exit` 永远不会执行。这里显式复位本核 lockdep 状态，避免新线程
+    // 带着“IRQ 深度 > 0 / 上一个线程的持锁栈”运行。
+    crate::sync::lockdep::on_context_switch();
     unsafe { crate::kti::return_to_frame(to_rsp) }
 }

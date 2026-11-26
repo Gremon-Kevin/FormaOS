@@ -23,7 +23,13 @@ module.exports = {
       reuse: false,
       extra: [
         '-netdev', 'user,id=net0',
-        '-device', 'virtio-net-pci,netdev=net0',
+        // 默认走 iommu_platform：V17 的独立 IOVA 路径必须在回归里覆盖。
+        // FORMA_NETDRV_IDENTITY=1 可退回旧 identity 路径做对照。
+        '-device',
+        'virtio-net-pci,netdev=net0' +
+          (process.env.FORMA_NETDRV_IDENTITY === '1'
+            ? ''
+            : ',iommu_platform=on,disable-legacy=on'),
       ],
     });
     try {

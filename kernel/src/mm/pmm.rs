@@ -13,6 +13,7 @@ use crate::sync::SpinLock;
 use alloc::alloc::alloc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
+use core::sync::atomic::AtomicU32;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
@@ -52,16 +53,84 @@ struct PmmRegion {
     numa_node: u8,
 }
 
+// -----------------------------------------------------------------------
+// KASAN-lite（PMM）：帧 quarantine
+//
+// 物理帧一旦 free 就立刻回到位图，下一位主人可能是页表/内核栈/堆 extent；
+// 原属主的迟到写（UAF / DMA 未停）会直接改坏新主人，现场往往只剩
+// “随机坏帧”。这里让 free 的帧先进入退休环，过一小段时间才真正
+// `mark_free`：把“同一帧两个主人”的窗口拉开到可观测。
+//
+// 环满或分配失败时强制排空（绝不因为检疫期把系统推到 OOM）。
+// -----------------------------------------------------------------------
+const FRAME_Q_N: usize = 256;
+/// 帧检疫期（tick，100 Hz → 20 tick = 200 ms）。用 tick 而不是 now_ns：
+/// 每个 free_frame 都取一次纳秒会让全局单调时钟的 fetch_max 进入热路径。
+const FRAME_Q_TICKS: u64 = 20;
+/// 覆盖 2 GiB 物理内存（与 KSTACK_MAP 同口径）；更低的帧不参与检疫。
+const FRAME_Q_BITS: usize = 512 * 1024;
+const FRAME_Q_WORDS: usize = FRAME_Q_BITS / 64;
+
+static FRAME_Q_MAP: [core::sync::atomic::AtomicU64; FRAME_Q_WORDS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; FRAME_Q_WORDS];
+
+#[inline]
+fn frame_q_marked(frame: usize) -> bool {
+    frame < FRAME_Q_BITS
+        && FRAME_Q_MAP[frame / 64].load(core::sync::atomic::Ordering::Relaxed)
+            & (1u64 << (frame % 64))
+            != 0
+}
+
+#[inline]
+fn frame_q_mark(frame: usize) {
+    if frame < FRAME_Q_BITS {
+        FRAME_Q_MAP[frame / 64].fetch_or(
+            1u64 << (frame % 64),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+#[inline]
+fn frame_q_clear(frame: usize) {
+    if frame < FRAME_Q_BITS {
+        FRAME_Q_MAP[frame / 64].fetch_and(
+            !(1u64 << (frame % 64)),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// FIFO 退休队列（由 PMM 锁保护）。
+struct FrameQueue {
+    ent: [(usize, u64); FRAME_Q_N],
+    head: usize,
+    len: usize,
+}
+
+impl FrameQueue {
+    const fn empty() -> Self {
+        FrameQueue {
+            ent: [(0, 0); FRAME_Q_N],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
 struct PmmState {
     regions: Vec<PmmRegion>,
     pending_regions: Vec<BootMemoryRegion>,
     stats: (usize, usize), // (total_frames, free_frames)
+    fq: FrameQueue,
 }
 
 static PMM: SpinLock<PmmState> = SpinLock::new(PmmState {
     regions: Vec::new(),
     pending_regions: Vec::new(),
     stats: (0, 0),
+    fq: FrameQueue::empty(),
 });
 
 #[inline]
@@ -86,6 +155,77 @@ fn mark_free(state: &mut PmmState, frame: usize) {
     if unsafe { *bitmap_word(region, word) } & (1u32 << bit) != 0 {
         unsafe { *bitmap_word(region, word) &= !(1u32 << bit) };
         state.stats.1 += 1;
+    }
+}
+
+// -----------------------------------------------------------------------
+// 帧 quarantine（见 FrameQueue 的说明）
+// -----------------------------------------------------------------------
+
+fn fq_release_locked(state: &mut PmmState, frame: usize) {
+    frame_q_clear(frame);
+    mark_free(state, frame);
+}
+
+fn fq_pop_locked(state: &mut PmmState) -> Option<(usize, u64)> {
+    if state.fq.len == 0 {
+        return None;
+    }
+    let e = state.fq.ent[state.fq.head];
+    state.fq.ent[state.fq.head] = (0, 0);
+    state.fq.head = (state.fq.head + 1) % FRAME_Q_N;
+    state.fq.len -= 1;
+    Some(e)
+}
+
+/// 释放已过检疫期的帧（FIFO，deadline 单调）。
+fn fq_drain_expired_locked(state: &mut PmmState, now: u64) {
+    while state.fq.len != 0 {
+        let (frame, deadline) = state.fq.ent[state.fq.head];
+        if deadline > now {
+            break;
+        }
+        let _ = fq_pop_locked(state);
+        fq_release_locked(state, frame);
+    }
+}
+
+/// 分配失败/环满时强制排空：检疫期不能变成 OOM 的帮凶。
+fn fq_force_drain_locked(state: &mut PmmState) {
+    while let Some((frame, _)) = fq_pop_locked(state) {
+        fq_release_locked(state, frame);
+    }
+}
+
+fn fq_push_locked(state: &mut PmmState, frame: usize, now: u64) {
+    fq_drain_expired_locked(state, now);
+    if state.fq.len >= FRAME_Q_N {
+        if let Some((old, _)) = fq_pop_locked(state) {
+            fq_release_locked(state, old);
+        }
+    }
+    let tail = (state.fq.head + state.fq.len) % FRAME_Q_N;
+    state.fq.ent[tail] = (frame, now.saturating_add(FRAME_Q_TICKS));
+    state.fq.len += 1;
+    frame_q_mark(frame);
+}
+
+/// 分配点探针：位图说“空闲”但 quarantine 标记还在 = 有人越过检疫期
+/// 把帧提前放回了位图。
+fn probe_q_handout(frame: usize) {
+    if !frame_q_marked(frame) {
+        return;
+    }
+    static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        crate::diag::emit(
+            crate::diag::Domain::Mm,
+            0x0030,
+            (frame * PAGE_SIZE) as u64,
+            0,
+            0,
+        );
+        crate::idt::serial_raw_hex_line("[PMM] handout of quarantined frame=", (frame * PAGE_SIZE) as u64);
     }
 }
 
@@ -210,6 +350,11 @@ fn is_used(state: &PmmState, frame: usize) -> bool {
     unsafe { *bitmap_word(region, offset / 32) & (1u32 << (offset % 32)) != 0 }
 }
 
+#[inline]
+fn refcount_cell(region: &PmmRegion, frame: usize) -> &'static AtomicU32 {
+    unsafe { &*((region.refcounts_addr as *const AtomicU32).add(frame - region.first_frame)) }
+}
+
 /// 持锁状态下直接读帧引用计数(不许再锁 PMM)。
 fn frame_refs(state: &PmmState, frame: usize) -> u32 {
     let index = match region_index(state, frame) {
@@ -217,7 +362,7 @@ fn frame_refs(state: &PmmState, frame: usize) -> u32 {
         None => return 0,
     };
     let region = state.regions[index];
-    unsafe { *((region.refcounts_addr as *const u32).add(frame - region.first_frame)) }
+    refcount_cell(&region, frame).load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// 探测器:发放仍带引用的帧 = 活帧二卖。位图对自由帧是唯一事实源,
@@ -292,6 +437,9 @@ fn probe_handout(phys: PhysAddr, refs: u32, caller: &core::panic::Location<'_>) 
 fn alloc_one(limit: PhysAddr) -> Option<PhysAddr> {
     let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
+    if state.fq.len != 0 {
+        fq_drain_expired_locked(&mut state, crate::time::ticks());
+    }
     // Next-fit: try each region starting from its saved cursor, wrapping once.
     for region_index in 0..state.regions.len() {
         let start_word = state.regions[region_index].next_word;
@@ -321,6 +469,7 @@ fn alloc_one(limit: PhysAddr) -> Option<PhysAddr> {
                     }
                     if !is_used(&state, frame) {
                         mark_used(&mut state, frame);
+                        probe_q_handout(frame);
                         let refs = frame_refs(&state, frame);
                         if refs != 0 {
                             probe_handout((frame * PAGE_SIZE) as PhysAddr, refs, caller);
@@ -335,6 +484,9 @@ fn alloc_one(limit: PhysAddr) -> Option<PhysAddr> {
             }
         }
     }
+    // 分配失败：把 quarantine 里的帧全部收回，给上层重试（heap 扩展会
+    // 立刻重试一次）留出内存；检疫期绝不能变成 OOM 的帮凶。
+    fq_force_drain_locked(&mut state);
     note_alloc_failure_locked(&state, 1);
     None
 }
@@ -348,6 +500,9 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
     }
     let caller = core::panic::Location::caller();
     let mut state = PMM.lock();
+    if state.fq.len != 0 {
+        fq_drain_expired_locked(&mut state, crate::time::ticks());
+    }
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
         if node.is_some() && node != Some(region.numa_node) { continue; }
@@ -366,6 +521,9 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
                 if count == n {
                     for f in start..start + n {
                         mark_used(&mut state, f);
+                    }
+                    for f in start..start + n {
+                        probe_q_handout(f);
                     }
                     // 取证（0005 §12.53）：所有 ≥8 帧的连续分配（内核栈/堆
                     // extent/大缓冲）都留一行，配合 region 打印即可判定
@@ -388,6 +546,7 @@ fn alloc_contig(n: usize, node: Option<u8>, limit: PhysAddr) -> Option<PhysAddr>
             }
         }
     }
+    fq_force_drain_locked(&mut state);
     note_alloc_failure_locked(&state, n);
     None
 }
@@ -400,6 +559,9 @@ fn alloc_huge_units(n: usize, node: u8) -> Option<PhysAddr> {
     let frames = n.checked_mul(HUGE_PAGE_FRAMES)?;
     if frames == 0 { return None; }
     let mut state = PMM.lock();
+    if state.fq.len != 0 {
+        fq_drain_expired_locked(&mut state, crate::time::ticks());
+    }
     for region_index in 0..state.regions.len() {
         let region = state.regions[region_index];
         if region.numa_node != node { continue; }
@@ -418,6 +580,7 @@ fn alloc_huge_units(n: usize, node: u8) -> Option<PhysAddr> {
             start = start.checked_add(HUGE_PAGE_FRAMES)?;
         }
     }
+    fq_force_drain_locked(&mut state);
     note_alloc_failure_locked(&state, frames);
     None
 }
@@ -453,7 +616,7 @@ pub fn free_frame(phys: PhysAddr) {
         return;
     };
     let region = state.regions[index];
-    let refs = unsafe { *((region.refcounts_addr as *const u32).add(frame - region.first_frame)) };
+    let refs = refcount_cell(&region, frame).load(core::sync::atomic::Ordering::Relaxed);
     if refs != 0 {
         // 探测器:带引用释放 = 调用方未先 dec(或引用记账洞)。静默吞掉
         // 会让账面与实际脱节。
@@ -471,7 +634,34 @@ pub fn free_frame(phys: PhysAddr) {
         }
         return;
     }
-    mark_free(&mut state, frame);
+    // 已经在 quarantine 里的帧再次 free：属主在重复释放。若再入环，同一帧
+    // 会被回收两次，第二次 mark_free 时它可能已经有新主人 —— 直接报并拒绝。
+    if frame_q_marked(frame) {
+        static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::diag::emit(
+                crate::diag::Domain::Mm,
+                0x0031,
+                phys,
+                0,
+                0,
+            );
+            crate::idt::serial_text("[PMM] double free of quarantined frame\r\n");
+            crate::idt::serial_raw_hex_line("[PMM] frame phys=", phys);
+            let mut buf = [0u8; 160];
+            let n = fmt_caller(&mut buf, "[PMM] qfree", caller);
+            let msg = core::str::from_utf8(&buf[..n]).unwrap_or("[PMM] qfree caller=?");
+            crate::idt::serial_text(msg);
+            crate::idt::serial_text("\r\n");
+        }
+        return;
+    }
+    if frame < FRAME_Q_BITS {
+        fq_push_locked(&mut state, frame, crate::time::ticks());
+    } else {
+        // 超出检疫表覆盖范围（>2 GiB）：退回原行为，但绝不重复记账。
+        mark_free(&mut state, frame);
+    }
 }
 
 /// Free `n` contiguous frames starting at physical address `phys`.
@@ -596,6 +786,18 @@ pub fn drain_table_graveyard() {
     // free_table_frame 需要 PMM 锁，绝不能在本锁内做。
     for p in expired.iter().take(ne) {
         free_table_frame(*p);
+    }
+}
+
+/// 排空到期的帧 quarantine（时间驱动路径调用，见 sched::tick / tick_ap）。
+pub fn drain_frame_quarantine() {
+    // tick/IRQ 路径调用：拿不到 PMM 锁就跳过，绝不在中断里等进程上下文
+    // 释放 PMM（V8 分发期间 IF=1，等锁就是潜在同核死锁）。
+    let Some(mut state) = PMM.try_lock() else {
+        return;
+    };
+    if state.fq.len != 0 {
+        fq_drain_expired_locked(&mut state, crate::time::ticks());
     }
 }
 
@@ -833,57 +1035,102 @@ pub fn free_kb() -> usize {
 /// Increment the reference count of a physical frame.
 /// Called when a page is shared (COW clone).
 pub fn inc_refcount(phys: PhysAddr) {
-    let mut state = PMM.lock();
     let frame = phys as usize / PAGE_SIZE;
-    let index = match region_index(&state, frame) {
-        Some(index) => index,
-        None => return,
+    let region = {
+        let state = PMM.lock();
+        match region_index(&state, frame) {
+            Some(index) => state.regions[index],
+            None => return,
+        }
     };
-    let region = state.regions[index];
-    let r = unsafe { &mut *((region.refcounts_addr as *mut u32).add(frame - region.first_frame)) };
-    if *r < u32::MAX {
-        *r += 1;
+    let _ = refcount_cell(&region, frame).fetch_update(
+        core::sync::atomic::Ordering::Relaxed,
+        core::sync::atomic::Ordering::Relaxed,
+        |r| if r < u32::MAX { Some(r + 1) } else { None },
+    );
+}
+
+/// 同 `inc_refcount`，但只在帧确实有引用（用户页）时加一，返回是否成功。
+///
+/// 用户拷贝用它把物理页钉住：MMIO/表页等 refcount=0 的帧不参与，
+/// 调用方在 false 时只能做无钉住的尽力拷贝（不能事后 dec，否则会误释放）。
+pub fn try_inc_refcount(phys: PhysAddr) -> bool {
+    let frame = phys as usize / PAGE_SIZE;
+    let region = {
+        let state = PMM.lock();
+        match region_index(&state, frame) {
+            Some(index) => state.regions[index],
+            None => return false,
+        }
+    };
+    let cell = refcount_cell(&region, frame);
+    let mut r = cell.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        if r == 0 || r == u32::MAX {
+            return false;
+        }
+        match cell.compare_exchange_weak(
+            r,
+            r + 1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(cur) => r = cur,
+        }
     }
 }
 
 /// Decrement the reference count of a physical frame.
 /// Returns the new refcount.  If 0, the frame should be freed.
 pub fn dec_refcount(phys: PhysAddr) -> u32 {
-    let mut state = PMM.lock();
     let frame = phys as usize / PAGE_SIZE;
-    let index = match region_index(&state, frame) {
-        Some(index) => index,
-        None => return 0,
+    let region = {
+        let state = PMM.lock();
+        match region_index(&state, frame) {
+            Some(index) => state.regions[index],
+            None => return 0,
+        }
     };
-    let region = state.regions[index];
-    let r = unsafe { &mut *((region.refcounts_addr as *mut u32).add(frame - region.first_frame)) };
-    if *r > 0 {
-        *r -= 1;
-    } else {
-        // 探测器:对 0 计数 dec = 某处多 dec(引用记账有洞的指纹)。
-        // 静默吞掉会让洞以"帧提前释放→复用为页表"的形式在别处爆发。
-        static ZERO_DEC: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let n = ZERO_DEC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 8 {
-            crate::flight::trace(40, phys);
-            crate::idt::serial_line("[PMM] dec on zero-ref frame");
-            crate::idt::serial_hex_line("[PMM] frame phys=", phys);
+    let cell = refcount_cell(&region, frame);
+    let mut r = cell.load(core::sync::atomic::Ordering::Relaxed);
+    loop {
+        if r == 0 {
+            // 探测器:对 0 计数 dec = 某处多 dec(引用记账有洞的指纹)。
+            // 静默吞掉会让洞以"帧提前释放→复用为页表"的形式在别处爆发。
+            static ZERO_DEC: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let n = ZERO_DEC.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                crate::flight::trace(40, phys);
+                crate::idt::serial_line("[PMM] dec on zero-ref frame");
+                crate::idt::serial_hex_line("[PMM] frame phys=", phys);
+            }
+            return 0;
+        }
+        match cell.compare_exchange_weak(
+            r,
+            r - 1,
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return r - 1,
+            Err(cur) => r = cur,
         }
     }
-    *r
 }
 
 /// Get reference count of a frame.
 pub fn get_refcount(phys: PhysAddr) -> u32 {
-    let state = PMM.lock();
     let frame = phys as usize / PAGE_SIZE;
-    let index = match region_index(&state, frame) {
-        Some(index) => index,
-        None => return 0,
+    let region = {
+        let state = PMM.lock();
+        match region_index(&state, frame) {
+            Some(index) => state.regions[index],
+            None => return 0,
+        }
     };
-    let region = state.regions[index];
-    unsafe { *((region.refcounts_addr as *const u32).add(frame - region.first_frame)) }
+    refcount_cell(&region, frame).load(core::sync::atomic::Ordering::Relaxed)
 }
 
 fn align_up(value: u64) -> u64 {
@@ -982,6 +1229,11 @@ fn reserve_bootstrap_ranges(state: &mut PmmState, info: &BootInfo) {
 }
 
 pub fn init(info: &BootInfo) {
+    // 注意：本函数只在单线程启动窗口调用。它会**在持 PMM 锁时**从堆分配
+    // 区域元数据/Pending Vec（PMM→heap），而运行时堆扩展是 heap→PMM。
+    // 两者都是真实依赖，但此窗口无并发、PMM 扩展尚未开启，不会互等；
+    // `lockdep::arm_order_graph` 因此在 premap 之后才启用，排除该窗口。
+    // 若未来要在运行期复用这里的路径，必须先把分配移到锁外。
     let regions = unsafe { info.memory_regions() };
     // This is the first PMM access, before IRQ delivery and SMP. Explicitly
     // establish both static locks for a relocated PIE image, then use the
@@ -997,6 +1249,7 @@ pub fn init(info: &BootInfo) {
                     regions: Vec::new(),
                     pending_regions: Vec::new(),
                     stats: (0, 0),
+                    fq: FrameQueue::empty(),
                 },
             );
         });
@@ -1120,6 +1373,8 @@ pub fn reserve_kernel_image() {
 }
 
 pub fn enable_high_memory() {
+    // 启动窗口专用：`install_region` 在持 PMM 锁时 push 到 `regions` Vec，
+    // 可能从堆分配（PMM→heap）。见 `init` 上的锁序说明。
     let pending = {
             let mut state = PMM.lock();
         core::mem::take(&mut state.pending_regions)
@@ -1150,6 +1405,9 @@ pub fn enable_high_memory() {
 /// 枚举全部管理帧范围 (起始物理地址, 帧数)——供 VMM 启动预映射使用。
 /// **先快照后遍历**:回调内允许 pmm 分配(预映射建页表页要用),持锁
 /// 执行回调会自死锁。
+///
+/// 启动窗口专用：快照 `.collect()` 在持 PMM 锁时可能从堆分配
+/// （PMM→heap）。运行期不得调用；见 `init` 上的锁序说明。
 pub fn for_each_frame_range(mut f: impl FnMut(PhysAddr, usize)) {
     let ranges: Vec<(PhysAddr, usize)> = {
         let state = PMM.lock();
@@ -1243,7 +1501,10 @@ pub fn get_refcount_relaxed(phys: u64) -> u32 {
     match lf_lookup(phys) {
         Some(r) => {
             let frame = ((phys - r.first_phys) / PAGE_SIZE as u64) as usize;
-            unsafe { *(r.refcounts_addr as *const u32).add(frame) }
+            unsafe {
+                (*(r.refcounts_addr as *const AtomicU32).add(frame))
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            }
         }
         None => 0,
     }

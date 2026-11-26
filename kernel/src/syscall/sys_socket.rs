@@ -5,7 +5,7 @@
 use super::{
     check_user_ptr, copy_from_user, copy_to_user, current_proc_slot,
     EAFNOSUPPORT, EAGAIN, EBADF, EINVAL, EISCONN, EMSGSIZE, ENOMEM, ENOTCONN, EOPNOTSUPP,
-    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH, EPERM,
+    EFAULT, EADDRINUSE, EDESTADDRREQ, ETIMEDOUT, ESRCH, EPERM, EMFILE,
 };
 use super::sys_ipc::{cap_entry, set_cap_entry};
 use crate::syscall::block_and_restart_syscall;
@@ -214,6 +214,10 @@ pub(super) fn sys_sendto(fd: u64, buf: u64, len: u64, _flags: u64, addr: u64, ad
         return EFAULT;
     }
     match socket::socket_kind(idx) {
+        Some((socket::AF_UNIX, _)) => match socket::unix_send(idx, &payload) {
+            Ok(()) => len as i32,
+            Err(e) => e,
+        },
         Some((_, socket::SOCK_DGRAM)) => {
             let dst = if addr != 0 && addrlen >= 8 {
                 if check_user_ptr(addr, addrlen).is_err() {
@@ -502,5 +506,158 @@ pub(super) fn sys_accept(fd: u64, addr: u64, _len: u64, _flags: u64) -> i32 {
         // 无连接:睡 50ms 后重放本 syscall(timerfd 同款)
         crate::syscall::sys_time::sleep_until_deadline(crate::time::now_ns() + 50_000_000, 0);
         return block_and_restart_syscall();
+    }
+}
+
+// -----------------------------------------------------------------------
+// sendmsg / recvmsg / socketpair / if_nametoindex
+//
+// msghdr 与 iovec 按 Linux x86_64 64 位布局（libsystem 直接传用户结构）。
+// 本实现不支持 ancillary data：msg_control 非空但被忽略（不产生 ENOSYS），
+// 向量按段循环到现有 sendto/recvfrom 单段路径上。
+// -----------------------------------------------------------------------
+
+#[repr(C)]
+struct Msghdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+struct Iovec {
+    base: u64,
+    len: u64,
+}
+
+pub(super) fn sys_sendmsg(fd: u64, msg: u64, flags: u64) -> i32 {
+    let mut raw = [0u8; core::mem::size_of::<Msghdr>()];
+    if copy_from_user(msg, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let m = unsafe { &*(raw.as_ptr() as *const Msghdr) };
+    let iovlen = m.msg_iovlen.min(1024) as usize;
+    let mut total = 0i32;
+    for i in 0..iovlen {
+        let mut ib = [0u8; core::mem::size_of::<Iovec>()];
+        if copy_from_user(m.msg_iov + (i as u64) * 16, &mut ib).is_err() {
+            return if total > 0 { total } else { EFAULT };
+        }
+        let iv = unsafe { &*(ib.as_ptr() as *const Iovec) };
+        let r = sys_sendto(fd, iv.base, iv.len, flags, m.msg_name, m.msg_namelen as u64);
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+    }
+    total
+}
+
+pub(super) fn sys_recvmsg(fd: u64, msg: u64, flags: u64) -> i32 {
+    let mut raw = [0u8; core::mem::size_of::<Msghdr>()];
+    if copy_from_user(msg, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let m = unsafe { &*(raw.as_ptr() as *const Msghdr) };
+    let iovlen = m.msg_iovlen.min(1024) as usize;
+    let mut total = 0i32;
+    let mut namelen = m.msg_namelen;
+    let addrlen_ptr = if m.msg_name != 0 {
+        &mut namelen as *mut u32 as u64
+    } else {
+        0
+    };
+    for i in 0..iovlen {
+        let mut ib = [0u8; core::mem::size_of::<Iovec>()];
+        if copy_from_user(m.msg_iov + (i as u64) * 16, &mut ib).is_err() {
+            return if total > 0 { total } else { EFAULT };
+        }
+        let iv = unsafe { &*(ib.as_ptr() as *const Iovec) };
+        let r = sys_recvfrom(fd, iv.base, iv.len, flags, m.msg_name, addrlen_ptr);
+        if r < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+        // 短读（recvfrom 一次交付一块）就停止：继续循环会阻塞在下一段。
+        if (r as u64) < iv.len {
+            break;
+        }
+    }
+    // msg_flags 清零；msg_namelen 回写（内核 recvfrom 已写进局部变量）。
+    let _ = copy_to_user(msg + 40, &namelen.to_le_bytes());
+    let _ = copy_to_user(msg + 48, &0i32.to_le_bytes());
+    total
+}
+
+/// socketpair(AF_UNIX, SOCK_STREAM, 0, sv)：真正的双端本地流。
+/// 其它地址族/类型明确返回 EAFNOSUPPORT（不返回假 fd，也不落到 ENOSYS）。
+pub(super) fn sys_socketpair(domain: u64, type_: u64, _protocol: u64, sv: u64) -> i32 {
+    if domain != socket::AF_UNIX as u64 {
+        return EAFNOSUPPORT;
+    }
+    if type_ & 0xF != socket::SOCK_STREAM as u64 {
+        return EOPNOTSUPP;
+    }
+    if check_user_ptr(sv, 8).is_err() {
+        return EFAULT;
+    }
+    let Some(slot) = current_proc_slot() else { return ESRCH };
+    let Some((a, b)) = socket::socketpair_unix() else { return ENOMEM };
+    let fa = match super::alloc_fd(slot) {
+        Some(fd) => fd,
+        None => {
+            socket::socket_close(a);
+            socket::socket_close(b);
+            return EMFILE;
+        }
+    };
+    set_cap_entry(slot, fa, CapEntry {
+        object: CapObject::Socket(a),
+        rights: CAP_READ | CAP_WRITE | CAP_DUP,
+    });
+    let fb = match super::alloc_fd(slot) {
+        Some(fd) => fd,
+        None => {
+            set_cap_entry(slot, fa, CapEntry::free());
+            socket::socket_close(a);
+            socket::socket_close(b);
+            return EMFILE;
+        }
+    };
+    set_cap_entry(slot, fb, CapEntry {
+        object: CapObject::Socket(b),
+        rights: CAP_READ | CAP_WRITE | CAP_DUP,
+    });
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&(fa as i32).to_le_bytes());
+    out[4..8].copy_from_slice(&(fb as i32).to_le_bytes());
+    if copy_to_user(sv, &out).is_err() {
+        set_cap_entry(slot, fa, CapEntry::free());
+        set_cap_entry(slot, fb, CapEntry::free());
+        socket::socket_close(a);
+        socket::socket_close(b);
+        return EFAULT;
+    }
+    0
+}
+
+/// if_nametoindex：内核只拥有 loopback 的确定身份；其它网卡由 netstack
+/// 管理，名称空间尚未向下注册，因此返回 ENODEV（明确的"不存在"，不是 ENOSYS）。
+pub(super) fn sys_if_nametoindex(name_ptr: u64) -> i32 {
+    let mut buf = [0u8; 16];
+    if copy_from_user(name_ptr, &mut buf).is_err() {
+        return EFAULT;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if &buf[..n] == b"lo" {
+        1
+    } else {
+        crate::syscall::ENODEV
     }
 }

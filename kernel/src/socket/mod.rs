@@ -79,6 +79,10 @@ pub struct Socket {
     pub pending: Vec<u32>,
     /// connect 超时预算(syscall 重放间持久;100 × 50ms = 5s)
     pub connect_tries: u32,
+    /// socketpair(AF_UNIX) 对端槽位；None = 无本地对端。
+    /// 本地连接不经过 netstack：send 直接入对端 rx 端口，recv 复用
+    /// SOCK_STREAM 的 rx 端口出队路径。
+    pub unix_peer: Option<u32>,
 }
 
 static SOCKETS: SpinLock<Vec<Option<Socket>>> = SpinLock::new(Vec::new());
@@ -106,9 +110,14 @@ pub fn socket_create(domain: u16, sock_type: u16) -> Option<usize> {
     if domain != AF_INET && domain != AF_INET6 {
         return None;
     }
-    if sock_type != SOCK_DGRAM && sock_type != SOCK_STREAM {
+    if sock_type != SOCK_STREAM && sock_type != SOCK_DGRAM {
         return None;
     }
+    socket_new(domain, sock_type)
+}
+
+/// 不做地址族白名单的对象分配（socketpair(AF_UNIX) 也走这里）。
+fn socket_new(domain: u16, sock_type: u16) -> Option<usize> {
     let slot = alloc_slot()?;
     let rx_port = ipc_port::port_create()?;
     *SOCKETS.lock().get_mut(slot)? = Some(Socket {
@@ -126,8 +135,90 @@ pub fn socket_create(domain: u16, sock_type: u16) -> Option<usize> {
         listening: false,
         pending: Vec::new(),
         connect_tries: 0,
+        unix_peer: None,
     });
     Some(slot)
+}
+
+/// socketpair(AF_UNIX, SOCK_STREAM)：建两个已连接端点。
+/// 本地对端不占端口号，也不进 UDP/TCP 绑定表；send 直接投递到对端 rx 端口。
+pub fn socketpair_unix() -> Option<(u32, u32)> {
+    let a = socket_new(AF_UNIX, SOCK_STREAM)? as u32;
+    let b = match socket_new(AF_UNIX, SOCK_STREAM) {
+        Some(slot) => slot as u32,
+        None => {
+            socket_close(a);
+            return None;
+        }
+    };
+    let linked = {
+        let mut g = SOCKETS.lock();
+        let a_ok = g
+            .get_mut(a as usize)
+            .and_then(|s| s.as_mut())
+            .map(|s| {
+                s.unix_peer = Some(b);
+                s.established = true;
+            })
+            .is_some();
+        let b_ok = g
+            .get_mut(b as usize)
+            .and_then(|s| s.as_mut())
+            .map(|s| {
+                s.unix_peer = Some(a);
+                s.established = true;
+            })
+            .is_some();
+        a_ok && b_ok
+    };
+    if !linked {
+        socket_close(a);
+        socket_close(b);
+        return None;
+    }
+    Some((a, b))
+}
+
+pub fn socket_domain(slot: u32) -> u16 {
+    SOCKETS
+        .lock()
+        .get(slot as usize)
+        .and_then(|s| s.as_ref())
+        .map(|s| s.domain)
+        .unwrap_or(0)
+}
+
+pub fn unix_peer(slot: u32) -> Option<u32> {
+    SOCKETS
+        .lock()
+        .get(slot as usize)
+        .and_then(|s| s.as_ref())
+        .and_then(|s| s.unix_peer)
+}
+
+/// 本地 socketpair 发送：把一块字节作为 STREAM 记录投进对端 rx 端口。
+pub fn unix_send(slot: u32, payload: &[u8]) -> Result<(), i32> {
+    let peer = match unix_peer(slot) {
+        Some(p) => p,
+        None => {
+            return Err(crate::syscall::ENOTCONN);
+        }
+    };
+    let rx = socket_rx_port(peer).ok_or(crate::syscall::EPIPE)?;
+    if ipc_port::port_enqueue(
+        rx,
+        ipc_port::PortMessage {
+            msg_type: ipc_port::msg_type::DATA,
+            data: payload.to_vec(),
+            caps: Vec::new(),
+            band: 0,
+        },
+    )
+    .is_err()
+    {
+        return Err(crate::syscall::EAGAIN);
+    }
+    Ok(())
 }
 
 pub fn socket_addref(slot: u32) {
@@ -139,20 +230,43 @@ pub fn socket_addref(slot: u32) {
 pub fn socket_close(slot: u32) {
     // 先解除 UDP 绑定(独立锁,避免与 SOCKETS 嵌套)
     UDP_BINDS.lock().retain(|(a, s)| *s != slot);
-    let (dead, is_tcp_live) = {
+    let (dead, is_tcp_live, unix_peer) = {
         let mut g = SOCKETS.lock();
         let Some(Some(s)) = g.get_mut(slot as usize) else { return };
         s.refs -= 1;
-        let live = s.sock_type == SOCK_STREAM && (s.established || s.listening);
+        // AF_UNIX 本地对端没有 netstack 连接，不能发 TCP close 请求。
+        let live = s.sock_type == SOCK_STREAM
+            && s.domain != AF_UNIX
+            && (s.established || s.listening);
         if s.refs == 0 {
             s.used = false;
-            (true, live)
+            (true, live, s.unix_peer)
         } else {
-            (false, false)
+            (false, false, None)
         }
     };
     if dead && is_tcp_live {
         tcp_close_req(slot);
+    }
+    if dead {
+        if let Some(peer) = unix_peer {
+            // 对端读端看到 EOF；入队空记录同时唤醒阻塞中的 recv（否则
+            // socketpair 一端关闭后另一端会永久睡眠）。
+            if let Some(Some(p)) = SOCKETS.lock().get_mut(peer as usize) {
+                p.shutdown_flags |= 1;
+            }
+            if let Some(rx) = socket_rx_port(peer) {
+                let _ = ipc_port::port_enqueue(
+                    rx,
+                    ipc_port::PortMessage {
+                        msg_type: ipc_port::msg_type::DATA,
+                        data: Vec::new(),
+                        caps: Vec::new(),
+                        band: 0,
+                    },
+                );
+            }
+        }
     }
     if dead {
         let port = { SOCKETS.lock().get(slot as usize).and_then(|s| s.as_ref()).map(|s| s.rx_port) };

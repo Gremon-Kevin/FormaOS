@@ -84,6 +84,24 @@ pub fn read(fdno: usize, buf: &mut [u8]) -> Result<usize, Errno> {
     Ok(n)
 }
 
+/// POSIX RLIMIT_FSIZE：`start` 处写 `len` 字节是否仍在软上限内。
+/// 正好写到上限是允许的；跨越上限才失败。
+fn fsize_allows(start: u64, len: u64, limit: u64) -> bool {
+    if limit == abi::resource::RLIM_INFINITY {
+        return true;
+    }
+    if len == 0 {
+        return start <= limit;
+    }
+    start <= limit && len <= limit - start
+}
+
+/// 超限时投递 SIGXFSZ（POSIX），调用方返回 EFBIG。
+fn fsize_denied() -> Errno {
+    crate::process::raise_current_signal(crate::process::SIGXFSZ);
+    Errno::EFBIG
+}
+
 pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     let snap = fd::snapshot_fd(fdno)?;
     let access = snap.flags & 0x03;
@@ -128,6 +146,27 @@ pub fn write(fdno: usize, buf: &[u8]) -> Result<usize, Errno> {
     } else {
         fd::reserve(fdno, buf.len() as u64)?
     };
+    // RLIMIT_FSIZE：只约束"扩展"普通文件。追加写的起点是后端 EOF，
+    // 其余写以本 fd 的原子预留偏移为准（写已有区间内不增加大小）。
+    if !service {
+        let limit = crate::process::current_rlimit(abi::resource::RLIMIT_FSIZE);
+        if limit != abi::resource::RLIM_INFINITY {
+            let start = if append {
+                snap.backend
+                    .stat(name)
+                    .map(|st| st.size.max(off))
+                    .unwrap_or(off)
+            } else {
+                off
+            };
+            if !fsize_allows(start, buf.len() as u64, limit) {
+                if !append {
+                    let _ = fd::unreserve(fdno, buf.len() as u64);
+                }
+                return Err(fsize_denied());
+            }
+        }
+    }
     // 写后缓冲：RedoxFS 普通文件的连续写先聚合，攒满 64 KiB 才下一次事务
     // （见 vfs_wbuf）。排除项：
     //   O_APPEND —— 追加要读文件大小，缓冲会让 size 滞后；
@@ -242,6 +281,47 @@ pub fn lseek(fdno: usize, offset: i64, whence: u8) -> Result<u64, Errno> {
     Ok(new_pos as u64)
 }
 
+/// 显式偏移读（异步 I/O worker 用；不改 fd offset，不走 service RPC）。
+pub fn pread(fdno: usize, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+    let snap = fd::snapshot_fd(fdno)?;
+    let access = snap.flags & 0x03;
+    if access != O_RDONLY && access != O_RDWR {
+        return Err(Errno::EACCES);
+    }
+    if snap.backend.is_service() {
+        return Err(Errno::EINVAL);
+    }
+    let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+        .map_err(|_| Errno::EINVAL)?;
+    if snap.node_id != 0 {
+        if let Ok(n) = snap.backend.read_at_node_id(snap.node_id, offset, buf) {
+            return Ok(n);
+        }
+    }
+    snap.backend.read_at(name, offset, buf)
+}
+
+/// 显式偏移写（异步 I/O worker 用；不改 fd offset）。
+pub fn pwrite(fdno: usize, offset: u64, data: &[u8]) -> Result<usize, Errno> {
+    let snap = fd::snapshot_fd(fdno)?;
+    let access = snap.flags & 0x03;
+    if access != O_WRONLY && access != O_RDWR {
+        return Err(Errno::EACCES);
+    }
+    if snap.backend.is_service() {
+        return Err(Errno::EINVAL);
+    }
+    let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+        .map_err(|_| Errno::EINVAL)?;
+    if snap.node_id != 0 {
+        if let Ok(n) = snap.backend.write_at_node_id(snap.node_id, offset, data) {
+            return Ok(n);
+        }
+    }
+    snap.backend.write_at(name, offset, data)?;
+    Ok(data.len())
+}
+
 pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
     let snap = fd::snapshot_fd(fdno)?;
     let access = snap.flags & 0x03;
@@ -253,6 +333,13 @@ pub fn truncate_fd(fdno: usize, len: u64) -> Result<(), Errno> {
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
     super::ensure_mutable_path(name)?;
+    // RLIMIT_FSIZE 同样约束 ftruncate 扩展到上限之外（缩小不受限）。
+    if !snap.backend.is_service() {
+        let limit = crate::process::current_rlimit(abi::resource::RLIMIT_FSIZE);
+        if !fsize_allows(0, len, limit) {
+            return Err(fsize_denied());
+        }
+    }
     // Service backends: skip the is_dir rpc (devmgr/sysmgr OP_READ
     // returns EISDIR for the root dir itself), keeping one rpc point.
     if !snap.backend.is_service() && snap.backend.is_dir(name) {
@@ -300,5 +387,25 @@ pub fn fstat(fdno: usize) -> Result<Stat, Errno> {
     let snap = fd::snapshot_fd(fdno)?;
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
-    snap.backend.stat(name)
+    // POSIX：unlink 后 fstat 仍必须有效。RedoxFS 的 node id 在 unlink 后
+    // 仍指向延迟回收的节点，优先按 node id 取元数据；不支持的后端回退路径。
+    match snap.backend.stat_node_id(name, snap.node_id) {
+        Ok(st) => Ok(st),
+        Err(_) => snap.backend.stat(name),
+    }
+}
+
+/// lstat：不跟随最后一段符号链接。
+pub fn lstat(path: &str) -> Result<Stat, Errno> {
+    let mut abs_buf = [0u8; super::MAX_PATH];
+    let len = super::lexical_resolve_into(path, &mut abs_buf)?;
+    let abs = core::str::from_utf8(&abs_buf[..len]).map_err(|_| Errno::EINVAL)?;
+    let backend = crate::fs_driver::FsBackend::for_path(abs);
+    if !backend.is_service() {
+        if let Err(e) = super::check_parent_search(path) {
+            return Err(e);
+        }
+    }
+    super::wbuf::flush_path(abs)?;
+    backend.lstat(abs)
 }

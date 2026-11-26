@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libconfig = { path = "../../libs/libconfig" }
-libtui = { path = "../../libs/libtui" }
+textkit = { path = "../../libs/textkit" }
 
 [profile.release]
 opt-level = 3

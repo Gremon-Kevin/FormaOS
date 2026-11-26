@@ -39,6 +39,8 @@ pub const MOUNTS: &[MountEntry] = &[
     MountEntry { point: "/dev", backend: FsBackend::Dev },
     // 系统视图：sysmgr（svc:sys）。
     MountEntry { point: "/sys", backend: FsBackend::Sys },
+    // 只读快照视图：/State/snapshots/<id>/...
+    MountEntry { point: "/State/snapshots", backend: FsBackend::Snap },
 ];
 
 /// 最长前缀匹配。永远返回 Some（根挂载兜底）。
@@ -238,7 +240,7 @@ pub struct Backend {
     pub service: Option<fn() -> &'static dyn ServiceBackend>,
 }
 
-const BACKEND_SLOTS: usize = 4;
+const BACKEND_SLOTS: usize = 5;
 
 static BACKENDS: SpinLock<[Option<Backend>; BACKEND_SLOTS]> =
     SpinLock::new([None; BACKEND_SLOTS]);
@@ -249,6 +251,7 @@ fn slot(backend: FsBackend) -> usize {
         FsBackend::Proc => 1,
         FsBackend::Dev => 2,
         FsBackend::Sys => 3,
+        FsBackend::Snap => 4,
     }
 }
 

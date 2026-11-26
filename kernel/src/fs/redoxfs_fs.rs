@@ -464,6 +464,17 @@ pub fn read_at_by_node_id(
     offset: u64,
     buf: &mut [u8],
 ) -> Option<Result<usize, FsError>> {
+    if let Some((disk, node)) = decode_volume_node_id(node_id) {
+        if buf.is_empty() {
+            return Some(Ok(0));
+        }
+        return Some(with_volume_fs(disk, |fs, _root| {
+            fs.tx(|tx| {
+                tx.read_node(TreePtr::<Node>::new(node as u32), offset, buf, 0, 0)
+            })
+            .map_err(fs_error)
+        }));
+    }
     if node_id == 0 {
         return None;
     }
@@ -490,6 +501,14 @@ pub fn write_at_by_node_id(
     offset: u64,
     data: &[u8],
 ) -> Option<Result<usize, FsError>> {
+    if let Some((disk, node)) = decode_volume_node_id(node_id) {
+        return Some(with_volume_fs(disk, |fs, _root| {
+            fs.tx(|tx| {
+                tx.write_node(TreePtr::<Node>::new(node as u32), offset, data, 0, 0)
+            })
+            .map_err(fs_error)
+        }));
+    }
     if node_id == 0 {
         return None;
     }
@@ -508,15 +527,67 @@ pub fn write_at_by_node_id(
     Some(r)
 }
 
+/// 数据卷节点号必须带卷身份：卷内 FS 的 TreePtr id 与根 FS 是**两个独立
+/// 编号空间**，直接缓存 `node.id()` 会跨卷读错文件。高位置 1 作为标签，
+/// bit62..32 存盘号，低 32 位存卷内 node id；根卷仍用裸 id（与历史 fd 兼容）。
+const VOLUME_NODE_TAG: u64 = 1 << 63;
+
+pub fn volume_node_id(disk: usize, node: u64) -> u64 {
+    VOLUME_NODE_TAG | (((disk as u64) & 0x7FFF_FFFF) << 32) | (node & 0xFFFF_FFFF)
+}
+
+fn decode_volume_node_id(id: u64) -> Option<(usize, u64)> {
+    if id & VOLUME_NODE_TAG == 0 {
+        return None;
+    }
+    let disk = ((id >> 32) & 0x7FFF_FFFF) as usize;
+    let node = id & 0xFFFF_FFFF;
+    if disk == 0 || node == 0 {
+        return None;
+    }
+    Some((disk, node))
+}
+
+/// 写事务返回的卷内 node id → fd 可缓存的带卷标签 id。
+fn qualify_node_id(path: &str, node: u64) -> u64 {
+    if node == 0 {
+        return 0;
+    }
+    match crate::volumes::route(path) {
+        Some((disk, _, _)) => volume_node_id(disk, node),
+        None => node,
+    }
+}
+
+/// 路径若在数据卷上，把 inode.ino 编成带卷标签的稳定 id。
+fn qualify_inode(path: &str, mut inode: VfsInode) -> VfsInode {
+    if let Some((disk, _, _)) = crate::volumes::route(path) {
+        if inode.ino != 0 {
+            inode.ino = volume_node_id(disk, inode.ino);
+        }
+    }
+    inode
+}
+
 /// Resolve a path and return its TreePtr id for caching in the fd table.
 /// Returns 0 if the path resolves to a directory or on any error.
 pub fn resolve_node_id(path: &str) -> u64 {
-    // 数据卷（/Volumes/<name>/…）的节点号属于卷内 FS，与根 FS 的节点号
-    // 空间无关：这里只缓存根卷路径的节点号，卷内文件一律退回按路径读写
-    // （否则 read_at_by_node_id 会在根 FS 上按节点号读到别的文件——
-    // 多命名空间数据卷实测：写进卷、读回 0/错数据）。
-    if crate::volumes::route(path).is_some() {
-        return 0;
+    // 数据卷：在**该卷的实例**上解析，并把盘号编码进节点 id。这样
+    // `read_at_node_id`/`stat_node_id` 能找回同一个卷，而不是把卷内
+    // TreePtr 误当成根 FS 的块号。
+    if let Some((disk, rel, _)) = crate::volumes::route(path) {
+        let id = with_volume_fs(disk, |fs, _root| {
+            fs.tx(|tx| -> SysResult<u64> {
+                let node = resolve(tx, rel)?;
+                if node.data().is_dir() {
+                    return Ok(0u64);
+                }
+                Ok(node.id() as u64)
+            })
+            .map_err(fs_error)
+        })
+        .unwrap_or(0);
+        return if id == 0 { 0 } else { volume_node_id(disk, id) };
     }
     with_fs(|fs| {
         let v = fs.tx(|tx| -> SysResult<u64> {
@@ -735,6 +806,8 @@ fn read_at_node_cached(node: u64, offset: u64, buf: &mut [u8]) -> Result<usize, 
 
 pub fn mount() -> Result<(), FsError> {
     let disk = FormaDisk::new().map_err(fs_error)?;
+    // 快照式 A/B：若上一个待确认槽已连续失败两次，先回退到 prev 快照。
+    crate::blkcache::boot_preflight().map_err(|_| FsError::Io)?;
     TRACE_MOUNT.store(1, core::sync::atomic::Ordering::Relaxed);
     // header 扫描限定卷首(block_opt=Some(0)):卷格式化�?header ring 就写�?    // 卷块 0..32,无界扫描会越界读盘尾(每次�?5s AHCI 超时,探测未格式化�?    // 时近乎挂�?�?
     let fs = match RedoxFileSystem::open(disk, None, Some(0), true) {
@@ -764,6 +837,142 @@ pub fn mounted() -> bool {
 //
 // 卷表/路由//Volumes 合成�?vfs::volumes(文件系统无关的通用�?�?// 本层只负�?redoxfs 实例的登�?volume_open/close)与按盘号访问
 // (with_volume_fs)。路径路由经 volumes::route 完成�?// -----------------------------------------------------------------------
+
+/// 只读快照文件系统实例（同一时刻一个，root FS 继续正常读写）。
+struct SnapFs {
+    id: u64,
+    fs: Arc<SpinLock<Option<RedoxFileSystem<FormaDisk>>>>,
+}
+
+static SNAP_FS: SpinLock<Vec<SnapFs>> = SpinLock::new(Vec::new());
+const SNAP_VIEWS_MAX: usize = 4;
+
+/// 打开快照只读视图：block 层固定该时点的 CoW 旧块，RedoxFS 再开一个
+/// 独立实例。当前根 FS 不受影响（真正的同时可见）。最多 4 个视图并行。
+pub fn snapshot_fs_open(id: u64) -> Result<(), FsError> {
+    if id == 0 || !crate::blkcache::snapshot_view_open(id) {
+        return Err(FsError::NotFound);
+    }
+    if SNAP_FS.lock().iter().any(|s| s.id == id) {
+        return Ok(());
+    }
+    if SNAP_FS.lock().len() >= SNAP_VIEWS_MAX {
+        crate::blkcache::snapshot_view_close(id);
+        return Err(FsError::NoSpace);
+    }
+    let disk = FormaDisk::snapshot(id).map_err(fs_error)?;
+    let fs = RedoxFileSystem::open(disk, None, Some(0), true).map_err(fs_error)?;
+    SNAP_FS.lock().push(SnapFs {
+        id,
+        fs: Arc::new(SpinLock::new(Some(fs))),
+    });
+    Ok(())
+}
+
+/// 关闭一个快照视图；id=0 关闭全部。
+pub fn snapshot_fs_close(id: u64) {
+    let mut views = SNAP_FS.lock();
+    let ids: Vec<u64> = views
+        .iter()
+        .filter(|s| id == 0 || s.id == id)
+        .map(|s| s.id)
+        .collect();
+    views.retain(|s| id != 0 && s.id != id);
+    drop(views);
+    for v in ids {
+        crate::blkcache::snapshot_view_close(v);
+    }
+}
+
+fn snap_arc(id: u64) -> Result<Arc<SpinLock<Option<RedoxFileSystem<FormaDisk>>>>, FsError> {
+    let views = SNAP_FS.lock();
+    match views.iter().find(|s| s.id == id) {
+        Some(s) => Ok(s.fs.clone()),
+        None => Err(FsError::NoDevice),
+    }
+}
+
+pub fn snapshot_lookup(id: u64, rel: &str) -> Result<VfsInode, FsError> {
+    let arc = snap_arc(id)?;
+    let mut guard = arc.lock();
+    let fs = guard.as_mut().ok_or(FsError::NoDevice)?;
+    let node = fs
+        .tx(|tx| resolve(tx, rel))
+        .map_err(fs_error)?;
+    Ok(inode_from_tree(&node))
+}
+
+pub fn snapshot_is_dir(id: u64, rel: &str) -> bool {
+    snapshot_lookup(id, rel).map(|i| i.is_dir()).unwrap_or(false)
+}
+
+pub fn snapshot_readdir(id: u64, rel: &str, start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
+    let Ok(arc) = snap_arc(id) else { return (0, 0) };
+    let mut guard = arc.lock();
+    let Some(fs) = guard.as_mut() else { return (0, 0) };
+    let result = fs.tx(|tx| {
+        let dir = resolve(tx, rel)?;
+        if !dir.data().is_dir() {
+            return Err(sys_error(FsError::NotDir));
+        }
+        let mut children = Vec::new();
+        tx.child_nodes(dir.ptr(), &mut children)?;
+        let mut written = 0usize;
+        let mut emitted = 0usize;
+        for entry in children.iter().skip(start) {
+            let Some(name) = entry.name() else { continue };
+            let overhead = if typed { 10 } else { 1 };
+            if written + name.len() + overhead > out.len() {
+                break;
+            }
+            if typed {
+                let dtype = match tx.read_tree(entry.node_ptr()) {
+                    Ok(n) if n.data().is_dir() => 4u8,
+                    Ok(n) if n.data().is_symlink() => 10,
+                    _ => 8,
+                };
+                out[written] = dtype;
+                written += 1;
+                out[written..written + 8]
+                    .copy_from_slice(&(entry.node_ptr().id() as u64).to_le_bytes());
+                written += 8;
+            }
+            out[written..written + name.len()].copy_from_slice(name.as_bytes());
+            written += name.len();
+            out[written] = b'\n';
+            written += 1;
+            emitted += 1;
+        }
+        Ok((written, emitted))
+    });
+    result.unwrap_or((0, 0))
+}
+
+/// 从指定快照视图读取文件（只读）。
+pub fn snapshot_read(
+    id: u64,
+    path: &str,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, FsError> {
+    let arc = {
+        let views = SNAP_FS.lock();
+        match views.iter().find(|s| s.id == id) {
+            Some(s) => s.fs.clone(),
+            None => return Err(FsError::NoDevice),
+        }
+    };
+    let mut guard = arc.lock();
+    let fs = guard.as_mut().ok_or(FsError::NoDevice)?;
+    fs.tx(|tx| {
+        let node = resolve(tx, path)?;
+        if node.data().is_dir() {
+            return Err(sys_error(FsError::IsDir));
+        }
+        tx.read_node(node.ptr(), offset, buf, 0, 0)
+    })
+    .map_err(fs_error)
+}
 
 /// 每数据卷一个 redoxfs 实例(与 ROOT 平行的登记表)。
 struct VolumeFs {
@@ -963,30 +1172,72 @@ fn redox_lookup(fs: &RedoxFs, path: &str) -> Result<VfsInode, FsError> {
         // touch/open(O_CREAT) from ever reaching the create path.
         let node = match inner.tx(|tx| resolve(tx, rel)) {
             Ok(n) => n,
-            Err(e) => {
+            Err(_) => {
                 return Err(FsError::NotFound);
             }
         };
-        let data = node.data();
-        let kind = if data.is_dir() {
-            InodeKind::Directory
-        } else if data.is_symlink() {
-            InodeKind::Symlink
-        } else {
-            InodeKind::File
-        };
-        Ok(VfsInode {
-            ino: node.id() as u64,
-            kind,
-            size: data.size(),
-            nlink: data.links().min(u16::MAX as u32) as u16,
-            uid: data.uid(),
-            gid: data.gid().min(u16::MAX as u32) as u16,
-            mode: data.mode() & Node::MODE_PERM,
-            ctime: data.ctime().0,
-            mtime: data.mtime().0,
-        })
+        Ok(qualify_inode(path, inode_from_tree(&node)))
     })
+}
+
+/// 不跟随最后一段符号链接的路径 lookup。trait 对象上 `lookup_no_follow`
+/// 的默认方法可能被编译器内联成 `lookup`（vtable 槽位不走覆盖实现），
+/// 因此 VFS 的 lstat/O_NOFOLLOW 走这个**具体后端**入口，避免动态分派歧义。
+pub fn lookup_no_follow_path(path: &str) -> Result<VfsInode, FsError> {
+    if let Some(disk) = crate::volumes::fat_disk_of(path) {
+        return crate::datafs::lookup(disk, crate::volumes::vol_rel(path));
+    }
+    with_fs_at(path, |inner, rel| {
+        let node = match inner.tx(|tx| resolve_once(tx, rel)) {
+            Ok(n) => n,
+            Err(_) => return Err(FsError::NotFound),
+        };
+        Ok(qualify_inode(path, inode_from_tree(&node)))
+    })
+}
+
+/// 按 open-file node id 取元数据（unlink 后仍有效）。具体后端入口，
+/// 理由同 `lookup_no_follow_path`。
+pub fn stat_node_id_path(node: u64) -> Result<VfsInode, FsError> {
+    if let Some((disk, raw)) = decode_volume_node_id(node) {
+        let mut inode = with_volume_fs(disk, |fs, _root| {
+            fs.tx(|tx| tx.read_tree(TreePtr::<Node>::new(raw as u32)))
+                .map(|n| inode_from_tree(&n))
+                .map_err(fs_error)
+        })?;
+        inode.ino = node;
+        return Ok(inode);
+    }
+    if node == 0 {
+        return Err(FsError::InvalidArg);
+    }
+    with_fs(|fs| {
+        fs.tx(|tx| tx.read_tree(TreePtr::<Node>::new(node as u32)))
+            .map(|n| inode_from_tree(&n))
+            .map_err(fs_error)
+    })
+}
+
+fn inode_from_tree(node: &TreeData<Node>) -> VfsInode {
+    let data = node.data();
+    let kind = if data.is_dir() {
+        InodeKind::Directory
+    } else if data.is_symlink() {
+        InodeKind::Symlink
+    } else {
+        InodeKind::File
+    };
+    VfsInode {
+        ino: node.id() as u64,
+        kind,
+        size: data.size(),
+        nlink: data.links().min(u16::MAX as u32) as u16,
+        uid: data.uid(),
+        gid: data.gid().min(u16::MAX as u32) as u16,
+        mode: data.mode() & Node::MODE_PERM,
+        ctime: data.ctime().0,
+        mtime: data.mtime().0,
+    }
 }
 
 impl VfsFileSystem for RedoxFs {
@@ -1012,6 +1263,14 @@ impl VfsFileSystem for RedoxFs {
             return Ok(inode);
         }
         lookup_uncached(self, path)
+    }
+
+    fn lookup_no_follow(&self, path: &str) -> Result<VfsInode, FsError> {
+        lookup_no_follow_path(path)
+    }
+
+    fn stat_node_id(&self, node: u64) -> Result<VfsInode, FsError> {
+        stat_node_id_path(node)
     }
 
     fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -1080,9 +1339,8 @@ impl VfsFileSystem for RedoxFs {
         TRACE_WANID.store(0, core::sync::atomic::Ordering::Relaxed);
         let (written, node_id) = r?;
         bump_fs_gen();
-        // 与 `resolve_node_id` 保持一致:卷路由路径不提供 node id 快路径
-        // (那边返回 0),否则 fd 会拿一个跨 FS 无意义的块号去读。
-        let node_id = if crate::volumes::route(path).is_some() { 0 } else { node_id };
+        // 卷内节点号带盘号标签，fd 才能在 unlink 后按 id 找回同一卷。
+        let node_id = qualify_node_id(path, node_id);
         Ok((written, node_id))
     }
 
@@ -1116,7 +1374,7 @@ impl VfsFileSystem for RedoxFs {
             .map_err(fs_error)
         })?;
         bump_fs_gen();
-        let node_id = if crate::volumes::route(path).is_some() { 0 } else { node_id };
+        let node_id = qualify_node_id(path, node_id);
         Ok((r, node_id, new_size))
     }
 
@@ -1447,7 +1705,7 @@ impl VfsFileSystem for RedoxFs {
                 let mut emitted = 0usize;
                 for entry in children.iter().skip(start) {
                     let Some(name) = entry.name() else { continue; };
-                    let needed = name.len() + 2;
+                    let needed = name.len() + 10;
                     if written + needed > out.len() { break; }
                     // DirEntry stores only the child pointer in redoxfs 0.9;
                     // read the node once here instead of going through VFS
@@ -1459,6 +1717,9 @@ impl VfsFileSystem for RedoxFs {
                         Err(_) => 8,
                     };
                     written += 1;
+                    let ino = qualify_node_id(path, entry.node_ptr().id() as u64);
+                    out[written..written + 8].copy_from_slice(&ino.to_le_bytes());
+                    written += 8;
                     out[written..written + name.len()].copy_from_slice(name.as_bytes());
                     written += name.len();
                     out[written] = b'\n';
@@ -1549,6 +1810,13 @@ impl VfsFileSystem for RedoxFs {
         if node == 0 {
             return;
         }
+        if let Some((disk, raw)) = decode_volume_node_id(node) {
+            let _ = with_volume_fs(disk, |fs, _root| {
+                fs.tx(|tx| tx.on_open_node(TreePtr::<Node>::new(raw as u32)))
+                    .map_err(fs_error)
+            });
+            return;
+        }
         let _ = with_fs(|fs| {
             fs.tx(|tx| tx.on_open_node(TreePtr::<Node>::new(node as u32)))
                 .map_err(fs_error)
@@ -1557,6 +1825,13 @@ impl VfsFileSystem for RedoxFs {
 
     fn close_node(&self, node: u64) {
         if node == 0 {
+            return;
+        }
+        if let Some((disk, raw)) = decode_volume_node_id(node) {
+            let _ = with_volume_fs(disk, |fs, _root| {
+                fs.tx(|tx| tx.on_close_node(TreePtr::<Node>::new(raw as u32)))
+                    .map_err(fs_error)
+            });
             return;
         }
         let _ = with_fs(|fs| {

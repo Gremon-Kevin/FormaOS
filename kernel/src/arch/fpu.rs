@@ -58,6 +58,35 @@ fn read_cr4() -> u64 {
     v
 }
 
+/// 读取 XCR0（XRSTOR 映像校验用）。
+#[inline]
+pub fn read_xcr0() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "xgetbv",
+            in("ecx") 0u32,
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, nomem, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// 本核是否已置 CR4.OSXSAVE（XSAVE/XRSTOR/XGETBV 的前置条件）。
+#[inline]
+pub fn osxsave_on() -> bool {
+    read_cr4() & (1 << 18) != 0
+}
+
+/// 本核是否可用 AVX（XCR0 bit2）。用于选择清空 YMM 的方式。
+#[inline]
+pub fn avx_enabled() -> bool {
+    xsave_enabled() && osxsave_on() && (xsave_mask() & (1 << 2)) != 0
+}
+
 #[inline]
 fn write_cr4(v: u64) {
     unsafe { core::arch::asm!("mov cr4, {0}", in(reg) v, options(nostack, nomem, preserves_flags)) };

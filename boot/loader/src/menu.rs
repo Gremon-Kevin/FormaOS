@@ -36,6 +36,10 @@ fn open_input_protocol<P: ProtocolPointer + ?Sized>() -> Option<ScopedProtocol<P
         })
 }
 
+pub fn connect_input_controllers_pub() {
+    connect_input_controllers();
+}
+
 fn connect_input_controllers() {
     if let Ok(handles) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::AllHandles) {
         for handle in handles.iter().copied() {
@@ -53,25 +57,35 @@ use crate::lang::{Lang, LangConfig};
 use crate::ui::{Action, Card, Event, HStack, ListItem, Padding, Rect, Theme, Widget};
 use embedded_graphics::mono_font::ascii::FONT_10X20;
 
-/// Poll F12 without touching the graphics output.
-pub fn check_f12(timeout_ms: u32) -> bool {
+/// Poll boot function keys without touching the graphics output.
+/// F12 = menu, F8 = bootloader recovery console.
+pub fn check_boot_keys(timeout_ms: u32) -> (bool, bool) {
+    crate::recovery::serial_init();
     for _frame in 0..(timeout_ms / 10) {
-        let detected = Cell::new(false);
+        let detected = Cell::new(0u8);
+        // 串口 'R'：无键盘/无 HID 的机器也能进入 loader recovery。
+        while let Some(b) = crate::recovery::serial_try_read() {
+            if b == b'R' || b == b'r' {
+                return (false, true);
+            }
+        }
         uefi::system::with_stdin(|stdin| loop {
             if let Ok(Some(key)) = stdin.read_key() {
                 if key == Key::Special(ScanCode::FUNCTION_12) {
-                    detected.set(true);
+                    detected.set(1);
+                } else if key == Key::Special(ScanCode::FUNCTION_8) {
+                    detected.set(2);
                 }
             } else {
                 break;
             }
         });
-        if detected.get() {
-            return true;
+        if detected.get() != 0 {
+            return (detected.get() == 1, detected.get() == 2);
         }
         uefi::boot::stall(10_000);
     }
-    false
+    (false, false)
 }
 
 /// Render the startup manager and keep focus inside the selectable mode list.

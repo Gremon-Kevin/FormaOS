@@ -34,6 +34,8 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     saved_flags: u64,
+    /// 获取时的 CPU（lockdep 注销用；Drop 里不再 rdmsr）。
+    cpu: u32,
 }
 
 impl<T> SpinLock<T> {
@@ -102,6 +104,10 @@ impl<T> SpinLock<T> {
     /// 宁可让本次临界区不完整也不能让整机停摆。
     #[inline]
     pub fn force_unlock(&self) {
+        let addr = self as *const Self as u64;
+        if let Some(cpu) = self.holder() {
+            crate::sync::lockdep::forget(cpu, addr);
+        }
         self.owner.store(0, Ordering::Release);
         self.locked.store(false, Ordering::Release);
     }
@@ -109,36 +115,25 @@ impl<T> SpinLock<T> {
     /// 同核重入：本核已经持有这把锁。
     ///
     /// 重入必然自旋到死，所以必须在进入自旋**之前**报出来。判断只用
-    /// `owner` 字段（一次 Relaxed load），不加任何额外开销。
+    /// `owner` 字段（一次 Relaxed load），不加任何额外开销。报告的细节
+    /// （持锁栈 / IRQ 上下文）统一交给 `sync::lockdep`。
     #[inline]
+    #[track_caller]
     fn check_reentry(&self, me: u32) {
         if self.owner.load(Ordering::Relaxed) != me + 1 {
             return;
         }
-        static N: AtomicU32 = AtomicU32::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) >= 8 {
-            return;
-        }
-        crate::idt::serial_raw_hex_line("[LOCK] REENTRY cpu=", me as u64);
-        crate::diag::record(
-            crate::diag::Domain::Sync,
-            0x0002,
+        crate::sync::lockdep::report_reentry(
+            me,
             self as *const Self as u64,
-            me as u64,
-            0,
+            core::panic::Location::caller(),
         );
-        crate::idt::serial_raw_hex_line("[LOCK] REENTRY addr=", self as *const Self as u64);
-        let c = me as usize;
-        if c < crate::gdt::MAX_CPUS {
-            crate::idt::serial_raw_hex_line(
-                "[LOCK] REENTRY rip=",
-                crate::idt::LAST_TRAP_RIP[c].load(Ordering::Relaxed),
-            );
-        }
     }
 
+    #[track_caller]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         let me = crate::percpu::cpu_id();
+        let loc = core::panic::Location::caller();
         self.check_owner_sane(me);
         self.check_reentry(me);
         let saved_flags: u64;
@@ -156,7 +151,15 @@ impl<T> SpinLock<T> {
             .is_ok()
         {
             self.owner.store(me + 1, Ordering::Relaxed);
-            Some(SpinLockGuard { lock: self, saved_flags })
+            let addr = self as *const Self as u64;
+            let class =
+                crate::sync::lockdep::class_of(addr, core::any::type_name::<T>(), loc);
+            crate::sync::lockdep::on_acquire(me, addr, class, loc);
+            Some(SpinLockGuard {
+                lock: self,
+                saved_flags,
+                cpu: me,
+            })
         } else {
             // 恢复进入时的中断状态,而不是无条件 sti。try_lock 的调用方
             // 可能来自 IRQ 上下文(try_with_table/peek_due_try/...):裸 sti
@@ -172,8 +175,10 @@ impl<T> SpinLock<T> {
             None
         }
     }
+    #[track_caller]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let me = crate::percpu::cpu_id();
+        let loc = core::panic::Location::caller();
         self.check_owner_sane(me);
         self.check_reentry(me);
         let saved_flags: u64;
@@ -208,9 +213,13 @@ impl<T> SpinLock<T> {
             }
         }
         self.owner.store(me + 1, Ordering::Relaxed);
+        let addr = self as *const Self as u64;
+        let class = crate::sync::lockdep::class_of(addr, core::any::type_name::<T>(), loc);
+        crate::sync::lockdep::on_acquire(me, addr, class, loc);
         SpinLockGuard {
             lock: self,
             saved_flags,
+            cpu: me,
         }
     }
 
@@ -316,6 +325,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
+        crate::sync::lockdep::on_release(self.cpu, self.lock as *const SpinLock<T> as u64);
         self.lock.owner.store(0, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
         unsafe {

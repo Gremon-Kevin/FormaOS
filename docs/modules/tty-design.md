@@ -372,11 +372,12 @@ UCR 接管后按该网格排版。字号不属于内核职责：内核仍只负�
 
 鼠标上报属于 TUI 基础设施，不在每个程序里重复实现：
 
-- 共用 `userspace/libs/libtui`：进入 alternate screen 时发送
-  `?1002h` + `?1006h`，退出时发送 `?1002l` + `?1006l`。
-- console 在鼠标上报模式下把点击/拖动编码为 SGR
-  `ESC [ < b ; x ; y M|m` 写回 pty 输入侧；`libtui` 统一解析为
-  `Key::Mouse`（0 基单元格坐标）。
-- `libtui::buttons`/`hit` 给底栏按钮提供命中区域；列表行点击由各
-  TUI 映射为 Enter/选择。
+- 共用 `userspace/libs/textkit`：进入 alternate screen 时发送
+  `?1003h`（含悬停移动）+ `?1006h`，退出时发送 `?1003l` + `?1006l`。
+- console 在鼠标上报模式下把点击/拖动/移动编码为 SGR
+  `ESC [ < b ; x ; y M|m` 写回 pty 输入侧；textkit 统一解析为
+  `Key::Mouse` / `MouseKind::{Press,Release,Drag,Move}`（0 基单元格坐标）。
+- `textkit::widgets::StatusBar` 给底栏按钮提供命中区域，`App::event`
+  把点击映射为对应 `Key`；列表行点击由 `App` 映射为 `UiEvent::Row`
+  或 `UiEvent::Open`（再次点击/双击）。
 - 未开启上报时，鼠标仍归 console 的选区/复制使用。

@@ -50,8 +50,10 @@ netdrv（用户态，唯一 NIC owner；纯寄存器/DMA/中断上报）
 
 ### N1a.2 已完成（2026-11-19）
 
-- 单 BDF 受限域：`iommu::create_domain/map/destroy`（AW=0/3-level、4 KiB 页、
-  context 切换 + CCMD 全局失效），bus 255 自检；
+- 单 BDF 受限域：`iommu::create_domain/map/destroy`（AW=1/39-bit/3-level、
+  4 KiB 页、context 切换 + CCMD 全局失效），bus 255 自检；2026-11-26
+  修正 context entry 的 DID(bits 23:8)/AW(bits 2:0) 编码，独立 IOVA 设备侧
+  端到端通过。
 - 内核原语（root only）：
   - `SYS_UDRV_PCI_INFO`（vendor/device/index → BDF/BAR/IRQ）
   - `SYS_UDRV_DOMAIN_CREATE`（BDF → 受限域）

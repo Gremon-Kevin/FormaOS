@@ -22,13 +22,13 @@
 | 面 | 现状 |
 |---|---|
 | 进程/线程 | `fork/exec/wait`、clone 线程、futex、信号、ptrace |
-| 文件 | POSIX 路径、open/read/write/stat/chmod/chown、`/proc`/`/dev`/`/sys` 视图 |
+| 文件 | POSIX 路径、open/read/write/stat/lstat/fstat/chmod/chown、`/proc`/`/dev`/`/sys` 视图；statx 稳定 inode/nlink/类型，`getdents` 保留 `d_type`，`O_DIRECTORY`/`O_NOFOLLOW` 生效 |
 | 共享内存 | `SYS_SHM_*`（cap + mmap），支持 huge/NUMA/unswappable 属性 |
 | I/O 多路复用 | `poll/select` |
 | 时间 | `clock_gettime/nanosleep`、timerfd（Forma 扩展） |
 | 调度 | `sched_setscheduler/getparam`，SCHED_OTHER/FIFO/RR |
 | 安全 | DAC、fd 能力位、sandbox、审计、SMEP/SMAP/KPTI |
-| 资源限制 | `getrlimit/setrlimit/prlimit64`；`RLIMIT_NOFILE`/`NPROC` 已强制 |
+| 资源限制 | `getrlimit/setrlimit/prlimit64`；`RLIMIT_NOFILE/NPROC/DATA/STACK/CPU` 已强制（CPU soft→SIGXCPU、hard→SIGKILL），`RLIMIT_AS/MEMLOCK` 在映射/驻留点检查 |
 
 ### 2.1 libsystem 导出符号清单
 
@@ -52,8 +52,11 @@ ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀
 - `access()` 已使用 real id；`faccessat(AT_EACCESS)` 已使用 effective。
 - `execve(envp)` 已生效。
 - `fork()` 已改为 POSIX `-1 + errno`（此前直接返回负 errno）。
-- `getrlimit/setrlimit/prlimit64` 已实现；`RLIMIT_NOFILE`/`NPROC` 已强制。
-- 仍需：`RLIMIT_AS/DATA/STACK/MEMLOCK` 的实际强制点。
+- `getrlimit/setrlimit/prlimit64` 已实现；`RLIMIT_NOFILE/NPROC/DATA/STACK/
+  CPU/AS/MEMLOCK/FSIZE` 均有实际强制点（FSIZE 超限 `EFBIG` + `SIGXFSZ`）。
+- 信号：`NSIG=64`，标准信号合并、实时信号（SIGRTMIN..SIGRTMAX）逐条排队；
+  `siginfo/sigaltstack/sigqueue` 已实现。剩余：handler 入口 `sa_mask` 自动
+  阻塞与完整 `SA_RESTART` 矩阵。
 - 仍需：`utimensat/futimens` 的 owner/权限规则（UTIME_NOW vs 任意时间）。
 - 仍需：`chmod/chown` 的 setuid/setgid 清除细节、sticky 目录细节复核。
 
@@ -71,10 +74,12 @@ ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀
    - 现有 Shm 默认 unswappable；对匿名 mmap 增加 VMA pinned 标记与 `RLIMIT_MEMLOCK`
      记账。
    - 这是通用实时/低延迟内存语义，不是媒体专用。
-3. **POSIX AIO**
-   - `aio_read/aio_write/aio_suspend/aio_error/aio_return`。
-   - 优先在 libsystem 用 pthread 线程池 + `pread/pwrite` 实现；内核只补必要的
-     `aio_cancel`/完成通知语义，避免引入 Linux io_uring 式 ABI。
+3. **异步文件 I/O**
+   - 内核已提供显式 `SYS_AIO_SUBMIT/CANCEL/POLL`：显式 offset 的
+     read/write，完成记录发 completion port；空闲 CPU / `aio_poll` 驱动，
+     普通 POSIX read/write 不变。readiness 继续用 `poll/select`。
+   - libsystem 的 POSIX `aio_*` 可在此基础上做线程池/封装，不需要再引进
+     第二套内核提交通道。
 4. **`pselect` / `ppoll` 等价能力**
    - 现有 `poll/select` 补信号掩码语义；不引入 epoll。
 5. **`posix_spawn` 文件动作**

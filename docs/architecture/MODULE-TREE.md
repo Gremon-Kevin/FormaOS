@@ -450,10 +450,12 @@ VT-d 之前只有"全设备 identity + 一个能建域的空壳"：`create_domai
   压力），其余 4 KiB；PD 项已占用时自动退回 4 KiB。
 - **表页记账**：`map_page` 之前只 `alloc_kind` 不 `count_table_page`，
   释放时 `-1` 会让计数器单调变负；现在 +1/-1 成对。
-- **AW 修正**：context entry 的 AW(18:16) 旧值是 1（4-level），但建的是
-  3-level（PDPT→PD→PT）表。identity 域靠"PML4[0] 恰好是 1 GiB 页、且
-  物理地址都 < 1 GiB"的巧合工作；稀疏域一旦把地址放到 4 GiB 以上就走到
-  空表项。现在 AW=0（3-level/39-bit），与 `docs` 和 `IOVA_MAX` 一致。
+- **context entry 编码修正（V17 设备侧根因）**：QEMU/VT-d 的
+  `VTD_CONTEXT_ENTRY_DID` 在 **bits 23:8**，`VTD_CONTEXT_ENTRY_AW` 在
+  **bits 2:0**（1 = 39-bit/3-level，2 = 48-bit/4-level）。旧实现把 DID
+  写在 bits 15:0、AW 写在 bits 18:16（且为 0），QEMU 按 2-level 走表：
+  受限域第一页就 fault，netdrv 在 `iommu_platform=on` 下 ready 但一个包
+  都发不出去。现在写 `(DID << 8) | 1`，与 3-level SLPT 一致。
 - **失效命令修正**（关键）：旧 `invalidate()` 写的是 `ICC | (1<<62)`，
   按 VT-d 4.1 §10.4.7 那是 **domain-selective + DID=0**，既不是全局、
   也不是我们的 DID —— context cache 从未被清过。现在：
@@ -480,32 +482,20 @@ VT-d 之前只有"全设备 identity + 一个能建域的空壳"：`create_domai
 `fpm / smp / pagestress / sudo / permissions / daccheck / termfeat /
 volumes` 9/9。
 
-已知遗留（下一批）：
+**独立 IOVA 设备侧（2026-11-26 完成）**：
 
-- **独立 IOVA 空间（内核侧已完成，设备侧待验证）**：域内 IOVA 分配器
-  （4 GiB 起、first-fit + 空闲区间合并）、非 identity 映射、DMA_FREE 归还、
-  空 4 KiB 页表折叠成 2 MiB 大页。启动自检用 `register_domain_mode(...,
-  independent)` 验证“IOVA≠phys、翻译、邻页隔离、释放后无翻译、2 MiB
-  大页”。
-  设备侧要让 DMA 真正使用 IOVA，需要驱动协商 `VIRTIO_F_ACCESS_PLATFORM`
-  且 QEMU `iommu_platform=on`（现代设备还需 `disable-legacy=on`）。
-  `SYS_UDRV_DOMAIN_CREATE(bdf, flags)` 的 bit0 现在可以选择独立 IOVA，
-  `netdrv` 按设备是否提供 `VIRTIO_F_ACCESS_PLATFORM` 自动选择（`libsystem`
-  里 `udrv_domain_create_ex`）。
-
-  **本机 QEMU 11.0.50 上的实测（2026-11-24，证据更新）**：设备确实协商成功
-  （串口 `iommu domain mode=iova`），域的 context entry 读回 `P=1`、DID/AW
-  正确，映射的软件翻译自检通过；但 `iommu_platform=on` 下**一个包都不发**
-  ——把同一路径改成 identity（flags=0，设备用物理地址、域内 1:1 映射）同样
-  不发。也就是说：只要把该设备的 context 从"全局 identity 域"换成"自有
-  域"，DMA 就断，与地址模式无关；而全局 identity 域本身是好的（启动期
-  清掉它的 PDPT[0] 会立刻停摆）。嫌疑集中在 QEMU 侧该设备地址空间的
-  重挂接/失效处理（本构建无 `intel_iommu_*` trace 可看），或我们对该设备
-  SID 的 context 位置与其不一致。
-
-  因此：普通驱动域默认 `independent=false`（identity），`netdrv` 的测试用例
-  不带 `iommu_platform`，回归保持绿色；有 trace 的 QEMU/真机上把该 flag 打开
-  即可复现并继续定位。
+- 域内 IOVA 分配器（4 GiB 起、first-fit + 空闲区间合并）、非 identity
+  映射、DMA_FREE 归还、空 4 KiB 页表折叠成 2 MiB 大页；启动自检用
+  `register_domain_mode(..., independent)` 验证“IOVA≠phys、翻译、邻页
+  隔离、释放后无翻译、2 MiB 大页”。
+- `netdrv` 协商 `VIRTIO_F_ACCESS_PLATFORM` 后经
+  `SYS_UDRV_DOMAIN_CREATE(bdf, flags=1)` 使用独立 IOVA。QEMU 侧
+  `-device virtio-net-pci,...,iommu_platform=on,disable-legacy=on`。
+- 2026-11-24 的“ready 但不发包”根因是 **context entry 编码**：DID 应在
+  bits 23:8、AW 应在 bits 2:0（1 = 39-bit/3-level）。旧实现写错后 QEMU
+  按 2-level 走表，受限域第一页就 fault；修正后 `vtd_*` trace 无 fault，
+  `netdrv` 默认用例（`iommu_platform=on`）端到端通过。QWERTY 键盘/USB
+  等设备不受影响（identity 域同步修正为 `(1<<8)|1`）。
 - `invalidate()` 的**全局** context 失效只在域创建/释放时发生，频率低；
   映射走域选择性失效。若将来出现每 I/O 分配 DMA 缓冲的驱动，需要把
   IOVA 分配与失效进一步批量化。
@@ -588,8 +578,8 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
 
 - ~~中断→端口~~：已由 V8 完成槽（`KIND_PORT_WAIT`）落地，`netdrv` 端口模式
   端到端通过；不再是遗留。
-- 独立 IOVA 空间：见 V17 遗留（设备侧非 identity IOVA 无包，需 QEMU
-  `intel_iommu_*` trace 或真机复现）。
+- ~~独立 IOVA 空间~~：2026-11-26 已修（context entry DID/AW 编码），
+  `netdrv` 默认 `iommu_platform=on` 端到端通过。
 - 热插拔只覆盖 PCI 功能设备；USB 类驱动走内核 family（HID 已如此）。
 - **（已修）KPTI 出口窗口**（`c83da7d`）：出口先把 22 qword 帧复制到每核
   入口栈再 iretq；trap gate（#NM/#DB 等）进来时 IF 仍为用户值，可屏蔽中断
@@ -615,9 +605,11 @@ ring-0 kmod**（不搬用户态）；用户态只放类驱动（HID 已是 `usbd
 - `activate_and_restore` 在持进程表锁、真正换栈之前，对切出线程执行与
   `pick_next` 相同的 `cr0.TS==0 → fpu_save + fpu_valid=true`（一处实现，
   不复制第二套）。
-- `FRESH_FPU_STATE` 不能是全零：XRSTOR 对 legacy 区是**逐字节恢复**，全零会把
-  MXCSR 置 0（保留位非法）并把 XMM 清空。现在预置硬件初始映像
-  （FCW=0x037F、FTW=0xFFFF、MXCSR=0x1F80、MXCSR_MASK=0xFFFF）。
+- 新线程的 FPU 初态**不再伪造 1 KiB XSAVE 映像后 XRSTOR**（已删除
+  `FRESH_FPU_STATE`）：改为架构初始化指令（`fninit` + `ldmxcsr 0x1F80` +
+  清 XMM/YMM）。`XRSTOR` 要求映像 64 字节对齐、header 全零、`XSTATE_BV ⊆
+  XCR0`，任一不满足都是整机 `#GP`；伪造映像在这些边界上没有任何收益。
+  `fpu_restore` 对**任何**映像先做同样的校验，非法映像退化为初始化重置。
 - `yield_current` 直接切走（绕过 `pick_next`）前，把**当前用户 trap 帧**写回
   `kstack_rsp`。缺这一步时，首次运行就 blocking 的线程 `kstack_rsp` 仍是 0，
   被选中时只能按 "target kstack unset" 丢弃 → `fork` 子进程/init 停摆。
@@ -726,8 +718,8 @@ udrvprobe×20，失败完整串口/日志/rootfs 归档到 `target/soak-*`）。
 复跑 **50/50**（core 10/10、fpm 20/20、udrvprobe 20/20）。下一步是独立的架构
 批次：KPTI + kmod 隔离、独立 IOVA 空间。
 
-遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步），以及
-独立 IOVA 空间（需要 QEMU `intel_iommu_*` trace 或真机）。
+遗留（归入独立的架构批次）：KPTI + kmod 隔离（见 V16 下一步）。
+独立 IOVA 空间已于 2026-11-26 完成（context entry DID/AW 编码修正）。
 
 ### V16 KPTI + kmod 隔离（历史方案与落地记录；已由 `41be7cf` 完成）
 
@@ -983,10 +975,16 @@ kernel
 | V14 大对象堆 | **完成** | 空闲链切分 + 尺寸类扩到 8192；大对象 per-CPU 杂志（4 块/类，批量 2）；启动自检强制命中 |
 | V15 信号打断阻塞读 | **完成** | `settle_pending` 按 EINTR 结束端口读；`interrupted_restart` 让 pty/stdin 读把 EINTR 交回用户态；激活路径补 `deliver_signals`；`sigintrprobe` |
 | V16 KPTI + kmod 隔离 | **完成** | 用户 CR3 只留用户子树 + 共享 supervisor 入口白名单子树（入口代码/IDT/每核入口栈/GDT+TSS+IST/PerCpu，`PTE_KSHARED`）；入口切 CR3、出口复制帧到入口栈再载 `ucr3`；出口窗口 `cli`；根因 `kcr3=0` 守卫见 V16 节。kmod 分层按 macOS 定案（主机控制器 ring-0，类驱动用户态） |
-| V17 IOMMU 受限域 | **完成** | 单 owner + fail-closed 释放（P=0）+ SLPT 表页回收；DID 位图；AW=0；规范的全局/域选择性失效 + fence；解除映射；2 MiB 大页；`CAP.FRO` fault record；启动隔离自检；`udrvprobe` 生命周期回归。独立 IOVA（内核侧）完成：域内分配器/非 identity 映射/DMA_FREE 归还/2 MiB 折叠；驱动域默认 identity，设备侧切换见 V17 遗留 |
+| V17 IOMMU 受限域 | **完成** | 单 owner + fail-closed 释放（P=0）+ SLPT 表页回收；DID 位图；context DID(bits 23:8)/AW(bits 2:0)=1（39-bit/3-level）；规范的全局/域选择性失效 + fence；解除映射；2 MiB 大页；`CAP.FRO` fault record；启动隔离自检；`udrvprobe` 生命周期回归。独立 IOVA 内核侧 + 设备侧均完成：域内分配器/非 identity 映射/DMA_FREE 归还/2 MiB 折叠；`netdrv` 默认 `iommu_platform=on` 端到端通过 |
 | V18 设备所有权 | **完成** | IOKit 风格 grant/claim/release：devmgr 写策略、驱动按进程名 claim、一个 BDF 一个 owner；四个硬件 syscall 强制 owner；退出自动撤销；内置 virtio-net→netdrv personality；DMA free/sync；bind 时按 PCI 基类授权；**中断→端口已完成**（IRQ 只做原子计数，端口等待合成 1 字节事件，截止点跨重放保持），netdrv 已切端口模式端到端验证 |
-| V19 调度器 FPU 保存 | **完成** | `activate_and_restore` 补上切出线程的 `fpu_save`（此前只有 `pick_next`）；`FRESH_FPU_STATE` 改为真实硬件初始映像；`yield_current`/自唤醒路径补写 `kstack_rsp`；`svc_wait_reply` 改 10ms 有界轮询并清等待起点。包校验用 `sha2` 的 `force-soft`（本机 QEMU SHA-NI 结果不稳定）；fpm 回归改用 512M。后续同日修掉四个残留停摆根因：xHCI 仅在 HCE/HSE 时复位（此前无 HID 报表就每 10s 复位，根盘在同一条 USB 控制器上）、PCI CF8/CFC 加锁 + 64 位 BAR 配对 + RSVD #PF 不再当 stale TLB、`CLOCK_REALTIME` 换秒不再回跳（单调锚点插值）、有界 poll 内层循环补截止检查。回归：udrvprobe 20/20、fpm 32/32、timedwaitprobe 24/24、核心 19/19 |
+| V19 调度器 FPU 保存 | **完成** | `activate_and_restore` 补上切出线程的 `fpu_save`（此前只有 `pick_next`）；新线程初态改用 `fninit`+`ldmxcsr`+清 XMM/YMM（不再伪造 XSAVE 映像做 `XRSTOR`），`fpu_restore` 先校验映像再 `XRSTOR`；`yield_current`/自唤醒路径补写 `kstack_rsp`；`svc_wait_reply` 改 10ms 有界轮询并清等待起点。包校验用 `sha2` 的 `force-soft`（本机 QEMU SHA-NI 结果不稳定）；fpm 回归改用 512M。后续同日修掉四个残留停摆根因：xHCI 仅在 HCE/HSE 时复位（此前无 HID 报表就每 10s 复位，根盘在同一条 USB 控制器上）、PCI CF8/CFC 加锁 + 64 位 BAR 配对 + RSVD #PF 不再当 stale TLB、`CLOCK_REALTIME` 换秒不再回跳（单调锚点插值）、有界 poll 内层循环补截止检查。回归：udrvprobe 20/20、fpm 32/32、timedwaitprobe 24/24、核心 19/19 |
 | FPM C2/C3 | **完成** | `fpm` 端到端 PASS（doctor/install/run/verify/disable/tamper/list/remove/lease） |
+| V2 稳定身份/stat/dents/flags（2026-11-25） | **完成** | `SYS_STATX/FSTATX/FSTATATX` + `abi::Statx`；stat/fstat/lstat 的 ino 来自后端 inode；unlink 后 fstat 按 node id；getdents 保留 d_type 与稳定 d_ino；内核 `O_DIRECTORY/O_NOFOLLOW`；`statprobe` 通过 |
+| V4 msync/fsync 范围（2026-11-25） | **基本完成** | `msync` 按区间写回文件 MAP_SHARED 页；`fsync` 落 fd 缓冲 + 该 node 共享页 + 块层。块层仍是全局回写（无 inode→块映射） |
+| 用户拷贝钉帧 / panic 停核 / BLK_FLUSH（2026-11-25） | **完成** | `copy_*_user` 锁内 `try_inc_refcount`、锁外拷贝后 dec；PMM refcount 原子 CAS；panic NMI all-but-self + `PANIC_STOP`；`SYS_BLK_FLUSH` 已 dispatch |
+| RLIMIT_DATA/STACK/CPU（2026-11-25） | **完成** | 匿名私有 mmap 检查 DATA；exec 按 STACK 定栈页数；调度每秒检查 CPU，soft→SIGXCPU、hard→SIGKILL；fork 继承 rlimits；`rlimprobe` |
+| fork 稀疏页表（2026-11-25） | **完成** | `clone_subtree` 空子树返回 0、不分配页表页；根层仍复制内核高半区。`swap_out_pass` 已拆成收集/压缩/提交三段，压缩段不持进程表写门 |
+| CI + sysfuzz（2026-11-26） | **完成** | `tools/ci.js` 跑 check + 快速 QEMU 回归；`userspace/tests/sysfuzz` 随机参数探测，子进程可被杀、内核必须存活 |
 
 验证：`node build.js check` 通过（内核 + UEFI 编译）；`node build.js test hello fpm` 通过（PASS 2/2）。
 顺带修复启动顺序缺陷：`ipc::init()` 原先晚于 kbdout/uartchan/hidmouse 注册，会清掉

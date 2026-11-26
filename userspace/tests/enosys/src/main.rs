@@ -3,10 +3,11 @@
 // recvmsg/sendmsg、sendfile、splice、nice/setpriority/getpriority、
 // sched_getaffinity、pthread_cond_timedwait。
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static FAILED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_FIRED: AtomicBool = AtomicBool::new(false);
+static RT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn check(name: &str, ok: bool) {
     if ok {
@@ -21,6 +22,10 @@ fn check(name: &str, ok: bool) {
 
 extern "C" fn timer_handler(_: libc::c_int) {
     SIGNAL_FIRED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn rt_handler(_: libc::c_int) {
+    RT_COUNT.fetch_add(1, Ordering::SeqCst);
 }
 
 // timer_gettime 已收编 libc 声明层(2026-10-21),不再手抄 extern。
@@ -164,6 +169,229 @@ unsafe fn test_msg() {
     libc::close(fd);
 }
 
+unsafe fn test_rt_signals() {
+    let rt = libc::SIGRTMIN + 2;
+    let mut sa: libc::sigaction = std::mem::zeroed();
+    sa.sa_sigaction = rt_handler as usize;
+    sa.sa_flags = 0;
+    check("sigaction(SIGRTMIN+2) == 0", libc::sigaction(rt, &sa, std::ptr::null_mut()) == 0);
+    let mut set: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut set);
+    libc::sigaddset(&mut set, rt);
+    check(
+        "sigprocmask(BLOCK RT) == 0",
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) == 0,
+    );
+    let me = libc::getpid();
+    let v1 = libc::sigval { sival_int: 11 };
+    let v2 = libc::sigval { sival_int: 22 };
+    check("sigqueue RT #1 == 0", libc::sigqueue(me, rt, v1) == 0);
+    check("sigqueue RT #2 == 0", libc::sigqueue(me, rt, v2) == 0);
+    check(
+        "sigprocmask(UNBLOCK RT) == 0",
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) == 0,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    while RT_COUNT.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        libc::sched_yield();
+    }
+    check(
+        "实时信号两条都排队送达",
+        RT_COUNT.load(Ordering::SeqCst) == 2,
+    );
+}
+
+unsafe fn test_aio() {
+    let path = b"/System/bin/init\0";
+    let fd = libc::open(path.as_ptr() as *const _, libc::O_RDONLY);
+    check("aio open file", fd >= 0);
+    if fd < 0 { return; }
+    let mut pfd = [0i32; 2];
+    check("aio pipe", libc::pipe(pfd.as_mut_ptr()) == 0);
+    let mut data = [0u8; 4];
+    let id = libc::syscall(
+        libc::SYS_aio_submit,
+        fd,
+        0, // AIO_READ
+        0,
+        data.as_mut_ptr() as libc::c_long,
+        4,
+        pfd[0],
+    );
+    check("aio submit read", id > 0);
+    let polled = libc::syscall(libc::SYS_aio_poll, 8);
+    check("aio poll ran", polled >= 1);
+    let mut cqe = [0u8; 24];
+    let n = libc::read(pfd[0], cqe.as_mut_ptr() as *mut _, 24);
+    check("aio completion delivered", n == 24);
+    let res = i64::from_le_bytes(cqe[8..16].try_into().unwrap());
+    check(
+        "aio read result + ELF magic",
+        res == 4 && data == [0x7f, b'E', b'L', b'F'],
+    );
+    // 异步写：数据在提交时拷进内核，worker 完成后再发 CQE。
+    let wpath = b"/State/aio.tmp\0";
+    let wfd = libc::open(
+        wpath.as_ptr() as *const _,
+        libc::O_CREAT | libc::O_TRUNC | libc::O_RDWR,
+        0o600,
+    );
+    check("aio open write", wfd >= 0);
+    let payload = b"AIO!";
+    let wid = libc::syscall(
+        libc::SYS_aio_submit,
+        wfd,
+        1, // AIO_WRITE
+        0,
+        payload.as_ptr() as libc::c_long,
+        payload.len(),
+        pfd[0],
+    );
+    check("aio submit write", wid > 0);
+    check("aio poll write", libc::syscall(libc::SYS_aio_poll, 8) >= 1);
+    let n = libc::read(pfd[0], cqe.as_mut_ptr() as *mut _, 24);
+    let res = i64::from_le_bytes(cqe[8..16].try_into().unwrap());
+    check("aio write completion", n == 24 && res == payload.len() as i64);
+    libc::close(wfd);
+    let _ = libc::unlink(wpath.as_ptr() as *const _);
+    // 取消一条尚未执行的请求。
+    let id2 = libc::syscall(
+        libc::SYS_aio_submit,
+        fd,
+        0,
+        0,
+        data.as_mut_ptr() as libc::c_long,
+        4,
+        pfd[0],
+    );
+    check("aio submit cancel", id2 > 0);
+    check("aio cancel", libc::syscall(libc::SYS_aio_cancel, id2) == 0);
+    let n = libc::read(pfd[0], cqe.as_mut_ptr() as *mut _, 24);
+    let res = i64::from_le_bytes(cqe[8..16].try_into().unwrap());
+    check("aio cancel completion", n == 24 && res == -125);
+    libc::close(pfd[0]);
+    libc::close(pfd[1]);
+    libc::close(fd);
+}
+
+unsafe fn test_boot_ab() {
+    let mut raw = [0u8; 32];
+    let r = libc::syscall(libc::SYS_boot_status, raw.as_mut_ptr() as libc::c_long);
+    check("boot_status == 0", r == 0);
+    let begin = libc::syscall(libc::SYS_boot_update_begin);
+    check("boot_update_begin > 0", begin > 0);
+    let commit = libc::syscall(libc::SYS_boot_update_commit);
+    check("boot_update_commit > 0", commit > 0);
+    let r = libc::syscall(libc::SYS_boot_status, raw.as_mut_ptr() as libc::c_long);
+    check("boot_status after commit == 0", r == 0);
+    let pending = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    check("boot pending == commit id", pending == commit as u64);
+    let path = b"/System/bin/init\0";
+    let opened = libc::syscall(libc::SYS_snap_view_open, commit);
+    check("snap_view_open == 0", opened == 0);
+    let mut hdr = [0u8; 4];
+    let n = libc::syscall(
+        libc::SYS_snap_view_read,
+        commit,
+        path.as_ptr() as libc::c_long,
+        0,
+        hdr.as_mut_ptr() as libc::c_long,
+        4,
+    );
+    check(
+        "snapshot view reads ELF header",
+        n == 4 && hdr == [0x7f, b'E', b'L', b'F'],
+    );
+    // 同时可见的路径视图：当前根 FS 仍在，快照挂在 /State/snapshots/<id>。
+    let view_path = std::format!("/State/snapshots/{}/System/bin/init", commit);
+    let mut vh = [0u8; 4];
+    let mut vf = std::fs::File::open(&view_path).expect("open snapshot path");
+    use std::io::Read;
+    vf.read_exact(&mut vh).expect("read snapshot path");
+    check(
+        "snapshot path view reads ELF header",
+        vh == [0x7f, b'E', b'L', b'F'],
+    );
+    check(
+        "current root still visible",
+        std::fs::metadata("/System/bin/init").is_ok(),
+    );
+    check("snap_view_close == 0", libc::syscall(libc::SYS_snap_view_close, commit) == 0);
+    let confirmed = libc::syscall(libc::SYS_boot_confirm);
+    check("boot_confirm == 1", confirmed == 1);
+    let r = libc::syscall(libc::SYS_boot_status, raw.as_mut_ptr() as libc::c_long);
+    let pending = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    check("boot pending cleared", r == 0 && pending == 0);
+}
+
+unsafe fn test_socketpair() {
+    let mut sv = [-1i32; 2];
+    // 直接走内核 SYS_SOCKETPAIR（libc 的 socketpair 兼容实现用 pipe，
+    // 不能验证内核本地双端对象）。
+    let r = libc::syscall(
+        135, // SYS_SOCKETPAIR
+        libc::AF_UNIX as libc::c_long,
+        libc::SOCK_STREAM as libc::c_long,
+        0,
+        sv.as_mut_ptr() as libc::c_long,
+    ) as libc::c_int;
+    check("socketpair(AF_UNIX,STREAM) == 0", r == 0);
+    if r != 0 {
+        return;
+    }
+    let a = b"pair-a";
+    let b = b"pair-b";
+    check(
+        "socketpair write a",
+        libc::write(sv[0], a.as_ptr() as *const _, a.len()) == a.len() as isize,
+    );
+    let mut buf = [0u8; 32];
+    let n = libc::read(sv[1], buf.as_mut_ptr() as *mut _, buf.len());
+    check(
+        "socketpair read peer",
+        n == a.len() as isize && &buf[..a.len()] == a,
+    );
+    check(
+        "socketpair write b",
+        libc::write(sv[1], b.as_ptr() as *const _, b.len()) == b.len() as isize,
+    );
+    let n = libc::read(sv[0], buf.as_mut_ptr() as *mut _, buf.len());
+    check(
+        "socketpair reverse",
+        n == b.len() as isize && &buf[..b.len()] == b,
+    );
+    // 关闭一端，另一端 read 必须 EOF（不能永久阻塞）。
+    libc::close(sv[0]);
+    let n = libc::read(sv[1], buf.as_mut_ptr() as *mut _, buf.len());
+    check("socketpair peer close → EOF", n == 0);
+    libc::close(sv[1]);
+}
+
+unsafe fn test_abi_fill() {
+    // 曾经"声明了但永远 ENOSYS"的低频 ABI：现在都要有确定语义。
+    let brk = libc::syscall(libc::SYS_brk, 0);
+    check("brk(0) 查询返回 >= 0", brk >= 0);
+    let page = libc::syscall(libc::SYS_sysconf, 30 /* _SC_PAGESIZE */);
+    check("sysconf(_SC_PAGESIZE) == 4096", page == 4096);
+    let tid = libc::syscall(libc::SYS_set_tid_address, 0);
+    check("set_tid_address(0) >= 0", tid >= 0);
+    let lo = b"lo\0";
+    let idx = libc::syscall(
+        667, // SYS_IF_NAMETOINDEX
+        lo.as_ptr() as libc::c_long,
+    );
+    check("if_nametoindex(lo) == 1", idx == 1);
+    let nope = b"eth-none\0";
+    let idx = libc::syscall(
+        667, // SYS_IF_NAMETOINDEX
+        nope.as_ptr() as libc::c_long,
+    );
+    check(
+        "if_nametoindex(missing) → ENODEV",
+        idx == -(libc::ENODEV as libc::c_long),
+    );
+}
+
 unsafe fn test_sendfile_splice() {
     let srcp = b"/Home/root/enosys_src\0";
     let dstp = b"/Home/root/enosys_dst\0";
@@ -284,6 +512,11 @@ fn main() {
         test_fifo();
         test_timer_none();
         test_timer_signal();
+        test_rt_signals();
+        test_aio();
+        test_boot_ab();
+        test_socketpair();
+        test_abi_fill();
         test_msg();
         test_sendfile_splice();
         test_priority();

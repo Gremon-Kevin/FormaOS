@@ -34,6 +34,13 @@ impl BlockGate {
 
     /// 获取门(阻塞;重入自死锁——调用方不得嵌套获取同一把门)。
     pub fn acquire(&self) {
+        if crate::sync::lockdep::in_irq() {
+            crate::sync::lockdep::report_blocking_in_irq(
+                crate::percpu::cpu_id(),
+                self as *const Self as u64,
+                "BlockGate::acquire",
+            );
+        }
         let me = (crate::sched::current_pid(), crate::sched::current_tid());
         let mut spins = 0u32;
         loop {

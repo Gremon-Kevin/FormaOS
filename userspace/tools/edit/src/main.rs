@@ -1,249 +1,168 @@
 #![feature(restricted_std)]
 
-
-// userspace/edit/src/main.rs  ?全屏文本编辑 ?//
-// 控制键：
-//   方向 ?       移动光标
-//   Ctrl-S        保存文件
-//   Ctrl-Q        退出（有未保存修改时需按两次）
-//   Ctrl-K        删除当前 ?//   Home/End      行首/行尾
-//   Backspace     删除光标前字 ?//   Delete        删除光标处字 ?//   Enter         换行
+//! edit — 全屏文本编辑器。渲染、事件、底栏、弹窗统一走 textkit。
 
 use std::vec::Vec;
-use libc;
-use libtui::{Key, Tui};
 
-const BUTTON_BAR: &str = "[Save Ctrl-S]  [Quit Ctrl-Q]  [Del-line Ctrl-K]";
+use textkit::event::{Event, Key, MouseKind};
+use textkit::frame::{Frame, Line};
+use textkit::style::Tone;
+use textkit::text::{char_width, slice_width, width};
+use textkit::widgets::StatusBar;
+use textkit::App;
 
-// -----------------------------------------------------------------------
-// VT100 / ANSI 终端控制序列
-// -----------------------------------------------------------------------
-fn tty_write(s: &[u8]) { unsafe { libc::write(1 as i32, (s).as_ptr() as *const libc::c_void, (s).len() as usize) }; }
+const HINTS: &[(&str, Key)] = &[
+    ("Ctrl-S 保存", Key::Ctrl(b's')),
+    ("Ctrl-C 退出", Key::CtrlC),
+    ("Ctrl-K 删除行", Key::Ctrl(b'k')),
+    ("Ctrl-G 帮助", Key::Ctrl(b'g')),
+];
 
-fn tty_clear()        { tty_write(b"\x1b[2J"); }
-fn tty_cursor_home()  { tty_write(b"\x1b[H"); }
-fn tty_cursor_hide()  { tty_write(b"\x1b[?25l"); }
-fn tty_cursor_show()  { tty_write(b"\x1b[?25h"); }
-fn tty_clear_line()   { tty_write(b"\x1b[2K"); }
-fn tty_bold()         { tty_write(b"\x1b[1m"); }
-fn tty_dim()          { tty_write(b"\x1b[2m"); }
-fn tty_reset_attr()   { tty_write(b"\x1b[0m"); }
-fn tty_fg_green()     { tty_write(b"\x1b[32m"); }
-fn tty_fg_red()       { tty_write(b"\x1b[31m"); }
-
-// OSC 2：设置窗口标题为文件名。
-fn tty_set_title(name: &[u8]) {
-    tty_write(b"\x1b]2;");
-    tty_write(name);
-    tty_write(b"\x07");
-}
-
-// 真彩深蓝底 + 白字（现代状态栏）。
-fn tty_status_colors() { tty_write(b"\x1b[48;2;32;40;64;97m"); }
-
-fn tty_move(row: usize, col: usize) {
-    let mut buf = [0u8; 24];
-    let n = write_esc_pos(&mut buf, row, col);
-    tty_write(&buf[..n]);
-}
-
-fn write_esc_pos(buf: &mut [u8], row: usize, col: usize) -> usize {
-    buf[0] = b'\x1b'; buf[1] = b'[';
-    let mut n = 2;
-    n += u32_to_dec(row as u32, &mut buf[n..]);
-    buf[n] = b';'; n += 1;
-    n += u32_to_dec(col as u32, &mut buf[n..]);
-    buf[n] = b'H'; n += 1;
-    n
-}
-
-fn u32_to_dec(mut v: u32, buf: &mut [u8]) -> usize {
-    if v == 0 { buf[0] = b'0'; return 1; }
-    let mut tmp = [0u8; 10];
-    let mut i = 0usize;
-    while v > 0 { tmp[i] = b'0' + (v % 10) as u8; v /= 10; i += 1; }
-    for j in 0..i { buf[j] = tmp[i - 1 - j]; }
-    i
-}
-
-// -----------------------------------------------------------------------
-// 终端尺寸
-// -----------------------------------------------------------------------
-const TERM_COLS: usize = 80;
-const TERM_ROWS: usize = 24;
-const EDIT_ROWS: usize = TERM_ROWS - 2;
-// 行号槽宽度（右对齐行号 + 一个空格），正文区从其后开始。
-const GUTTER_W: usize = 4;
-const TEXT_COLS: usize = TERM_COLS - GUTTER_W;
-
-// -----------------------------------------------------------------------
-// 编辑器状 ?// -----------------------------------------------------------------------
 struct Editor {
-    lines:    Vec<Vec<u8>>,
-    cy:       usize,
-    cx:       usize,
-    row_off:  usize,
-    col_off:  usize,
-    dirty:    bool,
-    filename: Vec<u8>,
-    msg:      [u8; 80],
-    msg_len:  usize,
-    // 消息着色：0=普通，1=成功(绿)，2=错误(红)
-    msg_kind: u8,
+    lines: Vec<String>,
+    cy: usize,
+    /// 字符下标（不是字节）。
+    cx: usize,
+    row_off: usize,
+    /// 水平滚动：显示列。
+    col_off: usize,
+    dirty: bool,
+    filename: Option<String>,
+    message: Option<(String, Tone)>,
+}
+
+fn byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn char_index_at(text: &str, display_col: usize) -> usize {
+    let mut used = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        let w = char_width(ch);
+        if used + w > display_col {
+            return index;
+        }
+        used += w;
+    }
+    text.chars().count()
 }
 
 impl Editor {
-    fn new() -> Self {
+    fn new() -> Editor {
         Editor {
-            lines:    Vec::new(),
-            cy:       0,
-            cx:       0,
-            row_off:  0,
-            col_off:  0,
-            dirty:    false,
-            filename: Vec::new(),
-            msg:      [0u8; 80],
-            msg_len:  0,
-            msg_kind: 0,
+            lines: vec![String::new()],
+            cy: 0,
+            cx: 0,
+            row_off: 0,
+            col_off: 0,
+            dirty: false,
+            filename: None,
+            message: None,
         }
     }
 
-    fn set_msg(&mut self, s: &[u8]) {
-        self.msg_kind = 0;
-        let n = s.len().min(79);
-        self.msg[..n].copy_from_slice(&s[..n]);
-        self.msg_len = n;
-    }
-    fn set_msg_ok(&mut self, s: &[u8]) {
-        self.set_msg(s);
-        self.msg_kind = 1;
-    }
-    fn set_msg_err(&mut self, s: &[u8]) {
-        self.set_msg(s);
-        self.msg_kind = 2;
+    fn info(&mut self, text: impl Into<String>, tone: Tone) {
+        self.message = Some((text.into(), tone));
     }
 
-    fn num_lines(&self) -> usize { self.lines.len().max(1) }
-
-    fn cur_line_len(&self) -> usize {
-        if self.lines.is_empty() { 0 } else { self.lines[self.cy].len() }
-    }
-
-    fn clamp_cx(&mut self) {
-        let max = self.cur_line_len();
-        if self.cx > max { self.cx = max; }
-    }
-
-    // -----------------------------------------------------------------------
-    // 文件操作
-    // -----------------------------------------------------------------------
-    fn load(&mut self, path: &[u8]) {
-        let mut pb = [0u8; 256];
-        let n = path.len().min(255);
-        pb[..n].copy_from_slice(&path[..n]);
-        pb[n] = 0;
-
-        self.filename.clear();
-        for &b in &pb[..n + 1] { self.filename.push(b); }
-
-        let fd = unsafe { libc::open((&pb).as_ptr() as *const libc::c_char, 0 as libc::c_int, 0) };
-        if fd < 0 {
-            self.lines.push(Vec::new());
-            self.set_msg(b"New file");
-            return;
-        }
-
-        let mut raw: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 512];
-        loop {
-            let r = unsafe { libc::read(fd as u32 as i32, (&mut buf).as_mut_ptr() as *mut libc::c_void, (&mut buf).len() as usize) };
-            if r <= 0 { break; }
-            for &b in &buf[..r as usize] { raw.push(b); }
-        }
-        unsafe { libc::close(fd as u32 as i32) };
-
-        let mut line: Vec<u8> = Vec::new();
-        for &b in &raw {
-            if b == b'\n' {
-                self.lines.push(line);
-                line = Vec::new();
-            } else {
-                line.push(b);
+    fn load(&mut self, path: &str) {
+        self.filename = Some(path.to_string());
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                self.lines = text.split('\n').map(|line| line.to_string()).collect();
+                if self.lines.is_empty() {
+                    self.lines.push(String::new());
+                }
+                self.info(format!("已打开 {path}"), Tone::Ok);
+            }
+            Err(_) => {
+                self.lines = vec![String::new()];
+                self.info("新文件", Tone::Normal);
             }
         }
-        if !line.is_empty() || self.lines.is_empty() {
-            self.lines.push(line);
-        }
-        self.set_msg(b"");
-    }
-
-    fn save(&mut self) {
-        if self.filename.is_empty() { self.set_msg(b"No filename"); return; }
-        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
-        let fd = unsafe { libc::open((&self.filename).as_ptr() as *const libc::c_char, flags as libc::c_int, 0) };
-        if fd < 0 { self.set_msg_err(b"Save failed"); return; }
-        for (i, line) in self.lines.iter().enumerate() {
-            unsafe { libc::write(fd as u32 as i32, (line).as_ptr() as *const libc::c_void, (line).len() as usize) };
-            if i + 1 < self.lines.len() { unsafe { libc::write(fd as u32 as i32, (b"\n").as_ptr() as *const libc::c_void, (b"\n").len() as usize) }; }
-        }
-        unsafe { libc::close(fd as u32 as i32) };
         self.dirty = false;
-        self.set_msg_ok(b"Saved");
+        self.cy = 0;
+        self.cx = 0;
+        self.row_off = 0;
+        self.col_off = 0;
     }
 
-    // -----------------------------------------------------------------------
-    // 光标移动
-    // -----------------------------------------------------------------------
+    fn save(&mut self) -> bool {
+        let Some(path) = self.filename.clone() else {
+            return false;
+        };
+        let text = self.lines.join("\n");
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.dirty = false;
+                self.info(format!("已保存 {path}"), Tone::Ok);
+                true
+            }
+            Err(error) => {
+                self.info(format!("保存失败: {error}"), Tone::Error);
+                false
+            }
+        }
+    }
+
+    fn line(&self) -> &str {
+        self.lines.get(self.cy).map(String::as_str).unwrap_or("")
+    }
+
+    fn line_len(&self) -> usize {
+        self.line().chars().count()
+    }
+
+    fn clamp(&mut self) {
+        self.cy = self.cy.min(self.lines.len().saturating_sub(1));
+        self.cx = self.cx.min(self.line_len());
+    }
+
     fn move_up(&mut self) {
-        if self.cy > 0 { self.cy -= 1; self.clamp_cx(); }
+        if self.cy > 0 {
+            self.cy -= 1;
+            self.clamp();
+        }
     }
+
     fn move_down(&mut self) {
-        if self.cy + 1 < self.num_lines() { self.cy += 1; self.clamp_cx(); }
+        if self.cy + 1 < self.lines.len() {
+            self.cy += 1;
+            self.clamp();
+        }
     }
+
     fn move_left(&mut self) {
         if self.cx > 0 {
             self.cx -= 1;
         } else if self.cy > 0 {
             self.cy -= 1;
-            self.cx = self.cur_line_len();
+            self.cx = self.line_len();
         }
-    }
-    fn move_right(&mut self) {
-        if self.cx < self.cur_line_len() {
-            self.cx += 1;
-        } else if self.cy + 1 < self.num_lines() {
-            self.cy += 1; self.cx = 0;
-        }
-    }
-    fn move_home(&mut self)  { self.cx = 0; }
-    fn move_end(&mut self)   { self.cx = self.cur_line_len(); }
-    fn page_up(&mut self) {
-        let s = EDIT_ROWS;
-        self.cy = self.cy.saturating_sub(s);
-        self.clamp_cx();
-    }
-    fn page_down(&mut self) {
-        let max = self.num_lines().saturating_sub(1);
-        self.cy = (self.cy + EDIT_ROWS).min(max);
-        self.clamp_cx();
     }
 
-    // -----------------------------------------------------------------------
-    // 编辑操作
-    // -----------------------------------------------------------------------
-    fn insert_char(&mut self, c: u8) {
-        if self.lines.is_empty() { self.lines.push(Vec::new()); }
-        let cx = self.cx;
-        self.lines[self.cy].insert(cx, c);
+    fn move_right(&mut self) {
+        if self.cx < self.line_len() {
+            self.cx += 1;
+        } else if self.cy + 1 < self.lines.len() {
+            self.cy += 1;
+            self.cx = 0;
+        }
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        let index = byte_index(self.line(), self.cx);
+        self.lines[self.cy].insert(index, ch);
         self.cx += 1;
         self.dirty = true;
     }
 
     fn insert_newline(&mut self) {
-        if self.lines.is_empty() { self.lines.push(Vec::new()); }
-        let cx = self.cx;
-        let rest: Vec<u8> = self.lines[self.cy][cx..].to_vec();
-        self.lines[self.cy].truncate(cx);
+        let index = byte_index(self.line(), self.cx);
+        let rest = self.lines[self.cy].split_off(index);
         self.cy += 1;
         self.lines.insert(self.cy, rest);
         self.cx = 0;
@@ -251,224 +170,286 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
-        if self.lines.is_empty() { return; }
         if self.cx > 0 {
-            let cx = self.cx;
-            self.lines[self.cy].remove(cx - 1);
+            let index = byte_index(self.line(), self.cx - 1);
+            self.lines[self.cy].remove(index);
             self.cx -= 1;
             self.dirty = true;
         } else if self.cy > 0 {
             let line = self.lines.remove(self.cy);
             self.cy -= 1;
-            self.cx = self.lines[self.cy].len();
-            for b in line { self.lines[self.cy].push(b); }
+            self.cx = self.line_len();
+            self.lines[self.cy].push_str(&line);
             self.dirty = true;
         }
     }
 
-    fn delete_char(&mut self) {
-        if self.lines.is_empty() { return; }
-        let cx = self.cx;
-        if cx < self.lines[self.cy].len() {
-            self.lines[self.cy].remove(cx);
+    fn delete(&mut self) {
+        if self.cx < self.line_len() {
+            let index = byte_index(self.line(), self.cx);
+            self.lines[self.cy].remove(index);
             self.dirty = true;
         } else if self.cy + 1 < self.lines.len() {
             let next = self.lines.remove(self.cy + 1);
-            for b in next { self.lines[self.cy].push(b); }
+            self.lines[self.cy].push_str(&next);
             self.dirty = true;
         }
     }
 
     fn delete_line(&mut self) {
         if self.lines.len() <= 1 {
-            if !self.lines.is_empty() { self.lines[0].clear(); }
-            else { self.lines.push(Vec::new()); }
+            self.lines[0].clear();
         } else {
             self.lines.remove(self.cy);
-            if self.cy >= self.lines.len() { self.cy = self.lines.len() - 1; }
+            if self.cy >= self.lines.len() {
+                self.cy = self.lines.len() - 1;
+            }
         }
         self.cx = 0;
         self.dirty = true;
     }
 
-    // -----------------------------------------------------------------------
-    // 渲染
-    // -----------------------------------------------------------------------
-    fn scroll(&mut self) {
-        if self.cy < self.row_off { self.row_off = self.cy; }
-        if self.cy >= self.row_off + EDIT_ROWS { self.row_off = self.cy - EDIT_ROWS + 1; }
-        if self.cx < self.col_off { self.col_off = self.cx; }
-        if self.cx >= self.col_off + TEXT_COLS { self.col_off = self.cx - TEXT_COLS + 1; }
+    fn ensure_visible(&mut self, rows: usize, text_cols: usize) {
+        let rows = rows.max(1);
+        let text_cols = text_cols.max(1);
+        if self.cy < self.row_off {
+            self.row_off = self.cy;
+        }
+        if self.cy >= self.row_off + rows {
+            self.row_off = self.cy + 1 - rows;
+        }
+        let prefix = &self.line()[..byte_index(self.line(), self.cx)];
+        let cursor_col = width(prefix);
+        if cursor_col < self.col_off {
+            self.col_off = cursor_col;
+        }
+        if cursor_col >= self.col_off + text_cols {
+            self.col_off = cursor_col + 1 - text_cols;
+        }
     }
 
-    fn render(&mut self) {
-        self.scroll();
-        tty_cursor_hide();
-        tty_cursor_home();
+    fn draw(&mut self, frame: &mut Frame, theme: &textkit::Theme, mode: textkit::RenderMode) {
+        let cols = frame.width;
+        let rows = frame.height;
+        let status_y = rows.saturating_sub(1);
+        let body_rows = status_y.saturating_sub(2).max(1);
+        let digits = self.lines.len().to_string().len().max(3);
+        let gutter = digits + 1;
+        let text_cols = cols.saturating_sub(gutter).max(1);
+        self.ensure_visible(body_rows, text_cols);
 
-        for screen_row in 0..EDIT_ROWS {
-            let file_row = screen_row + self.row_off;
-            tty_move(screen_row + 1, 1);
-            tty_clear_line();
+        let name = self.filename.as_deref().unwrap_or("[No Name]");
+        let mut left = Line::styled(format!(" {name}"), theme.title);
+        if self.dirty {
+            left.push_styled(" ●", theme.warn);
+        }
+        let right = Line::styled(
+            format!(
+                "Ln {}, Col {} ",
+                self.cy + 1,
+                self.cx + 1
+            ),
+            theme.title_right,
+        );
+        frame.set_line(
+            0,
+            textkit::frame::two_ends(&left, &right, cols, theme.text),
+        );
+        frame.set_line(1, textkit::frame::rule_line(cols, theme, mode.ascii));
 
-            // 行号槽：当前行 bold 高亮，其余 dim；右对齐，末格留空格分隔。
-            if file_row == self.cy { tty_bold(); } else { tty_dim(); }
-            let mut gbuf = [b' '; GUTTER_W];
-            let mut nb = [0u8; 10];
-            let nd = u32_to_dec((file_row + 1) as u32, &mut nb);
-            let base = GUTTER_W - 1 - nd;
-            for k in 0..nd { gbuf[base + k] = nb[k]; }
-            tty_write(&gbuf);
-            tty_reset_attr();
+        for screen_row in 0..body_rows {
+            let file_row = self.row_off + screen_row;
+            let y = 2 + screen_row;
+            if file_row >= self.lines.len() {
+                frame.text(gutter, y, "~", theme.shade);
+                continue;
+            }
+            let number = format!("{:>digits$} ", file_row + 1);
+            let style = if file_row == self.cy { theme.accent } else { theme.shade };
+            frame.text(0, y, &number, style);
+            let body = slice_width(&self.lines[file_row], self.col_off, text_cols);
+            frame.text(gutter, y, &body, theme.text);
+        }
 
-            // 正文从行号槽之后开始。
-            tty_move(screen_row + 1, GUTTER_W + 1);
-            if file_row < self.lines.len() {
-                let line = &self.lines[file_row];
-                let start = self.col_off.min(line.len());
-                let end   = (start + TEXT_COLS).min(line.len());
-                tty_write(&line[start..end]);
-            } else {
-                tty_dim();
-                tty_write(b"~");
-                tty_reset_attr();
+        let mut msg_style = theme.status;
+        msg_style.fg = theme.status_text.fg;
+        let msg = if let Some((text, tone)) = &self.message {
+            msg_style.fg = theme.tone(*tone).fg;
+            text.clone()
+        } else {
+            String::new()
+        };
+        let left_text = format!(
+            "  {}",
+            HINTS
+                .iter()
+                .map(|(label, _)| *label)
+                .collect::<Vec<_>>()
+                .join("   ")
+        );
+        let bar = StatusBar {
+            left: Some(left_text),
+            hints: Vec::new(),
+            right: String::new(),
+        };
+        bar.draw(frame, status_y, cols, theme);
+        if !msg.is_empty() {
+            let w = width(&msg);
+            if w < cols {
+                frame.text(cols - w, status_y, &msg, msg_style);
             }
         }
 
-        // 状态栏（第 EDIT_ROWS+1 行）：真彩深蓝底 + 白字
-        tty_move(EDIT_ROWS + 1, 1);
-        tty_status_colors(); tty_bold();
-        let fname: &[u8] = if self.filename.is_empty() {
-            b"[No Name]"
-        } else {
-            let n = self.filename.iter().position(|&b| b == 0).unwrap_or(self.filename.len());
-            &self.filename[..n]
-        };
-        tty_write(fname);
-        if self.dirty { tty_write(b" [+]"); }
-
-        let mut rbuf = [0u8; 24];
-        let mut rn = 0usize;
-        rbuf[rn] = b' '; rn += 1;
-        rn += u32_to_dec((self.cy + 1) as u32, &mut rbuf[rn..]);
-        rbuf[rn] = b':'; rn += 1;
-        rn += u32_to_dec((self.cx + 1) as u32, &mut rbuf[rn..]);
-        let fname_len = fname.len() + if self.dirty { 4 } else { 0 };
-        let pad = TERM_COLS.saturating_sub(fname_len + rn);
-        for _ in 0..pad { tty_write(b" "); }
-        tty_write(&rbuf[..rn]);
-        tty_reset_attr();
-
-        // 底栏（第 EDIT_ROWS+2 行）：固定按钮 + 消息。按钮位置与
-        // libtui::buttons(BUTTON_BAR, ...) 的命中区域一致。
-        tty_move(EDIT_ROWS + 2, 1);
-        tty_clear_line();
-        tty_bold();
-        tty_write(BUTTON_BAR.as_bytes());
-        tty_reset_attr();
-        if self.msg_len > 0 {
-            tty_write(b"  ");
-            if self.msg_kind == 1 { tty_fg_green(); }
-            else if self.msg_kind == 2 { tty_fg_red(); }
-            tty_write(&self.msg[..self.msg_len]);
-            tty_reset_attr();
-        }
-
-        // 移动光标到实际位置（正文列需加行号槽偏移）
-        let cur_col = self.cx.saturating_sub(self.col_off) + 1 + GUTTER_W;
-        let cur_row = self.cy.saturating_sub(self.row_off) + 1;
-        tty_move(cur_row, cur_col);
-        tty_cursor_show();
+        let prefix = &self.line()[..byte_index(self.line(), self.cx)];
+        let cursor_x = gutter + width(prefix).saturating_sub(self.col_off);
+        let cursor_y = 2 + self.cy.saturating_sub(self.row_off);
+        frame.cursor(cursor_x.min(cols.saturating_sub(1)), cursor_y);
     }
 }
 
-// 按键由 libtui 统一解析（含 SGR 鼠标）。
-
-// -----------------------------------------------------------------------
-// main
-// -----------------------------------------------------------------------
-fn main() {
-    let mut ed = Editor::new();
-
-    if let Some(arg) = std::env::args().nth(1) {
-        ed.load(arg.as_bytes());
-    } else {
-        ed.lines.push(Vec::new());
-        ed.set_msg(b"");
+fn hint_at(left: &str, x: usize) -> Option<Key> {
+    for (label, key) in HINTS {
+        if let Some(offset) = left.find(label) {
+            let start = width(&left[..offset]);
+            if x >= start && x < start + width(label) {
+                return Some(*key);
+            }
+        }
     }
+    None
+}
 
-    let Some(mut tui) = Tui::enter() else {
-        eprintln!("edit: cannot enter the full-screen TUI");
-        return;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(mut app) = App::enter_with(&args) else {
+        eprintln!("edit: 需要交互终端");
+        std::process::exit(2);
     };
-    let title_n = ed.filename.iter().position(|&b| b == 0).unwrap_or(ed.filename.len());
-    if title_n > 0 { tty_set_title(&ed.filename[..title_n]); }
-    ed.render();
+    let mut editor = Editor::new();
+    if let Some(path) = args.get(1) {
+        editor.load(path);
+    } else {
+        editor.info("新文件：Ctrl-S 保存时询问路径", Tone::Muted);
+    }
+    app.set_title("FormaOS edit");
 
     loop {
-        let mut key = tui.read_key();
-        if let Key::Mouse(event) = key {
-            if event.release || event.wheel != 0 {
+        let theme = app.theme().clone();
+        let mode = app.mode();
+        app.custom_draw(|frame| {
+            editor.draw(frame, &theme, mode);
+        });
+
+        let size = app.size();
+        let status_y = size.1.saturating_sub(1);
+        let digits = editor.lines.len().to_string().len().max(3);
+        let gutter = digits + 1;
+
+        match app.term.read_event(Some(250)) {
+            None => {
+                app.term.refresh_size();
                 continue;
             }
-            if event.y == EDIT_ROWS + 1 {
-                let buttons = libtui::buttons(
-                    BUTTON_BAR,
-                    &[
-                        ("[Save Ctrl-S]", Key::Ctrl(b's')),
-                        ("[Quit Ctrl-Q]", Key::Ctrl(b'q')),
-                        ("[Del-line Ctrl-K]", Key::Ctrl(b'k')),
-                    ],
-                );
-                key = libtui::hit(&buttons, event.x).unwrap_or(Key::Other);
-                if matches!(key, Key::Other) {
-                    continue;
+            Some(Event::Resize) => continue,
+            Some(Event::Tick) | Some(Event::Unknown) => continue,
+            Some(Event::Key(Key::Mouse(mouse))) => match mouse.kind {
+                MouseKind::Press if mouse.wheel != 0 => {
+                    let body_rows = status_y.saturating_sub(2).max(1);
+                    let delta = (mouse.wheel as isize) * 3;
+                    let max = editor.lines.len().saturating_sub(body_rows);
+                    editor.row_off = (editor.row_off as isize - delta).clamp(0, max as isize) as usize;
                 }
-            } else if event.y < EDIT_ROWS {
-                let row = ed.row_off + event.y;
-                if row < ed.lines.len() {
-                    ed.cy = row;
-                    let len = ed.lines[row].len();
-                    ed.cx = (ed.col_off + event.x.saturating_sub(GUTTER_W)).min(len);
-                    ed.render();
+                MouseKind::Press => {
+                    if mouse.y == status_y {
+                        let left = format!(
+                            "  {}",
+                            HINTS
+                                .iter()
+                                .map(|(label, _)| *label)
+                                .collect::<Vec<_>>()
+                                .join("   ")
+                        );
+                        if let Some(key) = hint_at(&left, mouse.x) {
+                            if handle_key(&mut app, &mut editor, key, &args) {
+                                break;
+                            }
+                        }
+                    } else if mouse.y >= 2 && mouse.y < status_y {
+                        let row = editor.row_off + mouse.y - 2;
+                        if row < editor.lines.len() {
+                            editor.cy = row;
+                            let col = mouse.x.saturating_sub(gutter) + editor.col_off;
+                            editor.cx = char_index_at(&editor.lines[row], col);
+                            editor.message = None;
+                        }
+                    }
                 }
-                continue;
-            } else {
-                continue;
+                _ => {}
+            },
+            Some(Event::Key(key)) => {
+                if handle_key(&mut app, &mut editor, key, &args) {
+                    break;
+                }
             }
         }
-
-        match key {
-            Key::Ctrl(b'q') => {
-                if ed.dirty
-                    && !tui.confirm("Discard unsaved changes and quit?")
-                {
-                    ed.render();
-                    continue;
-                }
-                tty_set_title(b"FormaOS");
-                tui.leave();
-                return;
-            }
-            Key::Ctrl(b's') => { ed.save(); }
-            Key::Up         => { ed.move_up(); }
-            Key::Down       => { ed.move_down(); }
-            Key::Left       => { ed.move_left(); }
-            Key::Right      => { ed.move_right(); }
-            Key::Home       => { ed.move_home(); }
-            Key::End        => { ed.move_end(); }
-            Key::PageUp     => { ed.page_up(); }
-            Key::PageDown   => { ed.page_down(); }
-            Key::Enter      => { ed.insert_newline(); }
-            Key::Backspace  => { ed.backspace(); }
-            Key::Delete     => { ed.delete_char(); }
-            Key::Ctrl(b'k') => { ed.delete_line(); }
-            Key::Char(c)    => {
-                if c.is_ascii_graphic() || c == ' ' { ed.insert_char(c as u8); }
-            }
-            _ => {}
-        }
-
-        ed.render();
     }
+}
+
+/// 返回 true 表示退出程序。
+fn handle_key(app: &mut App, editor: &mut Editor, key: Key, args: &[String]) -> bool {
+    match key {
+        Key::CtrlC => {
+            if !editor.dirty || app.confirm("退出 edit", "有未保存修改，退出并丢弃？", true) {
+                return true;
+            }
+        }
+        Key::Ctrl(b's') => {
+            if editor.filename.is_none() {
+                let initial = args.get(1).cloned().unwrap_or_default();
+                if let Some(path) = app.prompt("保存", "路径", &initial) {
+                    if !path.is_empty() {
+                        editor.filename = Some(path);
+                    }
+                }
+            }
+            if editor.filename.is_some() {
+                editor.save();
+            }
+        }
+        Key::Ctrl(b'k') => editor.delete_line(),
+        Key::Ctrl(b'g') => app.help(
+            "edit 帮助",
+            &[
+                ("↑/↓ ←/→", "移动光标"),
+                ("Home/End", "行首/行尾"),
+                ("PgUp/PgDn", "翻页"),
+                ("Ctrl-S", "保存（无文件名时询问路径）"),
+                ("Ctrl-K", "删除当前行"),
+                ("Ctrl-C", "退出（有修改时确认）"),
+                ("鼠标", "点击定位；滚轮滚动"),
+            ],
+        ),
+        Key::Up => editor.move_up(),
+        Key::Down => editor.move_down(),
+        Key::Left => editor.move_left(),
+        Key::Right => editor.move_right(),
+        Key::Home => editor.cx = 0,
+        Key::End => editor.cx = editor.line_len(),
+        Key::PageUp => {
+            let rows = app.size().1.saturating_sub(3).max(1);
+            editor.cy = editor.cy.saturating_sub(rows);
+            editor.clamp();
+        }
+        Key::PageDown => {
+            let rows = app.size().1.saturating_sub(3).max(1);
+            editor.cy = (editor.cy + rows).min(editor.lines.len().saturating_sub(1));
+            editor.clamp();
+        }
+        Key::Enter => editor.insert_newline(),
+        Key::Backspace => editor.backspace(),
+        Key::Delete => editor.delete(),
+        Key::Char(ch) => editor.insert_char(ch),
+        _ => {}
+    }
+    false
 }

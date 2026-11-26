@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use crate::sync::SpinLock;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -98,6 +99,97 @@ impl BSet {
     }
 }
 
+/// 只读快照视图：保存“该快照时点”被改写的块旧内容。
+/// 与 rollback 快照不同，视图可以同时打开，读路径按视图取旧块；
+/// 当前根 FS 继续读写磁盘，互不影响。
+struct SnapView {
+    id: u64,
+    blocks: BTreeMap<u64, [u8; BLOCK]>,
+}
+
+static SNAP_VIEWS: SpinLock<Vec<SnapView>> = SpinLock::new(Vec::new());
+
+/// 打开某快照的只读视图。调用方随后可用 `read_at_view` 读取该时点内容。
+pub fn snapshot_view_open(id: u64) -> bool {
+    if id == 0 {
+        return false;
+    }
+    if SNAP_VIEWS.lock().iter().any(|v| v.id == id) {
+        return true;
+    }
+    let mut c = CACHE.lock();
+    if !c.inited {
+        return false;
+    }
+    let mut map = BTreeMap::new();
+    for r in 0..c.log.write_idx {
+        let rb = c.log.start + 1 + r * 2;
+        let mut hdr = [0u8; BLOCK];
+        if !phys_read(0, rb, &mut hdr) {
+            break;
+        }
+        let sid = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        if sid != id {
+            continue;
+        }
+        let blk = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let mut data = [0u8; BLOCK];
+        if !phys_read(0, rb + 1, &mut data) {
+            break;
+        }
+        map.entry(blk).or_insert(data);
+    }
+    // CACHE → VIEWS；与写路径的 views_record 同序。
+    SNAP_VIEWS.lock().push(SnapView { id, blocks: map });
+    true
+}
+
+pub fn snapshot_view_close(id: u64) {
+    SNAP_VIEWS.lock().retain(|v| v.id != id);
+}
+
+fn views_contains(id: u64) -> bool {
+    SNAP_VIEWS.lock().iter().any(|v| v.id == id)
+}
+
+/// 写路径持 CACHE 锁时为已打开视图记录旧内容（块首次被该快照 CoW 时）。
+fn views_record(id: u64, block: u64, data: &[u8; BLOCK]) {
+    let mut views = SNAP_VIEWS.lock();
+    for v in views.iter_mut() {
+        if v.id == id {
+            v.blocks.entry(block).or_insert(*data);
+        }
+    }
+}
+
+/// 按只读快照视图读取：命中视图块用旧内容，否则读当前缓存/磁盘。
+pub fn read_at_view(vol: usize, view: u64, block: u64, buffer: &mut [u8]) -> Result<(), ()> {
+    if view == 0 || vol != 0 {
+        return read_at(vol, block, buffer);
+    }
+    if buffer.len() % BLOCK != 0 {
+        return Err(());
+    }
+    let nblocks = buffer.len() / BLOCK;
+    for i in 0..nblocks {
+        let b = block + i as u64;
+        let hit = {
+            let views = SNAP_VIEWS.lock();
+            views
+                .iter()
+                .find(|v| v.id == view)
+                .and_then(|v| v.blocks.get(&b).copied())
+        };
+        match hit {
+            Some(data) => {
+                buffer[i * BLOCK..(i + 1) * BLOCK].copy_from_slice(&data);
+            }
+            None => read_at(vol, b, &mut buffer[i * BLOCK..(i + 1) * BLOCK])?,
+        }
+    }
+    Ok(())
+}
+
 struct SnapMap {
     /// 活跃快照 id(创建序)。
     ids: Vec<u64>,
@@ -153,9 +245,12 @@ struct Cache {
     active: SnapMap,
     log: LogState,
     inited: bool,
-    /// 脏槽位图（每 bit 一个槽）。回写只遍历置位的 bit，不再全表扫描
-    /// 8192 个槽 —— 槽内联 4 KiB 数据，全扫一遍要踩 33 MiB 内存，
-    /// 而每个 redoxfs 事务提交点都会走一次回写。
+    /// 快照式 A/B：当前确认可启动的快照、上一已知良好快照、待确认的新快照
+    /// 与已尝试启动次数。存放在超级块尾部（旧内核忽略这些字节）。
+    boot_active: u64,
+    boot_prev: u64,
+    boot_pending: u64,
+    boot_tries: u32,
     dirty: Vec<u64>,
     dirty_count: usize,
 }
@@ -213,6 +308,10 @@ static CACHE: SpinLock<Cache> = SpinLock::new(Cache {
     active: SnapMap { ids: Vec::new(), sets: Vec::new() },
     log: LogState { start: 0, blocks: 0, cap: 0, write_idx: 0, next_snap_id: 1 },
     inited: false,
+    boot_active: 0,
+    boot_prev: 0,
+    boot_pending: 0,
+    boot_tries: 0,
     dirty: Vec::new(),
     dirty_count: 0,
 });
@@ -426,6 +525,11 @@ fn persist_sb_locked(c: &mut Cache) {
     for (i, id) in ids.iter().take(n).enumerate() {
         sb[40 + i * 8..48 + i * 8].copy_from_slice(&id.to_le_bytes());
     }
+    // 快照式 A/B 元数据：放在内联 id 列表之后，旧内核忽略。
+    sb[1024..1032].copy_from_slice(&c.boot_active.to_le_bytes());
+    sb[1032..1040].copy_from_slice(&c.boot_prev.to_le_bytes());
+    sb[1040..1048].copy_from_slice(&c.boot_pending.to_le_bytes());
+    sb[1048..1052].copy_from_slice(&c.boot_tries.to_le_bytes());
     phys_write(0, c.log.start, &sb);
 }
 
@@ -753,6 +857,10 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) -> Result<(), ()> {
     // 恢复持久化状态:读超级块,重建活跃快照集合(跨重启有效)。
     // remount 重入:先清空上一世代的活跃快照,防 id/集合重复。
     c.active = SnapMap { ids: Vec::new(), sets: Vec::new() };
+    c.boot_active = 0;
+    c.boot_prev = 0;
+    c.boot_pending = 0;
+    c.boot_tries = 0;
     let mut sb = [0u8; BLOCK];
     if phys_read(0, c.log.start, &mut sb) && u64::from_le_bytes(sb[0..8].try_into().unwrap()) == SB_MAGIC
     {
@@ -792,6 +900,12 @@ pub fn init(fs_total_blocks: u64, log_blocks: u64) -> Result<(), ()> {
             }
             for id in ids {
                 c.active.add(id);
+            }
+            if sb[1024..1032].iter().any(|b| *b != 0) {
+                c.boot_active = u64::from_le_bytes(sb[1024..1032].try_into().unwrap());
+                c.boot_prev = u64::from_le_bytes(sb[1032..1040].try_into().unwrap());
+                c.boot_pending = u64::from_le_bytes(sb[1040..1048].try_into().unwrap());
+                c.boot_tries = u32::from_le_bytes(sb[1048..1052].try_into().unwrap());
             }
         } else if nid != 0 {
             // 日志已满(write_idx >= cap):活跃快照无法恢复,但快照 id
@@ -1017,19 +1131,22 @@ pub fn write_at(vol: usize, block: u64, buffer: &[u8]) -> Result<(), ()> {
                 }
                 let sid = c.active.ids[s];
                 if !log_append_locked(&mut c, sid, number, &cur) {
-                    // 日志满:逐出最旧活跃快照后重试。
+                    // 日志满:逐出最旧**未被只读视图固定**的活跃快照后重试。
                     crate::flight::trace(16, sid);
-                    let evict = c.active.oldest();
+                    let evict = c.active.ids.iter().copied().find(|id| !views_contains(*id));
                     match evict {
                         Some(id) => c.active.remove(id),
                         None => return Err(()),
                     };
                     continue;
                 }
+                // 只读视图持有的快照：把被 CoW 的旧内容同步进视图。
+                views_record(sid, number, &cur);
                 if !c.active.mark_saved(s, number) {
                     // 快照块集合已满(哈希表装不下):无法保证该块被快照
                     // 保护 → 逐出该快照(不逐出会让写绕过快照保护)。
                     crate::flight::trace(17, sid);
+                    snapshot_view_close(sid);
                     c.active.remove(sid);
                     continue; // 元素左移,同一下标重新检查
                 }
@@ -1248,6 +1365,75 @@ pub fn flush() -> Result<(), ()> {
     k_flush_cache()
 }
 
+/// 快照式 A/B：开始一次系统更新。先给当前已知良好状态打快照，
+/// 之后的写入都带新 snap id；失败时 `snap_restore(prev)` 可整体回退。
+pub fn boot_update_begin() -> Result<u64, ()> {
+    let id = snap_create()?;
+    let mut c = CACHE.lock();
+    c.boot_prev = id;
+    persist_sb_locked(&mut c);
+    Ok(id)
+}
+
+/// 更新写入完成：给新状态打快照并标记为“待确认”。
+/// 启动成功前 `boot_confirm()` 没调用；连续两次启动失败会回退 prev。
+pub fn boot_update_commit() -> Result<u64, ()> {
+    let id = snap_create()?;
+    let mut c = CACHE.lock();
+    c.boot_active = id;
+    c.boot_pending = id;
+    c.boot_tries = 0;
+    persist_sb_locked(&mut c);
+    Ok(id)
+}
+
+/// 用户态启动自检通过后确认当前槽；清掉 pending。
+pub fn boot_confirm() -> bool {
+    let mut c = CACHE.lock();
+    if c.boot_pending == 0 && c.boot_tries == 0 {
+        return false;
+    }
+    c.boot_pending = 0;
+    c.boot_tries = 0;
+    persist_sb_locked(&mut c);
+    true
+}
+
+pub fn boot_status() -> (u64, u64, u64, u32) {
+    let c = CACHE.lock();
+    (c.boot_active, c.boot_prev, c.boot_pending, c.boot_tries)
+}
+
+/// 挂载 root FS 前调用：pending 槽每失败一次 tries+1；
+/// 连续第二次仍未确认则回退到 prev 快照并清 pending。
+pub fn boot_preflight() -> Result<(), ()> {
+    let (pending, prev) = {
+        let c = CACHE.lock();
+        (c.boot_pending, c.boot_prev)
+    };
+    if pending == 0 {
+        return Ok(());
+    }
+    let tries = {
+        let mut c = CACHE.lock();
+        c.boot_tries = c.boot_tries.saturating_add(1);
+        persist_sb_locked(&mut c);
+        c.boot_tries
+    };
+    if tries >= 2 {
+        if prev != 0 {
+            snap_restore(prev)?;
+        }
+        let mut c = CACHE.lock();
+        c.boot_active = prev;
+        c.boot_pending = 0;
+        c.boot_tries = 0;
+        persist_sb_locked(&mut c);
+        crate::dmesg::log(crate::dmesg::LOG_WARN, "[BOOT] snapshot slot rolled back");
+    }
+    Ok(())
+}
+
 /// 快照创建(强制 flush 后注册)。返回快照 id。
 pub fn snap_create() -> Result<u64, ()> {
     let _g = io_gate(usize::MAX);
@@ -1268,6 +1454,10 @@ pub fn snap_create() -> Result<u64, ()> {
 
 /// 快照删除(空间不回收,仅失效)。
 pub fn snap_delete(id: u64) -> Result<(), ()> {
+    // 只读视图打开期间不能删除该快照（视图需要继续 CoW 保护）。
+    if views_contains(id) {
+        return Err(());
+    }
     let _g = io_gate(usize::MAX);
     let mut c = CACHE.lock();
     c.active.remove(id);

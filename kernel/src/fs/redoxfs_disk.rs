@@ -15,6 +15,8 @@ pub const SNAP_LOG_BYTES: u64 = 64 * 1024 * 1024;
 pub struct FormaDisk {
     /// 宗卷号(0=根卷);与 ahci 磁盘序号 1:1。
     vol: usize,
+    /// 只读快照视图 id（0 = 当前状态）。
+    view: u64,
 }
 
 impl FormaDisk {
@@ -28,12 +30,19 @@ impl FormaDisk {
         let total = part_bytes.saturating_sub(SNAP_LOG_BYTES) / 4096;
         let log_blocks = SNAP_LOG_BYTES / 4096;
         crate::blkcache::init(total, log_blocks).map_err(|_| Error::new(EIO))?;
-        Ok(Self { vol: 0 })
+        Ok(Self { vol: 0, view: 0 })
     }
 
     /// 数据卷(整盘,无快照)。
     pub fn volume(vol: usize) -> Self {
-        Self { vol }
+        Self { vol, view: 0 }
+    }
+
+    /// 根卷的只读快照视图（view = snap id）。必须已打开 block 层视图。
+    pub fn snapshot(view: u64) -> Result<Self, syscall::error::Error> {
+        // 根卷已在运行时：绝不能再次 blkcache::init（会清掉活跃快照/
+        // 缓存并让当前根 FS 世代错位）。只构造带 view 的磁盘视图。
+        Ok(Self { vol: 0, view })
     }
 
     pub fn vol(&self) -> usize {
@@ -63,7 +72,7 @@ impl redoxfs::Disk for FormaDisk {
             crate::dmesg::log(crate::dmesg::LOG_WARN, "[DISK] read bad length");
             return Err(Error::new(EINVAL));
         }
-        if crate::blkcache::read_at(self.vol, block, buffer).is_err() {
+        if crate::blkcache::read_at_view(self.vol, self.view, block, buffer).is_err() {
             crate::dmesg::log(crate::dmesg::LOG_ERR, "[DISK] read cache fail");
             return Err(Error::new(EIO));
         }

@@ -1,6 +1,8 @@
 //! Minimal LZ4 block-format compressor / decompressor (no_std).
 //!
 //! ????? no_std ?????? LZ4 ?????????
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 const HASH_BITS: usize = 12;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const MIN_MATCH: usize = 4;
@@ -38,10 +40,13 @@ pub fn compress_max(src: &[u8], dst: &mut [u8], cap: usize) -> usize {
     }
 
     // 32KB stack array overflows the small kernel syscall stack; use a static
-    // table (swap_out_pass serializes under the process table lock, and
-    // compress is never re-entered concurrently).
-    static mut TABLE: [usize; HASH_SIZE] = [0usize; HASH_SIZE];
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
+    // table. Compressors may now run concurrently (swap-out compression happens
+    // outside the process-table lock), so the table is a relaxed AtomicUsize
+    // array: a stale/overwritten entry can only feed a *candidate* offset, and
+    // every hit is re-validated against `src` below, so a race costs compression
+    // ratio but can never produce an invalid stream.
+    static TABLE: [AtomicUsize; HASH_SIZE] = [const { AtomicUsize::new(0) }; HASH_SIZE];
+    let table = &TABLE;
     let mut ip = 0usize;
     let mut anchor = 0usize;
     let mut op = 0usize;
@@ -52,8 +57,8 @@ pub fn compress_max(src: &[u8], dst: &mut [u8], cap: usize) -> usize {
         if guard > n * 2 + 64 { return 0; }
         let v = u32::from_le_bytes([src[ip], src[ip + 1], src[ip + 2], src[ip + 3]]);
         let h = hash4(v);
-        let refp = table[h];
-        table[h] = ip;
+        let refp = table[h].load(Ordering::Relaxed);
+        table[h].store(ip, Ordering::Relaxed);
         let dist_ok = refp != 0 && ip > refp && ip - refp <= MAX_DIST;
         if dist_ok && src[refp..refp + MIN_MATCH] == src[ip..ip + MIN_MATCH] {
             let mut mlen = MIN_MATCH;

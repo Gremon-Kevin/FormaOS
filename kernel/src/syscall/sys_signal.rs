@@ -62,8 +62,10 @@ fn fpu_frame_sane(bytes: &[u8]) -> bool {
         if bv & !crate::fpu::xsave_mask() != 0 {
             return false;
         }
-        // 保留头(524..576,含 XCOMP_BV)必须为零(legacy 非压缩布局)。
-        if bytes[524..576].iter().any(|&b| b != 0) {
+        // 保留头（520..576，含 XCOMP_BV 与 XSAVE header reserve）必须为零
+        // （legacy 非压缩布局）。520..524 也是 XCOMP_BV 的一部分，漏检它们
+        // 会让低 4 字节非零的“合法”帧照样让内核 XRSTOR #GP。
+        if bytes[520..576].iter().any(|&b| b != 0) {
             return false;
         }
     }
@@ -256,7 +258,13 @@ fn kill_permitted(me_uid: u32, me_sid: u32, targets: &[u32], sig: u32) -> bool {
             target.sig_pending &= !(1u64 << process::SIGTSTP) & !(1u64 << process::SIGSTOP);
             continue;
         }
-        target.sig_pending |= 1u64 << sig;
+        let mut info = process::SigInfo::user();
+        info.sender = crate::sched::current_pid();
+        info.uid = me_uid as u32;
+        if enqueue_signal(target, sig, info) || sig < process::SIGRTMIN {
+            // 实时队列满时 kill 语义允许丢弃；标准信号 enqueue 恒成功。
+            target.sig_pending |= 1u64 << sig;
+        }
         for t in target.threads.iter_mut() {
             if t.state == process::ThreadState::Blocked {
                 blocked.push((target.pid, t.tid));
@@ -471,6 +479,25 @@ pub(super) fn post_event(pid: u32, sig: u32, value: u64, code: i16) -> i32 {
     sigqueue_post(pid as i32, sig, value, code)
 }
 
+/// 实时信号队列上限（每进程）。POSIX 允许按 RLIMIT_SIGPENDING 限制；
+/// 本内核用固定上限并在 sigqueue 溢出时返回 EAGAIN。
+const RT_QUEUE_MAX: usize = 128;
+
+/// 投递一条信号：标准信号合并到 sig_info，实时信号逐条入队。
+/// 返回 false 仅表示实时队列已满（调用方决定 EAGAIN 或丢弃）。
+fn enqueue_signal(target: &mut process::Process, sig: u32, info: process::SigInfo) -> bool {
+    if sig >= process::SIGRTMIN {
+        if target.rt_queue.len() >= RT_QUEUE_MAX {
+            return false;
+        }
+        target.rt_queue.push(process::QueuedSignal { sig, info });
+    } else {
+        target.sig_info[sig as usize] = info;
+    }
+    target.sig_pending |= 1u64 << sig;
+    true
+}
+
 fn sigqueue_post(pid: i32, sig: u32, value: u64, code: i16) -> i32 {
     if sig == 0 || sig >= process::NSIG as u32 {
         return EINVAL;
@@ -499,13 +526,15 @@ fn sigqueue_post(pid: i32, sig: u32, value: u64, code: i16) -> i32 {
     info.sender = me_pid;
     info.uid = me_uid as u32;
     let mut blocked = alloc::vec::Vec::new();
+    let mut overflow = false;
     let mut procs = process::table_locked();
     for target_pid in targets {
         let Some(target) = procs.iter_mut().find(|p| p.pid == target_pid && p.is_alive()) else {
             continue;
         };
-        target.sig_info[sig as usize] = info;
-        target.sig_pending |= 1u64 << sig;
+        if !enqueue_signal(target, sig, info) {
+            overflow = true;
+        }
         for t in target.threads.iter_mut() {
             if t.state == process::ThreadState::Blocked {
                 blocked.push((target.pid, t.tid));
@@ -519,24 +548,28 @@ fn sigqueue_post(pid: i32, sig: u32, value: u64, code: i16) -> i32 {
     for (wpid, wtid) in blocked {
         crate::sched::wake_thread(wpid, wtid);
     }
-    0
+    if overflow {
+        EAGAIN
+    } else {
+        0
+    }
 }
 
-pub(super) fn sys_sigprocmask(how: u32, set: u32) -> i32 {
-    let Some(slot) = current_proc_slot() else { return ESRCH; };
+pub(super) fn sys_sigprocmask(how: u32, set: u64) -> i64 {
+    let Some(slot) = current_proc_slot() else { return ESRCH as i64; };
     let mut procs = process::table_locked();
     let old = procs[slot].sig_blocked;
     // POSIX:SIGKILL/SIGSTOP 不可被屏蔽(此前只挡了 SIGKILL)。
     let never = (1u64 << process::SIGKILL) | (1u64 << process::SIGSTOP);
-    let set = (set as u64) & !never;
+    let set = set & !never;
     let new = match how {
         SIG_BLOCK => old | set,
         SIG_UNBLOCK => old & !set,
         SIG_SETMASK => set,
-        _ => return EINVAL,
+        _ => return EINVAL as i64,
     } & !never;
     procs[slot].sig_blocked = new;
-    old as i32
+    old as i64
 }
 
 // -----------------------------------------------------------------------
@@ -673,7 +706,23 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
                 return;
             }
             let sig = deliverable.trailing_zeros();
-            procs[slot].sig_pending &= !(1u64 << sig);
+            if sig >= process::SIGRTMIN {
+                // 实时信号：弹出同号最早的一条；队列里仍有同号则保留
+                // pending 位，handler 返回后再投递下一条。
+                let pos = procs[slot]
+                    .rt_queue
+                    .iter()
+                    .position(|q| q.sig == sig);
+                if let Some(pos) = pos {
+                    let entry = procs[slot].rt_queue.remove(pos);
+                    procs[slot].sig_info[sig as usize] = entry.info;
+                }
+                if !procs[slot].rt_queue.iter().any(|q| q.sig == sig) {
+                    procs[slot].sig_pending &= !(1u64 << sig);
+                }
+            } else {
+                procs[slot].sig_pending &= !(1u64 << sig);
+            }
             (sig, procs[slot].sig_handlers[sig as usize], procs[slot].pid)
         };
         if handler == process::SIG_IGN {

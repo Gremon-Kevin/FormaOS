@@ -1448,10 +1448,14 @@ pub(super) fn sys_fork() -> i32 {
         let mut procs = process::table_locked();
         procs[child_slot].cwd = cwd;
         procs[child_slot].creds = creds;
+        // POSIX fork：资源限制由子进程继承（spawn 模板默认 infinity）。
+        let parent_rlimits = procs[parent_slot].rlimits;
+        procs[child_slot].rlimits = parent_rlimits;
         procs[child_slot].sig_handlers = handlers;
         procs[child_slot].sig_blocked = blocked;
         procs[child_slot].sig_restorer = restorer;
         procs[child_slot].sig_pending = 0;
+        procs[child_slot].rt_queue.clear();
         procs[child_slot].user_stack_guard = stack_guard;
         procs[child_slot].user_stack_base = stack_base;
         procs[child_slot].user_stack_top = stack_top;
@@ -1552,6 +1556,21 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
         return EFAULT;
     }
     let path = str_from_buf(&pbuf);
+    // exec 会替换当前进程的栈；在拿进程表写门之前先按 RLIMIT_STACK 定栈页数。
+    let stack_pages = current_proc_slot()
+        .and_then(|slot| {
+            process::with_slot(slot, |p| {
+                p.rlimits[abi::resource::RLIMIT_STACK as usize].cur
+            })
+        })
+        .map(|cur| {
+            if cur == abi::resource::RLIM_INFINITY {
+                vmm::USER_STACK_PAGES
+            } else {
+                (cur / crate::pmm::PAGE_SIZE as u64) as usize
+            }
+        })
+        .unwrap_or(vmm::USER_STACK_PAGES);
     // PendingUninstall / ABI 门：目标 bundle 不允许再 exec。
     if crate::bundle::syscalls::exec_blocked(path) {
         return EPERM;
@@ -1713,7 +1732,7 @@ pub(super) fn sys_exec(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i32 {
     let suppress_setid = crate::security::privilege_locked()
         || crate::security::sandbox_denied(abi::security::SB_PRIVILEGE_LOCKED);
 
-    let loaded = match elf::load(path) {
+    let loaded = match elf::load_with_stack_pages(path, stack_pages) {
         Ok(l) => {
             l
         }
@@ -1833,7 +1852,7 @@ procs[slot].vmas.clear();
         );
         // 初始 argv/env/auxv 用 write_user 直接写页表（不会触发缺页），
         // 因此先把栈顶 512 KiB 预映射；其余 8 MiB 仍然按需分配。
-        let pre = 128usize.min(vmm::USER_STACK_PAGES);
+        let pre = 128usize.min(loaded.stack_pages);
         let pre_base = loaded
             .stack_top
             .saturating_sub(pre as u64 * crate::pmm::PAGE_SIZE as u64);
@@ -1922,6 +1941,7 @@ procs[slot].vmas.clear();
     procs[slot].sig_handlers = [process::SIG_DFL; process::NSIG];
     procs[slot].sig_restorer = 0;
     procs[slot].sig_pending = 0;
+    procs[slot].rt_queue.clear();
 
     let mut sp = loaded.stack_top;
 
@@ -2363,6 +2383,31 @@ pub(super) fn sys_proc_info(pid: u32, out_ptr: u64) -> i32 {
 // -----------------------------------------------------------------------
 // 890 — proc_env(pid, out, out_len)：单进程环境块拷贝（root-only）。
 // -----------------------------------------------------------------------
+/// sysconf(name)：补齐 libc 常用的静态配置项；未知项按 POSIX 返回 -1。
+pub(super) fn sys_sysconf(name: i32) -> i64 {
+    match name {
+        0 => 131072, // _SC_ARG_MAX
+        1 => 64,     // _SC_CHILD_MAX
+        2 => 100,    // _SC_CLK_TCK
+        3 => 32,     // _SC_NGROUPS_MAX
+        4 => 4096,   // _SC_OPEN_MAX
+        30 => 4096,  // _SC_PAGESIZE
+        83 | 84 => crate::smp::online_cpus() as i64, // _SC_NPROCESSORS_CONF/ONLN
+        149 => 1,    // _SC_MONOTONIC_CLOCK
+        _ => -1,
+    }
+}
+
+/// set_tid_address(tidptr)：记录并返回当前 TID；libc 用它判断线程是否退出。
+/// 退出时清用户指针由线程退栈路径负责（与清 child_tid 共用唯一实现）。
+pub(super) fn sys_set_tid_address(ptr: u64) -> i64 {
+    let tid = crate::sched::current_tid() as i32;
+    if ptr != 0 {
+        let _ = copy_to_user(ptr, &tid.to_le_bytes());
+    }
+    tid as i64
+}
+
 pub(super) fn sys_proc_env(pid: u32, out_ptr: u64, out_len: u32) -> i32 {
     if !crate::security::current().is_root() {
         return EPERM;

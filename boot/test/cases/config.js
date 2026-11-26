@@ -308,7 +308,7 @@ module.exports = {
         throw new Error('未知键未给出建议或退出码不对\n' + unknown);
       }
 
-      // 默认进入全屏 TUI：列表暂存（斜体 + `*`）→ 撤销 → 详情页再暂存 → s 保存。
+      // 默认进入全屏 TUI：详情页 Enter 编辑，Ctrl-S 保存，Ctrl-Z 撤销，Ctrl-C 退出。
       // 先写回一行，确保详情页有明确的配置文件/行号可断言。
       await send(vm, 'config fs.case_sensitive false', /case_sensitive = false/);
       const firstTuiMark = vm.serial().length;
@@ -322,16 +322,19 @@ module.exports = {
       }
       vm.serialSock.write('\r');
       await sleep(300);
+      // 列表 Enter 进入详情。
+      vm.serialSock.write('\r');
+      await sleep(400);
       const editFs = async () => {
         const mark = vm.serial().length;
-        vm.serialSock.write('e');
+        vm.serialSock.write('\r');
         await sleep(300);
         vm.serialSock.write('\x7f'.repeat(5));
         vm.serialSock.write('true');
         await sleep(200);
         vm.serialSock.write('\r');
-        if (!(await waitTail(vm, mark, '[y/N]', 8000))) {
-          throw new Error('TUI 编辑未出现确认提示');
+        if (!(await waitTail(vm, mark, '[ Yes ]', 8000))) {
+          throw new Error('TUI 编辑未出现确认框');
         }
         vm.serialSock.write('y');
       };
@@ -344,28 +347,21 @@ module.exports = {
       if (!(await waitTail(vm, stagedMark, 'fs.case_sensitive *', 8000))) {
         throw new Error('TUI 暂存项缺少 * 标记');
       }
-      vm.serialSock.write('u');
+      vm.serialSock.write('\x1a');
       await sleep(1500);
-      // 进入详情页，详情页也必须能编辑。
+      // 详情页再次编辑。
       const detailMark = vm.serial().length;
-      vm.serialSock.write('\r');
-      await sleep(400);
       await editFs();
-      // 详情页不改变选项，方向键只触发重绘：多刷几帧，避开 [EV] 字节交错。
-      for (let i = 0; i < 4; i++) {
-        vm.serialSock.write('\x1b[B');
-        await sleep(200);
-      }
       if (!(await waitTail(vm, detailMark, 'filesystem.conf:1', 8000))) {
         throw new Error('详情页未标明配置文件/行号');
       }
       if (!(await waitTail(vm, detailMark, '\x1b[3m', 8000))) {
         throw new Error('详情页暂存项未以斜体显示');
       }
-      vm.serialSock.write('s');
+      vm.serialSock.write('\x13');
       // 串口上中文与内核事件日志可能按字节交错；用落盘结果做权威断言。
       await sleep(2000);
-      vm.serialSock.write('q');
+      vm.serialSock.write('\x03');
       if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
         throw new Error('config 保存后退出未恢复主屏幕');
       }
@@ -375,14 +371,15 @@ module.exports = {
       }
       await send(vm, 'config --reset fs.case_sensitive', /case_sensitive = false/);
 
-      // 鼠标：点击主菜单第 3 行「网络」应直接进入网络页（SGR 鼠标 + 行命中）。
+      // 鼠标：点击主菜单「网络」行应直接进入网络页（SGR 鼠标 + 行命中）。
       const mouseTuiMark = vm.serial().length;
       vm.serialSock.write('config\n');
       if (!(await waitTail(vm, mouseTuiMark, '\x1b[?1049h', 15000))) {
         throw new Error('鼠标回归：config 未进入 TUI');
       }
       await sleep(600);
-      await vm.mouseMove(absX(cellX(5)), absY(cellY(4)));
+      // 主菜单多了一行 Tabs；网络是第 3 项，正文从第 4 行开始 → 0 基第 5 行。
+      await vm.mouseMove(absX(cellX(5)), absY(cellY(5)));
       await sleep(150);
       await vm.mouseButton(true);
       await sleep(120);
@@ -390,14 +387,14 @@ module.exports = {
       if (!(await waitSerial(vm, 'net.mode', 8000))) {
         throw new Error('鼠标点击主菜单「网络」未进入网络页');
       }
-      // 底栏按钮：网络页菜单里 `q/^C 退出` 从第 50 列开始。
-      await vm.mouseMove(absX(cellX(50)), absY(cellY(30)));
+      // 底栏按钮：网络页菜单里 `Ctrl-C 退出` 从第 60 列开始。
+      await vm.mouseMove(absX(cellX(62)), absY(cellY(30)));
       await sleep(120);
       await vm.mouseButton(true);
       await sleep(100);
       await vm.mouseButton(false);
       if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
-        throw new Error('鼠标点击底栏「q 退出」未退出 TUI');
+        throw new Error('鼠标点击底栏「Ctrl-C 退出」未退出 TUI');
       }
 
       // 用户变量写入/读回（登录加载由 login 单元逻辑与历史回归覆盖）。

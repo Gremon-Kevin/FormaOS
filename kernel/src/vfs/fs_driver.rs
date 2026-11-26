@@ -36,6 +36,8 @@ pub enum FsBackend {
     Dev,
     /// /sys：转发给 sysmgr（系统服务管理器，共享通道 sysmgr-io）
     Sys,
+    /// /State/snapshots：只读快照视图（路径内嵌 snap id）。
+    Snap,
 }
 
 impl FsBackend {
@@ -47,7 +49,7 @@ impl FsBackend {
 
     /// 是否为只读后端。
     pub fn readonly(&self) -> bool {
-        matches!(self, FsBackend::Proc | FsBackend::Dev | FsBackend::Sys)
+        matches!(self, FsBackend::Proc | FsBackend::Dev | FsBackend::Sys | FsBackend::Snap)
     }
 
     /// 是否为服务转发后端（/dev→devmgr、/sys→sysmgr）。
@@ -65,9 +67,212 @@ impl FsBackend {
     /// 调用 FileSystem trait 方法：唯一分派点是 vfs_mount 的注册表。
     /// 后端未注册（内核模块未装载 / 服务被摘除）→ 显式 ENODEV，不回退。
     pub fn with_fs<R, F: FnOnce(&dyn FileSystem) -> R>(&self, f: F) -> R {
-        match crate::vfs::mount::backend_fs(*self) {
-            Some(fs) => f(fs),
-            None => f(&AbsentBackend),
+        match self {
+            FsBackend::Snap => f(&SnapshotBackend),
+            _ => match crate::vfs::mount::backend_fs(*self) {
+                Some(fs) => f(fs),
+                None => f(&AbsentBackend),
+            },
+        }
+    }
+}
+
+const SNAP_PREFIX: &str = "/State/snapshots";
+
+fn split_snap_path(path: &str) -> Option<(u64, &str)> {
+    let rest = path.strip_prefix(SNAP_PREFIX)?;
+    let rest = rest.strip_prefix('/')?;
+    let (id_s, tail) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if id_s.is_empty() {
+        return None;
+    }
+    let id = id_s.parse::<u64>().ok()?;
+    Some((id, if tail.is_empty() { "/" } else { tail }))
+}
+
+/// `/State/snapshots/<id>/...` 只读视图后端。
+struct SnapshotBackend;
+
+impl FileSystem for SnapshotBackend {
+    fn exists(&self, path: &str) -> bool {
+        if path == SNAP_PREFIX {
+            return true;
+        }
+        let Some((id, rel)) = split_snap_path(path) else {
+            return false;
+        };
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_lookup(id, rel).is_ok()
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel);
+            false
+        }
+    }
+
+    fn lookup(&self, path: &str) -> Result<Inode, FsError> {
+        if path == SNAP_PREFIX {
+            return Ok(Inode::dir_default());
+        }
+        let (id, rel) = split_snap_path(path).ok_or(FsError::NotFound)?;
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_lookup(id, rel)
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel);
+            Err(FsError::NoDevice)
+        }
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        if path == SNAP_PREFIX {
+            return true;
+        }
+        let Some((id, rel)) = split_snap_path(path) else {
+            return false;
+        };
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_is_dir(id, rel)
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel);
+            false
+        }
+    }
+
+    fn read_at(&self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let (id, rel) = split_snap_path(path).ok_or(FsError::NotFound)?;
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_read(id, rel, offset, buf)
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel, offset, buf);
+            Err(FsError::NoDevice)
+        }
+    }
+
+    fn write_at(&self, _path: &str, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn append(&self, _path: &str, _data: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn truncate(&self, _path: &str, _len: u64) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn create(&self, _path: &str, _mode: u32) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn unlink(&self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn mkdir(&self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn rmdir(&self, _path: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn rename(&self, _old: &str, _new: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn chmod(&self, _path: &str, _mode: u16) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn symlink(&self, _target: &str, _link: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn mkfifo(&self, _path: &str, _mode: u16) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn hardlink(&self, _old: &str, _new: &str) -> Result<(), FsError> {
+        Err(FsError::ReadOnly)
+    }
+
+    fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        if path == SNAP_PREFIX {
+            let ids = crate::blkcache::snap_list();
+            let mut written = 0usize;
+            let mut emitted = 0usize;
+            for id in ids.iter().skip(start) {
+                let name = alloc::format!("{}\n", id);
+                if written + name.len() > out.len() {
+                    break;
+                }
+                out[written..written + name.len()].copy_from_slice(name.as_bytes());
+                written += name.len();
+                emitted += 1;
+            }
+            return (written, emitted);
+        }
+        let Some((id, rel)) = split_snap_path(path) else {
+            return (0, 0);
+        };
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_readdir(id, rel, start, out, false)
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel, start, out);
+            (0, 0)
+        }
+    }
+
+    fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+        if path == SNAP_PREFIX {
+            let ids = crate::blkcache::snap_list();
+            let mut written = 0usize;
+            let mut emitted = 0usize;
+            for id in ids.iter().skip(start) {
+                let name = alloc::format!("{}", id);
+                if written + name.len() + 10 > out.len() {
+                    break;
+                }
+                out[written] = 4; // DT_DIR
+                written += 1;
+                out[written..written + 8].copy_from_slice(&id.to_le_bytes());
+                written += 8;
+                out[written..written + name.len()].copy_from_slice(name.as_bytes());
+                written += name.len();
+                out[written] = b'\n';
+                written += 1;
+                emitted += 1;
+            }
+            return (written, emitted);
+        }
+        let Some((id, rel)) = split_snap_path(path) else {
+            return (0, 0);
+        };
+        #[cfg(feature = "redoxfs")]
+        {
+            crate::redoxfs_fs::snapshot_readdir(id, rel, start, out, true)
+        }
+        #[cfg(not(feature = "redoxfs"))]
+        {
+            let _ = (id, rel, start, out);
+            (0, 0)
         }
     }
 }
@@ -260,13 +465,33 @@ fn inode_to_stat(inode: Inode) -> Stat {
         ino: inode.ino,
         size: inode.size,
         is_dir: inode.is_dir(),
+        kind: inode.kind,
+        nlink: inode.nlink,
+        // dev/rdev 由后端门面补（见 FsBackend::stat）。
+        dev: 0,
+        rdev: 0,
         ctime: inode.ctime,
         mtime: inode.mtime,
         uid: inode.uid,
         gid: inode.gid,
-        // vfs Stat.mode 契约：纯权限位（类型由 is_dir 表达）。底层文件
+        // vfs Stat.mode 契约：纯权限位（类型由 kind 表达）。底层文件
         // 系统（redoxfs）的类型位编码在此剥离——vfs 与具体 FS 解耦。
         mode: inode.mode & 0o7777,
+    }
+}
+
+impl FsBackend {
+    /// 挂载实例 id：根卷=1，数据卷按磁盘号递增，伪挂载各占一个。
+    pub fn dev_id(&self, abs: &str) -> u32 {
+        match self {
+            FsBackend::Redox => crate::volumes::route(abs)
+                .map(|(disk, _, _)| 1 + disk as u32)
+                .unwrap_or(1),
+            FsBackend::Proc => 0x100,
+            FsBackend::Dev => 0x101,
+            FsBackend::Sys => 0x102,
+            FsBackend::Snap => 0x103,
+        }
     }
 }
 
@@ -282,7 +507,45 @@ impl FsBackend {
     }
 
     pub fn stat(&self, abs: &str) -> Result<Stat, Errno> {
-        FileSystem::lookup(self, abs).map(inode_to_stat).map_err(Errno::from)
+        FileSystem::lookup(self, abs)
+            .map(|inode| {
+                let mut st = inode_to_stat(inode);
+                st.dev = self.dev_id(abs);
+                st
+            })
+            .map_err(Errno::from)
+    }
+
+    /// 不跟随最后一段符号链接的 stat（lstat / AT_SYMLINK_NOFOLLOW）。
+    pub fn lstat(&self, abs: &str) -> Result<Stat, Errno> {
+        self.lookup_no_follow(abs).map(|inode| {
+            let mut st = inode_to_stat(inode);
+            st.dev = self.dev_id(abs);
+            st
+        })
+    }
+
+    /// 不跟随末段符号链接的 lookup（lstat/O_NOFOLLOW 用）。
+    pub fn lookup_no_follow(&self, abs: &str) -> Result<Inode, Errno> {
+        match self {
+            #[cfg(feature = "redoxfs")]
+            FsBackend::Redox => crate::redoxfs_fs::lookup_no_follow_path(abs)
+                .map_err(Errno::from),
+            _ => FileSystem::lookup_no_follow(self, abs).map_err(Errno::from),
+        }
+    }
+
+    /// 按 open-file node id 取元数据（unlink 后的 fstat）。不支持的 FS 回退。
+    pub fn stat_node_id(&self, abs: &str, node: u64) -> Result<Stat, Errno> {
+        let inode = match self {
+            #[cfg(feature = "redoxfs")]
+            FsBackend::Redox => crate::redoxfs_fs::stat_node_id_path(node)
+                .map_err(Errno::from)?,
+            _ => FileSystem::stat_node_id(self, node).map_err(Errno::from)?,
+        };
+        let mut st = inode_to_stat(inode);
+        st.dev = self.dev_id(abs);
+        Ok(st)
     }
 
     pub fn read_at(&self, abs: &str, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {

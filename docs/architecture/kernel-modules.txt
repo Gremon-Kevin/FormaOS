@@ -86,3 +86,5 @@ exfat_fs
 datafs
 # 包管理器（D3/C3 完成：写引擎/验签/事务均在 fpmd；内核只留只读快照与 exec 门）
 bundle
+# 协作式异步文件 I/O：显式 submit/cancel/completion；POSIX read/write 不变
+aio

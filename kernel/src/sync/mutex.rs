@@ -38,6 +38,27 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 
+/// 等待环检测：waiter 等 owner，owner 可能又在等另一把锁的 owner。
+/// 沿 `pi_waiting_on → lock_owner` 链上溯，回到 waiter 或重复节点即环。
+fn detect_wait_cycle(waiter: (u32, u32), owner: (u32, u32)) {
+    let mut cur = owner;
+    let mut seen = [(0u32, 0u32); PI_CHAIN_MAX_DEPTH as usize];
+    for depth in 0..PI_CHAIN_MAX_DEPTH {
+        if cur == waiter || seen[..depth as usize].contains(&cur) {
+            crate::sync::lockdep::report_wait_cycle(waiter, cur, depth);
+            return;
+        }
+        seen[depth as usize] = cur;
+        let Some(id) = crate::sched::pi_waiting_on_of(cur.0, cur.1) else {
+            return;
+        };
+        let Some(next) = lock_owner_of(id) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
 /// Adaptive spin budget: try this many fast acquisitions before parking.
 const ADAPTIVE_SPINS: u32 = 1024;
 
@@ -187,6 +208,17 @@ impl<T> Mutex<T> {
     /// result is `Parked`; the caller returns through its trap boundary and
     /// retries after wakeup.
     pub fn lock(&self) -> MutexAcquire<T> {
+        // IRQ 上下文绝不能 park（没有可恢复的 trap frame）。这里不是
+        // “顺手兼容”：真在 IRQ 里走到 lock() 已经是规则违反，先报出来，
+        // 再退到纯自旋路径保证不把中断处理程序切走。
+        if crate::sync::lockdep::in_irq() {
+            crate::sync::lockdep::report_blocking_in_irq(
+                crate::percpu::cpu_id(),
+                lock_id(self),
+                "Mutex::lock",
+            );
+            return MutexAcquire::Acquired(self.lock_spin());
+        }
         // Adaptive prefix (FreeBSD/XNU style): saves a scheduling
         // round-trip when the critical section is short.
         let mut spins = 0u32;
@@ -241,6 +273,14 @@ impl<T> Mutex<T> {
     /// This is deliberately separate from `lock()`: bootstrap and interrupt
     /// code has no resumable user trap frame and therefore must not park.
     pub fn lock_or_park(&self) -> MutexAcquire<T> {
+        if crate::sync::lockdep::in_irq() {
+            crate::sync::lockdep::report_blocking_in_irq(
+                crate::percpu::cpu_id(),
+                lock_id(self),
+                "Mutex::lock_or_park",
+            );
+            return MutexAcquire::Acquired(self.lock_spin());
+        }
         let mut inner = self.inner.lock();
         if self.try_acquire(&mut inner) {
             return MutexAcquire::Acquired(MutexGuard { mutex: self });
@@ -272,6 +312,7 @@ impl<T> Mutex<T> {
         // is itself parked elsewhere).
         crate::sched::set_pi_waiting_on(waiter.0, waiter.1, Some(lock_id(self)));
         if let Some(owner) = inner.owner {
+            detect_wait_cycle(waiter, owner);
             propagate_boost(owner, wprio, 0);
         }
         // 仍在持有 inner 时置 Blocked。owner 必须先拿到 inner 才能 unlock,

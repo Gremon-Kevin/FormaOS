@@ -4,56 +4,22 @@ use super::access::leaf_pte_ptr;
 use super::*;
 use crate::pmm::{alloc_kind, FrameKind};
 
-unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
-    let dst = alloc_kind(FrameKind::Table)?;
-    crate::pmm::count_table_page(1);
-    let destination = phys_win(dst) as *mut u64;
-    for index in 0..512 {
-        *destination.add(index) = 0;
-    }
-
-    let source = phys_win(src_phys) as *const u64;
+/// fork 时把一整棵用户子树变成 COW：叶 PTE 原样留在共享表里，写位清除、
+/// 加 PTE_COW，并为每个叶帧取一份本进程引用。页表页一个都不复制。
+unsafe fn share_subtree(table_phys: u64, level: u32) {
+    let table = phys_win(table_phys) as *mut u64;
     for index in 0..512usize {
         if level == 4 && index >= 256 {
-            // 内核高端物理映射区：直接共享内核条目（不克隆、保持 supervisor）。
-*destination.add(index) = *source.add(index);
             continue;
         }
-        // 教训(2026-10-10 fork 偷帧根因)：这里曾有一个
-        // 「level==3 && index==3 → 原样共享」捷径，前提是"PDPT[3] 恒为内核
-        // MMIO 嫁接"——不成立：随机化的用户库/窗口区同样会落在某个 PML4 槽位
-        // 的 PDPT[3]（现场：shell lib 区 0x7180_c000_0000 = PML4[227].PDPT[3]）。
-        // 捷径把父进程活 PD 整页共享且不计引用，子进程 exec/exit teardown 对它
-        // free_table_frame → 静默 dec 1→0 + free(refs==0) + 转手（三步全躲过
-        // PMM 探针，仅周期审计 kind=1 能抓到）→ 父进程整 GB 范围变垃圾 PDE。
-        // 真正的 MMIO 嫁接（PML4[0] 的 PDPT[3] = MMIO_PD）带 PTE_KSHARED
-        // （见 vmm_user::create_user_pd），走下方 KSHARED 分支原样共享；
-        // 普通用户 PDPT[3] 必须递归克隆出全新 PD，teardown 才能各归各位。
-        let entry = *source.add(index);
+        let entry = *table.add(index);
         if entry & PTE_PRESENT == 0 {
             continue;
         }
-        if entry & PTE_HUGE != 0 || entry & PTE_KSHARED != 0 {
-            // 越权教训(2026-10-10 dump 取证):此前 `entry | PTE_USER` 给克隆
-            // 增设 U 位——父树 identity 2MB 大页是 supervisor(create_user_pd
-            // 显式 `& !PTE_USER`),克隆后却成 0x1e7/0x187(父树 0x1e3/0x183),
-            // fork 子进程可经自身页表直写全部 RAM/内核。USER_BASE=4GB,低位
-            // identity 区永远不可能有合法用户映射。共享必须原样保留父级
-            // U/S:用户自有 HUGE|SHM extent 本带 U(不受影响),identity 与
-            // MMIO 嫁接保持 supervisor。
-            *destination.add(index) = entry;
-            // Huge-SHM extents (window/console buffers via
-            // map_user_huge_frame) hold one PMM reference per 4-KiB
-            // constituent, and free_subtree decs every constituent at
-            // teardown — so the forked child MUST take its own references.
-            // The verbatim copy without them let each forked child
-            // exec/exit silently dec the parent's live window frames to
-            // zero (dec 1→0 + free of refs==0 + re-hand are all
-            // probe-silent), after which glyph rendering kept writing
-            // through the dead mapping into re-handed pages: heap text
-            // smeared into a live page directory (run-8 "GARBAGE lvl2" +
-            // TBLREFS refs=0 + HUGESHM refs 0/0/0 signatures).
-            if level == 2 && entry & PTE_SHM != 0 {
+        if entry & (PTE_HUGE | PTE_KSHARED) != 0 || entry & PTE_USER == 0 {
+            // 大页/KSHARED/内核嫁接项：原样共享，不参与 COW（与旧
+            // clone_subtree 的语义一致）。Huge-SHM 每个 4K 组成帧各持一份引用。
+            if level == 2 && entry & PTE_HUGE != 0 && entry & PTE_SHM != 0 {
                 let base = entry & ADDR_MASK;
                 for page in 0..512u64 {
                     crate::pmm::inc_refcount(base + page * crate::pmm::PAGE_SIZE as u64);
@@ -62,43 +28,52 @@ unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
             continue;
         }
         if level == 1 {
-            // 内核 supervisor 叶子（恒等映射/直映射残留）绝不能 COW，更不能
-            // 加 PTE_USER：否则子进程 CR3 下这些页变成"只读用户页"，中断
-            // 投递写 rsp0 栈 → #PF while delivering → #DF → triple fault。
-            // 原样共享即可，teardown 的 free_subtree 也会跳过无 PTE_USER 项。
-            if entry & PTE_USER == 0 {
-                *destination.add(index) = entry;
-                continue;
-            }
             let frame = entry & ADDR_MASK;
             if entry & PTE_SHM != 0 {
-                // POSIX-style shared memory stays shared across fork. It must
-                // not acquire PTE_COW or parent and child will silently write
-                // private copies of the same region.
-                *destination.add(index) = entry | PTE_USER;
+                // MAP_SHARED 跨 fork 保持共享，不能加 COW。
                 crate::pmm::inc_refcount(frame);
                 continue;
             }
             let cow = (entry & !PTE_WRITABLE) | PTE_COW | PTE_USER;
-            *(phys_win(src_phys) as *mut u64).add(index) = cow;
-            *destination.add(index) = cow;
+            *table.add(index) = cow;
             crate::pmm::inc_refcount(frame);
         } else {
-            // 非叶层的 supervisor 表项 = 内核嫁接/恒等映射的共享子表：
-            // 原样共享，不克隆（teardown 按同一规则跳过）。
-            if entry & PTE_USER == 0 {
-                *destination.add(index) = entry;
-                continue;
-            }
-            let child = match clone_subtree(entry & ADDR_MASK, level - 1) {
-                Some(child) => child,
-                None => {
-                    crate::pmm::free_table_frame(dst);
-                    return None;
-                }
-            };
-            *destination.add(index) = child | (entry & 0xFFF) | PTE_USER;
+            share_subtree(entry & ADDR_MASK, level - 1);
         }
+    }
+}
+
+unsafe fn clone_subtree(src_phys: u64, level: u32) -> Option<u64> {
+    debug_assert_eq!(level, 4);
+    let dst = alloc_kind(FrameKind::Table)?;
+    crate::pmm::count_table_page(1);
+    let source = phys_win(src_phys) as *const u64;
+    let destination = phys_win(dst) as *mut u64;
+    for index in 0..512usize {
+        if level == 4 && index >= 256 {
+            // 内核高端物理映射区：直接共享内核条目（不克隆、保持 supervisor）。
+            *destination.add(index) = *source.add(index);
+            continue;
+        }
+        let entry = *source.add(index);
+        if entry & PTE_PRESENT == 0 {
+            *destination.add(index) = 0;
+            continue;
+        }
+        if entry & (PTE_HUGE | PTE_KSHARED) != 0 || entry & PTE_USER == 0 {
+            // 非用户映射（恒等映射/MMIO 嫁接/KSHARED）原样共享。
+            *destination.add(index) = entry;
+            continue;
+        }
+        // 用户子树：父子共享同一棵页表，只做叶级 COW。
+        share_subtree(entry & ADDR_MASK, 3);
+        let child = entry & ADDR_MASK;
+        crate::pmm::inc_refcount(child);
+        let shared = entry | PTE_TABLE_SHARED;
+        // 父进程也标记共享：它下一次改 PTE 同样要先私有化，否则会写穿
+        // 到子进程。标记放在父 root（私有表）里。
+        *(phys_win(src_phys) as *mut u64).add(index) = shared;
+        *destination.add(index) = shared;
     }
     Some(dst)
 }
@@ -142,7 +117,7 @@ pub enum CowResult {
 pub fn cow_fault(pd: &UserPageDir, fault_virt: u64) -> CowResult {
     let handled = unsafe {
         under_kern_pd(|| {
-            let pte_ptr = match leaf_pte_ptr(pd.phys, fault_virt) {
+            let pte_ptr = match super::user::private_leaf_pte(pd.phys, fault_virt) {
                 Some(pointer) => pointer,
                 None => return CowResult::NotCow,
             };

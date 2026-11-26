@@ -6,7 +6,15 @@ module.exports = {
   desc: 'socket ABI：bind/sendto(loopback)/recvfrom/connect + AF_UNIX',
   async run() {
     await require('../testlib').stopAllVms();
-    const vm = new Vm({ reuse: false });
+    // netstack 是唯一协议栈 owner；loopback 也在其中。给它一块 virtio-net
+    // 以便 net0 环完成 attach（纯 loopback 也走同一个 netstack 循环）。
+    const vm = new Vm({
+      reuse: false,
+      extra: [
+        '-netdev', 'user,id=net0',
+        '-device', 'virtio-net-pci,netdev=net0',
+      ],
+    });
     await vm.start();
     await vm.line('nettest', { wait: false });
     let done = false;

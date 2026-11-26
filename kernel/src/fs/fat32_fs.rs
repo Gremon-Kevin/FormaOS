@@ -452,13 +452,16 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
                 }
                 let name = entry.file_name();
                 let is_dir = entry.is_dir();
-                let needed = name.len() + if typed { 2 } else { 1 };
+                let needed = name.len() + if typed { 10 } else { 1 };
                 if written + needed > out.len() {
                     break;
                 }
                 if typed {
                     out[written] = if is_dir { 4 } else { 8 };
                     written += 1;
+                    // FAT 没有稳定 inode：0 让 VFS 回退到路径哈希。
+                    out[written..written + 8].copy_from_slice(&0u64.to_le_bytes());
+                    written += 8;
                 }
                 out[written..written + name.len()].copy_from_slice(name.as_bytes());
                 written += name.len();

@@ -20,10 +20,11 @@
 | Architecture review / known defects | `docs/architecture-review-2026-10-26.md` |
 | AHCI, keyboard, RTC, VGA | source: `kernel/src/platform/`, `kernel/src/graphics/` |
 | devmgr, service managers, TTY | `docs/modules/devmgr-design.md`, `docs/modules/service-architecture.md`, `docs/modules/tty-design.md` |
-| devmgr/sysmgr 前台管理 TUI | `docs/design-proposals/0007-management-tui.md` |
+| 全屏 TUI 组件库 textkit | `docs/modules/textkit.md`, `docs/design-proposals/0008-textkit.md` |
+| devmgr/sysmgr 前台管理 TUI | `docs/design-proposals/0007-management-tui.md`, `docs/modules/textkit.md` |
 | GDB stub debugging | `docs/modules/gdb-stub-design.md` |
 | User programs, libc/libsystem | source: `userspace/`, `drivers/` |
-| 系统配置工具 `config`（TUI/批处理、用户变量） | `docs/design-proposals/0006-system-config.md`, source: `userspace/tools/config/`, `userspace/libs/libconfig/` |
+| 系统配置工具 `config`（TUI/批处理、用户变量） | `docs/design-proposals/0006-system-config.md`, `docs/modules/textkit.md`, source: `userspace/tools/config/`, `userspace/libs/libconfig/` |
 
 ## Invariants
 

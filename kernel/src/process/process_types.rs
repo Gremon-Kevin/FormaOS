@@ -15,7 +15,9 @@ pub const DEFAULT_PATH: &[u8] =
 // -----------------------------------------------------------------------
 pub const PROC_NAME_LEN: usize = 64;
 /// Number of signals (1..=NSIG-1 valid; index 0 unused, POSIX-style).
-pub const NSIG: usize = 32;
+/// 64 位与 sig_pending/sig_blocked 的位图宽度一致：1..31 = 标准信号，
+/// 32..63 = SIGRTMIN..SIGRTMAX（Linux 数值）。
+pub const NSIG: usize = 64;
 
 // -----------------------------------------------------------------------
 // POSIX signal numbers (subset; Linux i386 values)
@@ -26,6 +28,11 @@ pub const SIGCHLD: u32 = 17;
 pub const SIGCONT: u32 = 18;
 pub const SIGSTOP: u32 = 19;
 pub const SIGTSTP: u32 = 20;
+pub const SIGXCPU: u32 = 24; // CPU time limit exceeded (RLIMIT_CPU soft)
+pub const SIGXFSZ: u32 = 25; // file size limit exceeded (RLIMIT_FSIZE)
+/// 实时信号区间（Linux 数值）：队列投递，不合并。
+pub const SIGRTMIN: u32 = 32;
+pub const SIGRTMAX: u32 = 63;
 
 /// Handler value meaning "default action" (SIG_DFL).
 pub const SIG_DFL: u64 = 0;
@@ -59,6 +66,14 @@ impl SigInfo {
     pub const fn user() -> Self {
         SigInfo { value: 0, code: SI_USER, sender: 0, uid: 0 }
     }
+}
+
+/// 实时信号队列项（SIGRTMIN..=SIGRTMAX）。标准信号仍只保留在
+/// `sig_info[sig]`（同号合并），实时信号逐条排队。
+#[derive(Clone, Copy)]
+pub struct QueuedSignal {
+    pub sig: u32,
+    pub info: SigInfo,
 }
 
 /// Per-process environment block size (bytes).  Holds nul-terminated
@@ -591,6 +606,8 @@ pub struct Process {
     /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
     /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
     pub sig_info: [SigInfo; NSIG],
+    /// 实时信号队列（标准信号不入队）。上限在内核投递点统一约束。
+    pub rt_queue: Vec<QueuedSignal>,
     /// POSIX mlock 的页粒度锁定区间（用户 VA，页对齐）。`mlockall` 仍用
     /// VMA_PINNED 整段标记；两者在 swap 路径上叠加生效。
     pub locked: Vec<(u64, u64)>,
@@ -679,6 +696,7 @@ impl Process {
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
         sig_info: [SigInfo::user(); NSIG],
+        rt_queue: Vec::new(),
         locked: Vec::new(),
         sig_flags: [0; NSIG],
         sig_altstack_sp: 0,

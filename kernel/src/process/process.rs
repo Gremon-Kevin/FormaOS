@@ -15,3 +15,20 @@ pub use table::{
 };
 pub use threads::{alive, list};
 pub use types::*;
+
+/// 当前进程的某个资源软上限。内核线程/未登记进程视为无限。
+pub fn current_rlimit(resource: u32) -> u64 {
+    let pid = crate::sched::current_pid();
+    with_process(pid, |p| p.rlimits[resource as usize].cur)
+        .unwrap_or(abi::resource::RLIM_INFINITY)
+}
+
+/// 给当前进程投递一个标准信号（置 pending 位，trap 出口统一分发）。
+/// SIGXFSZ 等由资源限制产生的信号走这里，不直接调调度器。
+pub fn raise_current_signal(sig: u32) {
+    if sig == 0 || sig as usize >= NSIG {
+        return;
+    }
+    let pid = crate::sched::current_pid();
+    let _ = with_process(pid, |p| p.sig_pending |= 1u64 << sig);
+}

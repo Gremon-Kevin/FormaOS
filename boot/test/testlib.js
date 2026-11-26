@@ -598,7 +598,9 @@ class Vm {
             '-trace', 'enable=usb_xhci_*',
             '-trace', 'enable=usb_kbd_*',
             // IOMMU：回答"设备 DMA 是否真的经过翻译 / 是否 fault"。
-            '-trace', 'enable=intel_iommu_*',
+            // QEMU 的事件名是 vtd_* / x86_iommu_*（不是 intel_iommu_*）。
+            '-trace', 'enable=vtd_*',
+            '-trace', 'enable=x86_iommu_*',
             '-trace', 'file=' + (process.env.FORMA_QEMU_TRACE_FILE
               || `boot/test/_xhci_trace_${process.env.FORMA_RUN_IDX || '0'}.log`),
           ]

@@ -220,10 +220,22 @@ SMAP/KPTI 仍未启用（见附录 B）。
 未修。
 
 **D5. fork 成本是 O(地址空间页表页)。**  
-`clone_subtree` 递归复制每一级页表。未修。
+已修（2026-11-26）：fork 不再逐级复制用户页表。`clone_subtree` 只分配根
+PML4，把用户子树整棵共享并打 `PTE_TABLE_SHARED`；叶 PTE 原地置 COW +
+叶帧引用（O(实际映射页)）。任一进程第一次改该子树（COW 缺页/mmap/mprotect/
+unmap/swap 提交）时，`ensure_table` 只按路径浅拷贝每层一张表（写时克隆，
+不复制整棵子树）；teardown
+按共享顶层引用计数，最后一个属主统一退休整棵旧表。`forktest`/`pagestress`
+覆盖。
 
 **D6. 回收在进程表锁内同步执行。**  
-`swap_out_pass` 在进程表锁内压缩/换出，没有水线/后台回收。未修。
+已修（2026-11-25）：`swap_out_pass` 拆成「收集候选页（持写门）→ 压缩（不持
+进程表锁）→ 提交（重持写门逐页重验）」三段，压缩/换出 I/O 不再占着写门。
+已补（2026-11-26）：PMM 空闲帧低/高水线（1/32、1/16，保底 2 MiB）；
+调度器 idle 路径调用 `vmm::reclaim_if_low()`，低于低水位才执行一轮 pass，
+速率限制 200 ms（危急 50 ms），单 pass 互斥；`/proc/meminfo` 暴露
+`SwapUsed/SwapMax/ReclaimPasses/ReclaimPages`。仍由空闲 CPU 承担，不新增
+内核回收线程。
 
 ### 3.6 E. VFS/文件系统
 
@@ -234,19 +246,32 @@ SMAP/KPTI 仍未启用（见附录 B）。
 `read_at(path, offset)` + `read_at_node_id`。未修。
 
 **E3. 打开文件没有独立身份。**  
-`Fd` 缓存绝对路径 + node_id；unlink 后 fd 失效；cwd 存路径字符串。未修。
+根卷已修（2026-11-25）：`Fd` 缓存 node_id，unlink 后 `fstat/read/write` 走
+node id。数据卷已修（2026-11-26）：卷内 node id 编码盘号（高位标签 +
+bit62..32 盘号 + 低 32 位卷内 id），`stat_node_id`/`read|write_at_node_id`/
+`open_node` 都按卷解码；`getdents` 的 `readdir_typed` 直接带稳定 ino（RedoxFS
+带卷标签，FAT/服务目录给 0 由 VFS 回退路径哈希），不再逐项 lookup。
+cwd 仍是路径字符串。
 
 **E4. 写后缓冲是“为一个 FS 打的 VFS 补丁”。**  
 VFS 硬编码 `FsBackend::Redox`，一致性矩阵复杂。未修。
 
 **E5. `/dev` `/sys` 是内核 VFS 对用户服务的同步 RPC。**  
-`ServiceFs` 每次操作都跨地址空间等待。未修。
+已部分优化（2026-11-26）：增加 stat/exists/is_dir/open_check 的 50 tick
+短 TTL 缓存，重复查询不再每次跨地址空间。等待仍是回复端口事件 + 有界
+重放。尝试过 `KIND_SVC_RPC` 完成槽无重放，但在 SMP 下会造成 dynlinker /
+login 偶发读不到 `libsystem.so` 或 `/Config/accounts/passwd`，已回退；
+在定位清楚 scheduler/完成槽跨核恢复前不启用。
 
 **E6. 目录项与 stat 是假的 POSIX。**  
-40 字节 stat、伪造 `d_ino`、getdents 单次 1 KiB。未修。
+已修（2026-11-25/26）：新增 `SYS_STATX/FSTATX/FSTATATX`（稳定 ino、nlink、
+类型、dev/blocks、uid/gid、三种时间）；`readdir_typed` wire 为
+`[dtype][ino u64][name]\n`，getdents 不再逐项 lookup；目录缓冲仍按 1 KiB
+分片返回，由调用方循环取完。
 
 **E7. open flags 只有 8 位。**  
-无 `O_DIRECTORY/O_NOFOLLOW/O_PATH/O_TMPFILE`；CLOEXEC/NONBLOCK 在 rights 位。未修。
+位宽未变；`O_DIRECTORY`/`O_NOFOLLOW` 已实现（2026-11-25）。`O_PATH/O_TMPFILE`
+明确不在 Forma ABI 范围；CLOEXEC/NONBLOCK 继续走 rights 位。
 
 ### 3.7 F. IPC 与进程
 
@@ -262,7 +287,12 @@ socket 本体是记录队列端口；loopback 在核内，其余经 `net0-req` �
 `RECVMSG/SENDMSG/SOCKETPAIR` 未实现。未修。
 
 **F4. 信号能力有限。**  
-NSIG=32，无 siginfo/sigaltstack/实时信号。未修。
+已修（2026-11-26）：`NSIG=64`（1..31 标准、32..63 SIGRTMIN..SIGRTMAX）；
+实时信号逐条入队（每进程上限 128，溢出 `sigqueue` 返回 EAGAIN；kill 满队
+允许丢弃），标准信号仍合并；`sigprocmask` 位图扩到 64 位并与 libsystem
+`sigset_t.__val[0]` 对齐；`siginfo/sigaltstack/sigqueue` 保留。
+剩余：`sa_mask` 在 handler 入口的自动阻塞、`SA_RESTART` 的完整矩阵仍按
+现有单信号模型处理。
 
 **F5. 内核知道动态链接器。**  
 10 个 `SYS_RTLD_*` 让内核参与库页映射、TLS、epoch、fini。未修。
@@ -294,21 +324,33 @@ IRQ 上下文 `try_with_table` 拿不到锁就跳过。未修。
 6 个 kmod + 1 个用户驱动。未修。
 
 **H3. 启动流程是硬编码顺序脚本。**  
-根挂载失败只 warning；无 initramfs/恢复/A-B。未修。
+已部分修（2026-11-26）：root mount 失败重试 3 次后进入串口 recovery
+控制台（retry/continue/reboot/poweroff）。快照式 A/B 已落地（见附录 F）：
+`boot_update_begin` 给当前良好状态打快照，`boot_update_commit` 给新状态
+打快照并标 pending，启动自检 `boot_confirm`；连续两次未确认自动回退上一
+快照。默认 GPT 布局不变；独立 initramfs 镜像
+`boot/image/initramfs.cpio` 已编入内核，rootfs 不可用时执行其 `/init`
+脚本（recovery/retry/reboot/poweroff）。bootloader 也内嵌了独立 recovery
+控制台（F8/串口 `R`），内核加载失败时自动进入，不依赖内核。
 
 **H4. 平台支持仍是 QEMU 优先。**  
-保留 8259 EOI、硬编码 IRQ、无 x2APIC/MSI-X 抽象/电源管理。未修。
+已部分修（2026-11-26）：x2APIC 检测/启用（MSR 寄存器路径）；MSI-X 已有
+内核用户驱动表项配置（`SYS_UDRV_IRQ_SUBSCRIBE`）与 xHCI MSI 路径。
+保留 8259 EOI、硬编码 IRQ；电源管理仍是最小集。
 
 ### 3.10 I. ABI、用户态与工程
 
 **I1. ABI 有 31 个“幽灵调用”。**  
-`SYS_GETRANDOM`、`SYS_BRK`、`SYS_GETRLIMIT`、`SYS_PRLIMIT64`、`SYS_SYSCONF`、
-`SYS_SET_TID_ADDRESS`、`SYS_SOCKETPAIR`、`SYS_SENDMSG`、`SYS_RECVMSG`、`SYS_GETIFADDRS`、
-`SYS_IF_NAMETOINDEX`、`SYS_BLK_FLUSH`，以及全部 `SYS_CAP_*`（除 close/clone/get_type/
-clone_rights）、`SYS_SANDBOX_*`、`SYS_AUDIT_*`、`SYS_CRED_*`、`SYS_GROUP_*`、
-`SYS_SECUREBITS`、`SYS_PRIVILEGE_DROP`。后续补了 `GETRANDOM/CAP_*/SANDBOX_*/AUDIT_*/CRED_GET/
-PRIVILEGE_DROP/GETRLIMIT/PRLIMIT64`，仍有 `BRK/SYSCONF/SET_TID_ADDRESS/SOCKETPAIR/SENDMSG/
-RECVMSG/GETIFADDRS/IF_NAMETOINDEX/BLK_FLUSH` 等未实现。
+已清零（2026-11-26）：
+- 补实现并接 dispatch：`BRK`（64 位 program break）、`SYSCONF`、`SET_TID_ADDRESS`、
+  `SENDMSG`、`RECVMSG`、`SOCKETPAIR`（真 AF_UNIX 双端本地流：send 直投对端
+  rx 端口，close 唤醒 EOF）、`IF_NAMETOINDEX`（`lo` → 1，其余 ENODEV）；
+- 删除 Forma 不采用的声明并保留号段注释：`CAP_CREATE`（848）、
+  `CRED_SET/GROUP_GET/GROUP_SET/SECUREBITS`（866–869，分别由 SETRESUID/
+  SETRESGID + SETGROUPS/GETGROUPS 覆盖）、`GETIFADDRS`（666，接口表属于
+  用户态 netstack）。
+`enosys` 增加 socketpair / brk / sysconf / set_tid_address / if_nametoindex
+回归；不再有“声明着但永远 ENOSYS”的常量。
 
 **I2. 编号自称“不沿用外部内核”，实际 63% 是私有号段。**  
 `abi/src/lib.rs:16-18` 声称按 Forma 子系统分块，但 93 个低号调用明显是 Linux i386 编号；
@@ -473,3 +515,146 @@ README BIOS→UEFI、tty 372→736、sysmgr `schedstat=349`→752、init/sysmgr 
   仍未完成：VFS RPC 结果解析仍重放一次；`nanosleep` 保留重放（login/tty
   语义）。
 - **V9 剩余**：内核 kmod 仍 ring-0；无 KPTI。
+
+---
+
+## 附录 D：2026-11-25 收尾（V2 / V4 / 三个正确性缺陷）
+
+已落地：
+
+- **V2 稳定文件身份 + stat/dents/flags**：
+  - 新增 `SYS_STATX` / `SYS_FSTATX` / `SYS_FSTATATX`（942–944）与
+    `abi::Statx`（ino/size/blocks/dev/rdev/nlink/mode/kind/blksize/uid/gid/
+    三种时间）。旧 40 字节 `SYS_STAT_META/FSTAT_META` 保留兼容。
+  - `stat` 的 ino 来自后端 inode（RedoxFS `node.id()`），`fstat` 在 unlink
+    后仍按 open-file node id 取元数据；`lstat`/`AT_SYMLINK_NOFOLLOW` 走
+    具体的 no-follow lookup，不再被 trait 默认方法内联成 follow。
+  - `getdents` 保留 `d_type`（目录/普通/符号链接）并用后端 inode 作为
+    `d_ino`；小缓冲的部分目录项会 rewind 未编码后缀。
+  - 内核 open 实现 `O_DIRECTORY`（非目录 → ENOTDIR）与 `O_NOFOLLOW`
+    （末段链接 → ELOOP）；`O_PATH/O_TMPFILE` 是 Linux 专有项，不在 Forma
+    ABI 范围。
+  - 新增 `userspace/tests/statprobe` + `boot/test/cases/statprobe.js`：
+    stat/fstat 一致、nlink、lstat/stat、O_DIRECTORY/O_NOFOLLOW、d_type、
+    unlink 后 fstat、`msync` 范围写回。
+- **V4 页缓存收尾**：
+  - `msync(addr,len)` 只写回区间覆盖的文件 `MAP_SHARED` 页（仍映射的页也
+    写回，只在 refcount≤1 时释放缓存条目）；`MS_SYNC` 再落块层。
+  - `fsync(fd)` 先落本 fd 写后缓冲，再写回该 node 的共享页，最后块层回写。
+    块层没有文件→块映射，全局块回写保留（语义正确，后续可按 inode 记账）。
+- **RLIMIT_DATA/STACK/CPU（2026-11-25）**：
+  - 匿名私有 `mmap` 检查 `RLIMIT_DATA`（超限 ENOMEM）；`exec` 按
+    `RLIMIT_STACK` 决定栈页数（默认 8 MiB），fork 继承 rlimits；
+  - 调度 tick 每秒检查一次 `RLIMIT_CPU`：soft 到点置 `SIGXCPU`，hard 到点
+    置 `SIGKILL`（`rlimprobe` 覆盖 DATA/STACK/CPU）。
+- **fork 稀疏页表**：`clone_subtree` 先探测子树是否有 present 项，空子树
+  直接返回 0，不再为空洞分配页表页；根层仍复制内核高半区。
+- **V17 设备侧独立 IOVA（2026-11-26）**：QEMU trace 事件名是 `vtd_*`；
+  定位到 context entry 编码错误——DID 应在 bits 23:8、AW 应在 bits 2:0
+  （1=39-bit/3-level）。修正后 `netdrv` 默认 `iommu_platform=on` 端到端
+  通过，identity 域同步修正为 `(1<<8)|1`。
+- **三个正确性缺陷**：
+  - `SYS_BLK_FLUSH` 补 dispatch（`vfs::flush_all` + `blkcache::flush`），
+    与 libsystem `blk_flush()`/`fsmod` 的消费者对齐。
+  - panic 广播 NMI 停核：`apic::panic_stop_others()` 置 `PANIC_STOP` 并写
+    ICR（NMI + all-excluding-self）；AP 的 `exc_nmi` 见到标记后 `cli;hlt`。
+  - `copy_*_user` 在进程读锁内钉住物理帧（`pmm::try_inc_refcount`），锁外
+    拷贝后再 `dec`（归零则 `free_frame`）；PMM refcount 改为原子 CAS，
+    避免每页抢全局 PMM 锁拖慢服务启动。
+
+验证（2026-11-25）：`hello / shell / shscript / fputest / fsmod / stdtest /
+asynctest / statprobe` 8/8 PASS；`node build.js check` 通过。
+
+仍开放（非本批）：
+
+- 内核 kmod 仍 ring-0（按主机控制器定案）；无 KASAN。
+- 完整 continuation/用户态 resmgr 式异步 VFS 仍未做；service RPC 已去掉
+  syscall 重放，但普通调用仍阻塞线程。
+- 物理 GPT A/B 双分区未做；已用块层快照实现回滚 + 同时可见只读视图。
+
+工程化（2026-11-26）：
+
+- `tools/ci.js`：`build.js check` + 快速 QEMU 回归（默认
+  `hello/statprobe/rlimprobe/shell`）。
+- `userspace/tests/sysfuzz`：随机 fd/路径/长度/空指针参数探测；子进程
+  可被信号杀死，内核必须存活。
+
+---
+
+## 附录 F：2026-11-26 P1 收尾 + P2 信号
+
+### P1：功能与语义缺口
+
+1. **fork 页表级 COW（D5）**：`vmm_cow::clone_subtree` 只建根表，用户子树
+   整棵共享（`PTE_TABLE_SHARED`），叶 PTE 原地 COW + 叶帧引用；首次结构
+   写入由 `ensure_table` 按路径浅拷贝每层一张表。所有叶 PTE 写路径（COW 缺页、mmap、
+   mprotect、munmap、swap 提交/换入）都经 `private_leaf_pte`/`ensure_table`
+   私有化；teardown 用共享顶层引用计数，最后属主退休整棵旧表。fork 成本从
+   O(页表页) 降到 O(实际映射页) + O(1) 页表页。
+2. **swap 水线 + 后台回收（D6）**：低水位 = 总帧/32（≥2 MiB），高水位 =
+   总帧/16；调度器 idle 路径 `reclaim_if_low()`，低水位才跑一轮三段式
+   pass，200 ms 限速（危急 50 ms），单 pass 互斥。`/proc/meminfo` 增加
+   `SwapUsed/SwapMax/ReclaimPasses/ReclaimPages`。
+3. **RLIMIT_FSIZE**：`vfs_io::write/ftruncate` 在建文件大小前检查软上限，
+   超限返回 `EFBIG` 并投递 `SIGXFSZ`；`sys_write` 不再把所有 VFS 错误折叠
+   成 EIO（保留 EFBIG/ENOSPC…）。`rlimprobe` 覆盖 write/ftruncate + handler。
+4. **数据卷稳定 inode**：卷内 TreePtr id 编码盘号（bit63 标签 + bit62..32
+   盘号 + 低 32 位 node），`stat_node_id`/`read|write_at_node_id`/`open|close_node`
+   按卷解码；`readdir_typed` 直接带 ino（`[dtype][ino u64][name]\n`），
+   getdents 不再逐项 lookup。unlink 后数据卷 fstat 可用。
+5. **ABI 幽灵调用清零**：`BRK/SYSCONF/SET_TID_ADDRESS/SENDMSG/RECVMSG/
+   SOCKETPAIR/IF_NAMETOINDEX` 补实现并 dispatch；`CAP_CREATE`、
+   `CRED_SET/GROUP_GET/GROUP_SET/SECUREBITS`、`GETIFADDRS` 删除声明并
+   保留号段注释。socketpair 是内核 AF_UNIX 双端本地流，不再是 mock fd。
+
+### P2：架构/性能
+
+6. **实时信号**：`NSIG=64`、`SIGRTMIN/MAX=32/63`；实时信号每进程队列
+   （上限 128，溢出 EAGAIN），标准信号仍合并；`sigprocmask` 掩码扩到
+   64 位。`enosys` 覆盖“阻塞中排两条 RT → 解除后两条都送达”。
+7. **SMP 负载均衡 / per-CPU slab**：已在位（`sched::steal_work` 空闲窃取、
+   `mm::heap` per-CPU magazine + 大对象尺寸类），本轮未改。
+8. **clock_nanosleep 语义**：libsystem 按 POSIX 返回错误号本身（EINTR=4，
+   不设 errno/-1）；修复 std `thread::sleep` 在信号打断时 panic。
+9. **lockdep 下一层**：堆上动态锁按“类型 + 获取点”建类（静态锁仍按地址）；
+   Mutex park 增加等待环检测（waiter→owner→pi_waiting_on→owner 链，回到
+   waiter/重复节点即报 `Sync 0x20`）。完成槽等待仍未建生产者边。
+10. **x2APIC + 启动恢复**：CPUID 检测 x2APIC 后切 IA32_APIC_BASE.EXTD，
+   LAPIC 寄存器统一走 MSR（SVR/EOI/ICR/LVT/timer/ISR），AP 初始化时置
+   本核 EXTD；root mount 失败重试 3 次后进入串口 recovery 控制台
+   （retry/continue/reboot/poweroff），等价于内置 initramfs 恢复路径。
+11. **快照式 A/B + 同时可见视图 + initramfs**：
+    - 块层超级块尾部保存 `boot_active/boot_prev/boot_pending/boot_tries`；
+    - `SYS_BOOT_UPDATE_BEGIN` 给当前已知良好状态打快照；
+    - `SYS_BOOT_UPDATE_COMMIT` 给更新后状态打快照并置 pending；
+    - 启动自检通过后 `SYS_BOOT_CONFIRM` 清 pending；
+    - `redoxfs_fs::mount` 在打开 FS 前调用 `boot_preflight`：pending 槽
+      连续两次启动未确认，自动 `snap_restore(prev)` 并回退。
+    - 仍是“回滚式快照”用于 A/B 启动确认；另有**只读可见视图**：
+      `SYS_SNAP_VIEW_OPEN/READ/CLOSE` 同时保留当前根 FS 读写，block 层
+      按视图返回快照时点的旧块（写路径把 CoW 旧内容同步进视图），
+      RedoxFS 为视图开独立只读实例；路径视图
+      `/State/snapshots/<id>/...` 可直接读写工具访问（写 → EROFS）。
+      最多 4 个快照视图并行，连同当前根 FS 同时可见 5 个时点。
+    - **initramfs / recovery**：`boot/image/initramfs.cpio` 是独立 newc
+      cpio 镜像，kernel 内置解析器在 rootfs 失败时执行 `/init` 脚本
+      （`echo/recovery/retry/reboot/poweroff`）。另有一套 **bootloader 内嵌
+      recovery 控制台**（F8 或串口 `R`，命令：boot/menu/reboot/shutdown/
+      cat/clear），在内核加载失败时自动进入；它不依赖内核/rootfs。
+    - **service RPC**：保留事件驱动回复端口 + 有界重放；新增元数据短
+      TTL 缓存。无重放完成槽在 SMP 下会破坏 login/dynlinker，已回退。
+    - **异步文件 I/O**：`SYS_AIO_SUBMIT/CANCEL/POLL`，显式 offset 的
+      read/write；提交时写数据拷入内核，完成记录
+      `[id][result][op]` 发到 completion port。空闲 CPU 和 `aio_poll`
+      都会驱动队列；普通 POSIX read/write 不变。readiness 仍用 poll/select。
+    - **/dev /sys 元数据缓存**：stat/exists/is_dir/open_check 50 tick
+      （500ms）短 TTL 缓存，直接消掉重复跨地址空间 RPC；热插拔靠 TTL
+      失效。
+
+**仍未做**：磁盘布局内的物理 A/B 双分区（需要 bootloader/GPT 契约变更）；
+完整 continuation/用户态 resmgr 式异步 VFS（当前已有显式 AIO + service
+元数据缓存，但普通 POSIX 调用仍阻塞线程、service 等待仍有重放）。
+
+验证（2026-11-26）：`hello / forktest / pagestress / statprobe / rlimprobe /
+enosys / sigqueueprobe / sigintrprobe / devmgr_tui` 全部 PASS；
+`node build.js check` 通过。

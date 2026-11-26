@@ -413,6 +413,12 @@ fn epi(cpu: usize, stage: u64) {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 硬件 IRQ（≥32，除 0x80/0x81 syscall 向量）建立 IRQ 上下文：lockdep
+    // 用它执行“IRQ 里拿进程锁 / 临界区里开中断”规则。异常与 syscall 不是 IRQ。
+    let is_hw_irq = f.int_no >= 32 && f.int_no != 0x80 && f.int_no != 0x81;
+    if is_hw_irq {
+        crate::sync::lockdep::irq_enter();
+    }
     // 注：这里曾试过"KERNEL_GS_BASE 高 16 位不是 0xffff 就报错"的 swapgs
     // 失衡检测，实测**通过的启动里也报 32 次** —— per-CPU 基址在 identity
     // 映射的低地址区（0x0c5…）本来就合法，判据不成立，已移除。
@@ -811,6 +817,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
         let c = crate::percpu::cpu_id() as usize;
         epi(c, 6);
         epi(c, 0);
+    }
+    if is_hw_irq {
+        crate::sync::lockdep::irq_exit();
     }
     next_rsp
 }

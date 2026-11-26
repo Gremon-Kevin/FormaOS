@@ -61,6 +61,7 @@ fn map_vfs_errno(err: vfs::Errno) -> i32 {
         vfs::Errno::EEXIST => EEXIST,
         vfs::Errno::EISDIR => EISDIR,
         vfs::Errno::ENOTDIR => ENOTDIR,
+        vfs::Errno::ELOOP => ELOOP,
         vfs::Errno::EBADF => EBADF,
         vfs::Errno::EINVAL => EINVAL,
         vfs::Errno::ENOSPC => ENOSPC,
@@ -372,9 +373,7 @@ pub(super) fn sys_umask(mask: u32) -> i32 {
 }
 
 pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, out_ptr: u64, flags: u32) -> i32 {
-    // std uses AT_SYMLINK_NOFOLLOW for directory-entry metadata.  FormaOS
-    // currently has no distinct symlink traversal policy, so accept it and
-    // return the same inode metadata as the regular stat path.
+    // 旧 40 字节接口保留兼容；AT_SYMLINK_NOFOLLOW 走 lstat 语义。
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return EINVAL;
     }
@@ -384,7 +383,12 @@ pub(super) fn sys_fstatat(dirfd: i32, path_ptr: u64, out_ptr: u64, flags: u32) -
         Err(e) => return e,
     };
     let name = core::str::from_utf8(&path[..len]).unwrap_or("");
-    match vfs::stat(name) {
+    let r = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        vfs::lstat(name)
+    } else {
+        vfs::stat(name)
+    };
+    match r {
         // The Forma libc passes a 40-byte FileMeta scratch buffer here, then
         // expands it into its public libc::stat layout itself.
         Ok(st) => copy_meta(out_ptr, st),
@@ -1461,8 +1465,14 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                             break; // 后端短写:POSIX 允许,按已写量返回
                         }
                     }
-                    Err(_) => {
-                        return if total > 0 { total as i32 } else { EIO };
+                    Err(e) => {
+                        // 保留 POSIX errno（EFBIG/ENOSPC…）；此前一律折叠成
+                        // EIO，RLIMIT_FSIZE 的 EFBIG 永远到不了用户。
+                        return if total > 0 {
+                            total as i32
+                        } else {
+                            map_vfs_errno(e)
+                        };
                     }
                 }
             }
@@ -1482,6 +1492,18 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
         }
         CapObject::PortRecv(_) => EBADF,
         CapObject::Socket(idx) => {
+            // AF_UNIX socketpair：本地投递，不经过 netstack。
+            if crate::socket::socket_domain(idx) == crate::socket::AF_UNIX {
+                let n = len.min(4096) as usize;
+                let mut kbuf = [0u8; 4096];
+                if copy_from_user(buf_ptr, &mut kbuf[..n]).is_err() {
+                    return EFAULT;
+                }
+                return match crate::socket::unix_send(idx, &kbuf[..n]) {
+                    Ok(()) => n as i32,
+                    Err(e) => e,
+                };
+            }
             // 流 socket:write → TCP 发送(netstack 数据面)
             if !crate::socket::tcp_established(idx) {
                 return crate::syscall::ENOTCONN;
@@ -1627,6 +1649,13 @@ pub(super) fn sys_open(path_ptr: u64, flags: u32, mode: u32) -> i32 {
     }
     if flags & 0x0400 != 0 {
         vfs_flags |= O_APPEND;
+    }
+    // POSIX O_DIRECTORY / O_NOFOLLOW（Linux 数值 0o200000 / 0o100000）。
+    if flags & 0o200000 != 0 {
+        vfs_flags |= vfs::O_DIRECTORY;
+    }
+    if flags & 0o100000 != 0 {
+        vfs_flags |= vfs::O_NOFOLLOW;
     }
 
     // 内 ??VFS 已彻底移 ?/dev 概念：pty slave ??POSIX 兼容层（forma-libc
@@ -1781,6 +1810,12 @@ pub(super) fn sys_openat(dirfd: i32, path_ptr: u64, flags: u32, mode: u32) -> i3
     }
     if flags & 0x400 != 0 {
         vfs_flags |= O_APPEND;
+    }
+    if flags & 0o200000 != 0 {
+        vfs_flags |= vfs::O_DIRECTORY;
+    }
+    if flags & 0o100000 != 0 {
+        vfs_flags |= vfs::O_NOFOLLOW;
     }
     let Some(slot) = current_proc_slot() else { return ESRCH; };
     let entry = fd_entry(slot, dirfd as usize);
@@ -2446,6 +2481,112 @@ fn copy_stat(out_ptr: u64, stat: vfs::Stat) -> i32 {
     0
 }
 
+fn statx_kind(kind: crate::inode::InodeKind) -> u32 {
+    use crate::inode::InodeKind;
+    match kind {
+        InodeKind::File => abi::STATX_KIND_FILE,
+        InodeKind::Directory => abi::STATX_KIND_DIR,
+        InodeKind::Symlink => abi::STATX_KIND_SYMLINK,
+        InodeKind::Fifo => abi::STATX_KIND_FIFO,
+        InodeKind::Virtual => abi::STATX_KIND_VIRTUAL,
+    }
+}
+
+fn copy_statx(out_ptr: u64, stat: vfs::Stat) -> i32 {
+    let sx = abi::Statx {
+        ino: stat.ino,
+        size: stat.size,
+        blocks: if stat.size == 0 { 0 } else { (stat.size + 511) / 512 },
+        dev: stat.dev,
+        rdev: stat.rdev,
+        nlink: stat.nlink as u32,
+        mode: stat.mode as u32,
+        kind: statx_kind(stat.kind),
+        blksize: 4096,
+        uid: stat.uid,
+        gid: stat.gid as u32,
+        atime_sec: 0,
+        atime_nsec: 0,
+        mtime_sec: stat.mtime as i64,
+        mtime_nsec: 0,
+        ctime_sec: stat.ctime as i64,
+        ctime_nsec: 0,
+        flags: 0,
+        _reserved: [0; 4],
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &sx as *const abi::Statx as *const u8,
+            core::mem::size_of::<abi::Statx>(),
+        )
+    };
+    if check_user_ptr(out_ptr, bytes.len() as u64).is_err() {
+        return EFAULT;
+    }
+    if copy_to_user(out_ptr, bytes).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+pub(super) fn sys_statx(path_ptr: u64, out_ptr: u64) -> i32 {
+    let mut pbuf = [0u8; vfs::MAX_PATH];
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
+        return EFAULT;
+    }
+    match vfs::stat(str_from_buf(&pbuf)) {
+        Ok(stat) => copy_statx(out_ptr, stat),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_fstatx(fd: u32, out_ptr: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = fd_entry(slot, fd as usize);
+    if let CapObject::ShmRegion(shm_id) = entry.object {
+        let size = crate::ipc_shm::shm_attrs(shm_id).map(|(_, s)| s).unwrap_or(0);
+        let stat = vfs::Stat::synthetic(
+            shm_id as u64,
+            size,
+            false,
+            crate::time::realtime_secs(),
+            0,
+            0,
+            0o600,
+        );
+        return copy_statx(out_ptr, stat);
+    }
+    let vfd = match entry.object {
+        CapObject::File(v) if v >= 0 => v,
+        _ => return EBADF,
+    };
+    match vfs::fstat(vfd as usize) {
+        Ok(stat) => copy_statx(out_ptr, stat),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
+pub(super) fn sys_fstatatx(dirfd: i32, path_ptr: u64, out_ptr: u64, flags: u32) -> i32 {
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return EINVAL;
+    }
+    let mut path = [0u8; vfs::MAX_PATH];
+    let len = match resolve_at_path(dirfd, path_ptr, &mut path) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let name = core::str::from_utf8(&path[..len]).unwrap_or("");
+    let r = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        vfs::lstat(name)
+    } else {
+        vfs::stat(name)
+    };
+    match r {
+        Ok(stat) => copy_statx(out_ptr, stat),
+        Err(e) => map_vfs_errno(e),
+    }
+}
+
 pub(super) fn sys_stat(path_ptr: u64, out_ptr: u64) -> i32 {
     let mut pbuf = [0u8; vfs::MAX_PATH];
     if copy_user_str(path_ptr, &mut pbuf).is_err() {
@@ -2597,16 +2738,15 @@ pub(super) fn sys_fstat(fd: u32, out_ptr: u64) -> i32 {
     // POSIX：shm_open 返回的 fd 参与 fstat（普通内存对象视图）。
     if let CapObject::ShmRegion(shm_id) = entry.object {
         let size = crate::ipc_shm::shm_attrs(shm_id).map(|(_, s)| s).unwrap_or(0);
-        let stat = vfs::Stat {
-            ino: shm_id as u64,
+        let stat = vfs::Stat::synthetic(
+            shm_id as u64,
             size,
-            is_dir: false,
-            ctime: 0,
-            mtime: crate::time::realtime_secs(),
-            uid: 0,
-            gid: 0,
-            mode: 0o100600,
-        };
+            false,
+            crate::time::realtime_secs(),
+            0,
+            0,
+            0o600,
+        );
         return copy_stat(out_ptr, stat);
     }
     let vfd = match entry.object {
@@ -2626,16 +2766,15 @@ pub(super) fn sys_fstat_meta(fd: u32, out_ptr: u64) -> i32 {
     // POSIX：shm_open 返回的 fd 参与 fstat（libc 的 fstat 走 fstat_meta）。
     if let CapObject::ShmRegion(shm_id) = entry.object {
         let size = crate::ipc_shm::shm_attrs(shm_id).map(|(_, s)| s).unwrap_or(0);
-        let stat = vfs::Stat {
-            ino: shm_id as u64,
+        let stat = vfs::Stat::synthetic(
+            shm_id as u64,
             size,
-            is_dir: false,
-            ctime: 0,
-            mtime: crate::time::realtime_secs(),
-            uid: 0,
-            gid: 0,
-            mode: 0o100600,
-        };
+            false,
+            crate::time::realtime_secs(),
+            0,
+            0,
+            0o600,
+        );
         return copy_meta(out_ptr, stat);
     }
     let vfd = match entry.object {
@@ -2691,10 +2830,19 @@ pub(super) fn sys_fsync(fd: u32) -> i32 {
     let entry = fd_entry(slot, fd as usize);
     match entry.object {
         CapObject::File(vfd) => {
-            // 先把本 fd 的写后缓冲落成真正的写事务，再做块层回写。
+            // 先把本 fd 的写后缓冲落成真正的写事务，再写回该文件的
+            // MAP_SHARED 页，最后做块层回写。
             if vfd >= 0 {
                 if crate::vfs::flush_fd(vfd as usize).is_err() {
                     return EIO;
+                }
+                let node = crate::vfs::fd_node_id(vfd as usize);
+                if node != 0 {
+                    crate::syscall::sys_mm::shared_file_cache_writeback_node_range(
+                        node,
+                        0,
+                        u64::MAX,
+                    );
                 }
             }
             crate::blkcache::flush().map_or(EIO, |_| 0)
@@ -2871,6 +3019,11 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             while src < written {
                 let dtype = kbuf[src];
                 src += 1;
+                if src + 8 > written {
+                    break;
+                }
+                let stable_ino = u64::from_le_bytes(kbuf[src..src + 8].try_into().unwrap());
+                src += 8;
                 let end = kbuf[src..written]
                     .iter()
                     .position(|&b| b == b'\n')
@@ -2886,27 +3039,29 @@ pub(super) fn sys_getdents(fd: u32, buf_ptr: u64, len: u32) -> i32 {
                 if dst + reclen > n {
                     break;
                 }
-                let is_dir = dtype == 4;
-                // 稳定 inode：用「目录绝对路径 + 名字」的 FNV-1a，而不是列表序号。
-                // 序号每次列目录都会变，`find`/`du`/`tar` 的 (dev,ino) 去重与环检测
-                // 会因此失效（不同目录里的同名文件还会撞号）。
-                let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
-                for b in dir_path.iter() {
-                    ino ^= *b as u64;
-                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                if !dir_path.ends_with(b"/") {
-                    ino ^= b'/' as u64;
-                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-                for b in name.iter() {
-                    ino ^= *b as u64;
-                    ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                // readdir_typed 直接带稳定 inode（RedoxFS 已带卷标签）；
+                // 仅当后端明确给出 0（FAT/服务目录）时退回路径哈希。
+                let mut ino = stable_ino;
+                if ino == 0 {
+                    ino = 0xcbf2_9ce4_8422_2325;
+                    for b in dir_path.iter() {
+                        ino ^= *b as u64;
+                        ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    if !dir_path.ends_with(b"/") {
+                        ino ^= b'/' as u64;
+                        ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    for b in name.iter() {
+                        ino ^= *b as u64;
+                        ino = ino.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
                 }
                 out[dst + 0..dst + 8].copy_from_slice(&ino.to_le_bytes());
                 out[dst + 8..dst + 16].copy_from_slice(&((entry_index + 1) as i64).to_le_bytes());
                 out[dst + 16..dst + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                out[dst + 18] = if is_dir { 4 } else { 8 };
+                // dtype 原样输出：4=目录、10=符号链接、8=普通文件。
+                out[dst + 18] = dtype;
                 out[dst + 19..dst + 19 + name.len()].copy_from_slice(name);
 
                 dst += reclen;

@@ -24,15 +24,17 @@ kernel/src/fs/*         ← 具体实现（redoxfs_fs / procfs / …）
 - `FileSystem` trait（`kernel/src/vfs/filesystem.rs`）：`exists/lookup/read_at/write_at/
   append/truncate/create/unlink/mkdir/rmdir/rename/chmod/symlink/readlink/mkfifo/hardlink/
   readdir/readdir_typed/readonly/resize`，另含 node-id 直读直写接口
-  （`read_at_node_id/write_at_node_id/resolve_node_id`，供 mmap 文件映射/共享帧写回使用；
-  不支持的 FS 默认 EINVAL/0），附带 `FsError`（12 种错误码，与 vfs::Errno 双向 `From`）与
-  `readdir_typed` 默认实现。
+  （`read_at_node_id/write_at_node_id/resolve_node_id/stat_node_id/open_node`，
+  供 mmap 文件映射/共享帧写回与 unlink 后 fstat 使用；不支持的 FS 默认
+  EINVAL/0）。数据卷 id 编码盘号（bit63 标签 + bit62..32 盘号 + 低 32 位
+  卷内 node），根卷仍是裸 id。`readdir_typed` wire 为
+  `[dtype:1][ino:u64 LE][name]\n`（FAT/服务目录 ino=0，VFS 回退路径哈希）。
 - `FsBackend`（`kernel/src/vfs/fs_driver.rs`）：静态多路复用器。固有方法
   （Errno 签名）是调用方的唯一调用面，内部 `impl FileSystem for FsBackend`
   逐方法经 `with_fs` 路由到具体 FS；换 FS 只改 `with_fs` 分支。
 - `ServiceFs`（同文件）：`/dev`、`/sys` 的一等 FileSystem 实现，RPC 转发到
   devmgr/sysmgr（`service_fs.rs`，OP_OPEN/EXISTS/STAT/READ/READDIR/IS_DIR）。
-  只读（可变操作 → EROFS），readdir/readdir_typed 均输出 dtype=8 前缀格式。
+  只读（可变操作 → EROFS），readdir/readdir_typed 输出 dtype=8 + ino=0 前缀格式。
 - `FsBackend::for_path()` 只调用 `vfs::mount::resolve()`：挂载表是唯一 owner
   （内置基线 + 运行期 `mount(2)` 动态项，最长前缀优先），不再有前缀 if/else 链。
   内核 FS 实现（RedoxFS/FAT32/exFAT/ProcFS）与用户态 `ServiceFs`（`/dev` `/sys`）
@@ -89,9 +91,10 @@ RedoxFS 的**每一笔** `write_at` 都是完整事务（htree 走查 + 提交�
 - 缓冲表是 `static WBUF: SpinLock<BTreeMap<usize, Wbuf>>`，键是 vfd（dup/fork 共享同一
   vfd → 共享同一缓冲，与 open-file description 语义一致）。条目里同时记 backend 与
   绝对路径，fd 关闭后 vfd 号被复用时仍按**原路径**下发。
-- 只对 `FsBackend::Redox`、非 `O_APPEND`、非数据卷（`volumes::route` 为 None）、
-  单笔 < 64 KiB 的写生效；其余全部走原来的直写路径。缓冲分配失败（`try_reserve`）时
-  调用方退回直写，不丢数据。
+- 只对 `FsBackend::Redox`、非 `O_APPEND`、非数据卷（`volumes::route` 为 None）
+  的单笔 < 64 KiB 的写生效；其余全部走原来的直写路径。数据卷仍按路径直写
+  （node id 已带卷标签，但 wbuf 的下盘目标选择保持保守）。缓冲分配失败
+  （`try_reserve`）时调用方退回直写，不丢数据。
 - **一致性铁律**：任何"要看内容/大小"的动作之前必须先落下缓冲——`read`（按路径，含
   其它 fd 的未下发数据）、`lseek(SEEK_END)`/`fstat`/`ftruncate`/`fsync`（本 fd）、
   `open`/`stat`/`unlink`/`rename`（按路径，在名字变化之前）、`msync`（全量）、进程退出
@@ -99,4 +102,34 @@ RedoxFS 的**每一笔** `write_at` 都是完整事务（htree 走查 + 提交�
   重取快照，防陈旧块号（撕裂读防线）。
 - 实测（`userspace/tests/bench`，QEMU TCG）：1 MiB 按 4 KiB 写 **1645 ms → 141 ms**，
   与单笔 1 MiB 写（144 ms）持平——两者现在都是 16 次事务。
+
+## 快照式 A/B（块层）
+
+不改 GPT 分区布局，用 `blkcache` 的写日志快照做“回滚式 A/B”：
+
+- 超级块尾部（偏移 1024）持久化 `boot_active / boot_prev / boot_pending /
+  boot_tries`；旧内核忽略这些字节。
+- `SYS_BOOT_UPDATE_BEGIN`：flush 后给当前良好状态打快照，记为 `prev`。
+- 更新写入完成后 `SYS_BOOT_UPDATE_COMMIT`：给新状态打快照，置
+  `active = pending = new_id`、`tries = 0`。
+- 启动自检（init/登录链路）通过后 `SYS_BOOT_CONFIRM` 清 pending。
+- `redoxfs_fs::mount` 打开 FS 前调用 `blkcache::boot_preflight()`；pending
+  槽连续两次启动仍未确认时，`snap_restore(prev)` 回滚并清 pending。
+- `SYS_BOOT_STATUS` 返回 32 字节 `(active, prev, pending, tries)`。
+- 局限：回滚式快照会丢弃 `prev` 之后的写入；`SYS_BOOT_STATUS` 可查询
+  `(active, prev, pending, tries)`。
+
+### 同时可见的只读快照视图
+
+- `SYS_SNAP_VIEW_OPEN(id)`：block 层为快照 id 建只读视图，并打开独立的
+  `RedoxFileSystem<FormaDisk>` 只读实例；当前根 FS 继续正常读写。
+- 路径视图：`/State/snapshots/<id>/...` 可直接 `ls/cat`；`/State/snapshots`
+  列出已注册快照 id。写入返回 `EROFS`。
+- 视图数据来源：打开时扫描快照日志一次，收集 `snap_id == id` 的旧块；
+  之后当前系统写这些块时，CoW 路径把旧内容同步进视图。
+- `SYS_SNAP_VIEW_READ(id, path, offset, buf, len)`：从指定视图读文件
+  （root-only）。
+- `SYS_SNAP_VIEW_CLOSE(id)`：关闭视图；id=0 关闭全部。视图打开期间该
+  快照不会被日志回收（`SYS_SNAP_DELETE` 拒绝）。
+- 最多 4 个快照视图并行，连同当前根 FS 可同时可见 5 个时点。
 

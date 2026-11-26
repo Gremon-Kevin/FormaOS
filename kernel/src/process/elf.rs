@@ -58,6 +58,22 @@ const PT_PHDR: u32 = 6;
 const PT_DYNAMIC: u32 = 2;
 const ELFMAG: &[u8] = b"\x7FELF";
 
+/// 当前进程的 RLIMIT_STACK 对应的栈页数；infinity = 默认 8 MiB。
+fn current_stack_pages() -> usize {
+    let cur = crate::syscall::current_proc_slot()
+        .and_then(|slot| {
+            crate::process::with_slot(slot, |p| {
+                p.rlimits[abi::resource::RLIMIT_STACK as usize].cur
+            })
+        })
+        .unwrap_or(abi::resource::RLIM_INFINITY);
+    if cur == abi::resource::RLIM_INFINITY {
+        USER_STACK_PAGES
+    } else {
+        (cur / PAGE_SIZE as u64) as usize
+    }
+}
+
 // -----------------------------------------------------------------------
 // Load result
 // -----------------------------------------------------------------------
@@ -67,6 +83,8 @@ pub struct LoadedElf {
     pub stack_top: u64, // virtual stack pointer for initial thread
     pub stack_base: u64,
     pub stack_guard: u64,
+    /// 实际保留的栈页数（受 RLIMIT_STACK 约束）。
+    pub stack_pages: usize,
     pub load_bias: u64,
     pub program_entry: u64,
     pub interp_base: u64,
@@ -1129,6 +1147,12 @@ fn validate_segments(
 }
 
 pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
+    load_with_stack_pages(path, current_stack_pages())
+}
+
+/// exec 路径显式传入栈页数（从目标进程的 RLIMIT_STACK 读取），
+/// 避免在已持进程表/槽锁的调用链里再走 current_proc_slot。
+pub fn load_with_stack_pages(path: &str, stack_pages: usize) -> Result<LoadedElf, ElfError> {
     // Resolve path through VFS (applies POSIX symlink prefix substitution,
     // e.g. /bin/sh → /System/bin/sh).
     let mut abs_buf = [0u8; vfs::MAX_PATH];
@@ -1434,7 +1458,8 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
     };
 
     // ---- Step 5: allocate a randomized user stack and an unmapped guard ----
-    let stack_region_pages = USER_STACK_PAGES
+    // RLIMIT_STACK：默认 8 MiB；用户 setrlimit 后按 cur 保留。
+    let stack_region_pages = stack_pages
         .checked_add(USER_STACK_GUARD_PAGES)
         .ok_or(ElfError::MapFailed)?;
     let stack_guard =
@@ -1452,7 +1477,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
     // 旧实现每次 exec 预映射整段栈，256 MB 测试机 + 多进程会直接吃满；
     // argv/env 的写入发生在 VMA 插入之后，走 lazy_alloc_user_page。
     let stack_top = stack_base
-        .checked_add(USER_STACK_PAGES as u64 * PAGE_SIZE as u64)
+        .checked_add(stack_pages as u64 * PAGE_SIZE as u64)
         .ok_or(ElfError::MapFailed)?;
 
     let phdr_addr = if phdr_addr != 0 {
@@ -1485,6 +1510,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
         stack_top,
         stack_base,
         stack_guard,
+        stack_pages,
         load_bias,
         interp_base,
         phdr_addr,

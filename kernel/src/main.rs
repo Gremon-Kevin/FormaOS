@@ -99,6 +99,8 @@ mod err;
 pub mod diag;
 #[path = "core/completion.rs"]
 pub mod completion;
+#[path = "core/aio.rs"]
+pub mod aio;
 #[path = "core/device_owner.rs"]
 pub mod device_owner;
 #[path = "core/irqsave.rs"]
@@ -249,6 +251,191 @@ pub extern "sysv64" fn kernel_main_boot_info(info: *const boot_info::BootInfo) -
 static BOOT_INFO_PTR: core::sync::atomic::AtomicPtr<boot_info::BootInfo> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
+fn boot_delay_ms(ms: u64) {
+    let until = crate::time::now_ns().saturating_add(ms.saturating_mul(1_000_000));
+    while crate::time::now_ns() < until {
+        core::hint::spin_loop();
+    }
+}
+
+fn recovery_write(s: &str) {
+    for b in s.as_bytes() {
+        crate::debug::gdb_io::send_byte(*b);
+    }
+}
+
+/// 极简串口恢复控制台（root mount 连续失败时进入）。
+/// 不依赖 rootfs / 用户态：只做重试、重启、关机、继续。相当于内置
+/// initramfs 恢复路径，但不需要额外镜像和磁盘布局变更。
+fn boot_recovery_console() -> bool {
+    crate::debug::gdb_io::init();
+    recovery_write("\r\n*** FormaOS recovery: root filesystem unavailable ***\r\n");
+    recovery_write("commands: retry | continue | reboot | poweroff | help\r\n");
+    let mut line = [0u8; 64];
+    let mut len = 0usize;
+    loop {
+        recovery_write("recovery> ");
+        len = 0;
+        loop {
+            let Some(b) = crate::debug::gdb_io::try_recv() else {
+                core::hint::spin_loop();
+                continue;
+            };
+            match b {
+                b'\r' | b'\n' => {
+                    recovery_write("\r\n");
+                    break;
+                }
+                0x7f | 0x08 => {
+                    if len > 0 {
+                        len -= 1;
+                        recovery_write("\x08 \x08");
+                    }
+                }
+                0x03 => {
+                    recovery_write("^C\r\n");
+                    len = 0;
+                    break;
+                }
+                b if b >= 0x20 && b < 0x7f && len < line.len() => {
+                    line[len] = b;
+                    len += 1;
+                    crate::debug::gdb_io::send_byte(b);
+                }
+                _ => {}
+            }
+        }
+        let cmd = core::str::from_utf8(&line[..len]).unwrap_or("").trim();
+        match cmd {
+            "retry" => match redoxfs_fs::mount() {
+                Ok(()) => {
+                    recovery_write("[recovery] root mounted; continuing boot\r\n");
+                    return true;
+                }
+                Err(_) => recovery_write("[recovery] mount still failing\r\n"),
+            },
+            "continue" => {
+                recovery_write("[recovery] continuing without rootfs\r\n");
+                return false;
+            }
+            "reboot" => crate::acpi::reboot(),
+            "poweroff" => crate::acpi::power_off(),
+            "help" | "" => {
+                recovery_write("retry    - re-open root filesystem\r\n");
+                recovery_write("continue - proceed (init will likely fail)\r\n");
+                recovery_write("reboot / poweroff\r\n");
+            }
+            _ => recovery_write("[recovery] unknown command\r\n"),
+        }
+    }
+}
+
+/// 独立 initramfs 镜像（newc cpio，构建期生成）。rootfs 不可用时由内核
+/// 解析 `/init` 脚本并执行内置 recovery 动作；镜像本身与 rootfs 解耦。
+static INITRAMFS: &[u8] = include_bytes!("../../boot/image/initramfs.cpio");
+
+fn initramfs_find(name: &[u8]) -> Option<&'static [u8]> {
+    let mut off = 0usize;
+    while off + 110 <= INITRAMFS.len() {
+        if &INITRAMFS[off..off + 6] != b"070701" {
+            return None;
+        }
+        let hex = |a: usize| -> Option<usize> {
+            core::str::from_utf8(&INITRAMFS[off + a..off + a + 8])
+                .ok()
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+        };
+        let filesize = hex(54)?;
+        let namesize = hex(94)?;
+        let name_start = off + 110;
+        let name_end = name_start.checked_add(namesize)?;
+        if name_end > INITRAMFS.len() {
+            return None;
+        }
+        let entry = &INITRAMFS[name_start..name_end];
+        let entry = &entry[..entry.iter().position(|b| *b == 0).unwrap_or(entry.len())];
+        let data_start = (name_end + 3) & !3;
+        let data_end = data_start.checked_add(filesize)?;
+        if data_end > INITRAMFS.len() {
+            return None;
+        }
+        if entry == name {
+            return Some(&INITRAMFS[data_start..data_end]);
+        }
+        off = (data_end + 3) & !3;
+        if entry == b"TRAILER!!!" {
+            return None;
+        }
+    }
+    None
+}
+
+/// 执行 initramfs `/init` 脚本（极简行解释器：echo/recovery/retry/reboot/
+/// poweroff）。返回 true 表示已接管（调用方不再继续普通启动）。
+fn run_initramfs_init() -> bool {
+    let Some(init) = initramfs_find(b"init") else {
+        return false;
+    };
+    let Ok(text) = core::str::from_utf8(init) else {
+        return false;
+    };
+    if !text.starts_with("#!forma-initramfs") {
+        return false;
+    }
+    let mut took_over = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(msg) = line.strip_prefix("echo ") {
+            recovery_write(msg);
+            recovery_write("\r\n");
+        } else if line == "recovery" {
+            boot_recovery_console();
+            took_over = true;
+        } else if line == "retry" {
+            if redoxfs_fs::mount().is_ok() {
+                return true;
+            }
+        } else if line == "reboot" {
+            crate::acpi::reboot();
+        } else if line == "poweroff" {
+            crate::acpi::power_off();
+        }
+    }
+    took_over
+}
+
+fn mount_root_with_recovery() -> bool {
+    for attempt in 0..3u64 {
+        match redoxfs_fs::mount() {
+            Ok(()) => {
+                if attempt != 0 {
+                    crate::dmesg::log(
+                        crate::dmesg::LOG_INFO,
+                        "[RedoxFS] mount recovered after retry",
+                    );
+                }
+                return true;
+            }
+            Err(_) => {
+                crate::dmesg::log(crate::dmesg::LOG_ERR, "[RedoxFS] mount failed");
+                boot_delay_ms(100 * (attempt + 1));
+            }
+        }
+    }
+    crate::dmesg::log(
+        crate::dmesg::LOG_ERR,
+        "[RedoxFS] root mount failed 3x: entering initramfs recovery",
+    );
+    // 独立 initramfs 优先；缺失/解析失败再退化到内置 recovery 控制台。
+    if run_initramfs_init() {
+        return redoxfs_fs::mounted();
+    }
+    boot_recovery_console()
+}
+
 extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
     {
         // 引导关键 .kmod（ahci/virtio_blk）：forma-boot 从 ESP 读入、经
@@ -262,16 +449,11 @@ extern "C" fn ahci_boot_worker() {    #[cfg(feature = "redoxfs")]
         crate::blkcache::k_nvme_parse_gpt(0);
     }
     // 根文件系统挂载：盘上 .kmod（xhci/virtio_net）的装载点在 mount 之后。
-    match redoxfs_fs::mount() {
-        Ok(()) => {
-            let log = vga::boot_log_take();
-            let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
-            if nid != 0 && !log.is_empty() {
-                redoxfs_fs::write_at_by_node_id(nid, 0, log);
-            }
-        }
-        Err(_e) => {
-            crate::dmesg::log(crate::dmesg::LOG_ERR, "[RedoxFS] mount failed");
+    if mount_root_with_recovery() {
+        let log = vga::boot_log_take();
+        let nid = redoxfs_fs::resolve_node_id("/State/boot.log");
+        if nid != 0 && !log.is_empty() {
+            redoxfs_fs::write_at_by_node_id(nid, 0, log);
         }
     }
     // 根 FS 已挂载：在进入用户态前一次性加载内核 BundleRegistry（缺失/损坏则空表降级）。
@@ -361,6 +543,8 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     // 上下文的 ensure 都是纯查询,页表页不再运行时分配——曾致内核
     // memcpy 写别名页 #PF)。必须在堆扩展/任何用户上下文映射之前。
     vmm::premap_high_map();
+    // 启动引导窗口结束：从这里开始记录锁序（见 lockdep::arm_order_graph）。
+    crate::sync::lockdep::arm_order_graph();
     // KPTI：建共享"入口页白名单"子树并给本核填入口字段。必须在任何用户
     // 进程（enter_user）与 AP 上线之前完成。
     kti::init();
@@ -503,7 +687,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                     // 所以这里为 init 预映射整段栈并登记 VMA，保证后续
                     // 缺页/COW 仍能识别该区间。
                     if loaded.stack_guard != 0 && loaded.stack_base < loaded.stack_top {
-                        let pre = 128usize.min(vmm::USER_STACK_PAGES);
+                        let pre = 128usize.min(loaded.stack_pages);
                         let pre_base = loaded
                             .stack_top
                             .saturating_sub(pre as u64 * pmm::PAGE_SIZE as u64);
@@ -593,6 +777,9 @@ fn panic(info: &PanicInfo) -> ! {
     unsafe {
         core::arch::asm!("cli");
     }
+    // 先停其它核，再打印：其它核继续跑会改写 panic 现场，甚至在打印期间
+    // 再次触发异常。NMI 广播失败（早期 panic）时退化为只停当前核。
+    apic::panic_stop_others();
     vga::WRITER
         .get()
         .set_colour(vga::Colour::LightRed, vga::Colour::Black);

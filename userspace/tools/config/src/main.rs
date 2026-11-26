@@ -6,7 +6,10 @@
 // 支持用户/系统变量、文件系统、网络与服务声明的查询与写入；
 // 不依赖 init/sysmgr，不改变系统启动行为。
 
-mod i18n;
+use textkit::i18n;
+use textkit::{char_width, width};
+
+mod tui;
 
 /// 人读输出：英文模式下翻译中文片段；JSON（以 `{`/`[` 开头）保持原样。
 macro_rules! say {
@@ -27,8 +30,6 @@ use libconfig::{
     SYSTEM_ENV, user_env_path,
 };
 use std::collections::BTreeMap;
-use libtui::{char_width, truncate, width, Key, Tui};
-
 const VERSION: &str = "0.1.0";
 const SCHEMA: u32 = 1;
 
@@ -63,20 +64,7 @@ fn main() {
     std::process::exit(code);
 }
 
-fn trs(text: String) -> String {
-    i18n::tr(&text).into_owned()
-}
 
-fn confirm_exit(tui: &Tui, pending: usize) -> bool {
-    if pending == 0 {
-        return true;
-    }
-    let title = i18n::tr("未保存的更改");
-    tui.confirm_dialog(
-        title.as_ref(),
-        &trs(format!("有 {pending} 项未保存，退出将丢失这些修改。")),
-    )
-}
 
 fn apply_ui_prefs(snapshot: &Snapshot) -> (bool, bool) {
     let mut no_color = false;
@@ -164,7 +152,7 @@ fn run() -> i32 {
             fail!("改用批处理：config <键> [值]，或 config list / config check。");
             return 2;
         }
-        return tui_main(&ui);
+        return tui::run(&ui);
     }
 
     match positional[0].as_str() {
@@ -177,7 +165,7 @@ fn run() -> i32 {
         "diff" => cmd_diff(&ui, json),
         "components" => cmd_components(&ui, json),
         "external" | "status" => cmd_external(&ui, json),
-        "menu" => tui_main(&ui),
+        "menu" => tui::run(&ui),
         "apply" => {
             cmd_apply(json);
             0
@@ -1119,26 +1107,16 @@ fn cmd_apply(json: bool) {
     say!("config 不会发送信号或重启服务。");
 }
 
-struct Item {
-    text: String,
-}
 
-struct Screen {
-    lines: Vec<String>,
-    selectable: Vec<usize>,
-    /// 已修改但未保存的行（渲染为斜体）。
-    italic: Vec<usize>,
-    menu: String,
-    status: String,
-}
 
-/// TUI 暂存的单键修改；`s` 时统一写入。
+/// TUI 暂存的单键修改；`Ctrl-S` 时统一写入。
 struct Staged {
     value: String,
     force: bool,
     scope: Scope,
 }
 
+#[derive(Clone)]
 enum Page {
     Main,
     Env(Scope),
@@ -1150,313 +1128,7 @@ enum Page {
     Detail { key: String, scope: Scope },
 }
 
-fn tui_main(ui: &Ui) -> i32 {
-    let Some(mut tui) = Tui::enter() else {
-        fail!("config: 无法进入全屏 TUI（需要终端）。");
-        fail!("改用批处理：config <键> [值]，或 config list / config check。");
-        return 2;
-    };
-    let mut stack = vec![Page::Main];
-    let mut selected = 0usize;
-    let mut message: Option<String> = None;
-    let mut pending: BTreeMap<String, Staged> = BTreeMap::new();
-    loop {
-        let snapshot = Snapshot::load();
-        let mut screen = {
-            let page = stack.last().unwrap();
-            build_screen(ui, &snapshot, page, tui.cols(), &pending)
-        };
-        // 暂存项覆盖原值并渲染为斜体；保存后 snapshot 重载自然恢复。
-        if matches!(
-            stack.last(),
-            Some(Page::Env(_)) | Some(Page::Network) | Some(Page::Services) | Some(Page::Fs)
-        ) {
-            let mut overlay = Vec::new();
-            for (n, line_index) in screen.selectable.iter().enumerate() {
-                if let Some(key) = selected_key(&screen, n) {
-                    if let Some(staged) = pending.get(&key) {
-                        let file = snapshot
-                            .lookup(&key)
-                            .map(|view| source_tag(&view.source).to_string())
-                            .unwrap_or_else(|_| "-".to_string());
-                        overlay.push((*line_index, key, staged.value.clone(), file));
-                    }
-                }
-            }
-            for (line_index, key, value, file) in overlay {
-                // `*` 放在项名后，确保未保存标记属于具体项而不是状态栏。
-                screen.lines[line_index] =
-                    row3(ui, &format!("{key} *"), &value, &file, "未保存", tui.cols());
-                screen.italic.push(line_index);
-            }
-            screen.italic.sort_unstable();
-        }
-        if let Some(text) = message.take() {
-            screen.status = text;
-        } else if !pending.is_empty() {
-            screen.status = format!("{} 项未保存 · s 保存 · u 撤销", pending.len());
-        }
-        if !pending.is_empty() {
-            screen.menu = "  ↑/↓ 移动   e 编辑   s 保存   u 撤销   Esc 返回   q 退出".to_string();
-        }
-        if selected >= screen.selectable.len() {
-            selected = screen.selectable.len().saturating_sub(1);
-        }
-        let highlight = screen.selectable.get(selected).copied();
-        let lines: Vec<String> = screen
-            .lines
-            .iter()
-            .map(|line| i18n::tr(line).into_owned())
-            .collect();
-        let menu = i18n::tr(&screen.menu).into_owned();
-        let status = i18n::tr(&screen.status).into_owned();
-        tui.frame(&lines, highlight, &screen.italic, &menu, &status);
-        let kind_is_main = matches!(stack.last(), Some(Page::Main));
-        let kind_is_detail = matches!(stack.last(), Some(Page::Detail { .. }));
-        let key = match tui.read_key() {
-            Key::Mouse(event) => {
-                if event.release || event.wheel != 0 {
-                    continue;
-                }
-                if event.y + 1 == tui.rows() {
-                    let specs: &[(&str, Key)] = &[
-                        ("e 编辑", Key::Char('e')),
-                        ("s 保存", Key::Char('s')),
-                        ("u 撤销", Key::Char('u')),
-                        ("Enter 详情", Key::Enter),
-                        ("Enter 进入", Key::Enter),
-                        ("Esc/←/0 返回", Key::Esc),
-                        ("Esc 返回", Key::Esc),
-                        ("q/^C 退出", Key::Char('q')),
-                        ("q 退出", Key::Char('q')),
-                    ];
-                    let labels: Vec<(String, Key)> = specs
-                        .iter()
-                        .map(|(label, action)| (i18n::tr(label).into_owned(), *action))
-                        .collect();
-                    let refs: Vec<(&str, Key)> =
-                        labels.iter().map(|(label, action)| (label.as_str(), *action)).collect();
-                    let buttons = libtui::buttons(&menu, &refs);
-                    match libtui::hit(&buttons, event.x) {
-                        Some(action) => action,
-                        None => continue,
-                    }
-                } else if let Some(position) = screen
-                    .selectable
-                    .iter()
-                    .position(|line| *line == event.y)
-                {
-                    selected = position;
-                    Key::Enter
-                } else {
-                    continue;
-                }
-            }
-            key => key,
-        };
-        match key {
-            Key::CtrlC | Key::Char('q') => {
-                if confirm_exit(&tui, pending.len()) {
-                    break;
-                }
-            }
-            Key::Char('s') => {
-                if pending.is_empty() {
-                    message = Some("没有未保存的修改".to_string());
-                    continue;
-                }
-                let mut saved = 0usize;
-                let mut failure = None;
-                for (key, staged) in &pending {
-                    match tui_apply(key, &staged.value, staged.scope, staged.force) {
-                        Ok(_) => saved += 1,
-                        Err(error) => {
-                            failure = Some(format!("{key}: {error}"));
-                            break;
-                        }
-                    }
-                }
-                match failure {
-                    Some(error) => message = Some(format!("保存失败（已写入 {saved} 项）: {error}")),
-                    None => {
-                        pending.clear();
-                        message = Some(format!("已保存 {saved} 项"));
-                    }
-                }
-            }
-            Key::Char('u') => {
-                if pending.is_empty() {
-                    message = Some("没有未保存的修改".to_string());
-                } else {
-                    let count = pending.len();
-                    pending.clear();
-                    message = Some(format!("已撤销 {count} 项修改"));
-                }
-            }
-            Key::Up | Key::Char('k') => {
-                if selected > 0 {
-                    selected -= 1;
-                }
-            }
-            Key::Down | Key::Char('j') => {
-                if selected + 1 < screen.selectable.len() {
-                    selected += 1;
-                }
-            }
-            Key::Esc | Key::Backspace => {
-                if stack.len() > 1 {
-                    stack.pop();
-                    selected = 0;
-                } else if confirm_exit(&tui, pending.len()) {
-                    break;
-                }
-            }
-            Key::Left => {
-                // 主菜单上 ← 不退出程序；子页面上 ← 返回上一级。
-                if stack.len() > 1 {
-                    stack.pop();
-                    selected = 0;
-                }
-            }
-            Key::Enter | Key::Right => {
-                if kind_is_detail {
-                    if stack.len() > 1 {
-                        stack.pop();
-                        selected = 0;
-                    }
-                } else if kind_is_main {
-                    if selected == 7 {
-                        if confirm_exit(&tui, pending.len()) {
-                            break;
-                        }
-                        continue;
-                    }
-                    stack.push(match selected {
-                        0 => Page::Env(Scope::System),
-                        1 => Page::Env(Scope::User),
-                        2 => Page::Network,
-                        3 => Page::Services,
-                        4 => Page::Fs,
-                        5 => Page::Check,
-                        6 => Page::External,
-                        _ => Page::Main,
-                    });
-                    selected = 0;
-                } else if let Some(key) = selected_key(&screen, selected) {
-                    let scope = match stack.last() {
-                        Some(Page::Env(scope)) => *scope,
-                        _ => Scope::System,
-                    };
-                    stack.push(Page::Detail { key, scope });
-                    selected = 0;
-                }
-            }
-            Key::Char('e') if !kind_is_main => {
-                let (key, scope) = match stack.last() {
-                    Some(Page::Env(scope)) => {
-                        let Some(key) = selected_key(&screen, selected) else { continue; };
-                        (key, *scope)
-                    }
-                    Some(Page::Detail { key, scope }) => (key.clone(), *scope),
-                    Some(Page::Network) | Some(Page::Services) | Some(Page::Fs) => {
-                        let Some(key) = selected_key(&screen, selected) else { continue; };
-                        (key, Scope::System)
-                    }
-                    _ => continue,
-                };
-                let initial = pending
-                    .get(&key)
-                    .map(|staged| staged.value.clone())
-                    .or_else(|| snapshot.lookup(&key).ok().map(|view| view.value))
-                    .unwrap_or_default();
-                if let Some(value) = tui.prompt(&key, &initial) {
-                    if !tui.confirm(&trs(format!("暂存 {} = {} ?", key, value))) {
-                        continue;
-                    }
-                    let mut force = false;
-                    if key.ends_with(".enabled") && value == "false" {
-                        let name = key.trim_start_matches("svc.").trim_end_matches(".enabled");
-                        if libconfig::is_critical_service(name) {
-                            force = tui.confirm(&trs(format!(
-                                "{} 是关键服务，停用后可能无法登录。仍然停用？",
-                                name
-                            )));
-                            if !force {
-                                continue;
-                            }
-                        }
-                    }
-                    match check_edit(&key, &value, scope, force) {
-                        Ok(()) => {
-                            pending.insert(key.clone(), Staged { value, force, scope });
-                            message = Some(format!("已暂存 {key}（s 保存，u 撤销）"));
-                        }
-                        Err(error) => message = Some(format!("错误: {error}")),
-                    }
-                }
-            }
-            Key::Char(ch) => {
-                if let Some(digit) = ch.to_digit(10) {
-                    if !kind_is_main && digit == 0 {
-                        if stack.len() > 1 {
-                            stack.pop();
-                            selected = 0;
-                        }
-                    } else if kind_is_main {
-                        if digit == 0 {
-                            if confirm_exit(&tui, pending.len()) {
-                                break;
-                            }
-                            continue;
-                        }
-                        stack.push(match digit {
-                            1 => Page::Env(Scope::System),
-                            2 => Page::Env(Scope::User),
-                            3 => Page::Network,
-                            4 => Page::Services,
-                            5 => Page::Fs,
-                            6 => Page::Check,
-                            7 => Page::External,
-                            _ => Page::Main,
-                        });
-                        selected = 0;
-                    } else if !kind_is_detail {
-                        let index = digit as usize;
-                        if index > 0 && index <= screen.selectable.len() {
-                            selected = index - 1;
-                        }
-                    }
-                }
-            }
-            Key::Other
-            | Key::Home
-            | Key::End
-            | Key::Delete
-            | Key::PageUp
-            | Key::PageDown
-            | Key::Ctrl(_)
-            | Key::Mouse(_) => {}
-        }
-    }
-    tui.leave();
-    0
-}
 
-fn selected_key(screen: &Screen, selected: usize) -> Option<String> {
-    let line = screen.lines.get(*screen.selectable.get(selected)?)?;
-    let text = line.strip_prefix('>').unwrap_or(line).trim();
-    let key = text.split_whitespace().next()?;
-    if key.starts_with("env.")
-        || key.starts_with("net.")
-        || key.starts_with("svc.")
-        || key.starts_with("feature.")
-        || key == "fs.case_sensitive"
-    {
-        Some(key.to_string())
-    } else {
-        None
-    }
-}
 
 fn check_edit(key: &str, value: &str, scope: Scope, force: bool) -> Result<(), String> {
     if let Some(name) = key.strip_prefix("env.") {
@@ -1559,26 +1231,6 @@ fn tui_apply(key: &str, value: &str, scope: Scope, force: bool) -> Result<String
     }
 }
 
-fn build_screen(
-    ui: &Ui,
-    snapshot: &Snapshot,
-    page: &Page,
-    cols: usize,
-    pending: &BTreeMap<String, Staged>,
-) -> Screen {
-    match page {
-        Page::Main => main_screen(ui, snapshot, cols, pending),
-        Page::Env(scope) => env_screen(ui, snapshot, *scope, cols),
-        Page::Network => network_screen(ui, snapshot, cols),
-        Page::Services => services_screen(ui, snapshot, cols),
-        Page::Fs => fs_screen(ui, snapshot, cols),
-        Page::Check => check_screen(ui, snapshot, cols),
-        Page::External => external_screen(ui, snapshot, cols),
-        Page::Detail { key, scope } => {
-            detail_screen(ui, snapshot, key, *scope, pending, cols)
-        }
-    }
-}
 
 /// 主菜单分类：0 系统变量、1 用户变量、2 网络、3 服务、4 文件系统。
 fn category_index(key: &str, scope: Scope) -> Option<usize> {
@@ -1628,373 +1280,18 @@ fn source_tag(source: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
 }
 
-fn top_line(left: &str, right: &str, cols: usize) -> String {
-    let used = width(left) + width(right);
-    let pad = cols.saturating_sub(used + 2).max(1);
-    format!("  {}{}{}", left, " ".repeat(pad), right)
-}
 
-fn main_screen(
-    ui: &Ui,
-    snapshot: &Snapshot,
-    cols: usize,
-    pending: &BTreeMap<String, Staged>,
-) -> Screen {
-    let counts = pending_counts(pending);
-    let env_count = snapshot.list("env.").len();
-    let svc_count = snapshot.services.entries.len();
-    let net_state = if snapshot.net.exists { "可写" } else { "默认" };
-    let net_desc = format!(
-        "{} {} · 网关 {}",
-        snapshot.net_value("mode").0,
-        snapshot.net_value("address").0,
-        snapshot.net_value("gateway").0
-    );
-    let label = |name: &str, index: usize| {
-        if counts[index] > 0 {
-            format!("{name} *")
-        } else {
-            name.to_string()
-        }
-    };
-    let status = |text: &str, index: usize| {
-        if counts[index] > 0 {
-            format!("{} 项未保存", counts[index])
-        } else {
-            text.to_string()
-        }
-    };
-    let items = vec![
-        Item { text: row(ui, "1", &label("系统变量", 0), "PATH、TERM、TERMINFO…", "environment.conf", &status(&format!("{env_count} 项"), 0), cols) },
-        Item { text: row(ui, "2", &label("用户变量", 1), &snapshot.user_path, "environment.conf", &status("—", 1), cols) },
-        Item { text: row(ui, "3", &label("网络", 2), &net_desc, "network.conf", &status(net_state, 2), cols) },
-        Item { text: row(ui, "4", &label("服务与功能", 3), &format!("{svc_count} 项声明"), "service.conf", &status("可写", 3), cols) },
-        Item { text: row(ui, "5", &label("文件系统", 4), &format!("大小写敏感: {}", snapshot.fs_value().0), "filesystem.conf", &status("—", 4), cols) },
-        Item { text: row(ui, "6", "检查与变化", "校验、未识别项、和默认值的差异", "—", "—", cols) },
-        Item { text: row(ui, "7", "外部配置", "fpm / 账号 / 系统升级", "—", "只读", cols) },
-        Item { text: row(ui, "0", "退出", "", "—", "", cols) },
-    ];
-    let mut screen = list_screen(
-        ui,
-        "FormaOS 配置   系统",
-        "系统",
-        "系统",
-        items,
-        "↑/↓ 移动   Enter 进入   数字直选   q/^C 退出",
-        cols,
-    );
-    for index in 0..5 {
-        if counts[index] > 0 {
-            if let Some(line) = screen.selectable.get(index) {
-                screen.italic.push(*line);
-            }
-        }
-    }
-    screen.italic.sort_unstable();
-    screen
-}
 
-fn row(_ui: &Ui, number: &str, label: &str, value: &str, file: &str, status: &str, cols: usize) -> String {
-    const LABEL_W: usize = 14;
-    const FILE_W: usize = 18;
-    const STATUS_W: usize = 12;
-    let value_w = cols
-        .saturating_sub(2 + 2 + 1 + LABEL_W + 1 + 1 + FILE_W + 1 + STATUS_W)
-        .max(6);
-    format!(
-        "  {} {} {} {} {}",
-        pad_left(number, 2),
-        pad(label, LABEL_W),
-        pad(&truncate(value, value_w), value_w),
-        pad(&truncate(file, FILE_W), FILE_W),
-        pad_left(&truncate(status, STATUS_W), STATUS_W)
-    )
-}
 
-fn row3(_ui: &Ui, label: &str, value: &str, file: &str, status: &str, cols: usize) -> String {
-    const LABEL_W: usize = 24;
-    const FILE_W: usize = 18;
-    const STATUS_W: usize = 12;
-    let value_w = cols
-        .saturating_sub(2 + LABEL_W + 1 + 1 + FILE_W + 1 + STATUS_W)
-        .max(6);
-    format!(
-        "  {} {} {} {}",
-        pad(label, LABEL_W),
-        pad(&truncate(value, value_w), value_w),
-        pad(&truncate(file, FILE_W), FILE_W),
-        pad_left(&truncate(status, STATUS_W), STATUS_W)
-    )
-}
 
-fn pad_left(text: &str, target: usize) -> String {
-    let used = width(text);
-    if used >= target {
-        text.to_string()
-    } else {
-        format!("{}{}", " ".repeat(target - used), text)
-    }
-}
 
-fn env_screen(ui: &Ui, snapshot: &Snapshot, scope: Scope, cols: usize) -> Screen {
-    let mut items = Vec::new();
-    for view in snapshot.list("env.") {
-        let status = if !view.wired {
-            "只读"
-        } else {
-            match view.scope {
-                Scope::User => "用户覆盖",
-                Scope::System if view.source == "default" => "默认",
-                Scope::System => "系统",
-            }
-        };
-        items.push(Item {
-            text: row3(ui, &view.key, &view.value, source_tag(&view.source), status, cols),
-        });
-    }
-    let title = match scope { Scope::System => "系统变量", Scope::User => "用户变量" };
-    list_screen(
-        ui,
-        title,
-        title,
-        title,
-        items,
-        "↑/↓ 移动   Enter 详情   e 编辑   Esc/←/0 返回   q/^C 退出",
-        cols,
-    )
-}
 
-fn network_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
-    let mut items = Vec::new();
-    for view in snapshot.list("net.") {
-        let status = if !view.wired {
-            "只读"
-        } else if view.source == "default" {
-            "默认"
-        } else {
-            "可写"
-        };
-        items.push(Item {
-            text: row3(ui, &view.key, &view.value, source_tag(&view.source), status, cols),
-        });
-    }
-    if items.is_empty() {
-        items.push(Item { text: ui.dim("   （没有可展示的网络项）").to_string() });
-    }
-    list_screen(ui, "网络", "网络", "可写", items, "↑/↓ 移动   Enter 详情   e 编辑   Esc/←/0 返回   q/^C 退出", cols)
-}
 
-fn services_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
-    let mut items = Vec::new();
-    for view in snapshot.list("feature.") {
-        items.push(Item {
-            text: row3(ui, &view.key, &view.value, source_tag(&view.source), "派生", cols),
-        });
-    }
-    for view in snapshot.list("svc.") {
-        let status = if !view.wired {
-            "只读"
-        } else if view.source == "default" {
-            "默认"
-        } else {
-            "可写"
-        };
-        items.push(Item {
-            text: row3(ui, &view.key, &view.value, source_tag(&view.source), status, cols),
-        });
-    }
-    if items.is_empty() {
-        items.push(Item { text: ui.dim("   （没有服务声明）").to_string() });
-    }
-    list_screen(ui, "服务与功能", "服务与功能", "可写", items, "↑/↓ 移动   Enter 详情   e 编辑   Esc/←/0 返回   q/^C 退出", cols)
-}
 
-fn fs_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
-    let mut items = Vec::new();
-    for view in snapshot.list("fs.") {
-        items.push(Item {
-            text: row3(ui, &view.key, &view.value, source_tag(&view.source), "可写", cols),
-        });
-    }
-    list_screen(ui, "文件系统", "文件系统", "可写", items, "↑/↓ 移动   Enter 详情   e 编辑   Esc/←/0 返回   q/^C 退出", cols)
-}
 
-fn check_screen(ui: &Ui, snapshot: &Snapshot, cols: usize) -> Screen {
-    let issues = snapshot.check();
-    let mut items = Vec::new();
-    for issue in &issues {
-        let location = match issue.line {
-            Some(line) => format!("{}:{}", issue.file, line),
-            None => issue.file.clone(),
-        };
-        let mark = match issue.level {
-            Level::Error => "错误",
-            Level::Warn => "警告",
-            Level::Info => "提示",
-        };
-        items.push(Item {
-            text: truncate(&format!("   {mark} {location}  {}", issue.message), cols),
-        });
-    }
-    let errors = issues.iter().filter(|i| i.level == Level::Error).count();
-    if items.is_empty() {
-        items.push(Item { text: ui.dim("   （没有发现问题）").to_string() });
-    }
-    items.push(Item { text: format!("   结果：{errors} 错误") });
-    list_screen(ui, "检查与变化", "检查与变化", "只读", items, "↑/↓ 滚动   Esc/←/0 返回   q/^C 退出", cols)
-}
 
-fn external_screen(ui: &Ui, _snapshot: &Snapshot, cols: usize) -> Screen {
-    let view = libconfig::external_view();
-    let mut items = Vec::new();
-    let row = |label: &str, value: &str, file: &str, status: &str| Item {
-        text: row3(ui, label, value, file, status, cols),
-    };
-    items.push(row(
-        "fpm 源",
-        &format!("{} 个", view.sources.len()),
-        "sources.conf",
-        "只读",
-    ));
-    for source in &view.sources {
-        let kind = if source.kind.is_empty() { "-" } else { source.kind.as_str() };
-        let location = if source.location.is_empty() { "-" } else { source.location.as_str() };
-        let priority = source
-            .priority
-            .map(|value| format!(" · p{value}"))
-            .unwrap_or_default();
-        items.push(row(
-            &format!("  {}", source.name),
-            &format!("{kind} {location}{priority}"),
-            "sources.conf",
-            if source.enabled { "启用" } else { "停用" },
-        ));
-    }
-    let slot = if view.pending_slot.is_empty() {
-        format!("{}（active）", view.active_slot)
-    } else {
-        format!("{}（active）→ {}", view.active_slot, view.pending_slot)
-    };
-    items.push(row("系统槽位", &slot, "boot.state", "只读"));
-    items.push(row(
-        "信任根",
-        &format!(
-            "{} 个 key · revocation {}",
-            view.trust_keys,
-            view.revocations
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "-".to_string())
-        ),
-        "trust.json",
-        "只读",
-    ));
-    let accounts = view
-        .accounts
-        .iter()
-        .map(|(name, uid)| format!("{name}({uid})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    items.push(row(
-        "账号",
-        &format!("{} 个用户{}", view.accounts.len(), if accounts.is_empty() { String::new() } else { format!("：{accounts}") }),
-        "accounts/passwd",
-        "只读",
-    ));
-    let history = match view.history.last() {
-        Some(last) => format!("{} 条 · {}", view.history.len(), preview(last)),
-        None => "无".to_string(),
-    };
-    items.push(row("升级历史", &history, "history.log", "只读"));
-    if !view.files.is_empty() {
-        items.push(row(
-            "未识别文件",
-            &format!("{} 个", view.files.len()),
-            "/Config/system",
-            "只读",
-        ));
-        for file in &view.files {
-            items.push(row(&file.path, &human_size(file.size), "", "只读"));
-        }
-    }
-    if items.is_empty() {
-        items.push(Item { text: ui.dim("   （没有外部信息）").to_string() });
-    }
-    list_screen(ui, "外部配置（只读）", "外部配置", "只读", items, "↑/↓ 滚动   Esc/←/0 返回   q/^C 退出", cols)
-}
 
-fn detail_screen(
-    ui: &Ui,
-    snapshot: &Snapshot,
-    key: &str,
-    scope: Scope,
-    pending: &BTreeMap<String, Staged>,
-    cols: usize,
-) -> Screen {
-    let Some(view) = snapshot.lookup(key).ok() else {
-        return list_screen(
-            ui,
-            "详情",
-            "详情",
-            "只读",
-            vec![Item { text: format!("   未知配置项：{key}") }],
-            "  Esc/←/0 返回   q/^C 退出",
-            cols,
-        );
-    };
-    let session = scope == Scope::User && key.starts_with("env.");
-    let mut lines = key_detail_lines(ui, &view, session);
-    let mut italic = Vec::new();
-    if let Some(staged) = pending.get(key) {
-        lines.push(format!("  未保存 *  {}", preview(&staged.value)));
-        italic.push(2 + lines.len() - 1);
-    }
-    let writable = if view.wired && view.writable { "可写" } else { "只读" };
-    let right = format!(
-        "{}:{} · {writable}",
-        source_file(&view.source),
-        source_line(&view.source)
-    );
-    let mark = if pending.contains_key(key) { " *" } else { "" };
-    let mut out = vec![
-        top_line(&format!("详情 · {key}{mark}"), &right, cols),
-        format!("  {}", ui.dim(&"─".repeat(cols.saturating_sub(4)))),
-    ];
-    out.extend(lines);
-    Screen {
-        lines: out,
-        selectable: Vec::new(),
-        italic,
-        menu: "  e 编辑   s 保存   u 撤销   Esc/←/0 返回   q/^C 退出".to_string(),
-        status: "详情".to_string(),
-    }
-}
 
-fn list_screen(
-    ui: &Ui,
-    title: &str,
-    context: &str,
-    right: &str,
-    items: Vec<Item>,
-    menu: &str,
-    cols: usize,
-) -> Screen {
-    let mut lines = vec![
-        top_line(title, right, cols),
-        format!("  {}", ui.dim(&"─".repeat(cols.saturating_sub(4)))),
-    ];
-    let mut selectable = Vec::new();
-    for item in items {
-        selectable.push(lines.len());
-        lines.push(item.text);
-    }
-    Screen {
-        lines,
-        selectable,
-        italic: Vec::new(),
-        menu: format!("  {menu}"),
-        status: context.to_string(),
-    }
-}
 
 fn key_json(view: &KeyView) -> String {
     format!(

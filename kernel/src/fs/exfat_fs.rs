@@ -1172,13 +1172,16 @@ pub fn readdir(disk: usize, rel: &str, start: usize, out: &mut [u8], typed: bool
                 return false;
             }
             let is_dir = e.attrs & ATTR_DIRECTORY != 0;
-            let needed = e.name.len() + if typed { 2 } else { 1 };
+            let needed = e.name.len() + if typed { 10 } else { 1 };
             if written + needed > out.len() {
                 return true;
             }
             if typed {
                 out[written] = if is_dir { 4 } else { 8 };
                 written += 1;
+                // FAT 族没有稳定 inode：0 让 VFS 回退到路径哈希。
+                out[written..written + 8].copy_from_slice(&0u64.to_le_bytes());
+                written += 8;
             }
             out[written..written + e.name.len()].copy_from_slice(e.name.as_bytes());
             written += e.name.len();

@@ -664,7 +664,7 @@ pub extern "C" fn munlockall() -> c_int {
 // 局限(已知):被 SIG_DFL/SIG_IGN 之外的外部路径改写(如 exec 后重置)
 // 不会经本表,首次安装前的旧值按 SIG_DFL 报——与 POSIX 允许的近似一致。
 // 内核侧正确修法见报告:回填用户指针或改用 64 位返回槽。
-const SIG_NSIG: usize = 32;
+const SIG_NSIG: usize = 64;
 static SIG_HANDLER_CACHE: [core::sync::atomic::AtomicUsize; SIG_NSIG] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; SIG_NSIG]; // 0 = SIG_DFL
 static SIG_MASK_CACHE: [[core::sync::atomic::AtomicUsize; 4]; SIG_NSIG] =
@@ -736,8 +736,7 @@ pub extern "C" fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sig
         0
     } else {
         unsafe { (*set).__val[0] << 1 }
-    };
-    // 内核自定义 ABI：成功返回旧掩码值，失败返回 -errno。
+    };    // 内核自定义 ABI：成功返回旧掩码值，失败返回 -errno。
     // POSIX 语义：成功必须返回 0，旧掩码经 oldset 指针写回——原样透传
     // 旧掩码会被 shadow 的 `ret != 0` 检查误判为失败（errno 0）。
     // 旧掩码是 64 位值的低 32 位,符号扩展会把 bit31 变成 32 个伪 bit,
@@ -748,7 +747,7 @@ pub extern "C" fn sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sig
         return posix_error((-ret) as c_int);
     }
     if !oldset.is_null() {
-        unsafe { (*oldset).__val = [((ret as u32) >> 1) as u64, 0, 0, 0]; }
+        unsafe { (*oldset).__val = [((ret as u64) >> 1), 0, 0, 0]; }
     }
     0
 }
@@ -1298,8 +1297,60 @@ fn decode_forma_meta(buf: &[u8; 40], out: &mut stat) {
     out.__unused = [0; 3];
 }
 
+fn statx_zeroed() -> crate::abi::Statx {
+    unsafe { core::mem::zeroed() }
+}
+
+fn decode_statx(sx: &crate::abi::Statx, out: &mut stat) {
+    let type_bits: mode_t = match sx.kind {
+        crate::abi::STATX_KIND_DIR => S_IFDIR,
+        crate::abi::STATX_KIND_SYMLINK => S_IFLNK,
+        crate::abi::STATX_KIND_FIFO => S_IFIFO,
+        crate::abi::STATX_KIND_VIRTUAL => S_IFREG,
+        _ => S_IFREG,
+    };
+    out.st_dev = sx.dev as _;
+    out.st_ino = sx.ino as _;
+    out.st_nlink = sx.nlink as _;
+    out.st_mode = type_bits | (sx.mode & 0o7777) as mode_t;
+    out.st_uid = sx.uid as _;
+    out.st_gid = sx.gid as _;
+    out.__pad0 = 0;
+    out.st_rdev = sx.rdev as _;
+    out.st_size = sx.size as _;
+    out.st_blksize = sx.blksize as _;
+    out.st_blocks = sx.blocks as _;
+    out.st_atime = sx.atime_sec as _;
+    out.st_atime_nsec = sx.atime_nsec as _;
+    out.st_mtime = sx.mtime_sec as _;
+    out.st_mtime_nsec = sx.mtime_nsec as _;
+    out.st_ctime = sx.ctime_sec as _;
+    out.st_ctime_nsec = sx.ctime_nsec as _;
+    out.__unused = [0; 3];
+}
+
+fn statx_fallback_ok(ret: i64) -> bool {
+    ret == -((crate::api::ENOSYS) as i64)
+}
+
 #[no_mangle]
 pub extern "C" fn stat(path: *const c_char, buf: *mut stat) -> c_int {
+    let mut sx = statx_zeroed();
+    let ret = unsafe {
+        syscall2(
+            crate::abi::SYS_STATX as c_ulong,
+            path as u64,
+            &mut sx as *mut crate::abi::Statx as u64,
+        )
+    };
+    if ret >= 0 {
+        unsafe { decode_statx(&sx, &mut *buf) };
+        return 0;
+    }
+    if !statx_fallback_ok(ret) {
+        return posix_error((-ret) as c_int);
+    }
+    // 旧内核：退回 40 字节 meta。
     let mut raw = [0u8; 40];
     let ret = unsafe { syscall2(SYS_stat_meta, path as u64, raw.as_mut_ptr() as u64) };
     if ret < 0 {
@@ -1314,6 +1365,21 @@ pub extern "C" fn stat(path: *const c_char, buf: *mut stat) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fstat(fd: c_int, buf: *mut stat) -> c_int {
+    let mut sx = statx_zeroed();
+    let ret = unsafe {
+        syscall2(
+            crate::abi::SYS_FSTATX as c_ulong,
+            fd as u64,
+            &mut sx as *mut crate::abi::Statx as u64,
+        )
+    };
+    if ret >= 0 {
+        unsafe { decode_statx(&sx, &mut *buf) };
+        return 0;
+    }
+    if !statx_fallback_ok(ret) {
+        return posix_error((-ret) as c_int);
+    }
     let mut raw = [0u8; 40];
     let ret = unsafe { syscall2(SYS_fstat_meta, fd as u64, raw.as_mut_ptr() as u64) };
     if ret < 0 {
@@ -1325,6 +1391,23 @@ pub extern "C" fn fstat(fd: c_int, buf: *mut stat) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut stat, flag: c_int) -> c_int {
+    let mut sx = statx_zeroed();
+    let ret = unsafe {
+        syscall4(
+            crate::abi::SYS_FSTATATX as c_ulong,
+            dirfd as u64,
+            path as u64,
+            &mut sx as *mut crate::abi::Statx as u64,
+            flag as u64,
+        )
+    };
+    if ret >= 0 {
+        unsafe { decode_statx(&sx, &mut *buf) };
+        return 0;
+    }
+    if !statx_fallback_ok(ret) {
+        return posix_error((-ret) as c_int);
+    }
     let mut raw = [0u8; 40];
     let ret = unsafe { syscall4(SYS_fstatat, dirfd as u64, path as u64, raw.as_mut_ptr() as u64, flag as u64) };
     if ret < 0 {
@@ -3011,7 +3094,8 @@ pub extern "C" fn clock_nanosleep(
     rem: *mut timespec,
 ) -> c_int {
     if req.is_null() {
-        return posix_error(EINVAL);
+        // POSIX clock_nanosleep 的错误码是**返回值本身**（不设置 errno）。
+        return EINVAL;
     }
     // 存量缺陷修复：此前本函数**忽略 clockid 与 flags** 直接转给 nanosleep，
     // 于是 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, t) 把"绝对时刻"
@@ -3021,7 +3105,7 @@ pub extern "C" fn clock_nanosleep(
     let absolute = flags & TIMER_ABSTIME != 0;
     let t = unsafe { *req };
     if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
-        return posix_error(EINVAL);
+        return EINVAL;
     }
     // 内核只支持 CLOCK_MONOTONIC；REALTIME 的绝对时刻在这里换算。
     let (target, out_flags) = if absolute && clockid == CLOCK_REALTIME {
@@ -3048,7 +3132,7 @@ pub extern "C" fn clock_nanosleep(
     } else {
         (t, (flags as u32) & TIMER_ABSTIME as u32)
     };
-    errno_wrap(unsafe {
+    let ret = unsafe {
         syscall4(
             SYS_clock_nanosleep,
             CLOCK_MONOTONIC as u64,
@@ -3056,7 +3140,14 @@ pub extern "C" fn clock_nanosleep(
             &target as *const timespec as u64,
             rem as u64,
         )
-    }) as c_int
+    } as i64;
+    // POSIX: clock_nanosleep 直接返回错误号（EINTR/EINVAL/...），不设 errno，
+    // 也不返回 -1。Rust std 的 sleep 循环依赖 `EINTR == 4` 这个正值。
+    if kernel_is_error(ret) {
+        (-ret) as c_int
+    } else {
+        ret as c_int
+    }
 }
 
 #[no_mangle]
@@ -4452,7 +4543,7 @@ pub extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> ssize_t
 
 #[no_mangle]
 pub extern "C" fn lstat(path: *const c_char, buf: *mut stat) -> c_int {
-    stat(path, buf)
+    fstatat(crate::api::AT_FDCWD, path, buf, crate::api::AT_SYMLINK_NOFOLLOW)
 }
 
 // ---------------------------------------------------------------------------

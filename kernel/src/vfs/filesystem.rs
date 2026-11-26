@@ -77,6 +77,15 @@ impl From<FsError> for Errno {
 pub trait FileSystem {
     fn exists(&self, path: &str) -> bool;
     fn lookup(&self, path: &str) -> Result<Inode, FsError>;
+    /// 不跟随最后一段符号链接的 lookup（lstat/AT_SYMLINK_NOFOLLOW）。
+    /// 不支持的 FS 默认退化为普通 lookup（无符号链接的 FS 语义相同）。
+    fn lookup_no_follow(&self, path: &str) -> Result<Inode, FsError> {
+        self.lookup(path)
+    }
+    /// 按 open-file 的稳定 node id 取元数据（unlink 后的 fstat）。
+    fn stat_node_id(&self, _node: u64) -> Result<Inode, FsError> {
+        Err(FsError::InvalidArg)
+    }
     fn is_dir(&self, path: &str) -> bool {
         self.lookup(path).map(|i| i.is_dir()).unwrap_or(false)
     }
@@ -179,7 +188,9 @@ pub trait FileSystem {
         Err(FsError::InvalidArg)
     }
 
-    /// Like `readdir`, but prefixes each record with its POSIX `d_type`.
+    /// Like `readdir`, but prefixes each record with its POSIX `d_type` and
+    /// its stable inode: `[dtype:1][ino:u64 LE][name]\n`. ino=0 means the
+    /// backend has no stable id (the VFS falls back to a path hash).
     /// The default keeps older filesystems compatible and reports unknown.
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
         if out.is_empty() {
@@ -200,9 +211,11 @@ pub trait FileSystem {
             };
             let end = src + rel;
             let name_len = end - src;
-            if dst + name_len + 2 > out.len() { break; }
+            if dst + name_len + 10 > out.len() { break; }
             out[dst] = 0;
             dst += 1;
+            out[dst..dst + 8].copy_from_slice(&0u64.to_le_bytes());
+            dst += 8;
             out[dst..dst + name_len].copy_from_slice(&raw[src..end]);
             dst += name_len;
             out[dst] = b'\n';

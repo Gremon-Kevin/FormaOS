@@ -208,6 +208,19 @@ fn gen_meminfo(b: &mut Buf) {
     b.put(b"MemUsed:    ");
     b.put_u64(used as u64);
     b.put(b" kB\n");
+    let (swap_used, swap_max, passes, pages) = crate::vmm::reclaim_stats();
+    let page_kb = pmm::PAGE_SIZE / 1024;
+    b.put(b"SwapUsed:   ");
+    b.put_u64((swap_used * page_kb) as u64);
+    b.put(b" kB\n");
+    b.put(b"SwapMax:    ");
+    b.put_u64((swap_max * page_kb) as u64);
+    b.put(b" kB\n");
+    b.put(b"ReclaimPasses: ");
+    b.put_u64(passes);
+    b.put(b"\nReclaimPages:  ");
+    b.put_u64(pages);
+    b.put(b"\n");
 }
 
 fn gen_cpuinfo(b: &mut Buf) {

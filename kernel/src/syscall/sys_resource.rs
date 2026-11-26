@@ -1,9 +1,10 @@
 //! POSIX resource limits: getrlimit(2) / prlimit64(2).
 //!
 //! Limits are per-process, inherited across fork and preserved across exec.
-//! v1 enforces RLIMIT_NOFILE (fd allocation) and RLIMIT_NPROC (fork); the
-//! remaining resources are stored/reported and will gain enforcement at their
-//! respective allocation points.
+//! Enforced: RLIMIT_NOFILE (fd allocation), RLIMIT_NPROC (fork),
+//! RLIMIT_DATA (anonymous private mmap), RLIMIT_STACK (exec stack size),
+//! RLIMIT_CPU (scheduler tick: soft SIGXCPU / hard SIGKILL), RLIMIT_AS
+//! (mmap) and RLIMIT_MEMLOCK (mlock).
 
 use super::{check_user_ptr, copy_from_user, copy_to_user, current_proc_slot, EFAULT, EINVAL, EPERM, ESRCH};
 use crate::process::{self, Rlimit};

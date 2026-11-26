@@ -74,16 +74,97 @@ pub fn create_user_pd() -> Option<UserPageDir> {
     }
 }
 
+/// 浅拷贝一张页表（只复制本层 512 个表项，不递归）。
+///
+/// 复制出的表项仍指向子表；因此对每个子表 **inc_refcount**，并在源表与
+/// 副本里都打 `PTE_TABLE_SHARED`：下一次任一进程要改该子表时再浅拷贝一层。
+/// 这样 fork 后第一次写只克隆“根到叶”的 3 张表，而不是整棵子树。
+unsafe fn clone_table_shallow(src_phys: u64, level: u32) -> Option<u64> {
+    let dst = alloc_kind(FrameKind::Table)?;
+    crate::pmm::count_table_page(1);
+    let source = phys_win(src_phys) as *mut u64;
+    let destination = phys_win(dst) as *mut u64;
+    for index in 0..512usize {
+        let mut entry = *source.add(index);
+        if level >= 2
+            && !(level == 4 && index >= 256)
+            && entry & PTE_PRESENT != 0
+            && entry & (PTE_HUGE | PTE_KSHARED) == 0
+            && entry & PTE_USER != 0
+        {
+            crate::pmm::inc_refcount(entry & ADDR_MASK);
+            entry |= PTE_TABLE_SHARED;
+            *source.add(index) = entry;
+        }
+        *destination.add(index) = entry;
+    }
+    Some(dst)
+}
+
+/// 释放一张**引用已归零**的表：先归还它对子表的引用，再退休自己。
+unsafe fn release_zeroed_table(table_phys: u64, level: u32) {
+    if level >= 2 {
+        let table = phys_win(table_phys) as *mut u64;
+        for index in 0..512usize {
+            let entry = *table.add(index);
+            if level == 4 && index >= 256 {
+                continue;
+            }
+            if entry & PTE_PRESENT != 0
+                && entry & (PTE_HUGE | PTE_KSHARED) == 0
+                && entry & PTE_USER != 0
+            {
+                let child = entry & ADDR_MASK;
+                if crate::pmm::dec_refcount(child) == 0 {
+                    release_zeroed_table(child, level - 1);
+                }
+            }
+        }
+    }
+    // 引用已归零：重新持有一份交给退休队列，按统一 dec 协议延迟释放。
+    crate::pmm::inc_refcount(table_phys);
+    crate::pmm::retire_table_frame(table_phys);
+    crate::pmm::count_table_page(-1);
+}
+
+/// 释放共享树顶层引用；最后一个属主归还整棵表的引用关系。
+unsafe fn release_shared_table(table_phys: u64, level: u32) {
+    if crate::pmm::dec_refcount(table_phys) == 0 {
+        release_zeroed_table(table_phys, level);
+    }
+}
+
+/// 把非叶表项升级为私有：浅拷贝一层并替换。
+unsafe fn privatize_child(
+    parent: *mut u64,
+    index: usize,
+    entry: u64,
+    level: u32,
+) -> Option<u64> {
+    let child = entry & ADDR_MASK;
+    if entry & PTE_TABLE_SHARED == 0 {
+        return Some(child);
+    }
+    let private = clone_table_shallow(child, level)?;
+    let flags = entry & !(ADDR_MASK | PTE_PRESENT | PTE_HUGE | PTE_TABLE_SHARED);
+    *parent.add(index) = private | flags | PTE_PRESENT;
+    release_shared_table(child, level);
+    Some(private)
+}
+
 /// Return the child table for `index` in a level-`parent_level` table.
 ///
 /// A huge entry has different meaning at each level: a PDPTE maps 1 GiB and
 /// must expand into 512 2 MiB PDEs, while a PDE maps 2 MiB and must expand
 /// into 512 4 KiB PTEs. Keeping the level explicit prevents accidentally
 /// treating a 1 GiB entry as a PTE table.
+///
+/// 返回的表一定是**当前进程私有**的：共享表在这里按路径浅拷贝（写时克隆）。
 unsafe fn ensure_table(table_phys: u64, index: usize, parent_level: u32) -> Option<u64> {
-    let entry = *(phys_win(table_phys) as *const u64).add(index);
+    let parent = phys_win(table_phys) as *mut u64;
+    let entry = *parent.add(index);
     if entry & PTE_PRESENT != 0 && entry & PTE_HUGE == 0 {
-        return Some(entry & ADDR_MASK);
+        return privatize_child(parent, index, entry, parent_level - 1);
     }
     if entry & PTE_PRESENT != 0 && (parent_level != 3 && parent_level != 2) {
         return None;
@@ -109,8 +190,24 @@ unsafe fn ensure_table(table_phys: u64, index: usize, parent_level: u32) -> Opti
             *child_table.add(page) = 0;
         }
     }
-    *(phys_win(table_phys) as *mut u64).add(index) = child | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
+    *parent.add(index) = child | PTE_USER | PTE_WRITABLE | PTE_PRESENT;
     Some(child)
+}
+
+/// 只走已存在的页表链，必要时把共享子树私有化，返回可写的叶 PTE 指针。
+/// 缺表/大页返回 None（不在这里创建新表）。
+pub(super) unsafe fn private_leaf_pte(pd_phys: u64, virt: u64) -> Option<*mut u64> {
+    let mut table = pd_phys;
+    for level in (2..=4u32).rev() {
+        let parent = phys_win(table) as *mut u64;
+        let index = idx(virt, level);
+        let entry = *parent.add(index);
+        if entry & PTE_PRESENT == 0 || entry & PTE_HUGE != 0 {
+            return None;
+        }
+        table = privatize_child(parent, index, entry, level - 1)?;
+    }
+    Some((phys_win(table) as *mut u64).add(idx(virt, 1)))
 }
 
 pub fn map_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) -> bool {
@@ -724,15 +821,24 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
         under_kern_pd(|| {
             for page in 0..num_pages {
                 let virt = virt_base + page as u64 * PAGE_SIZE as u64;
-                let e4 = *(phys_win(pd.phys) as *mut u64).add(idx(virt, 4));
+                let e4 = *(phys_win(pd.phys) as *const u64).add(idx(virt, 4));
                 if e4 & PTE_PRESENT == 0 {
                     continue;
                 }
-                let e3 = *(phys_win(e4 & ADDR_MASK) as *mut u64).add(idx(virt, 3));
+                // ensure_table 会把共享子树私有化；返回的每一级都可安全写。
+                let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let e3 = *(phys_win(pdpt) as *const u64).add(idx(virt, 3));
                 if e3 & PTE_PRESENT == 0 || e3 & PTE_HUGE != 0 {
                     continue;
                 }
-                let e2 = *(phys_win(e3 & ADDR_MASK) as *mut u64).add(idx(virt, 2));
+                let pdt = match ensure_table(pdpt, idx(virt, 3), 3) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let e2 = *(phys_win(pdt) as *const u64).add(idx(virt, 2));
                 if e2 & PTE_PRESENT == 0 {
                     continue;
                 }
@@ -742,7 +848,7 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
                     if e2 & PTE_SHM == 0 { continue; }
                     // Huge mappings are only removed as whole 2-MiB ranges.
                     if virt & (2 * 1024 * 1024 - 1) != 0 { continue; }
-                    * (phys_win(e3 & ADDR_MASK) as *mut u64).add(idx(virt, 2)) = 0;
+                    *(phys_win(pdt) as *mut u64).add(idx(virt, 2)) = 0;
                     changed = true;
                     let frame = e2 & ADDR_MASK;
                     for part in 0..512 {
@@ -753,7 +859,11 @@ pub fn unmap_user_pages(pd: &UserPageDir, virt_base: u64, num_pages: usize) {
                     }
                     continue;
                 }
-                let pte_ref = (phys_win(e2 & ADDR_MASK) as *mut u64).add(idx(virt, 1));
+                let pt = match ensure_table(pdt, idx(virt, 2), 2) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let pte_ref = (phys_win(pt) as *mut u64).add(idx(virt, 1));
                 let pte = *pte_ref;
                 if pte & PTE_PRESENT == 0 {
                     continue;
@@ -858,15 +968,27 @@ pub fn protect_user_pages(
                 if e4 & PTE_PRESENT == 0 {
                     continue;
                 }
-                let e3 = *(phys_win(e4 & ADDR_MASK) as *const u64).add(idx(virt, 3));
+                let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let e3 = *(phys_win(pdpt) as *const u64).add(idx(virt, 3));
                 if e3 & PTE_PRESENT == 0 {
                     continue;
                 }
-                let e2 = *(phys_win(e3 & ADDR_MASK) as *const u64).add(idx(virt, 2));
+                let pdt = match ensure_table(pdpt, idx(virt, 3), 3) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let e2 = *(phys_win(pdt) as *const u64).add(idx(virt, 2));
                 if e2 & PTE_PRESENT == 0 {
                     continue;
                 }
-                let pte_ref = (phys_win(e2 & ADDR_MASK) as *mut u64).add(idx(virt, 1));
+                let pt = match ensure_table(pdt, idx(virt, 2), 2) {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let pte_ref = (phys_win(pt) as *mut u64).add(idx(virt, 1));
                 let pte = *pte_ref;
                 if pte & PTE_PRESENT == 0 {
                     continue; // demand-paging reserve: VMA governs fault-time perms
@@ -901,6 +1023,46 @@ pub fn protect_user_pages(
     .is_some()
 }
 
+/// 释放共享子树时，每个属主各自归还自己在 fork 时为叶帧取得的引用。
+/// 只递减、不修改表项（表仍被兄弟进程使用）。
+unsafe fn dec_leaf_refs(table_phys: u64, level: u32) {
+    let table = phys_win(table_phys) as *const u64;
+    for index in 0..512usize {
+        let entry = *table.add(index);
+        if entry & PTE_PRESENT == 0 || entry & PTE_KSHARED != 0 {
+            continue;
+        }
+        if level >= 2 && entry & PTE_USER == 0 {
+            continue; // 内核嫁接子树：fork 未增引用
+        }
+        if entry & PTE_HUGE != 0 {
+            if level == 2 && entry & PTE_SHM != 0 {
+                let base = entry & ADDR_MASK;
+                if base & (2 * 1024 * 1024 - 1) == 0
+                    && base >= 2 * 1024 * 1024
+                    && crate::pmm::frame_is_managed_relaxed(base)
+                {
+                    for page in 0..512 {
+                        let frame = base + page * PAGE_SIZE as u64;
+                        if crate::pmm::dec_refcount(frame) == 0 {
+                            crate::tlb::retire_frame(frame);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let child = entry & ADDR_MASK;
+        if level == 1 {
+            if entry & PTE_USER != 0 && crate::pmm::dec_refcount(child) == 0 {
+                crate::tlb::retire_frame(child);
+            }
+        } else {
+            dec_leaf_refs(child, level - 1);
+        }
+    }
+}
+
 unsafe fn free_subtree(table_phys: u64, level: u32) {
     let table = phys_win(table_phys) as *const u64;
     for index in 0..512 {
@@ -917,6 +1079,14 @@ unsafe fn free_subtree(table_phys: u64, level: u32) {
             continue;
         }
         if entry & PTE_KSHARED != 0 {
+            continue;
+        }
+        // fork 后共享的整棵用户子树：本进程只归还叶帧引用；页表帧由
+        // 最后一个属主退休（release_shared_table）。绝不能在这里 free。
+        if level >= 2 && entry & PTE_TABLE_SHARED != 0 {
+            let child = entry & ADDR_MASK;
+            dec_leaf_refs(child, level - 1);
+            release_shared_table(child, level - 1);
             continue;
         }
         // 非叶层的 supervisor（无 PTE_USER）表项 = 内核嫁接进来的共享结构

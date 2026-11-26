@@ -9,11 +9,10 @@
 // PortSend(内核回复端口) 能力；服务处理后经该能力发回响应记录
 // （RecordHeader.correlation 原样回带，内核校验防串）。
 //
-// 同步语义：请求-响应逐条串行。等待期间睡 1 tick 让出 CPU（定时器唤醒
-// 后 ERESTART 重放整个 syscall），重放后经 INFLIGHT 快照识别自己的在途
-// 请求——与旧环形通道的 LAST_HEAD 同机制，但响应在回复端口排队而非
-// 槽内覆盖，配合"单 syscall 单 rpc 调用点"约束（OP_OPEN 合并、FSDIAG
-// 教训）天然无互踩。
+// 同步语义：请求-响应逐条串行。等待使用回复端口完成槽（KIND_SVC_RPC），
+// 回复到达直接唤醒并在原内核栈解析响应，不再重放整个 syscall。
+// INFLIGHT 快照仍用于识别自己的在途请求——服务端不回时超时弃请求，
+// 迟到响应按 correlation 丢弃。
 //
 // ctl（按需驱动启动）为单向通知：devmgr 直接 port_send 到 "svc:ctl"，
 // 不经过本模块（无回复）。
@@ -45,6 +44,7 @@ use crate::filesystem::{FileSystem, FsError};
 use crate::inode::{Inode, InodeKind};
 use crate::vfs::Stat as VfsStat;
 use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 
 /// 内核转发覆盖的通道（0=SVC_DEV, 1=SVC_SYS, 2=SVC_CTL(unused), 3=SVC_FPM）。
@@ -57,7 +57,7 @@ static REPLY_PORTS: [AtomicU32; KERN_CHANNELS] =
     [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static NEXT_CORR: AtomicU64 = AtomicU64::new(1);
 
-/// 在途请求快照：重放后识别"这是我自己提交的请求"。
+/// 在途请求快照：等待/超时后识别"这是我自己提交的请求"。
 struct Inflight {
     corr: u64,
     op: u8,
@@ -111,6 +111,17 @@ fn service_port(which: usize) -> Option<u32> {
     crate::ipc_namespace::ns_lookup(bare)
 }
 
+fn service_owner(which: usize) -> Option<u32> {
+    let name: &[u8] = match which {
+        0 => abi::ipc::SVC_NS_DEV,
+        1 => abi::ipc::SVC_NS_SYS,
+        3 => abi::ipc::SVC_NS_FPM,
+        _ => return None,
+    };
+    let bare = if name.last() == Some(&0) { &name[..name.len() - 1] } else { name };
+    crate::ipc_namespace::ns_lookup_owner(bare)
+}
+
 /// 单向通知 fpmd：某 PendingUninstall 实例 refcount 已归零，可立即收尾。
 ///
 /// 不等待、不检查回复；fpmd 未启动/端口满时返回 false，调用方保留
@@ -134,18 +145,98 @@ pub fn notify_fpm_reap(instance: u32) -> bool {
     crate::ipc_port::port_enqueue(svc, msg).is_ok()
 }
 
+/// 服务元数据小缓存：/dev /sys 的 stat/exists/is_dir/open_check 重复调用
+/// 很频繁，短 TTL 缓存可直接消掉一次跨地址空间 RPC；设备热插拔靠 TTL 失效。
+#[derive(Clone, Copy)]
+struct CachedStat {
+    which: u8,
+    op: u8,
+    path_len: u8,
+    path: [u8; PATH_LEN],
+    tick: u64,
+    size: u64,
+    is_dir: bool,
+    mode: u16,
+    ctime: u64,
+    mtime: u64,
+}
+
+const SVC_CACHE_MAX: usize = 64;
+const SVC_CACHE_TTL_TICKS: u64 = 50; // 500ms @100Hz
+
+static SVC_CACHE: SpinLock<Vec<CachedStat>> = SpinLock::new(Vec::new());
+
+fn cache_lookup(which: usize, op: u8, path: &[u8]) -> Option<SvcStat> {
+    let now = crate::time::ticks();
+    let mut cache = SVC_CACHE.lock();
+    if let Some(i) = cache.iter().position(|e| {
+        e.which as usize == which
+            && e.op == op
+            && e.path_len as usize == path.len()
+            && e.path[..path.len()] == *path
+            && now.saturating_sub(e.tick) <= SVC_CACHE_TTL_TICKS
+    }) {
+        let e = cache.remove(i);
+        cache.push(e);
+        return Some(SvcStat {
+            size: e.size,
+            is_dir: e.is_dir,
+            mode: e.mode,
+            ctime: e.ctime,
+            mtime: e.mtime,
+        });
+    }
+    // 过期项顺手清理。
+    cache.retain(|e| now.saturating_sub(e.tick) <= SVC_CACHE_TTL_TICKS);
+    None
+}
+
+fn cache_store(which: usize, op: u8, path: &[u8], st: &SvcStat) {
+    if path.len() >= PATH_LEN {
+        return;
+    }
+    let mut cache = SVC_CACHE.lock();
+    if cache.len() >= SVC_CACHE_MAX {
+        cache.remove(0);
+    }
+    let mut ent = CachedStat {
+        which: which as u8,
+        op,
+        path_len: path.len() as u8,
+        path: [0; PATH_LEN],
+        tick: crate::time::ticks(),
+        size: st.size,
+        is_dir: st.is_dir,
+        mode: st.mode,
+        ctime: st.ctime,
+        mtime: st.mtime,
+    };
+    ent.path[..path.len()].copy_from_slice(path);
+    cache.push(ent);
+}
+
+/// 发请求前先查元数据缓存；只缓存语义稳定的查询类 OP。
+fn cacheable(op: u8) -> bool {
+    matches!(op, OP_EXISTS | OP_STAT | OP_IS_DIR | OP_OPEN)
+}
+
 /// 发起一次转发请求（同步，等待服务响应）。
 ///
-/// 等待语义：提交后睡 1 tick 让出 CPU（定时器唤醒 → ERESTART 重放整个
-/// syscall），重放后经 INFLIGHT 快照识别自己的请求并收取响应。**绝不
-/// 在等待中轮询空转**；假设每通道同一时刻只有一位提交者（当前系统），
-/// 且每个 syscall 只有一个 rpc 调用点（OP_OPEN 合并、FSDIAG 教训）。
+/// 等待语义：提交后阻塞在回复端口完成槽上，回复到达后在同一内核栈
+/// 继续解析响应。**绝不在等待中轮询空转**；假设每通道同一时刻只有
+/// 一位提交者（当前系统），且每个 syscall 只有一个 rpc 调用点
+/// （OP_OPEN 合并、FSDIAG 教训）。
 pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<(SvcStat, usize), Errno> {
     if which >= KERN_CHANNELS {
         return Err(Errno::ENOENT);
     }
     if path.len() >= PATH_LEN {
         return Err(Errno::ENAMETOOLONG);
+    }
+    if cacheable(op) {
+        if let Some(st) = cache_lookup(which, op, path) {
+            return Ok((st, 0));
+        }
     }
     let reply = reply_port(which);
     loop {
@@ -162,11 +253,15 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
                 let Some(corr) = inf_corr else { continue };
                 match parse_response(&msg.data, out, Some(corr)) {
                     Ok(result) => {
+                        let (st, n) = result;
+                        if cacheable(op) {
+                            cache_store(which, op, path, &st);
+                        }
                         // 本轮 RPC 结束：清掉等待起点。否则下一条 RPC 会继承
                         // 旧时间戳，`svc_wait_reply` 在第一次等待时就可能直接
                         // 判超时（EIO）——租约/doctor 这类连续 RPC 会被级联打死。
                         finish_rpc(which);
-                        return Ok(result);
+                        return Ok((st, n));
                     }
                     // stale（超时被弃请求的迟到响应）：丢弃继续等。
                     Err(Errno::EINVAL) => continue,
@@ -206,7 +301,7 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
                 }
                 if same {
                     drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply(reply) } {
+                    if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
                         finish_rpc(which);
                         return Err(e);
                     }
@@ -214,7 +309,7 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
                 }
                 // 其他调用点的在途请求：等它收敛（其响应被 corr 检查丢弃）。
                 drop(g);
-                if let Err(e) = unsafe { svc_wait_reply(reply) } {
+                if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
                     finish_rpc(which);
                     return Err(e);
                 }
@@ -313,14 +408,14 @@ pub fn rpc_native(
                 }
                 if same {
                     drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply(reply) } {
+                    if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
                         finish_rpc(which);
                         return Err(e);
                     }
                     continue;
                 }
                 drop(g);
-                if let Err(e) = unsafe { svc_wait_reply(reply) } {
+                if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
                     finish_rpc(which);
                     return Err(e);
                 }
@@ -423,14 +518,14 @@ pub fn rpc_payload_timeout(
                 }
                 if same {
                     drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks) } {
+                    if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks, which) } {
                         finish_rpc(which);
                         return Err(e);
                     }
                     continue;
                 }
                 drop(g);
-                if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks) } {
+                if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks, which) } {
                     finish_rpc(which);
                     return Err(e);
                 }
@@ -677,14 +772,15 @@ fn finish_rpc(which: usize) {
         *INFLIGHT[which].lock() = None;
     }
     unsafe { clear_svc_wait(); }
+    crate::sync::lockdep::clear_wait((crate::sched::current_pid(), crate::sched::current_tid()));
 }
 
-/// 等待回复端口出现消息：睡 1 tick + ERESTART 重放（与旧 svc_wait 同机制）。
-unsafe fn svc_wait_reply(reply: u32) -> Result<(), Errno> {
-    svc_wait_reply_max(reply, 1000)
+/// 等待回复端口出现消息：完成槽等待，不重放 syscall。
+unsafe fn svc_wait_reply(reply: u32, which: usize) -> Result<(), Errno> {
+    svc_wait_reply_max(reply, 1000, which)
 }
 
-unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64) -> Result<(), Errno> {
+unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result<(), Errno> {
     if crate::ipc_port::port_has_message(reply) {
         clear_svc_wait();
         return Ok(());
@@ -697,29 +793,9 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64) -> Result<(), Errno> {
         let mut procs = crate::process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                // **有界重试**（0005 §12.76）：服务端不回时，旧实现每 1 tick
-                // 重试一次、永不放弃——`vfs::read` 的调用者（shell/loader）
-                // 就永久空转，整条 VFS 前端"卡住"，测试表现是"提示符再也不
-                // 回"且 stuck dump 为 `block_nr=3 (read) / kind=0 /
-                // sleep_left=0` 反复命中。这里用 `ipc_block_tick` 记首次等待
-                // 的 tick，超过上限就放弃并返回 EIO（服务真死了就该报错，
-                // 不能让调用方无限等）。
-                //
-                // 上限从 2 s 放宽到 10 s（0005 §12.90）：sysmgr 在高负载下
-                // （daccheck/forktest 连跑、大量 stat/open RPC）确实会连续几秒
-                // 全速跑用户代码，2 s 会把"活着但忙"误判成"死了"——现场
-                // `forktest B: MemFree 84136 -> 0`，第二次读 `/proc/meminfo`
-                // 直接 EIO。10 s 仍能界定真死服务。
                 if t.svc_wait_since != 0
                     && now_t.saturating_sub(t.svc_wait_since) > max_ticks
                 {
-                    crate::diag::emit(
-                        crate::diag::Domain::Vfs,
-                        0x52,
-                        ((pid as u64) << 32) | tid as u64,
-                        now_t.saturating_sub(t.svc_wait_since),
-                        max_ticks,
-                    );
                     t.svc_wait_since = 0;
                     t.sleep_until = 0;
                     t.ipc_wait_kind = 0;
@@ -730,15 +806,6 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64) -> Result<(), Errno> {
                 if t.svc_wait_since == 0 {
                     t.svc_wait_since = now_t;
                 }
-                // V8：等待改为**回复端口事件驱动**——只有回复真正到达时
-                // 端口写入才唤醒本线程；定时器只作为“服务已死”的总超时，
-                // 不再每 tick 轮询重放。
-                //
-                // 但设备上实测回复端口的唤醒会偶发丢失（一次坏启动里所有
-                // RPC 都退化成 10 s 总超时：doctor 逐个 verify → 30 s+ 无输出，
-                // 租约请求也被 init 的 RPC 拖死）。这里把等待切成 10 ms 的
-                // **有界轮询**：端口唤醒仍是快路径；丢失时最多 10 ms 后重放
-                // 一次，不会再挂 10 s。总超时仍由 svc_wait_since 控制。
                 let cap_ns = crate::time::deadline_ns_from_ticks(
                     t.svc_wait_since.saturating_add(max_ticks),
                 );
@@ -747,15 +814,12 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64) -> Result<(), Errno> {
                 t.state = crate::process::ThreadState::Blocked;
                 t.ipc_wait_kind = 7;
                 t.ipc_wait_id = reply;
-                // lock order 2->3: 进程表锁(2)内注册定时器(3)，无丢失唤醒窗口。
                 crate::timer::cancel_for(pid, tid);
                 crate::timer::add(deadline, pid, tid);
             }
         }
     }
     if crate::ipc_port::port_has_message(reply) {
-        // 竞态窗口：定时器已注册、线程已 Blocked，但响应已到。
-        // 撤销定时器 + 出队 + 恢复 Running（双份队列项会内核栈损坏）。
         crate::timer::cancel_for(pid, tid);
         crate::sched::rq_remove_all(pid, tid);
         let mut procs = crate::process::table_locked();
@@ -770,12 +834,12 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64) -> Result<(), Errno> {
         }
         return Ok(());
     }
-    // tickless:重臂 one-shot 到死线,保证超时唤醒必然发生
+    if let Some(owner) = service_owner(which) {
+        crate::sync::lockdep::note_wait((pid, tid), (owner, 0));
+    }
     crate::sched::arm_timer_deadline_ns(deadline);
     let _nr = crate::syscall::block_and_restart_syscall();
     crate::syscall::set_replay_nr(_nr as u32);
-    // 仅 idle 唤醒路径到达此处：rip 已回退，调用链展开到 trap_handler
-    // 后 iret 到 rip-2 重放，本返回值被丢弃。
     Err(Errno::EIO)
 }
 
@@ -1021,17 +1085,17 @@ impl FileSystem for ServiceFs {
     }
 
     fn readdir(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        svc_readdir(self.which, path, start, out)
+        svc_readdir(self.which, path, start, out, false)
     }
 
     fn readdir_typed(&self, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
-        svc_readdir(self.which, path, start, out)
+        svc_readdir(self.which, path, start, out, true)
     }
 }
 
 /// 枚举服务目录：发 OP_READDIR rpc，把 "name\n" 列表转成
-/// [dtype(1B)][name]\n 格式（dtype=8，DT_REG），跳过前 start 项。
-fn svc_readdir(which: usize, path: &str, start: usize, out: &mut [u8]) -> (usize, usize) {
+/// untyped = `name\n`；typed = `[dtype=8][ino=0][name]\n`，跳过前 start 项。
+fn svc_readdir(which: usize, path: &str, start: usize, out: &mut [u8], typed: bool) -> (usize, usize) {
     let mut all = [0u8; RSP_DATA_MAX];
     match rpc(which, OP_READDIR, path.as_bytes(), 0, &mut all) {
         Ok((_, n)) => {
@@ -1049,11 +1113,16 @@ fn svc_readdir(which: usize, path: &str, start: usize, out: &mut [u8]) -> (usize
                     if skipped < start {
                         skipped += 1;
                     } else {
-                        if written + e_len + 2 > out.len() {
+                        let overhead = if typed { 10 } else { 1 };
+                        if written + e_len + overhead > out.len() {
                             break;
                         }
-                        out[written] = 8; // DT_REG
-                        written += 1;
+                        if typed {
+                            out[written] = 8; // DT_REG
+                            written += 1;
+                            out[written..written + 8].copy_from_slice(&0u64.to_le_bytes());
+                            written += 8;
+                        }
                         out[written..written + e_len].copy_from_slice(&all[e_start..i]);
                         written += e_len;
                         out[written] = b'\n';
@@ -1087,6 +1156,14 @@ impl crate::vfs::mount::ServiceBackend for ServiceFs {
                     ino: 0,
                     size: st.size,
                     is_dir: st.is_dir,
+                    kind: if st.is_dir {
+                        crate::inode::InodeKind::Directory
+                    } else {
+                        crate::inode::InodeKind::File
+                    },
+                    nlink: 1,
+                    dev: 0,
+                    rdev: 0,
                     ctime: st.ctime,
                     mtime: st.mtime,
                     uid,

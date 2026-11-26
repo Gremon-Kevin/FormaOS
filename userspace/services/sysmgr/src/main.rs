@@ -27,7 +27,7 @@
 // 由本服务的 waitpid 循环捕获退出并按策略重启。
 use libc;
 use libsystem::util::{put_str, put_u64};
-use libtui::{Key, Tui};
+mod tui;
 
 // ===== 系统调用（保持 ABI 一致） =====
 
@@ -636,7 +636,7 @@ fn io_serve_port(req_fd: i32, services: &[Service], pids: &[i64; MAX_SERVICES]) 
 // sysmgr 前台管理 TUI（bare 运行、非 daemon 模式）。
 //
 // 交互基线见 docs/design-proposals/0007-management-tui.md：
-// - 与 config 相同的 libtui 帧/页栈/底栏/模态确认；
+// - 与 config 相同的 textkit 帧/页栈/底栏/模态确认；
 // - 操作项两段式：Space/Enter 进入，←/→ 切换，Enter 执行 action；
 // - Esc 只退出当前菜单层级，主页面不退出；退出只能选“退出程序”操作项。
 
@@ -670,15 +670,7 @@ fn buf_string(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-fn tui_top(left: &str, right: &str, cols: usize) -> String {
-    let used = libtui::width(left) + libtui::width(right);
-    let pad = cols.saturating_sub(used + 2).max(1);
-    format!("  {}{}{}", left, " ".repeat(pad), right)
-}
 
-fn tui_rule(cols: usize) -> String {
-    format!("  {}", "─".repeat(cols.saturating_sub(4)))
-}
 
 fn service_pid_tui(name: &str) -> u32 {
     let Ok(text) = std::fs::read_to_string(format!("/sys/{name}")) else {
@@ -847,293 +839,9 @@ fn visible_views<'a>(
         .collect()
 }
 
-fn build_list(
-    views: &[ServiceView],
-    pending: &BTreeMap<String, bool>,
-    filter: &str,
-    cols: usize,
-) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
-    let visible = visible_views(views, filter);
-    let mut lines = Vec::new();
-    lines.push(tui_top(
-        "系统管理器 · 服务",
-        if tui_is_root() { "root" } else { "只读" },
-        cols,
-    ));
-    lines.push(tui_rule(cols));
-    lines.push(if filter.is_empty() {
-        String::new()
-    } else {
-        format!("  查找: {filter}")
-    });
 
-    let mut table = libtui::Table::new(vec![
-        libtui::Column::fixed("名称", 14),
-        libtui::Column::fixed("mode", 10),
-        libtui::Column::fixed("state", 9),
-        libtui::Column::right("pid", 6),
-        libtui::Column::flex("path", 1),
-        libtui::Column::right("restart", 8),
-    ])
-    .empty("（没有匹配的服务）");
-    for view in &visible {
-        let enabled = effective_enabled(view, pending);
-        let pending_mark = if pending.contains_key(&view.name) { " *" } else { "" };
-        let mode = if !enabled {
-            "disabled"
-        } else if view.ondemand {
-            "ondemand"
-        } else {
-            "boot"
-        };
-        let state = if !enabled {
-            "disabled"
-        } else if view.pid != 0 {
-            "running"
-        } else {
-            "stopped"
-        };
-        let row = libtui::Row::new(vec![
-            format!("{}{}", view.name, pending_mark),
-            mode.to_string(),
-            state.to_string(),
-            view.pid.to_string(),
-            view.path.clone(),
-            if view.restart { "yes" } else { "no" }.to_string(),
-        ]);
-        table = table.row(if pending_mark.is_empty() {
-            row
-        } else {
-            row.italic()
-        });
-    }
-    let render = table.render(cols);
-    let offset = lines.len();
-    lines.extend(render.lines);
-    let selectable = render.selectable.iter().map(|i| i + offset).collect();
-    let italic = render.italic.iter().map(|i| i + offset).collect();
-    lines.push(String::new());
-    lines.push("  说明：修改在“保存”前不写入；开机顺序按本表顺序显示。".to_string());
-    (
-        lines,
-        selectable,
-        italic,
-        "  ↑/↓ 移动   Enter 详情   / 查找   ? 帮助   Ctrl-C 退出".to_string(),
-        String::new(),
-    )
-}
 
-fn build_detail(
-    view: &ServiceView,
-    pending: &BTreeMap<String, bool>,
-    cols: usize,
-) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
-    let enabled = effective_enabled(view, pending);
-    let mark = if pending.contains_key(&view.name) { " *" } else { "" };
-    let mut lines = Vec::new();
-    lines.push(tui_top(
-        &format!("系统管理器 › 服务 › {}{}", view.name, mark),
-        if tui_is_root() { "root" } else { "只读" },
-        cols,
-    ));
-    lines.push(tui_rule(cols));
-    lines.push(String::new());
 
-    let mut fields = libtui::Table::new(vec![
-        libtui::Column::fixed("项目", 12),
-        libtui::Column::flex("值", 3),
-        libtui::Column::flex("说明", 2),
-    ])
-    .header(false)
-    .rule(false);
-    fields = fields
-        .row(libtui::Row::plain(vec![
-            "名称".into(),
-            view.name.clone(),
-            String::new(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "路径".into(),
-            view.path.clone(),
-            String::new(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "owner".into(),
-            if view.owner == 0 {
-                "root".into()
-            } else if view.owner == 1000 {
-                "user1".into()
-            } else {
-                view.owner.to_string()
-            },
-            "启停授权（owner）".into(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "运行身份".into(),
-            format!("{} / {}", view.uid, view.gid),
-            "uid / gid".into(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "enabled".into(),
-            format!("{}{}", if enabled { "yes" } else { "no" }, mark),
-            "保存后写 service.conf".into(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "依赖".into(),
-            if view.after.is_empty() { "-".into() } else { view.after.clone() },
-            "启动门控".into(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "state".into(),
-            if !enabled {
-                "disabled".into()
-            } else if view.pid != 0 {
-                "running".into()
-            } else {
-                "stopped".into()
-            },
-            "来自 /sys + pid".into(),
-        ]))
-        .row(libtui::Row::plain(vec![
-            "pid".into(),
-            view.pid.to_string(),
-            String::new(),
-        ]));
-    let field_render = fields.render(cols);
-    lines.extend(field_render.lines);
-    lines.push(String::new());
-    lines.push("  操作".to_string());
-
-    let root = tui_is_root();
-    let control = tui_can_control(view);
-    let mut ops: Vec<(&str, String, bool)> = vec![
-        (
-            "运行状态",
-            format!("[{}]", if view.pid != 0 { "running" } else { "stopped" }),
-            control,
-        ),
-        ("重启", "[执行]".to_string(), control),
-        (
-            "开机启动",
-            format!("[{}]", if enabled { "on" } else { "off" }),
-            root,
-        ),
-        ("日志", "[查看]".to_string(), true),
-    ];
-    if !pending.is_empty() {
-        ops.push(("保存", "[执行]".to_string(), root));
-        ops.push(("撤销", "[执行]".to_string(), root));
-    }
-    let mut op_table = libtui::Table::new(vec![
-        libtui::Column::fixed("操作", 12),
-        libtui::Column::fixed("值", 18),
-        libtui::Column::flex("说明", 1),
-    ])
-    .header(false)
-    .rule(false);
-    for (label, value, allowed) in ops {
-        let note = if !allowed {
-            "只读"
-        } else if label == "保存" {
-            "写入 service.conf 并通知 sysmgr"
-        } else if label == "撤销" {
-            "丢弃暂存修改"
-        } else {
-            ""
-        };
-        let row = libtui::Row::new(vec![
-            label.to_string(),
-            if allowed { value } else { "[—]".to_string() },
-            note.to_string(),
-        ]);
-        op_table = op_table.row(if !pending.is_empty() && label == "保存" {
-            row.italic()
-        } else {
-            row
-        });
-    }
-    let offset = lines.len();
-    let op_render = op_table.render(cols);
-    lines.extend(op_render.lines);
-    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
-    let italic = op_render.italic.iter().map(|i| i + offset).collect();
-    (
-        lines,
-        selectable,
-        italic,
-        "  ↑/↓ 选择   Space/Enter 进入   ←/→ 切换   Enter 执行   Esc 返回   Ctrl-C 退出"
-            .to_string(),
-        if pending.is_empty() {
-            String::new()
-        } else {
-            format!("{} 项未保存：选中“保存”后才会写入", pending.len())
-        },
-    )
-}
-
-fn build_logs(name: &str, cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
-    let mut lines = Vec::new();
-    lines.push(tui_top(&format!("系统管理器 › 服务 › {name} › 日志"), "只读", cols));
-    lines.push(tui_rule(cols));
-    lines.push(String::new());
-    let path = format!("/State/services/log/{name}");
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let all: Vec<&str> = text.lines().collect();
-            let start = all.len().saturating_sub(30);
-            for line in &all[start..] {
-                lines.push(format!("  {line}"));
-            }
-            if all.is_empty() {
-                lines.push("  （日志为空）".to_string());
-            }
-        }
-        Err(_) => {
-            lines.push(format!("  日志尚未采集：{path}"));
-            lines.push("  sysmgr ring buffer 接入后在此显示。".to_string());
-        }
-    }
-    lines.push(String::new());
-    lines.push("  Esc 返回   Ctrl-C 退出".to_string());
-    (
-        lines,
-        Vec::new(),
-        Vec::new(),
-        "  ↑/↓/PgUp/PgDn 滚动   Esc 返回   Ctrl-C 退出".to_string(),
-        String::new(),
-    )
-}
-
-fn build_help(cols: usize) -> (Vec<String>, Vec<usize>, Vec<usize>, String, String) {
-    let lines = vec![
-        tui_top("System Manager › 帮助", "只读", cols),
-        tui_rule(cols),
-        String::new(),
-        "  键位".to_string(),
-        "    ↑/↓            移动".to_string(),
-        "    Space/Enter    进入当前操作项".to_string(),
-        "    ←/→            切换开关/选择值".to_string(),
-        "    Enter          执行 action（已进入操作项时）".to_string(),
-        "    Esc            退出当前项/返回上一级；主页面不退出".to_string(),
-        "    /              查找服务".to_string(),
-        "    ?              本帮助".to_string(),
-        "    Ctrl-C         退出程序".to_string(),
-        String::new(),
-        "  说明".to_string(),
-        "    enabled 修改先暂存，详情页选中“保存”后才写入 service.conf。".to_string(),
-        "    启动顺序按服务表格顺序显示；按需服务标为 ondemand。".to_string(),
-        "    start/stop/restart 是运行态动作，立即通过 svc:ctl 执行。".to_string(),
-        String::new(),
-        "  Esc 返回   Ctrl-C 退出".to_string(),
-    ];
-    (
-        lines,
-        Vec::new(),
-        Vec::new(),
-        "  Esc 返回   Ctrl-C 退出".to_string(),
-        String::new(),
-    )
-}
 
 fn save_pending(pending: &mut BTreeMap<String, bool>) -> Result<(), String> {
     for (name, enabled) in pending.iter() {
@@ -1150,306 +858,7 @@ fn save_pending(pending: &mut BTreeMap<String, bool>) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_detail_op(
-    tui: &Tui,
-    view: &ServiceView,
-    op: usize,
-    delta: i8,
-    pending: &mut BTreeMap<String, bool>,
-    message: &mut String,
-) -> Option<TuiPage> {
-    let pending_save = !pending.is_empty();
-    match op {
-        0 => {
-            if !tui_can_control(view) {
-                *message = "只读：不是该服务 owner".to_string();
-                return None;
-            }
-            let action = if view.pid != 0 { "stop" } else { "start" };
-            match tui_ctl(action, &view.name) {
-                Ok(()) => *message = format!("{action} {}", view.name),
-                Err(e) => *message = e,
-            }
-            None
-        }
-        1 => {
-            if !tui_can_control(view) {
-                *message = "只读：不是该服务 owner".to_string();
-                return None;
-            }
-            if delta != 0 {
-                return None;
-            }
-            if let Err(e) = tui_ctl("stop", &view.name) {
-                *message = e;
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            match tui_ctl("start", &view.name) {
-                Ok(()) => *message = format!("restart {}", view.name),
-                Err(e) => *message = e,
-            }
-            None
-        }
-        2 => {
-            if !tui_is_root() {
-                *message = "只读：该操作需要 root".to_string();
-                return None;
-            }
-            let next = !effective_enabled(view, pending);
-            pending.insert(view.name.clone(), next);
-            *message = format!(
-                "已暂存 {} enabled={}（保存后生效）",
-                view.name,
-                if next { "true" } else { "false" }
-            );
-            None
-        }
-        3 => {
-            if delta == 0 {
-                Some(TuiPage::Logs(view.name.clone()))
-            } else {
-                None
-            }
-        }
-        4 if pending_save => {
-            if !tui_is_root() {
-                *message = "只读：该操作需要 root".to_string();
-                return None;
-            }
-            match save_pending(pending) {
-                Ok(()) => *message = "已保存 service.conf".to_string(),
-                Err(e) => *message = e,
-            }
-            None
-        }
-        5 if pending_save => {
-            pending.clear();
-            *message = "已撤销未保存修改".to_string();
-            None
-        }
-        _ => None,
-    }
-}
 
-fn tui_main(mut tui: Tui) -> i32 {
-    let mut page = TuiPage::List;
-    let mut selected = 0usize;
-    let mut focus = false;
-    let mut filter = String::new();
-    let mut pending: BTreeMap<String, bool> = BTreeMap::new();
-    let mut message: Option<String> = None;
-
-    loop {
-        let views = load_service_views();
-        let visible = visible_views(&views, &filter);
-        let (lines, selectable, italic, menu, default_status) = match &page {
-            TuiPage::List => build_list(&views, &pending, &filter, tui.cols()),
-            TuiPage::Detail(name) => match views.iter().find(|view| &view.name == name) {
-                Some(view) => build_detail(view, &pending, tui.cols()),
-                None => {
-                    page = TuiPage::List;
-                    continue;
-                }
-            },
-            TuiPage::Logs(name) => build_logs(name, tui.cols()),
-            TuiPage::Help => build_help(tui.cols()),
-        };
-        if selected >= selectable.len() {
-            selected = selectable.len().saturating_sub(1);
-        }
-        let status = message.take().unwrap_or_else(|| {
-            if !pending.is_empty() {
-                format!("{} 项未保存 · 详情页选中“保存”后写入", pending.len())
-            } else if focus {
-                "已进入操作项：←/→ 切换，Enter 执行，Esc 退出".to_string()
-            } else if !filter.is_empty() {
-                format!("查找: {filter}")
-            } else {
-                default_status
-            }
-        });
-        let highlight = selectable.get(selected).copied();
-        let lines: Vec<String> = lines.iter().map(|line| libtui::i18n::tr_text(line)).collect();
-        let menu = libtui::i18n::tr_text(&menu);
-        let status = libtui::i18n::tr_text(&status);
-        tui.frame(&lines, highlight, &italic, &menu, &status);
-
-        let key = tui.read_key();
-        match key {
-            Key::CtrlC => {
-                let quit = if pending.is_empty() {
-                    true
-                } else {
-                    tui.confirm_dialog("退出 sysmgr", "有未保存修改，退出并丢弃？")
-                };
-                if quit {
-                    tui.leave();
-                    return 0;
-                }
-            }
-            Key::Char('q') => {}
-            Key::Up | Key::Char('k') => {
-                if selected > 0 {
-                    selected -= 1;
-                }
-                focus = false;
-            }
-            Key::Down | Key::Char('j') => {
-                if selected + 1 < selectable.len() {
-                    selected += 1;
-                }
-                focus = false;
-            }
-            Key::Home => {
-                selected = 0;
-                focus = false;
-            }
-            Key::End => {
-                selected = selectable.len().saturating_sub(1);
-                focus = false;
-            }
-            Key::PageUp => {
-                selected = selected.saturating_sub(10);
-                focus = false;
-            }
-            Key::PageDown => {
-                selected = (selected + 10).min(selectable.len().saturating_sub(1));
-                focus = false;
-            }
-            Key::Esc => {
-                if focus {
-                    focus = false;
-                } else if !matches!(page, TuiPage::List) {
-                    page = TuiPage::List;
-                    selected = 0;
-                }
-            }
-            Key::Char('/') => {
-                if let Some(text) = tui.prompt("查找", &filter) {
-                    filter = text;
-                    selected = 0;
-                    focus = false;
-                }
-            }
-            Key::Char('?') => {
-                page = TuiPage::Help;
-                selected = 0;
-                focus = false;
-            }
-            Key::Char(' ') | Key::Enter => match &page {
-                TuiPage::List => {
-                    if selected < visible.len() {
-                        page = TuiPage::Detail(visible[selected].name.clone());
-                        selected = 0;
-                        focus = false;
-                    }
-                }
-                TuiPage::Detail(name) => {
-                    let Some(view) = views.iter().find(|view| &view.name == name) else {
-                        page = TuiPage::List;
-                        continue;
-                    };
-                    if !focus {
-                        focus = true;
-                    } else {
-                        let mut msg = String::new();
-                        let next =
-                            apply_detail_op(&tui, view, selected, 0, &mut pending, &mut msg);
-                        if !msg.is_empty() {
-                            message = Some(msg);
-                        }
-                        if let Some(next) = next {
-                            page = next;
-                            selected = 0;
-                            focus = false;
-                        }
-                    }
-                }
-                TuiPage::Logs(_) | TuiPage::Help => {}
-            },
-            Key::Left | Key::Right => {
-                if let TuiPage::Detail(name) = &page {
-                    if focus {
-                        if let Some(view) = views.iter().find(|view| &view.name == name) {
-                            let delta = if key == Key::Left { -1 } else { 1 };
-                            let mut msg = String::new();
-                            let _ = apply_detail_op(
-                                &tui,
-                                view,
-                                selected,
-                                delta,
-                                &mut pending,
-                                &mut msg,
-                            );
-                            if !msg.is_empty() {
-                                message = Some(msg);
-                            }
-                        }
-                    }
-                }
-            }
-            Key::Mouse(event) if event.wheel != 0 => {
-                if event.wheel < 0 {
-                    if selected + 1 < selectable.len() {
-                        selected += 1;
-                    }
-                } else if selected > 0 {
-                    selected -= 1;
-                }
-                focus = false;
-            }
-            Key::Mouse(event) if !event.release => {
-                if let Some(position) = selectable.iter().position(|line| *line == event.y) {
-                    match &page {
-                        TuiPage::List => {
-                            if position < visible.len() {
-                                if selected == position {
-                                    page = TuiPage::Detail(visible[position].name.clone());
-                                    selected = 0;
-                                    focus = false;
-                                } else {
-                                    selected = position;
-                                    focus = false;
-                                }
-                            }
-                        }
-                        TuiPage::Detail(name) => {
-                            let Some(view) = views.iter().find(|view| &view.name == name) else {
-                                page = TuiPage::List;
-                                continue;
-                            };
-                            if selected == position && focus {
-                                let mut msg = String::new();
-                                let next = apply_detail_op(
-                                    &tui,
-                                    view,
-                                    selected,
-                                    0,
-                                    &mut pending,
-                                    &mut msg,
-                                );
-                                if !msg.is_empty() {
-                                    message = Some(msg);
-                                }
-                                if let Some(next) = next {
-                                    page = next;
-                                    selected = 0;
-                                    focus = false;
-                                }
-                            } else {
-                                selected = position;
-                                focus = true;
-                            }
-                        }
-                        TuiPage::Logs(_) | TuiPage::Help => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
 
 fn mgmt_serve_port(
     fd: i32,
@@ -1566,7 +975,7 @@ fn mgmt_serve_port(
 }
 
 fn main() {
-    libtui::i18n::init_from_system();
+    textkit::i18n::init_from_system();
     // multicall（Phase Q）：带子命令 = 原生查询 CLI，直达结构化 ABI
     //（KSTAT/PROC_INFO/NS_LIST_EX），完全不经 /proc //dev 路径。
     // 无参数 = 守护模式（boot 由 init 拉起）。
@@ -1589,13 +998,8 @@ fn main() {
     if std::env::var("FORMA_SERVICE").ok().as_deref() != Some("sysmgr") {
         // 守护进程与管理界面一体：shell 直接运行进入全屏服务 TUI。
         // 无 TTY 时回退到文本服务表，保持脚本/串口可用。
-        if let Some(mut tui) = Tui::enter() {
-            // 串口/QEMU 的 TIOCGWINSZ 常回退 80x24；用 tty 的真实 UCR 网格覆盖。
-            let (mut cols, mut rows) = (0u16, 0u16);
-            if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } == 1 {
-                tui.resize(cols as usize, rows as usize);
-            }
-            let _ = tui_main(tui);
+        if let Some(code) = tui::run() {
+            let _ = code;
             return;
         }
         cli_main("services", None);
@@ -2038,7 +1442,7 @@ fn cli_service_cmd(cmd: &str, arg: Option<&str>) {
 }
 
 fn print_help() {
-    if libtui::i18n::english() {
+    if textkit::i18n::english() {
         println!(
             "FormaOS System Manager — service manager and /sys backend
 \n\

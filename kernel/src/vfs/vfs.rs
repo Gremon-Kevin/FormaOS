@@ -8,6 +8,10 @@ pub const O_CREAT: u8 = 0x04;
 pub const O_TRUNC: u8 = 0x08;
 pub const O_APPEND: u8 = 0x10;
 pub const O_EXCL: u8 = 0x20;
+/// 内部 flag：调用方要求打开结果必须是目录（POSIX O_DIRECTORY）。
+pub const O_DIRECTORY: u8 = 0x40;
+/// 内部 flag：末段是符号链接时返回 ELOOP（POSIX O_NOFOLLOW）。
+pub const O_NOFOLLOW: u8 = 0x80;
 
 pub const SEEK_SET: u8 = 0;
 pub const SEEK_CUR: u8 = 1;
@@ -29,6 +33,7 @@ pub enum Errno {
     EFBIG,
     EIO,
     ENOTDIR,
+    ELOOP,
     ENOTEMPTY,
     EROFS,
     EBUSY,
@@ -54,6 +59,7 @@ impl Errno {
             Errno::EFBIG => "file too large",
             Errno::EIO => "I/O error",
             Errno::ENOTDIR => "not a directory",
+            Errno::ELOOP => "too many symbolic links",
             Errno::ENOTEMPTY => "directory not empty",
             Errno::EROFS => "read-only file system",
             Errno::EBUSY => "device or resource busy",
@@ -69,12 +75,50 @@ impl Errno {
 pub struct Stat {
     pub ino: u64,
     pub size: u64,
+    /// 兼容旧 40 字节 wire 的布尔字段；新代码用 `kind`。
     pub is_dir: bool,
+    pub kind: crate::inode::InodeKind,
+    pub nlink: u16,
+    /// 挂载实例 id（跨设备判断用；根卷=1）。
+    pub dev: u32,
+    pub rdev: u32,
     pub ctime: u64,
     pub mtime: u64,
     pub uid: u32,
     pub gid: u16,
     pub mode: u16,
+}
+
+impl Stat {
+    /// 供只有 is_dir/size 的合成节点（procfs、shm、service）使用。
+    pub fn synthetic(
+        ino: u64,
+        size: u64,
+        is_dir: bool,
+        mtime: u64,
+        uid: u32,
+        gid: u16,
+        mode: u16,
+    ) -> Self {
+        Stat {
+            ino,
+            size,
+            is_dir,
+            kind: if is_dir {
+                crate::inode::InodeKind::Directory
+            } else {
+                crate::inode::InodeKind::File
+            },
+            nlink: 1,
+            dev: 0,
+            rdev: 0,
+            ctime: 0,
+            mtime,
+            uid,
+            gid,
+            mode,
+        }
+    }
 }
 
 #[path = "vfs_dir.rs"]
@@ -97,7 +141,7 @@ pub use self::dir::{
 };
 pub use self::fd::{close, dup, fd_node_id, fd_path, get_flags, open, open_at, set_flags};
 pub(crate) use self::fd::init_table;
-pub use self::io::{fstat, lseek, read, stat, truncate_fd, write};
+pub use self::io::{fstat, lseek, lstat, pread, pwrite, read, stat, truncate_fd, write};
 pub use self::lock::{
     file_key, get_conflicting_lock, release_file_locks, release_pid_locks, set_record_lock,
     unlock_record_lock, FileKey, F_RDLCK, F_UNLCK, F_WRLCK,

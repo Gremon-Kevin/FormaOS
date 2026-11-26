@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 libc = { path = "../../libs/libc" }
 libsystem-sys = { path = "../../libs/libsystem/sys" }
-libtui = { path = "../../libs/libtui" }
+textkit = { path = "../../libs/textkit" }
 abi = { path = "../../../shared/abi" }
 [[bin]]
 name = "devmgr"

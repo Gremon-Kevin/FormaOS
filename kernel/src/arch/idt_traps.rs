@@ -489,6 +489,15 @@ pub(super) fn exc_de(f: &mut TrapFrame) {
     }
 }
 pub(super) fn exc_nmi(_f: &mut TrapFrame) {
+    // panic 已经广播 NMI：所有核都必须停住，不能再打印/调度/改任何状态。
+    if crate::apic::panic_stopped() {
+        loop {
+            unsafe {
+                asm!("cli");
+                asm!("hlt");
+            }
+        }
+    }
     println!("[NMI] Non-maskable interrupt");
 }
 pub(super) fn exc_of(f: &mut TrapFrame) {
@@ -720,8 +729,13 @@ pub(super) fn exc_pf(f: &mut TrapFrame) {
                     return; // page restored, retry the instruction
                 }
                 crate::idt::serial_line("[#PF] swap-in failed, evict+retry");
-                if crate::vmm::swap_out_pass(&mut procs) > 0 {
-                // 解 COW 或懒分配后重试。
+                // swap_out_pass 的压缩段刻意不持进程表写门：先放门让压缩在
+                // 无锁的情况下跑完，再重新取门做重试判断。
+                drop(procs);
+                let evicted = crate::vmm::swap_out_pass();
+                procs = crate::process::table_locked();
+                if evicted > 0 {
+                    // 解 COW 或懒分配后重试。
                     let e2 = unsafe {
                         crate::vmm::leaf_pte_ptr(pd.phys, cr2).map(|p| *p)
                     };
@@ -792,7 +806,11 @@ pub(super) fn exc_pf(f: &mut TrapFrame) {
                 return; // frame installed, retry the instruction
             }
 
-            if crate::vmm::swap_out_pass(&mut procs) > 0 {
+            // 压缩/换出在进程表写门外执行（三段式 swap_out_pass）。
+            drop(procs);
+            let evicted = crate::vmm::swap_out_pass();
+            procs = crate::process::table_locked();
+            if evicted > 0 {
                 let ok2 = procs
                     .iter()
                     .find(|p| p.pid == pid)

@@ -1,6 +1,12 @@
 # 设计提案 0004：VFS 文件身份（inode / OpenFile / 挂载 / 页缓存）
 
 状态：**DRAFT — 等待批准，不进入实现。**
+
+2026-11-26 更新：数据卷 node id 已带卷标签（盘号编码），unlink 后
+`fstat/read/write` 在 `/Volumes` 上同样成立；`readdir_typed` 直接带稳定
+ino，getdents 不再逐项 lookup。`fork` 页表级 COW 与 swap 水线/后台回收
+也已落地。仍开放：按 inode 的块回写、把 path+node-id 后端接口整体替换为
+`FsNodeId`。
 日期：2026-10-27。
 前置：`architecture-review-2026-10-26.md`（E1–E7、根因 #5）、`0003`（已完成的基础设施）。
 范围：内核 VFS 的对象模型与接口、挂载表、打开文件身份、页缓存与按需 mmap。

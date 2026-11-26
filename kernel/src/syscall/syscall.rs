@@ -32,8 +32,8 @@ pub use abi;
 // Current trap frame pointer
 // -----------------------------------------------------------------------
 fn sys_swapout() -> i64 {
-        let _r = process::with_table(|procs| crate::vmm::swap_out_pass(procs) as i64);
-        _r
+    // 三段式换出：收集/提交各短暂持进程表写门，压缩段不持任何进程表锁。
+    vmm::swap_out_pass() as i64
 }
 
 fn sys_schedstat(pid: i32) -> u64 {
@@ -668,6 +668,7 @@ pub const ENOSYS: i32 = -38;
 pub static ENOSYS_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static ENOSYS_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub const ENOTEMPTY: i32 = -39;
+pub const ELOOP: i32 = -40;
 pub const EMSGSIZE: i32 = -90;
 // socket 族(POSIX errno 值)
 pub const EOPNOTSUPP: i32 = -95;
@@ -876,6 +877,20 @@ fn with_user_space<R>(pid: u32, f: impl FnOnce(&vmm::UserPageDir, &[vmm::Vma]) -
     process::with_process(pid, |proc| f(&proc.page_dir, &proc.vmas))
 }
 
+/// 用户拷贝的物理帧钉住：解析地址时在进程读锁内加引用，拷贝完再释放。
+///
+/// 只加用户页（refcount>0）。MMIO 等不可钉住的帧返回 false，调用方做
+/// 尽力拷贝但不 dec —— 否则会把别人的帧误释放。
+fn pin_user_frame(phys: crate::pmm::PhysAddr) -> bool {
+    crate::pmm::try_inc_refcount(phys)
+}
+
+fn unpin_user_frame(phys: crate::pmm::PhysAddr) {
+    if crate::pmm::dec_refcount(phys) == 0 {
+        crate::pmm::free_frame(phys);
+    }
+}
+
 fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
     if virt < vmm::USER_BASE || virt >= vmm::USER_MAX {
         return Err(EFAULT);
@@ -895,21 +910,33 @@ fn copy_user_str(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
         if va < vmm::USER_BASE || va >= vmm::USER_MAX {
             return Err(EINVAL);
         }
-        let phys = match with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va)) {
-            Some(Some(p)) => p,
+        // 引用必须在进程读锁内加：锁外 `munmap` 可以先摘 PTE、归还帧，
+        // 之后再 inc 就来不及了。
+        let (phys, pinned) = match with_user_space(pid, |pd, vmas| {
+            resolve_user_phys(&cr3_pd, pd, vmas, va).map(|p| (p, pin_user_frame(p)))
+        }) {
+            Some(Some(v)) => v,
             _ => return Err(EFAULT),
         };
         let page_off = (va & 0xFFF) as usize;
         let chunk = (out.len() - done).min(0x1000 - page_off);
+        let mut found = None;
         unsafe {
             let src = vmm::phys_win(phys) as *const u8;
             for k in 0..chunk {
                 let ch = *src.add(k);
                 out[done + k] = ch;
                 if ch == 0 {
-                    return Ok(done + k);
+                    found = Some(done + k);
+                    break;
                 }
             }
+        }
+        if pinned {
+            unpin_user_frame(phys);
+        }
+        if let Some(n) = found {
+            return Ok(n);
         }
         done += chunk;
     }
@@ -932,8 +959,10 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
             None => return Err(EFAULT),
         };
         // L1：锁只覆盖这一页的解析，页内拷贝不持 PROCS。
-        let phys = match with_user_space(pid, |pd, vmas| resolve_user_phys(&cr3_pd, pd, vmas, va)) {
-            Some(Some(p)) => p,
+        let (phys, pinned) = match with_user_space(pid, |pd, vmas| {
+            resolve_user_phys(&cr3_pd, pd, vmas, va).map(|p| (p, pin_user_frame(p)))
+        }) {
+            Some(Some(v)) => v,
             _ => return Err(EFAULT),
         };
         let page_off = (va & 0xFFF) as usize;
@@ -944,6 +973,9 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
             let src = vmm::phys_win(phys) as *const u8;
             core::ptr::copy_nonoverlapping(src, out[done..].as_mut_ptr(), chunk);
         }
+        if pinned {
+            unpin_user_frame(phys);
+        }
         done += chunk;
     }
     Ok(out.len())
@@ -952,22 +984,40 @@ fn copy_from_user(virt: u64, out: &mut [u8]) -> Result<usize, i32> {
 fn copy_to_user(virt: u64, src: &[u8]) -> Result<(), i32> {
     check_user_ptr(virt, src.len() as u64)?;
     let pid = sched::current_pid();
-    // L1：页目录取一次；写前检查逐页取锁（短临界区），大块拷贝不持 PROCS。
-    let pd = match with_user_space(pid, |pd, _| *pd) {
-        Some(pd) => pd,
-        None => return Err(EFAULT),
-    };
-    let mut va = virt;
-    let end = virt.checked_add(src.len() as u64).ok_or(EFAULT)?;
-    while va < end {
-        let ok = with_user_space(pid, |pd, vmas| vmm::ensure_user_writable(pd, vmas, va))
-            .ok_or(EFAULT)?;
-        if !ok {
+    // L1：逐页解析（短临界区）+ 写前 COW 检查；每页在锁内钉住物理帧，
+    // 锁外写 phys_win。这样并发 munmap 不能在解析与写入之间把帧还给 PMM。
+    let cur_cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_cr3); }
+    let cr3_pd = vmm::UserPageDir { phys: (cur_cr3 & !0xFFF) as u64, pcid: 0 };
+    let mut done = 0usize;
+    while done < src.len() {
+        let va = match virt.checked_add(done as u64) {
+            Some(v) => v,
+            None => return Err(EFAULT),
+        };
+        if va < vmm::USER_BASE || va >= vmm::USER_MAX {
             return Err(EFAULT);
         }
-        va = (va & !0xFFF) + 0x1000;
+        let (phys, pinned) = match with_user_space(pid, |pd, vmas| {
+            if !vmm::ensure_user_writable(pd, vmas, va) {
+                return None;
+            }
+            resolve_user_phys(&cr3_pd, pd, vmas, va).map(|p| (p, pin_user_frame(p)))
+        }) {
+            Some(Some(v)) => v,
+            _ => return Err(EFAULT),
+        };
+        let page_off = (va & 0xFFF) as usize;
+        let chunk = (src.len() - done).min(0x1000 - page_off);
+        unsafe {
+            let dst = vmm::phys_win(phys) as *mut u8;
+            core::ptr::copy_nonoverlapping(src[done..].as_ptr(), dst, chunk);
+        }
+        if pinned {
+            unpin_user_frame(phys);
+        }
+        done += chunk;
     }
-    vmm::write_user(&pd, virt, src);
     Ok(())
 }
 
@@ -1004,7 +1054,8 @@ pub use sys_signal::deliver_signals;
 use sys_fs::{
     sys_access, sys_chmod, sys_faccessat, sys_fchmodat, sys_fchownat, sys_fstat_meta,
     sys_fstatat, sys_ftruncate, sys_link, sys_lseek,
-    sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_symlink, sys_umask, sys_unlinkat,
+    sys_mkdirat, sys_readlink, sys_renameat, sys_stat_meta, sys_statx, sys_fstatx, sys_fstatatx,
+    sys_symlink, sys_umask, sys_unlinkat,
     sys_fs_mkfs, sys_vol_mount, sys_vol_name, sys_vol_scan, sys_vol_umount,
     sys_mount, sys_umount,
 };
@@ -1029,7 +1080,7 @@ use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
 use sys_ioq::sys_ioq_submit;
 use sys_memlock::{sys_mlock, sys_mlockall, sys_munlock, sys_munlockall};
 use sys_mm::{
-    sys_devmgr_shm_create, sys_devmgr_shm_attach, sys_devmgr_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_rtld_map_library_page,
+    sys_brk, sys_devmgr_shm_create, sys_devmgr_shm_attach, sys_devmgr_shm_lookup, sys_getenv, sys_mmap, sys_mprotect, sys_munmap, sys_msync, sys_rtld_map_library_page,
     sys_rtld_map_library_pages, sys_rtld_map_shared_image_page, sys_rtld_map_shared_image_pages,
     sys_setenv, sys_svc_query, sys_svc_register, sys_unsetenv,
 };
@@ -1053,7 +1104,7 @@ use sys_proc::{
     sys_sched_getparam, sys_sched_getscheduler, sys_sched_setparam, sys_sched_setscheduler,
     sys_setegid, sys_seteuid, sys_setgid, sys_setgroups, sys_setregid, sys_setresgid,
     sys_setresuid, sys_setreuid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
-    sys_waitpid,
+    sys_waitpid, sys_sysconf, sys_set_tid_address,
 };
 use sys_signal::{sys_kill, sys_sigaction, sys_sigaction_ex, sys_sigaltstack, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
 use sys_time::{sys_clock_gettime, sys_clock_nanosleep, sys_nanosleep, sys_time_diag, sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime};
@@ -1211,6 +1262,22 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     if nr > u32::MAX as u64 {
         return (ENOSYS as i64) as u64;
     }
+    // 64 位返回值调用：下面的 `ret` 是 i32（历史 errno 通道），brk 的
+    // program break / set_tid_address 的 tid 必须按完整 64 位原样返回。
+    if nr == abi::SYS_BRK as u64 {
+        return sys_brk(a) as u64;
+    }
+    if nr == abi::SYS_SYSCONF as u64 {
+        return sys_sysconf(a as i32) as i64 as u64;
+    }
+    if nr == abi::SYS_SET_TID_ADDRESS as u64 {
+        return sys_set_tid_address(a) as i64 as u64;
+    }
+    if nr == abi::SYS_SIGPROCMASK as u64 {
+        // 64 位位图（标准 + 实时信号）也必须走完整返回通道。
+        return sys_sigprocmask(a as u32, b) as u64;
+    }
+
     crate::prof::syscall_hit(nr);
     crate::prof::syscall_ring(nr, a);
     // FPM 收尾：进程退出后 refcount 归零的 PendingUninstall 条目由 fpmd 删除。
@@ -1330,6 +1397,9 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_STAT_META => sys_stat_meta(a, b),
         abi::SYS_FSTAT_META => sys_fstat_meta(a as u32, b),
         abi::SYS_FSTATAT => sys_fstatat(a as i32, b, c, d as u32),
+        abi::SYS_STATX => sys_statx(a, b),
+        abi::SYS_FSTATX => sys_fstatx(a as u32, b),
+        abi::SYS_FSTATATX => sys_fstatatx(a as i32, b, c, d as u32),
         abi::SYS_UNLINKAT => sys_unlinkat(a as i32, b, c as u32),
         abi::SYS_FACCESSAT => sys_faccessat(a as i32, b, c as u32, d as u32),
         abi::SYS_FCHMODAT => sys_fchmodat(a as i32, b, c as u32, d as u32),
@@ -1365,7 +1435,6 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_SIGRETURN => sys_sigreturn(),
         abi::SYS_CLONE => sys_clone(a, b, c),
         abi::SYS_MPROTECT => sys_mprotect(a, b, c as u32),
-        abi::SYS_SIGPROCMASK => sys_sigprocmask(a as u32, b as u32),
         abi::SYS_SIGRESTORER => sys_sigrestorer(a),
         abi::SYS_ARCH_PRCTL => sys_arch_prctl(a, b),
         abi::SYS_RTLD_REGISTER_FINI => sys_rtld_register_fini(a),
@@ -1603,9 +1672,10 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
     abi::SYS_FCHOWN => return sys_fs::sys_fchown(a as u32, b as u32, c as u32) as i64 as u64,
     abi::SYS_RESIZE => return sys_fs::sys_resize(a) as i64 as u64,
     abi::SYS_IOQ_SUBMIT => return sys_ioq_submit(a, b as u32, c as u32) as i64 as u64,
-        abi::SYS_MSYNC => {
-            // msync:块层 flush(地址范围从宽处理为全量,块层无文件语义)。
-            // 写后缓冲也要一并落下,否则 msync 之后数据还可能停在内存里。
+        abi::SYS_MSYNC => return sys_msync(a, b, c as u32) as i64 as u64,
+        abi::SYS_BLK_FLUSH => {
+            // blk_flush()：显式块层回写 + 设备 FLUSH。VFS 写后缓冲先落下，
+            // 否则 blk_flush 之后数据仍可能停在 wbuf 里。
             crate::vfs::flush_all();
             return crate::blkcache::flush().map_or(EIO, |_| 0) as i64 as u64;
         }
@@ -1646,6 +1716,125 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_SNAP_DELETE => {
             crate::blkcache::snap_delete(a as u64).map_or(EINVAL, |_| 0)
         }
+        abi::SYS_BOOT_UPDATE_BEGIN => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                crate::blkcache::boot_update_begin().map_or(ENOSPC, |id| id as i32)
+            }
+        }
+        abi::SYS_BOOT_UPDATE_COMMIT => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                crate::blkcache::boot_update_commit().map_or(ENOSPC, |id| id as i32)
+            }
+        }
+        abi::SYS_BOOT_CONFIRM => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                crate::blkcache::boot_confirm() as i32
+            }
+        }
+        abi::SYS_BOOT_STATUS => {
+            let (active, prev, pending, tries) = crate::blkcache::boot_status();
+            let mut raw = [0u8; 32];
+            raw[0..8].copy_from_slice(&active.to_le_bytes());
+            raw[8..16].copy_from_slice(&prev.to_le_bytes());
+            raw[16..24].copy_from_slice(&pending.to_le_bytes());
+            raw[24..28].copy_from_slice(&tries.to_le_bytes());
+            if a != 0 && copy_to_user(a, &raw).is_err() { EFAULT } else { 0 }
+        }
+        abi::SYS_SNAP_VIEW_OPEN => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                crate::redoxfs_fs::snapshot_fs_open(a as u64)
+                    .map_or(EIO, |_| 0)
+            }
+        }
+        abi::SYS_SNAP_VIEW_CLOSE => {
+            if !crate::security::current().is_root() {
+                EPERM
+            } else {
+                crate::redoxfs_fs::snapshot_fs_close(a);
+                0
+            }
+        }
+        abi::SYS_AIO_SUBMIT => {
+            let vfd = match sys_fs::resolve_vfd(a as u32) {
+                Ok(v) => v,
+                Err(e) => return e as i64 as u64,
+            };
+            let op = b as u8;
+            if op > crate::aio::AIO_WRITE {
+                return EINVAL as i64 as u64;
+            }
+            let len = (e as usize).min(crate::aio::AIO_MAX_LEN);
+            if len == 0 {
+                return EINVAL as i64 as u64;
+            }
+            if check_user_ptr(d, len as u64).is_err() {
+                return EFAULT as i64 as u64;
+            }
+            let mut data = alloc::vec::Vec::new();
+            if op == crate::aio::AIO_WRITE {
+                data = alloc::vec![0u8; len];
+                if copy_from_user(d, &mut data).is_err() {
+                    return EFAULT as i64 as u64;
+                }
+            }
+            let completion = if f == 0 {
+                0
+            } else {
+                let Some(slot) = current_proc_slot() else { return ESRCH as i64 as u64 };
+                match fd_entry(slot, f as usize).object {
+                    process::CapObject::PortRecv(id) | process::CapObject::PortSend(id) => id,
+                    _ => return EINVAL as i64 as u64,
+                }
+            };
+            match crate::aio::submit(vfd, op, c, d, len, data, completion) {
+                Ok(id) => id as i32,
+                Err(e) => e,
+            }
+        }
+        abi::SYS_AIO_CANCEL => crate::aio::cancel(a) as i32,
+        abi::SYS_AIO_POLL => {
+            crate::aio::run_batch((a as usize).min(64)) as i32
+        }
+        abi::SYS_SNAP_VIEW_READ => {
+            if !crate::security::current().is_root() {
+                return EPERM as i64 as u64;
+            }
+            let mut pbuf = [0u8; 256];
+            let plen = match copy_user_str(b, &mut pbuf) {
+                Ok(n) => n,
+                Err(e) => return e as i64 as u64,
+            };
+            let path = match core::str::from_utf8(&pbuf[..plen]) {
+                Ok(s) => s,
+                Err(_) => return EINVAL as i64 as u64,
+            };
+            let n = (e as usize).min(64 * 1024);
+            if n == 0 {
+                return 0;
+            }
+            if check_user_ptr(d, n as u64).is_err() {
+                return EFAULT as i64 as u64;
+            }
+            let mut buf = alloc::vec![0u8; n];
+            match crate::redoxfs_fs::snapshot_read(a, path, c, &mut buf) {
+                Ok(got) => {
+                    if got > 0 && copy_to_user(d, &buf[..got]).is_err() {
+                        EFAULT
+                    } else {
+                        got as i32
+                    }
+                }
+                Err(_) => EIO,
+            }
+        }
         // ---- socket 族(BSD 号,spec 网络模块 M2/M4) ----
         abi::SYS_SOCKET => sys_socket::sys_socket(a, b, c),
         abi::SYS_BIND => sys_socket::sys_bind(a, b, c),
@@ -1654,8 +1843,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_ACCEPT => sys_socket::sys_accept(a, b, c, d),
         abi::SYS_SENDTO => sys_socket::sys_sendto(a, b, c, d, e, f),
         abi::SYS_SEND => sys_socket::sys_send(a, b, c, d),
+        abi::SYS_SENDMSG => sys_socket::sys_sendmsg(a, b, c),
         abi::SYS_RECVFROM => sys_socket::sys_recvfrom(a, b, c, d, e, f),
         abi::SYS_RECV => sys_socket::sys_recv(a, b, c, d),
+        abi::SYS_RECVMSG => sys_socket::sys_recvmsg(a, b, c),
+        abi::SYS_SOCKETPAIR => sys_socket::sys_socketpair(a, b, c, d),
+        abi::SYS_IF_NAMETOINDEX => sys_socket::sys_if_nametoindex(a),
         abi::SYS_GETSOCKNAME => sys_socket::sys_getsockname(a, b, c),
         abi::SYS_GETPEERNAME => sys_socket::sys_getpeername(a, b, c),
         abi::SYS_GETSOCKOPT => sys_socket::sys_getsockopt(a, b, c, d, e),

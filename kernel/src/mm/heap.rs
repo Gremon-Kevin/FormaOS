@@ -16,7 +16,7 @@ use crate::sync::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // -----------------------------------------------------------------------
 // Bootstrap heap region (2 MiB, in BSS)
@@ -51,6 +51,159 @@ const ALIGN: usize = 8;
 /// of parking them in the free list, so kernel-heap growth cannot consume
 /// physical memory forever.
 const EXPANSION_BIT: u32 = 1 << 1;
+
+// -----------------------------------------------------------------------
+// KASAN-lite（堆）：redzone + quarantine
+//
+// 目标是抓 FormaOS 最常见的两类堆错误：
+//   * **越界写**：每个块的用户数据之后保留 `REDZONE` 字节图案，free 时
+//     校验；越界 1 字节就能定位到分配点（释放点的调用栈 + 块地址）。
+//   * **use-after-free**：free 后不立刻回空闲链/杂志，先放进每核 quarantine
+//     环；环满/超预算才真正回收。回收前再校验 payload 是否仍是 poison
+//     图案 —— 有人在 free 之后写过，就是 UAF 写。
+//
+// 只用定长数组 + 关中断保护本核槽位，不引入新锁；开销只在分配/释放路径。
+// -----------------------------------------------------------------------
+/// 用户数据之后预留的 redzone 字节数。
+const REDZONE: usize = 16;
+const REDZONE_BYTE: u8 = 0xAB;
+const POISON_BYTE: u8 = 0xFB;
+/// 头 flags 的 quarantine 位：块已 free、但还在 quarantine 环里。
+const QUARANTINE_BIT: u32 = 1 << 2;
+
+/// 每核 quarantine 环容量。
+const HQ_N: usize = 32;
+/// 每核 quarantine 字节预算（4 核合计 ≤128 KiB）。
+const HQ_BYTES: usize = 32 * 1024;
+/// 只 quarantine 这个尺寸以下的块；更大的交给页后备 extent 的检疫期。
+const HQ_MAX_BLOCK: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct HeapQEnt {
+    ptr: usize,
+    user: usize,
+    block: usize,
+    align: usize,
+}
+
+impl HeapQEnt {
+    const EMPTY: Self = HeapQEnt {
+        ptr: 0,
+        user: 0,
+        block: 0,
+        align: 0,
+    };
+}
+
+struct HeapQCell {
+    ent: [HeapQEnt; HQ_N],
+    head: usize,
+    len: usize,
+    bytes: usize,
+}
+
+impl HeapQCell {
+    const fn empty() -> Self {
+        HeapQCell {
+            ent: [HeapQEnt::EMPTY; HQ_N],
+            head: 0,
+            len: 0,
+            bytes: 0,
+        }
+    }
+}
+
+struct HeapQ(UnsafeCell<HeapQCell>);
+unsafe impl Sync for HeapQ {}
+
+static HEAP_Q: [HeapQ; crate::gdt::MAX_CPUS] =
+    [const { HeapQ(UnsafeCell::new(HeapQCell::empty())) }; crate::gdt::MAX_CPUS];
+
+/// 在环里放一条；放不下时把最老的条目交给调用方去真正释放。
+/// 调用方必须已关中断（本核槽位无锁）。
+unsafe fn hq_try_push(cpu: usize, e: HeapQEnt) -> Result<(), Option<HeapQEnt>> {
+    let q = &mut *HEAP_Q[cpu].0.get();
+    if q.len == HQ_N || q.bytes.saturating_add(e.block) > HQ_BYTES {
+        if q.len == 0 || e.block > HQ_BYTES {
+            return Err(None);
+        }
+        let old = q.ent[q.head];
+        q.head = (q.head + 1) % HQ_N;
+        q.len -= 1;
+        q.bytes -= old.block;
+        return Err(Some(old));
+    }
+    let tail = (q.head + q.len) % HQ_N;
+    q.ent[tail] = e;
+    q.len += 1;
+    q.bytes += e.block;
+    Ok(())
+}
+
+#[inline]
+fn hq_cpu() -> Option<usize> {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu < crate::gdt::MAX_CPUS {
+        Some(cpu)
+    } else {
+        None
+    }
+}
+
+/// 用户数据之后的 redzone 是否完好；坏了就报一次（带偏移）。
+unsafe fn check_redzone(ptr: *mut u8, user: usize) -> bool {
+    let p = ptr.add(user);
+    for off in 0..REDZONE {
+        if *p.add(off) != REDZONE_BYTE {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::diag::record(
+                    crate::diag::Domain::Mm,
+                    0x0020,
+                    ptr as u64,
+                    user as u64,
+                    off as u64,
+                );
+                crate::idt::serial_raw_hex_line("[HEAP] redzone overflow ptr=", ptr as u64);
+                crate::idt::serial_raw_hex_line("[HEAP] user_size=", user as u64);
+                crate::idt::serial_raw_hex_line("[HEAP] first_bad_off=", off as u64);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// 回收前校验 payload 仍是 poison；不是 = free 之后有人写过（UAF 写）。
+unsafe fn check_poison(ptr: *mut u8, user: usize) -> bool {
+    let mut off = 0usize;
+    while off + 8 <= user {
+        if *(ptr.add(off) as *const u64) != 0xFBFB_FBFB_FBFB_FBFBu64 {
+            break;
+        }
+        off += 8;
+    }
+    while off < user {
+        if *ptr.add(off) != POISON_BYTE {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::diag::record(
+                    crate::diag::Domain::Mm,
+                    0x0021,
+                    ptr as u64,
+                    user as u64,
+                    off as u64,
+                );
+                crate::idt::serial_raw_hex_line("[HEAP] UAF write ptr=", ptr as u64);
+                crate::idt::serial_raw_hex_line("[HEAP] user_size=", user as u64);
+                crate::idt::serial_raw_hex_line("[HEAP] first_bad_off=", off as u64);
+            }
+            return false;
+        }
+        off += 1;
+    }
+    true
+}
 
 // -----------------------------------------------------------------------
 // 页后备 extent 的**延迟**回收（0005 §12.36.5）
@@ -790,51 +943,10 @@ pub fn selftest() {
     }
 }
 
-unsafe impl GlobalAlloc for LockedHeap {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // 小对象走本核杂志（关中断，无全局锁）。
-        if SLAB_ENABLED && layout.align() <= ALIGN {
-            if let Some((class, blk)) = slab_class(layout.size().max(ALIGN)) {
-                let cpu = crate::percpu::cpu_id() as usize;
-                if cpu < crate::gdt::MAX_CPUS {
-                    let _irq = IrqOff::new();
-                    let mags = &mut *SLABS[cpu].mags.get();
-                    let mag = &mut mags[class];
-                    if let Some(p) = mag.pop() {
-                        SLAB_HITS[cpu][class].fetch_add(1, Ordering::Relaxed);
-                        return p;
-                    }
-                    SLAB_MISSES[cpu][class].fetch_add(1, Ordering::Relaxed);
-                    // 批量进货：一次拿 BATCH 个，只付一次全局锁。
-                    let batch = slab_batch(blk);
-                    let l = Layout::from_size_align_unchecked(blk, ALIGN);
-                    let mut first: *mut u8 = core::ptr::null_mut();
-                    let mut got = 0usize;
-                    {
-                        let mut heap = self.0.lock();
-                        for _ in 0..batch {
-                            let p = heap.alloc(l);
-                            if p.is_null() {
-                                break;
-                            }
-                            if got == 0 {
-                                first = p;
-                            } else {
-                                mag.push(p, slab_cap(blk));
-                            }
-                            got += 1;
-                        }
-                    }
-                    if got > 0 {
-                        SLAB_REFILLS[cpu][class].fetch_add(got as u64, Ordering::Relaxed);
-                        return first;
-                    }
-                }
-            }
-        }
-        self.0.lock().alloc(layout)
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+impl LockedHeap {
+    /// 真正把块交回分配器（杂志 / 全局空闲链 / 页后备 extent）。
+    /// 这是原来的 `GlobalAlloc::dealloc` 主体；quarantine 到期后才走到这里。
+    unsafe fn release_raw(&self, ptr: *mut u8, layout: Layout) {
         // 小对象回本核杂志；头里的 size/flags 是权威（块可能来自批量进货）。
         if SLAB_ENABLED && layout.align() <= ALIGN {
             let h = (ptr as *mut u32).sub(2);
@@ -876,6 +988,162 @@ unsafe impl GlobalAlloc for LockedHeap {
             }
         }
         self.0.lock().dealloc(ptr);
+    }
+
+    /// quarantine 到期/被淘汰：清位 → 校验 UAF 写 → 真正回收。
+    unsafe fn release_quarantined(&self, e: HeapQEnt) {
+        let header = (e.ptr as *mut u32).sub(2);
+        let flags = *header.add(1);
+        *header.add(1) = flags & !QUARANTINE_BIT;
+        // 检疫期内被写：redzone（越界）和 payload（UAF 写）都要查。
+        if e.user.saturating_add(REDZONE) <= e.block {
+            check_redzone(e.ptr as *mut u8, e.user);
+        }
+        check_poison(e.ptr as *mut u8, e.user);
+        let layout = Layout::from_size_align_unchecked(e.user, e.align);
+        self.release_raw(e.ptr as *mut u8, layout);
+    }
+}
+
+/// 在用户数据之后写上 redzone 图案（块尾至少还有 REDZONE 字节）。
+#[inline]
+unsafe fn fill_redzone(ptr: *mut u8, user: usize) {
+    let block = *(ptr as *const u32).sub(2) as usize;
+    if user.saturating_add(REDZONE) <= block {
+        core::ptr::write_bytes(ptr.add(user), REDZONE_BYTE, REDZONE);
+    }
+}
+
+unsafe impl GlobalAlloc for LockedHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let user = layout.size();
+        // 内部按 `user + REDZONE` 申请：块尾一定留得下 redzone。
+        let want = match user.checked_add(REDZONE) {
+            Some(w) if w <= (isize::MAX as usize).saturating_sub(layout.align()) => w,
+            _ => return core::ptr::null_mut(),
+        };
+        // 小对象走本核杂志（关中断，无全局锁）。
+        if SLAB_ENABLED && layout.align() <= ALIGN {
+            if let Some((class, blk)) = slab_class(want.max(ALIGN)) {
+                let cpu = crate::percpu::cpu_id() as usize;
+                if cpu < crate::gdt::MAX_CPUS {
+                    let _irq = IrqOff::new();
+                    let mags = &mut *SLABS[cpu].mags.get();
+                    let mag = &mut mags[class];
+                    if let Some(p) = mag.pop() {
+                        SLAB_HITS[cpu][class].fetch_add(1, Ordering::Relaxed);
+                        fill_redzone(p, user);
+                        return p;
+                    }
+                    SLAB_MISSES[cpu][class].fetch_add(1, Ordering::Relaxed);
+                    // 批量进货：一次拿 BATCH 个，只付一次全局锁。
+                    let batch = slab_batch(blk);
+                    let l = Layout::from_size_align_unchecked(blk, ALIGN);
+                    let mut first: *mut u8 = core::ptr::null_mut();
+                    let mut got = 0usize;
+                    {
+                        let mut heap = self.0.lock();
+                        for _ in 0..batch {
+                            let p = heap.alloc(l);
+                            if p.is_null() {
+                                break;
+                            }
+                            if got == 0 {
+                                first = p;
+                            } else {
+                                mag.push(p, slab_cap(blk));
+                            }
+                            got += 1;
+                        }
+                    }
+                    if got > 0 {
+                        SLAB_REFILLS[cpu][class].fetch_add(got as u64, Ordering::Relaxed);
+                        fill_redzone(first, user);
+                        return first;
+                    }
+                }
+            }
+        }
+        let aug = Layout::from_size_align_unchecked(want, layout.align());
+        let p = self.0.lock().alloc(aug);
+        if !p.is_null() {
+            fill_redzone(p, user);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        let user = layout.size();
+        // 与 KernHeap::dealloc 同一条根因防线：脏指针绝不能按堆块处理。
+        if in_kstack(ptr as usize) {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::idt::serial_raw_hex_line("[HEAP] dealloc of KSTACK pointer ptr=", ptr as u64);
+            }
+            return;
+        }
+        let header = (ptr as *mut u32).sub(2);
+        let block = *header as usize;
+        let flags = *header.add(1);
+
+        // 已在 quarantine 里又 free 一次：直接报，不再入环（否则会重复回收）。
+        if flags & QUARANTINE_BIT != 0 {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::diag::record(
+                    crate::diag::Domain::Mm,
+                    0x0022,
+                    ptr as u64,
+                    user as u64,
+                    block as u64,
+                );
+                crate::idt::serial_raw_hex_line("[HEAP] double free (quarantined) ptr=", ptr as u64);
+            }
+            return;
+        }
+
+        // 头看起来像活动块时才做 redzone / quarantine；否则交给旧路径的
+        // double-free / kstack / expansion 检查。
+        if flags & 1 == 1 && block >= core::mem::size_of::<FreeNode>() && block <= 64 * 1024 * 1024 {
+            if user.saturating_add(REDZONE) <= block {
+                check_redzone(ptr, user);
+            }
+            if SLAB_ENABLED
+                && flags & EXPANSION_BIT == 0
+                && block <= HQ_MAX_BLOCK
+                && user <= HQ_MAX_BLOCK
+            {
+                // free 之后先 poison：读到的是 0xFB，写到会被回收时抓住。
+                core::ptr::write_bytes(ptr, POISON_BYTE, user);
+                if let Some(cpu) = hq_cpu() {
+                    *header.add(1) = flags | QUARANTINE_BIT;
+                    let ent = HeapQEnt {
+                        ptr: ptr as usize,
+                        user,
+                        block,
+                        align: layout.align(),
+                    };
+                    let _irq = IrqOff::new();
+                    let mut pending = ent;
+                    loop {
+                        match hq_try_push(cpu, pending) {
+                            Ok(()) => return,
+                            Err(Some(victim)) => self.release_quarantined(victim),
+                            Err(None) => {
+                                // 单块就超过预算：撤销 quarantine 标记，直接回收。
+                                *header.add(1) = flags;
+                                self.release_raw(ptr, layout);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.release_raw(ptr, layout);
     }
 }
 

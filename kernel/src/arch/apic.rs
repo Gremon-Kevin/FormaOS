@@ -45,6 +45,10 @@ pub const IPI_VECTOR: u8 = 0xF0;
 /// 跨核 TLB shootdown（0xF1）：目标核整 TLB 冲刷后记账。
 pub const TLB_VECTOR: u8 = 0xF1;
 const ICR_DM_FIXED: u32 = 0x0000_0000;
+/// Delivery Mode = NMI（用于 panic 停核）。
+const ICR_DM_NMI: u32 = 0b100 << 8;
+/// Destination shorthand = all excluding self（NMI 广播）。
+const ICR_DEST_ALL_BUT_SELF: u32 = 0b11 << 18;
 const TIMER_PERIODIC: u32 = 1 << 17;
 const TIMER_DIVIDE_BY_16: u32 = 0b0011;
 
@@ -62,6 +66,15 @@ const ICR_DELIV_PENDING: u32 = 1 << 12; // Delivery Status = Send Pending
 
 /// 当前使用的 LAPIC 基址（init_bsp 时从 MADT 读取，回退默认值）。
 static LAPIC_BASE: AtomicU32 = AtomicU32::new(LAPIC_DEFAULT_BASE);
+/// CPUID 报告 x2APIC 且 IA32_APIC_BASE.EXTD 已置位：寄存器走 MSR。
+static X2APIC: AtomicBool = AtomicBool::new(false);
+/// x2APIC 只有一个 64 位 ICR：保留 HIGH 写，LOW 写时合成。
+static X2_ICR_HIGH: AtomicU32 = AtomicU32::new(0);
+/// LAPIC 已经软使能、MMIO 可安全访问。panic 可能发生在 init 之前，
+/// 此时不能去写 ICR（未映射的 MMIO 会二次异常）。
+static APIC_READY: AtomicBool = AtomicBool::new(false);
+/// panic 已经广播 NMI；所有核的 NMI handler 见到后停在 hlt 循环。
+static PANIC_STOP: AtomicBool = AtomicBool::new(false);
 static AP_TIMER_TICKS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
 #[inline(always)]
@@ -71,14 +84,63 @@ fn reg_ptr(reg: u32) -> *mut u32 {
 
 #[inline(always)]
 fn read(reg: u32) -> u32 {
+    if X2APIC.load(Ordering::Relaxed) {
+        if reg == REG_ICR_LOW {
+            return unsafe { crate::percpu::rdmsr(0x830) } as u32;
+        }
+        if let Some(msr) = x2_msr(reg) {
+            return unsafe { crate::percpu::rdmsr(msr) } as u32;
+        }
+    }
     unsafe { read_volatile(reg_ptr(reg)) }
 }
 
 #[inline(always)]
 fn write(reg: u32, val: u32) {
+    if X2APIC.load(Ordering::Relaxed) {
+        match reg {
+            REG_ICR_HIGH => {
+                X2_ICR_HIGH.store(val, Ordering::Relaxed);
+                return;
+            }
+            REG_ICR_LOW => {
+                let hi = X2_ICR_HIGH.load(Ordering::Relaxed) as u64;
+                let icr = (hi << 32) | val as u64;
+                unsafe { crate::percpu::wrmsr(0x830, icr) };
+                return;
+            }
+            REG_EOI => {
+                // x2APIC EOI 是零操作数写。
+                unsafe { crate::percpu::wrmsr(0x80B, 0) };
+                return;
+            }
+            _ => {
+                if let Some(msr) = x2_msr(reg) {
+                    unsafe { crate::percpu::wrmsr(msr, val as u64) };
+                    return;
+                }
+            }
+        }
+    }
     unsafe {
         write_volatile(reg_ptr(reg), val);
     }
+}
+
+fn x2_msr(reg: u32) -> Option<u32> {
+    Some(match reg {
+        REG_ID => 0x802,
+        REG_VER => 0x803,
+        REG_TPR => 0x808,
+        REG_SVR => 0x80F,
+        REG_ESR => 0x828,
+        REG_LVT_TIMER => 0x832,
+        REG_TIMER_INITIAL => 0x838,
+        REG_TIMER_CURRENT => 0x839,
+        REG_TIMER_DIVIDE => 0x83E,
+        0x200..=0x270 if (reg - 0x200) % 0x10 == 0 => 0x810 + (reg - 0x200) / 0x10,
+        _ => return None,
+    })
 }
 
 /// 本 CPU 的 LAPIC ID（bits 24..31）。
@@ -108,6 +170,29 @@ pub fn send_tlb_ipi(cpu_id: u8) {
     send_ipi_vector(cpu_id, TLB_VECTOR);
 }
 
+/// panic 停核：置全局标记，然后向所有其它核广播 NMI。
+///
+/// NMI 用 destination shorthand = all-excluding-self，不需要逐核 apic_id；
+/// ICR 的 delivery status 只保证"已投递到总线"，对方在 NMI handler 里看到
+/// `PANIC_STOP` 后 `cli; hlt`，不会再运行任何内核/用户代码。
+pub fn panic_stop_others() {
+    PANIC_STOP.store(true, Ordering::SeqCst);
+    // 早期 panic（LAPIC 尚未软使能/映射）不能碰 ICR。
+    if !APIC_READY.load(Ordering::Acquire) {
+        return;
+    }
+    icr_wait();
+    write(REG_ICR_HIGH, 0);
+    write(REG_ICR_LOW, ICR_DM_NMI | ICR_DEST_ALL_BUT_SELF);
+    icr_wait();
+}
+
+/// NMI handler 用：panic 已开始，当前核必须停住。
+#[inline]
+pub fn panic_stopped() -> bool {
+    PANIC_STOP.load(Ordering::Acquire)
+}
+
 fn send_ipi_vector(cpu_id: u8, vector: u8) {
     if (cpu_id as usize) >= CPU_APIC_IDS.len() {
         return;
@@ -132,7 +217,21 @@ pub fn eoi() {
 }
 
 /// BSP 上启用 LAPIC：确定基址（MADT 优先），软启用 SVR。
-pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
+/// 支持 x2APIC 时切到 MSR 访问（真机/较新 QEMU），否则保持 MMIO。
+pub fn init_bsp() {
+    let x2 = unsafe { core::arch::x86_64::__cpuid(1).ecx } & (1 << 21) != 0;
+    if x2 {
+        // IA32_APIC_BASE: bit11 = APIC global enable, bit10 = x2APIC enable。
+        let base = unsafe { crate::percpu::rdmsr(0x1B) };
+        unsafe { crate::percpu::wrmsr(0x1B, base | (1 << 11) | (1 << 10)) };
+        X2APIC.store(true, Ordering::Release);
+        // x2APIC ID 是 32 位；逻辑核表仍用 u8（QEMU/常见真机 <256）。
+        register_cpu(0, (unsafe { crate::percpu::rdmsr(0x802) } & 0xFF) as u8);
+        write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
+        APIC_READY.store(true, Ordering::Release);
+        return;
+    }
+    // 登记 BSP 自身的 apic_id（cpu_id=0）。
     register_cpu(0, lapic_id());
 
     let madt_base = crate::acpi::lapic_addr();
@@ -146,6 +245,7 @@ pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
     );
     // 软启用 + 设置 spurious 向量。
     write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
+    APIC_READY.store(true, Ordering::Release);
 }
 
 /// AP 的 LAPIC timer 初始化：校准 + 转 one-shot（tickless）。
@@ -155,6 +255,13 @@ pub fn init_bsp() {    // 登记 BSP 自身的 apic_id（cpu_id=0）。
 /// 事件（slice / idle 兜底）one-shot 重臂。校准偏快是安全的：
 /// 只会让 slice 更短、兜底更频繁，不会让任何 deadline 变晚。
 pub fn init_ap_timer() {
+    // x2APIC 是 per-CPU MSR 模式：AP 也要置 EXTD，否则 MSR 访问 #GP。
+    if X2APIC.load(Ordering::Relaxed) {
+        let base = unsafe { crate::percpu::rdmsr(0x1B) };
+        if base & (1 << 10) == 0 {
+            unsafe { crate::percpu::wrmsr(0x1B, base | (1 << 11) | (1 << 10)) };
+        }
+    }
     // AP 的 local APIC 需要自己软启用（BSP 在 init_bsp 已启用，AP 没有；
     // 重复写对 BSP 幂等）。否则 AP 的 LVT 定时器中断不会投递。
     write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);

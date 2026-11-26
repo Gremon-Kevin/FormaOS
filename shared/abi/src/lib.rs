@@ -158,6 +158,29 @@ pub const SYS_UTIMENSAT: u32 = 547;
 pub const SYS_CLOSE_RANGE: u32 = 726;
 pub const SYS_STAT_META: u32 = 656;
 pub const SYS_FSTAT_META: u32 = 657;
+/// 扩展 stat：返回 `Statx`（稳定 inode、nlink、类型、dev/blocks）。
+/// 旧的 40 字节 `SYS_STAT_META`/`SYS_FSTAT_META` 保留兼容，libsystem 优先用 statx。
+pub const SYS_STATX: u32 = 942;
+pub const SYS_FSTATX: u32 = 943;
+pub const SYS_FSTATATX: u32 = 944;
+/// 快照式 A/B：更新开始（给当前良好状态打快照）→ 更新写入 → 提交
+/// （给新状态打快照并标记待确认）→ 启动自检通过后 confirm。
+/// 连续两次启动未 confirm 会自动回退到上一快照。
+pub const SYS_BOOT_UPDATE_BEGIN: u32 = 945;
+pub const SYS_BOOT_UPDATE_COMMIT: u32 = 946;
+pub const SYS_BOOT_CONFIRM: u32 = 947;
+pub const SYS_BOOT_STATUS: u32 = 948;
+/// 只读快照视图：打开某快照（当前根 FS 保持读写），从视图读文件。
+pub const SYS_SNAP_VIEW_OPEN: u32 = 949;
+pub const SYS_SNAP_VIEW_CLOSE: u32 = 950;
+/// snap_view_read(id, path_ptr, offset, buf_ptr, len) → 字节数 / -errno
+pub const SYS_SNAP_VIEW_READ: u32 = 951;
+/// 异步文件 I/O（显式提交/完成；POSIX read/write 不变）。
+/// submit(fd, op, offset, buf, len, completion_port_fd) → request id
+pub const SYS_AIO_SUBMIT: u32 = 952;
+pub const SYS_AIO_CANCEL: u32 = 953;
+/// poll(max) → 本次驱动的完成数；完成记录发到 submit 指定的端口。
+pub const SYS_AIO_POLL: u32 = 954;
 pub const SYS_CREAT: u32 = 720;
 pub const SYS_STAT: u32 = 721;
 pub const SYS_LCHOWN: u32 = 722;
@@ -329,7 +352,8 @@ pub const SYS_RTLD_MAP_LIBRARY_PAGES: u32 = 841;
 pub const SYS_RTLD_MAP_SHARED_IMAGE_PAGES: u32 = 842;
 
 // ---- 能力与安全 ----
-pub const SYS_CAP_CREATE: u32 = 848;
+// 848 是 Linux capget/capset 风格的“创建能力”号；Forma 的能力只能由
+// open/pipe/socket 等对象创建点派生，不存在独立 CAP_CREATE 调用，故删除。
 pub const SYS_CAP_CLONE: u32 = 849;
 pub const SYS_CAP_CLOSE: u32 = 850;
 pub const SYS_CAP_RESTRICT: u32 = 851;
@@ -347,10 +371,9 @@ pub const SYS_AUDIT_OPEN: u32 = 862;
 pub const SYS_AUDIT_READ: u32 = 863;
 pub const SYS_AUDIT_SET_FILTER: u32 = 864;
 pub const SYS_CRED_GET: u32 = 865;
-pub const SYS_CRED_SET: u32 = 866;
-pub const SYS_GROUP_GET: u32 = 867;
-pub const SYS_GROUP_SET: u32 = 868;
-pub const SYS_SECUREBITS: u32 = 869;
+// 866–869（CRED_SET/GROUP_GET/GROUP_SET/SECUREBITS）是早期 Linux 概念占位：
+// Forma 的凭据修改由 SETRESUID/SETRESGID/SETREUID/SETREGID + SETGROUPS/
+// GETGROUPS 完成，securebits 不在能力模型内。号段保留但不再声明/分派。
 pub const SYS_PRIVILEGE_DROP: u32 = 870;
 
 // POSIX 身份三元组（ruid/euid/suid + rgid/egid/sgid + 补充组）
@@ -459,7 +482,9 @@ pub const SYS_SHUTDOWN: u32 = 134;
 pub const SYS_SOCKETPAIR: u32 = 135;
 
 // ---- 网络辅助 ----
-pub const SYS_GETIFADDRS: u32 = 666;
+// getifaddrs 需要用户态 netstack 的接口表；内核没有第二份网卡清单，
+// 因此删除该占位（666 保留不复用）。if_nametoindex 只对内核确定的
+// loopback("lo" → 1) 成立，其余返回 ENODEV。
 pub const SYS_IF_NAMETOINDEX: u32 = 667;
 
 // ---- IOQ 统一 I/O 提交原语（908-915 段） ----
@@ -494,6 +519,46 @@ pub const SYS_BUNDLE_SYSTEM_LEASE: u32 = 932;   // 仅 PID 1：授予/撤销系�
 pub const SYS_BUNDLE_SET_ACTIVE: u32 = 933;     // 显式切换 app active 实例（仅 uid 0）
 pub const SYS_BUNDLE_SET_RUNTIME_BINDING: u32 = 934; // 重绑 app 的 runtime 实例并维护 dep_count
 pub const SYS_BUNDLE_INSTALL_SYSTEM_INDEX: u32 = 935; // init 专用：从单文件索引批量登记 system bundle
+
+// ---- 扩展文件元数据（Statx，SYS_STATX/FSTATX/FSTATATX） ----
+//
+// 布局是内核与 libsystem 共用的 `#[repr(C)]` 结构（同一次构建，布局一致）。
+// 只承载"内核知道的事实"：类型、稳定 inode、nlink、dev、大小、权限位、
+// 时间戳。POSIX `struct stat` 的字段合成在 libsystem 完成。
+#[cfg(not(feature = "rustc-dep-of-std"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Statx {
+    pub ino: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub dev: u32,
+    pub rdev: u32,
+    pub nlink: u32,
+    /// 纯权限位（0o7777），类型在 `kind`。
+    pub mode: u32,
+    /// `STATX_KIND_*`。
+    pub kind: u32,
+    pub blksize: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime_sec: i64,
+    pub atime_nsec: u32,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    pub flags: u32,
+    pub _reserved: [u64; 4],
+}
+
+pub const STATX_KIND_FILE: u32 = 1;
+pub const STATX_KIND_DIR: u32 = 2;
+pub const STATX_KIND_SYMLINK: u32 = 3;
+pub const STATX_KIND_FIFO: u32 = 4;
+pub const STATX_KIND_VIRTUAL: u32 = 5;
+
+// 旧 40 字节 wire 的 type 字段只有 is_dir；statx 的 kind 用上面的码。
 
 // ---- FPM 内核 ABI 契约（manifest 校验用） ----
 /// 当前内核 ABI 版本：`min_kernel_abi <= KERNEL_ABI_VERSION`。

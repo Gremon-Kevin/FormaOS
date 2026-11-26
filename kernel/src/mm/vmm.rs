@@ -79,6 +79,10 @@ pub(super) const PTE_HUGE: u64 = 1 << 7;
 pub(super) const PTE_GLOBAL: u64 = 1 << 8; // G bit: not flushed by CR3 writes
 pub(super) const PTE_COW: u64 = 1 << 9;
 pub(super) const PTE_KSHARED: u64 = 1 << 10;
+/// 非叶表项上的软件位：该表项指向的整棵页表子树在 fork 后与兄弟进程共享。
+/// 任何要修改叶 PTE 的路径必须先按路径浅拷贝共享表（见 vmm_user::ensure_table）。
+/// 叶级同一位是 PTE_COW，两者按层级解释，互不冲突。
+pub(super) const PTE_TABLE_SHARED: u64 = 1 << 9;
 
 // -----------------------------------------------------------------------
 // VMA 区间记录（demand paging 的虚拟地址占位符）。
@@ -549,7 +553,7 @@ pub use user::{
     lazy_alloc_user_page, map_user_frame, map_user_frame_uc, map_user_huge_frame, map_user_pages,
     map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages, user_pte_raw,
 };
-pub use swap::{drop_slot, pool_used_slots, swap_in, swap_in_all, swap_out_pass, PTE_SWAPPED};
+pub use swap::{drop_slot, pool_used_slots, reclaim_if_low, reclaim_stats, swap_in, swap_in_all, swap_out_pass, PTE_SWAPPED};
 
 /// 强制高端物理映射并返回 PHYS_MAP_BASE+phys 的虚拟地址。
 pub fn phys_win_high(phys: PhysAddr) -> *mut u8 {

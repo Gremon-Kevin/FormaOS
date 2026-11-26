@@ -15,6 +15,7 @@ mod generated_icons;
 mod lang;
 mod loader;
 mod menu;
+mod recovery;
 mod ui;
 
 extern crate alloc;
@@ -57,8 +58,40 @@ fn efi_main() -> Status {
         .copy_from_slice(&config.kernel_path[..config.kernel_path_len]);
     cmdline_buf[..config.cmdline_len].copy_from_slice(&config.cmdline[..config.cmdline_len]);
 
-    // 1. F12 检测（无显示输出，2s 超时）
-    let f12_pressed = menu::check_f12(config.menu_timeout_ms);
+    // 1. F12 / F8 检测（无显示输出，2s 超时）
+    let (f12_pressed, f8_pressed) = menu::check_boot_keys(config.menu_timeout_ms);
+
+    // F8: loader-resident recovery console (no kernel/rootfs dependency).
+    if f8_pressed {
+        let mut display = display::Display::new();
+        display.init(resolution);
+        match recovery::run(&mut display, &lang) {
+            recovery::RecoveryAction::Boot => {
+                let target = config.default_target;
+                boot_kernel(
+                    &target,
+                    true,
+                    &lang,
+                    resolution,
+                    &kernel_path_buf[..config.kernel_path_len],
+                    &cmdline_buf[..config.cmdline_len],
+                );
+            }
+            recovery::RecoveryAction::Menu => {
+                let selected = menu::show_menu(&mut display, &lang, config.mouse_divisor, &mut config);
+                resolution = config.resolution;
+                boot_kernel(
+                    &selected,
+                    true,
+                    &lang,
+                    resolution,
+                    &kernel_path_buf[..config.kernel_path_len],
+                    &cmdline_buf[..config.cmdline_len],
+                );
+            }
+            recovery::RecoveryAction::Reset => recovery::reset_reboot(),
+        }
+    }
 
     // 2. 启动目标
     let target = if f12_pressed {
@@ -131,7 +164,23 @@ fn boot_kernel(
     let kernel = match kernel {
         Some(k) => k,
         None => {
-            uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None);
+            // 内核连续加载失败：进入 loader 内嵌恢复控制台，不再直接关机。
+            ensure_display(&mut display, resolution);
+            if let Some(d) = display.as_mut() {
+                match recovery::run(d, lang) {
+                    recovery::RecoveryAction::Boot => {
+                        boot_kernel(target, true, lang, resolution, kernel_path, _cmdline)
+                    }
+                    recovery::RecoveryAction::Menu => {
+                        // 菜单需要可变配置；恢复控制台里选择 menu 时重启，
+                        // 用户可在下一次启动按 F12。
+                        recovery::reset_reboot()
+                    }
+                    recovery::RecoveryAction::Reset => recovery::reset_reboot(),
+                }
+            } else {
+                uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, Status::SUCCESS, None);
+            }
         }
     };
     log::info!(
