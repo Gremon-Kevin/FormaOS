@@ -3295,7 +3295,12 @@ pub extern "C" fn sem_unlink(name: *const c_char) -> c_int {
 }
 
 // ---------------------------------------------------------------------------
-// POSIX AIO：线程池 + pread/pwrite + sigevent 完成投递
+// POSIX AIO：内核 AIO 队列 + 完成端口 + sigevent 投递
+//
+// 提交走 SYS_AIO_SUBMIT（内核 worker 用 pread/pwrite 执行），完成经每进程
+// 一条 pipe 的 PortRecv 以 24 字节 CQE 返回，由 aio_decode 映射回 aiocb，
+// 广播条件变量并投递 sigevent。aio_dispatch 后台线程负责驱动队列和收 CQE，
+// 因此没有线程池、也没有每请求一个线程。
 // ---------------------------------------------------------------------------
 
 static mut AIO_MUTEX: pthread_mutex_t = 0;
@@ -3308,62 +3313,6 @@ fn aio_cnd() -> *mut pthread_cond_t {
     unsafe { core::ptr::addr_of_mut!(AIO_COND) }
 }
 
-/// 工作线程：同步 I/O + 完成发布 + `sigevent` 投递。
-extern "C" fn aio_worker(arg: *mut c_void) -> *mut c_void {
-    let cb = arg as *mut aiocb;
-    if cb.is_null() {
-        return core::ptr::null_mut();
-    }
-    let cb_ref = unsafe { &mut *cb };
-    let n: ssize_t = if cb_ref.aio_lio_opcode == LIO_WRITE {
-        unsafe {
-            pwrite(
-                cb_ref.aio_fildes,
-                cb_ref.aio_buf,
-                cb_ref.aio_nbytes,
-                cb_ref.aio_offset,
-            )
-        }
-    } else {
-        unsafe {
-            pread(
-                cb_ref.aio_fildes,
-                cb_ref.aio_buf,
-                cb_ref.aio_nbytes,
-                cb_ref.aio_offset,
-            )
-        }
-    };
-    let err = if n < 0 {
-        unsafe { *__errno_location() }
-    } else {
-        0
-    };
-    // 在锁内发布：读者要么看不到完成，要么看到完整的 result/error。
-    unsafe {
-        pthread_mutex_lock(aio_mtx());
-        cb_ref.__result = n;
-        cb_ref.__error = err;
-        cb_ref.__state = 1;
-        pthread_cond_broadcast(aio_cnd());
-        pthread_mutex_unlock(aio_mtx());
-    }
-    // 完成事件（SI_ASYNCIO）。SIGEV_NONE 不投递。
-    let ev = cb_ref.aio_sigevent;
-    if ev.sigev_notify == SIGEV_SIGNAL {
-        let value = unsafe { ev.sigev_value.sival_ptr as u64 };
-        sigevent_post(ev.sigev_signo, value, SI_ASYNCIO);
-    } else if ev.sigev_notify == SIGEV_THREAD {
-        let f = unsafe { ev._sigev_un[0] as usize };
-        if f != 0 {
-            let func: extern "C" fn(sigval) = unsafe { core::mem::transmute(f) };
-            func(ev.sigev_value);
-        }
-    }
-    AIO_INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-    core::ptr::null_mut()
-}
-
 fn aio_init_sync() {
     static INIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if INIT.swap(1, core::sync::atomic::Ordering::AcqRel) == 0 {
@@ -3374,37 +3323,182 @@ fn aio_init_sync() {
     }
 }
 
-/// 并发 AIO 上限：每个请求一个线程，无上限时大规模提交会把线程表打满。
-/// 超过上限时**内联同步执行**（语义仍正确：状态机不变，只是不并行）。
-const AIO_MAX_INFLIGHT: u32 = 32;
-static AIO_INFLIGHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// 同时在途的 AIO 请求上限（每进程）。与内核 AIO 队列上限无关：这里限制
+/// 的是 aiocb 槽位，取回（aio_return / 完成解码）即释放。
+const AIO_MAX_PENDING: usize = 64;
+
+#[derive(Clone, Copy)]
+struct AioSlot {
+    id: u64,
+    cb: *mut aiocb,
+}
+
+static mut AIO_SLOTS: [AioSlot; AIO_MAX_PENDING] = [AioSlot {
+    id: 0,
+    cb: core::ptr::null_mut(),
+}; AIO_MAX_PENDING];
+static AIO_PORT_R: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+static AIO_PORT_W: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+static AIO_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 内核 AIO 完成端口（每进程一条 pipe；read 端是 PortRecv）。
+fn aio_init() -> bool {
+    aio_init_sync();
+    if AIO_READY.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return AIO_PORT_R.load(core::sync::atomic::Ordering::Relaxed) >= 0;
+    }
+    if AIO_READY.swap(1, core::sync::atomic::Ordering::AcqRel) != 0 {
+        return AIO_PORT_R.load(core::sync::atomic::Ordering::Relaxed) >= 0;
+    }
+    let mut fds = [-1i32; 2];
+    let r = unsafe { syscall1(SYS_pipe, fds.as_mut_ptr() as u64) };
+    if r < 0 || fds[0] < 0 || fds[1] < 0 {
+        // 失败不缓存：下次调用还可以重试。
+        AIO_READY.store(0, core::sync::atomic::Ordering::Release);
+        return false;
+    }
+    AIO_PORT_R.store(fds[0], core::sync::atomic::Ordering::Release);
+    AIO_PORT_W.store(fds[1], core::sync::atomic::Ordering::Release);
+    // 后台完成分发线程：驱动内核队列并投递 sigevent。创建失败也不影响
+    // 正确性，aio_error/aio_return/aio_suspend 自己会 drain。
+    let mut th: pthread_t = 0;
+    if unsafe {
+        pthread_create(
+            &mut th,
+            core::ptr::null(),
+            aio_dispatch,
+            core::ptr::null_mut(),
+        )
+    } == 0
+    {
+        unsafe { pthread_detach(th) };
+    }
+    true
+}
+
+extern "C" fn aio_dispatch(_: *mut c_void) -> *mut c_void {
+    loop {
+        aio_drain();
+        let fd = AIO_PORT_R.load(core::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+            unsafe { poll(&mut pfd, 1, 50) };
+        } else {
+            let ts = timespec { tv_sec: 0, tv_nsec: 50_000_000 };
+            let _ = unsafe { syscall1(SYS_nanosleep, &ts as *const timespec as u64) };
+        }
+    }
+}
+
+/// 发布完成结果并释放槽位。槽位只在解码时释放，保证 id→aiocb 映射存活到
+/// 结果写入之后。
+fn aio_decode(id: u64, result: i64) {
+    let cb = unsafe {
+        pthread_mutex_lock(aio_mtx());
+        let slots = &mut *core::ptr::addr_of_mut!(AIO_SLOTS);
+        let mut found = core::ptr::null_mut();
+        for slot in slots.iter_mut() {
+            if slot.id == id && !slot.cb.is_null() {
+                found = slot.cb;
+                (*found).__result = result as ssize_t;
+                (*found).__error = if result < 0 { (-result) as c_int } else { 0 };
+                (*found).__state = 1;
+                *slot = AioSlot { id: 0, cb: core::ptr::null_mut() };
+                break;
+            }
+        }
+        if !found.is_null() {
+            pthread_cond_broadcast(aio_cnd());
+        }
+        pthread_mutex_unlock(aio_mtx());
+        found
+    };
+    if cb.is_null() {
+        return;
+    }
+    let ev = unsafe { (*cb).aio_sigevent };
+    if ev.sigev_notify == SIGEV_SIGNAL {
+        let value = unsafe { ev.sigev_value.sival_ptr as u64 };
+        sigevent_post(ev.sigev_signo, value, SI_ASYNCIO);
+    } else if ev.sigev_notify == SIGEV_THREAD {
+        let f = unsafe { ev._sigev_un[0] as usize };
+        if f != 0 {
+            let func: extern "C" fn(sigval) = unsafe { core::mem::transmute(f) };
+            func(ev.sigev_value);
+        }
+    }
+}
+
+/// 驱动内核队列并收取所有已完成 CQE。
+fn aio_drain() {
+    if !aio_init() {
+        return;
+    }
+    let _ = unsafe { syscall1(SYS_aio_poll, 32) };
+    let fd = AIO_PORT_R.load(core::sync::atomic::Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    loop {
+        let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+        let r = unsafe { poll(&mut pfd, 1, 0) };
+        if r <= 0 || pfd.revents & POLLIN == 0 {
+            break;
+        }
+        let mut raw = [0u8; 24];
+        let n = unsafe { syscall3(SYS_read, fd as u64, raw.as_mut_ptr() as u64, 24) };
+        if n != 24 {
+            break;
+        }
+        let id = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let result = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        aio_decode(id, result);
+    }
+}
 
 fn aio_submit(cb: *mut aiocb, opcode: c_int) -> c_int {
-    if cb.is_null() {
+    if cb.is_null() || !aio_init() {
         return posix_error(EINVAL);
     }
-    aio_init_sync();
+    let port = AIO_PORT_R.load(core::sync::atomic::Ordering::Relaxed);
     unsafe {
         (*cb).aio_lio_opcode = opcode;
         (*cb).__state = 0;
         (*cb).__error = 0;
         (*cb).__result = -1;
     }
-    if AIO_INFLIGHT.load(core::sync::atomic::Ordering::Acquire) >= AIO_MAX_INFLIGHT {
-        // 达到上限：同步执行（不占新线程）。worker 内部会自行减计数，
-        // 这里先加再调用以保持配对。
-        AIO_INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        aio_worker(cb as *mut c_void);
-        return 0;
+    let op = if opcode == LIO_WRITE { 1u64 } else { 0u64 };
+    // 占槽 → 提交 → 回填 id 必须原子：否则完成 CQE 可能在占槽与回填之间
+    // 被分发线程取走，id 无主，aiocb 永远停在 EINPROGRESS。
+    unsafe {
+        pthread_mutex_lock(aio_mtx());
+        let slots = &mut *core::ptr::addr_of_mut!(AIO_SLOTS);
+        let slot = match slots.iter_mut().find(|s| s.cb.is_null()) {
+            Some(slot) => slot,
+            None => {
+                pthread_mutex_unlock(aio_mtx());
+                return posix_error(EAGAIN);
+            }
+        };
+        slot.id = 0;
+        slot.cb = cb;
+        let id = syscall6(
+            SYS_aio_submit,
+            (*cb).aio_fildes as u64,
+            op,
+            (*cb).aio_offset as u64,
+            (*cb).aio_buf as u64,
+            (*cb).aio_nbytes as u64,
+            port as u64,
+        );
+        if id <= 0 {
+            *slot = AioSlot { id: 0, cb: core::ptr::null_mut() };
+            pthread_mutex_unlock(aio_mtx());
+            return posix_error((-id) as c_int);
+        }
+        slot.id = id as u64;
+        pthread_mutex_unlock(aio_mtx());
     }
-    AIO_INFLIGHT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    let mut th: pthread_t = 0;
-    let r = pthread_create(&mut th, core::ptr::null(), aio_worker, cb as *mut c_void);
-    if r != 0 {
-        AIO_INFLIGHT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-        return posix_error(r);
-    }
-    pthread_detach(th);
     0
 }
 
@@ -3423,6 +3517,7 @@ pub extern "C" fn aio_error(cb: *const aiocb) -> c_int {
     if cb.is_null() {
         return posix_error(EINVAL);
     }
+    aio_drain();
     let state = unsafe { (*cb).__state };
     if state == 0 {
         EINPROGRESS
@@ -3436,7 +3531,7 @@ pub extern "C" fn aio_return(cb: *mut aiocb) -> ssize_t {
     if cb.is_null() {
         return posix_error(EINVAL) as ssize_t;
     }
-    // 回收：POSIX 要求每个请求恰好调用一次 aio_return。
+    aio_drain();
     unsafe {
         let r = (*cb).__result;
         (*cb).__state = 2;
@@ -3450,9 +3545,37 @@ pub extern "C" fn aio_cancel(fd: c_int, cb: *mut aiocb) -> c_int {
     if cb.is_null() {
         return AIO_NOTCANCELED;
     }
-    match unsafe { (*cb).__state } {
-        0 => AIO_NOTCANCELED,
-        _ => AIO_ALLDONE,
+    aio_drain();
+    if unsafe { (*cb).__state } != 0 {
+        return AIO_ALLDONE;
+    }
+    let id = unsafe {
+        pthread_mutex_lock(aio_mtx());
+        let slots = &*core::ptr::addr_of!(AIO_SLOTS);
+        let id = slots
+            .iter()
+            .find(|s| s.cb == cb)
+            .map(|s| s.id)
+            .unwrap_or(0);
+        pthread_mutex_unlock(aio_mtx());
+        id
+    };
+    if id == 0 {
+        // 槽位已被完成解码回收：状态可能刚被写回。
+        return if unsafe { (*cb).__state } != 0 {
+            AIO_ALLDONE
+        } else {
+            AIO_NOTCANCELED
+        };
+    }
+    let r = unsafe { syscall1(SYS_aio_cancel, id) };
+    aio_drain();
+    if unsafe { (*cb).__state } != 0 {
+        AIO_CANCELED
+    } else if r == 0 {
+        AIO_CANCELED
+    } else {
+        AIO_NOTCANCELED
     }
 }
 
@@ -3462,7 +3585,6 @@ pub extern "C" fn aio_fsync(op: c_int, cb: *mut aiocb) -> c_int {
     if cb.is_null() {
         return posix_error(EINVAL);
     }
-    aio_init_sync();
     let fd = unsafe { (*cb).aio_fildes };
     let r = fsync(fd);
     let err = if r != 0 {
@@ -3471,17 +3593,14 @@ pub extern "C" fn aio_fsync(op: c_int, cb: *mut aiocb) -> c_int {
         0
     };
     unsafe {
-        pthread_mutex_lock(aio_mtx());
         (*cb).__result = r as ssize_t;
         (*cb).__error = err;
         (*cb).__state = 1;
-        pthread_cond_broadcast(aio_cnd());
-        pthread_mutex_unlock(aio_mtx());
     }
     0
 }
 
-/// `aio_suspend`：等到列表中任一请求完成，或超时（相对 timespec）。
+/// aio_suspend：等到列表中任一请求完成，或超时（相对 timespec）。
 #[no_mangle]
 pub extern "C" fn aio_suspend(
     list: *const *const aiocb,
@@ -3491,9 +3610,8 @@ pub extern "C" fn aio_suspend(
     if list.is_null() || nent <= 0 {
         return posix_error(EINVAL);
     }
-    aio_init_sync();
-    let deadline = if timeout.is_null() {
-        None
+    let deadline_ns = if timeout.is_null() {
+        0u64
     } else {
         let t = unsafe { *timeout };
         if t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1_000_000_000 {
@@ -3501,60 +3619,42 @@ pub extern "C" fn aio_suspend(
         }
         let mut now: timespec = unsafe { core::mem::zeroed() };
         unsafe { clock_gettime(CLOCK_REALTIME, &mut now) };
-        let mut d = timespec {
-            tv_sec: now.tv_sec + t.tv_sec,
-            tv_nsec: now.tv_nsec + t.tv_nsec,
-        };
-        while d.tv_nsec >= 1_000_000_000 {
-            d.tv_nsec -= 1_000_000_000;
-            d.tv_sec += 1;
-        }
-        Some(d)
+        (now.tv_sec as u64 + t.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(now.tv_nsec as u64)
+            .saturating_add(t.tv_nsec as u64)
     };
-    unsafe { pthread_mutex_lock(aio_mtx()) };
     loop {
-        let mut done = false;
-        for i in 0..nent as usize {
+        aio_drain();
+        // 完成发布与槽位回收都在 AIO_MUTEX 内，因此"检查状态 → cond 等待"
+        // 不会丢失唤醒（解码线程必须先拿到同一把锁才能广播）。
+        unsafe { pthread_mutex_lock(aio_mtx()) };
+        let any = (0..nent as usize).any(|i| {
             let cb = unsafe { *list.add(i) };
-            if !cb.is_null() && unsafe { (*cb).__state } >= 1 {
-                done = true;
-                break;
-            }
-        }
-        if done {
+            !cb.is_null() && unsafe { (*cb).__state } >= 1
+        });
+        if any {
             unsafe { pthread_mutex_unlock(aio_mtx()) };
             return 0;
         }
-        match deadline {
-            Some(d) => unsafe {
-                pthread_cond_timedwait(aio_cnd(), aio_mtx(), &d);
-            },
-            None => unsafe {
-                pthread_cond_wait(aio_cnd(), aio_mtx());
-            },
-        };
-        // 超时判定：到点且仍无完成 → ETIMEDOUT。
-        if let Some(d) = deadline {
+        if deadline_ns != 0 {
             let mut now: timespec = unsafe { core::mem::zeroed() };
             unsafe { clock_gettime(CLOCK_REALTIME, &mut now) };
-            let dn = d.tv_sec as i128 * 1_000_000_000 + d.tv_nsec as i128;
-            let nn = now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128;
-            if nn >= dn {
-                let mut any = false;
-                for i in 0..nent as usize {
-                    let cb = unsafe { *list.add(i) };
-                    if !cb.is_null() && unsafe { (*cb).__state } >= 1 {
-                        any = true;
-                        break;
-                    }
-                }
+            let nn = (now.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(now.tv_nsec as u64);
+            if nn >= deadline_ns {
                 unsafe { pthread_mutex_unlock(aio_mtx()) };
-                if !any {
-                    return posix_error(ETIMEDOUT);
-                }
-                return 0;
+                return posix_error(ETIMEDOUT);
             }
+            let mut abs: timespec = unsafe { core::mem::zeroed() };
+            abs.tv_sec = (deadline_ns / 1_000_000_000) as time_t;
+            abs.tv_nsec = (deadline_ns % 1_000_000_000) as c_long;
+            unsafe { pthread_cond_timedwait(aio_cnd(), aio_mtx(), &abs) };
+        } else {
+            unsafe { pthread_cond_wait(aio_cnd(), aio_mtx()) };
         }
+        unsafe { pthread_mutex_unlock(aio_mtx()) };
     }
 }
 

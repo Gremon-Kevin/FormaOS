@@ -75,11 +75,14 @@ ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀
      记账。
    - 这是通用实时/低延迟内存语义，不是媒体专用。
 3. **异步文件 I/O**
-   - 内核已提供显式 `SYS_AIO_SUBMIT/CANCEL/POLL`：显式 offset 的
+   - 内核提供显式 `SYS_AIO_SUBMIT/CANCEL/POLL`：显式 offset 的
      read/write，完成记录发 completion port；空闲 CPU / `aio_poll` 驱动，
      普通 POSIX read/write 不变。readiness 继续用 `poll/select`。
-   - libsystem 的 POSIX `aio_*` 可在此基础上做线程池/封装，不需要再引进
-     第二套内核提交通道。
+   - libsystem 的 POSIX `aio_*` 直接消费这套内核队列：提交即入内核队列，
+     完成经每进程一条 pipe 的 PortRecv 返回，`aio_dispatch` 一次性线程
+     负责收 CQE 并投递 `sigevent`。没有每请求线程，也没有第二套内核通道。
+   - 请求执行前校验提交者仍是同一进程（pid + 页表根）；`reap/discard`
+     在释放用户地址空间前丢弃该进程未执行的请求。
 4. **`pselect` / `ppoll` 等价能力**
    - 现有 `poll/select` 补信号掩码语义；不引入 epoll。
 5. **`posix_spawn` 文件动作**
@@ -119,7 +122,7 @@ ASCII 升序、无重复；任何符号都不得带 `forma_` / `__forma_` 前缀
 
 1. 完成 rlimit 强制点（AS/DATA/STACK/MEMLOCK）与 POSIX 时间/权限细节。
 2. `shm_open/shm_unlink` + `mlock` + `RLIMIT_MEMLOCK`。
-3. POSIX AIO（用户态线程池优先）+ `pselect` 信号掩码。
+3. POSIX AIO（内核 AIO 队列 + libsystem 完成分发）+ `pselect` 信号掩码。
 4. flags/stat/dents/PATH_MAX 等兼容性收敛。
 5. 实时调度与配额复核；保持通用。
 

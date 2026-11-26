@@ -647,6 +647,10 @@ asynctest / statprobe` 8/8 PASS；`node build.js check` 通过。
       read/write；提交时写数据拷入内核，完成记录
       `[id][result][op]` 发到 completion port。空闲 CPU 和 `aio_poll`
       都会驱动队列；普通 POSIX read/write 不变。readiness 仍用 poll/select。
+      POSIX `aio_read/aio_write/aio_error/aio_return/aio_suspend/aio_cancel`
+      已直接消费这套队列：完成端口 + 一个 `aio_dispatch` 后台线程，没有
+      每请求线程；执行前校验提交者进程仍在（pid + 页表根），
+      `reap/discard` 会在释放地址空间前丢弃该进程未执行的请求。
     - **/dev /sys 元数据缓存**：stat/exists/is_dir/open_check 50 tick
       （500ms）短 TTL 缓存，直接消掉重复跨地址空间 RPC；热插拔靠 TTL
       失效。

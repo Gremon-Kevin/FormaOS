@@ -141,6 +141,41 @@ fn main() {
         unsafe { libc::aio_cancel(fd, &mut cb) } == libc::AIO_ALLDONE,
     );
 
+    // 5) 子进程提交 AIO 后立刻退出：内核必须丢弃未执行的请求，
+    //    父进程的队列仍然可用（不会因为死进程的 fd/用户缓冲写坏内存）。
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let mut scratch = vec![0u8; 8192];
+        let mut ccb: libc::aiocb = unsafe { core::mem::zeroed() };
+        ccb.aio_fildes = fd;
+        ccb.aio_buf = scratch.as_mut_ptr() as *mut libc::c_void;
+        ccb.aio_nbytes = scratch.len();
+        ccb.aio_offset = 0;
+        let _ = unsafe { libc::aio_read(&mut ccb) };
+        unsafe { libc::_exit(0) };
+    }
+    check("fork for exit-cleanup", child > 0);
+    if child > 0 {
+        let mut status: libc::c_int = 0;
+        let w = unsafe { libc::waitpid(child, &mut status, 0) };
+        check("child reaped", w == child);
+    }
+    // 队列仍能完成新请求。
+    let mut dst3 = vec![0u8; 256];
+    let mut cb3: libc::aiocb = unsafe { core::mem::zeroed() };
+    cb3.aio_fildes = fd;
+    cb3.aio_buf = dst3.as_mut_ptr() as *mut libc::c_void;
+    cb3.aio_nbytes = dst3.len();
+    cb3.aio_offset = 0;
+    check("aio_read after child exit", unsafe { libc::aio_read(&mut cb3) } == 0);
+    let ts3 = libc::timespec { tv_sec: 3, tv_nsec: 0 };
+    let ok3 = unsafe { libc::aio_suspend([&cb3 as *const libc::aiocb].as_ptr(), 1, &ts3) } == 0;
+    let n3 = unsafe { libc::aio_return(&mut cb3) };
+    check(
+        "queue alive after child exit",
+        ok3 && n3 == dst3.len() as isize && dst3.iter().all(|&b| b == 0x5A),
+    );
+
     unsafe {
         libc::close(fd);
         libc::unlink(path.as_ptr() as *const libc::c_char);

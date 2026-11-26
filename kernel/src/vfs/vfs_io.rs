@@ -283,13 +283,24 @@ pub fn lseek(fdno: usize, offset: i64, whence: u8) -> Result<u64, Errno> {
 
 /// 显式偏移读（异步 I/O worker 用；不改 fd offset，不走 service RPC）。
 pub fn pread(fdno: usize, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-    let snap = fd::snapshot_fd(fdno)?;
+    // 写后缓冲与普通 read 同样处理：同路径未下发的写必须先落地，
+    // 否则异步读会看到旧的页缓存内容（甚至 0 字节 EOF）。
+    let mut snap = fd::snapshot_fd(fdno)?;
     let access = snap.flags & 0x03;
     if access != O_RDONLY && access != O_RDWR {
         return Err(Errno::EACCES);
     }
     if snap.backend.is_service() {
         return Err(Errno::EINVAL);
+    }
+    let flushed = {
+        let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+            .map_err(|_| Errno::EINVAL)?;
+        super::wbuf::flush_path(name)?
+    };
+    if flushed {
+        // 下发是一次写事务 → 节点 id 可能变了，快照必须重取。
+        snap = fd::snapshot_fd(fdno)?;
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;
@@ -303,13 +314,23 @@ pub fn pread(fdno: usize, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
 
 /// 显式偏移写（异步 I/O worker 用；不改 fd offset）。
 pub fn pwrite(fdno: usize, offset: u64, data: &[u8]) -> Result<usize, Errno> {
-    let snap = fd::snapshot_fd(fdno)?;
+    let mut snap = fd::snapshot_fd(fdno)?;
     let access = snap.flags & 0x03;
     if access != O_WRONLY && access != O_RDWR {
         return Err(Errno::EACCES);
     }
     if snap.backend.is_service() {
         return Err(Errno::EINVAL);
+    }
+    // 先把同路径未下发的写落地：否则缓冲稍后 flush 会覆盖本次 pwrite，
+    // 也让写顺序与 POSIX 调用的完成顺序一致。
+    let flushed = {
+        let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
+            .map_err(|_| Errno::EINVAL)?;
+        super::wbuf::flush_path(name)?
+    };
+    if flushed {
+        snap = fd::snapshot_fd(fdno)?;
     }
     let name = core::str::from_utf8(&snap.path[..snap.pathlen as usize])
         .map_err(|_| Errno::EINVAL)?;

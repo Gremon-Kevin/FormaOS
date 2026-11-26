@@ -25,6 +25,8 @@ struct Req {
     id: u64,
     pid: u32,
     tid: u32,
+    /// 提交时的用户页表根（进程身份校验：pid 可能被重用）。
+    page_dir_root: u64,
     fd: usize,
     op: u8,
     offset: u64,
@@ -70,14 +72,19 @@ pub fn submit(
         return Err(crate::syscall::EINVAL);
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = crate::sched::current_pid();
+    // 提交时的页表根：执行阶段用它确认请求仍属于同一进程（pid 可重用）。
+    let page_dir_root =
+        crate::process::with_process(pid, |p| p.page_dir.phys).unwrap_or(0);
     let mut q = QUEUE.lock();
     if q.len() >= AIO_QUEUE_MAX {
         return Err(crate::syscall::EAGAIN);
     }
     q.push(Req {
         id,
-        pid: crate::sched::current_pid(),
+        pid,
         tid: crate::sched::current_tid(),
+        page_dir_root,
         fd,
         op,
         offset,
@@ -131,7 +138,19 @@ fn copy_to_pid(pid: u32, va: u64, data: &[u8]) -> Result<(), i32> {
     .unwrap_or(Err(crate::syscall::EIO))
 }
 
+fn still_owned(req: &Req) -> bool {
+    crate::process::with_process(req.pid, |p| {
+        p.is_alive() && p.page_dir.phys == req.page_dir_root
+    })
+    .unwrap_or(false)
+}
+
 fn finish(req: Req) {
+    // 进程身份校验：请求执行前进程可能已经退出（地址空间释放、fd 槽位
+    // 被复用）。pid 相同但页表根不同 = pid 已重用，直接丢弃。
+    if req.page_dir_root == 0 || !still_owned(&req) {
+        return;
+    }
     let result: i64 = match req.op {
         AIO_READ => {
             let mut buf = alloc::vec![0u8; req.len];
@@ -143,10 +162,17 @@ fn finish(req: Req) {
                 Err(_) => crate::syscall::EIO as i64,
             }
         }
-        AIO_WRITE => match crate::vfs::pwrite(req.fd, req.offset, &req.data) {
-            Ok(n) => n as i64,
-            Err(_) => crate::syscall::EIO as i64,
-        },
+        AIO_WRITE => {
+            // 写会作用在提交时那个 vfd 上：执行前再确认进程仍在（fd 槽位
+            // 在 exit 时释放，被别的进程复用就会写错文件）。
+            if !still_owned(&req) {
+                return;
+            }
+            match crate::vfs::pwrite(req.fd, req.offset, &req.data) {
+                Ok(n) => n as i64,
+                Err(_) => crate::syscall::EIO as i64,
+            }
+        }
         _ => crate::syscall::EINVAL as i64,
     };
     send_cqe(req.completion_port, req.id, result, req.op);

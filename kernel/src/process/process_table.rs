@@ -840,6 +840,9 @@ pub fn exit(pid: u32, code: i32) -> Result<(), &'static str> {
 /// the parent may still `wait()` on the zombie and the scheduler may still
 /// touch the slot until it is reaped.
 pub fn reap(pid: u32) -> Result<i32, &'static str> {
+    // 用户地址空间即将释放：先丢弃该进程未执行的异步 I/O，避免之后
+    // 用陈旧的 fd/用户缓冲做事（fd 槽位也可能已被别的进程复用）。
+    crate::aio::drop_pid(pid);
     let mut procs = table_locked();
     let p = procs
         .iter_mut()
@@ -877,6 +880,8 @@ pub fn reap(pid: u32) -> Result<i32, &'static str> {
 
 /// Release a partially initialized process after fork/exec setup fails.
 pub fn discard(pid: u32) -> Result<(), &'static str> {
+    // 同上：地址空间丢弃前先撤未执行的 AIO 请求。
+    crate::aio::drop_pid(pid);
     let mut procs = table_locked();
     let p = procs
         .iter_mut()
