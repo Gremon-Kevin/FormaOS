@@ -94,6 +94,46 @@ level 5  IPC 表（port/namespace shard）
 5. 动态锁销毁前必须保证无持锁者、无等待者（引用计数）。
 6. runqueue 操作必须在关中断上下文（或本 CPU 任意上下文——中断
    只会延迟不会破坏本 CPU 队列；跨 CPU 操作禁止，SMP 后走 IPI）。
+
+## 7.1 可睡眠等待的唯一协议：park → 复检 → yield
+
+内核里"主动让出直到条件成立"只有一套写法（Mutex/condvar 与内核等待点
+共用）：
+
+1. 在受保护结构里登记等待（Mutex waiter / 端口等待的
+   `ipc_wait_kind`+`ipc_wait_id`）；
+2. `park_current_prepare()`：**只有仍 Running 时**才降级为 Blocked 并清
+   owner。返回 `false` = 唤醒已在窗口内到达（线程已被置 Runnable/入队），
+   此时**绝不能让出**；撤销队列项后回到第 1 步重试；
+3. park 成功后复检条件，已满足则自置 Running + `rq_remove_all` 后继续；
+4. `yield_current()` 真正切走；唤醒方（端口入队扫描 / condvar broadcast）
+   用 `enqueue_woken` 统一置 Runnable 并优先入本核队列。
+
+禁止的旧写法：先手工 `t.state = Blocked`，再在循环里 `yield_current()`。
+那样线程处于"Blocked 但仍在运行"，另一核的唤醒会把它同时排进队列，并在
+原核尚未完成切换时执行同一份内核栈 —— 只在 SMP 下暴露，表现为
+dynlinker/login 偶发读不到文件。
+
+## 7.2 service RPC 仍保留重放（2026-11-27 实测）
+
+把 service RPC 等待改成上面的 park + 原内核栈继续（不重放）后，SMP 下
+`ps` 稳定异常：
+
+- 读 `/State/proc/process` 偶发 `EIO`（迟到回复被丢弃后，INFLIGHT 已被
+  别的调用点清掉，当前调用直接拿到错误）；
+- 紧接着的读会拿到上一条请求的零长度回复（correlation 恰好匹配旧槽），
+  `read_to_string` 得到空串，`ps` 只剩表头。
+
+根因不在等待原语，而在 rpc 层语义：`INFLIGHT` 是**每通道一个**槽，且
+所有进程共用内核回复端口，正确性依赖"重放整条 syscall，重新取快照再
+重试"。因此 service RPC 暂时保留
+
+  「回复端口事件 + 有时间上限的重放」
+
+并把诊断留在这里：`Sched 0x90`（进入等待/实际阻塞）、`0x93`（跨核唤醒）、
+`0x94`（等待超时）。要真正去掉重放，必须先把 INFLIGHT 改成按请求排队 +
+显式取消，属于独立一轮改造。
+
 ## 8. 调试与检测
 - `Mutex::lock_spin` 在 `debug_assertions` 下自旋超 `SPIN_TIMEOUT`
   次即打印 owner (pid/tid) 并 panic —— 死锁当场暴露。

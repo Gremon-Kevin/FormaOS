@@ -775,12 +775,26 @@ fn finish_rpc(which: usize) {
     crate::sync::lockdep::clear_wait((crate::sched::current_pid(), crate::sched::current_tid()));
 }
 
-/// 等待回复端口出现消息：完成槽等待，不重放 syscall。
+/// 等待回复端口出现消息：有界等待 + 重放 syscall。
+///
+/// 为什么仍要重放（2026-11-27 实测结论）：
+/// rpc 引擎的"在途请求"是**每通道一个** INFLIGHT 槽，且所有进程共用内核
+/// 回复端口；调用方靠 correlation + "重放整条 syscall 重新取快照"来收敛。
+/// 把等待换成 park + 原栈继续（不重放）后，SMP 下会看到：
+///   * ps 读 /State/proc/process 偶发 EIO（迟到/被丢弃的回复之后，
+///     INFLIGHT 已由别的调用点清掉，当前调用直接拿到错误）；
+///   * 下一次读拿到上一条请求的零长度回复（correlation 恰好匹配旧槽），
+///     read_to_string 得到空串，ps 只剩表头。
+/// 这不是等待原语的问题，而是 rpc 层依赖"重启即重来"的语义。要真正去掉
+/// 重放，必须先把 INFLIGHT 改成每请求队列 + 显式取消，属于独立一轮改造。
+/// 因此这里保留重放，只把诊断（Sched 0x90/0x93/0x94）留给下一轮定位。
 unsafe fn svc_wait_reply(reply: u32, which: usize) -> Result<(), Errno> {
     svc_wait_reply_max(reply, 1000, which)
 }
 
 unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result<(), Errno> {
+    svc_diag::count(svc_diag::WAITS);
+    svc_diag::seen(1, crate::sched::current_pid(), crate::sched::current_tid(), which);
     if crate::ipc_port::port_has_message(reply) {
         clear_svc_wait();
         return Ok(());
@@ -793,14 +807,13 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
         let mut procs = crate::process::table_locked();
         if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
             if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                if t.svc_wait_since != 0
-                    && now_t.saturating_sub(t.svc_wait_since) > max_ticks
-                {
+                if t.svc_wait_since != 0 && now_t.saturating_sub(t.svc_wait_since) > max_ticks {
                     t.svc_wait_since = 0;
                     t.sleep_until = 0;
                     t.ipc_wait_kind = 0;
                     t.ipc_wait_id = 0;
                     t.state = crate::process::ThreadState::Running;
+                    svc_diag::timeout(pid, tid, which);
                     return Err(Errno::EIO);
                 }
                 if t.svc_wait_since == 0 {
@@ -809,6 +822,7 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
                 let cap_ns = crate::time::deadline_ns_from_ticks(
                     t.svc_wait_since.saturating_add(max_ticks),
                 );
+                // 单次睡眠上限 10ms：醒来重放一次，顺便重查端口/超时起点。
                 deadline = crate::time::now_ns().saturating_add(10_000_000).min(cap_ns);
                 t.sleep_until = deadline;
                 t.state = crate::process::ThreadState::Blocked;
@@ -819,6 +833,7 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
             }
         }
     }
+    // 丢失唤醒防线：回复可能在"检查端口"与"置 Blocked"之间到达。
     if crate::ipc_port::port_has_message(reply) {
         crate::timer::cancel_for(pid, tid);
         crate::sched::rq_remove_all(pid, tid);
@@ -837,10 +852,86 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
     if let Some(owner) = service_owner(which) {
         crate::sync::lockdep::note_wait((pid, tid), (owner, 0));
     }
+    svc_diag::seen(2, pid, tid, which);
     crate::sched::arm_timer_deadline_ns(deadline);
     let _nr = crate::syscall::block_and_restart_syscall();
+    svc_diag::count(svc_diag::REPLAYS);
     crate::syscall::set_replay_nr(_nr as u32);
     Err(Errno::EIO)
+}
+
+/// service RPC 等待诊断：只统计、不做策略。串口可见（有上限），
+/// 便于在 SMP 下确认"跨核完成/重复入队/丢失唤醒"是否真实存在。
+pub mod svc_diag {
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    pub const WAITS: usize = 0;
+    pub const REPLAYS: usize = 1;
+    pub const CROSS_CPU: usize = 2;
+    pub const TIMEOUTS: usize = 3;
+    pub const LANES: usize = 4;
+
+    static COUNTS: [AtomicU32; LANES] = [
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+        AtomicU32::new(0),
+    ];
+
+    pub fn count(lane: usize) {
+        if lane < LANES {
+            COUNTS[lane].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn get(lane: usize) -> u32 {
+        COUNTS.get(lane).map(|c| c.load(Ordering::Relaxed)).unwrap_or(0)
+    }
+
+    /// 前 16 次进入等待：证明无重放等待路径确实被服务 RPC 走到。
+    /// `b` 的高 32 位是阶段（1=进入，2=需要真正 park），低 32 位是通道。
+    pub fn seen(stage: u32, pid: u32, tid: u32, which: usize) {
+        static SHOWN: AtomicU32 = AtomicU32::new(0);
+        let n = SHOWN.fetch_add(1, Ordering::Relaxed);
+        // 早期启动阶段的串口可能还没起来；除了前 8 次，再按 512 次采样，
+        // 保证"启动后是否还在走无重放等待"可见。
+        if n < 8 || (n % 512 == 0 && n / 512 < 8) {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x90,
+                ((pid as u64) << 32) | tid as u64,
+                ((stage as u64) << 32) | which as u64,
+                crate::percpu::cpu_id() as u64,
+            );
+        }
+    }
+
+    /// 跨核唤醒（端口扫描在 cpu B 唤醒最后运行在 cpu A 的 RPC 等待者）。
+    pub fn cross_cpu(pid: u32, tid: u32, from_cpu: u32, to_cpu: u32) {
+        let n = COUNTS[CROSS_CPU].fetch_add(1, Ordering::Relaxed);
+        if n < 32 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x93,
+                ((pid as u64) << 32) | tid as u64,
+                from_cpu as u64,
+                to_cpu as u64,
+            );
+        }
+    }
+
+    pub fn timeout(pid: u32, tid: u32, which: usize) {
+        let n = COUNTS[TIMEOUTS].fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            crate::diag::emit(
+                crate::diag::Domain::Sched,
+                0x94,
+                ((pid as u64) << 32) | tid as u64,
+                which as u64,
+                crate::time::ticks(),
+            );
+        }
+    }
 }
 
 /// 清掉 RPC 等待起点（成功拿到回复时调用，避免下次等待被旧时间戳误判超时）。

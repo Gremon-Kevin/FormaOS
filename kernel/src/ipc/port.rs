@@ -870,6 +870,16 @@ fn wake_port_waiters_impl(id: Option<u32>) {
                 None => true, // pty 通配：槽位重开后 id 不可信
             };
             if t.state == ThreadState::Blocked && kind_ok && (id_match || poll_any) {
+                // 跨核完成诊断：service RPC 等待者最后运行在别的核，由本核
+                // 的回复入队唤醒。用来区分"丢失唤醒"和"跨核调度延迟"。
+                if t.ipc_wait_kind == 7 && t.last_cpu as u32 != me {
+                    crate::service_fs::svc_diag::cross_cpu(
+                        p.pid,
+                        t.tid,
+                        t.last_cpu as u32,
+                        me,
+                    );
+                }
                 // IPC 优先级提升：短等待给更高 boost。
                 // dt < 1 tick (<10ms): boost=16; 1-4 tick (10-50ms): boost=8; >50ms: 0。
                 let dt = now.saturating_sub(t.ipc_block_tick);
