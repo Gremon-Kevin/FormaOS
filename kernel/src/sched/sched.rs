@@ -3025,6 +3025,200 @@ pub fn yield_current() {
     }
 }
 
+/// 内核栈内阻塞：保存当前内核上下文并切到下一个就绪线程；被唤醒后从
+/// 本函数返回，调用点继续执行（**不重放 syscall**）。
+///
+/// 与 `yield_current()` 的区别：不把用户 TrapFrame 写成恢复点，而是把
+/// 内核 RSP 存进一个 `cs=0x08` 的合成 TrapFrame，唤醒时经同一出口 iretq
+/// 回来（`kti_return_frame` 对 ring0 帧不切 CR3）。
+///
+/// 调用前必须：
+///   * `park_current_prepare()` 成功（state=Blocked、已出队）；
+///   * 等待条件已登记（端口等待的 kind/wait_id）；
+///   * `mark_transit_switch()` 已标在本线程上（防止别的核在切换完成前用它
+///     的旧 TrapFrame 恢复）。
+pub fn park_kernel_switch() {
+    let (pid, tid) = (current_pid(), current_tid());
+    let own_frame = match process::with_thread(pid, tid, |t| {
+        if t.kernel_stack_top != 0 {
+            t.kernel_stack_top - core::mem::size_of::<crate::idt::TrapFrame>() as u64
+        } else {
+            0
+        }
+    }) {
+        Some(f) => f,
+        None => return,
+    };
+    if own_frame == 0 {
+        return;
+    }
+    let cpu = crate::percpu::cpu_id();
+    loop {
+        if let Some((to_pid, to_tid)) = next_runnable() {
+            if to_pid == pid && to_tid == tid {
+                // 自己被重新认领：撤回停驻，按 Running 继续。
+                unpark(cpu);
+                cancel_transit_switch();
+                return;
+            }
+            if activate_kernel_switch(own_frame, to_pid, to_tid) {
+                return;
+            }
+            continue;
+        }
+        // 本核没有就绪线程：睡到下一个中断再选（与 idle 同一纪律）。
+        if claim_current(pid, tid) {
+            unpark(cpu);
+            cancel_transit_switch();
+            return;
+        }
+        park_on_stack(pid, tid, cpu);
+        crate::percpu::set_in_idle(true);
+        if with_rq(cpu, |q| q.count) > 0 {
+            crate::percpu::set_in_idle(false);
+            unpark(cpu);
+            continue;
+        }
+        heal_stuck_timer_eoi();
+        unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)); }
+        crate::percpu::set_in_idle(false);
+        unpark(cpu);
+    }
+}
+
+/// 标记"本核正切出这条线程"（§12.68 的 in_transit）：别的核在切换完成前
+/// 不得用它的旧帧恢复。必须在 park 之前调用。
+pub fn mark_transit_switch() {
+    let me = crate::percpu::cpu_id();
+    clear_in_transit(me);
+    let pid = current_pid();
+    let tid = current_tid();
+    let _ = process::with_thread(pid, tid, |t| {
+        t.in_transit = true;
+        t.transit_cpu = (me as u8).saturating_add(1);
+    });
+}
+
+/// 撤回 `mark_transit_switch`（没有真正切走时）。
+pub fn cancel_transit_switch() {
+    let me = (crate::percpu::cpu_id() as u8).saturating_add(1);
+    let pid = current_pid();
+    let tid = current_tid();
+    let _ = process::with_thread(pid, tid, |t| {
+        if t.in_transit && t.transit_cpu == me {
+            t.in_transit = false;
+            t.transit_cpu = 0;
+        }
+    });
+}
+
+/// 激活一个线程并把当前内核上下文切走。返回 true = 本线程被恢复后从
+/// `park_kernel_switch` 继续；false = 目标不可用，调用方重试。
+fn activate_kernel_switch(own_frame: u64, pid: u32, tid: u32) -> bool {
+    let mut procs = process::table_locked();
+    // 切出线程的 FPU 状态（与 activate_and_restore 一致）。
+    {
+        let (out_pid, out_tid) = (current_pid(), current_tid());
+        if out_pid == pid && out_tid == tid {
+            return false;
+        }
+        let cr0: u64;
+        unsafe { core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nostack, nomem)); }
+        if cr0 & 8 == 0 {
+            if let Some(p) = procs.iter_mut().find(|p| p.pid == out_pid) {
+                if let Some(t) = p.threads.iter_mut().find(|t| t.tid == out_tid) {
+                    unsafe { fpu_save(&mut t.fpu_state); }
+                    t.fpu_valid = true;
+                }
+            }
+        }
+    }
+    let mut to_frame: u64 = 0;
+    let mut to_fs_base: u64 = 0;
+    let mut target_pd = vmm::UserPageDir::invalid();
+    if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
+        let deliverable = p.sig_pending & !p.sig_blocked;
+        let _ = deliverable;
+        if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
+            let me_tag = (crate::percpu::cpu_id() as u8).saturating_add(1);
+            let claimed_by_me =
+                matches!(t.state, ThreadState::Running) && t.owner_cpu == me_tag;
+            if !matches!(t.state, ThreadState::Runnable) && !claimed_by_me {
+                return false;
+            }
+            if t.in_transit {
+                return false;
+            }
+            if let Some(c) = parked_elsewhere(packed_tid(pid, tid), crate::percpu::cpu_id()) {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue_on(c, pid, tid, ep, t.vruntime);
+                crate::apic::send_ipi(c as u8);
+                return false;
+            }
+            if current_elsewhere(packed_tid(pid, tid), crate::percpu::cpu_id()).is_some() {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue(pid, tid, ep, t.vruntime);
+                return false;
+            }
+            if t.state == ThreadState::Running && t.owner_cpu != 0 && t.owner_cpu != me_tag {
+                let ep = t.priority.saturating_add(t.prio_boost);
+                rq_enqueue(pid, tid, ep, t.vruntime);
+                return false;
+            }
+            if t.kstack_rsp == 0 || t.kernel_stack_top == 0 {
+                return false;
+            }
+            {
+                let fr = t.kstack_rsp as *const crate::idt::TrapFrame;
+                let (rip, cs) = unsafe { ((*fr).rip, (*fr).cs) };
+                if !crate::idt::code_ptr_valid(rip, cs) {
+                    let ep = t.priority.saturating_add(t.prio_boost);
+                    rq_enqueue(pid, tid, ep, t.vruntime);
+                    return false;
+                }
+            }
+            t.state = ThreadState::Running;
+            t.owner_cpu = me_tag;
+            t.last_switch_ticks = crate::time::ticks();
+            t.last_sched_tick = crate::time::ticks();
+            t.last_cpu = crate::percpu::cpu_id() as u8;
+            to_frame = t.kstack_rsp;
+            to_fs_base = t.user_fs_base;
+            let kstk = t.kernel_stack_top;
+            if kstk != 0 {
+                gdt::set_kernel_stack(kstk);
+                crate::syscall::set_current_trapframe(
+                    kstk - core::mem::size_of::<crate::idt::TrapFrame>() as u64,
+                );
+            }
+            let c = crate::percpu::cpu_id() as usize;
+            if c < crate::gdt::MAX_CPUS {
+                CUR_KSTACK[c].store(t.kernel_stack_phys, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        p.state = ProcState::Running;
+        target_pd = p.page_dir;
+    }
+    drop(procs);
+    if to_frame == 0 || !target_pd.is_valid() {
+        return false;
+    }
+    if target_pd.is_valid() {
+        vmm::switch_pd(&target_pd);
+    }
+    set_current(pid, tid);
+    unsafe {
+        if to_fs_base != crate::percpu::rdmsr(crate::percpu::IA32_FS_BASE) {
+            crate::percpu::wrmsr(crate::percpu::IA32_FS_BASE, to_fs_base);
+        }
+        cr0_set_ts();
+    }
+    crate::sync::lockdep::on_context_switch();
+    unsafe { crate::kti::forma_kernel_switch_to_frame(own_frame, to_frame) };
+    true
+}
+
+
 /// 阻塞当前线程到 dl ticks(带兜底定时器唤醒)。供"内核态等待事件"的
 /// 阻塞路径使用(MSC 传输完成、blkcache 门等):进程表锁内标记 Blocked +
 /// 注册定时器(无丢失唤醒窗口),出队后直接切走。定时器到期或显式

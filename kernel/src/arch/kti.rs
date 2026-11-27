@@ -68,6 +68,69 @@ pub unsafe fn return_to_frame(rsp: u64) -> ! {
     )
 }
 
+// ---------------------------------------------------------------------------
+// 内核栈恢复（service RPC 的无重放等待）
+//
+// 普通阻塞只能"回退用户 RIP、重放 syscall"，因为 `kstack_rsp` 是 TrapFrame
+// 指针。这里补上另一半能力：把**内核上下文**保存成一个 `cs=0x08` 的
+// TrapFrame，唤醒时仍走统一出口（`kti_return_frame` 对 ring0 帧只弹寄存器
+// + iretq，不切 CR3），从而在内核里继续执行调用点之后的代码。
+//
+// 帧布局见 `TrapFrame`：r15..rax 是 15 个寄存器，随后 int_no/err，再往后是
+// rip/cs/rflags/rsp/ss。
+// ---------------------------------------------------------------------------
+core::arch::global_asm!(
+    ".text",
+    ".global forma_kernel_switch_to_frame",
+    "forma_kernel_switch_to_frame:",
+    // rdi = 自己的恢复帧, rsi = 目标线程的帧
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    // 保存的 RSP 指向这 6 个寄存器，紧邻其上是 call 压的返回地址。
+    "    mov rax, rsp",
+    "    pushfq",
+    "    pop rcx",
+    "    cli",
+    // 顺序有讲究：先写 rsp/rax，最后写 rip。任何"写了一半"的帧都会被
+    // activate 路径的 code_ptr_valid(rip, cs) 判为非法并拒绝恢复。
+    "    mov [rdi + 112], rax",   // rax 槽 = 恢复后的 RSP（供 trampoline 用）
+    "    mov [rdi + 160], rax",   // iretq 的 RSP（同特权级可能被弹出）
+    "    mov [rdi + 152], rcx",   // rflags（保留调用时的 IF）
+    "    mov qword ptr [rdi + 168], 0x10", // ss = KERNEL_DATA_SEL
+    "    mov qword ptr [rdi + 120], 0",    // int_no
+    "    mov qword ptr [rdi + 128], 0",    // err
+    "    mov qword ptr [rdi + 144], 0x08", // cs = KERNEL_CODE_SEL
+    "    lea rcx, [rip + forma_kernel_resume_iret]",
+    "    mov [rdi + 136], rcx",   // rip 最后写
+    // 切到目标帧，交给唯一出口（ring0 帧：不切 CR3，直接 iretq）。
+    "    mov rsp, rsi",
+    "    jmp kti_return_frame",
+    ".global forma_kernel_resume_iret",
+    "forma_kernel_resume_iret:",
+    // 由 iretq 进入：rax = 保存的 RSP（帧里的 rax 槽）。
+    "    mov rsp, rax",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+);
+
+extern "C" {
+    /// 保存当前内核上下文到 `own_frame`，然后切换到 `target_frame` 继续执行
+    /// （目标可以是 ring0 恢复帧，也可以是用户 TrapFrame）。
+    /// 自己被唤醒并恢复时，从本调用点返回。
+    pub fn forma_kernel_switch_to_frame(own_frame: u64, target_frame: u64);
+    pub fn forma_kernel_resume_iret();
+}
+
+
 /// `rip` 是否落在入口/出口代码（`.text.kti`）里。
 pub fn in_entry_text(rip: u64) -> bool {
     let start = (&raw const __kti_text_start) as u64;

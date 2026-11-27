@@ -9,10 +9,10 @@
 // PortSend(**本次请求私有的**回复端口) 能力；服务处理后经该能力发回响应
 // 记录（RecordHeader.correlation 原样回带，内核兜底自检）。
 //
-// 同步语义：每个请求一条私有回复端口；在途请求按线程记账（Flight），
-// 重放 syscall 时复用原端口继续等（不重发）。等待本身仍是"有上限的
-// 阻塞 + 重放"——本内核只能从用户 trap 帧恢复执行（见 CONCURRENCY.md
-// §7.2/§7.3），内核里阻塞后无法在原内核栈继续。
+// 同步语义：每个请求一条私有回复端口；在途请求按线程记账（Flight）。
+// 等待使用**内核栈恢复**：把内核 RSP 存进一个 cs=0x08 的合成 TrapFrame，
+// 回复入队唤醒后经统一出口 iretq 回内核，在本 syscall 的原栈继续解析响应，
+// **不重放 syscall**（见 CONCURRENCY.md §7.2/§7.3）。
 //
 // ctl（按需驱动启动）为单向通知：devmgr 直接 port_send 到 "svc:ctl"，
 // 不经过本模块（无回复）。
@@ -62,8 +62,8 @@ static NEXT_CORR: AtomicU64 = AtomicU64::new(1);
 ///   * 迟到响应只会落在一个已经关闭/无人读的端口上，不会污染别人的调用；
 ///   * correlation 只用于兜底自检（同一端口只可能有一条响应）。
 ///
-/// syscall 重放会重新进入 `rpc()`：靠这条记录找到原回复端口继续等，**不会
-/// 重新发请求**（否则写操作会执行两次）。
+/// syscall 不再重放；这条记录保证同一线程同一时刻只有一个在途请求，
+/// 并且等待/解析始终指向它自己的回复端口。
 #[derive(Clone)]
 struct Flight {
     pid: u32,
@@ -810,19 +810,19 @@ fn parse_response(data: &[u8], out: &mut [u8], expect_corr: Option<u64>) -> Resu
     Ok((st, n))
 }
 
-/// 等待回复端口出现消息：有界等待 + 重放 syscall。
+/// 等待回复端口出现消息：内核栈内阻塞，不重放 syscall。
 ///
-/// 为什么仍要重放（2026-11-27 架构结论）：
-/// 本内核的线程恢复点只有一个——**用户 trap 帧**（`kstack_rsp` 指向
-/// TrapFrame，调度激活路径会校验 `rip/cs` 并 iretq 回用户态）。所以内核里
-/// 的阻塞等待本质上只能"回退用户 RIP，重放整条 syscall"；不存在"保存内核
-/// RSP、醒来继续当前内核栈"的切换原语。现场验证：在 service RPC 等待里
-/// park 后 `open()` 返回 5（= SYS_OPEN 号）——用户 RIP 已越过 syscall 指令、
-/// rax 仍是 syscall 号，内核后半段（安装 fd）永远不会执行。
+/// 本请求有独占的回复端口（Flight），所以这里只等服务把响应发回来：
+///   1. 登记 (kind=7, reply, 死线) 并 park（state=Blocked、出队）；
+///   2. 调用 park_kernel_switch() 把内核 RSP 存进一个 cs=0x08 的合成
+///      TrapFrame 后切走；
+///   3. 回复入队时端口唤醒路径置 Runnable；被调度回来时经统一出口 iretq
+///      到 forma_kernel_resume_iret，恢复内核栈并从第 2 步之后继续。
 ///
-/// 因此这里保留重放；在途请求按线程记账（`Flight`）并且每个请求有私有
-/// 回复端口，重放时找到原端口继续等，不会重发请求、也不会抢别人的回复。
+/// 切走会覆盖内核栈顶的**用户** TrapFrame（合成帧占同一槽位），因此在第一
+/// 次切走前把用户帧拷到本函数栈上，每次恢复后写回。
 unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result<(), Errno> {
+    use crate::idt::TrapFrame;
     svc_diag::count(svc_diag::WAITS);
     svc_diag::seen(1, crate::sched::current_pid(), crate::sched::current_tid(), which);
     if crate::ipc_port::port_has_message(reply) {
@@ -832,62 +832,78 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
     let pid = crate::sched::current_pid();
     let tid = crate::sched::current_tid();
     let now_t = crate::time::ticks();
-    let mut deadline = 0u64;
-    {
-        let mut procs = crate::process::table_locked();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                if t.svc_wait_since != 0 && now_t.saturating_sub(t.svc_wait_since) > max_ticks {
-                    t.svc_wait_since = 0;
-                    t.sleep_until = 0;
-                    t.ipc_wait_kind = 0;
-                    t.ipc_wait_id = 0;
-                    t.state = crate::process::ThreadState::Running;
-                    svc_diag::timeout(pid, tid, which);
-                    return Err(Errno::EIO);
-                }
-                if t.svc_wait_since == 0 {
-                    t.svc_wait_since = now_t;
-                }
-                let cap_ns = crate::time::deadline_ns_from_ticks(
-                    t.svc_wait_since.saturating_add(max_ticks),
-                );
-                // 单次睡眠上限 10ms：醒来重放一次，顺便重查端口/超时起点。
-                deadline = crate::time::now_ns().saturating_add(10_000_000).min(cap_ns);
-                t.sleep_until = deadline;
-                t.state = crate::process::ThreadState::Blocked;
-                t.ipc_wait_kind = 7;
-                t.ipc_wait_id = reply;
-                crate::timer::cancel_for(pid, tid);
-                crate::timer::add(deadline, pid, tid);
-            }
-        }
-    }
-    // 丢失唤醒防线：回复可能在"检查端口"与"置 Blocked"之间到达。
-    if crate::ipc_port::port_has_message(reply) {
-        crate::timer::cancel_for(pid, tid);
-        crate::sched::rq_remove_all(pid, tid);
-        let mut procs = crate::process::table_locked();
-        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid) {
-            if let Some(t) = p.threads.iter_mut().find(|t| t.tid == tid) {
-                t.sleep_until = 0;
-                t.svc_wait_since = 0;
-                t.ipc_wait_kind = 0;
-                t.ipc_wait_id = 0;
-                t.state = crate::process::ThreadState::Running;
-            }
-        }
-        return Ok(());
-    }
+    let cap_ns = crate::time::deadline_ns_from_ticks(now_t.saturating_add(max_ticks));
+    let _ = crate::process::with_thread(pid, tid, |t| {
+        t.svc_wait_since = now_t;
+    });
     if let Some(owner) = service_owner(which) {
         crate::sync::lockdep::note_wait((pid, tid), (owner, 0));
     }
-    svc_diag::seen(2, pid, tid, which);
-    crate::sched::arm_timer_deadline_ns(deadline);
-    let _nr = crate::syscall::block_and_restart_syscall();
-    svc_diag::count(svc_diag::REPLAYS);
-    crate::syscall::set_replay_nr(_nr as u32);
-    Err(Errno::EIO)
+
+    // 用户 TrapFrame 备份（切走后槽位被合成帧覆盖）。
+    let frame_ptr = crate::percpu::current_trapframe();
+    let mut user_frame: TrapFrame = unsafe { core::mem::zeroed() };
+    if frame_ptr != 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame_ptr as *const TrapFrame,
+                &mut user_frame as *mut TrapFrame,
+                1,
+            );
+        }
+    }
+
+    loop {
+        if crate::ipc_port::port_has_message(reply) {
+            clear_svc_wait();
+            return Ok(());
+        }
+        if crate::time::now_ns() >= cap_ns {
+            svc_diag::timeout(pid, tid, which);
+            clear_svc_wait();
+            return Err(Errno::EIO);
+        }
+        // 登记等待元数据（端口入队扫描按 kind=7 + wait_id 精确唤醒）。
+        let _ = crate::process::with_thread(pid, tid, |t| {
+            t.ipc_wait_kind = 7;
+            t.ipc_wait_id = reply;
+            t.sleep_until = cap_ns;
+        });
+        crate::timer::cancel_for(pid, tid);
+        crate::timer::add(cap_ns, pid, tid);
+        crate::sched::arm_timer_deadline_ns(cap_ns);
+
+        // park 前先标 in_transit：别的核在切换完成前不得用旧帧恢复本线程。
+        crate::sched::mark_transit_switch();
+        if !crate::sched::park_current_prepare() {
+            // 唤醒已先到：线程已是 Runnable/入队，撤销标记后重试。
+            crate::sched::cancel_transit_switch();
+            continue;
+        }
+        // park 与真正切走之间：回复可能已到，先自检，避免白切一次。
+        if crate::ipc_port::port_has_message(reply) {
+            let _ = crate::process::with_thread(pid, tid, |t| {
+                t.state = crate::process::ThreadState::Running;
+            });
+            crate::sched::rq_remove_all(pid, tid);
+            crate::sched::cancel_transit_switch();
+            clear_svc_wait();
+            return Ok(());
+        }
+        svc_diag::seen(2, pid, tid, which);
+        crate::sched::park_kernel_switch();
+        // 被唤醒并恢复到这里：把用户帧写回栈顶槽位，继续本 syscall。
+        if frame_ptr != 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    &user_frame as *const TrapFrame,
+                    frame_ptr as *mut TrapFrame,
+                    1,
+                );
+                crate::syscall::set_current_trapframe(frame_ptr);
+            }
+        }
+    }
 }
 
 /// service RPC 等待诊断：只统计、不做策略。串口可见（有上限），
@@ -896,7 +912,7 @@ pub mod svc_diag {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     pub const WAITS: usize = 0;
-    pub const REPLAYS: usize = 1;
+    pub const PARK_SWITCH: usize = 1;
     pub const CROSS_CPU: usize = 2;
     pub const TIMEOUTS: usize = 3;
     pub const LANES: usize = 4;

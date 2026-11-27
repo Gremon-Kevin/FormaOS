@@ -258,13 +258,13 @@ VFS 硬编码 `FsBackend::Redox`，一致性矩阵复杂。未修。
 
 **E5. `/dev` `/sys` 是内核 VFS 对用户服务的同步 RPC。**  
 已优化（2026-11-26/27）：stat/exists/is_dir/open_check 的 50 tick
-短 TTL 缓存；RPC 改为**每个请求一条私有回复端口**，在途请求按线程记账
-（`Flight`），多进程/多线程可在同一通道并发调用，迟到响应不会再串到
-别人的调用。等待仍是"回复端口事件 + 有上限重放"——2026-11-27 证实
-本内核的线程恢复点只有用户 trap 帧（`kstack_rsp` 是 TrapFrame 指针），
-内核里 park 后无法在原内核栈继续；强行不重放会让 `open()` 返回 syscall
-号（5）。诊断：`Sched 0x90`（等待/阻塞）、`0x93`（跨核唤醒）、`0x94`
-（等待超时）。详见 `docs/architecture/CONCURRENCY.md` §7.2/§7.3。
+短 TTL 缓存；每个请求一条**私有回复端口**，在途请求按线程记账
+（`Flight`），多进程/多线程可并发调用，迟到响应不会串到别人的调用。
+等待已改为**不重放**：新增内核栈恢复原语（把内核 RSP 存进合成 ring0
+TrapFrame，唤醒时经统一出口 iretq 回内核继续执行，见
+`docs/architecture/CONCURRENCY.md` §7.2）。诊断：`Sched 0x90`（等待/阻塞）、
+`0x93`（跨核唤醒）、`0x94`（超时）、`Vfs 0x55/0x56`（服务未发布 /
+open_check 失败）。
 
 **E6. 目录项与 stat 是假的 POSIX。**  
 已修（2026-11-25/26）：新增 `SYS_STATX/FSTATX/FSTATATX`（稳定 ino、nlink、
@@ -645,10 +645,10 @@ asynctest / statprobe` 8/8 PASS；`node build.js check` 通过。
       recovery 控制台**（F8 或串口 `R`，命令：boot/menu/reboot/shutdown/
       cat/clear），在内核加载失败时自动进入；它不依赖内核/rootfs。
     - **service RPC**：每个请求一条私有回复端口，在途请求按线程记账
-      （`Flight`）；等待仍是"回复端口事件 + 有上限重放"。本内核的线程
-      恢复点只有用户 trap 帧，内核里阻塞无法在原栈继续，因此不重放不可行
-      （详见 `docs/architecture/CONCURRENCY.md` §7.2）。另有元数据短 TTL
-      缓存；诊断事件 `Sched 0x90/0x93/0x94` 保留。
+      （`Flight`）；等待走**内核栈恢复**（合成 ring0 TrapFrame + 保存的
+      内核 RSP），回复到达后在内核原栈继续解析，**不重放 syscall**。
+      另有元数据短 TTL 缓存；诊断事件 `Sched 0x90/0x93/0x94`、
+      `Vfs 0x55/0x56` 保留。
     - **异步文件 I/O**：`SYS_AIO_SUBMIT/CANCEL/POLL`，显式 offset 的
       read/write；提交时写数据拷入内核，完成记录
       `[id][result][op]` 发到 completion port。空闲 CPU 和 `aio_poll`
