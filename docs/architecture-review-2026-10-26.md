@@ -258,15 +258,13 @@ VFS 硬编码 `FsBackend::Redox`，一致性矩阵复杂。未修。
 
 **E5. `/dev` `/sys` 是内核 VFS 对用户服务的同步 RPC。**  
 已优化（2026-11-26/27）：stat/exists/is_dir/open_check 的 50 tick
-短 TTL 缓存；等待仍是"回复端口事件 + 有上限重放"。2026-11-27 试过
-不重放（park 当前线程、回复入队唤醒后在原内核栈继续解析），并行跑通了
-`hello/forktest/sysfuzz`，但 `ps` 读 `/State/proc/process` 稳定异常：
-先偶发 `EIO`，随后一次读拿到上一条请求的零长度回复（correlation 命中
-旧槽），`ps` 只剩表头。根因是 rpc 层 `INFLIGHT` 为**每通道单槽**且所有
-进程共用回复端口，正确性依赖"重启 syscall 重新取快照"。因此已回退到
-有界重放，并保留诊断：`Sched 0x90`（等待/阻塞）、`0x93`（跨核唤醒）、
-`0x94`（等待超时）。要真正去掉重放，必须先把 INFLIGHT 改成按请求排队
-+ 显式取消。
+短 TTL 缓存；RPC 改为**每个请求一条私有回复端口**，在途请求按线程记账
+（`Flight`），多进程/多线程可在同一通道并发调用，迟到响应不会再串到
+别人的调用。等待仍是"回复端口事件 + 有上限重放"——2026-11-27 证实
+本内核的线程恢复点只有用户 trap 帧（`kstack_rsp` 是 TrapFrame 指针），
+内核里 park 后无法在原内核栈继续；强行不重放会让 `open()` 返回 syscall
+号（5）。诊断：`Sched 0x90`（等待/阻塞）、`0x93`（跨核唤醒）、`0x94`
+（等待超时）。详见 `docs/architecture/CONCURRENCY.md` §7.2/§7.3。
 
 **E6. 目录项与 stat 是假的 POSIX。**  
 已修（2026-11-25/26）：新增 `SYS_STATX/FSTATX/FSTATATX`（稳定 ino、nlink、
@@ -646,11 +644,11 @@ asynctest / statprobe` 8/8 PASS；`node build.js check` 通过。
       （`echo/recovery/retry/reboot/poweroff`）。另有一套 **bootloader 内嵌
       recovery 控制台**（F8 或串口 `R`，命令：boot/menu/reboot/shutdown/
       cat/clear），在内核加载失败时自动进入；它不依赖内核/rootfs。
-    - **service RPC**：回复端口事件 + 有上限重放；新增元数据短 TTL 缓存。
-      2026-11-27 的不重放实验（park + 原栈继续）在 SMP 下会让 `ps` 读
-      `/State/proc/process` 拿到 EIO/零长度旧回复，已回退；原因记录在
-      `docs/architecture/CONCURRENCY.md` §7.2。诊断事件
-      `Sched 0x90/0x93/0x94`（等待/阻塞、跨核唤醒、超时）保留。
+    - **service RPC**：每个请求一条私有回复端口，在途请求按线程记账
+      （`Flight`）；等待仍是"回复端口事件 + 有上限重放"。本内核的线程
+      恢复点只有用户 trap 帧，内核里阻塞无法在原栈继续，因此不重放不可行
+      （详见 `docs/architecture/CONCURRENCY.md` §7.2）。另有元数据短 TTL
+      缓存；诊断事件 `Sched 0x90/0x93/0x94` 保留。
     - **异步文件 I/O**：`SYS_AIO_SUBMIT/CANCEL/POLL`，显式 offset 的
       read/write；提交时写数据拷入内核，完成记录
       `[id][result][op]` 发到 completion port。空闲 CPU 和 `aio_poll`

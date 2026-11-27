@@ -114,25 +114,39 @@ level 5  IPC 表（port/namespace shard）
 原核尚未完成切换时执行同一份内核栈 —— 只在 SMP 下暴露，表现为
 dynlinker/login 偶发读不到文件。
 
-## 7.2 service RPC 仍保留重放（2026-11-27 实测）
+## 7.2 恢复点只有用户 trap 帧 → 内核阻塞只能重放
 
-把 service RPC 等待改成上面的 park + 原内核栈继续（不重放）后，SMP 下
-`ps` 稳定异常：
+`kstack_rsp` 在语义上是 **TrapFrame 指针**：`activate_and_restore` 会校验
+`(*kstack_rsp).rip/cs` 并用它 iretq 回用户态（`pick_next` 同理）。也就是说
+本内核**没有**"保存内核 RSP、醒来继续当前内核栈"的切换原语；从内核里的
+阻塞点被唤醒时，唯一能恢复的位置是用户态 trap 帧。
 
-- 读 `/State/proc/process` 偶发 `EIO`（迟到回复被丢弃后，INFLIGHT 已被
-  别的调用点清掉，当前调用直接拿到错误）；
-- 紧接着的读会拿到上一条请求的零长度回复（correlation 恰好匹配旧槽），
-  `read_to_string` 得到空串，`ps` 只剩表头。
+这解释了一个实测现象（2026-11-27）：把 service RPC 等待从"重放"改成
+"park 后在原栈继续"后，`open("/State/proc/process")` 固定返回 **5**
+（= `SYS_OPEN` 的号）——被唤醒时用户 RIP 已越过 `syscall` 指令、rax 仍是
+syscall 号，内核后半段（安装 fd）永远不会执行。后续 `read` 自然 EBADF。
+这不是等待原语写错，而是恢复点语义决定的。
 
-根因不在等待原语，而在 rpc 层语义：`INFLIGHT` 是**每通道一个**槽，且
-所有进程共用内核回复端口，正确性依赖"重放整条 syscall，重新取快照再
-重试"。因此 service RPC 暂时保留
+结论：内核里的阻塞等待**必须**走
+`block_and_restart_syscall()`（回退用户 RIP → 重放 syscall）。
+Mutex/condvar 之所以能在内核里 park，是因为它们的调用点允许"返回用户态
+后重试"或本身就在可重入路径上；service RPC 的"发送 → 解析响应"不能重来，
+所以它在 rpc 层用下列方式保证重放安全：
 
-  「回复端口事件 + 有时间上限的重放」
+## 7.3 service RPC：按线程在途记录 + 私有回复端口
 
-并把诊断留在这里：`Sched 0x90`（进入等待/实际阻塞）、`0x93`（跨核唤醒）、
-`0x94`（等待超时）。要真正去掉重放，必须先把 INFLIGHT 改成按请求排队 +
-显式取消，属于独立一轮改造。
+`/dev` `/sys` RPC 的每个请求都新建一条**私有回复端口**（请求帧的
+`caps[0]` 携带其 PortSend 能力，服务只能回到请求者自己的端口）。在途请求
+按 `(pid, tid, kernel_stack_top)` 记账（`Flight`），保存 corr、op/offset/
+path、回复端口与起始 tick：
+
+- 重放进入 `rpc()` 时先查本线程记录：**复用原端口继续等**，绝不重发请求
+  （否则 `write` 之类会执行两次）；
+- 多进程/多线程可在同一通道并发 RPC，迟到响应只会落到一个已关闭的端口
+  （EPIPE），不会串到别人的调用；
+- 超时（`SVC_TIMEOUT_TICKS` / 调用方指定）删除记录并关闭端口；
+- 诊断：`Sched 0x90`（进入等待/实际阻塞）、`0x93`（跨核唤醒）、
+  `0x94`（等待超时）。
 
 ## 8. 调试与检测
 - `Mutex::lock_spin` 在 `debug_assertions` 下自旋超 `SPIN_TIMEOUT`

@@ -6,13 +6,13 @@
 //   /sys → sysmgr（系统服务管理器，发布名 "svc:sys"）
 // 服务启动时创建请求端口（Message 纪律）并经 namespace 发布；内核 rpc()
 // 经 ns_lookup 取裸 port id，port_enqueue 请求记录，caps[0] 携带
-// PortSend(内核回复端口) 能力；服务处理后经该能力发回响应记录
-// （RecordHeader.correlation 原样回带，内核校验防串）。
+// PortSend(**本次请求私有的**回复端口) 能力；服务处理后经该能力发回响应
+// 记录（RecordHeader.correlation 原样回带，内核兜底自检）。
 //
-// 同步语义：请求-响应逐条串行。等待使用回复端口完成槽（KIND_SVC_RPC），
-// 回复到达直接唤醒并在原内核栈解析响应，不再重放整个 syscall。
-// INFLIGHT 快照仍用于识别自己的在途请求——服务端不回时超时弃请求，
-// 迟到响应按 correlation 丢弃。
+// 同步语义：每个请求一条私有回复端口；在途请求按线程记账（Flight），
+// 重放 syscall 时复用原端口继续等（不重发）。等待本身仍是"有上限的
+// 阻塞 + 重放"——本内核只能从用户 trap 帧恢复执行（见 CONCURRENCY.md
+// §7.2/§7.3），内核里阻塞后无法在原内核栈继续。
 //
 // ctl（按需驱动启动）为单向通知：devmgr 直接 port_send 到 "svc:ctl"，
 // 不经过本模块（无回复）。
@@ -49,21 +49,33 @@ use alloc::vec::Vec;
 
 /// 内核转发覆盖的通道（0=SVC_DEV, 1=SVC_SYS, 2=SVC_CTL(unused), 3=SVC_FPM）。
 const KERN_CHANNELS: usize = 4;
-/// 每通道最近一次提交的超时窗（tick；PIT ~100Hz，500 ≈ 5s）。
+/// 默认等待上限（tick；PIT ~100Hz，500 ≈ 5s）。
 const SVC_TIMEOUT_TICKS: u64 = 500;
 
-/// 内核回复端口（每通道一个；init() 创建）。
-static REPLY_PORTS: [AtomicU32; KERN_CHANNELS] =
-    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static NEXT_CORR: AtomicU64 = AtomicU64::new(1);
 
-/// 在途请求快照：等待/超时后识别"这是我自己提交的请求"。
-struct Inflight {
+/// 在途请求（**按线程**记账，不是按通道）。
+///
+/// 每个请求有自己的回复端口：请求帧的 caps[0] 携带该端口的 PortSend 能力，
+/// 服务只能回到请求者自己的端口。因此
+///   * 多个进程/线程可以同时在同一通道上发 RPC，互不抢消息；
+///   * 迟到响应只会落在一个已经关闭/无人读的端口上，不会污染别人的调用；
+///   * correlation 只用于兜底自检（同一端口只可能有一条响应）。
+///
+/// syscall 重放会重新进入 `rpc()`：靠这条记录找到原回复端口继续等，**不会
+/// 重新发请求**（否则写操作会执行两次）。
+#[derive(Clone)]
+struct Flight {
+    pid: u32,
+    tid: u32,
+    /// 线程内核栈顶：线程槽复用后该值不同，用于丢弃前任遗留记录。
+    kstack: u64,
+    reply: u32,
     corr: u64,
     op: u8,
     off: u64,
     path: [u8; PATH_LEN],
-    path_len: usize,
+    path_len: u16,
     /// 原生动词（what >= 32）请求：用 what/a0/a1/name 匹配。
     native: bool,
     /// 裸 payload 请求（FPM 写路径）：用 what + hash/len 匹配。
@@ -75,26 +87,54 @@ struct Inflight {
     payload_len: usize,
     tick: u64,
 }
-static INFLIGHT: [SpinLock<Option<Inflight>>; KERN_CHANNELS] = [
-    SpinLock::new(None), SpinLock::new(None), SpinLock::new(None), SpinLock::new(None),
-];
 
-/// boot 初始化：创建内核回复端口。
+static FLIGHTS: SpinLock<Vec<Flight>> = SpinLock::new(Vec::new());
+
+fn flight_key() -> (u32, u32, u64) {
+    let pid = crate::sched::current_pid();
+    let tid = crate::sched::current_tid();
+    let kstack = crate::process::with_thread(pid, tid, |t| t.kernel_stack_top).unwrap_or(0);
+    (pid, tid, kstack)
+}
+
+fn flight_find(pid: u32, tid: u32, kstack: u64) -> Option<Flight> {
+    if pid == 0 {
+        return None;
+    }
+    FLIGHTS
+        .lock()
+        .iter()
+        .find(|f| f.pid == pid && f.tid == tid && f.kstack == kstack)
+        .cloned()
+}
+
+fn flight_remove(pid: u32, tid: u32, kstack: u64) -> Option<Flight> {
+    let mut v = FLIGHTS.lock();
+    let i = v
+        .iter()
+        .position(|f| f.pid == pid && f.tid == tid && f.kstack == kstack)?;
+    Some(v.remove(i))
+}
+
+/// 本次 RPC 结束（成功/失败/超时都走）：取走在途记录并关闭回复端口读端。
+///
+/// 端口可能还被服务端持有写引用（请求尚未被处理）：关闭读端后它的回复会
+/// 得到 EPIPE，等它关闭写引用时端口自然释放。
+fn finish_flight(pid: u32, tid: u32, kstack: u64) {
+    if let Some(f) = flight_remove(pid, tid, kstack) {
+        crate::ipc_port::port_close_recv(f.reply);
+    }
+    unsafe { clear_svc_wait(); }
+    crate::sync::lockdep::clear_wait((pid, tid));
+}
+
+/// boot 初始化。
 pub fn init() {
     // 句柄表第一块在进入用户态之前就分配好：open 走的是 syscall 路径
     // （IF=0），别让它第一次调用时才从内核堆拿一块 100+ KiB 的槽数组。
     crate::vfs::init_table();
-    for i in 0..KERN_CHANNELS {
-        let id = crate::ipc_port::port_create_with_class(crate::ipc_port::RtClass::Control)
-            .expect("service_fs reply port");
-        REPLY_PORTS[i].store(id, Ordering::Relaxed);
-    }
     // V3：服务向下注册 /dev、/sys；VFS 只查表。
     register_backends();
-}
-
-fn reply_port(which: usize) -> u32 {
-    REPLY_PORTS[which].load(Ordering::Relaxed)
 }
 
 /// 服务请求端口：经 namespace 发布名查裸 port id（服务未启动 → None）。
@@ -133,6 +173,10 @@ pub fn notify_fpm_reap(instance: u32) -> bool {
     let Some(svc) = service_port(3) else {
         return false;
     };
+    let Some(reply) = crate::ipc_port::port_create_with_class(crate::ipc_port::RtClass::Control)
+    else {
+        return false;
+    };
     let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
     let msg = build_native_request(
         abi::ipc::SVC_OP_BUNDLE_REAP,
@@ -140,9 +184,14 @@ pub fn notify_fpm_reap(instance: u32) -> bool {
         instance as u64,
         0,
         corr,
-        reply_port(3),
+        reply,
     );
-    crate::ipc_port::port_enqueue(svc, msg).is_ok()
+    let ok = crate::ipc_port::port_enqueue(svc, msg).is_ok();
+    // 不等回复：读端立即关闭；服务端稍后回复会得到 EPIPE，写引用释放后
+    // 端口自然回收。
+    crate::ipc_port::port_close_recv(reply);
+    crate::ipc_port::port_close_send(reply);
+    ok
 }
 
 /// 服务元数据小缓存：/dev /sys 的 stat/exists/is_dir/open_check 重复调用
@@ -226,6 +275,30 @@ fn cacheable(op: u8) -> bool {
 /// 继续解析响应。**绝不在等待中轮询空转**；假设每通道同一时刻只有
 /// 一位提交者（当前系统），且每个 syscall 只有一个 rpc 调用点
 /// （OP_OPEN 合并、FSDIAG 教训）。
+
+/// 建一条私有回复端口（0 = 失败）。
+fn reply_open() -> Option<u32> {
+    crate::ipc_port::port_create_with_class(crate::ipc_port::RtClass::Control)
+}
+
+/// 请求已入队：消息里的 caps[0] 已有自己的 send 引用，撤掉创建者那份。
+fn reply_sent(reply: u32) {
+    crate::ipc_port::port_close_send(reply);
+}
+
+/// 在途请求超时：丢弃记录与端口，返回 EIO（不走重放）。
+fn flight_expired(f: &Flight, which: usize) -> Result<(SvcStat, usize), Errno> {
+    crate::diag::emit(
+        crate::diag::Domain::Vfs,
+        0x50,
+        ((which as u64) << 32) | f.op as u64,
+        crate::time::ticks().saturating_sub(f.tick),
+        f.corr,
+    );
+    finish_flight(f.pid, f.tid, f.kstack);
+    Err(Errno::EIO)
+}
+
 pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<(SvcStat, usize), Errno> {
     if which >= KERN_CHANNELS {
         return Err(Errno::ENOENT);
@@ -238,109 +311,86 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
             return Ok((st, 0));
         }
     }
-    let reply = reply_port(which);
-    loop {
-        // 1) 回复端口有消息：收取并校验 correlation。
-        if crate::ipc_port::port_has_message(reply) {
-            if let Some(msg) = crate::ipc_port::port_dequeue(reply) {
-                let inf_corr = {
-                    let g = INFLIGHT[which].lock();
-                    g.as_ref().map(|i| i.corr)
-                };
-                // 没有在途请求时端口里的消息只可能是**已放弃请求的迟到响应**。
-                // 绝不能当成"本次请求的回复"返回：那会把别的操作的 payload
-                // 交给调用方（数据错配），也会让 doctor/租约拿到假结果。
-                let Some(corr) = inf_corr else { continue };
-                match parse_response(&msg.data, out, Some(corr)) {
-                    Ok(result) => {
-                        let (st, n) = result;
+    let key = flight_key();
+    let (pid, tid, kstack) = key;
+    if let Some(f) = flight_find(pid, tid, kstack) {
+        let same = !f.native
+            && !f.payload
+            && f.op == op
+            && f.off == offset
+            && f.path_len as usize == path.len()
+            && f.path[..path.len()] == *path;
+        // 同一线程已有在途请求：只等它自己的回复端口（重放时会重新走到这里）。
+        if same && crate::ipc_port::port_has_message(f.reply) {
+            if let Some(msg) = crate::ipc_port::port_dequeue(f.reply) {
+                match parse_response(&msg.data, out, Some(f.corr)) {
+                    Ok((st, n)) => {
                         if cacheable(op) {
                             cache_store(which, op, path, &st);
                         }
-                        // 本轮 RPC 结束：清掉等待起点。否则下一条 RPC 会继承
-                        // 旧时间戳，`svc_wait_reply` 在第一次等待时就可能直接
-                        // 判超时（EIO）——租约/doctor 这类连续 RPC 会被级联打死。
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Ok((st, n));
                     }
-                    // stale（超时被弃请求的迟到响应）：丢弃继续等。
-                    Err(Errno::EINVAL) => continue,
+                    // 私有端口上不应出现别的 correlation；真出现就丢弃重等。
+                    Err(Errno::EINVAL) => {}
                     Err(e) => {
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Err(e);
                     }
                 }
             }
-            continue;
         }
-        // 2) 在途快照：识别自己的请求 / 等待他人请求收敛。
-        {
-            let mut g = INFLIGHT[which].lock();
-            if let Some(inf) = g.as_ref() {
-                let same = !inf.native
-                    && !inf.payload
-                    && inf.op == op
-                    && inf.off == offset
-                    && inf.path_len == path.len()
-                    && inf.path[..inf.path_len] == *path;
-                if crate::time::ticks().saturating_sub(inf.tick) > SVC_TIMEOUT_TICKS {
-                    // 超时：弃请求（其迟到响应由步骤 1 的 correlation 检查丢弃）。
-                    let corr = inf.corr;
-                    let elapsed = crate::time::ticks().saturating_sub(inf.tick);
-                    *g = None;
-                    drop(g);
-                    unsafe { clear_svc_wait(); }
-                    crate::diag::emit(
-                        crate::diag::Domain::Vfs,
-                        0x50,
-                        (which as u64) << 32,
-                        elapsed,
-                        corr,
-                    );
-                    return Err(Errno::EIO);
-                }
-                if same {
-                    drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
-                        finish_rpc(which);
-                        return Err(e);
-                    }
-                    continue;
-                }
-                // 其他调用点的在途请求：等它收敛（其响应被 corr 检查丢弃）。
-                drop(g);
-                if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
-                    finish_rpc(which);
-                    return Err(e);
-                }
-                continue;
-            }
-            // 3) 全新提交。
-            let svc = match service_port(which) {
-                Some(p) => p,
-                None => return Err(Errno::ENOENT),
-            };
-            let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
-            let resp_max = out.len().min(RSP_DATA_MAX) as u16;
-            let msg = build_request(op, path, offset, resp_max, corr, reply);
-            if crate::ipc_port::port_enqueue(svc, msg).is_err() {
-                // 服务端口已失效（服务退出）→ ENOENT；服务死亡已由 sysmgr 上报。
-                return Err(Errno::ENOENT);
-            }
-            let mut p = [0u8; PATH_LEN];
-            p[..path.len()].copy_from_slice(path);
-            *g = Some(Inflight {
-                corr, op, off: offset, path: p, path_len: path.len(),
-                native: false, payload: false, what: 0, a0: 0, a1: 0,
-                payload_hash: 0, payload_len: 0, tick: crate::time::ticks(),
-            });
+        if crate::time::ticks().saturating_sub(f.tick) > SVC_TIMEOUT_TICKS {
+            return flight_expired(&f, which);
         }
-        // 提交后进入等待（下一轮循环步骤 1/2）。
+        if !same {
+            // 同一线程的另一个调用点（嵌套/重入）：等它收敛后重试。
+            unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
+            return Err(Errno::EIO);
+        }
+        unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
+        return Err(Errno::EIO);
     }
+
+    // 全新提交。
+    let svc = service_port(which).ok_or(Errno::ENOENT)?;
+    let reply = reply_open().ok_or(Errno::EAGAIN)?;
+    let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
+    let resp_max = out.len().min(RSP_DATA_MAX) as u16;
+    let msg = build_request(op, path, offset, resp_max, corr, reply);
+    if crate::ipc_port::port_enqueue(svc, msg).is_err() {
+        // 服务端口已失效（服务退出）→ ENOENT；服务死亡已由 sysmgr 上报。
+        crate::ipc_port::port_close_recv(reply);
+        crate::ipc_port::port_close_send(reply);
+        return Err(Errno::ENOENT);
+    }
+    reply_sent(reply);
+    let mut p = [0u8; PATH_LEN];
+    p[..path.len()].copy_from_slice(path);
+    FLIGHTS.lock().push(Flight {
+        pid,
+        tid,
+        kstack,
+        reply,
+        corr,
+        op,
+        off: offset,
+        path: p,
+        path_len: path.len() as u16,
+        native: false,
+        payload: false,
+        what: 0,
+        a0: 0,
+        a1: 0,
+        payload_hash: 0,
+        payload_len: 0,
+        tick: crate::time::ticks(),
+    });
+    unsafe { svc_wait_reply_max(reply, SVC_TIMEOUT_TICKS, which)? };
+    Err(Errno::EIO)
 }
 
-/// 原生请求/分块响应（FPM 专用；与 rpc 共用同一 port + reply + inflight 机制）。
-/// 返回 (total, this_chunk_len)，数据写入 out。
+/// 原生请求/分块响应（FPM 专用；按线程的在途记录 + 私有回复端口）。
 pub fn rpc_native(
     which: usize,
     what: u32,
@@ -355,94 +405,73 @@ pub fn rpc_native(
     if name.len() >= 64 {
         return Err(Errno::ENAMETOOLONG);
     }
-    let reply = reply_port(which);
-    loop {
-        if crate::ipc_port::port_has_message(reply) {
-            if let Some(msg) = crate::ipc_port::port_dequeue(reply) {
-                let inf_corr = {
-                    let g = INFLIGHT[which].lock();
-                    g.as_ref().map(|i| i.corr)
-                };
-                // 没有在途请求时端口里的消息只可能是**已放弃请求的迟到响应**；
-                // 绝不能当成"本次请求的回复"返回（会把别的操作的 payload
-                // 交给调用方）。直接丢弃。
-                let Some(corr) = inf_corr else { continue };
-                match parse_bulk_response(&msg.data, out, Some(corr)) {
+    let (pid, tid, kstack) = flight_key();
+    if let Some(f) = flight_find(pid, tid, kstack) {
+        let same = f.native
+            && !f.payload
+            && f.what == what
+            && f.a0 == a0
+            && f.a1 == a1
+            && f.path_len as usize == name.len()
+            && f.path[..name.len()] == *name;
+        if same && crate::ipc_port::port_has_message(f.reply) {
+            if let Some(msg) = crate::ipc_port::port_dequeue(f.reply) {
+                match parse_bulk_response(&msg.data, out, Some(f.corr)) {
                     Ok(result) => {
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Ok(result);
                     }
-                    Err(Errno::EINVAL) => continue,
+                    Err(Errno::EINVAL) => {}
                     Err(e) => {
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Err(e);
                     }
                 }
             }
-            continue;
         }
-        {
-            let mut g = INFLIGHT[which].lock();
-            if let Some(inf) = g.as_ref() {
-                let same = inf.native
-                    && !inf.payload
-                    && inf.what == what
-                    && inf.a0 == a0
-                    && inf.a1 == a1
-                    && inf.path_len == name.len()
-                    && inf.path[..inf.path_len] == *name;
-                if crate::time::ticks().saturating_sub(inf.tick) > SVC_TIMEOUT_TICKS {
-                    let corr = inf.corr;
-                    let elapsed = crate::time::ticks().saturating_sub(inf.tick);
-                    *g = None;
-                    drop(g);
-                    unsafe { clear_svc_wait(); }
-                    crate::diag::emit(
-                        crate::diag::Domain::Vfs,
-                        0x50,
-                        ((which as u64) << 32) | what as u64,
-                        elapsed,
-                        corr,
-                    );
-                    return Err(Errno::EIO);
-                }
-                if same {
-                    drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
-                        finish_rpc(which);
-                        return Err(e);
-                    }
-                    continue;
-                }
-                drop(g);
-                if let Err(e) = unsafe { svc_wait_reply(reply, which) } {
-                    finish_rpc(which);
-                    return Err(e);
-                }
-                continue;
-            }
-            let svc = match service_port(which) {
-                Some(p) => p,
-                None => return Err(Errno::ENOENT),
-            };
-            let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
-            let msg = build_native_request(what, name, a0, a1, corr, reply);
-            if crate::ipc_port::port_enqueue(svc, msg).is_err() {
-                return Err(Errno::ENOENT);
-            }
-            let mut p = [0u8; PATH_LEN];
-            p[..name.len()].copy_from_slice(name);
-            *g = Some(Inflight {
-                corr, op: 0, off: 0, path: p, path_len: name.len(),
-                native: true, payload: false, what, a0, a1,
-                payload_hash: 0, payload_len: 0, tick: crate::time::ticks(),
-            });
+        if crate::time::ticks().saturating_sub(f.tick) > SVC_TIMEOUT_TICKS {
+            finish_flight(pid, tid, kstack);
+            return Err(Errno::EIO);
         }
+        unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
+        return Err(Errno::EIO);
     }
+    let svc = service_port(which).ok_or(Errno::ENOENT)?;
+    let reply = reply_open().ok_or(Errno::EAGAIN)?;
+    let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
+    let msg = build_native_request(what, name, a0, a1, corr, reply);
+    if crate::ipc_port::port_enqueue(svc, msg).is_err() {
+        crate::ipc_port::port_close_recv(reply);
+        crate::ipc_port::port_close_send(reply);
+        return Err(Errno::ENOENT);
+    }
+    reply_sent(reply);
+    let mut p = [0u8; PATH_LEN];
+    p[..name.len()].copy_from_slice(name);
+    FLIGHTS.lock().push(Flight {
+        pid,
+        tid,
+        kstack,
+        reply,
+        corr,
+        op: 0,
+        off: 0,
+        path: p,
+        path_len: name.len() as u16,
+        native: true,
+        payload: false,
+        what,
+        a0,
+        a1,
+        payload_hash: 0,
+        payload_len: 0,
+        tick: crate::time::ticks(),
+    });
+    unsafe { svc_wait_reply_max(reply, SVC_TIMEOUT_TICKS, which)? };
+    Err(Errno::EIO)
 }
 
 /// 裸 payload 请求/分块响应（FPM 写路径；路径可超过 64 字节）。
-/// 与 rpc/rpc_native 共用同一个 port + reply + inflight 机制。
 pub fn rpc_payload(
     which: usize,
     what: u32,
@@ -452,7 +481,7 @@ pub fn rpc_payload(
     rpc_payload_timeout(which, what, payload, out, SVC_TIMEOUT_TICKS)
 }
 
-/// 与 `rpc_payload` 相同，但允许调用方指定超时（FPM 的 verify/install 会
+/// 与 rpc_payload 相同，但允许调用方指定超时（FPM 的 verify/install 会
 /// 遍历整棵文件树；5s 的通用上限会把正常操作误判为 EIO）。
 pub fn rpc_payload_timeout(
     which: usize,
@@ -468,86 +497,65 @@ pub fn rpc_payload_timeout(
         return Err(Errno::EINVAL);
     }
     let hash = fnv1a(payload);
-    let reply = reply_port(which);
-    loop {
-        if crate::ipc_port::port_has_message(reply) {
-            if let Some(msg) = crate::ipc_port::port_dequeue(reply) {
-                let inf_corr = {
-                    let g = INFLIGHT[which].lock();
-                    g.as_ref().map(|i| i.corr)
-                };
-                // 没有在途请求时端口里的消息只可能是**已放弃请求的迟到响应**；
-                // 绝不能当成"本次请求的回复"返回（会把别的操作的 payload
-                // 交给调用方）。直接丢弃。
-                let Some(corr) = inf_corr else { continue };
-                match parse_bulk_response(&msg.data, out, Some(corr)) {
+    let (pid, tid, kstack) = flight_key();
+    if let Some(f) = flight_find(pid, tid, kstack) {
+        let same = f.payload
+            && f.what == what
+            && f.payload_hash == hash
+            && f.payload_len == payload.len();
+        if same && crate::ipc_port::port_has_message(f.reply) {
+            if let Some(msg) = crate::ipc_port::port_dequeue(f.reply) {
+                match parse_bulk_response(&msg.data, out, Some(f.corr)) {
                     Ok(result) => {
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Ok(result);
                     }
-                    Err(Errno::EINVAL) => continue,
+                    Err(Errno::EINVAL) => {}
                     Err(e) => {
-                        finish_rpc(which);
+                        finish_flight(pid, tid, kstack);
                         return Err(e);
                     }
                 }
             }
-            continue;
         }
-        {
-            let mut g = INFLIGHT[which].lock();
-            if let Some(inf) = g.as_ref() {
-                let same = inf.payload
-                    && inf.what == what
-                    && inf.payload_hash == hash
-                    && inf.payload_len == payload.len();
-                if crate::time::ticks().saturating_sub(inf.tick) > timeout_ticks {
-                    let corr = inf.corr;
-                    let elapsed = crate::time::ticks().saturating_sub(inf.tick);
-                    *g = None;
-                    drop(g);
-                    unsafe { clear_svc_wait(); }
-                    crate::diag::emit(
-                        crate::diag::Domain::Vfs,
-                        0x50,
-                        ((which as u64) << 32) | what as u64,
-                        elapsed,
-                        corr,
-                    );
-                    return Err(Errno::EIO);
-                }
-                if same {
-                    drop(g);
-                    if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks, which) } {
-                        finish_rpc(which);
-                        return Err(e);
-                    }
-                    continue;
-                }
-                drop(g);
-                if let Err(e) = unsafe { svc_wait_reply_max(reply, timeout_ticks, which) } {
-                    finish_rpc(which);
-                    return Err(e);
-                }
-                continue;
-            }
-            let svc = match service_port(which) {
-                Some(p) => p,
-                None => return Err(Errno::ENOENT),
-            };
-            let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
-            let msg = build_payload_request(what, payload, corr, reply);
-            if crate::ipc_port::port_enqueue(svc, msg).is_err() {
-                return Err(Errno::ENOENT);
-            }
-            *g = Some(Inflight {
-                corr, op: 0, off: 0, path: [0u8; PATH_LEN], path_len: 0,
-                native: false, payload: true, what, a0: 0, a1: 0,
-                payload_hash: hash, payload_len: payload.len(),
-                tick: crate::time::ticks(),
-            });
+        if crate::time::ticks().saturating_sub(f.tick) > timeout_ticks {
+            finish_flight(pid, tid, kstack);
+            return Err(Errno::EIO);
         }
+        unsafe { svc_wait_reply_max(f.reply, timeout_ticks, which)? };
+        return Err(Errno::EIO);
     }
+    let svc = service_port(which).ok_or(Errno::ENOENT)?;
+    let reply = reply_open().ok_or(Errno::EAGAIN)?;
+    let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
+    let msg = build_payload_request(what, payload, corr, reply);
+    if crate::ipc_port::port_enqueue(svc, msg).is_err() {
+        crate::ipc_port::port_close_recv(reply);
+        crate::ipc_port::port_close_send(reply);
+        return Err(Errno::ENOENT);
+    }
+    reply_sent(reply);
+    FLIGHTS.lock().push(Flight {
+        pid,
+        tid,
+        kstack,
+        reply,
+        corr,
+        op: 0,
+        off: 0,
+        path: [0u8; PATH_LEN],
+        path_len: 0,
+        native: false,
+        payload: true,
+        what,
+        a0: 0,
+        a1: 0,
+        payload_hash: hash,
+        payload_len: payload.len(),
+        tick: crate::time::ticks(),
+    });
+    unsafe { svc_wait_reply_max(reply, timeout_ticks, which)? };
+    Err(Errno::EIO)
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -760,38 +768,18 @@ fn parse_response(data: &[u8], out: &mut [u8], expect_corr: Option<u64>) -> Resu
     Ok((st, n))
 }
 
-/// RPC 收尾（成功或失败都走）：清在途快照 + 本线程的等待起点。
-///
-/// `svc_wait_since` 是**按线程**记录的"本 RPC 从何时开始等"。如果成功路径
-/// 忘了清，下一条 RPC 会继承旧时间戳：它一进 `svc_wait_reply` 就被判
-/// "已经等了 > 超时窗"，直接返回 EIO。现场是 `fpm doctor` 在连续
-/// verify 第二个 bundle 时立即 Input/output error（第一个 verify 耗时超过
-/// 5 s 时必现），租约请求也会被同一条 RPC 拖死。
-fn finish_rpc(which: usize) {
-    if which < KERN_CHANNELS {
-        *INFLIGHT[which].lock() = None;
-    }
-    unsafe { clear_svc_wait(); }
-    crate::sync::lockdep::clear_wait((crate::sched::current_pid(), crate::sched::current_tid()));
-}
-
 /// 等待回复端口出现消息：有界等待 + 重放 syscall。
 ///
-/// 为什么仍要重放（2026-11-27 实测结论）：
-/// rpc 引擎的"在途请求"是**每通道一个** INFLIGHT 槽，且所有进程共用内核
-/// 回复端口；调用方靠 correlation + "重放整条 syscall 重新取快照"来收敛。
-/// 把等待换成 park + 原栈继续（不重放）后，SMP 下会看到：
-///   * ps 读 /State/proc/process 偶发 EIO（迟到/被丢弃的回复之后，
-///     INFLIGHT 已由别的调用点清掉，当前调用直接拿到错误）；
-///   * 下一次读拿到上一条请求的零长度回复（correlation 恰好匹配旧槽），
-///     read_to_string 得到空串，ps 只剩表头。
-/// 这不是等待原语的问题，而是 rpc 层依赖"重启即重来"的语义。要真正去掉
-/// 重放，必须先把 INFLIGHT 改成每请求队列 + 显式取消，属于独立一轮改造。
-/// 因此这里保留重放，只把诊断（Sched 0x90/0x93/0x94）留给下一轮定位。
-unsafe fn svc_wait_reply(reply: u32, which: usize) -> Result<(), Errno> {
-    svc_wait_reply_max(reply, 1000, which)
-}
-
+/// 为什么仍要重放（2026-11-27 架构结论）：
+/// 本内核的线程恢复点只有一个——**用户 trap 帧**（`kstack_rsp` 指向
+/// TrapFrame，调度激活路径会校验 `rip/cs` 并 iretq 回用户态）。所以内核里
+/// 的阻塞等待本质上只能"回退用户 RIP，重放整条 syscall"；不存在"保存内核
+/// RSP、醒来继续当前内核栈"的切换原语。现场验证：在 service RPC 等待里
+/// park 后 `open()` 返回 5（= SYS_OPEN 号）——用户 RIP 已越过 syscall 指令、
+/// rax 仍是 syscall 号，内核后半段（安装 fd）永远不会执行。
+///
+/// 因此这里保留重放；在途请求按线程记账（`Flight`）并且每个请求有私有
+/// 回复端口，重放时找到原端口继续等，不会重发请求、也不会抢别人的回复。
 unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result<(), Errno> {
     svc_diag::count(svc_diag::WAITS);
     svc_diag::seen(1, crate::sched::current_pid(), crate::sched::current_tid(), which);
