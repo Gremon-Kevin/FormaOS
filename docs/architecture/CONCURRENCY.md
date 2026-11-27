@@ -146,7 +146,8 @@ path、回复端口与起始 tick：
   （EPIPE），不会串到别人的调用；
 - 超时（`SVC_TIMEOUT_TICKS` / 调用方指定）删除记录并关闭端口；
 - 诊断：`Sched 0x90`（进入等待/实际阻塞）、`0x93`（跨核唤醒）、
-  `0x94`（等待超时）。
+  `0x94`（等待超时）；`Vfs 0x55`（服务未发布）、`0x56`（open_check 失败，
+  含 errno 码/路径长度/pid）。
 
 ## 8. 调试与检测
 - `Mutex::lock_spin` 在 `debug_assertions` 下自旋超 `SPIN_TIMEOUT`

@@ -267,7 +267,31 @@ pub fn open(path: &str, flags: u8, mode: u32) -> Result<usize, Errno> {
     // 等待（睡 1 tick + 回退 RIP 重启 syscall）后重跑时，多调用点会
     // 互相踩 LAST_HEAD 导致无限提交；单次 rpc 则重跑幂等收敛。
     if backend.is_service() {
-        let st = backend.svc_open_check(abs)?; // Err(ENOENT)
+        let st = match backend.svc_open_check(abs) {
+            Ok(st) => st,
+            Err(e) => {
+                static SHOWN: core::sync::atomic::AtomicU32 =
+                    core::sync::atomic::AtomicU32::new(0);
+                if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    let code = match e {
+                        Errno::ENOENT => 2u64,
+                        Errno::ENODEV => 19,
+                        Errno::EACCES => 13,
+                        Errno::EIO => 5,
+                        Errno::EAGAIN => 11,
+                        _ => 100,
+                    };
+                    crate::diag::emit(
+                        crate::diag::Domain::Vfs,
+                        0x56,
+                        code,
+                        abs.len() as u64,
+                        crate::sched::current_pid() as u64,
+                    );
+                }
+                return Err(e);
+            }
+        };
         if flags & O_DIRECTORY != 0 && !st.is_dir {
             return Err(Errno::ENOTDIR);
         }

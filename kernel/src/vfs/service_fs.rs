@@ -271,10 +271,8 @@ fn cacheable(op: u8) -> bool {
 
 /// 发起一次转发请求（同步，等待服务响应）。
 ///
-/// 等待语义：提交后阻塞在回复端口完成槽上，回复到达后在同一内核栈
-/// 继续解析响应。**绝不在等待中轮询空转**；假设每通道同一时刻只有
-/// 一位提交者（当前系统），且每个 syscall 只有一个 rpc 调用点
-/// （OP_OPEN 合并、FSDIAG 教训）。
+/// 每个请求一条私有回复端口；本线程的在途请求记录在 `Flight` 中，syscall
+/// 重放时复用原端口继续等（不重发请求）。
 
 /// 建一条私有回复端口（0 = 失败）。
 fn reply_open() -> Option<u32> {
@@ -299,6 +297,15 @@ fn flight_expired(f: &Flight, which: usize) -> Result<(SvcStat, usize), Errno> {
     Err(Errno::EIO)
 }
 
+/// 等待返回错误：只有"真的超过总时限"才丢弃在途记录；被唤醒重放
+/// （`block_and_restart_syscall` + 回退 RIP）必须保留记录，重入时复用原端口。
+fn wait_failed(f: &Flight, max_ticks: u64, e: Errno) -> Errno {
+    if crate::time::ticks().saturating_sub(f.tick) > max_ticks {
+        finish_flight(f.pid, f.tid, f.kstack);
+    }
+    e
+}
+
 pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Result<(SvcStat, usize), Errno> {
     if which >= KERN_CHANNELS {
         return Err(Errno::ENOENT);
@@ -311,9 +318,12 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
             return Ok((st, 0));
         }
     }
+    loop {
     let key = flight_key();
     let (pid, tid, kstack) = key;
+    
     if let Some(f) = flight_find(pid, tid, kstack) {
+        
         let same = !f.native
             && !f.payload
             && f.op == op
@@ -322,9 +332,11 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
             && f.path[..path.len()] == *path;
         // 同一线程已有在途请求：只等它自己的回复端口（重放时会重新走到这里）。
         if same && crate::ipc_port::port_has_message(f.reply) {
+            
             if let Some(msg) = crate::ipc_port::port_dequeue(f.reply) {
                 match parse_response(&msg.data, out, Some(f.corr)) {
                     Ok((st, n)) => {
+                        
                         if cacheable(op) {
                             cache_store(which, op, path, &st);
                         }
@@ -345,15 +357,37 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
         }
         if !same {
             // 同一线程的另一个调用点（嵌套/重入）：等它收敛后重试。
-            unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
-            return Err(Errno::EIO);
+            
+            match unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which) } {
+                Ok(()) => continue,
+                Err(e) => return Err(wait_failed(&f, SVC_TIMEOUT_TICKS, e)),
+            }
         }
-        unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
-        return Err(Errno::EIO);
+        
+        match unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which) } {
+            Ok(()) => continue,
+            Err(e) => return Err(wait_failed(&f, SVC_TIMEOUT_TICKS, e)),
+        }
     }
 
     // 全新提交。
-    let svc = service_port(which).ok_or(Errno::ENOENT)?;
+    let svc = match service_port(which) {
+        Some(p) => p,
+        None => {
+            static SHOWN: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                crate::diag::emit(
+                    crate::diag::Domain::Vfs,
+                    0x55,
+                    which as u64,
+                    crate::time::ticks(),
+                    crate::sched::current_pid() as u64,
+                );
+            }
+            return Err(Errno::ENOENT);
+        }
+    };
     let reply = reply_open().ok_or(Errno::EAGAIN)?;
     let corr = NEXT_CORR.fetch_add(1, Ordering::Relaxed);
     let resp_max = out.len().min(RSP_DATA_MAX) as u16;
@@ -365,6 +399,7 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
         return Err(Errno::ENOENT);
     }
     reply_sent(reply);
+    
     let mut p = [0u8; PATH_LEN];
     p[..path.len()].copy_from_slice(path);
     FLIGHTS.lock().push(Flight {
@@ -386,8 +421,9 @@ pub fn rpc(which: usize, op: u8, path: &[u8], offset: u64, out: &mut [u8]) -> Re
         payload_len: 0,
         tick: crate::time::ticks(),
     });
-    unsafe { svc_wait_reply_max(reply, SVC_TIMEOUT_TICKS, which)? };
-    Err(Errno::EIO)
+    // 提交后回到循环顶部：下一轮用 Flight 找到本请求并等待/收取。
+    continue;
+    }
 }
 
 /// 原生请求/分块响应（FPM 专用；按线程的在途记录 + 私有回复端口）。
@@ -405,6 +441,7 @@ pub fn rpc_native(
     if name.len() >= 64 {
         return Err(Errno::ENAMETOOLONG);
     }
+    loop {
     let (pid, tid, kstack) = flight_key();
     if let Some(f) = flight_find(pid, tid, kstack) {
         let same = f.native
@@ -433,8 +470,10 @@ pub fn rpc_native(
             finish_flight(pid, tid, kstack);
             return Err(Errno::EIO);
         }
-        unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which)? };
-        return Err(Errno::EIO);
+        match unsafe { svc_wait_reply_max(f.reply, SVC_TIMEOUT_TICKS, which) } {
+            Ok(()) => continue,
+            Err(e) => return Err(wait_failed(&f, SVC_TIMEOUT_TICKS, e)),
+        }
     }
     let svc = service_port(which).ok_or(Errno::ENOENT)?;
     let reply = reply_open().ok_or(Errno::EAGAIN)?;
@@ -467,8 +506,8 @@ pub fn rpc_native(
         payload_len: 0,
         tick: crate::time::ticks(),
     });
-    unsafe { svc_wait_reply_max(reply, SVC_TIMEOUT_TICKS, which)? };
-    Err(Errno::EIO)
+    continue;
+    }
 }
 
 /// 裸 payload 请求/分块响应（FPM 写路径；路径可超过 64 字节）。
@@ -497,6 +536,7 @@ pub fn rpc_payload_timeout(
         return Err(Errno::EINVAL);
     }
     let hash = fnv1a(payload);
+    loop {
     let (pid, tid, kstack) = flight_key();
     if let Some(f) = flight_find(pid, tid, kstack) {
         let same = f.payload
@@ -522,8 +562,10 @@ pub fn rpc_payload_timeout(
             finish_flight(pid, tid, kstack);
             return Err(Errno::EIO);
         }
-        unsafe { svc_wait_reply_max(f.reply, timeout_ticks, which)? };
-        return Err(Errno::EIO);
+        match unsafe { svc_wait_reply_max(f.reply, timeout_ticks, which) } {
+            Ok(()) => continue,
+            Err(e) => return Err(wait_failed(&f, timeout_ticks, e)),
+        }
     }
     let svc = service_port(which).ok_or(Errno::ENOENT)?;
     let reply = reply_open().ok_or(Errno::EAGAIN)?;
@@ -554,8 +596,8 @@ pub fn rpc_payload_timeout(
         payload_len: payload.len(),
         tick: crate::time::ticks(),
     });
-    unsafe { svc_wait_reply_max(reply, timeout_ticks, which)? };
-    Err(Errno::EIO)
+    continue;
+    }
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
