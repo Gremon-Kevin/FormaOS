@@ -1,111 +1,235 @@
 # FormaOS
 
-FormaOS is an x86_64 Rust operating system. It boots through a two-stage BIOS
-loader, enters long mode, and starts Ring 3 programs backed by upstream Rust
-`std` for the FormaOS target. The persistent root filesystem is RedoxFS,
-mounted through the VFS abstraction.
+**A hand-written x86_64 operating system in Rust: own boot chain, own kernel, own
+IPC, own compositor — running unmodified Rust `std` programs in Ring 3.**
 
-The normal QEMU machine is Q35 with AHCI. The image builder creates a RedoxFS
-root partition at LBA 1024; regenerate `disk.img` after changing its layout.
+[![License](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+[![Language](https://img.shields.io/badge/kernel-Rust-orange.svg)](kernel/src)
+[![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey.svg)](kernel/src/arch)
+[![Status](https://img.shields.io/badge/status-active%20development-yellow.svg)](#current-status)
 
-## Quick Start
+FormaOS boots through a two-stage BIOS loader, enters long mode, and hands
+control to Ring 3 programs backed by **upstream Rust `std`** — not a custom
+runtime. The persistent root filesystem is **RedoxFS**, reached through a VFS
+that also serves ProcFS and device services. Drivers run as user-space services,
+the compositor speaks a native `wire` protocol, and every program on the disk is
+an installable **fpm** bundle.
 
-Read [AGENTS.md](AGENTS.md) for repository rules, and only the relevant
-document under `docs/modules/` for a narrow task.
+This is a research-grade system, not a product. It boots, it schedules, it draws,
+it talks — and it is developed in the open, one commit at a time.
+
+---
+
+## Highlights
+
+**Kernel**
+
+- Own two-stage BIOS bootloader → long mode → kernel; no GRUB, no UEFI shim.
+- Virtually-mapped higher-half kernel, per-process address spaces, demand paging,
+  copy-on-write, huge pages.
+- LZ4-compressed swap pool (zram-style): pages are compressed into a bounded pool
+  instead of hitting a disk.
+- Multi-core scheduling with cross-core wakeups; POSIX `fork`/`exec`/`wait`,
+  signals, `int 0x80` **and** `syscall`/`sysret` entry paths sharing one ABI.
+- Loadable `.kmod` kernel modules for storage, USB and GPU bring-up; everything
+  else lives in user space.
+
+**IPC and services**
+
+- One primitive — **ports** — for everything: message queues, waits, and
+  capability rights. File descriptors are ports with a POSIX face.
+- A declarative service manager: `/System/etc/services.conf` states name, path,
+  restart policy and optional `pipefrom`, so adding a service is a config change,
+  not a rebuild.
+- User-space drivers (`devmgr`, `netdrv`) and a user-space TCP/IP stack
+  (`netstack`); the kernel's socket layer is a record-queue port plus metadata,
+  with no protocol code inside the kernel.
+- `dsm` shared-memory channels (SPSC rings + frame pools) for zero-copy paths
+  between driver, compositor and client.
+
+**Graphics**
+
+- `compd`, a native compositor, drives `virtio-gpu`; clients speak **Wire**
+  (port + capability) instead of a socket-based display protocol.
+- `Workbench`, the desktop shell, is an ordinary Ring 3 program in the boot chain.
+- Text-first UI is a first-class subsystem: `tty`/`pty` pairs, console protocol
+  core shared by kernel and `libsystem`, and a dedicated TextKit design.
+
+**Filesystem and packaging**
+
+- RedoxFS root mounted through VFS; ProcFS and device back-ends plug in at the
+  same seam.
+- `fpm` — the package manager — installs every system program as a
+  `system: true` bundle under `/Apps/system/<name>/`; `/System` holds only
+  libraries, fonts, drivers and shared data.
+- The kernel derives its default `PATH` from the image manifest.
+
+---
+
+## Architecture at a glance
 
 ```text
-node build.js doctor   # 环境自检：缺什么就给可执行的安装命令
-node build.js deps     # 预拉第三方源码（zsh / libc++ / UCA / FreeBSD libc）
-node build.js          # build kernel, userspace and disk image
-node build.js test     # build and run regression tests
-node build.js run      # build and start QEMU
-node build.js fpm      # build only the fpm package manager (Forma target)
+┌──────────────────────────────────────────────────────────────────────┐
+│  Applications            shell · editor · ps · config · Workbench    │
+├──────────────────────────────────────────────────────────────────────┤
+│  Services (Ring 3)   init · sysmgr · greetd · login · sessiond       │
+│                      devmgr · netdrv · netstack · tty · compd · dockd │
+├──────────────────────────────────────────────────────────────────────┤
+│  Libraries           libc · libsystem · libos (std entry) · dynlinker │
+├──────────────────────────────────────────────────────────────────────┤
+│  Kernel              sched · mm · vfs · ipc (ports) · socket · syscall│
+│                      arch (x86_64) · graphics · security · sync       │
+├──────────────────────────────────────────────────────────────────────┤
+│  Boot                stage1 → stage2 → long mode → kernel             │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-Toolchain requirements: Rust from `rust-toolchain.toml`, Node.js (>= 18),
-MinGW gcc, clang, bash and `qemu-system-x86_64` (QEMU only for `run`/`test`).
-QEMU is resolved from `PATH`, or from the `QEMU` environment variable when it
-is installed elsewhere. `node build.js doctor` prints the exact install
-commands per missing item; the full matrix and troubleshooting live in
+---
+
+## Quick start
+
+### Requirements
+
+| Tool | Notes |
+|---|---|
+| Rust | channel pinned by `rust-toolchain.toml` (nightly, `x86_64-pc-windows-gnu` host) |
+| Node.js | ≥ 18 — `build.js` is the single build entry point |
+| MinGW gcc + clang | linker and C runtime pieces |
+| bash | used by parts of the build orchestration |
+| `qemu-system-x86_64` | only for `run` / `test`; resolved from `PATH` or `$QEMU` |
+
+`node build.js doctor` prints the exact install command for every missing item;
+the full matrix lives in
 [docs/modules/build-environment.md](docs/modules/build-environment.md).
 
-Nothing in the tree hard-codes a machine path: the rustup channel is derived
-from the host triple, the Forma linker wrapper path is injected by `build.js`
-through `--config`, and every tracked cargo config only names bare programs
-resolved via `PATH`. A fresh clone therefore builds on any Windows machine with
-the environment above; set `FORMA_RUSTUP_TOOLCHAIN` to pick a different channel.
+### Build and run
 
-The kernel uses the vendored `third_party/redoxfs/` path dependency (no
-crates.io download). Image assembly uses the host archiver built from the
-same vendor tree; `build.js` points `REDOXFS_AR` at it automatically.
+```bash
+node build.js doctor      # environment self-check with actionable fixes
+node build.js deps        # pre-fetch third-party sources (zsh, libc++, UCA, FreeBSD libc)
+node build.js build       # kernel + userspace + disk image
+node build.js run         # boot the image in QEMU
+node build.js test        # build and run the regression suite
+node build.js check       # compile-only fast path
+node build.js verify      # architecture invariants
+node build.js fpm         # build only the package manager
+node build.js clean
+```
 
-## Layout
+Nothing in the tree hard-codes a machine path: the rustup channel is derived from
+the host triple, the Forma linker wrapper is injected by `build.js` through
+`--config`, and every tracked cargo config names bare programs resolved via
+`PATH`. A fresh clone builds on any Windows machine with the environment above;
+set `FORMA_RUSTUP_TOOLCHAIN` to pick a different channel. The kernel consumes the
+vendored `third_party/redoxfs/` path dependency, so no crates.io download is
+needed for the filesystem.
+
+---
+
+## Repository layout
 
 ```text
-boot/loader/           UEFI bootloader source, assets and docs
+boot/loader/           BIOS bootloader source, assets and docs
 boot/image/            image layout, profiles, RedoxFS image builder
 boot/test/             QEMU harness, regression cases and fixtures
-kernel/src/            architecture, memory, scheduler, VFS, IPC and syscalls
-drivers/kernel/        loadable .kmod drivers
+kernel/src/            arch, mm, sched, vfs, ipc, socket, syscall, graphics
+drivers/kernel/        loadable .kmod drivers (ahci, nvme, virtio-blk, virtio-gpu, xhci)
 drivers/user/          user-space driver services
-userspace/libs/        libc, libsystem, dynlinker, dynlib and runtime libraries
-userspace/services/    init, login, sysmgr, devmgr, tty and netstack
-userspace/tools/       shell, ps, edit, diskutils and diagnostics
+userspace/libs/        libc, libsystem, libos, dynlinker, shared-memory channels
+userspace/services/    init, sysmgr, greetd, login, sessiond, devmgr, compd, dockd, tty, netdrv, netstack
+userspace/tools/       shell, editor, ps, config, diskutils, forma-target
 userspace/tests/       functional, stress and probe binaries
 packages/fpm/          package manager (self-contained workspace)
 shared/abi/            syscall numbers, structures and wire formats
 shared/concore/        console protocol core shared by kernel and libsystem
 third_party/           vendored dependencies, forks and local patches
 tools/build/           modular build orchestration
-assets/                fonts and icons
-docs/modules/          concise AI context by subsystem
+docs/                  architecture, modules, design proposals, history
 ```
 
-## Architecture Contracts
+---
 
-- Kernel target: `kernel/x86_64-unknown-none.json`; userspace target:
-  `userspace/x86_64-forma.json`.
-- Syscall ABI and numbers are shared by `int 0x80` and `syscall/sysret`;
-  `shared/abi` is the only source of syscall numbers.
-- VFS routes to RedoxFS, ProcFS, or the Dev/Sys service backends; callers must
-  not depend on filesystem internals.
-- Every system program is an fpm `system: true` bundle under
-  `/Apps/system/<name>/`; the kernel boots `/Apps/system/init/init`. `/System`
-  holds only libraries, fonts, drivers and shared data. `/System/bin` does not
-  exist. Test programs live in `/Apps/system/tests` and only appear in the test
-  image profile.
-- Image contents, build targets, dynamic build projects, and focused-test
-  dependencies are declared in `boot/image/image_config.json` and
-  `boot/test/test_manifest.json`; do not duplicate those lists in build scripts.
-- The kernel generates its default `PATH` from the image manifest. The shell
-  searches `$PATH`, and command completion enumerates its first directory.
-- `*/target/`, `disk.img`, `boot/loader/esp/`, logs, and
-  `boot/test/fixtures/*.img` are generated artifacts.
+## Design contracts
+
+These are load-bearing rules, not style preferences.
+
+1. **One syscall ABI, two entry paths.** `int 0x80` and `syscall`/`sysret` share
+   the same numbers and structures; `shared/abi` is the only source of truth.
+2. **Ports are the only IPC primitive.** Sockets, pipes, shared-memory channels
+   and service RPC are all ports with capability rights.
+3. **The kernel runs no protocol stacks.** TCP/IP lives in `netstack`; the kernel
+   keeps a binding table and a record queue.
+4. **VFS is the only filesystem seam.** Callers never touch RedoxFS internals;
+   ProcFS and device back-ends attach behind the same interface.
+5. **Everything installed is an fpm bundle.** System programs live under
+   `/Apps/system/<name>/`; `/System` carries libraries only. `/System/bin` does
+   not exist.
+6. **Manifests, not build scripts, declare contents.** Image files, build
+   targets, dynamic projects and focused-test dependencies live in
+   `boot/image/image_config.json` and `boot/test/test_manifest.json`.
+7. **Native first, compatibility second.** The system protocol is `wire`; Wayland
+   and X11 bridges are a fallback capability, currently shelved (see below).
+
+---
+
+## Current status
+
+Working today: BIOS boot to Ring 3, SMP scheduling, RedoxFS root with fpm
+installed system, `tty`/`pty`, shell and coreutils, `login` → session →
+`Workbench` desktop via `compd` on `virtio-gpu`, AHCI/NVMe/virtio-blk storage,
+XHCI USB, compressed swap, `gdb` stub for kernel debugging.
+
+In progress: window-manager semantics and multi-window polish in `compd`,
+`libwire` (the Rust client binding for Wire), user-space networking breadth in
+`netstack`, `libc++`/`libsystem` completion, and the TextKit interaction model.
+
+Shelved on purpose: Wayland (`wlbridge`) and X11 (Xwayland) compatibility. The
+design is kept on paper in
+[docs/modules/gui-design.md](docs/modules/gui-design.md) §17 and resumes only
+with a new decision; until then FormaOS is a native-only stack.
+
+Known gaps are tracked in [docs/history/CHANGELOG.md](docs/history/CHANGELOG.md)
+and the design proposals under [docs/design-proposals/](docs/design-proposals).
+
+---
 
 ## Documentation
 
-- [Filesystems and VFS](docs/modules/filesystem.md)
-- [Build environment and portability](docs/modules/build-environment.md)
-- [Security model](docs/modules/security-model.md)
-- [POSIX infrastructure](docs/modules/posix-infrastructure.md)
-- [Architecture review 2026-10-26](docs/architecture-review-2026-10-26.md)
-- [devmgr design](docs/modules/devmgr-design.md)
-- [Service architecture](docs/modules/service-architecture.md)
-- [TTY design](docs/modules/tty-design.md)
-- [GDB stub design](docs/modules/gdb-stub-design.md)
-- [Changelog](docs/CHANGELOG.md)
+Start with [AGENTS.md](AGENTS.md) for repository rules, then read only the
+document for the subsystem you are touching.
 
-Historical records are not default context. Append new release notes without
-rereading the full history.
+| Area | Document |
+|---|---|
+| Build environment and portability | [docs/modules/build-environment.md](docs/modules/build-environment.md) |
+| Filesystem and VFS | [docs/modules/filesystem.md](docs/modules/filesystem.md) |
+| Service architecture | [docs/modules/service-architecture.md](docs/modules/service-architecture.md) |
+| Shared-memory channels (dsm) | [docs/modules/dsm-design.md](docs/modules/dsm-design.md) |
+| GUI stack and Wire protocol | [docs/modules/gui-design.md](docs/modules/gui-design.md) |
+| Text UI and TextKit | [docs/modules/text-ui-design.md](docs/modules/text-ui-design.md) |
+| TTY and PTY | [docs/modules/tty-design.md](docs/modules/tty-design.md) |
+| Security model | [docs/modules/security-model.md](docs/modules/security-model.md) |
+| POSIX infrastructure | [docs/modules/posix-infrastructure.md](docs/modules/posix-infrastructure.md) |
+| Networking | [docs/architecture/NETWORK.md](docs/architecture/NETWORK.md) |
+| Concurrency | [docs/architecture/CONCURRENCY.md](docs/architecture/CONCURRENCY.md) |
+| Kernel module tree | [docs/architecture/MODULE-TREE.md](docs/architecture/MODULE-TREE.md) |
+| Design proposals | [docs/design-proposals/](docs/design-proposals) |
+| Changelog | [docs/history/CHANGELOG.md](docs/history/CHANGELOG.md) |
 
-## Current Release
+---
 
-v0.21.0 (2026-08-13) records the 64-bit address/metadata migration, dynamic
-userspace ABI work, ATA removal, and the current RedoxFS/Q35-AHCI boot path.
-v0.20.0 (2026-08-10) stabilized the RedoxFS/Q35-AHCI boot path and the first
-Ring 3 transition, restores login/shell/external std program execution, and
-moves ordinary tools to `/Tools/coreutils`. The focused QEMU regression
-`node build.js test shell tools_completion hello stdhello` passes. Generated
-`target/` directories, images, and serial logs are excluded from version control.
-Network sockets are not available yet: the libc socket API still returns
-`ENOSYS` until a NIC driver and an IP stack are added to the kernel.
+## Contributing
+
+- Read [AGENTS.md](AGENTS.md) first. It defines the language policy, the
+  vendoring rules and the invariants that must not regress.
+- Keep one concern per change, and land it with a regression case under
+  `boot/test/cases/` when the behavior is observable from user space.
+- Never duplicate manifest data in scripts; extend the manifest.
+- `node build.js verify` and `node build.js test` must pass before a push.
+
+---
+
+## License
+
+BSD 3-Clause — see [LICENSE](LICENSE).
+
+Copyright (c) 2026, Gremon-Kevin.
