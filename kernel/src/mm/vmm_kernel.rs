@@ -243,6 +243,32 @@ pub fn map_physical_range(phys: u64, len: usize) -> bool {
     true
 }
 
+/// 把设备帧缓冲区间映射成 **写合并(WC)**。
+///
+/// framebuffer 是 MMIO，绝不能走回写缓存：WB 下 CPU 的脏行滞留在缓存里，
+/// 由任意时机的回写落地，旧行会把已经画好的新像素整块覆盖（现场表现：窗口
+/// 内容变回桌面底色、洋红标记不上屏、屏面冻结几秒后突然跳变；`screendump`
+/// 与属主自己读回的内存不一致，因为读回命中的是缓存）。WC 把 stores 合并成
+/// 64B 突发直接发到设备，既不在缓存里留脏行，也不必每字付一条总线事务。
+///
+/// PAT1(PWT=1,PCD=0) = WC，见 `init_pat`。`ensure_phys_mapping` 对已存在的
+/// PTE 是静默跳过的，所以这里必须强制重写属性。
+pub fn map_physical_range_wc(phys: u64, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let start = phys & !(PAGE_SIZE as u64 - 1);
+    let end = match phys
+        .checked_add(len as u64)
+        .and_then(|value| value.checked_add(PAGE_SIZE as u64 - 1))
+    {
+        Some(value) => value & !(PAGE_SIZE as u64 - 1),
+        None => return false,
+    };
+    let flags = PTE_PRESENT | PTE_WRITABLE | PTE_GLOBAL | PTE_PWT;
+    !map_phys_pages(start, (end - start) as usize, flags).is_null()
+}
+
 pub fn map_phys_pages(phys: u64, len: usize, flags: u64) -> *mut u8 {
     if len == 0 {
         return core::ptr::null_mut();

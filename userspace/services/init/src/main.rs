@@ -42,6 +42,31 @@ fn exec(path: &[u8]) -> i64 {
         ) as i64
     }
 }
+
+/// 所有系统程序的 fpm bundle 目录（payload 在目录内，manifest.json 是数据文件）。
+const PROGRAM_DIRS: &[&str] = &[
+    "/Apps/system/init",
+    "/Apps/system/sysmgr",
+    "/Apps/system/sh",
+    "/Apps/system/zsh",
+    "/Apps/system/fpm",
+    "/Apps/system/fpmd",
+    "/Apps/system/login",
+    "/Apps/system/tty",
+    "/Apps/system/console",
+    "/Apps/system/devmgr",
+    "/Apps/system/netutils",
+    "/Apps/system/netdrv",
+    "/Apps/system/usbdrv",
+    "/Apps/system/sudo",
+    "/Apps/system/su",
+    "/Apps/system/diskutils",
+    "/Apps/system/coreutils",
+    "/Apps/system/shadow",
+    "/Apps/system/tools",
+    "/Apps/system/config",
+    "/Apps/system/tests",
+];
 fn exit(code: i64) -> ! {
     unsafe { libc::exit(code as i32) }
 }
@@ -49,7 +74,7 @@ fn exit(code: i64) -> ! {
 fn load_environment_file(path: &[u8]) {
     let fd = unsafe { libc::open((path).as_ptr() as *const libc::c_char, libc::O_RDONLY as libc::c_int, 0) };
     if fd < 0 { return; }
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let n = unsafe { libc::read(fd as u32 as i32, (&mut buf).as_mut_ptr() as *mut libc::c_void, (&mut buf).len() as usize) };
     unsafe { libc::close(fd as u32 as i32) };
     if n <= 0 { return; }
@@ -61,7 +86,7 @@ fn load_environment_file(path: &[u8]) {
         if let Some(eq) = line.iter().position(|&c| c == b'=') {
             if eq > 0 && eq < 64 {
                 let mut key = [0u8; 64];
-                let mut val = [0u8; 256];
+                let mut val = [0u8; 1024];
                 key[..eq].copy_from_slice(&line[..eq]);
                 let vn = (line.len() - eq - 1).min(val.len() - 1);
                 val[..vn].copy_from_slice(&line[eq + 1..eq + 1 + vn]);
@@ -136,14 +161,10 @@ fn fixup_image_permissions() {
     // /System 写保护需要显式维护令牌。
     unsafe { libsystem::api::system_write(1) };
 
-    // 可执行区：bin 与 coreutils 下的文件一律 0755；sudo/su 特例 4755
-    // （setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成）。
-    for dir in [
-        "/System/bin",
-        "/State/services",
-        "/Apps/system/coreutils",
-        "/Apps/system/config",
-    ] {
+    // 可执行区：每个程序在自己的 /Apps/system/<name> bundle 目录里；sudo/su
+    // 特例 4755（setuid root——提权由内核 DAC exec 的 S_ISUID 语义完成），
+    // manifest.json 是 bundle 数据文件，保持 0644。
+    for dir in PROGRAM_DIRS {
         chmod(dir, 0o755);
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
@@ -151,6 +172,8 @@ fn fixup_image_permissions() {
                 let name = name.to_string_lossy();
                 let mode = if matches!(name.as_ref(), "sudo" | "su") {
                     0o4755
+                } else if name.as_ref() == "manifest.json" {
+                    0o644
                 } else {
                     0o755
                 };
@@ -371,20 +394,19 @@ fn crypt_sha512(pass: &str) -> Option<String> {
     Some(hash)
 }
 
-/// 阶段一(快速):仅保证 /System/bin 可执行。打包器在 Windows 上把文件
-/// 一律写成 0644,服务 exec 的 x 位是 sysmgr/devmgr/... 的前置条件。
+/// 阶段一(快速):仅保证 /Apps/system 下的程序可执行。打包器在 Windows 上把
+/// 文件一律写成 0644,服务 exec 的 x 位是 sysmgr/devmgr/... 的前置条件。
 /// 条目逐项 stat 门控:chmod 是完整同步写事务(节点 CoW 链,毫秒级),
 /// stat 只是只读查找——已修复过的启动全走 stat 短路,零写事务
 /// (此前无条件 chmod,每次启动都付 ~15-20 个写事务)。
 /// 返回 (stat 次数, 实际 chmod 次数)——启动归因:chmod>0 说明镜像
 /// 元数据未烘焙到位(permfix 清单漏项/redoxfs-ar 未应用),每次启动
 /// 都在付同步写事务;chmod==0 时本阶段纯 stat 成本。
-fn stage1_chmod_system_bin() -> (u32, u32) {
+fn stage1_chmod_programs() -> (u32, u32) {
     use std::os::unix::fs::PermissionsExt;
-    // 探测门:permfix 清单烘焙生效时 /System/bin/init 落盘即带执行位
-    // ——单次 stat 命中即跳过整个目录扫描(2026-10-16 实测 21 次冷
-    // stat ≈ 712ms;manifest 生效时 chmod=0,扫描纯浪费)。
-    if let Ok(md) = std::fs::metadata("/System/bin/init") {
+    // 探测门:permfix 清单烘焙生效时 init 落盘即带执行位——单次 stat
+    // 命中即跳过整个目录扫描(manifest 生效时 chmod=0,扫描纯浪费)。
+    if let Ok(md) = std::fs::metadata("/Apps/system/init/init") {
         if md.permissions().mode() & 0o111 == 0o111 {
             return (1, 0);
         }
@@ -401,13 +423,21 @@ fn stage1_chmod_system_bin() -> (u32, u32) {
         *chmods += 1;
         let _ = std::fs::set_permissions(path, PermissionsExt::from_mode(mode));
     };
-    chmod("/System/bin", 0o755, &mut stats, &mut chmods);
-    if let Ok(entries) = std::fs::read_dir("/System/bin") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy().into_owned();
-            let mode = if matches!(name.as_str(), "sudo" | "su") { 0o4755 } else { 0o755 };
-            chmod(&entry.path().to_string_lossy(), mode, &mut stats, &mut chmods);
+    for dir in PROGRAM_DIRS {
+        chmod(dir, 0o755, &mut stats, &mut chmods);
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy().into_owned();
+                let mode = if matches!(name.as_str(), "sudo" | "su") {
+                    0o4755
+                } else if name == "manifest.json" {
+                    0o644
+                } else {
+                    0o755
+                };
+                chmod(&entry.path().to_string_lossy(), mode, &mut stats, &mut chmods);
+            }
         }
     }
     (stats, chmods)
@@ -504,7 +534,7 @@ fn main() {
     put_str("FormaOS init started\n");
     let _ = std::fs::create_dir("/State/fpm");
     load_environment();
-    let (st1_stats, st1_chmods) = stage1_chmod_system_bin();
+    let (st1_stats, st1_chmods) = stage1_chmod_programs();
     let _ = (st1_stats, st1_chmods);
 
     fixup_image_permissions();
@@ -517,7 +547,7 @@ fn main() {
     let mut ssm_pid = fork();
     if ssm_pid == 0 {
         libservice::mark(b"sysmgr");
-        if exec(b"/System/bin/sysmgr\0") < 0 {
+        if exec(b"/Apps/system/sysmgr/sysmgr\0") < 0 {
             exit(127);
         }
         exit(127);
@@ -534,7 +564,7 @@ fn main() {
             ssm_pid = fork();
             if ssm_pid == 0 {
                 libservice::mark(b"sysmgr");
-                if exec(b"/System/bin/sysmgr\0") < 0 {
+                if exec(b"/Apps/system/sysmgr/sysmgr\0") < 0 {
                     exit(127);
                 }
                 exit(127);

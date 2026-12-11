@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 张开的手（可抓取）：热点在掌心上沿 (13,7)。四根手指长度递减，掌从指根
+       自然鼓出来（掌的顶边压在指根下面，避免上一版那条"横杠"）。 -->
+  <g fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.15" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="5.6" y="11.2" width="14.4" height="11.0" rx="5.0"/>
+    <rect x="6.6" y="2.6" width="2.7" height="9.6" rx="1.35"/>
+    <rect x="10.0" y="1.8" width="2.7" height="10.4" rx="1.35"/>
+    <rect x="13.4" y="2.2" width="2.7" height="10.0" rx="1.35"/>
+    <rect x="16.8" y="3.6" width="2.7" height="8.6" rx="1.35"/>
+    <path d="M5.4 14.4 c-1.9 0.5 -3.0 1.6 -3.0 2.8 c0 1.1 1.0 1.9 2.2 1.6"
+          fill="#0b0d10"/>
+  </g>
+</svg>

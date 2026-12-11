@@ -10,6 +10,11 @@
 //      [dynlk] ms=、[font] io/parse ms、[BOOT] timing 等)。
 const { Vm, sleep, waitScreen } = require('../testlib');
 const fs = require('fs');
+const path = require('path');
+// 测试取证产物目录跟随仓库位置，禁止写死 D:/formasrc 这类机器路径。
+const FIXTURES = path.join(__dirname, '..', 'fixtures');
+const fixture = (...parts) => path.join(FIXTURES, ...parts).replace(/\\/g, '/');
+
 
 module.exports = {
   name: 'boottime',
@@ -29,7 +34,7 @@ module.exports = {
     await sleep(1000);
     const serial = vm.serial();
     try {
-      fs.writeFileSync('D:/formasrc/boot/test/fixtures/_boottime_serial.log', serial);
+      fs.writeFileSync(fixture('_boottime_serial.log'), serial);
       console.log('[boottime] serial -> boot/_boottime_serial.log');
     } catch (e) {
       console.log(`[boottime] serial dump failed: ${e.message}`);

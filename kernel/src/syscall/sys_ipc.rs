@@ -154,6 +154,21 @@ pub(super) fn sys_port_create(rt_class: u32) -> i32 {
 // -----------------------------------------------------------------------
 // 769 — port_send
 // -----------------------------------------------------------------------
+/// wire 消息头盖发送者 pid：端口开了 `PORT_OPT_WIRE_SENDER` 才盖。
+/// 载荷太短（够不到 sender 字段）一律不动——普通端口是任意字节流，
+/// 只有显式 opt-in 的共享服务端口按 wire 头部布局解释。
+fn stamp_wire_sender(port_id: u32, buf: &mut [u8]) {
+    let off = abi::WIRE_HDR_SENDER_OFF as usize;
+    if buf.len() < off + 4 {
+        return;
+    }
+    if !ipc_port::port_wire_sender(port_id) {
+        return;
+    }
+    let pid = crate::sched::current_pid();
+    buf[off..off + 4].copy_from_slice(&pid.to_le_bytes());
+}
+
 pub(super) fn sys_port_send(
     cap_fd: u32,
     msg_ptr: u64,
@@ -180,6 +195,8 @@ pub(super) fn sys_port_send(
     if n > 0 && copy_from_user(msg_ptr, &mut buf[..n]).is_err() {
         return EFAULT;
     }
+    // 内核盖章（客户端伪造不了）：端口 opt-in 后接收方直接读头里的 sender。
+    stamp_wire_sender(port_id, &mut buf[..n]);
     const PORT_CAP_MAX: usize = 8;
     if caps_len as usize > PORT_CAP_MAX {
         return EINVAL;
@@ -206,6 +223,8 @@ pub(super) fn sys_port_send(
         data: buf[..n].to_vec(),
         caps,
         band: 0,
+        // 发送者由内核填（客户端伪造不了），接收方出队后经 SYS_PORT_PEER 读回。
+        sender: crate::sched::current_pid(),
     };
     match ipc_port::port_enqueue(port_id, msg) {
         Ok(()) => 0,
@@ -615,6 +634,9 @@ pub(super) fn sys_port_recv_timeout(
                             t.ipc_wait_kind = 0;
                             t.ipc_wait_id = 0;
                             t.sleep_until = 0;
+                            // 起点必须清：否则下一次带超时调用会用上一轮
+                            // 的起点算出已经过去的截止点，立刻 EAGAIN。
+                            t.ipc_block_tick = 0;
                             t.state = crate::process::ThreadState::Running;
                         });
                         crate::completion::free(token);
@@ -1811,6 +1833,7 @@ pub(super) fn sys_port_send_ex(
     if n > 0 && copy_from_user(msg_ptr, &mut buf[..n]).is_err() {
         return EFAULT;
     }
+    stamp_wire_sender(port_id, &mut buf[..n]);
     let mut caps = alloc::vec::Vec::new();
     if caps_len != 0 {
         if caps_len as usize > ipc_port::PORT_CAP_MAX {
@@ -1836,9 +1859,45 @@ pub(super) fn sys_port_send_ex(
         data: buf[..n].to_vec(),
         caps,
         band: 0,
+        // 发送者由内核填（客户端伪造不了），接收方出队后经 SYS_PORT_PEER 读回。
+        sender: crate::sched::current_pid(),
     };
     match ipc_port::port_enqueue_band(port_id, msg, band) {
         Ok(()) => 0,
         Err(e) => e,
+    }
+}
+
+// -----------------------------------------------------------------------
+// SYS_PORT_PEER (778):最近一次出队消息的发送者 pid
+// -----------------------------------------------------------------------
+// 共享服务端口(如 svc:ui)上多个客户端会往同一条队列里写,接收方受理完
+// 一条消息后需要知道"这条是谁发的"才能把回复投回去。内核在 send 时
+// 按 current_pid 记录 sender,出队时落在 Port::last_sender,这里读回。
+//
+// 参数:arg0 = recv 侧 cap fd;arg1 = u32 输出指针。
+// 返回:0 成功;-ESRCH 该端口还没收到过消息;-EBADF 不是 recv 端口;-EFAULT 坏指针。
+pub(super) fn sys_port_peer(cap_fd: u32, out_ptr: u64) -> i32 {
+    let Some(slot) = current_proc_slot() else { return ESRCH; };
+    let entry = cap_entry(slot, cap_fd as usize);
+    let port_id = match entry.object {
+        CapObject::PortRecv(id) => id,
+        _ => return EBADF,
+    };
+    if entry.rights & CAP_READ == 0 {
+        return EPERM;
+    }
+    if check_user_ptr(out_ptr, 4).is_err() {
+        return EFAULT;
+    }
+    match ipc_port::port_peer(port_id) {
+        Some(pid) => {
+            if copy_to_user(out_ptr, &pid.to_le_bytes()).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        None => ESRCH,
     }
 }

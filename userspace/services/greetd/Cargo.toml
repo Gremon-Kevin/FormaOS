@@ -1,0 +1,27 @@
+[package]
+name = "greetd"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# 登录管理器是 ObjectUI 应用：界面全部由 objectui 元素 + kit 控件搭出来，
+# 不自己画像素（锁屏用 framebuffer 直绘是旧 sessiond 的做法，已废弃）。
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+objectui-kit = { path = "../../../../objectui/crates/objectui-kit" }
+log = "0.4"
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+libwire = { path = "../../libs/libwire" }
+libconfig = { path = "../../libs/libconfig" }
+libservice = { path = "../../libs/libservice" }
+abi = { path = "../../../shared/abi" }
+
+[[bin]]
+name = "greetd"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

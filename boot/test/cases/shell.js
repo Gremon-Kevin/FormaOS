@@ -29,7 +29,9 @@ module.exports = {
     let psOut = '';
     for (let i = 0; i < 100; i++) {
       psOut = vm.serial().slice(psMark);
-      if (psOut.includes('NAME')) break;
+      // 等到整张表（不只表头）都到达：4 核下 ps 输出可能分段到达，
+      // 只等 'NAME' 会在进程行之前返回，造成"缺 idle"的假失败。
+      if (psOut.includes('NAME') && psOut.includes('idle') && psOut.includes('init')) break;
       await sleep(200);
     }
 

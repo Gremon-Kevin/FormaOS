@@ -38,7 +38,7 @@
 
 **系统组件与 `/Apps/system/`**：`/Apps/system/` 是系统命令载荷目录，不是普通用户 app 的安装目录。uutils/coreutils 作为 `type: "app"` 的 `uutils.fap` 组件发布；它可以携带多个命令文件（`ls`、`cat`、`cp` 等），但普通 `fpm install` 仍只能安装到 `/Apps/user/`。只有已签名 `system-update.desc` 中显式声明 `target: "apps/system/coreutils"` 的 `.fap`，才可写入非活动槽位的 `/Apps/system/coreutils/`，并在切槽后成为系统 PATH 的一部分。
 
-如果希望把某个工具变成普通本机应用，必须使用独立的 `type: "app"` `.fap`，安装到 `/Apps/user/<bundle-id>/<version>/`，使用自己的 manifest、权限和 entry；系统管理实例位于 `/Apps/system/`，它与 `/System/bin/<install_root>/...` 是两个不同的 command，命令同名时遵循 PATH 优先规则。
+如果希望把某个工具变成普通本机应用，必须使用独立的 `type: "app"` `.fap`，安装到 `/Apps/user/<bundle-id>/<version>/`，使用自己的 manifest、权限和 entry；系统管理实例位于 `/Apps/system/<install_root>/`，它与普通应用是两个不同的 command，命令同名时遵循 PATH 优先规则。
 
 `system: true` 应用 bundle 的 `commands` 是命令名到入口路径的映射；默认共享 bundle 权限，也可为单个 command 声明更窄的权限。shell 查询的是 command alias，权限归属和卸载归属仍是整个 `uutils` bundle。
 

@@ -10,6 +10,14 @@ GOP 初始化 → 绘制 FormaOS logo → F12 菜单（framebuffer 渲染）→ 
 
 所有界面显示在 framebuffer 上（8x16 像素字体），错误码和结果也打印在画面中。
 
+显示后端覆盖 GOP 报告的四种像素格式：
+
+| GOP `PixelFormat` | 出图路径 |
+|---|---|
+| `Rgb` / `Bgr` | 直接写线性 framebuffer |
+| `Bitmask` | 按固件通道 mask 打包后写线性 framebuffer |
+| `BltOnly`（virtio-gpu 常见） | 不映射 framebuffer，改用 `GraphicsOutput::blt` 整块/局部上传 |
+
 ## BootInfo 协议（传给内核）
 
 ```rust
@@ -86,3 +94,18 @@ ovmf/OVMF.fd     — UEFI 固件（测试用）
 ## 设计文档
 
 详见 `docs/bootloader-design.md`。
+## 启动目标的落地方式（2026-12-03）
+
+F12 菜单/`config.toml [boot] default` 选定的目标不再只停留在 loader：
+编码进 `BootInfo.loader_flags` 的 **bit4..5**（`BOOT_TARGET_SHIFT = 4`，
+0=gui / 1=tty / 2=vga），内核读出来后再经 `SYS_FB_INFO.flags` bit1..2
+发布给用户态。显示归属按模式分工：
+
+| 目标 | 显示归属 |
+|------|----------|
+| GUI | `compd`（会话合成器），tty 的 fbconsole **不接管** |
+| TTY | `compd` 不碰 framebuffer；fbconsole 文本渲染器接管 |
+| VGA | 内核 console（fbconsole 与 compd 都不接管） |
+
+内核 `SYS_FB_TAKEOVER(arg0=1)` 仍保留抢占语义，作为 GUI 模式下把残留
+文本渲染器踢下台的安全网；正常路径不需要它。

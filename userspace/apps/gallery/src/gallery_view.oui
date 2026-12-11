@@ -1,0 +1,569 @@
+// gallery_view.oui — ObjectUI 全控件画廊（DSL v2，覆盖全部 kit 控件）
+//
+// 结构：Rust 控制器（gallery_demo.rs）+ 本 DSL 视图。
+//  - 无 theme import → 自动应用 ObjectUI 内嵌默认 theme（Light/Dark 双模式）；
+//  - 属性名全部 CSS 风格（background-color / color / box-shadow / border-radius…）；
+//  - 每个控件展示其核心特性（状态、绑定、事件），按 12 类分区。
+
+import objectui_kit::{
+    Accordion, Alert, AppBar, AutoComplete, Avatar, Badge, BottomNav, Breadcrumb, Button,
+    ButtonGroup, Card, Checkbox, Chip, Collapsible, ColorPicker, Column, ComboBox, DatePicker,
+    Dialog, Divider, Drawer, DropdownButton, EmptyState, Form, Grid, Icon, Image, Menu,
+    Menubar, MenuItem, NumberField, OtpInput, Pagination, Popconfirm, ProgressBar, RadioGroup,
+    Result, Row, ScrollView, SearchField, SegmentedControl, Sidebar, Skeleton, Slider, Snackbar,
+    Spacer, SpeedDial, Split, Statistic, StatusBar, Switch, TabBar, Table, Text, TextArea,
+    TextField, TimePicker, Timeline, Toast, Tooltip, TreeView, Upload, VirtualList, Wrap,
+}
+
+// 窗口初始参数（v2 §5.2）：.rs 启动时读这里注入 WindowOptions。
+window {
+    title = "ObjectUI 全控件画廊"
+    width = 960
+    height = 720
+}
+
+// ── DSL 特性：@keyframes 动画 ──
+@keyframes pulse {
+    0.0 { opacity = 0.3 }
+    0.5 { opacity = 1.0 }
+    1.0 { opacity = 0.3 }
+}
+
+// 多属性关键帧：opacity + background-color 同时变化（变色呼吸）。
+@keyframes colorflow {
+    0.0 { opacity = 0.6; background-color = "#FF6A00" }
+    0.5 { opacity = 1.0; background-color = "#396AFC" }
+    1.0 { opacity = 0.6; background-color = "#FF6A00" }
+}
+
+// ── DSL 特性：class（hover/pressed 伪类样式）──
+class hoverbtn {
+    background-color = theme.color.primary
+    color = theme.color.bg
+    hover { background-color = theme.color.accent }
+    active { background-color = theme.color.error }
+}
+
+class outline {
+    border = 1px solid theme.color.border
+    color = theme.color.fg
+}
+
+component GalleryView {
+    prop controller: GalleryController
+    render {
+        ScrollView {
+            Column {
+                gap = 8
+                padding = 12
+                background-color = theme.color.bg
+                color = theme.color.fg
+
+                AppBar { title = "ObjectUI 全控件画廊" }
+
+                // ── 1. 主题切换（Button / Switch / 计算属性）──
+                Text { text = "主题" }
+                Row {
+                    gap = 8
+                    Button {
+                        label = "Toggle Light / Dark"
+                        on-click = => controller.toggle()
+                    }
+                    Switch { checked <=> controller.dark_mode }
+                    Text { text = controller.mode_label }
+                }
+
+                // ── 2. 动画（@keyframes + transition 块）──
+                Text { text = "动画" }
+                Row {
+                    gap = 8
+                    Column {
+                        Text { text = "pulse via @keyframes" }
+                        Column {
+                            background-color = theme.color.primary
+                            animate = "pulse"
+                            Icon { path = "icons/star.svg"; size = 16 }
+                        }
+                    }
+                    Column {
+                        Text { text = "colorflow 多属性" }
+                        Column {
+                            padding = 8
+                            border-radius = 6
+                            animate = "colorflow"
+                            Text { text = "变色+透明度" }
+                        }
+                    }
+                    Column {
+                        Text { text = "fade-in on mount" }
+                        transition {
+                            duration = 300
+                            easing = "ease_in_out"
+                            properties = ["opacity"]
+                            repeat = false
+                        }
+                    }
+                }
+
+                // ── 2.5 渐变（renderer S4：linear-gradient 背景）──
+                Text { text = "渐变背景（linear-gradient）" }
+                Row {
+                    gap = 8
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "linear-gradient(#FF6A00, #EE0979)"
+                        Text { text = "to bottom 默认" }
+                    }
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "linear-gradient(to right, #11998E, #38EF7D)"
+                        Text { text = "to right" }
+                    }
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "linear-gradient(0deg, #396AFC, #2948FF)"
+                        Text { text = "0deg to top" }
+                    }
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "linear-gradient(#FF6A00, #EE0979, #396AFC)"
+                        Text { text = "3 色" }
+                    }
+                }
+
+                // ── 2.6 图案背景（斜纹 / 棋盘格）──
+                Text { text = "图案背景（pattern-slash / checkerboard）" }
+                Row {
+                    gap = 8
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "pattern-slash(#888888, 0.08, 0.05)"
+                        Text { text = "斜纹" }
+                    }
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "checkerboard(#999999, 0.06)"
+                        Text { text = "棋盘格" }
+                    }
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        background-color = "checkerboard(rgba(57, 106, 252, 0.6), 0.05)"
+                        Text { text = "棋盘格 蓝色" }
+                    }
+                }
+
+                // ── 2.7 毛玻璃（backdrop blur 模糊背后内容）──
+                Text { text = "毛玻璃（backdrop blur）" }
+                Column {
+                    padding = 16
+                    border-radius = 12
+                    background-color = "linear-gradient(135deg, #FF6A00, #EE0979, #396AFC)"
+                    Column {
+                        padding = 12
+                        border-radius = 8
+                        blur = 6
+                        background-color = rgba(255, 255, 255, 0.45)
+                        Text { text = "毛玻璃卡片：背后渐变被模糊" }
+                    }
+                }
+
+                // ── 2.8 Transform（translate 屏幕层位移——不触发 relayout）──
+                Text { text = "transform（translate 位移，不动布局）" }
+                Row {
+                    gap = 24
+                    Column {
+                        class = "hoverbtn"
+                        translate = [24, 0]
+                        padding = 12
+                        border-radius = 8
+                        background-color = "rgba(57, 106, 252, 0.85)"
+                        Text { text = "平移 24px（布局原位置）" }
+                    }
+                    Column {
+                        class = "hoverbtn"
+                        padding = 12
+                        border-radius = 8
+                        background-color = "rgba(255, 106, 0, 0.7)"
+                        Text { text = "原位对照" }
+                    }
+                }
+
+                // ── 2.9 Transform scale/rotate（屏幕层，围绕中心）──
+                Text { text = "transform（scale / rotate，围绕中心）" }
+                Row {
+                    gap = 24
+                    Column {
+                        class = "hoverbtn"
+                        scale = 1.15
+                        padding = 12
+                        border-radius = 8
+                        background-color = "rgba(57, 106, 252, 0.85)"
+                        Text { text = "放大 1.15x" }
+                    }
+                    Column {
+                        class = "hoverbtn"
+                        rotate = 0.26
+                        padding = 12
+                        border-radius = 8
+                        background-color = "rgba(255, 106, 0, 0.7)"
+                        Text { text = "旋转 15°" }
+                    }
+                    Column {
+                        class = "hoverbtn"
+                        padding = 12
+                        border-radius = 8
+                        background-color = "rgba(46, 204, 113, 0.75)"
+                        Text { text = "原位对照" }
+                    }
+                }
+
+                // ── 2.10 部件变换沙盒（旋转 / 缩放 / 平移 —— 真实 kit 控件）──
+                Text { text = "部件变换沙盒（旋转 · 缩放 · 平移 —— 真实 kit 控件）" }
+                Row {
+                    gap = 24
+                    // 沙盒容器：把真实 kit 控件装进来，整块一起被鼠标变换。
+                    // 控件本身在内部可正常操作；在「空白处」拖动才触发变换：
+                    //   空白处拖动 = 旋转；Shift + 空白处拖动 = 平移；
+                    //   Ctrl + 滚轮 = 缩放。
+                    Div {
+                        w = 220
+                        padding = 16
+                        border-radius = 10
+                        background-color = "#F2F2F4"
+                        border = 1px solid #CCCCCC
+                        box-shadow = [0, 4, 12, #0000001A]
+                        scale = controller.card_scale
+                        rotate = controller.card_angle
+                        translate = [controller.card_dx, controller.card_dy]
+                        on-scroll = => controller.zoom(event.delta_y, event.ctrl)
+                        on-mouse-down = => controller.start_drag(event.x, event.y, event.shift)
+                        on-mouse-move = => controller.drag(event.x, event.y, event.pressed)
+                        Column {
+                            gap = 8
+                            Text { text = "真实控件（可正常操作）" }
+                            Row { gap = 8; Switch { checked <=> controller.on } Checkbox { checked <=> controller.done } }
+                            Slider { value <=> controller.volume }
+                            Row { gap = 8; Button { label = "按钮" } Chip { label = "chip"; variant = "primary" } }
+                            SegmentedControl {
+                                value = controller.seg
+                                option { label = "A" }
+                                option { label = "B" }
+                                option { label = "C" }
+                                on-change = => controller.set_seg(i)
+                            }
+                        }
+                    }
+                    Column {
+                        gap = 4
+                        Text { text = controller.transform_label }
+                        Text { text = "Ctrl + 滚轮 = 缩放" }
+                        Text { text = "空白处拖动 = 旋转；Shift + 拖动 = 平移" }
+                        Button { label = "重置"; on-click = => controller.reset_transform() }
+                    }
+                }
+
+                // ── 3. 标准交互（class hover/active + kit_interactive）──
+                Text { text = "标准交互（hover 变亮 / active 变深；class 优先）" }
+                Row {
+                    gap = 8
+                    Button { label = "themed default" }
+                    Button { label = "hover me"; class = "hoverbtn" }
+                    Button { label = "outline"; class = "outline" }
+                    Chip { label = "chip"; variant = "primary" }
+                    MenuItem { label = "menu row" }
+                }
+
+                // ── 4. 阴影 / 内阴影 / 圆角 / 边距（v2 多值简写）──
+                Text { text = "阴影 / 圆角 / 边距" }
+                Row {
+                    gap = 8
+                    Column {
+                        padding = 12
+                        background-color = #FFFFFF
+                        border-radius = 8
+                        box-shadow = [2, 4, 12, #00000059]
+                        Text { text = "box-shadow 数组" }
+                    }
+                    Column {
+                        padding = 12
+                        background-color = rgba(255, 255, 255, 0.55)
+                        border = 1px solid #cccccc
+                        inset-shadow = 6
+                        Text { text = "border + 内阴影" }
+                    }
+                    Column {
+                        padding = 12
+                        margin = [4, 8]
+                        background-color = #FFFFFF
+                        box-shadow = [0, 6, 20, rgba(0, 0, 0, 0.25)]
+                        Text { text = "margin + 大阴影" }
+                    }
+                }
+
+                Divider {}
+
+                // ── 5. 输入控件 ──
+                Text { text = "输入" }
+                TextField { value <=> controller.text; placeholder = "type here..." }
+                TextArea { value <=> controller.text_area; min-h = 60 }
+                SearchField { value = "query"; placeholder = "search..." }
+                Row {
+                    gap = 8
+                    NumberField { value = controller.volume; step = 0.1 }
+                    Slider { value <=> controller.volume }
+                    Text { text = "{controller.volume}" }
+                }
+                Row {
+                    gap = 8
+                    Switch { checked <=> controller.on }
+                    Checkbox { checked <=> controller.done }
+                }
+                Row {
+                    gap = 8
+                    DatePicker { value = "2026-01-01" }
+                    TimePicker { value = "12:00" }
+                    ColorPicker {}
+                }
+                Row {
+                    gap = 8
+                    OtpInput { value = "123456"; length = 6 }
+                    Upload { label = "upload"; filename = "doc.txt" }
+                }
+                AutoComplete { value = "app"; open = false; option { label = "apple" } option { label = "apply" } }
+                ComboBox {
+                    value = "select"
+                    options = ["a", "b", "c"]
+                    open = controller.combo_open
+                    on-close = => controller.toggle_combo()
+                }
+                TreeView { nodes = ["root", "child 1", "child 2"] }
+
+                Divider {}
+
+                // ── 6. 选择控件 ──
+                Text { text = "选择" }
+                RadioGroup {
+                    selected = 0
+                    option { label = "Apple" }
+                    option { label = "Banana" }
+                    option { label = "Cherry" }
+                }
+                SegmentedControl {
+                    value = controller.seg
+                    option { label = "A" }
+                    option { label = "B" }
+                    option { label = "C" }
+                    on-change = => controller.set_seg(i)
+                }
+                TabBar {
+                    active = controller.seg
+                    on-change = => controller.set_seg(i)
+                    tab { label = "Tab A" }
+                    tab { label = "Tab B" }
+                }
+                Pagination { total = 5; current = 0 }
+
+                Divider {}
+
+                // ── 7. 布局容器 ──
+                Text { text = "布局" }
+                Grid {
+                    cols = 3
+                    gap = 4
+                    Card { padding = 4; Text { text = "G1" } }
+                    Card { padding = 4; Text { text = "G2" } }
+                    Card { padding = 4; Text { text = "G3" } }
+                    Card { padding = 4; Text { text = "G4" } }
+                }
+                Wrap {
+                    gap = 8
+                    Badge { content = "1" }
+                    Badge { content = "2"; variant = "primary" }
+                    Badge { content = "3"; variant = "accent" }
+                }
+                Row {
+                    gap = 8
+                    Spacer {}
+                    Text { text = "spacer 前" }
+                    Text { text = "spacer 后" }
+                }
+                Split {
+                    ratio = 0.5
+                    Column { background-color = #FF000011; Text { text = "左" } }
+                    Column { background-color = #0000FF11; Text { text = "右" } }
+                }
+                Collapsible {
+                    label = "collapsible"
+                    expanded = true
+                    Text { text = "body" }
+                }
+                Accordion {
+                    panel { label = "P1"; expanded = true; Text { text = "body 1" } }
+                    panel { label = "P2"; expanded = false; Text { text = "body 2" } }
+                }
+                Breadcrumb {
+                    item { label = "Home" }
+                    item { label = "Docs" }
+                    item { label = "Current" }
+                }
+
+                Divider {}
+
+                // ── 8. 展示 / 数据 ──
+                Text { text = "展示" }
+                Row {
+                    gap = 8
+                    Avatar { initials = "OK" }
+                    Icon { path = "icons/star.svg"; size = 24 }
+                    Skeleton { size = [120, 16] }
+                    Chip { label = "tag"; variant = "primary" }
+                }
+                Timeline {
+                    item { time = "10:00"; text = "started" }
+                    item { time = "11:00"; text = "review" }
+                }
+                Statistic { title = "users"; value = "1,234"; suffix = "+" }
+                Table {
+                    header { label = "name" }
+                    header { label = "qty" }
+                    row {
+                        cell { label = "apple" }
+                        cell { label = "3" }
+                    }
+                    row {
+                        cell { label = "banana" }
+                        cell { label = "5" }
+                    }
+                }
+                Image { path = "logo.png" }
+                ProgressBar { value = controller.progress }
+                VirtualList { items = ["v1", "v2", "v3", "v4"]; item-height = 28 }
+
+                Divider {}
+
+                // ── 9. 反馈 ──
+                Text { text = "反馈" }
+                Alert { message = "info alert"; variant = "info" }
+                Toast { message = "toast msg"; variant = "success" }
+                Snackbar { message = "snackbar"; variant = "warning"; action-label = "undo" }
+                Popconfirm { message = "sure?" }
+                Result {
+                    title = "done"
+                    description = "all good"
+                    variant = "success"
+                    Button { label = "ok" }
+                }
+                EmptyState {
+                    title = "empty"
+                    description = "no items"
+                    Button { label = "add" }
+                }
+                Row {
+                    gap = 8
+                    Button { label = "打开对话框"; on-click = => controller.toggle_dialog() }
+                    Button { label = "打开抽屉"; on-click = => controller.toggle_drawer() }
+                }
+                Dialog {
+                    open = controller.dialog_open
+                    on-close = => controller.toggle_dialog()
+                    Column {
+                        gap = 8
+                        Text { text = "对话框内容" }
+                        Button { label = "关闭"; on-click = => controller.toggle_dialog() }
+                    }
+                }
+                Drawer {
+                    open = controller.drawer_open
+                    side = "right"
+                    on-close = => controller.toggle_drawer()
+                    Column { gap = 8; Text { text = "抽屉内容" } }
+                }
+
+                Divider {}
+
+                // ── 10. 动作 / 操作 ──
+                Text { text = "动作" }
+                ButtonGroup {
+                    Button { label = "left" }
+                    Button { label = "mid" }
+                    Button { label = "right" }
+                }
+                DropdownButton {
+                    label = "菜单（毛玻璃）"
+                    open = controller.menu_open
+                    on-toggle = => controller.toggle_menu()
+                    Menu {
+                        MenuItem { label = "选项 A" }
+                        MenuItem { label = "选项 B"; on-select = => controller.toggle_menu() }
+                    }
+                }
+                SpeedDial {
+                    icon = "+"
+                    path = "icons/plus.svg"
+                    open = controller.speed_open
+                    on-toggle = => controller.toggle_speed()
+                    Button { label = "new" }
+                    Button { label = "open" }
+                }
+                Tooltip { content = "a tooltip" }
+                Form {
+                    on-submit = => controller.toggle()
+                    Column { gap = 4; TextField { value = "name" } }
+                }
+
+                Divider {}
+
+                // ── 11. 导航 ──
+                Text { text = "导航" }
+                Menubar {
+                    item {
+                        label = "File"
+                        MenuItem { label = "New" }
+                        MenuItem { label = "Open" }
+                        MenuItem { label = "Save" }
+                    }
+                    item {
+                        label = "Edit"
+                        MenuItem { label = "Cut" }
+                        MenuItem { label = "Copy" }
+                        MenuItem { label = "Paste" }
+                    }
+                    item { label = "View" }
+                }
+                Row {
+                    gap = 8
+                    Sidebar {
+                        item { label = "home" }
+                        item { label = "settings" }
+                    }
+                    BottomNav {
+                        item { label = "home" }
+                        item { label = "search" }
+                        item { label = "me" }
+                    }
+                }
+                StatusBar { content = "ready" }
+
+                Divider {}
+
+                // ── 12. 滚动（ScrollView 内嵌：验证嵌套滚动 + hover 滚动条）──
+                Text { text = "嵌套滚动" }
+                ScrollView {
+                    Column { gap = 4 }
+                    Text { text = "line 1" }
+                    Text { text = "line 2" }
+                    Text { text = "line 3" }
+                    Text { text = "line 4" }
+                    Text { text = "line 5" }
+                }
+            }
+        }
+    }
+}

@@ -105,7 +105,7 @@ errno → ErrorKind 映射不正确**（ENOENT 未映射为 `NotFound`），而�
 
 ### 2026-10-17 目标探测进展
 
-- 新增独立复现程序 **`fpm-ki4`**（`packages/fpm/cli/src/bin/fpm_ki4.rs`，随镜像到 `/System/bin/fpm-ki4`）：
+- 新增独立复现程序 **`fpm-ki4`**（`packages/fpm/cli/src/bin/fpm_ki4.rs`，随镜像到 `/Apps/system/tests/fpm-ki4`）：
   在设备内"构造 tar package → 立即读回校验"循环 N 次，打印首个/全部不一致。
 - **设备内 `fpm-ki4 500` → 0 不一致；`fpm-ki4 5000` → 0 不一致。** 即**纯内存 tar 往返在设备上稳定**。
 - 但**完整 `fpm-selftest` 仍偶发**：同镜像两次运行 → 第 1 次 `22/1`、第 2 次 `23/0`。

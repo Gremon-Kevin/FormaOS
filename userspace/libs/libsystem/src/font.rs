@@ -38,10 +38,13 @@ use ttf_parser::{Face, GlyphId};
 // 状态机 0=未初始化,1=初始化中,2=已定(成功或失败)。
 // 首个调用者竞争成功的所有权;其余自旋等待。
 static STACK_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-static mut STACK_FONT: Option<Face<'static>> = None;
-/// 字形懒读状态(fd 常开 + CharStrings INDEX;加载成功后有效)。
-static mut SPARSE: Option<crate::font_sparse::DiskFont> = None;
-/// 回退图标字体(Nerd Font):主字体缺字形时使用;文件缺失则为 None。
+/// 西文/默认字体（Maple Mono NF）：拉丁字母、数字和大部分符号。
+static mut LATIN_FONT: Option<Face<'static>> = None;
+static mut LATIN_SPARSE: Option<crate::font_sparse::DiskFont> = None;
+/// CJK 字体（Noto Sans Mono CJK SC）：中文/日文/韩文与全角标点。
+static mut CJK_FONT: Option<Face<'static>> = None;
+static mut CJK_SPARSE: Option<crate::font_sparse::DiskFont> = None;
+/// 回退图标字体（Nerd Font symbols）：西文与 CJK 都没有的图形。
 static mut ICON_FONT: Option<Face<'static>> = None;
 static mut ICON_SPARSE: Option<crate::font_sparse::DiskFont> = None;
 
@@ -94,7 +97,7 @@ pub fn ensure_loaded() -> bool {
     loop {
         let state = STACK_STATE.load(Ordering::Acquire);
         match state {
-            2 => return unsafe { STACK_FONT.is_some() },
+            2 => return unsafe { LATIN_FONT.is_some() || CJK_FONT.is_some() },
             1 => {
                 core::hint::spin_loop();
                 continue;
@@ -106,7 +109,7 @@ pub fn ensure_loaded() -> bool {
                 {
                     continue;
                 }
-                // load_font 内部已设置 STACK_FONT/SPARSE 及图标字体。
+                // load_font 内部已设置 LATIN/CJK/ICON 三套字体。
                 let loaded = load_font();
                 STACK_STATE.store(2, Ordering::Release);
                 return loaded;
@@ -132,21 +135,36 @@ pub(crate) fn trace_num(n: usize) {
 }
 
 fn load_font() -> bool {
-    // 主字体必须存在;图标字体为可选回退(缺失不阻断)。
-    let main = match load_one(b"/System/fonts/NotoSansMonoCJKsc-Regular.otf") {
-        Some(m) => m,
-        None => return false,
-    };
+    // 三层回退（0009）：西文默认字体 / CJK 字体 / 符号字体。
+    // 西文缺失时退回 CJK 字体当主字体，再不行才算失败。
+    let latin = load_one(b"/System/fonts/MapleMono-NF-Regular.ttf");
+    let cjk = load_one(b"/System/fonts/NotoSansMonoCJKsc-Regular.otf");
+    if latin.is_none() && cjk.is_none() {
+        return false;
+    }
     // hmtx 自检:拉丁 advance==0 说明稀疏装载漏了 hmtx,fbconsole 会退回
     // "按位图宽度居中",等宽网格字距立刻变得忽宽忽窄(字距回归的哨兵)。
-    if let Some(gi) = main.0.glyph_index('M') {
-        if main.0.glyph_hor_advance(gi).unwrap_or(0) == 0 {
-            trace(b"[font] hmtx missing: latin advance=0\n");
+    if let Some(latin) = &latin {
+        if let Some(gi) = latin.0.glyph_index('M') {
+            if latin.0.glyph_hor_advance(gi).unwrap_or(0) == 0 {
+                trace(b"[font] hmtx missing: latin advance=0\n");
+            }
         }
     }
     unsafe {
-        STACK_FONT = Some(main.0);
-        SPARSE = Some(main.1);
+        if let Some((face, sparse)) = latin {
+            LATIN_FONT = Some(face);
+            LATIN_SPARSE = Some(sparse);
+        }
+        if let Some((face, sparse)) = cjk {
+            CJK_FONT = Some(face);
+            CJK_SPARSE = Some(sparse);
+        }
+        // 西文缺失时把 CJK 当默认字体。
+        if LATIN_FONT.is_none() {
+            LATIN_FONT = CJK_FONT.take();
+            LATIN_SPARSE = CJK_SPARSE.take();
+        }
     }
     if let Some(icon) = load_one(b"/System/fonts/SymbolsNerdFont-Regular.ttf") {
         unsafe {
@@ -268,6 +286,17 @@ const LRU_CAP: usize = 512; // 硬上限;超出丢最旧(touch 时热点已推�
 static mut LRU: alloc::vec::Vec<(u8, u32, GlyphBitmap)> = alloc::vec::Vec::new();
 static mut LRU_PX: f32 = 16.0;
 
+/// 当前光栅化像素高（framebuffer 模块做基线/行高换算用）。
+pub fn px() -> f32 {
+    unsafe { LRU_PX }
+}
+
+/// 缺字形时的回退推进宽度（半角近似）。
+pub fn cell_advance_px() -> isize {
+    let p = px();
+    if p >= 14.0 { (p * 0.55) as isize } else { 8 }
+}
+
 /// 设置光栅化像素高(fbconsole 接管时按 fb_info 的 font_px 调用;
 /// px 变化即整体失效)。此后进程生命期固定不变。
 pub fn set_px(px: f32) {
@@ -295,31 +324,53 @@ pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
     }
     // 非 Unicode 标量(代理区等)按替身码点处理
     let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-    // 先查主字体;缺字再回退图标字体。
+    // 三层回退（0009）：默认西文 → CJK → 符号；CJK 码点反过来先查 CJK，
+    // 免得西文字体的 .notdef 或半角变体抢走中文。命中 .notdef 视为缺字。
     let mut entry = None;
     let mut font_id = 0;
     unsafe {
-        if let Some(face) = STACK_FONT.as_ref() {
-            if face.glyph_index(ch).is_some() {
-                entry = rasterize_from(face, SPARSE.as_mut(), ch);
+        if is_cjk(cp) {
+            if let Some(face) = CJK_FONT.as_ref() {
+                if has_glyph(face, ch) {
+                    font_id = 3;
+                    entry = rasterize_from(face, CJK_SPARSE.as_mut(), ch);
+                }
+            }
+        }
+        if entry.is_none() {
+            if let Some(face) = LATIN_FONT.as_ref() {
+                if has_glyph(face, ch) {
+                    entry = rasterize_from(face, LATIN_SPARSE.as_mut(), ch);
+                }
+            }
+        }
+        if entry.is_none() {
+            if let Some(face) = CJK_FONT.as_ref() {
+                if has_glyph(face, ch) {
+                    font_id = 3;
+                    entry = rasterize_from(face, CJK_SPARSE.as_mut(), ch);
+                }
             }
         }
         if entry.is_none() {
             if let Some(face) = ICON_FONT.as_ref() {
-                if face.glyph_index(ch).is_some() {
+                if has_glyph(face, ch) {
                     font_id = 1;
                     entry = rasterize_from(face, ICON_SPARSE.as_mut(), ch);
                 }
             }
         }
         if entry.is_none() {
-            // 盲文点位:Noto CJK 没有 U+2800 段,终端又不该画占位框。
+            // 盲文点位:三套字体都没有 U+2800 段,终端又不该画占位框。
             // 用 2×4 点阵按码点位合成(半角 advance,与单元格同宽)。
             entry = synth_braille(cp, LRU_PX);
             if entry.is_some() {
                 font_id = 2;
             }
         }
+    }
+    if let Some(g) = entry.take() {
+        entry = Some(if box_has_vertical(cp) { fit_cell_height(g) } else { g });
     }
     let entry = entry.unwrap_or_else(GlyphBitmap::empty);
     unsafe {
@@ -331,6 +382,23 @@ pub fn glyph(cp: u32) -> Option<GlyphBitmap> {
     Some(entry)
 }
 
+/// 字体是否真的承载该字符。`glyph_index` 对缺字常常返回 `Some(GlyphId(0))`
+/// (.notdef);把 gid 0 当成“有字形”会画出占位框,还会挡住回退字体。
+fn has_glyph(face: &Face, ch: char) -> bool {
+    face.glyph_index(ch).map(|id| id.0 != 0).unwrap_or(false)
+}
+
+/// CJK 码点范围(与 `char_is_wide` 的东亚宽字符判据一致)。
+fn is_cjk(cp: u32) -> bool {
+    (0x1100..=0x115F).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+}
+
 /// 从指定字体光栅化一个字符:查 cmap → 稀疏补页 → 光栅化。
 /// None 表示该字体不承载或轮廓为空。
 fn rasterize_from(
@@ -339,6 +407,9 @@ fn rasterize_from(
     ch: char,
 ) -> Option<GlyphBitmap> {
     let gi = face.glyph_index(ch)?;
+    if gi.0 == 0 {
+        return None;
+    }
     let ready = unsafe {
         sparse
             .map(|df| crate::font_sparse::ensure_glyph(df, gi.0 as u32))
@@ -488,6 +559,49 @@ fn round_px(v: f32) -> i16 {
 
 /// 盲文点位 fallback:U+2800..U+28FF 用 2×4 点阵合成(主字体/图标字体
 /// 都没有该段)。位映射按 Unicode:1,2,3,7 左列;4,5,6,8 右列。
+static CELL_W: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(8);
+static CELL_H: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(16);
+static CELL_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(12);
+
+/// 含竖直笔画的线框字符：按格高拉伸字体字形，保证相邻行接缝连续。
+fn box_has_vertical(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x2502 | 0x2503 | 0x2506 | 0x2507 | 0x250A | 0x250B
+            | 0x250C | 0x250F | 0x2510 | 0x2513
+            | 0x2514 | 0x2517 | 0x2518 | 0x251B
+            | 0x251C | 0x2523 | 0x2524 | 0x252B
+            | 0x252C | 0x2533 | 0x2534 | 0x253B
+            | 0x253C | 0x254B
+    )
+}
+
+/// 把字形位图纵向缩放到整格高，并把顶边对齐格子顶边。
+/// 这不是自造字形：只是按格子几何缩放字体自带位图。
+fn fit_cell_height(mut g: GlyphBitmap) -> GlyphBitmap {
+    use core::sync::atomic::Ordering;
+    let cell_h = CELL_H.load(Ordering::Relaxed);
+    let base = CELL_BASE.load(Ordering::Relaxed);
+    if cell_h == 0 {
+        return g;
+    }
+    if g.h as usize != cell_h && g.h > 0 && g.w > 0 {
+        let w = g.w as usize;
+        let src_h = g.h as usize;
+        let mut alpha = alloc::vec![0u8; w * cell_h];
+        for y in 0..cell_h {
+            let sy = (y * src_h / cell_h).min(src_h - 1);
+            let src = sy * w;
+            let dst = y * w;
+            alpha[dst..dst + w].copy_from_slice(&g.alpha[src..src + w]);
+        }
+        g.alpha = alpha;
+        g.h = cell_h as u32;
+    }
+    g.top = base as i32;
+    g
+}
+
 fn synth_braille(cp: u32, px: f32) -> Option<GlyphBitmap> {
     if !(0x2800..=0x28FF).contains(&cp) {
         return None;
@@ -694,8 +808,12 @@ pub fn is_blank(cp: u32) -> bool {
 /// =14,CJK 墨迹[-0.12em,+0.88em] 铺满格,拉丁 x-height/上伸部
 /// 按基线落位。字体未加载或度量异常时返回 cell_h*3/4 兜底。
 pub fn baseline_px(cell_h: usize) -> usize {
+    use core::sync::atomic::Ordering;
+    CELL_H.store(cell_h, Ordering::Relaxed);
+    // 以默认(西文)字体度量;它缺失时用 CJK 字体。
     let (asc, desc) = unsafe {
-        match STACK_FONT.as_ref() {
+        let face = LATIN_FONT.as_ref().or(CJK_FONT.as_ref());
+        match face {
             Some(f) => (f.ascender().max(0) as usize, (-f.descender()).max(0) as usize),
             None => return cell_h * 3 / 4,
         }
@@ -705,7 +823,9 @@ pub fn baseline_px(cell_h: usize) -> usize {
         return cell_h * 3 / 4;
     }
     // 四舍五入整数算术(浮点 floor/round 同前述被 cfg 关闭)
-    ((cell_h * asc + total / 2) / total).max(1).min(cell_h.saturating_sub(1))
+    let baseline = ((cell_h * asc + total / 2) / total).max(1).min(cell_h.saturating_sub(1));
+    CELL_BASE.store(baseline, Ordering::Relaxed);
+    baseline
 }
 
 // ------------------------------------------------------------------

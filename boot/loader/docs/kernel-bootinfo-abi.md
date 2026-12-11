@@ -3,13 +3,16 @@
 The bootloader calls the kernel entry with a pointer to `BootInfo` in `RDI`
 using the SysV x86_64 calling convention after `ExitBootServices`.
 
-`target` selects the startup mode:
+The startup mode is carried in `loader_flags` bits 4..5
+(`BOOT_TARGET_SHIFT = 4`), **not** in a dedicated `target` field — `BootTarget`
+is a loader-private enum and is flattened into `loader_flags` before the
+kernel entry.
 
-| Value | Mode | Required kernel action |
+| Bits 4..5 | Mode | Required kernel action |
 | --- | --- | --- |
-| `0` | GUI | Start the graphical session. |
-| `1` | Maintenance | Start the maintenance shell. |
-| `2` | Recovery | Start the recovery console. |
+| `0` | GUI | Hand the framebuffer to the compositor; the text console must not take it over. |
+| `1` | TTY | Text console owns the framebuffer; the compositor refuses `COMMIT`. |
+| `2` | VGA | Kernel console owns the framebuffer. |
 
 The framebuffer is BGRA8888. The kernel must address pixel `(x, y)` at:
 

@@ -45,7 +45,7 @@ fn scan_input_waiters() -> Option<()> {
     use process::{ProcState, ThreadState};
     let mut targets = [(0u32, 0u32); 16];
     let mut overflow = false;
-    let n = process::try_with_table(|procs| {
+    let n = match process::try_with_table(|procs| {
         let mut n = 0usize;
         for p in procs.iter_mut() {
             if matches!(
@@ -61,7 +61,20 @@ fn scan_input_waiters() -> Option<()> {
                 }
                 let stdin = t.stdin_waiting;
                 let poll = t.ipc_wait_kind == 4;
-                if !stdin && !poll {
+                // 输入耦合端口（ipc_port::Port::input_wake）：合成器在
+                // `port_recv_timeout` 里长睡等消息，键盘字节到达时把它唤醒，
+                // 让它立刻把按键投给焦点窗口——不必再靠 1–8ms 超时兜底。
+                // 查端口表只 try_lock；拿不到就整体推迟（返回 None），
+                // 由 INPUT_WAKE_PENDING 在下一个 tick 重扫，绝不在 IRQ 里等锁。
+                let port = if t.ipc_wait_kind == 2 {
+                    match crate::ipc_port::port_input_wake_try(t.ipc_wait_id) {
+                        Some(v) => v,
+                        None => return Err(()),
+                    }
+                } else {
+                    false
+                };
+                if !stdin && !poll && !port {
                     continue;
                 }
                 if n >= targets.len() {
@@ -70,8 +83,28 @@ fn scan_input_waiters() -> Option<()> {
                     continue;
                 }
                 t.stdin_waiting = false;
-                if poll {
+                if poll || port {
+                    // 端口等待者：只清等待原因，不清 ipc_block_tick（截止点
+                    // 跨重放保持，属于 recv_timeout 自己的契约）。清掉会让
+                    // 每次唤醒都重置超时起点 → 限时等待永不超时。
                     t.ipc_wait_kind = 0;
+                    t.ipc_wait_id = 0;
+                }
+                if port {
+                    // 输入唤醒的语义是"**这次 recv 先返回**，别继续睡"：
+                    // 只把线程重新入队的话，recv 重放后会看到端口仍空、
+                    // 又睡回去，用户态根本没机会去取键盘字节。所以直接把
+                    // 它的完成槽写成 0（recv 侧把 0 解释成 EAGAIN），
+                    // 线程被唤醒后在完成槽里读到 EAGAIN 就返回用户态去
+                    // drain 键队列；同时清 ipc_block_tick，否则下一次调用
+                    // 会拿上一轮的起点算出一个早就过期的截止点，变成
+                    // 立刻 EAGAIN 的活锁。
+                    let tok = t.pending_completion;
+                    if tok != 0 {
+                        t.ipc_block_tick = 0;
+                        t.sleep_until = 0;
+                        crate::completion::complete(tok, 0);
+                    }
                 }
                 targets[n] = (p.pid, t.tid);
                 n += 1;
@@ -81,8 +114,12 @@ fn scan_input_waiters() -> Option<()> {
                 p.state = ProcState::Running;
             }
         }
-        n
-    })?;
+        Ok::<usize, ()>(n)
+    })? {
+        Ok(n) => n,
+        // 端口表被占：整体推迟到下一个 tick，等调用链下一次重扫。
+        Err(()) => return None,
+    };
     if overflow {
         INPUT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
     }
@@ -92,21 +129,13 @@ fn scan_input_waiters() -> Option<()> {
     Some(())
 }
 
-/// pointer_poll():取 "usbmouse" 环最新绝对定位报表并渲染内核指针覆盖层。
-/// devmgr 每 10ms 进程上下文调用——渲染含 framebuffer 像素写,IRQ 禁入
-/// (与卷对账同款纪律)。无新报表/无帧缓冲时零成本返回。
+/// pointer_poll():取 "usbmouse" 环最新绝对定位报表并移动硬件光标平面。
+/// devmgr 每 10ms 进程上下文调用。指针不写 framebuffer，所以即使 UCR
+/// 接管显示，光标仍由本路径维护；接管方只负责消费点击/滚轮报表。
 pub(super) fn sys_pointer_poll() -> i32 {
-    // UCR 接管后 tty 负责消费 usbmouse 环;这里只 peek 并画内核指针,
-    // 不推进 head,避免把鼠标报表抢走。
-    if crate::vga::takeover_active() {
-        if let Some((ax, ay, _btn)) = crate::driver::hidmouse::peek_latest() {
-            crate::vga::pointer_poll(ax as u32, ay as u32);
-        }
-        return 0;
-    }
-    if let Some((ax, ay, _btn)) = crate::driver::hidmouse::latest() {
-        crate::vga::pointer_poll(ax as u32, ay as u32);
-    }
+    // ABI 兼容保留的空实现：指针图标与鼠标数据消费都在用户态（console
+    // 服务独占 usbmouse 环，选区和指针样式都属于它）。内核不碰鼠标策略，
+    // 也不画像素——改指针样式不需要重启内核。
     0
 }
 

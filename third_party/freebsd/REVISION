@@ -1,0 +1,6 @@
+repo: https://github.com/freebsd/freebsd-src
+ref: releng/15.2
+path: lib/libc (P0 string, P3 gen/regex) + lib/msun/src (P4 libm)
+fetched: 2026-11-29
+files: 196
+license: BSD-2-Clause / BSD-3-Clause / ISC / MIT (per-file SPDX in MANIFEST)

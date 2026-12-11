@@ -1,7 +1,7 @@
 //! 常驻服务的启动守卫。
 //!
 //! sysmgr 在 fork/exec 前设置 `FORMA_SERVICE=<name>`；服务入口调用
-//! `require(name)`。直接运行 `/State/services/*` 会因环境不匹配退出，
+//! `require(name)`。直接运行 `/Apps/system/<name>/<name>` 会因环境不匹配退出，
 //! 统一提示用 `service enable <name>`。
 
 pub fn require(name: &str) -> bool {

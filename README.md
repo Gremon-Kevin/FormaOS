@@ -14,18 +14,26 @@ Read [AGENTS.md](AGENTS.md) for repository rules, and only the relevant
 document under `docs/modules/` for a narrow task.
 
 ```text
+node build.js doctor   # 环境自检：缺什么就给可执行的安装命令
+node build.js deps     # 预拉第三方源码（zsh / libc++ / UCA / FreeBSD libc）
 node build.js          # build kernel, userspace and disk image
 node build.js test     # build and run regression tests
 node build.js run      # build and start QEMU
 node build.js fpm      # build only the fpm package manager (Forma target)
 ```
 
-Toolchain requirements: Rust from `rust-toolchain.toml`, Node.js, NASM and
-`qemu-system-x86_64`. QEMU is resolved from `PATH`, or from the `QEMU`
-environment variable when it is installed elsewhere.
-On Windows, `build.js` uses Rust's GNU host toolchain by default to avoid the
-MSYS `link.exe` conflict; set `FORMA_RUSTUP_TOOLCHAIN` to select another
-installed toolchain.
+Toolchain requirements: Rust from `rust-toolchain.toml`, Node.js (>= 18),
+MinGW gcc, clang, bash and `qemu-system-x86_64` (QEMU only for `run`/`test`).
+QEMU is resolved from `PATH`, or from the `QEMU` environment variable when it
+is installed elsewhere. `node build.js doctor` prints the exact install
+commands per missing item; the full matrix and troubleshooting live in
+[docs/modules/build-environment.md](docs/modules/build-environment.md).
+
+Nothing in the tree hard-codes a machine path: the rustup channel is derived
+from the host triple, the Forma linker wrapper path is injected by `build.js`
+through `--config`, and every tracked cargo config only names bare programs
+resolved via `PATH`. A fresh clone therefore builds on any Windows machine with
+the environment above; set `FORMA_RUSTUP_TOOLCHAIN` to pick a different channel.
 
 The kernel uses the vendored `third_party/redoxfs/` path dependency (no
 crates.io download). Image assembly uses the host archiver built from the
@@ -61,10 +69,11 @@ docs/modules/          concise AI context by subsystem
   `shared/abi` is the only source of syscall numbers.
 - VFS routes to RedoxFS, ProcFS, or the Dev/Sys service backends; callers must
   not depend on filesystem internals.
-- `/System/bin` contains image-injected, non-bundle system executables
-  (TCB, recovery and system management); it must not contain tests.
-  Replaceable system commands live in `/Apps/system/coreutils`; test programs
-  live in `/Apps/system/tests` and only appear in the test image profile.
+- Every system program is an fpm `system: true` bundle under
+  `/Apps/system/<name>/`; the kernel boots `/Apps/system/init/init`. `/System`
+  holds only libraries, fonts, drivers and shared data. `/System/bin` does not
+  exist. Test programs live in `/Apps/system/tests` and only appear in the test
+  image profile.
 - Image contents, build targets, dynamic build projects, and focused-test
   dependencies are declared in `boot/image/image_config.json` and
   `boot/test/test_manifest.json`; do not duplicate those lists in build scripts.
@@ -76,6 +85,7 @@ docs/modules/          concise AI context by subsystem
 ## Documentation
 
 - [Filesystems and VFS](docs/modules/filesystem.md)
+- [Build environment and portability](docs/modules/build-environment.md)
 - [Security model](docs/modules/security-model.md)
 - [POSIX infrastructure](docs/modules/posix-infrastructure.md)
 - [Architecture review 2026-10-26](docs/architecture-review-2026-10-26.md)

@@ -310,6 +310,12 @@ pub struct AcpiInfo {
     pub reset_value: u8,
     pub smi_cmd: u32,
     pub acpi_enable: u8,
+    /// FADT 的 PM1a 事件块 / PM 定时器块 I/O 端口（0 = 平台没给）。
+    ///
+    /// PM Timer 是规范写死 3.579545MHz 的独立硬件计数器，不依赖中断、不定义
+    /// 于 TSC 或 LAPIC 的虚拟实现，正好可以当作校准 LAPIC/TSC 的参考时钟
+    /// （Linux/Windows 也都这么用）。
+    pub pm_tmr_blk: u32,
 }
 
 static ACPI: SpinLock<Option<AcpiInfo>> = SpinLock::new(None);
@@ -359,6 +365,7 @@ pub fn init(rsdp_address: Option<u64>) {
                 reset_value: ptr::read_volatile(core::ptr::addr_of!((*fadt).reset_value)),
                 smi_cmd: ptr::read_volatile(core::ptr::addr_of!((*fadt).smi_cmd)),
                 acpi_enable: ptr::read_volatile(core::ptr::addr_of!((*fadt).acpi_enable)),
+                pm_tmr_blk: ptr::read_volatile(core::ptr::addr_of!((*fadt).pm_tmr_blk)),
             }
         };
         *ACPI.lock() = Some(info);
@@ -573,6 +580,48 @@ pub fn cpu_count() -> usize {
 
 // -----------------------------------------------------------------------
 // Power-off  (ACPI S5 / SLP_EN)
+// -----------------------------------------------------------------------
+/// 读取 PM Timer 当前计数（FADT PM1_TMR 块，32 位、自由运行）。
+///
+/// 速率是 ACPI 规范写死的 3.579545 MHz（10ms = 35795 tick），与中断、
+/// TSC、LAPIC 的虚拟实现完全无关，是校准其它时钟的可靠参考。
+/// 平台没有给这块（pm_tmr_blk == 0）时返回 None。
+pub fn pm_timer_read() -> Option<u32> {
+    let blk = {
+        let guard = ACPI.lock();
+        match *guard {
+            Some(i) => i.pm_tmr_blk,
+            None => 0,
+        }
+    };
+    if blk == 0 {
+        return None;
+    }
+    Some(unsafe { crate::io::inl(blk as u16) })
+}
+
+/// 自旋等待 PM Timer 前进 `ticks`（1 tick ≈ 279.37ns）。
+///
+/// 用硬件计数器当墙钟：即使在 TCG 里 `io_wait`/忙等时长不可预测，
+/// PM Timer 的计数也稳定；超时上限只用于防止平台把它做死。
+pub fn pm_wait_ticks(ticks: u32) -> bool {
+    let t0 = match pm_timer_read() {
+        Some(v) => v,
+        None => return false,
+    };
+    for _ in 0..50_000_000u32 {
+        let t = match pm_timer_read() {
+            Some(v) => v,
+            None => return false,
+        };
+        // 32 位自由运行：用 wrapping_sub 判进度。
+        if t.wrapping_sub(t0) >= ticks {
+            return true;
+        }
+    }
+    false
+}
+
 // -----------------------------------------------------------------------
 pub fn power_off() -> ! {
     println!("System is shutting down...");

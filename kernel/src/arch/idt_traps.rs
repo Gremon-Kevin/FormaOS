@@ -239,6 +239,49 @@ unsafe fn serial_dec(mut v: u64) {
     }
 }
 
+/// 入口帧取证：坏 SS 时打印入口栈源帧与硬件压栈的 SS。
+///
+/// 判定：
+///   * `hw_ss != 0x1B` ⇒ CPU 压栈时用户 SS 寄存器就是坏的（硬件状态问题）；
+///   * `hw_ss == 0x1B` 而 `frame_ss` 坏 ⇒ 入口栈副本被踩（碰撞/复制问题）。
+pub(crate) fn dump_entry_src(
+    cpu: u32,
+    top: u64,
+    ksp: u64,
+    frame_ss: u64,
+    pid: u32,
+    tid: u32,
+) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    // 优先用入口 stub 记录的真实源指针；不在本核入口栈范围内则回退 top-8。
+    let er = crate::percpu::entry_src_rsp();
+    let in_stack = er != 0 && er <= top && er >= top.wrapping_sub(96);
+    let hw_ss = unsafe {
+        let a = if in_stack { er + 88 } else { top.wrapping_sub(8) };
+        core::ptr::read_volatile(a as *const u64)
+    };
+    // Irq/0x23: a=top, b=入口源指针(或0), c=硬件压栈的 SS
+    crate::diag::emit(
+        crate::diag::Domain::Irq,
+        0x23,
+        top,
+        if in_stack { er } else { ksp },
+        hw_ss,
+    );
+    // Irq/0x24: a=frame.ss, b=pid<<32|tid, c=cpu
+    crate::diag::emit(
+        crate::diag::Domain::Irq,
+        0x24,
+        frame_ss,
+        ((pid as u64) << 32) | tid as u64,
+        cpu as u64,
+    );
+}
+
 pub(super) fn crash_dump(code: crate::err::Code, name: &str, rip: u64, cs: u64, rflags: u64, err: Option<u64>) {
     // 统一中枢：先把这次崩溃记进事件树，再倒出最近 16 条，回答"崩之前
     // 发生过什么"。全部走无锁串口，可在崩溃路径安全调用（§12.17）。
@@ -595,6 +638,14 @@ pub(super) fn exc_ss(f: &mut TrapFrame) {
     }
 }
 pub(super) fn exc_gp(f: &mut TrapFrame) {
+    // 出口帧修复：KPTI 出口把已验证帧复制到入口栈后，副本偶发被写坏，
+    // iretq 随即 #GP（现场 err=不存在的选择子 / RIP 非 canonical）。
+    // 源帧仍在内核栈上且已校验过：重拷贝 + 重新 iretq，避免整机停机。
+    if f.cs == 0x08 && f.rip == crate::idt::kti_iretq_addr() {
+        if unsafe { crate::kti::try_repair_iret() } {
+            unreachable!("try_repair_iret must not return on success");
+        }
+    }
     if f.cs & 3 != 0 {
         let pid = crate::sched::current_pid();
         crate::err::warn(

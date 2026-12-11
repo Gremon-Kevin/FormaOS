@@ -1,0 +1,25 @@
+[package]
+name = "compd"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+libwire = { path = "../../libs/libwire" }
+libvk = { path = "../../libs/libvk" }
+abi = { path = "../../../shared/abi" }
+# 指针美术是 SVG 素材（与图标同一套管线），合成器启动时用 resvg 光栅化一次。
+# 原来那套 SDF 现算保留作兜底：素材缺失/解析失败时指针还能出来。
+resvg = "0.46"
+usvg = "0.46"
+tiny-skia = "0.11"
+
+[[bin]]
+name = "compd"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

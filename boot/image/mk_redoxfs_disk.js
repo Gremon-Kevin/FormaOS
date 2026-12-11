@@ -18,14 +18,41 @@ const ROOT_LBA = 1024;
 // 2026-10-28 加 fdraceprobe 后把 200 MB 撑满，redoxfs 返回 ENOSPC——在 Windows
 // 上 io::Error 的 raw code 也是 28，显示成「打印机缺纸」，极易误判成磁盘满/
 // 权限问题。留 50% 余量。
-const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 384 * 1024 * 1024;
+// 2026-12-11 又撑满一次：files 换成真输入控件（objectui-kit 静态进二进制）
+// 后单个 app 29.5 MB，384 MiB 的根分区写不下 → 抬到 512 MiB（同样留 ~50%）。
+const DISK_BYTES = Number(process.env.FORMA_DISK_BYTES) || 512 * 1024 * 1024;
 const TEMP = path.join(BOOT, `.redoxfs-image-${process.pid}`);
-// 默认信任锚；可用 FORMAOS_CACHE_PUBLIC_KEY 覆盖（配合 FORMAOS_CACHE_PRIVATE_KEY
-// 做本地 trusted 启动链闭环验证）。
+// 私钥本地保存(gitignored)；不存在时构建期自动生成一对 Ed25519，并把
+// 公钥写进镜像的 fpm trust store（runtime key）。这样 generation/closure
+// 可验签，dynlinker 走 launch-closure 快路径，而不是每个动态程序都做
+// 全库 digest 校验（TCG 下单服务启动差 ~0.5–1 s）。
+// 可用 FORMAOS_CACHE_PRIVATE_KEY / FORMAOS_CACHE_PUBLIC_KEY 覆盖。
+const CACHE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-cache-key.pem');
+function ensureCacheKey() {
+    let privateKey = process.env.FORMAOS_CACHE_PRIVATE_KEY;
+    if (!privateKey && fs.existsSync(CACHE_PRIVATE_KEY_FILE)) {
+        privateKey = fs.readFileSync(CACHE_PRIVATE_KEY_FILE, 'utf8');
+    }
+    if (!privateKey) {
+        const pair = crypto.generateKeyPairSync('ed25519');
+        privateKey = pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+        fs.writeFileSync(CACHE_PRIVATE_KEY_FILE, privateKey, { mode: 0o600 });
+        if (!process.env.FORMAOS_CACHE_PUBLIC_KEY) {
+            process.env.FORMAOS_CACHE_PUBLIC_KEY = pair.publicKey
+                .export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+        }
+        console.log('build: generated dynlinker cache key (.formaos-cache-key.pem)');
+    } else if (!process.env.FORMAOS_CACHE_PUBLIC_KEY) {
+        const pub = crypto.createPublicKey(crypto.createPrivateKey(privateKey))
+            .export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+        process.env.FORMAOS_CACHE_PUBLIC_KEY = pub;
+    }
+    return privateKey;
+}
+ensureCacheKey();
+// 默认信任锚；通常由上面的自动生成/环境变量提供。
 const TRUSTED_CACHE_PUBLIC_KEY = process.env.FORMAOS_CACHE_PUBLIC_KEY
     || '912fdabfc102bf46e6ea3f631fe977e520efd11fb6d75895fb152cf1c8398da1';
-// 私钥本地保存(gitignored);存在即自动用于签名 generation/closure。
-const CACHE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-cache-key.pem');
 // fpm package dev key：构建期生成并注入 role=package 的信任条目，并用于
 // 签名测试包（/Config/fpm/pkgcache/hello.fap）。私钥 gitignored。
 const PACKAGE_PRIVATE_KEY_FILE = path.join(__dirname, '.formaos-package-key.pem');
@@ -324,17 +351,32 @@ function resolveHostTool(name, envName) {
     return null;
 }
 
+// 宿主三元组/工具链：与 build.js 同一规则（不写死机器通道名）。
+function hostTriple() {
+    const r = require('child_process').spawnSync(process.env.FORMA_RUSTC || 'rustc', ['-vV'], { encoding: 'utf8' });
+    const m = r.status === 0 && /host:\s*(\S+)/.exec(r.stdout);
+    if (m) return m[1];
+    return process.platform === 'win32' ? 'x86_64-pc-windows-gnu' : 'x86_64-unknown-linux-gnu';
+}
+
+function hostToolchain(host) {
+    if (process.env.FORMA_RUSTUP_TOOLCHAIN) return process.env.FORMA_RUSTUP_TOOLCHAIN;
+    return process.platform === 'win32'
+        ? `nightly-${host.replace(/-msvc$/, '-gnu')}`
+        : 'nightly';
+}
+
 // 从 vendored redoxfs 源码树构建宿主机 archiver（缺失时自愈：clean 会递归
 // 删除仓库内所有 target/ 目录，包括本工具的构建产物）。
 function vendoredArchiver() {
     if (process.platform !== 'win32') return null;
     const manifest = path.join(ROOT, 'third_party', 'redoxfs', 'Cargo.toml');
     if (!fs.existsSync(manifest)) return null;
-    const target = 'x86_64-pc-windows-gnu';
+    const target = hostTriple();
     const binary = path.join(ROOT, 'third_party', 'redoxfs', 'target', target, 'release', 'redoxfs-ar.exe');
     if (fs.existsSync(binary)) return binary;
 
-    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN || 'nightly-x86_64-pc-windows-gnu';
+    const toolchain = hostToolchain(target);
     console.log('redoxfs-image: building vendored redoxfs-ar (missing after clean)...');
     // --no-default-features：跳过 fuser（FUSE 挂载依赖在 Windows 上无法编译），
     // ar 只需要 redoxfs 文件系统实现本体。
@@ -371,6 +413,33 @@ function buildRoot(root, cli) {
         }
         fs.chmodSync(output, mode(entry.mode, 0o644));
     }
+    // data_dirs：整目录复制数据文件（目前是 /System/share/zoneinfo 的 TZif）。
+    // 跳过符号链接（Windows 上不可移植），只装常规文件。
+    for (const entry of CONFIG.data_dirs || []) {
+        const srcDir = path.resolve(ROOT, entry.source_dir);
+        if (!fs.existsSync(srcDir)) {
+            if (entry.required) fail(`required data dir is missing: ${srcDir}`);
+            console.warn(`redoxfs-image: skipping missing data dir ${srcDir}`);
+            continue;
+        }
+        const targetBase = entry.target_dir || '/System/share';
+        const perm = mode(entry.mode, 0o644);
+        const walk = (rel) => {
+            const dir = path.join(srcDir, rel);
+            for (const name of fs.readdirSync(dir)) {
+                const src = path.join(dir, name);
+                const relPath = rel ? path.posix.join(rel.replace(/\\/g, '/'), name) : name;
+                const st = fs.lstatSync(src);
+                if (st.isSymbolicLink()) continue;
+                if (st.isDirectory()) {
+                    walk(relPath);
+                    continue;
+                }
+                putFile(root, path.posix.join(targetBase, relPath), src, perm);
+            }
+        };
+        walk('');
+    }
     const sections = ['programs', 'tools', 'system_apps', 'libraries', 'kmods', 'user_drivers'];
     if (cli['include-tests']) sections.push('test_programs');
     for (const sectionName of sections) {
@@ -386,8 +455,13 @@ function buildRoot(root, cli) {
                 continue;
             }
             // tools 按来源拆分目录：uutils→coreutils，shadow→shadow，其余→tools。
+            // programs 每个程序独占 /Apps/system/<name> 目录（fpm bundle root）。
             // system_apps 允许每个条目自带 target_dir（独立 app bundle 目录）。
             let targetDir = (typeof entry === 'object' && entry.target_dir) || section.target_dir;
+            if (sectionName === 'programs') {
+                targetDir = (typeof entry === 'object' && entry.target_dir)
+                    || path.posix.join(section.target_dir, name);
+            }
             if (sectionName === 'tools') {
                 const buildTarget = (typeof entry === 'object' && entry.build_target)
                     || section.build_target;
@@ -426,16 +500,11 @@ function buildRoot(root, cli) {
 }
 
 // ===== FPM 构建期 preinstalled 种子 =====
-// 把 /System/bin 下真实程序登记为 preinstalled bundle，烘焙 registry 种子，
-// 使开机 fpm list 即反映真实系统。对齐 fpm-core：Entry 字段同 registry.rs，
-// manifest_hash = canonical(key 排序紧凑 JSON) 的 sha256（同 archive.rs）。
+// 每个系统程序都是独立 system bundle：payload 位于 /Apps/system/<install_root>/
+// 下，命令入口同目录。init 也按包登记（内核直接加载，不经 exec 门）。
+// 对齐 fpm-core：Entry 字段同 registry.rs，manifest_hash = canonical(key 排序
+// 紧凑 JSON) 的 sha256（同 archive.rs）。
 const FPM_PREINSTALL_VERSION = '0.1.0';
-// diskutils 改为独立 system bundle（com.forma.diskutils），不再逐个种子。
-const DISKUTILS_NAMES = new Set(
-    (CONFIG.programs?.list || [])
-        .filter(entry => (entry.build_target || CONFIG.programs.build_target) === 'diskutils')
-        .map(entryName),
-);
 
 // 全镜像的 system bundle 签名 manifest 收集器：最终写成单文件索引
 // /Config/manifests/system.jsonl（每行一个 manifest）。每个 manifest 仍
@@ -532,75 +601,72 @@ function canonicalize(value) {
 function sha256Hex(data) {
     return crypto.createHash('sha256').update(data).digest('hex');
 }
-function writeFpmSeed(root) {
-    const binDir = path.join(root, 'System', 'bin');
-    let names = [];
-    try {
-        names = fs.readdirSync(binDir, { withFileTypes: true })
-            .filter(e => e.isFile()).map(e => e.name).sort();
-    } catch { return; }
-    const cfgDir = path.join(root, 'Config', 'fpm');
-    fs.mkdirSync(cfgDir, { recursive: true });
-
-    let written = 0;
-    for (const name of names) {
-        // init 不是 bundle；diskutils/sudo/su/devmgr/netstack 由独立 bundle 覆盖。
-        if (name === 'init'
-            || DISKUTILS_NAMES.has(name)
-            || name === 'sudo'
-            || name === 'su'
-            || name === 'devmgr'
-            || name === 'netstack') {
-            continue;
+// 按 install_root 分组：同一 target_dir 的程序同属一个 bundle
+// （diskutils 的 mount/unmount/... 共用一个包；其余每个程序独占一包）。
+// 目录规则必须与 buildRoot 完全一致，否则 manifest 指向不存在的文件。
+function programGroups(root) {
+    const groups = new Map();
+    const add = (section, sectionName, entry) => {
+        const name = entryName(entry);
+        let targetDir = (typeof entry === 'object' && entry.target_dir) || section.target_dir;
+        if (sectionName === 'programs') {
+            targetDir = (typeof entry === 'object' && entry.target_dir)
+                || path.posix.join(section.target_dir, name);
         }
-        const id = `com.forma.${name}`;
-        const realPath = `/System/bin/${name}`;
-        let hash;
-        try {
-            hash = sha256Hex(fs.readFileSync(path.join(binDir, name)));
-        } catch {
-            continue;
-        }
-        const manifest = {
-            id,
-            name,
-            type: 'app',
-            system: true,
-            version: FPM_PREINSTALL_VERSION,
-            arch: 'x86_64',
-            min_kernel_abi: 1,
-            permission_schema: 1,
-            commands: { [name]: { entry: realPath } },
-            files: [realPath],
-            checksums: { [realPath]: `sha256-${hash}` },
-            permissions: ['fs:read:/', 'fs:write:/'],
-            source: { type: 'preinstalled', url: '' },
-        };
-        bundleSign(manifest, [{ path: realPath, hash }]);
-        stageSystemManifest(path.join(root, 'Apps', 'system', name), manifest);
-        written += 1;
-    }
-    // registry.db 由 flushRegistry 在全部 bundle stage 完成后烘焙。
-    // `service` 是 sysmgr 的多调用别名（argv[0] 派发）。
-    const sysmgrHost = path.join(root, 'System', 'bin', 'sysmgr');
-    if (fs.existsSync(sysmgrHost)) {
-        for (const serviceAlias of [
-            path.join(root, 'Apps', 'system', 'service'),
-            path.join(root, 'Apps', 'system', 'tools', 'service'),
-        ]) {
-            fs.mkdirSync(path.dirname(serviceAlias), { recursive: true });
-            try {
-                fs.linkSync(sysmgrHost, serviceAlias);
-            } catch (_) {
-                fs.copyFileSync(sysmgrHost, serviceAlias);
-            }
-            fs.chmodSync(serviceAlias, 0o755);
-        }
-    }
-    console.log(`redoxfs-image: fpm /System/bin bundles staged (${written})`);
+        const installRoot = path.posix.basename(targetDir);
+        // 只有落在 /Apps/system/<root> 下的程序才是 fpm bundle；
+        // 其余（如内核态驱动目录）不是包。
+        if (!targetDir.startsWith('/Apps/system/')) return;
+        const host = path.join(root, ...targetDir.split('/').filter(Boolean), name);
+        if (!fs.existsSync(host)) return;
+        if (!groups.has(installRoot)) groups.set(installRoot, []);
+        groups.get(installRoot).push({
+            path: name,
+            hash: sha256Hex(fs.readFileSync(host)),
+            commandName: name,
+            commandEntry: `${targetDir}/${name}`,
+        });
+    };
+    for (const entry of CONFIG.programs?.list || []) add(CONFIG.programs, 'programs', entry);
+    for (const entry of CONFIG.user_drivers?.list || []) add(CONFIG.user_drivers, 'user_drivers', entry);
+    return groups;
 }
 
-// ===== system bundle：testutils / diskutils / coreutils =====
+function writeProgramBundles(root) {
+    const groups = programGroups(root);
+    // `service` 是 sysmgr 的多调用别名（argv[0] 派发），与 sysmgr 同目录同 inode。
+    const sysmgrDir = path.join(root, 'Apps', 'system', 'sysmgr');
+    const sysmgrHost = path.join(sysmgrDir, 'sysmgr');
+    if (fs.existsSync(sysmgrHost)) {
+        const alias = path.join(sysmgrDir, 'service');
+        try {
+            fs.linkSync(sysmgrHost, alias);
+        } catch (_) {
+            fs.copyFileSync(sysmgrHost, alias);
+        }
+        fs.chmodSync(alias, 0o755);
+        const sysmgrGroup = groups.get('sysmgr');
+        if (sysmgrGroup) {
+            sysmgrGroup.push({
+                path: 'service',
+                hash: sha256Hex(fs.readFileSync(alias)),
+                commandName: 'service',
+                commandEntry: '/Apps/system/sysmgr/service',
+            });
+        }
+    }
+    for (const [installRoot, entries] of groups) {
+        writeSystemBundle(root, {
+            id: `com.forma.${installRoot}`,
+            name: installRoot,
+            installRoot,
+            entries,
+        });
+    }
+    console.log(`redoxfs-image: fpm program bundles staged (${groups.size})`);
+}
+
+// ===== system bundle：config / coreutils / shadow / ps / editor / testutils =====
 // 构建期生成签名 manifest（写入 /Config/manifests/system.jsonl 与 payload 内
 // manifest.json），由 init 在启动时调用 sys_bundle_install_system_index 幂等登记。
 function bundleSign(manifest, entries) {
@@ -669,7 +735,7 @@ function directoryBundleEntries(root, relativeDir, commandBase) {
 }
 
 function writeSystemBundles(root) {
-    // config：独立的 system bundle，命令直接暴露为 `config`（无 /System/bin shim）。
+    // config：独立的 system bundle，命令直接暴露为 `config`（独立 payload 目录）。
     {
         const host = path.join(root, 'Apps', 'system', 'config', 'config');
         if (fs.existsSync(host)) {
@@ -686,6 +752,10 @@ function writeSystemBundles(root) {
                 permissions: [
                     'fs:read:/Config',
                     'fs:write:/Config/system',
+                    // 工具配置（0009）：账号、fpm 源/槽位、设备绑定表。
+                    'fs:write:/Config/accounts',
+                    'fs:write:/Config/fpm',
+                    'fs:write:/State/devmgr',
                     'fs:read:/Home/$SELF/.config',
                     'fs:write:/Home/$SELF/.config',
                 ],
@@ -707,44 +777,8 @@ function writeSystemBundles(root) {
         installRoot: 'shadow',
         entries: directoryBundleEntries(root, 'Apps/system/shadow', '/Apps/system/shadow'),
     });
-    // devmgr（设备表/管理界面已内置，独立 devlist 已移除）。
-    {
-        const devmgrHost = path.join(root, 'System', 'bin', 'devmgr');
-        const entries = [];
-        if (fs.existsSync(devmgrHost)) {
-            entries.push({
-                path: '/System/bin/devmgr',
-                hash: sha256Hex(fs.readFileSync(devmgrHost)),
-                commandName: 'devmgr',
-                commandEntry: '/System/bin/devmgr',
-            });
-        }
-        writeSystemBundle(root, {
-            id: 'com.forma.devmgr',
-            name: 'devmgr',
-            installRoot: 'devmgr',
-            entries,
-        });
-    }
-    // 网络工具/服务统一 netutils 包。
-    {
-        const netstackHost = path.join(root, 'State', 'services', 'netstack');
-        if (fs.existsSync(netstackHost)) {
-            writeSystemBundle(root, {
-                id: 'com.forma.netutils',
-                name: 'netutils',
-                installRoot: 'netutils',
-                entries: [{
-                    path: '/State/services/netstack',
-                    hash: sha256Hex(fs.readFileSync(netstackHost)),
-                    commandName: 'netstack',
-                    commandEntry: '/State/services/netstack',
-                }],
-            });
-        }
-    }
-    // ps / edit 各自成包（二进制仍在 /Apps/system/tools，绝对登记）。
-    for (const name of ['ps', 'edit']) {
+    // ps / editor 各自成包（二进制仍在 /Apps/system/tools，绝对登记）。
+    for (const name of ['ps', 'editor']) {
         const host = path.join(root, 'Apps', 'system', 'tools', name);
         if (!fs.existsSync(host)) continue;
         writeSystemBundle(root, {
@@ -766,41 +800,6 @@ function writeSystemBundles(root) {
         installRoot: 'tests',
         entries: directoryBundleEntries(root, 'Apps/system/tests', '/Apps/system/tests'),
     });
-    // diskutils：二进制仍在 /System/bin，bundle 以绝对 command 登记。
-    const diskutils = [...DISKUTILS_NAMES].sort()
-        .map(name => {
-            const host = path.join(root, 'System', 'bin', name);
-            if (!fs.existsSync(host)) return null;
-            return {
-                path: `/System/bin/${name}`,
-                hash: sha256Hex(fs.readFileSync(host)),
-                commandName: name,
-                commandEntry: `/System/bin/${name}`,
-            };
-        })
-        .filter(Boolean);
-    writeSystemBundle(root, {
-        id: 'com.forma.diskutils',
-        name: 'diskutils',
-        installRoot: 'diskutils',
-        entries: diskutils,
-    });
-    // sudo / su：sudo-rs 提供的两个独立命令，按 crates.io 名称各自成包。
-    for (const name of ['sudo', 'su']) {
-        const host = path.join(root, 'System', 'bin', name);
-        if (!fs.existsSync(host)) continue;
-        writeSystemBundle(root, {
-            id: `com.forma.${name}`,
-            name,
-            installRoot: name,
-            entries: [{
-                path: `/System/bin/${name}`,
-                hash: sha256Hex(fs.readFileSync(host)),
-                commandName: name,
-                commandEntry: `/System/bin/${name}`,
-            }],
-        });
-    }
 }
 
 // ===== FPMR 二进制帧编码（严格对齐 kernel/src/fpm/codec.rs）=====
@@ -972,7 +971,7 @@ function buildUstar(files) {
 }
 function writeLocalSource(root) {
     // payload 复用一个真实 ELF（vol），作为包内 bin/hello。
-    const payloadSrc = path.join(root, 'System', 'bin', 'vol');
+    const payloadSrc = path.join(root, 'Apps', 'system', 'diskutils', 'vol');
     if (!fs.existsSync(payloadSrc)) return;
     const payload = fs.readFileSync(payloadSrc);
     const manifest = {
@@ -1047,11 +1046,8 @@ function writeLocalSource(root) {
 
 // 测试用常驻 bundle：payload 复用 fpm-ki4（`w` 模式常驻，供 PendingUninstall 用例）。
 function writeTestBundle(root) {
-    const payloadSrc = [
-        path.join(root, 'Apps', 'system', 'tests', 'fpm-ki4'),
-        path.join(root, 'System', 'bin', 'fpm-ki4'),
-    ].find((candidate) => fs.existsSync(candidate));
-    if (!payloadSrc) return;
+    const payloadSrc = path.join(root, 'Apps', 'system', 'tests', 'fpm-ki4');
+    if (!fs.existsSync(payloadSrc)) return;
     const payload = fs.readFileSync(payloadSrc);
     const manifest = {
         id: 'a.k',
@@ -1101,19 +1097,34 @@ function writeTestBundle(root) {
 // 侧保留 stat-first 校验兜底——清单漏项首启仍会被修,只是付单笔事务。
 // 效果:首启 chmod/chown 同步写事务归零(2026-10-10 启动耗时治理)。
 function writePermfixManifest(root) {
-    const lines = [];
-    const add = (p, mode, uid = 0, gid = 0) =>
-        lines.push(`${p.replace(/^\//, '')}\t${mode.toString(8)}\t${uid}\t${gid}`);
+    // 同一路径可能被多个 walk 覆盖（例如 bundle 目录里同时有程序和
+    // manifest.json），用 Map 去重，后者覆盖前者。
+    const entries = new Map();
+    const add = (p, mode, uid = 0, gid = 0) => {
+        const key = p.replace(/^\//, '');
+        entries.set(key, `${key}\t${mode.toString(8)}\t${uid}\t${gid}`);
+    };
     const walkFiles = (dir, fileMode, special = {}) => {
         try {
             for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
-                if (e.isFile()) add(`${dir}/${e.name}`, special[e.name] ?? fileMode);
+                if (e.isFile()) {
+                    // bundle 完整性材料是数据文件，不能带执行位。
+                    add(`${dir}/${e.name}`, e.name === 'manifest.json' ? 0o644 : (special[e.name] ?? fileMode));
+                }
             }
         } catch { /* 目录不存在(镜像配置变化)时无操作 */ }
     };
     const setuid = { sudo: 0o4755, su: 0o4755 };
-    walkFiles('/System/bin', 0o755, setuid);
-    walkFiles('/State/services', 0o755);
+    // 每个程序在自己的 /Apps/system/<name> bundle 目录里。
+    const programDirs = new Set();
+    for (const [section, isPrograms] of [[CONFIG.programs, true], [CONFIG.user_drivers, false]]) {
+        for (const entry of section?.list || []) {
+            const name = entryName(entry);
+            programDirs.add((typeof entry === 'object' && entry.target_dir)
+                || (isPrograms ? path.posix.join(section.target_dir, name) : section.target_dir));
+        }
+    }
+    for (const dir of programDirs) walkFiles(dir, 0o755, setuid);
     // 用户态驱动可执行（usbdrv 等经 service.conf 以绝对路径启动）；
     // .kmod 是数据文件（装载器读页映射），恒 0644。
     walkFiles('/System/drivers/user', 0o755);
@@ -1122,7 +1133,6 @@ function writePermfixManifest(root) {
     walkFiles('/Apps/system/shadow', 0o755, setuid);
     walkFiles('/Apps/system/tools', 0o755, setuid);
     walkFiles('/Apps/system/config', 0o755);
-    add('/Apps/system/service', 0o755);
     walkFiles('/Apps/system/tests', 0o755);
     walkFiles('/System/lib', 0o644);
     walkFiles('/Config/system', 0o644);
@@ -1132,6 +1142,14 @@ function writePermfixManifest(root) {
     add('/Home/user1', 0o700, 1000, 1000);
     add('/Home/root', 0o700);
     add('/State/temp', 0o1777);
+    // 每个已 stage 的 bundle 目录都含 manifest.json（数据文件，0644）。
+    // ps/editor 的 payload 目录只有 manifest.json，也必须覆盖。
+    for (const { payloadDir } of SYSTEM_MANIFESTS) {
+        if (!payloadDir) continue;
+        const rel = path.relative(root, payloadDir).split(path.sep).join('/');
+        add(`${rel}/manifest.json`, 0o644);
+    }
+    const lines = [...entries.values()];
     const file = path.join(TEMP, 'permfix-manifest');
     fs.writeFileSync(file, lines.join('\n') + '\n');
     console.log(`redoxfs-image: permfix manifest (${lines.length} entries) -> ${file}`);
@@ -1173,7 +1191,7 @@ function main() {
     const partition = path.join(TEMP, 'rootfs.redox');
     fs.mkdirSync(root, { recursive: true });
     buildRoot(root, cli);
-    writeFpmSeed(root);
+    writeProgramBundles(root);
     writeFpmTrust(root);
     writeSystemBundles(root);
     flushSystemManifests(root);

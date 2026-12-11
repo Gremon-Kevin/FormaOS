@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 帮助（箭头 + 问号）：热点在左上角 (1,1)，与箭头同一位置，
+       所以"箭头变成帮助"时指尖不动。 -->
+  <path d="M1.6 1.4 L1.6 17.0 L5.8 12.9 L8.8 19.2 L11.8 17.7 L8.8 11.6 L14.2 11.6 Z"
+        fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.1" stroke-linejoin="round"/>
+  <circle cx="19.4" cy="19.4" r="5.4" fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.1"/>
+  <path d="M17.3 17.6 a2.1 2.1 0 1 1 2.9 2.0 c-0.5 0.2 -0.8 0.6 -0.8 1.2 v0.3"
+        fill="none" stroke="#f2f4f8" stroke-width="1.35" stroke-linecap="round"/>
+  <circle cx="19.4" cy="23.0" r="0.95" fill="#f2f4f8"/>
+</svg>

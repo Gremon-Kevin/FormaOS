@@ -9,8 +9,9 @@
 > `fpm run` 的用户 bundle 由 dynlinker 通过 AT_EXECFN 识别为内核已验证实例，走 trusted
 > 依赖解析（系统库从 `/System/lib` 加载，bundle 私有库仍受 RUNPATH/策略约束）。
 > 系统工具已改为真正的 system bundle：`/Config/manifests/system.jsonl` 中生成签名 manifest（每行一个），
-> init 启动时调用 `sys_bundle_install_system` 幂等登记；分组为 coreutils、shadow、
-> tools、diskutils、sudo、su、testutils，其余 `/System/bin` 程序各自成包。
+> init 启动时调用 `sys_bundle_install_system` 幂等登记；每个系统程序（含 init/sysmgr/
+> sh/fpm/fpmd/login/tty/console/devmgr/netdrv/netutils/usbdrv/sudo/su）各自成包，
+> coreutils/shadow/tools/diskutils/tests 按目录分组。
 > 仍为目标的：完整权限模型（network/ipc/device/process）、A/B 槽位、系统升级事务、
 > 远程源与索引同步。
 

@@ -303,7 +303,7 @@ fn effective_group(pid: i32) -> u32 {
 
 ///   ǰ     Ƿ    δ    δ     Ե  źţ   ҵ  ?? ն  ź  ã ??///     ϵͳ   û  Ѻ ݴ˷ ??EINTR     trap     ·  ??deliver_signals
 pub fn has_pending_unignored() -> bool {
-/// 处理默认动作（SIGINT/QUIT/TSTP 等），避免重放后再阻塞吞掉信号。
+    // 处理默认动作（SIGINT/QUIT/TSTP 等），避免重放后再阻塞吞掉信号。
     let Some(slot) = crate::syscall::current_proc_slot() else { return false; };
     let procs = process::table_locked();
     let p = &procs[slot];
@@ -311,10 +311,16 @@ pub fn has_pending_unignored() -> bool {
         if s == process::SIGKILL as usize || s == process::SIGSTOP as usize {
             continue;
         }
-        if s == process::SIGCHLD as usize {
-            continue; // SIGCHLD ??wait    ѣ       read
-        }
         let h = p.sig_handlers[s];
+        // SIGCHLD 的默认动作是"忽略"：没有装处理函数（SIG_DFL/SIG_IGN）时
+        // 不能拿它打断阻塞 syscall，否则父进程每次 read/poll 都会被已经
+        // 回收的 SIGCHLD 反复 EINTR。装了真实处理函数时按 POSIX 语义
+        // 打断（zsh 的 sigsuspend 等作业等待依赖这一点）。
+        if s == process::SIGCHLD as usize
+            && (h == process::SIG_DFL || h == process::SIG_IGN)
+        {
+            continue;
+        }
         // 存量修复:被 sigprocmask 阻塞的信号不得中断阻塞 syscall(POSIX)
         // ——此前不看 sig_blocked,屏蔽的 SIGTERM 也能让阻塞的 read 假
         // EINTR,且每次真实事件重复触发。
@@ -326,6 +332,23 @@ pub fn has_pending_unignored() -> bool {
         }
     }
     false
+}
+
+pub(super) fn raise_sigpipe() {
+    let Some(slot) = current_proc_slot() else { return };
+    let (h, pid) = {
+        let procs = process::table_locked();
+        (procs[slot].sig_handlers[process::SIGPIPE as usize], procs[slot].pid)
+    };
+    if h == process::SIG_DFL {
+        let _ = process::exit(pid, 128 + process::SIGPIPE as i32);
+        wake_parent_of(pid);
+    } else if h != process::SIG_IGN {
+        // 有 handler：置 pending，trap 出口投递；write 仍返回 EPIPE。
+        let _ = process::try_with_table(|procs| {
+            procs[slot].sig_pending |= 1u64 << process::SIGPIPE;
+        });
+    }
 }
 
 fn wake_parent_of(pid: u32) {
@@ -350,6 +373,29 @@ fn wake_parent_of(pid: u32) {
     for (wpid, wtid) in targets {
         crate::sched::wake_thread(wpid, wtid);
     }
+}
+
+/// `sigsuspend_hit()`：查询并清除“自上次查询以来是否有真实 handler 被投递”。
+///
+/// 用户态 `sigsuspend` 的写法（libsystem）：
+///   sigprocmask(SETMASK, set, &old)   // 临时掩码；此时到达的信号会在
+///                                     // 本次 syscall 出口投递 handler
+///   loop { if (sigsuspend_hit()) break;
+///          nanosleep(10ms);           // 信号在睡眠中到达 → EINTR
+///          if (errno == EINTR) break; }
+///   sigprocmask(SETMASK, &old, NULL); return -1/EINTR;
+///
+/// 这样不依赖内核阻塞 syscall 的“从头重放”路径，也没有 wake/投递之间的
+/// 竞态；最坏延迟 10ms，POSIX 语义（handler 先执行、sigsuspend 返回
+/// EINTR）保持不变。
+pub(super) fn sys_sigsuspend_hit() -> i32 {
+    crate::process::try_with_table(|procs| {
+        current_proc_slot().map(|s| {
+            let hit = procs[s].sigsuspend_hit;
+            procs[s].sigsuspend_hit = false;
+            hit as i32
+        }).unwrap_or(0)
+    }).unwrap_or(0)
 }
 
 pub(super) fn sys_sigaction(sig: u32, handler: u64) -> i32 {
@@ -706,6 +752,14 @@ pub fn deliver_signals(frame: *mut TrapFrame) {
                 return;
             }
             let sig = deliverable.trailing_zeros();
+            let handler = procs[slot].sig_handlers[sig as usize];
+            // sigsuspend：只要有真实 handler 投递就记 hit。即使这次投递发生
+            // 在 sigsuspend 的“检查 job 状态”和“进入内核”之间（没有 armed），
+            // 下一次 sigsuspend 也必须立刻返回 EINTR，否则调用方会带着已
+            // 更新的状态睡死（zsh 多子进程管道偶发挂住的根因）。
+            if handler != process::SIG_DFL && handler != process::SIG_IGN {
+                procs[slot].sigsuspend_hit = true;
+            }
             if sig >= process::SIGRTMIN {
                 // 实时信号：弹出同号最早的一条；队列里仍有同号则保留
                 // pending 位，handler 返回后再投递下一条。

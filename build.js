@@ -27,15 +27,53 @@ const { check: checkArch } = require('./tools/arch_check.js');
 // 构建 std：用本仓库 fork 的 libc 0.2.189 配合 build-std，nightly 不必需。
 // 不 fork libc 时，build-std 会拉 crates.io 上游 libc（[patch] 未生效）。
 // std 的 Cargo.toml 与 .cargo/config.toml 配置见仓库根。
-const NIGHTLY_TOOLCHAIN = process.env.FORMA_NIGHTLY_TOOLCHAIN ||
-    'nightly-x86_64-pc-windows-gnu';
-const NIGHTLY_RUSTUP_BIN = path.join(
-    process.env.USERPROFILE || '', '.rustup', 'toolchains', NIGHTLY_TOOLCHAIN, 'bin',
+//
+// 工具链**不写死机器**：通道名按宿主三元组推导，bin 目录用 rustup which 查询，
+// 换电脑/换用户名/换 rustup 安装位置都不需要改这个文件。
+// 顺序：FORMA_RUSTUP_TOOLCHAIN 显式覆盖 > Windows 上强制 *-windows-gnu > nightly。
+function detectHostTriple() {
+    try {
+        const out = cp.execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
+        const match = /host:\s*(\S+)/.exec(out);
+        if (match) return match[1];
+    } catch { /* rustc 不在 PATH：doctor 会给出安装指引 */ }
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    if (process.platform === 'win32') return `${arch}-pc-windows-gnu`;
+    if (process.platform === 'darwin') return `${arch}-apple-darwin`;
+    return `${arch}-unknown-linux-gnu`;
+}
+
+const HOST_TRIPLE = detectHostTriple();
+
+function selectRustupToolchain() {
+    if (process.env.FORMA_RUSTUP_TOOLCHAIN) return process.env.FORMA_RUSTUP_TOOLCHAIN;
+    if (process.platform === 'win32') {
+        // MSVC 的 link.exe 与本仓库的 MinGW/rust-lld 链接链冲突，Windows 一律用 gnu 宿主。
+        const host = /-gnu$/.test(HOST_TRIPLE) ? HOST_TRIPLE : HOST_TRIPLE.replace(/-msvc$/, '-gnu');
+        return `nightly-${host}`;
+    }
+    return 'nightly';
+}
+
+const RUSTUP_TOOLCHAIN = selectRustupToolchain();
+
+function rustupToolchainBin(toolchain) {
+    const cargoName = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+    const query = cp.spawnSync('rustup', ['which', '--toolchain', toolchain, 'cargo'], { encoding: 'utf8' });
+    if (query.status === 0 && query.stdout.trim()) return path.dirname(query.stdout.trim());
+    // rustup 不可用或老版本不支持 --toolchain：退回 RUSTUP_HOME 布局（提交 bug 前先保证能跑）。
+    const home = process.env.RUSTUP_HOME
+        || path.join(process.env.USERPROFILE || process.env.HOME || '', '.rustup');
+    return path.join(home, 'toolchains', toolchain, 'bin');
+}
+
+const RUSTUP_BIN_DIR = rustupToolchainBin(RUSTUP_TOOLCHAIN);
+process.env.FORMA_CARGO ||= path.join(
+    RUSTUP_BIN_DIR, process.platform === 'win32' ? 'cargo.exe' : 'cargo',
 );
-process.env.FORMA_CARGO ||= process.env.FORMA_CARGO ||
-    path.join(NIGHTLY_RUSTUP_BIN, 'cargo.exe');
-process.env.FORMA_RUSTC ||= process.env.FORMA_RUSTC ||
-    path.join(NIGHTLY_RUSTUP_BIN, 'rustc.exe');
+process.env.FORMA_RUSTC ||= path.join(
+    RUSTUP_BIN_DIR, process.platform === 'win32' ? 'rustc.exe' : 'rustc',
+);
 
 // RUSTC_BOOTSTRAP=1 让 stable 启用 -Zbuild-std / -Zjson-target-spec。
 // JSON target 需 unstable flag；build-std 在 stable 下经 RUSTC_BOOTSTRAP 解锁。
@@ -135,6 +173,9 @@ function newestUnder(entry, newest) {
     return Math.max(newest, st.mtimeMs);
 }
 
+// 构建开始时采样到的输入 mtime 上界（见 canReuseImage）。
+let imageInputSnapshot = 0;
+
 function imageProfile({ filters = [], includeTests = false, skipUutils = false } = {}) {
     if (!includeTests) return `full${skipUutils ? ':no-uutils' : ''}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
     if (filters.length === 0) return `test:all${skipUutils ? ':no-uutils' : ''}${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
@@ -166,6 +207,20 @@ function newestImageInput(includeTests) {
     if (includeTests) {
         roots.push('userspace/tests', 'boot/test/test_manifest.json');
     }
+    // 非 cargo 产物：libc++.so / cxxhello 由 clang 直接产出，
+    // 不在 userspace/target 的常规扫描路径里，必须显式纳入新鲜度判定。
+    roots.push(
+        'userspace/libs/libcxx/target/x86_64-forma/release/libc++.so',
+        'userspace/target/x86_64-forma/release/cxxhello',
+        'userspace/target/x86_64-forma/release/cxxstltest',
+        'userspace/target/x86_64-forma/release/cxxiotest',
+        'userspace/target/x86_64-forma/release/cxxtest',
+        // 非 cargo 产物：zsh 与 chello 在 target/zsh 下（target 默认被缓存
+        // 扫描跳过），libsystem.patched.so 也是最终装盘的库。
+        'target/zsh/Src/zsh',
+        'target/zsh/chello',
+        'target/libsystem.patched.so',
+    );
     // 构建期固定文件覆盖（最小启动链的 service.conf 等）：被覆盖的文件
     // 也是镜像输入，改了必须重打镜像。
     const override = process.env.FORMA_FIXED_FILE_OVERRIDE || '';
@@ -192,7 +247,23 @@ function canReuseImage(profile) {
     // 2s 容差只用于文件系统时间戳粒度。
     const builtAt = typeof stamp.builtAt === 'number' ? stamp.builtAt : 0;
     if (builtAt <= 0) return false;
-    return newest <= builtAt + 2000;
+    // 但"完成时刻"会吞掉**构建进行中**发生的源码改动（二进制已编译完、
+    // 编辑时间戳却早于 builtAt，之后永远判为未变）。所以再记录一个
+    // 构建开始时采样到的输入 mtime 上界，只有输入没超过它才允许复用。
+    // 若构建自身重写了某个输入文件，下一次会多重建一次，再记录新上界
+    // ——保守方向，只会多构建，不会用旧镜像。
+    const inputsAt = typeof stamp.inputsAt === 'number' ? stamp.inputsAt : 0;
+    if (inputsAt <= 0) return false;
+    return newest <= builtAt + 2000 && newest <= inputsAt + 2000;
+}
+
+function markImageBuilt(profile) {
+    try {
+        fs.writeFileSync(
+            BUILD_STAMP,
+            JSON.stringify({ profile, builtAt: Date.now(), inputsAt: imageInputSnapshot }, null, 2) + '\n',
+        );
+    } catch { /* cache is best-effort */ }
 }
 
 function markImageBuilt(profile) {
@@ -220,12 +291,32 @@ const ESP_DIR    = path.join(UEFI_DIR, 'esp');
 const OVMF       = path.join(ROOT, 'third_party', 'ovmf', 'OVMF.fd');
 const ESP_QEMU   = ESP_DIR.replace(/\\/g, '/');
 const QEMU       = process.env.QEMU || 'qemu-system-x86_64';
-// The project uses the GNU host toolchain on Windows. `stable` otherwise
-// follows rustup's default host, which is commonly MSVC and clashes with the
-// MinGW linker used by this build. Set FORMA_RUSTUP_TOOLCHAIN to override it.
-const RUSTUP_TOOLCHAIN = process.env.FORMA_RUSTUP_TOOLCHAIN || (
-    process.platform === 'win32' ? 'nightly-x86_64-pc-windows-gnu' : 'nightly'
+// Forma 目标的链接器包装（-pie/-shared 归一、-lc→libsystem、-lcrypt 等）。
+// 仓库里只存**可用源码重新生成**的二进制与不含绝对路径的配置；真实路径由本文件
+// 在构建时通过 --config 传给 cargo，所以换机器、换盘符、换目录都不用改仓库文件。
+const CARGO_CONFIG_DIR = path.join(ROOT, 'userspace', '.cargo');
+const FORMA_LINKER = path.join(
+    CARGO_CONFIG_DIR,
+    process.platform === 'win32' ? 'forma-lld-wrapper.exe' : 'forma-lld-wrapper',
 );
+const toCargoPath = value => value.replace(/\\/g, '/');
+// 供 --config 使用：`target.x86_64-forma.linker="<仓库内绝对路径>"`。
+function formaLinkerCargoConfig() {
+    return `target.x86_64-forma.linker="${toCargoPath(FORMA_LINKER)}"`;
+}
+// ---------------------------------------------------------------------------
+// fork 依赖的 [patch] 统一写在仓库根 .cargo/config.toml（相对仓库根的路径）。
+//
+// 历史坑（务必别再犯）：同一 path 包被"两处"patch 时——例如 config 里一处、
+// workspace manifest 或 --config 里再来一处，或者共享工具链的 rust-src
+// library/Cargo.toml 被手工 patch 成 D:/<某人>/userspace/libs/libc——cargo 的
+// -Zbuild-std 解析会把它记成两个源，报
+//   package collision in the lockfile: packages libc v0.2.189 (<A>) ... (<B>)
+// 其中 <A> 仍是原机器路径，于是仓库"只能在这台电脑编译"。
+// 因此：patch 只放在 .cargo/config.toml，构建第三方 crate 时靠 cwd 向上继承；
+// `node build.js doctor` 会检查 rust-src 是否被机器路径污染。
+// 工具链已在文件顶部按宿主推导（RUSTUP_TOOLCHAIN）。这里只保留 MSVC 守卫：
+// rustup 默认宿主常是 MSVC，其 link.exe 与本仓库的 MinGW/rust-lld 链接链冲突。
 if (process.platform === 'win32' && /windows-msvc$/i.test(RUSTUP_TOOLCHAIN)) {
     throw new Error(
         `MSVC toolchain is unsupported by this build; use ${'stable-x86_64-pc-windows-gnu'} ` +
@@ -277,6 +368,13 @@ function dynamicEnv(extra = {}) {
         RUSTC: FORMA_STD_TOOLCHAIN.rustc,
         // std/build.rs 依据 STD_ENV_ARCH 生成架构相关代码。
         STD_ENV_ARCH: 'x86_64',
+        // psm (pulled in by stacker/stacksafe) assembles src/arch/x86_64.s as ELF.
+        // The host MinGW gcc emits PE objects and fails; point cc-rs at clang
+        // in Linux mode for the forma target (both hyphen/underscore spellings).
+        CC_x86_64_forma: 'C:/msys64/usr/bin/clang.exe',
+        CFLAGS_x86_64_forma: '--target=x86_64-unknown-linux-gnu',
+        'CC_x86_64-forma': 'C:/msys64/usr/bin/clang.exe',
+        'CFLAGS_x86_64-forma': '--target=x86_64-unknown-linux-gnu',
         FORMA_SYSTEM_LIB_DIR: LIBSYSTEM_LINK_DIR,
         RUSTFLAGS: dynamicRustflags(),
         CARGO_TARGET_DIR: DYNAMIC_CARGO_TARGET_DIR,
@@ -335,6 +433,12 @@ function declaredEntries(section) {
         sourcePath: typeof entry === 'object' ? entry.source_path : null,
     }));
 }
+// 由独立 clang 脚本（tools/build_libcxx.js / build_zsh.js）构建、不是 cargo
+// 包的程序：不能出现在 cargo `-p` 列表里，但仍要进镜像。
+const NON_CARGO_PROGRAMS = new Set([
+    'cxxhello', 'cxxstltest', 'cxxiotest', 'cxxtest',
+    'zsh', 'chello',
+]);
 const PACKAGED_PROGRAMS = ['programs', 'tools', 'system_apps', 'user_drivers'].flatMap(declaredEntries);
 // 测试程序只在 test profile 进镜像，release 镜像不包含。
 const TEST_PROGRAMS = declaredEntries('test_programs');
@@ -354,7 +458,7 @@ const DISKUTILS_BUILD = IMAGE_CONFIG.build.targets.diskutils;
 const DISKUTILS_COMMANDS = PACKAGED_PROGRAMS
     .filter(entry => entry.buildTarget === 'diskutils')
     .map(entry => entry.name);
-// FPM 是独立 workspace（fpm/），按 Forma 目标单独构建；程序随镜像进入 /System/bin。
+// FPM 是独立 workspace（fpm/），按 Forma 目标单独构建；程序随镜像进入 /Apps/system/<name>。
 const FPM_BUILD = IMAGE_CONFIG.build.targets.forma;
 const FPM_COMMANDS = [...PACKAGED_PROGRAMS, ...TEST_PROGRAMS]
     .filter(entry => entry.buildTarget === 'forma')
@@ -415,6 +519,9 @@ function sh(cmd, args, opts) {
             args = ['run', RUSTUP_TOOLCHAIN, 'cargo', ...args];
             cmd = 'rustup';
         }
+        // userspace/.cargo 上 PATH：config.toml 里的 linker 是裸名
+        // (forma-lld-wrapper / gcc)，靠 PATH 解析，不写死安装路径。
+        if (fs.existsSync(CARGO_CONFIG_DIR)) prependWindowsPath(env, CARGO_CONFIG_DIR);
     }
     const r = cp.spawnSync(cmd, args, { stdio: 'inherit', ...opts });
     if (r.status !== 0) {
@@ -473,7 +580,7 @@ function buildBootloader() {
         // formatting paths resolve their half-float intrinsics under rust-lld.
         '-Zbuild-std=core,alloc,compiler_builtins',
         '-Zbuild-std-features=compiler-builtins-mem',
-    ], { cwd: UEFI_DIR, env: { ...process.env, RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu' } });
+    ], { cwd: UEFI_DIR, env: { ...process.env, RUSTUP_TOOLCHAIN } });
     const efi = path.join(UEFI_DIR, 'target', 'x86_64-unknown-uefi', 'release', 'forma-boot.efi');
     requireFile(efi, 'UEFI bootloader');
     for (const destination of [
@@ -525,19 +632,16 @@ function buildFpm() {
         '-Zbuild-std=core,alloc,compiler_builtins,std',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
+        '--config', formaLinkerCargoConfig(),
         '-p', 'fpm-cli', '--bins',
     ];
-    // fpm 是独立 workspace，cargo 的 [patch] 不跨 manifest；libc/rustix/nix/
-    // getrandom 必须与镜像其余用户态使用同一套 forma fork。
-    for (const pkg of Object.keys(PATCH_SOURCES)) {
-        args.push('--config',
-            `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
-    }
+    // fpm 是独立 workspace，其 fork patch 写在 packages/fpm/Cargo.toml 里
+    // （cargo 的 [patch] 不跨 manifest）；这里不再重复 --config 注入。
     if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
     sh('cargo', args, {
         cwd: path.join(ROOT, 'packages', 'fpm'),
         env: dynamicEnv({
-            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            RUSTUP_TOOLCHAIN,
             CARGO_TARGET_DIR: path.join(ROOT, FPM_BUILD.cargo_target_dir),
         }),
     });
@@ -557,17 +661,15 @@ function buildUserDrivers() {
         '-Zbuild-std=core,alloc,compiler_builtins,std',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
+        '--config', formaLinkerCargoConfig(),
         '-p', 'usbdrv',
     ];
-    for (const pkg of Object.keys(PATCH_SOURCES)) {
-        args.push('--config',
-            `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
-    }
+    // drivers/user 是独立 workspace，fork patch 在其根 manifest 里（见该文件）。
     if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
     sh('cargo', args, {
         cwd: USER_DRIVER_DIR,
         env: dynamicEnv({
-            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            RUSTUP_TOOLCHAIN,
             CARGO_TARGET_DIR: path.join(USER_DRIVER_DIR, 'target'),
         }),
     });
@@ -596,18 +698,23 @@ function buildUserspace({ skipUutils = false } = {}) {
     // libsystem/dynlib 的产出(-L 指向其 deps)——必须先于 workspace
     // 构建,否则并行竞态下 build.rs 找不到目录,发空 -L 报
     // "empty search path given via -L"(实测 dynlargesymbols)。
+    // 首轮没有 libsystem.so 时,-lsystem 必然失败（libc 的 build.rs 要链接它，
+    // 而它正是本轮产物）：用 FORMA_LIBC_SKIP_SYSTEM_LINK 跳过这层自引用，
+    // 否则"新机器/干净克隆"永远编不出 libsystem.so。
     buildDynamicTests(p => {
         const cwd = (p.cwd || '').replace(/\\/g, '/');
         return cwd === 'userspace/libs/dynlib' || cwd === 'userspace/libs/libsystem';
-    });
+    }, { FORMA_LIBC_SKIP_SYSTEM_LINK: '1' }, { forceStd: true });
     sh('cargo', [
         'build', '--release', '--workspace',
         ...legacyExcludes.flatMap(name => ['--exclude', name]),
+        // 链接器由仓库内 wrapper 承担：路径在构建期注入，仓库配置里只留裸名。
+        '--config', formaLinkerCargoConfig(),
         ...DYNAMIC_BUILD_STD_ARGS,
     ], {
         cwd: USER_DIR,
         env: dynamicEnv({
-            RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+            RUSTUP_TOOLCHAIN,
         }),
     });
     // 构建 userspace：libsystem/dynlinker/dynrt/alloc 等子 crate + 程序。
@@ -619,6 +726,27 @@ function buildUserspace({ skipUutils = false } = {}) {
     buildSudoRs();
     buildFpm();
     buildUserDrivers();
+}
+
+// fork 依赖在 install 路径必须显式 patch：cargo install 的 cwd 是自己的临时
+// 目录，仓库根 .cargo/config.toml 继承不到（source 替换与 [patch] 一起失效），
+// 会拉到上游 libc 0.2.189 —— 该版本没有 os=forma 的 cfg 分支，编译报
+// `unresolved import unistd`。crates.io 与 ustc 镜像两种源都写，避免换源后失配。
+const FORK_PATCH_CRATES = [
+    ['libc', 'userspace/libs/libc'],
+    ['rustix', 'third_party/rustix'],
+    ['nix', 'third_party/nix'],
+    ['getrandom', 'third_party/getrandom-0.4.3'],
+    ['uucore', 'third_party/uucore-0.12.0'],
+];
+function forkPatchConfigArgs() {
+    const out = [];
+    for (const [name, rel] of FORK_PATCH_CRATES) {
+        const abs = path.join(ROOT, rel).replace(/\\/g, '/');
+        out.push('--config', `patch.crates-io.${name}.path="${abs}"`);
+        out.push('--config', `patch."sparse+https://mirrors.ustc.edu.cn/crates.io-index/".${name}.path="${abs}"`);
+    }
+    return out;
 }
 
 function buildUutils() {
@@ -637,11 +765,11 @@ function buildUutils() {
         '--root', path.dirname(UUTILS_BIN_DIR),
         '--bin', 'coreutils',
         '--config', 'profile.release.lto=true',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
-        '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
-        '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
-        '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
-        '--config', 'patch.crates-io.getrandom.path="' + cargoPath(path.join(ROOT, 'third_party', 'getrandom-0.4.3')) + '"',
+        '--config', formaLinkerCargoConfig(),
+        // `cargo install` 会切到自己的临时目录，仓库根 .cargo/config.toml 的
+        // source 替换与 [patch] 都不生效（实测直接拉上游 libc 0.2.189，而它没有
+        // os=forma 分支，编译报 unresolved import `unistd`）。所以这里显式注入。
+        ...forkPatchConfigArgs(),
         '--features', UUTILS_COMMANDS.join(','),
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
@@ -661,6 +789,13 @@ function buildUutils() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
+        // psm (pulled in by stacker/stacksafe) assembles src/arch/x86_64.s as ELF.
+        // The host MinGW gcc emits PE objects and fails; point cc-rs at clang
+        // in Linux mode for the forma target (both hyphen/underscore spellings).
+        CC_x86_64_forma: 'C:/msys64/usr/bin/clang.exe',
+        CFLAGS_x86_64_forma: '--target=x86_64-unknown-linux-gnu',
+        'CC_x86_64-forma': 'C:/msys64/usr/bin/clang.exe',
+        'CFLAGS_x86_64-forma': '--target=x86_64-unknown-linux-gnu',
             FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
@@ -768,7 +903,7 @@ function prepareShadowSource() {
 // sudo-rs（crates.io 0.2.15，.crate 拉取 + patch，不 vendor）：sudo/su 双
 // bin。认证 = patches/sudo-rs/sys_forma.rs 进程内 PAM backend（cfg_attr
 // 注册，上游主逻辑零改动）：读 /Config/accounts/shadow + crypt(3) 校验，
-// chauthtok 经 .pwd.lock 互斥写回。部署 = /System/bin + init 首启 chmod
+// chauthtok 经 .pwd.lock 互斥写回。部署 = /Apps/system + init 首启 chmod
 // 4755（S_ISUID，内核 DAC exec 位切换承担提权）。
 const SUDO_RS_VERSION = '0.2.15';
 const SUDO_RS_TARBALL_SHA256 = '2feba7868bd3c057f8362302112d00a18fd6ff458baa3c779c9254b761052a87';
@@ -873,8 +1008,8 @@ function buildSudoRs() {
         '--bin', 'sudo',
         '--bin', 'su',
         '--config', 'profile.release.lto=true',
-        '--config', 'target.x86_64-forma.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
+        '--config', formaLinkerCargoConfig(),
+        // fork patch 由仓库根 .cargo/config.toml 统一提供，这里不再重复注入。
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
@@ -892,6 +1027,13 @@ function buildSudoRs() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
+        // psm (pulled in by stacker/stacksafe) assembles src/arch/x86_64.s as ELF.
+        // The host MinGW gcc emits PE objects and fails; point cc-rs at clang
+        // in Linux mode for the forma target (both hyphen/underscore spellings).
+        CC_x86_64_forma: 'C:/msys64/usr/bin/clang.exe',
+        CFLAGS_x86_64_forma: '--target=x86_64-unknown-linux-gnu',
+        'CC_x86_64-forma': 'C:/msys64/usr/bin/clang.exe',
+        'CFLAGS_x86_64-forma': '--target=x86_64-unknown-linux-gnu',
             FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
@@ -914,6 +1056,7 @@ function buildDiskutils() {
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
+        '--config', formaLinkerCargoConfig(),
     ], {
         cwd: USER_DIR,
         // 与 workspace / forma_std 包同一套 flags+env:复用已编好的
@@ -936,12 +1079,8 @@ function buildShadow() {
         '--config', 'profile.release.lto=true',
         // 缓存目录向上没有 userspace/.cargo 的 target linker 配置，显式给
         // forma-lld-wrapper（-lcrypt→-lsystem、-pie 丢弃等都在 wrapper 里）。
-        '--config', 'target.x86_64-forma.linker="' + cargoPath(path.join(ROOT, 'userspace', '.cargo', 'forma-lld-wrapper.exe')) + '"',
-        '--config', 'patch.crates-io.libc.path="' + cargoPath(path.join(ROOT, 'userspace', 'libs', 'libc')) + '"',
-        '--config', 'patch.crates-io.rustix.path="' + cargoPath(path.join(ROOT, 'third_party', 'rustix')) + '"',
-        '--config', 'patch.crates-io.nix.path="' + cargoPath(path.join(ROOT, 'third_party', 'nix')) + '"',
-        '--config', 'patch.crates-io.uucore.path="' + cargoPath(path.join(ROOT, 'third_party', 'uucore-0.12.0')) + '"',
-        '--config', 'patch.crates-io.getrandom.path="' + cargoPath(path.join(ROOT, 'third_party', 'getrandom-0.4.3')) + '"',
+        '--config', formaLinkerCargoConfig(),
+        // fork patch 由仓库根 .cargo/config.toml 统一提供，这里不再重复注入。
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
@@ -959,6 +1098,13 @@ function buildShadow() {
             RUSTC_BOOTSTRAP,
             RUSTC: FORMA_STD_TOOLCHAIN.rustc,
             STD_ENV_ARCH: 'x86_64',
+        // psm (pulled in by stacker/stacksafe) assembles src/arch/x86_64.s as ELF.
+        // The host MinGW gcc emits PE objects and fails; point cc-rs at clang
+        // in Linux mode for the forma target (both hyphen/underscore spellings).
+        CC_x86_64_forma: 'C:/msys64/usr/bin/clang.exe',
+        CFLAGS_x86_64_forma: '--target=x86_64-unknown-linux-gnu',
+        'CC_x86_64-forma': 'C:/msys64/usr/bin/clang.exe',
+        'CFLAGS_x86_64-forma': '--target=x86_64-unknown-linux-gnu',
             FORMA_SYSTEM_LIB_DIR: path.join(ROOT, 'userspace', 'libs', 'libsystem', 'target', 'x86_64-forma', 'release'),
             RUSTFLAGS: process.env.RUSTFLAGS
                 ? process.env.RUSTFLAGS + ' --cfg curve25519_dalek_backend="serial" --cfg curve25519_dalek_bits="64" --cfg feature="precomputed-tables" --cfg f16_enabled --cfg backtrace_in_libstd --cfg feature="restricted_std" --cfg rustix_use_libc --cap-lints warn -C link-arg=-pie -Z force-unstable-if-unmarked ' + runtimeExports + ' ' + runtimeAllowUndefined
@@ -976,12 +1122,12 @@ function buildFormaStdPackages(packages) {
     const args = [
         'build', '--release', '--target', DYNAMIC_TGT,
         '-Zbuild-std=core,compiler_builtins,std,panic_abort',
-        // build-std 的 std 依赖图需要显式 forma 补丁（见 PATCH_SOURCES 注释）。
-        ...Object.entries(PATCH_SOURCES).flatMap(([pkg, rel]) =>
-            ['--config', `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, rel))}"`]),
+        // patch 由 userspace/Cargo.toml 的 [patch.crates-io] 负责（相对路径）；
+        // 不要再叠加 --config patch，否则同一 path 包会被记成两个源。
         // std 依赖 backtrace/gimli；object/addr2line 经 backtrace feature 引入。
         '-Zbuild-std-features=compiler-builtins-mem',
         '-Zjson-target-spec',
+        '--config', formaLinkerCargoConfig(),
     ];
     for (const name of selected) args.push('-p', name);
     if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
@@ -995,7 +1141,7 @@ function buildFormaStdPackages(packages) {
 
     // Build only selected workspace packages; shared dynrt dependencies remain
 // available while unrelated user programs are skipped.
-function buildUserspacePackages(packages, { skipUutils = false } = {}) {
+function buildUserspacePackages(packages, { skipUutils = false, guiOnly = false } = {}) {
     const selected = [...new Set(packages)].filter(Boolean);
     if (selected.length === 0) return;
     FORMA_STD_TOOLCHAIN ||= prepareToolchain();
@@ -1003,7 +1149,8 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     // 走 third_party 专用构建流,不是 workspace 成员,混进 -p 会报
     // "package ID specification ... did not match any packages"。
     const legacy = selected.filter(name =>
-        !FORMA_STD_PACKAGES.includes(name)
+        !NON_CARGO_PROGRAMS.has(name)
+        && !FORMA_STD_PACKAGES.includes(name)
         && !UUTILS_COMMANDS.includes(name)
         && !DYNAMIC_PACKAGES.includes(name)
         && !DYNAMIC_SPECIAL.includes(name)
@@ -1013,22 +1160,25 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
         && !USER_DRIVER_COMMANDS.includes(name)
         && !PACKAGED_PROGRAMS.some(p => p.name === name && p.buildTarget === 'sudo-rs')
     );
-    if (legacy.length > 0) {
-        console.log(`==> [2/3] Build selected userspace packages: ${legacy.join(', ')}...`);
+    // AppKit 形态：GUI app 由 buildGuiAppsDynamic() 以 prefer-dynamic 单独构建
+    // （见 doGuiBuild），这里不再处理。
+    const legacyRest = legacy;
+    if (legacyRest.length > 0) {
+        console.log(`==> [2/3] Build selected userspace packages: ${legacyRest.join(', ')}...`);
     }
-    const args = ['build', '--release', ...DYNAMIC_BUILD_STD_ARGS];
-    for (const name of legacy) args.push('-p', name);
+    const args = ['build', '--release', ...DYNAMIC_BUILD_STD_ARGS, '--config', formaLinkerCargoConfig()];
+    for (const name of legacyRest) args.push('-p', name);
     // 干净构建时 libs(libsystem/dynlib)须先于依赖其 -L 的包(见 buildUserspace)
     buildDynamicTests(p => {
         const cwd = (p.cwd || '').replace(/\\/g, '/');
         return cwd === 'userspace/libs/dynlib' || cwd === 'userspace/libs/libsystem';
     });
-    if (legacy.length > 0) {
+    if (legacyRest.length > 0) {
         sh('cargo', args, {
             cwd: USER_DIR,
             // 与 buildUserspace 同一套 flags+env(缓存共享)。
             env: dynamicEnv({
-                RUSTUP_TOOLCHAIN: 'nightly-x86_64-pc-windows-gnu',
+                RUSTUP_TOOLCHAIN,
             }),
         });
     }
@@ -1039,11 +1189,15 @@ function buildUserspacePackages(packages, { skipUutils = false } = {}) {
     if (selected.some(name => SHADOW_COMMANDS.includes(name))) buildShadow();
     if (selected.some(name => DISKUTILS_COMMANDS.includes(name))) buildDiskutils();
     if (selected.some(entry => PACKAGED_PROGRAMS.some(p => p.name === entry && p.buildTarget === 'sudo-rs'))) buildSudoRs();
-    buildFpm();
-    buildUserDrivers();
+    // GUI 快速档：fpm 独立 workspace、用户驱动都不参与 GUI 迭代，跳过。
+    if (!guiOnly) {
+        buildFpm();
+        buildUserDrivers();
+    }
 }
 
-function buildDynamicTests(projectFilter) {
+function buildDynamicTests(projectFilter, extraEnv, options) {
+    const forceStd = Boolean(options && options.forceStd);
     console.log('==> [3/3] 构建内核 (release, x86_64-unknown-none)...');
     for (const project of IMAGE_CONFIG.build?.dynamic_projects || []) {
         if (project.enabled === false) continue;
@@ -1052,31 +1206,39 @@ function buildDynamicTests(projectFilter) {
         // explicitly opt into the Forma-patched Rust std below.
         const args = [
             'build', '--release', '--target', DYNAMIC_TGT,
-            project.build_std
+            (project.build_std || forceStd)
                 ? '-Zbuild-std=core,compiler_builtins,std,panic_abort'
                 : '-Zbuild-std=core,alloc,compiler_builtins',
             '-Zbuild-std-features=compiler-builtins-mem',
             '-Zjson-target-spec',
+            // 链接器路径在构建期注入（仓库配置只写裸名，见 formaLinkerCargoConfig）。
+            '--config', formaLinkerCargoConfig(),
         ];
-        if (project.manifest) args.push('--manifest-path', path.join(ROOT, project.manifest));
         if (project.package) args.push('-p', project.package);
+        // 条目的 manifest 之前没被用上，导致 cwd=userspace 的条目实际构建整个
+        // workspace（含 std 依赖的 crate），在 core/alloc-only 的 build-std 下必炸。
+        if (project.manifest) args.push('--manifest-path', path.join(ROOT, project.manifest));
         if (process.env.FORMA_OFFLINE === '1') args.push('--offline');
         // Some dynamic projects invoke the prepared stable Cargo directly,
         // bypassing `sh('cargo', ...)`; keep the build-std gate explicit.
-        const env = { ...process.env, RUSTC_BOOTSTRAP, STD_ENV_ARCH: 'x86_64' };
+        const env = { ...process.env, RUSTC_BOOTSTRAP, STD_ENV_ARCH: 'x86_64', ...(extraEnv || {}) };
         for (const [key, value] of Object.entries(project.env || {})) {
             if (key === 'RUSTFLAGS_APPEND') env.RUSTFLAGS = `${env.RUSTFLAGS || ''} ${value}`.trim();
+            // 编译器/编译参数变量（CC_*/CFLAGS_*/CPPFLAGS_*）里的值是命令行参数，
+            // 不是路径；早前一律 path.join(ROOT, value) 会把 "--target=..." 变成
+            // "D:\formasrc\--target=..."，cc-rs 直接收到坏参数（psm 组装失败）。
+            else if (/^(CC|CXX|AR|CFLAGS|CPPFLAGS|CXXFLAGS)_/.test(key)) env[key] = value;
             else env[key] = path.isAbsolute(value) ? value : path.join(ROOT, value);
         }
-        if (project.build_std) {
+        if (project.build_std || forceStd) {
             FORMA_STD_TOOLCHAIN ||= prepareToolchain();
             env.RUSTC = FORMA_STD_TOOLCHAIN.rustc;
             env.CARGO_TARGET_DIR = path.join(ROOT, DYNAMIC_BUILD.artifact_dir, '..', '..');
-            // build-std 的 std 依赖图需要显式 forma 补丁（见 PATCH_SOURCES 注释）。
-            for (const pkg of Object.keys(PATCH_SOURCES)) {
-                args.push('--config',
-                    `patch.crates-io.${pkg}.path="${cargoPath(path.join(ROOT, PATCH_SOURCES[pkg]))}"`);
-            }
+            // build-std 的 std 依赖图与 workspace 共用同一份 patch：
+            // 它们写在 userspace/Cargo.toml 的 [patch.crates-io] 里（相对路径），
+            // 不再用 --config 注入——config patch 与 manifest patch 同时存在时，
+            // cargo 会把同一个 path 包记成两个源并报 lockfile collision。
+            void PATCH_SOURCES;
                         sh(FORMA_STD_TOOLCHAIN.cargo, args, { cwd: path.join(ROOT, project.cwd), env });
         } else {
             sh('cargo', args, { cwd: path.join(ROOT, project.cwd), env });
@@ -1239,8 +1401,31 @@ function exportElfDynamicSymbols(file, symbolNames) {
     fs.writeFileSync(file, data);
 }
 
-function packDisk({ skipUutils = false, includeTests = false, profile = null } = {}) {
+// C++ 运行时（libc++.so）与 cxxhello 由独立脚本构建：不经过 cargo，
+// 因为 libc++abi 是 C++ 源码 + 自有版本脚本，clang++/rust-lld 更直接。
+function buildLibcxx() {
+    if (!fs.existsSync(path.join(ROOT, 'third_party', 'llvm'))) {
+        console.log('[skip] libc++: third_party/llvm missing (run node tools/fetch_libcxx.js)');
+        return;
+    }
+    sh('node', ['tools/build_libcxx.js'], { cwd: ROOT });
+}
+
+// zsh：纯 C 的真实程序，用来验证 POSIX/信号/终端/作业控制层。
+function buildZsh() {
+    if (!fs.existsSync(path.join(ROOT, 'third_party', 'zsh'))) {
+        console.log('[skip] zsh: third_party/zsh missing (run node tools/fetch_zsh.js)');
+        return;
+    }
+    sh('node', ['tools/build_zsh.js'], { cwd: ROOT });
+}
+
+function packDisk({ skipUutils = false, includeTests = false, profile = null, guiOnly = false } = {}) {
     requireFile(KERNEL_BIN, 'kernel');
+    if (!guiOnly) {
+        buildLibcxx();
+        buildZsh();
+    }
     const staging = `${DISK}.tmp-${process.pid}`;
     removeFile(staging);
     const args = ['boot/image/mk_redoxfs_disk.js'];
@@ -1261,7 +1446,12 @@ function packDisk({ skipUutils = false, includeTests = false, profile = null } =
                     ? findDiskutilsBinary()
                     : (entry.sourcePath ? path.resolve(ROOT, entry.sourcePath) : path.join(output, entry.name));
         if (bin && fs.existsSync(bin)) args.push('--' + entry.name, path.relative(ROOT, bin));
-        else if (!(skipUutils && entry.buildTarget === 'uutils')) missing.push(`${entry.name} (${entry.buildTarget})`);
+        else if (!(skipUutils && entry.buildTarget === 'uutils')) {
+            // GUI 快速档只编 GUI 那套：没编的 CLI 程序跳过（镜像里保留上一次全量
+            // 构建的产物由 mk 脚本自己找，这里只告警）。
+            if (guiOnly) console.warn(`[warn] GUI build: 跳过未构建的镜像程序 ${entry.name}`);
+            else missing.push(`${entry.name} (${entry.buildTarget})`);
+        }
     }
     for (const entry of IMAGE_CONFIG.libraries?.list || []) {
         const file = entry.source_path ? path.resolve(ROOT, entry.source_path) : null;
@@ -1301,6 +1491,9 @@ function doDynamicBuild(userPackages = null, { skipUutils = false, includeTests 
         console.log(`[REUSE] image inputs unchanged (${profile})`);
         return;
     }
+    imageInputSnapshot = newestImageInput(includeTests);
+    preflight();
+    ensureThirdPartySources();
     buildKernel();
     buildKmods();
     buildBootloader();
@@ -1322,21 +1515,27 @@ function doFocusedBuild(filters, { skipUutils = false, includeTests = true, prof
     const packages = [
         ...(TEST_MANIFEST.common_packages || []),
         ...PACKAGED_PROGRAMS
-            .filter(entry => entry.buildTarget !== 'uutils')
+            .filter(entry => entry.buildTarget !== 'uutils' &&
+                !NON_CARGO_PROGRAMS.has(entry.name))
             .map(entry => entry.name),
-        ...TEST_PROGRAMS.map(entry => entry.name),
+        ...TEST_PROGRAMS.map(entry => entry.name).filter(name => !NON_CARGO_PROGRAMS.has(name)),
     ];
     let hasDynamic = false;
     for (const name of filters) {
         if (!(name in TEST_MANIFEST.packages)) return false;
         if ((TEST_MANIFEST.dynamic_tests || []).includes(name)) hasDynamic = true;
-        packages.push(...TEST_MANIFEST.packages[name]);
+        packages.push(
+            ...(TEST_MANIFEST.packages[name] || []).filter(p => !NON_CARGO_PROGRAMS.has(p)),
+        );
     }
     // Dynamic regressions exercise the loader and need no coreutils. Keeping
     // uutils out of this path also prevents unrelated host-libc link failures
     // from masking a dynamic-loader result.
     if (hasDynamic) doDynamicBuild(packages, { skipUutils: true, includeTests });
     else {
+        imageInputSnapshot = newestImageInput(includeTests);
+        preflight();
+        ensureThirdPartySources();
         buildKernel();
         buildKmods();
         buildBootloader();
@@ -1346,8 +1545,111 @@ function doFocusedBuild(filters, { skipUutils = false, includeTests = true, prof
     return true;
 }
 
-function filterTestsForUutils(filters) {
-    const requested = filters.length === 0
+// ---------------------------------------------------------------------------
+// GUI-only 快速构建（node build.js build-gui）
+// ---------------------------------------------------------------------------
+// 图形栈迭代期只关心 GUI：内核 + kmod + 引导 + 启动链服务 + 四个 GUI app +
+// 它们用到的 tools/libs。uutils / shadow / diskutils / fpm / sudo-rs / 用户驱动
+// / zsh / libc++ / tests/* 全部跳过（这些产物上一次全量构建已经在镜像里，
+// 不再每轮重编）。镜像缺的非必需程序只告警，不报错。
+const GUI_PACKAGES = [
+    // services：GUI 启动链
+    'init', 'sysmgr', 'devmgr', 'fpmd', 'compd', 'greetd', 'dockd', 'sessiond', 'tty', 'console', 'login',
+    // apps
+    'workbench', 'terminal', 'gallery', 'files',
+    // workbench 的启动目标 + shell
+    'sh', 'editor', 'config', 'ps', 'sleep', 'forma-target',
+    // 应用依赖的库
+    'libdevmgr', 'libioq', 'libconfig', 'textkit', 'libservice', 'libwire', 'libvk', 'scene',
+    'font8x16', 'libconsole',
+];
+
+function doGuiBuild() {
+    const profile = `gui${IMAGE_VARIANT ? ':' + IMAGE_VARIANT : ''}`;
+    if (canReuseImage(profile)) {
+        console.log(`[REUSE] image inputs unchanged (${profile})`);
+        return;
+    }
+    imageInputSnapshot = newestImageInput(false);
+    preflight();
+    ensureThirdPartySources();
+    buildKernel();
+    buildKmods();
+    buildBootloader();
+    buildUserspacePackages(GUI_PACKAGES, { skipUutils: true, guiOnly: true });
+    buildGuiAppsDynamic();
+    packDisk({ skipUutils: true, includeTests: false, profile, guiOnly: true });
+}
+
+// AppKit 形态（参照 Cocoa.framework）：GUI app 不自带 UI 引擎，改以
+// `-C prefer-dynamic` 链接 /System/lib 里的共享库（libobjectui_core.so /
+// libobjectui_forma.so / libsystem.so），本体只剩自己的代码。实测 files 从
+// 28.6 MB 降到 0.72 MB，DT_NEEDED 只有这三项。
+//
+// 必须与其余程序分开构建：prefer-dynamic 会把 std/libc 也变成 dylib，而
+// init/compd/sessiond 要在 /System/lib 挂载、dynlinker 就绪之前跑起来，不
+// 能依赖这些共享库。灰度期先只转 files（它同时还能从终端手工启动验证）。
+// `greetd` 也是 UI 消费者（登录页是 ObjectUI 画的），和 workbench 同一档。
+const GUI_DYNAMIC_APP_PACKAGES = ['workbench', 'terminal', 'gallery', 'files', 'greetd'];
+function buildGuiAppsDynamic() {
+    const apps = process.env.FORMA_DYNAMIC_GUI_APPS
+        ? process.env.FORMA_DYNAMIC_GUI_APPS.split(',').map(s => s.trim()).filter(Boolean)
+        : GUI_DYNAMIC_APP_PACKAGES;
+    if (apps.length === 0) return;
+    FORMA_STD_TOOLCHAIN ||= prepareToolchain();
+    console.log(`==> [2.5/3] Build GUI apps as shared-framework consumers: ${apps.join(', ')}...`);
+    const args = ['build', '--release', ...DYNAMIC_BUILD_STD_ARGS, '--config', formaLinkerCargoConfig()];
+    for (const name of apps) args.push('-p', name);
+    const env = dynamicEnv({ RUSTUP_TOOLCHAIN });
+    env.RUSTFLAGS = `${env.RUSTFLAGS} -C prefer-dynamic`;
+    sh('cargo', args, { cwd: USER_DIR, env });
+    stripFrameworkDylibs();
+}
+
+/// 框架库收尾：剥掉 `.symtab` / `.strtab`（libobjectui_core.so 里这两段合计
+/// 约 6 MB，其中 `.strtab` 5.1 MB 全是符号名）。它们不进 PT_LOAD，装载时本来
+/// 也读不到，但会让文件、打包镜像和首次逐页取帧的页数一起变大。dynlinker
+/// 只用 `.dynsym`，剥掉不影响动态链接与回溯（回溯退化为地址）。
+function stripFrameworkDylibs() {
+    const release = path.join(USER_DIR, 'target', 'x86_64-forma', 'release');
+    const strip = 'C:/msys64/usr/bin/strip.exe';
+    if (!fs.existsSync(strip)) {
+        console.warn(`[warn] strip 缺失，跳过符号表剥离: ${strip}`);
+        return;
+    }
+    for (const name of ['libobjectui_core.so', 'libobjectui_forma.so']) {
+        const file = path.join(release, name);
+        if (!fs.existsSync(file)) {
+            console.warn(`[warn] 未找到 ${name}，跳过符号表剥离`);
+            continue;
+        }
+        const before = fs.statSync(file).size;
+        // 刚链接完的 .so 尺寸 18 MB，Defender/索引器/剪映 MCP 的文件监视
+        // 会在写完后立刻打开它扫一遍，此时 strip 的"先复制到临时名再改名"
+        // 会拿到 EBUSY（msys 报 "Device or resource busy"）。这不是构建错误，
+        // 只是抢锁失败：退避重试几次，实在拿不到就保留符号表继续——
+        // 剥符号只影响镜像体积，不影响正确性。
+        let ok = false;
+        for (let attempt = 0; attempt < 6 && !ok; attempt++) {
+            if (attempt > 0) sleepMs(400 * attempt);
+            const r = cp.spawnSync(strip, ['--strip-unneeded', file], { stdio: 'inherit', cwd: ROOT });
+            ok = r.status === 0;
+        }
+        if (!ok) {
+            console.warn(`[warn] ${name}: 文件被占用，跳过符号表剥离（不影响功能，仅体积变大）`);
+            continue;
+        }
+        const after = fs.statSync(file).size;
+        console.log(`   ${name}: ${(before / 1e6).toFixed(1)} MB -> ${(after / 1e6).toFixed(1)} MB`);
+    }
+}
+
+/** 同步休眠（build.js 主体是同步流程，没有事件循环可等）。 */
+function sleepMs(ms) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function filterTestsForUutils(filters) {    const requested = filters.length === 0
         ? Object.keys(TEST_MANIFEST.packages)
         : filters;
     const runnable = [];
@@ -1399,7 +1701,7 @@ function doBuild() {
 function doBuildNoUutils() {
     doVerify();
     doDynamicBuild(null, { skipUutils: true });
-    console.log('\n==> 打包 disk.img（含 uutils）: ' + DISK);
+    console.log('\n==> 打包 disk.img（跳过 uutils）: ' + DISK);
 }
 
 function doBuildFpm() {
@@ -1585,17 +1887,175 @@ function doClean() {
     console.log('==> 清理 boot 临时镜像...');
 }
 
+// ---------------------------------------------------------------------------
+// 环境自检（doctor）与第三方源码准备
+//
+// 目标：换一台机器，clone 下来 + 装好编译环境，就能直接 build。
+// 所有"只有本机才有"的东西必须在这里被查出来，并给出可以直接执行的安装
+// 命令，而不是等到链接阶段抛一个看不懂的 error。
+// ---------------------------------------------------------------------------
+const HARD = 'hard';
+const SOFT = 'soft';
+
+function whichSync(name) {
+    const suffixes = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
+    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+        if (!dir) continue;
+        for (const suffix of suffixes) {
+            const candidate = path.join(dir, name + suffix);
+            try {
+                if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+            } catch { /* 忽略不可读目录 */ }
+        }
+    }
+    return null;
+}
+
+function rustSysrootDir() {
+    const result = cp.spawnSync(process.env.FORMA_RUSTC || 'rustc', ['--print', 'sysroot'], { encoding: 'utf8' });
+    return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null;
+}
+
+function rustupOk() {
+    const result = cp.spawnSync('rustup', ['run', RUSTUP_TOOLCHAIN, 'rustc', '-V'], { encoding: 'utf8' });
+    return result.status === 0;
+}
+
+function doctorChecks() {
+    const checks = [];
+    const add = (level, label, ok, hint, detail) => checks.push({ level, label, ok, hint: hint || '', detail: detail || '' });
+
+    const nodeMajor = Number(process.versions.node.split('.')[0]);
+    add(HARD, `Node.js (>=18)`, nodeMajor >= 18, 'https://nodejs.org/ (LTS)', `当前 ${process.versions.node}`);
+    add(HARD, `rustup 工具链 ${RUSTUP_TOOLCHAIN}`, rustupOk(),
+        `rustup toolchain install ${RUSTUP_TOOLCHAIN}`, `宿主 ${HOST_TRIPLE}`);
+
+    const sysroot = rustSysrootDir();
+    const rustSrc = sysroot && path.join(sysroot, 'lib', 'rustlib', 'src', 'rust', 'library');
+    add(HARD, 'rust-src 组件', Boolean(rustSrc && fs.existsSync(rustSrc)),
+        `rustup component add rust-src --toolchain ${RUSTUP_TOOLCHAIN}`, sysroot || 'rustc 不可用');
+    // 共享工具链的 rust-src 必须保持上游原样：历史上有人把 forma 的 libc fork
+    // 以绝对路径 patch 进 library/Cargo.toml，结果每台机器的 build-std 都会
+    // 多解析出一个指向别人仓库路径的 libc，报 lockfile collision。
+    if (rustSrc) {
+        const manifest = path.join(rustSrc, 'Cargo.toml');
+        const polluted = fs.existsSync(manifest)
+            && /^\s*libc\s*=\s*\{\s*path\s*=\s*["'][A-Za-z]:/m.test(fs.readFileSync(manifest, 'utf8'));
+        add(HARD, 'rust-src 未被机器路径污染', !polluted,
+            `rustup component remove rust-src --toolchain ${RUSTUP_TOOLCHAIN} && `
+            + `rustup component add rust-src --toolchain ${RUSTUP_TOOLCHAIN}`,
+            polluted ? `${manifest} 含绝对路径 libc patch` : 'library/Cargo.toml 保持上游');
+    }
+    const hostLibDir = sysroot && path.join(sysroot, 'lib', 'rustlib', HOST_TRIPLE, 'bin');
+    const rustLld = hostLibDir && ['rust-lld.exe', 'rust-lld']
+        .map(n => path.join(hostLibDir, n)).find(p => fs.existsSync(p));
+    add(HARD, 'llvm-tools（rust-lld）', Boolean(rustLld),
+        `rustup component add llvm-tools --toolchain ${RUSTUP_TOOLCHAIN}`, hostLibDir || '');
+
+    add(HARD, 'Forma 链接器包装', fs.existsSync(FORMA_LINKER),
+        '仓库文件缺失：userspace/.cargo/forma-lld-wrapper(.exe) 未随仓库带下来', FORMA_LINKER);
+
+    const gcc = whichSync(process.platform === 'win32' ? 'gcc' : 'cc');
+    add(HARD, process.platform === 'win32' ? 'MinGW gcc.exe' : 'C 编译器', Boolean(gcc),
+        process.platform === 'win32'
+            ? 'winget install MSYS2.MSYS2 后 pacman -S mingw-w64-x86_64-gcc（或把 MinGW bin 加进 PATH）'
+            : 'apt install build-essential / xcode-select --install',
+        gcc || 'PATH 中未找到');
+
+    add(HARD, 'git', Boolean(whichSync('git')), 'https://git-scm.com/downloads', whichSync('git') || '');
+    add(SOFT, 'curl', Boolean(whichSync('curl')),
+        'Windows 10+ 自带；Linux: apt install curl（shadow / sudo-rs 源码下载用）', '');
+    add(SOFT, 'tar', Boolean(whichSync('tar')), 'Windows 10+ 自带 bsdtar；Linux: 自带', '');
+
+    const qemu = whichSync(QEMU);
+    add(SOFT, 'QEMU (qemu-system-x86_64)', Boolean(qemu),
+        'winget install SoftwareFreedomConservancy.QEMU（只有 run/test 需要，build 不需要）', qemu || 'PATH 中未找到');
+    add(SOFT, 'nasm', Boolean(whichSync('nasm')), 'https://www.nasm.us/ 或 pacman -S nasm', '');
+    add(HARD, 'OVMF 固件', fs.existsSync(OVMF), 'third_party/ovmf 未入库完整：重新 clone 或在该目录放置 OVMF.fd', OVMF);
+
+    for (const [dir, script, what] of THIRD_PARTY_FETCH) {
+        const present = fs.existsSync(path.join(ROOT, 'third_party', dir));
+        add(SOFT, `第三方源码 ${dir}（${what}）`, present,
+            `node build.js deps  （或 node ${script}）`, present ? '' : '首次构建会自动拉取');
+    }
+    return checks;
+}
+
+function doDoctor() {
+    const checks = doctorChecks();
+    const failedHard = checks.filter(c => !c.ok && c.level === HARD);
+    const failedSoft = checks.filter(c => !c.ok && c.level === SOFT);
+    console.log(`==> 环境自检 (宿主 ${HOST_TRIPLE}, 工具链 ${RUSTUP_TOOLCHAIN}, Node ${process.versions.node})\n`);
+    for (const c of checks) {
+        const mark = c.ok ? ' OK ' : (c.level === HARD ? 'FAIL' : 'WARN');
+        console.log(`[${mark}] ${c.label}${c.detail ? '  — ' + c.detail : ''}`);
+        if (!c.ok && c.hint) console.log(`        ↳ ${c.hint}`);
+    }
+    console.log('');
+    if (failedHard.length === 0) {
+        console.log(`[doctor] 编译环境就绪${failedSoft.length ? `（${failedSoft.length} 项可选缺失，run/test 可能受影响）` : ''}`);
+        return true;
+    }
+    console.log(`[doctor] ${failedHard.length} 项必需依赖缺失，按上面的 ↳ 提示安装后重跑 node build.js doctor`);
+    return false;
+}
+
+// 第三方源码（不入库，首次构建按需拉取）。fetch 脚本自带 sha256 校验与
+// MANIFEST，拉完可离线复用。
+const THIRD_PARTY_FETCH = [
+    ['zsh', 'tools/fetch_zsh.js', 'zsh / chello'],
+    ['llvm', 'tools/fetch_libcxx.js', 'libc++'],
+    ['uca', 'tools/fetch_uca.js', 'Unicode 排序表'],
+    ['freebsd', 'tools/fetch_freebsd_libc.js', 'FreeBSD libc 子集'],
+];
+
+function ensureThirdPartySources() {
+    // FORMA_NO_FETCH=1：完全离线，缺什么只警告不联网（随后由缺少产物报错兜底）。
+    if (process.env.FORMA_NO_FETCH === '1') {
+        for (const [dir] of THIRD_PARTY_FETCH) {
+            if (!fs.existsSync(path.join(ROOT, 'third_party', dir))) {
+                console.warn(`[warn] third_party/${dir} 缺失，且 FORMA_NO_FETCH=1：镜像会缺对应产物`);
+            }
+        }
+        return;
+    }
+    for (const [dir, script, what] of THIRD_PARTY_FETCH) {
+        if (fs.existsSync(path.join(ROOT, 'third_party', dir))) continue;
+        console.log(`==> 拉取第三方源码 ${dir}（${what}）...`);
+        sh('node', [script], { cwd: ROOT });
+    }
+}
+
+// 构建前的硬性环境检查：缺必需依赖时给可执行的修复提示，而不是让 cargo 报
+// "linker not found / cannot find crate core" 这种看不懂的错。
+function preflight() {
+    const missing = doctorChecks().filter(c => !c.ok && c.level === HARD);
+    if (missing.length === 0) return;
+    throw new BuildError(
+        '编译环境不完整：\n'
+        + missing.map(c => `  - ${c.label}${c.detail ? ` (${c.detail})` : ''}\n      ↳ ${c.hint}`).join('\n')
+        + '\n  运行 node build.js doctor 查看全部检查项',
+    );
+}
+
 process.on('uncaughtException', error => {
     console.error(`\n[build.js] ${error.message}`);
     process.exitCode = 1;
 });
 
 const cmd = process.argv[2] || 'build';
+if (cmd === 'doctor') {
+    process.exitCode = doDoctor() ? 0 : 1;
+} else if (cmd === 'deps') {
+    ensureThirdPartySources();
+    console.log('[deps] 第三方源码就绪');
+} else {
 ensurePackageKey();
 switch (cmd) {
     case 'check': doCheck(); break;
     case 'arch': checkArch(); break;
     case 'build': doBuild(); break;
+    case 'build-gui': doGuiBuild(); break;
     case 'run':   doRun();   break;
     case 'test':  doTestFast();  break;
     case 'test-no-uutils': doTestFast({ skipUutils: true }); break;
@@ -1606,6 +2066,7 @@ switch (cmd) {
     case 'clean': doClean(); break;
     case 'verify': doVerify(); break;
     default:
-        console.log('用法: node build.js [check|build|build-no-uutils|run|test|test-no-uutils|dynamic-test|fpm|pack-no-uutils|clean|verify]');
+        console.log('用法: node build.js [doctor|deps|check|build|build-gui|build-no-uutils|run|test|test-no-uutils|dynamic-test|fpm|pack-no-uutils|clean|verify]');
         process.exit(1);
+}
 }

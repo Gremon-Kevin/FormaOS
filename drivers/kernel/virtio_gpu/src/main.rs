@@ -42,14 +42,17 @@ unsafe extern "sysv64" fn kmod_shutdown() -> u64 {
 static mut EXPORTS: KmodExports = KmodExports::empty(KMOD_VIRTIO_GPU);
 
 unsafe extern "sysv64" fn kmod_init() -> u64 {
+    ksupport::idt::serial_line("[vgpu-kmod] init entered");
     match driver::init() {
         Ok(()) => {
+            ksupport::idt::serial_line("[vgpu-kmod] init ok: framebuffer handed to kernel");
             let slot = ksupport::driver::driver_register(
                 b"virtio_gpu",
                 ksupport::driver::DeviceClass::Display,
             );
             ksupport::driver::driver_set_state(slot, ksupport::driver::DriverState::Ready);
             if driver::msix_active() {
+                ksupport::idt::serial_line("[vgpu-kmod] irq mode = msix 64/65/66");
                 // 三表项共用一个处理函数：读 ISR 应答 + 排空 used 环，
                 // 与向量号无关。
                 ksupport::idt::register_irq(64, x_irq);
@@ -57,6 +60,7 @@ unsafe extern "sysv64" fn kmod_init() -> u64 {
                 ksupport::idt::register_irq(66, x_irq);
             } else {
                 let line = driver::intx_line();
+                ksupport::idt::serial_hex_line("[vgpu-kmod] irq mode = intx line=", line as u64);
                 if (9..=11).contains(&line) {
                     ksupport::idt::register_irq(32 + line, x_irq);
                 }
@@ -64,6 +68,7 @@ unsafe extern "sysv64" fn kmod_init() -> u64 {
         }
         Err(()) => {
             // 无设备：kmod 保持装载，控制台留在 GOP 回退路径。
+            ksupport::idt::serial_line("[vgpu-kmod] init failed: no virtio-gpu device (GOP path kept)");
         }
     }
     0

@@ -346,7 +346,9 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: u64, offs
     if addr != 0 && addr % pmm::PAGE_SIZE as u64 != 0 {
         return EINVAL as i64;
     }
-    if prot == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+    // PROT_NONE (prot == 0) is legal POSIX: stacker/stack-growth crates map a
+    // guard region PROT_NONE and later mprotect the usable middle to RW.
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return EINVAL as i64;
     }
     let map_anon = flags & MAP_ANONYMOUS != 0 || fd as i64 == -1;
@@ -790,14 +792,35 @@ fn rtld_map_pages_common(
     frames: &[(u64, bool)],
     target: u64,
 ) -> usize {
+    const HUGE: u64 = 2 * 1024 * 1024;
     let mut installed = 0usize;
     vmm::with_user_page_tables(|| {
-        for (index, (frame, executable)) in frames.iter().enumerate() {
+        let mut index = 0usize;
+        while index < frames.len() {
             let virt = target + index as u64 * pmm::PAGE_SIZE as u64;
-            if !vmm::replace_user_frame(proc_page_dir, virt, *frame, *executable) {
+            // 2 MiB 大页优先：虚拟地址与大页边界对齐、剩余至少 512 页、帧在
+            // 物理上也连续并 2 MiB 对齐时，一个 PDE 覆盖 512 页——TCG 下等于
+            // 省掉 511 次叶项安装与 invlpg。任一条件不满足就回落 4 KiB 逐页。
+            if virt % HUGE == 0 && frames.len() - index >= 512 {
+                let base = frames[index].0;
+                let executable = frames[index].1;
+                let contiguous = base % HUGE == 0
+                    && (1..512).all(|page| {
+                        let (frame, exec) = frames[index + page];
+                        frame == base + page as u64 * pmm::PAGE_SIZE as u64 && exec == executable
+                    });
+                if contiguous && vmm::install_user_huge_frame(proc_page_dir, virt, base, executable) {
+                    index += 512;
+                    installed += 512;
+                    continue;
+                }
+            }
+            let (frame, executable) = frames[index];
+            if !vmm::install_user_frame(proc_page_dir, virt, frame, executable) {
                 return false;
             }
             installed += 1;
+            index += 1;
         }
         true
     });

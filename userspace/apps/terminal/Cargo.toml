@@ -1,0 +1,27 @@
+[package]
+name = "terminal"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+# UI 样式走 ObjectUI DSL（.oui）：bridge 提供 BridgeRef/BridgeObject，
+# codegen 提供 `dsl!` 宏（编译期把 src/view.oui 生成 view 函数）。
+objectui-bridge = { path = "../../../../objectui/crates/objectui-bridge" }
+objectui-codegen = { path = "../../../../objectui/crates/objectui-codegen" }
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+libwire = { path = "../../libs/libwire" }
+libtty = { path = "../../libs/libtty" }
+libconfig = { path = "../../libs/libconfig" }
+log = "0.4"
+
+[[bin]]
+name = "terminal"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

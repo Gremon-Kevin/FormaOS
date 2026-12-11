@@ -1,0 +1,12 @@
+// libc++ 21 要求由构建系统生成 <__assertion_handler>。
+// FormaOS 版本：hardening 关闭（见 __config_site），断言不会触发；
+// 这里仍给出标准实现，保证任意 hardening 模式下语义正确。
+#ifndef _LIBCPP___ASSERTION_HANDLER
+#define _LIBCPP___ASSERTION_HANDLER
+
+#include <__config>
+#include <__verbose_abort>
+
+#define _LIBCPP_ASSERTION_HANDLER(message) _LIBCPP_VERBOSE_ABORT("%s", message)
+
+#endif // _LIBCPP___ASSERTION_HANDLER

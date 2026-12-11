@@ -836,6 +836,49 @@ pub fn read_line(ed: &mut LineEditor, prompt: &[u8]) -> Result<usize, ()> {
                     io::puts(&[c]);
                 }
             }
+            // 多字节 UTF-8（§6.27）：德语布局的 ü/ö/ä/ß/§ 都是两字节。
+            // 以前这里把 0x20..=0x7E 之外的一切丢掉，所以"布局切过去了、
+            // 键也解出来了"却一个字都打不进命令行——字节到了 sh 门口被扔了。
+            // 必须整段收下再插入：按单字节插会把 UTF-8 切断在光标中间，
+            // 之后的删除/高亮都按"字节不是字符"算，整行就坏了。
+            c if c >= 0x80 => {
+                let need = if c & 0xE0 == 0xC0 {
+                    2
+                } else if c & 0xF0 == 0xE0 {
+                    3
+                } else if c & 0xF8 == 0xF0 {
+                    4
+                } else {
+                    1
+                };
+                let mut seq = [c, 0, 0, 0];
+                let mut n = 1usize;
+                let mut ok = need > 1;
+                while n < need {
+                    match read_byte(Some(now_ms() + 100)) {
+                        Some(b) if b & 0xC0 == 0x80 => {
+                            seq[n] = b;
+                            n += 1;
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && core::str::from_utf8(&seq[..n]).is_ok() {
+                    ed.exit_history();
+                    let mid = ed.cursor < ed.len;
+                    for &b in &seq[..n] {
+                        ed.insert(b);
+                    }
+                    if mid || crate::highlight::enabled() {
+                        ed.redraw_line(prompt);
+                    } else {
+                        io::puts(&seq[..n]);
+                    }
+                }
+            }
             // 信号 trap 检查点(见 read_byte 的 0xFF 哨兵)。
             0xFF => {
                 if crate::traps::dispatch_pending() {

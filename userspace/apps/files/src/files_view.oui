@@ -1,0 +1,691 @@
+// files_view.oui — 文件管理器的**全部样式**都在这里（ObjectUI DSL）。
+// Rust 侧只提供数据（`ctl.name(i)` 之类）与动作（`ctl.click(i)` 之类）。
+//
+// 布局照资源管理器：工具栏（上级 / 新建 / 复制 / 剪切 / 粘贴 / 删除 / 刷新 +
+// 路径框）、列头（名称 / 大小 / 类型，点一下换排序）、文件列表（目录在前、
+// 可滚动、带类型图标、右键出菜单）、底部状态栏。
+//
+// 约定（与 terminal 的 view.oui 相同）：
+//   - 颜色只能写字面量；运行期配色用 `ctl.xxx()` 这类方法返回 Rgba；
+//   - 尺寸百分比写裸 `100%`；
+//   - 浮层组件（CtxMenu）的定位由 kit `Menu` 的 `at-x/at-y` 负责。
+//
+// 第一轮"活起来"（2026-12-11）：可点元素补 `hover-bg` / `pressed-bg` /
+// `cursor = "pointer"`；图标按类型上色（`color = ctl.glyph_color(i)`）；文件名
+// `truncate = "middle"`；行高 28、工具栏 44、列头 26；状态栏左右两段。
+//
+// 第二轮（同日晚）：右键菜单与状态栏**不再手搭**，改用 kit 的 `Menu` /
+// `MenuItem` / `StatusBar`；皮肤（底色/字色/悬停/按下/圆角/行高/内边距）由这里
+// 的 `skin-*` 属性显式给，kit 里不再写死 `hsla(...)`。菜单项数据来自
+// `for i in ctl.menu_ids`，禁用/危险配色由 `ctl.menu_*` 决定。
+
+// ── 右键菜单 ──────────────────────────────────────────────────────────
+// 落点由 Rust 按**指针位置**算好（`menu_x/menu_y`），交给 `Menu.at()`；
+// 关闭走 Rust（点空白或点某项都会收）。分隔线是"1px 高、禁用的 MenuItem"。
+component CtxMenu {
+    prop ctl: FilesCtl
+
+    render {
+        // 组件根必须是 `div`（codegen 的组件根类型是 Div），所以这里给一个
+        // 0 尺寸的绝对定位壳把菜单托起来；真正的落点在 `Menu.at()`。
+        div {
+            position = "absolute"
+            left     = 0
+            top      = 0
+
+            Menu {
+            skin-bg     = #1b1f28
+            skin-fg     = #dfe6f2
+            skin-border = #2b3040
+            skin-radius = 8
+            width       = 150
+            padding     = 4
+            gap         = 2
+            at-x        = ctl.menu_x
+            at-y        = ctl.menu_y
+
+            for i in ctl.menu_ids {
+                MenuItem {
+                    label        = ctl.menu_label(i)
+                    icon         = ctl.menu_glyph(i)
+                    icon-fg      = ctl.menu_glyph_color(i)
+                    disabled     = ctl.menu_disabled(i)
+                    skin-bg      = ctl.menu_bg(i)
+                    skin-fg      = ctl.menu_fg(i)
+                    skin-hover   = #2c3344
+                    skin-pressed = #1c2130
+                    skin-radius  = 2
+                    skin-height  = ctl.menu_h(i)
+                    skin-pad-x   = 10
+                    on-select    = => ctl.menu_pick(i)
+                }
+            }
+            }
+        }
+    }
+}
+
+// ── 外壳 ──────────────────────────────────────────────────────────────
+component FilesShell {
+    prop ctl: FilesCtl
+
+    render {
+        div {
+            width             = 100%
+            height            = 100%
+            display           = "flex"
+            flex-direction    = "column"
+            position          = "relative"
+            background-color  = ctl.shell_bg
+            color             = #d6dae2
+
+            // ── 工具栏 ──
+            // 每个按钮 = 「图标 + 文字」：图标用 Material Icons 码位（Rust 侧
+            // ctl.icon_xxx() 提供），字号略大于文字，颜色比文字亮一档。
+            // 44 高、按钮 28 高；三态（hover/pressed）与手型指针都在这里。
+            div {
+                height            = 44
+                display           = "flex"
+                align-items       = "center"
+                gap               = 4
+                padding           = [0, 8]
+                background-color  = #171a21
+
+                Button {
+                    label        = "上级"
+                    icon         = ctl.icon_up()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    on-click     = => ctl.up()
+                }
+                Button {
+                    label        = "新建"
+                    icon         = ctl.icon_new()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    on-click     = => ctl.new_folder()
+                }
+                Button {
+                    label        = "复制"
+                    icon         = ctl.icon_copy()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    disabled     = ctl.clip_disabled()
+                    on-click     = => ctl.copy()
+                }
+                Button {
+                    label        = "剪切"
+                    icon         = ctl.icon_cut()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    disabled     = ctl.clip_disabled()
+                    on-click     = => ctl.cut()
+                }
+                Button {
+                    label        = "粘贴"
+                    icon         = ctl.icon_paste()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    disabled     = ctl.paste_disabled()
+                    on-click     = => ctl.paste()
+                }
+                Button {
+                    label        = "删除"
+                    icon         = ctl.icon_delete()
+                    icon-fg      = #d08a92
+                    skin-bg      = #2a2026
+                    skin-fg      = #e0b6b9
+                    skin-hover   = #3a262d
+                    skin-pressed = #241a20
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    disabled     = ctl.clip_disabled()
+                    on-click     = => ctl.delete()
+                }
+
+                // 分组竖线：剪切/粘贴/删除 与 视图/刷新 之间断开，避免七连按钮
+                // 糊成一条（间距只有 gap 4，靠分隔线建立节奏）。
+                div {
+                    width            = 1
+                    height           = 20
+                    margin           = [0, 4]
+                    background-color = #333a49
+                }
+
+                // 路径栏：后退 / 前进 + 可点的面包屑分段（当前路径）
+                div {
+                    height           = 28
+                    flex-grow        = 1
+                    padding          = [0, 4]
+                    border-radius    = 5
+                    background-color = #0e1116
+                    display          = "flex"
+                    align-items      = "center"
+                    gap              = 2
+
+                    // ← 后退
+                    Button {
+                        label        = ""
+                        icon         = ctl.icon_back()
+                        icon-fg      = #9aa2b2
+                        skin-bg      = #0e1116
+                        skin-fg      = #9aa2b2
+                        skin-hover   = #1c2029
+                        skin-pressed = #12161d
+                        skin-radius  = 4
+                        skin-height  = 22
+                        skin-pad-x   = 4
+                        font-size    = 13
+                        gap          = 0
+                        on-click     = => ctl.back()
+                    }
+                    // → 前进
+                    Button {
+                        label        = ""
+                        icon         = ctl.icon_forward()
+                        icon-fg      = #9aa2b2
+                        skin-bg      = #0e1116
+                        skin-fg      = #9aa2b2
+                        skin-hover   = #1c2029
+                        skin-pressed = #12161d
+                        skin-radius  = 4
+                        skin-height  = 22
+                        skin-pad-x   = 4
+                        font-size    = 13
+                        gap          = 0
+                        on-click     = => ctl.forward()
+                    }
+
+                    // 分隔线
+                    div {
+                        width            = 1
+                        height           = 14
+                        background-color = #1e222b
+                    }
+
+                    // 分段：根 / Users / zhangsan …（点哪段去哪段）
+                    for i in ctl.crumb_ids {
+                        div {
+                            font-size = 11
+                            color     = #4d5563
+                            Text { text = ctl.crumb_sep(i) }
+                        }
+                        Button {
+                            label        = ctl.crumb_part(i)
+                            skin-bg      = #0e1116
+                            skin-fg      = #aab4c6
+                            skin-hover   = #1c2029
+                            skin-pressed = #12161d
+                            skin-radius  = 4
+                            skin-height  = 22
+                            skin-pad-x   = 5
+                            font-size    = 12
+                            gap          = 0
+                            on-click     = => ctl.nav(i)
+                        }
+                    }
+                }
+
+                // 分隔线
+                div {
+                    width            = 1
+                    height           = 20
+                    margin           = [0, 4]
+                    background-color = #333a49
+                }
+
+                Button {
+                    label        = "刷新"
+                    icon         = ctl.icon_refresh()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    on-click     = => ctl.refresh()
+                }
+
+                // 视图切换（列表 ⇄ 图标网格）：和刷新同属右侧工具组
+                Button {
+                    label        = ctl.view_label()
+                    icon         = ctl.icon_view()
+                    icon-fg      = #cfd8ea
+                    skin-bg      = #222632
+                    skin-fg      = #d6dae2
+                    skin-hover   = #2a3040
+                    skin-pressed = #1b1f29
+                    skin-radius  = 5
+                    skin-height  = 28
+                    skin-pad-x   = 8
+                    font-size    = 12
+                    gap          = 5
+                    on-click     = => ctl.toggle_view()
+                }
+            }
+
+            // 工具栏下沿：1px 暗线，把工具区和内容区分开
+            div {
+                height            = 1
+                flex-shrink       = 0
+                background-color  = #05070a
+            }
+
+            // ── 拖放落点提示 ──
+            // 有东西正被拖着悬在本窗上时，工具栏下面浮出一条松石绿提示带。
+            // 提示是**应用自己的 UI**（这条 `.oui` 声明、ObjectUI 画），合成器
+            // 只发 `EV_DRAG_OVER` 通知，不往像素里插手。
+            // 显隐不用 `if` 生成整块：高度由 ctl.band_h 给（0 = 收起），
+            // kit 的 Banner 内部按高度判断要不要画内容。
+            Banner {
+                message      = ctl.band_text
+                detail       = ctl.band_crumb
+                height       = ctl.band_h
+                bg           = ctl.band_bg
+                accent       = #22C08A
+                accent-w     = 14
+                accent-h     = 14
+                message-fg   = #7FE3B6
+                message-size = 12
+                detail-fg    = #4f9c7d
+                detail-size  = 11
+                pad-x        = 12
+                gap          = 8
+            }
+
+            // ── 主体：位置栏 + 右侧一列（列头 + 列表/网格）──
+            div {
+                flex-grow      = 1
+                display        = "flex"
+                flex-direction = "row"
+                gap            = 6
+                padding        = 8
+
+                // 左侧位置栏：kit 的 Sidebar（标题 + 图标条目 + 当前项高亮）。
+                // 行高/内边距/皮肤全在这里给，条目不再在应用里搭 div。
+                Sidebar {
+                    title       = "位置"
+                    width       = 160
+                    active      = ctl.active_place
+                    bg          = #14161c
+                    title-fg    = #6f798a
+                    item-bg     = #1b1e26
+                    item-fg     = #c8cfdc
+                    item-hover  = #242a36
+                    active-bg   = #223047
+                    active-fg   = #eef3fb
+                    glyph-fg    = #8f9cb4
+                    item-height = 28
+                    pad-x       = 8
+                    title-pad   = 8
+                    radius      = 4
+                    gap         = 3
+                    font-size   = 12
+                    icon-size   = 16
+                    for i in ctl.place_ids {
+                        item {
+                            label    = ctl.place(i)
+                            icon     = ctl.place_glyph(i)
+                            on-click = => ctl.locate(i)
+                        }
+                    }
+                }
+
+                // 右侧一列：列头 + 列表/网格。
+                // 列头和行必须在**同一列容器**里，宽度基准才一致（列头曾放在
+                // 窗口层，左边缘比行少 174px，整个四列都错位）。
+                div {
+                    flex-grow      = 1
+                    display        = "flex"
+                    flex-direction = "column"
+                    min-width      = 0
+
+                    // 列头下沿：1px 分隔，别让列头和第一行糊成一片。
+                    // 网格模式下不画（卡片自带留白，条线反而多余）。
+
+                    // ── 列头（点一下换排序键，再点一下翻方向）──
+                    // 四列的宽度只在 `columns` 里写一次（18 图标位 / 名称弹性 /
+                    // 122 日期 / 84 类型 / 78 大小），下面的 ListRow 按同一个
+                    // `table` 键取几何——列头与行不会再各写一份宽度而漂开。
+                    // pad-x 16 = 列表 padding 8 + 行 padding 8。
+                    if ctl.grid {
+                        div {
+                            height           = 6
+                            background-color = #14161c
+                        }
+                    } else {
+                        ListHeader {
+                            table   = "files"
+                            columns = "18,*,122,84,78"
+                            height  = 26
+                            pad-x   = 16
+                            gap     = 8
+                            bg      = #14161c
+                            div {
+                            }
+                            div {
+                                height      = 26
+                                display     = "flex"
+                                align-items = "center"
+                                gap         = 4
+                                cursor      = "pointer"
+                                hover-bg    = #1c2029
+                                div {
+                                    font-size = 11
+                                    color     = #9aa2b2
+                                    Text { text = "名称" }
+                                }
+                                div {
+                                    font-size = 10
+                                    color     = #7f9dd8
+                                    Text { text = ctl.arrow_name }
+                                }
+                                on-mouse-down = => ctl.sort_name()
+                            }
+                            div {
+                                height      = 26
+                                display     = "flex"
+                                align-items = "center"
+                                gap         = 4
+                                cursor      = "pointer"
+                                hover-bg    = #1c2029
+                                div {
+                                    font-size = 11
+                                    color     = #9aa2b2
+                                    Text { text = "修改日期" }
+                                }
+                                div {
+                                    font-size = 10
+                                    color     = #7f9dd8
+                                    Text { text = ctl.arrow_date }
+                                }
+                                on-mouse-down = => ctl.sort_date()
+                            }
+                            div {
+                                height      = 26
+                                display     = "flex"
+                                align-items = "center"
+                                gap         = 4
+                                cursor      = "pointer"
+                                hover-bg    = #1c2029
+                                div {
+                                    font-size = 11
+                                    color     = #9aa2b2
+                                    Text { text = "类型" }
+                                }
+                                div {
+                                    font-size = 10
+                                    color     = #7f9dd8
+                                    Text { text = ctl.arrow_kind }
+                                }
+                                on-mouse-down = => ctl.sort_kind()
+                            }
+                            div {
+                                height      = 26
+                                display     = "flex"
+                                align-items = "center"
+                                gap         = 4
+                                cursor      = "pointer"
+                                hover-bg    = #1c2029
+                                div {
+                                    font-size = 11
+                                    color     = #9aa2b2
+                                    Text { text = "大小" }
+                                }
+                                div {
+                                    font-size = 10
+                                    color     = #7f9dd8
+                                    Text { text = ctl.arrow_size }
+                                }
+                                on-mouse-down = => ctl.sort_size()
+                            }
+                        }
+                    }
+
+                    // 列头下沿的 1px 分隔线（只在列表模式）：列头 26 + 1 线，
+                    // 行从线下开始，四列和行内容才不会和表头糊在一起。
+                    if ctl.grid {
+                        div {
+                            height = 0
+                        }
+                    } else {
+                        div {
+                            height           = 1
+                            flex-shrink      = 0
+                            background-color = #0a0d12
+                        }
+                    }
+
+                    // ── 图标网格视图 ──
+                // 两层：外层固定高 + 滚动，内层只负责 wrap 排版（高度随内容）。
+                // 只有一层时 taffy 会把「换行的行」按 align-content:stretch 拉满
+                // 剩余高度，行与行之间就空出一大块。
+                if ctl.grid {
+                    div {
+                        flex-grow        = 1
+                        display          = "flex"
+                        flex-direction   = "column"
+                        padding          = 8
+                        border-radius    = 8
+                        background-color = #101318
+                        overflow-y       = "scroll"
+
+                        if ctl.empty() {
+                            // 空目录：说明铺满内容区并居中（网格里没有 Wrap 要排）。
+                            EmptyState {
+                                description = "这个文件夹是空的"
+                                fg          = #7b8494
+                                muted       = #5d6675
+                                desc-size   = 12
+                                fill        = true
+                            }
+                        } else {
+                            // 内层只负责换行排版：Wrap 贴顶 + 铺满，避免 taffy 把
+                            // 每一行按 align-content:stretch 拉满剩余高度。
+                            Wrap {
+                                gap         = 6
+                                align-start = true
+                                for i in ctl.ids {
+                                    Tile {
+                                        glyph           = ctl.glyph(i)
+                                        title           = ctl.name(i)
+                                        info            = ctl.tile_info(i)
+                                        active          = ctl.is_sel(i)
+                                        editing         = ctl.is_rename_row(i)
+                                        width           = 136
+                                        height          = 100
+                                        radius          = 6
+                                        bg              = #101318
+                                        hover           = #191d25
+                                        active-bg       = #223047
+                                        glyph-fg        = ctl.glyph_color(i)
+                                        glyph-size      = 30
+                                        title-fg        = #cfd6e4
+                                        active-title-fg = #eef3fb
+                                        title-size      = 12
+                                        info-fg         = #7f8ba1
+                                        active-info-fg  = #b8c6dc
+                                        info-size       = 10
+                                        pad-x           = 8
+                                        pad-y           = 6
+                                        gap             = 3
+                                        // 行内重命名：标题行换成真输入框（焦点、光标、
+                                        // 选区、Enter/Esc 全走 gpui 的输入通路）。
+                                        div {
+                                            width            = 120
+                                            height           = 22
+                                            padding          = [0, 4]
+                                            border-radius    = 3
+                                            background-color = #0b0d12
+                                            Input { input = ctl.rename_input() }
+                                        }
+                                        on-click      = => ctl.click(i)
+                                        on-right-down = => ctl.ctx(i)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // ── 详细信息列表（可滚动；选中行整体高亮；右键出菜单）──
+                    div {
+                        flex-grow        = 1
+                        display          = "flex"
+                        flex-direction   = "column"
+                        gap              = 2
+                        padding          = 8
+                        border-radius    = 8
+                        background-color = #101318
+                        overflow-y       = "scroll"
+
+                        for i in ctl.ids {
+                            // 一行的壳（28 高 / 内边距 / 圆角 / 底色 / hover /
+                            // 选中底色 / 手型 / 点击 / 右键）全归 kit 的 ListRow，
+                            // 这里只写"这一行有哪几格"。选中与未选中不再各写一遍
+                            // 外层 div —— 那是同一份几何的两份抄写，迟早就漂开。
+                            ListRow {
+                                table     = "files"
+                                height    = 28
+                                pad-x     = 8
+                                radius    = 4
+                                bg        = #101318
+                                hover     = #191d25
+                                active    = ctl.is_sel(i)
+                                active-bg = #223047
+                                on-click      = => ctl.click(i)
+                                on-right-down = => ctl.ctx(i)
+                                div {
+                                    font-size = 14
+                                    color     = ctl.glyph_color(i)
+                                    Text { text = ctl.glyph(i) }
+                                }
+                                div {
+                                    width       = 100%
+                                    display     = "flex"
+                                    align-items = "center"
+                                    font-size   = 13
+                                    color       = #cfd6e4
+                                    // 重命名中：这一格换成真输入框（焦点、光标、
+                                    // 选区、Enter/Esc 全走 gpui 的输入通路）。
+                                    if ctl.is_rename_row(i) {
+                                        div {
+                                            width            = 100%
+                                            height           = 22
+                                            padding          = [0, 4]
+                                            border-radius    = 3
+                                            background-color = #0b0d12
+                                            Input { input = ctl.rename_input() }
+                                        }
+                                    } else {
+                                        div {
+                                            truncate = "middle"
+                                            Text { text = ctl.name(i) }
+                                        }
+                                    }
+                                }
+                                div {
+                                    font-size = 11
+                                    color     = #8892a6
+                                    truncate  = "end"
+                                    Text { text = ctl.date(i) }
+                                }
+                                div {
+                                    font-size = 11
+                                    color     = #7f8ba1
+                                    truncate  = "end"
+                                    Text { text = ctl.kind(i) }
+                                }
+                                div {
+                                    font-size = 11
+                                    color     = #8f97a8
+                                    truncate  = "end"
+                                    Text { text = ctl.meta(i) }
+                                }
+                            }
+                        }
+                        // 空目录：说明文字铺满内容区并居中，别缩在左上角一行小字。
+                        if ctl.empty() {
+                            EmptyState {
+                                description = "这个文件夹是空的"
+                                fg          = #7b8494
+                                muted       = #5d6675
+                                desc-size   = 12
+                                fill        = true
+                            }
+                        }
+                    }
+                }
+                }
+            }
+
+            // ── 状态栏（左：项数/选中/剪贴板；右：排序 + 视图）──
+            // 两段都由 kit 的 StatusBar 排：左段弹满 + 尾部省略，右段贴右。
+            StatusBar {
+                content     = ctl.status
+                right       = ctl.status_right
+                skin-bg     = #171a21
+                skin-fg     = #6f798a
+                right-fg    = #5d6675
+                skin-height = 26
+                skin-pad-x  = 8
+                font-size   = 11
+                gap         = 8
+            }
+
+            // 右键菜单（另一个 .oui 组件，slot 注入；自带绝对定位）
+            << overlay
+        }
+    }
+}
+
+// ── 拖放落点提示 ──────────────────────────────────────────────────────
+// 提示不做成绝对定位浮层：v2 codegen 里 `position = "absolute"` 的浮层即使
+// 写死像素尺寸也不上屏（slot 注入 + 绝对定位这条组合实测画不出来），所以
+// 改成随布局浮出的提示带 + 整窗底色变绿（`ctl.shell_bg()`），见 §6.14。

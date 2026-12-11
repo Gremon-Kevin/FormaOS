@@ -9,11 +9,11 @@
 //
 // 服务定义来自配置文件 /Config/system/service.conf（声明式，改配置即增删
 // 服务，无需重编译）：
-//   # name     path                   restart   [pipefrom]
-//   drivermgr  /System/bin/drivermgr  true
-//   keybdmgr   /System/bin/keybdmgr   true
-//   login      /System/bin/login      true      keybdmgr
-//   drvdemo    /System/bin/drvdemo    true
+//   # name     path                              restart   [pipefrom]
+//   drivermgr  /Apps/system/drivermgr/drivermgr  true
+//   keybdmgr   /Apps/system/keybdmgr/keybdmgr    true
+//   login      /Apps/system/login/login          true      keybdmgr
+//   drvdemo    /Apps/system/drvdemo/drvdemo      true
 //
 //   restart   : 任意退出（含正常退出）都立即重新拉起
 //   pipefrom  : 本服务 stdin 重定向为"该服务 stdout"的管道
@@ -121,6 +121,10 @@ struct Service {
     after: [u8; 64],
     /// 声明式开关：false = 开机不启动（`enabled false`）。
     enabled: bool,
+    /// 启动目标（`target any|gui|tty`）：0=any（默认）、1=仅 GUI、2=仅 TTY。
+    /// GUI 目标下 tty/console/login 不启动，桌面（desktop）独立成会话；
+    /// TTY 目标下 desktop 不启动——两套会话互不寄居。
+    target: u8,
     /// 开机启动顺序（`order <n>`）；未声明按配置文件顺序。
     order: Option<u32>,
     /// 最近一次退出码 / 信号 / 自动重启次数（运行态，不写配置）。
@@ -131,7 +135,7 @@ struct Service {
 
 impl Service {
     fn empty() -> Self {
-        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, owner: 0, after: [0; 64], enabled: true, order: None, last_exit: 0, last_signal: 0, restarts: 0 }
+        Service { name: [0; 32], path: [0; 128], restart: false, pipefrom: [0; 32], bindclass: [0; 16], args: [0; 64], uid: 0, gid: 0, owner: 0, after: [0; 64], enabled: true, target: 0, order: None, last_exit: 0, last_signal: 0, restarts: 0 }
     }
     fn is_ondemand(&self) -> bool {
         self.bindclass[0] != 0
@@ -244,6 +248,14 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
                 if let Some(v) = fields.next() {
                     svc.order = parse_num(v);
                 }
+            } else if tok == b"target" {
+                if let Some(v) = fields.next() {
+                    svc.target = match v {
+                        b"gui" => 1,
+                        b"tty" => 2,
+                        _ => 0,
+                    };
+                }
             }
         }
         if invalid_cred {
@@ -254,6 +266,15 @@ fn load_services(out: &mut [Service; MAX_SERVICES]) -> usize {
         count += 1;
     }
     count
+}
+
+/// 引导目标（0=GUI/1=TTY/2=VGA），来自 `SYS_FB_INFO` flags bit1..2。
+fn boot_target() -> u32 {
+    let mut info = [0u8; 48];
+    if unsafe { libsystem::api::fb_info(info.as_mut_ptr(), 48) } != 0 {
+        return 0;
+    }
+    (u32::from_le_bytes([info[36], info[37], info[38], info[39]]) >> 1) & 3
 }
 
 fn parse_num(b: &[u8]) -> Option<u32> {
@@ -317,9 +338,53 @@ fn wait_after_gate(svc: &Service) {
     put_str("\n");
 }
 
+/// 记录服务已启动（父进程路径；spawn 与 fork 共用）。
+fn record_started(index: usize, svc: &Service, pid: i64, pids: &mut [i64; MAX_SERVICES]) {
+    pids[index] = pid;
+    // 整行一次 write：串口同时是测试的权威文本源，内核诊断又是独立写者。
+    // 分成 name/pid 多次写会让 `[EV]` 事件插进 `pid=` 与数字之间，
+    // 解析 `started fpmd pid=N` 的用例偶发失败（fpmd_kill 现场）。
+    let end = svc.name.iter().position(|&b| b == 0).unwrap_or(svc.name.len());
+    let name = core::str::from_utf8(&svc.name[..end]).unwrap_or("?");
+    put_str(&format!("[sysmgr] started {name} pid={pid}\n"));
+    append_log(&svc.name, &format!("started pid={pid}"));
+}
+
 fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVICES], pipe_r: &[i32; MAX_SERVICES], pipe_w: &[i32; MAX_SERVICES]) {
     let svc = &services[index];
     wait_after_gate(svc);
+    // 快速路径：没有 pipefrom / 管道生产者时用内核 spawn。它在新地址空间
+    // 直接装载 ELF，省掉 fork 的 COW 页表克隆（启动期每服务 150–550 ms）。
+    // 子进程 stdio 由内核从本进程继承；uid/gid 在进入用户态前一次性安装。
+    if svc.pipefrom[0] == 0 && pipe_w[index] < 0 {
+        let mut envbuf = [0u8; 64];
+        let prefix = b"FORMA_SERVICE=";
+        let nlen = svc.name.iter().position(|&b| b == 0).unwrap_or(svc.name.len());
+        if prefix.len() + nlen + 1 <= envbuf.len() {
+            envbuf[..prefix.len()].copy_from_slice(prefix);
+            envbuf[prefix.len()..prefix.len() + nlen].copy_from_slice(&svc.name[..nlen]);
+            let mut argv = [core::ptr::null::<libc::c_char>(); 3];
+            argv[0] = svc.path.as_ptr() as *const libc::c_char;
+            if svc.args[0] != 0 {
+                argv[1] = svc.args.as_ptr() as *const libc::c_char;
+            }
+            let mut envp = [core::ptr::null::<libc::c_char>(); 2];
+            envp[0] = envbuf.as_ptr() as *const libc::c_char;
+            let pid = unsafe {
+                libc::spawn(
+                    argv[0],
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                    svc.uid,
+                    svc.gid as libc::gid_t,
+                )
+            };
+            if pid > 0 {
+                record_started(index, svc, pid as i64, pids);
+                return;
+            }
+        }
+    }
     let pid = fork();
     if pid == 0 {
         // 服务启动守卫：只有 sysmgr 拉起的实例才带这个身份。
@@ -362,14 +427,7 @@ fn start_service(index: usize, services: &[Service], pids: &mut [i64; MAX_SERVIC
         }
         exit(127);
     } else if pid > 0 {
-        pids[index] = pid;
-        // 整行一次 write：串口同时是测试的权威文本源，内核诊断又是独立写者。
-        // 分成 name/pid 多次写会让 `[EV]` 事件插进 `pid=` 与数字之间，
-        // 解析 `started fpmd pid=N` 的用例偶发失败（fpmd_kill 现场）。
-        let end = svc.name.iter().position(|&b| b == 0).unwrap_or(svc.name.len());
-        let name = core::str::from_utf8(&svc.name[..end]).unwrap_or("?");
-        put_str(&format!("[sysmgr] started {name} pid={pid}\n"));
-        append_log(&svc.name, &format!("started pid={pid}"));
+        record_started(index, svc, pid as i64, pids);
     } else {
         put_str("[sysmgr] fork failed for ");
         put_name(&svc.name);
@@ -652,6 +710,7 @@ struct ServiceView {
     gid: u32,
     owner: u32,
     after: String,
+    order: Option<u32>,
     pid: u32,
     ondemand: bool,
     rank: usize,
@@ -659,10 +718,45 @@ struct ServiceView {
 
 #[derive(Clone)]
 enum TuiPage {
-    List,
+    List(ServiceGroup),
     Detail(String),
     Logs(String),
-    Help,
+}
+
+/// 服务列表分组页签（0009 D3）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceGroup {
+    All,
+    Boot,
+    Ondemand,
+    Disabled,
+}
+
+impl ServiceGroup {
+    const ALL: [ServiceGroup; 4] = [
+        ServiceGroup::All,
+        ServiceGroup::Boot,
+        ServiceGroup::Ondemand,
+        ServiceGroup::Disabled,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            ServiceGroup::All => 0,
+            ServiceGroup::Boot => 1,
+            ServiceGroup::Ondemand => 2,
+            ServiceGroup::Disabled => 3,
+        }
+    }
+
+    fn from_index(index: usize) -> ServiceGroup {
+        match index {
+            0 => ServiceGroup::All,
+            1 => ServiceGroup::Boot,
+            2 => ServiceGroup::Ondemand,
+            _ => ServiceGroup::Disabled,
+        }
+    }
 }
 
 fn buf_string(buf: &[u8]) -> String {
@@ -811,6 +905,7 @@ fn load_service_views() -> Vec<ServiceView> {
                 gid: svc.gid as u32,
                 owner: svc.owner,
                 after: buf_string(&svc.after),
+                order: svc.order,
                 ondemand: svc.is_ondemand(),
                 rank: rank[i],
             }
@@ -843,7 +938,10 @@ fn visible_views<'a>(
 
 
 
-fn save_pending(pending: &mut BTreeMap<String, bool>) -> Result<(), String> {
+fn save_pending(
+    pending: &mut BTreeMap<String, bool>,
+    pending_order: &mut BTreeMap<String, u32>,
+) -> Result<(), String> {
     for (name, enabled) in pending.iter() {
         libconfig::write_service(
             libconfig::SERVICE_CONF,
@@ -855,6 +953,17 @@ fn save_pending(pending: &mut BTreeMap<String, bool>) -> Result<(), String> {
         tui_ctl(if *enabled { "enable" } else { "disable" }, name)?;
     }
     pending.clear();
+    for (name, order) in pending_order.iter() {
+        let value = order.to_string();
+        libconfig::write_service(
+            libconfig::SERVICE_CONF,
+            name,
+            "order",
+            Some(&value),
+            false,
+        )?;
+    }
+    pending_order.clear();
     Ok(())
 }
 
@@ -1009,6 +1118,15 @@ fn main() {
 
     let mut services = [Service::empty(); MAX_SERVICES];
     let n = load_services(&mut services);
+    // 会话分流：GUI 目标不起 tty/console/login（桌面 desktop 自成一体会话）；
+    // TTY 目标不起 desktop。VGA 目标只有内核 console，两者都不起。
+    let target = boot_target();
+    for i in 0..n {
+        let want = services[i].target;
+        if (want == 1 && target != 0) || (want == 2 && target != 1) {
+            services[i].enabled = false;
+        }
+    }
     // 服务清单明细从配置可见;仅输出汇总,避免串口刷屏。
     let _ = &services[..n];
 

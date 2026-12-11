@@ -212,6 +212,7 @@ pub fn unix_send(slot: u32, payload: &[u8]) -> Result<(), i32> {
             data: payload.to_vec(),
             caps: Vec::new(),
             band: 0,
+            sender: 0,
         },
     )
     .is_err()
@@ -263,6 +264,7 @@ pub fn socket_close(slot: u32) {
                         data: Vec::new(),
                         caps: Vec::new(),
                         band: 0,
+                        sender: 0,
                     },
                 );
             }
@@ -651,6 +653,7 @@ fn tcp_deliver(conn: u32, payload: &[u8]) {
             data: payload.to_vec(),
             caps: Vec::new(),
             band: 0,
+            sender: 0,
         });
     }
 }
@@ -846,5 +849,6 @@ fn udp_demux(buf: &[u8]) {
         data: rec,
         caps: Vec::new(),
         band: 0,
+        sender: 0,
     });
 }

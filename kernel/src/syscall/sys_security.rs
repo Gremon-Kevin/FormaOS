@@ -70,6 +70,11 @@ pub(super) fn maybe_sensitive(nr: u64) -> bool {
             | abi::SYS_FB_TAKEOVER
             | abi::SYS_FB_RELEASE
             | abi::SYS_FB_SNAPSHOT
+            | abi::SYS_FB_MAP
+            | abi::SYS_FB_FLUSH
+            | abi::SYS_FB_VBLANK
+            | abi::SYS_FB_CURSOR
+            | abi::SYS_FB_CURSOR_MOVE
             | abi::SYS_VOL_MOUNT
             | abi::SYS_VOL_UMOUNT
             | abi::SYS_VOL_SCAN
@@ -187,7 +192,13 @@ fn is_raw_io(nr: u32) -> bool {
             | abi::SYS_FB_TAKEOVER
             | abi::SYS_FB_RELEASE
             | abi::SYS_FB_SNAPSHOT
+            | abi::SYS_FB_MAP
+            | abi::SYS_FB_FLUSH
+            | abi::SYS_FB_VBLANK
+            | abi::SYS_FB_CURSOR
+            | abi::SYS_FB_CURSOR_MOVE
             | abi::SYS_POINTER_POLL
+            | abi::SYS_SESSION_LOCK
             | abi::SYS_UDRV_HID_READ
             | abi::SYS_UDRV_INPUT_INJECT
             | abi::SYS_UDRV_DBG_PRINT

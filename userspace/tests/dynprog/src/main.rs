@@ -173,7 +173,7 @@ pub extern "C" fn main() {
         os::write(1, b"[dynprog] weak/strong binding: PASS\n");
         os::write(1, b"[dynprog] RTLD_LOCAL scope: PASS\n");
     }
-    let bad_handle = unsafe { dlopen(b"/System/bin/hello\0".as_ptr() as *const libc::c_char, 0) };
+    let bad_handle = unsafe { dlopen(b"/Apps/system/tests/hello\0".as_ptr() as *const libc::c_char, 0) };
     let bad_elf_ok = bad_handle.is_null() && !unsafe { dlerror() }.is_null();
     if bad_elf_ok {
         os::write(1, b"[dynprog] error ELF: PASS\n");

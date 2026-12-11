@@ -2,14 +2,14 @@
 
 > 状态：已确认并实现，2026-11-26。本文是 textkit 与四个全屏程序的实现基线。
 >
-> 目标读者：实现 `config` / `sysmgr` / `devmgr` / `edit` 的维护者。
+> 目标读者：实现 `config` / `sysmgr` / `devmgr` / `editor` 的维护者。
 >
 > 配套文档：`docs/modules/textkit.md`（维护手册）。
 
 ## 0. 一句话
 
 用**一个**组件库 `textkit` 替换现在的 `libtui`，把 `config`、`sysmgr`、
-`devmgr`、`edit` 四个全屏程序的终端、样式、事件、布局、表格、状态栏、
+`devmgr`、`editor` 四个全屏程序的终端、样式、事件、布局、表格、状态栏、
 模态框和交互全部统一；同时把两套 i18n 合并成一套。
 
 ## 1. 背景与问题
@@ -21,7 +21,7 @@
 | `config` | 自己拼 `Vec<String>` + `libtui::Tui::frame`，自己实现模态框 | 行拼接散落、无 `Table`、无滚动、无悬停 |
 | `sysmgr` | 自己拼行 + `libtui::Table` + 自己的页栈 | 列表超过一屏会被截断；鼠标只命中行，不能点底栏 |
 | `devmgr` | 自己拼行 + `libtui::Table` + 自己的页栈 | 同上；`Tab` 用 `Ctrl-i` 判断，语义不统一 |
-| `edit` | **完全不用 libtui 的渲染**，直接写 ANSI，固定 80×24 | 终端变大不跟随；无动态尺寸；行号/底栏/弹窗各一套 |
+| `editor` | **完全不用 libtui 的渲染**，直接写 ANSI，固定 80×24 | 终端变大不跟随；无动态尺寸；行号/底栏/弹窗各一套 |
 | `libtui` | 只有 `Tui`、`Key`、`Table`、`i18n` | 没有布局、样式、输入框、对话框、状态栏、滚动模型 |
 
 具体缺陷：
@@ -32,7 +32,7 @@
    `config` 底栏可点，`sysmgr`/`devmgr` 底栏不可点；只有部分程序支持滚轮。
 3. **没有滚动模型**：`sysmgr`/`devmgr` 表格行数超过 `rows - 3` 时直接丢掉，
    没有 `offset`、没有 `PgUp/PgDn`、没有滚动条提示。
-4. **没有动态尺寸**：`edit` 固定 80×24；`config`/`sysmgr`/`devmgr` 只在
+4. **没有动态尺寸**：`editor` 固定 80×24；`config`/`sysmgr`/`devmgr` 只在
    进入时读一次 `winsize`，窗口变化后不重建布局。
 5. **没有样式层**：每个程序自己写 `\x1b[7m`、`\x1b[3m`、`\x1b[48;2;...m`，
    `--ascii` / `NO_COLOR` 的处理各写一遍。
@@ -48,7 +48,7 @@
   标题栏、页签、表格、状态栏、输入框、确认框、提示消息、帮助层。
 - 交互统一（见第 7 节）：键位、鼠标、滚轮、悬停、模态框、两段式操作。
 - 列表/日志支持滚动（`offset` + `PgUp/PgDn` + 滚轮），窗口变化自动重排。
-- `edit` 使用动态终端尺寸和同一套底栏/弹窗/帮助，不再固定 80×24。
+- `editor` 使用动态终端尺寸和同一套底栏/弹窗/帮助，不再固定 80×24。
 - i18n 合并为 `textkit::i18n` 一份。
 - 文档、测试与代码同批更新。
 
@@ -64,7 +64,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│ 程序层：config / sysmgr / devmgr / edit                      │
+│ 程序层：config / sysmgr / devmgr / editor                    │
 │   只负责：加载数据 → 组装 Screen / Frame → 处理 UiEvent      │
 ├──────────────────────────────────────────────────────────────┤
 │ app：Screen、ViewState、UiEvent、App（绘制/事件/模态框）      │
@@ -346,6 +346,9 @@ pub struct TabHit { pub start: usize, pub end: usize, pub index: usize }
 - 底栏左边默认 `"  " + labels.join("   ")`，与现有 `config` 菜单字符串
   保持同样的列位置；右侧状态右对齐。
 - `StatusBar` 整行填 `theme.status` 背景，保证点击区域和视觉一致。
+- 窄终端：左侧提示优先保持原间距，放不下时先压成单空格；仍放不下则从尾部
+  保留尽量多的键位（退出类提示优先），前面加 `…`；右侧状态始终右对齐。
+- `Tabs` 在总宽不足时退化为纯编号页签（` 1 ` ` 2 ` …），命中区同步缩小。
 
 ### 4.8 `textkit::app`
 
@@ -480,7 +483,7 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 | `App::alert` | 错误/权限提示 | 各程序的 `message` 状态文本 |
 | `App::help` | 帮助层 | `build_help` / `dt_help` / config 帮助页 |
 | `App::notify` | 成功/失败提示（定时） | `message: Option<String>` |
-| `Frame` + `custom_draw` | 编辑器正文/自定义页面 | `edit` 的全部 ANSI 输出 |
+| `Frame` + `custom_draw` | 编辑器正文/自定义页面 | `editor` 的全部 ANSI 输出 |
 
 ## 7. 交互基线（四个程序统一）
 
@@ -509,10 +512,10 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 | `config` | `Ctrl-Z` | 撤销全部暂存 |
 | `sysmgr`/`devmgr` | `Space/Enter` 两段式 | 进入操作项后 `←/→` 切值、`Enter` 执行 |
 | `devmgr` | `F5` | 重新枚举设备 |
-| `edit` | `Ctrl-S` | 保存 |
-| `edit` | `Ctrl-C` | 退出（有未保存修改时确认） |
-| `edit` | `Ctrl-K` | 删除当前行 |
-| `edit` | `Ctrl-G` | 帮助 |
+| `editor` | `Ctrl-S` | 保存 |
+| `editor` | `Ctrl-C` | 退出（有未保存修改时确认） |
+| `editor` | `Ctrl-K` | 删除当前行 |
+| `editor` | `Ctrl-G` | 帮助 |
 
 ### 7.2 鼠标
 
@@ -527,6 +530,10 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 - **Tab**：可点切换。
 
 ### 7.3 焦点与两段式操作（sysmgr/devmgr）
+
+> **0009 修订（2026-11-28）**：**取消两段式焦点**。详情页改为字段表，`Enter`
+> 直接执行当前字段的主动作；`←/→` 只做层级（返回 / 进入），不再切值；`Space`
+> 不再是 `Enter` 的别名。本节其余内容保留作历史设计记录。
 
 1. `↑/↓` 选行；
 2. `Space/Enter` 进入当前行（`focus=true`）；
@@ -589,7 +596,12 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 - `build_list` / `build_detail` / `build_logs` / `build_help` 返回
   `textkit::Screen`；删除 `tui_top` / `tui_rule`。
 - 表格用 `Table` + `ViewState`，修复“超过一屏丢行”。
-- 日志页用 `ViewState.offset` 滚动，支持 `PgUp/PgDn`、滚轮、`Home/End`。
+- 日志页用 `ViewState.offset` 滚动，支持 `PgUp/PgDn`、滚轮、`Home/End`；
+  进入默认跟随末尾，`End` 重新跟随，`Ctrl-K` 确认后清空
+  `/State/services/log/<name>`。
+- 详情页新增“启动顺序”（`order`）操作项：`←/→` 增减、`Enter` 输入整数；
+  与 `enabled` 一样先暂存（行尾 `*`），保存时一并写 `service.conf`。
+- 操作项顺序固定：运行、重启、enabled、order、日志、保存、撤销。
 - 操作项两段式不变；鼠标单击聚焦、再次点击执行。
 - 布尔/开关/choice 项内 `←/→` 切值；行导航时 `←` 返回、`→` 进入。
 - 底栏可点：`Enter 详情`、`/ 查找`、`? 帮助`、`Ctrl-C 退出`。
@@ -600,21 +612,32 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 - `DevPage` 保留；`Tab`/`Shift-Tab` 统一切换 `Devices / Kmods / Namespace`。
 - 设备表/kmod 表/命名空间表改用 `Table` + `ViewState`，支持滚动。
 - 设备详情/操作项改用 `Table`；鼠标单击聚焦、再次点击执行。
+- 无 `bindclass` 且非内核设备的行：操作提示“操作不可用”，不发任何内核请求。
+- 内核设备操作（解绑/重置/卸载）仅 root；解绑/重置/卸载先 `confirm`。
 - 布尔/开关/choice 项内 `←/→` 切值；行导航时 `←` 返回、`→` 进入。
 - `F5` 刷新；`/` 过滤；`?` 帮助；`Ctrl-C` 退出；`q` 忽略。
 - 保留 `boot/test/cases/devmgr_tui.js` 对底栏 `Ctrl-C` 的断言。
 
-### 8.4 `edit`
+### 8.4 `editor`（原 `edit`，命令已重命名）
+
+> **0009 修订（2026-11-28）**：帮助键**取消**（`0x08` 被解析为 `Backspace`，
+> 程序收不到 `Ctrl-H`；`?` 是输入字符）；`Ctrl-G` 改为跳到行；新增 `Ctrl-F`
+> 查找、`Ctrl-Z`/`Ctrl-Y` 撤销重做、`Tab`/`Shift-Tab` 缩进、`Esc` 关闭查找或
+> 清消息。事件走 `App::event_custom`，底栏命中走 `StatusBar::hits`。
 
 - 删除全部 `tty_*` ANSI 函数，改用 `Frame` + `custom_draw`。
 - 动态尺寸：正文行数 = `rows - 3`（标题/分隔/底栏），宽度按 `winsize`。
 - 行号槽宽度按总行数动态计算。
-- 光标由 `Frame::cursor` 统一显示，输入/滚动后自动校正。
+- 光标由 `Frame::cursor` 统一显示，输入/滚动后自动校正；滚轮只移动视图。
 - 底栏用 `StatusBar`：`Ctrl-S 保存`、`Ctrl-C 退出`、`Ctrl-K 删除行`、
   `Ctrl-G 帮助`；不再保留 `Ctrl-Q`。
 - 无文件名保存时用 `App::prompt` 询问路径；退出前用 `App::confirm`。
-- 支持 UTF-8 文本（按字符移动/删除，宽字符按显示列渲染）；
-  非法 UTF-8 读取时用 lossy 解码并提示。
+- 支持 UTF-8 文本（按字符移动/删除，宽字符按显示列渲染）。
+- **非 UTF-8 / 读取失败**：拒绝覆盖保存，状态栏显示原因，不再当作“新文件”清空。
+- **语法高亮**：按扩展名选择 Rust/C/Shell/JSON/Config/TOML/Markdown/Python；
+  关键字、字符串、注释、数字、类型、函数、常量、键、标题使用独立主题色；
+  块注释 / Markdown 围栏 / Python 三引号状态跨行缓存；只处理可见行。
+- 命令名统一为 `editor`；`/System/bin/editor`，fpm bundle 为 `com.forma.editor`。
 
 ## 9. 迁移步骤（确认后一次性执行）
 
@@ -623,14 +646,15 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 3. 迁移 `config`：删本地 i18n、换 `App/Screen/Table`。
 4. 迁移 `sysmgr`：换 `App/Screen/Table`，加滚动/鼠标/帮助。
 5. 迁移 `devmgr`：同上，加 Tabs/F5。
-6. 重写 `edit`：`Frame/custom_draw` + 动态尺寸 + 模态框。
+6. 重写 `editor`：`Frame/custom_draw` + 动态尺寸 + 模态框。
 7. 删除 `userspace/libs/libtui` 与所有 `libtui` 引用。
 8. 更新 `boot/test`：
    - `config` 编辑改 `Enter`，保存改 `Ctrl-S`，撤销改 `Ctrl-Z`，退出改 `Ctrl-C`；
    - 调整 `config` 鼠标坐标（`Ctrl-C 退出`）；
    - `config` 单击行仍进入（保持现有断言）；
    - `devmgr_tui` 保持 `q`/`Esc` 不退出；
-   - 新增 `textkit` 单元/回归：宽度、事件解析、滚动、悬停、底栏命中。
+   - 新增 `textkit_tui` 回归：Tabs、详情编辑、确认框、暂存斜体/`*`、
+     保存/撤销、鼠标行/底栏命中、Ctrl-C 退出。
 9. 文档：更新 0006/0007/tty-design/AGENTS.md 路由，新增
    `docs/modules/textkit.md`。
 10. 验证：`node build.js build` + `node build.js test config`、
@@ -654,11 +678,13 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 
 | 用例 | 断言 |
 |---|---|
-| `config` | 进入/退出 alternate screen；详情页 `Enter` 编辑；`Ctrl-S` 保存；`Ctrl-Z` 撤销；暂存斜体 `ESC[3m`；鼠标点击主菜单进入；点击底栏 `Ctrl-C 退出` 退出 |
+| `config` | 进入/退出 alternate screen；详情页 `Enter` 编辑；`Ctrl-S` 保存；`Ctrl-Z` 撤销；暂存斜体 `ESC[3m`；持久化校验 |
 | `sysmgr` | 列表/详情/日志；方向键、Tab、鼠标；操作项切换；Esc 不退出主页面；q 不退出；Ctrl-C 退出 |
+| `sysmgr_order` | 详情页 `order` 暂存 + 未保存计数；日志 `Ctrl-K` 确认清空；暂存退出确认 |
 | `devmgr_tui` | 设备表渲染；底栏含 `Ctrl-C`；q/Esc 不退出；`F5` 刷新 |
-| `editor` | 动态尺寸、保存、退出确认、鼠标定位、滚轮 |
-| 新增 `textkit_ui` | 悬停高亮、双击进入、滚轮滚动、PgUp/PgDn、窗口尺寸变化 |
+| `editor` | 动态尺寸、保存、退出确认、鼠标定位、滚轮、非 UTF-8 拒写 |
+| `editor_highlight` | `.rs` 关键字使用独立 SGR 着色，Ctrl-C 退出 |
+| `textkit_tui` | Tabs、详情编辑、确认框、暂存斜体/`*`、Ctrl-S 保存、Ctrl-Z 撤销、鼠标行/底栏命中、Ctrl-C 退出 |
 
 ### 10.3 兼容性
 
@@ -686,7 +712,7 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 | 差分刷新漏行导致残影 | `Frame::flush` 每行比较；模态关闭 `invalidate`；尺寸变化整屏重画 |
 | 宽字符拼接错位 | 所有切片走 `Line::slice`/`text::slice_width`；表格单元先截断再补白 |
 | 鼠标 1003 事件过多 | fbconsole 只在单元格变化时上报；`App::event` 合并 Move，不重绘全帧 |
-| `edit` 字节模型改字符模型引入回归 | 先按字符移动/删除，保存仍写 UTF-8；保留 Ctrl-K/保存/退出语义 |
+| `editor` 字节模型改字符模型引入回归 | 先按字符移动/删除，保存仍写 UTF-8；保留 Ctrl-K/保存/退出语义 |
 | 旧测试依赖底栏列位置 | 只改与退出键相关的坐标；其余键位文本保持不变 |
 | `libtui` 删除后遗漏引用 | 全仓 `rg libtui` 清零；Cargo/workspace 同步 |
 
@@ -696,7 +722,7 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 
 1. **textkit 完全替换 libtui**：删除 `userspace/libs/libtui`，不保留
    re-export 兼容层。
-2. **四个程序一次性迁移**：`config` / `sysmgr` / `devmgr` / `edit` 同批改。
+2. **四个程序一次性迁移**：`config` / `sysmgr` / `devmgr` / `editor` 同批改。
 3. **退出键统一**：`q` 不再退出，`Ctrl-C` 退出；`Esc` 只返回层级。
 4. **鼠标语义**：单击选中、再次点击/双击进入、悬停高亮、滚轮滚动、
    底栏可点。
@@ -708,8 +734,8 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 
 ### 13.2 已确认的实现约定（2026-11-26）
 
-1. **`edit` 改为 UTF-8 字符模型**：按字符移动/删除，宽字符按显示列渲染。
-2. **`edit` 只保留 `Ctrl-C` 退出**：不再保留 `Ctrl-Q`。
+1. **`editor` 改为 UTF-8 字符模型**：按字符移动/删除，宽字符按显示列渲染。
+2. **`editor` 只保留 `Ctrl-C` 退出**：不再保留 `Ctrl-Q`。
 3. **`config` 主菜单加入 `Tabs`**：分类页签显示在标题分隔线下，正文随之下移一行；
    鼠标回归坐标同步调整。
 4. **不保留 `Ctrl-L` 强制重绘**：依赖差分刷新和尺寸变化自愈。
@@ -721,5 +747,10 @@ pub fn tr_output(text: &str) -> String; // JSON（{ / [ 开头）不翻译
 
 | 版本 | 日期 | 内容 |
 |---|---|---|
-| v2 | 2026-11-26 | 实现落地：textkit 全量替换 libtui；config 加 Tabs、移除 e/s/u、Ctrl-S/Ctrl-Z；edit 改 UTF-8 字符模型并只保留 Ctrl-C；devmgr F5/Tabs；`Key::F(u8)`、SIGINT 兜底 |
+| v6 | 2026-11-27 | sysmgr 详情页新增 `order` 暂存项、日志 `Ctrl-K` 清空；devmgr 无 bindclass 行改为明确不可用；底栏/Tabs 增加窄终端压缩 |
+| v7 | 2026-11-28 | 交互层按 0009 修订：取消两段式与 `←/→` 切值、`Space` 别名；`Enter` 直接执行；`Screen` 增加 `message/identity/pending`；新增 `form`/`pick`/`confirm_buttons`/`prompt_with`/`event_custom`；editor 帮助键取消、新增查找与撤销 |
+| v5 | 2026-11-27 | `edit` 重命名为 `editor`（命令/fpm bundle/镜像路径/测试同步）；新增 Rust/C/Shell/JSON/Config/TOML/Markdown/Python 语法高亮与 `editor_highlight` 回归 |
+| v4 | 2026-11-27 | 修复嵌套模态底图/主菜单表头；editor 非 UTF-8 拒绝覆盖、滚轮只移动视图；devmgr 内核操作开放并给解绑/重置/卸载加确认；sysmgr 日志默认跟随、stop/restart/关键停用加确认 |
+| v3 | 2026-11-27 | 修复嵌套模态框底图（prompt→confirm 被画进 1×1）；config 主菜单移除多余表头；新增 `textkit_tui` 回归，config/sysmgr/devmgr/editor/textkit_tui 全绿 |
+| v2 | 2026-11-26 | 实现落地：textkit 全量替换 libtui；config 加 Tabs、移除 e/s/u、Ctrl-S/Ctrl-Z；editor 改 UTF-8 字符模型并只保留 Ctrl-C；devmgr F5/Tabs；`Key::F(u8)`、SIGINT 兜底 |
 | v1 | 2026-11-26 | 初稿：现状问题、分层、API 草案、交互基线、迁移映射、测试与待确认项 |

@@ -116,6 +116,10 @@ pub const SYS_RESIZE: u32 = 699;
 /// （每类 size/hits/misses 各一个 u64）。用于评估 per-CPU 杂志命中率
 /// （0005 §11.3.2）。新号段，不动既有编号。
 pub const SYS_SLABSTAT: u32 = 700;
+/// `sigsuspend_hit()`：查询并清除“自上次查询以来是否有真实 handler 被投递”。
+/// 用户态 `sigsuspend` 用它配合短 `nanosleep` 实现 POSIX 语义（不靠内核
+/// 阻塞，避开阻塞 syscall 的“从头重放”与 trap 出口投递之间的竞态）。
+pub const SYS_SIGSUSPEND_HIT: u32 = 701;
 
 // ---- 文件与目录 ----
 pub const SYS_READ: u32 = 3;
@@ -181,6 +185,13 @@ pub const SYS_AIO_SUBMIT: u32 = 952;
 pub const SYS_AIO_CANCEL: u32 = 953;
 /// poll(max) → 本次驱动的完成数；完成记录发到 submit 指定的端口。
 pub const SYS_AIO_POLL: u32 = 954;
+/// spawn(path, argv, envp, uid, gid) → child pid。
+///
+/// 与服务管理同一层的**进程原语**：在新地址空间里直接装载 ELF 并返回
+/// pid，避免 fork 的 COW 页表克隆（sysmgr 拉服务的主要启动开销）。
+/// argv/envp 语义同 execve；uid/gid 由内核在进入用户态前一次性安装
+/// （调用者必须是 root）。fd 0/1/2 从父进程继承。
+pub const SYS_SPAWN: u32 = 955;
 pub const SYS_CREAT: u32 = 720;
 pub const SYS_STAT: u32 = 721;
 pub const SYS_LCHOWN: u32 = 722;
@@ -276,6 +287,73 @@ pub const SYS_FB_RELEASE: u32 = 749;
 /// (2026-10-10 用户要求:CJK 流式输出,不能清掉以往记录)。len 不足 -22;
 /// 无 framebuffer -1。
 pub const SYS_FB_SNAPSHOT: u32 = 750;
+/// fb_map(reserved=0) → 把扫描输出的 DMA 后备缓冲**以可读写页映射进当前进程**，
+/// 返回用户 VA（0 或负 errno = 失败）。仅显示属主（接管方）可调用：像素写进去
+/// 就是写进 GPU 正在扫描的那块内存，合成器于是可以"直写 framebuffer"，省掉
+/// 一次 copy_from_user + 一次 fb memcpy。
+pub const SYS_FB_MAP: u32 = 756;
+/// fb_flush(x|y<<32, w|h<<32) → 把这块矩形推给 GPU（TRANSFER_TO_HOST_2D +
+/// RESOURCE_FLUSH，一次同步命令）。与 fb_blit 的分工：fb_blit 是"搬像素"，
+/// fb_flush 是"像素已经在 framebuffer 里，只上屏"。同一批可多次 flush，
+/// 内核按并集记账；非属主返回 -16。
+pub const SYS_FB_FLUSH: u32 = 757;
+/// fb_vblank(period_ns|out, len) → 合成器的**显示时钟**。24B 出参：
+/// `seq:u64`（自帧缓冲启用以来的显示周期数）、`period_ns:u64`（当前周期）、
+/// `next_ns:u64`（下一个周期边界的单调时间，ns）。
+///
+/// 真硬件上这个边界来自 CRTC vblank 中断；现在（virtio-gpu/QEMU）没有
+/// vsync 事件，内核用"锚点 + 整数周期"合成一条**相位稳定**的时钟：
+/// 合成器按 `next_ns` 对齐，而不是每次 `now + 16ms`（后者会把每帧的
+/// 合成耗时叠进间隔，节奏越跑越飘）。arg0 = 0 表示沿用内核当前周期；
+/// 非 0（≥1000ns）则改周期（120Hz 屏之类）。无 framebuffer 返回 -1，
+/// out 不足 24B 返回 -22。
+pub const SYS_FB_VBLANK: u32 = 758;
+/// fb_cursor_img(buf, len|hot_x<<32, hot_y) → 把一张位图送进**硬件光标平面**。
+/// 位图固定 64×64、每像素 `0xAARRGGBB`（B8G8R8A8_UNORM，alpha 有效），
+/// `len` 必须正好 16384；`hot_x/hot_y` 是热点在位图里的坐标（箭头 (0,0)、
+/// I 形 (13,13)）。返回 0 = 已经换到平面上（此后指针由显示控制器的平面
+/// 画，合成器不再把它画进 scanout），-1 = 没有硬件光标平面（调用方退回
+/// 软件 sprite），-22 = len 不对，-14 = 用户缓冲读不出来。
+pub const SYS_FB_CURSOR: u32 = 759;
+/// fb_cursor_move(x|y<<32, visible) → 只搬平面位置（每次鼠标移动一条，
+/// 不碰 scanout、不碰合成）。visible=0 收起指针。返回 0 / -1（无平面）。
+pub const SYS_FB_CURSOR_MOVE: u32 = 760;
+/// scanout_bind(fd, stride) → 把一块**客户端 shm**（fd = `SYS_SHM_CREATE` 的
+/// cap）直接 attach 成 scanout 0 的资源：宿主从这块客机物理内存取像素，
+/// 合成器**不再往 framebuffer 里 memcpy**（真零拷贝，§6.23）。
+///
+/// 前置条件：调用者必须是显示属主（同 `SYS_FB_TAKEOVER`）；shm 必须是一段
+/// **连续物理帧**（`SYS_SHM_CREATE` 默认就是），散页区域返回 -95(EOPNOTSUPP)
+/// 让调用方退回 memcpy 直扫；`stride` 必须是 4 的倍数，行数由区域大小 ÷
+/// (stride×4) 推出。成功后 scanout 0 指着这块缓冲，`SYS_FB_FLUSH` 不再有意义，
+/// 改用 `SYS_SCANOUT_FLUSH`。返回 0；-16 已有绑定；-22 参数不对；-5 设备拒绝。
+pub const SYS_SCANOUT_BIND: u32 = 764;
+/// scanout_flush(x|y<<32, w|h<<32) → 只把这块矩形从客户端缓冲推到宿主纹理
+/// （TRANSFER_TO_HOST_2D + RESOURCE_FLUSH）。与 `SYS_FB_FLUSH` 的区别是
+/// **源**：这条读的是 `SYS_SCANOUT_BIND` 绑定的那块 shm，不读 framebuffer。
+pub const SYS_SCANOUT_FLUSH: u32 = 765;
+/// scanout_unbind() → 把 scanout 0 还给 framebuffer 资源并销毁临时资源。
+/// 解绑后 framebuffer 里是**旧像素**（直扫期间没人写它），调用方必须整屏重画。
+pub const SYS_SCANOUT_UNBIND: u32 = 766;
+/// gbuf(op, a, b, c, d) → **GPU 可见缓冲**（§6.28）。合成器把客户端的一块
+/// 连续 shm 挂成一张独立纹理资源，之后可以用 `op=1` 只推变化矩形上屏，
+/// 不必每帧从客机内存 memcpy 进 framebuffer。
+///
+/// 与 `SYS_SCANOUT_BIND` 的分工：那条是"整块屏幕的源，全局唯一"；这条是
+/// "某个窗口的一块缓冲，可以有很多块同时存在"。
+///
+/// - `op=0 ATTACH`：`a` = shm cap、`b` = `w | h<<32`、`c` = `stride`、
+///   `d` = format（1=XRGB8888，2=ARGB8888）。成功返回**资源 id（>0）**。
+///   `-95` = 宿主建不出纹理（调用方退回纯内存缓冲，功能不受影响）；
+///   `-22` 参数、`-9` cap 不是 shm、`-16` 不是显示属主、`-12` 资源 id 用尽。
+/// - `op=1 FLUSH`：`a` = rid、`b` = `x | y<<32`、`c` = `w | h<<32`。返回 0。
+/// - `op=2 DETACH`：`a` = rid。返回 0。
+///
+/// 权限同 `SYS_SCANOUT_BIND`：只有显示属主能建/推/销毁。
+pub const SYS_GBUF: u32 = 767;
+// 751/752 分别已被 SYS_FB_SNAPSHOT / SYS_SCHEDSTAT 占用（`build.js verify`
+// 的编号唯一性门禁抓到过一次碰撞，见 2026-12-09）；756/757 紧接
+// SYS_LAST_SCHED(755) 之后的空槽，744/745 是 GL YPH 废止槽位，按约定不复用。
 // 744 SYS_GLYPH_PUT   — removed(字形仓库移除,勿复用编号)
 // 745 SYS_GLYPH_CLEAR — removed
 
@@ -293,6 +371,36 @@ pub const SYS_PORT_RECV_TIMEOUT: u32 = 775;
 pub const SYS_PORT_CREATE_EX: u32 = 776;
 /// 按带发送（Phase F）：band>0 需 root 且端口为抢占式；band=0 等价 send。
 pub const SYS_PORT_SEND_EX: u32 = 777;
+/// 最近一次出队消息的发送者 pid（`arg0`=recv cap fd，`arg1`=u32 输出）。
+/// 用于共享服务端口上按消息区分客户端（wire 的 compd 多客户端回复）。
+/// 返回 0 = 已写入；-ESRCH = 还没收到过消息；-EBADF = 不是 recv 端口。
+pub const SYS_PORT_PEER: u32 = 778;
+
+// ---- wire 消息头里的"内核盖章位" ----
+//
+// 端口开 `PORT_OPT_WIRE_SENDER`（见 774 的选项号表）后，内核在 `port_send`
+// 收下消息的同一刻把发送者 pid 写进消息头 `sender` 字段：客户端伪造不了，
+// 接收方（compd）也不必为每条消息再发一次 `SYS_PORT_PEER`——共享服务端口
+// 上每条消息都多付一次 syscall，150 条/秒就是 150 次额外陷出。
+//
+// 布局（与 `libwire::proto::WireHdr` 逐字节一致，改一处必须三处同改）：
+//   [0]op u16 [2]flags u16 [4]object u32 [8]seq u32 [12]len u32
+//   [16]capcnt u8 [17]rsv[3] [20]epoch u32 [24]sender u32 → 28B
+pub const WIRE_HDR_LEN: u32 = 28;
+pub const WIRE_HDR_SENDER_OFF: u32 = 24;
+
+// ---- 输入面：**只有一条**，内核解码后的字节 ----
+//
+// 760 曾用于"原始 Set-1 scancode 队列"（用户态自己建行编辑用）。那是第二套
+// 键盘逻辑，已整体删除；**760 保留不复用**，避免与旧二进制撞号。
+/// 761: 弹一个**已解码**键盘字节（与 tty 读的 UTF-8 环同一份解码结果）。
+/// GUI 会话用它取键，不再在用户态重复解码 scancode。空队列 -EAGAIN。
+pub const SYS_INPUT_BYTE_POP: u32 = 761;
+
+// ---- 会话锁（W-c：sessiond 持锁，compd 读；锁屏的唯一真相） ----
+/// `session_lock(op)`：op 0 = 查询（返回 0/1），1 = 锁定，2 = 解锁
+/// （1/2 仅 root，sessiond 由 sysmgr 以 root 起）。成功返回 0，失败负 errno。
+pub const SYS_SESSION_LOCK: u32 = 763;
 
 // ---- 命名空间 ----
 pub const SYS_NS_CREATE: u32 = 784;

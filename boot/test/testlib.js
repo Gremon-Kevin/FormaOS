@@ -34,6 +34,27 @@ const ESP = process.env.FORMA_TEST_ESP || path.join(UEFI_DIR, 'esp');
 const OVMF = path.join(ROOT, 'third_party', 'ovmf', 'OVMF.fd');
 const ESP_QEMU = ESP.replace(/\\/g, '/');
 
+// 引导目标(GUI/TTY/VGA):loader 读 ESP 上 EFI/FormaOS/config.toml 的
+// [boot] default。测试默认 tty(文本用例看的是 framebuffer console 渲染),
+// GUI 用例显式 opts.target='gui'。每个目标一份 ESP 副本,避免互相写脏。
+const ESP_BY_TARGET = new Map();
+function espForTarget(target) {
+  if (!target) return ESP;
+  if (ESP_BY_TARGET.has(target)) return ESP_BY_TARGET.get(target);
+  const dst = path.join(__dirname, `.esp-${target}-${process.pid}`);
+  fs.rmSync(dst, { recursive: true, force: true });
+  fs.cpSync(ESP, dst, { recursive: true });
+  const cfgDir = path.join(dst, 'EFI', 'FormaOS');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cfgDir, 'config.toml'),
+    `[display]\nresolution = "1920x1080"\n\n[lang]\ncode = "zh"\n\n` +
+      `[boot]\ndefault = "${target}"\nmenu_timeout_ms = 0\n\n[input]\nmouse_divisor = 4\n`,
+  );
+  ESP_BY_TARGET.set(target, dst);
+  return dst;
+}
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const SESSION_VMS = new Map();
 
@@ -382,6 +403,9 @@ function comboToBytes(combo) {
   if (ctrl) {
     return String.fromCharCode(ctrl[1].toUpperCase().charCodeAt(0) & 0x1f);
   }
+  // Ctrl+方向键（CSI 1;5C/D）：内核键盘解码器对 ctrl+arrow 的输出。
+  if (combo === 'ctrl+right') return '\x1b[1;5C';
+  if (combo === 'ctrl+left') return '\x1b[1;5D';
   if (combo.length === 1) return combo;
   if (SERIAL_FROM_QCODE[combo] !== undefined) return SERIAL_FROM_QCODE[combo];
   const shift = combo.match(/^shift\+([a-z])$/);
@@ -443,6 +467,12 @@ class Vm {
     this.dataDisks = opts.dataDisks === true;
     this.authenticate = opts.authenticate !== false;
     this.reuse = opts.reuse !== false;
+    /// 引导目标:见 espForTarget()。默认 tty。
+    this.target = opts.target || process.env.FORMA_TEST_TARGET || 'tty';
+    /// 3D 面 opt-in：`gpu:'venus'`（或 FORMA_QEMU_GPU=venus）把 `-vga std`
+    /// 换成 `virtio-gpu-gl-pci + egl-headless,gl=on`。默认不挂，既有用例零影响。
+    this.gpu = opts.gpu || process.env.FORMA_QEMU_GPU || '';
+    this.esp = espForTarget(this.target);
     this.port    = PORT_SEQ++;
     this.serialF = path.join(__dirname, `_serial_${this.port}.log`).replace(/\\/g, '/');
     this.pmemN   = 0;
@@ -462,7 +492,7 @@ class Vm {
     // 不经过这里；需要按 HID 跑 line() 时设 FORMA_TEST_INPUT=hid。
     this.inputMode = process.env.FORMA_TEST_INPUT === 'hid' ? 'hid' : 'serial';
     this._lastVga = null;
-    const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate });
+    const sessionKey = JSON.stringify({ disk: this.disk, smp: this.smp, mem: this.mem, extra: this.extra, auth: this.authenticate, gpu: this.gpu });
     if (this.reuse && SESSION_VMS.has(sessionKey)) return SESSION_VMS.get(sessionKey);
     this.sessionKey = sessionKey;
     if (this.reuse) SESSION_VMS.set(sessionKey, this);
@@ -489,8 +519,12 @@ class Vm {
       '-machine', 'q35',
       // IOMMU：用户态 NIC 驱动的 DMA 域前置条件（N1a）。未启用翻译时
       // 设备保持直通，不影响现有启动；内核负责后续 DMAR/域初始化。
-      '-device', 'intel-iommu,intremap=off,eim=off',
-      '-global', 'intel-iommu.caching-mode=on',
+      // FORMA_QEMU_NO_IOMMU=1 可在不改源码的前提下 A/B 掉这项，专门用来
+      // 判断"开机变慢/设备异常"是不是 VT-d 引起的。
+      ...(process.env.FORMA_QEMU_NO_IOMMU === '1'
+        ? []
+        : ['-device', 'intel-iommu,intremap=off,eim=off',
+           '-global', 'intel-iommu.caching-mode=on']),
       // 加速器:FORMA_QEMU_ACCEL=whpx 优先硬件虚拟化(需启用 Windows
       // 虚拟机监控程序平台特性并重启);未启用或未设置时回退 TCG。
       // 多个 -accel 按序尝试,前面失败自动落到下一个。
@@ -502,8 +536,11 @@ class Vm {
       // 时间）。只在 FORMA_RR=record|replay 时生效，正常测试不受影响。
       ...(process.env.FORMA_RR
         ? ['-accel', `tcg,thread=single,tb-size=${process.env.FORMA_QEMU_TB || '1024'}`]
-        : process.env.FORMA_QEMU_ACCEL === 'whpx'
-          ? ['-accel', 'whpx', '-accel', 'tcg,tb-size=1024']
+        // 默认走 WHPX（宿主已启用虚拟机监控程序平台）：实机实测 workbench 用例
+        // 40s(TGC) → 11~13s(WHPX)，GUI 帧时也降一个量级。`FORMA_QEMU_ACCEL=tcg`
+        // 可强制回到软件模拟（内核/AVX 类用例需要时用）。
+        : process.env.FORMA_QEMU_ACCEL !== 'tcg'
+          ? ['-accel', 'whpx']
           // 宿主侧稳定性：QEMU 11.0.x 的 MTTCG 偶发
           // `bql_lock_impl: assertion failed (!bql_locked())` 直接 abort
           // （表现：串口戛然而止、QEMU exit code=3、guest 毫无记录）。
@@ -530,7 +567,9 @@ class Vm {
       // 探测,对不支持的特性自动回退,对其它回归无影响。
       // FORMA_QEMU_CPU 可覆盖：Windows TCG 上 -cpu max 的 AVX-512 实现
       // 偶发让 QEMU 自身 0xC0000005 崩溃；shell/tty 用例用 qemu64 即可。
-      '-cpu', process.env.FORMA_QEMU_CPU || 'max',
+      // WHPX 上 `-cpu max` / `-cpu host` 都会让 OVMF 在 PlatformPei 里异常
+      // （"Find image based on IP ... PlatformPei.dll"），qemu64 正常。
+      '-cpu', process.env.FORMA_QEMU_CPU || (process.env.FORMA_QEMU_ACCEL === 'tcg' ? 'max' : 'qemu64'),
       '-drive', `if=pflash,format=raw,readonly=on,file=${OVMF}`,
       '-device', 'ich9-ahci,id=ahci',
       // FORMA_QEMU_CACHE：块层缓存模式。QEMU 11.0.x 的 `bql_lock_impl` 断言
@@ -554,7 +593,7 @@ class Vm {
           ? ['-drive', `id=data2,file=${path.join(__dirname, 'fixtures', 'data2.img').replace(/\\/g, '/')},format=raw,if=none`,
              '-device', 'ide-hd,drive=data2,bus=ahci.2']
           : []),
-      '-drive', `id=esp,file=fat:rw:${ESP_QEMU},format=raw,if=none`,
+      '-drive', `id=esp,file=fat:rw:${this.esp.replace(/\\/g, '/')},format=raw,if=none`,
       // FORMA_NO_XHCI=1：整块 xHCI 控制器都不挂（连 USB 存储一起），用于
       // 对照"故障是否来自 xHCI 这条链"。注意：测试镜像的 ESP 平时就挂在
       // usb-storage 上，直接拔控制器会连引导盘一起消失（固件阶段就找不到
@@ -574,14 +613,52 @@ class Vm {
         // FORMA_NO_HID=1：不挂任何 HID 设备（键盘+数位板），但保留 xHCI 与 usb-storage。
         // 用来区分"键盘"与"xHCI/HID 轮询路径"——之前只拔键盘时数位板还在跑。
         ...(process.env.FORMA_NO_KBD === '1' || process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-kbd,bus=xhci.0']),
-        ...(process.env.FORMA_NO_HID === '1' ? [] : ['-device', 'usb-tablet,bus=xhci.0']),
+        ...(process.env.FORMA_NO_HID === '1'
+          ? []
+          : process.env.FORMA_REL_MOUSE === '1'
+            ? ['-device', 'usb-mouse,bus=xhci.0'] // boot 鼠标：相对位移 + 滚轮
+            : ['-device', 'usb-tablet,bus=xhci.0']),
       ]),
-      // `-vga none`：无 GOP 帧缓冲，内核退回串口/VGA 文本输出。
-      // 用来验证"宿主 abort 是否由线性帧缓冲 MMIO 触发"。
-      '-vga', process.env.FORMA_QEMU_VGA || 'std',
+      // GPU 模式（gpu:'venus' / 'virgl'）只是**追加**一块 virtio-gpu-gl；启动显示仍用
+      // 标准 VGA（bootloader/早期日志依赖它），否则 guest 在串口初始化前就卡住。
+      // venus 额外要求宿主 virglrenderer 带 render server；virgl 只用到普通 virgl 通道。
+      ...(this.gpu === 'venus'
+        ? ['-device', 'virtio-gpu-gl-pci,venus=on,blob=on,hostmem=1G']
+        : this.gpu === 'virgl'
+          ? ['-device', 'virtio-gpu-gl-pci']
+          : []),
+      // 显示设备。GUI 默认就是 **纯 `virtio-gpu-pci`**（RAM 扫描资源，没有任何
+      // VGA 兼容层）。`-vga std`（Bochs VBE，帧缓冲是一块 PCI BAR 的纯 MMIO，
+      // WHPX 下每 64B 一次 VM exit：一帧 264KB → 4.4ms、整窗 → 40ms）只在
+      // `FORMA_QEMU_VGA=std` 显式指定时才出现，属于已否掉的旧路径
+      // （2026-12-09 实测对比见 docs 0011 第 10 节）。
+      //
+      //   * `xres/yres` 必须给：`-display none` 下 GET_DISPLAY_INFO 只报默认
+      //     1280x800，驱动会照它建扫描资源，dock/窗口坐标就全歪了。
+      //   * **必须 `-vga none`**：q35/pc 在没有 `-vga` 参数时会自动补一块默认
+      //     std VGA。同时存在 VGA 时 OVMF 的 GOP 绑在 VGA 上，客机接管后把像素
+      //     刷进 virtio 资源，屏上却显示那块再没人画的 VGA 控制台，画面冻在
+      //     bootloader 那一帧。
+      //   * 纯 virtio-gpu 下 OVMF 只给 BltOnly GOP（没有线性帧缓冲），bootloader
+      //     因此**只往串口打日志**（`Display::headless`），不再付每字一次 Blt
+      //     的开机成本；屏幕要等 virtio_gpu.kmod 接管 2D 扫描资源后才亮。
+      //   * `FORMA_QEMU_VGA=virtio-vga` 是带 VGA 兼容层的同一块卡（OVMF 出线性
+      //     GOP，开机有字），留作 A/B；`_MODE=append` 只用于取证。
+      ...(process.env.FORMA_QEMU_VGA === 'virtio-vga'
+        ? ['-device', 'virtio-vga,xres=1920,yres=1080']
+        : process.env.FORMA_QEMU_VGA === 'virtio-gpu' ||
+            (!process.env.FORMA_QEMU_VGA && !this.gpu)
+          ? ['-device', 'virtio-gpu-pci,xres=1920,yres=1080']
+          : []),
+      ...((process.env.FORMA_QEMU_VGA === 'virtio-gpu' || process.env.FORMA_QEMU_VGA === 'virtio-vga' ||
+          (!process.env.FORMA_QEMU_VGA && !this.gpu))
+        ? (process.env.FORMA_QEMU_VGA_MODE === 'append' ? ['-vga', 'std'] : ['-vga', 'none'])
+        : ['-vga', process.env.FORMA_QEMU_VGA || 'std']),
       '-m', this.mem,
       '-smp', String(this.smp),
-      '-display', process.env.FORMA_QEMU_DISPLAY || 'none',
+      '-display', (this.gpu === 'venus' || this.gpu === 'virgl')
+        ? (process.env.FORMA_QEMU_GL_DISPLAY || 'egl-headless,gl=on')
+        : (process.env.FORMA_QEMU_DISPLAY || 'none'),
       // GDB 写断点取证：`FORMA_QEMU_GDB=1` 时开 gdbstub 并**暂停在复位**，
       // 由 boot/test/gdbwatch.js 设 TCG 写断点（Z2）后再放行。
       ...(process.env.FORMA_QEMU_GDB
@@ -731,6 +808,17 @@ class Vm {
     // regression cases focused on their command under test by authenticating
     // the built-in root account. Boot diagnostics can opt out to inspect the
     // pre-authentication screen.
+    // GUI 目标（M4 起）没有 tty/login：等桌面宿主的就绪标记，而不是登录提示。
+    if (this.authenticate && this.target === 'gui') {
+      const end = Date.now() + testTimeout(150000);
+      while (Date.now() < end) {
+        checkVm(this);
+        const s = this.serial();
+        if (s.includes('WORKBENCH READY')) return;
+        await sleep(150);
+      }
+      throw new Error(`GUI 目标启动超时（没有 WORKBENCH READY / compd ready）\n${this.serial().slice(-800)}`);
+    }
     if (this.authenticate) {
       await waitScreenOrSerial(this, 'FormaOS login:', 150000);
       // 登录判定用串口增量(本次尝试之后的新输出):TTF 接管后控制台只写
@@ -913,6 +1001,17 @@ class Vm {
     });
   }
 
+  /// 滚轮。QMP 的 button 取 'wheel-up' / 'wheel-down'，每次一个"格"。
+  /// 指针位置由先把 mouseMove 到目标再调用本函数决定（滚轮事件送给指针下的控件）。
+  async mouseWheel(dir = 'down', times = 1) {
+    const button = dir === 'down' ? 'wheel-down' : 'wheel-up';
+    for (let i = 0; i < times; i++) {
+      await this.qmp('input-send-event', { events: [{ type: 'btn', data: { down: true, button } }] });
+      await this.qmp('input-send-event', { events: [{ type: 'btn', data: { down: false, button } }] });
+      await sleep(60);
+    }
+  }
+
   async key(combo) {    // 串口是一等输入源（tty 从 stdin 读串口字节，走同一条行规程）。
     // 默认 inputMode='serial' 时优先走它：HID send-key 有已知的丢键/枚举
     // 抖动（§12.30/§12.35），交互类用例（editor/termfeat）会因此假失败。
@@ -940,6 +1039,57 @@ class Vm {
   }
   async type(str) {
     for (const ch of str) { const c = keysFor(ch); if (c) await this.key(c[0]); }
+  }
+
+  /// 按住一个键 `holdMs` 毫秒再松开（QMP `send-key` 的 hold-time）。
+  /// `key()` 是按下即抬起，无法触发内核 autorepeat；需要"长按"语义的
+  /// 用例（winshell 的键盘重复断言）走这里。始终走 HID/QMP，不走串口：
+  /// 串口不是按键流，没有按住概念。
+  async keyHold(combo, holdMs) {
+    const keys = combo.split('+').map(k => ({ type: 'qcode', data: k }));
+    const r = await this.qmp('send-key', { keys, 'hold-time': holdMs });
+    if (!r || (r.error && r.error.class)) {
+      throw new Error(`send-key(hold ${holdMs}ms) failed: ${JSON.stringify(r)}`);
+    }
+    await sleep(holdMs + 100);
+  }
+
+  /// M4：GUI 目标没有 tty/login，命令必须走 HID 打进 Workbench 桌面。
+  /// 临时切到 hid 发一行（force 保证不走串口），再恢复原输入方式。
+  async runInDesktop(cmd) {
+    // GUI 目标里命令没有 shell 可打，先确认 desktop 已经上屏就绪。
+    if (!this.serial().includes('WORKBENCH READY')) {
+      const end = Date.now() + 120000;
+      while (Date.now() < end && !this.serial().includes('WORKBENCH READY')) await sleep(200);
+      if (!this.serial().includes('WORKBENCH READY')) {
+        throw new Error('Workbench 未就绪（串口没有 WORKBENCH READY）');
+      }
+    }
+    const prev = this.inputMode;
+    // 首报丢失会让整条命令石沉大海（桌面不会收到任何字符）。判据是桌面把
+    // 命令执行出去（串口出现命令行回执），没出现就 Ctrl-U 清行重打。
+    const base = this.serial().length;
+    // 桌面执行命令时的回执行形如 `[run] winhold -> /Apps/...`，不含空格原文。
+    const want = cmd.startsWith('run ') ? ('[run] ' + cmd.slice(4)) : cmd;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await this.key('ctrl+u');
+        await sleep(200);
+      }
+      // 前两次走 HID（Workbench 只认 seat 按键流）；最后一次退回串口，
+      // 覆盖"这次 boot 的 USB 键盘根本没枚举上"（usbdrv beat 里 kbd 计数
+      // 冻住）——这种 boot 里 HID send-key 一个字节都到不了内核。
+      this.inputMode = attempt < 2 ? 'hid' : 'serial';
+      await this.type(cmd);
+      await this.key('ret');
+      this.inputMode = prev;
+      const end = Date.now() + 9000;
+      while (Date.now() < end) {
+        if (this.serial().slice(base).includes(want)) return;
+        await sleep(300);
+      }
+    }
+    // 三次都没回执：交给调用方的 waitSerial 报错，避免这里吞掉上下文。
   }
 
   /// 内核侧输入计数（`[IN] scan|byte=0x<scan><byte>` 的扫描码部分）。
@@ -1158,7 +1308,7 @@ class Vm {
   async forceStop() {
     // FORMA_KEEP_SERIAL=1：把本台 VM 的完整串口留到 boot/test/_serial_keep_<port>.log。
     // 失败现场默认只带 30 行，排"某条命令后不再出提示符"时不够用。
-    if (process.env.FORMA_KEEP_SERIAL === '1') {
+    if (process.env.FORMA_KEEP_SERIAL === '1' || process.env.FORMA_SERIAL_TRACE === '1') {
       try {
         fs.writeFileSync(path.join(__dirname, `_serial_keep_${this.port}.log`), this.serial());
       } catch {}
@@ -1252,6 +1402,19 @@ function noCrash(vm, from = 0) {
   assert(!vm.exited(), 'QEMU 已复位/退出（疑似三重错误）');
 }
 
+/// 等串口里出现某段文本（从 `from` 之后算）。GUI 目标没有 shell 提示符，
+/// 命令输出只能靠 desktop 镜像到内核 console，所以用文本标记而不是 waitPrompt。
+async function waitText(vm, needle, { timeout = 120000, from = 0, label = '' } = {}) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    if (vm.serial().slice(from).includes(needle)) return;
+    if (vm.exited && vm.exited()) throw new Error(`QEMU 已退出，等 "${needle}" 失败`);
+    await sleep(200);
+  }
+  const tail = vm.serial().slice(-800);
+  throw new Error(`${label || '串口'}超时未出现 "${needle}"\n--- 尾部 ---\n${tail}`);
+}
+
 /// 重置 /Volumes 用例的数据盘 fixture（两者都被 .gitignore）：
 /// data.img 清成 64MB 空盘（用例内首次 mkfs，卷名从 disk1 开始），
 /// data2.img 清成 256MB 空盘（用例内 mkfs fat32）。必须在 `new Vm()` 之前
@@ -1277,6 +1440,9 @@ function activeVmInfo() {
   if (vms.length === 0) return '(no VM)';
   return vms.map(vm => {
     const s = vm.serial();
+    if (process.env.FORMA_SERIAL_TRACE === '1') {
+      try { fs.writeFileSync(path.join(__dirname, `_serial_trace_${vm.port}.log`), s); } catch {}
+    }
     const last = s.replace(/\r/g, '').split('\n').filter(x => x.trim()).slice(-1)[0] || '';
     const state = vm.exited ? (vm.exited() ? 'EXITED' : 'alive') : '?';
     return `serial=${s.length} qemu=${state} last=${JSON.stringify(last.slice(-120))}`;
@@ -1284,7 +1450,7 @@ function activeVmInfo() {
 }
 
 module.exports = {
-  Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
+  Vm, sleep, waitScreen, waitScreenOrSerial, waitPrompt, waitText, waitVgaChange, stopAllVms, resetAllVms, AssertionError, assert,
   activeVmInfo, checkAlive,
   vgaHas: vgaHasNormalized, vgaNotHas: vgaNotHasNormalized, serialHas, noCrash,
   isPromptLine, promptOk,

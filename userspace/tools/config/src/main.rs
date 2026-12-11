@@ -53,8 +53,8 @@ impl Ui {
     fn green(&self, text: &str) -> String { self.paint("32", text) }
     fn yellow(&self, text: &str) -> String { self.paint("33", text) }
     fn red(&self, text: &str) -> String { self.paint("31", text) }
-    fn on(&self) -> String { if self.ascii { "[on]".to_string() } else { "●".to_string() } }
-    fn off(&self) -> String { if self.ascii { "[off]".to_string() } else { "○".to_string() } }
+    fn on(&self) -> String { "[on]".to_string() }
+    fn off(&self) -> String { "[off]".to_string() }
     fn warn(&self) -> String { if self.ascii { "!".to_string() } else { "!".to_string() } }
     fn unknown(&self) -> String { if self.ascii { "?".to_string() } else { "?".to_string() } }
 }
@@ -165,6 +165,7 @@ fn run() -> i32 {
         "diff" => cmd_diff(&ui, json),
         "components" => cmd_components(&ui, json),
         "external" | "status" => cmd_external(&ui, json),
+        "tool" => cmd_tool(&ui, &positional[1..], json),
         "menu" => tui::run(&ui),
         "apply" => {
             cmd_apply(json);
@@ -217,6 +218,7 @@ fn print_help() {
          \x20 config diff [--json]            与默认值比较\n\
          \x20 config components [--json]      按服务查看声明\n\
          \x20 config external [--json]        fpm/账号/升级只读摘要\n\
+         \x20 config tool [<id> [set <行> <内容>]]  工具配置（fpm 源/账号/sudo/设备绑定）\n\
          \x20 config <键> --session           查看当前进程环境（只读）\n\
          \x20 config --version | -V           版本与 schema\n\
          \x20 config help | -h | --help       本帮助\n\
@@ -262,16 +264,17 @@ fn print_help() {
          \x20 net.* / svc.*        下次启动（netstack/sysmgr）生效\n\
          \n\
          TUI 键位\n\
-         \x20 ↑/↓ 或 j/k     移动\n\
-         \x20 Enter 或 →     进入详情\n\
-         \x20 e               暂存当前项（不立即写盘）\n\
-         \x20 s               保存全部暂存项\n\
-         \x20 u               撤销全部暂存项\n\
-         \x20 Esc / ← / 0     返回上一级；主菜单退出\n\
-         \x20 q / Ctrl-C      退出（有暂存时二次确认）\n\
-         \x20 数字 1-7        直选分类；0 退出\n\
-         \x20 未保存项整行斜体并在项名后加 *；所属分类同样斜体、加 *，\n\
-         \x20 状态列显示“N 项未保存”。列表与详情页都支持 e 编辑。\n\
+         \x20 Up/Down 或 j/k  移动\n\
+         \x20 Enter           进入详情；详情页编辑/执行当前字段\n\
+         \x20 Esc             返回上一层；列表页清除过滤\n\
+         \x20 Tab / Shift-Tab 切换分组；1-7 直选\n\
+         \x20 /               过滤\n\
+         \x20 ?               帮助\n\
+         \x20 Ctrl-S          保存全部暂存\n\
+         \x20 Ctrl-Z          撤销全部暂存\n\
+         \x20 F5              立即刷新\n\
+         \x20 Ctrl-C          退出\n\
+         \x20 未保存项整行斜体并在项名后加 *；标题右侧显示未保存数量。\n\
          \n\
          退出码\n\
          \x20 0 成功\n\
@@ -280,9 +283,9 @@ fn print_help() {
          \x20 3 校验失败或权限不足\n\
          \n\
          示例\n\
-         \x20 config env.EDITOR /System/bin/edit\n\
-         \x20 config --user env.PAGER /System/bin/more\n\
-         \x20 sudo config --system env.PATH /Apps/system:/System/bin\n\
+         \x20 config env.EDITOR /Apps/system/tools/editor\n\
+         \x20 config --user env.PAGER /Apps/system/coreutils/cat\n\
+         \x20 sudo config --system env.PATH /Apps/system\n\
          \x20 config net.address 10.0.2.16/24\n\
          \x20 config svc.usbdrv.enabled false\n\
          \x20 config --reset fs.case_sensitive\n\
@@ -311,6 +314,7 @@ fn print_help_en() {
          \x20 config diff [--json]            compare with defaults\n\
          \x20 config components [--json]      service declarations\n\
          \x20 config external [--json]        read-only fpm/accounts/upgrade summary\n\
+         \x20 config tool [<id> [set <line> <text>]]  tool configs (fpm sources/accounts/sudo/bindings)\n\
          \x20 config <key> --session          current process environment (read-only)\n\
          \x20 config --version | -V           version and schema\n\
          \x20 config help | -h | --help       this help\n\
@@ -356,17 +360,17 @@ fn print_help_en() {
          \x20 net.* / svc.*        next boot (netstack/sysmgr)\n\
          \n\
          TUI keys\n\
-         \x20 Up/Down or j/k   move\n\
-         \x20 Enter or Right   open details\n\
-         \x20 e                stage the current item (does not write yet)\n\
-         \x20 s                save all staged items\n\
-         \x20 u                undo all staged items\n\
-         \x20 Esc / Left / 0   go back; exit from the main menu\n\
-         \x20 q / Ctrl-C       exit (confirms when items are staged)\n\
-         \x20 1-7              jump to a category; 0 exits\n\
-         \x20 Staged rows are italic with `*` after the item name; a modified\n\
-         \x20 category is italic with `*` and shows \"N unsaved\" in the status column.\n\
-         \x20 Both list and detail pages support e.\n\
+         \x20 Up/Down or j/k  move\n\
+         \x20 Enter           open details; edit/run the field on the detail page\n\
+         \x20 Esc             go back; clear the list filter\n\
+         \x20 Tab / Shift-Tab switch group; 1-7 jumps directly\n\
+         \x20 /               filter\n\
+         \x20 ?               help\n\
+         \x20 Ctrl-S          save all staged items\n\
+         \x20 Ctrl-Z          undo all staged items\n\
+         \x20 F5              refresh now\n\
+         \x20 Ctrl-C          exit\n\
+         \x20 Staged rows are italic with `*`; the unsaved count is on the title bar.\n\
          \n\
          Exit codes\n\
          \x20 0 success\n\
@@ -375,9 +379,9 @@ fn print_help_en() {
          \x20 3 validation failure or permission denied\n\
          \n\
          Examples\n\
-         \x20 config env.EDITOR /System/bin/edit\n\
-         \x20 config --user env.PAGER /System/bin/more\n\
-         \x20 sudo config --system env.PATH /Apps/system:/System/bin\n\
+         \x20 config env.EDITOR /Apps/system/tools/editor\n\
+         \x20 config --user env.PAGER /Apps/system/coreutils/cat\n\
+         \x20 sudo config --system env.PATH /Apps/system\n\
          \x20 config net.address 10.0.2.16/24\n\
          \x20 config svc.usbdrv.enabled false\n\
          \x20 config --reset fs.case_sensitive\n\
@@ -1090,8 +1094,213 @@ fn cmd_external(ui: &Ui, json: bool) -> i32 {
     0
 }
 
-fn cmd_apply(json: bool) {
-    if json {
+/// `config tool [<id> [set <行> <内容>]]`：工具配置的统一入口。
+/// TUI 的“fpm/账号/sudo/设备”分组调用的是同一组 libconfig 接口。
+fn cmd_tool(ui: &Ui, args: &[String], json: bool) -> i32 {
+    let id = args.first().map(String::as_str);
+    let Some(id) = id else {
+        // 列出全部工具配置。
+        if json {
+            let items: Vec<String> = libconfig::TOOL_FILES
+                .iter()
+                .map(|tool| {
+                    format!(
+                        "{{\"id\":\"{}\",\"name\":\"{}\",\"owner\":\"{}\",\"path\":\"{}\"}}",
+                        tool.id,
+                        escape(tool.name),
+                        tool.owner,
+                        escape(tool.path)
+                    )
+                })
+                .collect();
+            say!("[{}]", items.join(","));
+            return 0;
+        }
+        say!("{}", ui.bold("工具配置（config tool <id> 查看，config tool <id> set <行> <内容> 写入）"));
+        say!("  {:<16} {:<14} {:<14} {}", "id", "名称", "归属", "路径");
+        for tool in libconfig::TOOL_FILES {
+            let exists = std::fs::metadata(tool.path).is_ok();
+            say!(
+                "  {:<16} {:<14} {:<14} {}{}",
+                tool.id,
+                tool.name,
+                tool.owner,
+                tool.path,
+                if exists { "" } else { "（缺失）" }
+            );
+        }
+        return 0;
+    };
+    let Some(tool) = libconfig::tool_file(id) else {
+        fail!("错误  未知工具配置 '{id}'。");
+        fail!("处理  config tool 查看可用 id。");
+        return 2;
+    };
+    // 查看某条记录 / 写字段。
+    if let Some(action) = args.get(1).map(String::as_str) {
+        let schema = match libconfig::tool_schema_or_kv(id) {
+            Some(schema) => schema,
+            None => {
+                fail!("错误  工具 '{id}' 没有字段定义。");
+                return 2;
+            }
+        };
+        let entries = libconfig::tool_entries(id).unwrap_or_default();
+        match action {
+            "show" | "get" => {
+                let Some(name) = args.get(2) else {
+                    fail!("错误  用法：config tool {id} get <名称>");
+                    return 2;
+                };
+                let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry.fields.first().map(String::as_str) == Some(name.as_str()))
+                else {
+                    fail!("错误  没有名称为 '{name}' 的记录。");
+                    return 2;
+                };
+                if json {
+                    let body: Vec<String> = schema
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, field)| {
+                            format!(
+                                "\"{}\":\"{}\"",
+                                field.key,
+                                escape(entry.fields.get(index).map(String::as_str).unwrap_or(""))
+                            )
+                        })
+                        .collect();
+                    say!("{{\"line\":{},\"fields\":{{{}}}}}", entry.line + 1, body.join(","));
+                } else {
+                    say!("{name}（第 {} 行）", entry.line + 1);
+                    for (index, field) in schema.fields.iter().enumerate() {
+                        say!(
+                            "  {:<10} {}",
+                            field.key,
+                            entry.fields.get(index).map(String::as_str).unwrap_or("")
+                        );
+                    }
+                }
+                return 0;
+            }
+            "set" => {
+                let Some(name) = args.get(2) else {
+                    fail!("错误  用法：config tool {id} set <名称> <字段> <值>");
+                    return 2;
+                };
+                let Some(field) = args.get(3) else {
+                    fail!("错误  缺少字段名；可选：{}", schema
+                        .fields
+                        .iter()
+                        .map(|field| field.key)
+                        .collect::<Vec<_>>()
+                        .join(", "));
+                    return 2;
+                };
+                let value = args.get(4).cloned().unwrap_or_default();
+                let Some(entry) = entries
+                    .iter()
+                    .find(|entry| entry.fields.first().map(String::as_str) == Some(name.as_str()))
+                else {
+                    fail!("错误  没有名称为 '{name}' 的记录。");
+                    return 2;
+                };
+                if unsafe { libc::geteuid() } != 0 {
+                    fail!("错误  写入工具配置需要 root。");
+                    return 3;
+                }
+                return match libconfig::tool_set_field(id, entry.line, field, &value) {
+                    Ok(()) => {
+                        if json {
+                            say!(
+                                "{{\"id\":\"{}\",\"line\":{},\"field\":\"{}\",\"ok\":true}}",
+                                id,
+                                entry.line + 1,
+                                field
+                            );
+                        } else {
+                            say!("已写入 {} {} {}", id, name, field);
+                        }
+                        0
+                    }
+                    Err(error) => {
+                        fail!("错误  {error}");
+                        3
+                    }
+                };
+            }
+            other => {
+                fail!("错误  未知动作 '{other}'（可用 get/set）");
+                return 2;
+            }
+        }
+    } else {
+        // 列表：每条记录的字段值。
+        let entries = libconfig::tool_entries(id).unwrap_or_default();
+        if json {
+            let body: Vec<String> = entries
+                .iter()
+                .map(|entry| {
+                    let fields: Vec<String> = entry
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| {
+                            let key = schema_key(id, index);
+                            format!("\"{key}\":\"{}\"", escape(value))
+                        })
+                        .collect();
+                    format!("{{\"line\":{},\"fields\":{{{}}}}}", entry.line + 1, fields.join(","))
+                })
+                .collect();
+            say!("{{\"id\":\"{id}\",\"path\":\"{}\",\"entries\":[{}]}}", escape(tool.path), body.join(","));
+            return 0;
+        }
+        say!("{}: {}", tool.name, tool.path);
+        say!("  {}", schema_headers(id));
+        for entry in &entries {
+            say!("  {:<22} {}", entry.fields.first().cloned().unwrap_or_default(), entry.fields.iter().skip(1).cloned().collect::<Vec<_>>().join("  "));
+        }
+        if entries.is_empty() {
+            say!("  （没有可解析记录）");
+        }
+        return 0;
+    }
+    let lines = match libconfig::tool_read(id) {
+        Ok(lines) => lines,
+        Err(error) => {
+            fail!("错误  {error}");
+            return 1;
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        say!("{:>4}  {line}", index + 1);
+    }
+    0
+}
+
+fn schema_key(id: &str, index: usize) -> String {
+    libconfig::tool_schema_or_kv(id)
+        .and_then(|schema| schema.fields.get(index).map(|field| field.key.to_string()))
+        .unwrap_or_else(|| format!("f{index}"))
+}
+
+fn schema_headers(id: &str) -> String {
+    libconfig::tool_schema_or_kv(id)
+        .map(|schema| {
+            schema
+                .fields
+                .iter()
+                .map(|field| format!("{}/{}", field.key, field.label))
+                .collect::<Vec<_>>()
+                .join("  ")
+        })
+        .unwrap_or_default()
+}
+
+fn cmd_apply(json: bool) {    if json {
         say!(
             "{{\"writes\":false,\"reload\":{{\"env\":\"next-login\",\"fs\":\"next-completion\",\"net\":\"next-boot\",\"svc\":\"next-boot\",\"ui\":\"next-run\"}}}}"
         );
@@ -1116,16 +1325,88 @@ struct Staged {
     scope: Scope,
 }
 
-#[derive(Clone)]
-enum Page {
-    Main,
-    Env(Scope),
+/// 顶部页签：每个分组直接对应一个列表页（0009 D3）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    SystemEnv,
+    UserEnv,
     Network,
     Services,
     Fs,
     Check,
-    External,
+    Fpm,
+    Accounts,
+    Sudo,
+    Trust,
+    Bindings,
+}
+
+impl Group {
+    const ALL: [Group; 11] = [
+        Group::SystemEnv,
+        Group::UserEnv,
+        Group::Network,
+        Group::Services,
+        Group::Fs,
+        Group::Check,
+        Group::Fpm,
+        Group::Accounts,
+        Group::Sudo,
+        Group::Trust,
+        Group::Bindings,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Group::SystemEnv => 0,
+            Group::UserEnv => 1,
+            Group::Network => 2,
+            Group::Services => 3,
+            Group::Fs => 4,
+            Group::Check => 5,
+            Group::Fpm => 6,
+            Group::Accounts => 7,
+            Group::Sudo => 8,
+            Group::Trust => 9,
+            Group::Bindings => 10,
+        }
+    }
+
+    fn from_index(index: usize) -> Group {
+        match index {
+            0 => Group::SystemEnv,
+            1 => Group::UserEnv,
+            2 => Group::Network,
+            3 => Group::Services,
+            4 => Group::Fs,
+            5 => Group::Check,
+            6 => Group::Fpm,
+            7 => Group::Accounts,
+            8 => Group::Sudo,
+            9 => Group::Trust,
+            _ => Group::Bindings,
+        }
+    }
+
+    /// 工具配置分组对应的 libconfig 工具 id。
+    fn tool_id(self) -> Option<&'static str> {
+        match self {
+            Group::Fpm => Some("fpm-sources"),
+            Group::Accounts => Some("accounts"),
+            Group::Sudo => Some("sudoers"),
+            Group::Trust => Some("fpm-trust"),
+            Group::Bindings => Some("devmgr-bindings"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Page {
+    List(Group),
     Detail { key: String, scope: Scope },
+    /// 工具配置的一条记录（字段级编辑）。
+    ToolEntry { id: String, line: usize },
 }
 
 
@@ -1247,11 +1528,14 @@ fn category_index(key: &str, scope: Scope) -> Option<usize> {
     }
 }
 
-fn pending_counts(pending: &BTreeMap<String, Staged>) -> [usize; 5] {
-    let mut counts = [0usize; 5];
+/// 每个分组里的未保存项数（检查固定为 0）。
+fn pending_counts(pending: &BTreeMap<String, Staged>) -> [usize; 11] {
+    let mut counts = [0usize; 11];
     for (key, staged) in pending {
         if let Some(index) = category_index(key, staged.scope) {
-            counts[index] += 1;
+            if index < counts.len() {
+                counts[index] += 1;
+            }
         }
     }
     counts

@@ -110,6 +110,7 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
                         data: buf[..n].to_vec(),
                         caps: alloc::vec::Vec::new(),
             band: 0,
+            sender: 0,
         };
                     ipc_port::port_enqueue(port_id, msg).is_ok()
                 })();
@@ -138,6 +139,7 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
                         data: alloc::vec::Vec::new(),
                         caps: alloc::vec::Vec::new(),
             band: 0,
+            sender: 0,
         };
                     ipc_port::port_enqueue(port_id, msg).is_ok()
                 }
@@ -168,6 +170,7 @@ pub(super) fn sys_ioq_submit(ops_ptr: u64, count: u32, completion_port_fd: u32) 
             data: cqe.to_vec(),
             caps: alloc::vec::Vec::new(),
             band: 0,
+            sender: 0,
         };
         let _ = ipc_port::port_enqueue(completion_port, msg);
     }

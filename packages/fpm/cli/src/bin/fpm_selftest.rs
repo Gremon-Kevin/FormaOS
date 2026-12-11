@@ -1,6 +1,6 @@
 //! FormaOS 用户态测试程序：进程内跑一遍 fpm 的完整功能链并打印 PASS/FAIL。
 //!
-//! 与 `fpm` 一同构建、随镜像进入 `/System/bin/fpm-selftest`，在设备内直接运行：
+//! 与 `fpm` 一同构建、随镜像进入 `/Apps/system/tests/fpm-selftest`，在设备内直接运行：
 //!   fpm-selftest            # 根目录默认 std::env::temp_dir()/fpm-selftest
 //!   fpm-selftest --root DIR # 指定根
 

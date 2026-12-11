@@ -35,6 +35,12 @@ pub const PORT_BACKLOG_MAX: usize = 16;
 
 pub const PORT_OPT_STREAM: u32 = 1;
 pub const PORT_OPT_MSG: u32    = 2;
+/// 输入耦合端口（见 `Port::input_wake`）：键盘字节到达时唤醒本端口的
+/// recv 等待者，让合成器/服务可以"阻塞收消息"而不是按毫秒轮询取键。
+pub const PORT_OPT_INPUT_WAKE: u32 = 3;
+/// 消息头上盖"发送者 pid"（见 abi::WIRE_HDR_SENDER_OFF）。
+/// 只有显式打开的本端口才盖——普通端口载荷是任意字节，不能被改写。
+pub const PORT_OPT_WIRE_SENDER: u32 = 4;
 
 /// 实时类决定队列满时的策略（用于音频数据面）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +109,9 @@ pub struct PortMessage {
     /// 所在优先级带（入队时写定；requeue_front 按它回插原带）。
     /// Phase F 抢占式并发流：0 = 普通带（默认，纯 FIFO 语义不变）。
     pub band: u8,
+    /// 发送者 pid（内核在 send 时填入，客户端无法伪造）。接收方出队后
+    /// 经 `SYS_PORT_PEER` 读回，用于在共享服务端口上按消息区分客户端。
+    pub sender: u32,
 }
 
 //   Ϣ       ڽ   ʱ ͷ   Я           ã   ֤     ʱ??cap_retain  Գ ??
@@ -147,6 +156,22 @@ pub struct Port {
     pub send_refs: AtomicU32,
     pub recv_refs: AtomicU32,
     pub used: bool,
+    /// 最近一次**出队**消息的发送者 pid（`SYS_PORT_PEER` 读它）。
+    /// 按消息记账而不是按到达记账：接收方按序 dequeue，读回的就是刚消费
+    /// 那条消息的发送者，多客户端流水线下也不会错配。
+    pub last_sender: u32,
+    /// "输入耦合端口"：键盘字节到达时也唤醒本端口的 recv 等待者。
+    ///
+    /// 合成器（compd）的长驻循环必须同时等两类事件：客户端的 wire 消息
+    /// 与内核键盘字节。旧实现靠 1–8ms 的 `port_recv_timeout` 轮询去"顺手"
+    /// 取键盘，于是每个按键都被这条超时兜底（GUI 下所有程序都比 TTY 慢，
+    /// 这是根因之一）。打开这个选项后，`kbdout` 投字节时会把正在本端口
+    /// 阻塞的线程一起唤醒——和 Wayland 合成器 poll 输入设备 fd 是同一件事，
+    /// 且不需要给某个程序开专用通道：任何端口都能 opt-in。
+    pub input_wake: bool,
+    /// wire 消息头盖发送者 pid（见 `PORT_OPT_WIRE_SENDER`）。共享服务端口
+    /// （compd 的 svc:ui）开它，接收方就不必每条消息再发一次 SYS_PORT_PEER。
+    pub wire_sender: bool,
 }
 
 impl Port {
@@ -165,6 +190,9 @@ impl Port {
             send_refs: AtomicU32::new(0),
             recv_refs: AtomicU32::new(0),
             used: false,
+            last_sender: 0,
+            input_wake: false,
+            wire_sender: false,
         }
     }
 
@@ -197,6 +225,7 @@ fn stream_push_bytes(p: &mut Port, mut data: &[u8]) {
             data: data[..n].to_vec(),
             caps: alloc::vec![],
             band: 0,
+            sender: 0,
         });
         data = &data[n..];
     }
@@ -551,6 +580,7 @@ pub fn port_dequeue(id: u32) -> Option<PortMessage> {
     p.band_served[band] = crate::time::ticks();
     p.queued_bytes -= msg.data.len() - p.front_consumed;
     p.front_consumed = 0;
+    p.last_sender = msg.sender;
     Some(msg)
 }
 
@@ -587,6 +617,7 @@ pub fn port_dequeue_with_caps(id: u32, max_caps: usize) -> Result<Option<PortMes
     p.band_served[band] = now;
     p.queued_bytes -= msg.data.len() - p.front_consumed;
     p.front_consumed = 0;
+    p.last_sender = msg.sender;
     Ok(Some(msg))
 }
 
@@ -663,6 +694,7 @@ pub fn port_stream_read(id: u32, out: &mut [u8]) -> Result<usize, i32> {
             // 再减整条会重复扣减 → usize 下溢 → 容量恒 0 → 写端永远 EAGAIN）。
             p.queued_bytes -= front.data.len() - p.front_consumed;
             p.front_consumed = 0;
+            p.last_sender = front.sender;
         } else {
             p.queued_bytes -= copy;
             p.front_consumed += copy;
@@ -752,8 +784,30 @@ pub fn port_setopt(id: u32, opt: u32) -> Result<(), i32> {
             p.mode = PortMode::Message;
             Ok(())
         }
+        PORT_OPT_INPUT_WAKE => {
+            p.input_wake = true;
+            Ok(())
+        }
+        PORT_OPT_WIRE_SENDER => {
+            p.wire_sender = true;
+            Ok(())
+        }
         _ => Err(EINVAL),
     }
+}
+
+/// 本端口是否要求在消息头里盖发送者 pid（`port_send` 路径每消息查一次；
+/// 只持表锁读一个 bool，比一次 syscall 便宜几个数量级）。
+pub fn port_wire_sender(id: u32) -> bool {
+    let g = port_table(id).lock();
+    g.iter().any(|p| p.used && p.id == id && p.wire_sender)
+}
+
+/// 端口是否登记了"输入唤醒"（IRQ 上下文用：只 try_lock，拿不到返回
+/// `None`，调用方推迟到下一个 tick 重扫，绝不在中断里等锁）。
+pub fn port_input_wake_try(id: u32) -> Option<bool> {
+    let g = port_table(id).try_lock()?;
+    Some(g.iter().any(|p| p.used && p.id == id && p.input_wake))
 }
 
 pub fn port_listen(id: u32) -> Result<(), i32> {
@@ -778,6 +832,14 @@ pub fn port_accept(listen_id: u32) -> Option<u32> {
     let mut g = port_table(listen_id).lock();
     let p = g.iter_mut().find(|p| p.used && p.id == listen_id)?;
     p.backlog.pop_front().map(|c| c.port_id)
+}
+
+/// SYS_PORT_PEER:最近一次出队消息的发送者 pid。
+/// `None` = 端口不存在、或本端口还没收到过任何消息（last_sender==0）。
+pub fn port_peer(id: u32) -> Option<u32> {
+    let g = port_table(id).lock();
+    let p = g.iter().find(|p| p.used && p.id == id)?;
+    if p.last_sender == 0 { None } else { Some(p.last_sender) }
 }
 
 fn wake_port_waiters(id: u32) {
@@ -945,6 +1007,7 @@ mod tests {
     fn make_msg(data: &[u8]) -> PortMessage {
         PortMessage { msg_type: msg_type::DATA, data: data.to_vec(), caps: alloc::vec![],
             band: 0,
+            sender: 0,
         }
     }
 
@@ -975,6 +1038,7 @@ mod tests {
         let big = vec![0u8; PORT_MSG_MAX + 1];
         let msg = PortMessage { msg_type: msg_type::DATA, data: big, caps: alloc::vec![],
             band: 0,
+            sender: 0,
         };
         assert_eq!(port_enqueue(id, msg), Err(-90i32)); // EMSGSIZE
     }
@@ -1065,6 +1129,7 @@ mod tests {
         let cap = CapEntry { object: CapObject::Signal(1), rights: 0 };
         let msg = PortMessage { msg_type: msg_type::CONTROL, data: alloc::vec![], caps: alloc::vec![cap],
             band: 0,
+            sender: 0,
         };
         port_enqueue(id, msg).unwrap();
         let received = port_dequeue(id).unwrap();
@@ -1122,6 +1187,7 @@ mod tests {
         let id = port_create().unwrap();
         let msg = PortMessage { msg_type: msg_type::CONNECT_REQ, data: alloc::vec![1,2,3], caps: alloc::vec![],
             band: 0,
+            sender: 0,
         };
         port_enqueue(id, msg).unwrap();
         let got = port_dequeue(id).unwrap();
@@ -1199,6 +1265,7 @@ mod tests {
         let cap = CapEntry { object: CapObject::Signal(1), rights: 0 };
         let msg = PortMessage { msg_type: msg_type::DATA, data: b"p".to_vec(), caps: alloc::vec![cap],
             band: 0,
+            sender: 0,
         };
         // 流纪律不传能力：EINVAL，且能力引用必须平衡（Drop 释放）。
         assert_eq!(port_enqueue(id, msg), Err(-22i32));
@@ -1229,7 +1296,7 @@ mod tests {
     fn port_preempt_band_order() {
         reset();
         let id = port_create_ex(RtClass::Control, PORT_FLAG_PREEMPT).unwrap();
-        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0 };
+        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0, sender: 0 };
         port_enqueue_band(id, m(b"low"), 0).unwrap();
         port_enqueue_band(id, m(b"high"), 5).unwrap();
         port_enqueue_band(id, m(b"mid"), 3).unwrap();
@@ -1243,7 +1310,7 @@ mod tests {
     fn port_non_preempt_rejects_band() {
         reset();
         let id = port_create().unwrap();
-        let m = PortMessage { msg_type: msg_type::DATA, data: b"x".to_vec(), caps: alloc::vec![], band: 0 };
+        let m = PortMessage { msg_type: msg_type::DATA, data: b"x".to_vec(), caps: alloc::vec![], band: 0, sender: 0 };
         assert_eq!(port_enqueue_band(id, m, 2), Err(-22i32)); // EINVAL
     }
 
@@ -1258,7 +1325,7 @@ mod tests {
     fn port_preempt_fifo_when_single_band() {
         reset();
         let id = port_create_ex(RtClass::Control, PORT_FLAG_PREEMPT).unwrap();
-        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0 };
+        let m = |d: &[u8]| PortMessage { msg_type: msg_type::DATA, data: d.to_vec(), caps: alloc::vec![], band: 0, sender: 0 };
         port_enqueue_band(id, m(b"1"), 0).unwrap();
         port_enqueue_band(id, m(b"2"), 0).unwrap();
         port_enqueue_band(id, m(b"3"), 0).unwrap();

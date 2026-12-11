@@ -2067,6 +2067,325 @@ procs[slot].vmas.clear();
     );
 }
 
+/// 复制一个用户态 `char *[]`（argv/envp）到内核。
+fn read_user_vec(
+    ptr: u64,
+    max_total: usize,
+    max_count: usize,
+) -> Result<(alloc::vec::Vec<u8>, alloc::vec::Vec<usize>), i32> {
+    let mut store = alloc::vec::Vec::new();
+    let mut lens = alloc::vec::Vec::new();
+    if ptr == 0 {
+        return Ok((store, lens));
+    }
+    let mut i = 0usize;
+    loop {
+        let mut ptr_bytes = [0u8; 8];
+        if copy_from_user(ptr + (i * 8) as u64, &mut ptr_bytes).is_err() {
+            return Err(EFAULT);
+        }
+        let strptr = u64::from_le_bytes(ptr_bytes);
+        if strptr == 0 {
+            break;
+        }
+        if i >= max_count {
+            return Err(E2BIG);
+        }
+        let start = store.len();
+        loop {
+            let mut byte = [0u8; 1];
+            if copy_from_user(strptr + (store.len() - start) as u64, &mut byte).is_err() {
+                return Err(EFAULT);
+            }
+            if byte[0] == 0 {
+                break;
+            }
+            if store.len() >= max_total {
+                return Err(E2BIG);
+            }
+            if store.try_reserve(1).is_err() {
+                return Err(ENOMEM);
+            }
+            store.push(byte[0]);
+        }
+        if store.try_reserve(1).is_err() || lens.try_reserve(1).is_err() {
+            return Err(ENOMEM);
+        }
+        store.push(0);
+        lens.push(store.len() - start);
+        i += 1;
+    }
+    Ok((store, lens))
+}
+
+/// 生成 spawn 的 ring3 入口 stub：只做一次 `execve(path,argv,envp)`，
+/// 失败则 `_exit(127)`。这样新进程仍以普通用户线程进入，ELF 装载/栈构造
+/// 只有 sys_exec 一条实现，不引入 ring0 合成帧。
+fn spawn_stub(path_va: u64, argv_va: u64, envp_va: u64, path_nr: u32, exit_nr: u32) -> ([u8; 64], usize) {
+    let mut c = [0u8; 64];
+    let mut n = 0usize;
+    // mov eax, SYS_execve
+    c[n] = 0xB8;
+    c[n + 1..n + 5].copy_from_slice(&path_nr.to_le_bytes());
+    n += 5;
+    // mov rdi/rsi/rdx, imm64
+    for (op, v) in [(0xBFu8, path_va), (0xBE, argv_va), (0xBA, envp_va)] {
+        c[n] = 0x48;
+        c[n + 1] = op;
+        c[n + 2..n + 10].copy_from_slice(&v.to_le_bytes());
+        n += 10;
+    }
+    // syscall
+    c[n] = 0x0F;
+    c[n + 1] = 0x05;
+    n += 2;
+    // mov eax, SYS_exit; mov edi, 127; syscall; hlt
+    c[n] = 0xB8;
+    c[n + 1..n + 5].copy_from_slice(&exit_nr.to_le_bytes());
+    n += 5;
+    c[n] = 0xBF;
+    c[n + 1..n + 5].copy_from_slice(&127u32.to_le_bytes());
+    n += 5;
+    c[n] = 0x0F;
+    c[n + 1] = 0x05;
+    n += 2;
+    c[n] = 0xF4;
+    n += 1;
+    (c, n)
+}
+
+/// SYS_SPAWN — 在全新地址空间里创建进程并装载 ELF，返回 pid。
+///
+/// 语义与 fork+exec 一致（凭据、bundle 策略、stdio 继承、DAC/SUID），但
+/// **不克隆调用者的页表**：这是 sysmgr 逐个拉起服务时的主要启动成本。
+/// 实现上先建一个只含参数页的临时用户地址空间，把 path/argv/envp 放进去，
+/// 然后让新线程在 ring0 调一次 `sys_exec`——ELF 装载/栈构造/凭据/bundle
+/// 仍然只有现有那一条实现。
+pub(super) fn sys_spawn(path_ptr: u64, argv_ptr: u64, envp_ptr: u64, uid: u32, gid: u32) -> i32 {
+    if !crate::security::current().is_root() {
+        return EPERM;
+    }
+    if gid > u16::MAX as u32 {
+        return EINVAL;
+    }
+    let mut pbuf = [0u8; 256];
+    if copy_user_str(path_ptr, &mut pbuf).is_err() {
+        return EFAULT;
+    }
+    let path = str_from_buf(&pbuf);
+    if path.is_empty() {
+        return ENOENT;
+    }
+    let (mut argv_store, mut argv_len) = match read_user_vec(argv_ptr, usize::MAX, usize::MAX) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if argv_len.is_empty() {
+        let program = path.rfind('/').map(|i| &path[i + 1..]).unwrap_or(path);
+        if argv_store.try_reserve(program.len() + 1).is_err() || argv_len.try_reserve(1).is_err() {
+            return ENOMEM;
+        }
+        argv_store.extend_from_slice(program.as_bytes());
+        argv_store.push(0);
+        argv_len.push(program.len() + 1);
+    }
+    let (env_store, env_len) = if envp_ptr != 0 {
+        match read_user_vec(envp_ptr, process::ENV_BYTES, 256) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else {
+        // 与 execve(NULL) 相同：继承父进程环境。
+        let pid = sched::current_pid();
+        let mut store = alloc::vec::Vec::new();
+        let mut lens = alloc::vec::Vec::new();
+        let procs = process::table_locked();
+        if let Some(p) = procs.iter().find(|p| p.pid == pid) {
+            let block = &p.env[..p.env_len as usize];
+            let mut i = 0;
+            while i < block.len() {
+                let end = block[i..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| i + p)
+                    .unwrap_or(block.len());
+                let n = end - i;
+                if n > 0 {
+                    if store.try_reserve(n + 1).is_err() {
+                        return ENOMEM;
+                    }
+                    store.extend_from_slice(&block[i..end]);
+                    if lens.try_reserve(1).is_err() {
+                        return ENOMEM;
+                    }
+                    store.push(0);
+                    lens.push(n + 1);
+                }
+                i = end + 1;
+            }
+        }
+        (store, lens)
+    };
+    // x 位检查在 spawn 返回前做一次；真正的 ELF 装载在子进程的 trampoline
+    // 里由 sys_exec 做，DAC/SUID/bundle 语义不分叉。
+    if let Err(e) = crate::vfs::check_access(path, crate::security::Access::Execute) {
+        return if matches!(e, crate::vfs::Errno::ENOENT) { ENOENT } else { EACCES };
+    }
+
+    let ppid = sched::current_pid();
+    let name = path.rfind('/').map(|i| &path[i + 1..]).unwrap_or(path);
+    let parent_priority = current_proc_slot()
+        .and_then(|s| process::with_slot(s, |p| p.threads[0].priority))
+        .unwrap_or(128);
+    let child_pid = match process::spawn(name, ppid) {
+        Ok(p) => p,
+        Err(_) => return ENOMEM,
+    };
+    let child_slot = match proc_slot_for_pid(child_pid) {
+        Some(s) => s,
+        None => {
+            let _ = process::discard(child_pid);
+            return ENOMEM;
+        }
+    };
+    {
+        let mut procs = process::table_locked();
+        procs[child_slot].creds.set_identity(uid, gid as u16);
+        let c = procs[child_slot].creds;
+        crate::percpu::refresh_creds_for(child_pid, c);
+        // 环境块落账（后续 /proc、fork 继承）。
+        let n = env_store.len().min(process::ENV_BYTES);
+        procs[child_slot].env[..n].copy_from_slice(&env_store[..n]);
+        procs[child_slot].env_len = n as u32;
+    }
+
+    // 临时参数地址空间：只映射放 path/argv/envp 的几页。
+    let Some(pd) = vmm::create_user_pd() else {
+        let _ = process::discard(child_pid);
+        return ENOMEM;
+    };
+    let payload = path.len()
+        + 1
+        + argv_store.len()
+        + env_store.len()
+        + (argv_len.len() + env_len.len() + 2) * 8
+        + 64;
+    let pages = (payload / 4096 + 1).min(64);
+    let arg_top = vmm::USER_MAX.saturating_sub(0x1000);
+    let arg_base = arg_top.saturating_sub((pages * 4096) as u64);
+    if !vmm::map_user_pages(&pd, arg_base, pages) {
+        vmm::free_user_pd(&pd);
+        let _ = process::discard(child_pid);
+        return ENOMEM;
+    }
+
+    let mut sp = arg_top;
+    sp -= env_store.len() as u64;
+    sp &= !7u64;
+    let env_strings_base = sp;
+    vmm::write_user(&pd, env_strings_base, &env_store);
+    sp -= argv_store.len() as u64;
+    sp &= !7u64;
+    let strings_base = sp;
+    vmm::write_user(&pd, strings_base, &argv_store);
+
+    // envp[]：NULL 结尾 + 字符串地址数组。
+    sp -= 8;
+    vmm::write_user(&pd, sp, &0u64.to_le_bytes());
+    let mut env_off = 0usize;
+    for i in (0..env_len.len()).rev() {
+        env_off = 0;
+        for k in 0..i {
+            env_off += env_len[k];
+        }
+        sp -= 8;
+        vmm::write_user(&pd, sp, &(env_strings_base + env_off as u64).to_le_bytes());
+    }
+    let envp_va = sp;
+    // argv[]：NULL 结尾 + 字符串地址数组。
+    sp -= 8;
+    vmm::write_user(&pd, sp, &0u64.to_le_bytes());
+    for i in (0..argv_len.len()).rev() {
+        let mut off = 0usize;
+        for k in 0..i {
+            off += argv_len[k];
+        }
+        sp -= 8;
+        vmm::write_user(&pd, sp, &(strings_base + off as u64).to_le_bytes());
+    }
+    let argv_va = sp;
+    // path 字符串。
+    sp -= path.len() as u64 + 1;
+    sp &= !7u64;
+    let path_va = sp;
+    {
+        let mut pb = alloc::vec::Vec::with_capacity(path.len() + 1);
+        pb.extend_from_slice(path.as_bytes());
+        pb.push(0);
+        vmm::write_user(&pd, path_va, &pb);
+    }
+
+    // ring3 入口 stub（可执行页）：只做一次 execve，失败 _exit(127)。
+    let code_va = arg_base - 0x1000;
+    if !vmm::map_user_pages(&pd, code_va, 1) {
+        vmm::free_user_pd(&pd);
+        let _ = process::discard(child_pid);
+        return ENOMEM;
+    }
+    let (code, code_len) = spawn_stub(
+        path_va,
+        argv_va,
+        envp_va,
+        abi::SYS_EXECVE,
+        abi::SYS_EXIT,
+    );
+    vmm::write_user(&pd, code_va, &code[..code_len]);
+    if !vmm::protect_user_pages(&pd, code_va, 1, false, true) {
+        vmm::free_user_pd(&pd);
+        let _ = process::discard(child_pid);
+        return ENOMEM;
+    }
+
+    // 内核栈 + 用户入口帧（普通 ring3 帧，走统一 KPTI 出口）。
+    let kstack_phys = match pmm::kstack_alloc() {
+        Some(p) => p,
+        None => {
+            vmm::free_user_pd(&pd);
+            let _ = process::discard(child_pid);
+            return ENOMEM;
+        }
+    };
+    pmm::kstack_mark(kstack_phys, process::KSTACK_FRAMES);
+    pmm::kstack_guard_init(kstack_phys);
+    let kstack_top = vmm::phys_win(kstack_phys) as u64
+        + (process::KSTACK_FRAMES as u64) * crate::pmm::PAGE_SIZE as u64;
+    let frame_rsp = kstack_top - core::mem::size_of::<TrapFrame>() as u64;
+    unsafe {
+        let fr = frame_rsp as *mut TrapFrame;
+        core::ptr::write_bytes(fr, 0, 1);
+        (*fr).rip = code_va;
+        (*fr).cs = gdt::USER_CODE_SEL as u64;
+        (*fr).ss = gdt::USER_DATA_SEL as u64;
+        (*fr).rflags = 0x202;
+        (*fr).rsp = arg_top - 0x100;
+    }
+    let mut vruntime = 0u64;
+    {
+        let mut procs = process::table_locked();
+        procs[child_slot].page_dir = pd;
+        let t = &mut procs[child_slot].threads[0];
+        t.kernel_stack_top = kstack_top;
+        t.kernel_stack_phys = kstack_phys;
+        t.kstack_rsp = frame_rsp;
+        t.priority = parent_priority;
+        t.user_fs_base = 0;
+        t.state = process::ThreadState::Runnable;
+        vruntime = t.vruntime;
+    }
+    crate::sched::rq_enqueue(child_pid, 0, parent_priority, vruntime);
+    child_pid as i32
+}
+
 pub(super) fn sys_wait(stat_ptr: u64) -> i32 {
     sys_waitpid(-1, stat_ptr, 0)
 }

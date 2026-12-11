@@ -1,3 +1,7 @@
+# 工具链钉死为 Windows GNU 宿主：MSVC 的 link.exe 与本仓库的 MinGW/rust-lld
+# 链接链冲突。build.js 按同一规则从宿主三元组推导通道名（不读本文件里的字符串），
+# 换机器/换架构/换 rustup 位置都不用改脚本；需要别的通道时用
+# FORMA_RUSTUP_TOOLCHAIN 覆盖。详见 docs/modules/build-environment.md。
 [toolchain]
 channel = "nightly-x86_64-pc-windows-gnu"
 targets = ["x86_64-unknown-none"]

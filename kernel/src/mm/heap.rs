@@ -1158,6 +1158,13 @@ unsafe fn verify_block(p: *mut u8, size: usize, tag: u8) -> usize {
     bad
 }
 
+/// 启动期多核分配压力自检开关。
+///
+/// 默认关：这是诊断设施，每个核 3000 轮分配/释放 + 数据图案校验，在 TCG
+/// 下会显著拉长启动（BSP + 每个 AP 各跑一遍）。需要复现 per-CPU 杂志 /
+/// 内存破坏问题时再打开。
+pub const BOOT_HEAP_STRESS: bool = false;
+
 /// 多核并发分配压力（用于验证 per-CPU 杂志是否破坏内存）。
 ///
 /// 每个上线 CPU 跑一遍：随机大小（8..256 B，覆盖杂志的全部尺寸类）、

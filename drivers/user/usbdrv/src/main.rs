@@ -60,8 +60,21 @@ fn heartbeat_all() {
 /// 注入键盘 scancode(Set-1,与内核 HID 相同语义)
 pub fn kbd_inject(sc: u8) {
     KEYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    unsafe { kapi::input_inject(1, &[sc]) };
+    // 诊断：注入的返回值。`input_inject` 从不阻塞，但可能被拒
+    // （EPERM = 类驱动守卫、EINVAL/EFAULT）。此前不记录返回值，
+    // 导致"键到了 usbdrv 却没到 compd"完全不可观测。
+    let rc = unsafe { kapi::input_inject(1, &[sc]) };
+    if rc == 0 {
+        INJ_OK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        INJ_ERR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        INJ_LAST.store(rc as u64, core::sync::atomic::Ordering::Relaxed);
+    }
 }
+
+static INJ_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static INJ_ERR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static INJ_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // -----------------------------------------------------------------------
 // HID 键盘类驱动:usage → PS/2 set-1 scancode 解码 + 差分去抖
@@ -213,14 +226,16 @@ fn hid_pump() -> u32 {
     let mut kind: u32 = 0;
     let mut buf = [0u8; 8];
     let mut n = 0u32;
-    let mut first = true;
+    // "first HID report" 必须真正只打一次：以前它是 `hid_pump` 的局部变量，
+    // 每次进入泵都重置，而多数调用只取到 1 份报表 → **每份报表都写一次串口**，
+    // 串口是慢速阻塞设备，打字因此明显发卡。
+    static FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
     loop {
         let got = unsafe { kapi::hid_read(&mut kind, buf.as_mut_ptr()) };
         if got != 1 {
             return n;
         }
-        if first {
-            first = false;
+        if FIRST.swap(false, core::sync::atomic::Ordering::Relaxed) {
             klog("[usbdrv] first HID report\n");
         }
         let n_rep = REPORTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
@@ -247,6 +262,21 @@ fn hid_pump() -> u32 {
                 // usb-tablet/真机绝对定位鼠标:[0]=按钮 [1..2]=X [3..4]=Y [5]=dz
                 ensure_device(b"usbmouse\0", CLS_MOUSE);
                 unsafe { kapi::input_inject(2, &buf) };
+            }
+            // 3 = boot 鼠标（相对）：报表 [0]=btn [1]=dx [2]=dy [3]=wheel。
+            // 统一成内核"usbmouse"环的 8 字节记录，[7]=1 标记相对，
+            // 消费者（compd）据此走"累加"而不是"绝对映射"——同一张环、
+            // 同一个消费者，不为相对设备另开一条通道。
+            3 => {
+                RPT_MOUSE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let mut rec = [0u8; 8];
+                rec[0] = buf[0]; // 按钮
+                rec[1] = buf[1]; // dx(i8，原样带符号)
+                rec[2] = buf[2]; // dy(i8)
+                rec[3] = buf[3]; // 滚轮 dz(i8) —— 设备真的有，不是 0
+                rec[7] = 1; // 相对标记
+                ensure_device(b"usbmouse\0", CLS_MOUSE);
+                unsafe { kapi::input_inject(2, &rec) };
             }
             _ => {}
         }
@@ -339,6 +369,18 @@ fn main() {
             klog_hex(
                 "[usbdrv] beat zero=",
                 KBD_ZERO.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat injok=",
+                INJ_OK.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat injerr=",
+                INJ_ERR.load(core::sync::atomic::Ordering::Relaxed),
+            );
+            klog_hex(
+                "[usbdrv] beat injrc=",
+                INJ_LAST.load(core::sync::atomic::Ordering::Relaxed),
             );
         }
     }

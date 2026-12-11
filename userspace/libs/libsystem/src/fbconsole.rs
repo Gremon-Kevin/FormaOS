@@ -110,6 +110,8 @@ struct Ucr {
     row: usize,
     style: Style,
     cur_visible: bool,
+    /// DECAWM(ESC[?7h/?7l):true=自动换行。全屏 TUI 会关闭它。
+    autowrap: bool,
     /// 上次 flush 时光标所在行(下划线随光标走,两行无条件重绘)
     flushed_row: usize,
     dirty: Vec<bool>,
@@ -181,15 +183,10 @@ struct Ucr {
 }
 
 /// fg 合成到 bg,权重 a = 0..255(0=全 bg,255=全 fg)。
+/// 唯一实现放在 framebuffer 模块，console 只转发。
 #[inline]
 fn alpha_blend(fg: u32, bg: u32, a: u32) -> u32 {
-    let mut out = 0u32;
-    for shift in [0u32, 8, 16] {
-        let f = (fg >> shift) & 0xff;
-        let b = (bg >> shift) & 0xff;
-        out |= (((f * a) + (b * (255 - a))) / 255) << shift;
-    }
-    out
+    crate::fb::alpha_blend(fg, bg, a)
 }
 
 /// bold 的 ANSI 惯例:标准 8 色提亮为高亮 8 色;256 色/真彩保持原色。
@@ -356,6 +353,13 @@ impl Ucr {
         let font_px = g32(32);
         let scale = (font_px / 16) as usize; // font_px = FONT_HEIGHT(16)*scale
         let bgr = g32(36) & 1 != 0;
+        // 显示归属按引导目标决定:只有 TTY 模式(framebuffer console)由
+        // 文本渲染器接管 framebuffer;GUI 模式留给会话合成器(compd),
+        // VGA 恢复模式留给内核 console。
+        let target = (g32(36) >> 1) & 3;
+        if target != 1 {
+            return None;
+        }
         let krow = g32(40) as usize;
         let kcol = g32(44) as usize;
         if cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 || font_px == 0 || scale == 0 {
@@ -375,29 +379,39 @@ impl Ucr {
         let band_w = cols * cell_w;
         let row = krow.min(rows - 1);
         let col = kcol.min(cols - 1);
-        let mut cells = alloc::vec![Cell::space(legacy_style(0x0f)); cols * rows]; // 种子历史:内核 cells 1:1 平移(全码点,含接管前已解码的 CJK/
+        let mut cells = alloc::vec![Cell::space(legacy_style(0x0f)); cols * rows]; // 种子历史:内核 cells 平移(全码点,含接管前已解码的 CJK/
         // 希腊等)。失败不阻断接管(旧内核无此 syscall 时退化为空网格)。
         //
-        // 存量修复:fb_snapshot 的**内核侧**网格是硬编码 80x24
-        // (sys_fs.rs 要求 len >= 80*24*8)。此前按上报几何分配,几何
-        // 不一致时内核返 EINVAL,接管静默丢历史。现固定按内核网格
-        // 分配;仅当上报几何也是 80x24 时才按行主序 1:1 平移
-        // (几何不同则行宽不同,线性搬会串行)。
+        // `fb_snapshot` 的内核侧网格固定是 80x24(行主序),而 UCR 网格
+        // 跟随 framebuffer 尺寸(通常更宽/更高)。按**行**对齐复制
+        // min(80,cols) x min(24,rows):几何不同也不能丢历史——否则接管
+        // 后整屏变黑(用户看到"启动日志被鼠标清掉")。
         const SNAP_COLS: usize = 80;
         const SNAP_ROWS: usize = 24;
-        if cols == SNAP_COLS && rows == SNAP_ROWS {
+        {
             let mut snap = alloc::vec![0u8; SNAP_COLS * SNAP_ROWS * 8];
-            let ok = unsafe { fb_snapshot(snap.as_mut_ptr(), snap.len()) } == 0;
-            if ok {
-                for i in 0..cols * rows {
-                    let ch = u32::from_le_bytes([
-                        snap[i * 8],
-                        snap[i * 8 + 1],
-                        snap[i * 8 + 2],
-                        snap[i * 8 + 3],
-                    ]);
-                    let attr = snap[i * 8 + 4];
-                    cells[i] = Cell { ch, style: legacy_style(attr), wide: false, wide_next: false, comb: [0; 4], ncomb: 0 };
+            if unsafe { fb_snapshot(snap.as_mut_ptr(), snap.len()) } == 0 {
+                let nr = rows.min(SNAP_ROWS);
+                let nc = cols.min(SNAP_COLS);
+                for r in 0..nr {
+                    for c in 0..nc {
+                        let i = r * SNAP_COLS + c;
+                        let ch = u32::from_le_bytes([
+                            snap[i * 8],
+                            snap[i * 8 + 1],
+                            snap[i * 8 + 2],
+                            snap[i * 8 + 3],
+                        ]);
+                        let attr = snap[i * 8 + 4];
+                        cells[r * cols + c] = Cell {
+                            ch,
+                            style: legacy_style(attr),
+                            wide: false,
+                            wide_next: false,
+                            comb: [0; 4],
+                            ncomb: 0,
+                        };
+                    }
                 }
             }
         }
@@ -444,6 +458,7 @@ impl Ucr {
             alt_active: false,
             main_cells: alloc::vec![],
             saved_cursor: (0, 0),
+            autowrap: true,
             margin_top: 0,
             margin_bottom: rows - 1,
             cursor_style: 0,
@@ -703,110 +718,37 @@ impl Ucr {
         let glyph = font::glyph(cell.ch);
         let mut drew = false;
         if let Some(g) = glyph.as_ref().filter(|g| g.w > 0) {
-            let bold = cell.style.bold;
-            let italic = cell.style.italic;
             let gw_src = g.w as usize;
-            let sw = (gw_src + bold as usize).min(gw);
             let adv = if g.advance > 0 { g.advance as usize } else { gw_src };
             let pad = gw.saturating_sub(adv.min(gw)) / 2;
             let pen = x0 as isize + pad as isize + g.xbearing as isize;
-            let cell_l = x0 as isize;
-            let cell_r = (x0 + gw) as isize;
-            let y_off = self.baseline as isize - g.top as isize;
-            // 字体把某些"窄字符"(box/block/箭头等 EAW=N/A,advance 却是
-            // 1em)画成整字宽;直接裁到一格会把右半截切掉(┌ 只剩左边一竖)。
-            // 这类字形横向压缩到格宽,保持行/列连线连续。
-            let squeeze = !cell.wide && adv > gw && gw_src > 0;
-            if squeeze {
-                for gy in 0..g.h as usize {
-                    let cy = y_off + gy as isize;
-                    if cy < 0 || cy >= ch as isize {
-                        continue;
-                    }
-                    let src_row = gy * gw_src;
-                    let line = base + cy as usize * bw;
-                    for dx in 0..gw {
-                        let sx = dx.saturating_mul(gw_src) / gw;
-                        let mut a = if sx < gw_src { g.alpha[src_row + sx] as u32 } else { 0 };
-                        if a == 0 {
-                            continue;
-                        }
-                        if dim_scale == 1 {
-                            a /= 2;
-                        }
-                        let px = x0 + dx;
-                        if px < bw {
-                            self.band[line + px] = alpha_blend(fg, bg, a);
-                        }
-                    }
-                }
-                drew = true;
-            } else {
-                for gy in 0..g.h as usize {
-                    let cy = y_off + gy as isize;
-                    if cy < 0 || cy >= ch as isize {
-                        continue;
-                    }
-                    // 合成斜体:以基线为轴右倾(顶部右移、下降部左移)。
-                    let shear = if italic { ((self.baseline as isize - cy) * 2) / 10 } else { 0 };
-                    let src = gy * gw_src;
-                    let line = base + cy as usize * bw;
-                    for x in 0..sw {
-                        let mut a = if x < gw_src { g.alpha[src + x] as u32 } else { 0 };
-                        // 合成粗体:把左邻像素的 3/4 覆盖叠到当前像素(向右增粗)。
-                        if bold && x > 0 && x - 1 < gw_src {
-                            a = a.max((g.alpha[src + x - 1] as u32) * 3 / 4);
-                        }
-                        if a == 0 {
-                            continue;
-                        }
-                        if dim_scale == 1 {
-                            a /= 2;
-                        }
-                        let px = pen + x as isize + shear;
-                        if px < cell_l || px >= cell_r || px < 0 {
-                            continue;
-                        }
-                        let px = px as usize;
-                        if px < bw {
-                            self.band[line + px] = alpha_blend(fg, bg, a);
-                        }
-                    }
-                }
-                drew = true;
-            }
+            let baseline = self.baseline as isize;
+            let st = crate::fb::GlyphStyle {
+                fg,
+                bg,
+                bold: cell.style.bold,
+                italic: cell.style.italic,
+                dim: dim_scale == 1,
+                squeeze: !cell.wide && adv > gw && gw_src > 0,
+            };
+            let mut cv = crate::fb::Canvas {
+                buf: &mut self.band,
+                stride: bw,
+                clip_w: bw,
+                clip_h: ch,
+                row_base: base,
+            };
+            cv.glyph(g, pen, baseline, x0, gw, &st);
+            drew = true;
             // 组合符:零宽,叠加在基字原点,不占新格。
+            let cst = crate::fb::GlyphStyle { fg, bg, ..Default::default() };
             for &cc in &cell.comb[..cell.ncomb as usize] {
                 let Some(cg) = font::glyph(cc) else { continue };
                 if cg.w == 0 {
                     continue;
                 }
                 let cpen = x0 as isize + pad as isize + cg.xbearing as isize;
-                let cy_off = self.baseline as isize - cg.top as isize;
-                for gy in 0..cg.h as usize {
-                    let cy = cy_off + gy as isize;
-                    if cy < 0 || cy >= ch as isize {
-                        continue;
-                    }
-                    let line = base + cy as usize * bw;
-                    for x in 0..cg.w as usize {
-                        let mut a = cg.alpha[gy * cg.w as usize + x] as u32;
-                        if a == 0 {
-                            continue;
-                        }
-                        if dim_scale == 1 {
-                            a /= 2;
-                        }
-                        let px = cpen + x as isize;
-                        if px < cell_l || px >= cell_r || px < 0 {
-                            continue;
-                        }
-                        let px = px as usize;
-                        if px < bw {
-                            self.band[line + px] = alpha_blend(fg, bg, a);
-                        }
-                    }
-                }
+                cv.glyph(&cg, cpen, baseline, x0, gw, &cst);
             }
         }
         // blank:cmap 有该码点但轮廓为空(Unicode 空格/零宽/组合符),
@@ -1008,65 +950,88 @@ impl Ucr {
         self.default_bg
     }
 
-    /// 指针合成到屏幕:draw=true 叠加箭头,false 还原带内容。
-    /// 影子带永远不含指针(合成顺序:内容 → 选区 → 指针 → 光标),
-    /// 因此对同一位置反复调用是幂等的:base 始终是干净的内容像素。
-    fn overlay_pointer(&mut self, pos: (usize, usize), draw: bool) {
-        let (w, h) = self.pointer_size();
-        let (px, py) = pos;
-        if px + w > self.fb_w || py + h > self.fb_h {
+    /// 指针合成到屏幕：按 `band` 影子内容重算矩形像素，一次 blit 上屏。
+    ///
+    /// 影子带（band）永远**不含**指针像素（合成顺序：内容 → 选区 →
+    /// 指针 → 键盘光标），所以任何位置都以 band 为基准重算：移动、隐藏、
+    /// 以及内容在指针下重绘，都不会留下残影，也不需要"保存/恢复背景"。
+    fn compose_pointer_rect(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        new: Option<(usize, usize)>,
+    ) {
+        let x1 = x1.min(self.fb_w);
+        let y1 = y1.min(self.fb_h);
+        if x1 <= x0 || y1 <= y0 {
             return;
         }
+        let (pw, ph) = self.pointer_size();
         let ps = self.scale.clamp(1, 2);
-        let mut pix = alloc::vec![0u32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let sx = px + x;
-                let sy = py + y;
+        let (uw, uh) = (x1 - x0, y1 - y0);
+        let mut pix = alloc::vec![0u32; uw * uh];
+        for y in 0..uh {
+            let sy = y0 + y;
+            for x in 0..uw {
+                let sx = x0 + x;
                 let base = self.band_pixel(sx, sy);
                 let mut c = base;
-                if draw {
-                    // 掩码是 ASCII 字符 '1'/'2'(字号缩放后逐块放大)。
-                    let m = PTR_MASK[(y / ps).min(PTR_H - 1)][(x / ps).min(PTR_W - 1)];
-                    match m {
-                        b'1' => c = 0xFFFFFF,
-                        b'2' => c = 0x000000,
-                        _ => {}
-                    }
-                    // 键盘光标最后画:指针像素让位给光标格。
-                    if self.in_cursor_cell(sx, sy) {
-                        c = base;
+                if let Some((px, py)) = new {
+                    if sx >= px && sy >= py && sx < px + pw && sy < py + ph {
+                        // 掩码是 ASCII '1'(填充)/'2'(描边)，随字号逐块放大。
+                        let m = PTR_MASK[((sy - py) / ps).min(PTR_H - 1)]
+                            [((sx - px) / ps).min(PTR_W - 1)];
+                        match m {
+                            b'1' => c = 0xFFFFFF,
+                            b'2' => c = 0x000000,
+                            _ => {}
+                        }
+                        // 键盘光标最后画：指针像素让位给光标格。
+                        if self.in_cursor_cell(sx, sy) {
+                            c = base;
+                        }
                     }
                 }
-                pix[y * w + x] = c;
+                pix[y * uw + x] = c;
             }
         }
         unsafe {
-            let _ = fb_blit(px as u32, py as u32, w as u32, h as u32, pix.as_ptr());
+            let _ = fb_blit(x0 as u32, y0 as u32, uw as u32, uh as u32, pix.as_ptr());
         }
     }
 
-    /// 指针状态同步:擦旧位置、画新位置(或按开关隐藏)。
+    /// 指针状态同步（用户态 console 渲染器自己的软件指针）。
+    ///
+    /// 数据面：usbmouse 绝对报表 → console_mouse → 本函数。只重合成
+    /// 旧/新指针覆盖的像素，不重画整屏、不碰 framebuffer 其它区域。
+    ///
+    /// **必须一次 blit 完成**"擦旧 + 画新"：后端可能是翻页双缓冲
+    /// （SET_SCANOUT），两次 blit 会落在不同缓冲上，擦除只改到后台，
+    /// 显示屏上前一帧的箭头会残留成"幽灵指针"。
     fn sync_pointer(&mut self) {
-        if !self.ptr_on {
-            if let Some(old) = self.ptr_drawn.take() {
-                self.overlay_pointer(old, false);
-            }
+        let new = if self.ptr_on { self.ptr_pos } else { None };
+        let old = self.ptr_drawn;
+        if old == new {
             return;
         }
-        let Some(new) = self.ptr_pos else {
-            if let Some(old) = self.ptr_drawn.take() {
-                self.overlay_pointer(old, false);
-            }
-            return;
+        self.ptr_drawn = new;
+        let (w, h) = self.pointer_size();
+        let (ox, oy) = old.unwrap_or((0, 0));
+        let (nx, ny) = new.unwrap_or((0, 0));
+        let (ux0, uy0, ux1, uy1) = match (old, new) {
+            (None, None) => return,
+            (None, Some((px, py))) => (px, py, px + w, py + h),
+            (Some((px, py)), None) => (px, py, px + w, py + h),
+            (Some((ox, oy)), Some((px, py))) => (
+                ox.min(px),
+                oy.min(py),
+                (ox + w).max(px + w),
+                (oy + h).max(py + h),
+            ),
         };
-        if let Some(old) = self.ptr_drawn {
-            if old != new {
-                self.overlay_pointer(old, false);
-            }
-        }
-        self.overlay_pointer(new, true);
-        self.ptr_drawn = Some(new);
+        self.compose_pointer_rect(ux0, uy0, ux1, uy1, new);
     }
 
     fn sel_ensure(&mut self) {
@@ -1141,6 +1106,7 @@ impl Ucr {
         let prev = self.flushed_row;
         self.dirty[prev] = true;
         self.dirty[self.row] = true;
+        let mut painted: Option<(usize, usize)> = None;
         if self.full_redraw {
             // 整带按 cell 重合成后一次上屏。不做"延迟合并":控制台是被动
             // 渲染器,输出停止后没有后续写触发补刷,全屏应用(编辑器)会
@@ -1152,6 +1118,7 @@ impl Ucr {
             }
             self.blit_rows(0, self.rows);
             self.full_redraw = false;
+            painted = Some((0, self.rows));
         } else {
             let mut r = 0;
             while r < self.rows {
@@ -1166,11 +1133,24 @@ impl Ucr {
                     r += 1;
                 }
                 self.blit_rows(r0, r);
+                painted = Some(match painted {
+                    Some((a, b)) => (a.min(r0), b.max(r)),
+                    None => (r0, r),
+                });
             }
         }
         self.flushed_row = self.row;
         // 指针是最后叠加的一层(但键盘光标仍优先,见 in_cursor_cell)。
-        // flush 可能用内容覆盖掉指针所占的脏行,这里统一重画。
+        // 内容 blit 只有在与指针盒**相交**时才可能盖掉指针像素：只有这种
+        // 情况才强制重合成，避免每次文本刷新都多一次指针 present。
+        if let (Some((a, b)), Some((_, py))) = (painted, self.ptr_pos) {
+            let (_, ph) = self.pointer_size();
+            let y0 = self.margin + a * self.cell_h;
+            let y1 = self.margin + b * self.cell_h;
+            if py < y1 && py + ph > y0 {
+                self.ptr_drawn = None;
+            }
+        }
         self.sync_pointer();
     }
 
@@ -1395,17 +1375,26 @@ impl Ucr {
         }
         let wide = font::char_is_wide(ch);
         if self.col >= self.cols {
-            self.col = 0;
-            self.row += 1;
-            if self.row >= self.rows {
-                self.scroll();
+            if self.autowrap {
+                self.col = 0;
+                self.row += 1;
+                if self.row >= self.rows {
+                    self.scroll();
+                }
+            } else {
+                // DECAWM off:停在最后一列原地覆盖,不换行、不滚动。
+                self.col = self.cols.saturating_sub(1);
             }
         }
         if wide && self.col + 1 >= self.cols {
-            self.col = 0;
-            self.row += 1;
-            if self.row >= self.rows {
-                self.scroll();
+            if self.autowrap {
+                self.col = 0;
+                self.row += 1;
+                if self.row >= self.rows {
+                    self.scroll();
+                }
+            } else {
+                self.col = self.cols.saturating_sub(2);
             }
         }
         let style = self.style;
@@ -1793,6 +1782,15 @@ impl Ucr {
             return 0;
         }
 
+        // 滚轮：应用**没有**开启鼠标上报时滚动回滚视图（标准 xterm 行为）。
+        // dz>0 = 滚轮向上 = 看更早的历史。每格 3 行；到顶/到底自然夹住。
+        if dz != 0 {
+            self.mouse_btn = btn;
+            self.mouse_cell = (row, col);
+            self.scroll_view(0, dz as i32 * 3, false);
+            return 0;
+        }
+
         // 选择:左键按下/拖动/松开;右键取消。
         let left = btn & 1 != 0;
         let was_left = prev & 1 != 0;
@@ -1940,6 +1938,12 @@ impl Ucr {
             b'H' | b'f' => {
                 let r = self.ansi.get_param(0, 1).saturating_sub(1).min(self.rows - 1);
                 let c = self.ansi.get_param(1, 1).saturating_sub(1).min(self.cols - 1);
+                // 光标换行必须重绘旧行：否则上一格的块光标留在屏幕上，
+                // 出现"两个光标"（全屏 TUI 每帧都定位光标，必然触发）。
+                if r != self.row {
+                    self.dirty[self.row] = true;
+                    self.dirty[r] = true;
+                }
                 self.row = r;
                 self.col = c;
             }
@@ -1954,11 +1958,19 @@ impl Ucr {
             }
             b'C' => {
                 let n = self.ansi.get_param_opt(0).unwrap_or(1);
-                self.col = (self.col + n).min(self.cols - 1);
+                let next = (self.col + n).min(self.cols - 1);
+                if next != self.col {
+                    self.dirty[self.row] = true;
+                }
+                self.col = next;
             }
             b'D' => {
                 let n = self.ansi.get_param_opt(0).unwrap_or(1);
-                self.col = self.col.saturating_sub(n);
+                let next = self.col.saturating_sub(n);
+                if next != self.col {
+                    self.dirty[self.row] = true;
+                }
+                self.col = next;
             }
             b'm' => {
                 // 完整 SGR 语义在 concore(AnsiParser::apply_sgr)。
@@ -2081,6 +2093,7 @@ impl Ucr {
                     Some(47) | Some(1049) => self.alt_screen_exit(),
                     Some(1000) | Some(1002) | Some(1003) => self.mouse_mode = 0,
                     Some(1006) => self.mouse_sgr = false,
+                    Some(7) => self.autowrap = false,
                     _ => {}
                 }
             }
@@ -2096,6 +2109,7 @@ impl Ucr {
                     Some(1002) => self.mouse_mode = 2,
                     Some(1003) => self.mouse_mode = 3,
                     Some(1006) => self.mouse_sgr = true,
+                    Some(7) => self.autowrap = true,
                     _ => {}
                 }
             }
@@ -2279,6 +2293,8 @@ pub extern "C" fn console_scroll(pages: i32, lines: i32) -> isize {
 
 /// 鼠标事件(x/y 为 0..0x7FFF 绝对坐标;btn bit0 左/1 中/2 右;dz 滚轮)。
 /// 返回 1=已产生上报序列(在 console_reply 里),2=选区完成需要复制,0=无。
+/// 指针合并不在这里做：一轮 60+ 条报表只应 present 一次，由调用方在
+/// 排空本轮报表后调用 `console_pointer_sync`。
 #[no_mangle]
 pub extern "C" fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize {
     unsafe {
@@ -2286,10 +2302,17 @@ pub extern "C" fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize {
         let px = x as usize * ucr.fb_w.max(1) / 0x7FFF;
         let py = y as usize * ucr.fb_h.max(1) / 0x7FFF;
         ucr.set_pointer_px(px, py);
-        let r = ucr.mouse_dispatch(x, y, btn, dz) as isize;
-        // 事件处理(可能整屏重绘)之后再叠指针,保证指针不被内容擦掉。
+        ucr.mouse_dispatch(x, y, btn, dz) as isize
+    }
+}
+
+/// 指针上屏（每轮鼠标报表排空后调用一次）。返回 1=已接管,0=未接管。
+#[no_mangle]
+pub extern "C" fn console_pointer_sync() -> isize {
+    unsafe {
+        let Some(ucr) = UCR.as_mut() else { return 0 };
         ucr.sync_pointer();
-        r
+        1
     }
 }
 

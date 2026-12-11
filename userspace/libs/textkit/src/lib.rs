@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod event;
+pub mod form;
 pub mod frame;
 pub mod i18n;
 pub mod style;
@@ -13,8 +14,9 @@ pub mod term;
 pub mod text;
 pub mod widgets;
 
-pub use app::{App, Screen, UiEvent, ViewState};
+pub use app::{App, ConfirmDefault, PromptCheck, Screen, UiEvent, ViewState};
 pub use event::{Event, Key, MouseEvent, MouseKind};
+pub use form::{Field, FieldAction, FieldKind, FieldRender, FieldTable};
 pub use frame::{Frame, Line, Rect, Span};
 pub use style::{Color, RenderMode, Style, Theme, Tone};
 pub use table::{Align, ColWidth, Column, Row, Table, TableRender};

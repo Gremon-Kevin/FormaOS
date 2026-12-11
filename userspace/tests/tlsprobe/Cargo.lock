@@ -11,6 +11,10 @@ name = "getrandom"
 version = "0.4.3"
 
 [[patch.unused]]
+name = "getrandom"
+version = "0.3.4"
+
+[[patch.unused]]
 name = "libc"
 version = "0.2.189"
 
@@ -21,12 +25,20 @@ version = "0.31.3"
 [[patch.unused]]
 name = "rustix"
 version = "1.1.4"
+
+[[patch.unused]]
+name = "uucore"
+version = "0.12.0"
 
 [[patch.unused]]
 name = "getrandom"
 version = "0.4.3"
 
 [[patch.unused]]
+name = "getrandom"
+version = "0.3.4"
+
+[[patch.unused]]
 name = "libc"
 version = "0.2.189"
 
@@ -37,3 +49,7 @@ version = "0.31.3"
 [[patch.unused]]
 name = "rustix"
 version = "1.1.4"
+
+[[patch.unused]]
+name = "uucore"
+version = "0.12.0"

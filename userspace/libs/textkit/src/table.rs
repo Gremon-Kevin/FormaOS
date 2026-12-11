@@ -103,7 +103,7 @@ impl Table {
             columns,
             rows: Vec::new(),
             header: true,
-            rule: false,
+            rule: true,
             indent: 2,
             empty: None,
         }

@@ -123,6 +123,7 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, length: size_t, prot: c_int, flags: c_int, fd: c_int, offset: off_t) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, length: size_t) -> c_int;
     pub fn mprotect(addr: *mut c_void, length: size_t, prot: c_int) -> c_int;
+    pub fn madvise(addr: *mut c_void, length: size_t, advice: c_int) -> c_int;
 
     pub fn sched_yield() -> c_int;
     pub fn sched_setscheduler(pid: pid_t, policy: c_int, param: *const sched_param) -> c_int;

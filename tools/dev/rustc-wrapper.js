@@ -1,6 +1,8 @@
 const fs = require('fs');
+const path = require('path');
 const { spawnSync } = require('child_process');
-const log = 'D:/formasrc/rustc_calls.log';
+// 日志落在本文件旁边，跟着仓库走（不写死盘符/用户名）。
+const log = path.join(__dirname, 'rustc_calls.log');
 const real = process.env.REAL_RUSTC;
 const args = process.argv.slice(3); // cargo invokes: wrapper <real-rustc> <args...>
 const isStd = args.some(a => a.includes('libstd'));

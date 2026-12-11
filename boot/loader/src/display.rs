@@ -3,8 +3,11 @@
 //! 使用 UefiDisplay 作为统一渲染表面（双缓冲）。
 //! 文本使用 embedded-graphics 高质量等宽字体，图标使用预渲染 SVG 光栅图。
 
+use uefi::boot::ScopedProtocol;
 use uefi::prelude::*;
-use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{
+    BltOp, BltPixel, BltRegion, GraphicsOutput, ModeInfo, PixelFormat,
+};
 
 use embedded_graphics::mono_font::{ascii::FONT_10X20, ascii::FONT_6X12, MonoFont, MonoTextStyle};
 use embedded_graphics::pixelcolor::Rgb888;
@@ -20,35 +23,62 @@ use alloc::vec::Vec;
 /// GOP-aware double buffer. The visible width can be smaller than the
 /// scanline stride; the buffer must therefore include the padding pixels.
 struct FrameDisplay {
+    /// Linear framebuffer base. Null for `PixelFormat::BltOnly`: that mode
+    /// has no CPU-accessible scanout memory, so presents must go through
+    /// `GraphicsOutput::blt`.
     fb_ptr: *mut u8,
     buffer: Vec<u8>,
     stride: usize,
     bytes_per_pixel: usize,
     width: usize,
     height: usize,
-    /// GOP 像素格式:Bgr 屏内存字节序 [B,G,R,X],Rgb 屏 [R,G,B,X]。
-    bgr: bool,
+    layout: PixelLayout,
 }
 
-/// 按 GOP 像素格式打包 32 位像素。
+/// How a pixel is packed into the 32-bit GOP scanout word.
+#[derive(Clone, Copy)]
+enum PixelLayout {
+    /// Memory bytes [B, G, R, X].
+    Bgr,
+    /// Memory bytes [R, G, B, X].
+    Rgb,
+    /// Firmware-reported channel masks (UEFI PixelFormat::Bitmask).
+    Mask { r: u32, g: u32, b: u32 },
+}
+
+/// Scale an 8-bit channel into a contiguous bitfield.
+fn mask_channel(mask: u32, c: u8) -> u32 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = (mask >> shift).count_ones();
+    if bits >= 32 {
+        return (c as u32) << shift;
+    }
+    let max = (1u32 << bits) - 1;
+    (((c as u32) * max + 127) / 255) << shift
+}
+
+/// Pack a color into the scanout word for `layout`.
 ///
-/// 此前无条件按 BGR 写(`Rgb888::into_storage().to_le_bytes()`),在报告
-/// `PixelFormat::Rgb` 的实机上红蓝互换;QEMU/OVMF 报 Bgr,所以只在实机
-/// 暴露。内核与用户态 console 也用同一口径(见 kernel vga.rs /
-/// libsystem fbconsole.rs 的 resolve_color)。
-fn pack_pixel(color: Rgb888, bgr: bool) -> [u8; 4] {
-    if bgr {
-        [color.b(), color.g(), color.r(), 0]
-    } else {
-        [color.r(), color.g(), color.b(), 0]
+/// Rgb/Bgr have a fixed 32-bit layout. Bitmask modes are used by some real
+/// machines and must honour the firmware masks instead of assuming BGR.
+fn pack_pixel(color: Rgb888, layout: PixelLayout) -> [u8; 4] {
+    match layout {
+        PixelLayout::Bgr => [color.b(), color.g(), color.r(), 0],
+        PixelLayout::Rgb => [color.r(), color.g(), color.b(), 0],
+        PixelLayout::Mask { r, g, b } => {
+            let v = mask_channel(r, color.r())
+                | mask_channel(g, color.g())
+                | mask_channel(b, color.b());
+            v.to_le_bytes()
+        }
     }
 }
 
 impl FrameDisplay {
-    fn new(
-        mut fb: uefi::proto::console::gop::FrameBuffer,
-        info: uefi::proto::console::gop::ModeInfo,
-    ) -> Self {
+    fn new(fb_ptr: *mut u8, info: &ModeInfo, layout: PixelLayout) -> Self {
         let (width, height) = info.resolution();
         let reported = info.stride();
         // UEFI specifies stride in pixels per scanline. FrameBuffer::size()
@@ -61,19 +91,24 @@ impl FrameDisplay {
         let bytes_per_pixel = 4usize;
         let mut buffer = Vec::new();
         buffer.resize(stride.saturating_mul(height).saturating_mul(4), 0);
-        let bgr = matches!(info.pixel_format(), PixelFormat::Bgr);
         Self {
-            fb_ptr: fb.as_mut_ptr(),
+            fb_ptr,
             buffer,
             stride,
             bytes_per_pixel,
             width,
             height,
-            bgr,
+            layout,
         }
     }
 
-    fn flush(&self) {
+    /// Present the whole shadow buffer. `gop` is required only for Blt-only
+    /// modes; linear modes copy straight into the mapped scanout memory.
+    fn flush(&self, gop: &mut Option<ScopedProtocol<GraphicsOutput>>) {
+        if self.fb_ptr.is_null() {
+            self.blt(gop, 0, 0, self.width, self.height);
+            return;
+        }
         // Copy the complete stride, including alignment padding, row by row.
         unsafe {
             for y in 0..self.height {
@@ -87,13 +122,24 @@ impl FrameDisplay {
         }
     }
 
-    fn flush_region(&self, x: usize, y: usize, width: usize, height: usize) {
+    fn flush_region(
+        &self,
+        gop: &mut Option<ScopedProtocol<GraphicsOutput>>,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) {
         if x >= self.width || y >= self.height {
             return;
         }
         let width = width.min(self.width - x);
         let height = height.min(self.height - y);
         if width == 0 || height == 0 {
+            return;
+        }
+        if self.fb_ptr.is_null() {
+            self.blt(gop, x, y, width, height);
             return;
         }
         let bytes = width * 4;
@@ -109,27 +155,88 @@ impl FrameDisplay {
         }
     }
 
+    /// Upload a rectangle through GOP Blt. Blt pixels are always BGRX, which
+    /// is why Blt-only modes use `PixelLayout::Bgr` for the shadow buffer.
+    fn blt(
+        &self,
+        gop: &mut Option<ScopedProtocol<GraphicsOutput>>,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) {
+        let Some(gop) = gop.as_mut() else {
+            return;
+        };
+        let pixels = unsafe {
+            core::slice::from_raw_parts(
+                self.buffer.as_ptr() as *const BltPixel,
+                self.buffer.len() / 4,
+            )
+        };
+        let _ = gop.blt(BltOp::BufferToVideo {
+            buffer: pixels,
+            src: BltRegion::SubRectangle {
+                coords: (x, y),
+                px_stride: self.stride,
+            },
+            dest: (x, y),
+            dims: (width, height),
+        });
+    }
+
+    /// Decode the existing pixel at `offset` back to RGB for alpha blending.
+    fn read_pixel(&self, offset: usize) -> (u8, u8, u8) {
+        match self.layout {
+            PixelLayout::Bgr => (
+                self.buffer[offset + 2],
+                self.buffer[offset + 1],
+                self.buffer[offset],
+            ),
+            PixelLayout::Rgb => (
+                self.buffer[offset],
+                self.buffer[offset + 1],
+                self.buffer[offset + 2],
+            ),
+            PixelLayout::Mask { r, g, b } => {
+                let v = u32::from_le_bytes([
+                    self.buffer[offset],
+                    self.buffer[offset + 1],
+                    self.buffer[offset + 2],
+                    self.buffer[offset + 3],
+                ]);
+                let extract = |mask: u32| -> u8 {
+                    if mask == 0 {
+                        return 0;
+                    }
+                    let shift = mask.trailing_zeros();
+                    let bits = (mask >> shift).count_ones();
+                    let max = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
+                    let c = (v & mask) >> shift;
+                    ((c * 255 + max / 2) / max) as u8
+                };
+                (extract(r), extract(g), extract(b))
+            }
+        }
+    }
+
     fn blend_pixel(&mut self, x: usize, y: usize, color: Rgb888, alpha: u8) {
         if x >= self.width || y >= self.height || alpha == 0 {
             return;
         }
         let offset = (y * self.stride + x) * self.bytes_per_pixel;
         if alpha == 255 {
-            let px = pack_pixel(color, self.bgr);
+            let px = pack_pixel(color, self.layout);
             self.buffer[offset..offset + 4].copy_from_slice(&px);
             return;
         }
         let a = alpha as u32;
         let inv = 255 - a;
-        let (or, og, ob) = if self.bgr {
-            (self.buffer[offset + 2], self.buffer[offset + 1], self.buffer[offset])
-        } else {
-            (self.buffer[offset], self.buffer[offset + 1], self.buffer[offset + 2])
-        };
+        let (or, og, ob) = self.read_pixel(offset);
         let r = (or as u32 * inv + color.r() as u32 * a) / 255;
         let g = (og as u32 * inv + color.g() as u32 * a) / 255;
         let b = (ob as u32 * inv + color.b() as u32 * a) / 255;
-        let px = pack_pixel(Rgb888::new(r as u8, g as u8, b as u8), self.bgr);
+        let px = pack_pixel(Rgb888::new(r as u8, g as u8, b as u8), self.layout);
         self.buffer[offset..offset + 4].copy_from_slice(&px);
     }
 
@@ -183,7 +290,7 @@ impl DrawTarget for FrameDisplay {
                 continue;
             }
             let off = (y as usize * self.stride + x as usize) * self.bytes_per_pixel;
-            let px = pack_pixel(color, self.bgr);
+            let px = pack_pixel(color, self.layout);
             self.buffer[off..off + 4].copy_from_slice(&px);
         }
         Ok(())
@@ -200,6 +307,11 @@ pub struct Display {
     /// 每行像素数（stride），用于直接 framebuffer 访问
     pub fb_stride: u32,
     pub fb_format: u32,
+    /// GOP 只有 `BltOnly`（无可直写的线性帧缓冲）时为真：所有绘制仍然落到
+    /// shadow buffer，但不上屏（`gop` 为 `None`，`Blt` 直接返回），日志只走串口。
+    pub headless: bool,
+    /// Keep the exclusive GOP instance alive for Blt-only presents.
+    gop: Option<ScopedProtocol<GraphicsOutput>>,
     eg: Option<FrameDisplay>,
 }
 
@@ -215,6 +327,8 @@ impl Display {
             fb_height: 0,
             fb_stride: 0,
             fb_format: 0,
+            headless: false,
+            gop: None,
             eg: None,
         }
     }
@@ -224,16 +338,22 @@ impl Display {
         f(self.eg.as_mut().expect("Display not initialized"))
     }
 
-    /// 刷新双缓冲到真实 framebuffer
+    /// 刷新双缓冲到真实 framebuffer（线性映射或 GOP Blt）。
     pub fn flush(&mut self) {
-        self.with_eg(|eg| eg.flush());
+        let gop = &mut self.gop;
+        if let Some(eg) = self.eg.as_mut() {
+            eg.flush(gop);
+        }
     }
 
     /// Commit only the changed rectangle from the double buffer to GOP.
     pub fn flush_region(&mut self, x: i32, y: i32, width: usize, height: usize) {
         let x = x.max(0) as usize;
         let y = y.max(0) as usize;
-        self.with_eg(|eg| eg.flush_region(x, y, width, height));
+        let gop = &mut self.gop;
+        if let Some(eg) = self.eg.as_mut() {
+            eg.flush_region(gop, x, y, width, height);
+        }
     }
 
     pub fn capture_region(&mut self, x: i32, y: i32, width: usize, height: usize) -> Vec<u8> {
@@ -246,9 +366,13 @@ impl Display {
         });
     }
 
-    /// 将 [B, G, R, A] 颜色数组转为 Rgb888
-    fn bgra_to_rgb888(color: &[u8; 4]) -> Rgb888 {
-        Rgb888::new(color[2], color[1], color[0])
+    /// 将 [R, G, B, A] 颜色数组转为 Rgb888。
+    ///
+    /// The theme, menu literals and icon tints are all RGB. Treating them as
+    /// BGRA swapped red/blue (e.g. the blue selection marker rendered orange)
+    /// even though BGR *memory* packing is handled later by `pack_pixel`.
+    fn rgba_to_rgb888(color: &[u8; 4]) -> Rgb888 {
+        Rgb888::new(color[0], color[1], color[2])
     }
 
     pub fn init(&mut self, preferred_resolution: (usize, usize)) {
@@ -272,20 +396,64 @@ impl Display {
         self.fb_height = h as u32;
         self.fb_stride = mode_info.stride() as u32;
         let fmt = mode_info.pixel_format();
+        let layout = match fmt {
+            PixelFormat::Rgb => PixelLayout::Rgb,
+            PixelFormat::Bgr => PixelLayout::Bgr,
+            PixelFormat::Bitmask => {
+                let m = mode_info.pixel_bitmask().unwrap_or_default();
+                PixelLayout::Mask {
+                    r: m.red,
+                    g: m.green,
+                    b: m.blue,
+                }
+            }
+            // Blt pixels are BGRX by definition.
+            PixelFormat::BltOnly => PixelLayout::Bgr,
+        };
         // BltOnly (virtio-gpu native) has no CPU-accessible linear fb;
-        // uefi-rs frame_buffer() panics on it. Skip fb mapping; the kernel
-        // sets up its own virtio scanout resource anyway.
-        let (fb_base, fb_size, eg) = if matches!(fmt, PixelFormat::Rgb | PixelFormat::Bgr) {
-            let mut fb = gop.frame_buffer();
-            (fb.as_mut_ptr() as u64, fb.size(), Some(FrameDisplay::new(fb, mode_info)))
-        } else {
-            (0u64, 0usize, None)
+        // uefi-rs frame_buffer() panics on it. Keep the GOP protocol open and
+        // present through Blt instead. Bitmask modes are linear but need the
+        // firmware's channel masks (pack_pixel handles them).
+        let (fb_base, fb_size, eg) = match fmt {
+            PixelFormat::Rgb | PixelFormat::Bgr | PixelFormat::Bitmask => {
+                let mut fb = gop.frame_buffer();
+                let ptr = fb.as_mut_ptr();
+                (
+                    ptr as u64,
+                    fb.size(),
+                    Some(FrameDisplay::new(ptr, &mode_info, layout)),
+                )
+            }
+            PixelFormat::BltOnly => (
+                0u64,
+                0usize,
+                Some(FrameDisplay::new(core::ptr::null_mut(), &mode_info, layout)),
+            ),
         };
         self.fb_size = fb_size;
         self.fb_format = match fmt {
             PixelFormat::Rgb => crate::bootinfo::PIXEL_FORMAT_RGB,
             PixelFormat::Bgr => crate::bootinfo::PIXEL_FORMAT_BGR,
-            PixelFormat::Bitmask | PixelFormat::BltOnly => 0,
+            // BootInfo has no mask field. Only hand the kernel a linear
+            // framebuffer when the masks match one of its two layouts.
+            PixelFormat::Bitmask => match mode_info.pixel_bitmask() {
+                Some(m)
+                    if m.red == 0x0000_00FF
+                        && m.green == 0x0000_FF00
+                        && m.blue == 0x00FF_0000 =>
+                {
+                    crate::bootinfo::PIXEL_FORMAT_RGB
+                }
+                Some(m)
+                    if m.red == 0x00FF_0000
+                        && m.green == 0x0000_FF00
+                        && m.blue == 0x0000_00FF =>
+                {
+                    crate::bootinfo::PIXEL_FORMAT_BGR
+                }
+                _ => 0,
+            },
+            PixelFormat::BltOnly => 0,
         };
         self.fb_base = fb_base;
         log::info!("GOP framebuffer_base={:#x}", self.fb_base);
@@ -297,12 +465,24 @@ impl Display {
             fb_size,
             fmt
         );
+        // ── BltOnly（virtio-gpu 原生）不上屏 ─────────────────────────────
+        // 这种模式没有可 CPU 直写的线性帧缓冲，每次画字都要走一次 `Blt`
+        // （宿主侧 = 一次 virtio 提交 + 一次拷贝）。实测（WHPX，1920×1080）
+        // 开机路径因此要多付近 300s（8.5s → 298s）。loader 的画布本来只是
+        // 给人看的启动日志，所以这里直接**丢掉 GOP 句柄**：所有 draw 调用
+        // 仍然写进内存里的 shadow buffer，`flush` 的 Blt 变成空操作，日志
+        // 只走串口。屏幕会在 virtio_gpu.kmod 接管后从 2D 扫描资源亮起来。
+        self.headless = matches!(fmt, PixelFormat::BltOnly);
+        if self.headless {
+            log::info!("GOP BltOnly: no linear framebuffer, loader presents to serial only");
+        }
         self.eg = eg;
+        self.gop = if self.headless { None } else { Some(gop) };
     }
 
     /// 填充矩形（使用 embedded-graphics Rectangle 原语）
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: &[u8; 4]) {
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         let fw = self.fb_width as usize;
         let fh = self.fb_height as usize;
         if x >= fw || y >= fh {
@@ -360,7 +540,7 @@ impl Display {
         }
         let w = (x + w).min(fw) - x;
         let h = (y + h).min(fh) - y;
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         self.with_eg(|eg| {
             for row in 0..h {
                 for col in 0..w {
@@ -446,7 +626,7 @@ impl Display {
         let w = (x + w).min(fw) - x;
         let h = (y + h).min(fh) - y;
         let alpha = color[3];
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         self.with_eg(|eg| {
             let rr = r as i32 * r as i32;
             for row in 0..h {
@@ -546,7 +726,7 @@ impl Display {
                 core::str::from_utf8(&text[..e.valid_up_to()]).unwrap_or("")
             }
         };
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         let style = MonoTextStyle::new(font, c);
         self.with_eg(|eg| {
             Text::new(s, Point::new(x as i32, y as i32), style)
@@ -609,7 +789,7 @@ impl Display {
             36,
             &[0xF7, 0xF8, 0xFA, 0xFF],
         );
-        let base = Self::bgra_to_rgb888(color);
+        let base = Self::rgba_to_rgb888(color);
         let fw = self.fb_width as i32;
         self.with_eg(|eg| {
             for d in 0..12 {
@@ -702,7 +882,7 @@ impl Display {
     /// 绘制预渲染 SVG 图标（build.rs 从 assets/icons/*.svg 生成）
     /// 支持运行时着色：将白色 SVG 像素替换为 `color`
     pub fn draw_icon_svg(&mut self, x: usize, y: usize, icon: &IconData, color: &[u8; 4]) {
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         self.with_eg(|eg| {
             for row in 0..icon.h as usize {
                 for col in 0..icon.w as usize {
@@ -729,7 +909,7 @@ impl Display {
             return self.draw_icon_svg(x, y, icon, color);
         }
         let scale = scale as usize;
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         let fw = self.fb_width as usize;
         let fh = self.fb_height as usize;
         self.with_eg(|eg| {
@@ -795,7 +975,7 @@ impl Display {
         if text.is_empty() {
             return;
         }
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         let mut cx = x as i32;
         for ch in text.chars() {
             if let Some(g) = font.glyph(ch) {
@@ -832,7 +1012,7 @@ impl Display {
         if text.is_empty() {
             return;
         }
-        let c = Self::bgra_to_rgb888(color);
+        let c = Self::rgba_to_rgb888(color);
         let mut cx = x as f32;
         let scale = 0.75_f32;
         for ch in text.chars() {

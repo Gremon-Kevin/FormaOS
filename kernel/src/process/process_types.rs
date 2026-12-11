@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 // 并写入 OUT_DIR/image_defaults.rs。build-script 在本沙箱无法以非主身份执行，
 // 因 OUT_DIR hash 不稳定，改为直接常量，取值与 image_config.json 保持一致。
 pub const DEFAULT_PATH: &[u8] =
-    b"/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/System/bin";
+    b"/Apps/system/sh:/Apps/system/sysmgr:/Apps/system/zsh:/Apps/system/fpm:/Apps/system/devmgr:/Apps/system/sudo:/Apps/system/su:/Apps/system/diskutils:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/tests";
 
 // -----------------------------------------------------------------------
 // Limits
@@ -24,6 +24,8 @@ pub const NSIG: usize = 64;
 // -----------------------------------------------------------------------
 pub const SIGKILL: u32 = 9; // cannot be caught or blocked
 pub const SIGSEGV: u32 = 11;
+/// 写无读端管道（POSIX：默认终止，忽略时 write 返回 EPIPE）。
+pub const SIGPIPE: u32 = 13;
 pub const SIGCHLD: u32 = 17;
 pub const SIGCONT: u32 = 18;
 pub const SIGSTOP: u32 = 19;
@@ -603,6 +605,9 @@ pub struct Process {
     /// pushes it as the handler's return address so the handler `ret`s into it,
     /// which then invokes sys_sigreturn to restore the interrupted context).
     pub sig_restorer: u64,
+    /// 自上次 `sigsuspend_hit()` 查询以来是否有真实 handler 被投递。
+    /// 用户态 `sigsuspend` 靠它判断“handler 已运行、应返回 EINTR”。
+    pub sigsuspend_hit: bool,
     /// 每个信号待投递的 `siginfo` 元数据（见 `SigInfo`）。标准信号不排队，
     /// 同号只保留最近一次；`sigqueue` 的值从这里进入 `siginfo_t.si_value`。
     pub sig_info: [SigInfo; NSIG],
@@ -695,6 +700,7 @@ impl Process {
             sig_blocked: 0,
             sig_handlers: [SIG_DFL; NSIG],
             sig_restorer: 0,
+            sigsuspend_hit: false,
         sig_info: [SigInfo::user(); NSIG],
         rt_queue: Vec::new(),
         locked: Vec::new(),

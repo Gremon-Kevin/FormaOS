@@ -3,8 +3,22 @@
 # 会在 cargo 配置期触发 target probe,而 probe 不带 -Zunstable-options,
 # 在 1.101.0-nightly 上报 "custom targets are unstable" 直接失败。
 
+# ---------------------------------------------------------------------------
+# 可移植性约定（重要）
+#   本文件随仓库分发，禁止出现任何机器相关的绝对路径
+#   （C:/msys64/...、D:/formasrc/...、/home/<user>/... 之类）。
+#   linker 只写**裸程序名**，由 PATH 解析：
+#     * build.js 每次调用 cargo 前会把 userspace/.cargo 和 MinGW bin
+#       前插到 PATH；
+#     * 同时 build.js 用 --config 把 x86_64-forma 的 linker 覆盖成
+#       仓库内 wrapper 的绝对路径，因此构建不依赖 PATH 的偶然顺序。
+# ---------------------------------------------------------------------------
 [target.x86_64-pc-windows-gnu]
-linker = "C:/msys64/mingw64/bin/gcc.exe"
+# 宿主链接器：PATH 上的 MinGW gcc（build.js 会自动前插 MinGW bin，
+# 也可用 FORMA_MINGW_BIN 指定目录）。不写死 C:/msys64。
+linker = "gcc"
 
 [target.x86_64-forma]
-linker = "D:/formasrc/userspace/.cargo/forma-lld-wrapper.exe"
+# Forma 链接器包装：-pie/-shared 归一、-lc→libsystem、-lcrypt 等都在
+# wrapper 内；源码见 forma-lld-wrapper.c（Windows 下用仓库带的 .exe）。
+linker = "forma-lld-wrapper.exe"

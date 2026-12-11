@@ -1,0 +1,32 @@
+[package]
+name = "files"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+# 界面样式一律走 ObjectUI DSL（.oui）：codegen 在编译期把 src/files_view.oui
+# 生成 view 函数，Rust 侧只提供数据与动作。
+objectui-bridge = { path = "../../../../objectui/crates/objectui-bridge" }
+objectui-codegen = { path = "../../../../objectui/crates/objectui-codegen" }
+# 真输入控件（TextInputState）在 kit 里：行内重命名用它，键入口/光标/IME
+# 都走 gpui 的输入通路（不是进程级原始字节 sink）。
+objectui-kit = { path = "../../../../objectui/crates/objectui-kit" }
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+# 主目录走账户库（和 terminal 读配置文件同一个来源）。
+libconfig = { path = "../../libs/libconfig" }
+
+[[bin]]
+name = "files"
+path = "src/main.rs"
+
+# AppKit 形态：UI 引擎已归 /System/lib（libobjectui_core.so / libobjectui_forma.so），
+# files 只发自己的代码（约 0.75 MB），不再产出 libfiles.so 那种"每 app 一个引擎"
+# 的 cdylib。
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

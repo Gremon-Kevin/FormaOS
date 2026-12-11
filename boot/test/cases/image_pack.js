@@ -9,7 +9,7 @@ module.exports = {
     const vm = new Vm();
     await vm.start();
 
-    await vm.line('ls /System/bin/sh');
+    await vm.line('ls /Apps/system/sh/sh');
     await vm.line('ls /Apps/system/tests');
     // 非 tty 的 ls 每行一项;wc -l 给出测试程序数量
     await vm.line('ls -1 /Apps/system/tests | wc -l');
@@ -19,7 +19,7 @@ module.exports = {
     noCrash(vm);
 
     // sh 本体(shfeat 的依赖)必须在
-    vgaHas(g, '/System/bin/sh');
+    vgaHas(g, '/Apps/system/sh/sh');
 
     // 关键测试程序:跨目录/不同构建目标各取几个
     const must = [

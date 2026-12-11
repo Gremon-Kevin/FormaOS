@@ -1,0 +1,11 @@
+[package]
+name = "dockd"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+log = "0.4"
+libc = { path = "../../libs/libc" }
+libsystem = { package = "libsystem-sys", path = "../../libs/libsystem/sys" }

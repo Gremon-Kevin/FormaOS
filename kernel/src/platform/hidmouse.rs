@@ -6,8 +6,9 @@
 //   [0]=按钮位(bit0=左 bit1=中 bit2=右) [1..2]=X LE16(0..0x7FFF)
 //   [3..4]=Y LE16 [5]=滚轮 dz [6..7]=0
 //
-// 消费者暂缺(图形合成器后续接入);devmgr 设备表以 Mouse 类登记,
-// 设备可见即为本阶段验收。数据面先行,渲染挂到显示合成层后零改动。
+// 内核只做**数据面**:把报表写进共享环，不解释、不消费、不画指针。
+// 消费者是用户态 console 服务（指针图标、滚轮回滚、选区、SGR 上报都在
+// 那里），所以改指针样式/滚轮步长不需要重启内核。
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,57 +41,6 @@ pub fn push_report(data: &[u8; 8]) {
         }
         tail = (tail + 8) & (MOS_BUF_SIZE as u32 - 1);
         core::ptr::write_volatile((ptr as *mut u32).add(1), tail);
-    }
-}
-
-/// 取环上最新一条报表(渲染侧只关心最新绝对位置;消费即推进 head)。
-/// 记录 8 字节可能跨环尾,按字节掩码读(与 push_report 对称)。
-pub fn latest() -> Option<(u16, u16, u8)> {
-    let frame = MOS_FRAME.load(Ordering::Acquire);
-    if frame == 0 {
-        return None;
-    }
-    let ptr = frame as *mut u8;
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
-        if tail == head {
-            return None;
-        }
-        let last = (tail + MOS_BUF_SIZE as u32 - 8) & (MOS_BUF_SIZE as u32 - 1);
-        let rd = |i: usize| {
-            core::ptr::read_volatile(ptr.add(HEADER + ((last as usize + i) & (MOS_BUF_SIZE - 1))))
-        };
-        let btn = rd(0);
-        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
-        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
-        core::ptr::write_volatile(ptr as *mut u32, tail); // 消费:head 推进到 tail
-        Some((x, y, btn))
-    }
-}
-
-/// 取环上最新一条报表但不推进 head(接管后 devmgr 只画指针,
-/// 由 tty 负责消费;数据在覆盖前仍有效)。
-pub fn peek_latest() -> Option<(u16, u16, u8)> {
-    let frame = MOS_FRAME.load(Ordering::Acquire);
-    if frame == 0 {
-        return None;
-    }
-    let ptr = frame as *mut u8;
-    unsafe {
-        let head = core::ptr::read_volatile(ptr as *const u32);
-        let tail = core::ptr::read_volatile((ptr as *const u32).add(1));
-        if tail == head {
-            return None;
-        }
-        let last = (tail + MOS_BUF_SIZE as u32 - 8) & (MOS_BUF_SIZE as u32 - 1);
-        let rd = |i: usize| {
-            core::ptr::read_volatile(ptr.add(HEADER + ((last as usize + i) & (MOS_BUF_SIZE - 1))))
-        };
-        let btn = rd(0);
-        let x = rd(1) as u16 | ((rd(2) as u16) << 8);
-        let y = rd(3) as u16 | ((rd(4) as u16) << 8);
-        Some((x, y, btn))
     }
 }
 

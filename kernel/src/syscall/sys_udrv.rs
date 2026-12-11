@@ -206,6 +206,9 @@ pub(super) fn sys_udrv_input_inject(kind: u64, ptr: u64, len: u64) -> i32 {
             let mut report = [0u8; 8];
             report[..len as usize].copy_from_slice(&buf[..len as usize]);
             crate::driver::hidmouse::push_report(&report);
+            // 指针移动同样要立刻叫醒合成器：它把"等消息 + 等键 + 等指针"
+            // 合成一个睡眠，靠的就是这类输入到达唤醒（见 ipc_port::input_wake）。
+            crate::syscall::wake_input_waiters();
             0
         }
         _ => EINVAL,
@@ -333,7 +336,8 @@ fn pci_bar(bus: u8, dev: u8, func: u8, index: u8) -> (u64, u32, bool) {
 }
 
 /// 把一段物理页映射进当前进程；`uc=true` 用于 MMIO。
-fn map_user_range(phys: u64, pages: usize, uc: bool) -> Option<u64> {
+/// `SYS_FB_MAP` 也走这里：帧缓冲是普通 RAM（GPU DMA 读），必须**可缓存**。
+pub(super) fn map_user_range(phys: u64, pages: usize, uc: bool) -> Option<u64> {
     let pid = crate::sched::current_pid();
     let base = {
         let procs = crate::process::table_locked();
@@ -454,7 +458,7 @@ pub(super) fn sys_udrv_device_claim(bdf: u64) -> i32 {
         name[..n].copy_from_slice(&p.name[..n]);
         // 身份校验：可执行文件 basename 必须等于策略名，防止 /Home 下
         // 一个同名二进制冒充驱动 claim 别人的设备（macOS 用签名身份，
-        // 这里用 `/State/services/<name>` / `/System/bin/<name>` 的路径身份）。
+        // 这里用 `/Apps/system/<name>/<name>` 的路径身份）。
         let base = p.exe.rsplit('/').next().unwrap_or("");
         (n, base.as_bytes() == &name[..n])
     }) {

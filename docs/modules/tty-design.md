@@ -1,7 +1,16 @@
 # tty/pty 子系统・完善方案
 
-> 基线：docs/modules/service-architecture.md（2026-09-11 锁定）。本文是 tty/pty 的完整设计，
+> 基线：docs/modules/service-architecture.md（2026-09-11 锁定）与
+> **gui-design.md v4.2（2026-12-03）**。本文是 tty/pty 的完整设计，
 > 覆盖 高性能 / 稳定 / 安全 / 可移植 / 开发便利 五项要求。改动本方案前先读基线。
+>
+> **v3 修订（2026-12-02）**：GUI 成为系统默认主交互，tty 不再是主入口，
+> 也不是显示控制台。tty 进程保留 pty 池与行规程，仅作**维护模式**的串口控制台
+> 与 `term` 应用的 pty 提供者。§1 的「控制台」职责移交给 `compd`（gui-design §4/§5）。
+>
+> **v3.2 补齐（2026-12-02）**：维护模式增第二入口——**恢复模式**（无串口设备时，
+> 内核最小显示路径 + 内置终端 + 本地认证，不经 tty 行规程），见 gui-design §4.4。
+> 同时锁屏位下沉内核（`SYS_SESSION_LOCK`），与 tty 无关，仅在此备注避免误读。
 
 ## 0. 设计目标映射
 
@@ -26,7 +35,7 @@
 
 &#x20;               │ read/write/ioctl            │ tty\_alloc\_pty (IPC)
 
-服务层       tty 进程（全局唯一：控制台 + pty 池 + 行规程 + 环形缓冲）
+服务层       tty 进程（全局唯一：pty 池 + 行规程 + 环形缓冲；维护模式下兼串口控制台）
 
 &#x20;               │ sys\_pty\_alloc / ioctl(TCGETS, TIOCGWINSZ)
 
@@ -51,9 +60,10 @@
 
 * **tty 进程是管理者不是所有者**：内核 pty 对象独立于 tty 进程存活；tty 崩溃只丢管理面。
 
-* 当前无 GUI，tty 即主入口；"GUI 崩溃后应急后备" 是未来定位。
+* **GUI 是默认主交互（v3，2026-12-02）**：正常态控制台显示归 `compd`，tty 不渲染像素、不占屏；
+  只在维护模式（串口）提供登录 shell。`term` 应用经 pty 池使用终端，pty 语义不变。
 
-## 2. 内核 pty 原语（新增 `kernel/src/vfs/pty.rs`）
+## 2. 内核 pty 原语（新增 `src/subsystem/vfs/pty.rs`）
 
 ### 2.1 对象模型
 
@@ -168,11 +178,11 @@ Free ────▶ OPEN ────────────────▶ CL
 ```
 tty 进程
 
-├─ 控制台 pty（槽位 0，恒驻）：kbdout 环是唯一输入源
+├─ 维护控制台 pty（槽位 0，仅维护模式启用）：kbdout 环是输入源
 
 │    输入线程：读 kbdout → 本地 termios 缓存 → 行规程 → write(master\[0])
 
-│    输出线程：read(master\[0]) → 输出变换（ONLCR）→ 写串口/帧缓冲渲染
+│    输出线程：read(master\[0]) → 输出变换（ONLCR）→ 写串口（正常态不写帧缓冲）
 
 ├─ pty 池（槽位 1..N）：收 IPC \`tty\_alloc\_pty()\` → 返回 master\_fd + /dev/pts/N
 
@@ -187,7 +197,8 @@ tty 进程
 
 
 
-* **kbdout 环从 login/sh 收回，tty 进程独占**。
+* **kbdout 环从 login/sh 收回，tty 进程独占（维护侧）**。GUI 键事件走独立的
+  `gui-kbd` 环（由 compd 消费），两条路径互不阻塞（见 `gui-design.md` §9）。
 
 * login/sh 不再 `mod kbd` / 直读 kbdout，改为标准 fd 读写（见 §5）。
 
@@ -245,7 +256,9 @@ services.conf 追加：
 &#x20; login  /System/bin/login  true      # 依赖 tty（argv=/dev/pts/0）
 ```
 
-启动顺序：devmgr → keybdmgr（按需，bindclass=keyboard）→ **tty**（依赖键盘）→ login。
+启动顺序（v3）：正常态 `devmgr → compd → sessiond`（GUI 主链，tty 不参与）；
+维护模式 `devmgr → keybdmgr → tty → login`（仅在 GUI 连续失败且有串口时启用）；
+**无串口设备则进恢复模式**（不拉起 tty，内核最小显示 + 内置终端，gui-design §4.4）。
 
 看门狗：WATCHDOG\_SERVICES=\[sysmgr, tty]（tty 由调度统计监控，stall 即 kill 重启）。
 
@@ -295,7 +308,7 @@ services.conf 追加：
 > **P0 / P1 已完成（2026-09-12 本地构建 + 串口直验）**：
 > - P0：`run_p0.py`（等 shell prompt 后运行 ptystress）——**10/10 全 PASS**：alloc /dev/pts/1、locked slave EACCES、unlock、master→slave、slave→master、close master→EOF、fork 阻塞读唤醒、EOF2（slave 全关→master read==0）、16KB 压力、乱序关闭 100 轮、**双 tty 防呆（console 槽位 0 EBUSY）**。
 > - P1：`run_p1_full.py`——**全 PASS**：login root/root → shell 可交互；**sendkey 注入 100 键 canonical 回显完整无丢键**；ps 多行输出完整无丢输出；pwd 正常；退格编辑（abcdef 退 3 格 + g → abcg）生效。
-> - 实现落点：内核 `kernel/src/ipc/pty.rs` + syscall 370（三参：path/max_len/flags，flags&1=console）+ `kernel/src/syscall/sys_fs.rs`（sys_read 三分支 waiter 模式）；用户态 `userspace/tty`（控制台 pty + kbdout 收编 + libtty 行规程 + ONLCR）+ `userspace/libtty`（no_std 行规程库）+ `userspace/login`、`userspace/sh`（迁移 /dev/pts/0 标准 fd）；init 看门狗纳入 tty。
+> - 实现落点：内核 `src/subsystem/ipc/pty.rs` + syscall 370（三参：path/max_len/flags，flags&1=console）+ `src/subsystem/syscall/sys_fs.rs`（sys_read 三分支 waiter 模式）；用户态 `userspace/tty`（控制台 pty + kbdout 收编 + libtty 行规程 + ONLCR）+ `userspace/libtty`（no_std 行规程库）+ `userspace/login`、`userspace/sh`（迁移 /dev/pts/0 标准 fd）；init 看门狗纳入 tty。
 > - 待办（P3 起）：多 pty IPC、崩溃恢复、安全回归、降权；P4 看门狗长跑。
 >
 > **P2 已完成（2026-09-13 本地构建 + 串口直验，`_verify_p2.py`）**：
@@ -345,39 +358,9 @@ services.conf 追加：
 
 * 多 tty 切换 / 虚拟控制台（内核只认槽位池，无 tty0/tty1 概念）
 
-* GUI 合成服务 / 显示驱动（基线锁定暂缓）
+* ~~GUI 合成服务 / 显示驱动（基线锁定暂缓）~~ → **v3 已开工**：见 `gui-design.md`
+  （compd 持有显示，tty 退为维护控制台；`term` 经 pty 池工作）
 
 * 终端流控、作业控制完整语义（v1 最小集，P2 增强）
 
 * 网络 pty（SSH 会话）—— 依赖 pty 池接口，未来 Terminal 应用接入
-
-## 13. 运行时字号（OSC 50）
-
-用户态 console（`libsystem::fbconsole`）支持 FormaOS 扩展序列：
-
-```
-ESC ] 50 ; scale=N BEL
-```
-
-`N=1..4` 时按比例重排字符网格（列/行、cell 尺寸、字体像素同步缩放，
-重排后清屏重绘）；`N=0` 恢复 boot 时的初始缩放。该序列由 tty 输出流
-解析，任何程序都能用；shell 内建 `fontsize 0|1..4` 只是它的便捷入口。
-
-初始网格尺寸由内核 `fb_info` 按 **framebuffer 实际像素尺寸**和当前 cell
-尺寸计算（不再固定 legacy 文本面的 80×24），保证全屏 TUI 能铺满窗口；
-UCR 接管后按该网格排版。字号不属于内核职责：内核仍只负责原始字节通道
-与帧缓冲，网格/字形全部在用户态 console 内完成。
-
-## 14. 全屏 TUI 鼠标
-
-鼠标上报属于 TUI 基础设施，不在每个程序里重复实现：
-
-- 共用 `userspace/libs/textkit`：进入 alternate screen 时发送
-  `?1003h`（含悬停移动）+ `?1006h`，退出时发送 `?1003l` + `?1006l`。
-- console 在鼠标上报模式下把点击/拖动/移动编码为 SGR
-  `ESC [ < b ; x ; y M|m` 写回 pty 输入侧；textkit 统一解析为
-  `Key::Mouse` / `MouseKind::{Press,Release,Drag,Move}`（0 基单元格坐标）。
-- `textkit::widgets::StatusBar` 给底栏按钮提供命中区域，`App::event`
-  把点击映射为对应 `Key`；列表行点击由 `App` 映射为 `UiEvent::Row`
-  或 `UiEvent::Open`（再次点击/双击）。
-- 未开启上报时，鼠标仍归 console 的选区/复制使用。

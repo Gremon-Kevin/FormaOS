@@ -52,6 +52,7 @@ fn send_cqe(port: u32, id: u64, result: i64, op: u8) {
         data: rec.to_vec(),
         caps: Vec::new(),
         band: 0,
+        sender: 0,
     };
     let _ = crate::ipc_port::port_enqueue(port, msg);
 }

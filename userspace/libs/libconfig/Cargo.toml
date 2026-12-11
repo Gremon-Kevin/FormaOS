@@ -8,6 +8,7 @@ name = "libconfig"
 path = "src/lib.rs"
 
 [dependencies]
+libc = { path = "../libc" }
 
 [profile.release]
 opt-level = 3

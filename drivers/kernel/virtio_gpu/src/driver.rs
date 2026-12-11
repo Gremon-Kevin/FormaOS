@@ -10,8 +10,10 @@
 //!   * Scatter-gather ATTACH_BACKING with a kernel aperture for fragmented
 //!     framebuffers (contiguous allocation attempted first)
 //!   * Multi-scanout enumeration from GET_DISPLAY_INFO
-//!   * Hardware cursor (cursor virtqueue: CREATE_CURSOR / UPDATE_CURSOR /
-//!     MOVE_CURSOR) with a built-in arrow glyph
+//!   * Hardware cursor plane (cursor virtqueue: UPDATE_CURSOR) — implemented
+//!     but **not enabled**: QEMU's cursor plane lives in the display frontend
+//!     (invisible to screendump/VNC and some backends), so the pointer is a
+//!     software sprite composited by the current framebuffer owner.
 //!   * MSI-X interrupt delivery with LAPIC EOI, PIC INTx fallback
 //!   * Interrupt-driven used-ring draining
 //!   * Dirty-rectangle partial flush (per-cell rect accumulation)
@@ -118,6 +120,32 @@ const CMD_MOVE_CURSOR: u32 = 0x0301;
 // the first 128 bytes are the base EDID block.  We parse the preferred
 // detailed timing (descriptor 0-3) for a fallback resolution.
 const CMD_GET_EDID: u32 = 0x010a;
+// 3D / capset 面（virtio-gpu 1.0+；VENUS 还要求 CONTEXT_INIT feature）。
+const CMD_GET_CAPSET_INFO: u32 = 0x0108;
+const CMD_GET_CAPSET: u32 = 0x0109;
+// 0x010b 是 RESOURCE_ASSIGN_UUID；BLOB 从 0x010c 开始，MAP/UNMAP 在 0x0208/0x0209。
+const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
+const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
+const CMD_RESOURCE_MAP_BLOB: u32 = 0x0208;
+const CMD_RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+const CMD_CTX_CREATE: u32 = 0x0200;
+const CMD_CTX_DESTROY: u32 = 0x0201;
+const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+const CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const CMD_SUBMIT_3D: u32 = 0x0207;
+
+// virtio-gpu feature bits（低字）。
+const VIRTIO_GPU_F_VIRGL: u64 = 1 << 0;
+const VIRTIO_GPU_F_RESOURCE_BLOB: u64 = 1 << 3;
+const VIRTIO_GPU_F_CONTEXT_INIT: u64 = 1 << 4;
+/// venus（Vulkan-over-virtio）能力位。要它 host 才会认 venus capset /
+/// 建 venus 上下文；不协商时 QEMU 的 `venus=on` 等于没开。
+const VIRTIO_GPU_F_VENUS: u64 = 1 << 5;
+
+// capset id：host 报什么就是什么，这里只做标注用（venus 依 QEMU/virglrenderer 版本）。
+const CAPSET_VENUS: u32 = 4;
 const RESP_OK_BASE: u32 = 0x1100;
 const RESP_ERR_BASE: u32 = 0x1200;
 const EDID_BASE_BLOCK: usize = 128;
@@ -127,6 +155,9 @@ const MAX_EDID_DESCRIPTORS: usize = 4;
 const VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: u32 = 2;
 const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1; // cursor format
 const MAX_SCANOUTS: usize = 16;
+/// §6.28 独立 GPU 可见缓冲（gbuf）表大小：一块客户端 surface 一块，32 够
+/// 一个桌面塞满窗口（远超实际并发窗口数）。
+const GBUF_MAX: usize = 32;
 const CURSOR_MAX: usize = 64;
 // Software-cursor arrow glyph (11x11) shared by the hardware-cursor DMA
 // image and the software fallback renderer.
@@ -151,10 +182,65 @@ const DMA_LIMIT: u64 = 1u64 << 32;
 const MAX_RESOURCES: usize = 256;
 const RESOURCE_INVALID: u32 = 0;
 
+/// §6.28 一块 gbuf：客户端 shm 挂成的 2D 纹理资源。
+///
+/// 只做 **2D + guest backing**（与 §6.23 scanout 直挂同一机制）：宿主不需要
+/// virgl/blob 导出就能 `TRANSFER_TO_HOST_2D` 更新纹理。HOST3D_GUEST blob
+/// 留了位置（将来需要"host 侧 GPU 采样这张纹理"时才走），当前宿主建不出来，
+/// 与其写一条永远返回失败的假路径，不如明确不支持。
+#[derive(Clone, Copy)]
+struct Gbuf {
+    rid: u32,
+    w: u32,
+    h: u32,
+    /// 行跨度（**像素**，与 `TRANSFER_TO_HOST_2D` 的 offset 同一单位）。
+    stride: u32,
+    phys: u64,
+    bytes: usize,
+}
+
+impl Gbuf {
+    const EMPTY: Gbuf =
+        Gbuf { rid: RESOURCE_INVALID, w: 0, h: 0, stride: 0, phys: 0, bytes: 0 };
+}
+
 // Async submission: fence IDs track in-flight commands.  The control
 // virtqueue has QUEUE_SIZE descriptors; each submission consumes 2, so at
 // most QUEUE_SIZE/2 commands can be pending simultaneously.
 const MAX_PENDING_FENCES: usize = QUEUE_SIZE / 2;
+
+// ── 异步 FLUSH 槽 ─────────────────────────────────────────────────────────
+// `RESOURCE_FLUSH` 只让宿主把**已经 transfer 好**的纹理重画到扫描面，本身不读
+// 客机内存，所以没必要为它付一次同步往返（WHPX 下 = 一次 VM exit + 一次
+// used-ring 轮询）。这里给它 4 组独立的 cmd/resp DMA 缓冲：提交完就走，回执由
+// 下一次提交前的 `drain_used` 顺手收掉。槽全在飞时调用方退回同步提交，不丢帧。
+const FLUSH_ASYNC_SLOTS: usize = 4;
+/// 每槽 cmd 区起点（128B 一槽，`ResourceFlush` 只有 48B）。
+const FLUSH_SLOT_CMD_STRIDE: usize = 128;
+/// resp 区起点（页内 1024 之后，每槽 32B，够放 `CtrlHdr`）。
+const FLUSH_SLOT_RESP_OFF: usize = 1024;
+const FLUSH_SLOT_RESP_STRIDE: usize = 32;
+
+// ── 异步 TRANSFER 槽 ──────────────────────────────────────────────────────
+// `TRANSFER_TO_HOST_2D` 会**读客机内存**（扫描资源的 backing），所以它不能
+// 像 FLUSH 那样随便并发：正在被设备读的矩形，客机不能再写。这里给 3 个独立
+// cmd/resp 槽，把"提交"与"等待"解耦：
+//   * present 里只 build + kick，立刻返回（不再付一次 VM exit 的往返）；
+//   * 真正要写这块矩形之前（内核 `fb_blit` 入口的 prewrite 回调）再确认那条
+//     链已经回来。帧间隔 ~16ms ≫ 单条 transfer ~2ms，稳态下这个确认是零等待。
+// 槽全在飞时退回同步提交，不丢帧。
+const XFER_ASYNC_SLOTS: usize = 3;
+/// 异步 TRANSFER 总开关。**默认关**：2026-12-09 实测（WHPX，`pd` 分相）
+/// `tr` 从 2.5ms 降到 0.2ms、`xw`（写前确认）≈0，但拖动每帧反而从 9.35ms
+/// 升到 12.1ms——宿主那条 `TRANSFER` 拷贝与 `FLUSH` 重绘仍在同一个设备线程
+/// 里串行执行，排队只是把等待推到后面的帧；单槽更差（重叠变多、相互拖累）。
+/// 结论：在这台宿主上不值；等设备能跑在独立 iothread（或 blob 零拷贝可用）
+/// 再打开。
+const XFER_ASYNC: bool = false;
+/// cmd 区起点（128B 一槽，`TransferToHost2D` 只有 64B）。
+const XFER_SLOT_CMD_STRIDE: usize = 128;
+/// resp 区起点（页内 384 之后，每槽 32B）。
+const XFER_SLOT_RESP_OFF: usize = 384;
 
 // MSI-X multi-vector.  Vector 64 鈫?control queue, 65 鈫?cursor queue,
 // 66 鈫?config-change.  Each gets its own IDT stub and LAPIC EOI path.
@@ -394,6 +480,48 @@ fn hdr(ty: u32, fence_id: u64) -> CtrlHdr {
     CtrlHdr { hdr_type: ty, flags: 0, fence_id, ctx_id: 0, padding: 0 }
 }
 
+fn hdr_ctx(ty: u32, fence_id: u64, ctx_id: u32) -> CtrlHdr {
+    CtrlHdr { hdr_type: ty, flags: 0, fence_id, ctx_id, padding: 0 }
+}
+
+/// `GET_CAPSET_INFO`：host 用 capset_index 枚举它支持的 3D 上下文能力集。
+#[repr(C)]
+struct GetCapsetInfo {
+    hdr: CtrlHdr,
+    capset_index: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+struct GetCapsetInfoResp {
+    hdr: CtrlHdr,
+    capset_id: u32,
+    capset_max_version: u32,
+    capset_max_size: u32,
+    padding: u32,
+}
+
+/// `CTX_CREATE`：ctx_id 由 guest 分配；debug_name 固定 64 字节；
+/// context_init 置 0 表示“只建上下文、不要求 host 预初始化”。
+/// `CTX_CREATE`（virtio 规范字段顺序）：hdr、nlen、context_init、debug_name[64]。
+/// context_init 低 8 位是 capset id；0 表示普通 virgl 上下文。
+#[repr(C)]
+struct CtxCreate {
+    hdr: CtrlHdr,
+    nlen: u32,
+    context_init: u32,
+    debug_name: [u8; 64],
+}
+
+/// `SUBMIT_3D`：头部之后跟一段 command buffer；`size` 为 0 时就是
+/// “空 command buffer”提交（V1 验收项，不产生任何绘制）。
+#[repr(C)]
+struct Submit3D {
+    hdr: CtrlHdr,
+    size: u32,
+    padding: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Rect {
@@ -443,6 +571,91 @@ struct ResourceCreate2D {
     format: u32,
     width: u32,
     height: u32,
+}
+
+/// `RESOURCE_CREATE_3D`（0x0204）：virgl 设备上申明一张 3D 纹理资源。
+#[repr(C)]
+struct ResourceCreate3D {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    padding: u32,
+}
+
+/// `CTX_ATTACH_RESOURCE` / `CTX_DETACH_RESOURCE`（0x0202/0x0203）。
+#[repr(C)]
+struct CtxResource {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    padding: u32,
+}
+
+/// `TRANSFER_TO_HOST_3D`（0x0205）：以 (x,y,z,w,h,d) 盒子为单位上传。
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Box3D {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+}
+
+#[repr(C)]
+struct TransferToHost3D {
+    hdr: CtrlHdr,
+    b: Box3D,
+    offset: u64,
+    resource_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+// virgl 资源参数（PIPE_TEXTURE_2D / VIRGL_FORMAT_B8G8R8X8_UNORM / RENDER_TARGET）。
+const VIRGL_TARGET_TEXTURE_2D: u32 = 2;
+const VIRGL_BIND_RENDER_TARGET: u32 = 1 << 1;
+
+// BLOB（host3d）资源：blob_mem / blob_flags / create 结构。
+const BLOB_MEM_HOST3D_GUEST: u32 = 3;
+const BLOB_FLAG_USE_MAPPABLE: u32 = 1;
+
+/// `RESOURCE_CREATE_BLOB`（0x010c）。`blob_mem != HOST3D` 时后面紧跟
+/// `nr_entries` 个 `MemEntry`（同一 command buffer 内）。
+#[repr(C)]
+struct ResourceCreateBlob {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    blob_mem: u32,
+    blob_flags: u32,
+    nr_entries: u32,
+    blob_id: u64,
+    size: u64,
+}
+
+/// `SET_SCANOUT_BLOB`（0x010d）。
+#[repr(C)]
+struct SetScanoutBlob {
+    hdr: CtrlHdr,
+    r: Rect,
+    scanout_id: u32,
+    resource_id: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    padding: u32,
+    strides: [u32; 4],
+    offsets: [u32; 4],
 }
 
 #[repr(C)]
@@ -557,32 +770,34 @@ impl ScanoutResource {
     }
 }
 
-/// Resource ID bitmap allocator.  Bit `i` set 鈫?ID `(i+1)` is in use.
-/// ID 0 is reserved as the "no resource" sentinel and is never allocated.
+/// Resource ID allocator.  IDs are allocated **monotonically** and never
+/// reused, mirroring the Linux virtio-gpu driver's `virglhack`
+/// (`virtio_gpu_resource_id_get` in virtgpu_object.c): virglrenderer keeps
+/// per-handle state and mis-handles a handle that is created again after
+/// being unref'd (its `virgl_renderer_resource_create` then fails with
+/// EINVAL, and QEMU only surfaces it later as `illegal resource` on
+/// SET_SCANOUT, because `virgl_cmd_create_resource_2d/3d` ignore the
+/// return value).  `free` therefore only marks the end of the live range.
 struct ResourceAlloc {
-    bits: [u64; MAX_RESOURCES / 64],
+    next: u32,
 }
 impl ResourceAlloc {
     const fn new() -> Self {
-        ResourceAlloc { bits: [0; MAX_RESOURCES / 64] }
+        ResourceAlloc { next: 1 }
     }
     fn alloc(&mut self) -> Option<u32> {
-        for i in 0..self.bits.len() {
-            if self.bits[i] != !0u64 {
-                let bit = (!self.bits[i]).trailing_zeros() as usize;
-                self.bits[i] |= 1u64 << bit;
-                return Some((i * 64 + bit + 1) as u32);
-            }
+        // 进程级单调计数：Controller 会在 init() 重试时被重建，所以计数不能
+        // 只放在结构体里（否则 handle 又回到 1，被 virgl 拒绝）。与 Linux
+        // 驱动里的 `static atomic_t seqno` 一致。
+        static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+        let id = SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if id as usize >= MAX_RESOURCES {
+            return None;
         }
-        None
+        self.next = id + 1;
+        Some(id)
     }
-    fn free(&mut self, id: u32) {
-        if id == 0 {
-            return;
-        }
-        let idx = (id - 1) as usize;
-        self.bits[idx / 64] &= !(1u64 << (idx % 64));
-    }
+    fn free(&mut self, _id: u32) {}
 }
 
 /// Async completion tracker.  Each pending submission gets a fence ID;
@@ -653,6 +868,7 @@ struct Controller {
     fb_scatter: bool,   // true if aperture-mapped scatter-gather
     fb_aperture: usize, // VA base when scatter-gather
     fb_bytes: usize,
+    fb2_bytes: usize,   // size of the other half of the double buffer
     fb_va: *mut u32,
     fb_va2: *mut u32,    // second DMA buffer for double-buffering
     fb_phys2: u64,
@@ -677,33 +893,71 @@ struct Controller {
     cursor_pos_y: u32,
     cursor_visible: bool,
     cursor_hw_ok: bool,       // true if hardware cursor init succeeded
-    cursor_software: bool,   // true 鈫?render cursor in software on flush
     cursor_dma_phys: u64,
     cursor_dma_pages: usize,
     cursor_dma_va: *mut u32,
-    // software-cursor save/restore state
-    cursor_save: [u32; CURSOR_GLYPH * CURSOR_GLYPH],
-    cursor_save_valid: bool,
-    cursor_save_x: u32,
-    cursor_save_y: u32,
-    // dirty rectangle (accumulated by flush_rect callback)
-    dirty_min_x: u32,
-    dirty_min_y: u32,
-    dirty_max_x: u32,
-    dirty_max_y: u32,
-    dirty_valid: bool,
     // async submission (fence tracking)
     next_fence_id: u64,
     pending_fences: [PendingFence; MAX_PENDING_FENCES],
     // Map descriptor head index -> fence_id for pending async submits
     fence_map: [u64; QUEUE_SIZE],
+    // 异步 FLUSH：一页 DMA（4 槽 × cmd/resp），以及"槽是否在飞"与
+    // "desc 头 → 槽"两张表（回执回收时据此把槽还回来）。
+    flush_dma_phys: u64,
+    flush_dma_va: *mut u8,
+    flush_slot_busy: [bool; FLUSH_ASYNC_SLOTS],
+    flush_slot_of_head: [u8; QUEUE_SIZE],
+    flush_slot_rr: usize,
+    /// 异步 FLUSH 的统计：发射数 / 退回同步的次数（判断异步路径是否真在走；
+    /// 目前只写，留给 `shutdown`/串口诊断用）。
+    #[allow(dead_code)]
+    flush_async_count: u64,
+    #[allow(dead_code)]
+    flush_async_fallback: u64,
+    // 异步 TRANSFER：同样一页 DMA（3 槽 × cmd/resp），外加每槽"正在读哪个
+    // 矩形"——客机写这块矩形之前要先等它回来。
+    xfer_dma_phys: u64,
+    xfer_dma_va: *mut u8,
+    xfer_slot_busy: [bool; XFER_ASYNC_SLOTS],
+    xfer_slot_of_head: [u8; QUEUE_SIZE],
+    xfer_slot_rect: [Rect; XFER_ASYNC_SLOTS],
+    xfer_slot_rr: usize,
+    #[allow(dead_code)]
+    xfer_async_count: u64,
+    #[allow(dead_code)]
+    xfer_async_fallback: u64,
+    /// 设备回报非 OK 的 TRANSFER 次数（异步路径没有返回值可看，只能收链时查）。
+    #[allow(dead_code)]
+    xfer_errors: u64,
     // MSI-X multi-vector: [ctrl, cursor, config] vector numbers, 0 = unused
     msix_vectors: [usize; MSIX_NUM_VECTORS],
+    // virgl 3D context（0 表示没有）。**只用于离屏渲染**；scanout 恒为 2D
+    // （2026-12-06 解耦，见 `create_scanout_resource`）。
+    virgl_ctx: u32,
+    #[allow(dead_code)]
+    use_3d: bool,
+    /// host3d blob 路径开关，保留给将来的离屏资源；不参与上屏。
+    #[allow(dead_code)]
+    use_blob: bool,
+    /// §6.23 外部扫描源：scanout 0 现在指着**客户端 shm**（不是 fb）时，
+    /// 这里记它的资源 id 与行跨度；`RESOURCE_INVALID` = 没绑定。
+    ext_rid: u32,
+    ext_stride: u32,
+    ext_w: u32,
+    ext_h: u32,
+    /// §6.28 独立 gbuf 表（每块客户端缓冲一个资源，互不干扰）。
+    gbufs: [Gbuf; GBUF_MAX],
 }
 
 unsafe impl Send for Controller {}
 
 static VIRTIO_GPU: SpinLock<Option<Controller>> = SpinLock::new(None);
+
+// Latest cursor request. Mouse movement must never block on a long console
+// flush: producers store the newest position and a short try_lock applies it.
+const CURSOR_REQ_VALID: u64 = 1 << 49;
+const CURSOR_REQ_VISIBLE: u64 = 1 << 48;
+static CURSOR_REQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 // PCI config space access (0xCF8/0xCFC legacy mechanism)
@@ -1216,6 +1470,40 @@ unsafe fn drain_used(ctrl: &mut Controller) {
             }
             ctrl.fence_map[head_idx as usize] = 0; // clear mapping
         }
+        // 异步 FLUSH 的槽回收：这条链回来之后，那个槽的 cmd/resp 才能重用。
+        let slot = ctrl.flush_slot_of_head[head_idx as usize];
+        if slot != 0xFF {
+            if (slot as usize) < FLUSH_ASYNC_SLOTS {
+                ctrl.flush_slot_busy[slot as usize] = false;
+            }
+            ctrl.flush_slot_of_head[head_idx as usize] = 0xFF;
+        }
+        // 异步 TRANSFER 的槽回收。收链是**唯一**能看到设备回执的地方（异步
+        // 路径没有返回值可检查），所以顺手读一下 resp 头：非 OK 计一次错，
+        // 第一次和每 64 次打一行（TRANSFER 失败通常是 UUID 错/资源没 backing，
+        // 属于致命配置问题，不能静默）。
+        let xs = ctrl.xfer_slot_of_head[head_idx as usize];
+        if xs != 0xFF {
+            if (xs as usize) < XFER_ASYNC_SLOTS {
+                let resp = ctrl.xfer_dma_va
+                    .add(XFER_SLOT_RESP_OFF + (xs as usize) * FLUSH_SLOT_RESP_STRIDE)
+                    as *const CtrlHdr;
+                let ty = core::ptr::read_volatile(&(*resp).hdr_type);
+                if ty < RESP_OK_BASE || ty >= RESP_ERR_BASE {
+                    ctrl.xfer_errors += 1;
+                    if ctrl.xfer_errors == 1 || ctrl.xfer_errors % 64 == 0 {
+                        ksupport::idt::serial_hex_line(
+                            "[virtio-gpu] TRANSFER resp err=",
+                            ty as u64,
+                        );
+                    }
+                }
+                ctrl.xfer_slot_busy[xs as usize] = false;
+                ctrl.xfer_slot_rect[xs as usize] =
+                    Rect { x: 0, y: 0, width: 0, height: 0 };
+            }
+            ctrl.xfer_slot_of_head[head_idx as usize] = 0xFF;
+        }
         free_desc_chain(vq, head_idx);
         vq.last_used = vq.last_used.wrapping_add(1);
     }
@@ -1229,6 +1517,191 @@ unsafe fn drain_used(ctrl: &mut Controller) {
         // Cursor commands are synchronous (no fence) so just free.
         free_desc_chain(cvq, head_idx);
         cvq.last_used = cvq.last_used.wrapping_add(1);
+    }
+}
+
+// ── 异步 FLUSH ────────────────────────────────────────────────────────────
+
+/// 挑一个空闲的 FLUSH 槽；顺手收掉已经回来的链（非阻塞）。
+/// 返回 `None` 表示 4 个槽全在飞（调用方退回同步提交）。
+unsafe fn flush_slot_begin(ctrl: &mut Controller) -> Option<usize> {
+    drain_used(ctrl);
+    if ctrl.flush_dma_va.is_null() {
+        return None;
+    }
+    for i in 0..FLUSH_ASYNC_SLOTS {
+        let s = (ctrl.flush_slot_rr + i) % FLUSH_ASYNC_SLOTS;
+        if !ctrl.flush_slot_busy[s] {
+            ctrl.flush_slot_rr = (s + 1) % FLUSH_ASYNC_SLOTS;
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 该槽命令缓冲的用户可写指针（内核高半区别名，任意 CR3 都有效）。
+unsafe fn flush_slot_cmd(ctrl: &Controller, slot: usize) -> *mut u8 {
+    ctrl.flush_dma_va
+        .add(slot * FLUSH_SLOT_CMD_STRIDE)
+}
+
+/// 把槽里已经写好的命令发射出去，**不等回执**。
+unsafe fn flush_slot_kick(ctrl: &mut Controller, slot: usize, cmd_len: usize) -> bool {
+    let head = match alloc_desc(&mut ctrl.vq) {
+        Some(h) => h,
+        None => {
+            ctrl.flush_async_fallback += 1;
+            return false;
+        }
+    };
+    let resp_head = match alloc_desc(&mut ctrl.vq) {
+        Some(h) => h,
+        None => {
+            free_desc_chain(&mut ctrl.vq, head);
+            ctrl.flush_async_fallback += 1;
+            return false;
+        }
+    };
+    let cmd_phys = ctrl.flush_dma_phys + (slot * FLUSH_SLOT_CMD_STRIDE) as u64;
+    let resp_phys = ctrl.flush_dma_phys
+        + FLUSH_SLOT_RESP_OFF as u64
+        + (slot * FLUSH_SLOT_RESP_STRIDE) as u64;
+    (*ctrl.vq.desc.add(head as usize)).addr = cmd_phys;
+    (*ctrl.vq.desc.add(head as usize)).len = cmd_len as u32;
+    (*ctrl.vq.desc.add(head as usize)).flags = VRING_DESC_F_NEXT;
+    (*ctrl.vq.desc.add(head as usize)).next = resp_head;
+    (*ctrl.vq.desc.add(resp_head as usize)).addr = resp_phys;
+    (*ctrl.vq.desc.add(resp_head as usize)).len = core::mem::size_of::<CtrlHdr>() as u32;
+    (*ctrl.vq.desc.add(resp_head as usize)).flags = VRING_DESC_F_WRITE;
+    (*ctrl.vq.desc.add(resp_head as usize)).next = 0xFFFF;
+
+    let avail = &mut *ctrl.vq.avail;
+    let idx = ctrl.vq.avail_idx;
+    avail.ring[(idx as usize) % QUEUE_SIZE] = head;
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    avail.idx = idx.wrapping_add(1);
+    ctrl.vq.avail_idx = idx.wrapping_add(1);
+    ctrl.transport.notify_queue(0);
+
+    ctrl.flush_slot_busy[slot] = true;
+    ctrl.flush_slot_of_head[head as usize] = slot as u8;
+    ctrl.flush_async_count += 1;
+    true
+}
+
+// ── 异步 TRANSFER ──────────────────────────────────────────────────────────
+
+/// 该槽命令缓冲的指针（高半区直接映射别名，任意 CR3 都有效）。
+unsafe fn xfer_slot_cmd(ctrl: &Controller, slot: usize) -> *mut u8 {
+    ctrl.xfer_dma_va.add(slot * XFER_SLOT_CMD_STRIDE)
+}
+
+/// 挑一个空闲的 TRANSFER 槽；顺手收掉已经回来的链（非阻塞）。
+unsafe fn xfer_slot_begin(ctrl: &mut Controller) -> Option<usize> {
+    drain_used(ctrl);
+    if ctrl.xfer_dma_va.is_null() {
+        return None;
+    }
+    for i in 0..XFER_ASYNC_SLOTS {
+        let s = (ctrl.xfer_slot_rr + i) % XFER_ASYNC_SLOTS;
+        if !ctrl.xfer_slot_busy[s] {
+            ctrl.xfer_slot_rr = (s + 1) % XFER_ASYNC_SLOTS;
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// 把槽里写好的 TRANSFER 发射出去，**不等回执**，并记下它读的是哪个矩形。
+unsafe fn xfer_slot_kick(ctrl: &mut Controller, slot: usize, cmd_len: usize, r: Rect) -> bool {
+    // 回执区清零：设备只写 hdr_type，收链时据此判断成功/失败。
+    let resp = ctrl.xfer_dma_va.add(XFER_SLOT_RESP_OFF + slot * FLUSH_SLOT_RESP_STRIDE)
+        as *mut CtrlHdr;
+    core::ptr::write_volatile(&mut (*resp).hdr_type, 0);
+
+    let head = match alloc_desc(&mut ctrl.vq) {
+        Some(h) => h,
+        None => {
+            ctrl.xfer_async_fallback += 1;
+            return false;
+        }
+    };
+    let resp_head = match alloc_desc(&mut ctrl.vq) {
+        Some(h) => h,
+        None => {
+            free_desc_chain(&mut ctrl.vq, head);
+            ctrl.xfer_async_fallback += 1;
+            return false;
+        }
+    };
+    let cmd_phys = ctrl.xfer_dma_phys + (slot * XFER_SLOT_CMD_STRIDE) as u64;
+    let resp_phys = ctrl.xfer_dma_phys
+        + XFER_SLOT_RESP_OFF as u64
+        + (slot * FLUSH_SLOT_RESP_STRIDE) as u64;
+    (*ctrl.vq.desc.add(head as usize)).addr = cmd_phys;
+    (*ctrl.vq.desc.add(head as usize)).len = cmd_len as u32;
+    (*ctrl.vq.desc.add(head as usize)).flags = VRING_DESC_F_NEXT;
+    (*ctrl.vq.desc.add(head as usize)).next = resp_head;
+    (*ctrl.vq.desc.add(resp_head as usize)).addr = resp_phys;
+    (*ctrl.vq.desc.add(resp_head as usize)).len = core::mem::size_of::<CtrlHdr>() as u32;
+    (*ctrl.vq.desc.add(resp_head as usize)).flags = VRING_DESC_F_WRITE;
+    (*ctrl.vq.desc.add(resp_head as usize)).next = 0xFFFF;
+
+    let avail = &mut *ctrl.vq.avail;
+    let idx = ctrl.vq.avail_idx;
+    avail.ring[(idx as usize) % QUEUE_SIZE] = head;
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    avail.idx = idx.wrapping_add(1);
+    ctrl.vq.avail_idx = idx.wrapping_add(1);
+
+    ctrl.xfer_slot_busy[slot] = true;
+    ctrl.xfer_slot_rect[slot] = r;
+    ctrl.xfer_slot_of_head[head as usize] = slot as u8;
+    ctrl.xfer_async_count += 1;
+    ctrl.transport.notify_queue(0);
+    true
+}
+
+fn rect_overlap(a: Rect, b: Rect) -> bool {
+    a.width != 0 && a.height != 0 && b.width != 0 && b.height != 0
+        && a.x < b.x.saturating_add(b.width) && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height) && b.y < a.y.saturating_add(a.height)
+}
+
+/// 等所有覆盖 `r` 的在飞 TRANSFER 回来。稳态下（帧间隔 ≫ 单条 transfer）
+/// 一轮 `drain_used` 就能返回，不产生等待。
+unsafe fn wait_xfer_overlap(ctrl: &mut Controller, r: Rect) -> u64 {
+    let t0 = ksupport::time::now_ns();
+    let start = rdtsc();
+    let timeout_ticks = us_to_ticks(CMD_TIMEOUT_US);
+    loop {
+        drain_used(ctrl);
+        let mut hit = false;
+        for s in 0..XFER_ASYNC_SLOTS {
+            if ctrl.xfer_slot_busy[s] && rect_overlap(ctrl.xfer_slot_rect[s], r) {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            break;
+        }
+        if rdtsc().wrapping_sub(start) > timeout_ticks {
+            ksupport::idt::serial_line("[virtio-gpu] prewrite wait timeout");
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    ksupport::time::now_ns().saturating_sub(t0)
+}
+
+/// `fb_blit` 写像素之前的确认回调（内核 vga 在拷贝循环前调用）。
+/// 只有与在飞的 TRANSFER 矩形**相交**时才会等；不相交时就是一次 `drain_used`。
+pub unsafe extern "sysv64" fn fb_prewrite(x: u32, y: u32, w: u32, h: u32) {
+    let mut g = VIRTIO_GPU.lock();
+    if let Some(ctrl) = g.as_mut() {
+        let waited = wait_xfer_overlap(ctrl, Rect { x, y, width: w, height: h });
+        XFER_WAIT_NS.fetch_add(waited, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1371,6 +1844,119 @@ fn release_fence(ctrl: &mut Controller, fence_id: u64) {
 // 2D command helpers
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 
+/// V1 第一步（只读探针）：枚举 host 的 capset，并逐个尝试 `CTX_CREATE`。
+///
+/// 这一步不碰 2D 路径：ctx_id 用 1（2D 不用 ctx），建完立刻 `CTX_DESTROY`。
+/// 目的只有一个——把“这台机器到底能不能建 3D 上下文”变成串口里的事实。
+///
+/// R3 规定串口日志只减不增，所以整条链路只输出**一行**打包值：
+///   bits 0..3  = 协商到的 3D feature 位（VIRGL=1/BLOB=8/CTX_INIT=16）
+///   bit  8     = 看到 venus capset
+///   bit  9     = venus 上下文建立成功
+///   bits 16..23= venus capset id
+///   bits 24..31= venus max_version
+fn probe_capsets(ctrl: &mut Controller, negotiated: u64) -> Option<u32> {
+    let mut packed = negotiated & 0xf;
+    let mut venus_seen = false;
+    let mut ctx_id: Option<u32> = None;
+    for idx in 0..8u32 {
+        clear_cmd_resp(ctrl);
+        unsafe {
+            let cmd = &mut *(ctrl.cmd_va as *mut GetCapsetInfo);
+            cmd.hdr = hdr(CMD_GET_CAPSET_INFO, 0);
+            cmd.capset_index = idx;
+            cmd.padding = 0;
+        }
+        let ok = submit_and_wait(
+            ctrl,
+            core::mem::size_of::<GetCapsetInfo>(),
+            core::mem::size_of::<GetCapsetInfoResp>(),
+        );
+        if !ok {
+            break;
+        }
+        unsafe {
+            let resp = &*(ctrl.resp_va as *const GetCapsetInfoResp);
+            let id = resp.capset_id;
+            if id != CAPSET_VENUS {
+                continue;
+            }
+            venus_seen = true;
+            packed |= 1 << 8;
+            packed |= ((id as u64) & 0xff) << 16;
+            packed |= ((resp.capset_max_version as u64) & 0xff) << 24;
+
+            // 建一个 venus 上下文，成功=host 与 virglrenderer 都认。
+            clear_cmd_resp(ctrl);
+            let ctx = &mut *(ctrl.cmd_va as *mut CtxCreate);
+            ctx.hdr = hdr_ctx(CMD_CTX_CREATE, 0, 1);
+            ctx.debug_name = [0u8; 64];
+            let n = b"workbench-probe";
+            for (i, b) in n.iter().enumerate() {
+                if i < 64 { ctx.debug_name[i] = *b; }
+            }
+            ctx.context_init = id & 0xff;
+            ctx.nlen = n.len() as u32;
+            let created = submit_and_wait(
+                ctrl,
+                core::mem::size_of::<CtxCreate>(),
+                core::mem::size_of::<CtrlHdr>(),
+            );
+            if created {
+                packed |= 1 << 9;
+                clear_cmd_resp(ctrl);
+                *(ctrl.cmd_va as *mut CtrlHdr) = hdr_ctx(CMD_CTX_DESTROY, 0, 1);
+                let _ = submit_and_wait(
+                    ctrl,
+                    core::mem::size_of::<CtrlHdr>(),
+                    core::mem::size_of::<CtrlHdr>(),
+                );
+            }
+        }
+    }
+
+    // host 没有 venus 时，退回 virgl 上下文验证 3D 命令通道本身（V1）：
+    // 建 ctx → 提交 0 字节 command buffer → 销毁。仅当 host 提供了 VIRGL
+    // 特性位时才做，避免在没有 3D 的设备上白等。
+    if !venus_seen && (negotiated & 1) != 0 {
+        unsafe {
+            clear_cmd_resp(ctrl);
+            let ctx = &mut *(ctrl.cmd_va as *mut CtxCreate);
+            ctx.hdr = hdr_ctx(CMD_CTX_CREATE, 0, 2);
+            ctx.debug_name = [0u8; 64];
+            let n = b"v1-empty-submit";
+            for (i, b) in n.iter().enumerate() {
+                if i < 64 { ctx.debug_name[i] = *b; }
+            }
+            ctx.context_init = 0;
+            ctx.nlen = n.len() as u32;
+            if submit_and_wait(
+                ctrl,
+                core::mem::size_of::<CtxCreate>(),
+                core::mem::size_of::<CtrlHdr>(),
+            ) {
+                packed |= 1 << 10;
+                clear_cmd_resp(ctrl);
+                let sub = &mut *(ctrl.cmd_va as *mut Submit3D);
+                sub.hdr = hdr_ctx(CMD_SUBMIT_3D, 0, 2);
+                sub.size = 0;
+                sub.padding = 0;
+                if submit_and_wait(
+                    ctrl,
+                    core::mem::size_of::<Submit3D>(),
+                    core::mem::size_of::<CtrlHdr>(),
+                ) {
+                    packed |= 1 << 11;
+                }
+                // 保留这个 virgl 上下文：后续 scanout 资源走 3D 纹理时要用它。
+                ctx_id = Some(2);
+            }
+        }
+    }
+    ksupport::idt::serial_hex_line("[virtio-gpu] 3d=", packed);
+    ctx_id
+}
+
 fn get_display_info(ctrl: &mut Controller) {
     clear_cmd_resp(ctrl);
     unsafe {
@@ -1487,6 +2073,161 @@ fn resource_create_2d(ctrl: &mut Controller, resource_id: u32, format: u32, w: u
     )
 }
 
+/// virgl 设备上建 3D 纹理资源：`RESOURCE_CREATE_3D` + `CTX_ATTACH_RESOURCE`。
+/// 2D 资源在 virgl 后端会被 `virgl_renderer_resource_create` 拒绝
+/// （QEMU 不检查返回值，错误延后到 SET_SCANOUT 才以 `illegal resource` 暴露）。
+#[allow(dead_code)]
+fn resource_create_3d(ctrl: &mut Controller, resource_id: u32, w: u32, h: u32) -> bool {
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let cmd = &mut *(ctrl.cmd_va as *mut ResourceCreate3D);
+        cmd.hdr = hdr(CMD_RESOURCE_CREATE_3D, 0);
+        cmd.resource_id = resource_id;
+        cmd.target = VIRGL_TARGET_TEXTURE_2D;
+        cmd.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+        cmd.bind = VIRGL_BIND_RENDER_TARGET;
+        cmd.width = w;
+        cmd.height = h;
+        cmd.depth = 1;
+        cmd.array_size = 1;
+        cmd.last_level = 0;
+        cmd.nr_samples = 0;
+        cmd.flags = 1; // VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP
+        cmd.padding = 0;
+    }
+    if !submit_and_wait(
+        ctrl,
+        core::mem::size_of::<ResourceCreate3D>(),
+        core::mem::size_of::<CtrlHdr>(),
+    ) {
+        return false;
+    }
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let cmd = &mut *(ctrl.cmd_va as *mut CtxResource);
+        cmd.hdr = hdr_ctx(CMD_CTX_ATTACH_RESOURCE, 0, ctrl.virgl_ctx);
+        cmd.resource_id = resource_id;
+        cmd.padding = 0;
+    }
+    submit_and_wait(
+        ctrl,
+        core::mem::size_of::<CtxResource>(),
+        core::mem::size_of::<CtrlHdr>(),
+    )
+}
+
+/// `TRANSFER_TO_HOST_3D`：把矩形内的像素从 backing 上传到 3D 纹理。
+#[allow(dead_code)]
+fn transfer_to_host_3d(ctrl: &mut Controller, r: Rect, rid: u32) -> bool {
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost3D);
+        cmd.hdr = hdr_ctx(CMD_TRANSFER_TO_HOST_3D, 0, ctrl.virgl_ctx);
+        cmd.b = Box3D { x: r.x, y: r.y, z: 0, w: r.width, h: r.height, d: 1 };
+        cmd.offset = (r.y as u64) * (ctrl.fb_stride as u64) * 4 + (r.x as u64) * 4;
+        cmd.resource_id = rid;
+        cmd.level = 0;
+        cmd.stride = ctrl.fb_stride * 4;
+        cmd.layer_stride = 0;
+    }
+    submit_and_wait(
+        ctrl,
+        core::mem::size_of::<TransferToHost3D>(),
+        core::mem::size_of::<CtrlHdr>(),
+    )
+}
+
+/// `RESOURCE_CREATE_BLOB`（HOST3D_GUEST）：host 侧建 GL 纹理，backing 仍是
+/// guest 物理页（create 命令末尾内联一个 MemEntry）。
+#[allow(dead_code)]
+fn resource_create_blob_guest(
+    ctrl: &mut Controller,
+    rid: u32,
+    w: u32,
+    h: u32,
+    phys: u64,
+    bytes: usize,
+) -> bool {
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let entry = &mut *((ctrl.cmd_va.add(core::mem::size_of::<ResourceCreateBlob>()))
+            as *mut MemEntry);
+        entry.addr = phys;
+        entry.length = bytes as u32;
+        entry.padding = 0;
+        let cmd = &mut *(ctrl.cmd_va as *mut ResourceCreateBlob);
+        cmd.hdr = hdr(CMD_RESOURCE_CREATE_BLOB, 0);
+        cmd.resource_id = rid;
+        cmd.blob_mem = 3; // VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST
+        cmd.blob_flags = BLOB_FLAG_USE_MAPPABLE;
+        cmd.nr_entries = 1;
+        cmd.blob_id = 0;
+        cmd.size = bytes as u64;
+        let _ = w;
+        let _ = h;
+    }
+    let cmd_len =
+        core::mem::size_of::<ResourceCreateBlob>() + core::mem::size_of::<MemEntry>();
+    submit_and_wait(ctrl, cmd_len, core::mem::size_of::<CtrlHdr>())
+}
+
+/// `SET_SCANOUT_BLOB`（0x010d）：blob 资源的扫描输出。
+#[allow(dead_code)]
+fn set_scanout_blob(ctrl: &mut Controller, sid: u32, rid: u32, r: Rect) -> bool {
+    clear_cmd_resp(ctrl);
+    unsafe {
+        let cmd = &mut *(ctrl.cmd_va as *mut SetScanoutBlob);
+        cmd.hdr = hdr(CMD_SET_SCANOUT_BLOB, 0);
+        cmd.r = r;
+        cmd.scanout_id = sid;
+        cmd.resource_id = rid;
+        cmd.width = r.width;
+        cmd.height = r.height;
+        cmd.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+        cmd.padding = 0;
+        cmd.strides = [ctrl.fb_stride * 4, 0, 0, 0];
+        cmd.offsets = [0; 4];
+    }
+    submit_and_wait(
+        ctrl,
+        core::mem::size_of::<SetScanoutBlob>(),
+        core::mem::size_of::<CtrlHdr>(),
+    )
+}
+
+/// scanout 一个资源。显示资源恒为 2D（见 `create_scanout_resource` 的设计约束），
+/// 不再按 `use_blob` 走 `SET_SCANOUT_BLOB`。
+fn scanout_rect(ctrl: &mut Controller, sid: u32, rid: u32, r: Rect) -> bool {
+    set_scanout(ctrl, sid, rid, r)
+}
+
+/// 建一张 scanout 资源。
+///
+/// **设计约束（2026-12-06 修正）**：显示资源**只用 2D + guest backing**。
+///
+/// 旧实现优先建 blob(HOST3D_GUEST)/3D 纹理再扫描输出，等于要求宿主把 3D 资源
+/// 导出成可扫描的缓冲（dmabuf/EGLImage）。Windows QEMU 的 `egl-headless`（ANGLE）
+/// 与 `gtk,gl=on`（WGL）都不提供 dmabuf 导出，`SET_SCANOUT` 必回 `0x1203
+/// ERR_INVALID_RESOURCE_ID`；这不是 QEMU 的 bug，是显示面与渲染面耦合错了。
+///
+/// 解耦后的路径：显示永远 2D（`TRANSFER_TO_HOST_2D` + `FLUSH`，全平台可用）；
+/// 3D 只作**离屏渲染目标**，像素用 `TRANSFER_FROM_HOST_3D` 回读到 guest 内存，
+/// 再走同一条 2D 上屏路径。venus/virgl 的上下文与 3D 资源因此可以独立存在，
+/// 不再决定屏能不能亮。
+fn create_scanout_resource(
+    ctrl: &mut Controller,
+    rid: u32,
+    w: u32,
+    h: u32,
+    phys: u64,
+    scatter: bool,
+    aperture: usize,
+    bytes: usize,
+) -> bool {
+    resource_create_2d(ctrl, rid, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h)
+        && resource_attach_backing_explicit(ctrl, rid, phys, scatter, aperture, bytes)
+}
+
 /// Attach the framebuffer DMA buffer to a resource.  Uses a single
 /// contiguous MemEntry when `fb_phys != 0`, otherwise builds a
 /// scatter-gather list of per-page entries backed by the aperture.
@@ -1561,41 +2302,114 @@ fn set_scanout(ctrl: &mut Controller, scanout_id: u32, resource_id: u32, r: Rect
         cmd.scanout_id = scanout_id;
         cmd.resource_id = resource_id;
     }
-    submit_and_wait(
+    let ok = submit_and_wait(
         ctrl,
         core::mem::size_of::<SetScanout>(),
         core::mem::size_of::<CtrlHdr>(),
-    )
+    );
+    if !ok {
+        unsafe {
+            let resp = &*(ctrl.resp_va as *const CtrlHdr);
+            ksupport::idt::serial_hex_line("[virtio-gpu] SET_SCANOUT rejected resp=", resp.hdr_type as u64);
+        }
+    }
+    ok
 }
 
 /// Transfer a framebuffer rectangle to the host texture and flush it.
-fn transfer_and_flush_rect(ctrl: &mut Controller, r: Rect) -> bool {
-    transfer_and_flush_rect_rid(ctrl, r, ctrl.resource_id)
-}
+/// 显示资源恒为 2D（见 `create_scanout_resource`），所以这里只走
+/// `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH`；3D/blob 的读回是另一条路径
+/// （`TRANSFER_FROM_HOST_3D`），不参与上屏。
 fn transfer_and_flush_rect_rid(ctrl: &mut Controller, r: Rect, rid: u32) -> bool {
-    // TRANSFER_TO_HOST_2D
-    clear_cmd_resp(ctrl);
-    unsafe {
-        let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost2D);
-        cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
-        cmd.r = r;
-        // QEMU's software renderer copies rows from the backing starting at
-    // `offset`, with row stride == resource stride, into the texture at
-    // (r.y, r.x).  The offset must therefore point at the rect origin
-    // (r.y * stride + r.x * bpp) so source and destination rows align.
-    cmd.offset = (r.y as u64) * (ctrl.fb_stride as u64) * 4 + (r.x as u64) * 4;
-        cmd.resource_id = rid;
-        cmd.padding = 0;
+    let stride = ctrl.fb_stride;
+    transfer_and_flush_rect_rid_st(ctrl, r, rid, stride)
+}
+
+/// 同上，但**显式给行跨度**：外部扫描源（客户端 shm，§6.23）的行跨度不是
+/// `ctrl.fb_stride`，而 `TRANSFER_TO_HOST_2D` 的 `offset` 必须按源的行跨度算，
+/// 否则矩形一往下移就错位（宿主按资源宽度当 stride）。
+fn transfer_and_flush_rect_rid_st(ctrl: &mut Controller, r: Rect, rid: u32, stride: u32) -> bool {
+    // TRANSFER_TO_HOST_2D —— **异步发射**。它读客机内存，所以不能像 FLUSH
+    // 那样完全不等；这里只是把等待点挪走：present 只 build + kick 就返回，
+    // 下一帧真要写这块矩形时由 `fb_prewrite` 确认（见 `wait_xfer_overlap`）。
+    // 下面的 FLUSH 与它同队列，设备按 FIFO 处理，所以纹理一定已经更新完。
+    let t_tr0 = ksupport::time::now_ns();
+    let kicked = unsafe {
+        if !XFER_ASYNC {
+            false
+        } else {
+            match xfer_slot_begin(ctrl) {
+                Some(slot) => {
+                    let cmd = &mut *(xfer_slot_cmd(ctrl, slot) as *mut TransferToHost2D);
+                    cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
+                    cmd.r = r;
+                    // QEMU's software renderer copies rows from the backing starting at
+                    // `offset`, with row stride == resource stride, into the texture at
+                    // (r.y, r.x).  The offset must therefore point at the rect origin
+                    // (r.y * stride + r.x * bpp) so source and destination rows align.
+                    cmd.offset = (r.y as u64) * (stride as u64) * 4 + (r.x as u64) * 4;
+                    cmd.resource_id = rid;
+                    cmd.padding = 0;
+                    xfer_slot_kick(ctrl, slot, core::mem::size_of::<TransferToHost2D>(), r)
+                }
+                None => false,
+            }
+        }
+    };
+    if kicked {
+        PD_TR_NS.fetch_add(
+            ksupport::time::now_ns().saturating_sub(t_tr0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    } else {
+        // 槽全在飞（宿主严重落后）：退回同步提交，保证不丢帧。
+        clear_cmd_resp(ctrl);
+        unsafe {
+            let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost2D);
+            cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
+            cmd.r = r;
+            cmd.offset = (r.y as u64) * (stride as u64) * 4 + (r.x as u64) * 4;
+            cmd.resource_id = rid;
+            cmd.padding = 0;
+        }
+        if !submit_and_wait(
+            ctrl,
+            core::mem::size_of::<TransferToHost2D>(),
+            core::mem::size_of::<CtrlHdr>(),
+        ) {
+            ksupport::idt::serial_line("[virtio-gpu] TRANSFER timeout");
+            return false;
+        }
+        PD_TR_NS.fetch_add(
+            ksupport::time::now_ns().saturating_sub(t_tr0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
-    if !submit_and_wait(
-        ctrl,
-        core::mem::size_of::<TransferToHost2D>(),
-        core::mem::size_of::<CtrlHdr>(),
-    ) {
-        ksupport::idt::serial_line("[virtio-gpu] TRANSFER timeout");
-        return false;
+    // RESOURCE_FLUSH —— **异步发射**。这条命令只让宿主把已经 transfer 好的
+    // 纹理重画到扫描面，不读客机内存，因此不必等回执：省掉每帧一次 VM exit
+    // + 一次 used-ring 轮询。4 个槽全在飞（宿主严重落后）时退回同步提交，
+    // 保证不丢帧。
+    let t_fl0 = ksupport::time::now_ns();
+    let kicked = unsafe {
+        match flush_slot_begin(ctrl) {
+            Some(slot) => {
+                let cmd = &mut *(flush_slot_cmd(ctrl, slot) as *mut ResourceFlush);
+                cmd.hdr = hdr(CMD_RESOURCE_FLUSH, 0);
+                cmd.r = r;
+                cmd.resource_id = rid;
+                cmd.padding = 0;
+                flush_slot_kick(ctrl, slot, core::mem::size_of::<ResourceFlush>())
+            }
+            None => false,
+        }
+    };
+    if kicked {
+        PD_FL_NS.fetch_add(
+            ksupport::time::now_ns().saturating_sub(t_fl0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        return true;
     }
-    // RESOURCE_FLUSH
     clear_cmd_resp(ctrl);
     unsafe {
         let cmd = &mut *(ctrl.cmd_va as *mut ResourceFlush);
@@ -1612,6 +2426,10 @@ fn transfer_and_flush_rect_rid(ctrl: &mut Controller, r: Rect, rid: u32) -> bool
         ksupport::idt::serial_line("[virtio-gpu] FLUSH timeout");
         return false;
     }
+    PD_FL_NS.fetch_add(
+        ksupport::time::now_ns().saturating_sub(t_fl0),
+        core::sync::atomic::Ordering::Relaxed,
+    );
     true
 }
 
@@ -1630,7 +2448,7 @@ fn alloc_fb_dma(w: u32, h: u32) -> Option<(u64, bool, usize, *mut u32, usize)> {
         pmm::free_frames(p, pages);
         return None;
     }
-    // 用高半区映射（PHYS_MAP_BASE+p）：identity 地址在用户进程页表上下文会写错页。
+    // High-half direct-map alias: correct in every CR3 context.
     let va = vmm::phys_win_high(p) as *mut u32;
     Some((p, false, 0usize, va, bytes))
 }
@@ -1643,10 +2461,6 @@ fn setup_scanout_resource(ctrl: &mut Controller, sid: u32, w: u32, h: u32) -> bo
         Some(id) => id,
         None => return false,
     };
-    if !resource_create_2d(ctrl, rid, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h) {
-        ctrl.resource_alloc.free(rid);
-        return false;
-    }
     let (phys, scatter, aperture, va, bytes) = match alloc_fb_dma(w, h) {
         Some(x) => x,
         None => {
@@ -1654,9 +2468,7 @@ fn setup_scanout_resource(ctrl: &mut Controller, sid: u32, w: u32, h: u32) -> bo
             return false;
         }
     };
-    // Attach backing using explicit parameters.
-    if !resource_attach_backing_explicit(ctrl, rid, phys, scatter, aperture, bytes) {
-        // Need to free allocated physical memory before returning.
+    if !create_scanout_resource(ctrl, rid, w, h, phys, scatter, aperture, bytes) {
         let pages = (bytes + 4095) / 4096;
         pmm::free_frames(phys, pages);
         ctrl.resource_alloc.free(rid);
@@ -1675,7 +2487,7 @@ fn setup_scanout_resource(ctrl: &mut Controller, sid: u32, w: u32, h: u32) -> bo
             h,
         };
     }
-    if !set_scanout(ctrl, sid, rid, Rect { x: 0, y: 0, width: w, height: h }) {
+    if !scanout_rect(ctrl, sid, rid, Rect { x: 0, y: 0, width: w, height: h }) {
         // Cleanup: detach, unref, free backing, release the resource ID and
         // clear the (now-dangling) scanout entry so a retry can't double-free.
         let _ = resource_detach_backing(ctrl, rid);
@@ -1727,220 +2539,447 @@ fn teardown_scanout_resource(ctrl: &mut Controller, sid: u32) {
 /// Dynamic resolution switching.  Tears down the scanout 0 resource and
 /// rebuilds it at the new dimensions, then retargets the console.  The
 /// old framebuffer contents are lost (caller should redraw).
-pub fn set_mode(w: u32, h: u32) -> bool {
-    if w == 0 || h == 0 {
-        return false;
-    }
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    let mut g = VIRTIO_GPU.lock();
-    let Some(ctrl) = g.as_mut() else {
-        unsafe { core::arch::asm!("push {0}", "popfq", in(reg) flags); }
-        return false;
-    };
-    // Save the current scanout-0 resource.  We only tear it down after the
-    // new resource is live, so a failed mode-set leaves the console on the
-    // old (still valid) framebuffer.
-    let old_res = ctrl.scanout_res[0];
-    let ok = setup_scanout_resource(ctrl, 0, w, h);
-    if ok {
-        if old_res.resource_id != RESOURCE_INVALID {
-            teardown_scanout_resource_entry(ctrl, old_res);
-        }
-        ctrl.fb_width = w;
-        ctrl.fb_height = h;
-        ctrl.fb_stride = w;
-        ctrl.resource_id = ctrl.scanout_res[0].resource_id;
-        ctrl.fb_phys = ctrl.scanout_res[0].fb_phys;
-        ctrl.fb_scatter = ctrl.scanout_res[0].fb_scatter;
-        ctrl.fb_aperture = ctrl.scanout_res[0].fb_aperture;
-        ctrl.fb_bytes = ctrl.scanout_res[0].fb_bytes;
-        ctrl.fb_va = ctrl.scanout_res[0].fb_va;
-        // The framebuffer changed; any saved software-cursor pixels are stale.
-        ctrl.cursor_save_valid = false;
-        // Retarget the console.
-        ksupport::vga::enable_virtio_framebuffer(
-            ctrl.fb_va as usize,
-            ctrl.fb_va2 as usize,
-            w as usize,
-            h as usize,
-            w as usize,
-            true,
-            flush_framebuffer,
-            flush_rect,
-            cursor_move_cb,
-        );
-    } else {
-        // New mode failed; restore the old resource record (it was never
-        // torn down, so it is still valid).
-        ctrl.scanout_res[0] = old_res;
-    }
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
-    ok
-}
+// Dynamic resolution switching is intentionally not exposed: rebuilding the
+// double-buffer pair and retargeting the console has no caller yet. Add it
+// back together with its tests when the display API needs it.
 
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
-// Dirty-rectangle accumulation + flush callback
-// 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
-
-/// Called by vga.rs after each cell is drawn to accumulate a dirty bounding
-/// box.  The full `flush()` callback then transfers only the dirty rect.
-/// Flush the software-rendered framebuffer out of the CPU cache so the
-/// device DMA (TRANSFER) observes the glyph pixels.  The fb pages are mapped
-/// WB; without this the host reads stale zeros and the display stays blank.
-fn flush_fb_cache(ctrl: &Controller) {
-    let fb = ctrl.fb_va as usize;
-    let end = fb + ctrl.fb_bytes;
-    // 1) Push WB-cached glyph pixels to physical memory so the device DMA
-    //    (TRANSFER) observes them.
-    let mut a = fb;
-    while a < end {
-        unsafe {
-            core::arch::asm!("clflush [{}]", in(reg) a, options(nostack, preserves_flags));
-        }
-        a += 64;
-    }
-    // 2) Invalidate stale global-page TLB entries for the fb.  The PTE for
-    //    the direct-map window is marked global, so an entry created while a
-    //    previous mapping (or another CR3) was live can survive CR3 switches
-    //    and redirect software writes to an old physical page.  Drop it here
-    //    so the next write walks the (correct) page tables again.
-    let mut pg = fb;
-    while pg < end {
-        unsafe {
-            core::arch::asm!("invlpg [{}]", in(reg) pg, options(nostack, preserves_flags));
-        }
-        pg += 4096;
-    }
-}
+// Present callback + mouse cursor plane request.
 pub unsafe extern "sysv64" fn cursor_move_cb(x: u32, y: u32, visible: u8) {
-    let visible = visible != 0;
-    move_cursor(x, y);
-    set_cursor_visible(visible);
+    let req = (x as u64 & 0xFFFF_FFFF)
+        | (((y as u64) & 0xFFFF) << 32)
+        | if visible != 0 { CURSOR_REQ_VISIBLE } else { 0 }
+        | CURSOR_REQ_VALID;
+    CURSOR_REQ.store(req, core::sync::atomic::Ordering::Release);
+    apply_pending_cursor();
 }
 
-pub unsafe extern "sysv64" fn flush_rect(x: u32, y: u32, w: u32, h: u32) {
+/// Present one rectangle. The kernel calls this once per batched write and
+/// swaps `pixels`/`pixels2` when we return 1 (page flip happened).
+/// 分相计时（`docs/design-proposals/0011` §11.7 的数据就是它打出来的）：
+/// `PD_DIAG=false` 时只累计不打印，开销是每帧 3 条 rdtsc + 3 条原子加；
+/// 要复测就置 true，串口每 32 次 present 打一行（32 次累计，µs / Kpx）。
+/// 分相含义：`cf` = clflush（默认关）、`tr` = TRANSFER 的**提交**成本（异步后
+/// 不再含等待）、`fl` = FLUSH 提交、`xw` = 写前确认真正等掉的时间（应接近 0）。
+const PD_DIAG: bool = false;
+static PD_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PD_PX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PD_TOT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PD_CF_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PD_TR_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PD_FL_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// 异步 TRANSFER 之后，"写前确认"真实等了多少（累计 ns）。理论上接近 0；
+/// 明显不为 0 说明提交频率已经超过宿主的拷贝吞吐（背靠背连续帧）。
+static XFER_WAIT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub unsafe extern "sysv64" fn flush_rect(x: u32, y: u32, w: u32, h: u32) -> u8 {
+    let t0 = ksupport::time::now_ns();
+    let flipped = {
+        let mut g = VIRTIO_GPU.lock();
+        match g.as_mut() {
+            Some(ctrl) => present_rect(ctrl, Rect { x, y, width: w, height: h }, true),
+            None => 0,
+        }
+    };
+    use core::sync::atomic::Ordering::Relaxed;
+    let dt = ksupport::time::now_ns().saturating_sub(t0);
+    PD_TOT_NS.fetch_add(dt, Relaxed);
+    PD_PX.fetch_add((w as u64) * (h as u64), Relaxed);
+    let n = PD_N.fetch_add(1, Relaxed) + 1;
+    if PD_DIAG && n % 32 == 0 {
+        let tot = PD_TOT_NS.load(Relaxed) / 1000;
+        let cf = PD_CF_NS.load(Relaxed) / 1000;
+        let tr = PD_TR_NS.load(Relaxed) / 1000;
+        let fl = PD_FL_NS.load(Relaxed) / 1000;
+        let xw = XFER_WAIT_NS.load(Relaxed) / 1000;
+        let px = PD_PX.load(Relaxed) / 1024;
+        ksupport::idt::serial_line("[vgpu] pd n=32 (per-32 aggregate, us / Kpx)");
+        let _ = (tot, cf, tr, fl, px);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd tot_us=", tot);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd cf_us=", cf);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd tr_us=", tr);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd fl_us=", fl);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd xw_us=", xw);
+        let _ = ksupport::idt::serial_hex_line("[vgpu] pd pxk=", px);
+    }
+    // The cursor is a separate plane; the 10ms pointer poll applies pending
+    // moves. Do not couple present latency to cursor submission.
+    flipped
+}
+
+// ── §6.23 外部扫描源（客户端 shm 直挂 scanout 0）────────────────────────────
+//
+// 之前的上屏链是"客户端缓冲 →(合成器 memcpy)→ framebuffer →(TRANSFER)
+// → 宿主纹理"。这里把**中间那块 framebuffer 整个去掉**：把客户端 shm 的
+// 客机物理页直接 `RESOURCE_ATTACH_BACKING` 到一张 2D 资源上，`SET_SCANOUT`
+// 指着它，之后每帧只发 `TRANSFER_TO_HOST_2D(damage)` + `RESOURCE_FLUSH`。
+//
+// 限制（写清楚免得当成 bug）：shm 必须是**一段连续物理帧**（`SYS_SHM_CREATE`
+// 默认如此），散页区域直接返回 -95 让调用方退回 memcpy 路径——散页要
+// `nr_entries = 页数` 的 MemEntry 数组（8MB 屏 ≈ 2048 条 × 16B = 32KB），
+// 命令缓冲不够放，需要另开一条 DMA 页装它，眼下不值得。
+
+/// 绑定外部扫描源：`phys` 是连续客机物理基址，`bytes` 区域大小，`stride` 行像素。
+pub fn ext_bind(phys: u64, bytes: usize, stride: u32) -> i32 {
+    if phys == 0 || bytes == 0 || stride == 0 || stride % 4 != 0 {
+        return -22;
+    }
     let mut g = VIRTIO_GPU.lock();
-    let Some(ctrl) = g.as_mut() else { return };
-    if !ctrl.dirty_valid {
-        ctrl.dirty_min_x = x;
-        ctrl.dirty_min_y = y;
-        ctrl.dirty_max_x = x + w;
-        ctrl.dirty_max_y = y + h;
-        ctrl.dirty_valid = true;
-    } else {
-        if x < ctrl.dirty_min_x {
-            ctrl.dirty_min_x = x;
-        }
-        if y < ctrl.dirty_min_y {
-            ctrl.dirty_min_y = y;
-        }
-        if x + w > ctrl.dirty_max_x {
-            ctrl.dirty_max_x = x + w;
-        }
-        if y + h > ctrl.dirty_max_y {
-            ctrl.dirty_max_y = y + h;
-        }
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    if ctrl.ext_rid != RESOURCE_INVALID {
+        return -16;
     }
-    // Clamp to framebuffer
-    if ctrl.dirty_max_x > ctrl.fb_width {
-        ctrl.dirty_max_x = ctrl.fb_width;
+    // `stride` 与 `ctrl.fb_stride` 同一单位：**像素**（TRANSFER 的 offset 是
+    // `y*stride*4 + x*4`）。先前按字节理解 → 资源被建成 480×1088，屏幕上
+    // 只剩左侧一条（QEMU dump 直接变成 480 宽）。
+    let w = stride;
+    let h = (bytes / (stride as usize * 4)) as u32;
+    if w == 0 || h == 0 {
+        return -22;
     }
-    if ctrl.dirty_max_y > ctrl.fb_height {
-        ctrl.dirty_max_y = ctrl.fb_height;
+    let Some(rid) = ctrl.resource_alloc.alloc() else { return -12 };
+    if !create_scanout_resource(ctrl, rid, w, h, phys, false, 0, bytes) {
+        ctrl.resource_alloc.free(rid);
+        ksupport::idt::serial_line("[virtio-gpu] ext scanout: RESOURCE_CREATE/ATTACH failed");
+        return -5;
+    }
+    // scanout 只取资源左上那块"屏幕大小"的区域（客户端缓冲按 64 对齐，
+    // 往往比屏幕高一条）。
+    let r = Rect { x: 0, y: 0, width: w.min(ctrl.fb_width), height: h.min(ctrl.fb_height) };
+    if !scanout_rect(ctrl, 0, rid, r) {
+        let _ = resource_detach_backing(ctrl, rid);
+        let _ = resource_unref(ctrl, rid);
+        ctrl.resource_alloc.free(rid);
+        return -5;
+    }
+    ctrl.ext_rid = rid;
+    ctrl.ext_stride = stride;
+    ctrl.ext_w = w;
+    ctrl.ext_h = h;
+    ksupport::idt::serial_hex_line("[virtio-gpu] scanout src=client rid=", rid as u64);
+    ksupport::idt::serial_hex_line("[virtio-gpu] scanout src=client phys=", phys);
+    0
+}
+
+/// 把一块矩形从外部缓冲推到宿主纹理（不读 framebuffer）。
+pub fn ext_flush(x: u32, y: u32, w: u32, h: u32) -> i32 {
+    let mut g = VIRTIO_GPU.lock();
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    if ctrl.ext_rid == RESOURCE_INVALID {
+        return -19;
+    }
+    if w == 0 || h == 0 {
+        return -22;
+    }
+    let x = x.min(ctrl.ext_w);
+    let y = y.min(ctrl.ext_h);
+    let w = w.min(ctrl.ext_w - x);
+    let h = h.min(ctrl.ext_h - y);
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let rid = ctrl.ext_rid;
+    let stride = ctrl.ext_stride;
+    let ok = transfer_and_flush_rect_rid_st(ctrl, Rect { x, y, width: w, height: h }, rid, stride);
+    if ok { 0 } else { -5 }
+}
+
+/// 解绑：scanout 0 还给 framebuffer 资源，销毁临时资源。framebuffer 里是
+/// 直扫之前的旧像素，调用方解绑后必须整屏重画。
+pub fn ext_unbind() -> i32 {
+    let mut g = VIRTIO_GPU.lock();
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    if ctrl.ext_rid == RESOURCE_INVALID {
+        return 0;
+    }
+    let rid = ctrl.ext_rid;
+    let (fw, fh) = (ctrl.fb_width, ctrl.fb_height);
+    let fb_rid = ctrl.resource_id;
+    let _ = scanout_rect(ctrl, 0, fb_rid, Rect { x: 0, y: 0, width: fw, height: fh });
+    let _ = resource_detach_backing(ctrl, rid);
+    let _ = resource_unref(ctrl, rid);
+    ctrl.resource_alloc.free(rid);
+    ctrl.ext_rid = RESOURCE_INVALID;
+    ctrl.ext_stride = 0;
+    ctrl.ext_w = 0;
+    ctrl.ext_h = 0;
+    ksupport::idt::serial_line("[virtio-gpu] scanout src=fb (unbound)");
+    0
+}
+
+/// kmod 回调：绑定（见 `ext_bind`）。
+pub unsafe extern "sysv64" fn scanout_bind_cb(phys: u64, bytes: usize, stride: u32) -> i32 {
+    ext_bind(phys, bytes, stride)
+}
+
+/// kmod 回调：刷一块（见 `ext_flush`）。
+pub unsafe extern "sysv64" fn scanout_flush_cb(x: u32, y: u32, w: u32, h: u32) -> i32 {
+    ext_flush(x, y, w, h)
+}
+
+/// kmod 回调：解绑（见 `ext_unbind`）。
+pub unsafe extern "sysv64" fn scanout_unbind_cb() -> i32 {
+    ext_unbind()
+}
+
+// ── §6.28 独立 GPU 可见缓冲（gbuf）────────────────────────────────────────
+//
+// 与 §6.23 的 scanout 直挂的区别：那条是"整块屏幕的源，全局唯一"；这里是
+// "某个窗口的一块 surface，可以有很多块并存"。做法是同一套机制——把客户端
+// shm 的连续物理页 `RESOURCE_ATTACH_BACKING` 到一张**独立** 2D 资源上，
+// 之后只对这个资源发 `TRANSFER_TO_HOST_2D(rect)` + `RESOURCE_FLUSH`。
+//
+// 为什么不是 blob(HOST3D_GUEST)：当前宿主（Windows QEMU 的 virgl DLL、以及
+// 没装 venus 的 Linux 宿主）都建不出 host 侧 GL 纹理（§4.4 已实测），
+// blob 只会返回 `ERR_INVALID_RESOURCE_ID`。2D + guest backing 在 **任何**
+// 宿主上都成立，是唯一能真机跑通的路径；等宿主有 venus 再给这张纹理加
+// `CTX_ATTACH_RESOURCE` 让它同时能被 GPU 采样，接口不用改。
+
+/// gbuf 三合一入口（`SYS_GBUF` 的驱动侧实现）。
+///
+/// `op=0 ATTACH`：`a` = 客机物理基址、`b` = 区域字节数、
+/// `c` = `w | h<<32`、`d` = `stride | format<<32`（1=XRGB8888，2=ARGB8888）。
+/// 返回资源 id（>0）或负 errno。
+pub fn ext_gbuf(op: u32, a: u64, b: u64, c: u64, d: u64) -> i32 {
+    match op {
+        0 => gbuf_attach(a, b, c, d),
+        1 => gbuf_flush(a, b, c),
+        2 => gbuf_detach(a),
+        _ => -22,
     }
 }
 
-/// Core flush: compute the region to transfer (dirty rect 鈭?cursor regions),
-/// render the software cursor (restore old + draw new), then TRANSFER+FLUSH.
-/// Assumes the controller lock is held and interrupts are disabled.
+fn gbuf_attach(phys: u64, bytes: u64, wh: u64, desc: u64) -> i32 {
+    let w = (wh & 0xFFFF_FFFF) as u32;
+    let h = (wh >> 32) as u32;
+    let stride = (desc & 0xFFFF_FFFF) as u32;
+    let format = ((desc >> 32) & 0xFF) as u32;
+    if phys == 0 || bytes == 0 || w == 0 || h == 0 || stride < w {
+        return -22;
+    }
+    // 区域必须装得下整张 surface（客户端按 64 对齐分配，通常略大）。
+    if bytes < (stride as u64) * (h as u64) * 4 {
+        return -22;
+    }
+    let mut g = VIRTIO_GPU.lock();
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    let Some(slot) = ctrl.gbufs.iter().position(|e| e.rid == RESOURCE_INVALID) else {
+        ksupport::idt::serial_line("[virtio-gpu] gbuf: table full");
+        return -12;
+    };
+    let Some(rid) = ctrl.resource_alloc.alloc() else { return -12 };
+    let fmt = if format == 2 {
+        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM
+    } else {
+        VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM
+    };
+    if !resource_create_2d(ctrl, rid, fmt, w, h) {
+        ctrl.resource_alloc.free(rid);
+        return -95;
+    }
+    if !resource_attach_backing_explicit(ctrl, rid, phys, false, 0, bytes as usize) {
+        let _ = resource_unref(ctrl, rid);
+        ctrl.resource_alloc.free(rid);
+        return -95;
+    }
+    ctrl.gbufs[slot] =
+        Gbuf { rid, w, h, stride, phys, bytes: bytes as usize };
+    ksupport::idt::serial_hex_line("[virtio-gpu] gbuf attach rid=", rid as u64);
+    ksupport::idt::serial_hex_line("[virtio-gpu] gbuf attach w=", w as u64);
+    ksupport::idt::serial_hex_line("[virtio-gpu] gbuf attach h=", h as u64);
+    ksupport::idt::serial_hex_line("[virtio-gpu] gbuf attach stride=", stride as u64);
+    rid as i32
+}
+
+fn gbuf_flush(rid: u64, xy: u64, wh: u64) -> i32 {
+    let rid = rid as u32;
+    let x = (xy & 0xFFFF_FFFF) as u32;
+    let y = (xy >> 32) as u32;
+    let w = (wh & 0xFFFF_FFFF) as u32;
+    let h = (wh >> 32) as u32;
+    if w == 0 || h == 0 {
+        return -22;
+    }
+    let mut g = VIRTIO_GPU.lock();
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    let Some(e) = ctrl.gbufs.iter().find(|e| e.rid == rid).copied() else {
+        return -9;
+    };
+    let x = x.min(e.w);
+    let y = y.min(e.h);
+    let w = w.min(e.w - x);
+    let h = h.min(e.h - y);
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    if transfer_and_flush_rect_rid_st(ctrl, Rect { x, y, width: w, height: h }, rid, e.stride) {
+        0
+    } else {
+        -5
+    }
+}
+
+fn gbuf_detach(rid: u64) -> i32 {
+    let rid = rid as u32;
+    let mut g = VIRTIO_GPU.lock();
+    let Some(ctrl) = g.as_mut() else { return -19 };
+    let Some(slot) = ctrl.gbufs.iter().position(|e| e.rid == rid) else {
+        return 0;
+    };
+    let _ = resource_detach_backing(ctrl, rid);
+    let _ = resource_unref(ctrl, rid);
+    ctrl.resource_alloc.free(rid);
+    ctrl.gbufs[slot] = Gbuf::EMPTY;
+    ksupport::idt::serial_hex_line("[virtio-gpu] gbuf detach rid=", rid as u64);
+    0
+}
+
+/// kmod 回调：gbuf 三合一（见 `ext_gbuf`）。
+pub unsafe extern "sysv64" fn gbuf_cb(op: u32, a: u64, b: u64, c: u64, d: u64) -> i32 {
+    ext_gbuf(op, a, b, c, d)
+}
+
+/// Push the dirty rectangle out of the CPU cache before the device DMA reads
+/// the backing memory.  Flushing the whole framebuffer per keystroke is far
+/// too expensive under TCG, so only touch the rows/bytes being presented.
+unsafe fn flush_fb_cache_rect(ctrl: &Controller, r: Rect) {
+    let stride = ctrl.fb_stride as usize;
+    let base = ctrl.fb_va as usize;
+    let end_row = (r.y + r.height).min(ctrl.fb_height);
+    let end_col = (r.x + r.width).min(ctrl.fb_width);
+    for y in r.y..end_row {
+        let row = base + (y as usize) * stride * 4;
+        let mut a = row + (r.x as usize) * 4;
+        let end = row + (end_col as usize) * 4;
+        while a < end {
+            core::arch::asm!("clflush [{}]", in(reg) a, options(nostack, preserves_flags));
+            a += 64;
+        }
+    }
+}
+
+/// Mirror one rectangle between the two DMA buffers (same stride).
+unsafe fn copy_rect(src: *mut u32, dst: *mut u32, stride: u32, r: Rect) {
+    let stride = stride as usize;
+    let x = r.x as usize;
+    let w = r.width as usize;
+    for y in r.y as usize..(r.y + r.height) as usize {
+        core::ptr::copy_nonoverlapping(src.add(y * stride + x), dst.add(y * stride + x), w);
+    }
+}
+
+/// 上屏模式：单扫描资源（默认开）。
+///
+/// `true`：一张常驻的 2D 扫描资源，present 只做 `TRANSFER_TO_HOST_2D`
+/// + `RESOURCE_FLUSH` 两条命令，矩形外的像素由宿主保留。
+///
+/// `false`：旧的双缓冲翻页路径 —— 每刷一个矩形都要额外付一次**全屏**
+/// `SET_SCANOUT`、一次 4MB 级镜像拷贝和第二次 TRANSFER+FLUSH，
+/// 一个 26×26 的指针矩形也是 5 个同步 virtio 命令 + 宿主整屏重绘。
+/// 在 QEMU（尤其 TCG）下这是 GUI 通道最大的单项开销。
+///
+/// 注：**异步 TRANSFER 与"双缓冲翻页"是两回事**，前者已经落地（见文件头
+/// `异步 TRANSFER 槽`）——单扫描资源下 present 只 build+kick，真正等待发生
+/// 在下一帧写像素之前（`fb_prewrite`）。双缓冲翻页这条旧路径仍是关闭的，
+/// 因为矩形增量上屏下它必须"镜像 + 两份 TRANSFER"才能保证两张 resource 的
+/// 宿主纹理都完整，代价（+8.29MB 连续内存 + 每帧两次宿主拷贝）不划算。
+const SINGLE_SCANOUT: bool = true;
+
+/// Present a rectangle.
+///
+/// 单扫描资源模式（`SINGLE_SCANOUT = true`，默认）：TRANSFER 这块 → FLUSH
+/// 这块，两条命令结束。宿主保留矩形外的像素，一条矩形就是一次上屏，
+/// 代价与屏幕尺寸无关。
+///
+/// 旧的双缓冲模式（`SINGLE_SCANOUT = false`）：
+///   1. transfer the dirty rect from the back resource,
+///   2. scan out the back resource (SET_SCANOUT = page flip),
+///   3. mirror the rect into the old front buffer (next frame's back).
+/// Returns 1 when the front/back pointers were swapped. `flip = false` is
+/// used for the driver-initiated full redraw at init, where the console must
+/// keep its current draw pointer.
+unsafe fn present_rect(ctrl: &mut Controller, r: Rect, flip: bool) -> u8 {
+    if ctrl.fb_va.is_null() || ctrl.fb_width == 0 || ctrl.fb_height == 0 {
+        return 0;
+    }
+    if r.x >= ctrl.fb_width || r.y >= ctrl.fb_height || r.width == 0 || r.height == 0 {
+        return 0;
+    }
+    let w = r.width.min(ctrl.fb_width - r.x);
+    let h = r.height.min(ctrl.fb_height - r.y);
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let r = Rect { x: r.x, y: r.y, width: w, height: h };
+
+    let t_cf0 = ksupport::time::now_ns();
+    // clflush 只在"宿主读的是缓存里还没落地的行"时才有意义。x86 的 CPU cache
+    // 对物理内存读取是有一致性的（WHPX 下 QEMU 读的就是同一块物理页），这条只是
+    // 历史遗留的保险。实测整窗 2.9MB 要付 0.4ms/帧（docs 0011 §11.7），因此关掉；
+    // 画面正确性由 `D:/P8.png`（启动）、打字后截图核对过。要开回来置 true 即可。
+    const PRESENT_CLFLUSH: bool = false;
+    if PRESENT_CLFLUSH {
+        flush_fb_cache_rect(ctrl, r);
+    }
+    PD_CF_NS.fetch_add(
+        ksupport::time::now_ns().saturating_sub(t_cf0),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+
+    // 单扫描资源：刷完这块就结束。宿主按矩形更新自己的纹理，
+    // 矩形外的内容一直在，翻页与镜像都是白付。
+    if SINGLE_SCANOUT || ctrl.fb_va2.is_null() {
+        let _ = transfer_and_flush_rect_rid(ctrl, r, ctrl.resource_id);
+        return 0;
+    }
+
+    if !transfer_and_flush_rect_rid(ctrl, r, ctrl.resource_id) {
+        return 0;
+    }
+    // Page flip: scan out the freshly transferred back resource.
+    if !scanout_rect(
+        ctrl,
+        0,
+        ctrl.resource_id,
+        Rect { x: 0, y: 0, width: ctrl.fb_width, height: ctrl.fb_height },
+    ) {
+        return 0;
+    }
+    // The old front is now the next back buffer. Mirror the changed rect so
+    // it remains a complete frame for the next partial update.
+    copy_rect(ctrl.fb_va, ctrl.fb_va2, ctrl.fb_stride, r);
+    // 镜像写的是**客户机内存**：virtio-gpu 每个 resource 在宿主侧还有一份
+    // pixmap 缓存（TRANSFER_TO_HOST_2D 才会更新）。只写内存不 transfer，
+    // 下次翻到该 resource 时会显示它上一帧的旧像素——典型现象是"指针幽灵"：
+    // 旧位置的箭头在换回该缓冲时又出现。
+    flush_fb_cache_rect(ctrl, r);
+    let mirrored_rid = ctrl.back_rid;
+    if mirrored_rid != RESOURCE_INVALID {
+        let _ = transfer_and_flush_rect_rid(ctrl, r, mirrored_rid);
+    }
+    if !flip {
+        return 0;
+    }
+    core::mem::swap(&mut ctrl.fb_va, &mut ctrl.fb_va2);
+    core::mem::swap(&mut ctrl.fb_phys, &mut ctrl.fb_phys2);
+    core::mem::swap(&mut ctrl.fb_bytes, &mut ctrl.fb2_bytes);
+    core::mem::swap(&mut ctrl.resource_id, &mut ctrl.back_rid);
+    ctrl.flip_idx ^= 1;
+    1
+}
+
+/// Full-screen present (init / mode switch / error recovery).
 unsafe fn flush_locked(ctrl: &mut Controller) {
-    // Guard: if framebuffer DMA not yet allocated/mapped, skip flush.
     if ctrl.fb_va.is_null() || ctrl.fb_width == 0 || ctrl.fb_height == 0 {
         return;
     }
-    // 读回验证：高半区 VA 处是否有渲染数据（映射错位排查）
-    // 一锤定音：写已知值到高半区 fb_va[0]，读回 + identity 0x28c1000 对比
-        // Framebuffer pages are mapped cacheable (WB): glyph pixels rendered by
-    // the software console sit in CPU caches until flushed.  The device DMA
-    // (TRANSFER) reads physical memory, so push the whole FB out of the cache
-    // first; otherwise the host copies stale zeros and the display stays blank.
-    let dirty = if ctrl.dirty_valid {
-        ctrl.dirty_valid = false;
-        Rect {
-            x: ctrl.dirty_min_x,
-            y: ctrl.dirty_min_y,
-            width: ctrl.dirty_max_x.saturating_sub(ctrl.dirty_min_x),
-            height: ctrl.dirty_max_y.saturating_sub(ctrl.dirty_min_y),
-        }
-    } else {
-        Rect { x: 0, y: 0, width: 0, height: 0 }
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: ctrl.fb_width,
+        height: ctrl.fb_height,
     };
-
-    let old_valid = ctrl.cursor_software && ctrl.cursor_save_valid;
-    let new_visible = ctrl.cursor_software && ctrl.cursor_visible;
-
-    // Union bounding box of: dirty rect, previous cursor region, new cursor region.
-    let mut x1 = dirty.x;
-    let mut y1 = dirty.y;
-    let mut x2 = dirty.x + dirty.width;
-    let mut y2 = dirty.y + dirty.height;
-    if old_valid {
-        let ox = ctrl.cursor_save_x;
-        let oy = ctrl.cursor_save_y;
-        x1 = x1.min(ox);
-        y1 = y1.min(oy);
-        x2 = x2.max((ox.saturating_add(CURSOR_GLYPH as u32)).min(ctrl.fb_width));
-        y2 = y2.max((oy.saturating_add(CURSOR_GLYPH as u32)).min(ctrl.fb_height));
-    }
-    if new_visible {
-        let nx = ctrl.cursor_pos_x;
-        let ny = ctrl.cursor_pos_y;
-        x1 = x1.min(nx);
-        y1 = y1.min(ny);
-        x2 = x2.max((nx.saturating_add(CURSOR_GLYPH as u32)).min(ctrl.fb_width));
-        y2 = y2.max((ny.saturating_add(CURSOR_GLYPH as u32)).min(ctrl.fb_height));
-    }
-
-    // Nothing dirty and no cursor activity 鈫?full framebuffer.
-    if x2 <= x1 || y2 <= y1 {
-        x1 = 0;
-        y1 = 0;
-        x2 = ctrl.fb_width;
-        y2 = ctrl.fb_height;
-    }
-
-    draw_software_cursor(ctrl);
-    // Flush cursor-painted pixels out of CPU cache before DMA reads them.
-    if ctrl.cursor_save_valid {
-        for yy in ctrl.cursor_save_y..ctrl.cursor_save_y + CURSOR_GLYPH as u32 {
-            if yy >= ctrl.fb_height { break; }
-            let row_addr = ctrl.fb_va.wrapping_add((yy * ctrl.fb_stride) as usize);
-            let mut px = ctrl.cursor_save_x;
-            while px < ctrl.cursor_save_x + CURSOR_GLYPH as u32 {
-                if px >= ctrl.fb_width { break; }
-                unsafe { core::arch::asm!("clflush [{}]", in(reg) row_addr.wrapping_add((px * 4) as usize), options(nostack, preserves_flags)); }
-                px += 8;
-            }
-        }
-    }
-
-    // Only clflush the dirty+cursor region, not the whole 4 MB framebuffer.
-    let rx1 = (x1 as usize) * (ctrl.fb_stride as usize) * 4;
-    let rx2 = (x2 as usize) * 4;
-    for ry in y1..y2 {
-        let row = ctrl.fb_va.wrapping_add((ry as usize) * (ctrl.fb_stride as usize));
-        let mut px = x1 as usize;
-        while px < x2 as usize {
-            unsafe { core::arch::asm!("clflush [{}]", in(reg) row.wrapping_add(px * 4), options(nostack, preserves_flags)); }
-            px += 16;
-        }
-    }
-    transfer_and_flush_rect(ctrl, Rect { x: x1, y: y1, width: x2 - x1, height: y2 - y1 });
+    let _ = present_rect(ctrl, full, false);
 }
 
 /// Called by vga.rs after a write batch (write_str_raw / redraw / scroll).
@@ -1955,6 +2994,7 @@ unsafe extern "sysv64" fn flush_framebuffer() {
             flush_locked(ctrl);
         }
     }
+    apply_pending_cursor();
 
     core::arch::asm!("push {0}", "popfq", in(reg) flags);
 }
@@ -1979,55 +3019,52 @@ fn fill_arrow_cursor(buf: *mut u32) {
     }
 }
 
-/// Software cursor: restore the pixels under the previous cursor position,
-/// then save + draw the glyph at the current position.  Handles move, hide
-/// (visible鈫抐alse just erases) and show.  No-op when a hardware cursor is
-/// active.
-unsafe fn draw_software_cursor(ctrl: &mut Controller) {
-    if !ctrl.cursor_software {
-        return;
+/// 换硬件光标位图（`SYS_FB_CURSOR` → 内核 → 这里）。`ptr` 是内核 VA，
+/// 位图 64×64、`0xAARRGGBB`。返回 1 = 已换到平面（顺带按当前位置重发一次
+/// `UPDATE_CURSOR`，形态切换立刻可见）；0 = 没有平面（内核回 -1，合成器
+/// 退回软件 sprite）。
+pub unsafe extern "sysv64" fn cursor_image_cb(
+    ptr: *const u8,
+    len: usize,
+    hot_x: u32,
+    hot_y: u32,
+) -> u8 {
+    if ptr.is_null() || len != CURSOR_MAX * CURSOR_MAX * 4 {
+        return 0;
     }
-    let stride = ctrl.fb_stride as u32;
-    let fb = ctrl.fb_va;
-    if fb.is_null() {
-        return;
+    let Some(mut g) = VIRTIO_GPU.try_lock() else { return 0 };
+    let Some(ctrl) = g.as_mut() else { return 0 };
+    if !ctrl.cursor_hw_ok {
+        return 0;
     }
-    // Erase the previous underline by restoring saved pixels (only the underline row).
-    // cursor_save_y 已经是带 +（CURSOR_GLYPH-1）偏移后的真实下划线行
-    // （见下方保存处：cursor_save_y = cursor_pos_y + (CURSOR_GLYPH - 1)），
-    // 这里不能再加一次偏移——否则擦除落到下划线下方 7px 处，旧光标永远残留
-    // （表现为退格时光标"滞留"，同时在新位置又画出一条）。
-    if ctrl.cursor_save_valid {
-        let px = ctrl.cursor_save_x;
-        let py = ctrl.cursor_save_y;
-        if py < ctrl.fb_height {
-            for gx in 0..CURSOR_GLYPH {
-                let fx = px.saturating_add(gx as u32);
-                if fx >= ctrl.fb_width { break; }
-                *fb.add((py * stride + fx) as usize) = ctrl.cursor_save[gx];
-            }
-        }
-        ctrl.cursor_save_valid = false;
-    }
-    // If hidden, we only needed to erase.
-    if !ctrl.cursor_visible {
-        return;
-    }
-    // Save the underline row pixels and draw the underline.
-    let x = ctrl.cursor_pos_x;
-    let y = ctrl.cursor_pos_y + (CURSOR_GLYPH as u32 - 1);
-    if y < ctrl.fb_height {
-        for gx in 0..CURSOR_GLYPH {
-            let fx = x.saturating_add(gx as u32);
-            if fx >= ctrl.fb_width { break; }
-            let idx = (y * stride + fx) as usize;
-            ctrl.cursor_save[gx] = *fb.add(idx);
-            *fb.add(idx) = 0xFFFF_FFFF;
-        }
-    }
-    ctrl.cursor_save_valid = true;
-    ctrl.cursor_save_x = x;
-    ctrl.cursor_save_y = y;
+    // 1) 位图拷进光标 DMA 页（宿主是按这块物理页建 pixman 图像的）。
+    core::ptr::copy_nonoverlapping(
+        ptr,
+        ctrl.cursor_dma_va as *mut u8,
+        CURSOR_MAX * CURSOR_MAX * 4,
+    );
+    ctrl.cursor_hot_x = hot_x.min(CURSOR_MAX as u32 - 1);
+    ctrl.cursor_hot_y = hot_y.min(CURSOR_MAX as u32 - 1);
+    // 2) TRANSFER_TO_HOST_2D 把像素推进宿主侧资源。
+    clear_cmd_resp(ctrl);
+    let cmd = &mut *(ctrl.cmd_va as *mut TransferToHost2D);
+    cmd.hdr = hdr(CMD_TRANSFER_TO_HOST_2D, 0);
+    cmd.r = Rect { x: 0, y: 0, width: CURSOR_MAX as u32, height: CURSOR_MAX as u32 };
+    cmd.offset = 0;
+    cmd.resource_id = ctrl.cursor_rid;
+    cmd.padding = 0;
+    let _ = submit_and_wait(
+        ctrl,
+        core::mem::size_of::<TransferToHost2D>(),
+        core::mem::size_of::<CtrlHdr>(),
+    );
+    // 3) 已在屏上的位置立刻换成新形态：把位置缓存打成无效值，
+    //    `update_cursor` 的"位置没变就不发"短路就不会挡这一次。
+    let (px, py, vis) = (ctrl.cursor_pos_x, ctrl.cursor_pos_y, ctrl.cursor_visible);
+    ctrl.cursor_pos_x = u32::MAX;
+    update_cursor(ctrl, px, py, vis);
+    ksupport::idt::serial_line("[virtio-gpu] cursor image set (hw plane)");
+    1
 }
 
 fn init_cursor(ctrl: &mut Controller) -> bool {
@@ -2040,14 +3077,12 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
         Some(p) => p,
         None => {
             ctrl.cursor_hw_ok = false;
-            ctrl.cursor_software = true;
             return false;
         }
     };
     if !vmm::map_physical_range(phys, cursor_bytes) {
         pmm::free_frames(phys, cursor_pages);
         ctrl.cursor_hw_ok = false;
-        ctrl.cursor_software = true;
         return false;
     }
     let va = vmm::phys_win(phys) as *mut u32;
@@ -2068,7 +3103,6 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
             ctrl.cursor_dma_pages = 0;
             ctrl.cursor_dma_va = core::ptr::null_mut();
             ctrl.cursor_hw_ok = false;
-            ctrl.cursor_software = true;
             return false;
         }
     };
@@ -2090,7 +3124,6 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
         ctrl.cursor_dma_va = core::ptr::null_mut();
         ctrl.resource_alloc.free(rid);
         ctrl.cursor_hw_ok = false;
-        ctrl.cursor_software = true;
         return false;
     }
     if !resource_attach_backing_explicit(ctrl, rid, phys, false, 0, cursor_bytes) {
@@ -2101,7 +3134,6 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
         ctrl.cursor_dma_va = core::ptr::null_mut();
         ctrl.resource_alloc.free(rid);
         ctrl.cursor_hw_ok = false;
-        ctrl.cursor_software = true;
         return false;
     }
 
@@ -2117,9 +3149,9 @@ fn init_cursor(ctrl: &mut Controller) -> bool {
     }
     let _ = submit_and_wait(ctrl, core::mem::size_of::<TransferToHost2D>(), core::mem::size_of::<CtrlHdr>());
     ctrl.cursor_hw_ok = true;
-    ctrl.cursor_software = true;
-    ksupport::idt::serial_line("[virtio-gpu] cursor hw OK");
-    update_cursor(ctrl, 0, 0, true);
+    // 指针统一由内核 console / 用户态渲染器的**软件 sprite**合成：本平面
+    // 不做 UPDATE_CURSOR，避免同一位置出现两个指针。
+    update_cursor(ctrl, 0, 0, false);
     true
 }
 
@@ -2130,9 +3162,7 @@ fn update_cursor(ctrl: &mut Controller, x: u32, y: u32, visible: bool) {
     ctrl.cursor_pos_x = x;
     ctrl.cursor_pos_y = y;
     ctrl.cursor_visible = visible;
-    // Software cursor fallback: there is no hardware cursor resource, so just
-    // record the position and let flush_framebuffer render the glyph.
-    if ctrl.cursor_software {
+    if !ctrl.cursor_hw_ok {
         return;
     }
     unsafe {
@@ -2153,48 +3183,33 @@ fn update_cursor(ctrl: &mut Controller, x: u32, y: u32, visible: bool) {
     }
 }
 
-/// Public API: move the hardware cursor to (x, y) on scanout 0.
-pub fn move_cursor(x: u32, y: u32) {
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    let mut g = VIRTIO_GPU.lock();
-    let Some(ctrl) = g.as_mut() else {
-        unsafe { core::arch::asm!("push {0}", "popfq", in(reg) flags); }
-        return;
-    };
-    if ctrl.cursor_software {
-        ctrl.cursor_pos_x = x;
-        ctrl.cursor_pos_y = y;
-        // flush deferred to write_str_raw batch flush
-    } else {
-        update_cursor(ctrl, x, y, ctrl.cursor_visible);
-    }
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
-    }
-}
-
-/// Public API: set cursor visibility.
-pub fn set_cursor_visible(visible: bool) {
-    let flags: u64;
-    unsafe {
-        core::arch::asm!("pushfq", "pop {0}", "cli", out(reg) flags);
-    }
-    let mut g = VIRTIO_GPU.lock();
-    let Some(ctrl) = g.as_mut() else {
-        unsafe { core::arch::asm!("push {0}", "popfq", in(reg) flags); }
-        return;
-    };
-    if ctrl.cursor_software {
-        ctrl.cursor_visible = visible;
-        // flush deferred
-    } else {
-        update_cursor(ctrl, ctrl.cursor_pos_x, ctrl.cursor_pos_y, visible);
-    }
-    unsafe {
-        core::arch::asm!("push {0}", "popfq", in(reg) flags);
+/// Apply the newest cursor request without blocking on the framebuffer lock.
+/// If a console flush owns the controller, the request stays in CURSOR_REQ and
+/// the next pointer poll (or the end of that flush) applies it.
+pub fn apply_pending_cursor() {
+    loop {
+        let req = CURSOR_REQ.swap(0, core::sync::atomic::Ordering::AcqRel);
+        if req & CURSOR_REQ_VALID == 0 {
+            return;
+        }
+        let Some(mut g) = VIRTIO_GPU.try_lock() else {
+            // Preserve the request unless a newer one already replaced it.
+            let _ = CURSOR_REQ.compare_exchange(
+                0,
+                req,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            );
+            return;
+        };
+        let Some(ctrl) = g.as_mut() else {
+            return;
+        };
+        let x = (req & 0xFFFF_FFFF) as u32;
+        let y = ((req >> 32) & 0xFFFF) as u32;
+        let visible = req & CURSOR_REQ_VISIBLE != 0;
+        update_cursor(ctrl, x, y, visible);
+        // Loop so a position that arrived during UPDATE_CURSOR is not lost.
     }
 }
 
@@ -2203,7 +3218,10 @@ pub fn set_cursor_visible(visible: bool) {
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 
 pub fn handle_interrupt() {
-    let mut g = VIRTIO_GPU.lock();
+    // Never spin on the controller lock from IRQ context: the interrupted
+    // context may be inside a synchronous flush that already holds it. The
+    // submit paths poll the used ring, so skipping the drain is safe.
+    let Some(mut g) = VIRTIO_GPU.try_lock() else { return };
     let Some(ctrl) = g.as_mut() else { return };
     unsafe {
         // Read ISR to acknowledge the device-level interrupt.
@@ -2317,6 +3335,39 @@ unsafe fn unmask_pic_irq(irq: u8) {
 /// Called on panic / shutdown so the host compositor stops scanning out
 /// the (now-stale) framebuffer.  Iterates all per-scanout resources and
 /// the hardware cursor resource.
+/// Free both halves of the primary double buffer. `resource_id` and
+/// `back_rid` alternate on every flip, so `scanout_res[0]` is not a reliable
+/// owner; clear it without freeing to avoid a double release.
+fn teardown_primary(ctrl: &mut Controller) {
+    let a = ctrl.resource_id;
+    let b = ctrl.back_rid;
+    if a != RESOURCE_INVALID {
+        let _ = resource_detach_backing(ctrl, a);
+        let _ = resource_unref(ctrl, a);
+        ctrl.resource_alloc.free(a);
+        if !ctrl.fb_scatter && ctrl.fb_phys != 0 {
+            pmm::free_frames(ctrl.fb_phys, (ctrl.fb_bytes + 4095) / 4096);
+        }
+    }
+    if b != RESOURCE_INVALID && b != a {
+        let _ = resource_detach_backing(ctrl, b);
+        let _ = resource_unref(ctrl, b);
+        ctrl.resource_alloc.free(b);
+        if ctrl.fb_phys2 != 0 {
+            pmm::free_frames(ctrl.fb_phys2, (ctrl.fb2_bytes + 4095) / 4096);
+        }
+    }
+    ctrl.resource_id = RESOURCE_INVALID;
+    ctrl.back_rid = RESOURCE_INVALID;
+    ctrl.fb_phys = 0;
+    ctrl.fb_phys2 = 0;
+    ctrl.fb_bytes = 0;
+    ctrl.fb2_bytes = 0;
+    ctrl.fb_va = core::ptr::null_mut();
+    ctrl.fb_va2 = core::ptr::null_mut();
+    ctrl.scanout_res[0] = ScanoutResource::zero();
+}
+
 pub fn detach() {
     let flags: u64;
     unsafe {
@@ -2328,8 +3379,9 @@ pub fn detach() {
         return;
     };
     unsafe {
-        // Tear down all per-scanout resources.
-        for sid in 0..MAX_SCANOUTS as u32 {
+        teardown_primary(ctrl);
+        // Remaining scanout IDs are independent framebuffers.
+        for sid in 1..MAX_SCANOUTS as u32 {
             teardown_scanout_resource(ctrl, sid);
         }
         // Unref hardware cursor resource if it was allocated.
@@ -2358,7 +3410,13 @@ pub fn detach() {
 // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺?
 
 pub fn init() -> Result<(), ()> {
-    let (bus, dev, fun) = find_virtio_gpu().ok_or(())?;
+    let Some((bus, dev, fun)) = find_virtio_gpu() else {
+        ksupport::idt::serial_line("[vgpu] pci scan: virtio-gpu device not found");
+        return Err(());
+    };
+    ksupport::idt::serial_hex_line("[vgpu] pci found at bus=", bus as u64);
+    ksupport::idt::serial_hex_line("[vgpu]   dev=", dev as u64);
+    ksupport::idt::serial_hex_line("[vgpu]   fun=", fun as u64);
 
     let irq = (pci_read(bus, dev, fun, PCI_INTERRUPT_LINE) & 0xFF) as u8;
 
@@ -2414,13 +3472,42 @@ pub fn init() -> Result<(), ()> {
     }
 
     // 鈹€鈹€ Device negotiation 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+    // 先读 host feature（低字），再谈 VIRGL / BLOB / CTX_INIT。
+    // 只读不写，保证 2D-only 设备（virtio-gpu-pci）行为完全不变。
+    let dev_features: u64 = unsafe {
+        match transport {
+            Transport::Legacy { .. } => transport.r16(LEG_HOST_FEATURES) as u64,
+            Transport::Modern { .. } => {
+                transport.mod_w32(MOD_DEVICE_FEATURE_SEL, 0);
+                let lo = transport.mod_r32(MOD_DEVICE_FEATURE) as u64;
+                transport.mod_w32(MOD_DEVICE_FEATURE_SEL, 1);
+                let hi = transport.mod_r32(MOD_DEVICE_FEATURE) as u64;
+                lo | (hi << 32)
+            }
+        }
+    };
+    // 3D 能力的落点在 Vulkan：要么走 venus（virtio-gpu 的 Vulkan capset），
+    // 要么由 guest 侧 Vulkan ICD 自己渲染。两条路都需要设备暴露 VIRGL 特性，
+    // 因此这里仍然协商；是否真的用 venus 由 probe_capsets 判断（宿主没有
+    // render server 时 venus ctx 建不起来，会退到 virgl ctx / 纯 2D）。
+    let want_3d = VIRTIO_GPU_F_VIRGL
+        | VIRTIO_GPU_F_RESOURCE_BLOB
+        | VIRTIO_GPU_F_CONTEXT_INIT
+        | VIRTIO_GPU_F_VENUS;
+    let negotiated = dev_features & want_3d;
+    ksupport::idt::serial_hex_line("[virtio-gpu] dev_features=", dev_features);
+    ksupport::idt::serial_hex_line("[virtio-gpu] negotiated=", negotiated);
+    let has_virgl = negotiated & VIRTIO_GPU_F_VIRGL != 0;
+
     unsafe {
         match transport {
             Transport::Legacy { .. } => {
                 transport.w8(LEG_STATUS, 0); // reset
                 transport.w8(LEG_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
                 transport.w8(LEG_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
-                // 2D driver: no features need negotiating beyond legacy.
+                if negotiated != 0 {
+                    transport.w32(LEG_GUEST_FEATURES, negotiated as u16 as u32);
+                }
                 transport.w8(
                     LEG_STATUS,
                     VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
@@ -2438,11 +3525,9 @@ pub fn init() -> Result<(), ()> {
                 transport.mod_w8(MOD_DEVICE_STATUS, 0);
                 transport.mod_w8(MOD_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
                 transport.mod_w8(MOD_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER);
-                // Negotiate VERSION_1 (feature bit 32).  Select high word (1),
-                // write bit 0 of that word (= bit 32 overall); low word has no
-                // features to set for a 2D driver.
+                // 低字：只写 host 真正提供的位（VIRGL/BLOB/CTX_INIT）。
                 transport.mod_w32(MOD_DRIVER_FEATURE_SEL, 0);
-                transport.mod_w32(MOD_DRIVER_FEATURE, 0);
+                transport.mod_w32(MOD_DRIVER_FEATURE, negotiated as u32);
                 transport.mod_w32(MOD_DRIVER_FEATURE_SEL, 1);
                 transport.mod_w32(MOD_DRIVER_FEATURE, (VIRTIO_F_VERSION_1 >> 32) as u32);
                 transport.mod_w8(
@@ -2483,6 +3568,22 @@ pub fn init() -> Result<(), ()> {
         core::ptr::write_bytes(resp_va, 0, 4096);
     }
 
+    // 异步 FLUSH 槽的 DMA 页（4 槽 cmd/resp，一页足够）。
+    let flush_dma_phys = pmm::alloc_kind(pmm::FrameKindTag::Below, DMA_LIMIT, 0).ok_or(())?;
+    vmm::map_physical_range(flush_dma_phys, 4096);
+    let flush_dma_va = vmm::phys_win(flush_dma_phys) as *mut u8;
+    unsafe {
+        core::ptr::write_bytes(flush_dma_va, 0, 4096);
+    }
+
+    // 异步 TRANSFER 槽的 DMA 页（3 槽 cmd/resp，同样一页）。
+    let xfer_dma_phys = pmm::alloc_kind(pmm::FrameKindTag::Below, DMA_LIMIT, 0).ok_or(())?;
+    vmm::map_physical_range(xfer_dma_phys, 4096);
+    let xfer_dma_va = vmm::phys_win(xfer_dma_phys) as *mut u8;
+    unsafe {
+        core::ptr::write_bytes(xfer_dma_va, 0, 4096);
+    }
+
     let mut ctrl = Controller {
         transport,
         irq,
@@ -2497,6 +3598,7 @@ pub fn init() -> Result<(), ()> {
         fb_scatter: false,
         fb_aperture: 0,
         fb_bytes: 0,
+        fb2_bytes: 0,
         fb_va: core::ptr::null_mut(),
         fb_va2: core::ptr::null_mut(),
         fb_phys2: 0,
@@ -2517,23 +3619,37 @@ pub fn init() -> Result<(), ()> {
         cursor_pos_y: 0,
         cursor_visible: false,
         cursor_hw_ok: false,
-        cursor_software: false,
         cursor_dma_phys: 0,
         cursor_dma_pages: 0,
         cursor_dma_va: core::ptr::null_mut(),
-        cursor_save: [0; CURSOR_GLYPH * CURSOR_GLYPH],
-        cursor_save_valid: false,
-        cursor_save_x: 0,
-        cursor_save_y: 0,
-        dirty_min_x: 0,
-        dirty_min_y: 0,
-        dirty_max_x: 0,
-        dirty_max_y: 0,
-        dirty_valid: false,
         next_fence_id: 0,
         pending_fences: [PendingFence::zero(); MAX_PENDING_FENCES],
         fence_map: [0; QUEUE_SIZE],
+        flush_dma_phys,
+        flush_dma_va,
+        flush_slot_busy: [false; FLUSH_ASYNC_SLOTS],
+        flush_slot_of_head: [0xFF; QUEUE_SIZE],
+        flush_slot_rr: 0,
+        flush_async_count: 0,
+        flush_async_fallback: 0,
+        xfer_dma_phys,
+        xfer_dma_va,
+        xfer_slot_busy: [false; XFER_ASYNC_SLOTS],
+        xfer_slot_of_head: [0xFF; QUEUE_SIZE],
+        xfer_slot_rect: [Rect { x: 0, y: 0, width: 0, height: 0 }; XFER_ASYNC_SLOTS],
+        xfer_slot_rr: 0,
+        xfer_async_count: 0,
+        xfer_async_fallback: 0,
+        xfer_errors: 0,
         msix_vectors: [0; MSIX_NUM_VECTORS],
+        virgl_ctx: 0,
+        use_3d: false,
+        use_blob: false,
+        ext_rid: RESOURCE_INVALID,
+        ext_stride: 0,
+        ext_w: 0,
+        ext_h: 0,
+        gbufs: [Gbuf::EMPTY; GBUF_MAX],
     };
 
     // Actually set up the queues with the real controller.
@@ -2546,6 +3662,14 @@ pub fn init() -> Result<(), ()> {
     }
 
     // 鈹€鈹€ GET_DISPLAY_INFO (multi-scanout) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+    // V1：host 给了 VIRGL 就先枚举 capset / 试建上下文，结果只进串口。
+    if has_virgl {
+        ctrl.virgl_ctx = probe_capsets(&mut ctrl, negotiated).unwrap_or(0);
+        // 3D/blob 上下文保留给**离屏渲染**（V2 venus / V3 合成）。扫描输出恒为 2D
+        // （见 `create_scanout_resource` 的设计约束），因此这里不再置 `use_blob`：
+        // 置真会让 `transfer_and_flush_rect_rid` 误以为宿主直接读 guest 内存，
+        // 跳过 TRANSFER，屏上会停在旧帧。
+    }
     get_display_info(&mut ctrl);
     if ctrl.num_scanouts == 0 {
         ctrl.scanouts[0] = ScanoutInfo { id: 0, w: 640, h: 480 };
@@ -2607,35 +3731,62 @@ pub fn init() -> Result<(), ()> {
     ctrl.fb_width = w;
     ctrl.fb_height = h;
     ctrl.fb_stride = w;
-    // Double buffer: create second DMA + resource. 任何失败都回退到单缓冲
-    // (fb_va2 = 0):绝不映射物理页 0,也不伪造 resource id(旧代码用 999)。
-    let bytes2 = (w as usize) * (h as usize) * 4;
-    let pages = (bytes2 + 4095) / 4096;
+    // True double buffer: two 2D resources backed by separate DMA buffers.
+    // `resource_id`/`fb_va` is the back buffer; `back_rid`/`fb_va2` is the
+    // front buffer currently scanned out. A failed second allocation falls
+    // back to the single-buffer host-texture present.
     ctrl.fb_va2 = core::ptr::null_mut();
     ctrl.fb_phys2 = 0;
-    ctrl.back_rid = 0;
+    ctrl.fb2_bytes = 0;
+    ctrl.back_rid = RESOURCE_INVALID;
     ctrl.flip_idx = 0;
-    if let Some(phys2) = pmm::alloc_kind(pmm::FrameKindTag::Contig, pages as u64, 0).filter(|p| *p != 0) {
-        if !ksupport::vmm::map_physical_range(phys2, bytes2) {
-            ksupport::idt::serial_line("[virtio-gpu] double buffer map failed");
-        } else if let Some(rid2) = ctrl.resource_alloc.alloc() {
-            let va2 = ksupport::vmm::phys_win(phys2) as *mut u32;
-            if resource_create_2d(&mut ctrl, rid2, 0, w, h)
-                && resource_attach_backing_explicit(&mut ctrl, rid2, phys2, false, 0, bytes2)
-            {
+    // 单扫描资源模式下不再分配第二张 4MB 后备：`setup_scanout_resource`
+    // 已经把 scanout 0 指向 `resource_id`，控制台/合成器写的也就是这张，
+    // present 只做 TRANSFER + FLUSH。
+    let second_rid = if SINGLE_SCANOUT { None } else { ctrl.resource_alloc.alloc() };
+    if let Some(rid2) = second_rid {
+        if let Some((phys2, scatter2, aperture2, va2, bytes2)) = alloc_fb_dma(w, h) {
+            if create_scanout_resource(
+                &mut ctrl,
+                rid2,
+                w,
+                h,
+                phys2,
+                scatter2,
+                aperture2,
+                bytes2,
+            ) {
                 unsafe { core::ptr::write_bytes(va2 as *mut u8, 0, bytes2); }
-                ctrl.fb_va2 = va2;
-                ctrl.fb_phys2 = phys2;
-                ctrl.back_rid = rid2;
+                let full = Rect { x: 0, y: 0, width: w, height: h };
+                if scanout_rect(&mut ctrl, 0, rid2, full) {
+                    ctrl.fb_va2 = va2;
+                    ctrl.fb_phys2 = phys2;
+                    ctrl.fb2_bytes = bytes2;
+                    ctrl.back_rid = rid2;
+                } else {
+                    let _ = resource_detach_backing(&mut ctrl, rid2);
+                    let _ = resource_unref(&mut ctrl, rid2);
+                    pmm::free_frames(phys2, (bytes2 + 4095) / 4096);
+                    ctrl.resource_alloc.free(rid2);
+                }
             } else {
-                ksupport::idt::serial_line("[virtio-gpu] double buffer resource failed");
+                let _ = resource_unref(&mut ctrl, rid2);
+                pmm::free_frames(phys2, (bytes2 + 4095) / 4096);
+                ctrl.resource_alloc.free(rid2);
             }
         } else {
-            ksupport::idt::serial_line("[virtio-gpu] double buffer rid alloc failed");
+            ctrl.resource_alloc.free(rid2);
         }
-    } else {
-        ksupport::idt::serial_line("[virtio-gpu] double buffer alloc failed");
     }
+    ksupport::idt::serial_hex_line("[virtio-gpu] fb_phys=", ctrl.fb_phys);
+    ksupport::idt::serial_hex_line("[virtio-gpu] back_phys=", ctrl.fb_phys2);
+    ksupport::idt::serial_hex_line("[virtio-gpu] back_va=", ctrl.fb_va2 as u64);
+    if ctrl.fb_va2.is_null() {
+        ksupport::idt::serial_line("[virtio-gpu] single scanout resource; present = TRANSFER + FLUSH only");
+    } else {
+        ksupport::idt::serial_line("[virtio-gpu] double buffer ready (guest flip + SET_SCANOUT)");
+    }
+    ksupport::idt::serial_hex_line("[virtio-gpu] async transfer slots=", XFER_ASYNC_SLOTS as u64);
 
     // 鈹€鈹€ Interrupt delivery: MSI-X multi-vector, PIC INTx fallback 鈹€鈹€鈹€鈹€鈹€鈹€
     let msix = try_enable_msix(&mut ctrl, bus, dev, fun);
@@ -2646,10 +3797,10 @@ pub fn init() -> Result<(), ()> {
         unsafe { unmask_pic_irq(irq) };
     }
 
-    // 鈹€鈹€ Hardware cursor (with software fallback) 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+    // 鈹€鈹€ Hardware cursor plane (mouse; never drawn into the framebuffer) 鈹€
     let cursor_ok = init_cursor(&mut ctrl);
     if !cursor_ok {
-        ksupport::idt::serial_line("[virtio-gpu] cursor init failed 鈥?software fallback");
+        ksupport::idt::serial_line("[virtio-gpu] hardware cursor unavailable");
     }
 
     let fb_pixels = ctrl.fb_va as usize;
@@ -2676,6 +3827,12 @@ pub fn init() -> Result<(), ()> {
         flush_framebuffer,
         flush_rect,
         cursor_move_cb,
+        fb_prewrite,
+        cursor_image_cb,
+        scanout_bind_cb,
+        scanout_flush_cb,
+        scanout_unbind_cb,
+        gbuf_cb,
     );
     ksupport::idt::serial_line(
         if fb_ok { "[virtio-gpu] console retarget OK" } else { "[virtio-gpu] console retarget FAILED" },

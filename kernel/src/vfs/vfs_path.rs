@@ -85,10 +85,13 @@ const SYMLINKS: &[(&[u8], &[u8])] = &[
     (b"/var", b"/State"),
     (b"/tmp", b"/State/temp"),
     (b"/run", b"/State/Run"),
-    (b"/bin", b"/System/bin"),
-    (b"/sbin", b"/System/bin"),
     (b"/lib", b"/System/lib"),
     (b"/lib64", b"/System/lib"),
+    // POSIX/libc++ 的时区库按 /usr/share/zoneinfo 读 tzdata；FormaOS 的
+    // 系统数据在 /System/share（没有 /System/usr 树），这里给该子树一条
+    // 具体映射（必须排在 /usr 之前，SYMLINKS 首个匹配生效）。
+    (b"/usr/share/zoneinfo", b"/System/share/zoneinfo"),
+    (b"/usr/share/locale", b"/System/share/locale"),
     (b"/usr", b"/System/usr"),
     (b"/home", b"/Home"),
     (b"/mnt", b"/Volumes"),

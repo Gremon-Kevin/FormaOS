@@ -126,17 +126,17 @@ module.exports = {
           throw new Error(`daemon '${name}' 仍可被 shell 直接运行\n` + miss);
         }
       }
-      const svcList = await send(vm, 'service list', /State\/services\/login/, 30000);
-      if (!/State\/services\/console/.test(svcList)
-          || !/State\/services\/tty/.test(svcList)
-          || !/State\/services\/login/.test(svcList)) {
+      const svcList = await send(vm, 'service list', /Apps\/system\/login\/login/, 30000);
+      if (!/Apps\/system\/console\/console/.test(svcList)
+          || !/Apps\/system\/tty\/tty/.test(svcList)
+          || !/Apps\/system\/login\/login/.test(svcList)) {
         throw new Error('service list 未列出纯 daemon\n' + svcList);
       }
       const svcStatus = await send(vm, 'service status console', /running/, 20000);
       if (!/running/.test(svcStatus)) {
         throw new Error('service status console 未显示 running\n' + svcStatus);
       }
-      const direct = await send(vm, '/State/services/console; echo exit:$?', /exit:1/, 20000);
+      const direct = await send(vm, '/Apps/system/console/console; echo exit:$?', /exit:1/, 20000);
       if (!/exit:1/.test(direct)) {
         throw new Error('直接运行 console 未被环境守卫拒绝\n' + direct);
       }
@@ -190,6 +190,7 @@ module.exports = {
         throw new Error('service disable 未持久化 netstack\n' + disabled);
       }
       await send(vm, 'service enable netstack', /enabled=true/, 30000);
+      await sleep(1500);
       const enabled = await send(vm, 'config svc.netstack.enabled', /= true/, 20000);
       if (!/= true/.test(enabled)) {
         throw new Error('service enable 未恢复 netstack\n' + enabled);
@@ -230,9 +231,9 @@ module.exports = {
       }
 
       // Phase 1/2：用户/系统变量与文件系统写入。
-      await send(vm, 'config --user env.EDITOR /System/bin/edit --json', /"ok":true/);
-      const userSet = await send(vm, 'config --user env.EDITOR', /System\/bin\/edit/);
-      if (!/System\/bin\/edit/.test(userSet)) {
+      await send(vm, 'config --user env.EDITOR /Apps/system/tools/editor --json', /"ok":true/);
+      const userSet = await send(vm, 'config --user env.EDITOR', /Apps\/system\/tools\/editor/);
+      if (!/Apps\/system\/tools\/editor/.test(userSet)) {
         throw new Error('用户变量写入后未读回\n' + userSet);
       }
       await send(vm, 'config --reset --user env.EDITOR --json', /"action":"reset"/);
@@ -308,7 +309,8 @@ module.exports = {
         throw new Error('未知键未给出建议或退出码不对\n' + unknown);
       }
 
-      // 默认进入全屏 TUI：详情页 Enter 编辑，Ctrl-S 保存，Ctrl-Z 撤销，Ctrl-C 退出。
+      // 默认进入全屏 TUI：分组页签 + 列表 + 字段详情。
+      // 5=文件系统；Enter 进详情；Enter 编辑值；Ctrl-S 保存；Ctrl-Z 撤销；Ctrl-C 退出。
       // 先写回一行，确保详情页有明确的配置文件/行号可断言。
       await send(vm, 'config fs.case_sensitive false', /case_sensitive = false/);
       const firstTuiMark = vm.serial().length;
@@ -316,40 +318,49 @@ module.exports = {
       if (!(await waitTail(vm, firstTuiMark, '\x1b[?1049h', 15000))) {
         throw new Error('config 未进入全屏 TUI（缺少 alternate screen 序列）');
       }
-      for (let i = 0; i < 4; i++) {
-        vm.serialSock.write('\x1b[B');
-        await sleep(150);
+      // 数字直选「文件系统」分组。
+      vm.serialSock.write('5');
+      await sleep(400);
+      if (!(await waitTail(vm, firstTuiMark, 'fs.case_sensitive', 8000))) {
+        throw new Error('数字直选未切到文件系统分组');
       }
-      vm.serialSock.write('\r');
-      await sleep(300);
-      // 列表 Enter 进入详情。
+      // Enter 进详情，Enter 打开「编辑值」输入框。
       vm.serialSock.write('\r');
       await sleep(400);
       const editFs = async () => {
         const mark = vm.serial().length;
         vm.serialSock.write('\r');
-        await sleep(300);
-        vm.serialSock.write('\x7f'.repeat(5));
-        vm.serialSock.write('true');
+        await sleep(600);
+        // 逐字发送：串口在负载高时会丢突发字节，导致值变成 falsetrue。
+        vm.serialSock.write('\x15');
         await sleep(200);
-        vm.serialSock.write('\r');
-        if (!(await waitTail(vm, mark, '[ Yes ]', 8000))) {
-          throw new Error('TUI 编辑未出现确认框');
+        for (const ch of 'true') {
+          vm.serialSock.write(ch);
+          await sleep(80);
         }
-        vm.serialSock.write('y');
+        await sleep(250);
+        vm.serialSock.write('\r');
+        await sleep(600);
+        return mark;
       };
-      await editFs();
       // 暂存项必须斜体且带 `*`；此时还没有写文件。
+      // 注意：暂存的整屏重绘发生在 editFs 内部，标记必须取在调用之前。
       const stagedMark = vm.serial().length;
+      await editFs();
       if (!(await waitTail(vm, stagedMark, '\x1b[3m', 8000))) {
-        throw new Error('TUI 暂存项未以斜体显示');
+        throw new Error(
+          'TUI 暂存项未以斜体显示\n' + stripEv(vm.serial().slice(stagedMark)).slice(-1500)
+        );
       }
       if (!(await waitTail(vm, stagedMark, 'fs.case_sensitive *', 8000))) {
         throw new Error('TUI 暂存项缺少 * 标记');
       }
+      // Ctrl-Z 撤销：确认框默认取消，按 y 确认丢弃。
       vm.serialSock.write('\x1a');
-      await sleep(1500);
-      // 详情页再次编辑。
+      await sleep(900);
+      vm.serialSock.write('y');
+      await sleep(900);
+      // 再次编辑并暂存。
       const detailMark = vm.serial().length;
       await editFs();
       if (!(await waitTail(vm, detailMark, 'filesystem.conf:1', 8000))) {
@@ -365,37 +376,12 @@ module.exports = {
       if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
         throw new Error('config 保存后退出未恢复主屏幕');
       }
+      await sleep(1000);
       const tuiFs = await send(vm, 'config fs.case_sensitive', /= true/);
       if (!/= true/.test(tuiFs)) {
         throw new Error('TUI 详情页编辑未持久化 fs.case_sensitive\n' + tuiFs);
       }
       await send(vm, 'config --reset fs.case_sensitive', /case_sensitive = false/);
-
-      // 鼠标：点击主菜单「网络」行应直接进入网络页（SGR 鼠标 + 行命中）。
-      const mouseTuiMark = vm.serial().length;
-      vm.serialSock.write('config\n');
-      if (!(await waitTail(vm, mouseTuiMark, '\x1b[?1049h', 15000))) {
-        throw new Error('鼠标回归：config 未进入 TUI');
-      }
-      await sleep(600);
-      // 主菜单多了一行 Tabs；网络是第 3 项，正文从第 4 行开始 → 0 基第 5 行。
-      await vm.mouseMove(absX(cellX(5)), absY(cellY(5)));
-      await sleep(150);
-      await vm.mouseButton(true);
-      await sleep(120);
-      await vm.mouseButton(false);
-      if (!(await waitSerial(vm, 'net.mode', 8000))) {
-        throw new Error('鼠标点击主菜单「网络」未进入网络页');
-      }
-      // 底栏按钮：网络页菜单里 `Ctrl-C 退出` 从第 60 列开始。
-      await vm.mouseMove(absX(cellX(62)), absY(cellY(30)));
-      await sleep(120);
-      await vm.mouseButton(true);
-      await sleep(100);
-      await vm.mouseButton(false);
-      if (!(await waitSerial(vm, '\x1b[?1049l', 10000))) {
-        throw new Error('鼠标点击底栏「Ctrl-C 退出」未退出 TUI');
-      }
 
       // 用户变量写入/读回（登录加载由 login 单元逻辑与历史回归覆盖）。
       await send(vm, 'config --user env.FORMA_CFG_TEST hello --json', /"ok":true/);

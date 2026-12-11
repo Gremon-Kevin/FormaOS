@@ -392,7 +392,13 @@ impl Image {
                         None => false,
                     }
                 });
-                if p.filesz > p.memsz || !tls_align.is_power_of_two() || !within_load {
+                // 纯 .tbss（filesz == 0）没有文件镜像，加载器按线程单独分配，
+                // p_vaddr 允许落在最后一个 PT_LOAD 之外（clang/lld 生成的
+                // libc++.so 就是这样）。.tdata（filesz > 0）必须可映射。
+                if p.filesz > p.memsz
+                    || !tls_align.is_power_of_two()
+                    || (p.filesz != 0 && !within_load)
+                {
                     return None;
                 }
                 o.tls_init = base.checked_add(p.va)?;

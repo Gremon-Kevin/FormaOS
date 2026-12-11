@@ -3,8 +3,8 @@
   "variables": {
     "ROOT_UID": "0",
     "USER_UID": "1000",
-    "SHELL": "/System/bin/sh",
-    "PATH": "/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin",
+    "SHELL": "/Apps/system/sh/sh",
+    "PATH": "/Apps/system/sh:/Apps/system/sysmgr:/Apps/system/zsh:/Apps/system/fpm:/Apps/system/devmgr:/Apps/system/sudo:/Apps/system/su:/Apps/system/diskutils:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/tests",
     "ROOT_HOME": "/Home/root",
     "USER_HOME": "/Home/user1"
   },
@@ -13,10 +13,6 @@
       "path": "/System",
       "mode": "0755",
       "readonly": true
-    },
-    {
-      "path": "/System/bin",
-      "mode": "0755"
     },
     {
       "path": "/System/lib",
@@ -136,7 +132,7 @@
     {
       "path": "/Config/system/environment.conf",
       "mode": "0644",
-      "content": "RUST_BACKTRACE=1\nTERM=xterm-256color\nCOLORTERM=truecolor\nPATH=/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin\nTERMINFO=/System/share/terminfo\nLS_COLORS=di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44\n"
+      "content": "RUST_BACKTRACE=1\nTERM=xterm-256color\nCOLORTERM=truecolor\nLANG=C.UTF-8\nPATH=/Apps/system/sh:/Apps/system/sysmgr:/Apps/system/zsh:/Apps/system/fpm:/Apps/system/devmgr:/Apps/system/sudo:/Apps/system/su:/Apps/system/diskutils:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/tests\nTERMINFO=/System/share/terminfo\nLS_COLORS=di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44\n"
     },
     {
       "path": "/Config/system/hostname",
@@ -146,7 +142,7 @@
     {
       "path": "/Config/system/timezone",
       "mode": "0644",
-      "content": "UTC\n"
+      "content": "Asia/Shanghai\n"
     },
     {
       "path": "/Config/system/shinit",
@@ -161,7 +157,7 @@
     {
       "path": "/Config/default/useradd",
       "mode": "0644",
-      "content": "# useradd -D 默认值（/etc/default/useradd 经内核映射落此）\nGROUP=100\nHOME=/Home\nSHELL=/System/bin/sh\nSKEL=/Home/skel\nCREATE_MAIL_SPOOL=no\n"
+      "content": "# useradd -D 默认值（/etc/default/useradd 经内核映射落此）\nGROUP=100\nHOME=/Home\nSHELL=/Apps/system/sh/sh\nSKEL=/Home/skel\nCREATE_MAIL_SPOOL=no\n"
     },
     {
       "path": "/Config/system/filesystem.conf",
@@ -191,13 +187,39 @@
     {
       "path": "/Config/system/service.conf",
       "mode": "0644",
-      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>] [enabled <bool>] [order <n>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#   enabled <bool>  : false = do not start at boot (default true).\n#   order <n>       : boot start order; omitted = config file order.\n#                     Services not reading /Config or /Home don't need it.\ndevmgr    /System/bin/devmgr     true\nfpmd      /State/services/fpmd     true\nusbdrv    /State/services/usbdrv     true    -    -    -    uid 22 gid 22\nnetdrv    /State/services/netdrv   true    -    -    -    uid 21 gid 21\nnetstack  /State/services/netstack   true\nconsole   /State/services/console    true\ntty       /State/services/tty        true\nlogin     /State/services/login      true    -    -    /dev/pts/0    after /State/.bootready\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
+      "content": "# FormaOS service table (sysmgr reads this at boot)\n# format: name  path  restart  [pipefrom]  [bindclass]  [args]  [uid <n>] [gid <n>] [after <path>] [enabled <bool>] [order <n>]\n#   pipefrom <svc>  : this service's stdin is the stdout pipe of <svc>\n#   bindclass <cls> : on-demand — sysmgr does NOT prestart it; devmgr\n#                     requests it when a device of class <cls> appears\n#                     with no user driver bound.\n#   args <path>     : argv[1] passed to the service (e.g. login's pts path)\n#   uid <n> / gid <n> : service identity (DAC); omitted = run as root.\n#                     sysmgr drops privileges in the child before exec.\n#   after <path>    : boot gate — fork is deferred until the path exists\n#                     (60s timeout, fail-open). init writes /State/.bootready\n#                     after first-boot permission fixup + password migration.\n#   enabled <bool>  : false = do not start at boot (default true).\n#   order <n>       : boot start order; omitted = config file order.\n#                     Services not reading /Config or /Home don't need it.\n# 启动顺序按登录关键路径排：console/tty/login 越早，login 越早拿到 pty；usbdrv/netdrv/netstack 随后并行就绪。\ndevmgr    /Apps/system/devmgr/devmgr       true\nconsole   /Apps/system/console/console     true    -    -    -    target tty\ntty       /Apps/system/tty/tty             true    -    -    -    target tty\nlogin     /Apps/system/login/login         true    -    -    /dev/pts/0    target tty    after /State/.bootready\nfpmd      /Apps/system/fpmd/fpmd           true\ncompd     /Apps/system/compd/compd     true\ngreetd    /Apps/system/greetd/greetd     true    -    -    -    target gui    after /State/.bootready    order 40\nusbdrv    /Apps/system/usbdrv/usbdrv       true    -    -    -    uid 22 gid 22\nnetdrv    /Apps/system/netdrv/netdrv       true    -    -    -    uid 21 gid 21\nnetstack  /Apps/system/netutils/netstack   true\n# devfstest 是 /dev /sys 转发测试程序，开机输出混入 console 干扰登录；\n# 需验证时手动运行 /Apps/system/tests/devfstest\n"
+    }
+  ],
+  "data_dirs": [
+    {
+      "source_dir": "assets/zoneinfo",
+      "target_dir": "/System/share/zoneinfo",
+      "mode": "0644",
+      "required": true
+    },
+    {
+      "source_dir": "assets/locale",
+      "target_dir": "/System/share/locale",
+      "mode": "0644",
+      "required": true
+    },
+    {
+      "source_dir": "assets/wallpapers",
+      "target_dir": "/System/wallpapers",
+      "mode": "0644",
+      "required": false
     }
   ],
   "programs": {
-    "target_dir": "/System/bin",
+    "target_dir": "/Apps/system",
     "mode": "0755",
     "list": [
+      {
+        "name": "zsh",
+        "required": false,
+        "build_target": "zsh",
+        "source_path": "target/zsh/Src/zsh"
+      },
       {
         "name": "devmgr",
         "required": true,
@@ -208,21 +230,73 @@
         "name": "fpmd",
         "required": true,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/fpmd"
+      },
+      {
+        "name": "compd",
+        "required": true,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/compd"
+      },
+      {
+        "name": "dockd",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/dockd"
+      },
+      {
+        "name": "workbench",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/workbench"
+      },
+      {
+        "name": "greetd",
+        "required": true,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/greetd"
+      },
+      {
+        "name": "forma-target",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/forma-target"
+      },
+      {
+        "name": "sessiond",
+        "required": true,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/sessiond"
+      },
+      {
+        "name": "terminal",
+        "required": true,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/terminal"
+      },
+      {
+        "name": "gallery",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/gallery"
+      },
+      {
+        "name": "files",
+        "required": false,
+        "build_target": "dynamic",
+        "source_path": "userspace/target/x86_64-forma/release/files"
       },
       {
         "name": "netstack",
         "required": false,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
+        "target_dir": "/Apps/system/netutils",
         "source_path": "userspace/target/x86_64-forma/release/netstack"
       },
       {
         "name": "netdrv",
         "required": false,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/netdrv"
       },
       {
@@ -235,7 +309,6 @@
         "name": "login",
         "required": true,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/login"
       },
       {
@@ -260,14 +333,12 @@
         "name": "tty",
         "required": true,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/tty"
       },
       {
         "name": "console",
         "required": true,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
         "source_path": "userspace/target/x86_64-forma/release/console"
       },
       {
@@ -283,27 +354,32 @@
       {
         "name": "mount",
         "required": true,
-        "build_target": "diskutils"
+        "build_target": "diskutils",
+        "target_dir": "/Apps/system/diskutils"
       },
       {
         "name": "unmount",
         "required": true,
-        "build_target": "diskutils"
+        "build_target": "diskutils",
+        "target_dir": "/Apps/system/diskutils"
       },
       {
         "name": "eject",
         "required": true,
-        "build_target": "diskutils"
+        "build_target": "diskutils",
+        "target_dir": "/Apps/system/diskutils"
       },
       {
         "name": "mkfs",
         "required": true,
-        "build_target": "diskutils"
+        "build_target": "diskutils",
+        "target_dir": "/Apps/system/diskutils"
       },
       {
         "name": "vol",
         "required": true,
-        "build_target": "diskutils"
+        "build_target": "diskutils",
+        "target_dir": "/Apps/system/diskutils"
       }
     ]
   },
@@ -329,7 +405,7 @@
         "name": "usbdrv",
         "required": true,
         "build_target": "dynamic",
-        "target_dir": "/State/services",
+        "target_dir": "/Apps/system/usbdrv",
         "source_path": "drivers/user/target/x86_64-forma/release/usbdrv"
       }
     ]
@@ -353,9 +429,9 @@
       },
       "ps",
       {
-        "name": "edit",
+        "name": "editor",
         "build_target": "dynamic",
-        "source_path": "userspace/target/x86_64-forma/release/edit"
+        "source_path": "userspace/target/x86_64-forma/release/editor"
       },
       {
         "name": "echo",
@@ -469,6 +545,18 @@
         "source_path": "userspace/libs/libsystem/target/x86_64-forma/release/libsystem.so"
       },
       {
+        "name": "libc++.so",
+        "source_path": "userspace/libs/libcxx/target/x86_64-forma/release/libc++.so"
+      },
+      {
+        "name": "libobjectui_core.so",
+        "source_path": "userspace/target/x86_64-forma/release/libobjectui_core.so"
+      },
+      {
+        "name": "libobjectui_forma.so",
+        "source_path": "userspace/target/x86_64-forma/release/libobjectui_forma.so"
+      },
+      {
         "name": "libdynprobe.so",
         "source_path": "userspace/target/x86_64-forma/release/libdynprobe.so"
       },
@@ -566,6 +654,9 @@
         "target_spec": "userspace/x86_64-forma.json",
         "artifact_dir": "userspace/target/x86_64-forma/release"
       },
+      "zsh": {
+        "artifact_dir": "target/zsh/Src"
+      },
       "forma": {
         "target_spec": "userspace/x86_64-forma.json",
         "cargo_target_dir": "packages/fpm/target/forma",
@@ -588,7 +679,7 @@
       {
         "cwd": "userspace/libs/libsystem",
         "env": {
-          "RUSTFLAGS_APPEND": "-C link-arg=--export-dynamic-symbol=libsystem_memcpy -C link-arg=--export-dynamic-symbol=libsystem_memmove -C link-arg=--export-dynamic-symbol=libsystem_memset -C link-arg=--export-dynamic-symbol=libsystem_udivti3 -C link-arg=--export-dynamic-symbol=libsystem_umodti3 -C link-arg=--export-dynamic-symbol=libsystem_floatuntidf -C link-arg=--export-dynamic-symbol=libsystem_powidf2 -C link-arg=--export-dynamic-symbol=libsystem_floor -C link-arg=--export-dynamic-symbol=libsystem_ceil -C link-arg=--export-dynamic-symbol=libsystem_trunc -C link-arg=--export-dynamic-symbol=libsystem_round -C link-arg=--export-dynamic-symbol=libsystem_truncf -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
+          "RUSTFLAGS_APPEND": "-Cforce-unwind-tables=yes -C link-arg=--export-dynamic-symbol=libsystem_memcpy -C link-arg=--export-dynamic-symbol=libsystem_memmove -C link-arg=--export-dynamic-symbol=libsystem_memset -C link-arg=--export-dynamic-symbol=libsystem_udivti3 -C link-arg=--export-dynamic-symbol=libsystem_umodti3 -C link-arg=--export-dynamic-symbol=libsystem_floatuntidf -C link-arg=--export-dynamic-symbol=libsystem_powidf2 -C link-arg=--export-dynamic-symbol=libsystem_floor -C link-arg=--export-dynamic-symbol=libsystem_ceil -C link-arg=--export-dynamic-symbol=libsystem_trunc -C link-arg=--export-dynamic-symbol=libsystem_round -C link-arg=--export-dynamic-symbol=libsystem_truncf -C link-arg=--export-dynamic-symbol=__rust_alloc -C link-arg=--export-dynamic-symbol=__rust_alloc_zeroed -C link-arg=--export-dynamic-symbol=__rust_dealloc -C link-arg=--export-dynamic-symbol=__rust_realloc"
         },
         "post_build": {
           "artifact": "userspace/libs/libsystem/target/x86_64-forma/release/libsystem.so",
@@ -690,6 +781,7 @@
       {
         "cwd": "userspace",
         "manifest": "userspace/libs/dynlinker/Cargo.toml",
+        "build_std": true,
         "env": {
           "RUSTFLAGS_APPEND": "--cfg curve25519_dalek_backend=\"serial\" --cfg curve25519_dalek_bits=\"64\" --cfg feature=\"precomputed-tables\" --cfg f16_enabled"
         }
@@ -728,12 +820,28 @@
   },
   "directory_copies": [
     {
+      "host_path": "assets/fonts/MapleMono-NF-Regular.ttf",
+      "target_path": "/System/fonts/MapleMono-NF-Regular.ttf"
+    },
+    {
       "host_path": "assets/fonts/NotoSansMonoCJKsc-Regular.otf",
       "target_path": "/System/fonts/NotoSansMonoCJKsc-Regular.otf"
     },
     {
+      "host_path": "assets/fonts/NotoSansSC-Regular.otf",
+      "target_path": "/System/fonts/NotoSansSC-Regular.otf"
+    },
+    {
       "host_path": "assets/fonts/SymbolsNerdFont-Regular.ttf",
       "target_path": "/System/fonts/SymbolsNerdFont-Regular.ttf"
+    },
+    {
+      "host_path": "assets/fonts/NotoSansSymbols2-Regular.ttf",
+      "target_path": "/System/fonts/NotoSansSymbols2-Regular.ttf"
+    },
+    {
+      "host_path": "assets/fonts/MaterialIcons-Regular.ttf",
+      "target_path": "/System/fonts/MaterialIcons-Regular.ttf"
     },
     {
       "host_path": "boot/image/terminfo/xterm-256color",
@@ -745,6 +853,12 @@
     "mode": "0755",
     "build_target": "dynamic",
     "list": [
+      {
+        "name": "chello",
+        "required": false,
+        "build_target": "zsh",
+        "source_path": "target/zsh/chello"
+      },
       {
         "name": "fpm-selftest",
         "required": false,
@@ -802,6 +916,16 @@
       "schedprobe",
       "swapstress",
       "hello",
+      "cstrtest",
+      "cstdiotest",
+      "localetest",
+      "globtest",
+      "regextest",
+      "mathtest",
+      "cxxhello",
+      "cxxstltest",
+      "cxxiotest",
+      "cxxtest",
       "forktest",
       "sigtest",
       "isotest",
@@ -853,6 +977,22 @@
       },
       "ringstress",
       "ipctest",
+                "wiretest",
+                "forma-info",
+                "svcrestart",
+                "wirepaint",
+                "vktri",
+        "vkwindow",
+        "vktri3d",
+        "shaderprobe",
+        "wineshape",
+        "winroles",
+        "winhold",
+                "wirepair",
+                "wirezorder",
+                "wiredamage",
+                "wiremove",
+                "wireinput",
       "devfstest",
       "ptystress",
       "symtest",

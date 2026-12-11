@@ -259,9 +259,9 @@ fn boot_delay_ms(ms: u64) {
 }
 
 fn recovery_write(s: &str) {
-    for b in s.as_bytes() {
-        crate::debug::gdb_io::send_byte(*b);
-    }
+    // 同时输出到 GPU 控制台与串口：恢复控制台不能只在串口可见。
+    // `console_write` 内部已做串口镜像，这里不再单独写 gdb_io。
+    crate::vga::console_write(s.as_bytes());
 }
 
 /// 极简串口恢复控制台（root mount 连续失败时进入）。
@@ -269,6 +269,8 @@ fn recovery_write(s: &str) {
 /// initramfs 恢复路径，但不需要额外镜像和磁盘布局变更。
 fn boot_recovery_console() -> bool {
     crate::debug::gdb_io::init();
+    // 键盘字节改由本控制台消费（tty 不存在）。
+    crate::driver::kbdout::set_recovery(true);
     recovery_write("\r\n*** FormaOS recovery: root filesystem unavailable ***\r\n");
     recovery_write("commands: retry | continue | reboot | poweroff | help\r\n");
     let mut line = [0u8; 64];
@@ -277,7 +279,9 @@ fn boot_recovery_console() -> bool {
         recovery_write("recovery> ");
         len = 0;
         loop {
-            let Some(b) = crate::debug::gdb_io::try_recv() else {
+            let byte = crate::debug::gdb_io::try_recv()
+                .or_else(crate::driver::kbdout::recovery_input);
+            let Some(b) = byte else {
                 core::hint::spin_loop();
                 continue;
             };
@@ -300,7 +304,7 @@ fn boot_recovery_console() -> bool {
                 b if b >= 0x20 && b < 0x7f && len < line.len() => {
                     line[len] = b;
                     len += 1;
-                    crate::debug::gdb_io::send_byte(b);
+                    recovery_write(core::str::from_utf8(&[b]).unwrap_or(""));
                 }
                 _ => {}
             }
@@ -310,12 +314,14 @@ fn boot_recovery_console() -> bool {
             "retry" => match redoxfs_fs::mount() {
                 Ok(()) => {
                     recovery_write("[recovery] root mounted; continuing boot\r\n");
+                    crate::driver::kbdout::set_recovery(false);
                     return true;
                 }
                 Err(_) => recovery_write("[recovery] mount still failing\r\n"),
             },
             "continue" => {
                 recovery_write("[recovery] continuing without rootfs\r\n");
+                crate::driver::kbdout::set_recovery(false);
                 return false;
             }
             "reboot" => crate::acpi::reboot(),
@@ -589,7 +595,10 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     apic::init_bsp_timer();
     // 多核并发堆压力（BSP 侧）：AP 刚各自跑过一遍，这里再跑一遍与它们的
     // 尾部重叠，覆盖"多个核同时进货/退货"的窗口。失败即 panic。
-    heap::slab_stress(3000, 0);
+    // 默认关（诊断设施，纯启动开销）；见 heap::BOOT_HEAP_STRESS。
+    if heap::BOOT_HEAP_STRESS {
+        heap::slab_stress(3000, 0);
+    }
     // P6: BSP 改由本核 APIC one-shot 驱动调度（tickless）；IF 尚未打开，
     // 第一个 vector 40 会延迟到 enter_user 之后才触发。
 
@@ -630,16 +639,16 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
     // init iret（IF=1）前重新 arm，确保首个 timer 中断落在用户态并持续重臂。
     crate::apic::arm_ap_timer(crate::apic::idle_count());
 
-    // Launch /System/bin/init as the first Ring-3 user process.
+    // Launch /Apps/system/init/init as the first Ring-3 user process.
     // The kernel (PID 0 / idle) remains in Ring 0.
-    // /System/bin/init is loaded via elf::load and jumped to via sched::enter_user.
+    // /Apps/system/init/init is loaded via elf::load and jumped to via sched::enter_user.
     // All further process creation happens through fork()+exec() syscalls.
     // second-boot-corruption 取证：捕获 exists() 遍历树时的读（root 节点等）。
     crate::redoxfs_fs::TRACE_MOUNT.store(1, core::sync::atomic::Ordering::Relaxed);
-    let init_exists = crate::fs_driver::FsBackend::for_path("/System/bin/init").exists("/System/bin/init");
+    let init_exists = crate::fs_driver::FsBackend::for_path("/Apps/system/init/init").exists("/Apps/system/init/init");
     crate::redoxfs_fs::TRACE_MOUNT.store(0, core::sync::atomic::Ordering::Relaxed);
     if init_exists {
-        match elf::load("/System/bin/init") {
+        match elf::load("/Apps/system/init/init") {
             Ok(loaded) => {
                 // Match sys_exec: provide the System-V AT_RANDOM payload on
                 // init's initial stack before any user process is entered.
@@ -721,7 +730,7 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                 const AT_RANDOM: u64 = 25;
                 const AT_EXECFN: u64 = 31;
                 // execfn：与 sys_exec 的 AT_EXECFN 对齐（System-V 标准条目）。
-                let execfn = b"/System/bin/init\0";
+                let execfn = b"/Apps/system/init/init\0";
                 init_sp -= execfn.len() as u64;
                 init_sp &= !7u64;
                 let execfn_addr = init_sp;
@@ -753,17 +762,23 @@ fn kernel_main_impl(info: *const boot_info::BootInfo) -> ! {
                 init_sp -= 8;
                 vmm::write_user(&loaded.pd, init_sp, &1u64.to_le_bytes());
 
+                // 进入用户态前关闭 `[EV]` 的同步串口打印：事件仍写入环形
+                // 缓冲（崩溃时 dump_tail 可取证），但运行期不再逐条占用串口/
+                // 中断上下文。4 核一次启动实测 [EV] 占串口输出 ~2/3（966 行），
+                // 是登录后卡顿与串口交错的主要来源之一。启动早期保留打印。
+                crate::diag::set_enabled(false);
+
                 // Enter Ring 3 — never returns.
                 // 启动耗时归因走 TSC 单调域（PIT tick 在 IF=0 期恒为 0，不可用），
                 // 不在此打印；需要时从 boot.log / kstat 读取。
                 sched::enter_user(loaded.entry, init_sp, kern_stack_top, &loaded.pd, pid, 0);
             }
             Err(e) => {
-                println!("[BOOT] Failed to load /System/bin/init: {:?}", e);
+                println!("[BOOT] Failed to load /Apps/system/init/init: {:?}", e);
             }
         }
     } else {
-        println!("[BOOT] /System/bin/init not found — halting");
+        println!("[BOOT] /Apps/system/init/init not found — halting");
     }
 
     loop {

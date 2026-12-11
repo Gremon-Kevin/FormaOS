@@ -22,7 +22,32 @@ impl Fs for KernelFs {
     }
 
     fn readdir_typed(&self, path: &str, start: usize, buf: &mut [u8]) -> (usize, usize) {
-        FsBackend::for_path(path).readdir_typed(path, start, buf)
+        let (written, emitted) = FsBackend::for_path(path).readdir_typed(path, start, buf);
+        // VFS 记录布局是 [dtype:1][ino:u64 LE][name]\n，而 bundle-core 只
+        // 接受 [kind:1][name]\n（见 shared/bundle/src/fs.rs）。原地压缩：
+        // 去掉 8 字节 inode，否则 name 会带上 ino 的原始字节（非 UTF-8）。
+        let mut src = 0usize;
+        let mut dst = 0usize;
+        while src < written {
+            let Some(rel) = buf[src..written].iter().position(|&b| b == b'\n') else {
+                break; // 尾部残缺记录丢弃
+            };
+            let end = src + rel;
+            let name_start = src + 9; // dtype + u64 ino
+            if end < name_start {
+                break;
+            }
+            let tag = buf[src];
+            let len = end - name_start;
+            buf[dst] = tag;
+            dst += 1;
+            buf.copy_within(name_start..end, dst);
+            dst += len;
+            buf[dst] = b'\n';
+            dst += 1;
+            src = end + 1;
+        }
+        (dst, emitted)
     }
 
     fn readlink(&self, path: &str, buf: &mut [u8]) -> Option<usize> {

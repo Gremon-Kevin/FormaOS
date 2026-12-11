@@ -1,0 +1,46 @@
+// FormaOS 的 libc++ 目标配置（libc++ 21 起必须提供 <__config_site>）。
+//
+// 原则：只开启当前内核/运行时确实具备的能力；缺的能力明确关掉，
+// 让头文件在编译期给出确定行为，而不是运行期踩空。
+// P5a 阶段先不启 locale/宽字符，P5c 再打开。
+#ifndef _LIBCPP___CONFIG_SITE
+#define _LIBCPP___CONFIG_SITE
+
+#define _LIBCPP_ABI_VERSION 1
+#define _LIBCPP_ABI_NAMESPACE __1
+#define _LIBCPP_ABI_FORCE_ITANIUM 0
+#define _LIBCPP_ABI_FORCE_MICROSOFT 0
+
+// libsystem 提供 pthread + clock_gettime + getentropy。
+#define _LIBCPP_HAS_THREADS 1
+#define _LIBCPP_HAS_MONOTONIC_CLOCK 1
+#define _LIBCPP_HAS_THREAD_API_PTHREAD 1
+#define _LIBCPP_HAS_THREAD_API_EXTERNAL 0
+#define _LIBCPP_HAS_THREAD_API_WIN32 0
+#define _LIBCPP_HAS_THREAD_API_C11 0
+
+#define _LIBCPP_HAS_TERMINAL 1
+#define _LIBCPP_HAS_MUSL_LIBC 0
+#define _LIBCPP_HAS_FILESYSTEM 1
+#define _LIBCPP_HAS_RANDOM_DEVICE 1
+
+// P5c：<iostream>/<filesystem>/<locale>（classic locale）与宽字符已接入。
+// P5e：std::chrono 的 IANA 时区数据库（tzdb/locate_zone/zoned_time/leap
+// seconds）编进 libc++.so，镜像带 tzdata（/usr/share/zoneinfo）。上游仍把
+// 它标成实验特性，用户头文件需要 _LIBCPP_ENABLE_EXPERIMENTAL 才能看到。
+#define _LIBCPP_HAS_LOCALIZATION 1
+#define _LIBCPP_HAS_UNICODE 1
+#define _LIBCPP_HAS_WIDE_CHARACTERS 1
+#define _LIBCPP_ENABLE_EXPERIMENTAL 1
+#define _LIBCPP_HAS_TIME_ZONE_DATABASE 1
+
+#define _LIBCPP_INSTRUMENTED_WITH_ASAN 0
+#define _LIBCPP_HAS_VENDOR_AVAILABILITY_ANNOTATIONS 0
+#define _LIBCPP_HAS_NO_STD_MODULES
+
+// 符号可见性统一由 libc++.map 控制。
+#define _LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS
+
+#define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+
+#endif // _LIBCPP___CONFIG_SITE

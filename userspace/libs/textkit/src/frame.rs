@@ -293,6 +293,7 @@ impl Frame {
         }
     }
 
+    /// 弹窗边框。`--ascii` 用 `+ - |`，否则用制表符（字体已换成终端字体）。
     pub fn boxed(&mut self, rect: Rect, title: &str, style: Style, title_style: Style, ascii: bool) {
         if rect.w < 2 || rect.h < 2 {
             return;

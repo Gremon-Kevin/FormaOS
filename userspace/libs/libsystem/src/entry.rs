@@ -94,7 +94,11 @@ pub unsafe extern "C" fn __std_trampoline(
     unsafe {
         core::ptr::read_volatile(&FORMA_UNWINDER as *const _ as *const usize);
     }
-    let _ = envp;
+    // C 程序的 `environ`（unistd.h）指向内核放在初始栈上的 envp；zsh 等
+    // 程序启动时会遍历它导入环境变量。
+    unsafe {
+        crate::impl_x86_64::environ = envp as *mut *mut core::ffi::c_char;
+    }
 
     unsafe extern "C" {
         fn __std_init_args(argc: isize, argv: *const *const u8);

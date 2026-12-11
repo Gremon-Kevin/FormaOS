@@ -78,6 +78,10 @@
 | 子项 | 类型 | 缺失时行为 | 对其他子项的影响 | 验证 |
 |---|---|---|---|---|
 | `fpmd` | 服务（叶子） | 包管理入口返回 `ENOSYS`；boot/exec 只读预烘焙 registry 快照 | 无；devmgr/tty/netstack/init 不受影响 | `fpmd enabled false` → `hello` 通过；包管理按设计不可用 |
+| `compd` | 服务（叶子，optional） | 无图形会话：`svc:ui` 不注册，wire 客户端 connect 得到 NotFound；tty/shell 不受影响 | 无；不引入第二套合成实现 | `compd enabled false` → `hello` 通过；wire 客户端按设计不可用 |
+| `desktop` | 服务（叶子，optional，仅 BootTarget GUI） | 无桌面会话宿主：GUI 目标没有命令入口（无 shell/pty 可言），应用只能由用例/其他客户端直连 `svc:ui` 启动；tty 目标本来不启动它，不受影响 | 无；不引入第二套终端/渲染实现（文本渲染是 desktop 自己的位图字体，不走 fbconsole） | `target gui` 下 `workbench` PASS；缺失时 `workbench` 按设计失败，tty 用例仍绿 |
+| `dockd` | 服务（叶子，optional，仅 BootTarget GUI） | 无 ObjectUI dock：桌面由 desktop 自绘 dock 接管底部 panel；objectui 后端不进镜像 | 无；dock 只是 desktop 的替代渲染，不引入第二套合成 | `target gui` 下 `dockdemo` PASS；`dockd enabled false` 时 `workbench`/`winshell` 仍绿 |
+| `workbench` | 服务（叶子，optional，仅 BootTarget GUI） | 无图形 shell：桌面无主窗口，`terminal` 仍可从 console 直接运行 | 无；GUI 壳只是既有 wire 窗口的消费者 | `target gui` 下 `workbench` 用例 PASS；`workbench enabled false` 时 `dockdemo` 仍绿 |
 | `devmgr` | 核心必需（子树） | 不适用：移除等于换系统（设备无法接线） | 系统定义的一部分 | 不做 disabled 用例 |
 | `usbdrv` | 服务（叶子，optional） | USB HID 输入不可用（键盘/鼠标） | 无；串口输入仍可用 | 待补：usbdrv disabled 变体 |
 | `netstack` | 服务（叶子，optional） | socket 返回 `ENOSYS`/无网络 | 无 | 待补：netstack disabled 变体 |

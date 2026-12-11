@@ -62,6 +62,11 @@ pub struct BootInfo {
     pub kmods_len: usize,
 }
 
+/// loader 把 F12 菜单选定的启动目标编码进 `loader_flags` 的 bit4..5
+/// （loader 私有 `BootTarget` 不进结构体，避免两边枚举型漂移）。
+pub const BOOT_TARGET_SHIFT: u64 = 4;
+pub const BOOT_TARGET_MASK: u64 = 0b11 << BOOT_TARGET_SHIFT;
+
 impl BootInfo {
     pub const fn new(
         memory_map: *const BootMemoryRegion,
@@ -91,8 +96,12 @@ impl BootInfo {
         }
     }
 
-    pub unsafe fn memory_regions(&self) -> &[BootMemoryRegion] {
-        if self.memory_map.is_null() {
+    /// 引导目标(0=GUI、1=TTY framebuffer console、2=VGA 恢复)。
+    pub fn boot_target(&self) -> u32 {
+        ((self.loader_flags & BOOT_TARGET_MASK) >> BOOT_TARGET_SHIFT) as u32
+    }
+
+    pub unsafe fn memory_regions(&self) -> &[BootMemoryRegion] {        if self.memory_map.is_null() {
             &[]
         } else {
             core::slice::from_raw_parts(self.memory_map, self.memory_map_len)

@@ -783,30 +783,13 @@ fn main() {
     let mut out = std::io::stdout();
     use std::io::Write as _;
 
-    // 1. 等待 kbdout（keybdmgr 可能晚于本服务就绪）
-    let mut ready = false;
-    for _ in 0..500 {
-        if kbdout_init() {
-            ready = true;
-            break;
-        }
-        nsleep(20);
-    }
-    if !ready {
-        // 键盘驱动未就绪：保留警告（tty 仍继续，但无键盘输入）
-        let _ = out.write_all(b"[tty] kbdout not ready\n");
-        let _ = out.flush();
-    }
-
-    // 1.5 接入独立 console 服务(渲染/鼠标/选区/指针都在那里)。
-    //     环未就绪则回退本进程 UCR,保证终端仍可用。
-    let external = ext_init();
-    if !external {
-        let _ = out.write_all(b"[tty] console service absent, in-process UCR fallback\n");
-        let _ = out.flush();
-    }
-
-    // 2. 分配控制台 pty（槽位 0，内核保证唯一）
+    // 1. **先**分配并解锁控制台 pty（槽位 0，内核保证唯一）。
+    //
+    // 这是启动关键路径：login 在 `open("/dev/pts/0")` 上重试等待这个 pty。
+    // 旧顺序是"等 kbdout → 等 console 环 → 才建 pty"，而 kbdout 依赖
+    // usbdrv、console 环依赖 console 服务，结果 login 被整条串行链拖住
+    // （4 核实测 login 启动后 2.4 s 才打出提示符）。pty 创建不依赖这两者，
+    // 提到最前面后 login 可以立刻登录，kbdout/console 在后台继续就绪。
     //    崩溃恢复：旧 tty 遗留时槽位 0 可能仍被旧 login 的 slave 占用
     //    （master_refs=0）；等旧 login 读 EOF 退出 → 槽位回收 → 重试。
     let mut path = [0u8; 64];
@@ -846,27 +829,43 @@ fn main() {
         let _ = out.flush();
     }
 
-    // 3.4 预热 CJK 字体并激活统一渲染器(拉丁+CJK 单管线)。字体装载
-    //     开销已在两端压过:骨架 I/O 走文件窗口缓存,Io::copy 不再对
+    // 2. 等待 kbdout（keybdmgr 可能晚于本服务就绪）。pty 已就绪，
+    //    login 不必等键盘；这里只影响 tty 自身的输入路径。
+    let mut ready = false;
+    for _ in 0..500 {
+        if kbdout_init() {
+            ready = true;
+            break;
+        }
+        nsleep(20);
+    }
+    if !ready {
+        // 键盘驱动未就绪：保留警告（tty 仍继续，但无键盘输入）
+        let _ = out.write_all(b"[tty] kbdout not ready\n");
+        let _ = out.flush();
+    }
+
+    // 2.5 接入独立 console 服务(渲染/鼠标/选区/指针都在那里)。
+    //     环未就绪则回退本进程 UCR,保证终端仍可用。
+    let external = ext_init();
+    if !external {
+        let _ = out.write_all(b"[tty] console service absent, in-process UCR fallback\n");
+        let _ = out.flush();
+    }
+
+    // 3.4 预热 CJK 字体并激活统一渲染器(拉丁+CJK 单管线)。
+    //     字体装载开销已在两端压过:骨架 I/O 走文件窗口缓存,Io::copy 不再对
     //     "页已命中"的拷贝打 clock_gettime(装载期数万次,单 vCPU 下秒级)。
     //     激活失败(字体缺失/无 fb/归属被占)回退内核 Terminus console。
     //
     // 不再由本服务抬升调度策略：实时带/优先级是内核调度器的职责，用户态
     // 服务不该自己改调度类（0005 §12.93）。内核侧已有 FIFO 2 s 占用上限与
     // 唤醒优先级提升，启动延迟由调度器统一处理。
-    // 诊断开关（0005 §12.33.6）：跳过 16 MiB 字体预热/接管，用来二分
-    // "剩余崩溃是否只由这条最长路径触发"。由 /Config/system/environment.conf
-    // 的 FORMA_NO_FONT=1 打开，默认关闭。
     //
-    // 0005 §12.34（默认策略）：字体预热**默认推迟到登录后按需加载**
-    // （console_render 的懒接管路径），只有显式 FORMA_FONT_WARM=1 才在
-    // 启动窗口里做。原因：16 MiB OTF 的读盘是启动期最深/最长的内核路径，
-    // 而"启动有概率无法登录"不应被一个纯显示优化拖着一起失败。
-    //     外部 console 模式下渲染所有权归 console 服务,tty 绝不接管
-    //     framebuffer(否则两边抢归属、鼠标指针失效)。
-    let want_warm = !external
-        && std::env::var_os("FORMA_FONT_WARM").is_some()
-        && std::env::var_os("FORMA_NO_FONT").is_none();
+    // **默认接管**(FORMA_NO_FONT=1 可关闭)：鼠标指针图标只能由显示所有者
+    // 合成——内核不画指针（改指针样式不应需要重启内核）。所以 tty 必须在
+    // 启动期就激活用户态渲染器；内核 console 只负责接管前的引导输出。
+    let want_warm = !external && std::env::var_os("FORMA_NO_FONT").is_none();
     if want_warm {
         if unsafe { libsystem::api::font_warm() } == 1 {
             if unsafe { libsystem::api::console_activate() } != 1 {

@@ -412,6 +412,10 @@ fn boot_kernel(
         boot_info.acpi_rsdp = acpi_rsdp;
     }
 
+    // 启动目标交给内核(GUI/TTY/VGA):显示归属与文本渲染器是否接管
+    // 取决于它,不能只留在 loader 的菜单状态里。
+    boot_info.loader_flags |= target.bits() << bootinfo::BOOT_TARGET_SHIFT;
+
     // v4：引导 kmod 区数组落页 + 置位。数组页与 BootInfo 同在恒等
     // 映射窗内，内核 load_boot_modules 经该裸指针读取。
     if kmod_count > 0 {

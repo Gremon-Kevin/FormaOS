@@ -53,6 +53,15 @@ fn path_exists(path: &[u8]) -> bool {
 
 // ===== usbmouse 环(8 字节定长记录;布局与内核 hidmouse 一致) =====
 
+/// 引导目标(0=GUI/1=TTY/2=VGA),来自 `SYS_FB_INFO` flags bit1..2。
+fn console_boot_target() -> u32 {
+    let mut info = [0u8; 48];
+    if unsafe { libsystem::api::fb_info(info.as_mut_ptr(), 48) } != 0 {
+        return 0;
+    }
+    (u32::from_le_bytes([info[36], info[37], info[38], info[39]]) >> 1) & 3
+}
+
 struct MouseRing {
     ptr: *mut u8,
     cap: u32,
@@ -213,9 +222,29 @@ fn main() {
     };
 
     // 2. 鼠标是可选输入源;缺失不阻断终端。
-    let mut mouse = MouseRing::attach();
-    let mut mouse_on = !path_exists(MOUSE_OFF);
+    //    usbmouse 环是单读者:GUI 模式下指针归 compd(seat)消费,这里连 attach
+    //    都不能做——否则哪怕只是"排空丢弃"也会推进 head,把报表吃掉。
+    let gui_mode = console_boot_target() == 0;
+    let mut mouse = if gui_mode { None } else { MouseRing::attach() };
+    if gui_mode {
+        let _ = std::io::stdout().write_all(b"[console] GUI target, pointer owned by compd\n");
+    }
+    let mut mouse_on = !gui_mode && !path_exists(MOUSE_OFF);
     let mut marker_round = 0u32;
+
+    // 3. 显示所有权：本服务是**唯一**渲染方（tty 在外部 console 模式下
+    //    不接管 framebuffer）。指针图标必须由显示所有者合成——内核不画
+    //    指针，改指针样式不需要重启内核。接管失败（无 fb/字体缺失/被其他
+    //    渲染器占用）时回退内核 Terminus，界面仍可用但没有指针图标。
+    if unsafe { libsystem::api::font_warm() } == 1 {
+        if unsafe { libsystem::api::console_activate() } != 1 {
+            let _ = std::io::stdout()
+                .write_all(b"[console] renderer activate failed, Terminus fallback\n");
+        }
+    } else {
+        let _ = std::io::stdout()
+            .write_all(b"[console] font unavailable, Terminus fallback\n");
+    }
 
     // 调试:验证 fb_blit 在文本区外也能上屏(临时)。
     // (已移除)
@@ -251,7 +280,8 @@ fn main() {
         // 网格尺寸发布给 tty(它据此设置 pty winsize / SIGWINCH)。
         let mut cols = 0u16;
         let mut rows = 0u16;
-        if unsafe { libsystem::api::console_size(&mut cols, &mut rows) } == 1 {
+        let active = unsafe { libsystem::api::console_size(&mut cols, &mut rows) } == 1;
+        if active {
             out.set_size(cols, rows);
         }
 
@@ -270,6 +300,9 @@ fn main() {
                 };
             }
         }
+        // 鼠标报表由 console 服务**独占消费**（它是指针图标的唯一渲染方）。
+        // 未接管时 console_mouse 只是记录位置，不画任何像素；内核不再
+        // 消费该环（SYS_POINTER_POLL 仅做无人消费时的环清理）。
         if let Some(m) = mouse.as_mut() {
             let mut n = 0;
             // 每轮最多消费 64 条,避免鼠标洪泛饿死输出。
@@ -279,9 +312,6 @@ fn main() {
                 if !mouse_on {
                     continue;
                 }
-                if !ensure_active() {
-                    break;
-                }
                 let r = unsafe { libsystem::api::console_mouse(x, y, btn, dz) };
                 if r == 2 {
                     // 鼠标选区完成:自动复制(与 Ctrl+Shift+C 同一路径)。
@@ -289,6 +319,11 @@ fn main() {
                 }
             }
             if n > 0 {
+                // 指针按本轮**最后**位置合成一次：逐报表现会导致
+                // present 数量等于鼠标上报速率（120Hz+）。
+                if mouse_on {
+                    let _ = unsafe { libsystem::api::console_pointer_sync() };
+                }
                 flush_replies(&inp);
             }
         }

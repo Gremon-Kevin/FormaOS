@@ -14,7 +14,9 @@ crate-type = ["cdylib"]
 # 只认 .cargo/config.toml;曾试图经此加 -Wl,-soname 未生效,已撤销。
 
 [dependencies]
-unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom"] }
+# dwarf-expr：clang C++ 的 CFI 会用到 DW_CFA_expression / val_expression；
+# 缺这个 feature 时展开阶段返回 FATAL，C++ 异常会表现为“uncaught”并 terminate。
+unwinding = { version = "0.2.10", default-features = false, features = ["unwinder", "fde-custom", "dwarf-expr"] }
 libc = { path = "../libc" }
 abi = { path = "../../../shared/abi" }
 # crypt(3) 后端：SHA-crypt（$5$/$6$）核心算法纯 Rust 实现（RustCrypto

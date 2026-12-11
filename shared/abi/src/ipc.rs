@@ -107,8 +107,14 @@ pub const SVC_NS_SYS: &[u8] = b"svc:sys\0";
 pub const SVC_NS_CTL: &[u8] = b"svc:ctl\0";
 /// fpmd 包管理控制面（QUERY/LIST）。
 pub const SVC_NS_FPM: &[u8] = b"svc:fpm\0";
+/// compd：wire 的总线端口（图形会话，display 对象 0）。
+pub const SVC_NS_UI: &[u8] = b"svc:ui\0";
+/// compd 在同一端口上发布的锁屏凭据入口（§6.2 `svc:session`）。
+pub const SVC_NS_SESSION: &[u8] = b"svc:session\0";
 /// sysmgr 结构化管理协议（request/reply 文本记录）。
 pub const SVC_NS_MGMT: &[u8] = b"svc:mgmt\0";
+/// 登录管理器控制面（0013）：外壳发「锁定 / 注销」，greetd 受理。
+pub const SVC_NS_GREET: &[u8] = b"svc:greet\0";
 
 /// 请求体（跟在 RecordHeader 后；what = OP_*，correlation 原样回带）。
 #[repr(C)]

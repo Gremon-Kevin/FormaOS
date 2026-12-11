@@ -106,6 +106,7 @@ pub const SYS_write: c_ulong = crate::abi::SYS_WRITE as c_ulong;
 pub const SYS_open: c_ulong = crate::abi::SYS_OPEN as c_ulong;
 pub const SYS_close: c_ulong = crate::abi::SYS_CLOSE as c_ulong;
 pub const SYS_fork: c_ulong = crate::abi::SYS_FORK as c_ulong;
+pub const SYS_spawn: c_ulong = crate::abi::SYS_SPAWN as c_ulong;
 pub const SYS_exit: c_ulong = crate::abi::SYS_EXIT as c_ulong;
 pub const SYS_execve: c_ulong = crate::abi::SYS_EXECVE as c_ulong;
 pub const SYS_wait4: c_ulong = crate::abi::SYS_WAIT4 as c_ulong;
@@ -212,10 +213,24 @@ pub const SYS_pty_query: c_ulong = crate::abi::SYS_PTY_QUERY as c_ulong;
 pub const SYS_pty_open_slave: c_ulong = crate::abi::SYS_PTY_OPEN_SLAVE as c_ulong;
 pub const SYS_console_write: c_ulong = crate::abi::SYS_CONSOLE_WRITE as c_ulong;
 pub const SYS_fb_info: c_ulong = crate::abi::SYS_FB_INFO as c_ulong;
+pub const SYS_fb_vblank: c_ulong = crate::abi::SYS_FB_VBLANK as c_ulong;
+/// 761: 弹出一个**已解码**的键盘字节（与 tty 的 UTF-8 环同一份解码结果）。
+/// GUI 会话用这条，避免在用户态再维护一张 scancode 表。
+pub const SYS_input_byte_pop: c_ulong = crate::abi::SYS_INPUT_BYTE_POP as c_ulong;
 pub const SYS_fb_blit: c_ulong = crate::abi::SYS_FB_BLIT as c_ulong;
 pub const SYS_fb_takeover: c_ulong = crate::abi::SYS_FB_TAKEOVER as c_ulong;
 pub const SYS_fb_release: c_ulong = crate::abi::SYS_FB_RELEASE as c_ulong;
 pub const SYS_fb_snapshot: c_ulong = crate::abi::SYS_FB_SNAPSHOT as c_ulong;
+pub const SYS_fb_map: c_ulong = crate::abi::SYS_FB_MAP as c_ulong;
+pub const SYS_fb_flush: c_ulong = crate::abi::SYS_FB_FLUSH as c_ulong;
+pub const SYS_fb_cursor: c_ulong = crate::abi::SYS_FB_CURSOR as c_ulong;
+pub const SYS_fb_cursor_move: c_ulong = crate::abi::SYS_FB_CURSOR_MOVE as c_ulong;
+/// 764/765/766：客户端 shm 直接当 scanout 源（真零拷贝，§6.23）。
+pub const SYS_scanout_bind: c_ulong = crate::abi::SYS_SCANOUT_BIND as c_ulong;
+pub const SYS_scanout_flush: c_ulong = crate::abi::SYS_SCANOUT_FLUSH as c_ulong;
+pub const SYS_scanout_unbind: c_ulong = crate::abi::SYS_SCANOUT_UNBIND as c_ulong;
+/// 767：独立 GPU 可见缓冲 gbuf（attach/flush/detach，§6.28）。
+pub const SYS_gbuf: c_ulong = crate::abi::SYS_GBUF as c_ulong;
 pub const SYS_devlist: c_ulong = crate::abi::SYS_DEVMGR_DEVLIST as c_ulong;
 pub const SYS_kmod_status: c_ulong = crate::abi::SYS_KMOD_STATUS as c_ulong;
 pub const SYS_kmod_load: c_ulong = crate::abi::SYS_KMOD_LOAD as c_ulong;
@@ -238,6 +253,7 @@ pub const SYS_sched_getscheduler: c_ulong = crate::abi::SYS_SCHED_GETSCHEDULER a
 pub const SYS_port_create: c_ulong = crate::abi::SYS_PORT_CREATE as c_ulong;
 pub const SYS_port_send: c_ulong = crate::abi::SYS_PORT_SEND as c_ulong;
 pub const SYS_port_recv: c_ulong = crate::abi::SYS_PORT_RECV as c_ulong;
+pub const SYS_port_peer: c_ulong = crate::abi::SYS_PORT_PEER as c_ulong;
 pub const SYS_port_tryrecv: c_ulong = crate::abi::SYS_PORT_TRYRECV as c_ulong;
 pub const SYS_port_setopt: c_ulong = crate::abi::SYS_PORT_SETOPT as c_ulong;
 pub const SYS_port_accept: c_ulong = crate::abi::SYS_PORT_ACCEPT as c_ulong;
@@ -1159,4 +1175,6 @@ pub fn sigismember(set: *const sigset_t, signum: c_int) -> c_int {
     }
     0
 }
+
+
 

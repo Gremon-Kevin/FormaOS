@@ -29,7 +29,7 @@ module.exports = {
     await run('false && echo should-not-print');
     await run('echo $?');
     await run('echo "a b  c" | wc -w');
-    await run('echo /System/bin/* | wc -w');
+    await run('echo /Apps/system/* | wc -w');
     await run('echo ~');
     await run('sleep 1 &');
     await run('sleep 1 &');

@@ -2,6 +2,11 @@
 // 三盘启动下 QEMU 串口缓冲滞后明显,断言一律轮询(最长 120s)。
 const { Vm, noCrash, waitPrompt, sleep } = require('../testlib');
 const fs = require('fs');
+const path = require('path');
+// 测试取证产物目录跟随仓库位置，禁止写死 D:/formasrc 这类机器路径。
+const FIXTURES = path.join(__dirname, '..', 'fixtures');
+const fixture = (...parts) => path.join(FIXTURES, ...parts).replace(/\\/g, '/');
+
 
 module.exports = {
   name: 'fsmod',
@@ -31,10 +36,10 @@ module.exports = {
       }
     }
     // 冻结时抓飞行记录器(零扰动)
-    try { fs.unlinkSync('D:/formasrc/boot/test/fixtures/flight_fsmod.bin'); } catch {}
+    try { fs.unlinkSync(fixture('flight_fsmod.bin')); } catch {}
     vm.sock.write(JSON.stringify({
       execute: 'pmemsave',
-      arguments: { val: 0xce91000, size: 0x580000, filename: 'D:/formasrc/boot/test/fixtures/flight_fsmod.bin' },
+      arguments: { val: 0xce91000, size: 0x580000, filename: fixture('flight_fsmod.bin') },
     }) + '\n');
     await sleep(2000);
     await vm.stop();

@@ -546,7 +546,12 @@ fn shared_lib_page_in_ctx(
     file_offset: u64,
 ) -> Result<(u64, bool), ElfError> {
     let exec = shared_lib_page_exec_in_ctx(ctx, file_offset)?;
-    let frame = shared_elf_page(path, ctx.stat, file_offset, 0, PAGE_SIZE)?;
+    // 128 KiB 窗口预填：一次 read_at 覆盖 32 个整页，把装载器逐页 4 KiB 取帧
+    // 降成每 128 KiB 一笔（命中缓存直接返回）。窗口预填失败才回落单页读。
+    let frame = match prefill_shared_window(path, ctx.stat, file_offset) {
+        Some(frame) => frame,
+        None => shared_elf_page(path, ctx.stat, file_offset, 0, PAGE_SIZE)?,
+    };
     Ok((frame, exec))
 }
 
@@ -1154,7 +1159,7 @@ pub fn load(path: &str) -> Result<LoadedElf, ElfError> {
 /// 避免在已持进程表/槽锁的调用链里再走 current_proc_slot。
 pub fn load_with_stack_pages(path: &str, stack_pages: usize) -> Result<LoadedElf, ElfError> {
     // Resolve path through VFS (applies POSIX symlink prefix substitution,
-    // e.g. /bin/sh → /System/bin/sh).
+    // e.g. /lib/libsystem.so → /System/lib/libsystem.so).
     let mut abs_buf = [0u8; vfs::MAX_PATH];
     let abs_len = match vfs::resolve_into(path, &mut abs_buf) {
         Ok(len) => len,

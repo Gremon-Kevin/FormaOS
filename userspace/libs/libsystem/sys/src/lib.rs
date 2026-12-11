@@ -64,6 +64,8 @@ pub mod api {
         pub fn redoxfs_resize(new_size: u64) -> c_long;
         pub fn pty_alloc(path: *mut c_char, max_len: size_t, flags: c_uint) -> c_int;
         pub fn pty_query(buf: *mut c_char, max_len: size_t) -> c_int;
+        /// 会话锁（SYS_SESSION_LOCK=763）：op 0 = 查询(0/1)，1 = 锁定，2 = 解锁(root)。
+        pub fn session_lock(op: c_uint) -> c_int;
         pub fn console_write(buf: *const u8, len: usize) -> isize;
         /// SGR blink 心跳:500ms 翻转可见相位;返回 1=重绘过。
         pub fn console_blink() -> isize;
@@ -77,6 +79,8 @@ pub mod api {
         pub fn console_mouse(x: u16, y: u16, btn: u8, dz: i8) -> isize;
         /// 显示/隐藏鼠标指针(鼠标开关)。
         pub fn console_pointer_visible(on: i32) -> isize;
+        /// 指针上屏(本轮鼠标报表排空后调用一次)。
+        pub fn console_pointer_sync() -> isize;
         /// 键盘选区(0 左 / 1 右 / 2 行首 / 3 行尾 / 4 取消 / 5 全选)。
         pub fn console_selection_key(op: u8) -> isize;
         /// 取选区文本。
@@ -98,8 +102,61 @@ pub mod api {
         pub fn console_write_kernel(buf: *const u8, len: usize) -> isize;
         pub fn console_activate() -> isize;
         pub fn fb_info(out: *mut u8, len: usize) -> c_int;
+        /// 761: 弹一个**已解码**键盘字节（和 tty 的 UTF-8 环同一份解码结果）。
+        /// GUI 会话用这条，不要在用户态再维护一张 scancode 表。
+        pub fn input_byte_pop() -> c_int;
         pub fn fb_blit(x: u32, y: u32, w: u32, h: u32, pixels: *const u32) -> c_int;
+        /// 把扫描输出的 DMA 后备缓冲映射进本进程（仅显示属主），返回用户 VA。
+        pub fn fb_map() -> usize;
+        /// 像素已经在 framebuffer 里，只把这块矩形推给 GPU。
+        pub fn fb_flush(x: u32, y: u32, w: u32, h: u32) -> c_int;
+        /// §6.23 真零拷贝：把客户端 shm（cap fd）直接挂成 scanout 0 的源。
+        /// 返回 0 成功；-95 = 区域散页（调用方退回 memcpy 路径）。
+        pub fn scanout_bind(shm_fd: i64, stride: u32) -> c_int;
+        /// 只把这块矩形从绑定的客户端缓冲推到宿主纹理（不读 framebuffer）。
+        pub fn scanout_flush(x: u32, y: u32, w: u32, h: u32) -> c_int;
+        /// 解绑：scanout 0 还给 framebuffer（调用方随后整屏重画）。
+        pub fn scanout_unbind() -> c_int;
+        /// §6.28 独立 GPU 可见缓冲：`op=0` 把 shm 挂成独立纹理（`wh` =
+        /// `w|h<<32`、`desc` = `stride|format<<32`），返回 rid（>0）；
+        /// `op=1` 推矩形；`op=2` 销毁。负值见 `abi::SYS_GBUF`。
+        pub fn gbuf(op: u32, a: u64, b: u64, c: u64) -> c_int;
+        /// 显示时钟：24B 出参（seq / period_ns / next_ns），见 abi 注释。
+        pub fn fb_vblank(out: *mut u8, len: usize, period_ns: u64) -> c_int;
+        /// 硬件光标平面：换位图（64×64、0xAARRGGBB，len 必须 16384）。
+        /// 0 = 已换到平面；-1 = 没有平面（调用方用软件 sprite）。
+        pub fn fb_cursor_img(buf: *const u8, len: usize, hot_x: u32, hot_y: u32) -> c_int;
+        /// 硬件光标平面：只搬位置（visible=0 收起）。
+        pub fn fb_cursor_move(x: u32, y: u32, visible: u32) -> c_int;
+        /// 统一 framebuffer 渲染模块：挂接像素目标并直接落笔（Workbench 等
+        /// 非 console 消费者；字形/合成仍由 libsystem 唯一实现）。
+        pub fn fb_target_attach(px: *mut u32, w: u32, h: u32, stride: u32) -> c_int;
+        pub fn fb_target_clear(color: u32);
+        pub fn fb_fill_rect(x: c_int, y: c_int, w: c_int, h: c_int, color: u32);
+        pub fn fb_text_draw(
+            x: c_int,
+            baseline: c_int,
+            s: *const u8,
+            len: usize,
+            fg: u32,
+            bg: u32,
+        ) -> c_int;
+        pub fn fb_text_measure(s: *const u8, len: usize) -> c_int;
+        /// 等距格排版：每字符固定推进 `cell_w` 像素（终端/编辑器/任何网格）。
+        pub fn fb_text_draw_cell(
+            x: c_int,
+            baseline: c_int,
+            s: *const u8,
+            len: usize,
+            fg: u32,
+            bg: u32,
+            cell_w: c_int,
+        ) -> c_int;
+        pub fn fb_font_px() -> c_int;
+        pub fn fb_set_font_px(px: f32);
         pub fn fb_takeover() -> c_int;
+        /// `force != 0` 抢占现存显示属主(会话合成器启动用)。
+        pub fn fb_takeover_ex(force: c_int) -> c_int;
         pub fn fb_release() -> c_int;
         pub fn font_warm() -> c_int;
         pub fn driver_register(name: *const c_char, class: c_uint) -> c_int;
@@ -135,6 +192,8 @@ pub mod api {
         pub fn port_create(rt_class: c_uint) -> i64;
         pub fn port_send(cap: i64, msg: *const u8, msg_len: usize, caps: *const u32, caps_len: usize) -> i64;
         pub fn port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64;
+        /// 最近一次出队消息的发送者 pid（写入 `out`）。0 = 成功，-ESRCH = 无消息。
+        pub fn port_peer(cap: i64, out: *mut u32) -> c_int;
         pub fn port_tryrecv(cap: i64, buf: *mut u8, buf_len: usize) -> i64;
         pub fn port_setopt(cap: i64, opt: c_uint) -> i64;
         pub fn port_accept(cap: i64, out_ptr: u64) -> i64;

@@ -182,6 +182,8 @@ extern "C" fn ap_main(stack_top: u64) -> ! {
     // 若缺失，AP 上任何 syscall 指令都会 #UD。
     crate::idt::init_syscall();
 
+    // 本核先进入 x2APIC（per-CPU MSR 位），再读 LAPIC ID：否则 MSR 访问 #GP。
+    crate::apic::enable_x2apic_this_cpu();
     let apic = crate::apic::lapic_id();
     // 登记本核 apic_id（跨核 IPI 需要 cpu_id → apic_id 映射）。
     crate::apic::register_cpu(cpu_id as u8, apic);
@@ -195,7 +197,10 @@ extern "C" fn ap_main(stack_top: u64) -> ! {
 
     // 多核并发堆压力：本核上线后立刻跑一段分配/释放，与其它正在启动的核
     // 以及 BSP 自己的压力形成真并发（验证 per-CPU 杂志不会串块）。
-    crate::heap::slab_stress(3000, cpu_id);
+    // 默认关（诊断设施，纯启动开销）；见 heap::BOOT_HEAP_STRESS。
+    if crate::heap::BOOT_HEAP_STRESS {
+        crate::heap::slab_stress(3000, cpu_id);
+    }
 
     // AP 进入调度器（idle + steal 负载均衡），不再空转。
     crate::sched::idle_loop()
@@ -204,13 +209,40 @@ extern "C" fn ap_main(stack_top: u64) -> ! {
 // -----------------------------------------------------------------------
 // BSP：拷贝 trampoline、填 ApBootData、逐个 INIT-SIPI-SIPI 启动 AP。
 // -----------------------------------------------------------------------
+/// 是否真的启动 AP（默认开：多核是设计目标）。
+///
+/// 2026-11-28 修复链（此前 AP 从未真正上线，整机一直单核运行）：
+///   1. x2APIC INIT-SIPI/IPI 的目标编码错误（`<<24` 是 xAPIC 布局）；
+///   2. AP 未先使能 per-CPU x2APIC 就读 LAPIC MSR → #GP；
+///   3. x2APIC ICR 高/低半由全局变量拼装，并发 IPI 会串写目标核 → 改为
+///      单条 wrmsr 写全 64 位；
+///   4. 出场线程只在 Runnable 分支打 `in_transit`，Blocked 线程在"换栈前
+///      最后一段"可被另一核认领 → 两核共栈；改为无条件打标；
+///   5. KPTI 出口把已验证帧复制到入口栈后副本仍可能被写坏：出口统一归一化
+///      用户帧的 SS/RFLAGS，并在 `iretq` #GP 时从源帧重建重试（兜底）。
+///   6. **真正根因**：异常门用 trap gate（保留用户 IF=1），入口 stub 的
+///      12-qword 搬帧可被 timer 嵌套；嵌套的 tick_ap→steal_work 切走线程后，
+///      入口栈源帧在恢复前被后续 trap 覆盖，继续复制得到"寄存器像真的、
+///      SS=1/3/指针"的坏帧 → iretq #GP。修法：入口第一条指令 `cli`，并把
+///      所有异常门改成 interrupt gate（硬件清 IF）。
+/// 验证：2 核核心用例连续 3 轮 19/19；4 核 3 轮 56/57（唯一失败是用户态
+/// `source` 输出偶发丢失，无内核异常/坏帧）。
+const SMP_APS_ENABLED: bool = true;
+
 pub fn start_aps() {
     let ids = crate::acpi::cpu_apic_ids();
     // GDT/TSS 每核一份，索引上界 MAX_CPUS：多出来的核不启动（而不是越界）。
-    let total = ids.len().min(crate::gdt::MAX_CPUS);
+    let total = if SMP_APS_ENABLED {
+        ids.len().min(crate::gdt::MAX_CPUS)
+    } else {
+        1
+    };
     crate::percpu::prepare(total);
     if total <= 1 {
-        println!("[SMP] single CPU (no AP to start)");
+        println!(
+            "[SMP] BSP only (AP bring-up gated off: unresolved iretq-frame race, {} CPU(s) reported)",
+            ids.len()
+        );
         return;
     }
     let bsp_apic = crate::apic::lapic_id();

@@ -141,6 +141,14 @@ extern "C" {
     pub fn close(fd: c_int) -> c_int;
     pub fn fork() -> pid_t;
     pub fn vfork() -> pid_t;
+    /// 内核 spawn 原语：新地址空间直接装载 ELF（不克隆调用者页表）。
+    pub fn spawn(
+        path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+        uid: uid_t,
+        gid: gid_t,
+    ) -> pid_t;
     pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     pub fn wait4(pid: pid_t, status: *mut c_int, options: c_int, rusage: *mut rusage) -> pid_t;
     pub fn exit(status: c_int) -> !;

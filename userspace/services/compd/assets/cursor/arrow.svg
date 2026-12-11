@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 箭头：热点在左上角 (1,1)。黑身 + 白边（Windows/macOS 的默认指示针观感），
+       白边压在黑身外侧，深浅桌面上都能看清。 -->
+  <path d="M1.6 1.4 L1.6 19.2 L6.4 14.6 L9.9 21.9 L13.4 20.2 L9.9 13.1 L16.2 13.1 Z"
+        fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.15" stroke-linejoin="round"/>
+</svg>

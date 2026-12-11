@@ -723,6 +723,8 @@ pub fn pty_slave_path(idx: usize, out: &mut [u8]) -> usize {
         v /= 10;
         dc += 1;
     }
+    // 编号就是 /dev 里的实际号码（pts0 / pts1 …），不补零、不改写：
+    // 终端标签显示的名字必须和程序 `ls /dev/pts`、`tty` 看到的一致。
     while dc > 0 && n < out.len() {
         dc -= 1;
         out[n] = digits[dc];

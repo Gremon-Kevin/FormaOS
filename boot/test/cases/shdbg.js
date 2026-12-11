@@ -1,6 +1,11 @@
 // shdbg:签名闭包+共享页验证
 const { Vm, sleep } = require('../testlib');
 const fs = require('fs');
+const path = require('path');
+// 测试取证产物目录跟随仓库位置，禁止写死 D:/formasrc 这类机器路径。
+const FIXTURES = path.join(__dirname, '..', 'fixtures');
+const fixture = (...parts) => path.join(FIXTURES, ...parts).replace(/\\/g, '/');
+
 
 module.exports = {
   name: 'shdbg',
@@ -16,8 +21,8 @@ module.exports = {
     };
     await run('ls -l /State/cache');
     await run('export DYNLINKER_DEBUG=true');
-    await run('ls /System/bin');
-    await run('ls /System/bin');
+    await run('ls /Apps/system');
+    await run('ls /Apps/system');
     // exec 基线(飞行环)
     await vm.line('echo bench1');
     await vm.line('ls /Apps/system/coreutils');
@@ -39,7 +44,7 @@ module.exports = {
       out.push('exec(24): ' + st(f(24)));
       out.push('fork(23): ' + st(f(23)));
     }
-    fs.writeFileSync('D:/formasrc/boot/test/fixtures/_shdbg.log', out.join('\n\n'));
+    fs.writeFileSync(fixture('_shdbg.log'), out.join('\n\n'));
     vm.sock.write(JSON.stringify({ execute: 'quit' }) + '\n');
     await sleep(4000);
     try { vm.proc.kill(); } catch {}

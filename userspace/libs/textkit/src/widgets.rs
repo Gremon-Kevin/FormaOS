@@ -41,42 +41,59 @@ impl StatusBar {
         StatusBar { left: None, hints, right: String::new() }
     }
 
-    fn left_text(&self) -> String {
+    fn fitted_left(&self, avail: usize) -> String {
         if let Some(left) = &self.left {
-            return left.clone();
+            return truncate(left, avail);
         }
         let labels: Vec<&str> = self.hints.iter().map(|hint| hint.label.as_str()).collect();
-        format!("  {}", labels.join("   "))
+        if labels.is_empty() {
+            return String::new();
+        }
+        let full = format!("  {}", labels.join("   "));
+        if width(&full) <= avail {
+            return full;
+        }
+        let tight = format!("  {}", labels.join(" "));
+        if width(&tight) <= avail {
+            return tight;
+        }
+        // 窄终端：从尾部保留尽可能多的按键提示，优先保留“退出”等最后一项。
+        let mut kept: Vec<&str> = Vec::new();
+        for label in labels.iter().rev() {
+            let mut candidate = Vec::with_capacity(kept.len() + 1);
+            candidate.push(*label);
+            candidate.extend(kept.iter().copied());
+            if width(&format!("  {}", candidate.join(" "))) <= avail {
+                kept.insert(0, label);
+            } else {
+                break;
+            }
+        }
+        let mut out = if kept.is_empty() {
+            truncate(&full, avail)
+        } else {
+            let text = format!("  {}", kept.join(" "));
+            if kept.len() < labels.len() {
+                format!("…{}", text.trim_start())
+            } else {
+                text
+            }
+        };
+        if width(&out) > avail {
+            out = truncate(&out, avail);
+        }
+        out
     }
 
-    pub fn draw(
-        &self,
-        frame: &mut Frame,
-        y: usize,
-        total: usize,
-        theme: &Theme,
-    ) -> Vec<BarHit> {
-        if y >= frame.height {
-            return Vec::new();
-        }
-        let right = self.right.clone();
-        let right_w = width(&right);
+    /// 计算底栏左文本与可点区域；`draw` 与 `hits` 共用同一份布局。
+    fn layout(&self, total: usize) -> (String, Vec<BarHit>) {
+        let right_w = width(&self.right);
         let left_avail = if right_w == 0 {
             total
         } else {
             total.saturating_sub(right_w + 1)
         };
-        let left = truncate(&self.left_text(), left_avail);
-        let mut line = Line::styled(" ".repeat(total), theme.status);
-        line = line.splice(0, &Line::styled(left.clone(), theme.status_text), theme.status);
-        if right_w > 0 && right_w < total {
-            line = line.splice(
-                total - right_w,
-                &Line::styled(right, theme.status_text),
-                theme.status,
-            );
-        }
-        frame.set_line(y, line);
+        let left = self.fitted_left(left_avail);
         let mut hits = Vec::new();
         for hint in &self.hints {
             if hint.key == Key::Other {
@@ -91,6 +108,36 @@ impl StatusBar {
                 });
             }
         }
+        (left, hits)
+    }
+
+    /// 只取可点区域，不绘制。`custom_draw` 页面用它做底栏命中。
+    pub fn hits(&self, total: usize) -> Vec<BarHit> {
+        self.layout(total).1
+    }
+
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        y: usize,
+        total: usize,
+        theme: &Theme,
+    ) -> Vec<BarHit> {
+        if y >= frame.height {
+            return Vec::new();
+        }
+        let (left, hits) = self.layout(total);
+        let right_w = width(&self.right);
+        let mut line = Line::styled(" ".repeat(total), theme.status);
+        line = line.splice(0, &Line::styled(left, theme.status_text), theme.status);
+        if right_w > 0 && right_w < total {
+            line = line.splice(
+                total - right_w,
+                &Line::styled(self.right.clone(), theme.status_text),
+                theme.status,
+            );
+        }
+        frame.set_line(y, line);
         hits
     }
 }
@@ -140,16 +187,44 @@ impl Tabs {
         if y >= frame.height || self.tabs.is_empty() {
             return Vec::new();
         }
+        let text_of = |tab: &Tab| match &tab.badge {
+            Some(badge) => format!("{} {}", tab.label, badge),
+            None => tab.label.clone(),
+        };
+        // 依次尝试：带编号 → 只带文字 → 只带编号。文字优先于编号，
+        // 避免分组多了以后整条页签栏变成一串数字。
+        let numbered: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| format!(" {} {} ", index + 1, text_of(tab)))
+            .collect();
+        let plain: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|tab| format!(" {} ", text_of(tab)))
+            .collect();
+        let numbers: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!(" {} ", index + 1))
+            .collect();
+        let fits = |labels: &[String]| {
+            2 + labels.iter().map(|label| width(label) + 1).sum::<usize>() <= total
+        };
+        let labels = if fits(&numbered) {
+            numbered
+        } else if fits(&plain) {
+            plain
+        } else {
+            numbers
+        };
         let mut line = Line::new();
         let mut x = 2usize;
         let mut hits = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let text = match &tab.badge {
-                Some(badge) => format!("{} {}", tab.label, badge),
-                None => tab.label.clone(),
-            };
-            let label = format!(" {} {} ", index + 1, text);
-            let label_w = width(&label);
+        for (index, label) in labels.iter().enumerate() {
+            let label_w = width(label);
             if x + label_w > total {
                 break;
             }
@@ -158,7 +233,7 @@ impl Tabs {
             } else {
                 theme.tab_inactive
             };
-            line = line.splice(x, &Line::styled(label, style), theme.text);
+            line = line.splice(x, &Line::styled(label.as_str(), style), theme.text);
             hits.push(TabHit { start: x, end: x + label_w, index });
             x += label_w + 1;
         }

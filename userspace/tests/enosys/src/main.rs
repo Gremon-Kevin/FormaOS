@@ -202,7 +202,7 @@ unsafe fn test_rt_signals() {
 }
 
 unsafe fn test_aio() {
-    let path = b"/System/bin/init\0";
+    let path = b"/Apps/system/init/init\0";
     let fd = libc::open(path.as_ptr() as *const _, libc::O_RDONLY);
     check("aio open file", fd >= 0);
     if fd < 0 { return; }
@@ -286,7 +286,7 @@ unsafe fn test_boot_ab() {
     check("boot_status after commit == 0", r == 0);
     let pending = u64::from_le_bytes(raw[16..24].try_into().unwrap());
     check("boot pending == commit id", pending == commit as u64);
-    let path = b"/System/bin/init\0";
+    let path = b"/Apps/system/init/init\0";
     let opened = libc::syscall(libc::SYS_snap_view_open, commit);
     check("snap_view_open == 0", opened == 0);
     let mut hdr = [0u8; 4];
@@ -303,7 +303,7 @@ unsafe fn test_boot_ab() {
         n == 4 && hdr == [0x7f, b'E', b'L', b'F'],
     );
     // 同时可见的路径视图：当前根 FS 仍在，快照挂在 /State/snapshots/<id>。
-    let view_path = std::format!("/State/snapshots/{}/System/bin/init", commit);
+    let view_path = std::format!("/State/snapshots/{}/Apps/system/init/init", commit);
     let mut vh = [0u8; 4];
     let mut vf = std::fs::File::open(&view_path).expect("open snapshot path");
     use std::io::Read;
@@ -314,7 +314,7 @@ unsafe fn test_boot_ab() {
     );
     check(
         "current root still visible",
-        std::fs::metadata("/System/bin/init").is_ok(),
+        std::fs::metadata("/Apps/system/init/init").is_ok(),
     );
     check("snap_view_close == 0", libc::syscall(libc::SYS_snap_view_close, commit) == 0);
     let confirmed = libc::syscall(libc::SYS_boot_confirm);

@@ -1,0 +1,673 @@
+// terminal 外观设置面板 —— ObjectUI DSL 声明文件。
+//
+// 约定（用户口径）：UI 的样式部分一律写在这里，Rust 侧只提供数据与动作
+// （`#[bridge] impl PanelCtl` 的 property / invokable），不再手写
+// `div().bg(...).rounded(...)`。
+//
+// 数据源是控制器实体 `PanelCtl` 而不是 `Term`：render 期间 Term 正被独占
+// 借用，视图里再读同一个实体会 double lease panic。
+//
+// 三项外观（字体 / 字号 / 背景）都是「按钮 + 可下拉列表栏」双通道：
+//   - `-` / `+`：逐项循环（ctl.font_prev / size_next / bg_prev …）
+//   - 中间那一格是下拉框头：点它展开列表（ctl.toggle_*），选中项高亮，
+//     点列表项直接落到该项并收起（ctl.set_*）。
+//
+// 列表栏：宽度钉死成下拉框头的宽度（162），与选框左对齐（margin-left 80 =
+// label 40 + gap 6 + [-] 28 + gap 6），最高 132，超出滚动（overflow-y = "scroll"
+// → objectui-core 的 `Div::scroll_y()`，滚动状态挂在 div 自己的 element state 上）。
+//
+// 只使用 codegen 已支持子集：div/Row/Column/Text、样式绑定、for / if、
+// div 事件（on-mouse-down）。颜色只能是字面量，动态状态用 if 分支切两套
+// 字面量样式。
+
+component TermSettings {
+    prop ctl: PanelCtl
+    render {
+        div {
+            position          = "absolute"
+            right             = 10
+            top               = 42
+            width             = 300
+            padding           = 12
+            display           = "flex"
+            flex-direction    = "column"
+            gap               = 8
+            border-radius     = 10
+            background-color  = #191c24
+
+            // 标题
+            div {
+                display     = "flex"
+                align-items = "center"
+                gap         = 6
+                div {
+                    font-size = 13
+                    color     = #8fa3c8
+                    Text { text = ctl.icon_tune() }
+                }
+                div {
+                    font-size = 12
+                    color     = #7c8494
+                    Text { text = "外观设置" }
+                }
+            }
+
+            // ── 字体：[- ] [下拉框头] [+ ] + 可下拉列表栏 ──
+            div {
+                display        = "flex"
+                flex-direction = "column"
+                gap            = 4
+
+                div {
+                    display     = "flex"
+                    align-items = "center"
+                    gap         = 6
+
+                    div {
+                        width     = 40
+                        font-size = 12
+                        color     = #7c8494
+                        Text { text = "字体" }
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "-" }
+                        on-mouse-down = => ctl.font_prev()
+                    }
+                    // 下拉框头：点开展开 / 收起
+                    div {
+                        flex-grow         = 1
+                        height            = 24
+                        padding           = [0, 8]
+                        display           = "flex"
+                        align-items       = "center"
+                        border-radius     = 4
+                        background-color  = #22262f
+                        font-size         = 12
+                        color             = #d6dae2
+                        Text { text = ctl.font_label }
+                        on-mouse-down = => ctl.toggle_font()
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "+" }
+                        on-mouse-down = => ctl.font_next()
+                    }
+                }
+
+                if ctl.font_open {
+                    div {
+                        display        = "flex"
+                        flex-direction = "column"
+                        gap            = 2
+                        padding        = 4
+                        border-radius  = 6
+                        background-color = #12151b
+                        width          = 162
+                        max-height     = 132
+                        margin-left    = 80
+                        overflow-y     = "scroll"
+
+                        for i in ctl.font_ids {
+                            if i == ctl.font_sel {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #2b3a55
+                                    font-size        = 12
+                                    color            = #e2e8f2
+                                    Text { text = ctl.font_at(i) }
+                                    on-mouse-down = => ctl.set_font(i)
+                                }
+                            } else {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #1f232b
+                                    font-size        = 12
+                                    color            = #9aa2b2
+                                    Text { text = ctl.font_at(i) }
+                                    on-mouse-down = => ctl.set_font(i)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 字号：[- ] [下拉框头] [+ ] + 可下拉列表栏 ──
+            div {
+                display        = "flex"
+                flex-direction = "column"
+                gap            = 4
+
+                div {
+                    display     = "flex"
+                    align-items = "center"
+                    gap         = 6
+
+                    div {
+                        width     = 40
+                        font-size = 12
+                        color     = #7c8494
+                        Text { text = "字号" }
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "-" }
+                        on-mouse-down = => ctl.size_prev()
+                    }
+                    div {
+                        flex-grow         = 1
+                        height            = 24
+                        padding           = [0, 8]
+                        display           = "flex"
+                        align-items       = "center"
+                        border-radius     = 4
+                        background-color  = #22262f
+                        font-size         = 12
+                        color             = #d6dae2
+                        Text { text = ctl.size_label }
+                        on-mouse-down = => ctl.toggle_size()
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "+" }
+                        on-mouse-down = => ctl.size_next()
+                    }
+                }
+
+                if ctl.size_open {
+                    div {
+                        display        = "flex"
+                        flex-direction = "column"
+                        gap            = 2
+                        padding        = 4
+                        border-radius  = 6
+                        background-color = #12151b
+                        width          = 162
+                        max-height     = 132
+                        margin-left    = 80
+                        overflow-y     = "scroll"
+
+                        for i in ctl.size_ids {
+                            if i == ctl.size_sel {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #2b3a55
+                                    font-size        = 12
+                                    color            = #e2e8f2
+                                    Text { text = ctl.size_at(i) }
+                                    on-mouse-down = => ctl.set_size(i)
+                                }
+                            } else {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #1f232b
+                                    font-size        = 12
+                                    color            = #9aa2b2
+                                    Text { text = ctl.size_at(i) }
+                                    on-mouse-down = => ctl.set_size(i)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 背景：[- ] [下拉框头] [+ ] + 可下拉列表栏 ──
+            div {
+                display        = "flex"
+                flex-direction = "column"
+                gap            = 4
+
+                div {
+                    display     = "flex"
+                    align-items = "center"
+                    gap         = 6
+
+                    div {
+                        width     = 40
+                        font-size = 12
+                        color     = #7c8494
+                        Text { text = "背景" }
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "-" }
+                        on-mouse-down = => ctl.bg_prev()
+                    }
+                    div {
+                        flex-grow         = 1
+                        height            = 24
+                        padding           = [0, 8]
+                        display           = "flex"
+                        align-items       = "center"
+                        border-radius     = 4
+                        background-color  = #22262f
+                        font-size         = 12
+                        color             = #d6dae2
+                        Text { text = ctl.bg_label }
+                        on-mouse-down = => ctl.toggle_bg()
+                    }
+                    div {
+                        width             = 28
+                        height            = 24
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 4
+                        background-color  = #2a2e38
+                        font-size         = 13
+                        color             = #d6dae2
+                        Text { text = "+" }
+                        on-mouse-down = => ctl.bg_next()
+                    }
+                }
+
+                if ctl.bg_open {
+                    div {
+                        display        = "flex"
+                        flex-direction = "column"
+                        gap            = 2
+                        padding        = 4
+                        border-radius  = 6
+                        background-color = #12151b
+                        width          = 162
+                        max-height     = 132
+                        margin-left    = 80
+                        overflow-y     = "scroll"
+
+                        for i in ctl.bg_ids {
+                            if i == ctl.bg_sel {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #2b3a55
+                                    font-size        = 12
+                                    color            = #e2e8f2
+                                    Text { text = ctl.bg_at(i) }
+                                    on-mouse-down = => ctl.set_bg(i)
+                                }
+                            } else {
+                                div {
+                                    padding          = [5, 8]
+                                    border-radius    = 5
+                                    background-color = #1f232b
+                                    font-size        = 12
+                                    color            = #9aa2b2
+                                    Text { text = ctl.bg_at(i) }
+                                    on-mouse-down = => ctl.set_bg(i)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── 保存 ──
+            div {
+                display     = "flex"
+                align-items = "center"
+                gap         = 8
+
+                div {
+                    padding          = [5, 12]
+                    border-radius    = 5
+                    background-color = #6f9ce8
+                    font-size        = 12
+                    color            = #101216
+                    Text { text = ctl.save_text }
+                    on-mouse-down = => ctl.save()
+                }
+                div {
+                    flex-grow = 1
+                    font-size = 10
+                    color     = #7c8494
+                    Text { text = "~/.config/terminal/settings.conf" }
+                }
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// 右键菜单：复制 / 剪切 / 粘贴（Windows 控制台、macOS Terminal 的同一套习惯）。
+// 位置由控制器给（`menu_x / menu_y` 是 render 前按窗口大小夹紧过的窗口坐标）；
+// 整窗铺一层透明背板负责「点别处关闭」，菜单本体挂在背板里。
+// 有选区时"复制 / 剪切"才亮（`ctl.can_copy`），没有就灰成不可用。
+// ─────────────────────────────────────────────────────────────────────
+component CtxMenu {
+    prop ctl: CtxCtl
+
+    render {
+        // 整个组件就是菜单盒子本身：绝对定位到右键位置，宽度钉死 132、高度
+        // 随内容（和 TermSettings 一样，浮层根必须 absolute，否则会被排到根
+        // flex column 的内容区下面，既画不出来也点不到）。
+        // 关闭交给 Rust 侧的行点击（点正文任意处 → menu=None），不再铺全窗
+        // 背板：背板会把「点菜单项」那一下一起吃掉。
+        div {
+            position          = "absolute"
+            left              = ctl.menu_x
+            top               = ctl.menu_y
+            width             = 132
+            padding           = 4
+            display           = "flex"
+            flex-direction    = "column"
+            gap               = 2
+            border-radius     = 8
+            background-color  = #1b1f28
+
+                if ctl.can_copy {
+                    div {
+                        display          = "flex"
+                        align-items      = "center"
+                        gap              = 8
+                        padding          = [6, 10]
+                        border-radius    = 5
+                        background-color = #232838
+                        div {
+                            width     = 15
+                            font-size = 13
+                            color     = #9fb0d0
+                            Text { text = ctl.icon_copy() }
+                        }
+                        div {
+                            font-size = 12
+                            color     = #dfe6f2
+                            Text { text = "复制" }
+                        }
+                        on-mouse-down = => ctl.copy()
+                    }
+                    div {
+                        display          = "flex"
+                        align-items      = "center"
+                        gap              = 8
+                        padding          = [6, 10]
+                        border-radius    = 5
+                        background-color = #232838
+                        div {
+                            width     = 15
+                            font-size = 13
+                            color     = #9fb0d0
+                            Text { text = ctl.icon_cut() }
+                        }
+                        div {
+                            font-size = 12
+                            color     = #dfe6f2
+                            Text { text = "剪切" }
+                        }
+                        on-mouse-down = => ctl.cut()
+                    }
+                } else {
+                    div {
+                        display          = "flex"
+                        align-items      = "center"
+                        gap              = 8
+                        padding          = [6, 10]
+                        border-radius    = 5
+                        background-color = #1b1f28
+                        div {
+                            width     = 15
+                            font-size = 13
+                            color     = #414857
+                            Text { text = ctl.icon_copy() }
+                        }
+                        div {
+                            font-size = 12
+                            color     = #5b6270
+                            Text { text = "复制" }
+                        }
+                        on-mouse-down = => ctl.close()
+                    }
+                    div {
+                        display          = "flex"
+                        align-items      = "center"
+                        gap              = 8
+                        padding          = [6, 10]
+                        border-radius    = 5
+                        background-color = #1b1f28
+                        div {
+                            width     = 15
+                            font-size = 13
+                            color     = #414857
+                            Text { text = ctl.icon_cut() }
+                        }
+                        div {
+                            font-size = 12
+                            color     = #5b6270
+                            Text { text = "剪切" }
+                        }
+                        on-mouse-down = => ctl.close()
+                    }
+                }
+
+                div {
+                    display          = "flex"
+                    align-items      = "center"
+                    gap              = 8
+                    padding          = [6, 10]
+                    border-radius    = 5
+                    background-color = #232838
+                    div {
+                        width     = 15
+                        font-size = 13
+                        color     = #9fb0d0
+                        Text { text = ctl.icon_paste() }
+                    }
+                    div {
+                        font-size = 12
+                        color     = #dfe6f2
+                        Text { text = "粘贴" }
+                    }
+                    on-mouse-down = => ctl.paste()
+                }
+            }
+        }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// 窗口外壳：根背景 + 标签栏。字符网格（逐格绝对定位，DSL 表达不了）与
+// 设置面板通过 slot 注入：`<< body` / `<< overlay`。
+// 根背景走动态色 `ctl.bg_color`（外观设置里可换），其余 chrome 是固定配色。
+// ─────────────────────────────────────────────────────────────────────
+component TermShell {
+    prop ctl: ShellCtl
+
+    render {
+        div {
+            // 尺寸跟随窗口（100%），不是固定 980×620：窗口被拖大时内容区
+            // 跟着长，格网由 Rust 侧按 viewport 重算（Term::refit）。
+            width             = 100%
+            height            = 100%
+            display           = "flex"
+            flex-direction    = "column"
+            position          = "relative"
+            background-color  = ctl.bg_color
+
+            // ── 标签栏（兼作标题栏）──
+            div {
+                height            = 34
+                display           = "flex"
+                align-items       = "center"
+                gap               = 6
+                padding           = [0, 6]
+                background-color  = #14161c
+
+                for i in ctl.tab_ids {
+                    if i == ctl.active {
+                        // 当前标签
+                        div {
+                            height            = 26
+                            padding           = [0, 12]
+                            display           = "flex"
+                            align-items       = "center"
+                            gap               = 8
+                            border-radius     = 6
+                            background-color  = #1d2129
+
+                            div {
+                                font-size = 13
+                                color     = #8fa3c8
+                                Text { text = ctl.icon_term() }
+                            }
+                            div {
+                                font-size = 12
+                                color     = #d6dae2
+                                Text { text = ctl.tab_title(i) }
+                            }
+                            div {
+                                padding   = [0, 4]
+                                font-size = 12
+                                color     = #7c8494
+                                Text { text = ctl.icon_close() }
+                                on-mouse-down = => ctl.close_tab(i)
+                            }
+                            on-mouse-down = => ctl.select_tab(i)
+                        }
+                    } else {
+                        // 非当前标签
+                        div {
+                            height            = 26
+                            padding           = [0, 12]
+                            display           = "flex"
+                            align-items       = "center"
+                            gap               = 8
+                            border-radius     = 6
+                            background-color  = #14161c
+
+                            div {
+                                font-size = 13
+                                color     = #6f8098
+                                Text { text = ctl.icon_term() }
+                            }
+                            div {
+                                font-size = 12
+                                color     = #7c8494
+                                Text { text = ctl.tab_title(i) }
+                            }
+                            div {
+                                padding   = [0, 4]
+                                font-size = 12
+                                color     = #5b6270
+                                Text { text = ctl.icon_close() }
+                                on-mouse-down = => ctl.close_tab(i)
+                            }
+                            on-mouse-down = => ctl.select_tab(i)
+                        }
+                    }
+                }
+
+                // 新建标签
+                div {
+                    width             = 22
+                    height            = 26
+                    display           = "flex"
+                    align-items       = "center"
+                    justify           = "center"
+                    border-radius     = 6
+                    background-color  = #1d2129
+                    div {
+                        font-size = 13
+                        color     = #8fa3c8
+                        Text { text = ctl.icon_add() }
+                    }
+                    on-mouse-down = => ctl.new_tab()
+                }
+
+                // 弹性空隙，把「设置」顶到右侧
+                div {
+                    flex-grow = 1
+                }
+
+                if ctl.panel_open {
+                    div {
+                        width             = 26
+                        height            = 26
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 6
+                        background-color  = #262c3a
+                        div {
+                            font-size = 13
+                            color     = #e2e9f7
+                            Text { text = ctl.icon_settings() }
+                        }
+                        on-mouse-down = => ctl.toggle_panel()
+                    }
+                } else {
+                    div {
+                        width             = 26
+                        height            = 26
+                        display           = "flex"
+                        align-items       = "center"
+                        justify           = "center"
+                        border-radius     = 6
+                        background-color  = #1d2129
+                        div {
+                            font-size = 13
+                            color     = #7c8494
+                            Text { text = ctl.icon_settings() }
+                        }
+                        on-mouse-down = => ctl.toggle_panel()
+                    }
+                }
+            }
+
+            // ── 内容区：字符网格（Rust 逐格定位，slot 注入）──
+            div {
+                flex-grow      = 1
+                padding        = 8
+                display        = "flex"
+                flex-direction = "column"
+                << body
+            }
+
+            // ── 设置面板（另一个 .oui 组件，slot 注入；自带绝对定位）──
+            << overlay
+        }
+    }
+}

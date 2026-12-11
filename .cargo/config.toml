@@ -1,0 +1,29 @@
+[source.crates-io]
+replace-with = "ustc"
+
+[source.ustc]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+
+[net]
+git-fetch-with-cli = true
+
+# 本地 fork 依赖统一 patch 到镜像源 id（crates-io 被替换后必须 patch 替换源）
+# 路径是**相对仓库根**的，随仓库移动；不要在 manifest / --config 里再 patch
+# 同一个包，否则 cargo 会把同一 path 包当成两个源，报
+#   package collision in the lockfile: packages libc v0.2.189 (<A>) ... (<B>)
+[patch."sparse+https://mirrors.ustc.edu.cn/crates.io-index/"]
+libc = { path = "userspace/libs/libc" }
+rustix = { path = "third_party/rustix" }
+nix = { path = "third_party/nix" }
+getrandom = { path = "third_party/getrandom-0.4.3" }
+getrandom_0_3 = { path = "third_party/getrandom-0.3.4", package = "getrandom" }
+uucore = { path = "third_party/uucore-0.12.0" }
+
+# build-std 的 sysroot 依赖解析走 crates-io 原始源 id，需同时 patch 原源
+[patch.crates-io]
+libc = { path = "userspace/libs/libc" }
+rustix = { path = "third_party/rustix" }
+nix = { path = "third_party/nix" }
+getrandom = { path = "third_party/getrandom-0.4.3" }
+getrandom_0_3 = { path = "third_party/getrandom-0.3.4", package = "getrandom" }
+uucore = { path = "third_party/uucore-0.12.0" }

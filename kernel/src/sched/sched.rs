@@ -943,8 +943,19 @@ pub fn ap_timer_heal() {
 /// 已不在任何 handler 里）任何 ISR 位都是残留，EOI 一次清掉最高那位，
 /// 挂起的定时器/其它中断会立即重新投递。正常路径 ISR 为空，不写 EOI。
 fn heal_stuck_timer_eoi() {
-    let vec = crate::apic::any_in_service();
-    if vec != 0 {
+    // 判据必须是**软件簿记**，不能是 LAPIC ISR：
+    //
+    //  · x2APIC 模式（本机就是）下 ISR/IRR 没有 MSR，读 xAPIC 的 MMIO 页得到
+    //    全 1 —— `any_in_service()` 永远返回 0xff，于是每个空闲点都"命中"，
+    //    补一次 EOI + 重臂 10ms，把 tickless 打成 100Hz 风暴（开机 APIC/XHCI/
+    //    compd 段一起变慢的元凶）。
+    //  · 真正的"卡住"形态是：进了 timer handler（`timer_enter` 置了 in_handler）
+    //    却再没走到 `timer_exit`。这个标志在软件里是准的，不受 x2APIC 影响。
+    if !crate::apic::timer_handler_leaked() {
+        return;
+    }
+    let vec = crate::apic::AP_TIMER_VECTOR;
+    {
         let c = crate::percpu::cpu_id() as usize;
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
@@ -2638,6 +2649,8 @@ pub extern "C" fn pick_next(cur_rsp: u64) -> u64 {
     if let Some(p) = procs.iter_mut().find(|p| p.pid == from_pid) {
         if let Some(t) = p.threads.iter_mut().find(|t| t.tid == from_tid) {
             t.kstack_rsp = cur_rsp;
+            // 诊断：帧在切出时就已经坏了吗？
+            crate::idt::note_bad_ss(2, cur_rsp as *const crate::idt::TrapFrame);
             // P4.5：切出线程回就绪队列，唤醒亲和按 last_cpu。
 t.last_cpu = crate::percpu::cpu_id() as u8;
             // CFS：更新 vruntime（运行段增量），记录 min_vruntime。
@@ -2656,15 +2669,9 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 t.state = ThreadState::Runnable;
                 // 交出 CPU：清 owner（否则下一个核会误判"已在别处运行"）。
                 clear_owner(t, from_pid, 7);
-                // 本线程此刻仍在**本核**上跑（还没换栈）：置在途标记，
-                // 任何核都不得在本次切换完成前认领它（否则双核共栈）。
-                // 标记放在线程上并记下"由本核负责清"（§12.68）——每核单槽
-                // 会被下一次切出覆盖，覆盖掉的线程就永远没人清。
-                t.in_transit = true;
-                t.transit_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
                 // P2：出场的可运行线程回到就绪队列，等下一轮轮转
                 // （dequeue 时移出并置 Running）。
-                // S1: FIFO 琚姠鍗犲悗鍥為槦棣栦繚鎸佹搴忥紱OTHER/RR 鍥為槦灏捐疆杞€?
+                // S1: FIFO 被抢占后回到队首以保持次序；OTHER/RR 回到队尾轮转。
                 let ep = t.priority.saturating_add(t.prio_boost);
                 if t.sched_class == SCHED_FIFO {
                     rq_enqueue_front(from_pid, from_tid, ep);
@@ -2677,6 +2684,19 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
                 // not dequeued while Blocked.
                 rq_remove_all(from_pid, from_tid);
             }
+            // 本线程此刻仍在**本核**上跑（还没换栈）：无论它现在是
+            // Runnable 还是 Blocked，都必须置在途标记 —— 任何核都不得在
+            // 本次切换完成前认领它（否则双核共栈）。
+            //
+            // 旧实现只在 Running|Runnable 分支里打标：Blocked 线程被唤醒后
+            // （enqueue_woken 清 owner、入队）可能在本核执行完
+            // `set_current(target)` 到真正 `mov rsp,to_rsp` 之间被另一核
+            // 认领并 iret —— 此时 current_task_of(本核) 已是 target，
+            // `current_elsewhere` 兜不住，两核共用同一条内核栈，trap 帧
+            // 互相覆盖 → iretq 弹坏帧（`error_code` 指向不存在的 SS）。
+            // 标记放在线程上并记下"由本核负责清"（§12.68）。
+            t.in_transit = true;
+            t.transit_cpu = (crate::percpu::cpu_id() as u8).saturating_add(1);
             // Only save FPU state if CR0.TS is clear (i.e. the outgoing
             // thread has actually used the FPU since it was last restored).
             // If TS=1 the thread never touched the FPU this quantum; its
@@ -2768,6 +2788,8 @@ t.last_cpu = crate::percpu::cpu_id() as u8;
             // P4.5：切出线程回就绪队列（同 740）。
 t.last_cpu = crate::percpu::cpu_id() as u8;
             to_rsp = t.kstack_rsp;
+            // 诊断：帧在激活取出时坏了吗？（可与 tag=2 对比定位区间）
+            crate::idt::note_bad_ss(3, to_rsp as *const crate::idt::TrapFrame);
             to_fs_base = t.user_fs_base;
             let kstk = t.kernel_stack_top;
             if kstk != 0 {
@@ -3183,6 +3205,7 @@ fn activate_kernel_switch(own_frame: u64, pid: u32, tid: u32) -> bool {
             t.last_sched_tick = crate::time::ticks();
             t.last_cpu = crate::percpu::cpu_id() as u8;
             to_frame = t.kstack_rsp;
+            crate::idt::note_bad_ss(3, to_frame as *const crate::idt::TrapFrame);
             to_fs_base = t.user_fs_base;
             let kstk = t.kernel_stack_top;
             if kstk != 0 {

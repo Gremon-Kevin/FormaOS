@@ -61,9 +61,9 @@ impl IdtEntry {
     }
 }
 
-// gate types (long mode: bit3 selects 64-bit; interrupt gate clears IF, trap keeps it)
+// gate type (long mode: bit3 selects 64-bit). 所有门都用中断门：硬件清 IF，
+// 入口搬帧/调度切换期间不可抢占（trap gate 的 IF=1 曾导致 iretq 坏帧）。
 const GATE_INT: u8 = 0x8E; // present, ring-0, 64-bit interrupt gate
-const GATE_TRAP: u8 = 0x8F; // present, ring-0, 64-bit trap gate
 
 #[repr(C, packed)]
 struct Idtr {
@@ -85,23 +85,31 @@ pub fn init() {
         // KPTI 前提：IDT 门目标必须能在一个用户 CR3 也可见的入口页里取指，
         // 且必须由我们自己的出口 iretq（x86-interrupt ABI 自带 iretq，无法
         // 在它之前切 CR3）。error code 由 CPU 压栈，trap_common 直接读 frame.err。
-        set_handler(0, exc_de_stub as u64, GATE_TRAP);
+        //
+        // **全部用中断门（GATE_INT）**：trap gate 会保留用户 IF=1，使入口
+        // stub 的 12-qword 搬帧可被 timer 嵌套；嵌套的 tick_ap→steal_work
+        // 一旦切走线程，入口栈源帧会在恢复前被后续 trap 覆盖，恢复后继续
+        // 复制就得到"寄存器像真的、SS 却是 1/3/用户指针"的坏帧，iretq #GP
+        // （4 核实测；trap_common 里的 cli 已经太晚——搬帧在它之前）。
+        // 中断门由硬件清 IF，从第一条指令起就不可抢占。
+        set_handler(0, exc_de_stub as u64, GATE_INT);
         set_handler(1, exc_db_stub as u64, GATE_INT);
         // NMI 走独立 IST2：KPTI 出口窗口（帧已复制到入口栈、未 iretq）里
         // 若来 NMI，用当前栈会覆盖那帧。
         set_handler_ist(2, exc_nmi_stub as u64, GATE_INT, 2);
         set_handler(3, exc_bp_stub as u64, GATE_INT);
-        set_handler(4, exc_of_stub as u64, GATE_TRAP);
-        set_handler(5, exc_br_stub as u64, GATE_TRAP);
+        set_handler(4, exc_of_stub as u64, GATE_INT);
+        set_handler(5, exc_br_stub as u64, GATE_INT);
         // #UD/#GP 的处理程序可调用 process::exit → zombie_reschedule 并切换
         // 内核栈；栈切换期间绝不能被中断（与 #PF 同理），故必须是中断门。
         set_handler(6, exc_ud_stub as u64, GATE_INT);
-        set_handler(7, exc_nm_stub as u64, GATE_TRAP);
+        // #NM：lazy FPU 恢复；入口搬帧同样绝不能被嵌套切线程。
+        set_handler(7, exc_nm_stub as u64, GATE_INT);
         // #DF 走 IST1（独立栈）：坏内核栈上的双故障仍能执行 crash_dump。
         set_handler_ist(8, exc_df_stub as u64, GATE_INT, 1);
-        set_handler(10, exc_ts_stub as u64, GATE_TRAP);
-        set_handler(11, exc_np_stub as u64, GATE_TRAP);
-        set_handler(12, exc_ss_stub as u64, GATE_TRAP);
+        set_handler(10, exc_ts_stub as u64, GATE_INT);
+        set_handler(11, exc_np_stub as u64, GATE_INT);
+        set_handler(12, exc_ss_stub as u64, GATE_INT);
         set_handler(13, exc_gp_stub as u64, GATE_INT);
         // 页错误处理程序必须用 **中断门**（IF 自动清零）。COW 解析过程中会读写
         // 当前进程的页表（用物理地址直接寻址），若用陷阱门（IF=1）则处理期间

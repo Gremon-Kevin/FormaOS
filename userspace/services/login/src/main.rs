@@ -12,67 +12,6 @@ fn chown(path: &[u8], uid: u32, gid: u32) -> i64 {
     unsafe { libc::chown(path.as_ptr() as *const libc::c_char, uid, gid) as i64 }
 }
 fn chdir(path: &str) -> i64 { unsafe { libc::chdir(path.as_ptr() as *const libc::c_char) as i64 } }
-fn setenv(key: &[u8], val: &[u8]) -> i64 { unsafe { libc::setenv(key.as_ptr() as *const libc::c_char, val.as_ptr() as *const libc::c_char, 1) as i64 } }
-
-fn load_env_file(path: &[u8]) {
-    let path = std::str::from_utf8(&path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())]).ok();
-    let Some(path) = path else { return; };
-    let Ok(text) = std::fs::read_to_string(path) else { return; };
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some(eq) = line.find('=') else { continue; };
-        let key = line[..eq].trim();
-        let value = &line[eq + 1..];
-        if !valid_env_name(key) {
-            continue;
-        }
-        let mut k = key.as_bytes().to_vec();
-        k.push(0);
-        let mut v = value.as_bytes().to_vec();
-        v.push(0);
-        let _ = setenv(&k, &v);
-    }
-}
-
-/// 读取 `/Home/<user>/.config/environment.conf`，仅接受属主正确、不可被
-/// group/other 写的普通文件；身份类变量不允许被用户文件覆盖。
-fn load_user_environment(home: &[u8], uid: u32) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let end = home.iter().position(|&b| b == 0).unwrap_or(home.len());
-    let Ok(home) = std::str::from_utf8(&home[..end]) else { return; };
-    let path = format!("{}/.config/environment.conf", home.trim_end_matches('/'));
-    let Ok(meta) = std::fs::symlink_metadata(&path) else { return; };
-    if !meta.file_type().is_file()
-        || meta.uid() != uid
-        || meta.permissions().mode() & 0o022 != 0
-    {
-        return;
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else { return; };
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some(eq) = line.find('=') else { continue; };
-        let key = line[..eq].trim();
-        let value = &line[eq + 1..];
-        if !valid_env_name(key) || matches!(key, "HOME" | "USER" | "LOGNAME" | "SHELL" | "UID" | "EUID" | "GID") {
-            continue;
-        }
-        let mut k = key.as_bytes().to_vec();
-        k.push(0);
-        let mut v = value.as_bytes().to_vec();
-        v.push(0);
-        let _ = setenv(&k, &v);
-    }
-}
-
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
@@ -113,6 +52,13 @@ fn set_echo(on: bool) {
 
 fn field<'a>(line: &'a str, index: usize) -> &'a str { line.split(':').nth(index).unwrap_or("") }
 
+/// passwd 字段是 NUL 结尾的定长缓冲（内核 ABI 友好），转回 String 交给
+/// libconfig 的共享装配函数。
+fn cstr_to_string(buf: &[u8]) -> String {
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
 /// 认证命中的账号：uid/gid + passwd 行的 home/shell 字段（NUL 结尾 C 串）。
 struct Account {
     uid: u32,
@@ -141,58 +87,15 @@ fn authenticate(user: &str, pass: &str, file: &str) -> Option<Account> {
     })
 }
 
-/// 口令验证：哈希存 /Config/accounts/shadow（$5$/$6$，sha-crypt 后端；
-/// init 首启把 passwd 明文迁移成 shadow + 字段 2 改 "x"）。无 shadow 行、
-/// 哈希不以 '$' 开头（锁定 "!" / "*" / 空）一律拒绝（fail-closed）。
-const AUTH_DEBUG: bool = false; // 链路验证完毕；排查登录问题时临时置 true
-
+/// 口令验证：**实现只有一份**，在 `libconfig::auth`（shadow 解析 +
+/// sha-crypt 比较 + 常量时间比对）。登录与锁屏共用，避免两边口径漂移。
 fn verify_password(user: &str, pass: &str) -> bool {
-    let shadow = match std::fs::read_to_string("/Config/accounts/shadow") {
-        Ok(v) => v,
-        Err(e) => {
-            if AUTH_DEBUG { println!("login[dbg]: shadow read err={}", e); }
-            return false; // shadow 文件缺失 = 全部拒绝
-        }
-    };
-    let setting = match shadow.lines().find(|l| field(l, 0) == user).map(|l| field(l, 1)) {
-        Some(h) if h.starts_with('$') => h.to_string(),
-        Some(h) => {
-            if AUTH_DEBUG { println!("login[dbg]: entry not $ (len {})", h.len()); }
-            return false;
-        }
-        None => {
-            if AUTH_DEBUG {
-                let head: String = shadow.chars().take(60).collect();
-                println!("login[dbg]: no entry; len={} head={:?}", shadow.len(), head);
-            }
-            return false;
-        }
-    };
-    let cpass = match std::ffi::CString::new(pass) { Ok(v) => v, Err(_) => return false };
-    let csalt = match std::ffi::CString::new(setting.as_str()) { Ok(v) => v, Err(_) => return false };
-    let ret = unsafe { libc::crypt(cpass.as_ptr(), csalt.as_ptr()) };
-    if ret.is_null() {
-        if AUTH_DEBUG { println!("login[dbg]: crypt returned null"); }
-        return false; // libsystem crypt(3)：不支持的方法返 NULL
-    }
-    let got = unsafe { std::ffi::CStr::from_ptr(ret) }.to_bytes();
-    let ok = ct_eq(got, setting.as_bytes());
-    if AUTH_DEBUG && !ok {
-        println!("login[dbg]: mismatch (got len {}, stored len {})", got.len(), setting.len());
-    }
-    ok
+    libconfig::auth::verify_password(user, pass)
 }
 
 /// 常量时间比较（长度不等直接 false；等长时逐字节异或累积）。
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    libconfig::auth::ct_eq(a, b)
 }
 
 /// 从 fd 读一整行（canonical 已由 tty 行规程交付，含 \n）。
@@ -316,28 +219,25 @@ fn main() {
         let _ = chown(&pts_path, acct.uid, acct.gid);
         if setgid(acct.gid) < 0 || setuid(acct.uid) < 0 { println!("login: cannot switch identity"); exit(1); }
         let _ = unsafe { libc::chdir(acct.home.as_ptr() as *const libc::c_char) };
-        // sysmgr 以空 envp exec login，不能指望继承 init 的环境；直接读系统
-        // environment.conf，让系统变量修改对新登录生效。
-        load_env_file(b"/Config/system/environment.conf\0");
-        if std::env::var_os("PATH").is_none() {
-            setenv(b"PATH\0", b"/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin\0");
-        }
-        if std::env::var_os("TERM").is_none() {
-            setenv(b"TERM\0", b"xterm-256color\0");
-        }
-        if std::env::var_os("TERMINFO").is_none() {
-            setenv(b"TERMINFO\0", b"/System/share/terminfo\0");
-        }
-        setenv(b"HOME\0", &acct.home);
-        let user_bytes = {
-            let mut v = user.as_bytes().to_vec();
-            v.push(0);
-            v
+        // sysmgr 以空 envp exec login，不能指望继承 init 的环境。环境装配
+        // 统一走 libconfig::apply_login_env —— 与图形终端里的 shell 同一份
+        // 实现，避免"控制台能跑的 echo 在 terminal 里找不到"。
+        let acct_cfg = libconfig::Account {
+            uid: acct.uid,
+            gid: acct.gid,
+            home: cstr_to_string(&acct.home),
+            shell: cstr_to_string(&acct.shell),
         };
-        setenv(b"USER\0", &user_bytes);
-        setenv(b"LOGNAME\0", &user_bytes);
-        setenv(b"SHELL\0", &acct.shell);
-        load_user_environment(&acct.home, acct.uid);
+        let _applied = libconfig::apply_login_env(&user, &acct_cfg);
+        // 上次登录由**登录层**打印（login 之于控制台 = session.rs 之于 pty），
+        // 终端模拟器不参与这件事。
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if let Some(line) = libconfig::wtmp_last_login(&user, "console", now) {
+            println!("{line}");
+        }
         println!("Welcome to FormaOS — logged in as {}", user);
         println!();
         let argv: [*const libc::c_char; 2] = [

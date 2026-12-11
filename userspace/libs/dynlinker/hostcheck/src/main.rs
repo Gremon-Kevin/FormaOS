@@ -1,6 +1,11 @@
 use fontdue::{Font, FontSettings};
 fn main() {
-    let bytes = std::fs::read("D:/formasrc/boot/loader/assets/fonts/NotoSansMonoCJKsc-Regular.otf").unwrap();
+    // 字体路径相对本 crate 定位（../.. = 仓库根），不写死盘符/用户名。
+    let font_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../boot/loader/assets/fonts/NotoSansMonoCJKsc-Regular.otf"
+    );
+    let bytes = std::fs::read(font_path).unwrap();
     println!("read {} bytes", bytes.len());
     let t0 = std::time::Instant::now();
     let font = Font::from_bytes(bytes, FontSettings::default()).unwrap();

@@ -640,6 +640,7 @@ fn build_payload_request(
             rights: crate::process::CAP_WRITE,
         }],
         band: 0,
+        sender: 0,
     }
 }
 
@@ -685,6 +686,7 @@ fn build_native_request(
             rights: crate::process::CAP_WRITE,
         }],
         band: 0,
+        sender: 0,
     }
 }
 
@@ -772,6 +774,7 @@ fn build_request(op: u8, path: &[u8], offset: u64, resp_max: u16, corr: u64, rep
             rights: crate::process::CAP_WRITE,
         }],
         band: 0,
+        sender: 0,
     }
 }
 
@@ -851,6 +854,7 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
                 1,
             );
         }
+        crate::idt::note_bad_ss(4, &user_frame as *const TrapFrame);
     }
 
     loop {
@@ -894,6 +898,7 @@ unsafe fn svc_wait_reply_max(reply: u32, max_ticks: u64, which: usize) -> Result
         crate::sched::park_kernel_switch();
         // 被唤醒并恢复到这里：把用户帧写回栈顶槽位，继续本 syscall。
         if frame_ptr != 0 {
+            crate::idt::note_bad_ss(5, &user_frame as *const TrapFrame);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     &user_frame as *const TrapFrame,

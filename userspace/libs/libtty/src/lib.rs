@@ -18,6 +18,7 @@
 
 pub const LINE_MAX: usize = 512;
 
+
 /// 回显操作（调用者负责写出）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EchoOp {

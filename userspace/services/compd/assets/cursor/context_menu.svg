@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 上下文菜单（箭头 + 菜单块）：热点在左上角 (1,1)。 -->
+  <path d="M1.6 1.4 L1.6 17.0 L5.8 12.9 L8.8 19.2 L11.8 17.7 L8.8 11.6 L14.2 11.6 Z"
+        fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.1" stroke-linejoin="round"/>
+  <rect x="14.2" y="15.4" width="10.2" height="8.6" rx="2.0"
+        fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.15"/>
+  <path d="M16.4 18.2 H22.2 M16.4 20.6 H22.2" fill="none" stroke="#f2f4f8" stroke-width="1.25" stroke-linecap="round"/>
+</svg>

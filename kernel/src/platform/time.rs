@@ -272,7 +272,7 @@ impl DateTime {
 
         let raw_s = cmos_read(0x00);
         let raw_m = cmos_read(0x02);
-        let mut raw_h = cmos_read(0x04);
+        let raw_h = cmos_read(0x04);
         let raw_d = cmos_read(0x07);
         let raw_mo = cmos_read(0x08);
         let raw_y = cmos_read(0x09);
@@ -291,26 +291,39 @@ impl DateTime {
             (raw_s, raw_m, raw_d, raw_mo, raw_y, raw_c)
         };
 
-        // 12h → 24h
-        if is_12h && raw_h & 0x80 != 0 {
-            raw_h = (if is_bcd {
-                bcd(raw_h & 0x7F)
+        // 时:24h 模式下小时寄存器**也是 BCD**（0x22 表示 22 点），以前只在
+        // 12h 分支里转成二进制，24h 分支把 0x22 当十进制 34 读、再被
+        // `h.min(23)` 夹成 23 —— 屏上时钟整整快 1 小时。两条分支都转 BCD。
+        let h = if is_12h {
+            let pm = raw_h & 0x80 != 0;
+            let v = if is_bcd { bcd(raw_h & 0x7F) } else { raw_h & 0x7F };
+            if pm {
+                if v == 12 {
+                    12
+                } else {
+                    v + 12
+                }
+            } else if v == 12 {
+                0
             } else {
-                raw_h & 0x7F
-            }) + 12;
-        }
-        let h = if is_12h && raw_h & 0x80 == 0 {
-            if is_bcd {
-                bcd(raw_h)
-            } else {
-                raw_h
+                v
             }
+        } else if is_bcd {
+            bcd(raw_h)
         } else {
             raw_h
         };
 
-        let century = if c > 0 { c as u16 } else { 20 };
-        let year = century * 100 + y as u16;
+        // 防垃圾世纪寄存器:不少固件/虚拟机把 0x32 留成随机值（QEMU 上实测
+        // 读到过 0x32 → bcd 32 → 屏上"3238 年 12 月 11 日"）。只接受
+        // 19/20/21 世纪，其余按年寄存器做 70 年窗口推断。
+        let year = if (19..=21).contains(&c) {
+            c as u16 * 100 + y as u16
+        } else if y >= 70 {
+            1900 + y as u16
+        } else {
+            2000 + y as u16
+        };
 
         // 防垃圾寄存器:month 直接当数组下标用(0 会下溢 panic),
         // 其余字段越界会让 epoch 换算溢出。统一夹到合法范围。
@@ -363,41 +376,37 @@ pub fn realtime_secs() -> u64 {
 // 两钟独立走秒:每个 RTC 秒内显示时间爬完再回跳最多 1s,跨回跳点的
 // elapsed 为负(poll 超时、make 时间戳全错)。
 //
-// 锚 = (RTC 整秒, 该 RTC 秒起点对应的单调纳秒)。每次调用读 CMOS:
-//   - RTC 秒未变 → 在锚上用单调钟插值,时间连续推进;
-//   - RTC 秒推进 → 重锚(以 CMOS 为准,顺带校正 TSC 频率的累积漂移)。
+// 锚 = (RTC 整秒, 读到它的 PIT 毫秒)。插值**只用 PIT**：
+//   - PIT 100Hz 的频率是真时间（与 RTC 同源），TSC 在 TCG 下会按指令吞吐
+//     推进、频率估多少倍就有多少倍误差——旧实现拿 TSC 插值，实测把墙钟
+//     跑成 ~70 倍速，一分钟能在半秒内走完，再被"偏离 >2s 就重锚"拽回
+//     CMOS，肉眼就是**分钟回退**；
+//   - 亚秒封顶 999ms：PIT 快于 CMOS 时停在这一秒末尾等 CMOS 换秒，绝不
+//     越过下一秒再回跳（单调、不回退）。
 static RTC_ANCHOR_SEC: AtomicU64 = AtomicU64::new(0);
-static RTC_ANCHOR_MONO: AtomicU64 = AtomicU64::new(0);
+static RTC_ANCHOR_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 墙钟(UTC Unix 秒 + 当秒内纳秒),CLOCK_REALTIME 用。
 pub fn realtime_now() -> (u64, u64) {
-    let now = now_ns();
+    let now_ms = millis();
     let anchor_sec = RTC_ANCHOR_SEC.load(Ordering::Relaxed);
-    let anchor_mono = RTC_ANCHOR_MONO.load(Ordering::Relaxed);
-    if anchor_mono == 0 {
+    let anchor_ms = RTC_ANCHOR_MS.load(Ordering::Relaxed);
+    if anchor_ms == 0 {
         let rtc = realtime_secs();
         RTC_ANCHOR_SEC.store(rtc, Ordering::Relaxed);
-        RTC_ANCHOR_MONO.store(now, Ordering::Relaxed);
+        RTC_ANCHOR_MS.store(now_ms.max(1), Ordering::Relaxed);
         return (rtc, 0);
     }
-    // 秒数与亚秒一律由**单调钟**从锚点插值：这样两次调用之间时间连续、
-    // 不会在 RTC 秒跳变时把已走过的 0.x 秒丢掉（旧实现在 RTC 换秒时直接
-    // 返回 `(rtc, 0)`，CLOCK_REALTIME 会回跳近 1 秒——用户先读到 x.999
-    // 再加 30ms 得到的绝对截止，到内核换算时已经"过期 0.97s"，futex
-    // FUTEX_CLOCK_REALTIME 于是立刻 ETIMEDOUT）。
-    let elapsed = now.saturating_sub(anchor_mono);
-    let secs = elapsed / 1_000_000_000;
-    let sub = elapsed % 1_000_000_000;
-    let interp = anchor_sec.saturating_add(secs);
-    // CMOS 只在**明显偏离**（时钟被设置/校正）时重锚；正常的秒内读取
-    // 落后/超前几毫秒不参与运算。
-    let rtc = realtime_secs();
-    if rtc.abs_diff(interp) > 2 {
+    let elapsed_ms = now_ms.saturating_sub(anchor_ms);
+    // 走过 1.5s PIT 说明 CMOS 该换秒了：重读 RTC 重锚（顺带吸收挂起/校时）。
+    if elapsed_ms >= 1500 {
+        let rtc = realtime_secs();
         RTC_ANCHOR_SEC.store(rtc, Ordering::Relaxed);
-        RTC_ANCHOR_MONO.store(now, Ordering::Relaxed);
+        RTC_ANCHOR_MS.store(now_ms, Ordering::Relaxed);
         return (rtc, 0);
     }
-    (interp, sub)
+    let sub = elapsed_ms.saturating_mul(1_000_000).min(999_999_999);
+    (anchor_sec, sub)
 }
 
 // -----------------------------------------------------------------------

@@ -27,7 +27,7 @@
     "drivers/kernel/nvme/src/driver.rs": 30,
     "drivers/kernel/support/src/lib.rs": 8,
     "drivers/kernel/virtio_blk/src/driver.rs": 1,
-    "drivers/kernel/virtio_gpu/src/driver.rs": 38,
+    "drivers/kernel/virtio_gpu/src/driver.rs": 39,
     "drivers/kernel/xhci/src/driver.rs": 77
   },
   "autostart": {

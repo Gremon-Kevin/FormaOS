@@ -1,0 +1,17 @@
+[package]
+name = "forma-target"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "forma-target"
+path = "src/main.rs"
+
+[dependencies]
+libc = { path = "../../libs/libc" }
+libsystem-sys = { path = "../../libs/libsystem/sys" }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

@@ -21,9 +21,11 @@
 | AHCI, keyboard, RTC, VGA | source: `kernel/src/platform/`, `kernel/src/graphics/` |
 | devmgr, service managers, TTY | `docs/modules/devmgr-design.md`, `docs/modules/service-architecture.md`, `docs/modules/tty-design.md` |
 | 全屏 TUI 组件库 textkit | `docs/modules/textkit.md`, `docs/design-proposals/0008-textkit.md` |
+| 全屏 TUI 交互设计（config/sysmgr/devmgr/editor） | `docs/design-proposals/0009-textkit-interaction-redesign.md`, `docs/modules/textkit.md` |
 | devmgr/sysmgr 前台管理 TUI | `docs/design-proposals/0007-management-tui.md`, `docs/modules/textkit.md` |
 | GDB stub debugging | `docs/modules/gdb-stub-design.md` |
 | User programs, libc/libsystem | source: `userspace/`, `drivers/` |
+| 构建环境 / 换机器可编译 / 第三方依赖拉取 | `docs/modules/build-environment.md` |
 | 系统配置工具 `config`（TUI/批处理、用户变量） | `docs/design-proposals/0006-system-config.md`, `docs/modules/textkit.md`, source: `userspace/tools/config/`, `userspace/libs/libconfig/` |
 
 ## Invariants
@@ -32,6 +34,11 @@
 - Page tables, COW, boot assembly, linker scripts, and target JSON are high-risk.
 - Before editing, locate direct callers with `rg`; verify only the narrowest relevant check.
 - Do not scan the entire `userspace/` tree or historical documentation for a narrow task.
+- **禁止提交机器相关绝对路径。** 构建脚本、cargo 配置、测试代码里不允许出现
+  `C:/msys64`、`D:/formasrc`、`C:/Users/<name>`、`/home/<user>` 这类路径——
+  这类路径等于在仓库里写死"只有这台电脑能编过"。一律用 `__dirname` / 仓库根
+  相对推导，或从环境变量取；机器相关的 linker 路径由 `build.js` 在构建期用
+  `--config` 注入。详见 `docs/modules/build-environment.md`。
 - **单一职责：同一件事只能有一个模块、一个 API 做。**
   绝不出现"同功能多个实现/多个 API/多个计数器"并存。新增能力时先找现有
   的唯一入口并扩展它；若必须替换，就在同一次改动里删掉旧路径（并同步更新

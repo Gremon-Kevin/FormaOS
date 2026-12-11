@@ -1,6 +1,11 @@
 // boot/test/cases/sudoprobe.js - fsmod/sptest failure site flight recorder capture (temporary diagnostics)
 const { Vm, sleep, waitPrompt } = require('../testlib');
 const fs = require('fs');
+const path = require('path');
+// 测试取证产物目录跟随仓库位置，禁止写死 D:/formasrc 这类机器路径。
+const FIXTURES = path.join(__dirname, '..', 'fixtures');
+const fixture = (...parts) => path.join(FIXTURES, ...parts).replace(/\\/g, '/');
+
 
 const DUMP_ADDR = 0xce91000, DUMP_SIZE = 0x580000; // kernel image region
 
@@ -48,13 +53,13 @@ module.exports = {
     try {
       await waitPrompt(vm, 60000, { text: before.text, serial: beforeSerial });
     } catch { hung = true; }
-    try { fs.unlinkSync('D:/formasrc/boot/test/fixtures/flight_full.bin'); } catch {}
+    try { fs.unlinkSync(fixture('flight_full.bin')); } catch {}
     vm.sock.write(JSON.stringify({
       execute: 'pmemsave',
-      arguments: { val: DUMP_ADDR, size: DUMP_SIZE, filename: 'D:/formasrc/boot/test/fixtures/flight_full.bin' },
+      arguments: { val: DUMP_ADDR, size: DUMP_SIZE, filename: fixture('flight_full.bin') },
     }) + '\n');
     await sleep(2500);
-    const dump = fs.readFileSync('D:/formasrc/boot/test/fixtures/flight_full.bin');
+    const dump = fs.readFileSync(fixture('flight_full.bin'));
     const ringOff = findRing(dump);
     console.log('=== ring at offset ' + ringOff + ' (hung=' + hung + ') ===');
     if (ringOff < 0) { await vm.stop(); return; }

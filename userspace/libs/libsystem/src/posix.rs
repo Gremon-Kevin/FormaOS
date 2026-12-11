@@ -661,7 +661,30 @@ pub extern "C" fn sigwait(_: *const sigset_t, sig: *mut c_int) -> c_int {
     }
 }
 #[no_mangle]
-pub extern "C" fn sigsuspend(_: *const sigset_t) -> c_int {
+pub extern "C" fn sigsuspend(set: *const sigset_t) -> c_int {
+    // POSIX：原子换掩码 + 等信号。这里不依赖内核阻塞（阻塞型 syscall 会被
+    // 调度器从头重放，和 trap 出口的 handler 投递有竞态），而是：
+    //   1) 先换临时掩码（此刻已 pending 的信号会在本 syscall 出口投递）；
+    //   2) 轮询 sigsuspend_hit()（handler 是否已运行）；
+    //   3) 没有就 10ms 短睡（睡眠中信号到达会 EINTR，handler 已先执行）。
+    // 最坏延迟 10ms，语义仍是“handler 先跑，sigsuspend 返回 -1/EINTR”。
+    let mut old: sigset_t = unsafe { core::mem::zeroed() };
+    if sigprocmask(2 /* SIG_SETMASK */, set, &mut old) != 0 {
+        return -1;
+    }
+    loop {
+        let hit = unsafe {
+            crate::impl_x86_64::syscall0(crate::abi::SYS_SIGSUSPEND_HIT as c_ulong)
+        };
+        if hit == 1 {
+            break;
+        }
+        let req = timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+        if nanosleep(&req, core::ptr::null_mut()) < 0 {
+            break;
+        }
+    }
+    sigprocmask(2 /* SIG_SETMASK */, &old, core::ptr::null_mut());
     posix_error(EINTR)
 }
 #[no_mangle]
@@ -731,8 +754,9 @@ pub extern "C" fn truncate(path: *const c_char, length: off_t) -> c_int {
 pub extern "C" fn pause() -> c_int {
     loop {
         let req = timespec { tv_sec: 1_000_000, tv_nsec: 0 };
-        if nanosleep(&req, core::ptr::null_mut()) < 0 { return -EINTR; }
+        if nanosleep(&req, core::ptr::null_mut()) < 0 { break; }
     }
+    posix_error(EINTR)
 }
 #[no_mangle]
 pub extern "C" fn alarm(_: c_uint) -> c_uint { 0 }
@@ -748,7 +772,7 @@ pub extern "C" fn mkstemp(template: *mut c_char) -> c_int {
     let mut attempt = 0u32;
     loop {
         // Replace the trailing "XXXXXX" with a pid/attempt hex token.
-        let len = unsafe { strlen(template) };
+        let len = unsafe { libc::strlen(template) };
         if len < 6 { return -EINVAL; }
         unsafe {
             let p = template.add(len - 6) as *mut u8;
@@ -770,7 +794,7 @@ pub extern "C" fn mkdtemp(template: *mut c_char) -> *mut c_char {
     let pid = getpid() as c_uint;
     let mut attempt = 0u32;
     loop {
-        let len = unsafe { strlen(template) };
+        let len = unsafe { libc::strlen(template) };
         if len < 6 { return core::ptr::null_mut(); }
         unsafe {
             let p = template.add(len - 6) as *mut u8;
@@ -1435,23 +1459,8 @@ pub extern "C" fn strerror(errnum: c_int) -> *mut c_char {
     // 存量修复:此前恒返 "FormaOS error",errno 完全不可辨识。
     error_message(errnum).as_ptr() as *mut c_char
 }
-#[no_mangle]
-pub extern "C" fn setlocale(_: c_int, locale: *const c_char) -> *mut c_char { locale as *mut c_char }
-#[no_mangle]
-pub extern "C" fn nl_langinfo(item: nl_item) -> *mut c_char {
-    const MONTHS: [&[u8; 4]; 12] = [
-        b"Jan\0", b"Feb\0", b"Mar\0", b"Apr\0", b"May\0", b"Jun\0",
-        b"Jul\0", b"Aug\0", b"Sep\0", b"Oct\0", b"Nov\0", b"Dec\0",
-    ];
-    let index = item - ABMON_1;
-    if (0..12).contains(&index) {
-        MONTHS[index as usize].as_ptr() as *mut c_char
-    } else if item == D_T_FMT {
-        b"%a %b %e %H:%M:%S %Y\0".as_ptr() as *mut c_char
-    } else {
-        b"\0".as_ptr() as *mut c_char
-    }
-}
+// setlocale/nl_langinfo 已由 C 运行时（c/src/forma_locale.c）实现：
+// 同一 API 只保留一份实现，Rust 侧不再提供 locale 桩。
 
 #[no_mangle]
 pub extern "C" fn symlinkat(target: *const c_char, _dirfd: c_int, linkpath: *const c_char) -> c_int {
@@ -1844,7 +1853,7 @@ unsafe fn exec_with_path(
     if has_slash {
         return execve(file, argv, envp);
     }
-    let mut scratch = [0u8; 512];
+    let mut scratch = [0u8; 4096];
     // PATH 优先取调用方 envp 里的；**没有就退回本进程的 PATH**。
     //
     // 这一步是关键：Rust std 的 `Command` 在设置过 env 时可能传一个不含 PATH
@@ -1873,7 +1882,7 @@ unsafe fn exec_with_path(
     };
     if let Some(plen) = found {
         let path = &scratch[..plen];
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; 4096];
         let mut start = 0usize;
         loop {
             let end = path[start..]

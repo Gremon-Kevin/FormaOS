@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 对角缩放（右上↔左下，`/`）：热点在正中心 (13,13)。 -->
+  <path d="M21.8 4.2 L4.2 21.8 M21.8 4.2 L21.8 9.6 M21.8 4.2 L16.4 4.2
+           M4.2 21.8 L4.2 16.4 M4.2 21.8 L9.6 21.8"
+        fill="none" stroke="#f2f4f8" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M21.8 4.2 L4.2 21.8 M21.8 4.2 L21.8 9.6 M21.8 4.2 L16.4 4.2
+           M4.2 21.8 L4.2 16.4 M4.2 21.8 L9.6 21.8"
+        fill="none" stroke="#0b0d10" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -106,7 +106,7 @@ pub const PTHREAD_RWLOCK_INITIALIZER: pthread_rwlock_t = 0;
 pub use self::x86_64::{
     read, write, open, openat, close,
     exp, log,
-    fork, vfork, execve, wait4, exit,
+    fork, vfork, spawn, execve, wait4, exit,
     getpid, getppid, getuid, geteuid, getgid, getegid,
     kill, getcwd, chdir,
     unlink, rename, mkdir, rmdir,
@@ -995,6 +995,35 @@ pub const MAP_SHARED: c_int = 1;
 pub const MAP_ANONYMOUS: c_int = 0x20;
 pub const MAP_FIXED: c_int = 0o100000;
 pub const MAP_FAILED: *mut c_void = !0isize as _;
+
+// -- madvise(2) advice --
+// Linux 数值；Forma 无换页，内核把 advice 当提示（见 libsystem 的 madvise）。
+
+pub const MADV_NORMAL: c_int = 0;
+pub const MADV_RANDOM: c_int = 1;
+pub const MADV_SEQUENTIAL: c_int = 2;
+pub const MADV_WILLNEED: c_int = 3;
+pub const MADV_DONTNEED: c_int = 4;
+pub const MADV_FREE: c_int = 8;
+pub const MADV_REMOVE: c_int = 9;
+pub const MADV_DONTFORK: c_int = 10;
+pub const MADV_DOFORK: c_int = 11;
+pub const MADV_MERGEABLE: c_int = 12;
+pub const MADV_UNMERGEABLE: c_int = 13;
+pub const MADV_HUGEPAGE: c_int = 14;
+pub const MADV_NOHUGEPAGE: c_int = 15;
+pub const MADV_DONTDUMP: c_int = 16;
+pub const MADV_DODUMP: c_int = 17;
+pub const MADV_WIPEONFORK: c_int = 18;
+pub const MADV_KEEPONFORK: c_int = 19;
+pub const MADV_COLD: c_int = 20;
+pub const MADV_PAGEOUT: c_int = 21;
+
+// -- msync(2) flags --
+
+pub const MS_ASYNC: c_int = 1;
+pub const MS_INVALIDATE: c_int = 2;
+pub const MS_SYNC: c_int = 4;
 
 // -- poll(2) flags --
 

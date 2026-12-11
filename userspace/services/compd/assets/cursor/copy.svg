@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 复制（箭头 + 小「+」）：热点在左上角 (1,1)。 -->
+  <path d="M1.6 1.4 L1.6 17.0 L5.8 12.9 L8.8 19.2 L11.8 17.7 L8.8 11.6 L14.2 11.6 Z"
+        fill="#0b0d10" stroke="#f2f4f8" stroke-width="1.1" stroke-linejoin="round"/>
+  <path d="M19.2 14.6 V24.0 M14.5 19.3 H23.9"
+        fill="none" stroke="#f2f4f8" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M19.2 14.6 V24.0 M14.5 19.3 H23.9"
+        fill="none" stroke="#0b0d10" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

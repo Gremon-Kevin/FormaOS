@@ -209,8 +209,19 @@ fn audit_tree(p: &crate::process::AuditProc, budget: &mut u64, exhausted: &mut b
     }
 }
 
+/// 运行时页表审计开关。
+///
+/// **默认关**：这是活体腐败取证设施，每秒在 tick 上下文里无锁走查所有
+/// 进程的用户页表树（预算 25k 表项），TCG 下会形成明显的周期性卡顿。
+/// 需要抓"活页表被写坏/帧被偷"时再打开；崩溃路径的 `audit_table_refs`
+/// 启动自检不受影响。
+pub const RUNTIME_AUDIT: bool = false;
+
 /// 由 PIT tick 驱动(每 10 ms 一次);内部计数,每秒审计一轮。
 pub fn timer_tick_audit() {
+    if !RUNTIME_AUDIT {
+        return;
+    }
     let n = AUDIT_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     if n % AUDIT_PERIOD != 0 {
         return;

@@ -1,5 +1,6 @@
-//! 鍚姩鑿滃崟锛氫娇鐢?widget 绯荤粺鏋勫缓 macOS 椋庢牸鑿滃崟 + 閿洏鎿嶄綔銆?//!
-//! 澹版槑寮?widget 鏍戞浛浠ｆ墜鍐欒竟鐣岃绠?+ 閫愬抚 draw/match銆?
+//! 启动菜单：使用 widget 系统构建 macOS 风格菜单 + 键盘操作。
+//!
+//! 声明式 widget 树替代手写边界计算 + 逐帧 draw/match。
 extern crate alloc;
 use alloc::vec;
 
@@ -61,6 +62,13 @@ use embedded_graphics::mono_font::ascii::FONT_10X20;
 /// F12 = menu, F8 = bootloader recovery console.
 pub fn check_boot_keys(timeout_ms: u32) -> (bool, bool) {
     crate::recovery::serial_init();
+    // Ensure the firmware console drivers are connected and start from a
+    // clean key queue. Without this some OVMF/virtio-gpu boots never see F12
+    // even though the key reaches the virtual keyboard.
+    connect_input_controllers();
+    uefi::system::with_stdin(|stdin| {
+        let _ = stdin.reset(false);
+    });
     for _frame in 0..(timeout_ms / 10) {
         let detected = Cell::new(0u8);
         // 串口 'R'：无键盘/无 HID 的机器也能进入 loader recovery。
@@ -430,7 +438,7 @@ fn maintenance_terminal(display: &mut Display, config: &mut LangConfig) {
         display.fb_height as usize,
         &[0, 0, 0, 0xFF],
     );
-    display.draw_text_cn(24, 40, "缁存姢缁堢", &[0xFF, 0xFF, 0xFF, 0xFF], &CN_FONT);
+    display.draw_text_cn(24, 40, "维护终端", &[0xFF, 0xFF, 0xFF, 0xFF], &CN_FONT);
     display.draw_text(
         24,
         72,

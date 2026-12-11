@@ -1,10 +1,14 @@
-//! devmgr 设备管理 TUI（textkit 实现）。
+//! devmgr 设备管理 TUI（textkit 实现，交互基线见 0009）。
+//!
+//! 设备详情用「绑定到」选择器 + 解绑/重置动作；kmod 详情用装载/卸载动作。
+//! 危险动作先确认，默认取消；没有两段式焦点。
 
-use textkit::i18n;
+use textkit::form::{Field, FieldAction, FieldTable};
 use textkit::style::{Theme, Tone};
 use textkit::table::{Column, Row, Table};
 use textkit::widgets::{Hint, Tab, Tabs};
-use textkit::{App, Key, Line, Screen, UiEvent, ViewState};
+use textkit::{App, ConfirmDefault, Key, Line, PromptCheck, Screen, UiEvent, ViewState};
+use textkit::i18n;
 
 use super::*;
 
@@ -16,24 +20,26 @@ fn hint(label: &str, key: Key) -> Hint {
     Hint::clickable(t(label), key)
 }
 
-fn list_hints() -> Vec<Hint> {
-    vec![
+fn list_hints(filterable: bool) -> Vec<Hint> {
+    let mut hints = vec![
         hint("↑/↓ 移动", Key::Other),
         hint("Enter/→ 详情", Key::Enter),
-        hint("Tab 切换", Key::Tab),
-        hint("F5 刷新", Key::F(5)),
-        hint("/ 查找", Key::Char('/')),
-        hint("? 帮助", Key::Char('?')),
-        hint("Ctrl-C 退出", Key::CtrlC),
-    ]
+        hint("Tab 分组", Key::Tab),
+    ];
+    if filterable {
+        hints.push(hint("/ 过滤", Key::Char('/')));
+    }
+    hints.push(hint("F5 刷新", Key::F(5)));
+    hints.push(hint("? 帮助", Key::Char('?')));
+    hints.push(hint("Ctrl-C 退出", Key::CtrlC));
+    hints
 }
 
 fn detail_hints() -> Vec<Hint> {
     vec![
-        hint("↑/↓ 选择", Key::Other),
-        hint("Space/Enter 进入", Key::Enter),
-        hint("←/→ 切换", Key::Right),
-        hint("Esc 返回", Key::Esc),
+        hint("Enter 执行", Key::Enter),
+        hint("← 返回", Key::Left),
+        hint("? 帮助", Key::Char('?')),
         hint("Ctrl-C 退出", Key::CtrlC),
     ]
 }
@@ -41,29 +47,58 @@ fn detail_hints() -> Vec<Hint> {
 fn read_hints() -> Vec<Hint> {
     vec![
         hint("↑/↓ 滚动", Key::Other),
-        hint("Tab 切换", Key::Tab),
-        hint("Esc 返回", Key::Esc),
+        hint("Tab 分组", Key::Tab),
         hint("? 帮助", Key::Char('?')),
         hint("Ctrl-C 退出", Key::CtrlC),
     ]
 }
 
+fn is_root() -> bool {
+    (unsafe { libc::geteuid() }) == 0
+}
+
+fn identity() -> String {
+    if is_root() { t("root") } else { t("只读") }
+}
+
+fn state_text(state: u32) -> String {
+    t(match dev_state_name(state) {
+        "present" => "就绪",
+        "bound" => "已绑定",
+        "ready" => "就绪",
+        "faulted" => "故障",
+        other => other,
+    })
+}
+
+fn state_tone(state: u32) -> Tone {
+    match dev_state_name(state) {
+        "faulted" => Tone::Error,
+        "present" | "bound" | "ready" => Tone::Normal,
+        _ => Tone::Muted,
+    }
+}
+
 fn tabs(active: usize) -> Tabs {
     Tabs::new(
-        vec![
-            Tab::new(t("设备")),
-            Tab::new(t("驱动")),
-            Tab::new(t("/dev")),
-        ],
+        vec![Tab::new(t("设备")), Tab::new(t("驱动")), Tab::new(t("命名空间"))],
         active,
     )
 }
 
-struct View {
+struct ListView {
     screen: Screen,
+    names: Vec<String>,
 }
 
-fn make(
+struct DetailView {
+    screen: Screen,
+    fields: FieldTable,
+    /// 字段区在 `body` 中的起始行。
+    offset: usize,
+}
+
+fn make_screen(
     title: String,
     right: String,
     tabs: Option<Tabs>,
@@ -72,25 +107,20 @@ fn make(
     selectable: Vec<usize>,
     italic: Vec<usize>,
     hints: Vec<Hint>,
-    status: String,
-) -> View {
-    View {
-        screen: Screen {
-            title,
-            right,
-            tabs,
-            subtitle,
-            body,
-            selectable,
-            italic,
-            hints,
-            status,
-        },
+) -> Screen {
+    Screen {
+        title,
+        right,
+        identity: identity(),
+        pending: 0,
+        tabs,
+        subtitle,
+        body,
+        selectable,
+        italic,
+        hints,
+        message: None,
     }
-}
-
-fn header_right(root: bool) -> String {
-    if root { t("root") } else { t("只读") }
 }
 
 fn devices_view(
@@ -99,18 +129,18 @@ fn devices_view(
     cols: usize,
     theme: &Theme,
     mode: textkit::RenderMode,
-) -> View {
+) -> ListView {
     let needle = filter.to_lowercase();
     let mut table = Table::new(vec![
         Column::fixed("名称", 16),
         Column::fixed("class", 10),
-        Column::fixed("state", 9),
-        Column::right("slot", 6),
-        Column::fixed("kind", 8),
-        Column::flex("说明", 1),
-        Column::right("active", 8),
+        Column::fixed("状态", 8),
+        Column::right("槽位", 5),
+        Column::fixed("类型", 7),
+        Column::flex("绑定", 1),
     ])
     .empty(t("（没有匹配的设备）"));
+    let mut names = Vec::new();
     for dev in devices {
         if !needle.is_empty()
             && !dev.name.to_lowercase().contains(&needle)
@@ -118,32 +148,41 @@ fn devices_view(
         {
             continue;
         }
-        table = table.row(Row::new(vec![
-            dev.name.clone(),
-            dev_class_name(dev.class).into(),
-            dev_state_name(dev.state).into(),
-            dev.slot.to_string(),
-            (if dev.kernel { "kernel" } else { "user" }).into(),
-            (if dev.kernel { "内核驱动" } else { "用户态驱动" }).into(),
-            (if dev.active { "yes" } else { "no" }).into(),
-        ]));
+        let bound = binding_for(&dev.name)
+            .or_else(|| ondemand_for_class(dev.class))
+            .unwrap_or_else(|| "-".to_string());
+        table = table.row(
+            Row::new(vec![
+                dev.name.clone(),
+                dev_class_name(dev.class).into(),
+                state_text(dev.state),
+                dev.slot.to_string(),
+                if dev.kernel { t("内核") } else { t("用户态") },
+                bound,
+            ])
+            .tone(state_tone(dev.state)),
+        );
+        names.push(dev.name.clone());
     }
     let render = table.render(cols, theme, mode.ascii);
-    make(
-        t("设备管理器 · 设备"),
-        header_right(unsafe { libc::geteuid() } == 0),
-        Some(tabs(0)),
-        if filter.is_empty() {
-            None
-        } else {
-            Some(format!("{}: {filter}", t("查找")))
-        },
-        render.lines,
-        render.selectable,
-        render.italic,
-        list_hints(),
-        String::new(),
-    )
+    let subtitle = if filter.is_empty() {
+        None
+    } else {
+        Some(format!("{}: {filter}   匹配 {}/{}", t("过滤"), names.len(), devices.len()))
+    };
+    ListView {
+        screen: make_screen(
+            t("设备管理器"),
+            String::new(),
+            Some(tabs(0)),
+            subtitle,
+            render.lines,
+            render.selectable,
+            render.italic,
+            list_hints(true),
+        ),
+        names,
+    }
 }
 
 fn kmods_view(
@@ -152,284 +191,267 @@ fn kmods_view(
     cols: usize,
     theme: &Theme,
     mode: textkit::RenderMode,
-) -> View {
+) -> ListView {
     let needle = filter.to_lowercase();
     let mut table = Table::new(vec![
         Column::fixed("名称", 14),
-        Column::right("slot", 6),
-        Column::fixed("version", 10),
-        Column::flex("path", 1),
-        Column::right("state", 10),
+        Column::right("slot", 5),
+        Column::fixed("版本", 8),
+        Column::right("状态", 9),
+        Column::flex("路径", 1),
     ])
     .empty(t("（没有 kmod 状态）"));
+    let mut names = Vec::new();
     for kmod in kmods {
         if !needle.is_empty() && !kmod.name.to_lowercase().contains(&needle) {
             continue;
         }
-        table = table.row(Row::new(vec![
-            kmod.name.clone(),
-            kmod.slot.to_string(),
-            kmod.version.clone(),
-            kmod.path.clone(),
-            kmod.state.clone(),
-        ]));
+        let tone = match kmod.state.as_str() {
+            "loaded" => Tone::Normal,
+            "failed" => Tone::Error,
+            "disabled" => Tone::Muted,
+            _ => Tone::Normal,
+        };
+        table = table.row(
+            Row::new(vec![
+                kmod.name.clone(),
+                kmod.slot.to_string(),
+                kmod.version.clone(),
+                kmod.state.clone(),
+                kmod.path.clone(),
+            ])
+            .tone(tone),
+        );
+        names.push(kmod.name.clone());
     }
     let render = table.render(cols, theme, mode.ascii);
-    make(
-        t("设备管理器 › 驱动 / kmod"),
-        header_right(unsafe { libc::geteuid() } == 0),
-        Some(tabs(1)),
-        if filter.is_empty() {
-            None
-        } else {
-            Some(format!("{}: {filter}", t("查找")))
-        },
-        render.lines,
-        render.selectable,
-        render.italic,
-        list_hints(),
-        String::new(),
-    )
+    let subtitle = if filter.is_empty() {
+        None
+    } else {
+        Some(format!("{}: {filter}   匹配 {}/{}", t("过滤"), names.len(), kmods.len()))
+    };
+    ListView {
+        screen: make_screen(
+            t("设备管理器"),
+            String::new(),
+            Some(tabs(1)),
+            subtitle,
+            render.lines,
+            render.selectable,
+            render.italic,
+            list_hints(true),
+        ),
+        names,
+    }
 }
 
-fn namespace_view(
-    ns: &[NsView],
-    cols: usize,
-    theme: &Theme,
-    mode: textkit::RenderMode,
-) -> View {
+fn namespace_view(ns: &[NsView], cols: usize, theme: &Theme, mode: textkit::RenderMode) -> ListView {
     let mut table = Table::new(vec![
-        Column::flex("name", 2),
-        Column::fixed("kind", 8),
+        Column::flex("名称", 2),
+        Column::right("kind", 6),
         Column::right("port", 8),
     ])
     .empty(t("（没有 dev/ 命名空间条目）"));
     for entry in ns {
-        table = table.row(Row::new(vec![
+        table = table.row(Row::plain(vec![
             entry.name.clone(),
             entry.kind.to_string(),
             entry.port.to_string(),
         ]));
     }
     let render = table.render(cols, theme, mode.ascii);
-    make(
-        t("设备管理器 › /dev 命名空间"),
-        t("只读"),
+    let mut screen = make_screen(
+        t("设备管理器"),
+        String::new(),
         Some(tabs(2)),
-        None,
+        Some(t("此页为只读滚动视图，不支持过滤")),
         render.lines,
         Vec::new(),
         Vec::new(),
         read_hints(),
-        String::new(),
-    )
+    );
+    screen.identity = t("只读");
+    ListView { screen, names: Vec::new() }
+}
+
+fn info_row(label: &str, value: &str, note: &str) -> Row {
+    Row::plain(vec![label.to_string(), value.to_string(), note.to_string()])
 }
 
 fn device_view(
     dev: &DevView,
-    focus: bool,
     cols: usize,
     theme: &Theme,
     mode: textkit::RenderMode,
-) -> View {
-    let mut fields = Table::new(vec![
+) -> DetailView {
+    let root = is_root();
+    let bound = binding_for(&dev.name);
+    let driver = ondemand_for_class(dev.class);
+    let mut info = Table::new(vec![
         Column::fixed("项目", 12),
         Column::flex("值", 3),
         Column::flex("说明", 2),
     ])
     .header(false)
     .rule(false);
-    fields = fields
-        .row(Row::plain(vec!["名称".into(), dev.name.clone(), String::new()]))
-        .row(Row::plain(vec!["class".into(), dev_class_name(dev.class).into(), "设备类别".into()]))
-        .row(Row::plain(vec!["state".into(), dev_state_name(dev.state).into(), "驱动/绑定状态".into()]))
-        .row(Row::plain(vec![
-            "kind".into(),
-            (if dev.kernel { "kernel" } else { "user" }).into(),
-            "驱动类型".into(),
-        ]))
-        .row(Row::plain(vec!["slot".into(), dev.slot.to_string(), "设备表槽位".into()]))
-        .row(Row::plain(vec![
-            "active".into(),
-            (if dev.active { "yes" } else { "no" }).into(),
-            String::new(),
-        ]));
-    let render = fields.render(cols, theme, mode.ascii);
-    let mut body = render.lines;
+    info = info
+        .row(info_row(&t("名称"), &dev.name, ""))
+        .row(info_row(&t("class"), dev_class_name(dev.class), &t("设备类别")))
+        .row(info_row(&t("状态"), &state_text(dev.state), &t("驱动/绑定状态")))
+        .row(info_row(
+            &t("类型"),
+            &if dev.kernel { t("内核") } else { t("用户态") },
+            &t("驱动类型"),
+        ))
+        .row(info_row(&t("槽位"), &dev.slot.to_string(), &t("设备表槽位")))
+        .row(info_row(
+            &t("驱动"),
+            bound.as_deref().unwrap_or("-"),
+            &t("当前绑定"),
+        ));
+    let info_render = info.render(cols, theme, mode.ascii);
+    let mut body = info_render.lines;
     body.push(Line::new());
     body.push(Line::styled(format!("  {}", t("操作")), theme.accent));
-    let root = unsafe { libc::geteuid() } == 0;
-    let allowed = root && !dev.kernel && ondemand_for_class(dev.class).is_some();
-    let mut ops = Table::new(vec![
-        Column::fixed("操作", 12),
-        Column::fixed("值", 18),
-        Column::flex("说明", 1),
-    ])
-    .header(false)
-    .rule(false);
-    for (label, note) in [
-        ("绑定驱动", "启动 bindclass 对应的用户态驱动服务"),
-        ("解绑驱动", "停止该用户态驱动服务"),
-        ("重置设备", "stop + start 驱动服务"),
-    ] {
-        ops = ops.row(Row::new(vec![
-            t(label),
-            if allowed { t("[执行]") } else { t("[—]") },
-            if dev.kernel {
-                t("内核驱动不支持")
-            } else if !root {
-                t("需要 root")
-            } else if !allowed {
-                t("没有 bindclass 驱动")
-            } else {
-                t(note)
-            },
-        ]));
+
+    let mut options = vec![t("（未绑定）")];
+    let current;
+    if dev.kernel {
+        current = 0;
+    } else if let Some(name) = &driver {
+        options.push(name.clone());
+        current = if bound.as_deref() == Some(name.as_str()) { 1 } else { 0 };
+    } else {
+        current = 0;
     }
+    let bindable = root && !dev.kernel && driver.is_some();
+    let bind_reason = if dev.kernel {
+        t("内核设备由 kmod 绑定，不能用 bindclass 选择器")
+    } else if !root {
+        t("只读：绑定需要 root")
+    } else {
+        t("没有 bindclass 匹配的驱动服务")
+    };
+    let bind_field = if bindable {
+        Field::choice(t("绑定到"), options, current).note(t("Enter 选择驱动"))
+    } else {
+        Field::readonly(t("绑定到"), "-", bind_reason)
+    };
+    let unbind = Field::action(t("解绑"))
+        .danger()
+        .enabled(bindable)
+        .note(t("Enter 解绑（需确认）"));
+    let reset = Field::action(t("重置"))
+        .danger()
+        .enabled(root && (dev.kernel || driver.is_some()))
+        .note(t("Enter 重置（需确认）"));
+
+    let fields = FieldTable::new().push(bind_field).push(unbind).push(reset);
+    let field_render = fields.render(cols, theme, mode.ascii);
     let offset = body.len();
-    let op_render = ops.render(cols, theme, mode.ascii);
-    body.extend(op_render.lines);
-    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
-    let italic = op_render.italic.iter().map(|i| i + offset).collect();
-    make(
-        format!("{} › {} › {}", t("设备管理器"), t("设备"), dev.name),
-        header_right(root),
-        None,
-        None,
-        body,
-        selectable,
-        italic,
-        detail_hints(),
-        if focus {
-            t("已进入操作项：←/→ 切换，Enter 执行，Esc 退出")
-        } else {
-            String::new()
-        },
-    )
+    body.extend(field_render.lines);
+    let selectable: Vec<usize> = field_render.selectable.iter().map(|i| i + offset).collect();
+
+    DetailView {
+        screen: make_screen(
+            t(&format!("设备管理器 > 设备 > {}", dev.name)),
+            String::new(),
+            None,
+            if root { None } else { Some(t("只读：修改需要 root")) },
+            body,
+            selectable,
+            Vec::new(),
+            detail_hints(),
+        ),
+        fields,
+        offset,
+    }
 }
 
-fn kmod_view(
-    kmod: &KmodView,
-    focus: bool,
-    cols: usize,
-    theme: &Theme,
-    mode: textkit::RenderMode,
-) -> View {
-    let mut fields = Table::new(vec![
+fn kmod_view(kmod: &KmodView, cols: usize, theme: &Theme, mode: textkit::RenderMode) -> DetailView {
+    let root = is_root();
+    let mut info = Table::new(vec![
         Column::fixed("项目", 12),
         Column::flex("值", 3),
         Column::flex("说明", 2),
     ])
     .header(false)
     .rule(false);
-    fields = fields
-        .row(Row::plain(vec!["名称".into(), kmod.name.clone(), String::new()]))
-        .row(Row::plain(vec!["slot".into(), kmod.slot.to_string(), "kmod 槽位".into()]))
-        .row(Row::plain(vec!["state".into(), kmod.state.clone(), "装载状态".into()]))
-        .row(Row::plain(vec!["version".into(), kmod.version.clone(), String::new()]))
-        .row(Row::plain(vec!["path".into(), kmod.path.clone(), String::new()]))
-        .row(Row::plain(vec![
-            "error".into(),
-            if kmod.error.is_empty() { "-".into() } else { kmod.error.clone() },
-            String::new(),
-        ]));
-    let render = fields.render(cols, theme, mode.ascii);
-    let mut body = render.lines;
+    info = info
+        .row(info_row(&t("名称"), &kmod.name, ""))
+        .row(info_row(&t("槽位"), &kmod.slot.to_string(), &t("kmod 槽位")))
+        .row(info_row(&t("状态"), &kmod.state, &t("装载状态")))
+        .row(info_row(&t("版本"), &kmod.version, ""))
+        .row(info_row(&t("路径"), &kmod.path, ""))
+        .row(info_row(
+            &t("错误"),
+            if kmod.error.is_empty() { "-" } else { &kmod.error },
+            "",
+        ));
+    let info_render = info.render(cols, theme, mode.ascii);
+    let mut body = info_render.lines;
     body.push(Line::new());
     body.push(Line::styled(format!("  {}", t("操作")), theme.accent));
-    let root = unsafe { libc::geteuid() } == 0;
-    let mut ops = Table::new(vec![
-        Column::fixed("操作", 12),
-        Column::fixed("值", 18),
-        Column::flex("说明", 1),
-    ])
-    .header(false)
-    .rule(false);
-    ops = ops
-        .row(Row::new(vec![
-            t("装载"),
-            if root { t("[执行]") } else { t("[—]") },
-            "kmod-load".into(),
-        ]))
-        .row(Row::new(vec![
-            t("卸载"),
-            if root { t("[执行]") } else { t("[—]") },
-            "kmod-unload".into(),
-        ]));
+
+    let loaded = kmod.state == "loaded";
+    let load = Field::action(t("装载"))
+        .enabled(root && !loaded)
+        .note(if loaded { t("当前已装载") } else { t("需要 root") });
+    let unload = Field::action(t("卸载"))
+        .danger()
+        .enabled(root && loaded)
+        .note(t("Enter 卸载（需确认；有设备在用时不可用）"));
+    let fields = FieldTable::new().push(load).push(unload);
+    let field_render = fields.render(cols, theme, mode.ascii);
     let offset = body.len();
-    let op_render = ops.render(cols, theme, mode.ascii);
-    body.extend(op_render.lines);
-    let selectable = op_render.selectable.iter().map(|i| i + offset).collect();
-    let italic = op_render.italic.iter().map(|i| i + offset).collect();
-    make(
-        format!("{} › {} › {}", t("设备管理器"), t("驱动"), kmod.name),
-        header_right(root),
-        None,
-        None,
-        body,
-        selectable,
-        italic,
-        detail_hints(),
-        if focus {
-            t("已进入操作项：←/→ 切换，Enter 执行，Esc 退出")
-        } else {
-            String::new()
-        },
-    )
+    body.extend(field_render.lines);
+    let selectable: Vec<usize> = field_render.selectable.iter().map(|i| i + offset).collect();
+
+    DetailView {
+        screen: make_screen(
+            t(&format!("设备管理器 > 驱动 > {}", kmod.name)),
+            String::new(),
+            None,
+            if root { None } else { Some(t("只读：修改需要 root")) },
+            body,
+            selectable,
+            Vec::new(),
+            detail_hints(),
+        ),
+        fields,
+        offset,
+    }
 }
 
 fn help(app: &mut App) {
     app.help(
         &t("devmgr 帮助"),
         &[
-            (&t("Tab / Shift-Tab"), &t("设备 / 驱动 / /dev")),
-            (&t("↑/↓"), &t("移动")),
-            (&t("Enter/→"), &t("进入详情")),
-            (&t("Space/Enter"), &t("进入操作项")),
-            (&t("←/→"), &t("切换/执行")),
-            (&t("Esc"), &t("返回上一级")),
-            (&t("F5"), &t("刷新")),
-            (&t("/"), &t("查找")),
+            (&t("↑/↓ j/k"), &t("移动")),
+            (&t("Enter"), &t("进入详情；详情页执行当前项")),
+            (&t("→"), &t("进入下一层")),
+            (&t("← / Esc"), &t("返回上一层；列表页清除过滤")),
+            (&t("Tab / Shift-Tab"), &t("设备 / 驱动 / 命名空间；1-3 直选")),
+            (&t("/"), &t("过滤设备或驱动（命名空间页不支持）")),
+            (&t("F5"), &t("立即刷新")),
+            (&t("?"), &t("本帮助")),
             (&t("Ctrl-C"), &t("退出")),
         ],
     );
 }
 
-fn apply_op(
-    app: &mut App,
-    dev: Option<&DevView>,
-    op: usize,
-    kmod: Option<&KmodView>,
-) {
-    let mut message = String::new();
-    if let Some(kmod) = kmod {
-        apply_kmod_op(&kmod.name, op, &mut message);
-    } else if let Some(dev) = dev {
-        apply_device_op(dev, op, &mut message);
-    } else {
-        return;
-    }
-    let tone = if message.contains("ok")
-        || message.starts_with("bind ")
-        || message.starts_with("unbind ")
-        || message.starts_with("reset ")
-    {
-        Tone::Ok
-    } else {
-        Tone::Error
-    };
-    if !message.is_empty() {
-        app.notify(message, tone);
-    }
+fn tone_for(result: &Result<String, String>) -> Tone {
+    if result.is_ok() { Tone::Ok } else { Tone::Error }
 }
 
 pub fn run() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     let mut app = App::enter_with(&args)?;
+    app.set_title("FormaOS devmgr");
     let mut page = DevPage::Devices;
     let mut nav = ViewState::default();
     let mut filter = String::new();
-    let mut focus = false;
+    let mut tabs_focus = false;
 
     loop {
         let devices = load_devices_tui();
@@ -437,74 +459,105 @@ pub fn run() -> Option<i32> {
         let ns = load_namespace_tui();
         let theme = app.theme().clone();
         let mode = app.mode();
-        let mut view = match &page {
-            DevPage::Devices => devices_view(&devices, &filter, app.cols(), &theme, mode),
-            DevPage::Kmods => kmods_view(&kmods, &filter, app.cols(), &theme, mode),
-            DevPage::Namespace => namespace_view(&ns, app.cols(), &theme, mode),
+        let (screen, names, fields) = match &page {
+            DevPage::Devices => {
+                let view = devices_view(&devices, &filter, app.cols(), &theme, mode);
+                (view.screen, view.names, None)
+            }
+            DevPage::Kmods => {
+                let view = kmods_view(&kmods, &filter, app.cols(), &theme, mode);
+                (view.screen, view.names, None)
+            }
+            DevPage::Namespace => {
+                let view = namespace_view(&ns, app.cols(), &theme, mode);
+                (view.screen, view.names, None)
+            }
             DevPage::Device(name) => match devices.iter().find(|dev| &dev.name == name) {
-                Some(dev) => device_view(dev, focus, app.cols(), &theme, mode),
+                Some(dev) => {
+                    let view = device_view(dev, app.cols(), &theme, mode);
+                    let offset = view.offset;
+                    (view.screen, Vec::new(), Some((view.fields, offset)))
+                }
                 None => {
                     page = DevPage::Devices;
                     continue;
                 }
             },
             DevPage::Kmod(name) => match kmods.iter().find(|kmod| &kmod.name == name) {
-                Some(kmod) => kmod_view(kmod, focus, app.cols(), &theme, mode),
+                Some(kmod) => {
+                    let view = kmod_view(kmod, app.cols(), &theme, mode);
+                    let offset = view.offset;
+                    (view.screen, Vec::new(), Some((view.fields, offset)))
+                }
                 None => {
                     page = DevPage::Kmods;
                     continue;
                 }
             },
-            DevPage::Help => {
-                page = DevPage::Devices;
-                continue;
-            }
         };
+        let mut screen = screen;
         if !filter.is_empty() && matches!(page, DevPage::Devices | DevPage::Kmods) {
-            view.screen.status = format!("{}: {filter}", t("查找"));
+            screen.subtitle = Some(format!("{}: {filter}", t("过滤")));
         }
-        app.draw(&view.screen, &mut nav);
-        match app.event(&view.screen, &mut nav) {
+        if tabs_focus
+            && matches!(
+                page,
+                DevPage::Devices | DevPage::Kmods | DevPage::Namespace
+            )
+        {
+            screen.subtitle = Some(t("分组栏：←/→ 切换，↓ 返回列表"));
+        }
+        app.draw(&screen, &mut nav);
+
+        let is_list = matches!(
+            page,
+            DevPage::Devices | DevPage::Kmods | DevPage::Namespace
+        );
+        match app.event(&screen, &mut nav) {
             UiEvent::Key(Key::CtrlC) => break,
             UiEvent::Key(Key::Esc) => {
-                if focus && matches!(page, DevPage::Device(_) | DevPage::Kmod(_)) {
-                    focus = false;
-                } else if !matches!(page, DevPage::Devices) {
+                if tabs_focus {
+                    tabs_focus = false;
+                } else if !is_list {
                     page = DevPage::Devices;
                     nav.selected = 0;
                     nav.offset = 0;
-                    focus = false;
+                } else if !filter.is_empty() {
                     filter.clear();
+                    nav.selected = 0;
+                    nav.offset = 0;
                 }
             }
             UiEvent::Key(Key::Left) => {
-                if focus {
-                    if matches!(page, DevPage::Device(_) | DevPage::Kmod(_)) {
-                        focus = false;
-                    }
-                } else if !matches!(page, DevPage::Devices) {
+                if !is_list {
                     page = DevPage::Devices;
                     nav.selected = 0;
                     nav.offset = 0;
-                    filter.clear();
                 }
             }
             UiEvent::Key(Key::Up) | UiEvent::Key(Key::Char('k')) => {
+                if tabs_focus {
+                    continue;
+                }
                 if matches!(page, DevPage::Namespace) {
                     nav.offset = nav.offset.saturating_sub(1);
+                } else if is_list && nav.selected == 0 {
+                    tabs_focus = true;
                 } else {
                     nav.selected = nav.selected.saturating_sub(1);
-                    focus = false;
                 }
             }
             UiEvent::Key(Key::Down) | UiEvent::Key(Key::Char('j')) => {
+                if tabs_focus {
+                    tabs_focus = false;
+                    continue;
+                }
                 if matches!(page, DevPage::Namespace) {
                     nav.offset = (nav.offset + 1)
-                        .min(view.screen.body.len().saturating_sub(app.view_height()));
+                        .min(screen.body.len().saturating_sub(app.view_height()));
                 } else {
                     nav.selected =
-                        (nav.selected + 1).min(view.screen.selectable.len().saturating_sub(1));
-                    focus = false;
+                        (nav.selected + 1).min(screen.selectable.len().saturating_sub(1));
                 }
             }
             UiEvent::Key(Key::Home) => {
@@ -516,187 +569,270 @@ pub fn run() -> Option<i32> {
             }
             UiEvent::Key(Key::End) => {
                 if matches!(page, DevPage::Namespace) {
-                    nav.offset = view.screen.body.len().saturating_sub(app.view_height());
+                    nav.offset = screen.body.len().saturating_sub(app.view_height());
                 } else {
-                    nav.selected = view.screen.selectable.len().saturating_sub(1);
+                    nav.selected = screen.selectable.len().saturating_sub(1);
                 }
             }
             UiEvent::Key(Key::PageUp) => {
-                nav.selected = nav.selected.saturating_sub(app.view_height().max(3));
-                nav.offset = nav.offset.saturating_sub(app.view_height().max(3));
+                if matches!(page, DevPage::Namespace) {
+                    nav.offset = nav.offset.saturating_sub(app.view_height().max(3));
+                } else {
+                    nav.selected = nav.selected.saturating_sub(app.view_height().max(3));
+                }
             }
             UiEvent::Key(Key::PageDown) => {
-                nav.selected = (nav.selected + app.view_height().max(3))
-                    .min(view.screen.selectable.len().saturating_sub(1));
-                nav.offset = (nav.offset + app.view_height().max(3))
-                    .min(view.screen.body.len().saturating_sub(app.view_height()));
+                if matches!(page, DevPage::Namespace) {
+                    nav.offset = (nav.offset + app.view_height().max(3))
+                        .min(screen.body.len().saturating_sub(app.view_height()));
+                } else {
+                    nav.selected = (nav.selected + app.view_height().max(3))
+                        .min(screen.selectable.len().saturating_sub(1));
+                }
             }
-            UiEvent::Key(Key::Tab) | UiEvent::Key(Key::Ctrl(b'i')) => {
-                page = match page {
-                    DevPage::Devices => DevPage::Kmods,
-                    DevPage::Kmods => DevPage::Namespace,
-                    DevPage::Namespace => DevPage::Devices,
-                    DevPage::Device(_) | DevPage::Kmod(_) | DevPage::Help => DevPage::Devices,
+            UiEvent::Key(key @ (Key::Tab | Key::BackTab)) => {
+                page = match (&page, key) {
+                    (DevPage::Devices, Key::BackTab) => DevPage::Namespace,
+                    (DevPage::Kmods, Key::BackTab) => DevPage::Devices,
+                    (DevPage::Namespace, Key::BackTab) => DevPage::Kmods,
+                    (DevPage::Devices, _) => DevPage::Kmods,
+                    (DevPage::Kmods, _) => DevPage::Namespace,
+                    (DevPage::Namespace, _) => DevPage::Devices,
+                    _ => DevPage::Devices,
                 };
                 nav.selected = 0;
                 nav.offset = 0;
-                focus = false;
-                filter.clear();
-            }
-            UiEvent::Key(Key::BackTab) => {
-                page = match page {
-                    DevPage::Devices => DevPage::Namespace,
-                    DevPage::Kmods => DevPage::Devices,
-                    DevPage::Namespace => DevPage::Kmods,
-                    DevPage::Device(_) | DevPage::Kmod(_) | DevPage::Help => DevPage::Devices,
-                };
-                nav.selected = 0;
-                nav.offset = 0;
-                focus = false;
-                filter.clear();
             }
             UiEvent::Key(Key::F(5)) => app.notify(t("已刷新"), Tone::Ok),
-            UiEvent::Key(Key::Char('1')) => {
-                page = DevPage::Devices;
-                nav.selected = 0;
-                nav.offset = 0;
-                focus = false;
-                filter.clear();
-            }
-            UiEvent::Key(Key::Char('2')) => {
-                page = DevPage::Kmods;
-                nav.selected = 0;
-                nav.offset = 0;
-                focus = false;
-                filter.clear();
-            }
-            UiEvent::Key(Key::Char('3')) => {
-                page = DevPage::Namespace;
-                nav.selected = 0;
-                nav.offset = 0;
-                focus = false;
-                filter.clear();
-            }
             UiEvent::Key(Key::Char('/')) => {
-                if let Some(text) = app.prompt(&t("查找"), &t("过滤"), &filter) {
-                    filter = text;
-                    nav.selected = 0;
-                    nav.offset = 0;
-                    focus = false;
+                if matches!(page, DevPage::Devices | DevPage::Kmods) {
+                    if let Some(text) = app.prompt(&t("过滤"), &t("过滤"), &filter) {
+                        filter = text;
+                        nav.selected = 0;
+                        nav.offset = 0;
+                    }
+                } else {
+                    app.notify(t("此页不支持过滤"), Tone::Muted);
                 }
             }
             UiEvent::Key(Key::Char('?')) => help(&mut app),
-            UiEvent::Key(Key::Enter) | UiEvent::Key(Key::Char(' ')) | UiEvent::Key(Key::Right) => {
-                match &page {
-                    DevPage::Devices => {
-                        let needle = filter.to_lowercase();
-                        let visible: Vec<&DevView> = devices
-                            .iter()
-                            .filter(|dev| {
-                                needle.is_empty()
-                                    || dev.name.to_lowercase().contains(&needle)
-                                    || dev_class_name(dev.class).contains(&needle)
-                            })
-                            .collect();
-                        if let Some(dev) = visible.get(nav.selected) {
-                            page = DevPage::Device(dev.name.clone());
-                            nav.selected = 0;
-                            focus = false;
-                        }
-                    }
-                    DevPage::Kmods => {
-                        let needle = filter.to_lowercase();
-                        let visible: Vec<&KmodView> = kmods
-                            .iter()
-                            .filter(|kmod| {
-                                needle.is_empty() || kmod.name.to_lowercase().contains(&needle)
-                            })
-                            .collect();
-                        if let Some(kmod) = visible.get(nav.selected) {
-                            page = DevPage::Kmod(kmod.name.clone());
-                            nav.selected = 0;
-                            focus = false;
-                        }
-                    }
-                    DevPage::Device(name) => {
-                        let Some(dev) = devices.iter().find(|dev| &dev.name == name) else {
-                            page = DevPage::Devices;
-                            continue;
-                        };
-                        if !focus {
-                            focus = true;
-                        } else {
-                            apply_op(&mut app, Some(dev), nav.selected.min(2), None);
-                        }
-                    }
-                    DevPage::Kmod(name) => {
-                        let Some(kmod) = kmods.iter().find(|kmod| &kmod.name == name) else {
-                            page = DevPage::Kmods;
-                            continue;
-                        };
-                        if !focus {
-                            focus = true;
-                        } else {
-                            apply_op(&mut app, None, nav.selected.min(1), Some(kmod));
-                        }
-                    }
-                    DevPage::Namespace | DevPage::Help => {}
+            UiEvent::Key(Key::Char(ch)) => {
+                if let Some(digit) = ch.to_digit(10) {
+                    page = match digit {
+                        1 => DevPage::Devices,
+                        2 => DevPage::Kmods,
+                        3 => DevPage::Namespace,
+                        _ => page.clone(),
+                    };
+                    nav.selected = 0;
+                    nav.offset = 0;
                 }
             }
+            UiEvent::Key(key @ (Key::Left | Key::Right)) if tabs_focus => {
+                page = match (&page, key) {
+                    (DevPage::Devices, Key::Left) => DevPage::Namespace,
+                    (DevPage::Kmods, Key::Left) => DevPage::Devices,
+                    (DevPage::Namespace, Key::Left) => DevPage::Kmods,
+                    (DevPage::Devices, _) => DevPage::Kmods,
+                    (DevPage::Kmods, _) => DevPage::Namespace,
+                    (DevPage::Namespace, _) => DevPage::Devices,
+                    _ => DevPage::Devices,
+                };
+                nav.selected = 0;
+                nav.offset = 0;
+            }
+            UiEvent::Key(Key::Enter) | UiEvent::Key(Key::Right) => match &page {
+                DevPage::Devices | DevPage::Kmods => {
+                    if let Some(name) = names.get(nav.selected) {
+                        page = if matches!(page, DevPage::Devices) {
+                            DevPage::Device(name.clone())
+                        } else {
+                            DevPage::Kmod(name.clone())
+                        };
+                        nav.selected = 0;
+                        nav.offset = 0;
+                    }
+                }
+                DevPage::Namespace => {}
+                DevPage::Device(name) => {
+                    let Some(dev) = devices.iter().find(|dev| &dev.name == name) else {
+                        page = DevPage::Devices;
+                        continue;
+                    };
+                    let Some((fields, offset)) = &fields else { continue };
+                    let field = screen
+                        .selectable
+                        .get(nav.selected)
+                        .copied()
+                        .map(|line| line.saturating_sub(*offset))
+                        .unwrap_or(0);
+                    let activate = fields.activate(field, &mut app, |_| PromptCheck::Ok);
+                    apply_field(&mut app, Some(dev), None, activate, field);
+                    if !matches!(page, DevPage::Device(_)) {
+                        nav.selected = 0;
+                    }
+                }
+                DevPage::Kmod(name) => {
+                    let Some(kmod) = kmods.iter().find(|kmod| &kmod.name == name) else {
+                        page = DevPage::Kmods;
+                        continue;
+                    };
+                    let Some((fields, offset)) = &fields else { continue };
+                    let field = screen
+                        .selectable
+                        .get(nav.selected)
+                        .copied()
+                        .map(|line| line.saturating_sub(*offset))
+                        .unwrap_or(0);
+                    let activate = fields.activate(field, &mut app, |_| PromptCheck::Ok);
+                    apply_field(&mut app, None, Some(kmod), activate, field);
+                }
+            },
             UiEvent::Row(index) => {
                 nav.selected = index;
-                if matches!(page, DevPage::Device(_) | DevPage::Kmod(_)) {
-                    focus = true;
-                }
             }
             UiEvent::Open(index) => {
                 nav.selected = index;
                 match &page {
                     DevPage::Devices => {
-                        let needle = filter.to_lowercase();
-                        let visible: Vec<&DevView> = devices
-                            .iter()
-                            .filter(|dev| {
-                                needle.is_empty()
-                                    || dev.name.to_lowercase().contains(&needle)
-                                    || dev_class_name(dev.class).contains(&needle)
-                            })
-                            .collect();
-                        if let Some(dev) = visible.get(index) {
-                            page = DevPage::Device(dev.name.clone());
+                        if let Some(name) = names.get(index) {
+                            page = DevPage::Device(name.clone());
                             nav.selected = 0;
-                            focus = false;
+                            nav.offset = 0;
                         }
                     }
                     DevPage::Kmods => {
-                        let needle = filter.to_lowercase();
-                        let visible: Vec<&KmodView> = kmods
-                            .iter()
-                            .filter(|kmod| {
-                                needle.is_empty() || kmod.name.to_lowercase().contains(&needle)
-                            })
-                            .collect();
-                        if let Some(kmod) = visible.get(index) {
-                            page = DevPage::Kmod(kmod.name.clone());
+                        if let Some(name) = names.get(index) {
+                            page = DevPage::Kmod(name.clone());
                             nav.selected = 0;
-                            focus = false;
+                            nav.offset = 0;
                         }
                     }
                     DevPage::Device(name) => {
                         if let Some(dev) = devices.iter().find(|dev| &dev.name == name) {
-                            apply_op(&mut app, Some(dev), index.min(2), None);
+                            if let Some((fields, offset)) = &fields {
+                                let field = screen
+                                    .selectable
+                                    .get(index)
+                                    .copied()
+                                    .map(|line| line.saturating_sub(*offset))
+                                    .unwrap_or(0);
+                                let activate =
+                                    fields.activate(field, &mut app, |_| PromptCheck::Ok);
+                                apply_field(&mut app, Some(dev), None, activate, field);
+                            }
                         }
                     }
                     DevPage::Kmod(name) => {
                         if let Some(kmod) = kmods.iter().find(|kmod| &kmod.name == name) {
-                            apply_op(&mut app, None, index.min(1), Some(kmod));
+                            if let Some((fields, offset)) = &fields {
+                                let field = screen
+                                    .selectable
+                                    .get(index)
+                                    .copied()
+                                    .map(|line| line.saturating_sub(*offset))
+                                    .unwrap_or(0);
+                                let activate =
+                                    fields.activate(field, &mut app, |_| PromptCheck::Ok);
+                                apply_field(&mut app, None, Some(kmod), activate, field);
+                            }
                         }
                     }
-                    DevPage::Namespace | DevPage::Help => {}
+                    DevPage::Namespace => {}
                 }
             }
-            UiEvent::Key(_) | UiEvent::Scroll(_) | UiEvent::Resize | UiEvent::Tick | UiEvent::Ignored => {}
+            UiEvent::Tab(index) => {
+                if is_list {
+                    page = match index {
+                        0 => DevPage::Devices,
+                        1 => DevPage::Kmods,
+                        2 => DevPage::Namespace,
+                        _ => page.clone(),
+                    };
+                    nav.selected = 0;
+                    nav.offset = 0;
+                    tabs_focus = false;
+                }
+            }
+            UiEvent::Key(_)
+            | UiEvent::Scroll(_)
+            | UiEvent::Click(_, _)
+            | UiEvent::Resize
+            | UiEvent::Tick
+            | UiEvent::Ignored => {
+            }
         }
     }
     Some(0)
+}
+
+/// 字段结果 → 业务动作。设备详情字段顺序：绑定到 / 解绑 / 重置；
+/// kmod 详情：装载 / 卸载。
+fn apply_field(
+    app: &mut App,
+    dev: Option<&DevView>,
+    kmod: Option<&KmodView>,
+    action: FieldAction,
+    index: usize,
+) {
+    match action {
+        FieldAction::Blocked(reason) => app.notify(reason, Tone::Warn),
+        FieldAction::SetChoice(choice, _) => {
+            let Some(dev) = dev else { return };
+            let op = if choice == 0 { 1 } else { 0 };
+            if op == 1
+                && !app.confirm_buttons(
+                    &t("解绑设备"),
+                    &t(&format!("确定解绑 {}？", dev.name)),
+                    true,
+                    &t("解绑"),
+                    &t("取消"),
+                    ConfirmDefault::Cancel,
+                )
+            {
+                return;
+            }
+            let result = apply_device_op(dev, op);
+            let tone = tone_for(&result);
+            app.notify(result.unwrap_or_else(|error| error), tone);
+        }
+        FieldAction::Run => {
+            if let Some(dev) = dev {
+                let op = if index == 2 { 2 } else { 1 };
+                let title = if op == 2 { t("重置设备") } else { t("解绑设备") };
+                let verb = if op == 2 { t("重置") } else { t("解绑") };
+                if !app.confirm_buttons(
+                    &title,
+                    &t(&format!("确定{} {}？", verb, dev.name)),
+                    true,
+                    &verb,
+                    &t("取消"),
+                    ConfirmDefault::Cancel,
+                ) {
+                    return;
+                }
+                let result = apply_device_op(dev, op);
+                let tone = tone_for(&result);
+                app.notify(result.unwrap_or_else(|error| error), tone);
+            } else if let Some(kmod) = kmod {
+                let op = if index == 0 { 0 } else { 1 };
+                if op == 1
+                    && !app.confirm_buttons(
+                        &t("卸载驱动"),
+                        &t(&format!("确定卸载 {}？", kmod.name)),
+                        true,
+                        &t("卸载"),
+                        &t("取消"),
+                        ConfirmDefault::Cancel,
+                    )
+                {
+                    return;
+                }
+                let result = apply_kmod_op(&kmod.name, op);
+                let tone = tone_for(&result);
+                app.notify(result.unwrap_or_else(|error| error), tone);
+            }
+        }
+        _ => {}
+    }
 }

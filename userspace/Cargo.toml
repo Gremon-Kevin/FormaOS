@@ -5,14 +5,30 @@ members = [
     "services/sysmgr",
     "services/devmgr",
     "services/fpmd",
+    "services/compd",
+    "services/greetd",
+    "services/dockd",
+    "services/sessiond",
     "services/tty",
     "services/console",
     "services/login",
+
+    # ---- apps/:GUI 应用程序（与 services 同级，都常驻，但它们是"应用"不是"服务"）----
+    # 判断标准：是否对外提供 svc:* 服务。compd 提供 svc:comp/svc:ui，dockd/sessiond
+    # 各管一摊；而下面四个只是用 `objectui-forma` 的 FormaPlatform 连 svc:ui
+    # 发布自己的窗口对象（客户端角色）。
+    "apps/workbench",   # 桌面外壳：dock + 应用启动
+    "apps/terminal",    # 终端（pty + VT 解析 + ObjectUI 外壳）
+    "apps/gallery",     # ObjectUI 控件画廊：整库在真实 compd 合成下跑起来
+    "apps/files",       # 文件管理器：浏览 / 打开 / 复制剪切粘贴
+
+    # ---- tools/:随镜像安装的 CLI 工具 ----
     "tools/sh",
     "tools/ps",
-    "tools/edit",
+    "tools/editor",
     "tools/config",
     "tools/sleep",
+    "tools/forma-target",
     "tools/diskutils",
     "tools/redoxfs-resize",
 
@@ -22,6 +38,10 @@ members = [
     "libs/libconfig",
     "libs/textkit",
     "libs/libservice",
+    "libs/libwire",
+    "libs/libvk",
+    "libs/scene",
+    "libs/font8x16",
     "libs/libconsole",
     "libs/dynlinker",
     "libs/dynlib",
@@ -32,10 +52,33 @@ members = [
     "tests/devfstest",
     "tests/ptystress",
     "tests/ptytest",
+    "tests/greetprobe",
     "tests/hello",
+    "tests/cstrtest",
+    "tests/cstdiotest",
+    "tests/localetest",
+    "tests/globtest",
+    "tests/regextest",
+    "tests/mathtest",
     "tests/forktest",
     "tests/sigtest",
     "tests/ipctest",
+    "tests/wiretest",
+    "tests/formainfo",
+"tests/svcrestart",
+    "tests/wirepaint",
+    "tests/vktri",
+    "tests/vkwindow",
+    "tests/vktri3d",
+    "tests/shaderprobe",
+"tests/wineshape",
+"tests/winroles",
+"tests/winhold",
+    "tests/wirepair",
+    "tests/wirezorder",
+    "tests/wiredamage",
+    "tests/wiremove",
+    "tests/wireinput",
     "tests/isotest",
     "tests/stdtest",
     "tests/stdhello",
@@ -115,7 +158,5 @@ opt-level = 3
 [profile.release.package.dynlinker]
 opt-level = 3
 
-[patch.crates-io]
-libc = { path = "libs/libc" }
-nix = { path = "../third_party/nix" }
-rustix = { path = "../third_party/rustix" }
+# fork 依赖的 patch 统一在仓库根 .cargo/config.toml（相对路径），
+# 这里不再写 [patch]，避免同一 path 包被记成两个源。

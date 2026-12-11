@@ -48,7 +48,7 @@
 // ---------------------------------------------------------------------------
 
 /// ABI 版本；内核与 kmod 双侧编译时断言一致。
-pub const KMOD_ABI_VERSION: u32 = 4;
+pub const KMOD_ABI_VERSION: u32 = 5;
 
 /// kmod 槽位 VA 基址（PML4[300]）。装载器用它 + slot 序号算链接基址。
 pub const KMOD_AREA_BASE: u64 = 0xFFFF_9600_0000_0000;
@@ -157,8 +157,42 @@ pub type Kfn_store_detach = unsafe extern "sysv64" fn(store: i32);
 pub type Kfn_vol_pending = unsafe extern "sysv64" fn(disk: usize);
 pub type Kfn_vol_detach = unsafe extern "sysv64" fn(disk: usize);
 pub type Kfn_gpu_cb_flush = unsafe extern "sysv64" fn();
-pub type Kfn_gpu_cb_flush_rect = unsafe extern "sysv64" fn(x: u32, y: u32, w: u32, h: u32);
+/// Present a rectangle. Returns 1 when the backend flipped its front/back
+/// buffers (the console must swap `pixels`/`pixels2` to keep drawing into the
+/// new back buffer), 0 for a single-buffer present.
+pub type Kfn_gpu_cb_flush_rect = unsafe extern "sysv64" fn(x: u32, y: u32, w: u32, h: u32) -> u8;
 pub type Kfn_gpu_cb_cursor = unsafe extern "sysv64" fn(x: u32, y: u32, visible: u8);
+/// 换指针位图（硬件光标平面）。`ptr` 是**内核**可读的 64×64、`0xAARRGGBB`
+/// （B8G8R8A8_UNORM）位图，`len` 必须正好是 64×64×4；`hot_x/hot_y` 是热点在
+/// 位图里的坐标（箭头 (0,0)、I 形 (13,13)）。返回 1 = 已换到平面，
+/// 0 = 没有硬件光标平面（调用方应退回软件 sprite）。
+pub type Kfn_gpu_cb_cursor_img =
+    unsafe extern "sysv64" fn(ptr: *const u8, len: usize, hot_x: u32, hot_y: u32) -> u8;
+/// 客机要**写** framebuffer 之前调一次（`fb_blit` 入口）。驱动用它确认
+/// 没有还在飞的 `TRANSFER_TO_HOST_2D` 正在读这块矩形——异步 TRANSFER 后
+/// "提交"与"等待"分开，等待点从 present 挪到这里。
+pub type Kfn_gpu_cb_prewrite = unsafe extern "sysv64" fn(x: u32, y: u32, w: u32, h: u32);
+/// §6.23 外部扫描源：把一块**连续物理内存**（客户端 shm）attach 成 scanout 0
+/// 的资源。`phys` 是客机物理基址、`bytes` 是区域字节数、`stride` 是行像素数
+/// （= 资源宽）。返回 0 成功；负 = 失败（调用方退回"memcpy 进 fb"的老路径）。
+pub type Kfn_gpu_cb_scanout_bind =
+    unsafe extern "sysv64" fn(phys: u64, bytes: usize, stride: u32) -> i32;
+/// 把一块矩形从绑定的外部缓冲推到宿主纹理（TRANSFER + FLUSH）。返回 0/-errno。
+pub type Kfn_gpu_cb_scanout_flush = unsafe extern "sysv64" fn(x: u32, y: u32, w: u32, h: u32) -> i32;
+/// 解绑：scanout 0 还给 framebuffer 资源，销毁临时资源。返回 0/-errno。
+pub type Kfn_gpu_cb_scanout_unbind = unsafe extern "sysv64" fn() -> i32;
+/// §6.28 GPU 可见缓冲（gbuf）三合一入口，`op` 选择子操作：
+///
+/// - `op=0 ATTACH`：`a` = 客机物理基址、`b` = 区域字节数、`c` = `w | h<<32`、
+///   `d` = `stride | format<<32`。把这段连续物理内存挂成一张**独立**纹理资源
+///   （优先 `RESOURCE_CREATE_BLOB(HOST3D_GUEST)`，宿主不支持时退回 2D +
+///   ATTACH_BACKING）。返回 `>0` = 资源 id，`<0` = errno。
+///   与 `scanout_bind` 的区别：这里**不影响 scanout**，也不与其它 gbuf 互斥，
+///   一块缓冲对应一个资源，可以同时存在多个。
+/// - `op=1 FLUSH`：`a` = 资源 id、`b` = `x | y<<32`、`c` = `w | h<<32`。
+///   只把这块矩形 `TRANSFER_TO_HOST_{2,3}D` + `RESOURCE_FLUSH`。返回 0/-errno。
+/// - `op=2 DETACH`：`a` = 资源 id。解 backing 并 `RESOURCE_UNREF`。返回 0/-errno。
+pub type Kfn_gpu_cb_gbuf = unsafe extern "sysv64" fn(op: u32, a: u64, b: u64, c: u64, d: u64) -> i32;
 pub type Kfn_fb_enable = unsafe extern "sysv64" fn(
     pixels: usize,
     pixels2: usize,
@@ -169,6 +203,12 @@ pub type Kfn_fb_enable = unsafe extern "sysv64" fn(
     flush: Kfn_gpu_cb_flush,
     flush_rect: Kfn_gpu_cb_flush_rect,
     cursor_move: Kfn_gpu_cb_cursor,
+    prewrite: Kfn_gpu_cb_prewrite,
+    cursor_img: Kfn_gpu_cb_cursor_img,
+    scanout_bind: Kfn_gpu_cb_scanout_bind,
+    scanout_flush: Kfn_gpu_cb_scanout_flush,
+    scanout_unbind: Kfn_gpu_cb_scanout_unbind,
+    gbuf: Kfn_gpu_cb_gbuf,
 ) -> u8;
 /// (vector, handler) -> 1=注册成功。中断到达时关中断上下文直调 handler。
 pub type Kfn_register_irq =

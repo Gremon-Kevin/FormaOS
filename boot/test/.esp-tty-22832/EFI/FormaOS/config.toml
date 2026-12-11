@@ -1,0 +1,12 @@
+[display]
+resolution = "1920x1080"
+
+[lang]
+code = "zh"
+
+[boot]
+default = "tty"
+menu_timeout_ms = 0
+
+[input]
+mouse_divisor = 4

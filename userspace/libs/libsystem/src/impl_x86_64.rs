@@ -33,61 +33,12 @@ unsafe extern "C" {
 // The Unix std PAL expects these process-wide C symbols. Forma keeps the
 // environment in the kernel; this exported pointer is the ABI placeholder
 // until a caller needs a directly mutable environ vector.
+// exp/log/log2/log10/exp2/pow 已由 C 运行时（FreeBSD msun，P4）提供，
+// 见 userspace/libs/libsystem/c/exports.txt。这里原先的几项泰勒展开只是
+// 给 uutils 的临时占位（log10 误差达 1e-6），P4 起不再保留第二份实现。
+
 #[unsafe(no_mangle)]
 pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
-
-// uutils pulls these C math entry points through num-bigint/bigdecimal. Keep
-// the small target-side implementation self-contained instead of linking a
-// host math library.
-fn log2_impl(x: f64) -> f64 {
-    if x <= 0.0 { return f64::NAN; }
-    let bits = x.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
-    let mantissa = f64::from_bits((bits & ((1u64 << 52) - 1)) | (1023u64 << 52));
-    let z = (mantissa - 1.0) / (mantissa + 1.0);
-    let z2 = z * z;
-    let ln_m = 2.0 * z * (1.0 + z2 / 3.0 + z2 * z2 / 5.0 + z2 * z2 * z2 / 7.0);
-    exponent as f64 + ln_m / core::f64::consts::LN_2
-}
-
-fn exp2_impl(x: f64) -> f64 {
-    if x.is_nan() { return x; }
-    let n = x as i32;
-    let frac = x - n as f64;
-    let mut term = 1.0;
-    let mut sum = 1.0;
-    let ln2 = core::f64::consts::LN_2 * frac;
-    for i in 1..12 { term *= ln2 / i as f64; sum += term; }
-    sum * f64::from_bits(((n + 1023) as u64) << 52)
-}
-
-fn exp_impl(x: f64) -> f64 {
-    // exp(x) = 2^(x / ln(2)); keep the implementation self-contained so
-    // Forma binaries do not acquire a host libm dependency.
-    exp2_impl(x / core::f64::consts::LN_2)
-}
-
-fn log_impl(x: f64) -> f64 {
-    log2_impl(x) * core::f64::consts::LN_2
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn exp(x: c_double) -> c_double { exp_impl(x) }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn log(x: c_double) -> c_double { log_impl(x) }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn log2(x: c_double) -> c_double { log2_impl(x) }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn log10(x: c_double) -> c_double { log2_impl(x) * core::f64::consts::LOG10_2 }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn exp2(x: c_double) -> c_double { exp2_impl(x) }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn pow(x: c_double, y: c_double) -> c_double { exp2_impl(y * log2_impl(x)) }
 
 // ---------------------------------------------------------------------------
 // Raw syscall wrappers
@@ -383,6 +334,28 @@ pub extern "C" fn vfork() -> pid_t {
     fork()
 }
 
+/// 在新地址空间直接 spawn（内核原语；不克隆调用者页表）。
+/// 语义同 fork+execve：成功返回子 pid，失败返回 -1 并置 errno。
+#[no_mangle]
+pub extern "C" fn spawn(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    uid: uid_t,
+    gid: gid_t,
+) -> pid_t {
+    errno_wrap(unsafe {
+        syscall5(
+            SYS_spawn,
+            path as u64,
+            argv as u64,
+            envp as u64,
+            uid as u64,
+            gid as u64,
+        )
+    }) as pid_t
+}
+
 #[no_mangle]
 pub extern "C" fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int {
     errno_wrap(unsafe { syscall3(SYS_execve, path as u64, argv as u64, envp as u64) }) as c_int
@@ -393,8 +366,16 @@ pub extern "C" fn wait4(pid: pid_t, status: *mut c_int, options: c_int, rusage: 
     errno_wrap(unsafe { syscall3(SYS_wait4, pid as u64, status as u64, options as u64) }) as pid_t
 }
 
+// stdio 退出刷新：C 层的 __forma_stdio_exit 会 fflush(NULL)。exit 是唯一
+// 退出入口（C 标准要求退出前刷新所有流），所以钩子挂在这里，而不是另起
+// 一个 atexit 机制。
+extern "C" {
+    fn __forma_stdio_exit();
+}
+
 #[no_mangle]
 pub extern "C" fn exit(status: c_int) -> ! {
+    unsafe { __forma_stdio_exit() };
     unsafe { syscall1(SYS_exit, status as u64) };
     loop { unsafe { core::hint::unreachable_unchecked() } }
 }
@@ -1501,6 +1482,14 @@ pub extern "C" fn mprotect(addr: *mut c_void, length: size_t, prot: c_int) -> c_
     errno_wrap(unsafe { syscall3(SYS_mprotect, addr as u64, length as u64, prot as u64) }) as c_int
 }
 
+/// madvise 是**提示性**接口：Forma 没有按页换出/回收，映射页始终驻留，
+/// 因此任何 advice 都等价于已完成，返回 0。不能返回 ENOSYS——memmap2 等
+/// crate 在 DONTNEED 失败后会退化成按页零填，反而制造额外系统调用。
+#[no_mangle]
+pub extern "C" fn madvise(_addr: *mut c_void, _length: size_t, _advice: c_int) -> c_int {
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn msync(addr: *mut c_void, length: size_t, flags: c_int) -> c_int {
     errno_wrap(unsafe { syscall3(SYS_msync, addr as u64, length as u64, flags as u64) }) as c_int
@@ -1522,10 +1511,16 @@ pub extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -> c_int
     ret as c_int
 }
 
+/// 会话锁（763）：op 0 = 查询（0/1），1 = 锁定，2 = 解锁（root）。
+/// 返回 0/1 或负 errno。`role=lock` 的权限判据就是这里的锁位。
+#[no_mangle]
+pub extern "C" fn session_lock(op: u32) -> c_int {
+    unsafe { syscall1(crate::abi::SYS_SESSION_LOCK as c_ulong, op as u64) as c_int }
+}
+
 #[no_mangle]
 pub extern "C" fn clock_getres(clock_id: clockid_t, res: *mut timespec) -> c_int {
-    unsafe {
-        if !res.is_null() {
+    unsafe {        if !res.is_null() {
             (*res).tv_sec = 0;
             (*res).tv_nsec = 1;
         }
@@ -4878,11 +4873,8 @@ pub extern "C" fn socketpair(domain: c_int, type_: c_int, protocol: c_int, sv: *
 // String utilities
 // ---------------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C" fn strlen(s: *const c_char) -> size_t {
-    strnlen(s, size_t::MAX)
-}
-
+// strlen 由 C 运行时层（third_party/freebsd/libc/string/strlen.c）提供：
+// rustc 把 strlen 当运行时符号，Rust 侧定义既无法导出，也会和 C 定义冲突。
 #[no_mangle]
 pub extern "C" fn strnlen(s: *const c_char, maxlen: size_t) -> size_t {
     let mut len: size_t = 0;
@@ -4990,10 +4982,38 @@ pub extern "C" fn console_write_kernel(buf: *const u8, len: usize) -> isize {
     unsafe { syscall2(SYS_console_write, buf as u64, len as u64) as isize }
 }
 
+/// 输入面:input_byte_pop — 弹出内核已解码的一个键盘字节（与 tty 同一份
+/// 解码结果），队列空返回 -EAGAIN。GUI 会话用，避免用户态二次解码。
+#[no_mangle]
+pub extern "C" fn input_byte_pop() -> c_int {
+    unsafe { syscall0(SYS_input_byte_pop) as c_int }
+}
+
 /// FormaOS 显示服务:fb_info — 48B 显示几何报告(布局见 abi 注释)。
 #[no_mangle]
 pub extern "C" fn fb_info(out: *mut u8, len: usize) -> c_int {
     unsafe { syscall2(SYS_fb_info, out as u64, len as u64) as c_int }
+}
+
+/// FormaOS 显示服务:fb_vblank — 合成器的显示时钟(24B: seq/period/next_ns)。
+#[no_mangle]
+pub extern "C" fn fb_vblank(out: *mut u8, len: usize, period_ns: u64) -> c_int {
+    unsafe { syscall3(SYS_fb_vblank, out as u64, len as u64, period_ns) as c_int }
+}
+
+/// FormaOS 显示服务:fb_cursor_img — 换硬件光标位图(64×64 0xAARRGGBB)。
+/// 返回 0 = 已换到平面;-1 = 没有硬件光标平面(退回软件 sprite)。
+#[no_mangle]
+pub extern "C" fn fb_cursor_img(buf: *const u8, len: usize, hot_x: u32, hot_y: u32) -> c_int {
+    let packed = (hot_x as u64) | ((hot_y as u64) << 32);
+    unsafe { syscall3(SYS_fb_cursor, buf as u64, len as u64, packed) as c_int }
+}
+
+/// FormaOS 显示服务:fb_cursor_move — 只搬硬件光标位置(不碰 scanout)。
+#[no_mangle]
+pub extern "C" fn fb_cursor_move(x: u32, y: u32, visible: u32) -> c_int {
+    let packed_xy = (x as u64) | ((y as u64) << 32);
+    unsafe { syscall2(SYS_fb_cursor_move, packed_xy, visible as u64) as c_int }
 }
 
 /// FormaOS 显示服务:fb_blit — 把用户态合成好的 u32 像素块写入
@@ -5013,6 +5033,14 @@ pub extern "C" fn fb_takeover() -> c_int {
     unsafe { syscall1(SYS_fb_takeover, 0) as c_int }
 }
 
+/// FormaOS 显示服务:fb_takeover_ex — `force != 0` 允许抢占现存属主。
+/// 会话合成器(compd)用:文本渲染器(tty/fbconsole)懒接管后会一直占着
+/// 显示,不抢占就只能等它退出。被抢占方的 fb_blit 之后返回 -16。
+#[no_mangle]
+pub extern "C" fn fb_takeover_ex(force: c_int) -> c_int {
+    unsafe { syscall1(SYS_fb_takeover, force as u64) as c_int }
+}
+
 /// FormaOS 显示服务:fb_release — 接管方主动归还显示归属(字体
 /// 加载失败回退内核维护 console 的路径);非属主调用为无害 no-op。
 #[no_mangle]
@@ -5025,6 +5053,53 @@ pub extern "C" fn fb_release() -> c_int {
 #[no_mangle]
 pub extern "C" fn fb_snapshot(out: *mut u8, len: usize) -> c_int {
     unsafe { syscall2(SYS_fb_snapshot, out as u64, len as u64) as c_int }
+}
+
+/// FormaOS 显示服务:fb_map — 把扫描输出的 DMA 后备缓冲映射进本进程。
+/// 只有显示属主(已 `fb_takeover`)能拿到;返回用户 VA,失败 0/负 errno。
+/// 拿到之后合成器直接把像素写进帧缓冲,不再需要 pack 缓冲 + fb_blit 搬运。
+#[no_mangle]
+pub extern "C" fn fb_map() -> usize {
+    let r = unsafe { syscall1(SYS_fb_map, 0) };
+    // syscall 层返回负 errno(补码):按有符号解释,负数一律当失败。
+    if (r as i64) <= 0 { 0 } else { r as usize }
+}
+
+/// FormaOS 显示服务:fb_flush — 像素已经在 framebuffer 里,只把这块推给 GPU。
+#[no_mangle]
+pub extern "C" fn fb_flush(x: u32, y: u32, w: u32, h: u32) -> c_int {
+    let packed_xy = (x as u64) | ((y as u64) << 32);
+    let packed_wh = (w as u64) | ((h as u64) << 32);
+    unsafe { syscall2(SYS_fb_flush, packed_xy, packed_wh) as c_int }
+}
+
+/// §6.23 真零拷贝：把客户端 shm 直接挂成 scanout 源。
+/// `shm_fd` 是 `ipc_shm_create` 返回的 cap，`stride` 是行像素数。
+#[no_mangle]
+pub extern "C" fn scanout_bind(shm_fd: i64, stride: u32) -> c_int {
+    unsafe { syscall2(SYS_scanout_bind, shm_fd as u64, stride as u64) as c_int }
+}
+
+/// 只把这块矩形从绑定的客户端缓冲推到宿主纹理（不读 framebuffer）。
+#[no_mangle]
+pub extern "C" fn scanout_flush(x: u32, y: u32, w: u32, h: u32) -> c_int {
+    let packed_xy = (x as u64) | ((y as u64) << 32);
+    let packed_wh = (w as u64) | ((h as u64) << 32);
+    unsafe { syscall2(SYS_scanout_flush, packed_xy, packed_wh) as c_int }
+}
+
+/// 解绑：scanout 0 还给 framebuffer 资源（调用方随后必须整屏重画）。
+#[no_mangle]
+pub extern "C" fn scanout_unbind() -> c_int {
+    unsafe { syscall0(SYS_scanout_unbind) as c_int }
+}
+
+/// §6.28 gbuf 三合一：`op=0` 把 `shm_fd` 挂成独立纹理（`wh` = `w|h<<32`、
+/// `desc` = `stride|format<<32`），返回 rid（>0）；`op=1` 推矩形；
+/// `op=2` 销毁。返回负数见 `abi::SYS_GBUF`。
+#[no_mangle]
+pub extern "C" fn gbuf(op: u32, a: u64, b: u64, c: u64) -> c_int {
+    unsafe { syscall4(SYS_gbuf, op as u64, a, b, c) as c_int }
 }
 
 /// FormaOS 字体服务:font_warm — 预热 CJK 字体(16MB OTF 读盘+解析,
@@ -5151,7 +5226,7 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
         return posix_error((-ret) as c_int);
     }
 
-    let mut path = [0u8; 256];
+    let mut path = [0u8; 4096];
     let path_name = b"PATH\0";
     let path_len = unsafe { syscall3(SYS_getenv, path_name.as_ptr() as u64, path.as_mut_ptr() as u64, path.len() as u64) };
     if path_len < 0 { return posix_error((-path_len) as c_int); }
@@ -5167,8 +5242,8 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
         // 程序——存量修复:此前 '.' 写在 0 又被 '/' 覆盖)。
         let prefix_len = if dir_len == 0 { 2 } else { dir_len + 1 };
         let total = prefix_len.saturating_add(len);
-        if total + 1 <= 512 {
-            let mut candidate = [0u8; 512];
+        if total + 1 <= 4096 {
+            let mut candidate = [0u8; 4096];
             if dir_len == 0 {
                 candidate[0] = b'.';
             } else {
@@ -5183,7 +5258,7 @@ pub extern "C" fn execvp(file: *const c_char, argv: *const *const c_char) -> c_i
             } else if ret == -(ENOEXEC as i64) {
                 let mut shell_argv = [core::ptr::null::<c_char>(); 64];
                 if argv_len + 2 > shell_argv.len() { return posix_error(E2BIG); }
-                shell_argv[0] = b"/bin/sh\0".as_ptr() as *const c_char;
+                shell_argv[0] = b"/Apps/system/sh/sh\0".as_ptr() as *const c_char;
                 shell_argv[1] = candidate.as_ptr() as *const c_char;
                 for i in 1..argv_len {
                     shell_argv[i + 1] = unsafe { *argv.add(i) };
@@ -5696,6 +5771,13 @@ pub extern "C" fn ioq_submit(ops_ptr: u64, count: u32, cqe_port_fd: u32) -> i64 
 #[no_mangle]
 pub extern "C" fn port_recv(cap: i64, buf: *mut u8, buf_len: usize, caps: *mut u32, caps_len: usize) -> i64 {
     unsafe { syscall5(SYS_port_recv, cap as u64, buf as u64, buf_len as u64, caps as u64, caps_len as u64) }
+}
+
+/// port_peer — 最近一次出队消息的发送者 pid（写 `out`）。共享服务端口
+/// 上按消息区分客户端用:受理完一条消息立刻读回，得到的就是它的发送者。
+#[no_mangle]
+pub extern "C" fn port_peer(cap: i64, out: *mut u32) -> c_int {
+    unsafe { syscall2(SYS_port_peer, cap as u64, out as u64) as c_int }
 }
 
 /// port_tryrecv — 非阻塞接收（无消息返回 -EAGAIN）。

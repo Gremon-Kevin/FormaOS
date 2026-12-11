@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 垂直文本（竖排 I 形，横线在左右）：热点在正中心 (13,13)，相当于把 I 形转 90°。 -->
+  <path d="M4.2 7.6 V18.4 M21.8 7.6 V18.4 M4.6 13 H21.4"
+        fill="none" stroke="#f2f4f8" stroke-width="3.4" stroke-linecap="round"/>
+  <path d="M4.2 7.6 V18.4 M21.8 7.6 V18.4 M4.6 13 H21.4"
+        fill="none" stroke="#0b0d10" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

@@ -61,7 +61,7 @@ fn main() {
 
     // 5. std spawn：真实程序
     println!("5 spawn-true begin");
-    match std::process::Command::new("/System/bin/hello").status() {
+    match std::process::Command::new("/Apps/system/tests/hello").status() {
         Ok(s) => println!("5 spawn-true ok {:?}", s),
         Err(e) => println!("5 spawn-true err: {} kind={:?}", e, e.kind()),
     }

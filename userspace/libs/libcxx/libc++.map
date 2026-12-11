@@ -1,0 +1,13 @@
+/* libc++.so 的导出面：Itanium C++ ABI 与标准库符号。
+ * 其他符号（包括 libc++abi 内部实现）保持 local。
+ * _Unwind_* 由 libsystem.so 提供，本库只引用。
+ */
+{
+  global:
+    _Z*;
+    __cxa_*;
+    __gxx_*;
+    __dynamic_cast;
+  local:
+    *;
+};

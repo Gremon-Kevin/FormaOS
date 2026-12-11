@@ -17,6 +17,14 @@
 **锁放置规则**：动态锁为主（锁是对象字段，随对象建/毁）；静态只允许
 per-CPU 结构（CPU 数固定）与全局热表分片（port/namespace/PMM shard，锁粒度=桶）。
 禁止"一把全局锁盖多个对象"（历史形态，逐 P 阶段拆除）。
+**中断状态不变式**：任何 `cli`+自旋型的取锁/试锁，退出（含**失败**路径）
+时只能**恢复进入时保存的 RFLAGS**，绝不裸 `sti`。裸 `sti` 会把中断状态
+从"IRQ 上下文（IF=0）"改成"开中断"：电平触发的设备中断线仍有效时，
+这次 IRQ 会在处理程序内部立刻重入，逐层嵌套直到内核栈耗尽（#DF）。
+内核 `SpinLock::try_lock` 与 kmod 侧 `ksupport::SpinLock::try_lock`
+都必须走 `pushfq/pop {flags}` 恢复（2026-11-29 修复：virtio-gpu 的
+INTx 处理程序在 `try_lock` 失败时裸 `sti`，`SET_SCANOUT` 翻页期间
+恰好撞上持锁的 present 路径 → 42 号向量无限嵌套 → 栈溢出）。
 ## 2. 全局锁序（禁止反序获取）
 ```
 level 0  同步原语内部（SpinLock/Mutex inner/Condvar waiters/LOCK_OWNERS）

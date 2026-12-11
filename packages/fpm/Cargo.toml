@@ -1,3 +1,5 @@
 [workspace]
 resolver = "2"
 members = ["core", "cli", "publisher", "simulator", "tests"]
+
+# fork 依赖的 patch 统一在仓库根 .cargo/config.toml（相对路径，随仓库移动）。

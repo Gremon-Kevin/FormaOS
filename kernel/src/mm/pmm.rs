@@ -306,6 +306,138 @@ impl FreeRunStats {
     }
 }
 
+/// 诊断入口：空闲帧总数与最大连续段（帧数）。
+///
+/// 只给分配失败路径打日志用（`ipc/shm.rs` 的连续段失败），调用时**不得**
+/// 已持有 PMM 锁。
+pub fn free_run_summary() -> (usize, usize) {
+    let state = PMM.lock();
+    let s = free_run_stats_locked(&state);
+    (s.free_frames, s.largest_run)
+}
+
+// -----------------------------------------------------------------------
+// §6.23 scanout 连续池
+//
+// 现场（2026-12-09 / 12-11，纯 virtio-gpu、1G 内存）：首个 1920×1080
+// surface shm（2025 帧 ≈ 7.9 MiB）在启动碎片化之后**永远**拿不到连续段
+// （`largest run=0x7c9` = 1993 帧，差 32 帧），于是 `SYS_SCANOUT_BIND`
+// 只能返回 -95、退回合成器那次整块 memcpy——真零拷贝形同虚设。
+//
+// 处理方式：启动期（`init` 末尾，内存还近乎完整）一次性从 PMM 里留下
+// 64 MiB 整段连续帧，专供 scanout 直挂的 shm 取用。池内自带位图子分配
+// （first-fit），可以同时租给多个 surface：桌面底板（1920×1080 = 2025 帧）
+// 和全屏客户端缓冲（1920×1088 = 2040 帧）都要连续物理，一次性 "@一家"
+// 的租借在第二个缓冲上就会把全屏直挂顶回 memcpy。
+//
+// 这些帧在 PMM 位图里永久是"已用"，不进通用分配/回收路径；`free_frame`
+// 对落在池内的帧一律拒绝（见该函数的探针），避免谁把它们误还给通用分配器
+// 之后池子被复写。
+//
+// 64 MiB = 16384 帧，装得下 8 个 1920×1088 缓冲（或 2 个 4K 缓冲）。
+// -----------------------------------------------------------------------
+
+/// 池容量（帧）。
+pub const SCANOUT_ARENA_FRAMES: usize = 16384;
+/// 池位图字数（64 位/字）。
+const ARENA_WORDS: usize = SCANOUT_ARENA_FRAMES / 64;
+
+static ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ARENA_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// 1 = 已分配（与 PMM 位图相反，位图里这些帧恒为"已用"，此处只记池内租户）。
+static ARENA_BITS: SpinLock<[u64; ARENA_WORDS]> = SpinLock::new([0u64; ARENA_WORDS]);
+
+/// 启动期留池。必须在 `init` 里、`reserve_kernel_image` 之后调用一次。
+pub fn scanout_arena_init() {
+    use core::sync::atomic::Ordering;
+    if ARENA_BASE.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    // 整段拿不到就逐级减半（内存紧的配置下宁可池小也要有）。
+    let mut want = SCANOUT_ARENA_FRAMES;
+    let mut got = None;
+    while want >= 2048 {
+        if let Some(base) = alloc_contig(want, None, PhysAddr::MAX) {
+            got = Some((base, want));
+            break;
+        }
+        want /= 2;
+    }
+    let Some((base, frames)) = got else {
+        crate::idt::serial_line("[PMM] scanout arena: no contiguous run");
+        return;
+    };
+    ARENA_BASE.store(base, Ordering::Relaxed);
+    ARENA_FRAMES.store(frames, Ordering::Relaxed);
+    crate::idt::serial_hex_line("[PMM] scanout arena base=", base);
+    crate::idt::serial_hex_line("[PMM] scanout arena frames=", frames as u64);
+}
+
+/// 从池里取一段连续 `frames` 帧（first-fit，可多租户）。池满返回 None。
+pub fn scanout_arena_alloc(frames: usize) -> Option<PhysAddr> {
+    use core::sync::atomic::Ordering;
+    let cap = ARENA_FRAMES.load(Ordering::Relaxed);
+    let base = ARENA_BASE.load(Ordering::Relaxed);
+    if base == 0 || cap == 0 || frames == 0 || frames > cap {
+        return None;
+    }
+    let mut bits = ARENA_BITS.lock();
+    let mut run = 0usize;
+    let mut start = 0usize;
+    for i in 0..cap {
+        if bits[i / 64] & (1u64 << (i % 64)) != 0 {
+            run = 0;
+            continue;
+        }
+        if run == 0 {
+            start = i;
+        }
+        run += 1;
+        if run == frames {
+            for j in start..start + frames {
+                bits[j / 64] |= 1u64 << (j % 64);
+            }
+            drop(bits);
+            let phys = base + (start * PAGE_SIZE) as u64;
+            crate::idt::serial_hex_line("[PMM] scanout arena lease phys=", phys);
+            crate::idt::serial_hex_line("[PMM] scanout arena lease frames=", frames as u64);
+            return Some(phys);
+        }
+    }
+    None
+}
+
+/// `phys` 是否落在池内（`free_frame` 的拒绝判定也走这里，锁自由）。
+pub fn scanout_arena_owns(phys: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    let base = ARENA_BASE.load(Ordering::Relaxed);
+    let cap = ARENA_FRAMES.load(Ordering::Relaxed);
+    if base == 0 || cap == 0 {
+        return false;
+    }
+    phys >= base && phys < base + (cap as u64) * PAGE_SIZE as u64
+}
+
+/// 归还池内一段连续帧。帧本身在位图里一直是"已用"，不回通用分配器。
+pub fn scanout_arena_free(phys: u64, frames: usize) {
+    use core::sync::atomic::Ordering;
+    let base = ARENA_BASE.load(Ordering::Relaxed);
+    let cap = ARENA_FRAMES.load(Ordering::Relaxed);
+    if base == 0 || cap == 0 || phys < base {
+        return;
+    }
+    let start = ((phys - base) / PAGE_SIZE as u64) as usize;
+    if frames == 0 || start >= cap || start + frames > cap {
+        return;
+    }
+    let mut bits = ARENA_BITS.lock();
+    for j in start..start + frames {
+        bits[j / 64] &= !(1u64 << (j % 64));
+    }
+    drop(bits);
+    crate::idt::serial_hex_line("[PMM] scanout arena free phys=", phys);
+}
+
 /// 持 PMM 锁时的空闲段统计。逐区扫位图，不分配、不加锁。
 fn free_run_stats_locked(state: &PmmState) -> FreeRunStats {
     let mut s = FreeRunStats {
@@ -603,6 +735,16 @@ pub fn free_frame(phys: PhysAddr) {
             let mut buf = [0u8; 160];
             let k = fmt_caller(&mut buf, "[PMM] kf", caller);
             crate::idt::serial_line(core::str::from_utf8(&buf[..k]).unwrap_or("[PMM] kf caller=?"));
+        }
+        return;
+    }
+    // §6.23 scanout 池：池内帧在位图里恒为"已用"，任何 free 都是记账错，
+    // 拒绝并留一行（真放回去，下一个通用分配就会复写正在扫描输出的像素）。
+    if scanout_arena_owns(frame as u64 * PAGE_SIZE as u64) {
+        static AF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if AF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_line("[PMM] refused free of scanout arena frame");
+            crate::idt::serial_hex_line("[PMM] af phys=", phys);
         }
         return;
     }
@@ -1319,6 +1461,8 @@ pub fn init(info: &BootInfo) {
     // 镜像/bss 必须在任何分配之前从**已安装的**区域里剔除（见
     // reserve_kernel_image 的说明）。enable_high_memory 里再兜一次。
     reserve_kernel_image();
+    // §6.23：一口气留出 scanout 连续池（此时内存还近乎完整，之后必然碎片化）。
+    scanout_arena_init();
     publish_lockfree_snapshot();
 }
 

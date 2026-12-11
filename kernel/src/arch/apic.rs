@@ -50,6 +50,10 @@ const ICR_DM_NMI: u32 = 0b100 << 8;
 /// Destination shorthand = all excluding self（NMI 广播）。
 const ICR_DEST_ALL_BUT_SELF: u32 = 0b11 << 18;
 const TIMER_PERIODIC: u32 = 1 << 17;
+/// LVT bit18 = TSC-deadline 模式（写 MSR 0x6E0 的绝对 TSC 值）。
+const TIMER_DEADLINE: u32 = 1 << 18;
+/// IA32_TSC_DEADLINE MSR。
+const MSR_TSC_DEADLINE: u32 = 0x6E0;
 const TIMER_DIVIDE_BY_16: u32 = 0b0011;
 
 // tickless 转换后的 AP timer 计数换算：初始为保守默认（bus≈100MHz、÷16
@@ -57,6 +61,15 @@ const TIMER_DIVIDE_BY_16: u32 = 0b0011;
 // 实测校准后覆盖。宁快勿慢：校准偏差只会让 slice/兜底变短（更频繁），
 // 变长（更慢）才危险。
 static APIC_COUNT_PER_10MS: AtomicU32 = AtomicU32::new(62_500);
+/// BSP 是否已完成 LAPIC 定时器校准。LAPIC 总线时钟是全机共用的，AP 不再
+/// 各自测一遍：AP 的定时器在启动早期常常还没开始递减，测出来就是回绕值
+/// （实测 cpu=!1 per10ms=!626558 / cpu=0 elapsed=4.29e9），于是每颗 AP 都
+/// 落到默认值，全机 slice 周期被放大成数倍。
+static APIC_CALIBRATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// TSC 频率（kHz，0 = 未知）。TSC-deadline 模式要用它把纳秒换成 TSC 刻度。
+static TSC_KHZ: AtomicU64 = AtomicU64::new(0);
+/// LVT 定时器是否处于 TSC-deadline 模式（LVT bit18）。
+static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 
 // ICR delivery-mode / 控制位。
 const ICR_DM_INIT: u32 = 0b101 << 8; // Delivery Mode = INIT
@@ -68,8 +81,6 @@ const ICR_DELIV_PENDING: u32 = 1 << 12; // Delivery Status = Send Pending
 static LAPIC_BASE: AtomicU32 = AtomicU32::new(LAPIC_DEFAULT_BASE);
 /// CPUID 报告 x2APIC 且 IA32_APIC_BASE.EXTD 已置位：寄存器走 MSR。
 static X2APIC: AtomicBool = AtomicBool::new(false);
-/// x2APIC 只有一个 64 位 ICR：保留 HIGH 写，LOW 写时合成。
-static X2_ICR_HIGH: AtomicU32 = AtomicU32::new(0);
 /// LAPIC 已经软使能、MMIO 可安全访问。panic 可能发生在 init 之前，
 /// 此时不能去写 ICR（未映射的 MMIO 会二次异常）。
 static APIC_READY: AtomicBool = AtomicBool::new(false);
@@ -99,16 +110,10 @@ fn read(reg: u32) -> u32 {
 fn write(reg: u32, val: u32) {
     if X2APIC.load(Ordering::Relaxed) {
         match reg {
-            REG_ICR_HIGH => {
-                X2_ICR_HIGH.store(val, Ordering::Relaxed);
-                return;
-            }
-            REG_ICR_LOW => {
-                let hi = X2_ICR_HIGH.load(Ordering::Relaxed) as u64;
-                let icr = (hi << 32) | val as u64;
-                unsafe { crate::percpu::wrmsr(0x830, icr) };
-                return;
-            }
+            // ICR 不在此处写：x2APIC 的 ICR 是**一条 64 位 MSR**，必须用
+            // `send_icr` 一次 wrmsr 写全。旧实现把高/低两半存进全局
+            // `X2_ICR_HIGH` 再拼装，两个 CPU 并发发 IPI 会互相串写目标核
+            // （TLB shootdown 打到错误 CPU → 陈旧映射 → iretq 坏帧）。
             REG_EOI => {
                 // x2APIC EOI 是零操作数写。
                 unsafe { crate::percpu::wrmsr(0x80B, 0) };
@@ -182,8 +187,8 @@ pub fn panic_stop_others() {
         return;
     }
     icr_wait();
-    write(REG_ICR_HIGH, 0);
-    write(REG_ICR_LOW, ICR_DM_NMI | ICR_DEST_ALL_BUT_SELF);
+    // shorthand=all-excluding-self：目标字段被忽略，dest 传 0。
+    send_icr(0, ICR_DM_NMI | ICR_DEST_ALL_BUT_SELF);
     icr_wait();
 }
 
@@ -202,12 +207,33 @@ fn send_ipi_vector(cpu_id: u8, vector: u8) {
         return; // 未登记（不存在的核）；0 是合法 APIC ID（BSP 通常为 0），必须发送
     }
     icr_wait();
-    write(REG_ICR_HIGH, apic << 24);
-    write(REG_ICR_LOW, ICR_DM_FIXED | vector as u32);
+    send_icr(apic, ICR_DM_FIXED | vector as u32);
 }
 
 pub fn lapic_id() -> u8 {
-    (read(REG_ID) >> 24) as u8
+    // xAPIC 的 ID 在 MMIO ID 寄存器 [31:24]；x2APIC 的 ID 是 MSR 0x802 的
+    // 低 32 位（不是把 MMIO 的布局再右移）。这里必须分开读，否则 APIC ID
+    // 不是 0 的核会被读成 0（AP 全被登记成 BSP，跨核 IPI 全打到 BSP）。
+    if X2APIC.load(Ordering::Relaxed) {
+        (unsafe { crate::percpu::rdmsr(0x802) } & 0xFF) as u8
+    } else {
+        (read(REG_ID) >> 24) as u8
+    }
+}
+
+/// 让**本核**进入 x2APIC 模式。
+///
+/// x2APIC 使能位在 per-CPU 的 IA32_APIC_BASE MSR 里：BSP 在 `init_bsp`
+/// 打开后，AP 复位状态仍是 xAPIC。AP 必须在任何 LAPIC MSR 访问（`lapic_id`
+/// / SVR / timer）之前调用本函数，否则 `rdmsr 0x802` 直接 #GP。
+pub fn enable_x2apic_this_cpu() {
+    if !X2APIC.load(Ordering::Relaxed) {
+        return;
+    }
+    let base = unsafe { crate::percpu::rdmsr(0x1B) };
+    if base & (1 << 10) == 0 {
+        unsafe { crate::percpu::wrmsr(0x1B, base | (1 << 11) | (1 << 10)) };
+    }
 }
 
 /// 通知 LAPIC 中断处理完成（本阶段未接管 IRQ，暂留作后续用）。
@@ -248,62 +274,270 @@ pub fn init_bsp() {
     APIC_READY.store(true, Ordering::Release);
 }
 
-/// AP 的 LAPIC timer 初始化：校准 + 转 one-shot（tickless）。
+/// LAPIC 定时器初始化（每个 CPU 各调一次，探测/校准只做一次）。
 ///
-/// 校准：以 ÷16 分频 + 周期模式 + 最大初始计数跑一小段忙等，
-/// 读 CURRENT COUNT 递减量推出每 10ms 的计数量，之后由调度器按
-/// 事件（slice / idle 兜底）one-shot 重臂。校准偏快是安全的：
-/// 只会让 slice 更短、兜底更频繁，不会让任何 deadline 变晚。
+/// 时基优先级（与 Linux/Windows 的做法一致：参考时钟必须是独立硬件，
+/// 不能是待校准对象自己）：
+///   1. **TSC-deadline**（CPUID.1:ECX[24]）：写绝对 TSC 截止值，根本不需要
+///      标定 LAPIC，只需 TSC 频率（CPUID 0x15/0x16 或对 PM Timer 实测）；
+///   2. 没有 TSC-deadline 时，用 **ACPI PM Timer（3.579545MHz 写死）** 做参考
+///      标定 LAPIC ÷16 计数；
+///   3. 平台连 PM Timer 都没给 → 退回 PIT 通道 2 的 50ms 基准；
+///   4. 全都不可信 → 按“是否虚拟机”取兜底常量（不是配置项，只是安全网）。
 pub fn init_ap_timer() {
     // x2APIC 是 per-CPU MSR 模式：AP 也要置 EXTD，否则 MSR 访问 #GP。
-    if X2APIC.load(Ordering::Relaxed) {
-        let base = unsafe { crate::percpu::rdmsr(0x1B) };
-        if base & (1 << 10) == 0 {
-            unsafe { crate::percpu::wrmsr(0x1B, base | (1 << 11) | (1 << 10)) };
-        }
-    }
+    // （ap_main 已提前调用；这里保留一次，保证任何调用顺序都安全。）
+    enable_x2apic_this_cpu();
     // AP 的 local APIC 需要自己软启用（BSP 在 init_bsp 已启用，AP 没有；
     // 重复写对 BSP 幂等）。否则 AP 的 LVT 定时器中断不会投递。
     write(REG_SVR, read(REG_SVR) | SVR_ENABLE | SPURIOUS_VEC);
-    write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
-    // 校准阶段：周期模式、满计数、忙等 ~80ms。
+    // 探测与校准全机只做一次（LAPIC/TSC 时钟全机一致）。
+    if APIC_CALIBRATED.swap(true, Ordering::Relaxed) == false {
+        write(REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
+        detect_timebase();
+    }
+    if DEADLINE_MODE.load(Ordering::Relaxed) {
+        // bit18 = TSC-deadline 模式：此后 INITIAL 写入被忽略，必须写 MSR 0x6E0。
+        write(REG_LVT_TIMER, TIMER_DEADLINE | AP_TIMER_VECTOR as u32);
+    } else {
+        // 转 one-shot（bit17=0），中断处理里由调度器重臂。
+        write(REG_LVT_TIMER, AP_TIMER_VECTOR as u32);
+    }
+    arm_ap_timer(idle_count());
+}
+
+/// 探测本机时基：TSC 频率、LAPIC 计数、以及要不要用 TSC-deadline。
+fn detect_timebase() {
+    // --- 1. TSC 频率：先对 PM Timer 实测（不依赖 CPUID 声称的晶振值） ---
+    let measured_khz = measure_tsc_khz_pm().filter(|k| (100_000..=10_000_000).contains(k));
+    let cpuid_khz = cpuid_tsc_khz();
+    let tsc_khz = measured_khz.or(cpuid_khz);
+    if let Some(k) = tsc_khz {
+        TSC_KHZ.store(k, Ordering::Relaxed);
+        crate::println!(
+            "[CLK] tsc khz={} src={}",
+            k,
+            if measured_khz.is_some() { "pm" } else { "cpuid" }
+        );
+    }
+
+    // --- 2. LAPIC ÷16 计数：用 TSC 当参考（见 measure_lapic_vs_tsc 的注释） ---
+    let measured = measure_lapic_vs_tsc();
+    if let Some(v) = measured {
+        APIC_COUNT_PER_10MS.store(v, Ordering::Relaxed);
+        crate::println!("[CLK] apic calib per10ms={} ref=tsc", v);
+    } else if let Some(v) = calibrate_lapic_pit() {
+        APIC_COUNT_PER_10MS.store(v, Ordering::Relaxed);
+        crate::println!("[CLK] apic calib per10ms={} ref=pit", v);
+    } else if let Some(v) = calibrate_lapic_pm() {
+        APIC_COUNT_PER_10MS.store(v, Ordering::Relaxed);
+        crate::println!("[CLK] apic calib per10ms={} ref=pm", v);
+    } else {
+        let hv = hypervisor_signature();
+        let v = if hv { HV_COUNT_PER_10MS } else { 62_500 };
+        APIC_COUNT_PER_10MS.store(v, Ordering::Relaxed);
+        crate::dmesg::log(
+            crate::dmesg::LOG_WARN,
+            "apic: no usable reference clock; virtualization-aware default used",
+        );
+        crate::println!("[CLK] apic calib fallback per10ms={} hv={}", v, hv as u8);
+    }
+
+    // --- 3. 有 TSC-deadline 且 TSC 频率可信 → 用绝对截止值，绕开 LAPIC 校准 ---
+    let deadline = cpuid_tsc_deadline() && TSC_KHZ.load(Ordering::Relaxed) > 0;
+    DEADLINE_MODE.store(deadline, Ordering::Relaxed);
+    crate::println!(
+        "[CLK] timer mode={}",
+        if deadline { "tsc-deadline" } else { "lapic-count" }
+    );
+}
+
+/// TSC 频率（kHz）从 CPUID 读：0x15 给 晶振/分数，0x16 给标称 MHz。
+/// 读不到返回 None（不猜）。
+fn cpuid_tsc_khz() -> Option<u64> {
+    unsafe {
+        let l15 = core::arch::x86_64::__cpuid(0x15);
+        if l15.eax != 0 && l15.ebx != 0 && l15.ecx != 0 {
+            let hz = (l15.ecx as u64).saturating_mul(l15.ebx as u64) / l15.eax as u64;
+            if hz > 0 {
+                return Some(hz / 1000);
+            }
+        }
+        let l16 = core::arch::x86_64::__cpuid(0x16);
+        if l16.eax != 0 {
+            return Some(l16.eax as u64 * 1000);
+        }
+        // CPUID 0x15 在 QEMU/TCG 常报 0：没有别的来源就交给实测。
+        let _ = core::arch::x86_64::__cpuid(0);
+    }
+    None
+}
+
+/// CPUID.1:ECX[24] = TSC-deadline 定时器可用。
+fn cpuid_tsc_deadline() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 24) != 0 }
+}
+
+/// 用 ACPI PM Timer 的 50ms（178,977 tick）实测 TSC 频率（kHz）。
+///
+/// PM Timer 的 3.579545MHz 是规范常量，不受 TCG 调度影响；TSC 在
+/// “对 PM Timer 的实测”与 “CPUID 声称值”之间若差得离谱，就退回 CPUID。
+fn measure_tsc_khz_pm() -> Option<u64> {
+    let p0 = crate::acpi::pm_timer_read()?;
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    if !crate::acpi::pm_wait_ticks(PM_TICKS_50MS) {
+        return None;
+    }
+    let p1 = crate::acpi::pm_timer_read()?;
+    let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+    let pm_delta = p1.wrapping_sub(p0) as u64;
+    if pm_delta == 0 || t1 <= t0 {
+        return None;
+    }
+    // ns = pm_delta * 1e9 / 3_579_545；kHz = tsc_delta / (ns/1e6)
+    let ns = pm_delta.saturating_mul(1_000_000_000) / PM_HZ;
+    if ns == 0 {
+        return None;
+    }
+    Some((t1 - t0).saturating_mul(1_000_000) / ns)
+}
+
+/// 用 TSC 当参考时钟标定 LAPIC ÷16 计数。
+///
+/// 为什么不用 PIT/PM Timer 做基准：那两者都要在等待窗口里**反复做端口 I/O**，
+/// 每次 I/O 在 TCG 里都是一次 VM-exit，而 QEMU 会借每次 exit 把虚拟时钟
+/// 追赶一次 —— 被测的 LAPIC 计数于是被“多算”了上千倍（实测 50ms 窗口读到
+/// 4.29e9 = 整整一圈回绕）。TSC 与 LAPIC 都可以用 rdmsr 读，全程零端口 I/O，
+/// 观测扰动最小；TSC 频率已由 PM Timer 实测（见 measure_tsc_khz_pm）。
+fn measure_lapic_vs_tsc() -> Option<u32> {
+    let khz = TSC_KHZ.load(Ordering::Relaxed);
+    if khz == 0 {
+        return None;
+    }
+    // 8.4M 计数：真机 ÷16 下约 134ms，TCG 下更短；一次性开销可接受。
+    const C: u32 = 0x007F_FFFF;
+    // one-shot 模式，装一个已知初始值。
+    write(REG_LVT_TIMER, AP_TIMER_VECTOR as u32);
+    write(REG_TIMER_INITIAL, C);
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut spins: u64 = 0;
+    loop {
+        // 递减到 0 = 到期；读 CURRENT 不产生端口 I/O。
+        if read(REG_TIMER_CURRENT) == 0 {
+            break;
+        }
+        spins += 1;
+        if spins > 200_000_000 {
+            return None;
+        }
+    }
+    let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+    if t1 <= t0 {
+        return None;
+    }
+    // ns = tsc_ticks * 1e6 / khz；counts/10ms = C / (ns/1e7) = C*1e7/ns
+    let ns = (t1 - t0).saturating_mul(1_000_000) / khz;
+    if ns == 0 {
+        return None;
+    }
+    let v = (C as u64).saturating_mul(10_000_000) / ns;
+    let v = v as u32;
+    // 合理带放宽到 40k..40M：真机 ÷16 ≈ 62.5k，TCG 的 LAPIC 计数换算出来
+    // 是 1.7e7/10ms（rdmsr 实测 8.4M 计数只走 ~5ms）。这是“平台差异”而不是
+    // 伪值，超过 40M 才算回绕/停摆。
+    if (40_000..=40_000_000).contains(&v) {
+        Some(v)
+    } else {
+        crate::println!(
+            "[CLK] lapic probe ref=tsc out-of-band per10ms={} ns={}",
+            v,
+            ns
+        );
+        None
+    }
+}
+
+
+fn calibrate_lapic_pm() -> Option<u32> {
+    let p0 = crate::acpi::pm_timer_read()?;
     write(REG_LVT_TIMER, TIMER_PERIODIC | AP_TIMER_VECTOR as u32);
     write(REG_TIMER_INITIAL, 0xFFFF_FFFF);
     let t0 = read(REG_TIMER_CURRENT);
-    for _ in 0..80_000 {
-        unsafe {
-            crate::io::io_wait();
-        }
-    }
+    let ok = crate::acpi::pm_wait_ticks(PM_TICKS_50MS);
+    let p1 = crate::acpi::pm_timer_read()?;
     let t1 = read(REG_TIMER_CURRENT);
-    let elapsed = t0.wrapping_sub(t1);
-    if elapsed > 0 {
-        let per_10ms = elapsed / 8;
-        // 合理性校验：LAPIC 定时器是「总线时钟 ÷16」（QEMU 100MHz → 6.25MHz
-        // → 每 10ms ≈ 62500 个计数）。早期启动阶段定时器常常还没真正开始
-        // 递减，`wrapping_sub` 会得到 ≈4.29e9 这种回绕值；旧代码直接除以 8
-        // 存入 5.4e8 —— `arm_ap_timer()` 于是把 one-shot 装成"几小时"，
-        // **vector 40 永不触发，所有超时只能等 PIT**（实测 p50 晚一个 tick）。
-        // 超出合理范围就保留默认值。
-        if (40_000..=100_000).contains(&per_10ms) {
-            APIC_COUNT_PER_10MS.store(per_10ms, Ordering::Relaxed);
-        } else {
-            crate::err::degrade(
-                crate::err::Code::ClkApicTimer,
-                "APIC timer calibration implausible; keeping default 62500 counts/10ms",
-            );
-        }
-    } else {
-        // 校准失败：保留默认 160ns/count 估算，上报 err 模块供排错。
-        crate::err::degrade(
-            crate::err::Code::ClkApicTimer,
-            "APIC timer calibration failed (zero count), using 160ns/count estimate",
+    let v = pick_per_10ms(t0, t1);
+    if v.is_none() {
+        crate::println!(
+            "[CLK] lapic probe ref=pm ok={} t0={:x} t1={:x} pm0={:x} pm1={:x} dpm={}",
+            ok as u8,
+            t0,
+            t1,
+            p0,
+            p1,
+            p1.wrapping_sub(p0)
         );
     }
-    // 转 one-shot（bit17=0）并 arm 一个 idle 兜底，中断处理里由调度器重臂。
-    write(REG_LVT_TIMER, AP_TIMER_VECTOR as u32);
-    arm_ap_timer(idle_count());
+    v
 }
+
+/// 旧路径：PIT 通道 2 的 50ms 基准（平台没有 PM Timer 时才用）。
+fn calibrate_lapic_pit() -> Option<u32> {
+    write(REG_LVT_TIMER, TIMER_PERIODIC | AP_TIMER_VECTOR as u32);
+    write(REG_TIMER_INITIAL, 0xFFFF_FFFF);
+    let t0 = read(REG_TIMER_CURRENT);
+    pit2_wait_50ms();
+    let t1 = read(REG_TIMER_CURRENT);
+    let v = pick_per_10ms(t0, t1);
+    if v.is_none() {
+        crate::println!(
+            "[CLK] lapic probe ref=pit t0={:x} t1={:x} fwd={} rev={}",
+            t0,
+            t1,
+            t0.wrapping_sub(t1),
+            t1.wrapping_sub(t0)
+        );
+    }
+    v
+}
+
+/// 由 50ms 窗口两端的 CURRENT 计数推出「每 10ms 计数」。
+///
+/// 正反两向都试：早期启动阶段寄存器可能还没开始递减，正向得到回绕值、
+/// 反向才是真值；只有落进合理带的那个才收。
+fn pick_per_10ms(t0: u32, t1: u32) -> Option<u32> {
+    let fwd = t0.wrapping_sub(t1) / 5;
+    let rev = t1.wrapping_sub(t0) / 5;
+    // 真机 ÷16 ≈ 62.5k/10ms；TCG（-cpu max）LAPIC 跑在 ~1GHz 虚拟 CPU
+    // 时钟上，÷16 → 6.25e5/10ms。太小=还没开始递减，太大=整圈回绕。
+    let plausible = |v: u32| (40_000..=900_000).contains(&v);
+    if plausible(fwd) {
+        Some(fwd)
+    } else if plausible(rev) {
+        Some(rev)
+    } else {
+        None
+    }
+}
+
+/// 是否运行在虚拟化环境中（CPUID.1:ECX[31] = hypervisor present）。
+///
+/// 早期实现去比 0x40000000 的 12 字节厂商串，但 TCG 在 `-cpu max` 下不一定
+/// 把厂商串填成 "TCGTCGTCGTCG"，比对失败就退化成真机默认值（实测 hv=0）。
+/// CPUID 的 hypervisor 位是标准位，任何 hypervisor 都必须置位，更可靠。
+fn hypervisor_signature() -> bool {
+    unsafe { core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0 }
+}
+
+/// 虚拟化环境下 LAPIC 总线时钟的经验兜底值（每 10ms 计数）。
+///
+/// 实测 TCG `-cpu max` 的 LAPIC ÷16 约 6.25e5/10ms（PM/PIT 两种参考一致）。
+/// 真机是 62.5k。这个常量只在前三级参考全部不可用时生效。
+const HV_COUNT_PER_10MS: u32 = 625_000;
+/// ACPI PM Timer 的固定频率（规范 3.579545MHz）。
+const PM_HZ: u64 = 3_579_545;
+/// PM Timer 走过 50ms 需要的 tick 数（PM_HZ × 0.05）。
+const PM_TICKS_50MS: u32 = 178_977;
 
 /// 每 10ms 的 APIC 计数量（校准后）。
 pub fn count_per_10ms() -> u32 {
@@ -316,7 +550,15 @@ pub fn count_per_10ms() -> u32 {
 /// 校准失败时上报 err 模块，由调度器降级回 PIT。
 pub fn init_bsp_timer() {
     init_ap_timer();
-    crate::dmesg::log(crate::dmesg::LOG_INFO, "apic: BSP local timer one-shot (tickless)");
+    crate::dmesg::log(
+        crate::dmesg::LOG_INFO,
+        "apic: BSP local timer one-shot (tickless)",
+    );
+    crate::println!(
+        "[CLK] apic timer counts/10ms={} (10ms slice = {} counts)",
+        count_per_10ms(),
+        count_per_10ms()
+    );
 }
 
 /// 纳秒 → APIC 初始计数值（÷16 分频）。clamp 到 [1, 0xFFFF_FFFF]，
@@ -329,8 +571,32 @@ pub fn ns_to_count(ns: u64) -> u32 {
 }
 
 /// one-shot 重臂：写入 INITIAL COUNT 即从新值开始递减，到期后不再自动重载。
+///
+/// TSC-deadline 模式下改为把「现在 + count 折算出的纳秒」写成绝对 TSC 值：
+/// 这条路径完全不依赖 LAPIC 总线频率，也就没有校准误差。
 pub fn arm_ap_timer(count: u32) {
-    write(REG_TIMER_INITIAL, count);
+    if DEADLINE_MODE.load(Ordering::Relaxed) {
+        let khz = TSC_KHZ.load(Ordering::Relaxed);
+        if khz == 0 {
+            // 兜底：频率未知就退回计数模式（不应发生）。
+            DEADLINE_MODE.store(false, Ordering::Relaxed);
+            write(REG_TIMER_INITIAL, count);
+            return;
+        }
+        let cpm = count_per_10ms() as u64;
+        let ns = if cpm == 0 {
+            10_000_000
+        } else {
+            (count as u64).saturating_mul(10_000_000) / cpm
+        };
+        // 至少 2µs：截止值落在过去会立刻触发（也会把 slice 打成忙循环）。
+        let ns = ns.max(2_000);
+        let ticks = ns.saturating_mul(khz) / 1_000_000;
+        let deadline = unsafe { core::arch::x86_64::_rdtsc() }.saturating_add(ticks.max(1));
+        unsafe { crate::percpu::wrmsr(MSR_TSC_DEADLINE, deadline) };
+    } else {
+        write(REG_TIMER_INITIAL, count);
+    }
 }
 
 /// 当前 LAPIC timer 计数（诊断：单次读取，0 且 INITIAL>0 说明已到期/停摆）。
@@ -344,12 +610,23 @@ pub fn timer_initial() -> u32 {
 }
 
 /// 诊断：LAPIC 服务中寄存器原始字（0 = ISR[0..31]，7 = ISR[224..255]）。
+///
+/// x2APIC 模式下 **ISR/IRR 没有 MSR**：这两个寄存器只在 xAPIC 的 MMIO 页里
+/// 有（0x100 / 0x200）。已经切到 x2APIC 之后再去读那段 MMIO，读到的是未映射
+/// 的地址，实测全 1（`[APIC] vec=0xff`、`isr[i]=0xffffffff`）——任何基于它的
+/// 判断都会恒为真。这里必须先分流，宁可返回"不知道"（0）。
 pub fn isr_word(i: u32) -> u32 {
+    if X2APIC.load(Ordering::Relaxed) {
+        return 0;
+    }
     read(0x100 + i * 0x10)
 }
 
-/// 诊断：LAPIC 挂起中断寄存器原始字。
+/// 诊断：LAPIC 挂起中断寄存器原始字（同上：x2APIC 下不可读）。
 pub fn irr_word(i: u32) -> u32 {
+    if X2APIC.load(Ordering::Relaxed) {
+        return 0;
+    }
     read(0x200 + i * 0x10)
 }
 
@@ -417,6 +694,9 @@ pub fn timer_tick() {
 /// 永久卡住，之后 vector 40 全被挡在 IRR，整机不再 tick、控制台静默。
 /// 空闲路径在 hlt 前补发一次 EOI 即可让挂起的那个重新投递。
 pub fn timer_in_service() -> bool {
+    if X2APIC.load(Ordering::Relaxed) {
+        return false;
+    }
     const REG_ISR_BASE: u32 = 0x100;
     let idx = AP_TIMER_VECTOR as u32 / 32;
     let bit = AP_TIMER_VECTOR as u32 % 32;
@@ -430,6 +710,12 @@ pub fn timer_in_service() -> bool {
 /// 挡在 IRR。现场：`ISR=68`（xHCI MSI）、`IRR=40`、`PPR=0x40`。返回最高
 /// 在服务的向量号（0 = 无），供自愈打印。
 pub fn any_in_service() -> u8 {
+    // x2APIC 下 ISR 不可读（无 MSR），读 MMIO 恒得全 1。必须直接返回"无"，
+    // 否则自愈会在每个空闲点都判定"有残留 ISR"→ 每次补 EOI + 重臂 10ms，
+    // 把 tickless 空闲节拍打成 100Hz，整机（尤其开机阶段）显著变慢。
+    if X2APIC.load(Ordering::Relaxed) {
+        return 0;
+    }
     const REG_ISR_BASE: u32 = 0x100;
     for i in (0..8u32).rev() {
         let word = read(REG_ISR_BASE + i * 0x10);
@@ -438,6 +724,66 @@ pub fn any_in_service() -> u8 {
         }
     }
     0
+}
+
+/// 本核是否停在"进了 timer handler 却没出来"的状态（软件簿记）。
+///
+/// x2APIC 下没有 ISR 可读，判据只能回落到 enter/exit 计数与 in_handler 标志：
+/// 在空闲点（trap 出口、已不在任何 handler 里）若 `in_handler` 仍为 true，
+/// 说明某次进 handler 后没走到 `timer_exit`（漏 EOI/漏清标志），这就是
+/// 真正的"卡住"，需要补一次 EOI 并重臂。
+pub fn timer_handler_leaked() -> bool {
+    let c = crate::percpu::cpu_id() as usize;
+    c < crate::gdt::MAX_CPUS && TIMER_IN_HANDLER[c].load(Ordering::Relaxed)
+}
+
+/// 发一条 IPI/INIT-SIPI：`dest` 是物理 APIC ID，`low` 是 ICR 低字
+/// （vector / delivery mode / level / shorthand）。
+///
+/// 两个关键点：
+///  1. 目标编码不同：xAPIC（MMIO）在 ICR_HIGH[31:24]（`<<24`）；x2APIC 的
+///     32 位目标在 ICR[63:32]（**不**移位）。曾把 `<<24` 用在 x2APIC 上，
+///     目标变成不存在的 ID → INIT-SIPI 全丢、AP 永不上线，整机退化成单核。
+///  2. x2APIC 必须**一条 wrmsr 写全 64 位**。若像旧代码那样把高/低两半
+///     分别存进全局 `X2_ICR_HIGH` 再在写低字时拼装，两个 CPU 并发发 IPI
+///     会互相串写目标核：TLB shootdown 打到错误 CPU，目标核留着陈旧映射，
+///     随后就是 iretq 坏帧 / 内核结构体被写坏（smp=2 概率性 #GP）。
+#[inline]
+fn send_icr(dest: u32, low: u32) {
+    if X2APIC.load(Ordering::Relaxed) {
+        unsafe {
+            crate::percpu::wrmsr(0x830, ((dest as u64) << 32) | low as u64);
+        }
+    } else {
+        write(REG_ICR_HIGH, dest << 24);
+        write(REG_ICR_LOW, low);
+    }
+}
+
+/// PIT 通道 2 单次定时（mode 0）作为 LAPIC 校准的墙钟基准。
+///
+/// 旧校准用 `80_000 × io_wait` 当作 80ms：io_wait 的时长随宿主/TCG 变化，
+/// 结果 per_10ms 系统性偏小（实测 4 核实测 ~356k vs 默认 62.5k，timer 中断
+/// 频率是应有的 ~5.7 倍），而且 cpu0 还会读到回绕。PIT 的 1.193182MHz 是
+/// 独立于中断/TCG 调度的硬件计数，50ms 单次定时可给出稳定的墙钟基准。
+fn pit2_wait_50ms() {
+    // 1.193182MHz × 50ms = 59659
+    const DIVISOR: u16 = 59_659;
+    unsafe {
+        let p = crate::io::inb(0x61);
+        // 先拉低 gate、关 speaker，再编程 mode 0（通道 2，lobyte/hibyte）。
+        crate::io::outb(0x61, (p & !0x02) & !0x01);
+        crate::io::outb(0x43, 0xB0);
+        crate::io::outb(0x42, (DIVISOR & 0xFF) as u8);
+        crate::io::outb(0x42, (DIVISOR >> 8) as u8);
+        // 打开 gate 开始计数；OUT2 变高 = 计数到 0。
+        crate::io::outb(0x61, (p & !0x02) | 0x01);
+        for _ in 0..20_000_000u32 {
+            if crate::io::inb(0x61) & 0x20 != 0 {
+                return;
+            }
+        }
+    }
 }
 
 /// 忙等 n 微秒的近似（用 io_wait ~1-4µs/次，不依赖中断/PIT）。
@@ -465,18 +811,14 @@ fn icr_wait() {
 /// 向指定 APIC ID 的 AP 发送标准 INIT-SIPI-SIPI 序列。
 /// `vector` = trampoline 物理页号（页地址 >> 12），如 0x8000 → 0x08。
 pub fn send_init_sipi(apic_id: u8, vector: u8) {
-    let dest = (apic_id as u32) << 24;
-
-    // 1) INIT（assert）：ICR_HIGH 设目标，ICR_LOW 设 INIT + level assert。
-    write(REG_ICR_HIGH, dest);
-    write(REG_ICR_LOW, ICR_DM_INIT | ICR_LEVEL_ASSERT);
+    // 1) INIT（assert）：目标 + INIT + level assert（目标编码随 xAPIC/x2APIC）。
+    send_icr(apic_id as u32, ICR_DM_INIT | ICR_LEVEL_ASSERT);
     icr_wait();
     udelay(10_000); // 10ms
 
     // 2) SIPI ×2（Intel MP 规范推荐发两次），间隔 ~200µs。
     for _ in 0..2 {
-        write(REG_ICR_HIGH, dest);
-        write(REG_ICR_LOW, ICR_DM_STARTUP | (vector as u32));
+        send_icr(apic_id as u32, ICR_DM_STARTUP | (vector as u32));
         icr_wait();
         udelay(200); // 200µs
     }

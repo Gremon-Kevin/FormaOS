@@ -249,7 +249,19 @@ pub mod sync {
             {
                 Some(SpinLockGuard { lock: self, saved_flags })
             } else {
-                unsafe { core::arch::asm!("sti") };
+                // Restore the caller's interrupt state — never a bare `sti`.
+                // try_lock is also used from IRQ handlers (virtio-gpu drains
+                // the used ring only if the lock is free). Unconditionally
+                // enabling interrupts there lets a still-asserted level IRQ
+                // re-enter the handler, nesting until the kernel stack is
+                // exhausted (#DF).
+                unsafe {
+                    core::arch::asm!(
+                        "push {flags}",
+                        "popfq",
+                        flags = in(reg) saved_flags,
+                    );
+                }
                 None
             }
         }
@@ -529,8 +541,13 @@ pub mod volumes {
 // ---------------------------------------------------------------------------
 
 pub mod vga {
-    use abi::kmod::{Kfn_gpu_cb_cursor, Kfn_gpu_cb_flush, Kfn_gpu_cb_flush_rect};
+    use abi::kmod::{
+        Kfn_gpu_cb_cursor, Kfn_gpu_cb_cursor_img, Kfn_gpu_cb_flush, Kfn_gpu_cb_flush_rect,
+        Kfn_gpu_cb_gbuf, Kfn_gpu_cb_prewrite, Kfn_gpu_cb_scanout_bind, Kfn_gpu_cb_scanout_flush,
+        Kfn_gpu_cb_scanout_unbind,
+    };
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enable_virtio_framebuffer(
         pixels: usize,
         pixels2: usize,
@@ -541,10 +558,30 @@ pub mod vga {
         flush: Kfn_gpu_cb_flush,
         flush_rect: Kfn_gpu_cb_flush_rect,
         cursor_move: Kfn_gpu_cb_cursor,
+        prewrite: Kfn_gpu_cb_prewrite,
+        cursor_img: Kfn_gpu_cb_cursor_img,
+        scanout_bind: Kfn_gpu_cb_scanout_bind,
+        scanout_flush: Kfn_gpu_cb_scanout_flush,
+        scanout_unbind: Kfn_gpu_cb_scanout_unbind,
+        gbuf: Kfn_gpu_cb_gbuf,
     ) -> bool {
         unsafe {
             (super::api().fb_enable_virtio)(
-                pixels, pixels2, width, height, stride, bgr as u8, flush, flush_rect, cursor_move,
+                pixels,
+                pixels2,
+                width,
+                height,
+                stride,
+                bgr as u8,
+                flush,
+                flush_rect,
+                cursor_move,
+                prewrite,
+                cursor_img,
+                scanout_bind,
+                scanout_flush,
+                scanout_unbind,
+                gbuf,
             ) != 0
         }
     }

@@ -90,13 +90,14 @@ fpm index <sign|verify> <index.json> <key> [signature]
 ## 镜像集成
 
 `node build.js build`（仓库根）会自动以 `x86_64-forma` 构建本 workspace，把
-`fpm`、`fpm-selftest`、`fpm-ki4` 安装到 `/System/bin`；镜像同时预置
+`fpm` 安装到 `/Apps/system/fpm/fpm`；`fpm-selftest`、`fpm-ki4` 作为测试程序
+安装到 `/Apps/system/tests`（仅测试镜像）。镜像同时预置
 `/Config/fpm`、`/Config/fpm/trust`、`/Config/fpm/indexes`、`/Apps/user`、
 `/Apps/.staged`、`/Runtimes`。只构建 fpm 用 `node build.js fpm`。
 
 ## 设备内自检程序
 
-`fpm-selftest` 是与 `fpm` 一同构建、随镜像进入 `/System/bin/fpm-selftest` 的**独立用户态测试程序**。
+`fpm-selftest` 是与 `fpm` 一同构建、随镜像进入 `/Apps/system/tests/fpm-selftest` 的**独立用户态测试程序**。
 它在 FormaOS 内进程内跑一遍 fpm 的完整功能链并打印 PASS/FAIL：
 
 ```

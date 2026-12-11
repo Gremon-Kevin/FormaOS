@@ -314,6 +314,12 @@ unsafe extern "sysv64" fn b_fb_enable_virtio(
     flush: Kfn_gpu_cb_flush,
     flush_rect: Kfn_gpu_cb_flush_rect,
     cursor_move: Kfn_gpu_cb_cursor,
+    prewrite: Kfn_gpu_cb_prewrite,
+    cursor_img: Kfn_gpu_cb_cursor_img,
+    scanout_bind: Kfn_gpu_cb_scanout_bind,
+    scanout_flush: Kfn_gpu_cb_scanout_flush,
+    scanout_unbind: Kfn_gpu_cb_scanout_unbind,
+    gbuf: Kfn_gpu_cb_gbuf,
 ) -> u8 {
     crate::vga::enable_virtio_framebuffer(
         pixels,
@@ -325,6 +331,12 @@ unsafe extern "sysv64" fn b_fb_enable_virtio(
         flush,
         flush_rect,
         cursor_move,
+        prewrite,
+        cursor_img,
+        scanout_bind,
+        scanout_flush,
+        scanout_unbind,
+        gbuf,
     ) as u8
 }
 
@@ -1388,11 +1400,28 @@ fn sha256(image: &[u8]) -> [u8; 32] {
 /// 按 /System 清单装载某一阶段的盘上模块（phase 1: xhci/virtio_net，
 /// phase 2: virtio_gpu）。失败只记录状态，不阻塞启动。
 pub fn load_manifest_modules(phase: u8) {
-    for entry in read_manifest() {
+    let entries = read_manifest();
+    crate::idt::serial_line(&alloc::format!(
+        "[KMOD] phase {}: manifest entries={}",
+        phase,
+        entries.len()
+    ));
+    for entry in entries {
         if entry.boot || entry.phase != phase {
             continue;
         }
+        crate::idt::serial_line(&alloc::format!(
+            "[KMOD] phase {}: loading {} slot={}",
+            phase,
+            entry.name(),
+            entry.slot
+        ));
         let Some((path, image, expected)) = resolve_disk_module(&entry) else {
+            crate::idt::serial_line(&alloc::format!(
+                "[KMOD] {} missing on disk (/System/drivers/kernel/{}.kmod)",
+                entry.name(),
+                entry.name()
+            ));
             status_record(
                 entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
                 entry.version(), None, &alloc::format!(
@@ -1401,6 +1430,7 @@ pub fn load_manifest_modules(phase: u8) {
             );
             continue;
         };
+        crate::idt::serial_hex_line("[KMOD]   image bytes=", image.len() as u64);
         if let Some(expected) = expected {
             let actual = sha256(&image);
             if actual != expected {
@@ -1416,11 +1446,23 @@ pub fn load_manifest_modules(phase: u8) {
             }
         }
         match load_elf(entry.slot as u32, &image) {
-            Ok(_) => status_record(
-                entry.name(), entry.slot as u32, KMOD_STATE_LOADED,
-                entry.version(), expected.as_ref(), &path, "",
-            ),
+            Ok(_) => {
+                crate::idt::serial_line(&alloc::format!(
+                    "[KMOD] {} loaded (slot {}), calling init",
+                    entry.name(),
+                    entry.slot
+                ));
+                status_record(
+                    entry.name(), entry.slot as u32, KMOD_STATE_LOADED,
+                    entry.version(), expected.as_ref(), &path, "",
+                )
+            }
             Err(e) => {
+                crate::idt::serial_line(&alloc::format!(
+                    "[KMOD] {} load_elf failed: {}",
+                    entry.name(),
+                    e
+                ));
                 crate::dmesg::log(
                     crate::dmesg::LOG_WARN,
                     &alloc::format!("[KMOD] disk module load failed: {}", e),
@@ -1428,7 +1470,7 @@ pub fn load_manifest_modules(phase: u8) {
                 status_record(
                     entry.name(), entry.slot as u32, KMOD_STATE_FAILED,
                     entry.version(), expected.as_ref(), &path, e,
-                );
+                )
             }
         }
     }

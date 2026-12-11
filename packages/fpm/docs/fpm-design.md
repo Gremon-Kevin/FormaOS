@@ -165,13 +165,13 @@ bundle 只有两种类型：`app` 和 `runtime`。系统命令（sh、uutils 等
 
 bundle 系统不是对现有程序的替代，而是渐进式扩展：
 
-| 方面 | 传统程序（未迁移的 `/System/bin/*`） | Bundle 应用（含 `system: true` 应用） |
-|------|---------------------------|-------------|
-| 注册 | 无，init 直接 exec | 通过 manifest 注册到内核 |
-| 权限 | 默认基线：`PERM_FS_READ_SYSTEM \| PERM_PROCESS_SPAWN` | 按 manifest 声明，内核强制 |
-| 安装 | 编译时镜像构建工具注入 | 运行时 `fpm install` |
-| 移除 | 不可移除 | `fpm remove` 完整清理 |
-| 入口 | 直接路径 `/System/bin/sh` | 按名称查注册表 |
+| 方面 | Bundle 应用（含 `system: true` 应用） |
+|------|-------------|
+| 注册 | 通过 manifest 注册到内核 |
+| 权限 | 按 manifest 声明，内核强制 |
+| 安装 | 编译时镜像构建工具注入（系统包）或运行时 `fpm install` |
+| 移除 | 系统包随镜像更新；普通包 `fpm remove` 完整清理 |
+| 入口 | 按名称查注册表 / PATH |
 
 **过渡策略**：第一阶段所有现有程序保持传统方式，但授予默认基线权限而非全 root。bundle 系统上线后，新应用以 bundle 形式安装。逐步将部分系统工具（如 sh、uutils）迁移为 `system: true` 应用 bundle，但行为不变。
 

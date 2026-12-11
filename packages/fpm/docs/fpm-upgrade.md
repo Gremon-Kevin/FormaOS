@@ -89,7 +89,7 @@ fpm system upgrade → 选择 full/delta → CoW 应用到非 active 槽位 → 
 /Config/fpm/boot.state    ← active/pending/previous/attempts
 ```
 
-bootloader 根据 `boot.state` 选择槽位，并将所选槽位的 `System/bin/`、`Apps/system/` 和 `manifests/` 挂载为活动视图 `/System/bin/`、`/Apps/system/` 和 `/Config/manifests/`；因此 `system: true` 应用 bundle 与 kernel、系统库一起回滚。`/Config/fpm/`、`/Apps/user/` 和 `/Runtimes/` 是跨槽位共享的管理数据，不由 `system: true` app 的 A/B 回滚直接覆盖。新槽位连续健康启动并由 init 提交后才成为 active；失败、看门狗超时或启动次数耗尽时自动回到 previous 槽位。
+bootloader 根据 `boot.state` 选择槽位，并将所选槽位的 `Apps/system/` 和 `manifests/` 挂载为活动视图 `/Apps/system/` 和 `/Config/manifests/`；因此 `system: true` 应用 bundle 与 kernel、系统库一起回滚。`/Config/fpm/`、`/Apps/user/` 和 `/Runtimes/` 是跨槽位共享的管理数据，不由 `system: true` app 的 A/B 回滚直接覆盖。新槽位连续健康启动并由 init 提交后才成为 active；失败、看门狗超时或启动次数耗尽时自动回到 previous 槽位。
 
 `boot.state` 只有 bootloader 能写。FPM/init 在 `PendingReboot` 阶段写入 `/Config/fpm/upgrade.state`，然后通过 bootloader 的受认证 IPC/系统调用提交 `set_pending(update_id, target_slot, attempts)` 请求；bootloader 校验请求与 upgrade journal 一致后，才原子更新 `boot.state`。用户态不能直接修改 boot.state 或启动尝试次数。
 
@@ -148,7 +148,7 @@ Prepared → Staged → PendingReboot → Booted → Committed
 | system app | `/System/slots/<slot>/Apps/system/<bundle-id>/<ver>/` | 写入非 active 槽位 | 切回 previous 槽位 |
 | 槽位 manifests | `/System/slots/<slot>/manifests/*.json` | 随组件更新写入非 active 槽位 | 切回 previous 槽位 |
 
-`/System` 槽位文件的原子性由 CoW 快照 + 目标树校验 + pending 提交保证：delta 只能写入已验证 `base_version`/`base_tree_hash` 的 CoW 快照，基线不匹配或目标树校验失败则丢弃快照并改用完整 package。写入非 active 槽位、完成最终目标文件树校验、通过 Ed25519 签名后才设置 pending；init 健康检查通过才提交，失败或看门狗超时由 bootloader 自动回 previous。**bootloader 挂载语义**：所选槽位的 `System/bin/`、`Apps/system/` 和 `manifests/` 被挂载为活动视图 `/System/bin/`、`/Apps/system/` 和 `/Config/manifests/`，因此 `system: true` app 与 kernel、系统库一起随槽位切换回滚，不需要单独的配置 journal。
+`/System` 槽位文件的原子性由 CoW 快照 + 目标树校验 + pending 提交保证：delta 只能写入已验证 `base_version`/`base_tree_hash` 的 CoW 快照，基线不匹配或目标树校验失败则丢弃快照并改用完整 package。写入非 active 槽位、完成最终目标文件树校验、通过 Ed25519 签名后才设置 pending；init 健康检查通过才提交，失败或看门狗超时由 bootloader 自动回 previous。**bootloader 挂载语义**：所选槽位的 `Apps/system/` 和 `manifests/` 被挂载为活动视图 `/Apps/system/` 和 `/Config/manifests/`，因此 `system: true` app 与 kernel、系统库一起随槽位切换回滚，不需要单独的配置 journal。
 
 槽位作用域与跨槽位共享的边界是关键：`/System` 文件随槽位原子切换，`/Config/fpm/` 持久化存储则需要显式快照/journal。两者通过同一 `update_id` 关联：`Committed` 时槽位提交与跨槽位存储提交必须都完成，任一失败则整体进入 `RolledBack`。
 

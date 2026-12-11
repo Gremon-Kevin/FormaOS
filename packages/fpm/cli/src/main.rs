@@ -162,7 +162,7 @@ fn main() -> ExitCode {
         .unwrap_or("fpm")
         .to_string();
     let mut raw = all.into_iter().skip(1).collect::<Vec<_>>();
-    // BusyBox 式多调用：/Apps/system/service 是 fpm 的硬链接，
+    // BusyBox 式多调用：/Apps/system/sysmgr/service 是 sysmgr 的硬链接，
     // argv[0]=="service" 时前缀默认就是 service 子命令。
     if invoked == "service" || invoked == "system" {
         raw.insert(0, invoked.clone());
@@ -675,7 +675,7 @@ fn system_service<'a>(
 
 fn cmd_service(args: &Args, values: &[String]) -> Result<()> {
     // 服务管理已迁移到 sysmgr；fpm 只保留兼容转发。
-    if let Some(status) = std::process::Command::new("/System/bin/sysmgr")
+    if let Some(status) = std::process::Command::new("/Apps/system/sysmgr/sysmgr")
         .args(values)
         .status()
         .ok()

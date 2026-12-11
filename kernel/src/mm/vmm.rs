@@ -545,13 +545,15 @@ pub use access::{
 };
 pub use cow::{clone_user_pd, cow_fault, ensure_user_writable, CowResult};
 pub use kernel::{
-    init, init_pat, map_kernel_aperture, unmap_kernel_aperture, map_phys_pages, map_physical_range, premap_high_map,
+    init, init_pat, map_kernel_aperture, unmap_kernel_aperture, map_phys_pages, map_physical_range,
+    map_physical_range_wc, premap_high_map,
     audit_table_refs, identity_restore, identity_unmap,    switch_kernel_pd, switch_pd,
 };
 pub use user::{
     create_user_pd, find_free_user_range, find_random_free_user_range, free_user_pd,
     lazy_alloc_user_page, map_user_frame, map_user_frame_uc, map_user_huge_frame, map_user_pages,
-    map_user_range_reserve, protect_user_pages, replace_user_frame, unmap_user_pages, user_pte_raw,
+    map_user_range_reserve, install_user_frame, install_user_huge_frame, protect_user_pages,
+    replace_user_frame, unmap_user_pages, user_pte_raw,
 };
 pub use swap::{drop_slot, pool_used_slots, reclaim_if_low, reclaim_stats, swap_in, swap_in_all, swap_out_pass, PTE_SWAPPED};
 

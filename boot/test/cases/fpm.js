@@ -34,7 +34,7 @@ module.exports = {
       }
       await sleep(2000);
 
-      // 镜像按 /System/bin 实际内容烘焙 registry，测试镜像与生产镜像条目数不同。
+      // 镜像按 /Apps/system 实际内容烘焙 registry，测试镜像与生产镜像条目数不同。
       const doctor = await send(vm, 'fpm doctor', /doctor: \d+\/\d+ healthy/);
       const summary = doctor.match(/doctor: (\d+)\/(\d+) healthy/);
       if (!summary || summary[1] !== summary[2] || summary[2] === '0') {

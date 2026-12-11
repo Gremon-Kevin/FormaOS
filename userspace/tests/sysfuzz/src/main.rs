@@ -22,7 +22,7 @@ fn run_child(seed: u64) -> ! {
         "/",
         "/no/such/path",
         "/State/temp/../../../../etc/passwd",
-        "/System/bin/hello",
+        "/Apps/system/tests/hello",
         "/dev/null",
         "relative",
     ];

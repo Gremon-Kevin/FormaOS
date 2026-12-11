@@ -1,0 +1,11 @@
+[package]
+name = "workbench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+libc = { path = "../../libs/libc" }
+log = "0.4"
+libsystem = { package = "libsystem-sys", path = "../../libs/libsystem/sys" }

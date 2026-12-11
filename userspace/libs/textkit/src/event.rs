@@ -71,16 +71,19 @@ impl Key {
         matches!(self, Key::Tab | Key::Ctrl(b'i'))
     }
 
+    /// 返回上一层：`Esc` / `Backspace` / `←`（0009 起 `←` 只做层级）。
     pub fn is_back(self) -> bool {
         matches!(self, Key::Esc | Key::Backspace | Key::Left)
     }
 
+    /// 主动作。`Space` 自 0009 起不再是 `Enter` 的别名。
     pub fn is_enter(self) -> bool {
-        matches!(self, Key::Enter | Key::Char(' '))
+        matches!(self, Key::Enter)
     }
 
+    /// 退出程序：`q` 自 0008 起不再退出。
     pub fn is_quit(self) -> bool {
-        matches!(self, Key::CtrlC | Key::Char('q'))
+        matches!(self, Key::CtrlC)
     }
 }
 

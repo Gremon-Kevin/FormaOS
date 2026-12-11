@@ -4,7 +4,7 @@
 
 ### 架构定位
 
-sysmgr 是 Forma 的服务管理器，是 `system: true` `privileged: true` 应用 bundle，独立 PID，由 init 看门狗监控。**（现状说明）** 当前仓库的 sysmgr 是 `/System/bin/sysmgr` 普通程序，服务表来自声明式配置文件（当前遗留路径 `/System/etc/services.conf`，设计目标为 `/Config/system/services.conf`），尚未作为 bundle 注册，也不支持四种服务类型/依赖图/ready 门控；下文描述该模块的**目标态**。它负责**运行时进程生命周期**——服务进程的启动、停止、重启、健康检查和就绪门控——与 FPM 的 pkg/system 域（安装时持久化状态）严格分工：
+sysmgr 是 Forma 的服务管理器，是 `system: true` 应用 bundle（`com.forma.sysmgr`，payload `/Apps/system/sysmgr/sysmgr`），独立 PID，由 init 监控并兜底重启。服务表来自声明式配置文件 `/Config/system/service.conf`；四种服务类型/依赖图/ready 门控是下文描述的**目标态**。它负责**运行时进程生命周期**——服务进程的启动、停止、重启、健康检查和就绪门控——与 FPM 的 pkg/system 域（安装时持久化状态）严格分工：
 
 | 域 | 二进制 | 生命周期 | 写入面 |
 |----|--------|----------|--------|
@@ -207,14 +207,14 @@ fpm service disable <name>              # 写 enabled=false 并停止
 ```
 
 **namespace 别名**：`fpm service <verb>` 与 `service <verb>` 等价。
-`/Apps/system/service` 是指向 `/System/bin/fpm` 的硬链接，二进制启动时按
-`argv[0] == "service"` 派发到 service namespace，前缀可省略。shell 的
-`/Config/system/shinit` 同时提供 `alias service='fpm service'`。
+`/Apps/system/sysmgr/service` 是 sysmgr 的硬链接，二进制启动时按
+`argv[0] == "service"` 直接进入服务查询 CLI，前缀可省略。shell 的
+`/Config/system/shinit` 同时提供 `alias service='sysmgr'`。
 
-系统服务以 `/Config/system/service.conf` 为准；纯 daemon 可执行文件位于
-`/State/services/`（`console`、`tty`、`login`、`netstack`、`usbdrv`），
-不在 `PATH`；不强行加 `d` 后缀。`sysmgr`/`devmgr` 是守护进程 + 管理界面一体，
-直接在 shell 运行只显示管理视图。
+系统服务以 `/Config/system/service.conf` 为准；纯 daemon 可执行文件位于各自的
+fpm bundle 目录 `/Apps/system/<name>/<name>`（`console`、`tty`、`login`、
+`netstack`、`usbdrv`），不在 `PATH`；不强行加 `d` 后缀。`sysmgr`/`devmgr` 是
+守护进程 + 管理界面一体，直接在 shell 运行只显示管理视图。
 
 `fpm service` 通过 `svc:ctl` 与 sysmgr 通信；`enable/disable` 同时更新
 service.conf 的 `enabled` 字段。没有 service.conf 的宿主/旧镜像才回退到

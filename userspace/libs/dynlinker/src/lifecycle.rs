@@ -3,7 +3,6 @@ use crate::os;
 
 use crate::{
     error::{LinkError, LinkResult},
-    diagnostic,
     symbol,
     types::{Image, PF_W, PF_X},
 };

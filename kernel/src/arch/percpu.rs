@@ -164,6 +164,17 @@ pub fn ucr3() -> u64 {
     unsafe { (*current_ptr()).ucr3 }
 }
 
+/// 本核 KPTI 入口栈顶（出口把 iret 帧复制到这里）。
+pub fn entry_top() -> u64 {
+    unsafe { (*current_ptr()).entry_top }
+}
+
+/// 中断/异常入口把硬件帧源指针暂存在 scratch_rax（见 idt_entry 的
+/// `mov gs:[0x30], rsp`）。仅用于坏帧取证。
+pub fn entry_src_rsp() -> u64 {
+    unsafe { (*current_ptr()).scratch_rax }
+}
+
 /// Allocate and freeze per-CPU slots before any AP can observe their address.
 /// The vector is never resized after publication because every CPU stores a
 /// direct GS-base pointer into its corresponding element.

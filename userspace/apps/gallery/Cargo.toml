@@ -1,0 +1,28 @@
+[package]
+name = "gallery"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+objectui-core = { path = "../../../../objectui/crates/objectui-core", default-features = false }
+objectui-forma = { path = "../../../../objectui/crates/objectui-forma" }
+# 画廊走的是完整 ObjectUI 栈：bridge（控制器暴露给 DSL）、dsl（语法）、
+# interp（AST → 控件树）、kit（控件库）、theme（明暗主题）。
+objectui = { path = "../../../../objectui/crates/objectui", default-features = false }
+objectui-bridge = { path = "../../../../objectui/crates/objectui-bridge" }
+objectui-dsl = { path = "../../../../objectui/crates/objectui-dsl" }
+objectui-interp = { path = "../../../../objectui/crates/objectui-interp", default-features = false }
+objectui-kit = { path = "../../../../objectui/crates/objectui-kit" }
+objectui-theme = { path = "../../../../objectui/crates/objectui-theme" }
+libc = { path = "../../libs/libc" }
+libsystem = { package = "libsystem-sys", path = "../../libs/libsystem/sys" }
+log = "0.4"
+
+[[bin]]
+name = "gallery"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

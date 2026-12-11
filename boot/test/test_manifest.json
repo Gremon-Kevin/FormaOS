@@ -19,6 +19,7 @@
   "packages": {
     "devmgr_tui": [],
     "sysmgr_tui": [],
+    "sysmgr_order": [],
     "boot": [],
     "dynamic": [],
     "dynamic_error": [],
@@ -33,6 +34,36 @@
     ],
     "hello": [
       "hello"
+    ],
+    "cstrtest": [
+      "cstrtest"
+    ],
+    "cstdiotest": [
+      "cstdiotest"
+    ],
+    "localetest": [
+      "localetest"
+    ],
+    "globtest": [
+      "globtest"
+    ],
+    "regextest": [
+      "regextest"
+    ],
+    "mathtest": [
+      "mathtest"
+    ],
+    "cxxhello": [
+      "cxxhello"
+    ],
+    "cxxstltest": [
+      "cxxstltest"
+    ],
+    "cxxiotest": [
+      "cxxiotest"
+    ],
+    "cxxtest": [
+      "cxxtest"
     ],
     "udrvprobe": [
       "udrvprobe"
@@ -62,11 +93,17 @@
       "fpm"
     ],
     "editor": [
-      "edit",
+      "editor",
       "ls",
       "cat"
     ],
+    "editor_highlight": [
+      "editor"
+    ],
     "config": [
+      "config"
+    ],
+    "textkit_tui": [
       "config"
     ],
     "forktest": [
@@ -132,6 +169,44 @@
     "ioqtest": [
       "ioqtest"
     ],
+    "wiretest": [
+      "wiretest"
+    ],
+    "forma-info": [
+      "forma-info"
+    ],
+    "svcrestart": [
+      "svcrestart"
+    ],
+    "wirecompd": [
+      "wiretest"
+    ],
+    "wirepaint": [
+      "wirepaint"
+    ],
+    "wirepair": [
+      "wirepair"
+    ],
+    "wirezorder": [
+      "wirezorder"
+    ],
+    "wiredamage": [
+      "wiredamage"
+    ],
+    "wiremove": [
+      "wiremove"
+    ],
+    "wireinput": [
+      "wireinput"
+    ],
+    "workbench": [
+      "wirepaint"
+    ],
+    "vktri": [],
+    "vkwindow": [],
+    "vktri3d": [],
+    "shaderprobe": [],
+    "gpucap": [],
     "fsmod": [
       "fsmod"
     ],
@@ -257,6 +332,11 @@
     ],
     "jitterprobe": [
       "jitterprobe"
-    ]
+    ],
+    "wineshape": [],
+    "winroles": [],
+  "winshell": ["winhold"],
+  "wiremaint": ["svcrestart"],
+  "terminal": []
   }
 }

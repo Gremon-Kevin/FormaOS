@@ -173,6 +173,145 @@ fn install_shared_system_pages(
     (installed, packed_installed)
 }
 
+/// 共享只读页预安装的运行时开关：默认开。内核在帧物理连续时用 2 MiB 大页
+/// 一次装上 512 页，非连续区段回落 4 KiB 逐页；两种粒度都只装只读段，
+/// 可写段仍私有拷贝。存在 /State/dynlinker.sharedpages.off 时关掉（对照实验）。
+///
+/// 注意：整机启动数字在这台机器上受宿主负载影响极大（同一配置实测 7.7–16.7 s），
+/// 判断收益要看单次装载的 `stream load ms` / `shared preinstall ms`，
+/// 不能看 WORKBENCH_AFTER_MS。
+fn preinstall_readonly_shared_enabled() -> bool {
+    static ENABLED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    match ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = os::open(b"/State/dynlinker.sharedpages.off\0", os::O_RDONLY) < 0;
+            ENABLED.store(
+                if on { 1 } else { 2 },
+                core::sync::atomic::Ordering::Relaxed,
+            );
+            on
+        }
+    }
+}
+
+/// 读之前先把只读段整页从内核共享页缓存映射进来（dyld shared cache 的
+/// `__TEXT` 做法）：省掉把几十 MB 文本段按 32 KiB 逐笔 redoxfs 事务读进来再
+/// 拷进私有的开销，而且这些页在所有进程间共享同一份物理内存。
+///
+/// 2026-12-08 记录：QEMU/TCG 上逐页装 4 KiB 共享 PTE 约 0.8 ms（24 MB 库
+/// ≈ 6000 页 ≈ 4.8 s），比"匿名缺页 + 24 MB 拷贝"的 0.5 s 还慢；改成
+/// 2 MiB 大页后一个 PDE 覆盖 512 页，整段十几笔 syscall 就装完，同时也把
+/// redoxfs 的反复读盘整段省掉（共享页来自内核文件页缓存，跨进程复用）。
+///
+/// 返回每个 PT_LOAD 段被覆盖的 (段内起点, 长度)；未覆盖或映射失败的段仍旧
+/// 走原来的读+拷贝，语义不变（共享页只是"跳过读"，不改变装载结果）。
+fn install_readonly_pages_shared(
+    path: &[u8],
+    base: u64,
+    phdrs: &[Phdr],
+) -> Vec<Option<(u64, u64)>> {
+    let mut covers: Vec<Option<(u64, u64)>> = alloc::vec![None; phdrs.len()];
+    if !(path.starts_with(b"/System/lib/") && path.last() == Some(&0)) {
+        return covers;
+    }
+    if !preinstall_readonly_shared_enabled() {
+        return covers;
+    }
+    let start_ts = crate::diagnostic::now_ms();
+    for (index, ph) in phdrs.iter().enumerate() {
+        if ph.typ != PT_LOAD || ph.flags & PF_W != 0 || ph.filesz == 0 {
+            continue;
+        }
+        if ph.off % PAGE_SIZE != ph.va % PAGE_SIZE {
+            continue;
+        }
+        // 段首/段尾的残页不碰(可能和相邻段共用页),只取中间整页。
+        let head = ph.va % PAGE_SIZE;
+        let Some(first) = PAGE_SIZE.checked_sub(head) else { continue };
+        if first >= ph.filesz {
+            continue;
+        }
+        let Some(file_end) = ph.off.checked_add(ph.filesz) else { continue };
+        // 只认一段连续合格页:共享页一旦映射进来,后续读循环就必须跳过这段,
+        // 否则私有拷贝会写进共享帧,把别的进程的文本段改坏。
+        let mut relative = first;
+        let mut file_page = match ph.off.checked_add(first) {
+            Some(value) => value,
+            None => continue,
+        };
+        while file_page
+            .checked_add(PAGE_SIZE)
+            .map_or(false, |end| end <= file_end)
+            && !shared_system_page_eligible(phdrs, file_page, ph.va + relative)
+        {
+            file_page += PAGE_SIZE;
+            relative += PAGE_SIZE;
+        }
+        let run_start = relative;
+        let mut run = 0u64;
+        while file_page
+            .checked_add(PAGE_SIZE)
+            .map_or(false, |end| end <= file_end)
+            && shared_system_page_eligible(phdrs, file_page, ph.va + run_start + run * PAGE_SIZE)
+        {
+            file_page += PAGE_SIZE;
+            run += 1;
+        }
+        if run == 0 {
+            continue;
+        }
+        let Some(address) = base
+            .checked_add(ph.va)
+            .and_then(|value| value.checked_add(run_start))
+        else {
+            continue;
+        };
+        // 内核批量上限 512 页/次(rtld_batch_validate),20 MB 的只读段因此
+        // 拆成 10 笔;必须连续安装成一段,否则读循环无法用单一区间跳过。
+        const BATCH_PAGES: u64 = 512;
+        let mut installed = 0u64;
+        let mut probe: i64 = -1;
+        while installed < run {
+            let batch = (run - installed).min(BATCH_PAGES);
+            let n = os::rtld_map_library_pages(
+                path,
+                address + installed * PAGE_SIZE,
+                ph.off + run_start + installed * PAGE_SIZE,
+                batch,
+            );
+            if probe < 0 {
+                probe = n as i64;
+            }
+            if n <= 0 {
+                break;
+            }
+            let n = (n as u64).min(batch);
+            installed += n;
+            if n < batch {
+                break;
+            }
+        }
+        if crate::diagnostic::debug_enabled() {
+            crate::diagnostic::report_u64(b"[dynlinker] shared probe n=", probe.max(0) as u64);
+            crate::diagnostic::report_u64(b"[dynlinker] shared probe want pages=", run);
+            crate::diagnostic::report_u64(b"[dynlinker] shared probe got pages=", installed);
+        }
+        if installed == 0 {
+            continue;
+        }
+        covers[index] = Some((run_start, installed * PAGE_SIZE));
+    }
+    if crate::diagnostic::debug_enabled() {
+        crate::diagnostic::report_ms(
+            b"[dynlinker] shared preinstall ms=",
+            crate::diagnostic::now_ms().saturating_sub(start_ts),
+        );
+    }
+    covers
+}
+
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     const INITIAL: [u32; 8] = [
         0x6a09_e667,
@@ -502,6 +641,7 @@ fn load_image_streaming(
         return Err(load_fail(b"mmap"));
     }
     let map_start = mapping as u64;
+    let load_ts = crate::diagnostic::now_ms();
     let base = match map_start.checked_sub(min) {
         Some(value) => value,
         None => {
@@ -517,37 +657,63 @@ fn load_image_streaming(
     // redoxfs 全价事务——128 KiB 分块 = 4 笔事务,此前 32 KiB 分块在
     // 4 KiB 分段内核下要 32 笔。字节更少省不了多少,交易数是唯一杠杆。
     let mut chunk = alloc::vec![0u8; 128 * 1024];
-    for ph in phdrs.iter().filter(|ph| ph.typ == PT_LOAD) {
+    // 只读段整页先从内核共享页缓存映射进来（见 install_readonly_pages_shared）：
+    // 24 MB 的 libobjectui_core.so 只需要几个 syscall 就把 .text 装好，剩下的
+    // 可写段、段首页/尾页、映射失败的区间照旧按 128 KiB 分块读。
+    let covers = if allow_shared {
+        install_readonly_pages_shared(path, base, &phdrs)
+    } else {
+        alloc::vec![None; phdrs.len()]
+    };
+    let mut shared_bytes = 0u64;
+    for (index, ph) in phdrs.iter().enumerate().filter(|(_, ph)| ph.typ == PT_LOAD) {
         let destination = base
             .checked_add(ph.va)
             .ok_or_else(|| load_fail(b"address-layout"))?;
-        if seek_at(fd as u32, io_base + ph.off).is_err() {
-            let _ = os::munmap(map_start, map_len);
-            let _ = os::close(fd as u32);
-            return Err(load_fail(b"seek"));
+        let cover = covers.get(index).copied().flatten();
+        if let Some((_, length)) = cover {
+            shared_bytes += length;
         }
-        let mut done = 0u64;
-        while done < ph.filesz {
-            let count = usize::try_from((ph.filesz - done).min(chunk.len() as u64)).unwrap();
-            let mut read_total = 0usize;
-            while read_total < count {
-                let read = os::read(fd as u32, &mut chunk[read_total..count]);
-                if read <= 0 {
-                    read_diag(
-                        read,
-                        io_base + ph.off + done + read_total as u64,
-                        count - read_total,
-                    );
-                    let _ = os::munmap(map_start, map_len);
-                    let _ = os::close(fd as u32);
-                    return Err(load_fail(b"read"));
+        let spans: [(u64, u64); 2] = match cover {
+            Some((start, length)) => [(0, start), (start + length, ph.filesz)],
+            None => [(0, ph.filesz), (0, 0)],
+        };
+        for (span_start, span_end) in spans {
+            if span_end <= span_start {
+                continue;
+            }
+            if seek_at(fd as u32, io_base + ph.off + span_start).is_err() {
+                let _ = os::munmap(map_start, map_len);
+                let _ = os::close(fd as u32);
+                return Err(load_fail(b"seek"));
+            }
+            let mut done = span_start;
+            while done < span_end {
+                let count = usize::try_from((span_end - done).min(chunk.len() as u64)).unwrap();
+                let mut read_total = 0usize;
+                while read_total < count {
+                    let read = os::read(fd as u32, &mut chunk[read_total..count]);
+                    if read <= 0 {
+                        read_diag(
+                            read,
+                            io_base + ph.off + done + read_total as u64,
+                            count - read_total,
+                        );
+                        let _ = os::munmap(map_start, map_len);
+                        let _ = os::close(fd as u32);
+                        return Err(load_fail(b"read"));
+                    }
+                    read_total += usize::try_from(read).map_err(|_| load_fail(b"read size"))?;
                 }
-                read_total += usize::try_from(read).map_err(|_| load_fail(b"read size"))?;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        chunk.as_ptr(),
+                        (destination + done) as *mut u8,
+                        count,
+                    );
+                }
+                done += count as u64;
             }
-            unsafe {
-                ptr::copy_nonoverlapping(chunk.as_ptr(), (destination + done) as *mut u8, count);
-            }
-            done += count as u64;
         }
         if ph.memsz > ph.filesz {
             unsafe {
@@ -560,7 +726,12 @@ fn load_image_streaming(
         }
     }
     let _ = os::close(fd as u32);
-    let (shared_pages, packed_pages) = if allow_shared {
+    if shared_bytes != 0 {
+        crate::diagnostic::report_u64(b"[dynlinker] shared readonly bytes=", shared_bytes);
+    }
+    // 已经整页共享过的只读段不再重复安装；走的是兜底（例如超过 2 MB 的段
+    // 在旧路径里被跳过），保持原来的语义。
+    let (shared_pages, packed_pages) = if allow_shared && shared_bytes == 0 {
         install_shared_system_pages(path, base, &phdrs, packed.map(|p| (p.offset, p.length)))
     } else {
         (0, 0)
@@ -598,6 +769,10 @@ fn load_image_streaming(
         }
     };
     image.name = path[..path.len().saturating_sub(1)].to_vec();
+    crate::diagnostic::report_ms(
+        b"[dynlinker] stream load ms=",
+        crate::diagnostic::now_ms().saturating_sub(load_ts),
+    );
     Ok(image)
 }
 
@@ -607,7 +782,9 @@ fn load_image(
     packed: Option<&PackedImage>,
     allow_shared: bool,
 ) -> LinkResult<Box<Image>> {
+    let load_ts = crate::diagnostic::now_ms();
     if expected_digest.is_none() {
+        crate::diagnostic::report_marker(b"[dynlinker] load path=stream\n");
         return load_image_streaming(
             path,
             packed.map(|p| PackedStreamSource { offset: p.offset, length: p.length }),
@@ -807,6 +984,10 @@ fn load_image(
     // the mapped image, not a second full-file allocation.
     image.digest = digest;
     image.name = path[..path.len().saturating_sub(1)].to_vec();
+    crate::diagnostic::report_ms(
+        b"[dynlinker] verified load ms=",
+        crate::diagnostic::now_ms().saturating_sub(load_ts),
+    );
     Ok(image)
 }
 

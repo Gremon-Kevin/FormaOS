@@ -23,7 +23,10 @@ fn mem_free_kb() -> u32 {
                     .and_then(|l| l.split_whitespace().nth(1)?.parse::<u32>().ok())
             })
             .unwrap_or(0);
-        if v != 0 {
+        // 0 = 读回空文件；<1024 KiB = 明显短读/截断（free_kb 必为 4 的
+        // 倍数，本机可用内存也不可能只有几 KiB）。两者都重试，避免把
+        // 一次瞬态短读误判成"帧泄漏"。
+        if v >= 1024 {
             return v;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

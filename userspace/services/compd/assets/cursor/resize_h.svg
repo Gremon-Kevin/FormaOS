@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26">
+  <!-- 左右缩放：热点在正中心 (13,13)。一条横轴 + 两端箭头。 -->
+  <path d="M3.2 13 H22.8 M3.2 13 L7.6 8.6 M3.2 13 L7.6 17.4
+           M22.8 13 L18.4 8.6 M22.8 13 L18.4 17.4"
+        fill="none" stroke="#f2f4f8" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M3.2 13 H22.8 M3.2 13 L7.6 8.6 M3.2 13 L7.6 17.4
+           M22.8 13 L18.4 8.6 M22.8 13 L18.4 17.4"
+        fill="none" stroke="#0b0d10" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

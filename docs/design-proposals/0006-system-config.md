@@ -80,7 +80,7 @@ KeyDef {
 | **fpm** | `/Config/fpm/*`、安装/升级时按 `.desc` 写 `/Config/*`、`/Config/manifests/*` | **会新增 config 不认识的文件和键** |
 | shadow / sudo | `/Config/accounts/*`、`sudoers`、`login.defs` | 各自有专用工具 |
 | 系统升级 | A/B 槽位内的 `/Config` 快照、`os-release`、服务配置 | 可能改变文件格式 |
-| 管理员/脚本 | 任何文件 | `edit`、`echo >`、部署脚本 |
+| 管理员/脚本 | 任何文件 | `editor`、`echo >`、部署脚本 |
 
 所以问题不是"没人统一写"，而是"工具太多，用户记不住哪个文件、哪个格式、哪个进程读"。
 
@@ -240,7 +240,7 @@ boot/test/cases/config.js     启动测试
 | 命令入口 | `/Apps/system/config` 加入系统 PATH；直接敲 `config`。不需要 `fpm run config`，也不在 `/System/bin` 放 shim；registry command 映射作为第二入口 |
 | 权限 | 用户态只写自己的 `~/.config`；系统变量需要 root + `fs:write:/Config/system` |
 | 卸载 | `system: true` 不可 `fpm remove`；**允许 `fpm disable`**，命令随即不可执行，`fpm enable com.forma.config` 恢复 |
-| 损坏/禁用 | 系统不依赖它；命令解析给出可读原因（禁用/损坏/需升级）；用 `fpm enable` / `fpm system upgrade` / 回滚修复，或直接用 `edit` 改文件 |
+| 损坏/禁用 | 系统不依赖它；命令解析给出可读原因（禁用/损坏/需升级）；用 `fpm enable` / `fpm system upgrade` / 回滚修复，或直接用 `editor` 改文件 |
 | 自更新 | 不做。版本永远由 fpm 管理，`config` 不碰自己的文件 |
 | 自身设置 | UI 语言/颜色等偏好放 `/Home/<user>/.config/config/settings.conf`，不进系统域 |
 
@@ -400,6 +400,11 @@ $ config net.dns 1.1.1.1
 
 ### 7.2 主菜单（root）
 
+> **0009 修订（2026-11-28）**：取消“主菜单 → 分类页”两层，改为**顶部 7 个分组
+> 页签 + 列表 + 字段详情**；`Tab` / `Shift-Tab` / `1`–`7` 切分组，`Enter` / `→`
+> 进详情，`←` 返回，`Esc` 清过滤。下面的主菜单草图已不再实现，交互以
+> `0009-textkit-interaction-redesign.md` §5.1 / §6.2 为准。
+
 下面展示的是**全屏 TUI 的屏幕内容**（实际运行时占满终端）：
 
 - 选中行**整行反显**，行首显示 `>`；方向键移动时反显跟着走。
@@ -459,7 +464,7 @@ $ config net.dns 1.1.1.1
  配置 › 用户变量                                  用户: user1
  ──────────────────────────────────────────────────────────────
    1  PATH       /Home/user1/bin:/Apps/system/coreutils:…   覆盖系统
-   2  EDITOR     /System/bin/edit                           用户
+   2  EDITOR     /System/bin/editor                        用户
    3  PAGER      （未设置）                                 继承系统
    4  添加变量
    5  删除变量
@@ -502,8 +507,8 @@ $ config net.dns 1.1.1.1
 ```text
 选择> 4
   变量名: EDITOR
-  值: /System/bin/edit
-  * 已添加：env.EDITOR = /System/bin/edit
+  值: /System/bin/editor
+  * 已添加：env.EDITOR = /System/bin/editor
 
 选择> 5
   删除哪个？编号或名称: 3
@@ -647,6 +652,10 @@ Phase 4 起 sysmgr 读取 `enabled`/`order`；页面按字段展示，可直接�
 
 ### 7.10 退出与应用
 
+> **0009 修订（2026-11-28）**：退出统一为 `Ctrl-C`；有暂存时弹确认框，默认
+> 焦点在“取消”，按钮文字为「放弃并退出 / 取消」。不再有 `[y]/[d]/[n]/[c]`
+> 四选一。保存用 `Ctrl-S`，撤销用 `Ctrl-Z`（默认取消），没有单独的“应用”步骤。
+
 ```text
 选择> 0
 
@@ -696,6 +705,8 @@ Phase 4 起 sysmgr 读取 `enabled`/`order`；页面按字段展示，可直接�
 
 ### 7.12 菜单帮助
 
+> **0009 修订**：帮助键为 `?`；`editor` 不设帮助快捷键（`Ctrl-H` 收不到）。
+
 ```text
  帮助
  ──────────────────────────────────────────────────────────────
@@ -744,7 +755,7 @@ env.PATH
 写入：
 
 ```text
-$ config env.EDITOR /System/bin/edit
+$ config env.EDITOR /System/bin/editor
 已写入 /Home/user1/.config/environment.conf: env.EDITOR 已设置
 提示：对新的登录会话生效。
 
@@ -1054,7 +1065,7 @@ $ config check
 - **支持的新增文件方式**：只有注册过的 pattern 才算。例如未来若定义
   `environment.d/*.conf` 为注册源，放进去的新文件会被识别；否则一律按外部文件处理。
 - 不扫描 `*.conf` 然后"猜格式"：那等于给任意文件做文本编辑，风险大于收益。
-- 用户想编辑外部文件：用 `edit`，或推动该文件的 owner 把它纳入注册源。
+- 用户想编辑外部文件：用 `editor`，或推动该文件的 owner 把它纳入注册源。
 
 ### 9.7 菜单运行期刷新
 
@@ -1106,7 +1117,7 @@ $ config check
 只防止"覆盖同一个键"：
 
 ```text
-$ config env.EDITOR /System/bin/edit
+$ config env.EDITOR /System/bin/editor
 错误  env.EDITOR 在读取后被其他写入者修改（当前 /System/bin/vi）。
 处理  重新执行；确认覆盖用 --force。
 退出码 1
@@ -1313,7 +1324,7 @@ menu 用伪 TTY 跑：进入 → 改用户变量 → 退出确认 → 新登录�
 | 管理员误改系统 PATH | 明确影响提示；用户变量可覆盖 |
 | 与 fpm 状态不一致 | config 不保存安装状态，只读展示 |
 | config 自身升级改变 schema | 文件带 `# schema = N`；高于工具则整文件只读，提示通过 fpm 升级；旧版本看到新键只读保留 |
-| config bundle 被禁用/损坏 | 系统不依赖；`fpm enable` / 升级 / 回滚恢复，或直接用 `edit` 改文件 |
+| config bundle 被禁用/损坏 | 系统不依赖；`fpm enable` / 升级 / 回滚恢复，或直接用 `editor` 改文件 |
 | 跨用户写越权 | 不授予 `fs:write:/Home`；只能写 `$SELF`，其他用户用 `sudo -u` |
 | 只读整个 `/Config` 包含 shadow | 只读不写；bundle 为系统签名 + privileged；不联网；外部页只展示摘要，不显示密码哈希 |
 | 菜单在窄终端错位 | 宽度自适应 + CJK 显示宽度 + `--ascii` |

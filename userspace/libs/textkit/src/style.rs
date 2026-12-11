@@ -145,6 +145,14 @@ impl Style {
         if self.reverse {
             out.push_str("\x1b[27m");
         }
+        // 前景/背景必须逐 span 复位，否则带底色的 span（选中行、活动页签）
+        // 会把颜色带到同一行的后续 span 上。
+        if self.fg != Color::Default {
+            out.push_str("\x1b[39m");
+        }
+        if self.bg != Color::Default {
+            out.push_str("\x1b[49m");
+        }
     }
 
     pub fn with_italic(mut self) -> Self {
@@ -203,6 +211,23 @@ pub struct Theme {
     pub button_danger: Style,
     pub input: Style,
     pub shade: Style,
+    pub syntax_keyword: Style,
+    pub syntax_string: Style,
+    pub syntax_comment: Style,
+    pub syntax_number: Style,
+    pub syntax_type: Style,
+    pub syntax_function: Style,
+    pub syntax_constant: Style,
+    pub syntax_key: Style,
+    pub syntax_heading: Style,
+    /// 括号配对高亮。
+    pub syntax_matched: Style,
+    /// 括号/分隔符染色。
+    pub syntax_bracket: Style,
+    /// 运算符。
+    pub syntax_operator: Style,
+    /// 标点（, ; . :）。
+    pub syntax_punct: Style,
 }
 
 impl Default for Theme {
@@ -217,8 +242,8 @@ impl Theme {
         let bar_bg = Color::Rgb(32, 40, 64);
         let dialog_bg = Color::Rgb(24, 30, 46);
         let accent = Color::Rgb(122, 162, 247);
-        let muted = Color::Rgb(139, 147, 167);
-        let border = Color::Rgb(59, 66, 97);
+        let muted = Color::Rgb(162, 170, 190);
+        let border = Color::Rgb(86, 96, 132);
         let selected_bg = Color::Rgb(47, 59, 92);
         Self {
             text: Style::new().fg(white),
@@ -249,7 +274,23 @@ impl Theme {
                 .bg(Color::Rgb(160, 48, 72))
                 .bold(),
             input: Style::new().fg(white).bg(Color::Rgb(18, 23, 36)),
-            shade: Style::new().fg(Color::Rgb(100, 108, 130)).dim(),
+            shade: Style::new().fg(Color::Rgb(140, 148, 170)),
+            syntax_keyword: Style::new().fg(Color::Rgb(198, 120, 221)).bold(),
+            syntax_string: Style::new().fg(Color::Rgb(158, 206, 106)),
+            syntax_comment: Style::new().fg(Color::Rgb(146, 154, 176)).italic(),
+            syntax_number: Style::new().fg(Color::Rgb(255, 158, 100)),
+            syntax_type: Style::new().fg(Color::Rgb(115, 201, 214)),
+            syntax_function: Style::new().fg(Color::Rgb(122, 162, 247)),
+            syntax_constant: Style::new().fg(Color::Rgb(224, 175, 104)),
+            syntax_key: Style::new().fg(Color::Rgb(125, 207, 255)),
+            syntax_heading: Style::new().fg(Color::Rgb(122, 162, 247)).bold().underline(),
+            syntax_matched: Style::new()
+                .fg(Color::Rgb(255, 224, 138))
+                .bg(Color::Rgb(74, 62, 20))
+                .bold(),
+            syntax_bracket: Style::new().fg(Color::Rgb(255, 199, 119)),
+            syntax_operator: Style::new().fg(Color::Rgb(137, 180, 250)),
+            syntax_punct: Style::new().fg(Color::Rgb(154, 163, 184)),
         }
     }
 
@@ -276,6 +317,19 @@ impl Theme {
             &mut theme.button,
             &mut theme.input,
             &mut theme.shade,
+            &mut theme.syntax_keyword,
+            &mut theme.syntax_string,
+            &mut theme.syntax_comment,
+            &mut theme.syntax_number,
+            &mut theme.syntax_type,
+            &mut theme.syntax_function,
+            &mut theme.syntax_constant,
+            &mut theme.syntax_key,
+            &mut theme.syntax_heading,
+            &mut theme.syntax_matched,
+            &mut theme.syntax_bracket,
+            &mut theme.syntax_operator,
+            &mut theme.syntax_punct,
         ] {
             style.fg = Color::Default;
             style.bg = Color::Default;
@@ -353,7 +407,8 @@ impl RenderMode {
         if self.ascii { '|' } else { '│' }
     }
 
+    /// 光标标记。`▸` 在控制台字体里缺字（渲染成方框），恒用 ASCII `>`。
     pub fn marker(self) -> &'static str {
-        if self.ascii { ">" } else { "▸" }
+        ">"
     }
 }

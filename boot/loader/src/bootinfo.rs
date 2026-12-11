@@ -18,12 +18,25 @@ pub const BOOT_INFO_KMODS_VALID: u64 = 1 << 3;
 pub const PIXEL_FORMAT_RGB: u32 = 0;
 pub const PIXEL_FORMAT_BGR: u32 = 1;
 
-/// Loader-private menu choice. It is intentionally not part of `BootInfo`.
+/// Loader-private menu choice (F12 菜单:GUI/TTY/VGA)。枚举本身不进
+/// `BootInfo`（避免两边枚举型漂移），选定值编码进 `loader_flags` bit4..5。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootTarget {
     Gui,
     Tty,
     Vga,
+}
+
+pub const BOOT_TARGET_SHIFT: u64 = 4;
+
+impl BootTarget {
+    pub const fn bits(self) -> u64 {
+        match self {
+            BootTarget::Gui => 0,
+            BootTarget::Tty => 1,
+            BootTarget::Vga => 2,
+        }
+    }
 }
 
 /// v4：forma-boot 交接的引导关键 .kmod（ahci/virtio_blk）。

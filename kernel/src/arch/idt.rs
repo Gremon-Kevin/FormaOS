@@ -8,6 +8,9 @@ mod setup;
 mod traps;
 
 pub use entry::code_ptr_valid;
+pub use entry::note_bad_ss;
+pub use entry::kti_iretq_addr;
+pub(crate) use traps::dump_entry_src;
 pub use entry::{TrapFrame, EPI_STAGE, LAST_TRAP_INT, LAST_TRAP_RIP};
 pub use setup::{init, init_syscall, load_on_ap};
 pub(crate) use setup::idt_range;

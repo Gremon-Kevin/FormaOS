@@ -482,6 +482,7 @@ fn notify(event: u32, ns_id: u32, kind: u32, name: &[u8], meta_len: usize) {
             data: payload.to_vec(),
             caps: alloc::vec![],
             band: 0,
+            sender: 0,
         };
         if crate::ipc::port::port_enqueue(port, msg).is_err() {
             stale.push(port);

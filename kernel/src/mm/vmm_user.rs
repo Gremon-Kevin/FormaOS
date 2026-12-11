@@ -716,6 +716,112 @@ pub fn replace_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: b
     true
 }
 
+/// 把已就绪的共享帧装进用户的**预留但尚未触碰**的虚拟页（demand paging 的
+/// 反向操作：由装载器主动提交页）。与 `replace_user_frame` 的唯一区别是
+/// 允许叶项本来不在（mmap 只建目录层、不装叶 PTE），这样 dynlinker 才能在
+/// 流式读取之前就把只读段整页接成共享页。
+///
+/// 已经被 PTE_KSHARED 大页覆盖的地址拒绝——那里不能再插 4 KiB 叶项。
+pub fn install_user_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool) -> bool {
+    if !pd.is_valid()
+        || virt % PAGE_SIZE as u64 != 0
+        || virt < USER_BASE
+        || virt >= USER_MAX
+        || frame & (PAGE_SIZE as u64 - 1) != 0
+    {
+        return false;
+    }
+    let displaced = unsafe {
+        (|| -> Option<Option<u64>> {
+            let pdpt = ensure_table(pd.phys, idx(virt, 4), 4)?;
+            let pdt = ensure_table(pdpt, idx(virt, 3), 3)?;
+            let pde = *(phys_win(pdt) as *const u64).add(idx(virt, 2));
+            if pde & PTE_HUGE != 0 {
+                return None;
+            }
+            let pt = ensure_table(pdt, idx(virt, 2), 2)?;
+            let pte_ref = (phys_win(pt) as *mut u64).add(idx(virt, 1));
+            let previous = *pte_ref;
+            if previous & PTE_KSHARED != 0 {
+                return None;
+            }
+            let mut flags = PTE_USER | PTE_PRESENT;
+            if !executable {
+                flags |= PTE_NX;
+            }
+            *pte_ref = frame | flags;
+            crate::pmm::inc_refcount(frame);
+            Some(if previous & PTE_PRESENT != 0 {
+                Some(previous & ADDR_MASK)
+            } else {
+                None
+            })
+        })()
+    };
+    let Some(previous) = displaced else {
+        return false;
+    };
+    if let Some(page) = previous {
+        if crate::pmm::dec_refcount(page) == 0 {
+            free_frame(page);
+        }
+    }
+    unsafe {
+        core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack));
+    }
+    true
+}
+
+/// 把一个 2 MiB 物理连续段装成用户**只读**大页（共享页缓存用）。
+///
+/// 与 `map_user_huge_frame`（GUI 共享缓冲用的可写巨大页）不同：这里的页只
+/// 承载 /System/lib 的只读段，必须不可写；可执行位跟随源 PT_LOAD。每 4 KiB
+/// 组成帧各取一次引用，unmap/release 时逐帧归还。
+pub fn install_user_huge_frame(pd: &UserPageDir, virt: u64, frame: u64, executable: bool) -> bool {
+    const HUGE: u64 = 2 * 1024 * 1024;
+    let Some(end) = virt.checked_add(HUGE) else { return false };
+    if !pd.is_valid()
+        || virt % HUGE != 0
+        || frame % HUGE != 0
+        || virt < USER_BASE
+        || end > USER_MAX
+    {
+        return false;
+    }
+    let installed = unsafe {
+        under_kern_pd(|| {
+            if !range_is_free(pd, virt, 512) {
+                return false;
+            }
+            let pdpt = match ensure_table(pd.phys, idx(virt, 4), 4) {
+                Some(table) => table,
+                None => return false,
+            };
+            let pdt = match ensure_table(pdpt, idx(virt, 3), 3) {
+                Some(table) => table,
+                None => return false,
+            };
+            let pde = (phys_win(pdt) as *mut u64).add(idx(virt, 2));
+            if *pde & PTE_PRESENT != 0 {
+                return false;
+            }
+            let mut flags = PTE_USER | PTE_SHM | PTE_HUGE | PTE_PRESENT;
+            if !executable {
+                flags |= PTE_NX;
+            }
+            *pde = frame | flags;
+            for page in 0..512 {
+                crate::pmm::inc_refcount(frame + page * PAGE_SIZE as u64);
+            }
+            true
+        })
+    };
+    if installed {
+        unsafe { core::arch::asm!("invlpg [{0}]", in(reg) virt, options(nostack)); }
+    }
+    installed
+}
+
 /// Find the first page-aligned unmapped range in a user address space.
 ///
 /// Callers keep ownership by mapping the returned range before releasing the

@@ -2,11 +2,7 @@
 members = ["usbdrv"]
 resolver = "2"
 
-[patch.crates-io]
-libc = { path = "../../userspace/libs/libc" }
-rustix = { path = "../../third_party/rustix" }
-nix = { path = "../../third_party/nix" }
-getrandom = { path = "../../third_party/getrandom-0.4.3" }
+# fork 依赖的 patch 统一在仓库根 .cargo/config.toml（相对路径），这里不重复声明。
 
 [profile.release]
 panic = "abort"

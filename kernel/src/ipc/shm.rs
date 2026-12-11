@@ -46,8 +46,12 @@ impl ShmAttrs {
 
 pub struct ShmRegion {
     pub id: u32,
-    /// Physical base address of the region.
+    /// Physical base address of the region. 0 for scattered regions (see
+    /// `scatter`); only valid when `scatter` is empty.
     pub phys: u64,
+    /// Scattered帧表：非空表示该区域不是一段连续物理内存，`phys` 无效，
+    /// 第 i 帧在 `scatter[i]`。只在连续分配失败时启用（见 `shm_create_with_attrs`）。
+    pub scatter: Vec<u64>,
     /// Size in bytes (rounded up to 4 KiB).
     pub size: u64,
     pub attrs: ShmAttrs,
@@ -75,6 +79,7 @@ impl ShmRegion {
         ShmRegion {
             id: 0,
             phys: 0,
+            scatter: Vec::new(),
             size: 0,
             attrs: ShmAttrs::default_for(0),
             refs: AtomicU32::new(0),
@@ -105,12 +110,14 @@ fn region_table(id: u32) -> &'static SpinLock<Vec<ShmRegion>> {
     &REGION_TABLES[(id as usize) % SHM_SHARDS]
 }
 
-/// 在锁内判定是否应释放物理帧。返回 (phys, frames) 表示需要归还 PMM。
+/// 在锁内判定是否应释放物理帧。返回待归还的帧清单：
+/// `(连续的 phys, frames, 散页表)`——散页表非空时 `phys` 无意义。
 /// 必须在持有 REGIONS 锁时调用。
-fn shm_try_free(r: &mut ShmRegion) -> Option<(u64, usize)> {
+fn shm_try_free(r: &mut ShmRegion) -> Option<(u64, usize, Vec<u64>)> {
     if r.refs.load(Ordering::Relaxed) == 0 && r.maps.load(Ordering::Relaxed) == 0 {
         r.used = false;
-        Some((r.phys, (r.size / 0x1000) as usize))
+        let frames = (r.size / 0x1000) as usize;
+        Some((r.phys, frames, core::mem::take(&mut r.scatter)))
     } else {
         None
     }
@@ -120,6 +127,14 @@ fn shm_try_free(r: &mut ShmRegion) -> Option<(u64, usize)> {
 /// additional references; release the ownership references before returning
 /// frames to the allocator.
 fn shm_free_frames(phys: u64, frames: usize) {
+    // §6.23：池内租借的整段连续帧不进通用分配器，只还租借标记。
+    if crate::pmm::scanout_arena_owns(phys) {
+        for i in 0..frames {
+            crate::pmm::dec_refcount(phys + (i * 0x1000) as u64);
+        }
+        crate::pmm::scanout_arena_free(phys, frames);
+        return;
+    }
     for i in 0..frames {
         let frame = phys + (i * 0x1000) as u64;
         // 只归还最后一个引用（镜像 vmm_user::unmap_user_pages 的 dec→free）。
@@ -129,6 +144,25 @@ fn shm_free_frames(phys: u64, frames: usize) {
             crate::pmm::free_frame(frame);
         }
     }
+}
+
+/// 归还一整个区域（连续或散页）。散页表非空时按帧表逐帧归还。
+fn shm_reclaim(phys: u64, frames: usize, scatter: Vec<u64>) {
+    if scatter.is_empty() {
+        shm_free_frames(phys, frames);
+    } else {
+        for frame in scatter {
+            if crate::pmm::dec_refcount(frame) == 0 {
+                crate::pmm::free_frame(frame);
+            }
+        }
+    }
+}
+
+/// 第 `i` 帧的物理地址（连续区域与散页区域统一入口）。
+#[inline]
+fn region_frame(phys: u64, scatter: &[u64], i: usize) -> u64 {
+    if scatter.is_empty() { phys + (i * 0x1000) as u64 } else { scatter[i] }
 }
 
 /// 释放一个映射引用；若引用与映射都归零，则归还物理帧。
@@ -146,8 +180,8 @@ fn shm_release_map(id: u32, pid: u32) {
             None => None,
         }
     };
-    if let Some((phys, frames)) = to_free {
-        shm_free_frames(phys, frames);
+    if let Some((phys, frames, scatter)) = to_free {
+        shm_reclaim(phys, frames, scatter);
     }
 }
 
@@ -166,20 +200,70 @@ pub fn shm_create_with_attrs(size: u64, attrs: ShmAttrs) -> Option<u32> {
     } else { ((size + 0xFFF) / 0x1000) as usize };
     // A huge-page request requires both 2-MiB physical alignment and a PDE
     // mapping. Regular regions keep the established 4-KiB path.
-    let phys = if attrs.huge_pages {
-        crate::pmm::alloc_kind(crate::pmm::FrameKind::HugeOnNode(
+    // `phys` 与 `scatter` 一荣俱荣：散页时 `phys == 0`、帧表逐帧记录。
+    let (phys, mut scatter): (u64, Vec<u64>) = if attrs.huge_pages {
+        let p = crate::pmm::alloc_kind(crate::pmm::FrameKind::HugeOnNode(
             frames / huge_frames,
             attrs.numa_node,
-        ))?
+        ))?;
+        (p, Vec::new())
     } else {
-        crate::pmm::alloc_kind(crate::pmm::FrameKind::ContigOnNode(frames, attrs.numa_node))?
+        // 连续 4-KiB 段的分配带三级回退。现场（2026-12-09，纯 virtio-gpu、
+        // 1G 内存）：workbench 首个 1920×1080 帧缓冲（2028 帧 ≈ 8.29MB）拿不到，
+        // 而 `[SHM] free frames=0x2f85a / largest run=0x7c9` 说明还有 760MB 空闲、
+        // 最大连续段 1993 帧——只差 35 帧，纯碎片化。
+        let contiguous =
+            crate::pmm::alloc_kind(crate::pmm::FrameKind::ContigOnNode(frames, attrs.numa_node))
+                .or_else(|| crate::pmm::alloc_kind(crate::pmm::FrameKind::Contig(frames)))
+                .or_else(|| {
+                    crate::pmm::alloc_kind(crate::pmm::FrameKind::ContigBelow(frames, 0x1_0000_0000))
+                })
+                // §6.23：碎片化之后启动期留下的 scanout 连续池是唯一还能
+                // 给出整段连续物理的地方（scanout 直挂要求 phys 连续）。
+                .or_else(|| crate::pmm::scanout_arena_alloc(frames));
+        match contiguous {
+            Some(p) => (p, Vec::new()),
+            None => {
+                // 碎片化回退：逐帧分配，帧表随区域保存。用户态映射本来就是
+                // 逐帧 `map_user_frame`，所以对上层的唯一差别是"物理不连续"，
+                // 虚拟地址仍然线性，程序无感。
+                let (free, largest) = crate::pmm::free_run_summary();
+                crate::idt::serial_hex_line("[SHM] contig fail frames=", frames as u64);
+                crate::idt::serial_hex_line("[SHM] free frames=", free as u64);
+                crate::idt::serial_hex_line("[SHM] largest run frames=", largest as u64);
+                let mut list: Vec<u64> = Vec::new();
+                if list.try_reserve(frames).is_err() {
+                    return None;
+                }
+                while list.len() < frames {
+                    match crate::pmm::alloc_kind(crate::pmm::FrameKind::Any) {
+                        Some(p) => list.push(p),
+                        None => {
+                            for f in list {
+                                if crate::pmm::dec_refcount(f) == 0 {
+                                    crate::pmm::free_frame(f);
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
+                crate::idt::serial_hex_line("[SHM] scatter fallback frames=", frames as u64);
+                (0, list)
+            }
+        }
     };
-    for i in 0..frames { crate::pmm::inc_refcount(phys + (i * 0x1000) as u64); }
+    if scatter.is_empty() {
+        for i in 0..frames { crate::pmm::inc_refcount(region_frame(phys, &[], i)); }
+    } else {
+        for f in 0..frames { crate::pmm::inc_refcount(scatter[f]); }
+    }
     let id = alloc_shm_id();
     let mut g = region_table(id).lock();
     if let Some(r) = g.iter_mut().find(|r| !r.used) {
         r.id = id;
         r.phys = phys;
+        r.scatter = scatter.clone();
         r.size = (frames as u64) * 0x1000;
         r.attrs = attrs;
         r.refs.store(1, Ordering::Relaxed);
@@ -190,12 +274,13 @@ pub fn shm_create_with_attrs(size: u64, attrs: ShmAttrs) -> Option<u32> {
     }
     if g.try_reserve(1).is_err() {
         drop(g);
-        shm_free_frames(phys, frames);
+        shm_reclaim(phys, frames, scatter);
         return None;
     }
     let mut r = ShmRegion::empty();
     r.id = id;
     r.phys = phys;
+    r.scatter = scatter;
     r.size = (frames as u64) * 0x1000;
     r.attrs = attrs;
     r.refs.store(1, Ordering::Relaxed);
@@ -229,12 +314,13 @@ pub fn shm_close(id: u32) {
             None => None,
         }
     };
-    if let Some((phys, frames)) = to_free {
-        shm_free_frames(phys, frames);
+    if let Some((phys, frames, scatter)) = to_free {
+        shm_reclaim(phys, frames, scatter);
     }
 }
 
 /// Return (phys_base, size_bytes) for an allocated region.
+/// 散页区域的物理基址不成立，返回 0（调用方据此判定"不可直接当 DMA 缓冲"）。
 pub fn shm_attrs(id: u32) -> Option<(u64, u64)> {
     let g = region_table(id).lock();
     g.iter()
@@ -245,6 +331,16 @@ pub fn shm_attrs(id: u32) -> Option<(u64, u64)> {
 pub fn shm_attrs_extended(id: u32) -> Option<(u64, u64, ShmAttrs)> {
     let g = region_table(id).lock();
     g.iter().find(|r| r.used && r.id == id).map(|r| (r.phys, r.size, r.attrs))
+}
+
+/// §6.23：把一块 shm 当作**外部扫描源**时需要的物理信息。
+/// 返回 `(连续物理基址, 字节数, 是否散页)`；散页时基址为 0（当前只支持连续，
+/// 客户端缓冲走 `SYS_SHM_CREATE` 默认就是连续分配）。
+pub fn shm_scanout_phys(id: u32) -> Option<(u64, u64, bool)> {
+    let g = region_table(id).lock();
+    g.iter()
+        .find(|r| r.used && r.id == id)
+        .map(|r| (if r.scatter.is_empty() { r.phys } else { 0 }, r.size, !r.scatter.is_empty()))
 }
 
 /// Map a ShmRegion into the current process's address space.
@@ -296,10 +392,10 @@ pub fn shm_map_current(id: u32, addr_hint: u64) -> u64 {
         }
         return 0;
     }
-    let (phys, size, huge) = {
+    let (phys, size, huge, scatter) = {
         let g = region_table(id).lock();
         match g.iter().find(|r| r.used && r.id == id) {
-            Some(r) => (r.phys, r.size, r.attrs.huge_pages),
+            Some(r) => (r.phys, r.size, r.attrs.huge_pages, r.scatter.clone()),
             None => {
                 shm_release_map(id, pid);
                 return 0;
@@ -334,10 +430,10 @@ pub fn shm_map_current(id: u32, addr_hint: u64) -> u64 {
             }
         }
     } else {
-    // Map each frame individually.
+    // Map each frame individually（散页区域按帧表取物理页）。
     for i in 0..frames {
         let virt = va + (i as u64) * 0x1000;
-        let frame = phys + (i as u64) * 0x1000;
+        let frame = region_frame(phys, &scatter, i);
         if !crate::vmm::map_user_frame(&pd, virt, frame, false) {
             for j in 0..i {
                 let v = va + (j as u64) * 0x1000;
@@ -392,7 +488,8 @@ pub fn shm_unmap_current(id: u32) -> bool {
 /// this pass releases only the IPC region's mapping lifetime, so a closed
 /// descriptor cannot keep a region permanently allocated after process exit.
 pub fn shm_release_process_mappings(pid: u32) {
-    let mut reclaim = Vec::new();
+    // reclaim 元素： (连续 phys, frames, 散页表)
+    let mut reclaim: Vec<(u64, usize, Vec<u64>)> = Vec::new();
     for table in &REGION_TABLES {
         let mut g = table.lock();
         for region in g.iter_mut().filter(|r| r.used) {
@@ -407,8 +504,8 @@ pub fn shm_release_process_mappings(pid: u32) {
             }
         }
     }
-    for (phys, frames) in reclaim {
-        shm_free_frames(phys, frames);
+    for (phys, frames, scatter) in reclaim {
+        shm_reclaim(phys, frames, scatter);
     }
 }
 
@@ -430,10 +527,16 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
 
     // H-55：先在不持区域锁（level 5）时读快照并分配（PMM = level 3），
     // 锁内只复核/换指针/拷贝，杜绝 level 5 → level 3 的锁序反转。
-    let (old_phys, cur_size, huge, node) = {
+    let (old_phys, cur_size, huge, node, scattered) = {
         let g = region_table(id).lock();
         match g.iter().find(|r| r.used && r.id == id) {
-            Some(r) => (r.phys, r.size, r.attrs.huge_pages, r.attrs.numa_node),
+            Some(r) => (
+                r.phys,
+                r.size,
+                r.attrs.huge_pages,
+                r.attrs.numa_node,
+                !r.scatter.is_empty(),
+            ),
             None => return Err(EBADF),
         }
     };
@@ -442,6 +545,90 @@ pub fn shm_resize(id: u32, new_size: u64) -> Result<(), i32> {
     }
     let old_frames = (cur_size / 0x1000) as usize;
     let new_frames = (rounded / 0x1000) as usize;
+
+    // 散页区域（连续分配失败时的回退形态）：增长=尾部追加散帧、缩短=尾部
+    // 弹帧，都**不搬内容**（原帧原地保留），比连续块那次"新块+拷贝"更省。
+    if scattered {
+        if new_frames == old_frames {
+            let mut g = region_table(id).lock();
+            let r = match g.iter_mut().find(|r| r.used && r.id == id) {
+                Some(r) => r,
+                None => return Err(EBADF),
+            };
+            if r.maps.load(Ordering::Relaxed) != 0 {
+                return Err(EBUSY);
+            }
+            r.size = rounded;
+            return Ok(());
+        }
+        if new_frames > old_frames {
+            let mut add: Vec<u64> = Vec::new();
+            if add.try_reserve(new_frames - old_frames).is_err() {
+                return Err(ENOMEM);
+            }
+            while add.len() < new_frames - old_frames {
+                match crate::pmm::alloc_kind(crate::pmm::FrameKind::Any) {
+                    Some(p) => {
+                        crate::pmm::inc_refcount(p);
+                        add.push(p);
+                    }
+                    None => {
+                        for f in add {
+                            if crate::pmm::dec_refcount(f) == 0 {
+                                crate::pmm::free_frame(f);
+                            }
+                        }
+                        return Err(ENOMEM);
+                    }
+                }
+            }
+            let adopted = {
+                let mut g = region_table(id).lock();
+                match g.iter_mut().find(|r| r.used && r.id == id) {
+                    Some(r)
+                        if r.maps.load(Ordering::Relaxed) == 0
+                            && r.scatter.len() == old_frames
+                            && r.size == cur_size =>
+                    {
+                        r.scatter.extend(add.drain(..));
+                        r.size = rounded;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !adopted {
+                for f in add {
+                    if crate::pmm::dec_refcount(f) == 0 {
+                        crate::pmm::free_frame(f);
+                    }
+                }
+                return Err(EBUSY);
+            }
+            return Ok(());
+        }
+        let tail = {
+            let mut g = region_table(id).lock();
+            let r = match g.iter_mut().find(|r| r.used && r.id == id) {
+                Some(r) => r,
+                None => return Err(EBADF),
+            };
+            if r.maps.load(Ordering::Relaxed) != 0 {
+                return Err(EBUSY);
+            }
+            if r.scatter.len() != old_frames || r.size != cur_size {
+                return Err(EBUSY);
+            }
+            r.size = rounded;
+            r.scatter.split_off(new_frames)
+        };
+        for f in tail {
+            if crate::pmm::dec_refcount(f) == 0 {
+                crate::pmm::free_frame(f);
+            }
+        }
+        return Ok(());
+    }
 
     if new_frames == old_frames {
         let mut g = region_table(id).lock();
@@ -687,6 +874,7 @@ mod tests {
             let r = &mut g[idx];
             r.id = id;
             r.phys = phys;
+            r.scatter.clear();
             r.size = size;
             r.refs.store(1, Ordering::Relaxed);
             r.maps.store(0, Ordering::Relaxed);

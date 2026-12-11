@@ -790,8 +790,7 @@ fn cli_main(cmd: &str, arg: Option<&str>) {
                 "unbind" => 1,
                 _ => 2,
             };
-            let mut msg = String::new();
-            apply_device_op(dev, op, &mut msg);
+            let msg = apply_device_op(dev, op).unwrap_or_else(|error| error);
             cli_out(msg.as_bytes());
             cli_out(b"\n");
         }
@@ -951,7 +950,6 @@ enum DevPage {
     Namespace,
     Device(String),
     Kmod(String),
-    Help,
 }
 
 fn dstr(buf: &[u8]) -> String {
@@ -1034,10 +1032,9 @@ fn dev_service_ctl(action: &str, name: &str) -> Result<(), String> {
     if rc < 0 { Err(format!("控制请求失败 ({rc})")) } else { Ok(()) }
 }
 
-fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
+fn apply_device_op(dev: &DevView, op: usize) -> Result<String, String> {
     if unsafe { libc::geteuid() } != 0 {
-        *message = "只读：该操作需要 root".to_string();
-        return;
+        return Err("只读：该操作需要 root".to_string());
     }
     if dev.kernel {
         let mut raw = [0u8; 32];
@@ -1050,25 +1047,23 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
                 _ => libsystem::api::kmod_reset(raw.as_ptr() as *const libc::c_char),
             }
         };
-        if rc < 0 {
-            *message = format!(
+        return if rc < 0 {
+            Err(format!(
                 "{} {} failed err={}",
                 ["bind", "unbind", "reset"][op],
                 dev.name,
                 -rc
-            );
+            ))
         } else {
-            *message = format!("{} {} ok", ["bind", "unbind", "reset"][op], dev.name);
-        }
-        return;
+            Ok(format!("{} {} ok", ["bind", "unbind", "reset"][op], dev.name))
+        };
     }
     let bound = binding_for(&dev.name);
     let service = bound
         .clone()
         .or_else(|| ondemand_for_class(dev.class));
     let Some(service) = service else {
-        *message = format!("没有 bindclass={} 的驱动服务", dev_class_name(dev.class));
-        return;
+        return Err(format!("没有 bindclass={} 的驱动服务", dev_class_name(dev.class)));
     };
     let result = match op {
         0 => {
@@ -1105,13 +1100,12 @@ fn apply_device_op(dev: &DevView, op: usize, message: &mut String) {
         // claim）。与内置 personality 同一套策略接口，只是粒度是类。
         grant_class_for(dev.class, &service);
         if let Err(e) = set_binding(&dev.name, &service) {
-            *message = e;
-            return;
+            return Err(e);
         }
     }
     match result {
-        Ok(()) => *message = format!("{} {}", ["bind", "unbind", "reset"][op], service),
-        Err(e) => *message = e,
+        Ok(()) => Ok(format!("{} {}", ["bind", "unbind", "reset"][op], service)),
+        Err(e) => Err(e),
     }
 }
 
@@ -1239,10 +1233,9 @@ fn load_namespace_tui() -> Vec<NsView> {
 
 
 
-fn apply_kmod_op(name: &str, op: usize, message: &mut String) {
+fn apply_kmod_op(name: &str, op: usize) -> Result<String, String> {
     if unsafe { libc::geteuid() } != 0 {
-        *message = "只读：该操作需要 root".to_string();
-        return;
+        return Err("只读：该操作需要 root".to_string());
     }
     let mut raw = [0u8; 32];
     let n = name.len().min(31);
@@ -1254,10 +1247,11 @@ fn apply_kmod_op(name: &str, op: usize, message: &mut String) {
             libsystem::api::kmod_unload(raw.as_ptr() as *const libc::c_char)
         }
     };
+    let verb = if op == 0 { "kmod-load" } else { "kmod-unload" };
     if rc < 0 {
-        *message = format!("{} failed err={}", if op == 0 { "kmod-load" } else { "kmod-unload" }, -rc);
+        Err(format!("{verb} failed err={}", -rc))
     } else {
-        *message = format!("{} ok", if op == 0 { "kmod-load" } else { "kmod-unload" });
+        Ok(format!("{verb} ok"))
     }
 }
 

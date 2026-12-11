@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+pub mod auth;
+
 pub const SYSTEM_ENV: &str = "/Config/system/environment.conf";
 pub const SERVICE_CONF: &str = "/Config/system/service.conf";
 pub const NETWORK_CONF: &str = "/Config/system/network.conf";
@@ -291,7 +293,7 @@ const DEFAULT_ENV: &[(&str, &str)] = &[
         "LS_COLORS",
         "di=1;34:ln=1;36:so=1;35:pi=33:ex=1;32:bd=1;33:cd=1;33:su=37;41:sg=30;43:tw=30;42:ow=34;42:st=37;44",
     ),
-    ("PATH", "/Apps/system/tests:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/service:/System/bin"),
+    ("PATH", "/Apps/system/sh:/Apps/system/sysmgr:/Apps/system/zsh:/Apps/system/fpm:/Apps/system/devmgr:/Apps/system/sudo:/Apps/system/su:/Apps/system/diskutils:/Apps/system/coreutils:/Apps/system/shadow:/Apps/system/tools:/Apps/system/config:/Apps/system/tests"),
     ("RUST_BACKTRACE", "1"),
     ("TERM", "xterm-256color"),
     ("TERMINFO", "/System/share/terminfo"),
@@ -1641,6 +1643,835 @@ fn distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// 工具配置文件（config 统一“统摄”，TUI 与批处理共用同一接口）。
+///
+/// 这里只登记**行可编辑**的纯文本文件；二进制/派生文件（terminfo、
+/// registry.db、kmods.manifest）不登记，避免误写。
+pub struct ToolFile {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub owner: &'static str,
+    pub path: &'static str,
+    /// false = 只读展示（写入请用归属工具）。
+    pub writable: bool,
+}
+
+pub const TOOL_FILES: &[ToolFile] = &[
+    ToolFile {
+        id: "fpm-sources",
+        name: "fpm 源",
+        owner: "fpm",
+        path: FPM_SOURCES,
+        writable: true,
+    },
+    ToolFile {
+        id: "accounts",
+        name: "账号",
+        owner: "login/shadow",
+        path: ACCOUNTS_PASSWD,
+        writable: true,
+    },
+    ToolFile {
+        id: "shadow",
+        name: "口令影子",
+        owner: "login/shadow",
+        path: "/Config/accounts/shadow",
+        writable: true,
+    },
+    ToolFile {
+        id: "group",
+        name: "用户组",
+        owner: "login/shadow",
+        path: "/Config/accounts/group",
+        writable: true,
+    },
+    ToolFile {
+        id: "fpm-boot",
+        name: "fpm 启动槽位",
+        owner: "fpm",
+        path: FPM_BOOT,
+        writable: true,
+    },
+    ToolFile {
+        id: "fpm-trust",
+        name: "fpm 信任根",
+        owner: "fpm",
+        path: FPM_TRUST,
+        writable: false,
+    },
+    ToolFile {
+        id: "sudoers",
+        name: "sudo 授权",
+        owner: "sudo",
+        path: "/Config/system/sudoers",
+        writable: true,
+    },
+    ToolFile {
+        id: "devmgr-bindings",
+        name: "设备绑定",
+        owner: "devmgr",
+        path: "/State/devmgr/bindings",
+        writable: true,
+    },
+];
+
+pub fn tool_file(id: &str) -> Option<&'static ToolFile> {
+    TOOL_FILES.iter().find(|tool| tool.id == id)
+}
+
+/// 读取工具配置文件的全部行（保留空行与注释）。
+pub fn tool_read(id: &str) -> Result<Vec<String>, String> {
+    let tool = tool_file(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    match std::fs::read_to_string(tool.path) {
+        Ok(text) => Ok(text.lines().map(str::to_string).collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// 校验一行被替换后的内容。空行表示删除该行。
+pub fn tool_validate(id: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    match id {
+        "fpm-sources" => {
+            let fields: Vec<&str> = text.split_whitespace().collect();
+            if fields.len() < 2 {
+                return Err("格式：<名称> <类型> <位置> [优先级]".to_string());
+            }
+            if fields.iter().any(|field| field.len() > 63) {
+                return Err("字段超过 63 字符".to_string());
+            }
+            Ok(())
+        }
+        "accounts" => {
+            let fields: Vec<&str> = text.split(':').collect();
+            if fields.len() < 7 {
+                return Err("格式：name:passwd:uid:gid:gecos:home:shell（7 段）".to_string());
+            }
+            if fields[2].parse::<u32>().is_err() || fields[3].parse::<u32>().is_err() {
+                return Err("uid/gid 必须是数字".to_string());
+            }
+            Ok(())
+        }
+        "sudoers" => {
+            if text.trim_start().starts_with('#') {
+                return Ok(());
+            }
+            if text.split_whitespace().count() < 2 {
+                return Err("格式：<用户> <主机>=<命令> 或 # 注释".to_string());
+            }
+            Ok(())
+        }
+        "devmgr-bindings" => {
+            if !text.contains('=') {
+                return Err("格式：<设备>=<服务>".to_string());
+            }
+            Ok(())
+        }
+        _ => Err(format!("未知工具配置 '{id}'")),
+    }
+}
+
+/// 把第 `index` 行替换成 `text`（空字符串 = 删除该行），并写回文件。
+/// TUI 的暂存保存与 `config tool set` 都走这里。
+pub fn tool_set_line(id: &str, index: usize, text: &str) -> Result<(), String> {
+    let tool = tool_file(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    tool_validate(id, text)?;
+    let mut lines = tool_read(id)?;
+    let text = text.trim_end();
+    if index >= lines.len() {
+        if !text.is_empty() {
+            lines.push(text.to_string());
+        }
+    } else if text.is_empty() {
+        lines.remove(index);
+    } else {
+        lines[index] = text.to_string();
+    }
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    write_atomic(tool.path, &body, 0o644)
+}
+
+/// 工具配置的字段定义（TUI 列与 CLI 字段名共用）。
+pub struct ToolField {
+    pub key: &'static str,
+    pub label: &'static str,
+}
+
+/// 分隔方式：决定一行如何拆成字段。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolSep {
+    /// 空白分隔（fpm 源）。
+    Space,
+    /// 冒号分隔（passwd）。
+    Colon,
+    /// 第一个 `=` 分隔（设备绑定）。
+    Eq,
+    /// `key = value`（通用 .conf，保留分隔符两侧空白）。
+    Kv,
+    /// `用户 主机=命令`（sudoers）。
+    Sudo,
+}
+
+pub struct ToolSchema {
+    pub sep: ToolSep,
+    pub fields: &'static [ToolField],
+}
+
+pub const FPM_FIELDS: &[ToolField] = &[
+    ToolField { key: "name", label: "名称" },
+    ToolField { key: "type", label: "类型" },
+    ToolField { key: "location", label: "位置" },
+    ToolField { key: "priority", label: "优先级" },
+    ToolField { key: "enabled", label: "启用" },
+];
+pub const ACCOUNT_FIELDS: &[ToolField] = &[
+    ToolField { key: "name", label: "用户" },
+    ToolField { key: "passwd", label: "口令" },
+    ToolField { key: "uid", label: "uid" },
+    ToolField { key: "gid", label: "gid" },
+    ToolField { key: "gecos", label: "备注" },
+    ToolField { key: "home", label: "主目录" },
+    ToolField { key: "shell", label: "shell" },
+];
+
+pub const SUDO_FIELDS: &[ToolField] = &[
+    ToolField { key: "user", label: "用户" },
+    ToolField { key: "hosts", label: "主机" },
+    ToolField { key: "command", label: "命令" },
+];
+
+pub const BINDING_FIELDS: &[ToolField] = &[
+    ToolField { key: "device", label: "设备" },
+    ToolField { key: "service", label: "驱动服务" },
+];
+
+pub const SHADOW_FIELDS: &[ToolField] = &[
+    ToolField { key: "name", label: "用户" },
+    ToolField { key: "passwd", label: "hash" },
+    ToolField { key: "lastchg", label: "最后修改" },
+    ToolField { key: "min", label: "最短" },
+    ToolField { key: "max", label: "最长" },
+    ToolField { key: "warn", label: "告警" },
+    ToolField { key: "inactive", label: "失效" },
+    ToolField { key: "expire", label: "过期" },
+    ToolField { key: "reserved", label: "保留" },
+];
+
+pub const GROUP_FIELDS: &[ToolField] = &[
+    ToolField { key: "name", label: "组名" },
+    ToolField { key: "passwd", label: "口令" },
+    ToolField { key: "gid", label: "gid" },
+    ToolField { key: "members", label: "成员" },
+];
+
+/// 通用 `key = value` / `KEY=VALUE` 配置（未被专用分组接管的 .conf）。
+pub const KV_FIELDS: &[ToolField] = &[
+    ToolField { key: "key", label: "键" },
+    ToolField { key: "value", label: "值" },
+];
+
+/// fpm 信任根（JSON，只读展示）。
+pub const TRUST_FIELDS: &[ToolField] = &[
+    ToolField { key: "key_id", label: "key_id" },
+    ToolField { key: "role", label: "角色" },
+    ToolField { key: "epoch", label: "epoch" },
+    ToolField { key: "public_key", label: "公钥" },
+];
+
+pub fn tool_schema(id: &str) -> Option<ToolSchema> {
+    Some(match id {
+        "fpm-sources" => ToolSchema { sep: ToolSep::Space, fields: FPM_FIELDS },
+        "accounts" => ToolSchema { sep: ToolSep::Colon, fields: ACCOUNT_FIELDS },
+        "shadow" => ToolSchema { sep: ToolSep::Colon, fields: SHADOW_FIELDS },
+        "group" => ToolSchema { sep: ToolSep::Colon, fields: GROUP_FIELDS },
+        "sudoers" => ToolSchema { sep: ToolSep::Sudo, fields: SUDO_FIELDS },
+        "devmgr-bindings" => ToolSchema { sep: ToolSep::Eq, fields: BINDING_FIELDS },
+        "fpm-trust" => ToolSchema { sep: ToolSep::Kv, fields: TRUST_FIELDS },
+        _ => return None,
+    })
+}
+
+/// 未登记专用 schema 的 `.conf` 按 key=value 处理（两端去空白）。
+pub fn tool_schema_or_kv(id: &str) -> Option<ToolSchema> {
+    if let Some(schema) = tool_schema(id) {
+        return Some(schema);
+    }
+    tool_file(id).map(|_| ToolSchema { sep: ToolSep::Kv, fields: KV_FIELDS })
+}
+
+/// 工具配置的一条记录。
+pub struct ToolEntry {
+    /// 文件中的 0 基行号（写回时用它定位）。
+    pub line: usize,
+    pub fields: Vec<String>,
+}
+
+fn split_fields(sep: ToolSep, text: &str) -> Option<Vec<String>> {
+    let text = text.trim_end();
+    if text.trim().is_empty() || text.trim_start().starts_with('#') {
+        return None;
+    }
+    Some(match sep {
+        ToolSep::Space => text.split_whitespace().map(str::to_string).collect(),
+        ToolSep::Colon => text.split(':').map(str::to_string).collect(),
+        ToolSep::Eq => {
+            let (key, value) = text.split_once('=')?;
+            vec![key.trim().to_string(), value.trim().to_string()]
+        }
+        ToolSep::Kv => {
+            let (key, value) = text.split_once('=')?;
+            vec![key.trim().to_string(), value.trim().to_string()]
+        }
+        ToolSep::Sudo => {
+            let text = text.trim();
+            let mut parts = text.splitn(2, char::is_whitespace);
+            let user = parts.next().unwrap_or("").to_string();
+            let rest = parts.next().unwrap_or("").trim();
+            let (hosts, command) = rest.split_once('=')?;
+            vec![user, hosts.trim().to_string(), command.trim().to_string()]
+        }
+    })
+}
+
+fn join_fields(sep: ToolSep, fields: &[String]) -> String {
+    match sep {
+        ToolSep::Space => fields.join(" "),
+        ToolSep::Colon => fields.join(":"),
+        ToolSep::Eq => format!(
+            "{}={}",
+            fields.first().map(String::as_str).unwrap_or(""),
+            fields.get(1).map(String::as_str).unwrap_or("")
+        ),
+        ToolSep::Kv => format!(
+            "{} = {}",
+            fields.first().map(String::as_str).unwrap_or(""),
+            fields.get(1).map(String::as_str).unwrap_or("")
+        ),
+        ToolSep::Sudo => format!(
+            "{} {}= {}",
+            fields.first().map(String::as_str).unwrap_or(""),
+            fields.get(1).map(String::as_str).unwrap_or(""),
+            fields.get(2).map(String::as_str).unwrap_or("")
+        ),
+    }
+}
+
+/// 读取工具配置的记录（注释与空行不产生记录，但写回时原样保留）。
+pub fn tool_entries(id: &str) -> Result<Vec<ToolEntry>, String> {
+    if id == "fpm-trust" {
+        return Ok(trust_entries()?);
+    }
+    if id == "fpm-sources" {
+        return fpm_entries();
+    }
+    let schema = tool_schema_or_kv(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    let mut out = Vec::new();
+    for (line, text) in tool_read(id)?.iter().enumerate() {
+        if let Some(fields) = split_fields(schema.sep, text) {
+            out.push(ToolEntry { line, fields });
+        }
+    }
+    Ok(out)
+}
+
+/// fpm `sources.conf` 是分节 INI：
+/// ```text
+/// [source "local-packages"]
+/// type=local
+/// path=/Config/fpm/pkgcache
+/// ```
+/// 每条记录以节头行号定位，字段按 key 在节内读写。
+fn fpm_entries() -> Result<Vec<ToolEntry>, String> {
+    let lines = tool_read("fpm-sources")?;
+    let mut out = Vec::new();
+    let mut current: Option<(usize, Vec<String>)> = None;
+    for (index, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            if let Some((header, fields)) = current.take() {
+                out.push(ToolEntry { line: header, fields });
+            }
+            let name = line.split('"').nth(1).unwrap_or("").to_string();
+            current = Some((
+                index,
+                vec![name, String::new(), String::new(), String::new(), "true".to_string()],
+            ));
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((_, fields)) = current.as_mut() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "type" => fields[1] = value,
+                "path" | "url" => fields[2] = value,
+                "priority" => fields[3] = value,
+                "enabled" => fields[4] = value,
+                _ => {}
+            }
+        }
+    }
+    if let Some((header, fields)) = current {
+        out.push(ToolEntry { line: header, fields });
+    }
+    Ok(out)
+}
+
+fn fpm_set_field(header: usize, field: &str, value: &str) -> Result<(), String> {
+    let tool = tool_file("fpm-sources").ok_or_else(|| "未知工具配置".to_string())?;
+    let mut lines = tool_read("fpm-sources")?;
+    if lines.get(header).is_none() {
+        return Err("节不存在".to_string());
+    }
+    if field == "name" {
+        let raw = lines[header].clone();
+        let Some(open) = raw.find('"') else { return Err("节头没有名称".to_string()) };
+        let Some(close) = raw[open + 1..].find('"').map(|offset| open + 1 + offset) else {
+            return Err("节头没有名称".to_string());
+        };
+        lines[header] = format!("{}{}{}", &raw[..open + 1], value, &raw[close..]);
+    } else {
+        let key = match field {
+            "type" => "type",
+            "location" => "path",
+            "priority" => "priority",
+            "enabled" => "enabled",
+            _ => return Err(format!("未知字段 '{field}'")),
+        };
+        // 找到该节的结束行，只在本节内查找/插入。
+        let mut end = header + 1;
+        while end < lines.len() && !lines[end].trim_start().starts_with('[') {
+            end += 1;
+        }
+        let mut found = false;
+        for index in header + 1..end {
+            let trimmed = lines[index].trim_start().to_string();
+            if !(trimmed.starts_with(&format!("{key}=")) || trimmed.starts_with(&format!("{key} ="))) {
+                continue;
+            }
+            let Some(eq) = lines[index].find('=') else { continue };
+            lines[index] = format!("{}={}", lines[index][..eq].trim_end(), value);
+            found = true;
+            break;
+        }
+        if !found {
+            lines.insert(header + 1, format!("{key}={value}"));
+        }
+    }
+    write_atomic(tool.path, &format!("{}\n", lines.join("\n")), 0o644)
+}
+
+/// 从 trust.json 里取出 `keys[]` 的每个对象（只读展示用）。
+/// 只做最小解析：不构造通用 JSON 值，也不回写。
+fn trust_entries() -> Result<Vec<ToolEntry>, String> {
+    let text = match std::fs::read_to_string(FPM_TRUST) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let Some(pos) = text.find("\"keys\"") else { return Ok(Vec::new()) };
+    let rest = &text[pos..];
+    let Some(open) = rest.find('[') else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = None;
+    for (offset, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    start = Some(open + offset);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(from) = start.take() {
+                        let object = &rest[from..=open + offset];
+                        let fields = vec![
+                            json_scalar(object, "key_id"),
+                            json_scalar(object, "role"),
+                            json_scalar(object, "epoch"),
+                            json_scalar(object, "public_key"),
+                        ];
+                        out.push(ToolEntry { line: out.len(), fields });
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn json_scalar(object: &str, key: &str) -> String {
+    let pattern = format!("\"{key}\"");
+    let Some(pos) = object.find(&pattern) else { return String::new() };
+    let rest = &object[pos + pattern.len()..];
+    let Some(colon) = rest.find(':') else { return String::new() };
+    let rest = rest[colon + 1..].trim_start();
+    if let Some(rest) = rest.strip_prefix('"') {
+        let end = rest.find('"').unwrap_or(rest.len());
+        rest[..end].to_string()
+    } else {
+        let end = rest
+            .find(|ch: char| ch == ',' || ch == '}' || ch == '\n')
+            .unwrap_or(rest.len());
+        rest[..end].trim().to_string()
+    }
+}
+pub fn tool_validate_field(id: &str, field: &str, value: &str) -> Result<(), String> {
+    if tool_file(id).map(|tool| !tool.writable).unwrap_or(false) {
+        return Err("只读：该文件由归属工具管理（信任根请用 fpm system trust）".to_string());
+    }
+    match (id, field) {
+        ("fpm-sources", "name") | ("accounts", "name") | ("sudoers", "user")
+        | ("devmgr-bindings", "device") => {
+            if value.trim().is_empty() {
+                Err("不能为空".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ("fpm-sources", "type") => {
+            if value.trim().is_empty() {
+                Err("类型不能为空（例如 local / http / file）".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ("fpm-sources", "location") => {
+            if value.trim().is_empty() {
+                Err("位置不能为空".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ("fpm-sources", "priority") => {
+            if value.trim().is_empty() || value.trim().parse::<i32>().is_ok() {
+                Ok(())
+            } else {
+                Err("优先级必须是整数".to_string())
+            }
+        }
+        ("fpm-sources", "enabled") => match value.trim() {
+            "true" | "false" => Ok(()),
+            _ => Err("启用只能是 true/false".to_string()),
+        },
+        ("accounts", "uid") | ("accounts", "gid") => value
+            .trim()
+            .parse::<u32>()
+            .map(|_| ())
+            .map_err(|_| "必须是数字".to_string()),
+        ("accounts", "home") | ("accounts", "shell") => {
+            if value.trim().starts_with('/') {
+                Ok(())
+            } else {
+                Err("必须是绝对路径".to_string())
+            }
+        }
+        ("sudoers", "hosts") | ("sudoers", "command") => {
+            if value.trim().is_empty() {
+                Err("不能为空".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        ("devmgr-bindings", "service") => {
+            if value.trim().is_empty() {
+                Err("不能为空（解绑请删除该行）".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 写回一条记录的某个字段（重建该行，保留其余行）。
+pub fn tool_set_field(id: &str, line: usize, field: &str, value: &str) -> Result<(), String> {
+    let tool = tool_file(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    if !tool.writable {
+        return Err(format!(
+            "只读：{} 由 {} 管理（信任根请用 fpm system trust）",
+            tool.name, tool.owner
+        ));
+    }
+    tool_validate_field(id, field, value)?;
+    if id == "fpm-sources" {
+        return fpm_set_field(line, field, value);
+    }
+    let schema = tool_schema_or_kv(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    let slot = schema
+        .fields
+        .iter()
+        .position(|item| item.key == field)
+        .ok_or_else(|| format!("未知字段 '{field}'"))?;
+    tool_validate_field(id, field, value)?;
+    let mut lines = tool_read(id)?;
+    let text = lines
+        .get(line)
+        .cloned()
+        .ok_or_else(|| format!("第 {} 行不存在", line + 1))?;
+    let mut fields = split_fields(schema.sep, &text).unwrap_or_else(|| vec![String::new(); schema.fields.len()]);
+    while fields.len() <= slot {
+        fields.push(String::new());
+    }
+    fields[slot] = value.trim().to_string();
+    if schema.sep == ToolSep::Space {
+        while fields.last().map(|value| value.is_empty()).unwrap_or(false) {
+            fields.pop();
+        }
+    }
+    lines[line] = join_fields(schema.sep, &fields);
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic(tool.path, &body, 0o644)
+}
+
+pub fn tool_get_field(id: &str, line: usize, field: &str) -> Result<String, String> {
+    let schema = tool_schema_or_kv(id).ok_or_else(|| format!("未知工具配置 '{id}'"))?;
+    let slot = schema
+        .fields
+        .iter()
+        .position(|item| item.key == field)
+        .ok_or_else(|| format!("未知字段 '{field}'"))?;
+    let entries = tool_entries(id)?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.line == line)
+        .ok_or_else(|| format!("第 {} 行不是可解析记录", line + 1))?;
+    Ok(entry.fields.get(slot).cloned().unwrap_or_default())
+}
+
+// ---------------------------------------------------------------------------
+// 登录会话环境（控制台与图形终端共用同一份实现）
+//
+// 控制台（login）和终端里的 shell 只有一点不同：**跑在 pty 里**。其余环境
+// 变量必须完全一致，所以两边都调这里，任何一方都不许自己另抄一份 PATH。
+// ---------------------------------------------------------------------------
+
+/// passwd 行解析出的账号（name:pass:uid:gid:gecos:home:shell）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub shell: String,
+}
+
+pub const PASSWD_FILE: &str = "/Config/accounts/passwd";
+
+// ---------------------------------------------------------------------------
+// 上次登录（utmp/wtmp 语义，**登录层**负责，不是终端模拟器）
+//
+// macOS/Linux 里这行字由 `/usr/bin/login` 从 wtmp 读出来打印，终端程序
+// （Terminal.app/xterm）根本不参与。这里同样如此：
+//   * 记录文件是全系统一份的 `/Config/accounts/wtmp`（追加写，不是每用户
+//     一个覆盖式小文件——覆盖式会让"第二台 pty"盖掉"第一台 pty"）；
+//   * 记录格式 `"<unix秒> <user> <tty名>"`；
+//   * 谁来调用：控制台是 login；pty 是**派生会话的那一方**（它已经在做
+//     setsid/TIOCSCTTY/apply_login_env，相当于 login 的角色）。
+// ---------------------------------------------------------------------------
+
+pub const WTMP_FILE: &str = "/Config/accounts/wtmp";
+
+const WEEKDAY: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_login_time(secs: i64) -> String {
+    let t: libc::time_t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if !ok {
+        return format!("{secs}");
+    }
+    let wd = WEEKDAY.get(tm.tm_wday.clamp(0, 6) as usize).copied().unwrap_or("???");
+    let mo = MONTH.get(tm.tm_mon.clamp(0, 11) as usize).copied().unwrap_or("???");
+    format!(
+        "{wd} {mo} {} {:02}:{:02}:{:02}",
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// 账号查不到时的兜底（**不读文件**，只用进程环境里的身份变量）。
+///
+/// `/Config/accounts/passwd` 偶尔读不到（服务面尚未就绪）时 `account_of`
+/// 返回 None；登录环境不该因此回退成"没有 HOME/SHELL"。
+pub fn account_or_default(user: &str) -> Account {
+    account_of(user).unwrap_or_else(|| Account {
+        uid: 0,
+        gid: 0,
+        home: std::env::var("HOME").unwrap_or_else(|_| "/root".to_string()),
+        shell: std::env::var("SHELL").unwrap_or_else(|_| "/Apps/system/sh/sh".to_string()),
+    })
+}
+
+/// 往 wtmp 追加一条本次登录，并返回**该用户上一条**登录的可打印一行。
+///
+/// 无历史记录返回 None（首次登录不打印"Last login"）。先追加再取旧记录，
+/// 这样进程随后崩掉也不会把这次登录丢了。
+pub fn wtmp_last_login(user: &str, tty_name: &str, now_secs: i64) -> Option<String> {
+    let previous = wtmp_previous(user);
+    let _ = std::fs::create_dir_all("/Config/accounts");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(WTMP_FILE)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{now_secs} {user} {tty_name}");
+    }
+    let (secs, device) = previous?;
+    Some(format!(
+        "Last login: {} on {}",
+        format_login_time(secs),
+        device
+    ))
+}
+
+/// wtmp 里该用户最近一条记录 `(unix秒, tty名)`。
+fn wtmp_previous(user: &str) -> Option<(i64, String)> {
+    let text = std::fs::read_to_string(WTMP_FILE).ok()?;
+    let mut last = None;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(secs), Some(u), Some(tty)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(secs) = secs.parse::<i64>() else { continue };
+        if u == user {
+            last = Some((secs, tty.to_string()));
+        }
+    }
+    last
+}
+
+/// 按用户名查 passwd 账号（认证由调用方负责，这里只做字段解析）。
+pub fn account_of(user: &str) -> Option<Account> {
+    let text = std::fs::read_to_string(PASSWD_FILE).ok()?;
+    account_from(&text, user)
+}
+
+pub fn account_from(text: &str, user: &str) -> Option<Account> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        if parts.next()? != user || user.is_empty() {
+            return None;
+        }
+        let _pass = parts.next()?;
+        let uid = parts.next()?.parse().ok()?;
+        let gid = parts.next()?.parse().ok()?;
+        let _gecos = parts.next()?;
+        let home = parts.next()?.to_string();
+        let shell = parts.next()?.to_string();
+        if home.is_empty() || shell.is_empty() {
+            return None;
+        }
+        Some(Account { uid, gid, home, shell })
+    })
+}
+
+/// 不允许由配置文件改写的身份类变量。
+const PROTECTED_ENV: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "UID", "EUID", "GID", "PATH"];
+
+fn env_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 用户环境文件必须属主正确且组/其他不可写（0600 语义），否则整份忽略。
+fn user_env_trusted(home: &str, uid: u32) -> Option<String> {
+    let path = format!("{}/.config/environment.conf", home.trim_end_matches('/'));
+    let cpath = std::ffi::CString::new(path.clone()).ok()?;
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::stat(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    if st.st_uid != uid || (st.st_mode & 0o022) != 0 || (st.st_mode & 0o170000) != 0o100000 {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
+}
+
+/// 把一次登录会话的环境变量装配到当前进程。
+///
+/// 顺序与 login 完全一致：系统 environment.conf → 默认值（PATH/TERM/
+/// TERMINFO 等）→ 身份变量 → 用户 environment.conf 覆盖。
+/// 返回实际被设置（含默认值）的变量个数，便于调用方打一行诊断。
+pub fn apply_login_env(user: &str, acct: &Account) -> usize {
+    fn put(name: &str, value: &str) -> bool {
+        if !env_name_ok(name) {
+            return false;
+        }
+        let (Ok(n), Ok(v)) = (std::ffi::CString::new(name), std::ffi::CString::new(value)) else {
+            return false;
+        };
+        unsafe { libc::setenv(n.as_ptr(), v.as_ptr(), 1) == 0 }
+    }
+    let mut applied = 0usize;
+    // 系统文件
+    if let Ok(text) = std::fs::read_to_string(SYSTEM_ENV) {
+        for entry in parse_env(SYSTEM_ENV, &text).0 {
+            if PROTECTED_ENV.contains(&entry.name.as_str()) {
+                continue;
+            }
+            if put(&entry.name, &entry.value) {
+                applied += 1;
+            }
+        }
+    }
+    // 默认值（文件没写才补）
+    for (name, value) in DEFAULT_ENV {
+        if PROTECTED_ENV.contains(name) && *name != "PATH" {
+            continue;
+        }
+        if std::env::var_os(name).is_none() && put(name, value) {
+            applied += 1;
+        }
+    }
+    // 身份
+    for (name, value) in [
+        ("HOME", acct.home.as_str()),
+        ("USER", user),
+        ("LOGNAME", user),
+        ("SHELL", acct.shell.as_str()),
+    ] {
+        if put(name, value) {
+            applied += 1;
+        }
+    }
+    // 用户级覆盖
+    if let Some(text) = user_env_trusted(&acct.home, acct.uid) {
+        let path = format!("{}/.config/environment.conf", acct.home.trim_end_matches('/'));
+        for entry in parse_env(&path, &text).0 {
+            if PROTECTED_ENV.contains(&entry.name.as_str()) {
+                continue;
+            }
+            if put(&entry.name, &entry.value) {
+                applied += 1;
+            }
+        }
+    }
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1658,7 +2489,7 @@ mod tests {
     fn service_parser_reads_optional_fields() {
         let (entries, issues) = parse_services(
             "service.conf",
-            "devmgr /System/bin/devmgr true - - - enabled true order 10\n",
+            "devmgr /Apps/system/devmgr/devmgr true - - - enabled true order 10\n",
         );
         assert!(issues.is_empty());
         assert_eq!(entries[0].name, "devmgr");
@@ -1728,22 +2559,22 @@ mod tests {
 
     #[test]
     fn service_edit_updates_keyword_and_keeps_comment() {
-        let text = "# head\nlogin /System/bin/login true - - /dev/pts/0  # keep\n";
+        let text = "# head\nlogin /Apps/system/login/login true - - /dev/pts/0  # keep\n";
         let out = edit_service_text(text, "login", "enabled", Some("false")).unwrap();
         assert_eq!(
             out,
-            "# head\nlogin /System/bin/login true - - /dev/pts/0 enabled false # keep\n"
+            "# head\nlogin /Apps/system/login/login true - - /dev/pts/0 enabled false # keep\n"
         );
         let out = edit_service_text(&out, "login", "enabled", None).unwrap();
-        assert_eq!(out, "# head\nlogin /System/bin/login true - - /dev/pts/0 # keep\n");
+        assert_eq!(out, "# head\nlogin /Apps/system/login/login true - - /dev/pts/0 # keep\n");
     }
 
     #[test]
     fn service_edit_updates_positional_field() {
-        let out = edit_service_text("tty /System/bin/tty true\n", "tty", "pipefrom", Some("console")).unwrap();
-        assert_eq!(out, "tty /System/bin/tty true console\n");
+        let out = edit_service_text("tty /Apps/system/tty/tty true\n", "tty", "pipefrom", Some("console")).unwrap();
+        assert_eq!(out, "tty /Apps/system/tty/tty true console\n");
         let out = edit_service_text(&out, "tty", "pipefrom", None).unwrap();
-        assert_eq!(out, "tty /System/bin/tty true -\n");
+        assert_eq!(out, "tty /Apps/system/tty/tty true -\n");
     }
 
     #[test]

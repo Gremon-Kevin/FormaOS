@@ -197,6 +197,13 @@ core::arch::global_asm!(
     // 来自 ring3：切内核 CR3，把整帧搬到线程内核栈（percpu.kernel_rsp），
     // 然后 jmp trap_common。来自 ring0：CR3/栈都不动。
     "kti_trap_int:",
+    // **必须最先 cli**：中断门硬件已清 IF，但异常门（#DE/#UD/#NM/...，trap
+    // gate）保留用户 IF=1。旧实现把 cli 放在 trap_common，入口的 12-qword
+    // 搬帧（rep movsq）仍可被 timer 嵌套；嵌套的 tick_ap → steal_work 一旦
+    // 切走线程，入口栈上的源帧会在恢复前被后续 trap 覆盖，恢复后继续复制
+    // 就得到"寄存器像真的、SS 却是 1/3/用户指针"的坏帧（4 核实测），
+    // iretq 随即 #GP。cli 放在第一条指令即可关闭整个搬帧窗口。
+    "    cli",
     "    push rax",
     "    push rcx",
     "    push rdx",
@@ -224,6 +231,9 @@ core::arch::global_asm!(
     "    jz 6f",
     "    mov cr3, rax",
     "6:",
+    // 诊断：记录硬件入口帧在入口栈上的真实源指针（坏 SS 取证用）。
+    // syscall_entry 的 scratch_rax 生命周期内 IF=0，不会被这里覆盖。
+    "    mov gs:[0x30], rsp",
     "    mov rsi, rsp",
     "    mov rdi, gs:[0x00]",
     "    sub rdi, 96",
@@ -245,6 +255,7 @@ core::arch::global_asm!(
     "    pop rax",
     "    jmp trap_common",
     "kti_trap_int_ist:",
+    "    cli",
     "    push rax",
     "    mov rax, gs:[0x18]",
     "    test rax, rax",
@@ -293,13 +304,17 @@ core::arch::global_asm!(
     "    mov rdx, [rsp + 144]",
     "    test dl, 3",
     "    jz 8f",
+    // KPTI 未启用（ucr3==0）时不需要搬到入口栈、也不切 CR3：用户 PD 已
+    // 映射内核高半区，直接在原内核栈上 iretq 即可。
+    "    mov rax, gs:[0x20]",
+    "    test rax, rax",
+    "    jz 8f",
     "    cld",
     "    mov rsi, rsp",
     "    mov rdi, gs:[0x28]",
     "    sub rdi, 176",
     "    mov rcx, 22",
     "    rep movsq",
-    "    mov rax, gs:[0x20]",
     "    lea rsp, [rdi - 176]",
     "    mov cr3, rax",
     "8:",
@@ -319,6 +334,8 @@ core::arch::global_asm!(
     "    pop rbx",
     "    pop rax",
     "    add rsp, 16",
+    ".global __kti_iretq",
+    "__kti_iretq:",
     "    iretq",
     ".global __kti_text_end",
     "__kti_text_end:",
@@ -356,6 +373,12 @@ extern "C" {
     pub(super) fn irq_virtio_net_msi_stub();
     pub(super) fn irq_apic_timer_stub();
     pub(super) fn syscall_entry();
+    pub(super) fn __kti_iretq();
+}
+
+/// 统一出口的 `iretq` 地址（#GP 现场判定"是不是出口帧坏了"）。
+pub fn kti_iretq_addr() -> u64 {
+    __kti_iretq as usize as u64
 }
 
 // TrapFrame as laid out by trap_common (low → high address).
@@ -413,6 +436,8 @@ fn epi(cpu: usize, stage: u64) {
 #[no_mangle]
 extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     let f = unsafe { &mut *frame };
+    // 第一现场：入口帧的 SS 已经是坏的 ⇒ 问题在硬件压栈/入口搬帧之前。
+    note_bad_ss(1, frame as *const TrapFrame);
     // 硬件 IRQ（≥32，除 0x80/0x81 syscall 向量）建立 IRQ 上下文：lockdep
     // 用它执行“IRQ 里拿进程锁 / 临界区里开中断”规则。异常与 syscall 不是 IRQ。
     let is_hw_irq = f.int_no >= 32 && f.int_no != 0x80 && f.int_no != 0x81;
@@ -529,6 +554,10 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
             // 边沿 one-shot，handler 期间 IF=0，提前 EOI 不会同向量再入。
             crate::apic::timer_enter();
             crate::apic::timer_tick();
+            // 键盘自动重复：和 Linux 一样在内核输入层做（只有这里知道
+            // make/break），每 10ms tick 检查一次；重复字节和真实按键走
+            // 同一条 feed()，TTY 与 GUI 共用。
+            crate::driver::kbdout::autorepeat_tick();
             crate::apic::eoi();
             crate::apic::timer_exit();
             // 记下"这次定时器打断时的 RIP"：`Sched 41` 用它给出用户态
@@ -821,6 +850,9 @@ extern "C" fn trap_handler(frame: *mut TrapFrame) -> u64 {
     if is_hw_irq {
         crate::sync::lockdep::irq_exit();
     }
+    // 记录"即将交给统一出口的源帧"：出口副本若被写坏，#GP 处理可从这里
+    // 重新复制并重试（见 kti::try_repair_iret）。
+    crate::kti::set_exit_src(next_rsp);
     next_rsp
 }
 
@@ -850,10 +882,94 @@ pub fn code_ptr_valid(rip: u64, cs: u64) -> bool {
     }
 }
 
+/// 诊断：回环内核栈上的**用户**帧 SS 必须是 0x1B。其它值说明该 qword 被
+/// 非 SS 写入者踩过（实测 ss=1、ss=<用户指针>），iretq 随后以不存在的
+/// 选择子 #GP。在帧生命周期的每个关键点各查一次，定位**第一现场**：
+///   1 = trap 入口   2 = 切出保存   3 = 激活取出
+///   4 = svc 等待捕获  5 = svc 等待写回
+pub fn note_bad_ss(tag: u8, fr: *const TrapFrame) {
+    if fr.is_null() {
+        return;
+    }
+    let f = unsafe { &*fr };
+    if f.cs != 0x23 || f.ss == 0x1B {
+        return;
+    }
+    // 入口帧坏 SS：把入口栈源帧与硬件压栈的 SS 一起打出来。
+    if tag == 1 {
+        // Irq/0x25: a=int_no, b=rflags, c=rsp —— 判断是哪类 trap。
+        crate::diag::emit(
+            crate::diag::Domain::Irq,
+            0x25,
+            f.int_no,
+            f.rflags,
+            f.rsp,
+        );
+        crate::idt::dump_entry_src(
+            crate::percpu::cpu_id(),
+            crate::percpu::entry_top(),
+            crate::percpu::kernel_rsp(),
+            f.ss,
+            crate::sched::current_pid(),
+            crate::sched::current_tid(),
+        );
+    }
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 16 {
+        // 结构化事件（唯一诊断出口）：Irq/0x21, a=ss, b=rip,
+        // c = tag<<56 | pid<<32 | tid<<16 | cpu。
+        crate::diag::emit(
+            crate::diag::Domain::Irq,
+            0x21,
+            f.ss,
+            f.rip,
+            ((tag as u64) << 56)
+                | ((crate::sched::current_pid() as u64) << 32)
+                | ((crate::sched::current_tid() as u64) << 16)
+                | crate::percpu::cpu_id() as u64,
+        );
+    }
+}
+
 fn validate_outgoing_frame(next_rsp: u64, cur_frame: u64) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     unsafe {
+        // 回 ring3 的帧有一组**唯一合法**的段/标志不变量：
+        //   cs == 0x23、ss == 0x1B、RFLAGS.IF == 1、RFLAGS.bit1 == 1。
+        // 实测 SMP 下偶发 ss=1 / ss=<用户指针>（帧在入口就已带坏 SS），
+        // iretq 会拿 ss 的低 12 位当选择子 → 不存在的 GDT 索引 → #GP，
+        // 一个坏 qword 就把整台机器停掉。SS/IF 没有"部分正确"的语义，
+        // 在唯一出口把它们归一化：坏值记录后修正，合法路径零成本。
+        {
+            let fm = &mut *(next_rsp as *mut TrapFrame);
+            if fm.cs == 0x23 {
+                let mut fixed = false;
+                if fm.ss != 0x1B {
+                    if N.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::diag::emit(
+                            crate::diag::Domain::Irq,
+                            0x22,
+                            fm.ss,
+                            fm.rip,
+                            ((fm.rsp & 0xFFFF_FFFF) << 32)
+                                | (crate::sched::current_pid() as u64 & 0xFFFF_FFFF),
+                        );
+                    }
+                    fm.ss = 0x1B;
+                    fixed = true;
+                }
+                if fm.rflags & 0x202 != 0x202 {
+                    fm.rflags |= 0x202;
+                    fixed = true;
+                }
+                if fixed {
+                    // 用户帧不允许持特权位（NT/VM/IOPL）。
+                    fm.rflags &= !((1 << 14) | (1 << 17) | (3 << 12));
+                }
+            }
+        }
         let f = &*(next_rsp as *const TrapFrame);
         // KPTI 诊断：内核帧的 RIP 落在入口/出口代码段 = iretq 会跳回这段代码，
         // 是"退出自持循环"的直接证据（限 16 次）。

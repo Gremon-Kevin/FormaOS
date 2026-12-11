@@ -40,8 +40,11 @@ diag*.png
 screen.png
 /boot/image/.redoxfs-image-*/
 
-# Local cargo config (machine-specific toolchain paths)
-.cargo/config.toml
+# 仓库根的 .cargo/config.toml **必须入库**：它是 patches + 镜像源 + 可移植
+# 的 linker 名（裸程序名，不含绝对路径）。缺了它， чистый clone 会拉上游
+# libc、`cargo check` 直接报 "couldn't find crate `core`"。
+# 只忽略 cargo 自己生成的机器相关缓存。
+/userspace/.rustc_info.json
 
 # QMP socket (Unix socket, not a file)
 *.sock
@@ -84,3 +87,10 @@ boot/loader/esp/
 
 # 本机会话配置
 .claude/
+
+# 仓库根的一次性抓取脚本 / 命令输出 / 构建临时目录（2026-12-12 清理后固化）
+/_*
+/.tmp*
+.esp-gui-*/
+/boot/test/a_damage
+/boot/test/b_whole

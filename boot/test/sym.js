@@ -11,10 +11,21 @@ const ELF = path.join(__dirname, '..', '..', 'kernel', 'target', 'x86_64-unknown
 const CACHE = path.join(__dirname, '_symcache.json');
 
 function nmPath() {
+    // 宿主三元组/通道名按环境推导（不写死机器或固定通道），与 build.js 同规则。
+    if (process.env.FORMA_LLVM_NM) return process.env.FORMA_LLVM_NM;
+    let host = process.platform === 'win32' ? 'x86_64-pc-windows-gnu' : 'x86_64-unknown-linux-gnu';
+    try {
+        const probe = execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
+        const m = /host:\s*(\S+)/.exec(probe);
+        if (m) host = m[1];
+    } catch { /* 退回平台默认 */ }
+    const toolchain = process.env.FORMA_RUSTUP_TOOLCHAIN
+        || (process.platform === 'win32' ? `nightly-${host.replace(/-msvc$/, '-gnu')}` : 'nightly');
     const home = process.env.USERPROFILE || process.env.HOME || '';
+    const exe = process.platform === 'win32' ? 'llvm-nm.exe' : 'llvm-nm';
     const cand = path.join(
-        home, '.rustup', 'toolchains', 'nightly-x86_64-pc-windows-gnu',
-        'lib', 'rustlib', 'x86_64-pc-windows-gnu', 'bin', 'llvm-nm.exe',
+        home, '.rustup', 'toolchains', toolchain,
+        'lib', 'rustlib', host, 'bin', exe,
     );
     return fs.existsSync(cand) ? cand : 'llvm-nm';
 }

@@ -879,6 +879,7 @@ impl ImageManager {
         if terminated.last() != Some(&0) {
             terminated.push(0);
         }
+        let load_ts = diagnostic::now_ms();
         let mut image = image::load(&terminated)?;
         if image.tls_memsz != 0 {
             image.tls_offset = self
@@ -894,6 +895,10 @@ impl ImageManager {
             return Err(LinkError::with_detail(b"dlopen: ", error.as_bytes()));
         }
         if diagnostic::debug_enabled() {
+            diagnostic::report_ms(
+                b"[dlopen] load+deps ms=",
+                diagnostic::now_ms().saturating_sub(load_ts),
+            );
         }
         self.namespaces[0].members = self.images.iter().map(|image| image.id).collect();
         for image in &self.images[first..] {
@@ -947,11 +952,18 @@ impl ImageManager {
                 b"dlopen: IFUNC requires a launch-time closure",
             ));
         }
+        let relocate_ts = diagnostic::now_ms();
         if let Err(error) = self.apply_relocations_from(first, lazy_plt) {
             self.discard_from(first);
             self.tlsdesc_args.truncate(tlsdesc_start);
             self.bindings.truncate(binding_start);
             return Err(LinkError::with_detail(b"dlopen: ", error.as_bytes()));
+        }
+        if diagnostic::debug_enabled() {
+            diagnostic::report_ms(
+                b"[dlopen] relocate ms=",
+                diagnostic::now_ms().saturating_sub(relocate_ts),
+            );
         }
         for image in self.images[first..].iter_mut() {
             image.set_state(LifecycleState::Relocated);
@@ -992,6 +1004,12 @@ impl ImageManager {
         );
         self.resolve_deps(first);
         self.retain_closure(id.as_usize());
+        if diagnostic::debug_enabled() {
+            diagnostic::report_ms(
+                b"[dlopen] total ms=",
+                diagnostic::now_ms().saturating_sub(load_ts),
+            );
+        }
         Ok(id)
     }
 

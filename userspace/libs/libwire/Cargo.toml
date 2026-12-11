@@ -1,0 +1,17 @@
+[package]
+name = "libwire"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "libwire"
+path = "src/lib.rs"
+
+[dependencies]
+libc = { path = "../libc" }
+libsystem = { package = "libsystem-sys", path = "../libsystem/sys" }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"

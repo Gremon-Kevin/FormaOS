@@ -19,7 +19,7 @@
 // 入口把硬件帧搬到线程内核栈后立刻 `mov cr3, ucr3`；出口反过来先把帧复制
 // 到入口栈再切 CR3。
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::gdt::MAX_CPUS;
 
@@ -66,6 +66,53 @@ pub unsafe fn return_to_frame(rsp: u64) -> ! {
         f = sym kti_return_frame,
         options(noreturn),
     )
+}
+
+// ---------------------------------------------------------------------------
+// 出口兜底：iret 帧在"校验通过 → 复制到入口栈 → iretq"之间被写坏时，
+// 从 per-CPU 记录的**已验证源帧**重新复制并重试，而不是让整机停在 #GP。
+//
+// 现场（SMP）：trap 出口校验时帧完全合法（cs=0x23/ss=0x1B/rip 合法），
+// 但 `iretq` 仍以非标准选择子或非 canonical RIP #GP。源帧在内核栈上、
+// 受 trap 自身保护；被写坏的是入口栈上的副本。恢复 = 重新从源帧复制。
+// ---------------------------------------------------------------------------
+static EXIT_SRC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static RETRY: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+
+pub fn set_exit_src(rsp: u64) {
+    let c = crate::percpu::cpu_id() as usize;
+    if c < MAX_CPUS {
+        EXIT_SRC[c].store(rsp, Ordering::Release);
+    }
+}
+
+/// #GP 发生在 `__kti_iretq` 上时调用。源帧仍合法就从它重拷贝并重新
+/// iretq（成功时**不返回**）；否则返回 false，交给正常崩溃路径。
+pub unsafe fn try_repair_iret() -> bool {
+    let cpu = crate::percpu::cpu_id() as usize;
+    if cpu >= MAX_CPUS {
+        return false;
+    }
+    let src = EXIT_SRC[cpu].load(Ordering::Acquire);
+    let top = crate::percpu::entry_top();
+    if src == 0 || top == 0 {
+        return false;
+    }
+    // 限次：同一核连续重试仍失败说明源帧也被写坏，进入正常崩溃。
+    if RETRY[cpu].fetch_add(1, Ordering::Relaxed) >= 4 {
+        return false;
+    }
+    let s = &*(src as *const crate::idt::TrapFrame);
+    if s.cs != 0x23 || s.ss != 0x1B {
+        return false;
+    }
+    if !crate::idt::code_ptr_valid(s.rip, s.cs) || (s.rsp >> 47) != 0 {
+        return false;
+    }
+    let dst = (top - core::mem::size_of::<crate::idt::TrapFrame>() as u64) as *mut crate::idt::TrapFrame;
+    core::ptr::copy_nonoverlapping(src as *const crate::idt::TrapFrame, dst, 1);
+    // 源帧合法、副本已重建：重新走统一出口（cs=0x23 会再次复制并切 ucr3）。
+    return_to_frame(dst as u64)
 }
 
 // ---------------------------------------------------------------------------

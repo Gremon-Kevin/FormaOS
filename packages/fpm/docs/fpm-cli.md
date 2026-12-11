@@ -4,12 +4,11 @@
 
 ### 命令结构与多调用二进制
 
-FPM 是 Forma Package Manager 的统一入口，单个二进制位于 `/System/bin/fpm`，通过 **BusyBox/uutils 多调用模式**对外暴露三个 namespace：`fpm`、`system`、`service`。`/Apps/system/service` 与 `/Apps/system/tools/service` 是指向同一 inode 的硬链接，二进制启动时按 `argv[0]` 派发到对应 namespace：
+FPM 是 Forma Package Manager 的统一入口，单个二进制位于 `/Apps/system/fpm/fpm`，通过 **BusyBox/uutils 多调用模式**对外暴露 `fpm` 与 `system` 两个 namespace。`service` 已迁到 sysmgr：`/Apps/system/sysmgr/service` 与 sysmgr 同 inode，`argv[0]=="service"` 时直接进入 sysmgr 的服务查询 CLI；`fpm service ...` 保留为兼容转发。二进制启动时按 `argv[0]` 派发到对应 namespace：
 
 ```
-/System/bin/fpm           ← 单一二进制（链接 libfpm_core）
-/Apps/system/service      ← 硬链接，argv[0]=="service" 时进入 service namespace
-/Apps/system/tools/service ← 同上（tools 在 PATH 中，脚本也可用）
+/Apps/system/fpm/fpm            ← 单一二进制（链接 libfpm_core）
+/Apps/system/sysmgr/service     ← 硬链接到 sysmgr，argv[0]=="service" 时进入服务 namespace
 ```
 
 因此以下两种写法等价：
@@ -294,7 +293,7 @@ sh$ myapp
 sh$ fpm run myapp
 
 # 绝对路径始终优先
-sh$ /System/bin/sh
+sh$ /Apps/system/sh/sh
 ```
 
 **冲突处理**：若 PATH 和 registry 中存在同名条目，PATH 优先。用户可通过 `fpm run` 强制使用 registry 版本。

@@ -1037,8 +1037,10 @@ mod sys_ipc;
 mod sys_memlock;
 pub(crate) mod sys_mm;
 mod sys_pgrp;
+mod sys_input;
 mod sys_resource;
 mod sys_security;
+pub(crate) mod sys_session;
 mod sys_poll;
 mod sys_ptrace;
 mod sys_proc;
@@ -1068,7 +1070,7 @@ use sys_fs::{
 use sys_ipc::{
     sys_cap_close, sys_cap_clone, sys_cap_clone_rights, sys_cap_get_type, sys_ns_create, sys_ns_list, sys_ns_lookup,
     sys_ns_list_ex, sys_ns_lookup_in, sys_ns_register, sys_ns_register_named, sys_ns_set_info, sys_ns_unregister, sys_ns_watch,
-    sys_port_accept, sys_port_create, sys_port_create_ex, sys_port_poll,
+    sys_port_accept, sys_port_create, sys_port_create_ex, sys_port_peer, sys_port_poll,
     sys_port_recv, sys_port_recv_timeout, sys_port_send, sys_port_send_ex, sys_port_setopt, sys_port_tryrecv, sys_shm_create,
     sys_shm_create_ex, sys_shm_get_attrs, sys_shm_get_attrs_ex, sys_shm_map, sys_shm_open,
     sys_shm_resize, sys_shm_unlink, sys_shm_unmap, sys_sig_create, sys_sig_post,
@@ -1076,7 +1078,10 @@ use sys_ipc::{
     sys_mq_open, sys_mq_send, sys_mq_recv, sys_mq_notify, sys_mq_unlink, sys_mq_getattr, sys_mq_timedsend,
     sys_sig_wait_to,
 };
-use sys_io::{sys_dup, sys_dup2, sys_pipe, sys_pointer_poll};
+use sys_io::{
+    sys_dup, sys_dup2, sys_pipe, sys_pointer_poll,
+};
+use sys_input::sys_input_byte_pop;
 use sys_ioq::sys_ioq_submit;
 use sys_memlock::{sys_mlock, sys_mlockall, sys_munlock, sys_munlockall};
 use sys_mm::{
@@ -1096,7 +1101,7 @@ use sys_pgrp::{
 };
 use sys_ptrace::sys_ptrace;
 use sys_proc::{
-    sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getgroups, sys_getprocs,
+    sys_arch_prctl, sys_clone, sys_exec, sys_exit, sys_fork, sys_getgroups, sys_getprocs, sys_spawn,
     sys_kstat, sys_slabstat, sys_proc_env, sys_proc_info,
     sys_getresgid, sys_getresuid, sys_rtld_enter,
     sys_rtld_register_fini, sys_rtld_register_tls, sys_rtld_rollback_tls,
@@ -1106,7 +1111,7 @@ use sys_proc::{
     sys_setresuid, sys_setreuid, sys_setuid, sys_system_write, sys_thread_exit, sys_wait,
     sys_waitpid, sys_sysconf, sys_set_tid_address,
 };
-use sys_signal::{sys_kill, sys_sigaction, sys_sigaction_ex, sys_sigaltstack, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn};
+use sys_signal::{sys_kill, sys_sigaction, sys_sigaction_ex, sys_sigaltstack, sys_sigevent, sys_sigprocmask, sys_sigqueue, sys_sigrestorer, sys_sigreturn, sys_sigsuspend_hit};
 use sys_time::{sys_clock_gettime, sys_clock_nanosleep, sys_nanosleep, sys_time_diag, sys_timerfd_create, sys_timerfd_gettime, sys_timerfd_settime};
 
 // -----------------------------------------------------------------------
@@ -1328,6 +1333,12 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
             crate::flight::trace(24, ((crate::time::now_ns() - t0) / 1000) as u64);
             r
         }
+        abi::SYS_SPAWN => {
+            let t0 = crate::time::now_ns();
+            let r = sys_spawn(a, b, c, d as u32, e as u32);
+            crate::flight::trace(25, ((crate::time::now_ns() - t0) / 1000) as u64);
+            r
+        }
         abi::SYS_READ => sys_read(a as u32, b, c as u32),
         abi::SYS_WRITE => sys_write(a as u32, b, c as u32),
         abi::SYS_OPEN => {
@@ -1543,6 +1554,9 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_PORT_RECV_TIMEOUT => sys_port_recv_timeout(a as u32, b, c as u32, d, e as u32, f as u32),
         abi::SYS_PORT_CREATE_EX => sys_port_create_ex(a as u32, b as u32),
         abi::SYS_PORT_SEND_EX => sys_port_send_ex(a as u32, b, c as u32, d, e as u32, f as u32),
+        abi::SYS_PORT_PEER => sys_port_peer(a as u32, b),
+        abi::SYS_INPUT_BYTE_POP => sys_input_byte_pop(),
+        abi::SYS_SESSION_LOCK => sys_session::sys_session_lock(a),
         abi::SYS_SIGNAL_CREATE => sys_sig_create(a as u32),
         abi::SYS_SIGNAL_POST => sys_sig_post(a as u32),
         abi::SYS_SIGNAL_WAIT => sys_sig_wait(a as u32),
@@ -1568,6 +1582,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_MQ_GETATTR => sys_mq_getattr(a as u32, b),
         abi::SYS_SIGACTION_EX => sys_sigaction_ex(a as u32, b, c as u32),
         abi::SYS_SIGALTSTACK => sys_sigaltstack(a, b),
+        abi::SYS_SIGSUSPEND_HIT => sys_sigsuspend_hit(),
         abi::SYS_TIME_DIAG => sys_time_diag(a),
         abi::SYS_PSELECT => {
             sys_pselect(a as u32, b, c, d, e, f)
@@ -1646,7 +1661,7 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
             return (r as i64) as u64;
         },
         abi::SYS_FB_TAKEOVER => {
-            let r = sys_fs::sys_fb_takeover();
+            let r = sys_fs::sys_fb_takeover(a != 0);
             return (r as i64) as u64;
         },
         abi::SYS_FB_RELEASE => {
@@ -1656,6 +1671,25 @@ fn dispatch_inner(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u6
         abi::SYS_FB_SNAPSHOT => {
             return sys_fs::sys_fb_snapshot(a, b as u32) as i64 as u64;
         },
+        abi::SYS_FB_MAP => {
+            return sys_fs::sys_fb_map(a) as u64;
+        },
+        abi::SYS_FB_VBLANK => return sys_fs::sys_fb_vblank(a, b as u32, c) as i64 as u64,
+    // 硬件光标平面：换位图 / 搬位置。arg 打包同其它 fb 调用（低 32 高 32）。
+    abi::SYS_FB_CURSOR => {
+        return sys_fs::sys_fb_cursor(a, b as u32, (c & 0xFFFF_FFFF) as u32, (c >> 32) as u32)
+            as i64 as u64
+    }
+    abi::SYS_FB_CURSOR_MOVE => return sys_fs::sys_fb_cursor_move(a, b) as i64 as u64,
+    abi::SYS_FB_FLUSH => {
+            return sys_fs::sys_fb_flush(a, b) as u64;
+        },
+    // §6.23 外部扫描源：客户端 shm 直挂 scanout（真零拷贝）。
+    abi::SYS_SCANOUT_BIND => return sys_fs::sys_scanout_bind(a as u32, b as u32) as i64 as u64,
+    abi::SYS_SCANOUT_FLUSH => return sys_fs::sys_scanout_flush(a, b) as i64 as u64,
+    abi::SYS_SCANOUT_UNBIND => return sys_fs::sys_scanout_unbind() as i64 as u64,
+    // §6.28 独立 GPU 可见缓冲（客户端 surface → 独立纹理资源）。
+    abi::SYS_GBUF => return sys_fs::sys_gbuf(a as u32, b, c, d, e) as i64 as u64,
     abi::SYS_SCHED_SETAFFINITY => return sys_sched_setaffinity(a as i32, b, c) as i64 as u64,
     abi::SYS_SCHED_GETAFFINITY => return sys_sched_getaffinity(a as i32, b, c) as i64 as u64,
     abi::SYS_LAST_SCHED => return sys_last_sched(a as i32) as i64 as u64,

@@ -1238,7 +1238,9 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
         }
         let px: &[u32] =
             unsafe { core::slice::from_raw_parts(kbuf.as_ptr() as *const u32, n) };
-        return crate::vga::fb_blit(x, y, w, h, px) as i64;
+        let r = crate::vga::fb_blit(x, y, w, h, px);
+        crate::vga::fb_present();
+        return r as i64;
     }
 
     const CHUNK: usize = 32 * 1024;
@@ -1258,14 +1260,189 @@ pub(super) fn sys_fb_blit(packed_xy: u64, packed_wh: u64, pixels_ptr: u64) -> i6
         }
         r0 += rows;
     }
+    crate::vga::fb_present();
     0
+}
+
+/// SYS_FB_MAP:把扫描输出的 DMA 后备缓冲映射进当前进程（RW、可缓存）。只有
+/// 显示属主能拿到：写进这块内存等于写进 GPU 正在扫描的帧缓冲，因此必须先
+/// 是 `SYS_FB_TAKEOVER` 的成功者，否则任何进程都能篡改整屏。
+/// 返回用户 VA；无 framebuffer -1；非属主 -16(EBUSY)；映射失败 -12。
+pub(super) fn sys_fb_map(_flags: u64) -> i64 {
+    let pid = crate::sched::current_pid();
+    let owner = crate::vga::takeover_owner();
+    if owner == 0 || owner != pid {
+        return -16i64;
+    }
+    let Some((phys, bytes, _w, _h, _stride)) = crate::vga::fb_dma() else {
+        return -1i64;
+    };
+    if bytes == 0 {
+        return -22i64;
+    }
+    let pages = (bytes + 4095) / 4096;
+    // 帧缓冲是**普通客机 RAM**（virtio 2D 的 TRANSFER 从这块物理页读，宿主与
+    // 客机 CPU 走同一套 cache 一致性），必须映射成**可缓存**。之前这里按 MMIO
+    // 的习惯给了 `uc=true`，结果合成器每个像素都是一次 UC 写：实测 980×648
+    // 的一块从 3.2ms 涨到 48ms（`[compd] scanout=direct-fb` 那轮）。真正的
+    // MMIO 帧缓冲（线性 FB BAR）是另一条路径，不走这里。
+    match super::sys_udrv::map_user_range(phys, pages, false) {
+        Some(va) => va as i64,
+        None => -12i64,
+    }
+}
+
+/// SYS_FB_FLUSH:像素已经在 framebuffer（属主直写映射），只把这块推给 GPU。
+/// SYS_FB_VBLANK:合成器的显示时钟（24B 出参，见 abi::SYS_FB_VBLANK）。
+pub(super) fn sys_fb_vblank(buf_ptr: u64, len: u32, period_ns: u64) -> i32 {
+    if (len as usize) < 24 {
+        return -22;
+    }
+    let mut kbuf = [0u8; 24];
+    let r = crate::vga::fb_vblank(&mut kbuf, period_ns);
+    if r < 0 {
+        return r;
+    }
+    if copy_to_user(buf_ptr, &kbuf).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+/// SYS_FB_CURSOR:把一张 64×64 位图送进硬件光标平面（见 abi 注释）。
+/// 用户缓冲 16KB，内核栈不吃这么多，走一次性堆缓冲。
+pub(super) fn sys_fb_cursor(buf_ptr: u64, len: u32, hot_x: u32, hot_y: u32) -> i32 {
+    if (len as usize) != 64 * 64 * 4 {
+        return -22;
+    }
+    if check_user_ptr(buf_ptr, len as u64).is_err() {
+        return EFAULT;
+    }
+    let mut kbuf = alloc::vec![0u8; len as usize];
+    if copy_from_user(buf_ptr, &mut kbuf).is_err() {
+        return EFAULT;
+    }
+    crate::vga::fb_cursor_image(&kbuf, hot_x, hot_y)
+}
+
+/// SYS_FB_CURSOR_MOVE:只搬平面位置，不碰 scanout。
+pub(super) fn sys_fb_cursor_move(packed_xy: u64, visible: u64) -> i64 {
+    let x = (packed_xy & 0xFFFFFFFF) as u32;
+    let y = (packed_xy >> 32) as u32;
+    crate::vga::fb_cursor_move(x, y, visible != 0) as i64
+}
+
+pub(super) fn sys_fb_flush(packed_xy: u64, packed_wh: u64) -> i64 {
+    let x = (packed_xy & 0xFFFFFFFF) as u32;
+    let y = (packed_xy >> 32) as u32;
+    let w = (packed_wh & 0xFFFFFFFF) as u32;
+    let h = (packed_wh >> 32) as u32;
+    crate::vga::fb_flush(x, y, w, h) as i64
+}
+
+/// SYS_SCANOUT_BIND（§6.23）：把一块**客户端 shm** attach 成 scanout 0 的源，
+/// 之后上屏不再经过 framebuffer（省掉合成器那次整块 memcpy）。
+///
+/// 权限同 `SYS_FB_MAP`：只有显示属主能改"屏幕在显示谁的内存"。
+/// 只支持**连续物理帧**的区域；散页返回 -95(EOPNOTSUPP)，调用方退回 memcpy。
+pub(super) fn sys_scanout_bind(cap_fd: u32, stride: u32) -> i64 {
+    let pid = crate::sched::current_pid();
+    let owner = crate::vga::takeover_owner();
+    if owner == 0 || owner != pid {
+        return -16i64;
+    }
+    let Some(slot) = current_proc_slot() else {
+        return -3i64;
+    };
+    let entry = super::sys_ipc::cap_entry(slot, cap_fd as usize);
+    let crate::process::CapObject::ShmRegion(shm_id) = entry.object else {
+        return -9i64;
+    };    let Some((phys, bytes, scatter)) = crate::ipc::shm::shm_scanout_phys(shm_id) else {
+        return -9i64;
+    };
+    // 取证（§6.23）：绑定失败最常见的原因是"这块 surface shm 是散页"。
+    // 只打前 8 次，避免刷屏。
+    {
+        static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::idt::serial_hex_line("[compd] bind shm id=", shm_id as u64);
+            crate::idt::serial_hex_line("[compd] bind phys=", phys);
+            crate::idt::serial_hex_line("[compd] bind bytes=", bytes);
+            crate::idt::serial_hex_line("[compd] bind scatter=", scatter as u64);
+            crate::idt::serial_hex_line("[compd] bind stride=", stride as u64);
+        }
+    }
+    if scatter || phys == 0 || bytes == 0 {
+        return -95i64;
+    }
+    crate::vga::scanout_bind(phys, bytes as usize, stride) as i64
+}
+
+/// SYS_SCANOUT_FLUSH：只把这块矩形从绑定的客户端缓冲推到宿主纹理。
+pub(super) fn sys_scanout_flush(packed_xy: u64, packed_wh: u64) -> i64 {
+    let x = (packed_xy & 0xFFFFFFFF) as u32;
+    let y = (packed_xy >> 32) as u32;
+    let w = (packed_wh & 0xFFFFFFFF) as u32;
+    let h = (packed_wh >> 32) as u32;
+    crate::vga::scanout_flush(x, y, w, h) as i64
+}
+
+/// SYS_SCANOUT_UNBIND：scanout 0 还给 framebuffer 资源（调用方随后整屏重画）。
+pub(super) fn sys_scanout_unbind() -> i64 {
+    let pid = crate::sched::current_pid();
+    let owner = crate::vga::takeover_owner();
+    if owner != 0 && owner != pid {
+        return -16i64;
+    }
+    crate::vga::scanout_unbind() as i64
+}
+
+/// SYS_GBUF（§6.28）：把客户端的一块 shm 挂成**独立**纹理资源，只推变化
+/// 矩形上屏。与 `SYS_SCANOUT_BIND` 的分工：那条是"整块屏幕的源，全局唯一"，
+/// 这条是"一个窗口的一块 surface，可以有很多块并存"，互不排斥。
+///
+/// `op=0`：`a` = shm cap、`b` = `w | h<<32`、`c` = `stride | format<<32`，
+/// 返回资源 id（>0）；`op=1`：`a` = rid、`b` = `x | y<<32`、`c` = `w | h<<32`；
+/// `op=2`：`a` = rid。权限同 scanout：只有显示属主能建/推/销毁。
+pub(super) fn sys_gbuf(op: u32, a: u64, b: u64, c: u64, _d: u64) -> i64 {
+    let pid = crate::sched::current_pid();
+    let owner = crate::vga::takeover_owner();
+    // 与 `SYS_SCANOUT_UNBIND` 同一判据：**还没人接管**时放行（合成器往往在
+    // `SYS_FB_TAKEOVER` 之前就先把客户端的首批 surface 建好了，严格按属主
+    // 卡会把 panel/dock 那两块挡掉，表现为 `rc=-16`、静默降级）；一旦有人
+    // 接管，就只有属主能建/推/销毁。
+    if owner != 0 && owner != pid {
+        return -16i64;
+    }
+    match op {
+        0 => {
+            let Some(slot) = current_proc_slot() else {
+                return -3i64;
+            };
+            let entry = super::sys_ipc::cap_entry(slot, a as usize);
+            let crate::process::CapObject::ShmRegion(shm_id) = entry.object else {
+                return -9i64;
+            };
+            let Some((phys, bytes, scatter)) = crate::ipc::shm::shm_scanout_phys(shm_id) else {
+                return -9i64;
+            };
+            if scatter || phys == 0 || bytes == 0 {
+                return -95i64;
+            }
+            crate::vga::gbuf(0, phys, bytes as u64, b, c) as i64
+        }
+        1 => crate::vga::gbuf(1, a, b, c, 0) as i64,
+        2 => crate::vga::gbuf(2, a, 0, 0, 0) as i64,
+        _ => -22i64,
+    }
 }
 
 /// SYS_FB_TAKEOVER:用户态 console 渲染器独占接管显示(内核 GPU 镜像/
 /// 硬件光标/指针 sprite 停用,串口与 boot log 照旧)。已被其他进程
 /// 接管返回 -16(EBUSY);接管进程退出时内核自动释放归属。
-pub(super) fn sys_fb_takeover() -> i64 {
-    crate::vga::fb_takeover(crate::sched::current_pid()) as i64
+/// arg0 非 0 = 允许抢占现存属主(会话合成器启动用)。
+pub(super) fn sys_fb_takeover(force: bool) -> i64 {
+    crate::vga::fb_takeover(crate::sched::current_pid(), force) as i64
 }
 
 /// SYS_FB_RELEASE:接管方主动归还显示归属(字体加载失败回退内核
@@ -1487,7 +1664,12 @@ pub(super) fn sys_write(fd: u32, buf_ptr: u64, len: u32) -> i32 {
             let r = crate::ipc_port::port_stream_write(idx as u32, &kbuf[..n]);
             match r {
                 Ok(r) => r as i32,
-                Err(_) => EPIPE,
+                Err(_) => {
+                    // POSIX：写无读端的管道要投递 SIGPIPE（默认动作终止，
+                    // 忽略时仅返回 EPIPE），shell 管道依赖这一点。
+                    crate::syscall::sys_signal::raise_sigpipe();
+                    EPIPE
+                }
             }
         }
         CapObject::PortRecv(_) => EBADF,
